@@ -115,7 +115,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
             <span class="result-row">
               <strong>{{ item.device_name || '设备名称不可用' }}</strong>
               <span>{{ item.management_address || '—' }}</span>
-              <span>{{ item.device_type || '—' }}</span>
+              <span :title="item.identity_from_current_inventory ? '地址与类型来自当前设备台账' : undefined">{{ item.device_type || '—' }}</span>
               <span>{{ labels[item.status] }}</span>
               <span>{{ item.elapsed_ms === undefined ? '—' : `${(item.elapsed_ms / 1000).toFixed(2)} 秒` }}</span>
               <span>{{ resultSummary(item) }}</span>
@@ -126,6 +126,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
             <pre>{{ [item.message, item.warning_message].filter(Boolean).join('\n') }}</pre>
           </details>
           <dl>
+            <template v-if="item.identity_from_current_inventory"><dt>设备信息来源</dt><dd>当前设备台账</dd></template>
             <dt>设备 UUID</dt><dd>{{ item.device_uuid }}</dd>
             <dt>设备档案</dt><dd><RouterLink v-if="isFeatureEnabled('module.devices')" :to="{ name: 'device-detail', params: { deviceId: item.device_uuid } }" @click="open = false">打开设备档案</RouterLink></dd>
             <dt>开始时间</dt><dd>{{ item.started_at }}</dd>

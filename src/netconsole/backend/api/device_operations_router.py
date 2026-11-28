@@ -169,7 +169,7 @@ def cancel_device_schedule(request: Request, task_id: str) -> None:
 @router.get("/tasks/{task_id}/result")
 def device_task_result(request: Request, task_id: str) -> dict[str, object]:
     try:
-        return _service(request).result(_site(request), task_id)
+        return _service(request).result(_site(request), task_id, include_inventory=True)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="设备任务不存在") from exc
 

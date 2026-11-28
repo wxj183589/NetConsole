@@ -379,11 +379,33 @@ class DeviceTaskApplicationService:
             scheduled_id=record.task_id,
         )
 
-    def result(self, site: str, task_id: str) -> dict[str, object]:
+    def result(self, site: str, task_id: str, *, include_inventory: bool = False) -> dict[str, object]:
         snapshot = self.task_service.repository(site).get(task_id)
         if snapshot is None or snapshot.task_type != DEVICE_TASK_TYPE or snapshot.owner != DEVICE_TASK_OWNER:
             raise KeyError(task_id)
-        return dict(snapshot.result or {})
+        result = dict(snapshot.result or {})
+        items = result.get("items")
+        if not include_inventory or not isinstance(items, list):
+            return result
+        legacy_ids = {
+            str(item["device_uuid"])
+            for item in items
+            if item.get("device_uuid") and "management_address" not in item and "device_type" not in item
+        }
+        if not legacy_ids:
+            return result
+        inventory = DeviceRepository(Database(self.paths.site_db_path(site))).get_by_uuids(legacy_ids)
+        result["items"] = [
+            {
+                **item,
+                "management_address": inventory[str(item["device_uuid"])].primary_address,
+                "device_type": inventory[str(item["device_uuid"])].device_type,
+                "identity_from_current_inventory": True,
+            }
+            if str(item.get("device_uuid")) in inventory else item
+            for item in items
+        ]
+        return result
 
     def organizations(self, site: str) -> list[dict[str, str]]:
         facts = RailInfrastructureRepository(Database(self.paths.site_db_path(site))).read()

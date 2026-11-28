@@ -1166,7 +1166,7 @@ class JobCenterQueryService:
                 name,
                 result.get("size") or result.get("size_bytes"),
                 f"/api/config-collection/artifacts/{artifact_id}",
-                sha256=result.get("sha256"),
+                sha256=result.get("sha256") or result.get("hash"),
             )
         if owner == "web_file_management" and task_type == "file_management_download" and result.get("name"):
             name = JobCenterQueryService._artifact_display_name(result["name"])
