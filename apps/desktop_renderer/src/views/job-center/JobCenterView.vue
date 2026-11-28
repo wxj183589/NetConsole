@@ -68,10 +68,8 @@ const columns: NcTableColumn<TaskItem>[] = [
   { key: 'progress', label: '进度', valueType: 'percentage' },
   { key: 'site_name', label: '局点', valueType: 'text' },
   { key: 'device_name', label: '设备', valueType: 'name' },
-  { key: 'executor', label: 'Owner / 执行端', valueType: 'text', displayValue: (row) => `${row.owner || '—'} / ${row.executor}` },
   { key: 'started_time', label: '开始时间', valueType: 'datetime', displayValue: (row) => formatTaskDateTime(row.started_time || row.created_time) },
   { key: 'duration_seconds', label: '持续时间', valueType: 'duration', displayValue: (row) => formatDuration(row.duration_seconds) },
-  { key: 'session_id', label: 'Session', valueType: 'text' },
   { key: 'error_summary', label: '错误 / 告警', valueType: 'error', displayValue: (row) => row.error_summary ? '查看详情' : '—' },
   { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['详情', '执行结果'] },
 ]
@@ -322,7 +320,6 @@ function residentProgressLabel(task: TaskItem): string {
       <NcDataTable v-loading="loading" table-id="job-center-tasks" route-key="/tasks" :data="visibleTasks" :columns="columns" empty-text="暂无任务记录" height="calc(100vh - 390px)">
         <template #cell-task="{ row }">
           <strong class="cell-title">{{ row.name }}</strong>
-          <small class="cell-subtitle">{{ row.type }} · {{ row.id }}</small>
         </template>
         <template #cell-status="{ row }"><NcStatusTag :status="row.status" /></template>
         <template #cell-progress="{ row }">

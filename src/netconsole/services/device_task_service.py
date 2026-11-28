@@ -407,7 +407,7 @@ class DeviceTaskApplicationService:
             raise ValueError("请重新预览配置模板后生成")
         ids = list(dict.fromkeys(
             str(item["device_uuid"]) for item in result.get("items", [])
-            if item.get("device_uuid") and item.get("status") in {"failed", "partial"}
+            if item.get("device_uuid") and item.get("status") == "failed"
         ))
         if kind not in DEVICE_TASK_LABELS or not ids:
             raise ValueError("没有可重试的设备结果")
@@ -456,6 +456,8 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
         if device is None:
             return {**item, "status": "failed", "message": "设备不存在"}
         item["device_name"] = device.name
+        item["management_address"] = device.primary_address
+        item["device_type"] = device.device_type
         if kind == "upgrade_lab":
             context.structured_progress(kind, 0, len(ids), "校验模拟镜像", device_uuid=device_uuid)
             context.check_cancelled()
