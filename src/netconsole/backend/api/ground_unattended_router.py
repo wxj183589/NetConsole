@@ -135,7 +135,7 @@ def get_heartbeat_runtime(request: Request) -> HeartbeatRuntimeDTO:
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_feature("capability.ground_unattended.history_export"))],
 )
-def export_history(request: Request, payload: GroundHistoryExportRequestDTO, expected_site: str | None = None, output_format: Literal["csv", "json"] = "csv") -> RailTransitTaskDTO:
+def export_history(request: Request, payload: GroundHistoryExportRequestDTO, expected_site: str | None = None, output_format: Literal["csv", "json", "syslog_zip"] = "csv") -> RailTransitTaskDTO:
     site = _site_id(request)
     if expected_site is not None and expected_site != site:
         raise HTTPException(status_code=409, detail="局点已切换，请重新查询后再导出")

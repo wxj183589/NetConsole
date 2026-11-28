@@ -331,15 +331,18 @@ async function loadTimeline(cursor = '', pageIndex = 0): Promise<void> {
     }
   }
 }
-async function exportTimeline(format: 'csv' | 'json' = 'csv'): Promise<void> {
-  const filters = timelineFilters.value
+async function exportTimeline(format: 'csv' | 'json' | 'syslog_zip' = 'csv'): Promise<void> {
+  const run = selectedRun.value
+  const filters = format === 'syslog_zip'
+    ? run?.archive_status === 'READY' ? { run_id: run.run_id, data_type: 'syslog_raw' } : null
+    : timelineFilters.value
   const site = activeSiteContext.value?.siteId
   if (!filters || !site || timelineExporting.value || !isFeatureEnabled(historyExportFeature)) return
   timelineExporting.value = true
   try {
     await submitExportAfterDestinationSelected({
-      action: format === 'json' ? 'rail.ground_history_json' : 'rail.ground_history',
-      suggestedName: `ground_timeline_${filters.start_at.slice(0, 10)}.${format}`,
+      action: format === 'syslog_zip' ? 'rail.ground_archive_syslog' : format === 'json' ? 'rail.ground_history_json' : 'rail.ground_history',
+      suggestedName: format === 'syslog_zip' ? `ground_syslog_${run?.run_date}.zip` : `ground_timeline_${run?.run_date}.${format}`,
       context: filters,
       submit: () => startGroundHistoryExport(filters, site, format),
       taskId: (task) => task.task_id,
@@ -393,6 +396,7 @@ onBeforeUnmount(() => { stopRequests(); clearTimeline() })
       <el-button :loading="timelineLoading" @click="loadTimeline()">查询时间轴</el-button>
       <el-button v-if="isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!timelinePage?.items.length || !isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_history')" @click="exportTimeline()">导出 CSV</el-button>
       <el-button v-if="isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!timelinePage?.items.length || !isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_history_json')" @click="exportTimeline('json')">导出 JSON</el-button>
+      <el-button v-if="selectedRun.archive_status === 'READY' && isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_archive_syslog')" @click="exportTimeline('syslog_zip')">导出整次归档原始 Syslog</el-button>
     </div>
     <el-alert v-if="timelineError" :title="timelineError" type="error" :closable="false" />
     <section v-if="timelinePage" aria-label="历史时间轴">
