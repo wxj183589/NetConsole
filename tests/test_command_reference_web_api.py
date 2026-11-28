@@ -379,7 +379,12 @@ def test_command_reference_resource_error_never_exposes_absolute_path(
         "code": "COMMAND_REFERENCE_RESOURCE_UNAVAILABLE",
         "message": "命令说明资源暂时不可用",
     }
-    assert private_path not in response.text
-    assert logged == [
+    assert private_path not in str(response.json())
+    assert all(private_path not in entry for entry in logged)
+    resource_errors = [entry for entry in logged if entry.startswith("COMMAND_REFERENCE_RESOURCE_FAILED ")]
+    assert resource_errors == [
         "COMMAND_REFERENCE_RESOURCE_FAILED code=COMMAND_REFERENCE_RESOURCE_UNAVAILABLE type=OSError"
     ]
+    request_errors = [entry for entry in logged if entry.startswith("API_REQUEST_FAILED ")]
+    assert len(request_errors) == 1
+    assert "method=GET path=/command-reference status=503 " in request_errors[0]

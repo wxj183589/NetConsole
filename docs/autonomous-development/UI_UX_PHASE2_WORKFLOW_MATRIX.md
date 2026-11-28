@@ -13,4 +13,4 @@
 | 删除设备 | BLOCKED | 隔离操作收到 `ASSET_DELETION_NOT_AUTHORIZED`，测试设备保留 |
 | 配置下发、实机固件与全部高级操作 | NOT VERIFIED | 未执行未经授权的设备写入；正式安装与发布不在本阶段范围 |
 
-[设备工作流](../../../reports/tests/legacy-ui-ux-phase2/DEVICE-WORKFLOW.md) · [无线轨交工作流](../../../reports/tests/legacy-ui-ux-phase2/rail-workflow-verification.md) · [文件上传](../../../reports/tests/legacy-ui-ux-phase2/sftp-loopback.png) · [日志详情](../../../reports/tests/legacy-ui-ux-phase2/log-workflow.png)
+设备工作流（Workspace 路径 `reports/tests/legacy-ui-ux-phase2/DEVICE-WORKFLOW.md`） · 无线轨交工作流（Workspace 路径 `reports/tests/legacy-ui-ux-phase2/rail-workflow-verification.md`） · 文件上传（Workspace 路径 `reports/tests/legacy-ui-ux-phase2/sftp-loopback.png`） · 日志详情（Workspace 路径 `reports/tests/legacy-ui-ux-phase2/log-workflow.png`）

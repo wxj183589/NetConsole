@@ -283,7 +283,7 @@ def test_monitoring_windows_count_actual_samples_without_warmup_or_downsample_lo
     path.write_text("\n".join(json.dumps(item) for item in samples) + "\n", encoding="utf-8")
     repository.upsert_raw_file({"file_id": "raw-monitor", "run_id": "run-window", "train_id": "T1", "device_uuid": "mr-1", "mr_role": "CT", "data_type": "ping", "relative_path": "fixture-ping.ndjson", "start_time": "2026-11-07T11:00:00Z", "end_time": end.isoformat(), "record_count": len(samples), "size_bytes": path.stat().st_size, "status": "CLOSED"})
     with TestClient(app) as client:
-        response = client.get("/api/rail-transit/ground-unattended/mr/mr-1/monitoring", params={"run_id": "run-window", "start_time": "2026-11-07T11:59:00Z", "end_time": end.isoformat()})
+        response = client.get("/api/rail-transit/ground-unattended/mr/mr-1/monitoring", params={"run_id": "run-window", "start_time": (end - timedelta(hours=1)).isoformat(), "end_time": end.isoformat()})
     assert response.status_code == 200, response.text
     payload = response.json()
     assert payload["series"]["window_statistics"]["1"] == {"sent_count": 2, "lost_count": 1, "loss_rate_percent": 50.0}

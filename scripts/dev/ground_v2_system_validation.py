@@ -365,6 +365,8 @@ class Harness:
                 metrics.flush()
                 if electron.poll() is not None or heartbeat.get("runtime", {}).get("target_count") != 200:
                     raise RuntimeError("Owned Electron exited or heartbeat lost targets")
+                if not all(health.get(name) for name in ("udp_running", "receiver_alive", "writer_alive", "parser_alive")):
+                    raise RuntimeError("Ground Syslog pipeline stopped before the sampling window ended")
                 time.sleep(min(10, max(0, self.args.seconds - (time.monotonic() - self.started))))
         self.summary["continuous_elapsed_seconds"] = time.monotonic() - self.started
         self.stop_udp.set()
@@ -374,15 +376,7 @@ class Harness:
         self.summary["final_health_before_stop"] = self.api("/health")
         self.summary["final_heartbeat"] = self.api("/heartbeat?page_size=200")
         self.summary["quick_ping_stop"] = self.api(f"/quick-ping/{quick['run_id']}/stop", "POST")
-        try:
-            self.summary["stop"] = self.api("/stop", "POST")
-        except RuntimeError as exc:
-            # The visible Electron GUI may have already stopped Ground while
-            # this harness is still sampling. Treat that explicit idempotent
-            # end state as evidence, but keep all other stop failures fatal.
-            if "RUN_NOT_ACTIVE" not in str(exc):
-                raise
-            self.summary["stop"] = {"accepted": False, "already_stopped_by_ui": True, "detail": str(exc)}
+        self.summary["stop"] = self.api("/stop", "POST")
         # FINALIZING is still active: accepting it previously hid blocked
         # writers and allowed shutdown to race the resource drain.
         self.wait(lambda: not self.api("/status").get("active_run_id"), 90)
@@ -396,6 +390,10 @@ class Harness:
         }
         if final_health.get("udp_running") or final_health.get("receiver_alive") or final_health.get("writer_alive") or final_health.get("parser_alive"):
             raise RuntimeError("Ground stop left Syslog pipeline resources active")
+        if final_health.get("compression_worker_alive"):
+            raise RuntimeError("Ground stop left the compression worker active")
+        if any(final_health.get(name, 0) for name in ("raw_writer_queue_length", "parser_queue_size", "database_pending_count")):
+            raise RuntimeError("Ground stop left work in a Syslog queue")
         if resident.get("target_count") != 200 or resident.get("process_count", 0) <= 0:
             raise RuntimeError("Ground stop did not preserve resident Heartbeat")
         self.summary["status"] = "COMPLETED"
