@@ -416,7 +416,7 @@ class DeviceTaskApplicationService:
             for node in facts.nodes if node["kind"] != "section"
         ]
 
-    def retry(self, site: str, task_id: str) -> DeviceTaskReference:
+    def retry(self, site: str, task_id: str, *, device_uuid: str | None = None) -> DeviceTaskReference:
         site = SiteManager(self.paths).validate_site_name(site)
         snapshot = self.task_service.repository(site).get(task_id)
         if snapshot is None or snapshot.task_type != DEVICE_TASK_TYPE or snapshot.owner != DEVICE_TASK_OWNER:
@@ -431,6 +431,10 @@ class DeviceTaskApplicationService:
             str(item["device_uuid"]) for item in result.get("items", [])
             if item.get("device_uuid") and item.get("status") == "failed"
         ))
+        if device_uuid is not None:
+            if device_uuid not in ids:
+                raise ValueError("只能重试原任务中执行失败的设备")
+            ids = [device_uuid]
         if kind not in DEVICE_TASK_LABELS or not ids:
             raise ValueError("没有可重试的设备结果")
         repository = DeviceRepository(Database(self.paths.site_db_path(site)))

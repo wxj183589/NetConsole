@@ -52,12 +52,12 @@ async function load(): Promise<void> {
   }
 }
 
-async function retry(): Promise<void> {
+async function retry(deviceUuid?: string): Promise<void> {
   if (busy.value || !hasRetry.value || !resultSite || resultSite !== activeSiteContext.value?.siteId) return
   busy.value = true
   error.value = ''
   try {
-    const result = await retryDeviceTask(props.taskId, resultSite)
+    const result = await retryDeviceTask(props.taskId, resultSite, deviceUuid)
     open.value = false
     emit('submitted', result.task_id)
   } catch (cause) {
@@ -121,6 +121,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
               <span>{{ resultSummary(item) }}</span>
             </span>
           </template>
+          <el-button v-if="item.status === 'failed' && isFeatureEnabled('module.devices')" :disabled="busy" @click="retry(item.device_uuid)">重试此设备</el-button>
           <details v-if="item.message || item.warning_message">
             <summary>错误与告警详情</summary>
             <pre>{{ [item.message, item.warning_message].filter(Boolean).join('\n') }}</pre>
@@ -172,7 +173,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
             </el-dropdown-menu>
           </template>
         </el-dropdown>
-        <el-button v-if="hasRetry && isFeatureEnabled('module.devices')" type="primary" :loading="busy" @click="retry">重试失败设备</el-button>
+        <el-button v-if="hasRetry && isFeatureEnabled('module.devices')" type="primary" :loading="busy" @click="retry()">重试失败设备</el-button>
       </div>
     </template>
   </el-dialog>

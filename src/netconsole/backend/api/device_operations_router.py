@@ -186,12 +186,14 @@ def export_device_task(request: Request, task_id: str, format: str | None = None
 
 @router.post("/tasks/{task_id}/retry", response_model=DeviceTaskReference, status_code=202,
              dependencies=[Depends(require_feature("module.devices"))])
-def retry_device_task(request: Request, task_id: str, expected_site: str = "") -> DeviceTaskReference:
+def retry_device_task(
+    request: Request, task_id: str, expected_site: str = "", device_uuid: str | None = None,
+) -> DeviceTaskReference:
     service = _service(request)
     site = _site(request, expected_site)
     try:
         _require_task_kind(request, service.result(site, task_id).get("kind"))
-        return service.retry(site, task_id)
+        return service.retry(site, task_id, device_uuid=device_uuid)
     except TaskResourceConflictError as exc:
         raise HTTPException(status_code=409, detail="已有设备任务正在处理一个或多个目标") from exc
     except KeyError as exc:

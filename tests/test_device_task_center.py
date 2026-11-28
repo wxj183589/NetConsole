@@ -255,6 +255,16 @@ def test_task_executes_registered_worker_and_retries_failed_device(runtime, monk
     assert retry.retry_of_task_id == task_id
     assert retry.params["device_uuids"] == [sw_b.device_uuid]
 
+    retry_path = f"/device-operations/tasks/{task_id}/retry"
+    assert client.post(retry_path, params={"device_uuid": sw_a.device_uuid}).status_code == 422
+    assert client.post(retry_path, params={"device_uuid": sw_b.device_uuid}).status_code == 409
+    adapter.complete(retry.job_id, {"kind": "version", "items": [result["items"][1]]})
+    response = client.post(retry_path, params={"device_uuid": sw_b.device_uuid})
+    assert response.status_code == 202
+    selected_retry = adapter.jobs[response.json()["task_id"]]
+    assert selected_retry.retry_of_task_id == task_id
+    assert selected_retry.params["device_uuids"] == [sw_b.device_uuid]
+
 
 @pytest.mark.parametrize(("target_count", "fail", "business_status"), [
     (1, False, "SUCCESS"),

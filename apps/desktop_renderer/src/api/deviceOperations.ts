@@ -162,8 +162,11 @@ export function getDeviceTaskResult(id: string): Promise<DeviceTaskResult> {
   return apiRequest(`${root}/tasks/${encodeURIComponent(id)}/result`)
 }
 
-export function retryDeviceTask(id: string, expectedSite = ''): Promise<DeviceTaskReference> {
-  return post(`/tasks/${encodeURIComponent(id)}/retry` + (expectedSite ? `?expected_site=${encodeURIComponent(expectedSite)}` : ''))
+export function retryDeviceTask(id: string, expectedSite = '', deviceUuid?: string): Promise<DeviceTaskReference> {
+  const query = new URLSearchParams()
+  if (expectedSite) query.set('expected_site', expectedSite)
+  if (deviceUuid) query.set('device_uuid', deviceUuid)
+  return post(`/tasks/${encodeURIComponent(id)}/retry` + (query.size ? `?${query}` : ''))
 }
 
 export function listTaskOrganizations(): Promise<{ uid: string; name: string; parent_uid: string }[]> {
