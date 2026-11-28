@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import base64
 import json
 import zipfile
 from datetime import datetime, timedelta
@@ -32,7 +33,7 @@ from netconsole.services.ground_unattended.application_service import (
 from netconsole.services.ground_unattended.identity import (
     encode_ping_query_identity,
 )
-from netconsole.services.ground_unattended.history_export import export_ground_archive_syslog
+from netconsole.services.ground_unattended.history_export import export_ground_archive_syslog, export_ground_history_json
 from netconsole.services.ground_unattended.raw_query import (
     GroundRawQueryError,
     GroundRawStreamQueryService,
@@ -129,8 +130,22 @@ def test_ready_archive_is_queryable_and_mixed_sources_are_deduplicated(
 
     inspection = query.archive_reader.inspect_archive(archive_result.archive_id)
     with zipfile.ZipFile(inspection.path) as archive:
+        original = archive.read("fleet_ping/ping-a.jsonl")
         first.parent.mkdir(parents=True, exist_ok=True)
-        first.write_bytes(archive.read("fleet_ping/ping-a.jsonl"))
+        first.write_bytes(original)
+    exported = tmp_path / "heartbeat.json"
+    payload = {
+        "site_id": "site-a", "db_path": str(repository.db_path), "raw_records": True,
+        "filters": {"run_id": run_id, "data_type": "heartbeat", "mr_id": "mr-ct",
+                    "end_at": "2026-07-25T08:00:00+08:00"},
+    }
+    assert export_ground_history_json(exported, payload) == 1
+    evidence = json.loads(exported.read_text(encoding="utf-8"))["items"][0]["details"]
+    assert evidence["source_path"] == "fleet_ping/ping-a.jsonl"
+    assert base64.b64decode(evidence["raw_record_base64"]) == original
+    payload["filters"]["mr_id"] = "unknown"
+    with pytest.raises(ValueError, match="NOT AVAILABLE"):
+        export_ground_history_json(exported, payload)
     mixed_result = query.ping_series(run_id=run_id)
     assert mixed_result["raw_sample_count"] == 2
     assert mixed_result["diagnostics"]["source_kind"] == "MIXED"
