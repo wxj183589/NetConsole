@@ -12,4 +12,4 @@
 
 SQL 按 task_id 查询在两线路均命中主键索引 `sqlite_autoindex_task_snapshots_1`。采样只涵盖 SQL 盘点，表级 COUNT 与时间范围统计不纳入应用首屏。HZL10 的 Ground 常规 Ping 行数与时间范围查询本次约 142 ms，MESH 约 829 ms。阶段保留现有数据库索引。重复冷启动、内存/CPU 长测和更大负载尚未达到完整验收口径。
 
-[首页前测](../../../reports/tests/legacy-ui-ux-phase3/hz9-home-before.json) · [台账前测](../../../reports/tests/legacy-ui-ux-phase3/hz9-before.json) · [十二页后测](../../../reports/tests/legacy-ui-ux-phase3/hz9-after.json) · [采样脚本](../../../reports/tests/legacy-ui-ux-phase3/profile.cjs) · [SQL](../../../reports/tests/legacy-ui-ux-phase3/sql-inventory.txt)
+首页前测（Workspace 路径 `reports/tests/legacy-ui-ux-phase3/hz9-home-before.json`） · 台账前测（Workspace 路径 `reports/tests/legacy-ui-ux-phase3/hz9-before.json`） · 十二页后测（Workspace 路径 `reports/tests/legacy-ui-ux-phase3/hz9-after.json`） · 采样脚本（Workspace 路径 `reports/tests/legacy-ui-ux-phase3/profile.cjs`） · SQL（Workspace 路径 `reports/tests/legacy-ui-ux-phase3/sql-inventory.txt`）

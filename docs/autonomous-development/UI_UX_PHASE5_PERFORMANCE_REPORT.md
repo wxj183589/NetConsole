@@ -8,4 +8,4 @@
 
 回环采集持续 1,800 秒，发送 175,840 条 UDP 消息。175 个资源样本记录的队列长度、丢弃计数及原始写入失败计数峰值均为零。Python 合计 RSS 峰值约 282 MB，Electron 进程组合计约 734 MB。以单核计的组内 CPU 采样峰值分别约 54% 和 32%。Ground 停止后仍有 200 个常驻目标、7 个探测进程。Electron 退出码 0，所属进程残留 0。混合采样未覆盖持续设备任务执行、队列积压以及完整 30 分钟的页面轮换。
 
-[采集结果](../../../test-data/NetConsole/phase5-live-resident-20261128/summary.json) · [进程样本](../../../test-data/NetConsole/phase5-live-resident-20261128/metrics.ndjson) · [Renderer 样本](../../../reports/tests/legacy-ui-ux-phase5/mixed-ui.ndjson)
+采集结果（Workspace 路径 `test-data/NetConsole/phase5-live-resident-20261128/summary.json`） · 进程样本（Workspace 路径 `test-data/NetConsole/phase5-live-resident-20261128/metrics.ndjson`） · Renderer 样本（Workspace 路径 `reports/tests/legacy-ui-ux-phase5/mixed-ui.ndjson`）

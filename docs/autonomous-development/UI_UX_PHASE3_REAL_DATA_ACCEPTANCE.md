@@ -16,4 +16,4 @@
 | 任务 | 4 条任务快照 | 66 条任务快照 |
 | 日志 | 隔离运行日志页可进入，历史业务分类未逐条核验 | 同左 |
 
-所有计数、可识别时间列的范围、数据库字节数和抽样耗时见 [SQL 原始记录](../../../reports/tests/legacy-ui-ux-phase3/sql-inventory.txt)。档案的现有对端 UUID 为空，未通过名称猜测关系。[HZL9 档案](../../../reports/tests/legacy-ui-ux-phase3/HZL9-DEVICE-ARCHIVE.md)
+所有计数、可识别时间列的范围、数据库字节数和抽样耗时见 SQL 原始记录（Workspace 路径 `reports/tests/legacy-ui-ux-phase3/sql-inventory.txt`）。档案的现有对端 UUID 为空，未通过名称猜测关系。HZL9 档案（Workspace 路径 `reports/tests/legacy-ui-ux-phase3/HZL9-DEVICE-ARCHIVE.md`）
