@@ -175,9 +175,9 @@ def device_task_result(request: Request, task_id: str) -> dict[str, object]:
 
 
 @router.post("/tasks/{task_id}/exports", status_code=202)
-def export_device_task(request: Request, task_id: str) -> dict[str, str]:
+def export_device_task(request: Request, task_id: str, format: str | None = None) -> dict[str, str]:
     try:
-        return request.app.state.device_task_export_service.start(_site(request), task_id)
+        return request.app.state.device_task_export_service.start(_site(request), task_id, format)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="设备任务不存在") from exc
     except ValueError as exc:

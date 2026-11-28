@@ -14,6 +14,14 @@ const TEXT_MEDIA_TYPES = ['text/plain', 'text/markdown']
 export const userSelectedExportDefinitions = {
   'devices.csv': csvDefinition('devices', '设备清单'),
   'devices.task_results': xlsxDefinition('devices', '设备任务结果'),
+  'devices.task_results_csv': csvDefinition('devices', '设备任务结果'),
+  'devices.task_results_json': {
+    module: 'devices',
+    label: '设备任务结果',
+    filters: [{ name: 'JSON 文件', extensions: ['json'] }],
+    artifactExtensions: ['json'],
+    artifactMediaTypes: ['application/json'],
+  },
   'devices.generated_config': textDefinition('devices', '待审阅配置', 'txt'),
   'devices.template': csvDefinition('devices', '设备导入模板'),
   'devices.securecrt': zipDefinition('devices', 'SecureCRT 会话'),
