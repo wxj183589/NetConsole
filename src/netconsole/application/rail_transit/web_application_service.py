@@ -2916,9 +2916,9 @@ class RailTransitWebApplicationService:
             raise RailTransitWebError("INVALID_HISTORY_FORMAT", "历史导出格式无效")
         if output_format == "syslog_zip" and (
             not filters.get("run_id") or filters.get("data_type") != "syslog_raw"
-            or any(filters.get(key) for key in ("start_at", "end_at", "train_id", "mr_id", "mr_role", "event_type"))
+            or any(filters.get(key) for key in ("train_id", "mr_id", "mr_role", "event_type"))
         ):
-            raise RailTransitWebError("INVALID_HISTORY_FILTER", "原始 Syslog 导出需要指定完整归档运行")
+            raise RailTransitWebError("INVALID_HISTORY_FILTER", "原始 Syslog 导出需要指定归档运行，可按接收时间筛选")
         artifact_type = "zip" if output_format == "syslog_zip" else output_format
         task_id = f"rail-export-{uuid4().hex}"
         reservation = self.artifact_store.reserve(

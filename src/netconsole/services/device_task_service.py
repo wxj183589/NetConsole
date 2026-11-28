@@ -618,17 +618,20 @@ def _collect_device(
 
     def execute(connection, target):
         responses: dict[str, str] = {}
+        command_timeout = max(5, min(120, int(context.params.get("command_timeout") or 40)))
         for command in commands:
             context.check_cancelled()
             response = safe_send_command_with_paging(
                 connection, command, encoding=target.encoding,
-                command_timeout=max(5, min(120, int(context.params.get("command_timeout") or 40))),
+                command_timeout=command_timeout, idle_timeout=min(10, command_timeout / 2),
                 max_pages=32, max_output_bytes=128_000, cancel_check=context.should_cancel,
             ).output
             responses[command] = "" if device_cli_output_is_unsupported(device, response) else response.strip()
         return responses
 
-    responses = run_netmiko_with_retry(device, execute, paths=context.paths, site_id=site)
+    responses = run_netmiko_with_retry(
+        device, execute, paths=context.paths, site_id=site, check_cancelled=context.check_cancelled,
+    )
     context.check_cancelled()
     if kind == "lldp":
         from netconsole.parsers.h3c.lldp_parser import parse_lldp_neighbors

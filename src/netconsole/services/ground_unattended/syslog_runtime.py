@@ -1477,6 +1477,9 @@ class SyslogUdpReceiver:
                 "alive_thread_names": alive,
                 "queue_empty": self._queue.empty(),
                 "queue_length": self._queue.qsize(),
+                "parser_queue_length": self._parser_queue.qsize(),
+                "parser_spool_count": self._parser_spool_count,
+                "database_pending_count": len(self._event_batch),
                 "closed_file_count": closed_file_count,
                 "received_count": self._received_count,
                 "dropped_count": self._dropped_count,
@@ -2159,7 +2162,12 @@ class SyslogUdpReceiver:
             return None
 
     def _process_loop(self) -> None:
-        while not self._stop.is_set() or not self._parser_queue.empty() or self._parser_spool_count:
+        while (
+            not self._stop.is_set()
+            or (self._writer_thread is not None and self._writer_thread.is_alive())
+            or not self._parser_queue.empty()
+            or self._parser_spool_count
+        ):
             # Consume disk backlog immediately; waiting on an empty memory
             # queue first throttles spool recovery to only a few records/sec.
             from_memory = False
@@ -2799,31 +2807,25 @@ class SyslogUdpReceiver:
                     if parse_to_commit is not None:
                         pending_parse_to_commit.append(parse_to_commit)
             event["details"] = details
+        event_details_by_record = {}
+        for event in events:
+            key = (str(event.get("raw_file_id") or ""), event.get("raw_line_number"))
+            event_details_by_record.setdefault(key, event["details"])
         for item in timeline:
             details = dict(item.get("details") or {})
             raw_file_id = str(details.get("raw_file_id") or "")
-            raw_line_number = details.get("raw_line_number")
-            for event in events:
-                if (
-                    raw_file_id
-                    and raw_file_id == str(event.get("raw_file_id") or "")
-                    and raw_line_number == event.get("raw_line_number")
-                ):
-                    event_details = dict(event.get("details") or {})
-                    details.update(
-                        {
-                            key: event_details[key]
-                            for key in (
-                                "raw_persist_time",
-                                "parse_complete_time",
-                                "position_commit_time",
-                                "position_latency_ms",
-                            )
-                            if key in event_details
-                        }
-                    )
-                    item["details"] = details
-                    break
+            if not raw_file_id:
+                continue
+            event_details = event_details_by_record.get((raw_file_id, details.get("raw_line_number")))
+            if event_details is not None:
+                details.update(
+                    {
+                        key: event_details[key]
+                        for key in ("raw_persist_time", "parse_complete_time", "position_commit_time", "position_latency_ms")
+                        if key in event_details
+                    }
+                )
+                item["details"] = details
         for device_uuid, state in position_states.items():
             event_source = str(state.get("last_event_time_source") or "")
             latency = _position_latency_ms(

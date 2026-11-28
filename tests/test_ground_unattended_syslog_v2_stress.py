@@ -45,6 +45,37 @@ def _receiver(tmp_path: Path, *, tcp_enabled: bool = False) -> SyslogUdpReceiver
     return receiver
 
 
+def test_parser_waits_for_writer_during_stop(tmp_path, monkeypatch):
+    receiver = _receiver(tmp_path)
+    writer_entered = threading.Event()
+    release_writer = threading.Event()
+    build_record = receiver._build_raw_record
+
+    def delayed_build(envelope):
+        writer_entered.set()
+        assert release_writer.wait(3)
+        return build_record(envelope)
+
+    monkeypatch.setattr(receiver, "_build_raw_record", delayed_build)
+    result = {}
+    stopper = threading.Thread(target=lambda: result.update(receiver.stop()))
+    try:
+        receiver._enqueue_tcp_frame(b"<13>test", ("127.0.0.1", 12345))
+        assert writer_entered.wait(2)
+        stopper.start()
+        assert receiver._stop.wait(2)
+        receiver._process_thread.join(timeout=0.2)
+        assert receiver._process_thread.is_alive()
+    finally:
+        release_writer.set()
+        if stopper.ident is not None:
+            stopper.join(timeout=6)
+        else:
+            receiver.stop()
+    assert result["success"], result
+    assert receiver.health_snapshot()["parsed"] == 1
+
+
 def test_ground_syslog_tcp_and_udp_share_one_persistence_pipeline(tmp_path, caplog):
     receiver = _receiver(tmp_path, tcp_enabled=True)
     host, port_text = receiver.health_snapshot()["tcp_listen_address"].split(":")
