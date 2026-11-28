@@ -6,6 +6,7 @@ import gzip
 import json
 import queue
 import socket
+import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
@@ -74,6 +75,18 @@ def test_parser_waits_for_writer_during_stop(tmp_path, monkeypatch):
             receiver.stop()
     assert result["success"], result
     assert receiver.health_snapshot()["parsed"] == 1
+
+
+def test_compression_registration_has_bounded_sqlite_lock_wait(tmp_path):
+    path = tmp_path / "index.sqlite"
+    repository = GroundUnattendedRepository(path, site_id="site-a")
+    with sqlite3.connect(path) as locker:
+        assert locker.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        locker.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            repository.register_raw_gzip("test-file", "test-file.gz")
+        assert time.monotonic() - started < 3
 
 
 def test_ground_syslog_tcp_and_udp_share_one_persistence_pipeline(tmp_path, caplog):

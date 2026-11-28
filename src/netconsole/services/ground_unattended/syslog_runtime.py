@@ -292,7 +292,7 @@ class RawCompressionWorker:
                         self._compress(values, path)
                         break
                     except Exception:
-                        if attempt == 2:
+                        if attempt == 2 or self._stop.is_set():
                             raise
                         self._stop.wait(0.05 * (attempt + 1))
             except Exception as exc:  # pragma: no cover - defensive worker boundary

@@ -1212,6 +1212,7 @@ class GroundUnattendedRepository:
 
     def initialize(self) -> None:
         with self._connection() as conn:
+            initialize_sqlite_wal(conn)
             conn.executescript(SCHEMA)
             self._migrate_multiple_same_day_runs(conn)
             self._ensure_columns(conn, "ground_unattended_profiles", _PROFILE_MIGRATION_COLUMNS)
@@ -3943,7 +3944,7 @@ class GroundUnattendedRepository:
         return result
 
     def register_raw_gzip(self, file_id: str, relative_path: str) -> bool:
-        with self._transaction() as conn:
+        with self._transaction(busy_timeout_ms=500) as conn:
             cursor = conn.execute(
                 "UPDATE ground_unattended_raw_files SET gzip_path=?, updated_at=? "
                 "WHERE site_id=? AND file_id=? AND status='CLOSED' "
@@ -6243,7 +6244,7 @@ class GroundUnattendedRepository:
         return payload
 
     @contextmanager
-    def _connection(self) -> Iterator[sqlite3.Connection]:
+    def _connection(self, *, busy_timeout_ms: int = 10_000) -> Iterator[sqlite3.Connection]:
         if self.read_only:
             with self._read_connection() as conn:
                 yield conn
@@ -6255,14 +6256,12 @@ class GroundUnattendedRepository:
             conn.set_trace_callback(self._trace_transaction_sql)
         configure_sqlite_connection(
             conn,
-            busy_timeout_ms=10_000,
+            busy_timeout_ms=busy_timeout_ms,
             foreign_keys=True,
             temp_store_memory=True,
         )
-        # Keep WAL for write paths; read-only endpoints use _read_connection
-        # and must not execute this PRAGMA as a side effect.
-        initialize_sqlite_wal(conn)
         try:
+            conn.execute("PRAGMA synchronous = NORMAL")
             yield conn
             conn.commit()
         finally:
@@ -6282,13 +6281,13 @@ class GroundUnattendedRepository:
             conn.close()
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _transaction(self, *, busy_timeout_ms: int = 10_000) -> Iterator[sqlite3.Connection]:
         observed = self._observe_transactions
         started = time.perf_counter() if observed else 0.0
         changed = 0
         rolled_back = False
         try:
-            with self._connection() as conn:
+            with self._connection(busy_timeout_ms=busy_timeout_ms) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 changed_before = conn.total_changes
                 if observed:
