@@ -32,6 +32,7 @@ from netconsole.services.ground_unattended.application_service import (
 from netconsole.services.ground_unattended.identity import (
     encode_ping_query_identity,
 )
+from netconsole.services.ground_unattended.history_export import export_ground_archive_syslog
 from netconsole.services.ground_unattended.raw_query import (
     GroundRawQueryError,
     GroundRawStreamQueryService,
@@ -40,6 +41,44 @@ from netconsole.services.ground_unattended.raw_query import (
 
 START = "2026-07-25T07:00:00+08:00"
 END = "2026-07-25T23:00:00+08:00"
+
+
+def test_raw_syslog_export_preserves_bytes_and_reports_provenance(tmp_path: Path) -> None:
+    _, repository, run_id = _setup_run(tmp_path)
+    source = repository.db_path.parent / "archives" / "source.zip"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    entry = "realtime/syslog/原始.jsonl"
+    selected = '{"receive_time":"2026-07-25T08:00:00+08:00","message":"测试"}\r\n'.encode()
+    original = selected + b'{"receive_time":"2026-07-25T09:00:00+08:00"}\nunknown'
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr(entry, original)
+    _register_archive(repository, source, run_id=run_id)
+    repository.upsert_raw_file({
+        "file_id": "syslog-id", "run_id": run_id, "data_type": "syslog",
+        "relative_path": f"active/2026-07-25/{entry}", "archive_status": "ARCHIVED",
+        "status": "CLOSED", "record_count": 3, "start_time": START, "end_time": END,
+    })
+    for data, bounds, missing_time in (
+        (original, {}, 0),
+        (selected, {"start_at": "2026-07-25T00:00:00Z", "end_at": "2026-07-25T00:00:00Z"}, 1),
+    ):
+        target = tmp_path / "导出.zip"
+        expected_count = 1 if bounds else 3
+        assert export_ground_archive_syslog(target, {
+            "site_id": repository.site_id, "db_path": str(repository.db_path),
+            "filters": {"run_id": run_id, **bounds},
+        }) == expected_count
+        with zipfile.ZipFile(target) as archive:
+            assert archive.testzip() is None
+            assert archive.read(entry) == data
+            manifest = json.loads(archive.read("export-manifest.json"))
+            assert manifest["run_id"] == run_id
+            assert manifest["source_archive_sha256"] == _sha256(source)
+            assert manifest["members"] == [{
+                "path": entry, "file_id": "syslog-id", "source_line_count": 3,
+                "exported_line_count": expected_count, "missing_time_count": missing_time,
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }]
 
 
 def test_ready_archive_is_queryable_and_mixed_sources_are_deduplicated(
