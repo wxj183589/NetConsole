@@ -911,6 +911,22 @@ def test_config_fake_handlers_complete_save_delete_export_recovery_failure_and_c
     assert diff_status.result["size"] == diff_path.stat().st_size
     assert str(paths.data_root) not in json.dumps(diff_status.model_dump(), ensure_ascii=False)
 
+    for export_format in ("txt", "json", "versions"):
+        task = service.submit_diff_export("demo", int(running.id), int(saved.id), export_format)
+        status = service.get_task("demo", task.id)
+        assert status is not None and status.status == TaskState.COMPLETED.value
+        path, name = service.open_artifact("demo", str(status.result["artifact_id"]))
+        if export_format == "txt":
+            assert name.endswith(".txt")
+            assert path.read_text(encoding="utf-8") == diff_text
+            continue
+        assert name.endswith(".json")
+        document = json.loads(path.read_text(encoding="utf-8"))
+        assert document["left"]["id"] == running.id
+        assert document["left"]["file_sha256"]
+        assert document["left"]["content_sha256"] == running.hash
+        assert ("diff" in document) == (export_format == "json")
+
     zip_task = service.submit_snapshots_export("demo", [int(running.id), int(saved.id), int(running.id)])
     zip_status = service.get_task("demo", zip_task.id)
     assert zip_status is not None and zip_status.status == TaskState.COMPLETED.value

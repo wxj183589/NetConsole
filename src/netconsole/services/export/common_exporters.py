@@ -152,10 +152,26 @@ def export_config_diff_text(path: Path, payload: Mapping[str, Any], progress: Pr
     _emit(progress, "config_diff", 0, 1, "正在生成配置差异")
     _check_cancel(should_cancel)
     database = Database(Path(str(payload.get("db_path") or "")))
-    repository = ConfigSnapshotRepository(database)
+    repository = ConfigSnapshotRepository(database, ensure_schema=False)
     service = ConfigLifecycleService(str(payload.get("site_name") or ""), database, _path_resolver_from_payload(payload), repository)
     left = repository.get(int(payload.get("left_snapshot_id") or 0))
     right = repository.get(int(payload.get("right_snapshot_id") or 0))
+    export_format = str(payload.get("export_format") or "diff")
+    if export_format in {"json", "versions"}:
+        from dataclasses import asdict
+
+        document = {
+            "schema_version": 1,
+            "left": service.snapshot_version_metadata(left),
+            "right": service.snapshot_version_metadata(right),
+        }
+        if export_format == "json":
+            diff = service.compare_snapshots(left, right)
+            document["diff"] = asdict(diff)
+            document["counts"] = {kind: len(getattr(diff, kind)) for kind in ("added", "removed", "modified")}
+        path.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _emit(progress, "config_diff", 1, 1, "配置导出完成")
+        return 1
     diff = service.compare_snapshots(left, right)
     path.write_text(diff.raw_diff, encoding="utf-8")
     _emit(progress, "config_diff", 1, 1, "配置差异导出完成")
