@@ -1582,33 +1582,45 @@ class GroundUnattendedApplicationService:
             "USER_STOP_AND_ARCHIVE" if archive else "USER_NORMAL_STOP"
         )
         stop_reason = "用户请求停止并归档" if archive else "用户请求正常停止"
-        operation, created = self.repository.create_active_operation_if_absent(
-            {
-                "operation_id": operation_id,
-                "site_id": self.site_id,
-                "run_id": run_id,
-                "operation_type": "STOP_AND_ARCHIVE" if archive else "STOP",
-                "operation_state": "PENDING",
-                "operation_stage": "STOP_REQUESTED",
-                "progress_percent": 0,
-                "message": (
-                    "停止并归档请求已提交"
-                    if archive
-                    else "正常停止请求已提交"
-                ),
-                "stop_trigger": stop_trigger,
-                "stop_reason": stop_reason,
-                "requested_by": "local_user",
-                "request_id": request_id,
-                "previous_state": str(run.get("state") or ""),
-                "next_state": "STOPPING",
-                "triggered_at": now,
-                "started_at": now,
-                "updated_at": now,
-            },
-            run_state="STOPPING",
-            requested_action="stop_and_archive" if archive else "stop",
-        )
+        values = {
+            "operation_id": operation_id,
+            "site_id": self.site_id,
+            "run_id": run_id,
+            "operation_type": "STOP_AND_ARCHIVE" if archive else "STOP",
+            "operation_state": "PENDING",
+            "operation_stage": "STOP_REQUESTED",
+            "progress_percent": 0,
+            "message": (
+                "停止并归档请求已提交"
+                if archive
+                else "正常停止请求已提交"
+            ),
+            "stop_trigger": stop_trigger,
+            "stop_reason": stop_reason,
+            "requested_by": "local_user",
+            "request_id": request_id,
+            "previous_state": str(run.get("state") or ""),
+            "next_state": "STOPPING",
+            "triggered_at": now,
+            "started_at": now,
+            "updated_at": now,
+        }
+        try:
+            operation, created = self.repository.create_active_operation_if_absent(
+                values,
+                run_state="STOPPING",
+                requested_action="stop_and_archive" if archive else "stop",
+            )
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) not in (
+                sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+            ):
+                raise
+            raise GroundUnattendedError(
+                "GROUND_STOP_STORAGE_BUSY",
+                "数据正在写入，停止请求尚未受理，请稍后重试。",
+                status_code=503,
+            ) from exc
         if not created:
             return GroundActionResponseDTO(
                 state="STOPPING",
