@@ -409,7 +409,11 @@ class JobCenterQueryService:
         return JobCenterSummaryDTO(
             total=len(tasks),
             active=sum(task.status.upper() in self._ACTIVE_STATES for task in tasks),
-            completed=sum(task.status.upper() == "COMPLETED" for task in tasks),
+            completed=sum(
+                task.status.upper() == "COMPLETED"
+                and (not device_only or task.business_status not in {"FAILED", "PARTIAL_SUCCESS", "WARNING", "NO_EFFECTIVE_TARGET"})
+                for task in tasks
+            ),
             failed=sum(task.status == "FAILED" or (device_only and task.business_status == "FAILED") for task in tasks),
             warning=sum(task.has_warning for task in tasks),
             unacknowledged_failed=sum(

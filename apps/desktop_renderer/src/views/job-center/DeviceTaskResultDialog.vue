@@ -18,7 +18,18 @@ const error = ref('')
 const busy = ref(false)
 const exporting = ref(false)
 const userSelectedExport = useUserSelectedExport()
-const hasRetry = computed(() => items.value.some((item) => ['partial', 'failed'].includes(item.status)))
+const hasRetry = computed(() => items.value.some((item) => item.status === 'failed'))
+function resultSummary(item: DeviceExecution): string {
+  if (item.status === 'success') return '执行完成'
+  if (item.status === 'partial') return '部分操作未取得结果'
+  if (item.status === 'skipped') return '设备未执行此任务'
+  const message = String(item.message || '')
+  if (/认证失败|authentication/i.test(message)) return '认证失败，请检查设备凭据'
+  if (/超时|timeout/i.test(message)) return '设备响应超时'
+  if (/断开|connection reset/i.test(message)) return '设备连接中断'
+  if (/连接失败|connection refused/i.test(message)) return '设备连接失败，请检查管理地址和网络'
+  return '执行失败，请查看错误详情'
+}
 let loadGeneration = 0
 let resultSite = ''
 
@@ -90,9 +101,21 @@ watch([open, () => props.taskId], ([visible, id]) => {
       <el-collapse v-else>
         <el-collapse-item
           v-for="item in items" :key="item.device_uuid" :name="item.device_uuid"
-          :title="`${item.device_name || item.device_uuid} · ${labels[item.status]}`"
         >
-          <p v-if="item.message || item.warning_message">{{ item.message || item.warning_message }}</p>
+          <template #title>
+            <span class="result-row">
+              <strong>{{ item.device_name || '设备名称不可用' }}</strong>
+              <span>{{ item.management_address || '—' }}</span>
+              <span>{{ item.device_type || '—' }}</span>
+              <span>{{ labels[item.status] }}</span>
+              <span>{{ item.elapsed_ms === undefined ? '—' : `${(item.elapsed_ms / 1000).toFixed(2)} 秒` }}</span>
+              <span>{{ resultSummary(item) }}</span>
+            </span>
+          </template>
+          <details v-if="item.message || item.warning_message">
+            <summary>错误与告警详情</summary>
+            <pre>{{ [item.message, item.warning_message].filter(Boolean).join('\n') }}</pre>
+          </details>
           <dl>
             <dt>设备 UUID</dt><dd>{{ item.device_uuid }}</dd>
             <dt>设备档案</dt><dd><RouterLink v-if="isFeatureEnabled('module.devices')" :to="{ name: 'device-detail', params: { deviceId: item.device_uuid } }" @click="open = false">打开设备档案</RouterLink></dd>
@@ -137,6 +160,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
 
 <style scoped>
 .results { max-height: 58vh; overflow: auto; }
+.result-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; line-height: 1.4; }
 dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; }
 dd { margin: 0; overflow-wrap: anywhere; }
 h4 { margin-bottom: 4px; }
