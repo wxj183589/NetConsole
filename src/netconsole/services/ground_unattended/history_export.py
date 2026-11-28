@@ -47,3 +47,40 @@ def export_ground_history_csv(
 def _csv_text(value: object) -> str:
     text = str(value)
     return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
+
+
+def export_ground_history_json(
+    path: Path,
+    payload: Mapping[str, Any],
+    progress: Callable[[str, int, int, str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> int:
+    site_id = str(payload["site_id"])
+    query = GroundHistoryQueryService(Path(str(payload["db_path"])), site_id=site_id)
+    filters = dict(payload.get("filters") or {})
+
+    def checkpoint(count: int) -> None:
+        if should_cancel and should_cancel():
+            raise ExportCancelled("导出已取消")
+        if progress:
+            progress("write_history", count, 0, f"已导出 {count} 条历史索引")
+
+    checkpoint(0)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write('{"site_id":')
+        json.dump(site_id, handle, ensure_ascii=False)
+        handle.write(',"filters":')
+        json.dump(filters, handle, ensure_ascii=False)
+        handle.write(',"items":[')
+        for row in query.iter_export_rows(**filters):
+            if count:
+                handle.write(",")
+            json.dump(row, handle, ensure_ascii=False, separators=(",", ":"))
+            count += 1
+            if count % 500 == 0:
+                checkpoint(count)
+        handle.write("]}\n")
+    checkpoint(count)
+    return count

@@ -2901,7 +2901,7 @@ class RailTransitWebApplicationService:
         return self._open_artifact(site_id, artifact_id, "vehicle_mr_mapping_template")
 
     def start_ground_history_export(
-        self, site_id: str, *, filters: dict[str, object],
+        self, site_id: str, *, filters: dict[str, object], output_format: str = "csv",
     ) -> RailTransitTaskDTO:
         from netconsole.services.ground_unattended.history_query import GroundHistoryQueryService
 
@@ -2912,18 +2912,20 @@ class RailTransitWebApplicationService:
             GroundHistoryQueryService.validate_filters(**filters)
         except ValueError as exc:
             raise RailTransitWebError("INVALID_HISTORY_FILTER", str(exc)) from exc
+        if output_format not in {"csv", "json"}:
+            raise RailTransitWebError("INVALID_HISTORY_FORMAT", "历史导出格式无效")
         task_id = f"rail-export-{uuid4().hex}"
         reservation = self.artifact_store.reserve(
             site_id=site_id, owner=self._OWNER, source="ground_history",
-            artifact_type="csv", task_id=task_id,
+            artifact_type=output_format, task_id=task_id,
             task_type=self._ARTIFACT_TASK_TYPES["ground_history"],
             output_root=self.paths.ground_unattended_root(site_id) / "exports",
-            preferred_name="地面无人值守历史.csv",
+            preferred_name=f"地面无人值守历史.{output_format}",
         )
         job = ExportTaskSpec(
             task_type="ground_history_csv", output_path=str(reservation.output_path),
             site_name=site_id, title="导出地面无人值守历史",
-            payload={"db_path": str(db_path), "site_id": site_id, "filters": filters},
+            payload={"db_path": str(db_path), "site_id": site_id, "filters": filters, "output_format": output_format},
         ).to_job(task_id)
         return self._start_export(site_id, job, "ground_history_export", reservation)
 

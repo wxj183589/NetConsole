@@ -331,17 +331,17 @@ async function loadTimeline(cursor = '', pageIndex = 0): Promise<void> {
     }
   }
 }
-async function exportTimeline(): Promise<void> {
+async function exportTimeline(format: 'csv' | 'json' = 'csv'): Promise<void> {
   const filters = timelineFilters.value
   const site = activeSiteContext.value?.siteId
   if (!filters || !site || timelineExporting.value || !isFeatureEnabled(historyExportFeature)) return
   timelineExporting.value = true
   try {
     await submitExportAfterDestinationSelected({
-      action: 'rail.ground_history',
-      suggestedName: `ground_timeline_${filters.start_at.slice(0, 10)}.csv`,
+      action: format === 'json' ? 'rail.ground_history_json' : 'rail.ground_history',
+      suggestedName: `ground_timeline_${filters.start_at.slice(0, 10)}.${format}`,
       context: filters,
-      submit: () => startGroundHistoryExport(filters, site),
+      submit: () => startGroundHistoryExport(filters, site, format),
       taskId: (task) => task.task_id,
     })
   } catch (reason) {
@@ -391,7 +391,8 @@ onBeforeUnmount(() => { stopRequests(); clearTimeline() })
       <el-input v-model="timelineEventType" clearable aria-label="事件类型" placeholder="事件类型，如 mesh_linkup" @keyup.enter="loadTimeline()" />
       <el-checkbox v-model="timelineMrOnly" :disabled="!selectedMrId">仅所选 MR</el-checkbox>
       <el-button :loading="timelineLoading" @click="loadTimeline()">查询时间轴</el-button>
-      <el-button v-if="isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!timelinePage?.items.length || !isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_history')" @click="exportTimeline">导出时间轴</el-button>
+      <el-button v-if="isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!timelinePage?.items.length || !isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_history')" @click="exportTimeline()">导出 CSV</el-button>
+      <el-button v-if="isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!timelinePage?.items.length || !isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_history_json')" @click="exportTimeline('json')">导出 JSON</el-button>
     </div>
     <el-alert v-if="timelineError" :title="timelineError" type="error" :closable="false" />
     <section v-if="timelinePage" aria-label="历史时间轴">

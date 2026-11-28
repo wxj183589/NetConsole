@@ -5,6 +5,7 @@ import hashlib
 import time
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.backend.api.main import create_app
@@ -51,7 +52,8 @@ def test_history_export_all_rows_utf8_read_only_and_cancel(tmp_path: Path) -> No
     assert not Path(job.tmp_path).exists()
 
 
-def test_history_export_api_process_artifact_and_filter_validation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("format", ["csv", "json"])
+def test_history_export_api_process_artifact_and_filter_validation(tmp_path: Path, format: str) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
     app = create_app(paths=paths)
     _seed(paths.ground_unattended_db_path("demo"), 3)
@@ -65,7 +67,7 @@ def test_history_export_api_process_artifact_and_filter_validation(tmp_path: Pat
         ascending = client.get("/api/rail-transit/ground-unattended/history", params={"data_type": "timeline", "sort_order": "asc", "page_size": 1})
         assert ascending.status_code == 200, ascending.text
         assert ascending.json()["total"] == 3
-        response = client.post("/api/rail-transit/ground-unattended/history/export", json={"sort_order": "asc", "data_type": "timeline", "mr_id": "mr-ct", "mr_role": "CT"})
+        response = client.post("/api/rail-transit/ground-unattended/history/export", params={"output_format": format}, json={"sort_order": "asc", "data_type": "timeline", "mr_id": "mr-ct", "mr_role": "CT"})
         assert response.status_code == 202, response.text
         task_id = response.json()["task_id"]
         deadline = time.monotonic() + 30
@@ -85,4 +87,11 @@ def test_history_export_api_process_artifact_and_filter_validation(tmp_path: Pat
         download = client.get(artifact["api_path"])
         assert download.status_code == 200, download.text
         assert hashlib.sha256(download.content).hexdigest() == artifact["sha256"]
-        assert len(list(csv.reader(download.content.decode("utf-8-sig").splitlines()))) >= 4
+        if format == "json":
+            payload = download.json()
+            assert payload["site_id"] == "demo"
+            assert payload["filters"]["mr_id"] == "mr-ct"
+            assert len(payload["items"]) == 3
+            assert all(row["mr_id"] == "mr-ct" and row["ts"] for row in payload["items"])
+        else:
+            assert len(list(csv.reader(download.content.decode("utf-8-sig").splitlines()))) >= 4

@@ -282,7 +282,10 @@ export const checkGroundUdpPort = (listenHost: string, listenPort: number): Prom
   body: JSON.stringify({ listen_host: listenHost, listen_port: listenPort }),
 })
 
-export function startGroundHistoryExport(filters: Record<string, string>, expectedSite?: string): Promise<RailTransitTask> {
-  const query = expectedSite ? '?' + new URLSearchParams({ expected_site: expectedSite }).toString() : ''
+export function startGroundHistoryExport(filters: Record<string, string>, expectedSite?: string, format: 'csv' | 'json' = 'csv'): Promise<RailTransitTask> {
+  const options = new URLSearchParams()
+  if (expectedSite) options.set('expected_site', expectedSite)
+  if (format !== 'csv') options.set('output_format', format)
+  const query = options.size ? '?' + options.toString() : ''
   return apiRequest(`${root}/history/export${query}`, { method: 'POST', body: JSON.stringify(filters) })
 }
