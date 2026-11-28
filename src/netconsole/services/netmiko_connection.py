@@ -842,12 +842,15 @@ def run_netmiko_with_retry(
     *,
     paths: PathResolver | None = None,
     site_id: str = "",
+    check_cancelled: Callable[[], None] | None = None,
 ) -> T:
     targets = connection_targets(device)
     if not targets:
         raise RuntimeError("No SSH or Telnet connection is enabled.")
     failures: list[ConnectionAttemptLog] = []
     for target in targets:
+        if check_cancelled is not None:
+            check_cancelled()
         connection: Any | None = None
         try:
             with prepared_connection_target(target) as prepared:
@@ -863,7 +866,14 @@ def run_netmiko_with_retry(
                 failures.append(ConnectionAttemptLog(prepared.method, prepared.host, prepared.port, True))
                 return result
         except Exception as exc:
-            failures.append(ConnectionAttemptLog(target.method, target.host, target.port, False, classify_connection_exception(exc, target.protocol).detail))
+            if check_cancelled is not None:
+                check_cancelled()
+            detail = (
+                "设备命令执行超时"
+                if connection is not None and _is_timeout_exception(exc)
+                else classify_connection_exception(exc, target.protocol).detail
+            )
+            failures.append(ConnectionAttemptLog(target.method, target.host, target.port, False, detail))
         finally:
             if connection is not None:
                 try:

@@ -31,6 +31,53 @@ def _fixture_device() -> Device:
     )
 
 
+def test_command_timeout_is_distinct_from_connection_timeout(monkeypatch):
+    class Connection:
+        def disconnect(self):
+            pass
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError("fixture timeout")
+
+    monkeypatch.setattr(netmiko_connection, "ConnectHandler", timeout)
+    with pytest.raises(RuntimeError, match="连接或握手超时"):
+        run_netmiko_with_retry(_fixture_device(), timeout)
+
+    monkeypatch.setattr(netmiko_connection, "ConnectHandler", lambda **kw: Connection())
+    with pytest.raises(RuntimeError, match="设备命令执行超时"):
+        run_netmiko_with_retry(_fixture_device(), timeout)
+
+
+def test_cancelled_operation_disconnects_without_fallback(monkeypatch):
+    from netconsole.services.job_center.job_context import BackgroundTaskCancelled
+
+    events = []
+    device = _fixture_device()
+    target = choose_connection_target(device)
+    monkeypatch.setattr(netmiko_connection, "connection_targets", lambda device: [target, target])
+
+    class Connection:
+        def disconnect(self):
+            events.append("disconnect")
+
+    def connect(**kwargs):
+        events.append("connect")
+        return Connection()
+
+    def operation(connection, target):
+        events.append("cancel")
+        raise netmiko_connection.CommandCancelled("cancel")
+
+    def check_cancelled():
+        if "cancel" in events:
+            raise BackgroundTaskCancelled("cancel")
+
+    monkeypatch.setattr(netmiko_connection, "ConnectHandler", connect)
+    with pytest.raises(BackgroundTaskCancelled):
+        run_netmiko_with_retry(device, operation, check_cancelled=check_cancelled)
+    assert events == ["connect", "cancel", "disconnect"]
+
+
 def test_b2_and_e3_use_the_same_connection_factory_and_target_parameters(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
