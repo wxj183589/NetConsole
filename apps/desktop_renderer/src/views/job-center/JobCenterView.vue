@@ -67,7 +67,6 @@ const columns: NcTableColumn<TaskItem>[] = [
   { key: 'business_status', label: '业务结果', valueType: 'status', displayValue: (row) => businessResultText(row) },
   { key: 'progress', label: '进度', valueType: 'percentage' },
   { key: 'site_name', label: '局点', valueType: 'text' },
-  { key: 'device_name', label: '设备', valueType: 'name' },
   { key: 'started_time', label: '开始时间', valueType: 'datetime', displayValue: (row) => formatTaskDateTime(row.started_time || row.created_time) },
   { key: 'duration_seconds', label: '持续时间', valueType: 'duration', displayValue: (row) => formatDuration(row.duration_seconds) },
   { key: 'error_summary', label: '错误 / 告警', valueType: 'error', displayValue: (row) => row.error_summary ? '查看详情' : '—' },

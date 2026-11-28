@@ -169,6 +169,6 @@ export function listTaskOrganizations(): Promise<{ uid: string; name: string; pa
   return apiRequest(root + '/organizations')
 }
 
-export function startDeviceTaskResultExport(id: string): Promise<{ task_id: string }> {
-  return post(`/tasks/${encodeURIComponent(id)}/exports`)
+export function startDeviceTaskResultExport(id: string, format: 'xlsx' | 'csv' | 'json' | 'txt'): Promise<{ task_id: string }> {
+  return post(`/tasks/${encodeURIComponent(id)}/exports?format=${format}`)
 }

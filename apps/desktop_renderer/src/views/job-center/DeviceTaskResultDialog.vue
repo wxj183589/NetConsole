@@ -67,14 +67,23 @@ async function retry(): Promise<void> {
   }
 }
 
-async function exportResults(): Promise<void> {
+const resultExportActions = {
+  xlsx: 'devices.task_results',
+  csv: 'devices.task_results_csv',
+  json: 'devices.task_results_json',
+  txt: 'devices.generated_config',
+} as const
+
+async function exportResults(format: keyof typeof resultExportActions): Promise<void> {
+  if (exporting.value || busy.value || !resultSite || resultSite !== activeSiteContext.value?.siteId) return
+  const taskId = props.taskId
   exporting.value = true
   error.value = ''
   try {
     await userSelectedExport.submitExportAfterDestinationSelected({
-      action: generatedConfig.value ? 'devices.generated_config' : 'devices.task_results',
-      suggestedName: generatedConfig.value ? '待审阅配置.txt' : '设备任务结果.xlsx',
-      submit: () => startDeviceTaskResultExport(props.taskId), taskId: (task) => task.task_id,
+      action: resultExportActions[format],
+      suggestedName: format === 'txt' ? '待审阅配置.txt' : `设备任务结果.${format}`,
+      submit: () => startDeviceTaskResultExport(taskId, format), taskId: (task) => task.task_id,
     })
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '结果导出失败'
@@ -151,7 +160,17 @@ watch([open, () => props.taskId], ([visible, id]) => {
       <div class="actions">
         <RouterLink v-if="isFeatureEnabled('module.logs')" :to="{ name: 'logs', query: { tab: 'task-logs', task_id: taskId } }" @click="open = false">任务日志</RouterLink>
         <el-button @click="load">刷新结果</el-button>
-        <el-button :disabled="!items.length || busy" :loading="exporting" @click="exportResults">{{ generatedConfig ? '另存待审阅配置' : '导出结果' }}</el-button>
+        <el-button v-if="generatedConfig" :disabled="!items.length || busy" :loading="exporting" @click="exportResults('txt')">另存待审阅配置</el-button>
+        <el-dropdown v-else :disabled="!items.length || busy || exporting" @command="exportResults">
+          <el-button :disabled="!items.length || busy" :loading="exporting">导出结果</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="xlsx">Excel</el-dropdown-item>
+              <el-dropdown-item command="csv">CSV</el-dropdown-item>
+              <el-dropdown-item command="json">JSON</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
         <el-button v-if="hasRetry && isFeatureEnabled('module.devices')" type="primary" :loading="busy" @click="retry">重试失败设备</el-button>
       </div>
     </template>

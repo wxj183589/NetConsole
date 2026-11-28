@@ -466,7 +466,10 @@ def test_cancelled_task_does_not_contact_devices(runtime, monkeypatch):
     assert contacted == []
 
 
-def test_task_result_export_completes_public_artifact(runtime):
+@pytest.mark.parametrize("format", [None, "csv", "json"])
+def test_task_result_export_completes_public_artifact(runtime, format):
+    import csv
+    import json
     from time import monotonic, sleep
     from netconsole.services.device_task_export_service import DeviceTaskExportService
     from netconsole.services.web_artifacts import WebArtifactStore
@@ -482,8 +485,13 @@ def test_task_result_export_completes_public_artifact(runtime):
     ]})
     artifacts = WebArtifactStore(devices.paths, devices.task_service)
     export_adapter = WebExportProcessAdapter(devices.task_service)
-    service = DeviceTaskExportService(devices, export_adapter, artifacts)
-    export = service.start("demo", reference.task_id)
+    client.app.state.device_task_export_service = DeviceTaskExportService(devices, export_adapter, artifacts)
+    response = client.post(
+        f"/device-operations/tasks/{reference.task_id}/exports",
+        params={"format": format} if format else {},
+    )
+    assert response.status_code == 202, response.text
+    export = response.json()
     deadline = monotonic() + 20
     snapshot = None
     while monotonic() < deadline:
@@ -494,7 +502,20 @@ def test_task_result_export_completes_public_artifact(runtime):
     assert snapshot.status.value == "COMPLETED", snapshot
     path, name, _ = artifacts.open_public(site_id="demo", artifact_id=snapshot.result["artifact_id"])
     assert path.is_file()
-    assert name.endswith(".xlsx")
+    assert name.endswith(f".{format or 'xlsx'}")
+    if format == "csv":
+        with path.open(encoding="utf-8-sig", newline="") as file:
+            marker, metadata = next(csv.reader(file))
+            assert marker == "#NETCONSOLE_META"
+            assert json.loads(metadata)["file_type"] == "csv"
+            rows = list(csv.DictReader(file))
+        assert len(rows) == 1
+        assert rows[0]["设备 UUID"] == sw_a.device_uuid
+        assert json.loads(rows[0]["完整结果 JSON"])["status"] == "success"
+    elif format == "json":
+        result = json.loads(path.read_text(encoding="utf-8"))
+        assert result["kind"] == "version"
+        assert result["items"][0]["device_uuid"] == sw_a.device_uuid
 
 
 def test_saved_template_versions_preview_and_parameter_binding(runtime):
