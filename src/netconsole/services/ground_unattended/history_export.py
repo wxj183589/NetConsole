@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import base64
 import hashlib
 import json
 from zipfile import ZipFile
@@ -11,9 +12,107 @@ from typing import Any, Callable, Mapping
 
 from netconsole.services.export.common_exporters import ExportCancelled
 from netconsole.services.ground_unattended.history_query import GroundHistoryQueryService
-from netconsole.services.ground_unattended.raw_query import _parse_time
+from netconsole.services.ground_unattended.raw_query import GroundRawStreamQueryService, _parse_time
 from netconsole.services.ground_unattended.archive_reader import GroundArchiveReader, GroundArchiveReadError
 from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
+
+
+def _export_rows(payload, should_cancel):
+    filters = dict(payload.get("filters") or {})
+    query = GroundHistoryQueryService(Path(str(payload["db_path"])), site_id=str(payload["site_id"]))
+    if not payload.get("raw_records"):
+        yield from query.iter_export_rows(**filters)
+        return
+    repository = GroundUnattendedRepository(query.db_path, site_id=str(payload["site_id"]), read_only=True)
+    run_id = filters["run_id"]
+    kind = filters["data_type"]
+    stream = GroundRawStreamQueryService(repository)
+    start = _parse_time(filters.get("start_at") or "")
+    end = _parse_time(filters.get("end_at") or "")
+
+    def matches(record, stamp_key):
+        stamp = _parse_time(str(record.get(stamp_key) or ""))
+        return (not (start or end) or (
+            stamp is not None and (start is None or stamp >= start) and (end is None or stamp <= end)
+        ))
+
+    if kind == "quick_ping":
+        run = repository.get_quick_ping_run(run_id) or {}
+        if run.get("state") in {"RUNNING", "STOPPING"}:
+            raise ValueError("Quick Ping 运行结束后可导出原始记录")
+        sources = ((relative, {}) for relative in dict.fromkeys(run.get("segment_paths") or []))
+        time_key = "received_at"
+    else:
+        sources = ((str(row["relative_path"]), row) for row in repository.list_raw_files_for_run(run_id)
+                   if row["data_type"] == "ping")
+        time_key = "ts"
+
+    def read_lines(relative, registered):
+        if registered.get("archive_status") == "ARCHIVED":
+            inspection = stream.archive_reader.inspect_run(run_id)
+            if inspection is None:
+                return
+            yield from stream.archive_reader.iter_registered_lines(inspection, registered)
+            return
+        path = stream._registered_path(relative)
+        if kind == "quick_ping" and (not path.is_relative_to(stream.root / "quick_ping") or path.suffix != ".ndjson"):
+            raise ValueError("Quick Ping 原始文件登记路径不合法")
+        if path.is_file():
+            with path.open("rb") as source:
+                for line in source:
+                    yield line, relative
+
+    if kind == "syslog_parsed":
+        for row in query.iter_export_rows(**filters):
+            if should_cancel and should_cancel():
+                raise ExportCancelled("导出已取消")
+            if not row["event_type"].startswith("MESH_"):
+                continue
+            details = row["details"]
+            file_id, number = details.get("raw_file_id"), details.get("raw_line_number")
+            registered = repository.get_raw_file(file_id) if file_id and number else None
+            raw = None
+            if registered and registered["run_id"] == run_id and registered["data_type"] == "syslog":
+                lines = read_lines(registered["relative_path"], registered)
+                try:
+                    for index, (line, _) in enumerate(lines, 1):
+                        if should_cancel and should_cancel():
+                            raise ExportCancelled("导出已取消")
+                        if index == number:
+                            source_record = json.loads(line)
+                            raw = source_record.get("raw_bytes_base64")
+                            break
+                finally:
+                    lines.close()
+            row["details"] = {
+                "parsed": details, "raw_payload_base64": raw,
+                "raw_status": "AVAILABLE" if raw is not None else "NOT AVAILABLE",
+            }
+            yield row
+        return
+
+    for relative, registered in sources:
+        for number, (line, entry) in enumerate(read_lines(relative, registered), 1):
+            if should_cancel and should_cancel():
+                raise ExportCancelled("导出已取消")
+            record = json.loads(line)
+            if kind == "quick_ping" and (
+                record.get("quick_ping_run_id") != run_id or record.get("site_id") != payload["site_id"]
+            ):
+                raise ValueError("Quick Ping 原始记录身份校验失败")
+            mr_id = str(record.get("mr_id") or registered.get("device_uuid") or "")
+            train_id = str(record.get("train_id") or registered.get("train_id") or "")
+            if (filters.get("mr_id") and filters["mr_id"] != mr_id) or (
+                filters.get("train_id") and filters["train_id"] != train_id
+            ) or (payload.get("target_ip") and payload["target_ip"] != record.get("target_ip")):
+                continue
+            if matches(record, time_key):
+                yield {
+                    "record_id": f"{registered.get('file_id') or entry}:{number}", "data_type": kind,
+                    "ts": record.get(time_key), "run_id": run_id, "train_id": train_id, "mr_id": mr_id,
+                    "details": {"record": record, "source_path": entry, "source_line_number": number,
+                                "raw_record_base64": base64.b64encode(line).decode("ascii")},
+                }
 
 
 def export_ground_history_csv(
@@ -22,8 +121,6 @@ def export_ground_history_csv(
     progress: Callable[[str, int, int, str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> int:
-    query = GroundHistoryQueryService(Path(str(payload["db_path"])), site_id=str(payload["site_id"]))
-    filters = dict(payload.get("filters") or {})
     fields = ("record_id", "data_type", "ts", "run_id", "train_id", "mr_id", "mr_role", "event_type", "status", "summary", "details")
 
     def checkpoint(count: int) -> None:
@@ -38,13 +135,15 @@ def export_ground_history_csv(
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(("记录标识", "数据类型", "记录时间", "运行标识", "列车", "MR UUID", "CT/CW", "事件类型", "状态", "摘要", "原始索引详情"))
-        for row in query.iter_export_rows(**filters):
+        for row in _export_rows(payload, should_cancel):
             values = {**row, "details": json.dumps(row["details"], ensure_ascii=False, separators=(",", ":"))}
             # Treat device-origin text as text when opened in Excel/WPS.
             writer.writerow([_csv_text(values.get(field, "")) for field in fields])
             count += 1
             if count % 500 == 0:
                 checkpoint(count)
+    if payload.get("raw_records") and not count:
+        raise ValueError("NOT AVAILABLE：所选范围内无可读取的原始记录")
     checkpoint(count)
     return count
 
@@ -61,7 +160,6 @@ def export_ground_history_json(
     should_cancel: Callable[[], bool] | None = None,
 ) -> int:
     site_id = str(payload["site_id"])
-    query = GroundHistoryQueryService(Path(str(payload["db_path"])), site_id=site_id)
     filters = dict(payload.get("filters") or {})
 
     def checkpoint(count: int) -> None:
@@ -79,7 +177,7 @@ def export_ground_history_json(
         handle.write(',"filters":')
         json.dump(filters, handle, ensure_ascii=False)
         handle.write(',"items":[')
-        for row in query.iter_export_rows(**filters):
+        for row in _export_rows(payload, should_cancel):
             if count:
                 handle.write(",")
             json.dump(row, handle, ensure_ascii=False, separators=(",", ":"))
@@ -87,6 +185,8 @@ def export_ground_history_json(
             if count % 500 == 0:
                 checkpoint(count)
         handle.write("]}\n")
+    if payload.get("raw_records") and not count:
+        raise ValueError("NOT AVAILABLE：所选范围内无可读取的原始记录")
     checkpoint(count)
     return count
 

@@ -331,7 +331,11 @@ async function loadTimeline(cursor = '', pageIndex = 0): Promise<void> {
     }
   }
 }
-async function exportTimeline(format: 'csv' | 'json' | 'syslog_zip' = 'csv', useSelectedRange = false): Promise<void> {
+const rawExportKind = ref('heartbeat')
+const quickExportRun = ref('')
+const quickExportTarget = ref('')
+
+async function exportTimeline(format: 'csv' | 'json' | 'syslog_zip' = 'csv', useSelectedRange = false, raw = false): Promise<void> {
   const run = selectedRun.value
   const filters = format === 'syslog_zip'
     ? run?.archive_status === 'READY' && (!useSelectedRange || timelineFilters.value)
@@ -342,16 +346,23 @@ async function exportTimeline(format: 'csv' | 'json' | 'syslog_zip' = 'csv', use
         } : {}),
       }
       : null
-    : timelineFilters.value
+    : raw && timelineFilters.value
+      ? {
+        run_id: rawExportKind.value === 'quick_ping' ? quickExportRun.value.trim() : selectedRunId.value,
+        data_type: rawExportKind.value,
+        start_at: timelineFilters.value.start_at, end_at: timelineFilters.value.end_at,
+        ...(selectedMrId.value ? { mr_id: selectedMrId.value } : {}),
+      }
+      : timelineFilters.value
   const site = activeSiteContext.value?.siteId
-  if (!filters || !site || timelineExporting.value || !isFeatureEnabled(historyExportFeature)) return
+  if (!filters?.run_id || !site || timelineExporting.value || !isFeatureEnabled(historyExportFeature)) return
   timelineExporting.value = true
   try {
     await submitExportAfterDestinationSelected({
       action: format === 'syslog_zip' ? 'rail.ground_archive_syslog' : format === 'json' ? 'rail.ground_history_json' : 'rail.ground_history',
-      suggestedName: format === 'syslog_zip' ? `归档原始Syslog-${run?.run_date}.zip` : `ground_timeline_${run?.run_date}.${format}`,
+      suggestedName: raw ? `原始记录-${rawExportKind.value}-${run?.run_date}.${format}` : format === 'syslog_zip' ? `归档原始Syslog-${run?.run_date}.zip` : `ground_timeline_${run?.run_date}.${format}`,
       context: filters,
-      submit: () => startGroundHistoryExport(filters, site, format),
+      submit: () => raw ? startGroundHistoryExport(filters, site, format, { targetIp: rawExportKind.value === 'quick_ping' ? quickExportTarget.value.trim() : undefined }) : startGroundHistoryExport(filters, site, format),
       taskId: (task) => task.task_id,
     })
   } catch (reason) {
@@ -405,6 +416,23 @@ onBeforeUnmount(() => { stopRequests(); clearTimeline() })
       <el-button v-if="isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!timelinePage?.items.length || !isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_history_json')" @click="exportTimeline('json')">导出 JSON</el-button>
       <el-button v-if="selectedRun.archive_status === 'READY' && isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_archive_syslog')" @click="exportTimeline('syslog_zip')">导出整次归档原始 Syslog</el-button>
       <el-button v-if="selectedRun.archive_status === 'READY' && isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!timelineFilters || !isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_archive_syslog')" @click="exportTimeline('syslog_zip', true)">按时间范围导出原始 Syslog</el-button>
+      <el-dropdown v-if="isFeatureEnabled(historyExportFeature)" trigger="click">
+        <el-button :disabled="!timelineFilters || timelineExporting">原始记录</el-button>
+        <template #dropdown>
+          <el-dropdown-menu>
+            <el-dropdown-item @click="rawExportKind = 'heartbeat'; exportTimeline('csv', false, true)">Heartbeat CSV</el-dropdown-item>
+            <el-dropdown-item @click="rawExportKind = 'heartbeat'; exportTimeline('json', false, true)">Heartbeat JSON</el-dropdown-item>
+            <el-dropdown-item @click="rawExportKind = 'syslog_parsed'; exportTimeline('csv', false, true)">MESH CSV</el-dropdown-item>
+            <el-dropdown-item @click="rawExportKind = 'syslog_parsed'; exportTimeline('json', false, true)">MESH JSON</el-dropdown-item>
+            <el-dropdown-item @click="rawExportKind = 'quick_ping'">Quick Ping</el-dropdown-item>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
+      <template v-if="rawExportKind === 'quick_ping'">
+        <el-input v-model="quickExportRun" placeholder="Quick Ping Run ID" aria-label="Quick Ping Run ID" />
+        <el-input v-model="quickExportTarget" placeholder="目标 IP" aria-label="目标 IP" clearable />
+        <el-button :disabled="!quickExportRun.trim() || timelineExporting" @click="exportTimeline('json', false, true)">导出 Quick Ping JSON</el-button>
+      </template>
     </div>
     <el-alert v-if="timelineError" :title="timelineError" type="error" :closable="false" />
     <section v-if="timelinePage" aria-label="历史时间轴">

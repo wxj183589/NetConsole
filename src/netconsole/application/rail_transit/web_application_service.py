@@ -2902,6 +2902,7 @@ class RailTransitWebApplicationService:
 
     def start_ground_history_export(
         self, site_id: str, *, filters: dict[str, object], output_format: str = "csv",
+        raw_records: bool = False, target_ip: str = "",
     ) -> RailTransitTaskDTO:
         from netconsole.services.ground_unattended.history_query import GroundHistoryQueryService
 
@@ -2914,6 +2915,13 @@ class RailTransitWebApplicationService:
             raise RailTransitWebError("INVALID_HISTORY_FILTER", str(exc)) from exc
         if output_format not in {"csv", "json", "syslog_zip"}:
             raise RailTransitWebError("INVALID_HISTORY_FORMAT", "历史导出格式无效")
+        if raw_records and (
+            output_format == "syslog_zip" or not filters.get("run_id")
+            or filters.get("data_type") not in {"heartbeat", "quick_ping", "syslog_parsed"}
+            or filters.get("mr_role") or filters.get("event_type")
+            or (target_ip and filters.get("data_type") != "quick_ping")
+        ):
+            raise RailTransitWebError("INVALID_HISTORY_FILTER", "原始记录导出需要指定数据类型和运行")
         if output_format == "syslog_zip" and (
             not filters.get("run_id") or filters.get("data_type") != "syslog_raw"
             or any(filters.get(key) for key in ("train_id", "mr_id", "mr_role", "event_type"))
@@ -2931,7 +2939,8 @@ class RailTransitWebApplicationService:
         job = ExportTaskSpec(
             task_type="ground_history_csv", output_path=str(reservation.output_path),
             site_name=site_id, title="导出地面无人值守历史",
-            payload={"db_path": str(db_path), "site_id": site_id, "filters": filters, "output_format": output_format},
+            payload={"db_path": str(db_path), "site_id": site_id, "filters": filters, "output_format": output_format,
+                     **({"raw_records": True, "target_ip": target_ip} if raw_records else {})},
         ).to_job(task_id)
         return self._start_export(site_id, job, "ground_history_export", reservation)
 
