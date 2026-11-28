@@ -31,6 +31,11 @@ export const userSelectedExportDefinitions = {
   'rail.trackside_rename_commands': textDefinition('rail', '轨旁 AP 重命名命令', 'txt'),
   'rail.online_mr_report': xlsxDefinition('rail', 'Online MR 分析报告'),
   'rail.ground_history': csvDefinition('rail', '地面无人值守历史'),
+  'rail.ground_history_json': {
+    module: 'rail', label: '地面无人值守历史',
+    filters: [{ name: 'JSON 文件', extensions: ['json'] }],
+    artifactExtensions: ['json'], artifactMediaTypes: ['application/json'],
+  },
   'rail.vehicle_history': xlsxDefinition('rail', '列车经过历史'),
   'rail.vehicle_mapping_template': xlsxDefinition('rail', '列车 MR 映射模板'),
   'config.diff': textDefinition('config', '配置差异', 'diff'),
