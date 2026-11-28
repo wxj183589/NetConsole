@@ -248,6 +248,7 @@ def config_diff_text_spec(
     data_root: str | Path | None = None,
     left_snapshot_id: int,
     right_snapshot_id: int,
+    export_format: str = "diff",
     title: str = "",
     open_dir_on_success: bool = True,
 ) -> ExportTaskSpec:
@@ -265,6 +266,7 @@ def config_diff_text_spec(
             "data_root": str(data_root) if data_root is not None else "",
             "left_snapshot_id": int(left_snapshot_id),
             "right_snapshot_id": int(right_snapshot_id),
+            "export_format": export_format,
         },
     )
 

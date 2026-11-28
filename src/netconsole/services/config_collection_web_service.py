@@ -348,13 +348,14 @@ class ConfigCollectionApplicationService:
         site_name: str,
         left_snapshot_id: int,
         right_snapshot_id: int,
+        export_format: str = "diff",
     ) -> ConfigTaskReferenceDTO:
         self._snapshot_context(site_name, left_snapshot_id)
         self._snapshot_context(site_name, right_snapshot_id)
         return self._start_job(
             site_name,
             CONFIG_WEB_EXPORT_DIFF_TASK,
-            {"left_snapshot_id": int(left_snapshot_id), "right_snapshot_id": int(right_snapshot_id)},
+            {"left_snapshot_id": int(left_snapshot_id), "right_snapshot_id": int(right_snapshot_id), "export_format": export_format},
             "导出配置差异",
         )
 
@@ -754,7 +755,9 @@ class ConfigCollectionApplicationService:
 
     def _open_export_artifact(self, site_name: str, artifact_id: str) -> tuple[Path, str]:
         root = (self.paths.config_center_root(site_name) / "outputs").resolve()
-        manifest_path = root / f"{artifact_id}.json"
+        manifest_path = root / f"{artifact_id}.artifact.json"
+        if not manifest_path.exists() and not manifest_path.is_symlink():
+            manifest_path = root / f"{artifact_id}.json"
         if manifest_path.is_symlink() or not manifest_path.is_file():
             raise FileNotFoundError("配置导出 Artifact 不存在")
         try:
@@ -803,14 +806,15 @@ class ConfigCollectionApplicationService:
         physical_name = str(manifest.get("physical_name") or "")
         path = root / physical_name
         resolved = path.resolve()
-        expected_suffix = ".diff" if task.task_type == CONFIG_WEB_EXPORT_DIFF_TASK else ".zip"
+        expected_suffixes = {".diff", ".txt", ".json"} if task.task_type == CONFIG_WEB_EXPORT_DIFF_TASK else {".zip"}
+        expected_suffix = resolved.suffix
         if (
             path.name != physical_name
             or path.is_symlink()
             or root not in resolved.parents
             or not resolved.is_file()
             or resolved.stem != artifact_id
-            or resolved.suffix != expected_suffix
+            or expected_suffix not in expected_suffixes
             or resolved.stat().st_size != manifest_size
             or _sha256_file(resolved) != task_hash
         ):

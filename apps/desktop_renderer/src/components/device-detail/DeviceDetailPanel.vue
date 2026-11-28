@@ -7,7 +7,8 @@ import { useRouter } from 'vue-router'
 import { isFeatureEnabled } from '../../features'
 import { t } from '../../i18n/runtime'
 
-import { configArtifactDownloadRequest, submitSnapshotConfigDiff } from '../../api/configCollection'
+import { configArtifactDownloadRequest, submitConfigDiffExport, submitSnapshotConfigDiff } from '../../api/configCollection'
+import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import {
   getDeviceDetailSection,
   getDeviceRecentChanges,
@@ -102,6 +103,7 @@ const selectedRecord = ref<DeviceDetailRecord | null>(null)
 const selectedRecordSection = ref<DeviceDetailSection>('overview')
 const recordDetailVisible = ref(false)
 const configurationSelection = ref<number[]>([])
+const userSelectedExport = useUserSelectedExport()
 const savedArtifactCapability = ref('')
 const recentVisible = ref(false)
 const recentLoading = ref(false)
@@ -976,6 +978,42 @@ async function compareConfigurationSnapshots(): Promise<void> {
   }
 }
 
+async function compareLatestRunningVersions(): Promise<void> {
+  const deviceUuid = props.deviceUuid
+  try {
+    const result = normalizeSectionResponse('configuration', await getDeviceDetailSection(deviceUuid, 'configuration', {
+      snapshot_type: 'running', page: 1, page_size: 2,
+    }))
+    if (deviceUuid !== props.deviceUuid) return
+    const [newer, older] = result.items
+    if (!newer || !older) {
+      ElMessage.info('至少需要两个运行配置版本')
+      return
+    }
+    const task = await submitSnapshotConfigDiff(Number(older.snapshot_id), Number(newer.snapshot_id))
+    await presentTasks([toDeviceTaskReference(task)], '配置快照比较任务已提交')
+  } catch (cause) {
+    ElMessage.error(errorMessage(cause, '配置快照比较任务提交失败'))
+  }
+}
+
+async function exportConfigurationSnapshots(format: 'txt' | 'json' | 'versions'): Promise<void> {
+  if (configurationSelection.value.length !== 2) return
+  const [leftSnapshotId, rightSnapshotId] = configurationSelection.value
+  const action = { txt: 'config.diff_txt', json: 'config.diff_json', versions: 'config.versions_json' } as const
+  try {
+    const result = await userSelectedExport.submitExportAfterDestinationSelected({
+      action: action[format],
+      suggestedName: `配置-${leftSnapshotId}-${rightSnapshotId}.${format === 'txt' ? 'txt' : 'json'}`,
+      context: { leftSnapshotId, rightSnapshotId },
+      submit: () => submitConfigDiffExport(leftSnapshotId, rightSnapshotId, format),
+    })
+    if (result.status !== 'cancelled') await presentTasks([toDeviceTaskReference(result.task)], '配置导出任务已提交')
+  } catch (cause) {
+    ElMessage.error(errorMessage(cause, '配置导出失败'))
+  }
+}
+
 async function downloadConfigurationArtifact(row: DeviceDetailRecord): Promise<void> {
   const artifactId = recordText(row, 'artifact_id')
   if (!artifactId) {
@@ -1339,6 +1377,15 @@ function errorMessage(cause: unknown, fallback: string): string {
                   <el-checkbox v-if="section === 'lldp'" v-model="sectionQuery.linked_only" @change="loadSection(section, true)">仅已关联</el-checkbox>
                   <NcMultiValueFilter v-if="section === 'configuration'" v-model="sectionQuery.snapshot_type" :options="filterValues(getSectionFilterOptions(section))" :labels="filterLabels(getSectionFilterOptions(section))" placeholder="全部快照" @change="loadSection(section, true)" />
                   <el-button v-if="section === 'configuration'" :disabled="configurationSelection.length !== 2" @click="compareConfigurationSnapshots">比较选中</el-button>
+                  <el-button v-if="section === 'configuration' && isFeatureEnabled('capability.config_collection.diff')" @click="compareLatestRunningVersions">比较最近运行版本</el-button>
+                  <el-dropdown v-if="section === 'configuration' && isFeatureEnabled('capability.config_collection.export')" :disabled="configurationSelection.length !== 2">
+                    <el-button :disabled="configurationSelection.length !== 2">导出配置</el-button>
+                    <template #dropdown><el-dropdown-menu>
+                      <el-dropdown-item @click="exportConfigurationSnapshots('txt')">差异 TXT</el-dropdown-item>
+                      <el-dropdown-item @click="exportConfigurationSnapshots('json')">差异 JSON</el-dropdown-item>
+                      <el-dropdown-item @click="exportConfigurationSnapshots('versions')">版本信息 JSON</el-dropdown-item>
+                    </el-dropdown-menu></template>
+                  </el-dropdown>
                   <el-button v-if="section === 'configuration' && savedArtifactCapability" @click="openSavedArtifact(false)">打开 Artifact</el-button>
                   <el-button v-if="section === 'configuration' && savedArtifactCapability" @click="openSavedArtifact(true)">所在目录</el-button>
                   <el-button :icon="Refresh" :loading="sectionLoading[section]" @click="refreshCurrentSection">刷新</el-button>

@@ -19,6 +19,7 @@ import {
   listConfigTasks,
   previewSaveForce,
   submitConfigDiffExport,
+  type ConfigExportFormat,
   submitConfigCollection,
   submitConfigSnapshotsExport,
   submitDeviceConfigDiff,
@@ -388,7 +389,7 @@ async function deleteSelectedSnapshots(): Promise<void> {
   }
 }
 
-async function exportSelectedDiff(): Promise<void> {
+async function exportSelectedDiff(format: ConfigExportFormat = 'diff'): Promise<void> {
   const pair = effectiveSnapshotPair.value
   if (!pair) {
     ElMessage.info('请分别选择左右快照导出差异')
@@ -396,16 +397,15 @@ async function exportSelectedDiff(): Promise<void> {
   }
   try {
     const result = await userSelectedExport.submitExportAfterDestinationSelected({
-      action: 'config.diff',
-      suggestedName: `配置差异-${exportTimestamp()}.diff`,
+      action: ({ diff: 'config.diff', txt: 'config.diff_txt', json: 'config.diff_json', versions: 'config.versions_json' } as const)[format],
+      suggestedName: `${format === 'versions' ? '配置版本' : '配置差异'}-${exportTimestamp()}.${format === 'versions' ? 'json' : format}`,
       context: {
         leftSnapshotId: pair.left.snapshot.id,
         rightSnapshotId: pair.right.snapshot.id,
       },
-      submit: () => submitConfigDiffExport(
-        pair.left.snapshot.id,
-        pair.right.snapshot.id,
-      ),
+      submit: () => format === 'diff'
+        ? submitConfigDiffExport(pair.left.snapshot.id, pair.right.snapshot.id)
+        : submitConfigDiffExport(pair.left.snapshot.id, pair.right.snapshot.id, format),
     })
     if (result.status === 'cancelled') return
     addTaskReferences([result.task])
@@ -675,7 +675,18 @@ function formatBytes(value: number | null): string {
         <div class="comparison-basket" aria-label="配置快照左右选择篮">
           <div class="snapshot-choice" data-testid="left-snapshot-choice"><span>左侧快照</span><strong>{{ snapshotChoiceLabel(effectiveLeftSnapshotChoice) }}</strong><small>{{ comparisonPairSource }}</small><el-button v-if="comparisonPairSource === '手动指定'" link :disabled="!leftSnapshotChoice" @click="clearSnapshotChoice('left')">清除</el-button></div>
           <div class="snapshot-choice" data-testid="right-snapshot-choice"><span>右侧快照</span><strong>{{ snapshotChoiceLabel(effectiveRightSnapshotChoice) }}</strong><small>{{ comparisonPairSource }}</small><el-button v-if="comparisonPairSource === '手动指定'" link :disabled="!rightSnapshotChoice" @click="clearSnapshotChoice('right')">清除</el-button></div>
-          <div class="comparison-actions"><el-button type="primary" :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.diff')" @click="compareSnapshots">比较左右快照</el-button><el-button :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')" @click="exportSelectedDiff">导出左右差异</el-button></div>
+          <div class="comparison-actions">
+            <el-button type="primary" :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.diff')" @click="compareSnapshots">比较左右快照</el-button>
+            <el-button :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')" @click="exportSelectedDiff()">导出左右差异</el-button>
+            <el-dropdown :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')">
+              <el-button :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')">TXT / JSON</el-button>
+              <template #dropdown><el-dropdown-menu>
+                <el-dropdown-item @click="exportSelectedDiff('txt')">差异 TXT</el-dropdown-item>
+                <el-dropdown-item @click="exportSelectedDiff('json')">差异 JSON</el-dropdown-item>
+                <el-dropdown-item @click="exportSelectedDiff('versions')">版本信息 JSON</el-dropdown-item>
+              </el-dropdown-menu></template>
+            </el-dropdown>
+          </div>
         </div>
         <NcDataTable
           v-loading="snapshotLoading"
