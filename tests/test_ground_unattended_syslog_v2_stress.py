@@ -9,11 +9,13 @@ import socket
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
+from netconsole.core.database import Database
 from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
 from netconsole.services.ground_unattended.raw_query import GroundRawStreamQueryService
 from netconsole.services.ground_unattended.syslog_runtime import (
@@ -80,7 +82,7 @@ def test_parser_waits_for_writer_during_stop(tmp_path, monkeypatch):
 def test_compression_registration_has_bounded_sqlite_lock_wait(tmp_path):
     path = tmp_path / "index.sqlite"
     repository = GroundUnattendedRepository(path, site_id="site-a")
-    with sqlite3.connect(path) as locker:
+    with closing(Database(path).connect()) as locker:
         assert locker.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         locker.execute("BEGIN IMMEDIATE")
         started = time.monotonic()

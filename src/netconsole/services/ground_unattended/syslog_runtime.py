@@ -291,8 +291,11 @@ class RawCompressionWorker:
                     try:
                         self._compress(values, path)
                         break
-                    except Exception:
-                        if attempt == 2 or self._stop.is_set():
+                    except Exception as exc:
+                        sqlite_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                        if attempt == 2 or (
+                            self._stop.is_set() and sqlite_code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+                        ):
                             raise
                         self._stop.wait(0.05 * (attempt + 1))
             except Exception as exc:  # pragma: no cover - defensive worker boundary
@@ -411,6 +414,7 @@ class RawCompressionWorker:
                 code=code,
                 message=message,
                 details=details,
+                busy_timeout_ms=500,
             )
         except Exception:
             pass

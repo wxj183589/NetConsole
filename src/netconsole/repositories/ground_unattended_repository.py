@@ -5747,8 +5747,9 @@ class GroundUnattendedRepository:
         code: str,
         message: str = "",
         details: dict[str, Any] | None = None,
+        busy_timeout_ms: int = 10_000,
     ) -> None:
-        with self._transaction() as conn:
+        with self._transaction(busy_timeout_ms=busy_timeout_ms) as conn:
             conn.execute(
                 "INSERT INTO ground_unattended_health_events(site_id, run_id, ts, component, "
                 "severity, code, message, details_json) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
