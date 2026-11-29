@@ -36,6 +36,23 @@ beforeEach(() => {
 })
 
 describe('workspace store', () => {
+  it('keeps the rendered tab active when navigation is refused and permits a later retry', async () => {
+    const router = await createTestRouter()
+    const store = useWorkspaceStore()
+    await store.initialize(router)
+    const remove = router.beforeEach(to => to.path !== '/devices')
+
+    await store.openOrActivateRoute('/devices')
+    expect(router.currentRoute.value.path).toBe('/')
+    expect(store.activeTab?.routeFullPath).toBe('/')
+    expect(store.tabs.filter(tab => tab.routeFullPath === '/devices')).toHaveLength(1)
+
+    remove()
+    await store.openOrActivateRoute('/devices')
+    expect(router.currentRoute.value.path).toBe('/devices')
+    expect(store.activeTab?.routeFullPath).toBe('/devices')
+  })
+
   it('activates singleton tabs, separates resources, and duplicates instances', async () => {
     const router = await createTestRouter()
     const store = useWorkspaceStore()

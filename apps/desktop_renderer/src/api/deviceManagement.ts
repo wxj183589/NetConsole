@@ -51,8 +51,8 @@ function queryString(values: DeviceListQuery): string {
   return query ? `?${query}` : ''
 }
 
-export function listDevices(query: DeviceListQuery = {}): Promise<DevicePage> {
-  return apiRequest<DevicePage>(`/api/device-management/devices${queryString(query)}`)
+export function listDevices(query: DeviceListQuery = {}, signal?: AbortSignal): Promise<DevicePage> {
+  return apiRequest<DevicePage>(`/api/device-management/devices${queryString(query)}`, signal ? { signal } : undefined)
 }
 
 export function getDevice(deviceUuid: string): Promise<DeviceDetailResponse> {
