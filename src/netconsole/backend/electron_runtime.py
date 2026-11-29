@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from uvicorn._types import ASGISendEvent
+from uvicorn.protocols.utils import ClientDisconnected
 from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIOProtocol
 from websockets.exceptions import InvalidState
 from websockets.protocol import State
@@ -38,6 +40,12 @@ _WARM_HANDOFF_OWNER_RE = re.compile(r"^[a-f0-9]{32}$")
 
 
 class _DesktopWebSocketProtocol(WebSocketsSansIOProtocol):
+    async def send(self, message: ASGISendEvent) -> None:
+        if message["type"] == "websocket.send" and self.transport.is_closing():
+            # A TCP reset may close the transport before a WebSocket close frame arrives.
+            raise ClientDisconnected()
+        await super().send(message)
+
     def shutdown(self) -> None:
         try:
             super().shutdown()

@@ -10,6 +10,7 @@ import pytest
 import uvicorn
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from uvicorn.protocols.utils import ClientDisconnected
 from uvicorn.server import ServerState
 from websockets.protocol import State
 
@@ -95,6 +96,26 @@ def test_desktop_websocket_shutdown_closes_transport_during_peer_close(state) ->
         assert closed == [True]
         assert bool(writes) is (state is State.OPEN)
         assert protocol.queue.get_nowait() == {"type": "websocket.disconnect", "code": 1012}
+
+    asyncio.run(exercise())
+
+
+def test_desktop_websocket_reports_transport_loss_before_peer_close() -> None:
+    async def exercise() -> None:
+        writes = []
+        closing = False
+        protocol = _DesktopWebSocketProtocol(uvicorn.Config(FastAPI()), ServerState(), {})
+        protocol.transport = SimpleNamespace(is_closing=lambda: closing, write=writes.append)
+        protocol.handshake_complete = True
+        protocol.conn.state = State.OPEN
+
+        await protocol.send({"type": "websocket.send", "text": "heartbeat"})
+        assert len(writes) == 1
+
+        closing = True
+        with pytest.raises(ClientDisconnected):
+            await protocol.send({"type": "websocket.send", "text": "heartbeat"})
+        assert len(writes) == 1
 
     asyncio.run(exercise())
 
