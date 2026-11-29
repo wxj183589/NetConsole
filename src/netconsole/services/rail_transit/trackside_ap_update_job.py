@@ -79,7 +79,7 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
     ignored_skipped_count = int(getattr(result, "ignored_skipped_count", fallback_ignored) or 0)
     skipped_reason_counts = dict(getattr(result, "skipped_reason_counts", fallback_reason_counts) or {})
     switch_failed_count = sum(1 for item in switch_results if not item.success)
-    switch_success_count = max(station_switch_total - switch_failed_count, 0)
+    switch_success_count = sum(1 for item in switch_results if item.success)
     fit_ap_skipped_count = sum(
         1
         for item in skipped_items
