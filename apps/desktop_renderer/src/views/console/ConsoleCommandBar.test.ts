@@ -52,6 +52,66 @@ it('keeps every script step on its initially confirmed terminal', async () => {
   expect(sends).toHaveLength(2)
   expect(sends.map(call => JSON.parse(call[1].body).session_ids)).toEqual([['one'], ['one']])
 })
+
+it('allows only one script confirmation and cancels a submission when its target closes', async () => {
+  vi.useFakeTimers()
+  const script = JSON.stringify({ version: 1, steps: [
+    { type: 'SEND_STRING', text: String.raw`display version\r\p1000` },
+    { type: 'SEND_STRING', text: String.raw`display clock\r` },
+  ] })
+  let confirm!: () => void
+  mocks.confirm.mockImplementationOnce(() => new Promise<undefined>(resolve => {
+    confirm = () => resolve(undefined)
+  }))
+  let completeSubmission!: (result: unknown) => void
+  mocks.api.mockImplementation(async (url: string) => {
+    if (url === '/api/terminal/quick-buttons') {
+      return { version: 1, groups: [{ id: 'group-0', name: 'H3C', buttons: [{ id: 'script', name: '采集', action: 'RUN_SCRIPT', text: script, color: '#409eff', tooltip: '', disable_tooltip: false, order: 0, enabled: true }] }] }
+    }
+    if (url === '/api/terminal/batch-sends') return new Promise(resolve => { completeSubmission = resolve })
+    return { id: 'script-job', rows: [{ state: 'CANCELLED_PENDING' }] }
+  })
+  const wrapper = await bar()
+  await wrapper.findAll('.command-bar > .quick-buttons button').find(button => button.text() === '显示按钮栏')!.trigger('click')
+  const button = wrapper.get('.mapped-button-bar button')
+  await button.trigger('click')
+  await button.trigger('click')
+  expect(mocks.confirm).toHaveBeenCalledOnce()
+  confirm()
+  await flushPromises()
+
+  await wrapper.setProps({ sessions: [sessions[1]!], active: sessions[1] })
+  completeSubmission({ id: 'script-job', rows: [{ state: 'RUNNING' }] })
+  await flushPromises()
+
+  expect(mocks.api.mock.calls.filter(([url]) => url === '/api/terminal/batch-sends')).toHaveLength(1)
+  expect(mocks.api.mock.calls.filter(([url]) => url === '/api/terminal/batch-sends/script-job/cancel')).toHaveLength(1)
+  expect(wrapper.text()).toContain('已停止')
+})
+
+it('cancels the in-flight batch on a polling failure without sending a later step', async () => {
+  vi.useFakeTimers()
+  const script = JSON.stringify({ version: 1, steps: [
+    { type: 'SEND_STRING', text: String.raw`display version\r\p1000` },
+    { type: 'SEND_STRING', text: String.raw`display clock\r` },
+  ] })
+  mocks.api.mockImplementation(async (url: string) => {
+    if (url === '/api/terminal/quick-buttons') {
+      return { version: 1, groups: [{ id: 'group-0', name: 'H3C', buttons: [{ id: 'script', name: '采集', action: 'RUN_SCRIPT', text: script, color: '#409eff', tooltip: '', disable_tooltip: false, order: 0, enabled: true }] }] }
+    }
+    if (url === '/api/terminal/batch-sends/script-job') throw new Error('无法读取发送状态')
+    return { id: 'script-job', rows: [{ state: 'RUNNING' }] }
+  })
+  const wrapper = await bar()
+  await wrapper.findAll('.command-bar > .quick-buttons button').find(button => button.text() === '显示按钮栏')!.trigger('click')
+  await wrapper.get('.mapped-button-bar button').trigger('click')
+  await flushPromises()
+  await vi.advanceTimersByTimeAsync(200)
+
+  expect(mocks.api.mock.calls.filter(([url]) => url === '/api/terminal/batch-sends')).toHaveLength(1)
+  expect(mocks.api.mock.calls.filter(([url]) => url === '/api/terminal/batch-sends/script-job/cancel')).toHaveLength(1)
+  expect(wrapper.get('.script-output').text()).toContain('无法读取发送状态')
+})
 afterEach(() => { wrappers.splice(0).forEach(item => item.unmount()); vi.useRealTimers(); Reflect.deleteProperty(window, 'netconsoleDesktop') })
 async function bar(overrides: { active?: TerminalSession } = {}) { const wrapper = mount(ConsoleCommandBar, { props: { sessions, active: overrides.active || sessions[0]!, selected: ['two'], selectedDevices: [] }, global: { stubs: { ElDialog: { template: '<div><slot /><slot name="footer" /></div>' }, ElTable: true, ElTableColumn: true } } }); wrappers.push(wrapper); await flushPromises(); return wrapper }
 describe('console commands keep explicit target semantics', () => {

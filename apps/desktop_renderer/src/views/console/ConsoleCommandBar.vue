@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { apiRequest } from '../../api/client'
 import { cloneTerminalSession, createTerminalSession, type TerminalSession, type TerminalSessionConnection } from '../../api/terminal'
@@ -48,12 +48,17 @@ const scriptRunning = ref(false)
 const scriptOutput = ref<string[]>([])
 const scriptStatus = ref('')
 let stopScriptRequested = false
-let activeScriptJobId = ''
+let scriptConfirming = false
+let scriptSessionId = ''
+let activeScriptJob: { id: string; cancellation?: Promise<boolean> } | undefined
 let poll: ReturnType<typeof setInterval> | undefined
 const pendingJobs = new Map<string, number>()
 let refreshing = false
 let disposed = false
 const activeSessions = computed(() => props.sessions.filter(item => ['CONNECTED', 'RUNNING'].includes(item.state)))
+watch(activeSessions, sessions => {
+  if (scriptRunning.value && !sessions.some(session => session.session_id === scriptSessionId)) void stopScript()
+})
 const chosen = computed(() => target.value === 'all' ? activeSessions.value : target.value === 'selected' ? props.sessions.filter(item => props.selected.length ? props.selected.includes(item.session_id) : props.selectedDevices.some(device => device.device_uuid === item.device_uuid)) : props.active ? [props.active] : [])
 const filteredButtons = computed(() => (group.value?.buttons || [])
   .filter(button => button.enabled && `${button.name} ${button.text}`.toLocaleLowerCase().includes(query.value.trim().toLocaleLowerCase()))
@@ -164,7 +169,7 @@ async function waitForScriptDelay(milliseconds: number, deadline: number): Promi
   if (Date.now() >= deadline && !stopScriptRequested) throw new Error('脚本运行超过 15 分钟')
 }
 async function runScript(source: string) {
-  if (scriptRunning.value) return
+  if (scriptRunning.value || scriptConfirming) return
   let script
   try {
     script = parseConsoleRunScriptJson(source)
@@ -185,6 +190,7 @@ async function runScript(source: string) {
     ElMessage.error(error instanceof Error ? error.message : String(error))
     return
   }
+  scriptConfirming = true
   try {
     await ElMessageBox.confirm(h('div', [
       h('p', [session.device_name, session.address, session.session_name].filter(Boolean).join(' · ')),
@@ -192,6 +198,8 @@ async function runScript(source: string) {
     ]), '运行 Console 脚本', { type: 'warning' })
   } catch {
     return
+  } finally {
+    scriptConfirming = false
   }
   if (disposed || props.active?.session_id !== session.session_id || !['RUNNING', 'CONNECTED'].includes(props.active.state)) return
 
@@ -200,7 +208,7 @@ async function runScript(source: string) {
   scriptStatus.value = '运行中'
   scriptOutput.value = []
   stopScriptRequested = false
-  activeScriptJobId = ''
+  scriptSessionId = session.session_id
   const deadline = Date.now() + 900_000
   try {
     for (const [index, step] of steps.entries()) {
@@ -212,46 +220,57 @@ async function runScript(source: string) {
         continue
       }
 
-      scriptStatus.value = `发送步骤 ${index + 1}/${script.steps.length}`
+      scriptStatus.value = `发送步骤 ${index + 1}/${steps.length}`
       const job = await apiRequest<Job>('/api/terminal/batch-sends', {
         method: 'POST',
         body: JSON.stringify({ session_ids: [session.session_id], text: step.text, mode: 'escaped', interval_ms: 0, execution_mode: 'sequential', max_concurrency: 1, device_timeout: 15, total_timeout: 600, max_retries: 0, fail_policy: 'stop', scope: 'current' }),
       })
-      activeScriptJobId = job.id
       let current = job
+      activeScriptJob = { id: job.id }
       while (current.rows.some(row => ['WAITING', 'RUNNING'].includes(row.state))) {
         if (stopScriptRequested) {
-          await apiRequest(`/api/terminal/batch-sends/${job.id}/cancel`, { method: 'POST' }).catch(() => undefined)
+          if (!await cancelActiveScriptJob()) throw new Error('取消请求失败')
           break
         }
         if (Date.now() >= deadline) {
-          await apiRequest(`/api/terminal/batch-sends/${job.id}/cancel`, { method: 'POST' }).catch(() => undefined)
           throw new Error('脚本运行超过 15 分钟')
         }
         await new Promise(resolve => setTimeout(resolve, 200))
+        if (stopScriptRequested) continue
         current = await apiRequest<Job>(`/api/terminal/batch-sends/${job.id}`)
       }
       const row = current.rows[0]
       if (row?.output) appendScriptOutput(row.output)
-      if (row?.state !== 'SENT' && !stopScriptRequested) throw new Error(row?.error || `脚本步骤 ${index + 1} 未能确认写入`)
-      activeScriptJobId = ''
+      activeScriptJob = undefined
+      if (row?.state !== 'SENT' && !stopScriptRequested) {
+        throw new Error(`脚本步骤 ${index + 1} 未能确认写入${row?.error ? `：${row.error}` : ''}`)
+      }
     }
     scriptStatus.value = stopScriptRequested ? '已停止' : '完成'
   } catch (error) {
-    scriptStatus.value = '失败'
-    appendScriptOutput(`\n${error instanceof Error ? error.message : String(error)}`)
+    const cancelled = await cancelActiveScriptJob()
+    scriptStatus.value = stopScriptRequested && activeScriptJob && cancelled ? '已停止' : '失败'
+    if (scriptStatus.value === '失败') {
+      appendScriptOutput(`\n${error instanceof Error ? error.message : String(error)}${cancelled ? '' : '\n未能确认停止当前发送'}`)
+    }
   } finally {
     scriptRunning.value = false
-    activeScriptJobId = ''
+    scriptSessionId = ''
+    activeScriptJob = undefined
   }
+}
+function cancelActiveScriptJob(): Promise<boolean> {
+  const job = activeScriptJob
+  if (!job) return Promise.resolve(true)
+  job.cancellation ??= apiRequest(`/api/terminal/batch-sends/${job.id}/cancel`, { method: 'POST' })
+    .then(() => true, () => false)
+  return job.cancellation
 }
 async function stopScript() {
   if (!scriptRunning.value) return
   stopScriptRequested = true
   scriptStatus.value = '正在停止'
-  if (activeScriptJobId) {
-    await apiRequest(`/api/terminal/batch-sends/${activeScriptJobId}/cancel`, { method: 'POST' }).catch(() => undefined)
-  }
+  await cancelActiveScriptJob()
 }
 async function importScript(event: Event) {
   const input = event.target as HTMLInputElement
@@ -432,7 +451,7 @@ async function newGroup() { const { value } = await ElMessageBox.prompt('按钮�
       <div class="batch-options"><label>执行<select v-model="executionMode" aria-label="批量执行方式"><option value="concurrent">并发</option><option value="sequential">顺序</option></select></label><label>最大并发<input v-model.number="maxConcurrency" aria-label="最大并发数" type="number" min="1" max="16" :disabled="executionMode === 'sequential'"></label><label>单设备超时<input v-model.number="deviceTimeout" aria-label="单设备超时" type="number" min="1" max="300">秒</label><label>总超时<input v-model.number="totalTimeout" aria-label="批量总超时" type="number" min="1" max="3600">秒</label><label>失败重试<input v-model.number="maxRetries" aria-label="失败重试次数" type="number" min="0" max="3"></label><label>失败后<select v-model="failPolicy" aria-label="失败后的处理"><option value="continue">继续</option><option value="stop">停止后续</option></select></label></div>
     </div>
     <el-dialog v-model="preview" title="发送预览" width="min(700px,90vw)"><p>{{ target }} · {{ target === 'new' && selectedDevices.length ? selectedDevices.length : chosen.length }} 个目标</p><div>{{ target === 'new' && selectedDevices.length ? selectedDevices.map(item => item.name).join('、') : chosen.map(item => item.session_name || item.device_name).join('、') }}</div><pre>{{ pendingButton?.text || text }}</pre><template #footer><el-button @click="preview = false">取消</el-button><el-button type="primary" :loading="busy" @click="send">确认发送</el-button></template></el-dialog>
-    <el-dialog v-model="scriptDialog" title="Console 脚本运行" width="min(760px,92vw)" :close-on-click-modal="!scriptRunning">
+    <el-dialog v-model="scriptDialog" title="Console 脚本运行" width="min(760px,92vw)" :close-on-click-modal="!scriptRunning" :close-on-press-escape="!scriptRunning" :show-close="!scriptRunning">
       <p>{{ scriptStatus }}</p>
       <pre class="script-output">{{ scriptOutput.join('') || '等待脚本输出' }}</pre>
       <template #footer><el-button :disabled="scriptRunning" @click="scriptDialog = false">关闭</el-button><el-button v-if="scriptRunning" type="danger" @click="stopScript">停止脚本</el-button></template>

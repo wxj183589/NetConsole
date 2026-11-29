@@ -144,6 +144,7 @@ const tabsStub = defineComponent({
       h('button', { 'data-testid': 'tab-interfaces', onClick: () => { emit('update:modelValue', 'interfaces'); emit('tab-change', 'interfaces') } }, '接口'),
       h('button', { 'data-testid': 'tab-optical', onClick: () => { emit('update:modelValue', 'optical'); emit('tab-change', 'optical') } }, '光模块'),
       h('button', { 'data-testid': 'tab-lldp', onClick: () => { emit('update:modelValue', 'lldp'); emit('tab-change', 'lldp') } }, 'LLDP'),
+      h('button', { 'data-testid': 'tab-configuration', onClick: () => { emit('update:modelValue', 'configuration'); emit('tab-change', 'configuration') } }, '配置'),
       h('button', { 'data-testid': 'tab-business', onClick: () => { emit('update:modelValue', 'business'); emit('tab-change', 'business') } }, '关联业务'),
       slots.default?.(),
     ])
@@ -328,6 +329,44 @@ describe('Device detail recent-change states', () => {
 })
 
 describe('DeviceDetailPanel mounted interactions', () => {
+  it('clears selected configuration snapshots when the page or device changes', async () => {
+    const source = { available: true, source: 'snapshot', collected_at: '', reason: null }
+    mocks.getDeviceDetailSection.mockImplementation(async (_id, _section, query) => ({
+      items: (query.page === 1 ? [11, 12] : [21, 22]).map((snapshot_id) => ({
+        snapshot_id, snapshot_type: 'running', filename: `snapshot-${snapshot_id}.cfg`,
+      })),
+      total: 52, page: query.page, page_size: 50, total_pages: 2, source,
+    }))
+    const wrapper = await renderPanel()
+    await wrapper.get('[data-testid="tab-configuration"]').trigger('click')
+    await flushPromises()
+    const compare = () => wrapper.findAll('button').find((button) => button.text() === '比较选中')!
+    const pane = () => wrapper.findAll('.device-detail-section-pane').find((section) => section.text().includes('比较选中'))!
+    const checkboxes = () => pane().findAll<HTMLInputElement>('input[type="checkbox"]')
+    const selectSnapshots = async () => {
+      await checkboxes()[0]!.setValue(true)
+      await checkboxes()[1]!.setValue(true)
+    }
+    await selectSnapshots()
+    expect(compare().attributes('disabled')).toBeUndefined()
+
+    await pane().get('[data-testid="next-page"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.getDeviceDetailSection).toHaveBeenLastCalledWith('device-1', 'configuration', expect.objectContaining({ page: 2 }))
+    expect(compare().attributes('disabled')).toBeDefined()
+    expect(checkboxes().every((checkbox) => !checkbox.element.checked)).toBe(true)
+
+    await selectSnapshots()
+    await wrapper.setProps({ deviceUuid: 'device-2', overview: { ...overview, device_uuid: 'device-2' } })
+    await wrapper.get('[data-testid="tab-configuration"]').trigger('click')
+    await flushPromises()
+
+    expect(compare().attributes('disabled')).toBeDefined()
+    expect(checkboxes().every((checkbox) => !checkbox.element.checked)).toBe(true)
+    wrapper.unmount()
+  })
+
   it('renders backend-visible tabs, loads a section lazily once, and paginates', async () => {
     const wrapper = await renderPanel()
     expect(wrapper.find('[data-testid="tab-interfaces"]').exists()).toBe(true)
