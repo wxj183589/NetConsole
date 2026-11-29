@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 import netconsole.services.ground_unattended.syslog_runtime as syslog_runtime
+from netconsole.core.database import Database
 from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
 from netconsole.services.ground_unattended.syslog_runtime import (
     RawCompressionWorker,
@@ -649,12 +650,12 @@ os._exit(77)
     )
     assert child.returncode == 77, child.stdout + child.stderr
     db_path = tmp_path / "ground" / "index.sqlite"
-    with closing(sqlite3.connect(db_path)) as db:
-        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        assert db.execute("SELECT COUNT(*) FROM ground_unattended_wmesh_events").fetchone() == (0,)
+    with closing(Database(db_path).connect_readonly()) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert db.execute("SELECT COUNT(*) FROM ground_unattended_wmesh_events").fetchone()[0] == 0
         assert db.execute(
             "SELECT COUNT(*) FROM ground_unattended_events WHERE dedup_key LIKE 'raw-syslog:%'"
-        ).fetchone() == (0,)
+        ).fetchone()[0] == 0
     receiver = _receiver(tmp_path, capacity=8)
     try:
         receiver.replay_pending_events(max_records=100)
@@ -665,14 +666,14 @@ os._exit(77)
         receiver.replay_pending_events(max_records=100)
     finally:
         assert receiver.stop(timeout_seconds=15)["success"] is True
-    with closing(sqlite3.connect(db_path)) as db:
-        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    with closing(Database(db_path).connect_readonly()) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         raw_count = db.execute(
             "SELECT SUM(record_count) FROM ground_unattended_raw_files WHERE data_type='syslog'"
         ).fetchone()[0]
-        projected = db.execute(
+        projected = [row[0] for row in db.execute(
             "SELECT dedup_key FROM ground_unattended_events WHERE dedup_key LIKE 'raw-syslog:%'"
-        ).fetchall()
+        )]
     assert raw_count == 20
     assert len(projected) == len(set(projected)) == 20
 
