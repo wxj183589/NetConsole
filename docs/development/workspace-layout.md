@@ -56,6 +56,17 @@ D:\study\NetConsole-Workspace\worktrees\<task-id-or-branch-name>
 
 任务合并后进入回收候选检查；未合并、dirty、有未跟踪成果、存在活动进程或用途不明的 Worktree 不得自动删除。Git Worktree 只能使用 `git worktree add/remove` 管理，不能用普通目录移动或删除替代。
 
+从主仓库运行任务入口，登记实际负责人及仓库相对文件范围。
+
+```powershell
+python -m scripts.maintenance.task_worktree create <task-id> --owner <agent> --scope <path>
+python -m scripts.maintenance.task_worktree retire <task-id> --merged-into main
+```
+
+Git 原生注册是工作树事实源。 `reports/maintenance/worktree-<task-id>.json` 保存任务基线、范围和回收状态。主工作树检出已包含任务提交的集成分支后，先停止相关进程，核查和处理任务专属可重建产物，再执行回收。脚本遇到未跟踪或被忽略的残留文件时停止。创建失败保留记录与 Git 状态供定位。
+
+Electron 测试 Profile 使用隔离运行根。截图和性能证据放在测试报告目录或相应隔离运行根，记录任务、提交和运行 ID。原始归档及迁移保全使用 Workspace 的 `archives/<task-id>`，保留原路径及校验清单。
+
 ## 3. 测试数据、构建和报告
 
 | 用途 | 规范路径 |

@@ -18,6 +18,18 @@ def _make_dirs(root: Path, names: set[str]) -> None:
         (root / name).mkdir(parents=True)
 
 
+def test_linked_checkout_infers_workspace_scope(tmp_path: Path) -> None:
+    root = tmp_path / "NetConsole-Workspace"
+    linked = root / "worktrees" / "task"
+    linked.mkdir(parents=True)
+    subprocess.run(("git", "init", "-q", str(linked)), check=True)
+    unexpected = root / "unexpected"
+    unexpected.mkdir()
+
+    assert any(item.path == str(unexpected) for item in run_checks(linked))
+    assert not any(item.path == str(unexpected) for item in run_checks(linked, repo_only=True))
+
+
 def test_workspace_top_level_allows_standard_directories_and_registered_exceptions(tmp_path: Path) -> None:
     _make_dirs(tmp_path, set(WORKSPACE_TOP_LEVEL))
 

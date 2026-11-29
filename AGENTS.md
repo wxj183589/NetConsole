@@ -129,6 +129,10 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 ## Workspace 目录规则是强制开发约束
 
+- 多代理并行时，主控在主工作树集成。设备与无线、任务与文件、上游研究、Ground/轨旁/UI 各自使用独立任务分支与 Worktree。开工记录文件范围及共享契约，完成后提交代码及测试证据。共享文件由主控协调。
+- 新建和回收使用 Workspace 规范中的 `scripts.maintenance.task_worktree`。保留未合并分支、未提交成果和历史验收。
+- 交接记录实际阅读和使用的技能、用途及验证结果。没有对应技能时记录实际采用的规范和验证路径。
+
 任何开发代理在创建目录、Git Worktree、测试副本或构建输出之前，必须检查 [`docs/development/workspace-layout.md`](./docs/development/workspace-layout.md)，并运行 `python -m scripts.check_workspace_layout`。未经用户明确批准，不得新增 Workspace 或主仓库顶层目录；发现规则冲突时必须停止并请求确认，不得自行绕过。历史例外只允许保留，不允许未经批准继续扩展。
 
 ## Skill 路由

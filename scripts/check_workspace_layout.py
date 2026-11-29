@@ -530,6 +530,8 @@ def check_worktree_locations(
 
 def _default_workspace(repo_root: Path) -> Path | None:
     candidate = _absolute(repo_root).parent
+    if candidate.name.casefold() == "worktrees" and candidate.parent.name.casefold() == WORKSPACE_NAME.casefold():
+        return candidate.parent
     return candidate if candidate.name.casefold() == WORKSPACE_NAME.casefold() else None
 
 
@@ -561,13 +563,13 @@ def _format_violation(violation: Violation) -> str:
     )
 
 
-def run_checks(repo_root: Path, workspace_root: Path | None = None) -> list[Violation]:
+def run_checks(repo_root: Path, workspace_root: Path | None = None, *, repo_only: bool = False) -> list[Violation]:
     repo_root = _absolute(repo_root)
     workspace_root = _absolute(workspace_root) if workspace_root is not None else _default_workspace(repo_root)
     result = check_repository_root(repo_root)
     worktree_paths, git_result = _git_worktrees(repo_root)
     result.extend(git_result)
-    if workspace_root is not None:
+    if workspace_root is not None and not repo_only:
         independent_worktree_paths: tuple[Path, ...] = ()
         workspace_repository_worktrees: dict[Path, tuple[Path, ...]] = {}
         if _workspace_root_allows_independent_probe(workspace_root):
@@ -648,7 +650,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("WORKSPACE_LAYOUT_CHECK=ERROR")
         print("正式数据根不属于目录规则检查范围；未访问该路径。")
         return 2
-    violations = run_checks(repo_root, workspace_root)
+    violations = run_checks(repo_root, workspace_root, repo_only=args.repo_only)
     print("WORKSPACE_SCOPE=" + ("WORKSPACE_AND_REPOSITORY" if workspace_root is not None else "REPOSITORY_ONLY"))
     if violations:
         print("WORKSPACE_LAYOUT_CHECK=FAIL")

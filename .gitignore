@@ -28,7 +28,6 @@ tmp/
 /release/
 
 # Build output
-/build/
 dist/
 *.spec
 *.spec.bak
