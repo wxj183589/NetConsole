@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import re
+from netconsole.core.log_event import _DETAIL_TOKEN_RE, log_context, strip_detail_quotes
 
 
 LOG_EVENT_ZH_MAP = {
@@ -145,7 +145,25 @@ LOG_LEVEL_ZH_MAP = {
     "CRITICAL": "严重",
 }
 
-_DETAIL_TOKEN_RE = re.compile(r"(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)=(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;]+)")
+_ROUTINE_EVENTS = frozenset({"API_REQUEST", "API_REQUEST_COMPLETED", "API_PERFORMANCE_PROFILE", "TRACKSIDE_AP_SNAPSHOT_BUILT"})
+
+
+def matches_log_filters(row: dict[str, str], filters: dict[str, str | bool]) -> bool:
+    if filters.get("important") and row.get("level") in {"DEBUG", "INFO"} and (
+        row.get("level") == "DEBUG" or row.get("event", "").partition(":")[0] in _ROUTINE_EVENTS
+    ):
+        return False
+    timestamp = row.get("time", "")
+    start = str(filters.get("start_time") or "")
+    end = str(filters.get("end_time") or "")
+    if (start and timestamp < start.replace("T", " ")) or (end and timestamp > end.replace("T", " ")):
+        return False
+    fields = [key for key in ("category", "module", "site_id", "device_id", "request_id", "task_id") if filters.get(key)]
+    if not fields:
+        return True
+    needs_category = "category" in fields and row.get("category") == "other"
+    context = row if not needs_category and all(key in row for key in fields) else log_context(row)
+    return all(context[key].casefold() == str(filters[key]).strip().casefold() for key in fields)
 
 
 def display_log_event(event: str) -> str:
@@ -157,7 +175,7 @@ def display_log_event(event: str) -> str:
     prefix, separator, suffix = code.partition(":")
     if separator and prefix in LOG_EVENT_ZH_MAP:
         return f"{LOG_EVENT_ZH_MAP[prefix]}：{suffix}"
-    return "未分类事件"
+    return code
 
 
 def display_log_level(level: str) -> str:
@@ -172,7 +190,7 @@ def display_log_detail(detail: str) -> str:
     replacements: list[tuple[int, int, str]] = []
     for match in _DETAIL_TOKEN_RE.finditer(text):
         key = match.group("key")
-        value = _strip_quotes(match.group("value"))
+        value = strip_detail_quotes(match.group("value"))
         replacements.append(
             (match.start(), match.end(), f"{DETAIL_KEY_ZH_MAP.get(key, key)}={DETAIL_VALUE_ZH_MAP.get(value, value)}")
         )
@@ -193,6 +211,7 @@ def display_log_row(row: dict[str, str]) -> dict[str, str]:
     raw_level = row.get("level", "")
     return {
         **row,
+        **log_context(row),
         "display_level": display_log_level(raw_level),
         "display_event": display_log_event(raw_event),
         "display_detail": display_log_detail(raw_detail),
@@ -200,13 +219,6 @@ def display_log_row(row: dict[str, str]) -> dict[str, str]:
         "raw_detail": raw_detail,
         "raw_level": raw_level,
     }
-
-
-def _strip_quotes(value: str) -> str:
-    text = str(value or "")
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
-        return text[1:-1]
-    return text
 
 
 __all__ = [

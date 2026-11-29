@@ -5,6 +5,7 @@ import threading
 import time
 
 import paramiko
+import pytest
 
 from netconsole.core.paths import PathResolver
 from netconsole.core.database import Database
@@ -202,7 +203,8 @@ def test_ssh_transport_uses_real_interactive_shell_and_pty(tmp_path) -> None:
     assert "\x1b[32mLAB-SW\x1b[0m\r\n" in _wait_for_output(transport, "<LAB-SW>")
     transport.write("system-view\r")
     transport.write("\x03")
-    assert "system-view\r" in _wait_for_output(transport, "system-view")
+    echoed = _wait_for_output(transport, "\x03")
+    assert "system-view\r" in echoed.replace("<LAB-SW>", "")
     transport.resize(160, 48)
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline and (160, 48) not in server.resize_requests:
@@ -210,7 +212,7 @@ def test_ssh_transport_uses_real_interactive_shell_and_pty(tmp_path) -> None:
     transport.close()
     thread.join(timeout=3)
 
-    assert received == [b"system-view\r", b"\x03"]
+    assert b"".join(received) == b"system-view\r\x03"
     assert server.resize_requests[0] == (132, 40)
     assert (160, 48) in server.resize_requests
 
@@ -313,3 +315,98 @@ def test_telnet_transport_logs_in_with_password_only(tmp_path) -> None:
         transport.close()
     assert not thread.is_alive()
     assert received == [b"\xff\xfb\x18secret\r\n", b"system-view\r\n", b"\x03"]
+
+
+def test_telnet_transport_closes_socket_when_peer_disconnects(tmp_path) -> None:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = int(listener.getsockname()[1])
+
+    def disconnect_after_login() -> None:
+        client, _address = listener.accept()
+        client.settimeout(3)
+        try:
+            client.sendall(b"login: ")
+            assert b"operator\r\n" in client.recv(128)
+            client.sendall(b"Password: ")
+            assert b"secret\r\n" in client.recv(128)
+        finally:
+            client.close()
+            listener.close()
+
+    thread = threading.Thread(target=disconnect_after_login, daemon=True)
+    thread.start()
+    paths = PathResolver(data_root=tmp_path / "data")
+    target = ConnectionTarget(
+        protocol="Telnet",
+        device_type="hp_comware_telnet",
+        host="127.0.0.1",
+        port=port,
+        username="operator",
+        password="secret",
+    )
+    transport = TelnetInteractiveTransport(paths, target, site_id="test")
+    transport.connect(120, 32)
+    thread.join(timeout=3)
+
+    assert not thread.is_alive()
+    with pytest.raises(ConnectionError, match="closed"):
+        transport.read()
+
+    sock = transport._socket
+    transport.close()
+
+    assert sock is not None and sock.fileno() == -1
+    assert transport._socket is None
+
+
+def test_telnet_login_prompt_timeout_closes_socket(tmp_path) -> None:
+    class LoginTimeoutSocket:
+        def __init__(self) -> None:
+            self.closed = False
+            self.sent: list[bytes] = []
+
+        def settimeout(self, _timeout: float) -> None:
+            return None
+
+        def recv(self, _maximum: int) -> bytes:
+            if not self.sent:
+                return b"device banner without a login prompt"
+            raise socket.timeout()
+
+        def sendall(self, data: bytes) -> None:
+            self.sent.append(data)
+
+        def close(self) -> None:
+            self.closed = True
+
+        def shutdown(self, _how: int) -> None:
+            return None
+
+    client_socket = LoginTimeoutSocket()
+    target = ConnectionTarget(
+        protocol="Telnet",
+        device_type="hp_comware_telnet",
+        host="127.0.0.1",
+        port=23,
+        username="operator",
+        password="secret",
+    )
+    transport = TelnetInteractiveTransport(
+        PathResolver(data_root=tmp_path / "data"), target, site_id="test"
+    )
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr("netconsole.services.terminal_transports.socket.create_connection", lambda *_args, **_kwargs: client_socket)
+    started = time.monotonic()
+
+    try:
+        with pytest.raises(TimeoutError, match="login prompt timeout"):
+            transport.connect(120, 32)
+    finally:
+        transport.close()
+        monkeypatch.undo()
+
+    assert 14 <= time.monotonic() - started < 16
+    assert transport._socket is None
+    assert client_socket.closed

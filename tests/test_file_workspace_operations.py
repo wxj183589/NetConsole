@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from zipfile import ZipFile
 import io
 import socket
 import threading
@@ -90,6 +91,55 @@ def test_copy_verify_move_delete_and_task_link(workspace):
     assert not (manager.root / "http" / "renamed.cfg").exists()
     assert history.created[0]["task_id"] == copied["task_id"]
     assert any(event[0] == copied["task_id"] and event[1] == "finished" for event in history.events)
+
+
+def test_desktop_directory_accepts_only_current_managed_directory_references(workspace):
+    service, manager, _ = workspace
+    root = manager.root / "http"
+    (root / "archive").mkdir()
+    (root / "status.txt").write_text("ready", encoding="utf-8")
+    page = service.browse(manager, "http")
+    archive, file = page["items"]
+    assert service.desktop_directory(manager, archive["id"], "file-test") == root / "archive"
+    with pytest.raises(ValueError, match="受管目录"):
+        service.desktop_directory(manager, file["id"], "file-test")
+    with pytest.raises(ValueError, match="当前局点"):
+        service.desktop_directory(manager, archive["id"], "other-site")
+    with pytest.raises(ValueError, match="当前局点"):
+        service.desktop_directory(manager, "../archive", "file-test")
+
+
+def test_text_preview_limits_reads_and_rejects_unmanaged_references(workspace):
+    service, manager, _ = workspace
+    root = manager.root / "http"
+    (root / "sample.txt").write_text("a" * 65_537, encoding="utf-8")
+    entry = service.browse(manager, "http")["items"][0]["id"]
+    assert service.preview(manager, entry) == {
+        "name": "sample.txt", "text": "a" * 65_536, "truncated": True,
+    }
+    with pytest.raises(ValueError):
+        service.preview(manager, "../sample.txt")
+
+
+def test_local_archive_publishes_complete_zip_without_overwriting(workspace):
+    service, manager, _ = workspace
+    root = manager.root / "http"
+    (root / "sample" / "empty").mkdir(parents=True)
+    (root / "sample" / "proof.txt").write_bytes(b"fixture")
+    page = service.browse(manager, "http")
+    reference = page["items"][0]["id"]
+    args = (manager, "archive", reference, page["directory_id"], "sample.zip")
+    result = wait(service, service.submit(*args))
+    assert result["status"] == "COMPLETED", result
+    target = root / "sample.zip"
+    original = target.read_bytes()
+    assert result["sha256"] == hashlib.sha256(original).hexdigest()
+    with ZipFile(target) as archive:
+        assert archive.read("sample/proof.txt") == b"fixture"
+        assert "sample/empty/" in archive.namelist()
+    assert wait(service, service.submit(*args, overwrite=True))["status"] == "FAILED"
+    assert target.read_bytes() == original
+    assert not list(root.glob("*.part"))
 
 
 def test_running_share_is_read_only_and_upload_staging_cleaned(workspace):

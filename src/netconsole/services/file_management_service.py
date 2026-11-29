@@ -76,6 +76,7 @@ from netconsole.services.mesh_catalog_index_service import MeshCatalogIndexServi
 from netconsole.services.mesh_storage_service import MeshStorageService
 from netconsole.services.mesh_derived_data_maintenance_service import MeshDerivedDataMaintenanceService
 from netconsole.services.job_center.web_export_event_safety import redact_web_task_text
+from netconsole.services.job_center.task_application_service import TaskResourceConflictError
 from netconsole.services.netmiko_connection import sanitize_sensitive_text
 from netconsole.services.site_storage import SiteRegistryRepository, SiteStorageError
 
@@ -164,6 +165,7 @@ class FileDesktopActionCommand:
     site_id: str = ""
     path: Path | None = None
     device_id: str = ""
+    local_entry_id: str = ""
 
 
 @dataclass
@@ -981,6 +983,8 @@ class FileManagementApplicationService:
         elif selected == "open_local":
             entry = self._local_entry(site, local_entry_id)
             command = FileDesktopActionCommand(action=selected, site_id=site, path=entry.path)
+        elif selected == "open_workspace_dir":
+            command = FileDesktopActionCommand(action=selected, site_id=site, local_entry_id=local_entry_id)
         elif selected != "winscp":
             raise FileManagementError("不支持的桌面动作")
         expires_at = datetime.now(UTC) + timedelta(seconds=60)
@@ -1013,11 +1017,21 @@ class FileManagementApplicationService:
             raise FileReferenceNotFound("桌面动作引用不存在或已过期")
         return action.command
 
-    def execute_desktop_action(self, action_ref: str) -> FileDesktopActionResultDTO:
+    def execute_desktop_action(self, action_ref: str, *, local_network_services=None) -> FileDesktopActionResultDTO:
         command = self.consume_desktop_action(action_ref)
         service = self._desktop_action_service
         if service is None or service.runtime_mode is not RuntimeMode.DESKTOP:
             raise FileManagementError("当前运行模式不允许桌面动作")
+        if command.action == "open_workspace_dir":
+            try:
+                path = self.workspace_operations.desktop_directory(
+                    local_network_services, command.local_entry_id, command.site_id,
+                )
+            except (ValueError, OSError) as exc:
+                raise FileManagementError(str(exc)) from exc
+            return FileDesktopActionResultDTO(
+                action=command.action, success=True, message="已打开目录。", target_path=str(path),
+            )
         if command.action in {"open_local", "open_result", "open_result_dir"}:
             if command.path is None:
                 raise FileManagementError("桌面动作目标不存在")
@@ -1235,14 +1249,17 @@ class FileManagementApplicationService:
             else:
                 try:
                     self._start_process_job(job, on_complete=self._on_download_complete)
+                except TaskResourceConflictError:
+                    self._persist_waiting_download(site, task_id, params, protected_descriptor)
                 except Exception as exc:
                     raise RuntimeError("文件下载任务启动失败") from exc
-                self._record_task_metadata(
-                    site,
-                    task_id,
-                    DOWNLOAD_DESCRIPTOR_EVENT,
-                    {"protected_descriptor": protected_descriptor},
-                )
+                else:
+                    self._record_task_metadata(
+                        site,
+                        task_id,
+                        DOWNLOAD_DESCRIPTOR_EVENT,
+                        {"protected_descriptor": protected_descriptor},
+                    )
         return self.download_task(site, task_id) or FileDownloadTaskDTO(
             task_id=task_id,
             site_id=site,
@@ -2532,6 +2549,8 @@ class FileManagementApplicationService:
             )
             try:
                 self._start_process_job(job, on_complete=self._on_download_complete)
+            except TaskResourceConflictError:
+                return
             except Exception:
                 self.task_service.record_external_event(
                     snapshot.task_id,
@@ -2539,20 +2558,19 @@ class FileManagementApplicationService:
                     {"message": "文件下载任务恢复启动失败"},
                     site_name=site,
                 )
-            finally:
-                latest = repository.get(snapshot.task_id)
-                if latest is not None:
-                    repository.record(
-                        latest,
-                        TaskEvent(
-                            event_id=uuid4().hex,
-                            task_id=snapshot.task_id,
-                            type=DOWNLOAD_WAITING_EVENT,
-                            time=utc_now_iso(),
-                            source="file_management",
-                            payload={"waiting": False},
-                        ),
-                    )
+            latest = repository.get(snapshot.task_id)
+            if latest is not None:
+                repository.record(
+                    latest,
+                    TaskEvent(
+                        event_id=uuid4().hex,
+                        task_id=snapshot.task_id,
+                        type=DOWNLOAD_WAITING_EVENT,
+                        time=utc_now_iso(),
+                        source="file_management",
+                        payload={"waiting": False},
+                    ),
+                )
 
     def _job_params(self, site: str, descriptor: dict[str, object]) -> dict[str, object]:
         return {

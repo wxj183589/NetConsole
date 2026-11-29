@@ -24,6 +24,7 @@ import {
 import { GrantedPathRegistry } from './path-access'
 import { UiPreferenceStore } from './ui-preferences'
 import { DetachedTerminalWindowManager } from './terminal-window-manager'
+import { TerminalSync } from './terminal-sync'
 import { ExternalToolStore } from './external-tool-store'
 import { ExternalToolService } from './external-tool-service'
 import { launchExternalToolElevated } from './elevated-tool-launcher'
@@ -350,6 +351,17 @@ async function startDesktop(): Promise<void> {
         counts.length > 0 ? `正在安全停止后台任务（${counts.join('，')}）` : '正在安全停止后台任务',
       )
     },
+    onShutdownComponent: (trace) => {
+      const counts = [
+        trace.activeTasks == null ? undefined : `任务 ${trace.activeTasks}`,
+        trace.activeWorkers == null ? undefined : `Worker ${trace.activeWorkers}`,
+        trace.activeConnections == null ? undefined : `连接 ${trace.activeConnections}`,
+      ].filter((value): value is string => Boolean(value))
+      shutdownProgressPage?.update(
+        trace.status === 'FAILED' || trace.status === 'TIMEOUT' ? 'shutdown_incomplete' : trace.phase,
+        `${trace.componentName}：${trace.status}${counts.length ? `（${counts.join('，')}）` : ''}`,
+      )
+    },
   })
   backend = createManagedBackend(config.dataRoot, startupSiteId)
   const developmentMenu = isDevelopmentMenuEnabled(config.devServerUrl)
@@ -479,7 +491,21 @@ async function startDesktop(): Promise<void> {
     closeToTrayEnabled,
     visibleWindowCount: 1,
   })
+  const terminalSync = new TerminalSync({
+    owner: sender => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents === sender),
+    detached: sender => [...(terminalWindowManager?.bySession || [])].find(([, window]) => !window.isDestroyed() && window.webContents === sender)?.[0],
+    ids: () => [...(terminalWindowManager?.bySession.keys() || [])],
+    sendOwner: event => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(DESKTOP_IPC.terminalSyncEvent, event) },
+    sendDetached: (id, event) => {
+      const window = terminalWindowManager?.bySession.get(id)
+      if (window && !window.isDestroyed()) window.webContents.send(DESKTOP_IPC.terminalSyncEvent, event)
+    },
+  })
+  mainWindow.webContents.on('did-start-navigation', () => terminalSync.clear())
+  mainWindow.webContents.on('render-process-gone', () => terminalSync.clear())
+  mainWindow.once('closed', () => terminalSync.clear())
   terminalWindowManager = new DetachedTerminalWindowManager({
+    onWindowChange: id => terminalSync.changed(id),
     create: () => {
       const window = createMainWindow(Boolean(config.devServerUrl), developmentMenu, 'NetConsole 终端')
       installManagedWindowDiagnostics(window, false)
@@ -491,7 +517,15 @@ async function startDesktop(): Promise<void> {
       target.searchParams.set('netconsole_host', 'electron')
       return target.toString()
     },
-    prepare: (window, target) => { rememberManagedRendererTarget(window, target); armRendererThemeDisplay(window) },
+    prepare: (window, target) => {
+      rememberManagedRendererTarget(window, target)
+      armRendererThemeDisplay(window)
+      const id = new URL(target).searchParams.get('terminal_session')
+      if (id) {
+        window.webContents.on('render-process-gone', () => terminalSync.disconnected(id))
+        window.webContents.on('did-start-navigation', () => terminalSync.disconnected(id))
+      }
+    },
     verify: async id => {
       const runtime = requireManagedBackend().getRuntimeInfo()
       const response = await fetch(`${runtime.baseUrl}/api/terminal/sessions/${id}/window-claim`, { method: 'POST', headers: { [DESKTOP_SESSION_HEADER]: runtime.apiToken } })
@@ -503,6 +537,7 @@ async function startDesktop(): Promise<void> {
     },
   })
   desktopIpc = registerDesktopIpc({
+    terminalSync: (request, sender, url) => terminalSync.request(request, sender, url),
     openTerminalWindow: id => terminalWindowManager!.open(id),
     downloadsDirectory: () => app.getPath('downloads'),
     sftpDragRoot: join(desktopStorageContext.tempRoot, 'sftp-drag'),
@@ -1644,7 +1679,10 @@ function beginShutdownAndExit(): void {
     })
   }
   shutdownPromise = shutdown().then((complete) => {
-    if (!complete) return
+    if (!complete) {
+      shutdownPromise = undefined
+      return
+    }
     allowQuit = true
     traceSmoke('EXIT_REQUESTED')
     app.exit(requestedExitCode)
@@ -1704,8 +1742,12 @@ async function shutdown(): Promise<boolean> {
     const backendAlive = backend?.isOwnedProcessAlive() === true
       || [...retiringBackends].some((value) => value.isOwnedProcessAlive())
     if (backendAlive) logger('ELECTRON_BACKEND_PROCESS_STILL_ALIVE')
-    logger('ELECTRON_SHUTDOWN_INCOMPLETE', `backend_alive=${backendAlive}`)
-    shutdownProgressPage?.update('shutdown_incomplete', '退出过程中部分后台服务未及时结束，请查看日志')
+    const detail = `backend_alive=${backendAlive}`
+    logger('ELECTRON_SHUTDOWN_INCOMPLETE', detail)
+    shutdownProgressPage?.update(
+      'shutdown_incomplete',
+      `后台服务尚未完成清退（${detail}），请查看日志并重试退出。`,
+    )
     await flushShutdownLogs()
     return false
   }

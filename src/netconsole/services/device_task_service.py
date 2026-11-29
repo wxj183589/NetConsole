@@ -2,12 +2,18 @@ from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import replace
+from datetime import UTC, datetime
+import json
+import os
+from hashlib import sha256
+from pathlib import Path
 from time import monotonic
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+from netconsole.core.atomic_file import atomic_write_bytes, locked_file
 from netconsole.core.database import Database
 from netconsole.models.device import Device
 from netconsole.models.device_detail import identify_device_platform
@@ -15,6 +21,7 @@ from netconsole.models.task_snapshot import utc_now_iso
 from netconsole.models.task_state import TERMINAL_TASK_STATES
 from netconsole.parsers.h3c.version_parser import parse_version
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
+from netconsole.repositories.config_snapshot_repository import ConfigSnapshotRepository
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
 from netconsole.services.background_job import BackgroundJob
@@ -25,6 +32,9 @@ from netconsole.services.device_command_profile_service import (
     device_cli_output_is_unsupported,
 )
 from netconsole.services.device_scope import is_current_debug_device
+from netconsole.services.config_collection_web_service import ConfigCollectionApplicationService
+from netconsole.services.device_health_check_application_service import DeviceHealthCheckApplicationService
+from netconsole.services.device_upgrade_lab import SimulatedDevice, simulate_upgrade
 from netconsole.services.h3c_command_template import (
     CommandTemplatePreviewRequest,
     is_read_only_h3c_command,
@@ -33,7 +43,7 @@ from netconsole.services.h3c_command_template import (
 from netconsole.services.job_center.handlers.config_jobs import config_web_snapshot_fetch
 from netconsole.services.job_center.job_context import BackgroundTaskCancelled, JobContext
 from netconsole.services.job_center.local_process_adapter import LocalProcessAdapter
-from netconsole.services.job_center.task_application_service import TaskApplicationService
+from netconsole.services.job_center.task_application_service import TaskApplicationService, TaskResourceConflictError
 from netconsole.services.job_center.web_export_event_safety import redact_web_task_text
 from netconsole.services.netmiko_connection import (
     run_netmiko_with_retry,
@@ -45,7 +55,7 @@ from netconsole.services.site_manager import SiteManager
 
 DEVICE_TASK_TYPE = "device_maintenance_collection"
 DEVICE_TASK_OWNER = "web_device_task_center"
-DeviceTaskKind = Literal["configuration", "backup", "diagnostic", "optical", "lldp", "version", "custom", "wireless", "mesh"]
+DeviceTaskKind = Literal["configuration", "backup", "diagnostic", "optical", "lldp", "version", "custom", "wireless", "mesh", "config_diff", "config_preview", "config_generate", "health", "upgrade_lab"]
 DEVICE_TASK_LABELS = {
     "configuration": "配置收集",
     "backup": "配置备份",
@@ -56,7 +66,22 @@ DEVICE_TASK_LABELS = {
     "custom": "自定义命令采集",
     "wireless": "无线信息收集",
     "mesh": "MESH 收集",
+    "config_diff": "配置快照差异",
+    "config_preview": "已保存配置快照",
+    "config_generate": "生成待审阅配置",
+    "health": "设备健康检查",
+    "upgrade_lab": "模拟版本升级",
 }
+_LAB_IMAGE = b"NetConsole simulated firmware 2.0"
+
+
+def upgrade_lab_enabled() -> bool:
+    return os.environ.get("NETCONSOLE_RUNTIME_MODE") == "test" and os.environ.get("NETCONSOLE_DEVICE_UPGRADE_LAB") == "1"
+
+
+def _require_upgrade_lab() -> None:
+    if not upgrade_lab_enabled():
+        raise ValueError("模拟升级需要显式启用隔离测试环境")
 _COMMANDS = {
     "diagnostic": ("display version", "display cpu-usage", "display memory", "display interface brief"),
     "lldp": ("display lldp neighbor-information list", "display lldp neighbor-information verbose"),
@@ -76,12 +101,24 @@ class DeviceTaskRequest(BaseModel):
     command_timeout: int = Field(default=40, ge=5, le=120)
     template: CommandTemplatePreviewRequest | None = None
     saved_template: SavedTemplateExecution | None = None
+    scheduled_at: AwareDatetime | None = None
 
 
 class DeviceTaskReference(BaseModel):
     task_id: str
     run_id: str
     target_count: int
+    scheduled_at: AwareDatetime | None = None
+
+
+class DeviceTaskSchedule(BaseModel):
+    task_id: str = Field(pattern=r"^device-scheduled-[0-9a-f]{32}$")
+    scheduled_at: AwareDatetime
+    request: DeviceTaskRequest
+    commands: list[str] = Field(max_length=8)
+    template_info: dict[str, object]
+    status: Literal["WAITING", "SUBMITTED", "FAILED", "CANCELLED"] = "WAITING"
+    error: str = ""
 
 
 class DeviceTaskApplicationService:
@@ -96,6 +133,10 @@ class DeviceTaskApplicationService:
     def start(
         self, site: str, request: DeviceTaskRequest, *, retry_of_task_id: str = "",
     ) -> DeviceTaskReference:
+        if request.kind == "upgrade_lab":
+            _require_upgrade_lab()
+            if request.scheduled_at:
+                raise ValueError("模拟升级仅支持立即执行")
         site = SiteManager(self.paths).validate_site_name(site)
         repository = DeviceRepository(Database(self.paths.site_db_path(site)))
         ids = list(dict.fromkeys(request.device_uuids))
@@ -128,9 +169,13 @@ class DeviceTaskApplicationService:
             raise ValueError(f"每次任务请选择 1 至 {_MAX_TARGETS} 台设备")
         if set(ids) != repository.get_by_uuids(ids).keys():
             raise ValueError("目标设备已不存在或不属于当前局点")
+        if request.kind in {"config_diff", "config_preview", "health"}:
+            return self._start_existing_read_only_task(site, request, ids, repository.database)
         if request.template is not None and request.saved_template is not None:
             raise ValueError("请选择临时模板或已保存的模板")
-        if (request.kind == "custom") != (request.template is not None or request.saved_template is not None):
+        if request.kind == "config_generate" and (not request.saved_template or request.scheduled_at):
+            raise ValueError("生成配置需要预览已保存的模板，且仅支持立即执行")
+        if (request.kind in {"custom", "config_generate"}) != (request.template is not None or request.saved_template is not None):
             raise ValueError("只有自定义命令任务接受模板")
         template_info = {}
         commands = tuple(preview_command_template(request.template).commands) if request.template else ()
@@ -138,16 +183,61 @@ class DeviceTaskApplicationService:
             record, preview = self.template_library(site).preview(request.saved_template)
             if preview.preview_digest != request.saved_template.preview_digest:
                 raise ValueError("模板参数已更改，请重新预览")
-            if preview.risk != "read_only":
+            if request.kind == "custom" and preview.risk != "read_only":
                 raise ValueError("当前设备任务仅执行只读模板")
+            if request.kind == "config_generate" and preview.risk != "configuration_change":
+                raise ValueError("生成配置需要配置模板")
             commands = tuple(preview.commands)
             template_info = {
                 "template_id": record.template_id, "version": record.version,
                 "device_roles": record.device_roles,
             }
-        if len(commands) > 8 or any(not is_read_only_h3c_command(command) for command in commands):
+        if request.scheduled_at is not None:
+            if request.scheduled_at <= datetime.now(UTC):
+                raise ValueError("请选择未来的执行时间")
+            if request.kind == "custom" and not request.saved_template:
+                raise ValueError("定时自定义任务仅支持已保存的只读模板")
+            return self._save_schedule(site, request, ids, commands, template_info)
+        return self._submit_resolved(site, request, ids, commands, template_info, retry_of_task_id)
+
+    def _start_existing_read_only_task(
+        self, site: str, request: DeviceTaskRequest, ids: list[str], database: Database,
+    ) -> DeviceTaskReference:
+        if request.scheduled_at or request.template or request.saved_template:
+            raise ValueError("该任务仅支持立即执行，且不接受命令模板")
+        if request.kind == "health":
+            health = DeviceHealthCheckApplicationService(self.paths, self.task_service, process_adapter=self.process_adapter)
+            task = health.start(ids, concurrency_limit=request.concurrency, site_name=site)
+            return DeviceTaskReference(task_id=task.task_id, run_id=task.task_id, target_count=len(ids))
+        if len(ids) != 1:
+            raise ValueError("请选择一台设备查看配置快照")
+        snapshots = ConfigSnapshotRepository(database, ensure_schema=False)
+        config = ConfigCollectionApplicationService(self.paths, self.task_service, self.process_adapter)
+        if request.kind == "config_diff":
+            left = snapshots.list_for_device_page(ids[0], "saved", limit=1)
+            right = snapshots.list_for_device_page(ids[0], "running", limit=1)
+            if not left or not right:
+                raise ValueError("该设备需要同时具有已保存和运行配置快照")
+            task = config.submit_diff_export(site, left[0].id, right[0].id)
+        else:
+            saved = snapshots.list_for_device_page(ids[0], "saved", limit=1)
+            if not saved:
+                raise ValueError("该设备没有已保存配置快照")
+            task = config.submit_snapshots_export(site, [saved[0].id])
+        return DeviceTaskReference(task_id=task.id, run_id=task.id, target_count=1)
+
+    def _submit_resolved(
+        self, site: str, request: DeviceTaskRequest, ids: list[str],
+        commands: tuple[str, ...], template_info: dict[str, object], retry_of_task_id: str,
+        *, scheduled_id: str = "",
+    ) -> DeviceTaskReference:
+        if request.kind == "upgrade_lab":
+            _require_upgrade_lab()
+        if request.kind == "custom" and (
+            not 1 <= len(commands) <= 8 or any(not is_read_only_h3c_command(command) for command in commands)
+        ):
             raise ValueError("自定义采集只允许 1 至 8 条已登记的只读查询命令")
-        task_id = f"device-task-{uuid4().hex}"
+        task_id = scheduled_id or f"device-task-{uuid4().hex}"
         self.process_adapter.start_job(BackgroundJob(
             job_id=task_id,
             task_type=DEVICE_TASK_TYPE,
@@ -160,7 +250,6 @@ class DeviceTaskApplicationService:
                 "task_source": "local",
                 "task_name": DEVICE_TASK_LABELS[request.kind],
                 "device_uuids": ids,
-                "resource_keys": [f"device-collection:v1:{site.casefold()}:{value.casefold()}" for value in ids],
                 "kind": request.kind,
                 "commands": list(commands),
                 "template": template_info,
@@ -170,16 +259,153 @@ class DeviceTaskApplicationService:
                     "group_id": request.group_id, "organization_uid": request.organization_uid,
                 },
             },
-            trigger_source="retry" if retry_of_task_id else "ui",
+            trigger_source="scheduler" if scheduled_id else "retry" if retry_of_task_id else "ui",
             retry_of_task_id=retry_of_task_id,
         ))
         return DeviceTaskReference(task_id=task_id, run_id=task_id, target_count=len(ids))
 
-    def result(self, site: str, task_id: str) -> dict[str, object]:
+    def _schedule_path(self, site: str) -> Path:
+        library_path = self.template_library(site).repository.path
+        path = library_path.with_name("device-task-schedules.json")
+        root = library_path.parent.resolve()
+        if not all(candidate.resolve().is_relative_to(root) for candidate in (
+            path, path.with_name(f".{path.name}.lock"),
+        )):
+            raise ValueError("任务计划存储路径越出局点边界")
+        return path
+
+    @staticmethod
+    def _read_schedules(path: Path) -> list[DeviceTaskSchedule]:
+        try:
+            with path.open("rb") as stream:
+                payload = stream.read(1_000_001)
+        except FileNotFoundError:
+            return []
+        if len(payload) > 1_000_000:
+            raise ValueError("任务计划文件过大")
+        data = json.loads(payload)
+        if not isinstance(data, dict) or data.get("schema") != 1 or not isinstance(data.get("schedules"), list):
+            raise ValueError("任务计划文件版本无效")
+        return [DeviceTaskSchedule.model_validate(item) for item in data["schedules"]]
+
+    @staticmethod
+    def _write_schedules(path: Path, schedules: list[DeviceTaskSchedule]) -> None:
+        payload = json.dumps({
+            "schema": 1, "schedules": [schedule.model_dump(mode="json") for schedule in schedules],
+        }, ensure_ascii=False).encode("utf-8")
+        if len(payload) > 1_000_000:
+            raise ValueError("任务计划文件过大")
+        atomic_write_bytes(path, payload)
+
+    def _save_schedule(
+        self, site: str, request: DeviceTaskRequest, ids: list[str],
+        commands: tuple[str, ...], template_info: dict[str, object],
+    ) -> DeviceTaskReference:
+        task_id = f"device-scheduled-{uuid4().hex}"
+        assert request.scheduled_at is not None
+        schedule = DeviceTaskSchedule(
+            task_id=task_id, scheduled_at=request.scheduled_at,
+            request=DeviceTaskRequest(
+                kind=request.kind, device_uuids=ids, concurrency=request.concurrency,
+                command_timeout=request.command_timeout,
+            ),
+            commands=list(commands), template_info=template_info,
+        )
+        path = self._schedule_path(site)
+        with locked_file(path):
+            records = self._read_schedules(path)
+            if len(records) >= 100:
+                raise ValueError("局点最多支持 100 项计划，请先移除已结束的计划")
+            self._write_schedules(path, [*records, schedule])
+        return DeviceTaskReference(
+            task_id=task_id, run_id=task_id, target_count=len(ids), scheduled_at=schedule.scheduled_at,
+        )
+
+    def list_schedules(self, site: str) -> list[DeviceTaskSchedule]:
+        return list(reversed(self._read_schedules(self._schedule_path(site))))
+
+    def cancel_schedule(self, site: str, task_id: str) -> None:
+        path = self._schedule_path(site)
+        with locked_file(path):
+            records = self._read_schedules(path)
+            record = next((item for item in records if item.task_id == task_id), None)
+            if record is None:
+                raise KeyError(task_id)
+            if record.status == "WAITING" and self.task_service.repository(site).get(task_id) is not None:
+                raise ValueError("任务已启动，请在任务详情停止执行")
+            if record.status == "WAITING":
+                record.status = "CANCELLED"
+            else:
+                records.remove(record)
+            self._write_schedules(path, records)
+
+    def dispatch_schedules(self, site: str, *, now: datetime | None = None) -> None:
+        path = self._schedule_path(site)
+        if not path.is_file():
+            return
+        now = now or datetime.now(UTC)
+        with locked_file(path):
+            records = self._read_schedules(path)
+            changed = False
+            for record in records:
+                if record.status != "WAITING" or record.scheduled_at > now:
+                    continue
+                try:
+                    self._launch_schedule(site, record)
+                except TaskResourceConflictError:
+                    continue
+                except (ValueError, KeyError) as exc:
+                    record.status = "FAILED"
+                    record.error = redact_web_task_text(str(exc))
+                else:
+                    record.status = "SUBMITTED"
+                changed = True
+            if changed:
+                self._write_schedules(path, records)
+
+    def _launch_schedule(self, site: str, record: DeviceTaskSchedule) -> None:
+        if self.task_service.repository(site).get(record.task_id) is not None:
+            return
+        ids = record.request.device_uuids
+        repository = DeviceRepository(Database(self.paths.site_db_path(site)))
+        if not ids or set(ids) != repository.get_by_uuids(ids).keys():
+            raise ValueError("目标设备已不存在或不属于当前局点")
+        if template_id := record.template_info.get("template_id"):
+            versions = self.template_library(site).versions(str(template_id))
+            if not versions or not versions[0].enabled:
+                raise ValueError("模板已停用，不能启动计划")
+        self._submit_resolved(
+            site, record.request, ids, tuple(record.commands), record.template_info, "",
+            scheduled_id=record.task_id,
+        )
+
+    def result(self, site: str, task_id: str, *, include_inventory: bool = False) -> dict[str, object]:
         snapshot = self.task_service.repository(site).get(task_id)
         if snapshot is None or snapshot.task_type != DEVICE_TASK_TYPE or snapshot.owner != DEVICE_TASK_OWNER:
             raise KeyError(task_id)
-        return dict(snapshot.result or {})
+        result = dict(snapshot.result or {})
+        items = result.get("items")
+        if not include_inventory or not isinstance(items, list):
+            return result
+        legacy_ids = {
+            str(item["device_uuid"])
+            for item in items
+            if item.get("device_uuid") and "management_address" not in item and "device_type" not in item
+        }
+        if not legacy_ids:
+            return result
+        inventory = DeviceRepository(Database(self.paths.site_db_path(site))).get_by_uuids(legacy_ids)
+        result["items"] = [
+            {
+                **item,
+                "management_address": inventory[str(item["device_uuid"])].primary_address,
+                "device_type": inventory[str(item["device_uuid"])].device_type,
+                "identity_from_current_inventory": True,
+            }
+            if str(item.get("device_uuid")) in inventory else item
+            for item in items
+        ]
+        return result
 
     def organizations(self, site: str) -> list[dict[str, str]]:
         facts = RailInfrastructureRepository(Database(self.paths.site_db_path(site))).read()
@@ -190,24 +416,43 @@ class DeviceTaskApplicationService:
             for node in facts.nodes if node["kind"] != "section"
         ]
 
-    def retry(self, site: str, task_id: str) -> DeviceTaskReference:
-        result = self.result(site, task_id)
-        if self.task_service.repository(site).get(task_id).status not in TERMINAL_TASK_STATES:
+    def retry(self, site: str, task_id: str, *, device_uuid: str | None = None) -> DeviceTaskReference:
+        site = SiteManager(self.paths).validate_site_name(site)
+        snapshot = self.task_service.repository(site).get(task_id)
+        if snapshot is None or snapshot.task_type != DEVICE_TASK_TYPE or snapshot.owner != DEVICE_TASK_OWNER:
+            raise KeyError(task_id)
+        if snapshot.status not in TERMINAL_TASK_STATES:
             raise ValueError("任务结束后才能重试失败设备")
+        result = snapshot.result or {}
         kind = result.get("kind")
-        ids = [str(item["device_uuid"]) for item in result.get("items", []) if item.get("status") in {"failed", "partial"}]
+        if kind == "config_generate":
+            raise ValueError("请重新预览配置模板后生成")
+        ids = list(dict.fromkeys(
+            str(item["device_uuid"]) for item in result.get("items", [])
+            if item.get("device_uuid") and item.get("status") == "failed"
+        ))
+        if device_uuid is not None:
+            if device_uuid not in ids:
+                raise ValueError("只能重试原任务中执行失败的设备")
+            ids = [device_uuid]
         if kind not in DEVICE_TASK_LABELS or not ids:
             raise ValueError("没有可重试的设备结果")
-        commands = result.get("commands", [])
-        if result.get("template"):
-            raise ValueError("请在任务中心用当前模板版本重新预览后执行")
-        template = CommandTemplatePreviewRequest(source="\n".join(commands)) if kind == "custom" else None
-        return self.start(
-            site, DeviceTaskRequest(
-                kind=kind, device_uuids=ids, template=template,
-                concurrency=int(result.get("concurrency") or 4),
-                command_timeout=int(result.get("command_timeout") or 40),
-            ), retry_of_task_id=task_id,
+        repository = DeviceRepository(Database(self.paths.site_db_path(site)))
+        if set(ids) != repository.get_by_uuids(ids).keys():
+            raise ValueError("目标设备已不存在或不属于当前局点")
+        request = DeviceTaskRequest(
+            kind=kind, device_uuids=ids,
+            concurrency=int(result.get("concurrency") or 4),
+            command_timeout=int(result.get("command_timeout") or 40),
+        )
+        template_info = dict(result.get("template") or {})
+        if template_id := template_info.get("template_id"):
+            versions = self.template_library(site).versions(str(template_id))
+            if not versions or not versions[0].enabled:
+                raise ValueError("模板已停用，不能重放历史实例")
+        return self._submit_resolved(
+            site, request, ids, tuple(result.get("commands", [])) if kind == "custom" else (),
+            template_info, task_id,
         )
 
 
@@ -216,11 +461,13 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
     kind = str(context.params["kind"])
     if kind not in DEVICE_TASK_LABELS:
         raise ValueError("设备任务类型无效")
+    if kind == "upgrade_lab":
+        _require_upgrade_lab()
     commands = tuple(str(command) for command in context.params.get("commands", []))
     if kind == "custom":
         if not 1 <= len(commands) <= 8 or any(not is_read_only_h3c_command(command) for command in commands):
             raise ValueError("自定义采集命令未通过只读校验")
-    else:
+    elif kind != "config_generate":
         commands = _COMMANDS.get(kind, ())
     database = Database(context.paths.site_db_path(site))
     devices = DeviceRepository(database)
@@ -235,6 +482,27 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
         if device is None:
             return {**item, "status": "failed", "message": "设备不存在"}
         item["device_name"] = device.name
+        item["management_address"] = device.primary_address
+        item["device_type"] = device.device_type
+        if kind == "upgrade_lab":
+            context.structured_progress(kind, 0, len(ids), "校验模拟镜像", device_uuid=device_uuid)
+            context.check_cancelled()
+            digest = sha256(_LAB_IMAGE).hexdigest()
+            try:
+                result = simulate_upgrade(
+                    SimulatedDevice(device_uuid, "1.0", fail_boot=os.environ.get("NETCONSOLE_DEVICE_UPGRADE_LAB_ROLLBACK") == "1"),
+                    target_version="2.0", image=_LAB_IMAGE,
+                    expected_sha256=os.environ.get("NETCONSOLE_DEVICE_UPGRADE_LAB_SHA256", digest),
+                )
+            except ValueError as exc:
+                return {**item, "status": "failed", "message": str(exc)}
+            return {
+                **item, "status": "success" if result.status == "verified" else "failed",
+                "upgrade_status": result.status, "previous_version": result.previous_version,
+                "software_version": result.current_version, "image_sha256": digest,
+            }
+        if kind == "config_generate":
+            return {**item, "status": "success"}
         if not is_current_debug_device(device):
             return {**item, "status": "skipped", "message": "当前设备不参与收集"}
         stored = facts.get_device_fact(device_uuid) or {}
@@ -265,6 +533,7 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
                     "elapsed_ms": round((monotonic() - started) * 1000)}
 
     results: dict[str, dict[str, object]] = {}
+    counts = dict.fromkeys(("success", "failed", "partial", "skipped"), 0)
     context.progress(kind, 0, len(ids), DEVICE_TASK_LABELS[kind])
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
         pending = {executor.submit(collect, device_uuid): device_uuid for device_uuid in ids}
@@ -275,11 +544,13 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
                 device_uuid = pending.pop(future)
                 result = {**future.result(), "finished_at": utc_now_iso()}
                 results[device_uuid] = result
+                counts[str(result["status"])] += 1
                 context.structured_progress(
                     kind, len(results), len(ids), f"{DEVICE_TASK_LABELS[kind]} {len(results)}/{len(ids)}",
                     device_uuid=device_uuid, status=result["status"],
+                    success_count=counts["success"], failed_count=counts["failed"],
+                    partial_count=counts["partial"], skipped_count=counts["skipped"],
                 )
-    counts = {status: sum(item["status"] == status for item in results.values()) for status in ("success", "failed", "partial", "skipped")}
     if counts["success"] == len(ids):
         business_status = "SUCCESS"
     elif counts["success"] or counts["partial"]:
@@ -290,7 +561,7 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
         business_status = "NO_EFFECTIVE_TARGET"
     return {
         "task_id": context.job_id, "run_id": context.job_id, "kind": kind,
-        "commands": list(commands) if kind == "custom" else [],
+        "commands": list(commands) if kind in {"custom", "config_generate"} else [],
         "template": context.params.get("template", {}),
         "concurrency": concurrency,
         "command_timeout": int(context.params.get("command_timeout") or 40),
@@ -304,7 +575,8 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
         "business_status": business_status,
         "warning_count": counts["partial"],
         "primary_failure_reason": next(
-            (str(item["message"]) for item in results.values() if item["status"] == "failed" and item.get("message")),
+            (str(results[device_uuid]["message"]) for device_uuid in ids
+             if results[device_uuid]["status"] == "failed" and results[device_uuid].get("message")),
             "",
         ),
     }
@@ -346,17 +618,21 @@ def _collect_device(
 
     def execute(connection, target):
         responses: dict[str, str] = {}
+        command_timeout = max(5, min(120, int(context.params.get("command_timeout") or 40)))
         for command in commands:
             context.check_cancelled()
             response = safe_send_command_with_paging(
                 connection, command, encoding=target.encoding,
-                command_timeout=max(5, min(120, int(context.params.get("command_timeout") or 40))),
+                command_timeout=command_timeout, idle_timeout=min(10, command_timeout / 2),
                 max_pages=32, max_output_bytes=128_000, cancel_check=context.should_cancel,
             ).output
             responses[command] = "" if device_cli_output_is_unsupported(device, response) else response.strip()
         return responses
 
-    responses = run_netmiko_with_retry(device, execute, paths=context.paths, site_id=site)
+    responses = run_netmiko_with_retry(
+        device, execute, paths=context.paths, site_id=site,
+        check_cancelled=context.check_cancelled,
+    )
     context.check_cancelled()
     if kind == "lldp":
         from netconsole.parsers.h3c.lldp_parser import parse_lldp_neighbors

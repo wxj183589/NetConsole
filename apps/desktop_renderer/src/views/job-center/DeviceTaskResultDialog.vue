@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { activeSiteContext } from '../../stores/siteContext'
 import { computed, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 
@@ -12,23 +13,37 @@ const emit = defineEmits<{ submitted: [id: string] }>()
 const labels = { success: '成功', failed: '失败', partial: '部分成功', skipped: '已跳过' }
 const commandLabels: Record<string, string> = { success: '成功', unavailable: '未取得回显' }
 const items = ref<DeviceExecution[]>([])
+const generatedConfig = ref(false)
 const error = ref('')
 const busy = ref(false)
 const exporting = ref(false)
 const userSelectedExport = useUserSelectedExport()
-const usesSavedTemplate = ref(false)
-const hasRetry = computed(() => !usesSavedTemplate.value && items.value.some((item) => ['partial', 'failed'].includes(item.status)))
+const hasRetry = computed(() => items.value.some((item) => item.status === 'failed'))
+function resultSummary(item: DeviceExecution): string {
+  if (item.status === 'success') return '执行完成'
+  if (item.status === 'partial') return '部分操作未取得结果'
+  if (item.status === 'skipped') return '设备未执行此任务'
+  const message = String(item.message || '')
+  if (/认证失败|authentication/i.test(message)) return '认证失败，请检查设备凭据'
+  if (/超时|timeout/i.test(message)) return '设备响应超时'
+  if (/断开|connection reset/i.test(message)) return '设备连接中断'
+  if (/连接失败|connection refused/i.test(message)) return '设备连接失败，请检查管理地址和网络'
+  return '执行失败，请查看错误详情'
+}
 let loadGeneration = 0
+let resultSite = ''
 
 async function load(): Promise<void> {
   const generation = ++loadGeneration
+  resultSite = activeSiteContext.value?.siteId || ''
+  items.value = []
   busy.value = true
   error.value = ''
   try {
     const result = await getDeviceTaskResult(props.taskId)
     if (generation === loadGeneration) {
       items.value = result.items ?? []
-      usesSavedTemplate.value = Boolean(result.template?.template_id)
+      generatedConfig.value = result.kind === 'config_generate'
     }
   } catch (cause) {
     if (generation === loadGeneration) error.value = cause instanceof Error ? cause.message : '读取执行结果失败'
@@ -37,11 +52,12 @@ async function load(): Promise<void> {
   }
 }
 
-async function retry(): Promise<void> {
+async function retry(deviceUuid?: string): Promise<void> {
+  if (busy.value || !hasRetry.value || !resultSite || resultSite !== activeSiteContext.value?.siteId) return
   busy.value = true
   error.value = ''
   try {
-    const result = await retryDeviceTask(props.taskId)
+    const result = await retryDeviceTask(props.taskId, resultSite, deviceUuid)
     open.value = false
     emit('submitted', result.task_id)
   } catch (cause) {
@@ -51,13 +67,23 @@ async function retry(): Promise<void> {
   }
 }
 
-async function exportResults(): Promise<void> {
+const resultExportActions = {
+  xlsx: 'devices.task_results',
+  csv: 'devices.task_results_csv',
+  json: 'devices.task_results_json',
+  txt: 'devices.generated_config',
+} as const
+
+async function exportResults(format: keyof typeof resultExportActions): Promise<void> {
+  if (exporting.value || busy.value || !resultSite || resultSite !== activeSiteContext.value?.siteId) return
+  const taskId = props.taskId
   exporting.value = true
   error.value = ''
   try {
     await userSelectedExport.submitExportAfterDestinationSelected({
-      action: 'devices.task_results', suggestedName: '设备任务结果.xlsx',
-      submit: () => startDeviceTaskResultExport(props.taskId), taskId: (task) => task.task_id,
+      action: resultExportActions[format],
+      suggestedName: format === 'txt' ? '待审阅配置.txt' : `设备任务结果.${format}`,
+      submit: () => startDeviceTaskResultExport(taskId, format), taskId: (task) => task.task_id,
     })
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '结果导出失败'
@@ -71,7 +97,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
   busy.value = false
   error.value = ''
   items.value = []
-  usesSavedTemplate.value = false
+  generatedConfig.value = false
   if (visible && id) void load()
 }, { immediate: true })
 </script>
@@ -84,18 +110,38 @@ watch([open, () => props.taskId], ([visible, id]) => {
       <el-collapse v-else>
         <el-collapse-item
           v-for="item in items" :key="item.device_uuid" :name="item.device_uuid"
-          :title="`${item.device_name || item.device_uuid} · ${labels[item.status]}`"
         >
-          <p v-if="item.message || item.warning_message">{{ item.message || item.warning_message }}</p>
+          <template #title>
+            <span class="result-row">
+              <strong>{{ item.device_name || '设备名称不可用' }}</strong>
+              <span>{{ item.management_address || '—' }}</span>
+              <span :title="item.identity_from_current_inventory ? '地址与类型来自当前设备台账' : undefined">{{ item.device_type || '—' }}</span>
+              <span>{{ labels[item.status] }}</span>
+              <span>{{ item.elapsed_ms === undefined ? '—' : `${(item.elapsed_ms / 1000).toFixed(2)} 秒` }}</span>
+              <span>{{ resultSummary(item) }}</span>
+            </span>
+          </template>
+          <el-button v-if="item.status === 'failed' && isFeatureEnabled('module.devices')" :disabled="busy" @click="retry(item.device_uuid)">重试此设备</el-button>
+          <details v-if="item.message || item.warning_message">
+            <summary>错误与告警详情</summary>
+            <pre>{{ [item.message, item.warning_message].filter(Boolean).join('\n') }}</pre>
+          </details>
           <dl>
+            <template v-if="item.identity_from_current_inventory"><dt>设备信息来源</dt><dd>当前设备台账</dd></template>
             <dt>设备 UUID</dt><dd>{{ item.device_uuid }}</dd>
+            <dt>设备档案</dt><dd><RouterLink v-if="isFeatureEnabled('module.devices')" :to="{ name: 'device-detail', params: { deviceId: item.device_uuid } }" @click="open = false">打开设备档案</RouterLink></dd>
             <dt>开始时间</dt><dd>{{ item.started_at }}</dd>
             <dt>完成时间</dt><dd>{{ item.finished_at }}</dd>
             <template v-if="item.elapsed_ms !== undefined"><dt>耗时</dt><dd>{{ (item.elapsed_ms / 1000).toFixed(2) }} 秒</dd></template>
             <template v-if="item.software_version"><dt>软件版本</dt><dd>{{ item.software_version }}</dd></template>
+            <template v-if="item.previous_version"><dt>升级前版本</dt><dd>{{ item.previous_version }}</dd></template>
+            <template v-if="item.upgrade_status"><dt>升级结果</dt><dd>{{ { verified: '版本核验通过', rolled_back: '已回滚', already_current: '已是目标版本' }[item.upgrade_status] }}</dd></template>
             <template v-if="item.device_model"><dt>设备型号</dt><dd>{{ item.device_model }}</dd></template>
             <template v-if="item.collect_run_uuid"><dt>采集 ID</dt><dd>{{ item.collect_run_uuid }}</dd></template>
-            <template v-if="item.snapshot_ids?.length"><dt>配置快照</dt><dd>{{ item.snapshot_ids.join('、') }}</dd></template>
+            <template v-if="item.snapshot_versions?.length">
+              <dt>配置版本</dt><dd>{{ item.snapshot_versions.map((version) => `#${version.id} ${version.type} · ${version.timestamp}`).join('、') }}</dd>
+            </template>
+            <template v-else-if="item.snapshot_ids?.length"><dt>配置快照</dt><dd>{{ item.snapshot_ids.join('、') }}</dd></template>
             <template v-if="item.record_count !== undefined"><dt>采集记录</dt><dd>{{ item.record_count }}</dd></template>
             <template v-if="item.ac_time"><dt>AC 时间</dt><dd>{{ item.ac_time }}</dd></template>
           </dl>
@@ -103,8 +149,11 @@ watch([open, () => props.taskId], ([visible, id]) => {
             <h4>{{ line.command }} · {{ commandLabels[line.status] || line.status }}</h4>
             <pre v-if="line.output">{{ line.output }}</pre>
           </template>
-          <pre v-if="item.records?.length">{{ JSON.stringify(item.records, null, 2) }}</pre>
-          <pre v-if="item.wireless_summary">{{ JSON.stringify(item.wireless_summary, null, 2) }}</pre>
+          <details v-if="item.records?.length || item.wireless_summary">
+            <summary>查看原始采集内容</summary>
+            <pre v-if="item.records?.length">{{ JSON.stringify(item.records, null, 2) }}</pre>
+            <pre v-if="item.wireless_summary">{{ JSON.stringify(item.wireless_summary, null, 2) }}</pre>
+          </details>
           <p v-if="item.records_truncated">结果保留前 128 条解析记录，共 {{ item.record_count }} 条。</p>
         </el-collapse-item>
       </el-collapse>
@@ -113,8 +162,18 @@ watch([open, () => props.taskId], ([visible, id]) => {
       <div class="actions">
         <RouterLink v-if="isFeatureEnabled('module.logs')" :to="{ name: 'logs', query: { tab: 'task-logs', task_id: taskId } }" @click="open = false">任务日志</RouterLink>
         <el-button @click="load">刷新结果</el-button>
-        <el-button :disabled="!items.length || busy" :loading="exporting" @click="exportResults">导出结果</el-button>
-        <el-button v-if="hasRetry && isFeatureEnabled('module.devices')" type="primary" :loading="busy" @click="retry">重试失败设备</el-button>
+        <el-button v-if="generatedConfig" :disabled="!items.length || busy" :loading="exporting" @click="exportResults('txt')">另存待审阅配置</el-button>
+        <el-dropdown v-else :disabled="!items.length || busy || exporting" @command="exportResults">
+          <el-button :disabled="!items.length || busy" :loading="exporting">导出结果</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="xlsx">Excel</el-dropdown-item>
+              <el-dropdown-item command="csv">CSV</el-dropdown-item>
+              <el-dropdown-item command="json">JSON</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+        <el-button v-if="hasRetry && isFeatureEnabled('module.devices')" type="primary" :loading="busy" @click="retry()">重试失败设备</el-button>
       </div>
     </template>
   </el-dialog>
@@ -122,6 +181,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
 
 <style scoped>
 .results { max-height: 58vh; overflow: auto; }
+.result-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; line-height: 1.4; }
 dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; }
 dd { margin: 0; overflow-wrap: anywhere; }
 h4 { margin-bottom: 4px; }

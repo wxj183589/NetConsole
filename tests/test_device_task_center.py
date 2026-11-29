@@ -1,4 +1,5 @@
 from pathlib import Path
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -93,6 +94,135 @@ def runtime(tmp_path: Path):
     return TestClient(app), adapter, sw_a, sw_b
 
 
+def test_task_mutations_reject_stale_site_before_dispatch(runtime):
+    client, adapter, sw_a, _ = runtime
+    root = "/device-operations/tasks"
+    assert client.post(root + "?expected_site=other", json={
+        "kind": "diagnostic", "device_uuids": [str(sw_a.device_uuid)],
+    }).status_code == 409
+    assert client.post(root + "/unknown/retry?expected_site=other").status_code == 409
+    assert not adapter.jobs
+
+
+def test_local_snapshot_tasks_resolve_current_site_device_and_latest_snapshot(runtime):
+    from netconsole.repositories.config_snapshot_repository import ConfigSnapshot, ConfigSnapshotRepository
+
+    client, adapter, sw_a, sw_b = runtime
+    paths = adapter.tasks.paths
+    repository = ConfigSnapshotRepository(Database(paths.site_db_path("demo")))
+    def add(device, kind, stamp):
+        path = paths.config_center_root("demo") / f"{device.device_uuid}-{kind}-{stamp}.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#\nreturn\n", encoding="utf-8")
+        return repository.create(ConfigSnapshot(None, device.id, device.device_uuid, stamp, kind, str(path), "fixture"))
+
+    add(sw_a, "saved", "2026-01-01")
+    saved = add(sw_a, "saved", "2026-01-02")
+    running = add(sw_a, "running", "2026-01-03")
+    add(sw_b, "running", "2026-01-04")
+    for kind, expected in [
+        ("config_diff", {"left_snapshot_id": saved.id, "right_snapshot_id": running.id}),
+        ("config_preview", {"snapshot_ids": [saved.id]}),
+    ]:
+        response = client.post("/device-operations/tasks", json={"kind": kind, "device_uuids": [sw_a.device_uuid]})
+        assert response.status_code == 202, response.text
+        job = adapter.jobs[response.json()["task_id"]]
+        assert job.params["site_name"] == "demo"
+        assert {key: job.params[key] for key in expected} == expected
+    unknown = client.post("/device-operations/tasks", json={"kind": "config_diff", "device_uuids": ["other-site-uuid"]})
+    assert unknown.status_code == 422
+    missing = client.post("/device-operations/tasks", json={"kind": "config_diff", "device_uuids": [sw_b.device_uuid]})
+    assert missing.status_code == 422
+
+
+def test_upgrade_lab_uses_device_job_path_and_retries_failed_result(runtime, monkeypatch):
+    client, adapter, device, _ = runtime
+    request = {"kind": "upgrade_lab", "device_uuids": [device.device_uuid]}
+    assert client.post("/device-operations/tasks", json=request).status_code == 422
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_DEVICE_UPGRADE_LAB", "1")
+    monkeypatch.setenv("NETCONSOLE_DEVICE_UPGRADE_LAB_SHA256", "0" * 64)
+    response = client.post("/device-operations/tasks", json=request)
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    job = adapter.jobs[task_id]
+    result = get_handler(job.task_type)(JobContext.from_job(job))
+    assert result["items"][0]["status"] == "failed"
+    adapter.complete(task_id, result)
+    monkeypatch.delenv("NETCONSOLE_DEVICE_UPGRADE_LAB_SHA256")
+    monkeypatch.setenv("NETCONSOLE_DEVICE_UPGRADE_LAB_ROLLBACK", "1")
+    retry = client.post(f"/device-operations/tasks/{task_id}/retry")
+    assert retry.status_code == 202, retry.text
+    rollback_id = retry.json()["task_id"]
+    job = adapter.jobs[rollback_id]
+    rollback = get_handler(job.task_type)(JobContext.from_job(job))
+    assert rollback["items"][0]["upgrade_status"] == "rolled_back"
+    assert rollback["items"][0]["software_version"] == "1.0"
+    adapter.complete(rollback_id, rollback)
+    monkeypatch.delenv("NETCONSOLE_DEVICE_UPGRADE_LAB_ROLLBACK")
+    retry = client.post(f"/device-operations/tasks/{task_id}/retry")
+    assert retry.status_code == 202, retry.text
+    job = adapter.jobs[retry.json()["task_id"]]
+    result = get_handler(job.task_type)(JobContext.from_job(job))
+    assert result["items"][0]["upgrade_status"] == "verified"
+
+
+def test_upgrade_lab_persists_result_from_real_worker(runtime, monkeypatch):
+    from zipfile import ZipFile
+
+    from netconsole.services.device_task_export_service import DeviceTaskExportService
+    from netconsole.services.job_center.local_process_adapter import LocalProcessAdapter
+    from netconsole.services.web_artifacts import WebArtifactStore
+    from netconsole.services.web_export_process_adapter import WebExportProcessAdapter
+
+    client, _, device, _ = runtime
+    tasks = client.app.state.task_service
+    adapter = LocalProcessAdapter(tasks)
+    exporter = WebExportProcessAdapter(tasks)
+    artifacts = WebArtifactStore(tasks.paths, tasks)
+    client.app.state.device_task_application_service = device_task_service.DeviceTaskApplicationService(tasks, adapter)
+    client.app.state.device_task_export_service = DeviceTaskExportService(
+        client.app.state.device_task_application_service, exporter, artifacts,
+    )
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_DEVICE_UPGRADE_LAB", "1")
+    try:
+        response = client.post("/device-operations/tasks", json={
+            "kind": "upgrade_lab", "device_uuids": [device.device_uuid],
+        })
+        assert response.status_code == 202, response.text
+        task_id = response.json()["task_id"]
+        assert adapter.wait(task_id, timeout=20)
+        result = client.get(f"/device-operations/tasks/{task_id}/result").json()
+        assert result["items"][0]["upgrade_status"] == "verified"
+        response = client.post(f"/device-operations/tasks/{task_id}/exports")
+        assert response.status_code == 202, response.text
+        export_id = response.json()["task_id"]
+        assert exporter.wait(export_id, timeout=20)
+        snapshot = tasks.repository("demo").get(export_id)
+        path, _, _ = artifacts.open_public(site_id="demo", artifact_id=snapshot.result["artifact_id"])
+        with ZipFile(path) as workbook:
+            assert any(b"upgrade_lab" in workbook.read(name) for name in workbook.namelist() if name.endswith(".xml"))
+    finally:
+        exporter.shutdown()
+        adapter.shutdown()
+
+
+def test_upgrade_lab_observes_worker_cancellation_before_transition(runtime, monkeypatch):
+    from netconsole.services.job_center.job_context import BackgroundTaskCancelled
+
+    client, adapter, device, _ = runtime
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_DEVICE_UPGRADE_LAB", "1")
+    response = client.post("/device-operations/tasks", json={
+        "kind": "upgrade_lab", "device_uuids": [device.device_uuid],
+    })
+    assert response.status_code == 202, response.text
+    job = adapter.jobs[response.json()["task_id"]]
+    with pytest.raises(BackgroundTaskCancelled):
+        get_handler(job.task_type)(JobContext.from_job(job, should_cancel=lambda: True))
+
+
 def test_task_executes_registered_worker_and_retries_failed_device(runtime, monkeypatch):
     client, adapter, sw_a, sw_b = runtime
     collected = []
@@ -108,9 +238,15 @@ def test_task_executes_registered_worker_and_retries_failed_device(runtime, monk
     task_id = response.json()["task_id"]
     assert response.json()["run_id"] == task_id
     job = adapter.jobs[task_id]
-    result = get_handler(job.task_type)(JobContext.from_job(job))
+    progress = []
+    result = get_handler(job.task_type)(JobContext.from_job(
+        job, progress_callback=lambda stage, current, total, payload: progress.append((current, total, payload)),
+    ))
     assert {item[2] for item in collected} == {sw_a.device_uuid, sw_b.device_uuid}
     assert result["business_status"] == "PARTIAL_SUCCESS"
+    assert [(current, total) for current, total, _ in progress] == [(0, 2), (1, 2), (2, 2)]
+    assert progress[-1][2]["success_count"] == 1
+    assert progress[-1][2]["failed_count"] == 1
     adapter.complete(task_id, result)
     assert client.get(f"/device-operations/tasks/{task_id}/result").json()["items"] == result["items"]
     response = client.post(f"/device-operations/tasks/{task_id}/retry")
@@ -118,6 +254,95 @@ def test_task_executes_registered_worker_and_retries_failed_device(runtime, monk
     retry = adapter.jobs[response.json()["task_id"]]
     assert retry.retry_of_task_id == task_id
     assert retry.params["device_uuids"] == [sw_b.device_uuid]
+
+    retry_path = f"/device-operations/tasks/{task_id}/retry"
+    assert client.post(retry_path, params={"device_uuid": sw_a.device_uuid}).status_code == 422
+    assert client.post(retry_path, params={"device_uuid": sw_b.device_uuid}).status_code == 409
+    adapter.complete(retry.job_id, {"kind": "version", "items": [result["items"][1]]})
+    response = client.post(retry_path, params={"device_uuid": sw_b.device_uuid})
+    assert response.status_code == 202
+    selected_retry = adapter.jobs[response.json()["task_id"]]
+    assert selected_retry.retry_of_task_id == task_id
+    assert selected_retry.params["device_uuids"] == [sw_b.device_uuid]
+
+
+def test_read_only_device_collection_disables_address_fallback_after_command_failure(
+    runtime, monkeypatch
+):
+    from netconsole.services.netmiko_connection import ConnectionTarget
+
+    client, _adapter, device, _ = runtime
+    service = client.app.state.device_task_application_service
+    facts = device_task_service.DeviceFactRepository(
+        Database(service.paths.site_db_path("demo"))
+    )
+    context = JobContext(
+        "device-collection-command-timeout",
+        device_task_service.DEVICE_TASK_TYPE,
+        {"site_name": "demo", "kind": "version", "command_timeout": 5},
+        None,
+        lambda: False,
+        service.paths,
+    )
+    captured: dict[str, object] = {}
+
+    def run_with_retry(_device, _operation, **kwargs):
+        captured.update(kwargs)
+        return _operation(
+            object(),
+            ConnectionTarget(
+                protocol="SSH",
+                device_type="hp_comware",
+                host="192.0.2.1",
+                port=22,
+                username="admin",
+                password="",
+            ),
+        )
+
+    def fail_before_command(*_args, **_kwargs):
+        raise RuntimeError("simulated command timeout")
+
+    monkeypatch.setattr(
+        device_task_service,
+        "safe_send_command_with_paging",
+        fail_before_command,
+    )
+
+    monkeypatch.setattr(device_task_service, "run_netmiko_with_retry", run_with_retry)
+
+    with pytest.raises(RuntimeError, match="simulated command timeout"):
+        device_task_service._collect_device(
+            context, "demo", "version", device, facts, ("display version",)
+        )
+
+    assert captured["check_cancelled"] == context.check_cancelled
+
+
+@pytest.mark.parametrize(("target_count", "fail", "business_status"), [
+    (1, False, "SUCCESS"),
+    (2, False, "SUCCESS"),
+    (2, True, "FAILED"),
+])
+def test_device_task_terminal_outcome_matrix(runtime, monkeypatch, target_count, fail, business_status):
+    client, adapter, first, second = runtime
+
+    def collect(_context, _site, _kind, device, _facts, _commands):
+        if fail:
+            raise TimeoutError(f"fixture timeout for {device.name}")
+        return {"status": "success"}
+
+    monkeypatch.setattr(device_task_service, "_collect_device", collect)
+    response = client.post("/device-operations/tasks", json={
+        "kind": "version", "device_uuids": [first.device_uuid, second.device_uuid][:target_count],
+    })
+    assert response.status_code == 202, response.text
+    job = adapter.jobs[response.json()["task_id"]]
+    result = get_handler(job.task_type)(JobContext.from_job(job))
+    assert result["business_status"] == business_status
+    assert result["failed" if fail else "success"] == target_count
+    if fail:
+        assert result["primary_failure_reason"] == f"fixture timeout for {first.name}"
 
 
 def test_task_rejects_unknown_target_and_configuration_commands(runtime):
@@ -128,6 +353,98 @@ def test_task_rejects_unknown_target_and_configuration_commands(runtime):
         **request, "device_uuids": ["different-site"], "template": {"source": "display version"},
     })
     assert response.status_code == 422
+
+
+def test_device_workers_share_site_and_uuid_resource_guard(runtime):
+    from netconsole.services.background_job import BackgroundJob
+    from netconsole.services.job_center.task_application_service import TaskResourceConflictError
+
+    client, adapter, sw_a, sw_b = runtime
+    service = client.app.state.task_service
+    adapter.start_job(BackgroundJob(
+        job_id="config-owner", task_type="config_web_snapshot_fetch",
+        params={"site_name": "demo", "owner": "web_config_collection", "device_uuid": sw_a.device_uuid},
+    ))
+    with pytest.raises(TaskResourceConflictError):
+        service.prepare(BackgroundJob(
+            job_id="diagnostic-owner", task_type="device_diagnostic_download",
+            params={"site_name": "demo", "owner": "web_device_management", "device_uuids": [sw_a.device_uuid]},
+        ))
+    assert client.post("/device-operations/tasks", json={
+        "kind": "version", "device_uuids": [sw_a.device_uuid],
+    }).status_code == 409
+    assert client.post("/device-operations/tasks", json={
+        "kind": "version", "device_uuids": [sw_b.device_uuid],
+    }).status_code == 202
+    adapter.complete("config-owner", {})
+    assert client.post("/device-operations/tasks", json={
+        "kind": "version", "device_uuids": [sw_a.device_uuid],
+    }).status_code == 202
+
+
+def test_persisted_one_time_schedule_recovers_and_dispatches_once(runtime):
+    client, adapter, sw_a, _ = runtime
+    tasks = client.app.state.task_service
+    scheduled_at = datetime.now(UTC) + timedelta(minutes=1)
+    request = {"kind": "version", "device_uuids": [sw_a.device_uuid], "scheduled_at": scheduled_at.isoformat()}
+    response = client.post("/device-operations/tasks", json=request)
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    assert task_id not in adapter.jobs
+    restarted = device_task_service.DeviceTaskApplicationService(tasks, adapter)
+    assert restarted.list_schedules("demo")[0].status == "WAITING"
+    assert restarted.list_schedules("another") == []
+    restarted.dispatch_schedules("demo", now=scheduled_at - timedelta(seconds=1))
+    assert task_id not in adapter.jobs
+    manual = client.post("/device-operations/tasks", json={"kind": "version", "device_uuids": [sw_a.device_uuid]})
+    assert manual.status_code == 202
+    restarted.dispatch_schedules("demo", now=scheduled_at)
+    assert restarted.list_schedules("demo")[0].status == "WAITING"
+    adapter.complete(manual.json()["task_id"], {})
+    restarted.dispatch_schedules("demo", now=scheduled_at)
+    assert restarted.list_schedules("demo")[0].status == "SUBMITTED"
+    assert adapter.jobs[task_id].trigger_source == "scheduler"
+    assert adapter.jobs[task_id].params["device_uuids"] == [sw_a.device_uuid]
+    started = adapter.jobs[task_id]
+    restarted.dispatch_schedules("demo", now=scheduled_at)
+    assert adapter.jobs[task_id] is started
+
+
+def test_cancel_pending_schedule_keeps_it_from_dispatch(runtime):
+    client, adapter, sw_a, _ = runtime
+    scheduled_at = datetime.now(UTC) + timedelta(minutes=1)
+    response = client.post("/device-operations/tasks", json={
+        "kind": "version", "device_uuids": [sw_a.device_uuid], "scheduled_at": scheduled_at.isoformat(),
+    })
+    task_id = response.json()["task_id"]
+    assert client.delete(f"/device-operations/schedules/{task_id}").status_code == 204
+    service = client.app.state.device_task_application_service
+    service.dispatch_schedules("demo", now=scheduled_at)
+    assert service.list_schedules("demo")[0].status == "CANCELLED"
+    assert task_id not in adapter.jobs
+
+
+def test_schedule_recovers_when_task_exists_before_plan_write(runtime, monkeypatch):
+    client, adapter, sw_a, _ = runtime
+    service = client.app.state.device_task_application_service
+    scheduled_at = datetime.now(UTC) + timedelta(minutes=1)
+    response = client.post("/device-operations/tasks", json={
+        "kind": "version", "device_uuids": [sw_a.device_uuid], "scheduled_at": scheduled_at.isoformat(),
+    })
+    task_id = response.json()["task_id"]
+    with monkeypatch.context() as patch:
+        def fail_write(*_args):
+            raise OSError("simulated loss before plan update")
+
+        patch.setattr(service, "_write_schedules", fail_write)
+        with pytest.raises(OSError):
+            service.dispatch_schedules("demo", now=scheduled_at)
+    first_job = adapter.jobs[task_id]
+    assert service.list_schedules("demo")[0].status == "WAITING"
+    recovered = device_task_service.DeviceTaskApplicationService(client.app.state.task_service, adapter)
+    recovered.dispatch_schedules("demo", now=scheduled_at)
+    assert recovered.list_schedules("demo")[0].status == "SUBMITTED"
+    assert adapter.jobs[task_id] is first_job
 
 
 def test_task_scope_limits_and_settings(runtime, monkeypatch):
@@ -212,7 +529,10 @@ def test_cancelled_task_does_not_contact_devices(runtime, monkeypatch):
     assert contacted == []
 
 
-def test_task_result_export_completes_public_artifact(runtime):
+@pytest.mark.parametrize("format", [None, "csv", "json"])
+def test_task_result_export_completes_public_artifact(runtime, format):
+    import csv
+    import json
     from time import monotonic, sleep
     from netconsole.services.device_task_export_service import DeviceTaskExportService
     from netconsole.services.web_artifacts import WebArtifactStore
@@ -228,8 +548,13 @@ def test_task_result_export_completes_public_artifact(runtime):
     ]})
     artifacts = WebArtifactStore(devices.paths, devices.task_service)
     export_adapter = WebExportProcessAdapter(devices.task_service)
-    service = DeviceTaskExportService(devices, export_adapter, artifacts)
-    export = service.start("demo", reference.task_id)
+    client.app.state.device_task_export_service = DeviceTaskExportService(devices, export_adapter, artifacts)
+    response = client.post(
+        f"/device-operations/tasks/{reference.task_id}/exports",
+        params={"format": format} if format else {},
+    )
+    assert response.status_code == 202, response.text
+    export = response.json()
     deadline = monotonic() + 20
     snapshot = None
     while monotonic() < deadline:
@@ -240,7 +565,20 @@ def test_task_result_export_completes_public_artifact(runtime):
     assert snapshot.status.value == "COMPLETED", snapshot
     path, name, _ = artifacts.open_public(site_id="demo", artifact_id=snapshot.result["artifact_id"])
     assert path.is_file()
-    assert name.endswith(".xlsx")
+    assert name.endswith(f".{format or 'xlsx'}")
+    if format == "csv":
+        with path.open(encoding="utf-8-sig", newline="") as file:
+            marker, metadata = next(csv.reader(file))
+            assert marker == "#NETCONSOLE_META"
+            assert json.loads(metadata)["file_type"] == "csv"
+            rows = list(csv.DictReader(file))
+        assert len(rows) == 1
+        assert rows[0]["设备 UUID"] == sw_a.device_uuid
+        assert json.loads(rows[0]["完整结果 JSON"])["status"] == "success"
+    elif format == "json":
+        result = json.loads(path.read_text(encoding="utf-8"))
+        assert result["kind"] == "version"
+        assert result["items"][0]["device_uuid"] == sw_a.device_uuid
 
 
 def test_saved_template_versions_preview_and_parameter_binding(runtime):
@@ -273,6 +611,17 @@ def test_saved_template_versions_preview_and_parameter_binding(runtime):
     frozen = adapter.jobs[response.json()["task_id"]].params
     assert frozen["template"] == {"template_id": template_id, "version": 1, "device_roles": ["switch"]}
     assert frozen["commands"] == preview.json()["commands"]
+    task_id = response.json()["task_id"]
+    adapter.complete(task_id, {
+        "kind": "custom", "commands": frozen["commands"], "template": frozen["template"],
+        "items": [{"device_uuid": sw_a.device_uuid, "status": "failed"}],
+    })
+    retry = client.post(f"/device-operations/tasks/{task_id}/retry")
+    assert retry.status_code == 202, retry.text
+    retry_job = adapter.jobs[retry.json()["task_id"]]
+    assert retry_job.params["commands"] == frozen["commands"]
+    assert retry_job.params["template"] == frozen["template"]
+    assert retry_job.retry_of_task_id == task_id
 
     template_path = f"/device-operations/templates/{template_id}"
     disabled = client.put(f"{template_path}?expected_version=1", json={**definition, "enabled": False})
@@ -281,10 +630,57 @@ def test_saved_template_versions_preview_and_parameter_binding(runtime):
     assert client.put(f"{template_path}?expected_version=1", json=definition).status_code == 409
     assert client.post("/device-operations/templates/saved-preview", json=parameters).status_code == 409
     assert client.post("/device-operations/tasks", json={**task, "saved_template": good}).status_code == 409
+    assert client.post(f"/device-operations/tasks/{task_id}/retry").status_code == 422
 
     client.app.state.device_management_service = SimpleNamespace(current_site_id=lambda: "another")
     assert client.get("/device-operations/templates").json() == []
     assert client.get(f"{template_path}/versions").status_code == 404
+
+
+def test_configuration_generation_freezes_preview_without_connecting(runtime, monkeypatch):
+    from time import monotonic, sleep
+
+    from netconsole.services.device_task_export_service import DeviceTaskExportService
+    from netconsole.services.web_artifacts import WebArtifactStore
+    from netconsole.services.web_export_process_adapter import WebExportProcessAdapter
+
+    client, adapter, sw_a, _ = runtime
+    definition = {"name": "配置草稿", "source": "sysname {{ name }}",
+                  "command_type": "configuration_change", "schema_fields": {"name": {"type": "string"}}}
+    saved = client.post("/device-operations/templates?offline_configuration=true", json=definition)
+    assert saved.status_code == 201, saved.text
+    selection = {"template_id": saved.json()["template_id"], "version": 1, "values": {"name": "review-switch"}}
+    preview = client.post("/device-operations/templates/saved-preview", json=selection)
+    assert preview.status_code == 200, preview.text
+    payload = {"kind": "config_generate", "device_uuids": [sw_a.device_uuid],
+               "saved_template": {**selection, "preview_digest": "0" * 64}}
+    assert client.post("/device-operations/tasks", json=payload).status_code == 422
+    payload["saved_template"]["preview_digest"] = preview.json()["preview_digest"]
+    response = client.post("/device-operations/tasks", json=payload)
+    assert response.status_code == 202, response.text
+    def unexpected(*args, **kwargs):
+        pytest.fail("Configuration generation must not enter collection")
+
+    monkeypatch.setattr(device_task_service, "_collect_device", unexpected)
+    job = adapter.jobs[response.json()["task_id"]]
+    result = get_handler(job.task_type)(JobContext.from_job(job))
+    assert result["commands"] == ["sysname review-switch"]
+    assert result["business_status"] == "SUCCESS"
+    adapter.complete(job.job_id, result)
+    devices = client.app.state.device_task_application_service
+    artifacts = WebArtifactStore(devices.paths, devices.task_service)
+    exporter = DeviceTaskExportService(devices, WebExportProcessAdapter(devices.task_service), artifacts)
+    exported = exporter.start("demo", job.job_id)
+    deadline = monotonic() + 20
+    while monotonic() < deadline:
+        snapshot = devices.task_service.repository("demo").get(exported["task_id"])
+        if snapshot and snapshot.result.get("sha256"):
+            break
+        sleep(0.1)
+    assert snapshot.status.value == "COMPLETED", snapshot
+    path, name, _ = artifacts.open_public(site_id="demo", artifact_id=snapshot.result["artifact_id"])
+    assert name.endswith(".txt")
+    assert path.read_text(encoding="utf-8") == "sysname review-switch\n"
 
 
 def test_saved_template_allows_configuration_preview_only(runtime):

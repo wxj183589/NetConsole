@@ -19,6 +19,7 @@ import {
   listConfigTasks,
   previewSaveForce,
   submitConfigDiffExport,
+  type ConfigExportFormat,
   submitConfigCollection,
   submitConfigSnapshotsExport,
   submitDeviceConfigDiff,
@@ -326,11 +327,11 @@ async function downloadResultArtifact(): Promise<void> {
     const result = await downloadBackendResource(
       configArtifactDownloadRequest(resultArtifactId.value, resultArtifactName.value || 'config-artifact.zip'),
     )
-    if (result.status === 'failed') ElMessage.error(result.error || 'Artifact 下载失败')
-    else if (result.status === 'saved') ElMessage.success('Artifact 已保存')
+    if (result.status === 'failed') ElMessage.error(result.error || '文件下载失败')
+    else if (result.status === 'saved') ElMessage.success('文件已保存')
     else if (result.status === 'started') ElMessage.success('浏览器已开始下载')
   } catch {
-    ElMessage.error('Artifact 下载失败')
+    ElMessage.error('文件下载失败')
   }
 }
 
@@ -388,7 +389,7 @@ async function deleteSelectedSnapshots(): Promise<void> {
   }
 }
 
-async function exportSelectedDiff(): Promise<void> {
+async function exportSelectedDiff(format: ConfigExportFormat = 'diff'): Promise<void> {
   const pair = effectiveSnapshotPair.value
   if (!pair) {
     ElMessage.info('请分别选择左右快照导出差异')
@@ -396,16 +397,15 @@ async function exportSelectedDiff(): Promise<void> {
   }
   try {
     const result = await userSelectedExport.submitExportAfterDestinationSelected({
-      action: 'config.diff',
-      suggestedName: `配置差异-${exportTimestamp()}.diff`,
+      action: ({ diff: 'config.diff', txt: 'config.diff_txt', json: 'config.diff_json', versions: 'config.versions_json' } as const)[format],
+      suggestedName: `${format === 'versions' ? '配置版本' : '配置差异'}-${exportTimestamp()}.${format === 'versions' ? 'json' : format}`,
       context: {
         leftSnapshotId: pair.left.snapshot.id,
         rightSnapshotId: pair.right.snapshot.id,
       },
-      submit: () => submitConfigDiffExport(
-        pair.left.snapshot.id,
-        pair.right.snapshot.id,
-      ),
+      submit: () => format === 'diff'
+        ? submitConfigDiffExport(pair.left.snapshot.id, pair.right.snapshot.id)
+        : submitConfigDiffExport(pair.left.snapshot.id, pair.right.snapshot.id, format),
     })
     if (result.status === 'cancelled') return
     addTaskReferences([result.task])
@@ -567,8 +567,8 @@ function showTaskResult(task: ConfigTaskStatus): void {
     resultText.value = ''
     resultKind.value = 'diff'
   } else if (resultArtifactId.value) {
-    resultTitle.value = 'Artifact 已生成'
-    resultText.value = 'Artifact 已生成，可下载。'
+    resultTitle.value = '文件已生成'
+    resultText.value = ''
     resetDiffResult()
     resultKind.value = 'content'
   }
@@ -633,14 +633,6 @@ function formatBytes(value: number | null): string {
 
 <template>
   <section class="config-collection">
-    <el-alert
-      title="配置采集中心"
-       description="采集、保存、比较、删除和导出均进入持久 Task；下载只接受服务端 Artifact ID，不接收本机路径。"
-      type="info"
-      :closable="false"
-      show-icon
-      class="page-alert"
-    />
 
     <div class="toolbar content-card">
       <el-input v-model="search" :prefix-icon="Search" clearable placeholder="搜索设备名称、系统名或站点" @keyup.enter="loadDevices" />
@@ -683,7 +675,18 @@ function formatBytes(value: number | null): string {
         <div class="comparison-basket" aria-label="配置快照左右选择篮">
           <div class="snapshot-choice" data-testid="left-snapshot-choice"><span>左侧快照</span><strong>{{ snapshotChoiceLabel(effectiveLeftSnapshotChoice) }}</strong><small>{{ comparisonPairSource }}</small><el-button v-if="comparisonPairSource === '手动指定'" link :disabled="!leftSnapshotChoice" @click="clearSnapshotChoice('left')">清除</el-button></div>
           <div class="snapshot-choice" data-testid="right-snapshot-choice"><span>右侧快照</span><strong>{{ snapshotChoiceLabel(effectiveRightSnapshotChoice) }}</strong><small>{{ comparisonPairSource }}</small><el-button v-if="comparisonPairSource === '手动指定'" link :disabled="!rightSnapshotChoice" @click="clearSnapshotChoice('right')">清除</el-button></div>
-          <div class="comparison-actions"><el-button type="primary" :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.diff')" @click="compareSnapshots">比较左右快照</el-button><el-button :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')" @click="exportSelectedDiff">导出左右差异</el-button></div>
+          <div class="comparison-actions">
+            <el-button type="primary" :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.diff')" @click="compareSnapshots">比较左右快照</el-button>
+            <el-button :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')" @click="exportSelectedDiff()">导出左右差异</el-button>
+            <el-dropdown :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')">
+              <el-button :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')">TXT / JSON</el-button>
+              <template #dropdown><el-dropdown-menu>
+                <el-dropdown-item @click="exportSelectedDiff('txt')">差异 TXT</el-dropdown-item>
+                <el-dropdown-item @click="exportSelectedDiff('json')">差异 JSON</el-dropdown-item>
+                <el-dropdown-item @click="exportSelectedDiff('versions')">版本信息 JSON</el-dropdown-item>
+              </el-dropdown-menu></template>
+            </el-dropdown>
+          </div>
         </div>
         <NcDataTable
           v-loading="snapshotLoading"
@@ -709,7 +712,7 @@ function formatBytes(value: number | null): string {
           <p v-else>内容由后台任务返回，未暴露本机绝对路径</p>
         </div>
         <div class="heading-actions">
-          <el-button v-if="resultArtifactId" @click="downloadResultArtifact">下载 Artifact</el-button>
+          <el-button v-if="resultArtifactId" @click="downloadResultArtifact">下载文件</el-button>
           <el-button @click="clearResult">清空</el-button>
         </div>
       </div>
@@ -722,7 +725,7 @@ function formatBytes(value: number | null): string {
 
 <style scoped>
 .config-collection { display: flex; width: 100%; height: 100%; max-width: none; min-width: 0; min-height: 0; flex-direction: column; margin: 0; overflow: auto; }
-.page-alert, .page-error { margin-bottom: 16px; }
+.page-error { margin-bottom: 16px; }
 .content-card { overflow: hidden; background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-radius: 10px; }
 .toolbar { display: grid; flex: none; grid-template-columns: minmax(260px, 1fr) 210px minmax(520px, auto); gap: 10px; padding: 14px 16px; margin-bottom: 16px; }
 .toolbar-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }

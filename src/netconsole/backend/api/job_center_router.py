@@ -69,6 +69,13 @@ def _site_id(request: Request) -> str:
     return _service(request).current_site_id()
 
 
+def _query_site(request: Request, expected_site: str | None) -> str:
+    site_id = _site_id(request)
+    if expected_site is not None and expected_site != site_id:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="当前局点已切换")
+    return site_id
+
+
 def _cleanup_conflict_message(result: dict[str, object]) -> str:
     reasons: set[str] = set()
     for item in result.get("skipped", []):
@@ -104,22 +111,32 @@ def list_tasks(
     search: str = Query(default="", max_length=200),
     warning_only: bool = False,
     limit: int = Query(default=500, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    device_only: bool = False,
+    expected_site: str | None = Query(default=None, max_length=200),
 ) -> list[JobCenterTaskDTO]:
     return _query(
         lambda: _service(request).list_tasks(
-            _site_id(request),
+            _query_site(request, expected_site),
             statuses=set(task_status or ()),
             search=search,
             warning_only=warning_only,
             limit=limit,
-            include_tasks_from_other_sites=True,
+            offset=offset,
+            device_only=device_only,
         )
     )
 
 
 @router.get("/summary", response_model=JobCenterSummaryDTO)
-def summary(request: Request) -> JobCenterSummaryDTO:
-    return _query(lambda: _service(request).get_summary(_site_id(request)))
+def summary(
+    request: Request,
+    device_only: bool = False,
+    expected_site: str | None = Query(default=None, max_length=200),
+) -> JobCenterSummaryDTO:
+    return _query(lambda: _service(request).get_summary(
+        _query_site(request, expected_site), device_only=device_only,
+    ))
 
 
 @router.post("/cleanup", response_model=JobCenterCleanupResultDTO)
@@ -142,7 +159,7 @@ def cleanup_tasks(
             dismissed_by="local-user",
             dry_run=payload.dry_run,
             delete_artifacts=payload.delete_artifacts,
-            all_sites=not bool(payload.site_id),
+            all_sites=False,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -166,14 +183,14 @@ def acknowledge_tasks(
         site_name=_site_id(request),
         task_ids=payload.task_ids,
         all_alerts=payload.all_alerts,
-        all_sites=payload.all_alerts,
+        all_sites=False,
     )
     return JobCenterAcknowledgeResultDTO.model_validate(result)
 
 
 @router.get("/tasks/{task_id}", response_model=JobCenterTaskDTO)
-def detail(request: Request, task_id: str) -> JobCenterTaskDTO:
-    task = _query(lambda: _service(request).get_task(_site_id(request), task_id))
+def detail(request: Request, task_id: str, expected_site: str | None = None, device_only: bool = False) -> JobCenterTaskDTO:
+    task = _query(lambda: _service(request).get_task(_query_site(request, expected_site), task_id, device_only=device_only))
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
     return task
@@ -186,8 +203,9 @@ def detail(request: Request, task_id: str) -> JobCenterTaskDTO:
 def acknowledge_task(
     request: Request,
     task_id: str,
+    expected_site: str | None = None,
 ) -> JobCenterAcknowledgeResultDTO:
-    task = _service(request).get_task(_site_id(request), task_id)
+    task = _service(request).get_task(_query_site(request, expected_site), task_id)
     if task is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -212,8 +230,9 @@ def acknowledge_task(
 def dismiss_task(
     request: Request,
     task_id: str,
+    expected_site: str | None = None,
 ) -> JobCenterCleanupResultDTO:
-    task = _service(request).get_task(_site_id(request), task_id)
+    task = _service(request).get_task(_query_site(request, expected_site), task_id)
     if task is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -243,18 +262,20 @@ def logs(
     request: Request,
     task_id: str,
     tail: int = Query(default=300, ge=1, le=300),
+    expected_site: str | None = None,
 ) -> JobCenterLogTailDTO:
-    result = _query(lambda: _service(request).get_logs(_site_id(request), task_id, tail=tail))
+    result = _query(lambda: _service(request).get_logs(_query_site(request, expected_site), task_id, tail=tail))
     if result is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
     return result
 
 
 @router.get("/artifacts/{artifact_id}")
-def download_artifact(request: Request, artifact_id: str) -> FileResponse:
+def download_artifact(request: Request, artifact_id: str, expected_site: str | None = None) -> FileResponse:
+    site_id = _query_site(request, expected_site)
     try:
         path, display_name, _manifest = _artifact_store(request).open_public(
-            site_id=_site_id(request),
+            site_id=site_id,
             artifact_id=artifact_id,
         )
     except WebArtifactError as exc:
@@ -270,8 +291,9 @@ def download_artifact(request: Request, artifact_id: str) -> FileResponse:
 
 
 @router.post("/tasks/{task_id}/cancel", response_model=JobCenterTaskDTO)
-async def cancel(request: Request, task_id: str) -> JobCenterTaskDTO:
-    task = _service(request).get_task(_site_id(request), task_id)
+async def cancel(request: Request, task_id: str, expected_site: str | None = None) -> JobCenterTaskDTO:
+    site_id = _query_site(request, expected_site)
+    task = _service(request).get_task(site_id, task_id)
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
     if not task.cancellable:
@@ -352,7 +374,7 @@ async def cancel(request: Request, task_id: str) -> JobCenterTaskDTO:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from exc
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    updated = _service(request).get_task(_site_id(request), task_id)
+    updated = _service(request).get_task(site_id, task_id)
     if updated is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
     if updated.status not in {"STOPPING", "CANCELLED"}:

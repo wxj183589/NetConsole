@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import re
 import socket
 import sys
 import threading
-from time import monotonic
+from time import monotonic, perf_counter
 from dataclasses import dataclass
 from typing import Callable, TextIO
 from urllib.parse import urlsplit
@@ -235,7 +236,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                 )
                 _emit_startup_stage("application_built", started_at)
                 _emit_startup_stage("listener_ready", started_at)
-                server = uvicorn.Server(
+                server = _DesktopUvicornServer(
                     uvicorn.Config(
                         app,
                         host=options.host,
@@ -245,6 +246,17 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                         ws=_DesktopWebSocketProtocol,
                     )
                 )
+                app.state.electron_uvicorn_server = server
+                _emit_shutdown_component(
+                    sys.stdout,
+                    "uvicorn",
+                    "RUNNING",
+                    "server_loop",
+                    requested_at=started_at,
+                    active_tasks=0,
+                    active_connections=0,
+                    active_processes=1,
+                )
                 control_thread = threading.Thread(
                     target=watch_control_stream,
                     args=(control_stream, server, sys.stdout, lambda: _begin_runtime_shutdown(app, sys.stdout)),
@@ -253,8 +265,29 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                 )
                 control_thread.start()
                 server.run(sockets=[listener])
+                _emit_shutdown_component(
+                    sys.stdout,
+                    "uvicorn",
+                    "STOPPED",
+                    "server_loop",
+                    requested_at=started_at,
+                    active_tasks=0,
+                    active_connections=0,
+                    active_processes=0,
+                )
                 _stop_shutdown_progress_monitor(app)
                 _emit_shutdown_progress_from_app(app, sys.stdout, "persistence_draining")
+                _emit_shutdown_component(
+                    sys.stdout,
+                    "backend_runtime",
+                    "STOPPED",
+                    "shutdown_complete",
+                    requested_at=getattr(app.state, "shutdown_requested_at", None),
+                    active_tasks=len(server.server_state.tasks),
+                    active_connections=len(server.server_state.connections),
+                    active_threads=threading.active_count(),
+                    active_processes=0,
+                )
                 emit_shutdown_complete(sys.stdout)
                 wait_for_exit_command(control_stream)
             finally:
@@ -273,6 +306,104 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
         )
         return 3
     return 0
+
+
+class _DesktopUvicornServer(uvicorn.Server):
+    async def shutdown(self, sockets=None) -> None:
+        started = perf_counter()
+        requested_at = getattr(self.config.app.state, "shutdown_requested_at", None)
+
+        def emit_snapshot(component: str, status: str, phase: str) -> None:
+            _emit_shutdown_component(
+                sys.stdout,
+                component,
+                status,
+                phase,
+                requested_at=requested_at,
+                active_tasks=len(self.server_state.tasks),
+                active_connections=len(self.server_state.connections),
+                active_processes=0,
+                started_at=started,
+            )
+
+        emit_snapshot("uvicorn", "STOP_REQUESTED", "closing_listener")
+        try:
+            await super().shutdown(sockets=sockets)
+        except BaseException as exc:
+            _emit_shutdown_component(
+                sys.stdout,
+                "uvicorn",
+                "FAILED",
+                "server_shutdown",
+                requested_at=requested_at,
+                active_tasks=len(self.server_state.tasks),
+                active_connections=len(self.server_state.connections),
+                failure_reason=exc.__class__.__name__,
+                started_at=started,
+            )
+            raise
+        emit_snapshot("uvicorn", "STOPPED", "server_shutdown_complete")
+
+    async def _wait_tasks_to_complete(self) -> None:
+        state = self.server_state
+        requested_at = getattr(self.config.app.state, "shutdown_requested_at", None)
+        started = perf_counter()
+
+        async def report_pending() -> None:
+            last_reported_at = 0.0
+            while True:
+                counts = (len(state.connections), len(state.tasks))
+                now = perf_counter()
+                if counts != (0, 0) and now - last_reported_at >= 1.0:
+                    phase = (
+                        "http_connections"
+                        if counts[0]
+                        else "asgi_tasks"
+                        if counts[1]
+                        else "listener_close"
+                    )
+                    _emit_shutdown_component(
+                        sys.stdout,
+                        "uvicorn_drain",
+                        "DRAINING" if any(counts) else "RUNNING",
+                        phase,
+                        requested_at=requested_at,
+                        active_tasks=counts[1],
+                        active_connections=counts[0],
+                        started_at=started,
+                    )
+                    last_reported_at = now
+                await asyncio.sleep(1.0)
+
+        monitor = asyncio.create_task(report_pending())
+        try:
+            await super()._wait_tasks_to_complete()
+        except BaseException as exc:
+            _emit_shutdown_component(
+                sys.stdout,
+                "uvicorn_drain",
+                "FAILED",
+                "wait_tasks_to_complete",
+                requested_at=requested_at,
+                active_tasks=len(state.tasks),
+                active_connections=len(state.connections),
+                failure_reason=exc.__class__.__name__,
+                started_at=started,
+            )
+            raise
+        finally:
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)
+        _emit_shutdown_component(
+            sys.stdout,
+            "uvicorn_drain",
+            "STOPPED",
+            "wait_tasks_to_complete",
+            requested_at=requested_at,
+            active_tasks=len(state.tasks),
+            active_connections=len(state.connections),
+            started_at=started,
+        )
 
 
 def _emit_startup_stage(stage: str, started_at: float) -> None:
@@ -313,10 +444,12 @@ def watch_control_stream(
 
 def _begin_runtime_shutdown(app: FastAPI, output: TextIO) -> None:
     """Close task admission before uvicorn starts lifespan teardown."""
+    app.state.shutdown_requested_at = perf_counter()
     app.state.accepting_work = False
     begin_shutdown = getattr(app.state, "task_service", None)
     begin_shutdown = getattr(begin_shutdown, "begin_shutdown", None)
     snapshot = begin_shutdown() if callable(begin_shutdown) else {}
+    app.state.shutdown_task_snapshot = snapshot if isinstance(snapshot, dict) else {}
     emit_shutdown_progress(
         output,
         "draining_tasks",
@@ -328,6 +461,43 @@ def _begin_runtime_shutdown(app: FastAPI, output: TextIO) -> None:
         output,
         initial_snapshot=snapshot if isinstance(snapshot, dict) else None,
     )
+
+
+def _emit_shutdown_component(
+    output: TextIO,
+    component_name: str,
+    status: str,
+    phase: str,
+    *,
+    requested_at: float | None = None,
+    active_tasks: int | None = None,
+    active_connections: int | None = None,
+    active_threads: int | None = None,
+    active_sockets: int | None = None,
+    active_processes: int | None = None,
+    pending_transactions: int | None = None,
+    failure_reason: str = "",
+    started_at: float | None = None,
+) -> None:
+    now = perf_counter()
+    payload = {
+        "event": "netconsole.electron_backend.shutdown_component",
+        "component_name": component_name,
+        "status": status,
+        "phase": phase,
+        "requested_at": requested_at,
+        "started_at": started_at or now,
+        "completed_at": now if status in {"STOPPED", "FAILED", "TIMEOUT"} else None,
+        "shutdown_duration_ms": round((now - started_at) * 1000, 3) if started_at else None,
+        "active_tasks": active_tasks,
+        "active_connections": active_connections,
+        "active_threads": active_threads,
+        "active_sockets": active_sockets,
+        "active_processes": active_processes,
+        "pending_transactions": pending_transactions,
+        "failure_reason": failure_reason,
+    }
+    print(json.dumps(payload, separators=(",", ":")), file=output, flush=True)
 
 
 def _start_shutdown_progress_monitor(

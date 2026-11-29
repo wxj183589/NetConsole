@@ -2489,6 +2489,8 @@ CREATE TABLE IF NOT EXISTS config_snapshots (
     error_message TEXT,
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_config_snapshots_device_time
+ON config_snapshots(device_uuid, timestamp DESC, id DESC, type);
 """
 
 

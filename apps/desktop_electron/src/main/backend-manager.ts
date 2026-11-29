@@ -40,6 +40,21 @@ export interface BackendShutdownProgress {
   activeWorkers?: number
 }
 
+export interface BackendShutdownComponentTrace {
+  componentName: string
+  status: string
+  phase: string
+  shutdownDurationMs?: number
+  activeTasks?: number
+  activeWorkers?: number
+  activeConnections?: number
+  activeThreads?: number
+  activeSockets?: number
+  activeProcesses?: number
+  pendingTransactions?: number
+  failureReason?: string
+}
+
 export interface ManagedChildProcess extends EventEmitter {
   pid?: number
   stdin: Writable
@@ -89,6 +104,7 @@ export interface PythonBackendManagerOptions {
   onStartupMilestone?: (event: Extract<StartupMilestone, `backend.${string}`>) => void
   onStartupProgress?: (progress: BackendStartupProgress) => void
   onShutdownProgress?: (progress: BackendShutdownProgress) => void
+  onShutdownComponent?: (trace: BackendShutdownComponentTrace) => void
 }
 
 export class PythonBackendManager {
@@ -98,6 +114,7 @@ export class PythonBackendManager {
   private child?: ManagedChildProcess
   private startPromise?: Promise<BackendRuntimeInfo>
   private stopPromise?: Promise<void>
+  private gracefulShutdownRequested = false
   private stopRequested = false
   private startupFailure?: Error
   private startupStage?: string
@@ -187,6 +204,9 @@ export class PythonBackendManager {
 
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise
+    if (this.state === 'ready' || this.gracefulShutdownRequested) {
+      this.gracefulShutdownRequested = true
+    }
     this.stopRequested = true
     for (const controller of this.startupAbortControllers) controller.abort()
     // Do not await a potentially stuck startup promise. The owned child is
@@ -414,6 +434,41 @@ export class PythonBackendManager {
           for (const listener of this.shutdownCompleteListeners) listener(child)
           return
         }
+        if (isShutdownComponentTrace(payload)) {
+          const trace = payload
+          this.options.logger(
+            'ELECTRON_BACKEND_SHUTDOWN_COMPONENT',
+            [
+              `component=${trace.component_name}`,
+              `status=${trace.status}`,
+              `phase=${trace.phase}`,
+              optionalLogValue('duration_ms', trace.shutdown_duration_ms),
+              optionalLogValue('active_tasks', trace.active_tasks),
+              optionalLogValue('active_workers', trace.active_workers),
+              optionalLogValue('connections', trace.active_connections),
+              optionalLogValue('threads', trace.active_threads),
+              optionalLogValue('sockets', trace.active_sockets),
+              optionalLogValue('processes', trace.active_processes),
+              optionalLogValue('transactions', trace.pending_transactions),
+              trace.failure_reason ? `failure=${trace.failure_reason}` : '',
+            ].filter(Boolean).join(' '),
+          )
+          this.options.onShutdownComponent?.({
+            componentName: trace.component_name,
+            status: trace.status,
+            phase: trace.phase,
+            ...(trace.shutdown_duration_ms == null ? {} : { shutdownDurationMs: trace.shutdown_duration_ms }),
+            ...(trace.active_tasks == null ? {} : { activeTasks: trace.active_tasks }),
+            ...(trace.active_workers == null ? {} : { activeWorkers: trace.active_workers }),
+            ...(trace.active_connections == null ? {} : { activeConnections: trace.active_connections }),
+            ...(trace.active_threads == null ? {} : { activeThreads: trace.active_threads }),
+            ...(trace.active_sockets == null ? {} : { activeSockets: trace.active_sockets }),
+            ...(trace.active_processes == null ? {} : { activeProcesses: trace.active_processes }),
+            ...(trace.pending_transactions == null ? {} : { pendingTransactions: trace.pending_transactions }),
+            ...(trace.failure_reason ? { failureReason: trace.failure_reason } : {}),
+          })
+          return
+        }
         if (isShutdownProgress(payload)) {
           this.options.onShutdownProgress?.({
             phase: payload.phase,
@@ -530,7 +585,8 @@ export class PythonBackendManager {
     if (child) {
       this.options.logger('ELECTRON_BACKEND_STOPPING')
       try {
-        await this.terminateOwnedChild(child, this.state === 'ready')
+        const stopped = await this.terminateOwnedChild(child, this.gracefulShutdownRequested)
+        if (!stopped) throw new Error('Python backend did not complete graceful shutdown')
       } catch (cause) {
         const message = this.safeError(cause, this.runtime?.apiToken ?? '')
         this.runtime = undefined
@@ -550,15 +606,15 @@ export class PythonBackendManager {
   private async terminateOwnedChild(
     child: ManagedChildProcess,
     graceful: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     this.expectedExit.add(child)
     if (child.exitCode !== null) {
       child.stdin.end()
-      return
+      return true
     }
     if (!graceful) {
       await this.escalateTermination(child)
-      return
+      return true
     }
     let receivedListener!: (value: ManagedChildProcess) => void
     const received = new Promise<boolean>((resolvePromise) => {
@@ -576,15 +632,14 @@ export class PythonBackendManager {
       this.options.logger('ELECTRON_BACKEND_SHUTDOWN_SENT')
     } catch {
       this.shutdownReceivedListeners.delete(receivedListener)
-      await this.escalateTermination(child)
-      return
+      this.options.logger('ELECTRON_BACKEND_SHUTDOWN_SEND_FAILED')
+      return false
     }
     const acknowledged = await this.waitForSignal(received, this.options.shutdownAckTimeoutMs)
     this.shutdownReceivedListeners.delete(receivedListener)
     if (!acknowledged) {
       this.options.logger('ELECTRON_BACKEND_SHUTDOWN_RECEIVED_TIMEOUT')
-      await this.escalateTermination(child)
-      return
+      return false
     }
     this.options.logger('ELECTRON_BACKEND_SHUTDOWN_ACKNOWLEDGED')
     let completeListener!: (value: ManagedChildProcess) => void
@@ -602,8 +657,7 @@ export class PythonBackendManager {
     this.shutdownCompleteListeners.delete(completeListener)
     if (!shutdownComplete) {
       this.options.logger('ELECTRON_BACKEND_SHUTDOWN_COMPLETE_TIMEOUT')
-      await this.escalateTermination(child)
-      return
+      return false
     }
     this.options.logger('ELECTRON_BACKEND_SHUTDOWN_COMPLETE')
     try {
@@ -617,6 +671,7 @@ export class PythonBackendManager {
       await this.escalateTermination(child)
     }
     this.options.logger('ELECTRON_BACKEND_PROCESS_RELEASED')
+    return true
   }
 
   private async waitForSignal(signal: Promise<boolean>, timeoutMs: number): Promise<boolean> {
@@ -687,23 +742,25 @@ export class PythonBackendManager {
     return redactSensitiveText(message, [apiToken]) || 'Python backend failed'
   }
 
-  private startupTimeoutMessage(reason: string): string {
+  private startupTimeoutMessage(reason: string, now: number): string {
     const stage = this.startupStage ?? 'before first startup stage'
     const elapsed = this.startupStageElapsedMs == null ? 'unknown' : `${this.startupStageElapsedMs}ms`
-    return `Python backend startup timed out (${reason}); last_stage=${stage}; last_stage_elapsed=${elapsed}`
+    const startedAt = this.startupStartedAt ?? now
+    const idleMs = now - (this.startupLastProgressAt ?? startedAt)
+    return `Python backend startup timed out (${reason}); last_stage=${stage}; stage_reported_at=${elapsed}; no_progress=${idleMs}ms; startup_total=${now - startedAt}ms`
   }
 
   private currentStartupTimeoutError(now = Date.now()): Error | undefined {
     const startedAt = this.startupStartedAt ?? now
     if (now - startedAt >= this.options.startupHardTimeoutMs) {
-      return new Error(this.startupTimeoutMessage('hard deadline'))
+      return new Error(this.startupTimeoutMessage('hard deadline', now))
     }
     const lastProgressAt = this.startupLastProgressAt ?? startedAt
     const stageTimeoutMs = this.startupStage && DISK_HEAVY_STARTUP_STAGES.has(this.startupStage)
       ? Math.max(this.options.startupTimeoutMs, 45_000)
       : this.options.startupTimeoutMs
     if (now - lastProgressAt >= stageTimeoutMs) {
-      return new Error(this.startupTimeoutMessage('stage watchdog'))
+      return new Error(this.startupTimeoutMessage('stage watchdog', now))
     }
     return undefined
   }
@@ -805,6 +862,8 @@ function logBackendOutput(
       'netconsole.electron_backend.listening',
       'netconsole.electron_backend.startup_failed',
       'netconsole.electron_backend.shutdown_received',
+      'netconsole.electron_backend.shutdown_progress',
+      'netconsole.electron_backend.shutdown_component',
       'netconsole.electron_backend.shutdown_complete',
     ])
     logger(
@@ -875,6 +934,47 @@ function isShutdownProgress(value: unknown): value is {
     && isOptionalNonNegativeInteger(payload.active_workers)
 }
 
+function isShutdownComponentTrace(value: unknown): value is {
+  event: 'netconsole.electron_backend.shutdown_component'
+  component_name: string
+  status: string
+  phase: string
+  shutdown_duration_ms?: number | null
+  active_tasks?: number | null
+  active_workers?: number | null
+  active_connections?: number | null
+  active_threads?: number | null
+  active_sockets?: number | null
+  active_processes?: number | null
+  pending_transactions?: number | null
+  failure_reason?: string
+} {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const payload = value as Record<string, unknown>
+  return payload.event === 'netconsole.electron_backend.shutdown_component'
+    && typeof payload.component_name === 'string'
+    && payload.component_name.length > 0
+    && typeof payload.status === 'string'
+    && typeof payload.phase === 'string'
+    && isOptionalNonNegativeNumber(payload.shutdown_duration_ms)
+    && isOptionalNonNegativeInteger(payload.active_tasks)
+    && isOptionalNonNegativeInteger(payload.active_workers)
+    && isOptionalNonNegativeInteger(payload.active_connections)
+    && isOptionalNonNegativeInteger(payload.active_threads)
+    && isOptionalNonNegativeInteger(payload.active_sockets)
+    && isOptionalNonNegativeInteger(payload.active_processes)
+    && isOptionalNonNegativeInteger(payload.pending_transactions)
+    && (payload.failure_reason == null || typeof payload.failure_reason === 'string')
+}
+
 function isOptionalNonNegativeInteger(value: unknown): boolean {
   return value == null || (Number.isInteger(value) && Number(value) >= 0)
+}
+
+function isOptionalNonNegativeNumber(value: unknown): boolean {
+  return value == null || (typeof value === 'number' && Number.isFinite(value) && value >= 0)
+}
+
+function optionalLogValue(name: string, value: number | null | undefined): string {
+  return value == null ? '' : `${name}=${value}`
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Check, CopyDocument, Delete } from '@element-plus/icons-vue'
@@ -363,7 +364,8 @@ watch(
     if (!normalizedTaskId) return
     ownsDetailContext = true
     store.setDetailVisible(true)
-    void store.selectTask(normalizedTaskId).catch((cause) => {
+    const selection = props.source === 'job-center' ? store.selectTask(normalizedTaskId, true) : store.selectTask(normalizedTaskId)
+    void selection.catch((cause) => {
       if (!props.modelValue || props.taskId.trim() !== normalizedTaskId) return
       const message = cause instanceof Error ? cause.message : '任务详情加载失败'
       emit('load-error', normalizedTaskId, message)
@@ -372,6 +374,12 @@ watch(
   { immediate: true },
 )
 watch(() => store.selected?.id, clearSavedCapability)
+watch([() => activeSiteContext.value?.siteId, siteContextState], ([site, state], [previousSite]) => {
+  if (ownsDetailContext && (state === 'switching' || site !== previousSite)) {
+    clearSavedCapability()
+    detailVisible.value = false
+  }
+}, { flush: 'sync' })
 watch(() => store.logs.at(-1)?.sequence, () => {
   if (!followLatestLogs.value) return
   void nextTick(() => {
@@ -420,18 +428,22 @@ async function cancelSelected(): Promise<void> {
 async function downloadArtifact(): Promise<void> {
   if (!store.selected?.artifact_download) return
   const taskId = store.selected.id
+  const site = activeSiteContext.value?.siteId
+  const original = store.selected.artifact_download
+  const artifact = site && original.api_path.startsWith('/api/job-center/artifacts/')
+    ? { ...original, query: { ...original.query, expected_site: site } }
+    : original
   if (selectedExportBinding.value?.state === 'save_failed') {
     await userSelectedExport.retryArtifactSave(taskId)
     return
   }
   if (['task_running', 'artifact_ready'].includes(selectedExportBinding.value?.state || '')) {
-    await userSelectedExport.saveReadyArtifact(taskId, store.selected.artifact_download)
+    await userSelectedExport.saveReadyArtifact(taskId, artifact)
     return
   }
   clearSavedCapability()
   const generation = downloadGeneration
   const tracksideArtifact = isTracksideApBusinessArtifactTask(store.selected)
-  const artifact = store.selected.artifact_download
   const result = tracksideArtifact
     ? await saveTracksideApBusinessArtifact(store.selected)
     : await downloadBackendResource({
@@ -476,6 +488,8 @@ async function acknowledgeSelected(): Promise<void> {
 async function dismissSelected(): Promise<void> {
   if (!store.selected || !selectedCanDismiss.value) return
   const taskId = store.selected.id
+  const generation = downloadGeneration
+  const site = activeSiteContext.value?.siteId || ''
   try {
     await ElMessageBox.confirm(
       t('job_center.cleanup.dismiss_single', '仅从任务中心移除此记录，不会删除日志、采集文件或导出结果。'),
@@ -486,7 +500,9 @@ async function dismissSelected(): Promise<void> {
         type: 'warning',
       },
     )
-    await store.dismissHistoryTask(taskId)
+    if (generation !== downloadGeneration || !detailVisible.value) return
+    await store.dismissHistoryTask(taskId, site)
+    if (generation !== downloadGeneration || !detailVisible.value) return
     detailVisible.value = false
     ElMessage.success(t('job_center.cleanup.dismissed', '任务记录已从列表移除'))
   } catch (cause) {
@@ -652,7 +668,10 @@ function handleClosed(): void {
         </div>
 
         <el-alert v-if="store.detailError" :title="store.detailError" type="error" :closable="false" show-icon />
-        <el-alert v-if="store.selected.error_summary" :title="store.selected.error_summary" :type="store.selected.status === 'FAILED' ? 'error' : 'warning'" :closable="false" show-icon class="detail-alert" />
+        <details v-if="store.selected.error_summary" class="detail-alert">
+          <summary>{{ store.selected.status === 'FAILED' ? '任务执行失败' : '任务有异常记录' }}</summary>
+          <pre>{{ store.selected.error_summary }}</pre>
+        </details>
         <el-alert
           v-if="historicalTextDamaged"
           title="该历史日志由旧版本生成，文字已经发生编码损坏；没有原始字节时无法恢复。"

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import socket
 import sqlite3
+import subprocess
+import sys
 import errno
 import gzip
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 import netconsole.services.ground_unattended.syslog_runtime as syslog_runtime
+from netconsole.core.database import Database
 from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
 from netconsole.services.ground_unattended.syslog_runtime import (
     RawCompressionWorker,
@@ -511,6 +515,30 @@ def test_udp_stress_1000_messages_has_no_application_drop(tmp_path: Path) -> Non
     assert stop_result["success"] is True, stop_result
 
 
+def test_parser_checkpoint_stops_at_a_gap(tmp_path: Path, monkeypatch) -> None:
+    receiver = _receiver(tmp_path)
+    original = receiver._process
+
+    def fail_second(envelope, persisted):
+        if persisted.raw_line_number == 2:
+            raise RuntimeError("injected parser failure")
+        return original(envelope, persisted)
+
+    monkeypatch.setattr(receiver, "_process", fail_second)
+    port = int(receiver.health_snapshot()["udp_listen_address"].rsplit(":", 1)[1])
+    try:
+        _send(port, 3)
+        _wait_until(lambda: receiver.health_snapshot()["received"] == 3)
+        _wait_until(lambda: receiver.health_snapshot()["parsed"] == 2)
+    finally:
+        receiver.stop(timeout_seconds=10)
+
+    rows = receiver.repository.list_raw_files_for_run("stress-run")
+    assert [(row["record_count"], row["parse_status"]) for row in rows] == [
+        (3, "PENDING_RECOVERY@1")
+    ]
+
+
 def test_udp_stress_5000_messages_spools_when_parser_is_blocked(tmp_path: Path) -> None:
     receiver = _receiver(tmp_path, capacity=8)
     barrier = threading.Event()
@@ -571,6 +599,83 @@ def test_udp_clean_stop_restart_does_not_replay_consumed_spool(tmp_path: Path) -
     assert restarted.health_snapshot()["disk_queue_count"] == 0
     assert restarted.health_snapshot()["dropped"] == 0
     assert restarted.stop(timeout_seconds=10)["success"] is True
+
+
+@pytest.mark.parametrize("crash_point", ["before_transaction", "after_insert"])
+def test_udp_force_exit_recovers_raw_without_duplicate_projection(
+    tmp_path: Path, crash_point: str,
+) -> None:
+    child_code = """
+import os
+import sys
+import threading
+from pathlib import Path
+from tests.test_udp_syslog_reliable_spool import _receiver, _send, _wait_until
+
+receiver = _receiver(Path(sys.argv[1]), capacity=8)
+entered = threading.Event()
+block = threading.Event()
+
+def hold_projection(*args, **kwargs):
+    entered.set()
+    block.wait()
+
+if sys.argv[2] == "after_insert":
+    insert = receiver.repository._insert_timeline_events
+
+    def hold_after_insert(conn, values):
+        insert(conn, values)
+        assert conn.in_transaction
+        assert conn.execute(
+            "SELECT COUNT(*) FROM ground_unattended_events WHERE dedup_key LIKE 'raw-syslog:%'"
+        ).fetchone()[0] > 0
+        hold_projection()
+
+    receiver.repository._insert_timeline_events = hold_after_insert
+else:
+    receiver.repository.commit_wmesh_projection_batch = hold_projection
+port = int(receiver.health_snapshot()["udp_listen_address"].rsplit(":", 1)[1])
+_send(port, 20)
+_wait_until(lambda: receiver.health_snapshot()["written"] == 20)
+assert entered.wait(timeout=10)
+os._exit(77)
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", child_code, str(tmp_path), crash_point],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert child.returncode == 77, child.stdout + child.stderr
+    db_path = tmp_path / "ground" / "index.sqlite"
+    with closing(Database(db_path).connect_readonly()) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert db.execute("SELECT COUNT(*) FROM ground_unattended_wmesh_events").fetchone()[0] == 0
+        assert db.execute(
+            "SELECT COUNT(*) FROM ground_unattended_events WHERE dedup_key LIKE 'raw-syslog:%'"
+        ).fetchone()[0] == 0
+    receiver = _receiver(tmp_path, capacity=8)
+    try:
+        receiver.replay_pending_events(max_records=100)
+    finally:
+        assert receiver.stop(timeout_seconds=15)["success"] is True
+    receiver = _receiver(tmp_path, capacity=8)
+    try:
+        receiver.replay_pending_events(max_records=100)
+    finally:
+        assert receiver.stop(timeout_seconds=15)["success"] is True
+    with closing(Database(db_path).connect_readonly()) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        raw_count = db.execute(
+            "SELECT SUM(record_count) FROM ground_unattended_raw_files WHERE data_type='syslog'"
+        ).fetchone()[0]
+        projected = [row[0] for row in db.execute(
+            "SELECT dedup_key FROM ground_unattended_events WHERE dedup_key LIKE 'raw-syslog:%'"
+        )]
+    assert raw_count == 20
+    assert len(projected) == len(set(projected)) == 20
 
 
 def test_udp_start_bind_failure_closes_spool_handles(tmp_path: Path) -> None:

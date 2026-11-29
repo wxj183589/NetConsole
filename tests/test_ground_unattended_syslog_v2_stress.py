@@ -6,13 +6,16 @@ import gzip
 import json
 import queue
 import socket
+import sqlite3
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
+from netconsole.core.database import Database
 from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
 from netconsole.services.ground_unattended.raw_query import GroundRawStreamQueryService
 from netconsole.services.ground_unattended.syslog_runtime import (
@@ -43,6 +46,49 @@ def _receiver(tmp_path: Path, *, tcp_enabled: bool = False) -> SyslogUdpReceiver
         tcp_enabled=tcp_enabled,
     )
     return receiver
+
+
+def test_parser_waits_for_writer_during_stop(tmp_path, monkeypatch):
+    receiver = _receiver(tmp_path)
+    writer_entered = threading.Event()
+    release_writer = threading.Event()
+    build_record = receiver._build_raw_record
+
+    def delayed_build(envelope):
+        writer_entered.set()
+        assert release_writer.wait(3)
+        return build_record(envelope)
+
+    monkeypatch.setattr(receiver, "_build_raw_record", delayed_build)
+    result = {}
+    stopper = threading.Thread(target=lambda: result.update(receiver.stop()))
+    try:
+        receiver._enqueue_tcp_frame(b"<13>test", ("127.0.0.1", 12345))
+        assert writer_entered.wait(2)
+        stopper.start()
+        assert receiver._stop.wait(2)
+        receiver._process_thread.join(timeout=0.2)
+        assert receiver._process_thread.is_alive()
+    finally:
+        release_writer.set()
+        if stopper.ident is not None:
+            stopper.join(timeout=6)
+        else:
+            receiver.stop()
+    assert result["success"], result
+    assert receiver.health_snapshot()["parsed"] == 1
+
+
+def test_compression_registration_has_bounded_sqlite_lock_wait(tmp_path):
+    path = tmp_path / "index.sqlite"
+    repository = GroundUnattendedRepository(path, site_id="site-a")
+    with closing(Database(path).connect()) as locker:
+        assert locker.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        locker.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            repository.register_raw_gzip("test-file", "test-file.gz")
+        assert time.monotonic() - started < 3
 
 
 def test_ground_syslog_tcp_and_udp_share_one_persistence_pipeline(tmp_path, caplog):

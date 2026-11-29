@@ -3,10 +3,17 @@ import { apiRequest } from './client'
 export const deviceMaintenanceTask = 'device_maintenance_collection'
 const root = '/api/device-operations'
 
+export function getDeviceTaskCapabilities(): Promise<{ upgrade_lab: boolean }> {
+  return apiRequest(root + '/capabilities')
+}
+
 export const deviceTaskLabels = {
   configuration: '配置收集', backup: '配置备份', diagnostic: '诊断收集',
   optical: '光衰收集', lldp: 'LLDP 收集', version: '版本检查', custom: '自定义命令采集',
   wireless: '无线信息收集', mesh: 'MESH 收集',
+  config_diff: '配置快照差异', config_preview: '已保存配置快照', health: '设备健康检查',
+  config_generate: '生成待审阅配置',
+  upgrade_lab: '模拟版本升级',
 } as const
 
 export type DeviceTaskKind = keyof typeof deviceTaskLabels
@@ -52,12 +59,18 @@ export interface SavedTemplatePreview extends CommandPreview {
 }
 
 export interface DeviceTaskReference {
+  scheduled_at?: string | null
   task_id: string
   run_id: string
   target_count: number
 }
 
 export interface DeviceExecution {
+  management_address?: string
+  device_type?: string
+  identity_from_current_inventory?: boolean
+  upgrade_status?: 'verified' | 'rolled_back' | 'already_current'
+  previous_version?: string
   device_uuid: string
   device_name?: string
   status: 'success' | 'failed' | 'partial' | 'skipped'
@@ -70,6 +83,7 @@ export interface DeviceExecution {
   software_version?: string
   device_model?: string
   snapshot_ids?: number[]
+  snapshot_versions?: { id: number; type: string; timestamp: string; content_sha256: string; file_sha256: string | null }[]
   snapshot_types?: string[]
   record_count?: number
   records_truncated?: boolean
@@ -80,6 +94,7 @@ export interface DeviceExecution {
 }
 
 export interface DeviceTaskResult {
+  kind?: DeviceTaskKind
   task_id?: string
   run_id?: string
   template?: { template_id?: string }
@@ -102,9 +117,9 @@ export function getCommandTemplateVersions(templateId: string): Promise<SavedTem
   return apiRequest(`${root}/templates/${encodeURIComponent(templateId)}/versions`)
 }
 
-export function saveCommandTemplate(definition: SavedTemplateDefinition, current?: SavedTemplate): Promise<SavedTemplate> {
-  if (!current) return post('/templates', definition)
-  return apiRequest(`${root}/templates/${encodeURIComponent(current.template_id)}?expected_version=${current.version}`, {
+export function saveCommandTemplate(definition: SavedTemplateDefinition, current?: SavedTemplate, offline = false): Promise<SavedTemplate> {
+  if (!current) return post(offline ? '/templates?offline_configuration=true' : '/templates', definition)
+  return apiRequest(`${root}/templates/${encodeURIComponent(current.template_id)}?expected_version=${current.version}${offline ? '&offline_configuration=true' : ''}`, {
     method: 'PUT', body: JSON.stringify(definition),
   })
 }
@@ -120,24 +135,44 @@ export function startDeviceTask(payload: {
   organization_uid?: string | null
   concurrency?: number
   command_timeout?: number
+  scheduled_at?: string
   template?: CommandTemplate
   saved_template?: SavedTemplateParameters & { preview_digest: string }
-}): Promise<DeviceTaskReference> {
-  return post('/tasks', payload)
+}, expectedSite = ''): Promise<DeviceTaskReference> {
+  return post('/tasks' + (expectedSite ? `?expected_site=${encodeURIComponent(expectedSite)}` : ''), payload)
+}
+
+export interface DeviceTaskSchedule {
+  task_id: string
+  scheduled_at: string
+  request: { kind: DeviceTaskKind; device_uuids: string[] }
+  status: 'WAITING' | 'SUBMITTED' | 'FAILED' | 'CANCELLED'
+  error: string
+}
+
+export function listDeviceTaskSchedules(): Promise<DeviceTaskSchedule[]> {
+  return apiRequest(root + '/schedules')
+}
+
+export function cancelDeviceTaskSchedule(id: string): Promise<void> {
+  return apiRequest(`${root}/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
 export function getDeviceTaskResult(id: string): Promise<DeviceTaskResult> {
   return apiRequest(`${root}/tasks/${encodeURIComponent(id)}/result`)
 }
 
-export function retryDeviceTask(id: string): Promise<DeviceTaskReference> {
-  return post(`/tasks/${encodeURIComponent(id)}/retry`)
+export function retryDeviceTask(id: string, expectedSite = '', deviceUuid?: string): Promise<DeviceTaskReference> {
+  const query = new URLSearchParams()
+  if (expectedSite) query.set('expected_site', expectedSite)
+  if (deviceUuid) query.set('device_uuid', deviceUuid)
+  return post(`/tasks/${encodeURIComponent(id)}/retry` + (query.size ? `?${query}` : ''))
 }
 
 export function listTaskOrganizations(): Promise<{ uid: string; name: string; parent_uid: string }[]> {
   return apiRequest(root + '/organizations')
 }
 
-export function startDeviceTaskResultExport(id: string): Promise<{ task_id: string }> {
-  return post(`/tasks/${encodeURIComponent(id)}/exports`)
+export function startDeviceTaskResultExport(id: string, format: 'xlsx' | 'csv' | 'json' | 'txt'): Promise<{ task_id: string }> {
+  return post(`/tasks/${encodeURIComponent(id)}/exports?format=${format}`)
 }

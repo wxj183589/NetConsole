@@ -6,7 +6,7 @@ import sqlite3
 import uuid
 import threading
 from collections.abc import Callable, Collection
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 from netconsole.core import app_logger
@@ -144,6 +144,20 @@ class TaskApplicationService:
         params = dict(runtime_job.params or {})
         site_name = str(params.get("site_name") or self.site_name or "demo")
         resource_keys = self._resource_keys(params)
+        owner_and_type = (params.get("owner"), runtime_job.task_type)
+        if owner_and_type in (
+            ("web_device_task_center", "device_maintenance_collection"),
+            ("web_device_management", "device_diagnostic_download"),
+            ("web_device_management", "device_connection_test"),
+            ("web_config_collection", "config_web_snapshot_fetch"),
+        ) or (owner_and_type == ("web_file_management", "file_management_download") and params.get("source_kind") == "remote"):
+            device_ids = params.get("device_uuids") or [params.get("device_uuid") or params.get("device_id")]
+            resource_keys.extend(
+                f"device-collection:v1:{site_name.casefold()}:{device_id.strip().casefold()}"
+                for device_id in device_ids if isinstance(device_id, str) and device_id.strip()
+            )
+            resource_keys = list(dict.fromkeys(resource_keys))
+            params.setdefault("resource_conflict_message", "该局点已有任务正在使用目标设备，请稍后重试")
         now = utc_now_iso()
         initial_result: dict[str, object] = {}
         if (
@@ -287,6 +301,23 @@ class TaskApplicationService:
         )
         self.events.publish_persisted(event.to_dict())
         return snapshot
+
+    def claim_terminal_sftp_device(self, site_name: str, task_id: str, device_uuid: str) -> bool:
+        repository = self.repository(site_name)
+        with self._resource_guard:
+            snapshot = repository.get(task_id)
+            if snapshot is None or snapshot.owner != "terminal_sftp" or snapshot.device != device_uuid:
+                raise ValueError("SFTP 传输任务身份无效")
+            if snapshot.status not in _ACTIVE_TASK_STATES:
+                return False
+            snapshot = replace(
+                snapshot, owner_pid=os.getpid(),
+                resource_keys=[f"device-collection:v1:{site_name.casefold()}:{device_uuid.strip().casefold()}"],
+            )
+            return repository.save_with_resource_guard(snapshot, active_statuses=_ACTIVE_TASK_STATES) is None
+
+    def release_terminal_sftp_device(self, site_name: str, task_id: str) -> None:
+        self.repository(site_name).clear_task_resource_keys(task_id, owner="terminal_sftp")
 
     def record_external_event(
         self,

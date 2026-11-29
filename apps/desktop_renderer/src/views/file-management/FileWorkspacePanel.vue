@@ -3,6 +3,8 @@ import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { browseFileWorkspace, cancelFileWorkspaceTask, listFileWorkspaceTasks, operateFileWorkspace, uploadFileWorkspace, workspaceFileRequest, type FileRoot, type WorkspaceDirectory, type WorkspaceEntry, type WorkspaceFileTask } from '../../api/fileWorkspace'
 import { downloadBackendResource } from '../../platform/runtime'
+import { prepareFileDesktopAction } from '../../api/fileManagement'
+import { previewWorkspaceFile } from '../../api/fileWorkspace'
 import { isFeatureEnabled } from '../../features'
 import { createFileManagerTranslator } from './fileManagementI18n'
 
@@ -13,6 +15,11 @@ const roots = ref<[FileRoot, FileRoot]>(['downloads', 'http'])
 const selected = ref<[WorkspaceEntry | null, WorkspaceEntry | null]>([null, null])
 const busy = ref<[boolean, boolean]>([false, false])
 const errors = ref<[string, string]>(['', ''])
+const openingFolder = ref(false)
+const search = ref(['', ''])
+const filePreview = ref<{ name: string; text: string; truncated: boolean }>()
+const previewBusy = ref(false)
+const desktopAvailable = Boolean(window.netconsoleDesktop)
 const tasks = ref<WorkspaceFileTask[]>([])
 const sha = new Map<string, string>()
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -20,6 +27,23 @@ let disposed = false
 const generation = [0, 0]
 
 function directory(side: number) { return side ? right.value : left.value }
+function visibleEntries(side: number) {
+  const text = search.value[side]?.trim().toLocaleLowerCase() || ''
+  return (directory(side)?.items || []).filter(entry => entry.name.toLocaleLowerCase().includes(text))
+}
+
+async function preview(entry: WorkspaceEntry): Promise<void> {
+  if (previewBusy.value) return
+  previewBusy.value = true
+  try {
+    const result = await previewWorkspaceFile(entry.id)
+    if (!disposed) filePreview.value = result
+  } catch (cause) {
+    if (!disposed) ElMessage.error(cause instanceof Error ? cause.message : t('fileOperationFailed'))
+  } finally {
+    previewBusy.value = false
+  }
+}
 async function browse(side: number, id = '') {
   const request = ++generation[side]!
   busy.value[side] = true
@@ -58,11 +82,12 @@ async function refreshTasks() {
   }
 }
 
-async function operate(side: number, action: 'copy' | 'move' | 'rename' | 'delete' | 'mkdir' | 'checksum') {
+async function operate(side: number, action: 'copy' | 'move' | 'rename' | 'delete' | 'mkdir' | 'checksum' | 'archive') {
   const entry = selected.value[side]
   const destination = directory(action === 'copy' || action === 'move' ? 1 - side : side)
   try {
     let name = entry?.name || ''
+    if (action === 'archive') name += '.zip'
     let expected = ''
     let overwrite = false
     if (action === 'rename' || action === 'mkdir') name = (await ElMessageBox.prompt(t('name'), t(action === 'mkdir' ? 'newDirectory' : 'renameFile'))).value
@@ -117,6 +142,23 @@ async function download(entry: WorkspaceEntry) {
     if (result.status === 'failed') ElMessage.error(result.error || t('downloadFailed'))
   } catch (cause) { ElMessage.error(cause instanceof Error ? cause.message : t('downloadFailed')) }
 }
+
+async function openFolder(side: number): Promise<void> {
+  const entryId = directory(side)?.directory_id
+  const desktop = window.netconsoleDesktop
+  if (!entryId || !desktop || openingFolder.value) return
+  openingFolder.value = true
+  try {
+    const action = await prepareFileDesktopAction('open_workspace_dir', { local_entry_id: entryId })
+    if (disposed || directory(side)?.directory_id !== entryId) return
+    const result = await desktop.executeFileDesktopAction(action.action_ref)
+    if (!result.success) ElMessage.error(result.error || t('openFolderFailed'))
+  } catch (cause) {
+    if (!disposed) ElMessage.error(cause instanceof Error ? cause.message : t('openFolderFailed'))
+  } finally {
+    openingFolder.value = false
+  }
+}
 async function upload(side: number, event: Event) {
   const input = event.target as HTMLInputElement
   const files = Array.from(input.files || [])
@@ -142,22 +184,29 @@ onBeforeUnmount(() => { disposed = true; if (timer) clearTimeout(timer) })
           </el-select>
           <el-button :disabled="!directory(side)?.parent_id" @click="browse(side, directory(side)?.parent_id)">{{ t('up') }}</el-button>
           <el-button @click="browse(side, directory(side)?.directory_id)">{{ t('refresh') }}</el-button>
+          <el-button v-if="desktopAvailable && isFeatureEnabled('capability.file_management.desktop_actions')" :disabled="!directory(side) || busy[side] || openingFolder" @click="openFolder(side)">{{ t('openFolder') }}</el-button>
         </header>
-        <span>{{ directory(side)?.label }}</span>
+        <div class="workspace-location">
+          <strong>{{ directory(side)?.label === '.' ? t('fileRoot') : directory(side)?.label }}</strong>
+          <el-tag v-if="directory(side) && !directory(side)?.writable" size="small" type="info">{{ t('readOnly') }}</el-tag>
+        </div>
+        <el-input v-model="search[side]" clearable :placeholder="t('filter')" :aria-label="t('filter')" @input="selected[side] = null" />
         <el-alert v-if="errors[side]" :title="errors[side]" type="error" :closable="false" />
         <div class="workspace-file-actions">
           <el-button :disabled="!selected[side]" @click="operate(side, 'checksum')">SHA-256</el-button>
           <el-button :disabled="!selected[side] || selected[side]?.directory" @click="selected[side] && download(selected[side]!)">{{ t('saveFile') }}</el-button>
+          <el-button :disabled="!selected[side] || selected[side]?.directory" :loading="previewBusy" @click="selected[side] && preview(selected[side]!)">{{ t('previewFile') }}</el-button>
           <template v-if="isFeatureEnabled('capability.file_management.local_write')">
             <label v-if="directory(side)?.writable">{{ t('uploadSelectedLocal') }}<input type="file" multiple @change="upload(side, $event)" /></label>
             <el-button :disabled="!selected[side] || !directory(1-side)?.writable" @click="operate(side, 'copy')">{{ t('copyLocal') }}</el-button>
             <el-button :disabled="!selected[side] || !directory(side)?.writable || !directory(1-side)?.writable" @click="operate(side, 'move')">{{ t('moveLocal') }}</el-button>
             <el-button :disabled="!selected[side] || !directory(side)?.writable" @click="operate(side, 'rename')">{{ t('renameFile') }}</el-button>
             <el-button :disabled="!directory(side)?.writable" @click="operate(side, 'mkdir')">{{ t('newDirectory') }}</el-button>
+            <el-button :disabled="!selected[side] || !directory(side)?.writable" @click="operate(side, 'archive')">{{ t('archiveZip') }}</el-button>
             <el-button type="danger" :disabled="!selected[side] || !directory(side)?.writable" @click="operate(side, 'delete')">{{ t('deleteLocal') }}</el-button>
           </template>
         </div>
-        <el-table v-loading="busy[side]" :data="directory(side)?.items || []" height="100%" highlight-current-row @current-change="selected[side] = $event" @row-dblclick="(row: WorkspaceEntry) => row.directory && browse(side, row.id)">
+        <el-table v-loading="busy[side]" :data="visibleEntries(side)" height="100%" highlight-current-row @current-change="selected[side] = $event" @row-dblclick="(row: WorkspaceEntry) => row.directory ? browse(side, row.id) : preview(row)">
           <el-table-column prop="name" :label="t('name')" min-width="130" sortable show-overflow-tooltip />
           <el-table-column prop="size" :label="t('size')" width="110" sortable />
           <el-table-column prop="mode" :label="t('permissions')" width="110" />
@@ -174,10 +223,16 @@ onBeforeUnmount(() => { disposed = true; if (timer) clearTimeout(timer) })
         <el-button v-if="task.action === 'checksum' && task.sha256 && sha.has(task.task_id)" @click="verifiedDelete(task)">{{ t('deleteVerified') }}</el-button>
       </article>
     </section>
+    <el-dialog :model-value="Boolean(filePreview)" :title="filePreview?.name" @close="filePreview = undefined">
+      <el-alert v-if="filePreview?.truncated" :title="t('previewTruncated')" :closable="false" />
+      <pre class="file-preview">{{ filePreview?.text }}</pre>
+    </el-dialog>
   </section>
 </template>
 
 <style scoped>
+.workspace-location { display: flex; align-items: center; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.file-preview { max-height: 55vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .workspace-file-panel { display: flex; flex-direction: column; gap: 12px; min-height: 0; height: 100%; }
 .workspace-file-panes { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 12px; flex: 1; min-height: 400px; }
 .workspace-file-pane { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: hidden; }

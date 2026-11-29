@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
 
@@ -197,10 +199,14 @@ def confirm_save_force(request: Request, payload: ConfigConfirmationRequest) -> 
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_feature("capability.config_collection.export"))],
 )
-def export_diff(request: Request, payload: ConfigSnapshotDiffRequest) -> ConfigTaskReferenceDTO:
+def export_diff(
+    request: Request,
+    payload: ConfigSnapshotDiffRequest,
+    export_format: Literal["diff", "txt", "json", "versions"] = "diff",
+) -> ConfigTaskReferenceDTO:
     return _query(
         lambda: _service(request).submit_diff_export(
-            _site_id(request), payload.left_snapshot_id, payload.right_snapshot_id
+            _site_id(request), payload.left_snapshot_id, payload.right_snapshot_id, export_format
         )
     )
 

@@ -98,8 +98,10 @@ export function confirmSaveForce(confirmation: ConfigConfirmation): Promise<Conf
   })
 }
 
-export function submitConfigDiffExport(leftSnapshotId: number, rightSnapshotId: number): Promise<ConfigTaskReference> {
-  return apiRequest<ConfigTaskReference>(`${root}/exports/diff`, {
+export type ConfigExportFormat = 'diff' | 'txt' | 'json' | 'versions'
+
+export function submitConfigDiffExport(leftSnapshotId: number, rightSnapshotId: number, format: ConfigExportFormat = 'diff'): Promise<ConfigTaskReference> {
+  return apiRequest<ConfigTaskReference>(`${root}/exports/diff${format === 'diff' ? '' : `?export_format=${format}`}`, {
     method: 'POST',
     body: JSON.stringify({ left_snapshot_id: leftSnapshotId, right_snapshot_id: rightSnapshotId }),
   })

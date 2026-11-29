@@ -30,6 +30,27 @@ class AcOverviewDTO(ApiModel):
     data_source: str = "SQLite 已采集数据"
 
 
+class AcControllerDTO(ApiModel):
+    id: str
+    name: str
+    management_ip: str
+    model: str
+    software_version: str
+    updated_at: str
+
+
+class AcDeploymentDTO(ApiModel):
+    name: str = Field(min_length=1, max_length=80)
+    mode: Literal["standalone", "stack", "cluster", "one_plus_one"]
+    members: list[str] = Field(min_length=1, max_length=128)
+
+
+class AcDeploymentsDTO(ApiModel):
+    site_id: str
+    revision: int = Field(default=0, ge=0)
+    groups: list[AcDeploymentDTO] = Field(default_factory=list, max_length=512)
+
+
 class AcManagementSummaryDTO(ApiModel):
     site_id: str
     acs: list[AcOverviewDTO] = Field(default_factory=list)
@@ -42,6 +63,16 @@ class AcManagementSummaryDTO(ApiModel):
     optical_anomalies: int = 0
     updated_at: str = ""
     message: str = ""
+
+
+class AcOperationSummaryDTO(ApiModel):
+    site_id: str
+    total: int = 0
+    online: int = 0
+    offline: int = 0
+    unknown: int = 0
+    reported_controllers: int = 0
+    updated_at: str = ""
 
 
 class AcOpticalDTO(ApiModel):

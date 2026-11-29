@@ -5,8 +5,10 @@ import { ElMessage } from 'element-plus'
 import { CopyDocument, Edit, FolderOpened, Refresh, View } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
 import { isFeatureEnabled } from '../../features'
+import { t } from '../../i18n/runtime'
 
-import { configArtifactDownloadRequest, submitSnapshotConfigDiff } from '../../api/configCollection'
+import { configArtifactDownloadRequest, submitConfigDiffExport, submitSnapshotConfigDiff } from '../../api/configCollection'
+import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import {
   getDeviceDetailSection,
   getDeviceRecentChanges,
@@ -45,6 +47,7 @@ type DetailMode = 'drawer' | 'page'
 interface Props {
   deviceUuid: string
   mode: DetailMode
+  opticalHistoryInterface?: string
   overview?: DeviceOverviewResponse | null
   connectionTest?: DeviceConnectionTest | null
 }
@@ -100,6 +103,7 @@ const selectedRecord = ref<DeviceDetailRecord | null>(null)
 const selectedRecordSection = ref<DeviceDetailSection>('overview')
 const recordDetailVisible = ref(false)
 const configurationSelection = ref<number[]>([])
+const userSelectedExport = useUserSelectedExport()
 const savedArtifactCapability = ref('')
 const recentVisible = ref(false)
 const recentLoading = ref(false)
@@ -276,10 +280,10 @@ const currentColumns = computed(() => {
   ))
 })
 const currentRows = computed(() => currentPage.value?.items ?? [])
-const actionSections: DeviceDetailSection[] = ['interfaces', 'optical', 'lldp', 'configuration', 'tasks']
+const actionSections: DeviceDetailSection[] = ['interfaces', 'optical', 'lldp', 'configuration', 'tasks', 'business']
 const currentTableColumns = computed<NcTableColumn<DeviceDetailRecord>[]>(() => [
   ...(selectedSection.value === 'configuration' ? [{
-    key: 'selection', label: '', type: 'selection' as const, valueType: 'selection' as const, fixed: 'left' as const, hideable: false,
+    key: 'selection', label: '', valueType: 'selection' as const, fixed: 'left' as const, hideable: false,
   }] : []),
   ...currentColumns.value,
   ...(actionSections.includes(selectedSection.value) ? [{
@@ -435,7 +439,14 @@ async function initialize(): Promise<void> {
   loading.value = true
   try {
     const result = await getDeviceOverview(props.deviceUuid)
-    if (generation === loadGeneration) overview.value = result
+    if (generation === loadGeneration) {
+      overview.value = result
+      const interfaceName = props.opticalHistoryInterface
+      if (interfaceName && visibleSections.value.includes('optical')) {
+        void activateSection('optical', interfaceName)
+        void loadRecentChanges('optical', interfaceName)
+      }
+    }
   } catch (cause) {
     if (generation === loadGeneration) error.value = errorMessage(cause, '设备详情加载失败')
   } finally {
@@ -455,11 +466,11 @@ function clearSectionState(): void {
   for (const key of Object.keys(sectionErrors)) delete sectionErrors[key]
 }
 
-async function activateSection(name: string | number): Promise<void> {
+async function activateSection(name: string | number, search = ''): Promise<void> {
   const section = String(name) as DeviceDetailSection
   if (section === 'overview' || !visibleSections.value.includes(section)) return
   selectedSection.value = section
-  sectionQuery.search = ''
+  sectionQuery.search = search
   sectionQuery.status = []
   sectionQuery.severity = []
   sectionQuery.interface_type = []
@@ -571,6 +582,9 @@ function mapBusinessAssociation(item: DeviceBusinessAssociationRecord): DeviceDe
   if (item.association_type === 'online_mr_session') {
     return {
       ...base,
+      mr_session_id: item.association_id.startsWith('online-mr-session:')
+        ? item.association_id.slice('online-mr-session:'.length)
+        : undefined,
       mr_site_id: item.online_mr_session?.site_id,
       mr_started_at: item.online_mr_session?.started_at,
       mr_stopped_at: item.online_mr_session?.stopped_at,
@@ -766,6 +780,10 @@ async function openRecentChanges(section: DeviceDetailSection, row: DeviceDetail
   const objectName = recentObjectName(section, row)
   if (!kind || !objectName) return
   if (recentCount(section, row) <= 0) return
+  await loadRecentChanges(kind, objectName)
+}
+
+async function loadRecentChanges(kind: RecentChangesPage['kind'], objectName: string): Promise<void> {
   recentVisible.value = true
   recentLoading.value = true
   recentError.value = ''
@@ -957,6 +975,42 @@ async function compareConfigurationSnapshots(): Promise<void> {
     await presentTasks([toDeviceTaskReference(task)], '配置快照比较任务已提交')
   } catch (cause) {
     ElMessage.error(errorMessage(cause, '配置快照比较任务提交失败'))
+  }
+}
+
+async function compareLatestRunningVersions(): Promise<void> {
+  const deviceUuid = props.deviceUuid
+  try {
+    const result = normalizeSectionResponse('configuration', await getDeviceDetailSection(deviceUuid, 'configuration', {
+      snapshot_type: 'running', page: 1, page_size: 2,
+    }))
+    if (deviceUuid !== props.deviceUuid) return
+    const [newer, older] = result.items
+    if (!newer || !older) {
+      ElMessage.info('至少需要两个运行配置版本')
+      return
+    }
+    const task = await submitSnapshotConfigDiff(Number(older.snapshot_id), Number(newer.snapshot_id))
+    await presentTasks([toDeviceTaskReference(task)], '配置快照比较任务已提交')
+  } catch (cause) {
+    ElMessage.error(errorMessage(cause, '配置快照比较任务提交失败'))
+  }
+}
+
+async function exportConfigurationSnapshots(format: 'txt' | 'json' | 'versions'): Promise<void> {
+  if (configurationSelection.value.length !== 2) return
+  const [leftSnapshotId, rightSnapshotId] = configurationSelection.value
+  const action = { txt: 'config.diff_txt', json: 'config.diff_json', versions: 'config.versions_json' } as const
+  try {
+    const result = await userSelectedExport.submitExportAfterDestinationSelected({
+      action: action[format],
+      suggestedName: `配置-${leftSnapshotId}-${rightSnapshotId}.${format === 'txt' ? 'txt' : 'json'}`,
+      context: { leftSnapshotId, rightSnapshotId },
+      submit: () => submitConfigDiffExport(leftSnapshotId, rightSnapshotId, format),
+    })
+    if (result.status !== 'cancelled') await presentTasks([toDeviceTaskReference(result.task)], '配置导出任务已提交')
+  } catch (cause) {
+    ElMessage.error(errorMessage(cause, '配置导出失败'))
   }
 }
 
@@ -1201,7 +1255,9 @@ function errorMessage(cause: unknown, fallback: string): string {
             <p>{{ formatValue(overview.device_uuid) }}</p>
           </div>
           <div class="heading-actions">
-            <el-button v-if="isFeatureEnabled('capability.file_management.remote') && (!overview.work_scope_status || overview.work_scope_status === 'included')" :icon="FolderOpened" @click="router.push({ name: 'device-file-manager', query: { device_uuid: overview.device_uuid } })">文件管理</el-button>
+            <el-button v-if="isFeatureEnabled('capability.file_management.remote') && (!overview.work_scope_status || overview.work_scope_status === 'included')" :icon="FolderOpened" @click="router.push({ name: 'device-file-downloads', query: { device_uuid: overview.device_uuid, view: 'sftp' } })">设备文件传输</el-button>
+            <el-button v-if="mode === 'page' && isFeatureEnabled('module.task_center') && (!overview.work_scope_status || overview.work_scope_status === 'included')" @click="router.push({ name: 'tasks', query: { create_for_device: overview.device_uuid } })">创建设备任务</el-button>
+            <el-button v-if="mode === 'page' && isFeatureEnabled('module.console')" @click="router.push({ name: 'device-console', query: { device_uuid: overview.device_uuid } })">控制台</el-button>
             <el-button v-if="mode === 'drawer'" :icon="FolderOpened" @click="emit('terminal', overview.device_uuid)">外部终端</el-button>
             <el-button v-if="mode === 'drawer'" type="primary" :icon="Edit" @click="emit('edit', overview.device_uuid)">编辑</el-button>
             <el-button v-if="mode === 'drawer'" type="primary" plain @click="emit('full-detail')">完整详情</el-button>
@@ -1209,7 +1265,7 @@ function errorMessage(cause: unknown, fallback: string): string {
         </header>
 
         <el-tabs v-model="selectedSection" class="device-detail-tabs" @tab-change="activateSection">
-          <el-tab-pane v-for="section in visibleSections" :key="section" :label="sectionLabels[section]" :name="section">
+          <el-tab-pane v-for="section in mode === 'page' ? detailSectionOrder : visibleSections" :key="section" :label="sectionLabels[section]" :name="section">
             <template v-if="section === 'overview'">
               <div class="device-detail-overview-pane">
                 <div class="section-actions">
@@ -1256,11 +1312,6 @@ function errorMessage(cause: unknown, fallback: string): string {
               </section>
 
               <section class="detail-section">
-                <h3>数据元信息</h3>
-                <div class="metadata-row"><span>刷新时间：{{ formatTime(overview.snapshot.collected_at) }}</span><span>来源：{{ sourceLabel(overview.snapshot) }}</span><span>可用：{{ formatValue(overview.snapshot.available) }}</span><span>原因：{{ formatValue(overview.snapshot.reason) }}</span></div>
-              </section>
-
-              <section class="detail-section">
                 <h3>计数与任务事实</h3>
                 <el-descriptions :column="2" border>
                   <el-descriptions-item label="接口数">{{ formatValue(overview.counts.interfaces) }}</el-descriptions-item>
@@ -1277,7 +1328,9 @@ function errorMessage(cause: unknown, fallback: string): string {
                 </el-descriptions>
               </section>
 
-              <section class="detail-section">
+              <details class="detail-section technical-facts">
+                <summary>采集与能力详情</summary>
+                <div class="metadata-row"><span>刷新时间：{{ formatTime(overview.snapshot.collected_at) }}</span><span>来源：{{ sourceLabel(overview.snapshot) }}</span><span>可用：{{ formatValue(overview.snapshot.available) }}</span><span>原因：{{ formatValue(overview.snapshot.reason) }}</span></div>
                 <h3>命令画像</h3>
                 <el-descriptions :column="2" border>
                   <el-descriptions-item label="画像标识">{{ formatValue(overview.command_profile.capability_id) }}</el-descriptions-item>
@@ -1291,9 +1344,6 @@ function errorMessage(cause: unknown, fallback: string): string {
                   <el-descriptions-item label="设备状态">{{ formatValue(overview.command_profile.real_device_status) }}</el-descriptions-item>
                   <el-descriptions-item label="原因">{{ formatValue(overview.command_profile.reason) }}</el-descriptions-item>
                 </el-descriptions>
-              </section>
-
-              <section class="detail-section">
                 <h3>能力事实</h3>
                 <NcDataTable
                   table-id="device-detail-capabilities"
@@ -1303,7 +1353,7 @@ function errorMessage(cause: unknown, fallback: string): string {
                   :show-column-settings="false"
                   empty-text="暂无能力事实"
                 />
-              </section>
+              </details>
 
               <section v-if="connectionTest" class="detail-section">
                 <h3>连接测试</h3>
@@ -1313,6 +1363,7 @@ function errorMessage(cause: unknown, fallback: string): string {
               </div>
             </template>
 
+            <p v-else-if="!visibleSections.includes(section)" role="status" class="empty">{{ t('device_archive.section_unavailable', '当前设备没有可用的分区数据源') }}</p>
             <template v-else>
               <div class="device-detail-section-pane">
                 <div class="section-toolbar">
@@ -1326,6 +1377,15 @@ function errorMessage(cause: unknown, fallback: string): string {
                   <el-checkbox v-if="section === 'lldp'" v-model="sectionQuery.linked_only" @change="loadSection(section, true)">仅已关联</el-checkbox>
                   <NcMultiValueFilter v-if="section === 'configuration'" v-model="sectionQuery.snapshot_type" :options="filterValues(getSectionFilterOptions(section))" :labels="filterLabels(getSectionFilterOptions(section))" placeholder="全部快照" @change="loadSection(section, true)" />
                   <el-button v-if="section === 'configuration'" :disabled="configurationSelection.length !== 2" @click="compareConfigurationSnapshots">比较选中</el-button>
+                  <el-button v-if="section === 'configuration' && isFeatureEnabled('capability.config_collection.diff')" @click="compareLatestRunningVersions">比较最近运行版本</el-button>
+                  <el-dropdown v-if="section === 'configuration' && isFeatureEnabled('capability.config_collection.export')" :disabled="configurationSelection.length !== 2">
+                    <el-button :disabled="configurationSelection.length !== 2">导出配置</el-button>
+                    <template #dropdown><el-dropdown-menu>
+                      <el-dropdown-item @click="exportConfigurationSnapshots('txt')">差异 TXT</el-dropdown-item>
+                      <el-dropdown-item @click="exportConfigurationSnapshots('json')">差异 JSON</el-dropdown-item>
+                      <el-dropdown-item @click="exportConfigurationSnapshots('versions')">版本信息 JSON</el-dropdown-item>
+                    </el-dropdown-menu></template>
+                  </el-dropdown>
                   <el-button v-if="section === 'configuration' && savedArtifactCapability" @click="openSavedArtifact(false)">打开 Artifact</el-button>
                   <el-button v-if="section === 'configuration' && savedArtifactCapability" @click="openSavedArtifact(true)">所在目录</el-button>
                   <el-button :icon="Refresh" :loading="sectionLoading[section]" @click="refreshCurrentSection">刷新</el-button>
@@ -1357,6 +1417,11 @@ function errorMessage(cause: unknown, fallback: string): string {
                       </template>
                       <el-button v-if="section !== 'tasks'" link :icon="CopyDocument" @click="openRowDetail(section, row)">详情</el-button>
                       <el-button v-if="section === 'tasks'" link @click="openTaskWindow(recordText(row, 'task_id'))">任务中心</el-button>
+                      <RouterLink v-if="section === 'lldp' && row.neighbor_device_uuid" :to="{ name: 'device-detail', params: { deviceId: String(row.neighbor_device_uuid) } }">对端设备档案</RouterLink>
+                      <el-button v-if="section === 'lldp' && row.local_interface && visibleSections.includes('interfaces')" link @click="activateSection('interfaces', String(row.local_interface))">定位本端接口</el-button>
+                      <el-button v-if="section === 'interfaces' && row.interface_name && visibleSections.includes('optical')" link @click="activateSection('optical', String(row.interface_name))">查找光模块</el-button>
+                      <el-button v-if="section === 'optical' && row.interface_name && visibleSections.includes('interfaces')" link @click="activateSection('interfaces', String(row.interface_name))">查找接口</el-button>
+                      <el-button v-if="section === 'business' && row.mr_session_id && isFeatureEnabled('module.online_mr_analysis')" link @click="router.push({ name: 'online-mr-analysis', query: { session_id: String(row.mr_session_id) } })">打开归档</el-button>
                       <el-button v-if="section === 'configuration'" link @click="downloadConfigurationArtifact(row)">下载</el-button>
                     </template>
                   </NcDataTable>
@@ -1369,7 +1434,7 @@ function errorMessage(cause: unknown, fallback: string): string {
       </template>
     </div>
 
-    <el-dialog v-model="recentVisible" :title="`最近变化 · ${formatValue(recentPage?.object_name)}`" width="min(1180px, 96vw)">
+    <el-dialog v-model="recentVisible" :title="`${props.opticalHistoryInterface && selectedSection === 'optical' ? '交换机端口光模块历史' : '最近变化'} · ${formatValue(recentPage?.object_name || props.opticalHistoryInterface)}`" width="min(1180px, 96vw)">
       <div v-loading="recentLoading">
         <el-alert v-if="recentError" :title="recentError" type="error" show-icon :closable="false" />
         <NcDataTable
@@ -1395,6 +1460,8 @@ function errorMessage(cause: unknown, fallback: string): string {
 </template>
 
 <style scoped>
+.technical-facts > summary { cursor: pointer; font-weight: 600; padding-block: 8px; }
+.technical-facts > h3 { margin-block: 12px 6px; }
 .device-detail-panel { display: flex; min-width: 0; min-height: 0; height: 100%; flex-direction: column; overflow: hidden; }
 .device-detail-content { display: flex; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; }
 .detail-heading { position: sticky; z-index: 5; top: 0; display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: -1px 0 16px; padding: 10px 0; background: var(--nc-bg-card); border-bottom: 1px solid var(--nc-border-light); }

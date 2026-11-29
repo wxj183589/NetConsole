@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
+import os
 import sqlite3
+import sys
 import threading
 import time
 from collections import Counter, deque
@@ -17,6 +20,10 @@ from netconsole.models.api.ground_unattended import GroundUnattendedProfileDTO, 
 from netconsole.core.database import Database
 from netconsole.core.sqlite_utils import configure_sqlite_connection, initialize_sqlite_wal
 from netconsole.models.ground_inventory import SiteInventorySnapshot, freeze_inventory
+
+
+_LOGGER = logging.getLogger(__name__)
+_SLOW_TRANSACTION_MS = 100
 
 
 def _filter_values(value: str | Iterable[str]) -> tuple[str, ...]:
@@ -1125,19 +1132,22 @@ _RUN_STATES_ACTIVE = {
 
 
 class GroundUnattendedRepository:
-    def __init__(self, db_path: Path, *, site_id: str) -> None:
+    def __init__(self, db_path: Path, *, site_id: str, read_only: bool = False) -> None:
         self.db_path = Path(db_path)
         self.site_id = str(site_id)
+        self.read_only = read_only
         self._inventory_lock = threading.RLock()
         self._inventory_snapshot: SiteInventorySnapshot | None = None
         self._inventory_loaded_at = 0.0
         self.inventory_snapshot_ttl = 1.0
         self._observe_transactions = False
+        self._diagnose_transactions = os.environ.get("NETCONSOLE_GROUND_SQLITE_DIAGNOSTICS") == "1"
         self._transaction_metrics: Counter[str] = Counter()
         self._transaction_durations_ms: deque[float] = deque(maxlen=5000)
         self._transaction_metrics_lock = threading.Lock()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.initialize()
+        if not self.read_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.initialize()
 
     def set_transaction_observability(self, enabled: bool) -> None:
         """Enable bounded, in-memory SQL and transaction counters for profiling."""
@@ -1210,6 +1220,7 @@ class GroundUnattendedRepository:
 
     def initialize(self) -> None:
         with self._connection() as conn:
+            initialize_sqlite_wal(conn)
             conn.executescript(SCHEMA)
             self._migrate_multiple_same_day_runs(conn)
             self._ensure_columns(conn, "ground_unattended_profiles", _PROFILE_MIGRATION_COLUMNS)
@@ -3062,7 +3073,7 @@ class GroundUnattendedRepository:
             row = conn.execute(
                 """
                 SELECT id FROM ground_unattended_events
-                WHERE site_id=? AND dedup_key=?
+                WHERE site_id=? AND dedup_key=? AND dedup_key <> ''
                 """,
                 (self.site_id, key),
             ).fetchone()
@@ -3886,8 +3897,19 @@ class GroundUnattendedRepository:
         updates = ", ".join(
             f"{field}=excluded.{field}"
             for field in fields
-            if field not in {"file_id", "site_id", "created_at"}
+            if field not in {"file_id", "site_id", "created_at", "parse_status"}
         )
+        if "parse_status" in row:
+            updates += """, parse_status=CASE
+                WHEN excluded.status='CLOSED' AND excluded.data_type='syslog'
+                    AND excluded.parse_status='PENDING_RECOVERY'
+                    AND ground_unattended_raw_files.parse_status LIKE 'STREAMING@%'
+                THEN CASE
+                    WHEN CAST(substr(ground_unattended_raw_files.parse_status, 11) AS INTEGER)
+                        >= excluded.record_count THEN 'PARSED'
+                    ELSE 'PENDING_RECOVERY@' || substr(ground_unattended_raw_files.parse_status, 11)
+                END
+                ELSE excluded.parse_status END"""
         with self._transaction() as conn:
             conn.execute(
                 f"INSERT INTO ground_unattended_raw_files ({', '.join(fields)}) "
@@ -3941,7 +3963,7 @@ class GroundUnattendedRepository:
         return result
 
     def register_raw_gzip(self, file_id: str, relative_path: str) -> bool:
-        with self._transaction() as conn:
+        with self._transaction(busy_timeout_ms=500) as conn:
             cursor = conn.execute(
                 "UPDATE ground_unattended_raw_files SET gzip_path=?, updated_at=? "
                 "WHERE site_id=? AND file_id=? AND status='CLOSED' "
@@ -4684,7 +4706,7 @@ class GroundUnattendedRepository:
             if existing is None and row.get("dedup_key"):
                 existing = conn.execute(
                     "SELECT id FROM ground_unattended_wmesh_events "
-                    "WHERE site_id=? AND dedup_key=? LIMIT 1",
+                    "WHERE site_id=? AND dedup_key=? AND dedup_key <> '' LIMIT 1",
                     (self.site_id, str(row["dedup_key"])),
                 ).fetchone()
                 duplicate_by_dedup_key = existing is not None
@@ -4787,7 +4809,7 @@ class GroundUnattendedRepository:
             existing = conn.execute(
                 """
                 SELECT * FROM ground_unattended_wmesh_events
-                WHERE site_id=? AND dedup_key=?
+                WHERE site_id=? AND dedup_key=? AND dedup_key <> ''
                 """,
                 (self.site_id, dedup_key),
             ).fetchone()
@@ -5744,8 +5766,9 @@ class GroundUnattendedRepository:
         code: str,
         message: str = "",
         details: dict[str, Any] | None = None,
+        busy_timeout_ms: int = 10_000,
     ) -> None:
-        with self._transaction() as conn:
+        with self._transaction(busy_timeout_ms=busy_timeout_ms) as conn:
             conn.execute(
                 "INSERT INTO ground_unattended_health_events(site_id, run_id, ts, component, "
                 "severity, code, message, details_json) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
@@ -6241,7 +6264,11 @@ class GroundUnattendedRepository:
         return payload
 
     @contextmanager
-    def _connection(self) -> Iterator[sqlite3.Connection]:
+    def _connection(self, *, busy_timeout_ms: int = 10_000) -> Iterator[sqlite3.Connection]:
+        if self.read_only:
+            with self._read_connection() as conn:
+                yield conn
+            return
         conn = Database(self.db_path).connect()
         if self._observe_transactions:
             with self._transaction_metrics_lock:
@@ -6249,14 +6276,12 @@ class GroundUnattendedRepository:
             conn.set_trace_callback(self._trace_transaction_sql)
         configure_sqlite_connection(
             conn,
-            busy_timeout_ms=10_000,
+            busy_timeout_ms=busy_timeout_ms,
             foreign_keys=True,
             temp_store_memory=True,
         )
-        # Keep WAL for write paths; read-only endpoints use _read_connection
-        # and must not execute this PRAGMA as a side effect.
-        initialize_sqlite_wal(conn)
         try:
+            conn.execute("PRAGMA synchronous = NORMAL")
             yield conn
             conn.commit()
         finally:
@@ -6276,14 +6301,25 @@ class GroundUnattendedRepository:
             conn.close()
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _transaction(self, *, busy_timeout_ms: int = 10_000) -> Iterator[sqlite3.Connection]:
         observed = self._observe_transactions
-        started = time.perf_counter() if observed else 0.0
+        diagnose = self._diagnose_transactions
+        started = time.perf_counter() if observed or diagnose else 0.0
+        if diagnose:
+            writer = sys._getframe(2).f_code.co_name
+            connection_id = 0
+            begin_started = acquired = commit_started = 0.0
+            error_name = ""
         changed = 0
         rolled_back = False
         try:
-            with self._connection() as conn:
+            with self._connection(busy_timeout_ms=busy_timeout_ms) as conn:
+                if diagnose:
+                    connection_id = id(conn)
+                    begin_started = time.perf_counter()
                 conn.execute("BEGIN IMMEDIATE")
+                if diagnose:
+                    acquired = time.perf_counter()
                 changed_before = conn.total_changes
                 if observed:
                     with self._transaction_metrics_lock:
@@ -6295,7 +6331,12 @@ class GroundUnattendedRepository:
                     rolled_back = True
                     raise
                 changed = conn.total_changes - changed_before
-        except Exception:
+                if diagnose:
+                    commit_started = time.perf_counter()
+                    conn.commit()
+        except Exception as exc:
+            if diagnose:
+                error_name = getattr(exc, "sqlite_errorname", type(exc).__name__)
             if observed:
                 with self._transaction_metrics_lock:
                     if rolled_back:
@@ -6309,6 +6350,23 @@ class GroundUnattendedRepository:
                     self._transaction_metrics["transaction_commit"] += 1
                     self._transaction_metrics["transaction_rows_affected"] += changed
                     self._transaction_durations_ms.append((time.perf_counter() - started) * 1000)
+        finally:
+            if diagnose:
+                ended = time.perf_counter()
+                duration_ms = (ended - started) * 1000
+                if error_name or duration_ms >= _SLOW_TRANSACTION_MS:
+                    _LOGGER.warning(
+                        "GROUND_SQLITE_TRANSACTION writer_name=%s connection_id=%x pid=%d thread_id=%d "
+                        "operation=BEGIN_IMMEDIATE database_path=%s started_monotonic=%.6f "
+                        "transaction_duration_ms=%.2f lock_wait_ms=%.2f lock_held_ms=%.2f "
+                        "commit_and_close_ms=%.2f retry_count=0 error=%s",
+                        writer, connection_id, os.getpid(), threading.get_ident(), self.db_path,
+                        started, duration_ms,
+                        ((acquired or ended) - begin_started) * 1000 if begin_started else 0.0,
+                        (ended - acquired) * 1000 if acquired else 0.0,
+                        (ended - commit_started) * 1000 if commit_started else 0.0,
+                        error_name or "none",
+                    )
 
 
 def _now() -> str:

@@ -662,6 +662,81 @@ def test_auto_targets_fall_back_to_telnet_after_ssh_banner_failure(monkeypatch):
     assert "disconnect" in calls
 
 
+def test_connection_test_preserves_authentication_failure_across_fallbacks(monkeypatch):
+    attempts: list[tuple[str, int]] = []
+
+    def fail_authentication(**kwargs):
+        attempts.append((kwargs["host"], kwargs["port"]))
+        raise paramiko.AuthenticationException("Authentication failed")
+
+    monkeypatch.setattr(netmiko_connection, "ConnectHandler", fail_authentication)
+    result = test_device_connection(
+        Device(
+            primary_address="192.0.2.10",
+            backup_address="192.0.2.11",
+            ssh_enabled=1,
+            telnet_enabled=1,
+            ssh_username="admin",
+            ssh_password="bad",
+            telnet_username="admin",
+            telnet_password="bad",
+        )
+    )
+
+    assert result.success is False
+    assert result.status == "auth_failed"
+    assert result.protocol == "Telnet"
+    assert attempts == [
+        ("192.0.2.10", 22),
+        ("192.0.2.11", 22),
+        ("192.0.2.10", 23),
+        ("192.0.2.11", 23),
+    ]
+
+
+def test_connection_test_cancellation_after_connect_closes_session_without_fallback(monkeypatch):
+    calls: list[tuple[str, str]] = []
+
+    class FakeConnection:
+        def find_prompt(self):
+            calls.append(("primary", "find_prompt"))
+            return "<SW01>"
+
+        def disconnect(self):
+            calls.append(("primary", "disconnect"))
+
+    def connect(**kwargs):
+        calls.append((str(kwargs["host"]), "connect"))
+        return FakeConnection()
+
+    monkeypatch.setattr(netmiko_connection, "ConnectHandler", connect)
+
+    def cancel_after_connect():
+        if any(event == "connect" for _host, event in calls):
+            raise RuntimeError("cancelled")
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        test_device_connection(
+            Device(
+                primary_address="192.0.2.10",
+                backup_address="192.0.2.11",
+                ssh_enabled=1,
+                telnet_enabled=1,
+                ssh_username="admin",
+                ssh_password="pwd",
+                telnet_username="admin",
+                telnet_password="pwd",
+            ),
+            check_cancelled=cancel_after_connect,
+        )
+
+    assert calls == [
+        ("192.0.2.10", "connect"),
+        ("primary", "find_prompt"),
+        ("primary", "disconnect"),
+    ]
+
+
 def test_h3c_legacy_ssh_rsa_fallback_is_scoped_and_logged(monkeypatch):
     calls: list[dict[str, object]] = []
     events: list[tuple[str, str]] = []

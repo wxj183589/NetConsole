@@ -700,6 +700,7 @@ def test_device_connection(
     host_key_trust: HostKeyTrustService | None = None,
     paths: PathResolver | None = None,
     site_id: str = "",
+    check_cancelled: Callable[[], None] | None = None,
 ) -> ConnectionTestResult:
     targets = connection_targets(device)
     if not targets:
@@ -710,6 +711,8 @@ def test_device_connection(
     started = monotonic()
     last_result: ConnectionTestResult | None = None
     for target in targets:
+        if check_cancelled is not None:
+            check_cancelled()
         _report_connection_phase(
             phase_callback,
             "connecting",
@@ -746,6 +749,8 @@ def test_device_connection(
                     "正在验证可用会话",
                 )
                 prompt = _safe_find_prompt(connection)
+                if check_cancelled is not None:
+                    check_cancelled()
                 screen_output = ""
                 try:
                     session_prepare_commands = resolve_device_capability_commands(
@@ -755,6 +760,8 @@ def test_device_connection(
                     session_prepare_commands = ()
                 if session_prepare_commands:
                     try:
+                        if check_cancelled is not None:
+                            check_cancelled()
                         screen_output = safe_send_command(
                             connection,
                             session_prepare_commands[0],
@@ -764,11 +771,17 @@ def test_device_connection(
                             use_timing=True,
                             encoding=prepared.encoding,
                         )
+                        if check_cancelled is not None:
+                            check_cancelled()
                     except Exception:
+                        if check_cancelled is not None:
+                            check_cancelled()
                         screen_output = ""
                 prompt = _safe_find_prompt(connection) or extract_cli_prompt(screen_output) or prompt
                 message = f"{prepared.protocol.upper()} 连接成功"
                 try:
+                    if check_cancelled is not None:
+                        check_cancelled()
                     verification = resolve_device_capability_commands(
                         device, "session_verify"
                     )[0]
@@ -778,7 +791,11 @@ def test_device_connection(
                         read_timeout=10,
                         encoding=prepared.encoding,
                     )
+                    if check_cancelled is not None:
+                        check_cancelled()
                 except Exception:
+                    if check_cancelled is not None:
+                        check_cancelled()
                     message = f"{prepared.protocol.upper()} 连接成功，但会话校验命令未返回预期结果"
                 result = ConnectionTestResult(
                     True,
@@ -794,6 +811,8 @@ def test_device_connection(
                 _log_result("TEST_CONNECTION_SUCCESS", device, result)
                 return result
         except Exception as exc:
+            if check_cancelled is not None:
+                check_cancelled()
             classification = classify_connection_exception(exc, target.protocol)
             message = sanitize_sensitive_text(classification.detail, device)
             raw_hint = sanitize_sensitive_text(str(exc), device)
@@ -842,12 +861,16 @@ def run_netmiko_with_retry(
     *,
     paths: PathResolver | None = None,
     site_id: str = "",
+    check_cancelled: Callable[[], None] | None = None,
+    retry_operation_failures: bool = False,
 ) -> T:
     targets = connection_targets(device)
     if not targets:
         raise RuntimeError("No SSH or Telnet connection is enabled.")
     failures: list[ConnectionAttemptLog] = []
     for target in targets:
+        if check_cancelled is not None:
+            check_cancelled()
         connection: Any | None = None
         try:
             with prepared_connection_target(target) as prepared:
@@ -863,7 +886,16 @@ def run_netmiko_with_retry(
                 failures.append(ConnectionAttemptLog(prepared.method, prepared.host, prepared.port, True))
                 return result
         except Exception as exc:
-            failures.append(ConnectionAttemptLog(target.method, target.host, target.port, False, classify_connection_exception(exc, target.protocol).detail))
+            if check_cancelled is not None:
+                check_cancelled()
+            detail = (
+                "设备命令执行超时"
+                if connection is not None and _is_timeout_exception(exc)
+                else classify_connection_exception(exc, target.protocol).detail
+            )
+            failures.append(ConnectionAttemptLog(target.method, target.host, target.port, False, detail))
+            if connection is not None and not retry_operation_failures:
+                raise RuntimeError(detail or "设备命令执行失败") from exc
         finally:
             if connection is not None:
                 try:

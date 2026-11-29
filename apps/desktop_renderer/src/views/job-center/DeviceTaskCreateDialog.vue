@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import { activeSiteContext } from '../../stores/siteContext'
 import { computed, ref, watch } from 'vue'
 
 import { listDeviceGroups, listDevices } from '../../api/deviceManagement'
 import {
   deviceTaskLabels, getCommandTemplateVersions, listCommandTemplates, previewCommandTemplate,
-  previewSavedTemplate, saveCommandTemplate, startDeviceTask, listTaskOrganizations,
+  previewSavedTemplate, saveCommandTemplate, startDeviceTask, listTaskOrganizations, getDeviceTaskCapabilities,
   type CommandPreview, type CommandTemplate, type DeviceTaskKind, type SavedTemplate,
   type SavedTemplateDefinition, type SavedTemplatePreview, type TargetGroup,
 } from '../../api/deviceOperations'
@@ -12,18 +13,32 @@ import type { DeviceGroup, DeviceListItem } from '../../types/deviceManagement'
 import { isFeatureEnabled } from '../../features'
 
 const open = defineModel<boolean>({ required: true })
-const emit = defineEmits<{ submitted: [id: string] }>()
+const props = defineProps<{ initialDeviceUuid?: string; initialKind?: DeviceTaskKind }>()
+const emit = defineEmits<{ submitted: [id: string]; scheduled: [] }>()
+const scheduledAt = ref('')
+const upgradeLabEnabled = ref(false)
 const configCollectionEnabled = computed(() => isFeatureEnabled('capability.config_collection.fetch'))
 const kinds = computed(() => Object.entries(deviceTaskLabels).filter(
-  ([value]) => configCollectionEnabled.value ? value !== 'configuration' : !['configuration', 'backup'].includes(value),
+  ([value]) => {
+    if (value === 'configuration') return false
+    if (value === 'upgrade_lab') return upgradeLabEnabled.value
+    if (value === 'backup') return configCollectionEnabled.value
+    if (value === 'health') return isFeatureEnabled('capability.devices.collect')
+    if (value === 'config_preview' || value === 'config_generate') return isFeatureEnabled('capability.config_collection.export')
+    if (value === 'config_diff') return isFeatureEnabled('capability.config_collection.diff') && isFeatureEnabled('capability.config_collection.export')
+    return true
+  },
 ))
-const kind = ref<DeviceTaskKind>(configCollectionEnabled.value ? 'backup' : 'diagnostic')
+const kind = ref<DeviceTaskKind>(props.initialKind ?? (configCollectionEnabled.value ? 'backup' : 'diagnostic'))
+const kindAvailable = computed(() => kinds.value.some(([value]) => value === kind.value))
+const snapshotTask = computed(() => ['config_diff', 'config_preview'].includes(kind.value))
+const immediateTask = computed(() => snapshotTask.value || ['health', 'config_generate', 'upgrade_lab'].includes(kind.value))
 const scope = ref<'devices' | 'group' | 'organization'>('devices')
 const organizations = ref<{ uid: string; name: string; parent_uid: string }[]>([])
 const organizationUid = ref('')
 const concurrency = ref(4)
 const commandTimeout = ref(40)
-const targets = ref<string[]>([])
+const targets = ref<string[]>(props.initialDeviceUuid ? [props.initialDeviceUuid] : [])
 const targetGroup = ref<TargetGroup | null>(null)
 const devices = ref<DeviceListItem[]>([])
 const groups = ref<DeviceGroup[]>([])
@@ -60,9 +75,14 @@ const draftChanged = computed(() => {
     return true
   }
 })
+const dialogSite = ref('')
 const canSubmit = computed(() =>
-  (scope.value === 'devices' ? targets.value.length > 0 : scope.value === 'group' ? targetGroup.value !== null : Boolean(organizationUid.value))
-  && (kind.value !== 'custom' || commandPreviewReady.value),
+  !waiting.value && Boolean(dialogSite.value) && dialogSite.value === activeSiteContext.value?.siteId
+  && kindAvailable.value
+  && (scope.value === 'devices' ? targets.value.length > 0 : scope.value === 'group' ? targetGroup.value !== null : Boolean(organizationUid.value))
+  && (kind.value !== 'custom' || commandPreviewReady.value)
+  && (kind.value !== 'config_generate' || savedPreview.value?.risk === 'configuration_change')
+  && (!snapshotTask.value || (scope.value === 'devices' && targets.value.length === 1)),
 )
 
 function template(): CommandTemplate {
@@ -107,7 +127,8 @@ async function saveTemplate(copy: boolean): Promise<void> {
   try {
     const definition = templateDefinition()
     if (copy) definition.name += '（副本）'
-    const saved = await saveCommandTemplate(definition, copy ? undefined : currentTemplate.value)
+    if (kind.value === 'config_generate') definition.command_type = 'configuration_change'
+    const saved = await saveCommandTemplate(definition, copy ? undefined : currentTemplate.value, kind.value === 'config_generate')
     savedTemplates.value = [saved, ...savedTemplates.value.filter((item) => item.template_id !== saved.template_id)]
     currentTemplateId.value = saved.template_id
     await pickSaved(saved.template_id)
@@ -181,14 +202,16 @@ async function submit(): Promise<void> {
       organization_uid: scope.value === 'organization' ? organizationUid.value : null,
       concurrency: concurrency.value,
       command_timeout: commandTimeout.value,
+      scheduled_at: !immediateTask.value && scheduledAt.value ? new Date(scheduledAt.value).toISOString() : undefined,
       template: kind.value === 'custom' && !chosen ? template() : undefined,
-      saved_template: kind.value === 'custom' && chosen ? {
+      saved_template: (kind.value === 'custom' || kind.value === 'config_generate') && chosen ? {
         template_id: chosen.template_id, version: chosen.version,
         values: JSON.parse(values.value), preview_digest: chosen.preview_digest,
       } : undefined,
-    })
+    }, dialogSite.value)
     open.value = false
-    emit('submitted', result.task_id)
+    if (result.scheduled_at) emit('scheduled')
+    else emit('submitted', result.task_id)
   } catch (cause) {
     fail(cause)
   } finally {
@@ -204,7 +227,12 @@ watch([source, schema, values, currentTemplate, templateName, templateCategory, 
 
 watch(open, (visible) => {
   if (!visible) return
-  targets.value = []
+  dialogSite.value = activeSiteContext.value?.siteId || ''
+  void getDeviceTaskCapabilities().then(
+    (capabilities) => { upgradeLabEnabled.value = capabilities.upgrade_lab },
+    () => { upgradeLabEnabled.value = false },
+  )
+  targets.value = props.initialDeviceUuid ? [props.initialDeviceUuid] : []
   targetGroup.value = null
   error.value = ''
   labels.clear()
@@ -225,10 +253,12 @@ watch(open, (visible) => {
   <el-dialog v-model="open" title="创建设备任务" width="min(740px, 94vw)" :close-on-click-modal="false">
     <el-form label-position="top" class="task-form">
       <el-form-item label="任务模板">
-        <el-select v-model="kind" aria-label="任务模板">
+        <span v-if="initialKind">{{ deviceTaskLabels[kind] }}</span>
+        <el-select v-else v-model="kind" aria-label="任务模板">
           <el-option v-for="[value, label] in kinds" :key="value" :value="value" :label="label" />
         </el-select>
       </el-form-item>
+      <el-alert v-if="initialKind && !kindAvailable" type="info" :closable="false" :title="kind === 'upgrade_lab' ? '当前环境未启用模拟升级' : '当前环境未启用此任务模板'" />
       <el-form-item label="目标范围">
         <el-radio-group v-model="scope">
           <el-radio-button value="devices">选择设备</el-radio-button>
@@ -257,10 +287,14 @@ watch(open, (visible) => {
         </el-select>
       </el-form-item>
       <div class="template-fields">
+      <details v-if="!snapshotTask" class="execution-settings">
+        <summary>执行设置</summary>
         <el-form-item label="并发设备数（1 为串行）"><el-input-number v-model="concurrency" :min="1" :max="8" /></el-form-item>
-        <el-form-item v-if="!['configuration', 'backup', 'optical'].includes(kind)" label="查询命令超时（秒）"><el-input-number v-model="commandTimeout" :min="5" :max="120" /></el-form-item>
+        <el-form-item v-if="!immediateTask" label="定时执行"><input v-model="scheduledAt" type="datetime-local" aria-label="执行时间（本地）" /></el-form-item>
+        <el-form-item v-if="!immediateTask && !['configuration', 'backup', 'optical'].includes(kind)" label="查询命令超时（秒）"><el-input-number v-model="commandTimeout" :min="5" :max="120" /></el-form-item>
+      </details>
       </div>
-      <template v-if="kind === 'custom'">
+      <template v-if="kind === 'custom' || kind === 'config_generate'">
         <el-form-item label="局点模板">
           <el-select v-model="currentTemplateId" aria-label="局点模板" @change="pickSaved">
             <el-option label="临时模板" value="" />
@@ -281,7 +315,7 @@ watch(open, (visible) => {
             </el-select>
           </el-form-item>
           <el-form-item label="命令类型">
-            <el-input :model-value="templateCommandType === 'read_only' ? '只读' : '配置变更（仅历史模板）'" disabled />
+            <el-input :model-value="kind === 'config_generate' ? '待审阅配置' : '只读'" disabled />
           </el-form-item>
         </div>
         <el-form-item label="Jinja2 命令模板">
@@ -293,8 +327,8 @@ watch(open, (visible) => {
         </div>
         <div class="template-actions">
           <el-switch v-model="templateEnabled" aria-label="启用模板" active-text="启用模板" />
-          <el-button :loading="waiting" :disabled="templateCommandType !== 'read_only' || !source.trim() || !templateName.trim() || !templateCategory.trim()" @click="saveTemplate(false)">{{ currentTemplate ? '保存新版本' : '保存模板' }}</el-button>
-          <el-button v-if="currentTemplate" :disabled="waiting || templateCommandType !== 'read_only'" @click="saveTemplate(true)">复制模板</el-button>
+          <el-button :loading="waiting" :disabled="!source.trim() || !templateName.trim() || !templateCategory.trim()" @click="saveTemplate(false)">{{ currentTemplate ? '保存新版本' : '保存模板' }}</el-button>
+          <el-button v-if="currentTemplate" :disabled="waiting" @click="saveTemplate(true)">复制模板</el-button>
           <el-dropdown v-if="templateVersions.length > 1" @command="fillTemplate">
             <el-button>版本历史</el-button>
             <template #dropdown><el-dropdown-menu>
@@ -304,13 +338,13 @@ watch(open, (visible) => {
           <el-button :loading="waiting" :disabled="!source.trim() || draftChanged || (!!currentTemplate && !templateEnabled)" @click="render">预览命令</el-button>
         </div>
         <pre v-if="preview" class="preview">{{ preview.commands.join('\n') }}</pre>
-        <el-alert v-if="configurationPreview" title="含配置变更命令，当前预览不可提交为只读采集" type="warning" :closable="false" />
+        <el-alert v-if="configurationPreview && kind === 'custom'" title="含配置变更命令，当前预览不可提交为只读采集" type="warning" :closable="false" />
       </template>
       <el-alert v-if="error" :title="error" type="error" :closable="false" />
     </el-form>
     <template #footer>
       <el-button @click="open = false">取消</el-button>
-      <el-button type="primary" :disabled="!canSubmit" :loading="waiting" @click="submit">开始采集</el-button>
+      <el-button type="primary" :disabled="!canSubmit" :loading="waiting" @click="submit">{{ !immediateTask && scheduledAt ? '保存计划' : immediateTask ? '创建任务' : '开始采集' }}</el-button>
     </template>
   </el-dialog>
 </template>
@@ -318,6 +352,7 @@ watch(open, (visible) => {
 <style scoped>
 .task-form { max-height: 63vh; padding: 2px; overflow: auto; }
 .template-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px; }
+.execution-settings summary { cursor: pointer; margin-bottom: 8px; font-weight: 600; }
 .template-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .preview { max-height: 180px; padding: 8px; overflow: auto; background: var(--el-fill-color-light); white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

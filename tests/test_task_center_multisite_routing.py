@@ -224,11 +224,10 @@ def test_task_authority_index_resolves_site_task_after_restart_and_site_switch(
 
     query = JobCenterQueryService(restarted.paths)
     assert [item.site_name for item in query.list_tasks(SITE_A)] == [SITE_A]
-    assert [item.site_name for item in query.list_tasks(
-        SITE_B, include_tasks_from_other_sites=True
-    )] == [SITE_A]
+    assert query.list_tasks(SITE_B) == []
     assert query.get_task(SITE_A, task_id) is not None
-    assert query.get_task(SITE_B, task_id).site_name == SITE_A
+    assert query.get_task(SITE_B, task_id) is None
+    assert query.get_summary(SITE_B).total == 0
 
 
 def test_site_import_recent_task_survives_active_site_switch_and_keeps_logs(
@@ -258,15 +257,15 @@ def test_site_import_recent_task_survives_active_site_switch_and_keeps_logs(
     service.rebind_site(SITE_B)
 
     query = JobCenterQueryService(service.paths)
-    task = query.get_task(SITE_B, task_id)
-    logs = query.get_logs(SITE_B, task_id)
+    assert query.get_task(SITE_B, task_id) is None
+    assert query.get_logs(SITE_B, task_id) is None
+    task = query.get_task(SITE_A, task_id)
+    logs = query.get_logs(SITE_A, task_id)
     assert task is not None
     assert task.status == TaskState.COMPLETED.value
     assert logs is not None
     assert any(line.type == "finished" for line in logs.lines)
-    assert [item.id for item in query.list_tasks(
-        SITE_B, include_tasks_from_other_sites=True
-    )] == [task_id]
+    assert [item.id for item in query.list_tasks(SITE_A)] == [task_id]
 
 
 def test_rebind_site_reconciles_target_site_orphaned_tasks(tmp_path: Path) -> None:
@@ -388,6 +387,74 @@ def test_same_task_id_is_distinguished_by_site_scoped_repository_and_query(
     query = JobCenterQueryService(service.paths)
     assert query.get_task(SITE_A, task_id).site_name == SITE_A
     assert query.get_task(SITE_B, task_id).site_name == SITE_B
+
+
+def test_device_task_scope_filters_owner_and_type_before_pagination(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    for task_id, site, owner, task_type in (
+        ("device-old", SITE_A, "web_device_task_center", "device_maintenance_collection"),
+        ("device-files", SITE_A, "web_file_management", "file_management_download"),
+        ("mesh-import", SITE_A, "web_file_management", "file_management_mesh_import"),
+        ("invalid-owner", SITE_A, "controller", "device_maintenance_collection"),
+        ("other-site", SITE_B, "web_device_task_center", "device_maintenance_collection"),
+    ):
+        service.create_external_task(
+            task_id=task_id, task_name="Identical display title", task_type=task_type,
+            source="local", owner=owner, site_name=site,
+        )
+    query = JobCenterQueryService(service.paths)
+    assert {task.id for task in query.list_tasks(SITE_A, limit=2, device_only=True)} == {
+        "device-old", "device-files",
+    }
+    assert len(query.list_tasks(SITE_A, limit=1, offset=1, device_only=True)) == 1
+    assert query.get_summary(SITE_A, device_only=True).total == 2
+    assert query.get_summary(SITE_B, device_only=True).total == 1
+    assert len(query.list_tasks(SITE_A)) == 4
+    assert query.get_task(SITE_A, "device-old", device_only=True).id == "device-old"
+    assert query.get_task(SITE_A, "mesh-import", device_only=True) is None
+    assert query.get_task(SITE_A, "invalid-owner", device_only=True) is None
+    assert query.get_task(SITE_A, "other-site", device_only=True) is None
+    assert query.get_task(SITE_A, "mesh-import").id == "mesh-import"
+
+
+def test_detail_routes_reject_previous_site_before_access(tmp_path: Path, monkeypatch) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.api.job_center_router import router
+
+    service = _service(tmp_path)
+    app = FastAPI()
+    query = JobCenterQueryService(service.paths)
+    monkeypatch.setattr(query, "current_site_id", lambda: SITE_B)
+    app.state.job_center_query_service = query
+    app.include_router(router)
+    with TestClient(app) as client:
+        for method, path in (
+            ("GET", "tasks/same-id"),
+            ("GET", "tasks/same-id/logs"),
+            ("POST", "tasks/same-id/cancel"),
+            ("POST", "tasks/same-id/acknowledge"),
+            ("POST", "tasks/same-id/dismiss"),
+            ("GET", "artifacts/same-id"),
+        ):
+            result = client.request(method, f"/job-center/{path}", params={"expected_site": SITE_A})
+            assert result.status_code == 409, result.text
+
+
+def test_device_summary_counts_history_beyond_list_limit(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    service = _service(tmp_path)
+    first = service.create_external_task(
+        task_id="first", task_name="Device job", task_type="device_maintenance_collection",
+        source="local", owner="web_device_task_center", site_name=SITE_A,
+    )
+    repo = service.repository(SITE_A)
+    for index in range(1000):
+        repo.save(replace(first, task_id=f"history-{index}"))
+    query = JobCenterQueryService(service.paths)
+    assert len(query.list_tasks(SITE_A, limit=1000, device_only=True)) == 1000
+    assert query.get_summary(SITE_A, device_only=True).total == 1001
 
 
 def test_cleanup_with_explicit_site_does_not_delete_same_id_from_other_site(

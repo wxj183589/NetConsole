@@ -1190,6 +1190,7 @@ def test_job_center_dto_hides_paths_and_builds_owner_artifact_capabilities(
                 "artifact_id": config_id,
                 "display_name": config_name,
                 "size": 34,
+                "hash": "c" * 64,
                 "output_path": "C:\\private\\configs.zip",
             },
         ),
@@ -1274,6 +1275,7 @@ def test_job_center_dto_hides_paths_and_builds_owner_artifact_capabilities(
     ].endswith(".zip")
     assert config["size_bytes"] == 34
     assert config["media_type"] == "application/zip"
+    assert config["sha256"] == "c" * 64
     assert config["api_path"].endswith(f"/artifacts/{config_id}")
     assert file["artifact_id"] == file_ref
     assert file["display_name"] == "中文报告.zip"

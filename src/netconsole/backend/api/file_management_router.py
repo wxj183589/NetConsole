@@ -41,7 +41,7 @@ router = APIRouter(prefix="/file-management", tags=["file-management"])
 
 
 class WorkspaceFileOperation(BaseModel):
-    action: Literal["copy", "move", "rename", "delete", "mkdir", "checksum"]
+    action: Literal["copy", "move", "rename", "delete", "mkdir", "checksum", "archive"]
     source: str = Field(default="", max_length=64)
     destination: str = Field(default="", max_length=64)
     name: str = Field(default="", max_length=240)
@@ -64,6 +64,13 @@ def workspace_entries(
 ):
     return _workspace_call(lambda: _service(request).workspace_operations.browse(
         request.app.state.local_network_services, kind, directory_id,
+    ))
+
+
+@router.get("/workspace/files/{entry_id}/preview")
+def workspace_preview(entry_id: str, request: Request):
+    return _workspace_call(lambda: _service(request).workspace_operations.preview(
+        request.app.state.local_network_services, entry_id,
     ))
 
 
@@ -409,7 +416,9 @@ def execute_desktop_action(
     request: Request,
     action_ref: str,
 ) -> FileDesktopActionResultDTO:
-    return _call(lambda: _service(request).execute_desktop_action(action_ref))
+    return _call(lambda: _service(request).execute_desktop_action(
+        action_ref, local_network_services=getattr(request.app.state, "local_network_services", None),
+    ))
 
 
 def _remote_call(callback):

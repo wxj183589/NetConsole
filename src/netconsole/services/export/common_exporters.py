@@ -152,10 +152,26 @@ def export_config_diff_text(path: Path, payload: Mapping[str, Any], progress: Pr
     _emit(progress, "config_diff", 0, 1, "正在生成配置差异")
     _check_cancel(should_cancel)
     database = Database(Path(str(payload.get("db_path") or "")))
-    repository = ConfigSnapshotRepository(database)
+    repository = ConfigSnapshotRepository(database, ensure_schema=False)
     service = ConfigLifecycleService(str(payload.get("site_name") or ""), database, _path_resolver_from_payload(payload), repository)
     left = repository.get(int(payload.get("left_snapshot_id") or 0))
     right = repository.get(int(payload.get("right_snapshot_id") or 0))
+    export_format = str(payload.get("export_format") or "diff")
+    if export_format in {"json", "versions"}:
+        from dataclasses import asdict
+
+        document = {
+            "schema_version": 1,
+            "left": service.snapshot_version_metadata(left),
+            "right": service.snapshot_version_metadata(right),
+        }
+        if export_format == "json":
+            diff = service.compare_snapshots(left, right)
+            document["diff"] = asdict(diff)
+            document["counts"] = {kind: len(getattr(diff, kind)) for kind in ("added", "removed", "modified")}
+        path.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _emit(progress, "config_diff", 1, 1, "配置导出完成")
+        return 1
     diff = service.compare_snapshots(left, right)
     path.write_text(diff.raw_diff, encoding="utf-8")
     _emit(progress, "config_diff", 1, 1, "配置差异导出完成")
@@ -189,12 +205,13 @@ def copy_file_export(path: Path, payload: Mapping[str, Any], progress: ProgressC
 
 
 def export_app_logs_csv(path: Path, payload: Mapping[str, Any], progress: ProgressCallback | None = None, should_cancel: CancelCallback | None = None) -> int:
-    from netconsole.services.log_display import display_log_row
+    from netconsole.services.log_display import display_log_row, matches_log_filters
     from netconsole.core.log_pagination import iter_logs_from_paths
 
     log_path = Path(str(payload.get("log_path") or ""))
     keyword = str(payload.get("keyword") or "").strip() or None
     level = str(payload.get("level") or "").strip() or None
+    filters = dict(payload.get("filters") or {})
     offset = max(0, int(payload.get("offset") or 0))
     limit = max(0, int(payload.get("limit") or 0))
     snapshot_value = payload.get("snapshot_size")
@@ -216,8 +233,8 @@ def export_app_logs_csv(path: Path, payload: Mapping[str, Any], progress: Progre
                 log_paths,
                 keyword=keyword,
                 level=level,
-                parser=_parse_log_line,
                 max_bytes_by_path=snapshot_sizes,
+                predicate=lambda row: matches_log_filters(row, filters) if filters else True,
             )
         ):
             if matched_index < offset:
@@ -1282,14 +1299,6 @@ def _effective_suffix(path: Path) -> str:
     if suffix == ".tmp" and path.stem:
         return Path(path.stem).suffix.lower()
     return suffix
-
-
-def _parse_log_line(line: str) -> dict[str, str] | None:
-    parts = line.split(" | ", 3)
-    if len(parts) != 4:
-        return None
-    time, level, event, detail = parts
-    return {"time": time, "level": level, "event": event, "detail": detail}
 
 
 def _emit(progress: ProgressCallback | None, stage: str, current: int, total: int, message: str) -> None:

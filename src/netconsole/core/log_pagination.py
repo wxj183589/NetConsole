@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from math import ceil
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
@@ -44,13 +45,14 @@ def get_logs_from_paths(
     keyword: str | None = None,
     level: str | None = None,
     parser: Callable[[str], dict[str, str] | None] | None = None,
+    predicate: Callable[[dict[str, str]], bool] | None = None,
 ) -> LogPage:
     size = page_size if page_size in LOG_PAGE_SIZE_OPTIONS else PAGE_SIZE
     requested_page = max(int(page or 1), 1)
     offset = (requested_page - 1) * size
     keyword_text = keyword.strip().casefold() if keyword else None
     level_text = level.strip().upper() if level else None
-    parse = parser or _default_parse_line
+    parse = parser or parse_log_line
     rows: list[dict[str, str]] = []
     total = 0
 
@@ -66,6 +68,8 @@ def get_logs_from_paths(
                 continue
             if keyword_text and keyword_text not in " ".join(parsed.values()).casefold():
                 continue
+            if predicate is not None and not predicate(parsed):
+                continue
             if offset <= total < offset + size:
                 rows.append(parsed)
             total += 1
@@ -73,7 +77,7 @@ def get_logs_from_paths(
     total_pages = max(ceil(total / size), 1)
     current_page = min(requested_page, total_pages)
     if current_page != requested_page:
-        return get_logs_from_paths(paths, current_page, size, keyword, level, parser)
+        return get_logs_from_paths(paths, current_page, size, keyword, level, parser, predicate)
     return LogPage(
         rows=rows,
         state=PaginationState(
@@ -107,10 +111,11 @@ def iter_logs_from_paths(
     level: str | None = None,
     parser: Callable[[str], dict[str, str] | None] | None = None,
     max_bytes_by_path: dict[Path, int | None] | None = None,
+    predicate: Callable[[dict[str, str]], bool] | None = None,
 ) -> Iterator[dict[str, str]]:
     keyword_text = keyword.strip().casefold() if keyword else None
     level_text = level.strip().upper() if level else None
-    parse = parser or _default_parse_line
+    parse = parser or parse_log_line
     limits = max_bytes_by_path or {}
     for raw_path in log_paths:
         log_path = Path(raw_path)
@@ -123,6 +128,8 @@ def iter_logs_from_paths(
             if level_text and parsed.get("level") != level_text:
                 continue
             if keyword_text and keyword_text not in " ".join(parsed.values()).casefold():
+                continue
+            if predicate is not None and not predicate(parsed):
                 continue
             yield parsed
 
@@ -152,9 +159,18 @@ def _read_lines_reversed(
             yield decode_bytes_with_fallback(buffer).text.rstrip("\r\n")
 
 
-def _default_parse_line(line: str) -> dict[str, str] | None:
+def parse_log_line(line: str) -> dict[str, str] | None:
     parts = line.split(" | ", 3)
     if len(parts) != 4:
         return None
     time, level, event, detail = parts
-    return {"time": time, "level": level, "event": event, "detail": detail}
+    row = {"time": time, "level": level, "event": event, "detail": detail}
+    if detail.startswith('{"format":"netconsole-event-v1",'):
+        try:
+            record = json.loads(detail)
+        except ValueError:
+            return row
+        row["detail"] = str(record.get("details") or "")
+        row.update({key: value for key, value in record.items()
+                    if key not in {"format", "details"} and isinstance(value, str)})
+    return row

@@ -48,7 +48,7 @@ import { getActiveSite } from '../../api/siteStorage'
 import { useDeviceManagementQueryStore } from '../../stores/deviceManagement'
 import { useTaskStore } from '../../stores/tasks'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
-import DeviceDetailPanel from '../../components/device-detail/DeviceDetailPanel.vue'
+import { t } from '../../i18n/runtime'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
@@ -132,14 +132,9 @@ const groupCounts = ref<DeviceGroup[]>([])
 const groupTotals = ref<{ total: number; ungrouped: number } | null>(null)
 const groupsExpanded = ref(true)
 let deviceRequestGeneration = 0
-const detailVisible = ref(false)
-const detailDeviceUuid = ref('')
-const detailDrawerWidthPx = ref(0)
-const detailDrawerDragging = ref(false)
 const detail = ref<DeviceEditProfileResponse | null>(null)
 const editingDeviceUuid = ref('')
 const editingProfileLoading = ref(false)
-const connectionTest = ref<DeviceConnectionTest | null>(null)
 const writeVisible = ref(false)
 const writeMode = ref<'create' | 'edit'>('create')
 const writeLoading = ref(false)
@@ -164,7 +159,6 @@ const groupName = ref('')
 const groupAssignVisible = ref(false)
 const groupAssignId = ref<number | null>(null)
 const classificationVisible = ref(false)
-const classificationMode = ref<'phase' | 'status'>('phase')
 const classificationValue = ref<ProjectPhase | WorkScopeStatus>('unspecified')
 const classificationReason = ref('')
 const classificationTargetUuids = ref<string[]>([])
@@ -271,7 +265,6 @@ const deviceColumns: NcTableColumn<DeviceListItem>[] = [
   { key: 'device_vendor', label: '厂商', valueType: 'text', stretch: 'normal', displayValue: (row) => row.vendor_label || row.device_vendor || '未分类' },
   { key: 'device_subcategory', label: '设备子类', valueType: 'text', stretch: 'normal', displayValue: (row) => row.device_subcategory_label || '未分类' },
   { key: 'device_model', label: '设备型号', valueType: 'text', stretch: 'normal', displayValue: (row) => row.device_model || '—' },
-  { key: 'engineering_affiliation', label: '工程归属', valueType: 'text', stretch: 'priority', displayValue: (row) => row.engineering_affiliation || '未关联轨道交通基础设施' },
   { key: 'collection_support', label: '采集支持', valueType: 'status', cellKind: 'tag', stretch: 'none', displayValue: (row) => collectionSupportLabel(row.collection_support), visible: false },
   { key: 'project_phase', label: '建设阶段', valueType: 'status', cellKind: 'tag', stretch: 'none', visible: false },
   { key: 'work_scope_status', label: '当前工作状态', valueType: 'status', cellKind: 'tag', stretch: 'none', visible: false },
@@ -410,10 +403,7 @@ let editLoadGeneration = 0
 let editProfileAbortController: AbortController | null = null
 let componentActive = true
 const pollingConsumer = 'device-management-view'
-let drawerDragStartX = 0
-let drawerDragStartWidth = 0
 
-const detailDrawerWidth = computed(() => `${clampDrawerWidth(detailDrawerWidthPx.value || defaultDrawerWidth())}px`)
 
 const isEmpty = computed(() => !loading.value && !error.value && pageData.value.items.length === 0)
 const activeTaskStatuses = new Set<TaskStatus>(['PENDING', 'STARTING', 'RUNNING', 'STOPPING', 'CREATED', 'QUEUED'])
@@ -430,11 +420,6 @@ const latestDeviceTask = computed(() => {
   return (submittedId && publicDeviceTasks.value.find((task) => task.id === submittedId))
     || publicDeviceTasks.value[0]
     || null
-})
-const testActive = computed(() => {
-  const taskId = connectionTest.value?.task_id
-  const task = taskId ? publicDeviceTasks.value.find((item) => item.id === taskId) : null
-  return Boolean(task && activeTaskStatuses.has(task.status))
 })
 const writeTestActive = computed(() => {
   const taskId = writeConnectionTest.value?.task_id
@@ -589,7 +574,6 @@ watch(filterReloadKey, () => {
 })
 
 onMounted(async () => {
-  window.addEventListener('resize', resizeDetailDrawer)
   window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
   taskStore.acquirePolling(pollingConsumer)
   await initializeSiteContext()
@@ -615,8 +599,6 @@ onBeforeUnmount(() => {
   clearEditingProfileState()
   savedArtifactCapability.value = ''
   taskStore.releasePolling(pollingConsumer)
-  endDrawerResize()
-  window.removeEventListener('resize', resizeDetailDrawer)
   window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
 })
 
@@ -719,11 +701,7 @@ function clearAdvancedFilters(): void {
 }
 
 function openDetail(item: DeviceListItem): void {
-  detailDeviceUuid.value = item.device_uuid
-  if (!detailDrawerWidthPx.value) detailDrawerWidthPx.value = defaultDrawerWidth()
-  detailVisible.value = true
-  detail.value = null
-  connectionTest.value = null
+  void router.push({ name: 'device-detail', params: { deviceId: item.device_uuid } })
 }
 
 function clearEditingProfileState(): void {
@@ -733,67 +711,6 @@ function clearEditingProfileState(): void {
   editingDeviceUuid.value = ''
   editingProfileLoading.value = false
   detail.value = null
-}
-
-function defaultDrawerWidth(): number {
-  const viewport = window.innerWidth || 1280
-  return clampDrawerWidth(Math.round(viewport * 0.55))
-}
-
-function clampDrawerWidth(value: number): number {
-  const viewport = window.innerWidth || 1280
-  const minimum = viewport < 900 ? 320 : 820
-  const maximum = Math.max(minimum, Math.min(1280, viewport - 24))
-  return Math.max(minimum, Math.min(maximum, Math.round(value || viewport * 0.55)))
-}
-
-function drawerMinWidth(): number {
-  return (window.innerWidth || 1280) < 900 ? 320 : 820
-}
-
-function drawerMaxWidth(): number {
-  return Math.max(drawerMinWidth(), Math.min(1280, (window.innerWidth || 1280) - 24))
-}
-
-function handleDrawerResizeKeydown(event: KeyboardEvent): void {
-  const current = detailDrawerWidthPx.value || defaultDrawerWidth()
-  if (event.key === 'ArrowLeft') detailDrawerWidthPx.value = clampDrawerWidth(current + 24)
-  else if (event.key === 'ArrowRight') detailDrawerWidthPx.value = clampDrawerWidth(current - 24)
-  else if (event.key === 'Home') detailDrawerWidthPx.value = drawerMinWidth()
-  else if (event.key === 'End') detailDrawerWidthPx.value = drawerMaxWidth()
-  else return
-  event.preventDefault()
-}
-
-function resizeDetailDrawer(): void {
-  detailDrawerWidthPx.value = clampDrawerWidth(detailDrawerWidthPx.value || defaultDrawerWidth())
-}
-
-function beginDrawerResize(event: PointerEvent): void {
-  if ((window.innerWidth || 1280) < 900) return
-  drawerDragStartX = event.clientX
-  drawerDragStartWidth = detailDrawerWidthPx.value || defaultDrawerWidth()
-  detailDrawerDragging.value = true
-  document.addEventListener('pointermove', handleDrawerResize)
-  document.addEventListener('pointerup', endDrawerResize)
-}
-
-function handleDrawerResize(event: PointerEvent): void {
-  if (!detailDrawerDragging.value) return
-  detailDrawerWidthPx.value = clampDrawerWidth(drawerDragStartWidth + drawerDragStartX - event.clientX)
-}
-
-function endDrawerResize(): void {
-  detailDrawerDragging.value = false
-  document.removeEventListener('pointermove', handleDrawerResize)
-  document.removeEventListener('pointerup', endDrawerResize)
-}
-
-function openFullDetail(): void {
-  const uuid = detailDeviceUuid.value
-  if (!uuid) return
-  detailVisible.value = false
-  void router.push({ name: 'device-detail', params: { deviceId: uuid }, query: { from: 'device-management' } })
 }
 
 async function openTaskWindow(
@@ -1064,17 +981,11 @@ function invertSelection(): void {
 }
 
 const deviceContextMenuItems = computed<NcDataTableContextMenuItem<DeviceListItem>[]>(() => [
-  { key: 'detail', label: '详情', action: ({ row }) => openDetail(row) },
-  {
-    key: 'set-project-phase',
-    label: '设置建设阶段',
-    action: ({ row }) => openClassificationDialog('phase', [row.device_uuid]),
-    disabled: !isFeatureEnabled('capability.devices.write'),
-  },
+  { key: 'detail', label: t('nav.device-archives', '设备档案'), action: ({ row }) => openDetail(row) },
   {
     key: 'set-work-scope-status',
     label: '设置当前工作状态',
-    action: ({ row }) => openClassificationDialog('status', [row.device_uuid]),
+    action: ({ row }) => openClassificationDialog([row.device_uuid]),
     disabled: !isFeatureEnabled('capability.devices.write'),
   },
   {
@@ -1127,7 +1038,7 @@ function openInternalConsole(deviceUuid = selectedUuids.value[0] || ''): void {
 }
 
 function openDeviceFileManager(deviceUuid: string): void {
-  void router.push({ name: 'device-file-manager', query: { device_uuid: deviceUuid } })
+  void router.push({ name: 'device-file-downloads', query: { device_uuid: deviceUuid, view: 'sftp' } })
 }
 
 function openCreate(): void {
@@ -1155,7 +1066,7 @@ function openEditForm(): void {
   writeVisible.value = true
 }
 
-async function openEdit(deviceUuid = detailDeviceUuid.value): Promise<void> {
+async function openEdit(deviceUuid: string): Promise<void> {
   if (!deviceUuid) return
   editLoadGeneration += 1
   const generation = editLoadGeneration
@@ -1360,7 +1271,7 @@ async function saveWrite(): Promise<void> {
 }
 
 async function duplicateSelected(): Promise<void> {
-  const uuid = selectedUuids.value[0] || detailDeviceUuid.value
+  const uuid = selectedUuids.value[0]
   if (!uuid) {
     ElMessage.warning('请先选择设备')
     return
@@ -1401,7 +1312,6 @@ async function duplicateByUuid(deviceUuid: string): Promise<void> {
 }
 
 async function editRow(row: DeviceListItem): Promise<void> {
-  openDetail(row)
   await openEdit(row.device_uuid)
 }
 
@@ -1536,14 +1446,10 @@ async function saveGroupAssignment(): Promise<void> {
   }
 }
 
-function openClassificationDialog(
-  mode: 'phase' | 'status',
-  targets = selectedUuids.value,
-): void {
+function openClassificationDialog(targets: string[]): void {
   if (!targets.length) return
-  classificationMode.value = mode
   classificationTargetUuids.value = [...targets]
-  classificationValue.value = mode === 'phase' ? 'unspecified' : 'included'
+  classificationValue.value = 'included'
   classificationReason.value = ''
   classificationVisible.value = true
 }
@@ -1552,9 +1458,7 @@ async function saveClassification(): Promise<void> {
   if (!classificationTargetUuids.value.length) return
   classificationLoading.value = true
   try {
-    const payload = classificationMode.value === 'phase'
-      ? { device_uuids: classificationTargetUuids.value, project_phase: classificationValue.value as ProjectPhase }
-      : { device_uuids: classificationTargetUuids.value, work_scope_status: classificationValue.value as WorkScopeStatus, reason: classificationReason.value }
+    const payload = { device_uuids: classificationTargetUuids.value, work_scope_status: classificationValue.value as WorkScopeStatus, reason: classificationReason.value }
     const result = await updateDeviceClassification(payload)
     classificationVisible.value = false
     ElMessage.success(`已更新 ${result.updated} 台设备`)
@@ -2009,13 +1913,7 @@ async function saveTerminalSettings(): Promise<void> {
 }
 
 async function requestTerminal(deviceUuid?: string): Promise<void> {
-  const targetUuids = deviceUuid
-    ? [deviceUuid]
-    : selectedUuids.value.length
-      ? [...selectedUuids.value]
-      : detailDeviceUuid.value
-        ? [detailDeviceUuid.value]
-        : []
+  const targetUuids = deviceUuid ? [deviceUuid] : [...selectedUuids.value]
   if (!targetUuids.length) {
     ElMessage.warning('请先选择设备')
     return
@@ -2167,6 +2065,7 @@ function deviceListErrorMessage(cause: unknown): string {
         <el-button :icon="MoreFilled">更多操作</el-button>
         <template #dropdown>
           <el-dropdown-menu>
+            <el-dropdown-item :disabled="selectedUuids.length !== 1 || !isFeatureEnabled('module.task_center')" @click="router.push({ name: 'tasks', query: { create_for_device: selectedUuids[0] } })">创建设备任务</el-dropdown-item>
             <el-dropdown-item :disabled="selectedUuids.length !== 1 || !isFeatureEnabled('module.console')" @click="openInternalConsole()">内置控制台</el-dropdown-item>
             <el-dropdown-item :disabled="!desktopHost || !isFeatureEnabled('capability.devices.desktop_actions')" @click="openTerminalSettings">外部终端配置</el-dropdown-item>
             <el-dropdown-item :disabled="selectedUuids.length !== 1 || !isFeatureEnabled('capability.devices.write')" @click="duplicateSelected">复制设备</el-dropdown-item>
@@ -2260,7 +2159,7 @@ function deviceListErrorMessage(cause: unknown): string {
               </el-tag>
             </el-tooltip>
           </template>
-          <template #cell-actions="{ row }"><el-button link type="primary" :icon="View" @click="openDetail(row)">详情</el-button><el-button link :disabled="!isFeatureEnabled('capability.devices.write')" @click="editRow(row)">编辑</el-button><el-button link :icon="Connection" :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(row.device_uuid)">控制台</el-button><el-button link type="danger" :disabled="!isFeatureEnabled('capability.devices.write')" @click="deleteRows([row.device_uuid])">删除</el-button></template>
+          <template #cell-actions="{ row }"><el-button link type="primary" :icon="View" @click="openDetail(row)">{{ t('nav.device-archives', '设备档案') }}</el-button><el-button link :disabled="!isFeatureEnabled('capability.devices.write')" @click="editRow(row)">编辑</el-button><el-button link :icon="Connection" :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(row.device_uuid)">控制台</el-button><el-button link type="danger" :disabled="!isFeatureEnabled('capability.devices.write')" @click="deleteRows([row.device_uuid])">删除</el-button></template>
         </NcDataTable>
       </div>
       <el-pagination
@@ -2395,19 +2294,6 @@ function deviceListErrorMessage(cause: unknown): string {
       </template>
     </el-dialog>
 
-    <el-drawer v-model="detailVisible" title="设备详情" :size="detailDrawerWidth" class="device-detail-drawer" :class="{ 'is-detail-drawer-dragging': detailDrawerDragging }" @closed="endDrawerResize">
-      <div class="detail-drawer-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整设备详情宽度" :aria-valuenow="detailDrawerWidthPx || defaultDrawerWidth()" :aria-valuemin="drawerMinWidth()" :aria-valuemax="drawerMaxWidth()" @pointerdown="beginDrawerResize" @keydown="handleDrawerResizeKeydown" />
-      <DeviceDetailPanel
-        v-if="detailDeviceUuid"
-        :device-uuid="detailDeviceUuid"
-        mode="drawer"
-        :connection-test="connectionTest"
-        @full-detail="openFullDetail"
-        @edit="openEdit"
-        @terminal="requestTerminal"
-      />
-    </el-drawer>
-
     <el-dialog v-model="terminalLaunchVisible" title="选择外部终端" width="440px">
       <el-radio-group v-model="terminalSettings.terminal_type">
         <el-radio value="securecrt" :disabled="!terminalSettings.securecrt_path">SecureCRT</el-radio>
@@ -2471,12 +2357,12 @@ function deviceListErrorMessage(cause: unknown): string {
           </section>
         </div>
 
-        <section class="form-section full-width"><h3>SSH 隧道</h3><div class="form-grid two-columns">
+        <details class="form-section full-width"><summary>SSH 隧道</summary><div class="form-grid two-columns">
           <div><h4>第一跳</h4><el-form-item label="主机"><el-input v-model="writeForm.tunnel1_host" /></el-form-item><el-form-item label="端口"><el-input-number v-model="writeForm.tunnel1_port" :min="1" :max="65535" /></el-form-item><el-form-item label="用户名"><el-input v-model="writeForm.tunnel1_username" /></el-form-item><el-form-item label="密码"><el-input v-model="writeForm.tunnel1_password" :type="secretVisible.tunnel1_password ? 'text' : 'password'" autocomplete="new-password" :disabled="secretClears.tunnel1_password" :placeholder="writeMode === 'edit' && detail?.tunnel1_secret_configured ? '已配置；留空保留' : ''"><template #suffix><el-button link :icon="secretVisible.tunnel1_password ? Hide : View" :loading="secretRevealLoading.tunnel1_password" aria-label="查看或隐藏第一跳密码" @click="toggleSecretVisibility('tunnel1_password')" /></template></el-input><el-checkbox v-if="writeMode === 'edit' && detail?.tunnel1_secret_configured" :model-value="secretClears.tunnel1_password" @change="setSecretCleared('tunnel1_password', Boolean($event))">清除已保存值</el-checkbox></el-form-item></div>
           <div><h4>第二跳</h4><el-form-item label="主机"><el-input v-model="writeForm.tunnel2_host" /></el-form-item><el-form-item label="端口"><el-input-number v-model="writeForm.tunnel2_port" :min="1" :max="65535" /></el-form-item><el-form-item label="用户名"><el-input v-model="writeForm.tunnel2_username" /></el-form-item><el-form-item label="密码"><el-input v-model="writeForm.tunnel2_password" :type="secretVisible.tunnel2_password ? 'text' : 'password'" autocomplete="new-password" :disabled="secretClears.tunnel2_password" :placeholder="writeMode === 'edit' && detail?.tunnel2_secret_configured ? '已配置；留空保留' : ''"><template #suffix><el-button link :icon="secretVisible.tunnel2_password ? Hide : View" :loading="secretRevealLoading.tunnel2_password" aria-label="查看或隐藏第二跳密码" @click="toggleSecretVisibility('tunnel2_password')" /></template></el-input><el-checkbox v-if="writeMode === 'edit' && detail?.tunnel2_secret_configured" :model-value="secretClears.tunnel2_password" @change="setSecretCleared('tunnel2_password', Boolean($event))">清除已保存值</el-checkbox></el-form-item></div>
-        </div></section>
+        </div></details>
 
-        <section class="form-section full-width"><h3>SNMP</h3><div class="form-grid two-columns">
+        <details class="form-section full-width"><summary>SNMP</summary><div class="form-grid two-columns">
           <div>
             <el-form-item label="启用"><el-checkbox v-model="writeForm.snmp_enabled">SNMP</el-checkbox><el-checkbox v-model="writeForm.snmp_v1_enabled">v1</el-checkbox><el-checkbox v-model="writeForm.snmp_v2c_enabled">v2c</el-checkbox></el-form-item>
             <el-form-item label="端口"><el-input-number v-model="writeForm.snmp_port" :min="1" :max="65535" /></el-form-item>
@@ -2484,7 +2370,7 @@ function deviceListErrorMessage(cause: unknown): string {
             <el-form-item label="重试"><el-input-number v-model="writeForm.snmp_retries" :min="0" :max="10" /></el-form-item>
             <el-form-item label="只读团体字"><el-input v-model="writeForm.snmp_ro_community" :type="secretVisible.snmp_ro_community ? 'text' : 'password'" autocomplete="new-password" :disabled="secretClears.snmp_ro_community" :placeholder="writeMode === 'edit' && detail?.snmp_ro_secret_configured ? '已配置；留空保留' : ''"><template #suffix><el-button link :icon="secretVisible.snmp_ro_community ? Hide : View" :loading="secretRevealLoading.snmp_ro_community" aria-label="查看或隐藏 SNMP 团体字" @click="toggleSecretVisibility('snmp_ro_community')" /></template></el-input><el-checkbox v-if="writeMode === 'edit' && detail?.snmp_ro_secret_configured" :model-value="secretClears.snmp_ro_community" @change="setSecretCleared('snmp_ro_community', Boolean($event))">清除已保存值</el-checkbox></el-form-item>
           </div>
-        </div></section>
+        </div></details>
       </el-form>
       <template #footer><div class="write-footer"><div class="write-test-actions"><el-select v-model="writeTestProtocol" style="width:120px"><el-option v-for="protocol in availableWriteTestProtocols" :key="protocol" :label="protocol" :value="protocol" /></el-select><el-tooltip :content="writeConnectionDisabledReason" :disabled="!writeConnectionDisabledReason"><span><el-button data-testid="form-connection-test" :icon="Connection" :loading="writeConnectionBusy" :disabled="!!writeConnectionDisabledReason" @click="testWriteConnection">测试表单连接</el-button></span></el-tooltip><span v-if="writeConnectionDisabledReason && !writeConnectionBusy" data-testid="form-connection-disabled-reason" class="field-warning">{{ writeConnectionDisabledReason }}</span><el-button v-if="writeConnectionTest" data-testid="form-connection-task" plain @click="openWriteConnectionTestTask">打开任务中心</el-button></div><div><el-button data-testid="device-form-cancel" @click="cancelWriteDialog">取消</el-button><el-button data-testid="device-save" type="primary" :loading="writeLoading" :disabled="editingProfileLoading || !isFeatureEnabled('capability.devices.write')" @click="saveWrite">保存</el-button></div></div></template>
     </el-dialog>
@@ -2509,21 +2395,14 @@ function deviceListErrorMessage(cause: unknown): string {
       <template #footer><el-button @click="groupAssignVisible = false">取消</el-button><el-button type="primary" :disabled="!isFeatureEnabled('capability.devices.write')" @click="saveGroupAssignment">确认</el-button></template>
     </el-dialog>
 
-    <el-dialog v-model="classificationVisible" :title="classificationMode === 'phase' ? '设置建设阶段' : '设置当前工作状态'" width="480px">
+    <el-dialog v-model="classificationVisible" title="设置当前工作状态" width="480px">
       <p>已选择 {{ classificationTargetUuids.length }} 台设备</p>
-      <el-select v-if="classificationMode === 'phase'" v-model="classificationValue" style="width:100%">
-        <el-option label="一期" value="phase_1" /><el-option label="二期" value="phase_2" />
-        <el-option label="三期" value="phase_3" /><el-option label="其他" value="other" />
-        <el-option label="未指定" value="unspecified" />
-      </el-select>
-      <template v-else>
         <el-select v-model="classificationValue" style="width:100%">
           <el-option label="参与当前调试" value="included" />
           <el-option label="暂不参与" value="excluded" />
         </el-select>
         <el-input v-model="classificationReason" type="textarea" :rows="3" maxlength="1000" show-word-limit placeholder="调整原因（可选）" class="classification-reason" />
         <el-alert :title="classificationValue === 'included' ? '设备将进入默认设备列表，并参与当前自动调试和采集任务候选。' : '设备将退出默认设备列表和自动任务候选范围，但不会被删除，历史数据、凭据和设备关联均会保留。'" type="info" :closable="false" show-icon />
-      </template>
       <template #footer><el-button @click="classificationVisible = false">取消</el-button><el-button type="primary" :loading="classificationLoading" @click="saveClassification">确认设置</el-button></template>
     </el-dialog>
 
@@ -2659,10 +2538,6 @@ function deviceListErrorMessage(cause: unknown): string {
 .table-card strong, .table-card small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .table-card small { margin-top: 4px; color: var(--nc-text-tertiary); }
 .detail-body { min-height: 240px; }
-:global(.device-detail-drawer .el-drawer__body) { display: flex; min-height: 0; flex-direction: column; overflow: hidden; }
-.detail-drawer-resizer { position: absolute; z-index: 2; top: 0; bottom: 0; left: 0; width: 8px; cursor: col-resize; }
-.detail-drawer-resizer:hover { background: var(--el-color-primary-light-8); }
-.is-detail-drawer-dragging, .is-detail-drawer-dragging * { user-select: none; }
 .detail-section { margin-top: 22px; }
 .detail-section h3 { margin-bottom: 11px; font-size: 15px; }
 .action-row { display: flex; flex-wrap: wrap; gap: 9px; margin-bottom: 12px; }
@@ -2676,6 +2551,8 @@ function deviceListErrorMessage(cause: unknown): string {
 .form-grid.two-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .form-section { padding: 14px; border: 1px solid var(--el-border-color-lighter); border-radius: 8px; }
 .form-section.full-width { margin-top: 14px; }
+.form-section summary { cursor: pointer; font-weight: 600; }
+.form-section[open] summary { margin-bottom: 14px; }
 .form-section h3, .form-section h4 { margin: 0 0 14px; }
 .terminal-settings-form { margin-top: 18px; }
 .field-warning { margin-left: 10px; color: var(--el-color-warning); font-size: 12px; }

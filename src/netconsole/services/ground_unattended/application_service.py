@@ -1185,7 +1185,7 @@ class GroundUnattendedApplicationService:
                                          queried_start=start.isoformat(), queried_end=end.isoformat())
         # Keep the requested playback boundary exact for events and charts while
         # retaining enough preceding Ping samples for the 60-minute statistics.
-        series_start = min(start, end - timedelta(hours=1))
+        series_start = start if data_mode == "HISTORICAL_PLAYBACK" else min(start, end - timedelta(hours=1))
         # Heartbeat samples are persisted in the resident stream. Older
         # unattended archives only contain the run context and Syslog/MESH
         # records, so querying that archive run directly incorrectly returns
@@ -1582,33 +1582,45 @@ class GroundUnattendedApplicationService:
             "USER_STOP_AND_ARCHIVE" if archive else "USER_NORMAL_STOP"
         )
         stop_reason = "用户请求停止并归档" if archive else "用户请求正常停止"
-        operation, created = self.repository.create_active_operation_if_absent(
-            {
-                "operation_id": operation_id,
-                "site_id": self.site_id,
-                "run_id": run_id,
-                "operation_type": "STOP_AND_ARCHIVE" if archive else "STOP",
-                "operation_state": "PENDING",
-                "operation_stage": "STOP_REQUESTED",
-                "progress_percent": 0,
-                "message": (
-                    "停止并归档请求已提交"
-                    if archive
-                    else "正常停止请求已提交"
-                ),
-                "stop_trigger": stop_trigger,
-                "stop_reason": stop_reason,
-                "requested_by": "local_user",
-                "request_id": request_id,
-                "previous_state": str(run.get("state") or ""),
-                "next_state": "STOPPING",
-                "triggered_at": now,
-                "started_at": now,
-                "updated_at": now,
-            },
-            run_state="STOPPING",
-            requested_action="stop_and_archive" if archive else "stop",
-        )
+        values = {
+            "operation_id": operation_id,
+            "site_id": self.site_id,
+            "run_id": run_id,
+            "operation_type": "STOP_AND_ARCHIVE" if archive else "STOP",
+            "operation_state": "PENDING",
+            "operation_stage": "STOP_REQUESTED",
+            "progress_percent": 0,
+            "message": (
+                "停止并归档请求已提交"
+                if archive
+                else "正常停止请求已提交"
+            ),
+            "stop_trigger": stop_trigger,
+            "stop_reason": stop_reason,
+            "requested_by": "local_user",
+            "request_id": request_id,
+            "previous_state": str(run.get("state") or ""),
+            "next_state": "STOPPING",
+            "triggered_at": now,
+            "started_at": now,
+            "updated_at": now,
+        }
+        try:
+            operation, created = self.repository.create_active_operation_if_absent(
+                values,
+                run_state="STOPPING",
+                requested_action="stop_and_archive" if archive else "stop",
+            )
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) not in (
+                sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+            ):
+                raise
+            raise GroundUnattendedError(
+                "GROUND_STOP_STORAGE_BUSY",
+                "数据正在写入，停止请求尚未受理，请稍后重试。",
+                status_code=503,
+            ) from exc
         if not created:
             return GroundActionResponseDTO(
                 state="STOPPING",
@@ -1961,7 +1973,8 @@ class GroundUnattendedApplicationService:
         ):
             receiver = getattr(self.supervisor, "syslog_receiver", None)
             health = receiver.health_snapshot() if receiver is not None else {}
-            if not str(health.get("tcp_listen_address") or ""):
+            expected_listener = f"{profile.syslog_server_ip}:{profile.syslog_server_port}"
+            if health.get("tcp_listen_address") != expected_listener:
                 raise GroundUnattendedError(
                     "SYSLOG_TCP_RECEIVER_NOT_READY",
                     "TCP Syslog 监听器尚未启动；请在选择 TCP 后启动新的无人值守运行",

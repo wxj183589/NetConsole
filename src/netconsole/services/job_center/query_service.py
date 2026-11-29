@@ -50,7 +50,6 @@ from netconsole.services.network_tools.job_handlers import (
 )
 from netconsole.services.job_center.web_export_event_safety import redact_web_task_text
 from netconsole.services.device_task_service import DEVICE_TASK_OWNER, DEVICE_TASK_TYPE
-from netconsole.services.job_center.task_authority_index import TaskAuthorityIndex
 from netconsole.services.job_center.artifact_reconciliation import (
     ArtifactReconciliationService,
     ArtifactTaskBinding,
@@ -173,6 +172,19 @@ class JobCenterQueryService:
     """Web 任务中心的 SQLite 只读查询边界。"""
 
     _ACTIVE_STATES = {"PENDING", "STARTING", "RUNNING", "STOPPING"}
+    _DEVICE_TASK_TYPES_BY_OWNER = {
+        "web_device_task_center": ("device_maintenance_collection",),
+        "web_device_management": (
+            "device_connection_test", "device_detail_collect",
+            "device_optical_refresh", "device_diagnostic_download",
+        ),
+        "web_config_collection": (
+            "config_web_snapshot_fetch", "config_compare_latest_snapshots",
+            "config_compare_latest_running_between_devices", "config_compare_snapshot_pair",
+        ),
+        "web_file_management": ("file_management_download", "device_sftp_enable"),
+        "terminal_sftp": ("terminal_sftp_transfer",),
+    }
 
     def __init__(
         self,
@@ -183,7 +195,6 @@ class JobCenterQueryService:
         self.paths = paths
         self._config_cancel_capability = config_cancel_capability
         self._artifact_reconciliation = ArtifactReconciliationService(paths)
-        self._task_authority_index = TaskAuthorityIndex(paths)
 
     def current_site_id(self, default: str = "demo") -> str:
         try:
@@ -201,41 +212,8 @@ class JobCenterQueryService:
         search: str = "",
         warning_only: bool = False,
         limit: int = 500,
-        include_tasks_from_other_sites: bool = False,
-    ) -> list[JobCenterTaskDTO]:
-        tasks = self._list_site_tasks(
-            site_id,
-            statuses=statuses,
-            search=search,
-            warning_only=warning_only,
-            limit=limit,
-        )
-        if not include_tasks_from_other_sites:
-            return tasks
-        current_site = self._validated_site_id(site_id)
-        for other_site in sorted(self._task_authority_index.sites() - {current_site}):
-            tasks.extend(
-                task
-                for task in self._list_site_tasks(
-                    other_site,
-                    statuses=statuses,
-                    search=search,
-                    warning_only=warning_only,
-                    limit=limit,
-                )
-                if self._task_authority_index.resolve(task.id) == other_site
-            )
-        tasks.sort(key=lambda item: (item.updated_time, item.id), reverse=True)
-        return tasks[: max(1, min(int(limit), 1000))]
-
-    def _list_site_tasks(
-        self,
-        site_id: str,
-        *,
-        statuses: set[str] | None,
-        search: str,
-        warning_only: bool,
-        limit: int,
+        offset: int = 0,
+        device_only: bool = False,
     ) -> list[JobCenterTaskDTO]:
         db_path = self._db_path(site_id)
         if not db_path.is_file():
@@ -243,19 +221,18 @@ class JobCenterQueryService:
         with closing(self._connect(db_path)) as conn:
             if not self._table_exists(conn, "task_snapshots"):
                 return []
+            statement, params = self._visible_tasks_query(conn, device_only=device_only)
+            params.extend((max(1, min(int(limit), 1000)), max(0, int(offset))))
             rows = conn.execute(
-                self._task_select(conn, detail=False)
-                + (
-                    " WHERE task.dismissed_at = ''"
-                    if self._column_exists(conn, "task_snapshots", "dismissed_at")
-                    else ""
-                )
-                + " ORDER BY task.updated_time DESC, task.task_id DESC LIMIT ?",
-                (max(1, min(int(limit), 1000)),),
+                statement + " ORDER BY task.updated_time DESC, task.task_id DESC LIMIT ? OFFSET ?",
+                params,
             ).fetchall()
         values = [dict(row) for row in rows]
         self._hydrate_result_references(db_path, values, include_result=False)
-        tasks = [self._task_from_row(row) for row in values if not (row.get("owner") == "terminal_sftp" and row.get("task_type") == "terminal_sftp_transfer")]
+        tasks = [
+            self._task_from_row(row) for row in values
+            if device_only or (row.get("owner"), row.get("task_type")) != ("terminal_sftp", "terminal_sftp_transfer")
+        ]
         normalized_statuses = {str(value).upper() for value in statuses or set() if value}
         if normalized_statuses:
             tasks = [task for task in tasks if task.status.upper() in normalized_statuses]
@@ -266,8 +243,27 @@ class JobCenterQueryService:
             tasks = [task for task in tasks if keyword in self._search_text(task)]
         return tasks
 
-    def get_task(self, site_id: str, task_id: str) -> JobCenterTaskDTO | None:
-        db_path = self._db_path(site_id, task_id)
+    def _visible_tasks_query(
+        self, conn: sqlite3.Connection, *, device_only: bool,
+    ) -> tuple[str, list[object]]:
+        clauses = []
+        params: list[object] = []
+        if self._column_exists(conn, "task_snapshots", "dismissed_at"):
+            clauses.append("task.dismissed_at = ''")
+        if device_only:
+            pairs = [
+                (owner, task_type)
+                for owner, task_types in self._DEVICE_TASK_TYPES_BY_OWNER.items()
+                for task_type in task_types
+            ]
+            placeholders = ", ".join("(?, ?)" for _ in pairs)
+            clauses.append(f"(task.owner, task.task_type) IN (VALUES {placeholders})")
+            params.extend(value for pair in pairs for value in pair)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        return self._task_select(conn, detail=False) + where, params
+
+    def get_task(self, site_id: str, task_id: str, *, device_only: bool = False) -> JobCenterTaskDTO | None:
+        db_path = self._db_path(site_id)
         if not db_path.is_file():
             return None
         with closing(self._connect(db_path)) as conn:
@@ -280,6 +276,8 @@ class JobCenterQueryService:
             if row is None:
                 return None
             values = dict(row)
+            if device_only and values.get("task_type") not in self._DEVICE_TASK_TYPES_BY_OWNER.get(values.get("owner"), ()):
+                return None
             progress_rows: list[dict[str, object]] = []
             if self._table_exists(conn, "task_events"):
                 progress_rows = [
@@ -387,15 +385,36 @@ class JobCenterQueryService:
             for row in values
         ]
 
-    def get_summary(self, site_id: str) -> JobCenterSummaryDTO:
-        tasks = self.list_tasks(
-            site_id, limit=1000, include_tasks_from_other_sites=True
-        )
+    def get_summary(self, site_id: str, *, device_only: bool = False) -> JobCenterSummaryDTO:
+        if device_only:
+            summary = JobCenterSummaryDTO()
+            db_path = self._db_path(site_id)
+            if not db_path.is_file():
+                return summary
+            with closing(self._connect(db_path)) as conn:
+                if not self._table_exists(conn, "task_snapshots"):
+                    return summary
+                statement, params = self._visible_tasks_query(conn, device_only=True)
+                cursor = conn.execute(statement, params)
+                while rows := cursor.fetchmany(256):
+                    values = [dict(row) for row in rows]
+                    self._hydrate_result_references(db_path, values, include_result=False)
+                    batch = self._summarize_tasks([self._task_from_row(row) for row in values], device_only=True)
+                    for field, count in batch.model_dump().items():
+                        setattr(summary, field, getattr(summary, field) + count)
+            return summary
+        return self._summarize_tasks(self.list_tasks(site_id, limit=1000))
+
+    def _summarize_tasks(self, tasks: list[JobCenterTaskDTO], *, device_only: bool = False) -> JobCenterSummaryDTO:
         return JobCenterSummaryDTO(
             total=len(tasks),
             active=sum(task.status.upper() in self._ACTIVE_STATES for task in tasks),
-            completed=sum(task.status.upper() == "COMPLETED" for task in tasks),
-            failed=sum(task.status.upper() == "FAILED" for task in tasks),
+            completed=sum(
+                task.status.upper() == "COMPLETED"
+                and (not device_only or task.business_status not in {"FAILED", "PARTIAL_SUCCESS", "WARNING", "NO_EFFECTIVE_TARGET"})
+                for task in tasks
+            ),
+            failed=sum(task.status == "FAILED" or (device_only and task.business_status == "FAILED") for task in tasks),
             warning=sum(task.has_warning for task in tasks),
             unacknowledged_failed=sum(
                 task.status.upper() == "FAILED" and not task.acknowledged_at
@@ -407,7 +426,7 @@ class JobCenterQueryService:
         )
 
     def get_logs(self, site_id: str, task_id: str, *, tail: int = 300) -> JobCenterLogTailDTO | None:
-        db_path = self._db_path(site_id, task_id)
+        db_path = self._db_path(site_id)
         if not db_path.is_file():
             return None
         with closing(self._connect(db_path)) as conn:
@@ -454,21 +473,8 @@ class JobCenterQueryService:
         )
         return JobCenterLogTailDTO(task_id=task_id, lines=lines, message=message)
 
-    def _db_path(self, site_id: str, task_id: str = "") -> Path:
-        selected = self._validated_site_id(site_id)
-        selected_path = self.paths.site_tasks_db_path(selected)
-        if not task_id:
-            return selected_path
-        # The authority index is the cross-site routing boundary.  The old
-        # path first opened the selected tasks.db and issued a point lookup for
-        # every detail/log request, then consulted this index only on a miss.
-        # That made normal Job Center reads pay an avoidable second SQLite
-        # connection and schema probe.  A missing index entry still means the
-        # caller's selected site is authoritative, preserving legacy fixtures.
-        mapped_site = self._task_authority_index.resolve(task_id)
-        if mapped_site and mapped_site != selected:
-            return self.paths.site_tasks_db_path(self._validated_site_id(mapped_site))
-        return selected_path
+    def _db_path(self, site_id: str) -> Path:
+        return self.paths.site_tasks_db_path(self._validated_site_id(site_id))
 
     def _validated_site_id(self, site_id: str) -> str:
         return SiteManager(self.paths).validate_site_name(str(site_id or "demo"))
@@ -1160,7 +1166,7 @@ class JobCenterQueryService:
                 name,
                 result.get("size") or result.get("size_bytes"),
                 f"/api/config-collection/artifacts/{artifact_id}",
-                sha256=result.get("sha256"),
+                sha256=result.get("sha256") or result.get("hash"),
             )
         if owner == "web_file_management" and task_type == "file_management_download" and result.get("name"):
             name = JobCenterQueryService._artifact_display_name(result["name"])

@@ -778,6 +778,26 @@ def test_user_stop_intent_is_persisted_before_supervisor_command_runs(
     assert operation is not None and operation["previous_state"] == "RUNNING"
 
 
+def test_stop_reports_sqlite_contention_without_enqueuing(tmp_path: Path, monkeypatch) -> None:
+    supervisor, repository, _mesh = _supervisor(tmp_path)
+    service = GroundUnattendedApplicationService(
+        supervisor.paths, site_id="site-a", repository=repository,
+        supervisor=supervisor, base_query=_BaseQuery(),  # type: ignore[arg-type]
+    )
+    def locked(*args, **kwargs):
+        error = sqlite3.OperationalError("database is locked")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repository, "create_active_operation_if_absent", locked)
+        with pytest.raises(GroundUnattendedError, match="停止请求尚未受理") as caught:
+            service.stop("site-a", archive=False)
+    assert caught.value.status_code == 503
+    assert not supervisor._commands
+    assert service.stop("site-a", archive=False).state == "STOPPING"
+
+
 def test_concurrent_stop_requests_share_one_durable_operation(tmp_path: Path) -> None:
     supervisor, repository, _mesh = _supervisor(tmp_path)
     service = GroundUnattendedApplicationService(

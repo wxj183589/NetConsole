@@ -209,7 +209,10 @@ def config_web_export_diff(context: JobContext) -> dict[str, object]:
     right_id = int(context.params.get("right_snapshot_id") or 0)
     repository.get(left_id)
     repository.get(right_id)
-    artifact_id, output_path, display_name = _artifact_target(context, ".diff", "配置差异")
+    export_format = str(context.params.get("export_format") or "diff")
+    suffix = {"diff": ".diff", "txt": ".txt", "json": ".json", "versions": ".json"}[export_format]
+    title = "配置版本" if export_format == "versions" else "配置差异"
+    artifact_id, output_path, display_name = _artifact_target(context, suffix, title)
     spec = config_diff_text_spec(
         output_path,
         db_path=str(context.params.get("db_path") or ""),
@@ -218,6 +221,7 @@ def config_web_export_diff(context: JobContext) -> dict[str, object]:
         data_root=context.paths.data_root,
         left_snapshot_id=left_id,
         right_snapshot_id=right_id,
+        export_format=export_format,
         title="导出配置差异",
         open_dir_on_success=False,
     )
@@ -277,7 +281,8 @@ def _run_export(context: JobContext, job, artifact_id: str, output_path: Path, d
     job_path = runtime_dir / f"{job.job_id}.json"
     cancel_path = runtime_dir / f"{job.job_id}.cancel"
     tmp_path = output_path.with_suffix(f"{output_path.suffix}.tmp")
-    manifest_path = output_path.parent / f"{artifact_id}.json"
+    manifest_suffix = ".artifact.json" if output_path.suffix == ".json" else ".json"
+    manifest_path = output_path.parent / f"{artifact_id}{manifest_suffix}"
     manifest_tmp = manifest_path.with_suffix(".json.tmp")
     runtime_job = job.with_runtime_paths(tmp_path=str(tmp_path), cancel_path=str(cancel_path))
     completed = False

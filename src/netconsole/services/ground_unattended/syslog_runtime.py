@@ -291,8 +291,11 @@ class RawCompressionWorker:
                     try:
                         self._compress(values, path)
                         break
-                    except Exception:
-                        if attempt == 2:
+                    except Exception as exc:
+                        sqlite_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                        if attempt == 2 or (
+                            self._stop.is_set() and sqlite_code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+                        ):
                             raise
                         self._stop.wait(0.05 * (attempt + 1))
             except Exception as exc:  # pragma: no cover - defensive worker boundary
@@ -411,6 +414,7 @@ class RawCompressionWorker:
                 code=code,
                 message=message,
                 details=details,
+                busy_timeout_ms=500,
             )
         except Exception:
             pass
@@ -505,13 +509,6 @@ class RawStreamWriter:
     def open_file_count(self) -> int:
         with self._files_lock:
             return len(self._files)
-
-    @property
-    def file_checkpoints(self) -> dict[str, int]:
-        with self._files_lock:
-            return {
-                current.file_id: current.record_count for current in self._files.values()
-            }
 
     @property
     def current_file(self) -> str:
@@ -1143,6 +1140,7 @@ class SyslogUdpReceiver:
         self._projection_error = ""
         self._timeline_batch: list[dict[str, Any]] = []
         self._raw_checkpoints: dict[str, int] = {}
+        self._parsed_through: dict[str, int] = {}
         self._event_batch_size = 100
         self._event_batch_interval = 1.0
         self._last_batch_at = time.monotonic()
@@ -1169,7 +1167,7 @@ class SyslogUdpReceiver:
         self._disk_spool_path: Path | None = None
         self._parser_spool_path: Path | None = None
         self._spool_dir: Path | None = None
-        self._disk_spool_lock = threading.Lock()
+        self._disk_spool_lock = threading.RLock()
         self._disk_spool_handle: Any | None = None
         self._parser_spool_handle: Any | None = None
         self._disk_spool_read_handle: Any | None = None
@@ -1275,6 +1273,8 @@ class SyslogUdpReceiver:
         self._position_engine = PositionEngine()
         self._position_engine.restore(self.repository.list_syslog_position_states())
         self._position_batch = {}
+        self._parsed_through.clear()
+        self._raw_checkpoints.clear()
         self._position_update_count = 0
         self._position_duplicate_count = 0
         self._position_out_of_order_count = 0
@@ -1440,7 +1440,6 @@ class SyslogUdpReceiver:
         writer_finished = writer_thread is None or not writer_thread.is_alive()
         closed_file_count = 0
         if writer_finished and self._writer is not None:
-            self._raw_checkpoints.update(self._writer.file_checkpoints)
             closed_file_count = self._writer.close()
             metadata_flushed = self._writer.flush_metadata(
                 timeout=max(0.0, deadline - time.monotonic())
@@ -1477,6 +1476,9 @@ class SyslogUdpReceiver:
                 "alive_thread_names": alive,
                 "queue_empty": self._queue.empty(),
                 "queue_length": self._queue.qsize(),
+                "parser_queue_length": self._parser_queue.qsize(),
+                "parser_spool_count": self._parser_spool_count,
+                "database_pending_count": len(self._event_batch),
                 "closed_file_count": closed_file_count,
                 "received_count": self._received_count,
                 "dropped_count": self._dropped_count,
@@ -2045,8 +2047,6 @@ class SyslogUdpReceiver:
                 self._written_count += 1
                 self._last_write_time = envelope.receive_time
                 self._raw_file_size = self._raw_file_size_for(file_id)
-                self._raw_checkpoints[file_id] = line_number
-                # Blocking here is intentional backpressure: the raw write has completed.
                 persisted = _PersistedEnvelope(
                     envelope,
                     record,
@@ -2054,9 +2054,13 @@ class SyslogUdpReceiver:
                     line_number,
                     raw_persist_time,
                 )
-                try:
-                    self._parser_queue.put_nowait(persisted)
-                except queue.Full:
+                with self._disk_spool_lock:
+                    if not self._parser_spool_count:
+                        try:
+                            self._parser_queue.put_nowait(persisted)
+                            continue
+                        except queue.Full:
+                            pass
                     self._spool_persisted(persisted)
             except Exception as exc:
                 self._last_error = f"{exc.__class__.__name__}: {exc}"
@@ -2137,7 +2141,7 @@ class SyslogUdpReceiver:
             if not line:
                 return None
             self._parser_spool_read_offset = handle.tell()
-        self._parser_spool_count = max(0, self._parser_spool_count - 1)
+            self._parser_spool_count = max(0, self._parser_spool_count - 1)
         try:
             value = json.loads(line)
             env = value["envelope"]
@@ -2159,11 +2163,18 @@ class SyslogUdpReceiver:
             return None
 
     def _process_loop(self) -> None:
-        while not self._stop.is_set() or not self._parser_queue.empty() or self._parser_spool_count:
-            # Consume disk backlog immediately; waiting on an empty memory
-            # queue first throttles spool recovery to only a few records/sec.
-            from_memory = False
-            persisted = self._next_parser_spooled()
+        while (
+            not self._stop.is_set()
+            or (self._writer_thread is not None and self._writer_thread.is_alive())
+            or not self._parser_queue.empty()
+            or self._parser_spool_count
+        ):
+            from_memory = True
+            try:
+                persisted = self._parser_queue.get_nowait()
+            except queue.Empty:
+                from_memory = False
+                persisted = self._next_parser_spooled()
             if persisted is None:
                 from_memory = True
                 try:
@@ -2173,6 +2184,7 @@ class SyslogUdpReceiver:
                     continue
             try:
                 self._process(persisted.envelope, persisted)
+                self._checkpoint_parsed_record(persisted)
                 self._parsed_count += 1
             except Exception as exc:
                 self._last_error = f"{exc.__class__.__name__}: {exc}"
@@ -2198,10 +2210,18 @@ class SyslogUdpReceiver:
                 break
             try:
                 self._process(persisted.envelope, persisted)
+                self._checkpoint_parsed_record(persisted)
                 self._parsed_count += 1
             finally:
                 self._forget_pending(persisted.envelope)
                 self._parser_queue.task_done()
+
+    def _checkpoint_parsed_record(self, persisted: _PersistedEnvelope) -> None:
+        file_id = persisted.raw_file_id
+        line_number = persisted.raw_line_number
+        if line_number == self._parsed_through.get(file_id, 0) + 1:
+            self._parsed_through[file_id] = line_number
+            self._raw_checkpoints[file_id] = line_number
 
     def _build_raw_record(
         self, envelope: UdpEnvelope
@@ -2399,7 +2419,6 @@ class SyslogUdpReceiver:
             self._written_count += 1
             self._last_write_time = envelope.receive_time
             self._raw_file_size = self._raw_file_size_for(file_id)
-            self._raw_checkpoints[file_id] = line_number
         else:
             record = persisted.record
             file_id = persisted.raw_file_id
@@ -2799,31 +2818,25 @@ class SyslogUdpReceiver:
                     if parse_to_commit is not None:
                         pending_parse_to_commit.append(parse_to_commit)
             event["details"] = details
+        event_details_by_record = {}
+        for event in events:
+            key = (str(event.get("raw_file_id") or ""), event.get("raw_line_number"))
+            event_details_by_record.setdefault(key, event["details"])
         for item in timeline:
             details = dict(item.get("details") or {})
             raw_file_id = str(details.get("raw_file_id") or "")
-            raw_line_number = details.get("raw_line_number")
-            for event in events:
-                if (
-                    raw_file_id
-                    and raw_file_id == str(event.get("raw_file_id") or "")
-                    and raw_line_number == event.get("raw_line_number")
-                ):
-                    event_details = dict(event.get("details") or {})
-                    details.update(
-                        {
-                            key: event_details[key]
-                            for key in (
-                                "raw_persist_time",
-                                "parse_complete_time",
-                                "position_commit_time",
-                                "position_latency_ms",
-                            )
-                            if key in event_details
-                        }
-                    )
-                    item["details"] = details
-                    break
+            if not raw_file_id:
+                continue
+            event_details = event_details_by_record.get((raw_file_id, details.get("raw_line_number")))
+            if event_details is not None:
+                details.update(
+                    {
+                        key: event_details[key]
+                        for key in ("raw_persist_time", "parse_complete_time", "position_commit_time", "position_latency_ms")
+                        if key in event_details
+                    }
+                )
+                item["details"] = details
         for device_uuid, state in position_states.items():
             event_source = str(state.get("last_event_time_source") or "")
             latency = _position_latency_ms(

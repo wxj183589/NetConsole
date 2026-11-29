@@ -501,6 +501,19 @@ def test_group_totals_count_site_devices_including_excluded_and_update_on_move(t
     assert client.get("/api/device-management/groups/totals").json() == {"total": 2, "ungrouped": 1}
 
 
+def test_operations_overview_only_counts_current_inventory_and_scoped_test_results(tmp_path: Path) -> None:
+    client, service, _adapter, _devices, _facts, mr, _sw = _fixture(tmp_path)
+    repo = service.task_service.repository("demo")
+    repo.save(_task("overview-connected", str(mr.device_uuid), success=True))
+    repo.save(_task("overview-removed", "removed-device", success=False))
+    result = client.get("/api/device-management/connection-overview")
+    assert result.status_code == 200
+    assert result.json() == {
+        "site_id": "demo", "total": 2, "reachable": 1, "unreachable": 0,
+        "testing": 0, "error": 0, "unknown": 1,
+    }
+
+
 def test_group_count_includes_excluded_and_updates_after_move(tmp_path: Path) -> None:
     client, _service, _adapter, devices, _facts, mr, sw = _fixture(tmp_path)
     excluded = devices.get_by_uuid(str(sw.device_uuid))
@@ -1745,6 +1758,35 @@ def test_connection_worker_reuses_existing_ssh_and_snmp_services_without_real_ne
     assert "private-community" not in str(snmp)
 
 
+def test_connection_worker_propagates_cancellation_from_device_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _client, service, _adapter, _devices, _facts, mr, _sw = _fixture(tmp_path)
+    cancelled = False
+
+    def cancel_during_connection(_device: Device, **kwargs):
+        nonlocal cancelled
+        assert kwargs["check_cancelled"] is not None
+        cancelled = True
+        kwargs["check_cancelled"]()
+
+    monkeypatch.setattr(
+        "netconsole.services.netmiko_connection.test_device_connection",
+        cancel_during_connection,
+    )
+    context = JobContext(
+        "job-ssh-cancelled",
+        DEVICE_CONNECTION_TEST_TASK_TYPE,
+        {"site_name": "demo", "device_uuid": mr.device_uuid, "protocol": "SSH"},
+        None,
+        lambda: cancelled,
+        service.paths,
+    )
+
+    with pytest.raises(BackgroundTaskCancelled):
+        run_device_connection_test(context)
+
+
 @pytest.mark.parametrize(
     ("status", "error_type", "method", "expected_category"),
     [
@@ -2261,6 +2303,9 @@ def test_edit_form_connection_test_resolves_saved_or_ephemeral_secret_without_wr
             adapter.take_bootstrap(job.job_id) if bootstrap is None else bootstrap,
         )
         run_device_connection_test(context)  # type: ignore[arg-type]
+
+        # The capturing adapter executes the worker inline, outside LocalProcessAdapter.
+        adapter.tasks.complete(job.job_id, 0)
 
     cleared = client.post(
         "/api/device-management/connection-tests/form",

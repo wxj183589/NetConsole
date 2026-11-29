@@ -362,7 +362,7 @@ try {
     process.stdout.write(`Log Root: ${resolve(isolatedRuntime.dataRoot, 'runtime', 'logs')}\n`)
     process.stdout.write(`Temporary Root: ${resolve(isolatedRuntime.dataRoot, 'runtime', 'temp')}\n`)
   } else if (realDev) {
-    process.stdout.write('DataRoot: D:\\NetConsoleData-dev\n')
+    process.stdout.write(`DataRoot: ${realDevDataRoot}\n`)
     process.stdout.write(`Site: ${realDevSiteId}\n`)
     process.stdout.write(`RuntimeRoot: ${realDevRuntimeRoot}\n`)
     process.stdout.write('SiteDataMode: READ_ONLY (business playback)\n')

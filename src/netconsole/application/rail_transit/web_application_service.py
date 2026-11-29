@@ -2901,7 +2901,8 @@ class RailTransitWebApplicationService:
         return self._open_artifact(site_id, artifact_id, "vehicle_mr_mapping_template")
 
     def start_ground_history_export(
-        self, site_id: str, *, filters: dict[str, object],
+        self, site_id: str, *, filters: dict[str, object], output_format: str = "csv",
+        raw_records: bool = False, target_ip: str = "",
     ) -> RailTransitTaskDTO:
         from netconsole.services.ground_unattended.history_query import GroundHistoryQueryService
 
@@ -2912,18 +2913,34 @@ class RailTransitWebApplicationService:
             GroundHistoryQueryService.validate_filters(**filters)
         except ValueError as exc:
             raise RailTransitWebError("INVALID_HISTORY_FILTER", str(exc)) from exc
+        if output_format not in {"csv", "json", "syslog_zip"}:
+            raise RailTransitWebError("INVALID_HISTORY_FORMAT", "历史导出格式无效")
+        if raw_records and (
+            output_format == "syslog_zip" or not filters.get("run_id")
+            or filters.get("data_type") not in {"heartbeat", "quick_ping", "syslog_parsed"}
+            or filters.get("mr_role") or filters.get("event_type")
+            or (target_ip and filters.get("data_type") != "quick_ping")
+        ):
+            raise RailTransitWebError("INVALID_HISTORY_FILTER", "原始记录导出需要指定数据类型和运行")
+        if output_format == "syslog_zip" and (
+            not filters.get("run_id") or filters.get("data_type") != "syslog_raw"
+            or any(filters.get(key) for key in ("train_id", "mr_id", "mr_role", "event_type"))
+        ):
+            raise RailTransitWebError("INVALID_HISTORY_FILTER", "原始 Syslog 导出需要指定归档运行，可按接收时间筛选")
+        artifact_type = "zip" if output_format == "syslog_zip" else output_format
         task_id = f"rail-export-{uuid4().hex}"
         reservation = self.artifact_store.reserve(
             site_id=site_id, owner=self._OWNER, source="ground_history",
-            artifact_type="csv", task_id=task_id,
+            artifact_type=artifact_type, task_id=task_id,
             task_type=self._ARTIFACT_TASK_TYPES["ground_history"],
             output_root=self.paths.ground_unattended_root(site_id) / "exports",
-            preferred_name="地面无人值守历史.csv",
+            preferred_name="归档原始Syslog.zip" if output_format == "syslog_zip" else f"地面无人值守历史.{artifact_type}",
         )
         job = ExportTaskSpec(
             task_type="ground_history_csv", output_path=str(reservation.output_path),
             site_name=site_id, title="导出地面无人值守历史",
-            payload={"db_path": str(db_path), "site_id": site_id, "filters": filters},
+            payload={"db_path": str(db_path), "site_id": site_id, "filters": filters, "output_format": output_format,
+                     **({"raw_records": True, "target_ip": target_ip} if raw_records else {})},
         ).to_job(task_id)
         return self._start_export(site_id, job, "ground_history_export", reservation)
 
