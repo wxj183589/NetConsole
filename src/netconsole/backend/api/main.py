@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -907,6 +908,59 @@ def create_app(
                 device_schedule_task = asyncio.create_task(dispatch_device_schedules())
             yield
         finally:
+            shutdown_requested_at = getattr(app.state, "shutdown_requested_at", None) or perf_counter()
+            app.state.shutdown_requested_at = shutdown_requested_at
+
+            async def shutdown_component(name: str, operation) -> None:
+                requested_at = perf_counter()
+                started_at = perf_counter()
+                emit_shutdown_component(
+                    name, "STOP_REQUESTED", requested_at, started_at
+                )
+                try:
+                    emit_shutdown_component(name, "DRAINING", requested_at, started_at)
+                    await operation()
+                except BaseException as exc:
+                    emit_shutdown_component(
+                        name, "FAILED", requested_at, started_at, exc.__class__.__name__
+                    )
+                    raise
+                else:
+                    emit_shutdown_component(name, "STOPPED", requested_at, started_at)
+
+            def emit_shutdown_component(
+                name: str,
+                status: str,
+                requested_at: float,
+                started_at: float,
+                failure_reason: str = "",
+            ) -> None:
+                completed_at = perf_counter()
+                snapshot = getattr(app.state, "shutdown_task_snapshot", {})
+                if not isinstance(snapshot, dict):
+                    snapshot = {}
+                print(
+                    json.dumps(
+                        {
+                            "event": "netconsole.electron_backend.shutdown_component",
+                            "component_name": name,
+                            "status": status,
+                            "phase": "lifespan",
+                            "requested_at": requested_at,
+                            "started_at": started_at,
+                            "completed_at": completed_at if status in {"STOPPED", "FAILED"} else None,
+                            "shutdown_duration_ms": round((completed_at - started_at) * 1000, 3),
+                            "active_tasks": snapshot.get("active_tasks"),
+                            "active_workers": snapshot.get("active_workers"),
+                            "pending_transactions": None,
+                            "failure_reason": failure_reason,
+                        },
+                        separators=(",", ":"),
+                    ),
+                    file=sys.stdout,
+                    flush=True,
+                )
+
             app.state.runtime_services_status = "stopping"
             if app.state.unattended_ready:
                 app.state.unattended_status = "stopping"
@@ -914,29 +968,44 @@ def create_app(
             app.state.accepting_work = False
             begin_shutdown = getattr(task_service, "begin_shutdown", None)
             if callable(begin_shutdown):
-                begin_shutdown()
+                app.state.shutdown_task_snapshot = begin_shutdown()
             if device_schedule_task is not None:
                 device_schedule_stop.set()
-                await device_schedule_task
+                await shutdown_component("device_schedule", lambda: device_schedule_task)
             if deferred_start_task is not None:
                 deferred_start_task.cancel()
-                await asyncio.gather(deferred_start_task, return_exceptions=True)
+                await shutdown_component(
+                    "deferred_start",
+                    lambda: asyncio.gather(deferred_start_task, return_exceptions=True),
+                )
             if auto_cleanup_task is not None:
                 auto_cleanup_task.cancel()
-                await asyncio.gather(auto_cleanup_task, return_exceptions=True)
+                await shutdown_component(
+                    "auto_cleanup",
+                    lambda: asyncio.gather(auto_cleanup_task, return_exceptions=True),
+                )
             if collect_run_recovery_task is not None:
                 collect_run_recovery_task.cancel()
-                await asyncio.gather(collect_run_recovery_task, return_exceptions=True)
+                await shutdown_component(
+                    "collect_run_recovery",
+                    lambda: asyncio.gather(collect_run_recovery_task, return_exceptions=True),
+                )
             if ground_unattended_supervisor is not None:
                 try:
-                    await asyncio.to_thread(ground_unattended_supervisor.heartbeat.close)
+                    await shutdown_component(
+                        "heartbeat_supervisor",
+                        lambda: asyncio.to_thread(ground_unattended_supervisor.heartbeat.close),
+                    )
                 except BaseException as exc:
                     app_logger.log_error(
                         "WEB_LIFESPAN_STOP_FAILED",
                         f"component=heartbeat error={exc.__class__.__name__}: {exc}",
                     )
                 try:
-                    await asyncio.to_thread(ground_unattended_supervisor.close)
+                    await shutdown_component(
+                        "ground_supervisor",
+                        lambda: asyncio.to_thread(ground_unattended_supervisor.close),
+                    )
                 except BaseException as exc:
                     app_logger.log_error(
                         "WEB_LIFESPAN_STOP_FAILED",
@@ -947,7 +1016,10 @@ def create_app(
             )
             if ground_application_service is not None:
                 try:
-                    await asyncio.to_thread(ground_application_service.close)
+                    await shutdown_component(
+                        "ground_application_service",
+                        lambda: asyncio.to_thread(ground_application_service.close),
+                    )
                 except BaseException as exc:
                     app_logger.log_error(
                         "WEB_LIFESPAN_STOP_FAILED",
@@ -955,26 +1027,50 @@ def create_app(
                     )
             try:
                 # 文件下载队列必须先退出，之后才能关闭它共用的 LocalProcessAdapter。
-                await asyncio.to_thread(file_management_service.close)
+                await shutdown_component(
+                    "file_management",
+                    lambda: asyncio.to_thread(file_management_service.close),
+                )
             except BaseException as exc:
                 app_logger.log_error(
                     "WEB_LIFESPAN_STOP_FAILED",
                     f"component=file_management error={exc.__class__.__name__}: {exc}",
                 )
             cleanup = await asyncio.gather(
-                asyncio.to_thread(terminal_session_manager.close),
-                asyncio.to_thread(terminal_sftp_manager.close),
-                asyncio.to_thread(app.state.local_network_services.close),
-                device_management_service.stop_exports(),
-                asyncio.to_thread(web_export_adapter.shutdown),
-                asyncio.to_thread(web_process_adapter.shutdown),
-                ac_mesh_link_refresh_service.stop(),
-                (
-                    ac_mesh_link_resident_service.stop()
-                    if ac_mesh_link_resident_service is not None
-                    else asyncio.sleep(0)
+                shutdown_component(
+                    "terminal_sessions",
+                    lambda: asyncio.to_thread(terminal_session_manager.close),
                 ),
-                traffic_service.stop(),
+                shutdown_component(
+                    "terminal_sftp",
+                    lambda: asyncio.to_thread(terminal_sftp_manager.close),
+                ),
+                shutdown_component(
+                    "local_network_services",
+                    lambda: asyncio.to_thread(app.state.local_network_services.close),
+                ),
+                shutdown_component("device_exports", device_management_service.stop_exports),
+                shutdown_component(
+                    "web_exports",
+                    lambda: asyncio.to_thread(web_export_adapter.shutdown),
+                ),
+                shutdown_component(
+                    "local_process",
+                    lambda: asyncio.to_thread(web_process_adapter.shutdown),
+                ),
+                shutdown_component(
+                    "ac_mesh_link_refresh",
+                    ac_mesh_link_refresh_service.stop,
+                ),
+                shutdown_component(
+                    "ac_mesh_link_resident",
+                    lambda: (
+                        ac_mesh_link_resident_service.stop()
+                        if ac_mesh_link_resident_service is not None
+                        else asyncio.sleep(0)
+                    ),
+                ),
+                shutdown_component("traffic", traffic_service.stop),
                 return_exceptions=True,
             )
             for component, result in zip(
@@ -999,14 +1095,20 @@ def create_app(
                     )
             if owns_online_mr_application_service and online_mr_application_service is not None:
                 try:
-                    online_mr_application_service.close()
+                    await shutdown_component(
+                        "online_mr_application",
+                        lambda: asyncio.to_thread(online_mr_application_service.close),
+                    )
                 except Exception as exc:
                     app_logger.log_error(
                         "WEB_LIFESPAN_STOP_FAILED",
                         f"component=online_mr error={exc.__class__.__name__}: {exc}",
                     )
             try:
-                close_site_jump_sessions(paths=paths)
+                await shutdown_component(
+                    "site_jump_sessions",
+                    lambda: asyncio.to_thread(close_site_jump_sessions, paths=paths),
+                )
             except Exception as exc:
                 app_logger.log_error(
                     "WEB_LIFESPAN_STOP_FAILED",

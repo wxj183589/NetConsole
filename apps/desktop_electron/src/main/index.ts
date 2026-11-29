@@ -351,6 +351,17 @@ async function startDesktop(): Promise<void> {
         counts.length > 0 ? `正在安全停止后台任务（${counts.join('，')}）` : '正在安全停止后台任务',
       )
     },
+    onShutdownComponent: (trace) => {
+      const counts = [
+        trace.activeTasks == null ? undefined : `任务 ${trace.activeTasks}`,
+        trace.activeWorkers == null ? undefined : `Worker ${trace.activeWorkers}`,
+        trace.activeConnections == null ? undefined : `连接 ${trace.activeConnections}`,
+      ].filter((value): value is string => Boolean(value))
+      shutdownProgressPage?.update(
+        trace.status === 'FAILED' || trace.status === 'TIMEOUT' ? 'shutdown_incomplete' : trace.phase,
+        `${trace.componentName}：${trace.status}${counts.length ? `（${counts.join('，')}）` : ''}`,
+      )
+    },
   })
   backend = createManagedBackend(config.dataRoot, startupSiteId)
   const developmentMenu = isDevelopmentMenuEnabled(config.devServerUrl)
@@ -1668,7 +1679,10 @@ function beginShutdownAndExit(): void {
     })
   }
   shutdownPromise = shutdown().then((complete) => {
-    if (!complete) return
+    if (!complete) {
+      shutdownPromise = undefined
+      return
+    }
     allowQuit = true
     traceSmoke('EXIT_REQUESTED')
     app.exit(requestedExitCode)
@@ -1728,8 +1742,12 @@ async function shutdown(): Promise<boolean> {
     const backendAlive = backend?.isOwnedProcessAlive() === true
       || [...retiringBackends].some((value) => value.isOwnedProcessAlive())
     if (backendAlive) logger('ELECTRON_BACKEND_PROCESS_STILL_ALIVE')
-    logger('ELECTRON_SHUTDOWN_INCOMPLETE', `backend_alive=${backendAlive}`)
-    shutdownProgressPage?.update('shutdown_incomplete', '退出过程中部分后台服务未及时结束，请查看日志')
+    const detail = `backend_alive=${backendAlive}`
+    logger('ELECTRON_SHUTDOWN_INCOMPLETE', detail)
+    shutdownProgressPage?.update(
+      'shutdown_incomplete',
+      `后台服务尚未完成清退（${detail}），请查看日志并重试退出。`,
+    )
     await flushShutdownLogs()
     return false
   }

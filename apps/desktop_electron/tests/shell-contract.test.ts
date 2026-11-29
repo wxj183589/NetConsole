@@ -96,7 +96,10 @@ describe('Electron shell product contract', () => {
     expect(source).not.toContain('process.exit(requestedExitCode)')
     expect(source).toContain("logger('ELECTRON_BACKEND_PROCESS_STILL_ALIVE')")
     expect(source).toContain("logger('ELECTRON_SHUTDOWN_INCOMPLETE'")
-    expect(source).toContain('if (!complete) return')
+    expect(source).toContain('后台服务尚未完成清退')
+    expect(source).toContain('请查看日志并重试退出')
+    expect(source).toContain('if (!complete) {')
+    expect(source).toContain('shutdownPromise = undefined')
     expect(source.lastIndexOf('allowQuit = true')).toBeGreaterThan(
       source.indexOf('shutdownPromise = shutdown().then((complete)'),
     )

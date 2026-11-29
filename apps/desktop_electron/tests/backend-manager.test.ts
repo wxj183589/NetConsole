@@ -87,6 +87,13 @@ function createManager(options: {
   shutdownGracefulTimeoutMs?: number
   processExitTimeoutMs?: number
   onShutdownProgress?: (progress: { phase: string; activeTasks?: number; activeWorkers?: number }) => void
+  onShutdownComponent?: (progress: {
+    componentName: string
+    status: string
+    phase: string
+    activeConnections?: number
+    activeTasks?: number
+  }) => void
 } = {}) {
   const child = options.child ?? new FakeChild()
   const spawnCalls: Array<{ command: string; args: string[]; options: Record<string, unknown> }> = []
@@ -131,6 +138,7 @@ function createManager(options: {
     }) as typeof fetch,
     logger: options.logger,
     onShutdownProgress: options.onShutdownProgress,
+    onShutdownComponent: options.onShutdownComponent,
     awaitProcessExit: options.awaitProcessExit,
     environment: options.environment,
   })
@@ -318,7 +326,7 @@ describe('PythonBackendManager', () => {
     expect(statuses).toEqual(['starting', 'ready', 'failed'])
   })
 
-  it('escalates after a lifecycle acknowledgement when the child never exits', async () => {
+  it('escalates after shutdown completion when the backend process never exits', async () => {
     const child = new FakeChild(false)
     child.stdin.on('data', (chunk) => {
       if (chunk.toString('utf8').includes('"command":"shutdown"')) {
@@ -326,12 +334,13 @@ describe('PythonBackendManager', () => {
         child.stdout.write('{"event":"netconsole.electron_backend.shutdown_complete"}\n')
       }
     })
-    const { manager } = createManager({ child })
+    const { manager } = createManager({ child, processExitTimeoutMs: 5 })
 
     await manager.start()
     await manager.stop()
 
     expect(child.signals).toContain('SIGTERM')
+    expect(manager.isOwnedProcessAlive()).toBe(false)
     expect(manager.getStatus().state).toBe('stopped')
   })
 
@@ -393,17 +402,37 @@ describe('PythonBackendManager', () => {
     expect(manager.getStatus().state).toBe('failed')
   })
 
-  it('does not report stopped when its owned child cannot be terminated', async () => {
+  it('keeps a running backend alive when graceful shutdown acknowledgement times out', async () => {
     const child = new FakeChild(false, false)
-    const { manager, spawnCalls } = createManager({ child })
+    let emitShutdownComplete = false
+    child.stdin.on('data', (chunk) => {
+      const command = chunk.toString('utf8')
+      if (command.includes('"command":"shutdown"')) {
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_received"}\n')
+        if (emitShutdownComplete) {
+          child.stdout.write('{"event":"netconsole.electron_backend.shutdown_complete"}\n')
+        }
+      }
+      if (command.includes('"command":"exit"')) queueMicrotask(() => child.exit(0))
+    })
+    const { manager, spawnCalls } = createManager({
+      child,
+      shutdownGracefulTimeoutMs: 5,
+    })
     await manager.start()
 
-    await expect(manager.stop()).rejects.toThrow('did not exit after termination escalation')
-    await expect(manager.start()).rejects.toThrow('still running after a failed stop')
+    await expect(manager.stop()).rejects.toThrow('did not complete graceful shutdown')
 
-    expect(child.signals).toEqual(['SIGTERM', 'SIGKILL'])
-    expect(spawnCalls).toHaveLength(1)
+    expect(child.signals).toEqual([])
+    expect(manager.isOwnedProcessAlive()).toBe(true)
     expect(manager.getStatus().state).toBe('failed')
+
+    emitShutdownComplete = true
+    await manager.stop()
+
+    expect(spawnCalls).toHaveLength(1)
+    expect(child.exitCode).toBe(0)
+    expect(manager.getStatus().state).toBe('stopped')
   })
 
   it('redacts a token even if the child writes it to output', async () => {
@@ -444,6 +473,42 @@ describe('PythonBackendManager', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('forwards component drain traces with resource counts to the desktop lifecycle', async () => {
+    const traces: Array<Record<string, unknown>> = []
+    const child = new FakeChild(false)
+    const { manager } = createManager({
+      child,
+      onShutdownComponent: (trace) => traces.push(trace as unknown as Record<string, unknown>),
+    })
+    await manager.start()
+    const stopping = manager.stop()
+    child.stdout.write(`${JSON.stringify({
+      event: 'netconsole.electron_backend.shutdown_component',
+      component_name: 'uvicorn_connections',
+      status: 'DRAINING',
+      phase: 'http_connections',
+      active_connections: 2,
+      active_tasks: 1,
+      failure_reason: '',
+    })}\n`)
+    child.stdout.write('{"event":"netconsole.electron_backend.shutdown_received"}\n')
+    child.stdout.write('{"event":"netconsole.electron_backend.shutdown_complete"}\n')
+    child.stdin.on('data', (chunk) => {
+      if (chunk.toString('utf8').includes('"command":"exit"')) {
+        queueMicrotask(() => child.exit(0))
+      }
+    })
+    await stopping
+
+    expect(traces).toEqual([{
+      componentName: 'uvicorn_connections',
+      status: 'DRAINING',
+      phase: 'http_connections',
+      activeConnections: 2,
+      activeTasks: 1,
+    }])
   })
 
   it('cancels a pre-handshake startup without waiting for the startup watchdog', async () => {

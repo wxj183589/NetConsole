@@ -15,6 +15,7 @@ from websockets.protocol import State
 
 from netconsole.backend.api.main import DESKTOP_SESSION_HEADER, DesktopShutdownAdmissionMiddleware
 from netconsole.backend.electron_runtime import (
+    _DesktopUvicornServer,
     ElectronRuntimeOptions,
     _DesktopWebSocketProtocol,
     build_app,
@@ -38,6 +39,45 @@ from netconsole.services.ap_identity import ApIdentityQueryService
 
 
 TOKEN = "electron-test-token-abcdefghijklmnopqrstuvwxyz"
+
+
+def test_desktop_uvicorn_shutdown_reports_connection_and_task_drain(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class Listener:
+        async def wait_closed(self) -> None:
+            return None
+
+    async def exercise() -> None:
+        server = _DesktopUvicornServer(uvicorn.Config(FastAPI()))
+        server.config.app.state.shutdown_requested_at = 1.0
+        server.servers = [Listener()]
+        connection = object()
+        task = asyncio.create_task(asyncio.sleep(0))
+        server.server_state.connections.add(connection)
+        server.server_state.tasks.add(task)
+
+        async def release() -> None:
+            await asyncio.sleep(0.01)
+            server.server_state.connections.discard(connection)
+            server.server_state.tasks.discard(task)
+            await task
+
+        await asyncio.gather(server._wait_tasks_to_complete(), release())
+
+    asyncio.run(exercise())
+    records = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if "shutdown_component" in line
+    ]
+
+    assert [record["status"] for record in records] == ["DRAINING", "STOPPED"]
+    assert records[0]["component_name"] == "uvicorn_drain"
+    assert records[0]["active_connections"] == 1
+    assert records[0]["active_tasks"] == 1
+    assert records[1]["active_connections"] == 0
+    assert records[1]["active_tasks"] == 0
 
 
 @pytest.mark.parametrize("state", [State.OPEN, State.CLOSING, State.CLOSED])
