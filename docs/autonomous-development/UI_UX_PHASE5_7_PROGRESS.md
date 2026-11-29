@@ -19,6 +19,7 @@
 - 最终组合 Python 定向套件：281 项通过，17 warnings，85.15 秒。Python 全量：6,004 passed、3 skipped、1 failed、35 warnings；唯一失败是既有 Phase 5.6 shutdown audit 文件名触发布局规则。Renderer 全量：229 文件、1,668 项通过。Electron 全量：42 文件、332 项通过。
 - 最终 Electron Main TypeScript typecheck 通过；Architecture Green Gates 8/8 通过；Main Contract Smoke 12/12 通过；定向 Ruff 与 `git diff --check` 通过。
 - 当前源码 Electron 使用隔离 test DataRoot `test-data/NetConsole/phase5-7-gui-20261129` 启动。2560x1440 显示器下真实打开工作台、设备管理和任务中心。演示局点设备列表显示 5 台设备，任务中心为空状态正常。页面无 Console/Page error。
+- 产品提交 `587a1efb` 后源码 Electron smoke 退出码 0，stdout 顺序为 `SHUTDOWN_STARTED`、`DOWNLOADS_STOPPED`、`BACKEND_STOPPED`、`EXIT_REQUESTED`、`EXIT_RETURNED`。这验证当前正常退出 happy path，不覆盖历史超时故障注入，且本次未采集组件级 shutdown trace。
 - GUI 截图位于 Workspace `reports/tests/phase5-7-gui-20261129/`。包含工作台、设备管理、任务中心 2560 显示器截图，以及 1920x1080 Emulation viewport 检查截图。1920x1080 viewport `bodyWidth=1920`、无横向溢出；该结果不是物理显示器验收。
 - 共享设备连接 helper 现可在连接建立后命令操作失败时停止地址/协议回退，避免对备用地址重放可能已部分执行的命令。连接失败仍可继续尝试备用目标。
 - 连接测试接受取消回调，并在命令阶段之间检查取消；测试覆盖连接后取消、会话释放和不进入备用目标。
@@ -35,7 +36,8 @@
 | COM 串口软件故障处理 | PARTIAL | Fake Serial 与 loopback 定向测试通过 |
 | 真实 USB COM 硬件 | NOT VERIFIED | 本机仅见蓝牙 COM3/COM4，未连接设备 |
 | 历史 Phase 5.5 Bundle 原样复测 | NOT REPRODUCIBLE | 历史二进制制品缺失 |
-| 当前 Electron 退出链路 | NOT RUN | Phase 5.6 当前源码 smoke 和 60 分钟隔离长测只作为历史基线 |
+| 当前 Electron 正常退出 smoke | PASS | 产品提交后源码 smoke 退出码 0，Backend stopped 和 Electron exit returned |
+| 历史 30 秒故障注入与组件级 trace | NOT RUN | 历史 Bundle 无法复测；本轮未注入卡住组件 |
 | Electron 2560x1440 真实窗口页面操作 | PARTIAL | 工作台、设备管理、任务中心通过；其他模块业务流程未验收 |
 | Electron 1920x1080 窗口 viewport | PASS | 当前显示器上的 Electron 页面 Emulation viewport 无水平溢出，不代表物理显示器 |
 | Python/Renderer/Electron 回归 | PASS | Python 241 项定向全量；Renderer 1,668、Electron 332 全量通过 |

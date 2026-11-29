@@ -16,12 +16,13 @@
 - 连接后设备操作失败不再回退到备用地址重复命令；共享连接 helper 所有调用方都默认采用该策略。取消时关闭已创建会话并阻止后续目标尝试。
 - 串口 open 失败后关闭部分创建的串口对象。
 - 当前源码 Electron 在隔离 DataRoot 启动。2560x1440 显示器下完成工作台、设备管理和任务中心导航与空态检查，无 Page/Console error。截图保存在 Workspace `reports/tests/phase5-7-gui-20261129/`。
+- 产品提交后 `pnpm run smoke:dev` 退出码 0，输出包含 `SHUTDOWN_STARTED`、`DOWNLOADS_STOPPED`、`BACKEND_STOPPED` 和 `EXIT_RETURNED`，当前源码正常退出 smoke 通过。
 - 1920x1080 Electron 内容 viewport 检查没有横向溢出，但这是窗口尺寸 Emulation，不是物理 1920x1080 显示器验收。
 
 ## 未通过或未验证
 
 - Phase 5.5 历史 Electron bundle 身份为 `c0e4dde5...`，日志在 Backend ACK 后约 30 秒超时。历史原始二进制缺失，不能开展同制品对比。bundle 与当时固定提交的差异不包含 shutdown 链路代码，不能断言旧 bundle 是唯一根因。
-- 本轮当前 Electron shutdown 链路回归未执行。
+- 当前源码正常退出 smoke 已通过，但本轮未注入 Backend/Uvicorn/ASGI/Worker 挂起故障，也未捕获组件 trace。
 - 1920x1080 物理显示器环境未确认；本机显示器枚举为 2560x1440 和 2560x1600。2560x1440 真实 Electron 页面操作只覆盖三个模块，设备 CRUD、连接、终端、Ground、文件操作和服务协议闭环尚未验收。
 - SSH/Telnet 完整握手、网络拒绝/超时、host key、设备主动断开、多设备部分成功、完整取消及重试矩阵未完成。真实设备未连接。
 - COM 使用 Fake Serial 和 pySerial loopback，不是 USB 串口硬件验收。真实 USB COM `NOT VERIFIED`。
