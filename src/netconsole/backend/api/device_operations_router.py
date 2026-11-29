@@ -167,17 +167,20 @@ def cancel_device_schedule(request: Request, task_id: str) -> None:
 
 
 @router.get("/tasks/{task_id}/result")
-def device_task_result(request: Request, task_id: str) -> dict[str, object]:
+def device_task_result(request: Request, task_id: str, expected_site: str = "") -> dict[str, object]:
     try:
-        return _service(request).result(_site(request), task_id, include_inventory=True)
+        return _service(request).result(_site(request, expected_site), task_id, include_inventory=True)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="设备任务不存在") from exc
 
 
 @router.post("/tasks/{task_id}/exports", status_code=202)
-def export_device_task(request: Request, task_id: str, format: str | None = None) -> dict[str, str]:
+def export_device_task(
+    request: Request, task_id: str, format: str | None = None, expected_site: str = "",
+) -> dict[str, str]:
+    site = _site(request, expected_site)
     try:
-        return request.app.state.device_task_export_service.start(_site(request), task_id, format)
+        return request.app.state.device_task_export_service.start(site, task_id, format)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="设备任务不存在") from exc
     except ValueError as exc:

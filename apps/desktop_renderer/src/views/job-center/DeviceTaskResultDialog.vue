@@ -35,13 +35,15 @@ let resultSite = ''
 
 async function load(): Promise<void> {
   const generation = ++loadGeneration
-  resultSite = activeSiteContext.value?.siteId || ''
+  const site = activeSiteContext.value?.siteId || ''
+  resultSite = site
   items.value = []
   busy.value = true
   error.value = ''
   try {
-    const result = await getDeviceTaskResult(props.taskId)
-    if (generation === loadGeneration) {
+    if (!site) return
+    const result = await getDeviceTaskResult(props.taskId, site)
+    if (generation === loadGeneration && site === activeSiteContext.value?.siteId) {
       items.value = result.items ?? []
       generatedConfig.value = result.kind === 'config_generate'
     }
@@ -77,13 +79,14 @@ const resultExportActions = {
 async function exportResults(format: keyof typeof resultExportActions): Promise<void> {
   if (exporting.value || busy.value || !resultSite || resultSite !== activeSiteContext.value?.siteId) return
   const taskId = props.taskId
+  const site = resultSite
   exporting.value = true
   error.value = ''
   try {
     await userSelectedExport.submitExportAfterDestinationSelected({
       action: resultExportActions[format],
       suggestedName: format === 'txt' ? '待审阅配置.txt' : `设备任务结果.${format}`,
-      submit: () => startDeviceTaskResultExport(taskId, format), taskId: (task) => task.task_id,
+      submit: () => startDeviceTaskResultExport(taskId, format, site), taskId: (task) => task.task_id,
     })
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '结果导出失败'
@@ -91,6 +94,10 @@ async function exportResults(format: keyof typeof resultExportActions): Promise<
     exporting.value = false
   }
 }
+
+watch(() => activeSiteContext.value?.siteId, (site) => {
+  if (open.value && site !== resultSite) open.value = false
+})
 
 watch([open, () => props.taskId], ([visible, id]) => {
   loadGeneration += 1
