@@ -22,6 +22,7 @@ FORBIDDEN_ACTIVE_DOC_STEM_RE = re.compile(
 # Explicitly requested deliverables; this does not exempt other reports/audits.
 FIXED_REPORT_PATHS = frozenset(
     {
+        "autonomous-development/UI_UX_PHASE5_6_SHUTDOWN_AUDIT.md",
         "rail-transit/PHASE3_RELATIONSHIP_AUDIT.md",
         "rail-transit/PHASE3_6_BASELINE_AUDIT.md",
         "rail-transit/PHASE4_CONSUMER_AUDIT.md",
@@ -236,7 +237,8 @@ def test_transient_active_docs_filename_guard_excludes_archive_and_investigation
         fixed_report = tmp_path / relative_path
         fixed_report.parent.mkdir(parents=True, exist_ok=True)
         fixed_report.write_text("explicit user deliverable", encoding="utf-8")
-    fixed_report = tmp_path / sorted(FIXED_REPORT_PATHS)[0]
+    fixed_report = tmp_path / "autonomous-development/UI_UX_PHASE5_6_SHUTDOWN_AUDIT.md"
+    assert fixed_report.is_file()
     other_report = fixed_report.with_name("OTHER_AUDIT.md")
     other_report.write_text("unapproved transient report", encoding="utf-8")
     active_files.append(other_report)
