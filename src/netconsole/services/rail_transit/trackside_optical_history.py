@@ -38,7 +38,7 @@ class TracksideOpticalHistoryService:
                     "session_id": row.get("collect_run_uuid"),
                 }
             )
-        return sorted(normalized_rows, key=lambda item: (str(item.get("collected_at") or ""), str(item.get("id") or "")), reverse=True)
+        return normalized_rows
 
     @staticmethod
     def raw_log_dir(record: dict[str, object | None]) -> Path | None:

@@ -59,6 +59,7 @@ export interface SavedTemplatePreview extends CommandPreview {
 }
 
 export interface DeviceTaskReference {
+  lifecycle?: 'CREATED' | 'QUEUED' | 'RETRYING'
   scheduled_at?: string | null
   task_id: string
   run_id: string
@@ -94,6 +95,7 @@ export interface DeviceExecution {
 }
 
 export interface DeviceTaskResult {
+  lifecycle?: 'CREATED' | 'QUEUED' | 'RUNNING' | 'RETRYING' | 'CANCELLED' | 'FAILED' | 'SUCCEEDED' | 'PARTIAL_SUCCESS' | null
   kind?: DeviceTaskKind
   task_id?: string
   run_id?: string

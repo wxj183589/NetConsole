@@ -397,6 +397,14 @@ def test_terminal_sftp_uses_real_independent_paramiko_subsystem(tmp_path: Path) 
         assert (remote_root / "local.cfg").read_bytes() == b"local-config"
         assert (remote_root / "local-copy.cfg").read_bytes() == b"local-config"
 
+        reserved_name = "checkpoint.identity.json"
+        (remote_root / reserved_name).write_bytes(b"remote journal contents")
+        collision = manager.submit_download(session_id, "/" + reserved_name)
+        assert _wait_task(manager, collision["task_id"])["status"] == "READY"
+        path, name = manager.download_result(collision["task_id"])
+        assert name == reserved_name and path.read_bytes() == b"remote journal contents"
+        (remote_root / reserved_name).unlink()
+
         local_root = paths.file_downloads_root("terminal-sftp-real")
         local_root.mkdir(parents=True, exist_ok=True)
         (local_root / "config.cfg").write_bytes(b"keep existing")
@@ -821,7 +829,7 @@ def test_clear_history_keeps_checkpoint_owned_by_retry(tmp_path, monkeypatch):
         assert _wait_task(manager, previous["task_id"])["status"] == "CANCELLED"
         with runtime.operation_lock:
             retry = manager.retry_task(previous["task_id"])
-            checkpoint_root = manager.download_root / previous["task_id"]
+            checkpoint_root = manager.download_root / manager._tasks[previous["task_id"]].params["checkpoint_id"]
             checkpoint_root.mkdir(parents=True, exist_ok=True)
             retained = checkpoint_root / "checkpoint.part"
             retained.write_bytes(b"checkpoint")

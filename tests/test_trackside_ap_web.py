@@ -27,6 +27,9 @@ from netconsole.services.rail_transit.effective_trackside_ap_scope import (
     TracksideApScopeContext,
     resolve_effective_trackside_ap_scope,
 )
+
+
+from netconsole.services.rail_transit.trackside_optical_history import TracksideOpticalHistoryService
 from netconsole.services.trackside_ap_export_service import (
     TracksideApBusinessLoadResult,
     load_trackside_ap_business_snapshot,
@@ -47,6 +50,21 @@ from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_group_repository import DeviceGroupRepository
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.repositories.history_store import HistoryStore
+
+
+def test_trackside_optical_history_keeps_repository_order_for_same_second() -> None:
+    repository = SimpleNamespace(database=None, list=lambda: [])
+    service = TracksideOpticalHistoryService(repository)
+    rows = [
+        {"id": row_id, "interface_name": "GE1/0/1", "collected_at": "2026-11-30T08:00:00"}
+        for row_id in (10, 9)
+    ]
+    service.fact_repository = SimpleNamespace(list_optical_history=lambda *_: rows)
+
+    result, total = service.query_interface_history("switch-1", "GigabitEthernet1/0/1", page_size=1)
+
+    assert total == 2
+    assert result[0]["id"] == 10
 
 
 def test_trackside_task_route_accepts_wps_sync_tasks() -> None:

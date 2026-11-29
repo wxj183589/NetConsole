@@ -1411,7 +1411,6 @@ class TerminalSessionManager:
         try:
             with session.state_lock:
                 if session.snapshot.state == "CANCELLED":
-                    self._transition(session, "CLOSED", reason="USER_REQUEST")
                     return
                 self._transition(session, "CONNECTING")
             if session.serial_options is not None:
@@ -1437,7 +1436,6 @@ class TerminalSessionManager:
                 "CANCELLED",
                 "CLOSING",
             }:
-                self._transition(session, "CLOSED", reason="USER_REQUEST")
                 return
             session.snapshot.connected_at_ms = _utc_ms()
             self._record(
@@ -1553,17 +1551,11 @@ class TerminalSessionManager:
                     session.publish({"type": "output", "data": output})
             if session.snapshot.state != "CLOSING":
                 self._transition(session, "CLOSING", reason="TRANSPORT_STOPPED")
-            self._transition(
-                session,
-                "CLOSED",
-                reason=session.snapshot.disconnect_reason or "USER_REQUEST",
-            )
         except BaseException as exc:
             if (
                 session.snapshot.state in {"CANCELLED", "CLOSING"}
                 or session.close_event.is_set()
             ):
-                self._transition(session, "CLOSED", reason="USER_REQUEST", force=True)
                 return
             error_code = self._safe_error_code(exc)
             session.snapshot.error_message = _sanitize_terminal_data(
@@ -1616,6 +1608,13 @@ class TerminalSessionManager:
                     transport.close()
                 except Exception:
                     pass
+            if session.serial_options is not None:
+                with self._lock:
+                    port_key = session.serial_options.port.casefold()
+                    if self._serial_ports_in_use.get(port_key) == session.snapshot.session_id:
+                        self._serial_ports_in_use.pop(port_key, None)
+            if session.snapshot.state in {"CANCELLED", "CLOSING"} or session.close_event.is_set():
+                self._transition(session, "CLOSED", reason=session.snapshot.disconnect_reason or "USER_REQUEST", force=True)
             session.snapshot.ended_at_ms = session.snapshot.ended_at_ms or _utc_ms()
             if session.manual_log is not None:
                 writer = session.manual_log
@@ -1628,10 +1627,6 @@ class TerminalSessionManager:
                 {"type": "state", "session": session.snapshot.to_public_dict()}
             )
             if session.serial_options is not None:
-                with self._lock:
-                    port_key = session.serial_options.port.casefold()
-                    if self._serial_ports_in_use.get(port_key) == session.snapshot.session_id:
-                        self._serial_ports_in_use.pop(port_key, None)
                 with session.receive_condition:
                     session.receive_condition.notify_all()
 

@@ -50,6 +50,14 @@ def test_version_parser_extracts_sysname_version_and_uptime():
     assert parsed["uptime_precision_seconds"] == 60
 
 
+def test_version_parser_preserves_alpha_build_without_selecting_a_release():
+    parsed = parse_version("H3C Comware Software, Version 7.1.064, Alpha 7165")
+
+    assert parsed["software_version"] == "Version 7.1.064 Alpha 7165"
+    assert parsed["software_major_version"] == 7
+    assert parsed["software_release"] is None
+
+
 def test_version_parser_accepts_short_comware_v9_release_line():
     parsed = parse_version(
         "version 9.1.081, Release 1612P01\n"
