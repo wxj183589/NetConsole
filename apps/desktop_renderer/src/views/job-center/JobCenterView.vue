@@ -50,14 +50,14 @@ const schedules = ref<DeviceTaskSchedule[]>([])
 const schedulesVisible = ref(false)
 const planStatus = { WAITING: '待执行', SUBMITTED: '已提交', FAILED: '失败', CANCELLED: '已取消' }
 let pollingTimer: ReturnType<typeof setInterval> | undefined
+let searchTimer: ReturnType<typeof setTimeout> | undefined
+let request: AbortController | undefined
 let generation = 0
 
 const visibleTasks = computed(() => {
-  const search = keyword.value.trim().toLowerCase()
   return tasks.value.filter((task) => (
     matchesFilter(task)
     && (!selectedModules.value.length || selectedModules.value.includes(task.module || ''))
-    && (!search || taskSearchText(task).includes(search))
   ))
 })
 
@@ -105,12 +105,16 @@ onBeforeUnmount(() => {
 function startPolling(): void {
   if (pollingTimer !== undefined || document.hidden) return
   void refreshTasks()
-  pollingTimer = setInterval(() => { if (!loading.value) void refreshTasks() }, 5000)
+  pollingTimer = setInterval(() => {
+    if (!loading.value && !keyword.value.trim()) void refreshTasks()
+  }, 5000)
 }
 
 function stopPolling(): void {
   clearInterval(pollingTimer)
   pollingTimer = undefined
+  clearTimeout(searchTimer)
+  request?.abort()
   generation += 1
   loading.value = false
 }
@@ -118,13 +122,20 @@ function stopPolling(): void {
 async function refreshTasks(): Promise<void> {
   const site = activeSiteContext.value?.siteId
   if (!site || siteContextState.value !== 'ready') return
+  clearTimeout(searchTimer)
+  request?.abort()
+  const controller = new AbortController()
+  request = controller
   const requestGeneration = ++generation
   const query = new URLSearchParams({ device_only: 'true', expected_site: site })
+  const taskQuery = new URLSearchParams(query)
+  const search = keyword.value.trim()
+  if (search) taskQuery.set('search', search)
   loading.value = true
   try {
     const [nextTasks, nextSummary] = await Promise.all([
-      apiRequest<TaskItem[]>(`/api/job-center/tasks?${query}`),
-      apiRequest<TaskSummary>(`/api/job-center/summary?${query}`),
+      apiRequest<TaskItem[]>(`/api/job-center/tasks?${taskQuery}`, { signal: controller.signal }),
+      apiRequest<TaskSummary>(`/api/job-center/summary?${query}`, { signal: controller.signal }),
     ])
     if (requestGeneration !== generation) return
     tasks.value = nextTasks
@@ -140,6 +151,8 @@ async function refreshTasks(): Promise<void> {
 }
 
 watch([activeSiteContext, siteContextState], () => {
+  clearTimeout(searchTimer)
+  request?.abort()
   generation += 1
   tasks.value = []
   summary.value = null
@@ -156,6 +169,14 @@ watch([activeSiteContext, siteContextState], () => {
   schedulesVisible.value = false
   if (pollingTimer !== undefined) void refreshTasks()
 }, { flush: 'sync' })
+
+watch(keyword, () => {
+  clearTimeout(searchTimer)
+  request?.abort()
+  generation += 1
+  tasks.value = []
+  if (pollingTimer !== undefined) searchTimer = setTimeout(() => { void refreshTasks() }, 250)
+})
 
 function handleVisibility(): void {
   if (document.hidden) stopPolling()
@@ -174,9 +195,8 @@ function openDeviceResults(id: string): void {
 }
 
 async function trackSubmittedTask(id: string): Promise<void> {
+  openTaskDetail(id)
   await refreshTasks()
-  const task = tasks.value.find((item) => item.id === id)
-  if (task) openTaskDetail(task)
 }
 
 async function showSchedules(): Promise<void> {
@@ -223,22 +243,6 @@ function matchesFilter(task: TaskItem): boolean {
     )
     return false
   })
-}
-
-function taskSearchText(task: TaskItem): string {
-  return [
-    task.id,
-    task.type,
-    task.name,
-    task.session_id,
-    task.device_name,
-    task.site_name,
-    task.error_summary,
-    task.business_status,
-    task.primary_failure_reason,
-  ]
-    .join(' ')
-    .toLowerCase()
 }
 
 function businessStatusLabel(status: string): string {
@@ -306,7 +310,7 @@ function residentProgressLabel(task: TaskItem): string {
           <router-link v-if="!initialKind && isFeatureEnabled('module.file_management')" :to="{ name: 'device-file-downloads' }">设备文件传输</router-link>
         </div>
         <div class="job-toolbar-actions">
-          <el-input v-model="keyword" clearable placeholder="搜索任务、Session、设备或错误" style="width: 290px" />
+          <el-input v-model="keyword" clearable maxlength="200" placeholder="搜索任务、设备或错误" style="width: 290px" />
           <NcMultiValueFilter v-model="selectedStatuses" :options="taskStatusOptions" :labels="taskStatusLabels" placeholder="全部状态" style="width: 155px" />
           <NcMultiValueFilter v-model="selectedModules" :options="taskModuleOptions" :labels="taskModuleLabels" placeholder="全部模块" style="width: 150px" />
           <el-button :icon="Refresh" :loading="loading" @click="refreshTasks">刷新</el-button>

@@ -364,6 +364,33 @@ def test_job_center_get_api_is_read_only_and_returns_associations(
     assert after == before
 
 
+def test_device_task_search_filters_history_before_pagination(tmp_path: Path) -> None:
+    app, db_path = _app_with_tasks(tmp_path)
+    repository = TaskRepository(db_path)
+    for index in range(503):
+        repository.save(
+            TaskSnapshot(
+                task_id=f"device-{index:04d}",
+                task_type="device_detail_collect",
+                task_name="巡检历史" if index < 2 else "例行采集",
+                status=TaskState.COMPLETED,
+                created_time="2026-07-15T00:00:00Z",
+                updated_time="2026-07-15T00:00:00Z",
+                owner="web_device_management",
+                site_name="demo",
+                source="local",
+            )
+        )
+    with TestClient(app) as client:
+        params = {"device_only": "true", "expected_site": "demo", "search": "巡检历史", "limit": 1}
+        first = client.get("/api/job-center/tasks", params=params)
+        second = client.get("/api/job-center/tasks", params={**params, "offset": 1})
+        assert first.status_code == second.status_code == 200
+        assert [item["id"] for item in first.json()] == ["device-0001"]
+        assert [item["id"] for item in second.json()] == ["device-0000"]
+        assert client.get("/api/job-center/tasks", params={**params, "expected_site": "other"}).status_code == 409
+
+
 def test_job_center_logs_missing_and_unknown_task_are_explicit(tmp_path: Path) -> None:
     app, _db_path = _app_with_tasks(tmp_path)
 

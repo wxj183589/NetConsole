@@ -222,26 +222,38 @@ class JobCenterQueryService:
             if not self._table_exists(conn, "task_snapshots"):
                 return []
             statement, params = self._visible_tasks_query(conn, device_only=device_only)
-            params.extend((max(1, min(int(limit), 1000)), max(0, int(offset))))
-            rows = conn.execute(
-                statement + " ORDER BY task.updated_time DESC, task.task_id DESC LIMIT ? OFFSET ?",
-                params,
-            ).fetchall()
-        values = [dict(row) for row in rows]
-        self._hydrate_result_references(db_path, values, include_result=False)
-        tasks = [
-            self._task_from_row(row) for row in values
-            if device_only or (row.get("owner"), row.get("task_type")) != ("terminal_sftp", "terminal_sftp_transfer")
-        ]
-        normalized_statuses = {str(value).upper() for value in statuses or set() if value}
-        if normalized_statuses:
-            tasks = [task for task in tasks if task.status.upper() in normalized_statuses]
-        if warning_only:
-            tasks = [task for task in tasks if task.has_warning]
-        keyword = str(search or "").strip().casefold()
-        if keyword:
-            tasks = [task for task in tasks if keyword in self._search_text(task)]
-        return tasks
+            statement += " ORDER BY task.updated_time DESC, task.task_id DESC"
+            limit = max(1, min(int(limit), 1000))
+            offset = max(0, int(offset))
+            normalized_statuses = {str(value).upper() for value in statuses or set() if value}
+            keyword = str(search or "").strip().casefold()
+            filtered = bool(keyword or normalized_statuses or warning_only)
+            if not filtered:
+                statement += " LIMIT ? OFFSET ?"
+                params.extend((limit, offset))
+                offset = 0
+            cursor = conn.execute(statement, params)
+            tasks = []
+            while rows := cursor.fetchmany(100 if filtered else limit):
+                values = [dict(row) for row in rows]
+                self._hydrate_result_references(db_path, values, include_result=False)
+                for row in values:
+                    if not device_only and (row.get("owner"), row.get("task_type")) == ("terminal_sftp", "terminal_sftp_transfer"):
+                        continue
+                    task = self._task_from_row(row)
+                    if normalized_statuses and task.status.upper() not in normalized_statuses:
+                        continue
+                    if warning_only and not task.has_warning:
+                        continue
+                    if keyword and keyword not in self._search_text(task):
+                        continue
+                    if offset:
+                        offset -= 1
+                        continue
+                    tasks.append(task)
+                    if len(tasks) == limit:
+                        return tasks
+            return tasks
 
     def _visible_tasks_query(
         self, conn: sqlite3.Connection, *, device_only: bool,
@@ -1428,7 +1440,8 @@ class JobCenterQueryService:
     @staticmethod
     def _search_text(task: JobCenterTaskDTO) -> str:
         return " ".join(
-            (task.id, task.type, task.name, task.session_id, task.device_name, task.site_name, task.error_summary)
+            (task.id, task.type, task.name, task.session_id, task.device_name, task.site_name,
+             task.error_summary, task.business_status, task.primary_failure_reason)
         ).casefold()
 
 

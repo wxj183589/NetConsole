@@ -42,15 +42,36 @@ describe('ServiceLogsPanel', () => {
     api.readLocalServiceLogs.mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve }))
     wrapper.findComponent({ name: 'ElInput' }).vm.$emit('update:modelValue', 'port')
     await flushPromises()
+    await vi.advanceTimersByTimeAsync(250)
+    const obsoleteSignal = api.readLocalServiceLogs.mock.lastCall?.[2] as AbortSignal
     wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'ftp')
     await flushPromises()
-    expect(api.readLocalServiceLogs).toHaveBeenLastCalledWith('ftp', expect.objectContaining({ keyword: 'port' }))
+    expect(obsoleteSignal.aborted).toBe(true)
+    expect(api.readLocalServiceLogs).toHaveBeenLastCalledWith('ftp', expect.objectContaining({ keyword: 'port' }), expect.any(AbortSignal))
     resolveOld({ entries: [{ message: 'obsolete HTTP' }], lines: [] })
     await flushPromises()
     expect(wrapper.text()).not.toContain('obsolete HTTP')
     wrapper.findComponent({ name: 'ElCheckbox' }).vm.$emit('update:modelValue', true)
     await flushPromises()
-    expect(api.readLocalServiceLogs).toHaveBeenLastCalledWith('ftp', expect.objectContaining({ history: true }))
+    expect(api.readLocalServiceLogs).toHaveBeenLastCalledWith('ftp', expect.objectContaining({ history: true }), expect.any(AbortSignal))
+    const calls = api.readLocalServiceLogs.mock.calls.length
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(api.readLocalServiceLogs).toHaveBeenCalledTimes(calls)
+    wrapper.unmount()
+  })
+
+  it('queries only the final keyword when typing quickly', async () => {
+    const wrapper = mount(ServiceLogsPanel, { global: { stubs } })
+    await flushPromises()
+    const input = wrapper.findComponent({ name: 'ElInput' })
+    for (const value of ['e', 'er', 'err', 'error']) {
+      input.vm.$emit('update:modelValue', value)
+      await vi.advanceTimersByTimeAsync(40)
+    }
+    expect(api.readLocalServiceLogs).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(api.readLocalServiceLogs).toHaveBeenCalledTimes(2)
+    expect(api.readLocalServiceLogs.mock.lastCall?.[1]).toMatchObject({ keyword: 'error' })
     wrapper.unmount()
   })
 

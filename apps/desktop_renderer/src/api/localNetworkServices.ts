@@ -75,11 +75,11 @@ export interface ServiceLogEntry {
   raw: string
 }
 
-export function readLocalServiceLogs(id: string, query: { keyword?: string; level?: string; since?: string; until?: string; history?: boolean } = {}) {
+export function readLocalServiceLogs(id: string, query: { keyword?: string; level?: string; since?: string; until?: string; history?: boolean } = {}, signal?: AbortSignal) {
   const params = new URLSearchParams()
   for (const [key, value] of Object.entries(query)) {
     if (value) params.set(key, String(value))
   }
   const suffix = params.size ? `?${params}` : ''
-  return apiRequest<{ lines: string[]; entries: ServiceLogEntry[]; bounded_tail: boolean; scanned_lines: number; history: boolean; line_limit: number }>(`${path}/${id}/logs${suffix}`)
+  return apiRequest<{ lines: string[]; entries: ServiceLogEntry[]; bounded_tail: boolean; scanned_lines: number; history: boolean; line_limit: number }>(`${path}/${id}/logs${suffix}`, { signal })
 }

@@ -26,6 +26,7 @@ const columns = computed<NcTableColumn<ServiceLogEntry>[]>(() => [
 let active = false
 let generation = 0
 let timer: ReturnType<typeof setTimeout> | undefined
+let request: AbortController | undefined
 
 function clearTimer(): void {
   if (timer) clearTimeout(timer)
@@ -35,6 +36,9 @@ function clearTimer(): void {
 async function load(): Promise<void> {
   clearTimer()
   if (!active || !service.value) return
+  request?.abort()
+  const controller = new AbortController()
+  request = controller
   const current = ++generation
   loading.value = true
   error.value = ''
@@ -43,7 +47,7 @@ async function load(): Promise<void> {
       keyword: keyword.value.trim(), level: level.value,
       since: range.value?.[0].toISOString(), until: range.value?.[1].toISOString(),
       history: includeHistory.value,
-    })
+    }, controller.signal)
     if (!active || current !== generation) return
     entries.value = result.entries
     if (selected.value) selected.value = result.entries.find((entry) => entry.raw === selected.value?.raw)
@@ -52,7 +56,10 @@ async function load(): Promise<void> {
   } finally {
     if (active && current === generation) {
       loading.value = false
-      if (live.value) timer = setTimeout(() => { void load() }, 2000)
+      request = undefined
+      if (live.value && !includeHistory.value) timer = setTimeout(() => {
+        if (live.value) void load()
+      }, 2000)
     }
   }
 }
@@ -75,6 +82,8 @@ async function activate(): Promise<void> {
 function deactivate(): void {
   active = false
   generation += 1
+  request?.abort()
+  request = undefined
   loading.value = false
   clearTimer()
 }
@@ -93,10 +102,16 @@ watch(service, () => {
   selected.value = undefined
   void load()
 })
-watch([level, keyword, range, history], () => { void load() })
-watch(live, () => {
+watch([level, range, history], () => { void load() })
+watch(keyword, () => {
+  if (!active || !service.value) return
   clearTimer()
-  if (live.value) void load()
+  generation += 1
+  request?.abort()
+  timer = setTimeout(() => { void load() }, 250)
+})
+watch(live, () => {
+  if (live.value && !includeHistory.value) void load()
 })
 onMounted(activate)
 onActivated(activate)
@@ -115,7 +130,7 @@ onUnmounted(deactivate)
       </el-select>
       <el-input v-model="keyword" :aria-label="label('keyword')" :placeholder="label('keyword')" clearable maxlength="500" />
       <el-date-picker v-model="range" type="datetimerange" :start-placeholder="label('start')" :end-placeholder="label('end')" />
-      <el-switch v-model="live" :active-text="label('live')" />
+      <el-switch :model-value="live && !includeHistory" :disabled="includeHistory" :active-text="label('live')" @update:model-value="live = Boolean($event)" />
       <el-checkbox v-model="history">{{ label('history') }}</el-checkbox>
       <el-button :loading="loading" @click="refresh">{{ label('refresh') }}</el-button>
       <el-tooltip :content="label(includeHistory ? 'historyHelp' : 'tailHelp')"><span class="tail">{{ label(includeHistory ? 'history' : 'tail') }}</span></el-tooltip>
