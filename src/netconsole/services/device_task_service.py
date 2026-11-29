@@ -17,7 +17,7 @@ from netconsole.core.atomic_file import atomic_write_bytes, locked_file
 from netconsole.core.database import Database
 from netconsole.models.device import Device
 from netconsole.models.device_detail import identify_device_platform
-from netconsole.models.task_snapshot import utc_now_iso
+from netconsole.models.task_snapshot import TaskSnapshot, utc_now_iso
 from netconsole.models.task_state import TERMINAL_TASK_STATES
 from netconsole.parsers.h3c.version_parser import parse_version
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
@@ -35,6 +35,7 @@ from netconsole.services.device_scope import is_current_debug_device
 from netconsole.services.config_collection_web_service import ConfigCollectionApplicationService
 from netconsole.services.device_health_check_application_service import DeviceHealthCheckApplicationService
 from netconsole.services.device_upgrade_lab import SimulatedDevice, simulate_upgrade
+from netconsole.services.h3c_collect_service import CLI_FAILURE_MARKERS
 from netconsole.services.h3c_command_template import (
     CommandTemplatePreviewRequest,
     is_read_only_h3c_command,
@@ -109,6 +110,7 @@ class DeviceTaskReference(BaseModel):
     run_id: str
     target_count: int
     scheduled_at: AwareDatetime | None = None
+    lifecycle: Literal["CREATED", "QUEUED", "RETRYING"] = "QUEUED"
 
 
 class DeviceTaskSchedule(BaseModel):
@@ -119,6 +121,17 @@ class DeviceTaskSchedule(BaseModel):
     template_info: dict[str, object]
     status: Literal["WAITING", "SUBMITTED", "FAILED", "CANCELLED"] = "WAITING"
     error: str = ""
+
+
+def _device_task_lifecycle(snapshot: TaskSnapshot) -> str | None:
+    if snapshot.status in {"PENDING", "STARTING"}:
+        return "RETRYING" if snapshot.retry_of_task_id else "QUEUED"
+    if snapshot.status in {"RUNNING", "STOPPING"}:
+        return "RETRYING" if snapshot.retry_of_task_id else "RUNNING"
+    if snapshot.status in {"FAILED", "CANCELLED"}:
+        return snapshot.status.value
+    outcome = (snapshot.result or {}).get("business_status")
+    return {"SUCCESS": "SUCCEEDED", "PARTIAL_SUCCESS": "PARTIAL_SUCCESS", "FAILED": "FAILED"}.get(outcome)
 
 
 class DeviceTaskApplicationService:
@@ -262,7 +275,8 @@ class DeviceTaskApplicationService:
             trigger_source="scheduler" if scheduled_id else "retry" if retry_of_task_id else "ui",
             retry_of_task_id=retry_of_task_id,
         ))
-        return DeviceTaskReference(task_id=task_id, run_id=task_id, target_count=len(ids))
+        return DeviceTaskReference(task_id=task_id, run_id=task_id, target_count=len(ids),
+                                   lifecycle="RETRYING" if retry_of_task_id else "QUEUED")
 
     def _schedule_path(self, site: str) -> Path:
         library_path = self.template_library(site).repository.path
@@ -318,7 +332,7 @@ class DeviceTaskApplicationService:
                 raise ValueError("局点最多支持 100 项计划，请先移除已结束的计划")
             self._write_schedules(path, [*records, schedule])
         return DeviceTaskReference(
-            task_id=task_id, run_id=task_id, target_count=len(ids), scheduled_at=schedule.scheduled_at,
+            task_id=task_id, run_id=task_id, target_count=len(ids), scheduled_at=schedule.scheduled_at, lifecycle="CREATED",
         )
 
     def list_schedules(self, site: str) -> list[DeviceTaskSchedule]:
@@ -384,6 +398,7 @@ class DeviceTaskApplicationService:
         if snapshot is None or snapshot.task_type != DEVICE_TASK_TYPE or snapshot.owner != DEVICE_TASK_OWNER:
             raise KeyError(task_id)
         result = dict(snapshot.result or {})
+        result["lifecycle"] = _device_task_lifecycle(snapshot)
         items = result.get("items")
         if not include_inventory or not isinstance(items, list):
             return result
@@ -626,7 +641,7 @@ def _collect_device(
                 command_timeout=command_timeout, idle_timeout=min(10, command_timeout / 2),
                 max_pages=32, max_output_bytes=128_000, cancel_check=context.should_cancel,
             ).output
-            responses[command] = "" if device_cli_output_is_unsupported(device, response) else response.strip()
+            responses[command] = response.strip()
         return responses
 
     responses = run_netmiko_with_retry(
@@ -634,21 +649,33 @@ def _collect_device(
         check_cancelled=context.check_cancelled,
     )
     context.check_cancelled()
+    command_results = []
+    usable = {}
+    failures = []
+    for command, response in responses.items():
+        output = redact_web_task_text(sanitize_sensitive_text(response, device))[:4096]
+        rejected = device_cli_output_is_unsupported(device, response) or any(
+            line.strip().casefold().startswith(CLI_FAILURE_MARKERS) for line in response.splitlines()
+        )
+        if rejected:
+            command_status = "failed"
+            failures.append(f"{command}：设备拒绝查询")
+        elif not response:
+            command_status = "unavailable"
+            failures.append(f"{command}：未取得回显")
+        else:
+            command_status = "success"
+            usable[command] = response
+        command_results.append({"command": command, "status": command_status, "output": output})
+
+    details = {"command_results": command_results}
     if kind == "lldp":
         from netconsole.parsers.h3c.lldp_parser import parse_lldp_neighbors
 
-        records = parse_lldp_neighbors(responses[commands[0]], responses[commands[1]])
-        details = {"records": records[:128], "record_count": len(records)}
-    else:
-        details = {"command_results": [
-            {"command": command, "status": "success" if response else "unavailable",
-             "output": redact_web_task_text(sanitize_sensitive_text(response, device))[:4096]}
-            for command, response in responses.items()
-        ]}
-        if kind in {"version", "diagnostic"}:
-            version = parse_version(responses["display version"])
-            details["software_version"] = version.get("software_version")
-            details["device_model"] = version.get("model")
-    completed = sum(bool(output) for output in responses.values())
-    status = "success" if completed == len(responses) else "partial" if completed else "failed"
-    return {"status": status, "collected_at": utc_now_iso(), **details}
+        records = parse_lldp_neighbors(usable.get(commands[0], ""), usable.get(commands[1], ""))
+        details.update(records=records[:128], record_count=len(records), records_truncated=len(records) > 128)
+    elif kind in {"version", "diagnostic"}:
+        version = parse_version(usable.get("display version", ""))
+        details.update(software_version=version.get("software_version"), device_model=version.get("model"))
+    status = "success" if not failures else "partial" if usable else "failed"
+    return {"status": status, "collected_at": utc_now_iso(), "message": "；".join(failures), **details}

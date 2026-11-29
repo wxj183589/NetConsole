@@ -83,6 +83,53 @@ def test_raw_syslog_export_preserves_bytes_and_reports_provenance(tmp_path: Path
             }]
 
 
+def test_completed_run_exports_closed_syslog_without_ready_archive(tmp_path: Path) -> None:
+    _, repository, run_id = _setup_run(tmp_path)
+    entry = "realtime/syslog/原始.ndjson"
+    relative = f"active/2026-07-25/{entry}"
+    source = repository.db_path.parent / relative
+    source.parent.mkdir(parents=True)
+    data = b'{"receive_time":"2026-07-25T08:00:00+08:00"}\r\n'
+    source.write_bytes(data)
+    repository.upsert_raw_file({
+        "file_id": "raw-syslog", "run_id": run_id, "data_type": "syslog",
+        "relative_path": relative, "record_count": 1, "status": "CLOSED",
+        "sha256": hashlib.sha256(data).hexdigest(), "archive_status": "PENDING",
+    })
+    target = tmp_path / "未归档原始.zip"
+    payload = {"site_id": repository.site_id, "db_path": str(repository.db_path),
+               "filters": {"run_id": run_id, "start_at": "2026-07-25T00:00:00Z"}}
+    assert export_ground_archive_syslog(target, payload) == 1
+    with zipfile.ZipFile(target) as archive:
+        assert archive.read(entry) == data
+        manifest = json.loads(archive.read("export-manifest.json"))
+        assert manifest["source_archive_sha256"] is None
+        assert manifest["members"][0]["source"] == "CLOSED_FILE"
+    source.write_bytes(data + data)
+    with pytest.raises(GroundArchiveReadError, match="登记记录数或摘要"):
+        export_ground_archive_syslog(target, payload)
+
+
+def test_heartbeat_export_uses_resident_stream_within_selected_run(tmp_path: Path) -> None:
+    _, repository, run_id = _setup_run(tmp_path)
+    resident = repository.db_path.parent / "heartbeat" / "ping.jsonl"
+    _register_ping_file(
+        repository, resident, file_id="resident-ping", run_id="heartbeat-resident",
+        sample_id="resident-sample", ts="2026-07-25T08:00:00+08:00",
+    )
+    target = tmp_path / "heartbeat.json"
+    payload = {"site_id": repository.site_id, "db_path": str(repository.db_path), "raw_records": True,
+               "filters": {"run_id": run_id, "data_type": "heartbeat", "mr_id": "mr-ct",
+                           "start_at": START, "end_at": END}}
+    assert export_ground_history_json(target, payload) == 1
+    item = json.loads(target.read_text(encoding="utf-8"))["items"][0]
+    assert item["run_id"] == run_id
+    assert item["details"]["source_run_id"] == "heartbeat-resident"
+    payload["filters"]["start_at"] = "2026-07-25T06:59:59+08:00"
+    with pytest.raises(ValueError, match="NOT AVAILABLE"):
+        export_ground_history_json(target, payload)
+
+
 def test_quick_ping_raw_export_reads_verified_gzip(tmp_path: Path, monkeypatch) -> None:
     _, repository, run_id = _setup_run(tmp_path)
     relative = "quick_ping/fixture.ndjson"

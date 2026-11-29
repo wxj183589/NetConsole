@@ -178,6 +178,7 @@ export interface AcOptical {
 
 export interface AcApDetail {
   ap: AcAp
+  detail?: { ap_group_name?: string | null }
   radios: AcRadio[]
   lldp: AcLldp
   optical: AcOptical

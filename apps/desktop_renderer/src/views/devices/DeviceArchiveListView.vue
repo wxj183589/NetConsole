@@ -3,32 +3,20 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import { Search } from '@element-plus/icons-vue'
 import { listDevices } from '../../api/deviceManagement'
 import { t } from '../../i18n/runtime'
+import { usePageLoad } from '../../composables/usePageLoad'
 import type { DevicePage } from '../../types/deviceManagement'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
 const searchInput = ref('')
-const result = ref<DevicePage | null>(null)
-const loading = ref(false)
-const failed = ref(false)
+const { data: result, state, showSkeleton, load: requestPage, clear } = usePageLoad<DevicePage>(page => !page.items.length)
 const pageSize = 30
 let search = ''
-let generation = 0
+let requestedPage = 1
 
-async function load(page = 1): Promise<void> {
-  const request = ++generation
-  loading.value = true
-  failed.value = false
-  try {
-    const response = await listDevices({ search, page, page_size: pageSize, work_scope_status: 'all' })
-    if (request === generation) result.value = response
-  } catch {
-    if (request === generation) {
-      result.value = null
-      failed.value = true
-    }
-  } finally {
-    if (request === generation) loading.value = false
-  }
+function load(page = 1): Promise<void> {
+  requestedPage = page
+  const query = { search, page, page_size: pageSize, work_scope_status: 'all' as const }
+  return requestPage(JSON.stringify(query), signal => listDevices(query, signal))
 }
 
 function submitSearch(): void {
@@ -37,7 +25,7 @@ function submitSearch(): void {
 }
 
 function reloadSite(): void {
-  result.value = null
+  clear()
   void load()
 }
 
@@ -46,7 +34,6 @@ onMounted(() => {
   void load()
 })
 onUnmounted(() => {
-  generation++
   window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, reloadSite)
 })
 </script>
@@ -58,8 +45,11 @@ onUnmounted(() => {
       <el-input v-model="searchInput" :prefix-icon="Search" clearable :aria-label="t('device_archive.search', '搜索设备')" :placeholder="t('device_archive.search', '搜索设备')" @clear="submitSearch" />
       <el-button native-type="submit">{{ t('device_archive.search_action', '搜索') }}</el-button>
     </form>
-    <el-alert v-if="failed" type="error" :closable="false" :title="t('device_archive.load_failed', '设备档案列表加载失败')" />
-    <el-table v-else v-loading="loading" :data="result?.items ?? []" row-key="device_uuid" height="100%" :empty-text="t('device_archive.empty', '没有匹配的设备')">
+    <el-alert v-if="state === 'ERROR'" type="error" :closable="false" :title="t('device_archive.load_failed', '设备档案列表加载失败')">
+      <el-button size="small" @click="load(requestedPage)">{{ t('common.retry', '重试') }}</el-button>
+    </el-alert>
+    <el-skeleton v-if="showSkeleton" :rows="6" />
+    <el-table v-if="result" v-loading="state === 'REFRESHING'" :data="result.items" row-key="device_uuid" height="100%" :empty-text="t('device_archive.empty', '没有匹配的设备')">
       <el-table-column prop="name" :label="t('device_archive.name', '设备名称')" min-width="180" show-overflow-tooltip>
         <template #default="{ row }">
           <RouterLink :to="{ name: 'device-detail', params: { deviceId: row.device_uuid } }">{{ row.name || row.primary_address || row.device_uuid }}</RouterLink>

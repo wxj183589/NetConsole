@@ -39,8 +39,8 @@ def download_checkpoint(service, source: str, destination: Path, checkpoint: Pat
                 remaining = offset
                 while remaining:
                     check_cancel(cancel)
-                    chunk = local.read(min(1024 * 1024, remaining))
-                    if not chunk or remote.read(len(chunk)) != chunk:
+                    chunk = remote.read(min(1024 * 1024, remaining))
+                    if not chunk or local.read(len(chunk)) != chunk:
                         raise ValueError("源文件前缀与断点不一致，拒绝续传")
                     remaining -= len(chunk)
         remote.seek(offset)
@@ -64,13 +64,16 @@ def download_checkpoint(service, source: str, destination: Path, checkpoint: Pat
     with sftp.open(source, "rb") as remote, checkpoint.open("rb") as local:
         while True:
             check_cancel(cancel)
-            a, b = remote.read(1024 * 1024), local.read(1024 * 1024)
-            if len(a) != len(b):
-                raise IOError("完整性校验长度不一致")
-            remote_hash.update(a)
-            local_hash.update(b)
-            if not a:
+            remote_chunk = remote.read(1024 * 1024)
+            if not remote_chunk:
+                if local.read(1):
+                    raise IOError("完整性校验长度不一致")
                 break
+            local_chunk = local.read(len(remote_chunk))
+            if len(local_chunk) != len(remote_chunk):
+                raise IOError("完整性校验长度不一致")
+            remote_hash.update(remote_chunk)
+            local_hash.update(local_chunk)
     if remote_hash.digest() != local_hash.digest():
         raise IOError("完整文件 SHA-256 不一致")
     if _identity(sftp.stat(source)) != identity:

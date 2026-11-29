@@ -239,6 +239,8 @@ def test_task_executes_registered_worker_and_retries_failed_device(runtime, monk
     assert response.status_code == 202, response.text
     task_id = response.json()["task_id"]
     assert response.json()["run_id"] == task_id
+    assert response.json()["lifecycle"] == "QUEUED"
+    assert client.get(f"/device-operations/tasks/{task_id}/result").json()["lifecycle"] == "RUNNING"
     job = adapter.jobs[task_id]
     progress = []
     result = get_handler(job.task_type)(JobContext.from_job(
@@ -254,6 +256,8 @@ def test_task_executes_registered_worker_and_retries_failed_device(runtime, monk
     response = client.post(f"/device-operations/tasks/{task_id}/retry")
     assert response.status_code == 202, response.text
     retry = adapter.jobs[response.json()["task_id"]]
+    assert response.json()["lifecycle"] == "RETRYING"
+    assert client.get(f"/device-operations/tasks/{retry.job_id}/result").json()["lifecycle"] == "RETRYING"
     assert retry.retry_of_task_id == task_id
     assert retry.params["device_uuids"] == [sw_b.device_uuid]
 
@@ -261,11 +265,38 @@ def test_task_executes_registered_worker_and_retries_failed_device(runtime, monk
     assert client.post(retry_path, params={"device_uuid": sw_a.device_uuid}).status_code == 422
     assert client.post(retry_path, params={"device_uuid": sw_b.device_uuid}).status_code == 409
     adapter.complete(retry.job_id, {"kind": "version", "items": [result["items"][1]]})
+    assert client.get(f"/device-operations/tasks/{retry.job_id}/result").json()["lifecycle"] is None
     response = client.post(retry_path, params={"device_uuid": sw_b.device_uuid})
     assert response.status_code == 202
     selected_retry = adapter.jobs[response.json()["task_id"]]
     assert selected_retry.retry_of_task_id == task_id
     assert selected_retry.params["device_uuids"] == [sw_b.device_uuid]
+
+
+@pytest.mark.parametrize(("kind", "rejected", "expected"), [
+    ("version", {"display version": "Permission denied"}, "failed"),
+    ("lldp", {"display lldp neighbor-information list": "% Unrecognized command",
+              "display lldp neighbor-information verbose": "% Permission denied"}, "failed"),
+    ("diagnostic", {"display memory": "% Unrecognized command"}, "partial"),
+])
+def test_device_task_records_cli_rejection_in_device_result(runtime, monkeypatch, kind, rejected, expected):
+    client, adapter, switch, _ = runtime
+    monkeypatch.setattr(device_task_service, "run_netmiko_with_retry",
+                        lambda device, execute, **kw: execute(None, SimpleNamespace(encoding="utf-8")))
+    monkeypatch.setattr(device_task_service, "safe_send_command_with_paging",
+                        lambda conn, command, **kw: SimpleNamespace(output=rejected.get(command, "valid response")))
+    response = client.post("/device-operations/tasks", json={"kind": kind, "device_uuids": [switch.device_uuid]})
+    assert response.status_code == 202
+    job = adapter.jobs[response.json()["task_id"]]
+    result = get_handler(job.task_type)(JobContext.from_job(job))
+    adapter.complete(job.job_id, result)
+    stored = client.get(f"/device-operations/tasks/{job.job_id}/result").json()
+    item = stored["items"][0]
+    assert item["status"] == expected
+    assert stored["business_status"] == ("FAILED" if expected == "failed" else "PARTIAL_SUCCESS")
+    assert stored["lifecycle"] == stored["business_status"]
+    assert {row["command"]: row["output"] for row in item["command_results"] if row["status"] == "failed"} == rejected
+    assert all(command in item["message"] for command in rejected)
 
 
 def test_read_only_device_collection_disables_address_fallback_after_command_failure(
@@ -342,6 +373,10 @@ def test_device_task_terminal_outcome_matrix(runtime, monkeypatch, target_count,
     job = adapter.jobs[response.json()["task_id"]]
     result = get_handler(job.task_type)(JobContext.from_job(job))
     assert result["business_status"] == business_status
+    adapter.complete(job.job_id, result)
+    assert client.get(f"/device-operations/tasks/{job.job_id}/result").json()["lifecycle"] == (
+        "SUCCEEDED" if business_status == "SUCCESS" else "FAILED"
+    )
     assert result["failed" if fail else "success"] == target_count
     if fail:
         assert result["primary_failure_reason"] == f"fixture timeout for {first.name}"
@@ -395,6 +430,7 @@ def test_persisted_one_time_schedule_recovers_and_dispatches_once(runtime):
     assert task_id not in adapter.jobs
     restarted = device_task_service.DeviceTaskApplicationService(tasks, adapter)
     assert restarted.list_schedules("demo")[0].status == "WAITING"
+    assert response.json()["lifecycle"] == "CREATED"
     assert restarted.list_schedules("another") == []
     restarted.dispatch_schedules("demo", now=scheduled_at - timedelta(seconds=1))
     assert task_id not in adapter.jobs

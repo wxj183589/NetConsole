@@ -2926,7 +2926,7 @@ class RailTransitWebApplicationService:
             not filters.get("run_id") or filters.get("data_type") != "syslog_raw"
             or any(filters.get(key) for key in ("train_id", "mr_id", "mr_role", "event_type"))
         ):
-            raise RailTransitWebError("INVALID_HISTORY_FILTER", "原始 Syslog 导出需要指定归档运行，可按接收时间筛选")
+            raise RailTransitWebError("INVALID_HISTORY_FILTER", "原始 Syslog 导出需要指定运行，可按接收时间筛选")
         artifact_type = "zip" if output_format == "syslog_zip" else output_format
         task_id = f"rail-export-{uuid4().hex}"
         reservation = self.artifact_store.reserve(
@@ -2934,7 +2934,7 @@ class RailTransitWebApplicationService:
             artifact_type=artifact_type, task_id=task_id,
             task_type=self._ARTIFACT_TASK_TYPES["ground_history"],
             output_root=self.paths.ground_unattended_root(site_id) / "exports",
-            preferred_name="归档原始Syslog.zip" if output_format == "syslog_zip" else f"地面无人值守历史.{artifact_type}",
+            preferred_name="原始Syslog.zip" if output_format == "syslog_zip" else f"地面无人值守历史.{artifact_type}",
         )
         job = ExportTaskSpec(
             task_type="ground_history_csv", output_path=str(reservation.output_path),

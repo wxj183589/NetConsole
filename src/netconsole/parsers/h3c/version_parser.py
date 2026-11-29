@@ -6,7 +6,7 @@ import re
 _COMWARE_VERSION_RE = re.compile(
     r"(?i)(?:\bcomware\s+(?:software|platform\s+software)\s*,\s*)?"
     r"\bversion\s+([0-9]+(?:\.[0-9]+)+)\s*,?\s*"
-    r"\brelease\s+([A-Za-z0-9]+)"
+    r"\b(release|alpha)\s+([A-Za-z0-9]+)"
 )
 
 
@@ -115,16 +115,17 @@ def parse_comware_version_details(value: object) -> dict[str, object] | None:
     if not match:
         return None
     version = match.group(1)
-    release = match.group(2)
+    build_kind = match.group(2).capitalize()
+    build_number = match.group(3)
     parts = version.split(".")
     major = int(parts[0])
     train = ".".join(parts[:2]) if len(parts) >= 2 else parts[0]
     return {
         "software_family": "Comware",
-        "software_version": f"Version {version} Release {release}",
+        "software_version": f"Version {version} {build_kind} {build_number}",
         "software_major_version": major,
         "software_train": train,
-        "software_release": release,
+        "software_release": build_number if build_kind == "Release" else None,
     }
 
 

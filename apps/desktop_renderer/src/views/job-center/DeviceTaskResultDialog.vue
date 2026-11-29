@@ -3,7 +3,7 @@ import { activeSiteContext } from '../../stores/siteContext'
 import { computed, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 
-import { getDeviceTaskResult, retryDeviceTask, startDeviceTaskResultExport, type DeviceExecution } from '../../api/deviceOperations'
+import { getDeviceTaskResult, retryDeviceTask, startDeviceTaskResultExport, type DeviceExecution, type DeviceTaskResult } from '../../api/deviceOperations'
 import { isFeatureEnabled } from '../../features'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 
@@ -11,8 +11,10 @@ const open = defineModel<boolean>({ required: true })
 const props = defineProps<{ taskId: string }>()
 const emit = defineEmits<{ submitted: [id: string] }>()
 const labels = { success: '成功', failed: '失败', partial: '部分成功', skipped: '已跳过' }
-const commandLabels: Record<string, string> = { success: '成功', unavailable: '未取得回显' }
+const commandLabels: Record<string, string> = { success: '成功', failed: '设备拒绝查询', unavailable: '未取得回显' }
 const items = ref<DeviceExecution[]>([])
+const lifecycle = ref<DeviceTaskResult['lifecycle']>()
+const phaseLabels = { CREATED: '已创建', QUEUED: '排队中', RUNNING: '执行中', RETRYING: '重试中', CANCELLED: '已取消', FAILED: '执行失败', SUCCEEDED: '执行成功', PARTIAL_SUCCESS: '部分成功' }
 const generatedConfig = ref(false)
 const error = ref('')
 const busy = ref(false)
@@ -38,6 +40,7 @@ async function load(): Promise<void> {
   const site = activeSiteContext.value?.siteId || ''
   resultSite = site
   items.value = []
+  lifecycle.value = undefined
   busy.value = true
   error.value = ''
   try {
@@ -45,6 +48,7 @@ async function load(): Promise<void> {
     const result = await getDeviceTaskResult(props.taskId, site)
     if (generation === loadGeneration && site === activeSiteContext.value?.siteId) {
       items.value = result.items ?? []
+      lifecycle.value = result.lifecycle
       generatedConfig.value = result.kind === 'config_generate'
     }
   } catch (cause) {
@@ -56,16 +60,18 @@ async function load(): Promise<void> {
 
 async function retry(deviceUuid?: string): Promise<void> {
   if (busy.value || !hasRetry.value || !resultSite || resultSite !== activeSiteContext.value?.siteId) return
+  const generation = loadGeneration
   busy.value = true
   error.value = ''
   try {
     const result = await retryDeviceTask(props.taskId, resultSite, deviceUuid)
+    if (generation !== loadGeneration || resultSite !== activeSiteContext.value?.siteId) return
     open.value = false
     emit('submitted', result.task_id)
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '任务重试失败'
+    if (generation === loadGeneration) error.value = cause instanceof Error ? cause.message : '任务重试失败'
   } finally {
-    busy.value = false
+    if (generation === loadGeneration) busy.value = false
   }
 }
 
@@ -110,7 +116,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
 </script>
 
 <template>
-  <el-dialog v-model="open" title="逐设备结果" width="min(880px, 94vw)">
+  <el-dialog v-model="open" :title="lifecycle ? `逐设备结果 · ${phaseLabels[lifecycle]}` : '逐设备结果'" width="min(880px, 94vw)">
     <div v-loading="busy" class="results">
       <el-alert v-if="error" :title="error" type="error" :closable="false" />
       <el-empty v-else-if="!items.length && !busy" description="暂无设备执行结果" />

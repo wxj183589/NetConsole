@@ -6,6 +6,7 @@ import csv
 import base64
 import hashlib
 import json
+from contextlib import closing
 from itertools import islice
 from zipfile import ZipFile
 from pathlib import Path
@@ -16,6 +17,7 @@ from netconsole.services.ground_unattended.history_query import GroundHistoryQue
 from netconsole.services.ground_unattended.raw_query import GroundRawStreamQueryService, _parse_time
 from netconsole.services.ground_unattended.quick_ping import open_quick_ping_segment
 from netconsole.services.ground_unattended.archive_reader import GroundArchiveReader, GroundArchiveReadError
+from netconsole.services.ground_unattended.heartbeat_supervisor import HEARTBEAT_STREAM_ID
 from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
 
 
@@ -45,13 +47,24 @@ def _export_rows(payload, should_cancel):
         sources = ((relative, {}) for relative in dict.fromkeys(run.get("segment_paths") or []))
         time_key = "received_at"
     else:
-        sources = ((str(row["relative_path"]), row) for row in repository.list_raw_files_for_run(run_id)
-                   if row["data_type"] == "ping")
+        ping_files = [
+            row for row in repository.list_raw_files_for_run(run_id)
+            if row["data_type"] == "ping"
+            and (not filters.get("mr_id") or row["device_uuid"] == filters["mr_id"])
+            and (not filters.get("train_id") or row["train_id"] == filters["train_id"])
+        ]
+        if not ping_files and kind == "heartbeat" and run_id != HEARTBEAT_STREAM_ID and start and end:
+            run = repository.get_run(run_id) or {}
+            run_start = _parse_time(run.get("actual_started_at") or run.get("scheduled_start_at") or "")
+            run_end = _parse_time(run.get("actual_ended_at") or run.get("scheduled_end_at") or "")
+            if run_start and run_end and run_start <= start <= end <= run_end:
+                ping_files = repository.list_raw_files_for_run(HEARTBEAT_STREAM_ID)
+        sources = ((str(row["relative_path"]), row) for row in ping_files if row["data_type"] == "ping")
         time_key = "ts"
 
     def read_lines(relative, registered):
         if registered.get("archive_status") == "ARCHIVED":
-            inspection = stream.archive_reader.inspect_run(run_id)
+            inspection = stream.archive_reader.inspect_run(str(registered["run_id"]))
             if inspection is None:
                 return
             yield from stream.archive_reader.iter_registered_lines(inspection, registered)
@@ -121,6 +134,13 @@ def _export_rows(payload, should_cancel):
         return
 
     for relative, registered in sources:
+        file_start = _parse_time(str(registered.get("start_time") or ""))
+        file_end = _parse_time(str(registered.get("end_time") or ""))
+        if (start and file_end and file_end < start) or (end and file_start and file_start > end):
+            continue
+        if ((filters.get("mr_id") and registered.get("device_uuid") and registered["device_uuid"] != filters["mr_id"])
+            or (filters.get("train_id") and registered.get("train_id") and registered["train_id"] != filters["train_id"])):
+            continue
         for number, (line, entry) in enumerate(read_lines(relative, registered), 1):
             if should_cancel and should_cancel():
                 raise ExportCancelled("导出已取消")
@@ -140,6 +160,7 @@ def _export_rows(payload, should_cancel):
                     "record_id": f"{registered.get('file_id') or entry}:{number}", "data_type": kind,
                     "ts": record.get(time_key), "run_id": run_id, "train_id": train_id, "mr_id": mr_id,
                     "details": {"record": record, "source_path": entry, "source_line_number": number,
+                                "source_run_id": registered.get("run_id") or run_id,
                                 "raw_record_base64": base64.b64encode(line).decode("ascii")},
                 }
 
@@ -233,13 +254,17 @@ def export_ground_archive_syslog(
     start = _parse_time(str(filters.get("start_at") or ""))
     end = _parse_time(str(filters.get("end_at") or ""))
     inspection = reader.inspect_run(run_id)
-    if inspection is None:
-        raise GroundArchiveReadError("所选运行没有就绪归档")
+    run = repository.get_run(run_id) or {}
+    if inspection is None and run.get("state") != "COMPLETED":
+        raise GroundArchiveReadError("仅支持已结束的运行或就绪归档")
+    stream = GroundRawStreamQueryService(repository)
     files = {}
     for row in repository.list_raw_files_for_run(run_id):
-        if row.get("data_type") != "syslog" or row.get("archive_status") != "ARCHIVED":
+        if row.get("data_type") != "syslog":
             continue
         entry = reader.entry_for_registered_file(row)
+        if not entry.startswith(("realtime/syslog/", "syslog/")):
+            raise GroundArchiveReadError("登记文件不属于原始 Syslog 目录")
         if entry in files:
             raise GroundArchiveReadError(f"归档成员存在重复登记：{entry}")
         files[entry] = row
@@ -256,8 +281,22 @@ def export_ground_archive_syslog(
             selected = 0
             scanned = 0
             missing_time = 0
-            with output.open(entry, "w", force_zip64=True) as member:
-                for scanned, (line, _entry) in enumerate(reader.iter_registered_lines(inspection, registered), 1):
+            archived = registered.get("archive_status") == "ARCHIVED"
+            if archived:
+                if inspection is None:
+                    raise GroundArchiveReadError("登记的原始文件缺少就绪归档")
+                lines = (line for line, _ in reader.iter_registered_lines(inspection, registered))
+            else:
+                if run.get("state") != "COMPLETED" or registered.get("status") != "CLOSED":
+                    raise GroundArchiveReadError("原始 Syslog 尚未关闭")
+                relative = Path(registered["relative_path"])
+                if relative.parts[:2] != ("active", run.get("run_date")):
+                    raise GroundArchiveReadError("原始 Syslog 登记路径不属于所选运行日期")
+                lines = stream._registered_path(str(relative)).open("rb")
+            source_digest = hashlib.sha256()
+            with closing(lines), output.open(entry, "w", force_zip64=True) as member:
+                for scanned, line in enumerate(lines, 1):
+                    source_digest.update(line)
                     if scanned % 500 == 0 and should_cancel and should_cancel():
                         raise ExportCancelled("导出已取消")
                     if start or end:
@@ -275,7 +314,12 @@ def export_ground_archive_syslog(
                     digest.update(line)
                     selected += 1
                     count += 1
+            if not archived and (scanned != registered["record_count"] or (
+                registered.get("sha256") and source_digest.hexdigest() != registered["sha256"]
+            )):
+                raise GroundArchiveReadError("原始 Syslog 与登记记录数或摘要不一致")
             members.append({
+                **({} if archived else {"source": "CLOSED_FILE"}),
                 "path": entry, "file_id": registered.get("file_id"),
                 "source_line_count": scanned, "exported_line_count": selected,
                 "missing_time_count": missing_time, "sha256": digest.hexdigest(),
@@ -284,7 +328,7 @@ def export_ground_archive_syslog(
                 progress("write_history", count, 0, f"已导出 {count} 条原始 Syslog")
         output.writestr("export-manifest.json", json.dumps({
             "site_id": payload["site_id"], "run_id": run_id,
-            "source_archive_sha256": inspection.archive_sha256,
+            "source_archive_sha256": inspection.archive_sha256 if inspection else None,
             "start_at": filters.get("start_at"), "end_at": filters.get("end_at"),
             "exported_line_count": count, "members": members,
         }, ensure_ascii=False, indent=2))

@@ -37,12 +37,16 @@ export function siteContextFromRecord(value: unknown): SiteContext | null {
 export function setActiveSiteContext(value: unknown): SiteContext | null {
   const context = siteContextFromRecord(value)
   if (!context) return null
+  refreshGeneration += 1
+  refreshPromise = null
   activeSiteContext.value = context
   siteContextState.value = 'ready'
   return context
 }
 
 export function markSiteContextSwitching(): void {
+  refreshGeneration += 1
+  refreshPromise = null
   siteContextState.value = 'switching'
 }
 
@@ -52,6 +56,7 @@ export function markSiteContextRollback(): void {
 
 export function clearSiteContext(state: SiteContextState = 'loading'): void {
   refreshGeneration += 1
+  refreshPromise = null
   activeSiteContext.value = null
   siteContextState.value = state
 }
@@ -63,7 +68,7 @@ export function getSiteContextSnapshot(): SiteContext | null {
 export async function refreshSiteContext(): Promise<SiteContext | null> {
   if (refreshPromise) return refreshPromise
   const generation = ++refreshGeneration
-  siteContextState.value = 'loading'
+  if (siteContextState.value !== 'switching') siteContextState.value = 'loading'
   const request = getActiveSiteRuntimeContext()
     .then((record) => {
       const context = siteContextFromRecord({
@@ -77,14 +82,15 @@ export async function refreshSiteContext(): Promise<SiteContext | null> {
         // reserve error for a failed request.
         siteContextState.value = 'ready'
       }
-      return context
+      return generation === refreshGeneration ? context : activeSiteContext.value
     })
     .catch((cause) => {
       if (generation === refreshGeneration) {
         activeSiteContext.value = null
         siteContextState.value = 'error'
       }
-      throw cause
+      if (generation === refreshGeneration) throw cause
+      return activeSiteContext.value
     })
     .finally(() => {
       if (refreshPromise === request) refreshPromise = null

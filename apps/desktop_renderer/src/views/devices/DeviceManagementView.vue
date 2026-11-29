@@ -602,14 +602,17 @@ onBeforeUnmount(() => {
   window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
 })
 
-async function initializeSiteContext(): Promise<void> {
+async function initializeSiteContext(committedSiteId = ''): Promise<void> {
   const generation = ++siteContextGeneration
-  let nextSiteId = ''
-  try {
-    nextSiteId = String((await getActiveSite()).site_id || '').trim()
-  } catch {
-    // Older or temporarily unavailable backends still expose the site in the list response.
+  let nextSiteId = committedSiteId
+  if (!nextSiteId) {
+    try {
+      nextSiteId = String((await getActiveSite()).site_id || '').trim()
+    } catch {
+      // Older or temporarily unavailable backends still expose the site in the list response.
+    }
   }
+  if (!componentActive || generation !== siteContextGeneration) return
   if (!nextSiteId) {
     await loadDevices()
     nextSiteId = String(pageData.value.site_name || '').trim() || 'active-site'
@@ -623,14 +626,16 @@ async function initializeSiteContext(): Promise<void> {
   await loadDevices()
 }
 
-function handleSiteContextChanged(): void {
+function handleSiteContextChanged(event: Event): void {
   deviceRequestGeneration++
+  pageData.value = emptyPage()
   groupCounts.value = []
   groupTotals.value = null
   importTaskIds.value = []
   queryStateReady = false
   selectedUuids.value = []
-  void initializeSiteContext()
+  const context = (event as CustomEvent<{ siteId?: string } | null>).detail
+  void initializeSiteContext(context?.siteId)
 }
 
 async function loadDevices(resetPage = false, preserveSelection = false): Promise<void> {

@@ -676,7 +676,10 @@ class TerminalSftpManager:
         task_id = uuid.uuid4().hex
         params.pop("task_center_id", None)
         if kind == "DOWNLOAD":
-            params.setdefault("checkpoint_id", task_id)
+            # A remote filename can match the internal checkpoint journal. Keep the
+            # published result in its own task directory, including across retries.
+            if "checkpoint_id" not in params:
+                params["checkpoint_id"] = uuid.uuid4().hex
         task = _TransferTask(
             TerminalSftpTransferSnapshot(task_id, session.snapshot.session_id, kind, source, target,
                                          site_name=session.snapshot.site_name, device_uuid=session.snapshot.device_uuid,

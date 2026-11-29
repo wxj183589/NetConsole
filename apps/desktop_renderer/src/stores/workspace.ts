@@ -1,6 +1,6 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import type { Router } from 'vue-router'
+import { isNavigationFailure, NavigationFailureType, type Router } from 'vue-router'
 
 import {
   WORKSPACE_DEFAULT_ROUTE,
@@ -35,6 +35,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let router: Router | undefined
   let removeAfterEach: (() => void) | undefined
   let saveTimer: ReturnType<typeof setTimeout> | undefined
+  let activation = 0
 
   const activeTab = computed(() => (
     tabs.value.find((tab) => tab.id === activeTabId.value) || null
@@ -70,8 +71,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       activeTabId.value = tab.id
     }
     sortTabs()
-    removeAfterEach = nextRouter.afterEach((to) => {
-      synchronizeRoute(to.fullPath)
+    removeAfterEach = nextRouter.afterEach((to, _from, failure) => {
+      if (!failure) synchronizeRoute(to.fullPath)
     })
     initialized.value = true
     const initialRoute = nextRouter.currentRoute.value
@@ -144,8 +145,26 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     syncTitle()
     scheduleSave()
     if (router && router.currentRoute.value.fullPath !== targetRoute) {
-      await router.push(targetRoute)
+      const attempt = ++activation
+      const previousRoute = router.currentRoute.value.fullPath
+      try {
+        const failure = await router.push(targetRoute)
+        if (failure && !isNavigationFailure(failure, NavigationFailureType.cancelled)) {
+          restoreCurrentTabAfterFailure(attempt, previousRoute)
+        }
+      } catch {
+        restoreCurrentTabAfterFailure(attempt, previousRoute)
+      }
     }
+  }
+
+  function restoreCurrentTabAfterFailure(attempt: number, previousRoute: string): void {
+    if (attempt !== activation || router?.currentRoute.value.fullPath !== previousRoute) return
+    const previous = tabs.value.find((tab) => tab.routeFullPath === previousRoute)
+    if (previous) activeTabId.value = previous.id
+    else synchronizeRoute(previousRoute)
+    syncTitle()
+    scheduleSave()
   }
 
   async function closeTab(tabId: string): Promise<void> {

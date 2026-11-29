@@ -51,6 +51,7 @@ const mrOptions = computed<MrOption[]>(() => {
   return [...items.values()].sort((a, b) => `${a.trainNo}-${a.role}`.localeCompare(`${b.trainNo}-${b.role}`, 'zh-CN', { numeric: true }))
 })
 const selectedRun = computed(() => props.runs.find((item) => item.run_id === selectedRunId.value))
+const canExportSyslog = computed(() => selectedRun.value?.archive_status === 'READY' || selectedRun.value?.state === 'COMPLETED')
 const selectedMr = computed(() => mrOptions.value.find((item) => item.id === selectedMrId.value))
 const displayEvents = computed(() => eventResult.value || result.value)
 const eventCutoff = computed(() => {
@@ -338,7 +339,7 @@ const quickExportTarget = ref('')
 async function exportTimeline(format: 'csv' | 'json' | 'syslog_zip' = 'csv', useSelectedRange = false, raw = false): Promise<void> {
   const run = selectedRun.value
   const filters = format === 'syslog_zip'
-    ? run?.archive_status === 'READY' && (!useSelectedRange || timelineFilters.value)
+    ? run && canExportSyslog.value && (!useSelectedRange || timelineFilters.value)
       ? {
         run_id: run.run_id, data_type: 'syslog_raw',
         ...(useSelectedRange && timelineFilters.value ? {
@@ -361,7 +362,7 @@ async function exportTimeline(format: 'csv' | 'json' | 'syslog_zip' = 'csv', use
   try {
     await submitExportAfterDestinationSelected({
       action: format === 'syslog_zip' ? 'rail.ground_archive_syslog' : format === 'json' ? 'rail.ground_history_json' : 'rail.ground_history',
-      suggestedName: raw ? `原始记录-${rawExportKind.value}-${run?.run_date}.${format}` : format === 'syslog_zip' ? `归档原始Syslog-${run?.run_date}.zip` : `ground_timeline_${run?.run_date}.${format}`,
+      suggestedName: raw ? `原始记录-${rawExportKind.value}-${run?.run_date}.${format}` : format === 'syslog_zip' ? `原始Syslog-${run?.run_date}.zip` : `ground_timeline_${run?.run_date}.${format}`,
       context: filters,
       submit: () => raw ? startGroundHistoryExport(filters, site, format, { targetIp }) : startGroundHistoryExport(filters, site, format),
       taskId: (task) => task.task_id,
@@ -415,8 +416,8 @@ onBeforeUnmount(() => { stopRequests(); clearTimeline() })
       <el-button :loading="timelineLoading" @click="loadTimeline()">查询时间轴</el-button>
       <el-button v-if="isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!timelinePage?.items.length || !isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_history')" @click="exportTimeline()">导出 CSV</el-button>
       <el-button v-if="isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!timelinePage?.items.length || !isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_history_json')" @click="exportTimeline('json')">导出 JSON</el-button>
-      <el-button v-if="selectedRun.archive_status === 'READY' && isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_archive_syslog')" @click="exportTimeline('syslog_zip')">导出整次归档原始 Syslog</el-button>
-      <el-button v-if="selectedRun.archive_status === 'READY' && isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!timelineFilters || !isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_archive_syslog')" @click="exportTimeline('syslog_zip', true)">按时间范围导出原始 Syslog</el-button>
+      <el-button v-if="canExportSyslog && isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_archive_syslog')" @click="exportTimeline('syslog_zip')">导出整次原始 Syslog</el-button>
+      <el-button v-if="canExportSyslog && isFeatureVisible(historyExportFeature)" :loading="timelineExporting" :disabled="!timelineFilters || !isFeatureEnabled(historyExportFeature) || hasActiveExportAction('rail.ground_archive_syslog')" @click="exportTimeline('syslog_zip', true)">按时间范围导出原始 Syslog</el-button>
       <el-dropdown v-if="isFeatureEnabled(historyExportFeature)" trigger="click">
         <el-button :disabled="!timelineFilters || timelineExporting">原始记录</el-button>
         <template #dropdown>

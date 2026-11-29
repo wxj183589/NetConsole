@@ -978,6 +978,7 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
           </div>
           <el-descriptions :column="2" border>
             <el-descriptions-item label="型号">{{ display(store.selected.ap.model) }}</el-descriptions-item>
+            <el-descriptions-item :label="t('ac.ap.group', 'AP 分组')">{{ display(store.selected.detail?.ap_group_name) }}</el-descriptions-item>
             <el-descriptions-item label="软件版本">{{ display(store.selected.ap.software_version) }}</el-descriptions-item>
             <el-descriptions-item label="硬件版本">{{ display(store.selected.ap.hardware_version) }}</el-descriptions-item>
             <el-descriptions-item label="Boot 版本">{{ display(store.selected.ap.boot_version) }}</el-descriptions-item>
