@@ -34,13 +34,26 @@ def _wait(predicate, timeout: float = 60) -> None:
         time.sleep(0.01)
 
 
+def _dual_transport_port() -> int:
+    for _ in range(50):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp, socket.socket() as tcp:
+            udp.bind(("127.0.0.1", 0))
+            port = udp.getsockname()[1]
+            try:
+                tcp.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    pytest.fail("No free loopback port for both TCP and UDP")
+
+
 def _receiver(tmp_path: Path, *, tcp_enabled: bool = False) -> SyslogUdpReceiver:
     repository = GroundUnattendedRepository(tmp_path / "ground" / "index.sqlite", site_id="site-a")
     receiver = SyslogUdpReceiver(repository=repository, site_id="site-a")
     receiver.start(
         run_id="stress", run_date="2026-09-04",
         active_dir=tmp_path / "ground" / "active" / "2026-09-04",
-        listen_host="127.0.0.1", listen_port=0, queue_capacity=100,
+        listen_host="127.0.0.1", listen_port=_dual_transport_port() if tcp_enabled else 0, queue_capacity=100,
         flush_records=100, flush_interval_seconds=0.05,
         event_batch_size=500, event_batch_interval_seconds=0.05,
         tcp_enabled=tcp_enabled,

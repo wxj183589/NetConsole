@@ -27,11 +27,11 @@ def free_port(udp=False):
 def free_syslog_port(*excluded_ports):
     for _ in range(50):
         port = free_port(udp=True)
-        if port == 65535 or {port, port + 1}.intersection(excluded_ports):
+        if port in excluded_ports:
             continue
         try:
             with socket.socket() as probe:
-                probe.bind(("127.0.0.1", port + 1))
+                probe.bind(("127.0.0.1", port))
             return port
         except OSError:
             continue
