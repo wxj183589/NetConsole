@@ -600,7 +600,10 @@ def test_udp_clean_stop_restart_does_not_replay_consumed_spool(tmp_path: Path) -
     assert restarted.stop(timeout_seconds=10)["success"] is True
 
 
-def test_udp_force_exit_recovers_raw_without_duplicate_projection(tmp_path: Path) -> None:
+@pytest.mark.parametrize("crash_point", ["before_transaction", "after_insert"])
+def test_udp_force_exit_recovers_raw_without_duplicate_projection(
+    tmp_path: Path, crash_point: str,
+) -> None:
     child_code = """
 import os
 import sys
@@ -616,7 +619,20 @@ def hold_projection(*args, **kwargs):
     entered.set()
     block.wait()
 
-receiver.repository.commit_wmesh_projection_batch = hold_projection
+if sys.argv[2] == "after_insert":
+    insert = receiver.repository._insert_timeline_events
+
+    def hold_after_insert(conn, values):
+        insert(conn, values)
+        assert conn.in_transaction
+        assert conn.execute(
+            "SELECT COUNT(*) FROM ground_unattended_events WHERE dedup_key LIKE 'raw-syslog:%'"
+        ).fetchone()[0] > 0
+        hold_projection()
+
+    receiver.repository._insert_timeline_events = hold_after_insert
+else:
+    receiver.repository.commit_wmesh_projection_batch = hold_projection
 port = int(receiver.health_snapshot()["udp_listen_address"].rsplit(":", 1)[1])
 _send(port, 20)
 _wait_until(lambda: receiver.health_snapshot()["written"] == 20)
@@ -624,7 +640,7 @@ assert entered.wait(timeout=10)
 os._exit(77)
 """
     child = subprocess.run(
-        [sys.executable, "-c", child_code, str(tmp_path)],
+        [sys.executable, "-c", child_code, str(tmp_path), crash_point],
         cwd=Path(__file__).resolve().parents[1],
         capture_output=True,
         text=True,
@@ -632,6 +648,13 @@ os._exit(77)
         check=False,
     )
     assert child.returncode == 77, child.stdout + child.stderr
+    db_path = tmp_path / "ground" / "index.sqlite"
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT COUNT(*) FROM ground_unattended_wmesh_events").fetchone() == (0,)
+        assert db.execute(
+            "SELECT COUNT(*) FROM ground_unattended_events WHERE dedup_key LIKE 'raw-syslog:%'"
+        ).fetchone() == (0,)
     receiver = _receiver(tmp_path, capacity=8)
     try:
         receiver.replay_pending_events(max_records=100)
@@ -642,7 +665,8 @@ os._exit(77)
         receiver.replay_pending_events(max_records=100)
     finally:
         assert receiver.stop(timeout_seconds=15)["success"] is True
-    with closing(sqlite3.connect(tmp_path / "ground" / "index.sqlite")) as db:
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         raw_count = db.execute(
             "SELECT SUM(record_count) FROM ground_unattended_raw_files WHERE data_type='syslog'"
         ).fetchone()[0]
