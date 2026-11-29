@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import socket
 import sqlite3
+import subprocess
+import sys
 import errno
 import gzip
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -571,6 +574,59 @@ def test_udp_clean_stop_restart_does_not_replay_consumed_spool(tmp_path: Path) -
     assert restarted.health_snapshot()["disk_queue_count"] == 0
     assert restarted.health_snapshot()["dropped"] == 0
     assert restarted.stop(timeout_seconds=10)["success"] is True
+
+
+def test_udp_force_exit_recovers_raw_without_duplicate_projection(tmp_path: Path) -> None:
+    child_code = """
+import os
+import sys
+import threading
+from pathlib import Path
+from tests.test_udp_syslog_reliable_spool import _receiver, _send, _wait_until
+
+receiver = _receiver(Path(sys.argv[1]), capacity=8)
+entered = threading.Event()
+block = threading.Event()
+
+def hold_projection(*args, **kwargs):
+    entered.set()
+    block.wait()
+
+receiver.repository.commit_wmesh_projection_batch = hold_projection
+port = int(receiver.health_snapshot()["udp_listen_address"].rsplit(":", 1)[1])
+_send(port, 20)
+_wait_until(lambda: receiver.health_snapshot()["written"] == 20)
+assert entered.wait(timeout=10)
+os._exit(77)
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", child_code, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert child.returncode == 77, child.stdout + child.stderr
+    receiver = _receiver(tmp_path, capacity=8)
+    try:
+        receiver.replay_pending_events(max_records=100)
+    finally:
+        assert receiver.stop(timeout_seconds=15)["success"] is True
+    receiver = _receiver(tmp_path, capacity=8)
+    try:
+        receiver.replay_pending_events(max_records=100)
+    finally:
+        assert receiver.stop(timeout_seconds=15)["success"] is True
+    with closing(sqlite3.connect(tmp_path / "ground" / "index.sqlite")) as db:
+        raw_count = db.execute(
+            "SELECT SUM(record_count) FROM ground_unattended_raw_files WHERE data_type='syslog'"
+        ).fetchone()[0]
+        projected = db.execute(
+            "SELECT dedup_key FROM ground_unattended_events WHERE dedup_key LIKE 'raw-syslog:%'"
+        ).fetchall()
+    assert raw_count == 20
+    assert len(projected) == len(set(projected)) == 20
 
 
 def test_udp_start_bind_failure_closes_spool_handles(tmp_path: Path) -> None:
