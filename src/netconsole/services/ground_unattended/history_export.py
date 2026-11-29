@@ -6,6 +6,7 @@ import csv
 import base64
 import hashlib
 import json
+from itertools import islice
 from zipfile import ZipFile
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -13,6 +14,7 @@ from typing import Any, Callable, Mapping
 from netconsole.services.export.common_exporters import ExportCancelled
 from netconsole.services.ground_unattended.history_query import GroundHistoryQueryService
 from netconsole.services.ground_unattended.raw_query import GroundRawStreamQueryService, _parse_time
+from netconsole.services.ground_unattended.quick_ping import open_quick_ping_segment
 from netconsole.services.ground_unattended.archive_reader import GroundArchiveReader, GroundArchiveReadError
 from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
 
@@ -57,38 +59,65 @@ def _export_rows(payload, should_cancel):
         path = stream._registered_path(relative)
         if kind == "quick_ping" and (not path.is_relative_to(stream.root / "quick_ping") or path.suffix != ".ndjson"):
             raise ValueError("Quick Ping 原始文件登记路径不合法")
+        if kind == "quick_ping" and (path.is_file() or path.with_suffix(".ndjson.gz").is_file()):
+            def validate(candidate):
+                stream._registered_path(candidate.relative_to(stream.root).as_posix())
+
+            with open_quick_ping_segment(repository.site_id, run_id, path, validate) as (source, size):
+                remaining = size
+                while remaining:
+                    line = source.readline(min(65537, remaining))
+                    if len(line) >= 65537 or not line.endswith(b"\n"):
+                        raise ValueError("Quick Ping 原始记录不完整或超过大小限制")
+                    remaining -= len(line)
+                    yield line, relative
+                if source.read(1):
+                    raise ValueError("Quick Ping 原始分段大小不一致")
+            return
         if path.is_file():
             with path.open("rb") as source:
                 for line in source:
                     yield line, relative
 
     if kind == "syslog_parsed":
-        for row in query.iter_export_rows(**filters):
-            if should_cancel and should_cancel():
-                raise ExportCancelled("导出已取消")
-            if not row["event_type"].startswith("MESH_"):
-                continue
-            details = row["details"]
-            file_id, number = details.get("raw_file_id"), details.get("raw_line_number")
-            registered = repository.get_raw_file(file_id) if file_id and number else None
-            raw = None
-            if registered and registered["run_id"] == run_id and registered["data_type"] == "syslog":
+        rows = (row for row in query.iter_export_rows(**filters) if row["event_type"].startswith("MESH_"))
+        while batch := list(islice(rows, 256)):
+            requested = {}
+            for row in batch:
+                details = row["details"]
+                file_id, number = details.get("raw_file_id"), details.get("raw_line_number")
+                if file_id and isinstance(number, int) and number > 0:
+                    requested.setdefault(file_id, set()).add(number)
+                row["details"] = {"parsed": details, "raw_payload_base64": None, "raw_status": "NOT AVAILABLE"}
+            evidence = {}
+            for file_id, numbers in requested.items():
+                registered = repository.get_raw_file(file_id)
+                if not registered or registered["run_id"] != run_id or registered["data_type"] != "syslog":
+                    continue
                 lines = read_lines(registered["relative_path"], registered)
+                last_line = max(numbers)
                 try:
                     for index, (line, _) in enumerate(lines, 1):
                         if should_cancel and should_cancel():
                             raise ExportCancelled("导出已取消")
-                        if index == number:
-                            source_record = json.loads(line)
-                            raw = source_record.get("raw_bytes_base64")
+                        if index in numbers:
+                            record = json.loads(line)
+                            raw = record.get("raw_bytes_base64") if isinstance(record, dict) else None
+                            if isinstance(raw, str):
+                                evidence[(file_id, index)] = raw
+                        if index >= last_line:
                             break
                 finally:
                     lines.close()
-            row["details"] = {
-                "parsed": details, "raw_payload_base64": raw,
-                "raw_status": "AVAILABLE" if raw is not None else "NOT AVAILABLE",
-            }
-            yield row
+            for row in batch:
+                if should_cancel and should_cancel():
+                    raise ExportCancelled("导出已取消")
+                details = row["details"]
+                parsed = details["parsed"]
+                raw = evidence.get((parsed.get("raw_file_id"), parsed.get("raw_line_number")))
+                if raw is not None:
+                    details.update(raw_payload_base64=raw, raw_status="AVAILABLE")
+                yield row
         return
 
     for relative, registered in sources:

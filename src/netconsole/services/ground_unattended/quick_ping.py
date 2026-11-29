@@ -980,33 +980,8 @@ class QuickPingService:
             temporary.unlink(missing_ok=True)
             metadata_temp.unlink(missing_ok=True)
 
-    @contextmanager
-    def _open_segment(self, run_id: str, path: Path) -> Iterator[tuple[Any, int]]:
-        path = self._managed_segment(path)
-        try:
-            handle = path.open("rb")
-        except FileNotFoundError:
-            target = path.with_name(path.name + ".gz")
-            metadata_path = target.with_name(target.name + ".json")
-            self._managed_path(target)
-            self._managed_path(metadata_path)
-            # Publication retains the raw file until both verified files exist.
-            # Logical cursor offsets refer to uncompressed bytes and survive rotation.
-            if not target.is_file() or not metadata_path.is_file():
-                raise QuickPingError("QUICK_PING_RAW_CORRUPT", "快速 Ping 压缩发布不完整", status_code=503)
-            if metadata_path.stat().st_size > 65536 or target.stat().st_size > QUICK_PING_SEGMENT_BYTES + 131072:
-                raise QuickPingError("QUICK_PING_RAW_CORRUPT", "快速 Ping 压缩分段超过大小限制", status_code=503)
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            size = int(metadata["size_bytes"])
-            if metadata.get("site_id") != self.site_id or metadata.get("run_id") != run_id or not 0 <= size <= QUICK_PING_SEGMENT_BYTES + 65536:
-                raise QuickPingError("QUICK_PING_RAW_CORRUPT", "快速 Ping 压缩分段身份或大小无效", status_code=503)
-            if target.is_symlink() or metadata_path.is_symlink() or _file_sha256(target) != metadata.get("gzip_sha256"):
-                raise QuickPingError("QUICK_PING_RAW_CORRUPT", "快速 Ping 压缩分段校验失败", status_code=503)
-            with gzip.open(target, "rb") as compressed:
-                yield compressed, size
-        else:
-            with handle:
-                yield handle, os.fstat(handle.fileno()).st_size
+    def _open_segment(self, run_id: str, path: Path):
+        return open_quick_ping_segment(self.site_id, run_id, self._managed_segment(path), self._managed_path)
 
     def apply_retention(self, *, now: datetime | None = None) -> None:
         """Background maintenance of registered terminal runs; no directory guessing.
@@ -1596,6 +1571,34 @@ def _query_time_range(start_time: str, end_time: str) -> tuple[datetime | None, 
     if start is not None and end is not None and start > end:
         raise QuickPingError("QUICK_PING_TIME_RANGE_INVALID", "开始时间不能晚于结束时间")
     return start, end
+
+
+@contextmanager
+def open_quick_ping_segment(site_id, run_id, path, validate_path):
+    try:
+        handle = path.open("rb")
+    except FileNotFoundError:
+        target = path.with_name(path.name + ".gz")
+        metadata_path = target.with_name(target.name + ".json")
+        validate_path(target)
+        validate_path(metadata_path)
+        # Publication retains the raw file until both verified files exist.
+        # Logical cursor offsets refer to uncompressed bytes and survive rotation.
+        if not target.is_file() or not metadata_path.is_file():
+            raise QuickPingError("QUICK_PING_RAW_CORRUPT", "快速 Ping 压缩发布不完整", status_code=503)
+        if metadata_path.stat().st_size > 65536 or target.stat().st_size > QUICK_PING_SEGMENT_BYTES + 131072:
+            raise QuickPingError("QUICK_PING_RAW_CORRUPT", "快速 Ping 压缩分段超过大小限制", status_code=503)
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        size = int(metadata["size_bytes"])
+        if metadata.get("site_id") != site_id or metadata.get("run_id") != run_id or not 0 <= size <= QUICK_PING_SEGMENT_BYTES + 65536:
+            raise QuickPingError("QUICK_PING_RAW_CORRUPT", "快速 Ping 压缩分段身份或大小无效", status_code=503)
+        if target.is_symlink() or metadata_path.is_symlink() or _file_sha256(target) != metadata.get("gzip_sha256"):
+            raise QuickPingError("QUICK_PING_RAW_CORRUPT", "快速 Ping 压缩分段校验失败", status_code=503)
+        with gzip.open(target, "rb") as compressed:
+            yield compressed, size
+    else:
+        with handle:
+            yield handle, os.fstat(handle.fileno()).st_size
 
 
 def is_active_quick_ping(value: dict[str, Any]) -> bool:
