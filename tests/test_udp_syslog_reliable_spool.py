@@ -514,6 +514,30 @@ def test_udp_stress_1000_messages_has_no_application_drop(tmp_path: Path) -> Non
     assert stop_result["success"] is True, stop_result
 
 
+def test_parser_checkpoint_stops_at_a_gap(tmp_path: Path, monkeypatch) -> None:
+    receiver = _receiver(tmp_path)
+    original = receiver._process
+
+    def fail_second(envelope, persisted):
+        if persisted.raw_line_number == 2:
+            raise RuntimeError("injected parser failure")
+        return original(envelope, persisted)
+
+    monkeypatch.setattr(receiver, "_process", fail_second)
+    port = int(receiver.health_snapshot()["udp_listen_address"].rsplit(":", 1)[1])
+    try:
+        _send(port, 3)
+        _wait_until(lambda: receiver.health_snapshot()["received"] == 3)
+        _wait_until(lambda: receiver.health_snapshot()["parsed"] == 2)
+    finally:
+        receiver.stop(timeout_seconds=10)
+
+    rows = receiver.repository.list_raw_files_for_run("stress-run")
+    assert [(row["record_count"], row["parse_status"]) for row in rows] == [
+        (3, "PENDING_RECOVERY@1")
+    ]
+
+
 def test_udp_stress_5000_messages_spools_when_parser_is_blocked(tmp_path: Path) -> None:
     receiver = _receiver(tmp_path, capacity=8)
     barrier = threading.Event()

@@ -3897,8 +3897,19 @@ class GroundUnattendedRepository:
         updates = ", ".join(
             f"{field}=excluded.{field}"
             for field in fields
-            if field not in {"file_id", "site_id", "created_at"}
+            if field not in {"file_id", "site_id", "created_at", "parse_status"}
         )
+        if "parse_status" in row:
+            updates += """, parse_status=CASE
+                WHEN excluded.status='CLOSED' AND excluded.data_type='syslog'
+                    AND excluded.parse_status='PENDING_RECOVERY'
+                    AND ground_unattended_raw_files.parse_status LIKE 'STREAMING@%'
+                THEN CASE
+                    WHEN CAST(substr(ground_unattended_raw_files.parse_status, 11) AS INTEGER)
+                        >= excluded.record_count THEN 'PARSED'
+                    ELSE 'PENDING_RECOVERY@' || substr(ground_unattended_raw_files.parse_status, 11)
+                END
+                ELSE excluded.parse_status END"""
         with self._transaction() as conn:
             conn.execute(
                 f"INSERT INTO ground_unattended_raw_files ({', '.join(fields)}) "
