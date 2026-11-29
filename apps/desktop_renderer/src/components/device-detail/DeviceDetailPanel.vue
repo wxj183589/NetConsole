@@ -461,6 +461,7 @@ function clearSectionState(): void {
   recentPage.value = null
   recentError.value = ''
   sectionPages.value = {}
+  configurationSelection.value = []
   sectionCache.clear()
   for (const key of Object.keys(sectionLoading)) delete sectionLoading[key]
   for (const key of Object.keys(sectionErrors)) delete sectionErrors[key]
@@ -489,6 +490,7 @@ async function activateSection(name: string | number, search = ''): Promise<void
 async function loadSection(section = selectedSection.value as Exclude<DeviceDetailSection, 'overview'>, resetPage = false): Promise<void> {
   if (!overview.value) return
   const generation = ++sectionLoadGeneration
+  if (section === 'configuration') configurationSelection.value = []
   if (resetPage) sectionQuery.page = 1
   const query = {
     page: sectionQuery.page,
@@ -944,6 +946,7 @@ const opticalMeasurementUnits: Record<string, string> = {
 }
 
 function toggleConfigurationSelection(snapshotId: number, checked: boolean): void {
+  if (sectionLoading.configuration) return
   if (checked) {
     configurationSelection.value = [...configurationSelection.value.filter((id) => id !== snapshotId), snapshotId].slice(-2)
   } else {
