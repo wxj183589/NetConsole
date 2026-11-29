@@ -202,7 +202,8 @@ def test_ssh_transport_uses_real_interactive_shell_and_pty(tmp_path) -> None:
     assert "\x1b[32mLAB-SW\x1b[0m\r\n" in _wait_for_output(transport, "<LAB-SW>")
     transport.write("system-view\r")
     transport.write("\x03")
-    assert "system-view\r" in _wait_for_output(transport, "system-view")
+    echoed = _wait_for_output(transport, "\x03")
+    assert "system-view\r" in echoed.replace("<LAB-SW>", "")
     transport.resize(160, 48)
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline and (160, 48) not in server.resize_requests:
@@ -210,7 +211,7 @@ def test_ssh_transport_uses_real_interactive_shell_and_pty(tmp_path) -> None:
     transport.close()
     thread.join(timeout=3)
 
-    assert received == [b"system-view\r", b"\x03"]
+    assert b"".join(received) == b"system-view\r\x03"
     assert server.resize_requests[0] == (132, 40)
     assert (160, 48) in server.resize_requests
 

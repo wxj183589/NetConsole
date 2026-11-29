@@ -826,6 +826,9 @@ class TerminalSftpManager:
                         progress_callback=progress,
                         cancel_token=cancel,
                     )
+            if claimed_device:
+                self.task_service.release_terminal_sftp_device(task.snapshot.site_name, task.snapshot.task_id)
+                claimed_device = False
             task.snapshot.status = "READY" if task.snapshot.save_status == "PENDING" else "COMPLETED"
             task.snapshot.resumable = False
         except TransferCancelled:

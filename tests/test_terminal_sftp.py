@@ -236,6 +236,14 @@ def test_transfer_waits_for_device_worker_and_releases_before_save(tmp_path, mon
     original.close()
     service = TaskApplicationService(paths, site_name="terminal-sftp", reconcile_on_start=False)
     manager = TerminalSftpManager(paths, service)
+    release = service.release_terminal_sftp_device
+    statuses_at_release = []
+
+    def record_release(site_name, task_id):
+        statuses_at_release.append(manager.task(task_id)["status"])
+        release(site_name, task_id)
+
+    monkeypatch.setattr(service, "release_terminal_sftp_device", record_release)
     job = BackgroundJob(job_id="device-worker", task_type="device_maintenance_collection", params={
         "site_name": "terminal-sftp", "owner": "web_device_task_center",
         "device_uuids": [device.device_uuid],
@@ -248,6 +256,7 @@ def test_transfer_waits_for_device_worker_and_releases_before_save(tmp_path, mon
         service.record_external_event(job.job_id, "finished", {}, site_name="terminal-sftp")
         assert _wait_task(manager, transfer["task_id"])["status"] == "READY"
         assert not service.repository("terminal-sftp").get(transfer["task_id"]).resource_keys
+        assert statuses_at_release == ["RUNNING"]
     finally:
         manager.close()
 
