@@ -34,7 +34,7 @@
 
 WinSCP、FileZilla、Cyberduck 均提供独立协议层和后台传输，桌面队列所需的本地 API 不需要复制为 NetConsole 的网络服务。SCP、目录同步、远程编辑及属性操作与远端协议能力相关。本阶段只沿用已有 SSH Relay，并检查 SFTP 断点前缀和完整文件校验面对不等长读取分块时的行为。文件大小相等仅是初筛条件。[SFTP 验收](SFTP_ACCEPTANCE.md)
 
-各项目的许可证证据、第三方依赖与分发范围见[许可证清点](OPEN_SOURCE_LICENSE_AUDIT.md)。
+各项目的许可证证据、第三方依赖与分发范围见[许可证清点](OPEN_SOURCE_LICENSES.md)。
 
 ## 可复查的操作入口
 

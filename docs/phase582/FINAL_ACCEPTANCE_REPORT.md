@@ -18,6 +18,6 @@
 - [设备协议实测](REAL_DEVICE_TEST_REPORT.md)、[设备档案](DEVICE_ARCHIVE_ACCEPTANCE.md)、[任务中心](TASK_CENTER_ACCEPTANCE.md)、[无线](WIRELESS_ACCEPTANCE.md)
 - [轨旁 AP](TRACKSIDE_AP_ACCEPTANCE.md)、[控制台](CONSOLE_ACCEPTANCE.md)、[Ground](GROUND_ACCEPTANCE.md)、[SFTP](SFTP_ACCEPTANCE.md)
 - [UI](UI_ACCEPTANCE.md)、[回归与安装包门禁](REGRESSION_TEST_REPORT.md)
-- [十个项目源码矩阵](OPEN_SOURCE_PROJECT_MATRIX.md)、[许可证审计](OPEN_SOURCE_LICENSE_AUDIT.md)
+- [十个项目源码矩阵](OPEN_SOURCE_PROJECT_MATRIX.md)、[许可证审计](OPEN_SOURCE_LICENSES.md)
 
 研究落实到设备命令与单设备结果、原始记录与派生投影、文件中断和校验处理。正式安装包未生成。生产数据与真实开发业务数据影响均为 0，业务数据库删除 0。阶段验收建议按表中尚未覆盖的实机写入、现场数据及人工 GUI 项逐项验收。
