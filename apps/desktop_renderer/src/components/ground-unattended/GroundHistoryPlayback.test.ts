@@ -3,12 +3,49 @@ import { flushPromises, shallowMount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { GroundMrMonitoring, GroundRun, GroundTrain } from '../../types/groundUnattended'
 import GroundHistoryPlayback from './GroundHistoryPlayback.vue'
+import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 
-const api = vi.hoisted(() => ({ heartbeat: vi.fn(), monitor: vi.fn(), timeline: vi.fn(), quickRuns: vi.fn(), quickSamples: vi.fn() }))
-vi.mock('../../api/groundUnattended', () => ({ getGroundHeartbeat: api.heartbeat, getGroundMrMonitoring: api.monitor, listGroundHistory: api.timeline, listGroundQuickPing: api.quickRuns, getGroundQuickPingSamples: api.quickSamples }))
-afterEach(() => vi.resetAllMocks())
+const api = vi.hoisted(() => ({ heartbeat: vi.fn(), monitor: vi.fn(), timeline: vi.fn(), quickRuns: vi.fn(), quickSamples: vi.fn(), exportHistory: vi.fn(), selectDestination: vi.fn() }))
+vi.mock('../../api/groundUnattended', () => ({ getGroundHeartbeat: api.heartbeat, getGroundMrMonitoring: api.monitor, listGroundHistory: api.timeline, listGroundQuickPing: api.quickRuns, getGroundQuickPingSamples: api.quickSamples, startGroundHistoryExport: api.exportHistory }))
+vi.mock('../../composables/useUserSelectedExport', () => ({
+  useUserSelectedExport: () => ({
+    submitExportAfterDestinationSelected: api.selectDestination,
+    hasActiveExportAction: () => false,
+  }),
+}))
+vi.mock('../../features', async (original) => ({ ...await original<typeof import('../../features')>(), isFeatureEnabled: () => true }))
+afterEach(() => { clearSiteContext(); vi.resetAllMocks() })
 
 describe('Ground history playback isolation', () => {
+  it('keeps the selected Quick Ping target while Windows Save As is open', async () => {
+    setActiveSiteContext({ site_id: 'demo' })
+    api.heartbeat.mockResolvedValue({ mrs: [] })
+    api.selectDestination.mockResolvedValue({ status: 'submitted' })
+    const run = { run_id: 'history', actual_started_at: '2026-11-07T00:00:00Z', actual_ended_at: '2026-11-07T01:00:00Z' } as GroundRun
+    const wrapper = shallowMount(GroundHistoryPlayback, {
+      props: { siteId: 'demo', runs: [run], trains: [], active: true },
+      global: { stubs: { ElSelect: true, ElOption: true, ElDatePicker: true, ElButton: true, ElAlert: true } },
+    })
+    const view = wrapper.vm as unknown as {
+      rawExportKind: string
+      quickExportRun: string
+      quickExportTarget: string
+      exportTimeline: (format: 'csv', useSelectedRange: boolean, raw: boolean) => Promise<void>
+    }
+    view.rawExportKind = 'quick_ping'
+    view.quickExportRun = 'quick-original'
+    view.quickExportTarget = '192.0.2.1'
+    await view.exportTimeline('csv', false, true)
+    view.quickExportRun = 'quick-other'
+    view.quickExportTarget = '192.0.2.2'
+    await api.selectDestination.mock.calls[0]![0].submit()
+    expect(api.exportHistory).toHaveBeenCalledWith(expect.objectContaining({
+      run_id: 'quick-original',
+      data_type: 'quick_ping',
+    }), 'demo', 'csv', { targetIp: '192.0.2.1' })
+    wrapper.unmount()
+  })
+
   it('does not start or query anything merely by entering playback', async () => {
     const wrapper = shallowMount(GroundHistoryPlayback, {
       props: { siteId: 'hzdt-09', runs: [], trains: [], active: true },

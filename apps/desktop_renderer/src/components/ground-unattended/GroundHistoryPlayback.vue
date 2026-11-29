@@ -356,13 +356,14 @@ async function exportTimeline(format: 'csv' | 'json' | 'syslog_zip' = 'csv', use
       : timelineFilters.value
   const site = activeSiteContext.value?.siteId
   if (!filters?.run_id || !site || timelineExporting.value || !isFeatureEnabled(historyExportFeature)) return
+  const targetIp = raw && rawExportKind.value === 'quick_ping' ? quickExportTarget.value.trim() : undefined
   timelineExporting.value = true
   try {
     await submitExportAfterDestinationSelected({
       action: format === 'syslog_zip' ? 'rail.ground_archive_syslog' : format === 'json' ? 'rail.ground_history_json' : 'rail.ground_history',
       suggestedName: raw ? `原始记录-${rawExportKind.value}-${run?.run_date}.${format}` : format === 'syslog_zip' ? `归档原始Syslog-${run?.run_date}.zip` : `ground_timeline_${run?.run_date}.${format}`,
       context: filters,
-      submit: () => raw ? startGroundHistoryExport(filters, site, format, { targetIp: rawExportKind.value === 'quick_ping' ? quickExportTarget.value.trim() : undefined }) : startGroundHistoryExport(filters, site, format),
+      submit: () => raw ? startGroundHistoryExport(filters, site, format, { targetIp }) : startGroundHistoryExport(filters, site, format),
       taskId: (task) => task.task_id,
     })
   } catch (reason) {
