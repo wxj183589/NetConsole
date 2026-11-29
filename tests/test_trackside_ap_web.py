@@ -1582,7 +1582,14 @@ def test_trackside_update_job_maps_result_status_to_task_terminal_state(
             target_label="",
             success_count=0 if status == "FAILED" else 1,
             failed_count=2 if status == "FAILED" else 0,
-            skipped_count=0,
+            skipped_count=1 if status == "CANCELLED" else 0,
+            station_switch_total=2 if status == "CANCELLED" else 0,
+            results=[SimpleNamespace(success=True)] if status == "CANCELLED" else [],
+            skipped=[
+                trackside_optical_collection.TracksideSkippedTarget(
+                    "未采集交换机", "SWITCH", "cancelled"
+                )
+            ] if status == "CANCELLED" else [],
             target_count=2,
             concurrency=64,
             requested_concurrency=64,
@@ -1611,6 +1618,11 @@ def test_trackside_update_job_maps_result_status_to_task_terminal_state(
 
     assert result["status"] == status
     assert result["terminal_state"] == expected
+    if status == "CANCELLED":
+        assert result["switch_total"] == 2
+        assert result["switch_success_count"] == 1
+        assert result["switch_failed_count"] == 0
+        assert result["skipped"][0]["reason"] == "cancelled"
 
 
 def test_trackside_application_starts_scoped_update(tmp_path: Path) -> None:
