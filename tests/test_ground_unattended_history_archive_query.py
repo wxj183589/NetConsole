@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import gzip
 import base64
 import json
 import zipfile
@@ -80,6 +81,71 @@ def test_raw_syslog_export_preserves_bytes_and_reports_provenance(tmp_path: Path
                 "exported_line_count": expected_count, "missing_time_count": missing_time,
                 "sha256": hashlib.sha256(data).hexdigest(),
             }]
+
+
+def test_quick_ping_raw_export_reads_verified_gzip(tmp_path: Path, monkeypatch) -> None:
+    _, repository, run_id = _setup_run(tmp_path)
+    relative = "quick_ping/fixture.ndjson"
+    path = repository.db_path.parent / relative
+    path.parent.mkdir(exist_ok=True)
+    sample = {"quick_ping_run_id": run_id, "site_id": repository.site_id,
+              "received_at": START, "target_ip": "192.0.2.1", "rtt_ms": 2}
+    original = (json.dumps(sample) + "\r\n").encode()
+    compressed = path.with_suffix(".ndjson.gz")
+    compressed.write_bytes(gzip.compress(original))
+    compressed.with_suffix(".gz.json").write_text(json.dumps({
+        "run_id": run_id, "site_id": repository.site_id, "size_bytes": len(original),
+        "gzip_sha256": _sha256(compressed),
+    }), encoding="utf-8")
+    monkeypatch.setattr(GroundUnattendedRepository, "get_quick_ping_run", lambda *_: {
+        "state": "COMPLETED", "segment_paths": [relative],
+    })
+    target = tmp_path / "quick.json"
+    payload = {"site_id": repository.site_id, "db_path": str(repository.db_path), "raw_records": True,
+               "target_ip": sample["target_ip"], "filters": {"run_id": run_id, "data_type": "quick_ping"}}
+    assert export_ground_history_json(target, payload) == 1
+    details = json.loads(target.read_text(encoding="utf-8"))["items"][0]["details"]
+    assert base64.b64decode(details["raw_record_base64"]) == original
+    compressed.write_bytes(gzip.compress(original + b"tampered"))
+    with pytest.raises(ValueError, match="校验失败"):
+        export_ground_history_json(target, payload)
+
+
+def test_mesh_raw_export_reads_same_archive_member_once_per_batch(tmp_path: Path, monkeypatch) -> None:
+    _, repository, run_id = _setup_run(tmp_path)
+    source = repository.db_path.parent / "archives" / "source.zip"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    entry = "realtime/syslog/original.jsonl"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr(entry, b'{"raw_bytes_base64":"AP8="}\r\n{"raw_bytes_base64":"AQI="}\n')
+    _register_archive(repository, source, run_id=run_id)
+    repository.upsert_raw_file({
+        "file_id": "mesh-file", "run_id": run_id, "data_type": "syslog",
+        "relative_path": f"active/2026-07-25/{entry}", "archive_status": "ARCHIVED",
+        "status": "CLOSED", "record_count": 2, "start_time": START, "end_time": END,
+    })
+    from netconsole.services.ground_unattended.history_query import GroundHistoryQueryService
+
+    rows = [{"event_type": "MESH_LINKUP", "details": {"raw_file_id": "mesh-file", "raw_line_number": line}}
+            for line in (2, 1, 3)]
+    monkeypatch.setattr(GroundHistoryQueryService, "iter_export_rows", lambda *_, **__: iter(rows))
+    opens = []
+    read_member = GroundArchiveReader.iter_registered_lines
+
+    def count_member(reader, inspection, registered):
+        opens.append(registered["file_id"])
+        yield from read_member(reader, inspection, registered)
+
+    monkeypatch.setattr(GroundArchiveReader, "iter_registered_lines", count_member)
+    target = tmp_path / "mesh.json"
+    assert export_ground_history_json(target, {
+        "site_id": repository.site_id, "db_path": str(repository.db_path), "raw_records": True,
+        "filters": {"run_id": run_id, "data_type": "syslog_parsed"},
+    }) == 3
+    details = [row["details"] for row in json.loads(target.read_text(encoding="utf-8"))["items"]]
+    assert opens == ["mesh-file"]
+    assert [row["raw_payload_base64"] for row in details] == ["AQI=", "AP8=", None]
+    assert details[-1]["raw_status"] == "NOT AVAILABLE"
 
 
 def test_ready_archive_is_queryable_and_mixed_sources_are_deduplicated(
