@@ -158,8 +158,9 @@ export function cancelDeviceTaskSchedule(id: string): Promise<void> {
   return apiRequest(`${root}/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
-export function getDeviceTaskResult(id: string): Promise<DeviceTaskResult> {
-  return apiRequest(`${root}/tasks/${encodeURIComponent(id)}/result`)
+export function getDeviceTaskResult(id: string, expectedSite = ''): Promise<DeviceTaskResult> {
+  const query = expectedSite ? `?expected_site=${encodeURIComponent(expectedSite)}` : ''
+  return apiRequest(`${root}/tasks/${encodeURIComponent(id)}/result${query}`)
 }
 
 export function retryDeviceTask(id: string, expectedSite = '', deviceUuid?: string): Promise<DeviceTaskReference> {
@@ -173,6 +174,8 @@ export function listTaskOrganizations(): Promise<{ uid: string; name: string; pa
   return apiRequest(root + '/organizations')
 }
 
-export function startDeviceTaskResultExport(id: string, format: 'xlsx' | 'csv' | 'json' | 'txt'): Promise<{ task_id: string }> {
-  return post(`/tasks/${encodeURIComponent(id)}/exports?format=${format}`)
+export function startDeviceTaskResultExport(id: string, format: 'xlsx' | 'csv' | 'json' | 'txt', expectedSite = ''): Promise<{ task_id: string }> {
+  const query = new URLSearchParams({ format })
+  if (expectedSite) query.set('expected_site', expectedSite)
+  return post(`/tasks/${encodeURIComponent(id)}/exports?${query}`)
 }
