@@ -108,3 +108,146 @@ def test_pyserial_loopback_transport_handles_utf8_line_endings_raw_bytes_and_clo
         port = transport._serial
         transport.close()
     assert port is not None and not port.is_open
+
+
+def test_pyserial_loopback_transport_reports_read_timeout_and_rejects_io_after_close():
+    options = SerialConnectionOptions(port="loop://", timeout_seconds=0.01)
+
+    def loop_factory(**kwargs):
+        kwargs.pop("port")
+        return serial.serial_for_url("loop://", do_not_open=True, **kwargs)
+
+    transport = SerialInteractiveTransport(options, serial_factory=loop_factory)
+    transport.connect(120, 32)
+    port = transport._serial
+
+    assert transport.read() == ""
+    assert port is not None and port.is_open
+
+    transport.close()
+
+    assert not port.is_open
+    with pytest.raises(ConnectionError, match="串口已断开"):
+        transport.read()
+    with pytest.raises(ConnectionError, match="串口已断开"):
+        transport.write("display version")
+
+
+def test_pyserial_loopback_transport_propagates_write_failure_and_closes_port():
+    class FailingWriteSerial:
+        is_open = True
+
+        def __init__(self, **_kwargs):
+            self.port = None
+            self.closed = False
+
+        def open(self):
+            pass
+
+        def write(self, _data):
+            raise serial.SerialException("USB device removed")
+
+        def close(self):
+            self.closed = True
+            self.is_open = False
+
+    fake_port: list[FailingWriteSerial] = []
+
+    def factory(**kwargs):
+        port = FailingWriteSerial(**kwargs)
+        fake_port.append(port)
+        return port
+
+    transport = SerialInteractiveTransport(
+        SerialConnectionOptions(port="COM-SIM-1"),
+        serial_factory=factory,
+    )
+    transport.connect(120, 32)
+
+    with pytest.raises(serial.SerialException, match="USB device removed"):
+        transport.write("display version")
+
+    transport.close()
+    assert fake_port[0].closed
+
+
+def test_pyserial_open_failure_closes_partially_opened_port():
+    class FailingOpenSerial:
+        is_open = False
+
+        def __init__(self, **_kwargs):
+            self.port = None
+            self.closed = False
+
+        def open(self):
+            self.is_open = True
+            raise serial.SerialException("device disappeared during open")
+
+        def close(self):
+            self.closed = True
+            self.is_open = False
+
+    fake_ports: list[FailingOpenSerial] = []
+
+    def factory(**kwargs):
+        port = FailingOpenSerial(**kwargs)
+        fake_ports.append(port)
+        return port
+
+    transport = SerialInteractiveTransport(
+        SerialConnectionOptions(port="COM-SIM-2"),
+        serial_factory=factory,
+    )
+
+    with pytest.raises(serial.SerialException, match="disappeared during open"):
+        transport.connect(120, 32)
+
+    assert fake_ports[0].closed
+    assert transport._serial is None
+
+
+def test_pyserial_read_failure_can_be_closed_and_reopened():
+    class FakeSerial:
+        def __init__(self, **_kwargs):
+            self.port = None
+            self.is_open = False
+            self.close_count = 0
+
+        def open(self):
+            self.is_open = True
+
+        @property
+        def in_waiting(self):
+            return 1
+
+        def read(self, _maximum):
+            raise serial.SerialException("USB device removed")
+
+        def close(self):
+            self.close_count += 1
+            self.is_open = False
+
+    fake_ports: list[FakeSerial] = []
+
+    def factory(**kwargs):
+        port = FakeSerial(**kwargs)
+        fake_ports.append(port)
+        return port
+
+    transport = SerialInteractiveTransport(
+        SerialConnectionOptions(port="COM-SIM-3"),
+        serial_factory=factory,
+    )
+
+    transport.connect(120, 32)
+    with pytest.raises(serial.SerialException, match="USB device removed"):
+        transport.read()
+    transport.close()
+
+    assert fake_ports[0].close_count == 1
+    assert transport._serial is None
+
+    transport.connect(120, 32)
+    assert transport._serial is fake_ports[1]
+    assert fake_ports[1].is_open
+    transport.close()

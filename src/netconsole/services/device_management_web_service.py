@@ -159,7 +159,10 @@ from netconsole.services.h3c_only_capability import (
     H3C_ONLY_DIAGNOSTIC_MESSAGE,
     require_h3c_device,
 )
-from netconsole.services.job_center.job_context import JobContext
+from netconsole.services.job_center.job_context import (
+    BackgroundTaskCancelled,
+    JobContext,
+)
 from netconsole.services.job_center.local_process_adapter import LocalProcessAdapter
 from netconsole.services.job_center.task_application_service import (
     TaskApplicationService,
@@ -4442,7 +4445,10 @@ def run_device_connection_test(context: JobContext) -> dict[str, object]:
                     host_key_trust=HostKeyTrustService(context.paths),
                     paths=context.paths,
                     site_id=site,
+                    check_cancelled=context.check_cancelled,
                 )
+            except BackgroundTaskCancelled:
+                raise
             except Exception as exc:
                 raise RuntimeError(
                     _sanitize_device_secret_text(str(exc), device)

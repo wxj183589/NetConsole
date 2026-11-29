@@ -327,6 +327,7 @@ class SerialInteractiveTransport:
         self.last_read_bytes = b""
 
     def connect(self, cols: int, rows: int) -> None:
+        port = None
         try:
             if self._serial_factory is None:
                 import ctypes
@@ -376,6 +377,8 @@ class SerialInteractiveTransport:
             self._serial = port
         except Exception:
             self.close()
+            if port is not None and port.is_open:
+                port.close()
             raise
 
     def read(self, maximum: int = 65536) -> str:

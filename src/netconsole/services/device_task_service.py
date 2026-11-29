@@ -630,7 +630,8 @@ def _collect_device(
         return responses
 
     responses = run_netmiko_with_retry(
-        device, execute, paths=context.paths, site_id=site, check_cancelled=context.check_cancelled,
+        device, execute, paths=context.paths, site_id=site,
+        check_cancelled=context.check_cancelled,
     )
     context.check_cancelled()
     if kind == "lldp":

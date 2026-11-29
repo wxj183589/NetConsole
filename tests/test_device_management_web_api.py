@@ -1758,6 +1758,35 @@ def test_connection_worker_reuses_existing_ssh_and_snmp_services_without_real_ne
     assert "private-community" not in str(snmp)
 
 
+def test_connection_worker_propagates_cancellation_from_device_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _client, service, _adapter, _devices, _facts, mr, _sw = _fixture(tmp_path)
+    cancelled = False
+
+    def cancel_during_connection(_device: Device, **kwargs):
+        nonlocal cancelled
+        assert kwargs["check_cancelled"] is not None
+        cancelled = True
+        kwargs["check_cancelled"]()
+
+    monkeypatch.setattr(
+        "netconsole.services.netmiko_connection.test_device_connection",
+        cancel_during_connection,
+    )
+    context = JobContext(
+        "job-ssh-cancelled",
+        DEVICE_CONNECTION_TEST_TASK_TYPE,
+        {"site_name": "demo", "device_uuid": mr.device_uuid, "protocol": "SSH"},
+        None,
+        lambda: cancelled,
+        service.paths,
+    )
+
+    with pytest.raises(BackgroundTaskCancelled):
+        run_device_connection_test(context)
+
+
 @pytest.mark.parametrize(
     ("status", "error_type", "method", "expected_category"),
     [

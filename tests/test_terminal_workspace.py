@@ -610,3 +610,65 @@ def test_serial_sessions_share_terminal_lifecycle_and_release_exclusive_port(tmp
         manager.serial.cancel(reopened["session_id"])
     finally:
         manager.close()
+
+
+def test_serial_session_cancel_during_idle_read_closes_transport_and_releases_port(
+    tmp_path, monkeypatch
+):
+    import serial
+
+    from netconsole.services.terminal_transports import SerialInteractiveTransport
+
+    manager, _device, _ssh_transport = _manager_fixture(tmp_path, monkeypatch)
+    real_serial_transport = SerialInteractiveTransport
+    ports = []
+
+    def loop_factory(**kwargs):
+        kwargs.pop("port")
+        port = serial.serial_for_url("loop://", do_not_open=True, **kwargs)
+        ports.append(port)
+        return port
+
+    class LoopSerialTransport(real_serial_transport):
+        def __init__(self, options):
+            super().__init__(replace(options, port="loop://"), serial_factory=loop_factory)
+
+    monkeypatch.setattr(
+        "netconsole.services.terminal_workspace.SerialInteractiveTransport",
+        LoopSerialTransport,
+    )
+    options = {
+        "port": "COM-SIM-CANCEL",
+        "baud_rate": 9600,
+        "data_bits": 8,
+        "parity": "N",
+        "stop_bits": 1,
+        "flow_control": "none",
+        "encoding": "utf-8",
+        "line_ending": "CR",
+        "local_echo": False,
+        "dtr": "KEEP",
+        "rts": "KEEP",
+        "timeout_seconds": 0.01,
+    }
+
+    try:
+        created, _ticket = manager.serial.open_session(options)
+        session_id = str(created["session_id"])
+        _wait_until(lambda: manager.get_runtime(session_id).snapshot.state == "RUNNING")
+
+        cancelled = manager.serial.cancel(session_id)
+
+        assert cancelled["state"] == "CLOSING"
+        _wait_until(lambda: manager.get_runtime(session_id).snapshot.state == "CLOSED")
+        assert not ports[0].is_open
+        assert session_id not in manager._serial_ports_in_use.values()
+
+        reopened, _ticket = manager.serial.open_session(options)
+        reopened_id = str(reopened["session_id"])
+        _wait_until(lambda: manager.get_runtime(reopened_id).snapshot.state == "RUNNING")
+        manager.serial.cancel(reopened_id)
+        _wait_until(lambda: manager.get_runtime(reopened_id).snapshot.state == "CLOSED")
+        assert not ports[1].is_open
+    finally:
+        manager.close()

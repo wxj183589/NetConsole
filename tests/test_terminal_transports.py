@@ -5,6 +5,7 @@ import threading
 import time
 
 import paramiko
+import pytest
 
 from netconsole.core.paths import PathResolver
 from netconsole.core.database import Database
@@ -314,3 +315,98 @@ def test_telnet_transport_logs_in_with_password_only(tmp_path) -> None:
         transport.close()
     assert not thread.is_alive()
     assert received == [b"\xff\xfb\x18secret\r\n", b"system-view\r\n", b"\x03"]
+
+
+def test_telnet_transport_closes_socket_when_peer_disconnects(tmp_path) -> None:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = int(listener.getsockname()[1])
+
+    def disconnect_after_login() -> None:
+        client, _address = listener.accept()
+        client.settimeout(3)
+        try:
+            client.sendall(b"login: ")
+            assert b"operator\r\n" in client.recv(128)
+            client.sendall(b"Password: ")
+            assert b"secret\r\n" in client.recv(128)
+        finally:
+            client.close()
+            listener.close()
+
+    thread = threading.Thread(target=disconnect_after_login, daemon=True)
+    thread.start()
+    paths = PathResolver(data_root=tmp_path / "data")
+    target = ConnectionTarget(
+        protocol="Telnet",
+        device_type="hp_comware_telnet",
+        host="127.0.0.1",
+        port=port,
+        username="operator",
+        password="secret",
+    )
+    transport = TelnetInteractiveTransport(paths, target, site_id="test")
+    transport.connect(120, 32)
+    thread.join(timeout=3)
+
+    assert not thread.is_alive()
+    with pytest.raises(ConnectionError, match="closed"):
+        transport.read()
+
+    sock = transport._socket
+    transport.close()
+
+    assert sock is not None and sock.fileno() == -1
+    assert transport._socket is None
+
+
+def test_telnet_login_prompt_timeout_closes_socket(tmp_path) -> None:
+    class LoginTimeoutSocket:
+        def __init__(self) -> None:
+            self.closed = False
+            self.sent: list[bytes] = []
+
+        def settimeout(self, _timeout: float) -> None:
+            return None
+
+        def recv(self, _maximum: int) -> bytes:
+            if not self.sent:
+                return b"device banner without a login prompt"
+            raise socket.timeout()
+
+        def sendall(self, data: bytes) -> None:
+            self.sent.append(data)
+
+        def close(self) -> None:
+            self.closed = True
+
+        def shutdown(self, _how: int) -> None:
+            return None
+
+    client_socket = LoginTimeoutSocket()
+    target = ConnectionTarget(
+        protocol="Telnet",
+        device_type="hp_comware_telnet",
+        host="127.0.0.1",
+        port=23,
+        username="operator",
+        password="secret",
+    )
+    transport = TelnetInteractiveTransport(
+        PathResolver(data_root=tmp_path / "data"), target, site_id="test"
+    )
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr("netconsole.services.terminal_transports.socket.create_connection", lambda *_args, **_kwargs: client_socket)
+    started = time.monotonic()
+
+    try:
+        with pytest.raises(TimeoutError, match="login prompt timeout"):
+            transport.connect(120, 32)
+    finally:
+        transport.close()
+        monkeypatch.undo()
+
+    assert 14 <= time.monotonic() - started < 16
+    assert transport._socket is None
+    assert client_socket.closed

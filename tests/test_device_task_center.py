@@ -266,6 +266,59 @@ def test_task_executes_registered_worker_and_retries_failed_device(runtime, monk
     assert selected_retry.params["device_uuids"] == [sw_b.device_uuid]
 
 
+def test_read_only_device_collection_disables_address_fallback_after_command_failure(
+    runtime, monkeypatch
+):
+    from netconsole.services.netmiko_connection import ConnectionTarget
+
+    client, _adapter, device, _ = runtime
+    service = client.app.state.device_task_application_service
+    facts = device_task_service.DeviceFactRepository(
+        Database(service.paths.site_db_path("demo"))
+    )
+    context = JobContext(
+        "device-collection-command-timeout",
+        device_task_service.DEVICE_TASK_TYPE,
+        {"site_name": "demo", "kind": "version", "command_timeout": 5},
+        None,
+        lambda: False,
+        service.paths,
+    )
+    captured: dict[str, object] = {}
+
+    def run_with_retry(_device, _operation, **kwargs):
+        captured.update(kwargs)
+        return _operation(
+            object(),
+            ConnectionTarget(
+                protocol="SSH",
+                device_type="hp_comware",
+                host="192.0.2.1",
+                port=22,
+                username="admin",
+                password="",
+            ),
+        )
+
+    def fail_before_command(*_args, **_kwargs):
+        raise RuntimeError("simulated command timeout")
+
+    monkeypatch.setattr(
+        device_task_service,
+        "safe_send_command_with_paging",
+        fail_before_command,
+    )
+
+    monkeypatch.setattr(device_task_service, "run_netmiko_with_retry", run_with_retry)
+
+    with pytest.raises(RuntimeError, match="simulated command timeout"):
+        device_task_service._collect_device(
+            context, "demo", "version", device, facts, ("display version",)
+        )
+
+    assert captured["check_cancelled"] == context.check_cancelled
+
+
 @pytest.mark.parametrize(("target_count", "fail", "business_status"), [
     (1, False, "SUCCESS"),
     (2, False, "SUCCESS"),

@@ -11,6 +11,7 @@ from netconsole.services.connection_manager import ConnectionManager
 from netconsole.services.device_import_export import DeviceImportExportService
 from netconsole.services import netmiko_connection
 from netconsole.services.netmiko_connection import build_netmiko_params, connection_targets, prepared_connection_target, test_device_connection
+from netconsole.services.netmiko_connection import run_netmiko_with_retry
 from netconsole.services.ssh_tunnel import TunnelManager
 
 
@@ -444,3 +445,134 @@ def test_test_device_connection_uses_tunnel_after_direct_failures(monkeypatch):
     assert result.method == "tunnel1_primary"
     assert calls == ["10.0.0.1", "10.0.1.1", "127.0.0.1"]
     assert closed == [True]
+
+
+def test_run_netmiko_with_retry_does_not_replay_command_after_operation_timeout(monkeypatch):
+    device = Device(
+        name="SW1",
+        primary_address="10.0.0.1",
+        backup_address="10.0.1.1",
+        ssh_enabled=1,
+        ssh_username="admin",
+        ssh_password="pwd",
+    )
+    connections: list[str] = []
+    disconnected: list[str] = []
+
+    class FakeConnection:
+        def __init__(self, host: str) -> None:
+            self.host = host
+
+        def disconnect(self) -> None:
+            disconnected.append(self.host)
+
+    def connect(**params):
+        host = str(params["host"])
+        connections.append(host)
+        return FakeConnection(host)
+
+    monkeypatch.setattr(netmiko_connection, "ConnectHandler", connect)
+
+    def command(_connection, _target):
+        raise TimeoutError("command timed out after partial output")
+
+    with pytest.raises(RuntimeError, match="设备命令执行超时"):
+        run_netmiko_with_retry(device, command)
+
+    assert connections == ["10.0.0.1"]
+    assert disconnected == ["10.0.0.1"]
+
+
+def test_run_netmiko_with_retry_checks_cancellation_before_backup_target(monkeypatch):
+    device = Device(
+        name="SW1",
+        primary_address="10.0.0.1",
+        backup_address="10.0.1.1",
+        ssh_enabled=1,
+        ssh_username="admin",
+        ssh_password="pwd",
+    )
+    connections: list[str] = []
+    disconnected: list[str] = []
+    cancel_requested = False
+
+    class FakeConnection:
+        def __init__(self, host: str) -> None:
+            self.host = host
+
+        def disconnect(self) -> None:
+            disconnected.append(self.host)
+
+    def connect(**params):
+        host = str(params["host"])
+        connections.append(host)
+        return FakeConnection(host)
+
+    monkeypatch.setattr(netmiko_connection, "ConnectHandler", connect)
+
+    def command(_connection, _target):
+        nonlocal cancel_requested
+        cancel_requested = True
+        raise ConnectionError("primary session disconnected")
+
+    def check_cancelled():
+        if cancel_requested:
+            raise RuntimeError("cancelled")
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        run_netmiko_with_retry(device, command, check_cancelled=check_cancelled)
+
+    assert connections == ["10.0.0.1"]
+    assert disconnected == ["10.0.0.1"]
+
+
+def test_connection_test_cancellation_during_prepare_skips_verify_and_backup(monkeypatch):
+    device = Device(
+        name="SW1",
+        primary_address="10.0.0.1",
+        backup_address="10.0.1.1",
+        device_vendor="H3C",
+        device_type="SW",
+        ssh_enabled=1,
+        ssh_username="admin",
+        ssh_password="pwd",
+    )
+    calls: list[tuple[str, str]] = []
+    disconnected: list[str] = []
+    cancelled = False
+
+    class FakeConnection:
+        def __init__(self, host: str) -> None:
+            self.host = host
+
+        def find_prompt(self):
+            return "<SW1>"
+
+        def disconnect(self):
+            disconnected.append(self.host)
+
+    def connect(**params):
+        return FakeConnection(str(params["host"]))
+
+    def resolve(_device, capability):
+        return ("display version",) if capability == "session_prepare" else ("display clock",)
+
+    def send_command(connection, command, **_kwargs):
+        nonlocal cancelled
+        calls.append((connection.host, command))
+        cancelled = True
+        return "H3C Comware"
+
+    def check_cancelled():
+        if cancelled:
+            raise RuntimeError("cancelled")
+
+    monkeypatch.setattr(netmiko_connection, "ConnectHandler", connect)
+    monkeypatch.setattr(netmiko_connection, "resolve_device_capability_commands", resolve)
+    monkeypatch.setattr(netmiko_connection, "safe_send_command", send_command)
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        test_device_connection(device, check_cancelled=check_cancelled)
+
+    assert calls == [("10.0.0.1", "display version")]
+    assert disconnected == ["10.0.0.1"]
