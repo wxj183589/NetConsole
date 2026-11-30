@@ -755,20 +755,23 @@ def test_application_shutdown_quiesces_process_without_stopping_business_run(
     assert events[0]["details"]["stop_trigger"] == "BACKEND_SHUTDOWN"
 
 
-@pytest.mark.parametrize("drained", [True, False])
+@pytest.mark.parametrize(
+    ("drained", "new_drops", "safe"), [(True, 0, True), (False, 0, False), (True, 1, False)]
+)
 def test_restart_records_ground_gap_and_propagates_drain_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drained: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drained: bool, new_drops: int, safe: bool
 ) -> None:
     supervisor, repository, _mesh = _supervisor(tmp_path)
     monkeypatch.setattr(supervisor.syslog_receiver, "health_snapshot", lambda: {
         "raw_writer_queue_length": 13,
         "parser_queue_size": 7,
+        "dropped": 4,
     })
     monkeypatch.setattr(supervisor.syslog_receiver, "stop", lambda **_kwargs: {
-        "success": drained, "projection_flushed": drained,
+        "success": drained, "projection_flushed": drained, "dropped_count": 4 + new_drops,
     })
 
-    if drained:
+    if safe:
         supervisor.close(shutdown_reason="scheduled_restart")
         event_type = "backend_shutdown_quiesced"
     else:
@@ -783,6 +786,7 @@ def test_restart_records_ground_gap_and_propagates_drain_failure(
     assert event["details"]["raw_queue_before"] == 13
     assert event["details"]["parser_queue_before"] == 7
     assert event["details"]["raw_drain"]["projection_flushed"] is drained
+    assert event["details"]["raw_drain"]["dropped_during_drain"] == new_drops
 
 
 def test_manual_restart_persists_raw_and_checkpoint_before_audit(tmp_path: Path) -> None:

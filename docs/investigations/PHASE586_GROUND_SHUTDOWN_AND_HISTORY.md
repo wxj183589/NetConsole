@@ -1,6 +1,6 @@
 # Phase 5.8.6 Ground 清退与历史查询验收
 
-基线为 `adb654efe44355cb33901285b51f79cab86dec77`。Ground 在 Supervisor 停止后调用既有 Syslog 接收器排空、关闭文件和保存 Parser 检查点。旧实现在排空前写入已清退事件，且忽略接收器返回的失败。现在按实测排空结果写入成功或失败事件，让 Backend 的受控退出记录可以判断重启是否安全。重启事件包含计划或手动原因、时间、排空前队列深度、排空结果和耗时。Ground 保留既有 Run 和窗口恢复规则。时间轴中的重启事件标示采集中断，恢复仍由现有 `run_recovered` 事件记录。
+基线为 `adb654efe44355cb33901285b51f79cab86dec77`。Ground 在 Supervisor 停止后调用既有 Syslog 接收器排空、关闭文件和保存 Parser 检查点。旧实现在排空前写入已清退事件，且忽略接收器返回的失败。现在按实测排空结果写入成功或失败事件，让 Backend 的受控退出记录可以判断重启是否安全。重启事件包含计划或手动原因、时间、排空前队列深度、排空结果、排空期间的新增丢弃数和耗时。Ground 保留既有 Run 和窗口恢复规则。时间轴中的重启事件标示采集中断，恢复仍由现有 `run_recovered` 事件记录。
 
 Ground 无人值守 Skill 用于核对 Supervisor、Receiver、Parser 和 Run 恢复。数据安全 Skill 用于不可变样本读取及数据库边车校验。轨旁 AP Skill 用于既有光衰处理和运行态定向回归。变更审查 Skill 用于核对应用 lifespan、局点切换和受控重启调用方，及历史列表、游标、排序、导出和旧索引兼容性。
 
@@ -24,6 +24,6 @@ Ground 无人值守 Skill 用于核对 Supervisor、Receiver、Parser 和 Run �
 ## 验证
 
 - 94 项 Ground Supervisor、API、Syslog 压力回归通过。54 项历史查询、导出和归档回归通过。70 项光衰历史、轨旁运行态、无线查询、局点生命周期和 Ground 调度回归通过。
-- 新增的真实接收管线复验将 12 条记录送入本机隔离 Receiver，清退后记录全部关闭入库为 PARSED。定时重启失败传播由注入未排空结果的用例验证。
+- 新增的真实接收管线复验将 12 条记录送入本机隔离 Receiver，清退后记录全部关闭入库为 PARSED。定时重启失败传播覆盖未排空和排空期间新增丢弃两种结果。
 - 30 分钟混合测试、60 分钟长稳、源码 Electron 受控重启和现场采集属于集成验收，本专项未获得这些结果。
 - `PRODUCTION_DATA_MODIFIED=0`、`DATABASES_REMOVED=0`。真实开发数据、归档原文和设备配置修改均为 0。

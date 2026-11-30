@@ -289,11 +289,14 @@ class GroundUnattendedSupervisor:
         self._ac_basic_executor.shutdown(wait=True, cancel_futures=True)
         self._arp_executor.shutdown(wait=True, cancel_futures=True)
 
-        success = bool(drain["success"])
+        dropped_before = int(before.get("dropped", 0))
+        dropped_during_drain = max(0, int(drain.get("dropped_count", 0)) - dropped_before)
+        success = bool(drain["success"]) and dropped_during_drain == 0
         self._shutdown_active_run(
             shutdown_reason=shutdown_reason,
+            success=success,
             started_at=started_at,
-            raw_drain=drain,
+            raw_drain={**drain, "dropped_during_drain": dropped_during_drain},
             raw_queue_before=int(before.get("raw_writer_queue_length", 0)),
             parser_queue_before=int(before.get("parser_queue_size", 0)),
             elapsed_ms=round((time.monotonic() - started) * 1000, 3),
@@ -3230,6 +3233,7 @@ class GroundUnattendedSupervisor:
         self,
         *,
         shutdown_reason: str,
+        success: bool,
         started_at: str,
         raw_drain: dict[str, Any],
         raw_queue_before: int,
@@ -3239,7 +3243,6 @@ class GroundUnattendedSupervisor:
         run = self.repository.get_active_run()
         if run is None:
             return
-        success = bool(raw_drain["success"])
         restart = shutdown_reason in {"scheduled_restart", "manual_restart"}
         self.repository.add_event(
             run_id=str(run["run_id"]),
