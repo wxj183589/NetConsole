@@ -18,8 +18,14 @@ const realBase = await fs.realpath(path.join(workspace, 'test-data', 'NetConsole
 const realRoot = await fs.realpath(expectedRoot)
 assert.equal(path.dirname(realRoot).toLowerCase(), realBase.toLowerCase())
 assert.equal(realRoot.toLowerCase(), path.resolve(expectedRoot).toLowerCase())
-if (mode === 'both') {
-  const marker = JSON.parse(await fs.readFile(path.join(expectedRoot, 'runtime_mode.json'), 'utf8'))
+const markerText = await fs.readFile(path.join(expectedRoot, 'runtime_mode.json'), 'utf8').catch(error => {
+  if (error.code !== 'ENOENT') throw error
+  return null
+})
+const persistent = markerText !== null
+assert.ok(mode !== 'both' || persistent, 'Both Sites require a synthetic development candidate')
+if (persistent) {
+  const marker = JSON.parse(markerText)
   assert.equal(marker.mode, 'development')
   assert.equal(marker.created_from, 'phase587-device-archive-fixture')
 }
@@ -74,12 +80,13 @@ async function assertFixtureRuntime(site) {
     if (!runtime || new URL(runtime.apiBaseUrl).hostname !== '127.0.0.1') throw new Error('No local desktop runtime')
     const response = await fetch(runtime.apiBaseUrl + '/api/v1/storage/data-root', {
       headers: { 'X-NetConsole-Session': runtime.apiToken },
+      credentials: 'include',
     })
     if (!response.ok) throw new Error('Data-root guard failed with HTTP ' + response.status)
     return response.json()
   })
-  assert.equal(actual.storage_mode, mode === 'both' ? 'persistent' : 'isolated_test')
-  assert.equal(actual.persistent, mode === 'both')
+  assert.equal(actual.storage_mode, persistent ? 'persistent' : 'isolated_test')
+  assert.equal(actual.persistent, persistent)
   assert.equal(path.normalize(actual.data_root).toLowerCase(), path.normalize(expectedRoot).toLowerCase())
   assert.equal(actual.active_site_id, 'phase587-archive-' + site)
   assert.equal(actual.site_count, 2)
@@ -96,6 +103,7 @@ async function testSite(site) {
   const prefix = site === 'a' ? '192.0.2.' : '198.51.100.'
   const total = site === 'a' ? 33 : 4
   const selected = site === 'a' ? 31 : 3
+  const spare = total - selected - 1
   const deviceName = label + '-Archive-01'
 
   await run('verified isolated root and active fixture Site ' + label, () => assertFixtureRuntime(site))
@@ -103,7 +111,7 @@ async function testSite(site) {
     await navigate('device-archives')
     await counts(archive, '全部设备', total)
     await counts(archive, label + '-Primary', selected)
-    await counts(archive, label + '-Spare', 1)
+    await counts(archive, label + '-Spare', spare)
     await counts(archive, '未分组', 1)
     await expect(archive.locator('.device-groups').getByText(other + '-Primary')).toHaveCount(0)
     await expect(archive.getByRole('link', { name: deviceName })).toBeVisible()
@@ -141,21 +149,23 @@ async function testSite(site) {
     await row.locator('.el-checkbox').click()
     await management.getByRole('button', { name: '批量移动', exact: true }).click()
     const dialog = page.getByRole('dialog', { name: '设置分组', exact: true })
-    await dialog.getByRole('combobox').click()
+    await dialog.locator('.el-select__wrapper').click()
     await page.getByRole('option', { name: label + '-Spare', exact: true }).click()
     const assignment = page.waitForResponse(response => new URL(response.url()).pathname === '/api/device-management/groups/assign')
     await dialog.getByRole('button', { name: '确认', exact: true }).click()
     const response = await assignment
     assert.ok(response.ok(), 'Group assignment failed with HTTP ' + response.status())
     const movedUuid = response.request().postDataJSON().device_uuids[0]
+    evidence.movedDevices ??= {}
+    evidence.movedDevices[site] = movedUuid
     await counts(management, label + '-Primary', selected - 1)
-    await counts(management, label + '-Spare', 2)
+    await counts(management, label + '-Spare', spare + 1)
     await navigate('device-archives')
-    await archive.getByRole('button', { name: label + '-Spare (2)' }).click()
+    await archive.getByRole('button', { name: label + '-Spare (' + (spare + 1) + ')' }).click()
     await expect(archive.getByRole('link', { name: deviceName })).toHaveAttribute('href', '/devices/' + movedUuid)
     await screenshot(site + '-03-moved-device')
     await navigate('device-management')
-    await counts(management, label + '-Spare', 2)
+    await counts(management, label + '-Spare', spare + 1)
     await expect(management.getByRole('row').filter({ hasText: deviceName })).toBeVisible()
   })
 }
