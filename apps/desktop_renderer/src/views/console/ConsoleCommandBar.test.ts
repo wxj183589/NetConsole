@@ -114,7 +114,61 @@ it('cancels the in-flight batch on a polling failure without sending a later ste
 })
 afterEach(() => { wrappers.splice(0).forEach(item => item.unmount()); vi.useRealTimers(); Reflect.deleteProperty(window, 'netconsoleDesktop') })
 async function bar(overrides: { active?: TerminalSession } = {}) { const wrapper = mount(ConsoleCommandBar, { props: { sessions, active: overrides.active || sessions[0]!, selected: ['two'], selectedDevices: [] }, global: { stubs: { ElDialog: { template: '<div><slot /><slot name="footer" /></div>' }, ElTable: true, ElTableColumn: true } } }); wrappers.push(wrapper); await flushPromises(); return wrapper }
+async function previewAndSend(wrapper: Awaited<ReturnType<typeof bar>>) {
+  const command = wrapper.get<HTMLTextAreaElement>('textarea[aria-label="批量命令"]')
+  if (!command.element.value) await command.setValue('display version')
+  await wrapper.findAll('button').find(button => button.text() === '预览发送')!.trigger('click')
+  await wrapper.findAll('button').find(button => button.text() === '确认发送')!.trigger('click')
+  await flushPromises()
+}
 describe('console commands keep explicit target semantics', () => {
+  it('freezes the confirmed session, commands and execution mode while preview is open', async () => {
+    const wrapper = await bar()
+    const target = wrapper.get('select[aria-label="发送目标"]')
+    const command = wrapper.get('textarea[aria-label="批量命令"]')
+    await target.setValue('selected')
+    await command.setValue('display clock')
+    await wrapper.findAll('button').find(button => button.text() === '预览发送')!.trigger('click')
+    expect(wrapper.get('.send-preview').text()).toBe('display clock')
+
+    await wrapper.setProps({ selected: ['one'], active: sessions[1] })
+    await target.setValue('all')
+    await command.setValue('display interface brief')
+    await wrapper.get('select[aria-label="批量执行方式"]').setValue('sequential')
+
+    await wrapper.findAll('button').find(button => button.text() === '确认发送')!.trigger('click')
+    await flushPromises()
+    const call = mocks.api.mock.calls.find(([url]) => url === '/api/terminal/batch-sends')!
+    expect(JSON.parse(call[1].body)).toMatchObject({ session_ids: ['two'], scope: 'selected', text: 'display clock', execution_mode: 'concurrent' })
+  })
+
+  it('requires explicit session selection even when a device is selected', async () => {
+    const wrapper = await bar()
+    await wrapper.setProps({
+      sessions: sessions.map(item => ({ ...item, device_uuid: 'same-device' })),
+      selected: [],
+      selectedDevices: [{ device_uuid: 'same-device', name: 'AC' }],
+    })
+    await wrapper.get('select[aria-label="发送目标"]').setValue('selected')
+    await previewAndSend(wrapper)
+    expect(mocks.error).toHaveBeenCalledWith(expect.stringContaining('请选择可发送的终端'))
+    expect(mocks.api.mock.calls.some(([url]) => url === '/api/terminal/batch-sends')).toBe(false)
+  })
+
+  it('does not submit commands to a newly opened session that fails to connect', async () => {
+    const wrapper = await bar()
+    mocks.clone.mockResolvedValueOnce({ session: { session_id: 'three', device_name: 'AC3' } })
+    const original = mocks.api.getMockImplementation()!
+    mocks.api.mockImplementation((url: string, options: unknown) => url === '/api/terminal/sessions'
+      ? Promise.resolve({ items: [{ session_id: 'three', state: 'FAILED', error_message: '连接被拒绝' }] })
+      : original(url, options))
+    await wrapper.get('select[aria-label="发送目标"]').setValue('new')
+    await previewAndSend(wrapper)
+    expect(mocks.clone).toHaveBeenCalledWith('one')
+    expect(mocks.error).toHaveBeenCalledWith(expect.stringContaining('连接被拒绝'))
+    expect(mocks.api.mock.calls.some(([url]) => url === '/api/terminal/batch-sends')).toBe(false)
+  })
+
   it('defaults to current session and sends a saved quick button only there', async () => {
     const wrapper = await bar()
     expect(wrapper.get('select[aria-label="发送目标"]').element).toHaveProperty('value', 'current')
@@ -133,7 +187,7 @@ describe('console commands keep explicit target semantics', () => {
     const wrapper = await bar()
     await wrapper.get('select[aria-label="发送目标"]').setValue('selected')
     await wrapper.get('textarea[aria-label="批量命令"]').setValue('display a\n\n display b ')
-    await (wrapper.vm as unknown as { send(): Promise<void> }).send()
+    await previewAndSend(wrapper)
     const call = mocks.api.mock.calls.find(call => call[0] === '/api/terminal/batch-sends')!
     expect(JSON.parse(call[1].body)).toMatchObject({ session_ids: ['two'], text: 'display a\n\n display b ', mode: 'lines', interval_ms: 200, scope: 'selected' })
     expect(mocks.clone).not.toHaveBeenCalled()
@@ -201,7 +255,7 @@ it('launches a registered external tool with active-session variables as argv an
 describe('release command sending without a details interface', () => {
   it('never renders a details entry or dialog before or after sending', async () => {
     const wrapper = await bar()
-    await (wrapper.vm as unknown as { send(): Promise<void> }).send()
+    await previewAndSend(wrapper)
     await flushPromises()
     expect(wrapper.text()).not.toContain('发送详情')
     expect(wrapper.findAllComponents({ name: 'ElDialog' }).map(item => item.attributes('title'))).not.toContain('命令发送详情')
@@ -220,7 +274,7 @@ describe('release command sending without a details interface', () => {
     })
     await wrapper.get('select[aria-label="发送目标"]').setValue('all')
     await wrapper.get('textarea[aria-label="批量命令"]').setValue('display a\r\n\n display b ')
-    await (wrapper.vm as unknown as { send(): Promise<void> }).send()
+    await previewAndSend(wrapper)
     expect(mocks.info).toHaveBeenCalledWith('命令发送中')
     await vi.advanceTimersByTimeAsync(300)
     expect(mocks.warning).toHaveBeenCalledWith('命令已写入 1 个终端，1 个目标未确认发送')
@@ -241,10 +295,9 @@ describe('release command sending without a details interface', () => {
       if (url.startsWith('/api/terminal/batch-sends/job-')) return { id: url.split('/').at(-1), rows: [{ state: 'SENT' }] }
       return original(url, options)
     })
-    const vm = wrapper.vm as unknown as { send(): Promise<void> }
-    await vm.send()
+    await previewAndSend(wrapper)
     await wrapper.setProps({ active: sessions[1] })
-    await vm.send()
+    await previewAndSend(wrapper)
     await vi.advanceTimersByTimeAsync(300)
     const sends = mocks.api.mock.calls.filter(call => call[0] === '/api/terminal/batch-sends')
     expect(sends.map(call => JSON.parse(call[1].body).session_ids)).toEqual([['one'], ['two']])
@@ -261,7 +314,7 @@ it('keeps explicit Session IDs authoritative when the same device is also select
   const wrapper = await bar()
   await wrapper.setProps({ sessions: sessions.map(item => ({ ...item, device_uuid: 'same-device' })), selected: ['two'], selectedDevices: [{ device_uuid: 'same-device', name: 'AC' }] })
   await wrapper.get('select[aria-label="发送目标"]').setValue('selected')
-  await (wrapper.vm as unknown as { send(): Promise<void> }).send()
+  await previewAndSend(wrapper)
   const call = mocks.api.mock.calls.find(item => item[0] === '/api/terminal/batch-sends')!
   expect(JSON.parse(call[1].body).session_ids).toEqual(['two'])
 })
@@ -275,7 +328,7 @@ it('sends batch scheduling settings and exposes pause, cancel and export control
   await wrapper.get('input[aria-label="单设备超时"]').setValue('30')
   await wrapper.get('input[aria-label="批量总超时"]').setValue('180')
   await wrapper.get('input[aria-label="失败重试次数"]').setValue('1')
-  await (wrapper.vm as unknown as { send(): Promise<void> }).send()
+  await previewAndSend(wrapper)
   const request = mocks.api.mock.calls.find(call => call[0] === '/api/terminal/batch-sends')!
   expect(JSON.parse(request[1].body)).toMatchObject({ execution_mode: 'sequential', device_timeout: 30, total_timeout: 180, max_retries: 1 })
   expect(wrapper.find('[aria-label="批量写入状态"]').exists()).toBe(true)
@@ -322,7 +375,7 @@ it('offers retry only for a failed row and follows the new retry job', async () 
   })
   await wrapper.get('.command-bar > .quick-buttons button').trigger('click')
   await wrapper.findAll('button').find(button => button.text() === '批量命令')!.trigger('click')
-  await (wrapper.vm as unknown as { send(): Promise<void> }).send()
+  await previewAndSend(wrapper)
   await flushPromises()
   const retryButton = wrapper.findAll('button').find(button => button.text() === '重试该设备')
   expect(retryButton).toBeDefined()

@@ -38,7 +38,8 @@ const latestBatch = ref<Job | null>(null)
 const batchActive = computed(() => latestBatch.value?.rows.some(row => ['WAITING', 'RUNNING'].includes(row.state)))
 const batchPaused = computed(() => latestBatch.value?.state === 'PAUSED')
 const preview = ref(false)
-const pendingButton = ref<Button | null>(null)
+type SendPreview = ReturnType<typeof buildSendPreview>
+const sendPreview = ref<SendPreview | null>(null)
 const busy = ref(false)
 const importInput = ref<HTMLInputElement | null>(null)
 const scriptInput = ref<HTMLInputElement | null>(null)
@@ -55,11 +56,15 @@ let poll: ReturnType<typeof setInterval> | undefined
 const pendingJobs = new Map<string, number>()
 let refreshing = false
 let disposed = false
-const activeSessions = computed(() => props.sessions.filter(item => ['CONNECTED', 'RUNNING'].includes(item.state)))
+function canSendTo(session: TerminalSession): boolean {
+  return ['CONNECTED', 'RUNNING'].includes(session.state)
+}
+
+const activeSessions = computed(() => props.sessions.filter(canSendTo))
 watch(activeSessions, sessions => {
   if (scriptRunning.value && !sessions.some(session => session.session_id === scriptSessionId)) void stopScript()
 })
-const chosen = computed(() => target.value === 'all' ? activeSessions.value : target.value === 'selected' ? props.sessions.filter(item => props.selected.length ? props.selected.includes(item.session_id) : props.selectedDevices.some(device => device.device_uuid === item.device_uuid)) : props.active ? [props.active] : [])
+
 const filteredButtons = computed(() => (group.value?.buttons || [])
   .filter(button => button.enabled && `${button.name} ${button.text}`.toLocaleLowerCase().includes(query.value.trim().toLocaleLowerCase()))
   .sort((left, right) => left.order - right.order))
@@ -101,12 +106,53 @@ async function importConfig(event: Event) {
   } catch (error) { ElMessage.error(String(error)) } finally { input.value = '' }
 }
 async function exportConfig() { try { await downloadBackendResource({ apiPath: '/api/terminal/quick-buttons/export', suggestedName: 'console-quick-buttons.json' }) } catch (error) { ElMessage.error(String(error)) } }
-function requestSend(button: Button | null = null) {
-  pendingButton.value = button
-  if (button && !batchExpanded.value) {
-    target.value = 'current'
+function buildSendPreview(button: Button | null) {
+  const scope = button && !batchExpanded.value ? 'current' : target.value
+  const devices = scope === 'new' ? props.selectedDevices.map(device => ({ ...device })) : []
+  const sessions = scope === 'all'
+    ? activeSessions.value
+    : scope === 'selected'
+      ? activeSessions.value.filter(session => props.selected.includes(session.session_id))
+      : props.active && (['new', 'window'].includes(scope) || canSendTo(props.active)) ? [props.active] : []
+  const payload = button?.text ?? text.value
+  const writes = button
+    ? parseSendString(payload).segments.flatMap(segment => segment.kind === 'write' ? [segment.text] : [])
+    : [payload]
+  const commandCount = writes.reduce((count, part) => count + part.split(/\r\n|\r|\n/).filter(line => line.trim()).length, 0)
+  return {
+    scope,
+    commandCount,
+    devices,
+    ids: sessions.map(session => session.session_id),
+    labels: devices.length
+      ? devices.map(device => device.name)
+      : sessions.map(session => [session.session_name || session.device_name, session.address].filter(Boolean).join(' · ')),
+    request: {
+      text: payload,
+      mode: button ? 'escaped' : mode.value,
+      interval_ms: interval.value,
+      execution_mode: executionMode.value,
+      max_concurrency: maxConcurrency.value,
+      device_timeout: deviceTimeout.value,
+      total_timeout: totalTimeout.value,
+      max_retries: maxRetries.value,
+      fail_policy: failPolicy.value,
+      scope: ['new', 'window'].includes(scope) ? 'new' : scope,
+      ...(button ? { group_id: groupId.value, button_id: button.id, expected_button_text: button.text } : {}),
+    },
   }
-  preview.value = true
+}
+function requestSend(button: Button | null = null) {
+  if (busy.value || preview.value) return
+  try {
+    const draft = buildSendPreview(button)
+    if (!draft.commandCount) throw new Error('请输入要发送的命令')
+    if (!draft.ids.length && !draft.devices.length) throw new Error('请选择可发送的终端')
+    sendPreview.value = draft
+    preview.value = true
+  } catch (error) {
+    ElMessage.error(String(error))
+  }
 }
 function activateButton(button: Button) {
   if (button.action === 'MENU_FUNCTION') {
@@ -362,10 +408,13 @@ async function refreshJobs() {
 }
 async function waitConnected(created: TerminalSessionConnection) {
   const deadline = Date.now() + 30000
-  while (Date.now() < deadline) {
+  while (!disposed && Date.now() < deadline) {
     const result = await apiRequest<{ items: TerminalSession[] }>('/api/terminal/sessions')
     const session = result.items.find(item => item.session_id === created.session.session_id)
     if (session && ['CONNECTED', 'RUNNING'].includes(session.state)) return
+    if (session && ['FAILED', 'CLOSED', 'DISCONNECTED', 'CANCELLED'].includes(session.state)) {
+      throw new Error(session.error_message || '新终端连接失败')
+    }
     if (!session) {
       const detail = await apiRequest<TerminalSession>(`/api/terminal/history/${created.session.session_id}`)
       if (['FAILED', 'CLOSED', 'DISCONNECTED'].includes(detail.state)) throw new Error(detail.error_message || '新终端连接失败')
@@ -378,20 +427,24 @@ async function send() {
   if (busy.value) return
   busy.value = true
   try {
-    let ids = chosen.value.map(item => item.session_id)
-    if (['new', 'window'].includes(target.value)) {
-      if (target.value === 'window' && !window.netconsoleDesktop?.openTerminalWindow) throw new Error('独立终端窗口需要 Electron')
+    const draft = sendPreview.value
+    if (!draft) return
+    let ids = draft.ids
+    if (['new', 'window'].includes(draft.scope)) {
+      if (draft.scope === 'window' && !window.netconsoleDesktop?.openTerminalWindow) throw new Error('独立终端窗口需要 Electron')
       const createdSessions: TerminalSessionConnection[] = []
-      if (target.value === 'new' && props.selectedDevices.length) {
-        for (const device of props.selectedDevices) {
+      if (draft.devices.length) {
+        for (const device of draft.devices) {
+          if (disposed) return
           try { const created = await createTerminalSession(device.device_uuid); createdSessions.push(created); emit('opened', created) }
           catch (error) { ElMessage.error(`${device.name}: ${String(error)}`) }
         }
       } else {
-        if (!props.active) throw new Error('请先选择目标会话')
-        const created = await cloneTerminalSession(props.active.session_id)
+        const sessionId = draft.ids[0]
+        if (!sessionId) throw new Error('请先选择目标会话')
+        const created = await cloneTerminalSession(sessionId)
         createdSessions.push(created)
-        if (target.value === 'window') {
+        if (draft.scope === 'window') {
           const bridge = window.netconsoleDesktop
           try {
             const result = await bridge!.openTerminalWindow!(created.session.session_id)
@@ -405,17 +458,23 @@ async function send() {
       ids = []
       for (const created of createdSessions) {
         try { await waitConnected(created) }
-        catch (error) { ElMessage.error(`${created.session.device_name}: ${String(error)}`) }
+        catch (error) {
+          ElMessage.error(`${created.session.device_name}: ${String(error)}`)
+          continue
+        }
         if (disposed) return
         ids.push(created.session.session_id)
       }
     }
     if (!ids.length) throw new Error('未选择终端或没有可发送的目标')
-    const button = pendingButton.value
-    if (button) parseSendString(button.text)
-    const submitted = await apiRequest<Job>('/api/terminal/batch-sends', { method: 'POST', body: JSON.stringify({ session_ids: ids, text: text.value, mode: mode.value, interval_ms: interval.value, execution_mode: executionMode.value, max_concurrency: maxConcurrency.value, device_timeout: deviceTimeout.value, total_timeout: totalTimeout.value, max_retries: maxRetries.value, fail_policy: failPolicy.value, scope: ['new', 'window'].includes(target.value) ? 'new' : target.value, ...(button ? { group_id: groupId.value, button_id: button.id } : {}) }) })
+    if (disposed) return
+    const submitted = await apiRequest<Job>('/api/terminal/batch-sends', {
+      method: 'POST',
+      body: JSON.stringify({ ...draft.request, session_ids: ids }),
+    })
     if (batchExpanded.value) latestBatch.value = submitted
     preview.value = false
+    sendPreview.value = null
     if (!disposed && !reportCompletion(submitted)) {
       ElMessage.info('命令发送中')
       pendingJobs.set(submitted.id, 0)
@@ -450,7 +509,18 @@ async function newGroup() { const { value } = await ElMessageBox.prompt('按钮�
       <div v-show="batchExpanded" class="command-input"><select v-model="target" aria-label="发送目标"><option value="current">当前会话</option><option value="selected">选中会话</option><option value="all">所有已连接会话</option><option value="new">新建终端标签</option><option value="window">独立终端窗口</option></select><textarea v-model="text" rows="2" aria-label="批量命令" placeholder="输入或粘贴命令" @keydown.enter.exact.prevent="requestSend()" /><select v-model="mode" aria-label="发送模式"><option value="block">整段发送</option><option value="lines">逐行 + CR</option></select><select v-if="mode === 'lines'" v-model="interval"><option :value="0">立即</option><option :value="200">200ms</option><option :value="500">500ms</option><option :value="1000">1000ms</option></select><el-button type="primary" :loading="busy" @click="requestSend()">预览发送</el-button></div>
       <div class="batch-options"><label>执行<select v-model="executionMode" aria-label="批量执行方式"><option value="concurrent">并发</option><option value="sequential">顺序</option></select></label><label>最大并发<input v-model.number="maxConcurrency" aria-label="最大并发数" type="number" min="1" max="16" :disabled="executionMode === 'sequential'"></label><label>单设备超时<input v-model.number="deviceTimeout" aria-label="单设备超时" type="number" min="1" max="300">秒</label><label>总超时<input v-model.number="totalTimeout" aria-label="批量总超时" type="number" min="1" max="3600">秒</label><label>失败重试<input v-model.number="maxRetries" aria-label="失败重试次数" type="number" min="0" max="3"></label><label>失败后<select v-model="failPolicy" aria-label="失败后的处理"><option value="continue">继续</option><option value="stop">停止后续</option></select></label></div>
     </div>
-    <el-dialog v-model="preview" title="发送预览" width="min(700px,90vw)"><p>{{ target }} · {{ target === 'new' && selectedDevices.length ? selectedDevices.length : chosen.length }} 个目标</p><div>{{ target === 'new' && selectedDevices.length ? selectedDevices.map(item => item.name).join('、') : chosen.map(item => item.session_name || item.device_name).join('、') }}</div><pre>{{ pendingButton?.text || text }}</pre><template #footer><el-button @click="preview = false">取消</el-button><el-button type="primary" :loading="busy" @click="send">确认发送</el-button></template></el-dialog>
+    <el-dialog v-model="preview" title="发送预览" width="min(700px,90vw)" :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy" @closed="!preview && (sendPreview = null)">
+      <template v-if="sendPreview">
+        <p>{{ sendPreview.commandCount }} 条命令 · {{ sendPreview.labels.length }} 个目标 · {{ sendPreview.request.execution_mode === 'sequential' ? '顺序' : '并发' }} · {{ sendPreview.request.mode === 'lines' ? '逐行 + CR' : sendPreview.request.mode === 'escaped' ? '快捷命令' : '整段发送' }}</p>
+        <div>{{ sendPreview.labels.join('、') }}</div>
+        <p v-if="sendPreview.scope === 'new' || sendPreview.scope === 'window'">{{ sendPreview.scope === 'new' ? '新建终端标签' : '新建独立终端窗口' }}</p>
+        <pre class="send-preview">{{ sendPreview.request.text }}</pre>
+      </template>
+      <template #footer>
+        <el-button :disabled="busy" @click="preview = false">取消</el-button>
+        <el-button type="primary" :loading="busy" :disabled="!sendPreview" @click="send">确认发送</el-button>
+      </template>
+    </el-dialog>
     <el-dialog v-model="scriptDialog" title="Console 脚本运行" width="min(760px,92vw)" :close-on-click-modal="!scriptRunning" :close-on-press-escape="!scriptRunning" :show-close="!scriptRunning">
       <p>{{ scriptStatus }}</p>
       <pre class="script-output">{{ scriptOutput.join('') || '等待脚本输出' }}</pre>
@@ -490,7 +560,7 @@ async function newGroup() { const { value } = await ElMessageBox.prompt('按钮�
           <option value="LAUNCH_APPLICATION">{{ consoleText('button.launch_application', '启动外部程序') }}</option>
           <option value="RUN_SCRIPT">{{ consoleText('button.run_script', '运行脚本') }}</option>
         </select>
-        <textarea v-if="button.action === 'SEND_STRING'" v-model="button.text" aria-label="发送字符串" rows="2" title="示例 display\sclock\r\p250display\sversion\r。支持 \r 回车、\n 换行、\s 空格、\t 制表、\e ESC、\b 退格、\\ 反斜杠。单独 \p 暂停 1 秒。" />
+        <textarea v-if="button.action === 'SEND_STRING'" v-model="button.text" aria-label="发送字符串" rows="2" title="示例 display\sclock\r\p250display\sversion\r。支持 \r 回车、\n 换行、\s 空格、\t 制表、\e ESC、\b 退格、\\ 反斜杠。\p 或单独一行的 \p 1 暂停 1 秒。" />
         <select v-else-if="button.action === 'MENU_FUNCTION'" v-model="button.text" aria-label="菜单功能">
           <option v-for="id in MENU_FUNCTIONS" :key="id" :value="id">{{ consoleText(`button.${id.replaceAll('-', '_')}`, ({ find: '查找', 'select-all': '全选', 'clear-scrollback': '清除回滚缓冲区', 'clear-screen': '清屏', 'clear-all': '清屏并清除回滚缓冲区' } as Record<string, string>)[id]!) }}</option>
         </select>
@@ -513,6 +583,7 @@ async function newGroup() { const { value } = await ElMessageBox.prompt('按钮�
 </template>
 <style scoped>
 .command-bar { border-top: 1px solid var(--nc-border); background: var(--nc-bg-code-header); color: var(--nc-text-primary); padding: 5px 8px; }
+.send-preview { max-height: 42vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .quick-buttons,.command-input,.manage-toolbar { display:flex;align-items:center;gap:6px; }
 .quick-buttons { overflow-x:auto;white-space:nowrap;margin-bottom:5px; }
 .mapped-button-bar { display:flex;align-items:center;gap:6px;overflow-x:auto;white-space:nowrap;margin-bottom:5px; }
