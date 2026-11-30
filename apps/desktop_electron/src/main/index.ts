@@ -4,7 +4,10 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
 import { DESKTOP_IPC, DESKTOP_SESSION_COOKIE, DESKTOP_SESSION_HEADER, type CloseToTrayState, type NativeActionResult, type RendererHostReport, type RendererRecoveryState, type RendererWorkloadReport, type SiteStorageRestartRequest, type TaskWindowContext, type WorkspaceWindowOpenRequest, type WorkspaceWindowSnapshot, type WorkspaceWindowStateResult } from '../shared/bridge'
-import { PythonBackendManager, type BackendRuntimeInfo } from './backend-manager'
+import { PythonBackendManager, type BackendRestartShutdown, type BackendRuntimeInfo } from './backend-manager'
+import { DailyRestartSchedule, DEFAULT_DAILY_RESTART } from './daily-restart'
+import { validateDailyRestartSettings } from '../shared/validation'
+import type { DailyRestartSettings } from '../shared/bridge'
 import { prepareWarmBackendHandoff } from './backend-handoff'
 import { waitForExpectedSiteContext } from './site-context-readiness'
 import { DesktopBootstrapStore } from './bootstrap'
@@ -146,6 +149,18 @@ const retiringBackends = new Set<PythonBackendManager>()
 let allowQuit = false
 let shuttingDown = false
 let applicationRestartRequested = false
+let plannedApplicationRestart: (BackendRestartShutdown & { startedAt: number }) | undefined
+let restartSchedule: DailyRestartSchedule
+let restartTimer: ReturnType<typeof setInterval> | undefined
+let lastRestartDeferral = ''
+let backendHandoffInFlight = false
+let restartSettingsSaving = false
+const unsavedSystemSettings = new WeakSet<Electron.WebContents>()
+const restartLaunchArgument = '--netconsole-restart-at='
+// scripts/dev.mjs owns the Vite process and handles this supervised exit.
+const developmentRestartExitCode = 75
+const recoveredRestartStartedAt = Number(process.argv.find(arg => arg.startsWith(restartLaunchArgument))?.slice(restartLaunchArgument.length))
+let restartRecoveryReported = false
 let requestedExitCode = 0
 let shutdownStartedAt: bigint | undefined
 let shutdownPromise: Promise<void> | undefined
@@ -373,6 +388,16 @@ async function startDesktop(): Promise<void> {
     logger,
   )
   uiPreferenceStore = new UiPreferenceStore(app.getPath('userData'))
+  const storedRestart = await uiPreferenceStore.get('desktop.daily-restart')
+  let restartSettings = DEFAULT_DAILY_RESTART
+  if (storedRestart !== null) {
+    try {
+      restartSettings = validateDailyRestartSettings(storedRestart)
+    } catch {
+      logger('ELECTRON_RESTART_SETTINGS_INVALID')
+    }
+  }
+  restartSchedule = new DailyRestartSchedule(restartSettings)
   const storedCloseToTray = await uiPreferenceStore.get('desktop.close-to-tray')
   closeToTrayEnabled = typeof storedCloseToTray === 'boolean' ? storedCloseToTray : true
   workspaceLayoutStore = new WorkspaceLayoutStore(app.getPath('userData'), (event) => logger(event))
@@ -567,6 +592,13 @@ async function startDesktop(): Promise<void> {
     setCloseToTrayEnabled: updateCloseToTrayEnabled,
     restartBackend: restartManagedBackend,
     restartApplication,
+    getDailyRestartState: async () => restartSchedule.state(),
+    setDailyRestartSettings: saveDailyRestartSettings,
+    reportUnsavedSystemSettings: (sender, dirty) => {
+      const contents = sender as Electron.WebContents
+      if (dirty) unsavedSystemSettings.add(contents)
+      else unsavedSystemSettings.delete(contents)
+    },
     refreshSiteContext: async () => { await refreshTraySiteState() },
     setSiteSwitching: (switching) => {
       desktopSiteSwitching = switching
@@ -822,6 +854,16 @@ function createMainWindow(
 }
 
 async function restartManagedBackend(update: SiteStorageRestartRequest): Promise<void> {
+  if (applicationRestartRequested || backendHandoffInFlight) throw new Error('NetConsole 正在重启或切换局点')
+  backendHandoffInFlight = true
+  try {
+    await handoffManagedBackend(update)
+  } finally {
+    backendHandoffInFlight = false
+  }
+}
+
+async function handoffManagedBackend(update: SiteStorageRestartRequest): Promise<void> {
   if (shuttingDown) throw new Error('NetConsole 正在安全退出，无法切换局点')
   const cookieWindow = getAllDesktopWindows()[0]
   if (!backend || !createManagedBackend || !cookieWindow || !bootstrapStore) throw new Error('desktop runtime is unavailable')
@@ -897,34 +939,77 @@ async function restartManagedBackend(update: SiteStorageRestartRequest): Promise
   }
 }
 
-async function restartApplication(): Promise<void> {
-  if (shuttingDown || applicationRestartRequested || desktopSiteSwitching) {
-    throw new Error('NetConsole 正在重启或退出')
-  }
-  const currentBackend = backend
-  if (!currentBackend || currentBackend.getStatus().state !== 'ready' || !bootstrapStore) {
-    throw new Error('Backend 当前不可用，无法安全重启')
-  }
-  const currentRuntime = currentBackend.getRuntimeInfo()
-  const currentContext = await readBackendSiteContext(currentRuntime.baseUrl, currentRuntime.apiToken)
-  if (!currentContext) throw new Error('Backend 当前局点读取失败，无法安全重启')
-  if (desktopStorageContext.persistent) {
-    bootstrapStore.save({
-      schema_version: 1,
-      data_root: desktopDataRoot,
-      active_site_id: currentContext.activeSiteId,
-      runtime_mode: desktopRuntimeMode,
-    })
-  }
+async function saveDailyRestartSettings(settings: DailyRestartSettings) {
+  if (applicationRestartRequested || restartSettingsSaving || shuttingDown) throw new Error('NetConsole 正在保存设置、重启或退出')
+  restartSettingsSaving = true
   try {
-    app.relaunch()
-  } catch (cause) {
-    logger('ELECTRON_APPLICATION_RELAUNCH_FAILED', `type=${cause instanceof Error ? cause.name : 'unknown'}`)
-    throw cause
+    await uiPreferenceStore!.set('desktop.daily-restart', settings)
+    restartSchedule.configure(settings)
+    return restartSchedule.state()
+  } finally {
+    restartSettingsSaving = false
   }
+}
+
+function hasUnsavedSystemSettings(): boolean {
+  return getAllDesktopWindows().some(window => !window.isDestroyed() && unsavedSystemSettings.has(window.webContents))
+}
+
+async function restartApplication(): Promise<void> {
+  if (await attemptApplicationRestart('manual_restart', new Date())) return
+  throw new Error('当前有活动任务、连接或未保存的设置，请完成后重试。')
+}
+
+async function attemptApplicationRestart(reason: BackendRestartShutdown['reason'], plannedAt: Date): Promise<boolean> {
+  const defer = (cause: string, activity: Record<string, number | boolean> = {}): false => {
+    const key = plannedAt.getTime() + ':' + cause
+    if (reason === 'manual_restart' || key !== lastRestartDeferral) {
+      lastRestartDeferral = key
+      logger('ELECTRON_APPLICATION_RESTART_DEFERRED', JSON.stringify({ reason, planned_at: plannedAt.toISOString(), cause, ...activity }))
+    }
+    return false
+  }
+  if (shuttingDown || applicationRestartRequested || desktopSiteSwitching || backendHandoffInFlight || retiringBackends.size || restartSettingsSaving) {
+    return defer('desktop_busy')
+  }
+  if (hasUnsavedSystemSettings()) return defer('unsaved_system_settings')
+  const currentBackend = backend
+  if (!currentBackend || currentBackend.getStatus().state !== 'ready' || !bootstrapStore || !desktopIpc) return defer('backend_unavailable')
+  if (!desktopIpc.reserveRestart()) return defer('active_downloads')
   applicationRestartRequested = true
-  logger('ELECTRON_APPLICATION_RELAUNCH_SCHEDULED', `active_site_id=${currentContext.activeSiteId} data_root=${desktopDataRoot} runtime_mode=${desktopRuntimeMode}`)
-  requestExit(0)
+  let ticket: string | undefined
+  try {
+    const reservation = await currentBackend.prepareRestart()
+    if (!reservation.ready) return defer(reservation.reason, reservation.activity)
+    ticket = reservation.ticket
+    if (shuttingDown || desktopSiteSwitching || hasUnsavedSystemSettings()) return defer('desktop_busy_after_probe', reservation.activity)
+    const currentRuntime = currentBackend.getRuntimeInfo()
+    const currentContext = await readBackendSiteContext(currentRuntime.baseUrl, currentRuntime.apiToken)
+    if (!currentContext || shuttingDown || desktopSiteSwitching || hasUnsavedSystemSettings()) return defer('desktop_state_changed', reservation.activity)
+    if (desktopStorageContext.persistent) {
+      bootstrapStore.save({
+        schema_version: 1,
+        data_root: desktopDataRoot,
+        active_site_id: currentContext.activeSiteId,
+        runtime_mode: desktopRuntimeMode,
+      })
+    }
+    const startedAt = Date.now()
+    plannedApplicationRestart = { ticket, reason, startedAt }
+    logger('ELECTRON_APPLICATION_RESTART_STARTED', JSON.stringify({
+      reason, planned_at: plannedAt.toISOString(), started_at: new Date(startedAt).toISOString(), ...reservation.activity,
+    }))
+    requestExit(0)
+    return true
+  } catch {
+    return defer('restart_preflight_failed')
+  } finally {
+    if (!plannedApplicationRestart) {
+      if (ticket) currentBackend.cancelRestart(ticket)
+      desktopIpc.releaseRestart()
+      applicationRestartRequested = false
+    }
+  }
 }
 
 async function restartManagedBackendForDataRoot(
@@ -1348,6 +1433,16 @@ function handleRendererReady(report: RendererHostReport, sourceWindow: unknown):
   if (report.phase === 'mounted') startupTimeline?.mark('renderer.mounted')
   if (report.phase === 'interactive' && report.healthOk) {
     startupTimeline?.mark('desktop.interactive')
+    restartTimer ??= setInterval(() => {
+      void restartSchedule.tick(plannedAt => attemptApplicationRestart('scheduled_restart', plannedAt))
+    }, 15_000)
+    if (!restartRecoveryReported && Number.isSafeInteger(recoveredRestartStartedAt) && recoveredRestartStartedAt > 0) {
+      restartRecoveryReported = true
+      logger('ELECTRON_APPLICATION_RESTART_RECOVERED', JSON.stringify({
+        result: 'interactive', elapsed_ms: Math.max(0, Date.now() - recoveredRestartStartedAt),
+        startup_ms: Math.round(process.uptime() * 1000),
+      }))
+    }
     const summary = startupTimeline?.performanceSummary()
     if (summary) logger('STARTUP_PERFORMANCE_SUMMARY', JSON.stringify(summary))
     if (process.env.NETCONSOLE_ELECTRON_STARTUP_PROFILE === '1') {
@@ -1678,7 +1773,31 @@ function beginShutdownAndExit(): void {
       mainWindow.focus()
     })
   }
-  shutdownPromise = shutdown().then((complete) => {
+  const restart = plannedApplicationRestart
+  shutdownPromise = shutdown(restart).then(async (complete) => {
+    plannedApplicationRestart = undefined
+    if (restart) {
+      logger('ELECTRON_APPLICATION_RESTART_STOPPED', JSON.stringify({
+        result: complete && requestedExitCode === 0 ? 'stopped' : 'failed',
+        reason: restart.reason, elapsed_ms: Date.now() - restart.startedAt,
+      }))
+      if (complete && requestedExitCode === 0) {
+        try {
+          if (!app.isPackaged && process.env.NETCONSOLE_ELECTRON_DEV_SUPERVISOR === '1') {
+            requestedExitCode = developmentRestartExitCode
+          } else {
+            app.relaunch({ args: [
+              ...process.argv.slice(1).filter(arg => !arg.startsWith(restartLaunchArgument)),
+              restartLaunchArgument + restart.startedAt,
+            ] })
+          }
+        } catch {
+          logger('ELECTRON_APPLICATION_RELAUNCH_FAILED', 'reason=relaunch_failed')
+          requestedExitCode = 1
+        }
+      }
+      await flushShutdownLogs()
+    }
     if (!complete) {
       shutdownPromise = undefined
       return
@@ -1690,7 +1809,9 @@ function beginShutdownAndExit(): void {
   })
 }
 
-async function shutdown(): Promise<boolean> {
+async function shutdown(restart?: BackendRestartShutdown): Promise<boolean> {
+  if (restartTimer) clearInterval(restartTimer)
+  restartTimer = undefined
   if (smokeWatchdogTimer) clearTimeout(smokeWatchdogTimer)
   if (smokeStableTimer) clearTimeout(smokeStableTimer)
   smokeWatchdogTimer = undefined
@@ -1725,7 +1846,8 @@ async function shutdown(): Promise<boolean> {
       ...(backend ? [backend] : []),
       ...retiringBackends,
     ])
-    await Promise.all([...managedBackends].map((value) => value.stop()))
+    const restartShutdown = restart ? { ticket: restart.ticket, reason: restart.reason } : undefined
+    await Promise.all([...managedBackends].map((value) => value.stop(value === backend ? restartShutdown : undefined)))
     if ([...managedBackends].some((value) => value.isOwnedProcessAlive())) {
       throw new Error('owned backend process is still alive')
     }

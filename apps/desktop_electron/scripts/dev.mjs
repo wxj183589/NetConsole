@@ -406,15 +406,17 @@ try {
   delete electronEnv.NETCONSOLE_DEV_TEMP_USER_DATA_ROOT
   delete electronEnv.NETCONSOLE_STORAGE_MODE
   if (codex) process.stdout.write('Electron starting\n')
-  electron = spawn(electronExecutable, [
+  const startElectron = (restartRequestedAt) => spawn(electronExecutable, [
     ...(devToolsPort ? [`--remote-debugging-port=${devToolsPort}`] : []),
     appRoot,
+    ...(restartRequestedAt ? [`--netconsole-restart-at=${restartRequestedAt}`] : []),
   ], {
     cwd: projectRoot,
     stdio: 'inherit',
     shell: false,
     env: {
       ...electronEnv,
+      NETCONSOLE_ELECTRON_DEV_SUPERVISOR: '1',
       NETCONSOLE_RENDERER_DEV_URL: devUrl,
       NETCONSOLE_DEV_MODE: '1',
       NETCONSOLE_PROJECT_ROOT: projectRoot,
@@ -449,14 +451,8 @@ try {
       ...(workspaceTraySmoke ? { NETCONSOLE_ELECTRON_WORKSPACE_TRAY_SMOKE: '1' } : {}),
     },
   })
-  if (codex) {
-    const status = await waitForCodexBackend(electron)
-    process.stdout.write(`NetConsole Codex development runtime ready: ${devUrl}\n`)
-    process.stdout.write(`Runtime mode: ${String(status.runtime_mode || 'electron-development')}\n`)
-    process.stdout.write('Vue tests: pnpm --dir apps/desktop_renderer test\n')
-    process.stdout.write('Electron tests: pnpm --dir apps/desktop_electron test\n')
-  }
-  const exitCode = await new Promise((resolvePromise, reject) => {
+  electron = startElectron()
+  const waitForElectronExit = () => new Promise((resolvePromise, reject) => {
     let settled = false
     const finish = (code) => {
       if (settled) return
@@ -467,6 +463,21 @@ try {
     electron.once('exit', finish)
     electron.once('close', finish)
   })
+  let electronExit = waitForElectronExit()
+  if (codex) {
+    const status = await waitForCodexBackend(electron)
+    process.stdout.write(`NetConsole Codex development runtime ready: ${devUrl}\n`)
+    process.stdout.write(`Runtime mode: ${String(status.runtime_mode || 'electron-development')}\n`)
+    process.stdout.write('Vue tests: pnpm --dir apps/desktop_renderer test\n')
+    process.stdout.write('Electron tests: pnpm --dir apps/desktop_electron test\n')
+  }
+  let exitCode = await electronExit
+  // Main emits 75 only after the managed Backend and desktop writes have drained.
+  while (exitCode === 75) {
+    electron = startElectron(Date.now())
+    electronExit = waitForElectronExit()
+    exitCode = await electronExit
+  }
   process.exitCode = exitCode
 } finally {
   await stopChildren()

@@ -344,6 +344,44 @@ describe('PythonBackendManager', () => {
     expect(manager.getStatus().state).toBe('stopped')
   })
 
+  it.each([
+    { exit: true, drain: true, success: true },
+    { exit: true, drain: false, success: false },
+    { exit: false, drain: true, success: false },
+  ])('requires confirmed successful restart drain and OS exit ($exit $drain)', async ({ exit, drain, success }) => {
+    const child = new FakeChild(false)
+    child.stdin.on('data', (chunk: Buffer) => {
+      const request = JSON.parse(chunk.toString('utf8'))
+      if (request.command === 'prepare_restart') {
+        child.stdout.write(JSON.stringify({
+          event: 'netconsole.electron_backend.restart_prepared',
+          ready: true, reason: '', ticket: request.ticket, active_tasks: 0,
+        }) + '\n')
+      } else if (request.command === 'shutdown') {
+        expect(request.reason).toBe('scheduled_restart')
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_received"}\n')
+        child.stdout.write(JSON.stringify({
+          event: 'netconsole.electron_backend.restart_drain', successful: drain,
+        }) + '\n')
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_complete"}\n')
+      } else if (request.command === 'exit' && exit) {
+        child.exit(0)
+      }
+    })
+    const { manager, spawnCalls } = createManager({ child, processExitTimeoutMs: 10 })
+    await manager.start()
+    const reservation = await manager.prepareRestart()
+    expect(reservation).toMatchObject({ ready: true, activity: { active_tasks: 0 } })
+    const stop = manager.stop({ ticket: reservation.ticket, reason: 'scheduled_restart' })
+    if (success) await expect(stop).resolves.toBeUndefined()
+    else await expect(stop).rejects.toThrow('did not complete graceful shutdown')
+    expect(child.signals).toHaveLength(0)
+    if (!exit) {
+      await expect(manager.start()).rejects.toThrow('is still running')
+      expect(spawnCalls).toHaveLength(1)
+    }
+  })
+
   it('moves to failed when setup fails before a child is spawned', async () => {
     const spawnProcess = vi.fn()
     const manager = new PythonBackendManager({

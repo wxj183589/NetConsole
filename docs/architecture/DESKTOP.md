@@ -182,6 +182,8 @@ Backend 重启或恢复后，Main 的 `ready` 只表示新进程已通过 superv
 
 桌面总退出是单一受管屏障：进入 shutdown 后立即显示复用主窗口的“正在安全退出”进度页，拒绝第二实例恢复、任务中心、工作区窗口和局点切换；先等待 Desktop IPC 的下载取消与原子文件清理，再完成 Python `shutdown_received -> shutdown_complete -> child exit`，最后关闭窗口、Tray 和会话路径授权。完成事件只在 Backend 停止、窗口/Tray 收口并完成日志 flush 后记录。单实例锁保持到 Electron 进程真正结束，不在 `app.exit()` 前提前释放。Windows 注销/关机监听 `query-session-end`/`session-end`，采用 preventDefault 后的尽力收尾，不能保证操作系统提供完整主动退出预算；自动测试不能替代 Windows Server 2016、机械硬盘、RDP 多会话及正式安装包人工验收。
 
+系统设置中的每日重启默认在 Windows 本地时间 04:00 执行，设置存于 Electron Profile。计划到期后每 15 秒重新检查活动任务、终端连接、桌面保存和未保存的系统设置。Main 通过受管 stdin 向 Backend 申请 60 秒的准入预留。请求与任务调度共享该准入状态，活动写入结束且预留有效时才能进入既有退出流程。Ground 沿用 Run 收口与恢复机制。后端清退成功且进程确认以 0 退出后，Main 才请求重启。超时保留退出诊断并停止本轮自动重启。源码开发启动器通过受管退出码保持 Vite 并重建 Electron，正式运行由 Electron 重新启动。
+
 ## 本地 API 安全模型
 
 - FastAPI 只监听 `127.0.0.1`。

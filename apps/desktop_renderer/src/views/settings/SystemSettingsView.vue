@@ -14,6 +14,7 @@ import type { RuntimeSelfCheckItem, RuntimeSelfCheckSnapshot, SystemSettingsSnap
 import SiteStoragePanel from './SiteStoragePanel.vue'
 import DatabaseUpgradePanel from '../../components/settings/DatabaseUpgradePanel.vue'
 import SiteSSHRelayPanel from './SiteSSHRelayPanel.vue'
+import DailyRestartPanel from './DailyRestartPanel.vue'
 
 const emptyValues: SystemSettingsValues = {
   theme: 'light', language: 'zh_CN', theme_color: '#0078D4', iperf_path: '', fping_path: '', ipop_path: '',
@@ -43,6 +44,9 @@ let removeCloseToTrayListener: (() => void) | undefined
 let traySiteSwitchInProgress = ''
 const dirty = computed(() => Boolean(baseline.value && JSON.stringify(form) !== JSON.stringify(baseline.value)))
 const anyDirty = computed(() => dirty.value)
+const restartSettingsDirty = ref(false)
+watch(() => anyDirty.value || saving.value || restartSettingsDirty.value,
+  value => window.netconsoleDesktop?.reportUnsavedSystemSettings?.(value), { flush: 'sync' })
 onMounted(() => {
   window.addEventListener('beforeunload', beforeUnload)
   void load()
@@ -54,6 +58,7 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
+  window.netconsoleDesktop?.reportUnsavedSystemSettings?.(false)
   window.removeEventListener('beforeunload', beforeUnload)
   if (siteStorageFocusTimer) clearTimeout(siteStorageFocusTimer)
   if (dirty.value) restoreAppearance()
@@ -337,6 +342,11 @@ function message(cause: unknown, fallback: string): string { return cause instan
         title="系统托盘当前不可用，关闭主窗口将按正常退出处理。"
         type="warning"
         :closable="false"
+      />
+      <DailyRestartPanel
+        v-if="desktopHost && isFeatureEnabled('capability.desktop_native_integration')"
+        :settings-dirty="anyDirty || saving"
+        @dirty="restartSettingsDirty = $event"
       />
     </section>
 

@@ -15,6 +15,7 @@ from uvicorn.server import ServerState
 from websockets.protocol import State
 
 from netconsole.backend.api.main import DESKTOP_SESSION_HEADER, DesktopShutdownAdmissionMiddleware
+from netconsole.backend.restart_admission import RestartAdmission
 from netconsole.backend.electron_runtime import (
     _DesktopUvicornServer,
     ElectronRuntimeOptions,
@@ -229,6 +230,49 @@ def test_control_stream_requests_shutdown_and_ignores_unknown_messages() -> None
     )
 
     assert server.should_exit is True
+
+
+def test_restart_reservation_locks_write_admission_until_shutdown() -> None:
+    admission = RestartAdmission()
+    app = FastAPI()
+    app.state.restart_admission = admission
+    app.state.accepting_work = True
+    app.state.runtime_services_status = "ready"
+    app.state.task_service = SimpleNamespace(
+        active_task_snapshot=lambda: {"active_tasks": 0, "active_workers": 0},
+    )
+    app.state.terminal_session_manager = SimpleNamespace(list_active=lambda: [])
+    app.state.terminal_sftp_manager = SimpleNamespace(list_sessions=lambda: [])
+    app.state.ground_unattended_supervisor = None
+    app.add_middleware(DesktopShutdownAdmissionMiddleware, state=app.state, admission=admission)
+
+    @app.post("/write")
+    def write() -> dict[str, bool]:
+        return {"saved": True}
+
+    ticket = "a" * 36
+    server = SimpleNamespace(should_exit=False)
+    output = io.StringIO()
+
+    def control():
+        yield json.dumps({"command": "prepare_restart", "ticket": ticket})
+        assert json.loads(output.getvalue().splitlines()[-1])["reason"] == "active_requests"
+        admission.leave()
+        yield json.dumps({"command": "prepare_restart", "ticket": ticket})
+        assert json.loads(output.getvalue().splitlines()[-1])["ready"] is True
+        assert client.get("/read").status_code == 404
+        assert client.post("/write").status_code == 503
+        yield json.dumps({"command": "shutdown", "ticket": "b" * 36, "reason": "scheduled_restart"})
+        assert not server.should_exit
+        yield json.dumps({"command": "shutdown", "ticket": ticket, "reason": "scheduled_restart"})
+
+    with TestClient(app) as client:
+        assert client.post("/write").status_code == 200
+        assert admission.enter()
+        watch_control_stream(control(), server, output, restart_app=app)
+        assert client.post("/write").status_code == 503
+    assert server.should_exit
+    assert app.state.restart_reason == "scheduled_restart"
 
 
 def test_shutdown_progress_monitor_emits_only_count_changes() -> None:

@@ -397,6 +397,7 @@ export const UI_PREFERENCE_KEYS = Object.freeze([
   'console.layout',
   'console.sftp-download-directory',
   'desktop.close-to-tray',
+  'desktop.daily-restart',
   'mesh-analysis-rssi.layout-mode',
   'mesh-analysis-rssi.compare-split-ratio',
   'mesh-analysis-rssi.show-switch-lines',
@@ -426,7 +427,20 @@ export const UI_PREFERENCE_KEYS = Object.freeze([
 
 export type UiPreferenceKey = typeof UI_PREFERENCE_KEYS[number]
 
+export interface DailyRestartSettings {
+  enabled: boolean
+  time: string
+}
+
+export interface DailyRestartState extends DailyRestartSettings {
+  nextRestartAt: string | null
+  pending: boolean
+}
+
 export interface NetConsoleDesktopBridge {
+  getDailyRestartState?(): Promise<DailyRestartState>
+  setDailyRestartSettings?(value: DailyRestartSettings): Promise<DailyRestartState>
+  reportUnsavedSystemSettings?(dirty: boolean): void
   validateDroppedFiles?(files: File[]): Promise<void>
   openTerminalWindow?(sessionId: string): Promise<NativeActionResult>
   terminalSync?(request: TerminalSyncRequest): Promise<TerminalSyncTarget[]>
@@ -548,6 +562,9 @@ export const DESKTOP_IPC = Object.freeze({
   selectSiteExportDestination: 'netconsole:desktop:select-site-export-destination',
   restartBackend: 'netconsole:desktop:restart-backend',
   restartApplication: 'netconsole:desktop:restart-application',
+  getDailyRestartState: 'netconsole:desktop:get-daily-restart-state',
+  setDailyRestartSettings: 'netconsole:desktop:set-daily-restart-settings',
+  reportUnsavedSystemSettings: 'netconsole:desktop:report-unsaved-system-settings',
   chooseSavePath: 'netconsole:desktop:choose-save-path',
   downloadBackendResource: 'netconsole:desktop:download-backend-resource',
   executeFileDesktopAction: 'netconsole:desktop:execute-file-action',
@@ -613,6 +630,8 @@ export const DESKTOP_HANDLED_CHANNELS = Object.freeze([
   DESKTOP_IPC.selectSiteExportDestination,
   DESKTOP_IPC.restartBackend,
   DESKTOP_IPC.restartApplication,
+  DESKTOP_IPC.getDailyRestartState,
+  DESKTOP_IPC.setDailyRestartSettings,
   DESKTOP_IPC.chooseSavePath,
   DESKTOP_IPC.downloadBackendResource,
   DESKTOP_IPC.executeFileDesktopAction,

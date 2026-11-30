@@ -12,6 +12,7 @@ import {
 import {
   validateChooseSavePathOptions,
   validateClipboardText,
+  validateDailyRestartSettings,
   validateExternalUrl,
   validateFileDesktopActionRef,
   validateMeshAnalysisSessionId,
@@ -133,6 +134,9 @@ export interface DesktopIpcDependencies {
   setCloseToTrayEnabled?: (enabled: boolean) => Promise<CloseToTrayState> | CloseToTrayState
   restartBackend?: (value: SiteStorageRestartRequest) => Promise<void>
   restartApplication?: () => Promise<void>
+  getDailyRestartState?: NonNullable<import('../shared/bridge').NetConsoleDesktopBridge['getDailyRestartState']>
+  setDailyRestartSettings?: NonNullable<import('../shared/bridge').NetConsoleDesktopBridge['setDailyRestartSettings']>
+  reportUnsavedSystemSettings?: (sender: unknown, dirty: boolean) => void
   refreshSiteContext?: () => Promise<void>
   setSiteSwitching?: (switching: boolean) => void
   appInfo: AppInfo
@@ -155,6 +159,8 @@ export interface DesktopIpcDependencies {
 }
 
 export interface DesktopIpcRegistration {
+  reserveRestart(): boolean
+  releaseRestart(): void
   shutdown(): Promise<void>
 }
 
@@ -181,10 +187,21 @@ export function registerDesktopIpc(
     if (!dependencies.isTrustedSender(event)) throw new Error('拒绝来自未知渲染进程的桌面请求')
     return handler(value, event)
   }
-  dependencies.ipcMain.handle(DESKTOP_IPC.prepareSftpDrag, trusted((value, event) => {
+  let restartReserved = false
+  let activeNativeSaves = 0
+  const withNativeSave = async <T>(action: () => Promise<T>): Promise<T> => {
+    if (restartReserved) throw new Error('NetConsole 正在重启')
+    activeNativeSaves++
+    try {
+      return await action()
+    } finally {
+      activeNativeSaves--
+    }
+  }
+  dependencies.ipcMain.handle(DESKTOP_IPC.prepareSftpDrag, trusted((value, event) => withNativeSave(async () => {
     if (!dragManager) throw new Error('原生拖出不可用')
     return dragManager.prepare(value, event.sender)
-  }))
+  })))
   dependencies.ipcMain.handle(DESKTOP_IPC.openTerminalWindow, trusted(value => {
     if (typeof value !== 'string' || !/^[a-f0-9]{32}$/.test(value) || !dependencies.openTerminalWindow) throw new Error('独立终端不可用')
     return dependencies.openTerminalWindow(value)
@@ -412,6 +429,19 @@ export function registerDesktopIpc(
     }),
   )
   dependencies.ipcMain.handle(
+    DESKTOP_IPC.getDailyRestartState,
+    trusted(() => dependencies.getDailyRestartState?.()),
+  )
+  dependencies.ipcMain.handle(
+    DESKTOP_IPC.setDailyRestartSettings,
+    trusted((value) => dependencies.setDailyRestartSettings?.(validateDailyRestartSettings(value))),
+  )
+  dependencies.ipcMain.on(DESKTOP_IPC.reportUnsavedSystemSettings, (event, value) => {
+    if (dependencies.isTrustedSender(event) && typeof value === 'boolean') {
+      dependencies.reportUnsavedSystemSettings?.(event.sender, value)
+    }
+  })
+  dependencies.ipcMain.handle(
     DESKTOP_IPC.chooseSavePath,
     trusted(async (value, event) => {
       const options = validateChooseSavePathOptions(value)
@@ -436,7 +466,9 @@ export function registerDesktopIpc(
   )
   dependencies.ipcMain.handle(
     DESKTOP_IPC.downloadBackendResource,
-    trusted((value, event) => downloadManager.download(value, dependencies.windowForEvent?.(event) ?? dependencies.window)),
+    trusted((value, event) => withNativeSave(
+      () => downloadManager.download(value, dependencies.windowForEvent?.(event) ?? dependencies.window),
+    )),
   )
   dependencies.ipcMain.handle(
     DESKTOP_IPC.listExternalTools,
@@ -756,7 +788,15 @@ export function registerDesktopIpc(
       dependencies.logger?.('ELECTRON_TASK_TRAY_STATUS_REJECTED')
     }
   })
-  return { shutdown: async () => { await downloadManager.shutdown(); await dragManager?.shutdown() } }
+  return {
+    reserveRestart: () => {
+      if (activeNativeSaves > 0) return false
+      restartReserved = true
+      return true
+    },
+    releaseRestart: () => { restartReserved = false },
+    shutdown: async () => { await downloadManager.shutdown(); await dragManager?.shutdown() },
+  }
 }
 
 function updateWindowTheme(window: unknown, theme: DesktopResolvedTheme): void {
@@ -824,7 +864,7 @@ function backendRestartErrorMessage(cause: unknown): string {
 
 function applicationRestartErrorMessage(cause: unknown): string {
   if (!(cause instanceof Error)) return 'NetConsole 重启失败，请检查日志后重试。'
-  return cause.message === 'NetConsole 正在重启或退出'
+  return ['NetConsole 正在重启或退出', '当前有活动任务、连接或未保存的设置，请完成后重试。'].includes(cause.message)
     ? cause.message
     : 'NetConsole 重启失败，请检查日志后重试。'
 }
