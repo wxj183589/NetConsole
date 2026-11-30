@@ -16,3 +16,16 @@
 | Workspace | PASS | 布局检查通过，阶段工作树已登记 |
 
 复用 Phase 5.8.2 的十个开源项目对照。本轮沿用 NetBox 的设备档案职责、eNMS 的设备任务及单设备结果拆分、LibreNMS 对观测及历史状态的区分。[开源研究矩阵](../phase582/OPEN_SOURCE_PROJECT_MATRIX.md)
+
+## 源码映射
+
+| 页面组 | 后端与存储入口 | 本轮验收深度 |
+| --- | --- | --- |
+| 工作台、设备、档案、控制台 | 设备与操作路由、Terminal 路由、Device/Fact/ConfigSnapshot repositories | 入口巡检。档案补 UUID、权限失败、重试；控制台多窗口待完整联测 |
+| AC、FIT-AP、无线看板 | AC 入口、Wireless Dashboard 路由、AC 与 AP Identity repositories | 入口巡检和聚合轮询对比。双 AC 和 FIT-AP 文件协议仍有外部阻断 |
+| 组织、基础资料、轨旁 AP | Rail Infrastructure、Rail Relationship、Base Data 和 Trackside AP 路由 | 入口巡检；现场异常至恢复需独立 DOM 采集 |
+| Ground、MESH、车载 MR | Ground、MESH、Online MR 路由及各业务 repository | 实时与回放入口；补 Ground 指定 Run 的 MESH 解析与原文大样本。现场长稳与 MR 全链路待验 |
+| 任务、配置中心与设备文件 | Task、Device Operations、File Management 与 Terminal 路由 | 产品 API 真机采集与 SFTP 只读目录。预览、下发和回滚仍待闭环 |
+| 工具、网络服务、设置、日志 | Network Tools、Local Network Services、System 和 Site Storage 路由 | 入口巡检；逐工具业务压测与异常交互另需证据 |
+
+页面来源为 `apps/desktop_renderer/src/router/routes.ts` 和实际 Vue Router 注册表。API 来源为 `src/netconsole/backend/api`，持久层入口为 `src/netconsole/repositories`。完整路由、重定向和导航采样随 Electron 证据保存在 Workspace；参数页单列。
