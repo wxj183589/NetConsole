@@ -256,7 +256,11 @@ def config_web_snapshot_fetch(context: JobContext) -> dict[str, object]:
     device = require_current_debug_device(
         _device_by_uuid(database, str(context.params.get("device_uuid") or ""))
     )
-    result = service.fetch_configs(device)
+    raw_timeout = context.params.get("command_timeout")
+    command_timeout = max(5, min(120, int(raw_timeout))) if raw_timeout is not None else None
+    result = service.fetch_configs(
+        device, check_cancelled=context.check_cancelled, command_timeout=command_timeout,
+    )
     if not result.success:
         raise RuntimeError(result.error_message or "配置采集失败")
     context.progress("config_collection", 1, 1, "配置采集完成")

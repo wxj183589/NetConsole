@@ -142,7 +142,7 @@ def _enable_handoff_features(app) -> None:
 def _install_fake_connector(monkeypatch, *, fail: bool = False, after_command=None) -> list[str]:
     commands: list[str] = []
 
-    def run_with_retry(_device, operation):
+    def run_with_retry(_device, operation, **_kwargs):
         return operation(object(), SimpleNamespace(protocol="ssh"))
 
     def send_command(_connection, command: str, **_kwargs):
@@ -163,6 +163,65 @@ def _install_fake_connector(monkeypatch, *, fail: bool = False, after_command=No
     )
     monkeypatch.setattr("netconsole.services.config_lifecycle_service.safe_send_command", send_command)
     return commands
+
+
+@pytest.mark.parametrize("stop", ["cancel", "cancel_after_saved", "timeout"])
+def test_config_fetch_worker_stops_and_disconnects_before_snapshot_write(tmp_path, monkeypatch, stop):
+    from netconsole.services import netmiko_connection
+
+    app, paths, device, *_ = _fixture(tmp_path)
+    repository = app.state.config_collection_service
+    snapshot_ids = [row.id for row in repository.list_snapshots("demo", int(device.id))]
+    targets = [
+        netmiko_connection.ConnectionTarget("SSH", "hp_comware", "192.0.2.10", 22, "u", ""),
+        netmiko_connection.ConnectionTarget("Telnet", "hp_comware", "192.0.2.10", 23, "u", ""),
+    ]
+    attempts = []
+    sends = []
+    disconnects = []
+    cancelled = False
+
+    class FixtureConnection:
+        def send_command_timing(self, command, *, read_timeout, **_kwargs):
+            nonlocal cancelled
+            sends.append((command, read_timeout))
+            if command == "display current-configuration":
+                if stop == "timeout":
+                    raise TimeoutError("fixture read timeout")
+                cancelled = stop == "cancel"
+            if command == "display saved-configuration" and stop == "cancel_after_saved":
+                cancelled = True
+            return "#\nsysname SW-01\nreturn"
+
+        def disconnect(self):
+            disconnects.append(True)
+
+    def connect(**params):
+        attempts.append(params["port"])
+        return FixtureConnection()
+
+    monkeypatch.setattr(netmiko_connection, "connection_targets", lambda _device: targets)
+    monkeypatch.setattr(netmiko_connection, "ConnectHandler", connect)
+    context = JobContext(
+        "fetch-stop", "config_web_snapshot_fetch",
+        {"site_name": "demo", "device_uuid": device.device_uuid, "command_timeout": 5},
+        None, lambda: cancelled, paths,
+    )
+    expected_commands = [("screen-length disable", 5), ("display current-configuration", 5)]
+    if stop == "cancel_after_saved":
+        expected_commands.append(("display saved-configuration", 5))
+
+    if stop == "timeout":
+        with pytest.raises(RuntimeError, match="fixture read timeout"):
+            config_jobs.config_web_snapshot_fetch(context)
+    else:
+        with pytest.raises(BackgroundTaskCancelled):
+            config_jobs.config_web_snapshot_fetch(context)
+
+    assert sends == expected_commands
+    assert attempts == [22]
+    assert disconnects == [True]
+    assert [row.id for row in repository.list_snapshots("demo", int(device.id))] == snapshot_ids
 
 
 def _fixture(tmp_path: Path):

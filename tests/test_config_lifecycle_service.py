@@ -400,7 +400,7 @@ def test_fetch_configs_is_read_only_and_never_runs_save_force(tmp_path, monkeypa
     paths = PathResolver(tmp_path)
     db = Database(paths.site_db_path("demo"))
     db.initialize()
-    monkeypatch.setattr(service_module.netmiko_connection, "run_netmiko_with_retry", lambda device, operation: operation(FakeConnection(), ConnectionTarget("SSH", "hp_comware", "192.0.2.10", 22, "u", "p")))
+    monkeypatch.setattr(service_module.netmiko_connection, "run_netmiko_with_retry", lambda device, operation, **_kwargs: operation(FakeConnection(), ConnectionTarget("SSH", "hp_comware", "192.0.2.10", 22, "u", "p")))
     monkeypatch.setattr(service_module, "safe_send_command", fake_send)
 
     device = Device(id=1, device_uuid=Device.new_uuid(), name="SW01", ip_address="192.0.2.10")

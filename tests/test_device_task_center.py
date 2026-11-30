@@ -597,6 +597,36 @@ def test_cancelled_task_does_not_contact_devices(runtime, monkeypatch):
     assert contacted == []
 
 
+def test_cancelled_batch_does_not_enqueue_next_device(runtime, monkeypatch):
+    from netconsole.services.job_center.job_context import BackgroundTaskCancelled
+
+    client, adapter, first, second = runtime
+    service = client.app.state.device_task_application_service
+    reference = service.start("demo", device_task_service.DeviceTaskRequest(
+        kind="version", device_uuids=[first.device_uuid, second.device_uuid], concurrency=1,
+    ))
+    submitted = []
+    cancelled = False
+
+    class RecordingExecutor(device_task_service.ThreadPoolExecutor):
+        def submit(self, fn, device_uuid):
+            submitted.append(device_uuid)
+            return super().submit(fn, device_uuid)
+
+    def collect(*_args):
+        nonlocal cancelled
+        cancelled = True
+        return {"status": "success"}
+
+    monkeypatch.setattr(device_task_service, "ThreadPoolExecutor", RecordingExecutor)
+    monkeypatch.setattr(device_task_service, "_collect_device", collect)
+    with pytest.raises(BackgroundTaskCancelled):
+        get_handler(device_task_service.DEVICE_TASK_TYPE)(
+            JobContext.from_job(adapter.jobs[reference.task_id], should_cancel=lambda: cancelled),
+        )
+    assert submitted == [first.device_uuid]
+
+
 @pytest.mark.parametrize("format", [None, "csv", "json"])
 def test_task_result_export_completes_public_artifact(runtime, format):
     import csv
