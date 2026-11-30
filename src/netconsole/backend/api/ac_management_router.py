@@ -203,7 +203,17 @@ def optical_anomalies(
     dependencies=[Depends(require_feature("module.fit_ap"))],
 )
 def ap_detail(request: Request, ap_id: str) -> AcApDetailDTO:
-    return _required(_query(lambda: _service(request).get_ap_detail(_site_id(request), ap_id)), "AP 不存在")
+    site_id = _site_id(request)
+    detail = _required(_query(lambda: _service(request).get_ap_detail(site_id, ap_id)), "AP 不存在")
+    if not getattr(request.state, "desktop_session_authenticated", False):
+        return detail
+    tasks = _query(lambda: request.app.state.task_service.list_fit_ap_collection_tasks(
+        site_id, detail.ap.ac_id, detail.ap.id,
+    ))
+    return detail.model_copy(update={
+        "serial_number": detail.ap.serial_number.strip(),
+        "collection_tasks": tasks,
+    })
 
 
 @router.get(

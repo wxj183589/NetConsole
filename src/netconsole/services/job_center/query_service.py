@@ -918,7 +918,7 @@ class JobCenterQueryService:
             parent_task_id=redact_web_task_text(row.get("parent_task_id") or ""),
             retry_of_task_id=redact_web_task_text(row.get("retry_of_task_id") or ""),
             recovery_source=redact_web_task_text(row.get("recovery_source") or ""),
-            device_id=redact_web_task_text(row.get("device_id") or ""),
+            device_id=redact_web_task_text(row.get("device_id") or self._fit_ap_task_ac(result)),
             device_name=redact_web_task_text(
                 row.get("device_name") or row.get("device") or ""
             ),
@@ -1324,6 +1324,11 @@ class JobCenterQueryService:
     def _progress_details(cls, row: dict[str, object]) -> dict[str, Any]:
         payload = cls._json_object(row.get("latest_progress_json"))
         return cls._payload_details(payload)
+
+    @classmethod
+    def _fit_ap_task_ac(cls, result: dict[str, Any]) -> str:
+        target = result.get("fit_ap_targets")
+        return str(target.get("ac_id") or "") if isinstance(target, dict) else ""
 
     @classmethod
     def _task_details(

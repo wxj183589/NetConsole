@@ -65,3 +65,21 @@ Workspace 证据目录为 `reports/tests/ui-1`，含 `electron-1920x1080-scale1.
 没有新增 RouterView、任务轮询或全局图表实例。正式构建仍按路由分块，MESH 不随 Shell 初次挂载。当前执行的是功能与布局验证，尚无冷启动、长会话或现场设备性能对比数据。
 
 `PRODUCTION_DATA_MODIFIED=0`，`DATABASES_REMOVED=0`。真实开发验收运行在只读业务模式。现有工程编辑及删除路径的自动化验证使用隔离测试数据。AP、设备或任务独立页面的全局上下文接入、Windows 原生 DPI 实机验证和后续模块迁移仍在后续阶段。
+## UI-1 功能闭环补充记录
+
+基线 `71f6c5a0`。产品功能门槛通过，阶段总状态为 **PARTIAL**。物理跨屏 DPI 仍为 `BLOCKED_EXTERNAL_ENVIRONMENT`，随发布验收收口。
+
+| 门槛 | 状态 | 本轮证据 |
+| --- | --- | --- |
+| FIT-AP 序列号 | PASS | 序列号来自 AC 采集后保存的 AP 记录。验收副本真实 FIT-AP 接口读取 189 行，在 Electron 切换两台 AP 并比对详情接口和右栏。空白字段、有效值和公开接口脱敏使用独立自动化 fixture 验证。该局点样本均有存量序列号。 |
+| FIT-AP 任务关联 | PASS | 以局点、AC UUID 和 AP UUID 匹配。记录单 AP 深度刷新、显式选择 AP 的详细刷新、单 AP 光衰刷新。在真实 Worker 和 Electron 中验证两台 AP 各自只显示自己的任务。第三台 AP 验证任务空态，链接打开对应任务，完整详情可打开。AC 全量和局点级任务、缺少身份依据的历史任务均排除。 |
+| RUNNING、FAILED 与底栏 | PASS | 在验收副本通过正式 API 提交只读深度刷新。Worker 连接受控的 loopback 监听器后失败。Electron 底栏显示运行计数，经运行筛选打开同一任务，运行详情显示进度和日志区域，终态刷新为 FAILED。任务 `ac-web-34a1ae728b6f479c9ee39aa8a772b457` 验证 AC UUID、错误详情、8 行执行日志和 100% 终态进度。通过底栏另行打开既有成功任务。 |
+| 右栏与分辨率 | PASS | 在正式 Electron 检查 AP、任务详情和关闭交互。本轮补充 AP、运行任务、失败任务各两张截图。设备与组织当前功能基线见下文前次验收。 |
+| 定向回归 | PASS | Python AC API 与任务契约 16 项、Job Center 与任务存储 96 项、Renderer 37 项、Electron 3 项。Vue 和 Electron TypeScript、修改范围 ESLint、Ruff 与 Git 差异检查通过。 |
+| 物理跨屏 DPI | BLOCKED_EXTERNAL_ENVIRONMENT | 双分辨率截图来自实际 Electron 内容区。物理跨屏切换等待有第二显示器的发布验收环境。 |
+
+截图位于 Workspace 的 `reports/tests/ui-1/closure-*.png`。任务数据来自真实 Worker，连接失败由隔离环境控制。现场 AP 当前无重新采集验证，序列号证据使用隔离副本中已保存的真实采集记录。
+
+本轮涉及 AC 详情 API、任务准备、终态记录、Job Center 查询和 FIT-AP 右栏。关联读取限于该局点最近 200 条相关 AC 任务，按 AP 返回最多 10 条。旧记录缺少明确的 AP 身份时保持空态。存量公开 Web 响应继续脱敏。权限、Worker 事件、任务状态、存储和查询消费者定向验证通过，Registry 要求的主线完整消费者套件留待最终合并提交复验。无新数据库字段、连接协议或轮询。
+
+`PRODUCTION_DATA_MODIFIED=0`，`DATABASES_REMOVED=0`。本轮设备与任务写入仅在 `D:\NetConsoleData-ui1-acceptance`。

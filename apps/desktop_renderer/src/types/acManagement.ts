@@ -178,6 +178,8 @@ export interface AcOptical {
 
 export interface AcApDetail {
   ap: AcAp
+  serial_number?: string
+  collection_tasks?: Array<{ id: string; name: string; status: string }>
   detail?: { ap_group_name?: string | null }
   radios: AcRadio[]
   lldp: AcLldp

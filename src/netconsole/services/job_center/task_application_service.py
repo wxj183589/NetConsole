@@ -160,6 +160,20 @@ class TaskApplicationService:
             params.setdefault("resource_conflict_message", "该局点已有任务正在使用目标设备，请稍后重试")
         now = utc_now_iso()
         initial_result: dict[str, object] = {}
+        if owner_and_type[0] == "web_ac":
+            if runtime_job.task_type == "ac_fit_ap_detail_refresh":
+                targets = [params.get("ap_uuid")]
+            elif runtime_job.task_type == "ac_fit_ap_verbose_selected_refresh":
+                targets = params.get("target_ap_uuids")
+            elif runtime_job.task_type == "ac_fit_ap_optical_refresh" and params.get("refresh_scope") == "single":
+                targets = [params.get("ap_uuid")]
+            else:
+                targets = []
+            if isinstance(targets, list):
+                ap_ids = list(dict.fromkeys(target for target in targets if isinstance(target, str) and target))
+                ac_id = params.get("ac_uuid")
+                if isinstance(ac_id, str) and ac_id and ap_ids:
+                    initial_result["fit_ap_targets"] = {"ac_id": ac_id, "ap_ids": ap_ids}
         if (
             runtime_job.task_type == "ac_command_action_execute"
             and str(params.get("owner") or "") == "web_ac"
@@ -527,6 +541,24 @@ class TaskApplicationService:
     ) -> list[TaskSnapshot]:
         repository = self.repository(site_name)
         return [sanitize_web_export_snapshot(item) for item in repository.list(statuses=statuses, limit=limit)]
+
+    def list_fit_ap_collection_tasks(self, site_id: str, ac_id: str, ap_id: str) -> list[dict[str, str]]:
+        repository = self.repository(site_id)
+        tasks = repository.list_filtered(
+            owner="web_ac", site_name=site_id, limit=200,
+            task_types=("ac_fit_ap_detail_refresh", "ac_fit_ap_verbose_selected_refresh", "ac_fit_ap_optical_refresh"),
+        )
+        matches = []
+        for task in tasks:
+            target = task.result.get("fit_ap_targets")
+            if not isinstance(target, dict) or target.get("ac_id") != ac_id:
+                continue
+            ids = target.get("ap_ids")
+            if isinstance(ids, list) and ap_id in ids:
+                matches.append({"id": task.task_id, "name": task.task_name, "status": task.status.value})
+            if len(matches) == 10:
+                break
+        return matches
 
     def get_task(self, task_id: str, *, site_name: str | None = None) -> TaskSnapshot | None:
         snapshot = self.repository(self._task_site(task_id, site_name)).get(task_id)
@@ -1264,6 +1296,8 @@ class TaskApplicationService:
                     "finished_time": event_time if state in {TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELLED} else values["finished_time"],
                 }
             )
+        if target := snapshot.result.get("fit_ap_targets"):
+            values["result"] = {**dict(values.get("result") or {}), "fit_ap_targets": target}
         self._apply_text_integrity(values, payload, event_time)
         return TaskSnapshot(**values)
 

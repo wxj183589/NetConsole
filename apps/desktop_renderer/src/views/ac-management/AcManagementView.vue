@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { requestTaskCenterOpen } from '../../task-center/events'
 import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import EngineeringContextPanel from '../../components/rail-transit/EngineeringContextPanel.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
@@ -984,6 +985,7 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
         <h2>{{ store.selected.ap.name }}</h2>
         <el-descriptions :column="1">
           <el-descriptions-item label="MAC">{{ display(store.selected.ap.mac) }}</el-descriptions-item>
+          <el-descriptions-item v-if="store.selected.serial_number !== undefined" label="序列号">{{ display(store.selected.serial_number) }}</el-descriptions-item>
           <el-descriptions-item label="所属 AC">{{ display(store.selected.ap.ac_name) }}</el-descriptions-item>
           <el-descriptions-item :label="t('ac.ap.group', 'AP 分组')">{{ display(store.selected.detail?.ap_group_name) }}</el-descriptions-item>
           <el-descriptions-item label="站点">{{ display(store.selected.ap.effective_station_name || store.selected.ap.station) }}</el-descriptions-item>
@@ -991,6 +993,16 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
           <el-descriptions-item label="无线状态">{{ statusLabel(store.selected.ap.status) }}</el-descriptions-item>
           <el-descriptions-item label="关联交换机">{{ display(store.selected.ap.switch_name) }}</el-descriptions-item>
         </el-descriptions>
+        <section v-if="store.selected.collection_tasks">
+          <h3>AP 采集任务</h3>
+          <ul v-if="store.selected.collection_tasks.length">
+            <li v-for="task in store.selected.collection_tasks" :key="task.id">
+              <el-button link type="primary" @click="requestTaskCenterOpen({ taskId: task.id })">{{ task.name }}</el-button>
+              <span>{{ task.status }}</span>
+            </li>
+          </ul>
+          <p v-else>暂无可确认的 AP 采集任务</p>
+        </section>
         <el-button link type="primary" @click="detailVisible = true">完整详情</el-button>
       </div>
     </ContextPanel>

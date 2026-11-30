@@ -241,6 +241,8 @@ class AcApHistoryPageDTO(ApiModel):
 
 class AcApDetailDTO(ApiModel):
     ap: AcApDTO
+    serial_number: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    collection_tasks: list[dict[str, str]] | None = Field(default=None, exclude_if=lambda value: value is None)
     radios: list[AcRadioDTO] = Field(default_factory=list)
     lldp: AcLldpDTO
     optical: AcOpticalDTO

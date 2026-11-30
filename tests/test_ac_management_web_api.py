@@ -44,6 +44,32 @@ def test_operation_summary_uses_reported_totals_and_current_site(tmp_path: Path)
         assert client.get("/api/ac-management/operation-summary?expected_site=other").status_code == 409
 
 
+def test_desktop_ap_detail_returns_stored_serial_and_empty_value(tmp_path: Path) -> None:
+    paths, db_path, _ = build_ac_management_fixture(tmp_path)
+    with Database(db_path).connect() as conn:
+        conn.execute("UPDATE ac_fit_ap_resources SET serial_number = ' ' WHERE ap_uuid = 'ap-offline'")
+        conn.commit()
+    app = create_app(
+        RuntimeMode.SERVER,
+        paths=paths,
+        agent_service=_NoopAsyncService(),  # type: ignore[arg-type]
+        traffic_service=_NoopAsyncService(),  # type: ignore[arg-type]
+        frontend_dist=tmp_path / "missing",
+        desktop_session_token="fixture-session",
+    )
+    with TestClient(app) as client:
+        endpoint = "/api/ac-management/aps"
+        assert client.get(f"{endpoint}/ap-online").status_code == 401
+        headers = {"x-netconsole-session": "fixture-session"}
+        online = client.get(f"{endpoint}/ap-online", headers=headers)
+        offline = client.get(f"{endpoint}/ap-offline", headers=headers)
+
+    assert online.status_code == offline.status_code == 200
+    assert online.json()["serial_number"] == "SECRET-SN-1"
+    assert offline.json()["serial_number"] == ""
+    assert online.json()["collection_tasks"] == []
+
+
 def test_ac_management_get_api_is_read_only_and_redacts_serial_number(tmp_path: Path) -> None:
     paths, db_path, files = build_ac_management_fixture(tmp_path)
     repository = AcRepository(Database(db_path))

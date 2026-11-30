@@ -375,7 +375,7 @@ def test_ac_local_rebuild_validates_target_and_task_recovery_scope(tmp_path: Pat
 
 def test_fit_ap_refresh_starts_real_collect_job_with_fixed_parameters(tmp_path: Path) -> None:
     paths, _db_path, _files = build_ac_management_fixture(tmp_path)
-    service, normal, _export, _tasks = _service(paths)
+    service, normal, _export, tasks = _service(paths)
 
     assert set(AcRefreshRequestDTO.model_fields) == {"ac_id", "ap_id"}
     started = service.start_refresh("demo", "fit-ap", ac_id="ac-1")
@@ -398,12 +398,22 @@ def test_fit_ap_refresh_starts_real_collect_job_with_fixed_parameters(tmp_path: 
     assert detail_job.params["ap_uuid"] == "ap-online"
     normal.complete(detail_started.task_id)
 
+    offline = service.start_refresh("demo", "ap-detail", ac_id="ac-1", ap_id="ap-offline")
+    normal.complete(offline.task_id)
+
     optical_started = service.start_refresh("demo", "optical", ac_id="ac-1")
     optical_job = normal.jobs[optical_started.task_id]
     assert optical_job.task_type == "ac_fit_ap_optical_refresh"
     assert optical_job.params["mode"] == "collect"
     assert optical_job.params["source"] == "auto"
     assert optical_job.params["refresh_scope"] == "all"
+    assert [task["id"] for task in tasks.list_fit_ap_collection_tasks("demo", "ac-1", "ap-online")] == [
+        detail_started.task_id,
+    ]
+    assert [task["id"] for task in tasks.list_fit_ap_collection_tasks("demo", "ac-1", "ap-offline")] == [
+        offline.task_id,
+    ]
+    assert tasks.list_fit_ap_collection_tasks("demo", "wrong-ac", "ap-online") == []
 
     with pytest.raises(AcWebActionError) as wrong_ap:
         service.start_refresh("demo", "ap-detail", ac_id="ac-1", ap_id="missing-ap")
