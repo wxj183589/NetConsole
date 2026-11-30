@@ -104,6 +104,8 @@ class TerminalTransport(Protocol):
 
 
 class SshInteractiveTransport:
+    SHELL_TIMEOUT_SECONDS = 10
+
     def __init__(
         self,
         paths: PathResolver,
@@ -190,7 +192,7 @@ class SshInteractiveTransport:
             )
             if managed:
                 finalize_managed_host_key(client, success=True)
-            channel = client.invoke_shell(term="xterm-256color", width=int(cols), height=int(rows))
+            channel = self._open_shell(client, cols, rows)
             channel.settimeout(0.0)
             self._client = client
             self._channel = channel
@@ -200,6 +202,29 @@ class SshInteractiveTransport:
                 finalize_managed_host_key(client, success=False, failure_reason="terminal_connect_failed")
             self.close()
             raise
+
+    def _open_shell(self, client, cols: int, rows: int):
+        timed_out = threading.Event()
+
+        def interrupt_stalled_request() -> None:
+            timed_out.set()
+            self.interrupt()
+
+        timeout = threading.Timer(self.SHELL_TIMEOUT_SECONDS, interrupt_stalled_request)
+        timeout.daemon = True
+        timeout.start()
+        try:
+            channel = client.invoke_shell(term="xterm-256color", width=int(cols), height=int(rows))
+        except Exception as exc:
+            if timed_out.is_set():
+                raise TimeoutError("SSH interactive shell setup timeout") from exc
+            raise
+        finally:
+            timeout.cancel()
+            timeout.join()
+        if timed_out.is_set():
+            raise TimeoutError("SSH interactive shell setup timeout")
+        return channel
 
     def read(self, maximum: int = 65536) -> str:
         if self._channel is None:
