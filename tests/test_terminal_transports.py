@@ -591,3 +591,26 @@ def test_loopback_authentication_rejection_stops_worker(tmp_path, protocol) -> N
             manager.close()
             server.join(timeout=4)
         assert not server.is_alive()
+
+
+def test_ssh_shell_open_deadline_interrupts_pending_request(tmp_path, monkeypatch) -> None:
+    target = ConnectionTarget(
+        protocol="SSH", device_type="hp_comware", host="127.0.0.1",
+        port=22, username="operator", password="secret",
+    )
+    transport = SshInteractiveTransport(
+        PathResolver(data_root=tmp_path / "data"),
+        Device(),
+        target,
+        site_name="test",
+        site_id="test",
+    )
+    monkeypatch.setattr(transport, "SHELL_TIMEOUT_SECONDS", 0.1)
+
+    class UnresponsiveShell:
+        def invoke_shell(self, **_options):
+            assert transport._interrupted.wait(2)
+            raise EOFError
+
+    with pytest.raises(TimeoutError, match="interactive shell setup"):
+        transport._open_shell(UnresponsiveShell(), 120, 32)
