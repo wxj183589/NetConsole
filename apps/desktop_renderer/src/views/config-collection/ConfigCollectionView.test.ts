@@ -221,6 +221,28 @@ describe('ConfigCollectionView mounted workflow', () => {
     wrapper.unmount()
   })
 
+  it('discards snapshots from a prior device after a fast switch', async () => {
+    const wrapper = await mountView()
+    let finishOldRead: ((rows: ConfigSnapshot[]) => void) | undefined
+    let oldSignal: AbortSignal | undefined
+    api.listConfigSnapshots.mockImplementationOnce((_deviceId, _type, signal) => {
+      oldSignal = signal
+      return new Promise<ConfigSnapshot[]>(resolve => { finishOldRead = resolve })
+    })
+    try {
+      wrapper.findAllComponents(TableStub)[0].vm.$emit('row-click', deviceA)
+      await flushPromises()
+      wrapper.findAllComponents(TableStub)[0].vm.$emit('row-click', deviceB)
+      await flushPromises()
+      expect(oldSignal?.aborted).toBe(true)
+      finishOldRead?.([snapshotA])
+      await flushPromises()
+      expect(wrapper.findAllComponents(TableStub)[1].props('data')).toEqual([snapshotB])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('drives collection, save force confirmation and deletion confirmation through mocked APIs', async () => {
     const wrapper = await mountView()
     const tables = wrapper.findAllComponents(TableStub)

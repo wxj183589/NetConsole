@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Delete, Download, Refresh, Search, View } from '@element-plus/icons-vue'
 import { useConfirm } from '../../components/feedback/useConfirm'
+import { usePageQuery } from '../../composables/usePageQuery'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 
 import { isFeatureEnabled } from '../../features'
@@ -56,7 +57,6 @@ const userSelectedExport = useUserSelectedExport()
 const emptyPage: ConfigDevicePage = { items: [], total: 0, page: 1, page_size: 50, total_pages: 1, groups: [] }
 const emptyDiffSummary: ConfigDiffSummary = { added: 0, removed: 0, modified: 0 }
 const devicePage = ref<ConfigDevicePage>(emptyPage)
-const snapshots = ref<ConfigSnapshot[]>([])
 const tasks = ref<ConfigTaskStatus[]>([])
 const selectedDevices = ref<ConfigDevice[]>([])
 const selectedDevice = ref<ConfigDevice | null>(null)
@@ -69,7 +69,13 @@ const search = ref('')
 const groupFilter = ref<string[]>([])
 const snapshotType = ref('')
 const loading = ref(false)
-const snapshotLoading = ref(false)
+const snapshotQuery = usePageQuery(async (scope: string, signal) => {
+  const [id, type] = JSON.parse(scope) as [number, string]
+  return listConfigSnapshots(id, type, signal)
+})
+const { busy: snapshotLoading, error: snapshotError, initialLoading: initialSnapshots } = snapshotQuery
+const snapshots = computed(() => snapshotQuery.data.value ?? [])
+let snapshotScope = ''
 const error = ref('')
 type ResultKind = 'none' | 'content' | 'diff'
 const resultKind = ref<ResultKind>('none')
@@ -159,7 +165,10 @@ onMounted(() => {
   startPolling()
 })
 onActivated(startPolling)
-onDeactivated(stopPolling)
+onDeactivated(() => {
+  stopPolling()
+  snapshotQuery.cancel()
+})
 
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', handleVisibility)
@@ -188,18 +197,13 @@ async function loadDevices(): Promise<void> {
 
 async function loadSnapshots(): Promise<void> {
   selectedSnapshots.value = []
-  if (!selectedDevice.value) {
-    snapshots.value = []
-    return
+  const device = selectedDevice.value
+  const scope = device ? JSON.stringify([device.id, snapshotType.value]) : ''
+  if (scope !== snapshotScope) {
+    snapshotQuery.reset()
+    snapshotScope = scope
   }
-  snapshotLoading.value = true
-  try {
-    snapshots.value = await listConfigSnapshots(selectedDevice.value.id, snapshotType.value)
-  } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '快照历史加载失败'
-  } finally {
-    snapshotLoading.value = false
-  }
+  if (scope) await snapshotQuery.load(scope)
 }
 
 async function loadTasks(): Promise<void> {
@@ -688,8 +692,14 @@ function formatBytes(value: number | null): string {
             </el-dropdown>
           </div>
         </div>
+        <div v-if="snapshotError" role="alert">
+          {{ t('config.snapshot_load_failed', '快照历史加载失败') }}
+          <el-button link type="primary" @click="loadSnapshots">{{ t('common.retry', '重试') }}</el-button>
+        </div>
+        <el-skeleton v-if="initialSnapshots" :rows="4" />
         <NcDataTable
-          v-loading="snapshotLoading"
+          v-else
+          :aria-busy="snapshotLoading"
           :data="snapshots"
           :columns="snapshotColumns"
           table-id="config-snapshots"

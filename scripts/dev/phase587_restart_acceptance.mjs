@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, readFile, realpath } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { isAbsolute, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
-const [portArgument, scenario = 'both', evidenceDirectory] = process.argv.slice(2)
+const [portArgument, scenario = 'both', evidenceDirectory, expectedRoot] = process.argv.slice(2)
 const port = Number(portArgument)
 assert(Number.isInteger(port) && port >= 1 && port <= 65535, 'Provide the isolated source Electron CDP port')
 assert(['manual', 'scheduled', 'both'].includes(scenario), 'Scenario must be manual, scheduled, or both')
 assert(evidenceDirectory && isAbsolute(evidenceDirectory), 'Provide an absolute task evidence directory')
+assert(expectedRoot && isAbsolute(expectedRoot), 'Provide the owned isolation root')
+const ownedRoot = await realpath(expectedRoot)
+const rootContainer = dirname(ownedRoot)
+assert.equal(basename(rootContainer).toLowerCase(), 'netconsole')
+assert.equal(basename(dirname(rootContainer)).toLowerCase(), 'test-data')
 await mkdir(evidenceDirectory, { recursive: true })
 
 const rendererRequire = createRequire(new URL('../../apps/desktop_renderer/package.json', import.meta.url))
@@ -37,7 +42,27 @@ async function openSettings(previousId, timeout = 50_000) {
       browser = await chromium.connectOverCDP(cdpUrl, { timeout: 5000, artifactsDir: evidenceDirectory })
       const page = browser.contexts()[0]?.pages().find(candidate => candidate.url().startsWith('http://127.0.0.1:'))
       if (!page) throw new Error('Waiting for the source Electron main window')
-      await page.goto(new URL('/settings', page.url()).href, { timeout: 10_000, waitUntil: 'domcontentloaded' })
+      await page.locator('.app-route-viewport').waitFor({ timeout: 10_000 })
+      const health = await page.evaluate(async () => {
+        const runtime = await window.netconsoleDesktop.getRuntimeConfig()
+        if (new URL(runtime.apiBaseUrl).hostname !== '127.0.0.1') throw new Error('A local Backend is required')
+        const response = await fetch(new URL('/api/health', runtime.apiBaseUrl), {
+          headers: { 'X-NetConsole-Session': runtime.apiToken },
+        })
+        if (!response.ok) throw new Error('Backend health unavailable')
+        return response.json()
+      })
+      assert.equal(relative(ownedRoot, await realpath(health.data_root)), '', 'Backend uses the specified test root')
+      assert.equal(health.production_write_allowed, false)
+      if (health.data_environment !== 'test') {
+        assert.equal(health.data_environment, 'development')
+        const marker = JSON.parse(await readFile(resolve(ownedRoot, 'runtime_mode.json'), 'utf-8'))
+        assert.equal(marker.created_from, 'phase587-device-archive-fixture')
+      }
+      await page.evaluate(async () => {
+        const globals = document.querySelector('#app').__vue_app__.config.globalProperties
+        await globals.$pinia._s.get('workspace').openOrActivateRoute('/settings')
+      })
       await page.locator('.restart-settings input[type=time]').waitFor({ timeout: 10_000 })
       return { id, browser, page }
     } catch (error) {

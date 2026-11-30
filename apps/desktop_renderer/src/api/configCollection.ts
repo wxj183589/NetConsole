@@ -35,9 +35,9 @@ export function listConfigDevices(values: {
   return apiRequest<ConfigDevicePage>(`${root}/devices${queryString(values)}`)
 }
 
-export function listConfigSnapshots(deviceId: number, type = ''): Promise<ConfigSnapshot[]> {
+export function listConfigSnapshots(deviceId: number, type = '', signal?: AbortSignal): Promise<ConfigSnapshot[]> {
   return apiRequest<ConfigSnapshot[]>(
-    `${root}/devices/${deviceId}/snapshots${queryString({ type })}`,
+    `${root}/devices/${deviceId}/snapshots${queryString({ type })}`, { signal },
   )
 }
 
