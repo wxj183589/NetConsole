@@ -133,6 +133,7 @@ async function readClipboard(): Promise<string | null> {
 const pastePreference = 'netconsole.console.skipMultilinePasteConfirmation'
 const pendingPaste = ref<{ text: string; send: (text: string) => void }>()
 let pasteSending = false
+const pasteProgress = ref<{ sent: number; total: number }>()
 let latestGeneration: number | undefined
 let latestConnectionState: string | undefined
 const usableTransport = () => !latestConnectionState || latestConnectionState === 'CONNECTED'
@@ -147,18 +148,28 @@ async function deliverPaste(text: string, requireFocus: boolean): Promise<void> 
   const connection = socket
   const generation = latestGeneration
   pasteSending = true
-  receivingSynchronizedPaste = true
+  const synchronized = !requireFocus
   try {
     const lines = text.replace(/\r\n?/g, '\n').split('\n')
-    for (const [index, line] of lines.entries()) {
+    const chunks = lines.map((line, index) => line + (index < lines.length - 1 ? '\r' : '')).filter(Boolean)
+    const progress = chunks.length > 1 ? { sent: 0, total: chunks.length } : undefined
+    const interval = describeTerminalPaste(text).hasConfigCommand ? 200 : 30
+    if (progress) pasteProgress.value = progress
+    for (const [index, chunk] of chunks.entries()) {
       if (disposed || socket !== connection || target !== terminal || generation !== latestGeneration
-        || !usableTransport() || terminalEnded() || (requireFocus && !mayFocus())) return
-      const chunk = line + (index < lines.length - 1 ? '\r' : '')
-      if (chunk) target.paste(chunk)
-      if (index < lines.length - 1) await new Promise(resolve => setTimeout(resolve, 30))
+        || !usableTransport() || terminalEnded() || (requireFocus && !mayFocus())
+        || (synchronized && !props.syncInput) || (progress && !pasteProgress.value)) return
+      receivingSynchronizedPaste = true
+      try {
+        target.paste(chunk)
+      } finally {
+        receivingSynchronizedPaste = false
+      }
+      if (pasteProgress.value) pasteProgress.value.sent = index + 1
+      if (index < chunks.length - 1) await new Promise(resolve => setTimeout(resolve, interval))
     }
   } finally {
-    receivingSynchronizedPaste = false
+    pasteProgress.value = undefined
     pasteSending = false
   }
 }
@@ -631,6 +642,10 @@ defineExpose({ clear, fit, focus, search, inspect, executeMenuFunction, sendInpu
 <template>
   <div class="terminal-pane" :data-session-id="session.session_id">
     <div ref="host" class="terminal-host" />
+    <div v-if="pasteProgress" class="terminal-paste-progress" @pointerdown.prevent>
+      <span role="status">{{ t('console.paste.sending', '正在发送粘贴内容') }} {{ pasteProgress.sent }}/{{ pasteProgress.total }}</span>
+      <button type="button" @click="pasteProgress = undefined">{{ t('console.paste.stop', '停止发送') }}</button>
+    </div>
     <div v-if="findVisible" class="terminal-find" @pointerdown.stop>
       <input v-model="findQuery" aria-label="查找终端内容" placeholder="查找" @keydown.enter.prevent="findNext(false)" />
       <label><input v-model="findCaseSensitive" type="checkbox" />Aa</label>
@@ -678,6 +693,20 @@ defineExpose({ clear, fit, focus, search, inspect, executeMenuFunction, sendInpu
   width: 100%;
   height: 100%;
   padding: 10px 8px 4px;
+}
+
+.terminal-paste-progress {
+  position: absolute;
+  top: 8px;
+  right: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  background: var(--nc-bg-elevated);
+  color: var(--nc-text-primary);
+  border: 1px solid var(--nc-border);
+  border-radius: 4px;
 }
 
 .terminal-context-menu {

@@ -2,6 +2,7 @@
 import { onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { menuPosition } from './terminalContextActions'
 
+defineOptions({ inheritAttrs: false })
 const props = defineProps<{ x: number; y: number; label: string }>()
 const emit = defineEmits<{ dismiss: [] }>()
 const menu = ref<HTMLElement>()
@@ -35,7 +36,7 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport to="body">
-    <div ref="menu" class="console-floating-menu" role="menu" :aria-label="label"
+    <div ref="menu" v-bind="$attrs" class="console-floating-menu" role="menu" :aria-label="label"
       :style="{ left: position.left + 'px', top: position.top + 'px' }"
       @click.stop @pointerdown.stop @contextmenu.prevent.stop>
       <slot />

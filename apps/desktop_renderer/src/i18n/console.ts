@@ -1,4 +1,6 @@
 export const consoleEn: Record<string, string> = {
+  'console.paste.sending': 'Sending pasted input',
+  'console.paste.stop': 'Stop sending',
   'console.context.copy': 'Copy',
   'console.context.paste': 'Paste',
   'console.context.copy_paste': 'Copy and Paste',

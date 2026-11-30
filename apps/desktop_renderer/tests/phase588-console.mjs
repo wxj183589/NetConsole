@@ -23,7 +23,7 @@ const server = createServer(socket => {
   })
 })
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-const browser = await chromium.connectOverCDP('http://127.0.0.1:15883')
+const browser = await chromium.connectOverCDP(process.env.NETCONSOLE_CONSOLE_TEST_CDP || 'http://127.0.0.1:15883')
 const page = browser.contexts()[0].pages()[0]
 const steps = []
 async function check(name, fn) {
@@ -46,7 +46,7 @@ try {
   await viewport.waitFor()
   const health = await page.evaluate(async () => (await import('/src/api/client.ts')).getHealth())
   assert.equal(health.data_environment, 'test')
-  assert(health.data_root.endsWith('phase588-console-gui'))
+  assert(health.data_root.endsWith(process.env.NETCONSOLE_CONSOLE_TEST_ROOT || 'phase588-console-gui'))
   await check('Telnet loopback reaches terminal', async () => {
     await page.getByRole('button', { name: '快速连接', exact: true }).first().click()
     const dialog = page.getByRole('dialog')
@@ -97,8 +97,24 @@ try {
     await dialog.getByRole('textbox', { name: '待粘贴内容' }).fill('first\n\nedited\n')
     await page.screenshot({ path: output + '/paste-edit.png' })
     await dialog.getByRole('button', { name: '粘贴', exact: true }).click()
-    await waitFor(() => client.data.includes('edited\r'))
+    await waitFor(() => client.data.endsWith('edited\r\n'))
     assert.equal(client.data.replaceAll('\x00', ''), 'first\r\n\r\nedited\r\n')
+  })
+  await check('Stopping a running paste prevents the remaining lines from being sent', async () => {
+    const client = clients.find(c => c.authenticated)
+    client.data = ''
+    await term.locator('.xterm-helper-textarea').focus()
+    await paste(Array.from({ length: 100 }, (_, index) => `fixture-${index}\n`).join(''))
+    const dialog = page.getByRole('dialog', { name: '确认多行粘贴' })
+    await dialog.getByRole('button', { name: '粘贴', exact: true }).click()
+    const status = term.locator('..').getByRole('status')
+    await status.waitFor()
+    await waitFor(() => client.data.includes('fixture-0\r\n'))
+    await term.locator('..').getByRole('button', { name: '停止发送' }).click()
+    const stoppedAt = client.data
+    await page.waitForTimeout(250)
+    assert.equal(client.data, stoppedAt)
+    assert(!client.data.includes('fixture-99'))
   })
   await check('Unexpected Telnet close reconnects without replay', async () => {
     clients.find(c => c.authenticated).socket.end()
