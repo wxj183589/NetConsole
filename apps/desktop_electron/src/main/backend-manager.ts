@@ -18,6 +18,12 @@ export interface BackendRuntimeInfo {
   apiToken: string
 }
 
+export class BackendActiveSiteStartupError extends Error {
+  constructor(message: string, readonly recoverySites: ReadonlyArray<{ siteId: string; displayName: string }>) {
+    super(message)
+  }
+}
+
 export interface BackendRestartReservation {
   ticket: string
   ready: boolean
@@ -413,7 +419,10 @@ export class PythonBackendManager {
         }
       }
       this.runtime = undefined
-      throw new Error(this.error ?? message)
+      const detail = this.error ?? message
+      throw cause instanceof BackendActiveSiteStartupError
+        ? new BackendActiveSiteStartupError(detail, cause.recoverySites)
+        : new Error(detail)
     }
   }
 
@@ -498,7 +507,10 @@ export class PythonBackendManager {
           return
         }
         if (isStartupFailure(payload)) {
-          const failure = new Error(payload.message)
+          const recovery = payload.active_site_recovery
+          const failure = Array.isArray(recovery)
+            ? new BackendActiveSiteStartupError(payload.message, recovery.flatMap(parseRecoverySite))
+            : new Error(payload.message)
           this.startupFailure = failure
           finish(failure)
           return
@@ -649,7 +661,7 @@ export class PythonBackendManager {
       if (this.child === child) this.child = undefined
       if (this.expectedExit.has(child)) return
       const detail = `Python backend exited unexpectedly (code=${code ?? 'none'}, signal=${signal ?? 'none'})`
-      this.startupFailure = new Error(detail)
+      this.startupFailure ??= new Error(detail)
       if (this.state === 'ready') {
         this.error = detail
         this.runtime = undefined
@@ -982,12 +994,21 @@ function isRuntimeAnnouncement(value: unknown): value is {
 function isStartupFailure(value: unknown): value is {
   event: 'netconsole.electron_backend.startup_failed'
   message: string
+  active_site_recovery?: unknown
 } {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
   const payload = value as Record<string, unknown>
   return payload.event === 'netconsole.electron_backend.startup_failed'
     && typeof payload.message === 'string'
     && payload.message.trim().length > 0
+}
+
+function parseRecoverySite(value: unknown): { siteId: string; displayName: string }[] {
+  if (!value || typeof value !== 'object') return []
+  const site = value as Record<string, unknown>
+  if (typeof site.site_id !== 'string' || !/^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$/.test(site.site_id)) return []
+  if (typeof site.display_name !== 'string' || !site.display_name.trim() || site.display_name.length > 128) return []
+  return [{ siteId: site.site_id, displayName: site.display_name }]
 }
 
 function payloadEvent(value: unknown): string {
