@@ -351,6 +351,7 @@ class BatchCommandDispatcher:
         ]
         job = {
             "id": job_id,
+            "connection_generations": self._connection_generations(rows),
             "scope": scope,
             "rows": rows,
             "cancel": threading.Event(),
@@ -396,6 +397,17 @@ class BatchCommandDispatcher:
             for row in rows:
                 self.executor.submit(self._send, job, row)
         return self.get(job_id)
+
+    def _connection_generations(self, rows):
+        generations = {}
+        for row in rows:
+            session_id = row["session_id"]
+            try:
+                snapshot = self.manager.get_runtime(session_id).snapshot
+            except KeyError:
+                continue
+            generations[session_id] = snapshot.connection_generation
+        return generations
 
     def _send_sequential(self, job):
         for row in job["rows"]:
@@ -524,7 +536,12 @@ class BatchCommandDispatcher:
                     raise TimeoutError("设备发送超时")
                 if data:
                     receipt = {"done": threading.Event(), "error": "", "cancel": job["cancel"], "scope": job["scope"]}
-                    self.manager.input(row["session_id"], data, receipt=receipt)
+                    self.manager.input(
+                        row["session_id"],
+                        data,
+                        receipt=receipt,
+                        connection_generation=job["connection_generations"].get(row["session_id"]),
+                    )
                     wait = min(15.0, max(0.01, device_deadline - time.monotonic()))
                     if not receipt["done"].wait(wait):
                         raise TimeoutError("设备写入确认超时，结果可能已部分发送")
@@ -653,6 +670,7 @@ class BatchCommandDispatcher:
                 **job,
                 "id": retry_id,
                 "rows": [retry_row],
+                "connection_generations": self._connection_generations([retry_row]),
                 "cancel": threading.Event(),
             }
             self.jobs[retry_id] = retry_job

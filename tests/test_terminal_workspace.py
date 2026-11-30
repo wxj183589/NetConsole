@@ -672,3 +672,41 @@ def test_serial_session_cancel_during_idle_read_closes_transport_and_releases_po
         assert not ports[1].is_open
     finally:
         manager.close()
+
+def test_reconnect_discards_pending_write_and_receipt_during_network_outage(tmp_path, monkeypatch) -> None:
+    manager, device, _ = _manager_fixture(tmp_path, monkeypatch)
+    break_transport, reading = threading.Event(), threading.Event()
+
+    class InterruptedTransport(_FakeTransport):
+        def read(self, maximum=65536):
+            reading.set()
+            if break_transport.wait(2):
+                raise ConnectionResetError("test peer reset")
+            return ""
+
+    class UnavailableTransport(_FakeTransport):
+        def connect(self, cols, rows):
+            raise ConnectionRefusedError("test peer unavailable")
+
+    first = InterruptedTransport()
+    unavailable = UnavailableTransport()
+    restored = _FakeTransport()
+    attempts = iter([first, unavailable, restored])
+    monkeypatch.setattr("netconsole.services.terminal_workspace.create_terminal_transport", lambda *a, **kw: next(attempts))
+    monkeypatch.setattr(manager, "RECONNECT_DELAYS", (0.1, 0.2))
+    try:
+        session, _ = manager.create_session(device.device_uuid)
+        session_id = session["session_id"]
+        runtime = manager.get_runtime(session_id)
+        assert reading.wait(2)
+        receipt = {"done": threading.Event(), "error": "", "cancel": None, "scope": "single"}
+        manager.input(session_id, "display version\r", receipt=receipt, connection_generation=1)
+        break_transport.set()
+        assert receipt["done"].wait(2)
+        assert receipt["error"]
+        _wait_until(lambda: runtime.snapshot.connection_generation == 2)
+        assert first.closed and unavailable.closed
+        assert restored.writes == []
+    finally:
+        break_transport.set()
+        manager.close()

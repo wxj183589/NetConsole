@@ -44,8 +44,9 @@ class _Manager:
         assert session_id == "session-a"
         return {"automation_write_active": False}
 
-    def input(self, session_id: str, data: str) -> None:
+    def input(self, session_id: str, data: str, *, connection_generation: int) -> None:
         assert session_id == "session-a"
+        assert connection_generation == 1
         self.inputs.append(data)
 
     def resize(self, session_id: str, cols: int, rows: int) -> None:

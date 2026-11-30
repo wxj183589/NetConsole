@@ -437,7 +437,7 @@ def test_batch_retry_limit_never_retries_unconfirmed_writes(tmp_path, monkeypatc
             lambda: manager.get_runtime(item["session_id"]).snapshot.state == "RUNNING"
         )
 
-        def uncertain_write(_session_id, _data, *, receipt=None):
+        def uncertain_write(_session_id, _data, *, receipt=None, connection_generation=None):
             receipt["error"] = "transport write outcome is unknown"
             receipt["done"].set()
 

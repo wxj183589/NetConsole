@@ -1375,7 +1375,14 @@ async def terminal_websocket(websocket: WebSocket, session_id: str) -> None:
             message_type = str(message.get("type") or "")
             try:
                 if message_type == "input":
-                    manager.input(session_id, str(message.get("data") or ""))
+                    generation = message.get("connection_generation", 1)
+                    if type(generation) is not int or generation < 1:
+                        raise ValueError("invalid terminal connection generation")
+                    manager.input(
+                        session_id,
+                        str(message.get("data") or ""),
+                        connection_generation=generation,
+                    )
                 elif message_type == "resize":
                     manager.resize(
                         session_id,
