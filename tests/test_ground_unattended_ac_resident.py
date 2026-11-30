@@ -663,6 +663,9 @@ class _DeepScheduler:
         self.force_stop_calls: list[str] = []
         self.recover_calls: list[str] = []
 
+    def close(self) -> None:
+        pass
+
     def recover(self, run_id: str) -> None:
         self.recover_calls.append(run_id)
 
@@ -738,7 +741,7 @@ def test_application_shutdown_quiesces_process_without_stopping_business_run(
     supervisor.ac_resident_service = resident  # type: ignore[assignment]
     supervisor.deep_scheduler = deep  # type: ignore[assignment]
 
-    supervisor._shutdown_active_run()
+    supervisor.close()
 
     assert deep.stop_calls == 0
     assert resident.stop_calls == []
@@ -750,6 +753,70 @@ def test_application_shutdown_quiesces_process_without_stopping_business_run(
     events = repository.list_events("run-1", event_type="backend_shutdown_quiesced")
     assert len(events) == 1
     assert events[0]["details"]["stop_trigger"] == "BACKEND_SHUTDOWN"
+
+
+@pytest.mark.parametrize(
+    ("drained", "new_drops", "safe"), [(True, 0, True), (False, 0, False), (True, 1, False)]
+)
+def test_restart_records_ground_gap_and_propagates_drain_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drained: bool, new_drops: int, safe: bool
+) -> None:
+    supervisor, repository, _mesh = _supervisor(tmp_path)
+    monkeypatch.setattr(supervisor.syslog_receiver, "health_snapshot", lambda: {
+        "raw_writer_queue_length": 13,
+        "parser_queue_size": 7,
+        "dropped": 4,
+    })
+    monkeypatch.setattr(supervisor.syslog_receiver, "stop", lambda **_kwargs: {
+        "success": drained, "projection_flushed": drained, "dropped_count": 4 + new_drops,
+    })
+
+    if safe:
+        supervisor.close(shutdown_reason="scheduled_restart")
+        event_type = "backend_shutdown_quiesced"
+    else:
+        with pytest.raises(RuntimeError, match="Syslog did not finish draining"):
+            supervisor.close(shutdown_reason="scheduled_restart")
+        event_type = "backend_shutdown_drain_failed"
+
+    assert repository.get_run("run-1")["state"] == "RUNNING"
+    event, = repository.list_events("run-1", event_type=event_type)
+    assert event["details"]["stop_trigger"] == "SCHEDULED_RESTART"
+    assert event["details"]["triggered_at"] == event["ts"]
+    assert event["details"]["raw_queue_before"] == 13
+    assert event["details"]["parser_queue_before"] == 7
+    assert event["details"]["raw_drain"]["projection_flushed"] is drained
+    assert event["details"]["raw_drain"]["dropped_during_drain"] == new_drops
+
+
+def test_manual_restart_persists_raw_and_checkpoint_before_audit(tmp_path: Path) -> None:
+    supervisor, repository, _mesh = _supervisor(tmp_path)
+    receiver = supervisor.syslog_receiver
+    receiver.start(
+        run_id="run-1",
+        run_date="2026-07-29",
+        active_dir=supervisor.paths.ground_unattended_active_dir("site-a", "2026-07-29"),
+        listen_host="127.0.0.1",
+        listen_port=0,
+        queue_capacity=100,
+        flush_records=100,
+        flush_interval_seconds=0.05,
+        event_batch_size=500,
+        event_batch_interval_seconds=0.05,
+    )
+    for _ in range(12):
+        receiver._enqueue_tcp_frame(b"<13>test", ("127.0.0.1", 12345))
+    supervisor.close(shutdown_reason="manual_restart")
+
+    row, = repository.list_raw_files(data_type="syslog")
+    assert row["record_count"] == 12
+    assert row["status"] == "CLOSED"
+    assert row["parse_status"] == "PARSED"
+    assert receiver.health_snapshot()["parsed"] == 12
+    event, = repository.list_events("run-1", event_type="backend_shutdown_quiesced")
+    assert event["details"]["stop_trigger"] == "MANUAL_RESTART"
+    assert event["details"]["raw_drain"]["data_complete"] is True
+    assert event["details"]["raw_drain"]["projection_flushed"] is True
 
 
 def test_user_stop_intent_is_persisted_before_supervisor_command_runs(

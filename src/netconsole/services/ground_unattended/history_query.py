@@ -332,10 +332,9 @@ class GroundHistoryQueryService:
     def _order_clause(sort_order: str) -> str:
         """Keep the legacy global order and add a deterministic final tie-breaker."""
         direction = sort_order.upper()
-        null_rank = "1" if sort_order == "desc" else "0"
-        non_null_rank = "0" if sort_order == "desc" else "1"
+        # SQLite sorts NULL first in ASC and last in DESC, matching legacy
+        # playback for unknown timestamps without a redundant sort expression.
         return (
-            f"CASE WHEN julianday(ts) IS NULL THEN {null_rank} ELSE {non_null_rank} END ASC, "
             f"julianday(ts) {direction}, data_type ASC, source_table ASC, "
             "source_identity ASC, source_rowid ASC"
         )
