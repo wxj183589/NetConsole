@@ -174,6 +174,7 @@ export function useConsoleWorkspace() {
       session.session_name,
       session.device_name,
       session.address,
+      session.address,
       session.session_id,
       session.state,
     ].join(' ').toLowerCase().includes(needle))

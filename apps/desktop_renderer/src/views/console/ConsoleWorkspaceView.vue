@@ -289,7 +289,10 @@ watch(() => [...syncTargets.value.map((tab) => tab.id), ...remoteIds.value], () 
 }, { flush: 'sync' })
 watch(() => props.workspaceVisible, (visible) => {
   if (!visible) clearSync()
-  else if (detachedId.value && connectedTabs.value.has(detachedId.value)) relay({ action: 'ready', ready: true })
+  else {
+    void loadDevices()
+    if (detachedId.value && connectedTabs.value.has(detachedId.value)) relay({ action: 'ready', ready: true })
+  }
 }, { flush: 'sync' })
 onDeactivated(clearSync)
 onBeforeUnmount(() => { clearSync(); unsubscribeSync?.() })
@@ -338,14 +341,16 @@ watch(() => syncTargets.value.map(tab => tab.session.connection_generation).join
 const sessionGroups = ref<Array<{ id: number; name: string }>>([])
 const sessionGroupById = ref<Record<string, number>>({})
 const groupFilter = ref<number | '' | 'ungrouped'>('')
+const formalGroupFilter = ref('')
 const collapsedSessionGroups = ref<number[]>([])
 const currentGroup = computed(() => sessionGroups.value.find(group => group.id === groupFilter.value))
 let groupSequence = 0
 let draggedSession = ''
 const shownSessions = computed(() => filteredSessions.value.filter(session =>
-  groupFilter.value === '' || (groupFilter.value === 'ungrouped'
+  (!formalGroupFilter.value || (assignedDevice(session)?.group_name || (assignedDevice(session) ? '未分组' : '未关联设备')) === formalGroupFilter.value)
+  && (groupFilter.value === '' || (groupFilter.value === 'ungrouped'
     ? !sessionGroupById.value[session.session_id]
-    : sessionGroupById.value[session.session_id] === groupFilter.value),
+    : sessionGroupById.value[session.session_id] === groupFilter.value)),
 ))
 function assignedDevice(session: typeof sessions.value[number]) {
   if (session.site_id !== activeSiteContext.value?.siteId) return undefined
@@ -383,7 +388,6 @@ function splitSessionGroup() {
   const [first, second] = tabs.value.filter(tab => selectedSessionIds.value.includes(tab.id))
   if (!first || !second) return
   primaryTabId.value = first.id
-  secondaryTabId.value = second.id
   activeTabId.value = first.id
   setSplit('horizontal')
   secondaryTabId.value = second.id
@@ -586,6 +590,11 @@ watch([showSftp, sftpWorkspaceId], () => {
         </div>
 
         <div v-else class="console-tree">
+          <select v-model="sessionStateFilter" aria-label="会话状态筛选"><option value="all">全部会话</option><option value="active">活动会话</option><option value="closed">已关闭</option></select>
+          <select v-model="formalGroupFilter" aria-label="设备分组筛选">
+            <option value="">全部设备分组</option>
+            <option v-for="name in [...new Set(devices.map(device => device.group_name).filter(Boolean)), '未分组', '未关联设备']" :key="name" :value="name">{{ name }}</option>
+          </select>
           <div class="session-group-tools">
             <button type="button" @click="groupFilter = ''">全部会话</button>
             <button type="button" @click="groupFilter = 'ungrouped'">未分组</button>
