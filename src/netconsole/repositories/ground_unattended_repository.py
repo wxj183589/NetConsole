@@ -1985,11 +1985,16 @@ class GroundUnattendedRepository:
             ).fetchone()
         if row:
             return HeartbeatConfigDTO.model_validate_json(row["config_json"])
-        # Adopt saved Fleet settings until the first independent configuration.
+        # Preserve saved Fleet tuning, while using the resident timeout default
+        # when the site still has the old generic Fleet default.
         profile = self.get_profile()
         return HeartbeatConfigDTO(
             interval_ms=profile.fleet_ping_interval_ms,
-            timeout_ms=profile.fleet_ping_timeout_ms,
+            timeout_ms=(
+                profile.fleet_ping_timeout_ms
+                if profile.fleet_ping_timeout_ms != GroundUnattendedProfileDTO.model_fields["fleet_ping_timeout_ms"].default
+                else HeartbeatConfigDTO.model_fields["timeout_ms"].default
+            ),
             packet_size=profile.fleet_ping_packet_size,
             shard_size=profile.fleet_ping_shard_size,
             warmup_seconds=profile.fleet_ping_warmup_seconds,

@@ -42,7 +42,7 @@ function resize(): void { if (props.active) chart?.resize() }
 onMounted(async () => {
   const [core, charts, components, renderers] = await Promise.all([import('echarts/core'), import('echarts/charts'), import('echarts/components'), import('echarts/renderers')])
   if (disposed || !container.value) return
-  core.use([charts.LineChart, charts.CustomChart, components.GridComponent, components.TooltipComponent, components.LegendComponent, components.DataZoomComponent, components.MarkLineComponent, components.TitleComponent, components.ToolboxComponent, renderers.CanvasRenderer])
+  core.use([charts.LineChart, charts.CustomChart, charts.ScatterChart, components.GridComponent, components.TooltipComponent, components.LegendComponent, components.DataZoomComponent, components.MarkLineComponent, components.TitleComponent, components.ToolboxComponent, renderers.CanvasRenderer])
   chart = core.init(container.value, undefined, createTimeChartInitOptions(props.data.series.points.length, { useDirtyRect: false }))
   chart.on('datazoom', emitViewport)
   chart.on('updateaxispointer', emitCursor)

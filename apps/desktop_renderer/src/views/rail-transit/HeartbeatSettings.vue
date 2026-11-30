@@ -86,6 +86,8 @@ onBeforeUnmount(stopPolling)
         <el-form-item :label="t('ground.resident.enabled', '启用常驻监测')"><el-switch v-model="config.enabled" /></el-form-item>
         <el-form-item :label="t('ground.ping_interval', 'Ping 间隔（ms）')"><el-input-number v-model="config.interval_ms" :min="100" :max="60000" /></el-form-item>
         <el-form-item :label="t('ground.ping_timeout', 'Ping 超时（ms）')"><el-input-number v-model="config.timeout_ms" :min="100" :max="60000" /></el-form-item>
+        <el-form-item :label="t('ground.heartbeat.offline_failures', '离线连续失败次数')"><el-input-number v-model="config.offline_failures" :min="1" :max="100" /></el-form-item>
+        <el-form-item :label="t('ground.heartbeat.recovery_successes', '恢复连续成功次数')"><el-input-number v-model="config.recovery_successes" :min="1" :max="100" /></el-form-item>
         <el-form-item :label="t('ground.packet_size', '包大小（字节）')"><el-input-number v-model="config.packet_size" :min="1" :max="65507" /></el-form-item>
         <el-form-item :label="t('ground.shard_size', '每个 fping 分片目标数')"><el-input-number v-model="config.shard_size" :min="2" :max="32" /></el-form-item>
         <el-form-item :label="t('ground.v2.settings_warmup', '启动预热忽略时间（秒）')"><el-input-number v-model="config.warmup_seconds" :min="0" :max="300" /></el-form-item>

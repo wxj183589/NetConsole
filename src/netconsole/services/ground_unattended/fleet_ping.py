@@ -221,7 +221,7 @@ class FleetPingSupervisor:
         repository: GroundUnattendedRepository,
         site_id: str,
         runner: Callable[..., Iterator[FpingV5Sample]] = run_fping_v5_json,
-        sample_callback: Callable[[FleetPingTarget, FpingV5Sample], None] | None = None,
+        sample_callback: Callable[[FleetPingTarget, FpingV5Sample], dict[str, Any] | None] | None = None,
     ) -> None:
         self.repository = repository
         self.site_id = site_id
@@ -776,6 +776,11 @@ class FleetPingSupervisor:
         started_event: threading.Event,
     ) -> None:
         started_event.set()
+        # A long timeout can overlap multiple planned sends. Keep completed
+        # sequence IDs per target and per process, including reordered results.
+        completed: dict[str, set[int]] = {}
+        high_water: dict[str, int] = {}
+        history_limit = self._timeout_ms // max(self._period_ms, 1) + 32
         try:
             for sample in self.runner(
                 target="",
@@ -786,6 +791,20 @@ class FleetPingSupervisor:
                 count_json=None,
                 stop_event=stop_event,
             ):
+                if stop_event.is_set():
+                    break
+                if sample.ok is None or sample.target not in targets:
+                    continue
+                if sample.seq is not None:
+                    seen = completed.setdefault(sample.target, set())
+                    latest = max(high_water.get(sample.target, sample.seq), sample.seq)
+                    if sample.seq in seen or sample.seq <= latest - history_limit:
+                        continue
+                    seen.discard(latest - history_limit)
+                    seen.add(sample.seq)
+                    if len(seen) > history_limit:
+                        seen.intersection_update(range(latest - history_limit + 1, latest + 1))
+                    high_water[sample.target] = latest
                 self._record_sample(sample, shard_id)
             if not stop_event.is_set():
                 raise RuntimeError("fping sample stream ended unexpectedly")
@@ -819,7 +838,7 @@ class FleetPingSupervisor:
     ) -> None:
         with self._lock:
             target = self._targets.get(sample.target)
-            if target is None or not self._run_id:
+            if target is None or not self._run_id or sample.ok is None:
                 return
             ts = _parse_sample_ts(sample.ts)
             self._sample_times.append(time.monotonic())
@@ -876,6 +895,19 @@ class FleetPingSupervisor:
                 "warmup_ignored": warmup_ignored,
                 "target_activation_started_at": activation_started_at,
             }
+            callback = self.sample_callback
+            if callback is not None:
+                try:
+                    payload.update(callback(target, sample) or {})
+                except Exception as exc:
+                    self.repository.add_event(
+                        run_id=self._run_id,
+                        event_type="heartbeat_sample_callback_failed",
+                        severity="error",
+                        title="心跳样本状态更新失败",
+                        message=f"{exc.__class__.__name__}: {exc}",
+                        details={"target_ip": sample.target, "mr_id": target.mr_id},
+                    )
             if self._raw_writer is not None:
                 write_started = time.monotonic()
                 self._raw_writer.write(payload, ts)
@@ -910,19 +942,6 @@ class FleetPingSupervisor:
                     "ap_transition_at": self._transition_at.get(sample.target, ""),
                 }
                 self._correlator.correlate(payload, context)
-            callback = self.sample_callback
-            if callback is not None:
-                try:
-                    callback(target, sample)
-                except Exception as exc:
-                    self.repository.add_event(
-                        run_id=self._run_id,
-                        event_type="heartbeat_sample_callback_failed",
-                        severity="error",
-                        title="心跳样本状态更新失败",
-                        message=f"{exc.__class__.__name__}: {exc}",
-                        details={"target_ip": sample.target, "mr_id": target.mr_id},
-                    )
             # Publish the sample count only after the callback has consumed the
             # sample. Heartbeat consumers use this counter as a lightweight
             # completion signal before reading their persisted snapshot; doing

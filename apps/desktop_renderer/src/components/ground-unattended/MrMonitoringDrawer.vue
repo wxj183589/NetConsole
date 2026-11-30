@@ -5,7 +5,7 @@ import { t } from '../../i18n/runtime'
 import { getGroundMrMonitoring, listGroundSyslogRecords } from '../../api/groundUnattended'
 import type { GroundHeartbeatMr, GroundMeshMonitorEvent, GroundMrMonitoring } from '../../types/groundUnattended'
 import MrMonitoringChart from './MrMonitoringChart.vue'
-import { heartbeatPointValues, pingStatusLabel } from './pingChartStatus'
+import { heartbeatPointValues, pingStatusLabel, heartbeatWindowStatistics, heartbeatWindowSummary } from './pingChartStatus'
 const props = defineProps<{ mr: GroundHeartbeatMr; runId: string; active: boolean; section: string; terminalEnabled: boolean; quickEnabled: boolean; monitorState?: string }>()
 const emit = defineEmits<{ (event: 'close'): void; (event: 'terminal'): void; (event: 'quick-ping'): void }>()
 function formatLocalDateTime(value: string | undefined): string {
@@ -138,8 +138,8 @@ onBeforeUnmount(stop)
         <el-alert v-if="result.series.diagnostics.truncated || result.events_truncated" :title="t('ground.monitor.truncated', '查询达到有界预算，当前统计和事件可能不完整，请缩小范围。')" type="warning" :closable="false" />
         <p class="evidence-note">{{ t('ground.monitor.evidence_note', '丢包率只统计实际有效探测，空白不代表丢包。Peer 主用区间只由相邻且身份连续的 MESH_ACTIVELINK_SWITCH 证明；末次证据后与缺失段保持无数据。') }}</p>
         <div v-if="selectedSection !== 'mesh' && selectedSection !== 'timeline'" class="ping-chart-stack">
-          <section v-if="primaryData"><h4>主用管理 IP · 通断状态</h4><MrMonitoringChart mode="heartbeat" :data="primaryData" :start="chartStart" :end="chartEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="selectedTime" @viewport-change="changeViewport" @cursor-change="selectedTime = $event" /></section>
-          <section v-if="backupData"><button class="backup-toggle" @click="backupExpanded = !backupExpanded"><b>备用管理 IP · 通断状态</b><span>{{ backupExpanded ? '收起' : '展开' }}</span></button><MrMonitoringChart v-if="backupExpanded" mode="heartbeat" :data="backupData" :start="chartStart" :end="chartEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="selectedTime" @viewport-change="changeViewport" @cursor-change="selectedTime = $event" /></section>
+          <section v-if="primaryData"><h4>主用管理 IP · 通断状态</h4><p>{{ heartbeatWindowSummary(heartbeatWindowStatistics(primaryData.series.points, visibleStart, visibleEnd)) }}</p><MrMonitoringChart mode="heartbeat" :data="primaryData" :start="chartStart" :end="chartEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="selectedTime" @viewport-change="changeViewport" @cursor-change="selectedTime = $event" /></section>
+          <section v-if="backupData"><button class="backup-toggle" @click="backupExpanded = !backupExpanded"><b>备用管理 IP · 通断状态</b><span>{{ backupExpanded ? '收起' : '展开' }}</span></button><p v-if="backupExpanded">{{ heartbeatWindowSummary(heartbeatWindowStatistics(backupData.series.points, visibleStart, visibleEnd)) }}</p><MrMonitoringChart v-if="backupExpanded" mode="heartbeat" :data="backupData" :start="chartStart" :end="chartEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="selectedTime" @viewport-change="changeViewport" @cursor-change="selectedTime = $event" /></section>
         </div>
         <section v-if="selectedSection !== 'ping' && result.peer_intervals?.length" class="peer-chart"><h4>Peer AP 主用链路时间区间 · 原始 RSSI</h4><MrMonitoringChart mode="peer" :data="result" :start="chartStart" :end="chartEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="selectedTime" @viewport-change="changeViewport" @cursor-change="selectedTime = $event" /></section>
         <p v-if="!result.series.points.length">{{ t('ground.monitor.no_samples', '选定范围没有 Ping 样本') }}</p>

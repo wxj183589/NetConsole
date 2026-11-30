@@ -266,6 +266,8 @@ class HeartbeatSupervisor:
             self.repository.migrate_resident_heartbeat(HEARTBEAT_STREAM_ID)
         inventory_snapshot = self.repository.inventory_snapshot()
         self._configure_heartbeat_targets(HEARTBEAT_STREAM_ID, snapshot=inventory_snapshot)
+        self._heartbeat_engine.offline_failures = self._config.offline_failures
+        self._heartbeat_engine.recovery_successes = self._config.recovery_successes
         if not self._restored:
             rows = self.repository.list_heartbeat_snapshots(HEARTBEAT_STREAM_ID, entity_type="MR")
             self._heartbeat_engine.restore_snapshots(rows)
@@ -582,11 +584,11 @@ class HeartbeatSupervisor:
         return desired
 
 
-    def _on_fleet_ping_sample(self, target: FleetPingTarget, sample) -> None:
+    def _on_fleet_ping_sample(self, target: FleetPingTarget, sample) -> dict[str, Any] | None:
         with self._heartbeat_lock:
             run_id = self._heartbeat_run_id
         if not run_id or not target.mr_id:
-            return
+            return None
         try:
             timestamp = datetime.fromisoformat(str(sample.ts))
             if timestamp.tzinfo is None:
@@ -597,7 +599,7 @@ class HeartbeatSupervisor:
                 # taken over.  Never let either callback mutate the new/final
                 # heartbeat state.
                 if self._heartbeat_run_id != run_id:
-                    return
+                    return None
                 transitions = self._heartbeat_engine.record_observation(
                     target.mr_id,
                     HeartbeatIpObservation(
@@ -609,7 +611,7 @@ class HeartbeatSupervisor:
                 )
                 snapshot = self._heartbeat_engine.snapshot(str(target.mr_id))
                 if snapshot.engine_state != "RUNNING":
-                    return
+                    return None
                 if sample.ok:
                     self._last_success_at = timestamp.isoformat(timespec="milliseconds")
                 self._queue_heartbeat_loss_sample(target, sample, timestamp)
@@ -618,6 +620,11 @@ class HeartbeatSupervisor:
                 self._refresh_train_heartbeat_snapshots_locked(
                     (snapshot,), at=timestamp, advance_timers=False
                 )
+                ip_state = next(state for state in snapshot.ip_states if state.ip == target.target_ip)
+                return {
+                    "connection_state": ip_state.connection_state,
+                    "consecutive_failures": ip_state.consecutive_failures,
+                }
         except (KeyError, ValueError, TypeError) as exc:
             self.repository.add_health_event(
                 run_id=run_id,
@@ -627,6 +634,7 @@ class HeartbeatSupervisor:
                 message=f"{exc.__class__.__name__}: {exc}",
                 details={"target_ip": target.target_ip, "mr_id": target.mr_id},
             )
+            return None
 
 
     def _persist_heartbeat_state(self, *, at: datetime) -> None:

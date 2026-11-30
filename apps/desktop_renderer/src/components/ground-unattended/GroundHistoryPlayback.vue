@@ -8,7 +8,7 @@ import { activeSiteContext } from '../../stores/siteContext'
 import type { GroundHeartbeatMr, GroundHistoryPage, GroundMrMonitoring, GroundRun, GroundTrain } from '../../types/groundUnattended'
 import MrMonitoringChart from './MrMonitoringChart.vue'
 import QuickPingChart from './QuickPingChart.vue'
-import { heartbeatStatusStatistics } from './pingChartStatus'
+import { heartbeatWindowStatistics, heartbeatWindowSummary } from './pingChartStatus'
 import { selectedQuickPingStatistics } from './quickPingStatistics'
 
 const props = defineProps<{ siteId: string; runs: GroundRun[]; trains: GroundTrain[]; active: boolean; deleting?: boolean }>()
@@ -76,12 +76,7 @@ function monitoringDataFor(targetIp: string): GroundMrMonitoring | null {
 const primaryData = computed(() => monitoringDataFor(result.value?.mr.management_ip || ''))
 const backupData = computed(() => monitoringDataFor(result.value?.mr.backup_management_ip || ''))
 function heartbeatStatsFor(data: GroundMrMonitoring | null) {
-  const start = Date.parse(visibleStart.value), end = Date.parse(visibleEnd.value)
-  const points = (data?.series.points || []).filter((point) => {
-    const stamp = Date.parse(point.ts)
-    return !Number.isFinite(start) || !Number.isFinite(end) || (stamp >= start && stamp <= end)
-  })
-  return heartbeatStatusStatistics(points as unknown as Array<Record<string, unknown>>)
+  return heartbeatWindowStatistics(data?.series.points || [], visibleStart.value, visibleEnd.value)
 }
 const primaryHeartbeatStats = computed(() => heartbeatStatsFor(primaryData.value))
 const backupHeartbeatStats = computed(() => heartbeatStatsFor(backupData.value))
@@ -465,8 +460,8 @@ onBeforeUnmount(() => { stopRequests(); clearTimeline() })
         <span>Heartbeat 数据源 {{ result.series.diagnostics.source_run_id || result.series.diagnostics.requested_run_id || '无数据' }}<template v-if="result.series.diagnostics.source_reason"> · {{ result.series.diagnostics.source_reason }}</template></span>
       </div>
       <section class="navigator"><h3>全局时间窗口</h3><p class="navigator-range">{{ format(visibleStart) }} — {{ format(visibleEnd) }}</p><MrMonitoringChart mode="navigator" :data="result" :start="fullStart" :end="fullEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="cursorTime" @viewport-change="changeViewport" @cursor-change="updateCursor" /></section>
-      <section v-if="primaryData" class="track"><button class="track-toggle" @click="primaryPingExpanded = !primaryPingExpanded"><b>主用管理 IP · 通断状态</b><span>{{ primaryPingExpanded ? '收起' : '展开' }}</span></button><Transition name="chart-collapse"><div v-if="primaryPingExpanded" class="track-body"><div class="heartbeat-stats"><span>正常连通 {{ primaryHeartbeatStats.success }}</span><span>不通/超时 {{ primaryHeartbeatStats.failure }}</span><span>未知 {{ primaryHeartbeatStats.unknown }}</span><span>连通率 {{ primaryHeartbeatStats.connectivityRate == null ? '暂无数据' : `${primaryHeartbeatStats.connectivityRate.toFixed(2)}%` }}</span></div><MrMonitoringChart mode="heartbeat" :data="primaryData" :start="fullStart" :end="fullEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="cursorTime" @viewport-change="changeViewport" @cursor-change="updateCursor" /><p v-if="!primaryData.series.points.length" class="empty">当前时间范围没有 Heartbeat 采样数据</p></div></Transition></section>
-      <section v-if="backupData" class="track backup-track"><button class="track-toggle" @click="backupPingExpanded = !backupPingExpanded"><b>备用管理 IP · 通断状态</b><span>{{ backupPingExpanded ? '收起' : '展开' }}</span></button><Transition name="chart-collapse"><div v-if="backupPingExpanded" class="track-body"><div class="heartbeat-stats"><span>正常连通 {{ backupHeartbeatStats.success }}</span><span>不通/超时 {{ backupHeartbeatStats.failure }}</span><span>未知 {{ backupHeartbeatStats.unknown }}</span><span>连通率 {{ backupHeartbeatStats.connectivityRate == null ? '暂无数据' : `${backupHeartbeatStats.connectivityRate.toFixed(2)}%` }}</span></div><MrMonitoringChart mode="heartbeat" :data="backupData" :start="fullStart" :end="fullEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="cursorTime" @viewport-change="changeViewport" @cursor-change="updateCursor" /><p v-if="!backupData.series.points.length" class="empty">当前时间范围没有 Heartbeat 采样数据</p></div></Transition></section>
+      <section v-if="primaryData" class="track"><button class="track-toggle" @click="primaryPingExpanded = !primaryPingExpanded"><b>主用管理 IP · 通断状态</b><span>{{ primaryPingExpanded ? '收起' : '展开' }}</span></button><Transition name="chart-collapse"><div v-if="primaryPingExpanded" class="track-body"><div class="heartbeat-stats">{{ heartbeatWindowSummary(primaryHeartbeatStats) }}</div><MrMonitoringChart mode="heartbeat" :data="primaryData" :start="fullStart" :end="fullEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="cursorTime" @viewport-change="changeViewport" @cursor-change="updateCursor" /><p v-if="!primaryData.series.points.length" class="empty">当前时间范围没有 Heartbeat 采样数据</p></div></Transition></section>
+      <section v-if="backupData" class="track backup-track"><button class="track-toggle" @click="backupPingExpanded = !backupPingExpanded"><b>备用管理 IP · 通断状态</b><span>{{ backupPingExpanded ? '收起' : '展开' }}</span></button><Transition name="chart-collapse"><div v-if="backupPingExpanded" class="track-body"><div class="heartbeat-stats">{{ heartbeatWindowSummary(backupHeartbeatStats) }}</div><MrMonitoringChart mode="heartbeat" :data="backupData" :start="fullStart" :end="fullEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="cursorTime" @viewport-change="changeViewport" @cursor-change="updateCursor" /><p v-if="!backupData.series.points.length" class="empty">当前时间范围没有 Heartbeat 采样数据</p></div></Transition></section>
       <el-button v-if="!quickLoaded" :loading="quickLoading" @click="queryQuickPing">加载归档 Quick Ping</el-button>
       <el-alert v-if="quickError" :title="quickError" type="error" :closable="false" />
       <p v-if="quickLoaded && !primaryQuickRows.length && !backupQuickRows.length" class="empty">所选 MR 和时间范围没有专用 Quick Ping 历史记录。</p>

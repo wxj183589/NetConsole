@@ -60,6 +60,39 @@ def _engine(*ips: str) -> HeartbeatStateEngine:
     return engine
 
 
+def test_resident_heartbeat_requires_three_failures_per_address_and_recovers_once() -> None:
+    primary, backup = "192.0.2.1", "192.0.2.2"
+    engine = _engine(primary, backup)
+    engine.offline_failures = 3
+    engine.recovery_successes = 1
+    engine.record_cycle("mr-1", {primary: True, backup: True}, at=_at(0))
+    for second in (1, 2):
+        engine.record_cycle("mr-1", {primary: False, backup: True}, at=_at(second))
+        ip, other = engine.snapshot("mr-1").ip_states
+        assert (ip.connection_state, ip.consecutive_failures) == ("PACKET_LOSS", second)
+        assert other.connection_state == "ONLINE"
+    engine.record_cycle("mr-1", {primary: False, backup: False}, at=_at(3))
+    assert engine.snapshot("mr-1").ip_states[0].connection_state == "OFFLINE"
+    assert engine.snapshot("mr-1").status == "OFFLINE_PENDING"
+    for second in (4, 5):
+        engine.record_cycle("mr-1", {primary: False, backup: False}, at=_at(second))
+    assert engine.snapshot("mr-1").status == "OFFLINE"
+
+    transitions = engine.record_cycle("mr-1", {primary: True, backup: False}, at=_at(6))
+    snapshot = engine.snapshot("mr-1")
+    assert snapshot.status == "ONLINE"
+    assert snapshot.ip_states[0].connection_state == "RECOVERED"
+    assert snapshot.ip_states[0].lost_count == 5
+    assert snapshot.ip_states[1].connection_state == "OFFLINE"
+    assert [row.event_type for row in transitions] == ["mr_recovered"]
+
+    engine.set_engine_state("STOPPED", at=_at(7))
+    assert all(ip.connection_state == "UNKNOWN" for ip in engine.snapshot("mr-1").ip_states)
+    engine.set_engine_state("RUNNING", at=_at(20))
+    engine.record_cycle("mr-1", {primary: False, backup: False}, at=_at(21))
+    assert [ip.consecutive_failures for ip in engine.snapshot("mr-1").ip_states] == [1, 1]
+
+
 def test_arriving_probe_cannot_bridge_a_sampler_pause() -> None:
     for live in (False, True):
         engine = _engine("192.0.2.1")
@@ -89,6 +122,22 @@ def test_reconfigured_address_and_duplicate_ip_fail_closed() -> None:
     ])
     assert engine.snapshot("mr-1").ip_states == ()
     assert [state.ip for state in engine.snapshot("mr-2").ip_states] == ["192.0.2.3"]
+
+
+def test_stale_backup_does_not_clear_primary_failure_streak() -> None:
+    primary, backup = "192.0.2.1", "192.0.2.2"
+    engine = _engine(primary, backup)
+    engine.offline_failures = 3
+    engine.record_cycle("mr-1", {primary: True, backup: True}, at=_at(0))
+    for second in (5, 6, 7):
+        engine.record_observation("mr-1", HeartbeatIpObservation(primary, False), at=_at(second))
+        engine.evaluate(at=_at(second))
+    snapshot = engine.snapshot("mr-1")
+    addresses = {state.ip: state for state in snapshot.ip_states}
+    assert addresses[primary].consecutive_failures == 3
+    assert addresses[primary].connection_state == "OFFLINE"
+    assert addresses[backup].connection_state == "UNKNOWN"
+    assert snapshot.status == "UNKNOWN"
 
 
 def test_train_membership_reconciliation_removes_departed_endpoint() -> None:

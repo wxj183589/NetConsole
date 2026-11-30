@@ -1,3 +1,5 @@
+import type { GroundPingSample } from '../../types/groundUnattended'
+
 export type PingChartStatus = 'SUCCESS' | 'TIMEOUT' | 'PACKET_LOSS' | 'UNREACHABLE' | 'ERROR' | 'NOT_SCHEDULED' | 'UNKNOWN'
 
 export const PING_CHART_COLORS = {
@@ -77,6 +79,62 @@ export function heartbeatStatusStatistics(samples: Array<Record<string, unknown>
   })
   const valid = success + failure
   return { success, failure, unknown, valid, connectivityRate: valid ? success / valid * 100 : null }
+}
+
+export function heartbeatWindowStatistics(samples: GroundPingSample[], start: string, end: string) {
+  const first = Date.parse(start), last = Date.parse(end)
+  const rows = samples.filter((row) => {
+    const time = Date.parse(row.ts)
+    return (!Number.isFinite(first) || time >= first) && (!Number.isFinite(last) || time <= last)
+  }).sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts))
+  let success = 0, failure = 0, unknown = 0
+  const offlineIntervals: Array<{ start: string; end: string | null }> = []
+  let averageTotal = 0, rttCount = 0, maxRtt: number | null = null, recoveries = 0
+  let open: typeof offlineIntervals[number] | undefined
+  for (const row of rows) {
+    const status = heartbeatPointValues(row as unknown as Record<string, unknown>).status
+    if (status === 'SUCCESS') success++
+    else if (isPingFailureStatus(status)) failure++
+    else unknown++
+    if (status === 'SUCCESS' && row.rtt_ms != null && Number.isFinite(row.rtt_ms)) {
+      averageTotal += row.rtt_ms
+      rttCount++
+      maxRtt = Math.max(maxRtt ?? row.rtt_ms, row.rtt_ms)
+    }
+    if (row.connection_state === 'OFFLINE') {
+      if (!open) {
+        open = { start: row.ts, end: null }
+        offlineIntervals.push(open)
+      }
+    } else if (open && row.connection_state) {
+      open.end = row.ts
+      open = undefined
+    }
+    if (row.connection_state === 'RECOVERED') recoveries++
+  }
+  const latest = rows.at(-1)
+  return {
+    success, failure, unknown, offlineIntervals, recoveries, maxRtt,
+    connectivityRate: success + failure ? success / (success + failure) * 100 : null,
+    averageRtt: rttCount ? averageTotal / rttCount : null,
+    consecutiveFailures: latest?.consecutive_failures ?? null,
+    state: latest?.connection_state || 'UNKNOWN',
+  }
+}
+
+export function heartbeatWindowSummary(stats: ReturnType<typeof heartbeatWindowStatistics>): string {
+  const states: Record<string, string> = { ONLINE: '在线', PACKET_LOSS: '丢包', OFFLINE: '离线', RECOVERED: '已恢复', UNKNOWN: '未知' }
+  const duration = (value: number | null) => value == null ? '—' : `${value.toFixed(2)} ms`
+  const latestOffline = stats.offlineIntervals.at(-1)
+  const offlineRange = latestOffline
+    ? `（最近 ${new Date(latestOffline.start).toLocaleTimeString()} → ${latestOffline.end ? new Date(latestOffline.end).toLocaleTimeString() : '结束未记录'}）`
+    : ''
+  return [
+    states[stats.state], `成功 ${stats.success}`, `失败 ${stats.failure}`,
+    `连续失败 ${stats.consecutiveFailures ?? '—'}`, `离线区间 ${stats.offlineIntervals.length}${offlineRange}`, `恢复 ${stats.recoveries}`,
+    `连通率 ${stats.connectivityRate == null ? '—' : `${stats.connectivityRate.toFixed(2)}%`}`,
+    `平均 RTT ${duration(stats.averageRtt)}`, `最大 RTT ${duration(stats.maxRtt)}`,
+  ].join(' · ')
 }
 
 function escape(value: unknown): string {
