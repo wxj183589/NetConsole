@@ -139,7 +139,7 @@ async function searchHistory(): Promise<void> { historyPage.value = 1; await ref
 
 async function loadSamples(next = false): Promise<void> {
   const run = selected.value
-  if (!run || !sampleTarget.value || (next && sampleTarget.value === ALL_SAMPLE_TARGET)) return
+  if (!run || !sampleTarget.value || (next && (!sampleCursor.value || sampleTarget.value === ALL_SAMPLE_TARGET))) return
   const current = ++sampleGeneration
   sampleController?.abort()
   const request = new AbortController()
@@ -172,12 +172,13 @@ async function loadSamples(next = false): Promise<void> {
         target_ip: target.target_ip, ...bounds, limit: Math.max(1, Math.floor(1000 / compareTargets.length)), cursor: '',
       }, { signal: request.signal })))
       : await fetchSamples(next ? sampleCursor.value : '')
-    if (!Array.isArray(result) && !next && targetIp !== ALL_SAMPLE_TARGET && !isRunning(run) && bounds.start_time && bounds.end_time) {
+    if (!Array.isArray(result) && targetIp !== ALL_SAMPLE_TARGET && !isRunning(run) && bounds.start_time && bounds.end_time) {
       // A stored segment can spend a scan page reaching the requested window.
       // Keep the first populated page and its cursor for normal pagination.
-      const visitedCursors = new Set<string>()
+      const initialCursor = next ? sampleCursor.value : ''
+      const visitedCursors = new Set([initialCursor])
       while (current === sampleGeneration && !request.signal.aborted
-        && visitedCursors.size < MAX_EMPTY_HISTORY_SCAN_PAGES - 1
+        && visitedCursors.size < MAX_EMPTY_HISTORY_SCAN_PAGES
         && !result.items.length && result.scan_budget_exhausted && result.next_cursor
         && !visitedCursors.has(result.next_cursor)) {
         const cursor = result.next_cursor
@@ -196,12 +197,14 @@ async function loadSamples(next = false): Promise<void> {
       sampleCursor.value = ''
       sampleBudgetExhausted.value = result.some((page) => page.scan_budget_exhausted) || compareTargets.length < run.targets.length
     } else {
-      sampleRows.value = result.items
-      sampleSecondLossBuckets.value = mergeSecondLossBuckets(result.second_loss_buckets || [])
       sampleCursor.value = result.next_cursor
       sampleBudgetExhausted.value = result.scan_budget_exhausted
+      if (!next || result.items.length) {
+        sampleRows.value = result.items
+        sampleSecondLossBuckets.value = mergeSecondLossBuckets(result.second_loss_buckets || [])
+        if (next) samplePage.value += 1
+      }
     }
-    if (next) samplePage.value += 1
     sampleError.value = ''
   } catch (reason) {
     if (current === sampleGeneration && !request.signal.aborted) sampleError.value = reason instanceof Error ? reason.message : String(reason)

@@ -42,28 +42,6 @@ def _export_rows(payload, should_cancel):
             stamp is not None and (start is None or stamp >= start) and (end is None or stamp <= end)
         )
 
-    if kind == "quick_ping":
-        run = repository.get_quick_ping_run(run_id) or {}
-        if run.get("state") in {"RUNNING", "STOPPING"}:
-            raise ValueError("Quick Ping 运行结束后可导出原始记录")
-        sources = ((relative, {}) for relative in dict.fromkeys(run.get("segment_paths") or []))
-        time_key = "received_at"
-    else:
-        ping_files = [
-            row for row in repository.list_raw_files_for_run(run_id)
-            if row["data_type"] == "ping"
-            and (not filters.get("mr_id") or row["device_uuid"] == filters["mr_id"])
-            and (not filters.get("train_id") or row["train_id"] == filters["train_id"])
-        ]
-        if not ping_files and kind == "heartbeat" and run_id != HEARTBEAT_STREAM_ID and start and end:
-            run = repository.get_run(run_id) or {}
-            run_start = _parse_time(run.get("actual_started_at") or run.get("scheduled_start_at") or "")
-            run_end = _parse_time(run.get("actual_ended_at") or run.get("scheduled_end_at") or "")
-            if run_start and run_end and run_start <= start <= end <= run_end:
-                ping_files = repository.list_raw_files_for_run(HEARTBEAT_STREAM_ID)
-        sources = ((str(row["relative_path"]), row) for row in ping_files if row["data_type"] == "ping")
-        time_key = "ts"
-
     def read_lines(relative, registered):
         if registered.get("archive_status") == "ARCHIVED":
             inspection = stream.archive_reader.inspect_run(str(registered["run_id"]))
@@ -135,6 +113,28 @@ def _export_rows(payload, should_cancel):
                     details.update(raw_payload_base64=raw, raw_status="AVAILABLE")
                 yield row
         return
+
+    if kind == "quick_ping":
+        run = repository.get_quick_ping_run(run_id) or {}
+        if run.get("state") in {"RUNNING", "STOPPING"}:
+            raise ValueError("Quick Ping 运行结束后可导出原始记录")
+        sources = ((relative, {}) for relative in dict.fromkeys(run.get("segment_paths") or []))
+        time_key = "received_at"
+    else:
+        ping_files = [
+            row for row in repository.list_raw_files_for_run(run_id)
+            if row["data_type"] == "ping"
+            and (not filters.get("mr_id") or row["device_uuid"] == filters["mr_id"])
+            and (not filters.get("train_id") or row["train_id"] == filters["train_id"])
+        ]
+        if not ping_files and kind == "heartbeat" and run_id != HEARTBEAT_STREAM_ID and start and end:
+            run = repository.get_run(run_id) or {}
+            run_start = _parse_time(run.get("actual_started_at") or run.get("scheduled_start_at") or "")
+            run_end = _parse_time(run.get("actual_ended_at") or run.get("scheduled_end_at") or "")
+            if run_start and run_end and run_start <= start <= end <= run_end:
+                ping_files = repository.list_raw_files_for_run(HEARTBEAT_STREAM_ID)
+        sources = ((str(row["relative_path"]), row) for row in ping_files if row["data_type"] == "ping")
+        time_key = "ts"
 
     for relative, registered in sources:
         file_start = _parse_time(str(registered.get("start_time") or ""))
