@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import json
 import os
 from hashlib import sha256
+from itertools import islice
 from pathlib import Path
 from time import monotonic
 from typing import Literal
@@ -553,9 +554,14 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
 
     results: dict[str, dict[str, object]] = {}
     counts = dict.fromkeys(("success", "failed", "partial", "skipped"), 0)
+    context.check_cancelled()
     context.progress(kind, 0, len(ids), DEVICE_TASK_LABELS[kind])
+    remaining_ids = iter(ids)
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
-        pending = {executor.submit(collect, device_uuid): device_uuid for device_uuid in ids}
+        pending = {
+            executor.submit(collect, device_uuid): device_uuid
+            for device_uuid in islice(remaining_ids, concurrency)
+        }
         while pending:
             context.check_cancelled()
             done, _remaining = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
@@ -570,6 +576,9 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
                     success_count=counts["success"], failed_count=counts["failed"],
                     partial_count=counts["partial"], skipped_count=counts["skipped"],
                 )
+            for device_uuid in islice(remaining_ids, concurrency - len(pending)):
+                context.check_cancelled()
+                pending[executor.submit(collect, device_uuid)] = device_uuid
     if counts["success"] == len(ids):
         business_status = "SUCCESS"
     elif counts["success"] or counts["partial"]:

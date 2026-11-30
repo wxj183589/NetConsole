@@ -34,6 +34,7 @@ from netconsole.services.config_text import (
     has_complete_config_body,
     structure_diff,
 )
+from netconsole.services.job_center.job_context import BackgroundTaskCancelled
 from netconsole.services.netmiko_connection import safe_send_command, sanitize_sensitive_text
 
 
@@ -139,7 +140,13 @@ class ConfigLifecycleService:
             app_logger.log_error("CONFIG_SAVE_FAILED", self._detail(device, error=message, raw_log_path=raw_log_file))
             return ConfigOperationResult(False, str(device.device_uuid), timestamp, [], raw_log_path=str(raw_log_file), error_message=message)
 
-    def fetch_configs(self, device: Device) -> ConfigOperationResult:
+    def fetch_configs(
+        self,
+        device: Device,
+        *,
+        check_cancelled: Callable[[], None] | None = None,
+        command_timeout: int | None = None,
+    ) -> ConfigOperationResult:
         device.ensure_device_uuid()
         timestamp = snapshot_timestamp()
         collect_uuid = str(uuid4())
@@ -147,14 +154,22 @@ class ConfigLifecycleService:
         command_results: list[dict[str, object]] = []
         protocol = ""
         try:
-            command_guard.validate_command_list([SCREEN_LENGTH_COMMAND, RUNNING_COMMAND, SAVED_COMMAND], CONFIG_CONTEXT)
+            commands = (SCREEN_LENGTH_COMMAND, RUNNING_COMMAND, SAVED_COMMAND)
+            command_guard.validate_command_list(commands, CONFIG_CONTEXT)
+
             def operation(connection, target):
                 nonlocal protocol
                 protocol = target.protocol
-                screen_result = self._run_command(connection, SCREEN_LENGTH_COMMAND, device)
-                running = self._run_command(connection, RUNNING_COMMAND, device, read_timeout=180)
-                saved = self._run_command(connection, SAVED_COMMAND, device, read_timeout=180)
-                return screen_result, running, saved
+                for command in commands:
+                    if check_cancelled is not None:
+                        check_cancelled()
+                    default_timeout = 60 if command == SCREEN_LENGTH_COMMAND else 180
+                    result = self._run_command(
+                        connection, command, device, read_timeout=command_timeout or default_timeout,
+                    )
+                    command_results.append(result)
+                    if not result["success"]:
+                        break
 
             with netmiko_connection.ssh_connection_context(
                 "config_lifecycle",
@@ -163,14 +178,13 @@ class ConfigLifecycleService:
                 paths=self.paths,
                 site_id=self.site_name,
             ):
-                screen_result, running_result, saved_result = netmiko_connection.run_netmiko_with_retry(device, operation)
-            command_results.append(screen_result)
-            command_results.extend([running_result, saved_result])
-            self._write_raw_log(raw_log_file, device, timestamp, protocol, command_results)
-            if not bool(running_result["success"]) or not bool(saved_result["success"]):
-                message = "; ".join(str(item.get("error_message") or item["command"]) for item in (running_result, saved_result) if not bool(item["success"]))
-                app_logger.log_error("CONFIG_FETCH_FAILED", self._detail(device, error=message, raw_log_path=raw_log_file))
-                return ConfigOperationResult(False, str(device.device_uuid), timestamp, [], raw_log_path=str(raw_log_file), error_message=message)
+                netmiko_connection.run_netmiko_with_retry(device, operation, check_cancelled=check_cancelled)
+            if check_cancelled is not None:
+                check_cancelled()
+            if not command_results[-1]["success"]:
+                failed = command_results[-1]
+                raise RuntimeError(str(failed.get("error_message") or failed["command"]))
+            _, running_result, saved_result = command_results
             relative_raw_log_path = self._relative_to_site(raw_log_file)
             running_output = str(running_result["output"])
             saved_output = str(saved_result["output"])
@@ -178,13 +192,20 @@ class ConfigLifecycleService:
             clean_saved = self._snapshot_body_text(device, "saved", saved_output)
             if not clean_running.strip() or not clean_saved.strip():
                 raise ValueError("配置采集返回空内容")
+            diff = compare_config_text(clean_running, clean_saved)
+            if check_cancelled is not None:
+                check_cancelled()
+            self._write_raw_log(raw_log_file, device, timestamp, protocol, command_results)
+            if check_cancelled is not None:
+                check_cancelled()
             running_snapshot = self._record_collected_snapshot(device, "running", timestamp, clean_running, relative_raw_log_path)
             saved_snapshot = self._record_collected_snapshot(device, "saved", timestamp, clean_saved, relative_raw_log_path)
-            diff = compare_config_text(clean_running, clean_saved)
             diff_snapshot = self._record_collected_snapshot(device, "diff", timestamp, diff.raw_diff, relative_raw_log_path)
             warning_message = "配置正文裁剪失败，已保留原始输出用于排查" if not (has_complete_config_body(running_output) and has_complete_config_body(saved_output)) else None
             app_logger.log_info("CONFIG_FETCH_SUCCESS", self._detail(device, raw_log_path=raw_log_file))
             return ConfigOperationResult(True, str(device.device_uuid), timestamp, [running_snapshot, saved_snapshot, diff_snapshot], diff, str(raw_log_file), warning_message=warning_message)
+        except BackgroundTaskCancelled:
+            raise
         except Exception as exc:
             message = sanitize_sensitive_text(str(exc), device)
             self._write_raw_log(raw_log_file, device, timestamp, protocol, command_results, message)
