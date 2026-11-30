@@ -522,6 +522,8 @@ def _prepare_runtime_restart(app: FastAPI, ticket: str) -> dict[str, object]:
             return {**snapshot, "ready": False, "reason": "active_tasks"}
         if snapshot["active_sessions"]:
             return {**snapshot, "ready": False, "reason": "active_sessions"}
+        if snapshot.get("sqlite_pending"):
+            return {**snapshot, "ready": False, "reason": "ground_sqlite_pending"}
         ready = state.accepting_work
         return {**snapshot, "ready": ready, "reason": "" if ready else "runtime_unavailable"}
     except Exception:

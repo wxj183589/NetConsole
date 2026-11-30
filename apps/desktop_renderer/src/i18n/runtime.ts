@@ -231,6 +231,8 @@ const en: Record<string, string> = {
   'restart.now': 'Restart now', 'restart.pending': 'Waiting for idle', 'restart.confirm': 'Close and restart NetConsole?',
   'restart.load_failed': 'Unable to load restart settings', 'restart.save_failed': 'Unable to save restart settings',
   'restart.failed': 'NetConsole could not restart',
+  'restart.restarting': 'Restarting safely', 'restart.last': 'Last restart',
+  'restart.result.recovered': 'Recovered', 'restart.result.failed': 'Incomplete', 'restart.result.skipped': 'Skipped',
   'settings.defaults': 'Restore form defaults', 'settings.cancel': 'Cancel changes',
   'settings.appearance': 'Appearance', 'settings.tools': 'Tool paths',
   'settings.network_test_components': 'Network test components', 'settings.terminal': 'External terminal',

@@ -398,6 +398,7 @@ export const UI_PREFERENCE_KEYS = Object.freeze([
   'console.sftp-download-directory',
   'desktop.close-to-tray',
   'desktop.daily-restart',
+  'desktop.daily-restart-result',
   'mesh-analysis-rssi.layout-mode',
   'mesh-analysis-rssi.compare-split-ratio',
   'mesh-analysis-rssi.show-switch-lines',
@@ -432,9 +433,16 @@ export interface DailyRestartSettings {
   time: string
 }
 
+export interface DailyRestartResult {
+  at: string
+  outcome: 'recovered' | 'failed' | 'skipped'
+}
+
 export interface DailyRestartState extends DailyRestartSettings {
   nextRestartAt: string | null
   pending: boolean
+  restarting: boolean
+  lastResult: DailyRestartResult | null
 }
 
 export interface NetConsoleDesktopBridge {

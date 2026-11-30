@@ -344,7 +344,9 @@ function validateWorkspaceId(value: unknown, label: string): string {
 }
 
 export function validateUiPreferenceKey(value: unknown): UiPreferenceKey {
-  if (value === 'desktop.daily-restart') throw new TypeError('restart settings are managed by Main')
+  if (value === 'desktop.daily-restart' || value === 'desktop.daily-restart-result') {
+    throw new TypeError('restart settings and results are managed by Main')
+  }
   if (value === 'console.sftp-download-directory') throw new TypeError('SFTP directory is private to Main')
   if (!UI_PREFERENCE_KEYS.includes(value as UiPreferenceKey)) throw new TypeError('UI preference key is invalid')
   return value as UiPreferenceKey

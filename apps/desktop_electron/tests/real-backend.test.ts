@@ -160,7 +160,17 @@ describe('real Python backend integration', () => {
       expect(new URL(runtime.baseUrl).port).not.toBe('8000')
       expect(logs.join('\n')).not.toContain(runtime.apiToken)
 
-      await manager.stop()
+      const reservation = await vi.waitFor(async () => {
+        const result = await manager.prepareRestart()
+        expect(result.ready, result.reason).toBe(true)
+        return result
+      }, { timeout: 5_000, interval: 100 })
+      await manager.stop({ ticket: reservation.ticket, reason: 'manual_restart' })
+      expect(manager.isOwnedProcessAlive()).toBe(false)
+      await expect(fetch(`${runtime.baseUrl}/api/health`, {
+        signal: AbortSignal.timeout(1_000),
+      })).rejects.toThrow()
+
       const restartedRuntime = await manager.start()
       expect(restartedRuntime.apiToken).not.toBe(runtime.apiToken)
       await vi.waitFor(() => expect(getRuntimeConfig()).toMatchObject({
