@@ -1,5 +1,7 @@
 # 工作台回归矩阵
 
+最新本轮证据见[阶段报告](PHASE_UI_1_REPORT.md)。此前轮次结果保留如下。
+
 | 范围 | 最新状态 | 验证 |
 | --- | --- | --- |
 | Shell、设备、AC、任务 | PASS | Renderer 定向 133 项，TypeScript 通过 |

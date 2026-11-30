@@ -709,7 +709,7 @@ function handleClosed(): void {
           class="detail-alert"
         />
 
-        <el-descriptions :column="2" border>
+        <el-descriptions :column="props.inline ? 1 : 2" border>
           <el-descriptions-item label="任务类型">{{ store.selected.type }}</el-descriptions-item>
           <el-descriptions-item label="状态 / 阶段">{{ store.selected.lifecycle_status || store.selected.status }} / {{ store.selected.phase || '--' }}</el-descriptions-item>
           <el-descriptions-item v-if="selectedBusinessStatus" :label="t('job_center.business_result.label', '业务结果')">{{ businessStatusLabel }}</el-descriptions-item>
@@ -720,7 +720,7 @@ function handleClosed(): void {
             <el-descriptions-item v-if="tracksideConcurrencySummary.platformLimit !== null" :label="t('job_center.concurrency.platform_limit', '平台安全上限')">{{ tracksideConcurrencySummary.platformLimit }}</el-descriptions-item>
             <el-descriptions-item v-if="tracksideConcurrencySummary.fitApEffective !== null" :label="t('job_center.concurrency.fit_ap_effective', 'FIT-AP 实际并发')">{{ tracksideConcurrencySummary.fitApEffective }}</el-descriptions-item>
           </template>
-          <el-descriptions-item v-if="selectedPrimaryFailureReason" :label="t('job_center.business_result.primary_failure_reason', '主要失败原因')" :span="2">{{ selectedPrimaryFailureReason }}</el-descriptions-item>
+          <el-descriptions-item v-if="selectedPrimaryFailureReason" :label="t('job_center.business_result.primary_failure_reason', '主要失败原因')" :span="props.inline ? 1 : 2">{{ selectedPrimaryFailureReason }}</el-descriptions-item>
           <el-descriptions-item label="进度">
             {{ selectedResident ? residentProgressLabel(store.selected) : `${store.selected.progress}%` }}
           </el-descriptions-item>
@@ -752,7 +752,7 @@ function handleClosed(): void {
             <el-descriptions-item label="Worker 退出码">{{ selectedDetails.worker_exit_code ?? '--' }}</el-descriptions-item>
             <el-descriptions-item label="数据是否已持久化">{{ selectedDetails.data_persisted === true ? '是' : selectedDetails.data_persisted === false ? '否' : '未知' }}</el-descriptions-item>
           </template>
-          <el-descriptions-item label="Session ID" :span="2"><code>{{ store.selected.session_id || '--' }}</code></el-descriptions-item>
+          <el-descriptions-item label="Session ID" :span="props.inline ? 1 : 2"><code>{{ store.selected.session_id || '--' }}</code></el-descriptions-item>
           <template v-if="store.selected.type === 'ac_mesh_link_refresh'">
             <el-descriptions-item label="Mesh-Link 快照 ID">{{ store.selected.snapshot_id ?? '--' }}</el-descriptions-item>
             <el-descriptions-item label="链路记录数">{{ store.selected.records_count ?? '--' }}</el-descriptions-item>
@@ -779,7 +779,7 @@ function handleClosed(): void {
               {{ stringDetail('latest_snapshot_id') }} · {{ numberDetail('latest_snapshot_record_count') }} 条
             </el-descriptions-item>
             <el-descriptions-item label="心跳">{{ formatTaskDateTime(stringDetail('heartbeat_at', '')) }}</el-descriptions-item>
-            <el-descriptions-item v-if="selectedDetails.last_error_message" label="最近异常" :span="2">
+            <el-descriptions-item v-if="selectedDetails.last_error_message" label="最近异常" :span="props.inline ? 1 : 2">
               {{ stringDetail('last_error_message') }}
             </el-descriptions-item>
           </template>
@@ -962,6 +962,8 @@ function handleClosed(): void {
 .detail-heading h2, .log-heading h3 { margin: 0; }
 .detail-heading p, .log-heading p { margin: 5px 0 0; color: var(--nc-text-secondary); font-size: 12px; }
 .detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+.task-inline-context .task-detail-content { overflow-wrap: anywhere; }
+.task-inline-context .detail-heading { flex-wrap: wrap; gap: 8px; }
 .detail-status { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .detail-status strong { color: var(--nc-text-primary); font-size: 13px; }
 .detail-alert { margin: 0 0 15px; }

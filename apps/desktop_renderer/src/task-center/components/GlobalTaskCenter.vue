@@ -95,6 +95,8 @@ const drawerTasks = computed(() => {
     .slice(0, 12)
 })
 const drawerFilterOptions = computed(() => [
+  { label: t('shell.task_running', '运行中'), value: 'running' },
+  { label: t('shell.task_queued', '等待'), value: 'queued' },
   { label:t('shell.task_success', '成功'), value:'success' },
   { label:t('shell.task_failed', '失败'), value:'failed' },
   { label: t('job_center.filter.all', '全部'), value: 'all' },
@@ -694,6 +696,7 @@ function terminalTitle(task: TaskItem, kind: 'success' | 'warning' | 'failure'):
 
     <el-drawer
       v-model="drawerVisible"
+      append-to-body
       size="min(520px, 96vw)"
       class="task-center-drawer"
       data-testid="task-center-drawer"
@@ -701,7 +704,7 @@ function terminalTitle(task: TaskItem, kind: 'success' | 'warning' | 'failure'):
       <template #header>
         <div class="task-drawer-header">
           <strong>{{ t('job_center.title', '任务中心') }}</strong>
-          <el-dropdown trigger="click" :disabled="cleanupBusy" @command="cleanupHistory">
+          <el-dropdown trigger="click" role="menu" :disabled="cleanupBusy" @command="cleanupHistory">
             <el-button :icon="Delete" :loading="cleanupBusy" :disabled="cleanupBusy">
               {{ t('job_center.cleanup.label', '清理') }}
             </el-button>
@@ -758,10 +761,10 @@ function terminalTitle(task: TaskItem, kind: 'success' | 'warning' | 'failure'):
             <el-tag :type="task.has_warning ? 'warning' : taskStatusType(task.status)" size="small">
               {{ task.business_status === 'PARTIAL_SUCCESS' ? '部分成功' : taskStatusLabel(task.status) }}
             </el-tag>
-            <el-dropdown trigger="click" @command="(command: string) => handleTaskMenu(command, task)">
-              <el-tooltip :content="t('job_center.action.menu', '任务操作')" placement="top">
-                <el-button text circle :icon="MoreFilled" :aria-label="t('job_center.action.menu', '任务操作')" />
-              </el-tooltip>
+            <el-dropdown trigger="click" role="menu" @command="(command: string) => handleTaskMenu(command, task)">
+              <el-button text circle :icon="MoreFilled"
+                :title="t('job_center.action.menu', '任务操作')"
+                :aria-label="t('job_center.action.menu', '任务操作')" />
               <template #dropdown>
                 <el-dropdown-menu>
                   <el-dropdown-item command="detail" :icon="View">{{ t('job_center.action.details', '查看详情') }}</el-dropdown-item>
@@ -824,6 +827,7 @@ function terminalTitle(task: TaskItem, kind: 'success' | 'warning' | 'failure'):
 
     <TaskDetailDrawer
       v-model="detailVisible"
+      :inline="statusBar"
       :task-id="detailTaskId"
       :source="detailSource"
       @load-error="handleDetailLoadError"
@@ -872,6 +876,16 @@ function terminalTitle(task: TaskItem, kind: 'success' | 'warning' | 'failure'):
 .task-status-counts { display: flex; flex-wrap: wrap; gap: 2px; }
 .task-status-counts button { color: inherit; font: inherit; border: 0; background: transparent; cursor: pointer; padding: 3px 6px; }
 .task-status-counts button:hover { color: var(--nc-text-active); background: var(--nc-bg-hover); }
+.global-task-center :deep(.task-inline-context) {
+  position: fixed;
+  inset-block: var(--nc-shell-header-height) 34px;
+  inset-inline-end: 0;
+  width: min(460px, 100vw);
+  z-index: 20;
+  box-shadow: var(--nc-shadow-sidebar);
+}
+.global-task-center :deep(.task-inline-context.compact) { width: 48px; }
+.global-task-center :deep(.task-inline-context .task-detail-content) { padding: 12px; }
 .global-task-center { flex: 0 0 auto; }
 .global-task-indicator { display: grid; width: 34px; height: 34px; padding: 0; place-items: center; border: 1px solid var(--nc-border-light); border-radius: 9px; background: var(--nc-bg-card); color: var(--nc-text-secondary); cursor: pointer; }
 .global-task-indicator:hover { border-color: var(--nc-primary); color: var(--nc-primary); }

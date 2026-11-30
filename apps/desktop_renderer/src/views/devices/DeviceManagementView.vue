@@ -114,7 +114,6 @@ interface TableSelectionController<Row> {
 }
 
 const emptyPage = (): DevicePage => ({ items: [], groups: [], categories: [], classification_catalog: { version: '', vendors: [] }, site_name: '', total: 0, page: 1, page_size: 50, total_pages: 1 })
-const DEVICE_TYPE_OPTIONS = ['AC', 'SW', 'FW', 'Route', 'Cloud-AP', 'FAT-AP', 'MR', 'Other'] as const
 const router = useRouter()
 const route = useRoute()
 const { confirm } = useConfirm()
@@ -1088,7 +1087,7 @@ const deviceContextMenuItems = computed<NcDataTableContextMenuItem<DeviceListIte
     key: 'external-terminal',
     label: '外部终端',
     action: ({ row }) => requestTerminal(row.device_uuid),
-    disabled: !desktopHost || !isFeatureEnabled('capability.devices.desktop_actions'),
+    disabled: !desktopHost.value || !isFeatureEnabled('capability.devices.desktop_actions'),
   },
   {
     key: 'delete',
@@ -1765,6 +1764,8 @@ function deviceTemplateSuggestedName(): string {
 }
 
 function safeExportFilePart(value: string): string {
+  // Windows filenames cannot contain ASCII control characters.
+  // eslint-disable-next-line no-control-regex
   return value.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim() || '当前局点'
 }
 

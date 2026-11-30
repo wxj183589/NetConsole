@@ -1,5 +1,26 @@
 # NetConsole Phase UI-1 验收报告
 
+## 最终收尾本轮记录
+
+本轮整体 **PARTIAL**。原始开发根完整备份至 `D:\NetConsoleData-ui1-backup-20261201`，再复制至独立验收根 `D:\NetConsoleData-ui1-acceptance`。复制各有 20,766 个文件，源目录与备份的 Robocopy 复核无增量。在验收副本重绑存储清单后，Electron 健康接口确认数据根为副本，后台采集状态为 `playback_only`。备份、复制日志和截图位于 Workspace 的 `reports/tests/ui-1`。
+
+| 项目 | 状态 | 本轮证据 |
+| --- | --- | --- |
+| 组织真实写入和持久化 | PASS | Electron 编辑节点并保存改名，刷新和完整重启后读取新名称。UID、历史名称和 5 台设备关联保留。经 Electron 已认证会话的业务 API 预览、确认、保存并回读建设阶段和收集参与状态。 |
+| 数据一致性和审计 | PASS | 样本原库 `devices.db` 和 `tasks.db` 的 SHA-256 等于备份。副本两库 `quick_check` 为 ok。读取到节点、组织资产及项目审计各 1、1、2 条。 |
+| 组织写入错误及删除预检 | PARTIAL | 本轮 Python 隔离测试覆盖显式确认、拒绝写入和删除预检。未在真实副本上执行删除或人为构造失败。 |
+| 设备 ContextPanel | PASS | 真实列表打开设备右栏，显示档案入口并关闭；两个内容区尺寸均有截图。 |
+| FIT-AP ContextPanel | PARTIAL | 首选 AC 没有资源，改选同一局点中存有 189 条资源的 AC。真实列表打开、关闭、切换 AP 和完整详情通过。公共详情仍按后端既有约定隐藏序列号，逐 AP 采集历史仍缺少可验证的任务关联。 |
+| 底栏入口与任务 ContextPanel | PASS | 修正 Element Plus 下拉菜单角色和触发器，任务抽屉挂载到窗口主体。真实 Electron 点击底栏成功统计，打开已有完成任务，右栏关闭通过。两个尺寸下任务右栏滚动内容宽度均为 449/449 px。 |
+| 运行、失败任务实机覆盖 | PARTIAL | 当前局点真实任务列表仅返回 COMPLETED、CANCELLED。Renderer 行为测试覆盖活跃与失败状态，本轮未从真实运行验证这两类样本。 |
+| 四类右栏双分辨率 | PASS | 组织、设备、AP 和任务分别生成 1920×1080 与 2560×1440 的真实 Electron 截图。以 `acceptance-*.png` 区分本轮证据。 |
+| Windows 跨显示器 DPI | BLOCKED_EXTERNAL_ENVIRONMENT | 保留单屏原生窗口验证记录。实际会话没有第二个可用显示器，系统显示配置保留。 |
+| 核心自动化 | PASS | TypeScript、修改范围 ESLint、Renderer 101 项、Python 48 项、Electron 3 项及 Electron TypeScript 通过。 |
+
+ESLint 对照 `28ecdb10` 的设备页和 AC 页。移除设备页未使用常量，修正桌面能力计算引用。两处 Windows 文件名过滤继续拒绝 ASCII 控制字符，按行记录规则例外。TypeScript 同时校验运行时名称引用。
+
+`PRODUCTION_DATA_MODIFIED=0`，`DATABASES_REMOVED=0`。按产品门槛，仍需补齐 FIT-AP 序列号和采集历史，以及真实运行和失败任务样本。UI-2 尚未启动。
+
 ## 收尾验证
 
 状态仍为 **PARTIAL**。设备列表的详情入口读取当前真实列表记录，显示地址、连接状态、分组、工程归属和最近采集任务，并保留档案导航。FIT-AP 详情沿用现有查询和 LLDP 数据，以 AC 和 AP ID 核对选中对象。任务页右栏复用任务详情、日志和结果组件，底栏沿用当前任务抽屉。窄窗口的二级导航可以手动展开。

@@ -530,6 +530,8 @@ function display(value: unknown): string {
 }
 
 function safeExportPart(value: string): string {
+  // Windows filenames cannot contain ASCII control characters.
+  // eslint-disable-next-line no-control-regex
   return value.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim() || 'AC'
 }
 
