@@ -7,7 +7,7 @@
 ## 页面入口
 
 - `DeviceManagementView.vue`：设备台账、筛选、批量选择和档案跳转入口。
-- `DeviceArchiveListView.vue`：`/devices/archive` 档案索引，复用设备管理的分页查询。
+- `DeviceArchiveListView.vue`：`/devices/archive` 档案索引，与设备管理共用 `DeviceGroupPanel.vue`、分组统计和设备分页接口。搜索、分组及排序由当前局点服务端处理。列表返回时恢复本局点查询，切换局点重置。设备名称按 UUID 打开档案，分组写入仍由设备管理完成。
 - `DeviceDetailView.vue`：`/devices/:deviceId` 技术档案路由，使用现有 `DeviceDetailPanel.vue`。
 
 档案和设备管理复用设备 API 与 DTO。Renderer 只负责布局、筛选、分页、展示和轻量交互，不识别设备版本、不判断设备能力、不选择设备命令，也不直接访问 SQLite、SSH、Agent 或 Electron Main。

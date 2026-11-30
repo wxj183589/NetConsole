@@ -2,7 +2,8 @@
 import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElButton, ElMessage, ElNotification } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
-import { Connection, Delete, Edit, FolderOpened, Grid, Hide, MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
+import { Connection, Delete, Edit, Hide, MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
+import DeviceGroupPanel from './DeviceGroupPanel.vue'
 
 import { ApiRequestError } from '../../api/client'
 import { isFeatureEnabled } from '../../features'
@@ -130,7 +131,6 @@ const error = ref('')
 const pageData = ref<DevicePage>(emptyPage())
 const groupCounts = ref<DeviceGroup[]>([])
 const groupTotals = ref<{ total: number; ungrouped: number } | null>(null)
-const groupsExpanded = ref(true)
 let deviceRequestGeneration = 0
 const detail = ref<DeviceEditProfileResponse | null>(null)
 const editingDeviceUuid = ref('')
@@ -571,7 +571,18 @@ watch(filters, (state) => {
 watch(filterReloadKey, () => {
   if (!queryStateReady || !activeSiteId.value || suppressFilterReload) return
   scheduleFilterReload()
-})
+}, { flush: 'sync' })
+
+function selectSidebarGroups(groups: string[]): void {
+  if (filterDebounceTimer !== null) {
+    clearTimeout(filterDebounceTimer)
+    filterDebounceTimer = null
+  }
+  suppressFilterReload = true
+  filters.group_values = groups
+  suppressFilterReload = false
+  void loadDevices(true)
+}
 
 onMounted(async () => {
   window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
@@ -584,6 +595,14 @@ onMounted(async () => {
     await router.replace({ query })
   }
 })
+
+watch(() => route.query.action, async (action) => {
+  if (route.name !== 'device-management' || action !== 'manage-groups') return
+  if (isFeatureEnabled('capability.devices.write')) groupVisible.value = true
+  const query = { ...route.query }
+  delete query.action
+  await router.replace({ query })
+}, { immediate: true })
 
 onBeforeUnmount(() => {
   componentActive = false
@@ -2048,12 +2067,11 @@ function deviceListErrorMessage(cause: unknown): string {
     </div>
 
     <div class="device-workspace">
-      <aside class="content-card device-groups" aria-label="设备分组">
-        <div class="device-groups-heading"><strong>设备分组</strong><el-button link :aria-expanded="groupsExpanded" @click="groupsExpanded = !groupsExpanded">{{ groupsExpanded ? '折叠' : '展开' }}</el-button><el-button link type="primary" :disabled="!isFeatureEnabled('capability.devices.write')" @click="groupVisible = true">管理</el-button></div>
-        <button type="button" :class="{ active: filters.group_values.length === 0 }" @click="filters.group_values = []; loadDevices(true)"><el-icon><Grid /></el-icon> 全部设备 <span v-if="groupTotals" title="当前局点全部设备，包含暂不参与调试的设备">({{ groupTotals.total }})</span></button>
-        <button v-if="groupsExpanded" type="button" :class="{ active: filters.group_values.length === 1 && filters.group_values[0] === '__ungrouped__' }" @click="filters.group_values = ['__ungrouped__']; loadDevices(true)"><el-icon><FolderOpened /></el-icon> 未分组 <span v-if="groupTotals" title="当前局点全部设备，包含暂不参与调试的设备">({{ groupTotals.ungrouped }})</span></button>
-        <template v-if="groupsExpanded"><button v-for="group in pageData.groups" :key="group.id" type="button" :class="{ active: filters.group_values.length === 1 && filters.group_values[0] === String(group.id) }" @click="filters.group_values = [String(group.id)]; loadDevices(true)"><el-icon><FolderOpened /></el-icon> {{ group.name }} <span v-if="groupCounts.find((item) => item.id === group.id)" title="当前局点全部设备，包含暂不参与调试的设备">({{ groupCounts.find((item) => item.id === group.id)?.device_count }})</span></button></template>
-      </aside>
+      <DeviceGroupPanel
+        :groups="pageData.groups" :counts="groupCounts" :totals="groupTotals" :selection="filters.group_values"
+        :manage-disabled="!isFeatureEnabled('capability.devices.write')"
+        @select="selectSidebarGroups" @manage="groupVisible = true"
+      />
       <div class="device-main">
     <div class="content-card action-bar">
       <el-button type="primary" :icon="Plus" :disabled="!isFeatureEnabled('capability.devices.write')" @click="openCreate">新增</el-button>
@@ -2494,10 +2512,6 @@ function deviceListErrorMessage(cause: unknown): string {
 <style scoped>
 .device-management { display: flex; width: 100%; height: 100%; max-width: none; min-width: 0; min-height: 0; flex-direction: column; margin: 0; overflow: hidden; }
 .device-workspace { display: flex; flex: 1; min-height: 0; gap: 12px; }
-.device-groups { flex: 0 0 200px; overflow: auto; padding: 12px; }
-.device-groups-heading { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
-.device-groups > button { display: block; width: 100%; padding: 8px 10px; border: 0; border-radius: 4px; text-align: left; background: transparent; color: var(--nc-text-primary); cursor: pointer; }
-.device-groups > button.active { color: var(--el-color-primary); background: var(--el-color-primary-light-9); }
 .device-main { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; }
 .page-heading, .detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
 .page-heading--compact { margin-bottom: 10px; }
@@ -2538,7 +2552,6 @@ function deviceListErrorMessage(cause: unknown): string {
 .device-table-host > .el-empty { flex: 1; }
 .device-table-host :deep(.el-table__header th.el-table__cell) { height: 56px; }
 .device-table-host :deep(.el-table__body td.el-table__cell) { height: 58px; }
-.device-groups > button .el-icon { color: var(--el-color-primary); vertical-align: middle; }
 .table-card :deep(.el-pagination) { justify-content: flex-end; padding: 14px 16px 0; }
 .table-card strong, .table-card small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .table-card small { margin-top: 4px; color: var(--nc-text-tertiary); }
@@ -2568,5 +2581,5 @@ function deviceListErrorMessage(cause: unknown): string {
 @media (max-width: 760px) { .import-options { grid-template-columns: 1fr; } }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 @media (max-width: 1280px) { .filter-core-row > .el-input { flex-basis: 220px; } }
-@media (max-width: 760px) { .device-workspace { flex-direction: column; } .device-groups { flex-basis: auto; max-height: 180px; } .device-management { height: auto; min-height: 100%; overflow: visible; } .table-card { min-height: 55dvh; flex: none; } .filters, .form-grid, .form-grid.two-columns, .export-scope-summary, .batch-classification-form { grid-template-columns: 1fr; } .page-heading { align-items: flex-start; } }
+@media (max-width: 760px) { .device-workspace { flex-direction: column; } .device-management { height: auto; min-height: 100%; overflow: visible; } .table-card { min-height: 55dvh; flex: none; } .filters, .form-grid, .form-grid.two-columns, .export-scope-summary, .batch-classification-form { grid-template-columns: 1fr; } .page-heading { align-items: flex-start; } }
 </style>
