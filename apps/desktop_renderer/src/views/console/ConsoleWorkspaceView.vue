@@ -18,6 +18,9 @@ import {
 } from '@element-plus/icons-vue'
 
 import TerminalPane from './TerminalPane.vue'
+import ConsoleContextMenu from './ConsoleContextMenu.vue'
+import TerminalPasteDialog from './TerminalPasteDialog.vue'
+import { activeSiteContext } from '../../stores/siteContext'
 import TerminalQuickConnectDialog from './TerminalQuickConnectDialog.vue'
 import TerminalSettingsDialog from './TerminalSettingsDialog.vue'
 import TerminalReplaySearch from './TerminalReplaySearch.vue'
@@ -27,11 +30,21 @@ import ConsoleCommandBar from './ConsoleCommandBar.vue'
 import { useConsoleWorkspace } from './useConsoleWorkspace'
 import { isFeatureEnabled } from '../../features'
 import { getPlatformAdapter } from '../../platform/runtime'
-import { describeTerminalPaste } from './terminalContextActions'
+import { deviceWebUrl } from './terminalContextActions'
 import { t } from '../../i18n/runtime'
 import { useRoute } from 'vue-router'
 import type { TerminalSyncRequest, TerminalSyncTarget } from '../../../../desktop_electron/src/shared/bridge'
 const props = withDefaults(defineProps<{ workspaceVisible?: boolean }>(), { workspaceVisible: true })
+async function openDeviceWeb(url: string) {
+  if (!url) return
+  try {
+    const result = await getPlatformAdapter().openExternalUrl(url)
+    if (result.success) return
+  } catch {
+    // The desktop bridge can also reject before invoking the system browser.
+  }
+  ElMessage.error(t('console.web_open_failed', '无法打开设备网页'))
+}
 const replaySearch = ref<InstanceType<typeof TerminalReplaySearch> | null>(null)
 const externalTerminalAvailable = computed(() => getPlatformAdapter().hostType === 'electron' && isFeatureEnabled('capability.devices.desktop_actions'))
 
@@ -97,6 +110,7 @@ const {
   selectedSessionIds,
   activeTabId,
   closingTabIds,
+  primaryTabId,
   secondaryTabId,
   navigationMode,
   deviceSearch,
@@ -269,10 +283,8 @@ async function enableSync(): Promise<void> {
   }
 }
 
-watch(() => [...syncTargets.value.map((tab) => tab.id), ...remoteIds.value], (ids) => {
-  if (ids.length !== syncSelection.value.length) syncSelection.value = ids
-  if (ids.length < 2 && syncEnabled.value) clearSync()
-  else if (syncEnabled.value) relay({ action: 'select', ids: remoteIds.value })
+watch(() => [...syncTargets.value.map((tab) => tab.id), ...remoteIds.value], () => {
+  if (syncEnabled.value) relay({ action: 'select', ids: remoteIds.value })
   syncRevision++
 }, { flush: 'sync' })
 watch(() => props.workspaceVisible, (visible) => {
@@ -304,28 +316,89 @@ function broadcastInput(source: string, data: string): void {
   if (detachedId.value || remoteIds.value.length) relay({ action: 'input', kind: 'keys', data })
 }
 
-async function previewBroadcast(source: string, paste: string): Promise<void> {
-  if (!syncEnabledFor(source)) return
-  const revision = syncRevision
-  const targets = syncTargets.value
-  const summary = describeTerminalPaste(paste)
-  try {
-    await ElMessageBox.confirm(
-      h('div', [
-        h('p', detachedId.value ? t('console.sync.detached_active', '同步输入已开启') : targetLabels.value.join('、')),
-        summary.hasConfigCommand ? h('p', t('console.sync.config_warning', '这些命令含配置或危险操作，将同时发送到多个设备。')) : null,
-        h('pre', { style: { maxHeight: '32vh', overflow: 'auto', whiteSpace: 'pre-wrap' } }, summary.preview),
-      ]),
-      t('console.sync.preview', '同步粘贴预览'),
-      { type: 'warning', confirmButtonText: t('console.sync.paste', '向选定终端粘贴'), cancelButtonText: t('common.cancel', '取消') },
-    )
-  } catch {
-    return
+const broadcastDraft = ref<{ source: string; text: string; revision: number; target: string; generations: Array<number | undefined> }>()
+function previewBroadcast(source: string, text: string): void {
+  if (!syncEnabledFor(source) || broadcastDraft.value) return
+  broadcastDraft.value = {
+    source, text, revision: syncRevision, target: targetLabels.value.join('、') || '同步终端',
+    generations: syncTargets.value.map(tab => tab.session.connection_generation),
   }
-  if (revision !== syncRevision || !syncEnabledFor(source)) return
-  for (const tab of targets) terminalRefs.value[tab.id]?.receiveSynchronizedPaste(paste)
-  if (detachedId.value || remoteIds.value.length) relay({ action: 'input', kind: 'paste', data: paste })
 }
+
+function confirmBroadcast(text: string): void {
+  const draft = broadcastDraft.value
+  broadcastDraft.value = undefined
+  if (!draft || draft.revision !== syncRevision || !syncEnabledFor(draft.source)
+    || syncTargets.value.some((tab, index) => tab.session.connection_generation !== draft.generations[index])) return
+  for (const tab of syncTargets.value) terminalRefs.value[tab.id]?.receiveSynchronizedPaste(text)
+  if (detachedId.value || remoteIds.value.length) relay({ action: 'input', kind: 'paste', data: text })
+}
+watch(() => syncTargets.value.map(tab => tab.session.connection_generation).join(','), () => { syncRevision++ })
+
+const sessionGroups = ref<Array<{ id: number; name: string }>>([])
+const sessionGroupById = ref<Record<string, number>>({})
+const groupFilter = ref<number | '' | 'ungrouped'>('')
+const collapsedSessionGroups = ref<number[]>([])
+const currentGroup = computed(() => sessionGroups.value.find(group => group.id === groupFilter.value))
+let groupSequence = 0
+let draggedSession = ''
+const shownSessions = computed(() => filteredSessions.value.filter(session =>
+  groupFilter.value === '' || (groupFilter.value === 'ungrouped'
+    ? !sessionGroupById.value[session.session_id]
+    : sessionGroupById.value[session.session_id] === groupFilter.value),
+))
+function assignedDevice(session: typeof sessions.value[number]) {
+  if (session.site_id !== activeSiteContext.value?.siteId) return undefined
+  return devices.value.find(device => device.device_uuid === session.device_uuid)
+}
+function assignSessions(groupId: number | undefined, ids = selectedSessionIds.value) {
+  const active = new Set(tabs.value.map(tab => tab.id))
+  for (const id of ids) {
+    if (groupId && active.has(id)) sessionGroupById.value[id] = groupId
+    else delete sessionGroupById.value[id]
+  }
+}
+async function nameSessionGroup(id?: number) {
+  const group = sessionGroups.value.find(item => item.id === id)
+  try {
+    const { value } = await ElMessageBox.prompt('分组名称', group ? '重命名临时分组' : '新建临时分组', {
+      inputValue: group?.name,
+      inputValidator: value => (value.trim().length > 0 && value.trim().length <= 40
+        && !sessionGroups.value.some(item => item.id !== id && item.name === value.trim())) || '请输入不同的分组名称（1–40 字）',
+    })
+    if (group) group.name = value.trim()
+    else sessionGroups.value.push({ id: ++groupSequence, name: value.trim() })
+  } catch { /* Dialog cancelled. */ }
+}
+function deleteSessionGroup(id: number) {
+  assignSessions(undefined, Object.keys(sessionGroupById.value).filter(key => sessionGroupById.value[key] === id))
+  sessionGroups.value = sessionGroups.value.filter(group => group.id !== id)
+  if (groupFilter.value === id) groupFilter.value = ''
+}
+function chooseSessionGroup(id: number) {
+  groupFilter.value = id
+  selectedSessionIds.value = tabs.value.filter(tab => sessionGroupById.value[tab.id] === id).map(tab => tab.id)
+}
+function splitSessionGroup() {
+  const [first, second] = tabs.value.filter(tab => selectedSessionIds.value.includes(tab.id))
+  if (!first || !second) return
+  primaryTabId.value = first.id
+  secondaryTabId.value = second.id
+  activeTabId.value = first.id
+  setSplit('horizontal')
+  secondaryTabId.value = second.id
+}
+function disconnectSessionGroup() {
+  const ids = new Set(selectedSessionIds.value)
+  void Promise.all(tabs.value.filter(tab => ids.has(tab.id)).map(tab => terminateSession(tab.session)))
+}
+watch(() => tabs.value.map(tab => tab.id), ids => {
+  const live = new Set(ids)
+  for (const id of Object.keys(sessionGroupById.value)) {
+    if (!live.has(id)) delete sessionGroupById.value[id]
+  }
+  if (!ids.length) { sessionGroups.value = []; groupFilter.value = '' }
+})
 const sftpDevice = computed(() => {
   const id = activeTab.value?.session.device_uuid || selectedDeviceUuid.value
   return devices.value.find(item => item.device_uuid === id)
@@ -513,11 +586,38 @@ watch([showSftp, sftpWorkspaceId], () => {
         </div>
 
         <div v-else class="console-tree">
+          <div class="session-group-tools">
+            <button type="button" @click="groupFilter = ''">全部会话</button>
+            <button type="button" @click="groupFilter = 'ungrouped'">未分组</button>
+            <button type="button" @click="nameSessionGroup()">新建临时分组</button>
+          </div>
+          <div v-for="group in sessionGroups" :key="group.id" class="session-group-tools" @dragover.prevent
+            @drop.prevent="draggedSession && assignSessions(group.id, [draggedSession]); draggedSession = ''">
+            <button type="button" :aria-pressed="groupFilter === group.id" @click="chooseSessionGroup(group.id)">
+              {{ group.name }} ({{ Object.values(sessionGroupById).filter(id => id === group.id).length }})
+            </button>
+            <button type="button" :aria-label="collapsedSessionGroups.includes(group.id) ? '展开会话' : '折叠会话'"
+              @click="collapsedSessionGroups = collapsedSessionGroups.includes(group.id) ? collapsedSessionGroups.filter(id => id !== group.id) : [...collapsedSessionGroups, group.id]">
+              {{ collapsedSessionGroups.includes(group.id) ? '▸' : '▾' }}
+            </button>
+            <button type="button" aria-label="重命名临时分组" @click="nameSessionGroup(group.id)">编辑</button>
+            <button type="button" aria-label="删除临时分组" @click="deleteSessionGroup(group.id)">删除</button>
+          </div>
+          <div v-if="currentGroup" class="session-group-tools">
+            <button type="button" :disabled="!selectedSessionIds.length" @click="assignSessions(currentGroup.id)">加入选中</button>
+            <button type="button" :disabled="!selectedSessionIds.length" @click="assignSessions(undefined)">移出选中</button>
+            <button type="button" :disabled="selectedSessionIds.length < 2" @click="splitSessionGroup">分屏</button>
+            <button type="button" :disabled="syncEnabled || selectedSessionIds.length < 2" @click="syncSelection = [...selectedSessionIds]; enableSync()">同步输入</button>
+            <button type="button" :disabled="!selectedSessionIds.length" @click="disconnectSessionGroup">断开选中</button>
+          </div>
           <select v-model="sessionStateFilter" aria-label="会话状态筛选"><option value="all">全部会话</option><option value="active">活动会话</option><option value="closed">已关闭</option></select>
           <button
-            v-for="session in filteredSessions"
+            v-for="session in currentGroup && collapsedSessionGroups.includes(currentGroup.id) ? [] : shownSessions"
             :key="session.session_id"
             class="session-row"
+            :draggable="tabs.some(tab => tab.id === session.session_id)"
+            @dragstart="draggedSession = session.session_id; $event.dataTransfer?.setData('text/plain', session.session_id)"
+            @dragend="draggedSession = ''"
             @click="openSession(session)"
             @contextmenu="showSessionMenu($event, session)"
           >
@@ -526,9 +626,12 @@ watch([showSftp, sftpWorkspaceId], () => {
             <span>
               <strong>{{ session.session_name || session.device_name }}</strong>
               <small>{{ session.protocol }} · {{ sessionStatusText(session.state) }} · {{ formatTime(session.created_at_ms) }}</small>
+              <small class="session-device-group" :title="assignedDevice(session)?.group_name || ''">
+                {{ assignedDevice(session) ? assignedDevice(session)?.group_name || '未分组' : '未关联设备' }}
+              </small>
             </span>
           </button>
-          <div v-if="!filteredSessions.length" class="console-empty">暂无匹配会话</div>
+          <div v-if="!shownSessions.length" class="console-empty">暂无匹配会话</div>
         </div>
       </aside>
 
@@ -625,26 +728,35 @@ watch([showSftp, sftpWorkspaceId], () => {
       </main>
     </div>
 
-    <div
+    <TerminalPasteDialog v-if="broadcastDraft" :target="broadcastDraft.target" :initial-text="broadcastDraft.text"
+      @confirm="confirmBroadcast" @cancel="broadcastDraft = undefined" />
+    <ConsoleContextMenu
       v-if="contextMenu.visible && contextDevice"
       class="console-context-menu"
-      :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
-      @click.stop
+      :x="contextMenu.x" :y="contextMenu.y" label="设备操作" @dismiss="hideContextMenu"
     >
       <button @click="openDevice(contextDevice); hideContextMenu()">打开终端</button>
       <button v-if="contextDevice.backup_address && contextDevice.backup_address !== contextDevice.primary_address" @click="openDevice(contextDevice, 'backup'); hideContextMenu()">使用备用地址连接</button>
       <button v-if="externalTerminalAvailable" :disabled="externalTerminalBusy" @click="openDeviceExternalTerminal(contextDevice); hideContextMenu()">打开外部终端</button>
       <button :disabled="!contextDevice.primary_address" @click="copyConnectionAddress(contextDevice.primary_address); hideContextMenu()">复制连接地址</button>
+      <button v-if="deviceWebUrl(contextDevice.primary_address)" @click="openDeviceWeb(deviceWebUrl(contextDevice.primary_address)); hideContextMenu()">
+        {{ contextDevice.backup_address ? '打开主地址网页' : '打开网页' }}
+      </button>
+      <button v-if="contextDevice.backup_address !== contextDevice.primary_address && deviceWebUrl(contextDevice.backup_address)"
+        @click="openDeviceWeb(deviceWebUrl(contextDevice.backup_address)); hideContextMenu()">打开备用地址网页</button>
       <button @click="openDeviceDetail(contextDevice)">查看设备详情</button>
       <button @click="selectedDeviceUuids = [contextDevice.device_uuid]; openSelectedDevices(); hideContextMenu()">作为批量目标打开</button>
-    </div>
+    </ConsoleContextMenu>
 
-    <div
+    <ConsoleContextMenu
       v-if="sessionContextMenu.visible && contextSession"
       class="console-context-menu"
-      :style="{ left: `${sessionContextMenu.x}px`, top: `${sessionContextMenu.y}px` }"
-      @click.stop
+      :x="sessionContextMenu.x" :y="sessionContextMenu.y" label="会话操作" @dismiss="hideContextMenu"
     >
+      <button v-if="deviceWebUrl(assignedDevice(contextSession)?.primary_address)"
+        @click="openDeviceWeb(deviceWebUrl(assignedDevice(contextSession)?.primary_address)); hideContextMenu()">打开主地址网页</button>
+      <button v-if="assignedDevice(contextSession)?.backup_address !== assignedDevice(contextSession)?.primary_address && deviceWebUrl(assignedDevice(contextSession)?.backup_address)"
+        @click="openDeviceWeb(deviceWebUrl(assignedDevice(contextSession)?.backup_address)); hideContextMenu()">打开备用地址网页</button>
       <button @click="showReplay(contextSession); hideContextMenu()">查看会话记录</button>
       <button @click="cloneSession(contextSession); hideContextMenu()">克隆会话</button>
       <button @click="closeTab(contextSession.session_id); hideContextMenu()">关闭当前标签</button>
@@ -663,13 +775,12 @@ watch([showSftp, sftpWorkspaceId], () => {
         v-if="['DISCONNECTED', 'FAILED', 'CLOSED'].includes(contextSession.state)"
         @click="reconnectSession(contextSession); hideContextMenu()"
       >重连为新会话</button>
-    </div>
+    </ConsoleContextMenu>
 
-    <div
+    <ConsoleContextMenu
       v-if="profileContextMenu.visible && contextProfile"
       class="console-context-menu"
-      :style="{ left: `${profileContextMenu.x}px`, top: `${profileContextMenu.y}px` }"
-      @click.stop
+      :x="profileContextMenu.x" :y="profileContextMenu.y" label="连接操作" @dismiss="hideContextMenu"
     >
       <button @click="openProfile(contextProfile); hideContextMenu()">连接</button>
       <button v-if="contextProfile.backup_host" @click="connectProfileAtAddress(contextProfile, 'backup'); hideContextMenu()">使用备用地址连接</button>
@@ -686,7 +797,7 @@ watch([showSftp, sftpWorkspaceId], () => {
         </select>
       </label>
       <button @click="removeProfile(contextProfile); hideContextMenu()">删除</button>
-    </div>
+    </ConsoleContextMenu>
 
     <el-drawer v-model="historyVisible" title="会话历史" size="720px" @open="showHistory">
       <div class="history-toolbar">
@@ -739,9 +850,10 @@ watch([showSftp, sftpWorkspaceId], () => {
 .console-workspace {
   --console-border: var(--nc-border);
   display: grid;
-  grid-template-rows: 46px minmax(0, 1fr) auto;
+  grid-template-rows: 46px minmax(0, 1fr);
+  box-sizing: border-box;
   height: 100%;
-  min-height: 560px;
+  min-height: 0;
   overflow: hidden;
   border: 1px solid var(--console-border);
   border-radius: 10px;
@@ -819,11 +931,14 @@ watch([showSftp, sftpWorkspaceId], () => {
 .session-row__state.is-warning, .terminal-tab__state.is-warning { background: var(--nc-warning); }
 .console-empty { padding: 32px 12px; color: var(--nc-text-secondary); text-align: center; font-size: 12px; }
 
-.console-main { display: grid; grid-template-rows: 36px minmax(0, 1fr) auto; min-width: 0; min-height: 0; background: var(--nc-bg-code); }
+.console-main { overflow: hidden; display: grid; grid-template-rows: 36px minmax(0, 1fr) auto; min-width: 0; min-height: 0; background: var(--nc-bg-code); }
 .console-main.has-sync-toolbar { grid-template-rows: 36px auto minmax(0, 1fr) auto; }
 .terminal-sync-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 8px; background: var(--nc-bg-panel); }
 .terminal-sync-toolbar .el-select { width: min(320px, 100%); }
-.terminal-sync-toolbar [role="status"] { min-width: 0; overflow-wrap: anywhere; }
+.terminal-sync-toolbar [role="status"] { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-group-tools { display: flex; flex-wrap: wrap; gap: 4px; padding: 3px; }
+.session-group-tools button { background: var(--nc-bg-panel); color: inherit; border: 1px solid var(--nc-border); border-radius: 4px; }
+.session-device-group { display: block; }
 .terminal-tabs { display: flex; align-items: stretch; min-width: 0; overflow-x: auto; border-bottom: 1px solid var(--nc-border-code); color: var(--nc-text-code-muted); background: var(--nc-bg-code-header); }
 .terminal-tabs > span { align-self: center; padding: 0 12px; font-size: 12px; }
 .terminal-tab { display: flex; align-items: center; gap: 7px; height: 35px; padding: 0 10px; border: 0; border-right: 1px solid var(--nc-border-code); color: var(--nc-text-code-muted); background: var(--nc-bg-code-header); white-space: nowrap; cursor: pointer; }
@@ -854,7 +969,7 @@ watch([showSftp, sftpWorkspaceId], () => {
 .terminal-empty-state strong { color: var(--nc-text-code); }
 .terminal-empty-state span { font-size: 12px; }
 
-.console-context-menu { position: fixed; z-index: 4000; display: grid; width: 170px; padding: 5px; border: 1px solid var(--console-border); border-radius: 7px; background: var(--nc-bg-elevated); box-shadow: var(--nc-shadow-floating); }
+.console-context-menu { position: fixed; z-index: 4000; display: grid; width: 170px; padding: 5px; border: 1px solid var(--nc-border); border-radius: 7px; background: var(--nc-bg-elevated); box-shadow: var(--nc-shadow-floating); }
 .console-context-menu button { padding: 7px 9px; border: 0; border-radius: 5px; text-align: left; color: inherit; background: transparent; cursor: pointer; }
 .console-context-menu button:hover { background: var(--nc-bg-active); }
 .history-toolbar, .replay-summary { display: flex; align-items: center; gap: 10px; }

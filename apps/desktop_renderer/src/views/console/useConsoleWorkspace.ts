@@ -123,6 +123,7 @@ export function useConsoleWorkspace() {
       device.name,
       device.system_name,
       device.primary_address,
+      device.backup_address,
       device.station,
       device.group_name,
       device.device_vendor,
@@ -132,7 +133,7 @@ export function useConsoleWorkspace() {
   const groupedDevices = computed(() => {
     const groups = new Map<string, DeviceListItem[]>()
     for (const device of filteredDevices.value) {
-      const key = device.group_name || device.station || '未分组'
+      const key = device.group_name || '未分组'
       const values = groups.get(key) || []
       values.push(device)
       groups.set(key, values)

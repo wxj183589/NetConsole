@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon } from '@xterm/addon-search'
 import { Terminal } from '@xterm/xterm'
@@ -18,6 +18,8 @@ import {
   getTerminalHighlightRules,
   replaceTerminalHighlightRules,
 } from '../../api/terminal'
+import ConsoleContextMenu from './ConsoleContextMenu.vue'
+import TerminalPasteDialog from './TerminalPasteDialog.vue'
 import { describeTerminalPaste, extractTerminalUrl, isMultilinePaste, quotePastedLines } from './terminalContextActions'
 
 const props = defineProps<{
@@ -93,8 +95,7 @@ function openContextMenu(event: MouseEvent): void {
   event.stopPropagation()
   const selectedText = terminal?.getSelection() || ''
   const line = terminal?.buffer.active.getLine(terminal.buffer.active.baseY + terminal.buffer.active.cursorY)?.translateToString(true) || ''
-  const left = Math.max(8, Math.min(event.clientX, window.innerWidth - 250))
-  const top = Math.max(8, Math.min(event.clientY, window.innerHeight - 410))
+  const { clientX: left, clientY: top } = event
   contextMenu.value = {
     left,
     top,
@@ -129,38 +130,67 @@ async function readClipboard(): Promise<string | null> {
   return result.text
 }
 
+const pastePreference = 'netconsole.console.skipMultilinePasteConfirmation'
+const pendingPaste = ref<{ text: string; send: (text: string) => void }>()
+let pasteSending = false
+let latestGeneration: number | undefined
+let latestConnectionState: string | undefined
+const usableTransport = () => !latestConnectionState || latestConnectionState === 'CONNECTED'
+const pasteTarget = computed(() => [
+  props.session.device_name, props.session.session_name || props.session.session_id,
+  props.session.address, props.session.protocol,
+].filter(Boolean).join(' · '))
+
+async function deliverPaste(text: string, requireFocus: boolean): Promise<void> {
+  if (!terminal || pasteSending || terminalEnded() || socket?.readyState !== WebSocket.OPEN || !usableTransport()) return
+  const target = terminal
+  const connection = socket
+  const generation = latestGeneration
+  pasteSending = true
+  receivingSynchronizedPaste = true
+  try {
+    const lines = text.replace(/\r\n?/g, '\n').split('\n')
+    for (const [index, line] of lines.entries()) {
+      if (disposed || socket !== connection || target !== terminal || generation !== latestGeneration
+        || !usableTransport() || terminalEnded() || (requireFocus && !mayFocus())) return
+      const chunk = line + (index < lines.length - 1 ? '\r' : '')
+      if (chunk) target.paste(chunk)
+      if (index < lines.length - 1) await new Promise(resolve => setTimeout(resolve, 30))
+    }
+  } finally {
+    receivingSynchronizedPaste = false
+    pasteSending = false
+  }
+}
+
 async function pasteText(text: string, quoted = false): Promise<void> {
-  if (!terminal || terminalEnded() || !connected.value) return
+  if (!terminal || terminalEnded() || !connected.value || !usableTransport() || pendingPaste.value || pasteSending) return
   if (props.syncInput) {
     emit('synchronizedPaste', quoted ? quotePastedLines(text) : text)
     return
   }
-  const target = terminal
+  const id = props.session.session_id
   const connection = socket
-  const sessionId = props.session.session_id
-  const preference = 'netconsole.console.skipMultilinePasteConfirmation'
-  if (isMultilinePaste(text) && localStorage.getItem(preference) !== '1') {
-    const summary = describeTerminalPaste(text)
-    let skipNext = false
-    try {
-      await ElMessageBox.confirm(
-        h('div', [
-          h('p', [props.session.device_name, props.session.session_name || sessionId, props.session.address].filter(Boolean).join(' · ')),
-          h('p', [summary.lineCount + ' 行', summary.hasEmptyLine ? '含空行' : '无空行', summary.hasConfigCommand ? '含常见配置或危险命令特征' : '未匹配常见危险命令特征'].join(' · ')),
-          h('pre', { style: { maxHeight: '32vh', overflow: 'auto', whiteSpace: 'pre-wrap' } }, summary.preview),
-          h('label', [h('input', { type: 'checkbox', onChange: (event: Event) => { skipNext = (event.target as HTMLInputElement).checked } }), ' 不再提示多行粘贴']),
-        ]),
-        '确认多行粘贴',
-        { type: 'warning', confirmButtonText: '粘贴', cancelButtonText: '取消' },
-      )
-      if (skipNext) localStorage.setItem(preference, '1')
-    } catch {
-      return
-    }
+  const generation = latestGeneration
+  const send = (edited: string) => {
+    if (disposed || props.session.session_id !== id || !mayFocus() || socket !== connection || generation !== latestGeneration) return
+    void deliverPaste(quoted ? quotePastedLines(edited) : edited, true)
+    terminal?.focus()
   }
-  if (disposed || terminalEnded() || !connected.value || !mayFocus() || socket !== connection || terminal !== target || props.session.session_id !== sessionId) return
-  target.paste(quoted ? quotePastedLines(text) : text)
-  target.focus()
+  const summary = describeTerminalPaste(text)
+  if (isMultilinePaste(text) && (summary.hasConfigCommand || localStorage.getItem(pastePreference) !== '1')) {
+    pendingPaste.value = { text, send }
+    return
+  }
+  send(text)
+}
+
+function confirmPaste(text: string, skip: boolean): void {
+  const pending = pendingPaste.value
+  pendingPaste.value = undefined
+  if (!pending) return
+  if (skip) localStorage.setItem(pastePreference, '1')
+  pending.send(text)
 }
 
 function handleNativePaste(event: ClipboardEvent): void {
@@ -398,18 +428,12 @@ function createTerminal(): void {
 }
 
 function sendInput(data: string): void {
-  if (terminalEnded() || socket?.readyState !== WebSocket.OPEN) return
-  socket.send(JSON.stringify({ type: 'input', data }))
+  if (terminalEnded() || !usableTransport() || socket?.readyState !== WebSocket.OPEN) return
+  socket.send(JSON.stringify({ type: 'input', data, connection_generation: latestGeneration }))
 }
 
 function receiveSynchronizedPaste(text: string): void {
-  if (!terminal || terminalEnded() || socket?.readyState !== WebSocket.OPEN) return
-  receivingSynchronizedPaste = true
-  try {
-    terminal.paste(text)
-  } finally {
-    receivingSynchronizedPaste = false
-  }
+  void deliverPaste(text, false)
 }
 
 async function openSocket(): Promise<void> {
@@ -437,8 +461,23 @@ async function openSocket(): Promise<void> {
       if (message.type === 'output' || message.type === 'local_echo' || message.type === 'backlog') {
         terminal?.write(highlightOutput(String(message.data || '')))
       }
-      if (message.type === 'snapshot' && message.session) emit('session', message.session as TerminalSession)
-      if (message.type === 'state' && message.session) emit('session', message.session as TerminalSession)
+      if ((message.type === 'snapshot' || message.type === 'state') && message.session) {
+        const next = message.session as TerminalSession
+        const previous = latestConnectionState
+        const oldGeneration = latestGeneration
+        latestGeneration = next.connection_generation
+        latestConnectionState = next.connection_state
+        if (oldGeneration !== latestGeneration || !usableTransport()) pendingPaste.value = undefined
+        if (previous === 'RECONNECTING' && latestConnectionState === 'CONNECTED') {
+          terminal?.writeln('\r\n[已重连，远端终端已重新建立]')
+          lastDimensions = ''
+          fit()
+          if (terminal && connection.readyState === WebSocket.OPEN) {
+            connection.send(JSON.stringify({ type: 'resize', cols: terminal.cols, rows: terminal.rows }))
+          }
+        }
+        emit('session', next)
+      }
       if (message.type === 'input_notice') emit('notice', String(message.message || ''))
       if (message.type === 'risk_warning') emit('notice', String(message.message || '检测到高危命令'))
       if (message.type === 'error') {
@@ -466,7 +505,8 @@ async function openSocket(): Promise<void> {
 }
 
 function fit(): void {
-  if (props.workspaceVisible === false || props.active === false || !host.value?.getBoundingClientRect().width) return
+  const size = host.value?.getBoundingClientRect()
+  if (props.workspaceVisible === false || props.active === false || !size?.width || !size.height) return
   nextTick(() => {
     try {
       fitAddon?.fit()
@@ -598,14 +638,12 @@ defineExpose({ clear, fit, focus, search, inspect, executeMenuFunction, sendInpu
       <button type="button" aria-label="查找下一个" @click="findNext(false)">↓</button>
       <button type="button" aria-label="关闭查找" @click="closeFind">×</button>
     </div>
-    <div
+    <TerminalPasteDialog v-if="pendingPaste" :target="pasteTarget" :initial-text="pendingPaste.text" allow-skip
+      @confirm="confirmPaste" @cancel="pendingPaste = undefined" />
+    <ConsoleContextMenu
       v-if="contextMenu"
       class="terminal-context-menu"
-      role="menu"
-      aria-label="终端操作"
-      :style="{ left: `${contextMenu.left}px`, top: `${contextMenu.top}px` }"
-      @pointerdown.stop
-      @contextmenu.prevent.stop
+      label="终端操作" :x="contextMenu.left" :y="contextMenu.top" @dismiss="contextMenu = null"
     >
       <button
         v-for="action in contextActions"
@@ -617,10 +655,10 @@ defineExpose({ clear, fit, focus, search, inspect, executeMenuFunction, sendInpu
       >
         <span>{{ action.label }}</span><kbd v-if="action.shortcut">{{ action.shortcut }}</kbd>
       </button>
-    </div>
-    <div v-if="!connected" class="terminal-connection-overlay">
+    </ConsoleContextMenu>
+    <div v-if="!connected || session.connection_state === 'RECONNECTING' || session.connection_state === 'AUTH_FAILED'" class="terminal-connection-overlay">
       <span class="terminal-connection-dot" />
-      {{ session.error_message || connectionMessage }}
+      {{ session.connection_state === 'RECONNECTING' ? '正在重新连接设备…' : session.error_message || connectionMessage }}
     </div>
   </div>
 </template>
