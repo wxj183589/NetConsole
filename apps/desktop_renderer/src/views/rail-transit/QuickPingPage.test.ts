@@ -106,6 +106,7 @@ describe('QuickPingPage', () => {
     api.samples.mockReset()
       .mockResolvedValueOnce({ items: [], next_cursor: 'scan-1', scan_budget_exhausted: true })
       .mockResolvedValueOnce({ items: [{ received_at: 'first' }], next_cursor: 'scan-2', scan_budget_exhausted: true })
+      .mockResolvedValueOnce({ items: [], next_cursor: 'scan-3', scan_budget_exhausted: true })
       .mockResolvedValueOnce({ items: [{ received_at: 'next' }], next_cursor: '', scan_budget_exhausted: false })
     const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: false } })
     const vm = wrapper.vm as unknown as {
@@ -126,7 +127,9 @@ describe('QuickPingPage', () => {
     expect(vm.samplePage).toBe(1)
     expect(vm.sampleCursor).toBe('scan-2')
     await vm.loadSamples(true)
-    expect(api.samples).toHaveBeenLastCalledWith('run-1', { ...query, cursor: 'scan-2' }, expect.any(Object))
+    expect(api.samples).toHaveBeenNthCalledWith(3, 'run-1', { ...query, cursor: 'scan-2' }, expect.any(Object))
+    expect(api.samples).toHaveBeenLastCalledWith('run-1', { ...query, cursor: 'scan-3' }, expect.any(Object))
+    expect(vm.sampleRows).toEqual([{ received_at: 'next' }])
     expect(vm.samplePage).toBe(2)
     wrapper.unmount()
   })
@@ -138,7 +141,7 @@ describe('QuickPingPage', () => {
     const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: false } })
     const vm = wrapper.vm as unknown as {
       selected: unknown; sampleTarget: string; loadSamples: (next?: boolean) => Promise<void>
-      sampleCursor: string; sampleBudgetExhausted: boolean
+      sampleCursor: string; sampleBudgetExhausted: boolean; sampleRows: unknown[]; samplePage: number
     }
     vm.selected = completedRun
     vm.sampleTarget = '192.0.2.1'
@@ -147,8 +150,12 @@ describe('QuickPingPage', () => {
     expect(api.samples).toHaveBeenCalledTimes(32)
     expect(vm.sampleCursor).toBe('32')
     expect(vm.sampleBudgetExhausted).toBe(true)
+    vm.sampleRows = [{ received_at: 'last visible page' }]
     await vm.loadSamples(true)
-    expect(api.samples).toHaveBeenCalledTimes(33)
+    expect(api.samples).toHaveBeenCalledTimes(64)
+    expect(vm.sampleCursor).toBe('64')
+    expect(vm.sampleRows).toEqual([{ received_at: 'last visible page' }])
+    expect(vm.samplePage).toBe(1)
     wrapper.unmount()
   })
 

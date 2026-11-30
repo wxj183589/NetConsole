@@ -187,6 +187,8 @@ def test_mesh_raw_export_registration_across_batches(tmp_path: Path, monkeypatch
     monkeypatch.setattr(GroundHistoryQueryService, "iter_export_rows", lambda *_, **__: iter(rows))
     opens = []
     lookups = []
+    run_lookups = []
+    list_raw_files = GroundUnattendedRepository.list_raw_files_for_run
     read_member = GroundArchiveReader.iter_registered_lines
     get_raw_files = GroundUnattendedRepository.get_raw_files_by_ids
 
@@ -198,6 +200,11 @@ def test_mesh_raw_export_registration_across_batches(tmp_path: Path, monkeypatch
         opens.append(registered["file_id"])
         yield from read_member(reader, inspection, registered)
 
+    def count_run_lookup(repo, selected_run):
+        run_lookups.append(selected_run)
+        return list_raw_files(repo, selected_run)
+
+    monkeypatch.setattr(GroundUnattendedRepository, "list_raw_files_for_run", count_run_lookup)
     monkeypatch.setattr(GroundArchiveReader, "iter_registered_lines", count_member)
     monkeypatch.setattr(GroundUnattendedRepository, "get_raw_files_by_ids", count_lookup)
     target = tmp_path / "mesh.json"
@@ -207,6 +214,7 @@ def test_mesh_raw_export_registration_across_batches(tmp_path: Path, monkeypatch
     }) == 257
     details = [row["details"] for row in json.loads(target.read_text(encoding="utf-8"))["items"]]
     assert opens == (["mesh-file", "mesh-file"] if archived else [])
+    assert run_lookups == ([run_id] if archived else [])
     assert lookups == [("unregistered-file", "mesh-file"), ("mesh-file",)]
     assert [row["raw_payload_base64"] for row in details] == [None] + ["AQI="] * 254 + ["AP8=", None]
     assert details[0]["raw_status"] == details[-1]["raw_status"] == "NOT AVAILABLE"
