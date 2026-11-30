@@ -158,41 +158,58 @@ def test_quick_ping_raw_export_reads_verified_gzip(tmp_path: Path, monkeypatch) 
         export_ground_history_json(target, payload)
 
 
-def test_mesh_raw_export_reads_same_archive_member_once_per_batch(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("archived", [True, False])
+def test_mesh_raw_export_registration_across_batches(tmp_path: Path, monkeypatch, archived: bool) -> None:
     _, repository, run_id = _setup_run(tmp_path)
-    source = repository.db_path.parent / "archives" / "source.zip"
-    source.parent.mkdir(parents=True, exist_ok=True)
     entry = "realtime/syslog/original.jsonl"
-    with zipfile.ZipFile(source, "w") as archive:
-        archive.writestr(entry, b'{"raw_bytes_base64":"AP8="}\r\n{"raw_bytes_base64":"AQI="}\n')
-    _register_archive(repository, source, run_id=run_id)
+    relative = f"active/2026-07-25/{entry}"
+    original = b'{"raw_bytes_base64":"AP8="}\r\n{"raw_bytes_base64":"AQI="}\n'
+    if archived:
+        source = repository.db_path.parent / "archives" / "source.zip"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr(entry, original)
+        _register_archive(repository, source, run_id=run_id)
+    else:
+        source = repository.db_path.parent / relative
+        source.parent.mkdir(parents=True)
+        source.write_bytes(original)
     repository.upsert_raw_file({
         "file_id": "mesh-file", "run_id": run_id, "data_type": "syslog",
-        "relative_path": f"active/2026-07-25/{entry}", "archive_status": "ARCHIVED",
+        "relative_path": relative, "archive_status": "ARCHIVED" if archived else "",
         "status": "CLOSED", "record_count": 2, "start_time": START, "end_time": END,
     })
     from netconsole.services.ground_unattended.history_query import GroundHistoryQueryService
 
     rows = [{"event_type": "MESH_LINKUP", "details": {"raw_file_id": "mesh-file", "raw_line_number": line}}
-            for line in (2, 1, 3)]
+            for line in (*([2] * 255), 1, 3)]
+    rows[0]["details"]["raw_file_id"] = "unregistered-file"
     monkeypatch.setattr(GroundHistoryQueryService, "iter_export_rows", lambda *_, **__: iter(rows))
     opens = []
+    lookups = []
     read_member = GroundArchiveReader.iter_registered_lines
+    get_raw_files = GroundUnattendedRepository.get_raw_files_by_ids
+
+    def count_lookup(repo, file_ids):
+        lookups.append(tuple(file_ids))
+        return get_raw_files(repo, file_ids)
 
     def count_member(reader, inspection, registered):
         opens.append(registered["file_id"])
         yield from read_member(reader, inspection, registered)
 
     monkeypatch.setattr(GroundArchiveReader, "iter_registered_lines", count_member)
+    monkeypatch.setattr(GroundUnattendedRepository, "get_raw_files_by_ids", count_lookup)
     target = tmp_path / "mesh.json"
     assert export_ground_history_json(target, {
         "site_id": repository.site_id, "db_path": str(repository.db_path), "raw_records": True,
         "filters": {"run_id": run_id, "data_type": "syslog_parsed"},
-    }) == 3
+    }) == 257
     details = [row["details"] for row in json.loads(target.read_text(encoding="utf-8"))["items"]]
-    assert opens == ["mesh-file"]
-    assert [row["raw_payload_base64"] for row in details] == ["AQI=", "AP8=", None]
-    assert details[-1]["raw_status"] == "NOT AVAILABLE"
+    assert opens == (["mesh-file", "mesh-file"] if archived else [])
+    assert lookups == [("unregistered-file", "mesh-file"), ("mesh-file",)]
+    assert [row["raw_payload_base64"] for row in details] == [None] + ["AQI="] * 254 + ["AP8=", None]
+    assert details[0]["raw_status"] == details[-1]["raw_status"] == "NOT AVAILABLE"
 
 
 def test_ready_archive_is_queryable_and_mixed_sources_are_deduplicated(

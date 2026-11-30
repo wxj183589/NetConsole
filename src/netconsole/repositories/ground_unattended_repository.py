@@ -4192,6 +4192,18 @@ class GroundUnattendedRepository:
             ).fetchone()
         return _decode_row(row) if row else None
 
+    def get_raw_files_by_ids(self, file_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        ids = tuple(file_ids)
+        if not ids:
+            return {}
+        placeholders = ", ".join("?" for _ in ids)
+        with self._read_connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM ground_unattended_raw_files WHERE site_id=? AND file_id IN ({placeholders})",
+                (self.site_id, *ids),
+            ).fetchall()
+        return {str(row["file_id"]): _decode_row(row) for row in rows}
+
     def count_raw_files(self, *, data_type: str = "", status: str = "") -> int:
         where = ["site_id=?"]
         params: list[Any] = [self.site_id]

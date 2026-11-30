@@ -35,10 +35,12 @@ def _export_rows(payload, should_cancel):
     end = _parse_time(filters.get("end_at") or "")
 
     def matches(record, stamp_key):
+        if start is None and end is None:
+            return True
         stamp = _parse_time(str(record.get(stamp_key) or ""))
-        return (not (start or end) or (
+        return (
             stamp is not None and (start is None or stamp >= start) and (end is None or stamp <= end)
-        ))
+        )
 
     if kind == "quick_ping":
         run = repository.get_quick_ping_run(run_id) or {}
@@ -103,8 +105,9 @@ def _export_rows(payload, should_cancel):
                     requested.setdefault(file_id, set()).add(number)
                 row["details"] = {"parsed": details, "raw_payload_base64": None, "raw_status": "NOT AVAILABLE"}
             evidence = {}
+            registered_files = repository.get_raw_files_by_ids(requested)
             for file_id, numbers in requested.items():
-                registered = repository.get_raw_file(file_id)
+                registered = registered_files.get(file_id)
                 if not registered or registered["run_id"] != run_id or registered["data_type"] != "syslog":
                     continue
                 lines = read_lines(registered["relative_path"], registered)
