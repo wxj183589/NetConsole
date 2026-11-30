@@ -15,8 +15,9 @@ describe('Device Management Web view', () => {
   })
 
   it('covers loading, empty, error and success states', () => {
-    expect(source).toContain('v-loading="loading"')
-    expect(source).toContain('v-if="isEmpty"')
+    expect(source).toContain('v-loading="loading && hasLoaded"')
+    expect(source).toContain('<el-skeleton v-if="loading && !hasLoaded"')
+    expect(source).toContain('v-else-if="isEmpty"')
     expect(source).toContain('v-if="error"')
     expect(source).toContain("'empty' : 'success'")
   })

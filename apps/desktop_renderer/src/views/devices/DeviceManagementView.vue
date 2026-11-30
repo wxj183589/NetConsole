@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, h, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { ElButton, ElMessage, ElNotification } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
 import { Connection, Delete, Edit, Hide, MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
@@ -126,7 +126,8 @@ const {
   showPreflightSkipped,
   showLaunchResult,
 } = useExternalTerminalLauncher()
-const loading = ref(false)
+const loading = ref(true)
+const hasLoaded = ref(false)
 const error = ref('')
 const pageData = ref<DevicePage>(emptyPage())
 const groupCounts = ref<DeviceGroup[]>([])
@@ -256,6 +257,8 @@ const vendorFilterOptions = computed(() => catalogVendors.value.map((vendor) => 
 const activeSiteId = ref('')
 let queryStateReady = false
 let siteContextGeneration = 0
+let deviceListController: AbortController | undefined
+let viewDeactivated = false
 const deviceColumns: NcTableColumn<DeviceListItem>[] = [
   { key: 'selection', label: '', type: 'selection', valueType: 'selection', fixed: 'left', hideable: false, stretch: 'none' },
   { key: 'name', label: '名称', valueType: 'name', fixed: 'left', stretch: 'priority', stretchWeight: 4 },
@@ -588,7 +591,7 @@ onMounted(async () => {
   window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
   taskStore.acquirePolling(pollingConsumer)
   await initializeSiteContext()
-  if (route.query.action === 'create') {
+  if (componentActive && !viewDeactivated && route.query.action === 'create') {
     openCreate()
     const query = { ...route.query }
     delete query.action
@@ -604,17 +607,38 @@ watch(() => route.query.action, async (action) => {
   await router.replace({ query })
 }, { immediate: true })
 
-onBeforeUnmount(() => {
-  componentActive = false
+function cancelDeviceListRequests(): void {
   deviceRequestGeneration++
-  artifactNotificationHandle?.close()
-  artifactNotificationHandle = null
-  stopBatchRefreshPolling(true)
-  stopConnectionHealthCheckPolling()
+  deviceListController?.abort()
+  deviceListController = undefined
   if (filterDebounceTimer !== null) {
     clearTimeout(filterDebounceTimer)
     filterDebounceTimer = null
   }
+}
+
+onActivated(() => {
+  if (!viewDeactivated) return
+  viewDeactivated = false
+  taskStore.acquirePolling(pollingConsumer)
+  if (queryStateReady) void loadDevices()
+  else void initializeSiteContext()
+})
+
+onDeactivated(() => {
+  viewDeactivated = true
+  siteContextGeneration++
+  cancelDeviceListRequests()
+  taskStore.releasePolling(pollingConsumer)
+})
+
+onBeforeUnmount(() => {
+  componentActive = false
+  cancelDeviceListRequests()
+  artifactNotificationHandle?.close()
+  artifactNotificationHandle = null
+  stopBatchRefreshPolling(true)
+  stopConnectionHealthCheckPolling()
   clearEditingProfileState()
   savedArtifactCapability.value = ''
   taskStore.releasePolling(pollingConsumer)
@@ -631,12 +655,12 @@ async function initializeSiteContext(committedSiteId = ''): Promise<void> {
       // Older or temporarily unavailable backends still expose the site in the list response.
     }
   }
-  if (!componentActive || generation !== siteContextGeneration) return
+  if (!componentActive || viewDeactivated || generation !== siteContextGeneration) return
   if (!nextSiteId) {
     await loadDevices()
     nextSiteId = String(pageData.value.site_name || '').trim() || 'active-site'
   }
-  if (!componentActive || generation !== siteContextGeneration) return
+  if (!componentActive || viewDeactivated || generation !== siteContextGeneration) return
   activeSiteId.value = nextSiteId
   suppressFilterReload = true
   Object.assign(filters, queryStore.activateSite(nextSiteId))
@@ -646,7 +670,11 @@ async function initializeSiteContext(committedSiteId = ''): Promise<void> {
 }
 
 function handleSiteContextChanged(event: Event): void {
-  deviceRequestGeneration++
+  siteContextGeneration++
+  cancelDeviceListRequests()
+  hasLoaded.value = false
+  error.value = ''
+  loading.value = true
   pageData.value = emptyPage()
   groupCounts.value = []
   groupTotals.value = null
@@ -654,11 +682,15 @@ function handleSiteContextChanged(event: Event): void {
   queryStateReady = false
   selectedUuids.value = []
   const context = (event as CustomEvent<{ siteId?: string } | null>).detail
-  void initializeSiteContext(context?.siteId)
+  if (!viewDeactivated) void initializeSiteContext(context?.siteId)
 }
 
 async function loadDevices(resetPage = false, preserveSelection = false): Promise<void> {
+  if (!componentActive || viewDeactivated) return
   if (resetPage) filters.page = 1
+  deviceListController?.abort()
+  const controller = new AbortController()
+  deviceListController = controller
   const generation = ++deviceRequestGeneration
   const preservedUuids = preserveSelection ? new Set(selectedUuids.value) : new Set<string>()
   loading.value = true
@@ -680,8 +712,9 @@ async function loadDevices(resetPage = false, preserveSelection = false): Promis
       page_size: filters.page_size,
       sort_by: filters.sort_by,
       sort_order: filters.sort_order,
-    }), listDeviceGroups().catch(() => null), getDeviceGroupTotals().catch(() => null)])
+    }, controller.signal), listDeviceGroups(controller.signal).catch(() => null), getDeviceGroupTotals(controller.signal).catch(() => null)])
     if (!componentActive || generation !== deviceRequestGeneration) return
+    hasLoaded.value = true
     pageData.value = nextPage
     groupCounts.value = nextGroups ?? []
     groupTotals.value = nextTotals
@@ -699,11 +732,15 @@ async function loadDevices(resetPage = false, preserveSelection = false): Promis
   } catch (cause) {
     if (!componentActive || generation !== deviceRequestGeneration) return
     error.value = deviceListErrorMessage(cause)
+    hasLoaded.value = false
     pageData.value = emptyPage()
     groupCounts.value = []
     groupTotals.value = null
   } finally {
-    if (generation === deviceRequestGeneration) loading.value = false
+    if (generation === deviceRequestGeneration) {
+      deviceListController = undefined
+      loading.value = false
+    }
   }
 }
 
@@ -2146,10 +2183,13 @@ function deviceListErrorMessage(cause: unknown): string {
       class="task-summary"
     />
 
-    <el-alert v-if="error" :title="error" type="error" show-icon :closable="false" class="state-alert" />
-    <div v-loading="loading" class="content-card table-card" :data-state="isEmpty ? 'empty' : 'success'">
+    <el-alert v-if="error" :title="error" type="error" show-icon :closable="false" class="state-alert">
+      <el-button link @click="loadDevices()">重试</el-button>
+    </el-alert>
+    <div v-loading="loading && hasLoaded" class="content-card table-card" :aria-busy="loading" :data-state="error ? 'error' : loading ? (hasLoaded ? 'refreshing' : 'loading') : isEmpty ? 'empty' : 'success'">
       <div class="device-table-host">
-        <el-empty v-if="isEmpty" description="没有符合条件的设备" />
+        <el-skeleton v-if="loading && !hasLoaded" :rows="6" />
+        <el-empty v-else-if="isEmpty" description="没有符合条件的设备" />
         <NcDataTable
           v-else
           ref="deviceTable"

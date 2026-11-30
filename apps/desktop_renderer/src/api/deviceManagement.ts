@@ -158,12 +158,12 @@ export function getDeviceConnectionTest(taskId: string): Promise<DeviceConnectio
   return apiRequest<DeviceConnectionTest>(`/api/device-management/connection-tests/${encodeURIComponent(taskId)}`)
 }
 
-export function getDeviceGroupTotals(): Promise<{ total: number; ungrouped: number }> {
-  return apiRequest('/api/device-management/groups/totals')
+export function getDeviceGroupTotals(signal?: AbortSignal): Promise<{ total: number; ungrouped: number }> {
+  return apiRequest('/api/device-management/groups/totals', { signal })
 }
 
-export function listDeviceGroups(): Promise<DeviceGroup[]> {
-  return apiRequest<DeviceGroup[]>('/api/device-management/groups')
+export function listDeviceGroups(signal?: AbortSignal): Promise<DeviceGroup[]> {
+  return apiRequest<DeviceGroup[]>('/api/device-management/groups', { signal })
 }
 
 export function createDevice(payload: DeviceWriteRequest): Promise<DeviceWriteResponse> {

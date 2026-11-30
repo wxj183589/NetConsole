@@ -724,7 +724,7 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(mocks.listDevices).toHaveBeenLastCalledWith(expect.objectContaining({
       device_category_values: ['SERVER'],
       device_subcategory_values: ['H3C_SERVER'],
-    }))
+    }), expect.any(AbortSignal))
 
     mocks.getActiveSite.mockResolvedValue({ site_id: 'other-site', display_name: '其他局点' })
     window.dispatchEvent(new CustomEvent('netconsole:current-site-changed'))
@@ -733,7 +733,7 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(mocks.listDevices).toHaveBeenLastCalledWith(expect.objectContaining({
       device_category_values: ['NETWORK'],
       device_subcategory_values: ['SWITCH'],
-    }))
+    }), expect.any(AbortSignal))
     wrapper.unmount()
   })
 
@@ -744,7 +744,9 @@ describe('DeviceManagementView mounted interactions', () => {
     mocks.listDevices.mockImplementationOnce(() => old)
     const buttons = wrapper.findAll('.device-groups > button')
     await buttons.find((button) => button.text().startsWith('车载 MR'))!.trigger('click')
+    const previous = mocks.listDevices.mock.calls.at(-1)?.[1] as AbortSignal
     await buttons.find((button) => button.text().startsWith('全部设备'))!.trigger('click')
+    expect(previous.aborted).toBe(true)
     await flushPromises()
     resolveOld({ items: [], groups: [], site_name: '旧结果', total: 0, page: 1, page_size: 50, total_pages: 1 })
     await flushPromises()
@@ -757,10 +759,10 @@ describe('DeviceManagementView mounted interactions', () => {
     const buttons = wrapper.findAll('.device-groups > button')
     await buttons.find((button) => button.text().startsWith('车载 MR'))!.trigger('click')
     await flushPromises()
-    expect(mocks.listDevices).toHaveBeenLastCalledWith(expect.objectContaining({ group_values: ['1'], page: 1 }))
+    expect(mocks.listDevices).toHaveBeenLastCalledWith(expect.objectContaining({ group_values: ['1'], page: 1 }), expect.any(AbortSignal))
     await buttons.find((button) => button.text().startsWith('全部设备'))!.trigger('click')
     await flushPromises()
-    expect(mocks.listDevices).toHaveBeenLastCalledWith(expect.objectContaining({ group_values: [], page: 1 }))
+    expect(mocks.listDevices).toHaveBeenLastCalledWith(expect.objectContaining({ group_values: [], page: 1 }), expect.any(AbortSignal))
   })
 
   it('submits the merged connection gate, polls health after connection and renders observed metrics', async () => {
@@ -822,7 +824,7 @@ describe('DeviceManagementView mounted interactions', () => {
       group_values: ['1', '__ungrouped__'],
       connection_status_values: ['REACHABLE', 'UNREACHABLE'],
       work_scope_status_values: ['included'],
-    }))
+    }), expect.any(AbortSignal))
 
     mocks.chooseSavePath.mockResolvedValueOnce({ cancelled: false, path: 'D:\\exports\\filtered.csv' })
     await wrapper.get('[data-testid="device-export-csv-no-credentials"]').trigger('click')
