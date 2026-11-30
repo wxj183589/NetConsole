@@ -36,6 +36,7 @@ export function hierarchyGroups(snapshot: Infrastructure | undefined, search: st
   return [
     { name: '控制中心', ...select(['cocc', 'bocc']) },
     { name: '正线车站', ...select(['station']) },
+    { name: '站间区间', ...select(['section']) },
     { name: '车辆段与停车场', ...select(['depot', 'parking_yard']) },
     { name: '车载设备', ...select(['train']) },
   ]

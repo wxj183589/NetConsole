@@ -18,6 +18,9 @@ import {
 } from '../events'
 import TaskDetailDrawer from './TaskDetailDrawer.vue'
 
+type SummaryFilter = 'all' | 'active' | 'attention' | 'completed' | 'running' | 'queued' | 'success' | 'failed'
+defineProps<{ statusBar?: boolean }>()
+
 const GLOBAL_POLLING_CONSUMER = 'global-task-center'
 const TERMINAL_STATUSES = new Set(['COMPLETED', 'FAILED', 'CANCELLED', 'ABORTED', 'STOPPED'])
 const QUEUED_STATUSES = new Set(['CREATED', 'QUEUED', 'PENDING'])
@@ -41,7 +44,7 @@ const drawerVisible = ref(false)
 const detailVisible = ref(false)
 const detailTaskId = ref('')
 const detailSource = ref<'notification' | 'global-list' | 'floating' | 'native'>('global-list')
-const drawerFilter = ref<'all' | 'active' | 'attention' | 'completed' | 'running' | 'queued'>('all')
+const drawerFilter = ref<SummaryFilter>('all')
 const focusedTaskId = ref('')
 const floatingMinimized = ref(false)
 const floatingDismissedSignature = ref('')
@@ -92,6 +95,8 @@ const drawerTasks = computed(() => {
     .slice(0, 12)
 })
 const drawerFilterOptions = computed(() => [
+  { label:t('shell.task_success', '成功'), value:'success' },
+  { label:t('shell.task_failed', '失败'), value:'failed' },
   { label: t('job_center.filter.all', '全部'), value: 'all' },
   { label: t('job_center.filter.active', '进行中'), value: 'active' },
   { label: t('job_center.filter.attention', '失败/告警'), value: 'attention' },
@@ -225,6 +230,8 @@ function matchesDrawerFilter(task: TaskItem): boolean {
     return !task.acknowledged_at && (task.status === 'FAILED' || task.status === 'ABORTED' || task.has_warning)
   }
   if (drawerFilter.value === 'completed') return TERMINAL_STATUSES.has(task.status)
+  if (drawerFilter.value === 'success') return task.status === 'COMPLETED'
+  if (drawerFilter.value === 'failed') return task.status === 'FAILED'
   if (drawerFilter.value === 'running') return RUNNING_STATUSES.has(task.status)
   if (drawerFilter.value === 'queued') return QUEUED_STATUSES.has(task.status)
   return true
@@ -656,7 +663,14 @@ function terminalTitle(task: TaskItem, kind: 'success' | 'warning' | 'failure'):
 
 <template>
   <div class="global-task-center">
-    <el-tooltip content="任务中心" placement="bottom">
+    <nav v-if="statusBar" class="task-status-counts" :aria-label="t('shell.task_center', '任务中心')">
+      <button type="button" @click="drawerFilter = 'all'; openTaskSummaryDrawer()">{{ t('shell.task_center', '任务中心') }}</button>
+      <button type="button" @click="drawerFilter = 'running'; openTaskSummaryDrawer()">{{ runningTasks.length }} {{ t('shell.task_running', '运行中') }}</button>
+      <button type="button" @click="drawerFilter = 'queued'; openTaskSummaryDrawer()">{{ queuedTasks.length }} {{ t('shell.task_queued', '等待') }}</button>
+      <button type="button" @click="drawerFilter = 'success'; openTaskSummaryDrawer()">{{ store.completedCount }} {{ t('shell.task_success', '成功') }}</button>
+      <button type="button" @click="drawerFilter = 'failed'; openTaskSummaryDrawer()">{{ store.failedCount }} {{ t('shell.task_failed', '失败') }}</button>
+    </nav>
+    <el-tooltip v-else content="任务中心" placement="bottom">
       <el-badge
         :value="badgeCount"
         :hidden="badgeCount === 0"
@@ -855,6 +869,9 @@ function terminalTitle(task: TaskItem, kind: 'success' | 'warning' | 'failure'):
 </template>
 
 <style scoped>
+.task-status-counts { display: flex; flex-wrap: wrap; gap: 2px; }
+.task-status-counts button { color: inherit; font: inherit; border: 0; background: transparent; cursor: pointer; padding: 3px 6px; }
+.task-status-counts button:hover { color: var(--nc-text-active); background: var(--nc-bg-hover); }
 .global-task-center { flex: 0 0 auto; }
 .global-task-indicator { display: grid; width: 34px; height: 34px; padding: 0; place-items: center; border: 1px solid var(--nc-border-light); border-radius: 9px; background: var(--nc-bg-card); color: var(--nc-text-secondary); cursor: pointer; }
 .global-task-indicator:hover { border-color: var(--nc-primary); color: var(--nc-primary); }

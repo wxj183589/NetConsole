@@ -1,5 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import ContextPanel from '../../workspace/ContextPanel.vue'
+import { useTaskStore } from '../../../stores/tasks'
+import { useWorkspaceStore } from '../../../stores/workspace'
+import type { InfrastructureNode } from '../../../api/railInfrastructure'
+
 import { storeToRefs } from 'pinia'
 import { useRailInfrastructureStore } from '../../../stores/railInfrastructure'
 import { t } from '../../../i18n/runtime'
@@ -24,8 +29,15 @@ import {
 
 const props = defineProps<{ siteId: string; revisionKey?: string; initialNodeUid?: string }>()
 const router = useRouter()
+const workspace = useWorkspaceStore()
+const taskStore = useTaskStore()
+const contextMode = ref<'open' | 'compact' | 'closed'>('open')
+const kindFilter = ref<InfrastructureNode['kind'] | ''>('')
+const kindOptions = [
+  ['cocc','中心控制室'], ['bocc','备用控制室'], ['station','正线车站'],
+  ['section','站间区间'], ['depot','车辆段'], ['parking_yard','停车场'], ['train','列车'],
+] as const
 const { snapshot, loading, error, search, selectedUid, showUnassociated, selectedDevice, retry } = storeToRefs(useRailInfrastructureStore())
-const compactPane = ref<'node' | 'device'>(selectedDevice.value ? 'device' : 'node')
 const relationshipDirty = ref(false)
 const relationshipSaving = ref(false)
 const aps = ref<InfrastructureSwitchAps>()
@@ -42,11 +54,17 @@ const relationshipNodeUid = ref('')
 const assetDialog = ref<'add' | 'edit'>()
 const nodeDialog = ref<'add' | 'edit'>()
 
-const node = computed(() => snapshot.value?.nodes.find((item) => item.uid === selectedUid.value && item.kind !== 'section'))
+const node = computed(() => snapshot.value?.nodes.find((item) => item.uid === selectedUid.value))
 const depotCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'depot' || item.kind === 'parking_yard').length ?? 0)
 const stationCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'station').length ?? 0)
 const trainCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'train').length ?? 0)
-const filteredGroups = computed(() => hierarchyGroups(snapshot.value, search.value))
+const filteredGroups = computed(() => hierarchyGroups(snapshot.value, search.value).map(group => ({
+  ...group, items: kindFilter.value ? group.items.filter(item => item.kind === kindFilter.value) : group.items,
+})).filter(group => !kindFilter.value || group.items.length))
+const relatedTasks = computed(() => {
+  const deviceIds = new Set(selectedDevice.value ? [selectedDevice.value.device_uuid] : node.value?.devices.map(device => device.device_uuid))
+  return taskStore.tasks.filter(task => deviceIds.has(task.device_id)).slice(0, 8)
+})
 const fields = computed(() => node.value ? nodeFields(node.value) : [])
 const devices = computed(() => uniqueDevices((showUnassociated.value ? snapshot.value?.unassociated_devices : node.value?.devices) ?? []))
 const historyNames = computed(() => node.value?.aliases.filter(alias => alias.name.trim() && alias.name !== node.value?.name && (alias.name_type !== 'engineering' || alias.valid_to)) ?? [])
@@ -59,21 +77,21 @@ async function mayLeaveRelationship(): Promise<boolean> {
 }
 async function selectNode(uid = '', unassociated = false): Promise<void> {
   if (!await mayLeaveRelationship()) return
+  contextMode.value = 'open'
   selectedUid.value = uid
   showUnassociated.value = unassociated
   selectedDevice.value = undefined
   selectedAp.value = undefined
   relationshipNodeUid.value = ''
-  compactPane.value = 'node'
 }
 
 async function selectDevice(device: InfrastructureDevice): Promise<void> {
   if (!await mayLeaveRelationship()) return
+  contextMode.value = 'open'
   apPage.value = 1
   selectedDevice.value = device
   selectedAp.value = undefined
   relationshipNodeUid.value = ''
-  compactPane.value = 'device'
 }
 
 watch(() => [props.siteId, props.revisionKey, props.initialNodeUid, retry.value], async (_, __, cleanup) => {
@@ -95,7 +113,7 @@ watch(() => [props.siteId, props.revisionKey, props.initialNodeUid, retry.value]
     if (controller.signal.aborted) return
     snapshot.value = result
     if (props.initialNodeUid && props.initialNodeUid !== selectedUid.value) {
-      if (result.nodes.some(item => item.uid === props.initialNodeUid && item.kind !== 'section')) await selectNode(props.initialNodeUid)
+      if (result.nodes.some(item => item.uid === props.initialNodeUid)) await selectNode(props.initialNodeUid)
       else {
         await selectNode()
         error.value = t('engineering.missing_node', '工程节点不可用或已不存在')
@@ -181,7 +199,6 @@ watch(() => [props.siteId, selectedDevice.value?.device_uuid], async (_, __, cle
 async function selectAp(ap: InfrastructureSwitchAps['items'][number]) {
   if (!await mayLeaveRelationship()) return
   selectedAp.value = ap
-  compactPane.value = 'device'
 }
 async function selectRelationshipNode(uid: string) {
   if (await mayLeaveRelationship()) relationshipNodeUid.value = uid
@@ -207,13 +224,26 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship })
         <input v-model="search" type="search" placeholder="搜索编号、名称、历史名称或设备">
       </label>
       <el-button :loading="loading" @click="retry++">{{ t('common.refresh', '刷新') }}</el-button>
-      <div class="compact-switch" :aria-label="t('infrastructure.panes', '工作区视图')">
-        <button type="button" :aria-pressed="compactPane === 'node'" @click="compactPane = 'node'">{{ t('infrastructure.node_details', '工程资料') }}</button>
-        <button type="button" :aria-pressed="compactPane === 'device'" :disabled="!selectedDevice" @click="compactPane = 'device'">{{ t('infrastructure.device_details', '设备详情') }}</button>
-      </div>
+      <el-select v-model="kindFilter" class="kind-filter" :placeholder="t('infrastructure.all_node_types', '全部类型')" :aria-label="t('infrastructure.node_type_filter', '节点类型筛选')">
+        <el-option value="" :label="t('infrastructure.all_node_types', '全部类型')" />
+        <el-option v-for="[value, label] in kindOptions" :key="value" :value="value" :label="t('infrastructure.type.' + value, label)" />
+      </el-select>
+      <el-button :aria-expanded="contextMode === 'open'" @click="contextMode = contextMode === 'open' ? 'closed' : 'open'">{{ t('shell.toggle_context', '上下文') }}</el-button>
+        <header class="section-heading">
+          <h3 class="selected-node">{{ selectedDevice ? t('infrastructure.device_context', '设备工程上下文') : showUnassociated ? '未关联设备' : node?.name ?? t('infrastructure.line_overview', '线路概览') }}</h3>
+          <el-button v-if="node?.station && isFeatureEnabled('capability.rail_transit.wireless_dashboard')" link type="primary" @click="router.push({ name: 'rail-transit-wireless-dashboard', query: { station_id: node.station.id } })">{{ t('engineering.wireless', '无线看板') }}</el-button>
+          <template v-if="snapshot?.organization_initialized && snapshot.organization_writable && isFeatureEnabled('capability.rail_infrastructure.write')">
+            <div>
+              <el-button size="small" @click="nodeDialog = 'add'">新增组织</el-button>
+              <el-button v-if="node?.source === 'engineering' && node.kind !== 'train' && node.kind !== 'section'" size="small" @click="nodeDialog = 'edit'">编辑组织</el-button>
+              <el-button size="small" @click="assetDialog = 'add'">添加现有设备</el-button>
+              <el-button size="small" @click="assetDialog = 'edit'">编辑设备</el-button>
+            </div>
+          </template>
+        </header>
     </header>
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
-    <div v-loading="loading" class="workbench-columns" :data-compact-pane="compactPane">
+    <div v-loading="loading" class="workbench-columns" :class="'context-' + contextMode">
       <nav class="workbench-column organization" aria-label="组织结构树">
         <button class="tree-root" type="button" :aria-pressed="!node && !showUnassociated" @click="selectNode()">{{ t('infrastructure.line_overview', '线路概览') }}</button>
         <details v-for="group in filteredGroups" :key="group.name" open>
@@ -226,19 +256,11 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship })
           @click="selectNode('', true)">未关联设备 <span v-if="snapshot.unassociated_device_count">{{ snapshot.unassociated_device_count }}</span></button>
       </nav>
 
+      <ContextPanel v-model:mode="contextMode" class="organization-context"
+        :title="selectedAp ? t('infrastructure.ap_details', 'AP 详情') : selectedDevice ? t('infrastructure.device_details', '设备详情') : t('infrastructure.node_details', '工程资料')"
+        :kind="selectedAp ? 'ap' : selectedDevice ? 'device' : 'node'">
       <div class="workbench-column node-content">
-        <header class="section-heading">
-          <h3 class="selected-node">{{ selectedDevice ? t('infrastructure.device_context', '设备工程上下文') : showUnassociated ? '未关联设备' : node?.name ?? t('infrastructure.line_overview', '线路概览') }}</h3>
-          <el-button v-if="node?.station && isFeatureEnabled('capability.rail_transit.wireless_dashboard')" link type="primary" @click="router.push({ name: 'rail-transit-wireless-dashboard', query: { station_id: node.station.id } })">{{ t('engineering.wireless', '无线看板') }}</el-button>
-          <template v-if="snapshot?.organization_initialized && snapshot.organization_writable && isFeatureEnabled('capability.rail_infrastructure.write')">
-            <div>
-              <el-button size="small" @click="nodeDialog = 'add'">新增组织</el-button>
-              <el-button v-if="node?.source === 'engineering' && node.kind !== 'train'" size="small" @click="nodeDialog = 'edit'">编辑组织</el-button>
-              <el-button size="small" @click="assetDialog = 'add'">添加现有设备</el-button>
-              <el-button size="small" @click="assetDialog = 'edit'">编辑设备</el-button>
-            </div>
-          </template>
-        </header>
+        <h3 class="selected-node">{{ selectedDevice?.name || node?.name || (showUnassociated ? '未关联设备' : snapshot?.line_name) }}</h3>
         <template v-if="node && !selectedDevice">
           <dl class="node-facts">
             <div v-for="field in fields" :key="field.label"><dt>{{ t(`infrastructure.field.${field.label}`, field.label) }}</dt><dd><template v-if="node.kind === 'train' && field.label.startsWith('MR-') && devices.some(device => device.role === field.label)"><button v-for="device in devices.filter(device => device.role === field.label)" :key="device.device_uuid" class="device-link" type="button" @click="selectDevice(device)">{{ device.name }}</button></template><template v-else>{{ t(`infrastructure.value.${field.value}`, field.value) }}</template></dd></div>
@@ -248,7 +270,7 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship })
             <summary>{{ t('infrastructure.name_history', '名称历史') }}</summary>
             <ul><li v-for="(alias, index) in historyNames" :key="index">{{ alias.name }}<span v-if="alias.valid_from || alias.valid_to"> · {{ alias.valid_from || '起始未知' }} 至 {{ alias.valid_to || '当前' }}</span></li></ul>
           </details>
-          <details class="node-section engineering-relations">
+          <details v-if="node.kind !== 'section'" class="node-section engineering-relations">
             <summary>{{ t('infrastructure.relationships', '工程关系') }}</summary>
             <RelationshipEditor :key="node.uid" :site-id="siteId" :entity-uid="node.uid" :entity-kind="node.kind" :entity-name="node.name" @busy-change="relationshipSaving=$event" @dirty-change="relationshipDirty=$event" @saved="retry++" />
           </details>
@@ -295,9 +317,12 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship })
           <el-pagination v-if="aps && aps.total > aps.page_size" v-model:current-page="apPage" small
             layout="prev, pager, next" :page-size="aps.page_size" :total="aps.total" />
         </section>
+        <section v-if="relatedTasks.length && isFeatureEnabled('module.task_center')" class="node-section">
+          <h4>{{ t('infrastructure.related_tasks', '相关任务') }}</h4>
+          <el-button v-for="task in relatedTasks" :key="task.id" link type="primary" @click="workspace.openOrActivateRoute('/tasks?task_id=' + encodeURIComponent(task.id))">{{ task.name || task.id }}</el-button>
+        </section>
       </div>
-      <aside class="workbench-column device-content" aria-label="设备详情">
-        <h3 v-if="!selectedDevice">设备详情</h3>
+      <div v-if="selectedDevice" class="workbench-column device-content" aria-label="设备详情">
         <DeviceDetailPanel v-if="selectedDevice" v-show="!selectedAp" :key="selectedDevice.device_uuid" :device-uuid="selectedDevice.device_uuid" mode="page" />
         <section v-if="selectedAp" class="ap-engineering-detail">
           <h3>{{ selectedAp.ap_name || t('infrastructure.identity_unconfirmed', '身份未确认') }}</h3>
@@ -309,8 +334,8 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship })
           </dl>
           <el-button @click="selectedAp = undefined">{{ t('infrastructure.back_device', '返回设备详情') }}</el-button>
         </section>
-        <p v-if="!selectedDevice" class="empty-state">选择设备查看接口、光模块和采集记录。</p>
-      </aside>
+      </div>
+      </ContextPanel>
     </div>
     <OrganizationAssetsDialog v-if="assetDialog && snapshot" :key="siteId" :site-id="siteId" :nodes="snapshot.nodes"
       :current-uid="node?.uid ?? ''" :add="assetDialog === 'add'" @close="assetDialog = undefined"
@@ -339,7 +364,7 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship })
 .compact-switch button { padding: 5px 10px; color: inherit; background: transparent; border: 1px solid var(--nc-border); border-radius: 5px; cursor: pointer; }
 .compact-switch button:disabled { color: var(--nc-text-secondary); cursor: default; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.workbench-columns { display: grid; flex: 1; grid-template-columns: clamp(240px, 18cqw, 280px) clamp(340px, 28cqw, 420px) minmax(500px, 1fr); grid-template-rows: minmax(0, 1fr); min-width: 0; min-height: 0; border: 1px solid var(--nc-border); border-radius: 8px; overflow: hidden; }
+.workbench-columns { display: grid; flex: 1; grid-template-columns: minmax(0, 1fr) clamp(344px, 24cqw, 380px); grid-template-rows: minmax(0, 1fr); min-width: 0; min-height: 0; border: 1px solid var(--nc-border); border-radius: 8px; overflow: hidden; }
 .workbench-column { min-width: 0; min-height: 0; padding: 12px; overflow: auto; overscroll-behavior: contain; }
 .workbench-column + .workbench-column { border-left: 1px solid var(--nc-border); }
 .organization details { margin: 6px 0 10px; }
@@ -369,16 +394,14 @@ button[aria-pressed="true"] { color: var(--el-color-primary); }
 .device-content :deep(.device-detail-panel) { min-height: 0; flex: 1; height: auto; }
 .device-content :deep(.detail-heading > div > p) { display: none; }
 .device-content > .relationship-editor { flex: 0 1 auto; overflow: auto; }
-@container (max-width: 1100px) {
-  .workbench-columns { grid-template-columns: 240px minmax(0, 1fr); }
-  .compact-switch { display: flex; gap: 6px; }
-  .node-content, .device-content { grid-column: 2; grid-row: 1; }
-  [data-compact-pane="node"] > .device-content, [data-compact-pane="device"] > .node-content { display: none; }
-}
+.kind-filter { width: 132px; }
+.section-heading { flex: 1 1 100%; }
+.context-compact { grid-template-columns: minmax(0, 1fr) 48px; }
+.context-closed { grid-template-columns: minmax(0, 1fr); }
+.node-content { flex: none; }
+.device-content { min-height: 420px; }
 @container (max-width: 740px) {
-  .workbench-columns { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(140px, .3fr) minmax(0, 1fr); }
-  .organization { grid-column: 1; grid-row: 1; }
-  .node-content, .device-content { grid-column: 1; grid-row: 2; border-left: 0; border-top: 1px solid var(--nc-border); }
+  .workbench-columns:not(.context-compact):not(.context-closed) { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(140px, .4fr) minmax(0, 1fr); }
   .site-counts { order: 1; flex-basis: 100%; }
 }
 </style>

@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
 import source from './AppLayout.vue?raw'
+import rail from './GlobalNavigationRail.vue?raw'
+import sidebar from './ModuleSidebar.vue?raw'
 import routeViewSource from './AppRouteView.vue?raw'
 import ncLayoutSource from './NcLayout.vue?raw'
 import routesSource from '../router/routes.ts?raw'
@@ -15,7 +17,8 @@ const styles = readFileSync(fileURLToPath(new URL('../styles/main.css', import.m
 describe('App layout foundation', () => {
   it('renders navigation from the shared registry instead of hard-coded entries', () => {
     expect(source).toContain("from '../navigation/registry'")
-    expect(source).toContain('v-for="entry in navigationItems"')
+    expect(source).toContain(':entries="navigationItems"')
+    expect(rail).toContain('v-for="entry in entries"')
     expect(source).not.toContain('route.path.startsWith')
     expect(source).not.toContain('<span>设备管理</span>')
   })
@@ -35,21 +38,19 @@ describe('App layout foundation', () => {
 
   it('keeps sidebar state and responds at collapse and drawer breakpoints', () => {
     expect(source).toContain("const COLLAPSED_KEY = 'netconsole.desktop.sidebar.collapsed'")
-    expect(source).toContain("const OPEN_GROUPS_KEY = 'netconsole.desktop.sidebar.open-groups'")
+    expect(source).toContain('netconsole.workspace.favorites')
     expect(source).not.toContain('netconsole.web.sidebar')
     expect(source).toContain('sessionStorage.setItem(COLLAPSED_KEY')
-    expect(source).toContain('sessionStorage.setItem(OPEN_GROUPS_KEY')
+    expect(source).toContain("sessionStorage.setItem('netconsole.workspace.recent'")
     expect(source).toContain('viewportWidth.value < 1100')
     expect(source).toContain('viewportWidth.value < 850')
-    expect(styles).toContain('.app-menu .el-sub-menu__title')
-    expect(styles).toContain('.app-menu .el-menu--inline')
+    expect(sidebar).toContain('.app-menu .el-menu-item')
+    expect(sidebar).toContain('.module-sidebar.compact')
     expect(styles).toContain('@media (max-width: 850px)')
     expect(styles).toContain('html, body, #app { width: 100%; min-width: 0;')
-    expect(source).toContain("'var(--nc-shell-sidebar-width)'")
-    expect(source).toContain('class="brand-logo"')
-    expect(source).toContain("const BRAND_LOGO_URL = '/branding/netconsole.png'")
-    expect(source).toContain(':src="BRAND_LOGO_URL"')
-    expect(source).toContain('alt="NetConsole"')
+    expect(source).toContain('--nc-workspace-module-width: 232px')
+    expect(rail).toContain("const brandLogo = '/branding/netconsole.png'")
+    expect(rail).toContain('alt="NetConsole"')
     expect(source).not.toMatch(/>\s*NC\s*</)
     expect(styles).toContain('.brand-logo { flex: 0 0 auto; width: 56px; max-height: 34px; object-fit: contain; }')
     expect(source).not.toContain('Shift+单击')
@@ -57,7 +58,7 @@ describe('App layout foundation', () => {
     expect(source).not.toContain('<span>{{ backendOnline ?')
     expect(source).toContain('打开更新日志')
     expect(source).not.toContain('sidebar-note')
-    expect(styles).toContain('.app-sidebar.collapsed .brand-logo')
+    expect(rail).toContain('width: var(--nc-workspace-rail-width)')
     expect(styles).toContain('height: var(--nc-shell-header-height)')
     expect(styles).toContain('padding: var(--nc-content-padding)')
     expect(styles).not.toContain('min-width: 960px')
@@ -74,10 +75,10 @@ describe('App layout foundation', () => {
   })
 
   it('passes the remaining shell height through one scrollable route viewport', () => {
-    expect(styles).toContain('.app-shell { position: relative; height: 100dvh; overflow: hidden; }')
-    expect(styles).toContain('.app-main.el-main { display: flex; width: 100%; min-height: 0;')
+    expect(source).toContain('height: 100dvh; display: flex; overflow: hidden;')
+    expect(source).toContain('.app-main { display: flex; flex-direction: column; width: 100%; flex: 1; min-height: 0;')
     expect(styles).toContain('.app-route-viewport { flex: 1 1 auto; min-height: 0; overflow: auto; }')
-    expect(styles).toContain('.frontend-build-warning { flex: 0 0 auto;')
+    expect(source).toContain('.frontend-build-warning { flex: 0 0 auto;')
   })
 
   it('keeps the root menu on the sidebar palette after lazy Element Plus styles load', () => {
@@ -92,7 +93,7 @@ describe('App layout foundation', () => {
     expect(styles).toContain('.app-workspace { width: 0; height: 100%; min-width: 0; min-height: 0; flex: 1 1 auto; }')
     expect(styles).toContain('.app-shell .app-workspace .app-main > * { width: 100%; max-width: var(--nc-content-max-width); margin-inline: 0; }')
     expect(styles).toContain('.app-main .el-table { width: 100%; }')
-    expect(styles).toContain('.app-main.el-main { display: flex; width: 100%;')
+    expect(source).toContain('.app-main { display: flex; flex-direction: column; width: 100%;')
     expect(styles).toContain('.task-center { max-width: var(--nc-content-max-width); margin-inline: 0; }')
     expect(styles).toContain('@media (max-width: 850px)')
     expect(ncLayoutSource).toContain("maxWidth: 'var(--nc-content-max-width)'")
