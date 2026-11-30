@@ -49,7 +49,7 @@ async function load(page = query.page): Promise<void> {
     search: query.search, page, page_size: pageSize, work_scope_status: 'all' as const,
     group_values: selection.value, sort_by: query.sortBy, sort_order: query.sortOrder,
   }
-  await requestPage(JSON.stringify(params), signal => listDevices(params, signal))
+  await requestPage(JSON.stringify([site, params]), signal => listDevices(params, signal))
   if (state.value !== 'SUCCESS' && state.value !== 'EMPTY') return
   const current = result.value
   if (!current || version !== loadVersion) return
@@ -61,8 +61,8 @@ async function load(page = query.page): Promise<void> {
 }
 
 function loadGroups(): Promise<void> {
-  return stats.load(site, async () => {
-    const [groups, totals] = await Promise.all([listDeviceGroups(), getDeviceGroupTotals()])
+  return stats.load(site, async signal => {
+    const [groups, totals] = await Promise.all([listDeviceGroups(signal), getDeviceGroupTotals(signal)])
     return { groups, totals }
   })
 }
@@ -132,7 +132,7 @@ onBeforeUnmount(() => {
           <el-button link @click="loadGroups">{{ t('common.retry', '重试') }}</el-button>
         </el-alert>
       </DeviceGroupPanel>
-      <div class="archive-main">
+      <div class="archive-main" :data-state="state.toLowerCase()" :aria-busy="state === 'LOADING' || state === 'REFRESHING'">
     <form class="archive-search" @submit.prevent="submitSearch">
       <el-input v-model="searchInput" :prefix-icon="Search" clearable :aria-label="t('device_archive.search', '搜索设备')" :placeholder="t('device_archive.search', '搜索设备')" @clear="submitSearch" />
       <el-button native-type="submit">{{ t('device_archive.search_action', '搜索') }}</el-button>
@@ -140,7 +140,7 @@ onBeforeUnmount(() => {
     <el-alert v-if="state === 'ERROR'" type="error" :closable="false" :title="loadErrorTitle">
       <el-button size="small" @click="load()">{{ t('common.retry', '重试') }}</el-button>
     </el-alert>
-    <el-skeleton v-if="showSkeleton" :rows="6" />
+    <el-skeleton v-if="showSkeleton" :rows="6" aria-busy="true" />
     <el-table v-if="result" v-loading="state === 'REFRESHING'" :data="result.items" row-key="device_uuid" height="100%" :empty-text="t('device_archive.empty', '没有匹配的设备')" :default-sort="query.sortBy === 'default' ? undefined : { prop: query.sortBy, order: query.sortOrder === 'asc' ? 'ascending' : 'descending' }" @sort-change="sort">
       <el-table-column prop="name" sortable="custom" :label="t('device_archive.name', '设备名称')" min-width="180" show-overflow-tooltip>
         <template #default="{ row }">
