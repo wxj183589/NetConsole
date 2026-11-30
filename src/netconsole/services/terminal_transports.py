@@ -356,7 +356,9 @@ class TelnetInteractiveTransport:
             if not username_sent and re.search(r"(?i)(login|username|user\s*name)\s*[:：]\s*$", visible):
                 self._send_bytes((self.target.username + "\r\n").encode(self.encoding, errors="replace"))
                 username_sent, visible = True, ""
-            elif username_sent and not password_sent and re.search(r"(?i)password\s*[:：]\s*$", visible):
+            elif not password_sent and re.search(r"(?i)password\s*[:：]\s*$", visible):
+                # Password-only Comware console access never prompts for a username.
+                username_sent = True
                 self._send_bytes((self.target.password + "\r\n").encode(self.encoding, errors="replace"))
                 password_sent, visible = True, ""
                 self._auth_check_until = time.monotonic() + 15

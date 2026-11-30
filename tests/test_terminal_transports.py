@@ -306,12 +306,13 @@ def test_telnet_transport_uses_real_iac_login_and_interactive_stream(tmp_path, m
     assert received[3] == "中文\r\nnext\r\n\r\n\r\n\x03".encode(target.encoding)
 
 
-def test_telnet_transport_logs_in_with_password_only(tmp_path) -> None:
+@pytest.mark.parametrize("username", ["", "configured-operator"])
+def test_telnet_transport_logs_in_with_password_only(tmp_path, username: str) -> None:
     port, received, thread = _start_telnet_server(password_only=True)
     paths = PathResolver(data_root=tmp_path / "data")
     target = ConnectionTarget(
         protocol="Telnet", device_type="hp_comware_telnet", host="127.0.0.1",
-        port=port, username="", password="secret",
+        port=port, username=username, password="secret",
     )
     transport = TelnetInteractiveTransport(paths, target, site_id="test")
     try:
