@@ -25,6 +25,19 @@ describe('Send String parser', () => {
     expect(() => parseSendString(value)).toThrow(/转义/)
   })
 
+  it('interprets a spaced pause line in seconds without sending the pause value', () => {
+    expect(parseSendString('display version\r\n\\p 1\r\ndisplay interface brief\r').segments).toEqual([
+      { kind: 'write', text: 'display version\r\n' },
+      { kind: 'pause', milliseconds: 1000 },
+      { kind: 'write', text: 'display interface brief\r' },
+    ])
+    expect(parseSendString(String.raw`\p 1 literal`).segments).toEqual([
+      { kind: 'pause', milliseconds: 1000 },
+      { kind: 'write', text: ' 1 literal' },
+    ])
+    expect(() => parseSendString(String.raw`\p 61`)).toThrow('60 秒')
+  })
+
   it('bounds text before parsing', () => {
     expect(parseSendString('display\\sclock\\r\\p250done').segments).toEqual([
       { kind: 'write', text: 'display clock\r' },

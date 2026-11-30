@@ -138,6 +138,7 @@ class TerminalBatchRequest(BaseModel):
     scope: Literal["current", "selected", "all", "new"] = "current"
     group_id: str = ""
     button_id: str = ""
+    expected_button_text: str | None = Field(default=None, max_length=65536)
     execution_mode: Literal["sequential", "concurrent"] = "concurrent"
     max_concurrency: int = Field(default=4, ge=1, le=16)
     device_timeout: float = Field(default=15, ge=1, le=300)
@@ -192,6 +193,7 @@ def batch_send(request: Request, payload: TerminalBatchRequest):
             payload.max_retries,
             payload.fail_policy,
             payload.output_wait_timeout,
+            expected_button_text=payload.expected_button_text,
         )
     except BaseException as exc:
         raise _translate_error(exc) from exc

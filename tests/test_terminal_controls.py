@@ -30,8 +30,32 @@ def test_send_string_exact_escapes_and_pause():
     assert list(send_segments(r"display\sclock\r\p250display\sversion\r")) == [
         ("display clock\r", 0), ("", 0.25), ("display version\r", 0),
     ]
+    assert list(send_segments("display version\r\n\\p 1\r\ndisplay interface brief\r")) == [
+        ("display version\r\n", 0),
+        ("", 1),
+        ("display interface brief\r", 0),
+    ]
+    assert list(send_segments(r"\p 1 literal")) == [("", 1), (" 1 literal", 0)]
+    with pytest.raises(ValueError, match="60 秒"):
+        list(send_segments(r"\p 61"))
     with pytest.raises(ValueError, match="60000"):
         list(send_segments(r"bad\p60001"))
+
+
+def test_batch_rejects_stale_quick_button_preview(tmp_path, monkeypatch):
+    manager, _, _ = _manager_fixture(tmp_path, monkeypatch)
+    try:
+        dispatcher = manager.dispatcher
+        with pytest.raises(ValueError, match="内容已修改"):
+            dispatcher.submit(
+                ["existing-session"],
+                r"display clock\r",
+                button=("group-0", "version-0"),
+                expected_button_text=r"display clock\r",
+            )
+        assert dispatcher.jobs == {}
+    finally:
+        manager.close()
 
 
 def test_button_store_roundtrip_five_buttons_and_validation(tmp_path, monkeypatch):

@@ -36,6 +36,17 @@ def send_segments(text: str):
                 if buffer:
                     yield buffer, 0
                     buffer = ""
+                at_line_start = index == 1 or text[index - 2] in "\r\n"
+                spaced_pause = at_line_start and re.match(
+                    r" +([0-9]+)[ \t]*(?:\r\n|\r|\n|$)", text[index + 1:]
+                )
+                if spaced_pause:
+                    digits = spaced_pause[1].lstrip("0")
+                    if not digits or len(digits) > 2 or int(digits) > 60:
+                        raise ValueError("暂停时长须为 1 至 60 秒")
+                    yield "", int(digits)
+                    index += 1 + len(spaced_pause[0])
+                    continue
                 start = index + 1
                 while index + 1 < len(text) and "0" <= text[index + 1] <= "9":
                     index += 1
@@ -267,6 +278,8 @@ class BatchCommandDispatcher:
         max_retries=0,
         fail_policy="continue",
         output_wait_timeout=1,
+        *,
+        expected_button_text=None,
     ):
         if (
             not session_ids
@@ -305,6 +318,8 @@ class BatchCommandDispatcher:
                 raise ValueError("快捷按钮不存在或已禁用")
             if item["action"] != "SEND_STRING":
                 raise ValueError("非命令按钮不能作为命令发送")
+            if expected_button_text is not None and item["text"] != expected_button_text:
+                raise ValueError("快捷按钮内容已修改，请刷新后重新预览")
             text, mode = item["text"], "escaped"
         if mode == "escaped":
             segments = list(send_segments(text))

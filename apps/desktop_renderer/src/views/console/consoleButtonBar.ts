@@ -91,6 +91,15 @@ export function parseSendString(value: string): SendStringParseResult {
     }
     if (escape === 'p') {
       flush()
+      const atLineStart = index === 0 || value[index - 1] === '\r' || value[index - 1] === '\n'
+      const spacedPause = atLineStart && /^ +([0-9]+)[ \t]*(?:\r\n|\r|\n|$)/.exec(value.slice(index + 2))
+      if (spacedPause) {
+        const seconds = Number(spacedPause[1])
+        if (seconds < 1 || seconds > 60) throw new Error('暂停时长须为 1 至 60 秒')
+        segments.push({ kind: 'pause', milliseconds: seconds * 1000 })
+        index += 1 + spacedPause[0].length
+        continue
+      }
       const start = index + 2
       let end = start
       while (end < value.length && value[end]! >= '0' && value[end]! <= '9') end += 1

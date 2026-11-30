@@ -53,6 +53,17 @@ def test_console_followup_api_clones_keeps_secrets_backend_and_exports_zip(
         )
         exported = client.get("/api/terminal/quick-buttons/export")
         assert exported.json() == button_config
+        stale = client.post(
+            "/api/terminal/batch-sends",
+            json={
+                "session_ids": [first["session_id"]],
+                "group_id": "group-0",
+                "button_id": "version-0",
+                "expected_button_text": r"display clock\r",
+            },
+        )
+        assert stale.status_code == 422
+        assert "内容已修改" in stale.json()["detail"]
         sent = client.post(
             "/api/terminal/batch-sends",
             json={"session_ids": [first["session_id"]], "text": "display test\r"},
