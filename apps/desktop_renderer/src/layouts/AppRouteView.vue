@@ -9,19 +9,26 @@
     <RouterView v-slot="{ Component, route: viewRoute }">
       <KeepAlive :include="cachedWorkspaceComponentNames" :max="10">
         <component
-          v-if="viewRoute.name !== 'device-console'"
-          :is="cachedRouteComponent(Component, routeRenderKey(viewRoute.fullPath, viewRoute.name))"
+          v-if="Component && viewRoute.name !== 'device-console' && cachedKeys.has(routeRenderKey(viewRoute.fullPath, viewRoute.name))"
+          :is="cachedRouteComponent(routeRenderKey(viewRoute.fullPath, viewRoute.name))"
           :key="routeRenderKey(viewRoute.fullPath, viewRoute.name)"
-        />
+        >
+          <component :is="Component" />
+        </component>
       </KeepAlive>
+      <component
+        v-if="Component && viewRoute.name !== 'device-console' && !cachedKeys.has(routeRenderKey(viewRoute.fullPath, viewRoute.name))"
+        :is="Component"
+        :key="routeRenderKey(viewRoute.fullPath, viewRoute.name)"
+      />
     </RouterView>
   </div>
 </template>
 
 <script setup lang="ts">
-import { cloneVNode, computed, defineAsyncComponent, defineComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, defineComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import type { Component, VNode } from 'vue'
+import type { Component } from 'vue'
 
 import { useWorkspaceStore } from '../stores/workspace'
 import { CURRENT_SITE_CHANGED_EVENT } from '../workspace/site-switch'
@@ -38,15 +45,11 @@ function clearOldSiteConsole() { consoleGeneration.value++; consoleOpened.value 
 onMounted(() => window.addEventListener(CURRENT_SITE_CHANGED_EVENT, clearOldSiteConsole))
 onBeforeUnmount(() => window.removeEventListener(CURRENT_SITE_CHANGED_EVENT, clearOldSiteConsole))
 watch(isConsoleRoute, value => { if (value) consoleOpened.value = true })
-type CachedRouteComponent = {
-  sourceType: VNode['type']
-  wrapper: Component
-}
-
-const cachedRouteComponents = new Map<string, CachedRouteComponent>()
-const cachedWorkspaceComponentNames = computed(() => (
-  workspace.cachedTabs.map((tab) => cacheComponentName(`${String(tab.routeName)}:${tab.cacheKey}`))
+const cachedRouteComponents = new Map<string, Component>()
+const cachedKeys = computed(() => new Set(
+  workspace.cachedTabs.map(tab => `${String(tab.routeName)}:${tab.cacheKey}`),
 ))
+const cachedWorkspaceComponentNames = computed(() => [...cachedKeys.value].map(cacheComponentName))
 
 function routeRenderKey(fullPath: string, routeName: string | symbol | null | undefined): string {
   return `${String(routeName)}:${workspace.routeCacheKey(fullPath)}`
@@ -56,25 +59,22 @@ function cacheComponentName(cacheKey: string): string {
   return `WorkspacePage_${cacheKey.replace(/[^A-Za-z0-9_]/g, '_')}`
 }
 
-function cachedRouteComponent(component: VNode, cacheKey: string): Component {
+function cachedRouteComponent(cacheKey: string): Component {
   const existing = cachedRouteComponents.get(cacheKey)
-  if (existing?.sourceType === component.type) return existing.wrapper
-  const cached = defineComponent({
+  if (existing) return existing
+  const wrapper = defineComponent({
     name: cacheComponentName(cacheKey),
-    setup: () => () => cloneVNode(component),
+    setup: (_, { slots }) => () => slots.default?.(),
   })
-  cachedRouteComponents.set(cacheKey, { sourceType: component.type, wrapper: cached })
-  return cached
+  cachedRouteComponents.set(cacheKey, wrapper)
+  return wrapper
 }
 
-watch(
-  () => new Set(workspace.tabs.map((tab) => `${String(tab.routeName)}:${tab.cacheKey}`)),
-  (activeKeys) => {
-    for (const key of cachedRouteComponents.keys()) {
-      if (!activeKeys.has(key)) cachedRouteComponents.delete(key)
-    }
-  },
-)
+watch(cachedKeys, activeKeys => {
+  for (const key of cachedRouteComponents.keys()) {
+    if (!activeKeys.has(key)) cachedRouteComponents.delete(key)
+  }
+})
 </script>
 
 <style scoped>
