@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 
 import { DESKTOP_IPC, DESKTOP_SESSION_COOKIE, DESKTOP_SESSION_HEADER, type CloseToTrayState, type NativeActionResult, type RendererHostReport, type RendererRecoveryState, type RendererWorkloadReport, type SiteStorageRestartRequest, type TaskWindowContext, type WorkspaceWindowOpenRequest, type WorkspaceWindowSnapshot, type WorkspaceWindowStateResult } from '../shared/bridge'
 import { PythonBackendManager, type BackendRestartShutdown, type BackendRuntimeInfo } from './backend-manager'
-import { DailyRestartSchedule, DEFAULT_DAILY_RESTART } from './daily-restart'
+import { DailyRestartSchedule, DEFAULT_DAILY_RESTART, readDailyRestartResult } from './daily-restart'
 import { validateDailyRestartSettings } from '../shared/validation'
 import type { DailyRestartSettings } from '../shared/bridge'
 import { prepareWarmBackendHandoff } from './backend-handoff'
@@ -151,6 +151,7 @@ let shuttingDown = false
 let applicationRestartRequested = false
 let plannedApplicationRestart: (BackendRestartShutdown & { startedAt: number }) | undefined
 let restartSchedule: DailyRestartSchedule
+let lastRestartResult: ReturnType<typeof readDailyRestartResult> = null
 let restartTimer: ReturnType<typeof setInterval> | undefined
 let lastRestartDeferral = ''
 let backendHandoffInFlight = false
@@ -398,6 +399,7 @@ async function startDesktop(): Promise<void> {
     }
   }
   restartSchedule = new DailyRestartSchedule(restartSettings)
+  lastRestartResult = readDailyRestartResult(await uiPreferenceStore.get('desktop.daily-restart-result'))
   const storedCloseToTray = await uiPreferenceStore.get('desktop.close-to-tray')
   closeToTrayEnabled = typeof storedCloseToTray === 'boolean' ? storedCloseToTray : true
   workspaceLayoutStore = new WorkspaceLayoutStore(app.getPath('userData'), (event) => logger(event))
@@ -592,7 +594,7 @@ async function startDesktop(): Promise<void> {
     setCloseToTrayEnabled: updateCloseToTrayEnabled,
     restartBackend: restartManagedBackend,
     restartApplication,
-    getDailyRestartState: async () => restartSchedule.state(),
+    getDailyRestartState: async () => getDailyRestartState(),
     setDailyRestartSettings: saveDailyRestartSettings,
     reportUnsavedSystemSettings: (sender, dirty) => {
       const contents = sender as Electron.WebContents
@@ -945,9 +947,22 @@ async function saveDailyRestartSettings(settings: DailyRestartSettings) {
   try {
     await uiPreferenceStore!.set('desktop.daily-restart', settings)
     restartSchedule.configure(settings)
-    return restartSchedule.state()
+    return getDailyRestartState()
   } finally {
     restartSettingsSaving = false
+  }
+}
+
+function getDailyRestartState() {
+  return restartSchedule.state(lastRestartResult, applicationRestartRequested)
+}
+
+async function recordRestartResult(outcome: NonNullable<typeof lastRestartResult>['outcome'], at = new Date()): Promise<void> {
+  lastRestartResult = { at: at.toISOString(), outcome }
+  try {
+    await uiPreferenceStore!.set('desktop.daily-restart-result', lastRestartResult)
+  } catch {
+    logger('ELECTRON_APPLICATION_RESTART_RESULT_WRITE_FAILED')
   }
 }
 
@@ -1434,10 +1449,19 @@ function handleRendererReady(report: RendererHostReport, sourceWindow: unknown):
   if (report.phase === 'interactive' && report.healthOk) {
     startupTimeline?.mark('desktop.interactive')
     restartTimer ??= setInterval(() => {
-      void restartSchedule.tick(plannedAt => attemptApplicationRestart('scheduled_restart', plannedAt))
+      void restartSchedule.tick(
+        plannedAt => attemptApplicationRestart('scheduled_restart', plannedAt),
+        async plannedAt => {
+          logger('ELECTRON_APPLICATION_RESTART_SKIPPED', JSON.stringify({
+            planned_at: plannedAt.toISOString(), cause: 'maintenance_window_expired',
+          }))
+          await recordRestartResult('skipped')
+        },
+      )
     }, 15_000)
     if (!restartRecoveryReported && Number.isSafeInteger(recoveredRestartStartedAt) && recoveredRestartStartedAt > 0) {
       restartRecoveryReported = true
+      void recordRestartResult('recovered')
       logger('ELECTRON_APPLICATION_RESTART_RECOVERED', JSON.stringify({
         result: 'interactive', elapsed_ms: Math.max(0, Date.now() - recoveredRestartStartedAt),
         startup_ms: Math.round(process.uptime() * 1000),
@@ -1777,6 +1801,8 @@ function beginShutdownAndExit(): void {
   shutdownPromise = shutdown(restart).then(async (complete) => {
     plannedApplicationRestart = undefined
     if (restart) {
+      // The replacement marks success only after confirming Renderer health.
+      await recordRestartResult('failed', new Date(restart.startedAt))
       logger('ELECTRON_APPLICATION_RESTART_STOPPED', JSON.stringify({
         result: complete && requestedExitCode === 0 ? 'stopped' : 'failed',
         reason: restart.reason, elapsed_ms: Date.now() - restart.startedAt,

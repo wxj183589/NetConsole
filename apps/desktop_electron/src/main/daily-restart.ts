@@ -1,6 +1,15 @@
-import type { DailyRestartSettings, DailyRestartState } from '../shared/bridge'
+import type { DailyRestartResult, DailyRestartSettings, DailyRestartState } from '../shared/bridge'
 
-export const DEFAULT_DAILY_RESTART: DailyRestartSettings = { enabled: true, time: '04:00' }
+export const DEFAULT_DAILY_RESTART: DailyRestartSettings = { enabled: false, time: '03:00' }
+const restartWindowMs = 30 * 60_000
+
+export function readDailyRestartResult(value: unknown): DailyRestartResult | null {
+  if (!value || typeof value !== 'object' || !('at' in value) || !('outcome' in value)) return null
+  const { at, outcome } = value
+  if (typeof at !== 'string' || !Number.isFinite(Date.parse(at))) return null
+  if (outcome !== 'recovered' && outcome !== 'failed' && outcome !== 'skipped') return null
+  return { at, outcome }
+}
 
 export function nextLocalRestart(now: Date, time: string): Date {
   const [hour, minute] = time.split(':').map(Number)
@@ -26,20 +35,31 @@ export class DailyRestartSchedule {
     this.next = settings.enabled ? nextLocalRestart(this.now(), settings.time) : undefined
   }
 
-  state(): DailyRestartState {
+  state(lastResult: DailyRestartResult | null = null, restarting = false): DailyRestartState {
     return {
       ...this.settings,
       nextRestartAt: this.next?.toISOString() ?? null,
       pending: this.pending,
+      restarting,
+      lastResult,
     }
   }
 
-  async tick(attempt: (plannedAt: Date) => Promise<boolean>): Promise<void> {
+  async tick(
+    attempt: (plannedAt: Date) => Promise<boolean>,
+    skip: (plannedAt: Date) => Promise<void>,
+  ): Promise<void> {
     const plannedAt = this.next
-    if (!plannedAt || this.now() < plannedAt || this.inProgress) return
-    this.pending = true
+    const now = this.now()
+    if (!plannedAt || now < plannedAt || this.inProgress) return
     this.inProgress = true
     try {
+      if (now.getTime() - plannedAt.getTime() >= restartWindowMs) {
+        this.configure(this.settings)
+        await skip(plannedAt)
+        return
+      }
+      this.pending = true
       const completed = await attempt(plannedAt)
       if (completed && this.next === plannedAt) this.configure(this.settings)
     } finally {

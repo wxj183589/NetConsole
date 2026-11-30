@@ -10,9 +10,14 @@ const desktop = window.netconsoleDesktop
 const { confirm } = useConfirm()
 const state = ref<DailyRestartState>()
 const time = ref('')
-const enabled = ref(true)
+const enabled = ref(false)
 const busy = ref(false)
 const error = ref('')
+const restartOutcomeLabel = {
+  recovered: t('restart.result.recovered', '已恢复'),
+  failed: t('restart.result.failed', '未完成'),
+  skipped: t('restart.result.skipped', '已跳过'),
+}
 const changed = computed(() => Boolean(state.value && (
   time.value !== state.value.time || enabled.value !== state.value.enabled
 )))
@@ -96,10 +101,15 @@ async function restart() {
       <input v-model="time" type="time" :disabled="busy || !state || !enabled">
     </label>
     <el-button :disabled="busy || !changed || !time" @click="save">{{ t('settings.save', '保存') }}</el-button>
-    <el-button :disabled="busy || settingsDirty || changed" @click="restart">{{ t('restart.now', '立即重启') }}</el-button>
-    <div v-if="state?.pending" role="status">{{ t('restart.pending', '等待空闲后重启') }}</div>
-    <div v-else-if="state?.nextRestartAt" role="status">
+    <el-button :disabled="busy || settingsDirty || changed || state?.restarting" @click="restart">{{ t('restart.now', '立即重启') }}</el-button>
+    <div v-if="state?.restarting" role="status">{{ t('restart.restarting', '正在安全重启') }}</div>
+    <div v-else-if="state?.pending" role="status">{{ t('restart.pending', '等待空闲后重启') }}</div>
+    <div v-if="state?.nextRestartAt">
       {{ t('restart.next', '下次重启') }} {{ new Date(state.nextRestartAt).toLocaleString() }}
+    </div>
+    <div v-if="state?.lastResult">
+      {{ t('restart.last', '上次重启') }} {{ new Date(state.lastResult.at).toLocaleString() }}
+      · {{ restartOutcomeLabel[state.lastResult.outcome] }}
     </div>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
   </div>

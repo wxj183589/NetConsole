@@ -249,7 +249,8 @@ def test_control_stream_requests_shutdown_and_ignores_unknown_messages() -> None
     assert server.should_exit is True
 
 
-def test_restart_reservation_locks_write_admission_until_shutdown() -> None:
+@pytest.mark.parametrize("ground_backlog", [False, True])
+def test_restart_reservation_locks_write_admission_until_shutdown(ground_backlog: bool) -> None:
     admission = RestartAdmission()
     app = FastAPI()
     app.state.restart_admission = admission
@@ -260,7 +261,15 @@ def test_restart_reservation_locks_write_admission_until_shutdown() -> None:
     )
     app.state.terminal_session_manager = SimpleNamespace(list_active=lambda: [])
     app.state.terminal_sftp_manager = SimpleNamespace(list_sessions=lambda: [])
-    app.state.ground_unattended_supervisor = None
+    raw_health = {"udp_queue_length": 3, "parser_queue_size": 2, "database_pending_count": 1}
+    app.state.ground_unattended_supervisor = (
+        SimpleNamespace(
+            repository=SimpleNamespace(get_active_run=lambda: {"run_id": "isolated"}),
+            syslog_receiver=SimpleNamespace(health_snapshot=lambda: raw_health),
+        )
+        if ground_backlog
+        else None
+    )
     app.add_middleware(DesktopShutdownAdmissionMiddleware, state=app.state, admission=admission)
 
     @app.post("/write")
@@ -275,6 +284,16 @@ def test_restart_reservation_locks_write_admission_until_shutdown() -> None:
         yield json.dumps({"command": "prepare_restart", "ticket": ticket})
         assert json.loads(output.getvalue().splitlines()[-1])["reason"] == "active_requests"
         admission.leave()
+        if ground_backlog:
+            yield json.dumps({"command": "prepare_restart", "ticket": ticket})
+            status = json.loads(output.getvalue().splitlines()[-1])
+            assert status["ready"] is False
+            assert status["reason"] == "ground_sqlite_pending"
+            assert status["ground_active"] is True
+            assert status["sqlite_pending"] == 1
+            assert client.post("/write").status_code == 200
+            raw_health["database_pending_count"] = 0
+
         yield json.dumps({"command": "prepare_restart", "ticket": ticket})
         assert json.loads(output.getvalue().splitlines()[-1])["ready"] is True
         assert client.get("/read").status_code == 404
