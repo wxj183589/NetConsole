@@ -167,6 +167,21 @@ def test_organization_initializes_once_and_later_assets_require_link(tmp_path):
     assert [node.uid for node in repeated.nodes if node.kind == "cocc"] == [center.uid]
     assert "new-sw" in {device.device_uuid for device in repeated.unassociated_devices}
 
+    from netconsole.models.api.rail_infrastructure import OrganizationNodeRequest
+
+    rename_revision = service.organization_catalog("demo").revision
+    rename = OrganizationNodeRequest(
+        revision=rename_revision, node_uid=center.uid, kind="cocc", name="控制中心验收",
+    )
+    with pytest.raises(RelationshipError, match="明确确认"):
+        service.save_organization_node("demo", rename)
+    rename = rename.model_copy(update={"explicit_confirmation": True})
+    assert service.save_organization_node("demo", rename) == center.uid
+    renamed = next(node for node in service.infrastructure("demo").nodes if node.uid == center.uid)
+    assert renamed.name == "控制中心验收"
+    assert center.name in {alias.name for alias in renamed.aliases}
+    assert [device.device_uuid for device in renamed.devices] == ["first-sw"]
+
     with closing(database.connect()) as conn, conn:
         conn.execute("INSERT INTO rail_infra_project VALUES ('p1', '一期工程', '一期'), ('p2', '二期工程', '二期')")
     before = service.organization_catalog("demo")

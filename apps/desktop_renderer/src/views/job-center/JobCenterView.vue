@@ -107,6 +107,7 @@ watch([() => route.query.create_for_device, () => props.initialKind], ([value, k
 onActivated(activatePage)
 onDeactivated(() => {
   pageActive = false
+  detailVisible.value = false
   stopPolling()
 })
 onBeforeUnmount(() => {
@@ -330,6 +331,7 @@ function residentProgressLabel(task: TaskItem): string {
     <TaskDetailDrawer
       v-model="detailVisible"
       :task-id="detailTaskId"
+      inline
       source="job-center"
       @load-error="handleDetailLoadError"
     />
@@ -352,6 +354,10 @@ function residentProgressLabel(task: TaskItem): string {
 
 <style scoped>
 .job-center { max-width: 1720px; margin: 0 auto; }
+.job-center { position: relative; }
+.job-center :deep(.task-inline-context) { position: absolute; inset-block: 0; inset-inline-end: 0; width: min(460px, 100%); z-index: 4; box-shadow: var(--nc-shadow-sidebar); }
+.job-center :deep(.task-inline-context.compact) { width: 48px; }
+.job-center :deep(.task-inline-context .task-detail-content) { padding: 12px; }
 .readonly-alert, .context-alert { margin-bottom: 16px; }
 .job-metrics { display: grid; grid-template-columns: repeat(5, minmax(130px, 1fr)); gap: 14px; margin-bottom: 16px; }
 .job-metrics article { padding: 16px 18px; background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-top: 3px solid var(--nc-border-strong); border-radius: 10px; }

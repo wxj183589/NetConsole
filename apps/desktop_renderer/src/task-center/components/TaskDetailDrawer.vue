@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElDrawer, ElMessage, ElMessageBox } from 'element-plus'
+import 'element-plus/theme-chalk/el-drawer.css'
 import { Check, CopyDocument, Delete } from '@element-plus/icons-vue'
 
 import NcStatusTag from '../../components/NcStatusTag.vue'
@@ -23,6 +25,7 @@ const router = useRouter()
 const props = withDefaults(defineProps<{
   modelValue: boolean
   taskId: string
+  inline?: boolean
   source?: 'notification' | 'global-list' | 'floating' | 'native' | 'job-center'
 }>(), {
   source: 'global-list',
@@ -36,6 +39,11 @@ const detailVisible = computed({
   get: () => props.modelValue,
   set: (value: boolean) => emit('update:modelValue', value),
 })
+const compact = ref(false)
+function changeContextMode(mode: 'open' | 'compact' | 'closed'): void {
+  compact.value = mode === 'compact'
+  detailVisible.value = mode !== 'closed'
+}
 const lastSavedCapability = ref('')
 const nativeActionError = ref('')
 const followLatestLogs = ref(true)
@@ -641,12 +649,16 @@ function handleClosed(): void {
 </script>
 
 <template>
-  <el-drawer
+  <component
+    :is="props.inline ? ContextPanel : ElDrawer"
     v-model="detailVisible"
     title="任务详情"
     size="min(820px, 94vw)"
     append-to-body
-    class="task-detail-drawer"
+    :class="['task-detail-drawer', { 'task-inline-context': props.inline }]"
+    :mode="detailVisible ? (compact ? 'compact' : 'open') : 'closed'"
+    :kind="props.inline ? 'task' : undefined"
+    @update:mode="changeContextMode"
     data-testid="task-detail-drawer"
     :data-source="props.source"
     @closed="handleClosed"
@@ -930,7 +942,7 @@ function handleClosed(): void {
       />
       <el-empty v-else description="未找到任务详情" />
     </div>
-  </el-drawer>
+  </component>
 </template>
 
 <style scoped>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import { computed, h, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { ElButton, ElMessage, ElNotification } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
@@ -143,6 +144,14 @@ const writeConnectionLoading = ref(false)
 const writeConnectionTest = ref<DeviceConnectionTest | null>(null)
 const writeTestProtocol = ref<DeviceConnectionProtocol>('SSH')
 const selectedUuids = ref<string[]>([])
+const contextDeviceId = ref('')
+const contextMode = ref<'open' | 'compact' | 'closed'>('closed')
+const contextDevice = computed(() => pageData.value.items.find(row => row.device_uuid === contextDeviceId.value))
+
+function showDeviceContext(row: DeviceListItem): void {
+  contextDeviceId.value = row.device_uuid
+  contextMode.value = 'open'
+}
 const selectedDiagnosticHasUnsupportedVendor = computed(() => pageData.value.items.some((item) => (
   selectedUuids.value.includes(item.device_uuid)
   && String(item.device_vendor || '').trim().toLowerCase() !== 'h3c'
@@ -670,6 +679,8 @@ async function initializeSiteContext(committedSiteId = ''): Promise<void> {
 }
 
 function handleSiteContextChanged(event: Event): void {
+  contextDeviceId.value = ''
+  contextMode.value = 'closed'
   siteContextGeneration++
   cancelDeviceListRequests()
   hasLoaded.value = false
@@ -2222,7 +2233,7 @@ function deviceListErrorMessage(cause: unknown): string {
               </el-tag>
             </el-tooltip>
           </template>
-          <template #cell-actions="{ row }"><el-button link type="primary" :icon="View" @click="openDetail(row)">{{ t('nav.device-archives', '设备档案') }}</el-button><el-button link :disabled="!isFeatureEnabled('capability.devices.write')" @click="editRow(row)">编辑</el-button><el-button link :icon="Connection" :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(row.device_uuid)">控制台</el-button><el-button link type="danger" :disabled="!isFeatureEnabled('capability.devices.write')" @click="deleteRows([row.device_uuid])">删除</el-button></template>
+          <template #cell-actions="{ row }"><el-button link type="primary" :icon="View" @click="showDeviceContext(row)">详情</el-button><el-button link :disabled="!isFeatureEnabled('capability.devices.write')" @click="editRow(row)">编辑</el-button><el-button link :icon="Connection" :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(row.device_uuid)">控制台</el-button><el-button link type="danger" :disabled="!isFeatureEnabled('capability.devices.write')" @click="deleteRows([row.device_uuid])">删除</el-button></template>
         </NcDataTable>
       </div>
       <el-pagination
@@ -2238,8 +2249,22 @@ function deviceListErrorMessage(cause: unknown): string {
     </div>
 
       </div>
+    <ContextPanel v-if="contextDevice" v-model:mode="contextMode" kind="device" title="设备详情" class="device-context">
+      <div class="device-context-body">
+        <h2>{{ contextDevice.name || contextDevice.system_name }}</h2>
+        <el-descriptions :column="1">
+          <el-descriptions-item label="管理地址">{{ contextDevice.primary_address || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="设备型号">{{ contextDevice.device_model || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="连接状态">{{ statusLabel(contextDevice.connection_status) }}</el-descriptions-item>
+          <el-descriptions-item label="分组">{{ contextDevice.group_name || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="工程关联">{{ contextDevice.engineering_affiliation || '—' }}</el-descriptions-item>
+        </el-descriptions>
+        <el-button link type="primary" @click="openDetail(contextDevice)">{{ t('nav.device-archives', '设备档案') }}</el-button>
+        <el-button v-if="contextDevice.last_collect_task_id && isFeatureEnabled('module.task_center')" link type="primary"
+          @click="router.push({ name: 'tasks', query: { task_id: contextDevice.last_collect_task_id } })">最近采集任务</el-button>
+      </div>
+    </ContextPanel>
     </div>
-
     <el-dialog v-model="batchRefreshDetailsVisible" title="批量更新详情结果" width="min(1080px, 94vw)">
       <p v-if="batchRefresh" class="batch-refresh-summary">{{ batchRefreshProgressText }}</p>
       <NcDataTable
@@ -2552,6 +2577,13 @@ function deviceListErrorMessage(cause: unknown): string {
 <style scoped>
 .device-management { display: flex; width: 100%; height: 100%; max-width: none; min-width: 0; min-height: 0; flex-direction: column; margin: 0; overflow: hidden; }
 .device-workspace { display: flex; flex: 1; min-height: 0; gap: 12px; }
+.device-management { position: relative; }
+.device-context { flex: 0 0 auto; width: min(360px, 30%); }
+.device-context.compact { width: 48px; }
+.device-context-body { padding: 12px; overflow-wrap: anywhere; }
+@media (max-width: 1279px) {
+  .device-context { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; width: min(360px, 100%); box-shadow: var(--nc-shadow-sidebar); }
+}
 .device-main { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; }
 .page-heading, .detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
 .page-heading--compact { margin-bottom: 10px; }

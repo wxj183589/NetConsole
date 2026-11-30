@@ -13,7 +13,7 @@ defineEmits<{ 'update:mode': [mode: 'open' | 'compact' | 'closed'] }>()
       <el-button text :icon="Fold" :aria-label="t('shell.compact_context', '收缩上下文')" @click="$emit('update:mode','compact')" />
       <el-button text :icon="Close" :aria-label="t('shell.close_context', '关闭上下文')" @click="$emit('update:mode','closed')" />
     </header>
-    <el-button v-else text :icon="Expand" :aria-label="t('shell.open_context', '展开上下文')" @click="$emit('update:mode','open')" />
+    <el-button v-else-if="mode === 'compact'" text :icon="Expand" :aria-label="t('shell.open_context', '展开上下文')" @click="$emit('update:mode','open')" />
     <div v-show="mode === 'open'" class="context-panel-content"><slot /></div>
   </aside>
 </template>

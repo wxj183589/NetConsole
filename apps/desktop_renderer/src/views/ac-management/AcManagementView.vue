@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import EngineeringContextPanel from '../../components/rail-transit/EngineeringContextPanel.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Download, MoreFilled, Refresh, View } from '@element-plus/icons-vue'
@@ -65,6 +66,9 @@ const acDetailsExpanded = ref(false)
 const acStatsExpanded = ref(false)
 const fitApAdvancedExpanded = ref(false)
 const detailVisible = ref(false)
+const apContextMode = ref<'open' | 'compact' | 'closed'>('closed')
+const apContextId = ref('')
+let apContextRequest = 0
 const configVisible = ref(false)
 const configSearch = ref('')
 const currentMatch = ref(-1)
@@ -235,7 +239,10 @@ async function openRouteApDetail(): Promise<void> {
   const acId = typeof route.query.ac_id === 'string' ? route.query.ac_id : ''
   const apId = typeof route.query.ap === 'string' ? route.query.ap : ''
   if (!apId) {
+    apContextRequest++
+    apContextId.value = ''
     detailVisible.value = false
+    apContextMode.value = 'closed'
     if (acId && store.filters.ac_id !== acId) store.setAcId(acId)
     return
   }
@@ -475,17 +482,21 @@ async function openDetail(row: AcAp): Promise<void> {
 }
 
 async function openDetailById(apId: string): Promise<void> {
-  detailVisible.value = true
+  const request = ++apContextRequest
+  apContextId.value = apId
+  apContextMode.value = 'open'
   currentLldpRows.value = []
   currentLldpError.value = ''
   currentLldpLoading.value = true
   await store.selectAp(apId)
+  if (request !== apContextRequest) return
   try {
-    currentLldpRows.value = await getAcApCurrentLldp(apId)
+    const rows = await getAcApCurrentLldp(apId)
+    if (request === apContextRequest) currentLldpRows.value = rows
   } catch (cause) {
-    currentLldpError.value = cause instanceof Error ? cause.message : '当前 LLDP 加载失败'
+    if (request === apContextRequest) currentLldpError.value = cause instanceof Error ? cause.message : '当前 LLDP 加载失败'
   } finally {
-    currentLldpLoading.value = false
+    if (request === apContextRequest) currentLldpLoading.value = false
   }
 }
 
@@ -966,6 +977,21 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
       <template #footer><el-button @click="terminalVisible = false">{{ t('common.cancel', '取消') }}</el-button><el-button type="primary" :loading="terminalLoading" @click="launchSelectedFitApTerminal">{{ t('ac.terminal.open', '打开终端') }}</el-button></template>
     </el-dialog>
 
+    <ContextPanel v-if="store.selected && store.selected.ap.id === apContextId && store.selected.ap.ac_id === store.filters.ac_id" v-model:mode="apContextMode" kind="ap" title="FIT-AP 详情" class="ap-context">
+      <div class="ap-context-body" v-loading="store.detailLoading">
+        <h2>{{ store.selected.ap.name }}</h2>
+        <el-descriptions :column="1">
+          <el-descriptions-item label="MAC">{{ display(store.selected.ap.mac) }}</el-descriptions-item>
+          <el-descriptions-item label="所属 AC">{{ display(store.selected.ap.ac_name) }}</el-descriptions-item>
+          <el-descriptions-item :label="t('ac.ap.group', 'AP 分组')">{{ display(store.selected.detail?.ap_group_name) }}</el-descriptions-item>
+          <el-descriptions-item label="站点">{{ display(store.selected.ap.effective_station_name || store.selected.ap.station) }}</el-descriptions-item>
+          <el-descriptions-item label="区间">{{ display(store.selected.ap.section) }}</el-descriptions-item>
+          <el-descriptions-item label="无线状态">{{ statusLabel(store.selected.ap.status) }}</el-descriptions-item>
+          <el-descriptions-item label="关联交换机">{{ display(store.selected.ap.switch_name) }}</el-descriptions-item>
+        </el-descriptions>
+        <el-button link type="primary" @click="detailVisible = true">完整详情</el-button>
+      </div>
+    </ContextPanel>
     <el-drawer v-model="detailVisible" title="FIT-AP 详情" size="min(920px, 95vw)">
       <div v-loading="store.detailLoading">
         <template v-if="store.selected">
@@ -1110,6 +1136,14 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
 
 <style scoped>
 .ac-management { width: 100%; max-width: none; margin: 0; }
+.ac-management { position: relative; }
+.ap-context { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; width: min(360px, 100%); box-shadow: var(--nc-shadow-sidebar); }
+.ap-context.compact { width: 48px; }
+.ap-context-body { padding: 12px; overflow-wrap: anywhere; }
+@media (min-width: 1280px) {
+  .ac-management:has(> .ap-context:not([style*="display: none"])) { padding-inline-end: min(360px, 30%); }
+  .ac-management:has(> .ap-context.compact) { padding-inline-end: 48px; }
+}
 .page-error { margin-bottom: 16px; }
 .page-toolbar, .config-toolbar, .detail-heading, .config-searchbar, .pagination-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .page-toolbar { margin-bottom: 16px; }

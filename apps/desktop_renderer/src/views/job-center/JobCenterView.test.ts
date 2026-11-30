@@ -1,4 +1,4 @@
-import { createRenderer, defineComponent, h, nextTick } from 'vue'
+import { createRenderer, nextTick } from 'vue'
 import { createPinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -108,8 +108,11 @@ vi.mock('element-plus', async () => {
 
 vi.mock('@element-plus/icons-vue', () => ({
   Check: {},
+  Close: {},
   CopyDocument: {},
   Delete: {},
+  Expand: {},
+  Fold: {},
   Refresh: {},
   View: {},
 }))
@@ -117,6 +120,20 @@ vi.mock('@element-plus/icons-vue', () => ({
 vi.mock('../../components/NcStatusTag.vue', async () => {
   const { defineComponent, h } = await import('vue')
   return { default: defineComponent(() => () => h('status-tag')) }
+})
+
+vi.mock('../../components/workspace/ContextPanel.vue', async () => {
+  const { defineComponent, h } = await import('vue')
+  return { default: defineComponent({
+    props: { kind: String },
+    emits: ['update:mode'],
+    setup(props, { slots, emit }) {
+      return () => h('aside', {
+        'data-context-kind': props.kind,
+        'onUpdate:mode': (mode: string) => emit('update:mode', mode),
+      }, slots.default?.())
+    },
+  }) }
 })
 
 vi.mock('../../components/table/NcDataTable.vue', async () => {
@@ -165,6 +182,7 @@ vi.mock('element-plus/es', async () => {
 })
 
 interface HostNode {
+  style: { display?: string }
   type: string
   text: string
   parent: HostNode | null
@@ -173,7 +191,7 @@ interface HostNode {
 }
 
 function node(type: string, text = ''): HostNode {
-  return { type, text, parent: null, children: [], props: {} }
+  return { type, text, parent: null, children: [], props: {}, style: {} }
 }
 
 const renderer = createRenderer<HostNode, HostNode>({
@@ -412,10 +430,10 @@ describe('Job Center saved artifact capability lifecycle', () => {
     app.mount(root)
     await nextTick()
 
-    const drawer = descendants(root).find((target) => target.type === 'drawer')
-    const showDrawer = drawer?.props['onUpdate:modelValue'] as ((value: boolean) => void) | undefined
-    expect(showDrawer).toBeTypeOf('function')
-    showDrawer?.(true)
+    const panel = descendants(root).find((target) => target.props['data-context-kind'] === 'task')
+    const setMode = panel?.props['onUpdate:mode'] as ((mode: 'open' | 'closed') => void) | undefined
+    expect(setMode).toBeTypeOf('function')
+    setMode?.('open')
     await nextTick()
 
     expect(findButton(root, '打开文件')).toBeUndefined()
@@ -492,12 +510,12 @@ describe('Job Center saved artifact capability lifecycle', () => {
     await click(findButton(root, '打开文件')!)
     expect(alertTitles(root)).toContain('系统未能打开文件，请检查文件关联后重试')
     expect(textContent(root)).not.toContain('C:\\private\\secret.xlsx')
-    showDrawer?.(false)
+    setMode?.('closed')
     await nextTick()
     expect(findButton(root, '打开文件')).toBeUndefined()
     expect(alertTitles(root)).not.toContain('系统未能打开文件，请检查文件关联后重试')
 
-    showDrawer?.(true)
+    setMode?.('open')
     await nextTick()
     platformMocks.download.mockResolvedValueOnce({ status: 'saved', capabilityId: 'cap-B2' })
     await click(findButton(root, '另存 Artifact')!)
@@ -519,9 +537,10 @@ describe('Job Center saved artifact capability lifecycle', () => {
     app.use(pinia)
     app.mount(root)
     await nextTick()
-    const drawer = descendants(root).find((target) => target.type === 'drawer')
-    const showDrawer = drawer?.props['onUpdate:modelValue'] as ((value: boolean) => void) | undefined
-    showDrawer?.(true)
+    const panel = descendants(root).find((target) => target.props['data-context-kind'] === 'task')
+    const setMode = panel?.props['onUpdate:mode'] as ((mode: 'open' | 'closed') => void) | undefined
+    expect(setMode).toBeTypeOf('function')
+    setMode?.('open')
     await nextTick()
 
     expect(findButton(root, '另存 Artifact')).toBeUndefined()
@@ -593,9 +612,10 @@ describe('Job Center saved artifact capability lifecycle', () => {
     app.use(pinia)
     app.mount(root)
     await nextTick()
-    const drawer = descendants(root).find((target) => target.type === 'drawer')
-    const showDrawer = drawer?.props['onUpdate:modelValue'] as ((value: boolean) => void) | undefined
-    showDrawer?.(true)
+    const panel = descendants(root).find((target) => target.props['data-context-kind'] === 'task')
+    const setMode = panel?.props['onUpdate:mode'] as ((mode: 'open' | 'closed') => void) | undefined
+    expect(setMode).toBeTypeOf('function')
+    setMode?.('open')
     await nextTick()
 
     const text = textContent(root)
@@ -649,9 +669,10 @@ describe('Job Center saved artifact capability lifecycle', () => {
     app.use(pinia)
     app.mount(root)
     await nextTick()
-    const drawer = descendants(root).find((target) => target.type === 'drawer')
-    const showDrawer = drawer?.props['onUpdate:modelValue'] as ((value: boolean) => void) | undefined
-    showDrawer?.(true)
+    const panel = descendants(root).find((target) => target.props['data-context-kind'] === 'task')
+    const setMode = panel?.props['onUpdate:mode'] as ((mode: 'open' | 'closed') => void) | undefined
+    expect(setMode).toBeTypeOf('function')
+    setMode?.('open')
     await nextTick()
 
     const text = textContent(root)
@@ -698,9 +719,10 @@ describe('Job Center saved artifact capability lifecycle', () => {
     app.use(pinia)
     app.mount(root)
     await nextTick()
-    const drawer = descendants(root).find((target) => target.type === 'drawer')
-    const showDrawer = drawer?.props['onUpdate:modelValue'] as ((value: boolean) => void) | undefined
-    showDrawer?.(true)
+    const panel = descendants(root).find((target) => target.props['data-context-kind'] === 'task')
+    const setMode = panel?.props['onUpdate:mode'] as ((mode: 'open' | 'closed') => void) | undefined
+    expect(setMode).toBeTypeOf('function')
+    setMode?.('open')
     await nextTick()
 
     const text = textContent(root)

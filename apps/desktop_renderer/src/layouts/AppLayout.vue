@@ -46,7 +46,8 @@ const unattendedStatus = ref('')
 const dataEnvironmentLabel = ref('')
 const serverBuildWarningPresent = ref(Boolean(document.querySelector('[data-netconsole-build-warning]')))
 const viewportWidth = ref(window.innerWidth)
-const manualCollapsed = ref(sessionStorage.getItem(COLLAPSED_KEY) === '1')
+const savedCollapse = sessionStorage.getItem(COLLAPSED_KEY)
+const manualCollapsed = ref(savedCollapse === null ? null : savedCollapse === '1')
 const drawerOpen = ref(false)
 const railVisible = ref(true)
 const moduleHidden = ref(false)
@@ -57,7 +58,7 @@ let removeRuntimeStatusListener: (() => void) | undefined
 let backendHealthGeneration = 0
 
 const mobile = computed(() => viewportWidth.value < 850)
-const sidebarCollapsed = computed(() => !mobile.value && (viewportWidth.value < 1100 || manualCollapsed.value))
+const sidebarCollapsed = computed(() => !mobile.value && (manualCollapsed.value ?? (viewportWidth.value < 1100)))
 const navigationItems = computed(() => visibleNavigation(isFeatureVisible))
 const activeNavigation = computed(() => findNavigation(String(route.meta.navigationId || 'dashboard')))
 const activeMenu = computed(() => activeNavigation.value?.route_path || '/')
@@ -98,7 +99,7 @@ function toggleSidebar(): void {
     drawerOpen.value = !drawerOpen.value
     return
   }
-  manualCollapsed.value = !manualCollapsed.value
+  manualCollapsed.value = !sidebarCollapsed.value
   sessionStorage.setItem(COLLAPSED_KEY, manualCollapsed.value ? '1' : '0')
 }
 
