@@ -159,8 +159,9 @@ def test_packaged_startup_still_rejects_missing_environment_metadata(
         prepare_startup_environment(tmp_path)
 
 
+@pytest.mark.parametrize("has_registry", [False, True])
 def test_source_startup_recovers_metadata_only_after_existing_site_integrity_check(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_registry: bool
 ) -> None:
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop-development")
     monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(tmp_path))
@@ -168,6 +169,16 @@ def test_source_startup_recovers_metadata_only_after_existing_site_integrity_che
     database.parent.mkdir(parents=True)
     attachment = tmp_path / "sites" / "hz110.zip"
     attachment.write_bytes(b"user attachment")
+    unknown = tmp_path / "sites" / "unregistered"
+    unknown.mkdir()
+    (unknown / "readme.txt").write_text("user files", encoding="utf-8")
+    if has_registry:
+        config = tmp_path / "config"
+        config.mkdir()
+        (config / "site_registry.json").write_text(
+            json.dumps({"sites": [{"site_id": "line-a", "relative_path": "sites/line-a"}]}),
+            encoding="utf-8",
+        )
     with sqlite3.connect(database) as connection:
         connection.execute("CREATE TABLE schema_metadata (key TEXT PRIMARY KEY, value TEXT)")
         from netconsole.core.database import CURRENT_SCHEMA_VERSION
@@ -184,6 +195,25 @@ def test_source_startup_recovers_metadata_only_after_existing_site_integrity_che
     assert (tmp_path / "runtime_mode.json").is_file()
     assert (tmp_path / "config" / "storage-manifest.json").is_file()
     assert attachment.read_bytes() == b"user attachment"
+    assert list(unknown.iterdir()) == [unknown / "readme.txt"]
+
+
+def test_source_startup_rejects_registered_site_without_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop-development")
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(tmp_path))
+    (tmp_path / "sites" / "line-a").mkdir(parents=True)
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "site_registry.json").write_text(
+        json.dumps({"sites": [{"site_id": "line-a", "relative_path": "sites/line-a"}]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="缺少 devices.db"):
+        prepare_startup_environment(tmp_path)
+    assert not (tmp_path / "runtime_mode.json").exists()
 
 
 def test_source_startup_rejects_existing_site_without_supported_schema_metadata(

@@ -314,8 +314,8 @@ def _recover_source_development_metadata(root: Path) -> None:
         raise RuntimeError(
             "开发数据根包含未识别内容，拒绝猜测数据环境：" + ", ".join(sorted(unknown))
         )
-    _validate_existing_development_metadata(root)
-    _validate_existing_development_sites(root)
+    registered = _validate_existing_development_metadata(root)
+    _validate_existing_development_sites(root, registered)
     root.mkdir(parents=True, exist_ok=True)
     marker = root / RUNTIME_MODE_FILE_NAME
     temporary = root / f".{RUNTIME_MODE_FILE_NAME}.{uuid.uuid4().hex}.tmp"
@@ -347,27 +347,46 @@ def _recover_source_development_metadata(root: Path) -> None:
     prepare_storage_manifest(PathResolver(data_root=root))
 
 
-def _validate_existing_development_sites(root: Path) -> None:
+def _startup_metadata_path_is_link(metadata: os.stat_result) -> bool:
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _validate_existing_development_sites(root: Path, registered: set[Path] | None) -> None:
     sites = root / "sites"
-    if not sites.exists():
+    try:
+        sites_metadata = sites.lstat()
+    except FileNotFoundError:
         return
-    if not sites.is_dir() or sites.is_symlink():
+    if not stat.S_ISDIR(sites_metadata.st_mode) or _startup_metadata_path_is_link(sites_metadata):
         raise RuntimeError("开发数据根 sites 目录不可安全读取")
     for site in sites.iterdir():
         metadata = site.lstat()
-        is_link = site.is_symlink() or bool(
-            getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-        )
-        if is_link:
+        if _startup_metadata_path_is_link(metadata):
             raise RuntimeError(f"开发数据根存在不可验证的局点项：{site.name}")
         if stat.S_ISREG(metadata.st_mode):
             continue
         if not stat.S_ISDIR(metadata.st_mode):
             raise RuntimeError(f"开发数据根存在不可验证的局点项：{site.name}")
-        database = site / "db" / "devices.db"
-        if not database.exists():
-            raise RuntimeError(f"既有局点缺少 devices.db，拒绝恢复元数据：{site.name}")
-        if database.is_symlink() or not database.is_file() or database.stat().st_size == 0:
+        if registered is not None and site not in registered:
+            continue
+        db_dir = site / "db"
+        database = db_dir / "devices.db"
+        try:
+            directory_metadata = db_dir.lstat()
+            if _startup_metadata_path_is_link(directory_metadata):
+                raise RuntimeError(f"既有局点数据库目录不可安全读取：{site.name}")
+            database_metadata = database.lstat()
+        except FileNotFoundError as exc:
+            if registered is None:
+                continue
+            raise RuntimeError(f"既有局点缺少 devices.db，拒绝恢复元数据：{site.name}") from exc
+        if (
+            _startup_metadata_path_is_link(database_metadata)
+            or not stat.S_ISREG(database_metadata.st_mode)
+            or database_metadata.st_size == 0
+        ):
             raise RuntimeError(f"既有局点 devices.db 不可安全读取：{site.name}")
         try:
             from netconsole.core.database import CURRENT_SCHEMA_VERSION
@@ -389,16 +408,17 @@ def _validate_existing_development_sites(root: Path) -> None:
             raise RuntimeError(f"既有局点 schema 不兼容，拒绝恢复元数据：{site.name}")
 
 
-def _validate_existing_development_metadata(root: Path) -> None:
+def _validate_existing_development_metadata(root: Path) -> set[Path] | None:
     """Check existing JSON authorities without discovering or writing sites."""
 
     config = root / "config"
     if config.exists() and (config.is_symlink() or not config.is_dir()):
         raise RuntimeError("开发数据根 config 目录不可安全读取")
     if not config.is_dir():
-        return
+        return None
 
     registry = config / "site_registry.json"
+    registered: set[Path] | None = None
     if registry.exists():
         if registry.is_symlink() or not registry.is_file():
             raise RuntimeError("既有 SiteRegistry 路径不可安全读取")
@@ -409,7 +429,7 @@ def _validate_existing_development_metadata(root: Path) -> None:
         if not isinstance(value, dict) or not isinstance(value.get("sites"), list):
             raise RuntimeError("既有 SiteRegistry 结构无效，拒绝恢复元数据")
         seen_ids: set[str] = set()
-        seen_paths: set[Path] = set()
+        registered = set()
         sites_root = (root / "sites").resolve()
         for item in value["sites"]:
             if not isinstance(item, dict):
@@ -425,13 +445,14 @@ def _validate_existing_development_metadata(root: Path) -> None:
                 or any(part in {"", ".", ".."} for part in relative.parts)
             ):
                 raise RuntimeError("既有 SiteRegistry 包含越界或重复局点记录")
-            candidate = (root / relative).resolve()
-            if candidate.parent != sites_root or candidate in seen_paths:
-                raise RuntimeError("既有 SiteRegistry 包含越界或重复局点记录")
-            if candidate.is_symlink() or not candidate.is_dir():
+            site_path = root / relative
+            if not site_path.is_dir() or _startup_metadata_path_is_link(site_path.lstat()):
                 raise RuntimeError(f"既有 SiteRegistry 局点目录不可验证：{site_id}")
+            candidate = site_path.resolve()
+            if candidate.parent != sites_root or candidate in registered:
+                raise RuntimeError("既有 SiteRegistry 包含越界或重复局点记录")
             seen_ids.add(site_id.casefold())
-            seen_paths.add(candidate)
+            registered.add(candidate)
 
     for application in (config / "application.json", config / "app.json"):
         if not application.exists():
@@ -444,6 +465,7 @@ def _validate_existing_development_metadata(root: Path) -> None:
             raise RuntimeError(f"既有应用配置无效：{application.name}") from exc
         if not isinstance(value, dict):
             raise RuntimeError(f"既有应用配置结构无效：{application.name}")
+    return registered
 
 
 def _has_verified_unmarked_persistent_layout(root: Path) -> bool:
