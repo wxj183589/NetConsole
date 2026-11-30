@@ -299,6 +299,36 @@ def test_device_task_records_cli_rejection_in_device_result(runtime, monkeypatch
     assert all(command in item["message"] for command in rejected)
 
 
+def test_collection_preserves_ordered_attempts_when_session_breaks(runtime, monkeypatch):
+    client, _, device, _ = runtime
+    service = client.app.state.device_task_application_service
+    context = JobContext("device-collection", device_task_service.DEVICE_TASK_TYPE,
+                         {"command_timeout": 5}, None, lambda: False, service.paths)
+    outputs = iter(("first sample", "second sample"))
+    attempted = []
+
+    def execute(_, command, **kwargs):
+        attempted.append(command)
+        if command == "display memory":
+            raise TimeoutError("设备命令执行超时")
+        return SimpleNamespace(output=next(outputs))
+
+    monkeypatch.setattr(device_task_service, "safe_send_command_with_paging", execute)
+    monkeypatch.setattr(device_task_service, "run_netmiko_with_retry",
+                        lambda device, operation, **kwargs: operation(None, SimpleNamespace(encoding="utf-8")))
+    commands = ("display cpu-usage", "display cpu-usage", "display memory", "display version")
+    result = device_task_service._collect_device(context, "demo", "custom", device, None, commands)
+
+    assert attempted == list(commands[:3])
+    assert result["status"] == "partial"
+    assert [(item["command"], item["status"], item["output"]) for item in result["command_results"]] == [
+        (commands[0], "success", "first sample"),
+        (commands[1], "success", "second sample"),
+        (commands[2], "failed", ""),
+        (commands[3], "unavailable", ""),
+    ]
+
+
 def test_read_only_device_collection_disables_address_fallback_after_command_failure(
     runtime, monkeypatch
 ):
