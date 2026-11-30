@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Download, Refresh, Search } from '@element-plus/icons-vue'
 
 import { listDevices, startDeviceDiagnosticDownload } from '../../api/deviceManagement'
+import { activeSiteContext } from '../../stores/siteContext'
+import { t } from '../../i18n/runtime'
 import { isFeatureEnabled } from '../../features'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
@@ -40,33 +42,43 @@ const selectedCount = computed(() => selectedUuids.value.length)
 const deviceColumns: NcTableColumn<DeviceListItem>[] = [
   { key: 'selection', label: '', type: 'selection', valueType: 'selection', hideable: false },
   { key: 'name', label: '名称', valueType: 'name', measureValue: (row) => `${row.name} ${row.system_name}` },
-  { key: 'group_name', label: '分组', valueType: 'text' },
+  { key: 'group_name', label: t('device_archive.group', '设备分组'), valueType: 'text', showOverflowTooltip: true },
   { key: 'device_type', label: '类型', valueType: 'text' },
   { key: 'station', label: '站点', valueType: 'text' },
   { key: 'primary_address', label: '主地址', valueType: 'ip' },
   { key: 'connection_status', label: '连接状态', valueType: 'status', cellKind: 'tag' },
 ]
 
-onMounted(() => {
+onMounted(() => { void loadDevices() })
+onActivated(() => { if (!loading.value) void loadDevices() })
+watch(() => activeSiteContext.value?.siteId, () => {
+  search.value = ''
+  groupFilter.value = []
+  clearSelection()
+  pageData.value = emptyPage()
   void loadDevices()
 })
+let loadVersion = 0
 
 async function loadDevices(resetPage = false): Promise<void> {
+  const version = ++loadVersion
   loading.value = true
   error.value = ''
   if (resetPage) pageData.value.page = 1
   try {
-    pageData.value = await listDevices({
+    const page = await listDevices({
       search: search.value.trim(),
       group_values: groupFilter.value,
       page: pageData.value.page,
       page_size: pageData.value.page_size,
     })
+    if (version !== loadVersion) return
+    pageData.value = page
     selectedUuids.value = selectedUuids.value.filter((deviceUuid) => pageData.value.items.some((item) => item.device_uuid === deviceUuid))
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '设备列表加载失败'
+    if (version === loadVersion) error.value = cause instanceof Error ? cause.message : '设备列表加载失败'
   } finally {
-    loading.value = false
+    if (version === loadVersion) loading.value = false
   }
 }
 

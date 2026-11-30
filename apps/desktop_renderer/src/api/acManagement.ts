@@ -31,7 +31,10 @@ export function getAcSummary(): Promise<AcManagementSummary> {
 }
 
 export type AcController = Pick<AcManagementSummary['acs'][number],
-  'id' | 'name' | 'management_ip' | 'model' | 'software_version' | 'updated_at'>
+  'id' | 'name' | 'management_ip' | 'model' | 'software_version' | 'updated_at'> & {
+  group_id?: number | null
+  group_name?: string
+}
 
 export function listAcControllers(site: string, options: RequestInit = {}): Promise<AcController[]> {
   return apiRequest<AcController[]>(`${root}/controllers${queryString({ expected_site: site })}`, options)

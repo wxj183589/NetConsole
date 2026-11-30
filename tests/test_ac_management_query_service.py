@@ -13,6 +13,7 @@ from netconsole.core.database import Database
 from netconsole.models.device import Device
 from netconsole.models.api.ac_management import AcApDTO, AcLldpDTO, AcOpticalDTO
 from netconsole.repositories.ac_repository import AcRepository
+from netconsole.repositories.device_group_repository import DeviceGroupRepository
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services.ap_identity import ApIdentityQueryService
 from netconsole.services.ac.query_service import AcManagementQueryService, _row_value
@@ -50,6 +51,16 @@ def test_controller_directory_does_not_read_ap_detail_tables(tmp_path, monkeypat
     rows = service.list_controllers("demo")
     assert [(row.name, row.management_ip) for row in rows] == [("测试 AC", "10.0.0.1")]
     assert rows[0].id and rows[0].updated_at
+    assert rows[0].group_id is None
+    database = Database(paths.site_db_path("demo"))
+    groups = DeviceGroupRepository(database, "demo")
+    group = groups.create("车站 / AC")
+    devices = DeviceRepository(database)
+    device = devices.get_by_uuid(rows[0].id)
+    device.group_id = group.id
+    devices.update(device)
+    controller = service.list_controllers("demo")[0]
+    assert (controller.group_id, controller.group_name) == (group.id, "车站 / AC")
     assert all("ac_fit_ap_" not in sql.lower() for sql in statements)
     assert service.list_controllers("empty-site") == []
 

@@ -4,6 +4,7 @@ import { computed, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import { getDeviceTaskResult, retryDeviceTask, startDeviceTaskResultExport, type DeviceExecution, type DeviceTaskResult } from '../../api/deviceOperations'
+import { t } from '../../i18n/runtime'
 import { isFeatureEnabled } from '../../features'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 
@@ -13,6 +14,26 @@ const emit = defineEmits<{ submitted: [id: string] }>()
 const labels = { success: '成功', failed: '失败', partial: '部分成功', skipped: '已跳过' }
 const commandLabels: Record<string, string> = { success: '成功', failed: '设备拒绝查询', unavailable: '未取得回显' }
 const items = ref<DeviceExecution[]>([])
+const search = ref('')
+const groupFilter = ref('')
+const unassociated = '__unassociated__'
+const ungrouped = '__ungrouped__'
+function groupKey(item: DeviceExecution): string {
+  if (!item.current_device_group) return unassociated
+  return item.current_device_group.id === null ? ungrouped : String(item.current_device_group.id)
+}
+function groupLabel(item: DeviceExecution): string {
+  if (!item.current_device_group) return t('device_groups.unassociated', '未关联设备')
+  return item.current_device_group.name || t('device_groups.ungrouped', '未分组')
+}
+const groupOptions = computed(() => new Map(items.value.map(item => [groupKey(item), groupLabel(item)])))
+const filteredItems = computed(() => {
+  const term = search.value.trim().toLocaleLowerCase()
+  return items.value.filter(item =>
+    (!groupFilter.value || groupKey(item) === groupFilter.value)
+    && (!term || [item.device_name, item.management_address].some(value => value?.toLocaleLowerCase().includes(term))),
+  )
+})
 const lifecycle = ref<DeviceTaskResult['lifecycle']>()
 const phaseLabels = { CREATED: '已创建', QUEUED: '排队中', RUNNING: '执行中', RETRYING: '重试中', CANCELLED: '已取消', FAILED: '执行失败', SUCCEEDED: '执行成功', PARTIAL_SUCCESS: '部分成功' }
 const generatedConfig = ref(false)
@@ -114,6 +135,8 @@ watch([open, () => props.taskId], ([visible, id]) => {
   items.value = []
   lifecycle.value = undefined
   generatedConfig.value = false
+  search.value = ''
+  groupFilter.value = ''
   if (visible && id) void load()
 }, { immediate: true })
 </script>
@@ -122,15 +145,22 @@ watch([open, () => props.taskId], ([visible, id]) => {
   <el-dialog v-model="open" :title="lifecycle ? `逐设备结果 · ${phaseLabels[lifecycle]}` : '逐设备结果'" width="min(880px, 94vw)">
     <div v-loading="busy" class="results">
       <el-alert v-if="error" :title="error" type="error" :closable="false" />
-      <el-empty v-else-if="!items.length && !busy" description="暂无设备执行结果" />
-      <el-collapse v-else>
+      <div v-if="items.length" class="result-filters">
+        <el-input v-model="search" clearable :aria-label="t('device_groups.search_inventory', '搜索设备名称或管理 IP')" :placeholder="t('device_groups.search_inventory', '搜索设备名称或管理 IP')" />
+        <el-select v-model="groupFilter" clearable :aria-label="t('device_archive.group', '设备分组')" :placeholder="t('device_groups.all', '全部设备分组')">
+          <el-option v-for="[key, label] in groupOptions" :key="key" :value="key" :label="label" />
+        </el-select>
+      </div>
+      <el-empty v-if="!filteredItems.length && !busy && !error" :description="t('device_archive.empty', '没有匹配的设备')" />
+      <el-collapse v-if="filteredItems.length">
         <el-collapse-item
-          v-for="item in items" :key="item.device_uuid" :name="item.device_uuid"
+          v-for="item in filteredItems" :key="item.device_uuid" :name="item.device_uuid"
         >
           <template #title>
             <span class="result-row">
               <strong>{{ item.device_name || '设备名称不可用' }}</strong>
               <span>{{ item.management_address || '—' }}</span>
+              <span class="result-group" :title="groupLabel(item)">{{ groupLabel(item) }}</span>
               <span :title="item.identity_from_current_inventory ? '地址与类型来自当前设备台账' : undefined">{{ item.device_type || '—' }}</span>
               <span>{{ labels[item.status] }}</span>
               <span>{{ item.elapsed_ms === undefined ? '—' : `${(item.elapsed_ms / 1000).toFixed(2)} 秒` }}</span>
@@ -145,7 +175,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
           <dl>
             <template v-if="item.identity_from_current_inventory"><dt>设备信息来源</dt><dd>当前设备台账</dd></template>
             <dt>设备 UUID</dt><dd>{{ item.device_uuid }}</dd>
-            <dt>设备档案</dt><dd><RouterLink v-if="isFeatureEnabled('module.devices')" :to="{ name: 'device-detail', params: { deviceId: item.device_uuid } }" @click="open = false">打开设备档案</RouterLink></dd>
+            <dt>设备档案</dt><dd><RouterLink v-if="item.current_device_group && isFeatureEnabled('module.devices')" :to="{ name: 'device-detail', params: { deviceId: item.device_uuid } }" @click="open = false">打开设备档案</RouterLink></dd>
             <dt>开始时间</dt><dd>{{ item.started_at }}</dd>
             <dt>完成时间</dt><dd>{{ item.finished_at }}</dd>
             <template v-if="item.elapsed_ms !== undefined"><dt>耗时</dt><dd>{{ (item.elapsed_ms / 1000).toFixed(2) }} 秒</dd></template>
@@ -197,6 +227,9 @@ watch([open, () => props.taskId], ([visible, id]) => {
 
 <style scoped>
 .results { max-height: 58vh; overflow: auto; }
+.result-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.result-filters > * { width: min(240px, 100%); }
+.result-group { min-width: 0; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .result-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; line-height: 1.4; }
 dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; }
 dd { margin: 0; overflow-wrap: anywhere; }

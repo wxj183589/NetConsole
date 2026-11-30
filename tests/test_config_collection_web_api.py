@@ -288,6 +288,7 @@ def test_config_collection_reads_redacted_devices_and_controlled_snapshot_artifa
 
     with TestClient(app) as client:
         devices = client.get("/api/config-collection/devices")
+        by_management_ip = client.get("/api/config-collection/devices", params={"search": "192.0.2.10"})
         snapshots = client.get(f"/api/config-collection/devices/{device.id}/snapshots")
         artifact = client.get(f"/api/config-collection/artifacts/snapshot-{running.id}")
         invalid = client.get("/api/config-collection/artifacts/../secrets.txt")
@@ -296,6 +297,7 @@ def test_config_collection_reads_redacted_devices_and_controlled_snapshot_artifa
     assert devices.json()["items"][0]["name"] == "SW-01"
     assert "secret-password" not in devices.text
     assert "192.0.2.10" not in devices.text
+    assert by_management_ip.json() == devices.json()
     assert snapshots.status_code == 200
     assert snapshots.json()[0]["artifact_id"].startswith("snapshot-")
     assert any(item["id"] == running.id and item["hash"] == running.hash for item in snapshots.json())

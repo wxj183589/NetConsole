@@ -6,7 +6,7 @@ let savedQuery: { site: string; query: ReturnType<typeof defaultQuery> } | undef
 </script>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Refresh, Search } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
 import { getDeviceGroupTotals, listDeviceGroups, listDevices } from '../../api/deviceManagement'
@@ -106,6 +106,7 @@ function reloadSite(): void {
   refresh()
 }
 
+onActivated(() => { if (state.value !== 'LOADING') refresh() })
 onMounted(() => {
   window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, reloadSite)
   refresh()
@@ -134,7 +135,7 @@ onBeforeUnmount(() => {
       </DeviceGroupPanel>
       <div class="archive-main" :data-state="state.toLowerCase()" :aria-busy="state === 'LOADING' || state === 'REFRESHING'">
     <form class="archive-search" @submit.prevent="submitSearch">
-      <el-input v-model="searchInput" :prefix-icon="Search" clearable :aria-label="t('device_archive.search', '搜索设备')" :placeholder="t('device_archive.search', '搜索设备')" @clear="submitSearch" />
+      <el-input v-model="searchInput" :prefix-icon="Search" clearable :aria-label="t('device_groups.search_inventory', '搜索设备名称或管理 IP')" :placeholder="t('device_groups.search_inventory', '搜索设备名称或管理 IP')" @clear="submitSearch" />
       <el-button native-type="submit">{{ t('device_archive.search_action', '搜索') }}</el-button>
     </form>
     <el-alert v-if="state === 'ERROR'" type="error" :closable="false" :title="loadErrorTitle">
@@ -148,6 +149,9 @@ onBeforeUnmount(() => {
         </template>
       </el-table-column>
       <el-table-column prop="primary_address" sortable="custom" :label="t('device_archive.address', '管理 IP')" min-width="140" show-overflow-tooltip />
+      <el-table-column :label="t('device_archive.group', '设备分组')" min-width="140" show-overflow-tooltip>
+        <template #default="{ row }">{{ row.group_id == null ? t('device_groups.ungrouped', '未分组') : row.group_name }}</template>
+      </el-table-column>
       <el-table-column :label="t('device_archive.vendor', '厂商')" min-width="120" show-overflow-tooltip>
         <template #default="{ row }">
           {{ row.vendor_label || row.device_vendor || '—' }}
