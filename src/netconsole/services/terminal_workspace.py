@@ -42,7 +42,9 @@ from netconsole.services.terminal_transcript import (
 )
 from netconsole.services.terminal_transports import (
     SerialInteractiveTransport,
+    TerminalTransport,
     create_terminal_transport,
+    terminal_connection_failure,
 )
 
 TERMINAL_STATES = frozenset(
@@ -61,9 +63,9 @@ TERMINAL_STATES = frozenset(
 )
 TERMINAL_TRANSITIONS = {
     "CREATED": {"CONNECTING", "CANCELLED"},
-    "CONNECTING": {"CONNECTED", "FAILED", "CLOSING", "CANCELLED"},
-    "CONNECTED": {"RUNNING", "DISCONNECTED", "CLOSING", "FAILED"},
-    "RUNNING": {"DISCONNECTED", "CLOSING", "FAILED"},
+    "CONNECTING": {"CONNECTED", "RECONNECTING", "FAILED", "CLOSING", "CANCELLED"},
+    "CONNECTED": {"RUNNING", "RECONNECTING", "DISCONNECTED", "CLOSING", "FAILED"},
+    "RUNNING": {"RECONNECTING", "DISCONNECTED", "CLOSING", "FAILED"},
     "DISCONNECTED": {"RECONNECTING", "CLOSING", "CLOSED"},
     "RECONNECTING": {"CONNECTED", "FAILED", "CLOSING"},
     "CLOSING": {"CLOSED", "FAILED"},
@@ -155,6 +157,8 @@ class TerminalSessionSnapshot:
     stop_bits: float = 0
     flow_control: str = ""
     line_ending: str = ""
+    connection_state: str = "CONNECTING"
+    connection_generation: int = 0
 
     def to_public_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -535,6 +539,7 @@ class _TerminalSession:
     dispatch_lock: threading.Lock = field(default_factory=threading.Lock)
     close_event: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
+    transport: TerminalTransport | None = None
     replacement_session_id: str = ""
     display_backlog: list[str] = field(default_factory=list)
     display_backlog_chars: int = 0
@@ -563,29 +568,25 @@ class _TerminalSession:
                         and self.display_backlog_chars > self.MAX_DISPLAY_BACKLOG_CHARS
                     ):
                         self.display_backlog_chars -= len(self.display_backlog.pop(0))
-            listeners = tuple(self.listeners)
-        for listener in listeners:
-            try:
-                listener.put_nowait(message)
-            except queue.Full:
+            for listener in self.listeners:
                 try:
-                    listener.get_nowait()
                     listener.put_nowait(message)
-                except (queue.Empty, queue.Full):
-                    pass
+                except queue.Full:
+                    try:
+                        listener.get_nowait()
+                        listener.put_nowait(message)
+                    except (queue.Empty, queue.Full):
+                        pass
 
     def subscribe(self) -> queue.Queue[dict[str, Any]]:
         listener: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=512)
-        with self.listener_lock:
+        with self.state_lock, self.listener_lock:
             if self.listeners:
                 raise RuntimeError("此 Session 已有终端显示，请克隆为独立会话")
+            listener.put_nowait({"type": "snapshot", "session": self.snapshot.to_public_dict()})
+            if self.display_backlog:
+                listener.put_nowait({"type": "backlog", "data": "".join(self.display_backlog)})
             self.listeners.add(listener)
-            backlog = "".join(self.display_backlog)
-        listener.put_nowait(
-            {"type": "snapshot", "session": self.snapshot.to_public_dict()}
-        )
-        if backlog:
-            listener.put_nowait({"type": "backlog", "data": backlog})
         return listener
 
     def unsubscribe(self, listener: queue.Queue[dict[str, Any]]) -> None:
@@ -595,6 +596,7 @@ class _TerminalSession:
 
 class TerminalSessionManager:
     MAX_MESSAGE_CHARS = 65536
+    RECONNECT_DELAYS = (1, 2, 4, 8, 16, 30)
 
     def __init__(self, paths: PathResolver) -> None:
         self.paths = paths
@@ -1198,23 +1200,33 @@ class TerminalSessionManager:
                     session.input_queue.put_nowait(("close", None))
                 except queue.Full:
                     pass
-            return session.snapshot.to_public_dict()
+            snapshot = session.snapshot.to_public_dict()
+            interrupt = getattr(session.transport, "interrupt", None)
+        if interrupt is not None:
+            interrupt()
+        return snapshot
 
     def resize(self, session_id: str, cols: int, rows: int) -> None:
         session = self.get_runtime(session_id)
-        if session.snapshot.state in TERMINAL_FINAL_STATES:
-            raise ValueError("终态会话不能调整窗口")
-        dimensions = (self._clamp(cols, 20, 400), self._clamp(rows, 5, 200))
-        session.terminal_cols, session.terminal_rows = dimensions
-        session.input_queue.put_nowait(("resize", dimensions))
+        with session.state_lock:
+            if session.snapshot.state in TERMINAL_FINAL_STATES:
+                raise ValueError("终态会话不能调整窗口")
+            dimensions = (self._clamp(cols, 20, 400), self._clamp(rows, 5, 200))
+            session.terminal_cols, session.terminal_rows = dimensions
+            if session.snapshot.state in {"CONNECTED", "RUNNING"}:
+                session.input_queue.put_nowait(("resize", dimensions))
 
-    def input(self, session_id: str, data: str, *, receipt=None) -> None:
+    def input(
+        self, session_id: str, data: str, *, receipt=None, connection_generation: int | None = None,
+    ) -> None:
         session = self.get_runtime(session_id)
         if len(data) > self.MAX_MESSAGE_CHARS:
             raise ValueError("终端输入消息超过大小限制")
         with session.state_lock:
             if session.close_event.is_set() or session.snapshot.state not in {"CONNECTED", "RUNNING"}:
                 raise ValueError("终端会话当前不可输入")
+            if connection_generation is not None and connection_generation != session.snapshot.connection_generation:
+                raise ValueError("终端连接已更换，旧输入已取消")
             for command in ([] if session.serial_options else self._risk_commands(session, data)):
                 matches = self.settings.match_dangerous_command(command, session.device)
                 if not matches:
@@ -1407,207 +1419,59 @@ class TerminalSessionManager:
                 session.thread.join(timeout=remaining)
 
     def _run_session(self, session: _TerminalSession) -> None:
-        transport = None
         try:
             with session.state_lock:
-                if session.snapshot.state == "CANCELLED":
+                if session.close_event.is_set():
                     return
                 self._transition(session, "CONNECTING")
-            if session.serial_options is not None:
-                transport = SerialInteractiveTransport(session.serial_options)
-            else:
-                target = session.target
-                if target is None:
-                    raise RuntimeError("终端传输目标缺失")
-                encoding = session.snapshot.encoding
-                target = replace(
-                    target, encoding="mbcs" if encoding == "ansi" else encoding
-                )
-                transport = create_terminal_transport(
-                    self.paths,
-                    session.device,
-                    target,
-                    site_name=session.snapshot.site_name,
-                    site_id=session.snapshot.site_id,
-                    managed_device=session.managed_device,
-                )
-            transport.connect(session.terminal_cols, session.terminal_rows)
-            if session.close_event.is_set() or session.snapshot.state in {
-                "CANCELLED",
-                "CLOSING",
-            }:
-                return
-            session.snapshot.connected_at_ms = _utc_ms()
-            self._record(
-                session,
-                "SESSION_START",
-                address=session.serial_options.port if session.serial_options else session.target.host,
-                port=session.serial_options.baud_rate if session.serial_options else session.target.port,
-            )
-            self._transition(session, "CONNECTED")
-            self._transition(session, "RUNNING")
+            retry_index = 0
             while not session.close_event.is_set():
+                transport = None
                 try:
-                    action, value = session.input_queue.get(timeout=0.05)
-                except queue.Empty:
-                    action, value = "", None
-                if action == "write":
-                    receipt = value.get("receipt") if isinstance(value, dict) else None
-                    data = value["data"] if isinstance(value, dict) else str(value)
-                    try:
-                        if (
-                            session.close_event.is_set()
-                            or (receipt and receipt.get("cancel") and receipt["cancel"].is_set())
-                        ):
-                            if not receipt:
-                                continue
-                            receipt["error"] = "发送前已取消"
-                            self._record(
-                                session,
-                                "BATCH_SEND",
-                                session_id=session.snapshot.session_id,
-                                data=data,
-                                scope=receipt["scope"],
-                                result="CANCELLED_PENDING",
-                                sent_at_ms=_utc_ms(),
-                            )
-                            receipt["done"].set()
-                            continue
-                        transport.write(data)
-                        self._record(session, "INPUT", data=data)
-                        if (
-                            isinstance(transport, SerialInteractiveTransport)
-                            and session.serial_options is not None
-                            and session.serial_options.local_echo
-                        ):
-                            session.publish({"type": "local_echo", "data": transport.last_written_text})
-                        if receipt:
-                            self._record(
-                                session,
-                                "BATCH_SEND",
-                                session_id=session.snapshot.session_id,
-                                data=data,
-                                scope=receipt["scope"],
-                                result="WRITTEN",
-                                sent_at_ms=_utc_ms(),
-                            )
-                    except Exception as exc:
-                        if receipt:
-                            receipt["error"] = str(exc)
-                            self._record(
-                                session,
-                                "BATCH_SEND",
-                                session_id=session.snapshot.session_id,
-                                data=data,
-                                scope=receipt["scope"],
-                                result="UNCONFIRMED",
-                                sent_at_ms=_utc_ms(),
-                            )
-                        raise
-                    finally:
-                        if receipt:
-                            receipt["done"].set()
-                elif action == "resize" and not session.close_event.is_set():
-                    transport.resize(*value)
-                elif action == "write_bytes" and not session.close_event.is_set():
-                    if not isinstance(transport, SerialInteractiveTransport):
-                        raise ValueError("二进制发送只支持 COM 串口会话")
-                    receipt = value["receipt"]
-                    try:
-                        transport.write_bytes(value["data"])
-                        self._record(session, "INPUT_BYTES", data_hex=value["data"].hex())
-                    except Exception as exc:
-                        receipt["error"] = str(exc)
-                        raise
-                    finally:
-                        receipt["done"].set()
-                elif action == "flush" and not session.close_event.is_set():
-                    direction, receipt = value
-                    if not isinstance(transport, SerialInteractiveTransport):
-                        raise ValueError("缓冲区清理只支持 COM 串口会话")
-                    try:
-                        transport.flush(direction)
-                    except Exception as exc:
-                        receipt["error"] = str(exc)
-                        raise
-                    finally:
-                        receipt["done"].set()
-                elif action == "close":
+                    transport = self._new_transport(session)
+                    with session.state_lock:
+                        if session.close_event.is_set():
+                            return
+                        session.transport = transport
+                        dimensions = (session.terminal_cols, session.terminal_rows)
+                    transport.connect(*dimensions)
+                    with session.state_lock:
+                        if session.close_event.is_set():
+                            return
+                        snapshot = session.snapshot
+                        latest_dimensions = (session.terminal_cols, session.terminal_rows)
+                        if latest_dimensions != dimensions:
+                            transport.resize(*latest_dimensions)
+                        snapshot.connected_at_ms = _utc_ms()
+                        snapshot.connection_generation += 1
+                        snapshot.disconnect_reason = snapshot.error_code = snapshot.error_message = ""
+                        self._record(
+                            session,
+                            "SESSION_RECONNECT" if snapshot.connection_generation > 1 else "SESSION_START",
+                            address=session.serial_options.port if session.serial_options else snapshot.address,
+                            port=session.serial_options.baud_rate if session.serial_options else snapshot.port,
+                        )
+                        self._transition(session, "CONNECTED")
+                        self._transition(session, "RUNNING")
+                    retry_index = 0
+                    self._run_transport(session, transport)
                     break
-                output = str(transport.read() or "")
-                if output and not session.close_event.is_set():
-                    received = transport.last_read_bytes if isinstance(transport, SerialInteractiveTransport) else b""
-                    session.snapshot.output_bytes += len(received) if received else len(output.encode("utf-8", errors="replace"))
-                    if received:
-                        with session.receive_condition:
-                            session.receive_buffer.extend(received)
-                            session.receive_total += len(received)
-                            overflow = len(session.receive_buffer) - 1_048_576
-                            if overflow > 0:
-                                del session.receive_buffer[:overflow]
-                                session.receive_base_offset += overflow
-                            session.receive_condition.notify_all()
-                    self._record(session, "OUTPUT", data=output)
-                    session.publish({"type": "output", "data": output})
-            if session.snapshot.state != "CLOSING":
-                self._transition(session, "CLOSING", reason="TRANSPORT_STOPPED")
-        except BaseException as exc:
-            if (
-                session.snapshot.state in {"CANCELLED", "CLOSING"}
-                or session.close_event.is_set()
-            ):
-                return
-            error_code = self._safe_error_code(exc)
-            session.snapshot.error_message = _sanitize_terminal_data(
-                str(exc), session.device
-            )[:2000]
-            app_logger.log_error(
-                "TERMINAL_SESSION_FAILED",
-                f"session_id={session.snapshot.session_id} device_uuid={session.snapshot.device_uuid} error={error_code}",
-            )
-            if session.snapshot.state in {"CONNECTED", "RUNNING"}:
-                self._transition(
-                    session,
-                    "DISCONNECTED",
-                    reason="TRANSPORT_ERROR",
-                    error_code=error_code,
-                    force=True,
-                )
-                message = "终端连接已断开"
-            else:
-                self._transition(
-                    session,
-                    "FAILED",
-                    reason="TRANSPORT_ERROR",
-                    error_code=error_code,
-                    force=True,
-                )
-                message = "终端连接失败"
-            session.publish(
-                {
-                    "type": "error",
-                    "code": error_code,
-                    "message": f"{message}：{session.snapshot.error_message}",
-                }
-            )
+                except Exception as exc:
+                    if not self._handle_transport_failure(session, exc):
+                        break
+                finally:
+                    with session.state_lock:
+                        session.transport = None
+                    if transport is not None:
+                        try:
+                            transport.close()
+                        except Exception:
+                            pass
+                delay = self.RECONNECT_DELAYS[min(retry_index, len(self.RECONNECT_DELAYS) - 1)]
+                retry_index += 1
+                session.close_event.wait(delay)
         finally:
-            while True:
-                try:
-                    action, value = session.input_queue.get_nowait()
-                except queue.Empty:
-                    break
-                if action == "write" and isinstance(value, dict) and (receipt := value.get("receipt")):
-                    receipt["error"] = "会话已结束，命令未发送"
-                    receipt["done"].set()
-                elif action in {"flush", "write_bytes"}:
-                    receipt = value[1] if action == "flush" else value["receipt"]
-                    receipt["error"] = "会话已结束，串口操作未完成"
-                    receipt["done"].set()
-            if transport is not None:
-                try:
-                    transport.close()
-                except Exception:
-                    pass
+            self._discard_pending_input(session, "会话已结束，输入未发送")
             if session.serial_options is not None:
                 with self._lock:
                     port_key = session.serial_options.port.casefold()
@@ -1629,6 +1493,174 @@ class TerminalSessionManager:
             if session.serial_options is not None:
                 with session.receive_condition:
                     session.receive_condition.notify_all()
+
+    def _new_transport(self, session: _TerminalSession) -> TerminalTransport:
+        if session.serial_options is not None:
+            return SerialInteractiveTransport(session.serial_options)
+        if session.target is None:
+            raise RuntimeError("终端传输目标缺失")
+        encoding = session.snapshot.encoding
+        target = replace(session.target, encoding="mbcs" if encoding == "ansi" else encoding)
+        return create_terminal_transport(
+            self.paths,
+            session.device,
+            target,
+            site_name=session.snapshot.site_name,
+            site_id=session.snapshot.site_id,
+            managed_device=session.managed_device,
+        )
+
+    def _handle_transport_failure(self, session: _TerminalSession, exc: Exception) -> bool:
+        with session.state_lock:
+            if session.close_event.is_set():
+                return False
+            snapshot = session.snapshot
+            auth_failed, retryable = terminal_connection_failure(exc)
+            error_code = "AUTHENTICATION_FAILED" if auth_failed else self._safe_error_code(exc)
+            snapshot.error_message = _sanitize_terminal_data(str(exc), session.device)[:2000]
+            if session.serial_options is None and retryable:
+                self._transition(session, "RECONNECTING", reason="TRANSPORT_ERROR", error_code=error_code)
+                self._discard_pending_input(session, "连接已中断，旧输入未发送")
+                session.risk_input_buffer = session.risk_escape_state = ""
+                session.risk_last_was_cr = False
+                return True
+            app_logger.log_error(
+                "TERMINAL_SESSION_FAILED",
+                f"session_id={snapshot.session_id} device_uuid={snapshot.device_uuid} error={error_code}",
+            )
+            disconnected = snapshot.state in {"CONNECTED", "RUNNING"} and not auth_failed
+            self._transition(
+                session,
+                "DISCONNECTED" if disconnected else "FAILED",
+                reason="TRANSPORT_ERROR",
+                error_code=error_code,
+            )
+            message = "终端连接已断开" if disconnected else "终端连接失败"
+            if auth_failed:
+                message = "认证失败，请检查用户名和密码"
+            session.publish({"type": "error", "code": error_code, "message": f"{message}：{snapshot.error_message}"})
+            return False
+
+    @staticmethod
+    def _discard_pending_input(session: _TerminalSession, message: str) -> None:
+        while True:
+            try:
+                action, value = session.input_queue.get_nowait()
+            except queue.Empty:
+                return
+            receipt = None
+            if action in {"write", "write_bytes"} and isinstance(value, dict):
+                receipt = value.get("receipt")
+            elif action == "flush":
+                receipt = value[1]
+            if receipt:
+                receipt["error"] = message
+                receipt["done"].set()
+
+    def _run_transport(self, session: _TerminalSession, transport: TerminalTransport) -> None:
+        while not session.close_event.is_set():
+            try:
+                action, value = session.input_queue.get(timeout=0.05)
+            except queue.Empty:
+                action, value = "", None
+            if action == "write":
+                receipt = value.get("receipt") if isinstance(value, dict) else None
+                data = value["data"] if isinstance(value, dict) else str(value)
+                try:
+                    if (
+                        session.close_event.is_set()
+                        or (receipt and receipt.get("cancel") and receipt["cancel"].is_set())
+                    ):
+                        if not receipt:
+                            continue
+                        receipt["error"] = "发送前已取消"
+                        self._record(
+                            session,
+                            "BATCH_SEND",
+                            session_id=session.snapshot.session_id,
+                            data=data,
+                            scope=receipt["scope"],
+                            result="CANCELLED_PENDING",
+                            sent_at_ms=_utc_ms(),
+                        )
+                        receipt["done"].set()
+                        continue
+                    transport.write(data)
+                    self._record(session, "INPUT", data=data)
+                    if (
+                        isinstance(transport, SerialInteractiveTransport)
+                        and session.serial_options is not None
+                        and session.serial_options.local_echo
+                    ):
+                        session.publish({"type": "local_echo", "data": transport.last_written_text})
+                    if receipt:
+                        self._record(
+                            session,
+                            "BATCH_SEND",
+                            session_id=session.snapshot.session_id,
+                            data=data,
+                            scope=receipt["scope"],
+                            result="WRITTEN",
+                            sent_at_ms=_utc_ms(),
+                        )
+                except Exception as exc:
+                    if receipt:
+                        receipt["error"] = str(exc)
+                        self._record(
+                            session,
+                            "BATCH_SEND",
+                            session_id=session.snapshot.session_id,
+                            data=data,
+                            scope=receipt["scope"],
+                            result="UNCONFIRMED",
+                            sent_at_ms=_utc_ms(),
+                        )
+                    raise
+                finally:
+                    if receipt:
+                        receipt["done"].set()
+            elif action == "resize" and not session.close_event.is_set():
+                transport.resize(*value)
+            elif action == "write_bytes" and not session.close_event.is_set():
+                if not isinstance(transport, SerialInteractiveTransport):
+                    raise ValueError("二进制发送只支持 COM 串口会话")
+                receipt = value["receipt"]
+                try:
+                    transport.write_bytes(value["data"])
+                    self._record(session, "INPUT_BYTES", data_hex=value["data"].hex())
+                except Exception as exc:
+                    receipt["error"] = str(exc)
+                    raise
+                finally:
+                    receipt["done"].set()
+            elif action == "flush" and not session.close_event.is_set():
+                direction, receipt = value
+                if not isinstance(transport, SerialInteractiveTransport):
+                    raise ValueError("缓冲区清理只支持 COM 串口会话")
+                try:
+                    transport.flush(direction)
+                except Exception as exc:
+                    receipt["error"] = str(exc)
+                    raise
+                finally:
+                    receipt["done"].set()
+            elif action == "close":
+                break
+            output = str(transport.read() or "")
+            if output and not session.close_event.is_set():
+                received = transport.last_read_bytes if isinstance(transport, SerialInteractiveTransport) else b""
+                session.snapshot.output_bytes += len(received) if received else len(output.encode("utf-8", errors="replace"))
+                if received:
+                    with session.receive_condition:
+                        session.receive_buffer.extend(received)
+                        session.receive_total += len(received)
+                        overflow = len(session.receive_buffer) - 1_048_576
+                        if overflow > 0:
+                            del session.receive_buffer[:overflow]
+                            session.receive_base_offset += overflow
+                        session.receive_condition.notify_all()
+                self._record(session, "OUTPUT", data=output)
+                session.publish({"type": "output", "data": output})
 
     def _transition(
         self,
@@ -1655,6 +1687,22 @@ class TerminalSessionManager:
                 session.snapshot.disconnect_reason = reason
             if error_code:
                 session.snapshot.error_code = error_code
+            connection_state = {
+                "CONNECTING": "CONNECTING",
+                "CONNECTED": "CONNECTED",
+                "RUNNING": "CONNECTED",
+                "RECONNECTING": "RECONNECTING",
+                "DISCONNECTED": "DISCONNECTED",
+                "CLOSING": "DISCONNECTED",
+                "CLOSED": "DISCONNECTED",
+                "CANCELLED": "DISCONNECTED",
+                "FAILED": "CONNECTION_FAILED",
+            }.get(state, session.snapshot.connection_state)
+            if session.snapshot.disconnect_reason == "USER_REQUEST":
+                connection_state = "MANUAL_DISCONNECT"
+            if error_code == "AUTHENTICATION_FAILED":
+                connection_state = "AUTH_FAILED"
+            session.snapshot.connection_state = connection_state
             if state in TERMINAL_FINAL_STATES:
                 session.snapshot.ended_at_ms = _utc_ms()
             self._record(

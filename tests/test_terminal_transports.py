@@ -17,6 +17,7 @@ from netconsole.services.terminal_transports import (
     SshInteractiveTransport,
     TelnetInteractiveTransport,
 )
+from netconsole.services.terminal_workspace import TerminalSessionManager
 
 
 class _CaptureSocket:
@@ -89,6 +90,12 @@ class _SshServer(paramiko.ServerInterface):
     def __init__(self) -> None:
         self.shell_requested = threading.Event()
         self.resize_requests: list[tuple[int, int]] = []
+        self.keepalive_received = threading.Event()
+
+    def check_global_request(self, kind: str, message) -> bool:
+        if kind == "keepalive@openssh.com":
+            self.keepalive_received.set()
+        return False
 
     def check_auth_password(self, username: str, password: str) -> int:
         return (
@@ -201,6 +208,9 @@ def test_ssh_transport_uses_real_interactive_shell_and_pty(tmp_path) -> None:
 
     transport.connect(132, 40)
     assert "\x1b[32mLAB-SW\x1b[0m\r\n" in _wait_for_output(transport, "<LAB-SW>")
+    transport._last_activity -= 31
+    transport.read()
+    assert server.keepalive_received.wait(2)
     transport.write("system-view\r")
     transport.write("\x03")
     echoed = _wait_for_output(transport, "\x03")
@@ -331,6 +341,7 @@ def test_telnet_transport_closes_socket_when_peer_disconnects(tmp_path) -> None:
             assert b"operator\r\n" in client.recv(128)
             client.sendall(b"Password: ")
             assert b"secret\r\n" in client.recv(128)
+            client.sendall(b"<LAB-TELNET>")
         finally:
             client.close()
             listener.close()
@@ -351,6 +362,7 @@ def test_telnet_transport_closes_socket_when_peer_disconnects(tmp_path) -> None:
     thread.join(timeout=3)
 
     assert not thread.is_alive()
+    assert "<LAB-TELNET>" in transport.read()
     with pytest.raises(ConnectionError, match="closed"):
         transport.read()
 
@@ -366,6 +378,9 @@ def test_telnet_login_prompt_timeout_closes_socket(tmp_path) -> None:
         def __init__(self) -> None:
             self.closed = False
             self.sent: list[bytes] = []
+
+        def setsockopt(self, _level: int, _option: int, _value: int) -> None:
+            return None
 
         def settimeout(self, _timeout: float) -> None:
             return None
@@ -410,3 +425,169 @@ def test_telnet_login_prompt_timeout_closes_socket(tmp_path) -> None:
     assert 14 <= time.monotonic() - started < 16
     assert transport._socket is None
     assert client_socket.closed
+
+def _wait_for(predicate, *, timeout: float = 4.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    assert predicate()
+
+
+def _loopback_listener() -> socket.socket:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    listener.settimeout(4)
+    return listener
+
+
+def _serve_loopback_shell(
+    listener: socket.socket,
+    protocol: str,
+    received: list[bytes],
+    close_shell: threading.Event,
+    *,
+    reject: bool = False,
+) -> threading.Thread:
+    key = paramiko.RSAKey.generate(1024) if protocol == "SSH" else None
+
+    def run() -> None:
+        with listener.accept()[0] as client:
+            ssh = None
+            try:
+                if key is not None:
+                    ssh = paramiko.Transport(client)
+                    ssh.add_server_key(key)
+                    server = _SshServer()
+                    handshake = threading.Event()
+                    ssh.start_server(event=handshake, server=server)
+                    assert handshake.wait(3)
+                    channel = ssh.accept(3)
+                    if reject:
+                        assert channel is None
+                        return
+                    assert channel is not None
+                    assert server.shell_requested.wait(3)
+                    peer = channel
+                else:
+                    client.settimeout(3)
+                    client.sendall(b"login: ")
+                    assert _recv_line(client) == b"operator\r\n"
+                    client.sendall(b"Password: ")
+                    password = _recv_line(client)
+                    if reject:
+                        assert password == b"wrong\r\n"
+                        client.sendall(b"\r\nLogin incorrect\r\nUsername: ")
+                        return
+                    assert password == b"secret\r\n"
+                    peer = client
+                peer.sendall(b"<LAB>")
+                peer.settimeout(0.1)
+                while not close_shell.is_set():
+                    try:
+                        data = peer.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not data:
+                        return
+                    received.append(data)
+            finally:
+                if ssh is not None:
+                    ssh.close()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+def _recv_line(client: socket.socket) -> bytes:
+    data = bytearray()
+    while not data.endswith(b"\r\n"):
+        chunk = client.recv(1)
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _quick_loopback_session(manager, protocol: str, listener: socket.socket, *, secret="secret"):
+    snapshot, _ticket = manager.create_quick_session(
+        {
+            "name": f"LAB-{protocol}",
+            "protocol": protocol,
+            "host": "127.0.0.1",
+            "port": listener.getsockname()[1],
+            "username": "operator",
+        },
+        password=secret,
+    )
+    return snapshot["session_id"]
+
+
+@pytest.mark.parametrize("protocol", ["SSH", "TELNET"])
+def test_loopback_auto_reconnect_uses_new_shell_without_replaying_commands(tmp_path, protocol) -> None:
+    paths = PathResolver(data_root=tmp_path / "data")
+    SiteManager(paths).create_site("terminal-loopback", display_name="Terminal Loopback")
+    manager = TerminalSessionManager(paths)
+    first_input, second_input = [], []
+    drop_first, drop_second = threading.Event(), threading.Event()
+    with _loopback_listener() as listener:
+        first = _serve_loopback_shell(listener, protocol, first_input, drop_first)
+        second = None
+        try:
+            session_id = _quick_loopback_session(manager, protocol, listener)
+            runtime = manager.get_runtime(session_id)
+            _wait_for(lambda: runtime.snapshot.state == "RUNNING" and runtime.display_backlog_chars > 0)
+            worker = runtime.thread
+            manager.input(session_id, "first\r", connection_generation=1)
+            _wait_for(lambda: b"first\r" in b"".join(first_input))
+            drop_first.set()
+            _wait_for(lambda: runtime.snapshot.connection_state == "RECONNECTING")
+            assert runtime.snapshot.connection_generation == 1
+            manager.resize(session_id, 160, 48)
+            second = _serve_loopback_shell(listener, protocol, second_input, drop_second)
+            _wait_for(lambda: runtime.snapshot.connection_generation == 2 and runtime.snapshot.state == "RUNNING")
+            assert runtime.thread is worker and worker.is_alive()
+            _wait_for(lambda: "".join(runtime.display_backlog).count("<LAB>") == 2)
+            with pytest.raises(ValueError, match="旧输入"):
+                manager.input(session_id, "stale\r", connection_generation=1)
+            manager.input(session_id, "second\r", connection_generation=2)
+            _wait_for(lambda: b"second\r" in b"".join(second_input))
+            assert b"".join(second_input) in {b"second\r", b"second\r\n"}
+            drop_second.set()
+            _wait_for(lambda: runtime.snapshot.connection_state == "RECONNECTING")
+            manager.close_session(session_id)
+            _wait_for(lambda: not worker.is_alive())
+            assert runtime.snapshot.connection_state == "MANUAL_DISCONNECT"
+            assert runtime.snapshot.connection_generation == 2
+        finally:
+            manager.close()
+            drop_first.set()
+            drop_second.set()
+            first.join(timeout=4)
+            if second is not None:
+                second.join(timeout=4)
+        assert not first.is_alive()
+        assert second is not None and not second.is_alive()
+
+
+@pytest.mark.parametrize("protocol", ["SSH", "TELNET"])
+def test_loopback_authentication_rejection_stops_worker(tmp_path, protocol) -> None:
+    paths = PathResolver(data_root=tmp_path / "data")
+    SiteManager(paths).create_site("terminal-loopback", display_name="Terminal Loopback")
+    manager = TerminalSessionManager(paths)
+    with _loopback_listener() as listener:
+        server = _serve_loopback_shell(listener, protocol, [], threading.Event(), reject=True)
+        try:
+            session_id = _quick_loopback_session(manager, protocol, listener, secret="wrong")
+            runtime = manager.get_runtime(session_id)
+            _wait_for(lambda: runtime.snapshot.connection_state == "AUTH_FAILED")
+            _wait_for(lambda: not runtime.thread.is_alive())
+            assert runtime.snapshot.connection_generation == 0
+            assert runtime.snapshot.error_code == "AUTHENTICATION_FAILED"
+        finally:
+            manager.close()
+            server.join(timeout=4)
+        assert not server.is_alive()

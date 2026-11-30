@@ -14,7 +14,18 @@ export type TerminalState =
   | 'FAILED'
   | 'CANCELLED'
 
+export type TerminalConnectionState =
+  | 'CONNECTING'
+  | 'CONNECTED'
+  | 'RECONNECTING'
+  | 'DISCONNECTED'
+  | 'MANUAL_DISCONNECT'
+  | 'AUTH_FAILED'
+  | 'CONNECTION_FAILED'
+
 export interface TerminalSession {
+  connection_state?: TerminalConnectionState
+  connection_generation?: number
   session_name?: string
   detached_window?: boolean
   recording_log_name?: string
