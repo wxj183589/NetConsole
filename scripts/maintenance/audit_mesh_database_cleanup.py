@@ -412,27 +412,46 @@ def _profile_name_from_path(mesh_root: Path, path: Path) -> str:
     return relative.parts[0] if len(relative.parts) > 1 else ""
 
 
+def _tasklist_process_evidence(image: str) -> list[str]:
+    try:
+        completed = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            encoding="oem",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [f"{image}: tasklist probe unavailable ({type(exc).__name__})"]
+    if completed.returncode != 0:
+        return [f"{image}: tasklist probe unavailable (exit {completed.returncode})"]
+    if not completed.stdout:
+        return [f"{image}: tasklist probe unavailable (no output)"]
+    # Match CSV rows by image name and keep unexpected responses visible to the gate.
+    prefix = f'"{image.casefold()}",'
+    rows = [
+        line.strip()
+        for line in completed.stdout.splitlines()
+        if line.lstrip().casefold().startswith(prefix)
+    ]
+    message = completed.stdout.strip().casefold()
+    if rows or message.startswith((
+        "info: no tasks are running",
+        "信息: 没有运行的任务",
+    )):
+        return rows
+    return [f"{image}: tasklist probe unavailable (unexpected output)"]
+
+
 def _active_backend_processes() -> list[str]:
     if os.name != "nt":
         return []
-    result: list[str] = []
-    for image in RUNTIME_PROCESS_IMAGES:
-        try:
-            completed = subprocess.run(
-                ["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            continue
-        result.extend(
-            f"{image}: {line.strip()}"
-            for line in completed.stdout.splitlines()
-            if line.strip() and "INFO:" not in line.upper()
-        )
-    return result
+    return [
+        f"{image}: {line}"
+        for image in RUNTIME_PROCESS_IMAGES
+        for line in _tasklist_process_evidence(image)
+    ]
 
 
 def _runtime_process_evidence() -> dict[str, Any]:
@@ -447,23 +466,7 @@ def _runtime_process_evidence() -> dict[str, Any]:
     if os.name != "nt":
         evidence["notes"].append("Windows process evidence is unavailable on this host")
         return evidence
-    for image in ("electron.exe",):
-        try:
-            completed = subprocess.run(
-                ["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            evidence["notes"].append(f"{image} tasklist failed: {type(exc).__name__}")
-            continue
-        evidence["electron"].extend(
-            line.strip()
-            for line in completed.stdout.splitlines()
-            if line.strip() and "INFO:" not in line.upper()
-        )
+    evidence["electron"].extend(_tasklist_process_evidence("electron.exe"))
 
     # Command-line evidence is limited to Python processes that identify a
     # NetConsole/MESH path. The current V4 audit process is excluded.

@@ -792,6 +792,30 @@ def test_v41_isolation_rejects_quarantine_path_escape_without_moving_source(tmp_
     assert rebuild.is_file()
 
 
+def test_tasklist_evidence_handles_localized_output_and_blocks_on_failed_probe(monkeypatch) -> None:
+    results = iter([
+        (0, "信息: 没有运行的任务匹配指定标准。"),
+        (0, '"NetConsoleBackend.exe","1234","服务","0","1,024 K"'),
+        (1, None),
+        (0, None),
+    ])
+
+    def run(args, **kwargs):
+        assert kwargs["encoding"] == "oem"
+        assert kwargs["errors"] == "replace"
+        code, stdout = next(results)
+        return subprocess.CompletedProcess(args, code, stdout=stdout)
+
+    monkeypatch.setattr(audit_module.subprocess, "run", run)
+    image = "NetConsoleBackend.exe"
+    assert audit_module._tasklist_process_evidence(image) == []
+    assert audit_module._tasklist_process_evidence(image) == [
+        '"NetConsoleBackend.exe","1234","服务","0","1,024 K"'
+    ]
+    assert "exit 1" in audit_module._tasklist_process_evidence(image)[0]
+    assert "no output" in audit_module._tasklist_process_evidence(image)[0]
+
+
 def test_v41_audit_only_does_not_authorize_backup_or_isolation(tmp_path: Path, monkeypatch) -> None:
     root, rebuilds, _ = _v4_mesh_fixture(tmp_path)
     v3_output = tmp_path / "v3"
