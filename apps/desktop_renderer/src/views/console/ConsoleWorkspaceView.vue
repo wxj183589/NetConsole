@@ -283,7 +283,7 @@ async function enableSync(): Promise<void> {
   }
 }
 
-watch(() => [...syncTargets.value.map((tab) => tab.id), ...remoteIds.value], () => {
+watch(() => JSON.stringify([syncTargets.value.map(tab => tab.id), remoteIds.value]), () => {
   if (syncEnabled.value) relay({ action: 'select', ids: remoteIds.value })
   syncRevision++
 }, { flush: 'sync' })
@@ -298,7 +298,10 @@ onDeactivated(clearSync)
 onBeforeUnmount(() => { clearSync(); unsubscribeSync?.() })
 onMounted(() => {
   unsubscribeSync = bridge?.onTerminalSync?.((event) => {
-    if (event.type === 'member') detachedSelected.value = event.selected
+    if (event.type === 'member') {
+      syncRevision++
+      detachedSelected.value = event.selected
+    }
     else if (event.type === 'targets' && !detachedId.value) detachedTargets.value = event.targets
     else if (event.type === 'input' && props.workspaceVisible) {
       const ids = detachedId.value
@@ -336,7 +339,9 @@ function confirmBroadcast(text: string): void {
   for (const tab of syncTargets.value) terminalRefs.value[tab.id]?.receiveSynchronizedPaste(text)
   if (detachedId.value || remoteIds.value.length) relay({ action: 'input', kind: 'paste', data: text })
 }
-watch(() => syncTargets.value.map(tab => tab.session.connection_generation).join(','), () => { syncRevision++ })
+watch(() => JSON.stringify(tabs.value
+  .filter(tab => tab.id === detachedId.value || syncSelection.value.includes(tab.id))
+  .map(tab => [tab.id, tab.session.connection_generation])), () => { syncRevision++ }, { flush: 'sync' })
 
 const sessionGroups = ref<Array<{ id: number; name: string }>>([])
 const sessionGroupById = ref<Record<string, number>>({})
@@ -619,7 +624,6 @@ watch([showSftp, sftpWorkspaceId], () => {
             <button type="button" :disabled="syncEnabled || selectedSessionIds.length < 2" @click="syncSelection = [...selectedSessionIds]; enableSync()">同步输入</button>
             <button type="button" :disabled="!selectedSessionIds.length" @click="disconnectSessionGroup">断开选中</button>
           </div>
-          <select v-model="sessionStateFilter" aria-label="会话状态筛选"><option value="all">全部会话</option><option value="active">活动会话</option><option value="closed">已关闭</option></select>
           <button
             v-for="session in currentGroup && collapsedSessionGroups.includes(currentGroup.id) ? [] : shownSessions"
             :key="session.session_id"
