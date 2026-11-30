@@ -1,9 +1,8 @@
 import type { NativeActionResult } from '../../../desktop_electron/src/shared/bridge'
 
-import { sanitizeWorkspaceTitle } from './route-identity'
+import { sanitizeWorkspaceTitle, WORKSPACE_MAX_TITLE_LENGTH } from './route-identity'
 
 export const WORKSPACE_TITLE_EVENT = 'netconsole:workspace-title'
-const MAX_NATIVE_WORKSPACE_TITLE_LENGTH = 80
 
 export interface WorkspaceWindowTitleContext {
   dataRoot: string
@@ -20,7 +19,7 @@ export async function openWorkspaceWindow(
   if (window.netconsoleDesktop?.openWorkspaceWindow) {
     return window.netconsoleDesktop.openWorkspaceWindow({
       routeFullPath,
-      title: composeWorkspaceWindowTitle(title),
+      title: sanitizeWorkspaceTitle(title),
     })
   }
   const opened = window.open(routeFullPath, '_blank', 'noopener,noreferrer')
@@ -52,9 +51,9 @@ export function composeWorkspaceWindowTitle(
     : base.endsWith(' - NetConsole') ? base : `${base} - NetConsole`
   const dataRoot = String(context.dataRoot || '').trim()
   const runtimeMode = String(context.runtimeMode || '').trim()
-  if (!dataRoot || !runtimeMode) return brandedPageTitle
+  if (!dataRoot || !runtimeMode) return brandedPageTitle.slice(0, WORKSPACE_MAX_TITLE_LENGTH)
   const contextSuffix = ` | 当前数据根：${dataRoot} | 运行模式：${runtimeMode}`
-  return `${brandedPageTitle}${contextSuffix}`.slice(0, MAX_NATIVE_WORKSPACE_TITLE_LENGTH)
+  return `${brandedPageTitle}${contextSuffix}`.slice(0, WORKSPACE_MAX_TITLE_LENGTH)
 }
 
 export function requestWorkspaceTabTitle(title: string): void {
