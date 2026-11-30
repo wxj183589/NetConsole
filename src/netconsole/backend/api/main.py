@@ -2099,8 +2099,8 @@ def _validate_startup_database(paths: PathResolver, record: SiteRecord) -> Path:
         for path in (
             database_dir,
             database_path,
-            database_dir / "devices.db-wal",
-            database_dir / "devices.db-shm",
+            database_path.with_suffix(database_path.suffix + "-wal"),
+            database_path.with_suffix(database_path.suffix + "-shm"),
         )
     ):
         _raise_active_site_startup_error(
@@ -2118,7 +2118,7 @@ def _validate_startup_database(paths: PathResolver, record: SiteRecord) -> Path:
             f"当前局点设备数据库不存在或为空：{record.site_id}",
         )
     try:
-        with closing(sqlite3.connect(f"{database_path.as_uri()}?mode=ro", uri=True)) as conn:
+        with closing(Database(database_path).connect_readonly()) as conn:
             integrity = conn.execute("PRAGMA quick_check").fetchone()
             if not integrity or str(integrity[0]).casefold() != "ok":
                 raise SqliteIntegrityError("SQLite quick_check failed")
