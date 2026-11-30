@@ -266,23 +266,40 @@ class GroundUnattendedSupervisor:
             )
             self._thread.start()
 
-    def close(self, timeout_seconds: float = 30.0) -> None:
+    def close(
+        self, timeout_seconds: float = 30.0, *, shutdown_reason: str = "application_exit"
+    ) -> None:
+        started_at = self._now().isoformat(timespec="milliseconds")
+        started = time.monotonic()
         self._stop_event.set()
         self._wake_event.set()
         thread = self._thread
         if thread is not None:
             thread.join(timeout=max(0.1, float(timeout_seconds)))
             if thread.is_alive():
-                LOGGER.error(
-                    "地面无人值守 Supervisor 未在退出预算内结束：site=%s", self.site_id
-                )
+                raise RuntimeError("Ground supervisor did not stop before its shutdown deadline")
         self._thread = None
-        self.syslog_receiver.stop()
+        before = self.syslog_receiver.health_snapshot()
+        drain = self.syslog_receiver.stop(
+            timeout_seconds=max(0.1, float(timeout_seconds) - (time.monotonic() - started))
+        )
         if self.deep_scheduler is not None:
             self.deep_scheduler.close()
         self._config_executor.shutdown(wait=True, cancel_futures=True)
         self._ac_basic_executor.shutdown(wait=True, cancel_futures=True)
         self._arp_executor.shutdown(wait=True, cancel_futures=True)
+
+        success = bool(drain["success"])
+        self._shutdown_active_run(
+            shutdown_reason=shutdown_reason,
+            started_at=started_at,
+            raw_drain=drain,
+            raw_queue_before=int(before.get("raw_writer_queue_length", 0)),
+            parser_queue_before=int(before.get("parser_queue_size", 0)),
+            elapsed_ms=round((time.monotonic() - started) * 1000, 3),
+        )
+        if not success:
+            raise RuntimeError("Ground Syslog did not finish draining")
 
     def request(
         self,
@@ -588,57 +605,54 @@ class GroundUnattendedSupervisor:
         return bool(self._thread and self._thread.is_alive())
 
     def _run(self) -> None:
-        try:
-            self._recover_on_start()
-            while not self._stop_event.is_set():
-                try:
-                    self._tick()
-                    self._record_tick_recovery()
-                except Exception as exc:
-                    if not self._record_tick_failure(exc):
-                        self._wake_event.wait(self.tick_seconds)
-                        self._wake_event.clear()
-                        continue
-                    run = self.repository.get_active_run()
-                    self.repository.add_event(
-                        run_id=str((run or {}).get("run_id") or ""),
-                        event_type="supervisor_error",
-                        severity="error",
-                        title="无人值守调度周期失败",
-                        message=f"{exc.__class__.__name__}: {exc}",
+        self._recover_on_start()
+        while not self._stop_event.is_set():
+            try:
+                self._tick()
+                self._record_tick_recovery()
+            except Exception as exc:
+                if not self._record_tick_failure(exc):
+                    self._wake_event.wait(self.tick_seconds)
+                    self._wake_event.clear()
+                    continue
+                run = self.repository.get_active_run()
+                self.repository.add_event(
+                    run_id=str((run or {}).get("run_id") or ""),
+                    event_type="supervisor_error",
+                    severity="error",
+                    title="无人值守调度周期失败",
+                    message=f"{exc.__class__.__name__}: {exc}",
+                )
+                if run:
+                    operation = self._ensure_stop_operation(
+                        run,
+                        archive=False,
+                        stop_trigger="FATAL_ERROR",
+                        stop_reason=(
+                            "Supervisor 调度周期失败："
+                            f"{exc.__class__.__name__}"
+                        ),
+                        requested_by="supervisor",
+                        previous_state=str(run.get("state") or ""),
+                        next_state="ERROR",
+                        run_state="ERROR",
+                        requested_action="fatal_error",
                     )
-                    if run:
-                        operation = self._ensure_stop_operation(
-                            run,
-                            archive=False,
-                            stop_trigger="FATAL_ERROR",
-                            stop_reason=(
-                                "Supervisor 调度周期失败："
-                                f"{exc.__class__.__name__}"
-                            ),
-                            requested_by="supervisor",
-                            previous_state=str(run.get("state") or ""),
-                            next_state="ERROR",
-                            run_state="ERROR",
-                            requested_action="fatal_error",
+                    if self._operation_is_user_stop(operation):
+                        self.repository.update_run(
+                            str(run["run_id"]),
+                            state="STOPPING",
+                            error_code="GROUND_UNATTENDED_TICK_FAILED",
+                            error_message=str(exc),
                         )
-                        if self._operation_is_user_stop(operation):
-                            self.repository.update_run(
-                                str(run["run_id"]),
-                                state="STOPPING",
-                                error_code="GROUND_UNATTENDED_TICK_FAILED",
-                                error_message=str(exc),
-                            )
-                        else:
-                            self.repository.update_run(
-                                str(run["run_id"]),
-                                error_code="GROUND_UNATTENDED_TICK_FAILED",
-                                error_message=str(exc),
-                            )
-                self._wake_event.wait(self.tick_seconds)
-                self._wake_event.clear()
-        finally:
-            self._shutdown_active_run()
+                    else:
+                        self.repository.update_run(
+                            str(run["run_id"]),
+                            error_code="GROUND_UNATTENDED_TICK_FAILED",
+                            error_message=str(exc),
+                        )
+            self._wake_event.wait(self.tick_seconds)
+            self._wake_event.clear()
 
     def _record_tick_failure(self, exc: Exception) -> bool:
         now = time.monotonic()
@@ -3212,24 +3226,48 @@ class GroundUnattendedSupervisor:
             details={"operation_id": operation_id, "code": code, **result},
         )
 
-    def _shutdown_active_run(self) -> None:
+    def _shutdown_active_run(
+        self,
+        *,
+        shutdown_reason: str,
+        started_at: str,
+        raw_drain: dict[str, Any],
+        raw_queue_before: int,
+        parser_queue_before: int,
+        elapsed_ms: float,
+    ) -> None:
         run = self.repository.get_active_run()
         if run is None:
             return
+        success = bool(raw_drain["success"])
+        restart = shutdown_reason in {"scheduled_restart", "manual_restart"}
         self.repository.add_event(
             run_id=str(run["run_id"]),
-            event_type="backend_shutdown_quiesced",
-            title="Backend 退出，保留无人值守运行供恢复",
-            message="仅停止本进程资源，不把 Backend 退出解释为业务停止。",
+            event_type="backend_shutdown_quiesced" if success else "backend_shutdown_drain_failed",
+            severity="info" if success else "error",
+            title=(
+                "应用重启造成无人值守采集间隔"
+                if restart else "Backend 退出，保留无人值守运行供恢复"
+            ),
+            message=(
+                "已停止本进程采集并保存检查点。" if success else "Syslog 未完成安全排空。"
+            ),
+            ts=started_at,
             details={
-                "stop_trigger": "BACKEND_SHUTDOWN",
+                "stop_trigger": {
+                    "scheduled_restart": "SCHEDULED_RESTART",
+                    "manual_restart": "MANUAL_RESTART",
+                }.get(shutdown_reason, "BACKEND_SHUTDOWN"),
                 "previous_state": str(run.get("state") or ""),
                 "next_state": str(run.get("state") or ""),
                 "scheduled_end_at": str(run.get("scheduled_end_at") or ""),
-                "triggered_at": self._now().isoformat(timespec="milliseconds"),
+                "triggered_at": started_at,
+                "raw_queue_before": raw_queue_before,
+                "parser_queue_before": parser_queue_before,
+                "raw_drain": raw_drain,
+                "duration_ms": elapsed_ms,
             },
         )
-
 
     def _start_syslog(
         self, run: dict[str, Any], profile: GroundUnattendedProfileDTO
