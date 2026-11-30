@@ -59,6 +59,33 @@ afterEach(() => {
 })
 
 describe('NcDataTable with Element Plus', () => {
+  it('keeps the column-discovery probe out of business cell slots', async () => {
+    const renderedIndexes: number[] = []
+    const wrapper = mount(NcDataTable, {
+      attachTo: document.body,
+      props: {
+        tableId: 'element-plus-probe-regression',
+        routeKey: '/tests/table-probe',
+        data: [{ device: { name: 'AP01' } }],
+        columns: [{ key: 'device', label: '设备' }],
+      },
+      slots: {
+        'cell-device': ({ row, $index }) => {
+          renderedIndexes.push($index)
+          return row.device.name
+        },
+      },
+      global: { plugins: [ElementPlus] },
+    })
+    try {
+      await flushPromises()
+      expect(bodyValues(wrapper)).toEqual(['AP01'])
+      expect(renderedIndexes).not.toContain(-1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('applies visibility, order and pinning to real headers and cells and restores them after remount', async () => {
     let wrapper = await renderTable()
     const settings = wrapper.getComponent(NcColumnSettings)
