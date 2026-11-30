@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | UI-0 | PASS | 用户确认设计基线，原型提交 `74df78eb` |
 | UI-1 | PARTIAL | 产品功能门槛通过。物理跨屏 DPI 待发布验收。[阶段报告](PHASE_UI_1_REPORT.md) |
-| UI-2 | 启动 | 以 UI-1 产品分支为基线迁移设备管理 |
+| UI-2 | PARTIAL | 设备工作区布局、双分辨率 Electron 验证和定向回归已完成。设备业务操作实机验收进行中。[阶段报告](PHASE_UI_2_REPORT.md) |
 | UI-3 至 UI-8 | 待启动 | 按[总计划](UI_REDESIGN_MASTER_PLAN.md)推进 |
 
 未通过验收项见[问题记录](UI_REDESIGN_ISSUES.md)，用例与证据见[回归矩阵](UI_REDESIGN_REGRESSION_MATRIX.md)。

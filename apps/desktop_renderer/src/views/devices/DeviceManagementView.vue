@@ -2112,7 +2112,6 @@ function deviceListErrorMessage(cause: unknown): string {
   <section class="device-management">
     <div class="page-heading page-heading--compact">
       <div><h1>设备管理</h1></div>
-      <div class="heading-actions"><el-button type="primary" :icon="Plus" :disabled="!isFeatureEnabled('capability.devices.write')" @click="openCreate">新建设备</el-button><el-button :icon="Refresh" :loading="loading" @click="loadDevices()">刷新</el-button></div>
     </div>
 
     <div class="device-workspace">
@@ -2123,15 +2122,22 @@ function deviceListErrorMessage(cause: unknown): string {
       />
       <div class="device-main">
     <div class="content-card action-bar">
-      <el-button type="primary" :icon="Plus" :disabled="!isFeatureEnabled('capability.devices.write')" @click="openCreate">新增</el-button>
+      <div class="device-action-group" role="group" :aria-label="t('devices.actions.primary', '主要操作')">
+      <el-button type="primary" :icon="Plus" :disabled="!isFeatureEnabled('capability.devices.write')" @click="openCreate">新建设备</el-button>
+      <el-button :icon="Refresh" :loading="loading" @click="loadDevices()">刷新</el-button>
+      </div>
+      <div class="device-action-group" role="group" :aria-label="t('devices.actions.common', '常用操作')">
       <el-button :disabled="!isFeatureEnabled('capability.devices.import')" @click="openImportDialog('UPSERT')">导入</el-button>
       <el-button :disabled="csvExportActive || !isFeatureEnabled('capability.devices.export')" @click="exportCsv(false)">导出</el-button>
       <el-button class="device-action-secondary" type="primary" plain :icon="Connection" :disabled="!selectedUuids.length || connectionHealthCheckSubmitting || !isFeatureEnabled('capability.devices.connection_test') || !isFeatureEnabled('capability.devices.collect')" @click="startSelectedConnectionTests">测试连接</el-button>
       <el-button :icon="Edit" :disabled="selectedUuids.length !== 1 || !isFeatureEnabled('capability.devices.write')" @click="editSelected">编辑</el-button>
+      </div>
+      <div class="device-action-group" role="group" :aria-label="t('devices.actions.batch', '批量操作')">
       <el-button :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.write')" @click="groupAssignVisible = true">批量移动</el-button>
       <el-button :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.write')" @click="openBatchClassificationDialog()">批量设置分类</el-button>
       <el-button :icon="Delete" type="danger" plain :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.write')" @click="deleteSelected">批量删除</el-button>
       <el-button class="device-action-secondary" type="primary" plain data-testid="batch-refresh-details" :icon="Refresh" :loading="batchRefreshSubmitting" :disabled="!selectedUuids.length || batchRefreshSubmitting || !isFeatureEnabled('capability.devices.collect')" @click="refreshSelectedDetails">批量更新详情</el-button>
+      </div>
       <span>已选 {{ selectedUuids.length }} 台</span>
       <el-dropdown trigger="click">
         <el-button :icon="MoreFilled">更多操作</el-button>
@@ -2588,7 +2594,6 @@ function deviceListErrorMessage(cause: unknown): string {
 .device-main { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; }
 .page-heading, .detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
 .page-heading--compact { margin-bottom: 10px; }
-.heading-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .group-list { margin-top: 16px; max-height: 260px; overflow-y: auto; }
 .group-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--el-border-color-lighter); }
 .page-heading h1, .detail-heading h2, .detail-section h3 { margin: 0; }
@@ -2603,6 +2608,8 @@ function deviceListErrorMessage(cause: unknown): string {
 .filter-active-note { color: var(--nc-text-secondary); font-size: 12px; }
 .state-alert { margin-bottom: 14px; }
 .action-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; margin-bottom: 10px; }
+.device-action-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; padding-inline-end: 8px; border-inline-end: 1px solid var(--el-border-color); }
+.device-action-group :deep(.el-button + .el-button) { margin-inline-start: 0; }
 .action-bar > span { margin-right: 4px; color: var(--nc-text-secondary); font-size: 13px; }
 .task-summary { margin-bottom: 14px; }
 .classification-reason { margin: 14px 0; }
