@@ -16,3 +16,5 @@
 ## 验证依据
 
 集成采用项目 `netconsole-change-review-skill` 检查修改范围、消费者和 Gate；使用 `netconsole-electron-desktop-skill` 通过隔离数据根启动源码 Electron，并分别保存路由与操作证据。各专项报告给出针对所用项目技能的验收记录。
+
+集成复测额外修复了原生工作区窗口的初始标签标题导致 Renderer 启动超时的问题，变更及两窗实测见 [Electron 验收](PHASE584_ELECTRON_ACCEPTANCE.md)。
