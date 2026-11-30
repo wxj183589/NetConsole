@@ -1,8 +1,7 @@
 diff --git a/src/fping.c b/src/fping.c
-index ecba673..6bedcf0 100644
 --- a/src/fping.c
 +++ b/src/fping.c
-@@ -77,6 +77,7 @@ extern "C" {
+@@ -77,6 +77,7 @@
  
  #include <netinet/ip.h>
  #include <netinet/ip_icmp.h>
@@ -10,6 +9,185 @@ index ecba673..6bedcf0 100644
  
  #include <arpa/inet.h>
  #include <ctype.h>
+@@ -284,6 +285,8 @@
+     socklen_t saddr_len;
+     int64_t timeout; /* time to wait for response */
+     int64_t last_send_time; /* time of last packet sent */
++    int64_t ground_planned_ns;
++    int64_t ground_skipped_slots;
+     int num_sent; /* number of ping packets sent (for statistics) */
+     int num_recv; /* number of pings received (duplicates ignored) */
+     int num_recv_total; /* number of pings received, including duplicates */
+@@ -331,6 +334,10 @@
+     int64_t ev_time;
+     struct host_entry *host;
+     int ping_index;
++    int64_t ground_planned_ns;
++    int64_t ground_skipped_slots;
++    int64_t ground_send_returned_ns;
++    int ground_finalized;
+ };
+ 
+ struct event_queue {
+@@ -416,6 +423,7 @@
+ int generate_flag = 0; /* flag for IP list generation */
+ int verbose_flag, quiet_flag, stats_flag, unreachable_flag, alive_flag;
+ int elapsed_flag, version_flag, count_flag, loop_flag, netdata_flag, json_flag;
++static int ground_heartbeat;
+ int per_recv_flag, report_all_rtts_flag, name_flag, addr_flag, backoff_flag, rdns_flag;
+ int multif_flag, timeout_flag, fast_reachable;
+ int outage_flag = 0;
+@@ -448,8 +456,8 @@
+ int send_ping(HOST_ENTRY *h, int index);
+ void usage(int);
+ int wait_for_reply(int64_t);
+-void print_recv(HOST_ENTRY *h, int64_t recv_time, int result, int this_count, int64_t this_reply, int avg);
+-void print_timeout(HOST_ENTRY *h, int ping_index);
++void print_recv(HOST_ENTRY *h, int64_t recv_time, int result, int this_count, int64_t this_reply, int avg, struct event *probe);
++void print_timeout(HOST_ENTRY *h, int ping_index, struct event *probe);
+ void print_recv_ext(IP_HEADER_RESULT *ip_header_res, int64_t recv_time, int64_t this_reply);
+ void print_recv_ext_json(IP_HEADER_RESULT *ip_header_res, int64_t recv_time, int64_t this_reply);
+ void print_per_system_stats(void);
+@@ -1087,6 +1095,7 @@
+         exit(1);
+     }
+ 
++    ground_heartbeat = json_flag && (loop_flag || count_flag) && getenv("NETCONSOLE_FPING_HEARTBEAT") != NULL;
+     if (json_flag && !count_flag && !loop_flag) {
+         fprintf(stderr, "%s: option -J, --json requires -c, -C, or -l\n", prog);
+         exit(1);
+@@ -1792,8 +1801,9 @@
+             stats_add(h, event->ping_index, 0, -1);
+ 
+             if (per_recv_flag) {
+-                print_timeout(h, event->ping_index);
+-            }
++                print_timeout(h, event->ping_index, event);
++            }
++            event->ground_finalized = 1;
+ 
+             /* do we need to send a retry? */
+             if (!loop_flag && !count_flag) {
+@@ -1826,11 +1836,19 @@
+             dbg_printf("%s [%d]: ping event\n", h->host, event->ping_index);
+ 
+             /* Send the ping */
++            int64_t planned_ns = event->ev_time;
++            int ping_index = event->ping_index;
++            if (ground_heartbeat) {
++                h->ground_planned_ns = planned_ns;
++                h->ground_skipped_slots = (current_time_ns - planned_ns) / perhost_interval;
++            }
+             send_ping(h, event->ping_index);
+ 
+             /* Loop and count mode: schedule next ping */
+-            if (loop_flag || (count_flag && event->ping_index + 1 < count)) {
+-                host_add_ping_event(h, event->ping_index + 1, event->ev_time + perhost_interval);
++            if (loop_flag || (count_flag && ping_index + 1 < count)) {
++                if (ground_heartbeat && h->ground_skipped_slots > 0)
++                    planned_ns = h->last_send_time;
++                host_add_ping_event(h, ping_index + 1, planned_ns + perhost_interval);
+             }
+         }
+ 
+@@ -2061,7 +2079,19 @@
+ 
+ ************************************************************/
+ 
+-void print_recv(HOST_ENTRY *h, int64_t recv_time, int result, int this_count, int64_t this_reply, int avg) {
++static void print_ground_probe(struct event *probe, int64_t processed_ns)
++{
++    if (!ground_heartbeat)
++        return;
++    printf(", \"probe_timing\": {\"planned_ns\": %" PRId64
++        ", \"send_started_ns\": %" PRId64 ", \"send_returned_ns\": %" PRId64
++        ", \"deadline_ns\": %" PRId64 ", \"event_ns\": %" PRId64
++        ", \"skipped_slots\": %" PRId64 "}",
++        probe->ground_planned_ns, probe->ev_time - probe->host->timeout,
++        probe->ground_send_returned_ns, probe->ev_time, processed_ns, probe->ground_skipped_slots);
++}
++
++void print_recv(HOST_ENTRY *h, int64_t recv_time, int result, int this_count, int64_t this_reply, int avg, struct event *probe) {
+     if (json_flag) {
+         printf("{\"resp\": {");
+ 
+@@ -2072,6 +2102,7 @@
+         printf("\"seq\": %d, ", this_count);
+         printf("\"size\": %d, ", result);
+         printf("\"rtt\": %s", sprint_tm(this_reply));
++        print_ground_probe(probe, recv_time);
+         return;
+     }
+ 
+@@ -2106,7 +2137,7 @@
+ 
+ ************************************************************/
+ 
+-void print_timeout(HOST_ENTRY *h, int ping_index) {
++void print_timeout(HOST_ENTRY *h, int ping_index, struct event *probe) {
+     if (json_flag) {
+         printf("{\"timeout\": {");
+         if (timestamp_flag)
+@@ -2114,6 +2145,7 @@
+ 
+         printf("\"host\": \"%s\", ", h->host);
+         printf("\"seq\": %d", ping_index);
++        print_ground_probe(probe, current_time_ns);
+         printf("}}\n");
+         return;
+     }
+@@ -2716,6 +2748,11 @@
+     else {
+         /* schedule timeout */
+         host_add_timeout_event(h, index, current_time_ns + h->timeout);
++        if (ground_heartbeat) {
++            struct event *probe = host_get_timeout_event(h, index);
++            update_current_time();
++            probe->ground_send_returned_ns = current_time_ns;
++        }
+ 
+         /* mark this trial as outstanding */
+         if (!loop_flag) {
+@@ -3269,6 +3306,9 @@
+     h = table[n];
+     this_count = seqmap_value->ping_count;
+     this_reply = recv_time - seqmap_value->ping_ts;
++    struct event *timeout_event = host_get_timeout_event(h, this_count);
++    if (ground_heartbeat && (timeout_event->ping_index != this_count || timeout_event->ground_finalized))
++        return 1;
+ 
+     /* update stats that include invalid replies */
+     h->num_recv_total++;
+@@ -3318,9 +3358,9 @@
+     h->timeout = timeout;
+ 
+     /* remove timeout event */
+-    struct event *timeout_event = host_get_timeout_event(h, this_count);
+     if (timeout_event) {
+         ev_remove(&event_queue_timeout, timeout_event);
++        timeout_event->ground_finalized = 1;
+     }
+ 
+     /* print "is alive" */
+@@ -3345,7 +3385,7 @@
+             result,
+             this_count,
+             this_reply,
+-            avg);
++            avg, timeout_event);
+     }
+ 
+     if (verbose_flag || alive_flag || per_recv_flag) {
+@@ -3699,6 +3739,9 @@
+     event->host = h;
+     event->ping_index = index;
+     event->ev_time = ev_time;
++    event->ground_planned_ns = h->ground_planned_ns;
++    event->ground_skipped_slots = h->ground_skipped_slots;
++    event->ground_finalized = 0;
+     ev_enqueue(&event_queue_timeout, event);
+ 
+     dbg_printf("%s [%d]: add timeout event in %.0f ms\n",
 diff --git a/src/socket4.c b/src/socket4.c
 index c408c6d..8b9a6f0 100644
 --- a/src/socket4.c

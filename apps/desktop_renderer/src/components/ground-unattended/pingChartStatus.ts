@@ -81,17 +81,28 @@ export function heartbeatStatusStatistics(samples: Array<Record<string, unknown>
   return { success, failure, unknown, valid, connectivityRate: valid ? success / valid * 100 : null }
 }
 
+export function heartbeatStateTime(sample: GroundPingSample): string {
+  const effectiveAt = sample.state_effective_at
+  return effectiveAt && Number.isFinite(Date.parse(effectiveAt)) ? effectiveAt : sample.ts
+}
+
+export function compareHeartbeatStateTime(left: GroundPingSample, right: GroundPingSample): number {
+  return Date.parse(heartbeatStateTime(left)) - Date.parse(heartbeatStateTime(right))
+    || (left.seq ?? 0) - (right.seq ?? 0)
+}
+
 export function heartbeatWindowStatistics(samples: GroundPingSample[], start: string, end: string) {
   const first = Date.parse(start), last = Date.parse(end)
-  const rows = samples.filter((row) => {
-    const time = Date.parse(row.ts)
-    return (!Number.isFinite(first) || time >= first) && (!Number.isFinite(last) || time <= last)
-  }).sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts))
+  const inWindow = (stamp: string) => {
+    const time = Date.parse(stamp)
+    return Number.isFinite(time) && (!Number.isFinite(first) || time >= first) && (!Number.isFinite(last) || time <= last)
+  }
   let success = 0, failure = 0, unknown = 0
   const offlineIntervals: Array<{ start: string; end: string | null }> = []
   let averageTotal = 0, rttCount = 0, maxRtt: number | null = null, recoveries = 0
   let open: typeof offlineIntervals[number] | undefined
-  for (const row of rows) {
+  for (const row of samples) {
+    if (!inWindow(row.ts)) continue
     const status = heartbeatPointValues(row as unknown as Record<string, unknown>).status
     if (status === 'SUCCESS') success++
     else if (isPingFailureStatus(status)) failure++
@@ -101,18 +112,22 @@ export function heartbeatWindowStatistics(samples: GroundPingSample[], start: st
       rttCount++
       maxRtt = Math.max(maxRtt ?? row.rtt_ms, row.rtt_ms)
     }
+  }
+  const stateRows = samples.filter((row) => inWindow(heartbeatStateTime(row))).sort(compareHeartbeatStateTime)
+  for (const row of stateRows) {
+    const time = heartbeatStateTime(row)
     if (row.connection_state === 'OFFLINE') {
       if (!open) {
-        open = { start: row.ts, end: null }
+        open = { start: time, end: null }
         offlineIntervals.push(open)
       }
     } else if (open && row.connection_state) {
-      open.end = row.ts
+      open.end = time
       open = undefined
     }
     if (row.connection_state === 'RECOVERED') recoveries++
   }
-  const latest = rows.at(-1)
+  const latest = stateRows.at(-1)
   return {
     success, failure, unknown, offlineIntervals, recoveries, maxRtt,
     connectivityRate: success + failure ? success / (success + failure) * 100 : null,

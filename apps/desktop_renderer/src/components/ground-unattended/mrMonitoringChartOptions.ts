@@ -2,7 +2,7 @@ import type { GroundMrMonitoring } from '../../types/groundUnattended'
 import { t } from '../../i18n/runtime'
 import type { NetConsoleChartTokens } from '../../theme/echarts'
 import { createMultiSeriesTimeChartBaseOption } from '../charts/multiSeriesTimeChart'
-import { PING_CHART_COLORS, heartbeatPointValues, isPingFailureStatus, isPingUncertainStatus, pingPointValues, pingStatusLabel, pingTooltipFormatter, type PingChartPoint } from './pingChartStatus'
+import { PING_CHART_COLORS, compareHeartbeatStateTime, heartbeatPointValues, heartbeatStateTime, isPingFailureStatus, isPingUncertainStatus, pingPointValues, pingStatusLabel, pingTooltipFormatter, type PingChartPoint } from './pingChartStatus'
 
 const escape = (value: unknown): string => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!)
 const sourceLabel = (value: unknown): string => ({ SYSLOG: 'Syslog', AC: 'AC Mesh-Link' } as Record<string, string>)[String(value || '').toUpperCase()] || '无数据'
@@ -83,27 +83,42 @@ export function mrMonitoringChartOption(
   }
   if (mode === 'heartbeat') {
     const byTime = new Map<number, typeof points>()
+    const transitionsAt = new Map<number, typeof points>()
     for (const point of points) {
       const time = Date.parse(point.ts)
       const rows = byTime.get(time) || []
       rows.push(point)
       byTime.set(time, rows)
     }
-    const statusSeries = ips.flatMap((ip) => {
+    const stateRows = data.series.points.filter((point) => point.connection_state).sort(compareHeartbeatStateTime)
+    const heartbeatIps = [...new Set([...ips, ...stateRows
+      .filter((point) => {
+        const time = Date.parse(heartbeatStateTime(point))
+        return time >= begin && time <= finish
+      }).map((point) => point.target_ip)])]
+    const statusSeries = heartbeatIps.flatMap((ip) => {
       const rows = points.filter((point) => point.target_ip === ip)
-      const suffix = ips.length > 1 ? ` · ${ip}` : ''
+      const suffix = heartbeatIps.length > 1 ? ` · ${ip}` : ''
       const online: number[][] = [], failures: number[][] = [], unknown: number[][] = []
       const transitions: Array<{ value: number[]; itemStyle: { color: string } }> = []
-      let previous: string | null | undefined
       for (const row of rows) {
         const time = Date.parse(row.ts)
         const status = heartbeatPointValues(row as unknown as Record<string, unknown>).status
         if (status === 'SUCCESS') online.push([time, 0])
         else if (isPingFailureStatus(status)) failures.push([time, 0.75])
         else unknown.push([time, 0])
-        if (row.connection_state === 'RECOVERED' || (row.connection_state === 'OFFLINE' && previous !== 'OFFLINE')) {
+      }
+      let previous: string | null | undefined
+      for (const row of stateRows) {
+        if (row.target_ip !== ip) continue
+        const time = Date.parse(heartbeatStateTime(row))
+        const transition = row.connection_state === 'RECOVERED' || (row.connection_state === 'OFFLINE' && previous !== 'OFFLINE')
+        if (transition && time >= begin && time <= finish) {
           transitions.push({ value: [time, row.connection_state === 'OFFLINE' ? 0.85 : 0.1],
             itemStyle: { color: row.connection_state === 'OFFLINE' ? PING_CHART_COLORS.failure : PING_CHART_COLORS.success } })
+          const atTime = transitionsAt.get(time) || []
+          atTime.push(row)
+          transitionsAt.set(time, atTime)
         }
         previous = row.connection_state
       }
@@ -144,7 +159,10 @@ export function mrMonitoringChartOption(
             `原始采集结果：${rawResult}`, '采样来源：Heartbeat',
           ].join('<br>')
         }).join('<br>')
-        return `采样时间：${Number.isFinite(time) ? escape(new Date(time).toLocaleString()) : '无数据'}<br>${details || '未知'}`
+        const transitions = (transitionsAt.get(time) || []).map((point) =>
+          `状态生效：${escape(point.target_ip)} · ${point.connection_state === 'OFFLINE' ? '离线' : '已恢复'}`).join('<br>')
+        const label = samples.length ? '采样时间' : '状态时间'
+        return `${label}：${Number.isFinite(time) ? escape(new Date(time).toLocaleString()) : '无数据'}<br>${[details, transitions].filter(Boolean).join('<br>') || '未知'}`
       } },
       series: statusSeries,
     }

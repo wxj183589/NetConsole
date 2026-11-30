@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { GroundMrMonitoring } from '../../types/groundUnattended'
 import { readNetConsoleChartTokens } from '../../theme/echarts'
 import { chronologicalPeerIntervals, mrMonitoringChartOption, peerIntervalColorMap, PEER_RAINBOW_COLORS } from './mrMonitoringChartOptions'
+import { heartbeatWindowStatistics } from './pingChartStatus'
 
 describe('MR monitoring evidence chart', () => {
   it('assigns rainbow colors by chronological interval, including repeated AP identities', () => {
@@ -108,5 +109,31 @@ describe('MR monitoring evidence chart', () => {
     })
     const navigator = mrMonitoringChartOption(data, args[1], args[2], theme, '', 'navigator', args[6], args[7])
     expect(navigator.dataZoom).toHaveLength(2)
+  })
+
+  it('keeps packet timestamps while ordering state transitions by effective time and probe sequence', () => {
+    const before = '2026-11-07T11:00:00Z'
+    const recoveredProbe = '2026-11-07T11:00:01Z'
+    const lostProbe = '2026-11-07T11:00:02Z'
+    const effective = '2026-11-07T11:00:03Z'
+    const data = { series: { points: [
+      { ts: recoveredProbe, state_effective_at: effective, target_ip: '127.0.0.1', seq: 4, heartbeat_status: 'SUCCESS', rtt_ms: 2, connection_state: 'RECOVERED', consecutive_failures: 0 },
+      { ts: lostProbe, state_effective_at: effective, target_ip: '127.0.0.1', seq: 3, heartbeat_status: 'TIMEOUT', connection_state: 'OFFLINE', consecutive_failures: 3 },
+    ] }, peer_intervals: [] } as unknown as GroundMrMonitoring
+    const option = mrMonitoringChartOption(data, before, effective, readNetConsoleChartTokens(), '', 'heartbeat')
+    const series = option.series as Array<{ id: string; data: unknown[] }>
+    expect(series.find(row => row.id.startsWith('heartbeat-online'))?.data).toEqual([[Date.parse(recoveredProbe), 0]])
+    expect(series.find(row => row.id.startsWith('heartbeat-loss'))?.data).toEqual([[Date.parse(lostProbe), 0.75]])
+    expect(series.find(row => row.id.startsWith('heartbeat-transition'))?.data).toMatchObject([
+      { value: [Date.parse(effective), 0.85] }, { value: [Date.parse(effective), 0.1] },
+    ])
+    const stats = heartbeatWindowStatistics(data.series.points, before, effective)
+    expect(stats).toMatchObject({
+      success: 1, failure: 1, state: 'RECOVERED', consecutiveFailures: 0, recoveries: 1,
+      offlineIntervals: [{ start: effective, end: effective }],
+    })
+    expect(heartbeatWindowStatistics(data.series.points, before, lostProbe)).toMatchObject({
+      success: 1, failure: 1, state: 'UNKNOWN', recoveries: 0, offlineIntervals: [],
+    })
   })
 })

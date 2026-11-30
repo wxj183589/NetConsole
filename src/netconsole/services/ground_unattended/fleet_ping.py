@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import threading
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -23,6 +24,70 @@ from netconsole.services.ground_unattended.syslog_runtime import (
     RawCompressionWorker,
     RawStreamWriter,
 )
+
+
+class _ProbeResults:
+    """Release completed results in probe order within one target generation."""
+
+    def __init__(self, next_seq: int | None, timeout_ms: int, period_ms: int) -> None:
+        self.next_seq = next_seq
+        self.wait_ns = (timeout_ms + period_ms) * 1_000_000
+        self.limit = timeout_ms // max(period_ms, 1) + 2
+        self.pending: dict[int, tuple[int, FpingV5Sample]] = {}
+
+    def push(self, sample: FpingV5Sample, now_ns: int) -> Iterator[tuple[FpingV5Sample, tuple[int, int] | None]]:
+        seq = sample.seq
+        if seq is None:
+            yield sample, None
+            return
+        if self.next_seq is None:
+            self.next_seq = seq
+        if seq >= self.next_seq:
+            self.pending.setdefault(seq, (now_ns, sample))
+        yield from self.drain(now_ns)
+
+    def drain(self, now_ns: int, *, closing: bool = False) -> Iterator[tuple[FpingV5Sample, tuple[int, int] | None]]:
+        while self.pending and self.next_seq is not None:
+            gap = None
+            if self.next_seq not in self.pending:
+                if not closing and len(self.pending) < self.limit and (
+                    now_ns - min(stamp for stamp, _ in self.pending.values()) < self.wait_ns
+                ):
+                    return
+                first = min(self.pending)
+                gap = (self.next_seq, first - 1)
+                self.next_seq = first
+            _, sample = self.pending.pop(self.next_seq)
+            self.next_seq += 1
+            yield sample, gap
+
+
+def _native_probe_timing(sample: FpingV5Sample) -> dict[str, int]:
+    body = sample.raw.get(sample.raw_type)
+    if not isinstance(body, dict):
+        return {}
+    trace = body.get("probe_timing")
+    if isinstance(trace, dict):
+        keys = ("planned_ns", "send_started_ns", "send_returned_ns", "deadline_ns", "event_ns", "skipped_slots")
+        if all(type(trace.get(key)) is int for key in keys):
+            timing = {key: trace[key] for key in keys}
+            timing["schedule_delay_ns"] = timing["send_started_ns"] - timing["planned_ns"]
+            if not sample.ok:
+                timing["timeout_processing_delay_ns"] = timing["event_ns"] - timing["deadline_ns"]
+            return timing
+    try:
+        seconds = float(body.get("timestamp"))
+    except (TypeError, ValueError):
+        return {}
+    if not math.isfinite(seconds) or seconds < 0:
+        return {}
+    event_ns = round(seconds * 1_000_000_000)
+    if not sample.ok:
+        return {"fping_timeout_processed_ns": event_ns}
+    timing = {"fping_response_received_ns": event_ns}
+    if sample.rtt_ms is not None and math.isfinite(sample.rtt_ms) and sample.rtt_ms >= 0:
+        timing["fping_send_baseline_estimate_ns"] = event_ns - round(sample.rtt_ms * 1_000_000)
+    return timing
 
 
 @dataclass(frozen=True)
@@ -776,36 +841,37 @@ class FleetPingSupervisor:
         started_event: threading.Event,
     ) -> None:
         started_event.set()
-        # A long timeout can overlap multiple planned sends. Keep completed
-        # sequence IDs per target and per process, including reordered results.
-        completed: dict[str, set[int]] = {}
-        high_water: dict[str, int] = {}
-        history_limit = self._timeout_ms // max(self._period_ms, 1) + 32
+        native = self.runner is run_fping_v5_json
+        buffers = {
+            target: _ProbeResults(0 if native else None, self._timeout_ms, self._period_ms)
+            for target in targets
+        }
+
+        def record(result: FpingV5Sample, gap: tuple[int, int] | None) -> None:
+            self._record_sample(result, shard_id, generation=generation, sequence_gap=gap)
+
         try:
-            for sample in self.runner(
-                target="",
-                targets=list(targets),
-                period_ms=self._period_ms,
-                timeout_ms=self._timeout_ms,
-                packet_size=self._packet_size,
-                count_json=None,
-                stop_event=stop_event,
-            ):
-                if stop_event.is_set():
-                    break
-                if sample.ok is None or sample.target not in targets:
-                    continue
-                if sample.seq is not None:
-                    seen = completed.setdefault(sample.target, set())
-                    latest = max(high_water.get(sample.target, sample.seq), sample.seq)
-                    if sample.seq in seen or sample.seq <= latest - history_limit:
+            try:
+                for sample in self.runner(
+                    target="",
+                    targets=list(targets),
+                    period_ms=self._period_ms,
+                    timeout_ms=self._timeout_ms,
+                    packet_size=self._packet_size,
+                    count_json=None,
+                    stop_event=stop_event,
+                    **({"native_timestamps": True} if native else {}),
+                ):
+                    if stop_event.is_set():
+                        break
+                    if sample.ok is None or sample.target not in buffers:
                         continue
-                    seen.discard(latest - history_limit)
-                    seen.add(sample.seq)
-                    if len(seen) > history_limit:
-                        seen.intersection_update(range(latest - history_limit + 1, latest + 1))
-                    high_water[sample.target] = latest
-                self._record_sample(sample, shard_id)
+                    for result, gap in buffers[sample.target].push(sample, time.monotonic_ns()):
+                        record(result, gap)
+            finally:
+                for buffer in buffers.values():
+                    for result, gap in buffer.drain(time.monotonic_ns(), closing=True):
+                        record(result, gap)
             if not stop_event.is_set():
                 raise RuntimeError("fping sample stream ended unexpectedly")
         except Exception as exc:
@@ -834,7 +900,8 @@ class FleetPingSupervisor:
             )
 
     def _record_sample(
-        self, sample: FpingV5Sample, shard_id: str
+        self, sample: FpingV5Sample, shard_id: str, *,
+        generation: str = "", sequence_gap: tuple[int, int] | None = None,
     ) -> None:
         with self._lock:
             target = self._targets.get(sample.target)
@@ -851,7 +918,8 @@ class FleetPingSupervisor:
             transition_context = self._transition_context(
                 ts, self._transition_at.get(sample.target, "")
             )
-            sample_id = f"{self._run_id}:{sample.target}:{sample.seq or self._sample_count + 1}:{sample.ts}"
+            seq = sample.seq if sample.seq is not None else self._sample_count + 1
+            sample_id = f"{self._run_id}:{sample.target}:{generation}:{seq}:{sample.ts}"
             payload = {
                 "sample_id": sample_id,
                 "ts": ts.isoformat(timespec="milliseconds"),
@@ -895,6 +963,17 @@ class FleetPingSupervisor:
                 "warmup_ignored": warmup_ignored,
                 "target_activation_started_at": activation_started_at,
             }
+            if generation:
+                payload["probe_generation"] = generation
+            if sequence_gap:
+                payload["missing_probe_sequences"] = sequence_gap
+            timing = _native_probe_timing(sample)
+            if timing:
+                payload["probe_timing"] = {**timing, "python_processed_monotonic_ns": time.monotonic_ns()}
+            if generation or sequence_gap:
+                sample = replace(sample, raw={
+                    **sample.raw, "_ground_probe_generation": generation, "_ground_sequence_gap": sequence_gap,
+                })
             callback = self.sample_callback
             if callback is not None:
                 try:

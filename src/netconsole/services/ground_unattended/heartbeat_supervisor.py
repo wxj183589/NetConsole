@@ -18,6 +18,7 @@ from netconsole.services.ground_unattended.heartbeat_state import (
 )
 from netconsole.services.ground_unattended.inventory import TrainInventorySyncService
 from netconsole.services.ground_unattended.ping_loss import PingLossTracker, acknowledge_loss_events
+from netconsole.services.ground_unattended.syslog_runtime import recover_raw_files
 
 LOGGER = logging.getLogger(__name__)
 HEARTBEAT_STREAM_ID = "heartbeat-resident"
@@ -264,6 +265,11 @@ class HeartbeatSupervisor:
             return
         if not self._restored:
             self.repository.migrate_resident_heartbeat(HEARTBEAT_STREAM_ID)
+            recover_raw_files(
+                active_dir=self.paths.ground_unattended_root(self.site_id) / "heartbeat",
+                repository=self.repository,
+                run_id=HEARTBEAT_STREAM_ID,
+            )
         inventory_snapshot = self.repository.inventory_snapshot()
         self._configure_heartbeat_targets(HEARTBEAT_STREAM_ID, snapshot=inventory_snapshot)
         self._heartbeat_engine.offline_failures = self._config.offline_failures
@@ -600,6 +606,7 @@ class HeartbeatSupervisor:
                 # heartbeat state.
                 if self._heartbeat_run_id != run_id:
                     return None
+                raw = getattr(sample, "raw", {})
                 transitions = self._heartbeat_engine.record_observation(
                     target.mr_id,
                     HeartbeatIpObservation(
@@ -608,10 +615,14 @@ class HeartbeatSupervisor:
                         rtt_ms=sample.rtt_ms,
                     ),
                     at=timestamp,
+                    probe_generation=str(raw.get("_ground_probe_generation") or ""),
+                    sequence_gap=bool(raw.get("_ground_sequence_gap")),
                 )
                 snapshot = self._heartbeat_engine.snapshot(str(target.mr_id))
                 if snapshot.engine_state != "RUNNING":
                     return None
+                ip_state = next(state for state in snapshot.ip_states if state.ip == target.target_ip)
+                timestamp = ip_state.last_probe_at or timestamp
                 if sample.ok:
                     self._last_success_at = timestamp.isoformat(timespec="milliseconds")
                 self._queue_heartbeat_loss_sample(target, sample, timestamp)
@@ -620,10 +631,10 @@ class HeartbeatSupervisor:
                 self._refresh_train_heartbeat_snapshots_locked(
                     (snapshot,), at=timestamp, advance_timers=False
                 )
-                ip_state = next(state for state in snapshot.ip_states if state.ip == target.target_ip)
                 return {
                     "connection_state": ip_state.connection_state,
                     "consecutive_failures": ip_state.consecutive_failures,
+                    "state_effective_at": timestamp.isoformat(timespec="milliseconds"),
                 }
         except (KeyError, ValueError, TypeError) as exc:
             self.repository.add_health_event(

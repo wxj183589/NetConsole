@@ -4,6 +4,7 @@ import base64
 import hashlib
 import heapq
 import json
+import os
 import time
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta
@@ -125,14 +126,15 @@ class GroundRawStreamQueryService:
         }
         max_rtt_ms: float | None = None
         current_rtt_ms: float | None = None
-        current_rtt_key: tuple[str, int] = ("", -1)
+        current_rtt_key = (float("-inf"), -1, "")
         loss_state: dict[str, dict[str, Any]] = {}
         loss_windows: list[dict[str, Any]] = []
         ap_transitions: list[dict[str, Any]] = []
         position_segments: list[dict[str, Any]] = []
         last_position: dict[str, tuple[str, str, str, str]] = {}
         observed_signatures: set[tuple[str, str]] = set()
-        latest_sample_key: tuple[str, int] = ("", -1)
+        latest_sample_key = (float("-inf"), -1, "")
+        latest_sample_timestamp = ""
         latest_sample_segment = ""
 
         for item in self._records(
@@ -145,6 +147,7 @@ class GroundRawStreamQueryService:
             time_key="ts",
             diagnostics=diagnostics,
             mr_role=identity.registry_mr_role,
+            active_offsets=cursor_state["offsets"],
         ):
             if not identity.matches_record(item):
                 continue
@@ -154,12 +157,10 @@ class GroundRawStreamQueryService:
                 observed_signatures,
             )
             counts["raw"] += 1
-            sample_key = (
-                str(item.get("ts") or ""),
-                _optional_int(item.get("seq")) or -1,
-            )
+            sample_key = _ping_sort_key(item)
             if sample_key >= latest_sample_key:
                 latest_sample_key = sample_key
+                latest_sample_timestamp = str(item.get("ts") or "")
                 latest_sample_segment = str(item.get("raw_file_id") or "")
             ignored = bool(item.get("warmup_ignored"))
             if ignored:
@@ -184,12 +185,8 @@ class GroundRawStreamQueryService:
                             if max_rtt_ms is None
                             else max(max_rtt_ms, rtt_ms)
                         )
-                        rtt_key = (
-                            str(item.get("ts") or ""),
-                            _optional_int(item.get("seq")) or -1,
-                        )
-                        if rtt_key >= current_rtt_key:
-                            current_rtt_key = rtt_key
+                        if sample_key >= current_rtt_key:
+                            current_rtt_key = sample_key
                             current_rtt_ms = rtt_ms
                 else:
                     counts["loss"] += 1
@@ -269,17 +266,13 @@ class GroundRawStreamQueryService:
                 loss_windows.append(current)
 
         remaining = max(0, max_points - len(loss_points))
-        successes = sorted(
-            success_buckets.values(), key=lambda item: str(item.get("ts") or "")
-        )
+        successes = sorted(success_buckets.values(), key=_ping_sort_key)
         if len(successes) > remaining and remaining:
             step = len(successes) / remaining
             successes = [successes[int(index * step)] for index in range(remaining)]
         elif remaining == 0:
             successes = []
-        points = sorted(
-            [*loss_points, *successes], key=lambda item: str(item.get("ts") or "")
-        )[:max_points]
+        points = sorted([*loss_points, *successes], key=_ping_sort_key)[:max_points]
         self._finish_diagnostics(
             diagnostics,
             matched_count=counts["raw"],
@@ -289,7 +282,7 @@ class GroundRawStreamQueryService:
         diagnostics["matched_count"] = counts["raw"]
         diagnostics["segment_count"] = diagnostics["files_scanned"]
         diagnostics["active_segment"] = latest_sample_segment
-        diagnostics["last_persisted_sample_at"] = latest_sample_key[0]
+        diagnostics["last_persisted_sample_at"] = latest_sample_timestamp
         diagnostics["last_query_sample_at"] = datetime.now().astimezone().isoformat(
             timespec="milliseconds"
         )
@@ -429,7 +422,7 @@ class GroundRawStreamQueryService:
         original_offset_ids = set(offsets)
         processed_files: list[dict[str, Any]] = []
         observed_signatures: set[tuple[str, str]] = set()
-        for registered in files:
+        for file_index, registered in enumerate(files):
             path = self._registered_path(str(registered.get("relative_path") or ""))
             if not path.is_file():
                 continue
@@ -451,13 +444,15 @@ class GroundRawStreamQueryService:
                 handle.seek(offset)
                 while len(records) < limit:
                     line_offset = handle.tell()
-                    line = handle.readline()
+                    remaining = file_size - line_offset
+                    if remaining <= 0:
+                        break
+                    line = handle.readline(remaining)
                     if not line:
                         break
                     if not line.endswith(b"\n"):
                         handle.seek(line_offset)
                         break
-                    offsets[file_id] = handle.tell()
                     diagnostics["bytes_scanned"] += len(line)
                     diagnostics["records_scanned"] += 1
                     if _budget_exhausted(
@@ -468,6 +463,7 @@ class GroundRawStreamQueryService:
                         diagnostics["truncated"] = True
                         has_more = True
                         break
+                    offsets[file_id] = handle.tell()
                     try:
                         item = json.loads(line.decode("utf-8"))
                     except (
@@ -500,7 +496,9 @@ class GroundRawStreamQueryService:
                     item["data_source"] = "ACTIVE"
                     item["archive_entry"] = ""
                     records.append(item)
-                if len(records) >= limit and handle.tell() < file_size:
+                if len(records) >= limit and (
+                    handle.tell() < file_size or file_index + 1 < len(files)
+                ):
                     has_more = True
             if diagnostics["truncated"] or len(records) >= limit:
                 break
@@ -969,43 +967,12 @@ class GroundRawStreamQueryService:
         identity: GroundResolvedPingIdentity,
         include_warmup: bool,
     ) -> dict[str, Any]:
-        offsets: dict[str, int] = {}
-        files = (
-            self.repository.list_raw_files_for_run(identity.run_id)
-            if identity.run_id
-            else []
-        )
-        candidates = [
-            row
-            for row in files
-            if str(row.get("data_type") or "") == "ping"
-            and (
-                not identity.registry_train_id
-                or str(row.get("train_id") or "")
-                == identity.registry_train_id
-            )
-            and (
-                not identity.registry_device_uuid
-                or str(row.get("device_uuid") or "")
-                == identity.registry_device_uuid
-            )
-            and (
-                not identity.registry_mr_role
-                or str(row.get("mr_role") or "").upper()
-                == identity.registry_mr_role
-            )
-            and str(row.get("status") or "") == "OPEN"
-        ][-MAX_CURSOR_FILES:]
-        for row in candidates:
-            path = self._registered_path(str(row.get("relative_path") or ""))
-            if path.is_file():
-                offsets[str(row.get("file_id") or "")] = path.stat().st_size
         return {
             "run_id": identity.run_id,
             "target_ip": identity.target_ip,
             "query_identity": identity.query_identity,
             "include_warmup": bool(include_warmup),
-            "offsets": offsets,
+            "offsets": {},
             "after_timestamp": "",
             "after_sequence": None,
         }
@@ -1053,13 +1020,7 @@ class GroundRawStreamQueryService:
     ) -> None:
         points = list(result.get("points") or [])
         if points:
-            latest = max(
-                points,
-                key=lambda item: (
-                    str(item.get("ts") or ""),
-                    _optional_int(item.get("seq")) or -1,
-                ),
-            )
+            latest = max(points, key=_ping_sort_key)
             cursor_state["after_timestamp"] = str(latest.get("ts") or "")
             cursor_state["after_sequence"] = _optional_int(latest.get("seq"))
         run = self.repository.get_run(run_id) if run_id else None
@@ -1125,6 +1086,7 @@ class GroundRawStreamQueryService:
         mr_role: str | Iterable[str] = "",
         newest_first: bool = False,
         stop_before_file: Callable[[dict[str, Any]], bool] | None = None,
+        active_offsets: dict[str, int] | None = None,
     ) -> Iterator[dict[str, Any]]:
         max_query_files = (
             MAX_SYSLOG_QUERY_FILES
@@ -1178,7 +1140,7 @@ class GroundRawStreamQueryService:
             archive_entry = ""
             lines: Iterator[tuple[bytes, str]]
             if path.is_file():
-                lines = _active_lines(path)
+                lines = _active_lines(path, allow_incomplete_tail=registered.get("status") == "OPEN")
             else:
                 if not archive_checked:
                     archive_checked = True
@@ -1222,6 +1184,8 @@ class GroundRawStreamQueryService:
             diagnostics["_sources"] = sorted(sources)
 
             try:
+                bytes_consumed = 0
+                file_id = str(registered.get("file_id") or "")
                 for line_number, (line, entry) in enumerate(lines, start=1):
                     diagnostics["bytes_scanned"] += len(line)
                     diagnostics["records_scanned"] += 1
@@ -1233,6 +1197,11 @@ class GroundRawStreamQueryService:
                     ):
                         diagnostics["truncated"] = True
                         break
+                    bytes_consumed += len(line)
+                    if active_offsets is not None and source == "ACTIVE":
+                        active_offsets[file_id] = bytes_consumed
+                        if len(active_offsets) > MAX_CURSOR_FILES:
+                            del active_offsets[next(iter(active_offsets))]
                     try:
                         item = json.loads(line.decode("utf-8"))
                     except (
@@ -1503,9 +1472,14 @@ def _budget_exhausted(
     )
 
 
-def _active_lines(path: Path) -> Iterator[tuple[bytes, str]]:
+def _active_lines(path: Path, *, allow_incomplete_tail: bool = False) -> Iterator[tuple[bytes, str]]:
     with path.open("rb") as handle:
-        for line in handle:
+        remaining = os.fstat(handle.fileno()).st_size
+        while remaining:
+            line = handle.readline(remaining)
+            if not line or (allow_incomplete_tail and not line.endswith(b"\n")):
+                break
+            remaining -= len(line)
             yield line, ""
 
 
@@ -1535,6 +1509,16 @@ def _parse_time(value: str) -> datetime | None:
     except ValueError:
         return None
     return result if result.tzinfo else result.astimezone()
+
+
+def _ping_sort_key(item: dict[str, Any]) -> tuple[float, int, str]:
+    timestamp = _parse_time(str(item.get("ts") or ""))
+    sequence = _optional_int(item.get("seq"))
+    return (
+        timestamp.timestamp() if timestamp is not None else float("-inf"),
+        sequence if sequence is not None else -1,
+        str(item.get("sample_id") or ""),
+    )
 
 
 def _first_time(*values: object) -> datetime | None:
@@ -1572,14 +1556,7 @@ def _incremental_ping_result(
     max_points: int,
     diagnostics: dict[str, Any],
 ) -> dict[str, Any]:
-    ordered = sorted(
-        records,
-        key=lambda item: (
-            str(item.get("ts") or ""),
-            _optional_int(item.get("seq")) or -1,
-            str(item.get("sample_id") or ""),
-        ),
-    )
+    ordered = sorted(records, key=_ping_sort_key)
     effective = sum(not bool(item.get("warmup_ignored")) for item in ordered)
     ignored = len(ordered) - effective
     effective_rows = [

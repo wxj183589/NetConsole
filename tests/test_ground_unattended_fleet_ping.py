@@ -16,6 +16,8 @@ from netconsole.repositories.ground_unattended_repository import (
 from netconsole.services.ground_unattended.fleet_ping import (
     FleetPingSupervisor,
     FleetPingTarget,
+    _ProbeResults,
+    _native_probe_timing,
 )
 from netconsole.services.ground_unattended.timeline import (
     GroundUnattendedTimelineCorrelator,
@@ -32,6 +34,50 @@ def test_fping_runner_keeps_single_target_and_supports_multiple_targets(
     assert single[-1:] == ["192.0.2.1"]
     assert multiple[-2:] == ["192.0.2.1", "192.0.2.2"]
     assert multiple.count("-l") == 1
+    timed = build_fping_v5_args(tmp_path / "fping.exe", "127.0.0.1", 1000, 1000, native_timestamps=True)
+    assert "-D" in timed and "-D" not in single
+
+
+def _probe(seq, ok, *, host="127.0.0.1", timestamp="12.34567"):
+    kind = "resp" if ok else "timeout"
+    return FpingV5Sample(
+        ts="2026-12-01T10:00:01+08:00", target=host, seq=seq, ok=ok,
+        rtt_ms=0.321 if ok else None, timeout_ms=1000, size=64 if ok else None,
+        error="" if ok else "timeout", backend=BACKEND, raw_type=kind, raw={kind: {"timestamp": timestamp}},
+    )
+
+
+def test_probe_results_order_and_immutable_timeout_are_independent_per_address():
+    primary, backup = _ProbeResults(0, 3000, 1000), _ProbeResults(0, 3000, 1000)
+    assert list(primary.push(_probe(1, True), 1_000_000_000)) == []
+    other = _probe(0, True, host="127.0.0.2")
+    assert list(backup.push(other, 1_000_000_000)) == [(other, None)]
+    first = _probe(0, False)
+    assert [(p.seq, p.ok, gap) for p, gap in primary.push(first, 2_000_000_000)] == [
+        (0, False, None), (1, True, None),
+    ]
+    assert list(primary.push(_probe(0, True), 2_000_000_000)) == []
+    assert list(primary.push(first, 2_000_000_001)) == []
+
+
+def test_probe_results_release_missing_sequence_without_inventing_failure():
+    buffer = _ProbeResults(0, 1000, 1000)
+    later = _probe(2, True)
+    assert list(buffer.push(later, 1_000_000_000)) == []
+    assert list(buffer.drain(2_999_999_999)) == []
+    assert list(buffer.drain(3_000_000_000)) == [(later, (0, 1))]
+    newest = _probe(4, True)
+    assert list(buffer.push(newest, 3_000_000_000)) == []
+    assert list(buffer.drain(3_000_000_000, closing=True)) == [(newest, (3, 3))]
+
+
+def test_probe_timing_labels_native_receive_and_timeout_domains_without_filling_missing_send():
+    assert _native_probe_timing(_probe(0, True)) == {
+        "fping_response_received_ns": 12_345_670_000,
+        "fping_send_baseline_estimate_ns": 12_345_349_000,
+    }
+    assert _native_probe_timing(_probe(0, False)) == {"fping_timeout_processed_ns": 12_345_670_000}
+    assert _native_probe_timing(_probe(0, True, timestamp="nan")) == {}
 
 
 def test_fping_shard_failure_reports_health_without_serial_fallback() -> None:

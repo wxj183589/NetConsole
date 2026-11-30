@@ -6,21 +6,21 @@
   "verified_at": "2026-07-18",
   "build": {
     "method": "local Cygwin x86_64 build",
-    "built_at": "2026-06-27T00:28:00+08:00",
-    "git_describe_at_build": "v5.5-dirty",
-    "source_state": "upstream v5.5 plus archived Cygwin ICMP compatibility patch",
+    "built_at": "2026-12-01T06:16:55+08:00",
+    "git_describe_at_build": "v5.5-ground-heartbeat",
+    "source_state": "upstream v5.5 plus Cygwin ICMP compatibility and Ground Heartbeat timing patch",
     "configure_args": ["--disable-ipv6", "--enable-safe-limits"],
     "patch_file": "CYGWIN_ICMP_COMPAT.patch",
-    "patch_sha256": "f245e88cbc111d4bc3476c1146713cc1462fff5011baf41926f2dfdabb30bf83",
+    "patch_sha256": "b6824f5ca4a1d59c280df39db75b8926d5eab1f3006a22ca9acfe4e3d89ed5bc",
     "recipe_file": "BUILD_RECIPE.md",
-    "recipe_sha256": "e1019b55830d91a97314b26985193b254507b3495f225681cc101288fa1ca1f5",
+    "recipe_sha256": "fea183b150facb2ed253ebd409b7868110cd30c0652512fa530f66c1944c43fe",
     "network_required_during_product_packaging": false
   },
   "files": [
     {
       "name": "fping.exe",
       "version": "5.5",
-      "sha256": "9c9ab2f26d3d32818b53ed7b664ec53546fc5cd59f4d953e06f9d3e28673f9d9"
+      "sha256": "1d9758eb14e99123f5217020cbc19d8ecfd18a5a8afcd727e9b310c6edd53c1e"
     },
     {
       "name": "cygwin1.dll",
@@ -53,15 +53,15 @@
   "compliance_files": [
     {
       "name": "CORRESPONDING_SOURCE.md",
-      "sha256": "a0ca3f1e13af8ad8ae66ad5c2db7c11faba3b9392ca9c1426856ae476b9f22f3"
+      "sha256": "2bc2de594c91f109152be4c04c4c60853fe39ee07add6ba52371f58703ac6af2"
     },
     {
       "name": "BUILD_RECIPE.md",
-      "sha256": "e1019b55830d91a97314b26985193b254507b3495f225681cc101288fa1ca1f5"
+      "sha256": "fea183b150facb2ed253ebd409b7868110cd30c0652512fa530f66c1944c43fe"
     },
     {
       "name": "CYGWIN_ICMP_COMPAT.patch",
-      "sha256": "f245e88cbc111d4bc3476c1146713cc1462fff5011baf41926f2dfdabb30bf83"
+      "sha256": "b6824f5ca4a1d59c280df39db75b8926d5eab1f3006a22ca9acfe4e3d89ed5bc"
     }
   ],
   "upstream_sources": [

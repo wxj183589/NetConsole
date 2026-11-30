@@ -144,6 +144,14 @@ class _IpState:
     consecutive_failures: int = 0
     consecutive_successes: int = 0
     connection_state: str = "UNKNOWN"
+    probe_generation: str = ""
+
+    def reset_probe_continuity(self) -> None:
+        self.unreachable_since = None
+        self.has_live_success = False
+        self.consecutive_failures = 0
+        self.consecutive_successes = 0
+        self.connection_state = "UNKNOWN"
 
     def observe(
         self, value: HeartbeatIpObservation, at: datetime,
@@ -428,6 +436,8 @@ class HeartbeatStateEngine:
         observation: HeartbeatIpObservation | bool | tuple[bool, float | None],
         *,
         at: datetime | None = None,
+        probe_generation: str = "",
+        sequence_gap: bool = False,
     ) -> list[HeartbeatTransition]:
         """Ingest one per-IP fping result while requiring fresh evidence for every configured IP."""
         mr = self._mrs.get(str(mr_uuid))
@@ -442,11 +452,21 @@ class HeartbeatStateEngine:
         value = _coerce_observation(ip, observation)
         if mr.engine_state == "STOPPED":
             return []
+        state = mr.ip_states[ip]
+        if probe_generation:
+            if state.probe_generation != probe_generation or sequence_gap:
+                state.reset_probe_continuity()
+                state.last_probe_at = None
+                state.probe_generation = probe_generation
+            elif state.last_probe_at is not None:
+                # A later request may complete before an earlier timeout.
+                # Applying probe order must not put the live state clock back.
+                timestamp = max(timestamp, state.last_probe_at)
         transitions = self._check_arriving_probe_gap(mr, timestamp, (ip,))
         # A new complete per-IP fping result is fresh engine evidence, including
         # after a previous sampler gap. It never bridges the outage timer.
         mr.engine_state = "RUNNING"
-        mr.ip_states[ip].observe(value, timestamp, self.offline_failures, self.recovery_successes)
+        state.observe(value, timestamp, self.offline_failures, self.recovery_successes)
         if value.success:
             bucket = int(timestamp.timestamp())
             return transitions + self._record_success(mr, timestamp, recovery_bucket=bucket)
@@ -680,11 +700,7 @@ class HeartbeatStateEngine:
                 fresh_at - state.last_probe_at
             ).total_seconds() <= self.sample_stale_seconds:
                 continue
-            state.unreachable_since = None
-            state.has_live_success = False
-            state.consecutive_failures = 0
-            state.consecutive_successes = 0
-            state.connection_state = "UNKNOWN"
+            state.reset_probe_continuity()
 
     def _emit(self, transitions: list[HeartbeatTransition]) -> list[HeartbeatTransition]:
         if self.event_sink:

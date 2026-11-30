@@ -4,7 +4,7 @@
 
 固定源码位置：
 
-- fping 5.5：`https://github.com/schweikert/fping/releases/tag/v5.5`，提交 `06f9481ef3cf79c2aa973718366fb13927777689`；实际派生改动见 `CYGWIN_ICMP_COMPAT.patch`，完整步骤和参数见 `BUILD_RECIPE.md`。
+- fping 5.5 来自 `https://github.com/schweikert/fping/releases/tag/v5.5`，提交 `06f9481ef3cf79c2aa973718366fb13927777689`。Cygwin 兼容和 Ground Heartbeat 调度及遥测改动见 `CYGWIN_ICMP_COMPAT.patch`，构建步骤和参数见 `BUILD_RECIPE.md`。
 - Cygwin 3.6.9-1 source package：官方内容页 `https://cygwin.com/packages/src/cygwin-src/cygwin-3.6.9-1-src`，归档路径 `src/release/cygwin/cygwin-3.6.9-1-src.tar.xz`，大小 `9312760` 字节，SHA-512 `771ab64fff17323a32b7cb56140c974d446899a5d4eb5b76115e14cd8fe2e4108be5f30112e441def0f86666d37ab35ba5fb31950910d91ffc12ba69e0934f6e`。
 - newlib-cygwin tag `cygwin-3.6.9`：peeled commit `daabea98682f3f4bef0044829a8d24226135bb71`。
 

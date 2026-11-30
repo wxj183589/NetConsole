@@ -1396,6 +1396,10 @@ class GroundPingSampleDTO(ApiModel):
     mr_name: str = ""
     mr_position_code: str = ""
     seq: int | None = None
+    probe_timing: dict[str, int | float | str | None] | None = None
+    state_effective_at: str | None = None
+    probe_generation: str | None = None
+    missing_probe_sequences: tuple[int, int] | None = None
     consecutive_failures: int | None = None
     connection_state: Literal["ONLINE", "PACKET_LOSS", "OFFLINE", "RECOVERED", "UNKNOWN"] | None = None
     ok: bool

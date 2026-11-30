@@ -140,6 +140,34 @@ def test_stale_backup_does_not_clear_primary_failure_streak() -> None:
     assert snapshot.status == "UNKNOWN"
 
 
+def test_generation_and_missing_sequences_break_only_the_affected_streak() -> None:
+    primary, backup = "192.0.2.1", "192.0.2.2"
+    engine = _engine(primary, backup)
+    engine.offline_failures = 3
+    for second in range(2):
+        for address in (primary, backup):
+            engine.record_observation(
+                "mr-1", HeartbeatIpObservation(address, False), at=_at(second), probe_generation="old",
+            )
+    engine.record_observation(
+        "mr-1", HeartbeatIpObservation(primary, False), at=_at(2), probe_generation="new",
+    )
+    engine.record_observation(
+        "mr-1", HeartbeatIpObservation(backup, False), at=_at(2), probe_generation="old",
+    )
+    states = {item.ip: item for item in engine.snapshot("mr-1").ip_states}
+    assert (states[primary].consecutive_failures, states[backup].consecutive_failures) == (1, 3)
+    engine.record_observation(
+        "mr-1", HeartbeatIpObservation(backup, False), at=_at(3), probe_generation="old", sequence_gap=True,
+    )
+    engine.record_observation(
+        "mr-1", HeartbeatIpObservation(backup, True), at=_at(2), probe_generation="old",
+    )
+    backup_state = engine.snapshot("mr-1").ip_states[1]
+    assert backup_state.last_probe_at == _at(3)
+    assert backup_state.connection_state == "ONLINE"
+
+
 def test_train_membership_reconciliation_removes_departed_endpoint() -> None:
     engine = _engine("192.0.2.1")
     engine.record_cycle("mr-1", {"192.0.2.1": True}, at=_at(0))

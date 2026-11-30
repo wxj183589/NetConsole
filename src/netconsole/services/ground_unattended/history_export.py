@@ -14,7 +14,7 @@ from typing import Any, Callable, Mapping
 
 from netconsole.services.export.common_exporters import ExportCancelled
 from netconsole.services.ground_unattended.history_query import GroundHistoryQueryService
-from netconsole.services.ground_unattended.raw_query import GroundRawStreamQueryService, _parse_time
+from netconsole.services.ground_unattended.raw_query import GroundRawStreamQueryService, _active_lines, _parse_time
 from netconsole.services.ground_unattended.quick_ping import open_quick_ping_segment
 from netconsole.services.ground_unattended.archive_reader import GroundArchiveReader, GroundArchiveReadError
 from netconsole.services.ground_unattended.heartbeat_supervisor import HEARTBEAT_STREAM_ID
@@ -33,6 +33,7 @@ def _export_rows(payload, should_cancel):
     stream = GroundRawStreamQueryService(repository)
     start = _parse_time(filters.get("start_at") or "")
     end = _parse_time(filters.get("end_at") or "")
+    archive_inspections = {}
 
     def matches(record, stamp_key):
         if start is None and end is None:
@@ -42,12 +43,20 @@ def _export_rows(payload, should_cancel):
             stamp is not None and (start is None or stamp >= start) and (end is None or stamp <= end)
         )
 
+    def read_archive(relative, registered):
+        source_run_id = str(registered["run_id"])
+        if source_run_id not in archive_inspections:
+            archive_inspections[source_run_id] = stream.archive_reader.inspect_run(source_run_id)
+        inspection = archive_inspections[source_run_id]
+        if inspection is None:
+            if kind == "heartbeat":
+                raise ValueError(f"登记的心跳原始文件不可读取：{relative}")
+            return
+        yield from stream.archive_reader.iter_registered_lines(inspection, registered)
+
     def read_lines(relative, registered):
         if registered.get("archive_status") == "ARCHIVED":
-            inspection = stream.archive_reader.inspect_run(str(registered["run_id"]))
-            if inspection is None:
-                return
-            yield from stream.archive_reader.iter_registered_lines(inspection, registered)
+            yield from read_archive(relative, registered)
             return
         path = stream._registered_path(relative)
         if kind == "quick_ping" and (not path.is_relative_to(stream.root / "quick_ping") or path.suffix != ".ndjson"):
@@ -67,7 +76,14 @@ def _export_rows(payload, should_cancel):
                 if source.read(1):
                     raise ValueError("Quick Ping 原始分段大小不一致")
             return
-        if path.is_file():
+        if kind == "heartbeat":
+            try:
+                for line, _ in _active_lines(path, allow_incomplete_tail=registered.get("status") == "OPEN"):
+                    yield line, relative
+            except FileNotFoundError:
+                # The active file may have moved to a READY archive after listing.
+                yield from read_archive(relative, registered)
+        elif path.is_file():
             with path.open("rb") as source:
                 for line in source:
                     yield line, relative
