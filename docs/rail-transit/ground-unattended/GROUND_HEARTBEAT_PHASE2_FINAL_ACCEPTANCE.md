@@ -11,3 +11,7 @@
 | 源码 Electron 双视口 | [桌面验收](GROUND_HEARTBEAT_PHASE2_ELECTRON_ACCEPTANCE.md) |
 
 真实历史抽查使用隔离只读副本。现场设备配置未改动。`PRODUCTION_DATA_MODIFIED=0`，`DATABASES_REMOVED=0`。
+
+阶段结果为 PARTIAL。原生发包和 1000 ms 超时通过本机回环实测，系统墙钟跳变与内核缓冲边界仍待验证。乱序及主备状态机的定向回归通过。48 分段、两条 Run、CSV／JSON 对账、SQLite WAL 并发与 Raw 崩溃重建均有隔离证据。异常退出后待投影 Heartbeat 状态与事件尚未自动对账。
+
+源码 Electron 双视口、实际 60 分钟运行、停止和重启已取得证据。Renderer 内存稳定性失败，原生导出尚未验收。800 IP 回环运行达 10 分钟，首次停止未排空压缩队列，重试成功。GitHub main 保留原基线，等待关键验收缺口解决。
