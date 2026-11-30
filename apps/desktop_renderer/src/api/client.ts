@@ -137,11 +137,13 @@ async function readJsonResponse<T>(
   try {
     text = await response.text()
   } catch (cause) {
-    console.error('API_RESPONSE_BODY_FAILED', {
-      path,
-      status: response.status,
-      error: cause instanceof Error ? cause.message : String(cause),
-    })
+    if (!(cause instanceof Error && cause.name === 'AbortError')) {
+      console.error('API_RESPONSE_BODY_FAILED', {
+        path,
+        status: response.status,
+        error: cause instanceof Error ? cause.message : String(cause),
+      })
+    }
     throw new ApiRequestError(
       t('api.backend_body_interrupted', 'Backend 返回内容读取中断，请重试。'),
       response.status,
@@ -215,12 +217,13 @@ function networkRequestError(path: string, cause: unknown): ApiRequestError {
   )
 }
 
-async function fetchWithQueryTimeout(
+async function fetchWithQueryTimeout<T>(
   url: string,
   path: string,
   options: ApiRequestOptions,
   queryRequest: boolean,
-): Promise<Response> {
+  consume: (response: Response) => Promise<T>,
+): Promise<T> {
   const timeoutMs = queryRequest
     ? normalizeQueryTimeout(options.queryTimeoutMs)
     : undefined
@@ -244,13 +247,17 @@ async function fetchWithQueryTimeout(
     : undefined
 
   try {
-    return await fetch(url, {
+    const response = await fetch(url, {
       ...fetchOptions,
       signal: controller.signal,
     })
+    const result = await consume(response)
+    if (controller.signal.aborted) throw requestAbortedError(path)
+    return result
   } catch (cause) {
     if (externalSignal?.aborted) throw requestAbortedError(path)
     if (timedOut) throw requestTimeoutError(path, timeoutMs ?? DEFAULT_QUERY_TIMEOUT_MS)
+    if (cause instanceof ApiRequestError) throw cause
     if (cause instanceof Error && cause.name === 'AbortError') throw requestAbortedError(path)
     throw networkRequestError(path, cause)
   } finally {
@@ -308,8 +315,6 @@ async function apiRequestInternal<T>(path: string, options: ApiRequestOptions = 
   const method = (options.method || 'GET').toUpperCase()
   const queryRequest = method === 'GET' || method === 'HEAD'
   const attempts = queryRequest ? QUERY_MAX_ATTEMPTS : 1
-  let response: Response | undefined
-  let completedMeshTrace: ReturnType<typeof beginMeshHttpTrace> = null
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     const runtime = getRuntimeConfig()
@@ -323,9 +328,19 @@ async function apiRequestInternal<T>(path: string, options: ApiRequestOptions = 
     const url = resolveApiUrl(path)
     const meshTrace = beginMeshHttpTrace(path, method, attempt)
     try {
-      response = await fetchWithQueryTimeout(url, path, requestOptions, queryRequest)
-      completeMeshHttpTrace(meshTrace, response)
-      completedMeshTrace = meshTrace
+      const result = await fetchWithQueryTimeout(url, path, requestOptions, queryRequest, async (response) => {
+        completeMeshHttpTrace(meshTrace, response)
+        const retryStatus = attempt < attempts && RETRYABLE_QUERY_STATUSES.has(response.status) ? response.status : 0
+        const value = await consumeApiResponse<T>(response, path, method, profileStartedAt, meshTrace)
+        return { retryStatus, value }
+      })
+      if (!result.retryStatus) return unwrapApiResponse(result.value)
+      try {
+        await prepareQueryRetry(path, attempt, `http_${result.retryStatus}`, options.signal)
+      } catch {
+        if (options.signal?.aborted) throw requestAbortedError(path)
+        return unwrapApiResponse(result.value)
+      }
     } catch (reason) {
       failMeshHttpTrace(meshTrace, reason)
       if (
@@ -337,6 +352,7 @@ async function apiRequestInternal<T>(path: string, options: ApiRequestOptions = 
           const retryReason = reason instanceof ApiRequestError ? reason.code : 'network_interrupted'
           await prepareQueryRetry(path, attempt, retryReason, options.signal)
         } catch {
+          if (options.signal?.aborted) throw requestAbortedError(path)
           throw reason
         }
         continue
@@ -349,15 +365,24 @@ async function apiRequestInternal<T>(path: string, options: ApiRequestOptions = 
       }
       throw reason
     }
-    if (!RETRYABLE_QUERY_STATUSES.has(response.status) || attempt === attempts) break
-    try {
-      await prepareQueryRetry(path, attempt, `http_${response.status}`, options.signal)
-    } catch {
-      break
-    }
   }
+  throw networkRequestError(path, 'Request failed without a response')
+}
 
-  if (!response) throw networkRequestError(path, 'Request failed without a response')
+type ApiResponse<T> = { data: T } | { error: ApiRequestError }
+
+function unwrapApiResponse<T>(result: ApiResponse<T>): T {
+  if ('error' in result) throw result.error
+  return result.data
+}
+
+async function consumeApiResponse<T>(
+  response: Response,
+  path: string,
+  method: string,
+  profileStartedAt: number,
+  meshTrace: ReturnType<typeof beginMeshHttpTrace>,
+): Promise<ApiResponse<T>> {
   if (!response.ok) {
     let message = `${t('api.request_failed', '请求失败')} (${response.status})`
     let code = ''
@@ -380,12 +405,12 @@ async function apiRequestInternal<T>(path: string, options: ApiRequestOptions = 
         }
       }
     }
-    throw new ApiRequestError(message, response.status, code || 'HTTP_ERROR', {
+    return { error: new ApiRequestError(message, response.status, code || 'HTTP_ERROR', {
       ...details,
       path: details.path || path,
       request_id: details.request_id || response.headers?.get?.('X-Request-ID') || '',
       original_message: details.original_message || message,
-    })
+    }) }
   }
   if (method === 'HEAD') {
     reportApiPerformance({
@@ -395,10 +420,10 @@ async function apiRequestInternal<T>(path: string, options: ApiRequestOptions = 
       requestId: response.headers?.get?.('X-Request-ID') || '',
       serverTiming: response.headers?.get?.('Server-Timing') || '',
     })
-    return undefined as T
+    return { data: undefined as T }
   }
   const payload = await readJsonResponse<T>(response, path, 'INVALID_JSON_RESPONSE')
-  recordMeshHttpPayload(completedMeshTrace, payload)
+  recordMeshHttpPayload(meshTrace, payload)
   reportApiPerformance({
     path,
     method,
@@ -406,16 +431,19 @@ async function apiRequestInternal<T>(path: string, options: ApiRequestOptions = 
     requestId: response.headers?.get?.('X-Request-ID') || '',
     serverTiming: response.headers?.get?.('Server-Timing') || '',
   })
-  return payload
+  return { data: payload }
 }
 
 export function apiRequest<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
   const method = (options.method || 'GET').toUpperCase()
   const queryRequest = method === 'GET' || method === 'HEAD'
-  if (!queryRequest || options.signal) {
+  // RequestInit fields such as headers or credentials can change the response.
+  const hasCustomFetchOptions = Object.keys(options).some(key => !['method', 'queryTimeoutMs', 'coalesce'].includes(key))
+  if (!queryRequest || hasCustomFetchOptions) {
     return apiRequestInternal<T>(path, options)
   }
-  const key = `${method}:${resolveApiUrl(path)}:${normalizeQueryTimeout(options.queryTimeoutMs)}`
+  const runtime = getRuntimeConfig()
+  const key = JSON.stringify([method, resolveApiUrl(path), runtime.apiToken, normalizeQueryTimeout(options.queryTimeoutMs)])
   if (options.coalesce === false) {
     inflightQueryRequests.delete(key)
     return apiRequestInternal<T>(path, options)

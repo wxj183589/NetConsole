@@ -1,22 +1,28 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { browseFileWorkspace, cancelFileWorkspaceTask, listFileWorkspaceTasks, operateFileWorkspace, uploadFileWorkspace, workspaceFileRequest, type FileRoot, type WorkspaceDirectory, type WorkspaceEntry, type WorkspaceFileTask } from '../../api/fileWorkspace'
+import { browseFileWorkspace, cancelFileWorkspaceTask, listFileWorkspaceTasks, operateFileWorkspace, uploadFileWorkspace, workspaceFileRequest, type FileRoot, type WorkspaceEntry, type WorkspaceFileTask } from '../../api/fileWorkspace'
 import { downloadBackendResource } from '../../platform/runtime'
 import { prepareFileDesktopAction } from '../../api/fileManagement'
 import { previewWorkspaceFile } from '../../api/fileWorkspace'
 import { isFeatureEnabled } from '../../features'
+import { t as commonText } from '../../i18n/runtime'
+import { usePageQuery } from '../../composables/usePageQuery'
 import { createFileManagerTranslator } from './fileManagementI18n'
 
 const t = createFileManagerTranslator()
-const left = ref<WorkspaceDirectory>()
-const right = ref<WorkspaceDirectory>()
+function createPaneQuery() {
+  return usePageQuery(async (key: string, signal) => {
+    const [root, id] = JSON.parse(key) as [FileRoot, string]
+    return browseFileWorkspace(root, id, signal)
+  })
+}
+const panes = [createPaneQuery(), createPaneQuery()] as const
 const roots = ref<[FileRoot, FileRoot]>(['downloads', 'http'])
 const selected = ref<[WorkspaceEntry | null, WorkspaceEntry | null]>([null, null])
-const busy = ref<[boolean, boolean]>([false, false])
-const errors = ref<[string, string]>(['', ''])
 const openingFolder = ref(false)
 const requestedDirectories = ['', '']
+const requestedRoots = [...roots.value]
 const taskError = ref('')
 const search = ref(['', ''])
 const filePreview = ref<{ name: string; text: string; truncated: boolean }>()
@@ -26,9 +32,9 @@ const tasks = ref<WorkspaceFileTask[]>([])
 const sha = new Map<string, string>()
 let timer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
-const generation = [0, 0]
+const taskPollSignal = new AbortController()
 
-function directory(side: number) { return side ? right.value : left.value }
+function directory(side: number) { return panes[side]?.data.value }
 function visibleEntries(side: number) {
   const text = search.value[side]?.trim().toLocaleLowerCase() || ''
   return (directory(side)?.items || []).filter(entry => entry.name.toLocaleLowerCase().includes(text))
@@ -47,33 +53,18 @@ async function preview(entry: WorkspaceEntry): Promise<void> {
   }
 }
 async function browse(side: number, id = '') {
-  const request = ++generation[side]!
-  const previousId = requestedDirectories[side]
-  requestedDirectories[side] = id
+  const pane = panes[side]!
   const root = roots.value[side]!
-  const current = directory(side)
-  if (current?.kind !== root || previousId !== id) {
-    if (side) right.value = undefined
-    else left.value = undefined
-  }
-  busy.value[side] = true
-  errors.value[side] = ''
+  if (requestedRoots[side] !== root || requestedDirectories[side] !== id) pane.reset()
   selected.value[side] = null
-  try {
-    const page = await browseFileWorkspace(root, id)
-    if (request !== generation[side] || disposed) return
-    if (side) right.value = page
-    else left.value = page
-  } catch (cause) {
-    if (!disposed && request === generation[side]) {
-      errors.value[side] = cause instanceof Error ? cause.message : t('loadLocalFailed')
-    }
-  } finally { if (request === generation[side]) busy.value[side] = false }
+  requestedRoots[side] = root
+  requestedDirectories[side] = id
+  await pane.load(JSON.stringify([root, id]))
 }
 
 async function refreshTasks() {
   try {
-    const result = await listFileWorkspaceTasks()
+    const result = await listFileWorkspaceTasks(taskPollSignal.signal)
     if (disposed) return
     taskError.value = ''
     for (const task of result.items) {
@@ -83,7 +74,7 @@ async function refreshTasks() {
     const completed = result.items.some(task => task.status === 'COMPLETED' && tasks.value.find(old => old.task_id === task.task_id)?.status !== 'COMPLETED')
     tasks.value = result.items
     if (completed) {
-      const availablePanes = [0, 1].filter(side => !busy.value[side] && !errors.value[side])
+      const availablePanes = [0, 1].filter(side => !panes[side]?.busy.value && !panes[side]?.error.value)
       await Promise.all(availablePanes.map(side => browse(side, requestedDirectories[side])))
     }
   } catch (cause) {
@@ -182,7 +173,7 @@ async function upload(side: number, event: Event) {
 }
 
 onMounted(() => { void browse(0); void browse(1); void refreshTasks() })
-onBeforeUnmount(() => { disposed = true; if (timer) clearTimeout(timer) })
+onBeforeUnmount(() => { disposed = true; taskPollSignal.abort(); if (timer) clearTimeout(timer) })
 </script>
 
 <template>
@@ -194,15 +185,18 @@ onBeforeUnmount(() => { disposed = true; if (timer) clearTimeout(timer) })
             <el-option v-for="root in (['downloads', 'tftp', 'ftp', 'http', 'https'] as const)" :key="root" :value="root" :label="root === 'downloads' ? t('localFiles') : root.toUpperCase()" />
           </el-select>
           <el-button :disabled="!directory(side)?.parent_id" @click="browse(side, directory(side)?.parent_id)">{{ t('up') }}</el-button>
-          <el-button @click="browse(side, requestedDirectories[side])">{{ t('refresh') }}</el-button>
-          <el-button v-if="desktopAvailable && isFeatureEnabled('capability.file_management.desktop_actions')" :disabled="!directory(side) || busy[side] || openingFolder" @click="openFolder(side)">{{ t('openFolder') }}</el-button>
+          <el-button :loading="panes[side]?.busy.value" @click="browse(side, requestedDirectories[side])">{{ t('refresh') }}</el-button>
+          <el-button v-if="desktopAvailable && isFeatureEnabled('capability.file_management.desktop_actions')" :disabled="!directory(side) || panes[side]?.busy.value || openingFolder" @click="openFolder(side)">{{ t('openFolder') }}</el-button>
         </header>
         <div class="workspace-location">
           <strong>{{ directory(side)?.label === '.' ? t('fileRoot') : directory(side)?.label }}</strong>
           <el-tag v-if="directory(side) && !directory(side)?.writable" size="small" type="info">{{ t('readOnly') }}</el-tag>
         </div>
         <el-input v-model="search[side]" clearable :placeholder="t('filter')" :aria-label="t('filter')" @input="selected[side] = null" />
-        <el-alert v-if="errors[side]" :title="errors[side]" type="error" :closable="false" />
+        <div v-if="panes[side]?.error.value" role="alert">
+          {{ t('loadLocalFailed') }}
+          <el-button link type="primary" @click="browse(side, requestedDirectories[side])">{{ commonText('common.retry', '重试') }}</el-button>
+        </div>
         <div class="workspace-file-actions">
           <el-button :disabled="!selected[side]" @click="operate(side, 'checksum')">SHA-256</el-button>
           <el-button :disabled="!selected[side] || selected[side]?.directory" @click="selected[side] && download(selected[side]!)">{{ t('saveFile') }}</el-button>
@@ -217,7 +211,8 @@ onBeforeUnmount(() => { disposed = true; if (timer) clearTimeout(timer) })
             <el-button type="danger" :disabled="!selected[side] || !directory(side)?.writable" @click="operate(side, 'delete')">{{ t('deleteLocal') }}</el-button>
           </template>
         </div>
-        <el-table v-loading="busy[side]" :data="visibleEntries(side)" height="100%" highlight-current-row @current-change="selected[side] = $event" @row-dblclick="(row: WorkspaceEntry) => row.directory ? browse(side, row.id) : preview(row)">
+        <el-skeleton v-if="panes[side]?.initialLoading.value" :rows="5" :aria-label="t('localFiles')" />
+        <el-table v-else :aria-busy="panes[side]?.busy.value" :data="visibleEntries(side)" height="100%" highlight-current-row @current-change="selected[side] = $event" @row-dblclick="(row: WorkspaceEntry) => row.directory ? browse(side, row.id) : preview(row)">
           <el-table-column prop="name" :label="t('name')" min-width="130" sortable show-overflow-tooltip />
           <el-table-column prop="size" :label="t('size')" width="110" sortable />
           <el-table-column prop="mode" :label="t('permissions')" width="110" />

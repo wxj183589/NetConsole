@@ -11,6 +11,7 @@ import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import TaskDetailDrawer from '../../task-center/components/TaskDetailDrawer.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { apiRequest } from '../../api/client'
+import { usePageQuery } from '../../composables/usePageQuery'
 import type { TaskItem, TaskSummary } from '../../types/task'
 import { activeTaskStatuses, taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
@@ -42,17 +43,25 @@ const createVisible = ref(false)
 const initialDeviceUuid = ref('')
 const resultVisible = ref(false)
 const resultTaskId = ref('')
-const tasks = ref<TaskItem[]>([])
-const summary = ref<TaskSummary | null>(null)
-const loading = ref(false)
-const error = ref('')
+const taskQuery = usePageQuery(async (path: string, signal) => {
+  const query = new URLSearchParams(path)
+  const summaryQuery = new URLSearchParams(query)
+  summaryQuery.delete('search')
+  const [tasks, summary] = await Promise.all([
+    apiRequest<TaskItem[]>(`/api/job-center/tasks?${query}`, { signal }),
+    apiRequest<TaskSummary>(`/api/job-center/summary?${summaryQuery}`, { signal }),
+  ])
+  return { tasks, summary }
+})
+const tasks = computed(() => taskQuery.data.value?.tasks ?? [])
+const summary = computed(() => taskQuery.data.value?.summary ?? null)
+const { busy: loading, error, initialLoading } = taskQuery
 const schedules = ref<DeviceTaskSchedule[]>([])
 const schedulesVisible = ref(false)
 const planStatus = { WAITING: '待执行', SUBMITTED: '已提交', FAILED: '失败', CANCELLED: '已取消' }
 let pollingTimer: ReturnType<typeof setInterval> | undefined
 let searchTimer: ReturnType<typeof setTimeout> | undefined
-let request: AbortController | undefined
-let generation = 0
+let pageActive = false
 
 const visibleTasks = computed(() => {
   return tasks.value.filter((task) => (
@@ -82,7 +91,7 @@ onMounted(() => {
     if (taskStatusOptions.includes(value)) selectedStatuses.value = [value]
   }
   if (taskModuleOptions.includes(module)) selectedModules.value = [module]
-  startPolling()
+  activatePage()
   const taskId = typeof route.query.task_id === 'string'
     ? route.query.task_id
     : typeof route.query.task === 'string'
@@ -95,15 +104,23 @@ watch([() => route.query.create_for_device, () => props.initialKind], ([value, k
   initialDeviceUuid.value = typeof value === 'string' ? value.trim() : ''
   createVisible.value = Boolean(initialDeviceUuid.value || kind) && isFeatureEnabled('module.devices')
 }, { immediate: true })
-onActivated(startPolling)
-onDeactivated(stopPolling)
+onActivated(activatePage)
+onDeactivated(() => {
+  pageActive = false
+  stopPolling()
+})
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', handleVisibility)
   stopPolling()
 })
 
+function activatePage(): void {
+  pageActive = true
+  startPolling()
+}
+
 function startPolling(): void {
-  if (pollingTimer !== undefined || document.hidden) return
+  if (!pageActive || pollingTimer !== undefined || document.hidden) return
   void refreshTasks()
   pollingTimer = setInterval(() => {
     if (!loading.value && !keyword.value.trim()) void refreshTasks()
@@ -114,50 +131,22 @@ function stopPolling(): void {
   clearInterval(pollingTimer)
   pollingTimer = undefined
   clearTimeout(searchTimer)
-  request?.abort()
-  generation += 1
-  loading.value = false
+  taskQuery.cancel()
 }
 
 async function refreshTasks(): Promise<void> {
   const site = activeSiteContext.value?.siteId
-  if (!site || siteContextState.value !== 'ready') return
+  if (!pageActive || !site || siteContextState.value !== 'ready') return
   clearTimeout(searchTimer)
-  request?.abort()
-  const controller = new AbortController()
-  request = controller
-  const requestGeneration = ++generation
   const query = new URLSearchParams({ device_only: 'true', expected_site: site })
-  const taskQuery = new URLSearchParams(query)
   const search = keyword.value.trim()
-  if (search) taskQuery.set('search', search)
-  loading.value = true
-  try {
-    const [nextTasks, nextSummary] = await Promise.all([
-      apiRequest<TaskItem[]>(`/api/job-center/tasks?${taskQuery}`, { signal: controller.signal }),
-      apiRequest<TaskSummary>(`/api/job-center/summary?${query}`, { signal: controller.signal }),
-    ])
-    if (requestGeneration !== generation) return
-    tasks.value = nextTasks
-    summary.value = nextSummary
-    error.value = ''
-  } catch (cause) {
-    if (requestGeneration === generation) {
-      error.value = cause instanceof Error ? cause.message : '设备任务加载失败'
-    }
-  } finally {
-    if (requestGeneration === generation) loading.value = false
-  }
+  if (search) query.set('search', search)
+  await taskQuery.load(query.toString())
 }
 
 watch([activeSiteContext, siteContextState], () => {
   clearTimeout(searchTimer)
-  request?.abort()
-  generation += 1
-  tasks.value = []
-  summary.value = null
-  loading.value = false
-  error.value = ''
+  taskQuery.reset()
   taskContextError.value = ''
   detailVisible.value = false
   detailTaskId.value = ''
@@ -172,9 +161,7 @@ watch([activeSiteContext, siteContextState], () => {
 
 watch(keyword, () => {
   clearTimeout(searchTimer)
-  request?.abort()
-  generation += 1
-  tasks.value = []
+  taskQuery.cancel()
   if (pollingTimer !== undefined) searchTimer = setTimeout(() => { void refreshTasks() }, 250)
 })
 
@@ -319,8 +306,12 @@ function residentProgressLabel(task: TaskItem): string {
         </div>
       </div>
 
-      <details v-if="error" class="job-error"><summary>任务列表加载失败</summary><pre>{{ error }}</pre></details>
-      <NcDataTable v-loading="loading" table-id="job-center-tasks" route-key="/tasks" :data="visibleTasks" :columns="columns" empty-text="暂无任务记录" height="calc(100vh - 390px)">
+      <div v-if="error" class="job-error" role="alert">
+        任务列表加载失败
+        <el-button link type="primary" @click="refreshTasks">重试</el-button>
+      </div>
+      <el-skeleton v-if="initialLoading" class="job-error" :rows="5" aria-label="正在加载任务" />
+      <NcDataTable v-else :aria-busy="loading" table-id="job-center-tasks" route-key="/tasks" :data="visibleTasks" :columns="columns" empty-text="暂无任务记录" height="calc(100vh - 390px)">
         <template #cell-task="{ row }">
           <strong class="cell-title">{{ row.name }}</strong>
         </template>

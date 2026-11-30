@@ -284,7 +284,8 @@ let pollTimer: number | undefined
 // heartbeat queries are synchronous backend work, so a burst of independent
 // polls can otherwise queue behind the backend thread pool.
 let pollInFlight = false
-let loadAllInFlight = false
+let loadAllInFlight: Promise<void> | undefined
+let requestEpoch = 0
 
 let disposed = false
 
@@ -633,6 +634,7 @@ async function latestRequest<T>(
   fingerprint = '',
   mapError?: (reason: unknown) => Promise<LoadIssue>,
 ): Promise<boolean> {
+  if (disposed || !pageActivated.value || !pageVisible.value) return false
   const current = requestPromises.get(key)
   const currentController = requestControllers.get(key)
   if (
@@ -716,7 +718,7 @@ const loadStatus = (silent = true) => {
 
 const loadProfile = (silent = true) => latestRequest('profile', '无人值守配置', (signal) => getGroundProfile({ signal }), (value) => { profile.value = { ...value, syslog_transport: value.syslog_transport || 'UDP' } }, silent)
 
-const loadArpSourceSwitches = (silent = true) => latestRequest('arp-source-switches', 'ARP 源交换机', () => listDevices({ page: 1, page_size: 200, work_scope_status: 'all' }), (value) => {
+const loadArpSourceSwitches = (silent = true) => latestRequest('arp-source-switches', 'ARP 源交换机', (signal) => listDevices({ page: 1, page_size: 200, work_scope_status: 'all' }, signal), (value) => {
   arpSourceSwitches.value = value.items.filter((item) => ['sw', 'switch', '交换机'].includes(String(item.device_type || '').trim().toLocaleLowerCase()))
 }, silent)
 
@@ -941,27 +943,36 @@ async function loadActiveTab(silent = true): Promise<void> {
   else if (activeTab.value === 'ac-mesh-link') await Promise.all([loadAcMesh(silent), loadAcControllers(silent)])
 }
 
+function isCurrentPageRead(epoch: number): boolean {
+  return requestEpoch === epoch && !disposed && pageActivated.value && pageVisible.value
+}
+
 async function loadAll(silent = false): Promise<void> {
+  const epoch = requestEpoch
+  if (!isCurrentPageRead(epoch)) return
   if (!silent) loading.value = true
-  loadAllInFlight = true
-  try {
-    if (replay) {
-      if (!profile.value) await loadProfile(silent)
-      if (!disposed && pageActivated.value && pageVisible.value) await loadActiveTab(silent)
-      return
+  if (loadAllInFlight) return loadAllInFlight
+  loadAllInFlight = (async () => {
+    try {
+      if (replay) {
+        if (!profile.value) await loadProfile(silent)
+      } else {
+        // Status supplies the run selection for the tab reads.
+        await loadStatus(silent)
+        if (!isCurrentPageRead(epoch)) return
+        if (!profile.value || activeTab.value === 'settings') await loadProfile(silent)
+        if (!isCurrentPageRead(epoch)) return
+        await loadOperation(silent)
+      }
+      if (isCurrentPageRead(epoch)) await loadActiveTab(silent)
+    } finally {
+      if (requestEpoch === epoch) {
+        loadAllInFlight = undefined
+        loading.value = false
+      }
     }
-    // Status drives the run selection and is relatively expensive. Complete
-    // it before loading dependent data so first entry does not create a burst
-    // of synchronous backend queries.
-    await loadStatus(silent)
-    if (!profile.value || activeTab.value === 'settings') await loadProfile(silent)
-    if (disposed || !pageActivated.value || !pageVisible.value) return
-    await loadOperation(silent)
-    await loadActiveTab(silent)
-  } finally {
-    loadAllInFlight = false
-    if (!silent) loading.value = false
-  }
+  })()
+  return loadAllInFlight
 }
 
 function pollDue(key: string, intervalMs: number, callback: () => Promise<unknown>): void {
@@ -975,8 +986,14 @@ function pollDue(key: string, intervalMs: number, callback: () => Promise<unknow
   void callback().finally(() => { pollInFlight = false })
 }
 
-function schedulePoll(): void {
+function stopPolling(): void {
   if (pollTimer !== undefined) window.clearTimeout(pollTimer)
+  pollTimer = undefined
+}
+
+function schedulePoll(): void {
+  stopPolling()
+  if (replay || disposed || !pageActivated.value || !pageVisible.value) return
   pollTimer = window.setTimeout(() => {
     if (!document.hidden && pageActivated.value) {
       pollDue('status', monitoringRunning.value ? 5_000 : 20_000, () => loadStatus())
@@ -1016,7 +1033,7 @@ function schedulePoll(): void {
         pollDue('deep-records', 1_800, () => loadDeepRecords(false))
       }
     }
-    if (!disposed) schedulePoll()
+    schedulePoll()
   }, 1_000)
 }
 
@@ -1825,6 +1842,9 @@ function statusType(value: string): 'success' | 'warning' | 'danger' | 'info' | 
 }
 
 function abortRequests(): void {
+  requestEpoch++
+  loadAllInFlight = undefined
+  loading.value = false
   requestControllers.forEach((controller) => controller.abort())
   requestControllers.clear()
   requestFingerprints.clear()
@@ -1837,8 +1857,11 @@ function abortRequests(): void {
 
 function handleVisibilityChange(): void {
   pageVisible.value = !document.hidden
-  if (document.hidden) abortRequests()
-  else if (pageActivated.value) {
+  if (document.hidden) {
+    stopPolling()
+    abortRequests()
+  } else if (pageActivated.value) {
+    schedulePoll()
     siteContextReloadPending = false
     lastPollAt.clear()
     void loadAll(true)
@@ -2124,6 +2147,7 @@ onMounted(() => {
 onActivated(() => {
   pageActivated.value = true
   if (disposed || document.hidden || !siteContextReloadPending) return
+  schedulePoll()
   siteContextReloadPending = false
   lastPollAt.clear()
   void loadAll(true)
@@ -2174,6 +2198,7 @@ watch(selectedRunId, () => {
 
 onDeactivated(() => {
   pageActivated.value = false
+  stopPolling()
   siteContextReloadPending = true
   abortRequests()
   pingWindowOpen.value = false
@@ -2186,7 +2211,7 @@ onBeforeUnmount(() => {
   window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
   window.removeEventListener(LEGACY_SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
   abortRequests()
-  if (pollTimer !== undefined) window.clearTimeout(pollTimer)
+  stopPolling()
   if (completedOperationTimer !== undefined) window.clearTimeout(completedOperationTimer)
   if (positionTimingFrame !== undefined) {
     if (positionTimingFrameIsRaf && window.cancelAnimationFrame) window.cancelAnimationFrame(positionTimingFrame)

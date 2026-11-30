@@ -86,6 +86,7 @@ vi.mock('element-plus', async () => {
   return {
     ElAlert: passthrough('alert'),
     ElButton: passthrough('button'),
+    ElSkeleton: passthrough('div'),
     ElDescriptions: passthrough('descriptions'),
     ElDescriptionsItem: passthrough('descriptions-item'),
     ElDialog: passthrough('dialog'),
@@ -143,6 +144,7 @@ vi.mock('element-plus/es', async () => {
   return {
     ElAlert: passthrough('alert'),
     ElButton: passthrough('button'),
+    ElSkeleton: passthrough('div'),
     ElMessage: messageMocks,
     ElDescriptions: passthrough('descriptions'),
     ElDescriptionsItem: passthrough('descriptions-item'),
@@ -745,8 +747,10 @@ describe('Job Center saved artifact capability lifecycle', () => {
     app.use(createPinia())
     app.mount(root)
     try {
+      await Promise.resolve()
       markSiteContextSwitching()
       setActiveSiteContext({ site_id: 'beta' })
+      await Promise.resolve()
       for (const site of ['beta', 'alpha']) {
         const query = `device_only=true&expected_site=${site}`
         pending.get(`/api/job-center/tasks?${query}`)?.([])

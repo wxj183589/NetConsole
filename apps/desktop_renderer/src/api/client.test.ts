@@ -342,6 +342,48 @@ describe('API client errors', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['cancel', 'timeout'] as const)('can %s a query after response headers arrive', async (operation) => {
+    vi.useFakeTimers()
+    const caller = new AbortController()
+    let bodyStarted = false
+    const fetchMock = vi.fn(async (_url: string, options?: RequestInit) => ({
+      ok: true,
+      status: 200,
+      text: () => new Promise<string>((_resolve, reject) => {
+        bodyStarted = true
+        options?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })
+      }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const pending = apiRequest('/api/body', { signal: caller.signal, queryTimeoutMs: 10 })
+      const result = expect(pending).rejects.toMatchObject({
+        code: operation === 'cancel' ? 'REQUEST_ABORTED' : 'REQUEST_TIMEOUT',
+      })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(bodyStarted).toBe(true)
+      if (operation === 'cancel') caller.abort()
+      else await vi.advanceTimersByTimeAsync(10)
+      await result
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not coalesce GET requests with different explicit headers', async () => {
+    const fetchMock = vi.fn(async (_url: string, options?: RequestInit) => {
+      const scope = new Headers(options?.headers).get('X-Test-Scope')
+      return new Response(JSON.stringify({ scope }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(Promise.all([
+      apiRequest('/api/features', { headers: { 'X-Test-Scope': 'a' } }),
+      apiRequest('/api/features', { headers: { 'X-Test-Scope': 'b' } }),
+    ])).resolves.toEqual([{ scope: 'a' }, { scope: 'b' }])
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
   it('supports a local heavy-query timeout without changing the 15 second default', async () => {
     vi.useFakeTimers()
     const fetchMock = vi.fn((_url: RequestInfo | URL, request?: RequestInit) => new Promise((_resolve, reject) => {

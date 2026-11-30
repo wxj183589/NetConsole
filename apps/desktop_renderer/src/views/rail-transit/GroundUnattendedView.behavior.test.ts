@@ -1684,6 +1684,21 @@ describe('Ground unattended page loading behavior', () => {
     wrapper.unmount()
   })
 
+  it('does not start a dependent read when the first response arrives after unmount', async () => {
+    let finishStatus: ((value: ReturnType<typeof status>) => void) | undefined
+    api.getGroundStatus.mockImplementationOnce(() => new Promise(resolve => { finishStatus = resolve }))
+    const wrapper = mountPage()
+    await flushPromises()
+    const options = api.getGroundStatus.mock.calls[0]?.[0]
+    expect(api.getGroundProfile).not.toHaveBeenCalled()
+
+    wrapper.unmount()
+    expect(options?.signal?.aborted).toBe(true)
+    finishStatus?.(status())
+    await flushPromises()
+    expect(api.getGroundProfile).not.toHaveBeenCalled()
+  })
+
   it('runs overview polling for 30 simulated minutes and stops after unmount', async () => {
     vi.useFakeTimers()
     api.getGroundStatus.mockResolvedValue({

@@ -6,14 +6,14 @@ export interface WorkspaceDirectory { kind: FileRoot; directory_id: string; pare
 export interface WorkspaceFileTask { task_id: string; action: string; status: string; current: number; total: number; sha256: string; error: string }
 const base = '/api/file-management/workspace'
 
-export function browseFileWorkspace(kind: FileRoot, directoryId = ''): Promise<WorkspaceDirectory> {
-  return apiRequest(`${base}/entries?${new URLSearchParams({ kind, directory_id: directoryId })}`, { coalesce: false })
+export function browseFileWorkspace(kind: FileRoot, directoryId = '', signal?: AbortSignal): Promise<WorkspaceDirectory> {
+  return apiRequest(`${base}/entries?${new URLSearchParams({ kind, directory_id: directoryId })}`, { coalesce: false, signal })
 }
 export function operateFileWorkspace(body: { action: 'copy' | 'move' | 'rename' | 'delete' | 'mkdir' | 'checksum' | 'archive'; source?: string; destination?: string; name?: string; overwrite?: boolean; expected_sha256?: string }): Promise<WorkspaceFileTask> {
   return apiRequest(`${base}/operations`, { method: 'POST', body: JSON.stringify(body) })
 }
-export function listFileWorkspaceTasks(): Promise<{ items: WorkspaceFileTask[] }> {
-  return apiRequest(`${base}/operations`, { coalesce: false })
+export function listFileWorkspaceTasks(signal?: AbortSignal): Promise<{ items: WorkspaceFileTask[] }> {
+  return apiRequest(`${base}/operations`, { coalesce: false, signal })
 }
 export function cancelFileWorkspaceTask(id: string): Promise<WorkspaceFileTask> {
   return apiRequest(`${base}/operations/${encodeURIComponent(id)}/cancel`, { method: 'POST' })

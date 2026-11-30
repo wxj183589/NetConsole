@@ -4,14 +4,19 @@ import { getAcDeployments, listAcControllers, saveAcDeployments, type AcControll
 import { isFeatureEnabled } from '../../features'
 import { currentAppLocale } from '../../i18n/runtime'
 import { apiErrorDetail } from '../../api/client'
+import { usePageQuery } from '../../composables/usePageQuery'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
-const controllers = ref<AcController[]>([])
-const loading = ref(false)
+const deploymentQuery = usePageQuery(async (_site: number, signal) => {
+  const groups = await getAcDeployments({ signal })
+  const controllers = await listAcControllers(groups.site_id, { signal })
+  return { groups, controllers }
+})
+const { busy: loading, initialLoading, error: loadError } = deploymentQuery
+const controllers = computed(() => deploymentQuery.data.value?.controllers ?? [])
+const deployments = ref<AcDeployments | null>(null)
 const error = ref('')
 let generation = 0
-let reader: AbortController | undefined
-const deployments = ref<AcDeployments | null>(null)
 const draft = ref<AcDeployment[]>([])
 const editing = ref(false)
 const saving = ref(false)
@@ -48,35 +53,31 @@ async function save() {
 }
 
 async function load() {
-  const request = ++generation
-  reader?.abort()
-  const controller = new AbortController()
-  reader = controller
-  controllers.value = []
+  if (saving.value) return
+  const siteGeneration = generation
+  await deploymentQuery.load(siteGeneration)
+  if (siteGeneration === generation && !loadError.value) {
+    deployments.value = deploymentQuery.data.value?.groups ?? null
+  }
+}
+
+function switchSite() {
+  generation++
+  deploymentQuery.reset()
   deployments.value = null
   editing.value = false
   saving.value = false
   error.value = ''
-  loading.value = true
-  try {
-    const groups = await getAcDeployments({ signal: controller.signal })
-    const rows = await listAcControllers(groups.site_id, { signal: controller.signal })
-    if (generation === request) { controllers.value = rows; deployments.value = groups }
-  } catch (cause) {
-    if (generation === request) error.value = describeError(cause)
-  } finally {
-    if (generation === request) loading.value = false
-  }
+  void load()
 }
 
 onMounted(() => {
-  window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, load)
+  window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, switchSite)
   void load()
 })
 onUnmounted(() => {
   generation++
-  reader?.abort()
-  window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, load)
+  window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, switchSite)
 })
 </script>
 
@@ -84,11 +85,15 @@ onUnmounted(() => {
   <section class="ac-controllers">
     <header><h1>{{ local('AC 管理', 'AC management') }}</h1><div>
       <RouterLink v-if="isFeatureEnabled('capability.ac.extensions')" :to="{ name: 'ac-extensions' }">{{ local('AP 扩展信息', 'AP extensions') }}</RouterLink>
-      <el-button v-if="isFeatureEnabled('capability.ac.open_management')" :disabled="!deployments" @click="edit">{{ local('登记部署关系', 'Edit deployments') }}</el-button>
-      <el-button @click="load" :loading="loading">{{ local('刷新', 'Refresh') }}</el-button>
+      <el-button v-if="isFeatureEnabled('capability.ac.open_management')" :disabled="!deployments || loading" @click="edit">{{ local('登记部署关系', 'Edit deployments') }}</el-button>
+      <el-button @click="load" :loading="loading" :disabled="saving || editing">{{ local('刷新', 'Refresh') }}</el-button>
     </div></header>
-    <el-alert v-if="error" :title="error" type="error" :closable="false" />
-    <el-table :data="controllers" v-loading="loading" row-key="id" height="100%" :empty-text="local('当前局点暂无 AC', 'No controllers in the current site')">
+    <div v-if="loadError" role="alert">
+      {{ local('控制器加载失败', 'Could not load controllers') }}
+      <el-button link type="primary" @click="load">{{ local('重试', 'Retry') }}</el-button>
+    </div>
+    <el-skeleton v-if="initialLoading" :rows="5" :aria-label="local('正在加载控制器', 'Loading controllers')" />
+    <el-table v-else :data="controllers" :aria-busy="loading" row-key="id" height="100%" :empty-text="local('当前局点暂无 AC', 'No controllers in the current site')">
       <el-table-column prop="name" :label="local('控制器', 'Controller')" min-width="160">
         <template #default="{ row }">
           <RouterLink v-if="isFeatureEnabled('module.devices')" :to="{ name: 'device-detail', params: { deviceId: row.id } }">{{ row.name }}</RouterLink>
