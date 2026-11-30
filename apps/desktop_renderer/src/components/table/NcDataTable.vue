@@ -612,7 +612,7 @@ defineExpose({ tableRef, availableWidth, resolvedTableWidth, recalculate, resetL
             :sortable="column.sortable"
           >
             <template v-if="column.type === 'expand'" #default="scope">
-              <slot :name="`cell-${column.key}`" v-bind="scope" :column-definition="column" />
+              <slot v-if="scope.$index !== -1" :name="`cell-${column.key}`" v-bind="scope" :column-definition="column" />
             </template>
           </el-table-column>
           <el-table-column
@@ -631,7 +631,8 @@ defineExpose({ tableRef, availableWidth, resolvedTableWidth, recalculate, resetL
               <slot :name="`header-${column.key}`" v-bind="scope">{{ column.label }}</slot>
             </template>
             <template #default="scope">
-              <slot :name="`cell-${column.key}`" v-bind="scope" :column-definition="column">
+              <!-- Element Plus probes for nested columns with a synthetic empty row. -->
+              <slot v-if="scope.$index !== -1" :name="`cell-${column.key}`" v-bind="scope" :column-definition="column">
                 <NcTableCell
                   :value="cellValue(scope.row, column, scope.$index)"
                   :align="column.align"
