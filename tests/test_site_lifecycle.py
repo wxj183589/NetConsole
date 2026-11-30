@@ -158,6 +158,9 @@ def test_cleanup_moves_empty_shell_and_updates_registry(tmp_path: Path) -> None:
     Database(target / "db" / "devices.db").initialize()
     shell = paths.ensure_site_dirs("legacy-784dcd2b63e3")
     Database(shell / "db" / "devices.db").initialize()
+    SiteRegistryRepository(paths).register(
+        SiteRecord("legacy-d6f5fe256cadb4e1", "Legacy shell", shell)
+    )
     manager.switch_site("line-a")
     sites = SiteApplicationService(paths)
     sites.list_sites()

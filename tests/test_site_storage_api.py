@@ -222,6 +222,9 @@ def test_site_export_freezes_requested_stable_context_before_worker_start(
     legacy_name = "宁波地铁12号线"
     paths.ensure_site_dirs(legacy_name)
     Database(paths.site_db_path(legacy_name)).initialize()
+    SiteRegistryRepository(paths).register(
+        SiteRecord("legacy-line-12", legacy_name, paths.sites_dir / legacy_name)
+    )
     legacy = next(
         item for item in client.get("/api/v1/sites").json()
         if item["display_name"] == legacy_name
@@ -505,6 +508,9 @@ def test_legacy_chinese_site_is_listed_and_activated_by_stable_id(
     legacy_name = "宁波地铁12号线"
     paths.ensure_site_dirs(legacy_name)
     Database(paths.site_db_path(legacy_name)).initialize()
+    SiteRegistryRepository(paths).register(
+        SiteRecord("legacy-line-12", legacy_name, paths.sites_dir / legacy_name)
+    )
 
     listed = client.get("/api/v1/sites")
 

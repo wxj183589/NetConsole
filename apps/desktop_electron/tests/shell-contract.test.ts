@@ -124,7 +124,7 @@ describe('Electron shell product contract', () => {
     expect(source).toContain('currentDisplay.id === primaryDisplay.id')
     expect(source).not.toMatch(/startupTimeline\.mark\('electron\.loading_view_shown'\)\r?\n\s+mainWindow\.show\(\)/)
     expect(source.indexOf("startupTimeline.mark('electron.loading_view_shown')")).toBeLessThan(
-      source.indexOf('const runtime = await backend.start()'),
+      source.indexOf('const runtime = await startBackendWithSiteRecovery(backend, mainWindow, config.dataRoot)'),
     )
     expect(source.indexOf('armRendererThemeDisplay(rendererWindow)')).toBeLessThan(
       source.indexOf('void rendererWindow.loadURL(mainRendererTarget)'),
