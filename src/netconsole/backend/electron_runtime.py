@@ -268,6 +268,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                 control_thread = threading.Thread(
                     target=watch_control_stream,
                     args=(control_stream, server, sys.stdout, lambda: _begin_runtime_shutdown(app, sys.stdout)),
+                    kwargs={"restart_app": app},
                     name="netconsole-electron-control",
                     daemon=True,
                 )
@@ -296,6 +297,14 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                     active_threads=threading.active_count(),
                     active_processes=0,
                 )
+                if getattr(app.state, "restart_reason", None):
+                    print(json.dumps({
+                        "event": "netconsole.electron_backend.restart_drain",
+                        "successful": not (
+                            getattr(app.state, "shutdown_failed", False)
+                            or getattr(server.lifespan, "error_occured", True)
+                        ),
+                    }), file=sys.stdout, flush=True)
                 emit_shutdown_complete(sys.stdout)
                 wait_for_exit_command(control_stream)
             finally:
@@ -433,6 +442,8 @@ def watch_control_stream(
     server: uvicorn.Server,
     output: TextIO | None = None,
     on_shutdown: Callable[[], None] | None = None,
+    *,
+    restart_app: FastAPI | None = None,
 ) -> None:
     for raw in stream:
         if len(raw) > 4096:
@@ -441,13 +452,77 @@ def watch_control_stream(
             payload = json.loads(raw)
         except json.JSONDecodeError:
             continue
-        if payload == {"command": "shutdown"}:
+        restarting = False
+        if restart_app is not None and isinstance(payload, dict):
+            command = payload.get("command")
+            ticket = payload.get("ticket")
+            if isinstance(ticket, str) and re.fullmatch(r"[a-f0-9-]{36}", ticket):
+                admission = restart_app.state.restart_admission
+                if command == "prepare_restart":
+                    snapshot = _prepare_runtime_restart(restart_app, ticket)
+                    print(json.dumps({
+                        "event": "netconsole.electron_backend.restart_prepared",
+                        "ticket": ticket,
+                        **snapshot,
+                    }), file=output or sys.stdout, flush=True)
+                    continue
+                if command == "cancel_restart":
+                    admission.release(ticket)
+                    continue
+                reason = payload.get("reason")
+                if command == "shutdown" and reason in ("scheduled_restart", "manual_restart"):
+                    if not admission.commit(ticket):
+                        continue
+                    restart_app.state.restart_reason = reason
+                    restarting = True
+        if restarting or payload == {"command": "shutdown"}:
             if on_shutdown is not None:
                 on_shutdown()
             emit_shutdown_received(output or sys.stdout)
             server.should_exit = True
             return
     server.should_exit = True
+
+
+def _prepare_runtime_restart(app: FastAPI, ticket: str) -> dict[str, object]:
+    """Reserve the shutdown boundary before inspecting potentially active services."""
+    state = app.state
+    admission = state.restart_admission
+    if not state.accepting_work or state.runtime_services_status not in {"ready", "degraded"}:
+        return {"ready": False, "reason": "runtime_unavailable"}
+    reserved, active = admission.reserve(ticket)
+    if not reserved:
+        return {"ready": False, "reason": "active_requests", "active_requests": active}
+    snapshot: dict[str, object] = {"active_requests": active}
+    ready = False
+    try:
+        tasks = state.task_service.active_task_snapshot()
+        snapshot["active_tasks"] = tasks["active_tasks"]
+        snapshot["active_workers"] = tasks["active_workers"]
+        terminal_count = len(state.terminal_session_manager.list_active())
+        sftp_count = sum(
+            str(item.get("state", "")).upper() in {"CONNECTING", "CONNECTED"}
+            for item in state.terminal_sftp_manager.list_sessions()
+        )
+        snapshot["active_sessions"] = terminal_count + sftp_count
+        ground = state.ground_unattended_supervisor
+        if ground is not None:
+            snapshot["ground_active"] = ground.repository.get_active_run() is not None
+            raw = ground.syslog_receiver.health_snapshot()
+            snapshot["raw_queue"] = raw["udp_queue_length"]
+            snapshot["parser_queue"] = raw["parser_queue_size"]
+            snapshot["sqlite_pending"] = raw["database_pending_count"]
+        if snapshot["active_tasks"] or snapshot["active_workers"]:
+            return {**snapshot, "ready": False, "reason": "active_tasks"}
+        if snapshot["active_sessions"]:
+            return {**snapshot, "ready": False, "reason": "active_sessions"}
+        ready = state.accepting_work
+        return {**snapshot, "ready": ready, "reason": "" if ready else "runtime_unavailable"}
+    except Exception:
+        return {**snapshot, "ready": False, "reason": "activity_unknown"}
+    finally:
+        if not ready:
+            admission.release(ticket)
 
 
 def _begin_runtime_shutdown(app: FastAPI, output: TextIO) -> None:

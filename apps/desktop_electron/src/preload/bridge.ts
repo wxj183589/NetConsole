@@ -10,6 +10,7 @@ import {
   validateFileDesktopActionRef,
   validateMeshAnalysisSessionId,
   validateBackendDownloadRequest,
+  validateDailyRestartSettings,
   validateChooseSavePathOptions,
   validateRendererReadyReport,
   validateRendererWorkloadReport,
@@ -171,6 +172,15 @@ export function createDesktopBridge(ipcRenderer: IpcRendererLike, droppedFilePat
     restartApplication: () => ipcRenderer.invoke(
       DESKTOP_IPC.restartApplication,
     ) as ReturnType<NetConsoleDesktopBridge['restartApplication']>,
+    getDailyRestartState: () => ipcRenderer.invoke(
+      DESKTOP_IPC.getDailyRestartState,
+    ) as ReturnType<NonNullable<NetConsoleDesktopBridge['getDailyRestartState']>>,
+    setDailyRestartSettings: (value) => ipcRenderer.invoke(
+      DESKTOP_IPC.setDailyRestartSettings, validateDailyRestartSettings(value),
+    ) as ReturnType<NonNullable<NetConsoleDesktopBridge['setDailyRestartSettings']>>,
+    reportUnsavedSystemSettings: (dirty) => {
+      if (typeof dirty === 'boolean') ipcRenderer.send(DESKTOP_IPC.reportUnsavedSystemSettings, dirty)
+    },
     chooseSavePath: (options) => ipcRenderer.invoke(
       DESKTOP_IPC.chooseSavePath,
       validateChooseSavePathOptions(options),

@@ -1,6 +1,6 @@
 import { spawn as spawnChild } from 'node:child_process'
 import type { SpawnOptionsWithoutStdio } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { delimiter, isAbsolute } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
@@ -16,6 +16,18 @@ import type { DesktopStorageMode } from './development-data-root'
 export interface BackendRuntimeInfo {
   baseUrl: string
   apiToken: string
+}
+
+export interface BackendRestartReservation {
+  ticket: string
+  ready: boolean
+  reason: string
+  activity: Record<string, number | boolean>
+}
+
+export interface BackendRestartShutdown {
+  ticket: string
+  reason: 'scheduled_restart' | 'manual_restart'
 }
 
 interface BackendBuildIdentity {
@@ -124,6 +136,13 @@ export class PythonBackendManager {
   private readonly expectedExit = new WeakSet<ManagedChildProcess>()
   private readonly shutdownReceived = new WeakSet<ManagedChildProcess>()
   private readonly shutdownComplete = new WeakSet<ManagedChildProcess>()
+  private readonly restartDrainComplete = new WeakSet<ManagedChildProcess>()
+  private readonly restartShutdownChildren = new WeakSet<ManagedChildProcess>()
+  private restartProbe?: {
+    child: ManagedChildProcess
+    ticket: string
+    resolve: (result: BackendRestartReservation) => void
+  }
   private readonly listeners = new Set<(status: BackendStatus) => void>()
   private readonly shutdownReceivedListeners = new Set<(child: ManagedChildProcess) => void>()
   private readonly shutdownCompleteListeners = new Set<(child: ManagedChildProcess) => void>()
@@ -202,7 +221,47 @@ export class PythonBackendManager {
     return () => this.listeners.delete(listener)
   }
 
-  stop(): Promise<void> {
+  async prepareRestart(): Promise<BackendRestartReservation> {
+    const child = this.child
+    const ticket = randomUUID()
+    const unavailable = (reason: string): BackendRestartReservation => ({ ticket, ready: false, reason, activity: {} })
+    if (!child || child.exitCode !== null || this.state !== 'ready' || this.stopPromise || this.restartProbe) {
+      return unavailable('runtime_unavailable')
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const result = new Promise<BackendRestartReservation>((resolvePromise) => {
+      this.restartProbe = { child, ticket, resolve: resolvePromise }
+      timer = setTimeout(() => resolvePromise(unavailable('probe_timeout')), this.options.shutdownAckTimeoutMs)
+      this.sendRestartControl(child, { command: 'prepare_restart', ticket })
+    })
+    try {
+      const reservation = await result
+      if (!reservation.ready) this.cancelRestart(ticket)
+      return reservation
+    } catch {
+      this.cancelRestart(ticket)
+      return unavailable('control_unavailable')
+    } finally {
+      clearTimeout(timer)
+      this.restartProbe = undefined
+    }
+  }
+
+  cancelRestart(ticket: string): void {
+    const child = this.child
+    if (!child || child.exitCode !== null || !child.stdin.writable) return
+    try {
+      this.sendRestartControl(child, { command: 'cancel_restart', ticket })
+    } catch {
+      // The Backend reservation will expire if the control pipe is unavailable.
+    }
+  }
+
+  private sendRestartControl(child: ManagedChildProcess, payload: Record<string, string>): void {
+    child.stdin.write(JSON.stringify(payload) + '\n', 'utf8')
+  }
+
+  stop(restart?: BackendRestartShutdown): Promise<void> {
     if (this.stopPromise) return this.stopPromise
     if (this.state === 'ready' || this.gracefulShutdownRequested) {
       this.gracefulShutdownRequested = true
@@ -211,7 +270,7 @@ export class PythonBackendManager {
     for (const controller of this.startupAbortControllers) controller.abort()
     // Do not await a potentially stuck startup promise. The owned child is
     // terminated immediately; startInternal observes stopRequested and exits.
-    this.stopPromise = this.stopInternal().finally(() => {
+    this.stopPromise = this.stopInternal(restart).finally(() => {
       this.stopPromise = undefined
     })
     return this.stopPromise
@@ -405,6 +464,26 @@ export class PythonBackendManager {
           return
         }
         const event = payloadEvent(payload)
+        if (event === 'netconsole.electron_backend.restart_prepared' && payload && typeof payload === 'object') {
+          const value = payload as Record<string, unknown>
+          const probe = this.restartProbe
+          if (probe?.child === child && value.ticket === probe.ticket) {
+            const activity: BackendRestartReservation['activity'] = {}
+            for (const key of ['active_requests', 'active_tasks', 'active_workers', 'active_sessions', 'ground_active', 'raw_queue', 'parser_queue', 'sqlite_pending']) {
+              const count = value[key]
+              if (typeof count === 'boolean' || (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0)) {
+                activity[key] = count
+              }
+            }
+            const reason = typeof value.reason === 'string' && /^[a-z_]{0,32}$/.test(value.reason) ? value.reason : 'activity_unknown'
+            probe.resolve({ ticket: probe.ticket, ready: value.ready === true && reason === '', reason, activity })
+          }
+          return
+        }
+        if (event === 'netconsole.electron_backend.restart_drain' && payload && typeof payload === 'object') {
+          if ('successful' in payload && payload.successful === true) this.restartDrainComplete.add(child)
+          return
+        }
         if (event === 'netconsole.electron_backend.startup_stage') {
           if (isStartupStage(payload)) {
             this.startupStage = payload.stage
@@ -580,12 +659,13 @@ export class PythonBackendManager {
     })
   }
 
-  private async stopInternal(): Promise<void> {
+  private async stopInternal(restart?: BackendRestartShutdown): Promise<void> {
     const child = this.child
+    if (restart && (!child || child.exitCode !== null)) throw new Error('Backend restart drain was not confirmed')
     if (child) {
       this.options.logger('ELECTRON_BACKEND_STOPPING')
       try {
-        const stopped = await this.terminateOwnedChild(child, this.gracefulShutdownRequested)
+        const stopped = await this.terminateOwnedChild(child, this.gracefulShutdownRequested || Boolean(restart), restart)
         if (!stopped) throw new Error('Python backend did not complete graceful shutdown')
       } catch (cause) {
         const message = this.safeError(cause, this.runtime?.apiToken ?? '')
@@ -606,7 +686,9 @@ export class PythonBackendManager {
   private async terminateOwnedChild(
     child: ManagedChildProcess,
     graceful: boolean,
+    restart?: BackendRestartShutdown,
   ): Promise<boolean> {
+    if (restart) this.restartShutdownChildren.add(child)
     this.expectedExit.add(child)
     if (child.exitCode !== null) {
       child.stdin.end()
@@ -628,7 +710,7 @@ export class PythonBackendManager {
       this.shutdownReceivedListeners.add(receivedListener)
     })
     try {
-      child.stdin.write(`${JSON.stringify({ command: 'shutdown' })}\n`, 'utf8')
+      this.sendRestartControl(child, { command: 'shutdown', ...restart })
       this.options.logger('ELECTRON_BACKEND_SHUTDOWN_SENT')
     } catch {
       this.shutdownReceivedListeners.delete(receivedListener)
@@ -668,8 +750,10 @@ export class PythonBackendManager {
     child.stdin.end()
     this.options.logger('ELECTRON_BACKEND_CONTROL_CLOSED')
     if (!(await this.waitForProcessExitWithin(child, this.options.processExitTimeoutMs))) {
+      if (this.restartShutdownChildren.has(child)) return false
       await this.escalateTermination(child)
     }
+    if (restart && (!this.restartDrainComplete.has(child) || child.exitCode !== 0)) return false
     this.options.logger('ELECTRON_BACKEND_PROCESS_RELEASED')
     return true
   }

@@ -33,6 +33,7 @@ from netconsole.application.system_maintenance import SystemMaintenanceApplicati
 from netconsole.application.web_artifacts import WebArtifactStore
 from netconsole.application.web_export_process_adapter import WebExportProcessAdapter
 from netconsole.backend.api.router import api_router, ws_router
+from netconsole.backend.restart_admission import RestartAdmission
 from netconsole.core import app_logger
 from netconsole.core.log_policy import LOG_POLICY
 from netconsole.backend.web_build import (
@@ -222,16 +223,19 @@ class DesktopSessionMiddleware:
 class DesktopShutdownAdmissionMiddleware:
     """Reject new mutating desktop requests once controlled shutdown begins."""
 
-    def __init__(self, app, *, state) -> None:
+    def __init__(self, app, *, state, admission: RestartAdmission | None = None) -> None:
         self.app = app
         self.state = state
+        self.admission = admission or RestartAdmission()
 
     async def __call__(self, scope, receive, send) -> None:
-        if (
-            scope.get("type") == "http"
-            and scope.get("method") in {"POST", "PUT", "PATCH", "DELETE"}
-            and not bool(getattr(self.state, "accepting_work", True))
-        ):
+        tracked = scope.get("type") == "http" and (
+            scope.get("method") in {"POST", "PUT", "PATCH", "DELETE"}
+        )
+        if not tracked:
+            await self.app(scope, receive, send)
+            return
+        if not getattr(self.state, "accepting_work", True) or not self.admission.enter():
             response = JSONResponse(
                 status_code=503,
                 content={"detail": "NetConsole 正在安全退出，暂不接受新的后台操作"},
@@ -239,7 +243,10 @@ class DesktopShutdownAdmissionMiddleware:
             )
             await response(scope, receive, send)
             return
-        await self.app(scope, receive, send)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.admission.leave()
 
 
 class RuntimeServicesAdmissionMiddleware:
@@ -796,16 +803,19 @@ def create_app(
 
         async def schedule_auto_cleanup() -> None:
             await asyncio.sleep(8)
-            while True:
-                try:
-                    await asyncio.to_thread(
-                        system_maintenance_service.start_cleanup,
-                        site_name,
-                        dry_run=False,
-                        automatic=True,
-                    )
-                except Exception as exc:
-                    app_logger.log_warning("APP_AUTO_CLEANUP_FAILED", _safe_error_message(str(exc)))
+            while app.state.accepting_work:
+                if app.state.restart_admission.enter():
+                    try:
+                        await asyncio.to_thread(
+                            system_maintenance_service.start_cleanup,
+                            site_name,
+                            dry_run=False,
+                            automatic=True,
+                        )
+                    except Exception as exc:
+                        app_logger.log_warning("APP_AUTO_CLEANUP_FAILED", _safe_error_message(str(exc)))
+                    finally:
+                        app.state.restart_admission.leave()
                 await asyncio.sleep(LOG_POLICY.housekeeper.interval_seconds)
 
         try:
@@ -860,6 +870,7 @@ def create_app(
                 site_name,
                 should_continue=lambda: bool(app.state.accepting_work),
                 is_busy=lambda: _collect_run_recovery_busy(task_service),
+                restart_admission=app.state.restart_admission,
             )
         )
         deferred_start_task: asyncio.Task[None] | None = None
@@ -869,13 +880,16 @@ def create_app(
         async def dispatch_device_schedules() -> None:
             service = app.state.device_task_application_service
             while app.state.accepting_work:
-                try:
-                    await asyncio.to_thread(service.dispatch_schedules, site_application_service.active_site_id())
-                except Exception as exc:
-                    app_logger.log_error(
-                        "DEVICE_TASK_SCHEDULE_DISPATCH_FAILED",
-                        _safe_error_message(str(exc)),
-                    )
+                if app.state.restart_admission.enter():
+                    try:
+                        await asyncio.to_thread(service.dispatch_schedules, site_application_service.active_site_id())
+                    except Exception as exc:
+                        app_logger.log_error(
+                            "DEVICE_TASK_SCHEDULE_DISPATCH_FAILED",
+                            _safe_error_message(str(exc)),
+                        )
+                    finally:
+                        app.state.restart_admission.leave()
                 try:
                     await asyncio.wait_for(device_schedule_stop.wait(), timeout=5)
                 except TimeoutError:
@@ -921,6 +935,7 @@ def create_app(
                     emit_shutdown_component(name, "DRAINING", requested_at, started_at)
                     await operation()
                 except BaseException as exc:
+                    app.state.shutdown_failed = True
                     emit_shutdown_component(
                         name, "FAILED", requested_at, started_at, exc.__class__.__name__
                     )
@@ -1002,9 +1017,13 @@ def create_app(
                         f"component=heartbeat error={exc.__class__.__name__}: {exc}",
                     )
                 try:
+                    restart_reason = getattr(app.state, "restart_reason", None)
                     await shutdown_component(
                         "ground_supervisor",
-                        lambda: asyncio.to_thread(ground_unattended_supervisor.close),
+                        lambda: asyncio.to_thread(
+                            ground_unattended_supervisor.close,
+                            **({"shutdown_reason": restart_reason} if restart_reason else {}),
+                        ),
                     )
                 except BaseException as exc:
                     app_logger.log_error(
@@ -1133,7 +1152,10 @@ def create_app(
     app.state.development_frontend_mode = str(development_frontend_mode)
     app.state.desktop_session_protected = bool(desktop_session_token)
     app.state.accepting_work = True
-    app.add_middleware(DesktopShutdownAdmissionMiddleware, state=app.state)
+    app.state.restart_admission = RestartAdmission()
+    app.add_middleware(
+        DesktopShutdownAdmissionMiddleware, state=app.state, admission=app.state.restart_admission
+    )
     app.add_middleware(RuntimeServicesAdmissionMiddleware, state=app.state)
     app.add_middleware(PerformanceProfilingMiddleware)
     app.state.online_mr_web_control_enabled = online_mr_web_control_enabled
@@ -2496,12 +2518,13 @@ async def _schedule_collect_run_recovery(
     *,
     should_continue: Callable[[], bool],
     is_busy: Callable[[], bool],
+    restart_admission: RestartAdmission | None = None,
     grace_seconds: float = _COLLECT_RUN_RECOVERY_GRACE_SECONDS,
     retry_seconds: float = _COLLECT_RUN_RECOVERY_RETRY_SECONDS,
 ) -> None:
     await asyncio.sleep(max(0.0, float(grace_seconds)))
     while should_continue():
-        if not is_busy():
+        if not is_busy() and (restart_admission is None or restart_admission.enter()):
             try:
                 await asyncio.to_thread(_recover_active_site_collect_runs, paths, site_name)
             except Exception as exc:
@@ -2510,6 +2533,9 @@ async def _schedule_collect_run_recovery(
                     f"site={site_name} error={exc.__class__.__name__}: "
                     f"{_safe_error_message(str(exc))}",
                 )
+            finally:
+                if restart_admission is not None:
+                    restart_admission.leave()
             return
         await asyncio.sleep(max(0.0, float(retry_seconds)))
 

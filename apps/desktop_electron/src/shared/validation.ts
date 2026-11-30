@@ -344,9 +344,19 @@ function validateWorkspaceId(value: unknown, label: string): string {
 }
 
 export function validateUiPreferenceKey(value: unknown): UiPreferenceKey {
+  if (value === 'desktop.daily-restart') throw new TypeError('restart settings are managed by Main')
   if (value === 'console.sftp-download-directory') throw new TypeError('SFTP directory is private to Main')
   if (!UI_PREFERENCE_KEYS.includes(value as UiPreferenceKey)) throw new TypeError('UI preference key is invalid')
   return value as UiPreferenceKey
+}
+
+export function validateDailyRestartSettings(value: unknown): { enabled: boolean; time: string } {
+  const record = asRecord(value, 'daily restart settings')
+  rejectUnknownKeys(record, ['enabled', 'time'])
+  if (typeof record.enabled !== 'boolean' || typeof record.time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(record.time)) {
+    throw new TypeError('invalid daily restart settings')
+  }
+  return { enabled: record.enabled, time: record.time }
 }
 
 export function validateUiPreferenceValue(key: UiPreferenceKey, value: unknown): unknown | null {
