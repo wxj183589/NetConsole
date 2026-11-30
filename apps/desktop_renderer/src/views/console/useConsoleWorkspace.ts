@@ -1100,6 +1100,7 @@ export function useConsoleWorkspace() {
     selectedDeviceUuids,
     activeTabId,
     closingTabIds,
+    primaryTabId,
     secondaryTabId,
     navigationMode,
     deviceSearch,
