@@ -4841,6 +4841,7 @@ def run_device_optical_refresh(context: JobContext) -> dict[str, object]:
         site,
         repository=DeviceFactRepository(database),
         paths=context.paths,
+        check_cancelled=context.check_cancelled,
     )
     context.check_cancelled()
     context.progress("device_optical_refresh", 1, 1, "设备光模块刷新完成")
