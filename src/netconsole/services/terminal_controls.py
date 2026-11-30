@@ -205,7 +205,12 @@ class QuickButtonStore:
                     for step in steps:
                         if not isinstance(step, dict):
                             raise ValueError("Console 脚本步骤无效")
-                        if step.get("type") == "SEND_STRING" and set(step) == {"type", "text"} and isinstance(step["text"], str):
+                        if (
+                            step.get("type") == "SEND_STRING"
+                            and set(step) in ({"type", "text"}, {"type", "text", "when_protocol"})
+                            and isinstance(step["text"], str)
+                            and ("when_protocol" not in step or step["when_protocol"] in ("SSH", "TELNET", "SERIAL"))
+                        ):
                             total_wait += sum(round(delay * 1000) for _, delay in send_segments(step["text"]))
                         elif step.get("type") == "WAIT" and set(step) == {"type", "milliseconds"} and type(step["milliseconds"]) is int and 1 <= step["milliseconds"] <= 60_000:
                             total_wait += step["milliseconds"]

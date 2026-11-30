@@ -92,6 +92,20 @@ def test_button_store_roundtrip_five_buttons_and_validation(tmp_path, monkeypatc
         )
         store.save(document)
         assert QuickButtonStore(manager.paths).read() == document
+        script_button = document["groups"][4]["buttons"][-1]
+        script = json.loads(script_button["text"])
+        for protocol in ("SSH", "TELNET", "SERIAL"):
+            script["steps"][0]["when_protocol"] = protocol
+            script_button["text"] = json.dumps(script)
+            store.save(document)
+            assert QuickButtonStore(manager.paths).read() == document
+        saved_script = script_button["text"]
+        for invalid_protocol in ("HTTP", ["TELNET"], None):
+            script["steps"][0]["when_protocol"] = invalid_protocol
+            script_button["text"] = json.dumps(script)
+            with pytest.raises(ValueError, match="Console 脚本步骤动作或参数无效"):
+                store.save(document)
+            assert store.read()["groups"][4]["buttons"][-1]["text"] == saved_script
         document["groups"][4]["buttons"].pop()
         document["groups"][4]["buttons"].append(
             {
