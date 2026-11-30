@@ -20,7 +20,7 @@ def test_smarthub_catalog_preserves_static_source_cardinality() -> None:
 
 @pytest.mark.parametrize(
     ("role", "subcategory"),
-    (("AC", "WIRELESS"), ("Cloud-AP", "WIRELESS"), ("FAT-AP", "WIRELESS"), ("MR", "WIRELESS"), ("SW", "SWITCH")),
+    (("AC", "WIRELESS"), ("Cloud-AP", "WIRELESS"), ("FIT-AP", "WIRELESS"), ("FAT-AP", "WIRELESS"), ("MR", "WIRELESS"), ("SW", "SWITCH")),
 )
 def test_h3c_network_roles_keep_business_identity(role: str, subcategory: str) -> None:
     classification = classify_device("H3C", role)

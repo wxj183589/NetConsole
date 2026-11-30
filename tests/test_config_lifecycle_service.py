@@ -430,6 +430,35 @@ def test_fetch_configs_is_read_only_and_never_runs_save_force(tmp_path, monkeypa
     assert saved_text.splitlines()[-1] == "return"
 
 
+def test_fit_ap_fetches_running_snapshot_without_ssh_or_saved_config(tmp_path, monkeypatch):
+    import netconsole.services.config_lifecycle_service as service_module
+
+    paths = PathResolver(tmp_path)
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    commands = []
+
+    def connect(device, operation, **_kwargs):
+        assert device.ssh_enabled == 0
+        assert device.telnet_enabled == 1
+        operation(None, ConnectionTarget("Telnet", "hp_comware_telnet", "192.0.2.4", 23, "", ""))
+
+    def send(_connection, command, **_kwargs):
+        commands.append(command)
+        return "#\nsysname AP\nreturn\n" if command == "display current-configuration" else ""
+
+    monkeypatch.setattr(service_module.netmiko_connection, "run_netmiko_with_retry", connect)
+    monkeypatch.setattr(service_module, "safe_send_command", send)
+    result = ConfigLifecycleService("demo", database, paths).fetch_configs(Device(
+        id=1, device_uuid=Device.new_uuid(), name="AP", primary_address="192.0.2.4",
+        device_type="FIT-AP", ssh_enabled=1, telnet_enabled=1,
+    ))
+
+    assert result.success
+    assert commands == ["screen-length disable", "display current-configuration"]
+    assert [snapshot.type for snapshot in result.snapshots] == ["running"]
+
+
 def test_compare_latest_running_between_devices_uses_snapshot_files(tmp_path):
     paths = PathResolver(tmp_path)
     db = Database(paths.site_db_path("demo"))

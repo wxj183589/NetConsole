@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import queue
 
+from anyio import CancelScope
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 
 from netconsole.models.api.task import TaskCancelResponse, TaskDTO, TaskEventDTO
@@ -108,19 +109,22 @@ async def task_events_socket(websocket: WebSocket) -> None:
     await websocket.accept()
     service: TaskApplicationService = websocket.app.state.task_service
     subscription = service.events.open_stream()
-    last_sequence = service.last_event_sequence()
-    await websocket.send_json(
-        {
+    def initial_snapshot() -> tuple[int, dict]:
+        sequence = service.last_event_sequence()
+        tasks = [task_dto(item).model_dump(mode="json") for item in service.list_tasks(limit=200)]
+        return sequence, {
             "type": "snapshot",
             "time": "",
             "payload": {
-                "tasks": [task.model_dump(mode="json") for task in (task_dto(item) for item in service.list_tasks(limit=200))],
+                "tasks": tasks,
                 "unicode_probe": "宁波地铁1号线 · 任务已完成",
             },
         }
-    )
-    heartbeat = 0
-    try:
+
+    async def send_events() -> None:
+        last_sequence, snapshot = await asyncio.to_thread(initial_snapshot)
+        await websocket.send_json(snapshot)
+        heartbeat = 0
         while True:
             sent_ids: set[str] = set()
             try:
@@ -129,7 +133,8 @@ async def task_events_socket(websocket: WebSocket) -> None:
                 await websocket.send_json(event)
             except queue.Empty:
                 pass
-            for event in service.list_all_events(after_sequence=last_sequence, limit=500):
+            events = await asyncio.to_thread(service.list_all_events, after_sequence=last_sequence, limit=500)
+            for event in events:
                 last_sequence = max(last_sequence, int(event["sequence"]))
                 if str(event.get("id") or "") in sent_ids:
                     continue
@@ -138,7 +143,21 @@ async def task_events_socket(websocket: WebSocket) -> None:
             if heartbeat >= 4:
                 heartbeat = 0
                 await websocket.send_json({"type": "heartbeat"})
+    async def wait_for_disconnect() -> None:
+        while (await websocket.receive())["type"] != "websocket.disconnect":
+            pass
+
+    sender = asyncio.create_task(send_events())
+    receiver = asyncio.create_task(wait_for_disconnect())
+    try:
+        done, _ = await asyncio.wait({sender, receiver}, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
     except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
         return
     finally:
+        sender.cancel()
+        receiver.cancel()
         subscription.close()
+        with CancelScope(shield=True):
+            await asyncio.gather(sender, receiver, return_exceptions=True)

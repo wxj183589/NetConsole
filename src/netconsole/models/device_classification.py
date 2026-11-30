@@ -182,6 +182,7 @@ PREFERRED_VENDOR_VALUES = {
 ROLE_TO_SUBCATEGORY = {
     "AC": ("NETWORK", "WIRELESS"),
     "Cloud-AP": ("NETWORK", "WIRELESS"),
+    "FIT-AP": ("NETWORK", "WIRELESS"),
     "FAT-AP": ("NETWORK", "WIRELESS"),
     "MR": ("NETWORK", "WIRELESS"),
     "SW": ("NETWORK", "SWITCH"),
@@ -192,7 +193,7 @@ ROLE_TO_SUBCATEGORY = {
 SUBCATEGORY_TO_ROLES = {
     "ROUTER": ("Route",),
     "SWITCH": ("SW",),
-    "WIRELESS": ("AC", "Cloud-AP", "FAT-AP", "MR"),
+    "WIRELESS": ("AC", "Cloud-AP", "FIT-AP", "FAT-AP", "MR"),
     "SECURITY": ("FW",),
 }
 

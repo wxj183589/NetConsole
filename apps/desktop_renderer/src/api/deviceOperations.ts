@@ -3,7 +3,7 @@ import { apiRequest } from './client'
 export const deviceMaintenanceTask = 'device_maintenance_collection'
 const root = '/api/device-operations'
 
-export function getDeviceTaskCapabilities(): Promise<{ upgrade_lab: boolean }> {
+export function getDeviceTaskCapabilities(): Promise<{ upgrade_lab: boolean; fit_ap_tasks?: DeviceTaskKind[] }> {
   return apiRequest(root + '/capabilities')
 }
 

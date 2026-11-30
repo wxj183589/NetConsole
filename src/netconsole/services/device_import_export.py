@@ -698,8 +698,6 @@ class DeviceImportExportService:
         payload.setdefault("device_type", "SW")
         payload.setdefault("project_phase", DEFAULT_PROJECT_PHASE)
         payload.setdefault("work_scope_status", DEFAULT_WORK_SCOPE_STATUS)
-        if payload.get("device_type") == "FIT-AP":
-            payload["device_type"] = "Cloud-AP"
         payload["device_vendor"], payload["device_type"] = validate_device_vendor_type(
             payload["device_vendor"], payload["device_type"]
         )

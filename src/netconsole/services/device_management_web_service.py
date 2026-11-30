@@ -702,13 +702,17 @@ class DeviceManagementWebService:
             for group in group_repository.list()
             if group.id is not None
         }
-        tasks = self._device_tasks(
-            self._owned_web_tasks(
-                self.task_service.repository(site).list(limit=1000),
-                site,
-            ),
-            device,
-        )
+        from netconsole.services.device_task_service import DEVICE_TASK_OWNER, DEVICE_TASK_TYPE
+
+        snapshots = self.task_service.repository(site).list(limit=1000)
+        tasks = self._device_tasks(self._owned_web_tasks(snapshots, site), device)
+        resource_key = f"device-collection:v1:{site.casefold()}:{device_uuid.casefold()}"
+        maintenance = [
+            task for task in snapshots
+            if task.site_name == site and task.source == "local"
+            and task.owner == DEVICE_TASK_OWNER and task.task_type == DEVICE_TASK_TYPE
+            and (task.device == device_uuid or resource_key in task.resource_keys)
+        ]
         fact = fact_repository.get_device_fact(device_uuid)
         list_item = self._list_item(
             device,
@@ -722,7 +726,8 @@ class DeviceManagementWebService:
             if fact
             else None
         )
-        task_summaries = [self._task_summary(task, device) for task in tasks[:10]]
+        recent_tasks = sorted(tasks + maintenance, key=lambda task: task.created_time, reverse=True)
+        task_summaries = [self._task_summary(task, device) for task in recent_tasks[:10]]
         collection_summary = self._collection_summary(collection, device)
         errors = self._recent_errors(tasks, collection, device)
         interfaces = fact_repository.list_device_interfaces(device_uuid)

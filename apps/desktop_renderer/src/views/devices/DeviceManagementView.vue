@@ -113,7 +113,7 @@ interface TableSelectionController<Row> {
 }
 
 const emptyPage = (): DevicePage => ({ items: [], groups: [], categories: [], classification_catalog: { version: '', vendors: [] }, site_name: '', total: 0, page: 1, page_size: 50, total_pages: 1 })
-const DEVICE_TYPE_OPTIONS = ['AC', 'SW', 'FW', 'Route', 'Cloud-AP', 'FAT-AP', 'MR', 'Other'] as const
+const DEVICE_TYPE_OPTIONS = ['AC', 'SW', 'FW', 'Route', 'Cloud-AP', 'FIT-AP', 'FAT-AP', 'MR', 'Other'] as const
 const router = useRouter()
 const route = useRoute()
 const { confirm } = useConfirm()
@@ -1024,6 +1024,10 @@ function currentDeviceWriteValues(): DeviceWriteRequest | null {
 
 function onWriteRoleChange(): void {
   writeForm.device_type = writeForm.device_role
+  if (writeForm.device_role === 'FIT-AP') {
+    writeForm.ssh_enabled = false
+    writeForm.telnet_enabled = true
+  }
 }
 
 function onSelectionChange(rows: DeviceListItem[]): void {

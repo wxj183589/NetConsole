@@ -8,7 +8,7 @@ import shutil
 import stat
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
@@ -154,7 +154,14 @@ class ConfigLifecycleService:
         command_results: list[dict[str, object]] = []
         protocol = ""
         try:
-            commands = (SCREEN_LENGTH_COMMAND, RUNNING_COMMAND, SAVED_COMMAND)
+            running_only = device.device_type == "FIT-AP" and device.vendor_key == "h3c"
+            if running_only:
+                if not device.telnet_enabled and str(device.protocol or "").casefold() != "telnet":
+                    raise ValueError("FIT-AP 未配置 Telnet")
+                device = replace(device, ssh_enabled=0)
+            commands = (SCREEN_LENGTH_COMMAND, RUNNING_COMMAND)
+            if not running_only:
+                commands += (SAVED_COMMAND,)
             command_guard.validate_command_list(commands, CONFIG_CONTEXT)
 
             def operation(connection, target):
@@ -184,8 +191,22 @@ class ConfigLifecycleService:
             if not command_results[-1]["success"]:
                 failed = command_results[-1]
                 raise RuntimeError(str(failed.get("error_message") or failed["command"]))
-            _, running_result, saved_result = command_results
             relative_raw_log_path = self._relative_to_site(raw_log_file)
+            if running_only:
+                running_output = str(command_results[1]["output"])
+                clean_running = self._snapshot_body_text(device, "running", running_output)
+                if not clean_running.strip():
+                    raise ValueError("配置采集返回空内容")
+                self._write_raw_log(raw_log_file, device, timestamp, protocol, command_results)
+                if check_cancelled is not None:
+                    check_cancelled()
+                snapshot = self._record_collected_snapshot(device, "running", timestamp, clean_running, relative_raw_log_path)
+                warning = None if has_complete_config_body(running_output) else "配置正文裁剪失败，已保留原始输出用于排查"
+                return ConfigOperationResult(
+                    True, str(device.device_uuid), timestamp, [snapshot],
+                    raw_log_path=str(raw_log_file), warning_message=warning,
+                )
+            _, running_result, saved_result = command_results
             running_output = str(running_result["output"])
             saved_output = str(saved_result["output"])
             clean_running = self._snapshot_body_text(device, "running", running_output)
