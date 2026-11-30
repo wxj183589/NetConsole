@@ -37,6 +37,8 @@ class AcControllerDTO(ApiModel):
     model: str
     software_version: str
     updated_at: str
+    group_id: int | None = None
+    group_name: str = ""
 
 
 class AcDeploymentDTO(ApiModel):

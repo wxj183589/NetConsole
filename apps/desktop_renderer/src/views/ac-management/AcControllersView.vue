@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onActivated, onMounted, onUnmounted, ref } from 'vue'
 import { getAcDeployments, listAcControllers, saveAcDeployments, type AcController, type AcDeployment, type AcDeployments } from '../../api/acManagement'
 import { isFeatureEnabled } from '../../features'
-import { currentAppLocale } from '../../i18n/runtime'
+import { currentAppLocale, t } from '../../i18n/runtime'
 import { apiErrorDetail } from '../../api/client'
 import { usePageQuery } from '../../composables/usePageQuery'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
@@ -14,6 +14,19 @@ const deploymentQuery = usePageQuery(async (_site: number, signal) => {
 })
 const { busy: loading, initialLoading, error: loadError } = deploymentQuery
 const controllers = computed(() => deploymentQuery.data.value?.controllers ?? [])
+const search = ref('')
+const groupFilter = ref('')
+const groupOptions = computed(() => new Map(controllers.value.map(row => [String(row.group_id ?? '__ungrouped__'), groupLabel(row)])))
+const filteredControllers = computed(() => {
+  const term = search.value.trim().toLocaleLowerCase()
+  return controllers.value.filter(row =>
+    (!groupFilter.value || String(row.group_id ?? '__ungrouped__') === groupFilter.value)
+    && (!term || [row.name, row.management_ip].some(value => value.toLocaleLowerCase().includes(term))),
+  )
+})
+function groupLabel(row: AcController): string {
+  return row.group_name || t('device_groups.ungrouped', '未分组')
+}
 const deployments = ref<AcDeployments | null>(null)
 const error = ref('')
 let generation = 0
@@ -64,6 +77,8 @@ async function load() {
 function switchSite() {
   generation++
   deploymentQuery.reset()
+  search.value = ''
+  groupFilter.value = ''
   deployments.value = null
   editing.value = false
   saving.value = false
@@ -71,6 +86,7 @@ function switchSite() {
   void load()
 }
 
+onActivated(() => { if (!loading.value && !editing.value) void load() })
 onMounted(() => {
   window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, switchSite)
   void load()
@@ -92,8 +108,14 @@ onUnmounted(() => {
       {{ local('控制器加载失败', 'Could not load controllers') }}
       <el-button link type="primary" @click="load">{{ local('重试', 'Retry') }}</el-button>
     </div>
+    <div class="controller-filters" v-if="controllers.length">
+      <el-input v-model="search" clearable :aria-label="t('device_groups.search_inventory', '搜索设备名称或管理 IP')" :placeholder="t('device_groups.search_inventory', '搜索设备名称或管理 IP')" />
+      <el-select v-model="groupFilter" clearable :aria-label="t('device_archive.group', '设备分组')" :placeholder="t('device_groups.all', '全部设备分组')">
+        <el-option v-for="[key, label] in groupOptions" :key="key" :value="key" :label="label" />
+      </el-select>
+    </div>
     <el-skeleton v-if="initialLoading" :rows="5" :aria-label="local('正在加载控制器', 'Loading controllers')" />
-    <el-table v-else :data="controllers" :aria-busy="loading" row-key="id" height="100%" :empty-text="local('当前局点暂无 AC', 'No controllers in the current site')">
+    <el-table v-else :data="filteredControllers" :aria-busy="loading" row-key="id" height="100%" :empty-text="local('当前局点暂无 AC', 'No controllers in the current site')">
       <el-table-column prop="name" :label="local('控制器', 'Controller')" min-width="160">
         <template #default="{ row }">
           <RouterLink v-if="isFeatureEnabled('module.devices')" :to="{ name: 'device-detail', params: { deviceId: row.id } }">{{ row.name }}</RouterLink>
@@ -101,6 +123,9 @@ onUnmounted(() => {
         </template>
       </el-table-column>
       <el-table-column prop="management_ip" :label="local('管理 IP', 'Management IP')" min-width="130" />
+      <el-table-column :label="t('device_archive.group', '设备分组')" min-width="130" show-overflow-tooltip>
+        <template #default="{ row }">{{ groupLabel(row) }}</template>
+      </el-table-column>
       <el-table-column prop="updated_at" :label="local('采集时间', 'Collected at')" min-width="160" />
       <el-table-column :label="local('登记部署', 'Deployment')" min-width="160"><template #default="{ row }">
         {{ membership.has(row.id) ? modes[membership.get(row.id)!.mode] + ' · ' + membership.get(row.id)!.name : local('未登记', 'Unassigned') }}
@@ -135,6 +160,8 @@ onUnmounted(() => {
 .ac-controllers { display: flex; flex-direction: column; gap: 12px; height: 100%; min-height: 0; }
 .ac-controllers header { display: flex; align-items: center; justify-content: space-between; }
 .ac-controllers h1 { margin: 0; }
+.controller-filters { display: flex; flex-wrap: wrap; gap: 8px; }
+.controller-filters > * { width: min(240px, 100%); }
 .deployment { display: grid; gap: 8px; grid-template-columns: 1fr 110px 1.7fr auto; margin-bottom: 8px; }
 @media (max-width: 620px) { .deployment { grid-template-columns: 1fr 1fr; } }
 </style>

@@ -23,6 +23,7 @@ from netconsole.models.task_state import TERMINAL_TASK_STATES
 from netconsole.parsers.h3c.version_parser import parse_version
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.config_snapshot_repository import ConfigSnapshotRepository
+from netconsole.repositories.device_group_repository import DeviceGroupRepository
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
 from netconsole.services.background_job import BackgroundJob
@@ -396,7 +397,10 @@ class DeviceTaskApplicationService:
 
     def result(self, site: str, task_id: str, *, include_inventory: bool = False) -> dict[str, object]:
         snapshot = self.task_service.repository(site).get(task_id)
-        if snapshot is None or snapshot.task_type != DEVICE_TASK_TYPE or snapshot.owner != DEVICE_TASK_OWNER:
+        if (
+            snapshot is None or snapshot.site_name != site
+            or snapshot.task_type != DEVICE_TASK_TYPE or snapshot.owner != DEVICE_TASK_OWNER
+        ):
             raise KeyError(task_id)
         result = dict(snapshot.result or {})
         result["lifecycle"] = _device_task_lifecycle(snapshot)
@@ -408,19 +412,27 @@ class DeviceTaskApplicationService:
             for item in items
             if item.get("device_uuid") and "management_address" not in item and "device_type" not in item
         }
-        if not legacy_ids:
-            return result
-        inventory = DeviceRepository(Database(self.paths.site_db_path(site))).get_by_uuids(legacy_ids)
-        result["items"] = [
-            {
+        database = Database(self.paths.site_db_path(site))
+        inventory = DeviceRepository(database).get_by_uuids(legacy_ids) if database.path.is_file() else {}
+        groups = DeviceGroupRepository(database, site).current_groups_by_device_uuid(
+            {str(item["device_uuid"]) for item in items if item.get("device_uuid")}
+        )
+        enriched = []
+        for item in items:
+            key = str(item.get("device_uuid") or "")
+            group = groups.get(key)
+            row = {
                 **item,
-                "management_address": inventory[str(item["device_uuid"])].primary_address,
-                "device_type": inventory[str(item["device_uuid"])].device_type,
-                "identity_from_current_inventory": True,
+                "current_device_group": {"id": group[0], "name": group[1]} if group is not None else None,
             }
-            if str(item.get("device_uuid")) in inventory else item
-            for item in items
-        ]
+            if device := inventory.get(key):
+                row.update(
+                    management_address=device.primary_address,
+                    device_type=device.device_type,
+                    identity_from_current_inventory=True,
+                )
+            enriched.append(row)
+        result["items"] = enriched
         return result
 
     def organizations(self, site: str) -> list[dict[str, str]]:

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Delete, Download, Refresh, Search, View } from '@element-plus/icons-vue'
@@ -39,6 +39,7 @@ import type {
 } from '../../types/configCollection'
 import { downloadBackendResource } from '../../platform/runtime'
 import { t } from '../../i18n/runtime'
+import { activeSiteContext } from '../../stores/siteContext'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
@@ -145,9 +146,14 @@ const sharedDiffModel = computed<SharedConfigDiffModel>(() => configCollectionDi
   rows: resultDiffRows.value,
   rawDiff: resultDiff.value,
 }))
+const deviceGroupNames = computed(() => new Map(devicePage.value.groups.map(group => [group.id, group.name])))
 const deviceColumns: NcTableColumn<ConfigDevice>[] = [
   { key: 'selection', label: '', type: 'selection', valueType: 'selection', hideable: false },
   { key: 'device', label: '设备', valueType: 'name', measureValue: (row) => `${row.name || '—'} ${row.system_name || '—'}` },
+  {
+    key: 'group_id', label: t('device_archive.group', '设备分组'), valueType: 'text', showOverflowTooltip: true,
+    displayValue: row => deviceGroupNames.value.get(row.group_id ?? 0) ?? t('device_groups.ungrouped', '未分组'),
+  },
   { key: 'device_type', label: '类型', valueType: 'text' },
   { key: 'station', label: '归属站点', valueType: 'text' },
 ]
@@ -164,7 +170,22 @@ onMounted(() => {
   void refreshAll()
   startPolling()
 })
-onActivated(startPolling)
+onActivated(() => {
+  startPolling()
+  if (!loading.value) void loadDevices()
+})
+watch(() => activeSiteContext.value?.siteId, () => {
+  devicePage.value = { ...emptyPage }
+  search.value = ''
+  groupFilter.value = []
+  selectedDevice.value = null
+  selectedDevices.value = []
+  selectedSnapshots.value = []
+  snapshotQuery.reset()
+  snapshotScope = ''
+  void loadDevices()
+})
+let deviceLoadVersion = 0
 onDeactivated(() => {
   stopPolling()
   snapshotQuery.cancel()
@@ -179,19 +200,25 @@ async function refreshAll(): Promise<void> {
   await Promise.all([loadDevices(), loadTasks()])
 }
 
-async function loadDevices(): Promise<void> {
+async function loadDevices(resetPage = false): Promise<void> {
+  const version = ++deviceLoadVersion
   loading.value = true
   error.value = ''
   try {
-    devicePage.value = await listConfigDevices({ search: search.value.trim(), group_values: groupFilter.value, work_scope_status: 'included', page: devicePage.value.page, page_size: devicePage.value.page_size })
+    const page = await listConfigDevices({
+      search: search.value.trim(), group_values: groupFilter.value, work_scope_status: 'included',
+      page: resetPage ? 1 : devicePage.value.page, page_size: devicePage.value.page_size,
+    })
+    if (version !== deviceLoadVersion) return
+    devicePage.value = page
     const currentId = selectedDevice.value?.id
     selectedDevice.value = devicePage.value.items.find((item) => item.id === currentId) || devicePage.value.items[0] || null
     selectedDevices.value = selectedDevices.value.filter((item) => devicePage.value.items.some((candidate) => candidate.id === item.id))
     await loadSnapshots()
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '设备列表加载失败'
+    if (version === deviceLoadVersion) error.value = cause instanceof Error ? cause.message : '设备列表加载失败'
   } finally {
-    loading.value = false
+    if (version === deviceLoadVersion) loading.value = false
   }
 }
 
@@ -639,11 +666,11 @@ function formatBytes(value: number | null): string {
   <section class="config-collection">
 
     <div class="toolbar content-card">
-      <el-input v-model="search" :prefix-icon="Search" clearable placeholder="搜索设备名称、系统名或站点" @keyup.enter="loadDevices" />
-      <NcMultiValueFilter v-model="groupFilter" :options="['__ungrouped__', ...devicePage.groups.map((group) => String(group.id))]" :labels="{ __ungrouped__: '未分组', ...Object.fromEntries(devicePage.groups.map((group) => [String(group.id), `${group.name} (${group.device_count})`])) }" placeholder="全部分组" @change="loadDevices" />
+      <el-input v-model="search" :prefix-icon="Search" clearable :placeholder="t('device_groups.search_inventory', '搜索设备名称或管理 IP')" @keyup.enter="loadDevices(true)" @clear="loadDevices(true)" />
+      <NcMultiValueFilter v-model="groupFilter" :options="['__ungrouped__', ...devicePage.groups.map((group) => String(group.id))]" :labels="{ __ungrouped__: '未分组', ...Object.fromEntries(devicePage.groups.map((group) => [String(group.id), `${group.name} (${group.device_count})`])) }" placeholder="全部分组" @change="loadDevices(true)" />
       <div class="toolbar-actions">
         <el-button type="primary" :icon="Refresh" :loading="loading" @click="refreshAll">刷新</el-button>
-        <el-button :icon="Search" :disabled="loading" @click="loadDevices">应用筛选</el-button>
+        <el-button :icon="Search" :disabled="loading" @click="loadDevices(true)">应用筛选</el-button>
         <el-button :disabled="!isFeatureEnabled('capability.config_collection.open_directory')" @click="openResultDirectory('config_snapshots')">快照目录</el-button>
         <el-button :disabled="!isFeatureEnabled('capability.config_collection.open_directory')" @click="openResultDirectory('config_exports')">导出目录</el-button>
         <el-button :disabled="!isFeatureEnabled('module.task_center')" @click="openTaskWindow">任务中心</el-button>

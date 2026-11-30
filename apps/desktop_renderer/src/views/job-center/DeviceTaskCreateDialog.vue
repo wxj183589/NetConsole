@@ -2,6 +2,7 @@
 import { activeSiteContext } from '../../stores/siteContext'
 import { computed, ref, watch } from 'vue'
 
+import { t } from '../../i18n/runtime'
 import { listDeviceGroups, listDevices } from '../../api/deviceManagement'
 import {
   deviceTaskLabels, getCommandTemplateVersions, listCommandTemplates, previewCommandTemplate,
@@ -40,6 +41,8 @@ const concurrency = ref(4)
 const commandTimeout = ref(40)
 const targets = ref<string[]>(props.initialDeviceUuid ? [props.initialDeviceUuid] : [])
 const targetGroup = ref<TargetGroup | null>(null)
+const deviceGroupFilter = ref('')
+let deviceSearch = ''
 const devices = ref<DeviceListItem[]>([])
 const groups = ref<DeviceGroup[]>([])
 const labels = new Map<string, DeviceListItem>()
@@ -144,10 +147,14 @@ function fail(cause: unknown): void {
 }
 
 async function searchDevices(search = ''): Promise<void> {
+  deviceSearch = search
   const generation = ++queryGeneration
   loadingDevices.value = true
   try {
-    const page = await listDevices({ search, vendor: 'H3C', page: 1, page_size: 50 })
+    const page = await listDevices({
+      search, vendor: 'H3C', page: 1, page_size: 50,
+      ...(deviceGroupFilter.value ? { group_values: [deviceGroupFilter.value] } : {}),
+    })
     if (generation !== queryGeneration) return
     page.items.forEach((device) => labels.set(device.device_uuid, device))
     devices.value = Array.from(new Set([
@@ -234,6 +241,7 @@ watch(open, (visible) => {
   )
   targets.value = props.initialDeviceUuid ? [props.initialDeviceUuid] : []
   targetGroup.value = null
+  deviceGroupFilter.value = ''
   error.value = ''
   labels.clear()
   devices.value = []
@@ -244,7 +252,12 @@ watch(open, (visible) => {
     void listTaskOrganizations().then((items) => { organizations.value = items }).catch(fail)
   }
   void searchDevices()
-  void listDeviceGroups().then((items) => { groups.value = items }).catch(fail)
+  const groupSite = dialogSite.value
+  void listDeviceGroups().then((items) => {
+    if (open.value && groupSite === dialogSite.value) groups.value = items
+  }).catch((cause) => {
+    if (open.value && groupSite === dialogSite.value) fail(cause)
+  })
   void listCommandTemplates().then((items) => { savedTemplates.value = items }).catch(fail)
 }, { immediate: true })
 </script>
@@ -266,12 +279,18 @@ watch(open, (visible) => {
           <el-radio-button v-if="isFeatureEnabled('module.rail_infrastructure')" value="organization">组织及下级</el-radio-button>
         </el-radio-group>
       </el-form-item>
+      <el-form-item v-if="scope === 'devices'" :label="t('device_archive.group', '设备分组')">
+        <el-select v-model="deviceGroupFilter" clearable :aria-label="t('device_archive.group', '设备分组')" :placeholder="t('device_groups.all', '全部设备分组')" @change="searchDevices(deviceSearch)">
+          <el-option value="__ungrouped__" :label="t('device_groups.ungrouped', '未分组')" />
+          <el-option v-for="group in groups" :key="group.id" :value="String(group.id)" :label="group.name" />
+        </el-select>
+      </el-form-item>
       <el-form-item v-if="scope === 'devices'" label="设备">
         <el-select
           v-model="targets" multiple filterable remote collapse-tags collapse-tags-tooltip
           :remote-method="searchDevices" :loading="loadingDevices" :multiple-limit="64" aria-label="目标设备"
         >
-          <el-option v-for="device in devices" :key="device.device_uuid" :value="device.device_uuid" :label="`${device.name} · ${device.primary_address}`" />
+          <el-option v-for="device in devices" :key="device.device_uuid" :value="device.device_uuid" :label="`${device.name} · ${device.primary_address} · ${device.group_name || t('device_groups.ungrouped', '未分组')}`" />
         </el-select>
       </el-form-item>
       <el-form-item v-else-if="scope === 'group'" label="设备分组">

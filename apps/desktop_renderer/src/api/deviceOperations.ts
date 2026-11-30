@@ -68,6 +68,7 @@ export interface DeviceTaskReference {
 
 export interface DeviceExecution {
   management_address?: string
+  current_device_group?: { id: number | null; name: string } | null
   device_type?: string
   identity_from_current_inventory?: boolean
   upgrade_status?: 'verified' | 'rolled_back' | 'already_current'

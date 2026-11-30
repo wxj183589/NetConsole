@@ -11,6 +11,7 @@ from netconsole.core.database import Database
 from netconsole.core.feature_flags import FeatureGate
 from netconsole.core.paths import PathResolver
 from netconsole.models.device import Device
+from netconsole.repositories.device_group_repository import DeviceGroupRepository
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services import device_task_service
 from netconsole.services.h3c_command_template import (
@@ -104,6 +105,46 @@ def test_task_endpoints_reject_stale_site_before_dispatch(runtime):
     assert client.get(root + "/unknown/result?expected_site=other").status_code == 409
     assert client.post(root + "/unknown/exports?format=csv&expected_site=other").status_code == 409
     assert not adapter.jobs
+
+
+def test_result_groups_follow_current_inventory_within_task_site(runtime):
+    client, adapter, sw_a, sw_b = runtime
+    paths = client.app.state.device_task_application_service.paths
+    group_repo = DeviceGroupRepository(Database(paths.site_db_path("demo")), "demo")
+    group = group_repo.create("车站 / 一区")
+    other_database = Database(paths.site_db_path("other"))
+    other_database.initialize()
+    other_group = DeviceGroupRepository(other_database, "other").create("异局点分组")
+    DeviceRepository(other_database).create(Device(
+        device_uuid=sw_a.device_uuid, name=sw_a.name,
+        primary_address=sw_a.primary_address, group_id=other_group.id,
+    ))
+    task = client.post("/device-operations/tasks", json={
+        "kind": "version", "device_uuids": [sw_a.device_uuid, sw_b.device_uuid],
+    }).json()["task_id"]
+    adapter.complete(task, {"items": [
+        {"device_uuid": sw_a.device_uuid, "status": "success"},
+        {"device_uuid": sw_b.device_uuid, "status": "success"},
+        {"device_uuid": "removed", "status": "failed", "current_device_group": {"id": 20, "name": "旧记录"}},
+    ]})
+    url = f"/device-operations/tasks/{task}/result?expected_site=demo"
+    rows = client.get(url).json()["items"]
+    assert rows[0]["current_device_group"] == {"id": None, "name": ""}
+    assert rows[1]["current_device_group"] == {"id": None, "name": ""}
+    assert rows[2]["current_device_group"] is None
+    assert rows[0]["management_address"] == sw_a.primary_address
+
+    devices = DeviceRepository(group_repo.database)
+    sw_a.group_id = group.id
+    devices.update(sw_a)
+    assert client.get(url).json()["items"][0]["current_device_group"] == {
+        "id": group.id, "name": "车站 / 一区",
+    }
+    group_repo.rename(group.id, "车站 / 二区")
+    assert client.get(url).json()["items"][0]["current_device_group"]["name"] == "车站 / 二区"
+    client.app.state.device_management_service.current_site_id = lambda: "other"
+    assert client.get(url).status_code == 409
+    assert client.get(f"/device-operations/tasks/{task}/result?expected_site=other").status_code == 404
 
 
 def test_local_snapshot_tasks_resolve_current_site_device_and_latest_snapshot(runtime):
@@ -252,7 +293,11 @@ def test_task_executes_registered_worker_and_retries_failed_device(runtime, monk
     assert progress[-1][2]["success_count"] == 1
     assert progress[-1][2]["failed_count"] == 1
     adapter.complete(task_id, result)
-    assert client.get(f"/device-operations/tasks/{task_id}/result").json()["items"] == result["items"]
+    shown_items = client.get(f"/device-operations/tasks/{task_id}/result").json()["items"]
+    assert shown_items == [
+        {**item, "current_device_group": {"id": None, "name": ""}}
+        for item in result["items"]
+    ]
     response = client.post(f"/device-operations/tasks/{task_id}/retry")
     assert response.status_code == 202, response.text
     retry = adapter.jobs[response.json()["task_id"]]

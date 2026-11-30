@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from netconsole.core.database import Database
+from netconsole.repositories.device_group_repository import DeviceGroupRepository
 from netconsole.core.ap_optical_capability import (
     OPTICAL_NOT_APPLICABLE_REASON,
     OPTICAL_NOT_APPLICABLE_STATUS,
@@ -204,11 +205,16 @@ class AcManagementQueryService:
             return []
         with closing(self._connect(path)) as conn:
             rows = self._ac_rows(conn)
+        groups = DeviceGroupRepository(Database(path), site_id).current_groups_by_device_uuid(
+            {str(row["device_uuid"]) for row in rows}
+        )
         return [
             AcControllerDTO(
                 id=row["device_uuid"], name=row["name"], management_ip=row["primary_address"],
                 model=row["model"], software_version=row["software_version"],
                 updated_at=self._latest_text(row["summary"].get("updated_at"), row["summary"].get("collected_at")),
+                group_id=groups.get(row["device_uuid"], (None, ""))[0],
+                group_name=groups.get(row["device_uuid"], (None, ""))[1],
             )
             for row in rows
         ]

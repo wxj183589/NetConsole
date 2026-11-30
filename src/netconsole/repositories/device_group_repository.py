@@ -65,6 +65,31 @@ class DeviceGroupRepository:
             key=lambda group: device_group_sort_key(group.name),
         )
 
+    def current_groups_by_device_uuid(self, device_uuids: set[str]) -> dict[str, tuple[int | None, str]]:
+        keys = sorted(device_uuids)
+        groups: dict[str, tuple[int | None, str]] = {}
+        if not keys or not self.database.path.is_file():
+            return groups
+        with closing(self.database.connect_readonly()) as conn:
+            conn.execute("BEGIN")
+            for offset in range(0, len(keys), 900):
+                batch = keys[offset:offset + 900]
+                placeholders = ", ".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"""
+                    SELECT d.device_uuid, g.id AS group_id, g.name AS group_name
+                    FROM devices d
+                    LEFT JOIN device_groups g ON g.id = d.group_id AND g.site_id = ?
+                    WHERE d.device_uuid IN ({placeholders})
+                    """,
+                    (self.site_id, *batch),
+                )
+                groups.update(
+                    (row["device_uuid"], (row["group_id"], row["group_name"] or ""))
+                    for row in rows
+                )
+        return groups
+
     def get(self, group_id: int) -> DeviceGroup:
         with closing(self.database.connect()) as conn:
             row = conn.execute("SELECT * FROM device_groups WHERE id = ? AND site_id = ?", (group_id, self.site_id)).fetchone()
