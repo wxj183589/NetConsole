@@ -1,14 +1,24 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { Search } from '@element-plus/icons-vue'
 import { listDevices } from '../../api/deviceManagement'
+import { apiErrorDetail } from '../../api/client'
 import { t } from '../../i18n/runtime'
 import { usePageLoad } from '../../composables/usePageLoad'
 import type { DevicePage } from '../../types/deviceManagement'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
 const searchInput = ref('')
-const { data: result, state, showSkeleton, load: requestPage, clear } = usePageLoad<DevicePage>(page => !page.items.length)
+const { data: result, state, error, showSkeleton, load: requestPage, clear } = usePageLoad<DevicePage>(page => !page.items.length)
+const loadErrorTitle = computed(() => {
+  const detail = apiErrorDetail(error.value)
+  if (detail.status === 401 || detail.status === 403) return t('device_archive.load_denied', '当前账号无权读取设备档案')
+  if (['REQUEST_TIMEOUT', 'RAW_QUERY_TIMEOUT'].includes(detail.code)) return t('device_archive.load_timeout', '读取设备档案超时')
+  if (['BACKEND_CONNECTION_INTERRUPTED', 'BACKEND_RESTARTED', 'CONNECTION_RESET'].includes(detail.code)) {
+    return t('device_archive.load_offline', '无法连接设备档案服务')
+  }
+  return t('device_archive.load_failed', '设备档案列表加载失败')
+})
 const pageSize = 30
 let search = ''
 let requestedPage = 1
@@ -45,7 +55,7 @@ onUnmounted(() => {
       <el-input v-model="searchInput" :prefix-icon="Search" clearable :aria-label="t('device_archive.search', '搜索设备')" :placeholder="t('device_archive.search', '搜索设备')" @clear="submitSearch" />
       <el-button native-type="submit">{{ t('device_archive.search_action', '搜索') }}</el-button>
     </form>
-    <el-alert v-if="state === 'ERROR'" type="error" :closable="false" :title="t('device_archive.load_failed', '设备档案列表加载失败')">
+    <el-alert v-if="state === 'ERROR'" type="error" :closable="false" :title="loadErrorTitle">
       <el-button size="small" @click="load(requestedPage)">{{ t('common.retry', '重试') }}</el-button>
     </el-alert>
     <el-skeleton v-if="showSkeleton" :rows="6" />

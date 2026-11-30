@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import EngineeringContextPanel from '../../components/rail-transit/EngineeringContextPanel.vue'
 import { t } from '../../i18n/runtime'
+import { usePageLoad } from '../../composables/usePageLoad'
+import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
 import {
   getWirelessDashboard,
@@ -31,7 +33,8 @@ const stationId = ref(String(route.query.station_id || ''))
 const sectionId = ref('')
 const projectId = ref('')
 const contextDevice = ref('')
-const data = ref<WirelessDashboard | null>(null)
+const { data: initialData, state: loadState, error: loadError, showSkeleton, load, clear } = usePageLoad<WirelessDashboard>(() => false)
+const data = ref<WirelessDashboard>()
 const loading = ref(false)
 const contexts = computed(() => Object.values(data.value?.engineering_contexts || {}))
 const matchingContexts = computed(() => contexts.value.filter(c => c.available && !['conflict', 'stale', 'unavailable'].includes(c.affiliation_status)
@@ -63,8 +66,9 @@ const selectedContext = computed(() => matchingContexts.value.find(c => (c.devic
 const error = ref('')
 const failureCount = ref(0)
 const lastRefreshAt = ref('')
-const due = { infrastructure: 0, mesh: 0, alerts: 0, freshness: 0, analysis: 0 }
+const due = { infrastructure: 0, mesh: 0, alerts: 0, freshness: 0, analysis: 0, context: 0 }
 let timer: ReturnType<typeof setTimeout> | undefined
+let scope: AbortController | undefined
 
 function dashboardColumn<Row extends object>(
   key: string,
@@ -141,51 +145,78 @@ function mrRole(row: { mrs: MrCommunicationStatus[] }, role: string): MrCommunic
 }
 function schedule(): void {
   clearTimeout(timer)
-  if (document.visibilityState !== 'visible') return
+  if (!scope || document.visibilityState !== 'visible') return
   const interval = failureCount.value >= 3 ? 30_000 : active.value ? 2_000 : 10_000
-  timer = setTimeout(() => void refreshSections(), interval)
+  timer = setTimeout(() => void (data.value ? refreshSections() : initialLoad()), interval)
 }
 async function initialLoad(): Promise<void> {
-  if (loading.value) return
+  const current = scope
+  if (!current || loading.value) return
   loading.value = true
+  error.value = ''
   try {
-    data.value = await getWirelessDashboard()
-    error.value = ''
+    await load('dashboard', getWirelessDashboard)
+    if (scope !== current) return
+    if (loadState.value === 'ERROR') {
+      failureCount.value += 1
+      error.value = loadError.value instanceof Error ? loadError.value.message : '无线看板加载失败'
+      return
+    }
+    data.value = initialData.value
     failureCount.value = 0
     lastRefreshAt.value = new Date().toISOString()
     const now = Date.now()
     due.infrastructure = now + 30_000; due.mesh = now + 5_000; due.alerts = now + 5_000; due.freshness = now + 5_000; due.analysis = now + 30_000
-  } catch (reason) {
-    failureCount.value += 1
-    error.value = reason instanceof Error ? reason.message : '无线看板加载失败'
+    due.context = now + 30_000
   } finally {
-    loading.value = false
-    schedule()
+    if (scope === current) {
+      loading.value = false
+      schedule()
+    }
   }
 }
 async function refreshSections(): Promise<void> {
-  if (loading.value || document.visibilityState !== 'visible' || !data.value) return schedule()
+  const current = scope
+  const snapshot = data.value
+  if (!current || loading.value || document.visibilityState !== 'visible' || !snapshot) return schedule()
+  const { signal } = current
   loading.value = true
   const now = Date.now()
   try {
     const requests: Array<{ label: string; request: Promise<void> }> = [
-      { label: t('engineering.context', '工程上下文'), request: getWirelessDashboard().then(value => {
-        data.value!.engineering_contexts = value.engineering_contexts
-        data.value!.engineering_context_status = value.engineering_context_status
-        data.value!.engineering_revision = value.engineering_revision
-      }) },
-      { label: '汇总指标', request: getWirelessDashboardSummary().then((value) => { data.value!.summary = value }) },
-      { label: '列车通信', request: getWirelessDashboardTrains().then((value) => { data.value!.trains = value }) },
-      { label: '最近任务与会话', request: getWirelessDashboardRecentOperations().then((value) => { data.value!.recent_operations = value }) },
+      { label: '汇总指标', request: getWirelessDashboardSummary(signal).then((value) => { snapshot.summary = value }) },
+      { label: '列车通信', request: getWirelessDashboardTrains(signal).then((value) => { snapshot.trains = value }) },
+      { label: '最近任务与会话', request: getWirelessDashboardRecentOperations(signal).then((value) => { snapshot.recent_operations = value }) },
     ]
-    if (now >= due.infrastructure || now >= due.mesh) requests.push({ label: '基础设施与 Mesh-Link', request: getWirelessDashboardInfrastructure().then((value) => {
-      if (now >= due.infrastructure) { data.value!.infrastructure.ac = value.ac; data.value!.infrastructure.optical_anomalies = value.optical_anomalies; due.infrastructure = now + 30_000 }
-      if (now >= due.mesh) { data.value!.infrastructure.mesh_link = value.mesh_link; data.value!.infrastructure.current_links = value.current_links; due.mesh = now + 5_000 }
+    if (now >= due.context) requests.push({ label: t('engineering.context', '工程上下文'), request: getWirelessDashboard(signal).then(value => {
+        if (scope !== current) return
+        snapshot.engineering_contexts = value.engineering_contexts
+        snapshot.engineering_context_status = value.engineering_context_status
+        snapshot.engineering_revision = value.engineering_revision
+        due.context = now + 30_000
+      }) })
+    if (now >= due.infrastructure || now >= due.mesh) requests.push({ label: '基础设施与 Mesh-Link', request: getWirelessDashboardInfrastructure(signal).then((value) => {
+      if (scope !== current) return
+      if (now >= due.infrastructure) { snapshot.infrastructure.ac = value.ac; snapshot.infrastructure.optical_anomalies = value.optical_anomalies; due.infrastructure = now + 30_000 }
+      if (now >= due.mesh) { snapshot.infrastructure.mesh_link = value.mesh_link; snapshot.infrastructure.current_links = value.current_links; due.mesh = now + 5_000 }
     }) })
-    if (now >= due.alerts) requests.push({ label: '告警', request: getWirelessDashboardAlerts().then((value) => { data.value!.alerts = value; due.alerts = now + 5_000 }) })
-    if (now >= due.freshness) requests.push({ label: '数据时效', request: getWirelessDashboardFreshness().then((value) => { data.value!.freshness = value; due.freshness = now + 5_000 }) })
-    if (now >= due.analysis) requests.push({ label: 'Mesh 离线分析', request: getWirelessDashboardAnalysis().then((value) => { data.value!.analysis = value; due.analysis = now + 30_000 }) })
+    if (now >= due.alerts) requests.push({ label: '告警', request: getWirelessDashboardAlerts(signal).then((value) => {
+      if (scope !== current) return
+      snapshot.alerts = value
+      due.alerts = now + 5_000
+    }) })
+    if (now >= due.freshness) requests.push({ label: '数据时效', request: getWirelessDashboardFreshness(signal).then((value) => {
+      if (scope !== current) return
+      snapshot.freshness = value
+      due.freshness = now + 5_000
+    }) })
+    if (now >= due.analysis) requests.push({ label: 'Mesh 离线分析', request: getWirelessDashboardAnalysis(signal).then((value) => {
+      if (scope !== current) return
+      snapshot.analysis = value
+      due.analysis = now + 30_000
+    }) })
     const results = await Promise.allSettled(requests.map((item) => item.request))
+    if (scope !== current) return
     const failed = results.flatMap((result, index) => result.status === 'rejected'
       ? [`${requests[index]!.label}（${result.reason instanceof Error ? result.reason.message : '未知错误'}）`]
       : [])
@@ -200,27 +231,69 @@ async function refreshSections(): Promise<void> {
       ? `${successCount ? '部分看板数据刷新失败' : '看板刷新失败'}，已保留最后成功数据。失败项目：${failed.join('、')}`
       : ''
   } finally {
-    loading.value = false
-    schedule()
+    if (scope === current) {
+      loading.value = false
+      schedule()
+    }
   }
 }
 function handleVisibility(): void {
   clearTimeout(timer)
-  if (document.visibilityState === 'visible') void refreshSections()
+  if (document.visibilityState === 'visible') void (data.value ? refreshSections() : initialLoad())
 }
 function go(path: string): void { if (path) void router.push(path) }
 
-onMounted(() => { document.addEventListener('visibilitychange', handleVisibility); void initialLoad() })
-onBeforeUnmount(() => { document.removeEventListener('visibilitychange', handleVisibility); clearTimeout(timer) })
+function activate(): void {
+  if (scope) return
+  scope = new AbortController()
+  document.addEventListener('visibilitychange', handleVisibility)
+  void initialLoad()
+}
+
+function deactivate(): void {
+  scope?.abort()
+  scope = undefined
+  clear()
+  clearTimeout(timer)
+  loading.value = false
+  document.removeEventListener('visibilitychange', handleVisibility)
+}
+
+function resetSite(): void {
+  const wasActive = Boolean(scope)
+  deactivate()
+  data.value = undefined
+  error.value = ''
+  failureCount.value = 0
+  lastRefreshAt.value = ''
+  lineId.value = sectionId.value = projectId.value = contextDevice.value = ''
+  stationId.value = String(route.query.station_id || '')
+  if (wasActive) activate()
+}
+
+watch(() => route.query.station_id, station => { stationId.value = String(station || '') })
+onMounted(() => {
+  window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, resetSite)
+  activate()
+})
+onActivated(activate)
+onDeactivated(deactivate)
+onBeforeUnmount(() => {
+  window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, resetSite)
+  deactivate()
+})
 </script>
 
 <template>
   <section class="dashboard-page">
     <header class="page-heading">
       <h1>轨道交通无线综合看板</h1>
-      <div class="heading-actions"><el-tag type="info">只读聚合</el-tag><el-button :loading="loading" @click="initialLoad">刷新</el-button></div>
+      <div class="heading-actions"><el-button :loading="loading" @click="initialLoad">刷新</el-button></div>
     </header>
-    <el-alert v-if="error" :title="error" type="warning" show-icon :closable="false" />
+    <el-alert v-if="error" :title="error" type="warning" show-icon :closable="false">
+      <el-button size="small" @click="initialLoad">重试</el-button>
+    </el-alert>
+    <el-skeleton v-if="showSkeleton && !data" :rows="4" />
     <section class="panel" data-testid="wireless-engineering">
       <div class="source-strip">
         <strong>{{ t('engineering.scope', '工程范围') }}</strong>
@@ -234,7 +307,7 @@ onBeforeUnmount(() => { document.removeEventListener('visibilitychange', handleV
       <EngineeringContextPanel v-if="selectedContext" :context="selectedContext" />
       <el-tag v-else-if="data?.engineering_context_status && data.engineering_context_status !== 'current'" type="warning">{{ t(`engineering.${data.engineering_context_status}`, data.engineering_context_status) }}</el-tag>
     </section>
-    <div class="source-strip"><span>局点：{{ data?.summary.site_name || '无数据' }}</span><span>数据版本：{{ data?.summary.data_version || '无数据' }}</span><span>最近刷新：{{ formatTime(lastRefreshAt) }}</span><span>{{ active ? '活动态 2 秒' : '静态 10 秒' }} · 连续失败 3 次后 30 秒</span></div>
+    <div class="source-strip"><span>局点：{{ data?.summary.site_name || '无数据' }}</span><span>数据版本：{{ data?.summary.data_version || '无数据' }}</span><span>最近刷新：{{ formatTime(lastRefreshAt) }}</span></div>
 
     <div class="summary-grid">
       <article v-for="card in summaryCards" :key="card[0]" :class="['metric-card', card[2]]"><span>{{ card[0] }}</span><strong>{{ card[1] }}</strong></article>
