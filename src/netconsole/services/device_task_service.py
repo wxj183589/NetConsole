@@ -632,19 +632,27 @@ def _collect_device(
         }
 
     def execute(connection, target):
-        responses: dict[str, str] = {}
+        responses: list[tuple[str, str]] = []
         command_timeout = max(5, min(120, int(context.params.get("command_timeout") or 40)))
-        for command in commands:
+        for index, command in enumerate(commands):
             context.check_cancelled()
-            response = safe_send_command_with_paging(
-                connection, command, encoding=target.encoding,
-                command_timeout=command_timeout, idle_timeout=min(10, command_timeout / 2),
-                max_pages=32, max_output_bytes=128_000, cancel_check=context.should_cancel,
-            ).output
-            responses[command] = response.strip()
-        return responses
+            try:
+                response = safe_send_command_with_paging(
+                    connection, command, encoding=target.encoding,
+                    command_timeout=command_timeout, idle_timeout=min(10, command_timeout / 2),
+                    max_pages=32, max_output_bytes=128_000, cancel_check=context.should_cancel,
+                ).output
+            except BackgroundTaskCancelled:
+                raise
+            except Exception as exc:
+                context.check_cancelled()
+                if not responses:
+                    raise
+                return responses, index, redact_web_task_text(sanitize_sensitive_text(str(exc), device))[:512]
+            responses.append((command, response.strip()))
+        return responses, None, ""
 
-    responses = run_netmiko_with_retry(
+    responses, interrupted_at, interruption = run_netmiko_with_retry(
         device, execute, paths=context.paths, site_id=site,
         check_cancelled=context.check_cancelled,
     )
@@ -652,7 +660,7 @@ def _collect_device(
     command_results = []
     usable = {}
     failures = []
-    for command, response in responses.items():
+    for command, response in responses:
         output = redact_web_task_text(sanitize_sensitive_text(response, device))[:4096]
         rejected = device_cli_output_is_unsupported(device, response) or any(
             line.strip().casefold().startswith(CLI_FAILURE_MARKERS) for line in response.splitlines()
@@ -667,6 +675,12 @@ def _collect_device(
             command_status = "success"
             usable[command] = response
         command_results.append({"command": command, "status": command_status, "output": output})
+    if interrupted_at is not None:
+        interrupted_command = commands[interrupted_at]
+        failures.append(f"{interrupted_command}：{interruption or '设备命令执行中断'}")
+        command_results.append({"command": interrupted_command, "status": "failed", "output": ""})
+        for command in commands[interrupted_at + 1:]:
+            command_results.append({"command": command, "status": "unavailable", "output": ""})
 
     details = {"command_results": command_results}
     if kind == "lldp":
