@@ -20,7 +20,8 @@ const error = ref('')
 const busy = ref(false)
 const exporting = ref(false)
 const userSelectedExport = useUserSelectedExport()
-const hasRetry = computed(() => items.value.some((item) => item.status === 'failed'))
+const hasRetry = computed(() => !generatedConfig.value && items.value.some((item) => item.status === 'failed'))
+const canSaveGeneratedConfig = computed(() => generatedConfig.value && lifecycle.value === 'SUCCEEDED')
 function resultSummary(item: DeviceExecution): string {
   if (item.status === 'success') return '执行完成'
   if (item.status === 'partial') return '部分操作未取得结果'
@@ -84,6 +85,7 @@ const resultExportActions = {
 
 async function exportResults(format: keyof typeof resultExportActions): Promise<void> {
   if (exporting.value || busy.value || !resultSite || resultSite !== activeSiteContext.value?.siteId) return
+  if (format === 'txt' && !canSaveGeneratedConfig.value) return
   const taskId = props.taskId
   const site = resultSite
   exporting.value = true
@@ -110,6 +112,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
   busy.value = false
   error.value = ''
   items.value = []
+  lifecycle.value = undefined
   generatedConfig.value = false
   if (visible && id) void load()
 }, { immediate: true })
@@ -134,7 +137,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
               <span>{{ resultSummary(item) }}</span>
             </span>
           </template>
-          <el-button v-if="item.status === 'failed' && isFeatureEnabled('module.devices')" :disabled="busy" @click="retry(item.device_uuid)">重试此设备</el-button>
+          <el-button v-if="hasRetry && item.status === 'failed' && isFeatureEnabled('module.devices')" :disabled="busy" @click="retry(item.device_uuid)">重试此设备</el-button>
           <details v-if="item.message || item.warning_message">
             <summary>错误与告警详情</summary>
             <pre>{{ [item.message, item.warning_message].filter(Boolean).join('\n') }}</pre>
@@ -158,7 +161,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
             <template v-if="item.record_count !== undefined"><dt>采集记录</dt><dd>{{ item.record_count }}</dd></template>
             <template v-if="item.ac_time"><dt>AC 时间</dt><dd>{{ item.ac_time }}</dd></template>
           </dl>
-          <template v-for="line in item.command_results" :key="line.command">
+          <template v-for="(line, attempt) in item.command_results" :key="attempt">
             <h4>{{ line.command }} · {{ commandLabels[line.status] || line.status }}</h4>
             <pre v-if="line.output">{{ line.output }}</pre>
           </template>
@@ -175,7 +178,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
       <div class="actions">
         <RouterLink v-if="isFeatureEnabled('module.logs')" :to="{ name: 'logs', query: { tab: 'task-logs', task_id: taskId } }" @click="open = false">任务日志</RouterLink>
         <el-button @click="load">刷新结果</el-button>
-        <el-button v-if="generatedConfig" :disabled="!items.length || busy" :loading="exporting" @click="exportResults('txt')">另存待审阅配置</el-button>
+        <el-button v-if="generatedConfig" :disabled="!canSaveGeneratedConfig || busy" :loading="exporting" @click="exportResults('txt')">另存待审阅配置</el-button>
         <el-dropdown v-else :disabled="!items.length || busy || exporting" @command="exportResults">
           <el-button :disabled="!items.length || busy" :loading="exporting">导出结果</el-button>
           <template #dropdown>

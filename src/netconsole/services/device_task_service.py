@@ -516,14 +516,19 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
                 "upgrade_status": result.status, "previous_version": result.previous_version,
                 "software_version": result.current_version, "image_sha256": digest,
             }
-        if kind == "config_generate":
-            return {**item, "status": "success"}
-        if not is_current_debug_device(device):
+        if kind != "config_generate" and not is_current_debug_device(device):
             return {**item, "status": "skipped", "message": "当前设备不参与收集"}
         stored = facts.get_device_fact(device_uuid) or {}
         platform = identify_device_platform(
             vendor=device.vendor_key, device_type=device.device_type, software_version=stored.get("software_version"),
         )
+        allowed_roles = context.params.get("template", {}).get("device_roles", [])
+        if kind == "config_generate":
+            if device.vendor_key != "h3c" or platform.platform != "comware":
+                return {**item, "status": "skipped", "message": "配置模板仅适用于 H3C Comware 设备"}
+            if allowed_roles and platform.role not in allowed_roles:
+                return {**item, "status": "skipped", "message": "设备类型不在模板适用范围内"}
+            return {**item, "status": "success"}
         support = resolve_device_collection_support(
             device, DEVICE_INVENTORY_OPERATION_ID, platform_facts=platform, paths=context.paths,
         )
@@ -533,7 +538,6 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
             return {**item, "status": "skipped", "message": "该采集面向交换机"}
         if kind in {"wireless", "mesh"} and platform.role != "wireless_controller":
             return {**item, "status": "skipped", "message": "无线与 MESH 采集需要 H3C 无线控制器，FIT-AP 独立采集尚未适配"}
-        allowed_roles = context.params.get("template", {}).get("device_roles", [])
         if allowed_roles and platform.role not in allowed_roles:
             return {**item, "status": "skipped", "message": "设备类型不在模板适用范围内"}
         started = monotonic()
@@ -616,7 +620,9 @@ def _collect_device(
     if kind == "optical":
         from netconsole.services.h3c_optical_refresh_service import refresh_h3c_device_optical
 
-        output = refresh_h3c_device_optical(device, site, repository=facts, paths=context.paths)
+        output = refresh_h3c_device_optical(
+            device, site, repository=facts, paths=context.paths, check_cancelled=context.check_cancelled,
+        )
         context.check_cancelled()
         records = [
             {key: row[key] for key in ("interface_name", "module_type", "rx_power_dbm", "tx_power_dbm", "collected_at") if key in row}

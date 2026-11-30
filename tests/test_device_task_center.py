@@ -751,6 +751,54 @@ def test_configuration_generation_freezes_preview_without_connecting(runtime, mo
     assert path.read_text(encoding="utf-8") == "sysname review-switch\n"
 
 
+@pytest.mark.parametrize(("include_compatible", "outcome"), [
+    (True, "PARTIAL_SUCCESS"),
+    (False, "NO_EFFECTIVE_TARGET"),
+])
+def test_configuration_generation_respects_template_platform_and_roles(
+    runtime, monkeypatch, include_compatible, outcome,
+):
+    client, adapter, switch, _ = runtime
+    service = client.app.state.device_task_application_service
+    repository = DeviceRepository(Database(service.paths.site_db_path("demo")))
+    wrong_vendor = repository.create(Device(
+        name="Huawei switch", primary_address="192.0.2.3", device_type="SW", device_vendor="Huawei",
+    ))
+    wrong_role = repository.create(Device(
+        name="H3C AC", primary_address="192.0.2.4", device_type="AC", device_vendor="H3C",
+    ))
+    saved = client.post("/device-operations/templates?offline_configuration=true", json={
+        "name": "交换机配置草稿", "source": "sysname review-switch",
+        "command_type": "configuration_change", "device_roles": ["switch"],
+    })
+    assert saved.status_code == 201, saved.text
+    selection = {"template_id": saved.json()["template_id"], "version": 1, "values": {}}
+    preview = client.post("/device-operations/templates/saved-preview", json=selection)
+    assert preview.status_code == 200, preview.text
+    targets = [switch.device_uuid] if include_compatible else []
+    response = client.post("/device-operations/tasks", json={
+        "kind": "config_generate",
+        "device_uuids": [*targets, wrong_vendor.device_uuid, wrong_role.device_uuid],
+        "saved_template": {**selection, "preview_digest": preview.json()["preview_digest"]},
+    })
+    assert response.status_code == 202, response.text
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Offline configuration generation must not connect to devices")
+
+    monkeypatch.setattr(device_task_service, "_collect_device", unexpected)
+    job = adapter.jobs[response.json()["task_id"]]
+    result = get_handler(job.task_type)(JobContext.from_job(job))
+    assert result["business_status"] == outcome
+    assert result["success"] == int(include_compatible)
+    assert result["skipped"] == 2
+    wrong_vendor_result, wrong_role_result = result["items"][-2:]
+    assert wrong_vendor_result["device_uuid"] == wrong_vendor.device_uuid
+    assert wrong_vendor_result["message"] == "配置模板仅适用于 H3C Comware 设备"
+    assert wrong_role_result["device_uuid"] == wrong_role.device_uuid
+    assert wrong_role_result["message"] == "设备类型不在模板适用范围内"
+
+
 def test_saved_template_allows_configuration_preview_only(runtime):
     from netconsole.services.command_template_library import CommandTemplateDefinition
 

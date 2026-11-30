@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,7 @@ from netconsole.parsers.h3c.transceiver_parser import parse_transceiver_diagnosi
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.services import command_guard, netmiko_connection
 from netconsole.services.h3c_collect_service import CommandResult
+from netconsole.services.job_center.job_context import BackgroundTaskCancelled
 from netconsole.services.netmiko_connection import build_netmiko_params, choose_connection_target, safe_send_command, sanitize_sensitive_text
 from netconsole.utils.text_encoding import clean_h3c_device_text
 
@@ -53,7 +55,11 @@ def refresh_h3c_device_optical(
     site_name: str,
     repository: DeviceFactRepository | None = None,
     paths: PathResolver | None = None,
+    *,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> OpticalRefreshResult:
+    if check_cancelled is not None:
+        check_cancelled()
     paths = paths or PathResolver()
     repository = repository or DeviceFactRepository(Database(paths.site_db_path(site_name)))
     device.ensure_device_uuid()
@@ -100,11 +106,15 @@ def refresh_h3c_device_optical(
             connection = netmiko_connection.ConnectHandler(**build_netmiko_params(target))
         outputs: dict[str, str] = {}
         for command in OPTICAL_REFRESH_COMMANDS:
+            if check_cancelled is not None:
+                check_cancelled()
             result = _run_command(connection, command, device, collect_run_uuid)
             command_results.append(result)
             if result.success:
                 outputs[command] = result.output
         _write_raw_files(raw_log_file, commands_file, device, target.protocol, collect_run_uuid, command_results)
+        if check_cancelled is not None:
+            check_cancelled()
         write_result = _parse_and_write(repository, device, collect_run_uuid, relative_raw_log_path, outputs)
         error_message = _command_error_summary(command_results) or "; ".join(write_result["parse_errors"])
         status = "partial_success" if error_message else "success"
@@ -134,6 +144,9 @@ def refresh_h3c_device_optical(
             error_message or None,
             command_results,
         )
+    except BackgroundTaskCancelled:
+        repository.update_collect_run_status(collect_run_uuid, "cancelled", error_message="光模块采集已取消")
+        raise
     except Exception as exc:
         message = sanitize_sensitive_text(str(exc), device)
         _write_raw_files(raw_log_file, commands_file, device, target.protocol if target else "", collect_run_uuid, command_results, fatal_error=message)

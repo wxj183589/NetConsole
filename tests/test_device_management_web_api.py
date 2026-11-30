@@ -4522,7 +4522,8 @@ def test_device_optical_refresh_handler_uses_formal_service(
     _client, service, _adapter, _devices, _facts, mr, _sw = _fixture(tmp_path)
     calls: list[str] = []
 
-    def fake_refresh(device: Device, site: str, *, repository, paths):
+    def fake_refresh(device: Device, site: str, *, repository, paths, check_cancelled):
+        check_cancelled()
         calls.append(str(device.device_uuid))
         assert site == "demo"
         assert repository is not None

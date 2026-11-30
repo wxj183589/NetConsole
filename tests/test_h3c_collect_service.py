@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from netconsole.models.device import Device
@@ -10,6 +12,7 @@ from netconsole.services import h3c_optical_refresh_service
 from netconsole.services.device_command_profile_service import default_device_inventory_profile
 from netconsole.services.h3c_collect_service import collect_h3c_device_details
 from netconsole.services.h3c_optical_refresh_service import OPTICAL_REFRESH_COMMANDS, refresh_h3c_device_optical
+from netconsole.services.job_center.job_context import BackgroundTaskCancelled
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "h3c"
@@ -969,6 +972,37 @@ def test_optical_refresh_service_runs_three_commands_and_writes_interfaces_optic
     assert optical["module_serial_number"] == "KEEP-SN-001"
     assert optical["module_model"] == "SFP-GE-LX-SM1310"
     assert repository.get_latest_raw_log_path(str(device.device_uuid)) is None
+
+
+@pytest.mark.parametrize("cancel_after", [1, len(OPTICAL_REFRESH_COMMANDS)])
+def test_optical_refresh_cancel_stops_queries_and_preserves_facts(monkeypatch, tmp_path, cancel_after):
+    connection = FakeConnection()
+    monkeypatch.setattr(h3c_optical_refresh_service.netmiko_connection, "ConnectHandler", lambda **kwargs: connection)
+    repository = make_repository(tmp_path)
+    device = make_device()
+    run_ids = []
+    create_run = repository.create_collect_run
+
+    def capture_run(data):
+        run_ids.append(data["collect_run_uuid"])
+        return create_run(data)
+
+    def check_cancelled():
+        if len(connection.commands) == cancel_after:
+            raise BackgroundTaskCancelled("test cancelled")
+
+    monkeypatch.setattr(repository, "create_collect_run", capture_run)
+    with pytest.raises(BackgroundTaskCancelled, match="test cancelled"):
+        refresh_h3c_device_optical(
+            device, "demo", repository=repository, paths=make_paths(tmp_path),
+            check_cancelled=check_cancelled,
+        )
+
+    assert connection.commands == list(OPTICAL_REFRESH_COMMANDS[:cancel_after])
+    assert connection.disconnected
+    assert repository.get_collect_run(run_ids[0])["status"] == "cancelled"
+    assert repository.list_device_interfaces(device.device_uuid) == []
+    assert repository.list_optical_modules(device.device_uuid) == []
 
 
 def test_optical_refresh_clears_stale_module_identity_when_module_is_absent():
