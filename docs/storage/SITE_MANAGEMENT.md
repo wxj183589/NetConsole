@@ -6,7 +6,9 @@
 
 Electron 重启传递稳定 `site_id`，Backend 启动时先通过 Registry 解析到实际目录名；所有 Repository、任务和历史数据继续使用原局点目录。这样局点 ID 与 Windows/中文目录名可以安全分离。
 
-普通 Production 启动不调用维护态 Production Allowlist。它同时兼容 `application.json` 与 legacy `app.json` 的 `active_site_id/current_site`，缺少 bootstrap 时仅在 Registry 唯一时恢复；多个局点无唯一引用、配置冲突、Registry/path guard 失败或 `devices.db` 缺失/损坏均停止启动并保留原数据。维护 Allowlist 与高风险写入能力仍由维护命令单独执行。
+普通 Production 启动通过 Registry 校验活动局点，同时兼容 `application.json` 与历史 `app.json` 的 `active_site_id/current_site`。`sites/` 内的 ZIP、文本、备份等普通文件不参与扫描，已有 Registry 时只使用已登记局点，保留未登记目录。链接、重解析点、路径越界、设备库损坏或局点作用域不一致仍会阻止对应的启动路径。
+
+活动引用过期、存在歧义或设备库不可用时，Electron 提供局点选择。候选来自 Registry，且设备数据库通过只读完整性校验和局点作用域校验。用户选择后，Backend 复验目标，安全启动通过后才更新活动局点引用。取消、无可用候选或配置路径不安全时，可打开数据目录作人工恢复。此流程保留原始数据库、未登记内容和备份。维护 Allowlist 与高风险写入能力由维护命令单独执行。
 
 新建流程为：校验 ID/名称、创建 staging、初始化必要数据库和默认设备组、写 `site_meta.json`、执行 SQLite `quick_check`、原子发布、注册 Registry。失败清理 staging，不改变当前局点。
 

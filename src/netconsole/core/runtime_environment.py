@@ -4,6 +4,7 @@ import os
 import sys
 import json
 import sqlite3
+import stat
 import uuid
 from dataclasses import asdict
 from pathlib import Path
@@ -353,7 +354,15 @@ def _validate_existing_development_sites(root: Path) -> None:
     if not sites.is_dir() or sites.is_symlink():
         raise RuntimeError("开发数据根 sites 目录不可安全读取")
     for site in sites.iterdir():
-        if site.is_symlink() or not site.is_dir():
+        metadata = site.lstat()
+        is_link = site.is_symlink() or bool(
+            getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
+        if is_link:
+            raise RuntimeError(f"开发数据根存在不可验证的局点项：{site.name}")
+        if stat.S_ISREG(metadata.st_mode):
+            continue
+        if not stat.S_ISDIR(metadata.st_mode):
             raise RuntimeError(f"开发数据根存在不可验证的局点项：{site.name}")
         database = site / "db" / "devices.db"
         if not database.exists():

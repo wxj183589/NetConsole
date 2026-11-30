@@ -29,6 +29,7 @@ from netconsole.core.runtime_environment import (
     write_data_environment,
 )
 from netconsole.services.ap_identity import ApIdentityQueryService
+from netconsole.repositories.device_group_repository import DeviceGroupRepository
 from netconsole.services.production_database_maintenance import (
     ProductionMaintenanceError,
 )
@@ -336,6 +337,117 @@ def test_production_startup_accepts_legacy_app_config_fallback(
     monkeypatch.setattr(backend_main, "_recover_orphaned_collect_runs", lambda *_args, **_kwargs: [])
 
     assert backend_main._current_site_name(PathResolver(data_root=root)) == "sxl1"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_startup_ignores_regular_site_files(tmp_path: Path, legacy: bool) -> None:
+    root = tmp_path / "site-attachments"
+    if legacy:
+        (root / "config").mkdir(parents=True)
+        config = root / "config" / "app.json"
+    else:
+        _registry(root, site_id="line-a")
+        config = root / "config" / "application.json"
+        _database(root, "unregistered-backup")
+    _database(root, "line-a")
+    config.write_text(json.dumps({"current_site": "line-a"}), encoding="utf-8")
+    paths = PathResolver(data_root=root)
+    (paths.sites_dir / "unregistered-empty").mkdir()
+    attachments = {}
+    for name in ("hz110.zip", "backup.zip", "readme.txt", "local.json", "archive.log"):
+        attachments[name] = name.encode("utf-8")
+        (paths.sites_dir / name).write_bytes(attachments[name])
+
+    assert backend_main._production_startup_site(paths).site_id == "line-a"
+    assert [item.site_id for item in backend_main.SiteRegistryRepository(paths).list()] == ["line-a"]
+    assert (paths.sites_dir / "unregistered-empty").is_dir()
+    assert {name: (paths.sites_dir / name).read_bytes() for name in attachments} == attachments
+
+
+@pytest.mark.parametrize("invalid_target", ["missing", "corrupt", "wrong-site"])
+def test_invalid_active_site_offers_only_verified_registered_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_target: str
+) -> None:
+    root = tmp_path / "active-recovery"
+    _registry_many(root, [("line-a", None), ("line-b", None)])
+    healthy_database = _database(root, "line-b")
+    unregistered_database = _database(root, "unregistered-backup")
+    rejected_database = root / "sites" / "line-a" / "db" / "devices.db"
+    if invalid_target == "corrupt":
+        rejected_database.parent.mkdir(parents=True)
+        rejected_database.write_bytes(b"corrupt but retained")
+    if invalid_target == "wrong-site":
+        _database(root, "line-a")
+        DeviceGroupRepository(Database(rejected_database), "other-site").create("Foreign scope")
+    path = root / "config" / "application.json"
+    path.write_text(json.dumps({"active_site_id": "line-a", "current_site": "line-a"}), encoding="utf-8")
+    before = path.read_bytes()
+    rejected_bytes = rejected_database.read_bytes() if rejected_database.is_file() else None
+    healthy_bytes = healthy_database.read_bytes()
+    unregistered_bytes = unregistered_database.read_bytes()
+    _production_patches(monkeypatch)
+    paths = PathResolver(data_root=root)
+    monkeypatch.setattr(backend_main, "_recover_orphaned_collect_runs", lambda *_args, **_kwargs: [])
+
+    with pytest.raises(backend_main.ActiveSiteStartupError) as caught:
+        backend_main._current_site_name(paths)
+    assert caught.value.recovery_sites == [{"site_id": "line-b", "display_name": "line-b"}]
+    assert path.read_bytes() == before
+    assert healthy_database.read_bytes() == healthy_bytes
+
+    monkeypatch.setenv("NETCONSOLE_ACTIVE_SITE_ID", "line-b")
+    monkeypatch.setenv("NETCONSOLE_ACTIVE_SITE_MODE", "authorized_switch")
+    assert backend_main._current_site_name(paths) == "line-b"
+    assert json.loads(path.read_text(encoding="utf-8"))["current_site"] == "line-b"
+    assert (rejected_database.read_bytes() if rejected_database.is_file() else None) == rejected_bytes
+    assert unregistered_database.read_bytes() == unregistered_bytes
+
+
+def test_unrecoverable_active_site_keeps_registry_and_does_not_create_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "unrecoverable-active-site"
+    registry = _registry(root, site_id="line-a")
+    before = registry.read_bytes()
+    path = root / "config" / "application.json"
+    path.write_text(json.dumps({"active_site_id": "removed"}), encoding="utf-8")
+    _production_patches(monkeypatch)
+
+    with pytest.raises(backend_main.ActiveSiteStartupError) as caught:
+        backend_main._current_site_name(PathResolver(data_root=root))
+
+    assert caught.value.recovery_sites == []
+    assert registry.read_bytes() == before
+    assert not list(root.glob("sites/*/db/devices.db"))
+
+
+def test_startup_rejects_registry_path_traversal(tmp_path: Path) -> None:
+    root = tmp_path / "unsafe-registry-root"
+    _registry(root, site_id="line-a", directory="../outside")
+
+    with pytest.raises(backend_main.ActiveSiteStartupError) as caught:
+        backend_main._production_startup_site(PathResolver(data_root=root))
+
+    assert caught.value.code == "ACTIVE_SITE_REGISTRY_INVALID"
+
+
+def test_startup_rejects_link_named_like_ordinary_attachment(tmp_path: Path) -> None:
+    root = tmp_path / "unsafe-site-attachment"
+    _registry(root, site_id="line-a")
+    _database(root, "line-a")
+    external = tmp_path / "external-file"
+    external.write_bytes(b"external")
+    paths = PathResolver(data_root=root)
+    try:
+        (paths.sites_dir / "hz110.zip").symlink_to(external)
+    except OSError as exc:
+        pytest.skip(f"symbolic links are unavailable: {exc}")
+
+    with pytest.raises(backend_main.ActiveSiteStartupError) as caught:
+        backend_main._production_startup_site(paths)
+
+    assert caught.value.code == "ACTIVE_SITE_REGISTRY_INVALID"
+    assert external.read_bytes() == b"external"
 
 
 def test_formal_application_config_wins_over_stale_legacy_app_config(

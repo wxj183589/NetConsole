@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
 import { DESKTOP_IPC, DESKTOP_SESSION_COOKIE, DESKTOP_SESSION_HEADER, type CloseToTrayState, type NativeActionResult, type RendererHostReport, type RendererRecoveryState, type RendererWorkloadReport, type SiteStorageRestartRequest, type TaskWindowContext, type WorkspaceWindowOpenRequest, type WorkspaceWindowSnapshot, type WorkspaceWindowStateResult } from '../shared/bridge'
-import { PythonBackendManager, type BackendRestartShutdown, type BackendRuntimeInfo } from './backend-manager'
+import { BackendActiveSiteStartupError, PythonBackendManager, type BackendRestartShutdown, type BackendRuntimeInfo } from './backend-manager'
 import { DailyRestartSchedule, DEFAULT_DAILY_RESTART, readDailyRestartResult } from './daily-restart'
 import { validateDailyRestartSettings } from '../shared/validation'
 import type { DailyRestartSettings } from '../shared/bridge'
@@ -638,7 +638,7 @@ async function startDesktop(): Promise<void> {
 
   try {
     startupProgressPage.update('backend.spawn_started')
-    const runtime = await backend.start()
+    const runtime = await startBackendWithSiteRecovery(backend, mainWindow, config.dataRoot)
     startupProgressPage.update('backend.health_ready')
     startupTimeline.mark('backend.health_ready')
     const finishTrayContextStage = startupTimeline.beginStage(
@@ -744,6 +744,40 @@ async function startDesktop(): Promise<void> {
       )
     }
     if (process.env.NETCONSOLE_ELECTRON_SMOKE_TEST === '1') requestExit(2)
+  }
+}
+
+async function startBackendWithSiteRecovery(
+  manager: PythonBackendManager,
+  window: BrowserWindow,
+  dataRoot: string,
+): Promise<BackendRuntimeInfo> {
+  try {
+    return await manager.start()
+  } catch (cause) {
+    if (!(cause instanceof BackendActiveSiteStartupError) || shuttingDown || window.isDestroyed()
+      || process.env.NETCONSOLE_ELECTRON_SMOKE_TEST === '1') throw cause
+
+    const candidates = cause.recoverySites
+    const options = await dialog.showMessageBox(window, {
+      type: 'warning',
+      title: 'NetConsole 数据恢复',
+      message: candidates.length ? '选择要启动的已登记局点' : '需要检查当前数据目录',
+      detail: cause.message,
+      buttons: ['取消', '打开数据目录', ...candidates.map(site => `${site.displayName} (${site.siteId})`)],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    })
+    const target = candidates[options.response - 2]
+    if (options.response === 1) {
+      const error = await shell.openPath(dataRoot)
+      if (error) logger('ELECTRON_SITE_RECOVERY_DIRECTORY_OPEN_FAILED', error)
+    }
+    if (!target || shuttingDown || window.isDestroyed()) throw cause
+    await manager.stop()
+    manager.configureStorage(dataRoot, target.siteId)
+    return manager.start()
   }
 }
 

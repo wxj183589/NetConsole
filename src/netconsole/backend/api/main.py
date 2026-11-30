@@ -6,9 +6,11 @@ import json
 import os
 import re
 import secrets
+import sqlite3
+import stat
 import sys
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
@@ -152,7 +154,7 @@ from netconsole.services.site_storage import (
     SiteRegistryRepository,
     SiteStorageError,
 )
-from netconsole.core.sqlite_utils import SqliteIntegrityError, check_sqlite_integrity
+from netconsole.core.sqlite_utils import SqliteIntegrityError
 from netconsole.services.storage_audit import StorageAuditService
 from netconsole.services.local_network_services.manager import LocalNetworkServiceManager
 from netconsole.services.network_tools.iperf_tool_service import find_iperf_tool
@@ -1717,6 +1719,7 @@ class ActiveSiteStartupError(RuntimeError):
         self.code = code
         self.data_root = data_root
         self.diagnostics = tuple(diagnostics)
+        self.recovery_sites: list[dict[str, str]] = []
         diagnostic_text = ""
         if self.diagnostics:
             diagnostic_text = "\n局点引用诊断：\n" + "\n".join(
@@ -1920,21 +1923,24 @@ def _startup_site_entries(paths: PathResolver) -> list[Path]:
             "ACTIVE_SITE_REGISTRY_INVALID",
             "sites 目录不可安全读取",
         )
-    entries = list(paths.sites_dir.iterdir())
-    for entry in entries:
+    directories: list[Path] = []
+    for entry in paths.sites_dir.iterdir():
         if _startup_path_is_link_or_reparse(entry):
             _raise_active_site_startup_error(
                 paths,
                 "ACTIVE_SITE_REGISTRY_INVALID",
                 f"sites 下存在符号链接或 Reparse Point：{entry.name}",
             )
-        if not entry.is_dir():
+        mode = entry.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            directories.append(entry)
+        elif not stat.S_ISREG(mode):
             _raise_active_site_startup_error(
                 paths,
                 "ACTIVE_SITE_REGISTRY_INVALID",
-                f"sites 下存在未登记的非目录项：{entry.name}",
+                f"sites 下存在特殊文件：{entry.name}",
             )
-    return entries
+    return directories
 
 
 def _strict_production_records(
@@ -1956,15 +1962,7 @@ def _strict_production_records(
             str(exc),
             cause=exc,
         )
-    entries = _startup_site_entries(paths)
-    roots = {record.root_path.resolve() for record in records}
-    unknown = [entry for entry in entries if entry.resolve() not in roots]
-    if unknown:
-        _raise_active_site_startup_error(
-            paths,
-            "ACTIVE_SITE_REGISTRY_INVALID",
-            f"存在未登记的局点目录：{unknown[0].name}",
-        )
+    _startup_site_entries(paths)
     return registry, records
 
 
@@ -1991,7 +1989,12 @@ def _recover_legacy_registry(
                 paths, exc.code, str(exc), cause=exc
             )
         return _strict_production_records(paths)
-    if len(entries) > 1 and not refs:
+    legacy_roots = set()
+    for entry in entries:
+        if not entry.name.startswith(".") and (entry / "db" / "devices.db").is_file():
+            _validate_startup_database(paths, SiteRecord(entry.name, entry.name, entry))
+            legacy_roots.add(entry)
+    if len(legacy_roots) > 1 and not refs:
         _raise_active_site_startup_error(
             paths,
             "ACTIVE_SITE_AMBIGUOUS",
@@ -2001,7 +2004,7 @@ def _recover_legacy_registry(
         # The legacy discovery path is used only when no Registry exists and
         # only after the direct-child inventory above has passed.  It upgrades
         # the unique/explicitly referenced legacy installation to the Registry.
-        registry.list()
+        registry.list(legacy_roots=legacy_roots)
     except SiteStorageError as exc:
         _raise_active_site_startup_error(
             paths, "ACTIVE_SITE_REGISTRY_INVALID", str(exc), cause=exc
@@ -2089,10 +2092,24 @@ def _validate_startup_database(paths: PathResolver, record: SiteRecord) -> Path:
             "ACTIVE_SITE_CONFIG_MISSING",
             f"当前局点目录不存在或不可安全读取：{record.site_id}",
         )
-    database_path = root / "db" / "devices.db"
+    database_dir = root / "db"
+    database_path = database_dir / "devices.db"
+    if any(
+        _startup_path_is_link_or_reparse(path)
+        for path in (
+            database_dir,
+            database_path,
+            database_dir / "devices.db-wal",
+            database_dir / "devices.db-shm",
+        )
+    ):
+        _raise_active_site_startup_error(
+            paths,
+            "ACTIVE_SITE_DATABASE_UNSAFE_PATH",
+            f"当前局点设备数据库路径存在符号链接或 Reparse Point：{record.site_id}",
+        )
     if (
         not database_path.is_file()
-        or _startup_path_is_link_or_reparse(database_path)
         or database_path.stat().st_size == 0
     ):
         _raise_active_site_startup_error(
@@ -2101,21 +2118,64 @@ def _validate_startup_database(paths: PathResolver, record: SiteRecord) -> Path:
             f"当前局点设备数据库不存在或为空：{record.site_id}",
         )
     try:
-        check = check_sqlite_integrity(database_path)
-    except SqliteIntegrityError as exc:
-        _raise_active_site_startup_error(
-            paths,
-            "ACTIVE_SITE_DATABASE_CORRUPT",
-            f"当前局点设备数据库无法读取：{record.site_id}",
-            cause=exc,
-        )
-    if not check:
+        with closing(sqlite3.connect(f"{database_path.as_uri()}?mode=ro", uri=True)) as conn:
+            integrity = conn.execute("PRAGMA quick_check").fetchone()
+            if not integrity or str(integrity[0]).casefold() != "ok":
+                raise SqliteIntegrityError("SQLite quick_check failed")
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('devices', 'device_groups')"
+                )
+            }
+            if "devices" not in tables:
+                _raise_active_site_startup_error(
+                    paths,
+                    "ACTIVE_SITE_DATABASE_UNAVAILABLE",
+                    f"当前局点设备数据库缺少可验证的业务表：{record.site_id}",
+                )
+            group_columns = (
+                {row[1] for row in conn.execute("PRAGMA table_info(device_groups)")}
+                if "device_groups" in tables
+                else set()
+            )
+            scopes = set()
+            if "site_id" in group_columns:
+                rows = conn.execute("SELECT DISTINCT site_id FROM device_groups WHERE site_id IS NOT NULL")
+                scopes = {str(row[0]).strip().casefold() for row in rows}
+    except (sqlite3.DatabaseError, SqliteIntegrityError) as exc:
         _raise_active_site_startup_error(
             paths,
             "ACTIVE_SITE_DATABASE_CORRUPT",
             f"当前局点设备数据库完整性检查失败：{record.site_id}",
+            cause=exc,
+        )
+    if scopes - {"", record.site_id.casefold(), root.name.casefold()}:
+        _raise_active_site_startup_error(
+            paths,
+            "ACTIVE_SITE_DATABASE_SITE_MISMATCH",
+            f"设备数据库的分组作用域与登记局点不一致：{record.site_id}",
         )
     return database_path
+
+
+def _registered_startup_recovery_sites(
+    paths: PathResolver, *, failed_site_id: str | None = None
+) -> list[dict[str, str]]:
+    try:
+        _, records = _strict_production_records(paths)
+    except ActiveSiteStartupError:
+        return []
+    candidates = []
+    for record in records:
+        if record.site_id == failed_site_id:
+            continue
+        try:
+            _validate_startup_database(paths, record)
+        except ActiveSiteStartupError:
+            continue
+        candidates.append({"site_id": record.site_id, "display_name": record.display_name})
+    return candidates
 
 
 def _production_startup_site(
@@ -2348,16 +2408,32 @@ def _current_site_name(
     *,
     startup_stage: Callable[[str], None] | None = None,
 ) -> str:
-    production = _paths_are_production(paths)
+    environment = getattr(paths, "data_environment", None)
+    registry = SiteRegistryRepository(paths)
+    persisted_development = (
+        getattr(environment, "mode", None) is DataEnvironmentMode.DEVELOPMENT
+        and (registry.path.exists() or _startup_path_is_link_or_reparse(registry.path))
+    )
     preferred = str(os.environ.get("NETCONSOLE_ACTIVE_SITE_ID") or "").strip()
-    if production:
-        startup_context = _production_startup_site(paths, preferred or None)
-        _initialize_active_site_database(
-            paths,
-            startup_context.site_name,
-            production_context=startup_context,
-            startup_stage=startup_stage,
-        )
+    if _paths_are_production(paths) or persisted_development:
+        startup_context = None
+        try:
+            startup_context = _production_startup_site(paths, preferred or None)
+            _initialize_active_site_database(
+                paths,
+                startup_context.site_name,
+                production_context=startup_context,
+                startup_stage=startup_stage,
+            )
+        except ActiveSiteStartupError as exc:
+            if (
+                str(os.environ.get("NETCONSOLE_ACTIVE_SITE_MODE") or "").strip().casefold() != "authorized_switch"
+                and exc.code not in {"ACTIVE_SITE_REGISTRY_INVALID", "ACTIVE_SITE_CONFIG_INVALID"}
+            ):
+                exc.recovery_sites = _registered_startup_recovery_sites(
+                    paths, failed_site_id=startup_context.site_id if startup_context else None
+                )
+            raise
         SiteManager(paths).set_current_site_reference(
             startup_context.site_name,
             site_id=startup_context.site_id,
@@ -2365,7 +2441,7 @@ def _current_site_name(
         return startup_context.site_name
     if preferred:
         try:
-            selected = SiteRegistryRepository(paths).resolve_directory_name(preferred)
+            selected = registry.resolve_directory_name(preferred)
             if paths.site_dir(selected).is_dir():
                 # Electron/bootstrap owns the stable identity at startup. Keep
                 # the legacy physical pointer in sync for older services while

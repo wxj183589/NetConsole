@@ -22,7 +22,7 @@ from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIO
 from websockets.exceptions import InvalidState
 from websockets.protocol import State
 
-from netconsole.backend.api.main import DESKTOP_SESSION_HEADER, create_app
+from netconsole.backend.api.main import ActiveSiteStartupError, DESKTOP_SESSION_HEADER, create_app
 from netconsole.core.backend_instance_lock import BackendInstanceLock
 from netconsole.core.paths import PathResolver
 from netconsole.core.performance_profiling import begin_request_profile, end_request_profile
@@ -312,6 +312,11 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                 {
                     "event": "netconsole.electron_backend.startup_failed",
                     "message": str(exc),
+                    **(
+                        {"active_site_recovery": exc.recovery_sites}
+                        if isinstance(exc, ActiveSiteStartupError)
+                        else {}
+                    ),
                 },
                 ensure_ascii=True,
                 separators=(",", ":"),

@@ -452,7 +452,8 @@ class SiteRegistryRepository:
         self.paths = paths
         self.path = paths.config_dir / _REGISTRY_NAME
 
-    def list(self) -> list[SiteRecord]:
+    def list(self, *, legacy_roots: set[Path] | None = None) -> list[SiteRecord]:
+        registry_exists = self.path.exists() or self.path.is_symlink()
         raw = self._load()
         records: dict[str, SiteRecord] = {}
         manager = SiteManager(self.paths)
@@ -491,14 +492,20 @@ class SiteRegistryRepository:
         discovered = False
         self.paths.sites_dir.mkdir(parents=True, exist_ok=True)
         used_names = {item.display_name.casefold() for item in records.values()}
-        for root in self.paths.sites_dir.iterdir():
-            if not root.is_dir() or root.is_symlink() or root.name.startswith("."):
+        candidates = () if registry_exists else self.paths.sites_dir.iterdir()
+        for root in candidates:
+            if (
+                (legacy_roots is not None and root not in legacy_roots)
+                or _is_reparse_or_symlink(root)
+                or not root.is_dir()
+                or root.name.startswith(".")
+            ):
                 continue
             resolved_root = root.resolve()
             if resolved_root.parent != self.paths.sites_dir.resolve():
                 continue
             database = resolved_root / "db" / "devices.db"
-            if not database.is_file() or database.is_symlink():
+            if _has_reparse_ancestor(database, stop=root) or not database.is_file():
                 continue
             try:
                 site_id = self._legacy_site_id(root.name, records)

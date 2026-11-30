@@ -166,6 +166,8 @@ def test_source_startup_recovers_metadata_only_after_existing_site_integrity_che
     monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(tmp_path))
     database = tmp_path / "sites" / "line-a" / "db" / "devices.db"
     database.parent.mkdir(parents=True)
+    attachment = tmp_path / "sites" / "hz110.zip"
+    attachment.write_bytes(b"user attachment")
     with sqlite3.connect(database) as connection:
         connection.execute("CREATE TABLE schema_metadata (key TEXT PRIMARY KEY, value TEXT)")
         from netconsole.core.database import CURRENT_SCHEMA_VERSION
@@ -181,6 +183,7 @@ def test_source_startup_recovers_metadata_only_after_existing_site_integrity_che
     assert info.mode is DataEnvironmentMode.DEVELOPMENT
     assert (tmp_path / "runtime_mode.json").is_file()
     assert (tmp_path / "config" / "storage-manifest.json").is_file()
+    assert attachment.read_bytes() == b"user attachment"
 
 
 def test_source_startup_rejects_existing_site_without_supported_schema_metadata(

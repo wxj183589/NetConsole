@@ -4,6 +4,7 @@ import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 
 import {
+  BackendActiveSiteStartupError,
   PythonBackendManager,
   type ManagedChildProcess,
   type SpawnProcess,
@@ -53,10 +54,11 @@ class FakeChild extends EventEmitter implements ManagedChildProcess {
     })}\n`)
   }
 
-  announceStartupFailure(message: string): void {
+  announceStartupFailure(message: string, activeSiteRecovery?: unknown[]): void {
     this.stdout.write(`${JSON.stringify({
       event: 'netconsole.electron_backend.startup_failed',
       message,
+      active_site_recovery: activeSiteRecovery,
     })}\n`)
   }
 
@@ -165,6 +167,22 @@ describe('PythonBackendManager', () => {
 
     expect(fetchImpl).toHaveBeenCalledTimes(1)
     expect(manager.getStatus().state).toBe('failed')
+  })
+
+  it('preserves valid registered choices for an Active Site startup failure', async () => {
+    const child = new FakeChild(false)
+    const fetchImpl = vi.fn(async () => {
+      child.announceStartupFailure('当前局点设备数据库不满足安全启动条件', [
+        { site_id: 'line-b', display_name: '备用局点' },
+        { site_id: '../unsafe', display_name: '拒绝' },
+      ])
+      throw new Error('not ready')
+    }) as typeof fetch
+    const { manager } = createManager({ child, fetchImpl })
+
+    const error = await manager.start().catch((cause: unknown) => cause)
+    expect(error).toBeInstanceOf(BackendActiveSiteStartupError)
+    expect(error).toMatchObject({ recoverySites: [{ siteId: 'line-b', displayName: '备用局点' }] })
   })
 
   it('starts once, sends the token through stdin, and uses a shell-free hidden child', async () => {

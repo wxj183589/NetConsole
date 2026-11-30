@@ -636,7 +636,7 @@ def test_existing_development_root_retains_unregistered_fixture_site_without_pro
     assert fixture_site.is_dir()
 
 
-def test_existing_production_root_rejects_unregistered_fixture_site(
+def test_existing_production_root_ignores_unregistered_fixture_site(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _allow_non_production_test_root(monkeypatch, tmp_path)
@@ -644,13 +644,13 @@ def test_existing_production_root_rejects_unregistered_fixture_site(
     prepare_installation_data_root(target)
     fixture_site = target / "sites" / "dpapi-test"
     fixture_site.mkdir()
-    from netconsole.backend.api.main import ActiveSiteStartupError, _production_startup_site
+    from netconsole.backend.api.main import _production_startup_site
 
-    with pytest.raises(ActiveSiteStartupError, match="存在未登记的局点目录：dpapi-test"):
-        validate_existing_installation_data_root(
-            target, startup_site_resolver=_production_startup_site
-        )
+    registry_path = target / "config" / "site_registry.json"
+    registry_before = registry_path.read_bytes()
+    validate_existing_installation_data_root(target, startup_site_resolver=_production_startup_site)
     assert fixture_site.is_dir()
+    assert registry_path.read_bytes() == registry_before
 
 
 @pytest.mark.parametrize(
