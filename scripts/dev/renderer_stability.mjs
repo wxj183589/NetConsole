@@ -46,6 +46,11 @@ try {
   let crashes = 0
   const active = new Set()
   const messages = new Map()
+  const sockets = new Set()
+  page.on('websocket', (socket) => {
+    sockets.add(socket)
+    socket.once('close', () => sockets.delete(socket))
+  })
   page.on('request', (request) => {
     if (!/\/api\//.test(request.url())) return
     requests++
@@ -94,7 +99,7 @@ try {
       const workspace = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('workspace')
       return { openTabs: workspace.tabs.length, configuredCachedTabs: workspace.cachedTabs.length }
     })
-    record(stage, { i, path: new URL(page.url()).pathname, requests, activeRequests: active.size, domCounters, rendererRssBytes, state, metrics: Object.fromEntries(metrics.filter(({ name }) => metricsToKeep.has(name)).map(({ name, value }) => [name, value])) })
+    record(stage, { i, path: new URL(page.url()).pathname, requests, activeRequests: active.size, observedActiveWebSockets: sockets.size, domCounters, rendererRssBytes, state, metrics: Object.fromEntries(metrics.filter(({ name }) => metricsToKeep.has(name)).map(({ name, value }) => [name, value])) })
   }
   if (values.warm) {
     for (const path of paths) {
@@ -144,15 +149,40 @@ try {
     })
     if (i % 10 === 0 || i === config.switch) await sample('open-close', i)
   }
-  const mixedStart = Date.now()
-  for (let i = 1; Date.now() - mixedStart < config.mixedMinutes * 60000; i++) {
+  async function runMixedStep(i) {
+    if (i % 15 === 1) {
+      await navigate('/logs')
+      await page.getByPlaceholder('搜索事件或详情').fill('启动')
+      await page.getByRole('button', { name: '查询', exact: true }).click()
+      return 'log-search'
+    }
+    if (i % 15 === 6) {
+      await navigate('/devices/archive')
+      await page.getByRole('textbox', { name: /搜索设备/ }).fill('192.0.2.')
+      await page.getByRole('button', { name: '搜索', exact: true }).click()
+      return 'archive-search'
+    }
+    if (i % 15 === 11) {
+      await navigate('/rail-transit/ground-unattended-replay')
+      await page.locator('.ground-page > header').getByRole('button', { name: '刷新', exact: true }).click()
+      return 'ground-replay-refresh'
+    }
     await navigate(randomPath())
+    return 'route'
+  }
+
+  const mixedStart = Date.now()
+  let mixedSteps = 0
+  for (let i = 1; Date.now() - mixedStart < config.mixedMinutes * 60000; i++) {
+    const action = await runMixedStep(i)
     if (i % 10 === 0) {
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 })
       await ready()
       await sample('mixed', i)
     }
-    await delay(12000)
+    mixedSteps++
+    record('mixed-step', { i, action })
+    await delay(Math.max(0, Math.min(12000, config.mixedMinutes * 60000 - (Date.now() - mixedStart))))
   }
   await navigate('/')
   await sample('final-after-gc', 0, true)
@@ -167,7 +197,7 @@ try {
     }
     record('snapshot', { path: values.snapshot })
   }
-  record('complete', { requests, pageErrors, crashes, console: Object.fromEntries(messages) })
+  record('complete', { requests, pageErrors, crashes, mixedSteps, console: Object.fromEntries(messages) })
   assert.equal(pageErrors + crashes, 0, 'Renderer errors recorded')
 } catch (error) {
   record('error', { message: String(error) })
