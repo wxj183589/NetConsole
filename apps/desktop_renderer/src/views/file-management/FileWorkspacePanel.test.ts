@@ -32,9 +32,9 @@ const Button = defineComponent({
   },
 })
 const Table = defineComponent({
-  props: ['data'], emits: ['current-change'],
+  props: ['data'], emits: ['current-change', 'row-dblclick'],
   setup(props, { emit }) {
-    return () => h('button', { class: 'select-entry', onClick: () => emit('current-change', props.data[0]) }, 'select')
+    return () => h('button', { class: 'select-entry', onClick: () => emit('current-change', props.data[0]), onDblclick: () => emit('row-dblclick', props.data[0]) }, 'select')
   },
 })
 const Select = defineComponent({
@@ -46,7 +46,7 @@ const Select = defineComponent({
 function render() {
   return mount(FileWorkspacePanel, { global: {
     directives: { loading: () => undefined },
-    stubs: { ElButton: Button, ElTable: Table, ElSelect: Select, ElOption: true, ElTableColumn: true, ElAlert: true, ElProgress: true, RouterLink: true },
+    stubs: { ElButton: Button, ElTable: Table, ElSelect: Select, ElOption: true, ElTableColumn: true, ElAlert: defineComponent({ props: ['title'], setup: props => () => h('div', { role: 'alert' }, props.title) }), ElProgress: true, RouterLink: true },
   } })
 }
 function button(wrapper: ReturnType<typeof render>, pane: number, label: string) {
@@ -99,6 +99,38 @@ describe('service-root file panel', () => {
     const polls = api.listFileWorkspaceTasks.mock.calls.length
     await vi.advanceTimersByTimeAsync(3000)
     expect(api.listFileWorkspaceTasks).toHaveBeenCalledTimes(polls)
+  })
+
+  it('keeps a failed folder as the retry target without mixing task and directory errors', async () => {
+    const folder = { ...entry, id: 'child', directory: true, name: 'child' }
+    api.browseFileWorkspace.mockImplementation(async (kind, id) => ({
+      kind,
+      directory_id: id || 'root',
+      parent_id: id ? 'root' : '',
+      label: id || '.',
+      writable: true,
+      items: id ? [] : [folder],
+    }))
+    api.listFileWorkspaceTasks.mockRejectedValueOnce(new Error('Task refresh failed'))
+    const wrapper = render()
+    try {
+      await flushPromises()
+      expect(wrapper.get('.workspace-file-tasks [role=alert]').text()).toBe('Task refresh failed')
+      expect(wrapper.find('.workspace-file-pane [role=alert]').exists()).toBe(false)
+      api.browseFileWorkspace.mockRejectedValueOnce(new Error('Folder timed out'))
+      await wrapper.findAll('.select-entry')[0]!.trigger('dblclick')
+      await flushPromises()
+      expect(wrapper.get('.workspace-file-pane [role=alert]').text()).toBe('Folder timed out')
+      await button(wrapper, 0, 'Refresh').trigger('click')
+      await flushPromises()
+      expect(api.browseFileWorkspace).toHaveBeenLastCalledWith('downloads', 'child')
+      expect(wrapper.get('.workspace-location strong').text()).toBe('child')
+      expect(wrapper.find('.workspace-file-pane [role=alert]').exists()).toBe(false)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(wrapper.find('.workspace-file-tasks [role=alert]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('blocks running-root writes and does not upload after empty file selection', async () => {

@@ -16,6 +16,8 @@ const selected = ref<[WorkspaceEntry | null, WorkspaceEntry | null]>([null, null
 const busy = ref<[boolean, boolean]>([false, false])
 const errors = ref<[string, string]>(['', ''])
 const openingFolder = ref(false)
+const requestedDirectories = ['', '']
+const taskError = ref('')
 const search = ref(['', ''])
 const filePreview = ref<{ name: string; text: string; truncated: boolean }>()
 const previewBusy = ref(false)
@@ -46,18 +48,24 @@ async function preview(entry: WorkspaceEntry): Promise<void> {
 }
 async function browse(side: number, id = '') {
   const request = ++generation[side]!
+  const previousId = requestedDirectories[side]
+  requestedDirectories[side] = id
+  const root = roots.value[side]!
+  const current = directory(side)
+  if (current?.kind !== root || previousId !== id) {
+    if (side) right.value = undefined
+    else left.value = undefined
+  }
   busy.value[side] = true
   errors.value[side] = ''
   selected.value[side] = null
   try {
-    const page = await browseFileWorkspace(roots.value[side]!, id)
+    const page = await browseFileWorkspace(root, id)
     if (request !== generation[side] || disposed) return
     if (side) right.value = page
     else left.value = page
   } catch (cause) {
-    if (request === generation[side]) {
-      if (side) right.value = undefined
-      else left.value = undefined
+    if (!disposed && request === generation[side]) {
       errors.value[side] = cause instanceof Error ? cause.message : t('loadLocalFailed')
     }
   } finally { if (request === generation[side]) busy.value[side] = false }
@@ -66,6 +74,8 @@ async function browse(side: number, id = '') {
 async function refreshTasks() {
   try {
     const result = await listFileWorkspaceTasks()
+    if (disposed) return
+    taskError.value = ''
     for (const task of result.items) {
       const entryId = sha.get(task.task_id)
       if (entryId && task.status === 'COMPLETED' && task.sha256) sha.set(entryId, task.sha256)
@@ -73,10 +83,11 @@ async function refreshTasks() {
     const completed = result.items.some(task => task.status === 'COMPLETED' && tasks.value.find(old => old.task_id === task.task_id)?.status !== 'COMPLETED')
     tasks.value = result.items
     if (completed) {
-      await Promise.all([browse(0, left.value?.directory_id), browse(1, right.value?.directory_id)])
+      const availablePanes = [0, 1].filter(side => !busy.value[side] && !errors.value[side])
+      await Promise.all(availablePanes.map(side => browse(side, requestedDirectories[side])))
     }
   } catch (cause) {
-    errors.value[0] = cause instanceof Error ? cause.message : t('loadLocalFailed')
+    if (!disposed) taskError.value = cause instanceof Error ? cause.message : t('loadLocalFailed')
   } finally {
     if (!disposed) timer = setTimeout(refreshTasks, 1000)
   }
@@ -183,7 +194,7 @@ onBeforeUnmount(() => { disposed = true; if (timer) clearTimeout(timer) })
             <el-option v-for="root in (['downloads', 'tftp', 'ftp', 'http', 'https'] as const)" :key="root" :value="root" :label="root === 'downloads' ? t('localFiles') : root.toUpperCase()" />
           </el-select>
           <el-button :disabled="!directory(side)?.parent_id" @click="browse(side, directory(side)?.parent_id)">{{ t('up') }}</el-button>
-          <el-button @click="browse(side, directory(side)?.directory_id)">{{ t('refresh') }}</el-button>
+          <el-button @click="browse(side, requestedDirectories[side])">{{ t('refresh') }}</el-button>
           <el-button v-if="desktopAvailable && isFeatureEnabled('capability.file_management.desktop_actions')" :disabled="!directory(side) || busy[side] || openingFolder" @click="openFolder(side)">{{ t('openFolder') }}</el-button>
         </header>
         <div class="workspace-location">
@@ -214,6 +225,7 @@ onBeforeUnmount(() => { disposed = true; if (timer) clearTimeout(timer) })
       </section>
     </div>
     <section class="workspace-file-tasks">
+      <el-alert v-if="taskError" :title="taskError" type="error" :closable="false" />
       <article v-for="task in tasks" :key="task.task_id">
         <router-link :to="{ name: 'tasks', query: { task_id: task.task_id } }">{{ task.action }} · {{ task.status }}</router-link>
         <el-progress :percentage="task.total ? Math.min(100, task.current / task.total * 100) : task.status === 'COMPLETED' ? 100 : 0" />
