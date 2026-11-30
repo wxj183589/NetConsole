@@ -300,10 +300,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                 if getattr(app.state, "restart_reason", None):
                     print(json.dumps({
                         "event": "netconsole.electron_backend.restart_drain",
-                        "successful": not (
-                            getattr(app.state, "shutdown_failed", False)
-                            or getattr(server.lifespan, "error_occured", True)
-                        ),
+                        "successful": _restart_drain_succeeded(app, server),
                     }), file=sys.stdout, flush=True)
                 emit_shutdown_complete(sys.stdout)
                 wait_for_exit_command(control_stream)
@@ -323,6 +320,15 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
         )
         return 3
     return 0
+
+
+def _restart_drain_succeeded(app: FastAPI, server: uvicorn.Server) -> bool:
+    lifespan = server.lifespan
+    return (
+        not getattr(app.state, "shutdown_failed", False)
+        and not lifespan.shutdown_failed
+        and not lifespan.error_occurred
+    )
 
 
 class _DesktopUvicornServer(uvicorn.Server):

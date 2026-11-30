@@ -10,6 +10,7 @@ import pytest
 import uvicorn
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from uvicorn.lifespan.on import LifespanOn
 from uvicorn.protocols.utils import ClientDisconnected
 from uvicorn.server import ServerState
 from websockets.protocol import State
@@ -24,6 +25,7 @@ from netconsole.backend.electron_runtime import (
     emit_shutdown_ack,
     emit_shutdown_complete,
     emit_shutdown_received,
+    _restart_drain_succeeded,
     _start_shutdown_progress_monitor,
     _stop_shutdown_progress_monitor,
     parse_options,
@@ -41,6 +43,21 @@ from netconsole.services.ap_identity import ApIdentityQueryService
 
 
 TOKEN = "electron-test-token-abcdefghijklmnopqrstuvwxyz"
+
+
+def test_restart_requires_successful_uvicorn_and_component_shutdown() -> None:
+    app = FastAPI()
+    server = uvicorn.Server(uvicorn.Config(app))
+    server.lifespan = LifespanOn(server.config)
+    assert _restart_drain_succeeded(app, server)
+    server.lifespan.shutdown_failed = True
+    assert not _restart_drain_succeeded(app, server)
+    server.lifespan.shutdown_failed = False
+    server.lifespan.error_occurred = True
+    assert not _restart_drain_succeeded(app, server)
+    server.lifespan.error_occurred = False
+    app.state.shutdown_failed = True
+    assert not _restart_drain_succeeded(app, server)
 
 
 def test_desktop_uvicorn_shutdown_reports_connection_and_task_drain(
