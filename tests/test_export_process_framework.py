@@ -50,6 +50,46 @@ def test_export_worker_import_does_not_load_pyside6() -> None:
     assert result.stdout.strip() == "False"
 
 
+def test_mesh_raw_export_cancels_after_first_row_without_publishing(tmp_path, monkeypatch) -> None:
+    from netconsole import export_worker
+    from netconsole.services import mesh_link_detail_export
+    from tests.support.mesh_analysis_test_support import create_mesh_analysis_fixture
+
+    _, _, database, raw, existing_report = create_mesh_analysis_fixture(tmp_path)
+    originals = {path: path.read_bytes() for path in (database, raw, existing_report)}
+    output = tmp_path / "raw-links.xlsx"
+    partial = tmp_path / "raw-links.xlsx.tmp"
+    cancel = tmp_path / "raw-links.cancel"
+    job = ExportJob(
+        job_id="mesh-raw-cancel",
+        job_type="mesh_raw_link_export",
+        db_path=str(database),
+        output_path=str(output),
+        tmp_path=str(partial),
+        cancel_path=str(cancel),
+        context={"source_file_id": 1},
+    )
+    events = []
+    data_rows_written = []
+    write_row = mesh_link_detail_export.write_row
+
+    def write_row_and_cancel(sheet, row_index, values, **formats):
+        write_row(sheet, row_index, values, **formats)
+        if row_index > 0:
+            data_rows_written.append(row_index)
+            cancel.touch()
+
+    monkeypatch.setattr(mesh_link_detail_export, "write_row", write_row_and_cancel)
+    monkeypatch.setattr(export_worker, "_emit", events.append)
+
+    assert export_worker.run_job(job) == 2
+    assert data_rows_written == [1]
+    assert [event["type"] for event in events] == ["progress", "progress", "cancelled"]
+    assert not output.exists()
+    assert not partial.exists()
+    assert {path: path.read_bytes() for path in originals} == originals
+
+
 def test_mesh_link_detail_export_opens_derived_database_read_only(tmp_path) -> None:
     from netconsole.export_worker import _run_mesh_link_detail_export
     from netconsole.repositories.mesh_mr_repository import MeshMrRepository

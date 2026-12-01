@@ -1,6 +1,6 @@
 # RC-1 发布评估
 
-**PARTIAL，暂不建议正式发布。** 基线 `15cd9679`。发布制品依据仍为 UI-8 的 Windows x64 解包 smoke。安装态、八小时综合稳定性和原生业务剩余门槛尚未关闭。[逐项验收](RC1_ACCEPTANCE_MATRIX.md) · [契约和限制](RC1_ISSUES.md)
+**BLOCKED，暂不正式发布。** 基线 `15cd9679`。Windows x64 冻结候选 `68adb89f` 已通过解包 smoke。人级任务审计、八小时综合稳定性及独立 Windows 安装验收尚未完成。[逐项验收](RC1_ACCEPTANCE_MATRIX.md) · [契约和限制](RC1_ISSUES.md)
 
 ## 本轮证据
 
@@ -46,3 +46,4 @@ DATABASES_REMOVED=0
 - `07b42498` 冻结候选再次构建并通过 NSIS 制品检查和 packaged smoke。会话鉴权定向验证确认缺失及错误 token 均返回 401，合法应用会话携带自报身份也不会得到经认证的人员主体。相关设备导入、批量与删除保护定向复验 24 项通过。两项结果分别归档于 `rc11-session-principal-contract.log` 和 `rc11-device-batch-contract.log`。
 - [发布就绪度](RC1_RELEASE_READINESS.md)
 - 批量连接的逐设备表格遗漏健康检查 `FAILED` 显示分支，导致汇总失败时行内显示“等待中”。提交 `68adb89f` 修正状态映射，设备页 52 项和 Vue 类型检查通过。x64 Full Installer 通过清单、SHA 和 packaged smoke 验证，签名状态为 `NotSigned`。从该包提取的 Electron 在独立根复验双设备批次 2/2，逐行显示连接成功与健康检查失败，与汇总一致。证据为 `rc11-final-batch-health.json` 及双分辨率截图。
+- 在隔离 SQLite 样本上运行正式原始链路导出 Worker，用测试钩子在第一行数据写入后发出文件取消信号。Worker 返回退出码 2 和 `cancelled` 事件，清理临时工作簿，源库、原始日志和既有报表字节一致。Python 定向回归 18 项通过。Electron 发起取消及宽窗口查询的后端中断待验。
