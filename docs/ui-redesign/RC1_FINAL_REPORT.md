@@ -42,5 +42,6 @@ DATABASES_REMOVED=0
 - 源码 Electron `4921b245` 从独立已归档来源显示百万行 RSSI。界面显示 100,000 个采样时刻，原有采样策略按窗口和关键时刻选择 16,000 条，并从 4,999 个切换事件返回 251 个图表标记。证据为 `rc11-million-electron-evidence.json` 和 `rc11-mesh-million-rssi.png`。
 - 打包版 Electron 完成 Windows 原生打开和另存为流程。冲突预检拒绝两行，合规 CSV 的源哈希与预览一致，提交后读回 1 条设备。导出只含选中设备，密码字段为空。另存文件 1,574 字节，和服务端产物的 SHA-256 一致。
 - 17:22 启动候选包与地面合成组件的 480 分钟复跑，使用各自新的隔离目录。原始中断日志已保留。复跑证据不能代替综合工作负载。
+- 两台回环设备在打包 Electron 的连接测试出现预期的混合连接结果，成功 1、失败 1，界面完成 2/2。成功连接的设备因回环响应不含可识别的 Comware 版本而未通过健康检查。批量刷新返回两项失败，设备逐项和混合结果仍需具备完整能力的夹具。证据为 `rc11-batch-connect-retry.json` 和 `rc11-batch-refresh-task-status.json`。
 - `07b42498` 冻结候选再次构建并通过 NSIS 制品检查和 packaged smoke。会话鉴权定向验证确认缺失及错误 token 均返回 401，合法应用会话携带自报身份也不会得到经认证的人员主体。相关设备导入、批量与删除保护定向复验 24 项通过。两项结果分别归档于 `rc11-session-principal-contract.log` 和 `rc11-device-batch-contract.log`。
 - [发布就绪度](RC1_RELEASE_READINESS.md)
