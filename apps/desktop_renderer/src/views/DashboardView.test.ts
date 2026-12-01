@@ -149,8 +149,9 @@ describe('Dashboard home page', () => {
   })
 
   it('keeps the safety statement separate from local data management actions', () => {
-    expect(deviceManagementSource).toContain('deleteDevices')
-    expect(deviceManagementSource).toContain('删除后设备将从当前局点数据库移除')
+    expect(deviceManagementSource).not.toContain('issueDeviceDeleteToken')
+    expect(deviceManagementSource).toContain('资产保留策略禁止物理删除')
+    expect(deviceManagementSource).toContain('更新设备')
     expect(fileManagementSource).toContain('clearFileDownloads')
     expect(fileManagementSource).toContain("actionLabels: ['取消', '重试', '打开', '所在目录', '导入到 MESH 分析', '查看分析']")
     expect(jobCenterSource).toContain('TaskDetailDrawer')

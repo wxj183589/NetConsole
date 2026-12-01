@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 
 import html from '../../index.html?raw'
 import layout from '../layouts/AppLayout.vue?raw'
+import rail from '../layouts/GlobalNavigationRail.vue?raw'
 import dashboard from '../views/DashboardView.vue?raw'
 
 const versionSource = readFileSync(
@@ -17,11 +18,10 @@ describe('desktop renderer product copy', () => {
     expect(appVersion).toBeDefined()
     expect(html).toContain(`<title>NetConsole ${appVersion} by wxj</title>`)
     expect(html).toContain('<link rel="icon" type="image/png" href="/branding/netconsole.png" />')
-    expect(layout).toContain('class="brand-logo"')
-    expect(layout).toContain("const BRAND_LOGO_URL = '/branding/netconsole.png'")
-    expect(layout).toContain(':src="BRAND_LOGO_URL"')
-    expect(layout).toContain('alt="NetConsole"')
-    expect(layout).not.toMatch(/>\s*NC\s*</)
+    expect(layout).toContain('<GlobalNavigationRail')
+    expect(rail).toContain("const brandLogo = '/branding/netconsole.png'")
+    expect(rail).toContain('<img :src="brandLogo" alt="NetConsole">')
+    expect(`${layout}${rail}`).not.toMatch(/>\s*NC\s*</)
     expect(dashboard).toContain('当前版本功能状态')
     expect(dashboard).toContain('查看命令说明')
     expect(layout).not.toContain('本地网络运维控制台')

@@ -8,6 +8,6 @@
 | AC 到 FIT-AP | PASS | 控制器右栏跳转保留 AC UUID，资源页读到 AP 记录，详情右栏显示序列号。 |
 | 定向回归 | PASS | Renderer 37 项、Python 32 项，Renderer TypeScript 与构建通过。 |
 | 四种部署模式 | PASS | Electron 会话通过原有带版本校验的部署 API 依次保存和读回独立、堆叠、集群、1+1，并恢复验收副本原分组。 |
-| 无线组合验证 | PARTIAL | AP 组、WLAN、MESH、LLDP 的实机组合验证待补。 |
+| 无线组合验证 | PARTIAL | 最终集成版通过 Electron API 读取 189 台 FIT-AP，抽查 10 台均包含序列号、射频和关联交换机。一个对象读取当前 LLDP 行。本次抽样的 AP 组为空，非空 AP 组和现场 WLAN/MESH 组合待验。 |
 
 部署验证写入仅发生在隔离验收副本。其余无线验证执行只读 API 请求。

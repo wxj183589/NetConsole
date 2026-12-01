@@ -582,6 +582,15 @@ describe('API client errors', () => {
     expect(json).not.toHaveBeenCalled()
   })
 
+  it('accepts an empty 204 response after cancelling a device schedule', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(apiRequest('/api/device-operations/schedules/test-schedule', { method: 'DELETE' }))
+      .resolves.toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('uses the ephemeral Electron URL and header without changing browser call sites', async () => {
     const token = 'electron-test-token-abcdefghijklmnopqrstuvwxyz'
     const bridge = {

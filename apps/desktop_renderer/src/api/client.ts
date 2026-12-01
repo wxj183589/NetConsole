@@ -412,7 +412,7 @@ async function consumeApiResponse<T>(
       original_message: details.original_message || message,
     }) }
   }
-  if (method === 'HEAD') {
+  if (method === 'HEAD' || response.status === 204) {
     reportApiPerformance({
       path,
       method,

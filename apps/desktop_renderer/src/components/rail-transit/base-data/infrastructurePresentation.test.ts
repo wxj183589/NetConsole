@@ -11,12 +11,12 @@ const between: InfrastructureNode = {...station('section-stable','','旧区间�
 const snapshot: Infrastructure={site_id:'demo',site_name:'Test',line_name:'Line',schema_available:true,unassociated_device_count:0,unresolved_binding_count:0,nodes:[start,end,between],unassociated_devices:[],device_count:1}
 
 describe('infrastructure hierarchy presentation',()=>{
-  it('omits sections from the organization without mutating facts',()=>{
+  it('includes sections in their own group without mutating facts',()=>{
     const before=JSON.stringify(snapshot)
     const groups=hierarchyGroups(snapshot,'')
-    expect(groups.map(group=>group.name)).toEqual(['控制中心','正线车站','车辆段与停车场','车载设备'])
+    expect(groups.map(group=>group.name)).toEqual(['控制中心','正线车站','站间区间','车辆段与停车场','车载设备'])
     expect(groups[1].items.map(item=>item.uid)).toEqual(['first','second'])
-    expect(groups.flatMap(group => group.items)).not.toContain(between)
+    expect(groups[2].items).toEqual([between])
     expect(JSON.stringify(snapshot)).toBe(before)
   })
   it('finds stations by code while excluding section-only matches',()=>{
