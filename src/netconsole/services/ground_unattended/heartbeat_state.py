@@ -60,6 +60,8 @@ class HeartbeatIpSnapshot:
     last_probe_at: datetime | None
     last_success_at: datetime | None
     unreachable_since: datetime | None
+    consecutive_failures: int = 0
+    connection_state: str = "UNKNOWN"
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -73,6 +75,8 @@ class HeartbeatIpSnapshot:
             "last_probe_at": _iso(self.last_probe_at),
             "last_success_at": _iso(self.last_success_at),
             "unreachable_since": _iso(self.unreachable_since),
+            "consecutive_failures": self.consecutive_failures,
+            "connection_state": self.connection_state,
         }
 
 
@@ -137,11 +141,32 @@ class _IpState:
     last_success_at: datetime | None = None
     unreachable_since: datetime | None = None
     has_live_success: bool = False
+    consecutive_failures: int = 0
+    consecutive_successes: int = 0
+    connection_state: str = "UNKNOWN"
+    probe_generation: str = ""
 
-    def observe(self, value: HeartbeatIpObservation, at: datetime) -> None:
+    def reset_probe_continuity(self) -> None:
+        self.unreachable_since = None
+        self.has_live_success = False
+        self.consecutive_failures = 0
+        self.consecutive_successes = 0
+        self.connection_state = "UNKNOWN"
+
+    def observe(
+        self, value: HeartbeatIpObservation, at: datetime,
+        offline_failures: int | None, recovery_successes: int,
+    ) -> None:
         self.sent_count += 1
         self.last_probe_at = at
         if value.success:
+            self.consecutive_failures = 0
+            self.consecutive_successes += 1
+            if self.connection_state == "OFFLINE":
+                if self.consecutive_successes >= recovery_successes:
+                    self.connection_state = "RECOVERED"
+            else:
+                self.connection_state = "ONLINE"
             self.received_count += 1
             self.last_success_at = at
             self.unreachable_since = None
@@ -160,6 +185,13 @@ class _IpState:
                     else max(self.max_rtt_ms, value.rtt_ms)
                 )
         else:
+            self.consecutive_failures += 1
+            self.consecutive_successes = 0
+            if self.connection_state != "OFFLINE":
+                self.connection_state = (
+                    "OFFLINE" if offline_failures is not None and self.consecutive_failures >= offline_failures
+                    else "PACKET_LOSS"
+                )
             self.lost_count += 1
             if self.unreachable_since is None:
                 # A success before a sampler gap or Backend restart is historical
@@ -184,6 +216,8 @@ class _IpState:
             last_probe_at=self.last_probe_at,
             last_success_at=self.last_success_at,
             unreachable_since=self.unreachable_since,
+            consecutive_failures=self.consecutive_failures,
+            connection_state=self.connection_state,
         )
 
 
@@ -215,6 +249,7 @@ class HeartbeatStateEngine:
         self,
         *,
         offline_threshold_seconds: float = MR_OFFLINE_THRESHOLD_SECONDS,
+        offline_failures: int | None = None,
         recovery_successes: int = MR_RECOVERY_SUCCESSES,
         sample_stale_seconds: float = 5.0,
         clock: Callable[[], datetime] | None = None,
@@ -227,6 +262,7 @@ class HeartbeatStateEngine:
         if sample_stale_seconds <= 0:
             raise ValueError("sample_stale_seconds must be positive")
         self.offline_threshold_seconds = float(offline_threshold_seconds)
+        self.offline_failures = offline_failures
         self.recovery_successes = int(recovery_successes)
         self.sample_stale_seconds = float(sample_stale_seconds)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
@@ -381,7 +417,7 @@ class HeartbeatStateEngine:
             if ip not in mr.ip_states:
                 continue
             observation = _coerce_observation(ip, raw)
-            mr.ip_states[ip].observe(observation, timestamp)
+            mr.ip_states[ip].observe(observation, timestamp, self.offline_failures, self.recovery_successes)
             values.append(observation)
         if not values:
             return []
@@ -400,6 +436,8 @@ class HeartbeatStateEngine:
         observation: HeartbeatIpObservation | bool | tuple[bool, float | None],
         *,
         at: datetime | None = None,
+        probe_generation: str = "",
+        sequence_gap: bool = False,
     ) -> list[HeartbeatTransition]:
         """Ingest one per-IP fping result while requiring fresh evidence for every configured IP."""
         mr = self._mrs.get(str(mr_uuid))
@@ -414,17 +452,27 @@ class HeartbeatStateEngine:
         value = _coerce_observation(ip, observation)
         if mr.engine_state == "STOPPED":
             return []
+        state = mr.ip_states[ip]
+        if probe_generation:
+            if state.probe_generation != probe_generation or sequence_gap:
+                state.reset_probe_continuity()
+                state.last_probe_at = None
+                state.probe_generation = probe_generation
+            elif state.last_probe_at is not None:
+                # A later request may complete before an earlier timeout.
+                # Applying probe order must not put the live state clock back.
+                timestamp = max(timestamp, state.last_probe_at)
         transitions = self._check_arriving_probe_gap(mr, timestamp, (ip,))
         # A new complete per-IP fping result is fresh engine evidence, including
         # after a previous sampler gap. It never bridges the outage timer.
         mr.engine_state = "RUNNING"
-        mr.ip_states[ip].observe(value, timestamp)
+        state.observe(value, timestamp, self.offline_failures, self.recovery_successes)
         if value.success:
             bucket = int(timestamp.timestamp())
             return transitions + self._record_success(mr, timestamp, recovery_bucket=bucket)
         if not self._all_ip_samples_fresh(mr, timestamp):
             if mr.status != "UNKNOWN":
-                return self.mark_mr_sampling_gap(mr_uuid, at=timestamp)
+                return transitions + self.mark_mr_sampling_gap(mr_uuid, at=timestamp, preserve_fresh_ips=True)
             return []
         unreachable = [state.unreachable_since for state in mr.ip_states.values()]
         if all(value is not None for value in unreachable):
@@ -441,14 +489,11 @@ class HeartbeatStateEngine:
             and (at - state.last_probe_at).total_seconds() > self.sample_stale_seconds
             for ip in ips if (state := mr.ip_states.get(ip)) is not None
         ):
-            transitions = self.mark_mr_sampling_gap(mr.target.mr_uuid, at=at)
-            for state in mr.ip_states.values():
-                state.last_probe_at = None
-            return transitions
+            return self.mark_mr_sampling_gap(mr.target.mr_uuid, at=at, preserve_fresh_ips=True)
         return []
 
     def mark_mr_sampling_gap(
-        self, mr_uuid: str, *, at: datetime | None = None
+        self, mr_uuid: str, *, at: datetime | None = None, preserve_fresh_ips: bool = False
     ) -> list[HeartbeatTransition]:
         mr = self._mrs.get(str(mr_uuid))
         if mr is None:
@@ -458,7 +503,7 @@ class HeartbeatStateEngine:
         mr.engine_state = "DEGRADED"
         mr.unreachable_since = None
         mr.recovery_successes = 0
-        self._reset_ip_outage_baselines(mr)
+        self._reset_ip_outage_baselines(mr, fresh_at=timestamp if preserve_fresh_ips else None)
         if previous == "UNKNOWN":
             return []
         mr.status = "UNKNOWN"
@@ -486,7 +531,7 @@ class HeartbeatStateEngine:
                 mr.engine_state = "DEGRADED"
                 mr.unreachable_since = None
                 mr.recovery_successes = 0
-                self._reset_ip_outage_baselines(mr)
+                self._reset_ip_outage_baselines(mr, fresh_at=timestamp)
                 if previous != "UNKNOWN":
                     mr.status = "UNKNOWN"
                     transitions.append(
@@ -502,7 +547,7 @@ class HeartbeatStateEngine:
                 continue
             mr.unreachable_since = max(value for value in unreachable if value is not None)
             outage_seconds = (timestamp - mr.unreachable_since).total_seconds()
-            if outage_seconds >= self.offline_threshold_seconds:
+            if self._offline_confirmed(mr, outage_seconds):
                 if mr.status != "OFFLINE":
                     previous = mr.status
                     mr.status = "OFFLINE"
@@ -614,7 +659,7 @@ class HeartbeatStateEngine:
             mr.recovery_successes = 0
             mr.last_recovery_sample_bucket = None
         elapsed = (at - mr.unreachable_since).total_seconds()
-        if elapsed >= self.offline_threshold_seconds:
+        if self._offline_confirmed(mr, elapsed):
             mr.status = "OFFLINE"
             mr.previously_confirmed_offline = True
             if not mr.offline_event_open:
@@ -635,6 +680,13 @@ class HeartbeatStateEngine:
             )]
         )
 
+    def _offline_confirmed(self, mr: _MrState, elapsed: float) -> bool:
+        if self.offline_failures is None:
+            return elapsed >= self.offline_threshold_seconds
+        return bool(mr.ip_states) and all(
+            state.consecutive_failures >= self.offline_failures for state in mr.ip_states.values()
+        )
+
     def _all_ip_samples_fresh(self, mr: _MrState, at: datetime) -> bool:
         return bool(mr.ip_states) and all(
             state.last_probe_at is not None
@@ -642,11 +694,13 @@ class HeartbeatStateEngine:
             for state in mr.ip_states.values()
         )
 
-    @staticmethod
-    def _reset_ip_outage_baselines(mr: _MrState) -> None:
+    def _reset_ip_outage_baselines(self, mr: _MrState, *, fresh_at: datetime | None = None) -> None:
         for state in mr.ip_states.values():
-            state.unreachable_since = None
-            state.has_live_success = False
+            if fresh_at is not None and state.last_probe_at is not None and (
+                fresh_at - state.last_probe_at
+            ).total_seconds() <= self.sample_stale_seconds:
+                continue
+            state.reset_probe_continuity()
 
     def _emit(self, transitions: list[HeartbeatTransition]) -> list[HeartbeatTransition]:
         if self.event_sink:

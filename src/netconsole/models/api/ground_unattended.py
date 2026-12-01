@@ -1396,6 +1396,12 @@ class GroundPingSampleDTO(ApiModel):
     mr_name: str = ""
     mr_position_code: str = ""
     seq: int | None = None
+    probe_timing: dict[str, int | float | str | None] | None = None
+    state_effective_at: str | None = None
+    probe_generation: str | None = None
+    missing_probe_sequences: tuple[int, int] | None = None
+    consecutive_failures: int | None = None
+    connection_state: Literal["ONLINE", "PACKET_LOSS", "OFFLINE", "RECOVERED", "UNKNOWN"] | None = None
     ok: bool
     normalized_status: Literal["SUCCESS", "TIMEOUT", "PACKET_LOSS", "UNKNOWN"] | None = None
     status: Literal["SUCCESS", "TIMEOUT", "PACKET_LOSS", "UNKNOWN"] = "UNKNOWN"
@@ -1809,6 +1815,8 @@ class GroundHeartbeatIpDTO(ApiModel):
     last_probe_at: str = ""
     last_success_at: str = ""
     unreachable_since: str = ""
+    consecutive_failures: int = 0
+    connection_state: Literal["ONLINE", "PACKET_LOSS", "OFFLINE", "RECOVERED", "UNKNOWN"] = "UNKNOWN"
 
 
 class GroundHeartbeatApDTO(ApiModel):
@@ -1892,7 +1900,9 @@ class GroundHeartbeatStatisticsDTO(ApiModel):
 class HeartbeatConfigDTO(ApiModel):
     enabled: bool = False
     interval_ms: int = Field(default=1000, ge=100, le=60000)
-    timeout_ms: int = Field(default=4000, ge=100, le=60000)
+    timeout_ms: int = Field(default=1000, ge=100, le=60000)
+    offline_failures: int = Field(default=3, ge=1, le=100)
+    recovery_successes: int = Field(default=1, ge=1, le=100)
     packet_size: int = Field(default=64, ge=1, le=65507)
     shard_size: int = Field(default=12, ge=2, le=32)
     warmup_seconds: int = Field(default=10, ge=0, le=300)

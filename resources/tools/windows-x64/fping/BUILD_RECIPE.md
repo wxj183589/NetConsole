@@ -11,14 +11,14 @@
 - 构建环境：Cygwin x86_64，运行时 `cygwin-3.6.9-1`
 - 配置参数：`--disable-ipv6 --enable-safe-limits`
 
-补丁新增 `src/cygwin_icmp_compat.h`，并在 `src/fping.c`、`src/socket4.c` 中引入该头文件，用于补齐 Cygwin 环境缺少的 ICMP 常量和结构定义。补丁哈希由 `SOURCE_PROVENANCE.json` 和发布 Guard 固定。
+补丁补齐 Cygwin 缺少的 ICMP 定义，并给 Ground Heartbeat 增加原生单调时钟遥测及暂停后跳过过期时隙的调度。Ground 启动 JSON loop 时设置 `NETCONSOLE_FPING_HEARTBEAT=1`。默认调用仍沿用上游行为。补丁哈希由 `SOURCE_PROVENANCE.json` 和发布 Guard 固定。
 
 ## 可复现步骤
 
 在具备 `git`、`gcc`、`make`、`autoconf`、`automake`、`libtoolize`、`pkg-config`、`perl`、`patch` 与 `cygcheck` 的 Cygwin x86_64 环境中执行：
 
 ```bash
-git clone https://github.com/schweikert/fping.git fping
+git -c core.autocrlf=false clone https://github.com/schweikert/fping.git fping
 cd fping
 git checkout --detach 06f9481ef3cf79c2aa973718366fb13927777689
 git apply --check /path/to/CYGWIN_ICMP_COMPAT.patch

@@ -168,16 +168,16 @@ try {
         "iperf3/CORRESPONDING_SOURCE.md" = "4cddb3ccfd370b42d62ca69f741a46b0b9f828c93b8fe9a7b99e9e686e3248c7"
     }
     $fpingHashes = [ordered]@{
-        "fping/fping.exe" = "9c9ab2f26d3d32818b53ed7b664ec53546fc5cd59f4d953e06f9d3e28673f9d9"
+        "fping/fping.exe" = "1d9758eb14e99123f5217020cbc19d8ecfd18a5a8afcd727e9b310c6edd53c1e"
         "fping/cygwin1.dll" = "d5562774ec1475bd1dab84c5249b273e60cc53e6aa968981414a4d6a3f8e2bfd"
         "fping/COPYING" = "6051b27e4b4a648f7bc8b329024da53a6e95ce88fcf0ccc259c371a74b741757"
         "fping/COPYING.LIB" = "1a45b1d0a8603dfe2cfc644f9dab970b1762f92babe2aac6eb2f5d4572c4a680"
         "fping/GPL-3.0.txt" = "0ae0485a5bd37a63e63603596417e4eb0e653334fa6c7f932ca3a0e85d4af227"
         "fping/CYGWIN_LICENSE" = "794433752103cf4bbb4a84a1bdb8fbc150abb1762704bb35fecc9f7f820be984"
         "fping/CYGWIN_LICENSE_NOTE.txt" = "39872eccdbdb5ed0952e2bf175532227defa3fc97fec69a96a7fef744535fbf4"
-        "fping/CORRESPONDING_SOURCE.md" = "a0ca3f1e13af8ad8ae66ad5c2db7c11faba3b9392ca9c1426856ae476b9f22f3"
-        "fping/BUILD_RECIPE.md" = "e1019b55830d91a97314b26985193b254507b3495f225681cc101288fa1ca1f5"
-        "fping/CYGWIN_ICMP_COMPAT.patch" = "f245e88cbc111d4bc3476c1146713cc1462fff5011baf41926f2dfdabb30bf83"
+        "fping/CORRESPONDING_SOURCE.md" = "2bc2de594c91f109152be4c04c4c60853fe39ee07add6ba52371f58703ac6af2"
+        "fping/BUILD_RECIPE.md" = "fea183b150facb2ed253ebd409b7868110cd30c0652512fa530f66c1944c43fe"
+        "fping/CYGWIN_ICMP_COMPAT.patch" = "b6824f5ca4a1d59c280df39db75b8926d5eab1f3006a22ca9acfe4e3d89ed5bc"
     }
     $approvedFiles = @(
         "fping/BUILD_RECIPE.md",
@@ -363,12 +363,12 @@ try {
     Assert-Equal -Actual $fping.platform -Expected "windows-x64-cygwin" -Label "fping platform"
     Assert-Equal -Actual $fping.verified_at -Expected "2026-07-18" -Label "fping verification date"
     Assert-Equal -Actual $fping.build.method -Expected "local Cygwin x86_64 build" -Label "fping build method"
-    Assert-Equal -Actual $fping.build.built_at -Expected "2026-06-27T00:28:00+08:00" -Label "fping build time"
-    Assert-Equal -Actual $fping.build.source_state -Expected "upstream v5.5 plus archived Cygwin ICMP compatibility patch" -Label "fping build source state"
+    Assert-Equal -Actual $fping.build.built_at -Expected "2026-12-01T06:16:55+08:00" -Label "fping build time"
+    Assert-Equal -Actual $fping.build.source_state -Expected "upstream v5.5 plus Cygwin ICMP compatibility and Ground Heartbeat timing patch" -Label "fping build source state"
     Assert-Equal -Actual $fping.build.network_required_during_product_packaging -Expected $false -Label "fping offline packaging flag"
     Assert-Equal -Actual $fping.corresponding_source_notice -Expected "CORRESPONDING_SOURCE.md" -Label "fping corresponding-source notice"
     Assert-Equal -Actual $fping.external_distribution_source_policy -Expected "publish the exact corresponding source archive beside the binary release or provide a valid written offer" -Label "fping external source policy"
-    Assert-Equal -Actual $fping.build.git_describe_at_build -Expected "v5.5-dirty" -Label "fping build source state"
+    Assert-Equal -Actual $fping.build.git_describe_at_build -Expected "v5.5-ground-heartbeat" -Label "fping build source state"
     Assert-Equal -Actual $fping.build.patch_file -Expected "CYGWIN_ICMP_COMPAT.patch" -Label "fping build patch"
     Assert-Equal -Actual $fping.build.patch_sha256 -Expected $fpingHashes["fping/CYGWIN_ICMP_COMPAT.patch"] -Label "fping build patch SHA-256"
     Assert-Equal -Actual $fping.build.recipe_file -Expected "BUILD_RECIPE.md" -Label "fping build recipe"

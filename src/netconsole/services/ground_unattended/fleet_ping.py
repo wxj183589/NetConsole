@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import threading
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -23,6 +25,70 @@ from netconsole.services.ground_unattended.syslog_runtime import (
     RawCompressionWorker,
     RawStreamWriter,
 )
+
+
+class _ProbeResults:
+    """Release completed results in probe order within one target generation."""
+
+    def __init__(self, next_seq: int | None, timeout_ms: int, period_ms: int) -> None:
+        self.next_seq = next_seq
+        self.wait_ns = (timeout_ms + period_ms) * 1_000_000
+        self.limit = timeout_ms // max(period_ms, 1) + 2
+        self.pending: dict[int, tuple[int, FpingV5Sample]] = {}
+
+    def push(self, sample: FpingV5Sample, now_ns: int) -> Iterator[tuple[FpingV5Sample, tuple[int, int] | None]]:
+        seq = sample.seq
+        if seq is None:
+            yield sample, None
+            return
+        if self.next_seq is None:
+            self.next_seq = seq
+        if seq >= self.next_seq:
+            self.pending.setdefault(seq, (now_ns, sample))
+        yield from self.drain(now_ns)
+
+    def drain(self, now_ns: int, *, closing: bool = False) -> Iterator[tuple[FpingV5Sample, tuple[int, int] | None]]:
+        while self.pending and self.next_seq is not None:
+            gap = None
+            if self.next_seq not in self.pending:
+                if not closing and len(self.pending) < self.limit and (
+                    now_ns - min(stamp for stamp, _ in self.pending.values()) < self.wait_ns
+                ):
+                    return
+                first = min(self.pending)
+                gap = (self.next_seq, first - 1)
+                self.next_seq = first
+            _, sample = self.pending.pop(self.next_seq)
+            self.next_seq += 1
+            yield sample, gap
+
+
+def _native_probe_timing(sample: FpingV5Sample) -> dict[str, int]:
+    body = sample.raw.get(sample.raw_type)
+    if not isinstance(body, dict):
+        return {}
+    trace = body.get("probe_timing")
+    if isinstance(trace, dict):
+        keys = ("planned_ns", "send_started_ns", "send_returned_ns", "deadline_ns", "event_ns", "skipped_slots")
+        if all(type(trace.get(key)) is int for key in keys):
+            timing = {key: trace[key] for key in keys}
+            timing["schedule_delay_ns"] = timing["send_started_ns"] - timing["planned_ns"]
+            if not sample.ok:
+                timing["timeout_processing_delay_ns"] = timing["event_ns"] - timing["deadline_ns"]
+            return timing
+    try:
+        seconds = float(body.get("timestamp"))
+    except (TypeError, ValueError):
+        return {}
+    if not math.isfinite(seconds) or seconds < 0:
+        return {}
+    event_ns = round(seconds * 1_000_000_000)
+    if not sample.ok:
+        return {"fping_timeout_processed_ns": event_ns}
+    timing = {"fping_response_received_ns": event_ns}
+    if sample.rtt_ms is not None and math.isfinite(sample.rtt_ms) and sample.rtt_ms >= 0:
+        timing["fping_send_baseline_estimate_ns"] = event_ns - round(sample.rtt_ms * 1_000_000)
+    return timing
 
 
 @dataclass(frozen=True)
@@ -221,12 +287,15 @@ class FleetPingSupervisor:
         repository: GroundUnattendedRepository,
         site_id: str,
         runner: Callable[..., Iterator[FpingV5Sample]] = run_fping_v5_json,
-        sample_callback: Callable[[FleetPingTarget, FpingV5Sample], None] | None = None,
+        sample_callback: Callable[[FleetPingTarget, FpingV5Sample], dict[str, Any] | None] | None = None,
+        durable_projection: bool = False,
     ) -> None:
         self.repository = repository
         self.site_id = site_id
         self.runner = runner
         self.sample_callback = sample_callback
+        self._durable_projection = durable_projection
+        self._projection_rows: list[dict[str, Any]] = []
         self._lock = threading.RLock()
         self._workers: dict[str, _ShardWorker] = {}
         self._targets: dict[str, FleetPingTarget] = {}
@@ -476,13 +545,16 @@ class FleetPingSupervisor:
             ):
                 del self._buckets[key]
 
-    def stop(self) -> dict[str, Any]:
+    def stop(self, *, timeout_seconds: float = 30.0) -> dict[str, Any]:
+        started_at = time.monotonic()
+        deadline = started_at + max(0.0, float(timeout_seconds))
+        worker_deadline = min(deadline, started_at + 8.0)
         with self._lock:
             workers = list(self._workers.values())
         for worker in workers:
             worker.stop_event.set()
         for worker in workers:
-            worker.thread.join(timeout=8)
+            worker.thread.join(timeout=max(0.0, worker_deadline - time.monotonic()))
         alive = [worker for worker in workers if worker.thread.is_alive()]
         if alive:
             with self._lock:
@@ -493,10 +565,12 @@ class FleetPingSupervisor:
                 "stopped_worker_count": len(workers) - len(alive),
                 "alive_worker_ids": [worker.shard_id for worker in alive],
                 "fping_processes_exited": False,
+                "blocked_component": "probe_workers",
                 "sample_count": self.sample_count,
             }
         with self._lock:
             self._workers = {}
+            self._flush_sample_projections_locked()
             if self._run_id:
                 self.flush_summaries()
             if self._correlator:
@@ -510,47 +584,39 @@ class FleetPingSupervisor:
             if self._raw_writer is not None:
                 self._raw_writer.close()
             metadata_persisted = (
-                self._raw_writer.flush_metadata(timeout=5)
+                self._raw_writer.flush_metadata(timeout=max(0.0, deadline - time.monotonic()))
                 if self._raw_writer is not None else True
             )
-            compression_stopped = (
-                self._raw_compressor.stop(timeout=5)
-                if self._raw_compressor is not None else True
+            compressor = self._raw_compressor
+            compression_stopped = compressor is None or (
+                metadata_persisted and compressor.stop(timeout=max(0.0, deadline - time.monotonic()))
             )
-            compression = (
-                self._raw_compressor.snapshot()
-                if self._raw_compressor is not None else {}
-            )
-            if not metadata_persisted or not compression_stopped:
-                return {
-                    "success": False,
-                    "worker_count": len(workers),
-                    "stopped_worker_count": len(workers),
-                    "alive_worker_ids": [],
-                    "fping_processes_exited": True,
-                    "sample_count": self._sample_count,
-                    "closed_file_count": closed_file_count,
-                    "metadata_persisted": metadata_persisted,
-                    "compression_stopped": compression_stopped,
-                    **compression,
-                }
-            self._targets = {}
-            self._transition_at = {}
-            self._run_id = ""
-            self._raw_writer = None
-            self._raw_compressor = None
-        return {
-            "success": True,
-            "worker_count": len(workers),
-            "stopped_worker_count": len(workers),
-            "alive_worker_ids": [],
-            "fping_processes_exited": True,
-            "sample_count": self.sample_count,
-            "closed_file_count": closed_file_count,
-            "metadata_persisted": metadata_persisted,
-            "compression_stopped": compression_stopped,
-            **compression,
-        }
+            compression = compressor.snapshot() if compressor is not None else {}
+            pending = compression.get("compression_pending_count", 0)
+            blocked_component = ""
+            if not metadata_persisted:
+                blocked_component = "raw_metadata"
+            elif not compression_stopped or pending != 0:
+                blocked_component = "raw_compression"
+            if not blocked_component:
+                self._targets = {}
+                self._transition_at = {}
+                self._run_id = ""
+                self._raw_writer = None
+                self._raw_compressor = None
+            return {
+                "success": not blocked_component,
+                "worker_count": len(workers),
+                "stopped_worker_count": len(workers),
+                "alive_worker_ids": [],
+                "fping_processes_exited": True,
+                "sample_count": self._sample_count,
+                "closed_file_count": closed_file_count,
+                "metadata_persisted": metadata_persisted,
+                "compression_stopped": compression_stopped,
+                "blocked_component": blocked_component,
+                **compression,
+            }
 
     def latest_mr_rtts(self, run_id: str) -> dict[str, float | None]:
         """Read actual latest observations, bounded to active targets and this run."""
@@ -776,17 +842,37 @@ class FleetPingSupervisor:
         started_event: threading.Event,
     ) -> None:
         started_event.set()
+        native = self.runner is run_fping_v5_json
+        buffers = {
+            target: _ProbeResults(0 if native else None, self._timeout_ms, self._period_ms)
+            for target in targets
+        }
+
+        def record(result: FpingV5Sample, gap: tuple[int, int] | None) -> None:
+            self._record_sample(result, shard_id, generation=generation, sequence_gap=gap)
+
         try:
-            for sample in self.runner(
-                target="",
-                targets=list(targets),
-                period_ms=self._period_ms,
-                timeout_ms=self._timeout_ms,
-                packet_size=self._packet_size,
-                count_json=None,
-                stop_event=stop_event,
-            ):
-                self._record_sample(sample, shard_id)
+            try:
+                for sample in self.runner(
+                    target="",
+                    targets=list(targets),
+                    period_ms=self._period_ms,
+                    timeout_ms=self._timeout_ms,
+                    packet_size=self._packet_size,
+                    count_json=None,
+                    stop_event=stop_event,
+                    **({"native_timestamps": True} if native else {}),
+                ):
+                    if stop_event.is_set():
+                        break
+                    if sample.ok is None or sample.target not in buffers:
+                        continue
+                    for result, gap in buffers[sample.target].push(sample, time.monotonic_ns()):
+                        record(result, gap)
+            finally:
+                for buffer in buffers.values():
+                    for result, gap in buffer.drain(time.monotonic_ns(), closing=True):
+                        record(result, gap)
             if not stop_event.is_set():
                 raise RuntimeError("fping sample stream ended unexpectedly")
         except Exception as exc:
@@ -815,12 +901,15 @@ class FleetPingSupervisor:
             )
 
     def _record_sample(
-        self, sample: FpingV5Sample, shard_id: str
+        self, sample: FpingV5Sample, shard_id: str, *,
+        generation: str = "", sequence_gap: tuple[int, int] | None = None,
     ) -> None:
         with self._lock:
             target = self._targets.get(sample.target)
-            if target is None or not self._run_id:
+            if target is None or not self._run_id or sample.ok is None:
                 return
+            if len(self._projection_rows) >= 256:
+                self._flush_sample_projections_locked()
             ts = _parse_sample_ts(sample.ts)
             self._sample_times.append(time.monotonic())
             self._last_sample_at = ts.isoformat(timespec="milliseconds")
@@ -832,7 +921,8 @@ class FleetPingSupervisor:
             transition_context = self._transition_context(
                 ts, self._transition_at.get(sample.target, "")
             )
-            sample_id = f"{self._run_id}:{sample.target}:{sample.seq or self._sample_count + 1}:{sample.ts}"
+            seq = sample.seq if sample.seq is not None else self._sample_count + 1
+            sample_id = f"{self._run_id}:{sample.target}:{generation}:{seq}:{sample.ts}"
             payload = {
                 "sample_id": sample_id,
                 "ts": ts.isoformat(timespec="milliseconds"),
@@ -876,9 +966,42 @@ class FleetPingSupervisor:
                 "warmup_ignored": warmup_ignored,
                 "target_activation_started_at": activation_started_at,
             }
+            if generation:
+                payload["probe_generation"] = generation
+            if sequence_gap:
+                payload["missing_probe_sequences"] = sequence_gap
+            timing = _native_probe_timing(sample)
+            if timing:
+                payload["probe_timing"] = {**timing, "python_processed_monotonic_ns": time.monotonic_ns()}
+            if generation or sequence_gap or self._durable_projection:
+                sample = replace(sample, raw={
+                    **sample.raw, "_ground_probe_generation": generation, "_ground_sequence_gap": sequence_gap,
+                    "_ground_projection_sample_id": sample_id if self._durable_projection else "",
+                })
+            callback = self.sample_callback
+            if callback is not None:
+                try:
+                    payload.update(callback(target, sample) or {})
+                except Exception as exc:
+                    self.repository.add_event(
+                        run_id=self._run_id,
+                        event_type="heartbeat_sample_callback_failed",
+                        severity="error",
+                        title="心跳样本状态更新失败",
+                        message=f"{exc.__class__.__name__}: {exc}",
+                        details={"target_ip": sample.target, "mr_id": target.mr_id},
+                    )
+            if self._durable_projection:
+                payload.setdefault("_heartbeat_projection", {"issue": "Heartbeat state unavailable at collection"})
             if self._raw_writer is not None:
                 write_started = time.monotonic()
-                self._raw_writer.write(payload, ts)
+                file_id, line_number = self._raw_writer.write(payload, ts)
+                if self._durable_projection:
+                    projection = payload.get("_heartbeat_projection")
+                    self._projection_rows.append({
+                        "file_id": file_id, "line_number": line_number, "sample_id": sample_id,
+                        "projection": projection, "issue": projection.get("issue", ""),
+                    })
                 self._last_sample_write_duration_ms = (
                     time.monotonic() - write_started
                 ) * 1000.0
@@ -910,25 +1033,28 @@ class FleetPingSupervisor:
                     "ap_transition_at": self._transition_at.get(sample.target, ""),
                 }
                 self._correlator.correlate(payload, context)
-            callback = self.sample_callback
-            if callback is not None:
-                try:
-                    callback(target, sample)
-                except Exception as exc:
-                    self.repository.add_event(
-                        run_id=self._run_id,
-                        event_type="heartbeat_sample_callback_failed",
-                        severity="error",
-                        title="心跳样本状态更新失败",
-                        message=f"{exc.__class__.__name__}: {exc}",
-                        details={"target_ip": sample.target, "mr_id": target.mr_id},
-                    )
             # Publish the sample count only after the callback has consumed the
             # sample. Heartbeat consumers use this counter as a lightweight
             # completion signal before reading their persisted snapshot; doing
             # it earlier allowed that reader to observe a count whose callback
             # was still in flight.
             self._sample_count += 1
+
+    def _flush_sample_projections_locked(self) -> None:
+        if not self._projection_rows:
+            return
+        checkpoints = {row["file_id"]: row["line_number"] for row in self._projection_rows}
+        if self._raw_writer is not None:
+            self._raw_writer.flush_through(checkpoints, durable=True)
+        self.repository.apply_heartbeat_projections(self._run_id, self._projection_rows)
+        self._projection_rows.clear()
+
+    @contextmanager
+    def projection_barrier(self):
+        """Exclude probe mutation while the scheduler captures lifecycle state."""
+        with self._lock:
+            self._flush_sample_projections_locked()
+            yield
 
     def _bucket_keys(self, ts: datetime, target: FleetPingTarget):
         minute = ts.replace(second=0, microsecond=0)

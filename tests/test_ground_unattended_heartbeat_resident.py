@@ -227,6 +227,54 @@ def test_read_api_is_read_only_without_starting_resident(tmp_path, monkeypatch):
     service.supervisor.close()
 
 
+def test_heartbeat_api_reads_recovered_state_without_exposing_projection_order(tmp_path):
+    app = create_app(paths=PathResolver(tmp_path / "app", tmp_path / "data"))
+    service = app.state.ground_unattended_application_service
+    repo = service.repository
+    seed(repo)
+    repo.save_heartbeat_config(HeartbeatConfigDTO(enabled=False))
+    repo.apply_heartbeat_projections(HEARTBEAT_STREAM_ID, [{
+        "file_id": "test-file", "line_number": 1, "sample_id": "test-sample",
+        "projection": {"snapshots": [{
+            "entity_type": "TRAIN", "entity_id": "train-0",
+            "snapshot": {"train_id": "train-0", "status": "CT_ONLY", "projection_order": 1},
+        }]},
+    }])
+    with TestClient(app) as client:
+        response = client.get("/api/rail-transit/ground-unattended/heartbeat")
+        assert response.status_code == 200, response.text
+        assert response.json()["trains"][0]["train_id"] == "train-0"
+        assert "projection_order" not in response.json()["trains"][0]
+        assert repo.latest_heartbeat_projection_order(HEARTBEAT_STREAM_ID) == 1
+
+
+def test_resident_stop_preserves_probe_ids_between_raw_and_derived_events(resident):
+    owner = resident
+    owner.fleet_ping._durable_projection = True
+    owner._tick()
+    address = next(iter(owner._heartbeat_fleet_targets()))
+    at = datetime.now(timezone.utc)
+    for index, success in enumerate((False, False, False, True)):
+        owner.fleet_ping._record_sample(
+            sample(address, at=at + timedelta(seconds=index), ok=success, seq=index),
+            "shard-001",
+            generation="test-generation",
+        )
+    owner.close()
+    repo = owner.repository
+    [segment] = repo.list_raw_files_for_run(HEARTBEAT_STREAM_ID)
+    path = repo.db_path.parent / segment["relative_path"]
+    raw = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [row["connection_state"] for row in raw] == ["PACKET_LOSS", "PACKET_LOSS", "OFFLINE", "RECOVERED"]
+    assert len({row["sample_id"] for row in raw}) == 4
+    assert repo.heartbeat_projection_checkpoints(HEARTBEAT_STREAM_ID) == {segment["file_id"]: (4, 0)}
+    events = {row["event_type"]: row for row in repo.list_events(HEARTBEAT_STREAM_ID)}
+    assert events["mr_offline"]["details"]["sample_id"] == raw[2]["sample_id"]
+    assert events["mr_recovered"]["details"]["sample_id"] == raw[3]["sample_id"]
+    [interval] = repo.list_ping_loss_intervals(HEARTBEAT_STREAM_ID)
+    assert (interval["state"], interval["loss_count"], interval["success_count"]) == ("RECOVERED", 3, 1)
+
+
 @pytest.mark.parametrize("failure", ["exception", "stream_end"])
 def test_fping_failure_is_degraded_backs_off_then_recovers(resident, failure):
     owner = resident

@@ -7,6 +7,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from collections import deque
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Any
 
@@ -17,7 +18,9 @@ from netconsole.services.ground_unattended.heartbeat_state import (
     HeartbeatTransition, TrainConnectivityAggregator,
 )
 from netconsole.services.ground_unattended.inventory import TrainInventorySyncService
+from netconsole.services.ground_unattended.heartbeat_recovery import recover_heartbeat_projections
 from netconsole.services.ground_unattended.ping_loss import PingLossTracker, acknowledge_loss_events
+from netconsole.services.ground_unattended.syslog_runtime import recover_raw_files
 
 LOGGER = logging.getLogger(__name__)
 HEARTBEAT_STREAM_ID = "heartbeat-resident"
@@ -96,10 +99,14 @@ class HeartbeatSupervisor:
         self._heartbeat_loss_trackers: dict[str, PingLossTracker] = {}
         self._heartbeat_event_flush_lock = threading.Lock()
         self._heartbeat_event_error = ""
+        self._heartbeat_prepared_events: list[dict[str, Any]] | None = None
+        self._heartbeat_projection_order = 0
+        self._heartbeat_projection_recovered = False
         self.fleet_ping = FleetPingSupervisor(
             repository=repository,
             site_id=site_id,
             sample_callback=self._on_fleet_ping_sample,
+            durable_projection=True,
         )
         self.inventory_sync = TrainInventorySyncService(
             paths, site_id=site_id, repository=repository, base_query=base_query,
@@ -252,6 +259,16 @@ class HeartbeatSupervisor:
         except Exception as exc:
             # Keep monitoring the last verified inventory during source faults.
             self._inventory_error = f"INVENTORY_REFRESH_FAILED: {type(exc).__name__}: {exc}"
+        if not self._heartbeat_projection_recovered:
+            recover_raw_files(
+                active_dir=self.paths.ground_unattended_root(self.site_id) / "heartbeat",
+                repository=self.repository,
+                run_id=HEARTBEAT_STREAM_ID,
+            )
+            self._heartbeat_projection_order = recover_heartbeat_projections(
+                self.repository, HEARTBEAT_STREAM_ID,
+            )
+            self._heartbeat_projection_recovered = True
         if not self._config.enabled:
             if self._fleet_started:
                 result = self.fleet_ping.stop()
@@ -266,6 +283,8 @@ class HeartbeatSupervisor:
             self.repository.migrate_resident_heartbeat(HEARTBEAT_STREAM_ID)
         inventory_snapshot = self.repository.inventory_snapshot()
         self._configure_heartbeat_targets(HEARTBEAT_STREAM_ID, snapshot=inventory_snapshot)
+        self._heartbeat_engine.offline_failures = self._config.offline_failures
+        self._heartbeat_engine.recovery_successes = self._config.recovery_successes
         if not self._restored:
             rows = self.repository.list_heartbeat_snapshots(HEARTBEAT_STREAM_ID, entity_type="MR")
             self._heartbeat_engine.restore_snapshots(rows)
@@ -474,8 +493,8 @@ class HeartbeatSupervisor:
 
 
     def _queue_heartbeat_loss_sample(
-        self, target: FleetPingTarget, sample: Any, timestamp: datetime
-    ) -> None:
+        self, target: FleetPingTarget, sample: Any, timestamp: datetime, *, preparing: bool = False,
+    ) -> dict[str, Any] | None:
         key = f"heartbeat:{target.mr_id}:{target.target_ip}"
         trackers = getattr(self, "_heartbeat_loss_trackers", None)
         if trackers is None:
@@ -508,17 +527,22 @@ class HeartbeatSupervisor:
                     exc_info=True,
                 )
         try:
+            fields = dict(run_id=self._heartbeat_run_id, target_ip=target.target_ip,
+                          train_id=target.train_id, mr_id=target.mr_id, mr_role=target.mr_position_code)
+            if preparing:
+                event = tracker.observe(success=bool(sample.ok), at=timestamp, metadata=metadata)
+                return {**event, **fields} if event is not None else None
             tracker.enqueue_observation(
                 pending,
                 success=bool(sample.ok),
                 at=timestamp,
                 metadata=metadata,
-                fields=dict(run_id=self._heartbeat_run_id, target_ip=target.target_ip,
-                            train_id=target.train_id, mr_id=target.mr_id, mr_role=target.mr_position_code),
+                fields=fields,
             )
         except RuntimeError as exc:
             self._heartbeat_event_error = f"HEARTBEAT_EVENT_BACKLOG_FULL: {exc}"
             raise
+        return None
 
 
     def _heartbeat_fleet_targets(self, *, snapshot=None) -> dict[str, FleetPingTarget]:
@@ -572,21 +596,22 @@ class HeartbeatSupervisor:
         snapshot = snapshot or self.repository.inventory_snapshot()
         self._configure_heartbeat_targets(str(run["run_id"]), snapshot=snapshot)
         desired = self._heartbeat_fleet_targets(snapshot=snapshot)
-        with self._heartbeat_lock:
-            transitions = self._heartbeat_engine.evaluate(at=now)
-            self._mark_heartbeat_transitions_dirty(transitions)
-            self._refresh_train_heartbeat_snapshots_locked(
-                self._heartbeat_engine.snapshots(), at=now
-            )
-        self._persist_heartbeat_state(at=now)
+        with self.fleet_ping.projection_barrier():
+            with self._heartbeat_lock:
+                transitions = self._heartbeat_engine.evaluate(at=now)
+                self._mark_heartbeat_transitions_dirty(transitions)
+                self._refresh_train_heartbeat_snapshots_locked(
+                    self._heartbeat_engine.snapshots(), at=now
+                )
+            self._persist_heartbeat_state(at=now, raw_flushed=True)
         return desired
 
 
-    def _on_fleet_ping_sample(self, target: FleetPingTarget, sample) -> None:
+    def _on_fleet_ping_sample(self, target: FleetPingTarget, sample) -> dict[str, Any] | None:
         with self._heartbeat_lock:
             run_id = self._heartbeat_run_id
         if not run_id or not target.mr_id:
-            return
+            return None
         try:
             timestamp = datetime.fromisoformat(str(sample.ts))
             if timestamp.tzinfo is None:
@@ -597,27 +622,16 @@ class HeartbeatSupervisor:
                 # taken over.  Never let either callback mutate the new/final
                 # heartbeat state.
                 if self._heartbeat_run_id != run_id:
-                    return
-                transitions = self._heartbeat_engine.record_observation(
-                    target.mr_id,
-                    HeartbeatIpObservation(
-                        ip=target.target_ip,
-                        success=bool(sample.ok),
-                        rtt_ms=sample.rtt_ms,
-                    ),
-                    at=timestamp,
-                )
-                snapshot = self._heartbeat_engine.snapshot(str(target.mr_id))
-                if snapshot.engine_state != "RUNNING":
-                    return
-                if sample.ok:
-                    self._last_success_at = timestamp.isoformat(timespec="milliseconds")
-                self._queue_heartbeat_loss_sample(target, sample, timestamp)
-                self._heartbeat_dirty_mrs.add(str(target.mr_id))
-                self._mark_heartbeat_transitions_dirty(transitions)
-                self._refresh_train_heartbeat_snapshots_locked(
-                    (snapshot,), at=timestamp, advance_timers=False
-                )
+                    return None
+                raw = getattr(sample, "raw", {})
+                sample_id = str(raw.get("_ground_projection_sample_id") or "")
+                if sample_id:
+                    self._heartbeat_prepared_events = []
+                try:
+                    return self._prepare_heartbeat_sample(target, sample, timestamp, raw, sample_id)
+                finally:
+                    if sample_id:
+                        self._heartbeat_prepared_events = None
         except (KeyError, ValueError, TypeError) as exc:
             self.repository.add_health_event(
                 run_id=run_id,
@@ -627,9 +641,67 @@ class HeartbeatSupervisor:
                 message=f"{exc.__class__.__name__}: {exc}",
                 details={"target_ip": target.target_ip, "mr_id": target.mr_id},
             )
+            return None
 
 
-    def _persist_heartbeat_state(self, *, at: datetime) -> None:
+    def _prepare_heartbeat_sample(self, target, sample, timestamp, raw, sample_id):
+        transitions = self._heartbeat_engine.record_observation(
+            target.mr_id,
+            HeartbeatIpObservation(
+                ip=target.target_ip,
+                success=bool(sample.ok),
+                rtt_ms=sample.rtt_ms,
+            ),
+            at=timestamp,
+            probe_generation=str(raw.get("_ground_probe_generation") or ""),
+            sequence_gap=bool(raw.get("_ground_sequence_gap")),
+        )
+        snapshot = self._heartbeat_engine.snapshot(str(target.mr_id))
+        if snapshot.engine_state != "RUNNING":
+            return None
+        ip_state = next(state for state in snapshot.ip_states if state.ip == target.target_ip)
+        timestamp = ip_state.last_probe_at or timestamp
+        if sample.ok:
+            self._last_success_at = timestamp.isoformat(timespec="milliseconds")
+        previous_dirty = snapshot.train_id in self._heartbeat_dirty_trains
+        loss = self._queue_heartbeat_loss_sample(target, sample, timestamp, preparing=bool(sample_id))
+        self._refresh_train_heartbeat_snapshots_locked(
+            (snapshot,), at=timestamp, advance_timers=False
+        )
+        result = {
+            "connection_state": ip_state.connection_state,
+            "consecutive_failures": ip_state.consecutive_failures,
+            "state_effective_at": timestamp.isoformat(timespec="milliseconds"),
+        }
+        if not sample_id:
+            self._heartbeat_dirty_mrs.add(str(target.mr_id))
+            self._mark_heartbeat_transitions_dirty(transitions)
+            return result
+        self._heartbeat_projection_order += 1
+        order = self._heartbeat_projection_order
+        snapshots = [{"entity_type": "MR", "entity_id": snapshot.mr_uuid,
+                      "snapshot": {**snapshot.to_payload(), "projection_order": order}}]
+        train_snapshot = self._train_connectivity.snapshot(snapshot.train_id)
+        if train_snapshot is not None and snapshot.train_id in self._heartbeat_dirty_trains:
+            snapshots.append({"entity_type": "TRAIN", "entity_id": snapshot.train_id,
+                              "snapshot": {**train_snapshot.to_payload(), "projection_order": order}})
+            if not previous_dirty:
+                self._heartbeat_dirty_trains.discard(snapshot.train_id)
+        events = self._heartbeat_prepared_events or []
+        for event in events:
+            event["dedup_key"] = f"heartbeat:sample:{sample_id}:{event['event_type']}:{event['mr_id'] or event['train_id']}"
+            event["details"]["sample_id"] = sample_id
+        result["_heartbeat_projection"] = {"snapshots": snapshots, "events": events, "loss": [loss] if loss else []}
+        return result
+
+
+    def _persist_heartbeat_state(self, *, at: datetime, raw_flushed: bool = False) -> None:
+        fleet = getattr(self, "fleet_ping", None)
+        barrier = fleet.projection_barrier() if fleet is not None and not raw_flushed else nullcontext()
+        with barrier:
+            self._persist_heartbeat_lifecycle(at=at)
+
+    def _persist_heartbeat_lifecycle(self, *, at: datetime) -> None:
         # SQLite IO belongs to the scheduler, outside the probe/state lock.
         # Failed batches remain queued with stable dedup keys for the next tick.
         self._persist_heartbeat_events()
@@ -666,7 +738,7 @@ class HeartbeatSupervisor:
                     continue
                 records.append(
                     {
-                        "snapshot": snapshot.to_payload(),
+                        "snapshot": {**snapshot.to_payload(), "projection_order": getattr(self, "_heartbeat_projection_order", 0)},
                         "entity_type": "MR",
                         "entity_id": snapshot.mr_uuid,
                     }
@@ -677,7 +749,7 @@ class HeartbeatSupervisor:
                     continue
                 records.append(
                     {
-                        "snapshot": train_snapshot.to_payload(),
+                        "snapshot": {**train_snapshot.to_payload(), "projection_order": getattr(self, "_heartbeat_projection_order", 0)},
                         "entity_type": "TRAIN",
                         "entity_id": train_snapshot.train_id,
                     }
@@ -761,11 +833,13 @@ class HeartbeatSupervisor:
             run_id = self._heartbeat_run_id
             if not run_id:
                 return
-            if len(self._heartbeat_pending_events) >= _HEARTBEAT_EVENT_CAPACITY:
+            prepared = getattr(self, "_heartbeat_prepared_events", None)
+            queue = self._heartbeat_pending_events if prepared is None else prepared
+            if len(queue) >= _HEARTBEAT_EVENT_CAPACITY:
                 self._heartbeat_event_error = "HEARTBEAT_EVENT_BACKLOG_FULL: 心跳事件队列已满"
                 LOGGER.error(self._heartbeat_event_error)
                 raise RuntimeError(self._heartbeat_event_error)
-            self._heartbeat_pending_events.append({
+            queue.append({
                 "run_id": run_id, "event_type": transition.event_type,
                 "severity": "warning" if "offline" in transition.event_type else "info",
                 "train_id": transition.entity_id if transition.entity_type == "TRAIN" else "",

@@ -183,7 +183,7 @@ const expectedIperfLicenseFiles = {
   'ZLIB_LICENSE.txt': 'e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2',
 }
 const expectedFpingFiles = {
-  'fping.exe': '9c9ab2f26d3d32818b53ed7b664ec53546fc5cd59f4d953e06f9d3e28673f9d9',
+  'fping.exe': '1d9758eb14e99123f5217020cbc19d8ecfd18a5a8afcd727e9b310c6edd53c1e',
   'cygwin1.dll': 'd5562774ec1475bd1dab84c5249b273e60cc53e6aa968981414a4d6a3f8e2bfd',
 }
 const expectedFpingLicenseFiles = {
@@ -194,9 +194,9 @@ const expectedFpingLicenseFiles = {
   'CYGWIN_LICENSE_NOTE.txt': '39872eccdbdb5ed0952e2bf175532227defa3fc97fec69a96a7fef744535fbf4',
 }
 const expectedFpingComplianceFiles = {
-  'BUILD_RECIPE.md': 'e1019b55830d91a97314b26985193b254507b3495f225681cc101288fa1ca1f5',
-  'CORRESPONDING_SOURCE.md': 'a0ca3f1e13af8ad8ae66ad5c2db7c11faba3b9392ca9c1426856ae476b9f22f3',
-  'CYGWIN_ICMP_COMPAT.patch': 'f245e88cbc111d4bc3476c1146713cc1462fff5011baf41926f2dfdabb30bf83',
+  'BUILD_RECIPE.md': 'fea183b150facb2ed253ebd409b7868110cd30c0652512fa530f66c1944c43fe',
+  'CORRESPONDING_SOURCE.md': '2bc2de594c91f109152be4c04c4c60853fe39ee07add6ba52371f58703ac6af2',
+  'CYGWIN_ICMP_COMPAT.patch': 'b6824f5ca4a1d59c280df39db75b8926d5eab1f3006a22ca9acfe4e3d89ed5bc',
 }
 const expectedIperfComplianceFiles = {
   'CORRESPONDING_SOURCE.md': '4cddb3ccfd370b42d62ca69f741a46b0b9f828c93b8fe9a7b99e9e686e3248c7',
@@ -1531,9 +1531,9 @@ function validateFpingDistribution(root = resolve(unpackedRoot, 'resources', 'ba
   ], 'fping provenance root')
   assertExactObject(provenance.build, {
     method: 'local Cygwin x86_64 build',
-    built_at: '2026-06-27T00:28:00+08:00',
-    git_describe_at_build: 'v5.5-dirty',
-    source_state: 'upstream v5.5 plus archived Cygwin ICMP compatibility patch',
+    built_at: '2026-12-01T06:16:55+08:00',
+    git_describe_at_build: 'v5.5-ground-heartbeat',
+    source_state: 'upstream v5.5 plus Cygwin ICMP compatibility and Ground Heartbeat timing patch',
     configure_args: ['--disable-ipv6', '--enable-safe-limits'],
     patch_file: 'CYGWIN_ICMP_COMPAT.patch',
     patch_sha256: expectedFpingComplianceFiles['CYGWIN_ICMP_COMPAT.patch'],

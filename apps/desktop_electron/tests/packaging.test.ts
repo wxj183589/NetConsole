@@ -498,7 +498,7 @@ describe('Electron-only packaging', () => {
   it('pins the actual patched fping build and Cygwin corresponding source', () => {
     const script = readFileSync(resolve(appRoot, 'scripts', 'package-smoke.mjs'), 'utf8').toLowerCase()
 
-    expect(script).toContain('v5.5-dirty')
+    expect(script).toContain('v5.5-ground-heartbeat')
     expect(script).toContain('cygwin_icmp_compat.patch')
     expect(script).toContain('build_recipe.md')
     expect(script).toContain('cygwin-3.6.9-1-src.tar.xz')

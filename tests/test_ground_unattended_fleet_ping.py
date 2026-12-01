@@ -16,7 +16,10 @@ from netconsole.repositories.ground_unattended_repository import (
 from netconsole.services.ground_unattended.fleet_ping import (
     FleetPingSupervisor,
     FleetPingTarget,
+    _ProbeResults,
+    _native_probe_timing,
 )
+from netconsole.services.ground_unattended.syslog_runtime import RawCompressionWorker
 from netconsole.services.ground_unattended.timeline import (
     GroundUnattendedTimelineCorrelator,
 )
@@ -32,6 +35,50 @@ def test_fping_runner_keeps_single_target_and_supports_multiple_targets(
     assert single[-1:] == ["192.0.2.1"]
     assert multiple[-2:] == ["192.0.2.1", "192.0.2.2"]
     assert multiple.count("-l") == 1
+    timed = build_fping_v5_args(tmp_path / "fping.exe", "127.0.0.1", 1000, 1000, native_timestamps=True)
+    assert "-D" in timed and "-D" not in single
+
+
+def _probe(seq, ok, *, host="127.0.0.1", timestamp="12.34567"):
+    kind = "resp" if ok else "timeout"
+    return FpingV5Sample(
+        ts="2026-12-01T10:00:01+08:00", target=host, seq=seq, ok=ok,
+        rtt_ms=0.321 if ok else None, timeout_ms=1000, size=64 if ok else None,
+        error="" if ok else "timeout", backend=BACKEND, raw_type=kind, raw={kind: {"timestamp": timestamp}},
+    )
+
+
+def test_probe_results_order_and_immutable_timeout_are_independent_per_address():
+    primary, backup = _ProbeResults(0, 3000, 1000), _ProbeResults(0, 3000, 1000)
+    assert list(primary.push(_probe(1, True), 1_000_000_000)) == []
+    other = _probe(0, True, host="127.0.0.2")
+    assert list(backup.push(other, 1_000_000_000)) == [(other, None)]
+    first = _probe(0, False)
+    assert [(p.seq, p.ok, gap) for p, gap in primary.push(first, 2_000_000_000)] == [
+        (0, False, None), (1, True, None),
+    ]
+    assert list(primary.push(_probe(0, True), 2_000_000_000)) == []
+    assert list(primary.push(first, 2_000_000_001)) == []
+
+
+def test_probe_results_release_missing_sequence_without_inventing_failure():
+    buffer = _ProbeResults(0, 1000, 1000)
+    later = _probe(2, True)
+    assert list(buffer.push(later, 1_000_000_000)) == []
+    assert list(buffer.drain(2_999_999_999)) == []
+    assert list(buffer.drain(3_000_000_000)) == [(later, (0, 1))]
+    newest = _probe(4, True)
+    assert list(buffer.push(newest, 3_000_000_000)) == []
+    assert list(buffer.drain(3_000_000_000, closing=True)) == [(newest, (3, 3))]
+
+
+def test_probe_timing_labels_native_receive_and_timeout_domains_without_filling_missing_send():
+    assert _native_probe_timing(_probe(0, True)) == {
+        "fping_response_received_ns": 12_345_670_000,
+        "fping_send_baseline_estimate_ns": 12_345_349_000,
+    }
+    assert _native_probe_timing(_probe(0, False)) == {"fping_timeout_processed_ns": 12_345_670_000}
+    assert _native_probe_timing(_probe(0, True, timestamp="nan")) == {}
 
 
 def test_fping_shard_failure_reports_health_without_serial_fallback() -> None:
@@ -341,6 +388,7 @@ def test_fleet_hour_segments_compress_and_stop_timeout_keeps_run_for_retry(tmp_p
         assert not incomplete["success"]
         assert incomplete["fping_processes_exited"]
         assert not incomplete["compression_stopped"]
+        assert incomplete["blocked_component"] == "raw_compression"
         assert fleet._run_id == "compression-stop"
         assert fleet._raw_writer is not None
         assert fleet._raw_compressor is compressor
@@ -359,6 +407,71 @@ def test_fleet_hour_segments_compress_and_stop_timeout_keeps_run_for_retry(tmp_p
     finally:
         monkeypatch.setattr(compressor, "stop", real_stop)
         fleet.stop()
+
+
+def test_fleet_drains_registered_overflow_in_one_stop(tmp_path, monkeypatch) -> None:
+    repository = GroundUnattendedRepository(tmp_path / "ground" / "index.sqlite", site_id="site-a")
+    fleet = FleetPingSupervisor(repository=repository, site_id="site-a", runner=_idle_runner)
+    fleet.start(
+        run_id="drain-overflow", run_date="2026-07-25", active_dir=repository.db_path.parent / "active",
+        period_ms=1000, timeout_ms=1000, packet_size=64, shard_size=64,
+        correlation_tolerance_seconds=15, switch_before_seconds=5, switch_after_seconds=5,
+    )
+    compressor = fleet._raw_compressor
+    assert compressor is not None
+    real_compress = compressor._compress
+    entered, release = threading.Event(), threading.Event()
+
+    def hold_first_file(values, path):
+        entered.set()
+        assert release.wait(10)
+        real_compress(values, path)
+
+    monkeypatch.setattr(compressor, "_compress", hold_first_file)
+    for index in range(80):
+        fleet._raw_writer.write(
+            {"train_id": f"mr-{index}", "target_ip": f"192.0.2.{index + 1}", "ok": True},
+            datetime.now().astimezone(),
+        )
+    result = {}
+    def stop():
+        result.update(fleet.stop())
+
+    stopper = threading.Thread(target=stop)
+    stopper.start()
+    try:
+        assert entered.wait(4)
+        _wait_until(lambda: compressor.snapshot()["compression_queue_full_count"] > 0)
+        assert compressor._stop.wait(4)
+    finally:
+        release.set()
+        stopper.join(30)
+
+    assert not stopper.is_alive()
+    assert result["success"], result
+    assert result["compression_pending_count"] == 0
+    assert result["compression_completed_count"] == 80
+    assert result["compression_worker_alive"] is False
+    assert all(row["gzip_path"] for row in repository.list_raw_files(data_type="ping"))
+
+
+def test_ping_compressor_recovers_registered_abruptly_closed_segment(tmp_path) -> None:
+    repository = GroundUnattendedRepository(tmp_path / "ground" / "index.sqlite", site_id="site-a")
+    path = repository.db_path.parent / "recovered.ndjson"
+    raw = '{"sample_id":"probe-1","ok":true}\n'
+    path.write_text(raw, encoding="utf-8")
+    repository.upsert_raw_file({
+        "file_id": "recovered-ping", "run_id": "recovered-run", "data_type": "ping",
+        "relative_path": path.name, "record_count": 1, "status": "RECOVERED",
+        "archive_status": "PENDING",
+    })
+    compressor = RawCompressionWorker(repository=repository, run_id="recovered-run", data_type="ping")
+    assert compressor.stop()
+    registered = repository.get_raw_file("recovered-ping")
+    assert registered["status"] == "RECOVERED"
+    assert registered["gzip_path"] == "recovered.ndjson.gz"
+    assert compressor.snapshot()["compression_pending_count"] == 0
+    assert path.read_text(encoding="utf-8") == raw
 
 
 def test_timeline_marks_loss_unknown_when_snapshot_exceeds_tolerance(tmp_path) -> None:

@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import EngineeringContextPanel from '../rail-transit/EngineeringContextPanel.vue'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { t } from '../../i18n/runtime'
 import { getGroundMrMonitoring, listGroundSyslogRecords } from '../../api/groundUnattended'
 import type { GroundHeartbeatMr, GroundMeshMonitorEvent, GroundMrMonitoring } from '../../types/groundUnattended'
 import MrMonitoringChart from './MrMonitoringChart.vue'
-import { heartbeatPointValues, pingStatusLabel } from './pingChartStatus'
+import { heartbeatPointValues, pingStatusLabel, heartbeatWindowStatistics, heartbeatWindowSummary } from './pingChartStatus'
 const props = defineProps<{ mr: GroundHeartbeatMr; runId: string; active: boolean; section: string; terminalEnabled: boolean; quickEnabled: boolean; monitorState?: string }>()
 const emit = defineEmits<{ (event: 'close'): void; (event: 'terminal'): void; (event: 'quick-ping'): void }>()
 function formatLocalDateTime(value: string | undefined): string {
@@ -16,7 +16,7 @@ function formatLocalDateTime(value: string | undefined): string {
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]))
   return `${values.year}-${values.month}-${values.day} ${values.hour}:${values.minute}:${values.second}`
 }
-const result = ref<GroundMrMonitoring | null>(null), error = ref(''), loading = ref(false)
+const result = shallowRef<GroundMrMonitoring | null>(null), error = ref(''), loading = ref(false)
 const range = ref<number | string>(60), interval = ref(5), paused = ref(false), fullScreen = ref(false)
 const lossEventsOpen = ref<string[]>([])
 const customStart = ref(''), customEnd = ref(''), chartStart = ref(''), chartEnd = ref(''), visibleStart = ref(''), visibleEnd = ref(''), selectedTime = ref('')
@@ -47,20 +47,47 @@ async function load(): Promise<void> {
     const [start, end] = bounds()
     const data = await getGroundMrMonitoring(props.mr.mr_uuid, { run_id: props.runId, data_mode: 'LIVE_COLLECTION', start_time: start, end_time: end }, { signal: request.signal })
     if (current !== generation || !enabled.value) return
-    result.value = data; chartStart.value = start; chartEnd.value = end; visibleStart.value = start; visibleEnd.value = end; error.value = ''
+    const followsLiveRange = visibleStart.value === chartStart.value && visibleEnd.value === chartEnd.value
+    const clippedStart = Math.max(Date.parse(start), Date.parse(visibleStart.value))
+    const clippedEnd = Math.min(Date.parse(end), Date.parse(visibleEnd.value))
+    const preserveZoom = !followsLiveRange && clippedStart < clippedEnd
+    result.value = data
+    chartStart.value = start
+    chartEnd.value = end
+    visibleStart.value = preserveZoom ? new Date(clippedStart).toISOString() : start
+    visibleEnd.value = preserveZoom ? new Date(clippedEnd).toISOString() : end
+    error.value = ''
   } catch (reason) { if (current === generation && !request.signal.aborted) error.value = reason instanceof Error ? reason.message : String(reason) }
   finally { if (current === generation) { controller = null; loading.value = false } }
 }
 function restart(clear = false): void {
   stop()
-  if (clear) { result.value = null; selectedEvent.value = null; rawText.value = ''; error.value = ''; selectedTime.value = '' }
+  if (clear) {
+    result.value = null
+    selectedEvent.value = null
+    rawText.value = ''
+    rawError.value = ''
+    error.value = ''
+    selectedTime.value = ''
+    visibleStart.value = chartStart.value
+    visibleEnd.value = chartEnd.value
+  }
   if (enabled.value) { void load(); if (!paused.value && range.value !== 'custom') timer = setInterval(() => { void load() }, interval.value * 1000) }
 }
 watch([enabled, () => props.mr.mr_uuid, () => props.runId], () => restart(true), { immediate: true })
-watch([range, interval, paused], () => { if (range.value !== 'custom') restart() ; else stop() })
+watch([range, interval, paused], ([nextRange], [previousRange]) => {
+  if (nextRange !== previousRange) {
+    visibleStart.value = chartStart.value
+    visibleEnd.value = chartEnd.value
+  }
+  if (nextRange !== 'custom') restart()
+  else stop()
+})
 async function selectEvent(event: GroundMeshMonitorEvent): Promise<void> {
   selectedEvent.value = event; selectedTime.value = event.event_time; rawText.value = event.raw_text; rawError.value = ''
   rawController?.abort()
+  rawController = null
+  rawLoading.value = false
   if (event.raw_text || !event.raw_file_id) return
   const request = new AbortController(), current = generation; rawController = request; rawLoading.value = true
   try {
@@ -138,8 +165,8 @@ onBeforeUnmount(stop)
         <el-alert v-if="result.series.diagnostics.truncated || result.events_truncated" :title="t('ground.monitor.truncated', '查询达到有界预算，当前统计和事件可能不完整，请缩小范围。')" type="warning" :closable="false" />
         <p class="evidence-note">{{ t('ground.monitor.evidence_note', '丢包率只统计实际有效探测，空白不代表丢包。Peer 主用区间只由相邻且身份连续的 MESH_ACTIVELINK_SWITCH 证明；末次证据后与缺失段保持无数据。') }}</p>
         <div v-if="selectedSection !== 'mesh' && selectedSection !== 'timeline'" class="ping-chart-stack">
-          <section v-if="primaryData"><h4>主用管理 IP · 通断状态</h4><MrMonitoringChart mode="heartbeat" :data="primaryData" :start="chartStart" :end="chartEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="selectedTime" @viewport-change="changeViewport" @cursor-change="selectedTime = $event" /></section>
-          <section v-if="backupData"><button class="backup-toggle" @click="backupExpanded = !backupExpanded"><b>备用管理 IP · 通断状态</b><span>{{ backupExpanded ? '收起' : '展开' }}</span></button><MrMonitoringChart v-if="backupExpanded" mode="heartbeat" :data="backupData" :start="chartStart" :end="chartEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="selectedTime" @viewport-change="changeViewport" @cursor-change="selectedTime = $event" /></section>
+          <section v-if="primaryData"><h4>主用管理 IP · 通断状态</h4><p>{{ heartbeatWindowSummary(heartbeatWindowStatistics(primaryData.series.points, visibleStart, visibleEnd)) }}</p><MrMonitoringChart mode="heartbeat" :data="primaryData" :start="chartStart" :end="chartEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="selectedTime" @viewport-change="changeViewport" @cursor-change="selectedTime = $event" /></section>
+          <section v-if="backupData"><button class="backup-toggle" @click="backupExpanded = !backupExpanded"><b>备用管理 IP · 通断状态</b><span>{{ backupExpanded ? '收起' : '展开' }}</span></button><p v-if="backupExpanded">{{ heartbeatWindowSummary(heartbeatWindowStatistics(backupData.series.points, visibleStart, visibleEnd)) }}</p><MrMonitoringChart v-if="backupExpanded" mode="heartbeat" :data="backupData" :start="chartStart" :end="chartEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="selectedTime" @viewport-change="changeViewport" @cursor-change="selectedTime = $event" /></section>
         </div>
         <section v-if="selectedSection !== 'ping' && result.peer_intervals?.length" class="peer-chart"><h4>Peer AP 主用链路时间区间 · 原始 RSSI</h4><MrMonitoringChart mode="peer" :data="result" :start="chartStart" :end="chartEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="selectedTime" @viewport-change="changeViewport" @cursor-change="selectedTime = $event" /></section>
         <p v-if="!result.series.points.length">{{ t('ground.monitor.no_samples', '选定范围没有 Ping 样本') }}</p>

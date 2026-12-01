@@ -63,6 +63,7 @@ def build_fping_v5_args(
     *,
     targets: list[str] | tuple[str, ...] | None = None,
     interval_ms: int | None = None,
+    native_timestamps: bool = False,
 ) -> list[str]:
     normalized_targets = list(
         dict.fromkeys(
@@ -79,6 +80,8 @@ def build_fping_v5_args(
         "-b",
         str(max(1, min(65_507, int(packet_size)))),
     ]
+    if native_timestamps:
+        args.append("-D")
     if interval_ms is not None:
         args.extend(["-i", str(max(1, int(interval_ms)))])
     args.extend([
@@ -107,6 +110,7 @@ def run_fping_v5_json(
     process_started_event: threading.Event | None = None,
     interval_ms: int | None = None,
     process_observer: Callable[[subprocess.Popen[str]], None] | None = None,
+    native_timestamps: bool = False,
 ) -> Iterator[FpingV5Sample]:
     if stop_event is not None and stop_event.is_set():
         return
@@ -119,6 +123,7 @@ def run_fping_v5_json(
         packet_size,
         targets=targets,
         interval_ms=interval_ms,
+        native_timestamps=native_timestamps,
     )
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     raw_file = _open_text(output_raw_log_path)
@@ -131,6 +136,7 @@ def run_fping_v5_json(
     try:
         process = subprocess.Popen(
             args,
+            **({"env": {**os.environ, "NETCONSOLE_FPING_HEARTBEAT": "1"}} if native_timestamps else {}),
             cwd=paths.fping_path.parent,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,

@@ -2,7 +2,7 @@ import type { GroundMrMonitoring } from '../../types/groundUnattended'
 import { t } from '../../i18n/runtime'
 import type { NetConsoleChartTokens } from '../../theme/echarts'
 import { createMultiSeriesTimeChartBaseOption } from '../charts/multiSeriesTimeChart'
-import { PING_CHART_COLORS, heartbeatPointValues, isPingFailureStatus, isPingUncertainStatus, pingPointValues, pingStatusLabel, pingTooltipFormatter, type PingChartPoint } from './pingChartStatus'
+import { PING_CHART_COLORS, compareHeartbeatStateTime, heartbeatPointValues, heartbeatStateTime, isPingFailureStatus, isPingUncertainStatus, pingPointValues, pingStatusLabel, pingTooltipFormatter, type PingChartPoint } from './pingChartStatus'
 
 const escape = (value: unknown): string => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!)
 const sourceLabel = (value: unknown): string => ({ SYSLOG: 'Syslog', AC: 'AC Mesh-Link' } as Record<string, string>)[String(value || '').toUpperCase()] || '无数据'
@@ -63,12 +63,6 @@ export function mrMonitoringChartOption(
     { type: 'inside', xAxisIndex, filterMode: 'none', zoomOnMouseWheel: true, moveOnMouseMove: true, startValue: visibleBegin, endValue: visibleFinish, minValueSpan: 1000 },
     ...(slider ? [{ type: 'slider', xAxisIndex, bottom: 8, filterMode: 'none', zoomOnMouseWheel: true, moveOnMouseMove: true, startValue: visibleBegin, endValue: visibleFinish, minValueSpan: 1000 }] : []),
   ]
-  const points = data.series.points.filter((point) => !point.warmup_ignored && Date.parse(point.ts) >= begin && Date.parse(point.ts) <= finish)
-  const ips = [...new Set(points.map((point) => point.target_ip))]
-  const intervalColors = peerIntervalColorMap(data.peer_intervals)
-  const intervals = chronologicalPeerIntervals(data.peer_intervals).filter((row) => Date.parse(row.end) >= begin && Date.parse(row.start) <= finish)
-  const peers = [...new Set(intervals.map((row) => row.peer_name || row.bssid || 'UNKNOWN'))]
-  const meshEvents = (data.mesh_events || []).filter((row) => Date.parse(row.event_time || row.receive_time) >= begin && Date.parse(row.event_time || row.receive_time) <= finish)
   if (mode === 'navigator') {
     return {
       ...createMultiSeriesTimeChartBaseOption(theme, { unit: '', pointCount: 2, showLegend: false, reserveLegendSpace: false }),
@@ -81,48 +75,94 @@ export function mrMonitoringChartOption(
         markLine: selectedTime ? { silent: true, symbol: 'none', data: [{ xAxis: Date.parse(selectedTime), label: { show: false } }] } : { data: [] } }],
     }
   }
+  const points = data.series.points.filter((point) => (mode === 'heartbeat' || !point.warmup_ignored) && Date.parse(point.ts) >= begin && Date.parse(point.ts) <= finish)
+  const ips = [...new Set(points.map((point) => point.target_ip))]
+  const intervalColors = peerIntervalColorMap(data.peer_intervals)
+  const intervals = chronologicalPeerIntervals(data.peer_intervals).filter((row) => Date.parse(row.end) >= begin && Date.parse(row.start) <= finish)
+  const peers = [...new Set(intervals.map((row) => row.peer_name || row.bssid || 'UNKNOWN'))]
+  const meshEvents = (data.mesh_events || []).filter((row) => Date.parse(row.event_time || row.receive_time) >= begin && Date.parse(row.event_time || row.receive_time) <= finish)
   if (mode === 'heartbeat') {
-    const statusRows = ips.flatMap((ip) => points
-      .filter((point) => point.target_ip === ip)
-      .sort((left, right) => Date.parse(left.ts) - Date.parse(right.ts)))
-    const statusSeries = ips.flatMap((ip) => {
-      const rows = statusRows.filter((point) => point.target_ip === ip)
-      const suffix = ips.length > 1 ? ` · ${ip}` : ''
-      const online: Array<[number, number | null]> = [], offline: Array<[number, number | null]> = [], unknown: Array<[number, number | null]> = []
-      rows.forEach((row) => {
+    const byTime = new Map<number, typeof points>()
+    const transitionsAt = new Map<number, typeof points>()
+    for (const point of points) {
+      const time = Date.parse(point.ts)
+      const rows = byTime.get(time) || []
+      rows.push(point)
+      byTime.set(time, rows)
+    }
+    const stateRows = data.series.points.filter((point) => point.connection_state).sort(compareHeartbeatStateTime)
+    const heartbeatIps = [...new Set([...ips, ...stateRows
+      .filter((point) => {
+        const time = Date.parse(heartbeatStateTime(point))
+        return time >= begin && time <= finish
+      }).map((point) => point.target_ip)])]
+    const statusSeries = heartbeatIps.flatMap((ip) => {
+      const rows = points.filter((point) => point.target_ip === ip)
+      const suffix = heartbeatIps.length > 1 ? ` · ${ip}` : ''
+      const online: number[][] = [], failures: number[][] = [], unknown: number[][] = []
+      const transitions: Array<{ value: number[]; itemStyle: { color: string } }> = []
+      for (const row of rows) {
+        const time = Date.parse(row.ts)
         const status = heartbeatPointValues(row as unknown as Record<string, unknown>).status
-        online.push([Date.parse(row.ts), status === 'SUCCESS' ? 1 : null])
-        offline.push([Date.parse(row.ts), isPingFailureStatus(status) ? 0 : null])
-        unknown.push([Date.parse(row.ts), isPingUncertainStatus(status) ? 0.5 : null])
-      })
+        if (status === 'SUCCESS') online.push([time, 0])
+        else if (isPingFailureStatus(status)) failures.push([time, 0.75])
+        else unknown.push([time, 0])
+      }
+      let previous: string | null | undefined
+      for (const row of stateRows) {
+        if (row.target_ip !== ip) continue
+        const time = Date.parse(heartbeatStateTime(row))
+        const transition = row.connection_state === 'RECOVERED' || (row.connection_state === 'OFFLINE' && previous !== 'OFFLINE')
+        if (transition && time >= begin && time <= finish) {
+          transitions.push({ value: [time, row.connection_state === 'OFFLINE' ? 0.85 : 0.1],
+            itemStyle: { color: row.connection_state === 'OFFLINE' ? PING_CHART_COLORS.failure : PING_CHART_COLORS.success } })
+          const atTime = transitionsAt.get(time) || []
+          atTime.push(row)
+          transitionsAt.set(time, atTime)
+        }
+        previous = row.connection_state
+      }
       return [
-        { id: `heartbeat-online:${ip}`, name: `正常连通${suffix}`, type: 'line', data: online, connectNulls: false, showSymbol: true, symbolSize: 7, lineStyle: { color: PING_CHART_COLORS.success, width: 2 }, itemStyle: { color: PING_CHART_COLORS.success } },
-        { id: `heartbeat-offline:${ip}`, name: `不通/超时${suffix}`, type: 'line', data: offline, connectNulls: false, showSymbol: true, symbolSize: 7, lineStyle: { color: PING_CHART_COLORS.failure, width: 2 }, itemStyle: { color: PING_CHART_COLORS.failure } },
-        { id: `heartbeat-unknown:${ip}`, name: `未知${suffix}`, type: 'scatter', data: unknown, symbol: 'diamond', symbolSize: 8, itemStyle: { color: PING_CHART_COLORS.unknown } },
+        { id: `heartbeat-online:${ip}`, name: `正常连通${suffix}`, type: 'scatter', data: online, symbolSize: 6, itemStyle: { color: PING_CHART_COLORS.success } },
+        { id: `heartbeat-loss:${ip}`, name: `丢包/超时${suffix}`, type: 'custom', data: failures, clip: true, itemStyle: { color: PING_CHART_COLORS.failure },
+          renderItem: (_params: unknown, api: { value: (dimension: number) => number; coord: (point: number[]) => number[] }) => {
+            const [x, bottom] = api.coord([api.value(0), 0])
+            const [, top] = api.coord([api.value(0), api.value(1)])
+            return { type: 'rect', shape: { x: x! - 1, y: top, width: 2, height: bottom! - top! }, style: { fill: PING_CHART_COLORS.failure } }
+          } },
+        { id: `heartbeat-unknown:${ip}`, name: `未知${suffix}`, type: 'scatter', data: unknown, symbol: 'diamond', symbolSize: 7, itemStyle: { color: PING_CHART_COLORS.unknown } },
+        { id: `heartbeat-transition:${ip}`, name: `离线 / 恢复${suffix}`, type: 'scatter', data: transitions, symbol: 'triangle', symbolSize: 10 },
       ]
     })
     return {
-      ...createMultiSeriesTimeChartBaseOption(theme, { unit: '', pointCount: statusRows.length, showLegend: true }),
-      color: [PING_CHART_COLORS.success, PING_CHART_COLORS.failure, PING_CHART_COLORS.unknown], toolbox: { show: false },
-      legend: { top: 4, type: 'scroll' }, grid: { left: 65, right: 50, top: 44, bottom: 64, outerBoundsMode: 'same', outerBoundsContain: 'axisLabel' },
-      xAxis: { type: 'time', min: begin, max: finish, axisPointer: { show: true, snap: false } },
-      yAxis: { type: 'value', min: 0, max: 1, interval: 1, name: '通断', axisLabel: { formatter: (value: number) => value === 1 ? '连通' : '不通' }, splitLine: { show: false } },
+      ...createMultiSeriesTimeChartBaseOption(theme, { unit: '', pointCount: points.length, showLegend: true }),
+      animation: false, toolbox: { show: false },
+      legend: { top: 4, type: 'scroll' }, grid: { left: 34, right: 50, top: 44, bottom: 40 },
+      xAxis: { type: 'time', min: begin, max: finish, axisPointer: { show: true, snap: true }, axisLine: { show: true } },
+      yAxis: { type: 'value', min: -0.07, max: 1, show: false },
       dataZoom: dataZoom(),
-      tooltip: { trigger: 'axis', confine: true, appendToBody: false, extraCssText: 'pointer-events:none;max-width:360px;max-height:220px;overflow:hidden', formatter: (params: unknown) => {
-        const rows = Array.isArray(params) ? params as Array<{ axisValue?: number | string; data?: [number, number | null] }> : []
+      tooltip: { trigger: 'axis', confine: true, appendToBody: false, extraCssText: 'pointer-events:none;max-width:360px;max-height:270px;overflow:hidden', formatter: (params: unknown) => {
+        const rows = Array.isArray(params) ? params as Array<{ axisValue?: number | string }> : []
         const time = Number(rows[0]?.axisValue)
-        const samples = statusRows.filter((point) => Date.parse(point.ts) === time)
-        const details = samples.length
-          ? samples.map((point) => {
-            const status = heartbeatPointValues(point as unknown as Record<string, unknown>).status
-            const label = pingStatusLabel(status)
-            const rawResult = typeof point.ok === 'boolean' ? (point.ok ? '成功响应' : '失败/超时') : '状态缺失'
-            const latency = point.rtt_ms == null ? '无数据' : `${point.rtt_ms} ms`
-            const reason = point.error_reason ? `<br>原因：${escape(point.error_reason)}` : ''
-            return `管理地址：${escape(point.target_ip)}<br>状态：${label}<br>延迟：${escape(latency)}<br>原始采集结果：${rawResult}${reason}<br>采样来源：Heartbeat`
-          }).join('<br>')
-          : '管理地址：无数据<br>状态：未知<br>采样来源：Heartbeat'
-        return `采样时间：${Number.isFinite(time) ? escape(new Date(time).toLocaleString()) : '无数据'}<br>${details}`
+        const samples = byTime.get(time) || []
+        const details = samples.map((point) => {
+          const status = heartbeatPointValues(point as unknown as Record<string, unknown>).status
+          const route = point.target_ip === data.mr?.management_ip ? '主用' : point.target_ip === data.mr?.backup_management_ip ? '备用' : '未标注'
+          const latency = status === 'SUCCESS' && point.rtt_ms != null ? `${point.rtt_ms} ms` : '无数据'
+          const rawResult = status === 'SUCCESS' ? '成功响应' : isPingFailureStatus(status) ? '失败/超时' : '状态缺失'
+          return [
+            `管理地址：${escape(point.target_ip)} · ${route}`, `状态：${pingStatusLabel(status)}`,
+            `探测序号：${escape(point.seq ?? '无记录')}`, `延迟：${escape(latency)}`,
+            `超时设置：${point.timeout_ms == null ? '无记录' : `${escape(point.timeout_ms)} ms`}`,
+            `连续失败：${escape(point.consecutive_failures ?? '无记录')}`,
+            `连接状态：${escape(point.connection_state ?? '无记录')}`,
+            `原始采集结果：${rawResult}`, '采样来源：Heartbeat',
+          ].join('<br>')
+        }).join('<br>')
+        const transitions = (transitionsAt.get(time) || []).map((point) =>
+          `状态生效：${escape(point.target_ip)} · ${point.connection_state === 'OFFLINE' ? '离线' : '已恢复'}`).join('<br>')
+        const label = samples.length ? '采样时间' : '状态时间'
+        return `${label}：${Number.isFinite(time) ? escape(new Date(time).toLocaleString()) : '无数据'}<br>${[details, transitions].filter(Boolean).join('<br>') || '未知'}`
       } },
       series: statusSeries,
     }

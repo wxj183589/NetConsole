@@ -14,7 +14,7 @@ vi.mock('../../composables/useUserSelectedExport', () => ({
   }),
 }))
 vi.mock('../../features', async (original) => ({ ...await original<typeof import('../../features')>(), isFeatureEnabled: () => true }))
-afterEach(() => { clearSiteContext(); vi.resetAllMocks() })
+afterEach(() => { clearSiteContext(); sessionStorage.clear(); vi.resetAllMocks() })
 
 describe('Ground history playback isolation', () => {
   it('keeps the selected Quick Ping target while Windows Save As is open', async () => {
@@ -126,6 +126,53 @@ describe('Ground history playback isolation', () => {
     wrapper.unmount()
   })
 
+  it('keeps MR discovery alive when querying during an A to B to A switch and restores selection after remount', async () => {
+    const first = { run_id: 'first', actual_started_at: '2026-11-07T00:00:00Z', actual_ended_at: '2026-11-07T01:00:00Z' } as GroundRun
+    const second = { ...first, run_id: 'second' }
+    const firstRows = { mrs: [
+      { mr_uuid: 'mr-ct', train_id: 'train', role: 'CT' },
+      { mr_uuid: 'mr-cw', train_id: 'train', role: 'CW' },
+    ] }
+    const secondRows = { mrs: [{ mr_uuid: 'other', train_id: 'other-train', role: 'CT' }] }
+    api.heartbeat.mockResolvedValueOnce(firstRows).mockResolvedValueOnce(secondRows)
+    let finish!: (response: typeof firstRows) => void
+    api.heartbeat.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve })).mockResolvedValue(firstRows)
+    const mountPlayback = () => shallowMount(GroundHistoryPlayback, {
+      props: { siteId: 'demo', runs: [first, second], trains: [], active: true },
+      global: { stubs: { ElSelect: true, ElOption: true, ElDatePicker: true, ElButton: true, ElAlert: true } },
+    })
+    type Playback = { selectedRunId: string; selectedMrId: string; range: Date[]; query: () => Promise<void>; historyLoading: boolean }
+    const wrapper = mountPlayback()
+    await flushPromises()
+    const view = wrapper.vm as unknown as Playback
+    view.selectedMrId = 'mr-cw'
+    const chosen = [new Date('2026-11-07T00:10:00Z'), new Date('2026-11-07T00:20:00Z')]
+    view.range = chosen
+    view.selectedRunId = 'second'
+    await flushPromises()
+    expect(view.selectedMrId).toBe('other')
+    view.selectedRunId = 'first'
+    const signal = api.heartbeat.mock.calls[2]![1].signal as AbortSignal
+    await view.query()
+    expect(signal.aborted).toBe(false)
+    expect(view.historyLoading).toBe(true)
+    expect(api.monitor).not.toHaveBeenCalled()
+    finish(firstRows)
+    await flushPromises()
+    expect(view.historyLoading).toBe(false)
+    expect(view.selectedMrId).toBe('mr-cw')
+    expect(view.range).toEqual(chosen)
+    wrapper.unmount()
+
+    const remounted = mountPlayback()
+    await flushPromises()
+    const restored = remounted.vm as unknown as Playback
+    expect(restored.selectedRunId).toBe('first')
+    expect(restored.selectedMrId).toBe('mr-cw')
+    expect(restored.range).toEqual(chosen)
+    remounted.unmount()
+  })
+
   it('puts one navigator before five independently collapsible chart regions', async () => {
     const run = { run_id: 'run-1', actual_started_at: '2026-11-07T00:00:00Z', actual_ended_at: '2026-11-07T01:00:00Z' } as unknown as GroundRun
     const train = { train_id: 'train-1', train_no: '001', endpoints: [{ mr_id: 'mr-1', endpoint: 'CT', mr_name: 'MR-1' }] } as unknown as GroundTrain
@@ -157,6 +204,7 @@ describe('Ground history playback isolation', () => {
         },
       } },
     })
+    await flushPromises()
     await (wrapper.vm as unknown as { query: () => Promise<void> }).query()
     await wrapper.vm.$nextTick()
     expect(wrapper.findAll('.navigator')).toHaveLength(1)

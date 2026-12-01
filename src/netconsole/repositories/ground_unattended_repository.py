@@ -861,6 +861,16 @@ CREATE TABLE IF NOT EXISTS ground_unattended_heartbeat_states (
 CREATE INDEX IF NOT EXISTS idx_ground_heartbeat_states_query
 ON ground_unattended_heartbeat_states(site_id, run_id, entity_type, updated_at DESC);
 
+CREATE TABLE IF NOT EXISTS ground_unattended_heartbeat_projection (
+    site_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    line_number INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL DEFAULT 0,
+    last_sample_id TEXT NOT NULL,
+    PRIMARY KEY (site_id, run_id, file_id)
+);
+
 -- Quick Ping keeps run indexes and bounded aggregates in SQLite. Individual
 -- probe samples remain in the run-owned NDJSON segments.
 CREATE TABLE IF NOT EXISTS ground_unattended_quick_ping_ip_reservations (
@@ -1985,11 +1995,16 @@ class GroundUnattendedRepository:
             ).fetchone()
         if row:
             return HeartbeatConfigDTO.model_validate_json(row["config_json"])
-        # Adopt saved Fleet settings until the first independent configuration.
+        # Preserve saved Fleet tuning, while using the resident timeout default
+        # when the site still has the old generic Fleet default.
         profile = self.get_profile()
         return HeartbeatConfigDTO(
             interval_ms=profile.fleet_ping_interval_ms,
-            timeout_ms=profile.fleet_ping_timeout_ms,
+            timeout_ms=(
+                profile.fleet_ping_timeout_ms
+                if profile.fleet_ping_timeout_ms != GroundUnattendedProfileDTO.model_fields["fleet_ping_timeout_ms"].default
+                else HeartbeatConfigDTO.model_fields["timeout_ms"].default
+            ),
             packet_size=profile.fleet_ping_packet_size,
             shard_size=profile.fleet_ping_shard_size,
             warmup_seconds=profile.fleet_ping_warmup_seconds,
@@ -3143,6 +3158,15 @@ class GroundUnattendedRepository:
         updated_at: str | None = None,
     ) -> None:
         """Save a bounded batch of dirty heartbeat snapshots in one transaction."""
+        snapshots = list(snapshots)
+        if snapshots:
+            with self._transaction() as conn:
+                self._write_heartbeat_snapshots(conn, run_id, snapshots, updated_at=updated_at)
+
+    def _write_heartbeat_snapshots(
+        self, conn: sqlite3.Connection, run_id: str, snapshots: Iterable[Mapping[str, Any]],
+        *, updated_at: str | None = None,
+    ) -> None:
         rows: list[tuple[Any, ...]] = []
         for item in snapshots:
             snapshot = item.get("snapshot")
@@ -3165,10 +3189,7 @@ class GroundUnattendedRepository:
                     updated_at or _now(),
                 )
             )
-        if not rows:
-            return
-        with self._transaction() as conn:
-            conn.executemany(
+        conn.executemany(
                 """
                 INSERT INTO ground_unattended_heartbeat_states(
                     site_id, run_id, entity_type, entity_id, status,
@@ -3181,7 +3202,86 @@ class GroundUnattendedRepository:
                     updated_at=excluded.updated_at
                 """,
                 rows,
+        )
+
+    def heartbeat_projection_checkpoints(self, run_id: str) -> dict[str, tuple[int, int]]:
+        with self._read_connection() as conn:
+            rows = conn.execute(
+                "SELECT file_id, line_number, byte_offset FROM ground_unattended_heartbeat_projection "
+                "WHERE site_id=? AND run_id=?", (self.site_id, run_id),
             )
+            return {str(row["file_id"]): (int(row["line_number"]), int(row["byte_offset"])) for row in rows}
+
+    def latest_heartbeat_projection_order(self, run_id: str) -> int:
+        with self._read_connection() as conn:
+            row = conn.execute(
+                "SELECT MAX(json_extract(snapshot_json, '$.projection_order')) AS projection_order "
+                "FROM ground_unattended_heartbeat_states WHERE site_id=? AND run_id=?",
+                (self.site_id, run_id),
+            ).fetchone()
+        return int(row["projection_order"] or 0)
+
+    def apply_heartbeat_projections(self, run_id: str, rows: Iterable[Mapping[str, Any]]) -> int:
+        """Commit derived state, events and Raw cursors together."""
+        applied = 0
+        with self._transaction() as conn:
+            cursors: dict[str, tuple[int, int, str]] = {}
+            snapshots: dict[tuple[str, str], dict[str, Any]] = {}
+            events: list[dict[str, Any]] = []
+            loss: list[dict[str, Any]] = []
+            for row in rows:
+                file_id = str(row["file_id"])
+                line_number = int(row["line_number"])
+                if file_id not in cursors:
+                    previous = conn.execute(
+                        "SELECT line_number, byte_offset, last_sample_id "
+                        "FROM ground_unattended_heartbeat_projection WHERE site_id=? AND run_id=? AND file_id=?",
+                        (self.site_id, run_id, file_id),
+                    ).fetchone()
+                    cursors[file_id] = tuple(previous) if previous else (0, 0, "")
+                if line_number <= cursors[file_id][0]:
+                    continue
+                if line_number != cursors[file_id][0] + 1:
+                    raise ValueError(f"Non-contiguous heartbeat Raw checkpoint: {file_id}:{line_number}")
+                sample_id = str(row.get("sample_id") or "")
+                cursors[file_id] = (line_number, int(row.get("byte_offset") or 0), sample_id)
+                payload = row.get("projection") or {}
+                for item in payload.get("snapshots", ()):
+                    key = (item["entity_type"], item["entity_id"])
+                    prior = snapshots.get(key)
+                    if prior is None or prior["snapshot"]["projection_order"] <= item["snapshot"]["projection_order"]:
+                        snapshots[key] = item
+                events.extend(payload.get("events", ()))
+                loss.extend(payload.get("loss", ()))
+                if row.get("issue"):
+                    events.append({
+                        "run_id": run_id, "event_type": "heartbeat_projection_input_invalid",
+                        "severity": "warning", "title": "心跳恢复原始记录无效",
+                        "message": str(row["issue"]),
+                        "details": {"raw_file_id": file_id, "raw_line_number": line_number, "sample_id": sample_id},
+                        "dedup_key": f"heartbeat:projection-error:{file_id}:{line_number}",
+                    })
+                applied += 1
+            for item in snapshots.values():
+                persisted = conn.execute(
+                    "SELECT snapshot_json FROM ground_unattended_heartbeat_states "
+                    "WHERE site_id=? AND run_id=? AND entity_type=? AND entity_id=?",
+                    (self.site_id, run_id, item["entity_type"], item["entity_id"]),
+                ).fetchone()
+                data = item["snapshot"]
+                prior = json.loads(persisted["snapshot_json"]) if persisted else {}
+                if prior.get("projection_order", 0) <= data.get("projection_order", 0):
+                    self._write_heartbeat_snapshots(conn, run_id, [item])
+            self._insert_timeline_events(conn, events)
+            self._apply_ping_loss_events(conn, loss, replayable=True)
+            conn.executemany(
+                "INSERT INTO ground_unattended_heartbeat_projection "
+                "(site_id, run_id, file_id, line_number, byte_offset, last_sample_id) VALUES(?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(site_id, run_id, file_id) DO UPDATE SET line_number=excluded.line_number, "
+                "byte_offset=excluded.byte_offset, last_sample_id=excluded.last_sample_id",
+                [(self.site_id, run_id, file_id, *position) for file_id, position in cursors.items()],
+            )
+        return applied
 
     def list_heartbeat_snapshots(
         self,
@@ -3205,6 +3305,8 @@ class GroundUnattendedRepository:
         for row in rows:
             item = _decode_row(row)
             payload = item.get("snapshot")
+            if isinstance(payload, dict):
+                payload.pop("projection_order", None)
             item["snapshot"] = payload if isinstance(payload, dict) else {}
             result.append(item)
         return result
@@ -3222,78 +3324,96 @@ class GroundUnattendedRepository:
         if not values:
             return 0
         with self._transaction() as conn:
-            for row in values:
-                key = str(row["event_key"])
-                action = str(row.get("action") or "UPDATE").upper()
-                run_id = str(row.get("run_id") or "")
-                if action == "RECOVER":
-                    conn.execute(
-                        """
-                        UPDATE ground_unattended_ping_loss_intervals
-                        SET state='RECOVERED', ended_at=?, recovered_at=?,
-                            observed_at=?, duration_seconds=?, loss_count=?,
-                            sent_count=?, success_count=?, last_success_ap_name=?,
-                            last_success_station=?, last_success_section=?,
-                            updated_at=?
-                        WHERE site_id=? AND run_id=? AND event_key=?
-                        """,
-                        (
-                            str(row.get("ended_at") or row.get("observed_at") or _now()),
-                            str(row.get("recovered_at") or row.get("ended_at") or _now()),
-                            str(row.get("observed_at") or row.get("ended_at") or _now()),
-                            float(row.get("duration_seconds") or 0),
-                            int(row.get("loss_count") or 0),
-                            int(row.get("sent_count") or 0),
-                            int(row.get("success_count") or 0),
-                            str(row.get("last_success_ap_name") or ""),
-                            str(row.get("last_success_station") or ""),
-                            str(row.get("last_success_section") or ""),
-                            _now(), self.site_id, run_id, key,
-                        ),
-                    )
-                    continue
-                now = _now()
+            self._apply_ping_loss_events(conn, values)
+        return len(values)
+
+    def _apply_ping_loss_events(
+        self, conn: sqlite3.Connection, values: Iterable[Mapping[str, Any]], *, replayable: bool = False,
+    ) -> None:
+        for row in values:
+            key = str(row["event_key"])
+            action = str(row.get("action") or "UPDATE").upper()
+            run_id = str(row.get("run_id") or "")
+            if action == "RECOVER" and not replayable:
                 conn.execute(
                     """
-                    INSERT INTO ground_unattended_ping_loss_intervals(
-                        site_id, run_id, target_ip, train_id, mr_id, mr_role,
-                        event_key, state, observed_at, recovered_at, ap_name,
-                        station, section, last_success_ap_name,
-                        last_success_station, last_success_section, sent_count,
-                        success_count, started_at, ended_at, loss_count,
-                        duration_seconds, created_at, updated_at
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, '', ?, ?, ?, ?, ?, ?,
-                              ?, ?, ?, '', ?, ?, ?, ?)
-                    ON CONFLICT DO UPDATE SET
-                        observed_at=excluded.observed_at,
-                        ap_name=excluded.ap_name,
-                        station=excluded.station,
-                        section=excluded.section,
-                        last_success_ap_name=excluded.last_success_ap_name,
-                        last_success_station=excluded.last_success_station,
-                        last_success_section=excluded.last_success_section,
-                        sent_count=excluded.sent_count,
-                        success_count=excluded.success_count,
-                        loss_count=excluded.loss_count,
-                        duration_seconds=excluded.duration_seconds,
-                        updated_at=excluded.updated_at
+                    UPDATE ground_unattended_ping_loss_intervals
+                    SET state='RECOVERED', ended_at=?, recovered_at=?,
+                        observed_at=?, duration_seconds=?, loss_count=?,
+                        sent_count=?, success_count=?, last_success_ap_name=?,
+                        last_success_station=?, last_success_section=?,
+                        updated_at=?
+                    WHERE site_id=? AND run_id=? AND event_key=?
                     """,
                     (
-                        self.site_id, run_id, str(row.get("target_ip") or ""),
-                        str(row.get("train_id") or ""), str(row.get("mr_id") or ""),
-                        str(row.get("mr_role") or ""), key,
-                        str(row.get("observed_at") or now), str(row.get("ap_name") or ""),
-                        str(row.get("station") or ""), str(row.get("section") or ""),
+                        str(row.get("ended_at") or row.get("observed_at") or _now()),
+                        str(row.get("recovered_at") or row.get("ended_at") or _now()),
+                        str(row.get("observed_at") or row.get("ended_at") or _now()),
+                        float(row.get("duration_seconds") or 0),
+                        int(row.get("loss_count") or 0),
+                        int(row.get("sent_count") or 0),
+                        int(row.get("success_count") or 0),
                         str(row.get("last_success_ap_name") or ""),
                         str(row.get("last_success_station") or ""),
                         str(row.get("last_success_section") or ""),
-                        int(row.get("sent_count") or 0), int(row.get("success_count") or 0),
-                        str(row.get("started_at") or row.get("observed_at") or now),
-                        int(row.get("loss_count") or 0), float(row.get("duration_seconds") or 0),
-                        now, now,
+                        _now(), self.site_id, run_id, key,
                     ),
                 )
-        return len(values)
+                continue
+            now = _now()
+            conn.execute(
+                """
+                INSERT INTO ground_unattended_ping_loss_intervals(
+                    site_id, run_id, target_ip, train_id, mr_id, mr_role,
+                    event_key, state, observed_at, recovered_at, ap_name,
+                    station, section, last_success_ap_name,
+                    last_success_station, last_success_section, sent_count,
+                    success_count, started_at, ended_at, loss_count,
+                    duration_seconds, created_at, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT DO UPDATE SET
+                    state=CASE WHEN excluded.state='RECOVERED' THEN excluded.state
+                               ELSE ground_unattended_ping_loss_intervals.state END,
+                    recovered_at=CASE WHEN excluded.state='RECOVERED' THEN excluded.recovered_at
+                                      ELSE ground_unattended_ping_loss_intervals.recovered_at END,
+                    ended_at=CASE WHEN excluded.state='RECOVERED' THEN excluded.ended_at
+                                  ELSE ground_unattended_ping_loss_intervals.ended_at END,
+                    observed_at=excluded.observed_at,
+                    ap_name=excluded.ap_name,
+                    station=excluded.station,
+                    section=excluded.section,
+                    last_success_ap_name=excluded.last_success_ap_name,
+                    last_success_station=excluded.last_success_station,
+                    last_success_section=excluded.last_success_section,
+                    sent_count=excluded.sent_count,
+                    success_count=excluded.success_count,
+                    loss_count=excluded.loss_count,
+                    duration_seconds=excluded.duration_seconds,
+                    updated_at=excluded.updated_at
+                WHERE ?=0 OR (
+                    excluded.sent_count >= ground_unattended_ping_loss_intervals.sent_count
+                    AND (ground_unattended_ping_loss_intervals.state<>'RECOVERED' OR excluded.state='RECOVERED')
+                )
+                """,
+                (
+                    self.site_id, run_id, str(row.get("target_ip") or ""),
+                    str(row.get("train_id") or ""), str(row.get("mr_id") or ""),
+                    str(row.get("mr_role") or ""), key,
+                    "RECOVERED" if action == "RECOVER" else "OPEN",
+                    str(row.get("observed_at") or now), str(row.get("recovered_at") or ""),
+                    str(row.get("ap_name") or ""),
+                    str(row.get("station") or ""), str(row.get("section") or ""),
+                    str(row.get("last_success_ap_name") or ""),
+                    str(row.get("last_success_station") or ""),
+                    str(row.get("last_success_section") or ""),
+                    int(row.get("sent_count") or 0), int(row.get("success_count") or 0),
+                    str(row.get("started_at") or row.get("observed_at") or now),
+                    str(row.get("ended_at") or ""),
+                    int(row.get("loss_count") or 0), float(row.get("duration_seconds") or 0),
+                    now, now, int(replayable),
+                ),
+            )
 
     def list_ping_loss_intervals(
         self,
@@ -3966,7 +4086,8 @@ class GroundUnattendedRepository:
         with self._transaction(busy_timeout_ms=500) as conn:
             cursor = conn.execute(
                 "UPDATE ground_unattended_raw_files SET gzip_path=?, updated_at=? "
-                "WHERE site_id=? AND file_id=? AND status='CLOSED' "
+                "WHERE site_id=? AND file_id=? "
+                "AND (status='CLOSED' OR (data_type='ping' AND status='RECOVERED')) "
                 "AND archive_status!='ARCHIVED'",
                 (relative_path, _now(), self.site_id, file_id),
             )
@@ -3988,7 +4109,7 @@ class GroundUnattendedRepository:
         """
         where = [
             "site_id=?",
-            "status='CLOSED'",
+            "(status='CLOSED' OR (data_type='ping' AND status='RECOVERED'))",
             "archive_status!='ARCHIVED'",
             "(gzip_path IS NULL OR gzip_path='')",
         ]
@@ -4024,7 +4145,7 @@ class GroundUnattendedRepository:
     ) -> int:
         where = [
             "site_id=?",
-            "status='CLOSED'",
+            "(status='CLOSED' OR (data_type='ping' AND status='RECOVERED'))",
             "archive_status!='ARCHIVED'",
             "(gzip_path IS NULL OR gzip_path='')",
         ]
