@@ -29,3 +29,11 @@ PRODUCTION_DATA_MODIFIED=0
 ORIGINAL_DEV_DATA_MODIFIED=0
 DATABASES_REMOVED=0
 ```
+
+
+## RC-1.1 阶段复验
+
+- 原两项八小时试验于 2026-12-01 16:01（UTC+8）启动。Windows 解包试验最后采样 16:51:19、3,005.717 秒，Backend RSS 258,285,568 B。地面合成组件最后采样 16:51:16、3,001.734 秒，错误 0。16:52 后复核时进程均已退出，原始日志缺完整终态和退出码。
+- 提交 `8f2284cd` 合并显式时间窗的同射频与 peer 查询，逐行生成中间数据，省去整段边界扫描。同一百万行单源、同一时间窗的历史对照与候选单次测量为 31.935 → 31.171 秒，Python 峰值 2,193.289 → 1,999.047 MiB，返回 1,000 点、语义字节数 3,493,081，SHA-256 均为 `b74ef7702412fa0650e17330f17f0e6d063449d94ea036a9f10f626b4aeaeb9a`。定向回归 186 项通过。
+- HCL 虚拟 AC 实际只读资源与 verbose 采集返回一台 WA6320-HCL。原始组名 `default-group` 已通过隔离库、正式详情 API（HTTP 200）和源码 Electron 详情右栏复核。批次 `c0aafca4-bc73-4b51-8987-27153baa7d46`，原始日志 SHA-256 为 `7ffaf96999f62e94432867d7ab0cd3fcee5e9896086cb42839145a2316450477`。截图位于 `reports/tests/rc-1/rc11-fit-ap-default-group.png`。虚拟 AC 当前仅一台 AP，双 AP 与组织关联仍待验收。
+- [发布就绪度](RC1_RELEASE_READINESS.md)

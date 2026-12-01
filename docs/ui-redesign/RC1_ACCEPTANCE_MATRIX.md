@@ -21,3 +21,15 @@
 | 正式 Windows 安装、升级、卸载 | BLOCKED_EXTERNAL_ENVIRONMENT | 旧版 Full Installer SHA-256 与发布清单一致。未发现独立可用的 Windows Guest/快照，未使用宿主用户数据进行安装验收。 |
 | 跨物理显示器 DPI | BLOCKED_EXTERNAL_ENVIRONMENT | Windows 仅枚举到一台可用显示器。最大化及还原沿用 UI-8 原生证据。 |
 | 八小时稳定性 | PARTIAL | 解包制品与合成地面组件测试运行中。综合 MESH、后台采集、权限组合、WS 和异常重启待验证。 |
+
+
+## RC-1.1 复核
+
+| 专项 | 状态 | 当前证据 |
+| --- | --- | --- |
+| MESH 宽窗口 | PARTIAL | 单源语义哈希一致，Python 峰值 1,999.047 MiB。全链路延迟分位、取消与资源上限待验。 |
+| HCL 非空组名 | PARTIAL | 实时只读采集、原始日志、隔离库、正式 API、Electron 右栏已印证一台 AP。双 AP 与组织关联待验。 |
+| 人级身份 | BLOCKED | 本地应用短期会话缺少经认证的人员主体。五类采集的人级审计待实现。 |
+| 原八小时试验 | FAIL | 两项日志最后采样约 50 分钟。原进程均退出，缺完成终态。 |
+| 综合稳定性 | NOT RUN | 待取得完整工作负载的连续八小时证据。 |
+| Windows 安装 | BLOCKED_EXTERNAL_ENVIRONMENT | Sandbox 禁用。现有断网 1909 克隆缺来宾登录条件。 |
