@@ -78,6 +78,11 @@ watch([activeSiteContext, siteContextState, refresh], async ([site, state], [pre
     <section v-if="isFeatureEnabled('module.devices')" class="band">
       <header><h2>设备状态</h2><div><small>最近 1,000 次连接测试</small> <el-button text :icon="Refresh" :loading="loading" aria-label="刷新工作台" title="刷新工作台" @click="refresh++" /></div></header>
       <dl class="counts"><div v-for="[key, label] in counters" :key="key"><dt>{{ label }}</dt><dd :class="{ issue: inventory && inventory[key] > 0 && ['unreachable','error'].includes(key) }">{{ inventory?.[key] ?? '—' }}</dd></div></dl>
+      <label v-if="inventory && inventory.total > 0" class="coverage">
+        <span>在线设备占比</span>
+        <meter :value="inventory.reachable" :max="inventory.total">{{ inventory.reachable }} / {{ inventory.total }}</meter>
+        <strong>{{ inventory.reachable }} / {{ inventory.total }}</strong>
+      </label>
     </section>
     <el-button v-else :icon="Refresh" :loading="loading" @click="refresh++">刷新</el-button>
     <div class="columns">
@@ -119,6 +124,12 @@ h1,h2,p,dl,dd,ul{margin:0} h1{font-size:24px} h2{font-size:18px}
 .counts{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:12px;margin-top:18px}
 small,dt,time,.task span,p{color:var(--nc-text-secondary)}dd{font-size:26px;font-variant-numeric:tabular-nums;font-weight:650}.issue{color:var(--nc-danger)}
 .wireless{grid-template-columns:repeat(3,minmax(0,1fr))}
+.counts > div { padding: 10px 12px; background: var(--nc-bg-muted); border: 1px solid var(--nc-border-light); border-radius: var(--nc-radius-base); }
+.coverage { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 16px; color: var(--nc-text-secondary); }
+.coverage meter { flex: 1 1 120px; min-width: 100px; }
+.coverage meter::-webkit-meter-optimum-value { background: var(--nc-success); }
+.coverage strong { font-variant-numeric: tabular-nums; color: var(--nc-text-primary); }
+.attention:focus-visible, .task:focus-visible { outline: 2px solid var(--nc-text-active); outline-offset: 2px; }
 ul{list-style:none;padding:0}.attention,.task{width:100%;color:inherit;font:inherit;text-align:left;border:0;cursor:pointer}.attention{padding:12px;margin:14px 0;background:var(--nc-bg-page);flex-wrap:wrap}.task{background:transparent;padding:11px 0;border-bottom:1px solid var(--nc-border-light);flex-wrap:wrap}.task strong{flex:1;overflow-wrap:anywhere}
 .actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}.actions :deep(.el-button){margin:0}
 .activity summary{cursor:pointer;font-weight:600}.activity li,.activity p{padding:8px 0}

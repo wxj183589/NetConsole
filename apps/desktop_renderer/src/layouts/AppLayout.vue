@@ -48,6 +48,8 @@ const serverBuildWarningPresent = ref(Boolean(document.querySelector('[data-netc
 const viewportWidth = ref(window.innerWidth)
 const savedCollapse = sessionStorage.getItem(COLLAPSED_KEY)
 const manualCollapsed = ref(savedCollapse === null ? null : savedCollapse === '1')
+const deviceListRoute = computed(() => route.name === 'device-management')
+const deviceSidebarOverride = ref<boolean | null>(null)
 const drawerOpen = ref(false)
 const railVisible = ref(true)
 const moduleHidden = ref(false)
@@ -58,7 +60,11 @@ let removeRuntimeStatusListener: (() => void) | undefined
 let backendHealthGeneration = 0
 
 const mobile = computed(() => viewportWidth.value < 850)
-const sidebarCollapsed = computed(() => !mobile.value && (manualCollapsed.value ?? (viewportWidth.value < 1100)))
+const sidebarCollapsed = computed(() => !mobile.value && (
+  deviceListRoute.value
+    ? deviceSidebarOverride.value ?? (viewportWidth.value < 2200)
+    : manualCollapsed.value ?? (viewportWidth.value < 1100)
+))
 const navigationItems = computed(() => visibleNavigation(isFeatureVisible))
 const activeNavigation = computed(() => findNavigation(String(route.meta.navigationId || 'dashboard')))
 const activeMenu = computed(() => activeNavigation.value?.route_path || '/')
@@ -97,6 +103,10 @@ function selectModule(entry: NavigationItem): void {
 function toggleSidebar(): void {
   if (mobile.value) {
     drawerOpen.value = !drawerOpen.value
+    return
+  }
+  if (deviceListRoute.value) {
+    deviceSidebarOverride.value = !sidebarCollapsed.value
     return
   }
   manualCollapsed.value = !sidebarCollapsed.value
