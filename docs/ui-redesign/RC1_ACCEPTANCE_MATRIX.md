@@ -32,10 +32,11 @@
 | 人员账号与认证 | OUT OF SCOPE | 2026-12-01 产品决定。现有桌面会话继续承担应用访问控制。 |
 | 原八小时试验 | FAIL | 两项日志最后采样约 50 分钟。原进程均退出，缺完成终态。 |
 | 综合稳定性 | NOT RUN | 待取得完整工作负载的连续八小时证据。 |
-| RC-1.1 Windows 候选制品 | PASS | 冻结候选 `1b7046ee` x64 NSIS 生成，制品清单、哈希、版本一致性和 packaged smoke 均通过。 |
+| RC-1.1 Windows 候选制品 | PASS | 冻结候选 `e141ea24` x64 NSIS 生成，制品清单、哈希、版本一致性和 packaged smoke 均通过。 |
 | Authenticode | PARTIAL | Windows 返回 `NotSigned`，制品签名待补。 |
 | RC-1.1 打包 Electron MESH | PARTIAL | 同源 50,000 行经正式界面导入、匹配 MR 并显示 RSSI 图。完整百万行原始文件 148,188,890 B，预览返回 `SOURCE_SIZE_EXCEEDED`。 |
 | 源码 Electron 百万行 RSSI | PARTIAL | 已归档单源读取及绘图成功，100,000 个采样时刻。完整交互延迟分位及三进程峰值待验。 |
+| 源码 Electron 原始采样取消 | PASS | 隔离合成样本中切离 AP 历史页签触发 `net::ERR_ABORTED`；重新进入取得 HTTP 200，显示两条采样。 |
 | MESH 导出取消 | PARTIAL | 正式原始链路导出 Worker 在第一行数据写入后被取消，退出码 2，临时工作簿已清理，未发布产物。Electron 取消入口待验。 |
 | 原生 CSV 导入导出 | PASS | Windows 打开和另存为对话框均经实际操作。预览正确拦截 2 条冲突，合规记录落库后导出 1 行，磁盘文件与服务端产物 SHA-256 一致。 |
 | 双设备批量连接与刷新 | PARTIAL | 打包 Electron 的连接批次到达 2/2，逐设备显示连接成功 1、失败 1，健康检查失败 1。打包版从界面提交的批量刷新产生一项 COMPLETED、一项 FAILED，刷新汇总与逐条结果的完整对照待验。 |
