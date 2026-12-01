@@ -1574,7 +1574,7 @@ def test_active_build_order_marks_same_physical_ap_radio_roundtrip_not_ap_pingpo
     assert middle["is_pingpong_abnormal"] is False
 
 
-def test_peer_chart_run_context_includes_same_time_standby_from_other_session(tmp_path):
+def test_peer_chart_run_context_includes_same_time_standby_from_other_session(tmp_path, monkeypatch):
     from netconsole.services.mesh_chart_payload import build_chart_payload
 
     paths = PathResolver(tmp_path)
@@ -1596,6 +1596,18 @@ def test_peer_chart_run_context_includes_same_time_standby_from_other_session(tm
     assert backups
     assert backups[0][0]["peer_mac"] == "30:f5:27:7a:5a:4f"
     assert payload["main_links_by_index"][0]["peer_mac"] == "30:f5:27:7a:5a:2f"
+
+    def unexpected_scan(*_args, **_kwargs):
+        raise AssertionError("a bounded request already supplies both time bounds")
+
+    monkeypatch.setattr(MeshMrRepository, "_scan_segment_boundary", unexpected_scan)
+    window = repo.query_peer_chart_segments_in_range(
+        int(anchor["id"]), anchor["sample_time"], anchor["sample_time"], source_file_id=anchor["source_file_id"]
+    )
+    assert window["peer_segment"]["rows"] == segments["peer_segment"]["rows"]
+    assert window["run_segment"]["rows"] == run_rows
+    assert build_chart_payload(window["peer_segment"], window["run_segment"])["backup_links_by_index"] == payload["backup_links_by_index"]
+
 
 
 

@@ -2993,9 +2993,8 @@ class MeshMrRepository:
                 )
             repo = self._detail_repo_for_source(source_file_id)
             return repo.query_peer_chart_segments_in_range(anchor_link_id, start_time, end_time) if repo else _empty_peer_chart_payload("source file not found")
-        anchor, _run_start, _run_end, interval, gap = self._locate_run_segment(
-            anchor_link_id,
-            source_file_id=source_file_id,
+        anchor, _, _, interval, gap = self._locate_run_segment(
+            anchor_link_id, source_file_id=source_file_id, scan_bounds=False
         )
         if anchor is None:
             return _empty_peer_chart_payload("anchor link not found")
@@ -3021,15 +3020,21 @@ class MeshMrRepository:
         full_loading: bool,
         source_file_id: int | str | None = None,
     ) -> dict[str, object]:
-        peer_clauses = ["peer_mac_normalized = ?", "radio = ?", "sample_time >= ?", "sample_time <= ?"]
-        peer_values: list[object] = [anchor.get("peer_mac_normalized"), anchor.get("radio"), start_time, end_time]
+        peer_clauses = ["peer_mac_normalized = ?"]
+        peer_values = [anchor.get("peer_mac_normalized")]
         if anchor.get("session_id"):
-            peer_clauses.insert(2, "session_id = ?")
-            peer_values.insert(2, anchor.get("session_id"))
+            peer_clauses.append("session_id = ?")
+            peer_values.append(anchor["session_id"])
+        run_clauses = ["radio = ?", "sample_time >= ?", "sample_time <= ?"]
+        run_values: list[object] = [anchor.get("radio"), start_time, end_time]
+        event_clauses = ["radio = ?", "event_time >= ?", "event_time <= ?"]
+        event_values = list(run_values)
         effective_source_file_id = int(source_file_id) if source_file_id not in (None, "") else None
         if effective_source_file_id is not None:
-            peer_clauses.append("source_file_id = ?")
-            peer_values.append(effective_source_file_id)
+            run_clauses.append("source_file_id = ?")
+            run_values.append(effective_source_file_id)
+            event_clauses.append("source_file_id = ?")
+            event_values.append(effective_source_file_id)
         app_logger.log_info(
             "MESH_PEER_CHART_CONTEXT_QUERY_START",
             (
@@ -3037,38 +3042,37 @@ class MeshMrRepository:
                 f"radio={anchor.get('radio')}, start_time={start_time}, end_time={end_time}"
             ),
         )
+        peer_rows: list[dict[str, object]] = []
+        run_rows: list[dict[str, object]] = []
         with self._connect() as conn:
             chart_columns = _mesh_link_chart_columns(conn)
-            peer_rows = [
-                _with_synthetic_payload(row)
-                for row in conn.execute(
-                    f"SELECT {chart_columns} FROM mesh_links WHERE {' AND '.join(peer_clauses)} ORDER BY sample_time ASC, id ASC",
-                    peer_values,
-                ).fetchall()
-            ]
-            run_rows = [
-                _with_synthetic_payload(row)
-                for row in conn.execute(
-                    f"""
-                    SELECT {chart_columns}
-                    FROM mesh_links
-                    WHERE radio = ? AND sample_time >= ? AND sample_time <= ? AND (? IS NULL OR source_file_id = ?)
-                    ORDER BY sample_time ASC, id ASC
-                    """,
-                    (anchor.get("radio"), start_time, end_time, effective_source_file_id, effective_source_file_id),
-                ).fetchall()
-            ]
+            # Peer points form a subset of the run. Project membership in
+            # SQLite to preserve SQL comparison and NULL semantics.
+            cursor = conn.execute(
+                f"""
+                SELECT {chart_columns}, ({' AND '.join(peer_clauses)}) AS chart_peer_match
+                FROM mesh_links
+                WHERE {' AND '.join(run_clauses)}
+                ORDER BY sample_time ASC, id ASC
+                """,
+                (*peer_values, *run_values),
+            )
+            for row in cursor:
+                item = _with_synthetic_payload(row)
+                if item.pop("chart_peer_match"):
+                    peer_rows.append(item)
+                run_rows.append(item)
             events = [
                 dict(row)
                 for row in conn.execute(
                     f"""
                     SELECT {_MESH_EVENT_CHART_COLUMNS}
                     FROM switch_events
-                    WHERE radio = ? AND event_time >= ? AND event_time <= ? AND (? IS NULL OR source_file_id = ?)
+                    WHERE {' AND '.join(event_clauses)}
                     ORDER BY event_time ASC, id ASC
                     """,
-                    (anchor.get("radio"), start_time, end_time, effective_source_file_id, effective_source_file_id),
-                ).fetchall()
+                    event_values,
+                )
             ]
         active_context = [row for row in run_rows if row.get("link_state") == LINK_STATE_ACTIVE]
         standby_context = [row for row in run_rows if row.get("link_state") == LINK_STATE_STANDBY]
@@ -3120,7 +3124,14 @@ class MeshMrRepository:
             timeline.append({"sample_time": sample_time, "active": active, "next_active": next_row})
         return {"anchor": run.get("anchor"), "rows": timeline, "events": run.get("events", []), "anomalies": anomalies}
 
-    def _locate_run_segment(self, anchor_link_id: int, batch_size: int = 1000, source_file_id: int | str | None = None) -> tuple[dict[str, object] | None, str | None, str | None, float | None, float | None]:
+    def _locate_run_segment(
+        self,
+        anchor_link_id: int,
+        batch_size: int = 1000,
+        source_file_id: int | str | None = None,
+        *,
+        scan_bounds: bool = True,
+    ) -> tuple[dict[str, object] | None, str | None, str | None, float | None, float | None]:
         with self._connect() as conn:
             chart_columns = _mesh_link_chart_columns(conn)
             anchor_row = conn.execute(f"SELECT {chart_columns} FROM mesh_links WHERE id = ?", (anchor_link_id,)).fetchone()
@@ -3131,6 +3142,8 @@ class MeshMrRepository:
             anchor_time = anchor["sample_time"]
             effective_source_file_id = int(source_file_id) if source_file_id not in (None, "") else None
             interval, gap = self._estimate_local_interval(conn, radio, anchor_time, effective_source_file_id)
+            if not scan_bounds:
+                return anchor, None, None, interval, gap
             start_time = self._scan_segment_boundary(conn, radio, anchor_time, gap, "backward", batch_size, effective_source_file_id)
             end_time = self._scan_segment_boundary(conn, radio, anchor_time, gap, "forward", batch_size, effective_source_file_id)
         return anchor, start_time, end_time, interval, gap
