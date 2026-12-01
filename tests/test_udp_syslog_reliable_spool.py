@@ -1065,7 +1065,10 @@ def test_spool_is_managed_under_active_syslog_and_not_raw_recovery_input(tmp_pat
     assert receiver.stop(timeout_seconds=10)["success"] is True
 
 
-def test_spool_metrics_report_growth_without_changing_raw_pipeline(tmp_path: Path) -> None:
+def test_spool_metrics_report_growth_without_changing_raw_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(syslog_runtime.shutil, "disk_usage", lambda _path: SimpleNamespace(total=100, used=10, free=90))
     receiver = _receiver(tmp_path, capacity=8)
     spool_path = receiver._disk_spool_path
     assert spool_path is not None
