@@ -39,4 +39,7 @@ DATABASES_REMOVED=0
 - 用独立 clean 构建工作树从 `8f2284cd` 生成 Windows x64 Full Installer。Renderer 1,699 项、Electron 343 项、MESH 和安装器定向 Python 197 项通过。首次构建在 SBOM 阶段发现旁路依赖布局问题，按仓库锁定约束在构建虚拟环境直接安装后成功。安装器、Backend 和 Renderer SHA 一致，`PACKAGED_DIRTY=false`，packaged smoke 通过。Main 与 Preload 均重新编译，打包主进程运行身份复核为 `8f2284cd`。Authenticode 检查为 `NotSigned`。
 - 用同一安装器内层 Electron 在独立数据根运行 MESH。完整百万行原始文件超过预览的 100 MiB 批次上限，界面报 `SOURCE_SIZE_EXCEEDED`。同源前 50,000 条成功导入并生成图表，界面显示主用 5,000、备用 45,000、解析异常 0。双分辨率证据位于 `reports/tests/rc-1/rc11-packaged-mesh-50000-*.png`。完整百万行打包界面性能仍待测。
 - 原 Windows 解包长稳的分进程采样中，主进程、Renderer、Backend 的 RSS 峰值分别为 113,901,568、118,382,592、258,654,208 B，句柄峰值分别为 870、360、610。地面合成组件最后采样的 UDP 丢弃、投影失败和 SQLite 待写均为 0，仍有 2 项模拟任务运行。两项长稳均无八小时终态。
+- 源码 Electron `4921b245` 从独立已归档来源显示百万行 RSSI。界面显示 100,000 个采样时刻，原有采样策略按窗口和关键时刻选择 16,000 条，并从 4,999 个切换事件返回 251 个图表标记。证据为 `rc11-million-electron-evidence.json` 和 `rc11-mesh-million-rssi.png`。
+- 打包版 Electron 完成 Windows 原生打开和另存为流程。冲突预检拒绝两行，合规 CSV 的源哈希与预览一致，提交后读回 1 条设备。导出只含选中设备，密码字段为空。另存文件 1,574 字节，和服务端产物的 SHA-256 一致。
+- 17:22 启动候选包与地面合成组件的 480 分钟复跑，使用各自新的隔离目录。原始中断日志已保留。复跑证据不能代替综合工作负载。
 - [发布就绪度](RC1_RELEASE_READINESS.md)

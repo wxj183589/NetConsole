@@ -35,4 +35,7 @@
 | RC-1.1 Windows 候选制品 | PASS | `8f2284cd` x64 NSIS 生成，制品清单、哈希、版本一致性和 packaged smoke 均通过。 |
 | Authenticode | PARTIAL | Windows 返回 `NotSigned`，制品签名待补。 |
 | RC-1.1 打包 Electron MESH | PARTIAL | 同源 50,000 行经正式界面导入、匹配 MR 并显示 RSSI 图。完整百万行原始文件 148,188,890 B，预览返回 `SOURCE_SIZE_EXCEEDED`。 |
+| 源码 Electron 百万行 RSSI | PARTIAL | 已归档单源读取及绘图成功，100,000 个采样时刻。完整交互延迟分位及三进程峰值待验。 |
+| 原生 CSV 导入导出 | PASS | Windows 打开和另存为对话框均经实际操作。预览正确拦截 2 条冲突，合规记录落库后导出 1 行，磁盘文件与服务端产物 SHA-256 一致。 |
+| 候选独立长稳复跑 | PARTIAL | 两项新运行于 17:22 启动，使用独立目录，完整终态待取证。 |
 | Windows 安装 | BLOCKED_EXTERNAL_ENVIRONMENT | 已创建断网 Windows 10 测试克隆，VMware Authorization Service 停止且当前会话无法启动。 |
