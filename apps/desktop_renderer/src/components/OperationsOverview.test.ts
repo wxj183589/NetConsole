@@ -32,3 +32,31 @@ it('keeps late inventory from the previous site out of the current dashboard', a
   expect(apiRequest).toHaveBeenCalledTimes(2)
   view.unmount()
 })
+
+it('preserves visible counts on refresh failure and retries in place', async () => {
+  setRendererFeaturesForTest({ 'module.devices': { enabled: true, visible: true } })
+  setActiveSiteContext({ site_id: 'demo' })
+  function inventory(total: number) {
+    return { site_id: 'demo', total, reachable: 0, unreachable: 0, error: 0, testing: 0, unknown: total }
+  }
+  vi.mocked(apiRequest).mockResolvedValueOnce(inventory(8))
+    .mockRejectedValueOnce(new Error('Temporary read failure'))
+    .mockResolvedValueOnce(inventory(10))
+  const view = mount(OperationsOverview, {
+    global: {
+      stubs: {
+        ElButton: { template: '<button><slot /></button>' },
+        ElAlert: { template: '<div><slot /></div>' },
+      },
+    },
+  })
+  await flushPromises()
+  await view.get('button[aria-label="刷新工作台"]').trigger('click')
+  await flushPromises()
+  expect(view.get('dd').text()).toBe('8')
+  await view.findAll('button').find(button => button.text() === '重试')!.trigger('click')
+  await flushPromises()
+  expect(view.get('dd').text()).toBe('10')
+  expect(view.text()).not.toContain('重试')
+  view.unmount()
+})

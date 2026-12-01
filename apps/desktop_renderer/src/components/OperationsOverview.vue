@@ -38,10 +38,15 @@ watch([showActivity, activeSiteContext, siteContextState, refresh], async ([open
   }
 })
 const counters = [['total','设备总数'], ['reachable','在线'], ['unreachable','离线'], ['error','连接异常'], ['unknown','暂无测试结果'], ['testing','测试中']] as const
-watch([activeSiteContext, siteContextState, refresh], async ([site, state], _, cleanup) => {
+watch([activeSiteContext, siteContextState, refresh], async ([site, state], [previousSite, previousState], cleanup) => {
   const controller = new AbortController()
   cleanup(() => controller.abort())
-  inventory.value = undefined; tasks.value = undefined; summary.value = undefined; wireless.value = undefined
+  if (!site || state !== 'ready' || previousState !== 'ready' || site.siteId !== previousSite?.siteId) {
+    inventory.value = undefined
+    tasks.value = undefined
+    summary.value = undefined
+    wireless.value = undefined
+  }
   errors.value = []
   loading.value = false
   if (!site || state !== 'ready') return
@@ -67,7 +72,9 @@ watch([activeSiteContext, siteContextState, refresh], async ([site, state], _, c
 
 <template>
   <div class="operations">
-    <el-alert v-if="errors.length" type="warning" :closable="false" :title="errors.join('、') + '暂时无法读取，请刷新重试。'" />
+    <el-alert v-if="errors.length" type="warning" :closable="false" :title="errors.join('、') + '暂时无法读取'">
+      <el-button link :loading="loading" @click="refresh++">重试</el-button>
+    </el-alert>
     <section v-if="isFeatureEnabled('module.devices')" class="band">
       <header><h2>设备状态</h2><div><small>最近 1,000 次连接测试</small> <el-button text :icon="Refresh" :loading="loading" aria-label="刷新工作台" title="刷新工作台" @click="refresh++" /></div></header>
       <dl class="counts"><div v-for="[key, label] in counters" :key="key"><dt>{{ label }}</dt><dd :class="{ issue: inventory && inventory[key] > 0 && ['unreachable','error'].includes(key) }">{{ inventory?.[key] ?? '—' }}</dd></div></dl>
