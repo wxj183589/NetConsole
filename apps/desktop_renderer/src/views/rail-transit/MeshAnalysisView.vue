@@ -312,6 +312,9 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const folderInput = ref<HTMLInputElement | null>(null)
 const activeTab = ref('overview')
 const businessWorkbench = ref<InstanceType<typeof MeshPhase11Workbench> | null>(null)
+const contextLink = computed(() => businessWorkbench.value?.workspace === 'main'
+  ? businessWorkbench.value.selectedLink
+  : null)
 function changeBusinessWorkspace(value: string): void {
   activeTab.value = ['links', 'rssi', 'switches', 'artifacts'].includes(value) ? value : 'overview'
   if (value === 'rssi' && chartRadio.value === null) chartRadio.value = selected.value?.available_radios?.[0] ?? null
@@ -5169,7 +5172,12 @@ function exportTimestamp(now = new Date()): string {
         <el-descriptions-item label="MR">{{ selected.session.mr_name || '—' }}</el-descriptions-item>
         <el-descriptions-item :label="t('mesh.context.first_sample', '首个样本')">{{ selected.session.first_sample_time || '—' }}</el-descriptions-item>
         <el-descriptions-item :label="t('mesh.context.last_sample', '末个样本')">{{ selected.session.last_sample_time || '—' }}</el-descriptions-item>
-        <el-descriptions-item :label="t('mesh.context.selected_time', '选定时间')">{{ selectedAnalysisTime || '—' }}</el-descriptions-item>
+        <el-descriptions-item :label="t('mesh.context.selected_time', '选定时间')">{{ (businessWorkbench?.workspace === 'main' ? contextLink?.timestamp : selectedAnalysisTime) || '—' }}</el-descriptions-item>
+        <template v-if="contextLink">
+          <el-descriptions-item label="AP">{{ contextLink.peer_ap_name || contextLink.peer_ap_mac || '—' }}</el-descriptions-item>
+          <el-descriptions-item :label="t('mesh.context.station', '站点')">{{ contextLink.station || '—' }}</el-descriptions-item>
+          <el-descriptions-item :label="t('mesh.context.section', '区间')">{{ contextLink.section || '—' }}</el-descriptions-item>
+        </template>
       </el-descriptions>
     </ContextPanel>
   </section>

@@ -584,7 +584,7 @@ function refreshData(): void {
   if (workspace.value === 'aps') void loadAps()
   if (workspace.value === 'overview') { void loadOverview(); void loadIssues() }
 }
-defineExpose({ openContext, switchWorkspace, refreshData })
+defineExpose({ openContext, switchWorkspace, refreshData, selectedLink, workspace })
 watch(() => props.sessionId, () => {
   parseGeneration++; parseController.abort(); parseController = new AbortController(); parseLoaded = false; parseLoading.value = false
   resetMain(); cancelApRequest(); auxGeneration++; auxController.abort(); auxController = new AbortController(); cache.clear(); derivedMetricCache.clear(); rawSampleCache.clear(); rawFallbacks.clear(); legacySourceQueryCache.clear(); legacySourceQueryPending.clear(); legacyCompleteMetricCache.clear(); historyCache.clear(); recordsCache.clear(); apCache.clear(); apPending.clear(); recordsPending.clear(); loadedScopes.clear(); business.value = null; aps.value = []; parseIssues.value = []; meshQueryTrace.clear(); workspace.value = 'overview'; emit('workspaceChange', 'overview');

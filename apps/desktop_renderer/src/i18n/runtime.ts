@@ -147,6 +147,8 @@ const en: Record<string, string> = {
   'mesh.context.first_sample': 'First sample',
   'mesh.context.last_sample': 'Last sample',
   'mesh.context.selected_time': 'Selected time',
+  'mesh.context.station': 'Station',
+  'mesh.context.section': 'Section',
   'device_archive.back': 'Back to archives',
   'device_archive.manage': 'Manage devices',
   'device_archive.engineering': 'Organization',
