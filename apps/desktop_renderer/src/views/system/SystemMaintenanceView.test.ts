@@ -43,6 +43,7 @@ vi.mock('../../platform/runtime', () => ({
 }))
 vi.mock('vue-router', () => ({
   useRoute: () => ({ query: {} }),
+  useRouter: () => ({ replace: vi.fn() }),
 }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: confirmDialog }) }))
 vi.mock('../command-reference/CommandReferenceView.vue', () => ({

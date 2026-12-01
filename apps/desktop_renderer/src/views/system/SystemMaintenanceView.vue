@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 
 import { isFeatureEnabled } from '../../features'
@@ -43,6 +43,7 @@ const terminalStates = new Set(['COMPLETED', 'FAILED', 'CANCELLED'])
 const CommandReferenceView = defineAsyncComponent(() => import('../command-reference/CommandReferenceView.vue').then((module) => module.default))
 const tabNames = new Set(['logs', 'task-logs', 'service-logs', 'command-reference', 'cleanup', 'changelog', 'open-source', 'about'])
 const route = useRoute()
+const router = useRouter()
 const { confirm } = useConfirm()
 const userSelectedExport = useUserSelectedExport()
 const activeTab = ref(tabFromQuery(route.query.tab))
@@ -422,6 +423,12 @@ function tabFromQuery(value: unknown): string {
   return tabNames.has(tab) ? tab : 'logs'
 }
 
+function updateTabLocation(value: string | number): void {
+  const tab = tabFromQuery(value)
+  if (tab === tabFromQuery(route.query.tab)) return
+  void router.replace({ name: 'logs', query: { ...route.query, tab }, hash: route.hash })
+}
+
 watch(
   () => route.query.tab,
   (value) => {
@@ -483,7 +490,7 @@ onBeforeUnmount(() => {
       <el-progress v-if="taskBusy" :percentage="currentTask.progress" />
     </section>
 
-    <el-tabs v-model="activeTab" type="border-card" class="maintenance-tabs">
+    <el-tabs v-model="activeTab" type="border-card" class="maintenance-tabs" @tab-change="updateTabLocation">
       <el-tab-pane label="运行日志" name="logs" class="maintenance-tab-pane log-tab-pane">
         <div class="toolbar">
           <el-popover trigger="click" :width="330">
