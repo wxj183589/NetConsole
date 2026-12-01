@@ -46,6 +46,8 @@ const en: Record<string, string> = {
   'infrastructure.related_tasks': 'Related tasks',
   'shell.runtime_logs': 'Runtime logs',
   'job_center.task_logs': 'Task logs',
+  'ground.replay_title': 'Archive replay',
+  'ground.vehicle_mr_link': 'Vehicle MR',
   'infrastructure.title': 'Infrastructure',
   'infrastructure.panes': 'Workspace view',
   'infrastructure.node_details': 'Engineering details',
