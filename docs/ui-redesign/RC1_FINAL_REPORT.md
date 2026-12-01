@@ -58,3 +58,4 @@ DATABASES_REMOVED=0
 - 冻结候选 `e141ea24` 解包 Electron 在独立合成根复验 AP 历史页签。切离触发 `net::ERR_ABORTED`，重进 HTTP 200，读回两条采样。证据为 `rc11-packaged-peer-cancel-e141ea24.json` 与双视口截图。
 - 同一候选使用隔离 Comware 回环设备运行五类采集。五类均可按任务 ID 回读执行目标、时间、逐设备结果及日志。诊断、自定义命令成功，LLDP 命令成功且返回零条邻居。配置与光衰验证了空回显失败，成功证据沿用 UI-5 的虚拟设备记录。证据为 `rc11-packaged-five-task-loopback-trace.json`。
 - 综合负载脚本用四条 MESH 合成记录完成一轮 27.65 秒预跑。运行期间完成设备列表与详情、RSSI 绘图、页签关闭、诊断 Worker、快 Ping 8 发 8 收、5 条 Syslog 入队并写出、Heartbeat 和任务 WebSocket 推送。保留 Main、Renderer、Backend 的 RSS、Private Bytes、CPU 与句柄。证据为 `rc11-integrated-pilot-cycle-4.jsonl`。完整百万行及连续八小时待验。
+- 批量刷新已有结果弹窗缺少可打开的入口。`6a63c055` 在设备操作栏接回原弹窗，以现有采集 Feature Gate 控制可见性。设备页 52 项定向测试和 Vue 项目类型检查通过。源码 Electron 通过真实 Worker 刷新两台回环测试设备，汇总为部分成功 1、失败 1，与弹窗逐设备终态和同批次 API 一致。证据为 `rc11-refresh-results-6a63c055.json` 和 `rc11-refresh-results-1920x1080.png`、`rc11-refresh-results-2560x1440.png`。该修复待进入后续 Windows 候选包，长稳复跑仍使用冻结的 `e141ea24`。
