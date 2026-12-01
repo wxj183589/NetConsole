@@ -138,6 +138,8 @@ const en: Record<string, string> = {
   'devices.actions.primary': 'Primary actions',
   'devices.actions.common': 'Common actions',
   'devices.actions.batch': 'Batch actions',
+  'devices.deletion_policy': 'Deletion policy',
+  'devices.deletion_policy_notice': 'The asset retention policy blocks physical deletion. Exclude devices from the current commissioning scope to retain their history and relationships.',
   'device_archive.back': 'Back to archives',
   'device_archive.manage': 'Manage devices',
   'device_archive.engineering': 'Organization',

@@ -3,7 +3,7 @@ import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import { computed, h, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { ElButton, ElMessage, ElNotification } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
-import { Connection, Delete, Edit, Hide, MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
+import { Connection, Edit, Hide, InfoFilled, MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
 
 import { ApiRequestError } from '../../api/client'
@@ -21,10 +21,8 @@ import {
   confirmDeviceImport,
   createDevice,
   createDeviceGroup,
-  deleteDevices,
   deleteDeviceGroup,
   duplicateDevice,
-  issueDeviceDeleteToken,
   previewDeviceImport,
   renameDeviceGroup,
   revealDeviceCredential,
@@ -295,7 +293,7 @@ const deviceColumns: NcTableColumn<DeviceListItem>[] = [
   { key: 'last_collect_status', label: '采集状态', valueType: 'status', cellKind: 'tag', stretch: 'none', visible: false },
   { key: 'credential_status', label: '凭据状态', valueType: 'status', cellKind: 'tag', stretch: 'none', visible: false },
   { key: 'connection_status', label: '连接状态', valueType: 'status', cellKind: 'tag', stretch: 'none' },
-  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['详情', '编辑', '控制台', '删除'], stretch: 'none' },
+  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['详情', '编辑', '控制台', '删除限制'], stretch: 'none' },
 ]
 const importErrorColumns: NcTableColumn<DeviceImportPreview['errors'][number]>[] = [
   { key: 'line', label: 'CSV 行', valueType: 'number', stretch: 'none' },
@@ -1090,11 +1088,9 @@ const deviceContextMenuItems = computed<NcDataTableContextMenuItem<DeviceListIte
     disabled: !desktopHost.value || !isFeatureEnabled('capability.devices.desktop_actions'),
   },
   {
-    key: 'delete',
-    label: '删除',
-    action: ({ row }) => deleteRows([row.device_uuid]),
-    disabled: !isFeatureEnabled('capability.devices.write'),
-    danger: true,
+    key: 'deletion-policy',
+    label: t('devices.deletion_policy', '删除限制'),
+    action: showDeletionPolicy,
   },
 ])
 
@@ -1350,19 +1346,8 @@ async function duplicateSelected(): Promise<void> {
   await duplicateByUuid(uuid)
 }
 
-async function deleteRows(deviceUuids: string[]): Promise<void> {
-  if (!deviceUuids.length) return
-  try {
-    if (!await confirm({ type: 'DESTRUCTIVE', title: '删除设备', message: `确认删除 ${deviceUuids.length} 台设备？删除后设备将从当前局点数据库移除。`, confirmText: '确认删除' })) return
-    const token = await issueDeviceDeleteToken(deviceUuids)
-    await deleteDevices(deviceUuids, token.confirmation_token)
-    selectedUuids.value = []
-    ElMessage.success('设备已删除')
-    await loadDevices(true)
-  } catch (cause) {
-    if (cause === 'cancel' || cause === 'close') return
-    ElMessage.error(errorMessage(cause, '删除设备失败'))
-  }
+function showDeletionPolicy(): void {
+  ElMessage.info(t('devices.deletion_policy_notice', '资产保留策略禁止物理删除。可将设备设为暂不参与当前调试，保留其历史数据和关联。'))
 }
 
 async function duplicateRow(row: DeviceListItem): Promise<void> {
@@ -1384,10 +1369,6 @@ async function duplicateByUuid(deviceUuid: string): Promise<void> {
 
 async function editRow(row: DeviceListItem): Promise<void> {
   await openEdit(row.device_uuid)
-}
-
-async function deleteSelected(): Promise<void> {
-  await deleteRows(selectedUuids.value)
 }
 
 function stopConnectionHealthCheckPolling(): void {
@@ -2135,7 +2116,7 @@ function deviceListErrorMessage(cause: unknown): string {
       <div class="device-action-group" role="group" :aria-label="t('devices.actions.batch', '批量操作')">
       <el-button :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.write')" @click="groupAssignVisible = true">批量移动</el-button>
       <el-button :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.write')" @click="openBatchClassificationDialog()">批量设置分类</el-button>
-      <el-button :icon="Delete" type="danger" plain :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.write')" @click="deleteSelected">批量删除</el-button>
+      <el-button :icon="InfoFilled" @click="showDeletionPolicy">{{ t('devices.deletion_policy', '删除限制') }}</el-button>
       <el-button class="device-action-secondary" type="primary" plain data-testid="batch-refresh-details" :icon="Refresh" :loading="batchRefreshSubmitting" :disabled="!selectedUuids.length || batchRefreshSubmitting || !isFeatureEnabled('capability.devices.collect')" @click="refreshSelectedDetails">批量更新详情</el-button>
       </div>
       <span>已选 {{ selectedUuids.length }} 台</span>
@@ -2240,7 +2221,7 @@ function deviceListErrorMessage(cause: unknown): string {
               </el-tag>
             </el-tooltip>
           </template>
-          <template #cell-actions="{ row }"><el-button link type="primary" :icon="View" @click="showDeviceContext(row)">详情</el-button><el-button link :disabled="!isFeatureEnabled('capability.devices.write')" @click="editRow(row)">编辑</el-button><el-button link :icon="Connection" :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(row.device_uuid)">控制台</el-button><el-button link type="danger" :disabled="!isFeatureEnabled('capability.devices.write')" @click="deleteRows([row.device_uuid])">删除</el-button></template>
+          <template #cell-actions="{ row }"><el-button link type="primary" :icon="View" @click="showDeviceContext(row)">详情</el-button><el-button link :disabled="!isFeatureEnabled('capability.devices.write')" @click="editRow(row)">编辑</el-button><el-button link :icon="Connection" :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(row.device_uuid)">控制台</el-button><el-button link @click="showDeletionPolicy">{{ t('devices.deletion_policy', '删除限制') }}</el-button></template>
         </NcDataTable>
       </div>
       <el-pagination

@@ -917,12 +917,17 @@ describe('DeviceManagementView mounted interactions', () => {
       '内置控制台',
       '文件管理',
       '外部终端',
-      '删除',
+      '删除限制',
     ])
     expect(items.find((item) => item.key === 'edit')?.disabled).toBe(false)
     expect(items.find((item) => item.key === 'internal-console')?.disabled).toBe(false)
     expect(items.find((item) => item.key === 'external-terminal')?.disabled).toBe(false)
-    expect(items.find((item) => item.key === 'delete')?.danger).toBe(true)
+    const policy = items.find((item) => item.key === 'deletion-policy')!
+    expect(policy.danger).toBeUndefined()
+    await policy.action({ row: listItem, rowIndex: 0, columnKey: 'actions', cellValue: undefined })
+    expect(mocks.messages.info).toHaveBeenCalledWith(expect.stringContaining('禁止物理删除'))
+    await wrapper.findAll('button').find((button) => button.text() === '删除限制')!.trigger('click')
+    expect(mocks.messages.info).toHaveBeenCalledTimes(2)
 
     expect(items.some((item) => item.key.startsWith('copy-'))).toBe(false)
     wrapper.unmount()
