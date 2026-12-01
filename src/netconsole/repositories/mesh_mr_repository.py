@@ -6,11 +6,12 @@ import json
 import sqlite3
 from dataclasses import dataclass
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
 from statistics import median
-from typing import Callable, Iterable, Mapping
+from typing import Callable, Iterable, Iterator, Mapping
 
 from netconsole.core import app_logger
 from netconsole.core.sqlite_utils import configure_sqlite_connection, initialize_sqlite_wal
@@ -236,6 +237,22 @@ class _ReadOnlyConnection(_ManagedConnection):
 
 class MeshChartQueryCancelled(RuntimeError):
     """The client stopped waiting for the chart data."""
+
+
+@contextmanager
+def cancel_mesh_sql_read(conn: sqlite3.Connection, should_cancel: Callable[[], bool] | None) -> Iterator[None]:
+    if should_cancel is None:
+        yield
+        return
+    conn.set_progress_handler(should_cancel, 1_000)
+    try:
+        yield
+    except sqlite3.OperationalError as exc:
+        if should_cancel() and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+            raise MeshChartQueryCancelled from exc
+        raise
+    finally:
+        conn.set_progress_handler(None, 0)
 
 
 def _read_only_uri(path: Path) -> str:
@@ -3059,9 +3076,7 @@ class MeshMrRepository:
         )
         peer_rows: list[dict[str, object]] = []
         run_rows: list[dict[str, object]] = []
-        with self._connect() as conn:
-            if should_cancel is not None:
-                conn.set_progress_handler(should_cancel, 1_000)
+        with self._connect() as conn, cancel_mesh_sql_read(conn, should_cancel):
             chart_columns = _mesh_link_chart_columns(conn)
             # Peer points form a subset of the run. Project membership in
             # SQLite to preserve SQL comparison and NULL semantics.

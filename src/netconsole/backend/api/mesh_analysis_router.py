@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import logging
-import sqlite3
 from threading import Event
 from typing import Literal, TypeVar
 
@@ -260,14 +259,6 @@ async def _query_until_disconnect(
 ) -> T | Response:
     cancel = Event()
 
-    def run() -> T:
-        try:
-            return callback(cancel.is_set)
-        except sqlite3.OperationalError as exc:
-            if cancel.is_set() and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
-                raise MeshChartQueryCancelled from exc
-            raise
-
     async def watch_disconnect() -> None:
         while (await request.receive())["type"] != "http.disconnect":
             pass
@@ -275,7 +266,7 @@ async def _query_until_disconnect(
 
     watcher = asyncio.create_task(watch_disconnect())
     try:
-        return await run_in_threadpool(_query, run)
+        return await run_in_threadpool(_query, lambda: callback(cancel.is_set))
     except MeshChartQueryCancelled:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
     finally:

@@ -9,9 +9,23 @@ import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.backend.api.main import create_app
+from netconsole.repositories.mesh_mr_repository import cancel_mesh_sql_read
 from netconsole.services.rail_transit.mesh_analysis_query_service import MeshAnalysisQueryService, MeshChartQueryCancelled
 from tests.support.mesh_analysis_test_support import EmptyBaseQuery, create_mesh_analysis_fixture
 from tests.test_mesh_monitor_zero_query import ZERO
+
+
+def test_mesh_sql_interrupt_is_translated_and_connection_can_be_reused():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        with pytest.raises(MeshChartQueryCancelled):
+            with cancel_mesh_sql_read(conn, lambda: True):
+                conn.execute(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000) SELECT sum(i) FROM n"
+                ).fetchone()
+        assert conn.execute("SELECT 1").fetchone() == (1,)
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            with cancel_mesh_sql_read(conn, lambda: True):
+                conn.execute("SELECT * FROM missing")
 
 
 def _rows(tmp_path, values):

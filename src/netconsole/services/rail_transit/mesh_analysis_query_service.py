@@ -87,6 +87,7 @@ from netconsole.repositories.mesh_mr_repository import (
     MeshMrRepository,
     MeshChartQueryCancelled,
     MeshSchemaRebuildRequired,
+    cancel_mesh_sql_read,
 )
 from netconsole.services.mesh_analysis_params_service import load_site_mesh_analysis_params
 from netconsole.services.mesh_chart_payload import (
@@ -1049,10 +1050,7 @@ class MeshAnalysisQueryService:
         sort_column = {"timestamp": "ml.sample_time", "rssi": "ml.local_rssi_db", "peer_ap_name": "ml.peer_ap_name"}.get(sort_by, "ml.sample_time")
         sql_query_count = 0
         sql_query_ranges: list[MeshSqlQueryRangeDTO] = []
-        with closing(self._connect_readonly(context.detail_db)) as conn:
-            if should_cancel is not None:
-                conn.set_progress_handler(should_cancel, 1_000)
-
+        with closing(self._connect_readonly(context.detail_db)) as conn, cancel_mesh_sql_read(conn, should_cancel):
             def _trace(statement: str) -> None:
                 nonlocal sql_query_count
                 normalized = statement.lstrip().upper()
