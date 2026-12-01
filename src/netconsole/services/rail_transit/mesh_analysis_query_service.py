@@ -84,7 +84,7 @@ from netconsole.repositories.mesh_mr_repository import (
     PARSER_VERSION,
     SCHEMA_VERSION,
     MeshMrRepository,
-    MeshPeerChartCancelled,
+    MeshChartQueryCancelled,
     MeshSchemaRebuildRequired,
 )
 from netconsole.services.mesh_analysis_params_service import load_site_mesh_analysis_params
@@ -921,7 +921,10 @@ class MeshAnalysisQueryService:
         exclude_parking: bool = False,
         trace: bool = False,
         operation_id: str = "",
+        should_cancel: Callable[[], bool] | None = None,
     ) -> MeshLinkPageDTO:
+        if should_cancel is not None and should_cancel():
+            raise MeshChartQueryCancelled
         started = perf_counter()
         query_id = str(uuid4()) if trace else None
         context = self._context(site_id, session_id)
@@ -1034,6 +1037,9 @@ class MeshAnalysisQueryService:
         sql_query_count = 0
         sql_query_ranges: list[MeshSqlQueryRangeDTO] = []
         with closing(self._connect_readonly(context.detail_db)) as conn:
+            if should_cancel is not None:
+                conn.set_progress_handler(should_cancel, 1_000)
+
             def _trace(statement: str) -> None:
                 nonlocal sql_query_count
                 normalized = statement.lstrip().upper()
@@ -1177,8 +1183,12 @@ class MeshAnalysisQueryService:
                     raise MeshAnalysisQueryError("原始日志不可用，无法查询 LinkCnt=0")
                 stat = context.raw_path.stat()
                 with _ZERO_READ_LOCK:
+                    if should_cancel is not None and should_cancel():
+                        raise MeshChartQueryCancelled
                     observations = _zero_window(str(context.raw_path), stat.st_mtime_ns, stat.st_size, time_from, time_to, radio)
                 for record in observations:
+                    if should_cancel is not None and should_cancel():
+                        raise MeshChartQueryCancelled
                     stamp = record.sample_time.isoformat(sep=" ", timespec="milliseconds")
                     data = {**record.metrics, "id": -record.source_line_number,
                             "sample_time": stamp, "radio": record.radio, "link_count": 0,
@@ -1283,6 +1293,8 @@ class MeshAnalysisQueryService:
         train_name, role = self._mr_identity(context.mr_name)
         items: list[MeshLinkDetailDTO] = []
         for row in rows:
+            if should_cancel is not None and should_cancel():
+                raise MeshChartQueryCancelled
             data = dict(row)
             location = self._locate_ap(ap_map, data)
             peer_name = self._resolved_ap_name(data, location)
@@ -2363,7 +2375,7 @@ class MeshAnalysisQueryService:
         should_cancel: Callable[[], bool] | None = None,
     ) -> MeshPathChartDTO:
         if should_cancel is not None and should_cancel():
-            raise MeshPeerChartCancelled
+            raise MeshChartQueryCancelled
         started = perf_counter()
         self._validate_chart_time_range(time_from, time_to)
         context = self._context(site_id, session_id)
@@ -2383,22 +2395,13 @@ class MeshAnalysisQueryService:
                 time_to=time_to,
             )
         elif time_from and time_to:
-            try:
-                payload = repository.query_peer_chart_segments_in_range(
-                    anchor_link_id,
-                    time_from,
-                    time_to,
-                    source_file_id=context.detail_source_id,
-                    should_cancel=should_cancel,
-                )
-            except sqlite3.OperationalError as exc:
-                if (
-                    getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
-                    and should_cancel is not None
-                    and should_cancel()
-                ):
-                    raise MeshPeerChartCancelled from exc
-                raise
+            payload = repository.query_peer_chart_segments_in_range(
+                anchor_link_id,
+                time_from,
+                time_to,
+                source_file_id=context.detail_source_id,
+                should_cancel=should_cancel,
+            )
         elif time_from or time_to:
             payload = repository.query_peer_chart_segments(
                 anchor_link_id,
@@ -2412,7 +2415,7 @@ class MeshAnalysisQueryService:
                 source_file_id=context.detail_source_id,
             )
         if should_cancel is not None and should_cancel():
-            raise MeshPeerChartCancelled
+            raise MeshChartQueryCancelled
         result = self._chart_dto(
             site_id,
             context,

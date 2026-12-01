@@ -234,8 +234,8 @@ class _ReadOnlyConnection(_ManagedConnection):
     pass
 
 
-class MeshPeerChartCancelled(RuntimeError):
-    """The client stopped waiting for the peer chart."""
+class MeshChartQueryCancelled(RuntimeError):
+    """The client stopped waiting for the chart data."""
 
 
 def _read_only_uri(path: Path) -> str:
@@ -2993,7 +2993,7 @@ class MeshMrRepository:
         should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, object]:
         if should_cancel is not None and should_cancel():
-            raise MeshPeerChartCancelled
+            raise MeshChartQueryCancelled
         if self._is_index_database():
             if source_file_id in (None, ""):
                 return _empty_peer_chart_payload(
@@ -3076,7 +3076,7 @@ class MeshMrRepository:
             )
             for row in cursor:
                 if should_cancel is not None and should_cancel():
-                    raise MeshPeerChartCancelled
+                    raise MeshChartQueryCancelled
                 item = _with_synthetic_payload(row)
                 if item.pop("chart_peer_match"):
                     peer_rows.append(item)
@@ -3094,7 +3094,7 @@ class MeshMrRepository:
                 )
             ]
         if should_cancel is not None and should_cancel():
-            raise MeshPeerChartCancelled
+            raise MeshChartQueryCancelled
         active_context = [row for row in run_rows if row.get("link_state") == LINK_STATE_ACTIVE]
         standby_context = [row for row in run_rows if row.get("link_state") == LINK_STATE_STANDBY]
         app_logger.log_info(

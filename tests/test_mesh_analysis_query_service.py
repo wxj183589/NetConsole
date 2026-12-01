@@ -28,7 +28,7 @@ from netconsole.services.rail_transit.mesh_analysis_query_service import (
     MeshAnalysisTimeRangeError,
 )
 from netconsole.services.rail_transit.mesh_ap_location_service import MeshApLocationSnapshot
-from netconsole.repositories.mesh_mr_repository import MeshMrRepository, MeshPeerChartCancelled, _active_build_order_rows_from_points
+from netconsole.repositories.mesh_mr_repository import MeshMrRepository, MeshChartQueryCancelled, _active_build_order_rows_from_points
 from netconsole.models.mesh_analysis_params import mesh_analysis_params_to_json
 from netconsole.services.mesh_analysis_params_service import save_site_mesh_analysis_params
 from netconsole.services.job_center.job_registry import registered_task_types
@@ -66,7 +66,7 @@ def test_peer_range_stops_materializing_rows_when_cancelled(tmp_path, monkeypatc
 
     with monkeypatch.context() as patch:
         patch.setattr(mesh_repository_module, "_with_synthetic_payload", record_row)
-        with pytest.raises(MeshPeerChartCancelled):
+        with pytest.raises(MeshChartQueryCancelled):
             service.get_peer_segment_chart(
                 "demo", session_id, **query_options, should_cancel=lambda: bool(materialized)
             )

@@ -30,7 +30,7 @@ from netconsole.services.mesh_chart_payload import MeshChartSelectionLimitError
 from netconsole.services.production_database_maintenance import PRODUCTION_SITE_ALLOWLIST
 from netconsole.services.mesh_write_authority import expected_mesh_authorization_token
 from netconsole.services.online_mr.errors import OnlineMrWebControlError
-from netconsole.services.rail_transit.mesh_analysis_query_service import MeshAnalysisQueryService, MeshPeerChartCancelled
+from netconsole.services.rail_transit.mesh_analysis_query_service import MeshAnalysisQueryService, MeshChartQueryCancelled
 from tests.support.mesh_analysis_test_support import EmptyBaseQuery, create_mesh_analysis_fixture
 
 
@@ -47,7 +47,7 @@ def test_peer_chart_stops_work_after_http_disconnect(monkeypatch) -> None:
         started.set()
         for _ in range(200):
             if should_cancel():
-                raise MeshPeerChartCancelled
+                raise MeshChartQueryCancelled
             sleep(0.01)
         pytest.fail("peer chart did not receive the disconnect signal")
 

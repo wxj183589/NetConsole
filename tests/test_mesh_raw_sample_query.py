@@ -5,10 +5,11 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from urllib.parse import quote
 
+import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.backend.api.main import create_app
-from netconsole.services.rail_transit.mesh_analysis_query_service import MeshAnalysisQueryService
+from netconsole.services.rail_transit.mesh_analysis_query_service import MeshAnalysisQueryService, MeshChartQueryCancelled
 from tests.support.mesh_analysis_test_support import EmptyBaseQuery, create_mesh_analysis_fixture
 from tests.test_mesh_monitor_zero_query import ZERO
 
@@ -79,6 +80,32 @@ def test_raw_query_returns_visible_rows_and_one_identity_predecessor(tmp_path):
     assert result.sql_query_ranges[1].visible is True
     assert result.sql_query_ranges[2].visible is False
     assert result.sql_query_ranges[2].time_to == "2026-07-14 10:00:01.000"
+
+
+def test_raw_query_stops_building_chart_points_after_disconnect(tmp_path, monkeypatch):
+    _, session_id, service, _ = _rows(tmp_path, [{}, {}, {}])
+    options = {
+        "radio": 1,
+        "time_from": "2026-07-14 10:00:00.000",
+        "time_to": "2026-07-14 10:00:02.000",
+        "raw_samples": True,
+    }
+    materialized = []
+    locate_ap = service._locate_ap
+
+    def record_point(ap_map, data):
+        materialized.append(data["id"])
+        return locate_ap(ap_map, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_locate_ap", record_point)
+        with pytest.raises(MeshChartQueryCancelled):
+            service.list_link_details(
+                "demo", session_id, **options, should_cancel=lambda: bool(materialized)
+            )
+
+    assert materialized == [1]
+    assert [row.record_id for row in service.list_link_details("demo", session_id, **options).items] == [1, 2, 3]
 
 
 def test_raw_query_is_precisely_bounded_and_does_not_mark_truncated_rows_complete(tmp_path):
