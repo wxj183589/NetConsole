@@ -45,4 +45,4 @@ DATABASES_REMOVED=0
 - 两台回环设备在打包 Electron 的连接测试出现预期的混合连接结果，成功 1、失败 1，界面完成 2/2。成功连接的设备因回环响应不含可识别的 Comware 版本而未通过健康检查。批量刷新返回两项失败，设备逐项和混合结果仍需具备完整能力的夹具。证据为 `rc11-batch-connect-retry.json` 和 `rc11-batch-refresh-task-status.json`。
 - `07b42498` 冻结候选再次构建并通过 NSIS 制品检查和 packaged smoke。会话鉴权定向验证确认缺失及错误 token 均返回 401，合法应用会话携带自报身份也不会得到经认证的人员主体。相关设备导入、批量与删除保护定向复验 24 项通过。两项结果分别归档于 `rc11-session-principal-contract.log` 和 `rc11-device-batch-contract.log`。
 - [发布就绪度](RC1_RELEASE_READINESS.md)
-- 批量连接的逐设备表格遗漏健康检查 `FAILED` 显示分支，导致汇总失败时行内显示“等待中”。提交 `68adb89f` 修正状态映射，新增测试覆盖成功连接与失败健康检查组合。设备页 52 项和 Vue 类型检查通过。按此提交重新构建的 x64 Full Installer 通过清单、SHA 和 packaged smoke 验证，签名状态为 `NotSigned`。
+- 批量连接的逐设备表格遗漏健康检查 `FAILED` 显示分支，导致汇总失败时行内显示“等待中”。提交 `68adb89f` 修正状态映射，设备页 52 项和 Vue 类型检查通过。x64 Full Installer 通过清单、SHA 和 packaged smoke 验证，签名状态为 `NotSigned`。从该包提取的 Electron 在独立根复验双设备批次 2/2，逐行显示连接成功与健康检查失败，与汇总一致。证据为 `rc11-final-batch-health.json` 及双分辨率截图。
