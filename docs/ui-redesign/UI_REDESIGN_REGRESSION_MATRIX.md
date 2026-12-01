@@ -10,7 +10,7 @@
 | UI-5 | Renderer 36、Python 49 | 从任务定位日志。任务类型和审计组合 PARTIAL |
 | UI-6 | Renderer 64、Python 46 | 地面值守、归档与车载 MR 导航。实时采集组合 PARTIAL |
 | UI-7 | Renderer 22 | 开源许可与关于的路由恢复。其余业务页面 PARTIAL |
-| UI-8 | Renderer 7、Electron 16 | 12 个代表路由、面板焦点、双分辨率与单屏最大化还原。跨屏与长时运行 PARTIAL |
+| UI-8 | 完整 Renderer 1,699、完整 Electron 343、定向 Python 68 | 31 个当前启用路由、面板焦点、双分辨率、托盘启停、单屏最大化还原。跨屏与长时运行 PARTIAL |
 
 此前轮次证据保留如下。
 
