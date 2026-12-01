@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -287,11 +288,14 @@ class FleetPingSupervisor:
         site_id: str,
         runner: Callable[..., Iterator[FpingV5Sample]] = run_fping_v5_json,
         sample_callback: Callable[[FleetPingTarget, FpingV5Sample], dict[str, Any] | None] | None = None,
+        durable_projection: bool = False,
     ) -> None:
         self.repository = repository
         self.site_id = site_id
         self.runner = runner
         self.sample_callback = sample_callback
+        self._durable_projection = durable_projection
+        self._projection_rows: list[dict[str, Any]] = []
         self._lock = threading.RLock()
         self._workers: dict[str, _ShardWorker] = {}
         self._targets: dict[str, FleetPingTarget] = {}
@@ -541,13 +545,16 @@ class FleetPingSupervisor:
             ):
                 del self._buckets[key]
 
-    def stop(self) -> dict[str, Any]:
+    def stop(self, *, timeout_seconds: float = 30.0) -> dict[str, Any]:
+        started_at = time.monotonic()
+        deadline = started_at + max(0.0, float(timeout_seconds))
+        worker_deadline = min(deadline, started_at + 8.0)
         with self._lock:
             workers = list(self._workers.values())
         for worker in workers:
             worker.stop_event.set()
         for worker in workers:
-            worker.thread.join(timeout=8)
+            worker.thread.join(timeout=max(0.0, worker_deadline - time.monotonic()))
         alive = [worker for worker in workers if worker.thread.is_alive()]
         if alive:
             with self._lock:
@@ -558,10 +565,12 @@ class FleetPingSupervisor:
                 "stopped_worker_count": len(workers) - len(alive),
                 "alive_worker_ids": [worker.shard_id for worker in alive],
                 "fping_processes_exited": False,
+                "blocked_component": "probe_workers",
                 "sample_count": self.sample_count,
             }
         with self._lock:
             self._workers = {}
+            self._flush_sample_projections_locked()
             if self._run_id:
                 self.flush_summaries()
             if self._correlator:
@@ -575,47 +584,39 @@ class FleetPingSupervisor:
             if self._raw_writer is not None:
                 self._raw_writer.close()
             metadata_persisted = (
-                self._raw_writer.flush_metadata(timeout=5)
+                self._raw_writer.flush_metadata(timeout=max(0.0, deadline - time.monotonic()))
                 if self._raw_writer is not None else True
             )
-            compression_stopped = (
-                self._raw_compressor.stop(timeout=5)
-                if self._raw_compressor is not None else True
+            compressor = self._raw_compressor
+            compression_stopped = compressor is None or (
+                metadata_persisted and compressor.stop(timeout=max(0.0, deadline - time.monotonic()))
             )
-            compression = (
-                self._raw_compressor.snapshot()
-                if self._raw_compressor is not None else {}
-            )
-            if not metadata_persisted or not compression_stopped:
-                return {
-                    "success": False,
-                    "worker_count": len(workers),
-                    "stopped_worker_count": len(workers),
-                    "alive_worker_ids": [],
-                    "fping_processes_exited": True,
-                    "sample_count": self._sample_count,
-                    "closed_file_count": closed_file_count,
-                    "metadata_persisted": metadata_persisted,
-                    "compression_stopped": compression_stopped,
-                    **compression,
-                }
-            self._targets = {}
-            self._transition_at = {}
-            self._run_id = ""
-            self._raw_writer = None
-            self._raw_compressor = None
-        return {
-            "success": True,
-            "worker_count": len(workers),
-            "stopped_worker_count": len(workers),
-            "alive_worker_ids": [],
-            "fping_processes_exited": True,
-            "sample_count": self.sample_count,
-            "closed_file_count": closed_file_count,
-            "metadata_persisted": metadata_persisted,
-            "compression_stopped": compression_stopped,
-            **compression,
-        }
+            compression = compressor.snapshot() if compressor is not None else {}
+            pending = compression.get("compression_pending_count", 0)
+            blocked_component = ""
+            if not metadata_persisted:
+                blocked_component = "raw_metadata"
+            elif not compression_stopped or pending != 0:
+                blocked_component = "raw_compression"
+            if not blocked_component:
+                self._targets = {}
+                self._transition_at = {}
+                self._run_id = ""
+                self._raw_writer = None
+                self._raw_compressor = None
+            return {
+                "success": not blocked_component,
+                "worker_count": len(workers),
+                "stopped_worker_count": len(workers),
+                "alive_worker_ids": [],
+                "fping_processes_exited": True,
+                "sample_count": self._sample_count,
+                "closed_file_count": closed_file_count,
+                "metadata_persisted": metadata_persisted,
+                "compression_stopped": compression_stopped,
+                "blocked_component": blocked_component,
+                **compression,
+            }
 
     def latest_mr_rtts(self, run_id: str) -> dict[str, float | None]:
         """Read actual latest observations, bounded to active targets and this run."""
@@ -907,6 +908,8 @@ class FleetPingSupervisor:
             target = self._targets.get(sample.target)
             if target is None or not self._run_id or sample.ok is None:
                 return
+            if len(self._projection_rows) >= 256:
+                self._flush_sample_projections_locked()
             ts = _parse_sample_ts(sample.ts)
             self._sample_times.append(time.monotonic())
             self._last_sample_at = ts.isoformat(timespec="milliseconds")
@@ -970,9 +973,10 @@ class FleetPingSupervisor:
             timing = _native_probe_timing(sample)
             if timing:
                 payload["probe_timing"] = {**timing, "python_processed_monotonic_ns": time.monotonic_ns()}
-            if generation or sequence_gap:
+            if generation or sequence_gap or self._durable_projection:
                 sample = replace(sample, raw={
                     **sample.raw, "_ground_probe_generation": generation, "_ground_sequence_gap": sequence_gap,
+                    "_ground_projection_sample_id": sample_id if self._durable_projection else "",
                 })
             callback = self.sample_callback
             if callback is not None:
@@ -987,9 +991,17 @@ class FleetPingSupervisor:
                         message=f"{exc.__class__.__name__}: {exc}",
                         details={"target_ip": sample.target, "mr_id": target.mr_id},
                     )
+            if self._durable_projection:
+                payload.setdefault("_heartbeat_projection", {"issue": "Heartbeat state unavailable at collection"})
             if self._raw_writer is not None:
                 write_started = time.monotonic()
-                self._raw_writer.write(payload, ts)
+                file_id, line_number = self._raw_writer.write(payload, ts)
+                if self._durable_projection:
+                    projection = payload.get("_heartbeat_projection")
+                    self._projection_rows.append({
+                        "file_id": file_id, "line_number": line_number, "sample_id": sample_id,
+                        "projection": projection, "issue": projection.get("issue", ""),
+                    })
                 self._last_sample_write_duration_ms = (
                     time.monotonic() - write_started
                 ) * 1000.0
@@ -1027,6 +1039,22 @@ class FleetPingSupervisor:
             # it earlier allowed that reader to observe a count whose callback
             # was still in flight.
             self._sample_count += 1
+
+    def _flush_sample_projections_locked(self) -> None:
+        if not self._projection_rows:
+            return
+        checkpoints = {row["file_id"]: row["line_number"] for row in self._projection_rows}
+        if self._raw_writer is not None:
+            self._raw_writer.flush_through(checkpoints, durable=True)
+        self.repository.apply_heartbeat_projections(self._run_id, self._projection_rows)
+        self._projection_rows.clear()
+
+    @contextmanager
+    def projection_barrier(self):
+        """Exclude probe mutation while the scheduler captures lifecycle state."""
+        with self._lock:
+            self._flush_sample_projections_locked()
+            yield
 
     def _bucket_keys(self, ts: datetime, target: FleetPingTarget):
         minute = ts.replace(second=0, microsecond=0)

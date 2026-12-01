@@ -63,12 +63,6 @@ export function mrMonitoringChartOption(
     { type: 'inside', xAxisIndex, filterMode: 'none', zoomOnMouseWheel: true, moveOnMouseMove: true, startValue: visibleBegin, endValue: visibleFinish, minValueSpan: 1000 },
     ...(slider ? [{ type: 'slider', xAxisIndex, bottom: 8, filterMode: 'none', zoomOnMouseWheel: true, moveOnMouseMove: true, startValue: visibleBegin, endValue: visibleFinish, minValueSpan: 1000 }] : []),
   ]
-  const points = data.series.points.filter((point) => (mode === 'heartbeat' || !point.warmup_ignored) && Date.parse(point.ts) >= begin && Date.parse(point.ts) <= finish)
-  const ips = [...new Set(points.map((point) => point.target_ip))]
-  const intervalColors = peerIntervalColorMap(data.peer_intervals)
-  const intervals = chronologicalPeerIntervals(data.peer_intervals).filter((row) => Date.parse(row.end) >= begin && Date.parse(row.start) <= finish)
-  const peers = [...new Set(intervals.map((row) => row.peer_name || row.bssid || 'UNKNOWN'))]
-  const meshEvents = (data.mesh_events || []).filter((row) => Date.parse(row.event_time || row.receive_time) >= begin && Date.parse(row.event_time || row.receive_time) <= finish)
   if (mode === 'navigator') {
     return {
       ...createMultiSeriesTimeChartBaseOption(theme, { unit: '', pointCount: 2, showLegend: false, reserveLegendSpace: false }),
@@ -81,6 +75,12 @@ export function mrMonitoringChartOption(
         markLine: selectedTime ? { silent: true, symbol: 'none', data: [{ xAxis: Date.parse(selectedTime), label: { show: false } }] } : { data: [] } }],
     }
   }
+  const points = data.series.points.filter((point) => (mode === 'heartbeat' || !point.warmup_ignored) && Date.parse(point.ts) >= begin && Date.parse(point.ts) <= finish)
+  const ips = [...new Set(points.map((point) => point.target_ip))]
+  const intervalColors = peerIntervalColorMap(data.peer_intervals)
+  const intervals = chronologicalPeerIntervals(data.peer_intervals).filter((row) => Date.parse(row.end) >= begin && Date.parse(row.start) <= finish)
+  const peers = [...new Set(intervals.map((row) => row.peer_name || row.bssid || 'UNKNOWN'))]
+  const meshEvents = (data.mesh_events || []).filter((row) => Date.parse(row.event_time || row.receive_time) >= begin && Date.parse(row.event_time || row.receive_time) <= finish)
   if (mode === 'heartbeat') {
     const byTime = new Map<number, typeof points>()
     const transitionsAt = new Map<number, typeof points>()

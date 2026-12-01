@@ -189,6 +189,9 @@ class RawCompressionWorker:
         return self._thread.is_alive()
 
     def submit(self, values: dict[str, Any], path: Path) -> bool:
+        if self._stop.is_set():
+            # The CLOSED registry row remains available to a subsequent worker.
+            return False
         return self._submit(values, path, recovered=False)
 
     def _submit(
@@ -271,16 +274,13 @@ class RawCompressionWorker:
         next_discovery_at = 0.0
         while True:
             now = time.monotonic()
-            if now >= next_discovery_at:
-                self._discover_pending()
-                next_discovery_at = now + self._DISCOVERY_INTERVAL_SECONDS
-            if self._stop.is_set() and self._queue.empty():
-                # A queue-full submission remains CLOSED + gzip_path='' in the
-                # registry. Drain one bounded rediscovery round before exit so
-                # normal shutdown also proves recovery without an overflow
-                # queue. Failed files are excluded until a new worker starts.
-                if not self._discover_pending():
+            if self._stop.is_set():
+                # Drain already accepted work before refilling from CLOSED
+                # rows. A full queue never requires a sentinel.
+                if self._queue.empty() and not self._discover_pending():
                     return
+            elif now >= next_discovery_at and not self._queue.full():
+                self._discover_pending()
                 next_discovery_at = time.monotonic() + self._DISCOVERY_INTERVAL_SECONDS
             try:
                 values, path = self._queue.get(timeout=0.1)
@@ -335,6 +335,8 @@ class RawCompressionWorker:
             return 0
         accepted = 0
         for values in rows:
+            if self._queue.full():
+                break
             file_id = str(values.get("file_id") or "")
             with self._lock:
                 if not file_id or file_id in self._pending_files:
@@ -574,13 +576,13 @@ class RawStreamWriter:
         self.last_write_duration_ms = (time.perf_counter() - started) * 1000
         return current.file_id, current.record_count
 
-    def flush_through(self, checkpoints: Mapping[str, int]) -> None:
+    def flush_through(self, checkpoints: Mapping[str, int], *, durable: bool = False) -> None:
         """Make checkpointed raw lines visible before derived SQLite commits."""
 
         with self._files_lock:
-            self._flush_through_locked(checkpoints)
+            self._flush_through_locked(checkpoints, durable=durable)
 
-    def _flush_through_locked(self, checkpoints: Mapping[str, int]) -> None:
+    def _flush_through_locked(self, checkpoints: Mapping[str, int], *, durable: bool = False) -> None:
         required = {
             str(file_id): max(0, int(line_number))
             for file_id, line_number in checkpoints.items()
@@ -594,11 +596,12 @@ class RawStreamWriter:
                 continue
             if line_number > current.record_count:
                 raise ValueError("raw checkpoint exceeds written record count")
-            if line_number <= current.flushed_record_count:
-                continue
-            self._flush_one(current)
-            current.flushed_record_count = current.record_count
-            current.last_flush_at = time.monotonic()
+            if line_number > current.flushed_record_count:
+                self._flush_one(current)
+                current.flushed_record_count = current.record_count
+                current.last_flush_at = time.monotonic()
+            if durable:
+                os.fsync(current.handle.fileno())
 
     def close(self) -> int:
         with self._files_lock:

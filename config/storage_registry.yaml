@@ -931,6 +931,16 @@
           "source_locations": ["src/netconsole/repositories/ground_unattended_repository.py", "src/netconsole/services/ground_unattended/heartbeat_state.py"]
         },
         {
+          "tables": ["ground_unattended_heartbeat_projection"],
+          "data_class": "OPERATIONAL_CURRENT",
+          "authority": "resident heartbeat Raw file line and byte cursors committed with state, transition and loss projections",
+          "producer": ["FleetPingSupervisor", "heartbeat Raw recovery"],
+          "consumers": ["HeartbeatSupervisor", "Ground restart"],
+          "lifecycle_owner": "GroundUnattendedRepository; preserve cursors across restart and logical heartbeat history clear",
+          "rebuildable": false,
+          "source_locations": ["src/netconsole/repositories/ground_unattended_repository.py", "src/netconsole/services/ground_unattended/heartbeat_recovery.py"]
+        },
+        {
           "tables": ["ground_unattended_quick_ping_runs", "ground_unattended_quick_ping_stats", "ground_unattended_quick_ping_target_runtime"],
           "data_class": "HISTORICAL_TREND",
           "authority": "independent Quick Ping run, registered segment paths and accumulated statistics authority",

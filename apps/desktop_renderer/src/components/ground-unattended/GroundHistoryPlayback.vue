@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { getGroundHeartbeat, getGroundMrMonitoring, getGroundQuickPingSamples, listGroundHistory, listGroundQuickPing, startGroundHistoryExport } from '../../api/groundUnattended'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
@@ -14,8 +14,20 @@ import { selectedQuickPingStatistics } from './quickPingStatistics'
 const props = defineProps<{ siteId: string; runs: GroundRun[]; trains: GroundTrain[]; active: boolean; deleting?: boolean }>()
 const emit = defineEmits<{ 'delete-run': [run: GroundRun]; 'view-syslog': [runId: string] }>()
 interface MrOption { id: string; role: string; name: string; trainId: string; trainNo: string }
+interface PlaybackSelection { siteId: string; runId: string; mrId: string; start: number; end: number }
+const selectionStorageKey = 'netconsole.ground.playback-selection'
+function readSelections(): PlaybackSelection[] {
+  try {
+    const values: unknown = JSON.parse(sessionStorage.getItem(selectionStorageKey) || '[]')
+    if (Array.isArray(values)) return values.filter((item) => item && typeof item.siteId === 'string'
+      && typeof item.runId === 'string' && typeof item.mrId === 'string'
+      && Number.isFinite(item.start) && Number.isFinite(item.end)).slice(0, 16)
+  } catch { /* Playback also works if storage is unavailable. */ }
+  return []
+}
+let selections = readSelections()
 const selectedRunId = ref(''), selectedMrId = ref(''), range = ref<Date[]>([])
-const result = ref<GroundMrMonitoring | null>(null), loading = ref(false), error = ref('')
+const result = shallowRef<GroundMrMonitoring | null>(null), loading = ref(false), error = ref('')
 const timelinePage = ref<GroundHistoryPage | null>(null)
 const timelineError = ref('')
 const timelineLoading = ref(false)
@@ -34,7 +46,8 @@ const quickLoading = ref(false), quickError = ref('')
 const quickLoaded = ref(false)
 const fullStart = ref(''), fullEnd = ref(''), visibleStart = ref(''), visibleEnd = ref(''), cursorTime = ref('')
 const primaryPingExpanded = ref(true), backupPingExpanded = ref(true), primaryQuickExpanded = ref(true), backupQuickExpanded = ref(true), peerExpanded = ref(true)
-const lossPage = ref(1), eventResult = ref<GroundMrMonitoring | null>(null)
+const lossPage = ref(1)
+const eventResult = shallowRef<Pick<GroundMrMonitoring, 'mesh_events' | 'loss_events' | 'loss_event_total'> | null>(null)
 let controller: AbortController | null = null, eventController: AbortController | null = null, historyController: AbortController | null = null, eventTimer: ReturnType<typeof setTimeout> | undefined, generation = 0
 
 const mrOptions = computed<MrOption[]>(() => {
@@ -97,9 +110,30 @@ function lossStateLabel(value: unknown): string {
 function runStateLabel(value: unknown): string {
   return ({ RUNNING: '运行中', PAUSED: '已暂停', STOPPING: '停止中', COMPLETED: '已完成', FAILED: '失败', CANCELLED: '已取消', ARCHIVING: '归档中' } as Record<string, string>)[String(value || '').toUpperCase()] || '未知'
 }
-function stopRequests(): void {
-  generation++; controller?.abort(); eventController?.abort(); historyController?.abort(); controller = null; eventController = null; historyController = null
+function stopResultRequests(): void {
+  generation++
+  controller?.abort()
+  eventController?.abort()
+  controller = null
+  eventController = null
   if (eventTimer) clearTimeout(eventTimer)
+  eventTimer = undefined
+}
+function stopHistoryRequest(): void {
+  historyController?.abort()
+  historyController = null
+  historyLoading.value = false
+}
+function savedSelection(runId: string): PlaybackSelection | undefined {
+  return selections.find((item) => item.siteId === props.siteId && item.runId === runId)
+}
+function rememberSelection(): void {
+  const selection = selectedRange()
+  if (!selection || !selectedMrId.value || historyLoading.value) return
+  const [start, end] = selection
+  const entry = { siteId: props.siteId, runId: selectedRunId.value, mrId: selectedMrId.value, start: start.getTime(), end: end.getTime() }
+  selections = [entry, ...selections.filter((item) => item.siteId !== entry.siteId || item.runId !== entry.runId)].slice(0, 16)
+  try { sessionStorage.setItem(selectionStorageKey, JSON.stringify(selections)) } catch { /* Keep the in-memory selection. */ }
 }
 async function loadHistoricalMrs(runId: string): Promise<void> {
   historyController?.abort()
@@ -112,7 +146,8 @@ async function loadHistoricalMrs(runId: string): Promise<void> {
     const page = await getGroundHeartbeat(runId, { signal: request.signal }, { data_mode: 'HISTORICAL_PLAYBACK', page: 1, page_size: 200 })
     if (!request.signal.aborted && selectedRunId.value === runId) {
       historyMrs.value = page.mrs || []
-      selectedMrId.value = mrOptions.value[0]?.id || ''
+      const savedMr = savedSelection(runId)?.mrId
+      selectedMrId.value = mrOptions.value.find((item) => item.id === savedMr)?.id || mrOptions.value[0]?.id || ''
     }
   } catch (reason) {
     if (!request.signal.aborted && selectedRunId.value === runId) {
@@ -123,6 +158,7 @@ async function loadHistoricalMrs(runId: string): Promise<void> {
     if (historyController === request) {
       historyController = null; historyLoading.value = false
       if (selectedRunId.value === runId && !historyMrs.value.length) selectedMrId.value = mrOptions.value[0]?.id || ''
+      rememberSelection()
     }
   }
 }
@@ -144,13 +180,23 @@ function selectedRange(): [Date, Date] | null {
   return [start, end]
 }
 watch(() => props.runs, (rows) => {
-  if (!rows.some((row) => row.run_id === selectedRunId.value)) selectedRunId.value = rows[0]?.run_id || ''
+  if (rows.some((row) => row.run_id === selectedRunId.value)) return
+  const saved = selections.find((item) => item.siteId === props.siteId && rows.some((row) => row.run_id === item.runId))
+  selectedRunId.value = saved?.runId || rows[0]?.run_id || ''
 }, { immediate: true })
 watch(selectedRunId, (runId) => {
-  stopRequests()
+  stopResultRequests()
+  stopHistoryRequest()
   clearTimeline()
   emit('view-syslog', '')
+  selectedMrId.value = ''
   applyRunRange()
+  const saved = savedSelection(runId)
+  if (saved) {
+    const defaults = range.value
+    range.value = [new Date(saved.start), new Date(saved.end)]
+    if (!selectedRange()) range.value = defaults
+  }
   fullStart.value = fullEnd.value = visibleStart.value = visibleEnd.value = cursorTime.value = ''
   result.value = null
   eventResult.value = null
@@ -160,13 +206,13 @@ watch(selectedRunId, (runId) => {
   quickError.value = ''
   quickRows.value = { primary: [], backup: [] }
   quickBuckets.value = { primary: [], backup: [] }
-  selectedMrId.value = mrOptions.value[0]?.id || ''
   void loadHistoricalMrs(runId)
 }, { immediate: true, flush: 'sync' })
 watch(mrOptions, (rows) => { if (historyLoading.value) return; if (!rows.some((row) => row.id === selectedMrId.value)) selectedMrId.value = rows[0]?.id || '' }, { immediate: true })
 
 async function query(): Promise<void> {
-  stopRequests(); const current = generation; error.value = ''; quickError.value = ''; quickLoaded.value = false; quickLoading.value = false; result.value = null; eventResult.value = null; quickRows.value = { primary: [], backup: [] }; quickBuckets.value = { primary: [], backup: [] }
+  if (historyLoading.value || !props.active) return
+  stopResultRequests(); const current = generation; error.value = ''; quickError.value = ''; quickLoaded.value = false; quickLoading.value = false; result.value = null; eventResult.value = null; quickRows.value = { primary: [], backup: [] }; quickBuckets.value = { primary: [], backup: [] }
   const selection = selectedRange()
   if (!selectedMrId.value || !selection) { error.value = '请选择 MR，并在当前运行内选择不超过 24 小时的时间范围'; return }
   const [start, end] = selection
@@ -249,7 +295,11 @@ async function loadVisibleEvents(page = 1): Promise<void> {
       run_id: selectedRunId.value, data_mode: 'HISTORICAL_PLAYBACK',
       start_time: visibleStart.value, end_time: visibleEnd.value, loss_limit: '3', loss_offset: String((page - 1) * 3),
     }, { signal: request.signal })
-    if (current === generation && !request.signal.aborted) { eventResult.value = data; lossPage.value = page }
+    if (current === generation && !request.signal.aborted) {
+      const { mesh_events, loss_events, loss_event_total } = data
+      eventResult.value = { mesh_events, loss_events, loss_event_total }
+      lossPage.value = page
+    }
   } catch { /* Main playback remains usable when the bounded event query is interrupted. */ }
   finally { if (eventController === request) eventController = null }
 }
@@ -370,10 +420,7 @@ async function exportTimeline(format: 'csv' | 'json' | 'syslog_zip' = 'csv', use
 }
 watch([range, () => props.active, () => timelineMrOnly.value ? selectedMrId.value : ''], clearTimeline, { flush: 'sync' })
 watch([selectedMrId, range, () => props.active], () => {
-  generation++
-  controller?.abort()
-  eventController?.abort()
-  if (eventTimer) clearTimeout(eventTimer)
+  stopResultRequests()
   loading.value = false
   quickLoading.value = false
   quickLoaded.value = false
@@ -385,7 +432,8 @@ watch([selectedMrId, range, () => props.active], () => {
   quickBuckets.value = { primary: [], backup: [] }
   cursorTime.value = ''
 }, { flush: 'sync' })
-onBeforeUnmount(() => { stopRequests(); clearTimeline() })
+watch([selectedMrId, range], rememberSelection, { flush: 'sync' })
+onBeforeUnmount(() => { stopResultRequests(); stopHistoryRequest(); clearTimeline() })
 </script>
 
 <template>
@@ -400,7 +448,7 @@ onBeforeUnmount(() => { stopRequests(); clearTimeline() })
         <el-option v-for="mr in mrOptions" :key="mr.id" :label="`${mr.trainNo || mr.trainId} · ${mr.role} · ${mr.name || mr.id}`" :value="mr.id" />
       </el-select>
       <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
-      <el-button type="primary" :loading="loading" @click="query">查询回放</el-button>
+      <el-button type="primary" :loading="loading" :disabled="historyLoading || !selectedMrId" @click="query">查询回放</el-button>
       <el-button @click="applyRunRange">重置时间</el-button>
       <el-button v-if="selectedRun" @click="emit('view-syslog', selectedRun.run_id)">查看历史 Syslog</el-button>
       <el-button v-if="selectedRun" type="danger" plain :loading="deleting" @click="emit('delete-run', selectedRun)">删除历史记录</el-button>

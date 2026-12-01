@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import EngineeringContextPanel from '../rail-transit/EngineeringContextPanel.vue'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { t } from '../../i18n/runtime'
 import { getGroundMrMonitoring, listGroundSyslogRecords } from '../../api/groundUnattended'
 import type { GroundHeartbeatMr, GroundMeshMonitorEvent, GroundMrMonitoring } from '../../types/groundUnattended'
@@ -16,7 +16,7 @@ function formatLocalDateTime(value: string | undefined): string {
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]))
   return `${values.year}-${values.month}-${values.day} ${values.hour}:${values.minute}:${values.second}`
 }
-const result = ref<GroundMrMonitoring | null>(null), error = ref(''), loading = ref(false)
+const result = shallowRef<GroundMrMonitoring | null>(null), error = ref(''), loading = ref(false)
 const range = ref<number | string>(60), interval = ref(5), paused = ref(false), fullScreen = ref(false)
 const lossEventsOpen = ref<string[]>([])
 const customStart = ref(''), customEnd = ref(''), chartStart = ref(''), chartEnd = ref(''), visibleStart = ref(''), visibleEnd = ref(''), selectedTime = ref('')
