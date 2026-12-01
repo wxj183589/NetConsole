@@ -5,8 +5,8 @@
 | 冻结与集成 | PASS | 基线 `15cd9679`。独立分支与工作树。Workspace 目录检查通过。 |
 | 设备台账及删除保护 | PASS | 延用 UI-2 真实 Electron 证据。RC-1 定向回归复核服务端拒绝与终端 API。 |
 | SSH/Telnet 控制台 | PASS | Windows Electron 解包版连接两台隔离回环虚拟设备，双协议收发、对端断开后自动重连及终端标签关闭后的连接释放通过。切换两设备标签成功。 |
-| 批量操作 | PARTIAL | RC-1 Electron 选择两台回环测试资产，批量移动成功 2、失败 0，API 读回两个 UUID 和同一分组。其余组合沿用 UI-2 API 证据，原生操作尚未全部复验。 |
-| CSV 文件流程 | PARTIAL | UI-2 已有原生导出、哈希一致及预览冲突证据。原生文件选择到确认、重复冲突与保存的组合待测。 |
+| 批量操作 | PARTIAL | RC-1 Electron 选择两台回环测试资产，批量移动成功 2、失败 0，API 读回两个 UUID 和同一分组。同一入口提交双设备健康检查，观察到两台运行中；夹具终态统计未取证。其余组合沿用 UI-2 API 证据。 |
+| CSV 文件流程 | PARTIAL | RC-1 Electron 预览两条冲突并禁用确认，替换为合规 CSV 后核对 SHA-256、确认和读回。测试通过 Chromium 文件输入，原生文件选择器未验证；导出与原生保存沿用 UI-2 证据。 |
 | 台账 DPAPI | DEFERRED_BY_PRODUCT_CONTRACT | 现行数据库与完整局点包契约允许可移植设备凭据。终端 Profile 与 Jump 凭据有独立 DPAPI 契约。详见问题清单。 |
 | Excel 工作簿设备导入 | NOT_IMPLEMENTED | 原生台账导入只支持 CSV。已提供的 Excel 导出属于独立契约。 |
 | AC/FIT-AP 组名 | PARTIAL | 现有真实采集存档的 API 回归通过。Electron 演示局点切换两个 AP 并显示各自序列号。非空组名尚需虚拟 AC 实时采集和右栏联验。 |
