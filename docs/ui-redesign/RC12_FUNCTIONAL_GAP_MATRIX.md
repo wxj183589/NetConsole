@@ -15,7 +15,7 @@
 | P1 | 通用配置下发与回读回滚 | NOT IMPLEMENTED | 现有待审阅配置生成是任务入口，通用执行与回滚待实现。实际设备写入按授权范围执行。 |
 | P2 | 工具集与网络服务 | PARTIAL | `NetworkToolsView` 与网络组件、无线扫描、本机监听独立。Ping、Traceroute 状态、时间轴及原生保存待复验。 |
 | P2 | 文件管理 | PARTIAL | `FileManagerWorkspaceView` 与 `DeviceFileTransferView` 分开，带设备 UUID 的旧本地入口转入 SFTP。预览、校验、设备传输与归档待复验。 |
-| P1 | 系统设置 | PARTIAL | `SystemSettingsView` 已有定时重启设置。光衰阈值只在独立提交 `384d3dac` 找到，RC-1 基线无该配置。 |
+| P1 | 系统设置 | PARTIAL | `SystemSettingsView` 已有定时重启设置。本轮移植系统级光衰阈值，源码 Electron 验证默认、保存、重新打开及恢复默认。重启后回读和轨旁使用新阈值的操作级证据待补。 |
 | P2 | 软件说明与维护 | PARTIAL | `SystemMaintenanceView` 承载运行日志、命令参考及维护。失败重试、筛选和版本证据待复验。 |
 | P1 | 跨模块导航 | PARTIAL | 路由组件已经动态导入。`workspace.activateTab` 捕获导航异常后恢复原页，调用方无法区分失败与成功。需要重现故障并验证原位重试和并发导航。 |
 
