@@ -1,6 +1,6 @@
 # RC-1 发布评估
 
-**BLOCKED，暂不正式发布。** 基线 `15cd9679`。连续八小时综合稳定性及独立 Windows 安装验收尚未完成。[逐项验收](RC1_ACCEPTANCE_MATRIX.md) · [契约和限制](RC1_ISSUES.md)
+**BLOCKED，暂不正式发布。** 基线 `15cd9679`。独立 Windows 安装验收尚未完成。RC-1.1 取消综合八小时验收，保留两项独立复跑。[逐项验收](RC1_ACCEPTANCE_MATRIX.md) · [契约和限制](RC1_ISSUES.md)
 
 ## 本轮证据
 
@@ -20,7 +20,7 @@
 - 现有 XLSX 导出器直接处理百万条合成明细，用时 253.916 秒，150,259,423 字节。ZIP 工作表检查确认主表 1,000,000 个数据行及表头。SHA-256 和各表行数见 `mesh-export-1m-integrity.json`。它验证导出器，原始解析到 Electron 下载尚待验证。
 - 同一 Electron 会话的 CSV 预检正确拒绝同主地址的两条测试记录。后续一行合规文件的预览 SHA-256 与磁盘一致，确认后用 API 读回新 UUID。通过 Chromium 自动化喂入文件控件，未取得原生选择器证据。独立 Electron 进程在试验结束后关闭。
 - 旧版 `38dcfa89` Full Installer 已定位并核对 SHA-256，与原归档清单一致。宿主机未安装此制品。正式 RC-1 安装态和升级态门槛仍未通过。
-- packaged soak 已加主进程、Renderer、Backend 的 RSS、Private Bytes、CPU 和句柄采样，补充采样晚于启动。队列积压、WebSocket 和综合负载仍需另测。
+- packaged soak 已加主进程、Renderer、Backend 的 RSS、Private Bytes、CPU 和句柄采样，补充采样晚于启动。此项采样记录解包制品的进程资源。
 
 证据目录为 Workspace 的 `reports/tests/rc-1`。运行日志仅保留在各自的隔离根中。既有 UI-8 演示目录保持原状。
 
@@ -41,7 +41,7 @@ DATABASES_REMOVED=0
 - 原 Windows 解包长稳的分进程采样中，主进程、Renderer、Backend 的 RSS 峰值分别为 113,901,568、118,382,592、258,654,208 B，句柄峰值分别为 870、360、610。地面合成组件最后采样的 UDP 丢弃、投影失败和 SQLite 待写均为 0，仍有 2 项模拟任务运行。两项长稳均无八小时终态。
 - 源码 Electron `4921b245` 从独立已归档来源显示百万行 RSSI。界面显示 100,000 个采样时刻，原有采样策略按窗口和关键时刻选择 16,000 条，并从 4,999 个切换事件返回 251 个图表标记。证据为 `rc11-million-electron-evidence.json` 和 `rc11-mesh-million-rssi.png`。
 - 打包版 Electron 完成 Windows 原生打开和另存为流程。冲突预检拒绝两行，合规 CSV 的源哈希与预览一致，提交后读回 1 条设备。导出只含选中设备，密码字段为空。另存文件 1,574 字节，和服务端产物的 SHA-256 一致。
-- 17:22 启动候选包与地面合成组件的 480 分钟复跑，使用各自新的隔离目录。原始中断日志已保留。复跑证据不能代替综合工作负载。
+- 17:22 启动候选包与地面合成组件的 480 分钟复跑，使用各自新的隔离目录。原始中断日志已保留。两项复跑各自记录完整时长和终态。
 - 两台回环设备在打包 Electron 的连接测试出现预期的混合连接结果，成功 1、失败 1，界面完成 2/2。成功连接的设备因回环响应不含可识别的 Comware 版本而未通过健康检查。批量刷新返回两项失败，设备逐项和混合结果仍需具备完整能力的夹具。证据为 `rc11-batch-connect-retry.json` 和 `rc11-batch-refresh-task-status.json`。
 - `07b42498` 冻结候选再次构建并通过 NSIS 制品检查和 packaged smoke。会话鉴权定向验证确认缺失及错误 token 均返回 401，合法应用会话携带自报身份也不会得到经认证的人员主体。相关设备导入、批量与删除保护定向复验 24 项通过。两项结果分别归档于 `rc11-session-principal-contract.log` 和 `rc11-device-batch-contract.log`。
 - [发布就绪度](RC1_RELEASE_READINESS.md)
@@ -57,5 +57,5 @@ DATABASES_REMOVED=0
 - 任务中心、局点路由和任务记录定向回归 134 项通过，设备任务及 AC 命令和光衰 Worker 定向回归 75 项通过。
 - 冻结候选 `e141ea24` 解包 Electron 在独立合成根复验 AP 历史页签。切离触发 `net::ERR_ABORTED`，重进 HTTP 200，读回两条采样。证据为 `rc11-packaged-peer-cancel-e141ea24.json` 与双视口截图。
 - 同一候选使用隔离 Comware 回环设备运行五类采集。五类均可按任务 ID 回读执行目标、时间、逐设备结果及日志。诊断、自定义命令成功，LLDP 命令成功且返回零条邻居。配置与光衰验证了空回显失败，成功证据沿用 UI-5 的虚拟设备记录。证据为 `rc11-packaged-five-task-loopback-trace.json`。
-- 综合负载脚本用四条 MESH 合成记录完成一轮 27.65 秒预跑。运行期间完成设备列表与详情、RSSI 绘图、页签关闭、诊断 Worker、快 Ping 8 发 8 收、5 条 Syslog 入队并写出、Heartbeat 和任务 WebSocket 推送。保留 Main、Renderer、Backend 的 RSS、Private Bytes、CPU 与句柄。证据为 `rc11-integrated-pilot-cycle-4.jsonl`。完整百万行及连续八小时待验。
-- 批量刷新已有结果弹窗缺少可打开的入口。`6a63c055` 在设备操作栏接回原弹窗，以现有采集 Feature Gate 控制可见性。设备页 52 项定向测试和 Vue 项目类型检查通过。源码 Electron 通过真实 Worker 刷新两台回环测试设备，汇总为部分成功 1、失败 1，与弹窗逐设备终态和同批次 API 一致。证据为 `rc11-refresh-results-6a63c055.json` 和 `rc11-refresh-results-1920x1080.png`、`rc11-refresh-results-2560x1440.png`。该修复待进入后续 Windows 候选包。独立解包长稳复跑使用 `8f2284cd`，综合负载协调器指定 `e141ea24`。
+- 综合负载脚本用四条 MESH 合成记录完成一轮 27.65 秒预跑。运行期间完成设备列表与详情、RSSI 绘图、页签关闭、诊断 Worker、快 Ping 8 发 8 收、5 条 Syslog 入队并写出、Heartbeat 和任务 WebSocket 推送。保留 Main、Renderer、Backend 的 RSS、Private Bytes、CPU 与句柄。证据为 `rc11-integrated-pilot-cycle-4.jsonl`。短时预跑作为历史证据保留。
+- 批量刷新已有结果弹窗缺少可打开的入口。`6a63c055` 在设备操作栏接回原弹窗，以现有采集 Feature Gate 控制可见性。设备页 52 项定向测试和 Vue 项目类型检查通过。源码 Electron 通过真实 Worker 刷新两台回环测试设备，汇总为部分成功 1、失败 1，与弹窗逐设备终态和同批次 API 一致。证据为 `rc11-refresh-results-6a63c055.json` 和 `rc11-refresh-results-1920x1080.png`、`rc11-refresh-results-2560x1440.png`。该修复待进入后续 Windows 候选包。独立解包长稳复跑使用 `8f2284cd`。

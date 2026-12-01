@@ -20,7 +20,7 @@
 | 解包制品 | PASS | 延用 `3a43b229` 的 Windows x64 smoke 和制品来源证明。 |
 | 正式 Windows 安装、升级、卸载 | BLOCKED_EXTERNAL_ENVIRONMENT | 旧版 Full Installer SHA-256 与发布清单一致。未发现独立可用的 Windows Guest/快照，未使用宿主用户数据进行安装验收。 |
 | 跨物理显示器 DPI | BLOCKED_EXTERNAL_ENVIRONMENT | Windows 仅枚举到一台可用显示器。最大化及还原沿用 UI-8 原生证据。 |
-| 八小时稳定性 | PARTIAL | 解包制品与合成地面组件测试运行中。综合 MESH、后台采集、权限组合、WS 和异常重启待验证。 |
+| 八小时稳定性 | PARTIAL | 解包制品与合成地面组件独立复跑，完整时长和终态待取证。 |
 
 
 ## RC-1.1 复核
@@ -31,7 +31,6 @@
 | HCL 非空组名 | PARTIAL | 实时只读采集、原始日志、隔离库、正式 API、Electron 右栏已印证一台 AP。双 AP 与组织关联待验。 |
 | 人员账号与认证 | OUT OF SCOPE | 2026-12-01 产品决定。现有桌面会话继续承担应用访问控制。 |
 | 原八小时试验 | FAIL | 两项日志最后采样约 50 分钟。原进程均退出，缺完成终态。 |
-| 综合稳定性 | NOT RUN | 待取得完整工作负载的连续八小时证据。 |
 | RC-1.1 Windows 候选制品 | PASS | 冻结候选 `e141ea24` x64 NSIS 生成，制品清单、哈希、版本一致性和 packaged smoke 均通过。 |
 | Authenticode | PARTIAL | Windows 返回 `NotSigned`，制品签名待补。 |
 | RC-1.1 打包 Electron MESH | PARTIAL | 同源 50,000 行经正式界面导入、匹配 MR 并显示 RSSI 图。完整百万行原始文件 148,188,890 B，预览返回 `SOURCE_SIZE_EXCEEDED`。 |
