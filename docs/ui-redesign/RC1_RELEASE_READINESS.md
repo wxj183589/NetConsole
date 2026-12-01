@@ -10,9 +10,11 @@
 | CSV 与批量 | 历史预检、导入回读和批量移动有证据。原生选择、另存及混合成功与逐台终态待验。 |
 | 凭据、Excel、下发 | 凭据风险保持开放。Excel 与配置下发、回滚已记录设计边界。 |
 | 八小时 | 原两项试验提前退出，结果 FAIL。综合负载八小时运行待取证。 |
-| Windows x64 | 从 clean 且远端一致的候选提交构建并核对各层 SHA、签名、版本、清单及包哈希。独立安装、升级、卸载与跨屏 DPI 待验。 |
+| Windows x64 | `8f2284cd` Full Installer 构建、发布清单和 packaged smoke 通过。Authenticode 为 `NotSigned`。独立安装、升级、卸载与跨屏 DPI 待验。 |
 
-在可登录的隔离 Windows 快照内核对安装器哈希，验证首次安装、中文及空格数据路径、隔离样本迁移、升级回读、卸载保留和重装。记录安装日志、应用身份、HKLM 指针、数据文件哈希和 ACL。当前 Windows Sandbox 功能禁用，现有 Windows 10 1909 克隆断网且缺来宾登录条件。[Windows Sandbox](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-install)
+在可登录的隔离 Windows 快照内核对安装器哈希，验证首次安装、中文及空格数据路径、隔离样本迁移、升级回读、卸载保留和重装。记录安装日志、应用身份、HKLM 指针、数据文件哈希和 ACL。现有断网 Windows 10 1909 镜像已完整克隆至 RC-1.1 专用目录。VMware Authorization Service 停止，当前权限无法启动该服务，虚拟机启动与快照均失败。
+
+安装器为 `NetConsole-Full-1.5.20.0-8f2284cd-x64-setup.exe`，159,850,752 字节，SHA-256 为 `7cb43e0b7b138d5002e7964a965002617d5f3e71fbe64269dd4c5596514a8880`。Installer、Backend、Renderer 的完整 Git SHA 一致，`PACKAGED_DIRTY=false`。制品及发布清单位于 Workspace 的 `reports/tests/rc-1/windows-candidate-8f2284cd`。
 
 `PRODUCTION_DATA_MODIFIED=0` · `ORIGINAL_DEV_DATA_MODIFIED=0` · `DATABASES_REMOVED=0`
 

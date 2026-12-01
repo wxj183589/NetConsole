@@ -32,4 +32,7 @@
 | 人级身份 | BLOCKED | 本地应用短期会话缺少经认证的人员主体。五类采集的人级审计待实现。 |
 | 原八小时试验 | FAIL | 两项日志最后采样约 50 分钟。原进程均退出，缺完成终态。 |
 | 综合稳定性 | NOT RUN | 待取得完整工作负载的连续八小时证据。 |
-| Windows 安装 | BLOCKED_EXTERNAL_ENVIRONMENT | Sandbox 禁用。现有断网 1909 克隆缺来宾登录条件。 |
+| RC-1.1 Windows 候选制品 | PASS | `8f2284cd` x64 NSIS 生成，制品清单、哈希、版本一致性和 packaged smoke 均通过。 |
+| Authenticode | PARTIAL | Windows 返回 `NotSigned`，制品签名待补。 |
+| RC-1.1 打包 Electron MESH | PARTIAL | 同源 50,000 行经正式界面导入、匹配 MR 并显示 RSSI 图。完整百万行原始文件 148,188,890 B，预览返回 `SOURCE_SIZE_EXCEEDED`。 |
+| Windows 安装 | BLOCKED_EXTERNAL_ENVIRONMENT | 已创建断网 Windows 10 测试克隆，VMware Authorization Service 停止且当前会话无法启动。 |

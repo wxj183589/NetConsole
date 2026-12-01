@@ -36,4 +36,7 @@ DATABASES_REMOVED=0
 - 原两项八小时试验于 2026-12-01 16:01（UTC+8）启动。Windows 解包试验最后采样 16:51:19、3,005.717 秒，Backend RSS 258,285,568 B。地面合成组件最后采样 16:51:16、3,001.734 秒，错误 0。16:52 后复核时进程均已退出，原始日志缺完整终态和退出码。
 - 提交 `8f2284cd` 合并显式时间窗的同射频与 peer 查询，逐行生成中间数据，省去整段边界扫描。同一百万行单源、同一时间窗的历史对照与候选单次测量为 31.935 → 31.171 秒，Python 峰值 2,193.289 → 1,999.047 MiB，返回 1,000 点、语义字节数 3,493,081，SHA-256 均为 `b74ef7702412fa0650e17330f17f0e6d063449d94ea036a9f10f626b4aeaeb9a`。定向回归 186 项通过。
 - HCL 虚拟 AC 实际只读资源与 verbose 采集返回一台 WA6320-HCL。原始组名 `default-group` 已通过隔离库、正式详情 API（HTTP 200）和源码 Electron 详情右栏复核。批次 `c0aafca4-bc73-4b51-8987-27153baa7d46`，原始日志 SHA-256 为 `7ffaf96999f62e94432867d7ab0cd3fcee5e9896086cb42839145a2316450477`。截图位于 `reports/tests/rc-1/rc11-fit-ap-default-group.png`。虚拟 AC 当前仅一台 AP，双 AP 与组织关联仍待验收。
+- 用独立 clean 构建工作树从 `8f2284cd` 生成 Windows x64 Full Installer。Renderer 1,699 项、Electron 343 项、MESH 和安装器定向 Python 197 项通过。首次构建在 SBOM 阶段发现旁路依赖布局问题，按仓库锁定约束在构建虚拟环境直接安装后成功。安装器、Backend 和 Renderer SHA 一致，`PACKAGED_DIRTY=false`，packaged smoke 通过。Main 与 Preload 均重新编译，打包主进程运行身份复核为 `8f2284cd`。Authenticode 检查为 `NotSigned`。
+- 用同一安装器内层 Electron 在独立数据根运行 MESH。完整百万行原始文件超过预览的 100 MiB 批次上限，界面报 `SOURCE_SIZE_EXCEEDED`。同源前 50,000 条成功导入并生成图表，界面显示主用 5,000、备用 45,000、解析异常 0。双分辨率证据位于 `reports/tests/rc-1/rc11-packaged-mesh-50000-*.png`。完整百万行打包界面性能仍待测。
+- 原 Windows 解包长稳的分进程采样中，主进程、Renderer、Backend 的 RSS 峰值分别为 113,901,568、118,382,592、258,654,208 B，句柄峰值分别为 870、360、610。地面合成组件最后采样的 UDP 丢弃、投影失败和 SQLite 待写均为 0，仍有 2 项模拟任务运行。两项长稳均无八小时终态。
 - [发布就绪度](RC1_RELEASE_READINESS.md)
