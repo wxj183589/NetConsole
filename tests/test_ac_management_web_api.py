@@ -12,7 +12,9 @@ from tests.support.ac_management_web_fixture import (
 from netconsole.backend.api.main import create_app
 from netconsole.core.database import Database
 from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.parsers.h3c.ac.wlan_ap_verbose_parser import parse_wlan_ap_verbose
 from netconsole.repositories.ac_repository import AcRepository
+from netconsole.services.h3c_ac_collect_service import _verbose_detail_payload
 
 
 class _NoopAsyncService:
@@ -68,6 +70,30 @@ def test_desktop_ap_detail_returns_stored_serial_and_empty_value(tmp_path: Path)
     assert online.json()["serial_number"] == "SECRET-SN-1"
     assert offline.json()["serial_number"] == ""
     assert online.json()["collection_tasks"] == []
+
+
+def test_ap_detail_returns_collected_group_for_the_selected_ap(tmp_path: Path) -> None:
+    paths, db_path, _ = build_ac_management_fixture(tmp_path)
+    fixture = Path(__file__).parent / "fixtures" / "h3c" / "ac" / "real_display_wlan_ap_verbose.txt"
+    row = parse_wlan_ap_verbose(fixture.read_text(encoding="utf-8"))[0]
+    detail, _ = _verbose_detail_payload(row, {"ap_uuid": "ap-online"}, "ac-1", "rc1-collection", "")
+    AcRepository(Database(db_path)).upsert_fit_ap_detail(detail)
+    app = create_app(
+        RuntimeMode.SERVER,
+        paths=paths,
+        agent_service=_NoopAsyncService(),
+        traffic_service=_NoopAsyncService(),
+        frontend_dist=tmp_path / "missing",
+        desktop_session_token="fixture-session",
+    )
+    with TestClient(app) as client:
+        headers = {"x-netconsole-session": "fixture-session"}
+        online = client.get("/api/ac-management/aps/ap-online", headers=headers)
+        offline = client.get("/api/ac-management/aps/ap-offline", headers=headers)
+
+    assert online.status_code == offline.status_code == 200
+    assert online.json()["detail"]["ap_group_name"] == "Line12"
+    assert not offline.json()["detail"].get("ap_group_name")
 
 
 def test_ac_management_get_api_is_read_only_and_redacts_serial_number(tmp_path: Path) -> None:
