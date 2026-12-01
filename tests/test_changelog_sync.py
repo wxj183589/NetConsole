@@ -27,8 +27,9 @@ def test_canonical_and_runtime_changelogs_have_one_ordered_content_fingerprint()
     canonical_sections = parse_released_sections(canonical, source_name="canonical changelog")
     runtime_sections = parse_runtime_sections(runtime)
 
-    assert [section.version for section in canonical_sections[:6]] == [
+    assert [section.version for section in canonical_sections[:7]] == [
         APP_VERSION,
+        "v1.5.20",
         "v1.5.19",
         "v1.5.18",
         "v1.5.17",
