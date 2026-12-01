@@ -150,8 +150,8 @@ const rows: TracksideApBusinessRow[] = [
     ap_rx_power: '-11.2',
     ap_device_optical_status: 'normal',
     ap_business_optical_status: 'normal',
-    ap_business_threshold_dbm: -13.90,
-    ap_business_reason: 'AP接收光功率 -11.20 dBm 达到业务门限 -13.90 dBm',
+    ap_business_threshold_dbm: -13.99,
+    ap_business_reason: 'AP接收光功率 -11.20 dBm 达到业务门限 -13.99 dBm',
     ap_optical_status: 'normal',
     updated_at: '2026-07-21T10:00:00+08:00',
     optical_severity: 'normal',
@@ -181,7 +181,7 @@ const rows: TracksideApBusinessRow[] = [
     ap_rx_power: '',
     ap_device_optical_status: 'not_collected',
     ap_business_optical_status: 'unknown',
-    ap_business_threshold_dbm: -13.90,
+    ap_business_threshold_dbm: -13.99,
     ap_business_reason: 'AP接收光功率无有效值，业务状态未知',
     ap_optical_status: 'unknown',
     updated_at: '',
@@ -1828,7 +1828,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
       '待真实样本验证',
     )
     expect(byKey.get('ap_business_threshold_dbm')?.displayValue?.(zteRow)).toBe(
-      'AP Rx ≥ -13.90 dBm 且交换机 Rx ≥ -13.90 dBm',
+      'AP Rx ≥ -13.99 dBm 且交换机 Rx ≥ -13.99 dBm',
     )
     expect(columns.map((column) => column.label)).toContain('交换机侧业务光衰')
     expect(columns.map((column) => column.label)).not.toContain('双向光衰')

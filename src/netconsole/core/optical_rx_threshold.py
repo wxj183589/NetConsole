@@ -7,7 +7,8 @@ import re
 from netconsole.core.optical_severity_engine import classify_optical_health
 
 
-OPTICAL_BUSINESS_RX_MIN_DBM = -13.90
+OPTICAL_BUSINESS_RX_MIN_DBM = -13.99
+OPTICAL_RX_THRESHOLD_KEY = "optical_rx_power_alarm_threshold"
 
 _STATUS_ALIASES = {
     "正常": "normal",
@@ -24,7 +25,7 @@ _STATUS_ALIASES = {
     "不适用": "not_applicable",
     "未采集": "not_collected",
 }
-_FAULT_STATUSES = frozenset({"critical", "link_abnormal", "link_down", "no_light"})
+_FAULT_STATUSES = frozenset({"link_abnormal", "link_down"})
 _PRESERVED_NO_DATA_STATUSES = frozenset(
     {
         "not_applicable",
@@ -78,11 +79,15 @@ def normalize_optical_rx_status(value: object) -> str:
 def parse_optical_rx_dbm(value: object) -> float | None:
     if value is None or isinstance(value, bool):
         return None
-    match = re.search(r"[-+]?\d+(?:\.\d+)?", str(value))
+    match = re.fullmatch(
+        r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\s*(?:dbm)?",
+        str(value).strip(),
+        re.IGNORECASE,
+    )
     if not match:
         return None
     try:
-        parsed = float(match.group(0))
+        parsed = float(match.group(1))
     except ValueError:
         return None
     return parsed if math.isfinite(parsed) else None
@@ -102,12 +107,11 @@ def evaluate_optical_rx(
     status = normalize_optical_rx_status(reported_status)
     if status in _FAULT_STATUSES or status in _PRESERVED_NO_DATA_STATUSES:
         return OpticalRxEvaluation(status, value, threshold_dbm)
+    # Persisted vendor severity is evidence for diagnostics, not the current business threshold.
     if value is not None and value < threshold_dbm:
         return OpticalRxEvaluation("abnormal", value, threshold_dbm)
-    if classify_optical_health(status) in {"warning", "critical"}:
-        return OpticalRxEvaluation(status, value, threshold_dbm)
     if value is not None:
-        return OpticalRxEvaluation("normal", value, threshold_dbm)
+        return OpticalRxEvaluation("no_light" if status == "no_light" else "normal", value, threshold_dbm)
     return OpticalRxEvaluation("unknown", None, threshold_dbm)
 
 
@@ -138,22 +142,25 @@ def evaluate_dual_optical_rx(
     switch_reported_status: object = "",
     ap_data_freshness: object = "",
     switch_data_freshness: object = "",
+    threshold_dbm: float = OPTICAL_BUSINESS_RX_MIN_DBM,
 ) -> DualOpticalRxEvaluation:
     ap = evaluate_optical_rx(
         ap_rx_dbm,
         reported_status=ap_reported_status,
         data_freshness=ap_data_freshness,
+        threshold_dbm=threshold_dbm,
     )
     switch = evaluate_optical_rx(
         switch_rx_dbm,
         reported_status=switch_reported_status,
         data_freshness=switch_data_freshness,
+        threshold_dbm=threshold_dbm,
     )
     return DualOpticalRxEvaluation(
         ap=ap,
         switch=switch,
         status=combine_optical_rx_status(ap.status, switch.status),
-        threshold_dbm=OPTICAL_BUSINESS_RX_MIN_DBM,
+        threshold_dbm=threshold_dbm,
     )
 
 

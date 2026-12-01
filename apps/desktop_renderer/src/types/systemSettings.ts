@@ -17,6 +17,7 @@ export interface SystemSettingsValues {
   ssh_port: number
   telnet_port: number
   crt_encoding: 'UTF-8' | 'GBK'
+  optical_rx_power_alarm_threshold?: number
   task_event_retention_days: TaskEventRetentionDays
 }
 
@@ -126,3 +127,5 @@ export interface RuntimeSelfCheckSnapshot {
   unicode_sample: string
   items: RuntimeSelfCheckItem[]
 }
+
+export const OPTICAL_ALARM_THRESHOLD_CHANGED = 'netconsole:optical-alarm-threshold-changed'

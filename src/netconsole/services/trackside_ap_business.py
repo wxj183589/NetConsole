@@ -675,6 +675,11 @@ def normalize_trackside_vlan_display(value: object) -> str:
     return "; ".join(parts) or "—"
 
 
+def _business_threshold(row: Mapping[str, object]) -> float:
+    threshold = row.get("ap_business_threshold_dbm")
+    return float(threshold) if isinstance(threshold, (int, float)) else AP_BUSINESS_RX_MIN_DBM
+
+
 def normalize_trackside_ap_business_row(
     row: dict[str, object | None],
     *,
@@ -780,6 +785,7 @@ def normalize_trackside_ap_business_row(
     evaluation = evaluate_dual_rx_business_detail(
         normalized.get("ap_rx_power") if ap_side_has_data and not ap_no_current_data else None,
         normalized.get("switch_rx_power") if not switch_no_current_data else None,
+        threshold_dbm=_business_threshold(normalized),
         ap_reported_status=(
             device_status
             if ap_side_has_data
@@ -1057,6 +1063,7 @@ def build_trackside_ap_business_rows(
     runtime_snapshot: TracksideApRuntimeSnapshot | None = None,
     business_projection: bool = True,
     switch_optical_history_rows: list[dict[str, object | None]] | None = None,
+    threshold_dbm: float = AP_BUSINESS_RX_MIN_DBM,
 ) -> list[dict[str, object | None]]:
     optical_indexes = {device_uuid: _latest_rows_by_normalized_interface(rows, "interface_name") for device_uuid, rows in optical_by_device.items()}
     switch_optical_history_index = _latest_valid_switch_optical_history(
@@ -1616,7 +1623,7 @@ def build_trackside_ap_business_rows(
     )
     result = [
         normalize_trackside_ap_business_row(
-            row,
+            {**row, "ap_business_threshold_dbm": threshold_dbm} if business_projection else row,
             business_projection=business_projection,
         )
         for row in _merge_duplicate_trackside_rows(result)
@@ -2992,8 +2999,8 @@ def format_trackside_display_value(field: str, row: dict[str, object | None], la
         return display_optical_status(str(value), language) if value else AP_SIDE_MISSING_DISPLAY
     if field == "ap_business_threshold_dbm":
         return (
-            f"AP Rx ≥ {AP_BUSINESS_RX_MIN_DBM:.2f} dBm 且"
-            f"交换机 Rx ≥ {AP_BUSINESS_RX_MIN_DBM:.2f} dBm"
+            f"AP Rx ≥ {_business_threshold(row)} dBm 且"
+            f"交换机 Rx ≥ {_business_threshold(row)} dBm"
         )
     if field == "recognition_status":
         return {
@@ -3015,6 +3022,7 @@ def format_trackside_display_value(field: str, row: dict[str, object | None], la
         evaluation = evaluate_dual_rx_business_detail(
             row.get("ap_rx_power"),
             row.get("switch_rx_power"),
+            threshold_dbm=_business_threshold(row),
             ap_reported_status=(
                 row.get("ap_device_optical_status") or row.get("ap_optical_status")
             ),
@@ -4365,6 +4373,7 @@ def _dual_business_evaluation(row: dict[str, object | None]):
     return evaluate_dual_rx_business_detail(
         row.get("ap_rx_power") if ap_side_has_data else None,
         row.get("switch_rx_power"),
+        threshold_dbm=_business_threshold(row),
         ap_reported_status=(
             row.get("ap_device_optical_status") or row.get("ap_optical_status")
         ) if ap_side_has_data else "",
@@ -4384,6 +4393,7 @@ def _current_optical_export_evaluation(row: dict[str, object | None]):
     return evaluate_dual_rx_business_detail(
         row.get("ap_rx_power") if has_ap_side_optical_data(row) else None,
         row.get("switch_rx_power"),
+        threshold_dbm=_business_threshold(row),
         ap_reported_status=(
             row.get("ap_device_optical_status") or row.get("ap_optical_status")
         ) if has_ap_side_optical_data(row) else "",

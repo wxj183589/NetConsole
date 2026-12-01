@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from netconsole.core.optical_rx_threshold import OPTICAL_BUSINESS_RX_MIN_DBM
+
 import os
 import re
 import threading
@@ -244,6 +246,7 @@ def load_trackside_ap_business_snapshot(
                 generation,
                 scope_context=context,
                 identity_query_macs=identity_query_macs,
+                threshold_dbm=float(source_revisions.get("optical_rx_threshold", OPTICAL_BUSINESS_RX_MIN_DBM)),
             )
             confirmed_revisions = read_trackside_ap_source_revisions(
                 repository.database,
@@ -253,6 +256,7 @@ def load_trackside_ap_business_snapshot(
             # the live revision before the final confirmation.
             if source_revisions == confirmed_revisions or (
                 attempt + 1 == attempts and not snapshot.partial_data
+                and source_revisions.get("optical_rx_threshold") == confirmed_revisions.get("optical_rx_threshold")
             ):
                 rows = tuple(
                     MappingProxyType(dict(row))
@@ -351,6 +355,7 @@ def _load_trackside_ap_business_snapshot_once(
     *,
     scope_context: TracksideApScopeContext,
     identity_query_macs: Sequence[object] = (),
+    threshold_dbm: float,
 ) -> TracksideApBusinessLoadResult:
     query_start = perf_counter()
     ac_repository = AcRepository(repository.database)
@@ -642,6 +647,7 @@ def _load_trackside_ap_business_snapshot_once(
             latest_switch_collect_runs=latest_switch_collect_runs,
             latest_switch_collection_attempts=latest_switch_collection_attempts,
             runtime_snapshot=runtime_snapshot,
+            threshold_dbm=threshold_dbm,
             switch_optical_history_rows=[
                 row
                 for rows_for_device in switch_optical_history_by_device.values()
@@ -924,7 +930,10 @@ def build_trackside_ap_business_export_snapshot(
         )
         # The nested builder rejects partial sources, so keep its complete
         # payload after the final short retry even if telemetry advanced.
-        if revisions == confirmed or attempt + 1 == attempts:
+        threshold_key = "optical_rx_threshold"
+        snapshot_threshold = dict(payload.get("source_revisions") or {}).get(threshold_key)
+        threshold_matches = revisions.get(threshold_key) == confirmed.get(threshold_key) == snapshot_threshold
+        if threshold_matches and (revisions == confirmed or attempt + 1 == attempts):
             payload["source_revisions"] = confirmed
             payload["export_revision"] = content_sha256(
                 {
@@ -1113,6 +1122,7 @@ def _build_trackside_ap_business_export_snapshot_once(
         "snapshot_id": snapshot.snapshot_id,
         "site_id": site_name,
         "business_revision": snapshot.business_revision,
+        "source_revisions": snapshot.source_revisions,
         "identity_revision": snapshot.identity_revision,
         "created_at": snapshot.created_at,
         "content_sha256": content_sha256(business_rows),

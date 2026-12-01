@@ -7,6 +7,7 @@ from typing import Any
 from uuid import uuid4
 
 from netconsole.core.ap_identity.normalizers import normalize_mac_key
+from netconsole.core.optical_rx_threshold import evaluate_optical_rx
 from netconsole.core.sources.ap_business_optical import evaluate_ap_business_rx
 
 
@@ -81,16 +82,18 @@ def optical_ap_identity(row: dict[str, Any]) -> str:
     raise ValueError("optical resource identity is missing ap_uuid and normalized ap_mac")
 
 
-def _status_for_side(row: dict[str, Any], side: str, rx: object) -> str:
+def _status_for_side(row: dict[str, Any], side: str, rx: object, threshold_dbm: float | None) -> str:
     if side == "AP":
         reported = _first(row, "ap_optical_status", "optical_alarm_status", "status")
     else:
         reported = _first(row, "switch_optical_status", "neighbor_optical_status", "neighbor_status")
-        if reported in (None, ""):
+        if threshold_dbm is None and reported in (None, ""):
             reported = _first(row, "optical_alarm_status", "status")
     status = _canonical_status(reported)
     if status in {"success", "ok"}:
         status = ""
+    if threshold_dbm is not None:
+        return evaluate_optical_rx(rx, reported_status=status, threshold_dbm=threshold_dbm).status
     if not status and rx not in (None, ""):
         return str(evaluate_ap_business_rx(rx))
     return status or "unknown"
@@ -119,6 +122,7 @@ def build_optical_projection(
     site_id: str,
     side: str,
     now: str,
+    threshold_dbm: float | None = None,
 ) -> dict[str, Any] | None:
     normalized_side = _text(side).upper()
     if normalized_side not in {"AP", "SWITCH"}:
@@ -130,7 +134,7 @@ def build_optical_projection(
     else:
         rx_value = _first(row, "switch_rx_power", "neighbor_rx_power", "rx_dbm", "rx_power")
         tx_value = _first(row, "switch_tx_power", "neighbor_tx_power", "tx_dbm", "tx_power")
-    status = _status_for_side(row, normalized_side, rx_value)
+    status = _status_for_side(row, normalized_side, rx_value, threshold_dbm)
     has_measurement = any(value not in (None, "") for value in (rx_value, tx_value))
     has_module_metadata = any(
         row.get(field) not in (None, "")
@@ -205,8 +209,9 @@ def upsert_optical_current_and_history(
     site_id: str,
     side: str,
     now: str,
+    threshold_dbm: float | None = None,
 ) -> dict[str, Any] | None:
-    projection = build_optical_projection(row, site_id=site_id, side=side, now=now)
+    projection = build_optical_projection(row, site_id=site_id, side=side, now=now, threshold_dbm=threshold_dbm)
     if projection is None:
         return None
     conn.execute(
@@ -413,6 +418,7 @@ def _record_ap_optical_treatment_event(
     abnormal_side: str,
     latest_collected: str,
     now: str,
+    threshold_dbm: float | None = None,
 ) -> dict[str, Any] | None:
     """Persist one valid optical lifecycle transition.
 
@@ -593,6 +599,7 @@ def update_ap_optical_treatment(
     ap_identity: str,
     source_row: dict[str, Any],
     now: str,
+    threshold_dbm: float | None = None,
 ) -> dict[str, Any] | None:
     rows = _current_side_rows(conn, site_id, ap_identity)
     ap_row = rows.get("AP")

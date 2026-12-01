@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from netconsole.core.optical_rx_threshold import OPTICAL_BUSINESS_RX_MIN_DBM
+
 from typing import Any, Literal
 
 from pydantic import Field
@@ -184,7 +186,7 @@ class RelatedRuntimeStatusDTO(ApiModel):
     ap_rx_power: str = ""
     device_optical_status: str = "no_data"
     business_optical_status: str = "unknown"
-    business_threshold_dbm: float = -13.90
+    business_threshold_dbm: float = OPTICAL_BUSINESS_RX_MIN_DBM
     business_reason: str = ""
     mesh_status: str = "unknown"
     mesh_related_name: str = ""

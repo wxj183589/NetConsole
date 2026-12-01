@@ -661,7 +661,7 @@ function unauthenticatedCountTitle(ac: { unauthenticated_status?: string } | und
 
 function apOpticalPresentation(ap: AcAp) {
   return apOpticalStatusPresentation({
-    backendStatus: ap.optical_status,
+    backendStatus: ap.optical_ap_rx_status || ap.optical_status,
     rxPower: ap.optical_rx_power,
     model: ap.model,
     opticalApplicable: ap.optical_applicable,
@@ -676,6 +676,7 @@ function detailDualOpticalPresentation(optical: AcOptical) {
     apRxPower: optical.rx_power,
     switchBackendStatus: optical.switch_rx_status || optical.raw_status || optical.optical_status,
     switchRxPower: optical.switch_rx_power,
+    thresholdDbm: optical.optical_rx_threshold_dbm,
     model: ap?.model,
     opticalApplicable: optical.optical_applicable ?? ap?.optical_applicable,
     freshness: optical.data_freshness,
@@ -714,6 +715,7 @@ function opticalAlertTitle(optical: AcOptical): string {
     apRxPower: optical.rx_power,
     switchBackendStatus: optical.switch_rx_status || optical.raw_status || optical.optical_status,
     switchRxPower: optical.switch_rx_power,
+    thresholdDbm: optical.optical_rx_threshold_dbm,
     model: ap?.model,
     opticalApplicable: optical.optical_applicable ?? ap?.optical_applicable,
     freshness: optical.data_freshness,

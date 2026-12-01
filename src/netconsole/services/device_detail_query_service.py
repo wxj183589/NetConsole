@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from netconsole.core.optical_rx_threshold import OPTICAL_BUSINESS_RX_MIN_DBM, evaluate_optical_rx
+from netconsole.core.paths import PathResolver
+from netconsole.core.settings import read_optical_rx_threshold
+
 import json
 import math
 import re
@@ -117,6 +121,7 @@ class DeviceDetailQueryService:
         task_service: TaskApplicationService,
         operation_service: DeviceOperationService,
         *,
+        paths: PathResolver | None = None,
         config_reader: ConfigSnapshotReader | None = None,
         business_reader: BusinessAssociationReader | None = None,
         ac_business_reader: AcBusinessAssociationReader | None = None,
@@ -127,6 +132,7 @@ class DeviceDetailQueryService:
         self.task_service = task_service
         self.operation_service = operation_service
         self.config_reader = config_reader
+        self.paths = paths
         self.business_reader = business_reader
         self.ac_business_reader = ac_business_reader
         self.online_mr_reader = online_mr_reader
@@ -356,7 +362,7 @@ class DeviceDetailQueryService:
                 ),
             ),
             transceiver=(
-                self._transceiver(optical, device_vendor=device.vendor_key)
+                self._transceiver(optical, device_vendor=device.vendor_key, threshold_dbm=self._optical_rx_threshold())
                 if optical
                 else None
             ),
@@ -383,6 +389,7 @@ class DeviceDetailQueryService:
         selected_severities = _filter_values(severity)
         truncated = False
         if selected_severities:
+            threshold_dbm = self._optical_rx_threshold()
             rows = self.gateway.list_transceivers_all(
                 device_uuid,
                 search=search,
@@ -390,13 +397,14 @@ class DeviceDetailQueryService:
                 sort_order=sort_order,
             )
             mapped = [
-                self._transceiver(row, device_vendor=device.vendor_key)
+                self._transceiver(row, device_vendor=device.vendor_key, threshold_dbm=threshold_dbm)
                 for row in rows
             ]
             selected = [item for item in mapped if item.severity in selected_severities]
             total = len(selected)
             items = selected[offset : offset + size]
         else:
+            threshold_dbm = self._optical_rx_threshold()
             rows, total = self.gateway.list_transceivers(
                 device_uuid,
                 search=search,
@@ -406,7 +414,7 @@ class DeviceDetailQueryService:
                 offset=offset,
             )
             items = [
-                self._transceiver(row, device_vendor=device.vendor_key)
+                self._transceiver(row, device_vendor=device.vendor_key, threshold_dbm=threshold_dbm)
                 for row in rows
             ]
         return DeviceTransceiverPageDTO(
@@ -973,11 +981,15 @@ class DeviceDetailQueryService:
             collected_at=_text(row.get("collected_at")),
         )
 
+    def _optical_rx_threshold(self) -> float:
+        return read_optical_rx_threshold(self.paths) if self.paths is not None else OPTICAL_BUSINESS_RX_MIN_DBM
+
     @staticmethod
     def _transceiver(
         row: dict[str, object | None],
         *,
         device_vendor: object = None,
+        threshold_dbm: float = OPTICAL_BUSINESS_RX_MIN_DBM,
     ) -> DeviceTransceiverDTO:
         normalized_device_vendor = (
             _text(row.get("device_vendor")) or _text(device_vendor)
@@ -1001,6 +1013,11 @@ class DeviceDetailQueryService:
             interface_name=interface_name,
             normalized_interface_name=normalize_interface_name(interface_name),
             rx_power=_number(row.get("rx_power")),
+            rx_alarm_status=evaluate_optical_rx(
+                row.get("rx_power"),
+                reported_status=row.get("status") or ("no_module" if module_missing else ""),
+                threshold_dbm=threshold_dbm,
+            ).status,
             tx_power=_number(row.get("tx_power")),
             temperature=_number(row.get("temperature")),
             voltage=_number(row.get("voltage")),

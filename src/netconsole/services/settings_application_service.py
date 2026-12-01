@@ -36,6 +36,8 @@ from netconsole.core.settings import (
     DEFAULT_TASK_EVENT_RETENTION_DAYS,
     SettingsStore,
     normalize_task_event_retention_days,
+    normalize_optical_rx_threshold,
+    OPTICAL_RX_THRESHOLD_KEY,
 )
 from netconsole.models.api.system_settings import (
     FeatureConfigurationTarget,
@@ -117,6 +119,8 @@ class SettingsApplicationService:
                 "task_event_retention_days": values["task_event_retention_days"],
                 **{key: terminal_paths[name] for name, key in _TERMINAL_KEYS.items()},
             }
+            if OPTICAL_RX_THRESHOLD_KEY in payload.model_fields_set:
+                updates[OPTICAL_RX_THRESHOLD_KEY] = values[OPTICAL_RX_THRESHOLD_KEY]
             updates.update(self._legacy_component_updates(payload, self._settings))
             self._settings.update_explicit(updates, expected_version=payload.expected_version)
             return self._snapshot()
@@ -276,6 +280,7 @@ class SettingsApplicationService:
             ssh_port=int(source["external_terminal/default_ssh_port"]),
             telnet_port=int(source["external_terminal/default_telnet_port"]),
             crt_encoding=str(source["external_terminal/crt_encoding"]),
+            optical_rx_power_alarm_threshold=normalize_optical_rx_threshold(source[OPTICAL_RX_THRESHOLD_KEY]),
             task_event_retention_days=normalize_task_event_retention_days(
                 source.get("task_event_retention_days", DEFAULT_TASK_EVENT_RETENTION_DAYS)
             ),

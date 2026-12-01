@@ -41,6 +41,18 @@ def build_switch_data_lookup(
     return lookup
 
 
+def find_switch_optical_module(
+    lookup: dict[tuple[str, str], dict[str, object | None]],
+    device_name: object,
+    interface_name: object,
+) -> dict[str, object | None]:
+    key = (
+        str(device_name or "").strip().casefold(),
+        normalize_interface_name(interface_name).casefold(),
+    )
+    return lookup.get(key, {})
+
+
 def compute_switch_status(
     *,
     device_name: object = None,
@@ -78,24 +90,20 @@ def compute_switch_status(
         ).severity
 
     # Lookup path: find raw optical module row
-    if lookup:
-        name = str(device_name or "").strip().casefold()
-        interface = normalize_interface_name(interface_name).casefold()
-        if name and interface:
-            module = lookup.get((name, interface))
-            if module:
-                return compute_optical_severity(
-                    {
-                        "switch_rx_power": module.get("rx_power"),
-                        "switch_port_status": module.get("port_status"),
-                        "alarm_low": module.get("rx_low_alarm"),
-                        "alarm_high": module.get("rx_high_alarm"),
-                        "warning_low": module.get("rx_low_warning"),
-                        "module_present": module.get("module_present") if "module_present" in module else module.get("has_module"),
-                        "no_module": module.get("no_module"),
-                        "module_status": module.get("module_status") or module.get("status"),
-                        "device_type": "switch",
-                    }
-                ).severity
+    module = find_switch_optical_module(lookup, device_name, interface_name)
+    if module:
+        return compute_optical_severity(
+            {
+                "switch_rx_power": module.get("rx_power"),
+                "switch_port_status": module.get("port_status"),
+                "alarm_low": module.get("rx_low_alarm"),
+                "alarm_high": module.get("rx_high_alarm"),
+                "warning_low": module.get("rx_low_warning"),
+                "module_present": module.get("module_present") if "module_present" in module else module.get("has_module"),
+                "no_module": module.get("no_module"),
+                "module_status": module.get("module_status") or module.get("status"),
+                "device_type": "switch",
+            }
+        ).severity
 
     return "unknown"

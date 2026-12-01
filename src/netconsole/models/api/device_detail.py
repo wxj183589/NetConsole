@@ -192,6 +192,7 @@ class DeviceInterfacePageDTO(ApiModel):
 
 
 class DeviceTransceiverDTO(ApiModel):
+    rx_alarm_status: str = "unknown"
     interface_name: str
     normalized_interface_name: str
     rx_power: float | None = None

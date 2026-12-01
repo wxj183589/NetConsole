@@ -28,19 +28,19 @@ describe('optical presentation utilities', () => {
     ['-13.91', 'abnormal'],
     ['-13.90', 'normal'],
     ['-13.89', 'normal'],
-  ])('applies the fixed AP business threshold to current Rx %s', (rxPower, status) => {
-    expect(apOpticalStatusPresentation({ backendStatus: 'normal', rxPower, freshness: 'fresh' }).status).toBe(status)
+  ])('renders the backend AP status for current Rx %s', (rxPower, status) => {
+    expect(apOpticalStatusPresentation({ backendStatus: status, rxPower, freshness: 'fresh' }).status).toBe(status)
   })
 
-  it('does not let a stale backend normal status hide low AP receive power', () => {
+  it('uses the new threshold result supplied by the backend', () => {
     const presentation = apOpticalStatusPresentation({
       backendStatus: 'normal',
-      rxPower: '-17.80 dBm',
+      rxPower: '-14.50 dBm',
       freshness: 'fresh',
     })
 
-    expect(presentation.label).toBe('光衰大')
-    expect(presentation.tagType).toBe('danger')
+    expect(presentation.label).toBe('正常')
+    expect(presentation.tagType).toBe('success')
   })
 
   it.each([null, '', '--', 'invalid'])('shows missing or invalid AP receive power as not collected', (rxPower) => {
@@ -58,12 +58,13 @@ describe('optical presentation utilities', () => {
     expect(presentation).toMatchObject({ status: 'not_applicable', label: '不适用', tagType: 'info' })
   })
 
-  it('marks the combined status abnormal when only switch Rx is below the fixed threshold', () => {
+  it('marks the combined status abnormal when only the backend switch status is abnormal', () => {
     const input = {
       apBackendStatus: 'normal',
       apRxPower: '-7.72',
-      switchBackendStatus: 'normal',
+      switchBackendStatus: 'abnormal',
       switchRxPower: '-19.10',
+      thresholdDbm: -15.125,
       freshness: 'fresh',
     }
     const presentation = dualOpticalStatusPresentation(input)
@@ -71,7 +72,7 @@ describe('optical presentation utilities', () => {
     expect(presentation.ap.status).toBe('normal')
     expect(presentation.switch.status).toBe('abnormal')
     expect(presentation.overall).toMatchObject({ status: 'abnormal', tagType: 'danger' })
-    expect(dualOpticalReason(input)).toContain('交换机侧收光异常：-19.10 dBm，低于 -13.90 dBm')
+    expect(dualOpticalReason(input)).toContain('交换机侧收光异常：-19.10 dBm，低于 -15.125 dBm')
     expect(dualOpticalReason(input)).toContain('AP 侧收光正常：-7.72 dBm')
   })
 
@@ -83,9 +84,9 @@ describe('optical presentation utilities', () => {
     ['-13.89', null, 'not_collected'],
   ])('combines AP Rx %s and switch Rx %s as %s', (apRxPower, switchRxPower, status) => {
     expect(dualOpticalStatusPresentation({
-      apBackendStatus: 'normal',
+      apBackendStatus: apRxPower === '-13.91' ? 'abnormal' : 'normal',
       apRxPower,
-      switchBackendStatus: 'normal',
+      switchBackendStatus: switchRxPower === '-13.91' ? 'abnormal' : 'normal',
       switchRxPower,
       freshness: 'fresh',
     }).overall.status).toBe(status)

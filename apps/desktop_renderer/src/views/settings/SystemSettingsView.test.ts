@@ -40,6 +40,7 @@ function snapshot(): SystemSettingsSnapshot {
     iperf_path: '', fping_path: '', ipop_path: '', terminal_type: 'securecrt' as const,
     terminal_paths: { securecrt: 'C:\\tools\\SecureCRT.exe', xshell: 'C:\\tools\\Xshell.exe', putty: 'C:\\tools\\putty.exe' },
     securecrt_sessions_root: 'C:\\sessions', ssh_port: 22, telnet_port: 23, crt_encoding: 'UTF-8' as const, task_event_retention_days: 7 as const,
+    optical_rx_power_alarm_threshold: -13.99,
   }
   return { version: 'missing', values, defaults: { ...values, terminal_paths: { putty: '', securecrt: '', xshell: '' } }, current_site_name: 'demo', current_site_path: 'C:\\data\\sites\\demo', language_status: 'BLOCKED_ON_GLOBAL_I18N' }
 }
@@ -303,4 +304,34 @@ describe('SystemSettingsView mounted behavior', () => {
     expect(router.currentRoute.value.query.tray_site_switch).toBeUndefined()
     wrapper.unmount()
   })
+})
+
+it('validates and retries a threshold save while keeping the draft', async () => {
+  const { wrapper } = await mounted()
+  const input = wrapper.get<HTMLInputElement>('[data-testid="optical-alarm-threshold"]')
+  const save = wrapper.get<HTMLButtonElement>('[data-testid="save"]')
+  expect(input.element.value).toBe('-13.99')
+  expect(save.element.disabled).toBe(true)
+
+  await input.setValue('invalid')
+  expect(save.element.disabled).toBe(true)
+  await vi.waitFor(() => expect(wrapper.text()).toContain('请输入有效的数值'))
+
+  await input.setValue('-15.125')
+  vi.mocked(api.saveSystemSettings).mockRejectedValueOnce(new Error('disk busy'))
+  await save.trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('disk busy')
+  expect(input.element.value).toBe('-15.125')
+  expect(save.element.disabled).toBe(false)
+
+  vi.mocked(api.saveSystemSettings).mockImplementationOnce(async (values) => ({ ...snapshot(), values, version: 'next' }))
+  await save.trigger('click'); await flushPromises()
+  expect(api.saveSystemSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+    optical_rx_power_alarm_threshold: -15.125,
+  }), 'missing')
+  expect(save.element.disabled).toBe(true)
+  await wrapper.get('[data-testid="reset-optical-alarm-threshold"]').trigger('click')
+  expect(input.element.value).toBe('-13.99')
+  expect(save.element.disabled).toBe(false)
+  wrapper.unmount()
 })

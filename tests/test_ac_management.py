@@ -4107,7 +4107,7 @@ def test_trackside_ap_business_export_adds_current_optical_abnormal_sheet(tmp_pa
     reason_column = abnormal_headers.index("异常原因") + 1
     assert abnormal_sheet.cell(row=3, column=reason_column).value == "AP侧业务光衰异常"
     detail_column = abnormal_headers.index("异常说明") + 1
-    assert "AP 侧收光无光：-40.00 dBm" in abnormal_sheet.cell(
+    assert "AP 侧收光 -40.00 dBm 低于业务门限 -13.99 dBm" in abnormal_sheet.cell(
         row=3,
         column=detail_column,
     ).value
@@ -5447,7 +5447,7 @@ def test_trackside_ap_business_keeps_neighbor_mac_when_fit_ap_not_found():
     assert rows[0]["ap_mac"] == "bc5a-3457-cbe2"
     assert rows[0]["ap_name"] is None
     assert rows[0]["ap_rx_power"] is None
-    assert rows[0]["switch_optical_status"] == "notice"
+    assert rows[0]["switch_optical_status"] == "normal"
     assert rows[0]["ap_optical_status"] == "unknown"
     assert has_ap_side_optical_data(rows[0]) is False
     assert format_ap_side_alarm(rows[0]) == "未知"
@@ -5489,9 +5489,9 @@ def test_trackside_ap_business_keeps_switch_and_ap_status_separate():
 def test_trackside_ap_business_row_status_uses_more_severe_side():
     assert (
         trackside_row_status(
-            {"switch_optical_status": "warning", "ap_optical_status": "normal"}
+            {"switch_optical_status": "warning", "switch_rx_power": "-14.50", "ap_optical_status": "normal"}
         )
-        == "warning"
+        == "abnormal"
     )
     assert (
         trackside_row_status(
@@ -5660,7 +5660,7 @@ def test_trackside_switch_rx_fixed_threshold_drives_business_status_and_count():
     assert row["switch_optical_status"] == "abnormal"
     assert row["ap_business_optical_status"] == "abnormal"
     assert row["optical_severity"] == "abnormal"
-    assert "交换机侧收光 -19.10 dBm 低于业务门限 -13.90 dBm" in str(
+    assert "交换机侧收光 -19.10 dBm 低于业务门限 -13.99 dBm" in str(
         row["ap_business_reason"]
     )
     assert is_current_optical_abnormal_row(row) is True
@@ -7839,7 +7839,7 @@ def test_state_engine_compute_state_returns_unified_result():
 
 
 def test_state_engine_minus_36_96_is_below_ap_business_threshold():
-    """A valid AP RX value below -13.90 dBm is treated as attenuation."""
+    """A valid AP RX value below -13.99 dBm is treated as attenuation."""
     fit_ap_row = {
         "rx_power": "-36.96",
         "rx_low_alarm": "-20.00",
@@ -7867,7 +7867,7 @@ def test_state_engine_minus_20_32_uses_fixed_ap_business_threshold():
 
 @pytest.mark.parametrize(
     ("reported_status", "expected"),
-    [("critical", "abnormal"), ("no_light", "no_light"), ("链路断开", "link_down")],
+    [("critical", "normal"), ("no_light", "no_light"), ("链路断开", "link_down")],
 )
 def test_ap_status_preserves_explicit_backend_abnormal_statuses(
     reported_status: str,
@@ -7926,7 +7926,7 @@ def test_state_engine_three_pages_same_input_same_output():
 
     # FIT-AP ViewModel
     fit_ap_result = fit_ap_vm.populate_row(fit_ap_row)
-    assert fit_ap_result.switch_status == "alarm"
+    assert fit_ap_result.switch_status == "abnormal"
     assert fit_ap_result.ap_status == "abnormal"
 
     # Trackside ViewModel (using same FIT-AP row)

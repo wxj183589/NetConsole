@@ -811,7 +811,8 @@ def _fit_ap_state_matches(row: Mapping[str, Any], selected: str) -> bool:
 
 def _build_fit_ap_optical_rows(payload: Mapping[str, Any]) -> list[dict[str, object | None]]:
     from netconsole.core.database import Database
-    from netconsole.core.sources.switch_source import build_switch_data_lookup, compute_switch_status
+    from netconsole.core.settings import site_database_optical_rx_threshold
+    from netconsole.core.sources.switch_source import build_switch_data_lookup, compute_switch_status, find_switch_optical_module
     from netconsole.repositories.ac_repository import AcRepository
     from netconsole.repositories.device_fact_repository import DeviceFactRepository
     from netconsole.repositories.device_repository import DeviceRepository
@@ -823,6 +824,7 @@ def _build_fit_ap_optical_rows(payload: Mapping[str, Any]) -> list[dict[str, obj
 
     ac_uuid = str(payload.get("ac_uuid") or "").strip()
     database = Database(Path(str(payload.get("db_path") or "")))
+    threshold_dbm = site_database_optical_rx_threshold(database.path)
     ac_repository = AcRepository(database)
     device_repository = DeviceRepository(database)
     fact_repository = DeviceFactRepository(database)
@@ -837,13 +839,16 @@ def _build_fit_ap_optical_rows(payload: Mapping[str, Any]) -> list[dict[str, obj
     for row in optical_rows:
         resource = resources_by_uuid.get(str(row.get("ap_uuid") or "")) or resources_by_mac.get(normalize_mac(row.get("ap_mac")), {})
         neighbor_name = None if _invalid_fit_ap_neighbor_text(row.get("neighbor_device_name")) else row.get("neighbor_device_name")
+        module = find_switch_optical_module(switch_lookup, neighbor_name, row.get("neighbor_interface"))
         is_offline = is_fit_ap_offline(dict(resource)) or bool(row.get("is_ap_offline"))
         enriched.append(
             {
                 **row,
+                "optical_rx_threshold_dbm": threshold_dbm,
                 "ap_mac": row.get("ap_mac") or resource.get("ap_mac"),
                 "site": row.get("site") or resource.get("site_name") or resource.get("site") or "未归属",
                 "neighbor_device_name": neighbor_name,
+                "neighbor_rx_power": module.get("rx_power") if module else row.get("neighbor_rx_power"),
                 "switch_optical_status": compute_switch_status(
                     device_name=neighbor_name,
                     interface_name=row.get("neighbor_interface"),

@@ -7,7 +7,8 @@ from netconsole.core.ap_optical_capability import (
     OPTICAL_NOT_APPLICABLE_STATUS,
     is_ap_optical_applicable,
 )
-from netconsole.core.optical_severity_engine import compute_optical_severity, worse_optical_severity
+from netconsole.core.optical_severity_engine import compute_optical_severity
+from netconsole.core.optical_rx_threshold import OPTICAL_BUSINESS_RX_MIN_DBM, combine_optical_rx_status, evaluate_optical_rx
 from netconsole.core.sources.ap_source import compute_ap_status
 from netconsole.core.state_engine import compute_state, display_optical_status
 from netconsole.services.ap_online_overview import write_ap_online_overview_sheet
@@ -30,19 +31,26 @@ OPTICAL_EXPORT_COLOR_RGB = {
 }
 
 
+def _row_threshold(row: dict[str, object | None]) -> float:
+    value = row.get("optical_rx_threshold_dbm")
+    return float(value) if isinstance(value, (float, int)) else OPTICAL_BUSINESS_RX_MIN_DBM
+
+
 def evaluate_fit_ap_row_status(row: dict[str, object | None], neighbor_optical: dict[str, object | None] | None = None) -> str:
     if not is_ap_optical_applicable(row.get("model")):
         return OPTICAL_NOT_APPLICABLE_STATUS
     if neighbor_optical:
-        ap_status = compute_ap_status(row)
-        switch_status = _evaluate_neighbor_status(row.get("neighbor_rx_power"), neighbor_optical)
-        return worse_optical_severity(switch_status, ap_status)
+        return combine_optical_rx_status(
+            compute_ap_status(row, threshold_dbm=_row_threshold(row)),
+            evaluate_fit_ap_switch_status(row, neighbor_optical),
+        )
     result = compute_state(
         {
             "switch_device_name": row.get("neighbor_device_name"),
             "switch_interface_name": row.get("neighbor_interface"),
             "fit_ap_row": row,
-        }
+        },
+        threshold_dbm=_row_threshold(row),
     )
     return result.optical_status
 
@@ -52,18 +60,23 @@ def evaluate_fit_ap_ap_status(row: dict[str, object | None]) -> str:
         return OPTICAL_NOT_APPLICABLE_STATUS
     if bool(row.get("is_ap_offline")):
         return "offline"
-    return compute_ap_status(row)
+    return compute_ap_status(row, threshold_dbm=_row_threshold(row))
 
 
 def evaluate_fit_ap_switch_status(row: dict[str, object | None], neighbor_optical: dict[str, object | None] | None = None) -> str:
     if neighbor_optical:
-        return _evaluate_neighbor_status(row.get("neighbor_rx_power"), neighbor_optical)
+        return evaluate_optical_rx(
+            neighbor_optical.get("rx_power"),
+            reported_status=_evaluate_neighbor_status(row.get("neighbor_rx_power"), neighbor_optical),
+            threshold_dbm=_row_threshold(row),
+        ).status
     return compute_state(
         {
             "switch_device_name": row.get("neighbor_device_name"),
             "switch_interface_name": row.get("neighbor_interface"),
             "fit_ap_row": row,
-        }
+        },
+        threshold_dbm=_row_threshold(row),
     ).switch_status
 
 

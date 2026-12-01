@@ -583,6 +583,7 @@ def create_app(
             device_detail_gateway,
             task_service,
             device_operation_service,
+            paths=paths,
             config_reader=config_collection_service,
             business_reader=trackside_ap_business_query_service,
             ac_business_reader=ac_management_query_service,

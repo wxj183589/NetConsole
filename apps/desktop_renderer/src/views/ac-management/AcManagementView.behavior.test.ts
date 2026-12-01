@@ -173,7 +173,7 @@ function optical(overrides: Record<string, unknown> = {}) {
     optical_severity: 'warning',
     raw_status: 'alarm',
     ap_rx_status: 'normal',
-    switch_rx_status: 'alarm',
+    switch_rx_status: 'abnormal',
     tx_power_status: 'unknown',
     ap_offline_related: false,
     ap_online_status: 'online',
@@ -500,7 +500,7 @@ describe('AC Management optical detail behavior', () => {
     wrapper.unmount()
   })
 
-  it('lets low switch Rx override a stale backend normal status in the detail view', () => {
+  it('renders a low Rx sample as normal when the configured threshold permits it in the detail view', () => {
     const wrapper = mountView(optical({
       optical_status: 'normal',
       optical_severity: 'normal',
@@ -511,18 +511,19 @@ describe('AC Management optical detail behavior', () => {
       is_current_anomaly: false,
       anomaly_reason: '光衰结果正常',
       rx_power: '-7.72',
-      switch_rx_power: '-19.10',
+      switch_rx_power: '-14.50',
+      optical_rx_threshold_dbm: -15,
       tx_power: '-19.10',
       threshold_status: '正常',
     }))
 
     expect(wrapper.get('[data-testid="optical-ap-rx-power"]').classes()).toContain('optical-value-normal')
-    expect(wrapper.get('[data-testid="optical-switch-rx-power"]').classes()).toContain('optical-value-danger')
+    expect(wrapper.get('[data-testid="optical-switch-rx-power"]').classes()).toContain('optical-value-normal')
     expect(wrapper.get('[data-testid="optical-tx-power"]').classes()).toContain('optical-value-muted')
-    expect(wrapper.get('[data-testid="optical-threshold-status"]').text()).toContain('光衰大')
-    expect(wrapper.get('[data-testid="optical-judgement"]').text()).toBe('异常')
-    expect(wrapper.text()).toContain('交换机侧收光异常：-19.10 dBm，低于 -13.90 dBm')
-    expect(wrapper.text()).toContain('光衰大')
+    expect(wrapper.get('[data-testid="optical-threshold-status"]').text()).not.toContain('光衰大')
+    expect(wrapper.get('[data-testid="optical-judgement"]').text()).toBe('正常')
+    expect(wrapper.text()).toContain('交换机侧收光正常：-14.50 dBm')
+    expect(wrapper.text()).not.toContain('光衰大')
     expect(wrapper.text()).not.toContain('严重告警')
     wrapper.unmount()
   })

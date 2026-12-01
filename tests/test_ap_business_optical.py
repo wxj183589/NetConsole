@@ -13,17 +13,20 @@ from netconsole.services.ap_business_optical import (
 @pytest.mark.parametrize(
     ("rx_power", "expected"),
     [
-        (-13.89, "normal"),
-        (-13.90, "normal"),
-        (-13.91, "abnormal"),
-        (-17.80, "abnormal"),
+        (-12.00, "normal"),
+        (-13.50, "normal"),
+        (-13.98, "normal"),
+        (-13.99, "normal"),
+        (-14.00, "abnormal"),
+        (-16.50, "abnormal"),
         (None, "unknown"),
         ("", "unknown"),
         ("invalid", "unknown"),
+        ("invalid -16.50", "unknown"),
     ],
 )
 def test_ap_business_rx_fixed_boundary(rx_power: object, expected: str) -> None:
-    assert AP_BUSINESS_RX_MIN_DBM == -13.90
+    assert AP_BUSINESS_RX_MIN_DBM == -13.99
     assert evaluate_ap_business_rx(rx_power) == expected
 
 
@@ -32,8 +35,8 @@ def test_ap_business_rx_accepts_device_text_and_explains_abnormal() -> None:
 
     assert result.status == "abnormal"
     assert result.rx_dbm == -17.80
-    assert result.threshold_dbm == -13.90
-    assert result.reason == "AP接收光功率 -17.80 dBm 低于业务门限 -13.90 dBm"
+    assert result.threshold_dbm == -13.99
+    assert result.reason == "AP接收光功率 -17.80 dBm 低于业务门限 -13.99 dBm"
 
 
 def test_ap_business_rx_stale_measurement_is_unknown() -> None:
@@ -48,9 +51,9 @@ def test_ap_business_rx_stale_measurement_is_unknown() -> None:
     [
         (-7.72, -19.10, "abnormal"),
         (-19.10, -7.72, "abnormal"),
-        (-13.90, -13.90, "normal"),
-        (-13.91, -13.90, "abnormal"),
-        (-13.90, -13.91, "abnormal"),
+        (-13.99, -13.99, "normal"),
+        (-14.00, -13.99, "abnormal"),
+        (-13.99, -14.00, "abnormal"),
         (-13.89, -13.89, "normal"),
         (-13.89, None, "unknown"),
     ],
@@ -81,4 +84,4 @@ def test_dual_rx_business_overrides_stale_switch_normal_status() -> None:
     assert result.ap_status == "normal"
     assert result.switch_status == "abnormal"
     assert result.status == "abnormal"
-    assert "交换机侧收光 -19.10 dBm 低于业务门限 -13.90 dBm" in result.reason
+    assert "交换机侧收光 -19.10 dBm 低于业务门限 -13.99 dBm" in result.reason

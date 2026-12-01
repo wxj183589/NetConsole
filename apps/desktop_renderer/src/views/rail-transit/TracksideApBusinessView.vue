@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { OPTICAL_ALARM_THRESHOLD_CHANGED } from '../../types/systemSettings'
 import EngineeringContextPanel from '../../components/rail-transit/EngineeringContextPanel.vue'
 import TracksideApEngineeringEditor from './TracksideApEngineeringEditor.vue'
 import TracksideApIssuesDialog from './TracksideApIssuesDialog.vue'
@@ -200,7 +201,7 @@ const businessColumns: NcTableColumn<TracksideApBusinessRow>[] = [
   { key: 'ap_tx_power', label: 'AP Tx (dBm)', valueType: 'number' },
   { key: 'ap_device_optical_status', label: t('trackside.ap_device_optical_status', 'AP 设备模块状态'), valueType: 'status', cellKind: 'tag' },
   { key: 'ap_optical_status', label: t('trackside.ap_optical_status', 'AP 侧业务光衰'), valueType: 'status', cellKind: 'tag' },
-  { key: 'ap_business_threshold_dbm', label: t('trackside.ap_business_threshold', '收光业务门槛'), minWidth: 300, displayValue: (row) => row.ap_optical_applicable === false ? '不适用' : `AP Rx ≥ ${Number(row.ap_business_threshold_dbm ?? -13.90).toFixed(2)} dBm 且交换机 Rx ≥ ${Number(row.ap_business_threshold_dbm ?? -13.90).toFixed(2)} dBm` },
+  { key: 'ap_business_threshold_dbm', label: t('trackside.ap_business_threshold', '收光业务门槛'), minWidth: 300, displayValue: (row) => row.ap_optical_applicable === false ? '不适用' : `AP Rx ≥ ${row.ap_business_threshold_dbm ?? '—'} dBm 且交换机 Rx ≥ ${row.ap_business_threshold_dbm ?? '—'} dBm` },
   { key: 'ap_business_reason', label: t('trackside.ap_business_reason', '双侧业务判定原因'), valueType: 'description', align: 'left', alignmentReason: 'long-text', minWidth: 360, showOverflowTooltip: true },
   { key: 'optical_severity', label: t('trackside.business_overall_status', '业务综合状态'), valueType: 'status', cellKind: 'tag' },
   { key: 'updated_at', label: t('trackside.snapshot.business_time', '业务更新时间'), valueType: 'datetime' },
@@ -1185,6 +1186,11 @@ function handleBeforeSiteSwitch(event: Event): void {
   savedTableScroll.left = 0
 }
 
+function handleOpticalThresholdChanged(): void {
+  if (pageActive.value) void refreshBusinessProjection({ forceNewRevision: true })
+  else markPageDirty('光衰告警阈值已更新')
+}
+
 function handleSiteContextChanged(): void {
   void loadWpsTargets()
 }
@@ -1212,6 +1218,7 @@ onMounted(() => {
   pageMounted = true
   window.addEventListener(BEFORE_SITE_SWITCH_EVENT, handleBeforeSiteSwitch)
   window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
+  window.addEventListener(OPTICAL_ALARM_THRESHOLD_CHANGED, handleOpticalThresholdChanged)
   void Promise.all([
     refreshBusinessProjection({ forceNewRevision: true }),
     taskStore.refresh().then(() => {
@@ -1231,6 +1238,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener(BEFORE_SITE_SWITCH_EVENT, handleBeforeSiteSwitch)
   window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
+  window.removeEventListener(OPTICAL_ALARM_THRESHOLD_CHANGED, handleOpticalThresholdChanged)
   loadGeneration += 1
 })
 </script>

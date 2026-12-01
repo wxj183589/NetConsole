@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from netconsole.core.settings import site_database_optical_rx_threshold
+
 import json
 import re
 from collections import Counter
@@ -1847,6 +1849,7 @@ class AcRepository:
         return int(count or 0)
 
     def replace_fit_ap_optical(self, ac_device_uuid: str, rows: list[dict[str, object | None]]) -> None:
+        threshold_dbm = site_database_optical_rx_threshold(self.database.path)
         now = self._now()
         with self.database.connect() as conn:
             current_rows = [
@@ -1948,7 +1951,7 @@ class AcRepository:
             for payload in current_payloads:
                 key = _fit_ap_optical_merge_key(payload)
                 previous = previous_by_key.get(key) if key else None
-                self._record_fit_ap_optical_history(conn, payload)
+                self._record_fit_ap_optical_history(conn, payload, threshold_dbm)
                 if previous is None or _fit_ap_lldp_changed(previous, payload):
                     self._append_resource_lldp_history(conn, payload)
             conn.commit()
@@ -3351,7 +3354,7 @@ class AcRepository:
                 ),
             )
 
-    def _record_fit_ap_optical_history(self, conn, payload: dict[str, object | None]) -> None:
+    def _record_fit_ap_optical_history(self, conn, payload: dict[str, object | None], threshold_dbm: float) -> None:
         ap_uuid = str(payload.get("ap_uuid") or "")
         if not ap_uuid:
             return
@@ -3363,6 +3366,7 @@ class AcRepository:
                 site_id=self.site_id,
                 side=side,
                 now=now,
+                threshold_dbm=threshold_dbm,
             )
             if projection is not None:
                 update_ap_optical_treatment(

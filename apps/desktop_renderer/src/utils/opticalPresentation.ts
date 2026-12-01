@@ -28,6 +28,7 @@ export interface DualOpticalPresentationInput {
   apRxPower?: unknown
   switchBackendStatus?: unknown
   switchRxPower?: unknown
+  thresholdDbm?: number | null
   model?: unknown
   opticalApplicable?: boolean
   freshness?: unknown
@@ -38,8 +39,6 @@ export interface DualOpticalStatusPresentation {
   switch: OpticalStatusPresentation
   overall: OpticalStatusPresentation
 }
-
-export const AP_BUSINESS_RX_MIN_DBM = -13.9
 
 const statusPresentations: Record<string, Omit<OpticalStatusPresentation, 'status'>> = {
   normal: { label: '正常', tagType: 'success', tone: 'normal' },
@@ -113,8 +112,6 @@ export function opticalRxStatusPresentation(input: OpticalRxPresentationInput): 
     presentation = opticalStatusPresentation(backendStatus)
   } else if (['no_module', 'unverified', 'dom_unavailable', 'skipped', 'offline', 'collection_failed'].includes(backendStatus)) {
     presentation = opticalStatusPresentation(backendStatus)
-  } else if (rxPower !== null && rxPower < AP_BUSINESS_RX_MIN_DBM) {
-    presentation = opticalStatusPresentation('abnormal')
   } else if (isExplicitOpticalAbnormal(backendStatus)) {
     presentation = opticalStatusPresentation(backendStatus)
   } else if (rxPower !== null) {
@@ -165,7 +162,7 @@ export function apOpticalStatusPresentation(input: ApOpticalPresentationInput): 
     return opticalStatusPresentation('no_data')
   }
   return opticalStatusPresentation(
-    rxPower < AP_BUSINESS_RX_MIN_DBM ? 'abnormal' : 'normal',
+    backendStatus || 'unknown',
   )
 }
 
@@ -213,8 +210,8 @@ export function dualOpticalReason(input: DualOpticalPresentationInput): string {
     return '该型号使用网口接入，不适用 AP 光模块光衰检测。'
   }
   const sides = [
-    opticalSideReason('AP 侧收光', presentation.ap, input.apRxPower),
-    opticalSideReason('交换机侧收光', presentation.switch, input.switchRxPower),
+    opticalSideReason('AP 侧收光', presentation.ap, input.apRxPower, input.thresholdDbm),
+    opticalSideReason('交换机侧收光', presentation.switch, input.switchRxPower, input.thresholdDbm),
   ]
   sides.sort((left, right) => Number(right.abnormal) - Number(left.abnormal))
   const conclusion = presentation.overall.status === 'not_collected'
@@ -283,11 +280,12 @@ function opticalSideReason(
   label: string,
   presentation: OpticalStatusPresentation,
   value: unknown,
+  threshold?: number | null,
 ): { text: string; abnormal: boolean } {
   const power = parseOpticalPower(value)
   if (presentation.status === 'abnormal' && power !== null) {
     return {
-      text: `${label}异常：${power.toFixed(2)} dBm，低于 ${AP_BUSINESS_RX_MIN_DBM.toFixed(2)} dBm`,
+      text: `${label}异常：${power.toFixed(2)} dBm${threshold == null ? '' : `，低于 ${threshold} dBm`}`,
       abnormal: true,
     }
   }

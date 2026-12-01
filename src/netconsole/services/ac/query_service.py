@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from netconsole.core.settings import read_optical_rx_threshold
+
 import ipaddress
 import json
 import re
@@ -25,7 +27,7 @@ from netconsole.core.optical_severity_engine import (
     display_optical_status,
 )
 from netconsole.core.optical_rx_threshold import (
-    OPTICAL_BUSINESS_RX_MIN_DBM,
+    evaluate_optical_rx,
     evaluate_dual_optical_rx,
     parse_optical_rx_dbm,
 )
@@ -259,6 +261,7 @@ class AcManagementQueryService:
         with closing(self._connect(db_path)) as conn:
             ac_rows = self._ac_rows(conn)
             context = self._switch_context(conn)
+            context["optical_rx_threshold_dbm"] = read_optical_rx_threshold(self.paths)
         resources_by_ac: dict[str, list[dict[str, object | None]]] = defaultdict(list)
         for row in repository.list_all_fit_ap_resources_with_metadata():
             resources_by_ac[str(row.get("ac_device_uuid") or "")].append(row)
@@ -673,6 +676,7 @@ class AcManagementQueryService:
                 if str(row.get("ac_device_uuid") or "") in current_ac_ids
             ]
             context = self._switch_context_for_resources(conn, resources, optical_rows)
+            context["optical_rx_threshold_dbm"] = read_optical_rx_threshold(self.paths)
             ac_names = {
                 str(_row_value(row, "device_uuid") or ""): str(
                     _row_value(row, "name") or _row_value(row, "device_uuid") or ""
@@ -1042,8 +1046,7 @@ class AcManagementQueryService:
             raise ValueError("多选筛选值无效或过长")
         return {value.strip().casefold() for value in values if value.strip()}
 
-    @staticmethod
-    def _ap_optical_filter_status(item: AcApDTO) -> str:
+    def _ap_optical_filter_status(self, item: AcApDTO) -> str:
         """Return the AP-facing filter state from current AP Rx only.
 
         Persisted severity may include the switch side or a vendor raw alarm;
@@ -1074,7 +1077,9 @@ class AcManagementQueryService:
             "no_light",
         }:
             return "no_data"
-        return "abnormal" if rx_power < OPTICAL_BUSINESS_RX_MIN_DBM else "normal"
+        return item.optical_ap_rx_status or evaluate_optical_rx(
+            rx_power, threshold_dbm=read_optical_rx_threshold(self.paths)
+        ).status
 
     def _ap_records(
         self,
@@ -1134,6 +1139,7 @@ class AcManagementQueryService:
         optical_by_ap = self._optical_index(optical_rows)
         with closing(self._connect(db_path)) as conn:
             context = self._switch_context(conn)
+            context["optical_rx_threshold_dbm"] = read_optical_rx_threshold(self.paths)
             ac_names = {
                 str(_row_value(row, "device_uuid") or ""): str(
                     _row_value(row, "name") or _row_value(row, "device_uuid") or ""
@@ -1298,6 +1304,7 @@ class AcManagementQueryService:
             optical_data_freshness=optical.data_freshness,
             optical_is_current_anomaly=optical.is_current_anomaly,
             optical_rx_power=optical.rx_power,
+            optical_ap_rx_status=optical.ap_rx_status,
             updated_at=self._latest_text(row.get("updated_at"), optical.updated_at, lldp.updated_at),
         )
 
@@ -1434,12 +1441,14 @@ class AcManagementQueryService:
         else:
             switch_status = "unknown"
             switch_rx = ""
-        ap_status = compute_ap_status(row)
+        threshold_dbm = context["optical_rx_threshold_dbm"]
+        ap_status = compute_ap_status(row, threshold_dbm=threshold_dbm)
         evaluation = evaluate_dual_optical_rx(
             row.get("rx_power"),
             switch_rx,
             ap_reported_status=ap_status,
             switch_reported_status=switch_status,
+            threshold_dbm=threshold_dbm,
         )
         ap_status = evaluation.ap.status
         switch_status = evaluation.switch.status
@@ -1457,6 +1466,7 @@ class AcManagementQueryService:
             optical_severity=status,
             raw_status=raw_status,
             ap_rx_status=ap_status,
+            optical_rx_threshold_dbm=threshold_dbm,
             switch_rx_status=switch_status,
             tx_power_status="unknown",
             ap_offline_related=offline and is_current_anomaly,
@@ -1470,6 +1480,7 @@ class AcManagementQueryService:
                 switch_status=switch_status,
                 ap_rx_power=row.get("rx_power"),
                 switch_rx_power=switch_rx,
+                threshold_dbm=threshold_dbm,
                 offline=offline,
             ),
             source_switch=switch_name,
@@ -1495,12 +1506,13 @@ class AcManagementQueryService:
         switch_status: str,
         ap_rx_power: object,
         switch_rx_power: object,
+        threshold_dbm: float,
         offline: bool,
     ) -> str:
         label = "严重光衰异常" if status == "critical" else "异常 AP 光衰"
         side_summaries = [
-            cls._optical_side_summary("AP 侧收光", ap_status, ap_rx_power),
-            cls._optical_side_summary("交换机侧收光", switch_status, switch_rx_power),
+            cls._optical_side_summary("AP 侧收光", ap_status, ap_rx_power, threshold_dbm),
+            cls._optical_side_summary("交换机侧收光", switch_status, switch_rx_power, threshold_dbm),
         ]
         abnormal_sides = [
             summary
@@ -1529,13 +1541,13 @@ class AcManagementQueryService:
         return reason
 
     @classmethod
-    def _optical_side_summary(cls, side_label: str, status: str, power: object) -> str:
+    def _optical_side_summary(cls, side_label: str, status: str, power: object, threshold_dbm: float) -> str:
         if classify_optical_health(status) == "no_data":
             return ""
         power_text = cls._format_optical_power(power)
         suffix = f"：{power_text}" if power_text else ""
         if status == "abnormal" and parse_optical_rx_dbm(power) is not None:
-            suffix = f"{suffix}（低于 {OPTICAL_BUSINESS_RX_MIN_DBM:.2f} dBm）"
+            suffix = f"{suffix}（低于 {threshold_dbm} dBm）"
         return f"{side_label}{display_optical_status(status)}{suffix}"
 
     @classmethod

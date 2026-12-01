@@ -263,6 +263,7 @@ def _snapshot() -> TracksideApBusinessLoadResult:
                 "site": "站点B",
                 "device_name": "SW-B",
                 "interface_name": "XGE1/0/2",
+                "switch_rx_power": -14.50,
                 "switch_optical_status": "warning",
                 "ap_uuid": "ap-uuid-b",
                 "ap_mac": "0011-2233-4456",
@@ -495,7 +496,7 @@ def test_trackside_query_reuses_snapshot_filter_and_optical_status(monkeypatch, 
     assert page.total == 1
     assert page.items[0].device_name == "SW-B"
     assert page.items[0].ap_uuid == "ap-uuid-b"
-    assert page.items[0].optical_severity == "warning"
+    assert page.items[0].optical_severity == "abnormal"
     assert page.optical_abnormal_count == 1
     assert page.identity_shadow == {"status": "matched"}
 
@@ -914,8 +915,8 @@ def test_trackside_query_applies_business_threshold_to_both_rx_sides(
     assert page.items[0].ap_device_optical_status == "normal"
     assert page.items[0].ap_business_optical_status == "abnormal"
     assert page.items[0].ap_optical_status == "normal"
-    assert page.items[0].ap_business_threshold_dbm == -13.90
-    assert "交换机侧收光 -19.10 dBm 低于业务门限 -13.90 dBm" in page.items[0].ap_business_reason
+    assert page.items[0].ap_business_threshold_dbm == -13.99
+    assert "交换机侧收光 -19.10 dBm 低于业务门限 -13.99 dBm" in page.items[0].ap_business_reason
     assert page.items[0].optical_severity == "abnormal"
 
 
@@ -1356,6 +1357,7 @@ def test_trackside_query_counts_multiple_abnormal_interfaces_once_per_ap(monkeyp
             "site": "站点B",
             "device_name": "SW-B",
             "interface_name": "XGE1/0/3",
+            "switch_rx_power": -14.50,
             "switch_optical_status": "critical",
             "ap_uuid": "ap-uuid-b",
             "ap_mac": "0011-2233-4456",
@@ -3301,3 +3303,55 @@ def test_trackside_ap_base_template_and_draft_export_use_controlled_artifacts(tm
     assert row["上联交换机"] == "11-高桥西1"
     assert row["上联端口"] == "GE1/0/1"
     workbook.close()
+
+def _seed_optical_threshold_sample(database: Database) -> None:
+    from datetime import datetime
+
+    stamp = datetime.now().astimezone().isoformat()
+    switch = _seed_trackside_switch(
+        DeviceRepository(database), name="SW-OPTICAL-FIXTURE", station="光衰验收站", address="192.0.2.199",
+    )
+    facts = DeviceFactRepository(database)
+    facts.replace_lldp_neighbors(
+        str(switch.device_uuid),
+        [{"local_interface": "XGE1/0/1", "neighbor_mac": "02:00:00:00:13:99"}],
+        preserve_existing=False,
+    )
+    facts.replace_optical_modules(
+        str(switch.device_uuid),
+        [{"interface_name": "XGE1/0/1", "rx_power": "-10.00", "tx_power": "-19.00", "updated_at": stamp}],
+    )
+    ac = AcRepository(database)
+    ap = {"ap_uuid": "optical-threshold-fixture", "ap_name": "AP-OPTICAL-FIXTURE", "ap_mac": "0200-0000-1399"}
+    ac.replace_fit_ap_resources("ac-optical-fixture", [{**ap, "state": "R/M", "model": "WA6638"}])
+    for power in ("-12.00", "-14.50"):
+        ac.replace_fit_ap_optical(
+            "ac-optical-fixture",
+            [{**ap, "rx_power": power, "tx_power": "-19.50", "collected_at": stamp, "status": "success"}],
+        )
+
+
+def test_saved_threshold_invalidates_trackside_snapshot_without_rewriting_history(tmp_path: Path) -> None:
+    from netconsole.core.settings import OPTICAL_RX_THRESHOLD_KEY, SettingsStore
+
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    _seed_optical_threshold_sample(database)
+    ac = AcRepository(database)
+    history_before = ac.list_fit_ap_optical_history(ap_name="AP-OPTICAL-FIXTURE")
+    assert history_before
+    service = trackside_ap_business_query_service.TracksideApBusinessQueryService(paths)
+    revisions = set()
+    for threshold, status in [(-13.99, "abnormal"), (-15.0, "normal"), (-14.0, "abnormal")]:
+        SettingsStore(paths).update_explicit({OPTICAL_RX_THRESHOLD_KEY: threshold})
+        page = service.list_rows("demo", query="AP-OPTICAL-FIXTURE")
+        assert len(page.items) == 1
+        row = page.items[0]
+        assert row.ap_business_threshold_dbm == threshold
+        assert row.ap_optical_status == status
+        assert row.ap_rx_power == "-14.50"
+        assert page.optical_abnormal_count == int(status == "abnormal")
+        revisions.add(page.business_revision)
+    assert len(revisions) == 3
+    assert ac.list_fit_ap_optical_history(ap_name="AP-OPTICAL-FIXTURE") == history_before

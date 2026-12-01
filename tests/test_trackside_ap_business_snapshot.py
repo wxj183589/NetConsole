@@ -557,6 +557,7 @@ def test_export_snapshot_selected_stations_filter_every_station_sheet(
     snapshot = SimpleNamespace(
         scope=scope, all_devices=[], rows=source_rows, identity_query_entities={},
         snapshot_id="snapshot-test", business_revision="revision-test", identity_revision=1,
+        source_revisions={"optical_rx_threshold": "-13.99"},
         created_at="2026-10-27T12:00:00+08:00", snapshot_retry_count=0, identity_distinct_count=0,
     )
     monkeypatch.setattr(export_service, "load_trackside_ap_business_snapshot", lambda *_args, **_kwargs: snapshot)

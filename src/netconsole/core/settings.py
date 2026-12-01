@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import logging
+import math
+
+from netconsole.core.optical_rx_threshold import OPTICAL_BUSINESS_RX_MIN_DBM, OPTICAL_RX_THRESHOLD_KEY
+
 import hashlib
 import json
 import os
@@ -32,6 +37,7 @@ DEFAULT_SETTINGS = {
     "default_concurrency": 10,
     "command_timeout": 30,
     "log_retention_days": 30,
+    OPTICAL_RX_THRESHOLD_KEY: OPTICAL_BUSINESS_RX_MIN_DBM,
     "task_event_retention_days": DEFAULT_TASK_EVENT_RETENTION_DAYS,
     "last_task_event_cleanup_at": "",
     "raw_echo_log": True,
@@ -109,6 +115,43 @@ def _read_settings_file(path: Path) -> tuple[dict[str, object], bytes | None, st
     if not isinstance(data, dict):
         raise SettingsFileInvalidError("设置文件根节点必须是 JSON object，已保留原文件并拒绝覆盖")
     return data, raw, _version(raw)
+
+
+def normalize_optical_rx_threshold(value: object) -> float:
+    if type(value) in (int, float):
+        try:
+            result = float(value)
+            if math.isfinite(result):
+                return result
+        except OverflowError:
+            pass
+    logging.getLogger(__name__).warning("Invalid optical Rx alarm threshold; using default")
+    return OPTICAL_BUSINESS_RX_MIN_DBM
+
+
+def read_optical_rx_threshold(paths: PathResolver) -> float:
+    return _read_optical_rx_threshold(paths.settings_path)
+
+
+def site_database_optical_rx_threshold(path: Path) -> float:
+    # Standalone databases have no system settings authority.
+    db_dir = path.parent
+    sites_dir = db_dir.parent.parent
+    if db_dir.name != "db" or sites_dir.name != "sites":
+        return OPTICAL_BUSINESS_RX_MIN_DBM
+    paths = PathResolver(data_root=sites_dir.parent)
+    if path.resolve() != paths.site_db_path(db_dir.parent.name):
+        return OPTICAL_BUSINESS_RX_MIN_DBM
+    return read_optical_rx_threshold(paths)
+
+
+def _read_optical_rx_threshold(path: Path) -> float:
+    try:
+        values, _, _ = _read_settings_file(path)
+    except (SettingsFileInvalidError, OSError):
+        logging.getLogger(__name__).exception("Cannot read optical Rx alarm threshold; using default")
+        return OPTICAL_BUSINESS_RX_MIN_DBM
+    return normalize_optical_rx_threshold(values.get(OPTICAL_RX_THRESHOLD_KEY, OPTICAL_BUSINESS_RX_MIN_DBM))
 
 
 def _atomic_write_json(path: Path, values: Mapping[str, object]) -> bytes:

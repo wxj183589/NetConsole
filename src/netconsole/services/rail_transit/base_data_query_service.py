@@ -100,9 +100,11 @@ def _related_runtime_optical_values(ac: Any | None) -> dict[str, object]:
     optical = getattr(ac, "optical", None) if ac is not None else None
     rx_power = getattr(optical, "rx_power", "") if optical is not None else ""
     freshness = getattr(optical, "data_freshness", "") if optical is not None else ""
+    threshold = getattr(optical, "optical_rx_threshold_dbm", None)
     evaluation = evaluate_ap_business_rx_detail(
         rx_power,
         data_freshness=freshness,
+        **({"threshold_dbm": threshold} if threshold is not None else {}),
     )
     device_status = "no_data"
     if optical is not None:
