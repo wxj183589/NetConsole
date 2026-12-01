@@ -321,7 +321,7 @@ function residentProgressLabel(task: TaskItem): string {
         <template #cell-status="{ row }"><NcStatusTag :status="row.status" /></template>
         <template #cell-progress="{ row }">
           <span v-if="isResidentTask(row)" class="resident-progress">{{ residentProgressLabel(row) }}</span>
-          <el-progress v-else :percentage="row.progress" :stroke-width="7" />
+          <el-progress v-else :percentage="row.progress" :stroke-width="5" :aria-label="'执行进度 · ' + row.name" />
         </template>
         <template #cell-actions="{ row }">
           <el-button link type="primary" :icon="View" @click="openTaskDetail(row)">详情</el-button>
@@ -358,6 +358,8 @@ function residentProgressLabel(task: TaskItem): string {
 <style scoped>
 .job-center { width: 100%; min-width: 0; }
 .job-center { position: relative; }
+.job-center :deep(.el-progress__text) { font-variant-numeric: tabular-nums; }
+.job-toolbar :is(a, button):focus-visible { outline: 2px solid var(--nc-text-active); outline-offset: 2px; }
 .job-center :deep(.task-inline-context) { position: absolute; inset-block: 0; inset-inline-end: 0; width: min(460px, 100%); z-index: 4; box-shadow: var(--nc-shadow-sidebar); }
 .job-center :deep(.task-inline-context.compact) { width: 48px; }
 .job-center :deep(.task-inline-context .task-detail-content) { padding: 12px; }
