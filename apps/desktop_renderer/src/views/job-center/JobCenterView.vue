@@ -17,6 +17,7 @@ import { activeTaskStatuses, taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
 import { cancelDeviceTaskSchedule, deviceMaintenanceTask, listDeviceTaskSchedules, type DeviceTaskKind, type DeviceTaskSchedule } from '../../api/deviceOperations'
 import { isFeatureEnabled } from '../../features'
+import { t } from '../../i18n/runtime'
 
 const DeviceTaskCreateDialog = defineAsyncComponent(() => import('./DeviceTaskCreateDialog.vue'))
 const DeviceTaskResultDialog = defineAsyncComponent(() => import('./DeviceTaskResultDialog.vue'))
@@ -79,7 +80,7 @@ const columns: NcTableColumn<TaskItem>[] = [
   { key: 'started_time', label: '开始时间', valueType: 'datetime', displayValue: (row) => formatTaskDateTime(row.started_time || row.created_time) },
   { key: 'duration_seconds', label: '持续时间', valueType: 'duration', displayValue: (row) => formatDuration(row.duration_seconds) },
   { key: 'error_summary', label: '错误 / 告警', valueType: 'error', displayValue: (row) => row.error_summary ? '查看详情' : '—' },
-  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['详情', '执行结果'] },
+  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['详情', '任务日志', '执行结果'] },
 ]
 
 onMounted(() => {
@@ -302,6 +303,7 @@ function residentProgressLabel(task: TaskItem): string {
           <NcMultiValueFilter v-model="selectedStatuses" :options="taskStatusOptions" :labels="taskStatusLabels" placeholder="全部状态" style="width: 155px" />
           <NcMultiValueFilter v-model="selectedModules" :options="taskModuleOptions" :labels="taskModuleLabels" placeholder="全部模块" style="width: 150px" />
           <el-button :icon="Refresh" :loading="loading" @click="refreshTasks">刷新</el-button>
+          <router-link v-if="isFeatureEnabled('module.logs')" :to="{ name: 'logs', query: { tab: 'logs' } }">{{ t('shell.runtime_logs', '运行日志') }}</router-link>
           <el-button v-if="isFeatureEnabled('module.devices')" @click="showSchedules">定时计划</el-button>
           <el-button v-if="isFeatureEnabled('module.devices')" type="primary" @click="initialDeviceUuid = ''; createVisible = true">创建设备任务</el-button>
         </div>
@@ -323,6 +325,7 @@ function residentProgressLabel(task: TaskItem): string {
         </template>
         <template #cell-actions="{ row }">
           <el-button link type="primary" :icon="View" @click="openTaskDetail(row)">详情</el-button>
+          <router-link v-if="isFeatureEnabled('module.logs')" :to="{ name: 'logs', query: { tab: 'task-logs', task_id: row.id } }">{{ t('job_center.task_logs', '任务日志') }}</router-link>
           <el-button v-if="row.type === deviceMaintenanceTask" link type="primary" @click="openDeviceResults(row.id)">执行结果</el-button>
         </template>
       </NcDataTable>
@@ -353,7 +356,7 @@ function residentProgressLabel(task: TaskItem): string {
 </template>
 
 <style scoped>
-.job-center { max-width: 1720px; margin: 0 auto; }
+.job-center { width: 100%; min-width: 0; }
 .job-center { position: relative; }
 .job-center :deep(.task-inline-context) { position: absolute; inset-block: 0; inset-inline-end: 0; width: min(460px, 100%); z-index: 4; box-shadow: var(--nc-shadow-sidebar); }
 .job-center :deep(.task-inline-context.compact) { width: 48px; }

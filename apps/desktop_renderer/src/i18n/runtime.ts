@@ -45,6 +45,7 @@ const en: Record<string, string> = {
   'infrastructure.ap_details': 'AP details',
   'infrastructure.related_tasks': 'Related tasks',
   'shell.runtime_logs': 'Runtime logs',
+  'job_center.task_logs': 'Task logs',
   'infrastructure.title': 'Infrastructure',
   'infrastructure.panes': 'Workspace view',
   'infrastructure.node_details': 'Engineering details',

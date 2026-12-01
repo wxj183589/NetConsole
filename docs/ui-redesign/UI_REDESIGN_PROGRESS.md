@@ -7,6 +7,7 @@
 | UI-2 | PARTIAL | 设备工作区布局、双分辨率 Electron 验证和定向回归已完成。设备业务操作实机验收进行中。[阶段报告](PHASE_UI_2_REPORT.md) |
 | UI-3 | PARTIAL | 已集成 AC 右栏，真实 Electron 验证控制器切换和 FIT-AP 跳转。[阶段报告](PHASE_UI_3_REPORT.md) |
 | UI-4 | PARTIAL | 分析上下文右栏已验证。专业指标组合和百万级日志性能待复验。[阶段报告](PHASE_UI_4_REPORT.md) |
-| UI-5 至 UI-8 | 待启动 | 按[总计划](UI_REDESIGN_MASTER_PLAN.md)推进 |
+| UI-5 | PARTIAL | 任务列表、运行日志入口及按任务定位日志已集成。[阶段报告](PHASE_UI_5_REPORT.md) |
+| UI-6 至 UI-8 | 待启动 | 按[总计划](UI_REDESIGN_MASTER_PLAN.md)推进 |
 
 未通过验收项见[问题记录](UI_REDESIGN_ISSUES.md)，用例与证据见[回归矩阵](UI_REDESIGN_REGRESSION_MATRIX.md)。
