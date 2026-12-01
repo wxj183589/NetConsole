@@ -56,3 +56,5 @@ DATABASES_REMOVED=0
 - 2026-12-01 产品范围确认，人员账号和人员身份认证移出发布门槛。五类采集按现有任务中心的 Worker 结果、日志和产物追溯验收。
 - 任务中心、局点路由和任务记录定向回归 134 项通过，设备任务及 AC 命令和光衰 Worker 定向回归 75 项通过。
 - 冻结候选 `e141ea24` 解包 Electron 在独立合成根复验 AP 历史页签。切离触发 `net::ERR_ABORTED`，重进 HTTP 200，读回两条采样。证据为 `rc11-packaged-peer-cancel-e141ea24.json` 与双视口截图。
+- 同一候选使用隔离 Comware 回环设备运行五类采集。五类均可按任务 ID 回读执行目标、时间、逐设备结果及日志。诊断、自定义命令成功，LLDP 命令成功且返回零条邻居。配置与光衰验证了空回显失败，成功证据沿用 UI-5 的虚拟设备记录。证据为 `rc11-packaged-five-task-loopback-trace.json`。
+- 综合负载脚本用四条 MESH 合成记录完成一轮 27.65 秒预跑。运行期间完成设备列表与详情、RSSI 绘图、页签关闭、诊断 Worker、快 Ping 8 发 8 收、5 条 Syslog 入队并写出、Heartbeat 和任务 WebSocket 推送。保留 Main、Renderer、Backend 的 RSS、Private Bytes、CPU 与句柄。证据为 `rc11-integrated-pilot-cycle-4.jsonl`。完整百万行及连续八小时待验。
