@@ -152,6 +152,8 @@ const workspaceWidth = ref(0)
 const groupExpandedOverride = ref<boolean | null>(null)
 const groupWidthOverride = ref<number | null>(null)
 const contextWidthOverride = ref<number | null>(null)
+const comfortableDensity = ref(false)
+const glassDetails = ref(false)
 const narrowWorkspace = computed(() => workspaceWidth.value > 0 && workspaceWidth.value < 1100)
 const wideWorkspace = computed(() => workspaceWidth.value >= 2000)
 const groupExpanded = computed(() => groupExpandedOverride.value ?? !narrowWorkspace.value)
@@ -2125,7 +2127,7 @@ function deviceListErrorMessage(cause: unknown): string {
 </script>
 
 <template>
-  <section class="device-management" aria-label="设备管理">
+  <section class="device-management" :class="{ 'density-comfortable': comfortableDensity }" aria-label="设备管理">
     <div ref="workspaceElement" class="device-workspace" :style="{ '--device-group-width': groupWidth + 'px', '--device-context-width': contextWidth + 'px' }">
       <DeviceGroupPanel
         id="device-group-pane"
@@ -2151,6 +2153,8 @@ function deviceListErrorMessage(cause: unknown): string {
         <el-button :icon="MoreFilled">更多操作</el-button>
         <template #dropdown>
           <el-dropdown-menu>
+            <el-dropdown-item @click="comfortableDensity = !comfortableDensity">{{ comfortableDensity ? '使用紧凑密度' : '使用舒适密度' }}</el-dropdown-item>
+            <el-dropdown-item @click="glassDetails = !glassDetails">{{ glassDetails ? '使用实色详情' : '使用半透明详情' }}</el-dropdown-item>
             <el-dropdown-item :disabled="selectedUuids.length !== 1 || !isFeatureEnabled('module.task_center')" @click="router.push({ name: 'tasks', query: { create_for_device: selectedUuids[0] } })">创建设备任务</el-dropdown-item>
             <el-dropdown-item :disabled="selectedUuids.length !== 1 || !isFeatureEnabled('module.console')" @click="openInternalConsole()">内置控制台</el-dropdown-item>
             <el-dropdown-item :disabled="!desktopHost || !isFeatureEnabled('capability.devices.desktop_actions')" @click="openTerminalSettings">外部终端配置</el-dropdown-item>
@@ -2256,7 +2260,7 @@ function deviceListErrorMessage(cause: unknown): string {
               </el-tag>
             </el-tooltip>
           </template>
-          <template #cell-connection_status="{ row }"><el-tag :type="statusType(row.connection_status)">{{ statusLabel(row.connection_status) }}</el-tag></template>
+          <template #cell-connection_status="{ row }"><span class="device-status-pill" :data-tone="statusType(row.connection_status)">{{ statusLabel(row.connection_status) }}</span></template>
           <template #cell-last_collect_status="{ row }"><el-tag :type="collectStatusType(row.last_collect_status)">{{ collectStatusLabel(row.last_collect_status) }}</el-tag></template>
           <template #cell-credential_status="{ row }">
             <el-tooltip :content="row.credential_message || '凭据字段已配置，不代表已成功登录'">
@@ -2284,13 +2288,15 @@ function deviceListErrorMessage(cause: unknown): string {
     <DevicePaneDivider v-if="contextDevice && contextMode === 'open' && !narrowWorkspace" label="调整设备详情宽度" controls="device-context-pane" side="right"
       :width="contextWidth" :min="300" :max="440" @resize="contextWidthOverride = $event" />
     <ContextPanel v-if="contextDevice && contextMode !== 'closed'" id="device-context-pane" :mode="contextMode" kind="device"
-      title="设备详情" class="device-context" @update:mode="setContextMode">
+      title="设备详情" class="device-context" :class="{ 'device-context-glass': glassDetails }" @update:mode="setContextMode">
       <div class="device-context-body">
-        <h2>{{ contextDevice.name || contextDevice.system_name }}</h2>
+        <div class="device-detail-summary">
+          <h2>{{ contextDevice.name || contextDevice.system_name }}</h2>
+          <span class="device-status-pill" :data-tone="statusType(contextDevice.connection_status)">{{ statusLabel(contextDevice.connection_status) }}</span>
+        </div>
         <el-descriptions :column="1">
           <el-descriptions-item label="管理地址">{{ contextDevice.primary_address || '—' }}</el-descriptions-item>
           <el-descriptions-item label="设备型号">{{ contextDevice.device_model || '—' }}</el-descriptions-item>
-          <el-descriptions-item label="连接状态">{{ statusLabel(contextDevice.connection_status) }}</el-descriptions-item>
           <el-descriptions-item label="分组">{{ contextDevice.group_name || '—' }}</el-descriptions-item>
           <el-descriptions-item label="工程关联">{{ contextDevice.engineering_affiliation || '—' }}</el-descriptions-item>
         </el-descriptions>
@@ -2610,12 +2616,49 @@ function deviceListErrorMessage(cause: unknown): string {
 </template>
 
 <style scoped>
+.device-management {
+  --device-row-height: 40px;
+  --device-glass-surface: color-mix(in srgb, var(--nc-bg-elevated) 90%, transparent);
+  --device-focus: var(--nc-text-active);
+}
 .device-management { display: flex; width: 100%; height: 100%; max-width: none; min-width: 0; min-height: 0; flex-direction: column; margin: 0; overflow: hidden; }
+.device-management.density-comfortable { --device-row-height: 50px; }
+.device-management :deep(:focus-visible) { outline: 2px solid var(--device-focus); outline-offset: -2px; }
 .device-workspace { display: flex; flex: 1; min-height: 0; gap: 6px; position: relative; container-type: inline-size; }
 .device-management { position: relative; }
 .device-context { flex: 0 0 auto; width: min(var(--device-context-width), 100%); }
 .device-context.compact { width: 48px; }
 .device-context-body { padding: 12px; overflow-wrap: anywhere; }
+.device-context-glass:not(.compact) { background: var(--nc-bg-elevated); }
+@supports (backdrop-filter: blur(12px)) {
+  .device-context-glass:not(.compact) {
+    background: var(--device-glass-surface);
+    backdrop-filter: blur(12px);
+  }
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .device-context-glass:not(.compact) { background: var(--nc-bg-elevated); backdrop-filter: none; }
+}
+.device-detail-summary { display: flex; align-items: start; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.device-detail-summary h2 { flex: 1 1 140px; margin: 0; font-size: 18px; }
+.device-status-pill {
+  --pill-dot: var(--nc-text-secondary);
+  --pill-surface: var(--nc-status-info-bg);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--pill-surface);
+  color: var(--nc-text-primary);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.device-status-pill::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--pill-dot); }
+.device-status-pill[data-tone="success"] { --pill-surface: var(--nc-status-success-bg); --pill-dot: var(--nc-success); }
+.device-status-pill[data-tone="warning"] { --pill-surface: var(--nc-status-warning-bg); --pill-dot: var(--nc-warning); }
+.device-status-pill[data-tone="danger"] { --pill-surface: var(--nc-status-danger-bg); --pill-dot: var(--nc-danger); }
 @container (width < 1100px) {
   .device-context { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; box-shadow: var(--nc-shadow-sidebar); }
 }
@@ -2662,7 +2705,7 @@ function deviceListErrorMessage(cause: unknown): string {
 .device-table-host { display: flex; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; }
 .device-table-host > .el-empty { flex: 1; }
 .device-table-host :deep(.el-table__header th.el-table__cell) { height: 36px; }
-.device-table-host :deep(.el-table__body td.el-table__cell) { height: 40px; }
+.device-table-host :deep(.el-table__body td.el-table__cell) { height: var(--device-row-height); }
 .device-table-host :deep(.el-table__cell .el-button + .el-button) { margin-inline-start: 6px; }
 .table-card :deep(.el-pagination) { justify-content: flex-end; padding: 14px 16px 0; }
 .table-card strong, .table-card small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
