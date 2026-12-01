@@ -44,8 +44,8 @@ def test_trackside_vlan_display_removes_native_pvid_fragment(
     ("rx_power", "expected"),
     [
         (-13.89, "normal"),
-        (-13.90, "normal"),
-        (-13.91, "abnormal"),
+        (-13.99, "normal"),
+        (-14.00, "abnormal"),
         (-24.7, "abnormal"),
         (-26.8, "abnormal"),
     ],
@@ -54,7 +54,7 @@ def test_trackside_rx_maintenance_boundary(
     rx_power: float,
     expected: str,
 ) -> None:
-    assert TRACKSIDE_RX_NORMAL_MIN_DBM == -13.90
+    assert TRACKSIDE_RX_NORMAL_MIN_DBM == -13.99
     assert evaluate_ap_business_rx(rx_power) == expected
 
 
@@ -74,7 +74,7 @@ def test_trackside_switch_keeps_native_tx_alarm() -> None:
     assert native.severity == "abnormal"
 
 
-def test_trackside_row_status_preserves_critical_native_alarm() -> None:
+def test_trackside_business_status_uses_rx_independently_of_native_alarm() -> None:
     assert trackside_row_status(
         {
             "switch_rx_power": -10,
@@ -83,7 +83,7 @@ def test_trackside_row_status_preserves_critical_native_alarm() -> None:
             "ap_optical_status": "normal",
             "ap_side_has_data": True,
         }
-    ) == "critical"
+    ) == "normal"
 
 
 def test_trackside_switch_keeps_zte_native_threshold_result() -> None:
@@ -125,8 +125,8 @@ def test_trackside_row_normalization_applies_business_threshold_to_both_rx_sides
     assert row["ap_device_optical_status"] == "normal"
     assert row["ap_business_optical_status"] == "abnormal"
     assert row["ap_optical_status"] == "abnormal"
-    assert row["ap_business_threshold_dbm"] == -13.90
-    assert "-26.80 dBm 低于业务门限 -13.90 dBm" in row["ap_business_reason"]
+    assert row["ap_business_threshold_dbm"] == -13.99
+    assert "-26.80 dBm 低于业务门限 -13.99 dBm" in row["ap_business_reason"]
     assert row["optical_severity"] == "abnormal"
     assert trackside_row_status(row) == "abnormal"
     assert is_current_optical_abnormal_row(row) is True

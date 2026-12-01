@@ -484,8 +484,8 @@ def test_trackside_ap_runtime_uses_unique_mac_and_marks_ambiguous_matches(tmp_pa
     assert by_point_code["AP001"].runtime.device_optical_status == "normal"
     assert by_point_code["AP001"].runtime.business_optical_status == "abnormal"
     assert by_point_code["AP001"].runtime.optical_status == "abnormal"
-    assert by_point_code["AP001"].runtime.business_threshold_dbm == -13.90
-    assert "-17.80 dBm 低于业务门限 -13.90 dBm" in by_point_code["AP001"].runtime.business_reason
+    assert by_point_code["AP001"].runtime.business_threshold_dbm == -13.99
+    assert "-17.80 dBm 低于业务门限 -13.99 dBm" in by_point_code["AP001"].runtime.business_reason
     assert by_point_code["AP002"].runtime.fit_ap_id == ""
     assert by_point_code["AP002"].runtime.fit_ap_name == ""
     assert by_point_code["AP002"].runtime.fit_ap_match_status == "conflict"

@@ -10,6 +10,7 @@ import { t } from '../../i18n/runtime'
 import { getPlatformAdapter, resolveWebSocketUrl } from '../../platform/runtime'
 import { applySystemAppearance } from '../../settings/appearance'
 import { useConfirm } from '../../components/feedback/useConfirm'
+import { OPTICAL_ALARM_THRESHOLD_CHANGED } from '../../types/systemSettings'
 import type { RuntimeSelfCheckItem, RuntimeSelfCheckSnapshot, SystemSettingsSnapshot, SystemSettingsValues } from '../../types/systemSettings'
 import SiteStoragePanel from './SiteStoragePanel.vue'
 import DatabaseUpgradePanel from '../../components/settings/DatabaseUpgradePanel.vue'
@@ -30,6 +31,27 @@ const form = reactive<SystemSettingsValues>(cloneValues(emptyValues))
 const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
+const opticalDraft = ref('')
+const opticalThreshold = computed(() => {
+  const value = opticalDraft.value.trim()
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value)) return null
+  const number = Number(value)
+  return Number.isFinite(number) ? number : null
+})
+const opticalError = computed(() => opticalDirty.value && opticalThreshold.value === null
+  ? t('settings.optical.invalid', '请输入有效的数值。') : '')
+const opticalDirty = computed(() => snapshot.value?.values.optical_rx_power_alarm_threshold !== undefined
+  && opticalThreshold.value !== snapshot.value.values.optical_rx_power_alarm_threshold)
+function formatThreshold(value?: number): string {
+  if (value === undefined) return ''
+  const text = String(value)
+  if (text.includes('e')) return text
+  const [integer, fraction = ''] = text.split('.')
+  return `${integer}.${fraction.padEnd(2, '0')}`
+}
+function resetOpticalThreshold(): void {
+  opticalDraft.value = formatThreshold(snapshot.value?.defaults.optical_rx_power_alarm_threshold)
+}
 const siteStorageFocused = ref(false)
 const siteStoragePanel = ref<InstanceType<typeof SiteStoragePanel> | null>(null)
 const closeToTrayEnabled = ref(true)
@@ -43,7 +65,7 @@ let siteStorageFocusTimer: ReturnType<typeof setTimeout> | undefined
 let removeCloseToTrayListener: (() => void) | undefined
 let traySiteSwitchInProgress = ''
 const dirty = computed(() => Boolean(baseline.value && JSON.stringify(form) !== JSON.stringify(baseline.value)))
-const anyDirty = computed(() => dirty.value)
+const anyDirty = computed(() => dirty.value || opticalDirty.value)
 const restartSettingsDirty = ref(false)
 watch(() => anyDirty.value || saving.value || restartSettingsDirty.value,
   value => window.netconsoleDesktop?.reportUnsavedSystemSettings?.(value), { flush: 'sync' })
@@ -195,11 +217,16 @@ function selfCheckTagType(status: RuntimeSelfCheckItem['status']): 'success' | '
 }
 
 async function save(): Promise<void> {
-  if (!snapshot.value) return
+  if (!snapshot.value || !anyDirty.value || opticalError.value) return
   saving.value = true; error.value = ''
   try {
-    if (dirty.value) {
-      acceptSnapshot(await saveSystemSettings(cloneValues(form), snapshot.value.version))
+    const values = cloneValues(form)
+    if (opticalThreshold.value !== null) values.optical_rx_power_alarm_threshold = opticalThreshold.value
+    const previousThreshold = snapshot.value.values.optical_rx_power_alarm_threshold
+    const saved = await saveSystemSettings(values, snapshot.value.version)
+    acceptSnapshot(saved)
+    if (saved.values.optical_rx_power_alarm_threshold !== previousThreshold) {
+      window.dispatchEvent(new Event(OPTICAL_ALARM_THRESHOLD_CHANGED))
     }
     ElMessage.success('设置已保存')
   } catch (cause) {
@@ -217,10 +244,17 @@ async function reload(): Promise<void> {
 }
 
 function acceptSnapshot(value: SystemSettingsSnapshot): void {
+  opticalDraft.value = formatThreshold(value.values.optical_rx_power_alarm_threshold)
   snapshot.value = value; baseline.value = cloneValues(value.values); Object.assign(form, cloneValues(value.values)); previewAppearance()
 }
-function resetDefaults(): void { if (snapshot.value) { Object.assign(form, cloneValues(snapshot.value.defaults)); previewAppearance() } }
-function cancelChanges(): void { if (baseline.value) Object.assign(form, cloneValues(baseline.value)); previewAppearance() }
+function resetDefaults(): void { if (snapshot.value) { Object.assign(form, cloneValues(snapshot.value.defaults)); resetOpticalThreshold(); previewAppearance() } }
+function cancelChanges(): void {
+  if (baseline.value) {
+    Object.assign(form, cloneValues(baseline.value))
+    opticalDraft.value = formatThreshold(baseline.value.optical_rx_power_alarm_threshold)
+  }
+  previewAppearance()
+}
 function previewAppearance(): void { applySystemAppearance(form) }
 function restoreAppearance(): void { if (baseline.value) applySystemAppearance(baseline.value) }
 function cloneValues(value: SystemSettingsValues): SystemSettingsValues { return { ...value, terminal_paths: { ...value.terminal_paths } } }
@@ -310,7 +344,7 @@ function message(cause: unknown, fallback: string): string { return cause instan
             <el-dropdown-item data-testid="open-settings-config" @click="nativeAction('open_settings_config')">打开配置目录</el-dropdown-item>
           </el-dropdown-menu></template>
         </el-dropdown>
-        <el-button data-testid="save" type="primary" :loading="saving" :disabled="!anyDirty" @click="save">{{ t('settings.save', '保存') }}</el-button>
+        <el-button data-testid="save" type="primary" :loading="saving" :disabled="!anyDirty || Boolean(opticalError)" @click="save">{{ t('settings.save', '保存') }}</el-button>
       </div>
     </header>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
@@ -348,6 +382,24 @@ function message(cause: unknown, fallback: string): string { return cause instan
         :settings-dirty="anyDirty || saving"
         @dirty="restartSettingsDirty = $event"
       />
+    </section>
+
+    <section class="settings-band">
+      <h2>{{ t('settings.optical.title', '光衰告警') }}</h2>
+      <el-form class="settings-grid" label-position="top">
+        <el-form-item :label="t('settings.optical.threshold', '光衰告警阈值')" :error="opticalError">
+          <el-input v-model="opticalDraft" data-testid="optical-alarm-threshold"
+            :aria-label="t('settings.optical.threshold', '光衰告警阈值')" :disabled="!snapshot || saving">
+            <template #append>dBm</template>
+          </el-input>
+        </el-form-item>
+        <div class="inline-actions">
+          <el-button data-testid="reset-optical-alarm-threshold"
+            :disabled="!snapshot || saving || opticalThreshold === snapshot.defaults.optical_rx_power_alarm_threshold"
+            @click="resetOpticalThreshold">{{ t('settings.optical.reset', '恢复默认') }}</el-button>
+        </div>
+      </el-form>
+      <p class="settings-help">{{ t('settings.optical.help', '当设备光模块的接收光功率低于设定阈值时，系统将其标记为光衰告警。阈值越接近 0，告警标准越严格。') }}</p>
     </section>
 
     <section class="settings-band">

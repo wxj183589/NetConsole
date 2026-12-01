@@ -99,6 +99,7 @@ class AcOpticalDTO(ApiModel):
     voltage: str = ""
     bias_current: str = ""
     threshold_status: str = ""
+    optical_rx_threshold_dbm: float | None = None
     error_summary: str = ""
     updated_at: str = ""
 
@@ -212,6 +213,7 @@ class AcApDTO(ApiModel):
     optical_data_freshness: str = "unknown"
     optical_is_current_anomaly: bool = False
     optical_rx_power: str = ""
+    optical_ap_rx_status: str = ""
     updated_at: str = ""
 
 

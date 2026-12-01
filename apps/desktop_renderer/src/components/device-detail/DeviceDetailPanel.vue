@@ -190,6 +190,7 @@ const columnsBySection: Record<Exclude<DeviceDetailSection, 'overview'>, NcTable
     detailColumn('接口', 'interface_name', 'port', { fixed: 'left' }),
     detailColumn('严重性', 'severity', 'status'),
     detailColumn('严重性原因', 'severity_reason', 'error'),
+    detailColumn('光衰告警', 'rx_alarm_status', 'status'),
     detailColumn('接收功率', 'rx_power', 'number'),
     detailColumn('发送功率', 'tx_power', 'number'),
     detailColumn('温度', 'temperature', 'number'),
@@ -312,6 +313,7 @@ const recentColumns = computed<NcTableColumn<DeviceDetailRecord>[]>(() => {
   if (kind === 'optical') return [
     detailColumn('采集时间', 'collected_at', 'datetime'), detailColumn('接口', 'interface_name', 'port'),
     detailColumn('严重性', 'severity', 'status'), detailColumn('严重性原因', 'severity_reason', 'error'),
+    detailColumn('光衰告警', 'rx_alarm_status', 'status'),
     detailColumn('接收功率', 'rx_power', 'number'), detailColumn('发送功率', 'tx_power', 'number'),
     detailColumn('温度', 'temperature', 'number'), detailColumn('电压', 'voltage', 'number'),
     detailColumn('偏置电流', 'bias_current', 'number'), detailColumn('模块型号', 'module_model', 'name'),
@@ -1170,6 +1172,7 @@ const exactDisplayValueLabels: Record<string, Record<string, string>> = {
 }
 
 function formatEnumeratedValue(key: string, value: unknown, context?: DeviceDetailRecord): string {
+  if (key === 'rx_alarm_status') return ({ abnormal: '光衰告警', normal: '正常' } as Record<string, string>)[String(value)] || '未知'
   if (key === 'severity_reason' && isNormalSeverity(context?.severity)) return '—'
   if (typeof value !== 'string') return formatValue(value)
   if (['interface_name', 'local_interface', 'switch_interface'].includes(key)) {

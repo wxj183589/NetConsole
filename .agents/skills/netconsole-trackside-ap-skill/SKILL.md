@@ -39,7 +39,7 @@ description: "NetConsole 轨旁 AP 业务、逐站规划关联、FIT-AP/LLDP/交
 
 - 正式站点、区间、轨旁 AP 基础资料和规划由基础资料 Application Service 拥有；轨旁 AP 业务没有第二套主表，是多来源稳定快照的只读组合。
 - 关系使用 `device_uuid/station_id/section_id/AP UUID/Identity entity ID/完整 MAC`；站名、VLAN、AP 名称、邻居 IP 和相似度不能直接识别 AP。
-- FIT-AP `R/M`、`R/B` 表示在线；AP Rx 严格小于 `-13.90 dBm` 才是业务光衰异常，等于门限正常；规范化型号 `WA6522` 为不适用。
+- FIT-AP `R/M`、`R/B` 表示在线；AP Rx 严格小于系统光衰告警阈值（默认 `-13.99 dBm`） 才是业务光衰异常，等于门限正常；规范化型号 `WA6522` 为不适用。
 - 页面和导出共用稳定业务投影；导出 Worker 必须按 expected revision 重建、冻结并验证 staging 快照，不能消费页面当前页或可变对象。
 - WPS 云文档是独立、显式启用的在线能力；普通轨旁导出默认只走本地 Export Process，不得顺手引入 WPS API/KDocs 同步。
 
@@ -62,7 +62,7 @@ description: "NetConsole 轨旁 AP 业务、逐站规划关联、FIT-AP/LLDP/交
 - 不做跨站、模糊名称、VLAN、邻居 IP、MAC 前后缀或“第一条候选”关联。
 - 不让业务 GET、上线概览、LLDP 投影或 Identity 查询写回基础资料、规划、设备绑定或 AP Identity。
 - 不把页面当前页、复选框或异常筛选作为 XLSX 真源，不在 Renderer 生成工作簿。
-- 不擅自改变 `-13.90 dBm`、WA6522、FIT-AP 在线状态、工作表或旧文件兼容契约。
+- 不擅自改变系统光衰告警规则、WA6522、FIT-AP 在线状态、工作表或旧文件兼容契约。
 - 不因普通本地导出需求新增 WPS 云能力，也不远程替用户编辑或发布 AirScript。
 
 # 验证与失败报告

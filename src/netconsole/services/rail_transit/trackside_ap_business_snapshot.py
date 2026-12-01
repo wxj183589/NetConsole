@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from netconsole.core.settings import site_database_optical_rx_threshold
+
 import hashlib
 import json
 import os
@@ -119,6 +121,7 @@ def read_trackside_ap_source_revisions(
                 "trackside_ap_export_history_revision",
             )
         connection.commit()
+    revisions["optical_rx_threshold"] = str(site_database_optical_rx_threshold(database.path))
     return dict(sorted(revisions.items()))
 
 

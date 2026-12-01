@@ -200,7 +200,7 @@ def test_fit_ap_optical_filter_uses_current_ap_rx_not_raw_alarm_level(tmp_path: 
             name="AP-low",
             optical_status="minor",
             optical_data_freshness="fresh",
-            optical_rx_power="-13.99",
+            optical_rx_power="-14.00",
         ),
         AcApDTO(
             id="ap-boundary",
@@ -208,7 +208,7 @@ def test_fit_ap_optical_filter_uses_current_ap_rx_not_raw_alarm_level(tmp_path: 
             name="AP-boundary",
             optical_status="critical",
             optical_data_freshness="fresh",
-            optical_rx_power="-13.90",
+            optical_rx_power="-13.99",
         ),
         AcApDTO(
             id="ap-normal",
@@ -502,10 +502,10 @@ def test_ac_optical_anomaly_is_independent_from_ap_online_state(tmp_path: Path) 
     anomalies = service.list_optical_anomalies("demo")
 
     assert online is not None
-    assert online.raw_status == "no_light"
+    assert online.raw_status == "abnormal"
     assert online.optical_status == "critical"
     assert online.ap_rx_status == "normal"
-    assert online.switch_rx_status == "no_light"
+    assert online.switch_rx_status == "abnormal"
     assert online.tx_power_status == "unknown"
     assert online.ap_offline_related is False
     assert online.ap_online_status == "online"
@@ -550,7 +550,7 @@ def test_ac_optical_reports_switch_side_alarm_without_coloring_ap_rx(tmp_path: P
     assert optical.raw_status == "abnormal"
     assert optical.threshold_status == "光衰大"
     assert optical.is_current_anomaly is True
-    assert "交换机侧收光光衰大：-19.75 dBm（低于 -13.90 dBm）" in optical.anomaly_reason
+    assert "交换机侧收光光衰大：-19.75 dBm（低于 -13.99 dBm）" in optical.anomaly_reason
     assert "AP 侧收光正常：-8.63 dBm" in optical.anomaly_reason
 
 
@@ -635,6 +635,28 @@ def test_ac_optical_fixed_threshold_overrides_backend_normal_status(tmp_path: Pa
     assert service.list_optical_anomalies("demo").items[0].id == "ap-online"
 
 
+def test_ac_optical_anomaly_uses_saved_threshold(tmp_path: Path) -> None:
+    from netconsole.core.settings import OPTICAL_RX_THRESHOLD_KEY, SettingsStore
+
+    paths, db_path, _files = build_ac_management_fixture(tmp_path)
+    with Database(db_path).connect() as conn:
+        conn.execute(
+            "UPDATE ac_fit_ap_optical SET rx_power = '-14.50', optical_alarm_status = 'abnormal' WHERE ap_uuid = 'ap-online'"
+        )
+        conn.execute(
+            "UPDATE device_optical_modules SET rx_power = '-8.63' WHERE interface_name = 'GigabitEthernet1/0/1'"
+        )
+    sync_ac_management_optical_current(db_path)
+    service = AcManagementQueryService(paths)
+    for threshold, status in [(-13.99, "abnormal"), (-15.0, "normal"), (-14.0, "abnormal")]:
+        SettingsStore(paths).update_explicit({OPTICAL_RX_THRESHOLD_KEY: threshold})
+        optical = service.get_ap_optical("demo", "ap-online")
+        assert optical is not None
+        assert optical.optical_rx_threshold_dbm == threshold
+        assert optical.ap_rx_status == status
+        assert ("ap-online" in {item.id for item in service.list_optical_anomalies("demo").items}) == (status == "abnormal")
+
+
 def test_ac_optical_switch_fixed_threshold_drives_combined_critical_status(
     tmp_path: Path,
 ) -> None:
@@ -659,7 +681,7 @@ def test_ac_optical_switch_fixed_threshold_drives_combined_critical_status(
     assert optical.optical_status == "critical"
     assert optical.threshold_status == "光衰大"
     assert optical.is_current_anomaly is True
-    assert "交换机侧收光光衰大：-19.10 dBm（低于 -13.90 dBm）" in optical.anomaly_reason
+    assert "交换机侧收光光衰大：-19.10 dBm（低于 -13.99 dBm）" in optical.anomaly_reason
     assert "AP 侧收光正常：-7.72 dBm" in optical.anomaly_reason
 
 

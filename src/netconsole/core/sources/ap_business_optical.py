@@ -42,12 +42,14 @@ def evaluate_ap_business_rx(
     rx_dbm: object,
     *,
     data_freshness: object = "",
+    threshold_dbm: float = OPTICAL_BUSINESS_RX_MIN_DBM,
 ) -> ApBusinessOpticalStatus:
     if str(data_freshness or "").strip().casefold() == "stale":
         return "unknown"
     return evaluate_optical_rx(
         rx_dbm,
         data_freshness=data_freshness,
+        threshold_dbm=threshold_dbm,
     ).status  # type: ignore[return-value]
 
 
@@ -55,9 +57,10 @@ def evaluate_ap_business_rx_detail(
     rx_dbm: object,
     *,
     data_freshness: object = "",
+    threshold_dbm: float = OPTICAL_BUSINESS_RX_MIN_DBM,
 ) -> ApBusinessRxEvaluation:
     value = parse_ap_rx_dbm(rx_dbm)
-    status = evaluate_ap_business_rx(rx_dbm, data_freshness=data_freshness)
+    status = evaluate_ap_business_rx(rx_dbm, data_freshness=data_freshness, threshold_dbm=threshold_dbm)
     if str(data_freshness or "").strip().casefold() == "stale":
         reason = "AP接收光功率数据已过期，业务状态未知"
     elif value is None:
@@ -65,17 +68,17 @@ def evaluate_ap_business_rx_detail(
     elif status == "abnormal":
         reason = (
             f"AP接收光功率 {value:.2f} dBm 低于业务门限 "
-            f"{AP_BUSINESS_RX_MIN_DBM:.2f} dBm"
+            f"{threshold_dbm} dBm"
         )
     else:
         reason = (
             f"AP接收光功率 {value:.2f} dBm 达到业务门限 "
-            f"{AP_BUSINESS_RX_MIN_DBM:.2f} dBm"
+            f"{threshold_dbm} dBm"
         )
     return ApBusinessRxEvaluation(
         status=status,
         rx_dbm=value,
-        threshold_dbm=AP_BUSINESS_RX_MIN_DBM,
+        threshold_dbm=threshold_dbm,
         reason=reason,
     )
 
@@ -88,6 +91,7 @@ def evaluate_dual_rx_business_detail(
     switch_reported_status: object = "",
     ap_data_freshness: object = "",
     switch_data_freshness: object = "",
+    threshold_dbm: float = OPTICAL_BUSINESS_RX_MIN_DBM,
 ) -> DualRxBusinessEvaluation:
     evaluation = evaluate_dual_optical_rx(
         ap_rx_dbm,
@@ -96,6 +100,7 @@ def evaluate_dual_rx_business_detail(
         switch_reported_status=switch_reported_status,
         ap_data_freshness=ap_data_freshness,
         switch_data_freshness=switch_data_freshness,
+        threshold_dbm=threshold_dbm,
     )
     reason = _dual_rx_reason(evaluation)
     return DualRxBusinessEvaluation(
@@ -131,12 +136,12 @@ def _side_reason(label: str, evaluation) -> str:
     if evaluation.status == "abnormal":
         return (
             f"{label} {evaluation.rx_dbm:.2f} dBm 低于业务门限 "
-            f"{evaluation.threshold_dbm:.2f} dBm"
+            f"{evaluation.threshold_dbm} dBm"
         )
     if evaluation.status == "normal":
         return (
             f"{label} {evaluation.rx_dbm:.2f} dBm 达到业务门限 "
-            f"{evaluation.threshold_dbm:.2f} dBm"
+            f"{evaluation.threshold_dbm} dBm"
         )
     return (
         f"{label}{display_optical_status(evaluation.status)}："

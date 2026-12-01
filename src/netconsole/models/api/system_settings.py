@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator
 
+from netconsole.core.optical_rx_threshold import OPTICAL_BUSINESS_RX_MIN_DBM
 from netconsole.models.api.common import ApiModel
 
 
@@ -43,6 +44,7 @@ class SystemSettingsValuesDTO(ApiModel):
     telnet_port: int = Field(ge=1, le=65_535)
     crt_encoding: Literal["UTF-8", "GBK"]
     task_event_retention_days: TaskEventRetentionDays = 7
+    optical_rx_power_alarm_threshold: float = Field(default=OPTICAL_BUSINESS_RX_MIN_DBM, strict=True, allow_inf_nan=False)
 
     @field_validator("iperf_path", "fping_path", "ipop_path", "securecrt_sessions_root")
     @classmethod

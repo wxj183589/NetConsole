@@ -90,6 +90,7 @@ export interface AcAp {
   optical_data_freshness: string
   optical_is_current_anomaly: boolean
   optical_rx_power: string
+  optical_ap_rx_status?: string
   updated_at: string
 }
 
@@ -172,6 +173,7 @@ export interface AcOptical {
   voltage: string
   bias_current: string
   threshold_status: string
+  optical_rx_threshold_dbm?: number | null
   error_summary: string
   updated_at: string
 }

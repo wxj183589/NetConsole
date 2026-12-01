@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from netconsole.core.optical_rx_threshold import OPTICAL_BUSINESS_RX_MIN_DBM
+
 from collections.abc import Mapping, Sequence
 
 from netconsole.core.database import Database
@@ -440,7 +442,7 @@ class TracksideApBusinessQueryService:
                 row.get("ap_business_optical_status") or "unknown"
             ),
             ap_business_threshold_dbm=(
-                float(row.get("ap_business_threshold_dbm") or -13.90)
+                float(row.get("ap_business_threshold_dbm", OPTICAL_BUSINESS_RX_MIN_DBM))
                 if bool(row.get("ap_optical_applicable", True))
                 else None
             ),

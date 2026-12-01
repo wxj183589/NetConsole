@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from netconsole.core.optical_rx_threshold import OPTICAL_BUSINESS_RX_MIN_DBM
+
 from typing import Any, Literal
 
 from pydantic import AliasChoices, Field
@@ -113,7 +115,7 @@ class TracksideApBusinessRowDTO(ApiModel):
     ap_tx_power: Any = None
     ap_device_optical_status: str = ""
     ap_business_optical_status: str = "unknown"
-    ap_business_threshold_dbm: float | None = -13.90
+    ap_business_threshold_dbm: float | None = OPTICAL_BUSINESS_RX_MIN_DBM
     ap_business_reason: str = ""
     ap_optical_status: str = ""
     ap_match_source: str = ""

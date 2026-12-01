@@ -1941,7 +1941,7 @@ function withOriginalIdentity(type: BaseDataChange['entity_type'], values: Recor
   if (type === 'section') return { ...values, old_name: baseline.name, old_start_station: baseline.start_station, old_end_station: baseline.end_station, old_line_side: baseline.line_side }
   return values
 }
-function emptyRuntime() { return { fit_ap_id: '', fit_ap_ac_id: '', fit_ap_name: '', fit_ap_match_status: 'unmatched', fit_ap_status: 'unknown', optical_status: 'unknown', ap_rx_power: '', device_optical_status: 'no_data', business_optical_status: 'unknown', business_threshold_dbm: -13.90, business_reason: '', mesh_status: 'unknown', mesh_related_name: '', latest_session_id: '', latest_session_status: '', updated_at: '' } }
+function emptyRuntime() { return { fit_ap_id: '', fit_ap_ac_id: '', fit_ap_name: '', fit_ap_match_status: 'unmatched', fit_ap_status: 'unknown', optical_status: 'unknown', ap_rx_power: '', device_optical_status: 'no_data', business_optical_status: 'unknown', business_reason: '', mesh_status: 'unknown', mesh_related_name: '', latest_session_id: '', latest_session_status: '', updated_at: '' } }
 function message(cause: unknown, fallback: string): string { return cause instanceof Error && cause.message ? cause.message : fallback }
 function isStationSourceCandidateSelected(candidate: StationSourceCandidate): boolean {
   return selectedStationSourceIds.value.includes(candidate.candidate_id)

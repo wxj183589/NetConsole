@@ -8,9 +8,9 @@ from netconsole.core.optical_severity_engine import (
     compute_optical_severity,
     display_optical_status,
 )
-from netconsole.core.optical_rx_threshold import evaluate_dual_optical_rx
+from netconsole.core.optical_rx_threshold import OPTICAL_BUSINESS_RX_MIN_DBM, evaluate_dual_optical_rx
 from netconsole.core.sources.ap_source import compute_ap_status
-from netconsole.core.sources.switch_source import compute_switch_status
+from netconsole.core.sources.switch_source import compute_switch_status, find_switch_optical_module
 
 
 @dataclass(frozen=True)
@@ -22,7 +22,7 @@ class StateResult:
     color: str
 
 
-def compute_state(context: dict) -> StateResult:
+def compute_state(context: dict, *, threshold_dbm: float = OPTICAL_BUSINESS_RX_MIN_DBM) -> StateResult:
     fit_ap_row = context.get("fit_ap_row") or {}
     has_switch_input = (
         "switch_rx_power" in context
@@ -32,6 +32,12 @@ def compute_state(context: dict) -> StateResult:
         or bool(context.get("switch_data_lookup"))
         or bool(context.get("switch_device_name") and context.get("switch_interface_name"))
     )
+    switch_rx_power = context.get("switch_rx_power") if "switch_rx_power" in context else fit_ap_row.get("neighbor_rx_power")
+    if switch_rx_power is None and context.get("switch_data_lookup"):
+        module = find_switch_optical_module(
+            context["switch_data_lookup"], context.get("switch_device_name"), context.get("switch_interface_name")
+        )
+        switch_rx_power = module.get("rx_power")
     if has_switch_input:
         switch_status = compute_switch_status(
             device_name=context.get("switch_device_name"),
@@ -45,18 +51,17 @@ def compute_state(context: dict) -> StateResult:
         )
     else:
         switch_status = "unknown"
-    ap_status = compute_ap_status(fit_ap_row)
+    ap_status = compute_ap_status(fit_ap_row, threshold_dbm=threshold_dbm)
     if ap_status == "not_applicable":
         switch_status = "not_applicable"
         optical_status = "not_applicable"
     else:
         evaluation = evaluate_dual_optical_rx(
             fit_ap_row.get("rx_power"),
-            context.get("switch_rx_power")
-            if "switch_rx_power" in context
-            else fit_ap_row.get("neighbor_rx_power"),
+            switch_rx_power,
             ap_reported_status=ap_status,
             switch_reported_status=switch_status,
+            threshold_dbm=threshold_dbm,
         )
         ap_status = evaluation.ap.status
         switch_status = evaluation.switch.status

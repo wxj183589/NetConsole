@@ -14,14 +14,13 @@ from netconsole.core.ap_optical_capability import (
 )
 from netconsole.core.optical_rx_threshold import (
     OPTICAL_BUSINESS_RX_MIN_DBM,
-    parse_optical_rx_dbm,
+    evaluate_optical_rx,
 )
 from netconsole.core.optical_severity_engine import (
     classify_optical_freshness,
     compute_optical_severity,
 )
 
-AP_BUSINESS_RX_MIN_DBM = OPTICAL_BUSINESS_RX_MIN_DBM
 
 _AP_OPTICAL_FAILURE_STATUSES = frozenset(
     {
@@ -117,6 +116,8 @@ def project_current_ap_optical_row(
 
 def compute_ap_status(
     fit_ap_row: dict[str, object | None] | None,
+    *,
+    threshold_dbm: float = OPTICAL_BUSINESS_RX_MIN_DBM,
 ) -> str:
     """Compute AP-side optical alarm status real-time from raw data.
 
@@ -149,9 +150,6 @@ def compute_ap_status(
     result = severity_result.severity
     if result in {"no_module", "link_abnormal", "link_down"}:
         return result
-    rx_power = parse_optical_rx_dbm(fit_ap_row.get("rx_power"))
-    if rx_power is not None and rx_power < AP_BUSINESS_RX_MIN_DBM:
-        return "abnormal"
     reported_status = str(
         fit_ap_row.get("optical_alarm_status")
         or fit_ap_row.get("module_status")
@@ -171,19 +169,9 @@ def compute_ap_status(
         "link down": "link_down",
         "link-down": "link_down",
         "链路断开": "link_down",
-        "critical": "abnormal",
-        "严重告警": "abnormal",
-        "alarm": "alarm",
-        "warning": "warning",
-        "abnormal": "abnormal",
-        "功率异常": "abnormal",
     }.get(reported_status)
-    if explicit_status:
-        return explicit_status
-    if rx_power is not None:
-        return "normal"
-    return (
-        "no_light"
-        if result == "no_light" and severity_result.rx_power is not None
-        else "unknown"
-    )
+    return evaluate_optical_rx(
+        fit_ap_row.get("rx_power"),
+        reported_status=explicit_status or "",
+        threshold_dbm=threshold_dbm,
+    ).status

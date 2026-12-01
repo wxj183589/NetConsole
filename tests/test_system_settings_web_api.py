@@ -248,6 +248,7 @@ def test_corrupt_settings_are_not_overwritten_and_return_503(tmp_path: Path) -> 
     paths.settings_path.write_bytes(original)
 
     assert client.get("/api/settings").status_code == 503
+    assert settings_module.read_optical_rx_threshold(paths) == -13.99
     assert paths.settings_path.read_bytes() == original
 
 
@@ -261,6 +262,7 @@ def test_failed_api_save_rolls_back_service_get_and_disk(
         json={
             **initial["values"],
             "theme": "dark",
+            "optical_rx_power_alarm_threshold": -15.0,
             "expected_version": initial["version"],
         },
     ).json()
@@ -275,6 +277,7 @@ def test_failed_api_save_rolls_back_service_get_and_disk(
         json={
             **saved["values"],
             "language": "en_US",
+            "optical_rx_power_alarm_threshold": -14.0,
             "expected_version": saved["version"],
         },
     )
@@ -283,6 +286,7 @@ def test_failed_api_save_rolls_back_service_get_and_disk(
     assert paths.settings_path.read_bytes() == original
     current = client.get("/api/settings").json()
     assert current["values"]["theme"] == "dark"
+    assert current["values"]["optical_rx_power_alarm_threshold"] == -15.0
     assert current["values"]["language"] == "zh_CN"
     assert current["version"] == saved["version"]
 
@@ -339,3 +343,23 @@ def test_packaged_runtime_keeps_settings_but_rejects_feature_configuration(
     ):
         response = client.request(method, path, json=payload)
         assert response.status_code == 404
+
+def test_optical_threshold_defaults_and_persists_across_application_restart(tmp_path: Path) -> None:
+    client, paths = _client(tmp_path)
+    key = settings_module.OPTICAL_RX_THRESHOLD_KEY
+    assert client.get("/api/settings").json()["values"][key] == -13.99
+    paths.settings_path.parent.mkdir(parents=True, exist_ok=True)
+    paths.settings_path.write_text("{}", encoding="utf-8")
+    legacy = client.get("/api/settings").json()
+    assert legacy["values"][key] == legacy["defaults"][key] == -13.99
+    response = client.put("/api/settings", json={**legacy["values"], key: -15, "expected_version": legacy["version"]})
+    assert response.status_code == 200
+    assert json.loads(paths.settings_path.read_text(encoding="utf-8"))[key] == -15
+    restarted, _ = _client(tmp_path)
+    current = restarted.get("/api/settings").json()
+    assert current["values"][key] == -15
+    malformed = restarted.put("/api/settings", json={**current["values"], key: "invalid", "expected_version": current["version"]})
+    assert malformed.status_code == 422
+    restored = restarted.put("/api/settings", json={**current["values"], key: current["defaults"][key], "expected_version": current["version"]})
+    assert restored.status_code == 200
+    assert restored.json()["values"][key] == -13.99
