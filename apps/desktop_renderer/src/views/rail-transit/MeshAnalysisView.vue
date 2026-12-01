@@ -17,6 +17,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowDown, ArrowRight, Delete, Document, Download, FolderOpened, FullScreen, Hide, Lock, MoreFilled, Refresh, Unlock, View, WarningFilled } from '@element-plus/icons-vue'
 import { t } from '../../i18n/runtime'
+import ContextPanel from '../../components/workspace/ContextPanel.vue'
 
 import MeshChannelBusyChart from '../../components/mesh-analysis/MeshChannelBusyChart.vue'
 import MeshRssiChart from '../../components/mesh-analysis/MeshRssiChart.vue'
@@ -205,6 +206,7 @@ const summary = ref<MeshAnalysisSummary | null>(null)
 const sessions = ref<MeshAnalysisSession[]>([])
 const total = ref(0)
 const selected = ref<MeshSessionDetail | null>(null)
+const analysisContextMode = ref<'open' | 'compact' | 'closed'>('closed')
 const meshBusinessScope = ref({ exclude_depot: true, exclude_parking: true })
 const selectedDeleteSessions = ref<MeshAnalysisSession[]>([])
 const summaryExpanded = ref(false)
@@ -4545,6 +4547,7 @@ function exportTimestamp(now = new Date()): string {
       <div class="page-heading__copy">
         <h1>MR 原始 MESH 日志分析</h1>
         <p v-if="selected" class="page-heading__current-log">{{ selected.session.mr_name }} · {{ selected.session.first_sample_time || '—' }} — {{ selected.session.last_sample_time || '—' }}</p>
+        <el-button v-if="selected" link type="primary" :aria-expanded="analysisContextMode === 'open'" @click="analysisContextMode = analysisContextMode === 'open' ? 'closed' : 'open'">{{ t('mesh.analysis_context', '分析上下文') }}</el-button>
         <span class="compact-task-status" role="status">{{ pageLoadingText || '就绪' }}</span>
       </div>
       <div class="jump-actions page-actions--compact"><el-button :loading="importContextLoading" :disabled="!isFeatureEnabled('capability.mesh.import')" @click="openImportDialog">导入原始 MESH 日志</el-button><el-button :loading="localScanLoading" :disabled="!isFeatureEnabled('capability.mesh.import')" @click="scanLocalLogs">扫描本地日志</el-button><el-button :icon="Document" type="primary" :loading="taskLoading" :disabled="!selected || ['missing','unreadable'].includes(selected.session.parsed_status) || !isFeatureEnabled('capability.mesh.report_export')" @click="openReportDialog">生成分析报告</el-button><el-button :loading="loading || detailLoading" @click="refreshAnalysisResults()">刷新结果</el-button><el-dropdown trigger="click"><el-button :icon="MoreFilled">更多</el-button><template #dropdown><el-dropdown-menu><el-dropdown-item v-if="localScanResult" @click="localScanVisible = true">查看扫描结果</el-dropdown-item><el-dropdown-item :disabled="!selected || !selectedSource || selected.session.parsed_status !== 'ready' || !isFeatureEnabled('capability.mesh.report_export')" @click="openLinkExportDialog">导出链路明细</el-dropdown-item><el-dropdown-item :disabled="!selected || !selectedSource || selected.session.parsed_status !== 'ready' || !isFeatureEnabled('capability.mesh.report_export')" @click="exportRawLinks">导出原始链路</el-dropdown-item></el-dropdown-menu></template></el-dropdown></div>
@@ -5161,10 +5164,21 @@ function exportTimestamp(now = new Date()): string {
       </template>
       </MeshPhase11Workbench>
     </div>
+    <ContextPanel v-if="selected" v-model:mode="analysisContextMode" class="analysis-context" :title="t('mesh.analysis_context', '分析上下文')">
+      <el-descriptions :column="1" border>
+        <el-descriptions-item label="MR">{{ selected.session.mr_name || '—' }}</el-descriptions-item>
+        <el-descriptions-item :label="t('mesh.context.first_sample', '首个样本')">{{ selected.session.first_sample_time || '—' }}</el-descriptions-item>
+        <el-descriptions-item :label="t('mesh.context.last_sample', '末个样本')">{{ selected.session.last_sample_time || '—' }}</el-descriptions-item>
+        <el-descriptions-item :label="t('mesh.context.selected_time', '选定时间')">{{ selectedAnalysisTime || '—' }}</el-descriptions-item>
+      </el-descriptions>
+    </ContextPanel>
   </section>
 </template>
 
 <style scoped>
+.mesh-page { position: relative; }
+.analysis-context { position: absolute; inset: 38px 0 auto auto; z-index: 5; width: min(360px, 100%); max-height: min(480px, 75vh); box-shadow: var(--nc-shadow-sidebar); }
+.analysis-context.compact { width: 44px; }
 .report-params-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 14px}
 .source-delete-list{display:flex;max-height:260px;flex-direction:column;gap:8px;overflow:auto}.source-delete-item{display:grid;grid-template-columns:minmax(150px,1.2fr) minmax(120px,1fr) minmax(220px,1.5fr) minmax(180px,1fr);gap:12px;padding:9px 0;border-bottom:1px solid var(--nc-border-light)}.source-delete-item span{color:var(--nc-text-secondary)}.source-delete-options{display:flex;margin:16px 0;flex-direction:column;align-items:stretch;gap:10px}.source-delete-options :deep(.el-radio){height:auto;margin-right:0;padding:10px;border:1px solid var(--nc-border-light);border-radius:6px;white-space:normal}.source-delete-options :deep(.el-radio__label span){display:flex;flex-direction:column;gap:4px}.source-delete-options small{color:var(--nc-text-secondary);line-height:1.5}
 .build-order-modal-meta{display:flex;flex-wrap:wrap;gap:6px 16px;margin-bottom:12px;padding:8px 10px;border:1px solid var(--nc-border-light);background:var(--nc-bg-page);color:var(--nc-text-secondary);font-size:12px;line-height:1.5}.build-order-modal-meta strong{color:var(--nc-text-primary)}.build-order-modal-chart{min-height:220px;margin-top:12px}.build-order-modal-chart h3{margin:0 0 6px;font-size:14px}.build-order-modal-chart :deep(.chart-shell),.build-order-modal-chart :deep(.chart){height:260px;min-height:220px}
