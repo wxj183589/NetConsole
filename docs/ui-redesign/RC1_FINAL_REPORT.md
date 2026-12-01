@@ -47,3 +47,4 @@ DATABASES_REMOVED=0
 - [发布就绪度](RC1_RELEASE_READINESS.md)
 - 批量连接的逐设备表格遗漏健康检查 `FAILED` 显示分支，导致汇总失败时行内显示“等待中”。提交 `68adb89f` 修正状态映射，设备页 52 项和 Vue 类型检查通过。x64 Full Installer 通过清单、SHA 和 packaged smoke 验证，签名状态为 `NotSigned`。从该包提取的 Electron 在独立根复验双设备批次 2/2，逐行显示连接成功与健康检查失败，与汇总一致。证据为 `rc11-final-batch-health.json` 及双分辨率截图。
 - 在隔离 SQLite 样本上运行正式原始链路导出 Worker，用测试钩子在第一行数据写入后发出文件取消信号。Worker 返回退出码 2 和 `cancelled` 事件，清理临时工作簿，源库、原始日志和既有报表字节一致。Python 定向回归 18 项通过。Electron 发起取消及宽窗口查询的后端中断待验。
+- 冻结候选中补充了能返回可识别 Comware 版本的回环夹具。Electron 提交两设备批量刷新，任务 API 记录一项 COMPLETED、一项 FAILED。证据见 `rc11-refresh-version-probe.json`。完整逐设备业务结果与界面汇总对照仍待验。
