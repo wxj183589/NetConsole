@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onMounted, onUnmounted, ref } from 'vue'
+import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import { getAcDeployments, listAcControllers, saveAcDeployments, type AcController, type AcDeployment, type AcDeployments } from '../../api/acManagement'
 import { isFeatureEnabled } from '../../features'
 import { currentAppLocale, t } from '../../i18n/runtime'
@@ -14,6 +15,14 @@ const deploymentQuery = usePageQuery(async (_site: number, signal) => {
 })
 const { busy: loading, initialLoading, error: loadError } = deploymentQuery
 const controllers = computed(() => deploymentQuery.data.value?.controllers ?? [])
+const selectedControllerId = ref('')
+const contextMode = ref<'open' | 'compact' | 'closed'>('closed')
+const selectedController = computed(() => controllers.value.find(row => row.id === selectedControllerId.value))
+
+function showController(row: AcController) {
+  selectedControllerId.value = row.id
+  contextMode.value = 'open'
+}
 const search = ref('')
 const groupFilter = ref('')
 const groupOptions = computed(() => new Map(controllers.value.map(row => [String(row.group_id ?? '__ungrouped__'), groupLabel(row)])))
@@ -79,6 +88,8 @@ function switchSite() {
   deploymentQuery.reset()
   search.value = ''
   groupFilter.value = ''
+  selectedControllerId.value = ''
+  contextMode.value = 'closed'
   deployments.value = null
   editing.value = false
   saving.value = false
@@ -114,12 +125,13 @@ onUnmounted(() => {
         <el-option v-for="[key, label] in groupOptions" :key="key" :value="key" :label="label" />
       </el-select>
     </div>
+    <div class="controller-workspace">
+    <div class="controller-list">
     <el-skeleton v-if="initialLoading" :rows="5" :aria-label="local('正在加载控制器', 'Loading controllers')" />
     <el-table v-else :data="filteredControllers" :aria-busy="loading" row-key="id" height="100%" :empty-text="local('当前局点暂无 AC', 'No controllers in the current site')">
       <el-table-column prop="name" :label="local('控制器', 'Controller')" min-width="160">
         <template #default="{ row }">
-          <RouterLink v-if="isFeatureEnabled('module.devices')" :to="{ name: 'device-detail', params: { deviceId: row.id } }">{{ row.name }}</RouterLink>
-          <span v-else>{{ row.name }}</span>
+          <el-button link type="primary" :aria-pressed="contextMode !== 'closed' && selectedControllerId === row.id" @click="showController(row)">{{ row.name }}</el-button>
         </template>
       </el-table-column>
       <el-table-column prop="management_ip" :label="local('管理 IP', 'Management IP')" min-width="130" />
@@ -133,15 +145,22 @@ onUnmounted(() => {
       <el-table-column v-if="isFeatureEnabled('module.fit_ap')" width="130">
         <template #default="{ row }"><RouterLink :to="{ name: 'ac-fit-aps', query: { ac_id: row.id } }">{{ local('FIT-AP 资源', 'FIT-AP resources') }}</RouterLink></template>
       </el-table-column>
-      <el-table-column type="expand">
-        <template #default="{ row }">
-          <el-descriptions :column="2" border>
-            <el-descriptions-item :label="local('型号', 'Model')">{{ row.model || '—' }}</el-descriptions-item>
-            <el-descriptions-item :label="local('软件版本', 'Software version')">{{ row.software_version || '—' }}</el-descriptions-item>
-          </el-descriptions>
-        </template>
-      </el-table-column>
     </el-table>
+    </div>
+    <ContextPanel v-if="selectedController" v-model:mode="contextMode" kind="device" :title="selectedController.name" class="controller-context">
+      <el-descriptions :column="1" border>
+        <el-descriptions-item :label="local('管理 IP', 'Management IP')">{{ selectedController.management_ip || '—' }}</el-descriptions-item>
+        <el-descriptions-item :label="local('型号', 'Model')">{{ selectedController.model || '—' }}</el-descriptions-item>
+        <el-descriptions-item :label="local('软件版本', 'Software version')">{{ selectedController.software_version || '—' }}</el-descriptions-item>
+        <el-descriptions-item :label="t('device_archive.group', '设备分组')">{{ groupLabel(selectedController) }}</el-descriptions-item>
+        <el-descriptions-item :label="local('登记部署', 'Deployment')">{{ membership.get(selectedController.id)?.name || local('未登记', 'Unassigned') }}</el-descriptions-item>
+      </el-descriptions>
+      <div class="controller-links">
+        <RouterLink v-if="isFeatureEnabled('module.devices')" :to="{ name: 'device-detail', params: { deviceId: selectedController.id } }">{{ local('设备档案', 'Device archive') }}</RouterLink>
+        <RouterLink v-if="isFeatureEnabled('module.fit_ap')" :to="{ name: 'ac-fit-aps', query: { ac_id: selectedController.id } }">{{ local('FIT-AP 资源', 'FIT-AP resources') }}</RouterLink>
+      </div>
+    </ContextPanel>
+    </div>
     <el-dialog v-model="editing" :title="local('登记无线部署关系', 'Wireless deployments')" width="min(840px, 94vw)" destroy-on-close>
       <el-alert v-if="error" :title="error" type="error" :closable="false" />
       <div v-for="(group, index) in draft" :key="index" class="deployment">
@@ -162,6 +181,12 @@ onUnmounted(() => {
 .ac-controllers h1 { margin: 0; }
 .controller-filters { display: flex; flex-wrap: wrap; gap: 8px; }
 .controller-filters > * { width: min(240px, 100%); }
+.controller-workspace { position: relative; display: flex; flex: 1; gap: 12px; min-width: 0; min-height: 0; }
+.controller-list { flex: 1; min-width: 0; min-height: 0; }
+.controller-context { flex: 0 0 min(360px, 33%); }
+.controller-context.compact { flex-basis: 44px; }
+.controller-links { display: flex; flex-wrap: wrap; gap: 12px; padding: 12px; }
+@media (max-width: 1100px) { .controller-context { position: absolute; inset: 0 0 0 auto; width: min(360px, 100%); z-index: 4; } .controller-context.compact { width: 44px; } }
 .deployment { display: grid; gap: 8px; grid-template-columns: 1fr 110px 1.7fr auto; margin-bottom: 8px; }
 @media (max-width: 620px) { .deployment { grid-template-columns: 1fr 1fr; } }
 </style>
