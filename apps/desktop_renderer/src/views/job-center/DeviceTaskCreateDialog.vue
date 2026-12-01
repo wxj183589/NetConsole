@@ -18,9 +18,11 @@ const props = defineProps<{ initialDeviceUuid?: string; initialKind?: DeviceTask
 const emit = defineEmits<{ submitted: [id: string]; scheduled: [] }>()
 const scheduledAt = ref('')
 const upgradeLabEnabled = ref(false)
+const fitApTasks = ref<DeviceTaskKind[]>()
 const configCollectionEnabled = computed(() => isFeatureEnabled('capability.config_collection.fetch'))
 const kinds = computed(() => Object.entries(deviceTaskLabels).filter(
   ([value]) => {
+    if (fitApOnly.value && fitApTasks.value && !fitApTasks.value.includes(value as DeviceTaskKind)) return false
     if (value === 'configuration') return false
     if (value === 'upgrade_lab') return upgradeLabEnabled.value
     if (value === 'backup') return configCollectionEnabled.value
@@ -44,6 +46,14 @@ const targetGroup = ref<TargetGroup | null>(null)
 const deviceGroupFilter = ref('')
 let deviceSearch = ''
 const devices = ref<DeviceListItem[]>([])
+const fitApOnly = computed(() => scope.value === 'devices' && targets.value.length > 0
+  && targets.value.every((id) => devices.value.some((device) => device.device_uuid === id
+    && device.vendor_key === 'h3c' && device.device_type === 'FIT-AP')))
+watch(kinds, (available) => {
+  if (!props.initialKind && !available.some(([value]) => value === kind.value) && available.length) {
+    kind.value = available[0][0] as DeviceTaskKind
+  }
+})
 const groups = ref<DeviceGroup[]>([])
 const labels = new Map<string, DeviceListItem>()
 const source = ref('display transceiver diagnosis interface {{ interface }}')
@@ -236,7 +246,10 @@ watch(open, (visible) => {
   if (!visible) return
   dialogSite.value = activeSiteContext.value?.siteId || ''
   void getDeviceTaskCapabilities().then(
-    (capabilities) => { upgradeLabEnabled.value = capabilities.upgrade_lab },
+    (capabilities) => {
+      upgradeLabEnabled.value = capabilities.upgrade_lab
+      fitApTasks.value = capabilities.fit_ap_tasks
+    },
     () => { upgradeLabEnabled.value = false },
   )
   targets.value = props.initialDeviceUuid ? [props.initialDeviceUuid] : []

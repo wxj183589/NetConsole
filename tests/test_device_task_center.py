@@ -344,6 +344,43 @@ def test_device_task_records_cli_rejection_in_device_result(runtime, monkeypatch
     assert all(command in item["message"] for command in rejected)
 
 
+def test_fit_ap_uses_telnet_and_role_specific_commands(runtime, monkeypatch):
+    client, adapter, _, _ = runtime
+    paths = client.app.state.device_task_application_service.paths
+    device = DeviceRepository(Database(paths.site_db_path("demo"))).create(Device(
+        name="FIT AP", primary_address="192.0.2.4", device_type="FIT-AP",
+        ssh_enabled=1, telnet_enabled=1,
+    ))
+    attempted = []
+
+    def connect(target_device, execute, **_kwargs):
+        assert target_device.device_type == "FIT-AP"
+        assert target_device.ssh_enabled == 0
+        assert target_device.telnet_enabled == 1
+        return execute(None, SimpleNamespace(encoding="utf-8"))
+
+    def send(_connection, command, **_kwargs):
+        attempted.append(command)
+        return SimpleNamespace(output="H3C Comware Software, Version 7.1.064, Release 7165")
+
+    monkeypatch.setattr(device_task_service, "run_netmiko_with_retry", connect)
+    monkeypatch.setattr(device_task_service, "safe_send_command_with_paging", send)
+
+    for kind, status in (("diagnostic", "success"), ("wireless", "skipped")):
+        response = client.post("/device-operations/tasks", json={
+            "kind": kind, "device_uuids": [device.device_uuid],
+        })
+        assert response.status_code == 202
+        job = adapter.jobs[response.json()["task_id"]]
+        item = get_handler(job.task_type)(JobContext.from_job(job))["items"][0]
+        assert (item["device_uuid"], item["device_role"], item["status"]) == (
+            device.device_uuid, "fit_ap", status,
+        )
+        adapter.complete(job.job_id, {"items": [item]})
+
+    assert attempted == ["display version", "display interface brief"]
+
+
 def test_collection_preserves_ordered_attempts_when_session_breaks(runtime, monkeypatch):
     client, _, device, _ = runtime
     service = client.app.state.device_task_application_service

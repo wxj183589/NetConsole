@@ -47,7 +47,7 @@ _DEVICE_VENDOR_ALIASES = {
     "other": "other",
     "其他": "other",
 }
-DEVICE_TYPES = ("AC", "SW", "FW", "Route", "Cloud-AP", "FAT-AP", "MR", "Other")
+DEVICE_TYPES = ("AC", "SW", "FW", "Route", "Cloud-AP", "FIT-AP", "FAT-AP", "MR", "Other")
 
 DEVICE_CATEGORY_NETWORK = "NETWORK"
 DEVICE_TYPE_CATEGORY = {
@@ -314,8 +314,6 @@ class Device:
             kwargs["password"] = kwargs.get("ssh_password") or kwargs.get("telnet_password")
         if "port" not in kwargs:
             kwargs["port"] = kwargs.get("ssh_port") or kwargs.get("telnet_port") or 22
-        if kwargs.get("device_type") == "FIT-AP":
-            kwargs["device_type"] = "Cloud-AP"
         if "device_vendor" in kwargs:
             kwargs["device_vendor"] = normalize_device_vendor_text(kwargs["device_vendor"])
         if "project_phase" in kwargs:

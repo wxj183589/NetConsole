@@ -100,7 +100,7 @@ def test_desktop_uvicorn_shutdown_reports_connection_and_task_drain(
 
 
 @pytest.mark.parametrize("state", [State.OPEN, State.CLOSING, State.CLOSED])
-def test_desktop_websocket_shutdown_closes_transport_during_peer_close(state) -> None:
+def test_desktop_websocket_shutdown_closes_transport_during_peer_close(state, capsys) -> None:
     async def exercise() -> None:
         closed = []
         writes = []
@@ -116,6 +116,14 @@ def test_desktop_websocket_shutdown_closes_transport_during_peer_close(state) ->
         assert protocol.queue.get_nowait() == {"type": "websocket.disconnect", "code": 1012}
 
     asyncio.run(exercise())
+    records = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if "shutdown_component" in line
+    ]
+
+    assert [record["status"] for record in records] == ["STOP_REQUESTED", "STOPPED"]
+    assert all(record["component_name"] == "uvicorn_websocket_connection" for record in records)
 
 
 def test_desktop_websocket_reports_transport_loss_before_peer_close() -> None:

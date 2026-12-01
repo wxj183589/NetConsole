@@ -9,6 +9,7 @@ from threading import Event
 from typing import Any, Literal
 from urllib.parse import urlparse
 
+from anyio import CancelScope
 from fastapi import (
     APIRouter,
     File,
@@ -18,7 +19,6 @@ from fastapi import (
     Request,
     UploadFile,
     WebSocket,
-    WebSocketDisconnect,
 )
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
@@ -1406,17 +1406,15 @@ async def terminal_websocket(websocket: WebSocket, session_id: str) -> None:
     sender = asyncio.create_task(send_messages())
     receiver = asyncio.create_task(receive_messages())
     try:
-        done, pending = await asyncio.wait(
-            {sender, receiver},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*done, *pending, return_exceptions=True)
-    except (WebSocketDisconnect, asyncio.CancelledError):
+        await asyncio.wait({sender, receiver}, return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
         pass
     finally:
+        sender.cancel()
+        receiver.cancel()
         session.unsubscribe(listener)
+        with CancelScope(shield=True):
+            await asyncio.gather(sender, receiver, return_exceptions=True)
 
 
 __all__ = ["router", "ws_router"]

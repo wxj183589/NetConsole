@@ -90,6 +90,12 @@ _COMMANDS = {
     "lldp": ("display lldp neighbor-information list", "display lldp neighbor-information verbose"),
     "version": ("display version",),
 }
+FIT_AP_TASK_COMMANDS = {
+    "version": ("display version",),
+    "diagnostic": ("display version", "display interface brief"),
+    "configuration": (),
+    "backup": (),
+}
 _MAX_TARGETS = 64
 
 
@@ -536,17 +542,30 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
             vendor=device.vendor_key, device_type=device.device_type, software_version=stored.get("software_version"),
         )
         allowed_roles = context.params.get("template", {}).get("device_roles", [])
+        if device.device_type == "FIT-AP":
+            item["device_role"] = "fit_ap"
         if kind == "config_generate":
+            if device.device_type == "FIT-AP":
+                return {**item, "status": "skipped", "message": "配置生成不适用于 FIT-AP"}
             if device.vendor_key != "h3c" or platform.platform != "comware":
                 return {**item, "status": "skipped", "message": "配置模板仅适用于 H3C Comware 设备"}
             if allowed_roles and platform.role not in allowed_roles:
                 return {**item, "status": "skipped", "message": "设备类型不在模板适用范围内"}
             return {**item, "status": "success"}
-        support = resolve_device_collection_support(
-            device, DEVICE_INVENTORY_OPERATION_ID, platform_facts=platform, paths=context.paths,
-        )
-        if not support.supported or device.vendor_key != "h3c":
-            return {**item, "status": "skipped", "message": support.reason_message or "当前任务仅支持 H3C 设备"}
+        task_commands = commands
+        if device.device_type == "FIT-AP":
+            if device.vendor_key != "h3c" or kind not in FIT_AP_TASK_COMMANDS:
+                return {**item, "status": "skipped", "message": "当前任务不适用于 FIT-AP"}
+            if not device.telnet_enabled and str(device.protocol or "").casefold() != "telnet":
+                return {**item, "status": "skipped", "message": "FIT-AP 未配置 Telnet"}
+            device = replace(device, ssh_enabled=0)
+            task_commands = FIT_AP_TASK_COMMANDS[kind]
+        else:
+            support = resolve_device_collection_support(
+                device, DEVICE_INVENTORY_OPERATION_ID, platform_facts=platform, paths=context.paths,
+            )
+            if not support.supported or device.vendor_key != "h3c":
+                return {**item, "status": "skipped", "message": support.reason_message or "当前任务仅支持 H3C 设备"}
         if kind in {"optical", "lldp"} and platform.role != "switch":
             return {**item, "status": "skipped", "message": "该采集面向交换机"}
         if kind in {"wireless", "mesh"} and platform.role != "wireless_controller":
@@ -555,7 +574,7 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
             return {**item, "status": "skipped", "message": "设备类型不在模板适用范围内"}
         started = monotonic()
         try:
-            result = _collect_device(context, site, kind, device, facts, commands)
+            result = _collect_device(context, site, kind, device, facts, task_commands)
             return {**item, **result, "elapsed_ms": round((monotonic() - started) * 1000)}
         except BackgroundTaskCancelled:
             raise
@@ -689,7 +708,7 @@ def _collect_device(
     failures = []
     for command, response in responses:
         output = redact_web_task_text(sanitize_sensitive_text(response, device))[:4096]
-        rejected = device_cli_output_is_unsupported(device, response) or any(
+        rejected = (device.device_type != "FIT-AP" and device_cli_output_is_unsupported(device, response)) or any(
             line.strip().casefold().startswith(CLI_FAILURE_MARKERS) for line in response.splitlines()
         )
         if rejected:

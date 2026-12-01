@@ -14,6 +14,7 @@ from netconsole.services.device_task_service import (
     DeviceTaskReference,
     DeviceTaskRequest,
     DeviceTaskSchedule,
+    FIT_AP_TASK_COMMANDS,
     upgrade_lab_enabled,
 )
 from netconsole.services.h3c_command_template import (
@@ -61,8 +62,11 @@ def target_organizations(request: Request) -> list[dict[str, str]]:
 
 
 @router.get("/capabilities", dependencies=[Depends(require_feature("module.devices"))])
-def device_task_capabilities() -> dict[str, bool]:
-    return {"upgrade_lab": upgrade_lab_enabled()}
+def device_task_capabilities() -> dict[str, bool | list[str]]:
+    return {
+        "upgrade_lab": upgrade_lab_enabled(),
+        "fit_ap_tasks": list(FIT_AP_TASK_COMMANDS),
+    }
 
 
 @router.post("/templates/preview", response_model=CommandTemplatePreview)

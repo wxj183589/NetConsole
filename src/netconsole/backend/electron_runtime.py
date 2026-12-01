@@ -47,14 +47,61 @@ class _DesktopWebSocketProtocol(WebSocketsSansIOProtocol):
         await super().send(message)
 
     def shutdown(self) -> None:
+        started = perf_counter()
+        requested_at = getattr(getattr(self.app, "state", None), "shutdown_requested_at", None)
+        phase = f"protocol_close_{id(self):x}"
+        _emit_shutdown_component(
+            sys.stdout,
+            "uvicorn_websocket_connection",
+            "STOP_REQUESTED",
+            phase,
+            requested_at=requested_at,
+            active_tasks=len(self.tasks),
+            active_connections=len(self.connections),
+            started_at=started,
+        )
         try:
             super().shutdown()
         except InvalidState:
             # The renderer can start the close handshake before Uvicorn's
             # shutdown sweep. A second close frame must not abort lifespan.
             if self.conn.state not in (State.CLOSING, State.CLOSED):
+                _emit_shutdown_component(
+                    sys.stdout,
+                    "uvicorn_websocket_connection",
+                    "FAILED",
+                    phase,
+                    requested_at=requested_at,
+                    active_tasks=len(self.tasks),
+                    active_connections=len(self.connections),
+                    failure_reason="InvalidState",
+                    started_at=started,
+                )
                 raise
             self.transport.close()
+        except BaseException as exc:
+            _emit_shutdown_component(
+                sys.stdout,
+                "uvicorn_websocket_connection",
+                "FAILED",
+                phase,
+                requested_at=requested_at,
+                active_tasks=len(self.tasks),
+                active_connections=len(self.connections),
+                failure_reason=exc.__class__.__name__,
+                started_at=started,
+            )
+            raise
+        _emit_shutdown_component(
+            sys.stdout,
+            "uvicorn_websocket_connection",
+            "STOPPED",
+            phase,
+            requested_at=requested_at,
+            active_tasks=len(self.tasks),
+            active_connections=len(self.connections),
+            started_at=started,
+        )
 
 
 def data_environment(data_root):

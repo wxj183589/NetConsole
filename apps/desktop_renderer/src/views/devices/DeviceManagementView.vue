@@ -1069,6 +1069,10 @@ function currentDeviceWriteValues(): DeviceWriteRequest | null {
 
 function onWriteRoleChange(): void {
   writeForm.device_type = writeForm.device_role
+  if (writeForm.device_role === 'FIT-AP') {
+    writeForm.ssh_enabled = false
+    writeForm.telnet_enabled = true
+  }
 }
 
 function onSelectionChange(rows: DeviceListItem[]): void {

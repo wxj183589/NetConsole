@@ -163,7 +163,7 @@ function submit(): void {
         </el-form-item>
         <el-form-item label="设备类型">
           <el-select v-model="form.device_type">
-            <el-option v-for="value in ['SW', 'AC', 'FW', 'Route', 'Cloud-AP', 'FAT-AP', 'MR', 'Other']" :key="value" :value="value" :label="value" />
+            <el-option v-for="value in ['SW', 'AC', 'FW', 'Route', 'Cloud-AP', 'FIT-AP', 'FAT-AP', 'MR', 'Other']" :key="value" :value="value" :label="value" />
           </el-select>
         </el-form-item>
         <el-form-item label="备注" class="is-wide">
