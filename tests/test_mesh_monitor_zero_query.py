@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import pytest
 
+import netconsole.parsers.mesh_log_parser as parser_module
 from netconsole.services.rail_transit.mesh_analysis_query_service import (
-    MeshAnalysisQueryError, MeshAnalysisQueryService, _zero_window,
+    MeshAnalysisQueryError, MeshAnalysisQueryService, MeshChartQueryCancelled, _zero_window,
 )
 from tests.support.mesh_analysis_test_support import EmptyBaseQuery, create_mesh_analysis_fixture
 
@@ -69,6 +70,36 @@ def test_zero_cache_invalidates_changed_raw_and_is_bounded(data):
     assert _zero_window.cache_info().currsize <= 4
     raw.write_text("[1] 2026/07/14 10:00:00.500\n" + ZERO + "\n", encoding="utf-8")
     assert service.list_link_details("demo", session, include_zero=True).zero_link_count == 1
+
+
+def test_cancelled_zero_scan_does_not_cache_partial_observations(data, monkeypatch):
+    service, session, protected = data
+    before = [fingerprint(path) for path in protected]
+    read_lines = parser_module._iter_decoded_lines
+    lines_seen = []
+
+    def record_lines(path):
+        for line in read_lines(path):
+            lines_seen.append(line[0])
+            yield line
+
+    monkeypatch.setattr(parser_module, "_iter_decoded_lines", record_lines)
+    options = {
+        "raw_samples": True,
+        "include_zero": True,
+        "time_from": "2026-07-14 10:00:00.000",
+        "time_to": "2026-07-14 10:00:02.000",
+    }
+    with pytest.raises(MeshChartQueryCancelled):
+        service.list_link_details(
+            "demo", session, **options, should_cancel=lambda: len(lines_seen) >= 3
+        )
+    assert lines_seen == [1, 2, 3]
+
+    for _ in range(2):
+        assert service.list_link_details("demo", session, **options).zero_link_count == 2
+    assert lines_seen == [1, 2, 3, 1, 2, 3, 4]
+    assert [fingerprint(path) for path in protected] == before
 
 
 @pytest.mark.parametrize("peer", ["00:00:00:00:00:1f", "0000-0000-001f", "00000000001f"])

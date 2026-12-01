@@ -51,3 +51,4 @@ DATABASES_REMOVED=0
 - 冻结候选中补充了能返回可识别 Comware 版本的回环夹具。Electron 提交两设备批量刷新，任务 API 记录一项 COMPLETED、一项 FAILED。证据见 `rc11-refresh-version-probe.json`。完整逐设备业务结果与界面汇总对照仍待验。
 - `68adb89f` 的 Electron 经原生文件对话框加载两行 CSV，按主 IP 匹配并提交批量编辑。预检显示更新 2、失败 0、冲突 0。API 按两个原有 UUID 读回改后的备注。后续冻结候选 `1b7046ee` 包含 MESH 查询断开取消改动，已独立重新构建并通过 packaged smoke 和制品哈希验证。
 - 源码 Electron 使用四条合成链路记录打开 AP-01 历史采样。界面显示两条采样，网络跟踪确认该流程读取 `/links?raw_samples=true`。随后在此入口接入取消，覆盖 SQLite 查询和图表记录构建。原始采样、LinkCnt=0、最近采样与 API 定向回归 42 项通过。冷缓存下已经开始的 LinkCnt=0 原始扫描、Electron 实际断开时延和包含该入口改动的候选包仍待验。截图和运行记录为 `rc11-peer-source-*.png` 与 `rc11-peer-source.json`。
+- 冷缓存下的 LinkCnt=0 原始扫描现可在逐行读取时取消。用隔离源验证完成前的部分观测不会进入缓存，重新读取取得完整观测并可重复命中缓存。解析、零链路和原始采样定向测试 95 项通过。

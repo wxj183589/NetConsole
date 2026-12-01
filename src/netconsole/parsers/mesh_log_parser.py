@@ -96,10 +96,14 @@ class MeshLogParser:
             return False
         return False
 
-    def iter_zero_observations(self, path: Path) -> Iterable[MeshLogRecord]:
+    def iter_zero_observations(
+        self, path: Path, *, check_cancel: Callable[[], None] | None = None
+    ) -> Iterable[MeshLogRecord]:
         """Read discarded zero slots without changing persisted valid-link semantics."""
         radio, sample_time, tag = None, None, None
         for line_number, start, end, line in _iter_decoded_lines(path):
+            if check_cancel is not None:
+                check_cancel()
             raw = line.rstrip("\r\n")
             stripped = raw.strip()
             match = TIMESTAMP_RE.match(stripped)

@@ -13,6 +13,7 @@ from time import perf_counter
 from bisect import bisect_right
 from collections import defaultdict
 from contextlib import closing
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -121,13 +122,25 @@ _RAW_SAMPLE_VERSION = "mesh-raw-v1"
 _DERIVED_METRIC_VERSION = "mesh-derived-v1"
 LOGGER = logging.getLogger(__name__)
 _ZERO_READ_LOCK = RLock()
+# A request can abort a cache miss without adding its callback to the file cache key.
+_ZERO_SCAN_CANCEL: ContextVar[Callable[[], bool] | None] = ContextVar(
+    "mesh_zero_scan_cancel", default=None
+)
 
 
 @lru_cache(maxsize=4)
 def _zero_window(path: str, modified: int, size: int, start: str, end: str, radio: int | None):
     # The file identity invalidates cached observations without touching archived logs.
+    should_cancel = _ZERO_SCAN_CANCEL.get()
+
+    def check_cancel() -> None:
+        if should_cancel is not None and should_cancel():
+            raise MeshChartQueryCancelled
+
     rows = []
-    for record in MeshLogParser().iter_zero_observations(Path(path)):
+    for record in MeshLogParser().iter_zero_observations(
+        Path(path), check_cancel=check_cancel if should_cancel is not None else None
+    ):
         stamp = record.sample_time.isoformat(sep=" ", timespec="milliseconds")
         if (start and stamp < start) or (end and stamp > end) or (radio is not None and record.radio != radio):
             continue
@@ -1185,7 +1198,11 @@ class MeshAnalysisQueryService:
                 with _ZERO_READ_LOCK:
                     if should_cancel is not None and should_cancel():
                         raise MeshChartQueryCancelled
-                    observations = _zero_window(str(context.raw_path), stat.st_mtime_ns, stat.st_size, time_from, time_to, radio)
+                    cancel_scope = _ZERO_SCAN_CANCEL.set(should_cancel)
+                    try:
+                        observations = _zero_window(str(context.raw_path), stat.st_mtime_ns, stat.st_size, time_from, time_to, radio)
+                    finally:
+                        _ZERO_SCAN_CANCEL.reset(cancel_scope)
                 for record in observations:
                     if should_cancel is not None and should_cancel():
                         raise MeshChartQueryCancelled
