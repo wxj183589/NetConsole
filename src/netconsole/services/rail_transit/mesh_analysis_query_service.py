@@ -5659,7 +5659,8 @@ class MeshAnalysisQueryService:
 
     @staticmethod
     def _chart_rows_in_window(value: object, time_from: str, time_to: str) -> list[dict[str, Any]]:
-        rows = [dict(row) for row in (value or []) if isinstance(row, dict)]
+        # Chart builders read rows and can reorder the filtered list independently.
+        rows = [row for row in (value or []) if isinstance(row, dict)]
         if time_from:
             rows = [row for row in rows if str(row.get("sample_time") or "") >= time_from]
         if time_to:
