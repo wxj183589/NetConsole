@@ -10,6 +10,6 @@
 | UI-5 | PARTIAL | 任务列表、运行日志入口及按任务定位日志已集成。[阶段报告](PHASE_UI_5_REPORT.md) |
 | UI-6 | PARTIAL | 实时工作台、归档回放与车载 MR 的导航已验证。[阶段报告](PHASE_UI_6_REPORT.md) |
 | UI-7 | PARTIAL | 日志与维护子标签接入工作区路由。[阶段报告](PHASE_UI_7_REPORT.md) |
-| UI-8 | 待启动 | 按[总计划](UI_REDESIGN_MASTER_PLAN.md)推进 |
+| UI-8 | PARTIAL | 12 个代表性路由、上下文面板键盘状态、双分辨率和单屏窗口验证。[阶段报告](PHASE_UI_8_REPORT.md) |
 
 未通过验收项见[问题记录](UI_REDESIGN_ISSUES.md)，用例与证据见[回归矩阵](UI_REDESIGN_REGRESSION_MATRIX.md)。

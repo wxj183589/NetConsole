@@ -1,6 +1,18 @@
 # 工作台回归矩阵
 
-最新本轮证据见[阶段报告](PHASE_UI_1_REPORT.md)。此前轮次结果保留如下。
+最新阶段证据见[工作台迁移进度](UI_REDESIGN_PROGRESS.md)。自动化、隔离实机与现场验收分别记录。
+
+| 阶段 | 本轮回归 | Electron 验收 |
+| --- | --- | --- |
+| UI-2 | Renderer 56、Python 177、Electron 5 | 删除提示、分组移动、凭据保存与查看、SSH 回环交互、CSV API。其余业务组合 PARTIAL |
+| UI-3 | Renderer 37、Python 32 | AC 上下文、FIT-AP 跳转和四种部署模式。现场无线组合 PARTIAL |
+| UI-4 | Renderer 70、Python 14 | 存量 MESH 会话与分析上下文。指标组合及百万级样本 PARTIAL |
+| UI-5 | Renderer 36、Python 49 | 从任务定位日志。任务类型和审计组合 PARTIAL |
+| UI-6 | Renderer 64、Python 46 | 地面值守、归档与车载 MR 导航。实时采集组合 PARTIAL |
+| UI-7 | Renderer 22 | 开源许可与关于的路由恢复。其余业务页面 PARTIAL |
+| UI-8 | Renderer 7、Electron 16 | 12 个代表路由、面板焦点、双分辨率与单屏最大化还原。跨屏与长时运行 PARTIAL |
+
+此前轮次证据保留如下。
 
 | 范围 | 最新状态 | 验证 |
 | --- | --- | --- |
