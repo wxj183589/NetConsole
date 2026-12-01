@@ -6,6 +6,7 @@ import io
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterable
 
@@ -240,7 +241,7 @@ class MeshLogParser:
         if current_sample_time is None or current_radio is None:
             issues.append(ParseIssue(str(path), line_number, "缺少采样时间", "记录行前没有有效采样时间", raw_line))
             return None, issues
-        parts = re.split(r"\s+", stripped)
+        parts = stripped.split()
         if len(parts) < MIN_RECORD_FIELDS:
             issues.append(ParseIssue(str(path), line_number, "字段数量不足", f"字段数量不足：{len(parts)}", raw_line))
             return None, issues
@@ -361,6 +362,9 @@ def filter_invalid_link_count_snapshots(
     records: list[MeshLogRecord],
 ) -> tuple[list[MeshLogRecord], list[ParseIssue], int, set[tuple[str, int]]]:
     """从链路事实层移除主链 LinkCnt=0 的整个采样快照。"""
+
+    if all(record.link_count != 0 for record in records):
+        return records.copy(), [], 0, set()
 
     by_snapshot: dict[tuple[str, int, datetime, str], list[MeshLogRecord]] = {}
     for record in records:
@@ -699,6 +703,7 @@ def _parse_sample_time(date_text: str, time_text: str) -> datetime:
     return _parse_datetime(date_text, time_text) or datetime.strptime(f"{date_text} {time_text}", "%Y/%m/%d %H:%M:%S")
 
 
+@lru_cache(maxsize=4096)
 def _parse_datetime(date_text: str, time_text: str) -> datetime | None:
     text = f"{date_text.replace('-', '/')} {time_text}"
     for fmt in ("%Y/%m/%d %H:%M:%S.%f", "%Y/%m/%d %H:%M:%S"):
