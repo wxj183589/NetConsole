@@ -2144,6 +2144,11 @@ function deviceListErrorMessage(cause: unknown): string {
         </template>
       </el-dropdown>
       <span v-if="batchRefreshSubmitting">{{ batchRefreshProgressText || `正在更新 0/${batchRefreshTargetCount} 台设备` }}</span>
+      <el-button
+        v-if="batchRefresh && isFeatureEnabled('capability.devices.collect')"
+        data-testid="batch-refresh-results"
+        @click="batchRefreshDetailsVisible = true"
+      >批量更新结果</el-button>
     </div>
     <div class="content-card filters filters--compact">
       <div class="filter-core-row">

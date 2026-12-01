@@ -284,12 +284,12 @@ function task(overrides: Record<string, unknown> = {}): Record<string, unknown> 
   }
 }
 
-async function renderView(healthTableStub = false): Promise<VueWrapper> {
+async function renderView(stubDataTable = false): Promise<VueWrapper> {
   const wrapper = mount(DeviceManagementView, {
     attachTo: document.body,
     global: {
       directives: { loading: () => undefined },
-      stubs: healthTableStub ? { ...elementStubs, NcDataTable: tableStub } : elementStubs,
+      stubs: stubDataTable ? { ...elementStubs, NcDataTable: tableStub } : elementStubs,
     },
   })
   await flushPromises()
@@ -443,6 +443,9 @@ const tableStub = defineComponent({
       slots.default?.(),
       attrs['table-id'] === 'device-connection-health-check-results'
         ? h('div', { 'data-testid': 'health-status-cells' }, props.data.flatMap((row) => slots['cell-health_status']?.({ row }) ?? []))
+        : null,
+      attrs['table-id'] === 'device-batch-refresh-results'
+        ? h('div', { 'data-testid': 'batch-refresh-status-cells' }, props.data.flatMap((row) => slots['cell-status']?.({ row }) ?? []))
         : null,
     ])
   },
@@ -1230,7 +1233,7 @@ describe('DeviceManagementView mounted interactions', () => {
     })
     const secondRow = { ...listItem, device_uuid: 'device-2', name: 'MR3' }
     mocks.listDevices.mockResolvedValue({ items: [listItem, secondRow], groups: [{ id: 1, name: '车载 MR' }], total: 2, page: 1, page_size: 50, total_pages: 1 })
-    const wrapper = await renderView()
+    const wrapper = await renderView(true)
 
     await wrapper.get('[data-testid="select-first-device"]').trigger('click')
     const batchButton = wrapper.get('[data-testid="batch-refresh-details"]')
@@ -1274,6 +1277,10 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(mocks.messages.success).toHaveBeenCalledTimes(1)
     expect((batchButton.element as HTMLButtonElement).disabled).toBe(false)
     expect(wrapper.text()).toContain('已选 2 台')
+    expect(wrapper.find('[data-testid="batch-refresh-status-cells"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="batch-refresh-results"]').trigger('click')
+    expect(wrapper.get('.batch-refresh-summary').text()).toBe('批量更新完成：成功 1，部分成功 0，失败 0，跳过 0，取消 0')
+    expect(wrapper.get('[data-testid="batch-refresh-status-cells"]').text()).toBe('成功')
     wrapper.unmount()
   })
 
