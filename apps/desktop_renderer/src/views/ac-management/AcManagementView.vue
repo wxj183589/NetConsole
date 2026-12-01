@@ -526,6 +526,13 @@ async function nextConfigMatch(): Promise<void> {
   document.querySelector(`[data-config-line="${matchingLines.value[currentMatch.value]}"]`)?.scrollIntoView({ block: 'center' })
 }
 
+function utilization(value?: string): number | undefined {
+  const text = value?.trim()
+  if (!text || !/^\d+(\.\d+)?\s*%?$/.test(text)) return undefined
+  const percent = Number.parseFloat(text)
+  return percent <= 100 ? percent : undefined
+}
+
 function display(value: unknown): string {
   return value === null || value === undefined || value === '' ? '--' : String(value)
 }
@@ -817,8 +824,12 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
       <el-descriptions v-if="acDetailsExpanded" :column="4" border class="ac-info-details">
         <el-descriptions-item label="AC 型号">{{ display(store.activeAc.model) }}</el-descriptions-item>
         <el-descriptions-item label="软件版本">{{ display(store.activeAc.software_version) }}</el-descriptions-item>
-        <el-descriptions-item label="CPU 使用率">{{ display(store.activeAc.cpu_usage) }}</el-descriptions-item>
-        <el-descriptions-item label="内存使用率">{{ display(store.activeAc.memory_usage) }}</el-descriptions-item>
+        <el-descriptions-item label="CPU 使用率">
+          <div class="ac-utilization"><meter v-if="utilization(store.activeAc.cpu_usage) !== undefined" :value="utilization(store.activeAc.cpu_usage)" max="100" aria-label="CPU 使用率" /><span>{{ display(store.activeAc.cpu_usage) }}</span></div>
+        </el-descriptions-item>
+        <el-descriptions-item label="内存使用率">
+          <div class="ac-utilization"><meter v-if="utilization(store.activeAc.memory_usage) !== undefined" :value="utilization(store.activeAc.memory_usage)" max="100" aria-label="内存使用率" /><span>{{ display(store.activeAc.memory_usage) }}</span></div>
+        </el-descriptions-item>
         <el-descriptions-item label="管理地址">{{ display(store.activeAc.management_ip) }}</el-descriptions-item>
         <el-descriptions-item label="HTTPS 端口">{{ display(store.activeAc.https_port) }}</el-descriptions-item>
       </el-descriptions>
@@ -1151,6 +1162,9 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
 <style scoped>
 .ac-management { width: 100%; max-width: none; margin: 0; }
 .ac-management { position: relative; }
+.ac-utilization { display: flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
+.ac-utilization meter { width: 90px; }
+.ac-utilization meter::-webkit-meter-optimum-value { background: var(--nc-info); }
 .ap-context { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; width: min(360px, 100%); box-shadow: var(--nc-shadow-sidebar); }
 .ap-context.compact { width: 48px; }
 .ap-context-body { padding: 12px; overflow-wrap: anywhere; }
