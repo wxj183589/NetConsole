@@ -284,12 +284,12 @@ function task(overrides: Record<string, unknown> = {}): Record<string, unknown> 
   }
 }
 
-async function renderView(): Promise<VueWrapper> {
+async function renderView(healthTableStub = false): Promise<VueWrapper> {
   const wrapper = mount(DeviceManagementView, {
     attachTo: document.body,
     global: {
       directives: { loading: () => undefined },
-      stubs: elementStubs,
+      stubs: healthTableStub ? { ...elementStubs, NcDataTable: tableStub } : elementStubs,
     },
   })
   await flushPromises()
@@ -431,7 +431,7 @@ const tableStub = defineComponent({
   inheritAttrs: false,
   props: { data: { type: Array, default: () => [] } },
   emits: ['selection-change'],
-  setup(props, { emit, expose, slots }) {
+  setup(props, { attrs, emit, expose, slots }) {
     expose({ clearSelection: vi.fn(), toggleRowSelection: vi.fn() })
     return () => h('div', [
       props.data.length
@@ -441,6 +441,9 @@ const tableStub = defineComponent({
         ? h('button', { 'data-testid': 'select-second-device', onClick: () => emit('selection-change', [props.data[1]]) }, '选择第二台设备')
         : null,
       slots.default?.(),
+      attrs['table-id'] === 'device-connection-health-check-results'
+        ? h('div', { 'data-testid': 'health-status-cells' }, props.data.flatMap((row) => slots['cell-health_status']?.({ row }) ?? []))
+        : null,
     ])
   },
 })
@@ -790,6 +793,29 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(wrapper.text()).toContain('系统运行时间')
     expect(wrapper.text()).toContain('3 days')
     expect(testButton!.attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('shows a failed health check separately from a successful connection', async () => {
+    vi.useFakeTimers()
+    const completed = await mocks.getDeviceConnectionHealthCheck()
+    mocks.getDeviceConnectionHealthCheck.mockResolvedValueOnce({
+      ...completed,
+      summary: { ...completed.summary, health_success: 0, health_failed: 1 },
+      items: [{ ...completed.items[0], health_status: 'FAILED' }],
+    })
+    const wrapper = await renderView(true)
+    await wrapper.get('[data-testid="select-first-device"]').trigger('click')
+    const testButton = wrapper.findAll('button').find((button) => button.text() === '测试连接')
+    await testButton!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="health-status-cells"]').text()).toBe('等待中')
+
+    await vi.advanceTimersByTimeAsync(800)
+    await flushPromises()
+    expect(wrapper.text()).toContain('连接成功 1')
+    expect(wrapper.text()).toContain('健康失败 1')
+    expect(wrapper.get('[data-testid="health-status-cells"]').text()).toBe('失败')
     wrapper.unmount()
   })
 
