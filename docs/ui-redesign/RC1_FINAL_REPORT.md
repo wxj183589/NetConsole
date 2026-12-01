@@ -1,6 +1,6 @@
 # RC-1 发布评估
 
-**BLOCKED，暂不正式发布。** 基线 `15cd9679`。Windows x64 冻结候选 `68adb89f` 已通过解包 smoke。人级任务审计、八小时综合稳定性及独立 Windows 安装验收尚未完成。[逐项验收](RC1_ACCEPTANCE_MATRIX.md) · [契约和限制](RC1_ISSUES.md)
+**BLOCKED，暂不正式发布。** 基线 `15cd9679`。连续八小时综合稳定性及独立 Windows 安装验收尚未完成。[逐项验收](RC1_ACCEPTANCE_MATRIX.md) · [契约和限制](RC1_ISSUES.md)
 
 ## 本轮证据
 
@@ -52,3 +52,5 @@ DATABASES_REMOVED=0
 - `68adb89f` 的 Electron 经原生文件对话框加载两行 CSV，按主 IP 匹配并提交批量编辑。预检显示更新 2、失败 0、冲突 0。API 按两个原有 UUID 读回改后的备注。后续冻结候选 `1b7046ee` 包含 MESH 查询断开取消改动，已独立重新构建并通过 packaged smoke 和制品哈希验证。
 - 源码 Electron 使用四条合成链路记录打开 AP-01 历史采样。界面显示两条采样，网络跟踪确认该流程读取 `/links?raw_samples=true`。随后在此入口接入取消，覆盖 SQLite 查询和图表记录构建。原始采样、LinkCnt=0、最近采样与 API 定向回归 42 项通过。冷缓存下已经开始的 LinkCnt=0 原始扫描、Electron 实际断开时延和包含该入口改动的候选包仍待验。截图和运行记录为 `rc11-peer-source-*.png` 与 `rc11-peer-source.json`。
 - 冷缓存下的 LinkCnt=0 原始扫描现可在逐行读取时取消。用隔离源验证完成前的部分观测不会进入缓存，重新读取取得完整观测并可重复命中缓存。解析、零链路和原始采样定向测试 95 项通过。
+- 源码 Electron `e141ea24` 使用隔离合成样本，切离 AP 历史页签时原始采样请求返回 `net::ERR_ABORTED`，重新进入后 HTTP 200 并显示两条采样。截图覆盖 1920×1080 和 2560×1440。证据为 `rc11-peer-cancel-e141ea24.json` 与同名截图。百万行取消时延仍待验。
+- 2026-12-01 产品范围确认，人员账号和人员身份认证移出发布门槛。五类采集按现有任务中心的 Worker 结果、日志和产物追溯验收。
