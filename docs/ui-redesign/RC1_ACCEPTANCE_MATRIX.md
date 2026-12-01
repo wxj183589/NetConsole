@@ -41,5 +41,6 @@
 | 双设备批量连接与刷新 | PASS | 打包 Electron 的连接批次到达 2/2。源码 `6a63c055` 与解包候选 `2b8ef0b0` 均复验刷新部分成功 1、失败 1，双视口的汇总和逐设备显示与 API 一致。 |
 | 双设备批量编辑 | PASS | 打包 Electron 经原生打开对话框导入两行更新，按主 IP 匹配，两台预检通过并按原 UUID 读回变更。 |
 | 健康检查终态显示 | PASS | 冻结候选 `68adb89f` 的原生 Electron 复验完成 2/2，连接成功的测试设备显示健康检查“失败”，与汇总一致。52 项设备页测试和 Vue 类型检查通过。 |
-| 候选独立长稳复跑 | PARTIAL | 两项新运行于 17:22 启动，使用独立目录，完整终态待取证。 |
+| Windows 解包长稳复跑 | FAIL | 两个隔离实例在约 4 小时 31 分和 4 小时 27 分时提前退出。Electron 记录托盘退出，进程退出码均为 0。 |
+| Ground 合成组件长稳复跑 | PARTIAL | 17:22 启动，继续采样，八小时终态待取证。 |
 | Windows 安装 | BLOCKED_EXTERNAL_ENVIRONMENT | 已创建断网 Windows 10 测试克隆，VMware Authorization Service 停止且当前会话无法启动。 |
