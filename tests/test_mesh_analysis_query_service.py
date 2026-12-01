@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import netconsole.repositories.mesh_mr_repository as mesh_repository_module
 import netconsole.services.rail_transit.mesh_analysis_query_service as mesh_query_module
 from netconsole.models.api.mesh_analysis import (
     MeshChartPointDTO,
@@ -27,7 +28,7 @@ from netconsole.services.rail_transit.mesh_analysis_query_service import (
     MeshAnalysisTimeRangeError,
 )
 from netconsole.services.rail_transit.mesh_ap_location_service import MeshApLocationSnapshot
-from netconsole.repositories.mesh_mr_repository import MeshMrRepository, _active_build_order_rows_from_points
+from netconsole.repositories.mesh_mr_repository import MeshMrRepository, MeshPeerChartCancelled, _active_build_order_rows_from_points
 from netconsole.models.mesh_analysis_params import mesh_analysis_params_to_json
 from netconsole.services.mesh_analysis_params_service import save_site_mesh_analysis_params
 from netconsole.services.job_center.job_registry import registered_task_types
@@ -42,6 +43,41 @@ from tests.support.mesh_analysis_test_support import EmptyBaseQuery, create_mesh
 
 def _fingerprint(path: Path) -> tuple[int, str]:
     return path.stat().st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_peer_range_stops_materializing_rows_when_cancelled(tmp_path, monkeypatch):
+    paths, session_id, detail, raw, report = create_mesh_analysis_fixture(tmp_path)
+    service = MeshAnalysisQueryService(paths, base_query=EmptyBaseQuery())
+    query_options = {
+        "anchor_link_id": 1,
+        "time_from": "2026-07-14 10:00:00.000",
+        "time_to": "2026-07-14 10:00:02.000",
+    }
+    expected = service.get_peer_segment_chart("demo", session_id, **query_options)
+    protected = (detail, raw, report)
+    before = [_fingerprint(path) for path in protected]
+    materialized = []
+    convert_row = mesh_repository_module._with_synthetic_payload
+
+    def record_row(row):
+        if "chart_peer_match" in row.keys():
+            materialized.append(row["id"])
+        return convert_row(row)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mesh_repository_module, "_with_synthetic_payload", record_row)
+        with pytest.raises(MeshPeerChartCancelled):
+            service.get_peer_segment_chart(
+                "demo", session_id, **query_options, should_cancel=lambda: bool(materialized)
+            )
+
+    assert materialized == [1]
+    resumed = service.get_peer_segment_chart("demo", session_id, **query_options)
+    measurement_fields = {"query_duration_ms", "payload_bytes"}
+    assert resumed.model_dump(exclude=measurement_fields) == expected.model_dump(
+        exclude=measurement_fields
+    )
+    assert [_fingerprint(path) for path in protected] == before
 
 
 def _clear_mesh_chart_rows(conn: sqlite3.Connection) -> None:

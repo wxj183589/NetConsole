@@ -234,6 +234,10 @@ class _ReadOnlyConnection(_ManagedConnection):
     pass
 
 
+class MeshPeerChartCancelled(RuntimeError):
+    """The client stopped waiting for the peer chart."""
+
+
 def _read_only_uri(path: Path) -> str:
     """无 WAL 数据时使用 immutable URI，避免只读查询创建运行侧车。"""
 
@@ -2985,14 +2989,22 @@ class MeshMrRepository:
         start_time: str,
         end_time: str,
         source_file_id: int | str | None = None,
+        *,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, object]:
+        if should_cancel is not None and should_cancel():
+            raise MeshPeerChartCancelled
         if self._is_index_database():
             if source_file_id in (None, ""):
                 return _empty_peer_chart_payload(
                     "index database peer chart range query requires source_file_id because mesh_links.id is local to each parsed database"
                 )
             repo = self._detail_repo_for_source(source_file_id)
-            return repo.query_peer_chart_segments_in_range(anchor_link_id, start_time, end_time) if repo else _empty_peer_chart_payload("source file not found")
+            if repo is None:
+                return _empty_peer_chart_payload("source file not found")
+            return repo.query_peer_chart_segments_in_range(
+                anchor_link_id, start_time, end_time, should_cancel=should_cancel
+            )
         anchor, _, _, interval, gap = self._locate_run_segment(
             anchor_link_id, source_file_id=source_file_id, scan_bounds=False
         )
@@ -3007,6 +3019,7 @@ class MeshMrRepository:
             partial=True,
             full_loading=False,
             source_file_id=source_file_id,
+            should_cancel=should_cancel,
         )
 
     def _query_peer_chart_segments_in_range(
@@ -3019,6 +3032,8 @@ class MeshMrRepository:
         partial: bool,
         full_loading: bool,
         source_file_id: int | str | None = None,
+        *,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, object]:
         peer_clauses = ["peer_mac_normalized = ?"]
         peer_values = [anchor.get("peer_mac_normalized")]
@@ -3045,6 +3060,8 @@ class MeshMrRepository:
         peer_rows: list[dict[str, object]] = []
         run_rows: list[dict[str, object]] = []
         with self._connect() as conn:
+            if should_cancel is not None:
+                conn.set_progress_handler(should_cancel, 1_000)
             chart_columns = _mesh_link_chart_columns(conn)
             # Peer points form a subset of the run. Project membership in
             # SQLite to preserve SQL comparison and NULL semantics.
@@ -3058,6 +3075,8 @@ class MeshMrRepository:
                 (*peer_values, *run_values),
             )
             for row in cursor:
+                if should_cancel is not None and should_cancel():
+                    raise MeshPeerChartCancelled
                 item = _with_synthetic_payload(row)
                 if item.pop("chart_peer_match"):
                     peer_rows.append(item)
@@ -3074,6 +3093,8 @@ class MeshMrRepository:
                     event_values,
                 )
             ]
+        if should_cancel is not None and should_cancel():
+            raise MeshPeerChartCancelled
         active_context = [row for row in run_rows if row.get("link_state") == LINK_STATE_ACTIVE]
         standby_context = [row for row in run_rows if row.get("link_state") == LINK_STATE_STANDBY]
         app_logger.log_info(

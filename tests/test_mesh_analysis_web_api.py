@@ -1,20 +1,25 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
 import sqlite3
 import zipfile
 from pathlib import Path
+from threading import Event
+from time import sleep
 from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 from netconsole.backend.api.main import create_app
 from netconsole.backend.api.mesh_analysis_router import (
     _gui_production_authorization,
+    peer_segment_chart,
     router as mesh_analysis_router,
 )
 from netconsole.core.runtime_environment import write_data_environment
@@ -25,12 +30,39 @@ from netconsole.services.mesh_chart_payload import MeshChartSelectionLimitError
 from netconsole.services.production_database_maintenance import PRODUCTION_SITE_ALLOWLIST
 from netconsole.services.mesh_write_authority import expected_mesh_authorization_token
 from netconsole.services.online_mr.errors import OnlineMrWebControlError
-from netconsole.services.rail_transit.mesh_analysis_query_service import MeshAnalysisQueryService
+from netconsole.services.rail_transit.mesh_analysis_query_service import MeshAnalysisQueryService, MeshPeerChartCancelled
 from tests.support.mesh_analysis_test_support import EmptyBaseQuery, create_mesh_analysis_fixture
 
 
 def _fingerprint(path: Path) -> tuple[int, str]:
     return path.stat().st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_peer_chart_stops_work_after_http_disconnect(monkeypatch) -> None:
+    import netconsole.backend.api.mesh_analysis_router as routes
+
+    started = Event()
+
+    def query(*args, should_cancel, **kwargs):
+        started.set()
+        for _ in range(200):
+            if should_cancel():
+                raise MeshPeerChartCancelled
+            sleep(0.01)
+        pytest.fail("peer chart did not receive the disconnect signal")
+
+    monkeypatch.setattr(routes, "_site_id", lambda request, site: site)
+    monkeypatch.setattr(routes, "_service", lambda request: SimpleNamespace(get_peer_segment_chart=query))
+
+    async def receive():
+        assert await asyncio.to_thread(started.wait, 2)
+        return {"type": "http.disconnect"}
+
+    response = asyncio.run(peer_segment_chart(
+        Request({"type": "http"}, receive=receive),
+        "fixture", 1, "demo", "2026-07-14 10:00:00", "2026-07-14 10:00:02", 10, False,
+    ))
+    assert response.status_code == 204
 
 
 def test_gui_production_mesh_authority_is_minted_only_for_authenticated_electron_session() -> None:

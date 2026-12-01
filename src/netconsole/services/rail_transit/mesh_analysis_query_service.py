@@ -84,6 +84,7 @@ from netconsole.repositories.mesh_mr_repository import (
     PARSER_VERSION,
     SCHEMA_VERSION,
     MeshMrRepository,
+    MeshPeerChartCancelled,
     MeshSchemaRebuildRequired,
 )
 from netconsole.services.mesh_analysis_params_service import load_site_mesh_analysis_params
@@ -2359,7 +2360,10 @@ class MeshAnalysisQueryService:
         time_to: str = "",
         max_points: int = 1_000,
         all_visits: bool = False,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> MeshPathChartDTO:
+        if should_cancel is not None and should_cancel():
+            raise MeshPeerChartCancelled
         started = perf_counter()
         self._validate_chart_time_range(time_from, time_to)
         context = self._context(site_id, session_id)
@@ -2379,12 +2383,22 @@ class MeshAnalysisQueryService:
                 time_to=time_to,
             )
         elif time_from and time_to:
-            payload = repository.query_peer_chart_segments_in_range(
-                anchor_link_id,
-                time_from,
-                time_to,
-                source_file_id=context.detail_source_id,
-            )
+            try:
+                payload = repository.query_peer_chart_segments_in_range(
+                    anchor_link_id,
+                    time_from,
+                    time_to,
+                    source_file_id=context.detail_source_id,
+                    should_cancel=should_cancel,
+                )
+            except sqlite3.OperationalError as exc:
+                if (
+                    getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
+                    and should_cancel is not None
+                    and should_cancel()
+                ):
+                    raise MeshPeerChartCancelled from exc
+                raise
         elif time_from or time_to:
             payload = repository.query_peer_chart_segments(
                 anchor_link_id,
@@ -2397,6 +2411,8 @@ class MeshAnalysisQueryService:
                 margin_samples=60,
                 source_file_id=context.detail_source_id,
             )
+        if should_cancel is not None and should_cancel():
+            raise MeshPeerChartCancelled
         result = self._chart_dto(
             site_id,
             context,

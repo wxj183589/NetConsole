@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import logging
+from threading import Event
 from typing import Literal, TypeVar
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 from netconsole.application.rail_transit.mesh_bundle_application_service import (
     MeshBundleApplicationError,
@@ -74,6 +76,7 @@ from netconsole.models.api.rail_transit_web import RailTransitTaskDTO
 from netconsole.services.rail_transit.mesh_analysis_query_service import (
     MeshAnalysisPayloadLimitError,
     MeshAnalysisQueryError,
+    MeshPeerChartCancelled,
     MeshAnalysisQueryService,
     MeshAnalysisTimeRangeError,
 )
@@ -976,7 +979,7 @@ def trackside_signal_chart(
         422: {"description": "时间范围无效"},
     },
 )
-def peer_segment_chart(
+async def peer_segment_chart(
     request: Request,
     session_id: str,
     anchor_link_id: int = Query(ge=1),
@@ -985,18 +988,37 @@ def peer_segment_chart(
     time_to: str = Query(default="", max_length=40),
     max_points: int = Query(default=1_000, ge=10, le=20_000),
     all_visits: bool = Query(default=False),
-) -> MeshPathChartDTO:
-    return _query(
-        lambda: _service(request).get_peer_segment_chart(
-            _site_id(request, site_id),
-            session_id,
-            anchor_link_id=anchor_link_id,
-            time_from=time_from,
-            time_to=time_to,
-            max_points=max_points,
-            all_visits=all_visits,
+) -> MeshPathChartDTO | Response:
+    cancel = Event()
+
+    def query() -> MeshPathChartDTO:
+        return _query(
+            lambda: _service(request).get_peer_segment_chart(
+                _site_id(request, site_id),
+                session_id,
+                anchor_link_id=anchor_link_id,
+                time_from=time_from,
+                time_to=time_to,
+                max_points=max_points,
+                all_visits=all_visits,
+                should_cancel=cancel.is_set,
+            )
         )
-    )
+
+    async def watch_disconnect() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+        cancel.set()
+
+    watcher = asyncio.create_task(watch_disconnect())
+    try:
+        return await run_in_threadpool(query)
+    except MeshPeerChartCancelled:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    finally:
+        cancel.set()
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
 
 
 @router.get(
