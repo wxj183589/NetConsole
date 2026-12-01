@@ -11,6 +11,7 @@
 | Windows 窗口 | PARTIAL | Windows 原生窗口最大化、还原验证通过，窗口 DPI 为 96。第二块物理显示器缺失，跨屏 DPI 为 `BLOCKED_EXTERNAL_ENVIRONMENT`。 |
 | 启动与退出 | PASS | 在独立测试根执行 `pnpm run smoke:workspace-tray`，真实 Electron 启动、托盘回收和恢复后退出。日志记录下载关闭、Backend 停止和退出返回，进程返回 0。 |
 | Windows 解包制品 | PASS | 使用现有 Electron 43.1.1 运行时构建 `0ab882fd` 的 Windows x64 解包目录。冻结 Backend、Renderer、健康接口和运行日志的提交一致，`PACKAGED_DIRTY=false`。独立测试根通过 packaged smoke，覆盖设备库迁移、无人值守状态、MESH 导入和退出。`package-final.log` 保留证据。 |
+| Windows 解包 GUI | PASS | 直接启动解包制品，在新建的隔离演示数据根打开设备列表，核对设备右栏开关及退出码 0。双分辨率截图为 `unpacked-devices-*.png`。 |
 | 长时运行、内存和全部权限组合 | PARTIAL | 3 分钟内 7 次采样，Electron 主进程 Private Bytes 为 92.9–94.2 MiB，工作集为 189.6–190.7 MiB。完整长时场景、Renderer 内存及全权限组合待验证。生产构建仍有既有 Console 高亮 CSS 和大分块提示。 |
 
 开发态首次加载个别路由时 Vite 重新优化依赖并刷新页面。重试后相关路由加载成功。安装态复验仍待执行。
