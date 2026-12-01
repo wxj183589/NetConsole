@@ -3,8 +3,9 @@ import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import { computed, h, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { ElButton, ElMessage, ElNotification } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
-import { Connection, Edit, Hide, InfoFilled, MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
+import { Connection, Edit, Hide, MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
+import DevicePaneDivider from './DevicePaneDivider.vue'
 
 import { ApiRequestError } from '../../api/client'
 import { isFeatureEnabled } from '../../features'
@@ -145,9 +146,43 @@ const contextDeviceId = ref('')
 const contextMode = ref<'open' | 'compact' | 'closed'>('closed')
 const contextDevice = computed(() => pageData.value.items.find(row => row.device_uuid === contextDeviceId.value))
 
-function showDeviceContext(row: DeviceListItem): void {
+const workspaceElement = ref<HTMLElement | null>(null)
+const tableHost = ref<HTMLElement | null>(null)
+const workspaceWidth = ref(0)
+const groupExpandedOverride = ref<boolean | null>(null)
+const groupWidthOverride = ref<number | null>(null)
+const contextWidthOverride = ref<number | null>(null)
+const narrowWorkspace = computed(() => workspaceWidth.value > 0 && workspaceWidth.value < 1100)
+const wideWorkspace = computed(() => workspaceWidth.value >= 2000)
+const groupExpanded = computed(() => groupExpandedOverride.value ?? !narrowWorkspace.value)
+const groupWidth = computed(() => groupWidthOverride.value ?? (wideWorkspace.value ? 232 : 200))
+const contextWidth = computed(() => contextWidthOverride.value ?? (wideWorkspace.value ? 384 : 320))
+let contextTrigger: HTMLElement | undefined
+
+watch(workspaceElement, (element, _, onCleanup) => {
+  if (!element || typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(([entry]) => {
+    if (entry && entry.contentRect.width > 0) workspaceWidth.value = entry.contentRect.width
+  })
+  observer.observe(element)
+  onCleanup(() => observer.disconnect())
+})
+
+function showDeviceContext(row: DeviceListItem, event?: MouseEvent): void {
+  contextTrigger = event?.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
   contextDeviceId.value = row.device_uuid
   contextMode.value = 'open'
+}
+
+async function setContextMode(mode: typeof contextMode.value): Promise<void> {
+  const restoreFocus = mode === 'closed' && Boolean(
+    document.activeElement?.closest('[data-context-kind="device"]'),
+  )
+  contextMode.value = mode
+  if (!restoreFocus) return
+  await nextTick()
+  if (contextTrigger?.isConnected && !contextTrigger.closest('[inert]')) contextTrigger.focus()
+  else tableHost.value?.focus()
 }
 const selectedDiagnosticHasUnsupportedVendor = computed(() => pageData.value.items.some((item) => (
   selectedUuids.value.includes(item.device_uuid)
@@ -265,15 +300,15 @@ let queryStateReady = false
 let siteContextGeneration = 0
 let deviceListController: AbortController | undefined
 let viewDeactivated = false
-const deviceColumns: NcTableColumn<DeviceListItem>[] = [
+const deviceColumns = computed<NcTableColumn<DeviceListItem>[]>(() => [
   { key: 'selection', label: '', type: 'selection', valueType: 'selection', fixed: 'left', hideable: false, stretch: 'none' },
-  { key: 'name', label: '名称', valueType: 'name', fixed: 'left', stretch: 'priority', stretchWeight: 4 },
-  { key: 'primary_address', label: 'IP', valueType: 'ip', stretch: 'normal' },
-  { key: 'device_category', label: '设备大类', valueType: 'text', stretch: 'normal', displayValue: (row) => row.device_category_label || '未分类' },
+  { key: 'name', label: '名称', valueType: 'name', fixed: 'left', stretch: 'priority', stretchWeight: 4, width: wideWorkspace.value ? 360 : 320 },
+  { key: 'primary_address', label: 'IP', valueType: 'ip', width: 274, maxWidth: 320, stretch: 'normal' },
+  { key: 'device_category', label: '设备大类', valueType: 'text', stretch: 'normal', visible: false, displayValue: (row) => row.device_category_label || '未分类' },
   { key: 'group_name', label: '分组', valueType: 'text', stretch: 'normal', visible: false },
-  { key: 'device_vendor', label: '厂商', valueType: 'text', stretch: 'normal', displayValue: (row) => row.vendor_label || row.device_vendor || '未分类' },
-  { key: 'device_subcategory', label: '设备子类', valueType: 'text', stretch: 'normal', displayValue: (row) => row.device_subcategory_label || '未分类' },
-  { key: 'device_model', label: '设备型号', valueType: 'text', stretch: 'normal', displayValue: (row) => row.device_model || '—' },
+  { key: 'device_vendor', label: '厂商', valueType: 'text', width: wideWorkspace.value ? 204 : 112, stretch: 'normal', displayValue: (row) => row.vendor_label || row.device_vendor || '未分类' },
+  { key: 'device_subcategory', label: '设备类型', valueType: 'text', width: wideWorkspace.value ? 276 : 144, stretch: 'normal', displayValue: (row) => row.device_subcategory_label || '未分类' },
+  { key: 'device_model', label: '设备型号', valueType: 'text', stretch: 'normal', visible: false, displayValue: (row) => row.device_model || '—' },
   { key: 'collection_support', label: '采集支持', valueType: 'status', cellKind: 'tag', stretch: 'none', displayValue: (row) => collectionSupportLabel(row.collection_support), visible: false },
   { key: 'project_phase', label: '建设阶段', valueType: 'status', cellKind: 'tag', stretch: 'none', visible: false },
   { key: 'work_scope_status', label: '当前工作状态', valueType: 'status', cellKind: 'tag', stretch: 'none', visible: false },
@@ -292,9 +327,9 @@ const deviceColumns: NcTableColumn<DeviceListItem>[] = [
   { key: 'last_collected_at', label: '最后采集时间', valueType: 'datetime', stretch: 'none', visible: false },
   { key: 'last_collect_status', label: '采集状态', valueType: 'status', cellKind: 'tag', stretch: 'none', visible: false },
   { key: 'credential_status', label: '凭据状态', valueType: 'status', cellKind: 'tag', stretch: 'none', visible: false },
-  { key: 'connection_status', label: '连接状态', valueType: 'status', cellKind: 'tag', stretch: 'none' },
-  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['详情', '编辑', '控制台', '删除限制'], stretch: 'none' },
-]
+  { key: 'connection_status', label: '连接状态', valueType: 'status', cellKind: 'tag', width: 116, stretch: 'none' },
+  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['详情', '编辑', '控制台'], width: 192, stretch: 'none' },
+])
 const importErrorColumns: NcTableColumn<DeviceImportPreview['errors'][number]>[] = [
   { key: 'line', label: 'CSV 行', valueType: 'number', stretch: 'none' },
   { key: 'device_name', label: '设备名称', valueType: 'name', stretch: 'normal' },
@@ -2090,17 +2125,18 @@ function deviceListErrorMessage(cause: unknown): string {
 </script>
 
 <template>
-  <section class="device-management">
-    <div class="page-heading page-heading--compact">
-      <div><h1>设备管理</h1></div>
-    </div>
-
-    <div class="device-workspace">
+  <section class="device-management" aria-label="设备管理">
+    <div ref="workspaceElement" class="device-workspace" :style="{ '--device-group-width': groupWidth + 'px', '--device-context-width': contextWidth + 'px' }">
       <DeviceGroupPanel
+        id="device-group-pane"
         :groups="pageData.groups" :counts="groupCounts" :totals="groupTotals" :selection="filters.group_values"
+        :expanded="groupExpanded"
         :manage-disabled="!isFeatureEnabled('capability.devices.write')"
         @select="selectSidebarGroups" @manage="groupVisible = true"
+        @toggle="groupExpandedOverride = !groupExpanded"
       />
+      <DevicePaneDivider v-if="groupExpanded && !narrowWorkspace" label="调整设备分组宽度" controls="device-group-pane" side="left"
+        :width="groupWidth" :min="176" :max="288" @resize="groupWidthOverride = $event" />
       <div class="device-main">
     <div class="content-card action-bar">
       <div class="device-action-group" role="group" :aria-label="t('devices.actions.primary', '主要操作')">
@@ -2110,16 +2146,7 @@ function deviceListErrorMessage(cause: unknown): string {
       <div class="device-action-group" role="group" :aria-label="t('devices.actions.common', '常用操作')">
       <el-button :disabled="!isFeatureEnabled('capability.devices.import')" @click="openImportDialog('UPSERT')">导入</el-button>
       <el-button :disabled="csvExportActive || !isFeatureEnabled('capability.devices.export')" @click="exportCsv(false)">导出</el-button>
-      <el-button class="device-action-secondary" type="primary" plain :icon="Connection" :disabled="!selectedUuids.length || connectionHealthCheckSubmitting || !isFeatureEnabled('capability.devices.connection_test') || !isFeatureEnabled('capability.devices.collect')" @click="startSelectedConnectionTests">测试连接</el-button>
-      <el-button :icon="Edit" :disabled="selectedUuids.length !== 1 || !isFeatureEnabled('capability.devices.write')" @click="editSelected">编辑</el-button>
       </div>
-      <div class="device-action-group" role="group" :aria-label="t('devices.actions.batch', '批量操作')">
-      <el-button :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.write')" @click="groupAssignVisible = true">批量移动</el-button>
-      <el-button :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.write')" @click="openBatchClassificationDialog()">批量设置分类</el-button>
-      <el-button :icon="InfoFilled" @click="showDeletionPolicy">{{ t('devices.deletion_policy', '删除限制') }}</el-button>
-      <el-button class="device-action-secondary" type="primary" plain data-testid="batch-refresh-details" :icon="Refresh" :loading="batchRefreshSubmitting" :disabled="!selectedUuids.length || batchRefreshSubmitting || !isFeatureEnabled('capability.devices.collect')" @click="refreshSelectedDetails">批量更新详情</el-button>
-      </div>
-      <span>已选 {{ selectedUuids.length }} 台</span>
       <el-dropdown trigger="click">
         <el-button :icon="MoreFilled">更多操作</el-button>
         <template #dropdown>
@@ -2129,11 +2156,10 @@ function deviceListErrorMessage(cause: unknown): string {
             <el-dropdown-item :disabled="!desktopHost || !isFeatureEnabled('capability.devices.desktop_actions')" @click="openTerminalSettings">外部终端配置</el-dropdown-item>
             <el-dropdown-item :disabled="selectedUuids.length !== 1 || !isFeatureEnabled('capability.devices.write')" @click="duplicateSelected">复制设备</el-dropdown-item>
             <el-dropdown-item :disabled="!desktopHost || !selectedUuids.length || !isFeatureEnabled('capability.devices.desktop_actions')" @click="requestTerminal()">外部终端</el-dropdown-item>
-            <el-dropdown-item :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.write')" @click="groupAssignVisible = true">设置分组</el-dropdown-item>
-            <el-dropdown-item :disabled="!isFeatureEnabled('capability.devices.write')" @click="groupVisible = true">分组管理</el-dropdown-item>
+            <el-dropdown-item v-if="!groupExpanded" :disabled="!isFeatureEnabled('capability.devices.write')" @click="groupVisible = true">分组管理</el-dropdown-item>
+            <el-dropdown-item @click="showDeletionPolicy">{{ t('devices.deletion_policy', '删除限制') }}</el-dropdown-item>
             <el-dropdown-item :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.collect')" @click="downloadDiagnostics">下载诊断</el-dropdown-item>
             <el-dropdown-item :disabled="!isFeatureEnabled('capability.devices.import')" @click="openImportDialog('UPDATE_ONLY')">批量更新设备</el-dropdown-item>
-            <el-dropdown-item :disabled="!isFeatureEnabled('capability.devices.import')" @click="openImportDialog('UPSERT')">导入 CSV</el-dropdown-item>
             <el-dropdown-item data-testid="device-export-template" :disabled="templateExportActive || !isFeatureEnabled('capability.devices.export')" @click="exportTemplate">下载模板</el-dropdown-item>
             <el-dropdown-item data-testid="device-export-csv-no-credentials" :disabled="csvExportActive || !isFeatureEnabled('capability.devices.export')" @click="exportCsv(false)">CSV 导出（不含凭据）</el-dropdown-item>
             <el-dropdown-item :disabled="csvExportActive || !isFeatureEnabled('capability.devices.export')" @click="exportCsv(true)">CSV 导出（含凭据）</el-dropdown-item>
@@ -2149,6 +2175,18 @@ function deviceListErrorMessage(cause: unknown): string {
         data-testid="batch-refresh-results"
         @click="batchRefreshDetailsVisible = true"
       >批量更新结果</el-button>
+    </div>
+    <div v-if="selectedUuids.length" class="content-card device-batch-bar" role="group" :aria-label="t('devices.actions.batch', '批量操作')">
+      <span aria-live="polite">已选 {{ selectedUuids.length }} 台</span>
+      <el-button class="device-action-secondary" type="primary" plain :icon="Connection" :disabled="!selectedUuids.length || connectionHealthCheckSubmitting || !isFeatureEnabled('capability.devices.connection_test') || !isFeatureEnabled('capability.devices.collect')" @click="startSelectedConnectionTests">测试连接</el-button>
+      <el-button :icon="Edit" :disabled="selectedUuids.length !== 1 || !isFeatureEnabled('capability.devices.write')" @click="editSelected">编辑</el-button>
+      <el-button :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.write')" @click="groupAssignVisible = true">批量移动</el-button>
+      <el-button :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.write')" @click="openBatchClassificationDialog()">批量设置分类</el-button>
+      <el-button class="device-action-secondary" type="primary" plain data-testid="batch-refresh-details" :icon="Refresh" :loading="batchRefreshSubmitting" :disabled="!selectedUuids.length || batchRefreshSubmitting || !isFeatureEnabled('capability.devices.collect')" @click="refreshSelectedDetails">批量更新详情</el-button>
+      <el-button link @click="clearSelection">清空选择</el-button>
+      <small v-if="!isFeatureEnabled('capability.devices.write') || !isFeatureEnabled('capability.devices.collect') || !isFeatureEnabled('capability.devices.connection_test')">
+        当前权限限制：{{ [!isFeatureEnabled('capability.devices.write') && '编辑和分组', !isFeatureEnabled('capability.devices.collect') && '采集', !isFeatureEnabled('capability.devices.connection_test') && '连接测试'].filter(Boolean).join('、') }}
+      </small>
     </div>
     <div class="content-card filters filters--compact">
       <div class="filter-core-row">
@@ -2191,13 +2229,14 @@ function deviceListErrorMessage(cause: unknown): string {
       <el-button link @click="loadDevices()">重试</el-button>
     </el-alert>
     <div v-loading="loading && hasLoaded" class="content-card table-card" :aria-busy="loading" :data-state="error ? 'error' : loading ? (hasLoaded ? 'refreshing' : 'loading') : isEmpty ? 'empty' : 'success'">
-      <div class="device-table-host">
+      <div ref="tableHost" class="device-table-host" tabindex="-1">
         <el-skeleton v-if="loading && !hasLoaded" :rows="6" />
         <el-empty v-else-if="isEmpty" description="没有符合条件的设备" />
         <NcDataTable
           v-else
           ref="deviceTable"
           :stripe="false"
+          compact
           table-id="device-list"
           route-key="/devices"
           :data="pageData.items"
@@ -2226,7 +2265,7 @@ function deviceListErrorMessage(cause: unknown): string {
               </el-tag>
             </el-tooltip>
           </template>
-          <template #cell-actions="{ row }"><el-button link type="primary" :icon="View" @click="showDeviceContext(row)">详情</el-button><el-button link :disabled="!isFeatureEnabled('capability.devices.write')" @click="editRow(row)">编辑</el-button><el-button link :icon="Connection" :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(row.device_uuid)">控制台</el-button><el-button link @click="showDeletionPolicy">{{ t('devices.deletion_policy', '删除限制') }}</el-button></template>
+          <template #cell-actions="{ row }"><el-button link type="primary" :icon="View" @click="showDeviceContext(row, $event)">详情</el-button><el-button link :disabled="!isFeatureEnabled('capability.devices.write')" @click="editRow(row)">编辑</el-button><el-button link :icon="Connection" :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(row.device_uuid)">控制台</el-button></template>
         </NcDataTable>
       </div>
       <el-pagination
@@ -2242,7 +2281,10 @@ function deviceListErrorMessage(cause: unknown): string {
     </div>
 
       </div>
-    <ContextPanel v-if="contextDevice" v-model:mode="contextMode" kind="device" title="设备详情" class="device-context">
+    <DevicePaneDivider v-if="contextDevice && contextMode === 'open' && !narrowWorkspace" label="调整设备详情宽度" controls="device-context-pane" side="right"
+      :width="contextWidth" :min="300" :max="440" @resize="contextWidthOverride = $event" />
+    <ContextPanel v-if="contextDevice && contextMode !== 'closed'" id="device-context-pane" :mode="contextMode" kind="device"
+      title="设备详情" class="device-context" @update:mode="setContextMode">
       <div class="device-context-body">
         <h2>{{ contextDevice.name || contextDevice.system_name }}</h2>
         <el-descriptions :column="1">
@@ -2569,17 +2611,16 @@ function deviceListErrorMessage(cause: unknown): string {
 
 <style scoped>
 .device-management { display: flex; width: 100%; height: 100%; max-width: none; min-width: 0; min-height: 0; flex-direction: column; margin: 0; overflow: hidden; }
-.device-workspace { display: flex; flex: 1; min-height: 0; gap: 12px; }
+.device-workspace { display: flex; flex: 1; min-height: 0; gap: 6px; position: relative; container-type: inline-size; }
 .device-management { position: relative; }
-.device-context { flex: 0 0 auto; width: min(360px, 30%); }
+.device-context { flex: 0 0 auto; width: min(var(--device-context-width), 100%); }
 .device-context.compact { width: 48px; }
 .device-context-body { padding: 12px; overflow-wrap: anywhere; }
-@media (max-width: 1279px) {
-  .device-context { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; width: min(360px, 100%); box-shadow: var(--nc-shadow-sidebar); }
+@container (width < 1100px) {
+  .device-context { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; box-shadow: var(--nc-shadow-sidebar); }
 }
 .device-main { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; }
 .page-heading, .detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
-.page-heading--compact { margin-bottom: 10px; }
 .group-list { margin-top: 16px; max-height: 260px; overflow-y: auto; }
 .group-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--el-border-color-lighter); }
 .page-heading h1, .detail-heading h2, .detail-section h3 { margin: 0; }
@@ -2593,7 +2634,11 @@ function deviceListErrorMessage(cause: unknown): string {
 .advanced-filter-panel { padding-top: 8px; border-top: 1px solid var(--nc-divider); }
 .filter-active-note { color: var(--nc-text-secondary); font-size: 12px; }
 .state-alert { margin-bottom: 14px; }
-.action-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; margin-bottom: 10px; }
+.action-bar, .device-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; margin-bottom: 8px; }
+.device-batch-bar { background: var(--el-color-primary-light-9); }
+.device-batch-bar > span { font-weight: 600; }
+.device-batch-bar > small { color: var(--nc-text-secondary); }
+.device-batch-bar :deep(.el-button + .el-button) { margin-inline-start: 0; }
 .device-action-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; padding-inline-end: 8px; border-inline-end: 1px solid var(--el-border-color); }
 .device-action-group :deep(.el-button + .el-button) { margin-inline-start: 0; }
 .action-bar > span { margin-right: 4px; color: var(--nc-text-secondary); font-size: 13px; }
@@ -2616,8 +2661,9 @@ function deviceListErrorMessage(cause: unknown): string {
 .table-card { display: flex; min-height: 0; flex: 1; flex-direction: column; padding: 0 0 12px; overflow: hidden; }
 .device-table-host { display: flex; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; }
 .device-table-host > .el-empty { flex: 1; }
-.device-table-host :deep(.el-table__header th.el-table__cell) { height: 56px; }
-.device-table-host :deep(.el-table__body td.el-table__cell) { height: 58px; }
+.device-table-host :deep(.el-table__header th.el-table__cell) { height: 36px; }
+.device-table-host :deep(.el-table__body td.el-table__cell) { height: 40px; }
+.device-table-host :deep(.el-table__cell .el-button + .el-button) { margin-inline-start: 6px; }
 .table-card :deep(.el-pagination) { justify-content: flex-end; padding: 14px 16px 0; }
 .table-card strong, .table-card small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .table-card small { margin-top: 4px; color: var(--nc-text-tertiary); }
