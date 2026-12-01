@@ -89,8 +89,13 @@ describe('trackside AP business display', () => {
     )
   })
 
-  it('uses the fixed receive threshold even when the switch backend status is normal', () => {
-    expect(tracksideRxPresentation('-19.10', 'normal')).toMatchObject({
+  it('displays the switch backend classification for the same receive power', () => {
+    expect(tracksideRxPresentation('-14.50', 'normal')).toMatchObject({
+      label: '正常',
+      tagType: 'success',
+      className: 'optical-normal',
+    })
+    expect(tracksideRxPresentation('-14.50', 'abnormal')).toMatchObject({
       label: '光衰大',
       tagType: 'danger',
       className: 'optical-alarm',
