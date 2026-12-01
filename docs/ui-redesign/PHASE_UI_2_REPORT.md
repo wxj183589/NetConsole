@@ -13,6 +13,8 @@
 | SSH 和 Telnet 凭据 | PARTIAL | Electron 在隔离测试资产保存两类凭据，重开编辑默认隐藏，逐项显式查看后核对值一致。匿名查看限制由 API 回归覆盖。设备数据库凭据采用现有存储路径，DPAPI 不属于该设备字段的存储契约。 |
 | 分组与移动 | PARTIAL | Electron 新建测试分组并经批量移动入口移动一台测试资产，核对成功统计与设备 UUID。多设备和部分失败仍待实机验收。 |
 | SSH 连接测试 | PARTIAL | Electron 会话调用正式表单连接 API，真实 Worker 返回 `authentication_failed` 和 `tcp_connection_failed`。复用本机 SSH fixture，该 fixture 未能在观测窗口给出成功采集结果。 |
+| SSH 控制台 | PARTIAL | 正式 Electron 连接本机 SSH fixture，服务端确认认证成功、启动 Shell、收到终端输入和断开。Telnet 交互及重连待验证。 |
+| CSV 导入 | PARTIAL | Electron 会话使用正式模板预览和确认，实际任务导入一条隔离测试记录并从列表 API 读回。重复主地址的两行均识别为冲突。原生文件选择到结果下载尚待逐项验证。 |
 | 其余设备业务实机验收 | PARTIAL | 分组、分类、凭据、连接测试、控制台、批量与文件操作继续使用既有入口和 API。待逐项完成 Electron 实机验收。 |
 
 设备 UUID 和业务数据模型沿用既有契约。正式产品与原始开发数据未写入，数据库删除数为 0。
