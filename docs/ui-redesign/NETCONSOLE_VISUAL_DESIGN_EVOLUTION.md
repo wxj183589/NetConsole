@@ -2,7 +2,7 @@
 
 ## Pulsar 0.9.0 对标
 
-研究固定于 `e353886a77c51d52c6c0b15843a385c046a719e9`。发布元数据给出的便携包 SHA-256 为 `4c3d03deca9227063e5c849dae63b62ccede105ba20b12a0f9ef5f79b0c076d0`。本地附件目录和项目中未找到可核验的 ZIP，Windows Sandbox 入口缺失且 VMware 授权服务未运行。包内容、PE 信息、实包哈希和运行态均未验证。研究使用官方源码和界面截图。NetConsole 实现为原创 Vue/CSS，仅采用设计思想。[发布记录](https://github.com/oMaN-Rod/Pulsar/releases/tag/v0.9.0) · [固定版本截图](https://github.com/oMaN-Rod/Pulsar/tree/e353886a77c51d52c6c0b15843a385c046a719e9/docs/images)
+研究固定于 `e353886a77c51d52c6c0b15843a385c046a719e9`。发布元数据给出的便携包 SHA-256 为 `4c3d03deca9227063e5c849dae63b62ccede105ba20b12a0f9ef5f79b0c076d0`。本机未找到用户附件，从同一官方 Release 获取了完整便携包，实包 SHA-256 一致。ZIP 共六项，主程序、设置、详情和传感器 EXE 的文件及产品版本均为 0.9.0，Authenticode 返回 NotSigned。Windows Sandbox 入口缺失且 VMware 授权服务未运行，未进行隔离启动。包核验见 [二进制证据](../../../../reports/tests/ui-design-evolution/pulsar-binary-evidence.json)。研究使用官方源码和界面截图。NetConsole 实现为原创 Vue/CSS，仅采用设计思想。[发布记录](https://github.com/oMaN-Rod/Pulsar/releases/tag/v0.9.0) · [固定版本截图](https://github.com/oMaN-Rod/Pulsar/tree/e353886a77c51d52c6c0b15843a385c046a719e9/docs/images)
 
 | 界面 | 参考证据 | 采用的设计思想 |
 | --- | --- | --- |
@@ -60,7 +60,7 @@ Simple 用状态胶囊和短提示，Standard 用现有 ContextPanel，Detailed 
 
 ## Electron 与提交
 
-源代码 Electron 的隔离 demo 根为 `test-data/NetConsole/ui-design-evolution`。1920×1080 和 2560×1440 均为 CSS 内容视口，两主题每页截图与 JSON 在 Workspace `reports/tests/ui-design-evolution`。设备截图验证了 50 px 舒适行和 `blur(12px)`。运维工作台刷新、AC 展开出现两条利用率表、任务搜索输入、MESH 会话展开均有操作证据。演示局点本轮 MESH 会话为 0，任务缺少活动进度样本，满业务图表和任务结果详情待验。原生多屏和 DPI 待验。
+源代码 Electron 的隔离 demo 根为 `test-data/NetConsole/ui-design-evolution`。1920×1080 和 2560×1440 均为 CSS 内容视口，两主题每页截图与 JSON 在 Workspace `reports/tests/ui-design-evolution`。设备截图验证了 50 px 舒适行和 `blur(12px)`。设备详情鼠标拖动达到 360 px 并触发 Hover，键盘调整至 440 px、重置至 320 px、收缩至 48 px，关闭后焦点返回行内详情入口。运维工作台刷新、AC 展开出现两条利用率表、任务搜索输入、MESH 会话展开均有操作证据。演示局点本轮 MESH 会话为 0，任务缺少活动进度样本，满业务图表和任务结果详情待验。原生多屏和 DPI 待验。
 
 | 模块 | 提交 | 已实施 |
 | --- | --- | --- |
