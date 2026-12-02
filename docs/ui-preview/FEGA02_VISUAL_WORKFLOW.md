@@ -5,7 +5,7 @@
 3. 在 Feega 选择 Design，用鼠标选取元素。读取组件、源位置和选择器。对 Element Plus 内部节点先确认选中的实际组件，必要时回到设备管理的宿主节点。
 4. 从属性面板提交修改，检查源码 Diff 和 scoped 块，记录浏览器与 Electron 的计算值，撤销并确认两端恢复。布局状态与设计变量改由 Codex 编辑，并重复双端验证。
 
-本轮 Kiteline CDP 不可达，使用任务授权的本机 Playwright Edge。实测选取分组、表格区域、工具栏和详情。九项完成鼠标选取、面板写回、双端观测、Git Diff、撤销和双端恢复，分别为 Gap、Width、Height、Padding、Margin、Border、Border Radius、Background 和 Font Size。Font Weight、Color、Display 和 Flex 的面板验收仍需补证。
+本轮 Kiteline CDP 不可达，使用任务授权的本机 Playwright Edge。实测选取分组、表格区域、工具栏和详情。十三项完成鼠标选取、面板写回、双端观测、Git Diff、撤销和双端恢复，分别为 Gap、Width、Height、Padding、Margin、Border、Border Radius、Background、Font Size、Font Weight、Color、Display 和 Flex 方向。
 
 工具栏 Gap 由 Feega 写回后两端 8→12→8px。分组宽度变量及标准行高由 Codex 修改和恢复，两端分别 232→260→232px 与 40→46→40px。路由和页面实例保持。工具栏和分组标题的临时写回已恢复。交付保持原有依赖和 Electron 启动机制。
 
