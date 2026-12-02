@@ -130,7 +130,6 @@ async function readClipboard(): Promise<string | null> {
   return result.text
 }
 
-const pastePreference = 'netconsole.console.skipMultilinePasteConfirmation'
 const pendingPaste = ref<{ text: string; send: (text: string) => void }>()
 let pasteSending = false
 const pasteProgress = ref<{ sent: number; total: number }>()
@@ -188,19 +187,17 @@ async function pasteText(text: string, quoted = false): Promise<void> {
     void deliverPaste(quoted ? quotePastedLines(edited) : edited, true)
     terminal?.focus()
   }
-  const summary = describeTerminalPaste(text)
-  if (isMultilinePaste(text) && (summary.hasConfigCommand || localStorage.getItem(pastePreference) !== '1')) {
+  if (isMultilinePaste(text)) {
     pendingPaste.value = { text, send }
     return
   }
   send(text)
 }
 
-function confirmPaste(text: string, skip: boolean): void {
+function confirmPaste(text: string): void {
   const pending = pendingPaste.value
   pendingPaste.value = undefined
   if (!pending) return
-  if (skip) localStorage.setItem(pastePreference, '1')
   pending.send(text)
 }
 
@@ -653,7 +650,7 @@ defineExpose({ clear, fit, focus, search, inspect, executeMenuFunction, sendInpu
       <button type="button" aria-label="查找下一个" @click="findNext(false)">↓</button>
       <button type="button" aria-label="关闭查找" @click="closeFind">×</button>
     </div>
-    <TerminalPasteDialog v-if="pendingPaste" :target="pasteTarget" :initial-text="pendingPaste.text" allow-skip
+    <TerminalPasteDialog v-if="pendingPaste" :target="pasteTarget" :initial-text="pendingPaste.text"
       @confirm="confirmPaste" @cancel="pendingPaste = undefined" />
     <ConsoleContextMenu
       v-if="contextMenu"

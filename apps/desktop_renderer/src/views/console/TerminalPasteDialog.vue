@@ -3,10 +3,9 @@ import { computed, ref } from 'vue'
 import { describeTerminalPaste } from './terminalContextActions'
 import { t } from '../../i18n/runtime'
 
-const props = defineProps<{ target: string; initialText: string; allowSkip?: boolean }>()
-const emit = defineEmits<{ cancel: []; confirm: [text: string, skip: boolean] }>()
+const props = defineProps<{ target: string; initialText: string }>()
+const emit = defineEmits<{ cancel: []; confirm: [text: string] }>()
 const text = ref(props.initialText)
-const skip = ref(false)
 const summary = computed(() => describeTerminalPaste(text.value))
 </script>
 
@@ -22,10 +21,9 @@ const summary = computed(() => describeTerminalPaste(text.value))
     </div>
     <template #footer>
       <div class="paste-footer">
-        <label v-if="allowSkip"><input v-model="skip" type="checkbox"> {{ t('console.paste.skip', '不再提示多行粘贴') }}</label>
         <span class="paste-spacer" />
         <el-button @click="emit('cancel')">{{ t('common.cancel', '取消') }}</el-button>
-        <el-button type="primary" :disabled="!text.length" @click="emit('confirm', text, skip)">{{ t('console.context.paste', '粘贴') }}</el-button>
+        <el-button type="primary" :disabled="!text.length" @click="emit('confirm', text)">{{ t('console.context.paste', '粘贴') }}</el-button>
       </div>
     </template>
   </el-dialog>
