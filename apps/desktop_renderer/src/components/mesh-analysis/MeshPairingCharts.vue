@@ -32,7 +32,7 @@ function render() {
   const end = min === max ? max + 500 : max
   const names = samples.map((points, index) => points[0]?.sample.mr_name || ['MR A', 'MR B'][index])
   const series = samples.flatMap((points, index) => {
-    const style = { type: 'scatter' as const, itemStyle: { color: theme.series[index] }, symbolSize: 7 }
+    const style = { type: 'scatter' as const, connectNulls: false, itemStyle: { color: theme.series[index] }, symbolSize: 7 }
     return [
       {
         ...style, id: `rssi-${index}`, name: names[index], xAxisIndex: 0, yAxisIndex: 0,
