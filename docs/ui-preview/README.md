@@ -5,3 +5,6 @@
 - [FEGA-03 任务中心验收](./FEGA03_TASK_CENTER_ACCEPTANCE.md)
 - [可视化工作流](./FEGA03_VISUAL_WORKFLOW.md)
 - [设计 Token](./FEGA03_DESIGN_TOKENS.md)
+- [设备管理验收](./FEGA02_DEVICE_MANAGEMENT_ACCEPTANCE.md)
+- [Feega 可视化工作流](./FEGA02_VISUAL_WORKFLOW.md)
+- [真实 Electron 验收](./FEGA02_ELECTRON_ACCEPTANCE.md)
