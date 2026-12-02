@@ -108,6 +108,8 @@ export interface PythonBackendManagerOptions {
   shutdownGracefulTimeoutMs?: number
   /** Timeout for each OS process-exit observation/escalation step. */
   processExitTimeoutMs?: number
+  /** Minimum OS exit wait after a confirmed restart drain. */
+  restartProcessExitTimeoutMs?: number
   stopTimeoutMs?: number
   pollIntervalMs?: number
   environment?: NodeJS.ProcessEnv
@@ -761,7 +763,10 @@ export class PythonBackendManager {
     }
     child.stdin.end()
     this.options.logger('ELECTRON_BACKEND_CONTROL_CLOSED')
-    if (!(await this.waitForProcessExitWithin(child, this.options.processExitTimeoutMs))) {
+    const exitTimeoutMs = restart && this.restartDrainComplete.has(child)
+      ? Math.max(this.options.processExitTimeoutMs, this.options.restartProcessExitTimeoutMs ?? 15_000)
+      : this.options.processExitTimeoutMs
+    if (!(await this.waitForProcessExitWithin(child, exitTimeoutMs))) {
       if (this.restartShutdownChildren.has(child)) return false
       await this.escalateTermination(child)
     }

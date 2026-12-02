@@ -161,7 +161,7 @@ Electron Builder 目录包/NSIS 与 PyInstaller 受管 Backend 的构建链已�
 8. Python 收到命令后立即发送 `netconsole.electron_backend.shutdown_received`；只在 Uvicorn 与 FastAPI lifespan 完全退出后发送 `shutdown_complete`，随后等待 Main 的 `exit`。协议事件不能替代 OS 进程退出。
 
 Renderer 在退出页切换时可能已发起 WebSocket 关闭。受管 Backend 直接收口已经关闭或正在关闭的连接，使 FastAPI 继续执行 lifespan 清理并完成退出协议。
-9. Main 始终等待 child `exit/close`，超时后按 `SIGTERM -> SIGKILL -> Windows 当前 owned PID 的 taskkill /T /F` 有界升级；不按进程名扫描或误杀其他 Python/外部工具。
+9. Main 始终等待 child `exit/close`。普通退出超时后按 `SIGTERM -> SIGKILL -> Windows 当前 owned PID 的 taskkill /T /F` 有界升级。应用重启在确认 drain 成功后默认等待 OS 进程退出 15 秒，并要求退出码为 0。重启等待超时则保留现场并报告失败。
 10. 只有 child 实际退出才能转为 `stopped`。后端意外退出或最终升级仍未退出时状态变为 `failed`，只向当前受信 Renderer 发送脱敏状态事件，不谎报 `stopped`。
 11. 正式默认阶段 watchdog 为 30 秒，整体启动 hard deadline 为 60 秒；监听握手与 health ready 分开计时，合法阶段进展可刷新 watchdog，但不能无限等待。
 

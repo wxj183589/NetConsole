@@ -88,6 +88,7 @@ function createManager(options: {
   shutdownAckTimeoutMs?: number
   shutdownGracefulTimeoutMs?: number
   processExitTimeoutMs?: number
+  restartProcessExitTimeoutMs?: number
   onShutdownProgress?: (progress: { phase: string; activeTasks?: number; activeWorkers?: number }) => void
   onShutdownComponent?: (progress: {
     componentName: string
@@ -126,6 +127,7 @@ function createManager(options: {
     shutdownAckTimeoutMs: options.shutdownAckTimeoutMs,
     shutdownGracefulTimeoutMs: options.shutdownGracefulTimeoutMs,
     processExitTimeoutMs: options.processExitTimeoutMs,
+    restartProcessExitTimeoutMs: options.restartProcessExitTimeoutMs,
     stopTimeoutMs: 5,
     pollIntervalMs: 1,
     createToken: () => TOKEN,
@@ -383,10 +385,11 @@ describe('PythonBackendManager', () => {
         }) + '\n')
         child.stdout.write('{"event":"netconsole.electron_backend.shutdown_complete"}\n')
       } else if (request.command === 'exit' && exit) {
-        child.exit(0)
+        if (drain) setTimeout(() => child.exit(0), 25)
+        else child.exit(0)
       }
     })
-    const { manager, spawnCalls } = createManager({ child, processExitTimeoutMs: 10 })
+    const { manager, spawnCalls } = createManager({ child, processExitTimeoutMs: 10, restartProcessExitTimeoutMs: 75 })
     await manager.start()
     const reservation = await manager.prepareRestart()
     expect(reservation).toMatchObject({ ready: true, activity: { active_tasks: 0 } })
