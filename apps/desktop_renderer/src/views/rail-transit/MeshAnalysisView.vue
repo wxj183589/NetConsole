@@ -64,7 +64,7 @@ import {
   listMeshActiveBuildOrder,
   listMeshArtifacts, listMeshLinks, listMeshSwitchEvents, meshArtifactDownloadRequest, previewMeshImport, rebuildMeshAnalysis,
   prepareMeshImportContext, saveMeshAnalysisParams, startMeshLocalScan, startMeshMaintenance, getMeshLocalScan, importMeshLocalScan, ignoreMeshLocalScanCandidates, openMeshLocalScanCandidateDirectory,
-  auditMeshApCoverage, exportMeshApCoverage,
+  auditMeshApCoverage, exportMeshApCoverage, pairMeshSources, type MeshPairedLink,
 } from '../../api/meshAnalysis'
 import { exportMeshAnalysisReport, getRailTransitTask, recoverRailTransitTasks } from '../../api/railTransitWeb'
 import type { MeshAnalysisParamsOverride } from '../../api/railTransitWeb'
@@ -211,6 +211,52 @@ const meshBusinessScope = ref({ exclude_depot: true, exclude_parking: true })
 const selectedDeleteSessions = ref<MeshAnalysisSession[]>([])
 const summaryExpanded = ref(false)
 const apCoverageVisible = ref(false)
+const pairingVisible = ref(false)
+const pairingStart = ref('')
+const pairingEnd = ref('')
+const pairingTolerance = ref<number | undefined>(200)
+const pairingRows = ref<MeshPairedLink[]>([])
+const pairingError = ref('')
+const pairingLoading = ref(false)
+const pairingColumns: NcTableColumn<MeshPairedLink>[] = [
+  { key: 'a', label: 'MR A', minWidth: 300 },
+  { key: 'b', label: 'MR B', minWidth: 300 },
+  { key: 'status', label: '结果', width: 145 },
+]
+const pairingRowKey = (row: MeshPairedLink) => `${row.a?.record_id ?? ''}:${row.b?.record_id ?? ''}`
+let pairingRequest: AbortController | undefined
+
+function resetPairing() {
+  pairingRequest?.abort()
+  pairingRequest = undefined
+  pairingRows.value = []
+  pairingError.value = ''
+  pairingLoading.value = false
+}
+
+function changeSourceSelection(rows: MeshAnalysisSession[]) {
+  selectedDeleteSessions.value = rows
+  pairingVisible.value = false
+  resetPairing()
+}
+
+async function loadPairing() {
+  const [a, b] = selectedDeleteSessions.value
+  const tolerance = pairingTolerance.value
+  if (!a || !b || !pairingStart.value || !pairingEnd.value || tolerance == null) return
+  resetPairing()
+  const request = new AbortController()
+  pairingRequest = request
+  pairingLoading.value = true
+  try {
+    const rows = await pairMeshSources(a.session_id, b.session_id, pairingStart.value, pairingEnd.value, tolerance, request.signal)
+    if (request === pairingRequest) pairingRows.value = rows
+  } catch (error) {
+    if (request === pairingRequest) pairingError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    if (request === pairingRequest) pairingLoading.value = false
+  }
+}
 const apCoverageLoading = ref(false)
 const apCoverage = ref<MeshApCoverageAudit | null>(null)
 const sourceDeleteVisible = ref(false)
@@ -1582,6 +1628,8 @@ onActivated(() => {
 })
 onDeactivated(pauseMeshAnalysisPage)
 onBeforeUnmount(disposeMeshAnalysisPage)
+onDeactivated(resetPairing)
+onBeforeUnmount(resetPairing)
 watch(activeTab, (tab) => {
   if (selected.value) void loadTab(tab)
   if (tab === 'rssi') {
@@ -4773,6 +4821,27 @@ function exportTimestamp(now = new Date()): string {
       <template #footer><el-button @click="linkExportVisible = false">取消</el-button><el-button @click="saveSiteAnalysisParams(linkExportParams)">保存为局点默认</el-button><el-button type="primary" :loading="taskLoading" @click="exportLinkDetails">开始导出</el-button></template>
     </el-dialog>
 
+    <el-dialog v-model="pairingVisible" title="双 MR 配对" width="min(1280px, 96vw)" top="4vh" @close="resetPairing">
+      <div class="mesh-pairing-controls">
+        <el-date-picker v-model="pairingStart" type="datetime" value-format="YYYY-MM-DD HH:mm:ss" placeholder="开始时间" />
+        <el-date-picker v-model="pairingEnd" type="datetime" value-format="YYYY-MM-DD HH:mm:ss" placeholder="结束时间" />
+        <label>容差（毫秒） <el-input-number v-model="pairingTolerance" :min="0" :max="5000" :step="50" step-strictly /></label>
+        <el-button type="primary" :loading="pairingLoading" :disabled="!pairingStart || !pairingEnd || pairingTolerance == null" @click="loadPairing">查询配对</el-button>
+      </div>
+      <el-alert v-if="pairingError" type="error" :title="pairingError" :closable="false" show-icon />
+      <NcDataTable table-id="mesh-pairing:v1" route-key="/rail-transit/mesh-analysis" :data="pairingRows" :columns="pairingColumns"
+        :row-key="pairingRowKey" height="480" empty-text="暂无配对记录">
+          <template v-for="side in (['a', 'b'] as const)" :key="side" #[`cell-${side}`]="{ row }">
+            <template v-if="row[side]">
+              <div>{{ row[side].mr_name }} · {{ row[side].timestamp }} · {{ row[side].link_role }}</div>
+              <div>{{ row[side].peer_ap_mac || '—' }} / {{ row[side].peer_radio_mac || '—' }} · RSSI {{ row[side].rssi ?? '—' }}</div>
+              <div>{{ row[side].source_file }} · 行 {{ row[side].source_line_number ?? '—' }}</div>
+            </template>
+          </template>
+          <template #cell-status="{ row }">{{ row.status === 'matched' ? `匹配 · ${row.delta_ms} ms` : '未匹配' }}</template>
+      </NcDataTable>
+    </el-dialog>
+
     <el-dialog v-model="apCoverageVisible" title="AP 覆盖核查" width="min(1280px, 96vw)" top="4vh">
       <template v-if="apCoverage">
         <p class="hint">参与核查：{{ apCoverage.sources.length }} 个日志批次 · {{ apCoverage.sources.map((source) => source.mr_name).filter(Boolean).join('、') }}<br>时间范围：{{ apCoverage.sources.map((source) => `${source.first_sample_time || '—'} — ${source.last_sample_time || '—'}`).join('；') }}</p>
@@ -4869,9 +4938,10 @@ function exportTimestamp(now = new Date()): string {
           <NcMultiValueFilter v-model="filters.has_warning_values" :options="['true', 'false']" :labels="{ true: '有告警', false: '无告警' }" placeholder="全部数据告警" />
           <el-button type="primary" @click="filters.page = 1; refreshOverview()">查询</el-button>
           <el-button :loading="apCoverageLoading" :disabled="selectedDeleteSessions.length !== 2 || !isFeatureEnabled('capability.mesh.coverage_audit')" @click="openApCoverageAudit">核查 AP 覆盖</el-button>
+          <el-button v-if="isFeatureEnabled('capability.mesh.coverage_audit')" :disabled="selectedDeleteSessions.length !== 2" @click="pairingVisible = true">双 MR 配对</el-button>
           <el-button type="danger" plain :icon="Delete" :loading="sourceDeleteSubmitting" :disabled="!selectedDeleteSessions.length" @click="prepareSourceDelete(selectedDeleteSessions)">删除选中</el-button>
         </div>
-        <NcDataTable table-id="mesh-analysis-sessions:v3" route-key="/rail-transit/mesh-analysis" :data="sessions" :columns="sessionColumns" row-key="session_id" border height="340" empty-text="暂无已持久化 Mesh 分析来源" @selection-change="(rows: MeshAnalysisSession[]) => selectedDeleteSessions = rows">
+        <NcDataTable table-id="mesh-analysis-sessions:v3" route-key="/rail-transit/mesh-analysis" :data="sessions" :columns="sessionColumns" row-key="session_id" border height="340" empty-text="暂无已持久化 Mesh 分析来源" @selection-change="changeSourceSelection">
           <template #cell-warnings="{ row }"><el-tag :type="row.actionable_warning_count ? 'warning' : 'success'">{{ row.actionable_warning_count }}</el-tag></template>
           <template #cell-actions="{ row }"><el-button link type="primary" :loading="openingSessionId === row.session_id" @click.stop="openMeshAnalysisSession(row)">查看</el-button><el-button link type="danger" :icon="Delete" :loading="sourceDeleteSubmitting" @click.stop="prepareSourceDelete([row])">删除</el-button></template>
         </NcDataTable>

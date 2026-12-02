@@ -71,6 +71,12 @@ export const listMeshAnalysisSessions = (values: Record<string, QueryValue>): Pr
 export const auditMeshApCoverage = (sessionIds: string[]): Promise<MeshApCoverageAudit> => apiRequest(
   `${root}/ap-coverage/audit`, { method: 'POST', body: JSON.stringify({ session_ids: sessionIds }) },
 )
+export type MeshPairedLink = { a: MeshLinkDetail | null; b: MeshLinkDetail | null; delta_ms: number | null; status: 'matched' | 'unmatched' }
+export const pairMeshSources = (
+  sourceA: string, sourceB: string, start: string, end: string, tolerance: number, signal: AbortSignal,
+): Promise<MeshPairedLink[]> => apiRequest(
+  `${root}/pairing${qs({ source_a: sourceA, source_b: sourceB, time_from: start, time_to: end, tolerance_ms: tolerance })}`, { signal },
+)
 export const exportMeshApCoverage = (sessionIds: string[]): Promise<RailTransitTask> => apiRequest(
   `${root}/ap-coverage/export`, { method: 'POST', body: JSON.stringify({ session_ids: sessionIds }) },
 )

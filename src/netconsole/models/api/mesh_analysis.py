@@ -674,6 +674,21 @@ class MeshLinkPageDTO(ApiModel):
     operation_id: str | None = None
 
 
+class MeshPairedLinkDTO(ApiModel):
+    a: MeshLinkDetailDTO | None = None
+    b: MeshLinkDetailDTO | None = None
+    delta_ms: int | None = None
+    status: Literal["matched", "unmatched"]
+
+
+class MeshPairingRequestDTO(ApiModel):
+    source_a: str = Field(min_length=1)
+    source_b: str = Field(min_length=1)
+    time_from: str = Field(min_length=1)
+    time_to: str = Field(min_length=1)
+    tolerance_ms: int = Field(ge=0, le=5000)
+
+
 class MeshActiveBuildOrderDTO(ApiModel):
     sequence: int
     link_count: int | None = None
