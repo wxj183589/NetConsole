@@ -75,7 +75,7 @@ describe('App layout foundation', () => {
   })
 
   it('passes the remaining shell height through one scrollable route viewport', () => {
-    expect(source).toContain('height: 100dvh; display: flex; overflow: hidden;')
+    expect(source).toContain('height: 100dvh; display: flex; flex-direction: column; overflow: hidden;')
     expect(source).toContain('.app-main { display: flex; flex-direction: column; width: 100%; flex: 1; min-height: 0;')
     expect(styles).toContain('.app-route-viewport { flex: 1 1 auto; min-height: 0; overflow: auto; }')
     expect(source).toContain('.frontend-build-warning { flex: 0 0 auto;')

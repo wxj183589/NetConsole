@@ -330,12 +330,12 @@ let deviceListController: AbortController | undefined
 let viewDeactivated = false
 const deviceColumns = computed<NcTableColumn<DeviceListItem>[]>(() => [
   { key: 'selection', label: '', type: 'selection', valueType: 'selection', fixed: 'left', hideable: false, stretch: 'none' },
-  { key: 'name', label: '名称', valueType: 'name', fixed: 'left', stretch: 'priority', stretchWeight: 4, width: wideWorkspace.value ? 360 : 320 },
-  { key: 'primary_address', label: 'IP', valueType: 'ip', width: 274, maxWidth: 320, stretch: 'normal' },
+  { key: 'name', label: '名称', valueType: 'name', fixed: 'left', stretch: 'priority', stretchWeight: 4, width: wideWorkspace.value ? 276 : 224 },
+  { key: 'primary_address', label: 'IP', valueType: 'ip', width: 176, maxWidth: 240, stretch: 'normal' },
   { key: 'device_category', label: '设备大类', valueType: 'text', stretch: 'normal', visible: false, displayValue: (row) => row.device_category_label || '未分类' },
   { key: 'group_name', label: '分组', valueType: 'text', stretch: 'normal', visible: false },
-  { key: 'device_vendor', label: '厂商', valueType: 'text', width: wideWorkspace.value ? 204 : 112, stretch: 'normal', displayValue: (row) => row.vendor_label || row.device_vendor || '未分类' },
-  { key: 'device_subcategory', label: '设备类型', valueType: 'text', width: wideWorkspace.value ? 276 : 144, stretch: 'normal', displayValue: (row) => row.device_subcategory_label || '未分类' },
+  { key: 'device_vendor', label: '厂商', valueType: 'text', width: wideWorkspace.value ? 144 : 104, stretch: 'normal', displayValue: (row) => row.vendor_label || row.device_vendor || '未分类' },
+  { key: 'device_subcategory', label: '设备类型', valueType: 'text', width: wideWorkspace.value ? 184 : 126, stretch: 'normal', displayValue: (row) => row.device_subcategory_label || '未分类' },
   { key: 'device_model', label: '设备型号', valueType: 'text', stretch: 'normal', visible: false, displayValue: (row) => row.device_model || '—' },
   { key: 'collection_support', label: '采集支持', valueType: 'status', cellKind: 'tag', stretch: 'none', displayValue: (row) => collectionSupportLabel(row.collection_support), visible: false },
   { key: 'project_phase', label: '建设阶段', valueType: 'status', cellKind: 'tag', stretch: 'none', visible: false },
@@ -2171,6 +2171,10 @@ function deviceListErrorMessage(cause: unknown): string {
         :width="groupWidth" v-bind="devicePaneLimits.group"
         @preview="groupWidthPreview = $event" @resize="setLayout({ groupWidth: $event })" />
       <div class="device-main">
+        <div class="device-list-heading">
+          <h1>{{ t('devices.title', '设备管理') }}</h1>
+          <small v-if="hasLoaded">{{ pageData.total }} {{ t('devices.count_unit', '台设备') }}</small>
+        </div>
     <div class="content-card action-bar">
       <div class="device-action-group" role="group" :aria-label="t('devices.actions.primary', '主要操作')">
       <el-button type="primary" :icon="Plus" :disabled="!isFeatureEnabled('capability.devices.write')" @click="openCreate">新建设备</el-button>
@@ -2717,6 +2721,9 @@ function deviceListErrorMessage(cause: unknown): string {
 .device-workspace.is-narrow .device-context.compact { width: auto; }
 .device-workspace.is-narrow :deep(.device-groups) { width: min(var(--device-group-width), 25vw); min-width: 0; max-height: 65dvh; }
 .device-workspace.is-narrow :deep(.device-groups.is-collapsed) { width: 44px; }
+.device-list-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; padding: 0 4px 8px; }
+.device-list-heading h1 { margin: 0; font-size: var(--nc-font-size-title); }
+.device-list-heading small { color: var(--nc-text-secondary); }
 .device-main { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; }
 .page-heading, .detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
 .group-list { margin-top: 16px; max-height: 260px; overflow-y: auto; }

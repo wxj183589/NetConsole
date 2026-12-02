@@ -167,6 +167,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     scheduleSave()
   }
 
+  function moveTab(tabId: string, targetId: string): void {
+    const from = tabs.value.findIndex(tab => tab.id === tabId)
+    const to = tabs.value.findIndex(tab => tab.id === targetId)
+    if (from < 0 || to < 0 || from === to || tabs.value[from].pinned !== tabs.value[to].pinned) return
+    const [tab] = tabs.value.splice(from, 1)
+    tabs.value.splice(to, 0, tab)
+    scheduleSave()
+  }
+
   async function closeTab(tabId: string): Promise<void> {
     const index = tabs.value.findIndex((tab) => tab.id === tabId)
     if (index < 0 || tabs.value[index].pinned) return
@@ -479,6 +488,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     openRoute,
     openOrActivateRoute,
     activateTab,
+    moveTab,
     closeTab,
     closeOtherTabs,
     closeTabsToRight,

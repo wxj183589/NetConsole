@@ -71,6 +71,24 @@ describe('workspace store', () => {
     expect(duplicate?.cacheKey).not.toBe(deviceB.cacheKey)
   })
 
+  it('reorders tabs inside their pinned group without changing the active route', async () => {
+    const router = await createTestRouter()
+    const store = useWorkspaceStore()
+    await store.initialize(router)
+    const devices = await store.openOrActivateRoute('/devices')
+    const mesh = await store.openOrActivateRoute('/mesh')
+    const first = store.tabs[0]
+    store.pinTab(first.id)
+
+    store.moveTab(mesh.id, first.id)
+    expect(store.tabs[0].id).toBe(first.id)
+    store.moveTab(mesh.id, devices.id)
+    expect(store.tabs.map(tab => tab.id)).toEqual([first.id, mesh.id, devices.id])
+    expect(store.activeTabId).toBe(mesh.id)
+    expect(router.currentRoute.value.path).toBe('/mesh')
+    store.dispose()
+  })
+
   it('atomically reuses the MESH tab for a new session and keeps its cache key stable', async () => {
     const router = await createTestRouter()
     const store = useWorkspaceStore()

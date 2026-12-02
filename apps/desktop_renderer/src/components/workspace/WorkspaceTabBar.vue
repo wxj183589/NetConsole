@@ -13,6 +13,7 @@ import WorkspaceTabContextMenu from './WorkspaceTabContextMenu.vue'
 
 const workspace = useWorkspaceStore()
 const scrollHost = ref<HTMLElement>()
+const draggedTab = ref('')
 const contextVisible = ref(false)
 const contextX = ref(0)
 const contextY = ref(0)
@@ -113,7 +114,6 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="workspace-tab-bar" role="tablist" aria-label="工作区标签">
-    <WorkspaceNewPageMenu :items="navigationItems" @select="workspace.openOrActivateRoute" />
     <div ref="scrollHost" class="workspace-tab-scroll">
       <button
         v-for="tab in workspace.tabs"
@@ -124,6 +124,11 @@ onBeforeUnmount(() => {
         role="tab"
         :aria-selected="tab.id === workspace.activeTabId"
         :title="tab.title"
+        draggable="true"
+        @dragstart="draggedTab = tab.id; $event.dataTransfer?.setData('application/x-netconsole-workspace-tab', tab.id)"
+        @dragend="draggedTab = ''"
+        @dragover.prevent
+        @drop.prevent="workspace.moveTab(draggedTab, tab.id); draggedTab = ''"
         @click="activate(tab.id)"
         @auxclick.middle="workspace.closeTab(tab.id)"
         @contextmenu.prevent="openContext($event, tab)"
@@ -135,10 +140,14 @@ onBeforeUnmount(() => {
           class="workspace-tab__close"
           role="button"
           aria-label="关闭标签"
+          tabindex="0"
           @click.stop="workspace.closeTab(tab.id)"
+          @keydown.enter.stop.prevent="workspace.closeTab(tab.id)"
+          @keydown.space.stop.prevent="workspace.closeTab(tab.id)"
         ><el-icon><Close /></el-icon></span>
       </button>
     </div>
+    <WorkspaceNewPageMenu :items="navigationItems" @select="workspace.openOrActivateRoute" />
     <el-tooltip content="在新窗口打开" placement="bottom">
       <el-button text circle :icon="Link" aria-label="在新窗口打开" @click="popOutActive" />
     </el-tooltip>

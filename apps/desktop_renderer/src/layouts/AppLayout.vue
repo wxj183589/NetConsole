@@ -37,6 +37,11 @@ const BUILD_MISMATCH_MESSAGE = '当前 Desktop Renderer 资源与后端版本不
 const route = useRoute()
 const workspace = useWorkspaceStore()
 const version = ref('')
+const overlay = (navigator as Navigator & { windowControlsOverlay?: EventTarget & { visible: boolean } }).windowControlsOverlay
+const showNativeOverlay = ref(Boolean(overlay?.visible))
+const pageTitle = computed(() => route.name === 'dashboard'
+  ? navigationTitle('dashboard', '运维工作台')
+  : workspace.activeTab?.title || String(route.meta.title || ''))
 const backendBuildId = ref('')
 const frontendBuildId = ref('')
 const frontendMetaLoaded = ref(false)
@@ -124,6 +129,7 @@ async function openChangelog(): Promise<void> {
 
 function updateViewport(): void {
   viewportWidth.value = window.innerWidth
+  showNativeOverlay.value = Boolean(overlay?.visible)
   if (!mobile.value) drawerOpen.value = false
 }
 
@@ -173,6 +179,7 @@ watch(
 
 onMounted(async () => {
   window.addEventListener('resize', updateViewport)
+  overlay?.addEventListener('geometrychange', updateViewport)
   startExportSaveCoordinator()
   removeRuntimeStatusListener = onPlatformRuntimeStatusChanged((status) => {
     if (status.state === 'ready') {
@@ -205,6 +212,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', updateViewport)
+  overlay?.removeEventListener('geometrychange', updateViewport)
   stopExportSaveCoordinator()
   removeTraySiteSwitchListener?.()
   removeRuntimeStatusListener?.()
@@ -214,20 +222,19 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell">
-    <GlobalNavigationRail v-if="railVisible" :entries="navigationItems" :active="activeModule?.navigation_id" @select="selectModule" @hide="railVisible = false" />
-    <div class="app-workspace">
-      <header class="app-header">
-        <div class="header-leading">
-          <el-button v-if="!railVisible" text :icon="MenuIcon" :aria-label="t('shell.show_rail', '显示全局导航')" @click="railVisible = true" />
-          <el-button v-if="mobile || moduleHidden" text :icon="MenuIcon" :aria-label="t('shell.toggle_navigation', '切换导航')" @click="mobile ? toggleSidebar() : moduleHidden = false" />
-          <div class="header-title">{{ route.name === 'dashboard' ? navigationTitle('dashboard','运维工作台') : workspace.activeTab?.title || route.meta.title }}</div>
-        </div>
-        <div class="current-site-slot"><CurrentSiteIndicator /></div>
-        <div class="header-status">
-          <el-button text :title="t('shell.changelog', '打开更新日志')" @click="openChangelog">v{{ version || '--' }}</el-button>
-        </div>
-      </header>
+    <header class="workspace-title-bar" :class="{ 'native-overlay': showNativeOverlay }">
+      <div class="shell-navigation">
+        <el-button text :icon="MenuIcon"
+          :aria-label="railVisible ? t('shell.hide_rail', '隐藏全局导航') : t('shell.show_rail', '显示全局导航')"
+          :aria-pressed="!railVisible" @click="railVisible = !railVisible" />
+        <el-button v-if="mobile || moduleHidden" text :icon="MenuIcon" :aria-label="t('shell.toggle_navigation', '切换导航')" @click="mobile ? toggleSidebar() : moduleHidden = false" />
+      </div>
       <WorkspaceTabBar />
+      <div class="title-bar-drag-space" aria-hidden="true" />
+    </header>
+    <div class="shell-body">
+      <GlobalNavigationRail v-if="railVisible" :entries="navigationItems" :active="activeModule?.navigation_id" @select="selectModule" @hide="railVisible = false" />
+      <div class="app-workspace">
       <div class="workspace-body">
         <button v-if="mobile && drawerOpen" class="sidebar-overlay" type="button" :aria-label="t('shell.hide_module', '隐藏模块导航')" @click="drawerOpen = false" />
         <ModuleSidebar v-if="activeModule && !moduleHidden && (!mobile || drawerOpen)" :module="activeModule" :active="activeMenu" :compact="sidebarCollapsed"
@@ -237,21 +244,44 @@ onBeforeUnmount(() => {
           <AppRouteView />
         </main>
       </div>
-      <GlobalTaskStatusBar :backend-online="backendOnline" :data-root="dataRoot" :unattended-status="unattendedStatus">
-        <DesktopRuntimeStatus />
-      </GlobalTaskStatusBar>
+      </div>
     </div>
+    <GlobalTaskStatusBar :backend-online="backendOnline" :data-root="dataRoot" :unattended-status="unattendedStatus">
+      <template #identity>
+        <span class="status-brand">NetConsole</span>
+        <strong class="status-page-title" :title="pageTitle">{{ pageTitle }}</strong>
+      </template>
+      <template #site><CurrentSiteIndicator /></template>
+      <template #version>
+        <button class="status-version" type="button" :title="t('shell.changelog', '打开更新日志')" @click="openChangelog">v{{ version || '--' }}</button>
+      </template>
+      <DesktopRuntimeStatus />
+    </GlobalTaskStatusBar>
   </div>
 </template>
 
 <style scoped>
-.app-shell { --nc-workspace-rail-width: var(--nc-shell-sidebar-collapsed-width); --nc-workspace-module-width: 232px; height: 100dvh; display: flex; overflow: hidden; background: var(--nc-bg-app); color: var(--nc-text-primary); }
+.app-shell { --nc-workspace-rail-width: var(--nc-shell-sidebar-collapsed-width); --nc-workspace-module-width: 232px; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; background: var(--nc-bg-app); color: var(--nc-text-primary); }
+.shell-body { display: flex; flex: 1; min-width: 0; min-height: 0; }
 .app-workspace { min-width: 0; min-height: 0; flex: 1; display: flex; flex-direction: column; }
-.app-header { min-height: var(--nc-shell-header-height); display: flex; flex: none; gap: 12px; align-items: center; padding: 0 12px; background: var(--nc-bg-header); border-bottom: 1px solid var(--nc-border-light); }
-.header-leading { display: flex; align-items: center; gap: 4px; min-width: 0; }
-.header-title { font-weight: 600; overflow-wrap: anywhere; }
-.current-site-slot { margin-inline-start: auto; min-width: 0; }
-.header-status { display: flex; flex: 0 0 auto; align-items: center; }
+.workspace-title-bar { display: flex; flex: 0 0 44px; align-items: stretch; background: var(--nc-bg-header); border-bottom: 1px solid var(--nc-border-light); }
+.workspace-title-bar.native-overlay {
+  height: env(titlebar-area-height, 44px);
+  flex-basis: env(titlebar-area-height, 44px);
+  padding-inline-start: env(titlebar-area-x, 0px);
+  padding-inline-end: calc(100% - env(titlebar-area-width, 100%) - env(titlebar-area-x, 0px));
+  -webkit-app-region: drag;
+}
+.shell-navigation { display: flex; align-items: center; flex: none; padding-inline: 4px; -webkit-app-region: no-drag; }
+.workspace-title-bar :deep(.workspace-tab-bar) { flex: 0 1 auto; width: max-content; height: 100%; border-bottom: 0; -webkit-app-region: no-drag; }
+.workspace-title-bar :deep(.workspace-tab-scroll) { flex: 0 1 auto; align-items: center; gap: 4px; }
+.workspace-title-bar :deep(.workspace-tab) { height: 32px; width: min(168px, 24vw); border: 0; border-radius: var(--nc-radius-base); }
+.workspace-title-bar :deep(.workspace-tab__close) { margin-inline-start: auto; }
+.title-bar-drag-space { flex: 1 0 42px; }
+.native-overlay .title-bar-drag-space { -webkit-app-region: drag; user-select: none; }
+.status-brand { flex: none; color: var(--nc-text-primary); }
+.status-page-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--nc-text-primary); }
+.status-version { border: 0; padding: 0; background: transparent; color: var(--nc-text-secondary); font: inherit; cursor: pointer; }
 .workspace-body { flex: 1; min-height: 0; min-width: 0; display: flex; position: relative; }
 .app-main { display: flex; flex-direction: column; width: 100%; flex: 1; min-height: 0; min-width: 0; overflow: auto; padding: var(--nc-content-padding); }
 .frontend-build-warning { flex: 0 0 auto; margin-bottom: 8px; }

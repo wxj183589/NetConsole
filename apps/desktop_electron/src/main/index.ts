@@ -189,6 +189,7 @@ let uiPreferenceStore: UiPreferenceStore | undefined
 let terminalWindowManager: DetachedTerminalWindowManager<BrowserWindow> | undefined
 let desktopDataRoot = ''
 let desktopRuntimeMode: 'DEV' | 'PRODUCTION' = 'PRODUCTION'
+const overlayWindows = new WeakSet<BrowserWindow>()
 const windowDisplayGates = new WeakMap<BrowserWindow, RendererThemeDisplayGate>()
 const windowErrorCoordinators = new WeakMap<BrowserWindow, ManagedWindowErrorCoordinator>()
 const windowRetryNavigations = new WeakMap<BrowserWindow, ManagedRendererRetryNavigation>()
@@ -428,6 +429,7 @@ async function startDesktop(): Promise<void> {
         role === 'main' ? developmentMenu : false,
         NETCONSOLE_WINDOW_TITLE,
         role === 'workspace' ? bounds : undefined,
+        role === 'main' && process.platform === 'win32',
       )
       if (role === 'main') {
         mainWindow = window
@@ -781,11 +783,16 @@ async function startBackendWithSiteRecovery(
   }
 }
 
+function workspaceTitleBarOverlay(theme: 'light' | 'dark'): Electron.TitleBarOverlayOptions {
+  return { color: '#00000000', symbolColor: theme === 'dark' ? '#f2f4f7' : '#18212d', height: 44 }
+}
+
 function createMainWindow(
   development: boolean,
   developmentMenu = false,
   title = NETCONSOLE_WINDOW_TITLE,
   bounds?: WorkspaceWindowBounds,
+  useTitleBarOverlay = false,
 ): BrowserWindow {
   const window = new BrowserWindow({
     title,
@@ -809,6 +816,7 @@ function createMainWindow(
     minHeight: 680,
     show: false,
     frame: true,
+    ...(useTitleBarOverlay ? { titleBarStyle: 'hidden', titleBarOverlay: workspaceTitleBarOverlay('dark') } : {}),
     fullscreen: false,
     backgroundColor: DESKTOP_SAFE_BACKGROUND_COLOR,
     autoHideMenuBar: !developmentMenu,
@@ -817,6 +825,7 @@ function createMainWindow(
       development,
     ),
   })
+  if (useTitleBarOverlay) overlayWindows.add(window)
   window.on('page-title-updated', (event) => {
     event.preventDefault()
     setManagedWindowTitle(window, getManagedWindowTitle(window, title))
@@ -1467,7 +1476,12 @@ function handleRendererReady(report: RendererHostReport, sourceWindow: unknown):
   const window = resolveManagedDesktopWindow(sourceWindow)
   if (window && !terminalWindowManager?.windows.has(window)) workspaceWindowController?.acceptRendererReport(report, window)
   if ('resolvedTheme' in report) {
-    if (window) windowDisplayGates.get(window)?.acceptResolvedTheme()
+    if (window) {
+      if (overlayWindows.has(window)) {
+        window.setTitleBarOverlay(workspaceTitleBarOverlay(report.resolvedTheme))
+      }
+      windowDisplayGates.get(window)?.acceptResolvedTheme()
+    }
     return
   }
   if (report.phase === 'failed' && window && windowDisplayGates.get(window)?.isWaiting()) {
