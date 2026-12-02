@@ -178,6 +178,7 @@ onBeforeUnmount(() => {
         :class="['workspace-tab', { active: tab.id === workspace.activeTabId, pinned: tab.pinned, dragging: draggedTab === tab.id, 'drop-target': dropTarget === tab.id }]"
         type="button"
         role="tab"
+        :aria-label="tab.title"
         :aria-selected="tab.id === workspace.activeTabId"
         :title="tab.title"
         draggable="true"
@@ -223,3 +224,8 @@ onBeforeUnmount(() => {
     />
   </div>
 </template>
+
+<style scoped>
+.workspace-tab.dragging { opacity: 0.65; }
+.workspace-tab.drop-target { box-shadow: inset 3px 0 var(--nc-primary); }
+</style>

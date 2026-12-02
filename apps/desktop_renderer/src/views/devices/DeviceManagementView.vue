@@ -2340,7 +2340,7 @@ function deviceListErrorMessage(cause: unknown): string {
     <DevicePaneDivider v-if="contextMode === 'open' && !narrowWorkspace" label="调整设备详情宽度" controls="device-context-pane" side="right"
       :width="contextWidth" v-bind="devicePaneLimits.context"
       @preview="contextWidthPreview = $event" @resize="setLayout({ contextWidth: $event })" />
-    <ContextPanel v-if="contextDevice && contextMode !== 'closed'" id="device-context-pane" :mode="contextMode" kind="device"
+    <ContextPanel id="device-context-pane" :mode="contextMode" kind="device"
       title="设备详情" class="device-context" :class="{ 'device-context-glass': glassDetails }" @update:mode="setContextMode">
       <div class="device-context-body">
         <div class="device-detail-summary">
