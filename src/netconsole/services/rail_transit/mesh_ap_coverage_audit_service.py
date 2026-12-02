@@ -87,16 +87,23 @@ class MeshApCoverageAuditService:
                 f"AP Identity 索引不可用（{identity_state.status}），请刷新 AP Identity 后重试。"
             )
         observed = [self._observed_rows(context, index) for index, context in enumerate(contexts)]
-        sources = [
-            self._source_dto(context, observed[index])
-            for index, context in enumerate(contexts)
-        ]
         observed_by_ap, unmatched, identity_summary = self._resolve_observed(
             observed,
             identity_query,
             identity_scope=identity_state.site_id,
             identity_revision=identity_state.revision,
         )
+        sources = [
+            self._source_dto(
+                context,
+                observed[index],
+                distinct_canonical_ap_count=sum(
+                    bool(row["source"][index]["active"] or row["source"][index]["standby"])
+                    for row in observed_by_ap.values()
+                ),
+            )
+            for index, context in enumerate(contexts)
+        ]
         expected, excluded_expected, all_fit_keys = self._expected_fit_aps(site_id, identity_query)
 
         route_stations, route_sections = self._route_scope(observed_by_ap.values())
@@ -175,7 +182,9 @@ class MeshApCoverageAuditService:
         return self._identity_query
 
     @staticmethod
-    def _source_dto(context: Any, observed_rows: list[_ObservedAp]) -> MeshApCoverageSourceDTO:
+    def _source_dto(
+        context: Any, observed_rows: list[_ObservedAp], *, distinct_canonical_ap_count: int
+    ) -> MeshApCoverageSourceDTO:
         return MeshApCoverageSourceDTO(
             session_id=context.session_id,
             mr_name=context.mr_name,
@@ -189,13 +198,7 @@ class MeshApCoverageAuditService:
             distinct_peer_radio_count=len(
                 {mac_key for row in observed_rows for mac_key in row.radio_mac_keys}
             ),
-            distinct_canonical_ap_count=len(
-                {
-                    normalize_mac_key(row.physical_ap_mac)
-                    for row in observed_rows
-                    if normalize_mac_key(row.physical_ap_mac)
-                }
-            ),
+            distinct_canonical_ap_count=distinct_canonical_ap_count,
         )
 
     def _observed_rows(self, context: Any, source_index: int) -> list[_ObservedAp]:

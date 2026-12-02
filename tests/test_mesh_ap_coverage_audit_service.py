@@ -181,11 +181,6 @@ def test_ap_coverage_uses_valid_links_identity_and_observed_route_scope(tmp_path
             "UPDATE mesh_links SET peer_ap_mac = ?, peer_identity_status = 'matched' WHERE peer_radio_mac = ?",
             (physical_macs[1], "0000-0000-0011"),
         )
-    with sqlite3.connect(source_b) as connection:
-        connection.execute(
-            "UPDATE mesh_links SET peer_ap_mac = ?, peer_identity_status = 'matched' WHERE peer_radio_mac = ?",
-            (physical_macs[2], "0000-0000-0022"),
-        )
     metadata = {
         normalize_mac_key(physical_macs[index]) or "": {
             "name": f"AP-{index:02d}",
@@ -197,7 +192,7 @@ def test_ap_coverage_uses_valid_links_identity_and_observed_route_scope(tmp_path
         for index in range(1, 9)
     }
     identity = _FakeIdentityQuery(
-        {},
+        {normalize_mac_key("0000-0000-0022"): physical_macs[2]},
         metadata,
     )
     base_items = [
@@ -234,8 +229,9 @@ def test_ap_coverage_uses_valid_links_identity_and_observed_route_scope(tmp_path
     assert result.summary.coverage_percent == 66.67
     assert result.identity_summary.identity_scope == "current"
     assert result.identity_summary.mesh_distinct_canonical_ap_count == 2
-    assert result.identity_summary.persisted_matched_count == 2
-    assert result.identity_summary.fallback_requested_count == 1
+    assert result.identity_summary.persisted_matched_count == 1
+    assert result.identity_summary.fallback_requested_count == 2
+    assert result.identity_summary.fallback_matched_count == 1
     assert result.identity_summary.fallback_unmatched_count == 1
     assert result.sources[0].distinct_peer_radio_count == 2
     assert result.sources[0].distinct_canonical_ap_count == 1
