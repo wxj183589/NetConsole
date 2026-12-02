@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 
@@ -13,6 +13,10 @@ import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
 const projectRoot = fileURLToPath(new URL('../..', import.meta.url))
 const versionSource = readFileSync(resolve(projectRoot, 'src/netconsole/core/version.py'), 'utf8')
 const appVersion = versionSource.match(/^APP_VERSION\s*=\s*["']([^"']+)["']/m)?.[1]
+const elementPlusComponents = fileURLToPath(new URL('./node_modules/element-plus/es/components/', import.meta.url))
+const elementPlusStyles = readdirSync(elementPlusComponents, { withFileTypes: true })
+  .filter((entry) => entry.isDirectory() && existsSync(resolve(elementPlusComponents, entry.name, 'style/css.mjs')))
+  .map((entry) => `element-plus/es/components/${entry.name}/style/css`)
 const navigationSchemaVersion = 1
 const elementPlusResolver = ElementPlusResolver({ importStyle: process.env.VITEST ? false : 'css' })
 
@@ -129,6 +133,10 @@ export default defineConfig({
     }),
     desktopRendererBuildMetaPlugin(),
   ],
+  optimizeDeps: {
+    // Auto-imported styles from lazy routes must be discovered before navigation.
+    include: ['element-plus/es', ...elementPlusStyles],
+  },
   build: {
     outDir: 'dist',
     emptyOutDir: true,
