@@ -102,12 +102,12 @@ def test_invalid_persisted_values_are_normalized_without_losing_unknown_keys(
 
     store = SettingsStore(paths)
 
-    assert store.theme == "light"
+    assert store.theme == "dark"
     assert store.language == "zh_CN"
     assert store.values["external_terminal/type"] == "securecrt"
     assert store.dirty_keys == frozenset()
     persisted = json.loads(paths.settings_path.read_text(encoding="utf-8"))
-    assert persisted["theme"] == "light"
+    assert persisted["theme"] == "dark"
     assert persisted["language"] == "zh_CN"
     assert persisted["external_terminal/type"] == "securecrt"
     assert persisted["extension/owned"] == {"keep": True}

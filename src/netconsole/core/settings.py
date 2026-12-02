@@ -29,7 +29,7 @@ def normalize_task_event_retention_days(value: object) -> int:
 
 
 DEFAULT_SETTINGS = {
-    "theme": "light",
+    "theme": "dark",
     "language": "zh_CN",
     "theme_color": "#0078D4",
     "mica_enabled": False,

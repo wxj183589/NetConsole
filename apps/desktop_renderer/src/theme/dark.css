@@ -46,6 +46,9 @@ html[data-theme="dark"] {
   --nc-status-warning-bg: #49351a;
   --nc-status-danger-bg: #4a2428;
   --nc-status-info-bg: #303846;
+  --nc-status-running-bg: color-mix(in srgb, var(--nc-primary), var(--nc-bg-panel) 78%);
+  --nc-status-pending-bg: var(--nc-status-info-bg);
+  --nc-status-cancelled-bg: var(--nc-bg-muted);
   --nc-overlay: rgb(0 0 0 / 65%);
   --nc-shadow-card: 0 5px 20px rgb(0 0 0 / 24%);
   --nc-shadow-floating: 0 14px 38px rgb(0 0 0 / 42%);

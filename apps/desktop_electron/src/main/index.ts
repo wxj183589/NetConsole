@@ -631,7 +631,7 @@ async function startDesktop(): Promise<void> {
 
   startupProgressPage = new StartupProgressPage({
     window: mainWindow,
-    isDark: () => nativeTheme.shouldUseDarkColors,
+    isDark: () => true,
   })
   await startupProgressPage.load()
   startupTimeline.mark('electron.loading_view_shown')

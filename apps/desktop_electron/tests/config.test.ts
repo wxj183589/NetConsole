@@ -11,8 +11,8 @@ import {
 } from '../src/main/config'
 
 describe('desktop config', () => {
-  it('uses a safe light initial background and fixed resolved-theme colors', () => {
-    expect(DESKTOP_SAFE_BACKGROUND_COLOR).toBe('#f4f6f8')
+  it('uses a safe dark initial background and fixed resolved-theme colors', () => {
+    expect(DESKTOP_SAFE_BACKGROUND_COLOR).toBe('#0f141c')
     expect(resolveDesktopBackgroundColor('light')).toBe('#f4f6f8')
     expect(resolveDesktopBackgroundColor('dark')).toBe('#0f141c')
     const mainSource = readFileSync(fileURLToPath(new URL('../src/main/index.ts', import.meta.url)), 'utf8')

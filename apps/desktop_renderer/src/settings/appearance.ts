@@ -4,7 +4,7 @@ import { applyNetConsoleTheme, type ApplyThemeOptions } from '../theme/theme'
 import type { SystemSettingsSnapshot, SystemSettingsValues } from '../types/systemSettings'
 
 export const SAFE_SYSTEM_APPEARANCE = Object.freeze({
-  theme: 'light',
+  theme: 'dark',
   language: 'zh_CN',
   theme_color: '#0078D4',
 } satisfies Pick<SystemSettingsValues, 'theme' | 'language' | 'theme_color'>)

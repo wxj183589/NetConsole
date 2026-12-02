@@ -177,17 +177,29 @@ let contextTrigger: HTMLElement | undefined
 
 watch(workspaceElement, (element, _, onCleanup) => {
   if (!element || typeof ResizeObserver === 'undefined') return
+  let frame = 0
   const observer = new ResizeObserver(([entry]) => {
-    if (entry && entry.contentRect.width > 0) workspaceWidth.value = entry.contentRect.width
+    if (!entry) return
+    const width = Math.round(entry.contentRect.width)
+    cancelAnimationFrame(frame)
+    frame = requestAnimationFrame(() => {
+      if (width > 0 && width !== workspaceWidth.value) workspaceWidth.value = width
+    })
   })
   observer.observe(element)
-  onCleanup(() => observer.disconnect())
+  onCleanup(() => {
+    observer.disconnect()
+    cancelAnimationFrame(frame)
+  })
 })
 
 function showDeviceContext(row: DeviceListItem, event?: MouseEvent): void {
   contextTrigger = event?.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
   contextDeviceId.value = row.device_uuid
   contextMode.value = 'open'
+  if (narrowWorkspace.value) void nextTick(() => {
+    document.getElementById('device-context-pane')?.scrollIntoView?.({ block: 'nearest' })
+  })
 }
 
 async function setContextMode(mode: typeof contextMode.value): Promise<void> {
@@ -2146,7 +2158,7 @@ function deviceListErrorMessage(cause: unknown): string {
 
 <template>
   <section class="device-management" :data-density="layout.density" aria-label="设备管理">
-    <div ref="workspaceElement" class="device-workspace" :style="{ '--device-group-width': groupWidth + 'px', '--device-context-width': contextWidth + 'px' }">
+    <div ref="workspaceElement" class="device-workspace" :class="{ 'is-narrow': narrowWorkspace }" :style="{ '--device-group-width': groupWidth + 'px', '--device-context-width': contextWidth + 'px' }">
       <DeviceGroupPanel
         id="device-group-pane"
         :groups="pageData.groups" :counts="groupCounts" :totals="groupTotals" :selection="filters.group_values"
@@ -2699,9 +2711,12 @@ function deviceListErrorMessage(cause: unknown): string {
 .device-status-pill[data-tone="success"] { --pill-surface: var(--nc-status-success-bg); --pill-dot: var(--nc-success); }
 .device-status-pill[data-tone="warning"] { --pill-surface: var(--nc-status-warning-bg); --pill-dot: var(--nc-warning); }
 .device-status-pill[data-tone="danger"] { --pill-surface: var(--nc-status-danger-bg); --pill-dot: var(--nc-danger); }
-@container (width < 1100px) {
-  .device-context { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; box-shadow: var(--nc-shadow-sidebar); }
-}
+.device-workspace.is-narrow { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-auto-rows: max-content; align-content: start; overflow-y: auto; }
+.device-workspace.is-narrow .device-main { min-height: min(65dvh, 650px); }
+.device-workspace.is-narrow .device-context { grid-column: 2; width: 100%; max-height: 55dvh; }
+.device-workspace.is-narrow .device-context.compact { width: auto; }
+.device-workspace.is-narrow :deep(.device-groups) { width: min(var(--device-group-width), 25vw); min-width: 0; max-height: 65dvh; }
+.device-workspace.is-narrow :deep(.device-groups.is-collapsed) { width: 44px; }
 .device-main { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; }
 .page-heading, .detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
 .group-list { margin-top: 16px; max-height: 260px; overflow-y: auto; }
@@ -2776,5 +2791,5 @@ function deviceListErrorMessage(cause: unknown): string {
 @media (max-width: 760px) { .import-options { grid-template-columns: 1fr; } }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 @media (max-width: 1280px) { .filter-core-row > .el-input { flex-basis: 220px; } }
-@media (max-width: 760px) { .device-workspace { flex-direction: column; } .device-management { height: auto; min-height: 100%; overflow: visible; } .table-card { min-height: 55dvh; flex: none; } .filters, .form-grid, .form-grid.two-columns, .export-scope-summary, .batch-classification-form { grid-template-columns: 1fr; } .page-heading { align-items: flex-start; } }
+@media (max-width: 760px) {  .table-card { min-height: 55dvh; flex: none; } .filters, .form-grid, .form-grid.two-columns, .export-scope-summary, .batch-classification-form { grid-template-columns: 1fr; } .page-heading { align-items: flex-start; } }
 </style>

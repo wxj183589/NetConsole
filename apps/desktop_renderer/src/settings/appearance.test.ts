@@ -66,7 +66,7 @@ describe('system appearance bootstrap', () => {
     document.documentElement.style.setProperty('--nc-primary', '#16A34A')
 
     await expect(initializeSystemAppearance(() => Promise.reject(new Error('offline')))).resolves.toBe(false)
-    expect(document.documentElement.dataset.theme).toBe('light')
+    expect(document.documentElement.dataset.theme).toBe('dark')
     expect(document.documentElement.lang).toBe('zh-CN')
     expect(document.documentElement.style.getPropertyValue('--nc-primary')).toBe('#0078D4')
   })
@@ -80,7 +80,7 @@ describe('system appearance bootstrap', () => {
 
     applySafeSystemAppearance()
 
-    expect(document.documentElement.dataset.theme).toBe('light')
+    expect(document.documentElement.dataset.theme).toBe('dark')
     expect(reportRendererReady).not.toHaveBeenCalled()
   })
 })

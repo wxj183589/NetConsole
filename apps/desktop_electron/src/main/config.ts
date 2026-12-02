@@ -4,11 +4,11 @@ import { isAbsolute, relative, resolve } from 'node:path'
 import type { DesktopResolvedTheme } from '../shared/bridge'
 import type { DesktopStorageMode } from './development-data-root'
 
-export const DESKTOP_SAFE_BACKGROUND_COLOR = '#f4f6f8'
+export const DESKTOP_SAFE_BACKGROUND_COLOR = '#0f141c'
 
 const DESKTOP_THEME_BACKGROUND = Object.freeze({
-  light: DESKTOP_SAFE_BACKGROUND_COLOR,
-  dark: '#0f141c',
+  light: '#f4f6f8',
+  dark: DESKTOP_SAFE_BACKGROUND_COLOR,
 } satisfies Record<DesktopResolvedTheme, string>)
 
 export function resolveDesktopBackgroundColor(theme: DesktopResolvedTheme): string {

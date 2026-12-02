@@ -46,6 +46,11 @@ html:root {
 }
 
 html[data-theme="dark"] {
+  --el-color-success-light-9: var(--nc-status-success-bg);
+  --el-color-warning-light-9: var(--nc-status-warning-bg);
+  --el-color-danger-light-9: var(--nc-status-danger-bg);
+  --el-color-error-light-9: var(--nc-status-danger-bg);
+  --el-color-info-light-9: var(--nc-status-info-bg);
   --el-color-primary-light-3: color-mix(in srgb, var(--nc-primary), #000000 22%);
   --el-color-primary-light-5: color-mix(in srgb, var(--nc-primary), #000000 38%);
   --el-color-primary-light-7: color-mix(in srgb, var(--nc-primary), #000000 52%);

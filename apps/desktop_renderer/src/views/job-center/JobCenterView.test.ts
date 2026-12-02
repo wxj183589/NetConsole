@@ -775,7 +775,7 @@ describe('Job Center saved artifact capability lifecycle', () => {
       await Promise.resolve()
       for (const site of ['beta', 'alpha']) {
         const query = `device_only=true&expected_site=${site}`
-        pending.get(`/api/job-center/tasks?${query}`)?.([])
+        pending.get(`/api/job-center/tasks?${query}&limit=51&offset=0`)?.([])
         pending.get(`/api/job-center/summary?${query}`)?.({ total: site === 'beta' ? 12 : 99 })
         await Promise.resolve()
         await nextTick()
