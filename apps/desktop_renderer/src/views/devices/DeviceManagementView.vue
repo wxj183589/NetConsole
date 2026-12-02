@@ -6,6 +6,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { Connection, Edit, Hide, MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import DevicePaneDivider from './DevicePaneDivider.vue'
+import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
+import { deviceLayoutKey, deviceDensityOptions, devicePaneLimits, readDeviceLayout } from './deviceLayout'
 
 import { ApiRequestError } from '../../api/client'
 import { isFeatureEnabled } from '../../features'
@@ -150,15 +152,27 @@ const workspaceElement = ref<HTMLElement | null>(null)
 const tableHost = ref<HTMLElement | null>(null)
 const workspaceWidth = ref(0)
 const groupExpandedOverride = ref<boolean | null>(null)
-const groupWidthOverride = ref<number | null>(null)
-const contextWidthOverride = ref<number | null>(null)
-const comfortableDensity = ref(false)
+const layout = ref(readDeviceLayout(readUiPreference(deviceLayoutKey, null)))
+const groupWidthPreview = ref<number | null>(null)
+const contextWidthPreview = ref<number | null>(null)
+let layoutEdited = false
+
+function setLayout(patch: Partial<typeof layout.value>): void {
+  layoutEdited = true
+  layout.value = { ...layout.value, ...patch }
+  void saveUiPreference(deviceLayoutKey, layout.value).catch(() => undefined)
+}
+
+onMounted(async () => {
+  const stored = await loadUiPreference(deviceLayoutKey, layout.value)
+  if (!layoutEdited) layout.value = readDeviceLayout(stored)
+})
 const glassDetails = ref(false)
 const narrowWorkspace = computed(() => workspaceWidth.value > 0 && workspaceWidth.value < 1100)
 const wideWorkspace = computed(() => workspaceWidth.value >= 2000)
 const groupExpanded = computed(() => groupExpandedOverride.value ?? !narrowWorkspace.value)
-const groupWidth = computed(() => groupWidthOverride.value ?? (wideWorkspace.value ? 232 : 200))
-const contextWidth = computed(() => contextWidthOverride.value ?? (wideWorkspace.value ? 384 : 320))
+const groupWidth = computed(() => groupWidthPreview.value ?? layout.value.groupWidth ?? (wideWorkspace.value ? 232 : 200))
+const contextWidth = computed(() => contextWidthPreview.value ?? layout.value.contextWidth ?? (wideWorkspace.value ? 384 : 320))
 let contextTrigger: HTMLElement | undefined
 
 watch(workspaceElement, (element, _, onCleanup) => {
@@ -2131,7 +2145,7 @@ function deviceListErrorMessage(cause: unknown): string {
 </script>
 
 <template>
-  <section class="device-management" :class="{ 'density-comfortable': comfortableDensity }" aria-label="设备管理">
+  <section class="device-management" :data-density="layout.density" aria-label="设备管理">
     <div ref="workspaceElement" class="device-workspace" :style="{ '--device-group-width': groupWidth + 'px', '--device-context-width': contextWidth + 'px' }">
       <DeviceGroupPanel
         id="device-group-pane"
@@ -2142,7 +2156,8 @@ function deviceListErrorMessage(cause: unknown): string {
         @toggle="groupExpandedOverride = !groupExpanded"
       />
       <DevicePaneDivider v-if="groupExpanded && !narrowWorkspace" label="调整设备分组宽度" controls="device-group-pane" side="left"
-        :width="groupWidth" :min="176" :max="288" @resize="groupWidthOverride = $event" />
+        :width="groupWidth" v-bind="devicePaneLimits.group"
+        @preview="groupWidthPreview = $event" @resize="setLayout({ groupWidth: $event })" />
       <div class="device-main">
     <div class="content-card action-bar">
       <div class="device-action-group" role="group" :aria-label="t('devices.actions.primary', '主要操作')">
@@ -2157,7 +2172,8 @@ function deviceListErrorMessage(cause: unknown): string {
         <el-button :icon="MoreFilled">更多操作</el-button>
         <template #dropdown>
           <el-dropdown-menu>
-            <el-dropdown-item @click="comfortableDensity = !comfortableDensity">{{ comfortableDensity ? '使用紧凑密度' : '使用舒适密度' }}</el-dropdown-item>
+            <el-dropdown-item v-for="option in deviceDensityOptions" :key="option.value"
+              :disabled="layout.density === option.value" @click="setLayout({ density: option.value })">{{ option.label }}</el-dropdown-item>
             <el-dropdown-item @click="glassDetails = !glassDetails">{{ glassDetails ? '使用实色详情' : '使用半透明详情' }}</el-dropdown-item>
             <el-dropdown-item :disabled="selectedUuids.length !== 1 || !isFeatureEnabled('module.task_center')" @click="router.push({ name: 'tasks', query: { create_for_device: selectedUuids[0] } })">创建设备任务</el-dropdown-item>
             <el-dropdown-item :disabled="selectedUuids.length !== 1 || !isFeatureEnabled('module.console')" @click="openInternalConsole()">内置控制台</el-dropdown-item>
@@ -2290,7 +2306,8 @@ function deviceListErrorMessage(cause: unknown): string {
 
       </div>
     <DevicePaneDivider v-if="contextDevice && contextMode === 'open' && !narrowWorkspace" label="调整设备详情宽度" controls="device-context-pane" side="right"
-      :width="contextWidth" :min="300" :max="440" @resize="contextWidthOverride = $event" />
+      :width="contextWidth" v-bind="devicePaneLimits.context"
+      @preview="contextWidthPreview = $event" @resize="setLayout({ contextWidth: $event })" />
     <ContextPanel v-if="contextDevice && contextMode !== 'closed'" id="device-context-pane" :mode="contextMode" kind="device"
       title="设备详情" class="device-context" :class="{ 'device-context-glass': glassDetails }" @update:mode="setContextMode">
       <div class="device-context-body">
@@ -2622,11 +2639,30 @@ function deviceListErrorMessage(cause: unknown): string {
 <style scoped>
 .device-management {
   --device-row-height: 40px;
+  --device-cell-padding: 0px;
+  --device-table-font: inherit;
+  --device-toolbar-gap: 8px;
+  --device-toolbar-padding: 8px;
+  --device-action-gap: 6px;
   --device-glass-surface: color-mix(in srgb, var(--nc-bg-elevated) 90%, transparent);
   --device-focus: var(--nc-text-active);
 }
 .device-management { display: flex; width: 100%; height: 100%; max-width: none; min-width: 0; min-height: 0; flex-direction: column; margin: 0; overflow: hidden; }
-.device-management.density-comfortable { --device-row-height: 50px; }
+.device-management[data-density="compact"] {
+  --device-row-height: 34px;
+  --device-table-font: 13px;
+  --device-toolbar-gap: 6px;
+  --device-toolbar-padding: 5px;
+  --device-action-gap: 3px;
+}
+.device-management[data-density="comfortable"] {
+  --device-row-height: 50px;
+  --device-cell-padding: 4px;
+  --device-table-font: 15px;
+  --device-toolbar-gap: 12px;
+  --device-toolbar-padding: 10px;
+  --device-action-gap: 8px;
+}
 .device-management :deep(:focus-visible) { outline: 2px solid var(--device-focus); outline-offset: -2px; }
 .device-workspace { display: flex; flex: 1; min-height: 0; gap: 6px; position: relative; container-type: inline-size; }
 .device-management { position: relative; }
@@ -2681,7 +2717,7 @@ function deviceListErrorMessage(cause: unknown): string {
 .advanced-filter-panel { padding-top: 8px; border-top: 1px solid var(--nc-divider); }
 .filter-active-note { color: var(--nc-text-secondary); font-size: 12px; }
 .state-alert { margin-bottom: 14px; }
-.action-bar, .device-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; margin-bottom: 8px; }
+.action-bar, .device-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--device-toolbar-gap); padding: var(--device-toolbar-padding) 12px; margin-bottom: 8px; }
 .device-batch-bar { background: var(--el-color-primary-light-9); }
 .device-batch-bar > span { font-weight: 600; }
 .device-batch-bar > small { color: var(--nc-text-secondary); }
@@ -2709,8 +2745,8 @@ function deviceListErrorMessage(cause: unknown): string {
 .device-table-host { display: flex; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; }
 .device-table-host > .el-empty { flex: 1; }
 .device-table-host :deep(.el-table__header th.el-table__cell) { height: 36px; }
-.device-table-host :deep(.el-table__body td.el-table__cell) { height: var(--device-row-height); }
-.device-table-host :deep(.el-table__cell .el-button + .el-button) { margin-inline-start: 6px; }
+.device-table-host :deep(.el-table__body td.el-table__cell) { height: var(--device-row-height); padding-block: var(--device-cell-padding); font-size: var(--device-table-font); }
+.device-table-host :deep(.el-table__cell .el-button + .el-button) { margin-inline-start: var(--device-action-gap); }
 .table-card :deep(.el-pagination) { justify-content: flex-end; padding: 14px 16px 0; }
 .table-card strong, .table-card small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .table-card small { margin-top: 4px; color: var(--nc-text-tertiary); }
