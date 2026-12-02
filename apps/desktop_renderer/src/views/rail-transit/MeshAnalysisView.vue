@@ -2,6 +2,7 @@
 import EngineeringContextPanel from '../../components/rail-transit/EngineeringContextPanel.vue'
 import {
   computed,
+  defineAsyncComponent,
   markRaw,
   nextTick,
   onActivated,
@@ -216,6 +217,12 @@ const pairingStart = ref('')
 const pairingEnd = ref('')
 const pairingTolerance = ref<number | undefined>(200)
 const pairingRows = ref<MeshPairedLink[]>([])
+const pairingFilter = ref<'all' | MeshPairedLink['status']>('all')
+const pairingPage = ref(1)
+const pairingPageSize = 25
+const filteredPairingRows = computed(() => pairingFilter.value === 'all' ? pairingRows.value : pairingRows.value.filter(row => row.status === pairingFilter.value))
+const visiblePairingRows = computed(() => filteredPairingRows.value.slice((pairingPage.value - 1) * pairingPageSize, pairingPage.value * pairingPageSize))
+const MeshPairingCharts = defineAsyncComponent(() => import('../../components/mesh-analysis/MeshPairingCharts.vue'))
 const pairingError = ref('')
 const pairingLoading = ref(false)
 const pairingColumns: NcTableColumn<MeshPairedLink>[] = [
@@ -230,6 +237,7 @@ function resetPairing() {
   pairingRequest?.abort()
   pairingRequest = undefined
   pairingRows.value = []
+  pairingPage.value = 1
   pairingError.value = ''
   pairingLoading.value = false
 }
@@ -4829,7 +4837,13 @@ function exportTimestamp(now = new Date()): string {
         <el-button type="primary" :loading="pairingLoading" :disabled="!pairingStart || !pairingEnd || pairingTolerance == null" @click="loadPairing">查询配对</el-button>
       </div>
       <el-alert v-if="pairingError" type="error" :title="pairingError" :closable="false" show-icon />
-      <NcDataTable table-id="mesh-pairing:v1" route-key="/rail-transit/mesh-analysis" :data="pairingRows" :columns="pairingColumns"
+      <MeshPairingCharts v-if="pairingVisible && pairingRows.length" :rows="pairingRows" />
+      <el-select v-model="pairingFilter" aria-label="配对结果筛选" @change="pairingPage = 1">
+        <el-option label="全部结果" value="all" />
+        <el-option label="已匹配" value="matched" />
+        <el-option label="未匹配" value="unmatched" />
+      </el-select>
+      <NcDataTable table-id="mesh-pairing:v1" route-key="/rail-transit/mesh-analysis" :data="visiblePairingRows" :columns="pairingColumns"
         :row-key="pairingRowKey" height="480" empty-text="暂无配对记录">
           <template v-for="side in (['a', 'b'] as const)" :key="side" #[`cell-${side}`]="{ row }">
             <template v-if="row[side]">
@@ -4840,6 +4854,7 @@ function exportTimestamp(now = new Date()): string {
           </template>
           <template #cell-status="{ row }">{{ row.status === 'matched' ? `匹配 · ${row.delta_ms} ms` : '未匹配' }}</template>
       </NcDataTable>
+      <el-pagination v-model:current-page="pairingPage" :page-size="pairingPageSize" :total="filteredPairingRows.length" layout="prev, pager, next" />
     </el-dialog>
 
     <el-dialog v-model="apCoverageVisible" title="AP 覆盖核查" width="min(1280px, 96vw)" top="4vh">
