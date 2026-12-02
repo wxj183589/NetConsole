@@ -245,7 +245,7 @@ class Harness:
             time.sleep(0.5)
         raise RuntimeError(f"Readiness timeout: {error}")
 
-    def udp_sender(self):
+    def udp_sender(self, destination):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             while not self.stop_udp.is_set():
                 stamp = datetime.now().strftime("%b %d %H:%M:%S %Y")
@@ -261,7 +261,7 @@ class Harness:
                         peer_mac = "0200-0000-0002"
                         self.ap_switch_sent += 1
                     message = f"<189>{stamp} MR{train:03}{role} %%10WMESH/5/MESH_LINKUP: Mesh Link on the interface WLAN-MeshLink841 is up: peer MAC = {peer_mac}, peer radio mode = 3, RSSI = 25 validation_seq={self.sent} " + "x" * 600
-                    sock.sendto(message.encode(), ("127.0.0.1", self.udp_port))
+                    sock.sendto(message.encode(), destination)
                     self.sent += 1
                 self.stop_udp.wait(0.2)
 
@@ -339,7 +339,12 @@ class Harness:
         self.wait(lambda: self.cdp("location.pathname==='/rail-transit/ground-unattended'"))
         if self.ap_switch_enabled:
             self.ap_switch_at = time.monotonic() + self.ap_switch_delay_seconds
-        self.udp_thread = threading.Thread(target=self.udp_sender, daemon=True)
+        listener_host, listener_port = health["udp_listen_address"].rsplit(":", 1)
+        if listener_host not in local_ips or int(listener_port) != self.udp_port:
+            raise RuntimeError("Ground Syslog listener does not match the owned test endpoint")
+        self.udp_thread = threading.Thread(
+            target=self.udp_sender, args=((listener_host, self.udp_port),), daemon=True
+        )
         self.udp_thread.start()
         self.started = time.monotonic()
         self.summary["status"] = "RUNNING"
@@ -382,6 +387,9 @@ class Harness:
         self.wait(lambda: not self.api("/status").get("active_run_id"), 90)
         self.summary["final_health_after_stop"] = self.api("/health")
         final_health = self.summary["final_health_after_stop"]
+        syslog_counts = {name: final_health.get(name) for name in ("received", "written", "parsed", "db_saved")}
+        if not self.sent or any(count != self.sent for count in syslog_counts.values()) or final_health.get("dropped"):
+            raise RuntimeError(f"Syslog count mismatch: sent={self.sent}, counts={syslog_counts}")
         resident = self.api("/heartbeat/runtime")
         self.summary["heartbeat_resident_after_ground_stop"] = {
             "target_count": resident.get("target_count"),
