@@ -42,6 +42,7 @@ describe('preload bridge', () => {
       'onTaskCenterOpenRequested',
       'onTerminalSync',
       'onTraySiteSwitchRequested',
+      'onWorkspaceTabTransferred',
       'openExternalUrl',
       'openMeshAnalysisSessionLocation',
       'openOnlineMrSessionLocation',
