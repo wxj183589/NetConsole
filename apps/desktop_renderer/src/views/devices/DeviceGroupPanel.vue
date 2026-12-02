@@ -41,7 +41,7 @@ function toggle(): void {
       />
     </div>
     <template v-if="expanded">
-      <el-input v-if="props.expanded !== undefined && groups.length > 5" v-model="search" class="device-groups-search" clearable size="small"
+      <el-input v-if="props.expanded !== undefined && groups.length > 0" v-model="search" class="device-groups-search" clearable size="small"
         :aria-label="t('device_groups.search', '搜索分组')" :placeholder="t('device_groups.search', '搜索分组')" />
       <button type="button" :class="{ active: !selection.length }" :aria-pressed="!selection.length" @click="$emit('select', [])"><el-icon><Grid /></el-icon> {{ t('device_groups.all', '全部设备') }} <span v-if="totals">({{ totals.total }})</span></button>
       <button type="button" :class="{ active: selection.length === 1 && selection[0] === '__ungrouped__' }" :aria-pressed="selection.length === 1 && selection[0] === '__ungrouped__'" @click="$emit('select', ['__ungrouped__'])"><el-icon><FolderOpened /></el-icon> {{ t('device_groups.ungrouped', '未分组') }} <span v-if="totals">({{ totals.ungrouped }})</span></button>

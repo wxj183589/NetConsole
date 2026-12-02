@@ -1,6 +1,6 @@
 import type { IpcRendererEvent } from 'electron'
 
-import type { BackendStatus, NetConsoleDesktopBridge, RendererRecoveryState, TerminalSyncEvent, TerminalSyncTarget } from '../shared/bridge'
+import type { BackendStatus, NetConsoleDesktopBridge, RendererRecoveryState, WorkspaceTabTransferEvent, TerminalSyncEvent, TerminalSyncTarget } from '../shared/bridge'
 import { DESKTOP_IPC } from '../shared/bridge'
 import { validateTerminalSyncRequest } from '../shared/terminal-sync'
 import {
@@ -98,6 +98,11 @@ export function createDesktopBridge(ipcRenderer: IpcRendererLike, droppedFilePat
       DESKTOP_IPC.openWorkspaceWindow,
       validateWorkspaceWindowOpenRequest(request),
     ) as ReturnType<NonNullable<NetConsoleDesktopBridge['openWorkspaceWindow']>>,
+    onWorkspaceTabTransferred: (listener) => {
+      const wrapped = (_event: IpcRendererEvent, value: unknown) => listener(value as WorkspaceTabTransferEvent)
+      ipcRenderer.on(DESKTOP_IPC.workspaceTabTransferred, wrapped)
+      return () => ipcRenderer.removeListener(DESKTOP_IPC.workspaceTabTransferred, wrapped)
+    },
     getWorkspaceWindowState: () => ipcRenderer.invoke(
       DESKTOP_IPC.getWorkspaceWindowState,
     ) as ReturnType<NonNullable<NetConsoleDesktopBridge['getWorkspaceWindowState']>>,

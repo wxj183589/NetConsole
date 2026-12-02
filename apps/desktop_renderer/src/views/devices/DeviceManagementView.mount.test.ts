@@ -80,7 +80,11 @@ vi.mock('../../api/deviceManagement', async (importOriginal) => ({
 
 vi.mock('../../features', () => ({ isFeatureEnabled: mocks.featureEnabled }))
 vi.mock('../../api/siteStorage', () => ({ getActiveSite: mocks.getActiveSite }))
-vi.mock('../../stores/deviceManagement', () => ({ useDeviceManagementQueryStore: () => mocks.deviceQueryStore }))
+vi.mock('../../stores/deviceManagement', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../stores/deviceManagement')>(),
+  useDeviceManagementQueryStore: () => mocks.deviceQueryStore,
+}))
+vi.mock('../../stores/workspace', () => ({ useWorkspaceStore: () => ({ activeTab: null }) }))
 vi.mock('../../stores/tasks', () => ({ useTaskStore: () => mocks.taskStore }))
 vi.mock('vue-router', () => ({
   useRoute: () => ({ query: {} }),

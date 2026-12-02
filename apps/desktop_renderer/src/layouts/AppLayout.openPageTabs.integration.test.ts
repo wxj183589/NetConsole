@@ -592,6 +592,7 @@ describe('AppLayout workspace tabs with real async routes', () => {
     const heapBefore = process.memoryUsage().heapUsed
 
     for (let index = 0; index < 20; index += 1) {
+      await wrapper.get('.rail [aria-label="轨道交通"]').trigger('click')
       const baseDataMenu = findButtonByText(wrapper, '.el-menu-item', '基础资料')
       await baseDataMenu!.trigger('click')
       await flushPromises()
@@ -618,6 +619,7 @@ describe('AppLayout workspace tabs with real async routes', () => {
       heapDelta: heapAfter - heapBefore,
     }))
 
+    await wrapper.get('.rail [aria-label="轨道交通"]').trigger('click')
     const baseDataMenu = findButtonByText(wrapper, '.el-menu-item', '基础资料')
     await baseDataMenu!.trigger('click')
     await flushPromises()

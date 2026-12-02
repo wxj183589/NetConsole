@@ -6,6 +6,8 @@ import type {
   WorkspaceWindowOpenRequest,
   WorkspaceWindowSnapshot,
   WorkspaceWindowStateResult,
+  WorkspaceTabSnapshot,
+  WorkspaceTabTransferEvent,
 } from '../shared/bridge'
 import {
   WORKSPACE_LAYOUT_MAX_WINDOWS,
@@ -45,6 +47,7 @@ export interface WorkspaceWindowControllerOptions {
   createWindow(role: 'main' | 'workspace', bounds?: WorkspaceWindowBounds): WorkspaceWindowLike
   buildTarget(routeFullPath: string, windowId: string, role: 'main' | 'workspace'): string
   prepareNavigation(window: WorkspaceWindowLike, target: string): void
+  onTabTransferred?(window: WorkspaceWindowLike, event: WorkspaceTabTransferEvent): void
   loadLoadingPage(window: WorkspaceWindowLike): Promise<void>
   loadFailurePage(window: WorkspaceWindowLike, title: string, detail: string): Promise<void>
   getWorkAreas(): WorkspaceWindowBounds[]
@@ -81,6 +84,7 @@ export class WorkspaceWindowController {
   private readonly restored: PersistedWorkspaceWindow[]
   private layoutTimer: ReturnType<typeof setTimeout> | undefined
   private acceptingWindows = true
+  private readonly transferringTabs = new Set<string>()
   private mainWindowId = 'main'
 
   constructor(
@@ -123,7 +127,48 @@ export class WorkspaceWindowController {
     this.emitVisibleCount()
   }
 
-  async open(request: WorkspaceWindowOpenRequest): Promise<NativeActionResult> {
+  async open(request: WorkspaceWindowOpenRequest, sender?: unknown): Promise<NativeActionResult> {
+    if (!request.tabId) return this.openNewWindow(request)
+    const source = request.fromWindowId ? this.managed.get(request.fromWindowId) : this.findByWindow(sender)
+    const destination = request.fromWindowId ? this.findByWindow(sender) : undefined
+    const tab = source?.snapshot?.tabs.find(item => item.id === request.tabId)
+    if (!source || !tab || tab.pinned || source.window.isDestroyed() || this.transferringTabs.has(tab.id)) {
+      return { success: false, error: '源标签已关闭或不可移动' }
+    }
+    if (request.fromWindowId && (!destination || destination === source || destination.window.isDestroyed())) {
+      return { success: false, error: '目标窗口不可用' }
+    }
+    this.transferringTabs.add(tab.id)
+    try {
+      if (destination) {
+        const snapshot = destination.snapshot
+        if (!snapshot || snapshot.tabs.length >= 40 || snapshot.tabs.some(item => item.identityKey === tab.identityKey)) {
+          return { success: false, error: '目标窗口已有同一页面或已达标签上限' }
+        }
+        destination.snapshot = { ...snapshot, tabs: [...snapshot.tabs, tab], activeTabId: tab.id }
+        this.persistManaged(destination)
+        this.options.onTabTransferred?.(destination.window, { added: tab })
+      } else {
+        const result = await this.openNewWindow(request, tab)
+        if (!result.success) return result
+      }
+      if (!source.window.isDestroyed()) {
+        if (source.snapshot) {
+          const remaining = source.snapshot.tabs.filter(item => item.id !== tab.id)
+          const activeTabId = remaining.some(item => item.id === source.snapshot?.activeTabId)
+            ? source.snapshot.activeTabId : remaining[0]?.id
+          source.snapshot = activeTabId ? { ...source.snapshot, tabs: remaining, activeTabId } : null
+          this.persistManaged(source)
+        }
+        this.options.onTabTransferred?.(source.window, { removed: tab.id })
+      }
+      return { success: true }
+    } finally {
+      this.transferringTabs.delete(tab.id)
+    }
+  }
+
+  private async openNewWindow(request: WorkspaceWindowOpenRequest, tab?: WorkspaceTabSnapshot): Promise<NativeActionResult> {
     if (!this.acceptingWindows || this.options.isExplicitQuit()) {
       return { success: false, error: '应用正在退出，不能创建新窗口' }
     }
@@ -131,7 +176,9 @@ export class WorkspaceWindowController {
       return { success: false, error: `工作区窗口最多允许 ${WORKSPACE_LAYOUT_MAX_WINDOWS} 个` }
     }
     const windowId = `workspace-${randomUUID()}`
-    const snapshot = createInitialSnapshot(windowId, request)
+    const snapshot = tab
+      ? { schemaVersion: 1 as const, windowId, activeTabId: tab.id, tabs: [tab] }
+      : createInitialSnapshot(windowId, request)
     const record: PersistedWorkspaceWindow = {
       ...defaultWindowRecord(windowId, 'workspace'),
       snapshot,

@@ -5,6 +5,7 @@ import { ElButton, ElMessage, ElNotification } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
 import { Connection, Edit, Hide, MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
+import { useWorkspaceStore } from '../../stores/workspace'
 import DevicePaneDivider from './DevicePaneDivider.vue'
 import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
 import { deviceLayoutKey, deviceDensityOptions, devicePaneLimits, readDeviceLayout } from './deviceLayout'
@@ -48,7 +49,7 @@ import {
 import { useExternalTerminalLauncher } from '../../composables/useExternalTerminalLauncher'
 import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
 import { getActiveSite } from '../../api/siteStorage'
-import { useDeviceManagementQueryStore } from '../../stores/deviceManagement'
+import { readDeviceTabState, saveDeviceTabState, useDeviceManagementQueryStore } from '../../stores/deviceManagement'
 import { useTaskStore } from '../../stores/tasks'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 import { t } from '../../i18n/runtime'
@@ -119,6 +120,7 @@ const router = useRouter()
 const route = useRoute()
 const { confirm } = useConfirm()
 const queryStore = useDeviceManagementQueryStore()
+const workspaceTabId = useWorkspaceStore().activeTab?.id || ''
 const taskStore = useTaskStore()
 const userSelectedExport = useUserSelectedExport()
 const {
@@ -197,9 +199,6 @@ function showDeviceContext(row: DeviceListItem, event?: MouseEvent): void {
   contextTrigger = event?.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
   contextDeviceId.value = row.device_uuid
   contextMode.value = 'open'
-  if (narrowWorkspace.value) void nextTick(() => {
-    document.getElementById('device-context-pane')?.scrollIntoView?.({ block: 'nearest' })
-  })
 }
 
 async function setContextMode(mode: typeof contextMode.value): Promise<void> {
@@ -640,6 +639,14 @@ watch(filters, (state) => {
   if (!queryStateReady || !activeSiteId.value) return
   queryStore.save(activeSiteId.value, state)
 }, { deep: true })
+watch([filters, selectedUuids, contextDeviceId, contextMode], () => {
+  if (!queryStateReady || !activeSiteId.value) return
+  saveDeviceTabState(activeSiteId.value, workspaceTabId, {
+    filters,
+    selectedUuids: selectedUuids.value,
+    detailUuid: contextMode.value === 'closed' ? '' : contextDeviceId.value,
+  })
+}, { deep: true })
 watch(filterReloadKey, () => {
   if (!queryStateReady || !activeSiteId.value || suppressFilterReload) return
   scheduleFilterReload()
@@ -732,10 +739,17 @@ async function initializeSiteContext(committedSiteId = ''): Promise<void> {
   if (!componentActive || viewDeactivated || generation !== siteContextGeneration) return
   activeSiteId.value = nextSiteId
   suppressFilterReload = true
-  Object.assign(filters, queryStore.activateSite(nextSiteId))
+  const defaults = queryStore.activateSite(nextSiteId)
+  const savedTab = readDeviceTabState(nextSiteId, workspaceTabId)
+  Object.assign(filters, savedTab?.filters ?? defaults)
+  if (savedTab) {
+    selectedUuids.value = savedTab.selectedUuids
+    contextDeviceId.value = savedTab.detailUuid
+    contextMode.value = savedTab.detailUuid ? 'open' : 'closed'
+  }
   suppressFilterReload = false
   queryStateReady = true
-  await loadDevices()
+  await loadDevices(false, Boolean(savedTab))
 }
 
 function handleSiteContextChanged(event: Event): void {
@@ -2321,7 +2335,9 @@ function deviceListErrorMessage(cause: unknown): string {
     </div>
 
       </div>
-    <DevicePaneDivider v-if="contextDevice && contextMode === 'open' && !narrowWorkspace" label="调整设备详情宽度" controls="device-context-pane" side="right"
+    <div v-if="contextDevice && contextMode !== 'closed'" class="device-detail-drawer"
+      :class="{ 'is-compact': contextMode === 'compact' }" @keydown.esc.stop="setContextMode('closed')">
+    <DevicePaneDivider v-if="contextMode === 'open' && !narrowWorkspace" label="调整设备详情宽度" controls="device-context-pane" side="right"
       :width="contextWidth" v-bind="devicePaneLimits.context"
       @preview="contextWidthPreview = $event" @resize="setLayout({ contextWidth: $event })" />
     <ContextPanel v-if="contextDevice && contextMode !== 'closed'" id="device-context-pane" :mode="contextMode" kind="device"
@@ -2342,6 +2358,7 @@ function deviceListErrorMessage(cause: unknown): string {
           @click="router.push({ name: 'tasks', query: { task_id: contextDevice.last_collect_task_id } })">最近采集任务</el-button>
       </div>
     </ContextPanel>
+    </div>
     </div>
     <el-dialog v-model="batchRefreshDetailsVisible" title="批量更新详情结果" width="min(1080px, 94vw)">
       <p v-if="batchRefresh" class="batch-refresh-summary">{{ batchRefreshProgressText }}</p>
@@ -2682,8 +2699,9 @@ function deviceListErrorMessage(cause: unknown): string {
 .device-management :deep(:focus-visible) { outline: 2px solid var(--device-focus); outline-offset: -2px; }
 .device-workspace { display: flex; flex: 1; min-height: 0; gap: 6px; position: relative; container-type: inline-size; }
 .device-management { position: relative; }
-.device-context { flex: 0 0 auto; width: min(var(--device-context-width), 100%); }
-.device-context.compact { width: 48px; }
+.device-detail-drawer { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 10; display: flex; width: min(calc(var(--device-context-width) + 8px), 100%); }
+.device-detail-drawer.is-compact { width: 48px; }
+.device-context { flex: 1; min-width: 0; width: auto; background: var(--nc-bg-elevated); box-shadow: var(--el-box-shadow-light); }
 .device-context-body { padding: 12px; overflow-wrap: anywhere; }
 .device-context-glass:not(.compact) { background: var(--nc-bg-elevated); }
 @supports (backdrop-filter: blur(12px)) {
@@ -2715,12 +2733,8 @@ function deviceListErrorMessage(cause: unknown): string {
 .device-status-pill[data-tone="success"] { --pill-surface: var(--nc-status-success-bg); --pill-dot: var(--nc-success); }
 .device-status-pill[data-tone="warning"] { --pill-surface: var(--nc-status-warning-bg); --pill-dot: var(--nc-warning); }
 .device-status-pill[data-tone="danger"] { --pill-surface: var(--nc-status-danger-bg); --pill-dot: var(--nc-danger); }
-.device-workspace.is-narrow { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-auto-rows: max-content; align-content: start; overflow-y: auto; }
-.device-workspace.is-narrow .device-main { min-height: min(65dvh, 650px); }
-.device-workspace.is-narrow .device-context { grid-column: 2; width: 100%; max-height: 55dvh; }
-.device-workspace.is-narrow .device-context.compact { width: auto; }
-.device-workspace.is-narrow :deep(.device-groups) { width: min(var(--device-group-width), 25vw); min-width: 0; max-height: 65dvh; }
-.device-workspace.is-narrow :deep(.device-groups.is-collapsed) { width: 44px; }
+.device-workspace.is-narrow :deep(.device-groups) { flex-basis: min(var(--device-group-width), 25vw); min-width: 0; max-height: 65dvh; }
+.device-workspace.is-narrow :deep(.device-groups.is-collapsed) { flex-basis: 44px; }
 .device-list-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; padding: 0 4px 8px; }
 .device-list-heading h1 { margin: 0; font-size: var(--nc-font-size-title); }
 .device-list-heading small { color: var(--nc-text-secondary); }

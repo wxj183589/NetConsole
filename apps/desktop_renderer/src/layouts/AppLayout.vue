@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { Menu as MenuIcon } from '@element-plus/icons-vue'
 import GlobalNavigationRail from './GlobalNavigationRail.vue'
@@ -17,7 +17,7 @@ import {
 import DesktopRuntimeStatus from '../components/DesktopRuntimeStatus.vue'
 import CurrentSiteIndicator from '../components/CurrentSiteIndicator.vue'
 import WorkspaceTabBar from '../components/workspace/WorkspaceTabBar.vue'
-import { navigationTitle, t } from '../i18n/runtime'
+import { t } from '../i18n/runtime'
 import { visibleVersionIdentity } from '../platform/buildIdentity'
 import {
   getPlatformAdapter,
@@ -31,7 +31,6 @@ import {
 import { useWorkspaceStore } from '../stores/workspace'
 import AppRouteView from './AppRouteView.vue'
 
-const COLLAPSED_KEY = 'netconsole.desktop.sidebar.collapsed'
 const BUILD_MISMATCH_MESSAGE = '当前 Desktop Renderer 资源与后端版本不一致，请重新构建桌面界面资源。'
 
 const route = useRoute()
@@ -39,9 +38,6 @@ const workspace = useWorkspaceStore()
 const version = ref('')
 const overlay = (navigator as Navigator & { windowControlsOverlay?: EventTarget & { visible: boolean } }).windowControlsOverlay
 const showNativeOverlay = ref(Boolean(overlay?.visible))
-const pageTitle = computed(() => route.name === 'dashboard'
-  ? navigationTitle('dashboard', '运维工作台')
-  : workspace.activeTab?.title || String(route.meta.title || ''))
 const backendBuildId = ref('')
 const frontendBuildId = ref('')
 const frontendMetaLoaded = ref(false)
@@ -50,32 +46,22 @@ const dataRoot = ref('')
 const unattendedStatus = ref('')
 const dataEnvironmentLabel = ref('')
 const serverBuildWarningPresent = ref(Boolean(document.querySelector('[data-netconsole-build-warning]')))
-const viewportWidth = ref(window.innerWidth)
-const savedCollapse = sessionStorage.getItem(COLLAPSED_KEY)
-const manualCollapsed = ref(savedCollapse === null ? null : savedCollapse === '1')
-const deviceListRoute = computed(() => route.name === 'device-management')
-const deviceSidebarOverride = ref<boolean | null>(null)
-const drawerOpen = ref(false)
 const railVisible = ref(true)
-const moduleHidden = ref(false)
+const openedModuleId = ref('')
+let moduleTrigger: HTMLElement | undefined
 const favorites = ref(readPaths('favorites'))
 const recent = ref(readPaths('recent'))
 let removeTraySiteSwitchListener: (() => void) | undefined
 let removeRuntimeStatusListener: (() => void) | undefined
 let backendHealthGeneration = 0
 
-const mobile = computed(() => viewportWidth.value < 850)
-const sidebarCollapsed = computed(() => !mobile.value && (
-  deviceListRoute.value
-    ? deviceSidebarOverride.value ?? (viewportWidth.value < 2200)
-    : manualCollapsed.value ?? (viewportWidth.value < 1100)
-))
 const navigationItems = computed(() => visibleNavigation(isFeatureVisible))
 const activeNavigation = computed(() => findNavigation(String(route.meta.navigationId || 'dashboard')))
 const activeMenu = computed(() => activeNavigation.value?.route_path || '/')
 const activeModule = computed(() => navigationItems.value.find(entry =>
   entry.navigation_id === (activeNavigation.value?.parent_id || activeNavigation.value?.navigation_id),
 ))
+const openedModule = computed(() => navigationItems.value.find(entry => entry.navigation_id === openedModuleId.value))
 const frontendMismatch = computed(() => (
   !import.meta.env.DEV
   && backendOnline.value
@@ -95,32 +81,40 @@ function toggleFavorite(path: string): void {
   sessionStorage.setItem('netconsole.workspace.favorites', JSON.stringify(favorites.value))
 }
 
-function selectModule(entry: NavigationItem): void {
-  if (moduleHidden.value) moduleHidden.value = false
-  if (mobile.value) drawerOpen.value = true
-  if (entry.navigation_id === activeModule.value?.navigation_id) return
-  const candidates = (entry.children.length ? entry.children : [entry])
-    .filter(child => child.route_path && (!child.feature_id || isFeatureEnabled(child.feature_id)))
-  const target = recent.value.find(path => candidates.some(child => child.route_path === path)) || candidates[0]?.route_path
-  if (target) void selectNavigation(target)
+function closeModuleMenu(restoreFocus = true): void {
+  if (!openedModuleId.value) return
+  openedModuleId.value = ''
+  if (restoreFocus) moduleTrigger?.focus()
+  moduleTrigger = undefined
 }
 
-function toggleSidebar(): void {
-  if (mobile.value) {
-    drawerOpen.value = !drawerOpen.value
+async function selectModule(entry: NavigationItem, event: MouseEvent): Promise<void> {
+  if (openedModuleId.value === entry.navigation_id) {
+    closeModuleMenu()
     return
   }
-  if (deviceListRoute.value) {
-    deviceSidebarOverride.value = !sidebarCollapsed.value
-    return
+  openedModuleId.value = entry.navigation_id
+  moduleTrigger = event.currentTarget as HTMLElement
+  if (event.detail === 0) {
+    await nextTick()
+    document.querySelector<HTMLElement>('#module-navigation .el-menu-item:not(.is-disabled)')?.focus()
   }
-  manualCollapsed.value = !sidebarCollapsed.value
-  sessionStorage.setItem(COLLAPSED_KEY, manualCollapsed.value ? '1' : '0')
+}
+
+function toggleRail(): void {
+  closeModuleMenu(false)
+  railVisible.value = !railVisible.value
+}
+
+function dismissModuleMenu(event: KeyboardEvent): void {
+  if (event.key !== 'Escape' || !openedModuleId.value || event.defaultPrevented) return
+  event.preventDefault()
+  closeModuleMenu()
 }
 
 async function selectNavigation(path: string): Promise<void> {
+  closeModuleMenu()
   await workspace.openOrActivateRoute(path)
-  if (mobile.value) drawerOpen.value = false
 }
 
 async function openChangelog(): Promise<void> {
@@ -128,9 +122,7 @@ async function openChangelog(): Promise<void> {
 }
 
 function updateViewport(): void {
-  viewportWidth.value = window.innerWidth
   showNativeOverlay.value = Boolean(overlay?.visible)
-  if (!mobile.value) drawerOpen.value = false
 }
 
 async function refreshBackendHealth(): Promise<void> {
@@ -179,6 +171,7 @@ watch(
 
 onMounted(async () => {
   window.addEventListener('resize', updateViewport)
+  window.addEventListener('keydown', dismissModuleMenu)
   overlay?.addEventListener('geometrychange', updateViewport)
   startExportSaveCoordinator()
   removeRuntimeStatusListener = onPlatformRuntimeStatusChanged((status) => {
@@ -212,6 +205,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', updateViewport)
+  window.removeEventListener('keydown', dismissModuleMenu)
   overlay?.removeEventListener('geometrychange', updateViewport)
   stopExportSaveCoordinator()
   removeTraySiteSwitchListener?.()
@@ -226,31 +220,25 @@ onBeforeUnmount(() => {
       <div class="shell-navigation">
         <el-button text :icon="MenuIcon"
           :aria-label="railVisible ? t('shell.hide_rail', '隐藏全局导航') : t('shell.show_rail', '显示全局导航')"
-          :aria-pressed="!railVisible" @click="railVisible = !railVisible" />
-        <el-button v-if="mobile || moduleHidden" text :icon="MenuIcon" :aria-label="t('shell.toggle_navigation', '切换导航')" @click="mobile ? toggleSidebar() : moduleHidden = false" />
+          :aria-pressed="!railVisible" @click="toggleRail" />
       </div>
       <WorkspaceTabBar />
       <div class="title-bar-drag-space" aria-hidden="true" />
     </header>
     <div class="shell-body">
-      <GlobalNavigationRail v-if="railVisible" :entries="navigationItems" :active="activeModule?.navigation_id" @select="selectModule" @hide="railVisible = false" />
-      <div class="app-workspace">
-      <div class="workspace-body">
-        <button v-if="mobile && drawerOpen" class="sidebar-overlay" type="button" :aria-label="t('shell.hide_module', '隐藏模块导航')" @click="drawerOpen = false" />
-        <ModuleSidebar v-if="activeModule && !moduleHidden && (!mobile || drawerOpen)" :module="activeModule" :active="activeMenu" :compact="sidebarCollapsed"
-          :favorites="favorites" :recent="recent" @select="selectNavigation" @favorite="toggleFavorite" @compact="toggleSidebar" @hide="mobile ? drawerOpen = false : moduleHidden = true" />
-        <main class="app-main">
-          <el-alert v-if="frontendMismatch" class="frontend-build-warning" :title="t('shell.build_mismatch', BUILD_MISMATCH_MESSAGE)" type="warning" show-icon :closable="false" />
-          <AppRouteView />
-        </main>
-      </div>
-      </div>
+      <GlobalNavigationRail v-if="railVisible" :entries="navigationItems" :active="activeModule?.navigation_id"
+        :expanded="openedModuleId" @select="selectModule" @hide="toggleRail" />
+      <button v-if="openedModule" class="module-menu-dismiss" type="button" tabindex="-1"
+        aria-label="关闭模块导航" @click="closeModuleMenu()" />
+      <ModuleSidebar v-if="openedModule" id="module-navigation" :module="openedModule"
+        :active="activeMenu" :favorites="favorites" :recent="recent" @select="selectNavigation"
+        @favorite="toggleFavorite" @hide="closeModuleMenu()" />
+      <main class="app-main">
+        <el-alert v-if="frontendMismatch" class="frontend-build-warning" :title="t('shell.build_mismatch', BUILD_MISMATCH_MESSAGE)" type="warning" show-icon :closable="false" />
+        <AppRouteView />
+      </main>
     </div>
     <GlobalTaskStatusBar :backend-online="backendOnline" :data-root="dataRoot" :unattended-status="unattendedStatus">
-      <template #identity>
-        <span class="status-brand">NetConsole</span>
-        <strong class="status-page-title" :title="pageTitle">{{ pageTitle }}</strong>
-      </template>
       <template #site><CurrentSiteIndicator /></template>
       <template #version>
         <button class="status-version" type="button" :title="t('shell.changelog', '打开更新日志')" @click="openChangelog">v{{ version || '--' }}</button>
@@ -261,9 +249,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.app-shell { --nc-workspace-rail-width: var(--nc-shell-sidebar-collapsed-width); --nc-workspace-module-width: 232px; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; background: var(--nc-bg-app); color: var(--nc-text-primary); }
-.shell-body { display: flex; flex: 1; min-width: 0; min-height: 0; }
-.app-workspace { min-width: 0; min-height: 0; flex: 1; display: flex; flex-direction: column; }
+.app-shell { --nc-workspace-rail-width: var(--nc-shell-sidebar-collapsed-width); height: 100dvh; display: flex; flex-direction: column; overflow: hidden; background: var(--nc-bg-app); color: var(--nc-text-primary); }
+.shell-body { display: flex; flex: 1; min-width: 0; min-height: 0; position: relative; }
+.module-menu-dismiss { position: absolute; inset: 0 0 0 var(--nc-workspace-rail-width); z-index: 19; border: 0; background: transparent; }
+.shell-body > .module-sidebar { position: absolute; inset-block-start: 8px; inset-inline-start: calc(var(--nc-workspace-rail-width) + 4px); z-index: 20; width: min(240px, calc(100% - var(--nc-workspace-rail-width) - 12px)); max-height: calc(100% - 16px); border: 1px solid var(--nc-border-light); border-radius: var(--nc-radius-base); box-shadow: var(--el-box-shadow-light); }
 .workspace-title-bar { display: flex; flex: 0 0 44px; align-items: stretch; background: var(--nc-bg-header); border-bottom: 1px solid var(--nc-border-light); }
 .workspace-title-bar.native-overlay {
   height: env(titlebar-area-height, 44px);
@@ -279,14 +268,7 @@ onBeforeUnmount(() => {
 .workspace-title-bar :deep(.workspace-tab__close) { margin-inline-start: auto; }
 .title-bar-drag-space { flex: 1 0 42px; }
 .native-overlay .title-bar-drag-space { -webkit-app-region: drag; user-select: none; }
-.status-brand { flex: none; color: var(--nc-text-primary); }
-.status-page-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--nc-text-primary); }
 .status-version { border: 0; padding: 0; background: transparent; color: var(--nc-text-secondary); font: inherit; cursor: pointer; }
-.workspace-body { flex: 1; min-height: 0; min-width: 0; display: flex; position: relative; }
 .app-main { display: flex; flex-direction: column; width: 100%; flex: 1; min-height: 0; min-width: 0; overflow: auto; padding: var(--nc-content-padding); }
 .frontend-build-warning { flex: 0 0 auto; margin-bottom: 8px; }
-.sidebar-overlay { position: absolute; inset: 0; background: var(--nc-overlay); border: 0; z-index: 5; }
-@media (max-width: 849px) {
-  .workspace-body > .module-sidebar { position: absolute; inset-block: 0; inset-inline-start: 0; z-index: 6; }
-}
 </style>

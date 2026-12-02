@@ -302,6 +302,7 @@ describe('workspace store', () => {
     expect(openWorkspaceWindow).toHaveBeenCalledWith({
       routeFullPath: '/mesh?session_id=session-1',
       title: 'MESH',
+      tabId: store.activeTab?.id,
     })
   })
 

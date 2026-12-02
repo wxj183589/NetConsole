@@ -274,10 +274,18 @@ export function validateWorkspaceTitle(value: unknown): string {
 
 export function validateWorkspaceWindowOpenRequest(value: unknown): WorkspaceWindowOpenRequest {
   const record = asRecord(value, 'workspace window request')
-  rejectUnknownKeys(record, ['routeFullPath', 'title'])
+  rejectUnknownKeys(record, ['routeFullPath', 'title', 'tabId', 'detach', 'fromWindowId'])
+  if (record.detach !== undefined && record.detach !== true) throw new TypeError('workspace detach is invalid')
+  if ((record.detach || record.fromWindowId !== undefined) && record.tabId === undefined) {
+    throw new TypeError('workspace tab is required')
+  }
+  if (record.detach && record.fromWindowId !== undefined) throw new TypeError('workspace transfer mode is invalid')
   return {
     routeFullPath: validateWorkspaceRoute(record.routeFullPath),
     title: validateWorkspaceTitle(record.title),
+    ...(record.tabId !== undefined ? { tabId: validateWorkspaceId(record.tabId, 'tab id') } : {}),
+    ...(record.detach === true ? { detach: true } : {}),
+    ...(record.fromWindowId !== undefined ? { fromWindowId: validateWorkspaceId(record.fromWindowId, 'source window id') } : {}),
   }
 }
 

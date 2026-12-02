@@ -8,7 +8,7 @@ import {
 import { isFeatureEnabled } from '../../features'
 import { t } from '../../i18n/runtime'
 import { getPlatformAdapter, resolveWebSocketUrl } from '../../platform/runtime'
-import { applySystemAppearance } from '../../settings/appearance'
+import { applySystemAppearance, publishSystemAppearanceChange } from '../../settings/appearance'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { OPTICAL_ALARM_THRESHOLD_CHANGED } from '../../types/systemSettings'
 import type { RuntimeSelfCheckItem, RuntimeSelfCheckSnapshot, SystemSettingsSnapshot, SystemSettingsValues } from '../../types/systemSettings'
@@ -222,10 +222,12 @@ async function save(): Promise<void> {
   try {
     const values = cloneValues(form)
     if (opticalThreshold.value !== null) values.optical_rx_power_alarm_threshold = opticalThreshold.value
-    const previousThreshold = snapshot.value.values.optical_rx_power_alarm_threshold
+    const previousValues = snapshot.value.values
     const saved = await saveSystemSettings(values, snapshot.value.version)
     acceptSnapshot(saved)
-    if (saved.values.optical_rx_power_alarm_threshold !== previousThreshold) {
+    if (saved.values.theme !== previousValues.theme || saved.values.theme_color !== previousValues.theme_color
+      || saved.values.language !== previousValues.language) publishSystemAppearanceChange()
+    if (saved.values.optical_rx_power_alarm_threshold !== previousValues.optical_rx_power_alarm_threshold) {
       window.dispatchEvent(new Event(OPTICAL_ALARM_THRESHOLD_CHANGED))
     }
     ElMessage.success('设置已保存')

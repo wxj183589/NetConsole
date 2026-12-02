@@ -36,6 +36,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let removeAfterEach: (() => void) | undefined
   let saveTimer: ReturnType<typeof setTimeout> | undefined
   let activation = 0
+  let removeTransferListener: (() => void) | undefined
 
   const activeTab = computed(() => (
     tabs.value.find((tab) => tab.id === activeTabId.value) || null
@@ -75,6 +76,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (!failure) synchronizeRoute(to.fullPath)
     })
     initialized.value = true
+    removeTransferListener = window.netconsoleDesktop?.onWorkspaceTabTransferred?.(event => {
+      if ('removed' in event) {
+        void closeTab(event.removed)
+      } else if (!tabs.value.some(tab => tab.id === event.added.id)) {
+        tabs.value.push(event.added)
+        sortTabs()
+        void activateTab(event.added.id, { preserveRouteIntent: true })
+      }
+    })
     const initialRoute = nextRouter.currentRoute.value
     const explicitBaseDataLink = initialRoute.name === BASE_DATA_ROUTE_NAME && typeof initialRoute.query.tab === 'string'
     if (explicitBaseDataLink) await openOrActivateRoute(initialRoute.fullPath)
@@ -95,6 +105,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function dispose(): void {
+    removeTransferListener?.()
     removeAfterEach?.()
     removeAfterEach = undefined
     window.removeEventListener('beforeunload', flushPersistence)
@@ -260,13 +271,24 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     scheduleSave()
   }
 
-  async function popOutTab(tabId = activeTabId.value): Promise<{ success: boolean; error?: string }> {
+  async function popOutTab(tabId = activeTabId.value, detach = false): Promise<{ success: boolean; error?: string }> {
     const tab = tabs.value.find((candidate) => candidate.id === tabId)
     if (!tab) return { success: false, error: '当前没有可打开的标签' }
-    if (!routePolicy(tab.routeFullPath)?.allowNewWindow) {
-      return { success: false, error: '该页面不允许在新窗口打开' }
+    if (!routePolicy(tab.routeFullPath)?.allowNewWindow || tab.pinned) {
+      return { success: false, error: '该页面不允许移到其他窗口' }
     }
-    return openWorkspaceWindow(tab.routeFullPath, tab.title)
+    if (!window.netconsoleDesktop?.openWorkspaceWindow) return openWorkspaceWindow(tab.routeFullPath, tab.title)
+    await persistNow()
+    return openWorkspaceWindow(tab.routeFullPath, tab.title, { tabId, ...(detach ? { detach } : {}) })
+  }
+
+  async function acceptTabDrop(source: { windowId: string; tabId: string; routeFullPath: string; title: string }): Promise<{ success: boolean; error?: string }> {
+    await persistNow()
+    return openWorkspaceWindow(source.routeFullPath, source.title, { fromWindowId: source.windowId, tabId: source.tabId })
+  }
+
+  function canMoveTab(tab: WorkspaceTab): boolean {
+    return !tab.pinned && Boolean(routePolicy(tab.routeFullPath)?.allowNewWindow)
   }
 
   async function createWorkspaceWindow(): Promise<{ success: boolean; error?: string }> {
@@ -499,6 +521,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     updateActiveTabRoute,
     updateTabTitle,
     popOutTab,
+    acceptTabDrop,
+    canMoveTab,
+    persistNow,
     createWorkspaceWindow,
     restoreSnapshot,
     createSnapshot,

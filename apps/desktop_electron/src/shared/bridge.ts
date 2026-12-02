@@ -357,7 +357,13 @@ export interface TaskTrayStatus {
 export interface WorkspaceWindowOpenRequest {
   routeFullPath: string
   title: string
+  tabId?: string
+  detach?: boolean
+  fromWindowId?: string
 }
+
+export type WorkspaceTabTransferEvent = { added: WorkspaceTabSnapshot } | { removed: string }
+
 
 export interface WorkspaceTabSnapshot {
   id: string
@@ -466,6 +472,7 @@ export interface NetConsoleDesktopBridge {
   setTaskTrayStatus(status: TaskTrayStatus): void
   onTaskCenterOpenRequested?(listener: (context: TaskWindowContext) => void): () => void
   openWorkspaceWindow?(request: WorkspaceWindowOpenRequest): Promise<NativeActionResult>
+  onWorkspaceTabTransferred?(listener: (event: WorkspaceTabTransferEvent) => void): () => void
   getWorkspaceWindowState?(): Promise<WorkspaceWindowStateResult>
   saveWorkspaceWindowState?(snapshot: WorkspaceWindowSnapshot): Promise<void>
   setWorkspaceWindowTitle?(title: string): void
@@ -551,6 +558,7 @@ export const DESKTOP_IPC = Object.freeze({
   setTaskTrayStatus: 'netconsole:desktop:set-task-tray-status',
   taskCenterOpenRequested: 'netconsole:desktop:task-center-open-requested',
   openWorkspaceWindow: 'netconsole:desktop:open-workspace-window',
+  workspaceTabTransferred: 'netconsole:desktop:workspace-tab-transferred',
   getWorkspaceWindowState: 'netconsole:desktop:get-workspace-window-state',
   saveWorkspaceWindowState: 'netconsole:desktop:save-workspace-window-state',
   setWorkspaceWindowTitle: 'netconsole:desktop:set-workspace-window-title',

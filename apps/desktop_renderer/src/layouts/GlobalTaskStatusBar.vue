@@ -27,7 +27,9 @@ async function checkDatabaseStatus(): Promise<void> {
     const { databases } = await getDatabaseUpgradeSnapshot()
     if (generation !== databaseGeneration) return
     const healthy = databases.filter(database => database.health_status === 'healthy').length
-    databaseSummary.value = healthy + '/' + databases.length + ' ' + t('shell.database_healthy', '正常')
+    databaseSummary.value = databases.length
+      ? healthy + '/' + databases.length + ' ' + t('shell.database_healthy', '正常')
+      : t('shell.database_empty', '无数据库')
   } catch {
     if (generation === databaseGeneration) databaseSummary.value = t('shell.database_unavailable', '查询失败')
   } finally {
@@ -38,13 +40,17 @@ async function checkDatabaseStatus(): Promise<void> {
 
 <template>
   <footer class="global-status">
-    <div class="status-identity"><slot name="identity" /></div>
     <div class="status-location">
       <div class="status-site"><slot name="site" /></div>
       <span v-if="dataRoot" class="status-data-root" :title="dataRoot">{{ t('shell.data_root', '数据根') }} · {{ dataRoot }}</span>
     </div>
     <div class="status-runtime">
       <GlobalTaskCenter status-bar />
+      <button v-if="isFeatureEnabled('module.database_upgrade')" class="status-database" type="button"
+        :disabled="!backendOnline || databaseLoading" @click="checkDatabaseStatus">
+        {{ t('shell.database', '数据库') }} · {{ databaseLoading ? '…' : databaseSummary || t('shell.database_check', '查看状态') }}
+      </button>
+      <span v-else class="status-database">{{ t('shell.database', '数据库') }} · {{ t('shell.status_unknown', '未确认') }}</span>
       <slot name="version" />
       <slot />
       <el-popover placement="top-end" :width="300" trigger="click">
@@ -55,10 +61,6 @@ async function checkDatabaseStatus(): Promise<void> {
         </template>
     <div class="runtime">
       <span>{{ t('shell.collection_status', '无人值守采集') }} · {{ backendOnline && unattendedStatus ? unattendedStatus : t('shell.status_unknown', '未确认') }}</span>
-      <button v-if="isFeatureEnabled('module.database_upgrade')" type="button" :title="dataRoot" :disabled="!backendOnline || databaseLoading" @click="checkDatabaseStatus">
-        {{ t('shell.database', '数据库') }} · {{ databaseLoading ? '…' : databaseSummary || t('shell.database_check', '查看状态') }}
-      </button>
-      <span v-else>{{ t('shell.database', '数据库') }} · {{ t('shell.status_unknown', '未确认') }}</span>
       <button v-if="isFeatureEnabled('module.logs')" type="button" @click="workspace.openOrActivateRoute('/logs?tab=logs')">{{ t('shell.runtime_logs', '运行日志') }}</button>
     </div>
       </el-popover>
@@ -67,20 +69,21 @@ async function checkDatabaseStatus(): Promise<void> {
 </template>
 
 <style scoped>
-.global-status { display: grid; flex: none; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; align-items: center; gap: 12px; min-height: 36px; padding: 2px 10px; border-top: 1px solid var(--nc-border-light); background: var(--nc-bg-header); color: var(--nc-text-secondary); font-size: var(--nc-font-size-xs); }
-.status-identity, .status-location, .status-runtime { display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; }
-.status-location { justify-content: center; }
-.status-site { flex: 0 1 220px; min-width: 0; }
+.global-status { display: grid; flex: none; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 36px; padding: 2px 10px; border-top: 1px solid var(--nc-border-light); background: var(--nc-bg-header); color: var(--nc-text-secondary); font-size: var(--nc-font-size-xs); }
+.status-location, .status-runtime { display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; }
+.status-location { justify-content: flex-start; }
+.status-site { flex: 0 1 auto; min-width: 0; }
 .status-site :deep(.current-site-indicator) { height: 28px; }
-.status-data-root { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.status-data-root { min-width: 0; border-inline-start: 1px solid var(--nc-border-light); padding-inline-start: 8px; overflow: hidden; text-overflow: ellipsis; }
 .status-runtime { justify-content: flex-end; }
+.status-runtime :deep(.task-status-counts) { flex-wrap: nowrap; }
 .status-health { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .status-health::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 @media (max-width: 1200px) {
   .status-runtime :deep(.desktop-runtime-tag) { display: none; }
 }
 @media (max-width: 950px) {
-  .status-data-root { display: none; }
+  .status-runtime :deep(.task-status-counts) { display: none; }
 }
 .runtime { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
 .connected { color: var(--nc-success); }

@@ -1,4 +1,4 @@
-import type { NativeActionResult } from '../../../desktop_electron/src/shared/bridge'
+import type { NativeActionResult, WorkspaceWindowOpenRequest } from '../../../desktop_electron/src/shared/bridge'
 
 import { sanitizeWorkspaceTitle, WORKSPACE_MAX_TITLE_LENGTH } from './route-identity'
 
@@ -15,11 +15,13 @@ let currentPageTitle = 'NetConsole'
 export async function openWorkspaceWindow(
   routeFullPath: string,
   title: string,
+  transfer?: Pick<WorkspaceWindowOpenRequest, 'tabId' | 'detach' | 'fromWindowId'>,
 ): Promise<NativeActionResult> {
   if (window.netconsoleDesktop?.openWorkspaceWindow) {
     return window.netconsoleDesktop.openWorkspaceWindow({
       routeFullPath,
       title: sanitizeWorkspaceTitle(title),
+      ...transfer,
     })
   }
   const opened = window.open(routeFullPath, '_blank', 'noopener,noreferrer')

@@ -4,12 +4,13 @@ import type { TerminalSyncEvent, TerminalSyncTarget } from '../shared/bridge'
 export class TerminalSync {
   private readonly ready = new Set<string>()
   private selected: string[] = []
+  private selectionOwner: unknown
 
   constructor(private readonly options: {
     owner: (sender: unknown) => boolean
     detached: (sender: unknown) => string | undefined
     ids: () => string[]
-    sendOwner: (event: TerminalSyncEvent) => void
+    sendOwner: (event: TerminalSyncEvent, owner?: unknown) => void
     sendDetached: (id: string, event: TerminalSyncEvent) => void
   }) {}
 
@@ -27,7 +28,9 @@ export class TerminalSync {
     this.changed(id)
   }
 
-  clear(): void {
+  clear(owner?: unknown): void {
+    if (owner !== undefined && owner !== this.selectionOwner) return
+    this.selectionOwner = undefined
     this.select([])
   }
 
@@ -41,7 +44,7 @@ export class TerminalSync {
       }
       if (request.action === 'input' && this.selected.includes(detached)) {
         const event = { type: 'input' as const, kind: request.kind, data: request.data, origin: detached }
-        this.options.sendOwner(event)
+        this.options.sendOwner(event, this.selectionOwner)
         for (const id of this.selected) this.options.sendDetached(id, event)
         return []
       }
@@ -57,8 +60,15 @@ export class TerminalSync {
     if (target.pathname !== '/console' && request.action !== 'list' && !(request.action === 'select' && !request.ids.length)) {
       throw new Error('当前页面无法发送终端同步输入')
     }
-    if (request.action === 'select') this.select(request.ids.filter(id => this.ready.has(id)))
-    if (request.action === 'input') {
+    if (request.action === 'select') {
+      if (request.ids.length) {
+        this.selectionOwner = sender
+        this.select(request.ids.filter(id => this.ready.has(id)))
+      } else {
+        this.clear(sender)
+      }
+    }
+    if (request.action === 'input' && sender === this.selectionOwner) {
       for (const id of this.selected) this.options.sendDetached(id, { type: 'input', kind: request.kind, data: request.data })
     }
     return this.targets()

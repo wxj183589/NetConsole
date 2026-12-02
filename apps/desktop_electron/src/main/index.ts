@@ -429,7 +429,7 @@ async function startDesktop(): Promise<void> {
         role === 'main' ? developmentMenu : false,
         NETCONSOLE_WINDOW_TITLE,
         role === 'workspace' ? bounds : undefined,
-        role === 'main' && process.platform === 'win32',
+        process.platform === 'win32',
       )
       if (role === 'main') {
         mainWindow = window
@@ -445,6 +445,9 @@ async function startDesktop(): Promise<void> {
       const browserWindow = window as BrowserWindow
       rememberManagedRendererTarget(browserWindow, target)
       armRendererThemeDisplay(browserWindow)
+    },
+    onTabTransferred: (window, event) => {
+      (window as BrowserWindow).webContents.send(DESKTOP_IPC.workspaceTabTransferred, event)
     },
     loadLoadingPage: (window) => loadStatusPage(
       window as BrowserWindow,
@@ -520,19 +523,27 @@ async function startDesktop(): Promise<void> {
     closeToTrayEnabled,
     visibleWindowCount: 1,
   })
+  const observedTerminalWorkspaces = new WeakSet<Electron.WebContents>()
   const terminalSync = new TerminalSync({
-    owner: sender => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents === sender),
+    owner: sender => workspaceWindowController?.getAllManagedWindows().some(
+      window => window.webContents === sender,
+    ) ?? false,
     detached: sender => [...(terminalWindowManager?.bySession || [])].find(([, window]) => !window.isDestroyed() && window.webContents === sender)?.[0],
     ids: () => [...(terminalWindowManager?.bySession.keys() || [])],
-    sendOwner: event => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(DESKTOP_IPC.terminalSyncEvent, event) },
+    sendOwner: (event, sender) => {
+      const windows = workspaceWindowController?.getAllManagedWindows() ?? []
+      for (const window of windows) {
+        const target = window as BrowserWindow
+        if (event.type === 'targets' || target.webContents === sender) {
+          target.webContents.send(DESKTOP_IPC.terminalSyncEvent, event)
+        }
+      }
+    },
     sendDetached: (id, event) => {
       const window = terminalWindowManager?.bySession.get(id)
       if (window && !window.isDestroyed()) window.webContents.send(DESKTOP_IPC.terminalSyncEvent, event)
     },
   })
-  mainWindow.webContents.on('did-start-navigation', () => terminalSync.clear())
-  mainWindow.webContents.on('render-process-gone', () => terminalSync.clear())
-  mainWindow.once('closed', () => terminalSync.clear())
   terminalWindowManager = new DetachedTerminalWindowManager({
     onWindowChange: id => terminalSync.changed(id),
     create: () => {
@@ -566,7 +577,20 @@ async function startDesktop(): Promise<void> {
     },
   })
   desktopIpc = registerDesktopIpc({
-    terminalSync: (request, sender, url) => terminalSync.request(request, sender, url),
+    terminalSync: (request, sender, url) => {
+      const workspace = workspaceWindowController?.getAllManagedWindows()
+        .find(window => window.webContents === sender) as BrowserWindow | undefined
+      if (workspace && !observedTerminalWorkspaces.has(workspace.webContents)) {
+        const contents = workspace.webContents
+        observedTerminalWorkspaces.add(contents)
+        contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+          if (isMainFrame && !isInPlace) terminalSync.clear(contents)
+        })
+        contents.on('render-process-gone', () => terminalSync.clear(contents))
+        contents.once('destroyed', () => terminalSync.clear(contents))
+      }
+      return terminalSync.request(request, sender, url)
+    },
     openTerminalWindow: id => terminalWindowManager!.open(id),
     downloadsDirectory: () => app.getPath('downloads'),
     sftpDragRoot: join(desktopStorageContext.tempRoot, 'sftp-drag'),
@@ -1402,11 +1426,20 @@ async function openTaskWindow(context: TaskWindowContext): Promise<NativeActionR
   return { success: true }
 }
 
-async function openWorkspaceWindow(request: WorkspaceWindowOpenRequest): Promise<NativeActionResult> {
+async function openWorkspaceWindow(request: WorkspaceWindowOpenRequest, source?: unknown): Promise<NativeActionResult> {
   if (shuttingDown || !rendererUrl || !workspaceWindowController || explicitQuitRequested) {
     return { success: false, error: '工作区窗口尚未就绪' }
   }
-  return workspaceWindowController.open(request)
+  if (request.detach) {
+    if (!(source instanceof BrowserWindow)) return { success: false }
+    const bounds = source.getBounds()
+    const point = screen.getCursorScreenPoint()
+    const margin = 24
+    const outside = point.x < bounds.x - margin || point.y < bounds.y - margin
+      || point.x >= bounds.x + bounds.width + margin || point.y >= bounds.y + bounds.height + margin
+    if (!outside) return { success: false }
+  }
+  return workspaceWindowController.open(request, source)
 }
 
 function getWorkspaceWindowState(window: unknown): WorkspaceWindowStateResult {

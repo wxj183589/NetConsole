@@ -36,19 +36,15 @@ describe('App layout foundation', () => {
     expect(source).toContain('backendOnline.value = false')
   })
 
-  it('keeps sidebar state and responds at collapse and drawer breakpoints', () => {
-    expect(source).toContain("const COLLAPSED_KEY = 'netconsole.desktop.sidebar.collapsed'")
+  it('keeps navigation shortcuts in a floating module menu', () => {
     expect(source).toContain('netconsole.workspace.favorites')
     expect(source).not.toContain('netconsole.web.sidebar')
-    expect(source).toContain('sessionStorage.setItem(COLLAPSED_KEY')
     expect(source).toContain("sessionStorage.setItem('netconsole.workspace.recent'")
-    expect(source).toContain('viewportWidth.value < 1100')
-    expect(source).toContain('viewportWidth.value < 850')
     expect(sidebar).toContain('.app-menu .el-menu-item')
-    expect(sidebar).toContain('.module-sidebar.compact')
+    expect(source).toMatch(/\.shell-body > \.module-sidebar \{ position: absolute/)
+    expect(source).toContain('v-if="openedModule"')
     expect(styles).toContain('@media (max-width: 850px)')
     expect(styles).toContain('html, body, #app { width: 100%; min-width: 0;')
-    expect(source).toContain('--nc-workspace-module-width: 232px')
     expect(rail).toContain("const brandLogo = '/branding/netconsole.png'")
     expect(rail).toContain('alt="NetConsole"')
     expect(source).not.toMatch(/>\s*NC\s*</)

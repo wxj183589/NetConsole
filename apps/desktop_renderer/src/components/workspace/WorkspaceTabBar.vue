@@ -13,12 +13,68 @@ import WorkspaceTabContextMenu from './WorkspaceTabContextMenu.vue'
 
 const workspace = useWorkspaceStore()
 const scrollHost = ref<HTMLElement>()
+const TAB_DRAG_TYPE = 'application/x-netconsole-workspace-tab'
 const draggedTab = ref('')
+const dropTarget = ref('')
 const contextVisible = ref(false)
 const contextX = ref(0)
 const contextY = ref(0)
 const contextTab = ref<WorkspaceTab | null>(null)
 const navigationItems = computed(() => visibleNavigation(isFeatureVisible))
+
+function beginTabDrag(event: DragEvent, tab: WorkspaceTab): void {
+  if (!event.dataTransfer) return
+  draggedTab.value = tab.id
+  event.dataTransfer.effectAllowed = 'move'
+  event.dataTransfer.setData(TAB_DRAG_TYPE, JSON.stringify({
+    windowId: workspace.windowId,
+    tabId: tab.id,
+    routeFullPath: tab.routeFullPath,
+    title: tab.title,
+  }))
+  void workspace.persistNow()
+}
+
+function previewTabDrop(event: DragEvent, targetId = ''): void {
+  if (!event.dataTransfer?.types.includes(TAB_DRAG_TYPE)) return
+  event.preventDefault()
+  event.dataTransfer.dropEffect = 'move'
+  dropTarget.value = targetId
+}
+
+async function finishTabDrop(event: DragEvent, targetId = ''): Promise<void> {
+  const payload = event.dataTransfer?.getData(TAB_DRAG_TYPE)
+  if (!payload) return
+  event.preventDefault()
+  dropTarget.value = ''
+  let source: { windowId: string; tabId: string; routeFullPath: string; title: string }
+  try { source = JSON.parse(payload) } catch { return }
+  if (!source || typeof source.windowId !== 'string' || typeof source.tabId !== 'string'
+    || typeof source.routeFullPath !== 'string' || typeof source.title !== 'string') return
+  if (source.windowId === workspace.windowId) {
+    if (targetId) workspace.moveTab(source.tabId, targetId)
+    return
+  }
+  try {
+    const result = await workspace.acceptTabDrop(source)
+    if (!result.success) ElMessage.error(result.error || '标签移动失败')
+  } catch {
+    ElMessage.error('标签移动失败')
+  }
+}
+
+async function finishTabDrag(event: DragEvent, tab: WorkspaceTab): Promise<void> {
+  draggedTab.value = ''
+  dropTarget.value = ''
+  if (event.dataTransfer?.dropEffect !== 'none' || !window.netconsoleDesktop?.openWorkspaceWindow
+    || !workspace.canMoveTab(tab)) return
+  try {
+    const result = await workspace.popOutTab(tab.id, true)
+    if (result.error) ElMessage.error(result.error)
+  } catch {
+    ElMessage.error('新窗口打开失败')
+  }
+}
 
 async function activate(tabId: string): Promise<void> {
   await workspace.activateTab(tabId)
@@ -113,22 +169,23 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="workspace-tab-bar" role="tablist" aria-label="工作区标签">
+  <div class="workspace-tab-bar" role="tablist" aria-label="工作区标签" @dragover="previewTabDrop($event)" @drop="finishTabDrop($event)">
     <div ref="scrollHost" class="workspace-tab-scroll">
       <button
         v-for="tab in workspace.tabs"
         :key="tab.id"
         :data-workspace-tab="tab.id"
-        :class="['workspace-tab', { active: tab.id === workspace.activeTabId, pinned: tab.pinned }]"
+        :class="['workspace-tab', { active: tab.id === workspace.activeTabId, pinned: tab.pinned, dragging: draggedTab === tab.id, 'drop-target': dropTarget === tab.id }]"
         type="button"
         role="tab"
         :aria-selected="tab.id === workspace.activeTabId"
         :title="tab.title"
         draggable="true"
-        @dragstart="draggedTab = tab.id; $event.dataTransfer?.setData('application/x-netconsole-workspace-tab', tab.id)"
-        @dragend="draggedTab = ''"
-        @dragover.prevent
-        @drop.prevent="workspace.moveTab(draggedTab, tab.id); draggedTab = ''"
+        @dragstart="beginTabDrag($event, tab)"
+        @dragend="finishTabDrag($event, tab)"
+        @dragover.stop="previewTabDrop($event, tab.id)"
+        @dragleave="dropTarget = ''"
+        @drop.stop="finishTabDrop($event, tab.id)"
         @click="activate(tab.id)"
         @auxclick.middle="workspace.closeTab(tab.id)"
         @contextmenu.prevent="openContext($event, tab)"

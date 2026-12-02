@@ -126,7 +126,7 @@ export interface DesktopIpcDependencies {
   openTaskWindow?: (value: TaskWindowContext) => Promise<NativeActionResult> | NativeActionResult
   showTaskNotification?: (value: TaskNotificationPayload) => Promise<NativeActionResult> | NativeActionResult
   setTaskTrayStatus?: (value: TaskTrayStatus) => void
-  openWorkspaceWindow?: (value: WorkspaceWindowOpenRequest) => Promise<NativeActionResult> | NativeActionResult
+  openWorkspaceWindow?: (value: WorkspaceWindowOpenRequest, window?: unknown) => Promise<NativeActionResult> | NativeActionResult
   getWorkspaceWindowState?: (window: unknown) => WorkspaceWindowStateResult
   saveWorkspaceWindowState?: (window: unknown, value: WorkspaceWindowSnapshot) => void
   setWorkspaceWindowTitle?: (window: unknown, title: string) => void
@@ -226,9 +226,11 @@ export function registerDesktopIpc(
   )
   dependencies.ipcMain.handle(
     DESKTOP_IPC.openWorkspaceWindow,
-    trusted(async (value) => {
+    trusted(async (value, event) => {
       if (!dependencies.openWorkspaceWindow) return { success: false, error: '工作区窗口尚未就绪' }
-      return dependencies.openWorkspaceWindow(validateWorkspaceWindowOpenRequest(value))
+      return dependencies.openWorkspaceWindow(
+        validateWorkspaceWindowOpenRequest(value), dependencies.windowForEvent?.(event) ?? dependencies.window,
+      )
     }),
   )
   dependencies.ipcMain.handle(

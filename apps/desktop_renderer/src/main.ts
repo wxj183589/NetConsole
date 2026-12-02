@@ -19,7 +19,7 @@ import './theme/light.css'
 import './theme/dark.css'
 import './theme/element-plus.css'
 import './styles/main.css'
-import { applySafeSystemAppearance, initializeSystemAppearance } from './settings/appearance'
+import { applySafeSystemAppearance, initializeSystemAppearance, observeSystemAppearanceChanges } from './settings/appearance'
 
 const startupProfile = import.meta.env.VITE_NETCONSOLE_STARTUP_PROFILE === '1'
 const startupStartedAt = performance.now()
@@ -69,6 +69,7 @@ async function bootstrap(): Promise<void> {
     return
   }
   await measureStartupStage('renderer.system_appearance', 'IPC:read persisted appearance', initializeSystemAppearance)
+  observeSystemAppearanceChanges()
   const pinia = createPinia()
   const application = createApp(App).use(pinia).use(router)
   await measureStartupStage('renderer.router_ready', 'initial route component resolution', () => router.isReady())

@@ -67,3 +67,43 @@ export const useDeviceManagementQueryStore = defineStore('device-management-quer
 
   return { statesBySite, activeSiteId, activateSite, save, read }
 })
+
+const deviceTabStorageKey = 'netconsole.device-management.tabs.v1'
+
+export interface DeviceTabState {
+  filters: DeviceManagementQueryState
+  selectedUuids: string[]
+  detailUuid: string
+}
+
+function readDeviceTabs(): Record<string, DeviceTabState> {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(deviceTabStorageKey) || '{}')
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, DeviceTabState>
+  } catch { /* The page still restores its in-memory defaults. */ }
+  return {}
+}
+
+export function readDeviceTabState(siteId: string, tabId: string): DeviceTabState | undefined {
+  if (!siteId || !tabId) return
+  const saved = readDeviceTabs()[JSON.stringify([siteId, tabId])]
+  if (!saved?.filters || !Array.isArray(saved.selectedUuids) || typeof saved.detailUuid !== 'string') return
+  try {
+    return {
+      filters: copyState(saved.filters),
+      selectedUuids: saved.selectedUuids.filter(value => typeof value === 'string'),
+      detailUuid: saved.detailUuid,
+    }
+  } catch { /* Ignore settings from an incompatible previous tab-state schema. */ }
+}
+
+export function saveDeviceTabState(siteId: string, tabId: string, state: DeviceTabState): void {
+  if (!siteId || !tabId) return
+  const latest = readDeviceTabs()
+  const key = JSON.stringify([siteId, tabId])
+  delete latest[key]
+  latest[key] = state
+  try {
+    localStorage.setItem(deviceTabStorageKey, JSON.stringify(Object.fromEntries(Object.entries(latest).slice(-40))))
+  } catch { /* Storage quota does not affect the running page. */ }
+}

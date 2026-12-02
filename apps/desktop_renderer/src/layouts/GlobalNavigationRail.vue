@@ -3,8 +3,8 @@ import { DataBoard, Briefcase, Files, Fold, Monitor, OfficeBuilding, Operation, 
 import { navigationTitle, t } from '../i18n/runtime'
 import type { NavigationItem } from '../navigation/registry'
 
-defineProps<{ entries: NavigationItem[]; active?: string }>()
-defineEmits<{ select: [entry: NavigationItem]; hide: [] }>()
+defineProps<{ entries: NavigationItem[]; active?: string; expanded?: string }>()
+defineEmits<{ select: [entry: NavigationItem, event: MouseEvent]; hide: [] }>()
 const brandLogo = '/branding/netconsole.png'
 const icons = { dashboard: DataBoard, devices: Monitor, ac: OfficeBuilding, rail: Monitor, config: Operation, files: Files, network: Operation, tools: Briefcase, tasks: Tickets, system: Setting }
 </script>
@@ -14,7 +14,9 @@ const icons = { dashboard: DataBoard, devices: Monitor, ac: OfficeBuilding, rail
     <img :src="brandLogo" alt="NetConsole">
     <button v-for="entry in entries" :key="entry.navigation_id" type="button"
       :title="navigationTitle(entry.navigation_id, entry.title)" :aria-label="navigationTitle(entry.navigation_id, entry.title)"
-      :aria-pressed="active === entry.navigation_id" @click="$emit('select',entry)">
+      :class="{ active: active === entry.navigation_id }"
+      :aria-expanded="expanded === entry.navigation_id" :aria-controls="expanded === entry.navigation_id ? 'module-navigation' : undefined"
+      @click="$emit('select', entry, $event)">
       <component :is="icons[entry.icon]" />
     </button>
     <button class="rail-hide" type="button" :title="t('shell.hide_rail', '隐藏全局导航')" :aria-label="t('shell.hide_rail', '隐藏全局导航')" @click="$emit('hide')"><Fold /></button>
@@ -26,7 +28,7 @@ const icons = { dashboard: DataBoard, devices: Monitor, ac: OfficeBuilding, rail
 img { width: 32px; height: 32px; margin-bottom: 8px; object-fit: contain; }
 button { width: 38px; min-height: 38px; display: grid; place-items: center; color: var(--nc-text-secondary); border: 0; background: transparent; border-radius: var(--nc-radius-sm); cursor: pointer; }
 button:hover { background: var(--nc-bg-sidebar-hover); }
-button[aria-pressed="true"] { color: var(--nc-text-active); background: var(--nc-bg-sidebar-active); box-shadow: inset 3px 0 var(--nc-primary); }
+button.active, button[aria-expanded="true"] { color: var(--nc-text-active); background: var(--nc-bg-sidebar-active); box-shadow: inset 3px 0 var(--nc-primary); }
 svg { width: 20px; height: 20px; }
 .rail-hide { margin-top: auto; }
 </style>

@@ -91,6 +91,7 @@ function createHarness(legacyMainState?: {
   }> = []
   let hideMain = true
   let explicitQuit = false
+  const onTabTransferred = vi.fn()
   const controller = new WorkspaceWindowController(
     new WorkspaceLayoutStore(root),
     {
@@ -102,6 +103,7 @@ function createHarness(legacyMainState?: {
       },
       buildTarget: (route, id, role) => `http://127.0.0.1:5173${route}${route.includes('?') ? '&' : '?'}workspace_window=${role === 'workspace' ? '1' : '0'}&workspace_window_id=${id}`,
       prepareNavigation: vi.fn(),
+      onTabTransferred,
       loadLoadingPage: vi.fn(async () => undefined),
       loadFailurePage: vi.fn(async () => undefined),
       getWorkAreas: () => [{ x: 0, y: 0, width: 1_920, height: 1_080 }],
@@ -117,6 +119,7 @@ function createHarness(legacyMainState?: {
     controller,
     windows,
     createWindowCalls,
+    onTabTransferred,
     setHideMain: (value: boolean) => { hideMain = value },
     setExplicitQuit: (value: boolean) => { explicitQuit = value },
   }
@@ -186,6 +189,42 @@ describe('WorkspaceWindowController', () => {
     await expect(opened).resolves.toEqual({ success: true })
     extra.emitWindow('closed')
     expect(harness.controller.getAllManagedWindows()).toEqual([main])
+  })
+
+  it('keeps the moved tab identity, restores its route, and rejects a duplicate destination', async () => {
+    const harness = createHarness()
+    const main = harness.controller.ensureMainWindow(false)
+    const moved = {
+      id: 'devices-tab', instanceId: 'devices-instance', routeFullPath: '/network/devices?mode=list',
+      title: '设备管理', identityKey: 'singleton:devices', cacheKey: 'devices:instance',
+      pinned: false, openedAt: 1, lastActivatedAt: 1,
+    }
+    harness.controller.saveWindowState(main, {
+      schemaVersion: 1, windowId: 'main', activeTabId: moved.id, tabs: [moved],
+    })
+    const request = { routeFullPath: moved.routeFullPath, title: moved.title, tabId: moved.id }
+    const opened = harness.controller.open(request, main)
+    await vi.waitFor(() => expect(harness.windows).toHaveLength(2))
+    const extra = harness.windows[1]
+    await vi.waitFor(() => expect(extra.window.loadURL).toHaveBeenCalled())
+    const target = (extra.window.loadURL as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0] as string
+    expect(target).toContain('/network/devices?mode=list')
+    extra.setUrl(target)
+    extra.emitWeb('did-finish-load')
+    harness.controller.acceptRendererReport({ resolvedTheme: 'dark' }, extra.window)
+    harness.controller.acceptRendererReport({ healthOk: true, phase: 'mounted', surface: 'workspace-window' }, extra.window)
+    harness.controller.acceptRendererReport({ healthOk: true, phase: 'interactive', surface: 'workspace-window' }, extra.window)
+    await expect(opened).resolves.toEqual({ success: true })
+    expect(harness.controller.getWindowState(extra.window).snapshot?.tabs).toEqual([moved])
+    expect(harness.onTabTransferred).toHaveBeenCalledWith(main, { removed: moved.id })
+
+    const duplicate = { ...moved, id: 'another-id', instanceId: 'another-instance' }
+    harness.controller.saveWindowState(main, {
+      schemaVersion: 1, windowId: 'main', activeTabId: duplicate.id, tabs: [duplicate],
+    })
+    const fromWindowId = harness.controller.getWindowState(extra.window).windowId
+    await expect(harness.controller.open({ ...request, fromWindowId }, main)).resolves.toMatchObject({ success: false })
+    expect(harness.controller.getWindowState(extra.window).snapshot?.tabs).toEqual([moved])
   })
 
   it('stores snapshots per sender and applies controlled window titles', () => {

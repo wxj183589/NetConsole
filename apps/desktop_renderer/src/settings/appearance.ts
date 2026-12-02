@@ -3,6 +3,18 @@ import { setAppLocale } from '../i18n/runtime'
 import { applyNetConsoleTheme, type ApplyThemeOptions } from '../theme/theme'
 import type { SystemSettingsSnapshot, SystemSettingsValues } from '../types/systemSettings'
 
+const APPEARANCE_STORAGE_KEY = 'netconsole.appearance.changed'
+
+export function publishSystemAppearanceChange(): void {
+  try { localStorage.setItem(APPEARANCE_STORAGE_KEY, crypto.randomUUID()) } catch { /* Storage is optional. */ }
+}
+
+export function observeSystemAppearanceChanges(): void {
+  window.addEventListener('storage', event => {
+    if (event.key === APPEARANCE_STORAGE_KEY) void initializeSystemAppearance()
+  })
+}
+
 export const SAFE_SYSTEM_APPEARANCE = Object.freeze({
   theme: 'dark',
   language: 'zh_CN',
@@ -31,7 +43,7 @@ export async function initializeSystemAppearance(
     applySystemAppearance(settings.values)
     return true
   } catch {
-    // 设置页会显示受控错误；Browser/Electron 启动都回落到完整安全浅色。
+    // 设置页会显示受控错误；Browser/Electron 启动都回落到完整安全深色。
     applySystemAppearance(SAFE_SYSTEM_APPEARANCE)
     return false
   }

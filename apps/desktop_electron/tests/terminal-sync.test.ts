@@ -30,7 +30,7 @@ describe('desktop terminal synchronization', () => {
     expect(sendDetached.mock.calls).toEqual([[idA, { type: 'input', kind: 'keys', data: 'text' }]])
     expect(() => sync.request(input, idB, detachedUrl(idB))).toThrow()
     sync.request(input, idA, detachedUrl(idA))
-    expect(sendOwner).toHaveBeenLastCalledWith({ type: 'input', origin: idA, kind: 'keys', data: 'text' })
+    expect(sendOwner).toHaveBeenLastCalledWith({ type: 'input', origin: idA, kind: 'keys', data: 'text' }, 'owner')
     ids = [idB]
     sync.changed(idA)
     sendDetached.mockClear()
