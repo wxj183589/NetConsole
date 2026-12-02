@@ -53,8 +53,6 @@ from netconsole.models.api.mesh_analysis import (
     MeshDataSourceDTO,
     MeshDesktopLocationDTO,
     MeshLinkPageDTO,
-    MeshPairedLinkDTO,
-    MeshPairingRequestDTO,
     MeshPathChartDTO,
     MeshParseIssuePageDTO,
     MeshProfileCreateRequestDTO,
@@ -82,7 +80,6 @@ from netconsole.services.rail_transit.mesh_analysis_query_service import (
     MeshAnalysisQueryService,
     MeshAnalysisTimeRangeError,
 )
-from netconsole.services.rail_transit.mesh_pairing import pair_mesh_links
 from netconsole.services.rail_transit.mesh_ap_coverage_audit_service import (
     MeshApCoverageAuditError,
 )
@@ -104,44 +101,6 @@ def _rail_service(request: Request) -> RailTransitWebApplicationService:
     if service is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="轨交 Web 服务未接线")
     return service
-
-
-@router.get(
-    "/pairing",
-    response_model=list[MeshPairedLinkDTO],
-    dependencies=[Depends(require_feature("capability.mesh.coverage_audit"))],
-)
-def pair_sources(request: Request, payload: MeshPairingRequestDTO = Depends()) -> list[MeshPairedLinkDTO]:
-    def read_pairs() -> list[MeshPairedLinkDTO]:
-        service = _service(request)
-        site_id = _current_site_id(request)
-        contexts = [service._context(site_id, source) for source in (payload.source_a, payload.source_b)]
-        a, b = contexts
-        if a.detail_db is None or b.detail_db is None:
-            raise MeshAnalysisTimeRangeError("两个来源都需要可用的结构化 MESH 结果")
-        for key in ("content_sha256", "raw_sha256", "sha256"):
-            digest = a.source.get(key)
-            if digest and digest == b.source.get(key):
-                raise MeshAnalysisTimeRangeError("请选择两份内容独立的 MESH 日志")
-        if (
-            a.mr_id == b.mr_id
-            or (a.linked_device_uuid and a.linked_device_uuid == b.linked_device_uuid)
-            or (a.linked_device_id is not None and a.linked_device_id == b.linked_device_id)
-            or (a.detail_db, a.detail_source_id) == (b.detail_db, b.detail_source_id)
-        ):
-            raise MeshAnalysisTimeRangeError("请选择不同 MR 的独立 MESH 来源")
-        pages = [
-            service.list_link_details(
-                site_id, context.session_id, time_from=payload.time_from, time_to=payload.time_to,
-                raw_samples=True, raw_max_rows=2000,
-            )
-            for context in contexts
-        ]
-        if any(page.downsampled for page in pages):
-            raise MeshAnalysisPayloadLimitError("配对窗口过大，请缩小时间范围")
-        return pair_mesh_links(pages[0].items, pages[1].items, payload.tolerance_ms)
-
-    return _query(read_pairs)
 
 
 @router.post(
