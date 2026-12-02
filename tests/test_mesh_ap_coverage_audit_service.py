@@ -163,6 +163,7 @@ def test_ap_coverage_uses_valid_links_identity_and_observed_route_scope(tmp_path
         "a": SimpleNamespace(
             site_id="demo",
             session_id="a",
+            detail_source_id=1,
             mr_name="列车24-MR-CT",
             detail_db=source_a,
             source={"original_filename": "ct.log", "first_sample_time": "2026-08-07 10:00:00.000", "last_sample_time": "2026-08-07 10:00:02.000"},
@@ -170,6 +171,7 @@ def test_ap_coverage_uses_valid_links_identity_and_observed_route_scope(tmp_path
         "b": SimpleNamespace(
             site_id="demo",
             session_id="b",
+            detail_source_id=1,
             mr_name="列车24-MR-CW",
             detail_db=source_b,
             source={"original_filename": "cw.log", "first_sample_time": "2026-08-07 10:05:00.000", "last_sample_time": "2026-08-07 10:05:00.000"},
@@ -180,6 +182,16 @@ def test_ap_coverage_uses_valid_links_identity_and_observed_route_scope(tmp_path
         connection.execute(
             "UPDATE mesh_links SET peer_ap_mac = ?, peer_identity_status = 'matched' WHERE peer_radio_mac = ?",
             (physical_macs[1], "0000-0000-0011"),
+        )
+        connection.execute("ALTER TABLE mesh_links ADD COLUMN source_file_id INTEGER DEFAULT 1")
+        connection.execute(
+            """
+            INSERT INTO mesh_links
+            SELECT sample_time, link_state, link_count, peer_radio_mac,
+                   peer_mac_normalized, peer_mac_raw, peer_ap_name, peer_site,
+                   peer_section, peer_ap_mac, peer_identity_status, peer_identity_reason, 2
+            FROM mesh_links
+            """
         )
     metadata = {
         normalize_mac_key(physical_macs[index]) or "": {
@@ -237,6 +249,7 @@ def test_ap_coverage_uses_valid_links_identity_and_observed_route_scope(tmp_path
     assert result.sources[0].distinct_canonical_ap_count == 1
     assert result.sources[1].distinct_peer_radio_count == 1
     assert result.sources[1].distinct_canonical_ap_count == 1
+    assert next(item for item in result.connected if item.ap_name == "AP-01").active_count == 1
     assert {item.ap_name for item in result.connected} == {"AP-01", "AP-02"}
     assert {item.ap_name for item in result.unconnected if item.in_observed_route_scope} == {"AP-03"}
     assert next(item for item in result.connected if item.ap_name == "AP-02").seen_in_source_a is False

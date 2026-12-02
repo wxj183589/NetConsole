@@ -225,6 +225,8 @@ class MeshApCoverageAuditService:
             status_expr = f"MAX(COALESCE({status_column}, ''))" if status_column else "''"
             reason_expr = f"MAX(COALESCE({reason_column}, ''))" if reason_column else "''"
             link_count_expr = "SUM(CASE WHEN link_count = 2 THEN 1 ELSE 0 END)"
+            source_filter = "AND source_file_id = ?" if "source_file_id" in columns else ""
+            source_args = (context.detail_source_id,) if source_filter else ()
             persisted_rows = conn.execute(
                 f"""
                 SELECT MAX({mac_expr}) AS peer_mac,
@@ -242,9 +244,10 @@ class MeshApCoverageAuditService:
                        MAX(sample_time) AS last_seen
                 FROM mesh_links
                 WHERE link_count > 0 AND link_state IN ('ACTIVE', 'STANDBY')
-                  AND {physical_expr} <> ''
+                  AND {physical_expr} <> '' {source_filter}
                 GROUP BY {physical_expr}
-                """
+                """,
+                source_args,
             ).fetchall()
             fallback_rows = conn.execute(
                 f"""
@@ -263,9 +266,10 @@ class MeshApCoverageAuditService:
                        MAX(sample_time) AS last_seen
                 FROM mesh_links
                 WHERE link_count > 0 AND link_state IN ('ACTIVE', 'STANDBY')
-                  AND {physical_expr} = '' AND {mac_expr} <> ''
+                  AND {physical_expr} = '' AND {mac_expr} <> '' {source_filter}
                 GROUP BY {mac_expr}
-                """
+                """,
+                source_args,
             ).fetchall()
         return [
             _ObservedAp(
