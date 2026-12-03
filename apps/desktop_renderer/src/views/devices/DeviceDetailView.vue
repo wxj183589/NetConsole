@@ -1,15 +1,25 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ArrowLeft } from '@element-plus/icons-vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import DeviceDetailPanel from '../../components/device-detail/DeviceDetailPanel.vue'
 import { t } from '../../i18n/runtime'
+import { CURRENT_SITE_CHANGED_EVENT } from '../../workspace/site-switch'
 
 const route = useRoute()
 const router = useRouter()
 const deviceUuid = computed(() => String(route.params.deviceId || ''))
 const opticalHistoryInterface = computed(() => typeof route.query.optical_history_interface === 'string' ? route.query.optical_history_interface : '')
+const siteChanged = ref(false)
+
+function leavePreviousSiteDetail(): void {
+  siteChanged.value = true
+  if (route.name === 'device-detail') void router.replace({ name: 'device-archives' })
+}
+
+onMounted(() => window.addEventListener(CURRENT_SITE_CHANGED_EVENT, leavePreviousSiteDetail))
+onBeforeUnmount(() => window.removeEventListener(CURRENT_SITE_CHANGED_EVENT, leavePreviousSiteDetail))
 
 function backToDevices(): void {
   void router.push({ name: 'device-archives' })
@@ -25,7 +35,7 @@ function backToDevices(): void {
       </div>
       <RouterLink :to="{ name: 'device-management' }">{{ t('device_archive.manage', '设备管理') }}</RouterLink>
     </div>
-    <DeviceDetailPanel :key="opticalHistoryInterface" :device-uuid="deviceUuid" :optical-history-interface="opticalHistoryInterface" mode="page" />
+    <DeviceDetailPanel v-if="!siteChanged" :key="opticalHistoryInterface" :device-uuid="deviceUuid" :optical-history-interface="opticalHistoryInterface" mode="page" />
   </section>
 </template>
 
