@@ -84,6 +84,7 @@ let pageActive = false
 let pendingTaskId = ''
 
 const columns: NcTableColumn<TaskItem>[] = [
+  { key: 'selection', label: '', type: 'selection', fixed: 'left', hideable: false },
   { key: 'task', label: '任务', valueType: 'name', fixed: 'left' },
   { key: 'type', label: '任务类型', valueType: 'text', displayValue: row => {
     const kind = row.task_kind || row.details?.kind
