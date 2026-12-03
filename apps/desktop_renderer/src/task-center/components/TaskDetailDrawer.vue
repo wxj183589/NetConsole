@@ -47,6 +47,7 @@ function changeContextMode(mode: 'open' | 'compact' | 'closed'): void {
 const lastSavedCapability = ref('')
 const nativeActionError = ref('')
 const followLatestLogs = ref(true)
+const logContainer = ref<HTMLElement | null>(null)
 const logQuery = ref('')
 const logLevel = ref('')
 const filteredLogs = computed(() => {
