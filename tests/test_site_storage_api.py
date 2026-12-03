@@ -187,6 +187,73 @@ def test_runtime_rebind_closes_old_jump_manager_before_starting_new_site(
     assert started == [("line-2", "RUNNING")]
 
 
+def test_device_inventory_remains_isolated_on_round_trip_site_switch(tmp_path: Path) -> None:
+    with _client(tmp_path) as client:
+        for site_id in ("stage-a", "stage-b"):
+            response = client.post(
+                "/api/v1/sites",
+                json={"site_id": site_id, "display_name": site_id, "activate": False},
+            )
+            assert response.status_code == 201, response.text
+
+        def activate(site_id: str) -> None:
+            preflight = client.post(f"/api/v1/sites/{site_id}/activate/preflight")
+            assert preflight.status_code == 200, preflight.text
+            assert preflight.json()["ready"] is True
+            result = client.post(f"/api/v1/sites/{site_id}/activate", json={"confirmed": True})
+            assert result.status_code == 200, result.text
+            assert result.json()["site_id"] == site_id
+            assert client.get("/api/v1/sites/active").json()["site_id"] == site_id
+
+        def add_device(name: str, address: str) -> str:
+            result = client.post(
+                "/api/device-management/devices", json={"name": name, "primary_address": address}
+            )
+            assert result.status_code == 201, result.text
+            return result.json()["device"]["device_uuid"]
+
+        def add_group(name: str, uuid: str) -> None:
+            result = client.post("/api/device-management/groups", json={"name": name})
+            assert result.status_code in (200, 201), result.text
+            assigned = client.post(
+                "/api/device-management/groups/assign",
+                json={"device_uuids": [uuid], "group_id": result.json()["id"]},
+            )
+            assert assigned.status_code == 200, assigned.text
+
+        def assert_inventory(name: str, expected: set[str], other_uuid: str, ungrouped: int) -> None:
+            inventory = client.get("/api/device-management/devices")
+            assert inventory.status_code == 200, inventory.text
+            assert inventory.json()["total"] == len(expected)
+            assert {row["device_uuid"] for row in inventory.json()["items"]} == expected
+            assert client.get("/api/device-management/groups/totals").json() == {
+                "total": len(expected), "ungrouped": ungrouped,
+            }
+            groups = client.get("/api/device-management/groups")
+            assert groups.status_code == 200, groups.text
+            assert {row["name"] for row in groups.json() if row["name"].endswith(" Group")} == {f"{name} Group"}
+            filtered = client.get("/api/device-management/devices", params={"search": name})
+            assert filtered.status_code == 200, filtered.text
+            assert filtered.json()["total"] == len(expected)
+            assert client.get(f"/api/device-management/devices/{other_uuid}").status_code == 404
+
+        activate("stage-a")
+        a = add_device("Alpha", "192.0.2.31")
+        add_group("Alpha Group", a)
+        activate("stage-b")
+        b = add_device("Bravo", "192.0.2.31")
+        b2 = add_device("Bravo spare", "192.0.2.32")
+        add_group("Bravo Group", b)
+        assert a != b
+        assert_inventory("Bravo", {b, b2}, a, ungrouped=1)
+
+        activate("stage-a")
+        assert_inventory("Alpha", {a}, b, ungrouped=0)
+        details = client.get(f"/api/device-management/devices/{a}")
+        assert details.status_code == 200, details.text
+        assert details.json()["device"]["device_uuid"] == a
+
+
 def test_ground_runtime_rebinds_across_site_switch_and_restart(tmp_path: Path) -> None:
     with _client(tmp_path) as client:
         site_service = client.app.state.site_application_service

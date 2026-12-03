@@ -747,6 +747,32 @@ describe('DeviceManagementView mounted interactions', () => {
     wrapper.unmount()
   })
 
+  it('clears the old inventory on site switch and ignores its late response', async () => {
+    const wrapper = await renderView()
+    let resolveOld!: (value: unknown) => void
+    let resolveNew!: (value: unknown) => void
+    mocks.listDevices
+      .mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveNew = resolve }))
+    await wrapper.findAll('.device-groups > button').find(button => button.text().startsWith('车载 MR'))!.trigger('click')
+    const oldSignal = mocks.listDevices.mock.calls.at(-1)?.[1] as AbortSignal
+
+    window.dispatchEvent(new CustomEvent('netconsole:current-site-changed', { detail: { siteId: 'site-b' } }))
+    await flushPromises()
+    expect(oldSignal.aborted).toBe(true)
+    expect(wrapper.find('[data-testid="select-first-device"]').exists()).toBe(false)
+
+    const page = { groups: [], total: 1, page: 1, page_size: 50, total_pages: 1 }
+    resolveNew({ ...page, items: [{ ...listItem, device_uuid: 'device-b', name: 'Site B' }] })
+    await flushPromises()
+    resolveOld({ ...page, items: [listItem] })
+    await flushPromises()
+    expect(wrapper.findComponent(tableStub).props('data')).toEqual([
+      expect.objectContaining({ device_uuid: 'device-b', name: 'Site B' }),
+    ])
+    wrapper.unmount()
+  })
+
   it('ignores a stale response after switching group', async () => {
     const wrapper = await renderView()
     let resolveOld!: (value: unknown) => void
