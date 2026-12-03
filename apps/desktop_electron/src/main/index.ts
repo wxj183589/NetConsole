@@ -1616,7 +1616,6 @@ async function logTraySyncDiagnostic(rendererSiteId?: string): Promise<void> {
     traySiteId: backendSiteContext?.activeSiteId,
   })
   logger('TRAY_SITE_SYNC_DIAGNOSTIC', diagnostic)
-  if (desktopRuntimeMode === 'DEV') console.info(diagnostic)
 }
 
 function handleRendererWorkload(report: RendererWorkloadReport, sourceWindow: unknown): void {
