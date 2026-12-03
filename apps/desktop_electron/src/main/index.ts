@@ -1,9 +1,9 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification as ElectronNotification, screen, shell, Tray } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification as ElectronNotification, screen, shell, Tray } from 'electron'
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
-import { DESKTOP_IPC, DESKTOP_SESSION_COOKIE, DESKTOP_SESSION_HEADER, type CloseToTrayState, type NativeActionResult, type RendererHostReport, type RendererRecoveryState, type RendererWorkloadReport, type SiteStorageRestartRequest, type TaskWindowContext, type WorkspaceWindowOpenRequest, type WorkspaceWindowSnapshot, type WorkspaceWindowStateResult } from '../shared/bridge'
+import { DESKTOP_IPC, DESKTOP_SESSION_COOKIE, DESKTOP_SESSION_HEADER, type CloseToTrayState, type DesktopResolvedTheme, type NativeActionResult, type RendererHostReport, type RendererRecoveryState, type RendererWorkloadReport, type SiteStorageRestartRequest, type TaskWindowContext, type WorkspaceWindowOpenRequest, type WorkspaceWindowSnapshot, type WorkspaceWindowStateResult } from '../shared/bridge'
 import { BackendActiveSiteStartupError, PythonBackendManager, type BackendRestartShutdown, type BackendRuntimeInfo } from './backend-manager'
 import { DailyRestartSchedule, DEFAULT_DAILY_RESTART, readDailyRestartResult } from './daily-restart'
 import { validateDailyRestartSettings } from '../shared/validation'
@@ -189,6 +189,7 @@ let uiPreferenceStore: UiPreferenceStore | undefined
 let terminalWindowManager: DetachedTerminalWindowManager<BrowserWindow> | undefined
 let desktopDataRoot = ''
 let desktopRuntimeMode: 'DEV' | 'PRODUCTION' = 'PRODUCTION'
+let desktopTheme: DesktopResolvedTheme = 'dark'
 const overlayWindows = new WeakSet<BrowserWindow>()
 const windowDisplayGates = new WeakMap<BrowserWindow, RendererThemeDisplayGate>()
 const windowErrorCoordinators = new WeakMap<BrowserWindow, ManagedWindowErrorCoordinator>()
@@ -1475,7 +1476,7 @@ async function loadStatusPage(
 ): Promise<void> {
   const retryNavigation = windowRetryNavigations.get(window)
   retryNavigation?.disarm()
-  const statusTheme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
+  const statusTheme = desktopTheme
   const statusBackground = resolveDesktopBackgroundColor(statusTheme)
   const statusPanel = statusTheme === 'dark' ? '#18212d' : '#ffffff'
   const statusText = statusTheme === 'dark' ? '#f2f4f7' : '#182230'
@@ -1510,6 +1511,8 @@ function handleRendererReady(report: RendererHostReport, sourceWindow: unknown):
   if (window && !terminalWindowManager?.windows.has(window)) workspaceWindowController?.acceptRendererReport(report, window)
   if ('resolvedTheme' in report) {
     if (window) {
+      desktopTheme = report.resolvedTheme
+      window.setBackgroundColor(resolveDesktopBackgroundColor(desktopTheme))
       if (overlayWindows.has(window)) {
         window.setTitleBarOverlay(workspaceTitleBarOverlay(report.resolvedTheme))
       }
@@ -1870,7 +1873,7 @@ function beginShutdownAndExit(): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     shutdownProgressPage = new ShutdownProgressPage({
       window: mainWindow,
-      isDark: () => nativeTheme.shouldUseDarkColors,
+      isDark: () => desktopTheme === 'dark',
     })
     void shutdownProgressPage.load().then(() => {
       if (!mainWindow || mainWindow.isDestroyed()) return

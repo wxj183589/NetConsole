@@ -7,7 +7,7 @@ import { Connection, Edit, Hide, MoreFilled, Plus, Refresh, View } from '@elemen
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import { useWorkspaceStore } from '../../stores/workspace'
 import DevicePaneDivider from './DevicePaneDivider.vue'
-import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
+import { loadUiPreference, observeUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
 import { deviceLayoutKey, deviceDensityOptions, devicePaneLimits, readDeviceLayout } from './deviceLayout'
 
 import { ApiRequestError } from '../../api/client'
@@ -158,17 +158,23 @@ const layout = ref(readDeviceLayout(readUiPreference(deviceLayoutKey, null)))
 const groupWidthPreview = ref<number | null>(null)
 const contextWidthPreview = ref<number | null>(null)
 let layoutEdited = false
+let stopObservingLayout: (() => void) | undefined
 
 function setLayout(patch: Partial<typeof layout.value>): void {
   layoutEdited = true
   layout.value = { ...layout.value, ...patch }
-  void saveUiPreference(deviceLayoutKey, layout.value).catch(() => undefined)
+  void saveUiPreference(deviceLayoutKey, { ...layout.value }).catch(() => undefined)
 }
 
 onMounted(async () => {
+  stopObservingLayout = observeUiPreference(deviceLayoutKey, value => {
+    layoutEdited = true
+    layout.value = readDeviceLayout(value)
+  })
   const stored = await loadUiPreference(deviceLayoutKey, layout.value)
   if (!layoutEdited) layout.value = readDeviceLayout(stored)
 })
+onBeforeUnmount(() => stopObservingLayout?.())
 const glassDetails = ref(false)
 const narrowWorkspace = computed(() => workspaceWidth.value > 0 && workspaceWidth.value < 1100)
 const wideWorkspace = computed(() => workspaceWidth.value >= 2000)
@@ -2321,7 +2327,13 @@ function deviceListErrorMessage(cause: unknown): string {
               </el-tag>
             </el-tooltip>
           </template>
-          <template #cell-actions="{ row }"><el-button link type="primary" :icon="View" @click="showDeviceContext(row, $event)">详情</el-button><el-button link :disabled="!isFeatureEnabled('capability.devices.write')" @click="editRow(row)">编辑</el-button><el-button link :icon="Connection" :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(row.device_uuid)">控制台</el-button></template>
+          <template #cell-actions="{ row }">
+            <div class="device-row-actions">
+              <el-button link type="primary" :icon="View" @click="showDeviceContext(row, $event)">详情</el-button>
+              <el-button link :disabled="!isFeatureEnabled('capability.devices.write')" @click="editRow(row)">编辑</el-button>
+              <el-button link :icon="Connection" :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(row.device_uuid)">控制台</el-button>
+            </div>
+          </template>
         </NcDataTable>
       </div>
       <el-pagination
@@ -2818,7 +2830,8 @@ function deviceListErrorMessage(cause: unknown): string {
 .device-table-host > .el-empty { flex: 1; }
 .device-table-host :deep(.el-table__header th.el-table__cell) { height: 36px; }
 .device-table-host :deep(.el-table__body td.el-table__cell) { height: var(--device-row-height); padding-block: var(--device-cell-padding); font-size: var(--device-table-font); }
-.device-table-host :deep(.el-table__cell .el-button + .el-button) { margin-inline-start: var(--device-action-gap); }
+.device-row-actions { display: flex; align-items: center; justify-content: center; gap: var(--device-action-gap); }
+.device-row-actions :deep(.el-button + .el-button) { margin-inline-start: 0; }
 .table-card :deep(.el-pagination) { justify-content: flex-end; flex-wrap: wrap; gap: var(--nc-space-1); padding: var(--nc-space-2) var(--nc-space-3) 0; }
 .table-card strong, .table-card small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .table-card small { margin-top: 4px; color: var(--nc-text-tertiary); }

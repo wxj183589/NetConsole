@@ -1,4 +1,4 @@
-import { UI_PREFERENCE_KEYS } from './bridge'
+import { DEVICE_PANE_LIMITS, UI_PREFERENCE_KEYS } from './bridge'
 import type {
   BackendDownloadRequest,
   ChooseSavePathOptions,
@@ -369,9 +369,24 @@ export function validateDailyRestartSettings(value: unknown): { enabled: boolean
   return { enabled: record.enabled, time: record.time }
 }
 
+function isDevicePaneWidth(value: unknown, { min, max }: { min: number; max: number }): boolean {
+  return value === null || (typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max)
+}
+
 export function validateUiPreferenceValue(key: UiPreferenceKey, value: unknown): unknown | null {
   if (value === null) return null
   if (key === 'console.sftp-download-directory') throw new TypeError('SFTP directory is managed by Main')
+  if (key === 'device-management.layout:v1') {
+    const record = asRecord(value, 'device layout')
+    rejectUnknownKeys(record, ['groupWidth', 'contextWidth', 'density'])
+    const { groupWidth, contextWidth, density } = record
+    if (
+      !isDevicePaneWidth(groupWidth, DEVICE_PANE_LIMITS.group)
+      || !isDevicePaneWidth(contextWidth, DEVICE_PANE_LIMITS.context)
+      || (density !== 'compact' && density !== 'standard' && density !== 'comfortable')
+    ) throw new TypeError('invalid device layout')
+    return { groupWidth, contextWidth, density }
+  }
   if (key === 'console.layout') {
     const record = asRecord(value, 'console layout')
     rejectUnknownKeys(record, ['collapsed', 'sidebarWidth', 'sftpWidth'])

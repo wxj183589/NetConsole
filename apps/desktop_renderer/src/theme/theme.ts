@@ -10,7 +10,7 @@ export const NETCONSOLE_THEME_CHANGE_EVENT = 'netconsole:theme-change'
 
 const SYSTEM_DARK_QUERY = '(prefers-color-scheme: dark)'
 
-let activeTheme: SystemTheme = 'light'
+let activeTheme: SystemTheme = 'dark'
 let systemQuery: MediaQueryList | null = null
 let systemListener: ((event: MediaQueryListEvent) => void) | null = null
 

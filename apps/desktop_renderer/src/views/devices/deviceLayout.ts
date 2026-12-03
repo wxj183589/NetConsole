@@ -1,3 +1,5 @@
+import { DEVICE_PANE_LIMITS } from '../../../../desktop_electron/src/shared/bridge'
+
 export const deviceLayoutKey = 'device-management.layout:v1' as const
 
 export const deviceDensityOptions = [
@@ -6,10 +8,7 @@ export const deviceDensityOptions = [
   { value: 'comfortable', label: '宽松密度' },
 ] as const
 
-export const devicePaneLimits = {
-  group: { min: 176, max: 288 },
-  context: { min: 300, max: 440 },
-}
+export const devicePaneLimits = DEVICE_PANE_LIMITS
 
 type DeviceDensity = typeof deviceDensityOptions[number]['value']
 

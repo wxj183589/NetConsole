@@ -26,6 +26,17 @@ export function readUiPreference<T>(key: UiPreferenceKey, fallback: T): T {
   return readLocal(key, fallback)
 }
 
+export function observeUiPreference(key: UiPreferenceKey, update: (value: unknown) => void): () => void {
+  const entry = storageKey(key)
+  const listener = (event: StorageEvent) => {
+    if (event.storageArea === localStorageOrUndefined() && event.key === entry) {
+      update(readLocal(key, null))
+    }
+  }
+  window.addEventListener('storage', listener)
+  return () => window.removeEventListener('storage', listener)
+}
+
 export async function loadUiPreference<T>(key: UiPreferenceKey, fallback: T): Promise<T> {
   const bridge = typeof window === 'undefined' ? undefined : window.netconsoleDesktop
   if (bridge?.getUiPreference) {

@@ -53,6 +53,25 @@ describe('UI preference validation', () => {
     )).toThrow('table preference version is invalid')
   })
 
+  it('validates device pane widths independently from table column preferences', () => {
+    const key = validateUiPreferenceKey('device-management.layout:v1')
+    for (const groupWidth of [null, 176, 208, 256, 288]) {
+      const value = { groupWidth, contextWidth: 384, density: 'standard' }
+      expect(validateUiPreferenceValue(key, value)).toEqual(value)
+    }
+    expect(validateUiPreferenceValue(key, { groupWidth: 208, contextWidth: null, density: 'compact' })).toEqual({
+      groupWidth: 208, contextWidth: null, density: 'compact',
+    })
+    for (const update of [
+      { groupWidth: 289 }, { groupWidth: 208.5 }, { contextWidth: 299 },
+      { density: 'large' }, { unrelated: true },
+    ]) {
+      expect(() => validateUiPreferenceValue(key, {
+        groupWidth: 208, contextWidth: 384, density: 'comfortable', ...update,
+      })).toThrow()
+    }
+  })
+
   it('accepts only finite split ratios from 0.25 through 0.75', () => {
     expect(UI_PREFERENCE_KEYS).toContain('mesh-analysis-rssi.compare-split-ratio')
     for (const ratio of [0.25, 0.5, 0.75]) {

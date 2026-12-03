@@ -272,6 +272,11 @@ export interface RendererReadyReport {
   siteId?: string
 }
 
+export const DEVICE_PANE_LIMITS = {
+  group: { min: 176, max: 288 },
+  context: { min: 300, max: 440 },
+} as const
+
 export type DesktopResolvedTheme = 'light' | 'dark'
 
 export interface RendererThemeReport {

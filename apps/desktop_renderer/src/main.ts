@@ -56,7 +56,7 @@ async function measureStartupStage<T>(
 }
 
 async function bootstrap(): Promise<void> {
-  // Electron 在系统配色启动页上等待持久化设置；Browser 仍需要同步安全默认。
+  // Electron 使用安全深色启动页，业务界面挂载前再应用已保存的主题。
   if (!window.netconsoleDesktop) applySafeSystemAppearance()
   try {
     await measureStartupStage('renderer.platform_runtime', 'IPC:getRuntimeConfig', async () => {
