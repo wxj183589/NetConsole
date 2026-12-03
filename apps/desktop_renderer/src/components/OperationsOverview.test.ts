@@ -6,14 +6,22 @@ import { apiRequest } from '../api/client'
 import { resetRendererFeaturesForTest, setRendererFeaturesForTest } from '../features'
 import { clearSiteContext, setActiveSiteContext } from '../stores/siteContext'
 import OperationsOverview from './OperationsOverview.vue'
+import source from './OperationsOverview.vue?raw'
 
 vi.mock('../api/client', () => ({ apiRequest: vi.fn() }))
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
+vi.mock('../composables/useDeviceConsoleTab', () => ({ useDeviceConsoleTab: () => ({ openDeviceConsoleTab: vi.fn() }) }))
 
 afterEach(() => {
   clearSiteContext()
   resetRendererFeaturesForTest()
   vi.resetAllMocks()
+})
+
+it('opens the generic console through the workspace tab helper', () => {
+  expect(source).toContain('useDeviceConsoleTab')
+  expect(source).toContain('@click="openDeviceConsoleTab()"')
+  expect(source).not.toContain("router.push({name:'device-console'})")
 })
 
 it('keeps late inventory from the previous site out of the current dashboard', async () => {

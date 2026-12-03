@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import json
 import sqlite3
-from collections.abc import Iterable
+import uuid
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
 from netconsole.core.database import Database
+from netconsole.core.ap_identity.normalizers import normalize_mac, normalize_mac_key
 from netconsole.core.device_credential_store import (
     CredentialFieldResolution,
     DEVICE_SECRET_FIELDS,
@@ -24,6 +27,7 @@ from netconsole.models.device import (
     normalize_device_vendor_text,
     normalize_project_phase,
     normalize_work_scope_status,
+    validate_device_vendor_type,
 )
 from netconsole.models.device_classification import (
     PREFERRED_VENDOR_VALUES,
@@ -53,6 +57,30 @@ class AssetDeletionBlockedError(ValueError):
 
     def __init__(self):
         super().__init__("资产删除未授权：外部历史证据未完整验证，请保留设备并使用停用或解除工程关系")
+
+
+class DeviceDeletionConflictError(ValueError):
+    code = "DEVICE_DELETE_CONFLICT"
+
+    def __init__(self, message: str, *, device_uuids: Iterable[str] = ()) -> None:
+        super().__init__(message)
+        self.device_uuids = tuple(str(value) for value in device_uuids)
+
+
+class DeviceDeletionRevisionConflictError(DeviceDeletionConflictError):
+    code = "DEVICE_DELETE_REVISION_CONFLICT"
+
+
+class DeviceMaintenanceConflictError(ValueError):
+    code = "DEVICE_MAINTENANCE_CONFLICT"
+
+
+class DeviceMaintenanceNotSupportedError(ValueError):
+    code = "NOT_SUPPORTED"
+
+
+class DeviceDeletionTargetNotFoundError(DeviceDeletionConflictError):
+    code = "DEVICE_DELETE_TARGET_NOT_FOUND"
 
 
 class DeviceRepository:
@@ -273,10 +301,852 @@ class DeviceRepository:
         """Physical deletion requires an independently approved retention policy."""
         raise AssetDeletionBlockedError()
 
-    def delete_many_by_uuid(self, device_uuids: list[str]) -> list[str]:
+    def base_revision(self) -> str:
+        with closing(self.database.connect_readonly()) as conn:
+            return self._base_revision(conn)
+
+    def maintenance_preview(
+        self,
+        device_uuids: list[str],
+        *,
+        expected_revision: str,
+        patch: dict[str, object | None],
+    ) -> list[dict[str, object]]:
+        keys = self._normalize_deletion_targets(device_uuids)
+        with closing(self.database.connect_readonly()) as conn:
+            if self._base_revision(conn) != str(expected_revision):
+                raise DeviceDeletionRevisionConflictError(
+                    "设备资料已变化，请刷新后重新预览", device_uuids=keys
+                )
+            rows = self._load_deletion_targets(conn, keys)
+            missing = [key for key in keys if key not in rows]
+            if missing:
+                raise DeviceDeletionTargetNotFoundError(
+                    "待维护设备不存在", device_uuids=missing
+                )
+            return [
+                self._maintenance_diff(
+                    rows[key], self._normalize_maintenance_patch(conn, rows[key], patch)
+                )
+                for key in keys
+            ]
+
+    def create_maintenance_batch(
+        self,
+        *,
+        batch_id: str,
+        site_id: str,
+        idempotency_key: str,
+        request_hash: str,
+        request: dict[str, object],
+        patch: dict[str, object | None],
+        relationship: dict[str, object],
+        items: list[dict[str, object]],
+        base_revision: str,
+        actor: str,
+    ) -> dict[str, object]:
+        created_at = datetime.now().isoformat(timespec="seconds")
+        with closing(self.database.connect()) as conn:
+            existing = conn.execute(
+                "SELECT * FROM device_maintenance_batch "
+                "WHERE site_id=? AND idempotency_key=?",
+                (site_id, idempotency_key),
+            ).fetchone()
+            if existing is not None:
+                if str(existing["request_hash"]) != request_hash:
+                    raise DeviceMaintenanceConflictError(
+                        "重复操作标识对应了不同的设备维护请求"
+                    )
+                return self._maintenance_batch_record(existing)
+            conn.execute(
+                "INSERT INTO device_maintenance_batch "
+                "(batch_id,site_id,idempotency_key,request_hash,request_json,patch_json,"
+                "relationship_json,items_json,base_revision,current_revision,status,actor,"
+                "created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    batch_id,
+                    site_id,
+                    idempotency_key,
+                    request_hash,
+                    json.dumps(request, ensure_ascii=False, sort_keys=True),
+                    json.dumps(patch, ensure_ascii=False, sort_keys=True),
+                    json.dumps(relationship, ensure_ascii=False, sort_keys=True),
+                    json.dumps(items, ensure_ascii=False, sort_keys=True),
+                    base_revision,
+                    base_revision,
+                    "preview",
+                    actor,
+                    created_at,
+                    created_at,
+                ),
+            )
+            conn.commit()
+        return self.get_maintenance_batch(batch_id)
+
+    def get_maintenance_batch(self, batch_id: str) -> dict[str, object]:
+        with closing(self.database.connect_readonly()) as conn:
+            row = conn.execute(
+                "SELECT * FROM device_maintenance_batch WHERE batch_id=?", (batch_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(batch_id)
+        return self._maintenance_batch_record(row)
+
+    def update_maintenance_batch(
+        self,
+        batch_id: str,
+        *,
+        status: str,
+        items: list[dict[str, object]],
+        current_revision: str,
+    ) -> dict[str, object]:
+        updated_at = datetime.now().isoformat(timespec="seconds")
+        with closing(self.database.connect()) as conn:
+            cursor = conn.execute(
+                "UPDATE device_maintenance_batch SET status=?,items_json=?,"
+                "current_revision=?,updated_at=? WHERE batch_id=?",
+                (
+                    status,
+                    json.dumps(items, ensure_ascii=False, sort_keys=True),
+                    current_revision,
+                    updated_at,
+                    batch_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(batch_id)
+            conn.commit()
+        return self.get_maintenance_batch(batch_id)
+
+    def successful_maintenance_devices(self, batch_id: str) -> set[str]:
+        with closing(self.database.connect_readonly()) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT device_uuid FROM device_maintenance_audit "
+                "WHERE batch_id=? AND result='success'",
+                (batch_id,),
+            ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def maintenance_result_rows(self, batch_id: str) -> list[dict[str, object]]:
+        """Return one stable CSV row per device from a persisted maintenance batch."""
+
+        record = self.get_maintenance_batch(batch_id)
+        rows: list[dict[str, object]] = []
+        for item in list(record["items"]):
+            value = dict(item)
+            changes = []
+            for change_value in list(value.get("changes") or []):
+                change = dict(change_value)
+                if not bool(change.get("changed")):
+                    continue
+                before = self._maintenance_export_value(change.get("before"))
+                after = self._maintenance_export_value(change.get("after"))
+                label = str(change.get("label") or change.get("field") or "字段")
+                changes.append(f"{label}: {before} -> {after}")
+            status = str(value.get("status") or "failed")
+            message = str(value.get("message") or "")
+            rows.append(
+                {
+                    "batch_id": str(record["batch_id"]),
+                    "site_id": str(record["site_id"]),
+                    "device_uuid": str(value.get("device_uuid") or ""),
+                    "device_name": str(value.get("device_name") or ""),
+                    "primary_address": str(value.get("primary_address") or ""),
+                    "result": status,
+                    "failure_reason": message if status == "failed" else "",
+                    "changes": "；".join(changes),
+                    "created_at": str(record["created_at"]),
+                    "finished_at": str(record["updated_at"]),
+                }
+            )
+        return rows
+
+    @staticmethod
+    def _maintenance_export_value(value: object) -> str:
+        if value is None or value == "":
+            return "—"
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False, sort_keys=True)
+        return str(value)
+
+    @staticmethod
+    def _maintenance_batch_record(row: sqlite3.Row) -> dict[str, object]:
+        return {
+            **dict(row),
+            "request": json.loads(str(row["request_json"])),
+            "patch": json.loads(str(row["patch_json"])),
+            "relationship": json.loads(str(row["relationship_json"])),
+            "items": json.loads(str(row["items_json"])),
+        }
+
+    def apply_maintenance_patch(
+        self,
+        device_uuid: str,
+        *,
+        expected_revision: str,
+        patch: dict[str, object | None],
+        batch_id: str,
+        site_id: str,
+        actor: str,
+        attempt: int,
+        relationship_writer: Callable[[sqlite3.Connection], None] | None = None,
+        audit_patch: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        with closing(self.database.connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            before: dict[str, object] = {}
+            try:
+                if self._base_revision(conn) != str(expected_revision):
+                    raise DeviceDeletionRevisionConflictError(
+                        "设备资料已变化，请重新预览", device_uuids=[device_uuid]
+                    )
+                rows = self._load_deletion_targets(conn, [device_uuid])
+                row = rows.get(device_uuid)
+                if row is None:
+                    raise DeviceDeletionTargetNotFoundError(
+                        "待维护设备不存在", device_uuids=[device_uuid]
+                    )
+                diff = self._maintenance_diff(row, patch)
+                before = dict(diff["before"])
+                normalized = self._normalize_maintenance_patch(conn, row, patch)
+                if normalized:
+                    assignments = ", ".join(f'"{field}"=?' for field in normalized)
+                    conn.execute(
+                        f"UPDATE devices SET {assignments}, updated_at=? WHERE device_uuid=?",
+                        [*normalized.values(), datetime.now().isoformat(timespec="seconds"), device_uuid],
+                    )
+                if relationship_writer is not None:
+                    relationship_writer(conn)
+                refreshed = self._load_deletion_targets(conn, [device_uuid])[device_uuid]
+                after = dict(self._maintenance_diff(refreshed, patch)["before"])
+                self._insert_maintenance_audit(
+                    conn,
+                    batch_id=batch_id,
+                    site_id=site_id,
+                    device_uuid=device_uuid,
+                    actor=actor,
+                    patch=audit_patch or patch,
+                    before=before,
+                    after=after,
+                    result="success",
+                    attempt=attempt,
+                )
+                conn.commit()
+            except Exception as exc:
+                conn.rollback()
+                try:
+                    self.record_maintenance_failure(
+                        batch_id=batch_id,
+                        site_id=site_id,
+                        device_uuid=device_uuid,
+                        actor=actor,
+                        patch=audit_patch or patch,
+                        before=before,
+                        error_code=str(getattr(exc, "code", exc.__class__.__name__)),
+                        error_message=str(exc),
+                        attempt=attempt,
+                    )
+                except Exception as audit_exc:
+                    exc.add_note(f"维护失败审计写入失败: {audit_exc}")
+                raise
+        return {
+            "device_uuid": device_uuid,
+            "before": before,
+            "after": after,
+            "changed_fields": [key for key in patch if before.get(key) != after.get(key)],
+            "base_revision": self.base_revision(),
+        }
+
+    @staticmethod
+    def _maintenance_diff(
+        row: sqlite3.Row, patch: dict[str, object | None]
+    ) -> dict[str, object]:
+        before = {key: row[key] for key in patch if key in row.keys()}
+        after = {**before, **patch}
+        return {
+            "device_uuid": str(row["device_uuid"]),
+            "device_name": str(row["name"] or ""),
+            "primary_address": str(row["primary_address"] or ""),
+            "project_phase": str(row["project_phase"] or "unspecified"),
+            "work_scope_status": str(row["work_scope_status"] or "included"),
+            "before": before,
+            "after": after,
+            "changed_fields": [key for key in patch if before.get(key) != patch.get(key)],
+        }
+
+    def _normalize_maintenance_patch(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        patch: dict[str, object | None],
+    ) -> dict[str, object | None]:
+        allowed = {
+            "name", "system_name", "location", "group_id", "device_vendor", "mac_address",
+            "device_type", "project_phase", "work_scope_status", "work_scope_reason",
+            "work_scope_updated_at", "work_scope_updated_by",
+            "primary_address", "backup_address", "protocol", "remark",
+        }
+        unknown = sorted(set(patch) - allowed)
+        if unknown:
+            raise ValueError("不支持维护字段: " + ", ".join(unknown))
+        values = dict(patch)
+        if "name" in values and not str(values["name"] or "").strip():
+            raise ValueError("设备名称不能为空")
+        if "project_phase" in values:
+            values["project_phase"] = normalize_project_phase(values["project_phase"])
+        if "work_scope_status" in values:
+            values["work_scope_status"] = normalize_work_scope_status(values["work_scope_status"])
+            if values["work_scope_status"] != str(row["work_scope_status"] or "included"):
+                values["work_scope_updated_at"] = datetime.now().isoformat(timespec="seconds")
+                values["work_scope_updated_by"] = "local-desktop"
+        vendor = str(values.get("device_vendor", row["device_vendor"]) or "")
+        role = str(values.get("device_type", row["device_type"]) or "")
+        if "device_vendor" in values or "device_type" in values:
+            vendor, role = validate_device_vendor_type(vendor, role)
+            values["device_vendor"] = vendor
+            values["device_type"] = role
+        if "primary_address" in values:
+            normalized = normalize_ip_address(values["primary_address"])
+            conflict = conn.execute(
+                "SELECT id,name FROM devices WHERE normalized_primary_address=? AND device_uuid<>?",
+                (normalized, str(row["device_uuid"])),
+            ).fetchone()
+            if conflict:
+                raise DevicePrimaryAddressConflictError(
+                    str(normalized or ""),
+                    device_id=int(conflict["id"]),
+                    device_name=str(conflict["name"] or ""),
+                )
+            values["primary_address"] = str(values["primary_address"] or "").strip()
+            values["normalized_primary_address"] = normalized
+        if "group_id" in values and values["group_id"] is not None:
+            if not conn.execute("SELECT 1 FROM device_groups WHERE id=?", (values["group_id"],)).fetchone():
+                raise ValueError("设备分组不存在")
+        if "mac_address" in values:
+            mac_text = str(values["mac_address"] or "").strip()
+            if mac_text:
+                canonical_mac = normalize_mac(mac_text)
+                if canonical_mac is None:
+                    raise ValueError("MAC 地址格式无效")
+                requested_key = normalize_mac_key(canonical_mac)
+                conflicts = conn.execute(
+                    "SELECT device_uuid,mac_address FROM devices "
+                    "WHERE device_uuid<>? AND trim(COALESCE(mac_address,''))<>''",
+                    (str(row["device_uuid"]),),
+                ).fetchall()
+                if any(
+                    normalize_mac_key(conflict["mac_address"]) == requested_key
+                    for conflict in conflicts
+                ):
+                    raise ValueError("MAC 地址已由当前局点的其他设备使用")
+                values["mac_address"] = canonical_mac
+            else:
+                values["mac_address"] = None
+        if "protocol" in values:
+            protocol = str(values["protocol"] or "").strip().upper()
+            if protocol not in {"SSH", "TELNET", "SNMP"}:
+                raise ValueError("登录协议无效")
+            values["protocol"] = protocol
+        return values
+
+    def record_maintenance_failure(
+        self, *, batch_id: str, site_id: str, device_uuid: str, actor: str,
+        patch: dict[str, object | None], before: dict[str, object],
+        error_code: str, error_message: str, attempt: int,
+    ) -> None:
+        with closing(self.database.connect()) as conn:
+            self._insert_maintenance_audit(
+                conn, batch_id=batch_id, site_id=site_id, device_uuid=device_uuid,
+                actor=actor, patch=patch, before=before, after={}, result="failed",
+                error_code=error_code, error_message=error_message, attempt=attempt,
+            )
+            conn.commit()
+
+    @staticmethod
+    def _insert_maintenance_audit(
+        conn: sqlite3.Connection, *, batch_id: str, site_id: str, device_uuid: str,
+        actor: str, patch: dict[str, object | None], before: dict[str, object],
+        after: dict[str, object], result: str, attempt: int,
+        error_code: str = "", error_message: str = "",
+    ) -> None:
+        conn.execute(
+            "INSERT INTO device_maintenance_audit "
+            "(audit_id,batch_id,site_id,device_uuid,actor,attempted_fields_json,"
+            "before_json,after_json,result,error_code,error_message,attempt,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                uuid.uuid4().hex, batch_id, site_id, device_uuid, actor,
+                json.dumps(patch, ensure_ascii=False, sort_keys=True),
+                json.dumps(before, ensure_ascii=False, sort_keys=True),
+                json.dumps(after, ensure_ascii=False, sort_keys=True), result,
+                error_code, error_message, attempt,
+                datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+
+    def deletion_preview(self, device_uuids: list[str]) -> dict[str, object]:
+        keys = self._normalize_deletion_targets(device_uuids)
+        with closing(self.database.connect_readonly()) as conn:
+            conn.execute("BEGIN")
+            revision = self._base_revision(conn)
+            rows = self._load_deletion_targets(conn, keys)
+            missing = [key for key in keys if key not in rows]
+            if missing:
+                raise DeviceDeletionTargetNotFoundError(
+                    "待删除设备不存在或已被删除", device_uuids=missing
+                )
+            items = [self._deletion_preview_item(conn, rows[key]) for key in keys]
+        return {"base_revision": revision, "items": items}
+
+    def delete_many_by_uuid(
+        self,
+        device_uuids: list[str],
+        *,
+        expected_revision: str | None = None,
+        deleted_by: str | None = None,
+        site_id: str = "",
+    ) -> dict[str, object]:
+        keys = self._normalize_deletion_targets(device_uuids)
+        if expected_revision is None or not str(deleted_by or "").strip():
+            raise AssetDeletionBlockedError()
+        if not keys:
+            return {
+                "deleted": 0,
+                "device_uuids": [],
+                "base_revision": str(expected_revision),
+                "items": [],
+            }
+        with closing(self.database.connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                revision = self._base_revision(conn)
+                if revision != str(expected_revision):
+                    raise DeviceDeletionRevisionConflictError(
+                        "设备或工程关系已变化，请重新确认删除",
+                        device_uuids=keys,
+                    )
+                rows = self._load_deletion_targets(conn, keys)
+                missing = [key for key in keys if key not in rows]
+                if missing:
+                    raise DeviceDeletionTargetNotFoundError(
+                        "待删除设备不存在或已被删除", device_uuids=missing
+                    )
+
+                items: list[dict[str, object]] = []
+                relationship_event_ids: list[str] = []
+                for key in keys:
+                    row = rows[key]
+                    preview = self._deletion_preview_item(conn, row)
+                    relationships = self._relationship_snapshot(conn, key)
+                    relationship_event_ids.extend(
+                        self._append_relationship_termination_history(
+                            conn,
+                            device_uuid=key,
+                            relationships=relationships,
+                            actor=str(deleted_by),
+                        )
+                    )
+                    self._write_deletion_audit(
+                        conn,
+                        row=row,
+                        preview=preview,
+                        relationships=relationships,
+                        base_revision=revision,
+                        deleted_by=str(deleted_by),
+                        site_id=site_id,
+                    )
+                    self._remove_current_device_state(conn, key)
+                    deleted = conn.execute(
+                        "DELETE FROM devices WHERE device_uuid = ?", (key,)
+                    ).rowcount
+                    if deleted != 1:
+                        raise sqlite3.DatabaseError("设备主体删除后复核失败")
+                    self._verify_history_preserved(
+                        conn, key, dict(preview["history_counts"])
+                    )
+                    items.append(
+                        {
+                            "device_uuid": key,
+                            "device_name": str(row["name"] or ""),
+                            "primary_address": str(row["primary_address"] or ""),
+                            "status": "deleted",
+                            "history_counts": preview["history_counts"],
+                        }
+                    )
+
+                remaining = self._load_deletion_targets(conn, keys)
+                if remaining:
+                    raise sqlite3.DatabaseError("设备主体批量删除后复核失败")
+                result_revision = self._base_revision(conn)
+                if relationship_event_ids:
+                    placeholders = ",".join("?" for _ in relationship_event_ids)
+                    conn.execute(
+                        "UPDATE rail_infra_relation_history SET revision=? "
+                        f"WHERE event_id IN ({placeholders})",
+                        [result_revision, *relationship_event_ids],
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return {
+            "deleted": len(keys),
+            "device_uuids": keys,
+            "base_revision": result_revision,
+            "items": items,
+        }
+
+    @staticmethod
+    def _normalize_deletion_targets(device_uuids: Iterable[str]) -> list[str]:
+        return list(dict.fromkeys(str(value).strip() for value in device_uuids if str(value).strip()))
+
+    @staticmethod
+    def _base_revision(conn: sqlite3.Connection) -> str:
+        row = conn.execute(
+            "SELECT value FROM schema_metadata WHERE key='base_data_revision'"
+        ).fetchone()
+        if row is None:
+            raise sqlite3.DatabaseError("base_data_revision metadata missing")
+        return str(row[0])
+
+    @staticmethod
+    def _load_deletion_targets(
+        conn: sqlite3.Connection, device_uuids: list[str]
+    ) -> dict[str, sqlite3.Row]:
         if not device_uuids:
-            return []
-        raise AssetDeletionBlockedError()
+            return {}
+        placeholders = ",".join("?" for _ in device_uuids)
+        rows = conn.execute(
+            "SELECT d.*, f.model AS collected_model, "
+            "f.serial_number AS collected_serial_number "
+            "FROM devices d LEFT JOIN device_facts f ON f.device_uuid=d.device_uuid "
+            f"WHERE d.device_uuid IN ({placeholders})",
+            device_uuids,
+        ).fetchall()
+        return {str(row["device_uuid"]): row for row in rows}
+
+    def _deletion_preview_item(
+        self, conn: sqlite3.Connection, row: sqlite3.Row
+    ) -> dict[str, object]:
+        device_uuid = str(row["device_uuid"])
+        return {
+            "device_uuid": device_uuid,
+            "name": str(row["name"] or ""),
+            "primary_address": str(row["primary_address"] or ""),
+            "vendor": str(row["device_vendor"] or ""),
+            "model": str(row["collected_model"] or ""),
+            "serial_number": str(row["collected_serial_number"] or ""),
+            "history_counts": self._history_counts(conn, device_uuid),
+        }
+
+    @staticmethod
+    def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone() is not None
+
+    def _history_counts(
+        self, conn: sqlite3.Connection, device_uuid: str
+    ) -> dict[str, int]:
+        groups = {
+            "config_backups": (("config_snapshots", "device_uuid"),),
+            "fact_history": (
+                ("device_facts_history", "device_uuid"),
+                ("device_interfaces_history", "device_uuid"),
+                ("device_optical_modules_history", "device_uuid"),
+                ("device_lldp_neighbors_history", "device_uuid"),
+                ("device_fact_recent", "device_uuid"),
+            ),
+            "ac_history": (
+                ("ac_fit_ap_resource_history", "ac_device_uuid"),
+                ("ac_fit_ap_unauthenticated_history", "ac_device_uuid"),
+                ("ac_fit_ap_optical_history", "ac_device_uuid"),
+                ("ac_fit_ap_lldp_history", "ac_device_uuid"),
+                ("ac_fit_ap_radio_history", "ac_device_uuid"),
+                ("fit_ap_resource_recent", "ac_device_uuid"),
+                ("fit_ap_unauthenticated_recent", "ac_device_uuid"),
+                ("ap_resource_snapshots", "ac_device_uuid"),
+            ),
+        }
+        counts: dict[str, int] = {}
+        for key, sources in groups.items():
+            counts[key] = sum(
+                int(
+                    conn.execute(
+                        f'SELECT COUNT(*) FROM "{table}" WHERE "{column}"=?',
+                        (device_uuid,),
+                    ).fetchone()[0]
+                )
+                for table, column in sources
+                if self._table_exists(conn, table)
+            )
+        counts["relation_history"] = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM rail_infra_relation_history "
+                "WHERE source_uid=? OR target_uid=?",
+                (device_uuid, device_uuid),
+            ).fetchone()[0]
+        )
+        counts["audit_records"] = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM device_deletion_audit WHERE device_uuid=?",
+                (device_uuid,),
+            ).fetchone()[0]
+        )
+        return counts
+
+    @staticmethod
+    def _relationship_snapshot(
+        conn: sqlite3.Connection, device_uuid: str
+    ) -> dict[str, list[dict[str, object]]]:
+        queries = {
+            "device_project": (
+                "SELECT * FROM rail_infra_device_project WHERE device_uuid=?",
+                (device_uuid,),
+            ),
+            "device_link": (
+                "SELECT * FROM rail_infra_device_link WHERE device_uuid=?",
+                (device_uuid,),
+            ),
+            "device_section": (
+                "SELECT * FROM rail_infra_device_section WHERE device_uuid=?",
+                (device_uuid,),
+            ),
+            "ac_service": (
+                "SELECT * FROM rail_infra_ac_service WHERE ac_device_uuid=?",
+                (device_uuid,),
+            ),
+            "train_mr": (
+                "SELECT * FROM rail_infra_train_mr WHERE device_uuid=?",
+                (device_uuid,),
+            ),
+            "relation_state": (
+                "SELECT * FROM rail_infra_relation_state "
+                "WHERE source_uid=? OR target_uid=?",
+                (device_uuid, device_uuid),
+            ),
+        }
+        return {
+            name: [dict(row) for row in conn.execute(sql, params).fetchall()]
+            for name, (sql, params) in queries.items()
+        }
+
+    def _append_relationship_termination_history(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        device_uuid: str,
+        relationships: dict[str, list[dict[str, object]]],
+        actor: str,
+    ) -> list[str]:
+        changed_at = datetime.now().isoformat(timespec="seconds")
+        event_ids: list[str] = []
+        for relation_type, rows in relationships.items():
+            if relation_type == "relation_state":
+                continue
+            for row in rows:
+                source_uid, target_uid = self._relationship_endpoints(
+                    relation_type, row, device_uuid
+                )
+                event_id = uuid.uuid4().hex
+                conn.execute(
+                    "INSERT INTO rail_infra_relation_history "
+                    "(event_id,relation_type,relation_id,action,source_uid,target_uid,"
+                    "before_json,after_json,reason,actor,changed_at,revision) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        event_id,
+                        relation_type,
+                        self._relationship_id(relation_type, row),
+                        "terminate",
+                        source_uid,
+                        target_uid,
+                        json.dumps(row, ensure_ascii=False, sort_keys=True),
+                        "{}",
+                        "device_deleted",
+                        str(actor or ""),
+                        changed_at,
+                        self._base_revision(conn),
+                    ),
+                )
+                event_ids.append(event_id)
+        return event_ids
+
+    @staticmethod
+    def _relationship_endpoints(
+        relation_type: str, row: dict[str, object], device_uuid: str
+    ) -> tuple[str, str]:
+        if relation_type == "device_link":
+            return str(row.get("node_uid") or ""), device_uuid
+        if relation_type == "train_mr":
+            return str(row.get("train_uid") or ""), device_uuid
+        if relation_type == "ac_service":
+            return device_uuid, str(row.get("node_uid") or "")
+        if relation_type == "device_project":
+            return device_uuid, str(row.get("project_id") or "")
+        return device_uuid, str(row.get("section_uid") or "")
+
+    @staticmethod
+    def _relationship_id(relation_type: str, row: dict[str, object]) -> str:
+        fields = {
+            "device_project": ("device_uuid", "project_id"),
+            "device_link": ("node_uid", "device_uuid"),
+            "device_section": ("device_uuid", "section_uid"),
+            "ac_service": ("ac_device_uuid", "node_uid"),
+            "train_mr": ("assignment_id",),
+        }[relation_type]
+        return f"deleted:{relation_type}:" + ":".join(
+            str(row.get(field) or "") for field in fields
+        )
+
+    @staticmethod
+    def _identity_snapshot(row: sqlite3.Row) -> dict[str, object]:
+        fields = (
+            "device_uuid",
+            "name",
+            "system_name",
+            "mac_address",
+            "station",
+            "station_id",
+            "location",
+            "group_id",
+            "device_vendor",
+            "device_type",
+            "project_phase",
+            "work_scope_status",
+            "primary_address",
+            "normalized_primary_address",
+            "backup_address",
+            "protocol",
+            "port",
+            "remark",
+            "created_at",
+            "updated_at",
+            "collected_model",
+            "collected_serial_number",
+        )
+        return {field: row[field] for field in fields}
+
+    def _write_deletion_audit(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        row: sqlite3.Row,
+        preview: dict[str, object],
+        relationships: dict[str, list[dict[str, object]]],
+        base_revision: str,
+        deleted_by: str,
+        site_id: str,
+    ) -> None:
+        conn.execute(
+            "INSERT INTO device_deletion_audit "
+            "(audit_id,site_id,device_uuid,device_name,primary_address,device_vendor,"
+            "device_model,serial_number,snapshot_json,relationship_snapshot_json,"
+            "history_counts_json,base_revision,deleted_by,deleted_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                uuid.uuid4().hex,
+                str(site_id or ""),
+                str(row["device_uuid"]),
+                str(row["name"] or ""),
+                str(row["primary_address"] or ""),
+                str(row["device_vendor"] or ""),
+                str(row["collected_model"] or ""),
+                str(row["collected_serial_number"] or ""),
+                json.dumps(self._identity_snapshot(row), ensure_ascii=False, sort_keys=True),
+                json.dumps(relationships, ensure_ascii=False, sort_keys=True),
+                json.dumps(preview["history_counts"], ensure_ascii=True, sort_keys=True),
+                str(base_revision),
+                str(deleted_by or ""),
+                datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+
+    def _remove_current_device_state(
+        self, conn: sqlite3.Connection, device_uuid: str
+    ) -> None:
+        ap_uuids = {
+            str(row[0])
+            for table in ("ac_fit_ap_resources", "ap_entities")
+            if self._table_exists(conn, table)
+            for row in conn.execute(
+                f'SELECT ap_uuid FROM "{table}" WHERE ac_device_uuid=?',
+                (device_uuid,),
+            ).fetchall()
+            if str(row[0] or "")
+        }
+        conn.execute(
+            "UPDATE device_lldp_neighbors SET neighbor_device_uuid=NULL "
+            "WHERE neighbor_device_uuid=? AND device_uuid<>?",
+            (device_uuid, device_uuid),
+        )
+        for table, column in (
+            ("ap_identity_entities", "ac_device_uuid"),
+            ("ac_ap_summary", "ac_device_uuid"),
+            ("ac_fit_ap_details", "ac_device_uuid"),
+            ("ac_fit_ap_radio_details", "ac_device_uuid"),
+            ("ac_fit_ap_unauthenticated", "ac_device_uuid"),
+            ("ac_fit_ap_unauthenticated_summary", "ac_device_uuid"),
+            ("ac_fit_ap_optical", "ac_device_uuid"),
+            ("fit_ap_lldp_current", "ac_device_uuid"),
+            ("ac_fit_ap_resources", "ac_device_uuid"),
+            ("ap_entities", "ac_device_uuid"),
+        ):
+            if self._table_exists(conn, table):
+                conn.execute(f'DELETE FROM "{table}" WHERE "{column}"=?', (device_uuid,))
+        if ap_uuids:
+            placeholders = ",".join("?" for _ in ap_uuids)
+            values = sorted(ap_uuids)
+            for table in ("fit_ap_radio_current", "optical_current"):
+                if self._table_exists(conn, table):
+                    conn.execute(
+                        f'DELETE FROM "{table}" WHERE ap_uuid IN ({placeholders})',
+                        values,
+                    )
+            if self._table_exists(conn, "trackside_ap_view_cache"):
+                conn.execute(
+                    "DELETE FROM trackside_ap_view_cache "
+                    f"WHERE ap_uuid IN ({placeholders})",
+                    values,
+                )
+        if self._table_exists(conn, "trackside_ap_view_cache"):
+            conn.execute(
+                "DELETE FROM trackside_ap_view_cache WHERE switch_uuid=?", (device_uuid,)
+            )
+        if self._table_exists(conn, "optical_current"):
+            conn.execute(
+                "DELETE FROM optical_current WHERE switch_device_id=?", (device_uuid,)
+            )
+        conn.execute(
+            "DELETE FROM rail_infra_relation_state WHERE source_uid=? OR target_uid=?",
+            (device_uuid, device_uuid),
+        )
+        for table, column in (
+            ("rail_infra_device_project", "device_uuid"),
+            ("rail_infra_device_link", "device_uuid"),
+            ("rail_infra_device_section", "device_uuid"),
+            ("rail_infra_ac_service", "ac_device_uuid"),
+            ("rail_infra_train_mr", "device_uuid"),
+            ("device_credential_states", "device_uuid"),
+            ("device_facts", "device_uuid"),
+            ("device_interfaces", "device_uuid"),
+            ("device_optical_modules", "device_uuid"),
+            ("device_lldp_neighbors", "device_uuid"),
+        ):
+            conn.execute(f'DELETE FROM "{table}" WHERE "{column}"=?', (device_uuid,))
+
+    def _verify_history_preserved(
+        self,
+        conn: sqlite3.Connection,
+        device_uuid: str,
+        before: dict[str, int],
+    ) -> None:
+        after = self._history_counts(conn, device_uuid)
+        lost = [key for key, count in before.items() if after.get(key, 0) < count]
+        if lost:
+            raise sqlite3.DatabaseError(
+                "设备历史保留复核失败: " + ", ".join(sorted(lost))
+            )
 
     def exists_by_uuid(self, device_uuid: str) -> bool:
         with self.database.connect() as conn:

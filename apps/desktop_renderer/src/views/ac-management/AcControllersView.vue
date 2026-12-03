@@ -183,10 +183,9 @@ onUnmounted(() => {
 .controller-filters > * { width: min(240px, 100%); }
 .controller-workspace { position: relative; display: flex; flex: 1; gap: 12px; min-width: 0; min-height: 0; }
 .controller-list { flex: 1; min-width: 0; min-height: 0; }
-.controller-context { flex: 0 0 min(360px, 33%); }
-.controller-context.compact { flex-basis: 44px; }
+.controller-context { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; width: min(360px, calc(100% - 48px)); box-shadow: var(--nc-shadow-sidebar); }
+.controller-context.compact { width: 44px; }
 .controller-links { display: flex; flex-wrap: wrap; gap: 12px; padding: 12px; }
-@media (max-width: 1100px) { .controller-context { position: absolute; inset: 0 0 0 auto; width: min(360px, 100%); z-index: 4; } .controller-context.compact { width: 44px; } }
 .deployment { display: grid; gap: 8px; grid-template-columns: 1fr 110px 1.7fr auto; margin-bottom: 8px; }
 @media (max-width: 620px) { .deployment { grid-template-columns: 1fr 1fr; } }
 </style>

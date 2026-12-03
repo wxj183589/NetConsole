@@ -32,7 +32,7 @@ from netconsole.core.sqlite_utils import (
 from netconsole.models.device_address import InvalidDeviceAddressError, normalize_ip_address
 
 
-CURRENT_SCHEMA_VERSION = "2026.09.01.rail_station_display_order_v1"
+CURRENT_SCHEMA_VERSION = "2026.12.04.device_deletion_policy_v1"
 
 DEVICE_CLASSIFICATION_COLUMNS = (
     "project_phase",
@@ -2615,6 +2615,7 @@ class Database:
             fit_ap_entity_resource_scope_migration = False
             trackside_ap_location_migration = False
             rail_base_identity_migration = False
+            device_deletion_policy_migration = False
             maintenance_required = True
             initialize_started = monotonic()
             try:
@@ -2643,6 +2644,17 @@ class Database:
                     rail_base_identity_migration = (
                         self._requires_rail_base_identity_migration(conn)
                     )
+                    rail_version = (
+                        conn.execute(
+                            "SELECT value FROM schema_metadata "
+                            "WHERE key='rail_infrastructure_schema_version'"
+                        ).fetchone()
+                        if self._table_exists(conn, "schema_metadata")
+                        else None
+                    )
+                    device_deletion_policy_migration = (
+                        not rail_version or str(rail_version[0]) != "3"
+                    )
                     maintenance_required = (
                         schema_version_before != CURRENT_SCHEMA_VERSION
                         or address_migration
@@ -2651,6 +2663,7 @@ class Database:
                         or fit_ap_entity_resource_scope_migration
                         or trackside_ap_location_migration
                         or rail_base_identity_migration
+                        or device_deletion_policy_migration
                         or self._requires_legacy_schema_compatibility_repair(conn)
                         or self._requires_device_credential_state_repair(conn)
                     )
@@ -2659,10 +2672,10 @@ class Database:
                         rail_version = conn.execute(
                             "SELECT value FROM schema_metadata WHERE key='rail_infrastructure_schema_version'"
                         ).fetchone()
-                        if rail_version and rail_version[0] not in {"1", "2"}:
+                        if rail_version and rail_version[0] not in {"1", "2", "3"}:
                             raise DatabaseMaintenanceRequiredError("Unsupported rail infrastructure schema version")
                         if startup_policy == "default" and (
-                            not rail_version or rail_version[0] != "2" or any(
+                            not rail_version or rail_version[0] != "3" or any(
                                 not self._table_exists(conn, table) for table in RAIL_INFRASTRUCTURE_TABLES
                             )
                         ):
@@ -2704,11 +2717,14 @@ class Database:
                         or fit_ap_entity_resource_scope_migration
                         or trackside_ap_location_migration
                         or rail_base_identity_migration
+                        or device_deletion_policy_migration
                     ):
                         stage = "backup"
                         backup_path = self._backup_before_device_migration(
                             conn,
-                            "primary-address"
+                            "device-deletion-policy"
+                            if device_deletion_policy_migration
+                            else "primary-address"
                             if address_migration
                             else "work-scope-status"
                             if classification_migration
@@ -2758,6 +2774,7 @@ class Database:
                     or fit_ap_entity_resource_scope_migration
                     or trackside_ap_location_migration
                     or rail_base_identity_migration
+                    or device_deletion_policy_migration
                     or schema_version_before != CURRENT_SCHEMA_VERSION
                 )
                 if requires_integrity_check:
@@ -2776,6 +2793,7 @@ class Database:
                     or fit_ap_entity_resource_scope_migration
                     or trackside_ap_location_migration
                     or rail_base_identity_migration
+                    or device_deletion_policy_migration
                 ):
                     self._log_migration_completed(
                         schema_version_before=schema_version_before,
@@ -5138,12 +5156,12 @@ class Database:
             DEVICES_SCHEMA,
             DEVICE_CREDENTIAL_STATE_SCHEMA,
             DEVICE_GROUPS_SCHEMA,
-            RAIL_INFRASTRUCTURE_SCHEMA,
             COLLECT_RUNS_SCHEMA,
             DEVICE_FACTS_SCHEMA,
             DEVICE_INTERFACES_SCHEMA,
             DEVICE_OPTICAL_MODULES_SCHEMA,
             DEVICE_LLDP_NEIGHBORS_SCHEMA,
+            RAIL_INFRASTRUCTURE_SCHEMA,
             DEVICE_FACTS_HISTORY_SCHEMA,
             DEVICE_INTERFACES_HISTORY_SCHEMA,
             DEVICE_INTERFACE_BOUNDED_SCHEMA,

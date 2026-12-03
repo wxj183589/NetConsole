@@ -22,6 +22,7 @@ export const userSelectedExportDefinitions = {
     artifactExtensions: ['json'],
     artifactMediaTypes: ['application/json'],
   },
+  'devices.maintenance_results': csvDefinition('devices', '设备档案维护结果'),
   'devices.generated_config': textDefinition('devices', '待审阅配置', 'txt'),
   'devices.template': csvDefinition('devices', '设备导入模板'),
   'devices.securecrt': zipDefinition('devices', 'SecureCRT 会话'),

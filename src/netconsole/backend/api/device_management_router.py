@@ -14,7 +14,13 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from netconsole.models.api.asset_deletion import AssetDeletionPreflightRequest
-from netconsole.services.device_management_web_service import AssetDeletionBlockedError
+from netconsole.repositories.device_repository import (
+    AssetDeletionBlockedError,
+    DeviceDeletionConflictError,
+    DeviceMaintenanceConflictError,
+    DeviceMaintenanceNotSupportedError,
+)
+from netconsole.repositories.rail_relationship_repository import RelationshipError
 
 from netconsole.application.device_detail import DeviceDetailApplicationService
 from netconsole.backend.api.error_mapping import map_api_errors
@@ -59,6 +65,13 @@ from netconsole.models.api.device_management import (
     DeviceClassificationUpdateRequestDTO,
     DeviceImportConfirmRequestDTO,
     DeviceImportPreviewDTO,
+    DeviceMaintenanceBatchResultDTO,
+    DeviceMaintenanceExecuteRequestDTO,
+    DeviceMaintenanceOptionsDTO,
+    DeviceMaintenancePatchRequestDTO,
+    DeviceMaintenancePreviewDTO,
+    DeviceMaintenancePreviewRequestDTO,
+    DeviceMaintenanceResultItemDTO,
     DevicePageDTO,
     DeviceSecureCrtExportRequestDTO,
     DeviceTaskBatchDTO,
@@ -269,6 +282,94 @@ def update_device(
 ) -> DeviceWriteDTO:
     return _not_found(
         lambda: _service(request).update_device(device_uuid, payload), "设备不存在"
+    )
+
+
+@router.get(
+    "/devices/maintenance-options",
+    response_model=DeviceMaintenanceOptionsDTO,
+)
+def device_maintenance_options(request: Request) -> DeviceMaintenanceOptionsDTO:
+    return _query(lambda: _service(request).get_maintenance_options())
+
+
+@router.patch(
+    "/devices/{device_uuid}/maintenance",
+    response_model=DeviceMaintenanceResultItemDTO,
+    dependencies=[Depends(require_feature("capability.devices.write"))],
+)
+def patch_device_maintenance(
+    request: Request,
+    device_uuid: str,
+    payload: DeviceMaintenancePatchRequestDTO,
+) -> DeviceMaintenanceResultItemDTO:
+    return _not_found(
+        lambda: _service(request).patch_device_maintenance(device_uuid, payload),
+        "设备不存在",
+    )
+
+
+@router.post(
+    "/devices/batch-maintenance/preview",
+    response_model=DeviceMaintenancePreviewDTO,
+    dependencies=[Depends(require_feature("capability.devices.write"))],
+)
+def preview_batch_maintenance(
+    request: Request, payload: DeviceMaintenancePreviewRequestDTO
+) -> DeviceMaintenancePreviewDTO:
+    return _query(lambda: _service(request).preview_batch_maintenance(payload))
+
+
+@router.post(
+    "/devices/batch-maintenance/execute",
+    response_model=DeviceMaintenanceBatchResultDTO,
+    dependencies=[Depends(require_feature("capability.devices.write"))],
+)
+def execute_batch_maintenance(
+    request: Request, payload: DeviceMaintenanceExecuteRequestDTO
+) -> DeviceMaintenanceBatchResultDTO:
+    return _query(lambda: _service(request).execute_batch_maintenance(payload))
+
+
+@router.post(
+    "/devices/batch-maintenance/{batch_id}/retry",
+    response_model=DeviceMaintenanceBatchResultDTO,
+    dependencies=[Depends(require_feature("capability.devices.write"))],
+)
+def retry_batch_maintenance(
+    request: Request, batch_id: str
+) -> DeviceMaintenanceBatchResultDTO:
+    return _not_found(
+        lambda: _service(request).retry_batch_maintenance(batch_id),
+        "批量维护记录不存在",
+    )
+
+
+@router.get(
+    "/devices/batch-maintenance/{batch_id}",
+    response_model=DeviceMaintenanceBatchResultDTO,
+)
+def get_batch_maintenance(
+    request: Request, batch_id: str
+) -> DeviceMaintenanceBatchResultDTO:
+    return _not_found(
+        lambda: _service(request).get_batch_maintenance(batch_id),
+        "批量维护记录不存在",
+    )
+
+
+@router.post(
+    "/devices/batch-maintenance/{batch_id}/export",
+    response_model=DeviceTaskReferenceDTO,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_feature("capability.devices.export"))],
+)
+def export_batch_maintenance(
+    request: Request, batch_id: str
+) -> DeviceTaskReferenceDTO:
+    return _not_found(
+        lambda: _service(request).start_maintenance_result_export(batch_id),
+        "批量维护记录不存在",
     )
 
 
@@ -1139,6 +1240,34 @@ def _query(
             return callback()
         except AssetDeletionBlockedError as exc:
             raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
+        except DeviceDeletionConflictError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": exc.code,
+                    "message": str(exc),
+                    "device_uuids": list(exc.device_uuids),
+                },
+            ) from exc
+        except DeviceMaintenanceConflictError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": exc.code, "message": str(exc)},
+            ) from exc
+        except DeviceMaintenanceNotSupportedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"code": exc.code, "message": str(exc)},
+            ) from exc
+        except RelationshipError as exc:
+            raise HTTPException(
+                status_code=(
+                    status.HTTP_409_CONFLICT
+                    if exc.code in {"RELATION_CONFLICT", "BASE_DATA_REVISION_CONFLICT"}
+                    else status.HTTP_422_UNPROCESSABLE_ENTITY
+                ),
+                detail={"code": exc.code, "message": str(exc)},
+            ) from exc
         except DeviceConnectionPreflightError as exc:
             _raise_preflight(exc)
         except FileNotFoundError as exc:

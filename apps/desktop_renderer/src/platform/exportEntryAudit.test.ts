@@ -22,6 +22,8 @@ const COORDINATED_EXPORTS: CoordinatedExportEntry[] = [
   entry('views/devices/DeviceManagementView.vue',
     ['devices.csv', 'devices.template', 'devices.securecrt', 'devices.diagnostics'],
     ['startDeviceCsvExport', 'startDeviceTemplateExport', 'startSecureCrtExport', 'startSecureCrtExportWithTemplate', 'startDeviceDiagnosticDownload']),
+  entry('views/devices/DeviceArchiveMaintenanceDialog.vue',
+    ['devices.maintenance_results'], ['startDeviceMaintenanceResultExport']),
   entry('views/ac-management/AcManagementView.vue', ['ac.fit_ap_resources'], ['startAcFitApResourceExport']),
   entry('views/ac-management/AcWebParityView.vue', ['ac.extensions'], ['exportAcExtensions']),
   entry('views/rail-transit/MeshAnalysisView.vue',

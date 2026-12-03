@@ -354,7 +354,7 @@ function residentProgressLabel(task: TaskItem): string {
           <h2>任务列表</h2>
           <router-link v-if="initialKind === 'diagnostic' && isFeatureEnabled('capability.devices.collect')" :to="{ name: 'device-diagnostic-downloads' }">设备诊断下载</router-link>
           <router-link v-if="initialKind === 'backup' && isFeatureEnabled('module.config_collection')" :to="{ name: 'config-collection' }">配置采集中心</router-link>
-          <router-link v-if="!initialKind && isFeatureEnabled('module.file_management')" :to="{ name: 'device-file-downloads' }">设备文件传输</router-link>
+          <router-link v-if="!initialKind && isFeatureEnabled('module.file_management')" :to="{ name: 'device-file-manager' }">文件管理</router-link>
         </div>
         <div class="job-toolbar-actions">
           <el-input v-model="keyword" clearable maxlength="200" placeholder="搜索任务、设备或错误" class="job-search" />
@@ -431,8 +431,7 @@ function residentProgressLabel(task: TaskItem): string {
 .job-center { position: relative; }
 .job-center :deep(.el-progress__text) { font-variant-numeric: tabular-nums; }
 .job-toolbar :is(a, button):focus-visible { outline: 2px solid var(--nc-text-active); outline-offset: 2px; }
-.job-workspace { display: grid; grid-template-columns: 168px minmax(0, 1fr); gap: 12px; align-items: start; }
-.job-workspace.has-detail { grid-template-columns: 168px minmax(0, 1fr) minmax(300px, 380px); }
+.job-workspace { position: relative; display: grid; grid-template-columns: 168px minmax(0, 1fr); gap: 12px; align-items: start; }
 .job-filters { display: grid; gap: 5px; padding: 8px; background: var(--nc-bg-panel); border: 1px solid var(--nc-border-light); border-radius: var(--nc-radius-sm); min-width: 0; }
 .job-filters label { display: grid; gap: 3px; color: var(--nc-text-secondary); font-size: 12px; }
 .job-filters .scope-filter { display: flex; align-items: center; }
@@ -444,7 +443,7 @@ function residentProgressLabel(task: TaskItem): string {
 .job-sort { width: 140px; }
 .job-search { width: min(290px, 100%); }
 .job-pagination { display: flex; align-items: center; justify-content: flex-end; padding: 8px; gap: 8px; }
-.job-center :deep(.task-inline-context) { width: 100%; min-width: 0; max-height: calc(100dvh - 180px); }
+.job-center :deep(.task-inline-context) { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; width: min(380px, calc(100% - 48px)); min-width: 0; max-height: calc(100dvh - 180px); box-shadow: var(--nc-shadow-sidebar); }
 .job-center :deep(.task-inline-context.compact) { width: 48px; }
 .job-center :deep(.task-inline-context .task-detail-content) { padding: 12px; }
 .readonly-alert, .context-alert { margin-bottom: 16px; }
@@ -464,13 +463,8 @@ function residentProgressLabel(task: TaskItem): string {
 .job-error { margin: 12px 16px 0; width: auto; }
 .cell-title, .cell-subtitle { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cell-subtitle { margin-top: 5px; color: var(--nc-text-tertiary); font-size: 11px; }
-@media (max-width: 1500px) {
-  .job-workspace.has-detail { grid-template-columns: 168px minmax(0, 1fr); }
-  .job-center :deep(.task-inline-context) { grid-column: 2; }
-}
 @media (max-width: 950px) {
-  .job-workspace, .job-workspace.has-detail { grid-template-columns: minmax(0, 1fr); }
-  .job-center :deep(.task-inline-context) { grid-column: 1; }
+  .job-workspace { grid-template-columns: minmax(0, 1fr); }
   .job-filters { display: flex; flex-wrap: wrap; }
 }
 @media (max-width: 1200px) {

@@ -352,7 +352,15 @@ def _task(task_id: str, device_uuid: str, *, success: bool) -> TaskSnapshot:
 def test_list_supports_filter_sort_pagination_and_never_returns_credentials(
     tmp_path: Path,
 ) -> None:
-    client, service, _adapter, _devices, _facts, mr, _sw = _fixture(tmp_path)
+    client, service, _adapter, _devices, facts, mr, _sw = _fixture(tmp_path)
+    facts.upsert_device_fact(
+        {
+            "device_uuid": mr.device_uuid,
+            "model": "WX5540E",
+            "serial_number": "SN-ARCHIVE-001",
+            "mac_address": "00:11:22:33:44:55",
+        }
+    )
     service.task_service.repository("demo").save(
         _task("device-test-ssh-complete", str(mr.device_uuid), success=True)
     )
@@ -375,6 +383,9 @@ def test_list_supports_filter_sort_pagination_and_never_returns_credentials(
     assert response.json()["total"] == 1
     assert response.json()["items"][0]["device_uuid"] == mr.device_uuid
     assert response.json()["items"][0]["connection_status"] == "REACHABLE"
+    assert response.json()["items"][0]["serial_number"] == "SN-ARCHIVE-001"
+    assert response.json()["items"][0]["mac_address"] == "00:11:22:33:44:55"
+    assert response.json()["items"][0]["login_protocol"] == "SSH/TELNET"
     assert "password" not in response.text.lower()
     assert "community" not in response.text.lower()
 
@@ -486,7 +497,7 @@ def test_device_connection_multiselect_export_uses_server_status_snapshot(
 
 
 def test_group_totals_count_site_devices_including_excluded_and_update_on_move(tmp_path: Path) -> None:
-    client, _service, _adapter, devices, _facts, mr, sw = _fixture(tmp_path)
+    client, service, _adapter, devices, _facts, mr, sw = _fixture(tmp_path)
     excluded = devices.get_by_uuid(str(sw.device_uuid))
     excluded.work_scope_status = "excluded"
     devices.update(excluded)
@@ -515,7 +526,7 @@ def test_operations_overview_only_counts_current_inventory_and_scoped_test_resul
 
 
 def test_group_count_includes_excluded_and_updates_after_move(tmp_path: Path) -> None:
-    client, _service, _adapter, devices, _facts, mr, sw = _fixture(tmp_path)
+    client, service, _adapter, devices, _facts, mr, sw = _fixture(tmp_path)
     excluded = devices.get_by_uuid(str(sw.device_uuid))
     excluded.work_scope_status = "excluded"
     devices.update(excluded)
@@ -2629,18 +2640,98 @@ def test_web_crud_group_assignment_and_token_delete_preserve_secret_boundary(
         "/api/device-management/devices/delete-confirmation",
         json={"device_uuids": [created_uuid]},
     )
-    assert token.status_code == 409
-    assert token.json()["detail"]["code"] == "ASSET_DELETION_NOT_AUTHORIZED"
+    assert token.status_code == 200
+    assert token.json()["devices"][0]["device_uuid"] == created_uuid
     deleted = client.post(
         "/api/device-management/devices/batch-delete",
         json={
             "device_uuids": [created_uuid],
-            "confirmation_token": "obsolete-token-00000000000000000000000000000",
+            "confirmation_token": token.json()["confirmation_token"],
         },
     )
-    assert deleted.status_code == 409
-    assert devices.get_by_uuid(created_uuid) is not None
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted"] == 1
+    assert deleted.json()["results"][0]["status"] == "deleted"
+    assert devices.get_by_uuid(created_uuid) is None
     assert devices.get_by_uuid(str(mr.device_uuid)).ssh_password == "secret-password"
+
+
+def test_device_delete_token_is_idempotent_and_rejects_mismatch_or_stale_revision(
+    tmp_path: Path,
+) -> None:
+    client, service, _adapter, devices, _facts, mr, sw = _fixture(tmp_path)
+    mr_uuid = str(mr.device_uuid)
+    sw_uuid = str(sw.device_uuid)
+
+    confirmation = client.post(
+        "/api/device-management/devices/delete-confirmation",
+        json={"device_uuids": [mr_uuid]},
+    )
+    assert confirmation.status_code == 200
+    token = confirmation.json()["confirmation_token"]
+    service.rebind_site("other")
+    cross_site = client.post(
+        "/api/device-management/devices/batch-delete",
+        json={"device_uuids": [mr_uuid], "confirmation_token": token},
+    )
+    assert cross_site.status_code == 409
+    service.rebind_site("demo")
+    mismatched = client.post(
+        "/api/device-management/devices/batch-delete",
+        json={"device_uuids": [sw_uuid], "confirmation_token": token},
+    )
+    assert mismatched.status_code == 409
+    assert mismatched.json()["detail"]["code"] == "DEVICE_DELETE_CONFLICT"
+
+    deleted = client.post(
+        "/api/device-management/devices/batch-delete",
+        json={"device_uuids": [mr_uuid], "confirmation_token": token},
+    )
+    assert deleted.status_code == 200
+    repeated = client.post(
+        "/api/device-management/devices/batch-delete",
+        json={"device_uuids": [mr_uuid], "confirmation_token": token},
+    )
+    assert repeated.status_code == 200
+    assert repeated.json() == deleted.json()
+    assert devices.get_by_uuid(mr_uuid) is None
+
+    stale_confirmation = client.post(
+        "/api/device-management/devices/delete-confirmation",
+        json={"device_uuids": [sw_uuid]},
+    )
+    assert stale_confirmation.status_code == 200
+    devices.create(Device(name="revision-change", primary_address="192.0.2.99"))
+    stale = client.post(
+        "/api/device-management/devices/batch-delete",
+        json={
+            "device_uuids": [sw_uuid],
+            "confirmation_token": stale_confirmation.json()["confirmation_token"],
+        },
+    )
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "DEVICE_DELETE_REVISION_CONFLICT"
+    assert devices.get_by_uuid(sw_uuid) is not None
+
+    expiring = devices.create(
+        Device(name="expiring-delete", primary_address="192.0.2.100")
+    )
+    expired_confirmation = client.post(
+        "/api/device-management/devices/delete-confirmation",
+        json={"device_uuids": [str(expiring.device_uuid)]},
+    )
+    expired_token = expired_confirmation.json()["confirmation_token"]
+    with service._mutation_lock:
+        service._delete_tokens[expired_token]["expires"] = 0
+    expired = client.post(
+        "/api/device-management/devices/batch-delete",
+        json={
+            "device_uuids": [str(expiring.device_uuid)],
+            "confirmation_token": expired_token,
+        },
+    )
+    assert expired.status_code == 409
+    assert devices.get_by_uuid(str(expiring.device_uuid)) is not None
 
 
 def test_import_preview_confirm_creates_backup_and_uses_task_center(
@@ -4818,3 +4909,436 @@ def test_excluded_device_can_still_submit_manual_connection_test(
     assert refreshed.status_code == 202
     assert refreshed.json()["items"][0]["submission_status"] == "ACCEPTED"
     assert len(adapter.jobs) == 2
+
+
+def test_device_maintenance_patch_is_sparse_audited_and_revision_guarded(
+    tmp_path: Path,
+) -> None:
+    client, service, _adapter, devices, _facts, _mr, sw = _fixture(tmp_path)
+    options = client.get("/api/device-management/devices/maintenance-options")
+    assert options.status_code == 200
+    assert "device_model" not in options.json()["writable_fields"]
+    assert any(
+        item["field"] == "device_model" and item["reason_code"] == "NOT_SUPPORTED"
+        for item in options.json()["unsupported_fields"]
+    )
+    revision = options.json()["revision"]
+
+    changed = client.patch(
+        f"/api/device-management/devices/{sw.device_uuid}/maintenance",
+        json={
+            "base_revision": revision,
+            "fields": {
+                "system_name": "SW10-SYSTEM",
+                "mac_address": "0011-2233-4455",
+                "work_scope_status": "excluded",
+            },
+        },
+    )
+    assert changed.status_code == 200
+    assert changed.json()["device_name"] == "SW10"
+    assert changed.json()["primary_address"] == "192.0.2.20"
+    assert changed.json()["message"] == "设备档案已更新"
+    saved = devices.get_by_uuid(str(sw.device_uuid))
+    assert saved is not None
+    assert saved.name == "SW10"
+    assert saved.system_name == "SW10-SYSTEM"
+    assert saved.mac_address == "00:11:22:33:44:55"
+    assert saved.work_scope_status == "excluded"
+    assert saved.work_scope_updated_at
+    assert saved.work_scope_updated_by == "local-desktop"
+
+    readonly = client.patch(
+        f"/api/device-management/devices/{sw.device_uuid}/maintenance",
+        json={
+            "base_revision": devices.base_revision(),
+            "fields": {"device_model": "forged-model"},
+        },
+    )
+    assert readonly.status_code == 422
+    assert readonly.json()["detail"]["code"] == "NOT_SUPPORTED"
+
+    stale = client.patch(
+        f"/api/device-management/devices/{sw.device_uuid}/maintenance",
+        json={"base_revision": revision, "fields": {"remark": "stale"}},
+    )
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "DEVICE_DELETE_REVISION_CONFLICT"
+
+    duplicate_mac = client.patch(
+        f"/api/device-management/devices/{_mr.device_uuid}/maintenance",
+        json={
+            "base_revision": devices.base_revision(),
+            "fields": {"mac_address": "00:11:22:33:44:55"},
+        },
+    )
+    assert duplicate_mac.status_code == 422
+    assert "MAC 地址已由" in str(duplicate_mac.json()["detail"])
+
+    with Database(service.paths.site_db_path("demo")).connect_readonly() as conn:
+        audit = conn.execute(
+            "SELECT * FROM device_maintenance_audit WHERE device_uuid=? AND result='success'",
+            (str(sw.device_uuid),),
+        ).fetchone()
+    assert audit is not None
+    assert "system_name" in json.loads(audit["attempted_fields_json"])
+
+    before_atomic = devices.get_by_uuid(str(sw.device_uuid))
+    atomic_failure = client.patch(
+        f"/api/device-management/devices/{sw.device_uuid}/maintenance",
+        json={
+            "base_revision": devices.base_revision(),
+            "fields": {
+                "system_name": "MUST-ROLL-BACK",
+                "station_uid": "missing-stable-node",
+            },
+        },
+    )
+    assert atomic_failure.status_code == 422
+    assert atomic_failure.json()["detail"]["code"] == "RELATION_REFERENCE_MISSING"
+    assert devices.get_by_uuid(str(sw.device_uuid)).system_name == before_atomic.system_name
+
+
+def test_batch_maintenance_classification_and_explicit_field_conflicts(
+    tmp_path: Path,
+) -> None:
+    client, _service, _adapter, devices, _facts, _mr, _sw = _fixture(tmp_path)
+    target = devices.create(
+        Device(name="CLASSIFY-ME", primary_address="192.0.2.89", device_type="AC")
+    )
+
+    identity = client.post(
+        "/api/device-management/devices/batch-maintenance/preview",
+        json={
+            "device_uuids": [str(target.device_uuid)],
+            "base_revision": devices.base_revision(),
+            "fields": {"name": "forbidden-batch-name"},
+        },
+    )
+    assert identity.status_code == 422
+    assert identity.json()["detail"]["code"] == "NOT_SUPPORTED"
+
+    conflict = client.post(
+        "/api/device-management/devices/batch-maintenance/preview",
+        json={
+            "device_uuids": [str(target.device_uuid)],
+            "base_revision": devices.base_revision(),
+            "fields": {
+                "collection_enabled": True,
+                "work_scope_status": "excluded",
+            },
+        },
+    )
+    assert conflict.status_code == 422
+    assert "冲突" in str(conflict.json()["detail"])
+
+    revision = devices.base_revision()
+    preview = client.post(
+        "/api/device-management/devices/batch-maintenance/preview",
+        json={
+            "device_uuids": [str(target.device_uuid)],
+            "base_revision": revision,
+            "fields": {
+                "device_vendor": "Huawei",
+                "device_category": "NETWORK",
+                "device_subcategory": "SWITCH",
+            },
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    assert any(
+        change["field"] == "device_type" and change["after"] == "SW"
+        for change in preview.json()["items"][0]["changes"]
+    )
+    executed = client.post(
+        "/api/device-management/devices/batch-maintenance/execute",
+        json={
+            "preview_id": preview.json()["preview_id"],
+            "base_revision": revision,
+            "explicit_confirmation": True,
+        },
+    )
+    assert executed.status_code == 200
+    assert executed.json()["status"] == "completed"
+    saved = devices.get_by_uuid(str(target.device_uuid))
+    assert saved.device_vendor == "Huawei"
+    assert saved.device_type == "SW"
+
+
+def test_batch_maintenance_persists_partial_result_and_retries_failures_only(
+    tmp_path: Path,
+) -> None:
+    client, service, _adapter, devices, _facts, _mr, sw = _fixture(tmp_path)
+    ac = devices.create(
+        Device(name="AC-MAINT", primary_address="192.0.2.88", device_type="AC")
+    )
+    database = Database(service.paths.site_db_path("demo"))
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT INTO rail_infra_node(node_uid,node_type,code,official_name) "
+            "VALUES ('station-maint','station','S01','维护站')"
+        )
+        conn.commit()
+    revision = devices.base_revision()
+
+    preview = client.post(
+        "/api/device-management/devices/batch-maintenance/preview",
+        json={
+            "device_uuids": [str(ac.device_uuid), str(sw.device_uuid)],
+            "base_revision": revision,
+            "fields": {"service_station_uids": ["station-maint"]},
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    preview_body = preview.json()
+    assert preview_body["preview_id"] == preview_body["batch_id"]
+    assert preview_body["changed_count"] == 2
+
+    unconfirmed = client.post(
+        "/api/device-management/devices/batch-maintenance/execute",
+        json={
+            "preview_id": preview_body["preview_id"],
+            "base_revision": revision,
+            "explicit_confirmation": False,
+        },
+    )
+    assert unconfirmed.status_code == 409
+
+    executed = client.post(
+        "/api/device-management/devices/batch-maintenance/execute",
+        json={
+            "preview_id": preview_body["preview_id"],
+            "base_revision": revision,
+            "explicit_confirmation": True,
+        },
+    )
+    assert executed.status_code == 200, executed.text
+    body = executed.json()
+    assert body["status"] == "partial_failure"
+    assert body["success"] == 1
+    assert body["failed"] == 1
+    assert {item["status"] for item in body["items"]} == {"success", "failed"}
+
+    repeated = client.post(
+        "/api/device-management/devices/batch-maintenance/execute",
+        json={
+            "preview_id": preview_body["preview_id"],
+            "base_revision": revision,
+            "explicit_confirmation": True,
+        },
+    )
+    assert repeated.status_code == 200
+    assert repeated.json() == body
+
+    with database.connect_readonly() as conn:
+        success_before = conn.execute(
+            "SELECT COUNT(*) FROM device_maintenance_audit "
+            "WHERE batch_id=? AND result='success'",
+            (preview_body["batch_id"],),
+        ).fetchone()[0]
+    retried = client.post(
+        f"/api/device-management/devices/batch-maintenance/{preview_body['batch_id']}/retry"
+    )
+    assert retried.status_code == 200
+    assert retried.json()["success"] == 1
+    with database.connect() as conn:
+        success_after = conn.execute(
+            "SELECT COUNT(*) FROM device_maintenance_audit "
+            "WHERE batch_id=? AND result='success'",
+            (preview_body["batch_id"],),
+        ).fetchone()[0]
+        failed_attempts = conn.execute(
+            "SELECT COUNT(*) FROM device_maintenance_audit "
+            "WHERE batch_id=? AND result='failed'",
+            (preview_body["batch_id"],),
+        ).fetchone()[0]
+        with pytest.raises(sqlite3.IntegrityError, match="DEVICE_MAINTENANCE_AUDIT_IMMUTABLE"):
+            conn.execute(
+                "UPDATE device_maintenance_audit SET result='success' WHERE batch_id=?",
+                (preview_body["batch_id"],),
+            )
+        conn.rollback()
+    assert success_after == success_before == 1
+    assert failed_attempts == 2
+
+    queried = client.get(
+        f"/api/device-management/devices/batch-maintenance/{preview_body['batch_id']}"
+    )
+    assert queried.status_code == 200
+    assert queried.json() == retried.json()
+
+    service.rebind_site("other")
+    Database(service.paths.site_db_path("other")).initialize()
+    isolated = client.get(
+        f"/api/device-management/devices/batch-maintenance/{preview_body['batch_id']}"
+    )
+    assert isolated.status_code == 404
+
+
+def test_batch_maintenance_result_export_uses_managed_csv_artifact(
+    tmp_path: Path,
+) -> None:
+    client, service, _adapter, devices, _facts, _mr, sw = _fixture(
+        tmp_path, app_root=Path(__file__).parents[1]
+    )
+    revision = devices.base_revision()
+    preview = client.post(
+        "/api/device-management/devices/batch-maintenance/preview",
+        json={
+            "device_uuids": [str(sw.device_uuid)],
+            "base_revision": revision,
+            "fields": {"remark": "维护导出测试"},
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    batch_id = preview.json()["batch_id"]
+    premature = client.post(
+        f"/api/device-management/devices/batch-maintenance/{batch_id}/export"
+    )
+    assert premature.status_code == 409
+    executed = client.post(
+        "/api/device-management/devices/batch-maintenance/execute",
+        json={
+            "preview_id": batch_id,
+            "base_revision": revision,
+            "explicit_confirmation": True,
+        },
+    )
+    assert executed.status_code == 200, executed.text
+
+    started = client.post(
+        f"/api/device-management/devices/batch-maintenance/{batch_id}/export"
+    )
+    assert started.status_code == 202, started.text
+    assert started.json()["action"] == "export_maintenance_results"
+    task_id = started.json()["task_id"]
+    deadline = monotonic() + 15
+    while monotonic() < deadline:
+        result = service.get_export_task(task_id)
+        if result.task_status in {"COMPLETED", "FAILED", "CANCELLED"}:
+            break
+        sleep(0.05)
+    else:
+        pytest.fail("设备档案维护结果导出未在 15 秒内进入终态")
+
+    assert result.task_status == "COMPLETED"
+    assert result.available is True
+    downloaded = client.get(
+        f"/api/device-management/exports/{task_id}/download",
+        params={"artifact_id": result.artifact_id},
+    )
+    assert downloaded.status_code == 200
+    lines = downloaded.content.decode("utf-8-sig").splitlines()
+    assert next(csv.reader(lines[:1]))[0] == "#NETCONSOLE_META"
+    reader = csv.DictReader(lines[1:])
+    assert reader.fieldnames == [
+        "操作批次 ID",
+        "局点",
+        "设备 UUID",
+        "设备名称",
+        "管理 IP",
+        "执行结果",
+        "失败原因",
+        "字段差异",
+        "操作时间",
+        "完成时间",
+    ]
+    rows = list(reader)
+    assert rows == [
+        {
+            "操作批次 ID": batch_id,
+            "局点": "demo",
+            "设备 UUID": str(sw.device_uuid),
+            "设备名称": "SW10",
+            "管理 IP": "192.0.2.20",
+            "执行结果": "success",
+            "失败原因": "",
+            "字段差异": "备注: — -> 维护导出测试",
+            "操作时间": rows[0]["操作时间"],
+            "完成时间": rows[0]["完成时间"],
+        }
+    ]
+
+
+def test_edit_profile_returns_revision_and_relationship_set_replaces_and_clears(
+    tmp_path: Path,
+) -> None:
+    client, service, _adapter, devices, _facts, _mr, sw = _fixture(tmp_path)
+    database = Database(service.paths.site_db_path("demo"))
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT INTO rail_infra_node(node_uid,node_type,code,official_name) VALUES "
+            "('station-old','station','SO','旧站'),('station-new','station','SN','新站')"
+        )
+        conn.execute(
+            "INSERT INTO rail_infra_device_link(node_uid,device_uuid,engineering_role) "
+            "VALUES ('station-old',?,'')",
+            (str(sw.device_uuid),),
+        )
+        conn.execute(
+            "INSERT INTO ap_extension_points(site_id,belong_type,section_id,section_name,created_at,updated_at) "
+            "VALUES ('demo','__base_section__','section-old','旧区间','2026-01-01','2026-01-01'),"
+            "('demo','__base_section__','section-new','新区间','2026-01-01','2026-01-01')"
+        )
+        conn.execute(
+            "INSERT INTO rail_infra_device_section(device_uuid,section_uid) "
+            "VALUES (?,'section-old')",
+            (str(sw.device_uuid),),
+        )
+        conn.commit()
+
+    profile = client.get(
+        f"/api/device-management/devices/{sw.device_uuid}/edit-profile"
+    )
+    assert profile.status_code == 200
+    assert profile.json()["base_revision"] == devices.base_revision()
+    assert profile.json()["station_uid"] == "station-old"
+    assert profile.json()["section_uid"] == "section-old"
+
+    replaced = client.patch(
+        f"/api/device-management/devices/{sw.device_uuid}/maintenance",
+        json={
+            "base_revision": profile.json()["base_revision"],
+            "fields": {
+                "station_uid": "station-new",
+                "section_uid": "section-new",
+            },
+        },
+    )
+    assert replaced.status_code == 200, replaced.text
+    with database.connect_readonly() as conn:
+        assert conn.execute(
+            "SELECT node_uid FROM rail_infra_device_link WHERE device_uuid=?",
+            (str(sw.device_uuid),),
+        ).fetchone()[0] == "station-new"
+        assert conn.execute(
+            "SELECT section_uid FROM rail_infra_device_section WHERE device_uuid=?",
+            (str(sw.device_uuid),),
+        ).fetchone()[0] == "section-new"
+
+    cleared = client.patch(
+        f"/api/device-management/devices/{sw.device_uuid}/maintenance",
+        json={
+            "base_revision": devices.base_revision(),
+            "fields": {"station_uid": "", "section_uid": ""},
+        },
+    )
+    assert cleared.status_code == 200, cleared.text
+    with database.connect_readonly() as conn:
+        assert conn.execute(
+            "SELECT 1 FROM rail_infra_device_link WHERE device_uuid=?",
+            (str(sw.device_uuid),),
+        ).fetchone() is None
+        assert conn.execute(
+            "SELECT 1 FROM rail_infra_device_section WHERE device_uuid=?",
+            (str(sw.device_uuid),),
+        ).fetchone() is None
+        actions = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT action FROM rail_infra_relation_history "
+                "WHERE source_uid=? OR target_uid=?",
+                (str(sw.device_uuid), str(sw.device_uuid)),
+            )
+        }
+    assert actions == {"create", "terminate"}

@@ -115,10 +115,8 @@ const {
   navigationMode,
   deviceSearch,
   sessionSearch,
-  terminalSearch,
   loadingDevices,
   loadSessions,
-  openingDeviceUuid,
   splitOrientation,
   workspace,
   historyVisible,
@@ -185,9 +183,7 @@ const {
   setSplit,
   closeSplit,
   startDividerDrag,
-  clearActiveTerminal,
   executeActiveTerminalMenuFunction,
-  searchActiveTerminal,
   toggleGroup,
   expandAllGroups,
   collapseAllGroups,
@@ -439,9 +435,6 @@ watch([showSftp, sftpWorkspaceId], () => {
       <el-button size="small" @click="quickConnectVisible = true">
         <el-icon><Connection /></el-icon>快速连接
       </el-button>
-      <el-button size="small" :disabled="!selectedDeviceUuid" :loading="Boolean(openingDeviceUuid)" @click="openDevice(devices.find((item) => item.device_uuid === selectedDeviceUuid)!)">
-        <el-icon><Connection /></el-icon>新建会话
-      </el-button>
       <el-dropdown trigger="click">
         <el-button size="small"><el-icon><Connection /></el-icon>会话操作</el-button>
         <template #dropdown><el-dropdown-menu>
@@ -464,12 +457,6 @@ watch([showSftp, sftpWorkspaceId], () => {
           </el-dropdown-menu>
         </template>
       </el-dropdown>
-      <el-button size="small" :disabled="!activeTab" @click="clearActiveTerminal">清屏</el-button>
-      <el-input v-model="terminalSearch" class="terminal-search" size="small" placeholder="搜索终端" clearable @keyup.enter="searchActiveTerminal(false)">
-        <template #prefix><el-icon><Search /></el-icon></template>
-      </el-input>
-      <el-button size="small" title="上一个匹配" :disabled="!activeTab || !terminalSearch" @click="searchActiveTerminal(true)">上一个</el-button>
-      <el-button size="small" title="下一个匹配" :disabled="!activeTab || !terminalSearch" @click="searchActiveTerminal(false)">下一个</el-button>
       <el-dropdown trigger="click" :disabled="!activeTab">
         <el-button size="small" :disabled="!activeTab"><el-icon><VideoPlay /></el-icon>会话日志</el-button>
         <template #dropdown>
@@ -488,7 +475,6 @@ watch([showSftp, sftpWorkspaceId], () => {
         <el-icon><FullScreen /></el-icon>会话记录
       </el-button>
       <el-button size="small" title="导出当前会话录制" :disabled="!activeTab" @click="activeTab && exportReplay('jsonl', activeTab.session)"><el-icon><Download /></el-icon>导出</el-button>
-      <el-button size="small" @click="navigationMode = 'profiles'; createProfileFolder()"><el-icon><FolderOpened /></el-icon>新建文件夹</el-button>
       <el-button size="small" title="终端设置" @click="settingsVisible = true"><el-icon><Setting /></el-icon></el-button>
       <span class="console-toolbar__spacer" />
       <span class="console-toolbar__summary">{{ tabs.length }} 个标签 · {{ sessions.filter((item) => ['CONNECTED', 'RUNNING'].includes(item.state)).length }} 个活动会话</span>
@@ -891,8 +877,6 @@ watch([showSftp, sftpWorkspaceId], () => {
 .console-toolbar__spacer { flex: 1; }
 .console-toolbar__summary { color: var(--nc-text-secondary); font-size: 12px; white-space: nowrap; }
 .console-toolbar > :deep(.el-button), .console-toolbar__title, .console-toolbar__summary { flex: 0 0 auto; }
-.terminal-search { flex: 0 0 150px; min-width: 100px; }
-
 .console-body { display: grid; grid-template-columns: var(--sidebar-width) minmax(0, 1fr); min-height: 0; }
 .console-body.with-sftp { grid-template-columns: var(--sidebar-width) minmax(280px, var(--sftp-width)) 5px minmax(240px, 1fr); }
 .console-body.sidebar-collapsed { --sidebar-width: 42px !important; }

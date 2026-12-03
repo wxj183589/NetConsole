@@ -122,8 +122,79 @@ CREATE TABLE IF NOT EXISTS rail_infra_relation_state (
     target_uid TEXT NOT NULL,
     state_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS device_deletion_audit (
+    audit_id TEXT PRIMARY KEY NOT NULL,
+    site_id TEXT NOT NULL DEFAULT '',
+    device_uuid TEXT NOT NULL,
+    device_name TEXT NOT NULL DEFAULT '',
+    primary_address TEXT NOT NULL DEFAULT '',
+    device_vendor TEXT NOT NULL DEFAULT '',
+    device_model TEXT NOT NULL DEFAULT '',
+    serial_number TEXT NOT NULL DEFAULT '',
+    snapshot_json TEXT NOT NULL,
+    relationship_snapshot_json TEXT NOT NULL DEFAULT '{}',
+    history_counts_json TEXT NOT NULL DEFAULT '{}',
+    base_revision TEXT NOT NULL DEFAULT '',
+    deleted_by TEXT NOT NULL DEFAULT '',
+    deleted_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_device_deletion_audit_device_time
+    ON device_deletion_audit(device_uuid, deleted_at DESC);
+CREATE TRIGGER IF NOT EXISTS trg_device_deletion_audit_immutable_update
+BEFORE UPDATE ON device_deletion_audit BEGIN
+    SELECT RAISE(ABORT, 'DEVICE_DELETION_AUDIT_IMMUTABLE');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_device_deletion_audit_immutable_delete
+BEFORE DELETE ON device_deletion_audit BEGIN
+    SELECT RAISE(ABORT, 'DEVICE_DELETION_AUDIT_IMMUTABLE');
+END;
+CREATE TABLE IF NOT EXISTS device_maintenance_audit (
+    audit_id TEXT PRIMARY KEY NOT NULL,
+    batch_id TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    device_uuid TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT '',
+    attempted_fields_json TEXT NOT NULL DEFAULT '{}',
+    before_json TEXT NOT NULL DEFAULT '{}',
+    after_json TEXT NOT NULL DEFAULT '{}',
+    result TEXT NOT NULL,
+    error_code TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    attempt INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_device_maintenance_audit_batch_device
+    ON device_maintenance_audit(batch_id, device_uuid, attempt);
+CREATE TRIGGER IF NOT EXISTS trg_device_maintenance_audit_immutable_update
+BEFORE UPDATE ON device_maintenance_audit BEGIN
+    SELECT RAISE(ABORT, 'DEVICE_MAINTENANCE_AUDIT_IMMUTABLE');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_device_maintenance_audit_immutable_delete
+BEFORE DELETE ON device_maintenance_audit BEGIN
+    SELECT RAISE(ABORT, 'DEVICE_MAINTENANCE_AUDIT_IMMUTABLE');
+END;
+CREATE TABLE IF NOT EXISTS device_maintenance_batch (
+    batch_id TEXT PRIMARY KEY NOT NULL,
+    site_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    request_json TEXT NOT NULL,
+    patch_json TEXT NOT NULL DEFAULT '{}',
+    relationship_json TEXT NOT NULL DEFAULT '{}',
+    items_json TEXT NOT NULL DEFAULT '[]',
+    base_revision TEXT NOT NULL,
+    current_revision TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('preview', 'running', 'completed', 'partial', 'failed')),
+    actor TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (site_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS ix_device_maintenance_batch_site_time
+    ON device_maintenance_batch(site_id, created_at DESC);
+DROP TRIGGER IF EXISTS trg_rail_history_protect_devices;
 INSERT OR REPLACE INTO schema_metadata(key, value, created_at, updated_at)
-VALUES ('rail_infrastructure_schema_version', '2', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+VALUES ('rail_infrastructure_schema_version', '3', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 CREATE TRIGGER IF NOT EXISTS trg_base_revision_rail_infra_node_project_insert
 AFTER INSERT ON rail_infra_node_project BEGIN
     UPDATE schema_metadata SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE key = 'base_data_revision';
@@ -194,6 +265,9 @@ RAIL_INFRASTRUCTURE_TABLES = frozenset(
         "rail_infra_relation_history",
         "rail_infra_relation_audit",
         "rail_infra_relation_state",
+        "device_deletion_audit",
+        "device_maintenance_audit",
+        "device_maintenance_batch",
     )
 )
 
@@ -208,7 +282,6 @@ for _table in ("rail_infra_node", "rail_infra_project", "rail_infra_train", "rai
         )
 
 for _table, _key in (
-    ("devices", "device_uuid"),
     ("rail_infra_node", "node_uid"),
     ("rail_infra_train", "train_uid"),
     ("rail_infra_project", "project_id"),
@@ -218,4 +291,22 @@ for _table, _key in (
         "WHEN EXISTS(SELECT 1 FROM rail_infra_relation_history "
         f"WHERE source_uid=OLD.{_key} OR target_uid=OLD.{_key}) "
         "BEGIN SELECT RAISE(ABORT,'RELATION_HISTORY_PROTECTED'); END;\n"
+    )
+
+# Current projections must never outlive or recreate a deleted inventory owner.
+for _table in (
+    "device_facts",
+    "device_interfaces",
+    "device_optical_modules",
+    "device_lldp_neighbors",
+):
+    RAIL_INFRASTRUCTURE_SCHEMA += (
+        f"CREATE TRIGGER IF NOT EXISTS trg_{_table}_require_device_insert "
+        f"BEFORE INSERT ON {_table} WHEN NOT EXISTS(SELECT 1 FROM devices "
+        "WHERE device_uuid=NEW.device_uuid) BEGIN "
+        "SELECT RAISE(ABORT,'DEVICE_OWNER_NOT_FOUND'); END;\n"
+        f"CREATE TRIGGER IF NOT EXISTS trg_{_table}_require_device_update "
+        f"BEFORE UPDATE OF device_uuid ON {_table} WHEN NOT EXISTS(SELECT 1 FROM devices "
+        "WHERE device_uuid=NEW.device_uuid) BEGIN "
+        "SELECT RAISE(ABORT,'DEVICE_OWNER_NOT_FOUND'); END;\n"
     )

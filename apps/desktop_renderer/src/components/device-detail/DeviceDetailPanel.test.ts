@@ -7,6 +7,12 @@ describe('DeviceDetailPanel', () => {
   it('renders canonical vendor labels through the shared formatter', () => {
     expect(source).toContain('formatDeviceVendor(overview.platform_facts.vendor)')
   })
+  it('opens the device console through the workspace tab helper', () => {
+    expect(source).toContain('useDeviceConsoleTab')
+    expect(source).toContain('openDeviceConsoleTab({')
+    expect(source).toContain('deviceUuid: overview.value.device_uuid')
+    expect(source).not.toContain("router.push({ name: 'device-console'")
+  })
   it('uses backend section capabilities and shares one lazy detail presentation', () => {
     expect(source).toContain('visible_sections')
     expect(source).not.toContain('capabilities?.sections')

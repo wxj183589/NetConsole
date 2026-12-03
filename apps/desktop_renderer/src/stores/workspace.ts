@@ -37,6 +37,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let saveTimer: ReturnType<typeof setTimeout> | undefined
   let activation = 0
   let removeTransferListener: (() => void) | undefined
+  const returnTargets = new Map<string, string>()
 
   const activeTab = computed(() => (
     tabs.value.find((tab) => tab.id === activeTabId.value) || null
@@ -87,9 +88,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     })
     const initialRoute = nextRouter.currentRoute.value
     const explicitBaseDataLink = initialRoute.name === BASE_DATA_ROUTE_NAME && typeof initialRoute.query.tab === 'string'
-    if (explicitBaseDataLink) await openOrActivateRoute(initialRoute.fullPath)
+    const explicitCompatibilityLink = Boolean(initialRoute.redirectedFrom)
+    if (explicitBaseDataLink || explicitCompatibilityLink) await openOrActivateRoute(initialRoute.fullPath)
     const restoredTarget = activeTab.value?.routeFullPath || WORKSPACE_DEFAULT_ROUTE
-    const target = explicitBaseDataLink ? initialRoute.fullPath : restored.snapshot
+    const target = explicitBaseDataLink || explicitCompatibilityLink ? initialRoute.fullPath : restored.snapshot
       ? landingRouteForWorkspaceActivation(restoredTarget)
       : restoredTarget
     if (target !== restoredTarget && activeTab.value) {
@@ -191,7 +193,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const index = tabs.value.findIndex((tab) => tab.id === tabId)
     if (index < 0 || tabs.value[index].pinned) return
     const closingActive = activeTabId.value === tabId
+    const returnTabId = returnTargets.get(tabId)
     tabs.value.splice(index, 1)
+    returnTargets.delete(tabId)
+    for (const [sourceId, targetId] of returnTargets) {
+      if (targetId === tabId) returnTargets.delete(sourceId)
+    }
     if (!closingActive) {
       scheduleSave()
       return
@@ -201,7 +208,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       tabs.value = [fallback]
       activeTabId.value = fallback.id
     } else {
-      activeTabId.value = tabs.value[Math.max(0, index - 1)]?.id || tabs.value[0].id
+      activeTabId.value = tabs.value.some(tab => tab.id === returnTabId)
+        ? String(returnTabId)
+        : tabs.value[Math.max(0, index - 1)]?.id || tabs.value[0].id
     }
     syncTitle()
     scheduleSave()
@@ -269,6 +278,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     tab.title = sanitizeWorkspaceTitle(title)
     if (tab.id === activeTabId.value) syncTitle()
     scheduleSave()
+  }
+
+  function setTabReturnTarget(tabId: string, returnTabId: string): void {
+    if (tabId === returnTabId) return
+    if (!tabs.value.some(tab => tab.id === tabId) || !tabs.value.some(tab => tab.id === returnTabId)) return
+    returnTargets.set(tabId, returnTabId)
   }
 
   async function popOutTab(tabId = activeTabId.value, detach = false): Promise<{ success: boolean; error?: string }> {
@@ -520,6 +535,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     unpinTab,
     updateActiveTabRoute,
     updateTabTitle,
+    setTabReturnTarget,
     popOutTab,
     acceptTabDrop,
     canMoveTab,

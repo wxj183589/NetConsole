@@ -46,7 +46,7 @@ describe('Web navigation registry', () => {
     ])
     expect(flattenNavigation().some((item) => item.navigation_id === 'rail.train-online')).toBe(false)
     expect(navigationRegistry.find((item) => item.navigation_id === 'files')?.children.map((item) => item.title)).toEqual([
-      '本地受管文件', '设备文件传输',
+      '文件管理',
     ])
     expect(flattenNavigation().some((item) => item.navigation_id === 'config')).toBe(false)
     expect(flattenNavigation().some((item) => item.navigation_id === 'rail.car-network-diagnostic')).toBe(false)
@@ -148,7 +148,6 @@ describe('Web navigation registry', () => {
     expect(files?.parity_state).toBe('IMPLEMENTED_UNVERIFIED')
     expect(files?.children.map((item) => item.navigation_id)).toEqual([
       'files.manager',
-      'files.downloads',
     ])
   })
 })

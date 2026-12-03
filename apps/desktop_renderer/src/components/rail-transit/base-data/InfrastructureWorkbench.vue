@@ -40,6 +40,7 @@ const kindOptions = [
 const { snapshot, loading, error, search, selectedUid, showUnassociated, selectedDevice, retry } = storeToRefs(useRailInfrastructureStore())
 const relationshipDirty = ref(false)
 const relationshipSaving = ref(false)
+const pendingInventoryRefresh = ref(false)
 const aps = ref<InfrastructureSwitchAps>()
 const apPage = ref(1)
 const apLoading = ref(false)
@@ -75,6 +76,20 @@ async function mayLeaveRelationship(): Promise<boolean> {
   if (!relationshipDirty.value) return true
   try { await ElMessageBox.confirm('放弃未保存的关系草稿？', '确认', { confirmButtonText: '确认', cancelButtonText: '取消' }); relationshipDirty.value = false; return true } catch { return false }
 }
+
+function refreshDeviceInventory(): void {
+  if (relationshipDirty.value || relationshipSaving.value) {
+    pendingInventoryRefresh.value = true
+    return
+  }
+  retry.value++
+}
+
+watch([relationshipDirty, relationshipSaving], ([dirty, saving]) => {
+  if (!pendingInventoryRefresh.value || dirty || saving) return
+  pendingInventoryRefresh.value = false
+  retry.value++
+})
 async function selectNode(uid = '', unassociated = false): Promise<void> {
   if (!await mayLeaveRelationship()) return
   contextMode.value = 'open'
@@ -203,7 +218,7 @@ async function selectAp(ap: InfrastructureSwitchAps['items'][number]) {
 async function selectRelationshipNode(uid: string) {
   if (await mayLeaveRelationship()) relationshipNodeUid.value = uid
 }
-defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship })
+defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDeviceInventory })
 </script>
 
 <template>

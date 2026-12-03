@@ -15,10 +15,19 @@ import { createFileManagerTranslator } from './fileManagementI18n'
 
 const t = createFileManagerTranslator()
 const route = useRoute()
+const props = defineProps<{
+  remoteDevices?: FileRemoteDevice[]
+  requestedDeviceId?: string
+}>()
+const emit = defineEmits<{
+  'device-selected': [deviceId: string]
+  'local-file-selected': [entry: LocalFileEntry | undefined]
+}>()
 const page = ref<LocalFilePage>()
 const localBusy = ref(false)
 const error = ref('')
-const devices = ref<FileRemoteDevice[]>([])
+const internalDevices = ref<FileRemoteDevice[]>([])
+const devices = computed(() => props.remoteDevices ?? internalDevices.value)
 const tabs = ref<FileRemoteDevice[]>([])
 const deviceId = ref('')
 const selected = ref<string[]>([])
@@ -45,10 +54,12 @@ function openDevice(id: string): void {
   if (!device || !canConnect.value) return
   if (!tabs.value.some(tab => tab.device_id === id)) tabs.value.push(device)
   deviceId.value = id
+  emit('device-selected', id)
 }
 
 function openRequestedDevice(): void {
-  const value = route.query.device_uuid
+  if (route.name !== 'device-file-manager') return
+  const value = props.requestedDeviceId || route.query.device_uuid
   if (typeof value === 'string') openDevice(value)
 }
 
@@ -56,15 +67,20 @@ async function resetSite(): Promise<void> {
   const request = ++generation
   page.value = undefined
   selected.value = []
+  emit('local-file-selected', undefined)
   tabs.value = []
   deviceId.value = ''
-  devices.value = []
+  internalDevices.value = []
   void browse()
   if (!canConnect.value) return
+  if (props.remoteDevices !== undefined) {
+    openRequestedDevice()
+    return
+  }
   try {
     const next = await listRemoteDevices()
     if (request === generation) {
-      devices.value = next
+      internalDevices.value = next
       openRequestedDevice()
     }
   } catch (cause) {
@@ -86,6 +102,7 @@ async function browse(directory = '', pageNumber = 1): Promise<void> {
     if (request !== browseGeneration) return
     page.value = result
     selected.value = []
+    emit('local-file-selected', undefined)
   } catch (cause) {
     if (request === browseGeneration) error.value = errorText(cause, t('loadLocalFailed'))
   } finally {
@@ -98,7 +115,9 @@ function openLocal(row: LocalFileEntry): void {
 }
 
 function selectLocal(rows: LocalFileEntry[]): void {
-  selected.value = rows.filter(row => !row.is_dir).map(row => row.entry_id)
+  const files = rows.filter(row => !row.is_dir)
+  selected.value = files.map(row => row.entry_id)
+  emit('local-file-selected', files[0])
 }
 
 const editableExtensions = new Set(['.cfg', '.conf', '.ini', '.json', '.log', '.md', '.properties', '.sh', '.txt', '.yaml', '.yml'])
@@ -197,11 +216,16 @@ async function downloadToLocal(sessionId: string, paths: string[], refresh: () =
 
 function closeTab(id: string | number): void {
   tabs.value = tabs.value.filter(tab => tab.device_id !== id)
-  if (deviceId.value === id) deviceId.value = tabs.value[0]?.device_id || ''
+  if (deviceId.value === id) {
+    deviceId.value = tabs.value[0]?.device_id || ''
+    emit('device-selected', deviceId.value)
+  }
 }
 
 watch([siteId, canConnect], () => void resetSite(), { immediate: true })
 watch(() => route.query.device_uuid, openRequestedDevice)
+watch(() => props.requestedDeviceId, openRequestedDevice)
+watch(() => props.remoteDevices, openRequestedDevice)
 </script>
 
 <template>
@@ -211,7 +235,7 @@ watch(() => route.query.device_uuid, openRequestedDevice)
         <el-option v-for="device in devices" :key="device.device_id" :label="`${device.name} · ${device.address}`" :value="device.device_id" />
       </el-select>
     </div>
-    <div class="file-manager-panes">
+    <div class="file-manager-panes" :class="{ 'local-only': !canConnect }">
       <section class="local-pane" :aria-label="t('localFiles')">
         <header class="local-toolbar">
           <strong>{{ t('localFiles') }}</strong>
@@ -238,11 +262,12 @@ watch(() => route.query.device_uuid, openRequestedDevice)
         <el-pagination v-if="page && page.total > page.limit" small layout="prev, pager, next" :current-page="page.page" :page-size="page.limit" :total="page.total" @current-change="browse(page?.current_entry_id, $event)" />
       </section>
       <section v-if="canConnect" class="remote-pane" :aria-label="t('remoteFiles')">
-        <header class="local-toolbar"><strong>{{ t('remoteFiles') }}</strong></header>
+        <header class="local-toolbar"><strong>{{ t('remoteFiles') }}</strong><span>{{ tabs.find(tab => tab.device_id === deviceId)?.name || t('selectDevice') }}</span></header>
         <el-tabs v-if="tabs.length" v-model="deviceId" type="card" closable @tab-remove="closeTab">
           <el-tab-pane v-for="tab in tabs" :key="tab.device_id" :name="tab.device_id" :label="tab.name" />
         </el-tabs>
-        <TerminalSftpPanel v-if="deviceId || !tabs.length" :key="siteId" workspace-id="file-manager" :device-uuid="deviceId" :device-name="tabs.find(tab => tab.device_id === deviceId)?.name || ''" all-workspace-transfers @managed-download="browse(page?.current_entry_id, page?.page)">
+        <el-empty v-if="!deviceId" :description="t('selectDevice')" />
+        <TerminalSftpPanel v-else :key="siteId" workspace-id="file-manager" :device-uuid="deviceId" :device-name="tabs.find(tab => tab.device_id === deviceId)?.name || ''" all-workspace-transfers @managed-download="browse(page?.current_entry_id, page?.page)">
           <template #managed-actions="{ sessionId, directory, selectedRemote, selectedEntries = [], refreshTransfers }">
             <div v-if="page" class="transfer-endpoints">
               <span>{{ t('localFiles') }} <strong>{{ page.current_label }}</strong></span>
@@ -272,9 +297,12 @@ watch(() => route.query.device_uuid, openRequestedDevice)
 .file-manager-command, .local-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .file-manager-command .el-select { width: min(360px, 100%); }
 .file-manager-command a { color: var(--nc-primary); }
-.file-manager-panes { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); flex: 1; min-height: 500px; }
+.file-manager-panes { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); flex: 1; min-height: 500px; }
+.file-manager-panes.local-only { grid-template-columns: minmax(0, 1fr); }
 .local-pane, .remote-pane { display: flex; min-width: 0; min-height: 0; flex-direction: column; gap: 8px; overflow: hidden; }
-.local-pane { padding: 10px; border-right: 1px solid var(--nc-border); }
+.remote-pane { grid-column: 1; grid-row: 1; padding: 10px; border-right: 1px solid var(--nc-border); }
+.local-pane { grid-column: 2; grid-row: 1; padding: 10px; }
+.local-only .local-pane { grid-column: 1; }
 .local-pane .el-table, .remote-pane .sftp-panel { flex: 1; min-height: 0; }
 .local-location .el-input { flex: 1; min-width: 105px; }
 .directory-link { display: inline-flex; align-items: center; gap: 6px; border: 0; padding: 0; background: transparent; color: var(--nc-primary); cursor: pointer; }
@@ -283,6 +311,8 @@ watch(() => route.query.device_uuid, openRequestedDevice)
 .conflict-select { width: 120px; }
 @media (max-width: 760px) {
   .file-manager-panes { grid-template-columns: minmax(0, 1fr); min-height: 780px; grid-template-rows: minmax(270px, 2fr) minmax(500px, 3fr); }
-  .local-pane { border-right: 0; border-bottom: 1px solid var(--nc-border); }
+  .remote-pane { grid-column: 1; grid-row: 1; border-right: 0; border-bottom: 1px solid var(--nc-border); }
+  .local-pane { grid-column: 1; grid-row: 2; }
+  .local-only .local-pane { grid-row: 1 / span 2; }
 }
 </style>

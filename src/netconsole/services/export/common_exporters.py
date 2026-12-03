@@ -1124,6 +1124,14 @@ def _resolve_repository_rows(source: Mapping[str, Any]) -> list[dict[str, Any]]:
             group_filter=filters.get("group_filter"),
         )
         return [device.to_record() for device in devices]
+    if repository == "device_repository" and method == "maintenance_result_rows":
+        from netconsole.core.database import Database
+        from netconsole.repositories.device_repository import DeviceRepository
+
+        batch_id = str(filters.get("batch_id") or "").strip()
+        if not batch_id:
+            raise ValueError("设备维护结果导出缺少批次标识")
+        return DeviceRepository(Database(db_path)).maintenance_result_rows(batch_id)
     if repository == "wireless_scan_repository" and method == "list_results":
         from netconsole.repositories.wireless_scan_repository import WirelessScanRepository
         from netconsole.services.network_tools.wireless_scan_service import repository_row_to_display_row

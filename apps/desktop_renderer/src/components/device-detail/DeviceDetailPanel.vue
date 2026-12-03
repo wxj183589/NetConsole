@@ -9,6 +9,7 @@ import { t } from '../../i18n/runtime'
 
 import { configArtifactDownloadRequest, submitConfigDiffExport, submitSnapshotConfigDiff } from '../../api/configCollection'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
+import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
 import {
   getDeviceDetailSection,
   getDeviceRecentChanges,
@@ -73,11 +74,21 @@ const emit = defineEmits<{
 }>()
 
 const router = useRouter()
+const { openDeviceConsoleTab } = useDeviceConsoleTab()
 const taskStore = useTaskStore()
 const overview = ref<DeviceOverviewResponse | null>(props.overview)
 const loading = ref(false)
 const error = ref('')
 const selectedSection = ref<DeviceDetailSection>('overview')
+
+function openConsole(): void {
+  if (!overview.value) return
+  void openDeviceConsoleTab({
+    deviceUuid: overview.value.device_uuid,
+    deviceName: overview.value.name,
+    primaryAddress: overview.value.primary_address,
+  })
+}
 const connectionTest = ref<DeviceConnectionTest | null>(props.connectionTest)
 const sectionLoading = reactive<Record<string, boolean>>({})
 const sectionErrors = reactive<Record<string, string>>({})
@@ -1261,9 +1272,9 @@ function errorMessage(cause: unknown, fallback: string): string {
             <p>{{ formatValue(overview.device_uuid) }}</p>
           </div>
           <div class="heading-actions">
-            <el-button v-if="isFeatureEnabled('capability.file_management.remote') && (!overview.work_scope_status || overview.work_scope_status === 'included')" :icon="FolderOpened" @click="router.push({ name: 'device-file-downloads', query: { device_uuid: overview.device_uuid, view: 'sftp' } })">设备文件传输</el-button>
+            <el-button v-if="isFeatureEnabled('capability.file_management.remote') && (!overview.work_scope_status || overview.work_scope_status === 'included')" :icon="FolderOpened" @click="router.push({ name: 'device-file-manager', query: { device_uuid: overview.device_uuid, view: 'sftp' } })">文件管理</el-button>
             <el-button v-if="mode === 'page' && isFeatureEnabled('module.task_center') && (!overview.work_scope_status || overview.work_scope_status === 'included')" @click="router.push({ name: 'tasks', query: { create_for_device: overview.device_uuid } })">创建设备任务</el-button>
-            <el-button v-if="mode === 'page' && isFeatureEnabled('module.console')" @click="router.push({ name: 'device-console', query: { device_uuid: overview.device_uuid } })">控制台</el-button>
+            <el-button v-if="mode === 'page' && isFeatureEnabled('module.console')" @click="openConsole">控制台</el-button>
             <el-button v-if="mode === 'drawer'" :icon="FolderOpened" @click="emit('terminal', overview.device_uuid)">外部终端</el-button>
             <el-button v-if="mode === 'drawer'" type="primary" :icon="Edit" @click="emit('edit', overview.device_uuid)">编辑</el-button>
             <el-button v-if="mode === 'drawer'" type="primary" plain @click="emit('full-detail')">完整详情</el-button>

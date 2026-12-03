@@ -578,13 +578,13 @@ function connectionRouteText(value: FileConnection): string {
     </div>
 
     <div class="panes">
-      <article class="content-card pane">
+      <article class="content-card pane local-pane">
         <div class="section-heading"><h2>本地</h2><span>{{ localPage?.current_label || '下载目录' }}</span></div>
         <el-alert v-if="localError" :title="localError" type="error" :closable="false" show-icon />
         <div class="toolbar">
           <el-button :disabled="!localPage || localPage.current_entry_id === localPage.root_entry_id" @click="loadLocal(localPage?.parent_entry_id, 1)">{{ t('back') }}</el-button>
           <el-button :disabled="!localPage" @click="loadLocal(localPage?.root_entry_id, 1)">{{ t('root') }}</el-button>
-          <el-button :loading="localLoading" :disabled="!localPage" @click="loadLocal(localPage?.current_entry_id, localPageNumber)">{{ t('refresh') }}</el-button>
+          <el-button :loading="localLoading" :disabled="!localPage" @click="loadLocal(localPage?.current_entry_id, localPageNumber)">刷新本地</el-button>
           <el-button v-if="isFeatureEnabled('capability.file_management.local_write')" :disabled="!localPage" @click="createDirectory">{{ t('newDirectory') }}</el-button>
           <el-button v-if="isFeatureEnabled('capability.file_management.desktop_actions') && desktopAvailable" :loading="desktopActionBusy" :disabled="!localPage || desktopActionBusy" @click="prepareLocalOpen">{{ t('openCurrent') }}</el-button>
         </div>
@@ -610,13 +610,13 @@ function connectionRouteText(value: FileConnection): string {
         <p class="hint">双击目录进入；双击文件会通过受控 Desktop Bridge 直接打开真实下载文件。</p>
       </article>
 
-      <article v-if="isFeatureEnabled('capability.file_management.remote')" class="content-card pane">
+      <article v-if="isFeatureEnabled('capability.file_management.remote')" class="content-card pane remote-pane">
         <div class="section-heading"><h2>设备文件（只读）</h2><span>{{ connection ? `${connection.device_name} · ${remotePage?.current_label || '根目录'}` : '未连接' }}</span></div>
         <el-alert v-if="remoteError" :title="remoteError" type="error" :closable="false" show-icon><el-button v-if="sftpSetupTaskId" link type="primary" @click="openTaskWindow(sftpSetupTaskId)">查看自动配置任务</el-button></el-alert>
         <div class="toolbar">
           <el-button :disabled="!connection || !remotePage || remotePage.current_entry_id === connection.root_entry_id" @click="loadRemote(remotePage?.parent_entry_id, 1)">{{ t('up') }}</el-button>
           <el-button :disabled="!connection" @click="loadRemote(connection?.root_entry_id, 1)">{{ t('root') }}</el-button>
-          <el-button :disabled="!connection" :loading="remoteLoading" @click="loadRemote(remotePage?.current_entry_id, remotePageNumber)">{{ t('refresh') }}</el-button>
+          <el-button :disabled="!connection" :loading="remoteLoading" @click="loadRemote(remotePage?.current_entry_id, remotePageNumber)">刷新远程</el-button>
           <el-button :disabled="!connection" @click="selectAllRemote(false)">{{ t('selectAll') }}</el-button>
           <el-button :disabled="!connection" @click="clearRemoteSelection">{{ t('clearSelection') }}</el-button>
           <el-button :disabled="!connection" @click="selectAllRemote(true)">{{ t('meshLogs') }}</el-button>
@@ -680,5 +680,5 @@ function connectionRouteText(value: FileConnection): string {
 </template>
 
 <style scoped>
-.file-management-page{display:flex;flex-direction:column;gap:16px;min-width:0}.page-heading,.section-heading,.device-toolbar,.toolbar{display:flex;align-items:center;gap:10px}.page-heading,.section-heading{justify-content:space-between}.page-heading h1,.section-heading h2{margin:2px 0 6px}.page-heading p,.section-heading span,.hint{margin:0;color:var(--el-text-color-secondary)}.eyebrow{color:var(--el-color-primary)!important;font-size:12px;font-weight:700;letter-spacing:.08em}.content-card{padding:14px 16px;background:var(--el-bg-color);border:1px solid var(--el-border-color-lighter);border-radius:12px;overflow:hidden}.device-toolbar{flex-wrap:wrap}.device-toolbar .el-input{width:250px}.device-toolbar .el-select{width:210px}.connection-route{flex:1 0 100%;font-size:13px}.panes{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px}.pane{min-width:0}.toolbar{flex-wrap:wrap;margin-bottom:10px}.toolbar.compact{margin:0}.hint{padding-top:10px;font-size:12px}.batch-summaries{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}.el-pagination{justify-content:flex-end;padding-top:10px}strong,small{display:block}small{margin-top:4px;color:var(--el-text-color-secondary)}@media(max-width:1200px){.panes{grid-template-columns:1fr}}@media(max-width:760px){.page-heading,.section-heading{align-items:flex-start;flex-direction:column}.device-toolbar .el-input,.device-toolbar .el-select{width:100%}}
+.file-management-page{display:flex;flex-direction:column;gap:16px;min-width:0}.page-heading,.section-heading,.device-toolbar,.toolbar{display:flex;align-items:center;gap:10px}.page-heading,.section-heading{justify-content:space-between}.page-heading h1,.section-heading h2{margin:2px 0 6px}.page-heading p,.section-heading span,.hint{margin:0;color:var(--el-text-color-secondary)}.eyebrow{color:var(--el-color-primary)!important;font-size:12px;font-weight:700;letter-spacing:.08em}.content-card{padding:14px 16px;background:var(--el-bg-color);border:1px solid var(--el-border-color-lighter);border-radius:12px;overflow:hidden}.device-toolbar{flex-wrap:wrap}.device-toolbar .el-input{width:250px}.device-toolbar .el-select{width:210px}.connection-route{flex:1 0 100%;font-size:13px}.panes{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px}.pane{min-width:0}.panes>.remote-pane{grid-column:1;grid-row:1}.panes>.local-pane{grid-column:2;grid-row:1}.toolbar{flex-wrap:wrap;margin-bottom:10px}.toolbar.compact{margin:0}.hint{padding-top:10px;font-size:12px}.batch-summaries{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}.el-pagination{justify-content:flex-end;padding-top:10px}strong,small{display:block}small{margin-top:4px;color:var(--el-text-color-secondary)}@media(max-width:1200px){.panes{grid-template-columns:1fr}.panes>.remote-pane{grid-column:1;grid-row:1}.panes>.local-pane{grid-column:1;grid-row:2}}@media(max-width:760px){.page-heading,.section-heading{align-items:flex-start;flex-direction:column}.device-toolbar .el-input,.device-toolbar .el-select{width:100%}}
 </style>

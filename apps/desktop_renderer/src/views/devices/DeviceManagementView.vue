@@ -25,8 +25,10 @@ import {
   confirmDeviceImport,
   createDevice,
   createDeviceGroup,
+  deleteDevices,
   deleteDeviceGroup,
   duplicateDevice,
+  issueDeviceDeleteToken,
   previewDeviceImport,
   renameDeviceGroup,
   revealDeviceCredential,
@@ -46,12 +48,14 @@ import {
 import {
   useUserSelectedExport,
 } from '../../composables/useUserSelectedExport'
+import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
 import { useExternalTerminalLauncher } from '../../composables/useExternalTerminalLauncher'
 import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
 import { getActiveSite } from '../../api/siteStorage'
 import { readDeviceTabState, saveDeviceTabState, useDeviceManagementQueryStore } from '../../stores/deviceManagement'
 import { useTaskStore } from '../../stores/tasks'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
+import { notifyDeviceInventoryChanged, observeDeviceInventoryChanged } from '../../workspace/device-inventory-events'
 import { t } from '../../i18n/runtime'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import NcDataTable from '../../components/table/NcDataTable.vue'
@@ -84,6 +88,9 @@ import type {
   DeviceConnectionHealthCheckTask,
   DeviceClassificationBatchResult,
   DeviceClassificationUpdateResponse,
+  DeviceDeleteHistoryCounts,
+  DeviceDeleteResultItem,
+  DeviceDeleteToken,
   DeviceVendor,
   DeviceWriteRequest,
 } from '../../types/deviceManagement'
@@ -118,6 +125,7 @@ interface TableSelectionController<Row> {
 const emptyPage = (): DevicePage => ({ items: [], groups: [], categories: [], classification_catalog: { version: '', vendors: [] }, site_name: '', total: 0, page: 1, page_size: 50, total_pages: 1 })
 const router = useRouter()
 const route = useRoute()
+const { openDeviceConsoleTab } = useDeviceConsoleTab()
 const { confirm } = useConfirm()
 const queryStore = useDeviceManagementQueryStore()
 const workspaceTabId = useWorkspaceStore().activeTab?.id || ''
@@ -243,6 +251,9 @@ const batchClassificationLoading = ref(false)
 const batchClassificationTargetUuids = ref<string[]>([])
 const batchClassificationResults = ref<DeviceClassificationUpdateResponse | null>(null)
 const batchClassificationForm = reactive({ device_vendor: '', device_category: '', device_subcategory: '' })
+const deleteSubmitting = ref(false)
+const deleteResultsVisible = ref(false)
+const deleteResults = ref<DeviceDeleteResultItem[]>([])
 const importTaskIds = ref<string[]>([])
 const importVisible = ref(false)
 const importFile = ref<File | null>(null)
@@ -267,6 +278,7 @@ let activeBatchRefreshId = ''
 let connectionHealthCheckPollTimer: ReturnType<typeof setTimeout> | null = null
 let filterDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let suppressFilterReload = false
+let stopObservingDeviceInventory: (() => void) | undefined
 const csvExportSubmitting = ref(false)
 const templateExportSubmitting = ref(false)
 const csvExportScopeVisible = ref(false)
@@ -305,14 +317,6 @@ const filters = reactive({
   page: 1,
   page_size: 50,
 })
-const advancedFiltersExpanded = ref(false)
-const advancedFilterCount = computed(() => [
-  filters.vendor_values.length,
-  filters.project_phase_values.length,
-  filters.work_scope_status_values.length !== 1 || filters.work_scope_status_values[0] !== 'included' ? filters.work_scope_status_values.length || 1 : 0,
-  filters.sort_by !== 'default' || filters.sort_order !== 'asc' ? 1 : 0,
-].filter(Boolean).length)
-const advancedFiltersActive = computed(() => advancedFilterCount.value > 0)
 const categoryRows = computed(() => pageData.value.categories ?? [])
 const categoryLabels = computed(() => Object.fromEntries(categoryRows.value.map((item) => [item.code, item.label])))
 const categoryOptions = computed(() => categoryRows.value.map((item) => item.code))
@@ -336,33 +340,12 @@ let deviceListController: AbortController | undefined
 let viewDeactivated = false
 const deviceColumns = computed<NcTableColumn<DeviceListItem>[]>(() => [
   { key: 'selection', label: '', type: 'selection', valueType: 'selection', fixed: 'left', hideable: false, stretch: 'none' },
-  { key: 'name', label: '名称', valueType: 'name', fixed: 'left', stretch: 'priority', stretchWeight: 4, width: wideWorkspace.value ? 276 : 224 },
-  { key: 'primary_address', label: 'IP', valueType: 'ip', width: 176, maxWidth: 240, stretch: 'normal' },
-  { key: 'device_category', label: '设备大类', valueType: 'text', stretch: 'normal', visible: false, displayValue: (row) => row.device_category_label || '未分类' },
-  { key: 'group_name', label: '分组', valueType: 'text', stretch: 'normal', visible: false },
-  { key: 'device_vendor', label: '厂商', valueType: 'text', width: wideWorkspace.value ? 144 : 104, stretch: 'normal', displayValue: (row) => row.vendor_label || row.device_vendor || '未分类' },
-  { key: 'device_subcategory', label: '设备类型', valueType: 'text', width: wideWorkspace.value ? 184 : 126, stretch: 'normal', displayValue: (row) => row.device_subcategory_label || '未分类' },
-  { key: 'device_model', label: '设备型号', valueType: 'text', stretch: 'normal', visible: false, displayValue: (row) => row.device_model || '—' },
-  { key: 'collection_support', label: '采集支持', valueType: 'status', cellKind: 'tag', stretch: 'none', displayValue: (row) => collectionSupportLabel(row.collection_support), visible: false },
-  { key: 'project_phase', label: '建设阶段', valueType: 'status', cellKind: 'tag', stretch: 'none', visible: false },
-  { key: 'work_scope_status', label: '当前工作状态', valueType: 'status', cellKind: 'tag', stretch: 'none', visible: false },
-  { key: 'system_name', label: '系统名', valueType: 'name', stretch: 'normal', visible: false },
-  { key: 'station', label: '站点', valueType: 'text', stretch: 'priority', visible: false },
-  { key: 'backup_address', label: '备用地址', valueType: 'ip', stretch: 'normal', visible: false },
-  {
-    key: 'login_protocol',
-    visible: false,
-    label: '登录协议',
-    valueType: 'text',
-    stretch: 'none',
-    displayValue: (row) => [row.capabilities.ssh && 'SSH', row.capabilities.telnet && 'Telnet'].filter(Boolean).join('/') || '—',
-  },
-  { key: 'metadata_updated_at', label: '资料更新时间', valueType: 'datetime', stretch: 'none', visible: false },
-  { key: 'last_collected_at', label: '最后采集时间', valueType: 'datetime', stretch: 'none', visible: false },
-  { key: 'last_collect_status', label: '采集状态', valueType: 'status', cellKind: 'tag', stretch: 'none', visible: false },
-  { key: 'credential_status', label: '凭据状态', valueType: 'status', cellKind: 'tag', stretch: 'none', visible: false },
+  { key: 'name', label: '设备名称', valueType: 'name', fixed: 'left', stretch: 'priority', stretchWeight: 5, minWidth: wideWorkspace.value ? 260 : 220, maxWidth: 680 },
+  { key: 'primary_address', label: '管理 IP', valueType: 'ip', minWidth: 160, maxWidth: 280, stretch: 'normal', stretchWeight: 2 },
+  { key: 'device_vendor', label: '厂商', valueType: 'text', minWidth: 132, maxWidth: 420, stretch: 'normal', stretchWeight: 2, displayValue: (row) => row.vendor_label || row.device_vendor || '未分类' },
+  { key: 'device_subcategory', label: '设备类型', valueType: 'text', minWidth: 156, maxWidth: 520, stretch: 'normal', stretchWeight: 3, displayValue: (row) => row.device_subcategory_label || '未分类' },
   { key: 'connection_status', label: '连接状态', valueType: 'status', cellKind: 'tag', width: 116, stretch: 'none' },
-  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['详情', '编辑', '控制台'], width: 192, stretch: 'none' },
+  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['详情', '编辑', '更多'], width: 184, fixed: 'right', stretch: 'none' },
 ])
 const importErrorColumns: NcTableColumn<DeviceImportPreview['errors'][number]>[] = [
   { key: 'line', label: 'CSV 行', valueType: 'number', stretch: 'none' },
@@ -672,6 +655,7 @@ function selectSidebarGroups(groups: string[]): void {
 
 onMounted(async () => {
   window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
+  stopObservingDeviceInventory = observeDeviceInventoryChanged(handleDeviceInventoryChanged)
   taskStore.acquirePolling(pollingConsumer)
   await initializeSiteContext()
   if (componentActive && !viewDeactivated && route.query.action === 'create') {
@@ -726,6 +710,8 @@ onBeforeUnmount(() => {
   savedArtifactCapability.value = ''
   taskStore.releasePolling(pollingConsumer)
   window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
+  stopObservingDeviceInventory?.()
+  stopObservingDeviceInventory = undefined
 })
 
 async function initializeSiteContext(committedSiteId = ''): Promise<void> {
@@ -749,6 +735,10 @@ async function initializeSiteContext(committedSiteId = ''): Promise<void> {
   const defaults = queryStore.activateSite(nextSiteId)
   const savedTab = readDeviceTabState(nextSiteId, workspaceTabId)
   Object.assign(filters, savedTab?.filters ?? defaults)
+  filters.project_phase_values = []
+  filters.work_scope_status_values = ['included']
+  filters.sort_by = 'default'
+  filters.sort_order = 'asc'
   if (savedTab) {
     selectedUuids.value = savedTab.selectedUuids
     contextDeviceId.value = savedTab.detailUuid
@@ -789,6 +779,28 @@ function handleSiteContextChanged(event: Event): void {
   selectedUuids.value = []
   const context = (event as CustomEvent<{ siteId?: string } | null>).detail
   if (!viewDeactivated) void initializeSiteContext(context?.siteId)
+}
+
+function handleDeviceInventoryChanged(detail: { siteId: string; deletedDeviceUuids?: string[]; updatedDeviceUuids?: string[] }): void {
+  if (!detail || detail.siteId !== activeSiteId.value) return
+  const deleted = new Set(detail.deletedDeviceUuids ?? [])
+  const updated = detail.updatedDeviceUuids ?? []
+  if (!deleted.size && !updated.length) return
+  cancelDeviceListRequests()
+  if (deleted.size) {
+    pageData.value = {
+      ...pageData.value,
+      items: pageData.value.items.filter(row => !deleted.has(row.device_uuid)),
+      total: Math.max(0, pageData.value.total - pageData.value.items.filter(row => deleted.has(row.device_uuid)).length),
+    }
+    selectedUuids.value = selectedUuids.value.filter(uuid => !deleted.has(uuid))
+    deviceTable.value?.clearSelection()
+    if (deleted.has(contextDeviceId.value)) {
+      contextDeviceId.value = ''
+      contextMode.value = 'closed'
+    }
+  }
+  if (!viewDeactivated) void loadDevices(true, Boolean(updated.length))
 }
 
 async function loadDevices(resetPage = false, preserveSelection = false): Promise<void> {
@@ -856,15 +868,6 @@ function scheduleFilterReload(resetPage = true): void {
     filterDebounceTimer = null
     void loadDevices(resetPage)
   }, 280)
-}
-
-function clearAdvancedFilters(): void {
-  filters.vendor_values = []
-  filters.project_phase_values = []
-  filters.work_scope_status_values = ['included']
-  filters.sort_by = 'default'
-  filters.sort_order = 'asc'
-  scheduleFilterReload()
 }
 
 function openDetail(item: DeviceListItem): void {
@@ -1174,7 +1177,7 @@ const deviceContextMenuItems = computed<NcDataTableContextMenuItem<DeviceListIte
   {
     key: 'internal-console',
     label: '内置控制台',
-    action: ({ row }) => openInternalConsole(row.device_uuid),
+    action: ({ row }) => openInternalConsole(row),
     disabled: !isFeatureEnabled('module.console'),
   },
   {
@@ -1190,9 +1193,12 @@ const deviceContextMenuItems = computed<NcDataTableContextMenuItem<DeviceListIte
     disabled: !desktopHost.value || !isFeatureEnabled('capability.devices.desktop_actions'),
   },
   {
-    key: 'deletion-policy',
-    label: t('devices.deletion_policy', '删除限制'),
-    action: showDeletionPolicy,
+    key: 'delete-device',
+    label: '永久删除设备',
+    action: ({ row }) => deleteRow(row),
+    disabled: deleteSubmitting.value || !isFeatureEnabled('capability.devices.write'),
+    danger: true,
+    separatorBefore: true,
   },
 ])
 
@@ -1201,13 +1207,18 @@ async function editSelected(): Promise<void> {
   if (row) await editRow(row)
 }
 
-function openInternalConsole(deviceUuid = selectedUuids.value[0] || ''): void {
-  if (!deviceUuid) return
-  void router.push({ name: 'device-console', query: { device_uuid: deviceUuid } })
+function openInternalConsole(device?: DeviceListItem): void {
+  const target = device ?? pageData.value.items.find(row => row.device_uuid === selectedUuids.value[0])
+  if (!target) return
+  void openDeviceConsoleTab({
+    deviceUuid: target.device_uuid,
+    deviceName: target.name,
+    primaryAddress: target.primary_address,
+  })
 }
 
 function openDeviceFileManager(deviceUuid: string): void {
-  void router.push({ name: 'device-file-downloads', query: { device_uuid: deviceUuid, view: 'sftp' } })
+  void router.push({ name: 'device-file-manager', query: { device_uuid: deviceUuid, view: 'sftp' } })
 }
 
 function openCreate(): void {
@@ -1448,8 +1459,85 @@ async function duplicateSelected(): Promise<void> {
   await duplicateByUuid(uuid)
 }
 
-function showDeletionPolicy(): void {
-  ElMessage.info(t('devices.deletion_policy_notice', '资产保留策略禁止物理删除。可将设备设为暂不参与当前调试，保留其历史数据和关联。'))
+function deleteHistoryCounts(token: DeviceDeleteToken): Partial<DeviceDeleteHistoryCounts> | undefined {
+  if (token.history_counts) return token.history_counts
+  if (!token.devices?.some(device => device.history_counts)) return undefined
+  return token.devices.reduce<Partial<DeviceDeleteHistoryCounts>>((total, device) => {
+    for (const key of ['tasks', 'task_logs', 'config_backups', 'audit_records'] as const) {
+      total[key] = Number(total[key] || 0) + Number(device.history_counts?.[key] || 0)
+    }
+    return total
+  }, {})
+}
+
+function deleteHistoryText(token: DeviceDeleteToken): string {
+  const counts = deleteHistoryCounts(token)
+  if (!counts) return '关联历史：服务端未返回数量明细；历史任务、日志、配置备份和审计记录仍会保留。'
+  return `关联历史：任务 ${counts.tasks || 0}、任务日志 ${counts.task_logs || 0}、配置备份 ${counts.config_backups || 0}、审计记录 ${counts.audit_records || 0}`
+}
+
+function deletePreviewText(rows: DeviceListItem[], token: DeviceDeleteToken): string {
+  if (rows.length === 1) {
+    const row = rows[0]!
+    return `设备：${row.name || '未命名设备'}\n管理 IP：${row.primary_address || '—'}\n${deleteHistoryText(token)}`
+  }
+  const names = rows.slice(0, 5).map(row => `${row.name || '未命名设备'}（${row.primary_address || '—'}）`).join('、')
+  const remainder = rows.length > 5 ? ` 等 ${rows.length} 台设备` : ''
+  return `将永久删除 ${rows.length} 台设备：${names}${remainder}\n${deleteHistoryText(token)}`
+}
+
+function normalizedDeleteResults(rows: DeviceListItem[], response: Awaited<ReturnType<typeof deleteDevices>>): DeviceDeleteResultItem[] {
+  if (response.results?.length) return response.results
+  const deleted = new Set(response.device_uuids)
+  return rows.map(row => ({
+    device_uuid: row.device_uuid,
+    name: row.name,
+    primary_address: row.primary_address,
+    status: deleted.has(row.device_uuid) ? 'deleted' : 'already_deleted',
+    message: deleted.has(row.device_uuid) ? '设备主体已删除' : '设备已不存在，按幂等成功处理',
+  }))
+}
+
+async function deleteDeviceRows(rows: DeviceListItem[]): Promise<void> {
+  if (!rows.length || deleteSubmitting.value) return
+  deleteSubmitting.value = true
+  try {
+    const deviceUuids = rows.map(row => row.device_uuid)
+    const token = await issueDeviceDeleteToken(deviceUuids)
+    const accepted = await confirm({
+      type: 'DESTRUCTIVE',
+      title: rows.length === 1 ? '永久删除设备' : `永久删除 ${rows.length} 台设备`,
+      message: deletePreviewText(rows, token),
+      detail: '设备主体、当前凭据、当前分组关系、运行状态和实时关联将永久删除。历史任务、任务日志、配置备份、差异和审计记录不会删除。',
+      notice: '此确认仅用于防止误操作，不会因存在历史关联而阻止删除。',
+      confirmText: '确认永久删除',
+      requireAcknowledgement: true,
+      acknowledgementText: '我已了解设备主体将被永久删除，历史记录将继续保留',
+      width: 'min(720px, calc(100vw - 32px))',
+    })
+    if (!accepted) return
+    cancelDeviceListRequests()
+    const response = await deleteDevices(deviceUuids, token.confirmation_token)
+    deleteResults.value = normalizedDeleteResults(rows, response)
+    deleteResultsVisible.value = rows.length > 1 || deleteResults.value.some(item => item.status === 'failed')
+    notifyDeviceInventoryChanged({ siteId: activeSiteId.value, deletedDeviceUuids: response.device_uuids.length ? response.device_uuids : deviceUuids })
+    const failed = deleteResults.value.filter(item => item.status === 'failed').length
+    if (failed) ElMessage.warning(`删除完成：成功 ${deleteResults.value.length - failed}，失败 ${failed}`)
+    else ElMessage.success(rows.length === 1 ? '设备已永久删除' : `已删除 ${response.deleted} 台设备`)
+  } catch (cause) {
+    ElMessage.error(errorMessage(cause, '设备删除失败'))
+  } finally {
+    deleteSubmitting.value = false
+  }
+}
+
+function deleteRow(row: DeviceListItem): void {
+  void deleteDeviceRows([row])
+}
+
+function deleteSelected(): void {
+  const selected = new Set(selectedUuids.value)
+  void deleteDeviceRows(pageData.value.items.filter(row => selected.has(row.device_uuid)))
 }
 
 async function duplicateRow(row: DeviceListItem): Promise<void> {
@@ -2168,30 +2256,6 @@ function collectStatusLabel(status: string): string {
   }[normalized] || '未采集'
 }
 
-function collectionSupportLabel(value: DeviceListItem['collection_support']): string {
-  if (value?.supported) return '已支持'
-  if (value?.reason_code === 'UNSUPPORTED_DEVICE_TYPE') return '设备类型未适配'
-  if (value?.reason_code === 'UNSUPPORTED_COMMAND_PROFILE') return '命令模板未适配'
-  return '暂未适配'
-}
-
-function projectPhaseLabel(value: ProjectPhase): string {
-  return {
-    phase_1: '一期',
-    phase_2: '二期',
-    phase_3: '三期',
-    other: '其他',
-    unspecified: '未指定',
-  }[value] || value
-}
-
-function workScopeStatusLabel(value: WorkScopeStatus): string {
-  return {
-    included: '参与当前调试',
-    excluded: '暂不参与',
-  }[value] || value
-}
-
 function errorMessage(cause: unknown, fallback: string): string {
   return cause instanceof Error ? cause.message : fallback
 }
@@ -2235,7 +2299,7 @@ function deviceListErrorMessage(cause: unknown): string {
       </div>
       <div class="device-action-group" role="group" :aria-label="t('devices.actions.common', '常用操作')">
       <el-button :disabled="!isFeatureEnabled('capability.devices.import')" @click="openImportDialog('UPSERT')">导入</el-button>
-      <el-button :disabled="csvExportActive || !isFeatureEnabled('capability.devices.export')" @click="exportCsv(false)">导出</el-button>
+      <el-button data-testid="device-export-csv-no-credentials" :disabled="csvExportActive || !isFeatureEnabled('capability.devices.export')" @click="exportCsv(false)">导出</el-button>
       </div>
       <el-dropdown trigger="click">
         <el-button :icon="MoreFilled">更多操作</el-button>
@@ -2244,21 +2308,13 @@ function deviceListErrorMessage(cause: unknown): string {
             <el-dropdown-item v-for="option in deviceDensityOptions" :key="option.value"
               :disabled="layout.density === option.value" @click="setLayout({ density: option.value })">{{ option.label }}</el-dropdown-item>
             <el-dropdown-item @click="glassDetails = !glassDetails">{{ glassDetails ? '使用实色详情' : '使用半透明详情' }}</el-dropdown-item>
-            <el-dropdown-item :disabled="selectedUuids.length !== 1 || !isFeatureEnabled('module.task_center')" @click="router.push({ name: 'tasks', query: { create_for_device: selectedUuids[0] } })">创建设备任务</el-dropdown-item>
-            <el-dropdown-item :disabled="selectedUuids.length !== 1 || !isFeatureEnabled('module.console')" @click="openInternalConsole()">内置控制台</el-dropdown-item>
             <el-dropdown-item :disabled="!desktopHost || !isFeatureEnabled('capability.devices.desktop_actions')" @click="openTerminalSettings">外部终端配置</el-dropdown-item>
-            <el-dropdown-item :disabled="selectedUuids.length !== 1 || !isFeatureEnabled('capability.devices.write')" @click="duplicateSelected">复制设备</el-dropdown-item>
-            <el-dropdown-item :disabled="!desktopHost || !selectedUuids.length || !isFeatureEnabled('capability.devices.desktop_actions')" @click="requestTerminal()">外部终端</el-dropdown-item>
             <el-dropdown-item v-if="!groupExpanded" :disabled="!isFeatureEnabled('capability.devices.write')" @click="groupVisible = true">分组管理</el-dropdown-item>
-            <el-dropdown-item @click="showDeletionPolicy">{{ t('devices.deletion_policy', '删除限制') }}</el-dropdown-item>
-            <el-dropdown-item :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.collect')" @click="downloadDiagnostics">下载诊断</el-dropdown-item>
             <el-dropdown-item :disabled="!isFeatureEnabled('capability.devices.import')" @click="openImportDialog('UPDATE_ONLY')">批量更新设备</el-dropdown-item>
+            <el-dropdown-item :disabled="!selectedUuids.length || selectedDiagnosticHasUnsupportedVendor || !isFeatureEnabled('capability.devices.export')" @click="downloadDiagnostics">下载诊断</el-dropdown-item>
             <el-dropdown-item data-testid="device-export-template" :disabled="templateExportActive || !isFeatureEnabled('capability.devices.export')" @click="exportTemplate">下载模板</el-dropdown-item>
-            <el-dropdown-item data-testid="device-export-csv-no-credentials" :disabled="csvExportActive || !isFeatureEnabled('capability.devices.export')" @click="exportCsv(false)">CSV 导出（不含凭据）</el-dropdown-item>
             <el-dropdown-item :disabled="csvExportActive || !isFeatureEnabled('capability.devices.export')" @click="exportCsv(true)">CSV 导出（含凭据）</el-dropdown-item>
             <el-dropdown-item :disabled="!isFeatureEnabled('capability.devices.export')" @click="openSecureCrtExport">SecureCRT 会话</el-dropdown-item>
-            <el-dropdown-item :disabled="!selectedUuids.length" @click="clearSelection">清空选择</el-dropdown-item>
-            <el-dropdown-item :disabled="!pageData.items.length" @click="invertSelection">反选当前页</el-dropdown-item>
           </el-dropdown-menu>
         </template>
       </el-dropdown>
@@ -2277,6 +2333,7 @@ function deviceListErrorMessage(cause: unknown): string {
       <el-button :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.write')" @click="groupAssignVisible = true">批量移动</el-button>
       <el-button :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.write')" @click="openBatchClassificationDialog()">批量设置分类</el-button>
       <el-button class="device-action-secondary" type="primary" plain data-testid="batch-refresh-details" :icon="Refresh" :loading="batchRefreshSubmitting" :disabled="!selectedUuids.length || batchRefreshSubmitting || !isFeatureEnabled('capability.devices.collect')" @click="refreshSelectedDetails">批量更新详情</el-button>
+      <el-button type="danger" plain :loading="deleteSubmitting" :disabled="!selectedUuids.length || !isFeatureEnabled('capability.devices.write')" @click="deleteSelected">永久删除</el-button>
       <el-button link @click="clearSelection">清空选择</el-button>
       <small v-if="!isFeatureEnabled('capability.devices.write') || !isFeatureEnabled('capability.devices.collect') || !isFeatureEnabled('capability.devices.connection_test')">
         当前权限限制：{{ [!isFeatureEnabled('capability.devices.write') && '编辑和分组', !isFeatureEnabled('capability.devices.collect') && '采集', !isFeatureEnabled('capability.devices.connection_test') && '连接测试'].filter(Boolean).join('、') }}
@@ -2285,29 +2342,11 @@ function deviceListErrorMessage(cause: unknown): string {
     <div class="content-card filters filters--compact">
       <div class="filter-core-row">
         <el-input v-model="filters.search" clearable aria-label="搜索名称或地址" placeholder="搜索名称或地址" />
-      <NcMultiValueFilter v-model="filters.group_values" :options="['__ungrouped__', ...pageData.groups.map((group) => String(group.id))]" :labels="{ __ungrouped__: '未分组', ...Object.fromEntries(pageData.groups.map((group) => [String(group.id), group.name])) }" placeholder="全部分组" />
       <NcMultiValueFilter v-model="filters.device_category_values" :options="categoryOptions" :labels="categoryLabels" placeholder="全部大类" @change="filters.device_subcategory_values = filters.device_subcategory_values.filter((value) => subtypeOptions.includes(value))" />
       <NcMultiValueFilter v-model="filters.device_subcategory_values" :options="subtypeOptions" :labels="subcategoryLabels" placeholder="全部子类" />
       <NcMultiValueFilter v-model="filters.connection_status_values" :options="['UNKNOWN', 'TESTING', 'REACHABLE', 'UNREACHABLE', 'AUTH_FAILED', 'ERROR']" :labels="{ UNKNOWN: '未测试', TESTING: '测试中', REACHABLE: '可达', UNREACHABLE: '不可达', AUTH_FAILED: '认证失败', ERROR: '任务异常' }" placeholder="全部连接状态" />
-        <NcMultiValueFilter v-model="filters.vendor_values" :options="vendorFilterOptions.map((vendor) => vendor.value)" :labels="Object.fromEntries(vendorFilterOptions.map((vendor) => [vendor.value, vendor.label]))" allow-custom placeholder="全部厂商" />
-      <el-button :type="advancedFiltersActive ? 'primary' : undefined" plain :aria-expanded="advancedFiltersExpanded" @click="advancedFiltersExpanded = !advancedFiltersExpanded">更多筛选<span v-if="advancedFilterCount">（{{ advancedFilterCount }}）</span></el-button>
+      <NcMultiValueFilter v-model="filters.vendor_values" :options="vendorFilterOptions.map((vendor) => vendor.value)" :labels="Object.fromEntries(vendorFilterOptions.map((vendor) => [vendor.value, vendor.label]))" allow-custom placeholder="全部厂商" />
       </div>
-      <div v-if="advancedFiltersExpanded" class="advanced-filter-panel">
-        <NcMultiValueFilter v-model="filters.project_phase_values" :options="['phase_1', 'phase_2', 'phase_3', 'other', 'unspecified']" :labels="{ phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' }" placeholder="全部建设阶段" />
-        <NcMultiValueFilter v-model="filters.work_scope_status_values" :options="['included', 'excluded']" :labels="{ included: '参与当前调试', excluded: '暂不参与' }" placeholder="全部工作状态" />
-        <el-select v-model="filters.sort_by">
-          <el-option label="默认排序（分组优先 + 名称自然排序）" value="default" />
-          <el-option label="按名称" value="name" /><el-option label="按地址" value="primary_address" />
-          <el-option label="按站点" value="station" /><el-option label="按资料更新时间" value="metadata_updated_at" />
-          <el-option label="按最后采集时间" value="last_collected_at" />
-          <el-option label="按采集状态" value="last_collect_status" /><el-option label="按连接状态" value="status" />
-        </el-select>
-        <el-select v-model="filters.sort_order">
-          <el-option label="升序" value="asc" /><el-option label="降序" value="desc" />
-        </el-select>
-        <el-button v-if="advancedFiltersActive" link type="primary" @click="clearAdvancedFilters">清除高级筛选</el-button>
-      </div>
-      <div v-if="advancedFiltersActive" class="filter-active-note">高级筛选已生效；默认列表仍按当前筛选范围查询。</div>
     </div>
 
     <el-alert
@@ -2331,7 +2370,7 @@ function deviceListErrorMessage(cause: unknown): string {
           ref="deviceTable"
           :stripe="false"
           compact
-          table-id="device-list"
+          table-id="device-list-stage5"
           route-key="/devices"
           :data="pageData.items"
           :columns="deviceColumns"
@@ -2342,28 +2381,24 @@ function deviceListErrorMessage(cause: unknown): string {
           @selection-change="onSelectionChange"
           @row-dblclick="openDetail"
         >
-          <template #cell-project_phase="{ row }"><el-tag effect="plain">{{ projectPhaseLabel(row.project_phase) }}</el-tag></template>
-          <template #cell-work_scope_status="{ row }">
-            <el-tooltip :content="row.work_scope_reason || ''" :disabled="!row.work_scope_reason">
-              <el-tag :type="row.work_scope_status === 'included' ? 'success' : 'info'">
-                {{ workScopeStatusLabel(row.work_scope_status) }}
-              </el-tag>
-            </el-tooltip>
-          </template>
           <template #cell-connection_status="{ row }"><span class="device-status-pill" :data-tone="statusType(row.connection_status)">{{ statusLabel(row.connection_status) }}</span></template>
-          <template #cell-last_collect_status="{ row }"><el-tag :type="collectStatusType(row.last_collect_status)">{{ collectStatusLabel(row.last_collect_status) }}</el-tag></template>
-          <template #cell-credential_status="{ row }">
-            <el-tooltip :content="row.credential_message || '凭据字段已配置，不代表已成功登录'">
-              <el-tag :type="row.credential_status === 'available' ? 'success' : row.credential_status === 'needs_reentry' ? 'warning' : 'danger'">
-                {{ row.credential_status === 'available' ? '可用' : row.credential_status === 'needs_reentry' ? '需重新录入' : '缺失' }}
-              </el-tag>
-            </el-tooltip>
-          </template>
           <template #cell-actions="{ row }">
             <div class="device-row-actions">
               <el-button link type="primary" :icon="View" @click="showDeviceContext(row, $event)">详情</el-button>
               <el-button link :disabled="!isFeatureEnabled('capability.devices.write')" @click="editRow(row)">编辑</el-button>
-              <el-button link :icon="Connection" :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(row.device_uuid)">控制台</el-button>
+              <el-dropdown trigger="click">
+                <el-button link :icon="MoreFilled">更多</el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item @click="openDetail(row)">设备档案</el-dropdown-item>
+                    <el-dropdown-item :disabled="!isFeatureEnabled('capability.devices.write')" @click="duplicateRow(row)">复制设备</el-dropdown-item>
+                    <el-dropdown-item :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(row)">内置控制台</el-dropdown-item>
+                    <el-dropdown-item :disabled="!row.capabilities.ssh || row.work_scope_status !== 'included' || !isFeatureEnabled('capability.file_management.remote')" @click="openDeviceFileManager(row.device_uuid)">文件管理</el-dropdown-item>
+                    <el-dropdown-item :disabled="!desktopHost || !isFeatureEnabled('capability.devices.desktop_actions')" @click="requestTerminal(row.device_uuid)">外部终端</el-dropdown-item>
+                    <el-dropdown-item divided class="device-delete-menu-item" :disabled="deleteSubmitting || !isFeatureEnabled('capability.devices.write')" @click="deleteRow(row)">永久删除设备</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
             </div>
           </template>
         </NcDataTable>
@@ -2421,7 +2456,7 @@ function deviceListErrorMessage(cause: unknown): string {
         <div class="device-detail-actions">
           <el-button plain type="primary" @click="openDetail(contextDevice)">{{ t('nav.device-archives', '设备档案') }}</el-button>
           <el-button :disabled="!isFeatureEnabled('capability.devices.write')" @click="editRow(contextDevice)">编辑</el-button>
-          <el-button :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(contextDevice.device_uuid)">控制台</el-button>
+          <el-button :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(contextDevice)">控制台</el-button>
         </div>
         <el-button v-if="contextDevice.last_collect_task_id && isFeatureEnabled('module.task_center')" link type="primary"
           @click="router.push({ name: 'tasks', query: { task_id: contextDevice.last_collect_task_id } })">最近采集任务</el-button>
@@ -2658,6 +2693,21 @@ function deviceListErrorMessage(cause: unknown): string {
       <template #footer><el-button @click="classificationVisible = false">取消</el-button><el-button type="primary" :loading="classificationLoading" @click="saveClassification">确认设置</el-button></template>
     </el-dialog>
 
+    <el-dialog v-model="deleteResultsVisible" title="设备删除结果" width="min(760px, 94vw)">
+      <div class="delete-results-table" role="table" aria-label="设备删除逐项结果">
+        <div class="delete-results-row delete-results-head" role="row">
+          <span role="columnheader">设备名称</span><span role="columnheader">管理 IP</span><span role="columnheader">结果</span><span role="columnheader">说明</span>
+        </div>
+        <div v-for="row in deleteResults" :key="row.device_uuid" class="delete-results-row" role="row">
+          <span role="cell">{{ row.name || row.device_uuid }}</span>
+          <span role="cell" class="device-address">{{ row.primary_address || '—' }}</span>
+          <span role="cell"><el-tag :type="row.status === 'failed' ? 'danger' : 'success'">{{ row.status === 'failed' ? '失败' : row.status === 'already_deleted' ? '已不存在' : '已删除' }}</el-tag></span>
+          <span role="cell">{{ row.message || '—' }}</span>
+        </div>
+      </div>
+      <template #footer><el-button type="primary" @click="deleteResultsVisible = false">关闭</el-button></template>
+    </el-dialog>
+
     <el-dialog v-model="importVisible" :title="importWriteMode === 'UPDATE_ONLY' ? '批量更新设备预检' : 'CSV 导入预检'" width="min(1180px, 96vw)" @close="closeImportDialog">
       <el-alert title="主地址在当前局点内必须唯一，不同局点可以使用相同地址。确认前会重新预检并以单事务提交。" type="info" show-icon :closable="false" />
       <el-form label-position="top" class="import-options">
@@ -2749,7 +2799,7 @@ function deviceListErrorMessage(cause: unknown): string {
   --device-glass-surface: color-mix(in srgb, var(--nc-bg-elevated) 90%, transparent);
   --device-focus: var(--nc-text-active);
 }
-.device-management { display: flex; width: 100%; height: 100%; max-width: none; min-width: 0; min-height: 0; flex-direction: column; margin: 0; overflow: hidden; }
+.device-management { display: flex; width: 100%; height: 100%; max-width: 2240px; min-width: 0; min-height: 0; flex-direction: column; margin: 0 auto; overflow: hidden; }
 .device-management[data-density="compact"] {
   --device-row-height: var(--nc-table-row-height-compact);
   --device-table-font: 13px;
@@ -2768,7 +2818,7 @@ function deviceListErrorMessage(cause: unknown): string {
 .device-management :deep(:focus-visible) { outline: 2px solid var(--device-focus); outline-offset: -2px; }
 .device-workspace { display: flex; flex: 1; min-height: 0; gap: var(--nc-space-2); position: relative; container-type: inline-size; }
 .device-management { position: relative; }
-.device-detail-drawer { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 10; display: flex; width: min(calc(var(--device-context-width) + 8px), 100%); }
+.device-detail-drawer { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; display: flex; min-width: 0; width: min(calc(var(--device-context-width) + 8px), calc(100% - 56px)); transition: width .18s ease; filter: drop-shadow(-10px 0 18px rgb(0 0 0 / 24%)); }
 .device-detail-drawer.is-compact { width: 48px; }
 .device-context { flex: 1; min-width: 0; width: auto; background: var(--nc-bg-elevated); box-shadow: var(--nc-shadow-floating); }
 .device-context-body { padding: var(--nc-space-4); overflow-wrap: anywhere; }
@@ -2826,12 +2876,8 @@ function deviceListErrorMessage(cause: unknown): string {
 .page-heading p, .detail-heading p { margin: 5px 0 0; color: var(--nc-text-secondary); font-size: 13px; }
 .filters { display: grid; gap: 10px; padding: 14px; margin-bottom: 14px; }
 .filters--compact { padding: var(--nc-space-2) var(--nc-space-3); margin-bottom: var(--nc-space-2); }
-.filter-core-row, .advanced-filter-panel { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 8px; }
-.filter-core-row > .el-input { flex: 1 1 180px; min-width: min(150px, 100%); max-width: 320px; }
-.filter-core-row > .nc-multi-value-filter, .advanced-filter-panel > .nc-multi-value-filter, .advanced-filter-panel > .el-select { flex: 1 1 128px; min-width: min(124px, 100%); }
-.filter-core-row > .el-button { flex: 0 0 auto; }
-.advanced-filter-panel { padding-top: 8px; border-top: 1px solid var(--nc-divider); }
-.filter-active-note { color: var(--nc-text-secondary); font-size: 12px; }
+.filter-core-row { display: grid; min-width: 0; grid-template-columns: minmax(220px, 2fr) repeat(4, minmax(140px, 1fr)); align-items: center; gap: 8px; }
+.filter-core-row > * { min-width: 0; }
 .state-alert { margin-bottom: 14px; }
 .device-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--device-toolbar-gap); padding: var(--device-toolbar-padding) 12px; margin-bottom: 8px; }
 .device-batch-bar { background: var(--el-color-primary-light-9); }
@@ -2845,6 +2891,11 @@ function deviceListErrorMessage(cause: unknown): string {
 .classification-reason { margin: 14px 0; }
 .batch-classification-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 12px 0; }
 .batch-classification-results { margin-top: 12px; }
+.delete-results-table { max-height: 420px; overflow: auto; border: 1px solid var(--nc-border); border-radius: 6px; }
+.delete-results-row { display: grid; grid-template-columns: minmax(140px, 1fr) minmax(120px, .8fr) 104px minmax(180px, 1.4fr); align-items: center; min-width: 640px; border-bottom: 1px solid var(--nc-divider); }
+.delete-results-row:last-child { border-bottom: 0; }
+.delete-results-row > span { min-width: 0; padding: 9px 12px; overflow-wrap: anywhere; }
+.delete-results-head { position: sticky; top: 0; z-index: 1; background: var(--nc-bg-muted); color: var(--nc-text-secondary); font-size: var(--nc-font-size-sm); font-weight: 600; }
 .export-scope-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
 .export-scope-summary span { display: grid; gap: 4px; color: var(--nc-text-secondary); font-size: 13px; }
 .export-scope-summary strong { color: var(--nc-text-primary); font-size: 15px; }
@@ -2892,6 +2943,6 @@ function deviceListErrorMessage(cause: unknown): string {
 .import-result-toolbar { display: flex; align-items: center; justify-content: space-between; margin: 12px 0 8px; }
 @media (max-width: 760px) { .import-options { grid-template-columns: 1fr; } }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-@media (max-width: 1280px) { .filter-core-row > .el-input { flex-basis: 220px; } }
+@media (max-width: 1500px) { .filter-core-row { grid-template-columns: minmax(220px, 2fr) repeat(2, minmax(150px, 1fr)); } }
 @media (max-width: 760px) {  .table-card { min-height: 55dvh; flex: none; } .filters, .form-grid, .form-grid.two-columns, .export-scope-summary, .batch-classification-form { grid-template-columns: 1fr; } .page-heading { align-items: flex-start; } }
 </style>

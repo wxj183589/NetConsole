@@ -54,7 +54,20 @@ describe('Web route ownership', () => {
       name: 'rail-transit-base-data', query: { tab: 'trackside-ap-planning' },
     })
     expect(routes.find((route) => route.path === 'config-center')?.meta?.navigationId).toBe('files.config-collection')
-    expect(routes.find((route) => route.path === 'device-files')?.meta?.navigationId).toBe('files.downloads')
+    const legacyFiles = routes.find((route) => route.path === 'device-files')
+    expect(legacyFiles?.meta?.hiddenRoute).toBe(true)
+    expect(typeof legacyFiles?.redirect).toBe('function')
+    if (typeof legacyFiles?.redirect !== 'function') throw new Error('Expected device file compatibility redirect')
+    expect(legacyFiles.redirect({ query: { device_uuid: 'device-1' }, hash: '#remote' } as never, {} as never)).toEqual({
+      name: 'device-file-manager', query: { device_uuid: 'device-1', view: 'sftp' }, hash: '#remote',
+    })
+    const legacyLocalFiles = routes.find((route) => route.path === 'file-management')
+    expect(typeof legacyLocalFiles?.redirect).toBe('function')
+    if (typeof legacyLocalFiles?.redirect !== 'function') throw new Error('Expected local file compatibility redirect')
+    expect(legacyLocalFiles.redirect({ query: { compat: '1' }, hash: '#local' } as never, {} as never)).toEqual({
+      name: 'device-file-manager', query: { compat: '1', view: 'downloads' }, hash: '#local',
+    })
+    expect(routes.find((route) => route.path === 'file-manager')?.meta?.navigationId).toBe('files.manager')
     expect(routes.find((route) => route.path === 'device-files/diagnostics')?.meta?.navigationId).toBe('files.device-diagnostics')
   })
 
@@ -79,7 +92,7 @@ describe('Web route ownership', () => {
       navigationId: 'device-console',
       featureId: 'module.console',
       moduleId: 'console',
-      workspace: { identity: 'singleton', cache: true, allowDuplicate: false },
+      workspace: { identity: 'resource', resourceQuery: ['site_id', 'device_uuid'], cache: true, allowDuplicate: false },
     })
   })
 

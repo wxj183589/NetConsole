@@ -41,6 +41,14 @@ describe('workspace route identity', () => {
     expect(left.routeFullPath).not.toContain('secret')
   })
 
+  it('preserves safe route fragments without persisting sensitive fragments', () => {
+    const router = createTestRouter()
+    expect(canonicalizeWorkspaceRoute(router, '/mesh?session_id=session-1#details').routeFullPath)
+      .toBe('/mesh?session_id=session-1#details')
+    expect(canonicalizeWorkspaceRoute(router, '/mesh#token=secret').routeFullPath)
+      .toBe('/mesh')
+  })
+
   it('separates resource routes and rejects non-workspace targets', () => {
     const router = createTestRouter()
     expect(canonicalizeWorkspaceRoute(router, '/devices/device-a').identityKey)

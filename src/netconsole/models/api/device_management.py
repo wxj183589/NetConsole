@@ -123,6 +123,10 @@ class DeviceListItemDTO(ApiModel):
     device_type: str = ""
     device_model: str = ""
     model: str = ""
+    serial_number: str = ""
+    mac_address: str = ""
+    login_protocol: str = ""
+    remark: str = ""
     project_phase: ProjectPhaseValue = "unspecified"
     work_scope_status: WorkScopeStatusValue = "included"
     work_scope_reason: str = ""
@@ -205,7 +209,6 @@ class DeviceConnectionCommandDTO(ApiModel):
 
 class DeviceDetailItemDTO(DeviceListItemDTO):
     location: str = ""
-    mac_address: str = ""
     https_port: int | None = None
     web_url: str = ""
     ssh_username: str = ""
@@ -243,6 +246,13 @@ class DeviceEditProfileDTO(DeviceDetailItemDTO):
     telnet_port: int = 23
     snmp_enabled: bool = False
     snmp_port: int = 161
+    base_revision: str = ""
+    line_uid: str = ""
+    station_uid: str = ""
+    section_uid: str = ""
+    engineering_node_uid: str = ""
+    construction_project_uid: str = ""
+    service_station_uids: list[str] = Field(default_factory=list)
 
 
 class DeviceCredentialRevealDTO(ApiModel):
@@ -364,6 +374,197 @@ class DeviceWriteDTO(ApiModel):
     device: DeviceDetailItemDTO
 
 
+class DevicePatchRequestDTO(ApiModel):
+    expected_revision: str = Field(min_length=1, max_length=128)
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    system_name: str | None = Field(default=None, max_length=120)
+    location: str | None = Field(default=None, max_length=200)
+    group_id: int | None = Field(default=None, ge=1)
+    device_vendor: str | None = Field(default=None, max_length=40)
+    device_type: str | None = Field(default=None, max_length=40)
+    project_phase: ProjectPhaseValue | None = None
+    work_scope_status: WorkScopeStatusValue | None = None
+    work_scope_reason: str | None = Field(default=None, max_length=1000)
+    primary_address: str | None = Field(default=None, max_length=255)
+    backup_address: str | None = Field(default=None, max_length=255)
+    protocol: str | None = Field(default=None, max_length=20)
+    remark: str | None = Field(default=None, max_length=1000)
+    model: str | None = Field(default=None, max_length=120)
+    serial_number: str | None = Field(default=None, max_length=160)
+
+
+class DeviceBatchFieldDTO(ApiModel):
+    enabled: bool = False
+    value: str | int | bool | None = None
+
+
+class DeviceBatchEngineeringRelationDTO(ApiModel):
+    enabled: bool = False
+    relationship_type: Literal["device_node", "device_section", "ac_service", "train_mr"] = "device_node"
+    action: Literal["create", "update", "terminate"] = "create"
+    stable_target_id: str = Field(default="", max_length=160)
+    relationship_id: str = Field(default="", max_length=240)
+    values: dict[str, str] = Field(default_factory=dict)
+
+
+class DeviceBatchMaintenanceFieldsDTO(ApiModel):
+    system_name: DeviceBatchFieldDTO = Field(default_factory=DeviceBatchFieldDTO)
+    location: DeviceBatchFieldDTO = Field(default_factory=DeviceBatchFieldDTO)
+    group_id: DeviceBatchFieldDTO = Field(default_factory=DeviceBatchFieldDTO)
+    device_vendor: DeviceBatchFieldDTO = Field(default_factory=DeviceBatchFieldDTO)
+    device_type: DeviceBatchFieldDTO = Field(default_factory=DeviceBatchFieldDTO)
+    device_category: DeviceBatchFieldDTO = Field(default_factory=DeviceBatchFieldDTO)
+    device_subcategory: DeviceBatchFieldDTO = Field(default_factory=DeviceBatchFieldDTO)
+    project_phase: DeviceBatchFieldDTO = Field(default_factory=DeviceBatchFieldDTO)
+    work_scope_status: DeviceBatchFieldDTO = Field(default_factory=DeviceBatchFieldDTO)
+    work_scope_reason: DeviceBatchFieldDTO = Field(default_factory=DeviceBatchFieldDTO)
+    collection_enabled: DeviceBatchFieldDTO = Field(default_factory=DeviceBatchFieldDTO)
+    backup_address: DeviceBatchFieldDTO = Field(default_factory=DeviceBatchFieldDTO)
+    protocol: DeviceBatchFieldDTO = Field(default_factory=DeviceBatchFieldDTO)
+    remark: DeviceBatchFieldDTO = Field(default_factory=DeviceBatchFieldDTO)
+    engineering_relation: DeviceBatchEngineeringRelationDTO = Field(
+        default_factory=DeviceBatchEngineeringRelationDTO
+    )
+
+
+class DeviceBatchMaintenancePreviewRequestDTO(ApiModel):
+    device_uuids: list[str] = Field(min_length=1, max_length=500)
+    expected_revision: str = Field(min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=8, max_length=160)
+    fields: DeviceBatchMaintenanceFieldsDTO
+
+
+class DeviceBatchMaintenanceExecuteRequestDTO(ApiModel):
+    batch_id: str = Field(min_length=8, max_length=160)
+    idempotency_key: str = Field(min_length=8, max_length=160)
+
+
+class DeviceBatchMaintenanceRetryRequestDTO(ApiModel):
+    device_uuids: list[str] = Field(default_factory=list, max_length=500)
+    idempotency_key: str = Field(min_length=8, max_length=160)
+
+
+class DeviceBatchMaintenanceItemDTO(ApiModel):
+    device_uuid: str
+    device_name: str = ""
+    status: Literal["pending", "success", "failed", "skipped", "not_supported"]
+    before: dict[str, object | None] = Field(default_factory=dict)
+    after: dict[str, object | None] = Field(default_factory=dict)
+    changed_fields: list[str] = Field(default_factory=list)
+    error_code: str = ""
+    message: str = ""
+
+
+class DeviceBatchMaintenanceDTO(ApiModel):
+    batch_id: str
+    site_id: str
+    status: Literal["preview", "running", "completed", "partial", "failed"]
+    base_revision: str
+    created_at: str
+    updated_at: str
+    total: int
+    success: int = 0
+    failed: int = 0
+    skipped: int = 0
+    items: list[DeviceBatchMaintenanceItemDTO] = Field(default_factory=list)
+
+
+class DeviceMaintenanceOptionDTO(ApiModel):
+    value: str
+    label: str
+    parent_value: str | None = None
+
+
+class DeviceMaintenanceUnsupportedFieldDTO(ApiModel):
+    field: str
+    reason_code: str = "NOT_SUPPORTED"
+    message: str
+
+
+class DeviceMaintenanceOptionsDTO(ApiModel):
+    revision: str
+    writable_fields: list[str] = Field(default_factory=list)
+    unsupported_fields: list[DeviceMaintenanceUnsupportedFieldDTO] = Field(
+        default_factory=list
+    )
+    lines: list[DeviceMaintenanceOptionDTO] = Field(default_factory=list)
+    stations: list[DeviceMaintenanceOptionDTO] = Field(default_factory=list)
+    sections: list[DeviceMaintenanceOptionDTO] = Field(default_factory=list)
+    engineering_nodes: list[DeviceMaintenanceOptionDTO] = Field(default_factory=list)
+    construction_projects: list[DeviceMaintenanceOptionDTO] = Field(default_factory=list)
+    service_stations: list[DeviceMaintenanceOptionDTO] = Field(default_factory=list)
+    work_statuses: list[DeviceMaintenanceOptionDTO] = Field(default_factory=list)
+
+
+class DeviceMaintenancePatchRequestDTO(ApiModel):
+    base_revision: str = Field(min_length=1, max_length=128)
+    fields: dict[str, object | None] = Field(min_length=1, max_length=40)
+    reason: str = Field(default="", max_length=1000)
+
+
+class DeviceMaintenancePreviewRequestDTO(ApiModel):
+    device_uuids: list[str] = Field(min_length=1, max_length=500)
+    fields: dict[str, object | None] = Field(min_length=1, max_length=40)
+    reason: str = Field(default="", max_length=1000)
+    base_revision: str | None = Field(default=None, max_length=128)
+
+
+class DeviceMaintenanceExecuteRequestDTO(ApiModel):
+    preview_id: str = Field(min_length=8, max_length=160)
+    base_revision: str = Field(min_length=1, max_length=128)
+    explicit_confirmation: bool
+
+
+class DeviceMaintenanceChangeDTO(ApiModel):
+    field: str
+    label: str
+    before: object | None = None
+    after: object | None = None
+    changed: bool
+
+
+class DeviceMaintenancePreviewItemDTO(ApiModel):
+    device_uuid: str
+    device_name: str = ""
+    primary_address: str = ""
+    project_phase: ProjectPhaseValue = "unspecified"
+    work_scope_status: WorkScopeStatusValue = "included"
+    changes: list[DeviceMaintenanceChangeDTO] = Field(default_factory=list)
+    status: Literal["pending", "skipped", "invalid"] = "pending"
+    message: str = ""
+
+
+class DeviceMaintenancePreviewDTO(ApiModel):
+    preview_id: str
+    batch_id: str
+    base_revision: str
+    selected_count: int
+    changed_count: int
+    skipped_count: int
+    items: list[DeviceMaintenancePreviewItemDTO] = Field(default_factory=list)
+
+
+class DeviceMaintenanceResultItemDTO(ApiModel):
+    device_uuid: str
+    device_name: str = ""
+    primary_address: str = ""
+    status: Literal["success", "failed", "skipped"]
+    message: str = ""
+    changes: list[DeviceMaintenanceChangeDTO] = Field(default_factory=list)
+
+
+class DeviceMaintenanceBatchResultDTO(ApiModel):
+    batch_id: str
+    audit_batch_id: str
+    status: Literal["completed", "partial_failure", "failed"]
+    success: int = 0
+    failed: int = 0
+    skipped: int = 0
+    items: list[DeviceMaintenanceResultItemDTO] = Field(default_factory=list)
+    created_at: str
+    finished_at: str
+
+
 class DeviceGroupDTO(DeviceGroupOptionDTO):
     device_count: int = 0
 
@@ -472,19 +673,46 @@ class DeviceDeletionTokenRequestDTO(ApiModel):
     device_uuids: list[str] = Field(min_length=1, max_length=500)
 
 
+class DeviceDeleteHistoryCountsDTO(ApiModel):
+    tasks: int = 0
+    task_logs: int = 0
+    config_backups: int = 0
+    audit_records: int = 0
+
+
+class DeviceDeletePreviewDTO(ApiModel):
+    device_uuid: str
+    name: str = ""
+    primary_address: str = ""
+    history_counts: DeviceDeleteHistoryCountsDTO
+
+
 class DeviceDeletionTokenDTO(ApiModel):
     confirmation_token: str
     device_uuids: list[str]
     expires_at: str
+    devices: list[DeviceDeletePreviewDTO] = Field(default_factory=list)
+    history_counts: DeviceDeleteHistoryCountsDTO = Field(
+        default_factory=DeviceDeleteHistoryCountsDTO
+    )
 
 
 class DeviceDeleteRequestDTO(DeviceDeletionTokenRequestDTO):
     confirmation_token: str = Field(min_length=16, max_length=256)
 
 
+class DeviceDeleteResultItemDTO(ApiModel):
+    device_uuid: str
+    name: str = ""
+    primary_address: str = ""
+    status: Literal["deleted", "already_deleted", "failed"]
+    message: str = ""
+
+
 class DeviceDeleteDTO(ApiModel):
     deleted: int
     device_uuids: list[str]
+    results: list[DeviceDeleteResultItemDTO] = Field(default_factory=list)
 
 
 class DeviceTaskReferenceDTO(ApiModel):

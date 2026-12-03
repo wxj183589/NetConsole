@@ -29,12 +29,12 @@ def test_canonical_and_runtime_changelogs_have_one_ordered_content_fingerprint()
 
     assert [section.version for section in canonical_sections[:7]] == [
         APP_VERSION,
+        "v1.5.21",
         "v1.5.20",
         "v1.5.19",
         "v1.5.18",
         "v1.5.17",
         "v1.5.16",
-        "v1.5.15",
     ]
     assert len({section.version for section in canonical_sections}) == len(canonical_sections)
     assert len({section.version for section in runtime_sections}) == len(runtime_sections)

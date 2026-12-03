@@ -5,12 +5,14 @@ import InfrastructureWorkbench from '../../components/rail-transit/base-data/Inf
 import { activeSiteContext, refreshSiteContext } from '../../stores/siteContext'
 import { BEFORE_SITE_SWITCH_EVENT } from '../../workspace/site-switch'
 import type { BeforeSiteSwitchDetail } from '../../workspace/site-switch'
+import { observeDeviceInventoryChanged, type DeviceInventoryChangedDetail } from '../../workspace/device-inventory-events'
 import { t } from '../../i18n/runtime'
 
 const route = useRoute()
 const workbench = ref<InstanceType<typeof InfrastructureWorkbench>>()
 const siteId = computed(() => activeSiteContext.value?.siteId || '')
 const siteError = ref('')
+let stopObservingDeviceInventory: (() => void) | undefined
 async function loadSite(): Promise<void> {
   siteError.value = ''
   try { await refreshSiteContext() } catch { siteError.value = t('infrastructure.site_error', '当前局点查询失败') }
@@ -19,8 +21,20 @@ function beforeSiteSwitch(event: Event): void {
   const detail = (event as CustomEvent<BeforeSiteSwitchDetail>).detail
   detail.waitUntil(workbench.value?.confirmRelationshipNavigation() ?? Promise.resolve(true))
 }
-onMounted(() => { if (!siteId.value) void loadSite(); window.addEventListener(BEFORE_SITE_SWITCH_EVENT, beforeSiteSwitch) })
-onBeforeUnmount(() => window.removeEventListener(BEFORE_SITE_SWITCH_EVENT, beforeSiteSwitch))
+function handleDeviceInventoryChanged(detail: DeviceInventoryChangedDetail): void {
+  if (detail.siteId !== siteId.value) return
+  if (!(detail.deletedDeviceUuids?.length || detail.updatedDeviceUuids?.length)) return
+  workbench.value?.refreshDeviceInventory()
+}
+onMounted(() => {
+  if (!siteId.value) void loadSite()
+  window.addEventListener(BEFORE_SITE_SWITCH_EVENT, beforeSiteSwitch)
+  stopObservingDeviceInventory = observeDeviceInventoryChanged(handleDeviceInventoryChanged)
+})
+onBeforeUnmount(() => {
+  stopObservingDeviceInventory?.()
+  window.removeEventListener(BEFORE_SITE_SWITCH_EVENT, beforeSiteSwitch)
+})
 onBeforeRouteLeave(() => workbench.value?.confirmRelationshipNavigation() ?? true)
 </script>
 

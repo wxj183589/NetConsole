@@ -9,7 +9,12 @@ from netconsole.repositories.device_group_repository import (
     DuplicateGroupName,
     canonical_device_group_name,
 )
-from netconsole.repositories.device_repository import DeviceRepository, AssetDeletionBlockedError
+from netconsole.repositories.device_repository import (
+    AssetDeletionBlockedError,
+    DeviceDeletionRevisionConflictError,
+    DeviceDeletionTargetNotFoundError,
+    DeviceRepository,
+)
 from netconsole.services.device_group_service import group_filter_to_repository_value
 
 
@@ -112,19 +117,132 @@ def test_delete_many_by_uuid_is_all_or_nothing(tmp_path):
     first = repository.create(Device(name="SW1", primary_address="10.0.0.1"))
     second = repository.create(Device(name="SW2", primary_address="10.0.0.2"))
 
-    try:
-        repository.delete_many_by_uuid([str(first.device_uuid), Device.new_uuid()])
-    except AssetDeletionBlockedError:
-        pass
-    else:
-        raise AssertionError("missing UUID should abort the full batch")
+    preview = repository.deletion_preview([str(first.device_uuid), str(second.device_uuid)])
+    with pytest.raises(DeviceDeletionTargetNotFoundError):
+        repository.delete_many_by_uuid(
+            [str(first.device_uuid), Device.new_uuid()],
+            expected_revision=str(preview["base_revision"]),
+            deleted_by="test",
+        )
 
     assert repository.get_by_uuid(str(first.device_uuid)) is not None
     assert repository.get_by_uuid(str(second.device_uuid)) is not None
 
-    with pytest.raises(AssetDeletionBlockedError):
-        repository.delete_many_by_uuid([str(first.device_uuid), str(second.device_uuid)])
+    with pytest.raises(DeviceDeletionRevisionConflictError):
+        repository.delete_many_by_uuid(
+            [str(first.device_uuid), str(second.device_uuid)],
+            expected_revision="stale",
+            deleted_by="test",
+        )
     assert len(repository.list()) == 2
+
+    result = repository.delete_many_by_uuid(
+        [str(first.device_uuid), str(second.device_uuid)],
+        expected_revision=str(preview["base_revision"]),
+        deleted_by="test",
+        site_id="demo",
+    )
+    assert result["deleted"] == 2
+    assert repository.list() == []
+
+
+def test_physical_delete_removes_current_state_and_preserves_history(tmp_path):
+    repository = make_repository(tmp_path)
+    target = repository.create(
+        Device(
+            name="AC-1",
+            primary_address="10.0.0.1",
+            device_type="AC",
+            ssh_username="admin",
+            ssh_password="private-pass",
+        )
+    )
+    other = repository.create(Device(name="SW-2", primary_address="10.0.0.2"))
+    uid = str(target.device_uuid)
+    with repository.database.connect() as conn, conn:
+        conn.execute(
+            "INSERT INTO device_facts(device_uuid,model,serial_number,collected_at,updated_at) "
+            "VALUES (?,?,?,?,?)",
+            (uid, "WX-100", "SN-1", "2026-01-01", "2026-01-01"),
+        )
+        conn.execute(
+            "INSERT INTO device_facts_history(device_uuid,model,serial_number,collected_at,created_at) "
+            "VALUES (?,?,?,?,?)",
+            (uid, "WX-100", "SN-1", "2026-01-01", "2026-01-01"),
+        )
+        conn.execute(
+            "INSERT INTO config_snapshots(device_uuid,timestamp,type,file_path,hash,created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (uid, "2026-01-01", "startup", "synthetic.cfg", "hash", "2026-01-01"),
+        )
+        conn.execute(
+            "INSERT INTO device_lldp_neighbors(device_uuid,local_interface,neighbor_device_uuid,collected_at,updated_at) "
+            "VALUES (?,?,?,?,?)",
+            (str(other.device_uuid), "GE1/0/1", uid, "2026-01-01", "2026-01-01"),
+        )
+        conn.execute(
+            "INSERT INTO rail_infra_node(node_uid,node_type,official_name) "
+            "VALUES ('station-1','station','Station 1')"
+        )
+        conn.execute(
+            "INSERT INTO rail_infra_device_link(node_uid,device_uuid,engineering_role) "
+            "VALUES ('station-1',?,'ac')",
+            (uid,),
+        )
+
+    preview = repository.deletion_preview([uid])
+    item = preview["items"][0]
+    assert item["model"] == "WX-100"
+    assert item["history_counts"]["config_backups"] == 1
+    result = repository.delete_many_by_uuid(
+        [uid],
+        expected_revision=str(preview["base_revision"]),
+        deleted_by="tester",
+        site_id="demo",
+    )
+    assert result["deleted"] == 1
+    with repository.database.connect() as conn:
+        assert not conn.execute("SELECT 1 FROM devices WHERE device_uuid=?", (uid,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM device_facts WHERE device_uuid=?", (uid,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM device_credential_states WHERE device_uuid=?", (uid,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM rail_infra_device_link WHERE device_uuid=?", (uid,)).fetchone()
+        assert conn.execute("SELECT COUNT(*) FROM device_facts_history WHERE device_uuid=?", (uid,)).fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM config_snapshots WHERE device_uuid=?", (uid,)).fetchone()[0] == 1
+        assert conn.execute("SELECT neighbor_device_uuid FROM device_lldp_neighbors WHERE device_uuid=?", (str(other.device_uuid),)).fetchone()[0] is None
+        audit = conn.execute("SELECT * FROM device_deletion_audit WHERE device_uuid=?", (uid,)).fetchone()
+        assert audit and audit["device_model"] == "WX-100"
+        assert "private-pass" not in audit["snapshot_json"]
+        with pytest.raises(sqlite3.IntegrityError, match="IMMUTABLE"):
+            conn.execute("DELETE FROM device_deletion_audit WHERE audit_id=?", (audit["audit_id"],))
+        with pytest.raises(sqlite3.IntegrityError, match="DEVICE_OWNER_NOT_FOUND"):
+            conn.execute(
+                "INSERT INTO device_facts(device_uuid,collected_at,updated_at) VALUES (?,?,?)",
+                (uid, "2026-02-01", "2026-02-01"),
+            )
+
+
+def test_physical_delete_rolls_back_audit_and_device_on_failure(tmp_path, monkeypatch):
+    repository = make_repository(tmp_path)
+    target = repository.create(Device(name="SW-1", primary_address="10.0.0.1"))
+    uid = str(target.device_uuid)
+    preview = repository.deletion_preview([uid])
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("injected delete failure")
+
+    monkeypatch.setattr(repository, "_remove_current_device_state", fail)
+    with pytest.raises(RuntimeError, match="injected"):
+        repository.delete_many_by_uuid(
+            [uid],
+            expected_revision=str(preview["base_revision"]),
+            deleted_by="tester",
+        )
+
+    assert repository.get_by_uuid(uid) is not None
+    with repository.database.connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM device_deletion_audit WHERE device_uuid=?", (uid,)
+        ).fetchone()[0] == 0
 
 
 def test_device_repository_list_uses_name_natural_order(tmp_path):

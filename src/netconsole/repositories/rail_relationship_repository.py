@@ -17,6 +17,7 @@ from netconsole.models.api.rail_relationship import (
     RelationshipHistoryPage,
     RelationshipHistoryRecord,
     RelationshipMutationResult,
+    RelationshipMutationRequest,
 )
 
 
@@ -98,7 +99,7 @@ class RailRelationshipRepository:
         version = conn.execute(
             "SELECT value FROM schema_metadata WHERE key='rail_infrastructure_schema_version'"
         ).fetchone()
-        if "rail_infra_relation_state" not in names or not version or version[0] != "2":
+        if "rail_infra_relation_state" not in names or not version or version[0] != "3":
             raise RelationshipError(
                 "RELATION_MIGRATION_REQUIRED", "工程关系数据库需要通过正式维护入口升级"
             )
@@ -492,6 +493,229 @@ class RailRelationshipRepository:
             except Exception:
                 conn.rollback()
                 raise
+
+    def apply_device_maintenance_relation(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        site_id: str,
+        device_uuid: str,
+        relation_spec: dict[str, object],
+        actor: str,
+        idempotency_key: str,
+    ) -> dict[str, object]:
+        """Apply one device relationship inside the caller's transaction."""
+
+        self._require_schema(conn)
+        kind = str(relation_spec.get("relationship_type") or "")
+        action = str(relation_spec.get("action") or "")
+        stable_target_id = str(relation_spec.get("stable_target_id") or "").strip()
+        if kind not in {"device_node", "device_section", "ac_service", "train_mr"}:
+            raise RelationshipError("RELATION_INVALID", "未知工程关系类型")
+        if action not in {"create", "update", "terminate", "set"}:
+            raise RelationshipError("RELATION_INVALID", "未知工程关系操作")
+        if action == "set":
+            desired = {
+                str(value).strip()
+                for value in list(relation_spec.get("stable_target_ids") or [])
+                if str(value).strip()
+            }
+            current = [
+                record
+                for record in self._records(conn, kind)
+                if device_uuid in {record.source_uid, record.target_uid}
+            ]
+            current_targets = {
+                (
+                    record.source_uid
+                    if kind == "device_node"
+                    else record.target_uid
+                ): record
+                for record in current
+            }
+            context = self._maintenance_context(conn)
+            references = (
+                {str(value["uid"]) for value in context["nodes"]}
+                if kind in {"device_node", "ac_service"}
+                else {str(value["id"]) for value in context["sections"]}
+                if kind == "device_section"
+                else {str(value["uid"]) for value in context["nodes"] if value["kind"] == "train"}
+            )
+            missing = desired - references
+            if missing:
+                raise RelationshipError(
+                    "RELATION_REFERENCE_MISSING",
+                    "工程关系目标不存在或没有正式稳定 ID: " + ", ".join(sorted(missing)),
+                )
+            changes: list[dict[str, object]] = []
+            for target_id, record in current_targets.items():
+                if target_id not in desired:
+                    changes.append(
+                        self.apply_device_maintenance_relation(
+                            conn,
+                            site_id=site_id,
+                            device_uuid=device_uuid,
+                            relation_spec={
+                                "relationship_type": kind,
+                                "action": "terminate",
+                                "stable_target_id": target_id,
+                                "relationship_id": record.relationship_id,
+                                "values": {},
+                            },
+                            actor=actor,
+                            idempotency_key=f"{idempotency_key}:remove:{target_id}",
+                        )
+                    )
+            for target_id in sorted(desired - set(current_targets)):
+                changes.append(
+                    self.apply_device_maintenance_relation(
+                        conn,
+                        site_id=site_id,
+                        device_uuid=device_uuid,
+                        relation_spec={
+                            "relationship_type": kind,
+                            "action": "create",
+                            "stable_target_id": target_id,
+                            "values": dict(relation_spec.get("values") or {}),
+                        },
+                        actor=actor,
+                        idempotency_key=f"{idempotency_key}:add:{target_id}",
+                    )
+                )
+            return {
+                "changed": bool(changes),
+                "before": sorted(current_targets),
+                "after": sorted(desired),
+                "changes": changes,
+            }
+        if action == "create" and not stable_target_id:
+            raise RelationshipError(
+                "RELATION_REFERENCE_MISSING", "工程关系必须使用正式稳定 ID"
+            )
+
+        source_uid, target_uid = {
+            "device_node": (stable_target_id, device_uuid),
+            "device_section": (device_uuid, stable_target_id),
+            "ac_service": (device_uuid, stable_target_id),
+            "train_mr": (stable_target_id, device_uuid),
+        }[kind]
+        context = self._maintenance_context(conn)
+        request = RelationshipMutationRequest(
+            site_id=site_id,
+            relationship_type=kind,
+            action=action,
+            relationship_id=str(relation_spec.get("relationship_id") or ""),
+            source_uid=source_uid,
+            target_uid=target_uid,
+            values=dict(relation_spec.get("values") or {}),
+            reason="设备档案维护",
+            actor=actor,
+            idempotency_key=idempotency_key,
+            base_revision="maintenance-transaction",
+            explicit_confirmation=True,
+        )
+        before, after = self._change(conn, request, context)
+        if before == after:
+            return {
+                "changed": False,
+                "before": before.model_dump(mode="json") if before else {},
+                "after": after.model_dump(mode="json") if after else {},
+            }
+        changed_at = now()
+        state = after or before.model_copy(
+            update={"status": "terminated", "effective_to": changed_at}
+        )
+        change = self._record_event(
+            conn, request, before, state, action, changed_at
+        )
+        revision = self._revision(conn, site_id)
+        change["after"]["revision"] = revision
+        conn.execute(
+            "UPDATE rail_infra_relation_history SET revision=?,after_json=? "
+            "WHERE event_id=?",
+            (
+                revision,
+                json.dumps(change["after"], ensure_ascii=False),
+                change["event_id"],
+            ),
+        )
+        conn.execute(
+            "UPDATE rail_infra_relation_state SET state_json=? WHERE relation_id=?",
+            (json.dumps(change["after"], ensure_ascii=False), state.relationship_id),
+        )
+        conn.execute(
+            "INSERT INTO rail_infra_relation_audit "
+            "(audit_id,event_id,site_id,operation,payload_json,response_json,"
+            "request_hash,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                idempotency_key,
+                change["event_id"],
+                site_id,
+                f"device_maintenance:{action}",
+                json.dumps(relation_spec, ensure_ascii=False, sort_keys=True),
+                json.dumps(change, ensure_ascii=False, sort_keys=True),
+                hashlib.sha256(
+                    json.dumps(
+                        relation_spec,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode()
+                ).hexdigest(),
+                changed_at,
+            ),
+        )
+        return {
+            "changed": True,
+            "before": change["before"],
+            "after": change["after"],
+        }
+
+    @staticmethod
+    def _maintenance_context(conn: sqlite3.Connection) -> dict[str, object]:
+        nodes = [
+            {
+                "uid": str(row["node_uid"]),
+                "kind": str(row["node_type"]),
+                "code": str(row["code"] or ""),
+                "name": str(row["official_name"] or ""),
+            }
+            for row in conn.execute("SELECT * FROM rail_infra_node")
+        ]
+        nodes.extend(
+            {
+                "uid": str(row["train_uid"]),
+                "kind": "train",
+                "code": str(row["train_no"] or ""),
+                "name": str(row["name"] or ""),
+            }
+            for row in conn.execute("SELECT * FROM rail_infra_train")
+        )
+        devices = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT d.device_uuid,d.name,COALESCE(d.device_type,'') AS device_type,"
+                "COALESCE(g.name,'') AS group_name FROM devices d "
+                "LEFT JOIN device_groups g ON g.id=d.group_id"
+            )
+        ]
+        sections = [
+            {
+                "id": str(row["section_id"]),
+                "name": str(row["section_id"]),
+            }
+            for row in conn.execute(
+                "SELECT section_id FROM ap_extension_points "
+                "WHERE belong_type='__base_section__' AND trim(section_id)<>''"
+            )
+        ]
+        projects = [dict(row) for row in conn.execute("SELECT * FROM rail_infra_project")]
+        return {
+            "nodes": nodes,
+            "devices": devices,
+            "sections": sections,
+            "projects": projects,
+        }
 
     def _change(self, conn, req, context):
         kind = req.relationship_type

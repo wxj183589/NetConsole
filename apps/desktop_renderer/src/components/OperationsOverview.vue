@@ -3,6 +3,7 @@ import { ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { Refresh } from '@element-plus/icons-vue'
 import { apiRequest } from '../api/client'
+import { useDeviceConsoleTab } from '../composables/useDeviceConsoleTab'
 import { isFeatureEnabled } from '../features'
 import { activeSiteContext, siteContextState } from '../stores/siteContext'
 import { formatTaskDateTime } from '../utils/dateTime'
@@ -13,6 +14,7 @@ import type { LogPage, LogEntry } from '../api/systemMaintenance'
 interface Inventory { site_id: string; total: number; reachable: number; unreachable: number; error: number; unknown: number; testing: number }
 interface WirelessCounts { site_id: string; online: number; offline: number; unknown: number; reported_controllers: number; updated_at: string }
 const router = useRouter()
+const { openDeviceConsoleTab } = useDeviceConsoleTab()
 const inventory = ref<Inventory>()
 const summary = ref<TaskSummary>()
 const tasks = ref<TaskItem[]>()
@@ -96,7 +98,7 @@ watch([activeSiteContext, siteContextState, refresh], async ([site, state], [pre
         <section class="band"><h2>常用操作</h2><div class="actions">
           <el-button v-if="isFeatureEnabled('module.devices')" @click="router.push({ name:'device-management' })">管理设备</el-button>
           <el-button v-if="isFeatureEnabled('module.task_center') && isFeatureEnabled('capability.config_collection.fetch')" @click="router.push({name:'tasks-backup'})">配置备份</el-button>
-          <el-button v-if="isFeatureEnabled('module.console')" @click="router.push({name:'device-console'})">打开控制台</el-button>
+          <el-button v-if="isFeatureEnabled('module.console')" @click="openDeviceConsoleTab()">打开控制台</el-button>
           <el-button v-if="isFeatureEnabled('module.logs')" @click="router.push({name:'logs'})">查看操作日志</el-button>
         </div></section>
         <section v-if="isFeatureEnabled('module.fit_ap')" class="band"><header><h2>无线概况</h2><el-button link type="primary" @click="router.push({name:'ac-fit-aps'})">查看 AP</el-button></header>

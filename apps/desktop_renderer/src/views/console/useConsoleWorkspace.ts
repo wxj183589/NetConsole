@@ -44,6 +44,7 @@ import { consoleSessionStatusLabel } from '../../i18n/runtime'
 import { prepareLocalSaveDestination } from '../../composables/useUserSelectedExport'
 import { useExternalTerminalLauncher } from '../../composables/useExternalTerminalLauncher'
 import type { DeviceListItem } from '../../types/deviceManagement'
+import { activeSiteContext } from '../../stores/siteContext'
 import TerminalPane from './TerminalPane.vue'
 
 type SplitOrientation = 'none' | 'horizontal' | 'vertical'
@@ -310,6 +311,27 @@ export function useConsoleWorkspace() {
     } finally {
       openingDeviceUuid.value = ''
     }
+  }
+
+  async function openRequestedDevice(deviceUuid: string, requestedSiteId = ''): Promise<void> {
+    const normalizedUuid = String(deviceUuid || '').trim()
+    const normalizedSiteId = String(requestedSiteId || '').trim()
+    if (!normalizedUuid) return
+    if (normalizedSiteId && normalizedSiteId !== activeSiteContext.value?.siteId) {
+      ElMessage.warning('控制台标签所属局点与当前局点不一致，请返回原局点后重试')
+      return
+    }
+    const existing = tabs.value.find(tab => (
+      tab.session.device_uuid === normalizedUuid
+      && !endedStates.includes(tab.session.state)
+    ))
+    if (existing) {
+      selectTab(existing.id)
+      return
+    }
+    const requestedDevice = devices.value.find(device => device.device_uuid === normalizedUuid)
+    if (requestedDevice) await openDevice(requestedDevice)
+    else ElMessage.warning('设备已不存在或不属于当前局点')
   }
 
   async function openDeviceExternalTerminal(device: DeviceListItem): Promise<void> {
@@ -1058,11 +1080,7 @@ export function useConsoleWorkspace() {
     }
     const requestedDeviceUuid = String(router.currentRoute.value.query.device_uuid || '').trim()
     if (requestedDeviceUuid) {
-      const { device_uuid: _deviceUuid, ...query } = router.currentRoute.value.query
-      await router.replace({ name: 'device-console', query, hash: router.currentRoute.value.hash })
-      const requestedDevice = devices.value.find((device) => device.device_uuid === requestedDeviceUuid)
-      if (requestedDevice) await openDevice(requestedDevice)
-      else ElMessage.warning('设备已不存在或不属于当前局点')
+      await openRequestedDevice(requestedDeviceUuid, String(router.currentRoute.value.query.site_id || ''))
     }
     if (!disposed) activityTimer = setInterval(() => void refreshActiveSessions(), 3000)
   })
@@ -1073,13 +1091,9 @@ export function useConsoleWorkspace() {
     if (activityTimer) clearInterval(activityTimer)
     stopDividerDrag?.()
   })
-  watch(() => router.currentRoute.value.query.device_uuid, async value => {
-    if (router.currentRoute.value.name !== 'device-console' || !value) return
-    const id = String(value)
-    const { device_uuid: _id, ...query } = router.currentRoute.value.query
-    await router.replace({ name: 'device-console', query, hash: router.currentRoute.value.hash })
-    const device = devices.value.find(item => item.device_uuid === id)
-    if (device) await openDevice(device)
+  watch(() => [router.currentRoute.value.query.site_id, router.currentRoute.value.query.device_uuid] as const, async ([siteId, deviceUuid]) => {
+    if (router.currentRoute.value.name !== 'device-console' || !deviceUuid) return
+    await openRequestedDevice(String(deviceUuid), String(siteId || ''))
   })
 
   return {
@@ -1142,6 +1156,7 @@ export function useConsoleWorkspace() {
     paneClass,
     setTerminalRef,
     openDevice,
+    openRequestedDevice,
     openSerialTab,
     openDeviceExternalTerminal,
     copyConnectionAddress,

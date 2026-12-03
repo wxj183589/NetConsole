@@ -5,8 +5,9 @@ import deviceTypesSource from '../../types/deviceManagement.ts?raw'
 import coordinatorSource from '../../composables/useUserSelectedExport.ts?raw'
 
 describe('Device Management Web view', () => {
-  it('fills the route width and gives the device table the remaining window height', () => {
-    expect(source).toContain('.device-management { display: flex; width: 100%; height: 100%; max-width: none;')
+  it('centers a responsive 2K workspace and gives the device table the remaining window height', () => {
+    expect(source).toContain('.device-management { display: flex; width: 100%; height: 100%; max-width: 2240px;')
+    expect(source).toContain('margin: 0 auto')
     expect(source).toContain('.table-card { display: flex; min-height: 0; flex: 1;')
     expect(source).toContain('.device-table-host { display: flex; min-height: 0; flex: 1;')
     expect(source).toContain('height="100%"')
@@ -72,8 +73,8 @@ describe('Device Management Web view', () => {
 
   it('uses backend default group-priority sorting and preserves explicit sort choices', () => {
     expect(source).toContain("sort_by: 'default'")
-    expect(source).toContain('默认排序（分组优先 + 名称自然排序）')
     expect(source).toContain('sort_by: filters.sort_by')
+    expect(source).toContain("filters.sort_by = 'default'")
   })
 
   it('uses the shared create defaults for the initial form and reset', () => {
@@ -117,26 +118,41 @@ describe('Device Management Web view', () => {
     expect(source).not.toContain("key: 'copy-current-cell'")
     expect(source).not.toContain("key: 'copy-device-info'")
     expect(source).toContain("key: 'internal-console'")
-    expect(source).toContain("router.push({ name: 'device-console', query: { device_uuid: deviceUuid } })")
+    expect(source).toContain('openDeviceConsoleTab({')
+    expect(source).not.toContain("router.push({ name: 'device-console'")
     expect(source).toContain("key: 'external-terminal'")
-    expect(source).toContain("key: 'deletion-policy'")
-    expect(source).not.toContain('issueDeviceDeleteToken')
+    expect(source).toContain("key: 'delete-device'")
+    expect(source).toContain('issueDeviceDeleteToken(deviceUuids)')
+    expect(source).toContain('deleteDevices(deviceUuids, token.confirmation_token)')
+    expect(source).toContain("type: 'DESTRUCTIVE'")
+    expect(source).toContain('notifyDeviceInventoryChanged({')
     expect(source).not.toContain('class="device-context-menu"')
     expect(source).not.toContain('function showContextMenu(')
   })
 
   it('uses the unified table contract for the device table', () => {
-    expect(source).toContain('table-id="device-list"')
+    expect(source).toContain('table-id="device-list-stage5"')
     expect(source).toContain(':columns="deviceColumns"')
     expect(source).not.toContain('table-id="device-omnipeek-export"')
     expect(source).not.toContain('<el-table')
     expect(source).not.toContain('<el-table-column')
-    expect(source).toContain("key: 'name', label: '名称', valueType: 'name', fixed: 'left', stretch: 'priority'")
-    expect(source).toContain("key: 'station', label: '站点', valueType: 'text', stretch: 'priority'")
-    expect(source).toContain("key: 'metadata_updated_at', label: '资料更新时间', valueType: 'datetime', stretch: 'none'")
-    expect(source).toContain("key: 'last_collected_at', label: '最后采集时间', valueType: 'datetime', stretch: 'none'")
-    expect(source).toContain("key: 'actions', label: '操作', valueType: 'actions'")
-    expect(source).toContain("stretch: 'none'")
+    expect(source).toContain("key: 'name', label: '设备名称', valueType: 'name', fixed: 'left'")
+    expect(source).toContain("key: 'primary_address', label: '管理 IP', valueType: 'ip'")
+    expect(source).toContain("key: 'device_vendor', label: '厂商', valueType: 'text'")
+    expect(source).toContain("key: 'device_subcategory', label: '设备类型', valueType: 'text'")
+    expect(source).toContain("key: 'connection_status', label: '连接状态', valueType: 'status'")
+    expect(source).toContain("key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['详情', '编辑', '更多'], width: 184, fixed: 'right'")
+    expect(source).not.toContain("{ key: 'station', label: '站点'")
+    expect(source).not.toContain("{ key: 'project_phase', label: '建设阶段'")
+    expect(source).not.toContain("{ key: 'last_collected_at', label: '最后采集时间'")
+  })
+
+  it('keeps group selection in the left tree and moves engineering filters out of daily management', () => {
+    expect(source).not.toContain('placeholder="全部分组"')
+    expect(source).not.toContain('v-model="filters.project_phase_values"')
+    expect(source).not.toContain('v-model="filters.work_scope_status_values"')
+    expect(source).toContain("filters.project_phase_values = []")
+    expect(source).toContain("filters.work_scope_status_values = ['included']")
   })
 
   it('uses safe file upload and controlled server exports', () => {
@@ -195,7 +211,7 @@ describe('Device Management Web view', () => {
   })
 
   it('removes only the OmniPeek entry from the device export menu', () => {
-    expect(source).toContain('@click="exportCsv(false)">CSV 导出（不含凭据）')
+    expect(source).toContain('@click="exportCsv(false)">导出')
     expect(source).toContain('@click="exportCsv(true)">CSV 导出（含凭据）')
     expect(source).toContain('@click="openSecureCrtExport">SecureCRT 会话')
     expect(source).not.toContain('OmniPeek 名称表')

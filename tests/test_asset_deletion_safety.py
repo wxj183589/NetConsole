@@ -24,7 +24,7 @@ def setup(tmp_path):
     return paths, db, relations, service, request
 
 
-def test_unknown_evidence_never_grants_deletion_and_reads_are_side_effect_free(
+def test_unknown_evidence_is_reported_and_reads_are_side_effect_free(
     tmp_path,
 ):
     paths, db, relations, service, request = setup(tmp_path)
@@ -33,11 +33,8 @@ def test_unknown_evidence_never_grants_deletion_and_reads_are_side_effect_free(
     before = db.read_bytes()
     a = service.inspect("demo", request)
     b = service.inspect("demo", request)
-    assert a["can_delete"] is b["can_delete"] is False
-    assert a["status"] in {
-        "BLOCKED_BY_EXTERNAL_REFERENCE",
-        "BLOCKED_BY_UNVERIFIED_SOURCE",
-    }
+    assert a["can_delete"] is b["can_delete"] is True
+    assert a["status"] == "READY_FOR_DELETE_CONFIRMATION"
     assert (
         a["external_reference_checks"]["archives_reports_mac_aliases"]["status"]
         == "NOT_VERIFIED"
@@ -49,13 +46,13 @@ def test_unknown_evidence_never_grants_deletion_and_reads_are_side_effect_free(
     assert not paths.site_tasks_db_path("demo").exists()
 
 
-def test_active_and_historical_relationships_always_block(tmp_path):
+def test_active_and_historical_relationships_are_informational(tmp_path):
     paths, db, relations, service, request = setup(tmp_path)
     created = _mutate(
         relations, "device_section", "mr-temp", "section-1", effective_from="2026-01-01"
     )
     request.base_revision = relations.repository.revision("demo")
-    assert service.inspect("demo", request)["status"] == "BLOCKED_BY_ACTIVE_RELATION"
+    assert service.inspect("demo", request)["status"] == "READY_FOR_DELETE_CONFIRMATION"
     _mutate(
         relations,
         "device_section",
@@ -64,12 +61,12 @@ def test_active_and_historical_relationships_always_block(tmp_path):
         effective_to="2026-11-01",
     )
     request.base_revision = relations.repository.revision("demo")
-    assert service.inspect("demo", request)["status"] == "BLOCKED_BY_HISTORY_REFERENCE"
+    assert service.inspect("demo", request)["status"] == "READY_FOR_DELETE_CONFIRMATION"
     assert DeviceRepository(Database(db)).get_by_uuid("mr-temp")
 
 
 @pytest.mark.parametrize("domain", ["site_facts", "tasks", "ground", "mesh_index"])
-def test_known_sql_evidence_blocks_without_touching_it(tmp_path, domain):
+def test_known_sql_evidence_is_reported_without_touching_it(tmp_path, domain):
     paths, db, relations, service, request = setup(tmp_path)
     target = {
         "site_facts": db,
@@ -86,7 +83,7 @@ def test_known_sql_evidence_blocks_without_touching_it(tmp_path, domain):
         )
     request.base_revision = relations.repository.revision("demo")
     result = service.inspect("demo", request)
-    assert not result["can_delete"]
+    assert result["can_delete"]
     assert any(
         x["table"] == "retained_history"
         for x in result["external_reference_checks"][domain]["matches"]
@@ -122,7 +119,7 @@ def test_online_mr_history_and_report_are_preserved_on_exclusion(tmp_path):
         == "session-1"
     )
     assert {p: p.read_bytes() for p in before} == before
-    assert result["can_delete"] is False
+    assert result["can_delete"] is True
 
 
 @pytest.mark.parametrize(
@@ -142,7 +139,7 @@ def test_failed_sources_are_unverified(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(service.references, "sql_references", fail)
     monkeypatch.setattr(service.references, "session_references", fail)
     result = service.inspect("demo", request)
-    assert not result["can_delete"]
+    assert result["can_delete"]
     assert result["external_reference_checks"]["online_mr"]["status"] == "NOT_VERIFIED"
     assert all(
         x["status"] == "NOT_VERIFIED"
@@ -192,27 +189,28 @@ def test_ap_identity_and_collection_history_are_known_references(tmp_path):
         m["table"] for m in result["external_reference_checks"]["site_facts"]["matches"]
     }
     assert {"ap_identity_entities", "synthetic_collection_history"} <= found
-    assert not result["can_delete"]
+    assert result["can_delete"]
 
 
-def test_api_rejects_confirmation_and_batch_delete_even_with_forged_token(tmp_path):
+def test_api_issues_confirmation_but_rejects_forged_delete_token(tmp_path):
     from tests.test_device_management_web_api import _fixture
 
     client, service, adapter, devices, facts, mr, sw = _fixture(tmp_path)
     uid = str(mr.device_uuid)
-    for path, body in [
-        ("delete-confirmation", {"device_uuids": [uid]}),
-        (
-            "batch-delete",
-            {
-                "device_uuids": [uid],
-                "confirmation_token": "forged-token-that-has-valid-length-0123456789",
-            },
-        ),
-    ]:
-        response = client.post("/api/device-management/devices/" + path, json=body)
-        assert response.status_code == 409
-        assert response.json()["detail"]["code"] == "ASSET_DELETION_NOT_AUTHORIZED"
+    confirmation = client.post(
+        "/api/device-management/devices/delete-confirmation",
+        json={"device_uuids": [uid]},
+    )
+    assert confirmation.status_code == 200
+    response = client.post(
+        "/api/device-management/devices/batch-delete",
+        json={
+            "device_uuids": [uid],
+            "confirmation_token": "forged-token-that-has-valid-length-0123456789",
+        },
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "DEVICE_DELETE_CONFLICT"
     assert devices.get_by_uuid(uid)
 
 
@@ -231,7 +229,7 @@ def test_preflight_api_and_readonly_feature_enforcement(tmp_path):
         "/api/device-management/devices/deletion-preflight", json=request.model_dump()
     )
     assert response.status_code == 200
-    assert response.json()["can_delete"] is False
+    assert response.json()["can_delete"] is True
     assert response.json()["request_id"] == "same-request"
     assert "secret-password" not in response.text
 
@@ -248,7 +246,7 @@ def test_source_symlink_cannot_escape_or_be_considered_empty(tmp_path):
     else:
         result = service.inspect("demo", request)
         assert result["external_reference_checks"]["tasks"]["status"] == "NOT_VERIFIED"
-        assert not result["can_delete"]
+        assert result["can_delete"]
 
 
 def test_ac_unlink_preserves_current_and_optical_history(tmp_path):

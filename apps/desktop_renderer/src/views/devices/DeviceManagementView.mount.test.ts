@@ -18,6 +18,8 @@ const mocks = vi.hoisted(() => ({
   getDeviceTerminalPreflight: vi.fn(),
   launchExternalTerminals: vi.fn(),
   updateDevice: vi.fn(),
+  issueDeviceDeleteToken: vi.fn(),
+  deleteDevices: vi.fn(),
   startBatchRefreshDetails: vi.fn(),
   startDeviceConnectionHealthCheck: vi.fn(),
   getDeviceConnectionHealthCheck: vi.fn(),
@@ -32,6 +34,7 @@ const mocks = vi.hoisted(() => ({
   openPath: vi.fn(),
   showItemInFolder: vi.fn(),
   routerPush: vi.fn(),
+  openDeviceConsoleTab: vi.fn(),
   getActiveSite: vi.fn(),
   deviceQueryStore: {
     activateSite: vi.fn((_siteId?: string): DeviceManagementQueryState => ({
@@ -69,6 +72,8 @@ vi.mock('../../api/deviceManagement', async (importOriginal) => ({
   getDeviceTerminalPreflight: mocks.getDeviceTerminalPreflight,
   launchExternalTerminals: mocks.launchExternalTerminals,
   updateDevice: mocks.updateDevice,
+  issueDeviceDeleteToken: mocks.issueDeviceDeleteToken,
+  deleteDevices: mocks.deleteDevices,
   startBatchRefreshDetails: mocks.startBatchRefreshDetails,
   startDeviceConnectionHealthCheck: mocks.startDeviceConnectionHealthCheck,
   getDeviceConnectionHealthCheck: mocks.getDeviceConnectionHealthCheck,
@@ -81,6 +86,7 @@ vi.mock('../../api/deviceManagement', async (importOriginal) => ({
 }))
 
 vi.mock('../../features', () => ({ isFeatureEnabled: mocks.featureEnabled }))
+vi.mock('../../composables/useDeviceConsoleTab', () => ({ useDeviceConsoleTab: () => ({ openDeviceConsoleTab: mocks.openDeviceConsoleTab }) }))
 vi.mock('../../api/siteStorage', () => ({ getActiveSite: mocks.getActiveSite }))
 vi.mock('../../stores/deviceManagement', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../stores/deviceManagement')>(),
@@ -535,6 +541,11 @@ beforeEach(() => {
   mocks.getDeviceEditProfile.mockResolvedValue(editProfile)
   mocks.revealDeviceCredential.mockResolvedValue({ device_uuid: 'device-1', credential_field: 'ssh_password', value: 'stored-ssh-password' })
   mocks.updateDevice.mockResolvedValue({ action: 'updated', device: detail.device })
+  mocks.issueDeviceDeleteToken.mockResolvedValue({
+    confirmation_token: 'delete-token-000000000000', device_uuids: ['device-1'], expires_at: '2026-12-04T03:00:00Z',
+    devices: [{ device_uuid: 'device-1', name: listItem.name, primary_address: listItem.primary_address, history_counts: { tasks: 2, task_logs: 8, config_backups: 3, audit_records: 4 } }],
+  })
+  mocks.deleteDevices.mockResolvedValue({ deleted: 1, device_uuids: ['device-1'] })
   mocks.startBatchRefreshDetails.mockResolvedValue({
     action: 'batch_refresh_details',
     tasks: [],
@@ -883,7 +894,7 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(testButton!.attributes('disabled')).toBeUndefined()
   })
 
-  it('queries and exports the same WPS multi-select group and connection-status filters', async () => {
+  it('queries and exports the same left-tree group and connection-status filters', async () => {
     vi.useFakeTimers()
     const wrapper = await renderView()
     const pick = async (placeholder: string, values: string[]) => {
@@ -894,12 +905,13 @@ describe('DeviceManagementView mounted interactions', () => {
       await flushPromises()
     }
 
-    await pick('全部分组', ['1', '__ungrouped__'])
+    await wrapper.findAll('.device-groups > button').find((button) => button.text().startsWith('车载 MR'))!.trigger('click')
+    await flushPromises()
     await pick('全部连接状态', ['REACHABLE', 'UNREACHABLE'])
     await vi.advanceTimersByTimeAsync(300)
     await flushPromises()
     expect(mocks.listDevices).toHaveBeenLastCalledWith(expect.objectContaining({
-      group_values: ['1', '__ungrouped__'],
+      group_values: ['1'],
       connection_status_values: ['REACHABLE', 'UNREACHABLE'],
       work_scope_status_values: ['included'],
     }), expect.any(AbortSignal))
@@ -909,7 +921,7 @@ describe('DeviceManagementView mounted interactions', () => {
     await wrapper.get('[data-testid="confirm-device-export-scope"]').trigger('click')
     await flushPromises()
     expect(mocks.startDeviceCsvExport).toHaveBeenCalledWith(expect.objectContaining({
-      group_values: ['1', '__ungrouped__'],
+      group_values: ['1'],
       connection_status_values: ['REACHABLE', 'UNREACHABLE'],
       work_scope_status_values: ['included'],
       export_scope: 'filtered_all',
@@ -965,7 +977,7 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(wrapper.find('.device-table-host .el-empty').exists()).toBe(false)
   })
 
-  it('provides only the supported device actions through the shared typed context menu', async () => {
+  it('provides permanent deletion through the shared typed context menu and refreshes the inventory', async () => {
     const wrapper = await renderView()
     const deviceTable = wrapper.findComponent(NcDataTable) as unknown as VueWrapper
     const items = (deviceTable.vm.$props as unknown as { contextMenuItems: Array<{
@@ -984,19 +996,54 @@ describe('DeviceManagementView mounted interactions', () => {
       '内置控制台',
       '文件管理',
       '外部终端',
-      '删除限制',
+      '永久删除设备',
     ])
     expect(items.find((item) => item.key === 'edit')?.disabled).toBe(false)
     expect(items.find((item) => item.key === 'internal-console')?.disabled).toBe(false)
     expect(items.find((item) => item.key === 'external-terminal')?.disabled).toBe(false)
-    const policy = items.find((item) => item.key === 'deletion-policy')!
-    expect(policy.danger).toBeUndefined()
-    await policy.action({ row: listItem, rowIndex: 0, columnKey: 'actions', cellValue: undefined })
-    expect(mocks.messages.info).toHaveBeenCalledWith(expect.stringContaining('禁止物理删除'))
-    await wrapper.findAll('button').find((button) => button.text() === '删除限制')!.trigger('click')
-    expect(mocks.messages.info).toHaveBeenCalledTimes(2)
+    const deletion = items.find((item) => item.key === 'delete-device')!
+    expect(deletion.danger).toBe(true)
+    await deletion.action({ row: listItem, rowIndex: 0, columnKey: 'actions', cellValue: undefined })
+    await flushPromises()
+    expect(mocks.issueDeviceDeleteToken).toHaveBeenCalledWith(['device-1'])
+    expect(mocks.deleteDevices).toHaveBeenCalledWith(['device-1'], 'delete-token-000000000000')
+    expect(mocks.messages.success).toHaveBeenCalledWith('设备已永久删除')
 
     expect(items.some((item) => item.key.startsWith('copy-'))).toBe(false)
+  })
+
+  it('deletes a multi-selection and presents per-device results', async () => {
+    const secondRow = { ...listItem, device_uuid: 'device-2', name: 'MR3', primary_address: '10.0.0.2' }
+    mocks.listDevices.mockResolvedValue({
+      items: [listItem, secondRow], groups: [{ id: 1, name: '车载 MR' }],
+      categories: deviceCategories, classification_catalog: classificationCatalog,
+      site_name: '测试局点', total: 2, page: 1, page_size: 50, total_pages: 1,
+    })
+    mocks.issueDeviceDeleteToken.mockResolvedValueOnce({
+      confirmation_token: 'batch-delete-token-000000', device_uuids: ['device-1', secondRow.device_uuid], expires_at: '2026-12-04T03:00:00Z',
+      history_counts: { tasks: 4, task_logs: 20, config_backups: 3, audit_records: 8 },
+    })
+    mocks.deleteDevices.mockResolvedValueOnce({
+      deleted: 1,
+      device_uuids: ['device-1'],
+      results: [
+        { device_uuid: 'device-1', name: listItem.name, primary_address: listItem.primary_address, status: 'deleted', message: '设备主体已删除' },
+        { device_uuid: secondRow.device_uuid, name: secondRow.name, primary_address: secondRow.primary_address, status: 'failed', message: '并发修改，请重试' },
+      ],
+    })
+    const wrapper = await renderView()
+    wrapper.findComponent(tableStub).vm.$emit('selection-change', [listItem, secondRow])
+    await flushPromises()
+    const button = wrapper.findAll('button').find(candidate => candidate.text() === '永久删除' && candidate.attributes('disabled') === undefined)
+    expect(button).toBeTruthy()
+    await button!.trigger('click')
+    await flushPromises()
+
+    expect(mocks.issueDeviceDeleteToken).toHaveBeenCalledWith(['device-1', secondRow.device_uuid])
+    expect(mocks.deleteDevices).toHaveBeenCalledWith(['device-1', secondRow.device_uuid], 'batch-delete-token-000000')
+    expect(wrapper.text()).toContain('设备名称管理 IP结果说明')
+    expect(wrapper.text()).toContain('并发修改，请重试')
+    expect(mocks.messages.warning).toHaveBeenCalledWith('删除完成：成功 1，失败 1')
   })
 
   it('preflights and launches a context-menu terminal target once through the shared launcher', async () => {

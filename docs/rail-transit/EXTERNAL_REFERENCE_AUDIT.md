@@ -1,33 +1,44 @@
-# 外部引用审计矩阵
+# 设备删除外部引用与保留矩阵
 
-审计依据为源码、Schema、现有 Repository/Query 和隔离夹具；不扫描真实业务数据。VERIFIED 表示指定的可执行查询范围，NOT_VERIFIED 表示完整领域仍缺证据；不能把列无命中视为没有引用。
+本矩阵依据源码、Schema、Repository/Query 和隔离夹具，不扫描真实业务数据。`VERIFIED` 只表示指定查询或事务边界已有可执行验证，不能把未命中解释为历史不存在。
 
-| 领域 | 查询入口/结构 | 类型 | 当前/历史 | 状态与删除影响 |
-| --- | --- | --- | --- | --- |
-| 设备身份/凭据 | devices、device_credential_states；DeviceRepository | UUID/numeric id，MAC；SN 在事实表 | 当前/历史凭据状态 | 精确 UUID 查询 VERIFIED；MAC/SN/密钥/终端连接别名完整性 NOT_VERIFIED，拒绝 |
-| 设备采集/接口/光模块/LLDP | device_fact_recent、device_details、接口/光模块/LLDP current/history；device_detail Query | device_uuid/device_id | 两者 | Site 实际存在表精确列 VERIFIED；旧名称/JSON 部分 NOT_VERIFIED |
-| 任务/队列/导出 | site_tasks_db_path、TaskRepository、Job Center、artifact paths | UUID/id、JSON parameters、文件引用 | 两者 | 精确列 VERIFIED；JSON/任务引用及 Artifact 文件索引完整性 NOT_VERIFIED |
-| AC/FIT-AP | ac_fit_ap_resources/details/optical/resource_history 等、AcRepository | ac_device_uuid/ap_uuid | 两者 | Site 精确列 VERIFIED；AP uuid、MAC、主备别名完整性 NOT_VERIFIED；不合并 Current |
-| AP Identity | ap_identity_entities/mac_aliases/conflicts/radio evidence | ac_device_uuid、MAC/entity_id | 两者 | 精确 AC 引用 VERIFIED；MAC 归并链完整性 NOT_VERIFIED |
-| 轨旁 AP/规划/光衰 | ap_extension_points、ac_trackside_ap_plan、optical_current/history、Trackside snapshot | point/station/section/AP UUID/端口/MAC | 两者 | 精确设备列 VERIFIED；规划和间接身份链 NOT_VERIFIED |
-| 工程/列车 MR | rail_infra_device_link/device_section/device_project/ac_service/train_mr/history/audit/state | UUID/stable node/relation IDs | 两者 | 当前/历史关系查询 VERIFIED；Site 扫描补充旧 MR ended rows；保留 FK/history保护 |
-| Ground/PositionEngine | ground index.sqlite、inventory/endpoints、heartbeat/syslog/position/ping、active/archive | UUID/id、AP MAC、JSON及NDJSON | 两者 | 精确列 VERIFIED；压缩归档、轮转段和 MAC 位置映射 NOT_VERIFIED |
-| MESH | mesh catalog.sqlite、mr_profiles/sessions、MR parsed/raw/exports | mr_device_id、旧名字、MAC、路径 | 历史为主 | catalog 精确列 VERIFIED；per-MR 解析库/raw/link/report 完整性 NOT_VERIFIED |
-| Online MR | online_mr/<MR>/sessions/session_meta.json、parsed/raw/outputs | device_uuid/device_id、MR名称 | 两者 | 有界元数据命中可见；归档包/旧目录/重复命名仍 NOT_VERIFIED |
-| 历史报告/Excel/文件索引 | export artifacts、配置/文件下载、MESH/Online outputs、backups | 文件/ZIP/JSON/CSV/XLSX | 历史 | NOT_VERIFIED，不读报告内容、不清理，禁止删除 |
-| Host Key/终端/SFTP/Traffic/工具 | host_key records/history、terminal sessions、traffic runs | host/IP/id、路径、JSON | 两者 | 非 UUID identity 链 NOT_VERIFIED，不把IP等同UUID |
-| 未登记或将来来源 | 非标准旧表、文件、离线制品、缓存 | 任意 | 未知 | NOT_VERIFIED，默认拒绝 |
+设备主体允许通过受控确认流程物理删除，但外部引用默认作为需要保留和继续可识别的历史证据，而不是删除设备主体的阻断条件。设备缺失、局点/UUID 集合不匹配、revision 冲突、令牌无效或事务校验失败仍必须阻断。
 
-## 删除路径与级联
+| 领域 | 身份/结构 | 删除时处理 | 保留与验证状态 |
+| --- | --- | --- | --- |
+| 设备身份/凭据 | `devices`、`device_credential_states`，UUID/numeric id | 删除主体、当前凭据和凭据状态；先写 `device_deletion_audit` 身份快照 | 精确 UUID VERIFIED；删除审计保留名称、IP、厂商、型号、序列号和原始快照 |
+| 设备当前采集投影 | `device_facts`、interfaces/optical/LLDP current | 删除目标拥有的 current；其他设备 LLDP 只清空 `neighbor_device_uuid` | 所有者触发器阻止已删除设备被迟到写入重新创建 current |
+| 设备采集历史 | fact/interface/optical/LLDP history、`device_fact_recent` | 不删除、不改写 | 事务前后计数复核 VERIFIED；旧名称/JSON 间接引用仍作为历史保留 |
+| 配置快照/备份 | `config_snapshots`、备份和差异文件 | 不删除文件或数据库记录 | 精确 `device_uuid` 计数 VERIFIED；文件生命周期仍由配置域管理 |
+| 任务/队列/导出 | tasks DB 的 snapshots/events/results、Artifact | 不删除、不级联；确认页面只显示关联数量 | 精确 task device 字段计数可验证；JSON 参数和旧 Artifact 完整索引 NOT_VERIFIED，因此全部保留 |
+| AC/FIT-AP 当前 | AC summary、FIT-AP resource/detail/radio/unauthenticated current | 删除以目标为 owner 的 current 投影 | 不能删除其他 AC 或 AP；当前表清理需精确 `ac_device_uuid` |
+| AC/FIT-AP 历史 | resource/unauthenticated/LLDP/optical history、recent | 不删除、不改写 | 精确 AC UUID 计数 VERIFIED；AP UUID、MAC 和别名链继续保留 |
+| AP Identity | entities/mac aliases/conflicts/radio evidence | 不做全域级联；仅清理明确属于 current ownership 的投影 | 历史身份和冲突证据保留；MAC 归并链完整性 NOT_VERIFIED |
+| 工程当前关系 | device project/link/section、AC service、train MR、relation state | 删除前追加关系历史，再删除当前关系/状态 | 精确 device UUID VERIFIED；删除会推进 `base_data_revision` |
+| 工程关系历史/审计 | relation history、audit、ended MR rows | 不删除、不改写 | 旧 `trg_rail_history_protect_devices` 迁移移除，但历史表仍受独立不可变约束保护 |
+| Ground/PositionEngine | inventory/endpoints、heartbeat/syslog/position/ping、active/archive | 不在设备删除事务中清理历史或原始数据 | UUID/id 精确引用可诊断；压缩归档、轮转段和 MAC 映射 NOT_VERIFIED，全部保留 |
+| MESH | catalog、profiles/sessions、parsed/raw/exports | 不删除 | catalog 精确列可诊断；per-MR 解析库/raw/link/report 完整性 NOT_VERIFIED，全部保留 |
+| Online MR | session metadata、parsed/raw/outputs | 不删除 | 有界元数据命中可展示；归档包/旧目录/重复命名 NOT_VERIFIED，全部保留 |
+| 历史报告/Excel/文件索引 | exports、下载、backups、ZIP/JSON/CSV/XLSX | 不读取内容、不清理 | NOT_VERIFIED；删除审计提供后续显示所需身份快照 |
+| Host Key/终端/SFTP/Traffic | host/IP/id、路径、JSON | 不由设备删除事务级联 | 非 UUID identity 链 NOT_VERIFIED；IP 不等同 UUID，历史继续保留 |
+| 未登记或未来来源 | 非标准旧表、离线制品、缓存 | 不清理 | NOT_VERIFIED，保留并通过删除审计维持身份追溯 |
 
-DeviceManagementView 的行/批量删除 → api/deviceManagement.ts → delete-confirmation/batch-delete → DeviceManagementWebService → DeviceRepository。设备详情没有独立删除 SQL。legacy_tasks 的 device_crud(action=delete) 直接调用 Repository，属于已确认的 Service 绕过路径，现由 Repository 固定拒绝。
+## 正式调用链
 
-全源码搜索的 devices 物理 DELETE 原仅两处，均已移除。分组删除仅 UPDATE group_id=NULL；CSV confirm_import 经 Job 使用 create/update，未发现先删资产再覆盖。基础资料站点/区间删除只操作正式点位及关联，并有工程引用检查；工程解除不删资产。
+`DeviceManagementView` 单台/批量删除 → Renderer API `delete-confirmation` → `DeviceManagementWebService.issue_delete_token` → `DeviceRepository.deletion_preview` → 用户确认 → `batch-delete` → `DeviceManagementWebService.delete_devices` → `DeviceRepository.delete_many_by_uuid`。
 
-AC 的 /fit-aps/delete → AcWebApplicationService.start_fit_ap_delete → ac_fit_ap_delete_many：独立受控设备配置/运行资源能力，按选定 AC 校验 AP；不是 devices 删除。未执行该操作，也不把其授权继承给资产。
+确认令牌绑定当前局点、精确 UUID 集合和 `base_data_revision`。Repository 在 `BEGIN IMMEDIATE` 中再次验证 revision 和全部目标，追加删除审计/关系历史，清理 current，复核历史计数，再删除主体并原子提交。删除后 Renderer 通过设备库存事件刷新设备管理、档案和分组计数；迟到列表响应不能重新显示已删除设备。
 
-Schema 中 CASCADE 在 AP Identity 子证据、VLAN group、task events、MESH sample/source/profile、Traffic、HostKey 等子域。不存在从 devices 到全部这些历史域的完整 FK 图；因此不能依赖 FK 证明删除安全。SiteStorage 首次 demo 初始化失败回收需要本轮 ownership marker；局点/文件/日志删除属于其他独立授权范围，本次不调用或改写。
+`legacy_tasks` 的 `device_crud(action=delete)` 仍调用单设备 `DeviceRepository.delete`，该入口固定拒绝，不能绕过确认令牌。AC 的 `/fit-aps/delete` 是独立的受控设备配置/运行资源能力，不是 `devices` 资产删除，其授权不能继承。
 
-## 保留边界
+## 级联与历史身份
 
-本轮修复所有产品设备物理删除 Repository 入口，但不声称能限制用户直接 SQLite 或外部维护工具。外部历史证据完整删除许可仍 NOT_VERIFIED，can_delete 恒 false。发现当前关系/历史/外部匹配为 BLOCKED；查询异常、超时、缺失库/索引同样拒绝。
+Schema 并不存在从 `devices` 覆盖所有历史域的完整 FK 图，因此禁止依赖 `ON DELETE CASCADE` 推断安全性。设备删除事务使用显式表清单清理 current，并使用显式保留清单复核 history。其他设备、局点、任务、原始文件和报告不属于本事务所有权。
+
+历史任务、配置和报告可能仍以 UUID、numeric id、旧名称、IP、MAC、序列号或 JSON 关联。完整跨域索引仍是 `NOT_VERIFIED`，所以这些资料全部保留；`device_deletion_audit` 的不可变身份快照是设备主体删除后继续解释历史的正式回退事实源，而不是删除历史的许可。
+
+## 迁移与回滚影响
+
+迁移只移除阻止 `devices` 删除的旧 rail history trigger，并增加删除审计及 current 所有者保护，不降低历史表自身的不变性。迁移前由现有数据库升级机制创建受控单库备份。需要回滚时恢复迁移前备份和旧版本代码/触发器；禁止用反向 SQL 猜测性重建设备或删除审计记录。
+
+历史 Phase 3/4/5 文档记录的是当时 `can_delete=false` 的验收结论，保留作追溯，不代表当前受控删除契约。当前事实以本矩阵、`ASSET_DELETION_SAFETY.md`、生产代码和定向测试为准。

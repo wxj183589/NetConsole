@@ -42,7 +42,8 @@ export function canonicalizeWorkspaceRoute(
 
   const routeName = typeof resolved.name === 'string' ? resolved.name : undefined
   const query = canonicalQuery(resolved)
-  const routeFullPath = `${resolved.path}${query ? `?${query}` : ''}`
+  const hash = canonicalHash(resolved.hash)
+  const routeFullPath = `${resolved.path}${query ? `?${query}` : ''}${hash}`
   if (routeFullPath.length > WORKSPACE_MAX_ROUTE_LENGTH) {
     throw new TypeError('工作区路由过长')
   }
@@ -54,6 +55,17 @@ export function canonicalizeWorkspaceRoute(
     identityKey: buildIdentityKey(resolved, routeName, routeFullPath, query, policy),
     policy,
   }
+}
+
+function canonicalHash(value: string): string {
+  const hash = String(value || '')
+  if (!hash || CONTROL_CHARACTER_RE.test(hash) || SENSITIVE_QUERY_KEY_RE.test(hash)) return ''
+  try {
+    if (LOCAL_PATH_RE.test(decodeURIComponent(hash.slice(1)))) return ''
+  } catch {
+    return ''
+  }
+  return hash
 }
 
 export function sanitizeWorkspaceTitle(value: string): string {

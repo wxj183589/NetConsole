@@ -2154,7 +2154,7 @@ function linkDetailRowClass({ rowIndex }: { rowIndex: number }): string {
 .timeline-workbench>:deep(.el-tabs .el-tabs__header){flex:none;margin-bottom:6px}
 .timeline-workbench>:deep(.el-tabs .el-tabs__content){min-height:0;flex:1 1 auto;overflow:hidden}
 .timeline-workbench>:deep(.el-tabs .el-tab-pane){height:100%;min-height:0}
-.timeline-analysis-layout{position:relative;display:grid;min-width:0;min-height:0;height:100%;grid-template-columns:clamp(240px,14vw,288px) minmax(0,1fr);overflow:hidden;border:1px solid var(--el-border-color-lighter)}
+.timeline-analysis-layout{position:relative;display:grid;min-width:0;min-height:0;height:100%;grid-template-columns:minmax(0,1fr);overflow:hidden;border:1px solid var(--el-border-color-lighter)}
 .timeline-chart-stack{display:grid;min-width:0;min-height:0;height:100%;grid-template-rows:minmax(428px,1.45fr) minmax(170px,.65fr);gap:8px;overflow-y:auto;overscroll-behavior:contain;padding:0 0 2px 8px}
 .timeline-chart-pane{display:flex;min-width:0;min-height:0;height:100%;flex-direction:column;overflow-y:auto;overscroll-behavior:contain;padding-left:8px}
 .rssi-pair-panel{min-width:0;min-height:428px}

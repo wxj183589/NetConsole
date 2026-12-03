@@ -112,25 +112,11 @@ class AssetDeletionPreflightService:
                     status="PREFLIGHT_FAILED",
                     blockers=["preflight deadline exceeded; sources incomplete"],
                 )
-            elif current.total:
-                result.update(
-                    status="BLOCKED_BY_ACTIVE_RELATION",
-                    blockers=["active engineering references"],
-                )
-            elif historical.total:
-                result.update(
-                    status="BLOCKED_BY_HISTORY_REFERENCE",
-                    blockers=["engineering history retained"],
-                )
-            elif any(v["matches"] for v in checks.values()):
-                result.update(
-                    status="BLOCKED_BY_EXTERNAL_REFERENCE",
-                    blockers=["known external evidence exists"],
-                )
             else:
                 result.update(
-                    status="BLOCKED_BY_UNVERIFIED_SOURCE",
-                    blockers=["external evidence coverage incomplete"],
+                    can_delete=True,
+                    status="READY_FOR_DELETE_CONFIRMATION",
+                    blockers=[],
                 )
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             result["blockers"].append(

@@ -700,6 +700,10 @@ def test_zte_interface_lldp_additive_migration_is_repeatable_and_preserves_rows(
     db.initialize()
     with db.connect() as conn:
         conn.execute(
+            "INSERT INTO devices(device_uuid,name,primary_address,created_at,updated_at) "
+            "VALUES ('device-1','ZTE-TEST','','2026-07-01','2026-07-01')"
+        )
+        conn.execute(
             """
             INSERT INTO device_interfaces (
                 device_uuid, interface_name, link_status, collected_at, updated_at

@@ -1170,10 +1170,6 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
 .ap-context { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; width: min(360px, 100%); box-shadow: var(--nc-shadow-sidebar); }
 .ap-context.compact { width: 48px; }
 .ap-context-body { padding: 12px; overflow-wrap: anywhere; }
-@media (min-width: 1280px) {
-  .ac-management:has(> .ap-context:not([style*="display: none"])) { padding-inline-end: min(360px, 30%); }
-  .ac-management:has(> .ap-context.compact) { padding-inline-end: 48px; }
-}
 .page-error { margin-bottom: 16px; }
 .page-toolbar, .config-toolbar, .detail-heading, .config-searchbar, .pagination-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .page-toolbar { margin-bottom: 16px; }

@@ -22,6 +22,18 @@ function createTestRouter(initial = '/') {
         title: 'MESH',
         workspace: { identity: 'singleton', cache: true, allowDuplicate: false },
       } },
+      { path: '/file-manager', name: 'device-file-manager', component: {}, meta: {
+        title: '文件管理', workspace: { identity: 'singleton', cache: true, allowDuplicate: false },
+      } },
+      { path: '/device-files', name: 'device-file-downloads', redirect: to => ({
+        name: 'device-file-manager',
+        query: { ...to.query, view: typeof to.query.view === 'string' ? to.query.view : 'downloads' },
+        hash: to.hash,
+      }), component: {}, meta: { title: '文件管理' } },
+      { path: '/console', name: 'device-console', component: {}, meta: {
+        title: '控制台',
+        workspace: { identity: 'resource', resourceQuery: ['site_id', 'device_uuid'], cache: true, allowDuplicate: false },
+      } },
       { path: '/settings', name: 'system-settings', component: {}, meta: { title: '系统设置' } },
     ],
   })
@@ -69,6 +81,27 @@ describe('workspace store', () => {
     const duplicate = await store.duplicateTab(deviceB.id)
     expect(duplicate?.instanceId).not.toBe(deviceB.instanceId)
     expect(duplicate?.cacheKey).not.toBe(deviceB.cacheKey)
+  })
+
+  it('keeps one console resource tab per site and device while reusing the same device tab', async () => {
+    const router = await createTestRouter('/devices')
+    const store = useWorkspaceStore()
+    await store.initialize(router)
+    const source = store.activeTab
+
+    const first = await store.openOrActivateRoute('/console?site_id=site-a&device_uuid=device-a&device_name=A')
+    store.updateTabTitle('控制台 · A', first.id)
+    const second = await store.openOrActivateRoute('/console?site_id=site-a&device_uuid=device-b&device_name=B')
+    const reopened = await store.openOrActivateRoute('/console?site_id=site-a&device_uuid=device-a&device_name=A')
+
+    expect(reopened.id).toBe(first.id)
+    expect(first.identityKey).not.toBe(second.identityKey)
+    expect(store.tabs.filter(tab => tab.routeName === 'device-console')).toHaveLength(2)
+    expect(store.activeTabId).toBe(first.id)
+    expect(first.title).toBe('控制台 · A')
+    await store.closeTab(first.id)
+    expect(store.activeTabId).toBe(source?.id)
+    expect(router.currentRoute.value.fullPath).toBe('/devices')
   })
 
   it('reorders tabs inside their pinned group without changing the active route', async () => {
@@ -201,6 +234,19 @@ describe('workspace store', () => {
     expect(store.activeTab?.cacheKey).not.toBe('infra')
   })
 
+  it('honors a legacy file bookmark instead of restoring stale file-manager state', async () => {
+    Object.defineProperty(window, 'netconsoleDesktop', { configurable:true, value:{
+      getWorkspaceWindowState: vi.fn(async()=>({windowId:'main',snapshot:{schemaVersion:1,windowId:'main',activeTabId:'files',tabs:[{
+        id:'files',instanceId:'files',routeFullPath:'/file-manager?device_uuid=stale&view=sftp',title:'文件管理',identityKey:'ignored',cacheKey:'files',pinned:false,openedAt:1,lastActivatedAt:1,
+      }]}})), saveWorkspaceWindowState:vi.fn(async()=>undefined),setWorkspaceWindowTitle:vi.fn(),
+    } })
+    const router=await createTestRouter('/device-files?compat=1#legacy')
+    const store=useWorkspaceStore(); await store.initialize(router)
+    expect(router.currentRoute.value.fullPath).toBe('/file-manager?compat=1&view=downloads#legacy')
+    expect(store.activeTab?.routeFullPath).toBe('/file-manager?compat=1&view=downloads#legacy')
+    expect(store.activeTab?.routeFullPath).not.toContain('device_uuid=stale')
+  })
+
   it('opens the overview after a site switch removes the prior base data tab', async () => {
     const router = await createTestRouter('/rail-transit/base-data?tab=trackside-ap')
     const store = useWorkspaceStore()
@@ -222,6 +268,21 @@ describe('workspace store', () => {
     const leftId = store.tabs[store.tabs.findIndex((tab) => tab.id === device.id) - 1].id
     await store.closeTab(device.id)
     expect(store.activeTabId).toBe(leftId)
+  })
+
+  it('returns a console tab to the business tab that opened it', async () => {
+    const router = await createTestRouter('/devices')
+    const store = useWorkspaceStore()
+    await store.initialize(router)
+    const source = store.activeTab!
+    await store.openOrActivateRoute('/settings')
+    const consoleTab = await store.openOrActivateRoute('/console?site_id=site-a&device_uuid=device-a')
+    store.setTabReturnTarget(consoleTab.id, source.id)
+
+    await store.closeTab(consoleTab.id)
+
+    expect(store.activeTabId).toBe(source.id)
+    expect(router.currentRoute.value.fullPath).toBe('/devices')
   })
 
   it('keeps pinned tabs when closing others or tabs to the right', async () => {

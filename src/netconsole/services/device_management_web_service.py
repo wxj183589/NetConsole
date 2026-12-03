@@ -38,6 +38,17 @@ from netconsole.models.api.device_management import (
     DeviceClassificationSubcategoryDTO,
     DeviceClassificationVendorDTO,
     DeviceBatchRefreshItemDTO,
+    DeviceMaintenanceBatchResultDTO,
+    DeviceMaintenanceChangeDTO,
+    DeviceMaintenanceExecuteRequestDTO,
+    DeviceMaintenanceOptionDTO,
+    DeviceMaintenanceOptionsDTO,
+    DeviceMaintenancePatchRequestDTO,
+    DeviceMaintenancePreviewDTO,
+    DeviceMaintenancePreviewItemDTO,
+    DeviceMaintenancePreviewRequestDTO,
+    DeviceMaintenanceResultItemDTO,
+    DeviceMaintenanceUnsupportedFieldDTO,
     DeviceBatchConnectionRequestDTO,
     DeviceBatchRefreshSummaryDTO,
     DeviceCollectionSummaryDTO,
@@ -49,7 +60,10 @@ from netconsole.models.api.device_management import (
     DeviceDetailItemDTO,
     DeviceBatchRefreshRequestDTO,
     DeviceDeleteDTO,
+    DeviceDeleteHistoryCountsDTO,
+    DeviceDeletePreviewDTO,
     DeviceDeleteRequestDTO,
+    DeviceDeleteResultItemDTO,
     DeviceDeletionTokenDTO,
     DeviceDeletionTokenRequestDTO,
     DeviceExternalTerminalActionDTO,
@@ -109,6 +123,8 @@ from netconsole.models.device_classification import (
     SUBCATEGORY_TO_ROLES,
     VENDOR_LABELS,
     classify_device,
+    validate_classification_selection,
+    writable_roles,
 )
 from netconsole.models.device_detail import DeviceOperationTask
 from netconsole.models.task_snapshot import TaskSnapshot
@@ -118,7 +134,15 @@ from netconsole.repositories.device_group_repository import (
     DeviceGroupRepository,
     device_group_sort_key,
 )
-from netconsole.repositories.device_repository import AssetDeletionBlockedError, DeviceRepository
+from netconsole.repositories.device_repository import (
+    DeviceDeletionConflictError,
+    DeviceMaintenanceConflictError,
+    DeviceMaintenanceNotSupportedError,
+    DeviceRepository,
+)
+from netconsole.repositories.rail_relationship_repository import (
+    RailRelationshipRepository,
+)
 from netconsole.services.rail_transit.base_data_query_service import (
     RailTransitBaseDataQueryService,
 )
@@ -187,6 +211,7 @@ ACTIVE_TASK_STATES = {
 DEVICE_IMPORT_PREVIEW_TTL_SECONDS = 15 * 60
 DEVICE_IMPORT_CLAIM_GRACE_SECONDS = 60
 DEVICE_TERMINAL_TOKEN_TTL_SECONDS = 5 * 60
+DEVICE_DELETE_TOKEN_TTL_SECONDS = 2 * 60
 DEVICE_TERMINAL_CONFIRMATION_THRESHOLD = 20
 MAX_DEVICE_IMPORT_BYTES = 16 * 1024 * 1024
 MAX_SECURECRT_TEMPLATE_BYTES = 2 * 1024 * 1024
@@ -202,6 +227,7 @@ EXPORT_TASK_TYPES = frozenset(
     {
         "web_export_device_csv",
         "web_export_device_template_csv",
+        "web_export_device_maintenance_csv",
         "device_export_device_csv",
         "device_export_device_template_csv",
         "device_export_securecrt_sessions",
@@ -209,13 +235,19 @@ EXPORT_TASK_TYPES = frozenset(
 )
 MANAGED_DEVICE_CSV_TASK_TYPE = "web_export_device_csv"
 MANAGED_DEVICE_TEMPLATE_CSV_TASK_TYPE = "web_export_device_template_csv"
+MANAGED_DEVICE_MAINTENANCE_CSV_TASK_TYPE = "web_export_device_maintenance_csv"
 MANAGED_DEVICE_CSV_TASK_TYPES = frozenset(
-    {MANAGED_DEVICE_CSV_TASK_TYPE, MANAGED_DEVICE_TEMPLATE_CSV_TASK_TYPE}
+    {
+        MANAGED_DEVICE_CSV_TASK_TYPE,
+        MANAGED_DEVICE_TEMPLATE_CSV_TASK_TYPE,
+        MANAGED_DEVICE_MAINTENANCE_CSV_TASK_TYPE,
+    }
 )
 MANAGED_DEVICE_CSV_ARTIFACT_SOURCE = "device_csv_export"
 _DEVICE_EXPORT_DISPLAY_NAMES = {
     "web_export_device_csv": ("设备清单", ".csv"),
     "web_export_device_template_csv": ("设备导入模板", ".csv"),
+    "web_export_device_maintenance_csv": ("设备档案维护结果", ".csv"),
     "device_export_device_csv": ("设备清单", ".csv"),
     "device_export_device_template_csv": ("设备导入模板", ".csv"),
     "device_export_securecrt_sessions": ("SecureCRT会话", ".zip"),
@@ -777,6 +809,27 @@ class DeviceManagementWebService:
         detail = self._detail_item(
             device, self._list_item(device, group_names, latest_test)
         )
+        database = devices.database
+        with closing(database.connect_readonly()) as conn:
+            node = conn.execute(
+                "SELECT l.node_uid,n.node_type FROM rail_infra_device_link l "
+                "JOIN rail_infra_node n ON n.node_uid=l.node_uid "
+                "WHERE l.device_uuid=? ORDER BY l.node_uid LIMIT 1",
+                (device_uuid,),
+            ).fetchone()
+            section = conn.execute(
+                "SELECT section_uid FROM rail_infra_device_section "
+                "WHERE device_uuid=? ORDER BY section_uid LIMIT 1",
+                (device_uuid,),
+            ).fetchone()
+            service_stations = [
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT node_uid FROM rail_infra_ac_service "
+                    "WHERE ac_device_uuid=? ORDER BY node_uid",
+                    (device_uuid,),
+                )
+            ]
         return DeviceEditProfileDTO(
             **detail.model_dump(),
             protocol=str(device.protocol or "").strip() or None,
@@ -787,6 +840,19 @@ class DeviceManagementWebService:
             telnet_port=int(device.telnet_port or 23),
             snmp_enabled=bool(device.snmp_enabled),
             snmp_port=int(device.snmp_port or 161),
+            base_revision=devices.base_revision(),
+            station_uid=(
+                str(node["node_uid"])
+                if node is not None and str(node["node_type"]) == "station"
+                else ""
+            ),
+            engineering_node_uid=(
+                str(node["node_uid"])
+                if node is not None and str(node["node_type"]) != "station"
+                else ""
+            ),
+            section_uid=str(section[0]) if section is not None else "",
+            service_station_uids=service_stations,
         )
 
     def reveal_device_credentials(
@@ -989,6 +1055,562 @@ class DeviceManagementWebService:
             action="updated", device=self._write_result_item(saved, group_repository)
         )
 
+    def get_maintenance_options(self) -> DeviceMaintenanceOptionsDTO:
+        site = self.current_site_id()
+        devices, _groups, _facts = self._repositories(site)
+        database = devices.database
+        with closing(database.connect_readonly()) as conn:
+            nodes = [dict(row) for row in conn.execute("SELECT * FROM rail_infra_node")]
+            sections = [
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT section_id FROM ap_extension_points "
+                    "WHERE belong_type='__base_section__' AND trim(section_id)<>''"
+                )
+            ]
+        node_options = [
+            DeviceMaintenanceOptionDTO(
+                value=str(row["node_uid"]),
+                label=str(row["official_name"] or row["node_uid"]),
+            )
+            for row in nodes
+        ]
+        return DeviceMaintenanceOptionsDTO(
+            revision=devices.base_revision(),
+            writable_fields=[
+                "name",
+                "system_name",
+                "primary_address",
+                "backup_address",
+                "mac_address",
+                "device_vendor",
+                "device_category",
+                "device_subcategory",
+                "login_protocol",
+                "remark",
+                "project_phase",
+                "work_scope_status",
+                "work_scope_reason",
+                "station_uid",
+                "section_uid",
+                "engineering_node_uid",
+                "service_station_uids",
+                "location",
+            ],
+            unsupported_fields=[
+                DeviceMaintenanceUnsupportedFieldDTO(
+                    field="device_model",
+                    message="设备型号来自采集事实，当前只读",
+                ),
+                DeviceMaintenanceUnsupportedFieldDTO(
+                    field="serial_number",
+                    message="序列号来自采集事实，当前只读",
+                ),
+                DeviceMaintenanceUnsupportedFieldDTO(
+                    field="line_uid",
+                    message="当前模型没有设备到线路的直接写入关系",
+                ),
+                DeviceMaintenanceUnsupportedFieldDTO(
+                    field="construction_project_uid",
+                    message="当前模型没有设备到建设项目的通用写入关系",
+                ),
+            ],
+            stations=node_options,
+            engineering_nodes=node_options,
+            service_stations=node_options,
+            sections=[
+                DeviceMaintenanceOptionDTO(value=value, label=value)
+                for value in sections
+            ],
+            work_statuses=[
+                DeviceMaintenanceOptionDTO(value="included", label="参与收集"),
+                DeviceMaintenanceOptionDTO(value="excluded", label="不参与收集"),
+            ],
+        )
+
+    def patch_device_maintenance(
+        self, device_uuid: str, payload: DeviceMaintenancePatchRequestDTO
+    ) -> DeviceMaintenanceResultItemDTO:
+        site = self.current_site_id()
+        devices, _groups, _facts = self._repositories(site)
+        device = self._require_device(devices, device_uuid)
+        patch, relations = self._split_maintenance_fields(
+            payload.fields,
+            allow_identity=True,
+            default_vendor=str(device.device_vendor or ""),
+        )
+        relation_repository = RailRelationshipRepository(self.paths)
+        batch_id = f"single-maintenance-{uuid.uuid4().hex}"
+
+        def write_relations(conn: sqlite3.Connection) -> None:
+            for index, relation in enumerate(relations):
+                relation_repository.apply_device_maintenance_relation(
+                    conn,
+                    site_id=site,
+                    device_uuid=device_uuid,
+                    relation_spec=relation,
+                    actor="local-desktop",
+                    idempotency_key=f"{batch_id}:{index}",
+                )
+
+        result = devices.apply_maintenance_patch(
+            device_uuid,
+            expected_revision=payload.base_revision,
+            patch=patch,
+            batch_id=batch_id,
+            site_id=site,
+            actor="local-desktop",
+            attempt=1,
+            relationship_writer=write_relations if relations else None,
+            audit_patch=dict(payload.fields),
+        )
+        return DeviceMaintenanceResultItemDTO(
+            device_uuid=device_uuid,
+            device_name=str(device.name or ""),
+            primary_address=str(device.primary_address or ""),
+            status="success",
+            message="设备档案已更新",
+            changes=self._maintenance_changes(result["before"], result["after"], relations),
+        )
+
+    def preview_batch_maintenance(
+        self, payload: DeviceMaintenancePreviewRequestDTO
+    ) -> DeviceMaintenancePreviewDTO:
+        site = self.current_site_id()
+        devices, _groups, _facts = self._repositories(site)
+        selected = sorted(self._unique_ids(payload.device_uuids))
+        base_revision = payload.base_revision or devices.base_revision()
+        if not payload.fields:
+            raise ValueError("至少选择一个可维护字段")
+        request = payload.model_dump(mode="json")
+        request["base_revision"] = base_revision
+        canonical = json.dumps(
+            {"site_id": site, **request},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        request_hash = hashlib.sha256(canonical.encode()).hexdigest()
+        items: list[dict[str, object]] = []
+        for device_uuid in selected:
+            device = self._require_device(devices, device_uuid)
+            patch, relations = self._split_maintenance_fields(
+                payload.fields,
+                allow_identity=False,
+                default_vendor=str(device.device_vendor or ""),
+            )
+            if not patch and not relations:
+                raise ValueError("至少选择一个可维护字段")
+            diff = devices.maintenance_preview(
+                [device_uuid],
+                expected_revision=base_revision,
+                patch=patch,
+            )[0]
+            before = dict(diff["before"])
+            after = dict(diff["after"])
+            changes = self._maintenance_changes(before, after, relations)
+            items.append(
+                {
+                    "device_uuid": str(diff["device_uuid"]),
+                    "device_name": str(diff["device_name"]),
+                    "primary_address": str(diff.get("primary_address") or ""),
+                    "project_phase": str(diff.get("project_phase") or "unspecified"),
+                    "work_scope_status": str(diff.get("work_scope_status") or "included"),
+                    "status": "pending" if any(change.changed for change in changes) else "skipped",
+                    "message": "待确认" if any(change.changed for change in changes) else "没有变化",
+                    "changes": [change.model_dump(mode="json") for change in changes],
+                    "patch": patch,
+                    "relations": relations,
+                    "attempt": 0,
+                }
+            )
+        batch_id = f"maintenance-{uuid.uuid4().hex}"
+        record = devices.create_maintenance_batch(
+            batch_id=batch_id,
+            site_id=site,
+            idempotency_key=request_hash,
+            request_hash=request_hash,
+            request=request,
+            patch={},
+            relationship={},
+            items=items,
+            base_revision=base_revision,
+            actor="local-desktop",
+        )
+        return self._maintenance_preview_dto(record)
+
+    def execute_batch_maintenance(
+        self, payload: DeviceMaintenanceExecuteRequestDTO
+    ) -> DeviceMaintenanceBatchResultDTO:
+        if not payload.explicit_confirmation:
+            raise DeviceMaintenanceConflictError("执行批量维护需要显式确认")
+        record = self._maintenance_record(payload.preview_id)
+        if str(record["base_revision"]) != payload.base_revision:
+            raise DeviceMaintenanceConflictError("预览版本与确认版本不一致")
+        return self._run_maintenance_batch(payload.preview_id, retry=False)
+
+    def retry_batch_maintenance(self, batch_id: str) -> DeviceMaintenanceBatchResultDTO:
+        return self._run_maintenance_batch(batch_id, retry=True)
+
+    def get_batch_maintenance(self, batch_id: str) -> DeviceMaintenanceBatchResultDTO:
+        return self._maintenance_result_dto(self._maintenance_record(batch_id))
+
+    def start_maintenance_result_export(self, batch_id: str) -> DeviceTaskReferenceDTO:
+        site = self.current_site_id()
+        record = self._maintenance_record(batch_id)
+        if str(record["status"]) in {"preview", "running"}:
+            raise DeviceMaintenanceConflictError("批量维护尚未完成，不能导出结果")
+        return self._start_managed_device_csv_export(
+            site=site,
+            job_type="table_csv",
+            task_type=MANAGED_DEVICE_MAINTENANCE_CSV_TASK_TYPE,
+            task_name=f"设备档案维护结果 · {site}",
+            preferred_name=(
+                f"{site}-设备档案维护结果-{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+            ),
+            job_payload={
+                "columns": [
+                    {"key": "batch_id", "title": "操作批次 ID"},
+                    {"key": "site_id", "title": "局点"},
+                    {"key": "device_uuid", "title": "设备 UUID"},
+                    {"key": "device_name", "title": "设备名称"},
+                    {"key": "primary_address", "title": "管理 IP"},
+                    {"key": "result", "title": "执行结果"},
+                    {"key": "failure_reason", "title": "失败原因"},
+                    {"key": "changes", "title": "字段差异"},
+                    {"key": "created_at", "title": "操作时间"},
+                    {"key": "finished_at", "title": "完成时间"},
+                ],
+                "source": {
+                    "type": "repository_query",
+                    "repository": "device_repository",
+                    "method": "maintenance_result_rows",
+                    "db_path": str(self.paths.site_db_path(site)),
+                    "filters": {"batch_id": batch_id},
+                },
+            },
+            start_failure_message="设备档案维护结果导出任务启动失败",
+            worker_failure_message="设备档案维护结果导出失败，请查看任务日志",
+            cancelled_message="设备档案维护结果导出已取消",
+        )
+
+    def _maintenance_record(self, batch_id: str) -> dict[str, object]:
+        site = self.current_site_id()
+        devices, _groups, _facts = self._repositories(site)
+        record = devices.get_maintenance_batch(batch_id)
+        if str(record["site_id"]) != site:
+            raise KeyError(batch_id)
+        return record
+
+    def _run_maintenance_batch(
+        self, batch_id: str, *, retry: bool
+    ) -> DeviceMaintenanceBatchResultDTO:
+        site = self.current_site_id()
+        devices, _groups, _facts = self._repositories(site)
+        relation_repository = RailRelationshipRepository(self.paths)
+        with self._mutation_lock:
+            record = self._maintenance_record(batch_id)
+            if not retry and str(record["status"]) in {
+                "completed",
+                "partial",
+                "failed",
+            }:
+                return self._maintenance_result_dto(record)
+
+            items = [dict(item) for item in list(record["items"])]
+            succeeded = devices.successful_maintenance_devices(batch_id)
+            for item in items:
+                if str(item["device_uuid"]) in succeeded:
+                    item["status"] = "success"
+            candidates = [
+                item
+                for item in items
+                if str(item.get("status")) == ("failed" if retry else "pending")
+            ]
+            if not candidates:
+                return self._maintenance_result_dto(record)
+
+            current_revision = str(record["current_revision"])
+            record = devices.update_maintenance_batch(
+                batch_id,
+                status="running",
+                items=items,
+                current_revision=current_revision,
+            )
+            for item in candidates:
+                device_uuid = str(item["device_uuid"])
+                attempt = int(item.get("attempt") or 0) + 1
+                patch = dict(item.get("patch") or {})
+                relations = [dict(value) for value in list(item.get("relations") or [])]
+                audit_patch = dict(record["request"].get("fields") or {})
+
+                def write_relations(conn: sqlite3.Connection) -> None:
+                    for index, relation in enumerate(relations):
+                        relation_repository.apply_device_maintenance_relation(
+                            conn,
+                            site_id=site,
+                            device_uuid=device_uuid,
+                            relation_spec=relation,
+                            actor="local-desktop",
+                            idempotency_key=f"{batch_id}:{device_uuid}:{attempt}:{index}",
+                        )
+
+                try:
+                    result = devices.apply_maintenance_patch(
+                        device_uuid,
+                        expected_revision=current_revision,
+                        patch=patch,
+                        batch_id=batch_id,
+                        site_id=site,
+                        actor="local-desktop",
+                        attempt=attempt,
+                        relationship_writer=write_relations if relations else None,
+                        audit_patch=audit_patch,
+                    )
+                    current_revision = str(result["base_revision"])
+                    item.update(status="success", message="维护成功", attempt=attempt)
+                except Exception as exc:
+                    item.update(
+                        status="failed",
+                        error_code=str(getattr(exc, "code", exc.__class__.__name__)),
+                        message=str(exc),
+                        attempt=attempt,
+                    )
+                record = devices.update_maintenance_batch(
+                    batch_id,
+                    status="running",
+                    items=items,
+                    current_revision=current_revision,
+                )
+            statuses = [str(item.get("status")) for item in items]
+            success_count = statuses.count("success")
+            failed_count = statuses.count("failed")
+            final_status = (
+                "completed"
+                if success_count == len(items)
+                else "partial"
+                if success_count
+                else "failed"
+                if failed_count
+                else "partial"
+            )
+            record = devices.update_maintenance_batch(
+                batch_id,
+                status=final_status,
+                items=items,
+                current_revision=current_revision,
+            )
+            return self._maintenance_result_dto(record)
+
+    @staticmethod
+    def _split_maintenance_fields(
+        fields: dict[str, object | None], *, allow_identity: bool, default_vendor: str = ""
+    ) -> tuple[dict[str, object | None], list[dict[str, object]]]:
+        unsupported = {
+            "device_model",
+            "model",
+            "serial_number",
+            "line_uid",
+            "construction_project_uid",
+        } & set(fields)
+        if unsupported:
+            raise DeviceMaintenanceNotSupportedError(
+                "字段没有可写数据 Authority: " + ", ".join(sorted(unsupported))
+            )
+        identity = {"name", "primary_address", "mac_address"} & set(fields)
+        if identity and not allow_identity:
+            raise DeviceMaintenanceNotSupportedError(
+                "通用批量维护不支持身份字段: " + ", ".join(sorted(identity))
+            )
+        patch: dict[str, object | None] = {}
+        if "collection_enabled" in fields:
+            collection_enabled = fields["collection_enabled"]
+            if not isinstance(collection_enabled, bool):
+                raise ValueError("参与收集必须是布尔值")
+            mapped_status = "included" if collection_enabled else "excluded"
+            if (
+                "work_scope_status" in fields
+                and str(fields["work_scope_status"]) != mapped_status
+            ):
+                raise ValueError("参与收集与参与范围状态设置冲突")
+            patch["work_scope_status"] = mapped_status
+        mapping = {
+            "login_protocol": "protocol",
+            "mac_address": "mac_address",
+        }
+        for name in (
+            "name",
+            "system_name",
+            "location",
+            "group_id",
+            "device_vendor",
+            "device_type",
+            "project_phase",
+            "work_scope_status",
+            "work_scope_reason",
+            "primary_address",
+            "backup_address",
+            "login_protocol",
+            "mac_address",
+            "remark",
+        ):
+            if name in fields:
+                patch[mapping.get(name, name)] = fields[name]
+        category = fields.get("device_category")
+        subcategory = fields.get("device_subcategory")
+        if category is not None or subcategory is not None:
+            if category is None or subcategory is None:
+                raise ValueError("设备大类和子类必须同时启用")
+            vendor = str(patch.get("device_vendor") or default_vendor).strip()
+            if not vendor:
+                raise ValueError("修改设备分类时必须明确厂商")
+            roles = writable_roles(vendor, str(category), str(subcategory))
+            requested_role = str(patch.get("device_type") or "")
+            if requested_role:
+                validate_classification_selection(
+                    vendor, str(category), str(subcategory), requested_role
+                )
+            elif len(roles) == 1:
+                patch["device_type"] = roles[0]
+            else:
+                raise ValueError("该设备分类需要明确选择设备类型")
+        relations: list[dict[str, object]] = []
+        node_fields = [
+            name for name in ("station_uid", "engineering_node_uid") if name in fields
+        ]
+        if len(node_fields) > 1:
+            raise ValueError("所属站点和工程节点不能在同一批次同时设置")
+        if node_fields:
+            target = str(fields[node_fields[0]] or "").strip()
+            relations.append(
+                {
+                    "relationship_type": "device_node",
+                    "action": "set",
+                    "stable_target_ids": [target] if target else [],
+                    "values": {},
+                }
+            )
+        if "section_uid" in fields:
+            target = str(fields["section_uid"] or "").strip()
+            relations.append(
+                {
+                    "relationship_type": "device_section",
+                    "action": "set",
+                    "stable_target_ids": [target] if target else [],
+                    "values": {},
+                }
+            )
+        service_stations = fields.get("service_station_uids")
+        if service_stations is not None:
+            if not isinstance(service_stations, list):
+                raise ValueError("工程服务站点必须是稳定 ID 列表")
+            relations.append(
+                {
+                    "relationship_type": "ac_service",
+                    "action": "set",
+                    "stable_target_ids": [
+                        str(value) for value in service_stations if str(value).strip()
+                    ],
+                    "values": {},
+                }
+            )
+        known = {
+            "name", "system_name", "location", "group_id", "device_vendor",
+            "device_type", "device_category", "device_subcategory", "project_phase",
+            "work_scope_status", "work_scope_reason", "primary_address", "backup_address",
+            "login_protocol", "mac_address", "remark", "station_uid", "section_uid",
+            "engineering_node_uid", "service_station_uids",
+            "collection_enabled",
+        }
+        unknown = sorted(set(fields) - known - unsupported)
+        if unknown:
+            raise DeviceMaintenanceNotSupportedError(
+                "不支持维护字段: " + ", ".join(unknown)
+            )
+        return patch, relations
+
+    @staticmethod
+    def _maintenance_changes(
+        before: dict[str, object],
+        after: dict[str, object],
+        relations: list[dict[str, object]],
+    ) -> list[DeviceMaintenanceChangeDTO]:
+        labels = {
+            "name": "设备名称", "system_name": "系统名称", "primary_address": "管理 IP",
+            "backup_address": "备用地址", "mac_address": "MAC 地址", "device_vendor": "厂商",
+            "device_type": "设备类型", "project_phase": "建设阶段",
+            "work_scope_status": "参与收集", "work_scope_reason": "不参与原因",
+            "location": "安装位置", "protocol": "登录协议", "remark": "备注",
+        }
+        changes = [
+            DeviceMaintenanceChangeDTO(
+                field=field,
+                label=labels.get(field, field),
+                before=value,
+                after=after.get(field),
+                changed=value != after.get(field),
+            )
+            for field, value in before.items()
+        ]
+        changes.extend(
+            DeviceMaintenanceChangeDTO(
+                field=str(relation["relationship_type"]),
+                label="工程关联",
+                before=None,
+                after=relation.get("stable_target_ids", relation.get("stable_target_id")),
+                changed=True,
+            )
+            for relation in relations
+        )
+        return changes
+
+    @staticmethod
+    def _maintenance_preview_dto(record: dict[str, object]) -> DeviceMaintenancePreviewDTO:
+        items = [
+            DeviceMaintenancePreviewItemDTO.model_validate(
+                {key: value for key, value in dict(item).items() if key not in {"patch", "relations", "attempt"}}
+            )
+            for item in record["items"]
+        ]
+        return DeviceMaintenancePreviewDTO(
+            preview_id=str(record["batch_id"]),
+            batch_id=str(record["batch_id"]),
+            base_revision=str(record["base_revision"]),
+            selected_count=len(items),
+            changed_count=sum(item.status == "pending" for item in items),
+            skipped_count=sum(item.status == "skipped" for item in items),
+            items=items,
+        )
+
+    @staticmethod
+    def _maintenance_result_dto(record: dict[str, object]) -> DeviceMaintenanceBatchResultDTO:
+        items = [
+            DeviceMaintenanceResultItemDTO(
+                device_uuid=str(item["device_uuid"]),
+                device_name=str(item.get("device_name") or ""),
+                primary_address=str(item.get("primary_address") or ""),
+                status=str(item.get("status")) if str(item.get("status")) in {"success", "failed", "skipped"} else "failed",
+                message=str(item.get("message") or ""),
+                changes=[DeviceMaintenanceChangeDTO.model_validate(change) for change in item.get("changes", [])],
+            )
+            for item in record["items"]
+        ]
+        success = sum(item.status == "success" for item in items)
+        failed = sum(item.status == "failed" for item in items)
+        skipped = sum(item.status == "skipped" for item in items)
+        status_value = "completed" if failed == 0 else "partial_failure" if success else "failed"
+        return DeviceMaintenanceBatchResultDTO(
+            batch_id=str(record["batch_id"]),
+            audit_batch_id=str(record["batch_id"]),
+            status=status_value,
+            success=success,
+            failed=failed,
+            skipped=skipped,
+            items=items,
+            created_at=str(record["created_at"]),
+            finished_at=str(record["updated_at"]),
+        )
+
     def duplicate_device(self, device_uuid: str) -> DeviceWriteDTO:
         site = self.current_site_id()
         device_repository, group_repository, _facts = self._repositories(site)
@@ -1015,10 +1637,101 @@ class DeviceManagementWebService:
     def issue_delete_token(
         self, payload: DeviceDeletionTokenRequestDTO
     ) -> DeviceDeletionTokenDTO:
-        raise AssetDeletionBlockedError()
+        site = self.current_site_id()
+        devices, _groups, _facts = self._repositories(site)
+        selected = sorted(self._unique_ids(payload.device_uuids))
+        preview = devices.deletion_preview(selected)
+        preview_items: list[DeviceDeletePreviewDTO] = []
+        totals = DeviceDeleteHistoryCountsDTO()
+        for raw in list(preview.get("items") or []):
+            item = dict(raw)
+            repository_counts = dict(item.get("history_counts") or {})
+            task_counts = self._task_history_counts(site, str(item["device_uuid"]))
+            counts = DeviceDeleteHistoryCountsDTO(
+                tasks=task_counts["tasks"],
+                task_logs=task_counts["task_logs"],
+                config_backups=int(repository_counts.get("config_backups") or 0),
+                audit_records=int(repository_counts.get("audit_records") or 0),
+            )
+            totals.tasks += counts.tasks
+            totals.task_logs += counts.task_logs
+            totals.config_backups += counts.config_backups
+            totals.audit_records += counts.audit_records
+            preview_items.append(
+                DeviceDeletePreviewDTO(
+                    device_uuid=str(item["device_uuid"]),
+                    name=str(item.get("name") or ""),
+                    primary_address=str(item.get("primary_address") or ""),
+                    history_counts=counts,
+                )
+            )
+        token = secrets.token_urlsafe(32)
+        expires = datetime.now(UTC) + timedelta(seconds=DEVICE_DELETE_TOKEN_TTL_SECONDS)
+        with self._mutation_lock:
+            self._delete_tokens[token] = {
+                "site": site,
+                "device_uuids": tuple(selected),
+                "base_revision": str(preview["base_revision"]),
+                "expires": expires.timestamp(),
+                "result": None,
+            }
+            while len(self._delete_tokens) > 500:
+                self._delete_tokens.pop(next(iter(self._delete_tokens)))
+        return DeviceDeletionTokenDTO(
+            confirmation_token=token,
+            device_uuids=selected,
+            expires_at=expires.isoformat(),
+            devices=preview_items,
+            history_counts=totals,
+        )
 
     def delete_devices(self, payload: DeviceDeleteRequestDTO) -> DeviceDeleteDTO:
-        raise AssetDeletionBlockedError()
+        site = self.current_site_id()
+        selected = sorted(self._unique_ids(payload.device_uuids))
+        token = str(payload.confirmation_token or "")
+        with self._mutation_lock:
+            confirmation = self._delete_tokens.get(token)
+            if not confirmation:
+                raise DeviceDeletionConflictError("设备删除确认令牌无效或已使用")
+            if (
+                confirmation.get("site") != site
+                or tuple(confirmation.get("device_uuids") or ()) != tuple(selected)
+            ):
+                raise DeviceDeletionConflictError("设备删除确认令牌与当前局点或设备集合不匹配")
+            cached = confirmation.get("result")
+            if isinstance(cached, DeviceDeleteDTO):
+                return cached
+            if float(confirmation.get("expires") or 0) < datetime.now(UTC).timestamp():
+                self._delete_tokens.pop(token, None)
+                raise DeviceDeletionConflictError("设备删除确认令牌已过期")
+            devices, _groups, _facts = self._repositories(site)
+            try:
+                deleted = devices.delete_many_by_uuid(
+                    selected,
+                    expected_revision=str(confirmation["base_revision"]),
+                    deleted_by="local-desktop",
+                    site_id=site,
+                )
+            except DeviceDeletionConflictError:
+                self._delete_tokens.pop(token, None)
+                raise
+            results = [
+                DeviceDeleteResultItemDTO(
+                    device_uuid=str(item.get("device_uuid") or ""),
+                    name=str(item.get("device_name") or ""),
+                    primary_address=str(item.get("primary_address") or ""),
+                    status="deleted",
+                    message="设备主体已删除，历史记录已保留",
+                )
+                for item in list(deleted.get("items") or [])
+            ]
+            response = DeviceDeleteDTO(
+                deleted=int(deleted.get("deleted") or 0),
+                device_uuids=[str(value) for value in deleted.get("device_uuids") or []],
+                results=results,
+            )
+            confirmation["result"] = response
+            return response
 
     def deletion_preflight(self, payload):
         from netconsole.services.asset_deletion_preflight import AssetDeletionPreflightService
@@ -2400,6 +3113,29 @@ class DeviceManagementWebService:
             raise ValueError("至少选择一台设备")
         return result
 
+    def _task_history_counts(self, site: str, device_uuid: str) -> dict[str, int]:
+        repository = self.task_service.repository(site)
+        uri = f"{repository.db_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as connection:
+            predicate = (
+                "(s.device = ? OR instr(',' || replace(s.device, ' ', '') || ',', "
+                "',' || ? || ',') > 0)"
+            )
+            params = (device_uuid, device_uuid)
+            tasks = int(
+                connection.execute(
+                    f"SELECT COUNT(*) FROM task_snapshots s WHERE {predicate}", params
+                ).fetchone()[0]
+            )
+            logs = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM task_events e JOIN task_snapshots s "
+                    f"ON s.task_id=e.task_id WHERE {predicate}",
+                    params,
+                ).fetchone()[0]
+            )
+        return {"tasks": tasks, "task_logs": logs}
+
     @staticmethod
     def _file_sha256(path: Path) -> str:
         digest = hashlib.sha256()
@@ -3092,6 +3828,7 @@ class DeviceManagementWebService:
             DEVICE_CONNECTION_TEST_TASK_TYPE: "connection_test",
             MANAGED_DEVICE_CSV_TASK_TYPE: "export_csv",
             MANAGED_DEVICE_TEMPLATE_CSV_TASK_TYPE: "export_template",
+            MANAGED_DEVICE_MAINTENANCE_CSV_TASK_TYPE: "export_maintenance_results",
         }
         artifact_id = str(result.get("artifact_id") or spec.get("artifact_id") or "")
         sha256 = str(result.get("sha256") or "")
@@ -4005,6 +4742,17 @@ class DeviceManagementWebService:
             device_type=str(device.device_type or ""),
             device_model=device_model,
             model=device_model,
+            serial_number=str((fact or {}).get("serial_number") or ""),
+            mac_address=str((fact or {}).get("mac_address") or device.mac_address or ""),
+            login_protocol="/".join(
+                protocol
+                for protocol, enabled in (
+                    ("SSH", bool(device.ssh_enabled)),
+                    ("TELNET", bool(device.telnet_enabled)),
+                )
+                if enabled
+            ) or str(device.protocol or ""),
+            remark=str(device.remark or ""),
             project_phase=str(device.project_phase or "unspecified"),
             work_scope_status=str(device.work_scope_status or "included"),
             work_scope_reason=str(device.work_scope_reason or ""),
@@ -4072,7 +4820,6 @@ class DeviceManagementWebService:
         return DeviceDetailItemDTO(
             **list_item.model_dump(),
             location=str(device.location or ""),
-            mac_address=str(device.mac_address or ""),
             https_port=int(device.https_port) if device.https_port else None,
             web_url=build_https_url(device.primary_address, https_port) or "",
             ssh_username=str(device.ssh_username or device.username or ""),
@@ -4097,7 +4844,6 @@ class DeviceManagementWebService:
             tunnel1_secret_configured=bool(device.tunnel1_password),
             tunnel2_secret_configured=bool(device.tunnel2_password),
             snmp_ro_secret_configured=bool(device.snmp_ro_community),
-            remark=str(device.remark or ""),
             created_at=str(device.created_at or ""),
         )
 

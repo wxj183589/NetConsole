@@ -94,6 +94,10 @@ export interface DeviceListItem {
   device_type: string
   device_model: string
   model?: string
+  serial_number: string
+  mac_address: string
+  login_protocol: string
+  remark: string
   project_phase: ProjectPhase
   work_scope_status: WorkScopeStatus
   work_scope_reason: string
@@ -671,6 +675,127 @@ export interface DeviceEditProfileResponse extends DeviceWriteRequest {
   credential_source: 'local_database' | 'imported_reference' | 'none'
   credential_error_code: string
   credential_message: string
+  base_revision?: string
+  line_uid?: string
+  station_uid?: string
+  section_uid?: string
+  engineering_node_uid?: string
+  construction_project_uid?: string
+  service_station_uids?: string[]
+}
+
+export type DeviceMaintenanceField =
+  | 'name'
+  | 'system_name'
+  | 'primary_address'
+  | 'backup_address'
+  | 'mac_address'
+  | 'device_vendor'
+  | 'device_category'
+  | 'device_subcategory'
+  | 'login_protocol'
+  | 'remark'
+  | 'project_phase'
+  | 'work_scope_status'
+  | 'work_scope_reason'
+  | 'line_uid'
+  | 'station_uid'
+  | 'section_uid'
+  | 'engineering_node_uid'
+  | 'construction_project_uid'
+  | 'service_station_uids'
+  | 'location'
+
+export interface DeviceMaintenanceOption {
+  value: string
+  label: string
+  parent_value?: string
+}
+
+export interface DeviceMaintenanceOptions {
+  revision: string
+  writable_fields: DeviceMaintenanceField[]
+  unsupported_fields: Array<{
+    field: DeviceMaintenanceField
+    reason_code: string
+    message: string
+  }>
+  lines: DeviceMaintenanceOption[]
+  stations: DeviceMaintenanceOption[]
+  sections: DeviceMaintenanceOption[]
+  engineering_nodes: DeviceMaintenanceOption[]
+  construction_projects: DeviceMaintenanceOption[]
+  service_stations: DeviceMaintenanceOption[]
+  work_statuses: DeviceMaintenanceOption[]
+}
+
+export interface DeviceMaintenancePatchRequest {
+  base_revision: string
+  fields: Partial<Record<DeviceMaintenanceField, unknown>>
+  reason?: string
+}
+
+export interface DeviceMaintenanceRequest {
+  device_uuids: string[]
+  fields: Partial<Record<DeviceMaintenanceField, unknown>>
+  reason?: string
+  base_revision?: string
+}
+
+export interface DeviceMaintenanceChange {
+  field: DeviceMaintenanceField
+  label: string
+  before: unknown
+  after: unknown
+  changed: boolean
+}
+
+export interface DeviceMaintenancePreviewItem {
+  device_uuid: string
+  device_name: string
+  primary_address: string
+  project_phase: ProjectPhase
+  work_scope_status: WorkScopeStatus
+  changes: DeviceMaintenanceChange[]
+  status: 'pending' | 'skipped' | 'invalid'
+  message: string
+}
+
+export interface DeviceMaintenancePreview {
+  preview_id: string
+  batch_id: string
+  base_revision: string
+  selected_count: number
+  changed_count: number
+  skipped_count: number
+  items: DeviceMaintenancePreviewItem[]
+}
+
+export interface DeviceMaintenanceResultItem {
+  device_uuid: string
+  device_name: string
+  primary_address: string
+  status: 'success' | 'failed' | 'skipped'
+  message: string
+  changes: DeviceMaintenanceChange[]
+}
+
+export interface DeviceMaintenanceBatchResult {
+  batch_id: string
+  audit_batch_id: string
+  status: 'completed' | 'partial_failure' | 'failed'
+  success: number
+  failed: number
+  skipped: number
+  items: DeviceMaintenanceResultItem[]
+  created_at: string
+  finished_at: string
+}
+
+export interface DeviceMaintenanceExecuteRequest {
+  preview_id: string
+  base_revision: string
+  explicit_confirmation: true
 }
 
 export interface DeviceFormConnectionTestRequest extends DeviceWriteRequest {
@@ -1006,6 +1131,36 @@ export interface DeviceDeleteToken {
   confirmation_token: string
   device_uuids: string[]
   expires_at: string
+  devices?: DeviceDeletePreview[]
+  history_counts?: DeviceDeleteHistoryCounts
+}
+
+export interface DeviceDeleteHistoryCounts {
+  tasks: number
+  task_logs: number
+  config_backups: number
+  audit_records: number
+}
+
+export interface DeviceDeletePreview {
+  device_uuid: string
+  name: string
+  primary_address: string
+  history_counts?: Partial<DeviceDeleteHistoryCounts>
+}
+
+export interface DeviceDeleteResultItem {
+  device_uuid: string
+  name?: string
+  primary_address?: string
+  status: 'deleted' | 'already_deleted' | 'failed'
+  message?: string
+}
+
+export interface DeviceDeleteResult {
+  deleted: number
+  device_uuids: string[]
+  results?: DeviceDeleteResultItem[]
 }
 
 export interface DeviceExternalTerminalAction {

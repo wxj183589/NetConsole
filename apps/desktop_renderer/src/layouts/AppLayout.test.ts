@@ -37,10 +37,15 @@ describe('App layout foundation', () => {
   })
 
   it('keeps navigation shortcuts in a floating module menu', () => {
-    expect(source).toContain('netconsole.workspace.favorites')
+    expect(source).not.toContain('netconsole.workspace.favorites')
     expect(source).not.toContain('netconsole.web.sidebar')
-    expect(source).toContain("sessionStorage.setItem('netconsole.workspace.recent'")
+    expect(source).not.toContain('netconsole.workspace.recent')
     expect(sidebar).toContain('.app-menu .el-menu-item')
+    expect(sidebar).not.toContain('搜索当前模块')
+    expect(sidebar).not.toContain('最近访问')
+    expect(sidebar).not.toContain('收藏页面')
+    expect(sidebar).not.toContain('StarFilled')
+    expect(source).toContain('width: min(216px')
     expect(source).toMatch(/\.shell-body > \.module-sidebar \{ position: absolute/)
     expect(source).toContain('v-if="openedModule"')
     expect(styles).toContain('@media (max-width: 850px)')

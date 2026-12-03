@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { getBatchRefresh, getDeviceDetailSection, getDeviceEditProfile, getDeviceInterfaceDetail, getDeviceOverview, getDeviceTerminalPreflight, listDevices, previewDeviceImport } from './deviceManagement'
+import { executeDeviceMaintenance, getBatchRefresh, getDeviceDetailSection, getDeviceEditProfile, getDeviceInterfaceDetail, getDeviceMaintenanceOptions, getDeviceOverview, getDeviceTerminalPreflight, listDevices, patchDeviceMaintenance, previewDeviceImport, previewDeviceMaintenance, retryDeviceMaintenance } from './deviceManagement'
 
 describe('device detail API client', () => {
   afterEach(() => vi.unstubAllGlobals())
@@ -77,6 +77,31 @@ describe('device detail API client', () => {
       expect.objectContaining({ credentials: 'same-origin', signal: expect.any(AbortSignal) }),
     )
     expect(fetchMock.mock.calls[0][1].signal).not.toBe(controller.signal)
+  })
+
+  it('uses preview-confirm-execute endpoints for archive batch maintenance', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await getDeviceMaintenanceOptions()
+    await patchDeviceMaintenance('device/1', { base_revision: '6', fields: { name: '交换机 01' } })
+    await previewDeviceMaintenance({ device_uuids: ['device-1'], fields: { project_phase: 'phase_2' } })
+    await executeDeviceMaintenance({ preview_id: 'preview/1', base_revision: '7', explicit_confirmation: true })
+    await retryDeviceMaintenance('batch/1')
+
+    expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
+      '/api/device-management/devices/maintenance-options',
+      '/api/device-management/devices/device%2F1/maintenance',
+      '/api/device-management/devices/batch-maintenance/preview',
+      '/api/device-management/devices/batch-maintenance/execute',
+      '/api/device-management/devices/batch-maintenance/batch%2F1/retry',
+    ])
+    expect(fetchMock.mock.calls[1][1]).toEqual(expect.objectContaining({
+      method: 'PATCH', body: JSON.stringify({ base_revision: '6', fields: { name: '交换机 01' } }),
+    }))
+    expect(fetchMock.mock.calls[2][1]).toEqual(expect.objectContaining({
+      method: 'POST', body: JSON.stringify({ device_uuids: ['device-1'], fields: { project_phase: 'phase_2' } }),
+    }))
   })
 
   it('keeps optical severity and task status transport enums separate', async () => {

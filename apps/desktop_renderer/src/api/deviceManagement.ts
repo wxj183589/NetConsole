@@ -3,6 +3,7 @@ import type {
   DeviceConnectionProtocol,
   DeviceConnectionTest,
   DeviceCredentialReveal,
+  DeviceDeleteResult,
   DeviceDeleteToken,
   DeviceDetailResponse,
   DeviceDetailHistoryPage,
@@ -27,6 +28,13 @@ import type {
   DeviceRecentChangeCounts,
   DeviceOverviewResponse,
   DeviceListQuery,
+  DeviceMaintenanceBatchResult,
+  DeviceMaintenanceExecuteRequest,
+  DeviceMaintenanceOptions,
+  DeviceMaintenancePatchRequest,
+  DeviceMaintenancePreview,
+  DeviceMaintenanceRequest,
+  DeviceMaintenanceResultItem,
   DeviceClassificationUpdateRequest,
   DeviceClassificationUpdateResponse,
   DevicePage,
@@ -57,6 +65,13 @@ export function listDevices(query: DeviceListQuery = {}, signal?: AbortSignal): 
 
 export function getDevice(deviceUuid: string): Promise<DeviceDetailResponse> {
   return apiRequest<DeviceDetailResponse>(`/api/device-management/devices/${encodeURIComponent(deviceUuid)}`)
+}
+
+export function startDeviceMaintenanceResultExport(batchId: string): Promise<DeviceTaskReference> {
+  return apiRequest<DeviceTaskReference>(
+    `/api/device-management/devices/batch-maintenance/${encodeURIComponent(batchId)}/export`,
+    { method: 'POST' },
+  )
 }
 
 export function getDeviceEditProfile(deviceUuid: string, signal?: AbortSignal): Promise<DeviceEditProfileResponse> {
@@ -174,6 +189,47 @@ export function updateDevice(deviceUuid: string, payload: DeviceWriteRequest): P
   return apiRequest<DeviceWriteResponse>(`/api/device-management/devices/${encodeURIComponent(deviceUuid)}`, { method: 'PUT', body: JSON.stringify(payload) })
 }
 
+export function getDeviceMaintenanceOptions(signal?: AbortSignal): Promise<DeviceMaintenanceOptions> {
+  return apiRequest<DeviceMaintenanceOptions>(
+    '/api/device-management/devices/maintenance-options',
+    signal ? { signal } : undefined,
+  )
+}
+
+export function patchDeviceMaintenance(deviceUuid: string, payload: DeviceMaintenancePatchRequest): Promise<DeviceMaintenanceResultItem> {
+  return apiRequest<DeviceMaintenanceResultItem>(
+    `/api/device-management/devices/${encodeURIComponent(deviceUuid)}/maintenance`,
+    { method: 'PATCH', body: JSON.stringify(payload) },
+  )
+}
+
+export function previewDeviceMaintenance(payload: DeviceMaintenanceRequest): Promise<DeviceMaintenancePreview> {
+  return apiRequest<DeviceMaintenancePreview>('/api/device-management/devices/batch-maintenance/preview', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function executeDeviceMaintenance(payload: DeviceMaintenanceExecuteRequest): Promise<DeviceMaintenanceBatchResult> {
+  return apiRequest<DeviceMaintenanceBatchResult>('/api/device-management/devices/batch-maintenance/execute', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function retryDeviceMaintenance(batchId: string): Promise<DeviceMaintenanceBatchResult> {
+  return apiRequest<DeviceMaintenanceBatchResult>(
+    `/api/device-management/devices/batch-maintenance/${encodeURIComponent(batchId)}/retry`,
+    { method: 'POST' },
+  )
+}
+
+export function getDeviceMaintenanceBatch(batchId: string): Promise<DeviceMaintenanceBatchResult> {
+  return apiRequest<DeviceMaintenanceBatchResult>(
+    `/api/device-management/devices/batch-maintenance/${encodeURIComponent(batchId)}`,
+  )
+}
+
 export function duplicateDevice(deviceUuid: string): Promise<DeviceWriteResponse> {
   return apiRequest<DeviceWriteResponse>(`/api/device-management/devices/${encodeURIComponent(deviceUuid)}/duplicate`, { method: 'POST' })
 }
@@ -205,8 +261,8 @@ export function issueDeviceDeleteToken(deviceUuids: string[]): Promise<DeviceDel
   return apiRequest<DeviceDeleteToken>('/api/device-management/devices/delete-confirmation', { method: 'POST', body: JSON.stringify({ device_uuids: deviceUuids }) })
 }
 
-export function deleteDevices(deviceUuids: string[], confirmationToken: string): Promise<{ deleted: number; device_uuids: string[] }> {
-  return apiRequest<{ deleted: number; device_uuids: string[] }>('/api/device-management/devices/batch-delete', { method: 'POST', body: JSON.stringify({ device_uuids: deviceUuids, confirmation_token: confirmationToken }) })
+export function deleteDevices(deviceUuids: string[], confirmationToken: string): Promise<DeviceDeleteResult> {
+  return apiRequest<DeviceDeleteResult>('/api/device-management/devices/batch-delete', { method: 'POST', body: JSON.stringify({ device_uuids: deviceUuids, confirmation_token: confirmationToken }) })
 }
 
 export function startBatchRefreshDetails(deviceUuids: string[]): Promise<DeviceTaskBatch> {

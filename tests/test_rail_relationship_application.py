@@ -378,7 +378,10 @@ def test_mr_replacement_preserves_intervals_asset_and_current_query(tmp_path):
             ).fetchone()[0]
             == 2
         )
-        with pytest.raises(sqlite3.IntegrityError, match="RELATION_HISTORY_PROTECTED"):
+        # Direct SQL still cannot bypass the current relationship FK. The
+        # confirmed device-deletion transaction snapshots and removes current
+        # relationships before deleting the inventory owner.
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
             conn.execute("DELETE FROM devices WHERE device_uuid='mr-01-ct'")
     assert service.list_history("demo", entity_uid="mr-01-ct").total == 2
 
@@ -662,8 +665,13 @@ def test_phase1_additive_migration_is_idempotent_and_rolls_back_on_failure(
             conn.execute(
                 "SELECT value FROM schema_metadata WHERE key='rail_infrastructure_schema_version'"
             ).fetchone()[0]
-            == "2"
+                == "3"
         )
+        backup_dir = db_path.parent.parent / "files" / "backups" / "database-migrations"
+        backups = list(backup_dir.glob("*before-device-deletion-policy-*.sqlite"))
+        assert backups
+        with sqlite3.connect(backups[0]) as backup:
+            assert backup.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
 
 def test_relationship_revision_refreshes_ground_without_rewriting_archives(tmp_path):

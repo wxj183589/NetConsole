@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { Menu as MenuIcon } from '@element-plus/icons-vue'
 import GlobalNavigationRail from './GlobalNavigationRail.vue'
@@ -49,8 +49,6 @@ const serverBuildWarningPresent = ref(Boolean(document.querySelector('[data-netc
 const railVisible = ref(true)
 const openedModuleId = ref('')
 let moduleTrigger: HTMLElement | undefined
-const favorites = ref(readPaths('favorites'))
-const recent = ref(readPaths('recent'))
 let removeTraySiteSwitchListener: (() => void) | undefined
 let removeRuntimeStatusListener: (() => void) | undefined
 let backendHealthGeneration = 0
@@ -68,18 +66,6 @@ const frontendMismatch = computed(() => (
   && !serverBuildWarningPresent.value
   && (!frontendMetaLoaded.value || !frontendBuildId.value || frontendBuildId.value !== backendBuildId.value)
 ))
-
-function readPaths(key: string): string[] {
-  try {
-    const value: unknown = JSON.parse(sessionStorage.getItem('netconsole.workspace.' + key) || '[]')
-    return Array.isArray(value) ? value.filter(path => typeof path === 'string') : []
-  } catch { return [] }
-}
-
-function toggleFavorite(path: string): void {
-  favorites.value = favorites.value.includes(path) ? favorites.value.filter(value => value !== path) : [...favorites.value, path]
-  sessionStorage.setItem('netconsole.workspace.favorites', JSON.stringify(favorites.value))
-}
 
 function closeModuleMenu(restoreFocus = true): void {
   if (!openedModuleId.value) return
@@ -158,17 +144,6 @@ async function handleTraySiteSwitchRequested(siteId: string): Promise<void> {
   }
 }
 
-watch(
-  () => route.meta.navigationId,
-  () => {
-    const path = activeNavigation.value?.route_path
-    if (!path) return
-    recent.value = [path, ...recent.value.filter(value => value !== path)].slice(0, 30)
-    sessionStorage.setItem('netconsole.workspace.recent', JSON.stringify(recent.value))
-  },
-  { immediate: true },
-)
-
 onMounted(async () => {
   window.addEventListener('resize', updateViewport)
   window.addEventListener('keydown', dismissModuleMenu)
@@ -231,8 +206,7 @@ onBeforeUnmount(() => {
       <button v-if="openedModule" class="module-menu-dismiss" type="button" tabindex="-1"
         aria-label="关闭模块导航" @click="closeModuleMenu()" />
       <ModuleSidebar v-if="openedModule" id="module-navigation" :module="openedModule"
-        :active="activeMenu" :favorites="favorites" :recent="recent" @select="selectNavigation"
-        @favorite="toggleFavorite" @hide="closeModuleMenu()" />
+        :active="activeMenu" @select="selectNavigation" @hide="closeModuleMenu()" />
       <main class="app-main">
         <el-alert v-if="frontendMismatch" class="frontend-build-warning" :title="t('shell.build_mismatch', BUILD_MISMATCH_MESSAGE)" type="warning" show-icon :closable="false" />
         <AppRouteView />
@@ -252,7 +226,7 @@ onBeforeUnmount(() => {
 .app-shell { --nc-workspace-rail-width: var(--nc-shell-sidebar-collapsed-width); height: 100dvh; display: flex; flex-direction: column; overflow: hidden; background: var(--nc-bg-app); color: var(--nc-text-primary); }
 .shell-body { display: flex; flex: 1; min-width: 0; min-height: 0; position: relative; }
 .module-menu-dismiss { position: absolute; inset: 0 0 0 var(--nc-workspace-rail-width); z-index: 19; border: 0; background: transparent; }
-.shell-body > .module-sidebar { position: absolute; inset-block-start: 8px; inset-inline-start: calc(var(--nc-workspace-rail-width) + 4px); z-index: 20; width: min(240px, calc(100% - var(--nc-workspace-rail-width) - 12px)); max-height: calc(100% - 16px); border: 1px solid var(--nc-border-light); border-radius: var(--nc-radius-base); box-shadow: var(--el-box-shadow-light); }
+.shell-body > .module-sidebar { position: absolute; inset-block-start: 8px; inset-inline-start: calc(var(--nc-workspace-rail-width) + 4px); z-index: 20; width: min(216px, calc(100% - var(--nc-workspace-rail-width) - 12px)); max-height: calc(100% - 16px); border: 1px solid var(--nc-border-light); border-radius: var(--nc-radius-base); box-shadow: var(--el-box-shadow-light); }
 .workspace-title-bar { display: flex; flex: 0 0 44px; align-items: stretch; background: var(--nc-bg-header); border-bottom: 1px solid var(--nc-border-light); }
 .workspace-title-bar.native-overlay {
   height: env(titlebar-area-height, 44px);
