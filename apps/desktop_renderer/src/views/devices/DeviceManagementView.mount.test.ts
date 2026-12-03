@@ -1,8 +1,10 @@
 // @vitest-environment happy-dom
 
 import { defineComponent, h, reactive, useAttrs, type Component, type VNode } from 'vue'
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+enableAutoUnmount(afterEach)
 
 const mocks = vi.hoisted(() => ({
   listDevices: vi.fn(),
@@ -691,7 +693,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(role.text()).toContain('AC')
     expect(role.text()).toContain('Cloud-AP')
     expect(role.text()).toContain('FAT-AP')
-    wrapper.unmount()
   })
 
   it('rehydrates the existing classification when editing a device', async () => {
@@ -700,7 +701,6 @@ describe('DeviceManagementView mounted interactions', () => {
 
     expect(wrapper.findComponent({ name: 'ElCascaderStub' }).props('modelValue')).toEqual(['H3C', 'NETWORK', 'WIRELESS'])
     expect((wrapper.get('select[data-testid="device-role"]').element as HTMLSelectElement).value).toBe('AC')
-    wrapper.unmount()
   })
 
   it('shows server group totals independently of the current page', async () => {
@@ -744,7 +744,6 @@ describe('DeviceManagementView mounted interactions', () => {
       device_category_values: ['NETWORK'],
       device_subcategory_values: ['SWITCH'],
     }), expect.any(AbortSignal))
-    wrapper.unmount()
   })
 
   it('clears the old inventory on site switch and ignores its late response', async () => {
@@ -770,7 +769,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(wrapper.findComponent(tableStub).props('data')).toEqual([
       expect.objectContaining({ device_uuid: 'device-b', name: 'Site B' }),
     ])
-    wrapper.unmount()
   })
 
   it('ignores a stale response after switching group', async () => {
@@ -826,7 +824,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(wrapper.text()).toContain('系统运行时间')
     expect(wrapper.text()).toContain('3 days')
     expect(testButton!.attributes('disabled')).toBeUndefined()
-    wrapper.unmount()
   })
 
   it('shows a failed health check separately from a successful connection', async () => {
@@ -849,7 +846,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(wrapper.text()).toContain('连接成功 1')
     expect(wrapper.text()).toContain('健康失败 1')
     expect(wrapper.get('[data-testid="health-status-cells"]').text()).toBe('失败')
-    wrapper.unmount()
   })
 
   it('cancels an active merged check and clears the submitting state on a terminal response', async () => {
@@ -868,7 +864,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(wrapper.text()).toContain('已取消')
     expect(wrapper.findAll('button').find((button) => button.text() === '取消')).toBeUndefined()
     expect(testButton!.attributes('disabled')).toBeUndefined()
-    wrapper.unmount()
   })
 
   it('queries and exports the same WPS multi-select group and connection-status filters', async () => {
@@ -902,7 +897,6 @@ describe('DeviceManagementView mounted interactions', () => {
       work_scope_status_values: ['included'],
       export_scope: 'filtered_all',
     }))
-    wrapper.unmount()
   })
 
   it('keeps engineering work scope out of the device asset maintenance menu', async () => {
@@ -914,7 +908,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(button).toBeUndefined()
     expect(wrapper.text()).not.toContain('投运状态')
     expect(wrapper.text()).not.toContain('暂停使用')
-    wrapper.unmount()
   })
 
   it('shows the structured database message without rendering an empty result', async () => {
@@ -928,7 +921,6 @@ describe('DeviceManagementView mounted interactions', () => {
       '设备数据库升级未完成，请重启后端或查看数据库迁移日志。',
     )
     expect(wrapper.find('.device-table-host .el-empty').exists()).toBe(false)
-    wrapper.unmount()
   })
 
   it.each([
@@ -954,7 +946,6 @@ describe('DeviceManagementView mounted interactions', () => {
 
     expect(wrapper.get('.state-alert').attributes('title')).toBe(message)
     expect(wrapper.find('.device-table-host .el-empty').exists()).toBe(false)
-    wrapper.unmount()
   })
 
   it('provides only the supported device actions through the shared typed context menu', async () => {
@@ -989,7 +980,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(mocks.messages.info).toHaveBeenCalledTimes(2)
 
     expect(items.some((item) => item.key.startsWith('copy-'))).toBe(false)
-    wrapper.unmount()
   })
 
   it('preflights and launches a context-menu terminal target once through the shared launcher', async () => {
@@ -1016,7 +1006,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(mocks.launchExternalTerminals).toHaveBeenCalledTimes(1)
     expect(mocks.launchExternalTerminals).toHaveBeenCalledWith(['device-1'], 'securecrt', '')
     expect(mocks.messages.success).toHaveBeenCalledWith('已启动 1 个外部终端')
-    wrapper.unmount()
   })
 
   it('ignores stale edit profile responses and keeps save/test bound to the editing UUID', async () => {
@@ -1049,7 +1038,6 @@ describe('DeviceManagementView mounted interactions', () => {
     resolveFirst({ ...editProfile, device_uuid: 'device-1', name: '旧设备' })
     await flushPromises()
     expect(mocks.updateDevice).toHaveBeenCalledWith('device-2', expect.objectContaining({ name: 'MR3' }))
-    wrapper.unmount()
   })
 
   it('saves an edit and reports backend validation and write failures', async () => {
@@ -1061,7 +1049,6 @@ describe('DeviceManagementView mounted interactions', () => {
 
     expect(mocks.updateDevice).toHaveBeenCalledWith('device-1', expect.objectContaining({ name: 'MR2-已保存' }))
     expect(mocks.messages.success).toHaveBeenCalledWith('设备已保存')
-    wrapper.unmount()
 
     mocks.updateDevice.mockRejectedValueOnce(new Error('主地址格式无效'))
     const failed = await renderView()
@@ -1100,7 +1087,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(payload.ssh_password).toBe(expected)
     expect(payload.clear_secret_fields || []).toEqual(clear ? ['ssh_password'] : [])
     expect(JSON.stringify(payload)).not.toContain('secret-password')
-    wrapper.unmount()
   })
 
   it('reveals one saved credential on explicit desktop action and clears it from memory on close', async () => {
@@ -1125,7 +1111,6 @@ describe('DeviceManagementView mounted interactions', () => {
     await wrapper.get('[data-testid="device-save"]').trigger('click')
     await flushPromises()
     expect(mocks.updateDevice).toHaveBeenCalledWith('device-1', expect.objectContaining({ ssh_password: 'replacement-password' }))
-    wrapper.unmount()
   })
 
   it('submits form testing without saving, tracks its result, and keeps a task-window entry', async () => {
@@ -1157,7 +1142,6 @@ describe('DeviceManagementView mounted interactions', () => {
     await flushPromises()
     await openEdit(wrapper)
     expect((wrapper.get('[data-testid="ssh-password"] input').element as HTMLInputElement).value).toBe('')
-    wrapper.unmount()
   })
 
   it('enables SSH form testing only when the current form has usable authentication', async () => {
@@ -1205,7 +1189,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(mocks.messages.error).not.toHaveBeenCalledWith('表单连接测试任务提交失败')
     expect(mocks.messages.success).not.toHaveBeenCalledWith('SSH 表单连接测试任务已提交')
     expect(mocks.openTaskWindow).not.toHaveBeenCalled()
-    wrapper.unmount()
   })
 
   it('opens the merged connection/health result without creating task-center rows', async () => {
@@ -1241,7 +1224,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(mocks.taskStore!.tasks).toEqual([])
     expect(mocks.listDevices).toHaveBeenCalledTimes(1)
     expect((testButton!.element as HTMLButtonElement).disabled).toBe(true)
-    wrapper.unmount()
   })
 
   it('confirms batch refresh, locks the button and uses the selected snapshot', async () => {
@@ -1311,7 +1293,6 @@ describe('DeviceManagementView mounted interactions', () => {
     await wrapper.get('[data-testid="batch-refresh-results"]').trigger('click')
     expect(wrapper.get('.batch-refresh-summary').text()).toBe('批量更新完成：成功 1，部分成功 0，失败 0，跳过 0，取消 0')
     expect(wrapper.get('[data-testid="batch-refresh-status-cells"]').text()).toBe('成功')
-    wrapper.unmount()
   })
 
   it('stops batch refresh polling after the view is unmounted', async () => {
@@ -1389,7 +1370,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(mocks.openPath).toHaveBeenCalledWith('8a02d34f-ec8f-4c17-9a8a-b266bdf9e137')
     expect(mocks.showItemInFolder).toHaveBeenCalledWith('8a02d34f-ec8f-4c17-9a8a-b266bdf9e137')
     expect(wrapper.find('[title="设备任务文件已生成"]').exists()).toBe(false)
-    wrapper.unmount()
   })
 
   it('does not repeat a historical artifact notification when opening device management', async () => {
@@ -1409,7 +1389,6 @@ describe('DeviceManagementView mounted interactions', () => {
     })]
     const wrapper = await renderView()
     expect(mocks.notifications).not.toHaveBeenCalled()
-    wrapper.unmount()
   })
 
   it('chooses a save path before creating a filtered-all CSV task and writes to that exact target', async () => {
@@ -1470,7 +1449,6 @@ describe('DeviceManagementView mounted interactions', () => {
     })
     const notification = notificationOptions('设备任务文件已生成')
     expect(notification.message.props?.['data-description']).toBe('设备表格 · 测试局点 · 设备表格生成完成')
-    wrapper.unmount()
   })
 
   it('does not create CSV or template tasks when Save As is cancelled', async () => {
@@ -1486,7 +1464,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(mocks.startDeviceCsvExport).not.toHaveBeenCalled()
     expect(mocks.startDeviceTemplateExport).not.toHaveBeenCalled()
     expect(mocks.messages.error).not.toHaveBeenCalled()
-    wrapper.unmount()
   })
 
   it('restores a running task-to-target binding after the page is remounted', async () => {
@@ -1563,7 +1540,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(mocks.downloadBackendResource).toHaveBeenCalledWith(expect.objectContaining({
       destinationPath: 'D:\\exports\\延迟设备表.csv',
     }))
-    wrapper.unmount()
   })
 
   it('defaults to selected scope and retries the existing Artifact without creating another task', async () => {
@@ -1627,7 +1603,6 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(mocks.downloadBackendResource).toHaveBeenLastCalledWith(expect.objectContaining({
       destinationPath: 'E:\\retry\\已选设备.csv',
     }))
-    wrapper.unmount()
   })
 
   it('binds concurrent CSV and template tasks to their own preselected targets', async () => {
@@ -1690,6 +1665,5 @@ describe('DeviceManagementView mounted interactions', () => {
       apiPath: '/api/device-management/exports/device-template-export-1/download',
       destinationPath: 'D:\\exports\\导入模板.csv',
     }))
-    wrapper.unmount()
   })
 })
