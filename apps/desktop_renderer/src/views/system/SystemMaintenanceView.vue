@@ -548,7 +548,7 @@ onBeforeUnmount(() => {
       </el-tab-pane>
 
       <el-tab-pane v-if="isFeatureEnabled('module.task_center')" label="任务日志" name="task-logs" lazy class="maintenance-tab-pane">
-        <TaskLogsPanel v-if="activeTab === 'task-logs'" :initial-task-id="String(route.query.task_id ?? '')" />
+        <TaskLogsPanel v-if="activeTab === 'task-logs'" :initial-task-id="String(route.query.task_id ?? '')" :initial-device-id="String(route.query.device_id ?? '')" />
       </el-tab-pane>
 
       <el-tab-pane v-if="isFeatureEnabled('capability.network_tools.local_services')" :label="serviceLogLabel('title')" name="service-logs" lazy class="maintenance-tab-pane">

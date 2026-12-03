@@ -755,7 +755,10 @@ function handleClosed(): void {
           </template>
           <el-descriptions-item v-if="selectedPrimaryFailureReason" :label="t('job_center.business_result.primary_failure_reason', '主要失败原因')" :span="props.inline ? 1 : 2">{{ selectedPrimaryFailureReason }}</el-descriptions-item>
           <el-descriptions-item label="进度">
-            {{ selectedResident ? residentProgressLabel(store.selected) : `${store.selected.progress}%` }}
+            <template v-if="selectedResident">{{ residentProgressLabel(store.selected) }}</template>
+            <template v-else-if="store.selected.total">{{ store.selected.current ?? '—' }} / {{ store.selected.total }} · {{ store.selected.progress }}%</template>
+            <template v-else-if="store.selected.progress_mode === 'indeterminate'">{{ store.selected.current ?? '—' }}</template>
+            <template v-else>{{ store.selected.progress }}%</template>
           </el-descriptions-item>
           <el-descriptions-item label="Owner / 执行端">{{ store.selected.owner || '--' }} / {{ store.selected.executor }}</el-descriptions-item>
           <el-descriptions-item :label="t('job_center.provenance.trigger_source', '触发来源')">{{ taskTriggerSourceLabel(store.selected.trigger_source) }}</el-descriptions-item>

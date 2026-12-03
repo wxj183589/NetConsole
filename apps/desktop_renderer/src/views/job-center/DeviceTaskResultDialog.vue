@@ -168,6 +168,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
             </span>
           </template>
           <el-button v-if="hasRetry && item.status === 'failed' && isFeatureEnabled('module.devices')" :disabled="busy" @click="retry(item.device_uuid)">重试此设备</el-button>
+          <RouterLink v-if="isFeatureEnabled('module.logs')" :to="{ name: 'logs', query: { tab: 'task-logs', task_id: taskId, device_id: item.device_uuid } }" @click="open = false">设备日志</RouterLink>
           <details v-if="item.message || item.warning_message">
             <summary>错误与告警详情</summary>
             <pre>{{ [item.message, item.warning_message].filter(Boolean).join('\n') }}</pre>

@@ -8,11 +8,12 @@ import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import type { TaskLogLine } from '../../types/task'
 
-const props = defineProps<{ initialTaskId: string }>()
+const props = defineProps<{ initialTaskId: string; initialDeviceId?: string }>()
 const taskId = ref(props.initialTaskId)
 const loadedId = ref('')
 const level = ref('')
 const keyword = ref('')
+const deviceFilter = ref(props.initialDeviceId || '')
 const error = ref('')
 const loading = ref(false)
 const logs = ref<TaskLogLine[]>([])
@@ -31,7 +32,9 @@ const columns: NcTableColumn<TaskLogLine>[] = [
 ]
 const visible = computed(() => {
   const query = keyword.value.trim().toLowerCase()
+  const device = deviceFilter.value.trim()
   return logs.value.filter((line) =>
+    (!device || line.details?.device_uuid === device || line.details?.device_id === device) &&
     (!level.value || line.level.toUpperCase() === level.value) &&
     (!query || [line.source, line.type, line.message].some((value) => value.toLowerCase().includes(query))),
   )
@@ -68,6 +71,7 @@ async function load(cursors: (number | undefined)[] = [undefined], id = taskId.v
 
 watch([activeSiteContext, siteContextState], () => { void load() }, { flush: 'sync' })
 onBeforeUnmount(() => { request += 1 })
+watch(() => props.initialDeviceId, (id) => { deviceFilter.value = id || '' })
 watch(() => props.initialTaskId, (id) => {
   taskId.value = id
   void load()
@@ -87,13 +91,14 @@ onMounted(() => load())
         <el-option label="调试" value="DEBUG" />
       </el-select>
       <el-input v-model="keyword" aria-label="筛选任务日志" placeholder="筛选消息或来源" clearable />
+      <el-input v-model="deviceFilter" aria-label="设备 ID" placeholder="设备 ID" clearable />
       <RouterLink v-if="loadedId" :to="{ name: 'tasks', query: { task_id: loadedId } }">查看任务</RouterLink>
     </div>
     <el-alert v-if="error" type="error" :title="error" :closable="false" />
     <div class="table-host">
       <NcDataTable
         v-loading="loading" :data="visible" :columns="columns" table-id="system-task-log-entries"
-        route-key="/logs" height="100%" :empty-text="loadedId ? (logMessage || '暂无匹配记录') : '请输入任务 ID'"
+        route-key="/logs" height="100%" :empty-text="loadedId ? (logMessage || '当前页暂无匹配记录') : '请输入任务 ID'"
         highlight-current-row @row-click="selected = $event"
       />
     </div>
