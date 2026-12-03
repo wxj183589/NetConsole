@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import gzip
 import hashlib
 import json
@@ -1352,14 +1353,25 @@ class SyslogUdpReceiver:
                 run_id=run_id,
             )
             self.refresh_inventory()
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
-            sock.settimeout(0.5)
-            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            sock.bind((listen_host, int(listen_port)))
+            port = int(listen_port)
+            for attempt in range(8):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+                sock.settimeout(0.5)
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                sock.bind((listen_host, port))
+                if not tcp_enabled:
+                    break
+                try:
+                    self._tcp_server = TcpServer(sock.getsockname(), _GroundTcpHandler)
+                    break
+                except OSError as exc:
+                    if port or attempt == 7 or exc.errno not in {errno.EADDRINUSE, 10048}:
+                        raise
+                    sock.close()
             if tcp_enabled:
-                tcp = self._tcp_server = TcpServer(sock.getsockname(), _GroundTcpHandler)
+                tcp = self._tcp_server
                 tcp.stopping = self._stop
                 tcp.log = logging.getLogger(__name__)
                 tcp.request_timeout = SYSLOG_TCP_IDLE_TIMEOUT_SECONDS

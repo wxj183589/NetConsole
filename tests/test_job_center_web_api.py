@@ -327,6 +327,7 @@ def test_job_center_get_api_is_read_only_and_returns_associations(
         detail = client.get("/api/job-center/tasks/online-mr-task")
         logs = client.get("/api/job-center/tasks/online-mr-task/logs?tail=300")
         summary = client.get("/api/job-center/summary")
+        workbench = client.get("/api/job-center/workbench-summary")
         after = _sqlite_snapshot(db_path)
 
     assert listing.status_code == 200
@@ -360,6 +361,15 @@ def test_job_center_get_api_is_read_only_and_returns_associations(
         "warning": 1,
         "unacknowledged_failed": 1,
         "unacknowledged_warning": 1,
+    }
+    assert workbench.status_code == 200
+    assert workbench.json() == {
+        **summary.json(),
+        "running": 0,
+        "queued": 0,
+        "success": 0,
+        "partial_success": 0,
+        "stopped": 0,
     }
     assert after == before
 

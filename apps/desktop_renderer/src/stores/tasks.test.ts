@@ -132,6 +132,41 @@ describe('Job Center polling store', () => {
     expect(FakeWebSocket.instances[0].readyState).toBe(3)
   })
 
+  it('coalesces live log invalidations and discards them after a task switch', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('window', {
+      setTimeout, clearTimeout, setInterval, clearInterval,
+      location: { origin: 'http://127.0.0.1:5173', protocol: 'http:', host: '127.0.0.1:5173' },
+    })
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+    const store = useTaskStore()
+    store.acquirePolling('test-live-log')
+    try {
+      await store.selectTask('task-1')
+      vi.mocked(getTaskLogs).mockClear()
+      const socket = FakeWebSocket.instances[0]!
+      socket.receive({ type: 'log', task_id: 'unrelated-task' })
+      await vi.advanceTimersByTimeAsync(250)
+      expect(getTaskLogs).not.toHaveBeenCalled()
+
+      socket.receive({ type: 'log', task_id: 'task-1' })
+      socket.receive({ type: 'progress', task_id: 'task-1' })
+      await vi.advanceTimersByTimeAsync(250)
+      expect(getTaskLogs).toHaveBeenCalledTimes(1)
+      expect(vi.mocked(getTaskLogs).mock.calls[0]?.[0]).toBe('task-1')
+
+      socket.receive({ type: 'log', task_id: 'task-1' })
+      await store.selectTask('task-2')
+      vi.mocked(getTaskLogs).mockClear()
+      await vi.advanceTimersByTimeAsync(250)
+      expect(getTaskLogs).not.toHaveBeenCalled()
+    } finally {
+      store.setDetailVisible(false)
+      store.releasePolling('test-live-log')
+      vi.useRealTimers()
+    }
+  })
+
   it('keeps selected detail separate from sparse list refreshes', async () => {
     const detail: TaskItem = {
       ...task,

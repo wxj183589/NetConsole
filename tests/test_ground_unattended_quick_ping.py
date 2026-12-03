@@ -300,6 +300,40 @@ def test_quick_ping_active_cursor_survives_many_compressed_rotations(tmp_path: P
         service.close()
 
 
+def test_quick_ping_stop_drains_closed_segments_before_reporting_terminal(tmp_path: Path, monkeypatch) -> None:
+    compressing = threading.Event()
+    release_compression = threading.Event()
+
+    def runner(**kwargs):
+        for sequence in range(3):
+            yield replace(_sample(kwargs["target"], ok=True, rtt=1, seq=1), seq=sequence,
+                          ts=(datetime(2026, 11, 7, tzinfo=timezone.utc) + timedelta(hours=sequence)).isoformat())
+        kwargs["stop_event"].wait(5)
+
+    service = QuickPingService(site_id="demo", output_root=tmp_path, runner=runner)
+    compress = service._compress_segment
+
+    def hold_compression(run_id, path):
+        compressing.set()
+        assert release_compression.wait(5)
+        compress(run_id, path)
+
+    monkeypatch.setattr(service, "_compress_segment", hold_compression)
+    try:
+        run_id = service.start(targets=[_target()])
+        assert compressing.wait(2)
+        assert service.stop(run_id, wait_seconds=0).state == "STOPPING"
+        assert service.stop(run_id, wait_seconds=0).state == "STOPPING"
+        release_compression.set()
+        run = _wait_for(service, run_id, {"CANCELLED", "COMPLETED"})
+        payloads = [json.loads(gzip.decompress(path.read_bytes())) for path in tmp_path.rglob("*.ndjson.gz")]
+        assert {item["sample"]["seq"] for item in payloads} == {0, 1, 2}
+        assert len(run.segment_paths) == 3
+    finally:
+        release_compression.set()
+        service.close()
+
+
 def test_quick_ping_raw_guards_and_active_partial_record(tmp_path: Path) -> None:
     def runner(**_):
         yield _sample("192.0.2.10", ok=True, rtt=2, seq=1)

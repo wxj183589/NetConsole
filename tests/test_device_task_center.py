@@ -1131,3 +1131,43 @@ def test_saved_template_accepts_standard_h3c_ten_gigabit_interface(runtime):
         "values": {"interface": "GigabitEthernet1/0/1\nsave force"},
     })
     assert response.status_code == 422
+
+
+def test_preflight_group_membership_and_site_are_rechecked(runtime):
+    client, adapter, sw_a, _ = runtime
+    service = client.app.state.device_task_application_service
+    repo = DeviceRepository(Database(service.paths.site_db_path("demo")))
+    sw_a.ssh_username = "fixture"
+    sw_a.ssh_password = "fixture"
+    repo.update(sw_a)
+    payload = {"kind": "diagnostic", "group_id": "all"}
+    endpoint = "/device-operations/tasks"
+    assert client.post(endpoint + "/preflight?expected_site=elsewhere", json=payload).status_code == 409
+    plan = client.post(endpoint + "/preflight?expected_site=demo", json=payload)
+    assert plan.status_code == 200, plan.text
+    rows = {row["device_uuid"]: row for row in plan.json()["targets"]}
+    assert rows[sw_a.device_uuid]["eligible"] is True
+    assert sum(row["eligible"] for row in rows.values()) == 1
+    assert "password" not in plan.text
+    repo.create(Device(name="new device", primary_address="192.0.2.90"))
+    response = client.post(endpoint + "?expected_site=demo", json={**payload, "target_digest": plan.json()["digest"]})
+    assert response.status_code == 409
+    assert not adapter.jobs
+
+
+def test_deployment_refuses_destructive_or_multi_command_templates(runtime, tmp_path, monkeypatch):
+    from netconsole.services.device_config_deployment import deployment_command
+
+    _, _, device, _ = runtime
+    device.ssh_username = "fixture"
+    device.ssh_password = "fixture"
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_LAB_CONFIG_TARGETS", device.primary_address)
+    assert deployment_command(device, ("sysname NC-FIXTURE",), tmp_path) == "NC-FIXTURE"
+    for commands in (("save force",), ("reload",), ("sysname safe", "undo vlan 1"), ("sysname a\nreload",)):
+        with pytest.raises(ValueError, match="sysname"):
+            deployment_command(device, commands, tmp_path)
+    monkeypatch.delenv("NETCONSOLE_LAB_CONFIG_TARGETS")
+    with pytest.raises(ValueError, match="隔离"):
+        deployment_command(device, ("sysname NC-FIXTURE",), tmp_path)

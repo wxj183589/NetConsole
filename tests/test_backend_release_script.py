@@ -8,8 +8,9 @@ import pytest
 
 from netconsole.core.feature_flags import PACKAGED_PRODUCTION_FEATURE_IDS
 from netconsole.core.version import APP_VERSION
-from scripts.build import clean_build_spec
+from scripts.build import build_release, clean_build_spec
 from scripts.build.build_config import BuildConfig, load_config
+from scripts.build.build_metadata import BUILD_METADATA_ENV, decode_build_metadata
 from scripts.build.build_release import (
     BACKEND_ALLOWED_RELEASE_ITEMS,
     BuildError,
@@ -47,6 +48,22 @@ def test_backend_pyinstaller_command_uses_generated_qt_free_spec() -> None:
     assert "NetConsoleBackend.spec" in command_text
     assert "NetConsole.spec" not in command_text
     assert "nuitka" not in command_text.casefold()
+
+
+def test_backend_pyinstaller_receives_build_invocation_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    metadata = clean_build_spec.require_build_metadata()
+
+    def inspect_invocation(command, *, env):
+        assert "PyInstaller" in command
+        assert decode_build_metadata(env[BUILD_METADATA_ENV]) == metadata
+        raise InterruptedError("captured PyInstaller invocation")
+
+    monkeypatch.setattr(build_release, "clean_backend_dirs", lambda *_paths: None)
+    monkeypatch.setattr(clean_build_spec, "write_spec", lambda: None)
+    monkeypatch.setattr(build_release, "run", inspect_invocation)
+
+    with pytest.raises(InterruptedError, match="captured PyInstaller invocation"):
+        build_release.build_pyinstaller(load_config(), smoke_test=False, make_zip=False)
 
 
 def test_backend_build_script_does_not_call_publish_flow() -> None:

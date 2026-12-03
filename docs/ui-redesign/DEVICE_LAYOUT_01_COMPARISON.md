@@ -1,6 +1,6 @@
 # DEVICE_LAYOUT_01 前后实测
 
-使用同一台 Windows 主机、真实 Electron 43.1.1、演示局点 61 台设备、浅色主题、相同视口与对应面板状态。优化前是 `8506b8da`，优化后为此基线上的专项工作树，截图版本栏仍可能显示 `8506b8da-dirty`。数字是 CDP 内容视口内的 CSS px。截图与逐列数据位于 [专项证据目录](../../../../reports/tests/device-layout-01/)。
+使用同一台 Windows 主机、真实 Electron 43.1.1、演示局点 61 台设备、浅色主题、相同视口与对应面板状态。优化前是 `8506b8da`，优化后为此基线上的专项工作树，截图版本栏仍可能显示 `8506b8da-dirty`。数字是 CDP 内容视口内的 CSS px。截图与逐列数据位于 专项证据目录（Workspace `reports/tests/device-layout-01/`）。
 
 | 指标 | 1920×1080 前 → 后 | 2560×1440 前 → 后 |
 | --- | --- | --- |
@@ -29,9 +29,9 @@
 
 | 状态 | 优化前 | 优化后 |
 | --- | --- | --- |
-| 1920 列表 | [列表](../../../../reports/tests/device-layout-01/before-1920x1080-list.png) | [列表](../../../../reports/tests/device-layout-01/after-1920x1080-list.png) |
-| 1920 详情 | [详情](../../../../reports/tests/device-layout-01/before-1920x1080-details.png) | [详情](../../../../reports/tests/device-layout-01/after-1920x1080-details.png) |
-| 1920 多选 | [两台](../../../../reports/tests/device-layout-01/before-1920x1080-batch.png) | [两台](../../../../reports/tests/device-layout-01/after-1920x1080-batch.png) |
-| 2560 列表 | [列表](../../../../reports/tests/device-layout-01/before-2560x1440-list.png) | [列表](../../../../reports/tests/device-layout-01/after-2560x1440-list.png) |
-| 2560 详情 | [详情](../../../../reports/tests/device-layout-01/before-2560x1440-details.png) | [详情](../../../../reports/tests/device-layout-01/after-2560x1440-details.png) |
-| 2560 多选 | [两台](../../../../reports/tests/device-layout-01/before-2560x1440-batch.png) | [两台](../../../../reports/tests/device-layout-01/after-2560x1440-batch.png) |
+| 1920 列表 | 列表（Workspace `reports/tests/device-layout-01/before-1920x1080-list.png`） | 列表（Workspace `reports/tests/device-layout-01/after-1920x1080-list.png`） |
+| 1920 详情 | 详情（Workspace `reports/tests/device-layout-01/before-1920x1080-details.png`） | 详情（Workspace `reports/tests/device-layout-01/after-1920x1080-details.png`） |
+| 1920 多选 | 两台（Workspace `reports/tests/device-layout-01/before-1920x1080-batch.png`） | 两台（Workspace `reports/tests/device-layout-01/after-1920x1080-batch.png`） |
+| 2560 列表 | 列表（Workspace `reports/tests/device-layout-01/before-2560x1440-list.png`） | 列表（Workspace `reports/tests/device-layout-01/after-2560x1440-list.png`） |
+| 2560 详情 | 详情（Workspace `reports/tests/device-layout-01/before-2560x1440-details.png`） | 详情（Workspace `reports/tests/device-layout-01/after-2560x1440-details.png`） |
+| 2560 多选 | 两台（Workspace `reports/tests/device-layout-01/before-2560x1440-batch.png`） | 两台（Workspace `reports/tests/device-layout-01/after-2560x1440-batch.png`） |

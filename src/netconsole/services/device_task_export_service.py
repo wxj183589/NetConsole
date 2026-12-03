@@ -2,14 +2,27 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import datetime
+
+from pydantic import AwareDatetime, BaseModel, Field
 from uuid import uuid4
 
 from netconsole.models.task_state import TERMINAL_TASK_STATES
 from netconsole.services.device_task_service import DEVICE_TASK_OWNER, DeviceTaskApplicationService
 from netconsole.services.export.export_task_builders import markdown_text_spec, table_csv_spec, table_xlsx_spec
+from netconsole.services.job_center.query_service import JobCenterQueryService
+from netconsole.services.job_center.web_export_event_safety import redact_web_task_text
 from netconsole.services.job_center.local_process_adapter import LocalProcessCompletion
 from netconsole.services.web_artifacts import WebArtifactError, WebArtifactStore
 from netconsole.services.web_export_process_adapter import WebExportProcessAdapter
+
+
+class TaskLogExportFilters(BaseModel):
+    device_id: str = Field(default="", max_length=200)
+    level: str = Field(default="", max_length=20)
+    keyword: str = Field(default="", max_length=200)
+    started_at: AwareDatetime | None = None
+    ended_at: AwareDatetime | None = None
 
 
 class DeviceTaskExportService:
@@ -38,16 +51,72 @@ class DeviceTaskExportService:
         if format not in task_types:
             raise ValueError("设备任务结果仅支持 XLSX、CSV 和 JSON")
         title = "设备任务结果"
+        return self._start_artifact(
+            site, title, format, task_types[format],
+            lambda path: self._result_spec(result, task_id, format, path, title),
+        )
+
+    def start_logs(self, site: str, task_id: str, filters: TaskLogExportFilters) -> dict[str, str]:
+        if filters.started_at and filters.ended_at and filters.started_at > filters.ended_at:
+            raise ValueError("日志开始时间不能晚于结束时间")
+        query = JobCenterQueryService(self.devices.paths)
+        columns = [("任务 ID", "task_id"), ("设备", "device"), ("时间", "time"),
+                   ("级别", "level"), ("来源", "source"), ("消息", "message")]
+        def cell(value: object) -> str:
+            text = redact_web_task_text(value)
+            return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
+
+        rows = []
+        cursor = None
+        scanned = 0
+        while True:
+            page = query.get_logs(site, task_id, tail=300, before_sequence=cursor)
+            if page is None:
+                raise KeyError(task_id)
+            scanned += len(page.lines)
+            if scanned > 6000:
+                raise ValueError("日志超过当前导出处理上限，请使用任务留存策略后重试")
+            for line in reversed(page.lines):
+                device = str(line.details.get("device_uuid") or line.details.get("device_id") or "")
+                if filters.device_id and filters.device_id != device:
+                    continue
+                if filters.level and filters.level.upper() != line.level:
+                    continue
+                if filters.keyword and filters.keyword.casefold() not in f"{line.message} {line.source} {line.type}".casefold():
+                    continue
+                if filters.started_at or filters.ended_at:
+                    try:
+                        stamp = datetime.fromisoformat(line.time.replace("Z", "+00:00"))
+                        if stamp.tzinfo is None:
+                            continue
+                    except ValueError:
+                        continue
+                    if (filters.started_at and stamp < filters.started_at) or (filters.ended_at and stamp > filters.ended_at):
+                        continue
+                rows.append({"task_id": cell(task_id), "device": cell(device), "time": cell(line.time), "level": cell(line.level),
+                             "source": cell(line.source), "message": cell(line.message)})
+            if len(page.lines) < 300:
+                break
+            cursor = page.lines[0].sequence
+        title = "任务日志"
+        def spec(path):
+            return table_csv_spec(
+                path, columns=columns, rows=list(reversed(rows)), title=title, open_dir_on_success=False,
+                allow_inline_rows=True, inline_reason="Bounded sanitized task events selected by site and task ID",
+            )
+        return self._start_artifact(site, title, "csv", "table_csv", spec)
+
+    def _start_artifact(self, site, title, format, task_type, build_spec):
         name = f"{title}.{format}"
         export_id = f"device-task-export-{uuid4().hex}"
         reservation = self.artifacts.reserve(
             site_id=site, owner=DEVICE_TASK_OWNER, source="device_task_results", artifact_type=format,
-            task_id=export_id, task_type=f"web_export_{task_types[format]}",
+            task_id=export_id, task_type=f"web_export_{task_type}",
             output_root=self.devices.paths.site_files_dir(site) / "web_artifacts" / "device_tasks",
             preferred_name=name,
         )
         try:
-            job = self._result_spec(result, task_id, format, reservation.output_path, title).to_job(export_id)
+            job = build_spec(reservation.output_path).to_job(export_id)
 
             def completed(value: LocalProcessCompletion) -> None:
                 if value.exit_code == 0 and not value.cancelled:
@@ -59,7 +128,7 @@ class DeviceTaskExportService:
                 self.artifacts.fail(reservation, "设备任务结果导出失败")
 
             self.adapter.start_export(
-                replace(job, site_name=site), task_name="设备任务结果导出", owner=DEVICE_TASK_OWNER,
+                replace(job, site_name=site), task_name=f"{title}导出", owner=DEVICE_TASK_OWNER,
                 public_result={"artifact_id": reservation.artifact_id, "artifact_name": name,
                                "artifact_source": "device_task_results", "artifact_type": format},
                 on_complete=completed,

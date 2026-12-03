@@ -16,6 +16,7 @@ export type TaskStatus =
 export interface TaskItem {
   id: string
   type: string
+  task_kind?: string
   name: string
   status: TaskStatus
   lifecycle_status?: string
@@ -111,6 +112,11 @@ export interface TaskLogTail {
 
 export interface TaskSummary {
   total: number
+  running?: number
+  queued?: number
+  success?: number
+  partial_success?: number
+  stopped?: number
   active: number
   completed: number
   failed: number

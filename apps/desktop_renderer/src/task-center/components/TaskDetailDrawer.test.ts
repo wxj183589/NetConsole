@@ -90,7 +90,8 @@ describe('TaskDetailDrawer', () => {
   it('is the single full-detail implementation shared by both task-center surfaces', () => {
     expect(globalSource).toContain("import TaskDetailDrawer from './TaskDetailDrawer.vue'")
     expect(jobCenterSource).toContain("import TaskDetailDrawer from '../../task-center/components/TaskDetailDrawer.vue'")
-    expect(source).toContain('任务日志 tail')
+    expect(source).toContain('实时日志')
+    expect(source).toContain('历史日志')
     expect(source).toContain('保存导出表格')
     expect(globalSource).not.toContain('任务日志 tail')
     expect(jobCenterSource).not.toContain('任务日志 tail')

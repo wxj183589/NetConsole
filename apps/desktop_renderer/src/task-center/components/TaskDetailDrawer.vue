@@ -48,6 +48,34 @@ const lastSavedCapability = ref('')
 const nativeActionError = ref('')
 const followLatestLogs = ref(true)
 const logContainer = ref<HTMLElement | null>(null)
+const logQuery = ref('')
+const logLevel = ref('')
+const filteredLogs = computed(() => {
+  const query = logQuery.value.trim().toLocaleLowerCase()
+  return store.logs.filter(line =>
+    (!logLevel.value || logLineClass(line) === logLevel.value) &&
+    (!query || [line.message, line.type, line.source, logDevice(line)]
+      .some(value => value.toLocaleLowerCase().includes(query))),
+  )
+})
+
+function logDevice(line: { details?: Record<string, unknown> }): string {
+  return String(line.details?.device_name || line.details?.device_uuid || line.details?.device_id || '')
+}
+
+function highlightLog(message: string): [string, string, string] {
+  const query = logQuery.value.trim()
+  const index = query ? message.toLocaleLowerCase().indexOf(query.toLocaleLowerCase()) : -1
+  if (index < 0) return [message, '', '']
+  return [message.slice(0, index), message.slice(index, index + query.length), message.slice(index + query.length)]
+}
+
+function copyVisibleLogs(): Promise<void> {
+  const text = filteredLogs.value.map(line =>
+    [formatTaskDateTime(line.time), logDevice(line), line.level, line.type, line.message].join(' '),
+  ).join('\n')
+  return copyText(text, '已复制筛选日志')
+}
 let downloadGeneration = 0
 let ownsDetailContext = false
 
@@ -388,7 +416,12 @@ watch([() => activeSiteContext.value?.siteId, siteContextState], ([site, state],
     detailVisible.value = false
   }
 }, { flush: 'sync' })
-watch(() => store.logs.at(-1)?.sequence, () => {
+watch(() => props.taskId, () => {
+  logQuery.value = ''
+  logLevel.value = ''
+  followLatestLogs.value = true
+})
+watch(() => filteredLogs.value.at(-1)?.sequence, () => {
   if (!followLatestLogs.value) return
   void nextTick(() => {
     const target = logContainer.value
@@ -722,7 +755,10 @@ function handleClosed(): void {
           </template>
           <el-descriptions-item v-if="selectedPrimaryFailureReason" :label="t('job_center.business_result.primary_failure_reason', '主要失败原因')" :span="props.inline ? 1 : 2">{{ selectedPrimaryFailureReason }}</el-descriptions-item>
           <el-descriptions-item label="进度">
-            {{ selectedResident ? residentProgressLabel(store.selected) : `${store.selected.progress}%` }}
+            <template v-if="selectedResident">{{ residentProgressLabel(store.selected) }}</template>
+            <template v-else-if="store.selected.total">{{ store.selected.current ?? '—' }} / {{ store.selected.total }} · {{ store.selected.progress }}%</template>
+            <template v-else-if="store.selected.progress_mode === 'indeterminate'">{{ store.selected.current ?? '—' }}</template>
+            <template v-else>{{ store.selected.progress }}%</template>
           </el-descriptions-item>
           <el-descriptions-item label="Owner / 执行端">{{ store.selected.owner || '--' }} / {{ store.selected.executor }}</el-descriptions-item>
           <el-descriptions-item :label="t('job_center.provenance.trigger_source', '触发来源')">{{ taskTriggerSourceLabel(store.selected.trigger_source) }}</el-descriptions-item>
@@ -914,7 +950,7 @@ function handleClosed(): void {
 
         <section class="log-section">
           <div class="log-heading">
-            <div><h3>任务日志 tail</h3><p>默认展开；每秒读取最后 300 条结构化事件。</p></div>
+            <div><h3>{{ store.selected.finished_time ? '历史日志' : '实时日志' }}</h3><p>最近 {{ store.logs.length }} 条 · 上限 300</p></div>
             <div class="log-actions">
               <el-switch v-model="followLatestLogs" active-text="跟随最新" inactive-text="暂停跟随" />
               <el-button @click="store.setLogsExpanded(!store.logsExpanded)">{{ store.logsExpanded ? '隐藏日志' : '显示日志' }}</el-button>
@@ -922,13 +958,25 @@ function handleClosed(): void {
           </div>
           <template v-if="store.logsExpanded">
             <el-alert v-if="store.logError" :title="store.logError" type="error" :closable="false" show-icon />
+            <div class="log-actions log-filters">
+              <el-input v-model="logQuery" placeholder="搜索消息、阶段或设备" aria-label="搜索任务日志" clearable />
+              <select :value="logLevel" aria-label="日志级别" @change="logLevel = ($event.target as HTMLSelectElement).value">
+                <option value="">全部级别</option>
+                <option value="error">错误</option>
+                <option value="warning">警告</option>
+                <option value="success">成功</option>
+                <option value="info">信息</option>
+              </select>
+              <el-button :disabled="!filteredLogs.length" @click="copyVisibleLogs">复制</el-button>
+            </div>
             <div ref="logContainer" class="task-log" @scroll="handleLogScroll">
-              <div v-for="line in store.logs" :key="line.sequence" :class="['log-line', logLineClass(line)]">
-                <time :title="taskDateTimeTitle(line.time)">{{ formatTaskDateTime(line.time) }}</time><span>{{ logStatusLabel(line) }}</span><p>{{ line.message }}<small v-if="line.details?.reason_code"> · {{ reasonLabel(line.details.reason_code) }}</small></p>
+              <div v-for="line in filteredLogs" :key="line.sequence" :class="['log-line', logLineClass(line)]">
+                <time :title="taskDateTimeTitle(line.time)">{{ formatTaskDateTime(line.time) }}</time><span :title="line.type">{{ logStatusLabel(line) }}</span><p><strong v-if="logDevice(line)">{{ logDevice(line) }} · </strong><template v-for="(part, index) in highlightLog(line.message)" :key="index"><mark v-if="index === 1 && part">{{ part }}</mark><template v-else>{{ part }}</template></template><small v-if="line.details?.reason_code"> · {{ reasonLabel(line.details.reason_code) }}</small></p>
               </div>
               <div v-for="line in businessLogSummaryLines" :key="line.key" :class="['log-line', 'business-log-summary', line.tone]">
                 <time :title="taskDateTimeTitle(store.selected.finished_time)">{{ formatTaskDateTime(store.selected.finished_time) }}</time><span>{{ line.label }}</span><p>{{ line.value }}</p>
               </div>
+              <el-empty v-if="store.logs.length && !filteredLogs.length" description="暂无匹配日志" :image-size="68" />
               <el-empty v-if="!store.logs.length && !store.logError" :description="store.logMessage || '暂无日志'" :image-size="68" />
             </div>
           </template>
@@ -984,7 +1032,11 @@ function handleClosed(): void {
 .native-action-error { margin-top: 12px; }
 .log-section { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; margin-top: 22px; }
 .log-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
-.task-log { flex: 1 1 auto; min-height: 260px; padding: 12px; overflow: auto; color: var(--nc-text-code); background: var(--nc-bg-code); border-radius: 8px; font: 12px/1.55 Consolas, "Microsoft YaHei", monospace; }
+.log-actions { flex-wrap: wrap; }
+.log-filters { margin-bottom: 8px; justify-content: flex-start; }
+.log-filters .el-input { flex: 1; min-width: 135px; }
+.log-filters select { color: var(--nc-text-primary); background: var(--nc-bg-muted); border: 1px solid var(--nc-border); border-radius: 4px; padding: 5px; }
+.task-log { flex: 0 0 auto; resize: vertical; height: 290px; min-height: 160px; max-height: 65vh; padding: 12px; overflow: auto; color: var(--nc-text-code); background: var(--nc-bg-code); border-radius: 8px; font: 12px/1.55 Consolas, "Microsoft YaHei", monospace; }
 .log-line { display: grid; grid-template-columns: 155px 90px 1fr; gap: 10px; padding: 4px 2px; border-bottom: 1px solid var(--nc-border-code); }
 .business-log-summary { margin-top: 6px; border-top: 1px solid var(--nc-border-code); }
 .log-line time, .log-line span { color: var(--nc-text-code-muted); }

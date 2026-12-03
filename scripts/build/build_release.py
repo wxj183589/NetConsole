@@ -228,7 +228,9 @@ def build_pyinstaller(config: BuildConfig, *, smoke_test: bool, make_zip: bool) 
 
     clean_build_spec.write_spec()
     command = pyinstaller_command(config)
-    run(command)
+    env = os.environ.copy()
+    env[BUILD_METADATA_ENV] = encode_build_metadata(clean_build_spec.require_build_metadata())
+    run(command, env=env)
     copy_release_tools(config, app_dist)
     clean_build_spec.validate_dist()
     final_app = release_root / "NetConsoleBackend"

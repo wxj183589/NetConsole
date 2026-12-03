@@ -2,7 +2,7 @@
 
 ## Pulsar 0.9.0 对标
 
-研究固定于 `e353886a77c51d52c6c0b15843a385c046a719e9`。发布元数据给出的便携包 SHA-256 为 `4c3d03deca9227063e5c849dae63b62ccede105ba20b12a0f9ef5f79b0c076d0`。本机未找到用户附件，从同一官方 Release 获取了完整便携包，实包 SHA-256 一致。ZIP 共六项，主程序、设置、详情和传感器 EXE 的文件及产品版本均为 0.9.0，Authenticode 返回 NotSigned。Windows Sandbox 入口缺失且 VMware 授权服务未运行，未进行隔离启动。包核验见 [二进制证据](../../../../reports/tests/ui-design-evolution/pulsar-binary-evidence.json)。研究使用官方源码和界面截图。NetConsole 实现为原创 Vue/CSS，仅采用设计思想。[发布记录](https://github.com/oMaN-Rod/Pulsar/releases/tag/v0.9.0) · [固定版本截图](https://github.com/oMaN-Rod/Pulsar/tree/e353886a77c51d52c6c0b15843a385c046a719e9/docs/images)
+研究固定于 `e353886a77c51d52c6c0b15843a385c046a719e9`。发布元数据给出的便携包 SHA-256 为 `4c3d03deca9227063e5c849dae63b62ccede105ba20b12a0f9ef5f79b0c076d0`。本机未找到用户附件，从同一官方 Release 获取了完整便携包，实包 SHA-256 一致。ZIP 共六项，主程序、设置、详情和传感器 EXE 的文件及产品版本均为 0.9.0，Authenticode 返回 NotSigned。Windows Sandbox 入口缺失且 VMware 授权服务未运行，未进行隔离启动。包核验见 二进制证据（Workspace `reports/tests/ui-design-evolution/pulsar-binary-evidence.json`）。研究使用官方源码和界面截图。NetConsole 实现为原创 Vue/CSS，仅采用设计思想。[发布记录](https://github.com/oMaN-Rod/Pulsar/releases/tag/v0.9.0) · [固定版本截图](https://github.com/oMaN-Rod/Pulsar/tree/e353886a77c51d52c6c0b15843a385c046a719e9/docs/images)
 
 | 界面 | 参考证据 | 采用的设计思想 |
 | --- | --- | --- |

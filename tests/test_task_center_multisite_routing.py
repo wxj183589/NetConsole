@@ -490,3 +490,83 @@ def test_cleanup_with_explicit_site_does_not_delete_same_id_from_other_site(
     with pytest.raises(TaskRetiredError):
         TaskRepository(service.paths.site_tasks_db_path(SITE_A)).save(snapshot_a)
     TaskRepository(service.paths.site_tasks_db_path(SITE_B)).save(snapshot_b)
+
+
+def test_workbench_filters_apply_before_pagination(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    service = _service(tmp_path)
+    first = service.create_external_task(
+        task_id="template", task_name="Older matching task",
+        task_type="device_maintenance_collection", source="local",
+        owner="web_device_task_center", site_name=SITE_B,
+    )
+    repo = service.repository(SITE_A)
+    for task_id, updated, created in (
+        ("older-device", "2026-11-30", "2026-11-30"),
+        ("middle-device", "2026-12-01", "2026-11-30"),
+        ("newer-device", "2026-12-02", "2026-12-02"),
+    ):
+        repo.save(replace(first, task_id=task_id, site_name=SITE_A, updated_time=updated, created_time=created))
+    query = JobCenterQueryService(service.paths)
+    matching = query.list_tasks(
+        SITE_A, limit=1, offset=1, device_only=True, search="matching",
+        result_filters={"queued"}, modules={"devices"}, created_through="2026-11-30",
+    )
+    assert [task.id for task in matching] == ["older-device"]
+    assert query.get_summary(SITE_A, device_only=True).queued == 3
+
+    service.create_external_task(
+        task_id="legacy-configuration", task_name="配置收集",
+        task_type="device_maintenance_collection", source="local",
+        owner="web_device_task_center", site_name=SITE_A,
+    )
+    service.create_external_task(
+        task_id="native-backup", task_name="配置备份",
+        task_type="device_maintenance_collection", source="local",
+        owner="web_device_task_center", site_name=SITE_A,
+    )
+    backups = query.list_tasks(SITE_A, device_only=True, kind="backup")
+    assert {item.id: item.task_kind for item in backups} == {
+        "native-backup": "backup",
+        "legacy-configuration": "configuration",
+    }
+
+
+def test_workbench_history_cursor_is_exclusive_and_task_scoped(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    for task_id in ("first", "second"):
+        service.create_external_task(
+            task_id=task_id, task_name=task_id, task_type="cursor_test",
+            source="local", site_name=SITE_A,
+        )
+    for index in range(8):
+        for task_id in ("first", "second"):
+            service.record_external_event(
+                task_id, "log", {"message": f"{task_id} log {index}"},
+                source="local", site_name=SITE_A,
+            )
+
+    query = JobCenterQueryService(service.paths)
+    latest = query.get_logs(SITE_A, "first", tail=3)
+    older = query.get_logs(SITE_A, "first", tail=3, before_sequence=latest.lines[0].sequence)
+    assert [line.message for line in latest.lines] == [f"first log {i}" for i in range(5, 8)]
+    assert [line.message for line in older.lines] == [f"first log {i}" for i in range(2, 5)]
+    assert older.lines[-1].sequence < latest.lines[0].sequence
+
+
+def test_workbench_device_history_matches_batch_items_before_sorted_pagination(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    query = JobCenterQueryService(service.paths)
+    for task_id, device_uuid in (("newer-match", "wanted"), ("middle-other", "other"), ("older-match", "wanted")):
+        service.create_external_task(
+            task_id=task_id, task_type="device_maintenance_collection", task_name="诊断收集",
+            owner="web_device_task_center", source="local", site_name=SITE_A,
+        )
+        service.record_external_event(
+            task_id, "finished", {"result": {"items": [{"device_uuid": device_uuid, "serial_number": device_uuid}]}},
+            source="local", site_name=SITE_A,
+        )
+    matching = query.list_tasks(SITE_A, device_only=True, device_id="wanted", sort="created_asc", limit=1, offset=1)
+    assert [task.id for task in matching] == ["older-match"]
+    assert query.list_tasks(SITE_B, device_id="wanted") == []

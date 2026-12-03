@@ -9,11 +9,14 @@ from netconsole.services.command_template_library import (
     SavedTemplatePreview,
     TemplateRevisionConflict,
 )
+from netconsole.services.device_config_deployment import deployment_enabled
+from netconsole.services.device_task_export_service import TaskLogExportFilters
 from netconsole.services.device_task_service import (
     DeviceTaskApplicationService,
     DeviceTaskReference,
     DeviceTaskRequest,
     DeviceTaskSchedule,
+    DeviceTaskTargetChanged,
     FIT_AP_TASK_COMMANDS,
     upgrade_lab_enabled,
 )
@@ -49,7 +52,7 @@ def _require_task_kind(request: Request, kind: object) -> None:
         require_feature("capability.config_collection.fetch")(request)
     if kind == "config_diff":
         require_feature("capability.config_collection.diff")(request)
-    if kind in {"config_diff", "config_preview", "config_generate"}:
+    if kind in {"config_diff", "config_preview", "config_generate", "config_deploy_preview", "config_deploy"}:
         require_feature("capability.config_collection.export")(request)
     if kind == "health":
         require_feature("capability.devices.collect")(request)
@@ -65,6 +68,7 @@ def target_organizations(request: Request) -> list[dict[str, str]]:
 def device_task_capabilities() -> dict[str, bool | list[str]]:
     return {
         "upgrade_lab": upgrade_lab_enabled(),
+        "config_deploy_lab": deployment_enabled(),
         "fit_ap_tasks": list(FIT_AP_TASK_COMMANDS),
     }
 
@@ -135,6 +139,21 @@ def update_template(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@router.post("/tasks/preflight", dependencies=[Depends(require_feature("module.devices"))])
+def preflight_device_task(request: Request, payload: DeviceTaskRequest, expected_site: str = "") -> dict[str, object]:
+    _require_task_kind(request, payload.kind)
+    if payload.organization_uid is not None:
+        require_feature("module.rail_infrastructure")(request)
+    try:
+        return _service(request).preflight(_site(request, expected_site), payload)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="模板不存在") from exc
+    except TemplateRevisionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @router.post("/tasks", response_model=DeviceTaskReference, status_code=202,
              dependencies=[Depends(require_feature("module.devices"))])
 def start_device_task(request: Request, payload: DeviceTaskRequest, expected_site: str = "") -> DeviceTaskReference:
@@ -143,6 +162,8 @@ def start_device_task(request: Request, payload: DeviceTaskRequest, expected_sit
         require_feature("module.rail_infrastructure")(request)
     try:
         return _service(request).start(_site(request, expected_site), payload)
+    except DeviceTaskTargetChanged as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except TaskResourceConflictError as exc:
         raise HTTPException(status_code=409, detail="已有设备任务正在处理一个或多个目标") from exc
     except KeyError as exc:
@@ -176,6 +197,21 @@ def device_task_result(request: Request, task_id: str, expected_site: str = "") 
         return _service(request).result(_site(request, expected_site), task_id, include_inventory=True)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="设备任务不存在") from exc
+
+
+@router.post("/tasks/{task_id}/log-exports", status_code=202)
+def export_device_task_logs(
+    request: Request, task_id: str, filters: TaskLogExportFilters, expected_site: str = "",
+) -> dict[str, str]:
+    require_feature("module.task_center")(request)
+    require_feature("capability.logs.export")(request)
+    try:
+        service = request.app.state.device_task_export_service
+        return service.start_logs(_site(request, expected_site), task_id, filters)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="任务不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/tasks/{task_id}/exports", status_code=202)

@@ -13,7 +13,7 @@ import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { apiRequest } from '../../api/client'
 import { usePageQuery } from '../../composables/usePageQuery'
 import type { TaskItem, TaskSummary } from '../../types/task'
-import { activeTaskStatuses, taskStatusLabel } from '../../utils/taskStatus'
+import { taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
 import { cancelDeviceTaskSchedule, deviceMaintenanceTask, listDeviceTaskSchedules, deviceTaskLabels, type DeviceTaskKind, type DeviceTaskSchedule } from '../../api/deviceOperations'
 import { isFeatureEnabled } from '../../features'
@@ -26,22 +26,32 @@ const route = useRoute()
 const props = defineProps<{ initialKind?: DeviceTaskKind }>()
 const selectedStatuses = ref<string[]>([])
 const selectedModules = ref<string[]>([])
-const taskStatusOptions = ['active', 'completed', 'failed', 'stopped', 'aborted', 'warning', 'attention']
+const taskStatusOptions = ['running', 'queued', 'success', 'partial', 'active', 'completed', 'failed', 'stopped', 'aborted', 'warning', 'attention']
 const taskStatusLabels: Record<string, string> = {
-  active: '运行中', completed: '已完成', failed: '失败', stopped: '已停止',
+  running: '运行中', queued: '排队中', success: '成功', partial: '部分成功',
+  active: '全部执行中', completed: '已完成', failed: '失败', stopped: '已停止',
   aborted: '已中断', warning: '有告警', attention: '未处理失败/告警',
 }
-const taskModuleOptions = ['devices', 'config', 'files']
+const taskModuleOptions = ['devices', 'ac', 'rail', 'config', 'files', 'network', 'logs']
 const taskModuleLabels: Record<string, string> = {
   devices: '设备管理', ac: 'AC 管理', rail: '轨道交通', config: '配置采集',
   files: '文件管理', network: '网络工具', 'command-reference': '命令说明', logs: '日志维护',
 }
 const keyword = ref('')
-const taskKinds = ['configuration', 'backup', 'diagnostic', 'optical', 'lldp', 'custom'] as const
+const deviceFilter = ref('')
+const historySort = ref('updated_desc')
+const taskKinds = ['backup', 'diagnostic', 'optical', 'lldp', 'custom', 'config_generate'] as const
 const selectedKind = ref<typeof taskKinds[number] | ''>('')
 const pageSize = 50
 const page = ref(1)
-const queryUsesPage = computed(() => !selectedStatuses.value.length && !selectedModules.value.length && !selectedKind.value)
+const allModules = ref(false)
+const createdFrom = ref('')
+const createdThrough = ref('')
+const invalidDates = computed(() => Boolean(createdFrom.value && createdThrough.value && createdFrom.value > createdThrough.value))
+const requestedTaskId = computed(() => {
+  const id = route.query.task_id ?? route.query.task
+  return typeof id === 'string' ? id.trim() : ''
+})
 const detailVisible = ref(false)
 const detailTaskId = ref('')
 const taskContextError = ref('')
@@ -55,15 +65,16 @@ const taskQuery = usePageQuery(async (path: string, signal) => {
   summaryQuery.delete('search')
   summaryQuery.delete('limit')
   summaryQuery.delete('offset')
+  for (const key of ['module', 'kind', 'result', 'created_from', 'created_through', 'sort', 'device_id']) summaryQuery.delete(key)
   const [tasks, summary] = await Promise.all([
     apiRequest<TaskItem[]>(`/api/job-center/tasks?${query}`, { signal }),
-    apiRequest<TaskSummary>(`/api/job-center/summary?${summaryQuery}`, { signal }),
+    apiRequest<TaskSummary>(`/api/job-center/workbench-summary?${summaryQuery}`, { signal }),
   ])
   return { tasks, summary }
 })
 const taskBatch = computed(() => taskQuery.data.value?.tasks ?? [])
-const tasks = computed(() => queryUsesPage.value ? taskBatch.value.slice(0, pageSize) : taskBatch.value)
-const hasNextPage = computed(() => queryUsesPage.value && taskBatch.value.length > pageSize)
+const tasks = computed(() => taskBatch.value.slice(0, pageSize))
+const hasNextPage = computed(() => taskBatch.value.length > pageSize)
 const summary = computed(() => taskQuery.data.value?.summary ?? null)
 const { busy: loading, error, initialLoading } = taskQuery
 const schedules = ref<DeviceTaskSchedule[]>([])
@@ -72,27 +83,22 @@ const planStatus = { WAITING: '待执行', SUBMITTED: '已提交', FAILED: '失�
 let pollingTimer: ReturnType<typeof setInterval> | undefined
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 let pageActive = false
-
-const visibleTasks = computed(() => {
-  return tasks.value.filter((task) => (
-    matchesFilter(task)
-    && (!selectedKind.value || task.details?.kind === selectedKind.value)
-    && (!selectedModules.value.length || selectedModules.value.includes(task.module || ''))
-  ))
-})
+let pendingTaskId = ''
 
 const columns: NcTableColumn<TaskItem>[] = [
   { key: 'selection', label: '', type: 'selection', fixed: 'left', hideable: false },
   { key: 'task', label: '任务', valueType: 'name', fixed: 'left' },
-  { key: 'type', label: '任务类型', valueType: 'text', visible: false, displayValue: row => {
-    const kind = row.details?.kind
+  { key: 'type', label: '任务类型', valueType: 'text', displayValue: row => {
+    const kind = row.task_kind || row.details?.kind
     return typeof kind === 'string' && Object.hasOwn(deviceTaskLabels, kind) ? deviceTaskLabels[kind as DeviceTaskKind] : row.type
   } },
+  { key: 'total', label: '目标数', valueType: 'number', visible: false },
+  { key: 'trigger_source', label: '来源', valueType: 'text', visible: false },
   { key: 'device_name', label: '目标设备', valueType: 'name', displayValue: row => row.device_name || '—' },
-  { key: 'created_time', label: '创建时间', valueType: 'datetime', visible: false, sortable: true, displayValue: row => formatTaskDateTime(row.created_time) },
-  { key: 'finished_time', label: '完成时间', valueType: 'datetime', visible: false, sortable: true, displayValue: row => formatTaskDateTime(row.finished_time) },
-  { key: 'success_count', label: '成功数', valueType: 'number', visible: false, sortable: true },
-  { key: 'failed_count', label: '失败数', valueType: 'number', visible: false, sortable: true },
+  { key: 'created_time', label: '创建时间', valueType: 'datetime', visible: false, displayValue: row => formatTaskDateTime(row.created_time) },
+  { key: 'finished_time', label: '完成时间', valueType: 'datetime', visible: false, displayValue: row => formatTaskDateTime(row.finished_time) },
+  { key: 'success_count', label: '成功数', valueType: 'number', visible: false },
+  { key: 'failed_count', label: '失败数', valueType: 'number', visible: false },
   { key: 'status', label: '状态', valueType: 'status', cellKind: 'tag', displayValue: (row) => taskStatusLabel(row.status) },
   { key: 'business_status', label: '业务结果', valueType: 'status', displayValue: (row) => businessResultText(row) },
   { key: 'progress', label: '进度', valueType: 'percentage' },
@@ -112,19 +118,21 @@ onMounted(() => {
     if (taskStatusOptions.includes(value)) selectedStatuses.value = [value]
   }
   if (taskModuleOptions.includes(module)) selectedModules.value = [module]
+  deviceFilter.value = typeof route.query.device_id === 'string' ? route.query.device_id : ''
   activatePage()
-  const taskId = typeof route.query.task_id === 'string'
-    ? route.query.task_id
-    : typeof route.query.task === 'string'
-      ? route.query.task
-      : ''
-  if (taskId) openTaskDetail(taskId)
+  pendingTaskId = requestedTaskId.value
+  openPendingTask()
 })
 
 watch([() => route.query.create_for_device, () => props.initialKind], ([value, kind]) => {
   initialDeviceUuid.value = typeof value === 'string' ? value.trim() : ''
   createVisible.value = Boolean(initialDeviceUuid.value || kind) && isFeatureEnabled('module.devices')
 }, { immediate: true })
+watch(() => route.query.device_id, (id) => { deviceFilter.value = typeof id === 'string' ? id : '' })
+watch(requestedTaskId, (id) => {
+  pendingTaskId = id
+  openPendingTask()
+})
 onActivated(activatePage)
 onDeactivated(() => {
   pageActive = false
@@ -139,13 +147,14 @@ onBeforeUnmount(() => {
 function activatePage(): void {
   pageActive = true
   startPolling()
+  openPendingTask()
 }
 
 function startPolling(): void {
   if (!pageActive || pollingTimer !== undefined || document.hidden) return
   void refreshTasks()
   pollingTimer = setInterval(() => {
-    if (!loading.value && !keyword.value.trim()) void refreshTasks()
+    if (!loading.value && !searchTimer) void refreshTasks()
   }, 5000)
 }
 
@@ -153,24 +162,38 @@ function stopPolling(): void {
   clearInterval(pollingTimer)
   pollingTimer = undefined
   clearTimeout(searchTimer)
+  searchTimer = undefined
   taskQuery.cancel()
 }
 
 async function refreshTasks(): Promise<void> {
   const site = activeSiteContext.value?.siteId
-  if (!pageActive || !site || siteContextState.value !== 'ready') return
+  if (!pageActive || !site || siteContextState.value !== 'ready' || invalidDates.value) return
   clearTimeout(searchTimer)
-  const query = new URLSearchParams({ device_only: 'true', expected_site: site })
+  searchTimer = undefined
+  const query = new URLSearchParams({ device_only: String(!allModules.value), expected_site: site })
   const search = keyword.value.trim()
   if (search) query.set('search', search)
-  if (queryUsesPage.value) {
-    query.set('limit', String(pageSize + 1))
-    query.set('offset', String((page.value - 1) * pageSize))
-  }
+  query.set('limit', String(pageSize + 1))
+  query.set('offset', String((page.value - 1) * pageSize))
+  if (deviceFilter.value.trim()) query.set('device_id', deviceFilter.value.trim())
+  if (historySort.value !== 'updated_desc') query.set('sort', historySort.value)
+  if (selectedKind.value) query.set('kind', selectedKind.value)
+  if (createdFrom.value) query.set('created_from', createdFrom.value)
+  if (createdThrough.value) query.set('created_through', createdThrough.value)
+  selectedStatuses.value.forEach(status => query.append('result', status))
+  selectedModules.value.forEach(module => query.append('module', module))
   await taskQuery.load(query.toString())
 }
 
-watch([activeSiteContext, siteContextState], () => {
+watch([() => activeSiteContext.value?.siteId, siteContextState], ([site, state], [previousSite, previousState]) => {
+  if (site && site === previousSite && (state === 'loading' || (state === 'ready' && previousState === 'loading'))) {
+    if (state === 'ready') {
+      if (pollingTimer !== undefined) void refreshTasks()
+      openPendingTask()
+    }
+    return
+  }
   clearTimeout(searchTimer)
   page.value = 1
   taskQuery.reset()
@@ -183,14 +206,17 @@ watch([activeSiteContext, siteContextState], () => {
   resultTaskId.value = ''
   schedules.value = []
   schedulesVisible.value = false
+  if (siteContextState.value === 'switching') deviceFilter.value = ''
   if (pollingTimer !== undefined) void refreshTasks()
+  openPendingTask()
 }, { flush: 'sync' })
 
-watch([keyword, selectedStatuses, selectedModules, selectedKind], () => {
+watch([keyword, deviceFilter, historySort, selectedStatuses, selectedModules, selectedKind, allModules, createdFrom, createdThrough], () => {
   page.value = 1
   clearTimeout(searchTimer)
+  searchTimer = undefined
   taskQuery.cancel()
-  if (pollingTimer !== undefined) searchTimer = setTimeout(() => { void refreshTasks() }, 250)
+  if (pollingTimer !== undefined) searchTimer = setTimeout(() => { searchTimer = undefined; void refreshTasks() }, 250)
 })
 
 function changePage(direction: number): void {
@@ -201,6 +227,13 @@ function changePage(direction: number): void {
 function handleVisibility(): void {
   if (document.hidden) stopPolling()
   else startPolling()
+}
+
+function openPendingTask(): void {
+  if (!pendingTaskId || !pageActive || !activeSiteContext.value || siteContextState.value !== 'ready') return
+  const id = pendingTaskId
+  pendingTaskId = ''
+  openTaskDetail(id)
 }
 
 function openTaskDetail(task: TaskItem | string): void {
@@ -244,25 +277,6 @@ async function cancelSchedule(task: DeviceTaskSchedule): Promise<void> {
 function handleDetailLoadError(taskId: string): void {
   taskContextError.value = `未找到任务 ${taskId}，已保留当前任务列表。`
   ElMessage.warning(taskContextError.value)
-}
-
-function matchesFilter(task: TaskItem): boolean {
-  if (!selectedStatuses.value.length) return true
-  const failed = task.status === 'FAILED' || task.business_status === 'FAILED'
-  return selectedStatuses.value.some((filter) => {
-    if (filter === 'active') return activeTaskStatuses.includes(task.status)
-    if (filter === 'completed') return task.status === 'COMPLETED'
-    if (filter === 'failed') return failed
-    if (filter === 'stopped') return ['CANCELLED', 'STOPPED'].includes(task.status)
-    if (filter === 'aborted') return task.status === 'ABORTED' || ['TASK_ONLY_FAILED', 'STALE'].includes(task.mapping_state)
-    if (filter === 'warning') return task.has_warning
-    if (filter === 'attention') return !task.acknowledged_at && (
-      failed
-      || task.status === 'ABORTED'
-      || task.has_warning
-    )
-    return false
-  })
 }
 
 function businessStatusLabel(status: string): string {
@@ -315,19 +329,24 @@ function residentProgressLabel(task: TaskItem): string {
 
     <div class="job-metrics">
       <article><span>任务总数</span><strong>{{ summary?.total ?? '—' }}</strong></article>
-      <article class="active"><span>运行中</span><strong>{{ summary?.active ?? '—' }}</strong></article>
-      <article class="success"><span>已完成</span><strong>{{ summary?.completed ?? '—' }}</strong></article>
+      <article class="active"><span>运行中</span><strong>{{ summary?.running ?? '—' }}</strong></article>
+      <article><span>排队中</span><strong>{{ summary?.queued ?? '—' }}</strong></article>
+      <article class="success"><span>成功</span><strong>{{ summary?.success ?? '—' }}</strong></article>
       <article class="danger"><span>失败</span><strong>{{ summary?.failed ?? '—' }}</strong></article>
-      <article class="warning"><span>有告警</span><strong>{{ summary?.warning ?? '—' }}</strong></article>
+      <article class="warning"><span>部分成功</span><strong>{{ summary?.partial_success ?? '—' }}</strong></article>
+      <article><span>已停止 / 中断</span><strong>{{ summary?.stopped ?? '—' }}</strong></article>
     </div>
 
     <div class="job-workspace" :class="{ 'has-detail': detailVisible }">
       <aside class="job-filters" aria-label="任务分类">
+        <label class="scope-filter"><input :checked="allModules" type="checkbox" @change="allModules = ($event.target as HTMLInputElement).checked" /> 包含其他模块</label>
         <button type="button" :aria-pressed="!selectedKind" @click="selectedKind = ''">全部任务</button>
         <button v-for="kind in taskKinds" :key="kind" type="button"
           :aria-pressed="selectedKind === kind" @click="selectedKind = kind">{{ deviceTaskLabels[kind] }}</button>
         <NcMultiValueFilter v-model="selectedStatuses" :options="taskStatusOptions" :labels="taskStatusLabels" placeholder="全部状态" />
         <NcMultiValueFilter v-model="selectedModules" :options="taskModuleOptions" :labels="taskModuleLabels" placeholder="全部模块" />
+        <label>创建日期从 <input :value="createdFrom" type="date" @change="createdFrom = ($event.target as HTMLInputElement).value" :max="createdThrough || undefined" /></label>
+        <label>创建日期至 <input :value="createdThrough" type="date" @change="createdThrough = ($event.target as HTMLInputElement).value" :min="createdFrom || undefined" /></label>
       </aside>
     <div class="content-card job-table-card">
       <div class="job-toolbar">
@@ -339,6 +358,13 @@ function residentProgressLabel(task: TaskItem): string {
         </div>
         <div class="job-toolbar-actions">
           <el-input v-model="keyword" clearable maxlength="200" placeholder="搜索任务、设备或错误" class="job-search" />
+          <el-input v-model="deviceFilter" clearable maxlength="200" placeholder="设备名称 / UUID / 序列号 / MAC" aria-label="设备历史筛选" class="job-search" />
+          <el-select v-model="historySort" aria-label="全部历史排序" class="job-sort">
+            <el-option value="updated_desc" label="最近更新" />
+            <el-option value="created_desc" label="创建时间 · 新到旧" />
+            <el-option value="created_asc" label="创建时间 · 旧到新" />
+            <el-option value="finished_desc" label="最近完成" />
+          </el-select>
           <el-button :icon="Refresh" :loading="loading" @click="refreshTasks">刷新</el-button>
           <router-link v-if="isFeatureEnabled('module.logs')" :to="{ name: 'logs', query: { tab: 'logs' } }">{{ t('shell.runtime_logs', '运行日志') }}</router-link>
           <el-button v-if="isFeatureEnabled('module.devices')" @click="showSchedules">定时计划</el-button>
@@ -346,18 +372,20 @@ function residentProgressLabel(task: TaskItem): string {
         </div>
       </div>
 
+      <div v-if="invalidDates" class="job-error" role="alert">起始日期应早于或等于结束日期</div>
       <div v-if="error" class="job-error" role="alert">
         任务列表加载失败
         <el-button link type="primary" @click="refreshTasks">重试</el-button>
       </div>
       <el-skeleton v-if="initialLoading" class="job-error" :rows="5" aria-label="正在加载任务" />
-      <NcDataTable v-else :aria-busy="loading" table-id="job-center-tasks" route-key="/tasks" :data="visibleTasks" :columns="columns" empty-text="暂无任务记录" height="max(220px, calc(100dvh - 350px))" row-key="id">
+      <NcDataTable v-else :aria-busy="loading" table-id="job-center-tasks" route-key="/tasks" :data="invalidDates ? [] : tasks" :columns="columns" empty-text="暂无任务记录" height="max(220px, calc(100dvh - 350px))" row-key="id">
         <template #cell-task="{ row }">
           <button class="job-task-link cell-title" type="button" @click="openTaskDetail(row)">{{ row.name }}</button>
         </template>
         <template #cell-status="{ row }"><NcStatusTag :status="row.status" /></template>
         <template #cell-progress="{ row }">
           <span v-if="isResidentTask(row)" class="resident-progress">{{ residentProgressLabel(row) }}</span>
+          <span v-else-if="row.progress_mode === 'indeterminate'">{{ row.current ?? '—' }}</span>
           <el-progress v-else :percentage="row.progress" :stroke-width="5" :aria-label="'执行进度 · ' + row.name" />
         </template>
         <template #cell-actions="{ row }">
@@ -366,7 +394,7 @@ function residentProgressLabel(task: TaskItem): string {
           <el-button v-if="row.type === deviceMaintenanceTask" link type="primary" @click="openDeviceResults(row.id)">执行结果</el-button>
         </template>
       </NcDataTable>
-      <nav v-if="queryUsesPage && (page > 1 || hasNextPage)" class="job-pagination" aria-label="任务分页">
+      <nav v-if="!invalidDates && (page > 1 || hasNextPage)" class="job-pagination" aria-label="任务分页">
         <el-button :disabled="page === 1 || loading" @click="changePage(-1)">上一页</el-button>
         <span>第 {{ page }} 页</span>
         <el-button :disabled="!hasNextPage || loading" @click="changePage(1)">下一页</el-button>
@@ -377,7 +405,7 @@ function residentProgressLabel(task: TaskItem): string {
       v-model="detailVisible"
       :task-id="detailTaskId"
       inline
-      source="job-center"
+      :source="allModules ? 'global-list' : 'job-center'"
       @load-error="handleDetailLoadError"
     />
     </div>
@@ -406,18 +434,22 @@ function residentProgressLabel(task: TaskItem): string {
 .job-workspace { display: grid; grid-template-columns: 168px minmax(0, 1fr); gap: 12px; align-items: start; }
 .job-workspace.has-detail { grid-template-columns: 168px minmax(0, 1fr) minmax(300px, 380px); }
 .job-filters { display: grid; gap: 5px; padding: 8px; background: var(--nc-bg-panel); border: 1px solid var(--nc-border-light); border-radius: var(--nc-radius-sm); min-width: 0; }
+.job-filters label { display: grid; gap: 3px; color: var(--nc-text-secondary); font-size: 12px; }
+.job-filters .scope-filter { display: flex; align-items: center; }
+.job-filters input[type="date"] { width: 100%; min-width: 0; color: var(--nc-text-primary); background: var(--nc-bg-muted); border: 1px solid var(--nc-border); border-radius: var(--nc-radius-sm); padding: 4px; color-scheme: dark; }
 .job-filters button, .job-task-link { padding: 7px 9px; text-align: start; border: 0; border-radius: var(--nc-radius-sm); color: var(--nc-text-primary); background: transparent; cursor: pointer; }
 .job-filters button:hover, .job-task-link:hover { background: var(--nc-bg-hover); }
 .job-filters button[aria-pressed="true"] { background: var(--nc-bg-active); color: var(--nc-text-active); }
 .job-task-link { padding: 3px 6px; width: 100%; font: inherit; font-weight: 600; }
+.job-sort { width: 140px; }
 .job-search { width: min(290px, 100%); }
 .job-pagination { display: flex; align-items: center; justify-content: flex-end; padding: 8px; gap: 8px; }
 .job-center :deep(.task-inline-context) { width: 100%; min-width: 0; max-height: calc(100dvh - 180px); }
 .job-center :deep(.task-inline-context.compact) { width: 48px; }
 .job-center :deep(.task-inline-context .task-detail-content) { padding: 12px; }
 .readonly-alert, .context-alert { margin-bottom: 16px; }
-.job-metrics { display: grid; grid-template-columns: repeat(5, minmax(130px, 1fr)); gap: 14px; margin-bottom: 16px; }
-.job-metrics article { padding: 16px 18px; background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-top: 3px solid var(--nc-border-strong); border-radius: 10px; }
+.job-metrics { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+.job-metrics article { padding: 10px 14px; background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-top: 3px solid var(--nc-border-strong); border-radius: 10px; }
 .job-metrics article.active { border-top-color: var(--nc-primary); }
 .job-metrics article.success { border-top-color: var(--nc-success); }
 .job-metrics article.danger { border-top-color: var(--nc-danger); }

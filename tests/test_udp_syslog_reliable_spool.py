@@ -480,7 +480,7 @@ def _send_fixture(port: int, *, source: str, repeats: int = 1) -> int:
     return len(payloads) * repeats
 
 
-def _receiver(tmp_path: Path, capacity: int = 8) -> SyslogUdpReceiver:
+def _receiver(tmp_path: Path, capacity: int = 8, *, flush_records: int = 100) -> SyslogUdpReceiver:
     repository = GroundUnattendedRepository(
         tmp_path / "ground" / "index.sqlite", site_id="site-a"
     )
@@ -492,7 +492,7 @@ def _receiver(tmp_path: Path, capacity: int = 8) -> SyslogUdpReceiver:
         listen_host="127.0.0.1",
         listen_port=0,
         queue_capacity=capacity,
-        flush_records=100,
+        flush_records=flush_records,
         flush_interval_seconds=0.05,
         event_batch_size=100,
         event_batch_interval_seconds=0.05,
@@ -612,7 +612,8 @@ import threading
 from pathlib import Path
 from tests.test_udp_syslog_reliable_spool import _receiver, _send, _wait_until
 
-receiver = _receiver(Path(sys.argv[1]), capacity=8)
+# The crash point exercises SQLite projection recovery after raw publication.
+receiver = _receiver(Path(sys.argv[1]), capacity=8, flush_records=1)
 entered = threading.Event()
 block = threading.Event()
 
@@ -676,6 +677,32 @@ os._exit(77)
         )]
     assert raw_count == 20
     assert len(projected) == len(set(projected)) == 20
+
+
+def test_dual_transport_ephemeral_port_retries_tcp_conflict(tmp_path: Path, monkeypatch) -> None:
+    repository = GroundUnattendedRepository(tmp_path / "index.sqlite", site_id="site-a")
+    receiver = SyslogUdpReceiver(repository=repository, site_id="site-a")
+    create_tcp = syslog_runtime.TcpServer
+    attempts = []
+
+    def bind_tcp(address, handler):
+        attempts.append(address)
+        if len(attempts) == 1:
+            raise OSError(errno.EADDRINUSE, "TCP port already in use")
+        return create_tcp(address, handler)
+
+    monkeypatch.setattr(syslog_runtime, "TcpServer", bind_tcp)
+    receiver.start(
+        run_id="dual", run_date="2026-12-03", active_dir=tmp_path / "active",
+        listen_host="127.0.0.1", listen_port=0, tcp_enabled=True,
+        queue_capacity=8, flush_records=1, flush_interval_seconds=0.05,
+        event_batch_size=1, event_batch_interval_seconds=0.05,
+    )
+    try:
+        assert len(attempts) >= 2
+        assert receiver._socket.getsockname() == receiver._tcp_server.server_address
+    finally:
+        assert receiver.stop()["success"] is True
 
 
 def test_udp_start_bind_failure_closes_spool_handles(tmp_path: Path) -> None:

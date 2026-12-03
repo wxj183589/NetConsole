@@ -53,6 +53,7 @@ export const userSelectedExportDefinitions = {
   'config.versions_json': { module: 'config', label: '配置版本', filters: [{ name: 'JSON 文件', extensions: ['json'] }], artifactExtensions: ['json'], artifactMediaTypes: ['application/json'] },
   'config.snapshots': zipDefinition('config', '配置快照'),
   'command-reference.markdown': textDefinition('command-reference', '命令说明', 'md'),
+  'system.task_logs': csvDefinition('logs', '任务日志'),
   'system.logs': csvDefinition('logs', '应用日志'),
   'system.field_diagnostic': zipDefinition('logs', '现场诊断包'),
   'system.open_source_txt': textDefinition('logs', '开源清单', 'txt'),

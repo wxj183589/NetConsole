@@ -4,6 +4,7 @@ import { ArrowLeft } from '@element-plus/icons-vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import DeviceDetailPanel from '../../components/device-detail/DeviceDetailPanel.vue'
+import { isFeatureEnabled } from '../../features'
 import { t } from '../../i18n/runtime'
 import { CURRENT_SITE_CHANGED_EVENT } from '../../workspace/site-switch'
 
@@ -33,6 +34,7 @@ function backToDevices(): void {
         <el-button link :icon="ArrowLeft" @click="backToDevices">{{ t('device_archive.back', '返回档案列表') }}</el-button>
         <h1>{{ t('nav.device-archives', '设备档案') }}</h1>
       </div>
+      <RouterLink v-if="!siteChanged && deviceUuid && isFeatureEnabled('module.task_center')" :to="{ name: 'tasks', query: { device_id: deviceUuid } }">设备任务历史</RouterLink>
       <RouterLink :to="{ name: 'device-management' }">{{ t('device_archive.manage', '设备管理') }}</RouterLink>
     </div>
     <DeviceDetailPanel v-if="!siteChanged" :key="opticalHistoryInterface" :device-uuid="deviceUuid" :optical-history-interface="opticalHistoryInterface" mode="page" />
