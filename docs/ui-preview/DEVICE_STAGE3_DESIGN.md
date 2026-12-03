@@ -4,7 +4,7 @@
 
 | 用途 | 已有或新增 Token | 使用方式 |
 | --- | --- | --- |
-| 页面、面板、浮层 | nc-bg-app、nc-bg-surface、nc-bg-elevated | 页面背景、工作区卡片、抽屉和弹层分层 |
+| 页面、面板、浮层 | nc-bg-app、nc-bg-panel、nc-bg-card、nc-bg-elevated | 页面背景、工作区卡片、抽屉和弹层分层 |
 | 分隔与边框 | nc-divider、nc-border-light | 卡片边界及相关内容分区 |
 | 文字 | nc-text-primary、nc-text-secondary、nc-text-tertiary | 主值、字段说明和次要信息 |
 | 品牌与状态 | nc-primary、nc-success、nc-warning、nc-danger 及对应状态背景 | 悬停和选中反馈，状态同时保留文字 |
