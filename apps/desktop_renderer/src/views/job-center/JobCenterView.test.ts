@@ -740,6 +740,7 @@ describe('Job Center saved artifact capability lifecycle', () => {
   })
 
   it('keeps the task list when a requested task id is missing', async () => {
+    setActiveSiteContext({ site_id: 'demo' })
     routeState.query = { module: 'rail', task_id: 'missing-task' }
     routeState.path = '/tasks'
     routeState.name = 'tasks'
@@ -759,6 +760,33 @@ describe('Job Center saved artifact capability lifecycle', () => {
     await nextTick()
     expect(alertTitles(root)).toContain('未找到任务 missing-task，已保留当前任务列表。')
     app.unmount()
+    clearSiteContext()
+  })
+
+  it('waits for the first ready site before opening a deep link and clears it on site switch', async () => {
+    clearSiteContext()
+    routeState.query = { task_id: 'startup-task' }
+    const root = node('root')
+    const pinia = createPinia()
+    const store = useTaskStore(pinia)
+    const select = vi.spyOn(store, 'selectTask').mockResolvedValue(undefined)
+    const app = renderer.createApp(JobCenterView)
+    app.use(pinia)
+    app.mount(root)
+    try {
+      await nextTick()
+      expect(select).not.toHaveBeenCalled()
+      setActiveSiteContext({ site_id: 'alpha' })
+      await nextTick()
+      expect(select).toHaveBeenCalledExactlyOnceWith('startup-task', true)
+      markSiteContextSwitching()
+      setActiveSiteContext({ site_id: 'beta' })
+      await nextTick()
+      expect(select).toHaveBeenCalledTimes(1)
+    } finally {
+      app.unmount()
+      clearSiteContext()
+    }
   })
 
   it('discards previous-site responses after switching', async () => {

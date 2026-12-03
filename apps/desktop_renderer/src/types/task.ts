@@ -16,6 +16,7 @@ export type TaskStatus =
 export interface TaskItem {
   id: string
   type: string
+  task_kind?: string
   name: string
   status: TaskStatus
   lifecycle_status?: string

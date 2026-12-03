@@ -49,7 +49,7 @@ from netconsole.services.network_tools.job_handlers import (
     NETWORK_TOOL_OWNER,
 )
 from netconsole.services.job_center.web_export_event_safety import redact_web_task_text
-from netconsole.services.device_task_service import DEVICE_TASK_OWNER, DEVICE_TASK_TYPE
+from netconsole.services.device_task_service import DEVICE_TASK_LABELS, DEVICE_TASK_OWNER, DEVICE_TASK_TYPE
 from netconsole.services.job_center.artifact_reconciliation import (
     ArtifactReconciliationService,
     ArtifactTaskBinding,
@@ -204,6 +204,15 @@ class JobCenterQueryService:
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return default
 
+    @staticmethod
+    def _device_task_kind(task_name: str, task_type: str, result: dict[str, Any]) -> str:
+        if task_type != DEVICE_TASK_TYPE:
+            return ""
+        kind = str(result.get("kind") or "")
+        if kind in DEVICE_TASK_LABELS:
+            return kind
+        return next((key for key, label in DEVICE_TASK_LABELS.items() if label == task_name), "")
+
     def list_tasks(
         self,
         site_id: str,
@@ -251,7 +260,7 @@ class JobCenterQueryService:
                         continue
                     if keyword and keyword not in self._search_text(task):
                         continue
-                    if kind and task.details.get("kind") != kind:
+                    if kind and task.task_kind != kind and (kind, task.task_kind) != ("backup", "configuration"):
                         continue
                     if modules and task.module not in modules:
                         continue
@@ -924,6 +933,7 @@ class JobCenterQueryService:
         return JobCenterTaskDTO(
             id=task_id,
             type=task_type,
+            task_kind=self._device_task_kind(str(row.get("task_name") or ""), task_type, result),
             name=redact_web_task_text(
                 row.get("task_name") or row.get("task_type") or ""
             ),
@@ -1031,6 +1041,7 @@ class JobCenterQueryService:
 
         summary: dict[str, Any] = {}
         for key in (
+            "kind",
             "business_status",
             "business_outcome",
             "success_count",

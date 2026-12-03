@@ -20,6 +20,7 @@ class JobCenterArtifactDTO(ApiModel):
 class JobCenterTaskDTO(ApiModel):
     id: str
     type: str
+    task_kind: str = ""
     name: str
     status: str
     lifecycle_status: str = ""

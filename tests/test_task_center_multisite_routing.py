@@ -516,6 +516,22 @@ def test_workbench_filters_apply_before_pagination(tmp_path: Path) -> None:
     assert [task.id for task in matching] == ["older-device"]
     assert query.get_summary(SITE_A, device_only=True).queued == 3
 
+    service.create_external_task(
+        task_id="legacy-configuration", task_name="配置收集",
+        task_type="device_maintenance_collection", source="local",
+        owner="web_device_task_center", site_name=SITE_A,
+    )
+    service.create_external_task(
+        task_id="native-backup", task_name="配置备份",
+        task_type="device_maintenance_collection", source="local",
+        owner="web_device_task_center", site_name=SITE_A,
+    )
+    backups = query.list_tasks(SITE_A, device_only=True, kind="backup")
+    assert {item.id: item.task_kind for item in backups} == {
+        "native-backup": "backup",
+        "legacy-configuration": "configuration",
+    }
+
 
 def test_workbench_history_cursor_is_exclusive_and_task_scoped(tmp_path: Path) -> None:
     service = _service(tmp_path)

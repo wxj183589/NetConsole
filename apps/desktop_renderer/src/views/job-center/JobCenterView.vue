@@ -46,6 +46,10 @@ const allModules = ref(false)
 const createdFrom = ref('')
 const createdThrough = ref('')
 const invalidDates = computed(() => Boolean(createdFrom.value && createdThrough.value && createdFrom.value > createdThrough.value))
+const requestedTaskId = computed(() => {
+  const id = route.query.task_id ?? route.query.task
+  return typeof id === 'string' ? id.trim() : ''
+})
 const detailVisible = ref(false)
 const detailTaskId = ref('')
 const taskContextError = ref('')
@@ -77,11 +81,12 @@ const planStatus = { WAITING: '待执行', SUBMITTED: '已提交', FAILED: '失�
 let pollingTimer: ReturnType<typeof setInterval> | undefined
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 let pageActive = false
+let pendingTaskId = ''
 
 const columns: NcTableColumn<TaskItem>[] = [
   { key: 'task', label: '任务', valueType: 'name', fixed: 'left' },
   { key: 'type', label: '任务类型', valueType: 'text', displayValue: row => {
-    const kind = row.details?.kind
+    const kind = row.task_kind || row.details?.kind
     return typeof kind === 'string' && Object.hasOwn(deviceTaskLabels, kind) ? deviceTaskLabels[kind as DeviceTaskKind] : row.type
   } },
   { key: 'total', label: '目标数', valueType: 'number', visible: false },
@@ -111,18 +116,18 @@ onMounted(() => {
   }
   if (taskModuleOptions.includes(module)) selectedModules.value = [module]
   activatePage()
-  const taskId = typeof route.query.task_id === 'string'
-    ? route.query.task_id
-    : typeof route.query.task === 'string'
-      ? route.query.task
-      : ''
-  if (taskId) openTaskDetail(taskId)
+  pendingTaskId = requestedTaskId.value
+  openPendingTask()
 })
 
 watch([() => route.query.create_for_device, () => props.initialKind], ([value, kind]) => {
   initialDeviceUuid.value = typeof value === 'string' ? value.trim() : ''
   createVisible.value = Boolean(initialDeviceUuid.value || kind) && isFeatureEnabled('module.devices')
 }, { immediate: true })
+watch(requestedTaskId, (id) => {
+  pendingTaskId = id
+  openPendingTask()
+})
 onActivated(activatePage)
 onDeactivated(() => {
   pageActive = false
@@ -137,6 +142,7 @@ onBeforeUnmount(() => {
 function activatePage(): void {
   pageActive = true
   startPolling()
+  openPendingTask()
 }
 
 function startPolling(): void {
@@ -187,6 +193,7 @@ watch([activeSiteContext, siteContextState], () => {
   schedules.value = []
   schedulesVisible.value = false
   if (pollingTimer !== undefined) void refreshTasks()
+  openPendingTask()
 }, { flush: 'sync' })
 
 watch([keyword, selectedStatuses, selectedModules, selectedKind, allModules, createdFrom, createdThrough], () => {
@@ -205,6 +212,13 @@ function changePage(direction: number): void {
 function handleVisibility(): void {
   if (document.hidden) stopPolling()
   else startPolling()
+}
+
+function openPendingTask(): void {
+  if (!pendingTaskId || !pageActive || !activeSiteContext.value || siteContextState.value !== 'ready') return
+  const id = pendingTaskId
+  pendingTaskId = ''
+  openTaskDetail(id)
 }
 
 function openTaskDetail(task: TaskItem | string): void {
