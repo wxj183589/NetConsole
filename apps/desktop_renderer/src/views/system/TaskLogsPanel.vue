@@ -3,6 +3,9 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
+import { startTaskLogExport } from '../../api/deviceOperations'
+import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
+import { isFeatureEnabled } from '../../features'
 import { getTaskLogs } from '../../api/tasks'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
@@ -22,6 +25,39 @@ const pageSize = 100
 const pageCursors = ref<(number | undefined)[]>([undefined])
 const nextCursor = ref<number>()
 const logMessage = ref('')
+const exportFrom = ref('')
+const exportThrough = ref('')
+const exporting = ref(false)
+const userSelectedExport = useUserSelectedExport()
+
+async function exportLogs(): Promise<void> {
+  const site = activeSiteContext.value
+  const id = loadedId.value
+  if (!site || !id || exporting.value) return
+  const started = exportFrom.value
+  const ended = exportThrough.value
+  const filters = {
+    device_id: deviceFilter.value.trim(), level: level.value, keyword: keyword.value.trim(),
+    started_at: started ? new Date(started).toISOString() : undefined,
+    ended_at: ended ? new Date(ended).toISOString() : undefined,
+  }
+  exporting.value = true
+  try {
+    await userSelectedExport.submitExportAfterDestinationSelected({
+      action: 'system.task_logs',
+      suggestedName: '任务日志.csv',
+      submit: () => {
+        if (activeSiteContext.value !== site || loadedId.value !== id) throw new Error('任务或局点已变化')
+        return startTaskLogExport(id, site.siteId, filters)
+      },
+      taskId: task => task.task_id,
+    })
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '任务日志导出失败'
+  } finally {
+    exporting.value = false
+  }
+}
 let request = 0
 
 const columns: NcTableColumn<TaskLogLine>[] = [
@@ -93,6 +129,11 @@ onMounted(() => load())
       <el-input v-model="keyword" aria-label="筛选任务日志" placeholder="筛选消息或来源" clearable />
       <el-input v-model="deviceFilter" aria-label="设备 ID" placeholder="设备 ID" clearable />
       <RouterLink v-if="loadedId" :to="{ name: 'tasks', query: { task_id: loadedId } }">查看任务</RouterLink>
+    </div>
+    <div v-if="loadedId && isFeatureEnabled('capability.logs.export')" class="filters">
+      <label>导出开始 <input v-model="exportFrom" type="datetime-local" /></label>
+      <label>导出结束 <input v-model="exportThrough" type="datetime-local" /></label>
+      <el-button :loading="exporting" @click="exportLogs">导出任务日志</el-button>
     </div>
     <el-alert v-if="error" type="error" :title="error" :closable="false" />
     <div class="table-host">

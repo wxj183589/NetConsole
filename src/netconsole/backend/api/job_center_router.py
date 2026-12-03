@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Literal
 
 import asyncio
 
@@ -118,6 +119,8 @@ def list_tasks(
     result_filters: list[str] | None = Query(default=None, alias="result"),
     created_from: date | None = None,
     created_through: date | None = None,
+    sort: Literal["updated_desc", "created_desc", "created_asc", "finished_desc"] = "updated_desc",
+    device_id: str = Query(default="", max_length=200),
     limit: int = Query(default=500, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
     device_only: bool = False,
@@ -134,6 +137,8 @@ def list_tasks(
             result_filters=set(result_filters or ()),
             created_from=created_from.isoformat() if created_from else "",
             created_through=created_through.isoformat() if created_through else "",
+            sort=sort,
+            device_id=device_id,
             limit=limit,
             offset=offset,
             device_only=device_only,

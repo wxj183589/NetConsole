@@ -553,3 +553,20 @@ def test_workbench_history_cursor_is_exclusive_and_task_scoped(tmp_path: Path) -
     assert [line.message for line in latest.lines] == [f"first log {i}" for i in range(5, 8)]
     assert [line.message for line in older.lines] == [f"first log {i}" for i in range(2, 5)]
     assert older.lines[-1].sequence < latest.lines[0].sequence
+
+
+def test_workbench_device_history_matches_batch_items_before_sorted_pagination(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    query = JobCenterQueryService(service.paths)
+    for task_id, device_uuid in (("newer-match", "wanted"), ("middle-other", "other"), ("older-match", "wanted")):
+        service.create_external_task(
+            task_id=task_id, task_type="device_maintenance_collection", task_name="诊断收集",
+            owner="web_device_task_center", source="local", site_name=SITE_A,
+        )
+        service.record_external_event(
+            task_id, "finished", {"result": {"items": [{"device_uuid": device_uuid, "serial_number": device_uuid}]}},
+            source="local", site_name=SITE_A,
+        )
+    matching = query.list_tasks(SITE_A, device_only=True, device_id="wanted", sort="created_asc", limit=1, offset=1)
+    assert [task.id for task in matching] == ["older-match"]
+    assert query.list_tasks(SITE_B, device_id="wanted") == []

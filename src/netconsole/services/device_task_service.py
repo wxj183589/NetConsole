@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import os
 from hashlib import sha256
@@ -16,6 +16,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from netconsole.core.atomic_file import atomic_write_bytes, locked_file
 from netconsole.core.database import Database
+from netconsole.core.paths import PathResolver
 from netconsole.models.device import Device
 from netconsole.models.device_detail import identify_device_platform
 from netconsole.models.task_snapshot import TaskSnapshot, utc_now_iso
@@ -33,6 +34,7 @@ from netconsole.services.device_command_profile_service import (
     DEVICE_INVENTORY_OPERATION_ID,
     device_cli_output_is_unsupported,
 )
+from netconsole.services.device_config_deployment import deployment_command, run_lab_deployment
 from netconsole.services.device_scope import is_current_debug_device
 from netconsole.services.config_collection_web_service import ConfigCollectionApplicationService
 from netconsole.services.device_health_check_application_service import DeviceHealthCheckApplicationService
@@ -49,6 +51,7 @@ from netconsole.services.job_center.local_process_adapter import LocalProcessAda
 from netconsole.services.job_center.task_application_service import TaskApplicationService, TaskResourceConflictError
 from netconsole.services.job_center.web_export_event_safety import redact_web_task_text
 from netconsole.services.netmiko_connection import (
+    connection_targets,
     run_netmiko_with_retry,
     safe_send_command_with_paging,
     sanitize_sensitive_text,
@@ -58,7 +61,7 @@ from netconsole.services.site_manager import SiteManager
 
 DEVICE_TASK_TYPE = "device_maintenance_collection"
 DEVICE_TASK_OWNER = "web_device_task_center"
-DeviceTaskKind = Literal["configuration", "backup", "diagnostic", "optical", "lldp", "version", "custom", "wireless", "mesh", "config_diff", "config_preview", "config_generate", "health", "upgrade_lab"]
+DeviceTaskKind = Literal["configuration", "backup", "diagnostic", "optical", "lldp", "version", "custom", "wireless", "mesh", "config_diff", "config_preview", "config_generate", "health", "upgrade_lab", "config_deploy_preview", "config_deploy"]
 DEVICE_TASK_LABELS = {
     "configuration": "配置收集",
     "backup": "配置备份",
@@ -72,6 +75,8 @@ DEVICE_TASK_LABELS = {
     "config_diff": "配置快照差异",
     "config_preview": "已保存配置快照",
     "config_generate": "生成待审阅配置",
+    "config_deploy_preview": "实验配置预览",
+    "config_deploy": "实验配置下发",
     "health": "设备健康检查",
     "upgrade_lab": "模拟版本升级",
 }
@@ -111,6 +116,12 @@ class DeviceTaskRequest(BaseModel):
     template: CommandTemplatePreviewRequest | None = None
     saved_template: SavedTemplateExecution | None = None
     scheduled_at: AwareDatetime | None = None
+    deployment_preview_id: str | None = Field(default=None, max_length=120)
+    target_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class DeviceTaskTargetChanged(ValueError):
+    pass
 
 
 class DeviceTaskReference(BaseModel):
@@ -160,36 +171,16 @@ class DeviceTaskApplicationService:
                 raise ValueError("模拟升级仅支持立即执行")
         site = SiteManager(self.paths).validate_site_name(site)
         repository = DeviceRepository(Database(self.paths.site_db_path(site)))
-        ids = list(dict.fromkeys(request.device_uuids))
-        if sum((bool(ids), request.group_id is not None, request.organization_uid is not None)) != 1:
-            raise ValueError("请选择设备、分组或组织其中一项目标范围")
-        if request.organization_uid is not None:
-            organization = RailInfrastructureRepository(repository.database)
-            facts = organization.read()
-            if not facts.organization_initialized:
-                raise ValueError("请先初始化组织结构")
-            nodes = {node["uid"]: node for node in facts.nodes}
-            if request.organization_uid not in nodes:
-                raise ValueError("组织节点不存在")
-            included = {request.organization_uid}
-            for _ in range(len(nodes)):
-                descendants = {uid for uid, node in nodes.items() if node.get("parent_uid") in included}
-                expanded = included | descendants
-                if expanded == included:
-                    break
-                included = expanded
-            catalog = organization.organization_catalog(site)
-            ids = [asset.device_uuid for asset in catalog.devices if included.intersection(asset.node_uids)]
-        if request.group_id is not None:
-            group = request.group_id
-            if isinstance(group, int) and group < 1:
-                raise ValueError("设备分组无效")
-            group_filter = "__ungrouped__" if group == "ungrouped" else None if group == "all" else group
-            ids = [str(device.device_uuid) for device in repository.list(group_filter=group_filter)]
-        if not ids or len(ids) > _MAX_TARGETS:
-            raise ValueError(f"每次任务请选择 1 至 {_MAX_TARGETS} 台设备")
-        if set(ids) != repository.get_by_uuids(ids).keys():
-            raise ValueError("目标设备已不存在或不属于当前局点")
+        devices = self._resolve_targets(site, request, repository)
+        ids = [str(device.device_uuid) for device in devices]
+        if request.target_digest:
+            preflight = self._preflight(site, request, repository.database, devices)
+            if preflight["digest"] != request.target_digest:
+                raise DeviceTaskTargetChanged("目标范围或设备资格已变化，请重新预检")
+            if not any(row["eligible"] for row in preflight["targets"]):
+                raise ValueError("没有符合条件的设备")
+        if request.kind in {"config_deploy_preview", "config_deploy"}:
+            return self._start_deployment(site, request, devices)
         if request.kind in {"config_diff", "config_preview", "health"}:
             return self._start_existing_read_only_task(site, request, ids, repository.database)
         if request.template is not None and request.saved_template is not None:
@@ -221,6 +212,123 @@ class DeviceTaskApplicationService:
             return self._save_schedule(site, request, ids, commands, template_info)
         return self._submit_resolved(site, request, ids, commands, template_info, retry_of_task_id)
 
+    def _start_deployment(self, site: str, request: DeviceTaskRequest, targets: list[Device]) -> DeviceTaskReference:
+        if len(targets) != 1 or request.group_id is not None or request.organization_uid is not None:
+            raise ValueError("实验配置执行必须明确选择一台目标设备")
+        if request.scheduled_at or request.template or not request.saved_template:
+            raise ValueError("实验配置执行需要已保存模板且仅支持立即执行")
+        template, rendered = self.template_library(site).preview(request.saved_template)
+        if rendered.preview_digest != request.saved_template.preview_digest or rendered.risk != "configuration_change":
+            raise ValueError("请重新预览已保存的配置模板")
+        if template.device_roles and "switch" not in template.device_roles:
+            raise ValueError("模板不适用于实验交换机")
+        target = targets[0]
+        commands = tuple(rendered.commands)
+        deployment_command(target, commands, self.paths.data_root)
+        metadata: dict[str, object] = {
+            "template_id": template.template_id, "version": template.version,
+            "digest": rendered.preview_digest, "device_roles": template.device_roles,
+        }
+        if request.kind == "config_deploy_preview":
+            if request.deployment_preview_id:
+                raise ValueError("配置预览不得引用其他预览任务")
+            return self._submit_resolved(site, request, [str(target.device_uuid)], commands, metadata, "")
+        preview_id = request.deployment_preview_id or ""
+        repo = self.task_service.repository(site)
+        snapshot = repo.get(preview_id) if preview_id else None
+        if not snapshot or snapshot.owner != DEVICE_TASK_OWNER or snapshot.site_name != site:
+            raise ValueError("找不到当前局点的配置预览")
+        result = snapshot.result or {}
+        if (result.get("kind") != "config_deploy_preview" or result.get("business_status") != "SUCCESS"
+                or not snapshot.finished_time or result.get("template") != metadata):
+            raise ValueError("配置预览与当前模板不匹配")
+        age = (datetime.now(UTC) - datetime.fromisoformat(snapshot.finished_time.replace("Z", "+00:00"))).total_seconds()
+        items = result.get("items", [])
+        if not 0 <= age <= 600 or len(items) != 1 or items[0].get("device_uuid") != target.device_uuid:
+            raise ValueError("配置预览已过期或目标设备不匹配")
+        metadata["deployment"] = items[0]["deployment"]
+        metadata["deployment_expires_at"] = (
+            datetime.fromisoformat(snapshot.finished_time.replace("Z", "+00:00")) + timedelta(minutes=10)
+        ).isoformat()
+        execution_id = "device-deploy-" + sha256(preview_id.encode()).hexdigest()[:32]
+        lock = self._schedule_path(site).with_name("config-deployment-submit.json")
+        with locked_file(lock):
+            if repo.get(execution_id):
+                raise DeviceTaskTargetChanged("该配置预览已经提交")
+            return self._submit_resolved(site, request, [str(target.device_uuid)], commands, metadata, "",
+                                         execution_id=execution_id)
+
+    @staticmethod
+    def _resolve_targets(site: str, request: DeviceTaskRequest, repository: DeviceRepository) -> list[Device]:
+        ids = list(dict.fromkeys(request.device_uuids))
+        if sum((bool(ids), request.group_id is not None, request.organization_uid is not None)) != 1:
+            raise ValueError("请选择设备、分组或组织其中一项目标范围")
+        if request.organization_uid is not None:
+            organization = RailInfrastructureRepository(repository.database)
+            facts = organization.read()
+            if not facts.organization_initialized:
+                raise ValueError("请先初始化组织结构")
+            nodes = {node["uid"]: node for node in facts.nodes}
+            if request.organization_uid not in nodes:
+                raise ValueError("组织节点不存在")
+            included = {request.organization_uid}
+            for _ in range(len(nodes)):
+                descendants = {uid for uid, node in nodes.items() if node.get("parent_uid") in included}
+                expanded = included | descendants
+                if expanded == included:
+                    break
+                included = expanded
+            catalog = organization.organization_catalog(site)
+            ids = [asset.device_uuid for asset in catalog.devices if included.intersection(asset.node_uids)]
+        if request.group_id is not None:
+            group = request.group_id
+            if isinstance(group, int) and group < 1:
+                raise ValueError("设备分组无效")
+            group_filter = "__ungrouped__" if group == "ungrouped" else None if group == "all" else group
+            ids = [str(device.device_uuid) for device in repository.list(group_filter=group_filter)]
+        if not ids or len(ids) > _MAX_TARGETS:
+            raise ValueError(f"每次任务请选择 1 至 {_MAX_TARGETS} 台设备")
+        resolved = repository.get_by_uuids(ids)
+        if set(ids) != resolved.keys():
+            raise ValueError("目标设备已不存在或不属于当前局点")
+        return [resolved[device_id] for device_id in ids]
+
+    def preflight(self, site: str, request: DeviceTaskRequest) -> dict[str, object]:
+        site = SiteManager(self.paths).validate_site_name(site)
+        database = Database(self.paths.site_db_path(site))
+        devices = self._resolve_targets(site, request, DeviceRepository(database))
+        return self._preflight(site, request, database, devices)
+
+    def _preflight(
+        self, site: str, request: DeviceTaskRequest, database: Database, devices: list[Device],
+    ) -> dict[str, object]:
+        facts = DeviceFactRepository(database)
+        allowed_roles = []
+        if request.saved_template:
+            record, preview = self.template_library(site).preview(request.saved_template)
+            if preview.preview_digest != request.saved_template.preview_digest:
+                raise ValueError("模板参数已更改，请重新预览")
+            allowed_roles = record.device_roles
+        targets = []
+        for device in devices:
+            reason = device_task_exclusion(device, request.kind, facts, self.paths, allowed_roles)
+            if not reason and request.kind not in {"config_generate", "config_diff", "config_preview", "upgrade_lab"}:
+                eligible_targets = connection_targets(
+                    replace(device, ssh_enabled=0) if device.device_type == "FIT-AP" else device,
+                )
+                if not eligible_targets:
+                    reason = "未配置可用连接"
+                elif not any(target.password and (target.username or target.protocol == "Telnet") for target in eligible_targets):
+                    reason = "缺少设备登录凭据"
+            targets.append({
+                "device_uuid": str(device.device_uuid), "name": device.name,
+                "address": device.primary_address, "device_type": device.device_type,
+                "eligible": not reason, "reason": reason,
+            })
+        frozen = json.dumps([site, request.kind, sorted(targets, key=lambda row: row["device_uuid"])],
+                            ensure_ascii=False, sort_keys=True)
+        return {"digest": sha256(frozen.encode("utf-8")).hexdigest(), "targets": targets}
+
     def _start_existing_read_only_task(
         self, site: str, request: DeviceTaskRequest, ids: list[str], database: Database,
     ) -> DeviceTaskReference:
@@ -250,7 +358,7 @@ class DeviceTaskApplicationService:
     def _submit_resolved(
         self, site: str, request: DeviceTaskRequest, ids: list[str],
         commands: tuple[str, ...], template_info: dict[str, object], retry_of_task_id: str,
-        *, scheduled_id: str = "",
+        *, scheduled_id: str = "", execution_id: str = "",
     ) -> DeviceTaskReference:
         if request.kind == "upgrade_lab":
             _require_upgrade_lab()
@@ -258,7 +366,7 @@ class DeviceTaskApplicationService:
             not 1 <= len(commands) <= 8 or any(not is_read_only_h3c_command(command) for command in commands)
         ):
             raise ValueError("自定义采集只允许 1 至 8 条已登记的只读查询命令")
-        task_id = scheduled_id or f"device-task-{uuid4().hex}"
+        task_id = scheduled_id or execution_id or f"device-task-{uuid4().hex}"
         self.process_adapter.start_job(BackgroundJob(
             job_id=task_id,
             task_type=DEVICE_TASK_TYPE,
@@ -459,7 +567,7 @@ class DeviceTaskApplicationService:
             raise ValueError("任务结束后才能重试失败设备")
         result = snapshot.result or {}
         kind = result.get("kind")
-        if kind == "config_generate":
+        if kind in {"config_generate", "config_deploy_preview", "config_deploy"}:
             raise ValueError("请重新预览配置模板后生成")
         ids = list(dict.fromkeys(
             str(item["device_uuid"]) for item in result.get("items", [])
@@ -490,6 +598,42 @@ class DeviceTaskApplicationService:
         )
 
 
+def device_task_exclusion(
+    device: Device, kind: str, facts: DeviceFactRepository, paths: PathResolver, allowed_roles: list[str],
+) -> str:
+    if kind in {"upgrade_lab", "config_diff", "config_preview", "health"}:
+        return ""
+    if kind != "config_generate" and not is_current_debug_device(device):
+        return "当前设备不参与收集"
+    stored = facts.get_device_fact(str(device.device_uuid)) or {}
+    platform = identify_device_platform(
+        vendor=device.vendor_key, device_type=device.device_type, software_version=stored.get("software_version"),
+    )
+    if kind == "config_generate":
+        if device.device_type == "FIT-AP":
+            return "配置生成不适用于 FIT-AP"
+        if device.vendor_key != "h3c" or platform.platform != "comware":
+            return "配置模板仅适用于 H3C Comware 设备"
+    elif device.device_type == "FIT-AP":
+        if device.vendor_key != "h3c" or kind not in FIT_AP_TASK_COMMANDS:
+            return "当前任务不适用于 FIT-AP"
+        if not device.telnet_enabled and str(device.protocol or "").casefold() != "telnet":
+            return "FIT-AP 未配置 Telnet"
+    else:
+        support = resolve_device_collection_support(
+            device, DEVICE_INVENTORY_OPERATION_ID, platform_facts=platform, paths=paths,
+        )
+        if not support.supported or device.vendor_key != "h3c":
+            return support.reason_message or "当前任务仅支持 H3C 设备"
+    if kind in {"optical", "lldp"} and platform.role != "switch":
+        return "该采集面向交换机"
+    if kind in {"wireless", "mesh"} and platform.role != "wireless_controller":
+        return "无线与 MESH 采集需要 H3C 无线控制器，FIT-AP 独立采集尚未适配"
+    if allowed_roles and platform.role not in allowed_roles:
+        return "设备类型不在模板适用范围内"
+    return ""
+
+
 def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
     site = SiteManager(context.paths).validate_site_name(str(context.params["site_name"]))
     kind = str(context.params["kind"])
@@ -501,7 +645,7 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
     if kind == "custom":
         if not 1 <= len(commands) <= 8 or any(not is_read_only_h3c_command(command) for command in commands):
             raise ValueError("自定义采集命令未通过只读校验")
-    elif kind != "config_generate":
+    elif kind not in {"config_generate", "config_deploy_preview", "config_deploy"}:
         commands = _COMMANDS.get(kind, ())
     database = Database(context.paths.site_db_path(site))
     devices = DeviceRepository(database)
@@ -518,6 +662,9 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
         item["device_name"] = device.name
         item["management_address"] = device.primary_address
         item["device_type"] = device.device_type
+        device_fact = facts.get_device_fact(device_uuid) or {}
+        item["serial_number"] = device_fact.get("serial_number") or ""
+        item["mac_address"] = device_fact.get("mac_address") or device.mac_address or ""
         if kind == "upgrade_lab":
             context.structured_progress(kind, 0, len(ids), "校验模拟镜像", device_uuid=device_uuid)
             context.check_cancelled()
@@ -535,43 +682,18 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
                 "upgrade_status": result.status, "previous_version": result.previous_version,
                 "software_version": result.current_version, "image_sha256": digest,
             }
-        if kind != "config_generate" and not is_current_debug_device(device):
-            return {**item, "status": "skipped", "message": "当前设备不参与收集"}
-        stored = facts.get_device_fact(device_uuid) or {}
-        platform = identify_device_platform(
-            vendor=device.vendor_key, device_type=device.device_type, software_version=stored.get("software_version"),
-        )
-        allowed_roles = context.params.get("template", {}).get("device_roles", [])
         if device.device_type == "FIT-AP":
             item["device_role"] = "fit_ap"
+        allowed_roles = context.params.get("template", {}).get("device_roles", [])
+        reason = device_task_exclusion(device, kind, facts, context.paths, allowed_roles)
+        if reason:
+            return {**item, "status": "skipped", "message": reason}
         if kind == "config_generate":
-            if device.device_type == "FIT-AP":
-                return {**item, "status": "skipped", "message": "配置生成不适用于 FIT-AP"}
-            if device.vendor_key != "h3c" or platform.platform != "comware":
-                return {**item, "status": "skipped", "message": "配置模板仅适用于 H3C Comware 设备"}
-            if allowed_roles and platform.role not in allowed_roles:
-                return {**item, "status": "skipped", "message": "设备类型不在模板适用范围内"}
             return {**item, "status": "success"}
         task_commands = commands
         if device.device_type == "FIT-AP":
-            if device.vendor_key != "h3c" or kind not in FIT_AP_TASK_COMMANDS:
-                return {**item, "status": "skipped", "message": "当前任务不适用于 FIT-AP"}
-            if not device.telnet_enabled and str(device.protocol or "").casefold() != "telnet":
-                return {**item, "status": "skipped", "message": "FIT-AP 未配置 Telnet"}
             device = replace(device, ssh_enabled=0)
             task_commands = FIT_AP_TASK_COMMANDS[kind]
-        else:
-            support = resolve_device_collection_support(
-                device, DEVICE_INVENTORY_OPERATION_ID, platform_facts=platform, paths=context.paths,
-            )
-            if not support.supported or device.vendor_key != "h3c":
-                return {**item, "status": "skipped", "message": support.reason_message or "当前任务仅支持 H3C 设备"}
-        if kind in {"optical", "lldp"} and platform.role != "switch":
-            return {**item, "status": "skipped", "message": "该采集面向交换机"}
-        if kind in {"wireless", "mesh"} and platform.role != "wireless_controller":
-            return {**item, "status": "skipped", "message": "无线与 MESH 采集需要 H3C 无线控制器，FIT-AP 独立采集尚未适配"}
-        if allowed_roles and platform.role not in allowed_roles:
-            return {**item, "status": "skipped", "message": "设备类型不在模板适用范围内"}
         started = monotonic()
         try:
             result = _collect_device(context, site, kind, device, facts, task_commands)
@@ -620,7 +742,7 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
         business_status = "NO_EFFECTIVE_TARGET"
     return {
         "task_id": context.job_id, "run_id": context.job_id, "kind": kind,
-        "commands": list(commands) if kind in {"custom", "config_generate"} else [],
+        "commands": list(commands) if kind in {"custom", "config_generate", "config_deploy_preview", "config_deploy"} else [],
         "template": context.params.get("template", {}),
         "concurrency": concurrency,
         "command_timeout": int(context.params.get("command_timeout") or 40),
@@ -645,6 +767,23 @@ def _collect_device(
     context: JobContext, site: str, kind: str, device: Device,
     facts: DeviceFactRepository, commands: tuple[str, ...],
 ) -> dict[str, object]:
+    if kind in {"config_deploy_preview", "config_deploy"}:
+        preview = context.params.get("template", {}).get("deployment")
+        if kind == "config_deploy_preview":
+            return run_lab_deployment(context, site, device, commands)
+        expires = context.params.get("template", {}).get("deployment_expires_at")
+        if not isinstance(preview, dict) or not expires:
+            raise ValueError("配置任务缺少已确认的运行基线")
+        if datetime.now(UTC) >= datetime.fromisoformat(expires):
+            raise ValueError("配置预览在执行前已过期")
+        deployment_command(device, commands, context.paths.data_root)
+        backup = config_web_snapshot_fetch(replace(
+            context, params={**context.params, "device_uuid": device.device_uuid}, progress_callback=None,
+        ))
+        if not backup.get("snapshot_ids") or "running" not in backup.get("snapshot_types", []):
+            raise ValueError("配置备份未持久化，停止下发")
+        outcome = run_lab_deployment(context, site, device, commands, preview=preview)
+        return {**outcome, "snapshot_ids": backup["snapshot_ids"]}
     if kind in {"wireless", "mesh"}:
         from netconsole.services.device_task_ac_collection import collect_ac_task
 
@@ -678,10 +817,11 @@ def _collect_device(
         }
 
     def execute(connection, target):
-        responses: list[tuple[str, str]] = []
+        responses: list[tuple[str, str, int]] = []
         command_timeout = max(5, min(120, int(context.params.get("command_timeout") or 40)))
         for index, command in enumerate(commands):
             context.check_cancelled()
+            started = monotonic()
             try:
                 response = safe_send_command_with_paging(
                     connection, command, encoding=target.encoding,
@@ -695,7 +835,7 @@ def _collect_device(
                 if not responses:
                     raise
                 return responses, index, redact_web_task_text(sanitize_sensitive_text(str(exc), device))[:512]
-            responses.append((command, response.strip()))
+            responses.append((command, response.strip(), round((monotonic() - started) * 1000)))
         return responses, None, ""
 
     responses, interrupted_at, interruption = run_netmiko_with_retry(
@@ -706,7 +846,7 @@ def _collect_device(
     command_results = []
     usable = {}
     failures = []
-    for command, response in responses:
+    for command, response, elapsed_ms in responses:
         output = redact_web_task_text(sanitize_sensitive_text(response, device))[:4096]
         rejected = (device.device_type != "FIT-AP" and device_cli_output_is_unsupported(device, response)) or any(
             line.strip().casefold().startswith(CLI_FAILURE_MARKERS) for line in response.splitlines()
@@ -720,7 +860,7 @@ def _collect_device(
         else:
             command_status = "success"
             usable[command] = response
-        command_results.append({"command": command, "status": command_status, "output": output})
+        command_results.append({"command": command, "status": command_status, "output": output, "elapsed_ms": elapsed_ms})
     if interrupted_at is not None:
         interrupted_command = commands[interrupted_at]
         failures.append(f"{interrupted_command}：{interruption or '设备命令执行中断'}")

@@ -3,7 +3,7 @@ import { apiRequest } from './client'
 export const deviceMaintenanceTask = 'device_maintenance_collection'
 const root = '/api/device-operations'
 
-export function getDeviceTaskCapabilities(): Promise<{ upgrade_lab: boolean; fit_ap_tasks?: DeviceTaskKind[] }> {
+export function getDeviceTaskCapabilities(): Promise<{ upgrade_lab: boolean; config_deploy_lab?: boolean; fit_ap_tasks?: DeviceTaskKind[] }> {
   return apiRequest(root + '/capabilities')
 }
 
@@ -12,7 +12,7 @@ export const deviceTaskLabels = {
   optical: '光衰收集', lldp: 'LLDP 收集', version: '版本检查', custom: '自定义命令采集',
   wireless: '无线信息收集', mesh: 'MESH 收集',
   config_diff: '配置快照差异', config_preview: '已保存配置快照', health: '设备健康检查',
-  config_generate: '生成待审阅配置',
+  config_generate: '生成待审阅配置', config_deploy_preview: '实验配置预览', config_deploy: '实验配置下发',
   upgrade_lab: '模拟版本升级',
 } as const
 
@@ -92,7 +92,8 @@ export interface DeviceExecution {
   wireless_summary?: Record<string, unknown>
   ac_time?: string
   records?: Record<string, unknown>[]
-  command_results?: { command: string; status: string; output: string }[]
+  deployment?: { diff: string; address: string; verified?: boolean; restored?: boolean }
+  command_results?: { command: string; status: string; output: string; elapsed_ms?: number }[]
 }
 
 export interface DeviceTaskResult {
@@ -131,7 +132,7 @@ export function previewSavedTemplate(parameters: SavedTemplateParameters): Promi
   return post('/templates/saved-preview', parameters)
 }
 
-export function startDeviceTask(payload: {
+export interface DeviceTaskPayload {
   kind: DeviceTaskKind
   device_uuids: string[]
   group_id: TargetGroup | null
@@ -141,7 +142,20 @@ export function startDeviceTask(payload: {
   scheduled_at?: string
   template?: CommandTemplate
   saved_template?: SavedTemplateParameters & { preview_digest: string }
-}, expectedSite = ''): Promise<DeviceTaskReference> {
+  deployment_preview_id?: string
+  target_digest?: string
+}
+
+export interface DeviceTaskPreflight {
+  digest: string
+  targets: { device_uuid: string; name: string; address: string; device_type: string; eligible: boolean; reason: string }[]
+}
+
+export function preflightDeviceTask(payload: DeviceTaskPayload, expectedSite: string): Promise<DeviceTaskPreflight> {
+  return post('/tasks/preflight?expected_site=' + encodeURIComponent(expectedSite), payload)
+}
+
+export function startDeviceTask(payload: DeviceTaskPayload, expectedSite = ''): Promise<DeviceTaskReference> {
   return post('/tasks' + (expectedSite ? `?expected_site=${encodeURIComponent(expectedSite)}` : ''), payload)
 }
 
@@ -181,4 +195,12 @@ export function startDeviceTaskResultExport(id: string, format: 'xlsx' | 'csv' |
   const query = new URLSearchParams({ format })
   if (expectedSite) query.set('expected_site', expectedSite)
   return post(`/tasks/${encodeURIComponent(id)}/exports?${query}`)
+}
+
+
+export function startTaskLogExport(
+  taskId: string, site: string,
+  filters: { device_id: string; level: string; keyword: string; started_at?: string; ended_at?: string },
+): Promise<{ task_id: string }> {
+  return post(`/tasks/${encodeURIComponent(taskId)}/log-exports?expected_site=${encodeURIComponent(site)}`, filters)
 }

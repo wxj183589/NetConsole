@@ -173,6 +173,9 @@ watch([open, () => props.taskId], ([visible, id]) => {
             <summary>错误与告警详情</summary>
             <pre>{{ [item.message, item.warning_message].filter(Boolean).join('\n') }}</pre>
           </details>
+          <pre v-if="item.deployment">{{ item.deployment.diff }}</pre>
+          <p v-if="item.deployment?.verified">运行配置已验证</p>
+          <p v-if="item.deployment?.restored">原运行配置已恢复</p>
           <dl>
             <template v-if="item.identity_from_current_inventory"><dt>设备信息来源</dt><dd>当前设备台账</dd></template>
             <dt>设备 UUID</dt><dd>{{ item.device_uuid }}</dd>
@@ -193,7 +196,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
             <template v-if="item.ac_time"><dt>AC 时间</dt><dd>{{ item.ac_time }}</dd></template>
           </dl>
           <template v-for="(line, attempt) in item.command_results" :key="attempt">
-            <h4>{{ line.command }} · {{ commandLabels[line.status] || line.status }}</h4>
+            <h4>{{ line.command }} · {{ commandLabels[line.status] || line.status }}<small v-if="line.elapsed_ms !== undefined"> · {{ line.elapsed_ms }} ms</small></h4>
             <pre v-if="line.output">{{ line.output }}</pre>
           </template>
           <details v-if="item.records?.length || item.wireless_summary">

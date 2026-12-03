@@ -8,7 +8,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from netconsole.services.job_center.system_maintenance_contract import (
@@ -228,6 +228,8 @@ class JobCenterQueryService:
         result_filters: set[str] | None = None,
         created_from: str = "",
         created_through: str = "",
+        sort: Literal["updated_desc", "created_desc", "created_asc", "finished_desc"] = "updated_desc",
+        device_id: str = "",
     ) -> list[JobCenterTaskDTO]:
         db_path = self._db_path(site_id)
         if not db_path.is_file():
@@ -236,12 +238,19 @@ class JobCenterQueryService:
             if not self._table_exists(conn, "task_snapshots"):
                 return []
             statement, params = self._visible_tasks_query(conn, device_only=device_only)
-            statement += " ORDER BY task.updated_time DESC, task.task_id DESC"
+            order_by = {
+                "updated_desc": "task.updated_time DESC",
+                "created_desc": "task.created_time DESC",
+                "created_asc": "task.created_time ASC",
+                "finished_desc": "task.finished_time DESC",
+            }[sort]
+            statement += f" ORDER BY {order_by}, task.task_id DESC"
             limit = max(1, min(int(limit), 1000))
             offset = max(0, int(offset))
             normalized_statuses = {str(value).upper() for value in statuses or set() if value}
             keyword = str(search or "").strip().casefold()
-            filtered = bool(keyword or normalized_statuses or warning_only or kind or modules
+            device_filter = device_id.strip().casefold()
+            filtered = bool(device_filter or keyword or normalized_statuses or warning_only or kind or modules
                             or result_filters or created_from or created_through)
             if not filtered:
                 statement += " LIMIT ? OFFSET ?"
@@ -252,6 +261,9 @@ class JobCenterQueryService:
             while rows := cursor.fetchmany(100 if filtered else limit):
                 values = [dict(row) for row in rows]
                 self._hydrate_result_references(db_path, values, include_result=False)
+                if device_filter:
+                    details = [row for row in values if row.get("task_type") == DEVICE_TASK_TYPE]
+                    self._hydrate_result_references(db_path, details, include_result=True)
                 for row in values:
                     task = self._task_from_row(row)
                     if normalized_statuses and task.status.upper() not in normalized_statuses:
@@ -270,6 +282,8 @@ class JobCenterQueryService:
                         continue
                     if result_filters and not result_filters.intersection(self._workbench_filters(task)):
                         continue
+                    if device_filter and not self._matches_device_history(task, row, device_filter):
+                        continue
                     if offset:
                         offset -= 1
                         continue
@@ -277,6 +291,22 @@ class JobCenterQueryService:
                     if len(tasks) == limit:
                         return tasks
             return tasks
+
+    def _matches_device_history(self, task: JobCenterTaskDTO, row: dict[str, object], term: str) -> bool:
+        if term in {task.device_id.casefold(), task.device_name.casefold()}:
+            return True
+        if task.type != DEVICE_TASK_TYPE:
+            return False
+        self._verify_result_reference(row)
+        result = self._json_object(row.get("result_json"))
+        items = result.get("items")
+        if not isinstance(items, list):
+            return False
+        keys = ("device_uuid", "device_name", "serial_number", "mac_address")
+        return any(
+            term in {str(item.get(key) or "").strip().casefold() for key in keys}
+            for item in items if isinstance(item, dict)
+        )
 
     def _workbench_filters(self, task: JobCenterTaskDTO) -> set[str]:
         status = task.status

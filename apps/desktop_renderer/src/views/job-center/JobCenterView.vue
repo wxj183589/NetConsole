@@ -38,6 +38,8 @@ const taskModuleLabels: Record<string, string> = {
   files: '文件管理', network: '网络工具', 'command-reference': '命令说明', logs: '日志维护',
 }
 const keyword = ref('')
+const deviceFilter = ref('')
+const historySort = ref('updated_desc')
 const taskKinds = ['backup', 'diagnostic', 'optical', 'lldp', 'custom', 'config_generate'] as const
 const selectedKind = ref<typeof taskKinds[number] | ''>('')
 const pageSize = 50
@@ -63,7 +65,7 @@ const taskQuery = usePageQuery(async (path: string, signal) => {
   summaryQuery.delete('search')
   summaryQuery.delete('limit')
   summaryQuery.delete('offset')
-  for (const key of ['module', 'kind', 'result', 'created_from', 'created_through']) summaryQuery.delete(key)
+  for (const key of ['module', 'kind', 'result', 'created_from', 'created_through', 'sort', 'device_id']) summaryQuery.delete(key)
   const [tasks, summary] = await Promise.all([
     apiRequest<TaskItem[]>(`/api/job-center/tasks?${query}`, { signal }),
     apiRequest<TaskSummary>(`/api/job-center/workbench-summary?${summaryQuery}`, { signal }),
@@ -93,10 +95,10 @@ const columns: NcTableColumn<TaskItem>[] = [
   { key: 'total', label: '目标数', valueType: 'number', visible: false },
   { key: 'trigger_source', label: '来源', valueType: 'text', visible: false },
   { key: 'device_name', label: '目标设备', valueType: 'name', displayValue: row => row.device_name || '—' },
-  { key: 'created_time', label: '创建时间', valueType: 'datetime', visible: false, sortable: true, displayValue: row => formatTaskDateTime(row.created_time) },
-  { key: 'finished_time', label: '完成时间', valueType: 'datetime', visible: false, sortable: true, displayValue: row => formatTaskDateTime(row.finished_time) },
-  { key: 'success_count', label: '成功数', valueType: 'number', visible: false, sortable: true },
-  { key: 'failed_count', label: '失败数', valueType: 'number', visible: false, sortable: true },
+  { key: 'created_time', label: '创建时间', valueType: 'datetime', visible: false, displayValue: row => formatTaskDateTime(row.created_time) },
+  { key: 'finished_time', label: '完成时间', valueType: 'datetime', visible: false, displayValue: row => formatTaskDateTime(row.finished_time) },
+  { key: 'success_count', label: '成功数', valueType: 'number', visible: false },
+  { key: 'failed_count', label: '失败数', valueType: 'number', visible: false },
   { key: 'status', label: '状态', valueType: 'status', cellKind: 'tag', displayValue: (row) => taskStatusLabel(row.status) },
   { key: 'business_status', label: '业务结果', valueType: 'status', displayValue: (row) => businessResultText(row) },
   { key: 'progress', label: '进度', valueType: 'percentage' },
@@ -116,6 +118,7 @@ onMounted(() => {
     if (taskStatusOptions.includes(value)) selectedStatuses.value = [value]
   }
   if (taskModuleOptions.includes(module)) selectedModules.value = [module]
+  deviceFilter.value = typeof route.query.device_id === 'string' ? route.query.device_id : ''
   activatePage()
   pendingTaskId = requestedTaskId.value
   openPendingTask()
@@ -125,6 +128,7 @@ watch([() => route.query.create_for_device, () => props.initialKind], ([value, k
   initialDeviceUuid.value = typeof value === 'string' ? value.trim() : ''
   createVisible.value = Boolean(initialDeviceUuid.value || kind) && isFeatureEnabled('module.devices')
 }, { immediate: true })
+watch(() => route.query.device_id, (id) => { deviceFilter.value = typeof id === 'string' ? id : '' })
 watch(requestedTaskId, (id) => {
   pendingTaskId = id
   openPendingTask()
@@ -172,6 +176,8 @@ async function refreshTasks(): Promise<void> {
   if (search) query.set('search', search)
   query.set('limit', String(pageSize + 1))
   query.set('offset', String((page.value - 1) * pageSize))
+  if (deviceFilter.value.trim()) query.set('device_id', deviceFilter.value.trim())
+  if (historySort.value !== 'updated_desc') query.set('sort', historySort.value)
   if (selectedKind.value) query.set('kind', selectedKind.value)
   if (createdFrom.value) query.set('created_from', createdFrom.value)
   if (createdThrough.value) query.set('created_through', createdThrough.value)
@@ -193,11 +199,12 @@ watch([activeSiteContext, siteContextState], () => {
   resultTaskId.value = ''
   schedules.value = []
   schedulesVisible.value = false
+  if (siteContextState.value === 'switching') deviceFilter.value = ''
   if (pollingTimer !== undefined) void refreshTasks()
   openPendingTask()
 }, { flush: 'sync' })
 
-watch([keyword, selectedStatuses, selectedModules, selectedKind, allModules, createdFrom, createdThrough], () => {
+watch([keyword, deviceFilter, historySort, selectedStatuses, selectedModules, selectedKind, allModules, createdFrom, createdThrough], () => {
   page.value = 1
   clearTimeout(searchTimer)
   searchTimer = undefined
@@ -344,6 +351,13 @@ function residentProgressLabel(task: TaskItem): string {
         </div>
         <div class="job-toolbar-actions">
           <el-input v-model="keyword" clearable maxlength="200" placeholder="搜索任务、设备或错误" class="job-search" />
+          <el-input v-model="deviceFilter" clearable maxlength="200" placeholder="设备名称 / UUID / 序列号 / MAC" aria-label="设备历史筛选" class="job-search" />
+          <el-select v-model="historySort" aria-label="全部历史排序" class="job-sort">
+            <el-option value="updated_desc" label="最近更新" />
+            <el-option value="created_desc" label="创建时间 · 新到旧" />
+            <el-option value="created_asc" label="创建时间 · 旧到新" />
+            <el-option value="finished_desc" label="最近完成" />
+          </el-select>
           <el-button :icon="Refresh" :loading="loading" @click="refreshTasks">刷新</el-button>
           <router-link v-if="isFeatureEnabled('module.logs')" :to="{ name: 'logs', query: { tab: 'logs' } }">{{ t('shell.runtime_logs', '运行日志') }}</router-link>
           <el-button v-if="isFeatureEnabled('module.devices')" @click="showSchedules">定时计划</el-button>
@@ -420,6 +434,7 @@ function residentProgressLabel(task: TaskItem): string {
 .job-filters button:hover, .job-task-link:hover { background: var(--nc-bg-hover); }
 .job-filters button[aria-pressed="true"] { background: var(--nc-bg-active); color: var(--nc-text-active); }
 .job-task-link { padding: 3px 6px; width: 100%; font: inherit; font-weight: 600; }
+.job-sort { width: 140px; }
 .job-search { width: min(290px, 100%); }
 .job-pagination { display: flex; align-items: center; justify-content: flex-end; padding: 8px; gap: 8px; }
 .job-center :deep(.task-inline-context) { width: 100%; min-width: 0; max-height: calc(100dvh - 180px); }
