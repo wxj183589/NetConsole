@@ -92,7 +92,7 @@ export interface DeviceExecution {
   wireless_summary?: Record<string, unknown>
   ac_time?: string
   records?: Record<string, unknown>[]
-  deployment?: { diff: string; address: string; verified?: boolean; restored?: boolean }
+  deployment?: { diff: string; address: string; verified?: boolean; restored?: boolean; rollback_status?: string; plan_sha256?: string }
   command_results?: { command: string; status: string; output: string; elapsed_ms?: number }[]
 }
 
@@ -142,6 +142,7 @@ export interface DeviceTaskPayload {
   scheduled_at?: string
   template?: CommandTemplate
   saved_template?: SavedTemplateParameters & { preview_digest: string }
+  deployment_confirmed?: boolean
   deployment_preview_id?: string
   target_digest?: string
 }

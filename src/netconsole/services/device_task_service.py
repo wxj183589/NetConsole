@@ -34,7 +34,7 @@ from netconsole.services.device_command_profile_service import (
     DEVICE_INVENTORY_OPERATION_ID,
     device_cli_output_is_unsupported,
 )
-from netconsole.services.device_config_deployment import deployment_command, run_lab_deployment
+from netconsole.services.device_config_deployment import deployment_changes, run_lab_deployment
 from netconsole.services.device_scope import is_current_debug_device
 from netconsole.services.config_collection_web_service import ConfigCollectionApplicationService
 from netconsole.services.device_health_check_application_service import DeviceHealthCheckApplicationService
@@ -116,6 +116,7 @@ class DeviceTaskRequest(BaseModel):
     template: CommandTemplatePreviewRequest | None = None
     saved_template: SavedTemplateExecution | None = None
     scheduled_at: AwareDatetime | None = None
+    deployment_confirmed: bool = False
     deployment_preview_id: str | None = Field(default=None, max_length=120)
     target_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
@@ -213,8 +214,6 @@ class DeviceTaskApplicationService:
         return self._submit_resolved(site, request, ids, commands, template_info, retry_of_task_id)
 
     def _start_deployment(self, site: str, request: DeviceTaskRequest, targets: list[Device]) -> DeviceTaskReference:
-        if len(targets) != 1 or request.group_id is not None or request.organization_uid is not None:
-            raise ValueError("实验配置执行必须明确选择一台目标设备")
         if request.scheduled_at or request.template or not request.saved_template:
             raise ValueError("实验配置执行需要已保存模板且仅支持立即执行")
         template, rendered = self.template_library(site).preview(request.saved_template)
@@ -222,9 +221,10 @@ class DeviceTaskApplicationService:
             raise ValueError("请重新预览已保存的配置模板")
         if template.device_roles and "switch" not in template.device_roles:
             raise ValueError("模板不适用于实验交换机")
-        target = targets[0]
         commands = tuple(rendered.commands)
-        deployment_command(target, commands, self.paths.data_root)
+        ids = [str(target.device_uuid) for target in targets]
+        for target in targets:
+            deployment_changes(target, commands, self.paths.data_root)
         metadata: dict[str, object] = {
             "template_id": template.template_id, "version": template.version,
             "digest": rendered.preview_digest, "device_roles": template.device_roles,
@@ -232,7 +232,9 @@ class DeviceTaskApplicationService:
         if request.kind == "config_deploy_preview":
             if request.deployment_preview_id:
                 raise ValueError("配置预览不得引用其他预览任务")
-            return self._submit_resolved(site, request, [str(target.device_uuid)], commands, metadata, "")
+            return self._submit_resolved(site, request, ids, commands, metadata, "")
+        if not request.deployment_confirmed:
+            raise ValueError("必须明确确认预览中的运行配置变更")
         preview_id = request.deployment_preview_id or ""
         repo = self.task_service.repository(site)
         snapshot = repo.get(preview_id) if preview_id else None
@@ -244,9 +246,12 @@ class DeviceTaskApplicationService:
             raise ValueError("配置预览与当前模板不匹配")
         age = (datetime.now(UTC) - datetime.fromisoformat(snapshot.finished_time.replace("Z", "+00:00"))).total_seconds()
         items = result.get("items", [])
-        if not 0 <= age <= 600 or len(items) != 1 or items[0].get("device_uuid") != target.device_uuid:
+        plans = {item["device_uuid"]: item["deployment"] for item in items
+                 if item.get("status") == "success" and item.get("deployment")}
+        if not 0 <= age <= 600 or set(plans) != set(ids):
             raise ValueError("配置预览已过期或目标设备不匹配")
-        metadata["deployment"] = items[0]["deployment"]
+        metadata["deployment_plans"] = plans
+        metadata["deployment_parent_preview_id"] = preview_id
         metadata["deployment_expires_at"] = (
             datetime.fromisoformat(snapshot.finished_time.replace("Z", "+00:00")) + timedelta(minutes=10)
         ).isoformat()
@@ -255,7 +260,7 @@ class DeviceTaskApplicationService:
         with locked_file(lock):
             if repo.get(execution_id):
                 raise DeviceTaskTargetChanged("该配置预览已经提交")
-            return self._submit_resolved(site, request, [str(target.device_uuid)], commands, metadata, "",
+            return self._submit_resolved(site, request, ids, commands, metadata, "",
                                          execution_id=execution_id)
 
     @staticmethod
@@ -768,7 +773,7 @@ def _collect_device(
     facts: DeviceFactRepository, commands: tuple[str, ...],
 ) -> dict[str, object]:
     if kind in {"config_deploy_preview", "config_deploy"}:
-        preview = context.params.get("template", {}).get("deployment")
+        preview = context.params.get("template", {}).get("deployment_plans", {}).get(str(device.device_uuid))
         if kind == "config_deploy_preview":
             return run_lab_deployment(context, site, device, commands)
         expires = context.params.get("template", {}).get("deployment_expires_at")
@@ -776,7 +781,7 @@ def _collect_device(
             raise ValueError("配置任务缺少已确认的运行基线")
         if datetime.now(UTC) >= datetime.fromisoformat(expires):
             raise ValueError("配置预览在执行前已过期")
-        deployment_command(device, commands, context.paths.data_root)
+        deployment_changes(device, commands, context.paths.data_root)
         backup = config_web_snapshot_fetch(replace(
             context, params={**context.params, "device_uuid": device.device_uuid}, progress_callback=None,
         ))

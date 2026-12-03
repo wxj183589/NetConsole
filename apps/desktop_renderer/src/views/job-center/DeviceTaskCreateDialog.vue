@@ -100,7 +100,7 @@ const draftChanged = computed(() => {
 const dialogSite = ref('')
 const preflight = ref<DeviceTaskPreflight>()
 const hasTarget = computed(() => {
-  if (snapshotTask.value || kind.value === 'config_deploy') return scope.value === 'devices' && targets.value.length === 1
+  if (snapshotTask.value) return scope.value === 'devices' && targets.value.length === 1
   if (scope.value === 'devices') return targets.value.length > 0
   return scope.value === 'group' ? targetGroup.value !== null : Boolean(organizationUid.value)
 })
@@ -281,13 +281,16 @@ async function loadDeploymentPreview(): Promise<void> {
     for (let attempt = 0; attempt < 45; attempt += 1) {
       if (!open.value || site !== dialogSite.value || site !== activeSiteContext.value?.siteId) return
       const result = await getDeviceTaskResult(reference.task_id, site)
-      const item = result.items?.[0]
-      if (item?.deployment && item.status === 'success') {
-        deployment.value = { taskId: reference.task_id, diff: item.deployment.diff }
+      const items = result.items ?? []
+      if (items.length && items.every(item => item.deployment && item.status === 'success')) {
+        deployment.value = {
+          taskId: reference.task_id,
+          diff: items.map(item => `${item.device_name || item.device_uuid} · ${item.deployment?.address}\n${item.deployment?.diff}`).join('\n\n'),
+        }
         return
       }
-      if (item || result.lifecycle === 'FAILED' || result.lifecycle === 'CANCELLED') {
-        throw new Error(item?.message || '无法读取设备配置预览')
+      if (items.length || result.lifecycle === 'FAILED' || result.lifecycle === 'CANCELLED') {
+        throw new Error(items.find(item => item.message)?.message || '无法读取设备配置预览')
       }
       await new Promise(resolve => setTimeout(resolve, 1000))
     }
@@ -305,7 +308,7 @@ async function submit(): Promise<void> {
   error.value = ''
   try {
     const result = await startDeviceTask({
-      ...taskPayload(), target_digest: preflight.value.digest, deployment_preview_id: deployment.value?.taskId,
+      ...taskPayload(), target_digest: preflight.value.digest, deployment_confirmed: Boolean(deployment.value), deployment_preview_id: deployment.value?.taskId,
     }, dialogSite.value)
     open.value = false
     if (result.scheduled_at) emit('scheduled')
@@ -490,7 +493,7 @@ watch(open, (visible) => {
         </ul>
         <pre v-if="preview" class="preview">{{ preview.commands.join('\n') }}</pre>
         <template v-if="kind === 'config_deploy'">
-          <el-alert title="实验配置会变更设备运行配置。当前仅支持可逆的设备名称变更。" type="warning" :closable="false" />
+          <el-alert title="实验配置会变更设备运行配置。仅在隔离实验设备变更运行配置。支持名称或现有接口描述，失败时按读回结果恢复。" type="warning" :closable="false" />
           <pre v-if="deployment" class="preview">{{ deployment.diff }}</pre>
         </template>
       </section>

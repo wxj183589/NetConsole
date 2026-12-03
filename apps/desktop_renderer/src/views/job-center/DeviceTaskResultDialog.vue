@@ -176,6 +176,7 @@ watch([open, () => props.taskId], ([visible, id]) => {
           <pre v-if="item.deployment">{{ item.deployment.diff }}</pre>
           <p v-if="item.deployment?.verified">运行配置已验证</p>
           <p v-if="item.deployment?.restored">原运行配置已恢复</p>
+          <p v-if="item.deployment?.rollback_status">{{ item.deployment.rollback_status }}</p>
           <dl>
             <template v-if="item.identity_from_current_inventory"><dt>设备信息来源</dt><dd>当前设备台账</dd></template>
             <dt>设备 UUID</dt><dd>{{ item.device_uuid }}</dd>
