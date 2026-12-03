@@ -14,14 +14,6 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from netconsole.models.api.asset_deletion import AssetDeletionPreflightRequest
-from netconsole.repositories.device_repository import (
-    AssetDeletionBlockedError,
-    DeviceDeletionConflictError,
-    DeviceMaintenanceConflictError,
-    DeviceMaintenanceNotSupportedError,
-)
-from netconsole.repositories.rail_relationship_repository import RelationshipError
-
 from netconsole.application.device_detail import DeviceDetailApplicationService
 from netconsole.backend.api.error_mapping import map_api_errors
 from netconsole.backend.api.feature_access import require_feature
@@ -94,7 +86,14 @@ from netconsole.models.api.device_detail import (
     DeviceTransceiverPageDTO,
 )
 from netconsole.models.device_address import DeviceAddressError
-from netconsole.services.device_management_web_service import DeviceManagementWebService
+from netconsole.services.device_management_web_service import (
+    AssetDeletionBlockedError,
+    DeviceDeletionConflictError,
+    DeviceMaintenanceConflictError,
+    DeviceMaintenanceNotSupportedError,
+    DeviceManagementWebService,
+    RelationshipError,
+)
 from netconsole.services.device_connection_preflight import (
     DeviceConnectionPreflightError,
 )
