@@ -9,6 +9,7 @@ import { useWorkspaceStore } from '../../stores/workspace'
 import DevicePaneDivider from './DevicePaneDivider.vue'
 import { loadUiPreference, observeUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
 import { deviceLayoutKey, deviceDensityOptions, devicePaneLimits, readDeviceLayout } from './deviceLayout'
+import { deviceDeleteResultRows } from './deviceDeletionPresentation'
 
 import { ApiRequestError } from '../../api/client'
 import { isFeatureEnabled } from '../../features'
@@ -1486,18 +1487,6 @@ function deletePreviewText(rows: DeviceListItem[], token: DeviceDeleteToken): st
   return `将永久删除 ${rows.length} 台设备：${names}${remainder}\n${deleteHistoryText(token)}`
 }
 
-function normalizedDeleteResults(rows: DeviceListItem[], response: Awaited<ReturnType<typeof deleteDevices>>): DeviceDeleteResultItem[] {
-  if (response.results?.length) return response.results
-  const deleted = new Set(response.device_uuids)
-  return rows.map(row => ({
-    device_uuid: row.device_uuid,
-    name: row.name,
-    primary_address: row.primary_address,
-    status: deleted.has(row.device_uuid) ? 'deleted' : 'already_deleted',
-    message: deleted.has(row.device_uuid) ? '设备主体已删除' : '设备已不存在，按幂等成功处理',
-  }))
-}
-
 async function deleteDeviceRows(rows: DeviceListItem[]): Promise<void> {
   if (!rows.length || deleteSubmitting.value) return
   deleteSubmitting.value = true
@@ -1518,7 +1507,7 @@ async function deleteDeviceRows(rows: DeviceListItem[]): Promise<void> {
     if (!accepted) return
     cancelDeviceListRequests()
     const response = await deleteDevices(deviceUuids, token.confirmation_token)
-    deleteResults.value = normalizedDeleteResults(rows, response)
+    deleteResults.value = deviceDeleteResultRows(rows, response)
     deleteResultsVisible.value = rows.length > 1 || deleteResults.value.some(item => item.status === 'failed')
     notifyDeviceInventoryChanged({ siteId: activeSiteId.value, deletedDeviceUuids: response.device_uuids.length ? response.device_uuids : deviceUuids })
     const failed = deleteResults.value.filter(item => item.status === 'failed').length

@@ -20,6 +20,7 @@ from netconsole.core.device_credential_store import (
 from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.core.rail_infrastructure_schema import (
     RAIL_INFRASTRUCTURE_SCHEMA,
+    RAIL_INFRASTRUCTURE_SCHEMA_VERSION,
     RAIL_INFRASTRUCTURE_TABLES,
 )
 from netconsole.core.sqlite_utils import (
@@ -2653,7 +2654,8 @@ class Database:
                         else None
                     )
                     device_deletion_policy_migration = (
-                        not rail_version or str(rail_version[0]) != "3"
+                        not rail_version
+                        or str(rail_version[0]) != RAIL_INFRASTRUCTURE_SCHEMA_VERSION
                     )
                     maintenance_required = (
                         schema_version_before != CURRENT_SCHEMA_VERSION
@@ -2672,10 +2674,17 @@ class Database:
                         rail_version = conn.execute(
                             "SELECT value FROM schema_metadata WHERE key='rail_infrastructure_schema_version'"
                         ).fetchone()
-                        if rail_version and rail_version[0] not in {"1", "2", "3"}:
+                        if rail_version and rail_version[0] not in {
+                            "1",
+                            "2",
+                            "3",
+                            RAIL_INFRASTRUCTURE_SCHEMA_VERSION,
+                        }:
                             raise DatabaseMaintenanceRequiredError("Unsupported rail infrastructure schema version")
                         if startup_policy == "default" and (
-                            not rail_version or rail_version[0] != "3" or any(
+                            not rail_version
+                            or rail_version[0] != RAIL_INFRASTRUCTURE_SCHEMA_VERSION
+                            or any(
                                 not self._table_exists(conn, table) for table in RAIL_INFRASTRUCTURE_TABLES
                             )
                         ):

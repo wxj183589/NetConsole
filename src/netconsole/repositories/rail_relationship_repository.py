@@ -10,6 +10,9 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from netconsole.core.database import Database
+from netconsole.core.rail_infrastructure_schema import (
+    RAIL_INFRASTRUCTURE_SCHEMA_VERSION,
+)
 from netconsole.core.site_identity import load_site_metadata
 from netconsole.models.api.rail_relationship import (
     RelationshipRecord,
@@ -99,7 +102,11 @@ class RailRelationshipRepository:
         version = conn.execute(
             "SELECT value FROM schema_metadata WHERE key='rail_infrastructure_schema_version'"
         ).fetchone()
-        if "rail_infra_relation_state" not in names or not version or version[0] != "3":
+        if (
+            "rail_infra_relation_state" not in names
+            or not version
+            or version[0] != RAIL_INFRASTRUCTURE_SCHEMA_VERSION
+        ):
             raise RelationshipError(
                 "RELATION_MIGRATION_REQUIRED", "工程关系数据库需要通过正式维护入口升级"
             )

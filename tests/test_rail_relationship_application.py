@@ -665,7 +665,7 @@ def test_phase1_additive_migration_is_idempotent_and_rolls_back_on_failure(
             conn.execute(
                 "SELECT value FROM schema_metadata WHERE key='rail_infrastructure_schema_version'"
             ).fetchone()[0]
-                == "3"
+                == "4"
         )
         backup_dir = db_path.parent.parent / "files" / "backups" / "database-migrations"
         backups = list(backup_dir.glob("*before-device-deletion-policy-*.sqlite"))

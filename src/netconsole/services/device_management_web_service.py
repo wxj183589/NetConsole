@@ -135,6 +135,7 @@ from netconsole.repositories.device_group_repository import (
     device_group_sort_key,
 )
 from netconsole.repositories.device_repository import (
+    AssetDeletionBlockedError,
     DeviceDeletionConflictError,
     DeviceMaintenanceConflictError,
     DeviceMaintenanceNotSupportedError,
@@ -142,6 +143,7 @@ from netconsole.repositories.device_repository import (
 )
 from netconsole.repositories.rail_relationship_repository import (
     RailRelationshipRepository,
+    RelationshipError,
 )
 from netconsole.services.rail_transit.base_data_query_service import (
     RailTransitBaseDataQueryService,
@@ -5769,9 +5771,14 @@ def _protocol_from_task_id(task_id: str) -> str:
 
 
 __all__ = [
+    "AssetDeletionBlockedError",
     "DEVICE_CONNECTION_TEST_TASK_TYPE",
     "DEVICE_OPTICAL_REFRESH_TASK_TYPE",
+    "DeviceDeletionConflictError",
+    "DeviceMaintenanceConflictError",
+    "DeviceMaintenanceNotSupportedError",
     "DeviceManagementWebService",
+    "RelationshipError",
     "run_device_connection_test",
     "run_device_csv_import",
     "run_device_detail_collect",

@@ -1,5 +1,7 @@
 """Canonical, additive site schema for rail engineering relationships."""
 
+RAIL_INFRASTRUCTURE_SCHEMA_VERSION = "4"
+
 RAIL_INFRASTRUCTURE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS rail_infra_node (
     node_uid TEXT PRIMARY KEY NOT NULL CHECK (length(trim(node_uid)) > 0),
@@ -194,7 +196,7 @@ CREATE INDEX IF NOT EXISTS ix_device_maintenance_batch_site_time
     ON device_maintenance_batch(site_id, created_at DESC);
 DROP TRIGGER IF EXISTS trg_rail_history_protect_devices;
 INSERT OR REPLACE INTO schema_metadata(key, value, created_at, updated_at)
-VALUES ('rail_infrastructure_schema_version', '3', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+VALUES ('rail_infrastructure_schema_version', '4', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 CREATE TRIGGER IF NOT EXISTS trg_base_revision_rail_infra_node_project_insert
 AFTER INSERT ON rail_infra_node_project BEGIN
     UPDATE schema_metadata SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE key = 'base_data_revision';
@@ -293,7 +295,10 @@ for _table, _key in (
         "BEGIN SELECT RAISE(ABORT,'RELATION_HISTORY_PROTECTED'); END;\n"
     )
 
-# Current projections must never outlive or recreate a deleted inventory owner.
+# A deletion audit is the durable tombstone for a physically deleted device.
+# Legacy databases may contain current projections whose inventory row was never
+# imported, so absence from devices alone cannot distinguish legacy data from a
+# late writer racing a completed deletion.
 for _table in (
     "device_facts",
     "device_interfaces",
@@ -301,12 +306,16 @@ for _table in (
     "device_lldp_neighbors",
 ):
     RAIL_INFRASTRUCTURE_SCHEMA += (
-        f"CREATE TRIGGER IF NOT EXISTS trg_{_table}_require_device_insert "
+        f"DROP TRIGGER IF EXISTS trg_{_table}_require_device_insert;\n"
+        f"DROP TRIGGER IF EXISTS trg_{_table}_require_device_update;\n"
+        f"CREATE TRIGGER trg_{_table}_require_device_insert "
         f"BEFORE INSERT ON {_table} WHEN NOT EXISTS(SELECT 1 FROM devices "
-        "WHERE device_uuid=NEW.device_uuid) BEGIN "
+        "WHERE device_uuid=NEW.device_uuid) AND EXISTS(SELECT 1 FROM "
+        "device_deletion_audit WHERE device_uuid=NEW.device_uuid) BEGIN "
         "SELECT RAISE(ABORT,'DEVICE_OWNER_NOT_FOUND'); END;\n"
-        f"CREATE TRIGGER IF NOT EXISTS trg_{_table}_require_device_update "
+        f"CREATE TRIGGER trg_{_table}_require_device_update "
         f"BEFORE UPDATE OF device_uuid ON {_table} WHEN NOT EXISTS(SELECT 1 FROM devices "
-        "WHERE device_uuid=NEW.device_uuid) BEGIN "
+        "WHERE device_uuid=NEW.device_uuid) AND EXISTS(SELECT 1 FROM "
+        "device_deletion_audit WHERE device_uuid=NEW.device_uuid) BEGIN "
         "SELECT RAISE(ABORT,'DEVICE_OWNER_NOT_FOUND'); END;\n"
     )

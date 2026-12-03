@@ -9,6 +9,7 @@ from netconsole.repositories.device_group_repository import (
     DuplicateGroupName,
     canonical_device_group_name,
 )
+from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_repository import (
     AssetDeletionBlockedError,
     DeviceDeletionRevisionConflictError,
@@ -243,6 +244,53 @@ def test_physical_delete_rolls_back_audit_and_device_on_failure(tmp_path, monkey
         assert conn.execute(
             "SELECT COUNT(*) FROM device_deletion_audit WHERE device_uuid=?", (uid,)
         ).fetchone()[0] == 0
+
+
+def test_legacy_ownerless_current_projection_remains_writable_without_deletion_tombstone(
+    tmp_path,
+):
+    repository = make_repository(tmp_path)
+    with repository.database.connect() as conn, conn:
+        conn.execute(
+            "INSERT INTO device_facts(device_uuid,sysname,collected_at,updated_at) "
+            "VALUES (?,?,?,?)",
+            ("legacy-device", "LEGACY", "2026-01-01", "2026-01-01"),
+        )
+
+    assert DeviceFactRepository(repository.database).get_device_fact(
+        "legacy-device"
+    )["sysname"] == "LEGACY"
+
+
+def test_initialize_replaces_strict_owner_trigger_with_deletion_tombstone_guard(
+    tmp_path,
+):
+    repository = make_repository(tmp_path)
+    with repository.database.connect() as conn, conn:
+        conn.executescript(
+            """
+            DROP TRIGGER trg_device_facts_require_device_insert;
+            CREATE TRIGGER trg_device_facts_require_device_insert
+            BEFORE INSERT ON device_facts
+            WHEN NOT EXISTS(
+                SELECT 1 FROM devices WHERE device_uuid=NEW.device_uuid
+            )
+            BEGIN
+                SELECT RAISE(ABORT,'DEVICE_OWNER_NOT_FOUND');
+            END;
+            UPDATE schema_metadata SET value='3'
+            WHERE key='rail_infrastructure_schema_version';
+            """
+        )
+
+    repository.database.initialize()
+
+    with repository.database.connect() as conn, conn:
+        conn.execute(
+            "INSERT INTO device_facts(device_uuid,collected_at,updated_at) "
+            "VALUES (?,?,?)",
+            ("legacy-device", "2026-01-01", "2026-01-01"),
+        )
 
 
 def test_device_repository_list_uses_name_natural_order(tmp_path):
