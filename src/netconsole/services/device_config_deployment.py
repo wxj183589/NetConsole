@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import Callable
 
 from netconsole.models.device import Device
 from netconsole.parsers.h3c.version_parser import parse_version
@@ -168,11 +169,13 @@ def _write_sysname(connection, name: str) -> None:
 def run_lab_deployment(
     context: JobContext, site: str, device: Device, commands: tuple[str, ...],
     *, preview: dict[str, object] | None = None,
+    checkpoint: Callable[[str, dict[str, object], set[str]], None] | None = None,
+    interrupted: set[str] | None = None,
 ) -> dict[str, object]:
     changes = deployment_changes(device, commands, context.paths.data_root)
     adapter = ComwareConfigAdapter()
     expected = {change.interface: change.value for change in changes}
-    attempted: set[str] = set()
+    attempted: set[str] = set(interrupted or ())
     events: list[dict[str, str]] = []
     context.check_cancelled()
 
@@ -185,7 +188,7 @@ def run_lab_deployment(
     def read(connection, _target):
         return adapter.read(connection, changes)
 
-    baseline = connect(read)
+    baseline = preview["baseline"] if interrupted is not None and preview else connect(read)
     values = baseline["values"]
     diff = []
     for target, desired in expected.items():
@@ -212,6 +215,8 @@ def run_lab_deployment(
             if values[change.interface] != change.value:
                 attempted.add(change.interface)
                 events.append({"phase": "write_attempted", "target": change.interface})
+                if checkpoint:
+                    checkpoint("WRITE_PENDING", audit, attempted)
                 adapter.write(connection, change)
                 events.append({"phase": "write_acknowledged", "target": change.interface})
         context.check_cancelled()
@@ -236,12 +241,23 @@ def run_lab_deployment(
         status = "ROLLBACK_SUCCEEDED" if final == baseline else "MANUAL_INTERVENTION_REQUIRED"
         return status, final
 
+    if interrupted is not None:
+        events.append({"phase": "ROLLBACK_RUNNING", "target": ""})
+        try:
+            rollback, observed = connect(recover, recovery=True)
+        except Exception:
+            rollback, observed = "ROLLBACK_FAILED", None
+        audit.update(rollback_status=rollback, restored=rollback == "ROLLBACK_SUCCEEDED", observed=observed)
+        return {"status": "failed", "message": "前次配置写入中断，已检查恢复结果，请重新预览", "deployment": audit}
+
     try:
         observed = connect(apply)
     except Exception as error:
         if attempted:
             events.append({"phase": "ROLLBACK_PENDING", "target": ""})
             try:
+                if checkpoint:
+                    checkpoint("ROLLBACK_PENDING", audit, attempted)
                 events.append({"phase": "ROLLBACK_RUNNING", "target": ""})
                 rollback, observed = connect(recover, recovery=True)
             except Exception:
@@ -249,4 +265,6 @@ def run_lab_deployment(
             audit.update(rollback_status=rollback, restored=rollback == "ROLLBACK_SUCCEEDED", observed=observed)
         message = redact_web_task_text(sanitize_sensitive_text(str(error), device))
         return {"status": "failed", "message": message, "deployment": {**audit, "verified": False}}
+    if checkpoint:
+        checkpoint("VERIFIED", {**audit, "observed": observed, "verified": True}, attempted)
     return {"status": "success", "deployment": {**audit, "verified": True, "changed": bool(attempted), "observed": observed}}

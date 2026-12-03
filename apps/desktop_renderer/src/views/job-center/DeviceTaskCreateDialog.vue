@@ -65,9 +65,12 @@ watch(kinds, (available) => {
 })
 const groups = ref<DeviceGroup[]>([])
 const labels = new Map<string, DeviceListItem>()
-const source = ref('display transceiver diagnosis interface {{ interface }}')
-const schema = ref('{ "interface": { "type": "interface" } }')
-const values = ref('{ "interface": "GigabitEthernet1/0/1" }')
+const exampleSource = 'display transceiver diagnosis interface {{ interface }}'
+const exampleSchema = '{ "interface": { "type": "interface" } }'
+const exampleValues = '{ "interface": "GigabitEthernet1/0/1" }'
+const source = ref(exampleSource)
+const schema = ref(exampleSchema)
+const values = ref(exampleValues)
 const preview = ref<CommandPreview>()
 const savedPreview = ref<SavedTemplatePreview>()
 const savedTemplates = ref<SavedTemplate[]>([])
@@ -84,6 +87,7 @@ const loadingDevices = ref(false)
 const error = ref('')
 let queryGeneration = 0
 let previewGeneration = 0
+let templateGeneration = 0
 
 const configurationPreview = computed(() => preview.value?.risk === 'configuration_change')
 const commandPreviewReady = computed(() => preview.value?.risk === 'read_only' && (!currentTemplate.value || Boolean(savedPreview.value)))
@@ -144,16 +148,39 @@ function fillTemplate(record: SavedTemplate): void {
   templateEnabled.value = record.enabled
 }
 
-async function pickSaved(id: string): Promise<void> {
+async function pickSaved(id: string, resetValues = true): Promise<void> {
+  const generation = ++templateGeneration
   templateVersions.value = []
+  error.value = ''
+  deployment.value = undefined
+  preflight.value = undefined
+  previewGeneration += 1
+  preview.value = undefined
+  savedPreview.value = undefined
   const record = savedTemplates.value.find((item) => item.template_id === id)
-  if (!record) return
+  if (!record) {
+    source.value = exampleSource
+    schema.value = exampleSchema
+    values.value = exampleValues
+    templateName.value = ''
+    templateCategory.value = '自定义'
+    templateCommandType.value = 'read_only'
+    templateRoles.value = []
+    templateEnabled.value = true
+    return
+  }
   fillTemplate(record)
+  if (resetValues) {
+    const defaults = Object.entries(record.schema_fields)
+      .filter(([, field]) => field.default !== undefined && field.default !== null)
+      .map(([name, field]) => [name, field.default])
+    values.value = JSON.stringify(Object.fromEntries(defaults), null, 2)
+  }
   try {
     const history = await getCommandTemplateVersions(record.template_id)
-    if (currentTemplateId.value === id) templateVersions.value = history
+    if (generation === templateGeneration) templateVersions.value = history
   } catch (cause) {
-    fail(cause)
+    if (generation === templateGeneration) fail(cause)
   }
 }
 
@@ -167,7 +194,7 @@ async function saveTemplate(copy: boolean): Promise<void> {
     const saved = await saveCommandTemplate(definition, copy ? undefined : currentTemplate.value, configTemplateTask.value)
     savedTemplates.value = [saved, ...savedTemplates.value.filter((item) => item.template_id !== saved.template_id)]
     currentTemplateId.value = saved.template_id
-    await pickSaved(saved.template_id)
+    await pickSaved(saved.template_id, false)
   } catch (cause) {
     fail(cause)
   } finally {
@@ -330,6 +357,7 @@ watch(open, (visible) => {
   if (!visible) {
     queryGeneration += 1
     previewGeneration += 1
+    templateGeneration += 1
     return
   }
   step.value = 0
@@ -337,6 +365,11 @@ watch(open, (visible) => {
   preflight.value = undefined
   deviceType.value = ''
   dialogSite.value = activeSiteContext.value?.siteId || ''
+  currentTemplateId.value = ''
+  savedTemplates.value = []
+  void pickSaved('')
+  const templateSite = dialogSite.value
+  const loadGeneration = templateGeneration
   void getDeviceTaskCapabilities().then(
     (capabilities) => {
       upgradeLabEnabled.value = capabilities.upgrade_lab
@@ -364,8 +397,15 @@ watch(open, (visible) => {
   }).catch((cause) => {
     if (open.value && groupSite === dialogSite.value) fail(cause)
   })
-  void listCommandTemplates().then((items) => { savedTemplates.value = items }).catch(fail)
+  void listCommandTemplates().then((items) => {
+    if (loadGeneration === templateGeneration && templateSite === activeSiteContext.value?.siteId) savedTemplates.value = items
+  }).catch((cause) => {
+    if (loadGeneration === templateGeneration && templateSite === activeSiteContext.value?.siteId) fail(cause)
+  })
 }, { immediate: true })
+watch(() => activeSiteContext.value?.siteId, (site) => {
+  if (open.value && site !== dialogSite.value) open.value = false
+}, { flush: 'sync' })
 </script>
 
 <template>

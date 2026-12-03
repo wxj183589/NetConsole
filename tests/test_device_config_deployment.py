@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from netconsole.models.device import Device
+from netconsole.core.paths import PathResolver
 from netconsole.services import device_config_deployment as deployment
 from netconsole.services import device_task_service as tasks
 from netconsole.services.job_center.job_context import JobContext
@@ -31,7 +32,7 @@ def test_deployment_requires_matching_running_backup(tmp_path, monkeypatch, fail
     preview = {"baseline": {"sha256": "confirmed"}}
     context = JobContext("deploy", "config_deploy", {"template": {
         "deployment_plans": {str(device.device_uuid): preview}, "deployment_expires_at": expires,
-    }}, None, None, SimpleNamespace(data_root=tmp_path))
+    }}, None, None, PathResolver(data_root=tmp_path))
 
     def backup(_context):
         if failure == "backup-error":
@@ -108,3 +109,29 @@ def test_reconnect_and_verify_before_restoring(tmp_path, monkeypatch, failure, e
     assert sessions[-1] is None
     if expected == "ROLLBACK_SUCCEEDED":
         assert env.values == dict.fromkeys(PORTS)
+
+
+def test_interrupted_write_is_recovered_without_replaying_deployment(tmp_path, monkeypatch):
+    device = Device(primary_address="192.0.2.25")
+    context = SimpleNamespace(paths=SimpleNamespace(data_root=tmp_path), check_cancelled=lambda: None)
+    fixture = Lab("", dict.fromkeys(PORTS))
+    writes = []
+    monkeypatch.setattr(deployment, "_validate_target", lambda *_args: None)
+    monkeypatch.setattr(deployment.ComwareConfigAdapter, "read", lambda _, *args: fixture.read(*args))
+
+    def write(_adapter, connection, change):
+        writes.append(change)
+        fixture.write(connection, change)
+
+    monkeypatch.setattr(deployment.ComwareConfigAdapter, "write", write)
+    monkeypatch.setattr(deployment, "run_netmiko_with_retry", lambda _device, operation, **_: operation(None, None))
+    confirmed = deployment.run_lab_deployment(context, "demo", device, COMMANDS)["deployment"]
+    fixture.values[PORTS[0]] = "Stage42"
+
+    for _ in range(2):
+        result = deployment.run_lab_deployment(
+            context, "demo", device, COMMANDS, preview=confirmed, interrupted={PORTS[0]},
+        )
+        assert result["status"] == "failed"
+        assert result["deployment"]["rollback_status"] == "ROLLBACK_SUCCEEDED"
+    assert writes == [deployment.ConfigChange(PORTS[0], None)]

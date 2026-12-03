@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import json
 import os
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from itertools import islice
 from pathlib import Path
 from time import monotonic
@@ -768,6 +768,11 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
     }
 
 
+def _deployment_journal(context: JobContext, site: str, device: Device) -> Path:
+    identity = sha256(str(device.device_uuid).encode()).hexdigest()
+    return context.paths.config_center_root(site) / "deployment" / f"{identity}.json"
+
+
 def _collect_device(
     context: JobContext, site: str, kind: str, device: Device,
     facts: DeviceFactRepository, commands: tuple[str, ...],
@@ -782,19 +787,56 @@ def _collect_device(
         if datetime.now(UTC) >= datetime.fromisoformat(expires):
             raise ValueError("配置预览在执行前已过期")
         deployment_changes(device, commands, context.paths.data_root)
-        backup = config_web_snapshot_fetch(replace(
-            context, params={**context.params, "device_uuid": device.device_uuid}, progress_callback=None,
-        ))
-        baseline_sha = preview.get("baseline", {}).get("sha256")
-        running_backup = next((
-            record for record in backup.get("snapshot_versions", [])
-            if record["type"] == "running" and record["content_sha256"] == baseline_sha
-            and record["file_sha256"] and record["id"] in backup.get("snapshot_ids", [])
-        ), None)
-        if not baseline_sha or backup.get("device_uuid") != device.device_uuid or running_backup is None:
-            raise ValueError("缺少与已确认配置基线一致的运行态备份，停止下发")
-        outcome = run_lab_deployment(context, site, device, commands, preview=preview)
-        return {**outcome, "snapshot_ids": backup["snapshot_ids"], "running_snapshot": running_backup}
+        journal = _deployment_journal(context, site, device)
+        with locked_file(journal):
+            if journal.is_file():
+                previous = json.loads(journal.read_text(encoding="utf-8"))
+                if previous["phase"] in {"WRITE_PENDING", "ROLLBACK_PENDING"}:
+                    original = previous["audit"]
+                    snapshot = ConfigSnapshotRepository(Database(context.paths.site_db_path(site))).get(
+                        previous["snapshot"]["id"],
+                    )
+                    if (snapshot.type != "running" or snapshot.device_uuid != device.device_uuid
+                            or snapshot.hash != original["baseline"]["sha256"]
+                            or original["address"] != device.primary_address):
+                        raise ValueError("中断任务的运行态备份无法确认，停止写入")
+                    snapshot_path = (context.paths.site_dir(site) / snapshot.file_path).resolve()
+                    if not snapshot_path.is_relative_to(context.paths.config_center_root(site).resolve()):
+                        raise ValueError("中断任务的运行态备份路径无效，停止写入")
+                    with snapshot_path.open("rb") as stream:
+                        if file_digest(stream, "sha256").hexdigest() != previous["snapshot"]["file_sha256"]:
+                            raise ValueError("中断任务的运行态备份内容已变化，停止写入")
+                    recovery = run_lab_deployment(
+                        context, site, device, tuple(previous["commands"]), preview=original,
+                        interrupted=set(previous["attempted"]),
+                    )
+                    if recovery["deployment"]["rollback_status"] == "ROLLBACK_SUCCEEDED":
+                        previous.update(phase="RECOVERED", recovery=recovery)
+                        atomic_write_bytes(journal, json.dumps(previous, ensure_ascii=False).encode())
+                    return {**recovery, "interrupted_task_id": previous["task_id"],
+                            "running_snapshot": previous["snapshot"]}
+
+            backup = config_web_snapshot_fetch(replace(
+                context, params={**context.params, "device_uuid": device.device_uuid}, progress_callback=None,
+            ))
+            baseline_sha = preview.get("baseline", {}).get("sha256")
+            running_backup = next((
+                record for record in backup.get("snapshot_versions", [])
+                if record["type"] == "running" and record["content_sha256"] == baseline_sha
+                and record["file_sha256"] and record["id"] in backup.get("snapshot_ids", [])
+            ), None)
+            if not baseline_sha or backup.get("device_uuid") != device.device_uuid or running_backup is None:
+                raise ValueError("缺少与已确认配置基线一致的运行态备份，停止下发")
+
+            def checkpoint(phase, audit, attempted):
+                state = {"task_id": context.job_id, "phase": phase, "audit": audit,
+                         "commands": commands, "attempted": sorted(attempted), "snapshot": running_backup}
+                atomic_write_bytes(journal, json.dumps(state, ensure_ascii=False).encode())
+
+            outcome = run_lab_deployment(context, site, device, commands, preview=preview, checkpoint=checkpoint)
+            if outcome.get("deployment", {}).get("rollback_status") == "ROLLBACK_SUCCEEDED":
+                checkpoint("RECOVERED", outcome["deployment"], set())
+            return {**outcome, "snapshot_ids": backup["snapshot_ids"], "running_snapshot": running_backup}
     if kind in {"wireless", "mesh"}:
         from netconsole.services.device_task_ac_collection import collect_ac_task
 

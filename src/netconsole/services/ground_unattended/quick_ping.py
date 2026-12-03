@@ -13,12 +13,12 @@ import hashlib
 import ipaddress
 import json
 import os
-import queue
 import threading
 import time
 import uuid
 import weakref
 from contextlib import contextmanager
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -228,50 +228,42 @@ class _QuickPingCompressionWorker:
 
     def __init__(self, service: QuickPingService, run: QuickPingRun) -> None:
         self.service, self.run = service, run
-        self.queue: queue.Queue[Path] = queue.Queue(maxsize=64)
-        self._deferred: list[Path] = []
-        self._deferred_lock = threading.Lock()
-        self.stopping = threading.Event()
+        self._pending: deque[Path] = deque()
+        self._condition = threading.Condition()
+        self._stopping = False
         self.thread = threading.Thread(target=self._work, name="quick-ping-compressor", daemon=True)
         self.thread.start()
 
     def submit(self, path: Path) -> None:
-        try:
-            self.queue.put_nowait(path)
-        except queue.Full:
-            with self._deferred_lock:
-                if path not in self._deferred and len(self._deferred) < 64:
-                    self._deferred.append(path)
-                    return
-            self.service._storage_error(
-                self.run.run_id,
-                "QUICK_PING_COMPRESSION_QUEUE_FULL",
-                "压缩队列和有限延期队列已满，保留原始文件",
-            )
+        with self._condition:
+            if not self._stopping and len(self._pending) < 128:
+                self._pending.append(path)
+                self._condition.notify()
+                return
+        self.service._storage_error(
+            self.run.run_id,
+            "QUICK_PING_COMPRESSION_QUEUE_UNAVAILABLE",
+            "压缩队列已满或已关闭，保留原始文件",
+        )
 
     def stop(self) -> None:
-        self.stopping.set()
+        with self._condition:
+            self._stopping = True
+            self._condition.notify_all()
         # Called only by the collection thread, never the API or UI thread.
         self.thread.join()
 
     def _work(self) -> None:
-        while not self.stopping.is_set() or not self.queue.empty() or self._deferred:
-            from_queue = False
-            try:
-                path = self.queue.get(timeout=0.1)
-                from_queue = True
-            except queue.Empty:
-                with self._deferred_lock:
-                    path = self._deferred.pop(0) if self._deferred else None
-                if path is None:
-                    continue
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._stopping or self._pending)
+                if not self._pending:
+                    return
+                path = self._pending.popleft()
             try:
                 self.service._compress_segment(self.run.run_id, path)
             except Exception as exc:
                 self.service._storage_error(self.run.run_id, "QUICK_PING_COMPRESSION_FAILED", f"{type(exc).__name__}: {exc}")
-            finally:
-                if from_queue:
-                    self.queue.task_done()
 
 
 @dataclass
@@ -293,6 +285,7 @@ class QuickPingRun:
     _target_stops: dict[str, threading.Event] = field(default_factory=dict, repr=False)
     _target_threads: dict[str, threading.Thread] = field(default_factory=dict, repr=False)
     _stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _time_limit_reached: bool = field(default=False, repr=False)
     _thread: threading.Thread | None = field(default=None, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     _persistence_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
@@ -787,9 +780,11 @@ class QuickPingService:
                     pending.remove(target)
                 run._stop_event.wait(0.025) if not run._stop_event.is_set() else time.sleep(0.025)
             with run._lock:
+                run.state = "STOPPING"
                 states = {value["state"] for value in run.target_runtime.values()}
-                if run.state != "TIME_LIMIT":
-                    run.state = "FAILED" if "FAILED" in states else "CANCELLED" if "CANCELLED" in states else "COMPLETED"
+                terminal = "FAILED" if "FAILED" in states else "CANCELLED" if "CANCELLED" in states else "COMPLETED"
+                if run._time_limit_reached:
+                    terminal = "TIME_LIMIT"
         except Exception as exc:
             run._stop_event.set()
             for event in run._target_stops.values():
@@ -797,30 +792,37 @@ class QuickPingService:
             for thread in run._target_threads.values():
                 if thread.ident is not None:
                     thread.join()
-            run.state, run.error = "FAILED", f"{type(exc).__name__}: {exc}"
+            terminal = "FAILED"
+            with run._lock:
+                run.state, run.error = "STOPPING", f"{type(exc).__name__}: {exc}"
             for target in pending:
                 run.target_runtime[target.target_ip].update(state="FAILED", ended_at=_now(), error=run.error, _close_confirmed=True)
         finally:
             if timer is not None:
                 timer.cancel()
             compressor.stop()
-            with run._lock:
+            with run._persistence_lock, run._lock:
                 run.ended_at = _now()
-            try:
-                self._write_manifest(run)
-                self._persist_run(run, event_type=run.state, force=True)
-                # Pending targets never spawned a child. Worker targets release only
-                # after their own generator close and final persistence succeed.
-                for target in pending:
-                    self._release_ip(run.run_id, target.target_ip)
-                for ip, runtime in run.target_runtime.items():
-                    if runtime.get("_close_confirmed"):
-                        self._release_ip(run.run_id, ip)
-                        runtime.pop("_close_confirmed", None)
-            except Exception as exc:
-                run.error = _append_error(run.error, f"final persistence failed: {exc}")
-                self._storage_error(run.run_id, "QUICK_PING_PERSISTENCE_FAILED", run.error)
-            self.apply_retention()
+                try:
+                    run.state = terminal
+                    self._write_manifest(run)
+                    self._persist_run(run, event_type=terminal, force=True)
+                    # Targets release only after collection and persistence finish.
+                    for target in pending:
+                        self._release_ip(run.run_id, target.target_ip)
+                    for ip, runtime in run.target_runtime.items():
+                        if runtime.get("_close_confirmed"):
+                            self._release_ip(run.run_id, ip)
+                            runtime.pop("_close_confirmed", None)
+                except Exception as exc:
+                    run.state = "FAILED"
+                    run.error = _append_error(run.error, f"final persistence failed: {exc}")
+                    self._storage_error(run.run_id, "QUICK_PING_PERSISTENCE_FAILED", run.error)
+                    try:
+                        self._write_manifest(run)
+                        self._persist_run(run, event_type="FAILED", force=True)
+                    except Exception as retry_error:
+                        self._storage_error(run.run_id, "QUICK_PING_PERSISTENCE_FAILED", str(retry_error))
 
     def _run_target(self, run: QuickPingRun, target: QuickPingTarget, compressor: _QuickPingCompressionWorker) -> None:
         ip = target.target_ip
@@ -1275,13 +1277,14 @@ class QuickPingService:
         changed = False
         with run._lock:
             if run.state == "RUNNING":
-                run.state = "TIME_LIMIT"
+                run.state = "STOPPING"
+                run._time_limit_reached = True
                 run._stop_event.set()
                 for event in run._target_stops.values():
                     event.set()
                 changed = True
         if changed:
-            self._persist_run(run, event_type="TIME_LIMIT", force=True)
+            self._persist_run(run, event_type="STOPPING", force=True)
 
     def _run_output_root(self, run: QuickPingRun, target: QuickPingTarget) -> Path:
         return (
