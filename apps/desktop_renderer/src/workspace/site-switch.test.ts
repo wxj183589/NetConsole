@@ -6,6 +6,7 @@ import {
   coordinateSiteSwitch,
   CURRENT_SITE_CHANGED_EVENT,
   notifyBeforeSiteSwitch,
+  observeDesktopSiteCommits,
   SITE_CONTEXT_CHANGED_EVENT,
   SITE_SWITCH_METADATA_EVENT,
   SiteSwitchCancelled,
@@ -18,6 +19,26 @@ beforeEach(() => {
 })
 
 describe('site switch coordination', () => {
+  it('updates a receiving desktop window and emits the canonical event once', () => {
+    const stop = observeDesktopSiteCommits()
+    const listener = vi.fn()
+    window.addEventListener(CURRENT_SITE_CHANGED_EVENT, listener)
+    try {
+      const site = { siteId: 'line-b', displayName: '线路 B', revision: 'rev-b' }
+      window.dispatchEvent(new StorageEvent('storage', {
+        key: 'netconsole.site-context.committed',
+        newValue: JSON.stringify(site),
+        storageArea: localStorage,
+      }))
+      expect(getSiteContextSnapshot()).toEqual(site)
+      expect(listener).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ detail: site }))
+      expect(localStorage.getItem('netconsole.site-context.committed')).toBeNull()
+    } finally {
+      window.removeEventListener(CURRENT_SITE_CHANGED_EVENT, listener)
+      stop()
+    }
+  })
+
   it('uses the canonical current-site-changed event after a successful commit', () => {
     expect(CURRENT_SITE_CHANGED_EVENT).toBe('netconsole:current-site-changed')
   })

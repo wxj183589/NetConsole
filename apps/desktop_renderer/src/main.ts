@@ -6,6 +6,7 @@ import router from './router'
 import { useWorkspaceStore } from './stores/workspace'
 import { getHealth } from './api/client'
 import { refreshSiteContext } from './stores/siteContext'
+import { observeDesktopSiteCommits } from './workspace/site-switch'
 import {
   getPlatformAdapter,
   initializePlatformRuntime,
@@ -70,6 +71,7 @@ async function bootstrap(): Promise<void> {
   }
   await measureStartupStage('renderer.system_appearance', 'IPC:read persisted appearance', initializeSystemAppearance)
   observeSystemAppearanceChanges()
+  if (window.netconsoleDesktop) observeDesktopSiteCommits()
   const pinia = createPinia()
   const application = createApp(App).use(pinia).use(router)
   await measureStartupStage('renderer.router_ready', 'initial route component resolution', () => router.isReady())

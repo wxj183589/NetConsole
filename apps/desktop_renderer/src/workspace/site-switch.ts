@@ -2,6 +2,7 @@ import {
   markSiteContextRollback,
   markSiteContextSwitching,
   setActiveSiteContext,
+  siteContextFromRecord,
   type SiteContext,
 } from '../stores/siteContext'
 
@@ -18,12 +19,38 @@ export interface BeforeSiteSwitchDetail {
 
 export interface SiteContextChangedDetail extends SiteContext {}
 
+const SITE_COMMIT_STORAGE_KEY = 'netconsole.site-context.committed'
+
 export function notifySiteContextChanged(context?: unknown): void {
   const committed = context ? setActiveSiteContext(context) : null
+  dispatchSiteContextChanged(committed)
+  if (committed && window.netconsoleDesktop) {
+    try {
+      localStorage.setItem(SITE_COMMIT_STORAGE_KEY, JSON.stringify(committed))
+    } catch { /* The originating window has already been updated. */ }
+  }
+}
+
+function dispatchSiteContextChanged(committed: SiteContext | null): void {
   window.dispatchEvent(new CustomEvent<SiteContextChangedDetail | undefined>(
     SITE_CONTEXT_CHANGED_EVENT,
     committed ? { detail: committed } : undefined,
   ))
+}
+
+export function observeDesktopSiteCommits(): () => void {
+  const listener = (event: StorageEvent) => {
+    if (event.key !== SITE_COMMIT_STORAGE_KEY || !event.newValue || event.storageArea !== localStorage) return
+    let context: SiteContext | null
+    try {
+      context = siteContextFromRecord(JSON.parse(event.newValue))
+    } catch {
+      return
+    }
+    if (context) dispatchSiteContextChanged(setActiveSiteContext(context))
+  }
+  window.addEventListener('storage', listener)
+  return () => window.removeEventListener('storage', listener)
 }
 
 export class SiteSwitchCancelled extends Error {
