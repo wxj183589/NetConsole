@@ -111,6 +111,11 @@ export interface TaskLogTail {
 
 export interface TaskSummary {
   total: number
+  running?: number
+  queued?: number
+  success?: number
+  partial_success?: number
+  stopped?: number
   active: number
   completed: number
   failed: number

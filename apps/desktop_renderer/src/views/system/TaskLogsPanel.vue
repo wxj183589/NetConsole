@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 
+import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getTaskLogs } from '../../api/tasks'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
@@ -16,6 +17,10 @@ const error = ref('')
 const loading = ref(false)
 const logs = ref<TaskLogLine[]>([])
 const selected = ref<TaskLogLine>()
+const pageSize = 100
+const pageCursors = ref<(number | undefined)[]>([undefined])
+const nextCursor = ref<number>()
+const logMessage = ref('')
 let request = 0
 
 const columns: NcTableColumn<TaskLogLine>[] = [
@@ -32,20 +37,28 @@ const visible = computed(() => {
   )
 })
 
-async function load(): Promise<void> {
-  const id = taskId.value.trim()
+async function load(cursors: (number | undefined)[] = [undefined], id = taskId.value.trim()): Promise<void> {
+  const site = activeSiteContext.value?.siteId
   const current = ++request
-  logs.value = []
   selected.value = undefined
-  loadedId.value = ''
   error.value = ''
-  loading.value = Boolean(id)
-  if (!id) return
+  loading.value = Boolean(id && site && siteContextState.value === 'ready')
+  if (cursors.length === 1 && cursors[0] === undefined) {
+    loadedId.value = ''
+    logs.value = []
+    logMessage.value = ''
+    pageCursors.value = [undefined]
+    nextCursor.value = undefined
+  }
+  if (!site || !loading.value) return
   try {
-    const result = await getTaskLogs(id)
+    const result = await getTaskLogs(id, pageSize + 1, site, cursors.at(-1))
     if (current !== request) return
-    logs.value = result.lines
+    logs.value = result.lines.slice(-pageSize)
+    nextCursor.value = result.lines.length > pageSize ? logs.value[0]?.sequence : undefined
+    pageCursors.value = cursors
     loadedId.value = id
+    logMessage.value = result.message
   } catch (cause) {
     if (current === request) error.value = cause instanceof Error ? cause.message : '读取任务日志失败'
   } finally {
@@ -53,18 +66,20 @@ async function load(): Promise<void> {
   }
 }
 
+watch([activeSiteContext, siteContextState], () => { void load() }, { flush: 'sync' })
+onBeforeUnmount(() => { request += 1 })
 watch(() => props.initialTaskId, (id) => {
   taskId.value = id
   void load()
 })
-onMounted(load)
+onMounted(() => load())
 </script>
 
 <template>
   <section class="task-logs">
     <div class="filters">
-      <el-input v-model="taskId" aria-label="任务 ID" placeholder="任务 ID" clearable maxlength="200" @keyup.enter="load" />
-      <el-button type="primary" :loading="loading" :disabled="!taskId.trim()" @click="load">查询</el-button>
+      <el-input v-model="taskId" aria-label="任务 ID" placeholder="任务 ID" clearable maxlength="200" @keyup.enter="load()" />
+      <el-button type="primary" :loading="loading" :disabled="!taskId.trim()" @click="load()">查询</el-button>
       <el-select v-model="level" aria-label="日志级别" placeholder="全部级别" clearable>
         <el-option label="信息" value="INFO" />
         <el-option label="警告" value="WARNING" />
@@ -78,10 +93,14 @@ onMounted(load)
     <div class="table-host">
       <NcDataTable
         v-loading="loading" :data="visible" :columns="columns" table-id="system-task-log-entries"
-        route-key="/logs" height="100%" :empty-text="loadedId ? '暂无匹配记录' : '请输入任务 ID'"
+        route-key="/logs" height="100%" :empty-text="loadedId ? (logMessage || '暂无匹配记录') : '请输入任务 ID'"
         highlight-current-row @row-click="selected = $event"
       />
     </div>
+    <nav v-if="loadedId && (nextCursor !== undefined || pageCursors.length > 1)" class="filters" aria-label="历史日志分页">
+      <el-button :disabled="loading || pageCursors.length === 1" @click="load(pageCursors.slice(0, -1), loadedId)">较新</el-button>
+      <el-button :disabled="loading || nextCursor === undefined" @click="load([...pageCursors, nextCursor], loadedId)">较早</el-button>
+    </nav>
     <pre v-if="selected" class="details">{{ selected.message }}<template v-if="selected.details && Object.keys(selected.details).length">{{ '\n\n' + JSON.stringify(selected.details, null, 2) }}</template></pre>
   </section>
 </template>

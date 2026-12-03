@@ -23,8 +23,11 @@ export function getTask(id: string, site = '', deviceOnly = false): Promise<Task
   return apiRequest<TaskItem>(`/api/job-center/tasks/${encodeURIComponent(id)}${query.size ? '?' + query : ''}`)
 }
 
-export function getTaskLogs(id: string, tail = 300, site = ''): Promise<TaskLogTail> {
-  return apiRequest<TaskLogTail>(`/api/job-center/tasks/${encodeURIComponent(id)}/logs?tail=${tail}${siteQuery(site, '&')}`)
+export function getTaskLogs(id: string, tail = 300, site = '', beforeSequence?: number): Promise<TaskLogTail> {
+  const query = new URLSearchParams({ tail: String(tail) })
+  if (site) query.set('expected_site', site)
+  if (beforeSequence !== undefined) query.set('before_sequence', String(beforeSequence))
+  return apiRequest<TaskLogTail>(`/api/job-center/tasks/${encodeURIComponent(id)}/logs?${query}`)
 }
 
 export function cancelTask(id: string, site = ''): Promise<TaskItem> {

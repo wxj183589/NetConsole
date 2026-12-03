@@ -52,6 +52,7 @@ export const useTaskStore = defineStore('tasks', () => {
   let socket: WebSocket | null = null
   let socketReconnectTimer: number | null = null
   let socketRefreshTimer: number | null = null
+  let eventLogTimer: number | null = null
   let socketReconnectEnabled = false
 
   const runningCount = computed(() => tasks.value.filter((task) => activeTaskStatuses.includes(task.status)).length)
@@ -300,6 +301,12 @@ export const useTaskStore = defineStore('tasks', () => {
 
   function setLogsExpanded(value: boolean): void {
     logsExpanded.value = value
+    if (!value) {
+      logContextGeneration += 1
+      activeLogRequest = null
+      if (eventLogTimer !== null) window.clearTimeout(eventLogTimer)
+      eventLogTimer = null
+    }
     if (logTimer !== null) window.clearInterval(logTimer)
     logTimer = null
     if (value && pollingConsumers.size && detailVisible && !logPollingStopped) {
@@ -337,11 +344,18 @@ export const useTaskStore = defineStore('tasks', () => {
     if (socket && socket.readyState <= WebSocket.OPEN) return
     socketReconnectEnabled = true
     socket = new WebSocket(resolveWebSocketUrl('/ws/tasks'))
-    socket.onopen = () => { void refresh() }
+    const connected = socket
+    socket.onopen = () => {
+      if (socket !== connected) return
+      void refresh()
+      void refreshLogs()
+    }
     socket.onmessage = (message) => {
+      if (socket !== connected) return
       try {
         const event = JSON.parse(String(message.data)) as {
           type?: string
+          task_id?: string
           payload?: {
             tasks?: TaskItem[]
             task_ids?: string[]
@@ -363,18 +377,22 @@ export const useTaskStore = defineStore('tasks', () => {
           )
           return
         }
-        if (event.type !== 'heartbeat') scheduleSocketRefresh()
+        if (event.type !== 'heartbeat') {
+          scheduleSocketRefresh()
+          if (event.task_id && event.task_id === selected.value?.id) scheduleEventLogRefresh()
+        }
       } catch {
         // REST 仍是事实来源；损坏事件由下一个正常事件或轮询恢复。
       }
     }
     socket.onclose = () => {
+      if (socket !== connected) return
       socket = null
       if (socketReconnectEnabled && pollingConsumers.size) {
         socketReconnectTimer = window.setTimeout(connectSocket, 2000)
       }
     }
-    socket.onerror = () => socket?.close()
+    socket.onerror = () => connected.close()
   }
 
   function disconnectSocket(): void {
@@ -383,8 +401,20 @@ export const useTaskStore = defineStore('tasks', () => {
     socketReconnectTimer = null
     if (socketRefreshTimer !== null) window.clearTimeout(socketRefreshTimer)
     socketRefreshTimer = null
-    socket?.close()
+    if (eventLogTimer !== null) window.clearTimeout(eventLogTimer)
+    eventLogTimer = null
+    const disconnected = socket
     socket = null
+    disconnected?.close()
+  }
+
+  function scheduleEventLogRefresh(): void {
+    if (!logsExpanded.value || logPollingStopped || eventLogTimer !== null) return
+    const generation = logContextGeneration
+    eventLogTimer = window.setTimeout(() => {
+      eventLogTimer = null
+      if (generation === logContextGeneration) void refreshLogs()
+    }, 250)
   }
 
   function scheduleSocketRefresh(immediate = false): void {

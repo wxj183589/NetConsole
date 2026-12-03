@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import date
+
 import asyncio
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
@@ -110,6 +112,11 @@ def list_tasks(
     task_status: list[str] | None = Query(default=None, alias="status"),
     search: str = Query(default="", max_length=200),
     warning_only: bool = False,
+    kind: str = Query(default="", max_length=80),
+    modules: list[str] | None = Query(default=None, alias="module"),
+    result_filters: list[str] | None = Query(default=None, alias="result"),
+    created_from: date | None = None,
+    created_through: date | None = None,
     limit: int = Query(default=500, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
     device_only: bool = False,
@@ -121,6 +128,11 @@ def list_tasks(
             statuses=set(task_status or ()),
             search=search,
             warning_only=warning_only,
+            kind=kind,
+            modules=set(modules or ()),
+            result_filters=set(result_filters or ()),
+            created_from=created_from.isoformat() if created_from else "",
+            created_through=created_through.isoformat() if created_through else "",
             limit=limit,
             offset=offset,
             device_only=device_only,
@@ -262,9 +274,10 @@ def logs(
     request: Request,
     task_id: str,
     tail: int = Query(default=300, ge=1, le=300),
+    before_sequence: int | None = Query(default=None, ge=1),
     expected_site: str | None = None,
 ) -> JobCenterLogTailDTO:
-    result = _query(lambda: _service(request).get_logs(_query_site(request, expected_site), task_id, tail=tail))
+    result = _query(lambda: _service(request).get_logs(_query_site(request, expected_site), task_id, tail=tail, before_sequence=before_sequence))
     if result is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
     return result

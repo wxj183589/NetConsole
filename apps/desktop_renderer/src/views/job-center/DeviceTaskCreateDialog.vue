@@ -16,6 +16,8 @@ import { isFeatureEnabled } from '../../features'
 const open = defineModel<boolean>({ required: true })
 const props = defineProps<{ initialDeviceUuid?: string; initialKind?: DeviceTaskKind }>()
 const emit = defineEmits<{ submitted: [id: string]; scheduled: [] }>()
+const step = ref(0)
+const stepLabels = ['任务类型', '目标设备', '执行参数', '确认计划']
 const scheduledAt = ref('')
 const upgradeLabEnabled = ref(false)
 const fitApTasks = ref<DeviceTaskKind[]>()
@@ -44,6 +46,7 @@ const commandTimeout = ref(40)
 const targets = ref<string[]>(props.initialDeviceUuid ? [props.initialDeviceUuid] : [])
 const targetGroup = ref<TargetGroup | null>(null)
 const deviceGroupFilter = ref('')
+const deviceType = ref('')
 let deviceSearch = ''
 const devices = ref<DeviceListItem[]>([])
 const fitApOnly = computed(() => scope.value === 'devices' && targets.value.length > 0
@@ -89,14 +92,32 @@ const draftChanged = computed(() => {
   }
 })
 const dialogSite = ref('')
+const hasTarget = computed(() => {
+  if (snapshotTask.value) return scope.value === 'devices' && targets.value.length === 1
+  if (scope.value === 'devices') return targets.value.length > 0
+  return scope.value === 'group' ? targetGroup.value !== null : Boolean(organizationUid.value)
+})
 const canSubmit = computed(() =>
   !waiting.value && Boolean(dialogSite.value) && dialogSite.value === activeSiteContext.value?.siteId
-  && kindAvailable.value
-  && (scope.value === 'devices' ? targets.value.length > 0 : scope.value === 'group' ? targetGroup.value !== null : Boolean(organizationUid.value))
+  && kindAvailable.value && hasTarget.value
   && (kind.value !== 'custom' || commandPreviewReady.value)
-  && (kind.value !== 'config_generate' || savedPreview.value?.risk === 'configuration_change')
-  && (!snapshotTask.value || (scope.value === 'devices' && targets.value.length === 1)),
+  && (kind.value !== 'config_generate' || savedPreview.value?.risk === 'configuration_change'),
 )
+const canAdvance = computed(() => [kindAvailable.value, hasTarget.value, canSubmit.value][step.value])
+const scopeLabel = computed(() => {
+  if (scope.value === 'organization') return organizations.value.find(item => item.uid === organizationUid.value)?.name
+  if (scope.value === 'group') {
+    if (targetGroup.value === 'all') return '当前局点全部设备'
+    if (targetGroup.value === 'ungrouped') return '未分组'
+    return groups.value.find(group => group.id === targetGroup.value)?.name
+  }
+  return `${targets.value.length} 台设备`
+})
+
+function targetLabel(id: string): string {
+  const device = labels.get(id)
+  return device ? `${device.name} · ${device.primary_address}` : id
+}
 
 function template(): CommandTemplate {
   return { source: source.value, schema_fields: JSON.parse(schema.value), values: JSON.parse(values.value) }
@@ -163,6 +184,7 @@ async function searchDevices(search = ''): Promise<void> {
   try {
     const page = await listDevices({
       search, vendor: 'H3C', page: 1, page_size: 50,
+      ...(deviceType.value ? { device_type: deviceType.value } : {}),
       ...(deviceGroupFilter.value ? { group_values: [deviceGroupFilter.value] } : {}),
     })
     if (generation !== queryGeneration) return
@@ -243,7 +265,13 @@ watch([source, schema, values, currentTemplate, templateName, templateCategory, 
 }, { flush: 'sync' })
 
 watch(open, (visible) => {
-  if (!visible) return
+  if (!visible) {
+    queryGeneration += 1
+    previewGeneration += 1
+    return
+  }
+  step.value = 0
+  deviceType.value = ''
   dialogSite.value = activeSiteContext.value?.siteId || ''
   void getDeviceTaskCapabilities().then(
     (capabilities) => {
@@ -277,7 +305,11 @@ watch(open, (visible) => {
 
 <template>
   <el-dialog v-model="open" title="创建设备任务" width="min(740px, 94vw)" :close-on-click-modal="false">
+    <ol class="task-steps" aria-label="创建步骤">
+      <li v-for="(label, index) in stepLabels" :key="label" :aria-current="step === index ? 'step' : undefined">{{ label }}</li>
+    </ol>
     <el-form label-position="top" class="task-form">
+      <div v-show="step === 0">
       <el-form-item label="任务模板">
         <span v-if="initialKind">{{ deviceTaskLabels[kind] }}</span>
         <el-select v-else v-model="kind" aria-label="任务模板">
@@ -285,6 +317,8 @@ watch(open, (visible) => {
         </el-select>
       </el-form-item>
       <el-alert v-if="initialKind && !kindAvailable" type="info" :closable="false" :title="kind === 'upgrade_lab' ? '当前环境未启用模拟升级' : '当前环境未启用此任务模板'" />
+      </div>
+      <div v-show="step === 1">
       <el-form-item label="目标范围">
         <el-radio-group v-model="scope">
           <el-radio-button value="devices">选择设备</el-radio-button>
@@ -297,6 +331,9 @@ watch(open, (visible) => {
           <el-option value="__ungrouped__" :label="t('device_groups.ungrouped', '未分组')" />
           <el-option v-for="group in groups" :key="group.id" :value="String(group.id)" :label="group.name" />
         </el-select>
+      </el-form-item>
+      <el-form-item v-if="scope === 'devices'" label="设备类型">
+        <el-input v-model.trim="deviceType" placeholder="按设备类型查询" clearable @change="searchDevices(deviceSearch)" />
       </el-form-item>
       <el-form-item v-if="scope === 'devices'" label="设备">
         <el-select
@@ -318,6 +355,9 @@ watch(open, (visible) => {
           <el-option v-for="node in organizations" :key="node.uid" :value="node.uid" :label="node.name" />
         </el-select>
       </el-form-item>
+      <el-alert v-if="snapshotTask && !hasTarget" title="此任务需要选择一台设备" type="info" :closable="false" />
+      </div>
+      <div v-show="step === 2">
       <div class="template-fields">
       <details v-if="!snapshotTask" class="execution-settings">
         <summary>执行设置</summary>
@@ -372,16 +412,37 @@ watch(open, (visible) => {
         <pre v-if="preview" class="preview">{{ preview.commands.join('\n') }}</pre>
         <el-alert v-if="configurationPreview && kind === 'custom'" title="含配置变更命令，当前预览不可提交为只读采集" type="warning" :closable="false" />
       </template>
+      </div>
+      <section v-if="step === 3">
+        <dl class="execution-preview">
+          <dt>任务</dt><dd>{{ deviceTaskLabels[kind] }}</dd>
+          <dt>局点</dt><dd>{{ dialogSite }}</dd>
+          <dt>目标</dt><dd>{{ scopeLabel }}</dd>
+          <dt v-if="!snapshotTask">并发设备数</dt><dd v-if="!snapshotTask">{{ concurrency }}</dd>
+          <dt>执行时间</dt><dd>{{ !immediateTask && scheduledAt ? scheduledAt : '立即' }}</dd>
+        </dl>
+        <ul v-if="scope === 'devices'" class="target-preview"><li v-for="id in targets" :key="id">{{ targetLabel(id) }}</li></ul>
+        <el-alert v-else type="info" :closable="false" title="设备清单和执行资格由后端按所选范围解析" />
+        <pre v-if="preview" class="preview">{{ preview.commands.join('\n') }}</pre>
+      </section>
       <el-alert v-if="error" :title="error" type="error" :closable="false" />
     </el-form>
     <template #footer>
       <el-button @click="open = false">取消</el-button>
-      <el-button type="primary" :disabled="!canSubmit" :loading="waiting" @click="submit">{{ !immediateTask && scheduledAt ? '保存计划' : immediateTask ? '创建任务' : '开始采集' }}</el-button>
+      <el-button v-if="step > 0" :disabled="waiting" @click="step -= 1">上一步</el-button>
+      <el-button v-if="step < 3" type="primary" :disabled="!canAdvance || waiting" @click="step += 1">下一步</el-button>
+      <el-button v-else type="primary" :disabled="!canSubmit" :loading="waiting" @click="submit">{{ !immediateTask && scheduledAt ? '保存计划' : immediateTask ? '创建任务' : '开始采集' }}</el-button>
     </template>
   </el-dialog>
 </template>
 
 <style scoped>
+.task-steps { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; padding: 0; list-style: none; }
+.task-steps li { padding: 5px 10px; border-radius: 4px; color: var(--nc-text-secondary); }
+.task-steps [aria-current="step"] { color: var(--nc-text-active); background: var(--nc-bg-active); }
+.execution-preview { display: grid; grid-template-columns: max-content 1fr; gap: 5px 16px; }
+.execution-preview dd { margin: 0; }
+.target-preview { max-height: 180px; overflow: auto; padding-inline-start: 20px; }
 .task-form { max-height: 63vh; padding: 2px; overflow: auto; }
 .template-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px; }
 .execution-settings summary { cursor: pointer; margin-bottom: 8px; font-weight: 600; }

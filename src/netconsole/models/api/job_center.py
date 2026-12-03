@@ -93,6 +93,11 @@ class JobCenterTaskDTO(ApiModel):
 
 class JobCenterSummaryDTO(ApiModel):
     total: int = 0
+    running: int = 0
+    queued: int = 0
+    success: int = 0
+    partial_success: int = 0
+    stopped: int = 0
     active: int = 0
     completed: int = 0
     failed: int = 0

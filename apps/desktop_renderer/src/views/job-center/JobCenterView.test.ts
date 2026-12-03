@@ -21,7 +21,8 @@ it('uses Backend text integrity instead of guessing from replacement characters'
 })
 
 it('describes task logs as expanded by default and keeps the manual toggle', () => {
-  expect(detailSource).toContain('默认展开；每秒读取最后 300 条结构化事件。')
+  expect(detailSource).toContain("store.selected.finished_time ? '历史日志' : '实时日志'")
+  expect(detailSource).toContain('上限 300')
   expect(detailSource).toContain("store.logsExpanded ? '隐藏日志' : '显示日志'")
   expect(detailSource).toContain('businessLogSummaryLines')
   expect(detailSource).toContain('未执行摘要')

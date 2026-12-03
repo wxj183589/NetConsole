@@ -214,6 +214,11 @@ class JobCenterQueryService:
         limit: int = 500,
         offset: int = 0,
         device_only: bool = False,
+        kind: str = "",
+        modules: set[str] | None = None,
+        result_filters: set[str] | None = None,
+        created_from: str = "",
+        created_through: str = "",
     ) -> list[JobCenterTaskDTO]:
         db_path = self._db_path(site_id)
         if not db_path.is_file():
@@ -227,7 +232,8 @@ class JobCenterQueryService:
             offset = max(0, int(offset))
             normalized_statuses = {str(value).upper() for value in statuses or set() if value}
             keyword = str(search or "").strip().casefold()
-            filtered = bool(keyword or normalized_statuses or warning_only)
+            filtered = bool(keyword or normalized_statuses or warning_only or kind or modules
+                            or result_filters or created_from or created_through)
             if not filtered:
                 statement += " LIMIT ? OFFSET ?"
                 params.extend((limit, offset))
@@ -238,14 +244,22 @@ class JobCenterQueryService:
                 values = [dict(row) for row in rows]
                 self._hydrate_result_references(db_path, values, include_result=False)
                 for row in values:
-                    if not device_only and (row.get("owner"), row.get("task_type")) == ("terminal_sftp", "terminal_sftp_transfer"):
-                        continue
                     task = self._task_from_row(row)
                     if normalized_statuses and task.status.upper() not in normalized_statuses:
                         continue
                     if warning_only and not task.has_warning:
                         continue
                     if keyword and keyword not in self._search_text(task):
+                        continue
+                    if kind and task.details.get("kind") != kind:
+                        continue
+                    if modules and task.module not in modules:
+                        continue
+                    if created_from and task.created_time[:10] < created_from:
+                        continue
+                    if created_through and task.created_time[:10] > created_through:
+                        continue
+                    if result_filters and not result_filters.intersection(self._workbench_filters(task)):
                         continue
                     if offset:
                         offset -= 1
@@ -254,6 +268,24 @@ class JobCenterQueryService:
                     if len(tasks) == limit:
                         return tasks
             return tasks
+
+    def _workbench_filters(self, task: JobCenterTaskDTO) -> set[str]:
+        status = task.status
+        failed = status == "FAILED" or task.business_status == "FAILED"
+        matches = {
+            "active": status in self._ACTIVE_STATES,
+            "running": status in {"STARTING", "RUNNING", "STOPPING"},
+            "queued": status in {"CREATED", "QUEUED", "PENDING"},
+            "completed": status == "COMPLETED",
+            "success": task.business_status == "SUCCESS",
+            "partial": task.business_status == "PARTIAL_SUCCESS",
+            "failed": failed,
+            "stopped": status in {"CANCELLED", "STOPPED"},
+            "aborted": status == "ABORTED" or task.mapping_state in {"TASK_ONLY_FAILED", "STALE"},
+            "warning": task.has_warning,
+            "attention": not task.acknowledged_at and (failed or status == "ABORTED" or task.has_warning),
+        }
+        return {key for key, value in matches.items() if value}
 
     def _visible_tasks_query(
         self, conn: sqlite3.Connection, *, device_only: bool,
@@ -271,6 +303,9 @@ class JobCenterQueryService:
             placeholders = ", ".join("(?, ?)" for _ in pairs)
             clauses.append(f"(task.owner, task.task_type) IN (VALUES {placeholders})")
             params.extend(value for pair in pairs for value in pair)
+        else:
+            clauses.append("NOT (COALESCE(task.owner, '') = ? AND task.task_type = ?)")
+            params.extend(("terminal_sftp", "terminal_sftp_transfer"))
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         return self._task_select(conn, detail=False) + where, params
 
@@ -398,28 +433,33 @@ class JobCenterQueryService:
         ]
 
     def get_summary(self, site_id: str, *, device_only: bool = False) -> JobCenterSummaryDTO:
-        if device_only:
-            summary = JobCenterSummaryDTO()
-            db_path = self._db_path(site_id)
-            if not db_path.is_file():
-                return summary
-            with closing(self._connect(db_path)) as conn:
-                if not self._table_exists(conn, "task_snapshots"):
-                    return summary
-                statement, params = self._visible_tasks_query(conn, device_only=True)
-                cursor = conn.execute(statement, params)
-                while rows := cursor.fetchmany(256):
-                    values = [dict(row) for row in rows]
-                    self._hydrate_result_references(db_path, values, include_result=False)
-                    batch = self._summarize_tasks([self._task_from_row(row) for row in values], device_only=True)
-                    for field, count in batch.model_dump().items():
-                        setattr(summary, field, getattr(summary, field) + count)
+        summary = JobCenterSummaryDTO()
+        db_path = self._db_path(site_id)
+        if not db_path.is_file():
             return summary
-        return self._summarize_tasks(self.list_tasks(site_id, limit=1000))
+        with closing(self._connect(db_path)) as conn:
+            if not self._table_exists(conn, "task_snapshots"):
+                return summary
+            statement, params = self._visible_tasks_query(conn, device_only=device_only)
+            cursor = conn.execute(statement, params)
+            while rows := cursor.fetchmany(256):
+                values = [dict(row) for row in rows]
+                self._hydrate_result_references(db_path, values, include_result=False)
+                batch = self._summarize_tasks(
+                    [self._task_from_row(row) for row in values], device_only=device_only,
+                )
+                for field, count in batch.model_dump().items():
+                    setattr(summary, field, getattr(summary, field) + count)
+        return summary
 
     def _summarize_tasks(self, tasks: list[JobCenterTaskDTO], *, device_only: bool = False) -> JobCenterSummaryDTO:
         return JobCenterSummaryDTO(
             total=len(tasks),
+            running=sum(task.status in {"STARTING", "RUNNING", "STOPPING"} for task in tasks),
+            queued=sum(task.status in {"CREATED", "QUEUED", "PENDING"} for task in tasks),
+            success=sum(task.business_status == "SUCCESS" for task in tasks),
+            partial_success=sum(task.business_status == "PARTIAL_SUCCESS" for task in tasks),
+            stopped=sum(task.status in {"STOPPED", "CANCELLED", "ABORTED"} for task in tasks),
             active=sum(task.status.upper() in self._ACTIVE_STATES for task in tasks),
             completed=sum(
                 task.status.upper() == "COMPLETED"
@@ -437,7 +477,10 @@ class JobCenterQueryService:
             ),
         )
 
-    def get_logs(self, site_id: str, task_id: str, *, tail: int = 300) -> JobCenterLogTailDTO | None:
+    def get_logs(
+        self, site_id: str, task_id: str, *, tail: int = 300,
+        before_sequence: int | None = None,
+    ) -> JobCenterLogTailDTO | None:
         db_path = self._db_path(site_id)
         if not db_path.is_file():
             return None
@@ -454,18 +497,17 @@ class JobCenterQueryService:
             task_finished_time = str(exists["finished_time"] or "")
             rows: list[dict[str, Any]] = []
             if self._table_exists(conn, "task_events"):
+                sequence_filter = " AND sequence < ?" if before_sequence is not None else ""
+                params: list[object] = [str(task_id)]
+                if before_sequence is not None:
+                    params.append(before_sequence)
+                params.append(max(1, min(int(tail), 300)))
                 rows = [
                     dict(item)
                     for item in conn.execute(
-                    """
-                    SELECT sequence, event_id, task_id, event_time, event_type,
-                           source, payload_json
-                    FROM task_events
-                    WHERE task_id = ?
-                    ORDER BY sequence DESC
-                    LIMIT ?
-                    """,
-                    (str(task_id), max(1, min(int(tail), 300))),
+                        "SELECT sequence, event_id, task_id, event_time, event_type, source, payload_json "
+                        f"FROM task_events WHERE task_id = ?{sequence_filter} ORDER BY sequence DESC LIMIT ?",
+                        params,
                     ).fetchall()
                 ]
         by_id = {
@@ -1445,7 +1487,7 @@ class JobCenterQueryService:
     @staticmethod
     def _search_text(task: JobCenterTaskDTO) -> str:
         return " ".join(
-            (task.id, task.type, task.name, task.session_id, task.device_name, task.site_name,
+            (task.id, task.type, task.name, task.session_id, task.device_name, task.device_id, task.site_name,
              task.error_summary, task.business_status, task.primary_failure_reason)
         ).casefold()
 
