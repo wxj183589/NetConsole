@@ -160,6 +160,8 @@ Electron Builder 目录包/NSIS 与 PyInstaller 受管 Backend 的构建链已�
 7. 正常退出时 Main 通过同一 stdin 控制管道发送 `shutdown`，Python 控制线程据此请求 Uvicorn 优雅退出；父进程异常导致管道 EOF 时，Python 同样请求退出。
 8. Python 收到命令后立即发送 `netconsole.electron_backend.shutdown_received`；只在 Uvicorn 与 FastAPI lifespan 完全退出后发送 `shutdown_complete`，随后等待 Main 的 `exit`。协议事件不能替代 OS 进程退出。
 
+Windows 源码与安装态桌面 Backend 使用独立的 asyncio Selector 事件循环。Windows Proactor 在 TCP 对端重置时可能先从 Uvicorn 连接集合移除连接，随后在 socket 清理中抛错并留下未解绑的 asyncio transport，导致监听器等待不结束。桌面 Backend 保留等待请求、FastAPI lifespan 和进程退出的完整握手。
+
 Renderer 在退出页切换时可能已发起 WebSocket 关闭。受管 Backend 直接收口已经关闭或正在关闭的连接，使 FastAPI 继续执行 lifespan 清理并完成退出协议。
 9. Main 始终等待 child `exit/close`。普通退出超时后按 `SIGTERM -> SIGKILL -> Windows 当前 owned PID 的 taskkill /T /F` 有界升级。应用重启在确认 drain 成功后默认等待 OS 进程退出 15 秒，并要求退出码为 0。重启等待超时则保留现场并报告失败。
 10. 只有 child 实际退出才能转为 `stopped`。后端意外退出或最终升级仍未退出时状态变为 `failed`，只向当前受信 Renderer 发送脱敏状态事件，不谎报 `stopped`。

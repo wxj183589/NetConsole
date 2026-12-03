@@ -3,6 +3,10 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import socket
+import struct
+import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +25,7 @@ from netconsole.backend.electron_runtime import (
     _DesktopUvicornServer,
     ElectronRuntimeOptions,
     _DesktopWebSocketProtocol,
+    _desktop_uvicorn_loop,
     build_app,
     emit_shutdown_ack,
     emit_shutdown_complete,
@@ -43,6 +48,49 @@ from netconsole.services.ap_identity import ApIdentityQueryService
 
 
 TOKEN = "electron-test-token-abcdefghijklmnopqrstuvwxyz"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows transport shutdown regression")
+def test_desktop_server_drains_lifespan_after_windows_peer_resets() -> None:
+    drained = False
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        nonlocal drained
+        yield
+        drained = True
+
+    config = uvicorn.Config(
+        FastAPI(lifespan=lifespan), host="127.0.0.1", port=0, loop=_desktop_uvicorn_loop()
+    )
+    server = _DesktopUvicornServer(config)
+
+    async def exercise() -> None:
+        assert isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop)
+        async with asyncio.TaskGroup() as tasks:
+            running = tasks.create_task(server.serve())
+            async with asyncio.timeout(5):
+                while not server.started:
+                    await asyncio.sleep(0.01)
+                address = server.servers[0].sockets[0].getsockname()
+                for _ in range(8):
+                    with socket.socket() as peer:
+                        peer.settimeout(1)
+                        peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH", 1, 0))
+                        peer.connect(address)
+                        peer.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
+                        await asyncio.sleep(0.005)
+                server.should_exit = True
+                await running
+        assert not server.server_state.connections
+        assert not server.server_state.tasks
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            assert probe.connect_ex(address) != 0
+
+    with asyncio.Runner(loop_factory=config.get_loop_factory()) as runner:
+        runner.run(exercise())
+    assert drained
 
 
 def test_restart_requires_successful_uvicorn_and_component_shutdown() -> None:

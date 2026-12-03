@@ -298,6 +298,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                         port=actual_port,
                         log_level="warning",
                         access_log=False,
+                        loop=_desktop_uvicorn_loop(),
                         ws=_DesktopWebSocketProtocol,
                     )
                 )
@@ -372,6 +373,12 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
         )
         return 3
     return 0
+
+
+def _desktop_uvicorn_loop() -> str:
+    # A peer reset can interrupt the Windows Proactor transport's cleanup before
+    # it detaches from the server, leaving Server.wait_closed() pending.
+    return "asyncio:SelectorEventLoop" if sys.platform == "win32" else "auto"
 
 
 def _restart_drain_succeeded(app: FastAPI, server: uvicorn.Server) -> bool:
