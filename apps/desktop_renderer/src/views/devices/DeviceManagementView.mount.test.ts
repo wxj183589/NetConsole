@@ -848,6 +848,23 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(wrapper.get('[data-testid="health-status-cells"]').text()).toBe('失败')
   })
 
+  it('discards a pending connection check response when the active site changes', async () => {
+    vi.useFakeTimers()
+    const response = await mocks.startDeviceConnectionHealthCheck()
+    let finish!: (value: typeof response) => void
+    mocks.startDeviceConnectionHealthCheck.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = await renderView()
+    await wrapper.get('[data-testid="select-first-device"]').trigger('click')
+    const button = wrapper.findAll('button').find(candidate => candidate.text() === '测试连接')!
+    await button.trigger('click')
+    window.dispatchEvent(new CustomEvent('netconsole:current-site-changed', { detail: { siteId: 'site-b' } }))
+    await flushPromises()
+    finish(response)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(800)
+    expect(mocks.getDeviceConnectionHealthCheck).not.toHaveBeenCalled()
+  })
+
   it('cancels an active merged check and clears the submitting state on a terminal response', async () => {
     const wrapper = await renderView()
     await wrapper.get('[data-testid="select-first-device"]').trigger('click')

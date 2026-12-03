@@ -262,6 +262,7 @@ const deviceTaskArtifactIds = new Map<string, string>()
 let deviceTaskSnapshotInitialized = false
 let batchRefreshPollTimer: ReturnType<typeof setTimeout> | null = null
 let batchRefreshGeneration = 0
+let deviceOperationSiteGeneration = 0
 let activeBatchRefreshId = ''
 let connectionHealthCheckPollTimer: ReturnType<typeof setTimeout> | null = null
 let filterDebounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -759,6 +760,20 @@ async function initializeSiteContext(committedSiteId = ''): Promise<void> {
 }
 
 function handleSiteContextChanged(event: Event): void {
+  deviceOperationSiteGeneration++
+  stopBatchRefreshPolling(true)
+  batchRefreshSubmitting.value = false
+  batchRefreshTargetCount.value = 0
+  batchRefresh.value = null
+  batchRefreshDetailsVisible.value = false
+  stopConnectionHealthCheckPolling()
+  connectionHealthCheck.value = null
+  connectionHealthCheckVisible.value = false
+  connectionHealthCheckSubmitting.value = false
+  batchClassificationResults.value = null
+  batchClassificationVisible.value = false
+  batchClassificationLoading.value = false
+  groupAssignVisible.value = false
   contextDeviceId.value = ''
   contextMode.value = 'closed'
   siteContextGeneration++
@@ -1487,6 +1502,7 @@ async function pollConnectionHealthCheck(taskId: string): Promise<void> {
       scheduleConnectionHealthCheckPoll(taskId)
     }
   } catch (cause) {
+    if (!componentActive || connectionHealthCheck.value?.task_id !== taskId) return
     connectionHealthCheckSubmitting.value = false
     stopConnectionHealthCheckPolling()
     ElMessage.error(errorMessage(cause, '测试连接状态读取失败'))
@@ -1507,12 +1523,15 @@ async function startSelectedConnectionTests(): Promise<void> {
   connectionHealthCheckVisible.value = true
   connectionHealthCheck.value = null
   stopConnectionHealthCheckPolling()
+  const siteGeneration = deviceOperationSiteGeneration
   try {
     const result = await startDeviceConnectionHealthCheck(selectedUuids.value)
+    if (!componentActive || siteGeneration !== deviceOperationSiteGeneration) return
     connectionHealthCheck.value = result
     if (result.terminal) connectionHealthCheckSubmitting.value = false
     else scheduleConnectionHealthCheckPoll(result.task_id)
   } catch (cause) {
+    if (!componentActive || siteGeneration !== deviceOperationSiteGeneration) return
     connectionHealthCheckSubmitting.value = false
     ElMessage.error(errorMessage(cause, '测试连接任务提交失败'))
   }
@@ -1522,11 +1541,14 @@ async function cancelActiveConnectionHealthCheck(): Promise<void> {
   const taskId = connectionHealthCheck.value?.task_id
   if (!taskId || connectionHealthCheck.value?.terminal) return
   try {
-    connectionHealthCheck.value = await cancelDeviceConnectionHealthCheck(taskId)
+    const result = await cancelDeviceConnectionHealthCheck(taskId)
+    if (!componentActive || connectionHealthCheck.value?.task_id !== taskId) return
+    connectionHealthCheck.value = result
     connectionHealthCheckSubmitting.value = !connectionHealthCheck.value.terminal
     if (!connectionHealthCheck.value.terminal) scheduleConnectionHealthCheckPoll(taskId)
     else stopConnectionHealthCheckPolling()
   } catch (cause) {
+    if (!componentActive || connectionHealthCheck.value?.task_id !== taskId) return
     ElMessage.error(errorMessage(cause, '测试连接取消失败'))
   }
 }
@@ -1575,13 +1597,17 @@ async function removeGroup(groupId: number, name: string): Promise<void> {
 
 async function saveGroupAssignment(): Promise<void> {
   if (!selectedUuids.value.length) return
+  const siteGeneration = deviceOperationSiteGeneration
   try {
     const result = await assignDeviceGroup(selectedUuids.value, groupAssignId.value)
+    if (!componentActive || siteGeneration !== deviceOperationSiteGeneration) return
     groupAssignVisible.value = false
     ElMessage.success(`设置分组完成：成功 ${result.success}，失败 ${result.failed}`)
     await loadDevices(true)
   } catch (cause) {
-    ElMessage.error(errorMessage(cause, '设置分组失败'))
+    if (componentActive && siteGeneration === deviceOperationSiteGeneration) {
+      ElMessage.error(errorMessage(cause, '设置分组失败'))
+    }
   }
 }
 
@@ -1642,6 +1668,8 @@ function openBatchClassificationDialog(targets = selectedUuids.value): void {
 }
 
 async function saveBatchClassification(): Promise<void> {
+  if (batchClassificationLoading.value) return
+  const siteGeneration = deviceOperationSiteGeneration
   const targetUuids = batchClassificationTargetUuids.value
   const payload: Record<string, unknown> = { device_uuids: targetUuids }
   for (const field of ['device_vendor', 'device_category', 'device_subcategory'] as const) {
@@ -1654,8 +1682,10 @@ async function saveBatchClassification(): Promise<void> {
   batchClassificationLoading.value = true
   try {
     const result = await updateDeviceClassification(payload as unknown as Parameters<typeof updateDeviceClassification>[0])
+    if (!componentActive || siteGeneration !== deviceOperationSiteGeneration) return
     batchClassificationResults.value = result
     await loadDevices(true)
+    if (!componentActive || siteGeneration !== deviceOperationSiteGeneration) return
     if (!result.failed) {
       batchClassificationVisible.value = false
       ElMessage.success(`已更新 ${result.updated} 台设备`)
@@ -1663,9 +1693,11 @@ async function saveBatchClassification(): Promise<void> {
       ElMessage.warning(`已更新 ${result.updated} 台，失败 ${result.failed} 台；失败原因已列出`)
     }
   } catch (cause) {
-    ElMessage.error(errorMessage(cause, '批量分类设置失败'))
+    if (componentActive && siteGeneration === deviceOperationSiteGeneration) {
+      ElMessage.error(errorMessage(cause, '批量分类设置失败'))
+    }
   } finally {
-    batchClassificationLoading.value = false
+    if (siteGeneration === deviceOperationSiteGeneration) batchClassificationLoading.value = false
   }
 }
 
@@ -1885,6 +1917,7 @@ async function exportSecureCrt(): Promise<void> {
 }
 
 async function refreshSelectedDetails(): Promise<void> {
+  const siteGeneration = deviceOperationSiteGeneration
   const targets = [...selectedUuids.value]
   if (!targets.length) {
     ElMessage.warning('请先选择设备')
@@ -1897,7 +1930,7 @@ async function refreshSelectedDetails(): Promise<void> {
     message: `确定更新选中的 ${targets.length} 台设备详情吗？`,
     confirmText: '确认更新',
   })
-  if (!accepted) return
+  if (!accepted || !componentActive || siteGeneration !== deviceOperationSiteGeneration || batchRefreshSubmitting.value) return
   batchRefreshSubmitting.value = true
   batchRefreshTargetCount.value = targets.length
   batchRefresh.value = null
@@ -1906,7 +1939,7 @@ async function refreshSelectedDetails(): Promise<void> {
   ElMessage.info(`正在更新 0/${targets.length} 台设备`)
   try {
     const result = await startBatchRefreshDetails(targets)
-    if (!componentActive) return
+    if (!componentActive || generation !== batchRefreshGeneration) return
     batchRefresh.value = result
     activeBatchRefreshId = result.batch_id
     if (result.terminal) {
@@ -1915,11 +1948,10 @@ async function refreshSelectedDetails(): Promise<void> {
       scheduleBatchRefreshPoll(result.batch_id, generation)
     }
   } catch (cause) {
-    if (componentActive) ElMessage.error(errorMessage(cause, '批量刷新失败'))
-    if (componentActive) {
-      batchRefreshSubmitting.value = false
-      batchRefreshTargetCount.value = 0
-    }
+    if (!componentActive || generation !== batchRefreshGeneration) return
+    ElMessage.error(errorMessage(cause, '批量刷新失败'))
+    batchRefreshSubmitting.value = false
+    batchRefreshTargetCount.value = 0
   }
 }
 
