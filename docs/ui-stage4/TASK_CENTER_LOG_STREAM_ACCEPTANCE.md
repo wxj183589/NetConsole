@@ -1,0 +1,15 @@
+# UI Stage 4 日志验收
+
+| 验证项 | 结果 | 证据 |
+| --- | --- | --- |
+| 实时事件来路 | PASS | 向隔离数据库写入唯一合成 marker。监听真实 `/ws/tasks` 帧确认相同 marker 到达，随后真实任务详情显示该日志。 |
+| 任务切换与订阅 | PASS | Renderer 测试覆盖去重、取消订阅、切换后的迟到刷新与跨局点隔离。Electron 两个并存任务的日志隔离。 |
+| 历史查询 | PASS | 325 条合成日志经实际 TaskRepository 持久化。使用游标向更早记录翻页，刷新深链接后回到同一任务的最新日志页。 |
+| 日志上限和搜索 | PASS | 实时详情最多渲染尾部 300 条。历史最多 100 条/页。关键词高亮与切换后释放显示容器已验证。 |
+| 断线 | PARTIAL | 复用现有重连、任务身份校验和轮询回退。未在 Electron 实际模拟断网与恢复。 |
+| 内存 | PARTIAL | 已验证行数上限和关闭/跨任务释放。未采集 Renderer heap 快照，未执行长时间内存测试。 |
+| 日志导出 | NOT IMPLEMENTED | 独立任务日志提供复制。现有报告、任务结果和运行日志导出通过原产品入口。 |
+
+WebSocket 承载现有任务事件。面板受任务和局点保护，由事件触发读取已持久化日志尾部，轮询作为断线回退。事件排序、脱敏、保留和持久化沿用业务事实源。
+
+证据位于 `reports/tests/ui-stage4-task-center`，文件 `live-event.png`、`parallel.png`、`history.png`、`history-reload.png`、`bounded-log-tail.png` 和 `electron-results.json`。

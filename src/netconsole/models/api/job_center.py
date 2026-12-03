@@ -94,17 +94,20 @@ class JobCenterTaskDTO(ApiModel):
 
 class JobCenterSummaryDTO(ApiModel):
     total: int = 0
-    running: int = 0
-    queued: int = 0
-    success: int = 0
-    partial_success: int = 0
-    stopped: int = 0
     active: int = 0
     completed: int = 0
     failed: int = 0
     warning: int = 0
     unacknowledged_failed: int = 0
     unacknowledged_warning: int = 0
+
+
+class JobCenterWorkbenchSummaryDTO(JobCenterSummaryDTO):
+    running: int = 0
+    queued: int = 0
+    success: int = 0
+    partial_success: int = 0
+    stopped: int = 0
 
 
 JobCenterCleanupType = Literal[
@@ -201,5 +204,6 @@ __all__ = [
     "JobCenterAcknowledgeRequest",
     "JobCenterAcknowledgeResultDTO",
     "JobCenterSummaryDTO",
+    "JobCenterWorkbenchSummaryDTO",
     "JobCenterTaskDTO",
 ]

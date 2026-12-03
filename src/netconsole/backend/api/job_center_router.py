@@ -23,6 +23,7 @@ from netconsole.models.api.job_center import (
     JobCenterLogTailDTO,
     JobCenterSummaryDTO,
     JobCenterTaskDTO,
+    JobCenterWorkbenchSummaryDTO,
 )
 from netconsole.services.job_center.query_service import (
     AC_WEB_OWNER,
@@ -146,6 +147,17 @@ def summary(
     device_only: bool = False,
     expected_site: str | None = Query(default=None, max_length=200),
 ) -> JobCenterSummaryDTO:
+    return _query(lambda: _service(request).get_summary(
+        _query_site(request, expected_site), device_only=device_only,
+    ))
+
+
+@router.get("/workbench-summary", response_model=JobCenterWorkbenchSummaryDTO)
+def workbench_summary(
+    request: Request,
+    device_only: bool = False,
+    expected_site: str | None = Query(default=None, max_length=200),
+) -> JobCenterWorkbenchSummaryDTO:
     return _query(lambda: _service(request).get_summary(
         _query_site(request, expected_site), device_only=device_only,
     ))

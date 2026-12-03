@@ -22,7 +22,7 @@ from netconsole.models.api.job_center import (
     JobCenterArtifactDTO,
     JobCenterLogLineDTO,
     JobCenterLogTailDTO,
-    JobCenterSummaryDTO,
+    JobCenterWorkbenchSummaryDTO,
     JobCenterTaskDTO,
 )
 from netconsole.services.command_reference_application_service import (
@@ -441,8 +441,8 @@ class JobCenterQueryService:
             for row in values
         ]
 
-    def get_summary(self, site_id: str, *, device_only: bool = False) -> JobCenterSummaryDTO:
-        summary = JobCenterSummaryDTO()
+    def get_summary(self, site_id: str, *, device_only: bool = False) -> JobCenterWorkbenchSummaryDTO:
+        summary = JobCenterWorkbenchSummaryDTO()
         db_path = self._db_path(site_id)
         if not db_path.is_file():
             return summary
@@ -461,8 +461,8 @@ class JobCenterQueryService:
                     setattr(summary, field, getattr(summary, field) + count)
         return summary
 
-    def _summarize_tasks(self, tasks: list[JobCenterTaskDTO], *, device_only: bool = False) -> JobCenterSummaryDTO:
-        return JobCenterSummaryDTO(
+    def _summarize_tasks(self, tasks: list[JobCenterTaskDTO], *, device_only: bool = False) -> JobCenterWorkbenchSummaryDTO:
+        return JobCenterWorkbenchSummaryDTO(
             total=len(tasks),
             running=sum(task.status in {"STARTING", "RUNNING", "STOPPING"} for task in tasks),
             queued=sum(task.status in {"CREATED", "QUEUED", "PENDING"} for task in tasks),

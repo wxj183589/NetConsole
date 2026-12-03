@@ -23,7 +23,7 @@
 
 ## 共享契约影响审计
 
-- Registry 最低等级 L4，区域为 task-center 和 history-store-retirement。写入、快照、事件顺序、终态、结果引用、Artifact、取消、Worker 和会话协议均沿用原实现。改动集中在查询参数、摘要 DTO 的增量字段、日志 `before_sequence` 参数和 Renderer 消费。
+- Registry 最低等级 L4，区域为 task-center 和 history-store-retirement。写入、快照、事件顺序、终态、结果引用、Artifact、取消、Worker 和会话协议均沿用原实现。改动集中在查询参数、独立的工作台摘要 DTO（原 `/summary` 响应保留）、日志 `before_sequence` 参数和 Renderer 消费。
 - 读取消费者包括设备、AC/FIT-AP、配置采集、文件、导出、MESH、Ground、Online MR、轨旁 AP、网络工具及 Electron Task Notification。日志和状态可从历史记录恢复。旧请求参数与原摘要字段保持兼容。
 - 详情 Store 以任务、站点及请求代数隔离过期响应。切换、隐藏或释放最后一个消费者时停用相应日志刷新。导出沿用既有 Artifact 与失败重试入口。
 - 主仓库及现有登记工作树保持原状。专项分支从远端主线独立开发，最终整合提交仍需跑 Registry 的消费者套件、Functional Full Gate 和桌面验收。

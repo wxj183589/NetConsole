@@ -66,7 +66,7 @@ const taskQuery = usePageQuery(async (path: string, signal) => {
   for (const key of ['module', 'kind', 'result', 'created_from', 'created_through']) summaryQuery.delete(key)
   const [tasks, summary] = await Promise.all([
     apiRequest<TaskItem[]>(`/api/job-center/tasks?${query}`, { signal }),
-    apiRequest<TaskSummary>(`/api/job-center/summary?${summaryQuery}`, { signal }),
+    apiRequest<TaskSummary>(`/api/job-center/workbench-summary?${summaryQuery}`, { signal }),
   ])
   return { tasks, summary }
 })
