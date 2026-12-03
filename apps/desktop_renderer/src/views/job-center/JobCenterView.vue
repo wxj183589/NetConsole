@@ -186,7 +186,14 @@ async function refreshTasks(): Promise<void> {
   await taskQuery.load(query.toString())
 }
 
-watch([activeSiteContext, siteContextState], () => {
+watch([() => activeSiteContext.value?.siteId, siteContextState], ([site, state], [previousSite, previousState]) => {
+  if (site && site === previousSite && (state === 'loading' || (state === 'ready' && previousState === 'loading'))) {
+    if (state === 'ready') {
+      if (pollingTimer !== undefined) void refreshTasks()
+      openPendingTask()
+    }
+    return
+  }
   clearTimeout(searchTimer)
   page.value = 1
   taskQuery.reset()
