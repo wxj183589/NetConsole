@@ -19,7 +19,7 @@
 
 ## SmartHub 对照
 
-查阅本机 `h3cai-smarthub/research/UI_INTERACTION_FLOW.md` 及 `research/evidence/web` 中已有页面与静态证据。智能配置、配置备份、监控助手均采用任务、执行记录、逐设备记录和调度的结构。版本升级另外记录阶段。目标选择、模板、运行设置、结果详情和导出有可复用的业务组织方式。告警对比与已认证运行态交互缺少本轮证据，本机参考入口连接被拒。证据仅支持静态流程和数据结构，不将推断的 SSE 用途视为确认。
+查阅本机 `h3cai-smarthub/research/UI_INTERACTION_FLOW.md` 及 `research/evidence/web` 中已有页面与静态证据。智能配置、配置备份、监控助手均采用任务、执行记录、逐设备记录和调度的结构。版本升级另外记录阶段。目标选择、模板、运行设置、结果详情和导出有可复用的业务组织方式。本机 SmartHub 原版入口连接被拒。实际启动既有离线参考环境并操作智能配置预览、配置备份 Mock 任务。监控助手和版本升级参考服务只有可读 API，分别核实监控模板和升级模板、检查项与制品字段。告警对比的原版登录态行为仍待确认。参考模块的扩展字段和 Mock 结果不能证明原版行为。截图及记录位于 `reports/tests/ui-stage4-task-center` 的 `reference-*.png` 与 `smarthub-reference-actions.json`。
 
 ## 共享契约影响审计
 
