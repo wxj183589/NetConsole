@@ -28,7 +28,7 @@
 
 | Electron 内容视口 | 默认列表 | 首行详情 | 勾选两台 |
 | --- | --- | --- | --- |
-| 1920×1080 | [列表](../../../../reports/tests/device-layout-01/before-1920x1080-list.png) | [详情](../../../../reports/tests/device-layout-01/before-1920x1080-details.png) | [批量](../../../../reports/tests/device-layout-01/before-1920x1080-batch.png) |
-| 2560×1440 | [列表](../../../../reports/tests/device-layout-01/before-2560x1440-list.png) | [详情](../../../../reports/tests/device-layout-01/before-2560x1440-details.png) | [批量](../../../../reports/tests/device-layout-01/before-2560x1440-batch.png) |
+| 1920×1080 | 列表（Workspace `reports/tests/device-layout-01/before-1920x1080-list.png`） | 详情（Workspace `reports/tests/device-layout-01/before-1920x1080-details.png`） | 批量（Workspace `reports/tests/device-layout-01/before-1920x1080-batch.png`） |
+| 2560×1440 | 列表（Workspace `reports/tests/device-layout-01/before-2560x1440-list.png`） | 详情（Workspace `reports/tests/device-layout-01/before-2560x1440-details.png`） | 批量（Workspace `reports/tests/device-layout-01/before-2560x1440-batch.png`） |
 
-[原始 DOM 指标](../../../../reports/tests/device-layout-01/before.json)
+原始 DOM 指标（Workspace `reports/tests/device-layout-01/before.json`）
