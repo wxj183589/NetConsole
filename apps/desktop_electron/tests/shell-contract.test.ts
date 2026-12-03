@@ -109,11 +109,21 @@ describe('Electron shell product contract', () => {
     )
   })
 
-  it('shows an observable system-themed loading page and gates the business renderer theme', () => {
+  it('uses a dark startup surface and the resolved application theme for subsequent status pages', () => {
     expect(source).toContain('show: false')
     expect(source).toContain('frame: true')
     expect(source).toContain('fullscreen: false')
-    expect(source).toContain('nativeTheme.shouldUseDarkColors')
+    expect(source).toContain("let desktopTheme: DesktopResolvedTheme = 'dark'")
+    expect(source).toContain('isDark: () => true')
+    const statusPage = source.slice(source.indexOf('async function loadStatusPage'), source.indexOf('function handleRendererReady'))
+    expect(statusPage).toContain('const statusTheme = desktopTheme')
+    expect(statusPage).toContain('window.setBackgroundColor(statusBackground)')
+    expect(source).toContain("isDark: () => desktopTheme === 'dark'")
+    const themeReport = source.slice(source.indexOf("if ('resolvedTheme' in report)"), source.indexOf("if (report.phase === 'failed'"))
+    expect(themeReport).toContain('desktopTheme = report.resolvedTheme')
+    expect(themeReport.indexOf('desktopTheme = report.resolvedTheme')).toBeLessThan(
+      themeReport.indexOf('windowDisplayGates.get(window)?.acceptResolvedTheme()'),
+    )
     expect(source).toContain('armRendererThemeDisplay(rendererWindow)')
     expect(source).toContain("windowDisplayGates.get(window)?.acceptResolvedTheme()")
     expect(displayGateSource).toContain('if (this.window.isVisible?.()) this.window.hide()')

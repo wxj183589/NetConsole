@@ -1512,7 +1512,6 @@ function handleRendererReady(report: RendererHostReport, sourceWindow: unknown):
   if ('resolvedTheme' in report) {
     if (window) {
       desktopTheme = report.resolvedTheme
-      window.setBackgroundColor(resolveDesktopBackgroundColor(desktopTheme))
       if (overlayWindows.has(window)) {
         window.setTitleBarOverlay(workspaceTitleBarOverlay(report.resolvedTheme))
       }
