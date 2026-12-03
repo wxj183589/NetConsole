@@ -53,13 +53,13 @@ function toggle(): void {
 </template>
 
 <style scoped>
-.device-groups { flex: 0 0 var(--device-group-width, 200px); overflow: auto; padding: 12px; }
+.device-groups { flex: 0 0 var(--device-group-width, 200px); overflow: auto; padding: var(--nc-space-3); }
 .device-groups.is-collapsed { flex-basis: 44px; padding: 4px; }
-.device-groups-heading { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.device-groups-heading { display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--nc-space-2); }
 .device-groups-heading strong { flex: 1; }
 .is-collapsed .device-groups-heading { justify-content: center; margin-bottom: 0; }
 .is-collapsed .device-groups-heading .el-button { padding-inline: 8px; }
-.device-groups > button { display: block; width: 100%; padding: 8px 10px; border: 0; border-radius: 4px; text-align: left; background: transparent; color: var(--nc-text-primary); cursor: pointer; overflow-wrap: anywhere; }
+.device-groups > button { display: block; width: 100%; min-height: var(--nc-control-height-compact); padding: var(--nc-space-1) var(--nc-space-2); border: 0; border-radius: var(--nc-radius-sm); text-align: left; background: transparent; color: var(--nc-text-primary); cursor: pointer; overflow-wrap: anywhere; }
 .device-groups > button.active { color: var(--el-color-primary); background: var(--el-color-primary-light-9); }
 .device-groups > button .el-icon { color: var(--el-color-primary); vertical-align: middle; }
 .device-groups-search { margin-bottom: 8px; }

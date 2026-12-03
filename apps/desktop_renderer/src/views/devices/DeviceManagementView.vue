@@ -2185,11 +2185,12 @@ function deviceListErrorMessage(cause: unknown): string {
         :width="groupWidth" v-bind="devicePaneLimits.group"
         @preview="groupWidthPreview = $event" @resize="setLayout({ groupWidth: $event })" />
       <div class="device-main">
-        <div class="device-list-heading">
+        <div class="content-card device-list-heading">
+          <div class="device-heading-title">
           <h1>{{ t('devices.title', '设备管理') }}</h1>
           <small v-if="hasLoaded">{{ pageData.total }} {{ t('devices.count_unit', '台设备') }}</small>
-        </div>
-    <div class="content-card action-bar">
+          </div>
+    <div class="action-bar">
       <div class="device-action-group" role="group" :aria-label="t('devices.actions.primary', '主要操作')">
       <el-button type="primary" :icon="Plus" :disabled="!isFeatureEnabled('capability.devices.write')" @click="openCreate">新建设备</el-button>
       <el-button :icon="Refresh" :loading="loading" @click="loadDevices()">刷新</el-button>
@@ -2230,6 +2231,7 @@ function deviceListErrorMessage(cause: unknown): string {
         @click="batchRefreshDetailsVisible = true"
       >批量更新结果</el-button>
     </div>
+        </div>
     <div v-if="selectedUuids.length" class="content-card device-batch-bar" role="group" :aria-label="t('devices.actions.batch', '批量操作')">
       <span aria-live="polite">已选 {{ selectedUuids.length }} 台</span>
       <el-button class="device-action-secondary" type="primary" plain :icon="Connection" :disabled="!selectedUuids.length || connectionHealthCheckSubmitting || !isFeatureEnabled('capability.devices.connection_test') || !isFeatureEnabled('capability.devices.collect')" @click="startSelectedConnectionTests">测试连接</el-button>
@@ -2244,13 +2246,13 @@ function deviceListErrorMessage(cause: unknown): string {
     </div>
     <div class="content-card filters filters--compact">
       <div class="filter-core-row">
-        <el-input v-model="filters.search" clearable placeholder="搜索名称或地址" />
+        <el-input v-model="filters.search" clearable aria-label="搜索名称或地址" placeholder="搜索名称或地址" />
       <NcMultiValueFilter v-model="filters.group_values" :options="['__ungrouped__', ...pageData.groups.map((group) => String(group.id))]" :labels="{ __ungrouped__: '未分组', ...Object.fromEntries(pageData.groups.map((group) => [String(group.id), group.name])) }" placeholder="全部分组" />
       <NcMultiValueFilter v-model="filters.device_category_values" :options="categoryOptions" :labels="categoryLabels" placeholder="全部大类" @change="filters.device_subcategory_values = filters.device_subcategory_values.filter((value) => subtypeOptions.includes(value))" />
       <NcMultiValueFilter v-model="filters.device_subcategory_values" :options="subtypeOptions" :labels="subcategoryLabels" placeholder="全部子类" />
       <NcMultiValueFilter v-model="filters.connection_status_values" :options="['UNKNOWN', 'TESTING', 'REACHABLE', 'UNREACHABLE', 'AUTH_FAILED', 'ERROR']" :labels="{ UNKNOWN: '未测试', TESTING: '测试中', REACHABLE: '可达', UNREACHABLE: '不可达', AUTH_FAILED: '认证失败', ERROR: '任务异常' }" placeholder="全部连接状态" />
         <NcMultiValueFilter v-model="filters.vendor_values" :options="vendorFilterOptions.map((vendor) => vendor.value)" :labels="Object.fromEntries(vendorFilterOptions.map((vendor) => [vendor.value, vendor.label]))" allow-custom placeholder="全部厂商" />
-      <el-button :type="advancedFiltersActive ? 'primary' : undefined" plain @click="advancedFiltersExpanded = !advancedFiltersExpanded">更多筛选<span v-if="advancedFilterCount">（{{ advancedFilterCount }}）</span></el-button>
+      <el-button :type="advancedFiltersActive ? 'primary' : undefined" plain :aria-expanded="advancedFiltersExpanded" @click="advancedFiltersExpanded = !advancedFiltersExpanded">更多筛选<span v-if="advancedFilterCount">（{{ advancedFilterCount }}）</span></el-button>
       </div>
       <div v-if="advancedFiltersExpanded" class="advanced-filter-panel">
         <NcMultiValueFilter v-model="filters.project_phase_values" :options="['phase_1', 'phase_2', 'phase_3', 'other', 'unspecified']" :labels="{ phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' }" placeholder="全部建设阶段" />
@@ -2347,13 +2349,36 @@ function deviceListErrorMessage(cause: unknown): string {
           <h2>{{ contextDevice.name || contextDevice.system_name }}</h2>
           <span class="device-status-pill" :data-tone="statusType(contextDevice.connection_status)">{{ statusLabel(contextDevice.connection_status) }}</span>
         </div>
-        <el-descriptions :column="1">
-          <el-descriptions-item label="管理地址">{{ contextDevice.primary_address || '—' }}</el-descriptions-item>
-          <el-descriptions-item label="设备型号">{{ contextDevice.device_model || '—' }}</el-descriptions-item>
-          <el-descriptions-item label="分组">{{ contextDevice.group_name || '—' }}</el-descriptions-item>
-          <el-descriptions-item label="工程关联">{{ contextDevice.engineering_affiliation || '—' }}</el-descriptions-item>
-        </el-descriptions>
-        <el-button link type="primary" @click="openDetail(contextDevice)">{{ t('nav.device-archives', '设备档案') }}</el-button>
+        <section class="device-detail-section">
+          <h3>基本信息</h3>
+          <dl>
+            <dt>分组</dt><dd>{{ contextDevice.group_name || '未分组' }}</dd>
+            <template v-if="contextDevice.vendor_label"><dt>厂商</dt><dd>{{ contextDevice.vendor_label }}</dd></template>
+            <template v-if="contextDevice.device_subcategory_label"><dt>类型</dt><dd>{{ contextDevice.device_subcategory_label }}</dd></template>
+            <template v-if="contextDevice.device_model"><dt>型号</dt><dd>{{ contextDevice.device_model }}</dd></template>
+          </dl>
+        </section>
+        <section class="device-detail-section">
+          <h3>连接与运行</h3>
+          <dl>
+            <dt>管理地址</dt><dd class="device-address">{{ contextDevice.primary_address || '—' }}</dd>
+            <template v-if="contextDevice.backup_address"><dt>备用地址</dt><dd class="device-address">{{ contextDevice.backup_address }}</dd></template>
+            <template v-if="contextDevice.last_test_time"><dt>最近测试</dt><dd>{{ contextDevice.last_test_time }}</dd></template>
+            <template v-if="contextDevice.last_collected_at"><dt>最近采集</dt><dd>{{ contextDevice.last_collected_at }}</dd></template>
+          </dl>
+        </section>
+        <section class="device-detail-section">
+          <h3>工程关联</h3>
+          <dl>
+            <template v-if="contextDevice.station"><dt>站点</dt><dd>{{ contextDevice.station }}</dd></template>
+            <dt>关联</dt><dd>{{ contextDevice.engineering_affiliation || '—' }}</dd>
+          </dl>
+        </section>
+        <div class="device-detail-actions">
+          <el-button plain type="primary" @click="openDetail(contextDevice)">{{ t('nav.device-archives', '设备档案') }}</el-button>
+          <el-button :disabled="!isFeatureEnabled('capability.devices.write')" @click="editRow(contextDevice)">编辑</el-button>
+          <el-button :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(contextDevice.device_uuid)">控制台</el-button>
+        </div>
         <el-button v-if="contextDevice.last_collect_task_id && isFeatureEnabled('module.task_center')" link type="primary"
           @click="router.push({ name: 'tasks', query: { task_id: contextDevice.last_collect_task_id } })">最近采集任务</el-button>
       </div>
@@ -2671,25 +2696,25 @@ function deviceListErrorMessage(cause: unknown): string {
 
 <style scoped>
 .device-management {
-  --device-row-height: 40px;
+  --device-row-height: var(--nc-table-row-height);
   --device-cell-padding: 0px;
   --device-table-font: inherit;
-  --device-toolbar-gap: 8px;
-  --device-toolbar-padding: 8px;
+  --device-toolbar-gap: var(--nc-space-2);
+  --device-toolbar-padding: var(--nc-space-2);
   --device-action-gap: 6px;
   --device-glass-surface: color-mix(in srgb, var(--nc-bg-elevated) 90%, transparent);
   --device-focus: var(--nc-text-active);
 }
 .device-management { display: flex; width: 100%; height: 100%; max-width: none; min-width: 0; min-height: 0; flex-direction: column; margin: 0; overflow: hidden; }
 .device-management[data-density="compact"] {
-  --device-row-height: 34px;
+  --device-row-height: var(--nc-table-row-height-compact);
   --device-table-font: 13px;
   --device-toolbar-gap: 6px;
   --device-toolbar-padding: 5px;
   --device-action-gap: 3px;
 }
 .device-management[data-density="comfortable"] {
-  --device-row-height: 50px;
+  --device-row-height: var(--nc-table-row-height-comfortable);
   --device-cell-padding: 4px;
   --device-table-font: 15px;
   --device-toolbar-gap: 12px;
@@ -2697,12 +2722,20 @@ function deviceListErrorMessage(cause: unknown): string {
   --device-action-gap: 8px;
 }
 .device-management :deep(:focus-visible) { outline: 2px solid var(--device-focus); outline-offset: -2px; }
-.device-workspace { display: flex; flex: 1; min-height: 0; gap: 6px; position: relative; container-type: inline-size; }
+.device-workspace { display: flex; flex: 1; min-height: 0; gap: var(--nc-space-2); position: relative; container-type: inline-size; }
 .device-management { position: relative; }
 .device-detail-drawer { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 10; display: flex; width: min(calc(var(--device-context-width) + 8px), 100%); }
 .device-detail-drawer.is-compact { width: 48px; }
-.device-context { flex: 1; min-width: 0; width: auto; background: var(--nc-bg-elevated); box-shadow: var(--el-box-shadow-light); }
-.device-context-body { padding: 12px; overflow-wrap: anywhere; }
+.device-context { flex: 1; min-width: 0; width: auto; background: var(--nc-bg-elevated); box-shadow: var(--nc-shadow-floating); }
+.device-context-body { padding: var(--nc-space-4); overflow-wrap: anywhere; }
+.device-detail-section { padding-block: var(--nc-space-3); border-block-start: 1px solid var(--nc-divider); }
+.device-detail-section h3 { margin: 0 0 var(--nc-space-2); font-size: var(--nc-font-size-sm); }
+.device-detail-section dl { display: grid; grid-template-columns: minmax(64px, max-content) minmax(0, 1fr); gap: var(--nc-space-1) var(--nc-space-3); margin: 0; font-size: var(--nc-font-size-sm); }
+.device-detail-section dt { color: var(--nc-text-secondary); }
+.device-detail-section dd { margin: 0; }
+.device-address { font-family: var(--nc-font-family-mono); }
+.device-detail-actions { display: flex; flex-wrap: wrap; gap: var(--nc-space-2); margin-block: var(--nc-space-2); }
+.device-detail-actions :deep(.el-button) { margin: 0; }
 .device-context-glass:not(.compact) { background: var(--nc-bg-elevated); }
 @supports (backdrop-filter: blur(12px)) {
   .device-context-glass:not(.compact) {
@@ -2735,7 +2768,10 @@ function deviceListErrorMessage(cause: unknown): string {
 .device-status-pill[data-tone="danger"] { --pill-surface: var(--nc-status-danger-bg); --pill-dot: var(--nc-danger); }
 .device-workspace.is-narrow :deep(.device-groups) { flex-basis: min(var(--device-group-width), 25vw); min-width: 0; max-height: 65dvh; }
 .device-workspace.is-narrow :deep(.device-groups.is-collapsed) { flex-basis: 44px; }
-.device-list-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; padding: 0 4px 8px; }
+.device-list-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--nc-space-2); padding: var(--nc-space-2) var(--nc-space-3); margin-bottom: var(--nc-space-2); }
+.device-heading-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--nc-space-2); min-width: 0; }
+.action-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--device-toolbar-gap); }
+.action-bar :deep(.el-button), .filter-core-row :deep(.el-input__wrapper) { min-height: var(--nc-control-height); }
 .device-list-heading h1 { margin: 0; font-size: var(--nc-font-size-title); }
 .device-list-heading small { color: var(--nc-text-secondary); }
 .device-main { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; }
@@ -2745,15 +2781,15 @@ function deviceListErrorMessage(cause: unknown): string {
 .page-heading h1, .detail-heading h2, .detail-section h3 { margin: 0; }
 .page-heading p, .detail-heading p { margin: 5px 0 0; color: var(--nc-text-secondary); font-size: 13px; }
 .filters { display: grid; gap: 10px; padding: 14px; margin-bottom: 14px; }
-.filters--compact { padding: 10px 12px; }
+.filters--compact { padding: var(--nc-space-2) var(--nc-space-3); margin-bottom: var(--nc-space-2); }
 .filter-core-row, .advanced-filter-panel { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 8px; }
-.filter-core-row > .el-input { flex: 1 1 180px; min-width: 150px; max-width: 260px; }
-.filter-core-row > .nc-multi-value-filter, .advanced-filter-panel > .nc-multi-value-filter, .advanced-filter-panel > .el-select { flex: 0 1 150px; min-width: 130px; }
+.filter-core-row > .el-input { flex: 1 1 180px; min-width: min(150px, 100%); max-width: 320px; }
+.filter-core-row > .nc-multi-value-filter, .advanced-filter-panel > .nc-multi-value-filter, .advanced-filter-panel > .el-select { flex: 1 1 128px; min-width: min(124px, 100%); }
 .filter-core-row > .el-button { flex: 0 0 auto; }
 .advanced-filter-panel { padding-top: 8px; border-top: 1px solid var(--nc-divider); }
 .filter-active-note { color: var(--nc-text-secondary); font-size: 12px; }
 .state-alert { margin-bottom: 14px; }
-.action-bar, .device-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--device-toolbar-gap); padding: var(--device-toolbar-padding) 12px; margin-bottom: 8px; }
+.device-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--device-toolbar-gap); padding: var(--device-toolbar-padding) 12px; margin-bottom: 8px; }
 .device-batch-bar { background: var(--el-color-primary-light-9); }
 .device-batch-bar > span { font-weight: 600; }
 .device-batch-bar > small { color: var(--nc-text-secondary); }
@@ -2783,7 +2819,7 @@ function deviceListErrorMessage(cause: unknown): string {
 .device-table-host :deep(.el-table__header th.el-table__cell) { height: 36px; }
 .device-table-host :deep(.el-table__body td.el-table__cell) { height: var(--device-row-height); padding-block: var(--device-cell-padding); font-size: var(--device-table-font); }
 .device-table-host :deep(.el-table__cell .el-button + .el-button) { margin-inline-start: var(--device-action-gap); }
-.table-card :deep(.el-pagination) { justify-content: flex-end; padding: 14px 16px 0; }
+.table-card :deep(.el-pagination) { justify-content: flex-end; flex-wrap: wrap; gap: var(--nc-space-1); padding: var(--nc-space-2) var(--nc-space-3) 0; }
 .table-card strong, .table-card small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .table-card small { margin-top: 4px; color: var(--nc-text-tertiary); }
 .detail-body { min-height: 240px; }

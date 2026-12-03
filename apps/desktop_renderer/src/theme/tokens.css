@@ -34,7 +34,11 @@
   --nc-content-padding: 12px;
   --nc-content-max-width: none;
   --nc-card-gap: 12px;
+  --nc-control-height-compact: 28px;
+  --nc-control-height: 32px;
+  --nc-table-row-height-compact: 34px;
   --nc-table-row-height: 40px;
+  --nc-table-row-height-comfortable: 50px;
   --nc-shell-header-height: 48px;
   --nc-shell-sidebar-width: 208px;
   --nc-shell-sidebar-collapsed-width: 56px;
