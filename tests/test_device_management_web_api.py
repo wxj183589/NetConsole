@@ -5065,6 +5065,44 @@ def test_batch_maintenance_classification_and_explicit_field_conflicts(
     assert saved.device_type == "SW"
 
 
+def test_batch_maintenance_all_skipped_is_completed_and_exportable(
+    tmp_path: Path,
+) -> None:
+    client, _service, _adapter, devices, _facts, _mr, sw = _fixture(
+        tmp_path, app_root=Path(__file__).parents[1]
+    )
+    current = devices.get_by_uuid(str(sw.device_uuid))
+    revision = devices.base_revision()
+    preview = client.post(
+        "/api/device-management/devices/batch-maintenance/preview",
+        json={
+            "device_uuids": [str(sw.device_uuid)],
+            "base_revision": revision,
+            "fields": {"project_phase": current.project_phase},
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    body = preview.json()
+    assert body["changed_count"] == 0
+
+    executed = client.post(
+        "/api/device-management/devices/batch-maintenance/execute",
+        json={
+            "preview_id": body["batch_id"],
+            "base_revision": revision,
+            "explicit_confirmation": True,
+        },
+    )
+    assert executed.status_code == 200, executed.text
+    assert executed.json()["status"] == "completed"
+    assert executed.json()["skipped"] == 1
+
+    export = client.post(
+        f"/api/device-management/devices/batch-maintenance/{body['batch_id']}/export"
+    )
+    assert export.status_code == 202, export.text
+
+
 def test_batch_maintenance_persists_partial_result_and_retries_failures_only(
     tmp_path: Path,
 ) -> None:

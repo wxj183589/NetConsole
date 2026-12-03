@@ -428,6 +428,7 @@ export const UI_PREFERENCE_KEYS = Object.freeze([
   'mesh-analysis.table.sources:v2',
   'device-management.device-list',
   'device-management.layout:v1',
+  'file-management.layout:v1',
   'device-detail.interfaces',
   'device-detail.optical-modules',
   'device-detail.lldp',

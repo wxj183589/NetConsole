@@ -1328,6 +1328,20 @@ class DeviceManagementWebService:
                 if str(item.get("status")) == ("failed" if retry else "pending")
             ]
             if not candidates:
+                statuses = [str(item.get("status")) for item in items]
+                final_status = (
+                    "completed"
+                    if all(status in {"success", "skipped"} for status in statuses)
+                    else "partial"
+                    if "success" in statuses
+                    else "failed"
+                )
+                record = devices.update_maintenance_batch(
+                    batch_id,
+                    status=final_status,
+                    items=items,
+                    current_revision=str(record["current_revision"]),
+                )
                 return self._maintenance_result_dto(record)
 
             current_revision = str(record["current_revision"])

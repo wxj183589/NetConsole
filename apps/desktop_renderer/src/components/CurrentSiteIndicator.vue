@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { Location } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
@@ -49,8 +48,6 @@ const siteName = computed(() => {
   const name = activeSite.value?.displayName?.trim() || activeSite.value?.siteId?.trim() || '未选择'
   return loadState.value === 'switching' ? `${name}（切换中…）` : name
 })
-const fullLabel = computed(() => `当前局点：${siteName.value}`)
-
 async function loadCurrentSite(): Promise<void> {
   await refreshSiteContext().catch(() => undefined)
 }
@@ -99,17 +96,12 @@ onBeforeUnmount(() => {
     class="current-site-indicator"
     :class="{ 'is-error': loadState === 'error', 'is-switching': loadState === 'switching' }"
     type="button"
-    :title="fullLabel"
-    :aria-label="`${fullLabel}，进入局点与数据管理`"
+    :title="siteName"
+    :aria-label="`${siteName}，进入局点与数据管理`"
     data-testid="current-site-indicator"
     @click="openSiteStorage"
   >
-    <el-icon class="current-site-indicator__icon"><Location /></el-icon>
-    <span class="current-site-context">
-      <span class="current-site-context__site" :title="`当前局点：${siteName}`">
-        当前局点：<span class="current-site-name">{{ siteName }}</span>
-      </span>
-    </span>
+    <span class="current-site-name">{{ siteName }}</span>
   </button>
 </template>
 
@@ -117,13 +109,18 @@ onBeforeUnmount(() => {
 .current-site-indicator {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   width: 100%;
   max-width: 260px;
   min-width: 0;
   height: 34px;
-  padding: 0 10px;
-  color: var(--nc-text-secondary);
+  padding: 0 12px;
+  overflow: hidden;
+  color: var(--nc-text-primary);
   font: inherit;
+  font-weight: 600;
+  line-height: 1;
+  text-align: left;
   background: var(--nc-bg-header);
   border: 1px solid color-mix(in srgb, var(--nc-primary), transparent 35%);
   border-radius: 6px;
@@ -147,33 +144,12 @@ onBeforeUnmount(() => {
   border-color: var(--el-color-primary-light-3);
 }
 
-.current-site-indicator__icon {
-  flex: 0 0 auto;
-  margin-right: 6px;
-  color: var(--nc-primary);
-}
-
-.current-site-context {
-  display: flex;
-  flex: 1 1 auto;
-  align-items: center;
-  min-width: 0;
-  gap: 6px;
-  overflow: hidden;
-  white-space: nowrap;
-}
-
-.current-site-context__site {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .current-site-name {
+  display: block;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
+  line-height: 1.2;
   text-overflow: ellipsis;
   white-space: nowrap;
 }

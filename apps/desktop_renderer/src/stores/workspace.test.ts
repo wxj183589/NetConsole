@@ -29,7 +29,7 @@ function createTestRouter(initial = '/') {
         name: 'device-file-manager',
         query: { ...to.query, view: typeof to.query.view === 'string' ? to.query.view : 'downloads' },
         hash: to.hash,
-      }), component: {}, meta: { title: '文件管理' } },
+      }), meta: { title: '文件管理' } },
       { path: '/console', name: 'device-console', component: {}, meta: {
         title: '控制台',
         workspace: { identity: 'resource', resourceQuery: ['site_id', 'device_uuid'], cache: true, allowDuplicate: false },

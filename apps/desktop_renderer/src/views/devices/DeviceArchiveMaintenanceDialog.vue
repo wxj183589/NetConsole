@@ -270,7 +270,9 @@ function displayValue(value: unknown): string {
       <template v-if="step === 'form'">
         <div v-if="mode === 'batch'" class="selection-summary">
           <strong>已选择 {{ deviceUuids.length }} 台设备</strong>
-          <span v-for="device in selectedSummary" :key="device.device_uuid">{{ device.name }} · {{ device.primary_address }}</span>
+          <span v-for="device in selectedSummary" :key="device.device_uuid">
+            {{ device.name }} · {{ device.primary_address }} · {{ phaseOptions.find(item => item.value === device.project_phase)?.label || '未指定' }} · {{ device.work_scope_status === 'excluded' ? '不参与收集' : '参与收集' }}
+          </span>
           <small v-if="deviceUuids.length > selectedSummary.length">另有 {{ deviceUuids.length - selectedSummary.length }} 台跨页选择设备</small>
         </div>
 
