@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -135,3 +136,35 @@ def test_interrupted_write_is_recovered_without_replaying_deployment(tmp_path, m
         assert result["status"] == "failed"
         assert result["deployment"]["rollback_status"] == "ROLLBACK_SUCCEEDED"
     assert writes == [deployment.ConfigChange(PORTS[0], None)]
+
+
+def test_scheduler_submits_one_recovery_after_worker_exit(tmp_path, monkeypatch):
+    paths = PathResolver(data_root=tmp_path)
+    journal = paths.config_center_root("demo") / "deployment" / "device.json"
+    journal.parent.mkdir(parents=True)
+    journal.write_text(json.dumps({
+        "task_id": "original", "device_uuid": "fixture-device", "phase": "WRITE_PENDING",
+    }), encoding="utf-8")
+    snapshots = {"original": SimpleNamespace(
+        task_id="original", task_type=tasks.DEVICE_TASK_TYPE, owner=tasks.DEVICE_TASK_OWNER, status="RUNNING",
+    )}
+    launched = []
+
+    def launch(job):
+        launched.append(job)
+        snapshots[job.job_id] = SimpleNamespace(status="RUNNING")
+
+    monkeypatch.setattr(tasks, "deployment_enabled", lambda: True)
+    service = tasks.DeviceTaskApplicationService(
+        SimpleNamespace(paths=paths, repository=lambda _site: snapshots),
+        SimpleNamespace(start_job=launch),
+    )
+    service.dispatch_schedules("demo")
+    assert launched == []
+    snapshots["original"].status = "FAILED"
+    service.dispatch_schedules("demo")
+    service.dispatch_schedules("demo")
+    assert len(launched) == 1
+    assert launched[0].parent_task_id == "original"
+    assert launched[0].params["device_uuids"] == ["fixture-device"]
+    assert "commands" not in launched[0].params

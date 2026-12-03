@@ -34,7 +34,7 @@ from netconsole.services.device_command_profile_service import (
     DEVICE_INVENTORY_OPERATION_ID,
     device_cli_output_is_unsupported,
 )
-from netconsole.services.device_config_deployment import deployment_changes, run_lab_deployment
+from netconsole.services.device_config_deployment import deployment_changes, deployment_enabled, run_lab_deployment
 from netconsole.services.device_scope import is_current_debug_device
 from netconsole.services.config_collection_web_service import ConfigCollectionApplicationService
 from netconsole.services.device_health_check_application_service import DeviceHealthCheckApplicationService
@@ -61,6 +61,8 @@ from netconsole.services.site_manager import SiteManager
 
 DEVICE_TASK_TYPE = "device_maintenance_collection"
 DEVICE_TASK_OWNER = "web_device_task_center"
+_CONFIG_RECOVERY = "config_deploy_recovery"
+_RECOVERY_PHASES = {"WRITE_PENDING", "ROLLBACK_PENDING", "VERIFIED"}
 DeviceTaskKind = Literal["configuration", "backup", "diagnostic", "optical", "lldp", "version", "custom", "wireless", "mesh", "config_diff", "config_preview", "config_generate", "health", "upgrade_lab", "config_deploy_preview", "config_deploy"]
 DEVICE_TASK_LABELS = {
     "configuration": "配置收集",
@@ -77,6 +79,7 @@ DEVICE_TASK_LABELS = {
     "config_generate": "生成待审阅配置",
     "config_deploy_preview": "实验配置预览",
     "config_deploy": "实验配置下发",
+    _CONFIG_RECOVERY: "实验配置中断恢复",
     "health": "设备健康检查",
     "upgrade_lab": "模拟版本升级",
 }
@@ -475,6 +478,8 @@ class DeviceTaskApplicationService:
             self._write_schedules(path, records)
 
     def dispatch_schedules(self, site: str, *, now: datetime | None = None) -> None:
+        if deployment_enabled():
+            self._dispatch_interrupted_deployments(site)
         path = self._schedule_path(site)
         if not path.is_file():
             return
@@ -497,6 +502,43 @@ class DeviceTaskApplicationService:
                 changed = True
             if changed:
                 self._write_schedules(path, records)
+
+    def _dispatch_interrupted_deployments(self, site: str) -> None:
+        journal_root = self.paths.config_center_root(site) / "deployment"
+        if not journal_root.is_dir():
+            return
+        repository = self.task_service.repository(site)
+        for journal in journal_root.glob("*.json"):
+            try:
+                checkpoint = json.loads(journal.read_text(encoding="utf-8"))
+                if checkpoint["phase"] not in _RECOVERY_PHASES:
+                    continue
+                original = repository.get(checkpoint["task_id"])
+                if not original or original.owner != DEVICE_TASK_OWNER or original.task_type != DEVICE_TASK_TYPE:
+                    continue
+                if original.status not in TERMINAL_TASK_STATES or original.status == "COMPLETED":
+                    continue
+                device_id = checkpoint["device_uuid"]
+                recovery_key = sha256(f"{original.task_id}:{device_id}".encode()).hexdigest()[:32]
+                recovery_id = f"device-recover-{recovery_key}"
+                recovery = repository.get(recovery_id)
+                if recovery and recovery.status == "FAILED" and not (recovery.result or {}).get("items"):
+                    recovery_id += "-retry"
+                if repository.get(recovery_id) is not None:
+                    continue
+                self.process_adapter.start_job(BackgroundJob(
+                    job_id=recovery_id, task_type=DEVICE_TASK_TYPE,
+                    params={
+                        "site_name": site, "app_root": str(self.paths.app_root),
+                        "data_root": str(self.paths.data_root), "owner": DEVICE_TASK_OWNER,
+                        "task_source": "local", "task_name": DEVICE_TASK_LABELS[_CONFIG_RECOVERY],
+                        "kind": _CONFIG_RECOVERY, "device_uuids": [device_id],
+                        "interrupted_task_id": original.task_id, "concurrency": 1,
+                    },
+                    trigger_source="recovery", parent_task_id=original.task_id,
+                ))
+            except (OSError, ValueError, KeyError, TaskResourceConflictError):
+                continue
 
     def _launch_schedule(self, site: str, record: DeviceTaskSchedule) -> None:
         if self.task_service.repository(site).get(record.task_id) is not None:
@@ -572,7 +614,7 @@ class DeviceTaskApplicationService:
             raise ValueError("任务结束后才能重试失败设备")
         result = snapshot.result or {}
         kind = result.get("kind")
-        if kind in {"config_generate", "config_deploy_preview", "config_deploy"}:
+        if kind in {"config_generate", "config_deploy_preview", "config_deploy", _CONFIG_RECOVERY}:
             raise ValueError("请重新预览配置模板后生成")
         ids = list(dict.fromkeys(
             str(item["device_uuid"]) for item in result.get("items", [])
@@ -773,10 +815,55 @@ def _deployment_journal(context: JobContext, site: str, device: Device) -> Path:
     return context.paths.config_center_root(site) / "deployment" / f"{identity}.json"
 
 
+def _recover_deployment(context: JobContext, site: str, device: Device, journal: Path, previous: dict) -> dict:
+    original = previous["audit"]
+    snapshot = ConfigSnapshotRepository(Database(context.paths.site_db_path(site))).get(
+        previous["snapshot"]["id"],
+    )
+    if (snapshot.type != "running" or snapshot.device_uuid != device.device_uuid
+            or snapshot.hash != original["baseline"]["sha256"]
+            or original["address"] != device.primary_address):
+        raise ValueError("中断任务的运行态备份无法确认，停止写入")
+    snapshot_path = (context.paths.site_dir(site) / snapshot.file_path).resolve()
+    if not snapshot_path.is_relative_to(context.paths.config_center_root(site).resolve()):
+        raise ValueError("中断任务的运行态备份路径无效，停止写入")
+    with snapshot_path.open("rb") as stream:
+        if file_digest(stream, "sha256").hexdigest() != previous["snapshot"]["file_sha256"]:
+            raise ValueError("中断任务的运行态备份内容已变化，停止写入")
+    commands = tuple(previous["commands"])
+    if previous["phase"] == "VERIFIED":
+        current = run_lab_deployment(context, site, device, commands)["deployment"]["baseline"]
+        matched = current == original.get("observed")
+        recovery = {
+            "status": "success" if matched else "failed",
+            "deployment": {**original, "verified": matched, "observed": current,
+                           "rollback_status": "NOT_REQUIRED" if matched else "MANUAL_INTERVENTION_REQUIRED"},
+        }
+    else:
+        recovery = run_lab_deployment(
+            context, site, device, commands, preview=original, interrupted=set(previous["attempted"]),
+        )
+    if recovery["status"] == "success" or recovery["deployment"]["rollback_status"] == "ROLLBACK_SUCCEEDED":
+        previous.update(phase="RECOVERED", recovery=recovery, recovery_task_id=context.job_id)
+        atomic_write_bytes(journal, json.dumps(previous, ensure_ascii=False).encode())
+    return {**recovery, "interrupted_task_id": previous["task_id"],
+            "running_snapshot": previous["snapshot"]}
+
+
 def _collect_device(
     context: JobContext, site: str, kind: str, device: Device,
     facts: DeviceFactRepository, commands: tuple[str, ...],
 ) -> dict[str, object]:
+    if kind == _CONFIG_RECOVERY:
+        journal = _deployment_journal(context, site, device)
+        with locked_file(journal):
+            previous = json.loads(journal.read_text(encoding="utf-8"))
+            if previous["task_id"] != context.params["interrupted_task_id"] or previous["phase"] not in _RECOVERY_PHASES:
+                return {"status": "skipped", "message": "设备配置检查点已收口"}
+            result = _recover_deployment(context, site, device, journal, previous)
+            if result["deployment"]["rollback_status"] == "ROLLBACK_SUCCEEDED":
+                return {**result, "status": "success", "message": "已验证原运行配置恢复"}
+            return result
     if kind in {"config_deploy_preview", "config_deploy"}:
         preview = context.params.get("template", {}).get("deployment_plans", {}).get(str(device.device_uuid))
         if kind == "config_deploy_preview":
@@ -792,29 +879,7 @@ def _collect_device(
             if journal.is_file():
                 previous = json.loads(journal.read_text(encoding="utf-8"))
                 if previous["phase"] in {"WRITE_PENDING", "ROLLBACK_PENDING"}:
-                    original = previous["audit"]
-                    snapshot = ConfigSnapshotRepository(Database(context.paths.site_db_path(site))).get(
-                        previous["snapshot"]["id"],
-                    )
-                    if (snapshot.type != "running" or snapshot.device_uuid != device.device_uuid
-                            or snapshot.hash != original["baseline"]["sha256"]
-                            or original["address"] != device.primary_address):
-                        raise ValueError("中断任务的运行态备份无法确认，停止写入")
-                    snapshot_path = (context.paths.site_dir(site) / snapshot.file_path).resolve()
-                    if not snapshot_path.is_relative_to(context.paths.config_center_root(site).resolve()):
-                        raise ValueError("中断任务的运行态备份路径无效，停止写入")
-                    with snapshot_path.open("rb") as stream:
-                        if file_digest(stream, "sha256").hexdigest() != previous["snapshot"]["file_sha256"]:
-                            raise ValueError("中断任务的运行态备份内容已变化，停止写入")
-                    recovery = run_lab_deployment(
-                        context, site, device, tuple(previous["commands"]), preview=original,
-                        interrupted=set(previous["attempted"]),
-                    )
-                    if recovery["deployment"]["rollback_status"] == "ROLLBACK_SUCCEEDED":
-                        previous.update(phase="RECOVERED", recovery=recovery)
-                        atomic_write_bytes(journal, json.dumps(previous, ensure_ascii=False).encode())
-                    return {**recovery, "interrupted_task_id": previous["task_id"],
-                            "running_snapshot": previous["snapshot"]}
+                    return _recover_deployment(context, site, device, journal, previous)
 
             backup = config_web_snapshot_fetch(replace(
                 context, params={**context.params, "device_uuid": device.device_uuid}, progress_callback=None,
@@ -829,7 +894,7 @@ def _collect_device(
                 raise ValueError("缺少与已确认配置基线一致的运行态备份，停止下发")
 
             def checkpoint(phase, audit, attempted):
-                state = {"task_id": context.job_id, "phase": phase, "audit": audit,
+                state = {"task_id": context.job_id, "device_uuid": device.device_uuid, "phase": phase, "audit": audit,
                          "commands": commands, "attempted": sorted(attempted), "snapshot": running_backup}
                 atomic_write_bytes(journal, json.dumps(state, ensure_ascii=False).encode())
 
