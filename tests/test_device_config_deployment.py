@@ -1,10 +1,13 @@
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
 from netconsole.models.device import Device
 from netconsole.services import device_config_deployment as deployment
+from netconsole.services import device_task_service as tasks
+from netconsole.services.job_center.job_context import JobContext
 
 
 PORTS = ("Ten-GigabitEthernet1/0/51", "Ten-GigabitEthernet1/0/52")
@@ -19,6 +22,38 @@ COMMANDS = tuple(command for name in PORTS for command in (f"interface {name}", 
 def test_config_plan_refuses_unsupported_operations(commands):
     with pytest.raises(ValueError):
         deployment.ComwareConfigAdapter.plan(commands)
+
+
+@pytest.mark.parametrize("failure", ["backup-error", "wrong-device", "configuration-drift", "missing-file"])
+def test_deployment_requires_matching_running_backup(tmp_path, monkeypatch, failure):
+    device = Device(primary_address="192.0.2.25")
+    expires = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
+    preview = {"baseline": {"sha256": "confirmed"}}
+    context = JobContext("deploy", "config_deploy", {"template": {
+        "deployment_plans": {str(device.device_uuid): preview}, "deployment_expires_at": expires,
+    }}, None, None, SimpleNamespace(data_root=tmp_path))
+
+    def backup(_context):
+        if failure == "backup-error":
+            raise RuntimeError("backup unavailable")
+        return {
+            "device_uuid": "other" if failure == "wrong-device" else device.device_uuid,
+            "snapshot_ids": [1],
+            "snapshot_versions": [{
+                "id": 1, "type": "running",
+                "content_sha256": "drift" if failure == "configuration-drift" else "confirmed",
+                "file_sha256": None if failure == "missing-file" else "file-hash",
+            }],
+        }
+
+    def apply(*_args, **_kwargs):
+        pytest.fail("unsafe plan reached configuration execution")
+
+    monkeypatch.setattr(tasks, "deployment_changes", lambda *_args: None)
+    monkeypatch.setattr(tasks, "config_web_snapshot_fetch", backup)
+    monkeypatch.setattr(tasks, "run_lab_deployment", apply)
+    with pytest.raises((ValueError, RuntimeError), match="运行态备份|backup unavailable"):
+        tasks._collect_device(context, "demo", "config_deploy", device, None, COMMANDS)
 
 
 @dataclass

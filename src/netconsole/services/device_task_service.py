@@ -785,10 +785,16 @@ def _collect_device(
         backup = config_web_snapshot_fetch(replace(
             context, params={**context.params, "device_uuid": device.device_uuid}, progress_callback=None,
         ))
-        if not backup.get("snapshot_ids") or "running" not in backup.get("snapshot_types", []):
-            raise ValueError("配置备份未持久化，停止下发")
+        baseline_sha = preview.get("baseline", {}).get("sha256")
+        running_backup = next((
+            record for record in backup.get("snapshot_versions", [])
+            if record["type"] == "running" and record["content_sha256"] == baseline_sha
+            and record["file_sha256"] and record["id"] in backup.get("snapshot_ids", [])
+        ), None)
+        if not baseline_sha or backup.get("device_uuid") != device.device_uuid or running_backup is None:
+            raise ValueError("缺少与已确认配置基线一致的运行态备份，停止下发")
         outcome = run_lab_deployment(context, site, device, commands, preview=preview)
-        return {**outcome, "snapshot_ids": backup["snapshot_ids"]}
+        return {**outcome, "snapshot_ids": backup["snapshot_ids"], "running_snapshot": running_backup}
     if kind in {"wireless", "mesh"}:
         from netconsole.services.device_task_ac_collection import collect_ac_task
 
