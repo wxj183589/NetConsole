@@ -9,7 +9,7 @@ import workbenchSource from './InfrastructureWorkbench.vue?raw'
 import type { Infrastructure } from '../../../api/railInfrastructure'
 import { setRendererFeaturesForTest } from '../../../features'
 
-const api = vi.hoisted(() => ({ getInfrastructure: vi.fn(), getInfrastructureSwitchAps: vi.fn() }))
+const api = vi.hoisted(() => ({ getInfrastructure: vi.fn(), getInfrastructureSwitchAps: vi.fn(), getStationWorkspace: vi.fn(), changeApAssignments: vi.fn() }))
 vi.mock('../../../api/railInfrastructure', () => api)
 vi.mock('../../../api/railRelationships', () => ({ relationshipHistory: vi.fn(async () => ({ items: [] })) }))
 vi.mock('vue-router', () => ({
@@ -42,50 +42,43 @@ describe('Infrastructure workbench', () => {
     setRendererFeaturesForTest({ 'module.trackside_ap': {visible:true,enabled:true}, 'module.devices': {visible:true,enabled:true} })
     api.getInfrastructure.mockResolvedValue(snapshot)
     api.getInfrastructureSwitchAps.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 50 })
+    api.getStationWorkspace.mockResolvedValue({
+      revision:'1',station_uid:'station-1',station_name:'大道站',station_code:'0101',line_name:'试验线',construction_stage:'phase_1',work_scope_status:'included',platform_layout:'island',direction_rule:'小里程 → 大里程 = 上行；大里程 → 小里程 = 下行',direction_configured:true,writable:true,
+      switches:[{device_uuid:'sw-1',name:'交换机 A',ap_count:0}],aps:[],sections:[],area_groups:[],
+    })
   })
 
-  it('searches historical names, shows multiple projects, and uses the bound UUID in device details', async () => {
+  it('searches historical names and opens the station-specific workbench without a fixed context column', async () => {
     const wrapper = mount(InfrastructureWorkbench, {
       props: { siteId: 'demo' },
       global: { stubs: { DeviceDetailPanel: true, RelationshipEditor: true, ElAlert: true, ElButton: true }, directives: { loading: () => {} } },
     })
     await flushPromises()
     expect(wrapper.text()).toContain('车辆段与停车场')
-    expect(wrapper.text()).toContain('待配置')
     await wrapper.get('input[type=search]').setValue('旧东站')
     await wrapper.get('.organization .tree-node').trigger('click')
-    expect(wrapper.text()).toContain('0101 大道站')
-    expect(wrapper.text()).toContain('一期 初建、二期 扩建')
-    await wrapper.get('.device-link').trigger('click')
     await flushPromises()
-    expect(wrapper.getComponent(DeviceDetailPanel).props('deviceUuid')).toBe('sw-1')
-    expect(api.getInfrastructureSwitchAps).toHaveBeenCalledWith('demo', 'sw-1', 1, expect.any(AbortSignal))
-    expect(wrapper.text()).toContain('暂无经 LLDP 与 AP Identity 确认的接入')
-    expect(wrapper.get('.context-panel').attributes('data-context-kind')).toBe('device')
-    await wrapper.get('[aria-label="关闭上下文"]').trigger('click')
+    expect(api.getStationWorkspace).toHaveBeenCalledWith('demo', 'station-1', expect.any(AbortSignal))
+    expect(wrapper.text()).toContain('大道站')
+    expect(wrapper.text()).toContain('方向规则')
+    expect(wrapper.find('.context-panel').exists()).toBe(false)
     expect(wrapper.get('.workbench-columns').classes()).toContain('context-closed')
-    // The closed context keeps the selected device and its existing panel mounted.
-    expect(wrapper.getComponent(DeviceDetailPanel).props('deviceUuid')).toBe('sw-1')
-    await wrapper.get('.tree-root').trigger('click')
-    expect(wrapper.findComponent(DeviceDetailPanel).exists()).toBe(false)
-    expect(wrapper.get('.context-panel').attributes('data-context-kind')).toBe('node')
-    expect(wrapper.get('.workbench-columns').classes()).toContain('context-open')
     wrapper.unmount()
   })
 
-  it('keeps incomplete AP queries distinct from zero and displays identity conflicts from the authority', async () => {
-    api.getInfrastructureSwitchAps.mockResolvedValue({items:[{row_id:'row',ap_uuid:'ap',ap_name:'AP conflict',interface_name:'GE1',link_status:'unknown',identity_match_status:'conflict',primary_reason_label:'身份冲突'}],total:99,page:1,page_size:50,partial_data:true})
+  it('keeps an unidentified or unassigned AP explicit instead of guessing an engineering assignment', async () => {
+    api.getStationWorkspace.mockResolvedValue({
+      revision:'1',station_uid:'station-1',station_name:'大道站',station_code:'0101',line_name:'试验线',construction_stage:'phase_1',work_scope_status:null,platform_layout:'unknown',direction_rule:'规则',direction_configured:false,writable:true,
+      switches:[{device_uuid:'sw-1',name:'交换机 A',ap_count:1}],sections:[],area_groups:[],
+      aps:[{row_id:'row',ap_identity_entity_id:'ap-id',ap_uuid:'ap',ap_name:'AP-01',ap_mac:'0000-0000-0001',serial_number:'',model:'',switch_device_uuid:'sw-1',switch_name:'交换机 A',interface_name:'GE1/0/10',link_status:'unknown',recognition_status:'identified',assignment:null}],
+    })
     const wrapper = mount(InfrastructureWorkbench, {props:{siteId:'demo'},global:{stubs:{DeviceDetailPanel:true,RelationshipEditor:true,ElAlert:true,ElButton:true},directives:{loading:()=>{}}}})
     await flushPromises()
     await wrapper.get('.organization .tree-node').trigger('click')
     await flushPromises()
-    await wrapper.get('.device-link').trigger('click')
-    await flushPromises()
-    expect(wrapper.text()).toContain('关联查询不完整，数量未确认')
-    expect(wrapper.get('[aria-label="交换机下挂 AP"] h4').text()).not.toContain('99')
-    await wrapper.get('.ap-links button').trigger('click')
-    expect(wrapper.get('.ap-engineering-detail').text()).toContain('身份冲突')
-    expect(wrapper.find('.device-detail-panel').exists()).toBe(false)
+    expect(wrapper.text()).toContain('AP-01')
+    expect(wrapper.text()).toContain('未归属')
+    expect(wrapper.text()).toContain('GE1/0/10')
     wrapper.unmount()
   })
 
@@ -98,15 +91,13 @@ describe('Infrastructure workbench', () => {
       },
     })
     await flushPromises()
-    const tabs = wrapper.get('[aria-label="节点工作区页签"]')
-    expect(tabs.text()).toContain('设备列表')
-    expect(tabs.text()).toContain('节点信息')
-    expect(tabs.text()).toContain('工程属性')
-    expect(tabs.text()).toContain('关联关系')
-    expect(tabs.text()).toContain('变更历史')
+    const tabs = wrapper.get('[aria-label="车站资源视图"]')
+    expect(tabs.text()).toContain('综合视图')
+    expect(tabs.text()).toContain('设备视图')
+    expect(tabs.text()).toContain('区间视图')
     expect(wrapper.find('[data-testid="embedded-base-data"]').exists()).toBe(false)
-    expect(wrapper.find('.organization-table').exists()).toBe(true)
-    expect(workbenchSource).toContain('table-id="organization-devices"')
+    expect(wrapper.find('.device-view').exists()).toBe(true)
+    expect(workbenchSource).toContain('<InfrastructureStationWorkbench')
     expect(workbenchSource).not.toContain('RailTransitBaseDataView')
     expect(workbenchSource).toContain("name: 'rail-transit-base-data'")
     wrapper.unmount()
@@ -120,9 +111,11 @@ describe('Infrastructure workbench', () => {
     expect(workbenchSource).toContain(":entity-kind=\"node.kind\"")
   })
 
-  it('exposes node governance and the virtual full-line AP resource without duplicating assets', () => {
-    expect(workbenchSource).toContain('轨旁 AP 资源')
-    expect(workbenchSource).toContain('<InfrastructureApResourceView')
+  it('keeps node governance without duplicating the global trackside AP resource page', () => {
+    expect(workbenchSource).not.toContain('轨旁 AP 资源')
+    expect(workbenchSource).not.toContain('<InfrastructureApResourceView')
+    expect(workbenchSource).toContain('<InfrastructureControlCenterWorkbench')
+    expect(workbenchSource).toContain('<InfrastructureLineOverview')
     expect(workbenchSource).toContain('<NcContextMenu')
     expect(workbenchSource).toContain("runNodeAction('add-child')")
     expect(workbenchSource).toContain("runNodeAction('merge')")

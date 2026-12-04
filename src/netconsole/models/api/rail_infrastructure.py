@@ -9,6 +9,19 @@ from netconsole.models.api.rail_transit_base_data import SectionDTO, StationDTO
 
 ConstructionStage = Literal["phase_1", "phase_2", "phase_3", "other", "unspecified"]
 DebuggingStatus = Literal["included", "excluded", "unspecified"]
+ApDirection = Literal["up", "down", "not_applicable", "unspecified"]
+ApAreaType = Literal[
+    "section",
+    "stabling",
+    "access_line",
+    "turnback_track",
+    "crossover",
+    "tail_track",
+    "loop",
+    "siding",
+    "other",
+    "unspecified",
+]
 
 
 class OrganizationEngineeringPropertyDTO(ApiModel):
@@ -233,3 +246,84 @@ class InfrastructureSwitchApContextPageDTO(ApiModel):
     page_size: int
     partial_data: bool = False
     unavailable_sources: list[str] = Field(default_factory=list)
+
+
+class ApEngineeringAssignmentDTO(ApiModel):
+    ap_identity_entity_id: str
+    station_uid: str = ""
+    station_name: str = ""
+    direction: ApDirection = "unspecified"
+    section_uid: str = ""
+    section_name: str = ""
+    area_type: ApAreaType = "unspecified"
+    updated_at: str = ""
+
+
+class StationApResourceDTO(ApiModel):
+    row_id: str
+    ap_identity_entity_id: str = ""
+    ap_uuid: str = ""
+    ap_name: str = ""
+    ap_mac: str = ""
+    serial_number: str = ""
+    model: str = ""
+    switch_device_uuid: str = ""
+    switch_name: str = ""
+    interface_name: str = ""
+    link_status: str = ""
+    recognition_status: Literal["identified", "unidentified"] = "unidentified"
+    assignment: ApEngineeringAssignmentDTO | None = None
+
+
+class StationSwitchDTO(ApiModel):
+    device_uuid: str
+    name: str
+    ap_count: int = 0
+
+
+class StationAreaGroupDTO(ApiModel):
+    key: str
+    label: str
+    area_type: ApAreaType
+    direction: ApDirection = "not_applicable"
+    section_uids: list[str] = Field(default_factory=list)
+    ap_count: int = 0
+
+
+class StationWorkspaceDTO(ApiModel):
+    revision: str
+    station_uid: str
+    station_name: str
+    station_code: str = ""
+    line_name: str = ""
+    construction_stage: ConstructionStage = "unspecified"
+    work_scope_status: Literal["included", "excluded"] | None = None
+    platform_layout: str = "unknown"
+    direction_rule: str = "小里程 → 大里程 = 上行；大里程 → 小里程 = 下行"
+    direction_configured: bool = False
+    writable: bool = False
+    switches: list[StationSwitchDTO] = Field(default_factory=list)
+    aps: list[StationApResourceDTO] = Field(default_factory=list)
+    sections: list[SectionDTO] = Field(default_factory=list)
+    area_groups: list[StationAreaGroupDTO] = Field(default_factory=list)
+
+
+class ApAssignmentBatchRequest(ApiModel):
+    revision: str = Field(min_length=1, max_length=40)
+    ap_identity_entity_ids: list[str] = Field(min_length=1, max_length=500)
+    station_uid: str = Field(min_length=1, max_length=160)
+    direction: ApDirection
+    section_uid: str = Field(default="", max_length=200)
+    area_type: ApAreaType
+    explicit_confirmation: bool = False
+
+
+class ApAssignmentChangeDTO(ApiModel):
+    before: ApEngineeringAssignmentDTO | None = None
+    after: ApEngineeringAssignmentDTO | None = None
+
+
+class ApAssignmentBatchResultDTO(ApiModel):
+    revision: str
+    changes: list[ApAssignmentChangeDTO] = Field(default_factory=list)
+    failures: list[OrganizationBatchFailureDTO] = Field(default_factory=list)

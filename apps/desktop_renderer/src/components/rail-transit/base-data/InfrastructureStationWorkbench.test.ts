@@ -1,0 +1,143 @@
+// @vitest-environment happy-dom
+
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { InfrastructureNode, StationWorkspace } from '../../../api/railInfrastructure'
+import InfrastructureStationWorkbench from './InfrastructureStationWorkbench.vue'
+
+const api = vi.hoisted(() => ({
+  getStationWorkspace: vi.fn(),
+  changeApAssignments: vi.fn(),
+}))
+const relationshipHistory = vi.hoisted(() => vi.fn())
+const messageBoxConfirm = vi.hoisted(() => vi.fn(async () => 'confirm'))
+
+vi.mock('../../../api/railInfrastructure', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../api/railInfrastructure')>(),
+  getStationWorkspace: api.getStationWorkspace,
+  changeApAssignments: api.changeApAssignments,
+}))
+vi.mock('../../../api/railRelationships', () => ({ relationshipHistory }))
+vi.mock('element-plus', async (importOriginal) => ({
+  ...await importOriginal<typeof import('element-plus')>(),
+  ElMessage: { warning: vi.fn(), success: vi.fn(), error: vi.fn() },
+  ElMessageBox: { confirm: messageBoxConfirm },
+}))
+
+const station: InfrastructureNode = {
+  uid: 'station-a', kind: 'station', code: '0101', name: '车站A', source: 'engineering',
+  station: null, aliases: [], projects: [], sections: [], ac_service_stations: [], devices: [],
+}
+
+const workspace: StationWorkspace = {
+  revision: '7', station_uid: 'station-a', station_name: '车站A', station_code: '0101',
+  line_name: '测试线', construction_stage: 'phase_2', work_scope_status: 'included',
+  platform_layout: 'island', direction_rule: '小里程 → 大里程 = 上行；大里程 → 小里程 = 下行',
+  direction_configured: true, writable: true,
+  switches: [{ device_uuid: 'switch-a', name: 'SW-01', ap_count: 1 }],
+  sections: [{
+    id: 'section-up', name: 'A-B 上行区间', section_code: 'A-B-UP', section_kind: 'between_stations',
+    path_code: 'mainline', direction_role: 'increasing', line_direction: 'up',
+    start_node_type: 'station', start_node_uid: 'station-a', start_station: '车站A',
+    end_node_type: 'station', end_node_uid: 'station-b', end_station: '车站B', line_side: '',
+    auto_generated: false, generation_key: '', manual_override_fields: [],
+    section_mileage_start_m: 1000, section_mileage_end_m: 2000,
+    section_mileage_open_end: false, section_mileage_source: 'manual', enabled: true,
+    source_kind: 'manual', ap_count: 1, mileage_min: 1000, mileage_max: 2000, remark: '',
+  }],
+  area_groups: [
+    { key: 'up', label: '上行区间', area_type: 'section', direction: 'up', section_uids: ['section-up'], ap_count: 1 },
+  ],
+  aps: [{
+    row_id: 'row-1', ap_identity_entity_id: 'identity-1', ap_uuid: 'ap-1', ap_name: 'FIT-AP-01',
+    ap_mac: '0000-0000-0001', serial_number: 'SN-01', model: 'WA', switch_device_uuid: 'switch-a',
+    switch_name: 'SW-01', interface_name: 'GE1/0/2', link_status: 'UP', recognition_status: 'identified',
+    assignment: {
+      ap_identity_entity_id: 'identity-1', station_uid: 'station-a', station_name: '车站A',
+      direction: 'up', section_uid: 'section-up', section_name: 'A-B 上行区间',
+      area_type: 'section', updated_at: '2026-12-05T00:00:00Z',
+    },
+  }],
+}
+
+function button(label: string): HTMLButtonElement {
+  const target = [...document.body.querySelectorAll('button')]
+    .find(item => item.textContent?.replace(/\s+/g, '').includes(label.replace(/\s+/g, '')))
+  if (!target) throw new Error(`button not found: ${label}`)
+  return target
+}
+
+describe('Infrastructure station workbench', () => {
+  beforeEach(() => {
+    api.getStationWorkspace.mockResolvedValue(structuredClone(workspace))
+    api.changeApAssignments.mockResolvedValue({ revision: '8', changes: [{ before: workspace.aps[0].assignment, after: workspace.aps[0].assignment }], failures: [] })
+    relationshipHistory.mockResolvedValue({ items: [{
+      event_id: 'event-1', relationship_type: 'ap_engineering_assignment', action: 'update',
+      reason: 'AP 工程归属变更', changed_at: '2026-12-05T00:00:00Z',
+    }] })
+  })
+
+  afterEach(() => {
+    document.body.innerHTML = ''
+    vi.clearAllMocks()
+  })
+
+  it('opens and closes the AP drawer and loads assignment history on demand', async () => {
+    const wrapper = mount(InfrastructureStationWorkbench, {
+      attachTo: document.body,
+      props: { siteId: 'demo', node: station, stationNodes: [station] },
+      global: { directives: { loading: () => {} } },
+    })
+    await flushPromises()
+    await wrapper.get('.ap-row').trigger('click')
+    await flushPromises()
+    expect(document.body.textContent).toContain('AP 详情')
+    expect(document.body.textContent).toContain('GE1/0/2')
+
+    button('变更历史').click()
+    await flushPromises()
+    expect(relationshipHistory).toHaveBeenCalledWith('demo', 'identity-1')
+    expect(document.body.textContent).toContain('AP 工程归属变更')
+
+    button('关闭').click()
+    await flushPromises()
+    expect((wrapper.vm as unknown as { drawerOpen: boolean }).drawerOpen).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('renders only configured region groups and saves a single assignment through preview then apply', async () => {
+    const wrapper = mount(InfrastructureStationWorkbench, {
+      attachTo: document.body,
+      props: { siteId: 'demo', node: station, stationNodes: [station] },
+      global: { directives: { loading: () => {} } },
+    })
+    await flushPromises()
+    button('区间视图').click()
+    await flushPromises()
+    expect(wrapper.findAll('.section-group')).toHaveLength(1)
+    expect(wrapper.text()).toContain('上行区间')
+    expect(wrapper.text()).not.toContain('存车线')
+    expect(wrapper.text()).not.toContain('出入线')
+
+    button('FIT-AP-01').click()
+    await flushPromises()
+    button('编辑归属').click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('编辑 AP 工程归属')
+    button('预览并保存').click()
+    await flushPromises()
+
+    expect(api.changeApAssignments).toHaveBeenNthCalledWith(1, 'demo', expect.objectContaining({
+      revision: '7', ap_identity_entity_ids: ['identity-1'], station_uid: 'station-a',
+      direction: 'up', section_uid: 'section-up', area_type: 'section', explicit_confirmation: true,
+    }), 'preview')
+    expect(api.changeApAssignments).toHaveBeenNthCalledWith(2, 'demo', expect.any(Object), 'apply')
+    expect(messageBoxConfirm).toHaveBeenCalledWith(
+      expect.stringContaining('物理交换机和端口不会改变'),
+      '归属变更预览',
+      expect.any(Object),
+    )
+    expect(api.getStationWorkspace).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+})

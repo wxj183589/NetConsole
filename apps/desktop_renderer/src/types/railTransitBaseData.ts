@@ -400,6 +400,7 @@ export interface Section {
   section_kind: SectionKind
   path_code: string
   direction_role: SectionDirectionRole
+  engineering_area_type?: SectionEngineeringAreaType
   line_direction: string
   start_node_type: SectionNodeType
   start_node_uid: string
@@ -425,6 +426,7 @@ export interface Section {
 
 export type SectionKind = 'between_stations' | 'terminal_extension' | 'depot_connection' | 'manual' | 'legacy'
 export type SectionDirectionRole = 'increasing' | 'decreasing' | 'none' | 'unknown'
+export type SectionEngineeringAreaType = 'mainline' | 'stabling' | 'access_line' | 'turnback_track' | 'crossover' | 'tail_track' | 'loop' | 'siding' | 'other'
 export type SectionNodeType = 'station' | 'terminal_endpoint' | 'legacy' | 'unknown'
 export type SectionSourceKind = 'generated' | 'manual' | 'template' | 'legacy_ap_derived'
 export type SectionMileageSource = 'generated' | 'manual' | 'unavailable'

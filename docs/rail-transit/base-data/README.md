@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-`/rail-transit/base-data` 是站点、设备站点绑定、区间、轨旁 AP、轨旁 AP 规划、列车和车载 MR 的统一入口，Feature key 为 `module.rail_base_data`。无 query 的根路由是“基础资料总览”`VIEW` landing；重新进入、根路由刷新、切换局点或恢复工作区均回到总览。总览、站点与区间、轨旁 AP、轨旁 AP 规划、列车与车载 MR 都先展示已保存数据，不建立草稿也不显示输入、增删或维护导入控件；用户必须点击当前子页的“解锁当前子页”，才建立该 scope 的服务器快照、revision 草稿、脏状态、校验和保存。页面没有全局解锁或全局保存；显式 `?tab=...` deep-link 只指定查看子页，不能自动进入编辑。`isolated_test`、普通 Server、未认证浏览器和未授权副本进入 `READ_ONLY` 并显示明确原因。页面复用现有 Python Core 和当前局点 `devices.db`，不建立第二套基础资料数据库。
+`/rail-transit/base-data` 是站点、设备站点绑定、区间、轨旁 AP、轨旁 AP 规划、数据质量和导入审计的静态资料入口，Feature key 为 `module.rail_base_data`。列车与车载 MR 的工程关系、正线车站 AP 工程归属由“组织结构”统一维护；基础资料不提供重复编辑入口，也不承载 Mesh-Link、Online MR、当前轨旁 AP 或实时在线状态。无 query 的根路由是“基础资料总览”`VIEW` landing；重新进入、根路由刷新、切换局点或恢复工作区均回到总览。各静态资料子页先展示已保存数据，不建立草稿也不显示输入、增删或维护导入控件；用户必须点击当前子页的“解锁当前子页”，才建立该 scope 的服务器快照、revision 草稿、脏状态、校验和保存。页面没有全局解锁或全局保存；显式 `?tab=...` deep-link 只指定查看子页，不能自动进入编辑。`isolated_test`、普通 Server、未认证浏览器和未授权副本进入 `READ_ONLY` 并显示明确原因。页面复用现有 Python Core 和当前局点 `devices.db`，不建立第二套基础资料数据库。
 
 原独立 `/rail-transit/trackside-ap-plan` 页面和导航已删除；旧路由只重定向到 `/rail-transit/base-data?tab=trackside-ap-planning`。规划查询和在线状态刷新继续复用现有能力，但活动页面不再提供规划模板导入、模板下载或规划导出。规划页从设备管理生成时只能采用已经匹配正式站点的 `station_id`；未匹配候选必须先到“站点与区间”维护，规划页不得创建或保存站点。轨旁 AP 规划当前是一站一行的直接维护模型，只维护 AP 数量和 AP 管理 VLAN；多个站使用相同管理 VLAN 合法。IP、掩码、网关和旧 VLAN 分组数据不参与当前规划读取。详细边界见 [轨旁 AP 逐站规划](./TRACKSIDE_AP_PLANNING.md)。
 
@@ -44,6 +44,7 @@ revision 校验 + SQLite BEGIN IMMEDIATE 单事务
 - 区间由 `section_name + 起点 + 终点 + 线别` 派生；站点为空但区间有效是合法资料。
 - 线路级 metadata 增加主线路径编码、站序递增/递减方向名称、递增/递减方向线路侧、`increasing_direction_leading_end`、站点来源分组和固定来源字段。线路侧默认 `increasing_direction_line_side=右线`、`decreasing_direction_line_side=左线`，局点可反转；`increasing_direction_leading_end` 仅允许 `car_1_end / car_6_end / unknown`，默认 `unknown`。方向判断基于正式节点的 `sort_order`，不直接使用节点编码。
 - 站点模型包含稳定 `node_uid`、来源站点值/来源键、节点类型、路径、方向参与、结构、站台形式、中心里程、终点属性、轨道设施、端点延伸、启用和来源类型。`track_facilities` 是允许多选的正式字段，支持折返线、渡线、存车线、出入段线、站后折返线、环形折返、其他侧线和其他；`turnback_capable` 仍表示实际运营折返能力，不能由任意设施自动推断。旧 `turnback_type` 继续兼容读取和导出，其中 `pocket_track` 安全映射为折返线与存车线。旧 AP 派生站点保留为 `legacy_ap_derived`，不会启动时自动转换。
+- 正式区间的 `engineering_area_type` 明确区分主线与特殊工程区域；旧记录缺失时按主线兼容读取。组织结构只按正式区间和 `track_facilities` 生成区域，不按 AP 数量、名称或运行状态反推设施。
 - MAIN 路径的新普通车站在手工新增、设备来源预览和模板空单元格场景默认 `underground / island`；停车场、车辆段、接轨点和其他路径默认 `unknown / unknown`。已有高架、地面、侧式等明确值不会被覆盖；设备来源再次应用到草稿时，只允许补齐 MAIN 普通站仍为 `unknown` 的字段，不在页面加载或应用启动时静默写库。
 - `center_mileage_text` 保留业务原文，`center_mileage_m` 保存安全解析结果；支持 `ZDK12+345`、`YDK12+345`、`K12+345`、`12+345` 和纯米数。本字段用于后续站点定位、区间设计与方向分析，本阶段不作为 MR 方向判断硬条件，也不冒充 AP 实际覆盖里程。
 - `ap_extension_points` 可能包含站点标题、设计起点等定位辅助行。Web 轨旁 AP 列表只纳入具有 `ap_name`、有效 MAC 或非空且非 `-` 的 `ap_point_code` 的记录；站点和区间派生仍读取全部定位行。

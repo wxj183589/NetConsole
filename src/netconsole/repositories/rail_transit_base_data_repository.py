@@ -1415,6 +1415,7 @@ class RailTransitBaseDataRepository:
                 "section_code",
                 "section_kind",
                 "direction_role",
+                "engineering_area_type",
                 "line_direction",
                 "start_node_type",
                 "start_node_uid",

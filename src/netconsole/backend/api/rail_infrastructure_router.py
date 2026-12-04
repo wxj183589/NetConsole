@@ -2,6 +2,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from netconsole.backend.api.feature_access import require_feature
 from netconsole.models.api.rail_infrastructure import (
+    ApAssignmentBatchRequest,
+    ApAssignmentBatchResultDTO,
     InfrastructureDTO,
     InfrastructureSwitchApContextPageDTO,
     OrganizationBatchRequest,
@@ -13,6 +15,7 @@ from netconsole.models.api.rail_infrastructure import (
     OrganizationNodeOperationResultDTO,
     OrganizationNodePreflightDTO,
     OrganizationNodeRequest,
+    StationWorkspaceDTO,
 )
 from netconsole.models.api.trackside_ap_business import TracksideApBusinessPageDTO
 from netconsole.application.rail_transit.infrastructure_application_service import RelationshipApplicationError
@@ -185,5 +188,56 @@ def switch_aps(
     return _call(
         lambda: request.app.state.rail_infrastructure_application_service.switch_aps(
             site_id, device_uuid, page
+        )
+    )
+
+
+@router.get(
+    "/stations/{station_uid}/workspace",
+    response_model=StationWorkspaceDTO,
+    dependencies=[Depends(require_feature("module.trackside_ap"))],
+)
+def station_workspace(
+    request: Request,
+    station_uid: str,
+    site_id: str = Query(default="", max_length=100),
+):
+    return _call(
+        lambda: request.app.state.rail_infrastructure_application_service.station_workspace(
+            site_id, station_uid
+        )
+    )
+
+
+@router.post(
+    "/ap-assignments/preview",
+    response_model=ApAssignmentBatchResultDTO,
+    dependencies=_write,
+)
+def preview_ap_assignments(
+    request: Request,
+    payload: ApAssignmentBatchRequest,
+    site_id: str = Query(min_length=1, max_length=100),
+):
+    return _call(
+        lambda: request.app.state.rail_infrastructure_application_service.change_ap_assignments(
+            site_id, payload, preview=True
+        )
+    )
+
+
+@router.post(
+    "/ap-assignments/apply",
+    response_model=ApAssignmentBatchResultDTO,
+    dependencies=_write,
+)
+def apply_ap_assignments(
+    request: Request,
+    payload: ApAssignmentBatchRequest,
+    site_id: str = Query(min_length=1, max_length=100),
+):
+    return _call(
+        lambda: request.app.state.rail_infrastructure_application_service.change_ap_assignments(
+            site_id, payload, preview=False
         )
     )

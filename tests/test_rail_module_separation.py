@@ -4,6 +4,12 @@ from fastapi.testclient import TestClient
 
 from netconsole.backend.api.main import create_app
 from netconsole.core.database import Database
+from netconsole.models.api.rail_infrastructure import (
+    ApAssignmentBatchResultDTO,
+    ApAssignmentChangeDTO,
+    ApEngineeringAssignmentDTO,
+    StationWorkspaceDTO,
+)
 from tests.test_rail_relationship_application import _request, _service
 
 
@@ -164,3 +170,64 @@ def test_new_projection_and_legacy_api_read_same_facts_without_writes(tmp_path):
     )
     with closing(Database(db_path).connect_readonly()) as conn:
         assert conn.serialize() == before
+
+
+def test_station_workspace_and_ap_assignment_http_contracts(tmp_path):
+    client, app, _db_path, _relations = _fixture(tmp_path)
+    calls = []
+
+    class _InfrastructureStub:
+        @staticmethod
+        def station_workspace(site_id, station_uid):
+            calls.append(("workspace", site_id, station_uid))
+            return StationWorkspaceDTO(
+                revision="7", station_uid=station_uid, station_name="车站A",
+                station_code="0101", line_name="测试线", writable=True,
+            )
+
+        @staticmethod
+        def change_ap_assignments(site_id, payload, *, preview):
+            calls.append(("assignment", site_id, payload.area_type, preview))
+            before = ApEngineeringAssignmentDTO(
+                ap_identity_entity_id=payload.ap_identity_entity_ids[0],
+                station_uid=payload.station_uid, station_name="车站A",
+                direction="up", section_uid="section-up",
+                section_name="A-B 上行区间", area_type="section",
+            )
+            return ApAssignmentBatchResultDTO(
+                revision="8",
+                changes=[ApAssignmentChangeDTO(before=before, after=None)],
+            )
+
+    app.state.rail_infrastructure_application_service = _InfrastructureStub()
+    workspace = client.get(
+        "/api/rail-transit/infrastructure/stations/station-a/workspace?site_id=demo"
+    )
+    assert workspace.status_code == 200
+    assert workspace.json()["station_name"] == "车站A"
+
+    payload = {
+        "revision": "7",
+        "ap_identity_entity_ids": ["ap-1"],
+        "station_uid": "station-a",
+        "direction": "unspecified",
+        "section_uid": "",
+        "area_type": "unspecified",
+        "explicit_confirmation": True,
+    }
+    preview = client.post(
+        "/api/rail-transit/infrastructure/ap-assignments/preview?site_id=demo",
+        json=payload,
+    )
+    apply = client.post(
+        "/api/rail-transit/infrastructure/ap-assignments/apply?site_id=demo",
+        json=payload,
+    )
+    assert preview.status_code == apply.status_code == 200
+    assert preview.json()["changes"][0]["after"] is None
+    assert apply.json()["changes"][0]["after"] is None
+    assert calls == [
+        ("workspace", "demo", "station-a"),
+        ("assignment", "demo", "unspecified", True),
+        ("assignment", "demo", "unspecified", False),
+    ]

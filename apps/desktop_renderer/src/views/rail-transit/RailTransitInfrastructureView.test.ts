@@ -12,11 +12,14 @@ import { setRendererFeaturesForTest, isFeatureVisible } from '../../features'
 import { enforceRouteFeature } from '../../router/featureGuard'
 import { appRoutes } from '../../router/routes'
 
-const api = vi.hoisted(() => ({ getInfrastructure: vi.fn(), getInfrastructureSwitchAps: vi.fn() }))
+const api = vi.hoisted(() => ({ getInfrastructure: vi.fn(), getInfrastructureSwitchAps: vi.fn(), getStationWorkspace: vi.fn() }))
 vi.mock('../../api/railInfrastructure', () => api)
 vi.mock('../../api/railRelationships', () => ({ relationshipHistory: vi.fn(async () => ({ items: [] })) }))
-const snapshot = { site_id:'demo',site_name:'Test',line_name:'Line',nodes:[{uid:'station-1',kind:'station',name:'Station',code:'01',aliases:[],projects:[],devices:[],sections:[],ac_service_stations:[]}],unassociated_devices:[],device_count:0,unassociated_device_count:0,unresolved_binding_count:0,schema_available:true }
-beforeEach(() => { setActivePinia(createPinia()); setActiveSiteContext({site_id:'demo'}); api.getInfrastructure.mockResolvedValue(structuredClone(snapshot)) })
+const snapshot = { site_id:'demo',site_name:'Test',line_name:'Line',nodes:[{uid:'station-1',kind:'station',name:'Station',code:'01',aliases:[],projects:[],devices:[],sections:[],ac_service_stations:[]}],unassociated_devices:[],device_count:0,unassociated_device_count:0,unresolved_binding_count:0,schema_available:true,organization_initialized:true }
+beforeEach(() => {
+  setActivePinia(createPinia()); setActiveSiteContext({site_id:'demo'}); api.getInfrastructure.mockResolvedValue(structuredClone(snapshot))
+  api.getStationWorkspace.mockResolvedValue({ revision:'1',station_uid:'station-1',station_name:'Station',station_code:'01',line_name:'Line',construction_stage:'unspecified',work_scope_status:null,platform_layout:'unknown',direction_rule:'规则',direction_configured:false,writable:false,switches:[],aps:[],sections:[],area_groups:[] })
+})
 describe('independent rail modules', () => {
   it('has sibling navigation and separate feature-controlled routes', async () => {
     const rail = navigationRegistry.find(n => n.navigation_id === 'rail')!
@@ -43,8 +46,8 @@ describe('independent rail modules', () => {
     const wrapper = mount(View,{global:{plugins:[router],stubs:{RelationshipEditor:true,DeviceDetailPanel:true,ElButton:true,ElAlert:true}}})
     await flushPromises()
     expect(wrapper.find('.organization').exists()).toBe(true)
-    expect(wrapper.find('.selected-node').text()).toContain('Station')
-    expect(wrapper.find('.node-facts').text()).toContain('01')
+    expect(wrapper.find('.station-identity').text()).toContain('Station')
+    expect(wrapper.find('.station-identity').text()).toContain('01')
     expect(wrapper.find('.el-tabs').exists()).toBe(false)
     await wrapper.get('input[type=search]').setValue('Station')
     expect(infra.search).toBe('Station'); expect(base.apFilters.query).toBe('base-filter')

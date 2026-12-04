@@ -14,6 +14,10 @@ from netconsole.core.rail_infrastructure_schema import (
 )
 from netconsole.models.device_detail import normalize_device_role
 from netconsole.models.api.rail_infrastructure import (
+    ApAssignmentBatchRequest,
+    ApAssignmentBatchResultDTO,
+    ApAssignmentChangeDTO,
+    ApEngineeringAssignmentDTO,
     InfrastructureDeviceDTO,
     InfrastructureNameDTO,
     InfrastructureProjectDTO,
@@ -116,9 +120,13 @@ class RailInfrastructureRepository:
                     f"SELECT {fields}, {station_id} FROM devices d ORDER BY d.name, d.device_uuid"
                 )
             ]
-            if not (RAIL_INFRASTRUCTURE_TABLES - {"rail_infra_device_section", "rail_infra_relation_history", "rail_infra_relation_audit", "rail_infra_relation_state", "rail_infra_node_layout"}).issubset(tables):
+            optional_tables = {
+                "rail_infra_device_section", "rail_infra_relation_history", "rail_infra_relation_audit",
+                "rail_infra_relation_state", "rail_infra_node_layout", "rail_infra_ap_assignment",
+            }
+            if not (RAIL_INFRASTRUCTURE_TABLES - optional_tables).issubset(tables):
                 return facts
-            facts.schema_available = True
+            facts.schema_available = "rail_infra_ap_assignment" in tables
             facts.organization_initialized = self._organization_initialized(conn)
             node_settings = self._organization_node_settings(conn)
             facts.deleted_node_uids = {
@@ -397,6 +405,196 @@ class RailInfrastructureRepository:
             return OrganizationCatalogDTO(
                 revision=self._base_revision(conn), projects=projects, devices=self._organization_assets(conn, site_id)
             )
+
+    def ap_assignments(
+        self,
+        *,
+        section_names: dict[str, str] | None = None,
+    ) -> dict[str, ApEngineeringAssignmentDTO]:
+        section_names = section_names or {}
+        with closing(self.database.connect_readonly()) as conn:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rail_infra_ap_assignment'"
+            ).fetchone():
+                return {}
+            rows = conn.execute(
+                "SELECT a.*, COALESCE(NULLIF(l.display_name,''),n.official_name) AS station_name "
+                "FROM rail_infra_ap_assignment a JOIN rail_infra_node n ON n.node_uid=a.station_uid "
+                "LEFT JOIN rail_infra_node_layout l USING(node_uid) "
+                "WHERE a.area_type <> 'unspecified'"
+            )
+            return {
+                row["ap_identity_entity_id"]: ApEngineeringAssignmentDTO(
+                    ap_identity_entity_id=row["ap_identity_entity_id"],
+                    station_uid=row["station_uid"],
+                    station_name=row["station_name"],
+                    direction=row["direction"],
+                    section_uid=row["section_uid"],
+                    section_name=section_names.get(row["section_uid"], row["section_uid"]),
+                    area_type=row["area_type"],
+                    updated_at=row["updated_at"],
+                )
+                for row in rows
+            }
+
+    def change_ap_assignments(
+        self,
+        site_id: str,
+        request: ApAssignmentBatchRequest,
+        *,
+        station_name: str,
+        valid_sections: dict[str, tuple[str, str, str]],
+        preview: bool,
+    ) -> ApAssignmentBatchResultDTO:
+        with closing(self.database.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_current_schema(conn)
+            if self._base_revision(conn) != request.revision:
+                raise RelationshipError("BASE_DATA_REVISION_CONFLICT", "AP 工程归属已变化，请刷新后重试")
+            station = conn.execute(
+                "SELECT node_type FROM rail_infra_node WHERE node_uid=?", (request.station_uid,)
+            ).fetchone()
+            if station is None or station["node_type"] != "station":
+                raise RelationshipError("RELATION_REFERENCE_MISSING", "所属正线车站不存在")
+
+            section_name = ""
+            section_role = "unknown"
+            if request.area_type == "unspecified":
+                if request.section_uid or request.direction != "unspecified":
+                    raise RelationshipError("RELATION_INVALID", "未归属 AP 不应设置方向或区间")
+            else:
+                section = valid_sections.get(request.section_uid)
+                if section is None:
+                    raise RelationshipError("RELATION_REFERENCE_MISSING", "只能选择该站已配置的正式区间")
+                section_name, section_role, section_area_type = section
+                if request.area_type == "section":
+                    if section_area_type != "section":
+                        raise RelationshipError("RELATION_INVALID", "所选区间不是正线区间")
+                    if request.direction not in {"up", "down"}:
+                        raise RelationshipError("RELATION_INVALID", "正线区间必须选择上行或下行")
+                    expected_role = "increasing" if request.direction == "up" else "decreasing"
+                    if section_role not in {expected_role, "unknown"}:
+                        raise RelationshipError("RELATION_INVALID", "所选区间与方向配置不一致")
+                elif section_area_type != request.area_type:
+                    raise RelationshipError("RELATION_INVALID", "所选工程区域与区域类型不一致")
+                elif request.direction != "not_applicable":
+                    raise RelationshipError("RELATION_INVALID", "特殊工程区域的方向必须为不适用")
+
+            unique_ids = list(dict.fromkeys(value.strip() for value in request.ap_identity_entity_ids if value.strip()))
+            if not unique_ids:
+                raise RelationshipError("RELATION_INVALID", "没有可维护的 AP 身份")
+            placeholders = ",".join("?" for _ in unique_ids)
+            identities = {
+                row["entity_id"]: row["identity_status"]
+                for row in conn.execute(
+                    f"SELECT entity_id, identity_status FROM ap_identity_entities WHERE entity_id IN ({placeholders})",
+                    unique_ids,
+                )
+            }
+            failures = []
+            valid_ids = []
+            for entity_id in unique_ids:
+                status = identities.get(entity_id)
+                if status != "matched":
+                    failures.append(OrganizationBatchFailureDTO(
+                        device_uuid=entity_id,
+                        code="AP_IDENTITY_UNCONFIRMED",
+                        message="AP 身份未确认，不能写入工程归属",
+                    ))
+                else:
+                    valid_ids.append(entity_id)
+
+            existing_rows = {
+                row["ap_identity_entity_id"]: dict(row)
+                for row in conn.execute(
+                    f"SELECT * FROM rail_infra_ap_assignment WHERE ap_identity_entity_id IN ({placeholders})",
+                    unique_ids,
+                )
+            }
+            changed_at = now()
+            changes: list[ApAssignmentChangeDTO] = []
+            for entity_id in valid_ids:
+                before_row = existing_rows.get(entity_id)
+                before = None if before_row is None else ApEngineeringAssignmentDTO(
+                    ap_identity_entity_id=entity_id,
+                    station_uid=before_row["station_uid"],
+                    direction=before_row["direction"],
+                    section_uid=before_row["section_uid"],
+                    area_type=before_row["area_type"],
+                    updated_at=before_row["updated_at"],
+                )
+                if request.area_type == "unspecified":
+                    if before is None:
+                        continue
+                    after = None
+                else:
+                    if before_row is not None and all((
+                        before_row["station_uid"] == request.station_uid,
+                        before_row["direction"] == request.direction,
+                        before_row["section_uid"] == request.section_uid,
+                        before_row["area_type"] == request.area_type,
+                    )):
+                        continue
+                    after = ApEngineeringAssignmentDTO(
+                        ap_identity_entity_id=entity_id,
+                        station_uid=request.station_uid,
+                        station_name=station_name,
+                        direction=request.direction,
+                        section_uid=request.section_uid,
+                        section_name=section_name,
+                        area_type=request.area_type,
+                        updated_at=changed_at,
+                    )
+                changes.append(ApAssignmentChangeDTO(before=before, after=after))
+                if preview:
+                    continue
+                relation_id = json.dumps(["ap_engineering_assignment", entity_id], ensure_ascii=False, separators=(",", ":"))
+                before_json = before.model_dump_json() if before else "{}"
+                after_json = after.model_dump_json() if after else "{}"
+                event_id = uuid4().hex
+                if after is None:
+                    conn.execute(
+                        "DELETE FROM rail_infra_ap_assignment WHERE ap_identity_entity_id=?",
+                        (entity_id,),
+                    )
+                    action = "terminate"
+                    target_uid = before.station_uid if before else request.station_uid
+                    reason = "AP 工程归属解除"
+                else:
+                    conn.execute(
+                        "INSERT INTO rail_infra_ap_assignment "
+                        "(ap_identity_entity_id,station_uid,direction,section_uid,area_type,updated_by,updated_at) "
+                        "VALUES (?,?,?,?,?,'organization',?) ON CONFLICT(ap_identity_entity_id) DO UPDATE SET "
+                        "station_uid=excluded.station_uid,direction=excluded.direction,section_uid=excluded.section_uid,"
+                        "area_type=excluded.area_type,updated_by=excluded.updated_by,updated_at=excluded.updated_at",
+                        (entity_id, request.station_uid, request.direction, request.section_uid, request.area_type, changed_at),
+                    )
+                    action = "create" if before is None else "update"
+                    target_uid = request.station_uid
+                    reason = "AP 工程归属变更"
+                conn.execute(
+                    "INSERT INTO rail_infra_relation_history "
+                    "(event_id,relation_type,relation_id,action,source_uid,target_uid,before_json,after_json,actor,reason,changed_at,revision) "
+                    "VALUES (?, 'ap_engineering_assignment', ?, ?, ?, ?, ?, ?, 'organization', ?, ?, ?)",
+                    (event_id, relation_id, action, entity_id, target_uid,
+                     before_json, after_json, reason, changed_at, request.revision),
+                )
+                if after is None:
+                    conn.execute("DELETE FROM rail_infra_relation_state WHERE relation_id=?", (relation_id,))
+                else:
+                    conn.execute(
+                        "INSERT INTO rail_infra_relation_state(relation_id,relation_type,source_uid,target_uid,state_json) "
+                        "VALUES (?, 'ap_engineering_assignment', ?, ?, ?) ON CONFLICT(relation_id) DO UPDATE SET "
+                        "target_uid=excluded.target_uid,state_json=excluded.state_json",
+                        (relation_id, entity_id, request.station_uid, after_json),
+                    )
+                conn.execute(
+                    "INSERT INTO rail_infra_relation_audit(audit_id,event_id,site_id,operation,payload_json,response_json,created_at) "
+                    "VALUES (?, ?, ?, 'ap_engineering_assignment', ?, ?, ?)",
+                    (uuid4().hex, event_id, site_id, request.model_dump_json(), after_json, changed_at),
+                )
+            revision = request.revision if preview else self._base_revision(conn)
+            return ApAssignmentBatchResultDTO(revision=revision, changes=changes, failures=failures)
 
     def save_organization_node(self, site_id: str, request: OrganizationNodeRequest) -> str:
         with closing(self.database.connect()) as conn, conn:

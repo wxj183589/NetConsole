@@ -5,6 +5,7 @@ from collections.abc import Callable
 from netconsole.core.database import Database
 from netconsole.core.site_identity import validate_site_name
 from netconsole.models.api.rail_infrastructure import (
+    ApAssignmentBatchRequest,
     InfrastructureDTO,
     InfrastructureSwitchApContextDTO,
     InfrastructureSwitchApContextPageDTO,
@@ -12,12 +13,96 @@ from netconsole.models.api.rail_infrastructure import (
     OrganizationDeviceReassignmentRequest,
     OrganizationNodeOperationRequest,
     OrganizationNodeRequest,
+    StationApResourceDTO,
+    StationAreaGroupDTO,
+    StationSwitchDTO,
+    StationWorkspaceDTO,
 )
 from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
 from netconsole.repositories.rail_relationship_repository import RelationshipError
 from netconsole.services.rail_transit.base_data_write_guard import BaseDataWriteGuard, BaseDataWriteGuardError
+from netconsole.utils.interface_sort import interface_sort_key
 
 RelationshipApplicationError = RelationshipError
+
+_SPECIAL_AREA_LABELS = {
+    "stabling": "存车线",
+    "access_line": "出入线",
+    "turnback_track": "折返线",
+    "crossover": "渡线",
+    "tail_track": "站后折返线",
+    "loop": "环线",
+    "siding": "侧线",
+    "other": "其他工程区域",
+}
+_FACILITY_AREA_TYPES = {
+    "storage_track": "stabling",
+    "depot_connection": "access_line",
+    "turnback_track": "turnback_track",
+    "crossover": "crossover",
+    "tail_track": "tail_track",
+    "loop": "loop",
+    "siding": "siding",
+    "other": "other",
+}
+_AREA_ORDER = (
+    "up", "down", "stabling", "access_line", "turnback_track",
+    "crossover", "tail_track", "loop", "siding", "other",
+)
+
+
+def _assignment_area_type(section) -> str:
+    area_type = str(getattr(section, "engineering_area_type", "mainline") or "mainline")
+    return "section" if area_type == "mainline" else area_type
+
+
+def _station_area_groups(node, aps: list[StationApResourceDTO]) -> list[StationAreaGroupDTO]:
+    formal_sections = [
+        section for section in node.sections
+        if section.enabled and section.source_kind != "legacy_ap_derived"
+    ]
+    section_uids: dict[str, list[str]] = {key: [] for key in _AREA_ORDER}
+    configured: set[str] = set()
+    for section in formal_sections:
+        area_type = _assignment_area_type(section)
+        if area_type == "section":
+            key = "up" if section.direction_role == "increasing" else "down" if section.direction_role == "decreasing" else ""
+        else:
+            key = area_type
+        if key in section_uids:
+            configured.add(key)
+            section_uids[key].append(section.id)
+    if node.station is not None:
+        configured.update(
+            _FACILITY_AREA_TYPES[facility]
+            for facility in node.station.track_facilities
+            if facility in _FACILITY_AREA_TYPES
+        )
+
+    counts = {key: 0 for key in configured}
+    for item in aps:
+        assignment = item.assignment
+        if assignment is None or assignment.station_uid != node.uid:
+            continue
+        key = assignment.direction if assignment.area_type == "section" else assignment.area_type
+        if key in counts:
+            counts[key] += 1
+
+    groups = []
+    for key in _AREA_ORDER:
+        if key not in configured:
+            continue
+        direction = key if key in {"up", "down"} else "not_applicable"
+        label = "上行区间" if key == "up" else "下行区间" if key == "down" else _SPECIAL_AREA_LABELS[key]
+        groups.append(StationAreaGroupDTO(
+            key=key,
+            label=label,
+            area_type="section" if key in {"up", "down"} else key,
+            direction=direction,
+            section_uids=section_uids[key],
+            ap_count=counts[key],
+        ))
+    return groups
 
 
 class RailInfrastructureApplicationService:
@@ -179,4 +264,115 @@ class RailInfrastructureApplicationService:
             unavailable_sources=[
                 item.label or item.source for item in result.unavailable_sources
             ],
+        )
+
+    def _station_node(self, site: str, station_uid: str):
+        snapshot = self.infrastructure(site)
+        node = next(
+            (item for item in snapshot.nodes if item.uid == station_uid and item.kind == "station"),
+            None,
+        )
+        if node is None:
+            raise RelationshipError("RELATION_REFERENCE_MISSING", "正线车站不存在")
+        return snapshot, node
+
+    def station_workspace(self, site_id: str, station_uid: str) -> StationWorkspaceDTO:
+        site = self.site_id(site_id)
+        snapshot, node = self._station_node(site, station_uid)
+        switches = [device for device in node.devices if device.device_role == "switch"]
+        switch_by_id = {device.device_uuid: device for device in switches}
+        section_names = {section.id: section.name for section in node.sections}
+        assignments = self._organization_repository(site).ap_assignments(section_names=section_names)
+        resources: dict[str, StationApResourceDTO] = {}
+        switch_counts: dict[str, int] = {}
+        page = 1
+        while switch_by_id:
+            result = self.trackside_query.list_rows(site, page=page, page_size=200)
+            for item in result.items:
+                device = switch_by_id.get(item.switch_device_uuid)
+                if (
+                    device is None
+                    or item.lldp_match_status != "MATCHED"
+                    or item.ap_match_source not in {"LLDP_MAC", "LLDP_SWITCH_INTERFACE"}
+                    or not item.ap_identity_entity_id
+                ):
+                    continue
+                key = item.ap_identity_entity_id
+                if key in resources:
+                    continue
+                resources[key] = StationApResourceDTO(
+                    row_id=item.row_id,
+                    ap_identity_entity_id=item.ap_identity_entity_id,
+                    ap_uuid=item.ap_uuid,
+                    ap_name=item.ap_name,
+                    ap_mac=item.ap_mac,
+                    serial_number=item.serial_number,
+                    model=item.model,
+                    switch_device_uuid=device.device_uuid,
+                    switch_name=device.name or item.device_name,
+                    interface_name=item.interface_name,
+                    link_status=item.link_status,
+                    recognition_status=item.recognition_status,
+                    assignment=assignments.get(item.ap_identity_entity_id),
+                )
+                switch_counts[device.device_uuid] = switch_counts.get(device.device_uuid, 0) + 1
+            if page * result.page_size >= result.total:
+                break
+            page += 1
+        aps = sorted(
+            resources.values(),
+            key=lambda item: (
+                item.switch_name.casefold(),
+                interface_sort_key(item.interface_name),
+                item.ap_name.casefold(),
+                item.ap_identity_entity_id,
+            ),
+        )
+        work_scopes = {device.work_scope_status for device in node.devices if device.work_scope_status}
+        station = node.station
+        return StationWorkspaceDTO(
+            revision=self._organization_repository(site).base_revision(),
+            station_uid=node.uid,
+            station_name=node.name,
+            station_code=node.code,
+            line_name=snapshot.line_name,
+            construction_stage=node.construction_stage,
+            work_scope_status=next(iter(work_scopes)) if len(work_scopes) == 1 else None,
+            platform_layout=station.platform_layout if station else "unknown",
+            direction_configured=bool(
+                station
+                and station.center_mileage_m is not None
+                and any(section.direction_role in {"increasing", "decreasing"} for section in node.sections)
+            ),
+            writable=snapshot.organization_writable,
+            switches=[
+                StationSwitchDTO(device_uuid=device.device_uuid, name=device.name, ap_count=switch_counts.get(device.device_uuid, 0))
+                for device in switches
+            ],
+            aps=aps,
+            sections=node.sections,
+            area_groups=_station_area_groups(node, aps),
+        )
+
+    def change_ap_assignments(
+        self,
+        site_id: str,
+        payload: ApAssignmentBatchRequest,
+        *,
+        preview: bool,
+    ):
+        site = self.site_id(site_id)
+        _, node = self._station_node(site, payload.station_uid)
+        self._authorize_write(site, confirmed=preview or payload.explicit_confirmation)
+        valid_sections = {
+            section.id: (section.name, section.direction_role, _assignment_area_type(section))
+            for section in node.sections
+            if section.enabled and section.source_kind != "legacy_ap_derived"
+        }
+        return self._organization_repository(site).change_ap_assignments(
+            site,
+            payload,
+            station_name=node.name,
+            valid_sections=valid_sections,
+            preview=preview,
         )

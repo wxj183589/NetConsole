@@ -76,6 +76,17 @@ SectionKind = Literal["between_stations", "terminal_extension", "depot_connectio
 SectionDirectionRole = Literal["increasing", "decreasing", "none", "unknown"]
 SectionNodeType = Literal["station", "terminal_endpoint", "legacy", "unknown"]
 SectionSourceKind = Literal["generated", "manual", "template", "legacy_ap_derived"]
+SectionEngineeringAreaType = Literal[
+    "mainline",
+    "stabling",
+    "access_line",
+    "turnback_track",
+    "crossover",
+    "tail_track",
+    "loop",
+    "siding",
+    "other",
+]
 SectionMileageSource = Literal["generated", "manual", "unavailable"]
 SectionGenerationResult = Literal["CREATE", "UPDATE", "UNCHANGED", "CONFLICT", "STALE"]
 LineSideSource = Literal["section_direction", "manual", "import", "legacy", "unavailable"]
@@ -503,6 +514,7 @@ class SectionDTO(ApiModel):
     section_kind: SectionKind = "legacy"
     path_code: str = "MAIN"
     direction_role: SectionDirectionRole = "unknown"
+    engineering_area_type: SectionEngineeringAreaType = "mainline"
     line_direction: str = ""
     start_node_type: SectionNodeType = "legacy"
     start_node_uid: str = ""

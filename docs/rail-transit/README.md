@@ -11,6 +11,9 @@
 
 - [基础资料编辑生命周期](./BASE_DATA_EDITING.md)
 - [轨旁 AP 主数据与关联模型](./TRACKSIDE_AP_DOMAIN_MODEL.md)
+- [正线车站 AP 工程归属](./STATION_AP_ENGINEERING_ASSIGNMENT.md)
+- [组织结构节点模板与双线地图](./ORGANIZATION_WORKBENCH_TEMPLATES.md)
+- [组织结构工作台设计验收](./ORGANIZATION_WORKBENCH_DESIGN_QA.md)
 
 - [地面无人值守 V2](./ground-unattended/README.md)
 

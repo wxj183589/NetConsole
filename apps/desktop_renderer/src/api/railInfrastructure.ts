@@ -21,6 +21,7 @@ export interface InfrastructureDevice {
   project_phase?: ProjectPhase | null
   work_scope_status?: WorkScopeStatus | null
   engineering_properties?: OrganizationEngineeringProperty[]
+  service_stations?: string[]
   device_type: string
   device_role: string
   role: string
@@ -215,4 +216,73 @@ export function getInfrastructureApResources(siteId: string, filters: Infrastruc
   const query = new URLSearchParams({ site_id: siteId })
   for (const [key, value] of Object.entries(filters)) if (value !== undefined && value !== '') query.set(key, String(value))
   return apiRequest(`${root}/ap-resources?${query}`, { signal })
+}
+
+export type ApDirection = 'up' | 'down' | 'not_applicable' | 'unspecified'
+export type ApAreaType = 'section' | 'stabling' | 'access_line' | 'turnback_track' | 'crossover' | 'tail_track' | 'loop' | 'siding' | 'other' | 'unspecified'
+export interface ApEngineeringAssignment {
+  ap_identity_entity_id: string
+  station_uid: string
+  station_name: string
+  direction: ApDirection
+  section_uid: string
+  section_name: string
+  area_type: ApAreaType
+  updated_at: string
+}
+export interface StationApResource {
+  row_id: string
+  ap_identity_entity_id: string
+  ap_uuid: string
+  ap_name: string
+  ap_mac: string
+  serial_number: string
+  model: string
+  switch_device_uuid: string
+  switch_name: string
+  interface_name: string
+  link_status: string
+  recognition_status: 'identified' | 'unidentified'
+  assignment: ApEngineeringAssignment | null
+}
+export interface StationWorkspace {
+  revision: string
+  station_uid: string
+  station_name: string
+  station_code: string
+  line_name: string
+  construction_stage: ProjectPhase
+  work_scope_status: WorkScopeStatus | null
+  platform_layout: string
+  direction_rule: string
+  direction_configured: boolean
+  writable: boolean
+  switches: { device_uuid: string; name: string; ap_count: number }[]
+  aps: StationApResource[]
+  sections: Section[]
+  area_groups: { key: string; label: string; area_type: ApAreaType; direction: ApDirection; section_uids: string[]; ap_count: number }[]
+}
+export interface ApAssignmentBatch {
+  revision: string
+  ap_identity_entity_ids: string[]
+  station_uid: string
+  direction: ApDirection
+  section_uid: string
+  area_type: ApAreaType
+  explicit_confirmation?: boolean
+}
+export interface ApAssignmentBatchResult {
+  revision: string
+  changes: { before: ApEngineeringAssignment | null; after: ApEngineeringAssignment | null }[]
+  failures: { device_uuid: string; code: string; message: string }[]
+}
+export function getStationWorkspace(siteId: string, stationUid: string, signal: AbortSignal): Promise<StationWorkspace> {
+  const query = new URLSearchParams({ site_id: siteId })
+  return apiRequest(`${root}/stations/${encodeURIComponent(stationUid)}/workspace?${query}`, { signal })
+}
+export function changeApAssignments(siteId: string, payload: ApAssignmentBatch, action: 'preview' | 'apply'): Promise<ApAssignmentBatchResult> {
+  const query = new URLSearchParams({ site_id: siteId })
+  return apiRequest(`${root}/ap-assignments/${action}?${query}`, {
+    method: 'POST', body: JSON.stringify(payload),
+  })
 }

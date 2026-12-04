@@ -11,6 +11,8 @@ erDiagram
     RAIL_INFRA_NODE ||--o{ RAIL_INFRA_DEVICE_LINK : assigns
     RAIL_INFRA_NODE ||--o{ RAIL_INFRA_AC_SERVICE : served_by
     RAIL_INFRA_TRAIN ||--o{ RAIL_INFRA_TRAIN_MR : mounts
+    RAIL_INFRA_NODE ||--o{ RAIL_INFRA_AP_ASSIGNMENT : owns
+    AP_IDENTITY_ENTITIES ||--o| RAIL_INFRA_AP_ASSIGNMENT : assigned
     DEVICES ||--o{ RAIL_INFRA_DEVICE_LINK : references
     DEVICES ||--o{ RAIL_INFRA_DEVICE_PROJECT : references
     DEVICES ||--o{ RAIL_INFRA_AC_SERVICE : references
@@ -29,6 +31,7 @@ erDiagram
 | `rail_infra_ac_service` | `(ac_device_uuid, node_uid)`。AC 工程资产归属与服务站点各自维护。 |
 | `rail_infra_train` | `train_uid`。线路内列车编号唯一且可更名。 |
 | `rail_infra_train_mr` | `assignment_id`。同一列车端位与同一 MR 各自只有一个生效关联，结束时间保留历史。 |
+| `rail_infra_ap_assignment` | `ap_identity_entity_id`。同一 AP Identity 同时最多一个主要工程归属；车站、方向、区间和区域类型独立保存，物理交换机与端口不写入。 |
 | `rail_infra_relation_history` | `event_id`。关系生命周期事件、前后快照、生效时间、原因、操作者和 revision。 |
 | `rail_infra_relation_audit` | `audit_id`。按局点记录 Application Service 请求审计，不删除历史业务证据。 |
 
@@ -39,3 +42,13 @@ erDiagram
 新增 `rail_infra_relation_state`，以不透明 relation_id 保存生命周期元数据，不替代正式关系事实。关系事件与请求审计同事务提交；复合 ID 使用 JSON 数组编码，MR 使用 assignment_id。物理安装节点与多区间服务范围独立。工程节点、项目和列车的变更，以及关系事实/历史，推进既有 base_data_revision。
 
 迁移、时间和并发细则见 [写入契约](RELATIONSHIP_WRITE_CONTRACT.md) 与 [历史语义](RELATIONSHIP_HISTORY.md)。
+
+## Schema 6：正线车站 AP 工程归属
+
+Schema 6 以加法迁移新增 `rail_infra_ap_assignment` 当前投影。归属创建、更新和解除与关系历史、状态及请求审计在同一事务提交；解除只删除当前投影并写入 `terminate` 历史，不删除 AP、设备、LLDP、FIT-AP Current 或历史证据。详细规则见 [正线车站 AP 工程归属](STATION_AP_ENGINEERING_ASSIGNMENT.md)。
+
+正式区间 DTO 增加兼容字段 `engineering_area_type`。旧数据缺失时只按 `mainline` 读取；`depot_connection` 兼容映射为出入线。特殊区域必须由正式车站设施或正式区间元数据声明，不依据 AP 记录反推。当前投影允许的区域枚举是加法扩展，稳定 AP Identity、设备 UUID 和现有关系主键均不改变。
+
+## AC 物理归属与服务关系
+
+AC 的物理归属使用 `rail_infra_device_link` 指向 COCC 或 BOCC。`rail_infra_ac_service` 只表达一个 AC 服务哪些车站，不改变设备物理归属。读取投影同时在控制中心节点返回去重后的服务站点列表，并在对应 AC 设备上返回相同服务关系；正线车站节点不会因服务关系包含 AC。

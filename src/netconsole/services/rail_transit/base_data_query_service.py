@@ -2427,6 +2427,13 @@ class RailTransitBaseDataQueryService:
             generation_key = str(metadata.get("generation_key") or "")
             identity = generation_key or metadata_row.id
             line_direction = str(metadata.get("line_direction") or metadata_row.line_side)
+            section_kind = str(metadata.get("section_kind") or "manual")
+            area_type = str(metadata.get("engineering_area_type") or "")
+            if area_type not in {
+                "mainline", "stabling", "access_line", "turnback_track", "crossover",
+                "tail_track", "loop", "siding", "other",
+            }:
+                area_type = "access_line" if section_kind == "depot_connection" else "mainline"
             result.append(
                 SectionDTO(
                     id=(
@@ -2436,9 +2443,10 @@ class RailTransitBaseDataQueryService:
                     ),
                     name=metadata_row.section,
                     section_code=str(metadata.get("section_code") or ""),
-                    section_kind=str(metadata.get("section_kind") or "manual"),  # type: ignore[arg-type]
+                    section_kind=section_kind,  # type: ignore[arg-type]
                     path_code=str(metadata.get("path_code") or DEFAULT_MAIN_PATH_CODE),
                     direction_role=str(metadata.get("direction_role") or "unknown"),  # type: ignore[arg-type]
+                    engineering_area_type=area_type,  # type: ignore[arg-type]
                     line_direction=line_direction,
                     start_node_type=str(metadata.get("start_node_type") or "legacy"),  # type: ignore[arg-type]
                     start_node_uid=str(metadata.get("start_node_uid") or ""),
@@ -2483,6 +2491,7 @@ class RailTransitBaseDataQueryService:
                     name=name,
                     section_kind="legacy",
                     direction_role="unknown",
+                    engineering_area_type="mainline",
                     line_direction=line_side,
                     start_node_type="legacy",
                     start_station=start,

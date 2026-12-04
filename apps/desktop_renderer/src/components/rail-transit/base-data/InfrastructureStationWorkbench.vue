@@ -1,0 +1,324 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue'
+import {
+  ArrowDown, ArrowUp, Close, Connection, Edit, Guide, Link, Monitor,
+  OfficeBuilding, Refresh, Search, Switch,
+} from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import type { InfrastructureNode, StationApResource, StationWorkspace, ApAreaType, ApDirection } from '../../../api/railInfrastructure'
+import { changeApAssignments, getStationWorkspace } from '../../../api/railInfrastructure'
+import { relationshipHistory } from '../../../api/railRelationships'
+import type { RailRelationshipHistoryRecord } from '../../../types/railTransitBaseData'
+import { compareInterfaces } from './interfaceSort'
+import RailEngineeringIcon from './RailEngineeringIcon.vue'
+import RailDualTrackMap from './RailDualTrackMap.vue'
+
+const props = defineProps<{
+  siteId: string
+  node: InfrastructureNode
+  stationNodes: InfrastructureNode[]
+  topologyNodes?: InfrastructureNode[]
+  focusApId?: string
+}>()
+const emit = defineEmits<{ workspace: [value: StationWorkspace]; refresh: [] }>()
+
+type ViewKey = 'overview' | 'device' | 'section'
+const view = ref<ViewKey>('device')
+const workspace = ref<StationWorkspace>()
+const loading = ref(false)
+const loadError = ref('')
+const query = ref('')
+const switchFilter = ref('')
+const areaFilter = ref('')
+const directionFilter = ref('')
+const expandedSwitches = ref<string[]>([])
+const selectedIds = ref<string[]>([])
+const activeAp = ref<StationApResource>()
+const drawerOpen = ref(false)
+const drawerTab = ref<'base' | 'assignment' | 'history'>('base')
+const history = ref<RailRelationshipHistoryRecord[]>([])
+const historyLoading = ref(false)
+const editorOpen = ref(false)
+const editorBusy = ref(false)
+const editorWorkspace = ref<StationWorkspace>()
+const editor = ref<{ station_uid: string; direction: ApDirection; section_uid: string; area_type: ApAreaType }>({
+  station_uid: '', direction: 'unspecified', section_uid: '', area_type: 'unspecified',
+})
+
+const stageLabels: Record<string, string> = { phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' }
+const platformLabels: Record<string, string> = { island: '岛式', side: '侧式', mixed: '混合式', unknown: '未配置' }
+const directionLabels: Record<string, string> = { up: '上行', down: '下行', not_applicable: '不适用', unspecified: '未指定' }
+const areaLabels: Record<string, string> = {
+  section: '区间', stabling: '存车线', access_line: '出入线', turnback_track: '折返线',
+  crossover: '渡线', tail_track: '站后折返线', loop: '环线', siding: '侧线', other: '其他工程区域',
+  unspecified: '未归属',
+}
+
+function online(ap: StationApResource): boolean {
+  return ['up', 'online', 'normal', '正常'].includes((ap.link_status || '').toLocaleLowerCase())
+}
+function hasAssignment(ap: StationApResource): boolean {
+  return Boolean(ap.assignment && ap.assignment.area_type !== 'unspecified')
+}
+function assignmentAreaKey(ap: StationApResource): string {
+  const assignment = ap.assignment
+  if (!assignment || assignment.area_type === 'unspecified' || assignment.station_uid !== workspace.value?.station_uid) return 'unassigned'
+  return assignment.area_type === 'section' ? assignment.direction : assignment.area_type
+}
+const visibleAps = computed(() => {
+  const needle = query.value.trim().toLocaleLowerCase()
+  return [...(workspace.value?.aps || [])]
+    .filter(ap => !switchFilter.value || ap.switch_device_uuid === switchFilter.value)
+    .filter(ap => !areaFilter.value || assignmentAreaKey(ap) === areaFilter.value)
+    .filter(ap => !directionFilter.value || ap.assignment?.direction === directionFilter.value)
+    .filter(ap => !needle || `${ap.ap_name} ${ap.ap_mac} ${ap.interface_name}`.toLocaleLowerCase().includes(needle))
+    .sort((left, right) => left.switch_name.localeCompare(right.switch_name) || compareInterfaces(left.interface_name, right.interface_name))
+})
+const switchGroups = computed(() => (workspace.value?.switches || []).map(item => ({
+  ...item,
+  aps: visibleAps.value.filter(ap => ap.switch_device_uuid === item.device_uuid),
+})).filter(item => !switchFilter.value || item.device_uuid === switchFilter.value))
+const areaGroups = computed(() => (workspace.value?.area_groups || []).map(group => ({
+  ...group,
+  aps: visibleAps.value.filter(ap => assignmentAreaKey(ap) === group.key),
+  sections: (workspace.value?.sections || []).filter(section => group.section_uids.includes(section.id)),
+})))
+const selectedAps = computed(() => (workspace.value?.aps || []).filter(ap => selectedIds.value.includes(ap.ap_identity_entity_id)))
+const directionOptions = computed(() => {
+  const directions = new Set((workspace.value?.area_groups || []).map(group => group.direction))
+  return ([
+    { value: 'up', label: '上行' }, { value: 'down', label: '下行' }, { value: 'not_applicable', label: '不适用' },
+  ] as const).filter(item => directions.has(item.value))
+})
+const editorAreaOptions = computed(() => {
+  const options = new Map<ApAreaType, string>()
+  for (const group of editorWorkspace.value?.area_groups || []) options.set(group.area_type, areaLabels[group.area_type] || group.label)
+  return [...options].map(([value, label]) => ({ value, label }))
+})
+const editorSections = computed(() => (editorWorkspace.value?.sections || []).filter(section => {
+  const groups = (editorWorkspace.value?.area_groups || []).filter(group => (
+    group.area_type === editor.value.area_type
+    && (editor.value.area_type !== 'section' || group.direction === editor.value.direction)
+  ))
+  return groups.some(group => group.section_uids.includes(section.id))
+}))
+
+async function load(): Promise<void> {
+  const controller = new AbortController()
+  loading.value = true
+  loadError.value = ''
+  try {
+    workspace.value = await getStationWorkspace(props.siteId, props.node.uid, controller.signal)
+    expandedSwitches.value = workspace.value.switches.map(item => item.device_uuid)
+    emit('workspace', workspace.value)
+  } catch (error) {
+    loadError.value = error instanceof Error ? error.message : '正线车站工作区加载失败'
+  } finally {
+    loading.value = false
+  }
+}
+async function selectAp(ap: StationApResource): Promise<void> {
+  activeAp.value = ap
+  drawerOpen.value = true
+  drawerTab.value = 'base'
+  history.value = []
+}
+async function loadHistory(): Promise<void> {
+  if (!activeAp.value?.ap_identity_entity_id || historyLoading.value) return
+  historyLoading.value = true
+  try {
+    const response = await relationshipHistory(props.siteId, activeAp.value.ap_identity_entity_id)
+    history.value = response.items.filter(item => item.relationship_type === 'ap_engineering_assignment')
+  } finally {
+    historyLoading.value = false
+  }
+}
+async function openEditor(items: StationApResource[]): Promise<void> {
+  const editable = items.filter(item => item.ap_identity_entity_id && item.recognition_status === 'identified')
+  if (!editable.length) return void ElMessage.warning('请选择身份已确认的 AP')
+  selectedIds.value = editable.map(item => item.ap_identity_entity_id)
+  const assignment = editable.length === 1 ? editable[0].assignment : undefined
+  editor.value = {
+    station_uid: assignment?.station_uid || props.node.uid,
+    direction: assignment?.direction || 'unspecified',
+    section_uid: assignment?.section_uid || '',
+    area_type: assignment?.area_type || 'unspecified',
+  }
+  editorWorkspace.value = editor.value.station_uid === workspace.value?.station_uid ? workspace.value : undefined
+  editorOpen.value = true
+  if (!editorWorkspace.value) await loadEditorStation(editor.value.station_uid)
+}
+async function loadEditorStation(uid: string): Promise<void> {
+  const controller = new AbortController()
+  editorBusy.value = true
+  try {
+    editorWorkspace.value = await getStationWorkspace(props.siteId, uid, controller.signal)
+    editor.value.section_uid = ''
+    editor.value.area_type = 'unspecified'
+    editor.value.direction = 'unspecified'
+  } finally {
+    editorBusy.value = false
+  }
+}
+function setAreaType(value: ApAreaType): void {
+  editor.value.area_type = value
+  editor.value.section_uid = ''
+  editor.value.direction = value === 'section' ? 'unspecified' : value === 'unspecified' ? 'unspecified' : 'not_applicable'
+}
+async function saveAssignment(): Promise<void> {
+  if (!workspace.value) return
+  if (editor.value.area_type !== 'unspecified' && !editor.value.section_uid) return void ElMessage.warning('请选择正式工程区间')
+  editorBusy.value = true
+  const payload = {
+    revision: workspace.value.revision,
+    ap_identity_entity_ids: selectedIds.value,
+    ...editor.value,
+    explicit_confirmation: true,
+  }
+  try {
+    const preview = await changeApAssignments(props.siteId, payload, 'preview')
+    if (preview.failures.length) throw new Error(preview.failures.map(item => item.message).join('；'))
+    await ElMessageBox.confirm(
+      `将修改 ${preview.changes.length} 台 AP 的工程归属。物理交换机和端口不会改变。`,
+      selectedIds.value.length > 1 ? '批量变更预览' : '归属变更预览',
+      { confirmButtonText: '确认保存', cancelButtonText: '取消', type: 'warning' },
+    )
+    await changeApAssignments(props.siteId, payload, 'apply')
+    ElMessage.success('AP 工程归属已保存')
+    editorOpen.value = false
+    selectedIds.value = []
+    await load()
+    if (activeAp.value) activeAp.value = workspace.value?.aps.find(item => item.ap_identity_entity_id === activeAp.value?.ap_identity_entity_id)
+    emit('refresh')
+  } catch (error) {
+    if (error !== 'cancel' && error !== 'close') ElMessage.error(error instanceof Error ? error.message : '保存失败')
+  } finally {
+    editorBusy.value = false
+  }
+}
+function toggleSwitch(uid: string): void {
+  expandedSwitches.value = expandedSwitches.value.includes(uid)
+    ? expandedSwitches.value.filter(value => value !== uid)
+    : [...expandedSwitches.value, uid]
+}
+function toggleSelection(value: boolean, entityId: string): void {
+  selectedIds.value = value ? [...new Set([...selectedIds.value, entityId])] : selectedIds.value.filter(id => id !== entityId)
+}
+function updateAreaType(value: string | number | boolean | undefined): void {
+  setAreaType(String(value || 'unspecified') as ApAreaType)
+}
+
+watch(() => props.node.uid, load)
+watch(() => props.focusApId, id => {
+  const ap = workspace.value?.aps.find(item => item.ap_identity_entity_id === id || item.row_id === id)
+  if (ap) void selectAp(ap)
+})
+watch(drawerTab, value => { if (value === 'history') void loadHistory() })
+onMounted(load)
+</script>
+
+<template>
+  <section v-loading="loading" class="station-workbench" aria-label="正线车站工作区">
+    <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" />
+    <template v-if="workspace">
+      <header class="station-header">
+        <div class="station-identity">
+          <span class="station-icon"><el-icon><OfficeBuilding /></el-icon></span>
+          <div><h2>{{ workspace.station_name }}</h2><p>所属线路：{{ workspace.line_name || '未配置' }}　站点编号：{{ workspace.station_code || '未设置' }}</p></div>
+          <el-tag>正线车站</el-tag>
+          <el-tag type="info">{{ stageLabels[workspace.construction_stage] }}</el-tag>
+          <el-tag :type="workspace.work_scope_status === 'included' ? 'success' : 'info'">{{ workspace.work_scope_status === 'included' ? '参与收集' : workspace.work_scope_status === 'excluded' ? '不参与收集' : '收集状态未指定' }}</el-tag>
+        </div>
+        <el-button :icon="Refresh" @click="load">刷新</el-button>
+      </header>
+
+      <div class="station-summary-grid">
+        <div class="direction-rule" :class="{ warning: !workspace.direction_configured }">
+          <el-icon><Guide /></el-icon><span><strong>方向规则：</strong>{{ workspace.direction_rule }}</span>
+          <el-tag v-if="!workspace.direction_configured" size="small" type="warning">里程或方向资料未配置</el-tag>
+        </div>
+        <aside class="switch-map">
+          <h3><el-icon><Switch /></el-icon>交换机映射</h3>
+          <button v-for="item in workspace.switches" :key="item.device_uuid" type="button" @click="view='device';switchFilter=item.device_uuid">
+            <span><el-icon><Connection /></el-icon>{{ item.name }}</span><b>下挂 AP：{{ item.ap_count }} 台</b>
+          </button>
+          <p v-if="!workspace.switches.length">当前车站没有关联交换机</p>
+        </aside>
+      </div>
+
+      <nav class="view-tabs" aria-label="车站资源视图">
+        <button :class="{active:view==='overview'}" type="button" @click="view='overview'">综合视图</button>
+        <button :class="{active:view==='device'}" type="button" @click="view='device'">设备视图</button>
+        <button :class="{active:view==='section'}" type="button" @click="view='section'">区间视图</button>
+      </nav>
+
+      <div class="resource-toolbar">
+        <el-select v-model="switchFilter" clearable placeholder="全部交换机"><el-option v-for="item in workspace.switches" :key="item.device_uuid" :label="item.name" :value="item.device_uuid" /></el-select>
+        <el-select v-model="areaFilter" clearable placeholder="全部区域"><el-option v-for="item in workspace.area_groups" :key="item.key" :label="item.label" :value="item.key" /></el-select>
+        <el-select v-model="directionFilter" clearable placeholder="全部方向"><el-option v-for="item in directionOptions" :key="item.value" :label="item.label" :value="item.value" /></el-select>
+        <el-input v-model="query" :prefix-icon="Search" clearable placeholder="搜索 AP 名称 / MAC / 端口" />
+        <el-button v-if="selectedAps.length" type="primary" :icon="Edit" @click="openEditor(selectedAps)">批量编辑（{{ selectedAps.length }}）</el-button>
+      </div>
+
+      <section v-if="view==='overview'" class="overview-view">
+        <div class="area-cards"><article v-for="group in areaGroups" :key="group.key"><el-icon><ArrowUp v-if="group.key==='up'" /><ArrowDown v-else-if="group.key==='down'" /><Link v-else /></el-icon><div><span>{{ group.label }}</span><strong>{{ group.ap_count }}</strong></div></article></div>
+        <div class="overview-facts"><article><span>交换机</span><strong>{{ workspace.switches.length }}</strong></article><article><span>物理接入 AP</span><strong>{{ workspace.aps.length }}</strong></article><article><span>已完成归属</span><strong>{{ workspace.aps.filter(hasAssignment).length }}</strong></article><article><span>未归属</span><strong>{{ workspace.aps.filter(item => !hasAssignment(item)).length }}</strong></article></div>
+        <RailDualTrackMap :nodes="topologyNodes || []" :active-station-uid="node.uid" />
+      </section>
+
+      <section v-else-if="view==='device'" class="device-view">
+        <div class="resource-table table-head"><span></span><span>接入路径（交换机/端口）</span><span>AP 名称</span><span>所属车站</span><span>方向</span><span>区间</span><span>区域类型</span><span>状态</span></div>
+        <div v-for="group in switchGroups" :key="group.device_uuid" class="switch-group">
+          <button class="switch-row" type="button" @click="toggleSwitch(group.device_uuid)"><el-icon><ArrowDown v-if="expandedSwitches.includes(group.device_uuid)" /><ArrowUp v-else /></el-icon><el-icon><Connection /></el-icon><strong>{{ group.name }}</strong><span>({{ group.aps.length }})</span></button>
+          <button v-for="ap in expandedSwitches.includes(group.device_uuid) ? group.aps : []" :key="ap.row_id" class="resource-table ap-row" :class="{selected:activeAp?.row_id===ap.row_id}" type="button" @click="selectAp(ap)">
+            <el-checkbox :model-value="selectedIds.includes(ap.ap_identity_entity_id)" :disabled="!ap.ap_identity_entity_id" @click.stop @change="toggleSelection(Boolean($event), ap.ap_identity_entity_id)" />
+            <span><el-icon><Monitor /></el-icon>{{ ap.interface_name || '未知端口' }}</span><strong>{{ ap.ap_name || '身份未确认' }}</strong><span>{{ ap.assignment?.station_name || '未归属' }}</span><span>{{ directionLabels[ap.assignment?.direction || 'unspecified'] }}</span><span>{{ ap.assignment?.section_name || '—' }}</span><span>{{ areaLabels[ap.assignment?.area_type || 'unspecified'] }}</span><span :class="online(ap) ? 'online' : 'offline'"><i />{{ online(ap) ? '在线' : (ap.link_status || '未知') }}</span>
+          </button>
+          <p v-if="!group.aps.length" class="empty-row">当前筛选条件下没有 AP</p>
+        </div>
+        <el-empty v-if="!switchGroups.length" description="当前车站没有交换机资源" />
+      </section>
+
+      <section v-else class="section-view">
+        <article v-for="group in areaGroups" :key="group.key" class="section-group">
+          <header><span><el-icon><ArrowUp v-if="group.key==='up'" /><ArrowDown v-else-if="group.key==='down'" /><Link v-else /></el-icon><strong>{{ group.label }}</strong></span><el-tag>{{ group.aps.length }} 台 AP</el-tag></header>
+          <div v-if="group.aps.length" class="section-aps"><button v-for="ap in group.aps" :key="ap.row_id" type="button" @click="selectAp(ap)"><strong>{{ ap.ap_name }}</strong><span>{{ ap.assignment?.section_name }}</span><span>{{ ap.switch_name }} / {{ ap.interface_name || '未知端口' }}</span><span :class="online(ap) ? 'online' : 'offline'">{{ online(ap) ? '在线' : (ap.link_status || '未知') }}</span></button></div>
+          <el-empty v-else :description="group.sections.length ? '当前区域暂无归属 AP' : '尚未配置正式区间'" :image-size="44" />
+        </article>
+      </section>
+
+      <footer v-if="activeAp" class="path-bar">
+        <span class="path-ap"><RailEngineeringIcon /><strong>{{ activeAp.ap_name || '身份未确认' }}</strong><el-tag :type="online(activeAp)?'success':'info'">{{ online(activeAp)?'在线':'未知' }}</el-tag></span>
+        <span><b>物理接入路径：</b>{{ workspace.station_name }} / {{ activeAp.switch_name }} / {{ activeAp.interface_name || '未知端口' }} / {{ activeAp.ap_name }}</span>
+        <span><b>逻辑归属：</b>{{ hasAssignment(activeAp) && activeAp.assignment ? `${activeAp.assignment.station_name} / ${directionLabels[activeAp.assignment.direction]} / ${activeAp.assignment.section_name} / ${areaLabels[activeAp.assignment.area_type]}` : '未归属' }}</span>
+      </footer>
+
+      <el-drawer v-model="drawerOpen" class="ap-detail-drawer" :size="340" append-to-body destroy-on-close>
+        <template #header><h3><RailEngineeringIcon />AP 详情</h3></template>
+        <nav class="drawer-tabs"><button :class="{active:drawerTab==='base'}" @click="drawerTab='base'">基本信息</button><button :class="{active:drawerTab==='assignment'}" @click="drawerTab='assignment'">工程归属</button><button :class="{active:drawerTab==='history'}" @click="drawerTab='history'">变更历史</button></nav>
+        <dl v-if="activeAp && drawerTab==='base'" class="detail-list"><div><dt>AP 名称</dt><dd>{{ activeAp.ap_name || '身份未确认' }}</dd></div><div><dt>MAC 地址</dt><dd>{{ activeAp.ap_mac || '—' }}</dd></div><div><dt>序列号</dt><dd>{{ activeAp.serial_number || '—' }}</dd></div><div><dt>设备型号</dt><dd>{{ activeAp.model || '—' }}</dd></div><div><dt>在线状态</dt><dd :class="online(activeAp)?'online':'offline'">{{ online(activeAp)?'在线':activeAp.link_status||'未知' }}</dd></div><div><dt>接入交换机</dt><dd>{{ activeAp.switch_name }}</dd></div><div><dt>物理端口</dt><dd>{{ activeAp.interface_name || '未知端口' }}</dd></div></dl>
+        <dl v-else-if="activeAp && drawerTab==='assignment'" class="detail-list"><div><dt>所属车站</dt><dd>{{ activeAp.assignment?.station_name || '未归属' }}</dd></div><div><dt>方向</dt><dd>{{ directionLabels[activeAp.assignment?.direction || 'unspecified'] }}</dd></div><div><dt>区间</dt><dd>{{ activeAp.assignment?.section_name || '—' }}</dd></div><div><dt>区域类型</dt><dd>{{ areaLabels[activeAp.assignment?.area_type || 'unspecified'] }}</dd></div><div><dt>更新时间</dt><dd>{{ activeAp.assignment?.updated_at || '—' }}</dd></div></dl>
+        <div v-else class="history-panel"><el-skeleton v-if="historyLoading" :rows="5" animated /><ul v-else-if="history.length"><li v-for="item in history" :key="item.event_id"><strong>{{ item.action }}</strong><p>{{ item.reason }}</p><time>{{ item.changed_at }}</time></li></ul><el-empty v-else description="暂无归属变更记录" /></div>
+        <template #footer><el-button v-if="activeAp && workspace.writable" type="primary" :icon="Edit" @click="openEditor([activeAp])">编辑归属</el-button><el-button :icon="Close" @click="drawerOpen=false">关闭</el-button></template>
+      </el-drawer>
+
+      <el-dialog v-model="editorOpen" :title="selectedIds.length > 1 ? '批量编辑 AP 工程归属' : '编辑 AP 工程归属'" width="620px" :close-on-click-modal="false">
+        <el-alert title="工程归属独立于交换机和端口；保存不会修改物理接入关系。" type="info" :closable="false" />
+        <el-form class="assignment-form" label-width="90px">
+          <el-form-item label="所属车站"><el-select v-model="editor.station_uid" filterable @change="loadEditorStation"><el-option v-for="station in stationNodes" :key="station.uid" :label="station.name" :value="station.uid" /></el-select></el-form-item>
+          <el-form-item label="区域类型"><el-radio-group :model-value="editor.area_type" @update:model-value="updateAreaType"><el-radio-button v-for="item in editorAreaOptions" :key="item.value" :value="item.value">{{ item.label }}</el-radio-button><el-radio-button value="unspecified">未归属</el-radio-button></el-radio-group></el-form-item>
+          <el-form-item label="方向"><el-select v-model="editor.direction" :disabled="editor.area_type !== 'section'"><el-option v-for="group in editorWorkspace?.area_groups.filter(item => item.area_type === 'section') || []" :key="group.key" :label="directionLabels[group.direction]" :value="group.direction" /><el-option v-if="editor.area_type !== 'section'" label="不适用" value="not_applicable" /><el-option label="未指定" value="unspecified" /></el-select></el-form-item>
+          <el-form-item label="区间"><el-select v-model="editor.section_uid" filterable clearable :disabled="editor.area_type==='unspecified'" placeholder="选择正式工程区间"><el-option v-for="section in editorSections" :key="section.id" :label="section.name" :value="section.id" /></el-select></el-form-item>
+        </el-form>
+        <template #footer><el-button @click="editorOpen=false">取消</el-button><el-button type="primary" :loading="editorBusy" @click="saveAssignment">预览并保存</el-button></template>
+      </el-dialog>
+    </template>
+  </section>
+</template>
+
+<style scoped>
+.station-workbench{display:flex;flex:1;flex-direction:column;min-width:0;min-height:0;gap:10px;overflow:hidden;color:var(--nc-text-primary)}
+.station-header,.station-summary-grid,.resource-toolbar,.path-bar{flex:none}.station-header{display:flex;align-items:center;justify-content:space-between;gap:12px}.station-identity{display:flex;align-items:center;min-width:0;gap:10px}.station-identity h2,.station-identity p{margin:0}.station-identity h2{font-size:25px}.station-identity p{margin-top:4px;color:var(--nc-text-secondary);font-size:12px}.station-icon{display:grid;width:54px;height:54px;place-items:center;color:var(--el-color-primary-light-9);background:var(--el-color-primary);border-radius:9px;font-size:30px}.station-summary-grid{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:10px}.direction-rule,.switch-map{border:1px solid var(--nc-border);border-radius:8px;background:color-mix(in srgb,var(--nc-bg-panel) 92%,var(--el-color-primary) 8%)}.direction-rule{display:flex;align-items:center;align-self:start;gap:9px;min-height:40px;padding:0 14px;color:var(--el-color-primary-light-3);background:color-mix(in srgb,var(--nc-bg-panel) 82%,var(--el-color-primary) 18%)}.direction-rule.warning{color:var(--el-color-warning)}.switch-map{grid-row:span 2;padding:12px}.switch-map h3{display:flex;align-items:center;gap:7px;margin:0 0 9px;font-size:14px}.switch-map button{display:flex;width:100%;align-items:center;justify-content:space-between;padding:9px 8px;color:inherit;background:transparent;border:0;border-top:1px solid var(--nc-divider);cursor:pointer}.switch-map button span{display:flex;align-items:center;gap:8px}.switch-map button b{font-weight:500}.switch-map p{color:var(--nc-text-secondary);font-size:12px}.view-tabs{display:flex;flex:none;border-bottom:1px solid var(--nc-border)}.view-tabs button,.drawer-tabs button{padding:10px 18px;color:var(--nc-text-secondary);background:transparent;border:0;border-bottom:2px solid transparent;cursor:pointer}.view-tabs button.active,.drawer-tabs button.active{color:var(--el-color-primary);border-bottom-color:var(--el-color-primary);background:var(--el-color-primary-light-9)}.resource-toolbar{display:grid;grid-template-columns:150px 150px 150px minmax(220px,1fr) auto;gap:8px}.device-view,.section-view,.overview-view{flex:1;min-height:0;overflow:auto;border:1px solid var(--nc-border);border-radius:8px;background:var(--nc-bg-panel)}.resource-table{display:grid;grid-template-columns:32px minmax(170px,1.3fr) minmax(130px,1fr) minmax(100px,.9fr) 70px minmax(140px,1.2fr) 84px 74px;align-items:center;gap:8px}.table-head{position:sticky;z-index:1;top:0;min-height:42px;padding:0 14px;color:var(--nc-text-secondary);background:var(--nc-bg-panel);border-bottom:1px solid var(--nc-border);font-size:12px}.switch-row{display:flex;width:100%;align-items:center;gap:8px;padding:11px 17px;color:inherit;background:var(--el-color-primary-light-9);border:0;border-bottom:1px solid var(--nc-divider);cursor:pointer}.ap-row{width:100%;min-height:42px;padding:0 14px;color:inherit;text-align:left;background:transparent;border:0;border-bottom:1px solid var(--nc-divider);cursor:pointer}.ap-row:hover,.ap-row.selected{background:var(--el-color-primary-light-9)}.ap-row>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ap-row>span:nth-child(2){display:flex;align-items:center;gap:7px}.online{color:var(--el-color-success)}.offline{color:var(--nc-text-secondary)}.online i,.offline i{display:inline-block;width:7px;height:7px;margin-right:6px;background:currentColor;border-radius:50%}.empty-row{padding:16px;color:var(--nc-text-secondary);text-align:center}.section-view{display:grid;grid-template-columns:repeat(2,minmax(280px,1fr));gap:10px;padding:10px}.section-group{min-height:190px;border:1px solid var(--nc-border);border-radius:7px;overflow:hidden}.section-group>header{display:flex;align-items:center;justify-content:space-between;padding:10px 12px;background:var(--nc-bg-page)}.section-group>header span{display:flex;align-items:center;gap:8px}.section-aps{display:grid}.section-aps button{display:grid;grid-template-columns:minmax(110px,1fr) minmax(150px,1.2fr) minmax(150px,1fr) 58px;gap:10px;padding:10px 12px;color:inherit;text-align:left;background:transparent;border:0;border-top:1px solid var(--nc-divider);cursor:pointer}.area-cards,.overview-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;padding:12px}.area-cards article,.overview-facts article{display:flex;align-items:center;gap:12px;min-height:86px;padding:15px;background:var(--nc-bg-page);border:1px solid var(--nc-border);border-radius:7px}.area-cards .el-icon{color:var(--el-color-primary);font-size:25px}.area-cards article div,.overview-facts article{display:grid}.area-cards strong,.overview-facts strong{font-size:25px}.area-cards span,.overview-facts span{color:var(--nc-text-secondary)}.path-bar{display:grid;grid-template-columns:210px minmax(0,1fr);gap:5px 16px;padding:11px 14px;border:1px solid var(--nc-border);border-radius:8px;background:var(--nc-bg-panel);font-size:12px}.path-ap{grid-row:span 2;display:flex;align-items:center;gap:9px;font-size:15px}.path-ap .el-icon{color:var(--el-color-primary);font-size:28px}.drawer-tabs{display:flex;border-bottom:1px solid var(--nc-border)}.detail-list{display:grid;margin:16px 0}.detail-list div{display:grid;grid-template-columns:96px minmax(0,1fr);gap:8px;padding:10px 0;border-bottom:1px solid var(--nc-divider)}.detail-list dt{color:var(--nc-text-secondary)}.detail-list dd{margin:0;overflow-wrap:anywhere}.history-panel ul{display:grid;gap:10px;padding:0;list-style:none}.history-panel li{padding:10px;border-left:2px solid var(--el-color-primary);background:var(--nc-bg-page)}.history-panel p{margin:4px 0;color:var(--nc-text-secondary)}.history-panel time{color:var(--nc-text-secondary);font-size:12px}.assignment-form{margin-top:18px}.assignment-form .el-select{width:100%}
+@media(max-width:1350px){.station-summary-grid{grid-template-columns:1fr}.switch-map{display:none}.resource-table{grid-template-columns:28px minmax(150px,1.3fr) minmax(120px,1fr) minmax(90px,.8fr) 65px minmax(120px,1fr) 76px 65px}.station-identity p{display:none}.resource-toolbar{grid-template-columns:repeat(3,130px) minmax(180px,1fr) auto}}
+@media(max-width:1050px){.resource-table{grid-template-columns:28px minmax(140px,1fr) minmax(110px,1fr) 70px 72px}.resource-table>:nth-child(4),.resource-table>:nth-child(6),.resource-table>:nth-child(7){display:none}.section-view{grid-template-columns:1fr}.path-bar{grid-template-columns:1fr}.path-ap{grid-row:auto}.station-identity .el-tag{display:none}}
+</style>

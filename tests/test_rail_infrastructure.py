@@ -1,3 +1,4 @@
+import hashlib
 import sqlite3
 from contextlib import closing
 
@@ -8,6 +9,7 @@ from netconsole.backend.api.main import create_app
 from netconsole.core.database import Database
 from netconsole.core.rail_infrastructure_schema import RAIL_INFRASTRUCTURE_TABLES
 from netconsole.models.api.rail_infrastructure import (
+    ApAssignmentBatchRequest,
     OrganizationBatchRequest,
     OrganizationDeviceReassignmentRequest,
     OrganizationNodeOperationRequest,
@@ -44,6 +46,29 @@ def test_official_initialization_and_additive_legacy_upgrade(tmp_path):
     with closing(database.connect_readonly()) as conn:
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_v5_organization_remains_readable_without_v6_ap_assignment_table(tmp_path):
+    database = Database(tmp_path / "devices.db")
+    database.initialize()
+    with closing(database.connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO rail_infra_node(node_uid,node_type,code,official_name) "
+            "VALUES ('legacy-cocc','cocc','COCC','既有控制中心')"
+        )
+        conn.execute("DROP TABLE rail_infra_ap_assignment")
+        conn.execute(
+            "UPDATE schema_metadata SET value='5' "
+            "WHERE key='rail_infrastructure_schema_version'"
+        )
+
+    before = hashlib.sha256(database.path.read_bytes()).hexdigest()
+    facts = RailInfrastructureRepository(database).read()
+    after = hashlib.sha256(database.path.read_bytes()).hexdigest()
+
+    assert not facts.schema_available
+    assert next(node for node in facts.nodes if node["uid"] == "legacy-cocc")["name"] == "既有控制中心"
+    assert after == before
 
 
 def test_node_history_trigger_requires_deleted_tombstone_before_physical_delete(tmp_path):
@@ -111,11 +136,14 @@ def test_stable_nodes_multiple_projects_and_exact_device_projection(tmp_path):
     assert {alias.name for alias in station.aliases} == {"大道东站", "东站"}
     assert {project.project_id for project in station.projects} == {"phase-1", "phase-2"}
     assert [device.device_uuid for device in station.devices] == ["infra-switch-1"]
+    assert all(device.device_role != "wireless_controller" for device in station.devices)
     assert station.devices[0].primary_address == "192.0.2.10"
     assert station.devices[0].model == "SW-Test"
     assert station.devices[0].project_phase == "phase_2"
     assert station.devices[0].work_scope_status == "excluded"
     assert center.ac_service_stations == ["0101 大道开通站", "0102 实验车辆段"]
+    controller = next(device for device in center.devices if device.device_uuid == "infra-ac-1")
+    assert controller.service_stations == ["0101 大道开通站", "0102 实验车辆段"]
     assert any(device.device_uuid == "switch-guess" for device in result.unassociated_devices)
     assert not any(node.name == "车站A" for node in result.nodes)
     assert "private-pass" not in result.model_dump_json()
@@ -588,3 +616,158 @@ def test_base_parking_yard_merge_migrates_station_references_and_removes_source(
         assert conn.execute(
             "SELECT COUNT(*) FROM rail_infra_node WHERE node_uid=?", (source_uid,)
         ).fetchone()[0] == 0
+
+
+def test_ap_engineering_assignment_is_unique_persistent_and_audited(tmp_path):
+    database = Database(tmp_path / "devices.db")
+    database.initialize()
+    with closing(database.connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO rail_infra_node(node_uid,node_type,code,official_name) "
+            "VALUES ('station-a','station','0101','车站A')"
+        )
+        conn.execute(
+            "INSERT INTO ap_identity_entities "
+            "(entity_id,site_id,effective_source,identity_status,created_at,updated_at) "
+            "VALUES ('ap-identity-1','demo','base','matched','2026-12-04','2026-12-04')"
+        )
+    repository = RailInfrastructureRepository(database)
+    request = ApAssignmentBatchRequest(
+        revision=repository.base_revision(),
+        ap_identity_entity_ids=["ap-identity-1", "ap-identity-1"],
+        station_uid="station-a",
+        direction="up",
+        section_uid="section-a-b-up",
+        area_type="section",
+        explicit_confirmation=True,
+    )
+    preview = repository.change_ap_assignments(
+        "demo", request, station_name="车站A",
+        valid_sections={"section-a-b-up": ("A-B 上行区间", "increasing", "section")},
+        preview=True,
+    )
+    assert len(preview.changes) == 1
+    with closing(database.connect_readonly()) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM rail_infra_ap_assignment").fetchone()[0] == 0
+
+    result = repository.change_ap_assignments(
+        "demo", request, station_name="车站A",
+        valid_sections={"section-a-b-up": ("A-B 上行区间", "increasing", "section")},
+        preview=False,
+    )
+    assert result.revision != request.revision
+    assignment = repository.ap_assignments(section_names={"section-a-b-up": "A-B 上行区间"})["ap-identity-1"]
+    assert assignment.model_dump(exclude={"updated_at"}) == {
+        "ap_identity_entity_id": "ap-identity-1",
+        "station_uid": "station-a",
+        "station_name": "车站A",
+        "direction": "up",
+        "section_uid": "section-a-b-up",
+        "section_name": "A-B 上行区间",
+        "area_type": "section",
+    }
+    with closing(database.connect_readonly()) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM rail_infra_ap_assignment").fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM rail_infra_relation_state WHERE relation_type='ap_engineering_assignment'"
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM rail_infra_relation_history WHERE relation_type='ap_engineering_assignment'"
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM rail_infra_relation_audit WHERE operation='ap_engineering_assignment'"
+        ).fetchone()[0] == 1
+
+    unassign_request = request.model_copy(update={
+        "revision": result.revision,
+        "direction": "unspecified",
+        "section_uid": "",
+        "area_type": "unspecified",
+    })
+    unassign_preview = repository.change_ap_assignments(
+        "demo", unassign_request, station_name="车站A",
+        valid_sections={"section-a-b-up": ("A-B 上行区间", "increasing", "section")},
+        preview=True,
+    )
+    assert len(unassign_preview.changes) == 1
+    assert unassign_preview.changes[0].before is not None
+    assert unassign_preview.changes[0].after is None
+
+    unassign_result = repository.change_ap_assignments(
+        "demo", unassign_request, station_name="车站A",
+        valid_sections={"section-a-b-up": ("A-B 上行区间", "increasing", "section")},
+        preview=False,
+    )
+    assert "ap-identity-1" not in repository.ap_assignments()
+    with closing(database.connect_readonly()) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM rail_infra_ap_assignment").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM rail_infra_relation_state WHERE relation_type='ap_engineering_assignment'"
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT action FROM rail_infra_relation_history WHERE relation_type='ap_engineering_assignment' "
+            "ORDER BY changed_at DESC, rowid DESC LIMIT 1"
+        ).fetchone()[0] == "terminate"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM rail_infra_relation_audit WHERE operation='ap_engineering_assignment'"
+        ).fetchone()[0] == 2
+
+    no_op = repository.change_ap_assignments(
+        "demo", unassign_request.model_copy(update={"revision": unassign_result.revision}),
+        station_name="车站A", valid_sections={}, preview=False,
+    )
+    assert not no_op.changes
+    assert no_op.revision == unassign_result.revision
+
+
+def test_ap_engineering_assignment_rejects_unconfirmed_identity_and_direction_mismatch(tmp_path):
+    database = Database(tmp_path / "devices.db")
+    database.initialize()
+    with closing(database.connect()) as conn, conn:
+        conn.execute("INSERT INTO rail_infra_node VALUES ('station-a','station','0101','车站A')")
+        conn.execute(
+            "INSERT INTO ap_identity_entities "
+            "(entity_id,site_id,effective_source,identity_status,created_at,updated_at) "
+            "VALUES ('ap-conflict','demo','base','conflict','2026-12-04','2026-12-04')"
+        )
+    repository = RailInfrastructureRepository(database)
+    mismatch = ApAssignmentBatchRequest(
+        revision=repository.base_revision(), ap_identity_entity_ids=["ap-conflict"],
+        station_uid="station-a", direction="down", section_uid="section-up",
+        area_type="section", explicit_confirmation=True,
+    )
+    with pytest.raises(RelationshipError, match="方向配置不一致"):
+        repository.change_ap_assignments(
+            "demo", mismatch, station_name="车站A",
+            valid_sections={"section-up": ("A-B 上行区间", "increasing", "section")}, preview=True,
+        )
+    unconfirmed = mismatch.model_copy(update={"direction": "up"})
+    result = repository.change_ap_assignments(
+        "demo", unconfirmed, station_name="车站A",
+        valid_sections={"section-up": ("A-B 上行区间", "increasing", "section")}, preview=True,
+    )
+    assert not result.changes
+    assert result.failures[0].code == "AP_IDENTITY_UNCONFIRMED"
+
+
+def test_ap_special_area_requires_not_applicable_direction(tmp_path):
+    database = Database(tmp_path / "devices.db")
+    database.initialize()
+    with closing(database.connect()) as conn, conn:
+        conn.execute("INSERT INTO rail_infra_node VALUES ('station-a','station','0101','车站A')")
+        conn.execute(
+            "INSERT INTO ap_identity_entities "
+            "(entity_id,site_id,effective_source,identity_status,created_at,updated_at) "
+            "VALUES ('ap-1','demo','base','matched','2026-12-04','2026-12-04')"
+        )
+    repository = RailInfrastructureRepository(database)
+    request = ApAssignmentBatchRequest(
+        revision=repository.base_revision(), ap_identity_entity_ids=["ap-1"],
+        station_uid="station-a", direction="up", section_uid="stabling-a",
+        area_type="stabling", explicit_confirmation=True,
+    )
+    with pytest.raises(RelationshipError, match="方向必须为不适用"):
+        repository.change_ap_assignments(
+            "demo", request, station_name="车站A",
+            valid_sections={"stabling-a": ("车站A存车线", "none", "stabling")}, preview=True,
+        )

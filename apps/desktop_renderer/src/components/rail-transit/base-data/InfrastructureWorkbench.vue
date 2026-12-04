@@ -21,7 +21,9 @@ import RelationshipEditor from './RelationshipEditor.vue'
 import InfrastructureTreeNode from './InfrastructureTreeNode.vue'
 import OrganizationAssetsDialog from './OrganizationAssetsDialog.vue'
 import OrganizationNodeDialog from './OrganizationNodeDialog.vue'
-import InfrastructureApResourceView from './InfrastructureApResourceView.vue'
+import InfrastructureStationWorkbench from './InfrastructureStationWorkbench.vue'
+import InfrastructureControlCenterWorkbench from './InfrastructureControlCenterWorkbench.vue'
+import InfrastructureLineOverview from './InfrastructureLineOverview.vue'
 import { hierarchyGroups, nodeFields, nodeLabel, uniqueDevices } from './infrastructurePresentation'
 import { getDeviceOverview } from '../../../api/deviceManagement'
 import type { DeviceOverviewResponse } from '../../../types/deviceManagement'
@@ -37,8 +39,8 @@ import {
   type InfrastructureSwitchAps,
   type OrganizationNodePreflight,
   type OrganizationNodeDependencyItem,
+  type StationWorkspace,
 } from '../../../api/railInfrastructure'
-import type { TracksideApBusinessRow } from '../../../types/tracksideApBusiness'
 import { relationshipHistory } from '../../../api/railRelationships'
 import type { RailRelationshipHistoryRecord } from '../../../types/railTransitBaseData'
 
@@ -83,7 +85,6 @@ const nodeApLoading = ref(false)
 const relationshipNodeUid = ref('')
 const assetDialog = ref<'add' | 'edit'>()
 const nodeDialog = ref<'add' | 'edit'>()
-const apResourceSelected = ref(false)
 const contextMenu = ref<{ x: number; y: number; node: InfrastructureNode }>()
 const mergeDialog = ref(false)
 const mergeSource = ref<InfrastructureNode>()
@@ -97,9 +98,12 @@ const reassignTarget = ref('')
 const operationBusy = ref(false)
 const nodeHistory = ref<RailRelationshipHistoryRecord[]>([])
 const nodeHistoryLoading = ref(false)
+const stationWorkspace = ref<StationWorkspace>()
+const stationFocusApId = ref('')
 let restoredSite = ''
 
 const node = computed(() => snapshot.value?.nodes.find((item) => item.uid === selectedUid.value))
+const stationNodes = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'station') || [])
 const selectedNodeKindLabel = computed(() => node.value ? kindOptions.find(([kind]) => kind === node.value?.kind)?.[1] || node.value.kind : '')
 const depotCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'depot' || item.kind === 'parking_yard').length ?? 0)
 const stationCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'station').length ?? 0)
@@ -236,27 +240,17 @@ watch([relationshipDirty, relationshipSaving], ([dirty, saving]) => {
 })
 async function selectNode(uid = '', unassociated = false): Promise<boolean> {
   if (!await mayLeaveRelationship()) return false
-  contextMode.value = 'open'
-  apResourceSelected.value = false
+  contextMode.value = ['station', 'cocc', 'bocc'].includes(snapshot.value?.nodes.find(item => item.uid === uid)?.kind || '') ? 'closed' : 'open'
   selectedUid.value = uid
   showUnassociated.value = unassociated
   activeNodeTab.value = 'devices'
   selectedRows.value = []
   selectedDevice.value = undefined
   selectedAp.value = undefined
+  stationWorkspace.value = undefined
+  stationFocusApId.value = ''
   relationshipNodeUid.value = ''
   return true
-}
-
-async function selectApResources(): Promise<void> {
-  if (!await mayLeaveRelationship()) return
-  apResourceSelected.value = true
-  selectedUid.value = ''
-  showUnassociated.value = false
-  selectedDevice.value = undefined
-  selectedAp.value = undefined
-  activeNodeTab.value = 'devices'
-  contextMode.value = 'closed'
 }
 
 function openNodeContext(event: MouseEvent, item: InfrastructureNode): void {
@@ -404,25 +398,6 @@ async function consolidateFromPreflight(): Promise<void> {
   if (!deleteSource.value) return
   deletePreflightDialog.value = false
   await openConsolidation(deleteSource.value)
-}
-
-async function locateApStation(row: TracksideApBusinessRow): Promise<void> {
-  const match = snapshot.value?.nodes.find(item => item.kind === 'station' && (
-    item.uid === row.station_id || item.station?.id === row.station_id || item.name === row.site || nodeLabel(item) === row.site
-  ))
-  if (match) await selectNode(match.uid)
-  else ElMessage.warning('当前 AP 的车站工程节点尚未确认')
-}
-
-async function locateApSwitch(row: TracksideApBusinessRow): Promise<void> {
-  const owner = snapshot.value?.nodes.find(item => item.devices.some(device => device.device_uuid === row.switch_device_uuid))
-  const device = owner?.devices.find(item => item.device_uuid === row.switch_device_uuid)
-  if (owner && device) { await selectNode(owner.uid); await selectDevice(device) }
-  else ElMessage.warning('当前交换机尚未关联到组织节点')
-}
-
-function openApArchive(row: TracksideApBusinessRow): void {
-  if (row.ap_uuid) openRoute('device-detail', { device_uuid: row.ap_uuid, name: row.ap_name, device_type: 'FIT-AP', device_role: 'access_point', role: '轨旁 AP', section_uid: null, source: 'engineering' })
 }
 
 async function selectDevice(device: InfrastructureDevice): Promise<void> {
@@ -582,7 +557,7 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
 
 <template>
   <section class="infrastructure-workbench" aria-label="组织结构工作台">
-    <header class="workbench-header" :aria-busy="loading">
+    <header v-if="node?.kind !== 'station'" class="workbench-header" :aria-busy="loading">
       <div class="site-title">
         <strong>{{ snapshot?.line_name || '线路待配置' }}</strong>
         <span>组织结构</span>
@@ -594,41 +569,39 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
         <div><dt>列车</dt><dd>{{ trainCount }}</dd></div>
         <div><dt>关联异常</dt><dd><el-tag :type="snapshot.unresolved_binding_count ? 'warning' : 'info'">{{ snapshot.unresolved_binding_count }}</el-tag></dd></div>
       </dl>
-      <label class="workbench-search">
-        <span class="visually-hidden">搜索组织树</span>
-        <input v-model="search" type="search" placeholder="搜索编号、名称、历史名称或设备">
-      </label>
       <el-button :loading="loading" @click="retry++">{{ t('common.refresh', '刷新') }}</el-button>
       <el-button v-if="canWriteOrganization" type="primary" @click="nodeDialog = 'add'">＋ 新增节点</el-button>
       <el-button v-if="canWriteOrganization" @click="assetDialog = 'edit'">批量操作</el-button>
       <el-button @click="openBaseData('overview')">组织设置</el-button>
     </header>
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
-    <div v-loading="loading" class="workbench-columns" :class="'context-' + contextMode">
+    <div v-loading="loading" class="workbench-columns" :class="'context-' + ((!node && !showUnassociated) || ['station','cocc','bocc'].includes(node?.kind || '') ? 'closed' : contextMode)">
       <nav class="workbench-column organization" aria-label="组织结构树">
-        <div class="navigation-tabs" aria-label="组织资源视图">
-          <button type="button" class="active">组织结构</button>
-          <button type="button" @click="selectApResources">资源视图</button>
-        </div>
         <header class="navigation-heading">
           <strong>组织结构导航</strong>
           <el-button v-if="canWriteOrganization" size="small" aria-label="新增组织节点" @click="nodeDialog = 'add'">+</el-button>
         </header>
+        <label class="workbench-search tree-search">
+          <span class="visually-hidden">搜索组织树</span>
+          <input v-model="search" type="search" placeholder="搜索编号、名称、历史名称或设备">
+        </label>
         <button class="tree-root" type="button" :aria-pressed="!node && !showUnassociated" @click="selectNode()">{{ snapshot?.line_name || t('infrastructure.line_overview', '线路概览') }}</button>
         <details v-for="group in filteredGroups" :key="group.name" open>
           <summary>{{ group.name }} <span>{{ group.items.length }}</span></summary>
           <InfrastructureTreeNode v-for="item in group.items" :key="item.uid" :node="item" :label="nodeLabel(item)" :selected-uid="selectedUid" :selected-device-id="selectedDevice?.device_uuid" :aps="aps"
-            :style="{ marginInlineStart: `${Math.min(group.depth.get(item.uid) ?? 0, 8) * 12}px` }" @node="selectNode" @device="selectDevice" @ap="selectAp" @context="openNodeContext" />
+            :station-workspace="item.uid === node?.uid ? stationWorkspace : undefined" :station-focus-ap-id="stationFocusApId"
+            :style="{ marginInlineStart: `${Math.min(group.depth.get(item.uid) ?? 0, 8) * 12}px` }" @node="selectNode" @device="selectDevice" @ap="selectAp" @station-ap="stationFocusApId = $event" @context="openNodeContext" />
           <div v-if="!group.items.length" class="tree-empty">{{ search ? '无匹配节点' : '待配置' }}</div>
         </details>
-        <button v-if="isFeatureEnabled('module.trackside_ap')" class="tree-node resource-entry" type="button" :aria-pressed="apResourceSelected" @click="selectApResources">轨旁 AP 资源 <span>全线汇总</span></button>
         <button v-if="snapshot" class="tree-node unassociated" type="button" :aria-pressed="showUnassociated"
           @click="selectNode('', true)">未关联设备 <span v-if="snapshot.unassociated_device_count">{{ snapshot.unassociated_device_count }}</span></button>
       </nav>
 
       <main class="organization-main" :class="'density-' + density">
-        <InfrastructureApResourceView v-if="apResourceSelected" :site-id="siteId"
-          @station="locateApStation" @switch="locateApSwitch" @archive="openApArchive" />
+        <InfrastructureLineOverview v-if="snapshot && !node && !showUnassociated" :snapshot="snapshot" @station="selectNode" />
+        <InfrastructureStationWorkbench v-else-if="node?.kind === 'station'" :site-id="siteId" :node="node" :station-nodes="stationNodes" :topology-nodes="snapshot?.nodes || []" :focus-ap-id="stationFocusApId"
+          @workspace="stationWorkspace = $event" @refresh="retry++" />
+        <InfrastructureControlCenterWorkbench v-else-if="node && ['cocc','bocc'].includes(node.kind)" :node="node" :line-name="snapshot?.line_name || ''" @archive="openRoute('device-detail', $event)" />
         <template v-else>
           <div class="node-breadcrumb">
             <span>{{ snapshot?.line_name }}</span><b>/</b>
@@ -712,7 +685,7 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
         </template>
       </main>
 
-      <ContextPanel v-model:mode="contextMode" class="organization-context"
+      <ContextPanel v-if="(!node && showUnassociated) || (node && !['station','cocc','bocc'].includes(node.kind))" v-model:mode="contextMode" class="organization-context"
         :title="selectedAp ? t('infrastructure.ap_details', 'AP 详情') : selectedDevice ? t('infrastructure.device_details', '设备详情') : '节点属性'"
         :kind="selectedAp ? 'ap' : selectedDevice ? 'device' : 'node'">
       <div class="workbench-column node-content">
@@ -722,9 +695,9 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
             <div v-for="field in fields" :key="field.label"><dt>{{ t(`infrastructure.field.${field.label}`, field.label) }}</dt><dd><template v-if="node.kind === 'train' && field.label.startsWith('MR-') && devices.some(device => device.role === field.label)"><button v-for="device in devices.filter(device => device.role === field.label)" :key="device.device_uuid" class="device-link" type="button" @click="selectDevice(device)">{{ device.name }}</button></template><template v-else>{{ t(`infrastructure.value.${field.value}`, field.value) }}</template></dd></div>
           </dl>
           <div class="business-links">
-            <el-button v-if="node.kind === 'station' || node.kind === 'depot' || node.kind === 'parking_yard' || node.kind === 'section'" size="small" @click="openBaseData('stations')">站点与区间</el-button>
-            <el-button v-if="node.kind === 'station' || node.kind === 'depot' || node.kind === 'parking_yard' || node.kind === 'section'" size="small" @click="openBaseData('trackside-ap')">轨旁 AP</el-button>
-            <el-button v-if="node.kind === 'station' || node.kind === 'depot' || node.kind === 'parking_yard'" size="small" @click="openBaseData('trackside-ap-planning')">AP 规划</el-button>
+            <el-button v-if="node.kind === 'depot' || node.kind === 'parking_yard' || node.kind === 'section'" size="small" @click="openBaseData('stations')">站点与区间</el-button>
+            <el-button v-if="node.kind === 'depot' || node.kind === 'parking_yard' || node.kind === 'section'" size="small" @click="openBaseData('trackside-ap')">轨旁 AP</el-button>
+            <el-button v-if="node.kind === 'depot' || node.kind === 'parking_yard'" size="small" @click="openBaseData('trackside-ap-planning')">AP 规划</el-button>
             <el-button size="small" @click="openBaseData('quality')">质量检查</el-button>
           </div>
           <p v-if="['station','depot','parking_yard'].includes(node.kind)" class="empty-state">{{ t('infrastructure.switch_ap', '交换机关联 AP') }} · {{ nodeApLoading ? t('infrastructure.querying', '查询中') : nodeApFailed ? t('infrastructure.query_failed', '查询失败') : nodeApCount ?? t('infrastructure.count_unconfirmed', '数量未确认') }}</p>
