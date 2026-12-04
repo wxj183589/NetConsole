@@ -68,6 +68,7 @@ const nodeApLoading = ref(false)
 const relationshipNodeUid = ref('')
 const assetDialog = ref<'add' | 'edit'>()
 const nodeDialog = ref<'add' | 'edit'>()
+let restoredSite = ''
 
 const node = computed(() => snapshot.value?.nodes.find((item) => item.uid === selectedUid.value))
 const depotCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'depot' || item.kind === 'parking_yard').length ?? 0)
@@ -215,10 +216,10 @@ async function selectDevice(device: InfrastructureDevice): Promise<void> {
 
 watch(() => [props.siteId, props.revisionKey, props.initialNodeUid, retry.value], async (_, __, cleanup) => {
   if (!props.siteId) return
-  const restoring = snapshot.value?.site_id !== props.siteId
+  const restoring = restoredSite !== props.siteId
   const controller = new AbortController()
   cleanup(() => controller.abort())
-  if (restoring) {
+  if (snapshot.value?.site_id !== props.siteId) {
     snapshot.value = undefined
     selectedUid.value = ''
     showUnassociated.value = false
@@ -241,6 +242,7 @@ watch(() => [props.siteId, props.revisionKey, props.initialNodeUid, retry.value]
     }
     if (controller.signal.aborted) return
     snapshot.value = result
+    restoredSite = siteId
     if (restoring && !props.initialNodeUid) {
       try {
         const state = JSON.parse(sessionStorage.getItem(`nc:organization:${siteId}`) || '{}')
