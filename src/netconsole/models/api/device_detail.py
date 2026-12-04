@@ -97,6 +97,8 @@ class DeviceEngineeringContextDTO(ApiModel):
     node_name: str = ""
     role: str = ""
     project_names: list[str] = Field(default_factory=list)
+    construction_stages: list[str] = Field(default_factory=list)
+    debugging_statuses: list[Literal["included", "excluded", "unspecified"]] = Field(default_factory=list)
     service_stations: list[str] = Field(default_factory=list)
     service_sections: list[str] = Field(default_factory=list)
     source: str = "rail_infrastructure_query"

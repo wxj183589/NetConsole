@@ -3,6 +3,14 @@ import type { Section, Station } from '../types/railTransitBaseData'
 import type { TracksideApBusinessRow } from '../types/tracksideApBusiness'
 import type { ProjectPhase, WorkScopeStatus } from '../types/deviceManagement'
 
+export type EngineeringDebuggingStatus = 'included' | 'excluded' | 'unspecified'
+export interface OrganizationEngineeringProperty {
+  project_id: string
+  project_name: string
+  construction_stage: ProjectPhase
+  debugging_status: EngineeringDebuggingStatus
+}
+
 export interface InfrastructureDevice {
   device_uuid: string
   name: string
@@ -12,6 +20,7 @@ export interface InfrastructureDevice {
   model?: string
   project_phase?: ProjectPhase | null
   work_scope_status?: WorkScopeStatus | null
+  engineering_properties?: OrganizationEngineeringProperty[]
   device_type: string
   device_role: string
   role: string
@@ -84,7 +93,9 @@ export interface OrganizationAsset {
   group_name: string
   node_uids: string[]
   project_ids: string[]
-  collection: 'included' | 'excluded'
+  engineering_properties: OrganizationEngineeringProperty[]
+  legacy_project_phase?: ProjectPhase | null
+  legacy_work_scope_status?: WorkScopeStatus | null
 }
 
 export interface OrganizationCatalog {
@@ -97,15 +108,18 @@ export interface OrganizationBatch {
   revision: string
   device_uuids: string[]
   node_uid: string
-  collection: OrganizationAsset['collection'] | null
   add_projects: string[]
   remove_projects: string[]
+  property_project_ids: string[]
+  construction_stage: ProjectPhase | null
+  debugging_status: EngineeringDebuggingStatus | null
   explicit_confirmation?: boolean
 }
 
 export interface OrganizationBatchResult {
   revision: string
   changes: { before: OrganizationAsset; after: OrganizationAsset }[]
+  failures: { device_uuid: string; code: string; message: string }[]
 }
 
 export function getOrganizationCatalog(siteId: string): Promise<OrganizationCatalog> {

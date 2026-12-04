@@ -12,6 +12,8 @@ const labels: Record<string, string> = { associated: '已关联', unassociated: 
 const title = computed(() => props.historical || props.context?.temporal_scope === 'historical' ? t('engineering.historical', '事件时工程上下文') : t('engineering.current', '当前工程上下文'))
 const usable = computed(() => props.context?.available && ['associated', 'historical'].includes(state.value))
 const current = computed(() => usable.value && !props.historical && props.context?.temporal_scope !== 'historical')
+const phaseLabels: Record<string, string> = { phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' }
+const debuggingLabels: Record<string, string> = { included: '是', excluded: '否', unspecified: '未指定' }
 function node(uid: string): void {
   void router.push({ name: 'rail-transit-infrastructure', query: { node_uid: uid } })
 }
@@ -33,6 +35,8 @@ function node(uid: string): void {
       <dt>{{ t('engineering.node', '工程节点') }}</dt><dd><el-button v-if="current && context?.node_uid && isFeatureEnabled('module.rail_infrastructure')" link type="primary" @click="node(context.node_uid)">{{ context.node_name || context.node_uid }}</el-button><span v-else>{{ context?.node_name || '—' }}</span> {{ context?.role }}</dd>
       <dt>{{ t('engineering.section', '区间') }}</dt><dd>{{ context?.service_sections?.join(' / ') || '—' }}</dd>
       <dt>{{ t('engineering.project', '建设项目') }}</dt><dd>{{ context?.project_names.join(' / ') || '—' }}</dd>
+      <dt>建设阶段</dt><dd>{{ context?.construction_stages?.map(value => phaseLabels[value] || value).join(' / ') || '—' }}</dd>
+      <dt>参与调试</dt><dd>{{ context?.debugging_statuses?.map(value => debuggingLabels[value] || value).join(' / ') || '—' }}</dd>
       <dt>{{ t('engineering.location', '安装位置') }}</dt><dd>{{ context?.physical_location || '—' }}</dd>
       <dt>{{ t('engineering.service', '工程服务站点') }}</dt><dd>{{ context?.service_stations.join(' / ') || '—' }}</dd>
     </dl>

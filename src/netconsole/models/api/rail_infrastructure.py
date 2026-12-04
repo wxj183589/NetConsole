@@ -7,6 +7,16 @@ from pydantic import Field
 from netconsole.models.api.common import ApiModel
 from netconsole.models.api.rail_transit_base_data import SectionDTO, StationDTO
 
+ConstructionStage = Literal["phase_1", "phase_2", "phase_3", "other", "unspecified"]
+DebuggingStatus = Literal["included", "excluded", "unspecified"]
+
+
+class OrganizationEngineeringPropertyDTO(ApiModel):
+    project_id: str
+    project_name: str = ""
+    construction_stage: ConstructionStage = "unspecified"
+    debugging_status: DebuggingStatus = "unspecified"
+
 
 class InfrastructureDeviceDTO(ApiModel):
     device_uuid: str
@@ -20,6 +30,7 @@ class InfrastructureDeviceDTO(ApiModel):
     device_type: str
     device_role: str = ''
     role: str = ""
+    engineering_properties: list[OrganizationEngineeringPropertyDTO] = Field(default_factory=list)
     service_stations: list[str] = Field(default_factory=list)
     section_uid: str | None = None
     source: Literal["engineering", "legacy_station"]
@@ -80,7 +91,9 @@ class OrganizationAssetDTO(ApiModel):
     group_name: str = ""
     node_uids: list[str] = Field(default_factory=list)
     project_ids: list[str] = Field(default_factory=list)
-    collection: Literal["included", "excluded"]
+    engineering_properties: list[OrganizationEngineeringPropertyDTO] = Field(default_factory=list)
+    legacy_project_phase: str | None = None
+    legacy_work_scope_status: Literal["included", "excluded"] | None = None
 
 
 class OrganizationCatalogDTO(ApiModel):
@@ -93,9 +106,11 @@ class OrganizationBatchRequest(ApiModel):
     revision: str = Field(min_length=1, max_length=40)
     device_uuids: list[str] = Field(min_length=1, max_length=500)
     node_uid: str = Field(default="", max_length=160)
-    collection: Literal["included", "excluded"] | None = None
     add_projects: list[str] = Field(default_factory=list, max_length=50)
     remove_projects: list[str] = Field(default_factory=list, max_length=50)
+    property_project_ids: list[str] = Field(default_factory=list, max_length=50)
+    construction_stage: ConstructionStage | None = None
+    debugging_status: DebuggingStatus | None = None
     explicit_confirmation: bool = False
 
 
@@ -104,9 +119,16 @@ class OrganizationAssetChangeDTO(ApiModel):
     after: OrganizationAssetDTO
 
 
+class OrganizationBatchFailureDTO(ApiModel):
+    device_uuid: str
+    code: str
+    message: str
+
+
 class OrganizationBatchResultDTO(ApiModel):
     revision: str
     changes: list[OrganizationAssetChangeDTO]
+    failures: list[OrganizationBatchFailureDTO] = Field(default_factory=list)
 
 
 class OrganizationNodeRequest(ApiModel):

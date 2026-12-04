@@ -895,6 +895,84 @@ class RailTransitBaseDataRepository:
             old_name,
             {**dict(values), "station_id": station_id},
         )
+        self._sync_organization_station_identity(
+            connection,
+            values=values,
+            old_name=old_name,
+            name=name,
+        )
+
+    @classmethod
+    def _sync_organization_station_identity(
+        cls,
+        connection: sqlite3.Connection,
+        *,
+        values: Mapping[str, Any],
+        old_name: str,
+        name: str,
+    ) -> None:
+        """Keep the initialized organization projection on the base-data identity.
+
+        The organization workbench and the retained base-data page are two
+        editors over the same station authority.  Once organization has been
+        initialized, a station rename therefore updates the existing
+        engineering node in the same transaction and records the former name.
+        """
+        node_uid = str(values.get("node_uid") or "").strip()
+        node_type = {
+            "station": "station",
+            "depot": "depot",
+            "parking_lot": "parking_yard",
+        }.get(str(values.get("node_type") or "station"))
+        if not node_uid or not node_type or not name:
+            return
+        tables = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        required = {"schema_metadata", "rail_infra_node", "rail_infra_node_name"}
+        if not required <= tables or connection.execute(
+            "SELECT 1 FROM schema_metadata WHERE key='rail_organization_initialized_v1'"
+        ).fetchone() is None:
+            return
+
+        existing = connection.execute(
+            "SELECT node_type, code, official_name FROM rail_infra_node WHERE node_uid=?",
+            (node_uid,),
+        ).fetchone()
+        code = str(values.get("code") or "").strip()
+        changed_at = cls._now()
+        if existing is None:
+            connection.execute(
+                "INSERT INTO rail_infra_node(node_uid,node_type,code,official_name) VALUES (?,?,?,?)",
+                (node_uid, node_type, code, name),
+            )
+            return
+        if str(existing["node_type"]) != node_type:
+            raise RailTransitBaseDataConstraintError("站点类型与组织结构节点类型冲突")
+
+        previous_name = str(existing["official_name"] or old_name).strip()
+        if previous_name and previous_name != name and connection.execute(
+            "SELECT 1 FROM rail_infra_node_name WHERE node_uid=? AND name=? LIMIT 1",
+            (node_uid, previous_name),
+        ).fetchone() is None:
+            connection.execute(
+                "INSERT INTO rail_infra_node_name(name_id,node_uid,name,name_type,source,valid_to) "
+                "VALUES (?, ?, ?, 'historical', 'base_data', ?)",
+                (uuid4().hex, node_uid, previous_name, changed_at),
+            )
+        connection.execute(
+            "UPDATE rail_infra_node SET code=?, official_name=? WHERE node_uid=?",
+            (code, name, node_uid),
+        )
+        if "rail_infra_node_layout" in tables:
+            connection.execute(
+                "UPDATE rail_infra_node_layout SET display_name=?, display_code=? "
+                "WHERE node_uid=? AND (display_name='' OR display_name=? OR display_name IS NULL)",
+                (name, code, node_uid, previous_name),
+            )
 
     def _migrate_station_name_references(
         self,

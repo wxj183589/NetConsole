@@ -338,6 +338,8 @@ export interface DeviceEngineeringContext {
   node_name: string
   role: string
   project_names: string[]
+  construction_stages?: string[]
+  debugging_statuses?: ('included' | 'excluded' | 'unspecified')[]
   service_stations: string[]
   service_sections?: string[]
   source: string

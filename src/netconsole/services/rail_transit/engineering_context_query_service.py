@@ -113,17 +113,17 @@ class EngineeringContextQueryService:
                         else ""
                     )
                     ctx.station_name = node.name if node.kind == "station" else ""
-                    ctx.project_ids = (
-                        [p.project_id for p in node.projects] if not at_time else []
-                    )
-                    ctx.project_names = (
-                        [
-                            " ".join(v for v in (p.stage, p.name) if v)
-                            for p in node.projects
-                        ]
-                        if not at_time
-                        else []
-                    )
+                    properties = dev.engineering_properties if dev and not at_time else []
+                    if properties:
+                        ctx.project_ids = [p.project_id for p in properties]
+                        ctx.project_names = [p.project_name or p.project_id for p in properties]
+                        ctx.construction_stages = sorted({p.construction_stage for p in properties})
+                        ctx.debugging_statuses = sorted({p.debugging_status for p in properties})
+                    elif not at_time:
+                        # Compatibility projection only. New maintenance writes device-project properties.
+                        ctx.project_ids = [p.project_id for p in node.projects]
+                        ctx.project_names = [" ".join(v for v in (p.stage, p.name) if v) for p in node.projects]
+                        ctx.construction_stages = sorted({p.stage for p in node.projects if p.stage})
                     ctx.affiliation_status = "associated"
                 for r in related:
                     if r.relationship_type == "device_section":
@@ -141,6 +141,15 @@ class EngineeringContextQueryService:
                             if not at_time
                             else r.target_name or r.target_uid
                         )
+                    elif r.relationship_type == "device_project":
+                        ctx.project_ids.append(r.target_uid)
+                        ctx.project_names.append(r.target_name or r.target_uid)
+                        stage = str(r.values.get("construction_stage") or "unspecified")
+                        debugging = str(r.values.get("debugging_status") or "unspecified")
+                        if stage not in ctx.construction_stages:
+                            ctx.construction_stages.append(stage)
+                        if debugging in {"included", "excluded", "unspecified"} and debugging not in ctx.debugging_statuses:
+                            ctx.debugging_statuses.append(debugging)
                     elif r.relationship_type in {"device_node", "train_mr"}:
                         ctx.role = str(
                             r.values.get("engineering_role")

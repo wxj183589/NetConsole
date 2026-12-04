@@ -13,17 +13,19 @@ describe('Rail Transit base data maintenance view', () => {
     expect(source).not.toContain('max-width: 1760px')
   })
 
-  it('lazy-mounts tab content and pages scoped AP and MR drafts', () => {
+  it('lazy-mounts the seven retained static-data tabs and pages scoped AP drafts', () => {
     expect(source).not.toMatch(/<el-tab-pane(?![^>]*\slazy)[^>]*>/)
     expect(source).toContain('pageRows(sortTracksideAps(currentPageDraft.value.aps, stationRows.value), editApPage.value, editApPageSize.value)')
-    expect(source).toContain('pageRows(currentPageDraft.value.mrs, editMrPage.value, editMrPageSize.value)')
     expect(source).toContain(':total="apPageTotal"')
-    expect(source).toContain(':total="mrPageTotal"')
     expect(source).toContain('cloneDto(editingDraft.value?.aps ?? [])')
+    expect([...source.matchAll(/<el-tab-pane label="[^"]+" name="[^"]+" lazy>/g)]).toHaveLength(9)
+    for (const tab of ['overview', 'stations', 'trackside-ap', 'trackside-ap-planning', 'quality', 'import-preview', 'import-audit']) {
+      expect(source).toContain(`name="${tab}"`)
+    }
   })
 
   it('owns independent locked draft scopes and only unlocks the active subpage', () => {
-    expect(source).toContain("type EditableSubPage = Exclude<BaseDataEditScope, 'all'>")
+    expect(source).toContain("type EditableSubPage = Exclude<BaseDataEditScope, 'all' | 'vehicles'>")
     expect(source).toContain('const subPageEditContexts = reactive')
     expect(source).toContain('overview: createSubPageContext()')
     expect(source).toContain("trackside_ap_planning: createSubPageContext()")
@@ -63,13 +65,9 @@ describe('Rail Transit base data maintenance view', () => {
       '导入 {{ previewImportableCount }} 条有效数据到草稿',
       '未匹配 FIT-AP',
       'TracksideApPlanningTab',
-      '列车与车载 MR',
       '数据质量问题',
-      '关联运行状态',
       '线路与方向参数',
       '站序递增时的行驶头端',
-      '物理安装位置',
-      'MR 端位代码',
       '设备管理 · 站点字段',
       '从设备管理生成',
       '下载模板',
@@ -111,7 +109,6 @@ describe('Rail Transit base data maintenance view', () => {
       ':data="stationRows"',
       ':data="sectionRows"',
       ':data="apRows"',
-      ':data="mrRows"',
       'planningDirty',
       'currentPageDraft.value?.tracksideApPlans',
       ':model-value="planningRows"',
@@ -141,7 +138,6 @@ describe('Rail Transit base data maintenance view', () => {
       "window.addEventListener('beforeunload'",
       'route.query.tab',
       'name="trackside-ap-planning"',
-      "path: '/rail-transit/ground-unattended'",
     ]) expect(source).toContain(contract)
 
     for (const forbidden of [
@@ -153,6 +149,18 @@ describe('Rail Transit base data maintenance view', () => {
       '>运营</el-checkbox>',
       '我已核对差异、冲突和目标局点',
       "path: '/ac-management/mesh-links'",
+      '列车与车载 MR',
+      '关联运行状态',
+      '最近 Mesh-Link',
+      '最近 Online MR',
+      '当前轨旁 AP',
+      'rail-base-trains',
+      'rail-base-vehicle-mrs',
+      'rail-base-relations',
+      'name="trains"',
+      'name="relations"',
+      'placeholder="建设阶段"',
+      'cell-build_phase',
       'getTracksideApTask',
       'recoverTracksideApTasks',
       'netconsole.trackside-ap-base.last-task',

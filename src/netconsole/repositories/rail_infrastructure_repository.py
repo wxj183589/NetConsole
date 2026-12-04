@@ -14,8 +14,10 @@ from netconsole.models.api.rail_infrastructure import (
     InfrastructureDeviceDTO,
     InfrastructureNameDTO,
     InfrastructureProjectDTO,
+    OrganizationEngineeringPropertyDTO,
     OrganizationAssetChangeDTO,
     OrganizationAssetDTO,
+    OrganizationBatchFailureDTO,
     OrganizationBatchRequest,
     OrganizationBatchResultDTO,
     OrganizationCatalogDTO,
@@ -26,6 +28,20 @@ from netconsole.models.api.rail_relationship import RelationshipRecord
 
 _DEVICE_FIELDS = "d.device_uuid AS device_uuid, d.name AS name, COALESCE(d.device_type, '') AS device_type, COALESCE(d.device_vendor, '') AS vendor"
 _ORGANIZATION_MARKER = "rail_organization_initialized_v1"
+_STAGE_ALIASES = {
+    "phase_1": "phase_1", "phase-1": "phase_1", "一期": "phase_1",
+    "phase_2": "phase_2", "phase-2": "phase_2", "二期": "phase_2",
+    "phase_3": "phase_3", "phase-3": "phase_3", "三期": "phase_3",
+    "other": "other", "其他": "other", "unspecified": "unspecified", "未指定": "unspecified", "": "unspecified",
+}
+
+
+def _construction_stage(value: str | None) -> str:
+    return _STAGE_ALIASES.get(str(value or "").strip().lower(), "unspecified")
+
+
+def _debugging_status(value: str | None) -> str:
+    return value if value in {"included", "excluded"} else "unspecified"
 
 
 @dataclass
@@ -75,6 +91,21 @@ class RailInfrastructureRepository:
                 return facts
             facts.schema_available = True
             facts.organization_initialized = self._organization_initialized(conn)
+            device_properties: dict[str, list[OrganizationEngineeringPropertyDTO]] = defaultdict(list)
+            for row in conn.execute(
+                "SELECT dp.device_uuid, dp.project_id, p.name AS project_name, "
+                "dp.commissioning_stage, dp.engineering_status, p.stage AS project_stage "
+                "FROM rail_infra_device_project dp JOIN rail_infra_project p USING(project_id) "
+                "ORDER BY dp.device_uuid, p.stage, p.name, dp.project_id"
+            ):
+                device_properties[row["device_uuid"]].append(OrganizationEngineeringPropertyDTO(
+                    project_id=row["project_id"],
+                    project_name=row["project_name"],
+                    construction_stage=_construction_stage(row["commissioning_stage"] or row["project_stage"]),
+                    debugging_status=_debugging_status(row["engineering_status"]),
+                ))
+            for device in facts.devices:
+                device["engineering_properties"] = device_properties[device["device_uuid"]]
             facts.nodes = [
                 dict(row) for row in conn.execute(
                     "SELECT node_uid AS uid, node_type AS kind, code, official_name AS name "
@@ -106,7 +137,7 @@ class RailInfrastructureRepository:
                 values = dict(row)
                 uid = values.pop("uid")
                 facts.links[uid].append(InfrastructureDeviceDTO(
-                    **values, source="engineering", device_role=normalize_device_role(values["device_type"], vendor=values.get("vendor"), platform=values.get("platform")),
+                    **values, engineering_properties=device_properties[values["device_uuid"]], source="engineering", device_role=normalize_device_role(values["device_type"], vendor=values.get("vendor"), platform=values.get("platform")),
                 ))
             for row in conn.execute(
                 "SELECT node_uid, name, name_type, source, valid_from, valid_to FROM rail_infra_node_name "
@@ -130,7 +161,7 @@ class RailInfrastructureRepository:
                 values = dict(row)
                 uid = values.pop("section_uid")
                 facts.section_links[uid].append(InfrastructureDeviceDTO(
-                    **values, source="engineering", device_role=normalize_device_role(values["device_type"], vendor=values.get("vendor"), platform=values.get("platform"))))
+                    **values, engineering_properties=device_properties[values["device_uuid"]], source="engineering", device_role=normalize_device_role(values["device_type"], vendor=values.get("vendor"), platform=values.get("platform"))))
             for row in conn.execute(
                 "SELECT a.ac_device_uuid, station.code, station.official_name FROM rail_infra_ac_service a "
                 "JOIN rail_infra_node station ON station.node_uid=a.node_uid ORDER BY station.code"
@@ -241,24 +272,35 @@ class RailInfrastructureRepository:
         } else ""
         mac = "COALESCE(d.mac_address, '')" if "mac_address" in device_columns else "''"
         links = defaultdict(list)
-        projects = defaultdict(list)
+        properties: dict[str, list[OrganizationEngineeringPropertyDTO]] = defaultdict(list)
         for row in conn.execute(
             "SELECT device_uuid, node_uid FROM rail_infra_device_link "
             "UNION SELECT device_uuid, train_uid FROM rail_infra_train_mr WHERE active_to IS NULL "
             "ORDER BY device_uuid, node_uid"
         ):
             links[row["device_uuid"]].append(row["node_uid"])
-        for row in conn.execute("SELECT device_uuid, project_id FROM rail_infra_device_project ORDER BY project_id"):
-            projects[row["device_uuid"]].append(row["project_id"])
+        for row in conn.execute(
+            "SELECT dp.device_uuid, dp.project_id, p.name AS project_name, "
+            "dp.commissioning_stage, dp.engineering_status, p.stage AS project_stage "
+            "FROM rail_infra_device_project dp JOIN rail_infra_project p USING(project_id) "
+            "ORDER BY dp.device_uuid, p.stage, p.name, dp.project_id"
+        ):
+            properties[row["device_uuid"]].append(OrganizationEngineeringPropertyDTO(
+                project_id=row["project_id"], project_name=row["project_name"],
+                construction_stage=_construction_stage(row["commissioning_stage"] or row["project_stage"]),
+                debugging_status=_debugging_status(row["engineering_status"]),
+            ))
         return [
             OrganizationAssetDTO(
-                **dict(row), node_uids=links[row["device_uuid"]], project_ids=projects[row["device_uuid"]]
+                **dict(row), node_uids=links[row["device_uuid"]],
+                project_ids=[item.project_id for item in properties[row["device_uuid"]]],
+                engineering_properties=properties[row["device_uuid"]],
             )
             for row in conn.execute(
                 "SELECT d.device_uuid, d.name, COALESCE(d.primary_address, '') AS address, "
                 f"{mac} AS mac, {serial} AS serial, "
                 "COALESCE(d.device_type, '') AS device_type, COALESCE(g.name, '') AS group_name, "
-                "COALESCE(d.work_scope_status, 'included') AS collection FROM devices d "
+                "d.project_phase AS legacy_project_phase, d.work_scope_status AS legacy_work_scope_status FROM devices d "
                 f"{facts_join} LEFT JOIN device_groups g ON g.id=d.group_id AND g.site_id=? ORDER BY d.name, d.device_uuid",
                 (site_id,),
             )
@@ -351,32 +393,82 @@ class RailInfrastructureRepository:
             ).fetchone() is None:
                 raise RelationshipError("RELATION_MIGRATION_REQUIRED", "组织历史记录需要局点数据库升级")
             assets = {asset.device_uuid: asset for asset in self._organization_assets(conn, site_id)}
-            device_ids = set(request.device_uuids)
             additions, removals = set(request.add_projects), set(request.remove_projects)
-            projects = {row[0] for row in conn.execute("SELECT project_id FROM rail_infra_project")}
-            if not device_ids <= assets.keys() or not (additions | removals) <= projects or additions & removals:
-                raise RelationshipError("RELATION_INVALID", "设备或建设项目选择无效")
+            projects = {
+                row["project_id"]: dict(row)
+                for row in conn.execute("SELECT project_id, name, stage FROM rail_infra_project")
+            }
+            property_targets = set(request.property_project_ids)
+            if not (additions | removals | property_targets) <= projects.keys() or additions & removals:
+                raise RelationshipError("RELATION_INVALID", "建设项目选择无效")
             if request.node_uid and not conn.execute(
                 "SELECT 1 FROM rail_infra_node WHERE node_uid=?", (request.node_uid,)
             ).fetchone():
                 raise RelationshipError("RELATION_REFERENCE_MISSING", "目标组织不可用")
             changes = []
+            failures = []
             for device_uuid in dict.fromkeys(request.device_uuids):
-                asset = assets[device_uuid]
+                asset = assets.get(device_uuid)
+                if asset is None:
+                    failures.append(OrganizationBatchFailureDTO(
+                        device_uuid=device_uuid,
+                        code="RELATION_REFERENCE_MISSING",
+                        message="设备不存在或已被其他操作移除",
+                    ))
+                    continue
                 nodes = asset.node_uids
                 if request.node_uid:
-                    self._validate_organization_move(conn, device_uuid, request.node_uid, nodes)
+                    try:
+                        self._validate_organization_move(conn, device_uuid, request.node_uid, nodes)
+                    except RelationshipError as exc:
+                        failures.append(OrganizationBatchFailureDTO(
+                            device_uuid=device_uuid,
+                            code=exc.code,
+                            message=str(exc),
+                        ))
+                        continue
                     nodes = [request.node_uid]
+                project_ids = sorted((set(asset.project_ids) | additions) - removals)
+                property_map = {item.project_id: item for item in asset.engineering_properties}
+                for project_id in additions:
+                    if project_id not in property_map:
+                        project = projects[project_id]
+                        property_map[project_id] = OrganizationEngineeringPropertyDTO(
+                            project_id=project_id,
+                            project_name=project["name"],
+                            construction_stage=_construction_stage(project["stage"]),
+                        )
+                for project_id in removals:
+                    property_map.pop(project_id, None)
+                targets = property_targets
+                if (request.construction_stage is not None or request.debugging_status is not None) and not targets:
+                    targets = set(project_ids)
+                missing_targets = targets - property_map.keys()
+                if missing_targets or ((request.construction_stage is not None or request.debugging_status is not None) and not targets):
+                    failures.append(OrganizationBatchFailureDTO(
+                        device_uuid=device_uuid,
+                        code="ENGINEERING_PROJECT_REQUIRED",
+                        message="请先关联建设项目，再维护建设阶段或参与调试状态",
+                    ))
+                    continue
+                for project_id in targets:
+                    current = property_map[project_id]
+                    property_map[project_id] = current.model_copy(update={
+                        "construction_stage": request.construction_stage or current.construction_stage,
+                        "debugging_status": request.debugging_status or current.debugging_status,
+                    })
                 result = asset.model_copy(update={
-                    "collection": request.collection or asset.collection,
                     "node_uids": nodes,
-                    "project_ids": sorted((set(asset.project_ids) | additions) - removals),
+                    "project_ids": project_ids,
+                    "engineering_properties": [property_map[key] for key in sorted(property_map)],
                 })
                 if result != asset:
                     changes.append(OrganizationAssetChangeDTO(before=asset, after=result))
             if not preview and changes:
                 self._write_organization_assets(conn, site_id, changes)
-            return OrganizationBatchResultDTO(revision=self._base_revision(conn), changes=changes)
+            return OrganizationBatchResultDTO(
+                revision=self._base_revision(conn), changes=changes, failures=failures,
+            )
 
     @staticmethod
     def _validate_organization_move(conn, device_uuid: str, target: str, current: list[str]) -> None:
@@ -397,6 +489,7 @@ class RailInfrastructureRepository:
     def _write_organization_assets(conn, site_id: str, changes: list[OrganizationAssetChangeDTO]) -> None:
         changed_at = now()
         history_events = []
+        property_events = []
         for change in changes:
             before, after = change.before, change.after
             uid = before.device_uuid
@@ -413,26 +506,40 @@ class RailInfrastructureRepository:
                         (node_uid, uid),
                     )
                     history_events.append((node_uid, uid, "create"))
-            if before.collection != after.collection:
-                conn.execute(
-                    "UPDATE devices SET work_scope_status=?, work_scope_reason=NULL, work_scope_updated_at=?, "
-                    "work_scope_updated_by='organization', updated_at=? WHERE device_uuid=?",
-                    (after.collection, changed_at, changed_at, uid),
-                )
-            for project in set(after.project_ids) - set(before.project_ids):
-                conn.execute(
-                    "INSERT INTO rail_infra_device_project(device_uuid, project_id) VALUES (?, ?)", (uid, project)
-                )
-            for project in set(before.project_ids) - set(after.project_ids):
-                conn.execute(
-                    "DELETE FROM rail_infra_device_project WHERE device_uuid=? AND project_id=?", (uid, project)
-                )
+            before_properties = {item.project_id: item for item in before.engineering_properties}
+            after_properties = {item.project_id: item for item in after.engineering_properties}
+            for project_id in sorted(before_properties.keys() | after_properties.keys()):
+                old = before_properties.get(project_id)
+                new = after_properties.get(project_id)
+                if old == new:
+                    continue
+                if old is None and new is not None:
+                    conn.execute(
+                        "INSERT INTO rail_infra_device_project"
+                        "(device_uuid,project_id,commissioning_stage,engineering_status) VALUES (?, ?, ?, ?)",
+                        (uid, project_id, new.construction_stage, "" if new.debugging_status == "unspecified" else new.debugging_status),
+                    )
+                    action = "create"
+                elif new is None:
+                    conn.execute(
+                        "DELETE FROM rail_infra_device_project WHERE device_uuid=? AND project_id=?",
+                        (uid, project_id),
+                    )
+                    action = "terminate"
+                else:
+                    conn.execute(
+                        "UPDATE rail_infra_device_project SET commissioning_stage=?, engineering_status=? "
+                        "WHERE device_uuid=? AND project_id=?",
+                        (new.construction_stage, "" if new.debugging_status == "unspecified" else new.debugging_status, uid, project_id),
+                    )
+                    action = "update"
+                property_events.append((uid, project_id, action, old, new))
         event_id = uuid4().hex
         # Store only stable identities and changed attributes in the engineering audit.
         payload = [
             change.model_dump(include={
-                "before": {"device_uuid", "node_uids", "collection", "project_ids"},
-                "after": {"device_uuid", "node_uids", "collection", "project_ids"},
+                "before": {"device_uuid", "node_uids", "project_ids", "engineering_properties"},
+                "after": {"device_uuid", "node_uids", "project_ids", "engineering_properties"},
             }) for change in changes
         ]
         conn.execute(
@@ -468,11 +575,51 @@ class RailInfrastructureRepository:
                 "ON CONFLICT(relation_id) DO UPDATE SET state_json=excluded.state_json",
                 (relationship_id, node_uid, device_uuid, state),
             )
-        # Project-only edits also invalidate outstanding organization previews.
-        conn.execute(
-            "UPDATE schema_metadata SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT), updated_at=? "
-            "WHERE key='base_data_revision'", (changed_at,)
-        )
+        for device_uuid, project_id, action, before_property, after_property in property_events:
+            relationship_id = json.dumps(
+                ["device_project", device_uuid, project_id], ensure_ascii=False, separators=(",", ":")
+            )
+            active_property = after_property or before_property
+            values = {
+                "construction_stage": active_property.construction_stage,
+                "debugging_status": active_property.debugging_status,
+            }
+            after_record = RelationshipRecord(
+                relationship_type="device_project",
+                relationship_id=relationship_id,
+                source_uid=device_uuid,
+                target_uid=project_id,
+                source_name=device_uuid,
+                target_name=active_property.project_name,
+                status="terminated" if action == "terminate" else "active",
+                values=values,
+                created_at=changed_at,
+                updated_at=changed_at,
+                actor="organization",
+                reason="组织结构工程属性批量变更",
+            )
+            before_json = "{}"
+            if before_property is not None:
+                before_json = after_record.model_copy(update={
+                    "status": "active",
+                    "values": {
+                        "construction_stage": before_property.construction_stage,
+                        "debugging_status": before_property.debugging_status,
+                    },
+                }).model_dump_json()
+            after_json = after_record.model_dump_json()
+            conn.execute(
+                "INSERT INTO rail_infra_relation_history "
+                "(event_id,relation_type,relation_id,action,source_uid,target_uid,before_json,after_json,actor,reason,changed_at) "
+                "VALUES (?, 'device_project', ?, ?, ?, ?, ?, ?, 'organization', ?, ?)",
+                (uuid4().hex, relationship_id, action, device_uuid, project_id, before_json, after_json,
+                 after_record.reason, changed_at),
+            )
+            conn.execute(
+                "INSERT INTO rail_infra_relation_state VALUES (?, 'device_project', ?, ?, ?) "
+                "ON CONFLICT(relation_id) DO UPDATE SET state_json=excluded.state_json",
+                (relationship_id, device_uuid, project_id, after_json),
+            )
 
     def end_train_mr_assignment(self, assignment_id: str, device_uuid: str, ended_at: str) -> bool:
         """End only the requested active assignment. Keep the device and its history."""

@@ -807,7 +807,7 @@ describe('轨道交通基础资料编辑闭环', () => {
     wrapper.unmount()
   })
 
-  it('站点解锁不会让轨旁 AP、规划或车载 MR 自动进入编辑态', async () => {
+  it('站点解锁不会让轨旁 AP 或规划自动进入编辑态，旧车载路由回落总览', async () => {
     const wrapper = await mountView(false)
     const stations = wrapper.find('[name="stations"]')
     await stations.findAll('button').find((item) => item.text().trim() === '解锁当前子页')!.trigger('click')
@@ -827,12 +827,13 @@ describe('轨道交通基础资料编辑闭环', () => {
 
     await wrapper.vm.$router.replace({ query: { tab: 'trains' } })
     await flushPromises()
-    expect(wrapper.find('[name="trains"]').text()).toContain('解锁当前子页')
+    expect(wrapper.find('[name="trains"]').exists()).toBe(false)
+    expect(wrapper.find('[name="overview"]').text()).toContain('解锁当前子页')
     expect(mocks.editSnapshot).not.toHaveBeenCalledWith('vehicles')
     wrapper.unmount()
   })
 
-  it('轨旁 AP 规划和车载 MR 各自解锁后才显示维护控件', async () => {
+  it('轨旁 AP 规划独立解锁且旧运行状态路由不再形成维护入口', async () => {
     const wrapper = await mountView(false, 'trackside-ap-planning')
     const planning = wrapper.find('[name="trackside-ap-planning"]')
 
@@ -845,14 +846,14 @@ describe('轨道交通基础资料编辑闭环', () => {
 
     await wrapper.vm.$router.replace({ query: { tab: 'trains' } })
     await flushPromises()
-    const trains = wrapper.find('[name="trains"]')
     expect(mocks.editSnapshot).not.toHaveBeenCalledWith('vehicles')
-    expect(trains.text()).not.toContain('新增车载 MR')
-    await trains.findAll('button').find((item) => item.text().trim() === '解锁当前子页')!.trigger('click')
+    expect(wrapper.find('[name="trains"]').exists()).toBe(false)
+    expect(wrapper.find('[name="overview"]').exists()).toBe(true)
+
+    await wrapper.vm.$router.replace({ query: { tab: 'relations' } })
     await flushPromises()
-    expect(mocks.editSnapshot).toHaveBeenCalledWith('vehicles')
-    expect(trains.text()).toContain('当前子页编辑中')
-    expect(trains.text()).not.toContain('新增车载 MR')
+    expect(wrapper.find('[name="relations"]').exists()).toBe(false)
+    expect(wrapper.find('[name="overview"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -1145,7 +1146,7 @@ describe('轨道交通基础资料编辑闭环', () => {
     wrapper.unmount()
   })
 
-  it('FIT-AP 业务同时显示设备模块状态和独立业务光衰', async () => {
+  it('轨旁 AP 基础资料不显示 FIT-AP 运行状态和业务光衰', async () => {
     const item = tracksideApRow('ap:business-optical', 'MAINLINE')
     item.runtime = {
       ...item.runtime,
@@ -1162,9 +1163,9 @@ describe('轨道交通基础资料编辑闭环', () => {
     const wrapper = await mountView()
     const table = wrapper.get('[data-table-id="rail-base-trackside-aps"]')
 
-    expect(table.text()).toContain('-17.80')
-    expect(table.text()).toContain('normal')
-    expect(table.text()).toContain('abnormal')
+    expect(table.text()).not.toContain('-17.80')
+    expect(table.text()).not.toContain('normal')
+    expect(table.text()).not.toContain('abnormal')
     wrapper.unmount()
   })
 

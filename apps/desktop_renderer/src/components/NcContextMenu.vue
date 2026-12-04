@@ -117,7 +117,7 @@ onBeforeUnmount(() => {
   overscroll-behavior: contain;
   border: 1px solid var(--nc-border);
   border-radius: var(--nc-radius-sm);
-  background-color: var(--nc-bg-elevated, #1b2735);
+  background-color: var(--nc-bg-elevated);
   color: var(--nc-text-primary);
   box-shadow: var(--nc-shadow-floating);
 }

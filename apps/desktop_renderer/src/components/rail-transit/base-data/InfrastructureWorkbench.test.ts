@@ -2,9 +2,11 @@
 
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { defineComponent, h } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import DeviceDetailPanel from '../../device-detail/DeviceDetailPanel.vue'
 import InfrastructureWorkbench from './InfrastructureWorkbench.vue'
+import workbenchSource from './InfrastructureWorkbench.vue?raw'
 import type { Infrastructure } from '../../../api/railInfrastructure'
 import { setRendererFeaturesForTest } from '../../../features'
 
@@ -23,7 +25,8 @@ const snapshot: Infrastructure = {
     aliases: [{ name: '旧东站', name_type: 'historical', source: 'fixture', valid_from: null, valid_to: null }],
     projects: [{ project_id: 'p1', name: '初建', stage: '一期' }, { project_id: 'p2', name: '扩建', stage: '二期' }],
     sections: [], ac_service_stations: [],
-    devices: [{ device_uuid: 'sw-1', name: '交换机 A', device_type: 'switch', device_role: 'switch', role: '车站交换机', source: 'engineering', section_uid: null }],
+    devices: [{ device_uuid: 'sw-1', name: '交换机 A', device_type: 'switch', device_role: 'switch', role: '车站交换机', source: 'engineering', section_uid: null,
+      engineering_properties: [{ project_id: 'p1', project_name: '初建', construction_stage: 'phase_1', debugging_status: 'included' }] }],
   }],
 }
 
@@ -78,5 +81,41 @@ describe('Infrastructure workbench', () => {
     expect(wrapper.get('.ap-engineering-detail').text()).toContain('身份冲突')
     expect(wrapper.find('.device-detail-panel').exists()).toBe(false)
     wrapper.unmount()
+  })
+
+  it('embeds the retained base-data workbench with the selected organization context', async () => {
+    const BaseDataStub = defineComponent({
+      name: 'RailTransitBaseDataView',
+      props: ['contextNodeUid', 'contextNodeName', 'contextNodeCode', 'contextNodeKind'],
+      setup(props, { expose }) {
+        expose({ confirmNavigation: async () => true })
+        return () => h('div', {
+          'data-testid': 'embedded-base-data',
+          'data-node-uid': props.contextNodeUid,
+          'data-node-name': props.contextNodeName,
+        })
+      },
+    })
+    const wrapper = mount(InfrastructureWorkbench, {
+      props: { siteId: 'demo', initialNodeUid: 'station-1', initialWorkspace: 'base-data' },
+      global: {
+        stubs: { RailTransitBaseDataView: BaseDataStub, DeviceDetailPanel: true, RelationshipEditor: true, ElAlert: true, ElButton: true },
+        directives: { loading: () => {} },
+      },
+    })
+    await flushPromises()
+    const embedded = wrapper.get('[data-testid="embedded-base-data"]')
+    expect(embedded.attributes('data-node-uid')).toBe('station-1')
+    expect(embedded.attributes('data-node-name')).toBe('大道站')
+    expect(wrapper.find('[data-table-id="organization-nodes"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps train and MR engineering relationships inside the organization workbench', () => {
+    expect(workbenchSource).not.toContain("openBaseData('trains')")
+    expect(workbenchSource).not.toContain('列车与车载 MR</el-button>')
+    expect(workbenchSource).toContain("node.kind === 'train' && field.label.startsWith('MR-')")
+    expect(workbenchSource).toContain('<RelationshipEditor')
+    expect(workbenchSource).toContain(":entity-kind=\"node.kind\"")
   })
 })

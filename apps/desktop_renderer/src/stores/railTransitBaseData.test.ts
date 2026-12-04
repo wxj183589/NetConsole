@@ -178,15 +178,9 @@ describe('Rail Transit base data polling store', () => {
     expect(store.backendOffline).toBe(false)
   })
 
-  it('updates APs, trains and relations when vehicle MR loading fails', async () => {
-    const ap = { id: 'ap:1', name: 'AP-A' }
+  it('retains explicit compatibility loading for trains and relations when vehicle MR loading fails', async () => {
     const train = { id: 'train:1', train_no: 'T001' }
     const relation = { id: 'relation:1' }
-    vi.mocked(listTracksideAps).mockResolvedValue({
-      ...emptyPage,
-      items: [ap],
-      total: 1,
-    } as never)
     vi.mocked(listTrains).mockResolvedValue({
       ...emptyPage,
       items: [train],
@@ -202,10 +196,23 @@ describe('Rail Transit base data polling store', () => {
 
     await store.refreshRuntime()
 
-    expect(store.aps).toEqual([ap])
     expect(store.trains).toEqual([train])
     expect(store.relations).toEqual([relation])
     expect(store.runtimeError.map((item) => item.label)).toEqual(['车载 MR'])
+  })
+
+  it('refreshes only retained static base-data resources during page startup and manual refresh', async () => {
+    const ap = { id: 'ap:1', name: 'AP-A' }
+    vi.mocked(listTracksideAps).mockResolvedValue({ ...emptyPage, items: [ap], total: 1 } as never)
+    const store = useRailTransitBaseDataStore()
+
+    await store.manualRefresh()
+
+    expect(store.aps).toEqual([ap])
+    expect(listTrains).not.toHaveBeenCalled()
+    expect(listVehicleMrs).not.toHaveBeenCalled()
+    expect(listRelations).not.toHaveBeenCalled()
+    expect(store.runtimeError).toEqual([])
   })
 
   it('keeps last successful data and clears only the recovered endpoint error', async () => {
@@ -247,7 +254,7 @@ describe('Rail Transit base data polling store', () => {
   })
 
   it('keeps Backend online semantics for one failed business endpoint', async () => {
-    vi.mocked(listVehicleMrs).mockRejectedValue(new Error('connection reset'))
+    vi.mocked(listTracksideAps).mockRejectedValue(new Error('connection reset'))
     const store = useRailTransitBaseDataStore()
 
     await store.manualRefresh()
@@ -390,9 +397,9 @@ describe('Rail Transit base data polling store', () => {
     expect(staticFinished).toBe(true)
     expect(listStations).toHaveBeenCalledOnce()
 
-    let resolveAps: ((value: typeof emptyPage) => void) | undefined
-    vi.mocked(listTracksideAps).mockImplementation(
-      () => new Promise((resolve) => { resolveAps = resolve }),
+    let resolveTrains: ((value: typeof emptyPage) => void) | undefined
+    vi.mocked(listTrains).mockImplementation(
+      () => new Promise((resolve) => { resolveTrains = resolve }),
     )
     const firstRuntime = store.refreshRuntime(false)
     const secondRuntime = store.refreshRuntime(false)
@@ -400,10 +407,10 @@ describe('Rail Transit base data polling store', () => {
     void secondRuntime.then(() => { runtimeFinished = true })
     await Promise.resolve()
     expect(runtimeFinished).toBe(false)
-    resolveAps?.(emptyPage)
+    resolveTrains?.(emptyPage)
     await Promise.all([firstRuntime, secondRuntime])
     expect(runtimeFinished).toBe(true)
-    expect(listTracksideAps).toHaveBeenCalledOnce()
+    expect(listTrains).toHaveBeenCalledOnce()
   })
 
   it('stops all polling timers and keeps persistence unauthorized by default', async () => {
@@ -417,6 +424,9 @@ describe('Rail Transit base data polling store', () => {
     store.stopPolling()
     await vi.advanceTimersByTimeAsync(180_000)
     expect(getRailTransitSummary).toHaveBeenCalledTimes(calls)
+    expect(listTrains).not.toHaveBeenCalled()
+    expect(listVehicleMrs).not.toHaveBeenCalled()
+    expect(listRelations).not.toHaveBeenCalled()
     expect('previewImport' in store).toBe(true)
     await store.refreshImportGovernance()
     expect(store.canApplyImport()).toBe(false)

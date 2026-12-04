@@ -94,7 +94,7 @@ const REFRESH_ENDPOINTS: Record<RefreshEndpointKey, {
   sections: { domain: 'static', label: '区间资料', path: '/api/rail-transit/base-data/sections' },
   tracksideApPlan: { domain: 'static', label: '轨旁 AP 规划', path: '/api/rail-transit/trackside-ap-business/plan' },
   issueGroups: { domain: 'static', label: '数据质量问题', path: '/api/rail-transit/base-data/issues/groups' },
-  tracksideAps: { domain: 'runtime', label: '轨旁 AP', path: '/api/rail-transit/base-data/aps' },
+  tracksideAps: { domain: 'static', label: '轨旁 AP', path: '/api/rail-transit/base-data/aps' },
   trains: { domain: 'runtime', label: '列车资料', path: '/api/rail-transit/base-data/trains' },
   vehicleMrs: { domain: 'runtime', label: '车载 MR', path: '/api/rail-transit/base-data/mrs' },
   relations: { domain: 'runtime', label: '关联运行状态', path: '/api/rail-transit/base-data/relations' },
@@ -105,10 +105,10 @@ const REFRESH_ENDPOINTS: Record<RefreshEndpointKey, {
   health: { domain: 'health', label: 'Backend 健康检查', path: '/api/health' },
 }
 const SUMMARY_ENDPOINTS: RefreshEndpointKey[] = ['summary']
-const STATIC_ENDPOINTS: RefreshEndpointKey[] = ['stations', 'sections', 'tracksideApPlan', 'issueGroups']
-const RUNTIME_ENDPOINTS: RefreshEndpointKey[] = ['tracksideAps', 'trains', 'vehicleMrs', 'relations']
+const STATIC_ENDPOINTS: RefreshEndpointKey[] = ['stations', 'sections', 'tracksideApPlan', 'tracksideAps', 'issueGroups']
+const RUNTIME_ENDPOINTS: RefreshEndpointKey[] = ['trains', 'vehicleMrs', 'relations']
 const GOVERNANCE_ENDPOINTS: RefreshEndpointKey[] = ['importPolicies', 'importOperations', 'editSession', 'editSnapshot']
-const CORE_ENDPOINTS: RefreshEndpointKey[] = ['summary', 'stations', 'sections', 'tracksideApPlan', 'tracksideAps', 'trains', 'vehicleMrs', 'relations']
+const CORE_ENDPOINTS: RefreshEndpointKey[] = ['summary', 'stations', 'sections', 'tracksideApPlan', 'tracksideAps']
 
 export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data', () => {
   const summary = ref<RailTransitSummary | null>(null)
@@ -171,7 +171,6 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
   const mrFilters = reactive({ query: '', train: '', mr_roles: [] as string[], has_issue: undefined as boolean | undefined, page: 1, page_size: 50, sort_by: 'train_no', sort_order: 'asc' })
   const issueFilters = reactive({ query: '', blocking_values: [] as string[], needs_confirmation_values: [] as string[], page: 1, page_size: 50 })
   let summaryTimer: number | null = null
-  let runtimeTimer: number | null = null
   let staticTimer: number | null = null
   let summaryRequest: Promise<void> | null = null
   let runtimeRequest: Promise<void> | null = null
@@ -192,10 +191,6 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
     if (runtimeRequest) return runtimeRequest
     runtimeRequest = (async () => {
       await Promise.all([
-        refreshEndpoint('tracksideAps', () => listTracksideAps(apFilters), (page) => {
-          aps.value = page.items
-          apTotal.value = page.total
-        }),
         refreshEndpoint('trains', () => listTrains({ page: 1, page_size: 100 }), (page) => {
           trains.value = page.items
           trainTotal.value = page.total
@@ -226,6 +221,10 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
         refreshEndpoint('tracksideApPlan', getTracksideApPlan, (plan) => {
           tracksideApPlans.value = plan.items
         }),
+        refreshEndpoint('tracksideAps', () => listTracksideAps(apFilters), (page) => {
+          aps.value = page.items
+          apTotal.value = page.total
+        }),
         refreshEndpoint('issueGroups', () => listDataQualityIssueGroups(issueFilters), (page) => {
           issueGroups.value = page.items
           issues.value = page.items.flatMap((item) => item.issues)
@@ -242,7 +241,7 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
   async function manualRefresh(): Promise<void> {
     loading.value = true
     try {
-      await Promise.all([refreshSummary(false), refreshRuntime(false), refreshStatic(false)])
+      await Promise.all([refreshSummary(false), refreshStatic(false)])
       await evaluateBackendReachability()
     }
     finally { loading.value = false }
@@ -473,8 +472,8 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
     } finally { applyLoading.value = false }
   }
 
-  function applyApFilters(): void { apFilters.page = 1; void refreshRuntime() }
-  function setApPage(page: number): void { apFilters.page = page; void refreshRuntime() }
+  function applyApFilters(): void { apFilters.page = 1; void refreshTracksideApBaseData() }
+  function setApPage(page: number): void { apFilters.page = page; void refreshTracksideApBaseData() }
   function applyMrFilters(): void { mrFilters.page = 1; void refreshRuntime() }
   function setMrPage(page: number): void { mrFilters.page = page; void refreshRuntime() }
   function applyIssueFilters(): void { issueFilters.page = 1; void refreshStatic() }
@@ -484,17 +483,16 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
     if (polling) return
     polling = true
     void manualRefresh()
-    scheduleSummary(); scheduleRuntime(); scheduleStatic()
+    scheduleSummary(); scheduleStatic()
   }
 
   function stopPolling(): void {
     polling = false
-    for (const timer of [summaryTimer, runtimeTimer, staticTimer]) if (timer !== null) window.clearTimeout(timer)
-    summaryTimer = runtimeTimer = staticTimer = null
+    for (const timer of [summaryTimer, staticTimer]) if (timer !== null) window.clearTimeout(timer)
+    summaryTimer = staticTimer = null
   }
 
   function scheduleSummary(): void { summaryTimer = schedule(refreshSummary, 30_000, scheduleSummary, SUMMARY_ENDPOINTS) }
-  function scheduleRuntime(): void { runtimeTimer = schedule(refreshRuntime, 15_000, scheduleRuntime, RUNTIME_ENDPOINTS) }
   function scheduleStatic(): void { staticTimer = schedule(refreshStatic, 60_000, scheduleStatic, STATIC_ENDPOINTS) }
   function schedule(
     callback: () => Promise<void>,

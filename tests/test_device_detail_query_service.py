@@ -472,6 +472,7 @@ def test_overview_reads_engineering_context_without_writing_device_assets(
                 InfrastructureDeviceDTO,
                 InfrastructureNodeDTO,
                 InfrastructureProjectDTO,
+                OrganizationEngineeringPropertyDTO,
             )
 
             return InfrastructureDTO(
@@ -501,6 +502,10 @@ def test_overview_reads_engineering_context_without_writing_device_assets(
                                 device_role="switch",
                                 role="车站交换机",
                                 source="engineering",
+                                engineering_properties=[OrganizationEngineeringPropertyDTO(
+                                    project_id="phase-1", project_name="初建",
+                                    construction_stage="phase_1", debugging_status="included",
+                                )],
                             )
                         ],
                     )
@@ -513,7 +518,9 @@ def test_overview_reads_engineering_context_without_writing_device_assets(
     assert overview.engineering_context.affiliation_status == "associated"
     assert overview.engineering_context.line_name == "测试线"
     assert overview.engineering_context.node_code == "0101"
-    assert overview.engineering_context.project_names == ["一期 初建"]
+    assert overview.engineering_context.project_names == ["初建"]
+    assert overview.engineering_context.construction_stages == ["phase_1"]
+    assert overview.engineering_context.debugging_statuses == ["included"]
     assert overview.engineering_context.role == "车站交换机"
 
 

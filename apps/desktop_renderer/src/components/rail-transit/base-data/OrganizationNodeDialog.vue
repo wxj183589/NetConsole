@@ -13,8 +13,6 @@ const props = defineProps<{ siteId: string; nodes: InfrastructureNode[]; current
 const emit = defineEmits<{ close: []; saved: [uid: string] }>()
 const kindOptions: { kind: OrganizationNodeKind; label: string }[] = [
   { kind: 'cocc', label: 'COCC' }, { kind: 'bocc', label: 'BOCC' },
-  { kind: 'station', label: '正线车站' }, { kind: 'depot', label: '车辆段' },
-  { kind: 'parking_yard', label: '停车场' },
 ]
 const current = props.current
 const currentKind = kindOptions.find(option => option.kind === current?.kind)?.kind

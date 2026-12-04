@@ -13,14 +13,14 @@ import { isFeatureEnabled } from '../../../features'
 import { ElMessageBox } from 'element-plus'
 import DeviceDetailPanel from '../../device-detail/DeviceDetailPanel.vue'
 import NcDataTable from '../../table/NcDataTable.vue'
+import NcMultiValueFilter from '../../table/NcMultiValueFilter.vue'
 import type { NcTableColumn } from '../../table/NcTableColumn'
-import DeviceArchiveMaintenanceDialog from '../../../views/devices/DeviceArchiveMaintenanceDialog.vue'
 import { useDeviceConsoleTab } from '../../../composables/useDeviceConsoleTab'
-import { notifyDeviceInventoryChanged } from '../../../workspace/device-inventory-events'
 import RelationshipEditor from './RelationshipEditor.vue'
 import InfrastructureTreeNode from './InfrastructureTreeNode.vue'
 import OrganizationAssetsDialog from './OrganizationAssetsDialog.vue'
 import OrganizationNodeDialog from './OrganizationNodeDialog.vue'
+import RailTransitBaseDataView from '../../../views/rail-transit/RailTransitBaseDataView.vue'
 import { hierarchyGroups, nodeFields, nodeLabel, uniqueDevices } from './infrastructurePresentation'
 import { getDeviceOverview } from '../../../api/deviceManagement'
 import type { DeviceOverviewResponse } from '../../../types/deviceManagement'
@@ -32,19 +32,30 @@ import {
   type InfrastructureSwitchAps,
 } from '../../../api/railInfrastructure'
 
-const props = defineProps<{ siteId: string; revisionKey?: string; initialNodeUid?: string }>()
+const props = defineProps<{
+  siteId: string
+  revisionKey?: string
+  initialNodeUid?: string
+  initialWorkspace?: 'organization' | 'base-data'
+}>()
 const router = useRouter()
 const workspace = useWorkspaceStore()
 const taskStore = useTaskStore()
 const contextMode = ref<'open' | 'compact' | 'closed'>('closed')
 const viewMode = ref<'nodes' | 'devices'>('nodes')
+const centerMode = ref<'organization' | 'base-data'>(props.initialWorkspace ?? 'organization')
+watch(() => props.initialWorkspace, (value) => {
+  centerMode.value = value ?? 'organization'
+})
 const density = ref<'compact' | 'normal' | 'comfortable'>('normal')
 const page = ref(1)
 const pageSize = ref(25)
 const sort = ref<{ prop: string; order: 'ascending' | 'descending' }>()
 const selectedRows = ref<InfrastructureDevice[]>([])
-const maintenanceTargets = ref<InfrastructureDevice[]>([])
-const maintenanceVisible = ref(false)
+const assetTargets = ref<string[]>([])
+const phaseFilters = ref<string[]>([])
+const debuggingFilters = ref<string[]>([])
+const baseDataWorkspace = ref<InstanceType<typeof RailTransitBaseDataView>>()
 const { openDeviceConsoleTab } = useDeviceConsoleTab()
 const kindFilter = ref<InfrastructureNode['kind'] | ''>('')
 const kindOptions = [
@@ -92,10 +103,25 @@ const fields = computed(() => {
 })
 const devices = computed(() => uniqueDevices((showUnassociated.value ? snapshot.value?.unassociated_devices : node.value?.devices) ?? []))
 const lineDevices = computed(() => uniqueDevices(snapshot.value?.nodes.flatMap(item => item.devices) ?? []))
+function deviceStages(item: InfrastructureDevice): string[] {
+  return item.engineering_properties?.map(property => property.construction_stage) ?? []
+}
+function deviceDebuggingStatuses(item: InfrastructureDevice): string[] {
+  return item.engineering_properties?.map(property => property.debugging_status) ?? []
+}
+function deviceStageText(item: InfrastructureDevice): string {
+  return [...new Set(deviceStages(item))].map(value => phaseLabels[value] || value).join('、') || '未指定'
+}
+function deviceDebuggingText(item: InfrastructureDevice): string {
+  const labels: Record<string, string> = { included: '是', excluded: '否', unspecified: '未指定' }
+  return [...new Set(deviceDebuggingStatuses(item))].map(value => labels[value] || value).join('、') || '未指定'
+}
 const deviceRows = computed(() => {
   const query = search.value.trim().toLocaleLowerCase()
   const scope = node.value || showUnassociated.value ? devices.value : lineDevices.value
-  return scope.filter(item => [item.name, item.device_type, item.role, item.vendor, item.primary_address].some(value => value?.toLocaleLowerCase().includes(query)))
+  return scope.filter(item => [item.name, item.device_type, item.role, item.vendor, item.primary_address].some(value => value?.toLocaleLowerCase().includes(query))
+    && (!phaseFilters.value.length || deviceStages(item).some(value => phaseFilters.value.includes(value)))
+    && (!debuggingFilters.value.length || deviceDebuggingStatuses(item).some(value => debuggingFilters.value.includes(value))))
 })
 const nodeRows = computed(() => filteredGroups.value.flatMap(group => group.items.map(item => ({
   ...item,
@@ -122,8 +148,8 @@ const deviceColumns: NcTableColumn<InfrastructureDevice>[] = [
   { key: 'vendor', label: '厂商', sortable: 'custom' },
   { key: 'device_type', label: '设备类型', sortable: 'custom' },
   { key: 'model', label: '型号', sortable: 'custom' },
-  { key: 'project_phase', label: '建设阶段', displayValue: row => phaseLabels[row.project_phase ?? ''] },
-  { key: 'work_scope_status', label: '参与收集', displayValue: row => row.work_scope_status === 'included' ? '是' : row.work_scope_status === 'excluded' ? '否' : undefined },
+  { key: 'project_phase', label: '建设阶段', displayValue: deviceStageText },
+  { key: 'work_scope_status', label: '参与调试', displayValue: deviceDebuggingText },
   { key: 'role', label: '关联关系', sortable: 'custom' },
   { key: 'actions', label: '操作', valueType: 'actions', actionLabels: ['详情', '档案', '控制台'] },
 ]
@@ -140,8 +166,8 @@ const pagedDevices = computed(() => paged(deviceRows.value))
 const listTotal = computed(() => viewMode.value === 'nodes' ? nodeRows.value.length : deviceRows.value.length)
 const canWriteOrganization = computed(() => Boolean(snapshot.value?.organization_initialized && snapshot.value.organization_writable
   && isFeatureEnabled('capability.rail_infrastructure.write')))
-const canMaintainDevices = computed(() => canWriteOrganization.value && isFeatureEnabled('capability.devices.write'))
-watch([search, kindFilter, selectedUid, showUnassociated, pageSize], () => { page.value = 1 })
+const canMaintainDevices = computed(() => canWriteOrganization.value)
+watch([search, kindFilter, selectedUid, showUnassociated, pageSize, phaseFilters, debuggingFilters], () => { page.value = 1 })
 watch([viewMode, page], () => { selectedRows.value = [] })
 watch(viewMode, () => { page.value = 1; sort.value = undefined })
 watch(listTotal, total => { page.value = Math.min(page.value, Math.max(1, Math.ceil(total / pageSize.value))) })
@@ -156,28 +182,49 @@ function openRoute(name: string, row?: InfrastructureDevice): void {
   const destination = router.resolve(row ? { name, params: { deviceId: row.device_uuid } } : { name, query: { station_id: node.value?.station?.id } })
   void workspace.openOrActivateRoute(destination.fullPath)
 }
-function openMaintenance(rows: InfrastructureDevice[]): void {
-  maintenanceTargets.value = [...rows]
-  maintenanceVisible.value = true
+function openBaseData(tab: string): void {
+  centerMode.value = 'base-data'
+  void router.replace({ query: {
+    ...router.currentRoute.value.query,
+    workspace: 'base-data',
+    tab,
+    node_uid: node.value?.uid || undefined,
+  } })
 }
-function maintenanceSaved(deviceUuids: string[]): void {
-  notifyDeviceInventoryChanged({ siteId: props.siteId, updatedDeviceUuids: deviceUuids })
+async function openOrganizationWorkspace(): Promise<void> {
+  if (baseDataWorkspace.value && !await baseDataWorkspace.value.confirmNavigation()) return
+  centerMode.value = 'organization'
+  void router.replace({ query: {
+    ...router.currentRoute.value.query,
+    workspace: undefined,
+    tab: undefined,
+  } })
+}
+function editSelectedNode(): void {
+  if (!node.value) return
+  if (node.value.kind === 'section' || node.value.station) openBaseData('stations')
+  else nodeDialog.value = 'edit'
+}
+function openMaintenance(rows: InfrastructureDevice[]): void {
+  assetTargets.value = rows.map(row => row.device_uuid)
+  assetDialog.value = 'edit'
 }
 function saveWorkbenchState(): void {
   if (snapshot.value?.site_id !== props.siteId) return
   try {
     sessionStorage.setItem(`nc:organization:${props.siteId}`, JSON.stringify({
-      selectedUid: selectedUid.value, view: viewMode.value, context: contextMode.value,
+      selectedUid: selectedUid.value, view: viewMode.value, context: contextMode.value, center: centerMode.value,
       unassociated: showUnassociated.value, search: search.value, kind: kindFilter.value,
       device: selectedDevice.value?.device_uuid, density: density.value,
     }))
   } catch { /* Storage may be unavailable in a restricted host. */ }
 }
-watch([selectedUid, viewMode, contextMode, showUnassociated, search, kindFilter, selectedDevice, density], saveWorkbenchState)
+watch([selectedUid, viewMode, centerMode, contextMode, showUnassociated, search, kindFilter, selectedDevice, density], saveWorkbenchState)
 const historyNames = computed(() => node.value?.aliases.filter(alias => alias.name.trim() && alias.name !== node.value?.name && (alias.name_type !== 'engineering' || alias.valid_to)) ?? [])
 const relationshipNode = computed(() => snapshot.value?.nodes.find(item => item.uid === relationshipNodeUid.value) || node.value)
 
 async function mayLeaveRelationship(): Promise<boolean> {
+  if (baseDataWorkspace.value && !await baseDataWorkspace.value.confirmNavigation()) return false
   if (relationshipSaving.value) return false
   if (!relationshipDirty.value) return true
   try { await ElMessageBox.confirm('放弃未保存的关系草稿？', '确认', { confirmButtonText: '确认', cancelButtonText: '取消' }); relationshipDirty.value = false; return true } catch { return false }
@@ -253,6 +300,7 @@ watch(() => [props.siteId, props.revisionKey, props.initialNodeUid, retry.value]
         selectedUid.value = restoredNode?.uid ?? ''
         showUnassociated.value = state.unassociated === true && !restoredNode
         viewMode.value = state.view === 'devices' ? 'devices' : 'nodes'
+        centerMode.value = props.initialWorkspace ?? (state.center === 'base-data' ? 'base-data' : 'organization')
         contextMode.value = state.context === 'open' || state.context === 'compact' ? state.context : 'closed'
         search.value = typeof state.search === 'string' ? state.search : ''
         kindFilter.value = kindOptions.find(([kind]) => kind === state.kind)?.[0] ?? ''
@@ -379,11 +427,16 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
       <el-button :aria-expanded="contextMode === 'open'" @click="contextMode = contextMode === 'open' ? 'closed' : 'open'">{{ t('shell.toggle_context', '上下文') }}</el-button>
         <header class="section-heading">
           <h3 class="selected-node">{{ selectedDevice ? t('infrastructure.device_context', '设备工程上下文') : showUnassociated ? '未关联设备' : node?.name ?? t('infrastructure.line_overview', '线路概览') }}</h3>
+          <el-radio-group :model-value="centerMode" aria-label="组织结构工作区">
+            <el-radio-button value="organization" @click="openOrganizationWorkspace">组织与设备</el-radio-button>
+            <el-radio-button value="base-data" @click="openBaseData(String(router.currentRoute.value.query.tab || 'overview'))">基础资料</el-radio-button>
+          </el-radio-group>
           <el-button v-if="node?.station && isFeatureEnabled('capability.rail_transit.wireless_dashboard')" link type="primary" @click="openRoute('rail-transit-wireless-dashboard')">{{ t('engineering.wireless', '无线看板') }}</el-button>
           <template v-if="canWriteOrganization">
             <div>
-              <el-button size="small" @click="nodeDialog = 'add'">新增组织</el-button>
-              <el-button v-if="node?.source === 'engineering' && node.kind !== 'train' && node.kind !== 'section'" size="small" @click="nodeDialog = 'edit'">编辑组织</el-button>
+              <el-button size="small" @click="nodeDialog = 'add'">新增控制中心</el-button>
+              <el-button size="small" @click="openBaseData('stations')">新增站点/场段</el-button>
+              <el-button v-if="node" size="small" @click="editSelectedNode">编辑组织</el-button>
               <el-button size="small" @click="assetDialog = 'add'">添加现有设备</el-button>
               <el-button size="small" @click="assetDialog = 'edit'">编辑设备</el-button>
             </div>
@@ -395,7 +448,7 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
       <nav class="workbench-column organization" aria-label="组织结构树">
         <header class="navigation-heading">
           <strong>组织结构导航</strong>
-          <el-button v-if="canWriteOrganization" size="small" aria-label="新增组织" @click="nodeDialog = 'add'">+</el-button>
+          <el-button v-if="canWriteOrganization" size="small" aria-label="新增站点或场段" @click="openBaseData('stations')">+</el-button>
         </header>
         <button class="tree-root" type="button" :aria-pressed="!node && !showUnassociated" @click="selectNode()">{{ snapshot?.line_name || t('infrastructure.line_overview', '线路概览') }}</button>
         <details v-for="group in filteredGroups" :key="group.name" open>
@@ -408,7 +461,8 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
           @click="selectNode('', true)">未关联设备 <span v-if="snapshot.unassociated_device_count">{{ snapshot.unassociated_device_count }}</span></button>
       </nav>
 
-      <main class="organization-main" :class="'density-' + density">
+      <main class="organization-main" :class="['density-' + density, { 'base-data-main': centerMode === 'base-data' }]">
+        <template v-if="centerMode === 'organization'">
         <div v-if="snapshot" class="overview-cards">
           <button type="button" @click="selectNode(); viewMode = 'devices'; kindFilter = ''"><span>线路设备</span><strong>{{ lineDevices.length }}</strong></button>
           <button type="button" @click="kindFilter = 'station'; viewMode = 'nodes'"><span>车站</span><strong>{{ stationCount }}</strong></button>
@@ -426,6 +480,14 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
             <el-option value="normal" label="标准" />
             <el-option value="comfortable" label="舒展" />
           </el-select>
+          <NcMultiValueFilter v-if="viewMode === 'devices'" v-model="phaseFilters"
+            :options="['phase_1','phase_2','phase_3','other','unspecified']"
+            :labels="{ phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' }"
+            placeholder="全部建设阶段" />
+          <NcMultiValueFilter v-if="viewMode === 'devices'" v-model="debuggingFilters"
+            :options="['included','excluded','unspecified']"
+            :labels="{ included: '参与调试', excluded: '不参与调试', unspecified: '未指定' }"
+            placeholder="全部调试状态" />
           <el-button v-if="viewMode === 'devices' && canMaintainDevices && selectedRows.length" @click="openMaintenance(selectedRows)">
             批量设置（{{ selectedRows.length }}）
           </el-button>
@@ -453,6 +515,10 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
         </div>
         <el-pagination v-model:current-page="page" v-model:page-size="pageSize" :page-sizes="[25, 50, 100]"
           :total="listTotal" layout="total, sizes, prev, pager, next" />
+        </template>
+        <RailTransitBaseDataView v-else ref="baseDataWorkspace" embedded :context-node-uid="node?.uid || ''"
+          :context-node-name="node?.name || ''" :context-node-code="node?.code || ''"
+          :context-node-kind="node?.kind || ''" />
       </main>
 
       <ContextPanel v-model:mode="contextMode" class="organization-context"
@@ -464,6 +530,12 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
           <dl class="node-facts">
             <div v-for="field in fields" :key="field.label"><dt>{{ t(`infrastructure.field.${field.label}`, field.label) }}</dt><dd><template v-if="node.kind === 'train' && field.label.startsWith('MR-') && devices.some(device => device.role === field.label)"><button v-for="device in devices.filter(device => device.role === field.label)" :key="device.device_uuid" class="device-link" type="button" @click="selectDevice(device)">{{ device.name }}</button></template><template v-else>{{ t(`infrastructure.value.${field.value}`, field.value) }}</template></dd></div>
           </dl>
+          <div class="business-links">
+            <el-button v-if="node.kind === 'station' || node.kind === 'depot' || node.kind === 'parking_yard' || node.kind === 'section'" size="small" @click="openBaseData('stations')">站点与区间</el-button>
+            <el-button v-if="node.kind === 'station' || node.kind === 'depot' || node.kind === 'parking_yard' || node.kind === 'section'" size="small" @click="openBaseData('trackside-ap')">轨旁 AP</el-button>
+            <el-button v-if="node.kind === 'station' || node.kind === 'depot' || node.kind === 'parking_yard'" size="small" @click="openBaseData('trackside-ap-planning')">AP 规划</el-button>
+            <el-button size="small" @click="openBaseData('quality')">质量检查</el-button>
+          </div>
           <p v-if="['station','depot','parking_yard'].includes(node.kind)" class="empty-state">{{ t('infrastructure.switch_ap', '交换机关联 AP') }} · {{ nodeApLoading ? t('infrastructure.querying', '查询中') : nodeApFailed ? t('infrastructure.query_failed', '查询失败') : nodeApCount ?? t('infrastructure.count_unconfirmed', '数量未确认') }}</p>
           <details v-if="historyNames.length" class="node-section name-history">
             <summary>{{ t('infrastructure.name_history', '名称历史') }}</summary>
@@ -478,8 +550,8 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
           <p v-if="deviceQueryFailed" class="empty-state">{{ t('infrastructure.device_query_failed', '设备工程信息查询失败') }}</p>
           <dl class="node-facts">
             <div v-if="selectedDevice.primary_address"><dt>管理 IP</dt><dd>{{ selectedDevice.primary_address }}</dd></div>
-            <div v-if="selectedDevice.project_phase"><dt>建设阶段</dt><dd>{{ phaseLabels[selectedDevice.project_phase] }}</dd></div>
-            <div v-if="selectedDevice.work_scope_status"><dt>参与收集</dt><dd>{{ selectedDevice.work_scope_status === 'included' ? '是' : '否' }}</dd></div>
+            <div><dt>建设阶段</dt><dd>{{ deviceStageText(selectedDevice) }}</dd></div>
+            <div><dt>参与调试</dt><dd>{{ deviceDebuggingText(selectedDevice) }}</dd></div>
             <div v-if="deviceOverview?.model"><dt>{{ t('infrastructure.model', '设备型号') }}</dt><dd>{{ deviceOverview.model }}</dd></div>
             <div v-if="node"><dt>{{ t('infrastructure.owner', '工程节点') }}</dt><dd>{{ node.name }}</dd></div>
             <div v-if="deviceOverview?.engineering_context?.physical_location"><dt>{{ t('infrastructure.location', '安装位置') }}</dt><dd>{{ deviceOverview.engineering_context.physical_location }}</dd></div>
@@ -510,7 +582,9 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
           <div><dt>列车</dt><dd>{{ trainCount }}</dd></div>
         </dl>
         <section v-if="selectedDevice?.device_role === 'switch' && isFeatureEnabled('module.trackside_ap')" class="node-section" aria-label="交换机下挂 AP">
-          <h4>{{ t('infrastructure.switch_ap', '交换机关联 AP') }} <span v-if="aps && !aps.partial_data && !aps.unavailable_sources?.length">{{ aps.total }}</span></h4>
+          <h4>{{ t('infrastructure.switch_ap', '交换机关联 AP') }} <span v-if="aps && !aps.partial_data && !aps.unavailable_sources?.length">{{ aps.total }}</span>
+            <el-button link type="primary" @click="openBaseData('trackside-ap')">基础资料</el-button>
+          </h4>
           <p v-if="apLoading" class="empty-state">正在读取 LLDP 与 AP Identity</p>
           <p v-else-if="apUnavailable" class="empty-state">当前关联数据不可用</p>
           <p v-else-if="aps?.partial_data || aps?.unavailable_sources?.length" class="empty-state">{{ t('infrastructure.ap_partial', '关联查询不完整，数量未确认') }}</p>
@@ -545,14 +619,11 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
       </ContextPanel>
     </div>
     <OrganizationAssetsDialog v-if="assetDialog && snapshot" :key="siteId" :site-id="siteId" :nodes="snapshot.nodes"
-      :current-uid="node?.uid ?? ''" :add="assetDialog === 'add'" @close="assetDialog = undefined"
-      @saved="assetDialog = undefined; retry++" />
+      :current-uid="node?.uid ?? ''" :add="assetDialog === 'add'" :initial-device-uuids="assetTargets"
+      @close="assetDialog = undefined; assetTargets = []" @saved="assetDialog = undefined; assetTargets = []; retry++" />
     <OrganizationNodeDialog v-if="nodeDialog && snapshot" :key="siteId" :site-id="siteId" :nodes="snapshot.nodes"
       :current="node" :editing="nodeDialog === 'edit'" @close="nodeDialog = undefined"
       @saved="uid => { nodeDialog = undefined; void selectNode(uid); retry++ }" />
-    <DeviceArchiveMaintenanceDialog :key="siteId" v-model="maintenanceVisible" mode="batch" group="engineering" engineering-only
-      :device-uuids="maintenanceTargets.map(row => row.device_uuid)" :selected-devices="maintenanceTargets" :categories="[]" :vendors="[]"
-      @saved="maintenanceSaved" />
   </section>
 </template>
 
@@ -578,6 +649,8 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
 .organization, .organization-main { background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-radius: 8px; }
 .navigation-heading, .list-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .organization-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; gap: var(--nc-space-2); padding: var(--nc-space-3); }
+.organization-main.base-data-main { padding-bottom: 0; }
+.organization-main.base-data-main > .rail-base-data { flex: 1; }
 .organization-table { flex: 1; min-height: 0; }
 .organization-context { position: absolute; top: 0; right: 0; bottom: 0; z-index: 3; width: min(420px, 100%); box-shadow: var(--nc-shadow-sidebar); }
 .organization-context.compact { width: 48px; }
@@ -610,6 +683,7 @@ button[aria-pressed="true"] { color: var(--el-color-primary); }
 .node-facts dd { margin: 0; overflow-wrap: anywhere; }
 .node-section { border-top: 1px solid var(--nc-border); padding-top: 10px; margin-top: 12px; }
 .node-section h4 { font-size: 14px; margin: 0 0 8px; }
+.business-links { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
 .device-links, .ap-links { list-style: none; padding: 0; margin: 0; }
 .ap-links li { padding: 6px 0; }
 .device-content { display: flex; flex-direction: column; overflow: hidden; }

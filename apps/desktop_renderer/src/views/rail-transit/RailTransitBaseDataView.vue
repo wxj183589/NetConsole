@@ -46,7 +46,6 @@ import type {
   MergeFieldDecision,
   MergeFieldDiff,
   MergePlanItem,
-  Relation,
   RailTransitSummary,
   Section,
   SectionGenerationPreviewItem,
@@ -59,7 +58,6 @@ import type {
   StationTemplatePreviewRow,
   TracksideAp,
   TracksideApLocationClass,
-  Train,
   VehicleMr,
 } from '../../types/railTransitBaseData'
 import type { TracksideApPlanRow } from '../../types/tracksideApBusiness'
@@ -76,6 +74,19 @@ import {
   type StationFieldDiff,
 } from './stationConflictDraft'
 
+const props = withDefaults(defineProps<{
+  embedded?: boolean
+  contextNodeUid?: string
+  contextNodeName?: string
+  contextNodeCode?: string
+  contextNodeKind?: string
+}>(), {
+  embedded: false,
+  contextNodeUid: '',
+  contextNodeName: '',
+  contextNodeCode: '',
+  contextNodeKind: '',
+})
 const store = useRailTransitBaseDataStore()
 const route = useRoute()
 const router = useRouter()
@@ -87,7 +98,7 @@ const apBaseTaskTypes = new Set([
   'web_export_trackside_ap_base_xlsx',
   'web_export_trackside_ap_rename_commands',
 ])
-type EditableSubPage = Exclude<BaseDataEditScope, 'all'>
+type EditableSubPage = Exclude<BaseDataEditScope, 'all' | 'vehicles'>
 type DraftState = 'VIEW' | 'EDITING' | 'DIRTY' | 'VALIDATING' | 'SAVING' | 'SAVE_FAILED' | 'READ_ONLY'
 interface BaseDataDraft {
   metadata: {
@@ -142,7 +153,7 @@ interface SubPageEditContext {
   readOnlyReason: string
   revisionConflict: boolean
 }
-const editableSubPages: EditableSubPage[] = ['overview', 'stations', 'trackside_ap', 'trackside_ap_planning', 'vehicles']
+const editableSubPages: EditableSubPage[] = ['overview', 'stations', 'trackside_ap', 'trackside_ap_planning']
 function createSubPageContext(): SubPageEditContext {
   return {
     state: 'VIEW', snapshot: null, draft: null, baseRevision: '', pendingChanges: {},
@@ -155,25 +166,48 @@ const subPageEditContexts = reactive<Record<EditableSubPage, SubPageEditContext>
   stations: createSubPageContext(),
   trackside_ap: createSubPageContext(),
   trackside_ap_planning: createSubPageContext(),
-  vehicles: createSubPageContext(),
 })
 const draftLoadPromises: Partial<Record<EditableSubPage, Promise<void>>> = {}
 const editApPage = ref(1)
 const editApPageSize = ref(50)
-const editMrPage = ref(1)
-const editMrPageSize = ref(50)
-const allowedTabs = new Set(['overview', 'stations', 'trackside-ap', 'trackside-ap-planning', 'trains', 'quality', 'import-preview', 'import-audit', 'relations'])
+const allowedTabs = new Set(['overview', 'stations', 'trackside-ap', 'trackside-ap-planning', 'quality', 'import-preview', 'import-audit'])
 const activeTab = computed({
   get: () => allowedTabs.has(String(route.query.tab || '')) ? String(route.query.tab) : 'overview',
   set: (value: string) => { void router.replace({ query: { ...route.query, tab: value } }) },
 })
+const contextCanFilter = computed(() => Boolean(props.contextNodeName) && (
+  activeTab.value === 'trackside-ap' || activeTab.value === 'quality'
+))
+
+function openOrganization(nodeUid = props.contextNodeUid): void {
+  void router.push({
+    name: 'rail-transit-infrastructure',
+    query: {
+      workspace: props.embedded ? undefined : 'base-data',
+      tab: activeTab.value,
+      node_uid: nodeUid || undefined,
+    },
+  })
+}
+
+function applyOrganizationContextFilter(): void {
+  const label = props.contextNodeName.trim()
+  if (!label) return
+  if (activeTab.value === 'trackside-ap') {
+    if (props.contextNodeKind === 'section') store.apFilters.section = label
+    else store.apFilters.station = label
+    store.applyApFilters()
+  } else if (activeTab.value === 'quality') {
+    store.issueFilters.query = label
+    store.applyIssueFilters()
+  }
+}
 function editScopeForTab(tab: string): EditableSubPage | null {
   return ({
     overview: 'overview',
     stations: 'stations',
     'trackside-ap': 'trackside_ap',
     'trackside-ap-planning': 'trackside_ap_planning',
-    trains: 'vehicles',
   } as Record<string, EditableSubPage>)[tab] || null
 }
 const activeEditScope = computed(() => editScopeForTab(activeTab.value))
@@ -238,15 +272,9 @@ const sectionRows = computed(() => currentPageDraft.value?.sections ?? store.sec
 const apRows = computed(() => currentPageDraft.value
   ? pageRows(sortTracksideAps(currentPageDraft.value.aps, stationRows.value), editApPage.value, editApPageSize.value)
   : store.aps)
-const mrRows = computed(() => currentPageDraft.value
-  ? pageRows(currentPageDraft.value.mrs, editMrPage.value, editMrPageSize.value)
-  : store.mrs)
 const apPageTotal = computed(() => currentPageDraft.value?.aps.length ?? store.apTotal)
 const apPageCurrent = computed(() => currentPageDraft.value ? editApPage.value : store.apFilters.page)
 const apPageSize = computed(() => currentPageDraft.value ? editApPageSize.value : store.apFilters.page_size)
-const mrPageTotal = computed(() => currentPageDraft.value?.mrs.length ?? store.mrTotal)
-const mrPageCurrent = computed(() => currentPageDraft.value ? editMrPage.value : store.mrFilters.page)
-const mrPageSize = computed(() => currentPageDraft.value ? editMrPageSize.value : store.mrFilters.page_size)
 const planningRows = computed(() => sortTracksideApPlanRows(
   currentPageDraft.value?.tracksideApPlans ?? store.tracksideApPlans,
   stationRows.value,
@@ -260,7 +288,6 @@ const dirtyScopeCount = computed(() => editableSubPages.filter((scope) => pageIs
 const anySaving = computed(() => editableSubPages.some((scope) => ['VALIDATING', 'SAVING'].includes(subPageEditContexts[scope].state)))
 const writeDeniedReason = computed(() => activeEditContext.value?.readOnlyReason || store.editSession?.write_denial_reason || '')
 const locationTab = ref('stations')
-const vehicleTab = ref('trains')
 const previewFilter = ref('all')
 const stationSourceDialogVisible = ref(false)
 const stationSourcePlanningMode = computed(() => activeEditScope.value === 'trackside_ap_planning')
@@ -305,20 +332,6 @@ function changeApPageSize(pageSize: number): void {
   store.applyApFilters()
 }
 
-function changeMrPage(page: number): void {
-  if (editingDraft.value) editMrPage.value = page
-  else store.setMrPage(page)
-}
-
-function changeMrPageSize(pageSize: number): void {
-  if (editingDraft.value) {
-    editMrPageSize.value = pageSize
-    editMrPage.value = 1
-    return
-  }
-  store.mrFilters.page_size = pageSize
-  store.applyMrFilters()
-}
 const stationDeletePreflightLoading = ref(false)
 const revisionConflictLoading = ref(false)
 const stationConflictDrawerVisible = ref(false)
@@ -486,13 +499,10 @@ const summaryCards = computed(() => [
   ['来源失效', summaryMetric(store.summary?.source_stale_count), 'warning'],
   ['区间', summaryMetric(store.summary?.section_count), 'normal'],
   ['轨旁 AP', summaryMetric(store.summary?.ap_count), 'normal'],
-  ['列车', summaryMetric(store.summary?.train_count), 'normal'],
-  ['车载 MR', summaryMetric(store.summary?.mr_count), 'normal'],
   ['缺失位置 AP', summaryMetric(store.summary?.missing_location_ap_count), 'warning'],
   ['无效里程', summaryMetric(store.summary?.invalid_mileage_count), 'danger'],
   ['重复 AP MAC', summaryMetric(store.summary?.duplicate_ap_mac_count), 'danger'],
   ['重复静态 IP', summaryMetric(store.summary?.duplicate_static_ip_count), 'danger'],
-  ['未关联列车 MR', summaryMetric(store.summary?.unbound_mr_count), 'warning'],
 ])
 
 const stationColumns: NcTableColumn<Station>[] = [
@@ -547,7 +557,6 @@ const apBaseColumns: NcTableColumn<TracksideAp>[] = [
   { key: 'station', label: '归属站点', minWidth: 190, displayValue: (row) => display(row.station || String(row.base_metadata?.station_name || '')) },
   { key: 'uplink_switch', label: '接入交换机', minWidth: 150, displayValue: (row) => display(row.uplink_switch) },
   { key: 'uplink_port', label: '接入端口', minWidth: 125, displayValue: (row) => display(row.uplink_port) },
-  { key: 'build_phase', label: '建设阶段', width: 100, displayValue: (row) => display(row.build_phase) },
   { key: 'location_class', label: '位置类型', valueType: 'status', minWidth: 135, displayValue: (row) => apLocationLabel(row) },
   { key: 'lldp_suggested_station_id', label: 'LLDP 建议站点', minWidth: 210, visible: false },
   { key: 'point_code', label: '点位编号', minWidth: 120, visible: false, displayValue: (row) => display(row.point_code) },
@@ -562,32 +571,6 @@ const apColumns = computed<NcTableColumn<TracksideAp>[]>(() => [
   ...(editing.value ? [{ key: 'selection', label: '选择', type: 'selection', width: 48, hideable: false } as NcTableColumn<TracksideAp>] : []),
   ...apBaseColumns,
 ])
-const trainColumns: NcTableColumn<Train>[] = [
-  { key: 'train_no', label: '列车编号', minWidth: 120 },
-  { key: 'name', label: '列车名称', valueType: 'name', minWidth: 150 },
-  { key: 'mr_count', label: 'MR 数量', valueType: 'number', width: 100 },
-  { key: 'mr_position_codes', label: 'MR 端位代码', minWidth: 130, displayValue: (row) => row.mr_position_codes.join(' / ') || '--' },
-  { key: 'latest_mesh_status', label: '最近 Mesh-Link', valueType: 'status', width: 140 },
-  { key: 'latest_session_id', label: '最近 Online MR', minWidth: 210, displayValue: (row) => display(row.latest_session_id) },
-  { key: 'issues', label: '问题', valueType: 'number', width: 90, displayValue: (row) => row.issue_count || '--' },
-]
-const mrColumns: NcTableColumn<VehicleMr>[] = [
-  { key: 'name', label: 'MR 名称', valueType: 'name', minWidth: 170 },
-  { key: 'device_id', label: '设备 ID', valueType: 'number', width: 100 },
-  { key: 'train_id', label: '所属列车', minWidth: 120 },
-  { key: 'mr_position_code', label: 'MR 端位代码', width: 110, displayValue: (row) => row.mr_position_code === 'unknown' ? '--' : row.mr_position_code },
-  { key: 'physical_end', label: '物理安装位置', minWidth: 130, displayValue: (row) => physicalEndLabel(row.physical_end) },
-  { key: 'car_number', label: '车厢号', valueType: 'number', width: 90, displayValue: (row) => row.car_number ?? '--' },
-  { key: 'management_ip', label: '管理 IP', valueType: 'ip', minWidth: 125 },
-  { key: 'backup_management_ip', label: '备用 IP', minWidth: 130 },
-  { key: 'backup_monitoring_strategy', label: '备用监测策略', minWidth: 170 },
-  { key: 'mac', label: 'MAC', valueType: 'mac', minWidth: 150, displayValue: (row) => display(row.mac) },
-  { key: 'connection', label: '协议 / 端口', minWidth: 120, displayValue: (row) => `${display(row.protocol)} / ${display(row.port)}` },
-  { key: 'mesh_status', label: 'Mesh-Link', valueType: 'status', width: 120 },
-  { key: 'mesh_related_name', label: '当前轨旁 AP', minWidth: 160, displayValue: (row) => display(row.runtime.mesh_related_name) },
-  { key: 'remark', label: '备注', valueType: 'description', minWidth: 180, alignmentReason: 'long-text', displayValue: (row) => display(row.remark) },
-  { key: 'actions', label: '跳转', valueType: 'actions', width: 190, hideable: false },
-]
 const issueGroupColumns: NcTableColumn<DataQualityEntityGroup>[] = [
   { key: 'expand', label: '', type: 'expand', width: 48, hideable: false },
   { key: 'status', label: '状态', valueType: 'status', width: 110 },
@@ -702,19 +685,10 @@ const changeColumns: NcTableColumn<ImportChange>[] = [
   { key: 'new_value', label: '新值', align: 'left', alignmentReason: 'long-text', minWidth: 160, displayValue: (row) => display(row.new_value) },
   { key: 'confirmation_method', label: '确认方式', width: 140 },
 ]
-const relationColumns: NcTableColumn<Relation>[] = [
-  { key: 'train_no', label: '列车', width: 100 },
-  { key: 'mr_name', label: '车载 MR', valueType: 'name', minWidth: 170 },
-  { key: 'ap_name', label: '当前轨旁 AP', valueType: 'name', minWidth: 180 },
-  { key: 'station', label: '站点', minWidth: 140, displayValue: (row) => display(row.station) },
-  { key: 'section', label: '区间', minWidth: 180, displayValue: (row) => display(row.section) },
-  { key: 'status', label: '状态', valueType: 'status', width: 110 },
-  { key: 'updated_at', label: '最近更新', valueType: 'datetime', minWidth: 180 },
-]
-
 const stationEditColumns = computed<NcTableColumn<Station>[]>(() => [
   ...(editing.value ? [{ key: 'selection', label: '选择', type: 'selection', width: 48, hideable: false } as NcTableColumn<Station>] : []),
   ...stationColumns,
+  ...(!props.embedded && !editing.value ? [{ key: 'organization_context', label: '组织', valueType: 'actions', width: 90, fixed: 'right', hideable: false } as NcTableColumn<Station>] : []),
   ...(editing.value ? [{ key: 'edit_actions', label: '操作', valueType: 'actions', width: 90, fixed: 'right', hideable: false } as NcTableColumn<Station>] : []),
 ])
 const sectionEditColumns = computed<NcTableColumn<Section>[]>(() => [
@@ -824,7 +798,6 @@ function resetDraftContext(scope: EditableSubPage, canWrite: boolean, denialReas
   context.readOnlyReason = canWrite ? '' : (denialReason || '当前局点只读')
   context.state = canWrite ? 'VIEW' : 'READ_ONLY'
   if (scope === 'trackside_ap') editApPage.value = 1
-  if (scope === 'vehicles') editMrPage.value = 1
   if (scope === 'stations') clearStationSelection()
 }
 
@@ -840,7 +813,6 @@ function establishDraftSession(scope: EditableSubPage, snapshot: BaseDataEditSna
   context.readOnlyReason = ''
   context.state = 'EDITING'
   if (scope === 'trackside_ap') editApPage.value = 1
-  if (scope === 'vehicles') editMrPage.value = 1
 }
 
 async function ensureDraftSession(scope: EditableSubPage): Promise<void> {
@@ -904,6 +876,8 @@ async function resolveDirtyBeforeLeaving(): Promise<boolean> {
   return false
 }
 
+defineExpose({ confirmNavigation: resolveDirtyBeforeLeaving })
+
 function discardChanges(scope: EditableSubPage): void {
   resetDraftContext(scope, Boolean(store.editSession?.can_write), store.editSession?.write_denial_reason)
 }
@@ -913,7 +887,6 @@ async function refreshScopeData(scope: EditableSubPage): Promise<void> {
   else if (scope === 'stations') await store.refreshStationBaseData()
   else if (scope === 'trackside_ap') await store.refreshTracksideApBaseData()
   else if (scope === 'trackside_ap_planning') await store.refreshTracksideApPlanningData()
-  else await store.refreshVehicleBaseData()
 }
 
 async function refreshPage(scope: EditableSubPage = activeEditScope.value!): Promise<void> {
@@ -1205,8 +1178,6 @@ function handleSectionKindChange(row: Section): void {
   markSectionField(row, 'section_kind')
 }
 function markAp(row: TracksideAp): void { recordChange('trackside_ap', row.id, apValues(row)) }
-function markMr(row: VehicleMr): void { recordChange('vehicle_mr', row.id, mrValues(row)) }
-
 function recordChange(entityType: BaseDataChange['entity_type'], entityId: string, values: Record<string, unknown>): void {
   if (!editing.value) return
   clearFieldErrors(entityType, entityId)
@@ -2891,16 +2862,6 @@ function openApAc(ap: TracksideAp): void {
   }
   router.push({ name: 'ac-fit-aps', query: { ac_id: ap.runtime.fit_ap_ac_id || undefined, ap: ap.runtime.fit_ap_id } })
 }
-function openMrMesh(mr: VehicleMr): void {
-  router.push({ path: '/rail-transit/ground-unattended', query: { query: mr.name } })
-}
-function openMrSession(mr: VehicleMr): void {
-  if (mr.runtime.latest_session_id && isFeatureEnabled('module.online_mr_analysis')) {
-    router.push({ name: 'online-mr-analysis', query: { session_id: mr.runtime.latest_session_id } })
-  } else {
-    router.push({ name: 'online-mr-realtime', query: { device_id: mr.id } })
-  }
-}
 function issueType(value: string): 'danger' | 'warning' | 'info' {
   return value === 'error' ? 'danger' : value === 'warning' ? 'warning' : 'info'
 }
@@ -2923,7 +2884,7 @@ function stateType(value: string): 'success' | 'danger' | 'warning' | 'info' {
   return 'info'
 }
 function display(value: unknown): string { return value === null || value === undefined || value === '' ? '--' : String(value) }
-function physicalEndLabel(value: VehicleMr['physical_end'] | RailTransitSummary['increasing_direction_leading_end']): string {
+function physicalEndLabel(value: RailTransitSummary['increasing_direction_leading_end']): string {
   return value === 'car_1_end' ? '1车厢端' : value === 'car_6_end' ? '6车厢端' : '未设置'
 }
 function cloneDto<T>(value: T): T { return JSON.parse(JSON.stringify(value)) as T }
@@ -3085,12 +3046,17 @@ function sectionSourceLabel(row: Section): string {
 </script>
 
 <template>
-  <section class="rail-base-data" v-loading="store.loading">
-    <div class="page-toolbar">
+  <section class="rail-base-data" :class="{ embedded }" v-loading="store.loading">
+    <div v-if="!embedded" class="page-toolbar">
       <div>
         <h2>{{ t('base_data.title', '轨道交通基础资料') }}</h2>
         <p>{{ store.summary?.site_name || '当前局点' }} · {{ store.summary?.line_name || '线路未填写' }} · {{ store.summary?.project_type || '项目类型未填写' }}</p>
       </div>
+    </div>
+    <div v-else class="embedded-context" data-testid="organization-base-data-workspace">
+      <span>统一基础资料工作区</span>
+      <strong v-if="contextNodeName">{{ contextNodeCode ? `${contextNodeCode} ` : '' }}{{ contextNodeName }}</strong>
+      <el-button v-if="contextCanFilter" link type="primary" @click="applyOrganizationContextFilter">按当前组织筛选</el-button>
     </div>
     <el-alert
       v-if="store.error"
@@ -3330,6 +3296,7 @@ function sectionSourceLabel(row: Section): string {
               </div>
               <el-alert v-if="stationRows.length === 0 && sectionRows.length === 0" title="当前局点尚未配置站点与区间，可从设备管理重新生成或手动新增。" type="info" :closable="false" show-icon />
               <NcDataTable ref="stationTable" table-id="rail-base-stations" route-key="/rail-transit/base-data" :data="stationRows" :columns="stationEditColumns" row-key="id" height="calc(100vh - 410px)" empty-text="当前局点尚未配置站点与区间，可从设备管理重新生成或手动新增。" @selection-change="handleStationSelection">
+                <template #cell-organization_context="{ row }"><el-button link type="primary" @click="openOrganization(row.node_uid)">定位</el-button></template>
                 <template #cell-sort_order="{ row }"><el-input-number v-if="canEditRow('station', row.id) && row.participates_in_direction" v-model="row.sort_order" :min="0" controls-position="right" @change="markStation(row)" /><span v-else>{{ row.sort_order ?? '--' }}</span></template>
                 <template #cell-name="{ row }"><el-input v-if="canEditRow('station', row.id)" v-model="row.name" :class="{ 'field-error': fieldError('station', row.id, 'name') }" @input="markStation(row)" /><span v-else>{{ display(row.name) }}</span></template>
                 <template #cell-code="{ row }"><el-input v-if="canEditRow('station', row.id)" v-model="row.code" :class="{ 'field-error': fieldError('station', row.id, 'code') }" @input="markStation(row)" /><span v-else>{{ display(row.code) }}</span></template>
@@ -3481,7 +3448,6 @@ function sectionSourceLabel(row: Section): string {
             <el-input v-model="store.apFilters.station" clearable placeholder="归属站点" />
             <el-input v-model="store.apFilters.uplink_switch" clearable placeholder="接入交换机" />
             <el-input v-model="store.apFilters.uplink_port" clearable placeholder="接入端口" />
-            <el-input v-model="store.apFilters.build_phase" clearable placeholder="建设阶段" />
             <el-select v-model="store.apFilters.location_class" clearable placeholder="位置类型" style="width: 130px">
               <el-option v-for="option in apLocationOptions" :key="option.value" :label="option.label" :value="option.value" />
             </el-select>
@@ -3504,7 +3470,6 @@ function sectionSourceLabel(row: Section): string {
             <template #cell-station="{ row }"><div class="ap-station-cell"><template v-if="canEditRow('trackside_ap', row.id) && row.station_relation_status === 'resolved'"><el-select :model-value="row.station_id" filterable @change="handleApStationChange(row, String($event))"><el-option v-for="station in stationRows" :key="station.id" :label="station.name" :value="station.id" /></el-select></template><span v-else>{{ display(row.station || String(row.base_metadata?.station_name || '')) }}</span><el-tag v-if="row.station_relation_status === 'missing'" type="warning">未匹配正式站点</el-tag><el-tag v-else-if="row.station_relation_status === 'ambiguous'" type="danger">多个正式站点候选，请确认</el-tag><el-tag v-else-if="row.station_relation_status === 'stale'" type="danger">正式站点已失效</el-tag><el-select v-if="canEditRow('trackside_ap', row.id) && row.station_relation_status !== 'resolved'" :model-value="row.station_id || undefined" filterable placeholder="确认正式站点" @change="handleApStationChange(row, String($event || ''))"><el-option v-for="station in stationRows" :key="station.id" :label="station.name" :value="station.id" /></el-select><el-button v-if="canEditRow('trackside_ap', row.id) && row.station_relation_status !== 'resolved'" link type="primary" @click="goToStationMaintenance">站点维护</el-button></div></template>
             <template #cell-uplink_switch="{ row }"><el-input v-if="canEditRow('trackside_ap', row.id)" v-model="row.uplink_switch" placeholder="接入交换机" @input="markAp(row)" /><span v-else>{{ display(row.uplink_switch) }}</span></template>
             <template #cell-uplink_port="{ row }"><el-input v-if="canEditRow('trackside_ap', row.id)" v-model="row.uplink_port" placeholder="接入端口" @input="markAp(row)" /><span v-else>{{ display(row.uplink_port) }}</span></template>
-            <template #cell-build_phase="{ row }"><el-input v-if="canEditRow('trackside_ap', row.id)" v-model="row.build_phase" placeholder="一期 / 二期" @input="markAp(row)" /><span v-else>{{ display(row.build_phase) }}</span></template>
             <template #cell-section="{ row }"><el-select v-if="canEditRow('trackside_ap', row.id)" :model-value="row.section_id" filterable @change="handleApSectionChange(row, String($event))"><el-option v-for="section in sectionRows" :key="section.id" :label="section.name" :value="section.id" /></el-select><span v-else>{{ display(row.section) }}</span></template>
             <template #cell-lldp_suggested_station_id="{ row }"><el-tooltip v-if="row.lldp_suggestion_status !== 'none'" :content="`${row.lldp_suggestion_switch_name || row.lldp_suggestion_switch_device_id} / ${row.lldp_suggestion_interface} / ${row.lldp_observed_neighbor_mac} / ${row.lldp_observed_at}`"><span><el-tag :type="row.lldp_suggestion_status === 'suggested' ? 'success' : 'warning'">{{ row.lldp_suggestion_status === 'suggested' ? (row.lldp_suggested_station_name || row.lldp_suggested_station_id) : '多个站点证据' }}</el-tag><el-button v-if="editing && row.lldp_suggestion_status === 'suggested' && row.station_id !== row.lldp_suggested_station_id" link type="primary" :disabled="!canEditRow('trackside_ap', row.id)" @click="applyLldpStationSuggestion(row)">应用到草稿</el-button></span></el-tooltip><span v-else>--</span></template>
             <template #cell-location_class="{ row }"><el-select v-if="canEditRow('trackside_ap', row.id)" :model-value="row.location_class" @change="setApLocationClass(row, $event as TracksideApLocationClass)"><el-option v-for="option in apLocationOptions" :key="option.value" :label="option.label" :value="option.value" /></el-select><el-tag v-else :type="row.location_class_conflict ? 'danger' : row.location_class === 'MAINLINE' ? 'success' : 'warning'">{{ apLocationLabel(row) }}</el-tag></template>
@@ -3512,10 +3477,6 @@ function sectionSourceLabel(row: Section): string {
             <template #cell-mileage="{ row }"><el-input v-if="canEditRow('trackside_ap', row.id)" v-model="row.mileage.raw" @input="markAp(row)" /><span v-else>{{ row.mileage.normalized || row.mileage.raw || '--' }}</span></template>
             <template #cell-direction="{ row }"><el-input v-if="canEditRow('trackside_ap', row.id)" v-model="row.direction" @input="markAp(row)" /><span v-else>{{ display(row.direction) }}</span></template>
             <template #cell-remark="{ row }"><el-input v-if="canEditRow('trackside_ap', row.id)" v-model="row.remark" @input="markAp(row)" /><span v-else>{{ display(row.remark) }}</span></template>
-            <template #cell-fit_ap_status="{ row }"><el-tag :type="stateType(row.runtime.fit_ap_status)">{{ row.runtime.fit_ap_status }}</el-tag></template>
-            <template #cell-ap_rx_power="{ row }"><span>{{ display(row.runtime.ap_rx_power) }}</span></template>
-            <template #cell-device_optical_status="{ row }"><el-tag :type="stateType(row.runtime.device_optical_status || 'no_data')">{{ row.runtime.device_optical_status || 'no_data' }}</el-tag></template>
-            <template #cell-optical_status="{ row }"><el-tooltip :content="row.runtime.business_reason || '无业务判定结果'"><el-tag :type="stateType(row.runtime.business_optical_status || row.runtime.optical_status)">{{ row.runtime.business_optical_status || row.runtime.optical_status }}</el-tag></el-tooltip></template>
             <template #cell-issues="{ row }"><el-tag v-if="row.issue_count" :type="issueType(row.highest_issue_severity)">{{ row.issue_count }}</el-tag><span v-else>--</span></template>
             <template #cell-actions="{ row }"><el-button link type="primary" @click="openApAc(row)">FIT-AP</el-button><template v-if="editing"><el-tag v-if="row.id.startsWith('new:')" type="success">新增</el-tag><el-button v-if="row.id.startsWith('new:')" link type="danger" :disabled="saving" @click="deleteEntity('trackside_ap', row)">移除</el-button><template v-if="isPendingDelete('trackside_ap', row.id)"><el-tag type="danger">待删除</el-tag><el-button link type="primary" @click="undoDelete('trackside_ap', row)">撤销</el-button></template><el-button v-else-if="!row.id.startsWith('new:')" link type="danger" :disabled="saving" @click="deleteEntity('trackside_ap', row)">删除</el-button></template></template>
           </NcDataTable>
@@ -3558,40 +3519,6 @@ function sectionSourceLabel(row: Section): string {
             @validation-change="handlePlanningValidation"
             @request-generate-stations="openStationSourcePreview"
           />
-        </el-tab-pane>
-
-        <el-tab-pane label="列车与车载 MR" name="trains" lazy>
-          <SubPageEditToolbar
-            :state="subPageEditContexts.vehicles.state"
-            :dirty="pageIsDirty('vehicles')"
-            :loading="store.loading || subPageEditContexts.vehicles.snapshotLoading"
-            @refresh="refreshPage('vehicles')"
-            @unlock="unlockPage('vehicles')"
-            @discard="confirmDiscardChanges('vehicles')"
-            @save="saveAllChanges('', 'vehicles')"
-          />
-          <el-tabs v-model="vehicleTab" type="card">
-            <el-tab-pane label="列车" name="trains" lazy>
-              <NcDataTable table-id="rail-base-trains" route-key="/rail-transit/base-data" :data="store.trains" :columns="trainColumns" height="calc(100vh - 365px)" empty-text="暂无列车资料">
-                <template #cell-latest_mesh_status="{ row }"><el-tag :type="stateType(row.latest_mesh_status)">{{ row.latest_mesh_status }}</el-tag></template>
-              </NcDataTable>
-            </el-tab-pane>
-            <el-tab-pane label="车载 MR" name="mrs" lazy>
-              <el-alert :title="t('base_data.asset_boundary', '设备资产字段及删除由设备管理统一控制，此处保留当前监测策略维护。')" type="info" :closable="false" />
-              <div class="filter-bar">
-                <el-input v-model="store.mrFilters.query" clearable placeholder="MR 名称 / IP / MAC / 设备 ID" @keyup.enter="store.applyMrFilters" />
-                <el-input v-model="store.mrFilters.train" clearable placeholder="列车编号" />
-                <NcMultiValueFilter v-model="store.mrFilters.mr_roles" :options="['CT', 'CW']" placeholder="全部 MR 端位代码" />
-                <el-button type="primary" :disabled="editing" @click="store.applyMrFilters">应用筛选</el-button>
-              </div>
-              <NcDataTable table-id="rail-base-vehicle-mrs" route-key="/rail-transit/base-data" :data="mrRows" :columns="mrColumns" height="calc(100vh - 430px)" empty-text="暂无车载 MR 资料">
-                <template #cell-backup_monitoring_strategy="{ row }"><el-select v-if="canEditRow('vehicle_mr', row.id)" v-model="row.backup_monitoring_strategy" @change="markMr(row)"><el-option label="持续监测" value="MONITOR" /><el-option label="仅故障切换（不参与心跳）" value="FAILOVER_ONLY" /><el-option label="停用（不参与心跳）" value="DISABLED" /></el-select><span v-else>{{ row.backup_monitoring_strategy === 'FAILOVER_ONLY' ? '仅故障切换' : row.backup_monitoring_strategy === 'DISABLED' ? '停用' : '持续监测' }}</span></template>
-                <template #cell-mesh_status="{ row }"><el-tag :type="stateType(row.runtime.mesh_status)">{{ row.runtime.mesh_status }}</el-tag></template>
-                <template #cell-actions="{ row }"><el-button link type="primary" @click="openMrMesh(row)">Mesh-Link</el-button><el-button link type="primary" @click="openMrSession(row)">Online MR</el-button></template>
-              </NcDataTable>
-              <el-pagination background :disabled="saving" layout="total, prev, pager, next, sizes" :total="mrPageTotal" :current-page="mrPageCurrent" :page-size="mrPageSize" :page-sizes="[20, 50, 100, 200]" @current-change="changeMrPage" @size-change="changeMrPageSize" />
-            </el-tab-pane>
-          </el-tabs>
         </el-tab-pane>
 
         <el-tab-pane label="数据质量问题" name="quality" lazy>
@@ -3682,11 +3609,6 @@ function sectionSourceLabel(row: Section): string {
           <NcDataTable v-if="store.selectedOperationId" table-id="rail-base-import-changes" route-key="/rail-transit/base-data" :preference-scope="store.selectedOperationId" :data="store.importChanges" :columns="changeColumns" class="change-table" empty-text="该操作没有字段变更" />
         </el-tab-pane>
 
-        <el-tab-pane label="关联运行状态" name="relations" lazy>
-          <NcDataTable table-id="rail-base-relations" route-key="/rail-transit/base-data" :data="store.relations" :columns="relationColumns" height="calc(100vh - 330px)" empty-text="暂无 Mesh-Link 关联快照">
-            <template #cell-status="{ row }"><el-tag :type="stateType(row.status)">{{ row.status }}</el-tag></template>
-          </NcDataTable>
-        </el-tab-pane>
       </el-tabs>
     </div>
 
@@ -4136,6 +4058,9 @@ function sectionSourceLabel(row: Section): string {
 
 <style scoped>
 .rail-base-data { display: flex; width: 100%; height: 100%; max-width: none; min-width: 0; min-height: 0; flex-direction: column; margin: 0; overflow: hidden; }
+.rail-base-data.embedded { padding: 0; }
+.embedded-context { display: flex; flex: none; align-items: center; gap: 10px; min-width: 0; padding: 0 2px 8px; color: var(--nc-text-secondary); }
+.embedded-context strong { overflow: hidden; color: var(--nc-text-primary); text-overflow: ellipsis; white-space: nowrap; }
 .page-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin: 18px 0; }
 .toolbar-actions, .edit-toolbar { display: flex; align-items: center; gap: 10px; }
 .toolbar-actions { flex-wrap: wrap; justify-content: flex-end; }
