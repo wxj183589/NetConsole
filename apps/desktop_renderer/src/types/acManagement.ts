@@ -1,5 +1,12 @@
 import type { DeviceEngineeringContext } from './deviceManagement'
 export interface AcOverview {
+  ap_groups?: {
+    status: 'SUCCESS' | 'EMPTY' | 'UNAVAILABLE' | 'FAILED'
+    message: string
+    attempted_at: string
+    collected_at: string
+    groups: { name: string; description: string | null; models: string[]; member_count: number | null }[]
+  }
   engineering_context?: DeviceEngineeringContext
   id: string
   name: string
@@ -262,6 +269,8 @@ export interface AcConfigDiff {
 }
 
 export interface AcApQuery {
+  ap_group?: string
+  ap_group_model?: string
   ac_id?: string
   page: number
   page_size: number

@@ -22,6 +22,8 @@ CancelCallback = Callable[[], bool]
 
 _INVALID_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _FILTER_LABELS = {
+    "ap_group": "AP 分组",
+    "ap_group_model": "分组型号",
     "query": "AP名称/IP/MAC",
     "status": "AP状态",
     "optical_status": "光衰状态",
@@ -65,12 +67,12 @@ AP_COLUMNS = (
     ("detail_updated_at", "详细信息更新时间"),
     ("online_status", "在线状态"),
     ("radio_count", "Radio数量"),
-    ("radio1_status", "Mesh Radio 1状态"),
-    ("radio1_channel", "Mesh Radio 1信道"),
-    ("radio1_power", "Mesh Radio 1功率"),
-    ("radio2_status", "Mesh Radio 2状态"),
-    ("radio2_channel", "Mesh Radio 2信道"),
-    ("radio2_power", "Mesh Radio 2功率"),
+    ("radio1_status", "Radio 1 状态"),
+    ("radio1_channel", "Radio 1 信道"),
+    ("radio1_power", "Radio 1 功率"),
+    ("radio2_status", "Radio 2 状态"),
+    ("radio2_channel", "Radio 2 信道"),
+    ("radio2_power", "Radio 2 功率"),
     ("station", "归属站点"),
     ("section", "归属区间"),
     ("point_code", "点位编号"),

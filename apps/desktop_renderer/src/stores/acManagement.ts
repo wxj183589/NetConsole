@@ -51,6 +51,8 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   const refreshStarting = ref(false)
   const filters = reactive({
     ac_id: '',
+    ap_group: '',
+    ap_group_model: '',
     page: 1,
     page_size: 50,
     query: '',
@@ -78,6 +80,7 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   let apsBusy = false
   let detailBusy = false
   let detailRequestId = 0
+  let apsRequestId = 0
   let snapshotBusy = false
   let polling = false
   let summaryTimer: number | null = null
@@ -98,6 +101,8 @@ export const useAcManagementStore = defineStore('ac-management', () => {
       summary.value = nextSummary
       if (!selectedStillAvailable) {
         filters.ac_id = nextSummary.acs[0]?.id || ''
+        filters.ap_group = ''
+        filters.ap_group_model = ''
         selected.value = null
       }
       recordSuccess('summary')
@@ -108,8 +113,9 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     }
   }
 
-  async function refreshAps(): Promise<void> {
-    if (apsBusy) return
+  async function refreshAps(force = false): Promise<void> {
+    if (apsBusy && !force) return
+    const requestId = ++apsRequestId
     apsBusy = true
     loading.value = !aps.value.length
     try {
@@ -122,15 +128,18 @@ export const useAcManagementStore = defineStore('ac-management', () => {
         return
       }
       const result = await listAcAps({ ...filters, ...multiFilters })
+      if (requestId !== apsRequestId) return
       aps.value = result.items
       filterOptions.value = result.filter_options || emptyFilterOptions()
       total.value = result.total
       recordSuccess('aps')
     } catch (cause) {
-      recordFailure('aps', cause)
+      if (requestId === apsRequestId) recordFailure('aps', cause)
     } finally {
-      apsBusy = false
-      loading.value = false
+      if (requestId === apsRequestId) {
+        apsBusy = false
+        loading.value = false
+      }
     }
   }
 
@@ -395,12 +404,23 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     actionTaskTimer = window.setTimeout(() => void pollActionTask(actionTask.value!.task_id), 1000)
   }
 
-  function setAcId(value: string): void {
+  function setAcId(value: string, group = '', model = ''): void {
+    const acChanged = value !== filters.ac_id
     filters.ac_id = value
+    filters.ap_group = group
+    filters.ap_group_model = model
     filters.page = 1
-    snapshotPage.value = 1
+    detailRequestId++
+    detailBusy = false
+    detailLoading.value = false
     selected.value = null
-    void Promise.all([refreshAps(), refreshSnapshots()])
+    aps.value = []
+    total.value = 0
+    void refreshAps(true)
+    if (acChanged) {
+      snapshotPage.value = 1
+      void refreshSnapshots()
+    }
   }
 
   function applyFilters(): void {

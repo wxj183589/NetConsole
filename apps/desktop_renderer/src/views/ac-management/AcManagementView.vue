@@ -2,10 +2,10 @@
 import { requestTaskCenterOpen } from '../../task-center/events'
 import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import EngineeringContextPanel from '../../components/rail-transit/EngineeringContextPanel.vue'
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Download, MoreFilled, Refresh, View } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
 import { getAcApCurrentLldp, getAcApRecentChanges } from '../../api/acManagement'
 import {
@@ -50,8 +50,20 @@ import {
 import { acConfigDiffModel } from './configDiffAdapter'
 
 const store = useAcManagementStore()
+const AcControllersView = defineAsyncComponent(() => import('./AcControllersView.vue'))
+const controllerDirectoryVisible = ref(false)
+const controllerSearch = ref('')
+const visibleControllers = computed(() => {
+  const query = controllerSearch.value.trim().toLowerCase()
+  return (store.summary?.acs ?? []).filter(ac =>
+    `${ac.name} ${ac.management_ip}`.toLowerCase().includes(query),
+  )
+})
 const taskStore = useTaskStore()
 const route = useRoute()
+const router = useRouter()
+const activeGroups = computed(() => store.activeAc?.ap_groups)
+const selectedGroup = computed(() => activeGroups.value?.groups.find(group => group.name === store.filters.ap_group))
 const { confirm } = useConfirm()
 const userSelectedExport = useUserSelectedExport()
 const {
@@ -134,12 +146,12 @@ const columns: NcTableColumn<AcAp>[] = [
   acColumn('mac', 'AP MAC', 'mac'),
   acColumn('status', '状态', 'status', { sortable: 'custom', cellKind: 'tag' }),
   acColumn('model', '型号', 'name'),
-  acColumn('radio1_status', 'Mesh Radio 1 状态', 'status'),
-  acColumn('radio2_status', 'Mesh Radio 2 状态', 'status'),
-  acColumn('radio1_channel', 'Mesh Radio 1 信道', 'number'),
-  acColumn('radio2_channel', 'Mesh Radio 2 信道', 'number'),
-  acColumn('radio1_power', 'Mesh Radio 1 功率', 'number'),
-  acColumn('radio2_power', 'Mesh Radio 2 功率', 'number'),
+  acColumn('radio1_status', 'Radio 1 状态', 'status'),
+  acColumn('radio2_status', 'Radio 2 状态', 'status'),
+  acColumn('radio1_channel', 'Radio 1 信道', 'number'),
+  acColumn('radio2_channel', 'Radio 2 信道', 'number'),
+  acColumn('radio1_power', 'Radio 1 功率', 'number'),
+  acColumn('radio2_power', 'Radio 2 功率', 'number'),
   acColumn('switch_name', '连接交换机', 'name'),
   acColumn('switch_interface', '连接端口', 'port', { displayValue: (row) => displayColumnValue('switch_interface', row.switch_interface) }),
   acColumn('lldp_status', 'LLDP 状态', 'status'),
@@ -165,7 +177,7 @@ const snapshotColumns: NcTableColumn<AcConfigSnapshot>[] = [
 ]
 
 const radioColumns: NcTableColumn<AcRadio>[] = [
-  acColumn('radio_id', 'Mesh Radio ID', 'number'), acColumn('status', '状态', 'status'),
+  acColumn('radio_id', 'Radio ID', 'number'), acColumn('status', '状态', 'status'),
   acColumn('mode', '模式'), acColumn('band', '频段'), acColumn('channel', '信道', 'number'),
   acColumn('bandwidth', '带宽', 'rate'), acColumn('usage', '利用率 (%)', 'percentage'),
   acColumn('tx_power', '功率', 'number'), acColumn('clients', '客户端', 'number'), acColumn('bssid', 'BSSID', 'mac'),
@@ -239,22 +251,38 @@ const fitApContextMenuItems = computed<NcDataTableContextMenuItem<AcAp>[]>(() =>
 async function openRouteApDetail(): Promise<void> {
   const acId = typeof route.query.ac_id === 'string' ? route.query.ac_id : ''
   const apId = typeof route.query.ap === 'string' ? route.query.ap : ''
+  const group = typeof route.query.ap_group === 'string' ? route.query.ap_group : ''
+  const model = typeof route.query.ap_group_model === 'string' ? route.query.ap_group_model : ''
+  if (acId && (
+    store.filters.ac_id !== acId || store.filters.ap_group !== group || store.filters.ap_group_model !== model
+  )) {
+    store.setAcId(acId, group, model)
+    selectedApIds.value = new Set()
+  }
   if (!apId) {
     apContextRequest++
     apContextId.value = ''
     detailVisible.value = false
     apContextMode.value = 'closed'
-    if (acId && store.filters.ac_id !== acId) store.setAcId(acId)
     return
-  }
-  if (acId && store.filters.ac_id !== acId) {
-    store.filters.ac_id = acId
-    await store.refreshAps()
   }
   await openDetailById(apId)
 }
 
-watch(() => [route.query.ac_id, route.query.ap], () => { void openRouteApDetail() })
+watch(() => [route.query.ac_id, route.query.ap, route.query.ap_group, route.query.ap_group_model], () => { void openRouteApDetail() })
+
+function selectApGroup(acId: string, group = '', model = ''): void {
+  if (store.filters.ac_id === acId && store.filters.ap_group === group && store.filters.ap_group_model === model) return
+  void router.replace({
+    query: {
+      ...route.query,
+      ac_id: acId,
+      ap: undefined,
+      ap_group: group || undefined,
+      ap_group_model: model || undefined,
+    },
+  })
+}
 
 onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibility)
@@ -351,6 +379,8 @@ async function exportFitApResources(command: string): Promise<void> {
           query: store.filters.query,
           status: store.filters.status,
           optical_status: store.filters.optical_status,
+          ap_group: store.filters.ap_group,
+          ap_group_model: store.filters.ap_group_model,
           station: store.filters.station,
           section: store.filters.section,
           model: store.filters.model,
@@ -479,7 +509,18 @@ function handleSort(event: { prop: string; order: 'ascending' | 'descending' | n
 }
 
 async function openDetail(row: AcAp): Promise<void> {
-  await openDetailById(row.id)
+  if (route.query.ap === row.id) {
+    await openDetailById(row.id)
+    return
+  }
+  await router.replace({ query: { ...route.query, ac_id: row.ac_id, ap: row.id } })
+}
+
+function updateApContextMode(mode: typeof apContextMode.value): void {
+  apContextMode.value = mode
+  if (mode === 'closed' && route.query.ap) {
+    void router.replace({ query: { ...route.query, ap: undefined } })
+  }
 }
 
 async function openDetailById(apId: string): Promise<void> {
@@ -790,21 +831,64 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
 
 <template>
   <section class="ac-management">
+    <aside class="ac-resource-navigation" :aria-label="t('ac.controllers', '控制器')">
+      <el-input v-model="controllerSearch" clearable :placeholder="t('ac.controller.search', '搜索控制器')" />
+      <details open>
+        <summary>{{ t('ac.controllers', '控制器') }} · {{ visibleControllers.length }}</summary>
+        <button
+          v-for="ac in visibleControllers"
+          :key="ac.id"
+          type="button"
+          class="ac-controller-entry"
+          :aria-pressed="store.filters.ac_id === ac.id"
+          :title="`${ac.name} · ${ac.management_ip}`"
+          @click="selectApGroup(ac.id)"
+        >{{ ac.name }}</button>
+      </details>
+      <details v-if="store.activeAc" open :key="store.activeAc.id">
+        <summary>{{ store.activeAc.name }} · {{ t('ac.ap.group', 'AP 分组') }}</summary>
+        <p v-if="!activeGroups?.collected_at" class="ac-group-note" :title="activeGroups?.message">分组信息暂不可用</p>
+        <p v-else-if="activeGroups.status === 'FAILED' || activeGroups.status === 'UNAVAILABLE'" class="ac-group-note" :title="activeGroups.message">
+          上次成功快照 · {{ formatTime(activeGroups.collected_at) }}
+        </p>
+        <p v-if="activeGroups?.status === 'EMPTY'" class="ac-group-note">控制器未配置分组</p>
+        <div v-for="group in activeGroups?.groups" :key="group.name" class="ac-group-entry">
+          <button
+            type="button"
+            class="ac-controller-entry"
+            :aria-pressed="store.filters.ap_group === group.name && !store.filters.ap_group_model"
+            :title="group.member_count == null ? '成员信息未知' : group.description || group.name"
+            @click="selectApGroup(store.filters.ac_id, group.name)"
+          >
+            {{ group.name === 'default-group' ? '默认分组' : group.name }}
+            <span v-if="group.member_count != null">({{ group.member_count }})</span>
+            <small v-if="group.description">{{ group.description }}</small>
+          </button>
+          <button
+            v-for="model in group.models"
+            :key="model"
+            type="button"
+            class="ac-controller-entry ac-model-entry"
+            :aria-pressed="store.filters.ap_group === group.name && store.filters.ap_group_model === model"
+            @click="selectApGroup(store.filters.ac_id, group.name, model)"
+          >{{ model }}</button>
+        </div>
+      </details>
+    </aside>
+    <div class="ac-work-area">
     <div class="page-toolbar page-toolbar--compact">
       <div>
         <h2>{{ store.activeAc?.name || 'AC 管理' }}</h2>
         <p>{{ store.summary?.site_id || '--' }} · 数据源：{{ store.activeAc?.data_source || 'SQLite 已采集数据' }} · 更新于 {{ formatTime(store.summary?.updated_at || '') }}</p>
       </div>
       <div class="toolbar-actions">
-        <el-select :model-value="store.filters.ac_id" placeholder="选择 AC" style="width: 190px" @change="store.setAcId">
-          <el-option v-for="ac in store.summary?.acs || []" :key="ac.id" :label="`${ac.name} (${ac.management_ip || '--'})`" :value="ac.id" />
-        </el-select>
         <el-button :icon="Refresh" :loading="store.loading" @click="store.manualRefresh">刷新已有数据</el-button>
         <el-button type="primary" :icon="Refresh" :loading="store.refreshStarting" :disabled="!store.filters.ac_id || taskActive" @click="store.startFitApRefresh">更新 FIT-AP 资源</el-button>
         <el-dropdown trigger="click">
           <el-button :icon="MoreFilled">更多操作</el-button>
           <template #dropdown>
             <el-dropdown-menu>
+              <el-dropdown-item @click="controllerDirectoryVisible = true">{{ t('ac.controller.directory', '控制器与部署关系') }}</el-dropdown-item>
               <el-dropdown-item v-if="isFeatureEnabled('capability.ac.open_management')" :disabled="!desktopHost || !store.activeAc?.web_url" @click="openAcWeb">打开 AC Web</el-dropdown-item>
               <el-dropdown-item :disabled="!store.filters.ac_id || taskActive" @click="store.startAcInfoRefresh">更新 AC 信息</el-dropdown-item>
               <el-dropdown-item :disabled="!store.filters.ac_id || taskActive" @click="startVerboseRefresh('all')">获取全部 AP 详细信息</el-dropdown-item>
@@ -920,7 +1004,7 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
             :columns="columns"
             :context-menu-items="fitApContextMenuItems"
             height="calc(100vh - 455px)"
-            empty-text="暂无 FIT-AP 资源数据"
+            :empty-text="selectedGroup && selectedGroup.member_count == null ? '当前分组成员信息未知' : '暂无 FIT-AP 资源数据'"
             @sort-change="handleSort"
           >
             <template #cell-selection="{ row }"><el-checkbox :model-value="selectedApIds.has(row.id)" @change="setApSelected(row.id, Boolean($event))" /></template>
@@ -993,7 +1077,7 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
       <template #footer><el-button @click="terminalVisible = false">{{ t('common.cancel', '取消') }}</el-button><el-button type="primary" :loading="terminalLoading" @click="launchSelectedFitApTerminal">{{ t('ac.terminal.open', '打开终端') }}</el-button></template>
     </el-dialog>
 
-    <ContextPanel v-if="store.selected && store.selected.ap.id === apContextId && store.selected.ap.ac_id === store.filters.ac_id" v-model:mode="apContextMode" kind="ap" title="FIT-AP 详情" class="ap-context">
+    <ContextPanel v-if="store.selected && store.selected.ap.id === apContextId && store.selected.ap.ac_id === store.filters.ac_id" :mode="apContextMode" @update:mode="updateApContextMode" kind="ap" title="FIT-AP 详情" class="ap-context">
       <div class="ap-context-body" v-loading="store.detailLoading">
         <h2>{{ store.selected.ap.name }}</h2>
         <el-descriptions :column="1">
@@ -1063,7 +1147,7 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
             <el-descriptions-item label="数据更新时间">{{ formatTime(store.selected.connection.updated_at) }}</el-descriptions-item>
           </el-descriptions>
 
-          <div class="section-heading"><h3>Mesh Radio 1 / 2</h3><el-button v-if="isFeatureEnabled('capability.ac.fit_ap.history') && recentChangeCount('radio') > 0" link type="primary" @click="openRecentChanges('radio')">最近变化 ({{ recentChangeCount('radio') }})</el-button><span v-else-if="isFeatureEnabled('capability.ac.fit_ap.history')" class="recent-change-empty">最近变化：暂无</span></div>
+          <div class="section-heading"><h3>Radio 1 / 2</h3><el-button v-if="isFeatureEnabled('capability.ac.fit_ap.history') && recentChangeCount('radio') > 0" link type="primary" @click="openRecentChanges('radio')">最近变化 ({{ recentChangeCount('radio') }})</el-button><span v-else-if="isFeatureEnabled('capability.ac.fit_ap.history')" class="recent-change-empty">最近变化：暂无</span></div>
           <NcDataTable table-id="ac-fit-ap-radios" route-key="/ac-management" :data="detailRadios" :columns="radioColumns" :show-column-settings="false" border />
 
           <div class="section-heading"><h3>当前 LLDP 关系（最多 10 条）</h3><el-button v-if="isFeatureEnabled('capability.ac.fit_ap.history') && recentChangeCount('lldp') > 0" link type="primary" @click="openRecentChanges('lldp')">最近变化 ({{ recentChangeCount('lldp') }})</el-button><span v-else-if="isFeatureEnabled('capability.ac.fit_ap.history')" class="recent-change-empty">最近变化：暂无</span></div>
@@ -1158,12 +1242,28 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
         <ConfigDiffViewer v-else-if="sharedConfigDiff" :model="sharedConfigDiff" />
       </div>
     </el-drawer>
+    </div>
+    <el-dialog v-model="controllerDirectoryVisible" :title="t('ac.controller.directory', '控制器与部署关系')" width="min(1040px, 94vw)" destroy-on-close>
+      <AcControllersView v-if="controllerDirectoryVisible" />
+    </el-dialog>
   </section>
 </template>
 
 <style scoped>
 .ac-management { width: 100%; max-width: none; margin: 0; }
-.ac-management { position: relative; }
+.ac-management { display: grid; grid-template-columns: clamp(168px, 15vw, 240px) minmax(0, 1fr); gap: 12px; }
+.ac-work-area { position: relative; min-width: 0; }
+.ac-resource-navigation { min-width: 0; padding: 10px; background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-radius: 8px; }
+.ac-resource-navigation details { margin-top: 10px; }
+.ac-resource-navigation summary { cursor: pointer; padding: 6px; }
+.ac-controller-entry { display: block; width: 100%; text-align: start; padding: 8px 10px; border: 0; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ac-controller-entry:hover, .ac-controller-entry[aria-pressed="true"] { color: var(--nc-primary); background: var(--nc-bg-page); }
+.ac-group-entry small, .ac-group-note { color: var(--nc-text-secondary); }
+.ac-group-note { padding-inline: 6px; font-size: 12px; }
+.ac-model-entry { padding-inline-start: 24px; }
+@media (max-width: 800px) {
+  .ac-management { grid-template-columns: minmax(0, 1fr); }
+}
 .ac-utilization { display: flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
 .ac-utilization meter { width: 90px; }
 .ac-utilization meter::-webkit-meter-optimum-value { background: var(--nc-info); }

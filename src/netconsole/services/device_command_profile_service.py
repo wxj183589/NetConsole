@@ -280,6 +280,13 @@ _H3C_WIRELESS_CAPABILITIES: dict[str, H3cCapability] = {
         ("display wlan ap all lldp",),
         optional=True,
     ),
+    "wlan_ap_group": H3cCapability(
+        "wlan_ap_group",
+        H3C_COMWARE_V7_WIRELESS_CONTROLLER_FAMILY,
+        "wireless_controller",
+        ("display wlan ap-group",),
+        optional=True,
+    ),
     "wlan_ap_verbose_all": H3cCapability(
         "wlan_ap_verbose_all",
         H3C_COMWARE_V7_WIRELESS_CONTROLLER_FAMILY,

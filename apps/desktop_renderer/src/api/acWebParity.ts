@@ -194,6 +194,8 @@ export interface AcFitApResourceExportFilters {
   models?: string[]
   switches?: string[]
   optical_statuses?: string[]
+  ap_group?: string
+  ap_group_model?: string
 }
 
 export function startAcFitApResourceExport(

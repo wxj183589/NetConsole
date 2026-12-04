@@ -135,6 +135,8 @@ def summary(request: Request) -> AcManagementSummaryDTO:
 def list_aps(
     request: Request,
     ac_id: str = Query(default="", max_length=100),
+    ap_group: str = Query(default="", max_length=200),
+    ap_group_model: str = Query(default="", max_length=100),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     query: str = Query(default="", max_length=200),
@@ -157,6 +159,8 @@ def list_aps(
         lambda: _service(request).list_aps(
             _site_id(request),
             ac_id=ac_id,
+            ap_group=ap_group,
+            ap_group_model=ap_group_model,
             page=page,
             page_size=page_size,
             query=query,

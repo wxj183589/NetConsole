@@ -37,7 +37,7 @@ describe('AC Management resource view', () => {
     expect(source).toContain('confirm({')
     expect(source).toContain('FIT-AP 资源')
     expect(source).toContain('AC 连接记录')
-    expect(source).toContain('Mesh Radio 1 / 2')
+    expect(source).toContain('Radio 1 / 2')
     expect(source).toContain('利用率 (%)')
     expect(source).toContain('客户端')
     expect(source).toContain('AP 在线状态')

@@ -9,7 +9,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 from uuid import uuid4
@@ -29,6 +29,8 @@ from netconsole.parsers.h3c.ac.wlan_ap_connection_record_parser import (
     parse_wlan_ap_connection_records,
 )
 from netconsole.parsers.h3c.ac.wlan_ap_lldp_parser import parse_wlan_ap_lldp
+from netconsole.parsers.h3c.ac.wlan_ap_group_parser import parse_wlan_ap_groups
+from netconsole.services.ac.ap_group_snapshot import save_ap_group_attempt
 from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list, parse_wlan_ap_summary
 from netconsole.parsers.h3c.ac.wlan_ap_radio_parser import parse_wlan_ap_radios
 from netconsole.parsers.h3c.ac.wlan_ap_radio_type_parser import parse_wlan_ap_radio_types
@@ -88,6 +90,7 @@ FIT_AP_RESOURCE_OPTIONAL_COMMANDS = (
     "display wlan ap all radio type",
     "display wlan ap unauthenticated",
     "display wlan ap all lldp",
+    "display wlan ap-group",
 )
 FIT_AP_RESOURCE_COMMANDS = FIT_AP_RESOURCE_REQUIRED_COMMANDS
 
@@ -321,6 +324,7 @@ def collect_h3c_fit_ap_resources(
     ac_device.ensure_device_uuid()
     collect_run_uuid = str(uuid4())
     started_at = _now()
+    group_attempt_started_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
     persist_raw_logs = True
     run_dir = paths.trackside_ap_raw_dir(site_name) / "ac" / collect_run_uuid
     raw_log_file = run_dir / f"{ac_device.device_uuid}.log"
@@ -493,6 +497,16 @@ def collect_h3c_fit_ap_resources(
         )
         _raise_if_cancelled(should_cancel)
         progress("正在解析FIT-AP资源...")
+        if not deep_refresh:
+            group_status, group_message, group_output = _ap_group_collection_result(command_results)
+            progress(f"AP Group {group_status}：{group_message}")
+            try:
+                save_ap_group_attempt(
+                    paths, site_name, str(ac_device.device_uuid), group_attempt_started_at,
+                    group_status, group_message, group_output,
+                )
+            except OSError as exc:
+                progress(f"AP Group FAILED：无法保存分组快照（{exc}）")
         connection_result = next(
             (
                 result
@@ -2869,6 +2883,23 @@ def _optional_wlan_warnings(command_results: list[CommandResult]) -> tuple[str, 
         for result in command_results
         if result.command in FIT_AP_RESOURCE_OPTIONAL_COMMANDS and not result.success
     )
+
+
+def _ap_group_collection_result(
+    command_results: list[CommandResult],
+) -> tuple[str, str, str | None]:
+    result = next((row for row in command_results if row.command == "display wlan ap-group"), None)
+    if result is None:
+        return "UNAVAILABLE", "未执行命令", None
+    if not result.success:
+        return "FAILED", result.error_message or "命令执行失败", None
+    if not result.output.strip():
+        return "UNAVAILABLE", "命令未返回分组信息", None
+    try:
+        groups = parse_wlan_ap_groups(result.output)
+    except ValueError as exc:
+        return "FAILED", str(exc), None
+    return ("SUCCESS" if groups else "EMPTY"), f"{len(groups)} 个分组", result.output
 
 
 _SAFE_AP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")

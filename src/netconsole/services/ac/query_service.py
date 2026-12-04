@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from netconsole.core.database import Database
 from netconsole.repositories.device_group_repository import DeviceGroupRepository
+from netconsole.services.ac.ap_group_snapshot import group_member_ids, read_ap_groups
 from netconsole.core.ap_optical_capability import (
     OPTICAL_NOT_APPLICABLE_REASON,
     OPTICAL_NOT_APPLICABLE_STATUS,
@@ -315,6 +316,7 @@ class AcManagementQueryService:
             overviews.append(
                 AcOverviewDTO(
                     id=ac_id,
+                    ap_groups=read_ap_groups(self.paths, site_id, ac_id)[0],
                     name=str(ac.get("name") or ac_id),
                     management_ip=management_ip,
                     web_url=build_https_url(management_ip, https_port) or "",
@@ -363,6 +365,8 @@ class AcManagementQueryService:
         site_id: str,
         *,
         ac_id: str = "",
+        ap_group: str = "",
+        ap_group_model: str = "",
         page: int = 1,
         page_size: int = 50,
         query: str = "",
@@ -383,7 +387,9 @@ class AcManagementQueryService:
     ) -> AcApPageDTO:
         with profile_repository("ac.fit_ap.list_projection"):
             records = self._ap_records(site_id, ac_id=ac_id, include_details=False)
-        all_items = [record[0] for record in records]
+        all_items = self._filter_ap_group(
+            site_id, ac_id, [record[0] for record in records], ap_group, ap_group_model,
+        )
         items = self._apply_identity_query(site_id, all_items, query)
         if items is not all_items:
             query = ""
@@ -412,6 +418,24 @@ class AcManagementQueryService:
             filter_options=self._ap_filter_options(all_items),
         )
         return self._enrich_ap_page_details(site_id, page_result)
+
+    def _filter_ap_group(
+        self, site_id: str, ac_id: str, items: list[AcApDTO], name: str, model: str,
+    ) -> list[AcApDTO]:
+        if not name:
+            return items
+        if not ac_id:
+            return []
+        _, groups = read_ap_groups(self.paths, site_id, ac_id)
+        group = next((group for group in groups if group.name == name), None)
+        if group is None or (model and model not in group.models):
+            return []
+        scoped_items = [item for item in items if item.ac_id == ac_id and not item.is_unauthenticated]
+        ids = group_member_ids(group, ((item.id, item.name, item.mac) for item in scoped_items))
+        return [
+            item for item in scoped_items
+            if item.id in ids and (not model or item.model.casefold() == model.casefold())
+        ]
 
     def _enrich_ap_page_details(self, site_id: str, page: AcApPageDTO) -> AcApPageDTO:
         repository = AcRepository(_ReadonlyDatabase(self._db_path(site_id)))  # type: ignore[arg-type]
@@ -546,6 +570,16 @@ class AcManagementQueryService:
         repository = AcRepository(_ReadonlyDatabase(self._db_path(site_id)))  # type: ignore[arg-type]
         ac_device_uuid = str(raw.get("ac_device_uuid") or "")
         detail = repository.get_fit_ap_detail(item.id, ac_device_uuid) or {}
+        _, groups = read_ap_groups(self.paths, site_id, ac_device_uuid)
+        if groups and not item.is_unauthenticated:
+            candidates = [
+                (str(row.get("ap_uuid") or ""), str(row.get("ap_name") or ""), str(row.get("ap_mac") or ""))
+                for row in coalesce_fit_ap_resource_rows(repository.list_fit_ap_resources(ac_device_uuid))
+                if row.get("ap_uuid")
+            ]
+            memberships = [group.name for group in groups if item.id in group_member_ids(group, candidates)]
+            if memberships:
+                detail = {**detail, "ap_group_name": "、".join(memberships)}
         radio_details = repository.list_fit_ap_radio_details(item.id, ac_device_uuid)
         recent_change_counts = repository.get_fit_ap_recent_change_counts(item.id)
         return AcApDetailDTO(
@@ -734,7 +768,10 @@ class AcManagementQueryService:
         values = dict(filters or {})
         records = self._ap_records(site_id, ac_id=ac_id)
         items = self._filter_ap_items(
-            [record[0] for record in records],
+            self._filter_ap_group(
+                site_id, ac_id, [record[0] for record in records],
+                str(values.get("ap_group") or ""), str(values.get("ap_group_model") or ""),
+            ),
             query=str(values.get("query") or ""),
             status=str(values.get("status") or ""),
             station=str(values.get("station") or ""),

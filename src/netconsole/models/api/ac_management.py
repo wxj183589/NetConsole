@@ -8,7 +8,23 @@ from netconsole.models.api.common import ApiModel
 from netconsole.models.api.device_detail import DeviceEngineeringContextDTO
 
 
+class AcApGroupDTO(ApiModel):
+    name: str
+    description: str | None = None
+    models: list[str] = Field(default_factory=list)
+    member_count: int | None = None
+
+
+class AcApGroupSnapshotDTO(ApiModel):
+    status: Literal["SUCCESS", "EMPTY", "UNAVAILABLE", "FAILED"] = "UNAVAILABLE"
+    message: str = ""
+    attempted_at: str = ""
+    collected_at: str = ""
+    groups: list[AcApGroupDTO] = Field(default_factory=list)
+
+
 class AcOverviewDTO(ApiModel):
+    ap_groups: AcApGroupSnapshotDTO = Field(default_factory=AcApGroupSnapshotDTO)
     engineering_context: DeviceEngineeringContextDTO = Field(default_factory=DeviceEngineeringContextDTO)
     id: str
     name: str
@@ -458,6 +474,8 @@ class AcFitApMetadataSaveRequestDTO(ApiModel):
 
 
 class AcFitApResourceExportFiltersDTO(ApiModel):
+    ap_group: str = Field(default="", max_length=200)
+    ap_group_model: str = Field(default="", max_length=100)
     query: str = Field(default="", max_length=200)
     status: str = Field(default="", max_length=30)
     optical_status: str = Field(default="", max_length=30)

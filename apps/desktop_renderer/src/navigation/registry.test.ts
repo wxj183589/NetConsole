@@ -37,7 +37,7 @@ describe('Web navigation registry', () => {
 
   it('registers the fixed child ordering without exposing unfinished routes', () => {
     expect(navigationRegistry.find((item) => item.navigation_id === 'ac')?.children.map((item) => item.title)).toEqual([
-      'AC 管理', 'AP 在线概览', 'FIT-AP 资源', 'AC 配置快照与对比',
+      'AC 管理', 'AP 在线概览', 'AC 配置快照与对比',
     ])
     expect(flattenNavigation().some((item) => item.navigation_id === 'ac.mesh-links')).toBe(false)
     expect(flattenNavigation().some((item) => item.navigation_id === 'ac.optical')).toBe(false)

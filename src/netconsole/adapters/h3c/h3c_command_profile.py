@@ -41,6 +41,7 @@ class H3cAcCommandProfile:
             "wlan_ap_radio_type",
             "wlan_ap_unauthenticated",
             "wlan_ap_lldp",
+            "wlan_ap_group",
         )
 
     @property
