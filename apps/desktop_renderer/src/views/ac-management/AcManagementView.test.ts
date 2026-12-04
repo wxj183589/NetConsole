@@ -5,6 +5,14 @@ import omniPeekSource from './AcOmniPeekExportDialog.vue?raw'
 import editorSource from '../rail-transit/TracksideApEngineeringEditor.vue?raw'
 
 describe('AC Management resource view', () => {
+  it('renders AP groups as navigation while leaving member rows in the resource table', () => {
+    expect(source).toContain('全部分组')
+    expect(source).toContain('group.models')
+    expect(source).toContain('group.description')
+    expect(source).toContain('activeGroups.collected_at')
+    expect(source).not.toContain('group.members')
+    expect(source).toContain('@click="selectApGroup(store.filters.ac_id, group.name)"')
+  })
   it('uses the full routed workspace width instead of centering a fixed-width shell', () => {
     expect(source).toContain('.ac-management { width: 100%; max-width: none; margin: 0; }')
     expect(source).not.toContain('max-width: 1780px')

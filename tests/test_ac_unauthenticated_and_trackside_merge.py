@@ -389,6 +389,7 @@ def test_v5_wireless_collection_skips_unsupported_optional_commands_with_warning
         "display wlan ap all radio type": RuntimeError("unsupported on V5"),
         "display wlan ap unauthenticated": RuntimeError("unsupported on V5"),
         "display wlan ap all lldp": RuntimeError("unsupported on V5"),
+        "display wlan ap-group": RuntimeError("unsupported on V5"),
     }
     connection = FakeAcConnection({
         **unsupported,

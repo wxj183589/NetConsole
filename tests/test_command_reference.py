@@ -72,7 +72,7 @@ def test_command_reference_json_is_unique_and_has_non_cli_section():
     items = data["items"]
     ids = [item["id"] for item in items]
 
-    assert len(items) == 88
+    assert len(items) == 89
     assert len(ids) == len(set(ids))
     assert {
         "ac_display_wlan_ap_address_fallback",
@@ -80,6 +80,7 @@ def test_command_reference_json_is_unique_and_has_non_cli_section():
         "ac_display_wlan_ap_all_radio_type",
         "ac_display_wlan_ap_all_verbose",
         "ac_display_wlan_ap_name_verbose",
+        "ac_display_wlan_ap_group",
     } <= set(ids)
     assert sum(1 for item in items if not item["is_cli"]) >= 1
     assert not any(item["module"] == "SNMP 中心" for item in items)

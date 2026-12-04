@@ -149,6 +149,9 @@ function updateSort(event: { prop: string; order: 'ascending' | 'descending' | n
   sort.value = event.order ? { prop: event.prop, order: event.order } : undefined
   page.value = 1
 }
+function selectNodeRow(row: NodeRow): void {
+  void selectNode(row.uid)
+}
 function openRoute(name: string, row?: InfrastructureDevice): void {
   const destination = router.resolve(row ? { name, params: { deviceId: row.device_uuid } } : { name, query: { station_id: node.value?.station?.id } })
   void workspace.openOrActivateRoute(destination.fullPath)
@@ -430,7 +433,7 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
         <div class="organization-table">
           <NcDataTable v-if="viewMode === 'nodes'" table-id="organization-nodes" route-key="/rail-transit/infrastructure"
             :data="pagedNodes" :columns="nodeColumns" :compact="density === 'compact'" row-key="uid"
-            height="100%" @row-click="row => selectNode(row.uid)" @row-dblclick="row => selectNode(row.uid)" @sort-change="updateSort">
+            height="100%" @row-click="selectNodeRow" @row-dblclick="selectNodeRow" @sort-change="updateSort">
             <template #cell-name="{ row }">
               <button class="tree-node" type="button" :style="{ paddingInlineStart: (row.depth * 12 + 8) + 'px' }"
                 :aria-pressed="selectedUid === row.uid" @click.stop="selectNode(row.uid)">{{ nodeLabel(row) }}</button>

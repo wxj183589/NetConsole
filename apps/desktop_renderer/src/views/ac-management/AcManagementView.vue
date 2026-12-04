@@ -512,10 +512,7 @@ function handleSort(event: { prop: string; order: 'ascending' | 'descending' | n
 }
 
 async function openDetail(row: AcAp): Promise<void> {
-  await openGroupMember(row.ac_id, row.id)
-}
-
-async function openGroupMember(acId: string, apId: string): Promise<void> {
+  const { ac_id: acId, id: apId } = row
   if (route.query.ap === apId) {
     await openDetailById(apId)
     return
@@ -865,6 +862,10 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
           {{ activeGroups.status === 'SUCCESS' || activeGroups.status === 'EMPTY' ? t('ac.ap_group.updated_at', '分组更新') : t('ac.ap_group.cached', '上次成功快照') }} · {{ formatTime(activeGroups.collected_at) }}
         </p>
         <p v-if="activeGroups?.status === 'EMPTY'" class="ac-group-note">控制器未配置分组</p>
+        <button type="button" class="ac-controller-entry"
+          :aria-pressed="!store.filters.ap_group"
+          @click="selectApGroup(store.filters.ac_id)"
+        >{{ t('ac.ap_group.all', '全部分组') }}</button>
         <div v-for="group in activeGroups?.groups" :key="group.name" class="ac-group-entry">
           <button
             type="button"
@@ -873,10 +874,9 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
             :title="group.member_count == null ? '成员信息未知' : group.description || group.name"
             @click="selectApGroup(store.filters.ac_id, group.name)"
           >
-            {{ group.name === 'default-group' ? '默认分组' : group.name }}
-            <span v-if="group.member_count != null">({{ group.member_count }})</span>
-            <small v-if="group.description">{{ group.description }}</small>
+            {{ group.name }}
           </button>
+          <p v-if="group.description" class="ac-group-note ac-model-entry">{{ t('ac.ap_group.description', '描述') }}：{{ group.description }}</p>
           <button
             v-for="model in group.models"
             :key="model"
@@ -885,14 +885,6 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
             :aria-pressed="store.filters.ap_group === group.name && store.filters.ap_group_model === model"
             @click="selectApGroup(store.filters.ac_id, group.name, model)"
           >{{ model }}</button>
-          <details v-if="group.members?.length" class="ac-model-entry">
-            <summary>{{ t('ac.ap_group.members', 'AP 成员') }}</summary>
-            <template v-for="(member, index) in group.members" :key="index">
-              <button v-if="member.ap_id" type="button" class="ac-controller-entry"
-                @click="openGroupMember(store.filters.ac_id, member.ap_id)">{{ member.label }}</button>
-              <span v-else class="ac-group-note" :title="t('ac.ap_group.unmatched', '当前资源中没有唯一匹配')">{{ member.label }}</span>
-            </template>
-          </details>
         </div>
       </details>
     </aside>
