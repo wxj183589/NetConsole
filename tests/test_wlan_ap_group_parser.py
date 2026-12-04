@@ -1,10 +1,14 @@
 import pytest
+from netmiko.channel import SSHChannel
+from types import SimpleNamespace
 
 from netconsole.parsers.h3c.ac.wlan_ap_group_parser import (
     ApGroupMember,
     parse_wlan_ap_groups,
 )
-from netconsole.services.h3c_ac_collect_service import _ap_group_collection_result
+from netconsole.models.device import Device
+from netconsole.services import netmiko_connection
+from netconsole.services.h3c_ac_collect_service import _ap_group_collection_result, _run_command
 from netconsole.services.h3c_collect_service import CommandResult
 from netconsole.services.ac.ap_group_snapshot import read_ap_groups, save_ap_group_attempt
 from netconsole.services.ac.query_service import AcManagementQueryService
@@ -56,6 +60,7 @@ def test_group_models_members_and_rules_from_hcl():
     ("member_text", "expected"),
     [
         ("N/A", None),
+        ("", ()),
         ("4c48-d472-0500 (AP name)", (ApGroupMember(name="4c48-d472-0500"),)),
         ("ap02,\n  4c48-cb6e-0400", (
             ApGroupMember(name="ap02"), ApGroupMember(mac="4C:48:CB:6E:04:00"),
@@ -75,6 +80,15 @@ def test_unknown_or_truncated_report_is_not_empty(output):
         parse_wlan_ap_groups(output)
 
 
+def test_group_parser_handles_pager_and_wrapped_colon_mac():
+    report = WX5540H_HCL.replace(
+        "ap02 (AP name)", "ap02 (AP name),\r\n\x1b[7m---- More ----\x1b[0m\r\n  4c:48:cb:6e:04:00"
+    )
+    assert parse_wlan_ap_groups(report)[1].members == (
+        ApGroupMember(name="ap02"), ApGroupMember(mac="4C:48:CB:6E:04:00"),
+    )
+
+
 @pytest.mark.parametrize(
     ("success", "output", "error", "status"),
     [
@@ -92,6 +106,27 @@ def test_optional_group_collection_reports_independent_status(success, output, e
     assert _ap_group_collection_result(results)[0] == status
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "gb18030"])
+def test_group_channel_keeps_bytes_until_the_complete_report_is_available(monkeypatch, encoding):
+    channel = SSHChannel(None, "gbk")
+    connection = SimpleNamespace(channel=channel)
+
+    def read_paged(conn, command, **kwargs):
+        assert conn.channel.encoding == "latin-1"
+        assert command == "display wlan ap-group"
+        assert kwargs["command_timeout"] == 15
+        return SimpleNamespace(raw_output=WX5540H_HCL.encode(encoding).decode("latin-1"))
+
+    monkeypatch.setattr(netmiko_connection, "safe_send_command_with_paging", read_paged)
+    result = _run_command(
+        connection, "display wlan ap-group", Device(name="测试 AC"), "run",
+        read_timeout=15, context="ac_fit_ap_resource_collect",
+    )
+    assert result.success
+    assert parse_wlan_ap_groups(result.output)[1].description == "上行"
+    assert channel.encoding == "gbk"
+
+
 def test_group_snapshot_isolation_and_stale_attempts(tmp_path):
     paths, _, _ = build_ac_management_fixture(tmp_path)
     report = (
@@ -107,6 +142,8 @@ def test_group_snapshot_isolation_and_stale_attempts(tmp_path):
     assert len(snapshot.groups) == 2
     assert read_ap_groups(paths, "demo", "ac-2")[0].status == "UNAVAILABLE"
     query = AcManagementQueryService(paths)
+    overview = query.get_summary("demo")
+    assert [group.members[0].ap_id for group in overview.acs[0].ap_groups.groups] == ["ap-online", "ap-online"]
     for group in ("default-group", "shangxing"):
         result = query.list_aps("demo", ac_id="ac-1", ap_group=group, page_size=1)
         assert result.total == 1

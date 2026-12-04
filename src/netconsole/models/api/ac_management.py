@@ -8,11 +8,17 @@ from netconsole.models.api.common import ApiModel
 from netconsole.models.api.device_detail import DeviceEngineeringContextDTO
 
 
+class AcApGroupMemberDTO(ApiModel):
+    label: str
+    ap_id: str | None = None
+
+
 class AcApGroupDTO(ApiModel):
     name: str
     description: str | None = None
     models: list[str] = Field(default_factory=list)
     member_count: int | None = None
+    members: list[AcApGroupMemberDTO] = Field(default_factory=list)
 
 
 class AcApGroupSnapshotDTO(ApiModel):

@@ -60,6 +60,8 @@ from netconsole.services.ac.ac_models import (
 )
 from netconsole.services import command_guard
 from netconsole.services import netmiko_connection
+from netconsole.utils.text_encoding import decode_external_text
+from netmiko.channel import SSHChannel, TelnetChannel
 from netconsole.services.h3c_capability_bootstrap import (
     H3C_VERSION_PROBE_COMMAND,
     H3cVersionProbe,
@@ -352,6 +354,20 @@ def collect_h3c_fit_ap_resources(
     app_logger.log_info("REAL_DEVICE_COLLECT_STARTED", _detail(ac_device, collect_run_uuid))
     progress("正在连接AC...")
     command_results: list[CommandResult] = []
+    group_attempt_finished = False
+
+    def record_group_attempt(
+        status: str, message: str, output: str | None,
+    ) -> None:
+        nonlocal group_attempt_finished
+        group_attempt_finished = True
+        try:
+            save_ap_group_attempt(
+                paths, site_name, str(ac_device.device_uuid),
+                group_attempt_started_at, status, message, output,
+            )
+        except OSError as exc:
+            progress(f"AP Group FAILED：无法保存分组快照（{exc}）")
     if (
         not is_ac_device_type(ac_device.device_type, vendor=ac_device.device_vendor)
         or ac_device.vendor_key != "h3c"
@@ -500,13 +516,7 @@ def collect_h3c_fit_ap_resources(
         if not deep_refresh:
             group_status, group_message, group_output = _ap_group_collection_result(command_results)
             progress(f"AP Group {group_status}：{group_message}")
-            try:
-                save_ap_group_attempt(
-                    paths, site_name, str(ac_device.device_uuid), group_attempt_started_at,
-                    group_status, group_message, group_output,
-                )
-            except OSError as exc:
-                progress(f"AP Group FAILED：无法保存分组快照（{exc}）")
+            record_group_attempt(group_status, group_message, group_output)
         connection_result = next(
             (
                 result
@@ -823,6 +833,11 @@ def collect_h3c_fit_ap_resources(
         return AcResourceCollectResult(False, str(ac_device.device_uuid), collect_run_uuid, result_raw_log_path, False, 0, None, False, False, None, message, command_results, fit_ap_snapshot_status="NOT_COLLECTED")
     except Exception as exc:
         message = sanitize_sensitive_text(str(exc), ac_device)
+        if not deep_refresh and not group_attempt_finished:
+            if any(row.command == "display wlan ap-group" for row in command_results):
+                record_group_attempt(*_ap_group_collection_result(command_results))
+            else:
+                record_group_attempt("FAILED", message, None)
         _write_raw_files(
             raw_log_file,
             commands_file,
@@ -2772,20 +2787,37 @@ def _run_command(
         return CommandResult(command=command, success=False, error_message=reason)
     _safe_log_info("COMMAND_ALLOWED", _detail(device, collect_run_uuid, command=command))
     try:
-        output = netmiko_connection.safe_send_command(
-            connection,
-            command,
-            read_timeout=read_timeout,
-            strip_prompt=False if preserve_echo else None,
-            strip_command=False if preserve_echo else None,
-            use_timing=True,
-            encoding=netmiko_connection.encoding_for_vendor(device.device_vendor),
-        )
+        if command == "display wlan ap-group" and isinstance(getattr(connection, "channel", None), (SSHChannel, TelnetChannel)):
+            # Netmiko decodes each channel chunk with errors=ignore. Carry bytes
+            # losslessly through its paging reader and decode the complete report.
+            channel = connection.channel
+            previous_encoding = channel.encoding
+            channel.encoding = "latin-1"
+            try:
+                paged = netmiko_connection.safe_send_command_with_paging(
+                    connection, command, command_timeout=read_timeout,
+                    idle_timeout=2, encoding="latin-1",
+                )
+            finally:
+                channel.encoding = previous_encoding
+            output = decode_external_text(
+                paged.raw_output.encode("latin-1"), source="device_output",
+            ).text
+        else:
+            output = netmiko_connection.safe_send_command(
+                connection,
+                command,
+                read_timeout=read_timeout,
+                strip_prompt=False if preserve_echo else None,
+                strip_command=False if preserve_echo else None,
+                use_timing=True,
+                encoding=netmiko_connection.encoding_for_vendor(device.device_vendor),
+            )
     except Exception as exc:
         message = sanitize_sensitive_text(str(exc), device)
         return CommandResult(command=command, success=False, error_message=message)
     output_text = str(output or "")
-    if detect_cli_failures and _contains_cli_failure(output_text):
+    if (detect_cli_failures or command == "display wlan ap-group") and _contains_cli_failure(output_text):
         return CommandResult(command=command, success=False, output=output_text, error_message=_cli_failure_summary(output_text))
     return CommandResult(command=command, success=True, output=output_text)
 

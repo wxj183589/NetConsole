@@ -195,6 +195,9 @@ const detailRadios = computed(() => (store.selected?.radios || []).filter((radio
 const configLines = computed(() => (store.configContent?.content || '').split('\n'))
 const sharedConfigDiff = computed(() => store.configDiff ? acConfigDiffModel(store.configDiff) : null)
 const taskActive = computed(() => !!store.refreshTask && !['COMPLETED', 'FAILED', 'CANCELLED'].includes(store.refreshTask.status))
+const groupCollecting = computed(() => taskActive.value
+  && store.refreshTask?.action === 'ac_fit_ap_resources_refresh'
+  && store.refreshTask.target_id === store.filters.ac_id)
 const actionTaskActive = computed(() => !!store.actionTask && !['COMPLETED', 'FAILED', 'CANCELLED'].includes(store.actionTask.status))
 const acActionConflict = computed(() => actionTaskActive.value && store.actionTask?.target_id === store.filters.ac_id)
 const currentActionLoading = computed(() => {
@@ -509,11 +512,15 @@ function handleSort(event: { prop: string; order: 'ascending' | 'descending' | n
 }
 
 async function openDetail(row: AcAp): Promise<void> {
-  if (route.query.ap === row.id) {
-    await openDetailById(row.id)
+  await openGroupMember(row.ac_id, row.id)
+}
+
+async function openGroupMember(acId: string, apId: string): Promise<void> {
+  if (route.query.ap === apId) {
+    await openDetailById(apId)
     return
   }
-  await router.replace({ query: { ...route.query, ac_id: row.ac_id, ap: row.id } })
+  await router.replace({ query: { ...route.query, ac_id: acId, ap: apId } })
 }
 
 function updateApContextMode(mode: typeof apContextMode.value): void {
@@ -847,9 +854,15 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
       </details>
       <details v-if="store.activeAc" open :key="store.activeAc.id">
         <summary>{{ store.activeAc.name }} · {{ t('ac.ap.group', 'AP 分组') }}</summary>
-        <p v-if="!activeGroups?.collected_at" class="ac-group-note" :title="activeGroups?.message">分组信息暂不可用</p>
-        <p v-else-if="activeGroups.status === 'FAILED' || activeGroups.status === 'UNAVAILABLE'" class="ac-group-note" :title="activeGroups.message">
-          上次成功快照 · {{ formatTime(activeGroups.collected_at) }}
+        <p v-if="groupCollecting" class="ac-group-note" role="status">{{ t('ac.ap_group.collecting', '正在更新 AP 分组…') }}</p>
+        <p v-else-if="!activeGroups" class="ac-group-note">{{ t('ac.ap_group.status_missing', '后端未返回 AP 分组状态') }}</p>
+        <p v-else-if="!activeGroups?.attempted_at" class="ac-group-note">{{ t('ac.ap_group.not_collected', '尚未采集 AP 分组') }}</p>
+        <p v-else-if="activeGroups.status === 'FAILED' || activeGroups.status === 'UNAVAILABLE'" class="ac-group-note" :title="activeGroups.message" role="status">
+          {{ activeGroups.status === 'FAILED' ? t('ac.ap_group.failed', '分组采集失败') : t('ac.ap_group.unavailable', '分组信息暂不可用') }}
+          <el-button link type="primary" :disabled="taskActive || store.refreshStarting" @click="store.startFitApRefresh">{{ t('common.retry', '重试') }}</el-button>
+        </p>
+        <p v-if="activeGroups?.collected_at" class="ac-group-note">
+          {{ activeGroups.status === 'SUCCESS' || activeGroups.status === 'EMPTY' ? t('ac.ap_group.updated_at', '分组更新') : t('ac.ap_group.cached', '上次成功快照') }} · {{ formatTime(activeGroups.collected_at) }}
         </p>
         <p v-if="activeGroups?.status === 'EMPTY'" class="ac-group-note">控制器未配置分组</p>
         <div v-for="group in activeGroups?.groups" :key="group.name" class="ac-group-entry">
@@ -872,6 +885,14 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
             :aria-pressed="store.filters.ap_group === group.name && store.filters.ap_group_model === model"
             @click="selectApGroup(store.filters.ac_id, group.name, model)"
           >{{ model }}</button>
+          <details v-if="group.members?.length" class="ac-model-entry">
+            <summary>{{ t('ac.ap_group.members', 'AP 成员') }}</summary>
+            <template v-for="(member, index) in group.members" :key="index">
+              <button v-if="member.ap_id" type="button" class="ac-controller-entry"
+                @click="openGroupMember(store.filters.ac_id, member.ap_id)">{{ member.label }}</button>
+              <span v-else class="ac-group-note" :title="t('ac.ap_group.unmatched', '当前资源中没有唯一匹配')">{{ member.label }}</span>
+            </template>
+          </details>
         </div>
       </details>
     </aside>
