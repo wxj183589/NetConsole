@@ -12,6 +12,11 @@ import { useRouter } from 'vue-router'
 import { isFeatureEnabled } from '../../../features'
 import { ElMessageBox } from 'element-plus'
 import DeviceDetailPanel from '../../device-detail/DeviceDetailPanel.vue'
+import NcDataTable from '../../table/NcDataTable.vue'
+import type { NcTableColumn } from '../../table/NcTableColumn'
+import DeviceArchiveMaintenanceDialog from '../../../views/devices/DeviceArchiveMaintenanceDialog.vue'
+import { useDeviceConsoleTab } from '../../../composables/useDeviceConsoleTab'
+import { notifyDeviceInventoryChanged } from '../../../workspace/device-inventory-events'
 import RelationshipEditor from './RelationshipEditor.vue'
 import InfrastructureTreeNode from './InfrastructureTreeNode.vue'
 import OrganizationAssetsDialog from './OrganizationAssetsDialog.vue'
@@ -31,7 +36,16 @@ const props = defineProps<{ siteId: string; revisionKey?: string; initialNodeUid
 const router = useRouter()
 const workspace = useWorkspaceStore()
 const taskStore = useTaskStore()
-const contextMode = ref<'open' | 'compact' | 'closed'>('open')
+const contextMode = ref<'open' | 'compact' | 'closed'>('closed')
+const viewMode = ref<'nodes' | 'devices'>('nodes')
+const density = ref<'compact' | 'normal' | 'comfortable'>('normal')
+const page = ref(1)
+const pageSize = ref(25)
+const sort = ref<{ prop: string; order: 'ascending' | 'descending' }>()
+const selectedRows = ref<InfrastructureDevice[]>([])
+const maintenanceTargets = ref<InfrastructureDevice[]>([])
+const maintenanceVisible = ref(false)
+const { openDeviceConsoleTab } = useDeviceConsoleTab()
 const kindFilter = ref<InfrastructureNode['kind'] | ''>('')
 const kindOptions = [
   ['cocc','中心控制室'], ['bocc','备用控制室'], ['station','正线车站'],
@@ -66,8 +80,96 @@ const relatedTasks = computed(() => {
   const deviceIds = new Set(selectedDevice.value ? [selectedDevice.value.device_uuid] : node.value?.devices.map(device => device.device_uuid))
   return taskStore.tasks.filter(task => deviceIds.has(task.device_id)).slice(0, 8)
 })
-const fields = computed(() => node.value ? nodeFields(node.value) : [])
+const fields = computed(() => {
+  if (!node.value) return []
+  const values = nodeFields(node.value)
+  const section = node.value.kind === 'section' ? node.value.sections[0] : undefined
+  if (section?.start_station) values.push({ label: '起始车站', value: section.start_station })
+  if (section?.end_station) values.push({ label: '终止车站', value: section.end_station })
+  if (snapshot.value?.line_name) values.push({ label: '所属线路', value: snapshot.value.line_name })
+  return values
+})
 const devices = computed(() => uniqueDevices((showUnassociated.value ? snapshot.value?.unassociated_devices : node.value?.devices) ?? []))
+const lineDevices = computed(() => uniqueDevices(snapshot.value?.nodes.flatMap(item => item.devices) ?? []))
+const deviceRows = computed(() => {
+  const query = search.value.trim().toLocaleLowerCase()
+  const scope = node.value || showUnassociated.value ? devices.value : lineDevices.value
+  return scope.filter(item => [item.name, item.device_type, item.role, item.vendor, item.primary_address].some(value => value?.toLocaleLowerCase().includes(query)))
+})
+const nodeRows = computed(() => filteredGroups.value.flatMap(group => group.items.map(item => ({
+  ...item,
+  depth: group.depth.get(item.uid) ?? 0,
+  kindLabel: kindOptions.find(([kind]) => kind === item.kind)?.[1] ?? item.kind,
+  count: uniqueDevices(item.devices).length,
+  projectText: item.projects.map(project => project.name).filter(Boolean).join('、'),
+  phaseText: [...new Set(item.projects.map(project => project.stage).filter(Boolean))].join('、'),
+}))))
+type NodeRow = (typeof nodeRows.value)[number]
+const nodeColumns: NcTableColumn<NodeRow>[] = [
+  { key: 'name', label: '名称', valueType: 'name', sortable: 'custom', stretch: 'priority' },
+  { key: 'kindLabel', label: '类型', sortable: 'custom' },
+  { key: 'code', label: '编号', sortable: 'custom' },
+  { key: 'count', label: '关联设备', valueType: 'number', sortable: 'custom' },
+  { key: 'projectText', label: '建设项目', valueType: 'description' },
+  { key: 'phaseText', label: '建设阶段' },
+]
+const phaseLabels: Record<string, string> = { phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' }
+const deviceColumns: NcTableColumn<InfrastructureDevice>[] = [
+  { key: 'selection', label: '选择', type: 'selection', hideable: false },
+  { key: 'name', label: '设备名称', valueType: 'name', sortable: 'custom', stretch: 'priority' },
+  { key: 'primary_address', label: '管理 IP', valueType: 'ip', sortable: 'custom' },
+  { key: 'vendor', label: '厂商', sortable: 'custom' },
+  { key: 'device_type', label: '设备类型', sortable: 'custom' },
+  { key: 'model', label: '型号', sortable: 'custom' },
+  { key: 'project_phase', label: '建设阶段', displayValue: row => phaseLabels[row.project_phase ?? ''] },
+  { key: 'work_scope_status', label: '参与收集', displayValue: row => row.work_scope_status === 'included' ? '是' : row.work_scope_status === 'excluded' ? '否' : undefined },
+  { key: 'role', label: '关联关系', sortable: 'custom' },
+  { key: 'actions', label: '操作', valueType: 'actions', actionLabels: ['详情', '档案', '控制台'] },
+]
+function paged<T extends object>(rows: T[]): T[] {
+  const current = sort.value
+  const ordered = current ? [...rows].sort((a, b) => {
+    const key = current.prop as keyof T
+    return String(a[key] ?? '').localeCompare(String(b[key] ?? ''), 'zh-CN', { numeric: true }) * (current.order === 'ascending' ? 1 : -1)
+  }) : rows
+  return ordered.slice((page.value - 1) * pageSize.value, page.value * pageSize.value)
+}
+const pagedNodes = computed(() => paged(nodeRows.value))
+const pagedDevices = computed(() => paged(deviceRows.value))
+const listTotal = computed(() => viewMode.value === 'nodes' ? nodeRows.value.length : deviceRows.value.length)
+const canWriteOrganization = computed(() => Boolean(snapshot.value?.organization_initialized && snapshot.value.organization_writable
+  && isFeatureEnabled('capability.rail_infrastructure.write')))
+const canMaintainDevices = computed(() => canWriteOrganization.value && isFeatureEnabled('capability.devices.write'))
+watch([search, kindFilter, selectedUid, showUnassociated, pageSize], () => { page.value = 1 })
+watch([viewMode, page], () => { selectedRows.value = [] })
+watch(viewMode, () => { page.value = 1; sort.value = undefined })
+watch(listTotal, total => { page.value = Math.min(page.value, Math.max(1, Math.ceil(total / pageSize.value))) })
+function updateSort(event: { prop: string; order: 'ascending' | 'descending' | null }): void {
+  sort.value = event.order ? { prop: event.prop, order: event.order } : undefined
+  page.value = 1
+}
+function openRoute(name: string, row?: InfrastructureDevice): void {
+  const destination = router.resolve(row ? { name, params: { deviceId: row.device_uuid } } : { name, query: { station_id: node.value?.station?.id } })
+  void workspace.openOrActivateRoute(destination.fullPath)
+}
+function openMaintenance(rows: InfrastructureDevice[]): void {
+  maintenanceTargets.value = [...rows]
+  maintenanceVisible.value = true
+}
+function maintenanceSaved(deviceUuids: string[]): void {
+  notifyDeviceInventoryChanged({ siteId: props.siteId, updatedDeviceUuids: deviceUuids })
+}
+function saveWorkbenchState(): void {
+  if (snapshot.value?.site_id !== props.siteId) return
+  try {
+    sessionStorage.setItem(`nc:organization:${props.siteId}`, JSON.stringify({
+      selectedUid: selectedUid.value, view: viewMode.value, context: contextMode.value,
+      unassociated: showUnassociated.value, search: search.value, kind: kindFilter.value,
+      device: selectedDevice.value?.device_uuid, density: density.value,
+    }))
+  } catch { /* Storage may be unavailable in a restricted host. */ }
+}
+watch([selectedUid, viewMode, contextMode, showUnassociated, search, kindFilter, selectedDevice, density], saveWorkbenchState)
 const historyNames = computed(() => node.value?.aliases.filter(alias => alias.name.trim() && alias.name !== node.value?.name && (alias.name_type !== 'engineering' || alias.valid_to)) ?? [])
 const relationshipNode = computed(() => snapshot.value?.nodes.find(item => item.uid === relationshipNodeUid.value) || node.value)
 
@@ -95,6 +197,8 @@ async function selectNode(uid = '', unassociated = false): Promise<void> {
   contextMode.value = 'open'
   selectedUid.value = uid
   showUnassociated.value = unassociated
+  if (unassociated) viewMode.value = 'devices'
+  selectedRows.value = []
   selectedDevice.value = undefined
   selectedAp.value = undefined
   relationshipNodeUid.value = ''
@@ -111,11 +215,21 @@ async function selectDevice(device: InfrastructureDevice): Promise<void> {
 
 watch(() => [props.siteId, props.revisionKey, props.initialNodeUid, retry.value], async (_, __, cleanup) => {
   if (!props.siteId) return
+  const restoring = snapshot.value?.site_id !== props.siteId
   const controller = new AbortController()
   cleanup(() => controller.abort())
-  if (snapshot.value?.site_id !== props.siteId) {
+  if (restoring) {
     snapshot.value = undefined
-    selectNode()
+    selectedUid.value = ''
+    showUnassociated.value = false
+    selectedDevice.value = undefined
+    contextMode.value = 'closed'
+    selectedAp.value = undefined
+    relationshipNodeUid.value = ''
+    selectedRows.value = []
+    search.value = ''
+    kindFilter.value = ''
+    viewMode.value = 'nodes'
   }
   error.value = ''
   loading.value = true
@@ -127,6 +241,21 @@ watch(() => [props.siteId, props.revisionKey, props.initialNodeUid, retry.value]
     }
     if (controller.signal.aborted) return
     snapshot.value = result
+    if (restoring && !props.initialNodeUid) {
+      try {
+        const state = JSON.parse(sessionStorage.getItem(`nc:organization:${siteId}`) || '{}')
+        const restoredNode = result.nodes.find(item => item.uid === state.selectedUid)
+        selectedUid.value = restoredNode?.uid ?? ''
+        showUnassociated.value = state.unassociated === true && !restoredNode
+        viewMode.value = state.view === 'devices' ? 'devices' : 'nodes'
+        contextMode.value = state.context === 'open' || state.context === 'compact' ? state.context : 'closed'
+        search.value = typeof state.search === 'string' ? state.search : ''
+        kindFilter.value = kindOptions.find(([kind]) => kind === state.kind)?.[0] ?? ''
+        density.value = state.density === 'compact' || state.density === 'comfortable' ? state.density : 'normal'
+        const scope = showUnassociated.value ? result.unassociated_devices : restoredNode?.devices ?? lineDevices.value
+        selectedDevice.value = scope.find(item => item.device_uuid === state.device)
+      } catch { /* Ignore preferences that cannot be read. */ }
+    }
     if (props.initialNodeUid && props.initialNodeUid !== selectedUid.value) {
       if (result.nodes.some(item => item.uid === props.initialNodeUid)) await selectNode(props.initialNodeUid)
       else {
@@ -135,10 +264,8 @@ watch(() => [props.siteId, props.revisionKey, props.initialNodeUid, retry.value]
       }
     }
     if (selectedUid.value && !node.value) selectNode()
-    const candidates = showUnassociated.value ? result.unassociated_devices : node.value?.devices
-    if (selectedDevice.value && !candidates?.some((item) => item.device_uuid === selectedDevice.value?.device_uuid)) {
-      selectedDevice.value = undefined
-    }
+    const candidates = showUnassociated.value ? result.unassociated_devices : node.value?.devices ?? lineDevices.value
+    if (selectedDevice.value) selectedDevice.value = candidates.find(item => item.device_uuid === selectedDevice.value?.device_uuid)
   } catch {
     if (!controller.signal.aborted) error.value = '组织结构查询失败'
   } finally {
@@ -226,9 +353,10 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
     <header class="workbench-header" :aria-busy="loading">
       <div class="site-title">
         <strong>{{ snapshot?.line_name || '线路待配置' }}</strong>
+        <span>组织结构</span>
       </div>
       <dl v-if="snapshot" class="site-counts">
-        <div><dt>线路设备</dt><dd>{{ snapshot.device_count }}</dd></div>
+        <div><dt>线路设备</dt><dd>{{ lineDevices.length }}</dd></div>
         <div><dt>车站</dt><dd>{{ stationCount }}</dd></div>
         <div><dt>车辆段与停车场</dt><dd>{{ depotCount }}</dd></div>
         <div><dt>列车</dt><dd>{{ trainCount }}</dd></div>
@@ -246,8 +374,8 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
       <el-button :aria-expanded="contextMode === 'open'" @click="contextMode = contextMode === 'open' ? 'closed' : 'open'">{{ t('shell.toggle_context', '上下文') }}</el-button>
         <header class="section-heading">
           <h3 class="selected-node">{{ selectedDevice ? t('infrastructure.device_context', '设备工程上下文') : showUnassociated ? '未关联设备' : node?.name ?? t('infrastructure.line_overview', '线路概览') }}</h3>
-          <el-button v-if="node?.station && isFeatureEnabled('capability.rail_transit.wireless_dashboard')" link type="primary" @click="router.push({ name: 'rail-transit-wireless-dashboard', query: { station_id: node.station.id } })">{{ t('engineering.wireless', '无线看板') }}</el-button>
-          <template v-if="snapshot?.organization_initialized && snapshot.organization_writable && isFeatureEnabled('capability.rail_infrastructure.write')">
+          <el-button v-if="node?.station && isFeatureEnabled('capability.rail_transit.wireless_dashboard')" link type="primary" @click="openRoute('rail-transit-wireless-dashboard')">{{ t('engineering.wireless', '无线看板') }}</el-button>
+          <template v-if="canWriteOrganization">
             <div>
               <el-button size="small" @click="nodeDialog = 'add'">新增组织</el-button>
               <el-button v-if="node?.source === 'engineering' && node.kind !== 'train' && node.kind !== 'section'" size="small" @click="nodeDialog = 'edit'">编辑组织</el-button>
@@ -260,7 +388,11 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
     <div v-loading="loading" class="workbench-columns" :class="'context-' + contextMode">
       <nav class="workbench-column organization" aria-label="组织结构树">
-        <button class="tree-root" type="button" :aria-pressed="!node && !showUnassociated" @click="selectNode()">{{ t('infrastructure.line_overview', '线路概览') }}</button>
+        <header class="navigation-heading">
+          <strong>组织结构导航</strong>
+          <el-button v-if="canWriteOrganization" size="small" aria-label="新增组织" @click="nodeDialog = 'add'">+</el-button>
+        </header>
+        <button class="tree-root" type="button" :aria-pressed="!node && !showUnassociated" @click="selectNode()">{{ snapshot?.line_name || t('infrastructure.line_overview', '线路概览') }}</button>
         <details v-for="group in filteredGroups" :key="group.name" open>
           <summary>{{ group.name }} <span>{{ group.items.length }}</span></summary>
           <InfrastructureTreeNode v-for="item in group.items" :key="item.uid" :node="item" :label="nodeLabel(item)" :selected-uid="selectedUid" :selected-device-id="selectedDevice?.device_uuid" :aps="aps"
@@ -270,6 +402,53 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
         <button v-if="snapshot" class="tree-node unassociated" type="button" :aria-pressed="showUnassociated"
           @click="selectNode('', true)">未关联设备 <span v-if="snapshot.unassociated_device_count">{{ snapshot.unassociated_device_count }}</span></button>
       </nav>
+
+      <main class="organization-main" :class="'density-' + density">
+        <div v-if="snapshot" class="overview-cards">
+          <button type="button" @click="selectNode(); viewMode = 'devices'; kindFilter = ''"><span>线路设备</span><strong>{{ lineDevices.length }}</strong></button>
+          <button type="button" @click="kindFilter = 'station'; viewMode = 'nodes'"><span>车站</span><strong>{{ stationCount }}</strong></button>
+          <button type="button" @click="kindFilter = 'depot'; viewMode = 'nodes'"><span>车辆段与停车场</span><strong>{{ depotCount }}</strong></button>
+          <button type="button" @click="kindFilter = 'train'; viewMode = 'nodes'"><span>列车</span><strong>{{ trainCount }}</strong></button>
+          <button type="button" @click="selectNode('', true)"><span>未关联设备</span><strong>{{ snapshot.unassociated_device_count }}</strong></button>
+        </div>
+        <div class="list-toolbar">
+          <el-radio-group v-model="viewMode" aria-label="工作区视图">
+            <el-radio-button value="nodes">节点列表</el-radio-button>
+            <el-radio-button value="devices">设备列表</el-radio-button>
+          </el-radio-group>
+          <el-select v-model="density" class="kind-filter" aria-label="表格密度">
+            <el-option value="compact" label="紧凑" />
+            <el-option value="normal" label="标准" />
+            <el-option value="comfortable" label="舒展" />
+          </el-select>
+          <el-button v-if="viewMode === 'devices' && canMaintainDevices && selectedRows.length" @click="openMaintenance(selectedRows)">
+            批量设置（{{ selectedRows.length }}）
+          </el-button>
+        </div>
+        <div class="organization-table">
+          <NcDataTable v-if="viewMode === 'nodes'" table-id="organization-nodes" route-key="/rail-transit/infrastructure"
+            :data="pagedNodes" :columns="nodeColumns" :compact="density === 'compact'" row-key="uid"
+            height="100%" @row-click="row => selectNode(row.uid)" @row-dblclick="row => selectNode(row.uid)" @sort-change="updateSort">
+            <template #cell-name="{ row }">
+              <button class="tree-node" type="button" :style="{ paddingInlineStart: (row.depth * 12 + 8) + 'px' }"
+                :aria-pressed="selectedUid === row.uid" @click.stop="selectNode(row.uid)">{{ nodeLabel(row) }}</button>
+            </template>
+          </NcDataTable>
+          <NcDataTable v-else table-id="organization-devices" route-key="/rail-transit/infrastructure"
+            :data="pagedDevices" :columns="deviceColumns" :compact="density === 'compact'" row-key="device_uuid"
+            height="100%" @row-dblclick="selectDevice" @selection-change="selectedRows = $event" @sort-change="updateSort">
+            <template #cell-name="{ row }"><button class="tree-node" type="button" @click="selectDevice(row)">{{ row.name }}</button></template>
+            <template #cell-actions="{ row }">
+              <el-button link type="primary" @click="selectDevice(row)">详情</el-button>
+              <el-button v-if="isFeatureEnabled('module.devices')" link type="primary" @click="openRoute('device-detail', row)">档案</el-button>
+              <el-button v-if="isFeatureEnabled('module.console')" link type="primary"
+                @click="openDeviceConsoleTab({ deviceUuid: row.device_uuid, deviceName: row.name, primaryAddress: row.primary_address })">控制台</el-button>
+            </template>
+          </NcDataTable>
+        </div>
+        <el-pagination v-model:current-page="page" v-model:page-size="pageSize" :page-sizes="[25, 50, 100]"
+          :total="listTotal" layout="total, sizes, prev, pager, next" />
+      </main>
 
       <ContextPanel v-model:mode="contextMode" class="organization-context"
         :title="selectedAp ? t('infrastructure.ap_details', 'AP 详情') : selectedDevice ? t('infrastructure.device_details', '设备详情') : t('infrastructure.node_details', '工程资料')"
@@ -293,10 +472,14 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
         <template v-if="selectedDevice">
           <p v-if="deviceQueryFailed" class="empty-state">{{ t('infrastructure.device_query_failed', '设备工程信息查询失败') }}</p>
           <dl class="node-facts">
+            <div v-if="selectedDevice.primary_address"><dt>管理 IP</dt><dd>{{ selectedDevice.primary_address }}</dd></div>
+            <div v-if="selectedDevice.project_phase"><dt>建设阶段</dt><dd>{{ phaseLabels[selectedDevice.project_phase] }}</dd></div>
+            <div v-if="selectedDevice.work_scope_status"><dt>参与收集</dt><dd>{{ selectedDevice.work_scope_status === 'included' ? '是' : '否' }}</dd></div>
             <div v-if="deviceOverview?.model"><dt>{{ t('infrastructure.model', '设备型号') }}</dt><dd>{{ deviceOverview.model }}</dd></div>
             <div v-if="node"><dt>{{ t('infrastructure.owner', '工程节点') }}</dt><dd>{{ node.name }}</dd></div>
             <div v-if="deviceOverview?.engineering_context?.physical_location"><dt>{{ t('infrastructure.location', '安装位置') }}</dt><dd>{{ deviceOverview.engineering_context.physical_location }}</dd></div>
           </dl>
+          <el-button v-if="canMaintainDevices" size="small" @click="openMaintenance([selectedDevice])">编辑工程属性</el-button>
           <details class="node-section engineering-relations">
             <summary>{{ t('infrastructure.relationships', '工程关系') }}</summary>
             <el-select v-if="showUnassociated && selectedDevice.device_role !== 'wireless_controller'" :model-value="relationshipNodeUid" :placeholder="t('infrastructure.select_engineering_node', '选择工程节点')" @update:model-value="selectRelationshipNode">
@@ -316,7 +499,11 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
           </ul>
           <p v-else class="empty-state">{{ showUnassociated ? '没有未关联设备' : '工程关联待配置' }}</p>
         </section>
-        <p v-if="!node && !showUnassociated && !selectedDevice" class="empty-state">选择组织树节点查看工程资料与设备。</p>
+        <dl v-if="!node && !showUnassociated && !selectedDevice && snapshot" class="node-facts">
+          <div><dt>线路设备</dt><dd>{{ lineDevices.length }}</dd></div>
+          <div><dt>车站</dt><dd>{{ stationCount }}</dd></div>
+          <div><dt>列车</dt><dd>{{ trainCount }}</dd></div>
+        </dl>
         <section v-if="selectedDevice?.device_role === 'switch' && isFeatureEnabled('module.trackside_ap')" class="node-section" aria-label="交换机下挂 AP">
           <h4>{{ t('infrastructure.switch_ap', '交换机关联 AP') }} <span v-if="aps && !aps.partial_data && !aps.unavailable_sources?.length">{{ aps.total }}</span></h4>
           <p v-if="apLoading" class="empty-state">正在读取 LLDP 与 AP Identity</p>
@@ -358,6 +545,9 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
     <OrganizationNodeDialog v-if="nodeDialog && snapshot" :key="siteId" :site-id="siteId" :nodes="snapshot.nodes"
       :current="node" :editing="nodeDialog === 'edit'" @close="nodeDialog = undefined"
       @saved="uid => { nodeDialog = undefined; void selectNode(uid); retry++ }" />
+    <DeviceArchiveMaintenanceDialog :key="siteId" v-model="maintenanceVisible" mode="batch" group="engineering" engineering-only
+      :device-uuids="maintenanceTargets.map(row => row.device_uuid)" :selected-devices="maintenanceTargets" :categories="[]" :vendors="[]"
+      @saved="maintenanceSaved" />
   </section>
 </template>
 
@@ -379,7 +569,19 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
 .compact-switch button { padding: 5px 10px; color: inherit; background: transparent; border: 1px solid var(--nc-border); border-radius: 5px; cursor: pointer; }
 .compact-switch button:disabled { color: var(--nc-text-secondary); cursor: default; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.workbench-columns { display: grid; flex: 1; grid-template-columns: minmax(0, 1fr) clamp(344px, 24cqw, 380px); grid-template-rows: minmax(0, 1fr); min-width: 0; min-height: 0; border: 1px solid var(--nc-border); border-radius: 8px; overflow: hidden; }
+.workbench-columns { position: relative; display: grid; flex: 1; grid-template-columns: clamp(280px, 16cqw, 356px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-width: 0; min-height: 0; gap: var(--nc-space-2); overflow: hidden; }
+.organization, .organization-main { background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-radius: 8px; }
+.navigation-heading, .list-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.organization-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; gap: var(--nc-space-2); padding: var(--nc-space-3); }
+.organization-table { flex: 1; min-height: 0; }
+.organization-context { position: absolute; top: 0; right: 0; bottom: 0; z-index: 3; width: min(420px, 100%); box-shadow: var(--nc-shadow-sidebar); }
+.organization-context.compact { width: 48px; }
+.overview-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: var(--nc-space-2); }
+.overview-cards button { display: grid; gap: 3px; padding: var(--nc-space-2); text-align: start; background: var(--nc-bg-page); border: 1px solid var(--nc-border); border-radius: 6px; color: var(--nc-text-primary); cursor: pointer; }
+.overview-cards button:hover { border-color: var(--nc-primary); }
+.overview-cards span { color: var(--nc-text-secondary); }
+.overview-cards strong { font-size: var(--nc-font-size-title); }
+.density-comfortable :deep(.el-table__cell) { padding-block: 10px; }
 .workbench-column { min-width: 0; min-height: 0; padding: 12px; overflow: auto; overscroll-behavior: contain; }
 .workbench-column + .workbench-column { border-left: 1px solid var(--nc-border); }
 .organization details { margin: 6px 0 10px; }
@@ -411,12 +613,10 @@ button[aria-pressed="true"] { color: var(--el-color-primary); }
 .device-content > .relationship-editor { flex: 0 1 auto; overflow: auto; }
 .kind-filter { width: 132px; }
 .section-heading { flex: 1 1 100%; }
-.context-compact { grid-template-columns: minmax(0, 1fr) 48px; }
-.context-closed { grid-template-columns: minmax(0, 1fr); }
 .node-content { flex: none; }
 .device-content { min-height: 420px; }
 @container (max-width: 740px) {
-  .workbench-columns:not(.context-compact):not(.context-closed) { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(140px, .4fr) minmax(0, 1fr); }
+  .workbench-columns { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(100px, .33fr) minmax(0, 1fr); }
   .site-counts { order: 1; flex-basis: 100%; }
 }
 </style>

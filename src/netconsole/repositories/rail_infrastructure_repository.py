@@ -57,9 +57,18 @@ class RailInfrastructureRepository:
                 return facts
             columns = {row[1] for row in conn.execute("PRAGMA table_info(devices)")}
             station_id = "d.station_id" if "station_id" in columns else "'' AS station_id"
+            fields = ", ".join([
+                _DEVICE_FIELDS,
+                "COALESCE(d.primary_address, '') AS primary_address" if "primary_address" in columns else "'' AS primary_address",
+                "d.project_phase" if "project_phase" in columns else "NULL AS project_phase",
+                "d.work_scope_status" if "work_scope_status" in columns else "NULL AS work_scope_status",
+                "COALESCE((SELECT f.model FROM device_facts f WHERE f.device_uuid=d.device_uuid), '') AS model"
+                if "device_facts" in tables and "model" in {row[1] for row in conn.execute("PRAGMA table_info(device_facts)")}
+                else "'' AS model",
+            ])
             facts.devices = [
                 dict(row) for row in conn.execute(
-                    f"SELECT {_DEVICE_FIELDS}, {station_id} FROM devices d ORDER BY d.name, d.device_uuid"
+                    f"SELECT {fields}, {station_id} FROM devices d ORDER BY d.name, d.device_uuid"
                 )
             ]
             if not (RAIL_INFRASTRUCTURE_TABLES - {"rail_infra_device_section", "rail_infra_relation_history", "rail_infra_relation_audit", "rail_infra_relation_state", "rail_infra_node_layout"}).issubset(tables):
@@ -87,10 +96,10 @@ class RailInfrastructureRepository:
                         node["name"] = layout["display_name"] or node["name"]
                         node["code"] = layout["display_code"]
             for row in conn.execute(
-                f"SELECT l.node_uid AS uid, {_DEVICE_FIELDS}, l.engineering_role AS role, l.section_uid "
+                f"SELECT l.node_uid AS uid, {fields}, l.engineering_role AS role, l.section_uid "
                 "FROM rail_infra_device_link l JOIN devices d ON d.device_uuid = l.device_uuid "
                 "UNION ALL "
-                f"SELECT a.train_uid, {_DEVICE_FIELDS}, 'MR-' || a.position, NULL "
+                f"SELECT a.train_uid, {fields}, 'MR-' || a.position, NULL "
                 "FROM rail_infra_train_mr a JOIN devices d ON d.device_uuid = a.device_uuid "
                 "WHERE a.active_to IS NULL ORDER BY role, name, device_uuid"
             ):
@@ -114,7 +123,7 @@ class RailInfrastructureRepository:
                 uid = values.pop("node_uid")
                 facts.projects[uid].append(InfrastructureProjectDTO(**values))
             section_rows = conn.execute(
-                f"SELECT s.section_uid, {_DEVICE_FIELDS}, s.engineering_role AS role "
+                f"SELECT s.section_uid, {fields}, s.engineering_role AS role "
                 "FROM rail_infra_device_section s JOIN devices d ON d.device_uuid=s.device_uuid"
             ) if "rail_infra_device_section" in tables else []
             for row in section_rows:

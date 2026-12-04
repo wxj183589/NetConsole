@@ -30,7 +30,8 @@ const props = defineProps<{
   group: EditGroup
   device?: DeviceListItem | null
   deviceUuids: string[]
-  selectedDevices: DeviceListItem[]
+  selectedDevices: Array<{ device_uuid: string; name: string; primary_address?: string; project_phase?: ProjectPhase | null; work_scope_status?: WorkScopeStatus | null; device_role?: string; device_type?: string | null }>
+  engineeringOnly?: boolean
   categories: Array<{ code: string; label: string; subcategories: Array<{ code: string; label: string }> }>
   vendors: Array<{ value: string; label: string }>
 }>()
@@ -271,7 +272,7 @@ function displayValue(value: unknown): string {
         <div v-if="mode === 'batch'" class="selection-summary">
           <strong>已选择 {{ deviceUuids.length }} 台设备</strong>
           <span v-for="device in selectedSummary" :key="device.device_uuid">
-            {{ device.name }} · {{ device.primary_address }} · {{ phaseOptions.find(item => item.value === device.project_phase)?.label || '未指定' }} · {{ device.work_scope_status === 'excluded' ? '不参与收集' : '参与收集' }}
+            {{ device.name }} · {{ device.primary_address || '—' }} · {{ phaseOptions.find(item => item.value === device.project_phase)?.label || '未指定' }} · {{ device.work_scope_status === 'excluded' ? '不参与收集' : device.work_scope_status === 'included' ? '参与收集' : '—' }}
           </span>
           <small v-if="deviceUuids.length > selectedSummary.length">另有 {{ deviceUuids.length - selectedSummary.length }} 台跨页选择设备</small>
         </div>
@@ -290,7 +291,7 @@ function displayValue(value: unknown): string {
           <small class="readonly-note">设备型号和序列号来自采集事实，当前为采集只读（NOT_SUPPORTED），不会写入设备基础资料。</small>
         </section>
 
-        <section v-if="group === 'basic' || mode === 'batch'" class="field-section">
+        <section v-if="!engineeringOnly && (group === 'basic' || mode === 'batch')" class="field-section">
           <h3>基础资料</h3>
           <div class="field-grid">
             <el-form-item v-for="field in basicFields" :key="field" :label="fieldLabel(field)" class="switch-field">
@@ -328,7 +329,7 @@ function displayValue(value: unknown): string {
           </div>
         </section>
 
-        <section v-if="group === 'relationships' || mode === 'batch'" class="field-section">
+        <section v-if="!engineeringOnly && (group === 'relationships' || mode === 'batch')" class="field-section">
           <h3>工程关联</h3>
           <el-alert v-if="!options" title="工程关联选项暂不可用，不允许使用自由文本建立关联" type="warning" :closable="false" />
           <div class="field-grid">

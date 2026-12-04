@@ -1,12 +1,17 @@
 import { apiRequest } from './client'
 import type { Section, Station } from '../types/railTransitBaseData'
 import type { TracksideApBusinessRow } from '../types/tracksideApBusiness'
+import type { ProjectPhase, WorkScopeStatus } from '../types/deviceManagement'
 
 export interface InfrastructureDevice {
   device_uuid: string
   name: string
   vendor?: string
   platform?: string
+  primary_address?: string
+  model?: string
+  project_phase?: ProjectPhase | null
+  work_scope_status?: WorkScopeStatus | null
   device_type: string
   device_role: string
   role: string

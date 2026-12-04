@@ -59,6 +59,9 @@ def test_stable_nodes_multiple_projects_and_exact_device_projection(tmp_path):
                 ('infra-switch-1', 'SW-1', 'switch', '', '192.0.2.10', '2026-07-14', '2026-07-14'),
                 ('switch-guess', '大道站-SW', 'switch', '大道站', '192.0.2.11', '2026-07-14', '2026-07-14'),
                 ('infra-ac-1', 'AC-1', 'wireless_controller', '', '192.0.2.12', '2026-07-14', '2026-07-14');
+            UPDATE devices SET project_phase='phase_2', work_scope_status='excluded' WHERE device_uuid='infra-switch-1';
+            INSERT INTO device_facts(device_uuid, model, collected_at, updated_at) VALUES
+                ('infra-switch-1', 'SW-Test', '2026-07-14', '2026-07-14');
             INSERT INTO rail_infra_device_link VALUES
                 ('node-101', 'infra-switch-1', '车站交换机', NULL),
                 ('center-1', 'infra-ac-1', '无线控制器', NULL);
@@ -73,6 +76,10 @@ def test_stable_nodes_multiple_projects_and_exact_device_projection(tmp_path):
     assert {alias.name for alias in station.aliases} == {"大道东站", "东站"}
     assert {project.project_id for project in station.projects} == {"phase-1", "phase-2"}
     assert [device.device_uuid for device in station.devices] == ["infra-switch-1"]
+    assert station.devices[0].primary_address == "192.0.2.10"
+    assert station.devices[0].model == "SW-Test"
+    assert station.devices[0].project_phase == "phase_2"
+    assert station.devices[0].work_scope_status == "excluded"
     assert center.ac_service_stations == ["0101 大道开通站", "0102 实验车辆段"]
     assert any(device.device_uuid == "switch-guess" for device in result.unassociated_devices)
     assert not any(node.name == "车站A" for node in result.nodes)

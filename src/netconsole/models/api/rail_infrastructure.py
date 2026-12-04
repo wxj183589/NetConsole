@@ -13,6 +13,10 @@ class InfrastructureDeviceDTO(ApiModel):
     name: str
     vendor: str = ""
     platform: str = ""
+    primary_address: str = ""
+    model: str = ""
+    project_phase: str | None = None
+    work_scope_status: Literal["included", "excluded"] | None = None
     device_type: str
     device_role: str = ''
     role: str = ""
