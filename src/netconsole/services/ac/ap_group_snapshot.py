@@ -7,8 +7,8 @@ from typing import Iterable
 
 from netconsole.core.atomic_file import atomic_write_bytes, locked_file
 from netconsole.core.paths import PathResolver
-from netconsole.models.api.ac_management import AcApGroupDTO, AcApGroupSnapshotDTO
-from netconsole.parsers.h3c.ac.wlan_ap_group_parser import WlanApGroup, parse_wlan_ap_groups
+from netconsole.models.api.ac_management import AcApGroupDTO, AcApGroupMemberDTO, AcApGroupSnapshotDTO
+from netconsole.parsers.h3c.ac.wlan_ap_group_parser import ApGroupMember, WlanApGroup, parse_wlan_ap_groups
 from netconsole.utils.mac_utils import MacAddressError, normalize_mac
 
 
@@ -41,6 +41,7 @@ def save_ap_group_attempt(
 
 def read_ap_groups(
     paths: PathResolver, site: str, ac_id: str,
+    records: Iterable[tuple[str, str, str]] = (),
 ) -> tuple[AcApGroupSnapshotDTO, tuple[WlanApGroup, ...]]:
     value = _read(_path(paths, site, ac_id))
     groups = ()
@@ -49,6 +50,7 @@ def read_ap_groups(
             groups = parse_wlan_ap_groups(value["output"])
         except (TypeError, ValueError):
             return AcApGroupSnapshotDTO(status="FAILED", message="分组快照无法解析"), ()
+    by_mac, by_name, names = _membership_index(records)
     return AcApGroupSnapshotDTO(
         status=value.get("status", "UNAVAILABLE"),
         message=value.get("message", ""),
@@ -57,6 +59,14 @@ def read_ap_groups(
         groups=[AcApGroupDTO(
             name=item.name, description=item.description, models=list(item.models),
             member_count=None if item.members is None else len(item.members),
+            members=[
+                AcApGroupMemberDTO(
+                    label=names.get(ap_id or "") or member.name or member.mac or "",
+                    ap_id=ap_id,
+                )
+                for member in item.members or ()
+                for ap_id in [_resolve_member(member, by_mac, by_name)]
+            ],
         ) for item in groups],
     ), groups
 
@@ -65,9 +75,23 @@ def group_member_ids(
     group: WlanApGroup, records: Iterable[tuple[str, str, str]],
 ) -> set[str]:
     """Resolve unique members within the caller's already scoped AC inventory."""
+    by_mac, by_name, _ = _membership_index(records)
+    return {
+        ap_id for member in group.members or ()
+        if (ap_id := _resolve_member(member, by_mac, by_name)) is not None
+    }
+
+
+def _membership_index(
+    records: Iterable[tuple[str, str, str]],
+) -> tuple[dict[str, set[str]], dict[str, set[str]], dict[str, str]]:
     by_mac: dict[str, set[str]] = {}
     by_name: dict[str, set[str]] = {}
+    names: dict[str, str] = {}
     for ap_id, name, mac in records:
+        if not ap_id:
+            continue
+        names[ap_id] = name
         if name.strip():
             by_name.setdefault(name.strip().casefold(), set()).add(ap_id)
         try:
@@ -75,11 +99,13 @@ def group_member_ids(
         except MacAddressError:
             continue
         by_mac.setdefault(mac_key, set()).add(ap_id)
-    result: set[str] = set()
-    for member in group.members or ():
-        matches = by_mac.get(member.mac, set()) if member.mac else set()
-        if not matches and member.name:
-            matches = by_name.get(member.name.strip().casefold(), set())
-        if len(matches) == 1:
-            result.update(matches)
-    return result
+    return by_mac, by_name, names
+
+
+def _resolve_member(
+    member: ApGroupMember, by_mac: dict[str, set[str]], by_name: dict[str, set[str]],
+) -> str | None:
+    matches = by_mac.get(member.mac, set()) if member.mac else set()
+    if not matches and member.name:
+        matches = by_name.get(member.name.strip().casefold(), set())
+    return next(iter(matches)) if len(matches) == 1 else None

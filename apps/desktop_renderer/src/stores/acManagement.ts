@@ -90,7 +90,9 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   let taskTimer: number | null = null
   let actionTaskTimer: number | null = null
 
-  const activeAc = computed(() => summary.value?.acs.find((item) => item.id === filters.ac_id) || summary.value?.acs[0])
+  const activeAc = computed(() => filters.ac_id
+    ? summary.value?.acs.find((item) => item.id === filters.ac_id)
+    : summary.value?.acs[0])
 
   async function refreshSummary(): Promise<void> {
     if (summaryBusy) return

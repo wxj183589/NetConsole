@@ -316,7 +316,13 @@ class AcManagementQueryService:
             overviews.append(
                 AcOverviewDTO(
                     id=ac_id,
-                    ap_groups=read_ap_groups(self.paths, site_id, ac_id)[0],
+                    ap_groups=read_ap_groups(
+                        self.paths, site_id, ac_id,
+                        (
+                            (str(row.get("ap_uuid") or ""), str(row.get("ap_name") or ""), str(row.get("ap_mac") or ""))
+                            for row in resources
+                        ),
+                    )[0],
                     name=str(ac.get("name") or ac_id),
                     management_ip=management_ip,
                     web_url=build_https_url(management_ip, https_port) or "",

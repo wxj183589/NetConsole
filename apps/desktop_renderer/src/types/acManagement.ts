@@ -5,7 +5,13 @@ export interface AcOverview {
     message: string
     attempted_at: string
     collected_at: string
-    groups: { name: string; description: string | null; models: string[]; member_count: number | null }[]
+    groups: {
+      name: string
+      description: string | null
+      models: string[]
+      member_count: number | null
+      members?: { label: string; ap_id: string | null }[]
+    }[]
   }
   engineering_context?: DeviceEngineeringContext
   id: string
