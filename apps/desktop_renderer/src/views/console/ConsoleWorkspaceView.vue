@@ -18,7 +18,7 @@ import {
 } from '@element-plus/icons-vue'
 
 import TerminalPane from './TerminalPane.vue'
-import ConsoleContextMenu from './ConsoleContextMenu.vue'
+import NcContextMenu from '../../components/NcContextMenu.vue'
 import TerminalPasteDialog from './TerminalPasteDialog.vue'
 import { activeSiteContext } from '../../stores/siteContext'
 import TerminalQuickConnectDialog from './TerminalQuickConnectDialog.vue'
@@ -210,6 +210,20 @@ const {
   replayTruncated,
 } = useConsoleWorkspace()
 
+const terminalTabMenu = ref<{ id: string; x: number; y: number } | null>(null)
+const terminalMenuTab = computed(() => tabs.value.find(tab => tab.id === terminalTabMenu.value?.id))
+
+function openTerminalTabMenu(event: MouseEvent | KeyboardEvent, id: string): void {
+  const anchor = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const x = event instanceof MouseEvent ? event.clientX : anchor.left
+  const y = event instanceof MouseEvent ? event.clientY : anchor.bottom
+  terminalTabMenu.value = { id, x, y }
+}
+
+function closeTerminalTabMenu(): void {
+  terminalTabMenu.value = null
+}
+
 const syncSelection = ref<string[]>([])
 const connectedTabs = ref(new Set<string>())
 const syncEnabled = ref(false)
@@ -284,13 +298,21 @@ watch(() => JSON.stringify([syncTargets.value.map(tab => tab.id), remoteIds.valu
   syncRevision++
 }, { flush: 'sync' })
 watch(() => props.workspaceVisible, (visible) => {
-  if (!visible) clearSync()
+  if (!visible) {
+    clearSync()
+    hideContextMenu()
+    closeTerminalTabMenu()
+  }
   else {
     void loadDevices()
     if (detachedId.value && connectedTabs.value.has(detachedId.value)) relay({ action: 'ready', ready: true })
   }
 }, { flush: 'sync' })
-onDeactivated(clearSync)
+onDeactivated(() => {
+  clearSync()
+  hideContextMenu()
+  closeTerminalTabMenu()
+})
 onBeforeUnmount(() => { clearSync(); unsubscribeSync?.() })
 onMounted(() => {
   unsubscribeSync = bridge?.onTerminalSync?.((event) => {
@@ -638,6 +660,7 @@ watch([showSftp, sftpWorkspaceId], () => {
         <div v-for="item in sftpWorkspaces" :key="item.id" v-show="item.id === sftpWorkspaceId" class="sftp-instance">
         <TerminalSftpPanel
           :device-uuid="item.deviceUuid" :device-name="item.name" :workspace-id="item.id"
+          :workspace-visible="props.workspaceVisible && showSftp && item.id === sftpWorkspaceId"
           @activity="item.id === sftpWorkspaceId && (sftpActivity = $event)"
         />
         </div>
@@ -645,34 +668,26 @@ watch([showSftp, sftpWorkspaceId], () => {
       <div v-show="showSftp" class="sftp-resizer" role="separator" aria-label="调整 SFTP 面板宽度" aria-orientation="vertical" @pointerdown.prevent="resizeSftp" />
       <main class="console-main" :class="{ 'has-sync-toolbar': showSyncToolbar || detachedSelected }">
         <div class="terminal-tabs">
-          <el-dropdown
+          <div
             v-for="tab in tabs"
             :key="tab.id"
-            trigger="contextmenu"
+            class="terminal-tab"
+            :class="{ active: activeTabId === tab.id, visible: visibleTabIds.has(tab.id) }"
             draggable="true"
+            @contextmenu.prevent.stop="openTerminalTabMenu($event, tab.id)"
+            @keydown.context-menu.prevent.stop="openTerminalTabMenu($event, tab.id)"
+            @keydown.shift.f10.prevent.stop="openTerminalTabMenu($event, tab.id)"
             @dragstart="startTabDrag(tab.id)"
             @dragover.prevent
             @drop="dropTab(tab.id)"
           >
-            <div class="terminal-tab" :class="{ active: activeTabId === tab.id, visible: visibleTabIds.has(tab.id) }">
-              <button class="terminal-tab__select" :aria-pressed="activeTabId === tab.id" :disabled="closingTabIds.has(tab.id)" @click="selectTab(tab.id)">
+            <button class="terminal-tab__select" :aria-pressed="activeTabId === tab.id" :disabled="closingTabIds.has(tab.id)" @click="selectTab(tab.id)">
               <span class="terminal-tab__state" :class="sessionStatusClass(tab.session.state)" />
               <span>{{ tab.session.session_name || tab.session.device_name }}</span>
               <small>{{ tab.session.protocol }}</small>
-              </button>
-              <button class="terminal-tab__close" aria-label="关闭标签并结束会话" :disabled="closingTabIds.has(tab.id)" @click.stop="closeTab(tab.id)"><Close :size="13" /></button>
-            </div>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item @click="cloneSession(tab.session)">克隆会话</el-dropdown-item>
-                <el-dropdown-item @click="renameSession(tab.session)">重命名</el-dropdown-item>
-                <el-dropdown-item @click="saveConnectionTemplate(tab.session)">保存为连接模板</el-dropdown-item>
-                <el-dropdown-item :disabled="closingTabIds.has(tab.id)" @click="closeTab(tab.id)">关闭标签并结束会话</el-dropdown-item>
-                <el-dropdown-item @click="closeOtherTabs(tab.id)">关闭其他标签</el-dropdown-item>
-                <el-dropdown-item @click="closeAllTabs">关闭全部标签</el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
-          </el-dropdown>
+            </button>
+            <button class="terminal-tab__close" aria-label="关闭标签并结束会话" :disabled="closingTabIds.has(tab.id)" @click.stop="closeTab(tab.id)"><Close :size="13" /></button>
+          </div>
           <span v-if="!tabs.length">双击左侧设备打开受控终端</span>
         </div>
 
@@ -729,65 +744,76 @@ watch([showSftp, sftpWorkspaceId], () => {
 
     <TerminalPasteDialog v-if="broadcastDraft" :target="broadcastDraft.target" :initial-text="broadcastDraft.text"
       @confirm="confirmBroadcast" @cancel="broadcastDraft = undefined" />
-    <ConsoleContextMenu
+    <NcContextMenu
+      v-if="terminalTabMenu && terminalMenuTab"
+      :x="terminalTabMenu.x" :y="terminalTabMenu.y" label="终端标签操作" focus-on-open @dismiss="closeTerminalTabMenu"
+    >
+      <button type="button" role="menuitem" @click="cloneSession(terminalMenuTab.session); closeTerminalTabMenu()">克隆会话</button>
+      <button type="button" role="menuitem" @click="renameSession(terminalMenuTab.session); closeTerminalTabMenu()">重命名</button>
+      <button type="button" role="menuitem" @click="saveConnectionTemplate(terminalMenuTab.session); closeTerminalTabMenu()">保存为连接模板</button>
+      <button type="button" role="menuitem" :disabled="closingTabIds.has(terminalMenuTab.id)" @click="closeTab(terminalMenuTab.id); closeTerminalTabMenu()">关闭标签并结束会话</button>
+      <button type="button" role="menuitem" @click="closeOtherTabs(terminalMenuTab.id); closeTerminalTabMenu()">关闭其他标签</button>
+      <button type="button" role="menuitem" @click="closeAllTabs(); closeTerminalTabMenu()">关闭全部标签</button>
+    </NcContextMenu>
+    <NcContextMenu
       v-if="contextMenu.visible && contextDevice"
       class="console-context-menu"
       :x="contextMenu.x" :y="contextMenu.y" label="设备操作" @dismiss="hideContextMenu"
     >
-      <button @click="openDevice(contextDevice); hideContextMenu()">打开终端</button>
-      <button v-if="contextDevice.backup_address && contextDevice.backup_address !== contextDevice.primary_address" @click="openDevice(contextDevice, 'backup'); hideContextMenu()">使用备用地址连接</button>
-      <button v-if="externalTerminalAvailable" :disabled="externalTerminalBusy" @click="openDeviceExternalTerminal(contextDevice); hideContextMenu()">打开外部终端</button>
-      <button :disabled="!contextDevice.primary_address" @click="copyConnectionAddress(contextDevice.primary_address); hideContextMenu()">复制连接地址</button>
-      <button v-if="deviceWebUrl(contextDevice.primary_address)" @click="openDeviceWeb(deviceWebUrl(contextDevice.primary_address)); hideContextMenu()">
+      <button type="button" role="menuitem" @click="openDevice(contextDevice); hideContextMenu()">打开终端</button>
+      <button type="button" role="menuitem" v-if="contextDevice.backup_address && contextDevice.backup_address !== contextDevice.primary_address" @click="openDevice(contextDevice, 'backup'); hideContextMenu()">使用备用地址连接</button>
+      <button type="button" role="menuitem" v-if="externalTerminalAvailable" :disabled="externalTerminalBusy" @click="openDeviceExternalTerminal(contextDevice); hideContextMenu()">打开外部终端</button>
+      <button type="button" role="menuitem" :disabled="!contextDevice.primary_address" @click="copyConnectionAddress(contextDevice.primary_address); hideContextMenu()">复制连接地址</button>
+      <button type="button" role="menuitem" v-if="deviceWebUrl(contextDevice.primary_address)" @click="openDeviceWeb(deviceWebUrl(contextDevice.primary_address)); hideContextMenu()">
         {{ contextDevice.backup_address ? '打开主地址网页' : '打开网页' }}
       </button>
-      <button v-if="contextDevice.backup_address !== contextDevice.primary_address && deviceWebUrl(contextDevice.backup_address)"
+      <button type="button" role="menuitem" v-if="contextDevice.backup_address !== contextDevice.primary_address && deviceWebUrl(contextDevice.backup_address)"
         @click="openDeviceWeb(deviceWebUrl(contextDevice.backup_address)); hideContextMenu()">打开备用地址网页</button>
-      <button @click="openDeviceDetail(contextDevice)">查看设备详情</button>
-      <button @click="selectedDeviceUuids = [contextDevice.device_uuid]; openSelectedDevices(); hideContextMenu()">作为批量目标打开</button>
-    </ConsoleContextMenu>
+      <button type="button" role="menuitem" @click="openDeviceDetail(contextDevice)">查看设备详情</button>
+      <button type="button" role="menuitem" @click="selectedDeviceUuids = [contextDevice.device_uuid]; openSelectedDevices(); hideContextMenu()">作为批量目标打开</button>
+    </NcContextMenu>
 
-    <ConsoleContextMenu
+    <NcContextMenu
       v-if="sessionContextMenu.visible && contextSession"
       class="console-context-menu"
       :x="sessionContextMenu.x" :y="sessionContextMenu.y" label="会话操作" @dismiss="hideContextMenu"
     >
-      <button v-if="deviceWebUrl(assignedDevice(contextSession)?.primary_address)"
+      <button type="button" role="menuitem" v-if="deviceWebUrl(assignedDevice(contextSession)?.primary_address)"
         @click="openDeviceWeb(deviceWebUrl(assignedDevice(contextSession)?.primary_address)); hideContextMenu()">打开主地址网页</button>
-      <button v-if="assignedDevice(contextSession)?.backup_address !== assignedDevice(contextSession)?.primary_address && deviceWebUrl(assignedDevice(contextSession)?.backup_address)"
+      <button type="button" role="menuitem" v-if="assignedDevice(contextSession)?.backup_address !== assignedDevice(contextSession)?.primary_address && deviceWebUrl(assignedDevice(contextSession)?.backup_address)"
         @click="openDeviceWeb(deviceWebUrl(assignedDevice(contextSession)?.backup_address)); hideContextMenu()">打开备用地址网页</button>
-      <button @click="showReplay(contextSession); hideContextMenu()">查看会话记录</button>
-      <button @click="cloneSession(contextSession); hideContextMenu()">克隆会话</button>
-      <button @click="closeTab(contextSession.session_id); hideContextMenu()">关闭当前标签</button>
-      <button @click="closeOtherTabs(contextSession.session_id); hideContextMenu()">关闭其他标签</button>
-      <button @click="renameSession(contextSession); hideContextMenu()">重命名</button>
-      <button @click="saveConnectionTemplate(contextSession); hideContextMenu()">保存为连接模板</button>
-      <button
+      <button type="button" role="menuitem" @click="showReplay(contextSession); hideContextMenu()">查看会话记录</button>
+      <button type="button" role="menuitem" @click="cloneSession(contextSession); hideContextMenu()">克隆会话</button>
+      <button type="button" role="menuitem" @click="closeTab(contextSession.session_id); hideContextMenu()">关闭当前标签</button>
+      <button type="button" role="menuitem" @click="closeOtherTabs(contextSession.session_id); hideContextMenu()">关闭其他标签</button>
+      <button type="button" role="menuitem" @click="renameSession(contextSession); hideContextMenu()">重命名</button>
+      <button type="button" role="menuitem" @click="saveConnectionTemplate(contextSession); hideContextMenu()">保存为连接模板</button>
+      <button type="button" role="menuitem"
         v-if="!['CLOSED', 'FAILED', 'CANCELLED'].includes(contextSession.state)"
         @click="openSession(contextSession); hideContextMenu()"
       >重新打开终端</button>
-      <button
+      <button type="button" role="menuitem"
         v-if="!['CLOSED', 'FAILED', 'CANCELLED'].includes(contextSession.state)"
         @click="terminateSession(contextSession); hideContextMenu()"
       >结束后端会话</button>
-      <button
+      <button type="button" role="menuitem"
         v-if="['DISCONNECTED', 'FAILED', 'CLOSED'].includes(contextSession.state)"
         @click="reconnectSession(contextSession); hideContextMenu()"
       >重连为新会话</button>
-    </ConsoleContextMenu>
+    </NcContextMenu>
 
-    <ConsoleContextMenu
+    <NcContextMenu
       v-if="profileContextMenu.visible && contextProfile"
       class="console-context-menu"
       :x="profileContextMenu.x" :y="profileContextMenu.y" label="连接操作" @dismiss="hideContextMenu"
     >
-      <button @click="openProfile(contextProfile); hideContextMenu()">连接</button>
-      <button v-if="contextProfile.backup_host" @click="connectProfileAtAddress(contextProfile, 'backup'); hideContextMenu()">使用备用地址连接</button>
-      <button @click="editProfile(contextProfile); hideContextMenu()">编辑</button>
-      <button @click="saveProfileAction(contextProfile, 'copy'); hideContextMenu()">复制连接</button>
-      <button @click="saveProfileAction(contextProfile, 'rename'); hideContextMenu()">重命名</button>
-      <button @click="copyConnectionAddress(`${contextProfile.host}:${contextProfile.port}`); hideContextMenu()">复制连接地址</button>
-      <button @click="createProfileFolder(); hideContextMenu()">新建文件夹</button>
+      <button type="button" role="menuitem" @click="openProfile(contextProfile); hideContextMenu()">连接</button>
+      <button type="button" role="menuitem" v-if="contextProfile.backup_host" @click="connectProfileAtAddress(contextProfile, 'backup'); hideContextMenu()">使用备用地址连接</button>
+      <button type="button" role="menuitem" @click="editProfile(contextProfile); hideContextMenu()">编辑</button>
+      <button type="button" role="menuitem" @click="saveProfileAction(contextProfile, 'copy'); hideContextMenu()">复制连接</button>
+      <button type="button" role="menuitem" @click="saveProfileAction(contextProfile, 'rename'); hideContextMenu()">重命名</button>
+      <button type="button" role="menuitem" @click="copyConnectionAddress(`${contextProfile.host}:${contextProfile.port}`); hideContextMenu()">复制连接地址</button>
+      <button type="button" role="menuitem" @click="createProfileFolder(); hideContextMenu()">新建文件夹</button>
       <label class="profile-move">
         移动至
         <select :value="contextProfile.folder_id" @change="saveProfileAction(contextProfile, 'move', ($event.target as HTMLSelectElement).value); hideContextMenu()">
@@ -795,8 +821,8 @@ watch([showSftp, sftpWorkspaceId], () => {
           <option v-for="folder in profileFolders" :key="folder.folder_id" :value="folder.folder_id">{{ folder.name }}</option>
         </select>
       </label>
-      <button @click="removeProfile(contextProfile); hideContextMenu()">删除</button>
-    </ConsoleContextMenu>
+      <button type="button" role="menuitem" @click="removeProfile(contextProfile); hideContextMenu()">删除</button>
+    </NcContextMenu>
 
     <el-drawer v-model="historyVisible" title="会话历史" size="720px" @open="showHistory">
       <div class="history-toolbar">
@@ -966,9 +992,6 @@ watch([showSftp, sftpWorkspaceId], () => {
 .terminal-empty-state strong { color: var(--nc-text-code); }
 .terminal-empty-state span { font-size: 12px; }
 
-.console-context-menu { position: fixed; z-index: 4000; display: grid; width: 170px; padding: 5px; border: 1px solid var(--nc-border); border-radius: 7px; background: var(--nc-bg-elevated); box-shadow: var(--nc-shadow-floating); }
-.console-context-menu button { padding: 7px 9px; border: 0; border-radius: 5px; text-align: left; color: inherit; background: transparent; cursor: pointer; }
-.console-context-menu button:hover { background: var(--nc-bg-active); }
 .history-toolbar, .replay-summary { display: flex; align-items: center; gap: 10px; }
 .history-toolbar .console-search { flex: 1; margin: 0 0 12px; }
 .replay-summary { margin-bottom: 10px; color: var(--nc-text-secondary); font-size: 12px; }

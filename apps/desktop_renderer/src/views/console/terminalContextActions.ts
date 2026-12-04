@@ -28,15 +28,6 @@ export function describeTerminalPaste(text: string) {
   }
 }
 
-export function menuPosition(x: number, y: number, size: { width: number; height: number }, width: number, height: number) {
-  const pad = 8
-  const axis = (pointer: number, extent: number, limit: number) => {
-    const start = pointer + extent <= limit - pad ? pointer : pointer - extent
-    return Math.max(pad, Math.min(start, limit - extent - pad))
-  }
-  return { left: axis(x, size.width, width), top: axis(y, size.height, height) }
-}
-
 export function deviceWebUrl(address: string | undefined): string {
   const host = address?.trim()
   if (!host || !/^[\p{L}\p{N}.:[\]-]+$/u.test(host)) return ''

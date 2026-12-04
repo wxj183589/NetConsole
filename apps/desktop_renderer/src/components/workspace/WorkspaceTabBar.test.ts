@@ -37,7 +37,8 @@ describe('WorkspaceTabBar', () => {
     expect(wrapper.findAll('.workspace-tab')).toHaveLength(2)
     expect(wrapper.get('.workspace-tab.active').text()).toContain('设备管理')
     await wrapper.findAll('.workspace-tab')[0].trigger('contextmenu')
-    await wrapper.findAll('.workspace-tab-context button')[2].trigger('click')
+    document.body.querySelectorAll<HTMLButtonElement>('.workspace-tab-context button')[2].click()
+    await flushPromises()
     expect(store.tabs[0].pinned).toBe(true)
 
     await wrapper.get('.workspace-tab.active .workspace-tab__close').trigger('click')
@@ -65,10 +66,14 @@ describe('WorkspaceTabBar', () => {
     })
 
     await wrapper.get('.workspace-tab.active').trigger('contextmenu')
-    const duplicate = wrapper.findAll('.workspace-tab-context button')[1]
-    expect(duplicate.attributes('disabled')).toBeDefined()
+    const duplicate = document.body.querySelectorAll<HTMLButtonElement>('.workspace-tab-context button')[1]
+    expect(duplicate.disabled).toBe(true)
     expect(await store.duplicateTab()).toBeNull()
     expect(store.tabs.filter((tab) => tab.routeName === 'mesh')).toHaveLength(1)
+
+    await store.activateTab(store.tabs[0].id)
+    await flushPromises()
+    expect(document.body.querySelector('.workspace-tab-context')).toBeNull()
     wrapper.unmount()
   })
 })

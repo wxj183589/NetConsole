@@ -8,6 +8,7 @@ import type { TaskItem } from '../../types/task'
 import JobCenterView from './JobCenterView.vue'
 import source from './JobCenterView.vue?raw'
 import detailSource from '../../task-center/components/TaskDetailDrawer.vue?raw'
+import logSource from '../../task-center/components/TaskDetailLogs.vue?raw'
 
 it('uses Backend text integrity instead of guessing from replacement characters', () => {
   expect(detailSource).toContain('historicalTextDamaged')
@@ -21,12 +22,13 @@ it('uses Backend text integrity instead of guessing from replacement characters'
 })
 
 it('describes task logs as expanded by default and keeps the manual toggle', () => {
-  expect(detailSource).toContain("store.selected.finished_time ? '历史日志' : '实时日志'")
-  expect(detailSource).toContain('上限 300')
-  expect(detailSource).toContain("store.logsExpanded ? '隐藏日志' : '显示日志'")
-  expect(detailSource).toContain('businessLogSummaryLines')
-  expect(detailSource).toContain('未执行摘要')
-  expect(detailSource).toContain('flex: 1 1 auto')
+  expect(detailSource).toContain(':expanded="store.logsExpanded"')
+  expect(detailSource).toContain('@update:expanded="store.setLogsExpanded"')
+  expect(logSource).toContain('历史日志')
+  expect(logSource).toContain('实时日志')
+  expect(logSource).toContain('隐藏日志')
+  expect(logSource).toContain('显示日志')
+  expect(logSource).toContain('加载更早日志')
 })
 
 it('renders the controlled point-table preview summary instead of a generic empty record count', () => {
@@ -55,6 +57,7 @@ vi.mock('../../api/client', async (importOriginal) => ({
   apiRequest: taskApi.request,
 }))
 const messageMocks = vi.hoisted(() => ({
+  confirm: vi.fn(),
   error: vi.fn(),
   info: vi.fn(),
   success: vi.fn(),
@@ -96,6 +99,7 @@ vi.mock('element-plus', async () => {
     ElInput: empty,
     ElLoadingDirective: {},
     ElMessage: messageMocks,
+    ElMessageBox: { confirm: messageMocks.confirm },
     ElOption: empty,
     ElProgress: empty,
     ElResult: empty,
@@ -164,6 +168,7 @@ vi.mock('element-plus/es', async () => {
     ElButton: passthrough('button'),
     ElSkeleton: passthrough('div'),
     ElMessage: messageMocks,
+    ElMessageBox: { confirm: messageMocks.confirm },
     ElDescriptions: passthrough('descriptions'),
     ElDescriptionsItem: passthrough('descriptions-item'),
     ElDialog: passthrough('dialog'),
@@ -358,6 +363,7 @@ describe('Job Center saved artifact capability lifecycle', () => {
     routeState.name = undefined
     platformMocks.open.mockResolvedValue({ success: true })
     platformMocks.reveal.mockResolvedValue({ success: true })
+    messageMocks.confirm.mockResolvedValue(undefined)
     vi.stubGlobal('document', {
       hidden: false,
       addEventListener: vi.fn(),
@@ -518,9 +524,14 @@ describe('Job Center saved artifact capability lifecycle', () => {
 
     setMode?.('open')
     await nextTick()
+    expect(findButton(root, '停止任务')).toBeUndefined()
+    store.selected = { ...task('B'), status: 'RUNNING' }
+    await nextTick()
     platformMocks.download.mockResolvedValueOnce({ status: 'saved', capabilityId: 'cap-B2' })
     await click(findButton(root, '另存 Artifact')!)
-    await click(findButton(root, '停止 / 取消')!)
+    await click(findButton(root, '停止任务')!)
+    expect(messageMocks.confirm).toHaveBeenCalledOnce()
+    expect(store.requestCancel).toHaveBeenCalledOnce()
     expect(findButton(root, '打开文件')).toBeUndefined()
 
     app.unmount()
@@ -678,9 +689,16 @@ describe('Job Center saved artifact capability lifecycle', () => {
 
     const text = textContent(root)
     expect(text).toContain('常驻运行 · 已完成 63 次轮询')
-    expect(text).toContain('WAITING')
-    expect(text).toContain('63 / 62 / 1')
     expect(text).not.toContain('29%')
+    const advanced = descendants(root).find((target) => target.props.class === 'task-advanced')!
+    const fields = new Map(descendants(advanced).filter((target) => target.type === 'dt').map((term) => [
+      textContent(term).replace(/\s*复制$/, ''),
+      textContent(term.parent!.children.find((target) => target.type === 'dd')!),
+    ]))
+    expect(fields.get('连接状态')).toBe('WAITING')
+    expect(fields.get('轮询次数')).toBe('63')
+    expect(fields.get('轮询成功')).toBe('62')
+    expect(fields.get('轮询失败')).toBe('1')
     app.unmount()
   })
 
@@ -726,16 +744,15 @@ describe('Job Center saved artifact capability lifecycle', () => {
     setMode?.('open')
     await nextTick()
 
-    const text = textContent(root)
-    expect(text).toContain('业务结果：部分成功')
-    expect(text).toContain('任务状态：已完成 · 部分成功')
-    expect(text).toContain('成功 745 / 失败 0 / 跳过 1 / 告警 0')
-    expect(text).toContain('connection_incomplete')
-    expect(text).toContain('745')
-    expect(text).toContain('未执行')
-    expect(text).toContain('未执行摘要')
-    expect(text).toContain('未执行 1：连接信息不完整 1')
-    expect(text).toContain('连接信息不完整')
+    const overview = descendants(root).find((target) => target.props['aria-label'] === '任务概况')!
+    const result = descendants(root).find((target) => String(target.props.class).includes('task-result'))!
+    expect(textContent(overview)).toContain('部分成功')
+    expect(textContent(result)).toContain('执行结果')
+    expect(textContent(result)).toContain('已完成')
+    expect(textContent(result)).toContain('成功 745')
+    expect(textContent(result)).toContain('失败 0')
+    expect(textContent(result)).toContain('跳过 1')
+    expect(textContent(result)).toContain('连接信息不完整 1')
     app.unmount()
   })
 

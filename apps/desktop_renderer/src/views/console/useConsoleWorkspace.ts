@@ -1067,7 +1067,6 @@ export function useConsoleWorkspace() {
   }
 
   onMounted(async () => {
-    window.addEventListener('click', hideContextMenu)
     await Promise.all([loadDevices(), loadSessions(), loadProfiles(), loadTerminalPreferences()])
     if (disposed) return
     const detachedId = String(router.currentRoute.value.query.terminal_session || '')
@@ -1087,7 +1086,6 @@ export function useConsoleWorkspace() {
 
   onBeforeUnmount(() => {
     disposed = true
-    window.removeEventListener('click', hideContextMenu)
     if (activityTimer) clearInterval(activityTimer)
     stopDividerDrag?.()
   })

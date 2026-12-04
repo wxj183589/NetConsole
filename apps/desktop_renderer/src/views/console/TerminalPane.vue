@@ -18,7 +18,7 @@ import {
   getTerminalHighlightRules,
   replaceTerminalHighlightRules,
 } from '../../api/terminal'
-import ConsoleContextMenu from './ConsoleContextMenu.vue'
+import NcContextMenu from '../../components/NcContextMenu.vue'
 import TerminalPasteDialog from './TerminalPasteDialog.vue'
 import { describeTerminalPaste, extractTerminalUrl, isMultilinePaste, quotePastedLines } from './terminalContextActions'
 
@@ -62,7 +62,6 @@ const findVisible = ref(false)
 const findQuery = ref('')
 const findCaseSensitive = ref(false)
 const localHighlightRules = ref<TerminalHighlightRule[]>([])
-let removeContextDismiss: (() => void) | null = null
 const terminalEnded = () => props.closing || ['CLOSING', 'CLOSED', 'FAILED', 'CANCELLED', 'DISCONNECTED'].includes(props.session.state)
 const mayFocus = () => props.focused !== false && props.active !== false && props.workspaceVisible !== false
 
@@ -607,18 +606,17 @@ watch(() => props.settings, (value) => {
 
 onMounted(() => {
   createTerminal()
-  const dismissContext = () => { contextMenu.value = null }
-  document.addEventListener('pointerdown', dismissContext)
-  removeContextDismiss = () => document.removeEventListener('pointerdown', dismissContext)
   void openSocket()
 })
-watch(() => props.workspaceVisible, visible => { if (visible) fit() })
+watch(() => props.workspaceVisible, visible => {
+  if (visible) fit()
+  else contextMenu.value = null
+})
 watch(connected, (value) => emit('connection', value), { flush: 'sync' })
 
 onBeforeUnmount(() => {
   disposed = true
   if (reconnectTimer) clearTimeout(reconnectTimer)
-  removeContextDismiss?.()
   host.value?.removeEventListener('contextmenu', openContextMenu)
   host.value?.removeEventListener('paste', handleNativePaste, true)
   host.value?.removeEventListener('keydown', handleTerminalKeydown, true)
@@ -652,22 +650,25 @@ defineExpose({ clear, fit, focus, search, inspect, executeMenuFunction, sendInpu
     </div>
     <TerminalPasteDialog v-if="pendingPaste" :target="pasteTarget" :initial-text="pendingPaste.text"
       @confirm="confirmPaste" @cancel="pendingPaste = undefined" />
-    <ConsoleContextMenu
+    <NcContextMenu
       v-if="contextMenu"
       class="terminal-context-menu"
+      style="--nc-context-menu-min-width: 238px"
       label="终端操作" :x="contextMenu.left" :y="contextMenu.top" @dismiss="contextMenu = null"
     >
       <button
         v-for="action in contextActions"
         :key="action.id"
+        class="terminal-context-menu__item"
         type="button"
         role="menuitem"
         :disabled="contextActionDisabled(action)"
+        :title="action.label"
         @click="runContextAction(action.id)"
       >
         <span>{{ action.label }}</span><kbd v-if="action.shortcut">{{ action.shortcut }}</kbd>
       </button>
-    </ConsoleContextMenu>
+    </NcContextMenu>
     <div v-if="!connected || session.connection_state === 'RECONNECTING' || session.connection_state === 'AUTH_FAILED'" class="terminal-connection-overlay">
       <span class="terminal-connection-dot" />
       {{ session.connection_state === 'RECONNECTING' ? '正在重新连接设备…' : session.error_message || connectionMessage }}
@@ -706,41 +707,20 @@ defineExpose({ clear, fit, focus, search, inspect, executeMenuFunction, sendInpu
   border-radius: 4px;
 }
 
-.terminal-context-menu {
-  position: fixed;
-  z-index: 3000;
-  display: grid;
-  min-width: 238px;
-  padding: 5px;
-  border: 1px solid var(--nc-border);
-  border-radius: 7px;
-  background: var(--nc-bg-panel);
-  box-shadow: var(--nc-shadow-floating);
-}
-
-.terminal-context-menu button {
+.terminal-context-menu__item {
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  gap: 18px;
-  padding: 6px 9px;
-  border: 0;
-  border-radius: 4px;
-  color: var(--nc-text-primary);
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
+  gap: 8px;
 }
 
-.terminal-context-menu button:hover:not(:disabled) {
-  background: var(--nc-bg-hover);
+.terminal-context-menu__item > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.terminal-context-menu button:disabled {
-  color: var(--nc-text-code-muted);
-  cursor: not-allowed;
-}
-
-.terminal-context-menu kbd {
+.terminal-context-menu__item kbd {
+  flex: none;
   color: var(--nc-text-code-muted);
   font-size: 11px;
 }

@@ -94,34 +94,6 @@ body { overflow: hidden; color: var(--nc-text-primary); background: var(--nc-bg-
 .workspace-tab.active .workspace-tab__close { opacity: 1; }
 .workspace-tab__close:hover { background: var(--nc-bg-hover); }
 
-.workspace-tab-context {
-  position: fixed;
-  z-index: 5000;
-  display: grid;
-  width: 210px;
-  padding: 6px;
-  border: 1px solid var(--nc-border-light);
-  border-radius: 6px;
-  background: var(--nc-bg-elevated);
-  box-shadow: var(--nc-shadow-floating);
-}
-
-.workspace-tab-context button {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 32px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--nc-text-primary);
-  text-align: left;
-  cursor: pointer;
-}
-.workspace-tab-context button:hover:not(:disabled) { background: var(--nc-bg-hover); }
-.workspace-tab-context button:disabled { color: var(--nc-text-disabled); cursor: default; }
-.workspace-tab-context__divider { height: 1px; margin: 4px 0; background: var(--nc-border-light); }
 .workspace-overflow-menu,
 .workspace-new-page-menu { max-height: min(70vh, 520px); overflow-y: auto; }
 .workspace-overflow-menu .active { color: var(--nc-text-active); background: var(--nc-bg-active); }

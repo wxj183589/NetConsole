@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Close, Link, Lock } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
@@ -16,10 +16,10 @@ const scrollHost = ref<HTMLElement>()
 const TAB_DRAG_TYPE = 'application/x-netconsole-workspace-tab'
 const draggedTab = ref('')
 const dropTarget = ref('')
-const contextVisible = ref(false)
 const contextX = ref(0)
 const contextY = ref(0)
-const contextTab = ref<WorkspaceTab | null>(null)
+const contextTabId = ref('')
+const contextTab = computed(() => workspace.tabs.find((tab) => tab.id === contextTabId.value))
 const navigationItems = computed(() => visibleNavigation(isFeatureVisible))
 
 function beginTabDrag(event: DragEvent, tab: WorkspaceTab): void {
@@ -86,15 +86,18 @@ async function activate(tabId: string): Promise<void> {
 }
 
 function openContext(event: MouseEvent, tab: WorkspaceTab): void {
-  contextVisible.value = true
-  contextX.value = Math.min(event.clientX, window.innerWidth - 220)
-  contextY.value = Math.min(event.clientY, window.innerHeight - 260)
-  contextTab.value = tab
+  contextX.value = event.clientX
+  contextY.value = event.clientY
+  contextTabId.value = tab.id
+}
+
+function closeContext(): void {
+  contextTabId.value = ''
 }
 
 async function runContext(command: string): Promise<void> {
   const tab = contextTab.value
-  contextVisible.value = false
+  closeContext()
   if (!tab) return
   if (command === 'popout') {
     const result = await workspace.popOutTab(tab.id)
@@ -116,10 +119,6 @@ async function runContext(command: string): Promise<void> {
 async function popOutActive(): Promise<void> {
   const result = await workspace.popOutTab()
   if (!result.success) ElMessage.error(result.error || '新窗口打开失败')
-}
-
-function handleGlobalPointer(): void {
-  contextVisible.value = false
 }
 
 function handleKeydown(event: KeyboardEvent): void {
@@ -159,13 +158,12 @@ function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 onMounted(() => {
-  window.addEventListener('click', handleGlobalPointer)
   window.addEventListener('keydown', handleKeydown)
 })
 onBeforeUnmount(() => {
-  window.removeEventListener('click', handleGlobalPointer)
   window.removeEventListener('keydown', handleKeydown)
 })
+watch(() => workspace.activeTabId, closeContext)
 </script>
 
 <template>
@@ -215,12 +213,13 @@ onBeforeUnmount(() => {
       @activate="activate"
     />
     <WorkspaceTabContextMenu
-      :visible="contextVisible"
+      v-if="contextTab"
       :x="contextX"
       :y="contextY"
       :tab="contextTab"
-      :allow-duplicate="Boolean(contextTab && workspace.canDuplicateTab(contextTab.id))"
+      :allow-duplicate="workspace.canDuplicateTab(contextTab.id)"
       @command="runContext"
+      @dismiss="closeContext"
     />
   </div>
 </template>

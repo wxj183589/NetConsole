@@ -880,7 +880,7 @@ function terminalTitle(task: TaskItem, kind: 'success' | 'warning' | 'failure'):
   position: fixed;
   inset-block: var(--nc-shell-header-height) 34px;
   inset-inline-end: 0;
-  width: min(460px, 100vw);
+  width: min(clamp(420px, 21vw, 520px), 100vw);
   z-index: 20;
   box-shadow: var(--nc-shadow-sidebar);
 }

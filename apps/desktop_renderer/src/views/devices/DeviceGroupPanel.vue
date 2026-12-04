@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { Expand, Fold, FolderOpened, Grid } from '@element-plus/icons-vue'
 import { t } from '../../i18n/runtime'
+import NcContextMenu from '../../components/NcContextMenu.vue'
 
 const props = withDefaults(defineProps<{
   groups: { id: number; name: string }[]
@@ -15,14 +16,30 @@ const emit = defineEmits<{ select: [groups: string[]]; manage: []; toggle: [] }>
 const localExpanded = ref(true)
 const expanded = computed(() => props.expanded ?? localExpanded.value)
 const search = ref('')
+const menu = ref<{ x: number; y: number; selection: string[] }>()
 const filteredGroups = computed(() => {
   const keyword = search.value.trim().toLocaleLowerCase()
   return props.groups.filter(group => group.name.toLocaleLowerCase().includes(keyword))
 })
 
 function toggle(): void {
+  menu.value = undefined
   if (props.expanded === undefined) localExpanded.value = !localExpanded.value
   else emit('toggle')
+}
+
+function openGroupMenu(event: MouseEvent, selection: string[]): void {
+  menu.value = { x: event.clientX, y: event.clientY, selection }
+}
+
+function selectMenuGroup(): void {
+  if (menu.value) emit('select', menu.value.selection)
+  menu.value = undefined
+}
+
+function manageGroups(): void {
+  menu.value = undefined
+  emit('manage')
 }
 </script>
 
@@ -43,12 +60,16 @@ function toggle(): void {
     <template v-if="expanded">
       <el-input v-if="props.expanded !== undefined && groups.length > 0" v-model="search" class="device-groups-search" clearable size="small"
         :aria-label="t('device_groups.search', '搜索分组')" :placeholder="t('device_groups.search', '搜索分组')" />
-      <button type="button" :class="{ active: !selection.length }" :aria-pressed="!selection.length" @click="$emit('select', [])"><el-icon><Grid /></el-icon> {{ t('device_groups.all', '全部设备') }} <span v-if="totals">({{ totals.total }})</span></button>
-      <button type="button" :class="{ active: selection.length === 1 && selection[0] === '__ungrouped__' }" :aria-pressed="selection.length === 1 && selection[0] === '__ungrouped__'" @click="$emit('select', ['__ungrouped__'])"><el-icon><FolderOpened /></el-icon> {{ t('device_groups.ungrouped', '未分组') }} <span v-if="totals">({{ totals.ungrouped }})</span></button>
-      <button v-for="group in filteredGroups" :key="group.id" type="button" :class="{ active: selection.length === 1 && selection[0] === String(group.id) }" :aria-pressed="selection.length === 1 && selection[0] === String(group.id)" @click="$emit('select', [String(group.id)])"><el-icon><FolderOpened /></el-icon> {{ group.name }} <span v-if="counts.some(item => item.id === group.id)">({{ counts.find(item => item.id === group.id)?.device_count }})</span></button>
+      <button type="button" :class="{ active: !selection.length }" :aria-pressed="!selection.length" @click="$emit('select', [])" @contextmenu.prevent.stop="openGroupMenu($event, [])"><el-icon><Grid /></el-icon> {{ t('device_groups.all', '全部设备') }} <span v-if="totals">({{ totals.total }})</span></button>
+      <button type="button" :class="{ active: selection.length === 1 && selection[0] === '__ungrouped__' }" :aria-pressed="selection.length === 1 && selection[0] === '__ungrouped__'" @click="$emit('select', ['__ungrouped__'])" @contextmenu.prevent.stop="openGroupMenu($event, ['__ungrouped__'])"><el-icon><FolderOpened /></el-icon> {{ t('device_groups.ungrouped', '未分组') }} <span v-if="totals">({{ totals.ungrouped }})</span></button>
+      <button v-for="group in filteredGroups" :key="group.id" type="button" :class="{ active: selection.length === 1 && selection[0] === String(group.id) }" :aria-pressed="selection.length === 1 && selection[0] === String(group.id)" @click="$emit('select', [String(group.id)])" @contextmenu.prevent.stop="openGroupMenu($event, [String(group.id)])"><el-icon><FolderOpened /></el-icon> {{ group.name }} <span v-if="counts.some(item => item.id === group.id)">({{ counts.find(item => item.id === group.id)?.device_count }})</span></button>
       <p v-if="search.trim() && !filteredGroups.length" class="device-groups-empty">{{ t('device_groups.no_match', '无匹配分组') }}</p>
     </template>
     <slot />
+    <NcContextMenu v-if="menu && expanded" :x="menu.x" :y="menu.y" :label="t('device_groups.title', '设备分组')" @dismiss="menu = undefined">
+      <button type="button" role="menuitem" @click="selectMenuGroup"><el-icon><FolderOpened /></el-icon>{{ t('device_groups.view_devices', '查看设备') }}</button>
+      <button type="button" role="menuitem" :disabled="manageDisabled" @click="manageGroups">{{ t('device_groups.manage', '管理') }}</button>
+    </NcContextMenu>
   </aside>
 </template>
 

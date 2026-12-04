@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { consoleSessionStatusLabel } from '../../i18n/runtime'
+import NcContextMenu from '../../components/NcContextMenu.vue'
 import {
   Back,
   Close,
@@ -43,6 +44,7 @@ const props = defineProps<{
   deviceName: string
   workspaceId?: string
   allWorkspaceTransfers?: boolean
+  workspaceVisible?: boolean
 }>()
 const emit = defineEmits<{ activity: [count: number]; managedDownload: [] }>()
 const queueOpen = ref(true)
@@ -350,7 +352,11 @@ watch(selected, () => { dragId.value = '' })
 function showFileMenu(row: TerminalSftpEntry, _column: unknown, event: MouseEvent) {
   event.preventDefault()
   if (!selected.value.includes(row.remote_path)) selected.value = [row.remote_path]
-  contextMenu.value = { visible: true, x: Math.min(event.clientX, window.innerWidth - 160), y: Math.min(event.clientY, window.innerHeight - 270) }
+  contextMenu.value = { visible: true, x: event.clientX, y: event.clientY }
+}
+
+function closeFileMenu(): void {
+  contextMenu.value.visible = false
 }
 
 async function submitUploads() {
@@ -445,10 +451,12 @@ function formatBytes(value: number): string {
 }
 
 watch(() => props.deviceUuid, () => {
+  closeFileMenu()
   generation++; entries.value = []; selected.value = []; loading.value = false
   session.value = sessions.get(props.deviceUuid) || null
   if (session.value) void refresh(session.value.current_path)
 })
+watch(() => props.workspaceVisible, visible => { if (visible === false) closeFileMenu() })
 onMounted(async () => {
   startPolling()
   try {
@@ -464,7 +472,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="sftp-panel" @click="contextMenu.visible = false" @keydown.esc="contextMenu.visible = false">
+  <section class="sftp-panel">
     <header class="sftp-header">
       <strong>{{ deviceName || 'SFTP' }}</strong>
       <span v-if="session">{{ consoleSessionStatusLabel(session.state) }}</span>
@@ -511,9 +519,16 @@ onBeforeUnmount(() => {
       <small class="sftp-capability">{{ filteredEntries.length }} 项 · 权限修改 / 上传续传不可用</small>
     </template>
     <div v-else class="sftp-empty">选择支持 SSH 的设备后建立独立 SFTP 会话。</div>
-    <div v-if="contextMenu.visible" class="sftp-context-menu" :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }" role="menu">
-      <button @click="downloadSelected">下载选中</button><button @click="uploadInput?.click()">上传文件</button><button @click="newDirectory">新建目录</button><button :disabled="selected.length !== 1" @click="renameSelected">重命名</button><button :disabled="selected.length !== 1" @click="copyOrMoveSelected('copy')">复制</button><button :disabled="selected.length !== 1" @click="copyOrMoveSelected('move')">移动</button><button @click="refresh()">刷新</button><button @click="deleteSelected">删除选中</button>
-    </div>
+    <NcContextMenu v-if="contextMenu.visible" class="sftp-context-menu" :x="contextMenu.x" :y="contextMenu.y" label="远程文件操作" @dismiss="closeFileMenu">
+      <button type="button" role="menuitem" @click="closeFileMenu(); downloadSelected()">下载选中</button>
+      <button type="button" role="menuitem" @click="closeFileMenu(); uploadInput?.click()">上传文件</button>
+      <button type="button" role="menuitem" @click="closeFileMenu(); newDirectory()">新建目录</button>
+      <button type="button" role="menuitem" :disabled="selected.length !== 1" @click="closeFileMenu(); renameSelected()">重命名</button>
+      <button type="button" role="menuitem" :disabled="selected.length !== 1" @click="closeFileMenu(); copyOrMoveSelected('copy')">复制</button>
+      <button type="button" role="menuitem" :disabled="selected.length !== 1" @click="closeFileMenu(); copyOrMoveSelected('move')">移动</button>
+      <button type="button" role="menuitem" @click="closeFileMenu(); refresh()">刷新</button>
+      <button type="button" role="menuitem" @click="closeFileMenu(); deleteSelected()">删除选中</button>
+    </NcContextMenu>
       <section v-if="session || scopedTransfers.length" class="transfer-queue" :class="{ collapsed: !queueOpen }">
         <header><button @click="queueOpen = !queueOpen">{{ queueOpen ? '▾' : '▸' }} 传输 · {{ scopedTransfers.length }}</button><el-button link @click="queueMode = queueMode === 'active' ? 'history' : 'active'">{{ queueMode === 'active' ? '历史' : '队列' }}</el-button><el-button link @click="clearCompleted">清除</el-button><el-button link @click="exportLog">日志</el-button></header>
         <div v-show="queueOpen" class="transfer-list">
@@ -548,9 +563,6 @@ onBeforeUnmount(() => {
 .sftp-header strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .sftp-capability { color: var(--nc-text-secondary); font-size: 10px; }
 .conflict-options { display: flex; flex-direction: column; align-items: flex-start; }
-.sftp-context-menu { position: fixed; z-index: 2500; width: 150px; padding: 5px; display: grid; border: 1px solid var(--nc-border); background: var(--nc-bg-panel); box-shadow: var(--nc-shadow-floating); border-radius: 5px; }
-.sftp-context-menu button { text-align: left; padding: 6px 10px; border: 0; background: transparent; color: inherit; cursor: pointer; }
-.sftp-context-menu button:hover { background: var(--nc-bg-muted); }
 .sftp-header, .sftp-toolbar, .sftp-actions, .transfer-queue header { display: flex; align-items: center; gap: 8px; }
 .sftp-header span { color: var(--nc-success); font-size: 12px; }
 .sftp-header .el-button:first-of-type { margin-left: auto; }

@@ -551,35 +551,47 @@ describe('NcDataTable', () => {
     wrapper.unmount()
   })
 
-  it('removes global context-menu listeners when unmounted', () => {
+  it('removes global context-menu listeners when unmounted', async () => {
     const addWindow = vi.spyOn(window, 'addEventListener')
     const removeWindow = vi.spyOn(window, 'removeEventListener')
     const addDocument = vi.spyOn(document, 'addEventListener')
     const removeDocument = vi.spyOn(document, 'removeEventListener')
+    const row = { name: 'AP01' }
     const wrapper = mount(NcDataTable, {
       props: {
         tableId: 'context-menu-cleanup',
         routeKey: '/devices',
         showColumnSettings: false,
-        data: [{ name: 'AP01' }],
+        data: [row],
         columns: [{ key: 'name', label: '名称', valueType: 'name' }],
         contextMenuItems: [{ key: 'open', label: '打开', action: vi.fn() }],
       },
       global,
     })
+    wrapper.getComponent(ElTable).vm.$emit(
+      'row-contextmenu',
+      row,
+      { property: 'name', columnKey: 'name' },
+      new MouseEvent('contextmenu', { clientX: 80, clientY: 80 }),
+    )
+    await flushPromises()
+    expect(document.body.querySelector('.nc-data-table__context-menu')).not.toBeNull()
     const scrollRegistration = addWindow.mock.calls.find(([type]) => type === 'scroll')
-    const resizeRegistration = addWindow.mock.calls.find(([type]) => type === 'resize')
+    const resizeRegistrations = addWindow.mock.calls.filter(([type]) => type === 'resize')
     const pointerRegistration = addDocument.mock.calls.find(([type]) => type === 'pointerdown')
     const keyboardRegistration = addDocument.mock.calls.find(([type]) => type === 'keydown')
     expect(scrollRegistration).toBeTruthy()
-    expect(resizeRegistration).toBeTruthy()
+    expect(resizeRegistrations).toHaveLength(2)
     expect(pointerRegistration).toBeTruthy()
     expect(keyboardRegistration).toBeTruthy()
 
     wrapper.unmount()
 
+    expect(document.body.querySelector('.nc-data-table__context-menu')).toBeNull()
     expect(removeWindow).toHaveBeenCalledWith(...scrollRegistration!)
-    expect(removeWindow).toHaveBeenCalledWith(...resizeRegistration!)
+    for (const registration of resizeRegistrations) {
+      expect(removeWindow).toHaveBeenCalledWith(...registration)
+    }
     expect(removeDocument).toHaveBeenCalledWith(...pointerRegistration!)
     expect(removeDocument).toHaveBeenCalledWith(...keyboardRegistration!)
   })

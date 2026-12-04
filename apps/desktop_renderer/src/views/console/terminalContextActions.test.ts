@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { describeTerminalPaste, deviceWebUrl, menuPosition, extractTerminalUrl, isMultilinePaste, quotePastedLines } from './terminalContextActions'
+import { describeTerminalPaste, deviceWebUrl, extractTerminalUrl, isMultilinePaste, quotePastedLines } from './terminalContextActions'
 
 describe('terminal context action helpers', () => {
   it('extracts HTTP links and trims terminal punctuation', () => {
@@ -25,9 +25,6 @@ describe('terminal context action helpers', () => {
   })
 })
 
-it('opens above and left of the bottom-right pointer', () => {
-  expect(menuPosition(1279, 719, { width: 170, height: 260 }, 1280, 720)).toEqual({ left: 1102, top: 452 })
-})
 it.each([
   ['192.0.2.10', 'https://192.0.2.10/'],
   ['2001:db8::10', 'https://[2001:db8::10]/'],

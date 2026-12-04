@@ -9,6 +9,7 @@ import { useTaskStore } from '../../stores/tasks'
 import type { TaskItem } from '../../types/task'
 import TaskDetailDrawer from './TaskDetailDrawer.vue'
 import source from './TaskDetailDrawer.vue?raw'
+import logsSource from './TaskDetailLogs.vue?raw'
 import globalSource from './GlobalTaskCenter.vue?raw'
 import jobCenterSource from '../../views/job-center/JobCenterView.vue?raw'
 
@@ -90,8 +91,9 @@ describe('TaskDetailDrawer', () => {
   it('is the single full-detail implementation shared by both task-center surfaces', () => {
     expect(globalSource).toContain("import TaskDetailDrawer from './TaskDetailDrawer.vue'")
     expect(jobCenterSource).toContain("import TaskDetailDrawer from '../../task-center/components/TaskDetailDrawer.vue'")
-    expect(source).toContain('实时日志')
-    expect(source).toContain('历史日志')
+    expect(source).toContain('<TaskDetailLogs')
+    expect(logsSource).toContain('实时日志')
+    expect(logsSource).toContain('历史日志')
     expect(source).toContain('保存导出表格')
     expect(globalSource).not.toContain('任务日志 tail')
     expect(jobCenterSource).not.toContain('任务日志 tail')
@@ -154,17 +156,66 @@ describe('TaskDetailDrawer', () => {
       }],
       message: '',
     })
+    const pinia = createPinia()
+    const store = useTaskStore(pinia)
+    store.acquirePolling('task-detail-test')
     const wrapper = mount(TaskDetailDrawer, {
       props: { modelValue: true, taskId: 'task-time' },
-      global: { plugins: [createPinia()] },
+      global: { plugins: [pinia] },
     })
 
     await flushPromises()
     const rendered = document.body.textContent || ''
     expect(rendered).toContain('2026-07-29 16:01:00')
+    expect(document.body.querySelector('.log-line time')?.textContent).toBe('2026-08-06 23:31:15')
     expect(rendered).not.toContain('2026-07-29T08:01:00Z')
-    expect(source).toContain('formatTaskDateTime(line.time)')
     wrapper.unmount()
+    store.releasePolling('task-detail-test')
+  })
+
+  it('reads an earlier log page for the active task and returns to the newest logs', async () => {
+    const taskId = 'task-with-log-history'
+    mocks.getTask.mockResolvedValue(task(taskId))
+    const logLine = (sequence: number) => ({
+      sequence,
+      time: '2026-08-06T15:31:15Z',
+      level: 'INFO',
+      type: 'log',
+      source: 'worker',
+      message: `日志 ${sequence}`,
+    })
+    mocks.getTaskLogs.mockImplementation(async (_id, _limit, _site, before) => ({
+      task_id: taskId,
+      lines: before === 101 ? [logLine(100)] : Array.from({ length: 300 }, (_, index) => logLine(index + 101)),
+      message: '',
+    }))
+    const pinia = createPinia()
+    const store = useTaskStore(pinia)
+    store.acquirePolling('task-detail-test')
+    const wrapper = mount(TaskDetailDrawer, {
+      props: { modelValue: true, taskId },
+      global: { plugins: [pinia] },
+    })
+    await flushPromises()
+
+    const clickLogButton = async (text: string) => {
+      const button = Array.from(document.body.querySelectorAll<HTMLButtonElement>('.log-section button'))
+        .find(candidate => candidate.textContent?.trim() === text)
+      expect(button).toBeDefined()
+      button!.click()
+      await flushPromises()
+    }
+
+    expect(document.body.querySelectorAll('.log-line')).toHaveLength(300)
+    await clickLogButton('加载更早日志')
+    expect(mocks.getTaskLogs).toHaveBeenCalledWith(taskId, 300, '', 101)
+    expect(document.body.querySelectorAll('.log-line')).toHaveLength(1)
+    expect(document.body.querySelector('.log-line')?.textContent).toContain('日志 100')
+    await clickLogButton('跳到最新')
+    expect(document.body.querySelectorAll('.log-line')).toHaveLength(300)
+    expect(document.body.querySelector('.log-line')?.textContent).toContain('日志 101')
+    wrapper.unmount()
+    store.releasePolling('task-detail-test')
   })
 
   it('renders persisted task provenance in the detail drawer', async () => {
@@ -221,7 +272,7 @@ describe('TaskDetailDrawer', () => {
     expect(await renderTriggerSource('scheduler')).toContain('调度器')
     expect(await renderTriggerSource('retry')).toContain('重试')
     expect(await renderTriggerSource('recovery')).toContain('恢复')
-    expect(await renderTriggerSource('unknown')).toContain('未知')
+    expect(await renderTriggerSource('unknown')).not.toContain('触发来源')
     expect(await renderTriggerSource('future-trigger')).toContain('未知')
     expect(await renderTriggerSource('future-trigger')).not.toContain('future-trigger')
   })

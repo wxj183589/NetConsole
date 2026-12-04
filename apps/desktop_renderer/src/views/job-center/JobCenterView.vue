@@ -443,7 +443,7 @@ function residentProgressLabel(task: TaskItem): string {
 .job-sort { width: 140px; }
 .job-search { width: min(290px, 100%); }
 .job-pagination { display: flex; align-items: center; justify-content: flex-end; padding: 8px; gap: 8px; }
-.job-center :deep(.task-inline-context) { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; width: min(380px, calc(100% - 48px)); min-width: 0; max-height: calc(100dvh - 180px); box-shadow: var(--nc-shadow-sidebar); }
+.job-center :deep(.task-inline-context) { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; width: min(clamp(420px, 21vw, 520px), calc(100% - 48px)); min-width: 0; max-height: calc(100dvh - 180px); box-shadow: var(--nc-shadow-sidebar); }
 .job-center :deep(.task-inline-context.compact) { width: 48px; }
 .job-center :deep(.task-inline-context .task-detail-content) { padding: 12px; }
 .readonly-alert, .context-alert { margin-bottom: 16px; }
