@@ -118,6 +118,9 @@ class TracksideApBusinessQueryService:
         page_size: int = 50,
         expected_revision: str = "",
         confirmed_switch_uuid: str = "",
+        ac_device_uuid: str = "",
+        ap_group: str = "",
+        recognition_status: str = "",
     ) -> TracksideApBusinessPageDTO:
         database = Database(self.paths.site_db_path(site_id))
         repository = DeviceRepository(database)
@@ -179,6 +182,21 @@ class TracksideApBusinessQueryService:
                 and row.get("ap_match_source") in {"LLDP_MAC", "LLDP_SWITCH_INTERFACE"}
                 and row.get("lldp_history_status") == "current_consistent"
                 and row.get("ap_identity_entity_id")
+            ]
+        if ac_device_uuid:
+            rows = [
+                row for row in rows
+                if str(row.get("ac_device_uuid") or "") == ac_device_uuid
+            ]
+        if ap_group:
+            rows = [
+                row for row in rows
+                if str(row.get("group_name") or "") == ap_group
+            ]
+        if recognition_status in {"identified", "unidentified"}:
+            rows = [
+                row for row in rows
+                if str(row.get("recognition_status") or "unidentified") == recognition_status
             ]
         enriched = [(row, trackside_row_status(row)) for row in rows]
         current_page = max(1, int(page))
@@ -425,6 +443,10 @@ class TracksideApBusinessQueryService:
             ap_uuid=str(row.get("ap_uuid") or ""),
             ap_mac=str(row.get("ap_mac") or ""),
             ap_name=str(row.get("ap_name") or ""),
+            ap_ip=str(row.get("ap_ip") or ""),
+            serial_number=str(row.get("serial_number") or ""),
+            ap_group_name=str(row.get("group_name") or ""),
+            ac_device_name=str(row.get("ac_device_name") or ""),
             model=str(row.get("model") or row.get("ap_model") or ""),
             ap_optical_applicable=bool(
                 row.get("ap_optical_applicable", True)

@@ -33,7 +33,10 @@ describe('infrastructure hierarchy presentation',()=>{
     expect(fields).toContainEqual({label:'下属交换机',value:'1'})
     expect(fields.some(field=>field.value.includes('过去工程名'))).toBe(false)
     expect(uniqueDevices(node.devices)).toHaveLength(1)
-    expect(nodeFields({...start,code:'',projects:[]})).toEqual([{label:'下属交换机',value:'0'}])
+    expect(nodeFields({...start,code:'',projects:[]})).toEqual([
+      {label:'建设阶段',value:'未指定'}, {label:'参与调试',value:'未指定'},
+      {label:'下属交换机',value:'0'},
+    ])
   })
   it('does not guess CT/CW assignments from device names or an absent legacy train link',()=>{
     const train={...station('train','01','列车01'),kind:'train',devices:[{...device,device_uuid:'ct',name:'当前MR',role:'MR-CT'},{...device,device_uuid:'decoy',name:'MR-CW',role:''}]} as InfrastructureNode

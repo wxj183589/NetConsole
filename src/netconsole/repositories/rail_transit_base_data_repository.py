@@ -974,8 +974,9 @@ class RailTransitBaseDataRepository:
                 (name, code, node_uid, previous_name),
             )
 
+    @classmethod
     def _migrate_station_name_references(
-        self,
+        cls,
         connection: sqlite3.Connection,
         old_name: str,
         new_name: str,
@@ -989,7 +990,7 @@ class RailTransitBaseDataRepository:
             not target_station_id or source_station_id == target_station_id
         ):
             return
-        now = self._now()
+        now = cls._now()
         if source_station_id:
             connection.execute(
                 """
@@ -1094,8 +1095,9 @@ class RailTransitBaseDataRepository:
                     (target_station_id, new_name, now, old_name),
                 )
 
+    @classmethod
     def _migrate_section_node_uids(
-        self,
+        cls,
         connection: sqlite3.Connection,
         *,
         source_uids: Iterable[str],
@@ -1110,7 +1112,7 @@ class RailTransitBaseDataRepository:
             WHERE belong_type = '__base_section__'
             """
         ).fetchall()
-        now = self._now()
+        now = cls._now()
         for row in rows:
             try:
                 metadata = json.loads(str(row["raw_payload_json"] or "{}"))

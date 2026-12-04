@@ -12,7 +12,9 @@ import { nodeLabel } from './infrastructurePresentation'
 const props = defineProps<{ siteId: string; nodes: InfrastructureNode[]; current?: InfrastructureNode; editing: boolean }>()
 const emit = defineEmits<{ close: []; saved: [uid: string] }>()
 const kindOptions: { kind: OrganizationNodeKind; label: string }[] = [
-  { kind: 'cocc', label: 'COCC' }, { kind: 'bocc', label: 'BOCC' },
+  { kind: 'cocc', label: '控制中心（COCC）' }, { kind: 'bocc', label: '备用控制中心（BOCC）' },
+  { kind: 'station', label: '正线车站' }, { kind: 'depot', label: '车辆段' },
+  { kind: 'parking_yard', label: '停车场' },
 ]
 const current = props.current
 const currentKind = kindOptions.find(option => option.kind === current?.kind)?.kind
@@ -23,8 +25,11 @@ const draft = reactive<OrganizationNodeEdit>({
   name: props.editing ? current?.name ?? '' : '',
   code: props.editing ? current?.code ?? '' : '',
   sort_order: props.editing ? current?.sort_order ?? 0 : 0,
+  construction_stage: props.editing ? current?.construction_stage ?? 'unspecified' : 'unspecified',
+  debugging_status: props.editing ? current?.debugging_status ?? 'unspecified' : 'unspecified',
+  remark: props.editing ? current?.remark ?? '' : '',
 })
-const parents = computed(() => props.nodes.filter(node => node.kind === draft.kind && node.uid !== draft.node_uid && node.source === 'engineering'))
+const parents = computed(() => props.nodes.filter(node => !['train', 'section'].includes(node.kind) && node.uid !== draft.node_uid && node.source === 'engineering'))
 const revision = ref('')
 const busy = ref(false)
 const error = ref('')
@@ -69,6 +74,17 @@ async function save() {
       </el-form-item>
       <el-form-item label="组织名称"><el-input v-model="draft.name" :maxlength="120" /></el-form-item>
       <el-form-item label="组织编号"><el-input v-model="draft.code" :maxlength="50" /></el-form-item>
+      <el-form-item label="建设阶段">
+        <el-select v-model="draft.construction_stage">
+          <el-option label="一期" value="phase_1" /><el-option label="二期" value="phase_2" />
+          <el-option label="三期" value="phase_3" /><el-option label="其他" value="other" />
+          <el-option label="未指定" value="unspecified" />
+        </el-select>
+      </el-form-item>
+      <el-form-item label="参与调试">
+        <el-radio-group v-model="draft.debugging_status"><el-radio-button value="included">是</el-radio-button><el-radio-button value="excluded">否</el-radio-button><el-radio-button value="unspecified">未指定</el-radio-button></el-radio-group>
+      </el-form-item>
+      <el-form-item label="备注"><el-input v-model="draft.remark" type="textarea" :rows="3" :maxlength="1000" show-word-limit /></el-form-item>
       <el-form-item label="排序"><el-input-number v-model="draft.sort_order" :min="-10000" :max="10000" /></el-form-item>
     </el-form>
     <template #footer>

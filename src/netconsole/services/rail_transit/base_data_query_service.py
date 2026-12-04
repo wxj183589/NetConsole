@@ -427,14 +427,21 @@ class RailTransitBaseDataQueryService:
         nodes = {}
         station_lookup = {}
         for station in sort_rail_stations(self._stations(points, site_id=site_id)):
-            if station.source_kind == "legacy_ap_derived" or not station.node_uid:
+            if (
+                station.source_kind == "legacy_ap_derived"
+                or not station.node_uid
+                or station.node_uid in facts.deleted_node_uids
+            ):
                 continue
             kinds = {"station": "station", "depot": "depot", "parking_lot": "parking_yard"}
             kind = kinds.get(station.node_type)
             if kind is None:
                 continue
             nodes[station.node_uid] = InfrastructureNodeDTO(
-                uid=station.node_uid, kind=kind, code=station.code, name=station.name,
+                uid=station.node_uid,
+                kind=kind,
+                code=station.code or station.source_order_text,
+                name=station.name,
                 source="legacy_station", station=station,
             )
             station_lookup[station.id] = station.node_uid

@@ -1,6 +1,6 @@
 import { apiRequest } from './client'
 import type { Section, Station } from '../types/railTransitBaseData'
-import type { TracksideApBusinessRow } from '../types/tracksideApBusiness'
+import type { TracksideApBusinessPage, TracksideApBusinessRow } from '../types/tracksideApBusiness'
 import type { ProjectPhase, WorkScopeStatus } from '../types/deviceManagement'
 
 export type EngineeringDebuggingStatus = 'included' | 'excluded' | 'unspecified'
@@ -43,6 +43,9 @@ export interface InfrastructureNode {
   parent_uid?: string
   sort_order?: number
   custom?: boolean
+  construction_stage?: ProjectPhase
+  debugging_status?: EngineeringDebuggingStatus
+  remark?: string
 }
 
 export interface Infrastructure {
@@ -141,6 +144,9 @@ export interface OrganizationNodeEdit {
   name: string
   code: string
   sort_order: number
+  construction_stage?: ProjectPhase
+  debugging_status?: EngineeringDebuggingStatus
+  remark?: string
 }
 
 export function saveOrganizationNode(siteId: string, draft: OrganizationNodeEdit, revision: string): Promise<{ node_uid: string }> {
@@ -152,4 +158,61 @@ export function saveOrganizationNode(siteId: string, draft: OrganizationNodeEdit
 export function getInfrastructureSwitchAps(siteId: string, deviceUuid: string, page: number, signal: AbortSignal): Promise<InfrastructureSwitchAps> {
   const query = new URLSearchParams({ site_id: siteId, device_uuid: deviceUuid, page: String(page) })
   return apiRequest(`${root}/switch-aps?${query}`, { signal })
+}
+
+export interface OrganizationNodeDependencyItem {
+  item_id: string; label: string; source: string
+  device_uuid: string; device_name: string; archive_path: string
+}
+export interface OrganizationNodeDependency {
+  kind: string; label: string; count: number; items: string[]
+  details: OrganizationNodeDependencyItem[]
+}
+export interface OrganizationNodePreflight {
+  node_uid: string; node_name: string; node_code: string; node_type: OrganizationNodeKind
+  station_id: string; source_kind: string; revision: string
+  status: 'CAN_DELETE' | 'REQUIRES_MERGE' | 'BLOCKED'
+  can_delete: boolean; dependencies: OrganizationNodeDependency[]
+}
+
+export function preflightOrganizationNode(siteId: string, nodeUid: string): Promise<OrganizationNodePreflight> {
+  const query = new URLSearchParams({ site_id: siteId })
+  return apiRequest(`${root}/organization-nodes/${encodeURIComponent(nodeUid)}/deletion-preflight?${query}`)
+}
+
+export function deleteOrganizationNode(siteId: string, nodeUid: string, revision: string): Promise<{ status: 'DELETED'; revision: string }> {
+  const query = new URLSearchParams({ site_id: siteId })
+  return apiRequest(`${root}/organization-nodes/${encodeURIComponent(nodeUid)}/delete?${query}`, {
+    method: 'POST', body: JSON.stringify({ revision, explicit_confirmation: true }),
+  })
+}
+
+export function consolidateOrganizationNode(siteId: string, nodeUid: string, targetUid: string, revision: string): Promise<{ status: 'MERGED'; revision: string }> {
+  const query = new URLSearchParams({ site_id: siteId })
+  return apiRequest(`${root}/organization-nodes/${encodeURIComponent(nodeUid)}/merge?${query}`, {
+    method: 'POST', body: JSON.stringify({ revision, target_uid: targetUid, explicit_confirmation: true }),
+  })
+}
+
+export function reassignOrganizationDevices(
+  siteId: string,
+  nodeUid: string,
+  deviceUuids: string[],
+  targetUid: string,
+  revision: string,
+): Promise<{ revision: string; moved_count: number; preflight: OrganizationNodePreflight }> {
+  const query = new URLSearchParams({ site_id: siteId })
+  return apiRequest(`${root}/organization-nodes/${encodeURIComponent(nodeUid)}/device-reassignment?${query}`, {
+    method: 'POST',
+    body: JSON.stringify({ revision, device_uuids: deviceUuids, target_uid: targetUid, explicit_confirmation: true }),
+  })
+}
+
+export interface InfrastructureApResourceFilters {
+  station?: string; query?: string; ac_device_uuid?: string; ap_group?: string; recognition_status?: 'identified' | 'unidentified'; page?: number; page_size?: number
+}
+export function getInfrastructureApResources(siteId: string, filters: InfrastructureApResourceFilters, signal: AbortSignal): Promise<TracksideApBusinessPage> {
+  const query = new URLSearchParams({ site_id: siteId })
+  for (const [key, value] of Object.entries(filters)) if (value !== undefined && value !== '') query.set(key, String(value))
+  return apiRequest(`${root}/ap-resources?${query}`, { signal })
 }

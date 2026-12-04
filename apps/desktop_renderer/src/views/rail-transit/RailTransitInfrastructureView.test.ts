@@ -14,6 +14,7 @@ import { appRoutes } from '../../router/routes'
 
 const api = vi.hoisted(() => ({ getInfrastructure: vi.fn(), getInfrastructureSwitchAps: vi.fn() }))
 vi.mock('../../api/railInfrastructure', () => api)
+vi.mock('../../api/railRelationships', () => ({ relationshipHistory: vi.fn(async () => ({ items: [] })) }))
 const snapshot = { site_id:'demo',site_name:'Test',line_name:'Line',nodes:[{uid:'station-1',kind:'station',name:'Station',code:'01',aliases:[],projects:[],devices:[],sections:[],ac_service_stations:[]}],unassociated_devices:[],device_count:0,unassociated_device_count:0,unresolved_binding_count:0,schema_available:true }
 beforeEach(() => { setActivePinia(createPinia()); setActiveSiteContext({site_id:'demo'}); api.getInfrastructure.mockResolvedValue(structuredClone(snapshot)) })
 describe('independent rail modules', () => {

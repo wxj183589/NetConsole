@@ -60,6 +60,9 @@ export function nodeFields(node: InfrastructureNode) {
   if (['cocc', 'bocc', 'depot', 'parking_yard'].includes(node.kind)) add('类型', ({ cocc:'COCC', bocc:'BOCC', depot:'车辆段', parking_yard:'停车场' } as Record<string,string>)[node.kind])
   if (node.kind === 'station') add('工程名称', [...new Set(node.aliases.filter(alias => alias.name_type === 'engineering' && !alias.valid_to && alias.name.trim() && alias.name !== node.name).map(alias => alias.name))].join('、'))
   add('建设项目', [...new Map(node.projects.filter(project => project.name.trim()).map(project => [project.project_id, project])).values()].map(project => [project.stage, project.name].filter(Boolean).join(' ')).join('、'))
+  add('建设阶段', ({ phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' } as Record<string, string>)[node.construction_stage || 'unspecified'])
+  add('参与调试', ({ included: '是', excluded: '否', unspecified: '未指定' } as Record<string, string>)[node.debugging_status || 'unspecified'])
+  add('备注', node.remark)
   if (['station','depot','parking_yard'].includes(node.kind)) {
     add('下属交换机', uniqueDevices(node.devices).filter(device => device.device_role === 'switch').length)
   }

@@ -43,8 +43,7 @@ onBeforeRouteLeave(() => workbench.value?.confirmRelationshipNavigation() ?? tru
     <header v-if="!siteId"><h2>{{ t('infrastructure.title', '组织结构') }}</h2><el-button @click="loadSite()">{{ t('common.refresh', '刷新') }}</el-button></header>
     <el-alert v-if="siteError" :title="siteError" type="error" :closable="false" />
     <InfrastructureWorkbench v-if="siteId" ref="workbench" :site-id="siteId"
-      :initial-node-uid="String(route.query.node_uid || '')"
-      :initial-workspace="route.query.workspace === 'base-data' ? 'base-data' : 'organization'" />
+      :initial-node-uid="String(route.query.node_uid || '')" />
     <el-empty v-else :description="siteError || t('infrastructure.no_site', '请选择局点')" />
   </section>
 </template>

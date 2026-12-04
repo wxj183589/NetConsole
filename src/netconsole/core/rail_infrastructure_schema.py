@@ -1,6 +1,6 @@
 """Canonical, additive site schema for rail engineering relationships."""
 
-RAIL_INFRASTRUCTURE_SCHEMA_VERSION = "4"
+RAIL_INFRASTRUCTURE_SCHEMA_VERSION = "5"
 
 RAIL_INFRASTRUCTURE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS rail_infra_node (
@@ -196,7 +196,7 @@ CREATE INDEX IF NOT EXISTS ix_device_maintenance_batch_site_time
     ON device_maintenance_batch(site_id, created_at DESC);
 DROP TRIGGER IF EXISTS trg_rail_history_protect_devices;
 INSERT OR REPLACE INTO schema_metadata(key, value, created_at, updated_at)
-VALUES ('rail_infrastructure_schema_version', '4', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+VALUES ('rail_infrastructure_schema_version', '5', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 CREATE TRIGGER IF NOT EXISTS trg_base_revision_rail_infra_node_project_insert
 AFTER INSERT ON rail_infra_node_project BEGIN
     UPDATE schema_metadata SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE key = 'base_data_revision';
@@ -294,6 +294,30 @@ for _table, _key in (
         f"WHERE source_uid=OLD.{_key} OR target_uid=OLD.{_key}) "
         "BEGIN SELECT RAISE(ABORT,'RELATION_HISTORY_PROTECTED'); END;\n"
     )
+
+# Organization nodes are physically removed after their current projections
+# have been migrated or cleared.  History remains immutable and a deleted
+# relation-state row is the durable tombstone that authorizes that one delete.
+# Direct deletion without the tombstone is still rejected when history exists.
+RAIL_INFRASTRUCTURE_SCHEMA += """
+DROP TRIGGER IF EXISTS trg_rail_history_protect_rail_infra_node;
+CREATE TRIGGER trg_rail_history_protect_rail_infra_node
+BEFORE DELETE ON rail_infra_node
+WHEN EXISTS(
+    SELECT 1 FROM rail_infra_relation_history
+    WHERE source_uid=OLD.node_uid OR target_uid=OLD.node_uid
+)
+AND NOT EXISTS(
+    SELECT 1 FROM rail_infra_relation_state
+    WHERE relation_type='organization_node'
+      AND source_uid=OLD.node_uid
+      AND json_valid(state_json)
+      AND json_extract(state_json, '$.lifecycle_state')='deleted'
+)
+BEGIN
+    SELECT RAISE(ABORT,'RELATION_HISTORY_PROTECTED');
+END;
+"""
 
 # A deletion audit is the durable tombstone for a physically deleted device.
 # Legacy databases may contain current projections whose inventory row was never

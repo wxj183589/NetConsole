@@ -9,6 +9,8 @@ from netconsole.models.api.rail_infrastructure import (
     InfrastructureSwitchApContextDTO,
     InfrastructureSwitchApContextPageDTO,
     OrganizationBatchRequest,
+    OrganizationDeviceReassignmentRequest,
+    OrganizationNodeOperationRequest,
     OrganizationNodeRequest,
 )
 from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
@@ -96,6 +98,56 @@ class RailInfrastructureApplicationService:
             return repository.save_organization_node(site, payload)
         except BaseDataWriteGuardError as exc:
             raise RelationshipError(exc.code, str(exc)) from exc
+
+    def organization_node_preflight(self, site_id: str, node_uid: str):
+        site = self.site_id(site_id)
+        return self._organization_repository(site).organization_node_preflight(node_uid)
+
+    def delete_organization_node(
+        self, site_id: str, node_uid: str, payload: OrganizationNodeOperationRequest,
+    ):
+        site = self.site_id(site_id)
+        try:
+            self._authorize_write(site, confirmed=payload.explicit_confirmation)
+            return self._organization_repository(site).delete_organization_node(site, node_uid, payload)
+        except BaseDataWriteGuardError as exc:
+            raise RelationshipError(exc.code, str(exc)) from exc
+
+    def merge_organization_node(
+        self, site_id: str, node_uid: str, payload: OrganizationNodeOperationRequest,
+    ):
+        site = self.site_id(site_id)
+        try:
+            self._authorize_write(site, confirmed=payload.explicit_confirmation)
+            return self._organization_repository(site).merge_organization_node(site, node_uid, payload)
+        except BaseDataWriteGuardError as exc:
+            raise RelationshipError(exc.code, str(exc)) from exc
+
+    def reassign_organization_devices(
+        self,
+        site_id: str,
+        node_uid: str,
+        payload: OrganizationDeviceReassignmentRequest,
+    ):
+        site = self.site_id(site_id)
+        try:
+            self._authorize_write(site, confirmed=payload.explicit_confirmation)
+            return self._organization_repository(site).reassign_organization_devices(
+                site, node_uid, payload
+            )
+        except BaseDataWriteGuardError as exc:
+            raise RelationshipError(exc.code, str(exc)) from exc
+
+    def ap_resources(
+        self, site_id: str, *, station: str = "", query: str = "", page: int = 1,
+        page_size: int = 50, ac_device_uuid: str = "", ap_group: str = "",
+        recognition_status: str = "",
+    ):
+        return self.trackside_query.list_rows(
+            self.site_id(site_id), station=station, query=query, page=page,
+            page_size=page_size, ac_device_uuid=ac_device_uuid, ap_group=ap_group,
+            recognition_status=recognition_status,
+        )
 
     def switch_aps(
         self, site_id: str, device_uuid: str, page: int

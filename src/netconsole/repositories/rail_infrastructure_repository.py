@@ -8,7 +8,10 @@ from typing import Any
 from uuid import uuid4
 
 from netconsole.core.database import Database
-from netconsole.core.rail_infrastructure_schema import RAIL_INFRASTRUCTURE_TABLES
+from netconsole.core.rail_infrastructure_schema import (
+    RAIL_INFRASTRUCTURE_SCHEMA_VERSION,
+    RAIL_INFRASTRUCTURE_TABLES,
+)
 from netconsole.models.device_detail import normalize_device_role
 from netconsole.models.api.rail_infrastructure import (
     InfrastructureDeviceDTO,
@@ -21,7 +24,18 @@ from netconsole.models.api.rail_infrastructure import (
     OrganizationBatchRequest,
     OrganizationBatchResultDTO,
     OrganizationCatalogDTO,
+    OrganizationDeviceReassignmentRequest,
+    OrganizationDeviceReassignmentResultDTO,
+    OrganizationNodeDependencyDTO,
+    OrganizationNodeDependencyItemDTO,
+    OrganizationNodeOperationRequest,
+    OrganizationNodeOperationResultDTO,
+    OrganizationNodePreflightDTO,
     OrganizationNodeRequest,
+)
+from netconsole.repositories.rail_transit_base_data_repository import (
+    RailTransitBaseDataConstraintError,
+    RailTransitBaseDataRepository,
 )
 from netconsole.repositories.rail_relationship_repository import RelationshipError, now
 from netconsole.models.api.rail_relationship import RelationshipRecord
@@ -56,6 +70,21 @@ class InfrastructureFacts:
     device_service_stations: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
     section_links: dict[str, list[InfrastructureDeviceDTO]] = field(default_factory=lambda: defaultdict(list))
     service_stations: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
+    deleted_node_uids: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True)
+class _OrganizationNodeIdentity:
+    node_uid: str
+    node_type: str
+    code: str
+    name: str
+    rail_exists: bool
+    station_id: str = ""
+    station_name: str = ""
+    source_kind: str = ""
+    is_line_terminal: bool = False
+    identity_conflict: str = ""
 
 
 class RailInfrastructureRepository:
@@ -91,6 +120,10 @@ class RailInfrastructureRepository:
                 return facts
             facts.schema_available = True
             facts.organization_initialized = self._organization_initialized(conn)
+            node_settings = self._organization_node_settings(conn)
+            facts.deleted_node_uids = {
+                uid for uid, values in node_settings.items() if values.get("lifecycle_state") == "deleted"
+            }
             device_properties: dict[str, list[OrganizationEngineeringPropertyDTO]] = defaultdict(list)
             for row in conn.execute(
                 "SELECT dp.device_uuid, dp.project_id, p.name AS project_name, "
@@ -112,6 +145,7 @@ class RailInfrastructureRepository:
                     "FROM rail_infra_node UNION ALL "
                     "SELECT train_uid, 'train', train_no, name FROM rail_infra_train ORDER BY code, uid"
                 )
+                if row[0] not in facts.deleted_node_uids
             ]
             if "rail_infra_node_layout" in tables:
                 layouts = {
@@ -126,6 +160,10 @@ class RailInfrastructureRepository:
                         node["custom"] = bool(layout["custom"])
                         node["name"] = layout["display_name"] or node["name"]
                         node["code"] = layout["display_code"]
+                    settings = node_settings.get(node["uid"], {})
+                    node["construction_stage"] = _construction_stage(settings.get("construction_stage"))
+                    node["debugging_status"] = _debugging_status(settings.get("debugging_status"))
+                    node["remark"] = str(settings.get("remark") or "")
             for row in conn.execute(
                 f"SELECT l.node_uid AS uid, {fields}, l.engineering_role AS role, l.section_uid "
                 "FROM rail_infra_device_link l JOIN devices d ON d.device_uuid = l.device_uuid "
@@ -184,9 +222,48 @@ class RailInfrastructureRepository:
             "SELECT 1 FROM schema_metadata WHERE key=?", (_ORGANIZATION_MARKER,)
         ).fetchone() is not None
 
+    @staticmethod
+    def _organization_node_settings(conn) -> dict[str, dict[str, Any]]:
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rail_infra_relation_state'"
+        ).fetchone() is None:
+            return {}
+        settings: dict[str, dict[str, Any]] = {}
+        for row in conn.execute(
+            "SELECT source_uid, state_json FROM rail_infra_relation_state "
+            "WHERE relation_type='organization_node'"
+        ):
+            try:
+                value = json.loads(row["state_json"] or "{}")
+            except (TypeError, ValueError):
+                value = {}
+            if isinstance(value, dict):
+                settings[str(row["source_uid"])] = value
+        return settings
+
+    @staticmethod
+    def _write_node_state(conn, uid: str, values: dict[str, Any]) -> None:
+        relation_id = json.dumps(["organization_node", uid], ensure_ascii=False, separators=(",", ":"))
+        conn.execute(
+            "INSERT INTO rail_infra_relation_state(relation_id,relation_type,source_uid,target_uid,state_json) "
+            "VALUES (?, 'organization_node', ?, '', ?) "
+            "ON CONFLICT(relation_id) DO UPDATE SET state_json=excluded.state_json",
+            (relation_id, uid, json.dumps(values, ensure_ascii=False, sort_keys=True)),
+        )
+
     def base_revision(self) -> str:
         with closing(self.database.connect_readonly()) as conn:
             return self._base_revision(conn)
+
+    @staticmethod
+    def _require_current_schema(conn) -> None:
+        row = conn.execute(
+            "SELECT value FROM schema_metadata WHERE key='rail_infrastructure_schema_version'"
+        ).fetchone()
+        if row is None or str(row[0]) != RAIL_INFRASTRUCTURE_SCHEMA_VERSION:
+            raise RelationshipError(
+                "RELATION_MIGRATION_REQUIRED", "组织删除事务需要先升级局点数据库"
+            )
 
     @staticmethod
     def _base_revision(conn) -> str:
@@ -200,6 +277,7 @@ class RailInfrastructureRepository:
             raise RelationshipError("RELATION_REFERENCE_MISSING", "局点数据库不存在")
         with closing(self.database.connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._require_current_schema(conn)
             if self._organization_initialized(conn):
                 return
             if self._base_revision(conn) != revision:
@@ -323,6 +401,7 @@ class RailInfrastructureRepository:
     def save_organization_node(self, site_id: str, request: OrganizationNodeRequest) -> str:
         with closing(self.database.connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._require_current_schema(conn)
             if not self._organization_initialized(conn) or self._base_revision(conn) != request.revision:
                 raise RelationshipError("BASE_DATA_REVISION_CONFLICT", "设备或组织已变化，请刷新")
             if conn.execute(
@@ -339,6 +418,11 @@ class RailInfrastructureRepository:
                     "FROM rail_infra_node n LEFT JOIN rail_infra_node_layout l USING(node_uid)"
                 )
             }
+            settings = self._organization_node_settings(conn)
+            nodes = {
+                uid: values for uid, values in nodes.items()
+                if settings.get(uid, {}).get("lifecycle_state") != "deleted"
+            }
             before = nodes.get(request.node_uid)
             name = request.name.strip()
             if not name or (request.node_uid and not before):
@@ -350,8 +434,8 @@ class RailInfrastructureRepository:
             visited = {uid}
             while parent:
                 ancestor = nodes.get(parent)
-                if parent in visited or not ancestor or ancestor["node_type"] != request.kind:
-                    raise RelationshipError("RELATION_INVALID", "上级组织不兼容或形成循环")
+                if parent in visited or not ancestor:
+                    raise RelationshipError("RELATION_INVALID", "上级组织不存在或形成循环")
                 visited.add(parent)
                 parent = ancestor["parent_uid"]
 
@@ -374,12 +458,559 @@ class RailInfrastructureRepository:
                 "display_name=excluded.display_name, display_code=excluded.display_code, sort_order=excluded.sort_order",
                 (uid, request.parent_uid or None, name, request.code.strip(), request.sort_order, int(not before)),
             )
+            before_state = settings.get(uid, {})
+            after_state = {
+                **before_state,
+                "construction_stage": request.construction_stage,
+                "debugging_status": request.debugging_status,
+                "remark": request.remark.strip(),
+                "lifecycle_state": "active",
+                "merged_into": "",
+            }
+            self._write_node_state(conn, uid, after_state)
+            relation_id = json.dumps(["organization_node", uid], ensure_ascii=False, separators=(",", ":"))
+            conn.execute(
+                "INSERT INTO rail_infra_relation_history "
+                "(event_id,relation_type,relation_id,action,source_uid,target_uid,before_json,after_json,"
+                "actor,reason,changed_at,revision) VALUES (?, 'organization_node', ?, ?, ?, '', ?, ?, "
+                "'organization', '组织节点属性变更', ?, ?)",
+                (
+                    uuid4().hex, relation_id, "create" if before is None else "update", uid,
+                    json.dumps({"node": before, "settings": before_state}, ensure_ascii=False, default=str),
+                    json.dumps({"node": request.model_dump(), "settings": after_state}, ensure_ascii=False),
+                    changed_at, request.revision,
+                ),
+            )
             conn.execute(
                 "INSERT INTO rail_infra_relation_audit(audit_id,site_id,operation,payload_json,created_at) "
                 "VALUES (?, ?, 'organization_node', ?, ?)",
                 (uuid4().hex, site_id, json.dumps({"before": before, "after": request.model_dump(), "uid": uid}), changed_at),
             )
             return uid
+
+    def organization_node_preflight(self, node_uid: str) -> OrganizationNodePreflightDTO:
+        with closing(self.database.connect_readonly()) as conn, conn:
+            conn.execute("BEGIN")
+            return self._organization_node_preflight(conn, node_uid)
+
+    @staticmethod
+    def _organization_node_identity(conn, node_uid: str) -> _OrganizationNodeIdentity:
+        rail = conn.execute(
+            "SELECT n.node_uid,n.node_type,n.code,"
+            "COALESCE(NULLIF(l.display_name,''),n.official_name) AS name "
+            "FROM rail_infra_node n LEFT JOIN rail_infra_node_layout l USING(node_uid) "
+            "WHERE n.node_uid=?",
+            (node_uid,),
+        ).fetchone()
+        matches: list[dict[str, Any]] = []
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ap_extension_points'"
+        ).fetchone():
+            for row in conn.execute(
+                "SELECT station_id,station_name,raw_payload_json FROM ap_extension_points "
+                "WHERE belong_type='__base_station__'"
+            ):
+                try:
+                    payload = json.loads(str(row["raw_payload_json"] or "{}"))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    payload = {}
+                if not isinstance(payload, dict):
+                    continue
+                stable_uid = str(
+                    payload.get("node_uid") or payload.get("station_node_uid") or ""
+                ).strip()
+                if stable_uid != node_uid:
+                    continue
+                matches.append({
+                    "station_id": str(row["station_id"] or "").strip(),
+                    "station_name": str(row["station_name"] or "").strip(),
+                    "payload": payload,
+                })
+        if rail is None and not matches:
+            raise RelationshipError("RELATION_REFERENCE_MISSING", "组织节点不存在或已删除")
+        identity_conflict = ""
+        if len(matches) > 1:
+            identity_conflict = "同一组织节点对应多个基础资料 station_id"
+        station = matches[0] if matches else None
+        payload = station["payload"] if station else {}
+        station_kind = {
+            "station": "station",
+            "depot": "depot",
+            "parking_lot": "parking_yard",
+            "parking_yard": "parking_yard",
+        }.get(str(payload.get("node_type") or "station"), "station")
+        if rail is not None and station and str(rail["node_type"]) != station_kind:
+            identity_conflict = "组织节点类型与基础资料节点类型不一致"
+        return _OrganizationNodeIdentity(
+            node_uid=node_uid,
+            node_type=str(rail["node_type"]) if rail is not None else station_kind,
+            code=(
+                str(
+                    rail["code"]
+                    or payload.get("code")
+                    or payload.get("source_order_text")
+                    or ""
+                )
+                if rail is not None
+                else str(payload.get("code") or payload.get("source_order_text") or "")
+            ),
+            name=(
+                str(rail["name"] or "")
+                if rail is not None
+                else str(station["station_name"] or "")
+            ),
+            rail_exists=rail is not None,
+            station_id=str(station["station_id"] or "") if station else "",
+            station_name=str(station["station_name"] or "") if station else "",
+            source_kind=str(payload.get("source_kind") or "") if station else "",
+            is_line_terminal=bool(payload.get("is_line_terminal")) if station else False,
+            identity_conflict=identity_conflict,
+        )
+
+    def _organization_node_preflight(self, conn, node_uid: str) -> OrganizationNodePreflightDTO:
+        settings = self._organization_node_settings(conn)
+        if settings.get(node_uid, {}).get("lifecycle_state") == "deleted":
+            raise RelationshipError("RELATION_REFERENCE_MISSING", "组织节点不存在或已删除")
+        node = self._organization_node_identity(conn, node_uid)
+        dependencies: list[OrganizationNodeDependencyDTO] = []
+
+        def add(
+            kind: str,
+            label: str,
+            values: list[str],
+            details: list[OrganizationNodeDependencyItemDTO] | None = None,
+            *,
+            count: int | None = None,
+        ) -> None:
+            actual_count = len(values) if count is None else count
+            if actual_count:
+                dependencies.append(OrganizationNodeDependencyDTO(
+                    kind=kind,
+                    label=label,
+                    count=actual_count,
+                    items=values[:50],
+                    details=(details or [])[:50],
+                ))
+
+        child_rows = list(conn.execute(
+                "SELECT n.node_uid,COALESCE(NULLIF(l.display_name,''),n.official_name) "
+                "FROM rail_infra_node_layout l JOIN rail_infra_node n USING(node_uid) "
+                "WHERE l.parent_uid=? ORDER BY l.sort_order,n.official_name", (node_uid,)
+            ))
+        child_rows = [row for row in child_rows if settings.get(str(row[0]), {}).get("lifecycle_state") != "deleted"]
+        add(
+            "children",
+            "下级组织",
+            [str(row[1]) for row in child_rows],
+            [OrganizationNodeDependencyItemDTO(item_id=str(row[0]), label=str(row[1]), source="rail_infra_node_layout") for row in child_rows],
+        )
+        linked_devices = list(conn.execute(
+                "SELECT d.device_uuid,d.name FROM rail_infra_device_link l JOIN devices d USING(device_uuid) "
+                "WHERE l.node_uid=? ORDER BY d.name,d.device_uuid", (node_uid,)
+            ))
+        add(
+            "devices",
+            "工程关联设备",
+            [str(row["name"]) for row in linked_devices],
+            [self._device_dependency(row, "rail_infra_device_link") for row in linked_devices],
+        )
+        station_devices = []
+        if node.station_id:
+            station_devices = list(conn.execute(
+                "SELECT device_uuid,name FROM devices WHERE station_id=? ORDER BY name,device_uuid",
+                (node.station_id,),
+            ))
+        add(
+            "device_station_field",
+            "设备站点字段",
+            [str(row["name"]) for row in station_devices],
+            [self._device_dependency(row, "device_station_field") for row in station_devices],
+        )
+        add("projects", "建设项目", [
+            str(row[0]) for row in conn.execute(
+                "SELECT p.name FROM rail_infra_node_project np JOIN rail_infra_project p USING(project_id) "
+                "WHERE np.node_uid=? ORDER BY p.name,p.project_id", (node_uid,)
+            )
+        ])
+        add("ac_services", "AC 服务关系", [
+            str(row[0]) for row in conn.execute(
+                "SELECT d.name FROM rail_infra_ac_service s JOIN devices d ON d.device_uuid=s.ac_device_uuid "
+                "WHERE s.node_uid=? ORDER BY d.name,d.device_uuid", (node_uid,)
+            )
+        ])
+
+        if node.station_id:
+            summary = RailTransitBaseDataRepository._station_reference_summary(
+                conn, node.station_name or node.name, station_id=node.station_id
+            )
+            for key, label in (
+                ("section_start_count", "区间起点引用"),
+                ("section_end_count", "区间终点引用"),
+                ("ap_count", "轨旁 AP 引用"),
+                ("plan_count", "轨旁 AP 规划引用"),
+            ):
+                count = int(summary.get(key) or 0)
+                if count:
+                    add(key, label, [f"{count} 项"], count=count)
+
+        known = {
+            ("rail_infra_node_layout", "parent_uid"),
+            ("rail_infra_device_link", "node_uid"),
+            ("rail_infra_node_project", "node_uid"),
+            ("rail_infra_ac_service", "node_uid"),
+            ("rail_infra_node_layout", "node_uid"),
+            ("rail_infra_node_name", "node_uid"),
+        }
+        unknown: list[str] = []
+        if node.identity_conflict:
+            unknown.append(node.identity_conflict)
+        for table_row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
+            table = str(table_row[0])
+            quoted_table = '"' + table.replace('"', '""') + '"'
+            for fk in conn.execute(f"PRAGMA foreign_key_list({quoted_table})"):
+                if str(fk[2]) != "rail_infra_node":
+                    continue
+                column = str(fk[3])
+                if (table, column) in known:
+                    continue
+                quoted_column = '"' + column.replace('"', '""') + '"'
+                count = int(conn.execute(
+                    f"SELECT COUNT(*) FROM {quoted_table} WHERE {quoted_column}=?", (node_uid,)
+                ).fetchone()[0])
+                if count:
+                    unknown.append(f"{table}.{column}（{count}）")
+        add("unknown", "未知引用来源", unknown)
+        if node.is_line_terminal:
+            add("line_terminal", "线路端点保护", ["请先调整线路端点与延伸区间"])
+        blocked = bool(unknown or node.is_line_terminal)
+        status = "BLOCKED" if blocked else "REQUIRES_MERGE" if dependencies else "CAN_DELETE"
+        return OrganizationNodePreflightDTO(
+            node_uid=node_uid,
+            node_name=node.name,
+            node_code=node.code,
+            node_type=node.node_type,
+            station_id=node.station_id,
+            source_kind=node.source_kind,
+            revision=self._base_revision(conn),
+            status=status,
+            can_delete=status == "CAN_DELETE",
+            dependencies=dependencies,
+        )
+
+    @staticmethod
+    def _device_dependency(row, source: str) -> OrganizationNodeDependencyItemDTO:
+        device_uuid = str(row["device_uuid"])
+        device_name = str(row["name"] or device_uuid)
+        return OrganizationNodeDependencyItemDTO(
+            item_id=device_uuid,
+            label=device_name,
+            source=source,
+            device_uuid=device_uuid,
+            device_name=device_name,
+            archive_path=f"/devices/{device_uuid}",
+        )
+
+    def delete_organization_node(
+        self, site_id: str, node_uid: str, request: OrganizationNodeOperationRequest,
+    ) -> OrganizationNodeOperationResultDTO:
+        with closing(self.database.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_current_schema(conn)
+            if self._base_revision(conn) != request.revision:
+                raise RelationshipError("BASE_DATA_REVISION_CONFLICT", "组织已变化，请重新执行删除预检")
+            preview = self._organization_node_preflight(conn, node_uid)
+            if not request.explicit_confirmation:
+                raise RelationshipError("EXPLICIT_CONFIRMATION_REQUIRED", "请确认删除预检结果")
+            if not preview.can_delete:
+                raise RelationshipError(preview.status, "节点仍有依赖，请先调整归属或合并节点")
+            changed_at = now()
+            before = self._organization_node_settings(conn).get(node_uid, {})
+            identity = self._organization_node_identity(conn, node_uid)
+            after = {
+                **before,
+                "lifecycle_state": "deleted",
+                "merged_into": "",
+                "node_snapshot": self._node_snapshot(identity),
+            }
+            self._write_node_state(conn, node_uid, after)
+            self._record_node_operation(
+                conn, site_id, node_uid, "", "terminate", "organization_node_delete",
+                before, after, changed_at, request.revision,
+            )
+            self._delete_base_station(conn, identity)
+            self._delete_rail_node(conn, identity)
+            return OrganizationNodeOperationResultDTO(
+                node_uid=node_uid, revision=self._base_revision(conn), status="DELETED"
+            )
+
+    def merge_organization_node(
+        self, site_id: str, node_uid: str, request: OrganizationNodeOperationRequest,
+    ) -> OrganizationNodeOperationResultDTO:
+        with closing(self.database.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_current_schema(conn)
+            if self._base_revision(conn) != request.revision:
+                raise RelationshipError("BASE_DATA_REVISION_CONFLICT", "组织已变化，请重新执行合并预检")
+            if not request.explicit_confirmation or not request.target_uid or request.target_uid == node_uid:
+                raise RelationshipError("RELATION_INVALID", "请选择不同的目标节点并确认合并")
+            settings = self._organization_node_settings(conn)
+            if (
+                settings.get(node_uid, {}).get("lifecycle_state") == "deleted"
+                or settings.get(request.target_uid, {}).get("lifecycle_state") == "deleted"
+            ):
+                raise RelationshipError("RELATION_REFERENCE_MISSING", "源节点或目标节点不可用")
+            preview = self._organization_node_preflight(conn, node_uid)
+            if preview.status == "BLOCKED":
+                raise RelationshipError("BLOCKED", "节点存在未知依赖或端点保护，不能合并")
+            source = self._organization_node_identity(conn, node_uid)
+            target = self._organization_node_identity(conn, request.target_uid)
+            if source.node_type != target.node_type:
+                raise RelationshipError("RELATION_INVALID", "仅允许合并相同类型的组织节点")
+            if source.station_id and not target.station_id:
+                raise RelationshipError("RELATION_INVALID", "基础资料节点只能合并到同类型正式工程节点")
+            parent = request.target_uid
+            while parent:
+                if parent == node_uid:
+                    raise RelationshipError("RELATION_INVALID", "目标节点位于源节点下级，不能形成循环")
+                row = conn.execute(
+                    "SELECT parent_uid FROM rail_infra_node_layout WHERE node_uid=?", (parent,)
+                ).fetchone()
+                parent = str(row[0] or "") if row else ""
+
+            self._materialize_rail_node(conn, target)
+            if source.station_id:
+                try:
+                    RailTransitBaseDataRepository._migrate_station_name_references(
+                        conn,
+                        source.station_name or source.name,
+                        target.station_name or target.name,
+                        source_station_id=source.station_id,
+                        target_station_id=target.station_id,
+                    )
+                    RailTransitBaseDataRepository._migrate_section_node_uids(
+                        conn,
+                        source_uids=[source.node_uid],
+                        target_uid=target.node_uid,
+                    )
+                    RailTransitBaseDataRepository._assert_no_section_self_loops(conn)
+                except RailTransitBaseDataConstraintError as exc:
+                    raise RelationshipError("RELATION_CONFLICT", str(exc)) from exc
+            conn.execute(
+                "INSERT OR IGNORE INTO rail_infra_device_link(node_uid,device_uuid,engineering_role,section_uid) "
+                "SELECT ?,device_uuid,engineering_role,section_uid FROM rail_infra_device_link WHERE node_uid=?",
+                (request.target_uid, node_uid),
+            )
+            conn.execute("DELETE FROM rail_infra_device_link WHERE node_uid=?", (node_uid,))
+            conn.execute(
+                "INSERT OR IGNORE INTO rail_infra_node_project(node_uid,project_id) "
+                "SELECT ?,project_id FROM rail_infra_node_project WHERE node_uid=?",
+                (request.target_uid, node_uid),
+            )
+            conn.execute("DELETE FROM rail_infra_node_project WHERE node_uid=?", (node_uid,))
+            conn.execute(
+                "INSERT OR IGNORE INTO rail_infra_ac_service(ac_device_uuid,node_uid) "
+                "SELECT ac_device_uuid,? FROM rail_infra_ac_service WHERE node_uid=?",
+                (request.target_uid, node_uid),
+            )
+            conn.execute("DELETE FROM rail_infra_ac_service WHERE node_uid=?", (node_uid,))
+            conn.execute(
+                "UPDATE rail_infra_node_layout SET parent_uid=? WHERE parent_uid=?",
+                (request.target_uid, node_uid),
+            )
+            changed_at = now()
+            before = settings.get(node_uid, {})
+            after = {
+                **before,
+                "lifecycle_state": "deleted",
+                "merged_into": request.target_uid,
+                "node_snapshot": self._node_snapshot(source),
+            }
+            self._write_node_state(conn, node_uid, after)
+            self._record_node_operation(
+                conn, site_id, node_uid, request.target_uid, "replace", "organization_node_merge",
+                before, after, changed_at, request.revision,
+            )
+            self._delete_base_station(conn, source)
+            self._delete_rail_node(conn, source)
+            return OrganizationNodeOperationResultDTO(
+                node_uid=node_uid, target_uid=request.target_uid,
+                revision=self._base_revision(conn), status="MERGED",
+            )
+
+    def reassign_organization_devices(
+        self,
+        site_id: str,
+        node_uid: str,
+        request: OrganizationDeviceReassignmentRequest,
+    ) -> OrganizationDeviceReassignmentResultDTO:
+        with closing(self.database.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_current_schema(conn)
+            if self._base_revision(conn) != request.revision:
+                raise RelationshipError(
+                    "BASE_DATA_REVISION_CONFLICT", "组织已变化，请重新执行删除预检"
+                )
+            if not request.explicit_confirmation or request.target_uid == node_uid:
+                raise RelationshipError("EXPLICIT_CONFIRMATION_REQUIRED", "请选择目标节点并确认调整")
+            source = self._organization_node_identity(conn, node_uid)
+            target = self._organization_node_identity(conn, request.target_uid)
+            if source.node_type != target.node_type or not source.station_id or not target.station_id:
+                raise RelationshipError("RELATION_INVALID", "设备站点字段只能调整到同类型正式工程节点")
+            self._materialize_rail_node(conn, target)
+            moved = 0
+            changed_at = now()
+            for device_uuid in dict.fromkeys(request.device_uuids):
+                row = conn.execute(
+                    "SELECT device_uuid,name,station_id,station FROM devices WHERE device_uuid=?",
+                    (device_uuid,),
+                ).fetchone()
+                if row is None or str(row["station_id"] or "") != source.station_id:
+                    raise RelationshipError(
+                        "RELATION_CONFLICT", "设备站点归属已变化，请重新执行删除预检"
+                    )
+                conn.execute(
+                    "UPDATE devices SET station_id=?,station=?,updated_at=? WHERE device_uuid=?",
+                    (target.station_id, target.station_name or target.name, changed_at, device_uuid),
+                )
+                linked = conn.execute(
+                    "DELETE FROM rail_infra_device_link WHERE node_uid=? AND device_uuid=?",
+                    (source.node_uid, device_uuid),
+                ).rowcount
+                if linked:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO rail_infra_device_link(node_uid,device_uuid) VALUES (?,?)",
+                        (target.node_uid, device_uuid),
+                    )
+                self._record_device_reassignment(
+                    conn,
+                    site_id,
+                    device_uuid,
+                    str(row["name"] or device_uuid),
+                    source,
+                    target,
+                    changed_at,
+                    request.revision,
+                )
+                moved += 1
+            preflight = self._organization_node_preflight(conn, node_uid)
+            return OrganizationDeviceReassignmentResultDTO(
+                revision=self._base_revision(conn), moved_count=moved, preflight=preflight
+            )
+
+    @staticmethod
+    def _node_snapshot(node: _OrganizationNodeIdentity) -> dict[str, Any]:
+        return {
+            "node_uid": node.node_uid,
+            "node_type": node.node_type,
+            "code": node.code,
+            "name": node.name,
+            "station_id": node.station_id,
+            "station_name": node.station_name,
+            "source_kind": node.source_kind,
+        }
+
+    @staticmethod
+    def _materialize_rail_node(conn, node: _OrganizationNodeIdentity) -> None:
+        conn.execute(
+            "INSERT OR IGNORE INTO rail_infra_node(node_uid,node_type,code,official_name) "
+            "VALUES (?,?,?,?)",
+            (node.node_uid, node.node_type, node.code, node.name),
+        )
+
+    @staticmethod
+    def _delete_base_station(conn, node: _OrganizationNodeIdentity) -> None:
+        if not node.station_id:
+            return
+        conn.execute(
+            "DELETE FROM ap_extension_points WHERE belong_type='__base_station__' AND station_id=?",
+            (node.station_id,),
+        )
+
+    @staticmethod
+    def _delete_rail_node(conn, node: _OrganizationNodeIdentity) -> None:
+        if not node.rail_exists:
+            return
+        conn.execute("DELETE FROM rail_infra_node_name WHERE node_uid=?", (node.node_uid,))
+        conn.execute("DELETE FROM rail_infra_node_project WHERE node_uid=?", (node.node_uid,))
+        conn.execute("DELETE FROM rail_infra_device_link WHERE node_uid=?", (node.node_uid,))
+        conn.execute("DELETE FROM rail_infra_ac_service WHERE node_uid=?", (node.node_uid,))
+        conn.execute("DELETE FROM rail_infra_node_layout WHERE node_uid=?", (node.node_uid,))
+        conn.execute("DELETE FROM rail_infra_node WHERE node_uid=?", (node.node_uid,))
+
+    @staticmethod
+    def _record_device_reassignment(
+        conn,
+        site_id: str,
+        device_uuid: str,
+        device_name: str,
+        source: _OrganizationNodeIdentity,
+        target: _OrganizationNodeIdentity,
+        changed_at: str,
+        revision: str,
+    ) -> None:
+        event_id = uuid4().hex
+        before = {"node_uid": source.node_uid, "station_id": source.station_id}
+        after = {"node_uid": target.node_uid, "station_id": target.station_id}
+        conn.execute(
+            "INSERT INTO rail_infra_relation_history "
+            "(event_id,relation_type,relation_id,action,source_uid,target_uid,before_json,after_json,"
+            "actor,reason,changed_at,revision) VALUES (?, 'device_station_binding', ?, 'replace', ?, ?, ?, ?, "
+            "'organization', '调整设备工程归属', ?, ?)",
+            (
+                event_id,
+                json.dumps(["device_station_binding", device_uuid], ensure_ascii=False),
+                source.node_uid,
+                target.node_uid,
+                json.dumps(before, ensure_ascii=False),
+                json.dumps(after, ensure_ascii=False),
+                changed_at,
+                revision,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO rail_infra_relation_audit"
+            "(audit_id,event_id,site_id,operation,payload_json,response_json,request_hash,created_at) "
+            "VALUES (?,?,?,'organization_device_reassignment',?,?, '', ?)",
+            (
+                uuid4().hex,
+                event_id,
+                site_id,
+                json.dumps({"device_uuid": device_uuid, "device_name": device_name}, ensure_ascii=False),
+                json.dumps({"before": before, "after": after}, ensure_ascii=False),
+                changed_at,
+            ),
+        )
+
+    @staticmethod
+    def _record_node_operation(
+        conn, site_id: str, node_uid: str, target_uid: str, action: str, operation: str,
+        before: dict[str, Any], after: dict[str, Any], changed_at: str, revision: str,
+    ) -> None:
+        event_id = uuid4().hex
+        relation_id = json.dumps(["organization_node", node_uid], ensure_ascii=False, separators=(",", ":"))
+        conn.execute(
+            "INSERT INTO rail_infra_relation_history "
+            "(event_id,relation_type,relation_id,action,source_uid,target_uid,before_json,after_json,"
+            "actor,reason,changed_at,revision) VALUES (?, 'organization_node', ?, ?, ?, ?, ?, ?, "
+            "'organization', ?, ?, ?)",
+            (
+                event_id, relation_id, action, node_uid, target_uid,
+                json.dumps(before, ensure_ascii=False, sort_keys=True),
+                json.dumps(after, ensure_ascii=False, sort_keys=True),
+                "组织节点删除" if operation.endswith("delete") else "组织节点合并",
+                changed_at, revision,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO rail_infra_relation_audit"
+            "(audit_id,event_id,site_id,operation,payload_json,response_json,request_hash,created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, '', ?)",
+            (
+                uuid4().hex, event_id, site_id, operation,
+                json.dumps({"node_uid": node_uid, "target_uid": target_uid}, ensure_ascii=False),
+                json.dumps({"before": before, "after": after}, ensure_ascii=False), changed_at,
+            ),
+        )
 
     def change_organization_assets(
         self, site_id: str, request: OrganizationBatchRequest, *, preview: bool,
@@ -441,10 +1072,16 @@ class RailInfrastructureRepository:
                 for project_id in removals:
                     property_map.pop(project_id, None)
                 targets = property_targets
-                if (request.construction_stage is not None or request.debugging_status is not None) and not targets:
+                if (
+                    request.construction_stage is not None
+                    or request.debugging_status is not None
+                ) and not targets:
                     targets = set(project_ids)
                 missing_targets = targets - property_map.keys()
-                if missing_targets or ((request.construction_stage is not None or request.debugging_status is not None) and not targets):
+                if missing_targets or ((
+                    request.construction_stage is not None
+                    or request.debugging_status is not None
+                ) and not targets):
                     failures.append(OrganizationBatchFailureDTO(
                         device_uuid=device_uuid,
                         code="ENGINEERING_PROJECT_REQUIRED",
@@ -517,7 +1154,10 @@ class RailInfrastructureRepository:
                     conn.execute(
                         "INSERT INTO rail_infra_device_project"
                         "(device_uuid,project_id,commissioning_stage,engineering_status) VALUES (?, ?, ?, ?)",
-                        (uid, project_id, new.construction_stage, "" if new.debugging_status == "unspecified" else new.debugging_status),
+                        (
+                            uid, project_id, new.construction_stage,
+                            "" if new.debugging_status == "unspecified" else new.debugging_status,
+                        ),
                     )
                     action = "create"
                 elif new is None:
@@ -530,7 +1170,11 @@ class RailInfrastructureRepository:
                     conn.execute(
                         "UPDATE rail_infra_device_project SET commissioning_stage=?, engineering_status=? "
                         "WHERE device_uuid=? AND project_id=?",
-                        (new.construction_stage, "" if new.debugging_status == "unspecified" else new.debugging_status, uid, project_id),
+                        (
+                            new.construction_stage,
+                            "" if new.debugging_status == "unspecified" else new.debugging_status,
+                            uid, project_id,
+                        ),
                     )
                     action = "update"
                 property_events.append((uid, project_id, action, old, new))

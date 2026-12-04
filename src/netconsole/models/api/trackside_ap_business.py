@@ -105,6 +105,10 @@ class TracksideApBusinessRowDTO(ApiModel):
     ap_uuid: str = ""
     ap_mac: str = ""
     ap_name: str = ""
+    ap_ip: str = ""
+    serial_number: str = ""
+    ap_group_name: str = ""
+    ac_device_name: str = ""
     model: str = ""
     ap_optical_applicable: bool = True
     ap_terminal_ac_id: str = ""

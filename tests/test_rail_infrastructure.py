@@ -7,7 +7,12 @@ from fastapi.testclient import TestClient
 from netconsole.backend.api.main import create_app
 from netconsole.core.database import Database
 from netconsole.core.rail_infrastructure_schema import RAIL_INFRASTRUCTURE_TABLES
-from netconsole.models.api.rail_infrastructure import OrganizationBatchRequest
+from netconsole.models.api.rail_infrastructure import (
+    OrganizationBatchRequest,
+    OrganizationDeviceReassignmentRequest,
+    OrganizationNodeOperationRequest,
+    OrganizationNodeRequest,
+)
 from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
 from netconsole.repositories.rail_relationship_repository import RelationshipError
 from netconsole.services.rail_transit.base_data_query_service import RailTransitBaseDataQueryService
@@ -39,6 +44,36 @@ def test_official_initialization_and_additive_legacy_upgrade(tmp_path):
     with closing(database.connect_readonly()) as conn:
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_node_history_trigger_requires_deleted_tombstone_before_physical_delete(tmp_path):
+    database = Database(tmp_path / "devices.db")
+    database.initialize()
+    with closing(database.connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO rail_infra_node(node_uid,node_type,code,official_name) "
+            "VALUES ('protected-depot','depot','922','受保护车辆段')"
+        )
+        conn.execute(
+            "INSERT INTO rail_infra_relation_history "
+            "(event_id,relation_type,relation_id,action,source_uid,changed_at) "
+            "VALUES ('history-1','organization_node','protected-depot','create',"
+            "'protected-depot','2026-12-04')"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="RELATION_HISTORY_PROTECTED"):
+            conn.execute(
+                "DELETE FROM rail_infra_node WHERE node_uid='protected-depot'"
+            )
+        conn.execute(
+            "INSERT INTO rail_infra_relation_state "
+            "(relation_id,relation_type,source_uid,target_uid,state_json) "
+            "VALUES ('protected-depot-state','organization_node','protected-depot','',"
+            "'{\"lifecycle_state\":\"deleted\"}')"
+        )
+        conn.execute("DELETE FROM rail_infra_node WHERE node_uid='protected-depot'")
+        assert conn.execute(
+            "SELECT COUNT(*) FROM rail_infra_relation_history WHERE event_id='history-1'"
+        ).fetchone()[0] == 1
 
 
 def test_stable_nodes_multiple_projects_and_exact_device_projection(tmp_path):
@@ -283,3 +318,273 @@ def test_organization_initializes_once_and_later_assets_require_link(tmp_path):
         assert conn.execute("SELECT COUNT(*) FROM rail_infra_relation_history WHERE relation_type='device_node'").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM rail_infra_relation_history WHERE relation_type='device_project'").fetchone()[0] == 3
         assert conn.execute("SELECT work_scope_status FROM devices WHERE device_uuid='new-sw'").fetchone()[0] == "included"
+
+
+def test_node_settings_delete_preflight_and_transactional_merge(tmp_path):
+    paths, db_path = build_rail_transit_base_data_fixture(tmp_path)
+    from netconsole.application.rail_transit.infrastructure_application_service import (
+        RailInfrastructureApplicationService,
+    )
+
+    service = RailInfrastructureApplicationService(
+        RailTransitBaseDataQueryService(paths), None,
+        guard=BaseDataWriteGuard(
+            paths, feature_enabled=True, write_enabled=True, real_write_enabled=True
+        ),
+        resolve_site=lambda site: site,
+    )
+    service.initialize("demo")
+
+    def create_node(name: str, kind: str) -> str:
+        request = OrganizationNodeRequest(
+            revision=service.organization_catalog("demo").revision,
+            kind=kind,
+            name=name,
+            construction_stage="phase_2",
+            debugging_status="included",
+            remark="组织治理验收",
+            explicit_confirmation=True,
+        )
+        return service.save_organization_node("demo", request)
+
+    source_uid = create_node("源车辆段", "depot")
+    target_uid = create_node("目标车辆段", "depot")
+    empty_uid = create_node("待删除停车场", "parking_yard")
+    with closing(Database(db_path).connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO rail_infra_device_link(node_uid,device_uuid,engineering_role) "
+            "VALUES (?, 'mr-01-ct', '测试设备')",
+            (source_uid,),
+        )
+
+    preflight = service.organization_node_preflight("demo", source_uid)
+    assert preflight.status == "REQUIRES_MERGE"
+    assert preflight.dependencies[0].items == ["列车01-MR-CT"]
+    with pytest.raises(RelationshipError, match="仍有依赖"):
+        service.delete_organization_node(
+            "demo", source_uid,
+            OrganizationNodeOperationRequest(
+                revision=preflight.revision, explicit_confirmation=True
+            ),
+        )
+
+    merged = service.merge_organization_node(
+        "demo", source_uid,
+        OrganizationNodeOperationRequest(
+            revision=service.organization_catalog("demo").revision,
+            target_uid=target_uid,
+            explicit_confirmation=True,
+        ),
+    )
+    assert merged.status == "MERGED"
+    infrastructure = service.infrastructure("demo")
+    assert source_uid not in {node.uid for node in infrastructure.nodes}
+    target = next(node for node in infrastructure.nodes if node.uid == target_uid)
+    assert [device.name for device in target.devices] == ["列车01-MR-CT"]
+    assert (target.construction_stage, target.debugging_status) == (
+        "phase_2", "included",
+    )
+
+    empty_preflight = service.organization_node_preflight("demo", empty_uid)
+    assert empty_preflight.can_delete
+    with closing(Database(db_path).connect()) as conn, conn:
+        conn.execute(
+            "UPDATE rail_infra_node SET official_name=official_name WHERE node_uid=?",
+            (target_uid,),
+        )
+    with pytest.raises(RelationshipError, match="重新执行删除预检"):
+        service.delete_organization_node(
+            "demo",
+            empty_uid,
+            OrganizationNodeOperationRequest(
+                revision=empty_preflight.revision, explicit_confirmation=True
+            ),
+        )
+    empty_preflight = service.organization_node_preflight("demo", empty_uid)
+    deleted = service.delete_organization_node(
+        "demo", empty_uid,
+        OrganizationNodeOperationRequest(
+            revision=empty_preflight.revision, explicit_confirmation=True
+        ),
+    )
+    assert deleted.status == "DELETED"
+    assert empty_uid not in {node.uid for node in service.infrastructure("demo").nodes}
+    with closing(Database(db_path).connect_readonly()) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM rail_infra_node WHERE node_uid IN (?, ?)",
+            (source_uid, empty_uid),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM rail_infra_relation_audit "
+            "WHERE operation IN ('organization_node_merge','organization_node_delete')"
+        ).fetchone()[0] == 2
+
+
+def test_base_depot_device_reference_can_be_reassigned_then_physically_deleted(tmp_path):
+    paths, db_path = build_rail_transit_base_data_fixture(tmp_path)
+    database = Database(db_path)
+    now = "2026-12-04T08:00:00+00:00"
+    source_uid = "depot-node-922"
+    target_uid = "depot-node-923"
+    source_station_id = "station:7ebcc5a88838"
+    target_station_id = "station:target-depot"
+    with closing(database.connect()) as conn, conn:
+        conn.executemany(
+            "INSERT INTO ap_extension_points "
+            "(site_id,belong_type,station_id,station_name,raw_payload_json,created_at,updated_at) "
+            "VALUES ('demo','__base_station__',?,?,?,?,?)",
+            [
+                (
+                    source_station_id,
+                    "922-车辆段",
+                    '{"node_uid":"depot-node-922","node_type":"depot","code":"922","source_kind":"device_station_field"}',
+                    now,
+                    now,
+                ),
+                (
+                    target_station_id,
+                    "923-车辆段",
+                    '{"node_uid":"depot-node-923","node_type":"depot","code":"923","source_kind":"manual"}',
+                    now,
+                    now,
+                ),
+            ],
+        )
+        conn.execute(
+            "INSERT INTO devices "
+            "(device_uuid,name,device_type,station_id,station,primary_address,created_at,updated_at) "
+            "VALUES ('53b2e961-46e7-49c1-b5a7-a446dd59fcbc','922-车辆段','SW',?,?,"
+            "'192.0.2.92',?,?)",
+            (source_station_id, "922-车辆段", now, now),
+        )
+
+    from netconsole.application.rail_transit.infrastructure_application_service import (
+        RailInfrastructureApplicationService,
+    )
+
+    service = RailInfrastructureApplicationService(
+        RailTransitBaseDataQueryService(paths),
+        None,
+        guard=BaseDataWriteGuard(
+            paths, feature_enabled=True, write_enabled=True, real_write_enabled=True
+        ),
+        resolve_site=lambda site: site,
+    )
+    preflight = service.organization_node_preflight("demo", source_uid)
+    assert preflight.status == "REQUIRES_MERGE"
+    dependency = next(
+        item for item in preflight.dependencies if item.kind == "device_station_field"
+    )
+    assert dependency.items == ["922-车辆段"]
+    assert dependency.details[0].device_uuid == "53b2e961-46e7-49c1-b5a7-a446dd59fcbc"
+    assert dependency.details[0].archive_path.endswith(
+        "/53b2e961-46e7-49c1-b5a7-a446dd59fcbc"
+    )
+
+    reassigned = service.reassign_organization_devices(
+        "demo",
+        source_uid,
+        OrganizationDeviceReassignmentRequest(
+            revision=preflight.revision,
+            device_uuids=["53b2e961-46e7-49c1-b5a7-a446dd59fcbc"],
+            target_uid=target_uid,
+            explicit_confirmation=True,
+        ),
+    )
+    assert reassigned.moved_count == 1
+    assert reassigned.preflight.can_delete
+    deleted = service.delete_organization_node(
+        "demo",
+        source_uid,
+        OrganizationNodeOperationRequest(
+            revision=reassigned.preflight.revision, explicit_confirmation=True
+        ),
+    )
+    assert deleted.status == "DELETED"
+
+    with closing(database.connect_readonly()) as conn:
+        device = conn.execute(
+            "SELECT station_id,station FROM devices WHERE device_uuid=?",
+            ("53b2e961-46e7-49c1-b5a7-a446dd59fcbc",),
+        ).fetchone()
+        assert tuple(device) == (target_station_id, "923-车辆段")
+        assert conn.execute(
+            "SELECT COUNT(*) FROM ap_extension_points "
+            "WHERE belong_type='__base_station__' AND station_id=?",
+            (source_station_id,),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM rail_infra_relation_history "
+            "WHERE source_uid=? AND relation_type='organization_node'",
+            (source_uid,),
+        ).fetchone()[0] == 1
+        state = conn.execute(
+            "SELECT state_json FROM rail_infra_relation_state WHERE source_uid=?",
+            (source_uid,),
+        ).fetchone()[0]
+        assert '"lifecycle_state": "deleted"' in state
+
+
+def test_base_parking_yard_merge_migrates_station_references_and_removes_source(tmp_path):
+    paths, db_path = build_rail_transit_base_data_fixture(tmp_path)
+    database = Database(db_path)
+    now = "2026-12-04T08:30:00+00:00"
+    source_uid = "parking-source"
+    target_uid = "parking-target"
+    source_station_id = "station:parking-source"
+    target_station_id = "station:parking-target"
+    with closing(database.connect()) as conn, conn:
+        conn.executemany(
+            "INSERT INTO ap_extension_points "
+            "(site_id,belong_type,station_id,station_name,raw_payload_json,created_at,updated_at) "
+            "VALUES ('demo','__base_station__',?,?,?,?,?)",
+            [
+                (
+                    source_station_id,
+                    "源停车场",
+                    '{"node_uid":"parking-source","node_type":"parking_lot","source_kind":"manual"}',
+                    now,
+                    now,
+                ),
+                (
+                    target_station_id,
+                    "目标停车场",
+                    '{"node_uid":"parking-target","node_type":"parking_lot","source_kind":"manual"}',
+                    now,
+                    now,
+                ),
+            ],
+        )
+        conn.execute(
+            "INSERT INTO devices "
+            "(device_uuid,name,device_type,station_id,station,primary_address,created_at,updated_at) "
+            "VALUES ('parking-device','停车场交换机','SW',?,?, '192.0.2.93',?,?)",
+            (source_station_id, "源停车场", now, now),
+        )
+
+    repository = RailInfrastructureRepository(database)
+    preflight = repository.organization_node_preflight(source_uid)
+    merged = repository.merge_organization_node(
+        "demo",
+        source_uid,
+        OrganizationNodeOperationRequest(
+            revision=preflight.revision,
+            target_uid=target_uid,
+            explicit_confirmation=True,
+        ),
+    )
+    assert merged.status == "MERGED"
+    with closing(database.connect_readonly()) as conn:
+        assert tuple(
+            conn.execute(
+                "SELECT station_id,station FROM devices WHERE device_uuid='parking-device'"
+            ).fetchone()
+        ) == (target_station_id, "目标停车场")
+        assert conn.execute(
+            "SELECT COUNT(*) FROM ap_extension_points "
+            "WHERE belong_type='__base_station__' AND station_id=?",
+            (source_station_id,),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM rail_infra_node WHERE node_uid=?", (source_uid,)
+        ).fetchone()[0] == 0

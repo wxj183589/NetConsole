@@ -22,7 +22,7 @@ export interface TracksideApBusinessRow {
   switch_optical_unavailable_reason?: string
   switch_last_known_rx_power?: unknown; switch_last_known_tx_power?: unknown
   switch_last_known_optical_updated_at?: string
-  ap_uuid: string; ap_mac: string; ap_name: string; model?: string; ap_optical_applicable?: boolean; ap_terminal_ac_id?: string; ap_terminal_ap_id?: string; ap_terminal_available?: boolean; ap_terminal_unavailable_reason?: string; ap_rx_power: unknown; ap_tx_power: unknown
+  ap_uuid: string; ap_mac: string; ap_name: string; ap_ip?: string; serial_number?: string; ap_group_name?: string; ac_device_name?: string; model?: string; ap_optical_applicable?: boolean; ap_terminal_ac_id?: string; ap_terminal_ap_id?: string; ap_terminal_available?: boolean; ap_terminal_unavailable_reason?: string; ap_rx_power: unknown; ap_tx_power: unknown
   ap_device_optical_status?: string; ap_business_optical_status?: string; ap_business_threshold_dbm?: number | null; ap_business_reason?: string; ap_optical_data_freshness?: string
   ap_optical_status: string
   ap_match_source: string; ap_match_confidence: number; lldp_match_status: string

@@ -2,7 +2,6 @@
 
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { defineComponent, h } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import DeviceDetailPanel from '../../device-detail/DeviceDetailPanel.vue'
 import InfrastructureWorkbench from './InfrastructureWorkbench.vue'
@@ -12,6 +11,13 @@ import { setRendererFeaturesForTest } from '../../../features'
 
 const api = vi.hoisted(() => ({ getInfrastructure: vi.fn(), getInfrastructureSwitchAps: vi.fn() }))
 vi.mock('../../../api/railInfrastructure', () => api)
+vi.mock('../../../api/railRelationships', () => ({ relationshipHistory: vi.fn(async () => ({ items: [] })) }))
+vi.mock('vue-router', () => ({
+  useRouter: () => ({
+    currentRoute: { value: { query: {} } },
+    resolve: (route: { name: string }) => ({ fullPath: route.name === 'rail-transit-base-data' ? '/rail-transit/base-data' : '/devices/archive' }),
+  }),
+}))
 vi.mock('../../../api/deviceManagement', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../../api/deviceManagement')>(),
   getDeviceOverview: vi.fn(async () => ({ model: '', engineering_context: {} })),
@@ -83,31 +89,26 @@ describe('Infrastructure workbench', () => {
     wrapper.unmount()
   })
 
-  it('embeds the retained base-data workbench with the selected organization context', async () => {
-    const BaseDataStub = defineComponent({
-      name: 'RailTransitBaseDataView',
-      props: ['contextNodeUid', 'contextNodeName', 'contextNodeCode', 'contextNodeKind'],
-      setup(props, { expose }) {
-        expose({ confirmNavigation: async () => true })
-        return () => h('div', {
-          'data-testid': 'embedded-base-data',
-          'data-node-uid': props.contextNodeUid,
-          'data-node-name': props.contextNodeName,
-        })
-      },
-    })
+  it('renders a dedicated node workbench and keeps base data as an independent route', async () => {
     const wrapper = mount(InfrastructureWorkbench, {
-      props: { siteId: 'demo', initialNodeUid: 'station-1', initialWorkspace: 'base-data' },
+      props: { siteId: 'demo', initialNodeUid: 'station-1' },
       global: {
-        stubs: { RailTransitBaseDataView: BaseDataStub, DeviceDetailPanel: true, RelationshipEditor: true, ElAlert: true, ElButton: true },
+        stubs: { DeviceDetailPanel: true, RelationshipEditor: true, ElAlert: true, ElButton: true },
         directives: { loading: () => {} },
       },
     })
     await flushPromises()
-    const embedded = wrapper.get('[data-testid="embedded-base-data"]')
-    expect(embedded.attributes('data-node-uid')).toBe('station-1')
-    expect(embedded.attributes('data-node-name')).toBe('大道站')
-    expect(wrapper.find('[data-table-id="organization-nodes"]').exists()).toBe(false)
+    const tabs = wrapper.get('[aria-label="节点工作区页签"]')
+    expect(tabs.text()).toContain('设备列表')
+    expect(tabs.text()).toContain('节点信息')
+    expect(tabs.text()).toContain('工程属性')
+    expect(tabs.text()).toContain('关联关系')
+    expect(tabs.text()).toContain('变更历史')
+    expect(wrapper.find('[data-testid="embedded-base-data"]').exists()).toBe(false)
+    expect(wrapper.find('.organization-table').exists()).toBe(true)
+    expect(workbenchSource).toContain('table-id="organization-devices"')
+    expect(workbenchSource).not.toContain('RailTransitBaseDataView')
+    expect(workbenchSource).toContain("name: 'rail-transit-base-data'")
     wrapper.unmount()
   })
 
@@ -117,5 +118,19 @@ describe('Infrastructure workbench', () => {
     expect(workbenchSource).toContain("node.kind === 'train' && field.label.startsWith('MR-')")
     expect(workbenchSource).toContain('<RelationshipEditor')
     expect(workbenchSource).toContain(":entity-kind=\"node.kind\"")
+  })
+
+  it('exposes node governance and the virtual full-line AP resource without duplicating assets', () => {
+    expect(workbenchSource).toContain('轨旁 AP 资源')
+    expect(workbenchSource).toContain('<InfrastructureApResourceView')
+    expect(workbenchSource).toContain('<NcContextMenu')
+    expect(workbenchSource).toContain("runNodeAction('add-child')")
+    expect(workbenchSource).toContain("runNodeAction('merge')")
+    expect(workbenchSource).toContain("runNodeAction('delete')")
+    expect(workbenchSource).toContain('preflightOrganizationNode')
+    expect(workbenchSource).toContain('device_station_field')
+    expect(workbenchSource).toContain('openDependencyArchive(item)')
+    expect(workbenchSource).toContain('reassignOrganizationDevices')
+    expect(workbenchSource).toContain('物理删除节点')
   })
 })

@@ -65,6 +65,9 @@ class InfrastructureNodeDTO(ApiModel):
     parent_uid: str = ""
     sort_order: int = 0
     custom: bool = False
+    construction_stage: ConstructionStage = "unspecified"
+    debugging_status: DebuggingStatus = "unspecified"
+    remark: str = ""
 
 
 class InfrastructureDTO(ApiModel):
@@ -139,7 +142,66 @@ class OrganizationNodeRequest(ApiModel):
     name: str = Field(min_length=1, max_length=120)
     code: str = Field(default="", max_length=50)
     sort_order: int = Field(default=0, ge=-10000, le=10000)
+    construction_stage: ConstructionStage = "unspecified"
+    debugging_status: DebuggingStatus = "unspecified"
+    remark: str = Field(default="", max_length=1000)
     explicit_confirmation: bool = False
+
+
+class OrganizationNodeOperationRequest(ApiModel):
+    revision: str = Field(min_length=1, max_length=40)
+    target_uid: str = Field(default="", max_length=160)
+    explicit_confirmation: bool = False
+
+
+class OrganizationDeviceReassignmentRequest(ApiModel):
+    revision: str = Field(min_length=1, max_length=40)
+    device_uuids: list[str] = Field(default_factory=list, min_length=1, max_length=200)
+    target_uid: str = Field(min_length=1, max_length=160)
+    explicit_confirmation: bool = False
+
+
+class OrganizationNodeDependencyItemDTO(ApiModel):
+    item_id: str = ""
+    label: str
+    source: str = ""
+    device_uuid: str = ""
+    device_name: str = ""
+    archive_path: str = ""
+
+
+class OrganizationNodeDependencyDTO(ApiModel):
+    kind: str
+    label: str
+    count: int = Field(ge=0)
+    items: list[str] = Field(default_factory=list)
+    details: list[OrganizationNodeDependencyItemDTO] = Field(default_factory=list)
+
+
+class OrganizationNodePreflightDTO(ApiModel):
+    node_uid: str
+    node_name: str
+    node_code: str = ""
+    node_type: Literal["station", "depot", "parking_yard", "cocc", "bocc"]
+    station_id: str = ""
+    source_kind: str = ""
+    revision: str
+    status: Literal["CAN_DELETE", "REQUIRES_MERGE", "BLOCKED"]
+    can_delete: bool = False
+    dependencies: list[OrganizationNodeDependencyDTO] = Field(default_factory=list)
+
+
+class OrganizationNodeOperationResultDTO(ApiModel):
+    node_uid: str
+    target_uid: str = ""
+    revision: str
+    status: Literal["DELETED", "MERGED"]
+
+
+class OrganizationDeviceReassignmentResultDTO(ApiModel):
+    revision: str
+    moved_count: int = 0
+    preflight: OrganizationNodePreflightDTO
 
 
 class InfrastructureSwitchApDTO(ApiModel):

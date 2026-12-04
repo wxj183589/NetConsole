@@ -7,8 +7,14 @@ from netconsole.models.api.rail_infrastructure import (
     OrganizationBatchRequest,
     OrganizationBatchResultDTO,
     OrganizationCatalogDTO,
+    OrganizationDeviceReassignmentRequest,
+    OrganizationDeviceReassignmentResultDTO,
+    OrganizationNodeOperationRequest,
+    OrganizationNodeOperationResultDTO,
+    OrganizationNodePreflightDTO,
     OrganizationNodeRequest,
 )
+from netconsole.models.api.trackside_ap_business import TracksideApBusinessPageDTO
 from netconsole.application.rail_transit.infrastructure_application_service import RelationshipApplicationError
 from netconsole.services.site_storage import SiteStorageError
 
@@ -81,6 +87,88 @@ def save_organization_node(
     return {"node_uid": _call(lambda: request.app.state.rail_infrastructure_application_service.save_organization_node(
         site_id, payload
     ))}
+
+
+@router.get(
+    "/organization-nodes/{node_uid}/deletion-preflight",
+    response_model=OrganizationNodePreflightDTO,
+    dependencies=_write,
+)
+def organization_node_deletion_preflight(
+    request: Request, node_uid: str, site_id: str = Query(min_length=1, max_length=100),
+):
+    return _call(lambda: request.app.state.rail_infrastructure_application_service.organization_node_preflight(
+        site_id, node_uid
+    ))
+
+
+@router.post(
+    "/organization-nodes/{node_uid}/delete",
+    response_model=OrganizationNodeOperationResultDTO,
+    dependencies=_write,
+)
+def delete_organization_node(
+    request: Request, node_uid: str, payload: OrganizationNodeOperationRequest,
+    site_id: str = Query(min_length=1, max_length=100),
+):
+    return _call(lambda: request.app.state.rail_infrastructure_application_service.delete_organization_node(
+        site_id, node_uid, payload
+    ))
+
+
+@router.post(
+    "/organization-nodes/{node_uid}/merge",
+    response_model=OrganizationNodeOperationResultDTO,
+    dependencies=_write,
+)
+def merge_organization_node(
+    request: Request, node_uid: str, payload: OrganizationNodeOperationRequest,
+    site_id: str = Query(min_length=1, max_length=100),
+):
+    return _call(lambda: request.app.state.rail_infrastructure_application_service.merge_organization_node(
+        site_id, node_uid, payload
+    ))
+
+
+@router.post(
+    "/organization-nodes/{node_uid}/device-reassignment",
+    response_model=OrganizationDeviceReassignmentResultDTO,
+    dependencies=_write,
+)
+def reassign_organization_devices(
+    request: Request,
+    node_uid: str,
+    payload: OrganizationDeviceReassignmentRequest,
+    site_id: str = Query(min_length=1, max_length=100),
+):
+    return _call(
+        lambda: request.app.state.rail_infrastructure_application_service.reassign_organization_devices(
+            site_id, node_uid, payload
+        )
+    )
+
+
+@router.get(
+    "/ap-resources",
+    response_model=TracksideApBusinessPageDTO,
+    dependencies=[Depends(require_feature("module.trackside_ap"))],
+)
+def ap_resources(
+    request: Request,
+    site_id: str = Query(default="", max_length=100),
+    station: str = Query(default="", max_length=160),
+    query: str = Query(default="", max_length=200),
+    ac_device_uuid: str = Query(default="", max_length=64),
+    ap_group: str = Query(default="", max_length=200),
+    recognition_status: str = Query(default="", pattern="^(|identified|unidentified)$"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+):
+    return _call(lambda: request.app.state.rail_infrastructure_application_service.ap_resources(
+        site_id, station=station, query=query, page=page, page_size=page_size,
+        ac_device_uuid=ac_device_uuid, ap_group=ap_group,
+        recognition_status=recognition_status,
+    ))
 
 
 @router.get(
