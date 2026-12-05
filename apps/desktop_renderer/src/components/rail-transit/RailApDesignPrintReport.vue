@@ -125,6 +125,7 @@ const facilityAccess = computed(() => summary.value?.access.filter(row => (
 <style>
 @media screen { .nc-ap-design-print { display: none; } }
 @media print {
+  @page nc-ap-design { size: A4 landscape; margin: 10mm; }
   body:has(> .nc-ap-design-print) > :not(.nc-ap-design-print) { display: none !important; }
   html:has(.nc-ap-design-print), body:has(> .nc-ap-design-print) {
     --ap-print-paper: white;
@@ -134,7 +135,7 @@ const facilityAccess = computed(() => summary.value?.access.filter(row => (
     height: auto !important;
     background: var(--ap-print-paper) !important;
   }
-  .nc-ap-design-print { color: var(--ap-print-ink); background: var(--ap-print-paper); font: 10pt/1.35 sans-serif; padding: 8mm; }
+  .nc-ap-design-print { page: nc-ap-design; color: var(--ap-print-ink); background: var(--ap-print-paper); font: 10pt/1.35 sans-serif; }
   .nc-ap-design-print h2 { margin: 12pt 0 4pt; break-after: avoid; }
   .nc-ap-design-print table { width: 100%; border-collapse: collapse; }
   .nc-ap-design-print thead { display: table-header-group; }
