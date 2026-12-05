@@ -21,6 +21,7 @@ export interface PublishedDesignPoint {
   to_station_uid: string
   owner_station_uid: string
   owner_station_name: string
+  physical_interval_label?: string
   association: DesignAssociation | null
 }
 

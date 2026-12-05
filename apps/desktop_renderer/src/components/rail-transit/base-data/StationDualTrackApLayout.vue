@@ -5,6 +5,7 @@ import type { PublishedDesignPoint } from '../../../api/railApDesignAssociation'
 import { t } from '../../../i18n/runtime'
 import { stationDualTrackApLayoutZh, type StationDualTrackLabel } from '../../../i18n/stationDualTrackApLayout'
 import type { StationDualTrackLayout } from './stationDualTrackApPresentation'
+import { formatRailDesignChainage } from '../../../utils/railChainage'
 
 const props = defineProps<{ model: StationDualTrackLayout; selectedApId?: string }>()
 const emit = defineEmits<{ station: [uid: string]; ap: [ap: StationApResource]; design: [point: PublishedDesignPoint] }>()
@@ -317,7 +318,7 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
       <summary>{{ t('railApDesign.track.pending', '设计点位待配置') }} <strong>{{ model.designPending.length }}</strong></summary>
       <ul><li v-for="design in model.designPending" :key="design.point.id">
         <button type="button" @click="emit('design', design)">{{ design.point.code }}</button>
-        <span>{{ design.owner_station_name }}</span><span>{{ design.point.location || design.point.mileage_m }}</span>
+        <span>{{ design.owner_station_name }}</span><span>{{ formatRailDesignChainage(design.point) || design.point.location || '—' }}</span>
       </li></ul>
     </details>
   </section>

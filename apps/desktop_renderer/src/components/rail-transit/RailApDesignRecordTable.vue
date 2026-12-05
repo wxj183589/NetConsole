@@ -137,7 +137,7 @@ watch(() => props.editable, editable => { if (!editable) editing.value = false }
     >
       <template v-for="field in highlightedFields" :key="field.key" #[`cell-${field.key}`]="{ row }">
         <strong v-if="field.danger?.(row)" class="source-review-marker">{{ displayValue(row, field) }}</strong>
-        <span v-else>{{ displayValue(row, field) || '—' }}</span>
+        <span v-else>{{ displayValue(row, field) === 0 ? 0 : displayValue(row, field) || '—' }}</span>
       </template>
       <template #cell-actions="{ row }">
         <el-button link type="primary" @click.stop="edit(row)">{{ designLabel('修改') }}</el-button>
@@ -166,7 +166,7 @@ watch(() => props.editable, editable => { if (!editable) editing.value = false }
               v-if="field.type === 'select' && record[field.key] && !field.options?.some(option => option.value === record?.[field.key])"
               :value="String(record[field.key])"
               selected
-            >{{ record[field.key] }}</option>
+            >{{ displayValue(record, field) }}</option>
             <option
               v-for="option in field.options"
               :key="option.value"

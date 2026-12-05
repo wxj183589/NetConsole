@@ -16,6 +16,7 @@ def test_parallel_auxiliary_columns_keep_each_number_and_own_mileage():
         ("YAP25-CCX-01", "right", 51550), ("YAP25-CCX-02", "right", 51700),
     ]
     assert sum(point["quantity"] for point in points) == 4
+    assert [point["distance_to_prev_m"] for point in points] == [0, 150, 0, 150]
     assert all(point["direction"] == "not_applicable" for point in points)
     assert all(point["original_interval_label"] == "25.测试站" for point in points)
     assert all(point["source_station_label"] == "25.测试站" for point in points)

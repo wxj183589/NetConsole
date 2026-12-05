@@ -45,6 +45,7 @@ class DesignWorkspace(ApiModel):
     project: DesignProject
     versions: list[DesignVersion]
     version: DesignVersionDetail
+    point_interval_labels: dict[str, str] = Field(default_factory=dict)
 
 
 class DesignProjectCreate(ApiModel):
@@ -85,6 +86,7 @@ class PublishedDesignPoint(ApiModel):
     to_station_uid: str = ""
     owner_station_uid: str = ""
     owner_station_name: str = ""
+    physical_interval_label: str = ""
     association: "DesignAssociation | None" = None
 
 

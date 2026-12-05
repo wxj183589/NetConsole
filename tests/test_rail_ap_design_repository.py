@@ -84,6 +84,77 @@ def test_historical_ingest_is_atomic_idempotent_and_returns_conflict_diff(storag
     assert _read_sql(database, "SELECT action FROM rail_ap_design_audit ORDER BY id") == [("create",), ("publish",)]
 
 
+def test_distance_backfill_updates_only_missing_source_values_in_existing_version(storage):
+    _, database, repo = storage
+    identity = {"sha256": "a" * 64, "source_version": "V1.0.2", "imported_by": "fixture"}
+    row = {**point(str(uuid4())), "source_extra_fields": {"距上个\nAP(米)": 0}}
+    data = DesignData(rules={"source_workbook_identity": identity}, points=[row])
+    corrected = data.model_copy(update={"points": [{**row, "distance_to_prev_m": 0}]})
+    with pytest.raises(ApDesignError) as missing:
+        repo.ingest_published_workbook("项目", corrected, apply=True, backfill_distance=True)
+    assert missing.value.code == "AP_DESIGN_BACKFILL_VERSION_NOT_FOUND"
+    created = repo.ingest_published_workbook("项目", data, apply=True)
+    assert repo.ingest_published_workbook("项目", corrected, apply=False, backfill_distance=True)["state"] == "distance_backfill_preview"
+    assert repo.published_points()[0].point == row
+    wrong = data.model_copy(update={"points": [{**row, "distance_to_prev_m": 1}]})
+    assert repo.ingest_published_workbook("项目", wrong, apply=True, backfill_distance=True)["state"] == "conflict"
+    assert repo.published_points()[0].point == row
+    before = repo.workspace(created["project_id"], created["version_id"])
+    applied = repo.ingest_published_workbook("项目", corrected, apply=True, backfill_distance=True)
+    after = repo.workspace(created["project_id"], created["version_id"])
+    assert applied["state"] == "distance_backfilled" and applied["updated_distance_count"] == 1
+    assert before.project == after.project and before.versions == after.versions
+    assert after.version.data.points == corrected.points
+    assert repo.ingest_published_workbook("项目", corrected, apply=True)["state"] == "exists"
+    audit = _read_sql(database, "SELECT action, details_json FROM rail_ap_design_audit ORDER BY id DESC LIMIT 1")
+    assert audit[0][0] == "save" and "workbook_distance_backfill" in audit[0][1]
+
+
+def test_chainage_prefix_backfill_requires_matching_original_and_source_row(storage):
+    _, database, repo = storage
+    identity = {"sha256": "a" * 64, "source_version": "V1.0.2"}
+    row = point(str(uuid4()), "Aux-01", 0, auxiliary_id="yard", source_sheet="出入线", source_row=4)
+    data = DesignData(rules={"source_workbook_identity": identity}, points=[row])
+    created = repo.ingest_published_workbook("项目", data, apply=True)
+    evidence = {"sheet": "出入线", "cell": "A3", "raw": "CRDK0"}
+    update = {**row, "chainage_prefix": "CRDK", "chainage_prefix_source": evidence}
+    fixed = data.model_copy(update={"points": [update]})
+    unrelated = data.model_copy(update={"points": [{**update, "owner_station_id": "different"}]})
+    undocumented = data.model_copy(update={"points": [{**update, "chainage_prefix_source": {**evidence, "sheet": "错表"}}]})
+
+    assert repo.ingest_published_workbook("项目", fixed, apply=True)["state"] == "conflict"
+    for rejected in (unrelated, undocumented):
+        assert repo.ingest_published_workbook("项目", rejected, apply=True, backfill_chainage_prefix=True)["state"] == "conflict"
+    assert repo.ingest_published_workbook("项目", fixed, apply=False, backfill_chainage_prefix=True)["state"] == "chainage_prefix_backfill_preview"
+    assert repo.published_points()[0].point == row
+    result = repo.ingest_published_workbook("项目", fixed, apply=True, backfill_chainage_prefix=True)
+    assert result["state"] == "chainage_prefix_backfilled" and result["updated_chainage_prefix_count"] == 1
+    assert result["version_id"] == created["version_id"]
+    assert repo.published_points()[0].point == update
+    assert repo.ingest_published_workbook("项目", fixed, apply=False)["state"] == "exists"
+    latest = _read_sql(database, "SELECT details_json FROM rail_ap_design_audit ORDER BY id DESC LIMIT 1")
+    assert "workbook_chainage_prefix_backfill" in latest[0][0]
+
+
+def test_distance_display_backfill_keeps_exact_stored_distance_and_requires_formula_evidence(storage):
+    _, _, repo = storage
+    identity = {"sha256": "a" * 64, "source_version": "V1.0.2"}
+    row = point(str(uuid4()), source_sheet="左线", source_row=4, distance_to_prev_m=99.9250000000029)
+    persisted = DesignData(rules={"source_workbook_identity": identity}, points=[row])
+    repo.ingest_published_workbook("项目", persisted, apply=True)
+    new_point = {**row, "distance_to_prev_display_m": "99.925"}
+    proposed = persisted.model_copy(update={"points": [new_point]})
+    assert repo.ingest_published_workbook("项目", proposed, apply=True, backfill_distance_display=True)["state"] == "conflict"
+    evidence = {"name": "左线", "formulas": {"C4": {"cached": 99.9250000000029, "display_decimal": "99.925"}}}
+    proposed = proposed.model_copy(update={"rules": {**persisted.rules, "workbook_source": {"sheets": [evidence]}}})
+    assert repo.ingest_published_workbook("项目", proposed, apply=False, backfill_distance_display=True)["state"] == "distance_display_backfill_preview"
+    assert repo.published_points()[0].point == row
+    result = repo.ingest_published_workbook("项目", proposed, apply=True, backfill_distance_display=True)
+    assert result["state"] == "distance_display_backfilled" and result["updated_distance_display_count"] == 1
+    assert repo.published_points()[0].point == new_point
+    assert repo.ingest_published_workbook("项目", proposed, apply=False)["state"] == "exists"
+
+
 def test_design_publication_and_manually_audited_association(storage):
     _, database, repo = storage
     first = repo.create_project("测试线", DesignData())
