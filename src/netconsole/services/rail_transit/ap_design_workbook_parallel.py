@@ -58,6 +58,7 @@ def read_parallel_auxiliary_rows(rows: list[list], *, include_unnumbered: bool =
             if owner:
                 item["source_owner_label"] = str(owner).strip()
             if distance is not None:
+                item["distance_to_prev_m"] = parse_mileage_to_meters(distance)
                 item["source_extra_fields"] = {"距上个AP(米)": distance}
             points.append(item)
     return points

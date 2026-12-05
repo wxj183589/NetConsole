@@ -1,11 +1,16 @@
 import { t } from '../../i18n/runtime'
+import { formatRailChainage, formatRailDesignChainage } from '../../utils/railChainage'
 import type {
-  RailDesignAuxiliaryLine, RailDesignChainage, RailDesignCurve, RailDesignEnvironment,
+  RailDesignAlignment, RailDesignAuxiliaryLine, RailDesignChainage, RailDesignCurve, RailDesignEnvironment, RailDesignSide,
   RailDesignOwnershipBoundary, RailDesignPoint, RailDesignRuleVariant, RailDesignStation,
 } from '../../api/railApDesign'
 
 export function designLabel(label: string): string {
   return t(`rail_ap_design.${label}`, label)
+}
+
+export function displayPreviousApDistance(point: RailDesignPoint): string {
+  return point.distance_to_prev_display_m || String(point.distance_to_prev_m ?? '')
 }
 
 export interface DesignFieldOption {
@@ -66,8 +71,8 @@ export function stationFields(organizationStations: DesignFieldOption[]): Design
     selectField('station_uid', '组织结构车站', organizationStations),
     selectField('environment', '线路环境', environmentOptions()),
     selectField('platform_type', '站台形式', optionList({ side: '侧式', island: '岛式', other: '其他' })),
-    numberField('left_m', '左线中心里程（m）', true),
-    numberField('right_m', '右线中心里程（m）', true),
+    { ...numberField('left_m', '左线中心里程（m）', true), display: row => formatRailChainage(row.left_m, { side: 'left' }) },
+    { ...numberField('right_m', '右线中心里程（m）', true), display: row => formatRailChainage(row.right_m, { side: 'right' }) },
     numberField('platform_length_m', '站台长度（m）', true, 1),
     { ...numberField('left_segment', '左线长短链分段', false, 0), hiddenColumn: true },
     { ...numberField('right_segment', '右线长短链分段', false, 0), hiddenColumn: true },
@@ -87,34 +92,34 @@ export function stationFields(organizationStations: DesignFieldOption[]): Design
   ]
 }
 
-function rangeFields() {
+function rangeFields(side?: RailDesignSide, prefix?: RailDesignAlignment['chainage_prefix']) {
   return [
-    numberField('start_m', '起点里程（m）', true),
-    numberField('end_m', '终点里程（m）', true),
+    { ...numberField('start_m', '起点里程（m）', true), display: (row: { start_m: number }) => formatRailChainage(row.start_m, { side, prefix }) },
+    { ...numberField('end_m', '终点里程（m）', true), display: (row: { end_m: number }) => formatRailChainage(row.end_m, { side, prefix }) },
     { ...numberField('start_segment', '起点长短链分段', false, 0), hiddenColumn: true },
     { ...numberField('end_segment', '终点长短链分段', false, 0), hiddenColumn: true },
   ]
 }
 
-export function curveFields(): DesignField<RailDesignCurve>[] {
+export function curveFields(side?: RailDesignSide, prefix?: string): DesignField<RailDesignCurve>[] {
   return [
     textField('code', '曲线编号'),
-    ...rangeFields(),
+    ...rangeFields(side, prefix),
     numberField('radius_m', '曲线半径（m）', true, 1),
     numberField('transition_length_m', '缓和曲线长度（m）', false, 0),
     textField('remark', '备注'),
   ]
 }
 
-export function environmentFields(): DesignField<RailDesignEnvironment>[] {
-  return [...rangeFields(), selectField('environment', '线路环境', environmentOptions(), true)]
+export function environmentFields(side?: RailDesignSide, prefix?: string): DesignField<RailDesignEnvironment>[] {
+  return [...rangeFields(side, prefix), selectField('environment', '线路环境', environmentOptions(), true)]
 }
 
-export function boundaryFields(stations: DesignFieldOption[]): DesignField<RailDesignOwnershipBoundary>[] {
+export function boundaryFields(stations: DesignFieldOption[], side?: RailDesignSide, prefix?: string): DesignField<RailDesignOwnershipBoundary>[] {
   return [
     selectField('from_station_id', '小里程侧归属车站', stations, true),
     selectField('to_station_id', '大里程侧归属车站', stations, true),
-    numberField('mileage_m', '分界里程（m）', true),
+    { ...numberField('mileage_m', '分界里程（m）', true), display: row => formatRailChainage(row.mileage_m, { side, prefix }) },
     numberField('segment', '长短链分段', false, 0),
   ]
 }
@@ -122,8 +127,8 @@ export function boundaryFields(stations: DesignFieldOption[]): DesignField<RailD
 export function chainageFields(): DesignField<RailDesignChainage>[] {
   return [
     selectField('side', '所属线路', sideOptions(), true),
-    numberField('before_m', '修正前里程（m）', true),
-    numberField('after_m', '修正后里程（m）', true),
+    { ...numberField('before_m', '修正前里程（m）', true), display: row => formatRailChainage(row.before_m, { side: row.side, prefix: row.before_prefix }) },
+    { ...numberField('after_m', '修正后里程（m）', true), display: row => formatRailChainage(row.after_m, { side: row.side, prefix: row.after_prefix }) },
     textField('remark', '备注'),
   ]
 }
@@ -141,10 +146,11 @@ export function auxiliaryFields(): DesignField<RailDesignAuxiliaryLine>[] {
 
 export function pointFields(
   stations: DesignFieldOption[], auxiliary = false, intervals: DesignFieldOption[] = [],
+  intervalLabel?: (point: RailDesignPoint) => string,
 ): DesignField<RailDesignPoint>[] {
   const fields: DesignField<RailDesignPoint>[] = [
     textField('code', '设计编号', true),
-    numberField('mileage_m', '工程公里标（m）', !auxiliary),
+    { ...numberField('mileage_m', '工程公里标（m）', !auxiliary), display: formatRailDesignChainage },
     { ...selectField('station_id', '车站', stations), hiddenColumn: true },
     selectField('owner_station_id', '归属车站', stations, !auxiliary),
   ]
@@ -155,15 +161,21 @@ export function pointFields(
   )
   else fields.push(
     { ...numberField('continuous_m', '连续坐标（m）'), readOnly: true },
-    selectField('interval_id', '物理区间', intervals),
+    {
+      ...selectField('interval_id', '物理区间', intervals),
+      display: intervalLabel ?? (row => intervals.find(option => option.value === row.interval_id)?.label
+        ?? designLabel(row.interval_id ? '待确定' : '未关联')),
+    },
     { ...numberField('chainage_segment', '长短链分段', false, 0), hiddenColumn: true },
-    { ...numberField('distance_to_prev_m', '距上个 AP（m）'), readOnly: true },
     { ...numberField('curve_radius_m', '曲线半径（m）'), readOnly: true },
-    { ...numberField('curve_start_m', '起点里程（m）'), readOnly: true, hiddenColumn: true },
-    { ...numberField('curve_end_m', '终点里程（m）'), readOnly: true, hiddenColumn: true },
+    { ...numberField('curve_start_m', '起点里程（m）'), readOnly: true, hiddenColumn: true,
+      display: row => formatRailChainage(row.curve_start_m, { side: row.side, prefix: row.chainage_prefix }) },
+    { ...numberField('curve_end_m', '终点里程（m）'), readOnly: true, hiddenColumn: true,
+      display: row => formatRailChainage(row.curve_end_m, { side: row.side, prefix: row.chainage_prefix }) },
   )
   return [
     ...fields,
+    { ...numberField('distance_to_prev_m', '距上个 AP（m）'), readOnly: true, display: displayPreviousApDistance },
     {
       key: 'uncertain', label: designLabel('来源确认状态'), type: 'boolean', readOnly: true,
       display: row => row.uncertain ? designLabel('待现场确认') : '',

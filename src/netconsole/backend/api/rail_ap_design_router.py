@@ -1,5 +1,6 @@
 """Feature-gated AP design and explicit actual AP association endpoints."""
 
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
@@ -24,6 +25,7 @@ from netconsole.models.api.rail_ap_design import (
     DesignWorkspace,
     PublishedDesignPoints,
 )
+from netconsole.services.rail_transit.ap_design_interval_labels import DesignIntervalLabels
 
 router = APIRouter(
     prefix="/rail-transit/ap-design",
@@ -33,6 +35,7 @@ router = APIRouter(
 _write = [Depends(require_feature("capability.rail_ap_design.write"))]
 _version = "/projects/{project_id}/versions/{version_id}"
 SiteId = Annotated[str, Query(min_length=1, max_length=100)]
+_LOG = logging.getLogger(__name__)
 
 
 def _service(request: Request) -> RailApDesignApplicationService:
@@ -44,6 +47,26 @@ def _call(callback):
         return run_design_operation(callback)
     except DesignApplicationError as error:
         raise HTTPException(error.status, detail={"code": error.code, "message": str(error)}) from error
+
+
+def _interval_labels(request: Request, site_id: str) -> DesignIntervalLabels:
+    infrastructure = request.app.state.rail_infrastructure_application_service.infrastructure(site_id)
+    return DesignIntervalLabels(infrastructure.nodes)
+
+
+def _named_workspace(
+    request: Request, site_id: str, workspace: DesignWorkspace, *, after_write: bool = False,
+) -> DesignWorkspace:
+    if any(point.get("interval_id") for point in workspace.version.data.points):
+        try:
+            workspace.point_interval_labels = run_design_operation(
+                lambda: _interval_labels(request, site_id).workspace(workspace.version.data)
+            )
+        except DesignApplicationError:
+            if not after_write:
+                raise
+            _LOG.exception("Could not load interval labels for committed design version %s", workspace.version.id)
+    return workspace
 
 
 @router.get("/projects", response_model=DesignProjects)
@@ -58,17 +81,19 @@ def create_project(request: Request, payload: DesignProjectCreate, site_id: Site
 
 @router.get("/projects/{project_id}", response_model=DesignWorkspace)
 def get_project(request: Request, project_id: str, site_id: SiteId, version_id: str = ""):
-    return _call(lambda: _service(request).workspace(site_id, project_id, version_id))
+    return _call(lambda: _named_workspace(request, site_id, _service(request).workspace(site_id, project_id, version_id)))
 
 
 @router.post("/projects/{project_id}/versions", response_model=DesignWorkspace, dependencies=_write)
 def create_version(request: Request, project_id: str, payload: DesignVersionCreate, site_id: SiteId):
-    return _call(lambda: _service(request).create_version(site_id, project_id, payload.base_version_id))
+    workspace = _call(lambda: _service(request).create_version(site_id, project_id, payload.base_version_id))
+    return _named_workspace(request, site_id, workspace, after_write=True)
 
 
 @router.put(_version, response_model=DesignWorkspace, dependencies=_write)
 def save_version(request: Request, project_id: str, version_id: str, payload: DesignSave, site_id: SiteId):
-    return _call(lambda: _service(request).save(site_id, project_id, version_id, payload))
+    workspace = _call(lambda: _service(request).save(site_id, project_id, version_id, payload))
+    return _named_workspace(request, site_id, workspace, after_write=True)
 
 
 @router.post(f"{_version}/generate-preview")
@@ -83,7 +108,8 @@ def publish_preview(request: Request, project_id: str, version_id: str, payload:
 
 @router.post(f"{_version}/publish", response_model=DesignWorkspace, dependencies=_write)
 def publish_version(request: Request, project_id: str, version_id: str, payload: DesignPublish, site_id: SiteId):
-    return _call(lambda: _service(request).publish(site_id, project_id, version_id, payload))
+    workspace = _call(lambda: _service(request).publish(site_id, project_id, version_id, payload))
+    return _named_workspace(request, site_id, workspace, after_write=True)
 
 
 @router.post("/projects/{project_id}/workbook-preview")
@@ -105,9 +131,11 @@ async def workbook_preview(request: Request, project_id: str, site_id: SiteId, f
 
 @router.post(f"{_version}/export")
 def export_workbook(request: Request, project_id: str, version_id: str, site_id: SiteId):
-    workspace = _call(lambda: _service(request).workspace(site_id, project_id, version_id))
+    workspace = get_project(request, project_id, site_id, version_id)
+    data = workspace.version.data.model_dump(mode="json")
+    data["point_interval_labels"] = workspace.point_interval_labels
     return _call(lambda: request.app.state.rail_transit_web_application_service.start_ap_design_export(
-        site_id, workspace.project.name, workspace.version.number, workspace.version.data.model_dump(mode="json"),
+        site_id, workspace.project.name, workspace.version.number, data,
     ))
 
 
@@ -119,7 +147,15 @@ def published_points(
     point_id: str = Query(default="", max_length=80),
     interval_id: Annotated[list[str] | None, Query(max_length=8)] = None,
 ):
-    return _call(lambda: _service(request).published_points(site_id, station_uid, tuple(interval_id or ()), point_id))
+    def published_with_labels():
+        result = _service(request).published_points(site_id, station_uid, tuple(interval_id or ()), point_id)
+        if any(item.point.get("interval_id") for item in result.items):
+            labels = _interval_labels(request, site_id)
+            for item in result.items:
+                item.physical_interval_label = labels.published(item)
+        return result
+
+    return _call(published_with_labels)
 
 
 @router.get("/associations/{ap_uuid}", response_model=DesignAssociationHistory)

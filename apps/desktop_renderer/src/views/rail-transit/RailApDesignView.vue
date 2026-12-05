@@ -20,6 +20,7 @@ import { activeSiteContext, refreshSiteContext } from '../../stores/siteContext'
 import { BEFORE_SITE_SWITCH_EVENT, type BeforeSiteSwitchDetail } from '../../workspace/site-switch'
 import { isFeatureEnabled, isFeatureVisible } from '../../features'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
+import { formatRailChainage } from '../../utils/railChainage'
 
 const tabs = [
   ['rules', '设计原则'], ['stations', '车站信息'], ['left', '左线正线'], ['right', '右线正线'],
@@ -95,7 +96,9 @@ const organizationIntervals = computed(() => {
     const down = records.find(section => section.direction_role === 'decreasing')
     if (records.length !== 2 || !up || !down
       || up.start_node_uid !== down.end_node_uid || up.end_node_uid !== down.start_node_uid) return []
-    return [{ value, label: [up.start_station, up.end_station].filter(Boolean).join(' – ') || value }]
+    const name = up.name.endsWith(`-${up.line_direction}`)
+      ? up.name.slice(0, -up.line_direction.length - 1) : up.name
+    return [{ value, label: name || [up.start_station, up.end_station].filter(Boolean).join('—') || label('待确定') }]
   })
 })
 const mainlinePoints = computed(() => (draft.value?.points || [])
@@ -137,7 +140,21 @@ const metrics = computed(() => [
 ])
 const stationNames = computed(() => new Map(stations.value.map(station => [station.value, station.label])))
 const summaryByOwner = computed(() => countsBy(point => stationNames.value.get(point.owner_station_id)))
-const summaryByInterval = computed(() => countsBy(point => point.interval_id))
+const summaryByInterval = computed(() => countsBy(point => intervalLabel(point)))
+const sourcePoints = computed(() => new Map(sourceData.value?.points.map(point => [point.id, point])))
+
+function intervalLabel(point: RailDesignPoint): string {
+  if (!point.interval_id) return label('未关联')
+  const source = sourcePoints.value.get(point.id)
+  const named = workspace.value?.point_interval_labels?.[point.id]
+  if (named && source && source.interval_id === point.interval_id && source.direction === point.direction
+    && source.owner_station_id === point.owner_station_id
+    && source.from_station_id === point.from_station_id && source.to_station_id === point.to_station_id) return label(named)
+  const interval = organizationIntervals.value.find(option => option.value === point.interval_id)
+  if (!interval) return label('待确定')
+  const direction = directionOptions().find(option => option.value === point.direction)?.label
+  return [stationNames.value.get(point.owner_station_id), direction, interval.label].filter(Boolean).join(' · ')
+}
 
 function countsBy(key: (point: RailDesignPoint) => string | undefined) {
   const values = new Map<string, number>()
@@ -599,11 +616,13 @@ onBeforeRouteLeave(mayLeave)
               </label>
               <label>
                 {{ label('起点里程（m）') }}
-                <input type="number" step="any" :value="alignment.start_m" :readonly="!editable" @input="updateAlignment('start_m', editNumber($event))">
+                <input v-if="editable" type="number" step="any" :value="alignment.start_m" @input="updateAlignment('start_m', editNumber($event))">
+                <output v-else>{{ formatRailChainage(alignment.start_m, { side, prefix: alignment.chainage_prefix }) || '—' }}</output>
               </label>
               <label>
                 {{ label('终点里程（m）') }}
-                <input type="number" step="any" :value="alignment.end_m" :readonly="!editable" @input="updateAlignment('end_m', editNumber($event))">
+                <input v-if="editable" type="number" step="any" :value="alignment.end_m" @input="updateAlignment('end_m', editNumber($event))">
+                <output v-else>{{ formatRailChainage(alignment.end_m, { side, prefix: alignment.chainage_prefix }) || '—' }}</output>
               </label>
               <label>
                 {{ label('起点长短链分段') }}
@@ -615,16 +634,16 @@ onBeforeRouteLeave(mayLeave)
               </label>
             </div>
             <RailApDesignRecordTable :key="`${side}-points`" :table-id="`ap-design-${side}-points`" :title="label('AP 点位')"
-              :rows="mainlinePoints" :fields="pointFields(stations, false, organizationIntervals)" :editable="editable"
+              :rows="mainlinePoints" :fields="pointFields(stations, false, organizationIntervals, intervalLabel)" :editable="editable"
               :new-row="pointRow" :prepare-row="preparePoint" @change="updatePoints(mainlinePoints, $event)" />
             <RailApDesignRecordTable :key="`${side}-curves`" :table-id="`ap-design-${side}-curves`" :title="label('曲线')"
-              :rows="alignment.curves" :fields="curveFields()" :editable="editable"
+              :rows="alignment.curves" :fields="curveFields(side, alignment.chainage_prefix)" :editable="editable"
               :new-row="() => ({ start_m: 0, end_m: 0, radius_m: 0 })" @change="updateAlignment('curves', $event)" />
             <RailApDesignRecordTable :key="`${side}-environments`" :table-id="`ap-design-${side}-environments`" :title="label('环境区段')"
-              :rows="alignment.environments" :fields="environmentFields()" :editable="editable"
+              :rows="alignment.environments" :fields="environmentFields(side, alignment.chainage_prefix)" :editable="editable"
               :new-row="() => ({ start_m: 0, end_m: 0, environment: '' })" @change="updateAlignment('environments', $event)" />
             <RailApDesignRecordTable :key="`${side}-boundaries`" :table-id="`ap-design-${side}-boundaries`" :title="label('归属车站分界')"
-              :rows="alignment.ownership_boundaries" :fields="boundaryFields(stations)" :editable="editable"
+              :rows="alignment.ownership_boundaries" :fields="boundaryFields(stations, side, alignment.chainage_prefix)" :editable="editable"
               :new-row="() => ({ from_station_id: '', to_station_id: '', mileage_m: 0 })" @change="updateAlignment('ownership_boundaries', $event)" />
           </template>
           <RailApDesignRecordTable v-else-if="tab === 'chainages'" table-id="ap-design-chainages" :title="label('长短链')"
@@ -679,7 +698,7 @@ onBeforeRouteLeave(mayLeave)
     <el-dialog :model-value="Boolean(generation)" :title="label('自动布点预览')" width="min(1100px, 94vw)" @update:model-value="generation = undefined">
       <template v-if="generation">
         <ul v-if="generation.issues.length" class="design-issues"><li v-for="(issue, index) in generation.issues" :key="index">{{ issueLabel(issue) }}</li></ul>
-        <RailApDesignRecordTable table-id="ap-design-generation-preview" :title="label('AP 点位')" :rows="generation.points" :fields="pointFields(stations, false, organizationIntervals)" :editable="false" />
+        <RailApDesignRecordTable table-id="ap-design-generation-preview" :title="label('AP 点位')" :rows="generation.points" :fields="pointFields(stations, false, organizationIntervals, intervalLabel)" :editable="false" />
       </template>
       <template #footer><el-button @click="generation = undefined">{{ label('取消') }}</el-button><el-button type="primary" :disabled="!editable || Boolean(generation?.issues.length)" @click="applyGeneration">{{ label('应用到草稿') }}</el-button></template>
     </el-dialog>

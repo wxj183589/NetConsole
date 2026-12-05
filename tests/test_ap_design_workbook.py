@@ -16,6 +16,68 @@ def workbook_bytes(workbook):
     return output.getvalue()
 
 
+def test_distance_column_prefers_cache_and_evaluates_uncached_scalar_formula():
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "左线正线段"
+    sheet.append(["左线里程", "车站", "距上个\nAP(米)", "数量", "AP编号"])
+    sheet.append([100, None, 130, 1, "ZAP01-01"])
+    sheet.append([199.925, None, "=$A3-$A$2", 1, "ZAP01-02"])
+    sheet.append([200, None, "=A4-A4", 1, "ZAP01-03"])
+    sheet.append([300, None, "=SUM(A4,A5)", 1, "ZAP01-04"])
+    content = add_cached_result(workbook_bytes(workbook), 1, "A4-A4", 20)
+    result = read_design_workbook(content)
+    points = result["data"]["points"]
+    assert [point.get("distance_to_prev_m") for point in points] == [130, pytest.approx(99.925), 20, None]
+    formulas = result["layout"]["sheets"][0]["formulas"]
+    assert formulas["C3"]["cached"] is None
+    assert formulas["C3"]["evaluated"] == pytest.approx(99.925)
+    assert formulas["C4"]["cached"] == 20
+    assert "display_decimal" not in formulas["C4"]
+    assert any(item["code"] == "FORMULA_UNRESOLVED" and item["field"] == "C5" for item in result["issues"])
+
+
+def test_distance_decimal_display_retains_raw_formula_cache_without_global_rounding():
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "左线正线段"
+    sheet.append(["左线里程", "车站", "距上个\nAP(米)", "数量", "AP编号"])
+    sheet.append([46875, None, 130, 1, "ZAP01-01"])
+    sheet.append(["=A2+99.925", None, "=A3-A2", 1, "ZAP01-02"])
+    sheet.append([47000, None, 0.123456789012345, 1, "ZAP01-03"])
+    sheet.append([47001, None, "=0.123456789012345+0", 1, "ZAP01-04"])
+    content = workbook_bytes(workbook)
+    for formula, cache in (
+        ("A2+99.925", "46974.925000000003"),
+        ("A3-A2", "99.9250000000029"),
+        ("0.123456789012345+0", "0.123456789012345"),
+    ):
+        content = add_cached_result(content, 1, formula, cache)
+    result = read_design_workbook(content)
+    _, noisy, literal, precise_formula = result["data"]["points"]
+    assert noisy["distance_to_prev_m"] == 99.9250000000029
+    assert noisy["distance_to_prev_display_m"] == "99.925"
+    assert literal["distance_to_prev_m"] == 0.123456789012345
+    assert "distance_to_prev_display_m" not in literal
+    assert precise_formula["distance_to_prev_display_m"] == "0.123456789012345"
+
+
+def test_distance_formula_display_keeps_verified_decimal_text_bounded():
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "左线正线段"
+    sheet.append(["左线里程", "车站", "距上个AP(米)", "数量", "AP编号"])
+    formulas = (("1E-200*1E-200", 0), ("1E100+0", "1e100"), ("1E-100+0", "1e-100"))
+    for index, (formula, _) in enumerate(formulas, 1):
+        sheet.append([100 + index, None, f"={formula}", 1, f"ZAP01-{index:02d}"])
+    content = workbook_bytes(workbook)
+    for formula, cache in formulas:
+        content = add_cached_result(content, 1, formula, cache)
+    points = read_design_workbook(content)["data"]["points"]
+    assert [point.get("distance_to_prev_m") for point in points] == [0, 1e100, 1e-100]
+    assert all("distance_to_prev_display_m" not in point for point in points)
+
+
 def add_cached_result(content, sheet, formula, expected):
     target = f"xl/worksheets/sheet{sheet}.xml"
     source = io.BytesIO(content)

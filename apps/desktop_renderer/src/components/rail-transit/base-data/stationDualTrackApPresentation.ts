@@ -2,6 +2,7 @@ import type { InfrastructureNode, StationApResource } from '../../../api/railInf
 import type { PublishedDesignPoint } from '../../../api/railApDesignAssociation'
 import type { Section } from '../../../types/railTransitBaseData'
 import { t } from '../../../i18n/runtime'
+import { formatRailActualChainage, formatRailChainageSource, formatRailDesignChainage } from '../../../utils/railChainage'
 import { buildRailMapPresentation } from './railMapPresentation'
 
 export interface TrackAnchor {
@@ -103,7 +104,7 @@ function designInterval(
 function stationAnchor(node: InfrastructureNode, active = false): TrackAnchor {
   return {
     uid: node.uid, label: [node.code, node.name].filter(Boolean).join(' '),
-    mileage: node.station?.center_mileage_text || '', kind: 'station', active,
+    mileage: formatRailChainageSource(node.station?.center_mileage_text, node.station?.center_mileage_m), kind: 'station', active,
   }
 }
 
@@ -143,7 +144,7 @@ function pairedIntervals(nodes: InfrastructureNode[], station: InfrastructureNod
     if (terminal ? otherType !== 'terminal_endpoint' : !other || otherType !== 'station') continue
     const anchor: TrackAnchor = terminal ? {
       uid: otherUid, label: (isLeft ? up.start_station : up.end_station) || t('station_dual_track.endpoint', '线路端点'),
-      mileage: station.station?.terminal_endpoint_mileage_text || '', kind: 'endpoint', active: false,
+      mileage: formatRailChainageSource(station.station?.terminal_endpoint_mileage_text), kind: 'endpoint', active: false,
     } : stationAnchor(other!)
     const from = isLeft ? other?.code || anchor.label : station.code || station.name
     const to = isLeft ? station.code || station.name : other?.code || anchor.label
@@ -170,7 +171,7 @@ export function resolveStationTrackSides(
     if (orderKnown) return {
       anchor: {
         uid: '', label: station.station?.terminal_endpoint_label || t('station_dual_track.endpoint', '线路端点'),
-        mileage: station.station?.terminal_endpoint_mileage_text || '', kind: 'endpoint', active: false,
+        mileage: formatRailChainageSource(station.station?.terminal_endpoint_mileage_text), kind: 'endpoint', active: false,
       },
     }
     return { anchor: { uid: '', label: t('station_dual_track.adjacentPending', '相邻车站待配置'), mileage: '', kind: 'pending', active: false } }
@@ -241,7 +242,7 @@ export function buildStationDualTrackLayout(
     group.push({
       ownerUid: owner.uid, ownerLabel,
       point: {
-        ap, mileage: mileage.normalized || mileage.raw || `${mileageM} m`, mileageM, online,
+        ap, mileage: formatRailActualChainage(mileage), mileageM, online,
         statusLabel: online ? t('station_dual_track.online', '在线') : ap.link_status || t('station_dual_track.unknown', '未知'),
       },
     })
@@ -273,7 +274,7 @@ export function buildStationDualTrackLayout(
     group.push({
       ownerUid: design.owner_station_uid, ownerLabel: owner ? stationAnchor(owner).label : design.owner_station_name,
       point: {
-        design, mileage: `${point.mileage_m} m`, mileageM: point.mileage_m, online: false,
+        design, mileage: formatRailDesignChainage(point), mileageM: point.mileage_m, online: false,
         statusLabel: design.association?.review_required ? t('railApDesign.association.review', '关联待复核')
           : design.association ? t('railApDesign.track.linked', '已关联') : t('railApDesign.track.design', '设计点位'),
       },

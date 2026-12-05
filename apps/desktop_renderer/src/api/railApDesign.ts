@@ -100,6 +100,7 @@ export interface RailDesignAlignment {
   end_segment?: number
   direction: RailDesignDirection
   prefix: string
+  chainage_prefix?: string
   curves: RailDesignCurve[]
   environments: RailDesignEnvironment[]
   ownership_boundaries: RailDesignOwnershipBoundary[]
@@ -109,6 +110,8 @@ export interface RailDesignChainage {
   side: RailDesignSide
   before_m: number
   after_m: number
+  before_prefix?: string
+  after_prefix?: string
   remark?: string
 }
 
@@ -125,12 +128,15 @@ export interface RailDesignPoint {
   side: RailDesignSide | 'shared'
   direction: RailDesignDirection | 'not_applicable'
   mileage_m: number | null
+  chainage_prefix?: string
   continuous_m: number | null
   chainage_segment?: number
   station_id: string
   owner_station_id: string
   interval_id: string
   interval_source?: string
+  from_station_id?: string
+  to_station_id?: string
   source: 'generated' | 'manual' | 'import'
   locked: boolean
   active: boolean
@@ -141,7 +147,8 @@ export interface RailDesignPoint {
   curve_radius_m?: number
   curve_start_m?: number
   curve_end_m?: number
-  distance_to_prev_m?: number
+  distance_to_prev_m?: number | null
+  distance_to_prev_display_m?: string
   uncertain?: boolean
   uncertainty_reasons?: string[]
   source_sheet?: string
@@ -175,6 +182,7 @@ export interface RailDesignWorkspace {
   project: RailDesignProject
   versions: RailDesignVersion[]
   version: RailDesignVersion & { data: RailDesignData }
+  point_interval_labels?: Record<string, string>
 }
 
 export interface RailDesignPublishPreview {

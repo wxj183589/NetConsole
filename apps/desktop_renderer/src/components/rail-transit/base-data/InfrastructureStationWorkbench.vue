@@ -10,6 +10,8 @@ import { changeApAssignments, getStationWorkspace } from '../../../api/railInfra
 import { publishedDesignPoints, type PublishedDesignPoint } from '../../../api/railApDesignAssociation'
 import { isFeatureEnabled } from '../../../features'
 import { t } from '../../../i18n/runtime'
+import { formatRailActualChainage, formatRailDesignChainage } from '../../../utils/railChainage'
+import { displayPreviousApDistance } from '../railApDesignFields'
 import { relationshipHistory } from '../../../api/railRelationships'
 import type { RailRelationshipHistoryRecord } from '../../../types/railTransitBaseData'
 import { compareInterfaces } from './interfaceSort'
@@ -44,6 +46,7 @@ const drawerOpen = ref(false)
 const drawerTab = ref<'base' | 'assignment' | 'history' | 'design'>('base')
 const designs = ref<PublishedDesignPoint[]>([])
 const designDetails = ref<PublishedDesignPoint>()
+const actualChainage = computed(() => formatRailActualChainage(activeAp.value?.mileage))
 const designDialog = ref(false)
 const designRefresh = ref(0)
 const designLoadFailed = ref(false)
@@ -336,9 +339,11 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
       </section>
       <el-dialog v-if="designDetails" v-model="designDialog" :title="designDetails.point.code" width="420px" append-to-body>
         <dl class="detail-list">
+          <div><dt>{{ t('rail_ap_design.物理区间', '物理区间') }}</dt><dd>{{ designDetails.physical_interval_label || t('rail_ap_design.未关联', '未关联') }}</dd></div>
           <div><dt>{{ t('railApDesign.track.version', '设计版本') }}</dt><dd>V{{ designDetails.version_number }}</dd></div>
           <div><dt>{{ t('station_dual_track.owner', '归属车站') }}</dt><dd>{{ designDetails.owner_station_name || '—' }}</dd></div>
-          <div><dt>{{ t('station_dual_track.mileage', '公里标') }}</dt><dd>{{ designDetails.point.mileage_m ?? designDetails.point.location ?? '—' }}</dd></div>
+          <div><dt>{{ t('station_dual_track.mileage', '公里标') }}</dt><dd>{{ formatRailDesignChainage(designDetails.point) || designDetails.point.location || '—' }}</dd></div>
+          <div><dt>{{ t('rail_ap_design.距上个 AP（m）', '距上个 AP（m）') }}</dt><dd>{{ displayPreviousApDistance(designDetails.point) || '—' }}</dd></div>
           <div><dt>{{ t('railApDesign.track.design', '设计点位') }}</dt><dd>{{ designDetails.association?.review_required ? t('railApDesign.association.review', '关联待复核') : designDetails.association ? t('railApDesign.track.linked', '已关联') : t('railApDesign.association.none', '未关联设计点位') }}</dd></div>
         </dl>
       </el-dialog>
@@ -354,6 +359,9 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
         <nav class="drawer-tabs"><button :class="{active:drawerTab==='base'}" @click="drawerTab='base'">基本信息</button><button :class="{active:drawerTab==='assignment'}" @click="drawerTab='assignment'">工程归属</button><button :class="{active:drawerTab==='history'}" @click="drawerTab='history'">变更历史</button>
           <button v-if="designEnabled" :class="{active:drawerTab==='design'}" @click="drawerTab='design'">{{ t('railApDesign.association.title', '设计关联') }}</button>
         </nav>
+        <dl v-if="drawerTab === 'base' && actualChainage" class="detail-list">
+          <div><dt>{{ t('station_dual_track.mileage', '公里标') }}</dt><dd>{{ actualChainage }}</dd></div>
+        </dl>
         <dl v-if="activeAp && drawerTab==='base'" class="detail-list"><div><dt>AP 名称</dt><dd>{{ activeAp.ap_name || '身份未确认' }}</dd></div><div><dt>MAC 地址</dt><dd>{{ activeAp.ap_mac || '—' }}</dd></div><div><dt>序列号</dt><dd>{{ activeAp.serial_number || '—' }}</dd></div><div><dt>设备型号</dt><dd>{{ activeAp.model || '—' }}</dd></div><div><dt>在线状态</dt><dd :class="online(activeAp)?'online':'offline'">{{ online(activeAp)?'在线':activeAp.link_status||'未知' }}</dd></div><div><dt>接入交换机</dt><dd>{{ activeAp.switch_name }}</dd></div><div><dt>物理端口</dt><dd>{{ activeAp.interface_name || '未知端口' }}</dd></div></dl>
         <dl v-else-if="activeAp && drawerTab==='assignment'" class="detail-list"><div><dt>物理站点</dt><dd :class="{ conflict: activeAp.station_affiliation_status === 'conflict' }">{{ physicalStationLabel(activeAp) }}</dd></div><div><dt>归属依据</dt><dd>{{ activeAp.physical_station_source === 'switch_lldp_exact' ? '组织交换机 + 精确 LLDP' : '待确认' }}</dd></div><div><dt>方向</dt><dd>{{ directionLabels[activeAp.assignment?.direction || 'unspecified'] }}</dd></div><div><dt>区间</dt><dd>{{ activeAp.assignment?.section_name || '尚未配置' }}</dd></div><div><dt>区域类型</dt><dd>{{ areaLabels[activeAp.assignment?.area_type || 'unspecified'] }}</dd></div><div><dt>更新时间</dt><dd>{{ activeAp.assignment?.updated_at || '—' }}</dd></div></dl>
         <RailApDesignAssociation v-else-if="activeAp && drawerTab==='design'" :site-id="siteId" :station-uid="node.uid"

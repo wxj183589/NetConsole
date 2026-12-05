@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
+import math
+import operator
 import re
 from xml.etree.ElementTree import ParseError
 from collections import Counter
 from datetime import date, datetime, time
+from decimal import Decimal, Inexact, localcontext
 from io import BytesIO
 from pathlib import PurePosixPath
+from sys import float_info
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 from zipfile import BadZipFile, ZipFile
 
 from openpyxl import Workbook
+from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 
 from netconsole.utils.excel_workbook import (
@@ -29,6 +35,12 @@ _EXTRA = "附加字段"
 _SCHEMA = "NetConsole Rail AP Design 1"
 _ARCHIVE_SHEET = "_来源结构"
 _ARCHIVED_RULE_FIELDS = {"workbook_source", "access_line_alternatives"}
+_DISTANCE_HEADERS = ("距上个AP（米）", "距上个AP", "距上一个AP（米）", "距上一个AP", "AP间距", "间距")
+_DISTANCE_EVIDENCE_HEADERS = frozenset({"距上个ap米", "距上个ap", "距上一个ap米"})
+_CELL_REFERENCE = re.compile(r"[A-Z]{1,3}[1-9]\d{0,6}\Z")
+_DISTANCE_OPERATORS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
+_EXCEL_NUMBER_MIN = Decimal.from_float(float_info.min)
+_EXCEL_NUMBER_MAX = Decimal.from_float(float_info.max)
 
 POINT = {
     "id": ("点位ID",),
@@ -43,6 +55,7 @@ POINT = {
     "station_id": ("站点ID", "物理站点", "车站", "站点"),
     "owner_station_id": ("归属站点ID", "归属车站", "归属站点", "AP归属站点"),
     "interval_id": ("区间ID", "物理区间ID"),
+    "_interval_display": ("物理区间名称",),
     "source": ("点位来源",),
     "locked": ("锁定",),
     "active": ("启用",),
@@ -53,7 +66,7 @@ POINT = {
     "curve_start_m": ("曲线开始", "曲线起点", "曲线开始里程"),
     "curve_end_m": ("曲线终点", "曲线结束", "曲线终点里程"),
     "original_interval_label": ("AP归属区间", "归属区间", "轨旁AP归属区间", "区间"),
-    "distance_to_prev_m": ("AP间距", "距上一个AP", "间距"),
+    "distance_to_prev_m": _DISTANCE_HEADERS,
 }
 STATION = {
     "id": ("站点ID",),
@@ -242,6 +255,8 @@ def _number(value: Any) -> int | float | None:
 
 
 def _parsed(field: str, value: Any) -> Any:
+    if field == "distance_to_prev_m" and type(value) in (float, int):
+        return value if _cached_excel_number(value) is not None else None
     if field.endswith("_m") or field in _NUMERIC:
         return _number(value)
     compact = _key(value)
@@ -290,7 +305,8 @@ def _mapping(header: list, fields: dict[str, tuple[str, ...]]) -> dict[int, str]
 
 
 def _read_rows(
-    rows: list[list], fields: dict, required: set[str], sheet: str, issues: list[dict]
+    rows: list[list], fields: dict, required: set[str], sheet: str, issues: list[dict],
+    *, preserve_distance_evidence: bool = False, distance_decimals: dict[str, str] | None = None,
 ) -> list[dict]:
     result: list[dict] = []
     header: list = []
@@ -315,6 +331,8 @@ def _read_rows(
             field = mapping.get(index)
             if not field:
                 unknown[str(header[index] or f"列{index + 1}")] = _json_value(value)
+                continue
+            if field == "_interval_display":
                 continue
             if field == "_extra":
                 try:
@@ -344,6 +362,12 @@ def _read_rows(
                 unknown[field] = _json_value(value)
             else:
                 item[field] = parsed
+                if preserve_distance_evidence and field == "distance_to_prev_m" and _key(header[index]) in _DISTANCE_EVIDENCE_HEADERS:
+                    unknown[str(header[index])] = _json_value(value)
+                if field == "distance_to_prev_m" and distance_decimals:
+                    coordinate = f"{get_column_letter(index + 1)}{row_number}"
+                    if coordinate in distance_decimals:
+                        item["distance_to_prev_display_m"] = distance_decimals[coordinate]
         if unknown:
             item["source_extra_fields"] = {
                 **item.get("source_extra_fields", {}),
@@ -355,14 +379,95 @@ def _read_rows(
     return result
 
 
+def _excel_decimal(value: object) -> Decimal:
+    if not isinstance(value, Decimal):
+        if type(value) not in (int, float):
+            raise ValueError("not an Excel number")
+        value = Decimal(str(value))
+    if not value.is_finite() or (value and not _EXCEL_NUMBER_MIN <= abs(value) <= _EXCEL_NUMBER_MAX):
+        raise ValueError("outside the Excel numeric range")
+    return value
+
+
+def _cached_excel_number(value: object) -> Decimal | None:
+    try:
+        return _excel_decimal(value)
+    except ValueError:
+        return None
+
+
+def _distance_formula_value(sheet, cached, coordinate: str, *, verify_display: bool = False) -> Decimal | None:
+    """Resolve bounded scalar arithmetic on the current sheet without invoking Excel functions."""
+    values: dict[str, Decimal] = {}
+    visited: set[str] = set()
+    scale = Decimal(0)
+
+    def scalar(node: ast.AST, depth: int, expression: str) -> Decimal:
+        nonlocal scale
+        if isinstance(node, ast.Constant) and type(node.value) in (float, int):
+            value = Decimal(ast.get_source_segment(expression, node) or "")
+        elif isinstance(node, ast.Name) and _CELL_REFERENCE.fullmatch(node.id):
+            value = resolve(node.id, depth + 1)
+        elif isinstance(node, ast.BinOp) and (arithmetic := _DISTANCE_OPERATORS.get(type(node.op))) is not None:
+            value = arithmetic(scalar(node.left, depth, expression), scalar(node.right, depth, expression))
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            value = scalar(node.operand, depth, expression)
+            if isinstance(node.op, ast.USub):
+                value = -value
+        else:
+            raise ValueError("unsupported scalar formula")
+        value = _excel_decimal(value)
+        scale = max(scale, abs(value))
+        return value
+
+    def resolve(cell: str, depth: int) -> Decimal:
+        if cell in values:
+            return values[cell]
+        if cell in visited or depth > 32 or len(visited) >= 128:
+            raise ValueError("formula dependency limit")
+        visited.add(cell)
+        row, column = coordinate_to_tuple(cell)
+        if row > sheet.max_row or column > sheet.max_column:
+            raise ValueError("cell reference outside sheet")
+        source = sheet[cell]
+        raw = cached[cell].value if source.data_type == "f" else source.value
+        cached_decimal = _cached_excel_number(raw)
+        if cached_decimal is not None and (source.data_type != "f" or not verify_display):
+            values[cell] = cached_decimal
+            return values[cell]
+        if source.data_type != "f" or not isinstance(source.value, str) or len(source.value) > 160:
+            raise ValueError("unsupported cell value")
+        expression = source.value.removeprefix("=").replace("$", "").strip().upper()
+        if not re.fullmatch(r"[A-Z0-9+*/(). \-]+", expression):
+            raise ValueError("unsupported formula syntax")
+        value = scalar(ast.parse(expression, mode="eval").body, depth, expression)
+        if verify_display and cached_decimal is not None:
+            tolerance = Decimal(str(math.ulp(float(max(scale, abs(value)))))) * 4
+            if abs(cached_decimal - value) > tolerance:
+                raise ValueError("cached value materially disagrees with source formula")
+        values[cell] = value
+        return value
+
+    try:
+        with localcontext() as context:
+            context.prec = 48
+            value = resolve(coordinate, 0)
+            return None if verify_display and context.flags[Inexact] else value
+    except (SyntaxError, ValueError, ArithmeticError):
+        return None
+
+
 def _sheet_snapshot(
     sheet, cached, issues: list[dict]
 ) -> tuple[list[list], dict[str, Any]]:
     formulas: dict[str, dict] = {}
     red_cells: list[str] = []
     rows = []
+    distance_columns: set[int] = set()
+    distance_headers = {_key(label) for label in ("distance_to_prev_m", *_DISTANCE_HEADERS)}
     for row in sheet.iter_rows():
         cells = []
+        distance_columns.update(cell.column for cell in row if _key(cell.value) in distance_headers)
         for cell in row:
             value = cell.value
             color = cell.font.color
@@ -378,6 +483,20 @@ def _sheet_snapshot(
                     "formula": getattr(cell.value, "text", str(cell.value)),
                     "cached": _json_value(computed.value),
                 }
+                if cell.column in distance_columns:
+                    if _cached_excel_number(value) is not None:
+                        decimal_value = _distance_formula_value(sheet, cached, cell.coordinate, verify_display=True)
+                        if decimal_value is not None:
+                            decimal_text = format(decimal_value, "f")
+                            if "." in decimal_text:
+                                decimal_text = decimal_text.rstrip("0").rstrip(".")
+                            if len(decimal_text) <= 64:
+                                formulas[cell.coordinate]["display_decimal"] = decimal_text
+                    else:
+                        decimal_value = _distance_formula_value(sheet, cached, cell.coordinate)
+                        value = float(decimal_value) if decimal_value is not None else None
+                        if value is not None:
+                            formulas[cell.coordinate]["evaluated"] = value
                 if value is None:
                     _issue(
                         issues,
@@ -534,6 +653,7 @@ def _apply_sheet(
     issues: list[dict],
     *,
     canonical: bool,
+    distance_decimals: dict[str, str],
 ) -> list[dict]:
     if kind == "stations":
         items = _read_rows(rows, STATION, {"name"}, title, issues)
@@ -541,13 +661,22 @@ def _apply_sheet(
             _add_station_form(item)
         data["stations"].extend(items)
     elif kind in {"left", "right", "points", "auxiliary_points"}:
-        items = _read_rows(rows, POINT, {"id"} if canonical else {"code"}, title, issues)
+        items = _read_rows(
+            rows, POINT, {"id"} if canonical else {"code"}, title, issues,
+            preserve_distance_evidence=not canonical,
+            distance_decimals=distance_decimals,
+        )
         if kind == "auxiliary_points" and not canonical:
             from netconsole.services.rail_transit.ap_design_workbook_parallel import read_parallel_auxiliary_rows
 
             parallel = read_parallel_auxiliary_rows(rows)
             if parallel is not None:
                 items = parallel
+                for item in items:
+                    column = "C" if item["side"] == "left" else "I"
+                    coordinate = f"{column}{item['source_row']}"
+                    if coordinate in distance_decimals:
+                        item["distance_to_prev_display_m"] = distance_decimals[coordinate]
         if kind in {"left", "right"} and not canonical:
             _read_mainline_metadata(data, kind, rows, title, issues)
         for item in items:
@@ -733,7 +862,7 @@ def _assign_ids(
 
 
 def read_design_workbook(content: bytes, *, identity_scope: str = "") -> dict[str, Any]:
-    """Parse XLSX into preview data and original worksheet evidence. Never persist or evaluate formulas."""
+    """Parse XLSX and retain source evidence, with bounded scalar evaluation for AP distance formulas."""
     _check_archive(content)
     data = _empty_data()
     layout: dict[str, Any] = {
@@ -794,7 +923,12 @@ def read_design_workbook(content: bytes, *, identity_scope: str = "") -> dict[st
             recognized |= kind not in {"unknown", "cover", "notes", "summary"}
             summary["kind"] = kind
             items = _apply_sheet(
-                data, kind, rows, sheet.title, issues, canonical=canonical
+                data, kind, rows, sheet.title, issues, canonical=canonical,
+                distance_decimals={
+                    position: formula["display_decimal"]
+                    for position, formula in summary["formulas"].items()
+                    if "display_decimal" in formula
+                },
             )
             if kind not in {"cover"} and (
                 not items or kind in {"ownership", "adjustments", "history"}
@@ -840,6 +974,11 @@ def read_design_workbook(content: bytes, *, identity_scope: str = "") -> dict[st
         _assign_ids(
             data, seed, issues, canonical=canonical
         )
+        if not canonical:
+            from netconsole.services.rail_transit.ap_design_chainage_source import preserve_legacy_auxiliary_chainage
+
+            for title, rows in rows_by_sheet.items():
+                preserve_legacy_auxiliary_chainage(data["points"], title, rows)
         if canonical:
             archived = layout.get("prior_source") or {}
             for key, value in (archived.get("design_rule_metadata") or {}).items():
@@ -861,7 +1000,8 @@ def _text(cell, value: Any) -> None:
 
 
 def _append_rows(
-    workbook, name: str, columns: dict, rows, *, include_extra: bool = True
+    workbook, name: str, columns: dict, rows, *, include_extra: bool = True,
+    hidden_fields: tuple[str, ...] = (),
 ) -> None:
     sheet = workbook.create_sheet(name)
     fields = list(columns)
@@ -879,6 +1019,8 @@ def _append_rows(
             _text(sheet.cell(row_index, len(fields) + 1), encoded)
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
+    for field in hidden_fields:
+        sheet.column_dimensions[get_column_letter(fields.index(field) + 1)].hidden = True
 
 
 def write_design_workbook(
@@ -936,8 +1078,12 @@ def write_design_workbook(
         )
     _append_rows(workbook, "长短链", CHAINAGE, data.get("chainages", []))
     _append_rows(workbook, "辅助线路", AUXILIARY, data.get("auxiliary", []))
+    interval_labels = data.get("point_interval_labels", {})
     points = [
-        {**row, "_workbook_position": index}
+        {
+            **row, "_workbook_position": index,
+            "_interval_display": interval_labels.get(row.get("id"), "待确定" if row.get("interval_id") else "未关联"),
+        }
         for index, row in enumerate(data.get("points", []))
     ]
     _append_rows(
@@ -945,20 +1091,26 @@ def write_design_workbook(
         "左线正线段",
         POINT,
         (row for row in points if row.get("side") == "left" and not row.get("auxiliary_id")),
+        hidden_fields=("interval_id",),
     )
     _append_rows(
         workbook,
         "右线正线段",
         POINT,
         (row for row in points if row.get("side") == "right" and not row.get("auxiliary_id")),
+        hidden_fields=("interval_id",),
     )
     _append_rows(
         workbook,
         "辅助线路点位",
         POINT,
         (row for row in points if row.get("auxiliary_id") or row.get("side") not in {"left", "right"}),
+        hidden_fields=("interval_id",),
     )
-    _append_rows(workbook, "AP归属区间", POINT, points, include_extra=False)
+    _append_rows(
+        workbook, "AP归属区间", {key: value for key, value in POINT.items() if key != "interval_id"},
+        points, include_extra=False,
+    )
     summary = [
         {
             "side": side,

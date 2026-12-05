@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 import sqlite3
 from collections import Counter
 from contextlib import closing, contextmanager
@@ -192,6 +193,85 @@ def _ensure_design_schema(conn: sqlite3.Connection) -> None:
         conn.execute("INSERT INTO rail_ap_design_schema(version) VALUES (?)", (AP_DESIGN_SCHEMA_VERSION,))
 
 
+def _workbook_point_backfill(
+    persisted: dict, proposed: dict, *, distance: bool, chainage_prefix: bool,
+    display_evidence: set[tuple[str, int, float, str]] | None = None,
+) -> tuple[list[tuple[str, str]], Counter] | None:
+    distance_field = "distance_to_prev_m"
+    prefix_field = "chainage_prefix"
+    evidence_field = "chainage_prefix_source"
+    display_field = "distance_to_prev_display_m"
+    fields = {distance_field} if distance else set()
+    if chainage_prefix:
+        fields.update((prefix_field, evidence_field))
+    if display_evidence is not None:
+        fields.add(display_field)
+    if not persisted or persisted.keys() != proposed.keys():
+        return None
+    old_codes = {point.get("code") for point in persisted.values()}
+    if len(old_codes) != len(persisted) or not all(isinstance(code, str) and code for code in old_codes):
+        return None
+    changes = []
+    counts = Counter()
+    for identifier, current in persisted.items():
+        source = proposed[identifier]
+        if {key: value for key, value in current.items() if key not in fields} != {
+            key: value for key, value in source.items() if key not in fields
+        }:
+            return None
+        updates = {}
+        if distance:
+            value = source.get(distance_field)
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                return None
+            existing = current.get(distance_field)
+            if existing is not None and existing != value:
+                return None
+            if existing is None:
+                extras = current.get("source_extra_fields") or {}
+                if not any(extras.get(key) == value for key in ("距上个\nAP(米)", "距上个AP(米)", "距上个AP（米）")):
+                    return None
+                updates[distance_field] = value
+                counts["distance"] += 1
+        if chainage_prefix:
+            before = current.get(prefix_field), current.get(evidence_field)
+            after = source.get(prefix_field), source.get(evidence_field)
+            if before != after:
+                prefix, evidence = after
+                if (before != (None, None) or not current.get("auxiliary_id")
+                    or not isinstance(prefix, str) or not prefix.endswith("DK")
+                    or not isinstance(evidence, dict) or evidence.get("sheet") != current.get("source_sheet")
+                    or not isinstance(evidence.get("cell"), str) or not evidence["cell"].startswith("A")
+                    or not isinstance(evidence.get("raw"), str) or not evidence["raw"].startswith(prefix)):
+                    return None
+                updates.update({prefix_field: prefix, evidence_field: evidence})
+                counts["chainage_prefix"] += 1
+        if display_evidence is not None:
+            before, after = current.get(display_field), source.get(display_field)
+            if before != after:
+                marker = source.get("source_sheet"), source.get("source_row"), source.get(distance_field), after
+                if before is not None or not isinstance(after, str) or marker not in display_evidence:
+                    return None
+                updates[display_field] = after
+                counts["distance_display"] += 1
+        if updates:
+            changes.append((_json({**current, **updates}), identifier))
+    return changes, counts
+
+
+def _distance_display_evidence(data: DesignData) -> set[tuple[str, int, float, str]]:
+    evidence = set()
+    for sheet in data.rules.get("workbook_source", {}).get("sheets", []):
+        for coordinate, source in sheet.get("formulas", {}).items():
+            row = re.fullmatch(r"[A-Z]+(\d+)", coordinate)
+            value = source.get("evaluated", source.get("cached"))
+            display = source.get("display_decimal")
+            if (row and type(value) in (int, float) and math.isfinite(value)
+                and isinstance(display, str) and re.fullmatch(r"\d+(?:\.\d+)?", display)):
+                evidence.add((sheet["name"], int(row[1]), value, display))
+    return evidence
+
+
 def _publish_diff(
     conn: sqlite3.Connection, version_id: str, previous_id: str | None, changed_station_ids: set[str],
 ) -> DesignPublishPreview:
@@ -291,13 +371,18 @@ class ApDesignRepository:
             _audit(conn, version_id, "create", {"name": name})
             return _workspace(conn, project_id, version_id)
 
-    def ingest_published_workbook(self, name: str, data: DesignData, *, apply: bool) -> dict:
+    def ingest_published_workbook(
+        self, name: str, data: DesignData, *, apply: bool,
+        backfill_distance: bool = False, backfill_chainage_prefix: bool = False, backfill_distance_display: bool = False,
+    ) -> dict:
         identity = data.rules["source_workbook_identity"]
         ids = _point_ids(data.points)
+        maintenance = backfill_distance or backfill_chainage_prefix or backfill_distance_display
+        display_evidence = _distance_display_evidence(data) if backfill_distance_display else None
         with self._transaction(write=apply) as conn:
             if _connection_has_schema(conn):
                 matches = conn.execute(
-                    "SELECT p.id AS project_id, v.id, v.data_json FROM rail_ap_design_project p "
+                    "SELECT p.id AS project_id, p.published_version_id, v.id, v.data_json FROM rail_ap_design_project p "
                     "LEFT JOIN rail_ap_design_version v ON p.id = v.project_id WHERE p.name = ?",
                     (name,),
                 ).fetchall()
@@ -308,6 +393,33 @@ class ApDesignRepository:
                         proposed = {point["id"]: point for point in data.points}
                         if persisted == proposed:
                             return {"state": "exists", "project_id": row["project_id"], "version_id": row["id"], "point_count": len(ids)}
+                        if maintenance and row["id"] == row["published_version_id"]:
+                            backfill = _workbook_point_backfill(
+                                persisted, proposed, distance=backfill_distance, chainage_prefix=backfill_chainage_prefix,
+                                display_evidence=display_evidence,
+                            )
+                            if backfill and backfill[0]:
+                                changes, counts = backfill
+                                kind = next(iter(counts)) if len(counts) == 1 else "point_metadata"
+                                if apply:
+                                    conn.executemany(
+                                        "UPDATE rail_ap_design_point SET data_json = ? WHERE point_id = ? AND version_id = ?",
+                                        ((payload, identifier, row["id"]) for payload, identifier in changes),
+                                    )
+                                    _audit(conn, row["id"], "save", {
+                                        "kind": f"workbook_{kind}_backfill",
+                                        "source_sha256": identity["sha256"],
+                                        "source_version": identity["source_version"],
+                                        "operator": identity.get("imported_by", ""),
+                                        "point_count": len(changes),
+                                        **{f"{field}_count": count for field, count in counts.items()},
+                                    })
+                                return {
+                                    "state": f"{kind}_backfilled" if apply else f"{kind}_backfill_preview",
+                                    "project_id": row["project_id"], "version_id": row["id"],
+                                    "point_count": len(ids),
+                                    **{f"updated_{field}_count": count for field, count in counts.items()},
+                                }
                 if matches:
                     persisted = _points(conn, matches[0]["id"]) if matches[0]["id"] else []
                     old = {point["code"]: point for point in persisted}
@@ -317,6 +429,8 @@ class ApDesignRepository:
                         "added": sorted(new.keys() - old.keys()), "removed": sorted(old.keys() - new.keys()),
                         "changed": sorted(code for code in old.keys() & new.keys() if old[code] != new[code]),
                     }
+            if maintenance:
+                raise ApDesignError("AP_DESIGN_BACKFILL_VERSION_NOT_FOUND", "未找到待补录的已发布设计版本", 404)
             if not apply:
                 return {"state": "preview", "point_count": len(ids)}
             _ensure_design_schema(conn)

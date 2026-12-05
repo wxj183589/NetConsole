@@ -26,6 +26,9 @@ def main() -> int:
     parser.add_argument("--alias", action="append", default=[])
     parser.add_argument("--station-evidence", action="append", default=[])
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--backfill-distance", action="store_true", help="仅按原始工作簿补录现有发布版本缺失的前序 AP 距离")
+    parser.add_argument("--backfill-chainage-prefix", action="store_true", help="仅按原始工作簿补录现有发布版本缺失的线路公里标前缀")
+    parser.add_argument("--backfill-distance-display", action="store_true", help="仅按原始工作簿补录现有发布版本缺失的精确公式距离显示值")
     args = parser.parse_args()
     dev_root = Path(r"D:\NetConsoleData-dev")
     if dev_root.resolve() != dev_root or not dev_root.is_dir():
@@ -50,7 +53,9 @@ def main() -> int:
     data, result = service.ingest_historical_workbook(
         site, args.project, args.file.read_bytes(), identity=identity,
         nodes=RailTransitBaseDataQueryService(paths).infrastructure(site).nodes,
-        aliases=aliases, evidence=args.station_evidence, apply=args.apply,
+        aliases=aliases, evidence=args.station_evidence, apply=args.apply, backfill_distance=args.backfill_distance,
+        backfill_chainage_prefix=args.backfill_chainage_prefix,
+        backfill_distance_display=args.backfill_distance_display,
     )
     print(json.dumps({
         **result, "site_id": site,

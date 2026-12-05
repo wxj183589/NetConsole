@@ -97,6 +97,18 @@ afterEach(() => {
 })
 
 describe('AP placement design workspace', () => {
+  it('shows resolved interval labels and exact distance display without changing raw values', () => {
+    const raw = { ...point, distance_to_prev_m: 99.9250000000029, distance_to_prev_display_m: '99.925' }
+    const fields = pointFields([], false, [], () => '甲站 · 下行 · 甲站—乙站区间')
+    expect(fields.find(field => field.key === 'interval_id')?.display?.(raw)).toBe('甲站 · 下行 · 甲站—乙站区间')
+    expect(pointFields([]).find(field => field.key === 'interval_id')?.display?.(raw)).toBe('待确定')
+    expect(fields.find(field => field.key === 'distance_to_prev_m')?.display?.(raw)).toBe('99.925')
+    const auxiliaryDistance = pointFields([], true).find(field => field.key === 'distance_to_prev_m')
+    expect(auxiliaryDistance?.display?.({ ...point, distance_to_prev_m: 0 })).toBe('0')
+    expect(auxiliaryDistance?.display?.({ ...point, distance_to_prev_m: 105.4935 })).toBe('105.4935')
+    expect(raw.distance_to_prev_m).toBe(99.9250000000029)
+  })
+
   it('shows the source design version and totals classified from the actual auxiliary type', async () => {
     api.getRailDesignProject.mockResolvedValue({
       ...workspace,
