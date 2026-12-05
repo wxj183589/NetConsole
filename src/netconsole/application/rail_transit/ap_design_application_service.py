@@ -16,6 +16,7 @@ from netconsole.models.api.rail_ap_design import (
     PublishedDesignPoints,
 )
 from netconsole.repositories.ap_design_repository import ApDesignError, ApDesignRepository
+from netconsole.services.rail_transit.ap_design_historical_import import prepare_historical_design
 from netconsole.services.rail_transit.base_data_write_guard import BaseDataWriteGuard, BaseDataWriteGuardError
 from netconsole.services.site_storage import SiteStorageError
 
@@ -82,8 +83,13 @@ class RailApDesignApplicationService:
     def list_projects(self, site_id: str) -> DesignProjects:
         return DesignProjects(items=self._repository(site_id).list_projects())
 
-    def ingest_historical_workbook(self, site_id: str, name: str, data: DesignData, *, apply: bool) -> dict:
-        return self._repository(site_id, write=apply).ingest_published_workbook(name, data, apply=apply)
+    def ingest_historical_workbook(
+        self, site_id: str, name: str, content: bytes, *, identity: dict, nodes: list,
+        aliases: dict[str, str], evidence: list[str], apply: bool,
+    ) -> tuple[DesignData, dict]:
+        data, audit = prepare_historical_design(content, identity=identity, nodes=nodes, aliases=aliases, evidence=evidence)
+        result = self._repository(site_id, write=apply).ingest_published_workbook(name, data, apply=apply)
+        return data, {**result, **audit}
 
     def create_project(self, site_id: str, payload: DesignProjectCreate):
         return self._repository(site_id, write=True).create_project(payload.name, _default_data(payload.preset))

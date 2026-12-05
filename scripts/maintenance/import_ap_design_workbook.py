@@ -7,7 +7,6 @@ from pathlib import Path
 
 from netconsole.application.rail_transit.ap_design_application_service import RailApDesignApplicationService
 from netconsole.core.paths import PathResolver
-from netconsole.services.rail_transit.ap_design_historical_import import prepare_historical_design
 from netconsole.services.rail_transit.base_data_query_service import RailTransitBaseDataQueryService
 from netconsole.services.rail_transit.base_data_write_guard import BaseDataWriteGuard
 from netconsole.services.site_manager import SiteManager
@@ -45,16 +44,16 @@ def main() -> int:
         "source_version": args.source_version, "source_date": args.source_date, "source_status": args.source_status,
         "imported_at": datetime.now(UTC).isoformat(), "imported_by": args.imported_by,
     }
-    data, audit = prepare_historical_design(
-        args.file.read_bytes(), identity=identity, nodes=RailTransitBaseDataQueryService(paths).infrastructure(site).nodes,
-        aliases=aliases, evidence=args.station_evidence,
-    )
     service = RailApDesignApplicationService(paths, guard=BaseDataWriteGuard(
         paths, feature_enabled=True, write_enabled=args.apply, real_write_enabled=args.apply,
     ))
-    result = service.ingest_historical_workbook(site, args.project, data, apply=args.apply)
+    data, result = service.ingest_historical_workbook(
+        site, args.project, args.file.read_bytes(), identity=identity,
+        nodes=RailTransitBaseDataQueryService(paths).infrastructure(site).nodes,
+        aliases=aliases, evidence=args.station_evidence, apply=args.apply,
+    )
     print(json.dumps({
-        **result, **audit, "site_id": site,
+        **result, "site_id": site,
         "stations": data.stations, "uncertain": [row["code"] for row in data.points if row.get("uncertain")],
         "interval_pending": [row["code"] for row in data.points if row.get("interval_source") == "pending"],
         "identity": identity,
