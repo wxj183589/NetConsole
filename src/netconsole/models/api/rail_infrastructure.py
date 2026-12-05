@@ -81,6 +81,8 @@ class InfrastructureNodeDTO(ApiModel):
     construction_stage: ConstructionStage = "unspecified"
     debugging_status: DebuggingStatus = "unspecified"
     remark: str = ""
+    small_mileage_interval_uid: str = ""
+    large_mileage_interval_uid: str = ""
 
 
 class InfrastructureDTO(ApiModel):

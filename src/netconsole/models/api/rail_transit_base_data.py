@@ -510,6 +510,7 @@ class StationTemplatePreviewDTO(ApiModel):
 class SectionDTO(ApiModel):
     id: str
     name: str
+    interval_uid: str = ""
     section_code: str = ""
     section_kind: SectionKind = "legacy"
     path_code: str = "MAIN"

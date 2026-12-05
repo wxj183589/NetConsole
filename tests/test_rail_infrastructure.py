@@ -577,6 +577,10 @@ def test_base_depot_device_reference_can_be_reassigned_then_physically_deleted(t
         ).fetchone()
         assert tuple(device) == (target_station_id, "923-车辆段")
         assert conn.execute(
+            "SELECT COUNT(*) FROM rail_infra_device_link WHERE node_uid=? AND device_uuid=?",
+            (target_uid, "53b2e961-46e7-49c1-b5a7-a446dd59fcbc"),
+        ).fetchone()[0] == 1
+        assert conn.execute(
             "SELECT COUNT(*) FROM ap_extension_points "
             "WHERE belong_type='__base_station__' AND station_id=?",
             (source_station_id,),
@@ -656,6 +660,11 @@ def test_base_parking_yard_merge_migrates_station_references_and_removes_source(
         assert conn.execute(
             "SELECT COUNT(*) FROM rail_infra_node WHERE node_uid=?", (source_uid,)
         ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM rail_infra_device_link "
+            "WHERE node_uid=? AND device_uuid='parking-device'",
+            (target_uid,),
+        ).fetchone()[0] == 1
 
 
 def test_ap_engineering_assignment_is_unique_persistent_and_audited(tmp_path):

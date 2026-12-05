@@ -37,7 +37,8 @@ export function hierarchyGroups(snapshot: Infrastructure | undefined, search: st
     { name: '控制中心', ...select(['cocc', 'bocc']) },
     { name: '正线车站', ...select(['station']) },
     { name: '站间区间', ...select(['section']) },
-    { name: '车辆段与停车场', ...select(['depot', 'parking_yard']) },
+    { name: '车辆段', ...select(['depot']) },
+    { name: '停车场', ...select(['parking_yard']) },
     { name: '车载设备', ...select(['train']) },
   ]
 }
@@ -54,6 +55,16 @@ export function nodeFields(node: InfrastructureNode) {
       add(`MR-${position}`, mrs.length ? mrs.map(device => device.name).join('、') : '未配置')
     }
     add('当前关系', node.devices.some(device => ['MR-CT','MR-CW'].includes(device.role)) ? '已关联' : '未配置')
+    return fields
+  }
+  if (node.kind === 'section') {
+    const increasing = node.sections.find(section => section.direction_role === 'increasing')
+    const decreasing = node.sections.find(section => section.direction_role === 'decreasing')
+    add('稳定区间 ID', node.uid)
+    add('小里程端', increasing?.start_station)
+    add('大里程端', increasing?.end_station)
+    add('上行', increasing ? `${increasing.start_station} → ${increasing.end_station}` : undefined)
+    add('下行', decreasing ? `${decreasing.start_station} → ${decreasing.end_station}` : undefined)
     return fields
   }
   add(node.kind === 'station' ? '车站编号' : '编号', node.code)

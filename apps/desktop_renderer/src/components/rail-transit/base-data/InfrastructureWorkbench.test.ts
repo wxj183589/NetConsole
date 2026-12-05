@@ -54,7 +54,10 @@ describe('Infrastructure workbench', () => {
       global: { stubs: { DeviceDetailPanel: true, RelationshipEditor: true, ElAlert: true, ElButton: true }, directives: { loading: () => {} } },
     })
     await flushPromises()
-    expect(wrapper.text()).toContain('车辆段与停车场')
+    expect(wrapper.text()).not.toContain('车辆段与停车场')
+    expect(wrapper.text()).toContain('车辆段')
+    expect(wrapper.text()).toContain('停车场')
+    expect(wrapper.text()).toContain('暂无已配置工程对象')
     await wrapper.get('input[type=search]').setValue('旧东站')
     await wrapper.get('.organization .tree-node').trigger('click')
     await flushPromises()

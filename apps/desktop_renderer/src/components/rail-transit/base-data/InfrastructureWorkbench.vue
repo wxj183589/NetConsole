@@ -104,7 +104,9 @@ let restoredSite = ''
 
 const node = computed(() => snapshot.value?.nodes.find((item) => item.uid === selectedUid.value))
 const selectedNodeKindLabel = computed(() => node.value ? kindOptions.find(([kind]) => kind === node.value?.kind)?.[1] || node.value.kind : '')
-const depotCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'depot' || item.kind === 'parking_yard').length ?? 0)
+const depotCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'depot').length ?? 0)
+const parkingYardCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'parking_yard').length ?? 0)
+const intervalCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'section').length ?? 0)
 const stationCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'station').length ?? 0)
 const trainCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'train').length ?? 0)
 const filteredGroups = computed(() => hierarchyGroups(snapshot.value, search.value))
@@ -115,9 +117,6 @@ const relatedTasks = computed(() => {
 const fields = computed(() => {
   if (!node.value) return []
   const values = nodeFields(node.value)
-  const section = node.value.kind === 'section' ? node.value.sections[0] : undefined
-  if (section?.start_station) values.push({ label: '起始车站', value: section.start_station })
-  if (section?.end_station) values.push({ label: '终止车站', value: section.end_station })
   if (snapshot.value?.line_name) values.push({ label: '所属线路', value: snapshot.value.line_name })
   return values
 })
@@ -564,7 +563,9 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
       <dl v-if="snapshot" class="site-counts">
         <div><dt>线路设备</dt><dd>{{ lineDevices.length }}</dd></div>
         <div><dt>车站</dt><dd>{{ stationCount }}</dd></div>
-        <div><dt>车辆段与停车场</dt><dd>{{ depotCount }}</dd></div>
+        <div><dt>站间区间</dt><dd>{{ intervalCount }}</dd></div>
+        <div><dt>车辆段</dt><dd>{{ depotCount }}</dd></div>
+        <div><dt>停车场</dt><dd>{{ parkingYardCount }}</dd></div>
         <div><dt>列车</dt><dd>{{ trainCount }}</dd></div>
         <div><dt>关联异常</dt><dd><el-tag :type="snapshot.unresolved_binding_count ? 'warning' : 'info'">{{ snapshot.unresolved_binding_count }}</el-tag></dd></div>
       </dl>
@@ -590,7 +591,7 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
           <InfrastructureTreeNode v-for="item in group.items" :key="item.uid" :node="item" :label="nodeLabel(item)" :selected-uid="selectedUid" :selected-device-id="selectedDevice?.device_uuid" :aps="aps"
             :station-workspace="item.uid === node?.uid ? stationWorkspace : undefined" :station-focus-ap-id="stationFocusApId"
             :style="{ marginInlineStart: `${Math.min(group.depth.get(item.uid) ?? 0, 8) * 12}px` }" @node="selectNode" @device="selectDevice" @ap="selectAp" @station-ap="stationFocusApId = $event" @context="openNodeContext" />
-          <div v-if="!group.items.length" class="tree-empty">{{ search ? '无匹配节点' : '待配置' }}</div>
+          <div v-if="!group.items.length" class="tree-empty">{{ search ? '无匹配节点' : '暂无已配置工程对象' }}</div>
         </details>
         <button v-if="snapshot" class="tree-node unassociated" type="button" :aria-pressed="showUnassociated"
           @click="selectNode('', true)">未关联设备 <span v-if="snapshot.unassociated_device_count">{{ snapshot.unassociated_device_count }}</span></button>

@@ -47,6 +47,8 @@ export interface InfrastructureNode {
   construction_stage?: ProjectPhase
   debugging_status?: EngineeringDebuggingStatus
   remark?: string
+  small_mileage_interval_uid?: string
+  large_mileage_interval_uid?: string
 }
 
 export interface Infrastructure {

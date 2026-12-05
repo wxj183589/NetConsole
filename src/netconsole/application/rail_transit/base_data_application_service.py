@@ -960,6 +960,25 @@ class RailTransitBaseDataApplicationService:
         if not isinstance(manual_override_fields, list):
             raise ValueError("区间人工覆盖字段格式无效")
         section_kind = _enum(raw.get("section_kind"), _SECTION_KINDS, "manual", "区间类型无效")
+        path_code = str(raw.get("path_code") or DEFAULT_MAIN_PATH_CODE).strip() or DEFAULT_MAIN_PATH_CODE
+        start_node_uid = str(raw.get("start_node_uid") or "").strip()
+        end_node_uid = str(raw.get("end_node_uid") or "").strip()
+        interval_uid = str(raw.get("interval_uid") or "").strip()
+        if (
+            not interval_uid
+            and section_kind == "between_stations"
+            and direction_role in {"increasing", "decreasing"}
+            and start_node_uid
+            and end_node_uid
+            and start_node_uid != end_node_uid
+        ):
+            lower_uid, higher_uid = (
+                (start_node_uid, end_node_uid)
+                if direction_role == "increasing"
+                else (end_node_uid, start_node_uid)
+            )
+            identity = f"{path_code}|between|{lower_uid}|{higher_uid}"
+            interval_uid = f"interval:{hashlib.sha1(identity.encode('utf-8')).hexdigest()[:16]}"
         mileage_start = _float_or_none(raw.get("section_mileage_start_m"))
         mileage_end = _float_or_none(raw.get("section_mileage_end_m"))
         mileage_open_end = _bool(raw.get("section_mileage_open_end"), default=False)
@@ -1028,17 +1047,27 @@ class RailTransitBaseDataApplicationService:
         return {
             "name": name,
             "old_name": str(raw.get("old_name") or name).strip(),
+            "interval_uid": interval_uid,
             "section_code": str(raw.get("section_code") or "").strip(),
             "section_kind": section_kind,
-            "path_code": str(raw.get("path_code") or DEFAULT_MAIN_PATH_CODE).strip() or DEFAULT_MAIN_PATH_CODE,
+            "path_code": path_code,
             "direction_role": direction_role,
+            "engineering_area_type": _enum(
+                raw.get("engineering_area_type"),
+                {
+                    "mainline", "stabling", "access_line", "turnback_track",
+                    "crossover", "tail_track", "loop", "siding", "other",
+                },
+                "mainline",
+                "工程区域类型无效",
+            ),
             "line_direction": str(raw.get("line_direction") or raw.get("line_side") or "").strip(),
             "start_node_type": _enum(raw.get("start_node_type"), _SECTION_NODE_TYPES, "legacy", "起始节点类型无效"),
-            "start_node_uid": str(raw.get("start_node_uid") or "").strip(),
+            "start_node_uid": start_node_uid,
             "start_station": start,
             "old_start_station": str(raw.get("old_start_station") or start).strip(),
             "end_node_type": _enum(raw.get("end_node_type"), _SECTION_NODE_TYPES, "legacy", "终到节点类型无效"),
-            "end_node_uid": str(raw.get("end_node_uid") or "").strip(),
+            "end_node_uid": end_node_uid,
             "end_station": end,
             "old_end_station": str(raw.get("old_end_station") or end).strip(),
             "line_side": str(raw.get("line_side") or "").strip(),
@@ -1811,10 +1840,12 @@ class RailTransitBaseDataApplicationService:
         return SectionDTO(
             id=section_id,
             name=str(values.get("name") or ""),
+            interval_uid=str(values.get("interval_uid") or ""),
             section_code=str(values.get("section_code") or ""),
             section_kind=str(values.get("section_kind") or "manual"),  # type: ignore[arg-type]
             path_code=str(values.get("path_code") or DEFAULT_MAIN_PATH_CODE),
             direction_role=str(values.get("direction_role") or "unknown"),  # type: ignore[arg-type]
+            engineering_area_type=str(values.get("engineering_area_type") or "mainline"),  # type: ignore[arg-type]
             line_direction=str(values.get("line_direction") or ""),
             start_node_type=str(values.get("start_node_type") or "legacy"),  # type: ignore[arg-type]
             start_node_uid=str(values.get("start_node_uid") or ""),

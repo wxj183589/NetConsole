@@ -191,6 +191,7 @@ class SectionGenerationService:
         higher: StationDTO,
     ) -> tuple[list[SectionDTO], list[StationSourceIssueDTO]]:
         physical_name = f"{lower.name}-{higher.name}"
+        interval_uid = self._interval_uid(path_code, lower.node_uid, higher.node_uid)
         mileage_start, mileage_end, mileage_source = self._closed_mileage_range(
             lower.center_mileage_m,
             higher.center_mileage_m,
@@ -226,6 +227,7 @@ class SectionGenerationService:
         sections = [
             self._section(
                 name=f"{physical_name}-{metadata.increasing_direction_name}",
+                interval_uid=interval_uid,
                 section_kind="between_stations",
                 path_code=path_code,
                 direction_role="increasing",
@@ -244,6 +246,7 @@ class SectionGenerationService:
             ),
             self._section(
                 name=f"{physical_name}-{metadata.decreasing_direction_name}",
+                interval_uid=interval_uid,
                 section_kind="between_stations",
                 path_code=path_code,
                 direction_role="decreasing",
@@ -633,6 +636,7 @@ class SectionGenerationService:
         end_node_uid: str,
         end_station: str,
         generation_key: str,
+        interval_uid: str = "",
         section_mileage_start_m: float | None = None,
         section_mileage_end_m: float | None = None,
         section_mileage_open_end: bool = False,
@@ -642,6 +646,7 @@ class SectionGenerationService:
         return SectionDTO(
             id=f"new:auto:{digest[:16]}",
             name=name,
+            interval_uid=interval_uid,
             section_code=f"AUTO-{digest[:12].upper()}",
             section_kind=section_kind,  # type: ignore[arg-type]
             path_code=path_code,
@@ -668,6 +673,7 @@ class SectionGenerationService:
     def _comparable(section: SectionDTO) -> tuple[object, ...]:
         return (
             section.name,
+            section.interval_uid,
             section.section_code,
             section.section_kind,
             section.path_code,
@@ -689,6 +695,12 @@ class SectionGenerationService:
             section.enabled,
             section.source_kind,
         )
+
+    @staticmethod
+    def _interval_uid(path_code: str, lower_node_uid: str, higher_node_uid: str) -> str:
+        identity = f"{path_code}|between|{lower_node_uid}|{higher_node_uid}"
+        digest = hashlib.sha1(identity.encode("utf-8")).hexdigest()[:16]
+        return f"interval:{digest}"
 
     @staticmethod
     def _format_mileage(value: float) -> str:

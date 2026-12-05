@@ -447,8 +447,12 @@ class RailInfrastructureRepository:
                 uid = centers.get(group)
                 if group in {"车站", "车辆段", "停车场"}:
                     station = stations.get(device["station_id"])
-                    expected_kind = {"车站": "station", "车辆段": "depot", "停车场": "parking_yard"}[group]
-                    if station is None or station["kind"] != expected_kind:
+                    expected_kinds = (
+                        {"station", "depot", "parking_yard"}
+                        if group == "车站"
+                        else {"车辆段": {"depot"}, "停车场": {"parking_yard"}}[group]
+                    )
+                    if station is None or station["kind"] not in expected_kinds:
                         continue
                     uid = station["uid"]
                     conn.execute(
@@ -1100,6 +1104,12 @@ class RailInfrastructureRepository:
                 parent = str(row[0] or "") if row else ""
 
             self._materialize_rail_node(conn, target)
+            source_station_devices = []
+            if source.station_id:
+                source_station_devices = list(conn.execute(
+                    "SELECT device_uuid,device_type,device_vendor FROM devices WHERE station_id=?",
+                    (source.station_id,),
+                ))
             if source.station_id:
                 try:
                     RailTransitBaseDataRepository._migrate_station_name_references(
@@ -1123,6 +1133,19 @@ class RailInfrastructureRepository:
                 (request.target_uid, node_uid),
             )
             conn.execute("DELETE FROM rail_infra_device_link WHERE node_uid=?", (node_uid,))
+            for device in source_station_devices:
+                role = normalize_device_role(
+                    device["device_type"], vendor=device["device_vendor"]
+                )
+                if role in {"access_point", "mobile_router"} or conn.execute(
+                    "SELECT 1 FROM rail_infra_device_link WHERE device_uuid=?",
+                    (device["device_uuid"],),
+                ).fetchone():
+                    continue
+                conn.execute(
+                    "INSERT INTO rail_infra_device_link(node_uid,device_uuid) VALUES (?,?)",
+                    (target.node_uid, device["device_uuid"]),
+                )
             conn.execute(
                 "INSERT OR IGNORE INTO rail_infra_node_project(node_uid,project_id) "
                 "SELECT ?,project_id FROM rail_infra_node_project WHERE node_uid=?",
@@ -1194,15 +1217,14 @@ class RailInfrastructureRepository:
                     "UPDATE devices SET station_id=?,station=?,updated_at=? WHERE device_uuid=?",
                     (target.station_id, target.station_name or target.name, changed_at, device_uuid),
                 )
-                linked = conn.execute(
+                conn.execute(
                     "DELETE FROM rail_infra_device_link WHERE node_uid=? AND device_uuid=?",
                     (source.node_uid, device_uuid),
-                ).rowcount
-                if linked:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO rail_infra_device_link(node_uid,device_uuid) VALUES (?,?)",
-                        (target.node_uid, device_uuid),
-                    )
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO rail_infra_device_link(node_uid,device_uuid) VALUES (?,?)",
+                    (target.node_uid, device_uuid),
+                )
                 self._record_device_reassignment(
                     conn,
                     site_id,

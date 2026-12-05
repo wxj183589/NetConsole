@@ -1413,6 +1413,7 @@ class RailTransitBaseDataRepository:
                 "enabled",
                 "source_kind",
                 "section_code",
+                "interval_uid",
                 "section_kind",
                 "direction_role",
                 "engineering_area_type",

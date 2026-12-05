@@ -44,6 +44,7 @@ from netconsole.models.api.rail_transit_base_data import (
 from netconsole.models.api.rail_infrastructure import (
     InfrastructureDTO,
     InfrastructureDeviceDTO,
+    InfrastructureNameDTO,
     InfrastructureNodeDTO,
 )
 from netconsole.models.device_detail import normalize_device_role
@@ -460,14 +461,83 @@ class RailTransitBaseDataQueryService:
         for node in nodes.values():
             for device in node.devices:
                 device.service_stations = facts.device_service_stations[device.device_uuid]
+        sections = []
         for section in self._sections(points):
-            if section.source_kind != "legacy_ap_derived":
-                nodes[section.id] = InfrastructureNodeDTO(
-                    uid=section.id, kind="section", name=section.name, source="engineering",
-                    devices=facts.section_links[section.id], sections=[section])
+            if (
+                not section.interval_uid
+                and section.section_kind == "between_stations"
+                and section.engineering_area_type == "mainline"
+                and section.start_node_type == "station"
+                and section.end_node_type == "station"
+                and section.start_node_uid
+                and section.end_node_uid
+                and section.start_node_uid != section.end_node_uid
+            ):
+                endpoints = sorted((section.start_node_uid, section.end_node_uid))
+                section = section.model_copy(update={
+                    "interval_uid": self._derived_id(
+                        "interval", section.path_code, endpoints[0], endpoints[1]
+                    )
+                })
+            sections.append(section)
             for uid in {section.start_node_uid, section.end_node_uid}:
                 if uid in nodes:
                     nodes[uid].sections.append(section)
+        interval_groups: dict[str, list[SectionDTO]] = defaultdict(list)
+        for section in sections:
+            if (
+                section.interval_uid
+                and section.enabled
+                and section.source_kind != "legacy_ap_derived"
+                and section.section_kind == "between_stations"
+                and section.engineering_area_type == "mainline"
+            ):
+                interval_groups[section.interval_uid].append(section)
+        for interval_uid, directions in interval_groups.items():
+            increasing_rows = [item for item in directions if item.direction_role == "increasing"]
+            decreasing_rows = [item for item in directions if item.direction_role == "decreasing"]
+            if len(increasing_rows) != 1 or len(decreasing_rows) != 1 or len(directions) != 2:
+                continue
+            increasing, decreasing = increasing_rows[0], decreasing_rows[0]
+            lower_uid, higher_uid = increasing.start_node_uid, increasing.end_node_uid
+            if (
+                not lower_uid
+                or not higher_uid
+                or decreasing.start_node_uid != higher_uid
+                or decreasing.end_node_uid != lower_uid
+                or lower_uid not in nodes
+                or higher_uid not in nodes
+            ):
+                continue
+            lower, higher = nodes[lower_uid], nodes[higher_uid]
+            interval_sections = sorted(
+                directions,
+                key=lambda item: 0 if item.direction_role == "increasing" else 1,
+            )
+            devices_by_uid = {
+                device.device_uuid: device
+                for section in interval_sections
+                for device in facts.section_links[section.id]
+            }
+            nodes[interval_uid] = InfrastructureNodeDTO(
+                uid=interval_uid,
+                kind="section",
+                name=f"{lower.name}-{higher.name}",
+                source="engineering",
+                aliases=[
+                    InfrastructureNameDTO(
+                        name=section.name,
+                        name_type="direction_section",
+                        source=section.source_kind,
+                    )
+                    for section in interval_sections
+                ],
+                devices=list(devices_by_uid.values()),
+                sections=interval_sections,
+                sort_order=(lower.station.sort_order if lower.station and lower.station.sort_order is not None else 0),
+            )
+            lower.large_mileage_interval_uid = interval_uid
+            higher.small_mileage_interval_uid = interval_uid
         formal_train_numbers = {node.code for node in nodes.values() if node.kind == "train"}
         for train in self._trains(self._all_mrs(site_id, include_runtime=False), []):
             if train.train_no in formal_train_numbers:
@@ -2442,6 +2512,7 @@ class RailTransitBaseDataQueryService:
                         else self._derived_id("section", identity)
                     ),
                     name=metadata_row.section,
+                    interval_uid=str(metadata.get("interval_uid") or ""),
                     section_code=str(metadata.get("section_code") or ""),
                     section_kind=section_kind,  # type: ignore[arg-type]
                     path_code=str(metadata.get("path_code") or DEFAULT_MAIN_PATH_CODE),

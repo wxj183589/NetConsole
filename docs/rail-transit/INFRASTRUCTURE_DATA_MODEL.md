@@ -49,6 +49,18 @@ Schema 6 以加法迁移新增 `rail_infra_ap_assignment` 当前投影。归属�
 
 正式区间 DTO 增加兼容字段 `engineering_area_type`。旧数据缺失时只按 `mainline` 读取；`depot_connection` 兼容映射为出入线。特殊区域必须由正式车站设施或正式区间元数据声明，不依据 AP 记录反推。当前投影允许的区域枚举是加法扩展，稳定 AP Identity、设备 UUID 和现有关系主键均不改变。
 
+### 站间区间共享身份
+
+正线站间区间以 `interval_uid` 表示一个物理区间对象。它连接一对相邻正式车站；上行与下行 `SectionDTO` 是该对象内部的两个方向段，必须共享同一 `interval_uid`，且端点互为反向：
+
+- 小里程端到大里程端为 `increasing`（上行）；
+- 大里程端到小里程端为 `decreasing`（下行）；
+- 小里程端车站的 `large_mileage_interval_uid` 与大里程端车站的 `small_mileage_interval_uid` 指向同一对象；
+- 只有 `between_stations + mainline` 且两个方向关系完整的正式记录进入“站间区间”组织分类；
+- 存车线、出入线、折返线等特殊区域保留自己的 `engineering_area_type`，不投影成普通站间区间。
+
+自动生成预览只在正式节点 ID 和同一路径顺序可校验时生成共享身份。缺少正式区间资料时返回空集合或真实未配置状态，不创建名为“待配置”的工程对象。
+
 ## AC 物理归属与服务关系
 
 AC 的物理归属使用 `rail_infra_device_link` 指向 COCC 或 BOCC。`rail_infra_ac_service` 只表达一个 AC 服务哪些车站，不改变设备物理归属。读取投影同时在控制中心节点返回去重后的服务站点列表，并在对应 AC 设备上返回相同服务关系；正线车站节点不会因服务关系包含 AC。

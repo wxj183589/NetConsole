@@ -6,18 +6,28 @@ import type { Section } from '../../../types/railTransitBaseData'
 const station = (uid: string, code: string, name: string): InfrastructureNode => ({ uid,code,name,kind:'station',source:'engineering',station:null,aliases:[],projects:[],devices:[],sections:[],ac_service_stations:[] })
 const device: InfrastructureDevice = {device_uuid:'switch-stable',name:'Switch',device_role:'switch',device_type:'SW',role:'接入交换机',source:'engineering',section_uid:null}
 const start=station('first','0101','正式站'), end=station('second','0102','终点站')
-const section = {id:'section-stable',name:'旧区间展示名',start_node_uid:'first',end_node_uid:'second',start_station:'旧起点名',end_station:'旧终点名',ap_count:3,line_direction:'上行',line_side:'右线'} as Section
-const between: InfrastructureNode = {...station('section-stable','','旧区间展示名'),kind:'section',sections:[section],devices:[device]}
+const up = {id:'section-up',interval_uid:'interval-stable',name:'正式站-终点站-上行',direction_role:'increasing',start_node_uid:'first',end_node_uid:'second',start_station:'正式站',end_station:'终点站',ap_count:3,line_direction:'上行',line_side:'右线'} as Section
+const down = {id:'section-down',interval_uid:'interval-stable',name:'正式站-终点站-下行',direction_role:'decreasing',start_node_uid:'second',end_node_uid:'first',start_station:'终点站',end_station:'正式站',ap_count:3,line_direction:'下行',line_side:'左线'} as Section
+const between: InfrastructureNode = {...station('interval-stable','','正式站-终点站'),kind:'section',sections:[up,down],devices:[device]}
 const snapshot: Infrastructure={site_id:'demo',site_name:'Test',line_name:'Line',schema_available:true,unassociated_device_count:0,unresolved_binding_count:0,nodes:[start,end,between],unassociated_devices:[],device_count:1}
 
 describe('infrastructure hierarchy presentation',()=>{
   it('includes sections in their own group without mutating facts',()=>{
     const before=JSON.stringify(snapshot)
     const groups=hierarchyGroups(snapshot,'')
-    expect(groups.map(group=>group.name)).toEqual(['控制中心','正线车站','站间区间','车辆段与停车场','车载设备'])
+    expect(groups.map(group=>group.name)).toEqual(['控制中心','正线车站','站间区间','车辆段','停车场','车载设备'])
     expect(groups[1].items.map(item=>item.uid)).toEqual(['first','second'])
     expect(groups[2].items).toEqual([between])
     expect(JSON.stringify(snapshot)).toBe(before)
+  })
+  it('presents one interval object with fixed increasing and decreasing directions',()=>{
+    expect(nodeFields(between)).toEqual([
+      {label:'稳定区间 ID',value:'interval-stable'},
+      {label:'小里程端',value:'正式站'},
+      {label:'大里程端',value:'终点站'},
+      {label:'上行',value:'正式站 → 终点站'},
+      {label:'下行',value:'终点站 → 正式站'},
+    ])
   })
   it('finds stations by code while excluding section-only matches',()=>{
     expect(hierarchyGroups(snapshot,'Switch')[1].items).toEqual([])

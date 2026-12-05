@@ -396,6 +396,7 @@ export interface StationTemplateSectionPreviewRow {
 export interface Section {
   id: string
   name: string
+  interval_uid?: string
   section_code: string
   section_kind: SectionKind
   path_code: string

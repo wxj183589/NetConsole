@@ -62,6 +62,96 @@ def test_base_data_queries_relations_and_quality_are_read_only(tmp_path: Path) -
     assert _fingerprint(db_path) == before
 
 
+def test_infrastructure_projects_bidirectional_sections_as_one_stable_interval(tmp_path: Path) -> None:
+    paths, db_path = build_rail_transit_base_data_fixture(tmp_path)
+    now = "2026-12-05T12:00:00"
+    station_rows = [
+        ("station:low", "低里程站", "node-low", "901", 901),
+        ("station:high", "高里程站", "node-high", "902", 902),
+    ]
+    with Database(db_path).connect() as connection:
+        for station_id, name, node_uid, code, order in station_rows:
+            connection.execute(
+                """
+                INSERT INTO ap_extension_points(
+                    site_id,belong_type,station_id,station_name,section_id,section_name,
+                    ap_point_code,raw_payload_json,created_at,updated_at
+                ) VALUES ('demo','__base_station__',?,?, '', '', '-', ?, ?, ?)
+                """,
+                (
+                    station_id,
+                    name,
+                    json.dumps(
+                        {
+                            "node_uid": node_uid,
+                            "code": code,
+                            "sort_order": order,
+                            "node_type": "station",
+                            "path_code": "MAIN",
+                            "participates_in_direction": True,
+                            "enabled": True,
+                            "source_kind": "manual",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now,
+                    now,
+                ),
+            )
+        interval_uid = "interval:shared-stable"
+        for section_id, name, role, start_uid, start_name, end_uid, end_name in (
+            ("section:up", "低里程站-高里程站-上行", "increasing", "node-low", "低里程站", "node-high", "高里程站"),
+            ("section:down", "低里程站-高里程站-下行", "decreasing", "node-high", "高里程站", "node-low", "低里程站"),
+        ):
+            connection.execute(
+                """
+                INSERT INTO ap_extension_points(
+                    site_id,belong_type,station_id,station_name,section_id,section_name,
+                    section_start_station,section_end_station,line_side,ap_point_code,
+                    raw_payload_json,created_at,updated_at
+                ) VALUES ('demo','__base_section__','', '', ?, ?, ?, ?, ?, '-', ?, ?, ?)
+                """,
+                (
+                    section_id,
+                    name,
+                    start_name,
+                    end_name,
+                    "右线" if role == "increasing" else "左线",
+                    json.dumps(
+                        {
+                            "interval_uid": interval_uid,
+                            "section_kind": "between_stations",
+                            "engineering_area_type": "mainline",
+                            "path_code": "MAIN",
+                            "direction_role": role,
+                            "line_direction": "上行" if role == "increasing" else "下行",
+                            "start_node_type": "station",
+                            "start_node_uid": start_uid,
+                            "end_node_type": "station",
+                            "end_node_uid": end_uid,
+                            "enabled": True,
+                            "source_kind": "manual",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now,
+                    now,
+                ),
+            )
+
+    infrastructure = RailTransitBaseDataQueryService(paths).infrastructure("demo")
+    interval = next(node for node in infrastructure.nodes if node.uid == interval_uid)
+    low = next(node for node in infrastructure.nodes if node.uid == "node-low")
+    high = next(node for node in infrastructure.nodes if node.uid == "node-high")
+
+    assert interval.kind == "section"
+    assert interval.name == "低里程站-高里程站"
+    assert [section.direction_role for section in interval.sections] == ["increasing", "decreasing"]
+    assert {section.interval_uid for section in interval.sections} == {interval_uid}
+    assert low.large_mileage_interval_uid == interval_uid
+    assert high.small_mileage_interval_uid == interval_uid
+
+
 def test_trackside_ap_ledger_filters_source_metadata_and_natural_uplink_sort(tmp_path: Path) -> None:
     paths, db_path = build_rail_transit_base_data_fixture(tmp_path)
     with Database(db_path).connect() as connection:
