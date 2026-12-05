@@ -600,7 +600,7 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
       <main class="organization-main" :class="'density-' + density">
         <InfrastructureLineOverview v-if="snapshot && !node && !showUnassociated" :snapshot="snapshot" @station="selectNode" />
         <InfrastructureStationWorkbench v-else-if="node?.kind === 'station'" :site-id="siteId" :node="node" :topology-nodes="snapshot?.nodes || []" :focus-ap-id="stationFocusApId"
-          @workspace="stationWorkspace = $event" @refresh="retry++" />
+          @workspace="stationWorkspace = $event" @refresh="retry++" @station="selectNode($event)" />
         <InfrastructureControlCenterWorkbench v-else-if="node && ['cocc','bocc'].includes(node.kind)" :node="node" :line-name="snapshot?.line_name || ''" @archive="openRoute('device-detail', $event)" />
         <template v-else>
           <div class="node-breadcrumb">

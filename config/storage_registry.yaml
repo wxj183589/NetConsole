@@ -703,6 +703,16 @@
       "forbidden_data_classes": ["ARTIFACT_OR_RAW_FILE", "STAGING_TEMPORARY"],
       "table_rules": [
         {
+          "tables": ["rail_ap_design_schema", "rail_ap_design_project", "rail_ap_design_version", "rail_ap_design_point_identity", "rail_ap_design_point", "rail_ap_design_audit", "rail_ap_design_association", "rail_ap_design_association_history"],
+          "data_class": "OPERATIONAL_CURRENT",
+          "authority": "versioned AP placement design and audited manual links to actual FIT-AP UUIDs",
+          "producer": ["ApDesignRepository"],
+          "consumers": ["AP Placement Design and Rail Infrastructure workbenches"],
+          "lifecycle_owner": "ApDesignRepository and SiteRetentionService",
+          "rebuildable": false,
+          "source_locations": ["src/netconsole/core/ap_design_schema.py", "src/netconsole/repositories/ap_design_repository.py"]
+        },
+        {
           "tables": ["rail_infra_node", "rail_infra_node_name", "rail_infra_project", "rail_infra_node_project", "rail_infra_device_project", "rail_infra_device_link", "rail_infra_ac_service", "rail_infra_train", "rail_infra_train_mr", "rail_infra_device_section", "rail_infra_relation_history", "rail_infra_relation_audit", "rail_infra_relation_state"],
           "data_class": "OPERATIONAL_CURRENT",
           "authority": "authored rail engineering entities, current relationships and retained name and MR relationship intervals",
@@ -1757,6 +1767,25 @@
       "allowed_data_classes": ["ARTIFACT_OR_RAW_FILE"],
       "forbidden_data_classes": ["BACKUP_ROLLBACK", "STAGING_TEMPORARY"],
       "source_locations": ["src/netconsole/application/rail_transit/web_application_service.py", "src/netconsole/application/ac/web_application_service.py", "src/netconsole/services/job_center/artifact_reconciliation.py"]
+    },
+    {
+      "id": "site.rail_ap_design.outputs",
+      "relative_path": "sites/{site_id}/files/rail_ap_design_exports/**",
+      "owner": "RailTransitWebApplicationService and WebArtifactStore",
+      "code_owners": ["rail-transit", "export"],
+      "data_type": "ARTIFACT_OR_RAW_FILE",
+      "authority": "versioned AP placement design workbook artifacts",
+      "producer": ["AP Placement Design exporter"],
+      "consumers": ["Task Center Artifact", "user download"],
+      "retention_owner": "Artifact lifecycle",
+      "rebuildable": true,
+      "site_package_policy": "preserve referenced artifacts or preserve a resolvable manifest reference",
+      "backup_policy": "design version is retained in the site database",
+      "migration_policy": "manifest/hash-preserving Artifact relocation",
+      "schema_version": "AP placement design workbook format",
+      "allowed_data_classes": ["ARTIFACT_OR_RAW_FILE"],
+      "forbidden_data_classes": ["BACKUP_ROLLBACK", "STAGING_TEMPORARY"],
+      "source_locations": ["src/netconsole/application/rail_transit/web_application_service.py", "src/netconsole/services/rail_transit/ap_design_workbook.py"]
     },
     {
       "id": "site.config_center.raw_logs",

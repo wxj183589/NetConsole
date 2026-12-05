@@ -1,5 +1,8 @@
 """Organization and switch context over the shared engineering authorities."""
 
+import logging
+import sqlite3
+from collections import Counter, defaultdict
 from collections.abc import Callable
 
 from netconsole.core.database import Database
@@ -7,6 +10,7 @@ from netconsole.core.site_identity import validate_site_name
 from netconsole.models.api.rail_infrastructure import (
     ApAssignmentBatchRequest,
     InfrastructureDTO,
+    InfrastructureNodeDTO,
     InfrastructureSwitchApContextDTO,
     InfrastructureSwitchApContextPageDTO,
     OrganizationBatchRequest,
@@ -18,12 +22,15 @@ from netconsole.models.api.rail_infrastructure import (
     StationSwitchDTO,
     StationWorkspaceDTO,
 )
+from netconsole.models.api.rail_transit_base_data import MileageDTO, SectionDTO
 from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
 from netconsole.repositories.rail_relationship_repository import RelationshipError
+from netconsole.services.ap_identity.query_service import ApIdentityQueryService
 from netconsole.services.rail_transit.base_data_write_guard import BaseDataWriteGuard, BaseDataWriteGuardError
 from netconsole.utils.interface_sort import interface_sort_key
 
 RelationshipApplicationError = RelationshipError
+_LOGGER = logging.getLogger(__name__)
 
 _SPECIAL_AREA_LABELS = {
     "stabling": "存车线",
@@ -103,6 +110,44 @@ def _station_area_groups(node, aps: list[StationApResourceDTO]) -> list[StationA
             ap_count=counts[key],
         ))
     return groups
+
+
+def _station_ap_sort_key(item: StationApResourceDTO):
+    return (
+        item.switch_name.casefold(),
+        interface_sort_key(item.interface_name),
+        item.ap_name.casefold(),
+        item.ap_identity_entity_id,
+    )
+
+
+def _station_terminal_section_ids(node: InfrastructureNodeDTO) -> set[str]:
+    intervals: dict[str, list[SectionDTO]] = defaultdict(list)
+    for section in node.sections:
+        if (
+            section.interval_uid
+            and section.enabled
+            and section.source_kind != "legacy_ap_derived"
+            and section.section_kind == "terminal_extension"
+            and section.engineering_area_type == "mainline"
+        ):
+            intervals[section.interval_uid].append(section)
+    ids = set()
+    for sections in intervals.values():
+        by_direction = {section.direction_role: section for section in sections}
+        if len(sections) != 2 or set(by_direction) != {"increasing", "decreasing"}:
+            continue
+        up, down = by_direction["increasing"], by_direction["decreasing"]
+        if up.path_code != down.path_code:
+            continue
+        endpoints = ((up.start_node_type, up.start_node_uid), (up.end_node_type, up.end_node_uid))
+        opposite = ((down.start_node_type, down.start_node_uid), (down.end_node_type, down.end_node_uid))
+        if ("station", node.uid) not in endpoints or opposite not in {endpoints, endpoints[::-1]}:
+            continue
+        other_uid = next((uid for kind, uid in endpoints if kind == "terminal_endpoint"), "")
+        if other_uid and other_uid != node.uid:
+            ids.update((up.id, down.id))
+    return ids
 
 
 class RailInfrastructureApplicationService:
@@ -276,12 +321,63 @@ class RailInfrastructureApplicationService:
             raise RelationshipError("RELATION_REFERENCE_MISSING", "正线车站不存在")
         return snapshot, node
 
-    def station_workspace(self, site_id: str, station_uid: str) -> StationWorkspaceDTO:
+    def _station_ap_mileages(self, site: str, entities: set[str]) -> dict[str, MileageDTO]:
+        if not entities:
+            return {}
+        try:
+            identity = ApIdentityQueryService(Database(self.base_query.paths.site_db_path(site)))
+            revision = identity.revision_state()
+            if revision.status != "ready":
+                return {}
+            identity_bindings = {
+                str(row["entity_id"]): f"ap:{str(row['base_record_id']).removeprefix('ap:')}"
+                for row in identity.list_entities()
+                if row["base_record_id"]
+            }
+            binding_counts = Counter(identity_bindings.values())
+            base_ids = {
+                entity_id: base_id
+                for entity_id, base_id in identity_bindings.items()
+                if entity_id in entities and binding_counts[base_id] == 1
+            }
+            if not base_ids:
+                return {}
+            requested = set(base_ids.values())
+            base_mileages = {
+                ap.id: ap.mileage
+                for ap in self.base_query.list_ap_location_items(site)
+                if ap.id in requested and ap.mileage.valid
+            }
+            if identity.revision_state().revision_token != revision.revision_token:
+                return {}
+        except (OSError, sqlite3.Error, ValueError):
+            _LOGGER.warning("车站区间 AP 基础里程读取失败", exc_info=True)
+            return {}
+        return {
+            entity_id: base_mileages[base_id]
+            for entity_id, base_id in base_ids.items()
+            if base_id in base_mileages
+        }
+
+    def station_workspace(
+        self, site_id: str, station_uid: str, *, include_interval_aps: bool = False
+    ) -> StationWorkspaceDTO:
         site = self.site_id(site_id)
         snapshot, node = self._station_node(site, station_uid)
         switches = [device for device in node.devices if device.device_role == "switch"]
-        switch_by_id = {device.device_uuid: device for device in switches}
+        interval_section_ids: set[str] = set()
+        terminal_section_ids: set[str] = set()
+        if include_interval_aps:
+            interval_ids = {node.small_mileage_interval_uid, node.large_mileage_interval_uid} - {""}
+            interval_section_ids = {
+                section.id
+                for interval in snapshot.nodes
+                if interval.kind == "section" and interval.uid in interval_ids
+                for section in interval.sections
+            }
+            terminal_section_ids = _station_terminal_section_ids(node)
         switch_stations: dict[str, list[tuple[str, str, str]]] = {}
+        switch_names = {device.device_uuid: device.name for device in switches}
         for station_node in snapshot.nodes:
             if station_node.kind != "station":
                 continue
@@ -289,6 +385,7 @@ class RailInfrastructureApplicationService:
             for device in station_node.devices:
                 if device.device_role != "switch":
                     continue
+                switch_names.setdefault(device.device_uuid, device.name)
                 value = (station_node.uid, physical_station_id, station_node.name)
                 values = switch_stations.setdefault(device.device_uuid, [])
                 if value not in values:
@@ -296,26 +393,35 @@ class RailInfrastructureApplicationService:
         section_names = {section.id: section.name for section in node.sections}
         assignments = self._organization_repository(site).ap_assignments(section_names=section_names)
         resources: dict[str, StationApResourceDTO] = {}
+        interval_resources: dict[str, StationApResourceDTO] = {}
         switch_counts: dict[str, int] = {}
         page = 1
-        while switch_by_id:
+        while switches or interval_section_ids or terminal_section_ids:
             result = self.trackside_query.list_rows(site, page=page, page_size=200)
             for item in result.items:
-                device = switch_by_id.get(item.switch_device_uuid)
                 if (
-                    device is None
-                    or item.lldp_match_status != "MATCHED"
+                    item.lldp_match_status != "MATCHED"
                     or item.ap_match_source not in {"LLDP_MAC", "LLDP_SWITCH_INTERFACE"}
                     or not item.ap_identity_entity_id
                 ):
                     continue
                 key = item.ap_identity_entity_id
-                if key in resources:
+                switch_id = item.switch_device_uuid
+                physical_candidates = switch_stations.get(switch_id, [])
+                assignment = assignments.get(key)
+                in_station = key not in resources and any(value[0] == node.uid for value in physical_candidates)
+                in_interval = (
+                    key not in interval_resources
+                    and bool(physical_candidates)
+                    and assignment is not None
+                    and assignment.area_type == "section"
+                    and (
+                        assignment.section_uid in interval_section_ids
+                        or (assignment.section_uid in terminal_section_ids and assignment.station_uid == node.uid)
+                    )
+                )
+                if not in_station and not in_interval:
                     continue
-                physical_candidates = switch_stations.get(device.device_uuid, [])
-                if not any(value[0] == node.uid for value in physical_candidates):
-                    continue
-                assignment = assignments.get(item.ap_identity_entity_id)
                 if len(physical_candidates) != 1:
                     physical_station_uid = ""
                     physical_station_id = ""
@@ -335,7 +441,7 @@ class RailInfrastructureApplicationService:
                     else:
                         affiliation_status = "confirmed"
                         affiliation_reason = ""
-                resources[key] = StationApResourceDTO(
+                resource = StationApResourceDTO(
                     row_id=item.row_id,
                     ap_identity_entity_id=item.ap_identity_entity_id,
                     ap_uuid=item.ap_uuid,
@@ -343,8 +449,8 @@ class RailInfrastructureApplicationService:
                     ap_mac=item.ap_mac,
                     serial_number=item.serial_number,
                     model=item.model,
-                    switch_device_uuid=device.device_uuid,
-                    switch_name=device.name or item.device_name,
+                    switch_device_uuid=switch_id,
+                    switch_name=switch_names[switch_id] or item.device_name,
                     interface_name=item.interface_name,
                     link_status=item.link_status,
                     recognition_status=item.recognition_status,
@@ -356,19 +462,19 @@ class RailInfrastructureApplicationService:
                     station_affiliation_reason=affiliation_reason,
                     assignment=assignment,
                 )
-                switch_counts[device.device_uuid] = switch_counts.get(device.device_uuid, 0) + 1
+                if in_station:
+                    resources[key] = resource
+                    switch_counts[switch_id] = switch_counts.get(switch_id, 0) + 1
+                if in_interval:
+                    interval_resources[key] = resource
             if page * result.page_size >= result.total:
                 break
             page += 1
-        aps = sorted(
-            resources.values(),
-            key=lambda item: (
-                item.switch_name.casefold(),
-                interface_sort_key(item.interface_name),
-                item.ap_name.casefold(),
-                item.ap_identity_entity_id,
-            ),
-        )
+        if include_interval_aps:
+            mileages = self._station_ap_mileages(site, set(resources) | set(interval_resources))
+            for resource in (*resources.values(), *interval_resources.values()):
+                resource.mileage = mileages.get(resource.ap_identity_entity_id)
+        aps = sorted(resources.values(), key=_station_ap_sort_key)
         work_scopes = {device.work_scope_status for device in node.devices if device.work_scope_status}
         station = node.station
         return StationWorkspaceDTO(
@@ -391,6 +497,7 @@ class RailInfrastructureApplicationService:
                 for device in switches
             ],
             aps=aps,
+            interval_aps=sorted(interval_resources.values(), key=_station_ap_sort_key),
             sections=node.sections,
             area_groups=_station_area_groups(node, aps),
         )

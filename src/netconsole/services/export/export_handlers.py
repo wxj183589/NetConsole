@@ -69,6 +69,7 @@ GENERIC_EXPORT_TASK_TYPES = {
     "vehicle_mr_history_xlsx",
     "ground_history_csv",
     "trackside_ap_base_xlsx",
+    "ap_design_xlsx",
     "trackside_ap_rename_commands",
     "field_diagnostic_bundle",
 }
@@ -141,6 +142,14 @@ def run_generic_export_handler(job: ExportJob, progress_callback: ProgressCallba
         row_count = export_vehicle_mr_history_xlsx(tmp_path, payload, progress_callback, should_cancel)
     elif job.job_type == "trackside_ap_base_xlsx":
         row_count = export_trackside_ap_base_xlsx_task(tmp_path, payload, progress_callback, should_cancel)
+    elif job.job_type == "ap_design_xlsx":
+        from netconsole.services.rail_transit.ap_design_workbook import write_design_workbook
+
+        data = payload["data"]
+        tmp_path.write_bytes(write_design_workbook(
+            data, project_name=payload["project_name"], layout=data["rules"].get("workbook_source"),
+        ))
+        row_count = len(data["points"])
     elif job.job_type == "trackside_ap_rename_commands":
         result = export_trackside_ap_rename_commands_task(tmp_path, payload, progress_callback, should_cancel)
         row_count = int(result.get("row_count") or 0)

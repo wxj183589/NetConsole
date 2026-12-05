@@ -71,9 +71,13 @@ flowchart LR
 
 线路和车站逻辑地图共用 `RailDualTrackMap`。正式中心里程与相邻站稳定区间完整时显示正式双线拓扑；资料不完整时只按已确认工程排序显示站序示意，部分正式区间使用实线、待确认关系使用虚线。示意关系不生成 `interval_uid`，不参与 AP 工程归属保存。下行线固定在上且箭头从右向左，上行线固定在下且箭头从左向右；排序字段不完整或冲突时显示站序待确认，不按 API 返回顺序或 AP 名称猜测。
 
+正线车站区间视图以当前车站为中间锚点，展示相邻车站或线路端点。上下行共享同一 `interval_uid` 的双向区间才能绘制正式 AP 分布。图内小里程在左、大里程在右，两条轨道共用横向滚动和按公里标排序的节点位置；节点间距为可读性留白，里程以节点标签为准。
+
+AP 的工程所属车站取自正式归属关系，可能与同一区间的其他 AP 不同。每条轨道在归属变化处划分边界，在线状态使用独立标记。里程通过稳定 AP Identity 关联到有效的基础 AP 记录。缺少有效公里标、方向、工程归属或区间的 AP 可从未上图清单打开详情。特殊工程区域也保留详情入口。
+
 ## API 与并发
 
-- `GET /api/rail-transit/infrastructure/stations/{station_uid}/workspace`
+- `GET /api/rail-transit/infrastructure/stations/{station_uid}/workspace` 可传 `include_interval_aps=true`，返回相邻正式区间的 AP 投影，保留原车站设备和区域统计口径。
 - `POST /api/rail-transit/infrastructure/ap-assignments/preview`
 - `POST /api/rail-transit/infrastructure/ap-assignments/apply`
 

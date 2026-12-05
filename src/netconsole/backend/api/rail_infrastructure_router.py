@@ -201,10 +201,11 @@ def station_workspace(
     request: Request,
     station_uid: str,
     site_id: str = Query(default="", max_length=100),
+    include_interval_aps: bool = Query(default=False),
 ):
     return _call(
         lambda: request.app.state.rail_infrastructure_application_service.station_workspace(
-            site_id, station_uid
+            site_id, station_uid, include_interval_aps=include_interval_aps
         )
     )
 

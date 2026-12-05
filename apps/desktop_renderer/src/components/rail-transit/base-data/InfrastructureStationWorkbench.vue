@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   ArrowDown, ArrowUp, Close, Connection, Edit, Guide, Link, Monitor,
   OfficeBuilding, Refresh, Search, Switch,
@@ -7,11 +7,17 @@ import {
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { InfrastructureNode, StationApResource, StationWorkspace, ApAreaType, ApDirection } from '../../../api/railInfrastructure'
 import { changeApAssignments, getStationWorkspace } from '../../../api/railInfrastructure'
+import { publishedDesignPoints, type PublishedDesignPoint } from '../../../api/railApDesignAssociation'
+import { isFeatureEnabled } from '../../../features'
+import { t } from '../../../i18n/runtime'
 import { relationshipHistory } from '../../../api/railRelationships'
 import type { RailRelationshipHistoryRecord } from '../../../types/railTransitBaseData'
 import { compareInterfaces } from './interfaceSort'
 import RailEngineeringIcon from './RailEngineeringIcon.vue'
+import RailApDesignAssociation from './RailApDesignAssociation.vue'
 import RailDualTrackMap from './RailDualTrackMap.vue'
+import StationDualTrackApLayout from './StationDualTrackApLayout.vue'
+import { apLinkOnline as online, buildStationDualTrackLayout, resolveStationTrackSides } from './stationDualTrackApPresentation'
 
 const props = defineProps<{
   siteId: string
@@ -19,13 +25,14 @@ const props = defineProps<{
   topologyNodes?: InfrastructureNode[]
   focusApId?: string
 }>()
-const emit = defineEmits<{ workspace: [value: StationWorkspace]; refresh: [] }>()
+const emit = defineEmits<{ workspace: [value: StationWorkspace]; refresh: []; station: [uid: string] }>()
 
 type ViewKey = 'overview' | 'device' | 'section'
 const view = ref<ViewKey>('device')
 const workspace = ref<StationWorkspace>()
 const loading = ref(false)
 const loadError = ref('')
+let workspaceRequest: AbortController | undefined
 const query = ref('')
 const switchFilter = ref('')
 const areaFilter = ref('')
@@ -34,7 +41,14 @@ const expandedSwitches = ref<string[]>([])
 const selectedIds = ref<string[]>([])
 const activeAp = ref<StationApResource>()
 const drawerOpen = ref(false)
-const drawerTab = ref<'base' | 'assignment' | 'history'>('base')
+const drawerTab = ref<'base' | 'assignment' | 'history' | 'design'>('base')
+const designs = ref<PublishedDesignPoint[]>([])
+const designDetails = ref<PublishedDesignPoint>()
+const designDialog = ref(false)
+const designRefresh = ref(0)
+const designLoadFailed = ref(false)
+const designEnabled = computed(() => isFeatureEnabled('module.rail_ap_design'))
+const designWritable = computed(() => isFeatureEnabled('capability.rail_ap_design.write'))
 const history = ref<RailRelationshipHistoryRecord[]>([])
 const historyLoading = ref(false)
 const editorOpen = ref(false)
@@ -53,9 +67,6 @@ const areaLabels: Record<string, string> = {
   unspecified: '区间未配置',
 }
 
-function online(ap: StationApResource): boolean {
-  return ['up', 'online', 'normal', '正常'].includes((ap.link_status || '').toLocaleLowerCase())
-}
 function hasAreaAssignment(ap: StationApResource): boolean {
   return Boolean(ap.assignment && ap.assignment.area_type !== 'unspecified')
 }
@@ -68,24 +79,36 @@ function assignmentAreaKey(ap: StationApResource): string {
   if (!assignment || assignment.area_type === 'unspecified' || assignment.station_uid !== workspace.value?.station_uid) return 'unassigned'
   return assignment.area_type === 'section' ? assignment.direction : assignment.area_type
 }
-const visibleAps = computed(() => {
+function filterAps(aps: StationApResource[], useEngineeringArea = false): StationApResource[] {
   const needle = query.value.trim().toLocaleLowerCase()
-  return [...(workspace.value?.aps || [])]
+  return aps
     .filter(ap => !switchFilter.value || ap.switch_device_uuid === switchFilter.value)
-    .filter(ap => !areaFilter.value || assignmentAreaKey(ap) === areaFilter.value)
+    .filter(ap => !areaFilter.value || (useEngineeringArea && ap.assignment
+      ? ap.assignment.area_type === 'section' ? ap.assignment.direction : ap.assignment.area_type
+      : assignmentAreaKey(ap)) === areaFilter.value)
     .filter(ap => !directionFilter.value || ap.assignment?.direction === directionFilter.value)
     .filter(ap => !needle || `${ap.ap_name} ${ap.ap_mac} ${ap.interface_name}`.toLocaleLowerCase().includes(needle))
+}
+const visibleAps = computed(() => filterAps(workspace.value?.aps || [])
     .sort((left, right) => left.switch_name.localeCompare(right.switch_name) || compareInterfaces(left.interface_name, right.interface_name))
-})
+)
 const switchGroups = computed(() => (workspace.value?.switches || []).map(item => ({
   ...item,
   aps: visibleAps.value.filter(ap => ap.switch_device_uuid === item.device_uuid),
 })).filter(item => !switchFilter.value || item.device_uuid === switchFilter.value))
-const areaGroups = computed(() => (workspace.value?.area_groups || []).map(group => ({
-  ...group,
-  aps: visibleAps.value.filter(ap => assignmentAreaKey(ap) === group.key),
-  sections: (workspace.value?.sections || []).filter(section => group.section_uids.includes(section.id)),
-})))
+const areaGroups = computed(() => workspace.value?.area_groups || [])
+const topology = computed(() => [
+  ...(props.topologyNodes || []).filter(item => item.uid !== props.node.uid),
+  { ...props.node, sections: workspace.value?.sections.length ? workspace.value.sections : props.node.sections },
+])
+const trackSides = computed(() => resolveStationTrackSides(topology.value, props.node))
+const trackLayout = computed(() => buildStationDualTrackLayout(
+  topology.value, props.node, trackSides.value,
+  filterAps(workspace.value?.aps || [], true),
+  filterAps(workspace.value?.interval_aps || [], true),
+  designs.value.filter(item => (!directionFilter.value || item.point.direction === directionFilter.value)
+    && (!query.value.trim() || item.point.code.toLocaleLowerCase().includes(query.value.trim().toLocaleLowerCase()))),
+))
 const selectedAps = computed(() => (workspace.value?.aps || []).filter(ap => selectedIds.value.includes(ap.ap_identity_entity_id)))
 const directionOptions = computed(() => {
   const directions = new Set((workspace.value?.area_groups || []).map(group => group.direction))
@@ -107,17 +130,21 @@ const editorSections = computed(() => (editorWorkspace.value?.sections || []).fi
 }))
 
 async function load(): Promise<void> {
+  workspaceRequest?.abort()
   const controller = new AbortController()
+  workspaceRequest = controller
   loading.value = true
   loadError.value = ''
   try {
-    workspace.value = await getStationWorkspace(props.siteId, props.node.uid, controller.signal)
-    expandedSwitches.value = workspace.value.switches.map(item => item.device_uuid)
-    emit('workspace', workspace.value)
+    const response = await getStationWorkspace(props.siteId, props.node.uid, controller.signal, view.value === 'section')
+    if (controller.signal.aborted) return
+    workspace.value = response
+    expandedSwitches.value = response.switches.map(item => item.device_uuid)
+    emit('workspace', response)
   } catch (error) {
-    loadError.value = error instanceof Error ? error.message : '正线车站工作区加载失败'
+    if (!controller.signal.aborted) loadError.value = error instanceof Error ? error.message : '正线车站工作区加载失败'
   } finally {
-    loading.value = false
+    if (!controller.signal.aborted) loading.value = false
   }
 }
 async function selectAp(ap: StationApResource): Promise<void> {
@@ -203,13 +230,40 @@ function updateAreaType(value: string | number | boolean | undefined): void {
   setAreaType(String(value || 'unspecified') as ApAreaType)
 }
 
-watch(() => props.node.uid, load)
+watch([() => props.siteId, () => props.node.uid], () => {
+  workspace.value = undefined
+  switchFilter.value = ''
+  areaFilter.value = ''
+  directionFilter.value = ''
+  selectedIds.value = []
+  activeAp.value = undefined
+  drawerOpen.value = false
+  void load()
+}, { immediate: true })
+
+watch(view, selected => { if (selected === 'section') void load() })
+
+watch([() => props.siteId, () => props.node.uid, view, designEnabled, designRefresh], async ([site, uid, selected, enabled], _, onCleanup) => {
+  designs.value = []
+  designLoadFailed.value = false
+  designDialog.value = false
+  if (!enabled || selected !== 'section') return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  try {
+    const points = await publishedDesignPoints(site, uid, controller.signal)
+    if (!controller.signal.aborted) designs.value = points
+  } catch {
+    if (!controller.signal.aborted) designLoadFailed.value = true
+  }
+}, { immediate: true })
+
+onBeforeUnmount(() => workspaceRequest?.abort())
 watch(() => props.focusApId, id => {
   const ap = workspace.value?.aps.find(item => item.ap_identity_entity_id === id || item.row_id === id)
   if (ap) void selectAp(ap)
 })
 watch(drawerTab, value => { if (value === 'history') void loadHistory() })
-onMounted(load)
 </script>
 
 <template>
@@ -275,12 +329,19 @@ onMounted(load)
       </section>
 
       <section v-else class="section-view">
-        <article v-for="group in areaGroups" :key="group.key" class="section-group">
-          <header><span><el-icon><ArrowUp v-if="group.key==='up'" /><ArrowDown v-else-if="group.key==='down'" /><Link v-else /></el-icon><strong>{{ group.label }}</strong></span><el-tag>{{ group.aps.length }} 台 AP</el-tag></header>
-          <div v-if="group.aps.length" class="section-aps"><button v-for="ap in group.aps" :key="ap.row_id" type="button" @click="selectAp(ap)"><strong>{{ ap.ap_name }}</strong><span>{{ ap.assignment?.section_name }}</span><span>{{ ap.switch_name }} / {{ ap.interface_name || '未知端口' }}</span><span :class="online(ap) ? 'online' : 'offline'">{{ online(ap) ? '在线' : (ap.link_status || '未知') }}</span></button></div>
-          <el-empty v-else :description="group.sections.length ? '当前区域暂无归属 AP' : '尚未配置正式区间'" :image-size="44" />
-        </article>
+        <p v-if="designLoadFailed" role="status">{{ t('railApDesign.track.loadFailed', '已发布设计点位暂不可用') }}</p>
+        <StationDualTrackApLayout :key="node.uid" :model="trackLayout" :selected-ap-id="activeAp?.row_id"
+          @ap="selectAp" @station="emit('station', $event)"
+          @design="designDetails = $event; designDialog = true" />
       </section>
+      <el-dialog v-if="designDetails" v-model="designDialog" :title="designDetails.point.code" width="420px" append-to-body>
+        <dl class="detail-list">
+          <div><dt>{{ t('railApDesign.track.version', '设计版本') }}</dt><dd>V{{ designDetails.version_number }}</dd></div>
+          <div><dt>{{ t('station_dual_track.owner', '归属车站') }}</dt><dd>{{ designDetails.owner_station_name || '—' }}</dd></div>
+          <div><dt>{{ t('station_dual_track.mileage', '公里标') }}</dt><dd>{{ designDetails.point.mileage_m ?? designDetails.point.location ?? '—' }}</dd></div>
+          <div><dt>{{ t('railApDesign.track.design', '设计点位') }}</dt><dd>{{ designDetails.association?.review_required ? t('railApDesign.association.review', '关联待复核') : designDetails.association ? t('railApDesign.track.linked', '已关联') : t('railApDesign.association.none', '未关联设计点位') }}</dd></div>
+        </dl>
+      </el-dialog>
 
       <footer v-if="activeAp" class="path-bar">
         <span class="path-ap"><RailEngineeringIcon /><strong>{{ activeAp.ap_name || '身份未确认' }}</strong><el-tag :type="online(activeAp)?'success':'info'">{{ online(activeAp)?'在线':'未知' }}</el-tag></span>
@@ -290,9 +351,13 @@ onMounted(load)
 
       <el-drawer v-model="drawerOpen" class="ap-detail-drawer" :size="340" append-to-body destroy-on-close>
         <template #header><h3><RailEngineeringIcon />AP 详情</h3></template>
-        <nav class="drawer-tabs"><button :class="{active:drawerTab==='base'}" @click="drawerTab='base'">基本信息</button><button :class="{active:drawerTab==='assignment'}" @click="drawerTab='assignment'">工程归属</button><button :class="{active:drawerTab==='history'}" @click="drawerTab='history'">变更历史</button></nav>
+        <nav class="drawer-tabs"><button :class="{active:drawerTab==='base'}" @click="drawerTab='base'">基本信息</button><button :class="{active:drawerTab==='assignment'}" @click="drawerTab='assignment'">工程归属</button><button :class="{active:drawerTab==='history'}" @click="drawerTab='history'">变更历史</button>
+          <button v-if="designEnabled" :class="{active:drawerTab==='design'}" @click="drawerTab='design'">{{ t('railApDesign.association.title', '设计关联') }}</button>
+        </nav>
         <dl v-if="activeAp && drawerTab==='base'" class="detail-list"><div><dt>AP 名称</dt><dd>{{ activeAp.ap_name || '身份未确认' }}</dd></div><div><dt>MAC 地址</dt><dd>{{ activeAp.ap_mac || '—' }}</dd></div><div><dt>序列号</dt><dd>{{ activeAp.serial_number || '—' }}</dd></div><div><dt>设备型号</dt><dd>{{ activeAp.model || '—' }}</dd></div><div><dt>在线状态</dt><dd :class="online(activeAp)?'online':'offline'">{{ online(activeAp)?'在线':activeAp.link_status||'未知' }}</dd></div><div><dt>接入交换机</dt><dd>{{ activeAp.switch_name }}</dd></div><div><dt>物理端口</dt><dd>{{ activeAp.interface_name || '未知端口' }}</dd></div></dl>
         <dl v-else-if="activeAp && drawerTab==='assignment'" class="detail-list"><div><dt>物理站点</dt><dd :class="{ conflict: activeAp.station_affiliation_status === 'conflict' }">{{ physicalStationLabel(activeAp) }}</dd></div><div><dt>归属依据</dt><dd>{{ activeAp.physical_station_source === 'switch_lldp_exact' ? '组织交换机 + 精确 LLDP' : '待确认' }}</dd></div><div><dt>方向</dt><dd>{{ directionLabels[activeAp.assignment?.direction || 'unspecified'] }}</dd></div><div><dt>区间</dt><dd>{{ activeAp.assignment?.section_name || '尚未配置' }}</dd></div><div><dt>区域类型</dt><dd>{{ areaLabels[activeAp.assignment?.area_type || 'unspecified'] }}</dd></div><div><dt>更新时间</dt><dd>{{ activeAp.assignment?.updated_at || '—' }}</dd></div></dl>
+        <RailApDesignAssociation v-else-if="activeAp && drawerTab==='design'" :site-id="siteId" :station-uid="node.uid"
+          :ap="activeAp" :writable="designWritable" @changed="designRefresh++" />
         <div v-else class="history-panel"><el-skeleton v-if="historyLoading" :rows="5" animated /><ul v-else-if="history.length"><li v-for="item in history" :key="item.event_id"><strong>{{ item.action }}</strong><p>{{ item.reason }}</p><time>{{ item.changed_at }}</time></li></ul><el-empty v-else description="暂无归属变更记录" /></div>
         <template #footer><el-button v-if="activeAp && workspace.writable && activeAp.station_affiliation_status === 'confirmed'" type="primary" :icon="Edit" @click="openEditor([activeAp])">编辑工程区域</el-button><el-button :icon="Close" @click="drawerOpen=false">关闭</el-button></template>
       </el-drawer>
@@ -313,8 +378,8 @@ onMounted(load)
 
 <style scoped>
 .station-workbench{display:flex;flex:1;flex-direction:column;min-width:0;min-height:0;gap:10px;overflow:hidden;color:var(--nc-text-primary)}
-.station-header,.station-summary-grid,.resource-toolbar,.path-bar{flex:none}.station-header{display:flex;align-items:center;justify-content:space-between;gap:12px}.station-identity{display:flex;align-items:center;min-width:0;gap:10px}.station-identity h2,.station-identity p{margin:0}.station-identity h2{font-size:25px}.station-identity p{margin-top:4px;color:var(--nc-text-secondary);font-size:12px}.station-icon{display:grid;width:54px;height:54px;place-items:center;color:var(--el-color-primary-light-9);background:var(--el-color-primary);border-radius:9px;font-size:30px}.station-summary-grid{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:10px}.direction-rule,.switch-map{border:1px solid var(--nc-border);border-radius:8px;background:color-mix(in srgb,var(--nc-bg-panel) 92%,var(--el-color-primary) 8%)}.direction-rule{display:flex;align-items:center;align-self:start;gap:9px;min-height:40px;padding:0 14px;color:var(--el-color-primary-light-3);background:color-mix(in srgb,var(--nc-bg-panel) 82%,var(--el-color-primary) 18%)}.direction-rule.warning{color:var(--el-color-warning)}.switch-map{grid-row:span 2;padding:12px}.switch-map h3{display:flex;align-items:center;gap:7px;margin:0 0 9px;font-size:14px}.switch-map button{display:flex;width:100%;align-items:center;justify-content:space-between;padding:9px 8px;color:inherit;background:transparent;border:0;border-top:1px solid var(--nc-divider);cursor:pointer}.switch-map button span{display:flex;align-items:center;gap:8px}.switch-map button b{font-weight:500}.switch-map p{color:var(--nc-text-secondary);font-size:12px}.view-tabs{display:flex;flex:none;border-bottom:1px solid var(--nc-border)}.view-tabs button,.drawer-tabs button{padding:10px 18px;color:var(--nc-text-secondary);background:transparent;border:0;border-bottom:2px solid transparent;cursor:pointer}.view-tabs button.active,.drawer-tabs button.active{color:var(--el-color-primary);border-bottom-color:var(--el-color-primary);background:var(--el-color-primary-light-9)}.resource-toolbar{display:grid;grid-template-columns:150px 150px 150px minmax(220px,1fr) auto;gap:8px}.device-view,.section-view,.overview-view{flex:1;min-height:0;overflow:auto;border:1px solid var(--nc-border);border-radius:8px;background:var(--nc-bg-panel)}.resource-table{display:grid;grid-template-columns:32px minmax(170px,1.3fr) minmax(130px,1fr) minmax(100px,.9fr) 70px minmax(140px,1.2fr) 84px 74px;align-items:center;gap:8px}.table-head{position:sticky;z-index:1;top:0;min-height:42px;padding:0 14px;color:var(--nc-text-secondary);background:var(--nc-bg-panel);border-bottom:1px solid var(--nc-border);font-size:12px}.switch-row{display:flex;width:100%;align-items:center;gap:8px;padding:11px 17px;color:inherit;background:var(--el-color-primary-light-9);border:0;border-bottom:1px solid var(--nc-divider);cursor:pointer}.ap-row{width:100%;min-height:42px;padding:0 14px;color:inherit;text-align:left;background:transparent;border:0;border-bottom:1px solid var(--nc-divider);cursor:pointer}.ap-row:hover,.ap-row.selected{background:var(--el-color-primary-light-9)}.ap-row>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ap-row>span:nth-child(2){display:flex;align-items:center;gap:7px}.online{color:var(--el-color-success)}.offline{color:var(--nc-text-secondary)}.online i,.offline i{display:inline-block;width:7px;height:7px;margin-right:6px;background:currentColor;border-radius:50%}.empty-row{padding:16px;color:var(--nc-text-secondary);text-align:center}.section-view{display:grid;grid-template-columns:repeat(2,minmax(280px,1fr));gap:10px;padding:10px}.section-group{min-height:190px;border:1px solid var(--nc-border);border-radius:7px;overflow:hidden}.section-group>header{display:flex;align-items:center;justify-content:space-between;padding:10px 12px;background:var(--nc-bg-page)}.section-group>header span{display:flex;align-items:center;gap:8px}.section-aps{display:grid}.section-aps button{display:grid;grid-template-columns:minmax(110px,1fr) minmax(150px,1.2fr) minmax(150px,1fr) 58px;gap:10px;padding:10px 12px;color:inherit;text-align:left;background:transparent;border:0;border-top:1px solid var(--nc-divider);cursor:pointer}.area-cards,.overview-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;padding:12px}.area-cards article,.overview-facts article{display:flex;align-items:center;gap:12px;min-height:86px;padding:15px;background:var(--nc-bg-page);border:1px solid var(--nc-border);border-radius:7px}.area-cards .el-icon{color:var(--el-color-primary);font-size:25px}.area-cards article div,.overview-facts article{display:grid}.area-cards strong,.overview-facts strong{font-size:25px}.area-cards span,.overview-facts span{color:var(--nc-text-secondary)}.path-bar{display:grid;grid-template-columns:210px minmax(0,1fr);gap:5px 16px;padding:11px 14px;border:1px solid var(--nc-border);border-radius:8px;background:var(--nc-bg-panel);font-size:12px}.path-ap{grid-row:span 2;display:flex;align-items:center;gap:9px;font-size:15px}.path-ap .el-icon{color:var(--el-color-primary);font-size:28px}.drawer-tabs{display:flex;border-bottom:1px solid var(--nc-border)}.detail-list{display:grid;margin:16px 0}.detail-list div{display:grid;grid-template-columns:96px minmax(0,1fr);gap:8px;padding:10px 0;border-bottom:1px solid var(--nc-divider)}.detail-list dt{color:var(--nc-text-secondary)}.detail-list dd{margin:0;overflow-wrap:anywhere}.history-panel ul{display:grid;gap:10px;padding:0;list-style:none}.history-panel li{padding:10px;border-left:2px solid var(--el-color-primary);background:var(--nc-bg-page)}.history-panel p{margin:4px 0;color:var(--nc-text-secondary)}.history-panel time{color:var(--nc-text-secondary);font-size:12px}.assignment-form{margin-top:18px}.assignment-form .el-select{width:100%}
+.station-header,.station-summary-grid,.resource-toolbar,.path-bar{flex:none}.station-header{display:flex;align-items:center;justify-content:space-between;gap:12px}.station-identity{display:flex;align-items:center;min-width:0;gap:10px}.station-identity h2,.station-identity p{margin:0}.station-identity h2{font-size:25px}.station-identity p{margin-top:4px;color:var(--nc-text-secondary);font-size:12px}.station-icon{display:grid;width:54px;height:54px;place-items:center;color:var(--el-color-primary-light-9);background:var(--el-color-primary);border-radius:9px;font-size:30px}.station-summary-grid{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:10px}.direction-rule,.switch-map{border:1px solid var(--nc-border);border-radius:8px;background:color-mix(in srgb,var(--nc-bg-panel) 92%,var(--el-color-primary) 8%)}.direction-rule{display:flex;align-items:center;align-self:start;gap:9px;min-height:40px;padding:0 14px;color:var(--el-color-primary-light-3);background:color-mix(in srgb,var(--nc-bg-panel) 82%,var(--el-color-primary) 18%)}.direction-rule.warning{color:var(--el-color-warning)}.switch-map{grid-row:span 2;padding:12px}.switch-map h3{display:flex;align-items:center;gap:7px;margin:0 0 9px;font-size:14px}.switch-map button{display:flex;width:100%;align-items:center;justify-content:space-between;padding:9px 8px;color:inherit;background:transparent;border:0;border-top:1px solid var(--nc-divider);cursor:pointer}.switch-map button span{display:flex;align-items:center;gap:8px}.switch-map button b{font-weight:500}.switch-map p{color:var(--nc-text-secondary);font-size:12px}.view-tabs{display:flex;flex:none;border-bottom:1px solid var(--nc-border)}.view-tabs button,.drawer-tabs button{padding:10px 18px;color:var(--nc-text-secondary);background:transparent;border:0;border-bottom:2px solid transparent;cursor:pointer}.view-tabs button.active,.drawer-tabs button.active{color:var(--el-color-primary);border-bottom-color:var(--el-color-primary);background:var(--el-color-primary-light-9)}.resource-toolbar{display:grid;grid-template-columns:150px 150px 150px minmax(220px,1fr) auto;gap:8px}.device-view,.section-view,.overview-view{flex:1;min-height:0;overflow:auto;border:1px solid var(--nc-border);border-radius:8px;background:var(--nc-bg-panel)}.resource-table{display:grid;grid-template-columns:32px minmax(170px,1.3fr) minmax(130px,1fr) minmax(100px,.9fr) 70px minmax(140px,1.2fr) 84px 74px;align-items:center;gap:8px}.table-head{position:sticky;z-index:1;top:0;min-height:42px;padding:0 14px;color:var(--nc-text-secondary);background:var(--nc-bg-panel);border-bottom:1px solid var(--nc-border);font-size:12px}.switch-row{display:flex;width:100%;align-items:center;gap:8px;padding:11px 17px;color:inherit;background:var(--el-color-primary-light-9);border:0;border-bottom:1px solid var(--nc-divider);cursor:pointer}.ap-row{width:100%;min-height:42px;padding:0 14px;color:inherit;text-align:left;background:transparent;border:0;border-bottom:1px solid var(--nc-divider);cursor:pointer}.ap-row:hover,.ap-row.selected{background:var(--el-color-primary-light-9)}.ap-row>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ap-row>span:nth-child(2){display:flex;align-items:center;gap:7px}.online{color:var(--el-color-success)}.offline{color:var(--nc-text-secondary)}.online i,.offline i{display:inline-block;width:7px;height:7px;margin-right:6px;background:currentColor;border-radius:50%}.empty-row{padding:16px;color:var(--nc-text-secondary);text-align:center}.section-view{padding:10px}.area-cards,.overview-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;padding:12px}.area-cards article,.overview-facts article{display:flex;align-items:center;gap:12px;min-height:86px;padding:15px;background:var(--nc-bg-page);border:1px solid var(--nc-border);border-radius:7px}.area-cards .el-icon{color:var(--el-color-primary);font-size:25px}.area-cards article div,.overview-facts article{display:grid}.area-cards strong,.overview-facts strong{font-size:25px}.area-cards span,.overview-facts span{color:var(--nc-text-secondary)}.path-bar{display:grid;grid-template-columns:210px minmax(0,1fr);gap:5px 16px;padding:11px 14px;border:1px solid var(--nc-border);border-radius:8px;background:var(--nc-bg-panel);font-size:12px}.path-ap{grid-row:span 2;display:flex;align-items:center;gap:9px;font-size:15px}.path-ap .el-icon{color:var(--el-color-primary);font-size:28px}.drawer-tabs{display:flex;border-bottom:1px solid var(--nc-border)}.detail-list{display:grid;margin:16px 0}.detail-list div{display:grid;grid-template-columns:96px minmax(0,1fr);gap:8px;padding:10px 0;border-bottom:1px solid var(--nc-divider)}.detail-list dt{color:var(--nc-text-secondary)}.detail-list dd{margin:0;overflow-wrap:anywhere}.history-panel ul{display:grid;gap:10px;padding:0;list-style:none}.history-panel li{padding:10px;border-left:2px solid var(--el-color-primary);background:var(--nc-bg-page)}.history-panel p{margin:4px 0;color:var(--nc-text-secondary)}.history-panel time{color:var(--nc-text-secondary);font-size:12px}.assignment-form{margin-top:18px}.assignment-form .el-select{width:100%}
 .conflict{color:var(--el-color-warning)}
 @media(max-width:1350px){.station-summary-grid{grid-template-columns:1fr}.switch-map{display:none}.resource-table{grid-template-columns:28px minmax(150px,1.3fr) minmax(120px,1fr) minmax(90px,.8fr) 65px minmax(120px,1fr) 76px 65px}.station-identity p{display:none}.resource-toolbar{grid-template-columns:repeat(3,130px) minmax(180px,1fr) auto}}
-@media(max-width:1050px){.resource-table{grid-template-columns:28px minmax(140px,1fr) minmax(110px,1fr) 70px 72px}.resource-table>:nth-child(4),.resource-table>:nth-child(6),.resource-table>:nth-child(7){display:none}.section-view{grid-template-columns:1fr}.path-bar{grid-template-columns:1fr}.path-ap{grid-row:auto}.station-identity .el-tag{display:none}}
+@media(max-width:1050px){.resource-table{grid-template-columns:28px minmax(140px,1fr) minmax(110px,1fr) 70px 72px}.resource-table>:nth-child(4),.resource-table>:nth-child(6),.resource-table>:nth-child(7){display:none}.path-bar{grid-template-columns:1fr}.path-ap{grid-row:auto}.station-identity .el-tag{display:none}}
 </style>

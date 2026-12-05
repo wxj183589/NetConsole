@@ -61,7 +61,7 @@ describe('Infrastructure workbench', () => {
     await wrapper.get('input[type=search]').setValue('旧东站')
     await wrapper.get('.organization .tree-node').trigger('click')
     await flushPromises()
-    expect(api.getStationWorkspace).toHaveBeenCalledWith('demo', 'station-1', expect.any(AbortSignal))
+    expect(api.getStationWorkspace).toHaveBeenCalledWith('demo', 'station-1', expect.any(AbortSignal), false)
     expect(wrapper.text()).toContain('大道站')
     expect(wrapper.text()).toContain('方向规则')
     expect(wrapper.find('.context-panel').exists()).toBe(false)

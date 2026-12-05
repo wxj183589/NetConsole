@@ -4,6 +4,8 @@ import { railRelationshipsEn } from './railRelationships'
 import { meshBusinessEn } from './meshBusinessLabels'
 import { groundUnattendedEn } from './groundUnattended'
 import { consoleEn } from './console'
+import { stationDualTrackApLayoutEn } from './stationDualTrackApLayout'
+import { railApDesignEn } from './railApDesign'
 import type { SystemLanguage } from '../types/systemSettings'
 
 const locale = ref<SystemLanguage>('zh_CN')
@@ -183,6 +185,7 @@ const en: Record<string, string> = {
   'device_archive.manage': 'Manage devices',
   'device_archive.engineering': 'Organization',
   'nav.rail.base-data': 'Base data',
+  'nav.rail.ap-design': 'AP Placement Design',
   'infrastructure.site_error': 'Active site query failed',
   'infrastructure.no_site': 'Select a site',
   'base_data.title': 'Rail transit base data',
@@ -191,6 +194,8 @@ const en: Record<string, string> = {
   ...railRelationshipsEn,
   ...groundUnattendedEn,
   ...consoleEn,
+  ...stationDualTrackApLayoutEn,
+  ...railApDesignEn,
   ...meshBusinessEn,
   'trackside_ap.import.mainline_rows': 'Mainline',
   'trackside_ap.import.depot_rows': 'Depot',

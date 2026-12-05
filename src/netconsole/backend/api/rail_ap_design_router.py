@@ -1,0 +1,132 @@
+"""Feature-gated AP design and explicit actual AP association endpoints."""
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from starlette.concurrency import run_in_threadpool
+
+from netconsole.application.rail_transit.ap_design_application_service import (
+    DesignApplicationError,
+    RailApDesignApplicationService,
+    run_design_operation,
+)
+from netconsole.backend.api.feature_access import require_feature
+from netconsole.models.api.rail_ap_design import (
+    DesignAssociationHistory,
+    DesignAssociationRequest,
+    DesignProjectCreate,
+    DesignProjects,
+    DesignPublish,
+    DesignPublishPreview,
+    DesignRevision,
+    DesignSave,
+    DesignVersionCreate,
+    DesignWorkspace,
+    PublishedDesignPoints,
+)
+
+router = APIRouter(
+    prefix="/rail-transit/ap-design",
+    tags=["rail-ap-design"],
+    dependencies=[Depends(require_feature("module.rail_ap_design"))],
+)
+_write = [Depends(require_feature("capability.rail_ap_design.write"))]
+_version = "/projects/{project_id}/versions/{version_id}"
+SiteId = Annotated[str, Query(min_length=1, max_length=100)]
+
+
+def _service(request: Request) -> RailApDesignApplicationService:
+    return request.app.state.rail_ap_design_application_service
+
+
+def _call(callback):
+    try:
+        return run_design_operation(callback)
+    except DesignApplicationError as error:
+        raise HTTPException(error.status, detail={"code": error.code, "message": str(error)}) from error
+
+
+@router.get("/projects", response_model=DesignProjects)
+def list_projects(request: Request, site_id: SiteId):
+    return _call(lambda: _service(request).list_projects(site_id))
+
+
+@router.post("/projects", response_model=DesignWorkspace, dependencies=_write)
+def create_project(request: Request, payload: DesignProjectCreate, site_id: SiteId):
+    return _call(lambda: _service(request).create_project(site_id, payload))
+
+
+@router.get("/projects/{project_id}", response_model=DesignWorkspace)
+def get_project(request: Request, project_id: str, site_id: SiteId, version_id: str = ""):
+    return _call(lambda: _service(request).workspace(site_id, project_id, version_id))
+
+
+@router.post("/projects/{project_id}/versions", response_model=DesignWorkspace, dependencies=_write)
+def create_version(request: Request, project_id: str, payload: DesignVersionCreate, site_id: SiteId):
+    return _call(lambda: _service(request).create_version(site_id, project_id, payload.base_version_id))
+
+
+@router.put(_version, response_model=DesignWorkspace, dependencies=_write)
+def save_version(request: Request, project_id: str, version_id: str, payload: DesignSave, site_id: SiteId):
+    return _call(lambda: _service(request).save(site_id, project_id, version_id, payload))
+
+
+@router.post(f"{_version}/generate-preview")
+def generate_preview(request: Request, project_id: str, version_id: str, payload: DesignSave, site_id: SiteId):
+    return _call(lambda: _service(request).generate_preview(site_id, project_id, version_id, payload))
+
+
+@router.post(f"{_version}/publish-preview", response_model=DesignPublishPreview)
+def publish_preview(request: Request, project_id: str, version_id: str, payload: DesignRevision, site_id: SiteId):
+    return _call(lambda: _service(request).publish_preview(site_id, project_id, version_id, payload.revision))
+
+
+@router.post(f"{_version}/publish", response_model=DesignWorkspace, dependencies=_write)
+def publish_version(request: Request, project_id: str, version_id: str, payload: DesignPublish, site_id: SiteId):
+    return _call(lambda: _service(request).publish(site_id, project_id, version_id, payload))
+
+
+@router.post("/projects/{project_id}/workbook-preview")
+async def workbook_preview(request: Request, project_id: str, site_id: SiteId, file: UploadFile = File(...)):
+    from netconsole.services.rail_transit.ap_design_workbook import read_design_workbook
+
+    await run_in_threadpool(_call, lambda: _service(request).workspace(site_id, project_id))
+    limit = 16 * 1024 * 1024
+    content = await file.read(limit + 1)
+    if len(content) > limit:
+        raise HTTPException(413, detail="AP 布点设计工作簿超过 16 MiB")
+    try:
+        result = await run_in_threadpool(read_design_workbook, content, identity_scope=project_id)
+    except ValueError as error:
+        raise HTTPException(422, detail=str(error)) from error
+    result["data"]["rules"]["workbook_source"] = result["layout"]
+    return result
+
+
+@router.post(f"{_version}/export")
+def export_workbook(request: Request, project_id: str, version_id: str, site_id: SiteId):
+    workspace = _call(lambda: _service(request).workspace(site_id, project_id, version_id))
+    return _call(lambda: request.app.state.rail_transit_web_application_service.start_ap_design_export(
+        site_id, workspace.project.name, workspace.version.number, workspace.version.data.model_dump(mode="json"),
+    ))
+
+
+@router.get("/published-points", response_model=PublishedDesignPoints)
+def published_points(
+    request: Request,
+    site_id: SiteId,
+    station_uid: str = Query(default="", max_length=160),
+    point_id: str = Query(default="", max_length=80),
+    interval_id: Annotated[list[str] | None, Query(max_length=8)] = None,
+):
+    return _call(lambda: _service(request).published_points(site_id, station_uid, tuple(interval_id or ()), point_id))
+
+
+@router.get("/associations/{ap_uuid}", response_model=DesignAssociationHistory)
+def association_history(request: Request, ap_uuid: str, site_id: SiteId):
+    return _call(lambda: _service(request).association_history(site_id, ap_uuid))
+
+
+@router.post("/associations/{ap_uuid}", response_model=DesignAssociationHistory, dependencies=_write)
+def change_association(request: Request, ap_uuid: str, payload: DesignAssociationRequest, site_id: SiteId):
+    return _call(lambda: _service(request).change_association(site_id, ap_uuid, payload))

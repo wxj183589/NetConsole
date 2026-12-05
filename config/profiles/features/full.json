@@ -470,6 +470,12 @@
       "client_package": true,
       "internal_only": false
     },
+    "module.rail_ap_design": {
+      "visible": true,
+      "enabled": true,
+      "client_package": true,
+      "internal_only": false
+    },
     "module.mesh_analysis": {
       "visible": true,
       "enabled": true,
@@ -627,6 +633,12 @@
       "internal_only": false
     },
     "capability.rail_base_data.write": {
+      "visible": true,
+      "enabled": true,
+      "client_package": true,
+      "internal_only": false
+    },
+    "capability.rail_ap_design.write": {
       "visible": true,
       "enabled": true,
       "client_package": true,

@@ -44,10 +44,12 @@ def test_ac_persist_auto_ap_commands_include_save_force_only_in_action_profile()
         "display wlan ap all radio type",
     )
     assert profile.fit_ap_detail_commands[4] == "display wlan ap all radio verbose filter bbssid"
+    assert "display wlan ap-group" in profile.fit_ap_resource_commands
+    assert "display wlan ap-group" not in profile.fit_ap_detail_commands
     assert profile.fit_ap_detail_commands == tuple(
         command
         for command in profile.fit_ap_resource_commands
-        if command != "display wlan ap unauthenticated"
+        if command not in {"display wlan ap unauthenticated", "display wlan ap-group"}
     )
 
 

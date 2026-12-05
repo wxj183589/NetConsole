@@ -5,11 +5,13 @@ from netconsole.core.database import Database
 from netconsole.models.api.rail_infrastructure import InfrastructureDTO, InfrastructureDeviceDTO, InfrastructureNodeDTO
 from netconsole.models.api.rail_transit_base_data import SectionDTO, StationDTO
 from netconsole.models.api.trackside_ap_business import TracksideApBusinessPageDTO, TracksideApBusinessRowDTO
+from netconsole.services.ap_identity.query_service import ApIdentityQueryService
+from netconsole.services.rail_transit.base_data_query_service import RailTransitBaseDataQueryService
 
 
 class _BaseQuery:
     def __init__(self, db_path, snapshot):
-        self.paths = SimpleNamespace(site_db_path=lambda _site: db_path)
+        self.paths = SimpleNamespace(site_db_path=lambda _site: db_path, site_dir=lambda _site: db_path.parent)
         self.snapshot = snapshot
 
     def current_site_id(self):
@@ -17,6 +19,9 @@ class _BaseQuery:
 
     def infrastructure(self, _site):
         return self.snapshot.model_copy(deep=True)
+
+    def list_ap_location_items(self, site):
+        return RailTransitBaseDataQueryService(self.paths).list_ap_location_items(site)
 
 
 class _TracksideQuery:
@@ -37,7 +42,15 @@ def test_station_workspace_uses_exact_switch_scope_and_natural_port_order(tmp_pa
     Database(db_path).initialize()
     with Database(db_path).connect() as conn:
         conn.execute("INSERT INTO rail_infra_node VALUES ('station-a','station','0101','车站A')")
+        conn.executemany(
+            """INSERT INTO ap_extension_points
+            (id, site_id, belong_type, station_id, ap_name, ap_mac_norm, mileage_text, created_at, updated_at)
+            VALUES (?, 'demo', 'station', 'base-a', '同名AP', ?, ?, '2026-01-01', '2026-01-01')""",
+            [(10, "000000000010", "ZDK1+020.5"), (2, "000000000002", "无效公里标")],
+        )
         conn.commit()
+    identity = ApIdentityQueryService(Database(db_path))
+    identity.rebuild_index("fixture")
     section = SectionDTO(
         id="section-up", name="A-B 上行区间", source_kind="manual",
         start_node_uid="station-a", end_node_uid="station-b", direction_role="increasing",
@@ -58,8 +71,8 @@ def test_station_workspace_uses_exact_switch_scope_and_natural_port_order(tmp_pa
     )
     rows = [
         TracksideApBusinessRowDTO(
-            row_id=f"row-{port}", ap_identity_entity_id=f"identity-{port}", ap_uuid=f"ap-{port}",
-            ap_name=f"AP-{port}", ap_mac=f"0000-0000-00{port}", switch_device_uuid="switch-a",
+            row_id=f"row-{port}", ap_identity_entity_id=f"base:{port}", ap_uuid=f"ap-{port}",
+            ap_name="同名AP", ap_mac=f"0000-0000-{port:04d}", switch_device_uuid="switch-a",
             device_name="SW-01", interface_name=f"GE1/0/{port}", link_status="UP",
             recognition_status="identified", lldp_match_status="MATCHED",
             ap_match_source="LLDP_MAC",
@@ -69,7 +82,7 @@ def test_station_workspace_uses_exact_switch_scope_and_natural_port_order(tmp_pa
     trackside = _TracksideQuery(rows)
     service = RailInfrastructureApplicationService(_BaseQuery(db_path, snapshot), trackside)
 
-    result = service.station_workspace("demo", "station-a")
+    result = service.station_workspace("demo", "station-a", include_interval_aps=True)
 
     assert [item.interface_name for item in result.aps] == [
         "GE1/0/1", "GE1/0/2", "GE1/0/3", "GE1/0/10",
@@ -83,7 +96,121 @@ def test_station_workspace_uses_exact_switch_scope_and_natural_port_order(tmp_pa
     assert all(item.physical_station_id == "base-a" for item in result.aps)
     assert all(item.physical_station_name == "车站A" for item in result.aps)
     assert all(item.station_affiliation_status == "confirmed" for item in result.aps)
+    assert [item.mileage.meters if item.mileage else None for item in result.aps] == [None, None, None, 1020.5]
+    assert result.aps[-1].mileage.raw == "ZDK1+020.5"
     assert trackside.calls == [("demo", {"page": 1, "page_size": 200})]
+
+    with Database(db_path).connect() as conn:
+        conn.execute("UPDATE ap_identity_entities SET base_record_id = 'ap:10' WHERE entity_id = 'base:2'")
+        conn.commit()
+    ambiguous = service.station_workspace("demo", "station-a", include_interval_aps=True)
+    assert all(item.mileage is None for item in ambiguous.aps)
+
+    with Database(db_path).connect() as conn:
+        conn.execute("DROP TABLE ap_identity_index_state")
+        conn.commit()
+    unavailable = service.station_workspace("demo", "station-a", include_interval_aps=True)
+    assert [item.row_id for item in unavailable.aps] == [item.row_id for item in result.aps]
+    assert all(item.mileage is None for item in unavailable.aps)
+
+
+def test_station_workspace_interval_projection_includes_neighboring_engineering_owners(tmp_path):
+    db_path = tmp_path / "devices.db"
+    database = Database(db_path)
+    database.initialize()
+    with database.connect() as conn:
+        conn.executemany("INSERT INTO rail_infra_node VALUES (?, 'station', ?, ?)", [
+            ("station-a", "0101", "车站A"), ("station-b", "0102", "车站B"),
+        ])
+        conn.executemany(
+            """INSERT INTO rail_infra_ap_assignment
+            (ap_identity_entity_id, station_uid, direction, section_uid, area_type, updated_at)
+            VALUES (?, ?, ?, ?, ?, '2026-01-01')""",
+            [
+                ("ap-a", "station-a", "up", "section-up", "section"),
+                ("ap-b", "station-b", "up", "section-up", "section"),
+                ("ap-unrelated", "station-b", "down", "other-interval", "section"),
+                ("ap-special", "station-b", "not_applicable", "section-up", "stabling"),
+                ("ap-terminal", "station-a", "up", "terminal-up", "section"),
+                ("ap-foreign-terminal", "station-b", "up", "terminal-up", "section"),
+            ],
+        )
+        conn.commit()
+    sections = [
+        SectionDTO(
+            id=f"section-{direction}", name=f"A–B {direction}", source_kind="manual",
+            interval_uid="interval-ab", section_kind="between_stations",
+            start_node_type="station", start_node_uid=start, end_node_type="station", end_node_uid=end,
+            direction_role=role,
+        )
+        for direction, start, end, role in (
+            ("up", "station-a", "station-b", "increasing"),
+            ("down", "station-b", "station-a", "decreasing"),
+        )
+    ]
+    station_a, station_b = [
+        InfrastructureNodeDTO(
+            uid=f"station-{key}", kind="station", code=code, name=f"车站{key.upper()}", source="engineering",
+            station=StationDTO(id=f"base-{key}", node_uid=f"station-{key}", name=f"车站{key.upper()}"),
+            devices=[InfrastructureDeviceDTO(
+                device_uuid=f"switch-{key}", name=f"SW-{key.upper()}", device_type="SW",
+                device_role="switch", source="engineering",
+            )],
+            sections=sections,
+        )
+        for key, code in (("a", "0101"), ("b", "0102"))
+    ]
+    station_a.large_mileage_interval_uid = "interval-ab"
+    station_b.small_mileage_interval_uid = "interval-ab"
+    station_a.sections += [
+        SectionDTO(
+            id=f"terminal-{direction}", name=f"端点–A {direction}", source_kind="manual",
+            interval_uid="interval-terminal", section_kind="terminal_extension",
+            start_node_type="terminal_endpoint", start_node_uid="endpoint:MAIN:low",
+            end_node_type="station", end_node_uid="station-a", direction_role=role,
+        )
+        for direction, role in (("up", "increasing"), ("down", "decreasing"))
+    ]
+    interval = InfrastructureNodeDTO(
+        uid="interval-ab", kind="section", name="车站A–车站B", source="engineering", sections=sections,
+    )
+    snapshot = InfrastructureDTO(
+        site_id="demo", site_name="测试", line_name="测试线", schema_available=True,
+        organization_initialized=True, organization_writable=True, device_count=2,
+        unassociated_device_count=0, unresolved_binding_count=0, nodes=[station_a, station_b, interval],
+    )
+    trackside = _TracksideQuery([
+        TracksideApBusinessRowDTO(
+            row_id=f"row-{ap}", ap_identity_entity_id=ap, ap_name=ap, switch_device_uuid=f"switch-{station}",
+            recognition_status="identified", lldp_match_status="MATCHED", ap_match_source="LLDP_MAC",
+        )
+        for ap, station in (
+            ("ap-a", "a"), ("ap-b", "b"), ("ap-unrelated", "b"), ("ap-special", "b"), ("ap-terminal", "a"),
+            ("ap-foreign-terminal", "b"),
+        )
+    ])
+    service = RailInfrastructureApplicationService(_BaseQuery(db_path, snapshot), trackside)
+
+    local = service.station_workspace("demo", "station-a")
+    assert [item.row_id for item in local.aps] == ["row-ap-a", "row-ap-terminal"]
+    assert local.interval_aps == []
+
+    result = service.station_workspace("demo", "station-a", include_interval_aps=True)
+    assert result.aps == local.aps
+    assert result.switches == local.switches
+    assert result.area_groups == local.area_groups
+    assert [item.row_id for item in result.interval_aps] == ["row-ap-a", "row-ap-terminal", "row-ap-b"]
+    assert [item.assignment.station_uid for item in result.interval_aps] == ["station-a", "station-a", "station-b"]
+    assert [item.physical_station_uid for item in result.interval_aps] == ["station-a", "station-a", "station-b"]
+    assert [item.assignment.section_uid for item in result.interval_aps] == ["section-up", "terminal-up", "section-up"]
+    assert trackside.calls == [("demo", {"page": 1, "page_size": 200})] * 2
+
+    for section in station_a.sections:
+        if section.section_kind == "terminal_extension":
+            section.interval_uid = ""
+    pending = service.station_workspace("demo", "station-a", include_interval_aps=True)
+    assert [item.row_id for item in pending.aps] == ["row-ap-a", "row-ap-terminal"]
+    assert [item.row_id for item in pending.interval_aps] == ["row-ap-a", "row-ap-b"]
 
 
 def test_station_workspace_marks_cross_station_switch_ownership_as_conflict(tmp_path):

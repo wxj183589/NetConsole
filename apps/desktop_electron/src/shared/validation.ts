@@ -63,6 +63,7 @@ const WORKSPACE_ALLOWED_PATHS = new Set([
   '/rail-transit/wireless-dashboard',
   '/rail-transit/base-data',
   '/rail-transit/infrastructure',
+  '/rail-transit/ap-design',
   '/rail-transit/train-online',
   '/rail-transit/ground-unattended',
   '/rail-transit/ground-unattended-replay',

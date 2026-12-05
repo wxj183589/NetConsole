@@ -1,0 +1,123 @@
+"""API contracts for the versioned engineering design workspace."""
+
+from typing import Any, Literal
+
+from pydantic import Field
+
+from netconsole.models.api.common import ApiModel
+
+DesignRow = dict[str, Any]
+VersionStatus = Literal["draft", "published", "archived"]
+
+
+class DesignData(ApiModel):
+    rules: DesignRow = Field(default_factory=dict)
+    stations: list[DesignRow] = Field(default_factory=list, max_length=4000)
+    left: DesignRow = Field(default_factory=dict)
+    right: DesignRow = Field(default_factory=dict)
+    chainages: list[DesignRow] = Field(default_factory=list, max_length=10000)
+    auxiliary: list[DesignRow] = Field(default_factory=list, max_length=10000)
+    points: list[DesignRow] = Field(default_factory=list, max_length=50000)
+
+
+class DesignProject(ApiModel):
+    id: str
+    name: str
+    published_version_id: str | None = None
+
+
+class DesignProjects(ApiModel):
+    items: list[DesignProject]
+
+
+class DesignVersion(ApiModel):
+    id: str
+    number: int
+    status: VersionStatus
+    revision: int
+
+
+class DesignVersionDetail(DesignVersion):
+    data: DesignData
+
+
+class DesignWorkspace(ApiModel):
+    project: DesignProject
+    versions: list[DesignVersion]
+    version: DesignVersionDetail
+
+
+class DesignProjectCreate(ApiModel):
+    name: str = Field(min_length=1, max_length=120)
+    preset: Literal["custom", "hangzhou_9_15", "taizhou_s2"] = "custom"
+
+
+class DesignVersionCreate(ApiModel):
+    base_version_id: str = Field(default="", max_length=80)
+
+
+class DesignRevision(ApiModel):
+    revision: int = Field(ge=0)
+
+
+class DesignSave(DesignRevision):
+    data: DesignData
+
+
+class DesignPublish(DesignRevision):
+    explicit_confirmation: Literal[True]
+    expected_published_version_id: str | None = Field(max_length=80)
+
+
+class DesignPublishPreview(ApiModel):
+    expected_published_version_id: str | None
+    added: list[DesignRow]
+    changed: list[DesignRow]
+    removed: list[DesignRow]
+
+
+class PublishedDesignPoint(ApiModel):
+    project_id: str
+    version_id: str
+    version_number: int
+    point: DesignRow
+    from_station_uid: str = ""
+    to_station_uid: str = ""
+    owner_station_uid: str = ""
+    owner_station_name: str = ""
+    association: "DesignAssociation | None" = None
+
+
+class PublishedDesignPoints(ApiModel):
+    items: list[PublishedDesignPoint]
+
+
+class DesignAssociationRequest(ApiModel):
+    action: Literal["link", "replace", "close", "unlink"]
+    explicit_confirmation: Literal[True]
+    point_id: str = Field(default="", max_length=80)
+    expected_association_id: str = Field(default="", max_length=80)
+    expected_published_version_id: str = Field(default="", max_length=80)
+
+
+class DesignAssociation(ApiModel):
+    id: str
+    ap_uuid: str
+    point_id: str
+    version_id: str
+    status: Literal["active", "replaced", "closed", "unlinked"]
+    review_required: bool
+    created_at: str
+    updated_at: str
+
+
+class DesignAssociationEvent(ApiModel):
+    action: Literal["link", "replace", "close", "unlink"]
+    before: DesignAssociation | None = None
+    after: DesignAssociation | None = None
+    created_at: str
+
+
+class DesignAssociationHistory(ApiModel):
+    current: DesignAssociation | None = None
+    history: list[DesignAssociationEvent]

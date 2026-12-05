@@ -1352,6 +1352,20 @@ def create_app(
         guard=rail_infrastructure_write_guard,
         resolve_site=site_application_service.registry.resolve_directory_name,
     )
+    from netconsole.application.rail_transit.ap_design_application_service import RailApDesignApplicationService
+    app.state.rail_ap_design_application_service = RailApDesignApplicationService(
+        paths,
+        guard=BaseDataWriteGuard(
+            paths,
+            feature_enabled=feature_gate.is_enabled("capability.rail_ap_design.write"),
+            desktop_session_write_enabled=bool(
+                rail_base_data_desktop_write_enabled
+                and runtime_mode is RuntimeMode.DESKTOP
+                and desktop_session_token
+            ),
+        ),
+        resolve_site=site_application_service.registry.resolve_directory_name,
+    )
     app.state.rail_transit_station_source_discovery_service = StationSourceDiscoveryService(
         paths,
         app.state.rail_transit_base_data_query_service,

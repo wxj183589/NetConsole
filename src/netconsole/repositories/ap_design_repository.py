@@ -1,0 +1,565 @@
+"""Versioned rail AP design storage, independent of actual device ownership."""
+
+import json
+import math
+import sqlite3
+from collections import Counter
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
+
+from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA, AP_DESIGN_SCHEMA_VERSION
+from netconsole.core.database import Database
+from netconsole.models.api.rail_ap_design import (
+    DesignAssociation,
+    DesignAssociationEvent,
+    DesignAssociationHistory,
+    DesignAssociationRequest,
+    DesignData,
+    DesignProject,
+    DesignPublish,
+    DesignPublishPreview,
+    DesignRow,
+    DesignVersion,
+    DesignVersionDetail,
+    DesignWorkspace,
+    PublishedDesignPoint,
+)
+
+_VERSION_COLUMNS = "id, number, status, revision"
+_LINK_COLUMNS = "id, ap_uuid, point_id, version_id, status, review_required, created_at, updated_at"
+_MATERIAL_POINT_FIELDS = (
+    "side", "direction", "mileage_m", "continuous_m", "chainage_segment", "station_id", "owner_station_id",
+    "interval_id", "from_station_id", "to_station_id", "auxiliary_id", "active",
+)
+_AUXILIARY_DIRECTIONS = {"up", "down", "not_applicable"}
+
+
+class ApDesignError(RuntimeError):
+    def __init__(self, code: str, message: str, status: int = 409):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _json(data) -> str:
+    try:
+        return json.dumps(data, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError) as error:
+        raise ApDesignError("AP_DESIGN_INVALID_DATA", "设计数据含有无法保存的值", 422) from error
+
+
+def _point_ids(points: list[DesignRow]) -> list[str]:
+    ids: list[str] = []
+    for point in points:
+        candidate = point.get("id")
+        try:
+            identifier = str(UUID(candidate)) if isinstance(candidate, str) else ""
+        except ValueError:
+            identifier = ""
+        if not identifier or identifier != candidate:
+            raise ApDesignError("AP_DESIGN_INVALID_POINT_ID", "设计点位需要规范的 UUID", 422)
+        ids.append(identifier)
+    if len(set(ids)) != len(ids):
+        raise ApDesignError("AP_DESIGN_DUPLICATE_POINT", "同一版本包含重复的设计点位 UUID", 422)
+    return ids
+
+
+def _connection_has_schema(conn: sqlite3.Connection) -> bool:
+    installed = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rail_ap_design_schema'"
+    ).fetchone()
+    if installed is None:
+        return False
+    versions = [row["version"] for row in conn.execute("SELECT version FROM rail_ap_design_schema")]
+    if versions != [AP_DESIGN_SCHEMA_VERSION]:
+        raise ApDesignError("AP_DESIGN_SCHEMA_UNSUPPORTED", "当前程序不支持该 AP 布点设计数据库版本", 503)
+    return True
+
+
+def _as_project(row: sqlite3.Row) -> DesignProject:
+    return DesignProject(id=row["id"], name=row["name"], published_version_id=row["published_version_id"])
+
+
+def _project(conn: sqlite3.Connection, project_id: str) -> DesignProject:
+    row = None
+    if _connection_has_schema(conn):
+        row = conn.execute(
+            "SELECT id, name, published_version_id FROM rail_ap_design_project WHERE id = ?", (project_id,)
+        ).fetchone()
+    if row is None:
+        raise ApDesignError("AP_DESIGN_PROJECT_NOT_FOUND", "找不到设计项目", 404)
+    return _as_project(row)
+
+
+def _version(conn: sqlite3.Connection, project_id: str, version_id: str) -> sqlite3.Row:
+    row = conn.execute(
+        f"SELECT {_VERSION_COLUMNS}, data_json FROM rail_ap_design_version WHERE id = ? AND project_id = ?",
+        (version_id, project_id),
+    ).fetchone()
+    if row is None:
+        raise ApDesignError("AP_DESIGN_VERSION_NOT_FOUND", "找不到设计版本", 404)
+    return row
+
+
+def _points(conn: sqlite3.Connection, version_id: str, point_id: str = "") -> list[DesignRow]:
+    sql = "SELECT data_json FROM rail_ap_design_point WHERE version_id = ?"
+    if point_id:
+        rows = conn.execute(f"{sql} AND point_id = ?", (version_id, point_id))
+    else:
+        rows = conn.execute(f"{sql} ORDER BY position", (version_id,))
+    return [json.loads(row["data_json"]) for row in rows]
+
+
+def _station_map(data_json: str) -> tuple[dict[str, DesignRow], Counter[str]]:
+    stations = json.loads(data_json)["stations"]
+    named_rows = [row for row in stations if isinstance(row.get("id"), str) and row["id"]]
+    id_counts = Counter(row["id"] for row in named_rows)
+    org_uids = Counter(row["station_uid"] for row in named_rows if isinstance(row.get("station_uid"), str))
+    return {row["id"]: row for row in named_rows if id_counts[row["id"]] == 1}, org_uids
+
+
+def _org_uid(row: DesignRow, count: Counter[str]) -> str:
+    value = row.get("station_uid")
+    return value if isinstance(value, str) and count[value] == 1 else ""
+
+
+def _changed_station_ids(before_json: str, after_json: str) -> set[str]:
+    before_stations, before_counts = _station_map(before_json)
+    after_stations, after_counts = _station_map(after_json)
+    return {
+        key for key in before_stations.keys() | after_stations.keys()
+        if _org_uid(before_stations.get(key, {}), before_counts) != _org_uid(after_stations.get(key, {}), after_counts)
+    }
+
+
+def _uses_station_ids(point: DesignRow, keys: set[str]) -> bool:
+    return any(str(point.get(field) or "") in keys for field in (
+        "station_id", "owner_station_id", "from_station_id", "to_station_id",
+    ))
+
+
+def _workspace(conn: sqlite3.Connection, project_id: str, version_id: str = "") -> DesignWorkspace:
+    project = _project(conn, project_id)
+    versions = [DesignVersion(**dict(row)) for row in conn.execute(
+        f"SELECT {_VERSION_COLUMNS} FROM rail_ap_design_version WHERE project_id = ? ORDER BY number DESC",
+        (project_id,),
+    )]
+    selected = _version(conn, project_id, version_id or versions[0].id)
+    data = DesignData(**json.loads(selected["data_json"]), points=_points(conn, selected["id"]))
+    return DesignWorkspace(
+        project=project,
+        versions=versions,
+        version=DesignVersionDetail(
+            id=selected["id"], number=selected["number"], status=selected["status"],
+            revision=selected["revision"], data=data,
+        ),
+    )
+
+
+def _check_draft(row: sqlite3.Row, revision: int) -> None:
+    if row["status"] != "draft":
+        raise ApDesignError("AP_DESIGN_IMMUTABLE_VERSION", "已发布和已归档的版本只能查看")
+    if row["revision"] != revision:
+        raise ApDesignError("AP_DESIGN_STALE_REVISION", "设计草稿已更新，请刷新后重试")
+
+
+def _audit(conn: sqlite3.Connection, version_id: str, action: str, details: dict) -> None:
+    conn.execute(
+        "INSERT INTO rail_ap_design_audit(version_id, action, details_json, created_at) VALUES (?, ?, ?, ?)",
+        (version_id, action, _json(details), _now()),
+    )
+
+
+def _insert_version(conn: sqlite3.Connection, project_id: str, number: int, data_json: str) -> str:
+    identifier = str(uuid4())
+    conn.execute(
+        "INSERT INTO rail_ap_design_version(id, project_id, number, status, revision, data_json, created_at) "
+        "VALUES (?, ?, ?, 'draft', 0, ?, ?)",
+        (identifier, project_id, number, data_json, _now()),
+    )
+    return identifier
+
+
+def _ensure_design_schema(conn: sqlite3.Connection) -> None:
+    if not _connection_has_schema(conn):
+        for statement in AP_DESIGN_SCHEMA:
+            conn.execute(statement)
+        conn.execute("INSERT INTO rail_ap_design_schema(version) VALUES (?)", (AP_DESIGN_SCHEMA_VERSION,))
+
+
+def _publish_diff(
+    conn: sqlite3.Connection, version_id: str, previous_id: str | None, changed_station_ids: set[str],
+) -> DesignPublishPreview:
+    new = {point["id"]: point for point in _points(conn, version_id)}
+    old = {point["id"]: point for point in _points(conn, previous_id)} if previous_id else {}
+    active = [point for point in new.values() if point.get("active", True)]
+    if not active and not previous_id:
+        raise ApDesignError("AP_DESIGN_NO_ACTIVE_POINTS", "发布版本需要至少一个有效设计点位", 422)
+    codes = set()
+    for point in active:
+        code = point.get("code")
+        quantity = point.get("quantity")
+        unnumbered_auxiliary = bool(point.get("auxiliary_id")) and type(quantity) is int and quantity > 0
+        if not isinstance(code, str) or (not code.strip() and not unnumbered_auxiliary) or (
+            code.strip() and code.strip().casefold() in codes
+        ):
+            raise ApDesignError("AP_DESIGN_INVALID_POINT_CODE", "有效设计点位须有唯一的设计编号", 422)
+        if code.strip():
+            codes.add(code.strip().casefold())
+        side, direction = point.get("side"), point.get("direction")
+        if side not in ("left", "right", "shared") or not isinstance(direction, str) or direction not in _AUXILIARY_DIRECTIONS:
+            raise ApDesignError("AP_DESIGN_INVALID_POINT_DIRECTION", "有效设计点位须有明确的线别及方向", 422)
+        for field in ("mileage_m", "continuous_m"):
+            value = point.get(field)
+            if value is not None and (type(value) not in {int, float} or not math.isfinite(value)):
+                raise ApDesignError("AP_DESIGN_INVALID_POINT_MILEAGE", "设计点位公里标或连续里程无效", 422)
+    return DesignPublishPreview(
+        expected_published_version_id=previous_id,
+        added=[point for point_id, point in new.items() if point_id not in old],
+        changed=[
+            point for point_id, point in new.items()
+            if point_id in old and (point != old[point_id] or _uses_station_ids(point, changed_station_ids))
+        ],
+        removed=[point for point_id, point in old.items() if point_id not in new],
+    )
+
+
+def _active_association(conn: sqlite3.Connection, ap_uuid: str) -> DesignAssociation | None:
+    row = conn.execute(
+        f"SELECT {_LINK_COLUMNS} FROM rail_ap_design_association WHERE ap_uuid = ? AND status = 'active'", (ap_uuid,)
+    ).fetchone()
+    return DesignAssociation(**dict(row)) if row is not None else None
+
+
+def _association_history(conn: sqlite3.Connection, ap_uuid: str) -> DesignAssociationHistory:
+    if not _connection_has_schema(conn):
+        return DesignAssociationHistory(history=[])
+    rows = conn.execute(
+        "SELECT action, before_json, after_json, created_at FROM rail_ap_design_association_history "
+        "WHERE ap_uuid = ? ORDER BY id DESC", (ap_uuid,),
+    )
+    return DesignAssociationHistory(
+        current=_active_association(conn, ap_uuid),
+        history=[DesignAssociationEvent(
+            action=row["action"],
+            before=json.loads(row["before_json"]) if row["before_json"] else None,
+            after=json.loads(row["after_json"]) if row["after_json"] else None,
+            created_at=row["created_at"],
+        ) for row in rows],
+    )
+
+
+class ApDesignRepository:
+    def __init__(self, database: Database):
+        self.database = database
+
+    @contextmanager
+    def _transaction(self, *, write: bool = False):
+        connection = self.database.connect() if write else self.database.connect_readonly()
+        with closing(connection) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield conn
+
+    def list_projects(self) -> list[DesignProject]:
+        with self._transaction() as conn:
+            if not _connection_has_schema(conn):
+                return []
+            return [_as_project(row) for row in conn.execute(
+                "SELECT id, name, published_version_id FROM rail_ap_design_project ORDER BY name, id"
+            )]
+
+    def workspace(self, project_id: str, version_id: str = "") -> DesignWorkspace:
+        with self._transaction() as conn:
+            return _workspace(conn, project_id, version_id)
+
+    def create_project(self, name: str, data: DesignData) -> DesignWorkspace:
+        name = name.strip()
+        if not 1 <= len(name) <= 120:
+            raise ApDesignError("AP_DESIGN_PROJECT_NAME_REQUIRED", "请输入设计项目名称", 422)
+        with self._transaction(write=True) as conn:
+            _ensure_design_schema(conn)
+            project_id = str(uuid4())
+            conn.execute("INSERT INTO rail_ap_design_project(id, name, created_at) VALUES (?, ?, ?)", (
+                project_id, name, _now(),
+            ))
+            version_id = _insert_version(conn, project_id, 1, _json(data.model_dump(exclude={"points"})))
+            _audit(conn, version_id, "create", {"name": name})
+            return _workspace(conn, project_id, version_id)
+
+    def ingest_published_workbook(self, name: str, data: DesignData, *, apply: bool) -> dict:
+        identity = data.rules["source_workbook_identity"]
+        ids = _point_ids(data.points)
+        with self._transaction(write=apply) as conn:
+            if _connection_has_schema(conn):
+                matches = conn.execute(
+                    "SELECT p.id AS project_id, v.id, v.data_json FROM rail_ap_design_project p "
+                    "LEFT JOIN rail_ap_design_version v ON p.id = v.project_id WHERE p.name = ?",
+                    (name,),
+                ).fetchall()
+                for row in matches:
+                    prior = json.loads(row["data_json"])["rules"].get("source_workbook_identity") if row["data_json"] else None
+                    if prior and all(prior.get(key) == identity[key] for key in ("sha256", "source_version")):
+                        persisted = {point["id"]: point for point in _points(conn, row["id"])}
+                        proposed = {point["id"]: point for point in data.points}
+                        if persisted == proposed:
+                            return {"state": "exists", "project_id": row["project_id"], "version_id": row["id"], "point_count": len(ids)}
+                if matches:
+                    persisted = _points(conn, matches[0]["id"]) if matches[0]["id"] else []
+                    old = {point["code"]: point for point in persisted}
+                    new = {point["code"]: point for point in data.points}
+                    return {
+                        "state": "conflict", "project_id": matches[0]["project_id"], "point_count": len(ids),
+                        "added": sorted(new.keys() - old.keys()), "removed": sorted(old.keys() - new.keys()),
+                        "changed": sorted(code for code in old.keys() & new.keys() if old[code] != new[code]),
+                    }
+            if not apply:
+                return {"state": "preview", "point_count": len(ids)}
+            _ensure_design_schema(conn)
+            project_id = str(uuid4())
+            conn.execute("INSERT INTO rail_ap_design_project(id, name, created_at) VALUES (?, ?, ?)", (
+                project_id, name, _now(),
+            ))
+            version_id = _insert_version(conn, project_id, 1, _json(data.model_dump(exclude={"points"})))
+            conn.executemany("INSERT INTO rail_ap_design_point_identity(id, project_id) VALUES (?, ?)", (
+                (identifier, project_id) for identifier in ids
+            ))
+            conn.executemany(
+                "INSERT INTO rail_ap_design_point(version_id, point_id, project_id, position, data_json) VALUES (?, ?, ?, ?, ?)",
+                ((version_id, identifier, project_id, index, _json(data.points[index])) for index, identifier in enumerate(ids)),
+            )
+            _publish_diff(conn, version_id, None, set())
+            conn.execute("UPDATE rail_ap_design_version SET status = 'published', revision = 1 WHERE id = ?", (version_id,))
+            conn.execute("UPDATE rail_ap_design_project SET published_version_id = ? WHERE id = ?", (version_id, project_id))
+            _audit(conn, version_id, "create", {"name": name, "workbook": identity})
+            _audit(conn, version_id, "publish", {"previous_version_id": None, "workbook": identity, "added": ids})
+            return {"state": "published", "project_id": project_id, "version_id": version_id, "point_count": len(ids)}
+
+    def create_version(self, project_id: str, base_version_id: str) -> DesignWorkspace:
+        with self._transaction(write=True) as conn:
+            project = _project(conn, project_id)
+            latest = conn.execute(
+                "SELECT id, number FROM rail_ap_design_version WHERE project_id = ? ORDER BY number DESC LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            base_id = base_version_id or project.published_version_id or latest["id"]
+            base = _version(conn, project_id, base_id)
+            version_id = _insert_version(conn, project_id, latest["number"] + 1, base["data_json"])
+            conn.execute(
+                "INSERT INTO rail_ap_design_point(version_id, point_id, project_id, position, data_json) "
+                "SELECT ?, point_id, project_id, position, data_json FROM rail_ap_design_point WHERE version_id = ?",
+                (version_id, base_id),
+            )
+            _audit(conn, version_id, "fork", {"base_version_id": base_id})
+            return _workspace(conn, project_id, version_id)
+
+    def save(self, project_id: str, version_id: str, revision: int, data: DesignData) -> DesignWorkspace:
+        ids = _point_ids(data.points)
+        payload = _json(data.model_dump(exclude={"points"}))
+        point_payloads = [_json(point) for point in data.points]
+        with self._transaction(write=True) as conn:
+            _project(conn, project_id)
+            selected = _version(conn, project_id, version_id)
+            _check_draft(selected, revision)
+            if payload == selected["data_json"] and data.points == _points(conn, version_id):
+                return _workspace(conn, project_id, version_id)
+            conn.executemany(
+                "INSERT INTO rail_ap_design_point_identity(id, project_id) VALUES (?, ?) ON CONFLICT(id) DO NOTHING",
+                [(identifier, project_id) for identifier in ids],
+            )
+            conn.execute("DELETE FROM rail_ap_design_point WHERE version_id = ?", (version_id,))
+            try:
+                conn.executemany(
+                    "INSERT INTO rail_ap_design_point(version_id, point_id, project_id, position, data_json) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    [(version_id, identifier, project_id, index, point_payloads[index])
+                     for index, identifier in enumerate(ids)],
+                )
+            except sqlite3.IntegrityError as error:
+                raise ApDesignError("AP_DESIGN_FOREIGN_POINT", "设计点位 UUID 已归属于另一项目") from error
+            conn.execute(
+                "UPDATE rail_ap_design_version SET revision = revision + 1, data_json = ? WHERE id = ?",
+                (payload, version_id),
+            )
+            _audit(conn, version_id, "save", {"revision": revision + 1, "point_count": len(ids)})
+            return _workspace(conn, project_id, version_id)
+
+    def check_draft(self, project_id: str, version_id: str, revision: int) -> None:
+        with self._transaction() as conn:
+            _project(conn, project_id)
+            _check_draft(_version(conn, project_id, version_id), revision)
+
+    def publish_preview(self, project_id: str, version_id: str, revision: int) -> DesignPublishPreview:
+        with self._transaction() as conn:
+            project = _project(conn, project_id)
+            row = _version(conn, project_id, version_id)
+            _check_draft(row, revision)
+            previous_id = project.published_version_id
+            changed_station_ids = _changed_station_ids(
+                _version(conn, project_id, previous_id)["data_json"], row["data_json"],
+            ) if previous_id else set()
+            return _publish_diff(conn, version_id, previous_id, changed_station_ids)
+
+    def publish(self, project_id: str, version_id: str, request: DesignPublish) -> DesignWorkspace:
+        with self._transaction(write=True) as conn:
+            project = _project(conn, project_id)
+            row = _version(conn, project_id, version_id)
+            if row["status"] == "published" and project.published_version_id == version_id and row["revision"] == request.revision + 1:
+                prior = conn.execute(
+                    "SELECT details_json FROM rail_ap_design_audit WHERE version_id = ? AND action = 'publish'",
+                    (version_id,),
+                ).fetchone()
+                if prior and json.loads(prior["details_json"])["previous_version_id"] == (request.expected_published_version_id or None):
+                    return _workspace(conn, project_id, version_id)
+            _check_draft(row, request.revision)
+            previous_id = project.published_version_id
+            if previous_id != (request.expected_published_version_id or None):
+                raise ApDesignError("AP_DESIGN_STALE_PUBLICATION", "当前发布版本已变更，请重新预览")
+            changed_station_ids = _changed_station_ids(
+                _version(conn, project_id, previous_id)["data_json"], row["data_json"],
+            ) if previous_id else set()
+            delta = _publish_diff(conn, version_id, previous_id, changed_station_ids)
+            if previous_id:
+                previous = {point["id"]: point for point in _points(conn, previous_id)}
+                review_ids = {point["id"] for point in (*delta.removed, *delta.added)}
+                review_ids.update(
+                    point["id"] for point in delta.changed
+                    if _uses_station_ids(point, changed_station_ids)
+                    or any(point.get(key) != previous[point["id"]].get(key) for key in _MATERIAL_POINT_FIELDS)
+                )
+                conn.executemany(
+                    "UPDATE rail_ap_design_association SET review_required = 1, updated_at = ? "
+                    "WHERE point_id = ? AND status = 'active'",
+                    [(_now(), identifier) for identifier in review_ids],
+                )
+                conn.execute("UPDATE rail_ap_design_version SET status = 'archived' WHERE id = ?", (previous_id,))
+            conn.execute(
+                "UPDATE rail_ap_design_version SET status = 'published', revision = revision + 1 WHERE id = ?",
+                (version_id,),
+            )
+            conn.execute("UPDATE rail_ap_design_project SET published_version_id = ? WHERE id = ?", (
+                version_id, project_id,
+            ))
+            _audit(conn, version_id, "publish", {
+                "previous_version_id": previous_id,
+                "added": [point["id"] for point in delta.added],
+                "changed": [point["id"] for point in delta.changed],
+                "removed": [point["id"] for point in delta.removed],
+            })
+            return _workspace(conn, project_id, version_id)
+
+    def published_points(
+        self, station_uid: str = "", interval_ids: tuple[str, ...] = (), point_id: str = "",
+    ) -> list[PublishedDesignPoint]:
+        with self._transaction() as conn:
+            if not _connection_has_schema(conn):
+                if point_id:
+                    raise ApDesignError("AP_DESIGN_STALE_POINT", "点位不再属于当前有效发布版本")
+                return []
+            versions = conn.execute(
+                "SELECT v.id, v.project_id, v.number, v.data_json FROM rail_ap_design_project p "
+                "JOIN rail_ap_design_version v ON v.id = p.published_version_id ORDER BY p.name, p.id"
+            ).fetchall()
+            links = {row["point_id"]: DesignAssociation(**dict(row)) for row in conn.execute(
+                f"SELECT {_LINK_COLUMNS} FROM rail_ap_design_association WHERE status = 'active'"
+            )}
+            result = []
+            for version in versions:
+                station_by_id, org_uids = _station_map(version["data_json"])
+                for point in _points(conn, version["id"], point_id):
+                    if not point.get("active", True):
+                        continue
+                    owner = station_by_id.get(str(point.get("owner_station_id") or ""), {})
+                    station = station_by_id.get(str(point.get("station_id") or ""), {})
+                    lower = station_by_id.get(str(point.get("from_station_id") or ""), {})
+                    higher = station_by_id.get(str(point.get("to_station_id") or ""), {})
+                    owner_uid, station_point_uid, lower_uid, higher_uid = (
+                        _org_uid(station_row, org_uids) for station_row in (owner, station, lower, higher)
+                    )
+                    if station_uid and (
+                        station_uid not in (owner_uid, station_point_uid, lower_uid, higher_uid)
+                        and point.get("interval_id") not in interval_ids
+                    ):
+                        continue
+                    result.append(PublishedDesignPoint(
+                        project_id=version["project_id"], version_id=version["id"], version_number=version["number"],
+                        point=point, from_station_uid=lower_uid, to_station_uid=higher_uid,
+                        owner_station_uid=owner_uid, owner_station_name=str(owner.get("name") or ""),
+                        association=links.get(point["id"]),
+                    ))
+            if point_id and not result:
+                raise ApDesignError("AP_DESIGN_STALE_POINT", "点位不再属于当前有效发布版本")
+            return result
+
+    def association_history(self, ap_uuid: str) -> DesignAssociationHistory:
+        with self._transaction() as conn:
+            return _association_history(conn, ap_uuid)
+
+    def change_association(self, ap_uuid: str, request: DesignAssociationRequest) -> DesignAssociationHistory:
+        with self._transaction(write=True) as conn:
+            if not _connection_has_schema(conn):
+                raise ApDesignError("AP_DESIGN_NO_PUBLISHED_VERSION", "请先发布设计版本")
+            before = _active_association(conn, ap_uuid)
+            if (before.id if before else "") != request.expected_association_id:
+                raise ApDesignError("AP_DESIGN_STALE_ASSOCIATION", "设计关联已变更，请刷新后重试")
+            if request.action == "link" and before is not None:
+                raise ApDesignError("AP_DESIGN_ALREADY_LINKED", "实际 AP 已关联设计点位")
+            if request.action != "link" and before is None:
+                raise ApDesignError("AP_DESIGN_ASSOCIATION_MISSING", "实际 AP 没有可操作的活动关联", 404)
+
+            version_id = ""
+            if request.action in {"link", "replace"}:
+                if not conn.execute(
+                    "SELECT 1 FROM ap_entities e WHERE e.ap_uuid = ? AND EXISTS "
+                    "(SELECT 1 FROM ac_fit_ap_resources r WHERE r.ap_uuid = e.ap_uuid)", (ap_uuid,),
+                ).fetchone():
+                    raise ApDesignError("AP_DESIGN_ACTUAL_AP_NOT_FOUND", "找不到选中的实际 FIT-AP", 404)
+                published = conn.execute(
+                    "SELECT p.version_id, p.data_json FROM rail_ap_design_point p "
+                    "JOIN rail_ap_design_project j ON j.id = p.project_id AND j.published_version_id = p.version_id "
+                    "WHERE p.point_id = ?", (request.point_id,),
+                ).fetchone()
+                point = json.loads(published["data_json"]) if published is not None else {}
+                if published is None or not point.get("active", True):
+                    raise ApDesignError("AP_DESIGN_STALE_POINT", "选中点位不在当前有效发布版本中")
+                if not str(point.get("code") or "").strip() or point.get("quantity", 1) != 1:
+                    raise ApDesignError("AP_DESIGN_POINT_NOT_INDIVIDUAL", "未编号或合计数量记录不能关联单台实际 AP", 422)
+                version_id = published["version_id"]
+                if version_id != request.expected_published_version_id:
+                    raise ApDesignError("AP_DESIGN_STALE_PUBLICATION", "点位发布版本已变更，请刷新后重试")
+                occupied = conn.execute(
+                    "SELECT ap_uuid FROM rail_ap_design_association WHERE point_id = ? AND status = 'active'",
+                    (request.point_id,),
+                ).fetchone()
+                if occupied and occupied["ap_uuid"] != ap_uuid:
+                    raise ApDesignError("AP_DESIGN_POINT_OCCUPIED", "设计点位已关联另一台实际 AP")
+
+            now = _now()
+            after = None
+            if before is not None:
+                status = {"replace": "replaced", "close": "closed", "unlink": "unlinked"}[request.action]
+                conn.execute("UPDATE rail_ap_design_association SET status = ?, updated_at = ? WHERE id = ?", (
+                    status, now, before.id,
+                ))
+                after = before.model_copy(update={"status": status, "updated_at": now})
+            if version_id:
+                after = DesignAssociation(
+                    id=str(uuid4()), ap_uuid=ap_uuid, point_id=request.point_id, version_id=version_id,
+                    status="active", review_required=False, created_at=now, updated_at=now,
+                )
+                conn.execute(
+                    "INSERT INTO rail_ap_design_association(id, point_id, version_id, ap_uuid, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, 'active', ?, ?)",
+                    (after.id, after.point_id, version_id, ap_uuid, now, now),
+                )
+            conn.execute(
+                "INSERT INTO rail_ap_design_association_history(ap_uuid, action, before_json, after_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (ap_uuid, request.action, before.model_dump_json() if before else None,
+                 after.model_dump_json() if after else None, now),
+            )
+            return _association_history(conn, ap_uuid)
