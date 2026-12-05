@@ -1,4 +1,6 @@
 const en: Record<string, string> = {
+  '后端未返回工程数据，请重新启动 NetConsole 后重试': 'The backend did not return engineering data. Restart NetConsole and try again.',
+  '源表点位范围': 'Source point extent',
   '工作模式': 'Workspace mode',
   '预览模式': 'Preview mode',
   '设计编辑模式': 'Design edit mode',

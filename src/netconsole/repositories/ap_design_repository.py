@@ -1,5 +1,6 @@
 """Versioned rail AP design storage, independent of actual device ownership."""
 
+import hashlib
 import json
 import math
 import re
@@ -463,6 +464,71 @@ class ApDesignRepository:
             _audit(conn, version_id, "create", {"name": name, "workbook": identity})
             _audit(conn, version_id, "publish", {"previous_version_id": None, "workbook": identity, "added": ids})
             return {"state": "published", "project_id": project_id, "version_id": version_id, "point_count": len(ids)}
+
+    def backfill_workbook_geometry(
+        self, name: str, data: DesignData, *, version_ids: list[str], apply: bool, expected_fingerprint: str = "",
+    ) -> dict:
+        identity = data.rules["source_workbook_identity"]
+        keys = ("id", "code", "side", "source_sheet", "source_row", "quantity", "mileage_m", "owner_station_id", "auxiliary_id")
+        expected = {p["id"]: tuple(p.get(key) for key in keys) for p in data.points}
+        tracks = {row["id"]: row["source_tracks"] for row in data.auxiliary if row.get("source_tracks")}
+        bindings = {side: getattr(data, side)["source_projection_chainage_segments"] for side in ("left", "right")
+                    if getattr(data, side).get("source_projection_chainage_segments")}
+        if not (tracks or bindings) or not version_ids or len(set(version_ids)) != len(version_ids):
+            raise ApDesignError("AP_DESIGN_NO_WORKBOOK_GEOMETRY", "缺少可核验的几何资料或目标版本", 422)
+        with self._transaction(write=apply) as conn:
+            if not _connection_has_schema(conn):
+                raise ApDesignError("AP_DESIGN_PROJECT_NOT_FOUND", "找不到设计项目", 404)
+            plans = []
+            for version_id in sorted(version_ids):
+                row = conn.execute(
+                    "SELECT v.* FROM rail_ap_design_version v JOIN rail_ap_design_project p ON v.project_id = p.id "
+                    "WHERE p.name = ? AND v.id = ?", (name, version_id),
+                ).fetchone()
+                if row is None:
+                    raise ApDesignError("AP_DESIGN_VERSION_NOT_FOUND", "找不到指定版本", 404)
+                metadata = json.loads(row["data_json"])
+                prior = metadata["rules"].get("source_workbook_identity", {})
+                points = _points(conn, version_id)
+                actual = {p["id"]: tuple(p.get(key) for key in keys) for p in points}
+                if (any(prior.get(key) != identity[key] for key in ("sha256", "source_version"))
+                        or actual != expected or metadata.get("chainages", []) != data.chainages):
+                    raise ApDesignError("AP_DESIGN_SOURCE_CONFLICT", "工作簿或已保存版本与原始点位、断链不一致", 409)
+                lines = {item["id"]: item for item in metadata["auxiliary"]}
+                if tracks.keys() - lines.keys():
+                    raise ApDesignError("AP_DESIGN_SOURCE_CONFLICT", "已保存版本的辅助线路与工作簿不一致", 409)
+                for uid, values in tracks.items():
+                    if lines[uid].get("source_tracks") not in (None, values):
+                        raise ApDesignError("AP_DESIGN_SOURCE_CONFLICT", "已有辅助线路资料与工作簿不一致", 409)
+                    lines[uid]["source_tracks"] = values
+                for side, values in bindings.items():
+                    scope = metadata[side]
+                    if scope.get("source_projection_chainage_segments") not in (None, values):
+                        raise ApDesignError("AP_DESIGN_SOURCE_CONFLICT", "已有断链投影资料与工作簿不一致", 409)
+                    scope["source_projection_chainage_segments"] = values
+                plans.append((row, points, _json(metadata)))
+            fingerprint = hashlib.sha256(_json({
+                "sha256": identity["sha256"], "tracks": tracks, "bindings": bindings,
+                "versions": [(dict(row), points) for row, points, _ in plans],
+            }).encode("utf-8")).hexdigest()
+            if apply and fingerprint != expected_fingerprint:
+                raise ApDesignError("AP_DESIGN_STALE_REVISION", "补录预览已失效，请重新核对", 409)
+            changed = []
+            for row, points, updated in plans:
+                if updated == row["data_json"]:
+                    continue
+                changed.append({"id": row["id"], "number": row["number"], "revision": row["revision"], "point_count": len(points)})
+                if apply:
+                    conn.execute("UPDATE rail_ap_design_version SET data_json = ?, revision = revision + 1 WHERE id = ?",
+                                 (updated, row["id"]))
+                    _audit(conn, row["id"], "save", {
+                        "kind": "workbook_source_geometry_backfill", "source_sha256": identity["sha256"],
+                        "operator": identity.get("imported_by", ""), "source_version": identity["source_version"],
+                        "auxiliary_track_count": sum(map(len, tracks.values())),
+                        "segment_binding_count": sum(map(len, bindings.values())),
+                    })
+            return {"state": "geometry_backfilled" if apply else "geometry_backfill_preview", "fingerprint": fingerprint,
+                    "versions": changed, "source_tracks": tracks, "source_projection_chainage_segments": bindings}
 
     def create_version(self, project_id: str, base_version_id: str) -> DesignWorkspace:
         with self._transaction(write=True) as conn:

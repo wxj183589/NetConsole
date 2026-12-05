@@ -141,14 +141,15 @@ def _ranges(axis: ChainageAxis, rows: list[dict], label: str, field: str) -> lis
     return result
 
 
-def align_geometry(data, side, scope):
+def align_geometry(data, side, scope, *, axis=None):
     line = data[side]
     direction = line.get("direction")
     if direction not in ("up", "down"):
         raise DesignInputError("ALIGNMENT_DIRECTION", "请配置明确的运营方向")
-    if any(row.get("requires_review") for row in data.get("chainages", []) if row.get("side") == side):
-        raise DesignInputError("CHAINAGE_REVIEW", "请核查长短链修正关系")
-    axis = ChainageAxis.for_alignment(data, side)
+    if axis is None:
+        if any(row.get("requires_review") for row in data.get("chainages", []) if row.get("side") == side):
+            raise DesignInputError("CHAINAGE_REVIEW", "请核查长短链修正关系")
+        axis = ChainageAxis.for_alignment(data, side)
     anchors = []
     for bound, position, field in (("low", 0.0, "start_m"), ("high", axis.end, "end_m")):
         anchors.append({

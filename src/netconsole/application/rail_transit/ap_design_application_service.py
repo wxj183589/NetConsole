@@ -88,9 +88,16 @@ class RailApDesignApplicationService:
         self, site_id: str, name: str, content: bytes, *, identity: dict, nodes: list,
         aliases: dict[str, str], evidence: list[str], apply: bool, backfill_distance: bool = False,
         backfill_chainage_prefix: bool = False, backfill_distance_display: bool = False,
+        geometry_version_ids: list[str] | None = None, geometry_fingerprint: str = "",
     ) -> tuple[DesignData, dict]:
         data, audit = prepare_historical_design(content, identity=identity, nodes=nodes, aliases=aliases, evidence=evidence)
-        result = self._repository(site_id, write=apply).ingest_published_workbook(
+        repo = self._repository(site_id, write=apply)
+        if geometry_version_ids:
+            result = repo.backfill_workbook_geometry(
+                name, data, version_ids=geometry_version_ids, apply=apply, expected_fingerprint=geometry_fingerprint,
+            )
+            return data, {**result, **audit}
+        result = repo.ingest_published_workbook(
             name, data, apply=apply, backfill_distance=backfill_distance, backfill_chainage_prefix=backfill_chainage_prefix,
             backfill_distance_display=backfill_distance_display,
         )

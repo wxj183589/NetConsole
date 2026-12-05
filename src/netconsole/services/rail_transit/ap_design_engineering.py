@@ -3,7 +3,7 @@
 from collections import defaultdict
 from statistics import mean
 
-from netconsole.core.ap_design_geometry import SIDES, DesignInputError, _measurement, _numeric, _ranges, align_geometry, interval_at, station_center
+from netconsole.core.ap_design_geometry import SIDES, ChainageAxis, DesignInputError, _numeric, _ranges, align_geometry, interval_at, station_center
 from netconsole.core.ap_design_workflow import engineering_workflow_error
 from netconsole.services.rail_transit.ap_design_calculation import Spacing, _spacing_at
 from netconsole.services.rail_transit.ap_design_quantity_summary import engineering_quantity_summary
@@ -74,6 +74,70 @@ def _aux_projection(line, points):
     }
 
 
+def _source_tracks(line, points):
+    """Draw physically documented limits, or the observed AP span with distinct labels."""
+    by_id = {point["id"]: point for point in points}
+    for source in line.get("source_tracks") or []:
+        identifiers = source.get("point_ids", [])
+        if not identifiers or any(uid not in by_id for uid in identifiers):
+            continue
+        selected = [by_id[uid] for uid in identifiers]
+        start, end = _numeric(source.get("start_m")), _numeric(source.get("end_m"))
+        confirmed = start is not None and end is not None
+        track = {**source, "positioning": "chainage", "parent_id": line["id"], "type": line.get("type"),
+                 "region_id": line.get("region_id"), "bounds_source": "engineering" if confirmed else "observed_points"}
+        if not confirmed:
+            track.update(start_m=source.get("observed_start_m"), end_m=source.get("observed_end_m"),
+                         start_name="首个源表 AP", end_name="末个源表 AP")
+        projection = _aux_projection(track, selected)
+        if projection and len(projection["points"]) == len(selected):
+            yield track, projection
+
+
+def _preview_geometry(data, side, scope):
+    line = data[side]
+    source = data["rules"].get("source_workbook_identity") or {}
+    corrections = [row for row in data.get("chainages", []) if row.get("side") == side]
+    unresolved = [row for row in corrections if row.get("requires_review")]
+    axis = None
+    omissions = []
+    if (
+        unresolved and source.get("sha256")
+        and not any(row.get("side") == side for row in data.get("chainage_segments", []))
+        and all(row.get("source_sheet") and row.get("source_row") for row in unresolved)
+    ):
+        omissions = unresolved
+        axis = ChainageAxis.for_alignment({**data, "chainages": [
+            row for row in data.get("chainages", []) if row not in omissions
+        ]}, side)
+    axis, anchors, intervals = align_geometry(data, side, scope, axis=axis)
+    bindings = line.get("source_projection_chainage_segments") or {}
+    numbered = {
+        row.get("source_row"): (index, row)
+        for index, row in enumerate((row for row in corrections if row not in omissions), 1)
+        if row.get("source_row")
+    }
+    return axis, anchors, intervals, omissions, bindings, numbered
+
+
+def _project_chainage(point, axis, bindings, equations):
+    segment = point.get("chainage_segment")
+    binding = bindings.get(point["id"], {}) if segment is None else {}
+    evidence = equations.get(binding.get("before_equation_row"))
+    if evidence:
+        number, correction = evidence
+        mileage = _numeric(point.get("mileage_m"))
+        before, after = correction.get("before_m"), correction.get("after_m")
+        if (
+            mileage is not None and mileage == binding.get("mileage_m")
+            and point.get("source_sheet") == correction.get("source_sheet") == binding.get("source_sheet")
+            and point.get("source_row") == binding.get("source_row")
+            and after <= mileage <= before
+        ):
+            segment = number
+    return axis.coordinate(point.get("mileage_m"), segment, "工程公里标")
+
+
 def _measured_gaps(mapped, reverse=False):
     ordered = sorted(mapped, key=lambda row: row["position_m"], reverse=reverse)
     return {
@@ -124,10 +188,16 @@ def engineering_preview(data, scope, point_interval_labels=None):
         issues.append({"code": "ENGINEERING_WORKFLOW", "message": error})
     for side in SIDES:
         try:
-            axis, anchors, intervals = align_geometry(data, side, scope)
+            axis, anchors, intervals, omissions, bindings, equations = _preview_geometry(data, side, scope)
         except (DesignInputError, KeyError, TypeError) as error:
             issues.append({"side": side, "code": getattr(error, "code", "DESIGN_GEOMETRY"), "message": str(error)})
             continue
+        for correction in omissions:
+            issues.append({
+                "side": side, "code": "SOURCE_CHAINAGE_REVIEW", "severity": "warning",
+                "sheet": correction["source_sheet"], "row": correction["source_row"],
+                "message": f'长短链原文与差值待核查，图中暂未应用此修正：{correction.get("remark", "")}',
+            })
         ranges = [{
             "id": f"{side}:segment:{number}", "kind": "chainage", "start_m": segment.distance,
             "end_m": segment.distance + segment.end - segment.start, "label": f"分段 {number}",
@@ -148,14 +218,14 @@ def engineering_preview(data, scope, point_interval_labels=None):
             if point.get("side") != side or point.get("auxiliary_id") or point.get("active") is False:
                 continue
             try:
-                position = _measurement(point, "mileage_m", "chainage_segment", axis)
+                position = _project_chainage(point, axis, bindings, equations)
             except DesignInputError as error:
                 issues.append({"side": side, "code": error.code, "message": str(error), "point_id": point["id"]})
                 continue
             interval = interval_at(intervals, position)
             identifier = point.get("interval_id")
             if interval and point.get("interval_source") != "unassigned_manual" and (
-                not identifier or point.get("interval_source") == "design_geometry"
+                not identifier or point.get("interval_source") in {"design_geometry", "workbook_station_chainage"}
             ):
                 identifier = interval["id"]
             identifier = identifier or ""
@@ -166,6 +236,7 @@ def engineering_preview(data, scope, point_interval_labels=None):
         alignments[side] = {
             "start_m": data[side]["start_m"], "end_m": data[side]["end_m"], "length_m": axis.end,
             "direction": data[side]["direction"], "anchors": anchors, "intervals": intervals, "points": mapped,
+            "coordinate_basis": "source_with_unresolved_chainage" if omissions else "engineering_chainage",
             "ranges": ranges,
             "auxiliary_links": [
                 {"station_id": anchor["id"], "name": anchor["name"], "position_m": anchor["position_m"],
@@ -207,8 +278,14 @@ def engineering_preview(data, scope, point_interval_labels=None):
     aux_alignments = {
         uid: projection for uid, line in lines.items() if (projection := _aux_projection(line, by_line[uid]))
     }
+    source_tracks = []
     for uid, line in lines.items():
-        if line.get("region_id") not in regions or uid not in aux_alignments:
+        if uid not in aux_alignments:
+            for track, projection in _source_tracks(line, by_line[uid]):
+                source_tracks.append(track)
+                aux_alignments[track["id"]] = projection
+        has_source_axis = any(track["parent_id"] == uid for track in source_tracks)
+        if (line.get("region_id") not in regions and not has_source_axis) or (uid not in aux_alignments and not has_source_axis):
             issues.append({
                 "code": "AUX_REGION_OR_POSITION", "message": f'{line.get("name", "")}的工程区域或线路定位待完善',
                 "auxiliary_id": uid,
@@ -246,12 +323,29 @@ def engineering_preview(data, scope, point_interval_labels=None):
                     for point in points) + sum(not issue.get("point_id") for issue in issues),
         by_owner=_groups(points, lambda point: point.get("owner_station_id"), stations),
         by_direction=_groups(main, lambda point: point.get("direction"), {"up": "上行", "down": "下行"}),
-        by_interval=_groups(main, lambda point: point.get("interval_id") or interval_ids.get(point["id"]), interval_names),
+        by_interval=_groups(main, lambda point: interval_ids.get(point["id"]) or point.get("interval_id"), interval_names),
         by_region=_groups(extra, lambda point: lines.get(point.get("auxiliary_id"), {}).get("region_id"),
                           {uid: row.get("name", "") for uid, row in regions.items()}),
         by_auxiliary=auxiliary, by_line=main_lines,
     )
+    placed = {
+        row["id"] for projection in (*alignments.values(), *aux_alignments.values())
+        for row in projection["points"]
+    }
+    missing = sum(point["id"] not in placed for point in points)
+    if not alignments and not aux_alignments:
+        code = "AP_DESIGN_NO_ENGINEERING_AXIS"
+    elif missing:
+        code = "AP_DESIGN_PARTIAL_ENGINEERING_AXIS"
+    elif issues:
+        code = "AP_DESIGN_ENGINEERING_REVIEW"
+    else:
+        code = "OK"
     return {
+        "success": bool(alignments or aux_alignments) and not missing,
+        "code": code,
+        "message": issues[0]["message"] if issues else (f"{missing} 个 AP 尚不能定位" if missing else ""),
         "issues": issues, "alignments": alignments, "aux_alignments": aux_alignments, "statistics": statistic,
+        "source_auxiliary_tracks": source_tracks,
         "engineering_summary": engineering_quantity_summary(data, alignments), "point_spacing": spacing,
     }

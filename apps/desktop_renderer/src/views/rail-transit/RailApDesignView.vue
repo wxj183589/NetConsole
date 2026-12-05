@@ -63,6 +63,7 @@ const selectedFeature = shallowRef<RailDesignAxisFeature>()
 const drilldown = shallowRef<RailDesignStatisticRow>()
 const engineering = shallowRef<RailDesignEngineeringPreview>()
 const projectionError = ref('')
+const projectionMessage = ref('')
 const projectionFailed = ref(false)
 const projectionLoading = ref(false)
 const projectionAttempt = ref(0)
@@ -871,6 +872,7 @@ const projectionData = computed(() => mode.value === 'preview' ? sourceData.valu
 watch([address, projectionData, projectionAttempt, mode], ([target, data, attempt, currentMode], previous, onCleanup) => {
   if (previous?.[0]?.versionId !== target?.versionId || previous?.[3] !== currentMode) engineering.value = undefined
   projectionError.value = ''
+  projectionMessage.value = ''
   projectionFailed.value = false
   projectionLoading.value = Boolean(target && data)
   if (!target || !data) return
@@ -884,7 +886,13 @@ watch([address, projectionData, projectionAttempt, mode], ([target, data, attemp
     } catch (reason) {
       if (!controller.signal.aborted) {
         projectionFailed.value = true
-        projectionError.value = String((reason as { status?: number })?.status || '')
+        const failure = reason as { status?: number; code?: string; message?: string }
+        projectionError.value = failure?.status && failure.status >= 400 ? String(failure.status) : ''
+        if (failure?.status === 200 || failure?.code === 'INVALID_ENGINEERING_RESPONSE') {
+          projectionMessage.value = label('后端未返回工程数据，请重新启动 NetConsole 后重试')
+        } else if (failure?.code?.startsWith('AP_DESIGN_')) {
+          projectionMessage.value = failure.message || ''
+        }
       }
     } finally {
       if (!controller.signal.aborted) projectionLoading.value = false
@@ -983,9 +991,10 @@ onBeforeRouteLeave(mayLeave)
             <span>{{ label('车站') }} {{ sourceData.stations.length }}</span>
           </header>
           <div v-if="projectionFailed" class="projection-warning" role="status">
-            <span>{{ label(projectionError === '405' ? '工程接口版本不匹配，请重新启动 NetConsole 后重试' : projectionError === '409' ? '设计版本已更新，请刷新' : '工程计算暂不可用') }} <small v-if="projectionError">HTTP {{ projectionError }}</small></span>
+            <span>{{ projectionMessage || label(projectionError === '405' ? '工程接口版本不匹配，请重新启动 NetConsole 后重试' : projectionError === '409' ? '设计版本已更新，请刷新' : '工程计算暂不可用') }} <small v-if="projectionError">HTTP {{ projectionError }}</small></span>
             <el-button @click="projectionError === '409' ? refreshDesign() : projectionAttempt++">{{ label('重试') }}</el-button>
           </div>
+          <div v-if="engineering?.code && engineering.code !== 'OK' && engineering.message" class="projection-warning" role="status">{{ engineering.message }}</div>
           <RailApDesignConstructionPreview :key="workspace.project.id" :data="sourceData" :engineering="mode === 'preview' ? engineering : undefined"
             :interval-labels="workspace.point_interval_labels" :project-name="workspace.project.name" :version-label="versionLabel"
             @scope="reportScope = $event" />
@@ -1010,9 +1019,10 @@ onBeforeRouteLeave(mayLeave)
           </nav>
         <main class="design-body">
           <div v-if="projectionFailed && ['left', 'right', 'access', 'statistics', 'review'].includes(tab)" class="projection-warning" role="status">
-            <span>{{ label('工程计算暂不可用') }} <small v-if="projectionError">HTTP {{ projectionError }}</small></span>
+            <span>{{ projectionMessage || label('工程计算暂不可用') }} <small v-if="projectionError">HTTP {{ projectionError }}</small></span>
             <el-button size="small" @click="projectionAttempt++">{{ label('重试') }}</el-button>
           </div>
+          <div v-if="engineering?.code && engineering.code !== 'OK' && engineering.message && ['left', 'right', 'access', 'auxiliary', 'statistics'].includes(tab)" class="projection-warning" role="status">{{ engineering.message }}</div>
           <template v-if="tab === 'project'">
             <div class="design-form">
               <label>{{ label('项目名称') }} <output>{{ workspace.project.name }}</output></label>
@@ -1203,7 +1213,14 @@ onBeforeRouteLeave(mayLeave)
                 <option v-for="line in scopedAuxiliary" :key="line.id" :value="line.id">{{ line.name }}</option>
               </select>
             </label>
-            <RailApDesignAxis v-if="selectedAuxiliary" :key="`axis-${selectedAuxiliary.id}`" :prefix="selectedAuxiliary.chainage_prefix"
+            <section v-for="track in engineering?.source_auxiliary_tracks?.filter(item => item.parent_id === selectedAuxiliary?.id)" :key="track.id" class="design-source-track">
+              <h3>{{ track.name }}</h3>
+              <p v-if="track.bounds_source === 'observed_points'">{{ label('源表点位范围') }}</p>
+              <RailApDesignAxis :side="track.side === 'shared' ? undefined : track.side" :prefix="track.chainage_prefix"
+                :projection="engineering?.aux_alignments?.[track.id]" :points="auxiliaryPoints" :selected-id="selectedPointId"
+                show-point-chainage @point="inspectPoint" @feature="inspectFeature" />
+            </section>
+            <RailApDesignAxis v-if="selectedAuxiliary && !engineering?.source_auxiliary_tracks?.some(item => item.parent_id === selectedAuxiliary?.id)" :key="`axis-${selectedAuxiliary.id}`" :prefix="selectedAuxiliary.chainage_prefix"
               :local="selectedAuxiliary.positioning === 'local'" :projection="engineering?.aux_alignments?.[selectedAuxiliary.id]"
               :points="auxiliaryPoints" :selected-id="selectedPointId" @point="inspectPoint" @feature="inspectFeature" />
             <div v-if="selectedAuxiliary" class="design-form" :aria-label="label('辅助线路间距规则')">

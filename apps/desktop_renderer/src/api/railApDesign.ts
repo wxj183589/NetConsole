@@ -1,4 +1,4 @@
-import { apiRequest } from './client'
+import { ApiRequestError, apiRequest } from './client'
 
 export type RailDesignSide = 'left' | 'right'
 export type RailDesignDirection = 'up' | 'down'
@@ -264,12 +264,21 @@ export interface RailDesignStatisticRow {
 }
 
 export interface RailDesignEngineeringPreview {
+  success?: boolean
+  code?: string
+  message?: string
   issues: RailDesignIssue[]
   engineering_summary?: RailDesignEngineeringSummary
   review?: { affected_point_ids: string[]; changed_sections: string[] }
   point_spacing?: Record<string, { distance_m: number; source: 'source' | 'geometry'; status: 'pending' | 'compliant' | 'exceeded' }>
   alignments: Partial<Record<RailDesignSide, RailDesignAxisProjection | null>>
   aux_alignments?: Record<string, RailDesignAxisProjection>
+  source_auxiliary_tracks?: (RailDesignAuxiliaryLine & {
+    parent_id: string
+    side: RailDesignSide | 'shared'
+    bounds_source: 'engineering' | 'observed_points'
+    point_ids: string[]
+  })[]
   statistics: {
     total: number
     left: number
@@ -445,10 +454,18 @@ export function startRailDesignPdfExport(address: VersionAddress, selection: Rai
   return apiRequest(versionPath(address, '/export-pdf'), { method: 'POST', body: JSON.stringify(selection) })
 }
 
+async function engineeringResponse(path: string, options: RequestInit): Promise<RailDesignEngineeringPreview> {
+  const result = await apiRequest<RailDesignEngineeringPreview>(path, options)
+  if (!result || typeof result.success !== 'boolean' || !result.alignments || !result.statistics || !Array.isArray(result.issues)) {
+    throw new ApiRequestError('后端未返回工程计算结果，请重新启动 NetConsole 后重试。', 0, 'INVALID_ENGINEERING_RESPONSE')
+  }
+  return result
+}
+
 export function previewRailDesignEngineering(
   address: VersionAddress, data: RailDesignData, signal?: AbortSignal,
 ): Promise<RailDesignEngineeringPreview> {
-  return apiRequest(versionPath(address, '/engineering-draft-preview'), {
+  return engineeringResponse(versionPath(address, '/engineering-draft-preview'), {
     method: 'POST', body: JSON.stringify({ data }), signal,
   })
 }
@@ -456,5 +473,5 @@ export function previewRailDesignEngineering(
 export function getSavedRailDesignEngineering(
   address: VersionAddress, revision: number, signal?: AbortSignal,
 ): Promise<RailDesignEngineeringPreview> {
-  return apiRequest(`${versionPath(address, '/engineering-preview')}&revision=${revision}`, { method: 'GET', signal })
+  return engineeringResponse(`${versionPath(address, '/engineering-preview')}&revision=${revision}`, { method: 'GET', signal })
 }

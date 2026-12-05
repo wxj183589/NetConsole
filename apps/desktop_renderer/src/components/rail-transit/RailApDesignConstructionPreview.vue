@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue'
-import type { RailDesignAxisProjection, RailDesignData, RailDesignEngineeringPreview, RailDesignPoint, RailDesignSide, RailDesignStatisticRow } from '../../api/railApDesign'
+import type { RailDesignAuxiliaryLine, RailDesignAxisProjection, RailDesignData, RailDesignEngineeringPreview, RailDesignPoint, RailDesignSide, RailDesignStatisticRow } from '../../api/railApDesign'
 import { formatRailDesignChainage } from '../../utils/railChainage'
 import RailApDesignAxis from './RailApDesignAxis.vue'
 import RailApDesignEngineeringSummary from './RailApDesignEngineeringSummary.vue'
@@ -87,6 +87,11 @@ const matchingAuxiliary = computed(() => props.data.auxiliary.filter(line => {
   return displayMode.value !== 'conditions' && layers[type] && (!filters.type || filters.type === type) && (!filters.region || filters.region === line.region_id)
     && (!filters.station || filters.station === line.station_id || points.value.some(point => point.auxiliary_id === line.id))
     && !filters.interval && (!filters.direction || filters.direction === 'not_applicable')
+}))
+type SourceTrack = NonNullable<RailDesignEngineeringPreview['source_auxiliary_tracks']>[number]
+const displayAuxiliary = computed(() => matchingAuxiliary.value.flatMap<{ line: RailDesignAuxiliaryLine; track?: SourceTrack }>(line => {
+  const tracks = props.engineering?.source_auxiliary_tracks?.filter(track => track.parent_id === line.id) || []
+  return tracks.length ? tracks.map(track => ({ line: track, track })) : [{ line, track: undefined }]
 }))
 
 function axis(projection?: RailDesignAxisProjection | null): RailDesignAxisProjection | undefined {
@@ -256,11 +261,12 @@ watch(() => props.data, next => {
                 show-point-chainage :show-spacing="layers.spacing" :spacing-labels="spacing" @point="openPoint"
                 @anchor="$event.kind === 'station' && openStation($event.id)" @interval="openInterval($event.id)" />
             </template>
-            <section v-for="line in matchingAuxiliary" :key="line.id" class="preview-auxiliary">
+            <section v-for="{ line, track } in displayAuxiliary" :key="line.id" class="preview-auxiliary" :data-aux-track="line.id">
               <h3>{{ line.name }}</h3>
-              <RailApDesignAxis :prefix="line.chainage_prefix" :local="line.positioning === 'local'" :projection="axis(engineering?.aux_alignments?.[line.id])"
+              <p v-if="track?.bounds_source === 'observed_points'">{{ label('源表点位范围') }}</p>
+              <RailApDesignAxis :side="track?.side === 'shared' ? undefined : track?.side" :prefix="line.chainage_prefix" :local="line.positioning === 'local'" :projection="axis(engineering?.aux_alignments?.[line.id])"
                 :points="points" :selected-id="selectedPoint?.id" :viewport-width="axisWidth" shared-viewport :show-spacing="layers.spacing"
-                :spacing-labels="spacing" @point="openPoint" />
+                :spacing-labels="spacing" show-point-chainage @point="openPoint" />
               <div v-if="!engineering?.aux_alignments?.[line.id]" class="preview-point-links">
                 <button v-for="point in points.filter(item => item.auxiliary_id === line.id)" :key="point.id" type="button" @click="openPoint(point)">{{ point.code }}</button>
               </div>

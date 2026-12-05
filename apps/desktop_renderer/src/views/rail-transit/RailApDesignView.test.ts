@@ -220,6 +220,25 @@ describe('AP placement design workspace', () => {
     expect(api.saveRailDesignVersion).not.toHaveBeenCalled()
   })
 
+  it('distinguishes a non-JSON HTTP 200 from a valid business failure', async () => {
+    api.getRailDesignProject.mockResolvedValue({
+      ...workspace, version: { ...workspace.version, status: 'published' },
+    })
+    api.getSavedRailDesignEngineering
+      .mockRejectedValueOnce(Object.assign(new Error('HTML fallback'), { status: 200, code: 'INVALID_JSON_RESPONSE' }))
+      .mockResolvedValueOnce({
+        success: false, code: 'AP_DESIGN_NO_ENGINEERING_AXIS', message: '左线长短链分段待核查',
+        issues: [], alignments: {},
+        statistics: { left: 0, right: 0 },
+      })
+    const { button, view } = await openPage()
+    await vi.waitFor(() => expect(view.text()).toContain('后端未返回工程数据'))
+    expect(view.text()).not.toContain('HTTP 200')
+    await button('重试').trigger('click')
+    await vi.waitFor(() => expect(view.text()).toContain('左线长短链分段待核查'))
+    expect(view.text()).not.toContain('HTTP 200')
+  })
+
   it('projects the engineering axis, opens point attributes, and drills into server statistic IDs', async () => {
     api.getRailDesignProject.mockResolvedValue({
       ...workspace, version: { ...workspace.version, data: { ...workspace.version.data, points: [point] } },

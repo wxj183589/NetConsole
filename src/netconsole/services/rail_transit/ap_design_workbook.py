@@ -1081,9 +1081,11 @@ def read_design_workbook(content: bytes, *, identity_scope: str = "") -> dict[st
         )
         if not canonical:
             from netconsole.services.rail_transit.ap_design_chainage_source import preserve_legacy_auxiliary_chainage
+            from netconsole.services.rail_transit.ap_design_historical_geometry import preserve_legacy_geometry
 
             for title, rows in rows_by_sheet.items():
                 preserve_legacy_auxiliary_chainage(data["points"], title, rows)
+            preserve_legacy_geometry(data, rows_by_sheet, layout["sheets"])
         if canonical:
             archived = layout.get("prior_source") or {}
             for key, value in (archived.get("design_rule_metadata") or {}).items():
