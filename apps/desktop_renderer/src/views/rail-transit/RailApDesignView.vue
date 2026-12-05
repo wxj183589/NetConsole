@@ -548,6 +548,14 @@ onBeforeRouteLeave(mayLeave)
             <div class="design-metrics">
               <span v-for="metric in metrics" :key="metric.title">{{ label(metric.title) }} <strong>{{ metric.value }}</strong></span>
             </div>
+            <section v-if="draft.rules.source_spacing_rules?.length" class="design-source-spacing">
+              <h3>{{ label('原表间距规则') }}</h3>
+              <dl v-for="rule in draft.rules.source_spacing_rules" :key="rule.source_label">
+                <dt>{{ rule.source_label }}</dt>
+                <dd>{{ label('最佳距离（m）') }} {{ rule.min_spacing_m }}–{{ rule.best_max_m }}</dd>
+                <dd>{{ label('容忍距离（m）') }} {{ rule.max_spacing_m }}</dd>
+              </dl>
+            </section>
             <div class="design-form">
               <label>
                 {{ label('所属线路') }}
@@ -699,6 +707,11 @@ onBeforeRouteLeave(mayLeave)
 </template>
 
 <style scoped>
+.design-source-spacing { border: 1px solid var(--nc-border); padding: 8px 12px; border-radius: 6px; }
+.design-source-spacing h3 { margin: 0 0 6px; font-size: 13px; }
+.design-source-spacing dl { margin: 3px 0; display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.design-source-spacing dt { min-width: 9em; }
+.design-source-spacing dd { margin: 0; color: var(--nc-text-secondary); }
 .rail-ap-design { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; gap: 8px; overflow: hidden; color: var(--nc-text-primary); }
 .design-header, .design-projects, .design-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .design-header { justify-content: space-between; }

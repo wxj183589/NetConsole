@@ -63,7 +63,7 @@ export function stationFields(organizationStations: DesignFieldOption[]): Design
   return [
     textField('code', '车站编号', true),
     textField('name', '车站名称', true),
-    { ...selectField('station_uid', '组织结构车站', organizationStations), hiddenColumn: true },
+    selectField('station_uid', '组织结构车站', organizationStations),
     selectField('environment', '线路环境', environmentOptions()),
     selectField('platform_type', '站台形式', optionList({ side: '侧式', island: '岛式', other: '其他' })),
     numberField('left_m', '左线中心里程（m）', true),

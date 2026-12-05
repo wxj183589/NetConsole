@@ -110,6 +110,7 @@ describe('AP placement design workspace', () => {
               full_name: '正式工程方案全名', source_version: 'V1.0.2', source_date: '2025-11-07',
               source_status: '正式发布', filename: '工程资料.xlsx', sha256: 'abc123',
             },
+            source_spacing_rules: [{ source_label: '直道', min_spacing_m: 90, best_max_m: 130, max_spacing_m: 150 }],
           },
           auxiliary: [
             { id: 'siding', name: '辅助一区', type: 'stabling' },
@@ -130,6 +131,7 @@ describe('AP placement design workspace', () => {
     expect(source.text()).toContain('原始文件日期2025-11-07')
     expect(source.text()).toContain('原始文件状态正式发布')
     expect(source.get('details').text()).toContain('abc123')
+    expect(view.get('.design-source-spacing').text()).toContain('90–130')
     const metrics = view.get('.design-metrics').text()
     expect(metrics).toContain('设计点位 103')
     expect(metrics).toContain('左线 1')

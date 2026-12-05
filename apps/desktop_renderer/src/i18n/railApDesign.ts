@@ -1,4 +1,7 @@
 const en: Record<string, string> = {
+  '原表间距规则': 'Source workbook spacing rules',
+  '最佳距离（m）': 'Preferred spacing (m)',
+  '容忍距离（m）': 'Maximum spacing (m)',
   'AP 布点设计': 'AP Placement Design',
   '设计项目': 'Design project',
   '项目名称': 'Project name',

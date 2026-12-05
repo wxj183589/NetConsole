@@ -33,6 +33,14 @@ export interface RailDesignRules extends Partial<RailDesignSpacing> {
   line_name?: string
   phase?: string
   source_workbook_identity?: RailDesignWorkbookIdentity
+  source_spacing_rules?: RailDesignSourceSpacing[]
+}
+
+export interface RailDesignSourceSpacing {
+  source_label: string
+  min_spacing_m: number
+  best_max_m: number
+  max_spacing_m: number
 }
 
 export interface RailDesignStation {
