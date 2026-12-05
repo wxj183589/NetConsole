@@ -34,3 +34,15 @@
 `D:\study\NetConsole-Workspace\reports\tests\ui-org-structure\organization-integration-20261204`
 
 当前状态：PASS。Kiteline CDP 9339 与 Kiteline 可执行体在本机不可用，因此使用真实 Electron 原生窗口操作与截图完成验收；未启动替代浏览器。
+
+## 2026-12-05 AP 自动归属复验
+
+本轮在源码 Electron、`D:\NetConsoleData-dev`、`hzdt-09`、业务数据只读回放模式下复验组织结构车站工作台；启动契约会更新开发配置、日志和 SQLite WAL/SHM 运行附件，不等同于整个数据根零写入：
+
+| 场景 | 结果 | 证据 |
+| --- | --- | --- |
+| 2560×1392 车站工作台 | PASS，兴盛路站 29 台 AP 均显示物理站点 | `D:\study\NetConsole-Workspace\reports\tests\organization-station-affiliation-20261205\01-station-workspace-2560x1392.png` |
+| 1920×1080 车站工作台 | PASS，无页面横向溢出，列表与状态列无覆盖 | `D:\study\NetConsole-Workspace\reports\tests\organization-station-affiliation-20261205\02-station-workspace-1920x1080.png` |
+| AP 详情与工程归属 | PASS，物理接入路径已确认，方向与区间仍明确待配置 | `D:\study\NetConsole-Workspace\reports\tests\organization-station-affiliation-20261205\03-ap-detail-1920x1080.png` |
+
+机器可读结果见同目录 `acceptance.json`：`station_rows=29`、`confirmed_labels=29`、`unassigned_labels=0`、`section_unconfigured=29`、`page_overflow=0`。

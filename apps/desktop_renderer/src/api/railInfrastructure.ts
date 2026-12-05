@@ -243,6 +243,12 @@ export interface StationApResource {
   interface_name: string
   link_status: string
   recognition_status: 'identified' | 'unidentified'
+  physical_station_uid: string
+  physical_station_id: string
+  physical_station_name: string
+  physical_station_source: string
+  station_affiliation_status: 'confirmed' | 'conflict' | 'unresolved'
+  station_affiliation_reason: string
   assignment: ApEngineeringAssignment | null
 }
 export interface StationWorkspace {

@@ -70,14 +70,15 @@ describe('Infrastructure workbench', () => {
     api.getStationWorkspace.mockResolvedValue({
       revision:'1',station_uid:'station-1',station_name:'大道站',station_code:'0101',line_name:'试验线',construction_stage:'phase_1',work_scope_status:null,platform_layout:'unknown',direction_rule:'规则',direction_configured:false,writable:true,
       switches:[{device_uuid:'sw-1',name:'交换机 A',ap_count:1}],sections:[],area_groups:[],
-      aps:[{row_id:'row',ap_identity_entity_id:'ap-id',ap_uuid:'ap',ap_name:'AP-01',ap_mac:'0000-0000-0001',serial_number:'',model:'',switch_device_uuid:'sw-1',switch_name:'交换机 A',interface_name:'GE1/0/10',link_status:'unknown',recognition_status:'identified',assignment:null}],
+      aps:[{row_id:'row',ap_identity_entity_id:'ap-id',ap_uuid:'ap',ap_name:'AP-01',ap_mac:'0000-0000-0001',serial_number:'',model:'',switch_device_uuid:'sw-1',switch_name:'交换机 A',interface_name:'GE1/0/10',link_status:'unknown',recognition_status:'identified',physical_station_uid:'station-1',physical_station_id:'base-1',physical_station_name:'大道站',physical_station_source:'switch_lldp_exact',station_affiliation_status:'confirmed',station_affiliation_reason:'',assignment:null}],
     })
     const wrapper = mount(InfrastructureWorkbench, {props:{siteId:'demo'},global:{stubs:{DeviceDetailPanel:true,RelationshipEditor:true,ElAlert:true,ElButton:true},directives:{loading:()=>{}}}})
     await flushPromises()
     await wrapper.get('.organization .tree-node').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('AP-01')
-    expect(wrapper.text()).toContain('未归属')
+    expect(wrapper.text()).toContain('大道站')
+    expect(wrapper.text()).toContain('区间未配置')
     expect(wrapper.text()).toContain('GE1/0/10')
     wrapper.unmount()
   })

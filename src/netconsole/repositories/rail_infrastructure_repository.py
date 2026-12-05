@@ -91,6 +91,18 @@ class _OrganizationNodeIdentity:
     identity_conflict: str = ""
 
 
+@dataclass(frozen=True)
+class StationDeviceAffiliation:
+    """Read-only projection from organization ownership to a stable station."""
+
+    device_uuid: str
+    node_uid: str = ""
+    station_id: str = ""
+    station_name: str = ""
+    status: str = "unresolved"
+    reason: str = ""
+
+
 class RailInfrastructureRepository:
     def __init__(self, database: Database) -> None:
         self.database = database
@@ -262,6 +274,118 @@ class RailInfrastructureRepository:
     def base_revision(self) -> str:
         with closing(self.database.connect_readonly()) as conn:
             return self._base_revision(conn)
+
+    def station_device_affiliations(self) -> dict[str, StationDeviceAffiliation]:
+        """Project station ownership without mutating legacy device fields.
+
+        Organization links are authoritative once organization initialization has
+        completed. Legacy ``devices.station_id`` remains compatibility evidence;
+        disagreement is exposed as a conflict instead of choosing either side.
+        """
+
+        if not self.database.exists():
+            return {}
+        with closing(self.database.connect_readonly()) as conn:
+            tables = {
+                str(row[0])
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            required = {
+                "schema_metadata",
+                "devices",
+                "rail_infra_node",
+                "rail_infra_node_layout",
+                "rail_infra_device_link",
+                "ap_extension_points",
+            }
+            if not required <= tables or not self._organization_initialized(conn):
+                return {}
+
+            station_rows: dict[str, list[tuple[str, str]]] = defaultdict(list)
+            for row in conn.execute(
+                "SELECT station_id,station_name,raw_payload_json FROM ap_extension_points "
+                "WHERE belong_type='__base_station__'"
+            ):
+                try:
+                    payload = json.loads(str(row["raw_payload_json"] or "{}"))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    payload = {}
+                if not isinstance(payload, dict):
+                    continue
+                node_uid = str(
+                    payload.get("node_uid") or payload.get("station_node_uid") or ""
+                ).strip()
+                station_id = str(row["station_id"] or "").strip()
+                if node_uid and station_id:
+                    value = (station_id, str(row["station_name"] or "").strip())
+                    if value not in station_rows[node_uid]:
+                        station_rows[node_uid].append(value)
+
+            legacy = {
+                str(row["device_uuid"]): (
+                    str(row["station_id"] or "").strip(),
+                    str(row["station"] or "").strip(),
+                )
+                for row in conn.execute(
+                    "SELECT device_uuid,station_id,station FROM devices"
+                )
+            }
+            links: dict[str, list[tuple[str, str]]] = defaultdict(list)
+            for row in conn.execute(
+                "SELECT l.device_uuid,n.node_uid,"
+                "COALESCE(NULLIF(layout.display_name,''),n.official_name) AS node_name "
+                "FROM rail_infra_device_link l "
+                "JOIN rail_infra_node n ON n.node_uid=l.node_uid "
+                "LEFT JOIN rail_infra_node_layout layout USING(node_uid) "
+                "WHERE n.node_type='station' ORDER BY l.device_uuid,n.node_uid"
+            ):
+                value = (str(row["node_uid"]), str(row["node_name"] or "").strip())
+                if value not in links[str(row["device_uuid"])]:
+                    links[str(row["device_uuid"])].append(value)
+
+            result: dict[str, StationDeviceAffiliation] = {}
+            for device_uuid, nodes in links.items():
+                if len(nodes) != 1:
+                    result[device_uuid] = StationDeviceAffiliation(
+                        device_uuid=device_uuid,
+                        status="conflict",
+                        reason="MULTIPLE_ORGANIZATION_STATIONS",
+                    )
+                    continue
+                node_uid, node_name = nodes[0]
+                stations = station_rows.get(node_uid, [])
+                if len(stations) != 1:
+                    result[device_uuid] = StationDeviceAffiliation(
+                        device_uuid=device_uuid,
+                        node_uid=node_uid,
+                        station_name=node_name,
+                        status="conflict" if len(stations) > 1 else "unresolved",
+                        reason=(
+                            "MULTIPLE_STABLE_STATION_IDS"
+                            if len(stations) > 1
+                            else "STABLE_STATION_ID_MISSING"
+                        ),
+                    )
+                    continue
+                station_id, station_name = stations[0]
+                legacy_station_id, _legacy_station_name = legacy.get(device_uuid, ("", ""))
+                if legacy_station_id and legacy_station_id != station_id:
+                    result[device_uuid] = StationDeviceAffiliation(
+                        device_uuid=device_uuid,
+                        node_uid=node_uid,
+                        station_name=station_name or node_name,
+                        status="conflict",
+                        reason="LEGACY_ORGANIZATION_STATION_CONFLICT",
+                    )
+                    continue
+                result[device_uuid] = StationDeviceAffiliation(
+                    device_uuid=device_uuid,
+                    node_uid=node_uid,
+                    station_id=station_id,
+                    station_name=station_name or node_name,
+                    status="matched",
+                )
+            return result
 
     @staticmethod
     def _require_current_schema(conn) -> None:

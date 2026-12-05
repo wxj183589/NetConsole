@@ -272,6 +272,14 @@ class StationApResourceDTO(ApiModel):
     interface_name: str = ""
     link_status: str = ""
     recognition_status: Literal["identified", "unidentified"] = "unidentified"
+    physical_station_uid: str = ""
+    physical_station_id: str = ""
+    physical_station_name: str = ""
+    physical_station_source: str = ""
+    station_affiliation_status: Literal["confirmed", "conflict", "unresolved"] = (
+        "unresolved"
+    )
+    station_affiliation_reason: str = ""
     assignment: ApEngineeringAssignmentDTO | None = None
 
 

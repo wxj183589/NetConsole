@@ -103,7 +103,6 @@ const stationFocusApId = ref('')
 let restoredSite = ''
 
 const node = computed(() => snapshot.value?.nodes.find((item) => item.uid === selectedUid.value))
-const stationNodes = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'station') || [])
 const selectedNodeKindLabel = computed(() => node.value ? kindOptions.find(([kind]) => kind === node.value?.kind)?.[1] || node.value.kind : '')
 const depotCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'depot' || item.kind === 'parking_yard').length ?? 0)
 const stationCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'station').length ?? 0)
@@ -599,7 +598,7 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
 
       <main class="organization-main" :class="'density-' + density">
         <InfrastructureLineOverview v-if="snapshot && !node && !showUnassociated" :snapshot="snapshot" @station="selectNode" />
-        <InfrastructureStationWorkbench v-else-if="node?.kind === 'station'" :site-id="siteId" :node="node" :station-nodes="stationNodes" :topology-nodes="snapshot?.nodes || []" :focus-ap-id="stationFocusApId"
+        <InfrastructureStationWorkbench v-else-if="node?.kind === 'station'" :site-id="siteId" :node="node" :topology-nodes="snapshot?.nodes || []" :focus-ap-id="stationFocusApId"
           @workspace="stationWorkspace = $event" @refresh="retry++" />
         <InfrastructureControlCenterWorkbench v-else-if="node && ['cocc','bocc'].includes(node.kind)" :node="node" :line-name="snapshot?.line_name || ''" @archive="openRoute('device-detail', $event)" />
         <template v-else>

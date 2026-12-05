@@ -3069,6 +3069,10 @@ class DeviceManagementWebService:
         from netconsole.repositories.ac_repository import AcRepository
         from netconsole.services.trackside_ap_business import (
             build_trackside_ap_business_rows,
+            project_station_switch_device,
+        )
+        from netconsole.repositories.rail_infrastructure_repository import (
+            RailInfrastructureRepository,
         )
         from netconsole.services.rail_transit.effective_trackside_ap_scope import (
             resolve_effective_trackside_ap_scope_from_database,
@@ -3076,6 +3080,10 @@ class DeviceManagementWebService:
 
         site = self.current_site_id()
         database = Database(self.paths.site_db_path(site))
+        affiliation = RailInfrastructureRepository(database).station_device_affiliations().get(
+            str(device.device_uuid or "")
+        )
+        device = project_station_switch_device(device, affiliation)
         device_uuid = str(device.device_uuid or "")
         lookup = build_switch_data_lookup([device], {device_uuid: optical_modules})
         fact_repository = DeviceFactRepository(database)

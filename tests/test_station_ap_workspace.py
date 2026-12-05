@@ -79,7 +79,86 @@ def test_station_workspace_uses_exact_switch_scope_and_natural_port_order(tmp_pa
     assert [group.key for group in result.area_groups] == ["up"]
     assert result.area_groups[0].section_uids == ["section-up"]
     assert all(item.assignment is None for item in result.aps)
+    assert all(item.physical_station_uid == "station-a" for item in result.aps)
+    assert all(item.physical_station_id == "base-a" for item in result.aps)
+    assert all(item.physical_station_name == "车站A" for item in result.aps)
+    assert all(item.station_affiliation_status == "confirmed" for item in result.aps)
     assert trackside.calls == [("demo", {"page": 1, "page_size": 200})]
+
+
+def test_station_workspace_marks_cross_station_switch_ownership_as_conflict(tmp_path):
+    db_path = tmp_path / "devices.db"
+    Database(db_path).initialize()
+    switch = InfrastructureDeviceDTO(
+        device_uuid="switch-shared", name="SW-SHARED", device_type="SW",
+        device_role="switch", source="engineering",
+    )
+    station_a = InfrastructureNodeDTO(
+        uid="station-a", kind="station", code="0101", name="车站A", source="engineering",
+        station=StationDTO(id="base-a", node_uid="station-a", name="车站A"),
+        devices=[switch],
+    )
+    station_b = InfrastructureNodeDTO(
+        uid="station-b", kind="station", code="0102", name="车站B", source="engineering",
+        station=StationDTO(id="base-b", node_uid="station-b", name="车站B"),
+        devices=[switch.model_copy(deep=True)],
+    )
+    snapshot = InfrastructureDTO(
+        site_id="demo", site_name="测试", line_name="测试线", schema_available=True,
+        organization_initialized=True, organization_writable=True, device_count=1,
+        unassociated_device_count=0, unresolved_binding_count=0,
+        nodes=[station_a, station_b],
+    )
+    row = TracksideApBusinessRowDTO(
+        row_id="row-1", ap_identity_entity_id="identity-1", ap_uuid="ap-1",
+        ap_name="AP-1", ap_mac="0011-2233-4455", switch_device_uuid="switch-shared",
+        device_name="SW-SHARED", interface_name="GE1/0/1", link_status="UP",
+        recognition_status="identified", lldp_match_status="MATCHED",
+        ap_match_source="LLDP_MAC",
+    )
+
+    result = RailInfrastructureApplicationService(
+        _BaseQuery(db_path, snapshot), _TracksideQuery([row]),
+    ).station_workspace("demo", "station-a")
+
+    assert len(result.aps) == 1
+    assert result.aps[0].station_affiliation_status == "conflict"
+    assert result.aps[0].station_affiliation_reason == "AP_PHYSICAL_STATION_AMBIGUOUS"
+    assert result.aps[0].physical_station_uid == ""
+
+
+def test_station_workspace_does_not_confirm_node_without_stable_station_id(tmp_path):
+    db_path = tmp_path / "devices.db"
+    Database(db_path).initialize()
+    switch = InfrastructureDeviceDTO(
+        device_uuid="switch-a", name="SW-A", device_type="SW",
+        device_role="switch", source="engineering",
+    )
+    station = InfrastructureNodeDTO(
+        uid="station-a", kind="station", code="0101", name="车站A",
+        source="engineering", devices=[switch],
+    )
+    snapshot = InfrastructureDTO(
+        site_id="demo", site_name="测试", line_name="测试线", schema_available=True,
+        organization_initialized=True, organization_writable=True, device_count=1,
+        unassociated_device_count=0, unresolved_binding_count=0, nodes=[station],
+    )
+    row = TracksideApBusinessRowDTO(
+        row_id="row-1", ap_identity_entity_id="identity-1", ap_uuid="ap-1",
+        ap_name="AP-1", ap_mac="0011-2233-4455", switch_device_uuid="switch-a",
+        device_name="SW-A", interface_name="GE1/0/1", link_status="UP",
+        recognition_status="identified", lldp_match_status="MATCHED",
+        ap_match_source="LLDP_MAC",
+    )
+
+    result = RailInfrastructureApplicationService(
+        _BaseQuery(db_path, snapshot), _TracksideQuery([row]),
+    ).station_workspace("demo", "station-a")
+
+    assert result.aps[0].physical_station_uid == "station-a"
+    assert result.aps[0].physical_station_id == ""
+    assert result.aps[0].station_affiliation_status == "unresolved"
+    assert result.aps[0].station_affiliation_reason == "STABLE_STATION_ID_MISSING"
 
 
 def test_station_workspace_regions_come_from_engineering_configuration_not_ap_count(tmp_path):

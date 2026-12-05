@@ -45,3 +45,25 @@
 
 `PRODUCTION_DATA_MODIFIED=0`
 `DATABASES_REMOVED=0`
+
+## 2026-12-05 AP 物理站点归属补充验证
+
+| 检查 | 结果 |
+| --- | --- |
+| 组织结构、车站工作台、轨旁快照、统计和导出定向 pytest | PASS，102 项 |
+| 车站工作台 Renderer 定向 Vitest | PASS，2 个文件、7 项 |
+| 修改范围 Ruff | PASS |
+| Renderer TypeScript 与 production build | PASS |
+| `git diff --check` | PASS |
+| 真实 Electron `hzdt-09`，2560×1392 / 1920×1080 | PASS |
+
+真实 Electron 使用 `D:\NetConsoleData-dev` 的 DEVELOPMENT 业务回放模式，业务数据只读且采集禁用。兴盛路站工作台显示 29 台 AP，29 台物理站点均为兴盛路站，未归属为 0；29 台方向/区间仍显示未配置，证明自动物理归属没有越权生成工程区域。1920×1080 页面横向溢出为 0，AP 详情抽屉可正常打开。
+
+本轮证据：`D:\study\NetConsole-Workspace\reports\tests\organization-station-affiliation-20261205`。
+
+Workspace layout 检查为 `FAIL`：发现两个既有非标准 `temp` 容器 `station-ap-runtime-20261204` 和 `station-ap-candidate-runtime-20261205`。本轮没有创建、移动或删除它们；在归属和回收条件未确认前保留并报告。
+
+数据影响复核：`devices.db` 最后修改时间保持 `2026-12-04 23:39:43`，关闭 Electron 前后 SHA-256 均为 `F8EF68A77BC39034F1230757764250BE4E8366079F7DD4E383A4B424881FBD5E`。真实开发模式按启动契约更新了 `config/application.json`、`config/storage-manifest.json`、运行日志，以及 `tasks.db` 和 Ground 索引的 WAL/SHM 运行附件；没有执行组织关系、AP 工程归属或设备采集写入。
+
+`PRODUCTION_DATA_MODIFIED=0`
+`DATABASES_REMOVED=0`

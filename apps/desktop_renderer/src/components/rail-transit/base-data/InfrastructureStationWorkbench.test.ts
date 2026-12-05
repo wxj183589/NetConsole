@@ -52,6 +52,8 @@ const workspace: StationWorkspace = {
     row_id: 'row-1', ap_identity_entity_id: 'identity-1', ap_uuid: 'ap-1', ap_name: 'FIT-AP-01',
     ap_mac: '0000-0000-0001', serial_number: 'SN-01', model: 'WA', switch_device_uuid: 'switch-a',
     switch_name: 'SW-01', interface_name: 'GE1/0/2', link_status: 'UP', recognition_status: 'identified',
+    physical_station_uid: 'station-a', physical_station_id: 'base-a', physical_station_name: '车站A',
+    physical_station_source: 'switch_lldp_exact', station_affiliation_status: 'confirmed', station_affiliation_reason: '',
     assignment: {
       ap_identity_entity_id: 'identity-1', station_uid: 'station-a', station_name: '车站A',
       direction: 'up', section_uid: 'section-up', section_name: 'A-B 上行区间',
@@ -85,7 +87,7 @@ describe('Infrastructure station workbench', () => {
   it('opens and closes the AP drawer and loads assignment history on demand', async () => {
     const wrapper = mount(InfrastructureStationWorkbench, {
       attachTo: document.body,
-      props: { siteId: 'demo', node: station, stationNodes: [station] },
+      props: { siteId: 'demo', node: station },
       global: { directives: { loading: () => {} } },
     })
     await flushPromises()
@@ -108,7 +110,7 @@ describe('Infrastructure station workbench', () => {
   it('renders only configured region groups and saves a single assignment through preview then apply', async () => {
     const wrapper = mount(InfrastructureStationWorkbench, {
       attachTo: document.body,
-      props: { siteId: 'demo', node: station, stationNodes: [station] },
+      props: { siteId: 'demo', node: station },
       global: { directives: { loading: () => {} } },
     })
     await flushPromises()
@@ -121,7 +123,7 @@ describe('Infrastructure station workbench', () => {
 
     button('FIT-AP-01').click()
     await flushPromises()
-    button('编辑归属').click()
+    button('编辑工程区域').click()
     await flushPromises()
     expect(document.body.textContent).toContain('编辑 AP 工程归属')
     button('预览并保存').click()

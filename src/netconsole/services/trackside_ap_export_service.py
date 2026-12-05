@@ -373,6 +373,13 @@ def _load_trackside_ap_business_snapshot_once(
     }
     unavailable_sources: list[dict[str, str]] = []
     context = scope_context
+    from netconsole.repositories.rail_infrastructure_repository import (
+        RailInfrastructureRepository,
+    )
+
+    organization_affiliations = RailInfrastructureRepository(
+        repository.database
+    ).station_device_affiliations()
 
     def source_failure(
         source: str,
@@ -413,7 +420,9 @@ def _load_trackside_ap_business_snapshot_once(
             exc,
         )
     try:
-        runtime_station_rows = ac_repository.list_trackside_ap_runtime_station_evidence_rows()
+        runtime_station_rows = ac_repository.list_trackside_ap_runtime_station_evidence_rows(
+            organization_affiliations
+        )
     except Exception as exc:
         runtime_station_rows = []
         source_statuses["lldp"] = "failed"
@@ -425,6 +434,7 @@ def _load_trackside_ap_business_snapshot_once(
             repository.database,
             site_name,
             project_phase=context.project_phase,
+            organization_affiliations=organization_affiliations,
         )
     except Exception as exc:
         all_devices = []
@@ -595,7 +605,9 @@ def _load_trackside_ap_business_snapshot_once(
         reference_rows=station_rows,
         resource_rows=fit_ap_resource_input,
         runtime_station_rows=runtime_station_rows,
-        switch_identity_rows=ac_repository.list_trackside_switch_identity_rows(),
+        switch_identity_rows=ac_repository.list_trackside_switch_identity_rows(
+            organization_affiliations
+        ),
         runtime_snapshot=runtime_snapshot,
     )
     switch_lookup = build_switch_data_lookup(devices, optical_by_device)

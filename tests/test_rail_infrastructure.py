@@ -71,6 +71,46 @@ def test_v5_organization_remains_readable_without_v6_ap_assignment_table(tmp_pat
     assert after == before
 
 
+def test_station_device_affiliation_projects_organization_and_rejects_legacy_conflict(tmp_path):
+    database = Database(tmp_path / "devices.db")
+    database.initialize()
+    with closing(database.connect()) as conn, conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_metadata(key,value,created_at,updated_at) "
+            "VALUES ('rail_organization_initialized_v1','device_groups','t','t')"
+        )
+        conn.execute(
+            "INSERT INTO rail_infra_node(node_uid,node_type,code,official_name) "
+            "VALUES ('station-a','station','0101','车站A')"
+        )
+        conn.execute(
+            "INSERT INTO ap_extension_points(site_id,belong_type,station_id,station_name,"
+            "ap_point_code,raw_payload_json,created_at,updated_at) "
+            "VALUES ('demo','__base_station__','base-a','车站A','-',"
+            "'{\"node_uid\":\"station-a\",\"node_type\":\"station\"}','t','t')"
+        )
+        for device_uuid, station_id in (("switch-a", ""), ("switch-conflict", "base-b")):
+            conn.execute(
+                "INSERT INTO devices(device_uuid,name,device_type,station_id,station,"
+                "primary_address,normalized_primary_address,created_at,updated_at) "
+                "VALUES (?,?, 'SW', ?, '', ?, ?, 't', 't')",
+                (device_uuid, device_uuid, station_id, f"192.0.2.{1 if not station_id else 2}", f"192.0.2.{1 if not station_id else 2}"),
+            )
+            conn.execute(
+                "INSERT INTO rail_infra_device_link(node_uid,device_uuid) VALUES ('station-a',?)",
+                (device_uuid,),
+            )
+
+    affiliations = RailInfrastructureRepository(database).station_device_affiliations()
+
+    assert affiliations["switch-a"].status == "matched"
+    assert affiliations["switch-a"].station_id == "base-a"
+    assert affiliations["switch-a"].station_name == "车站A"
+    assert affiliations["switch-conflict"].status == "conflict"
+    assert affiliations["switch-conflict"].station_id == ""
+    assert affiliations["switch-conflict"].reason == "LEGACY_ORGANIZATION_STATION_CONFLICT"
+
+
 def test_node_history_trigger_requires_deleted_tombstone_before_physical_delete(tmp_path):
     database = Database(tmp_path / "devices.db")
     database.initialize()

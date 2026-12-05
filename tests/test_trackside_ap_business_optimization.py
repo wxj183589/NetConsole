@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -45,6 +46,33 @@ def test_station_switch_filter_excludes_non_station_groups(tmp_path):
     filtered = filter_station_switch_devices(device_repo.list(), database, "demo")
 
     assert [device.name for device in filtered] == [station_switch.name]
+
+
+def test_station_switch_filter_accepts_organization_station_without_legacy_group(
+    tmp_path, monkeypatch
+):
+    database = make_database(tmp_path)
+    device = Device(
+        name="SW-A",
+        device_uuid=Device.new_uuid(),
+        device_type="SW",
+    )
+    affiliation = SimpleNamespace(
+        status="matched",
+        station_id="station-a",
+        station_name="车站A",
+    )
+    monkeypatch.setattr(
+        "netconsole.repositories.rail_infrastructure_repository."
+        "RailInfrastructureRepository.station_device_affiliations",
+        lambda _self: {str(device.device_uuid): affiliation},
+    )
+
+    filtered = filter_station_switch_devices([device], database, "demo")
+
+    assert len(filtered) == 1
+    assert filtered[0].station_id == "station-a"
+    assert filtered[0].station == "车站A"
 
 
 def test_trackside_interface_requires_layer2_port_before_description_or_pvid_match():

@@ -1472,6 +1472,7 @@ class AcRepository:
 
     def list_trackside_switch_identity_rows(
         self,
+        station_affiliations: dict[str, object] | None = None,
     ) -> list[dict[str, object | None]]:
         """Return current-site switch identities for deterministic LLDP matching."""
 
@@ -1500,10 +1501,19 @@ class AcRepository:
                 ORDER BY d.device_uuid, i.interface_name
                 """
             ).fetchall()
-        return [dict(row) for row in rows]
+        affiliations = (
+            station_affiliations
+            if station_affiliations is not None
+            else self._organization_station_affiliations()
+        )
+        return [
+            self._project_organization_station(dict(row), affiliations)
+            for row in rows
+        ]
 
     def list_trackside_ap_runtime_station_evidence_rows(
         self,
+        station_affiliations: dict[str, object] | None = None,
     ) -> list[dict[str, object | None]]:
         with self.database.connect_readonly() as conn:
             rows = conn.execute(
@@ -1532,25 +1542,82 @@ class AcRepository:
                        l.neighbor_interface,
                        l.neighbor_sysname,
                        d.device_type,
-                       g.name AS group_name,
+                       COALESCE(g.name, '') AS group_name,
                        d.work_scope_status,
                        d.project_phase
                 FROM normalized_lldp l
                 JOIN devices d ON d.device_uuid = l.device_uuid
-                JOIN device_groups g ON g.id = d.group_id
+                LEFT JOIN device_groups g ON g.id = d.group_id
                 LEFT JOIN ap_extension_points station
                   ON station.belong_type = '__base_station__'
                  AND station.station_id = d.station_id
                 WHERE LENGTH(l.ap_mac_key) = 12
                   AND l.ap_mac_key NOT GLOB '*[^0-9a-f]*'
                   AND LOWER(TRIM(d.device_type)) IN ('sw', 'switch', '交换机')
-                  AND TRIM(g.name) = '车站'
                   AND d.work_scope_status = 'included'
                 ORDER BY l.ap_mac_key, d.station_id, d.station,
                          d.device_uuid, l.local_interface
                 """
             ).fetchall()
-        return [dict(row) for row in rows]
+        affiliations = (
+            station_affiliations
+            if station_affiliations is not None
+            else self._organization_station_affiliations()
+        )
+        result = []
+        for raw in rows:
+            row = dict(raw)
+            device_uuid = str(row.get("switch_device_uuid") or "")
+            if str(row.get("group_name") or "").strip() != "车站" and device_uuid not in affiliations:
+                continue
+            result.append(self._project_organization_station(row, affiliations))
+        return result
+
+    def _organization_station_affiliations(self) -> dict[str, object]:
+        from netconsole.repositories.rail_infrastructure_repository import (
+            RailInfrastructureRepository,
+        )
+
+        try:
+            return RailInfrastructureRepository(self.database).station_device_affiliations()
+        except Exception as exc:
+            app_logger.log_warning(
+                "TRACKSIDE_ORGANIZATION_STATION_UNAVAILABLE",
+                f"site={self.site_id} error={type(exc).__name__}: {exc}",
+            )
+            return {}
+
+    @staticmethod
+    def _project_organization_station(
+        row: dict[str, object | None],
+        affiliations: dict[str, object],
+    ) -> dict[str, object | None]:
+        device_uuid = str(
+            row.get("switch_device_uuid") or row.get("device_uuid") or ""
+        )
+        affiliation = affiliations.get(device_uuid)
+        if affiliation is None:
+            return row
+        status = str(getattr(affiliation, "status", "unresolved") or "unresolved")
+        reason = str(getattr(affiliation, "reason", "") or "")
+        row["organization_station_status"] = status
+        row["organization_station_reason"] = reason
+        row["organization_station_node_uid"] = str(
+            getattr(affiliation, "node_uid", "") or ""
+        )
+        if status == "matched":
+            station_id = str(getattr(affiliation, "station_id", "") or "")
+            station_name = str(getattr(affiliation, "station_name", "") or "")
+            row["station_id"] = station_id
+            row["station"] = station_name
+            row["device_station"] = station_name
+            row["formal_station_name"] = station_name
+        else:
+            row["station_id"] = ""
+            row["station"] = ""
+            row["device_station"] = ""
+            row["formal_station_name"] = ""
+        return row
 
     def trackside_online_status_revision(
         self,

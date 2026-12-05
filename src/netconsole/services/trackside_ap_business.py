@@ -973,15 +973,51 @@ def filter_station_switch_devices(
     site_name: str,
     *,
     project_phase: str = "",
+    organization_affiliations: Mapping[str, object] | None = None,
 ) -> list[Device]:
+    if organization_affiliations is None:
+        from netconsole.repositories.rail_infrastructure_repository import (
+            RailInfrastructureRepository,
+        )
+
+        organization_affiliations = (
+            RailInfrastructureRepository(database).station_device_affiliations()
+        )
     groups = {group.id: group.name for group in DeviceGroupRepository(database, site_name).list()}
-    return [
-        device
-        for device in devices
-        if groups.get(device.group_id or -1, "") == "车站"
-        and is_switch_device_type(device.device_type)
-        and is_trackside_device_eligible(device, project_phase=project_phase)
-    ]
+    affiliations = organization_affiliations
+    result: list[Device] = []
+    for device in devices:
+        device_uuid = str(device.device_uuid or "")
+        affiliation = affiliations.get(device_uuid)
+        if (
+            groups.get(device.group_id or -1, "") != "车站"
+            and affiliation is None
+        ):
+            continue
+        if not is_switch_device_type(device.device_type) or not is_trackside_device_eligible(
+            device, project_phase=project_phase
+        ):
+            continue
+        if affiliation is None:
+            result.append(device)
+            continue
+        result.append(project_station_switch_device(device, affiliation))
+    return result
+
+
+def project_station_switch_device(device: Device, affiliation: object | None) -> Device:
+    if affiliation is None:
+        return device
+    projected = Device.from_mapping(device.to_record())
+    if str(getattr(affiliation, "status", "")) == "matched":
+        projected.station_id = str(getattr(affiliation, "station_id", "") or "")
+        projected.station = str(getattr(affiliation, "station_name", "") or "")
+    else:
+        # A conflicting organization relation must not inherit a stale
+        # compatibility station field and appear as a confirmed match.
+        projected.station_id = ""
+        projected.station = ""
+    return projected
 
 
 def is_trackside_device_eligible(

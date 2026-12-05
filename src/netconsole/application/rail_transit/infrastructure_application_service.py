@@ -281,6 +281,18 @@ class RailInfrastructureApplicationService:
         snapshot, node = self._station_node(site, station_uid)
         switches = [device for device in node.devices if device.device_role == "switch"]
         switch_by_id = {device.device_uuid: device for device in switches}
+        switch_stations: dict[str, list[tuple[str, str, str]]] = {}
+        for station_node in snapshot.nodes:
+            if station_node.kind != "station":
+                continue
+            physical_station_id = station_node.station.id if station_node.station else ""
+            for device in station_node.devices:
+                if device.device_role != "switch":
+                    continue
+                value = (station_node.uid, physical_station_id, station_node.name)
+                values = switch_stations.setdefault(device.device_uuid, [])
+                if value not in values:
+                    values.append(value)
         section_names = {section.id: section.name for section in node.sections}
         assignments = self._organization_repository(site).ap_assignments(section_names=section_names)
         resources: dict[str, StationApResourceDTO] = {}
@@ -300,6 +312,29 @@ class RailInfrastructureApplicationService:
                 key = item.ap_identity_entity_id
                 if key in resources:
                     continue
+                physical_candidates = switch_stations.get(device.device_uuid, [])
+                if not any(value[0] == node.uid for value in physical_candidates):
+                    continue
+                assignment = assignments.get(item.ap_identity_entity_id)
+                if len(physical_candidates) != 1:
+                    physical_station_uid = ""
+                    physical_station_id = ""
+                    physical_station_name = ""
+                    affiliation_status = "conflict"
+                    affiliation_reason = "AP_PHYSICAL_STATION_AMBIGUOUS"
+                else:
+                    physical_station_uid, physical_station_id, physical_station_name = (
+                        physical_candidates[0]
+                    )
+                    if not physical_station_id:
+                        affiliation_status = "unresolved"
+                        affiliation_reason = "STABLE_STATION_ID_MISSING"
+                    elif assignment and assignment.station_uid != physical_station_uid:
+                        affiliation_status = "conflict"
+                        affiliation_reason = "AP_ENGINEERING_STATION_CONFLICT"
+                    else:
+                        affiliation_status = "confirmed"
+                        affiliation_reason = ""
                 resources[key] = StationApResourceDTO(
                     row_id=item.row_id,
                     ap_identity_entity_id=item.ap_identity_entity_id,
@@ -313,7 +348,13 @@ class RailInfrastructureApplicationService:
                     interface_name=item.interface_name,
                     link_status=item.link_status,
                     recognition_status=item.recognition_status,
-                    assignment=assignments.get(item.ap_identity_entity_id),
+                    physical_station_uid=physical_station_uid,
+                    physical_station_id=physical_station_id,
+                    physical_station_name=physical_station_name,
+                    physical_station_source="switch_lldp_exact",
+                    station_affiliation_status=affiliation_status,
+                    station_affiliation_reason=affiliation_reason,
+                    assignment=assignment,
                 )
                 switch_counts[device.device_uuid] = switch_counts.get(device.device_uuid, 0) + 1
             if page * result.page_size >= result.total:
