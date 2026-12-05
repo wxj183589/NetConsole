@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import type { RailDesignAuxiliaryLine, RailDesignAxisProjection, RailDesignData, RailDesignEngineeringPreview, RailDesignPoint, RailDesignSide, RailDesignStatisticRow } from '../../api/railApDesign'
-import { formatRailDesignChainage } from '../../utils/railChainage'
+import { formatRailChainage, formatRailDesignChainage } from '../../utils/railChainage'
 import RailApDesignAxis from './RailApDesignAxis.vue'
 import RailApDesignEngineeringSummary from './RailApDesignEngineeringSummary.vue'
 import RailApDesignRecordTable from './RailApDesignRecordTable.vue'
@@ -93,6 +93,14 @@ const displayAuxiliary = computed(() => matchingAuxiliary.value.flatMap<{ line: 
   const tracks = props.engineering?.source_auxiliary_tracks?.filter(track => track.parent_id === line.id) || []
   return tracks.length ? tracks.map(track => ({ line: track, track })) : [{ line, track: undefined }]
 }))
+
+function sourceTrackRange(track: SourceTrack): string {
+  const side = track.side === 'shared' ? undefined : track.side
+  const options = { side, prefix: track.chainage_prefix }
+  const start = formatRailChainage(track.start_m, options)
+  const end = formatRailChainage(track.end_m, options)
+  return start && end ? `${start} – ${end}` : ''
+}
 
 function axis(projection?: RailDesignAxisProjection | null): RailDesignAxisProjection | undefined {
   if (!projection) return
@@ -263,10 +271,13 @@ watch(() => props.data, next => {
             </template>
             <section v-for="{ line, track } in displayAuxiliary" :key="line.id" class="preview-auxiliary" :data-aux-track="line.id">
               <h3>{{ line.name }}</h3>
-              <p v-if="track?.bounds_source === 'observed_points'">{{ label('源表点位范围') }}</p>
+              <p v-if="track?.bounds_source === 'observed_points'" class="preview-source-bounds">
+                <span>{{ label('源表点位范围') }} {{ sourceTrackRange(track) }}</span>
+                <span class="preview-endpoint-pending">{{ label('端点资料待补充') }}</span>
+              </p>
               <RailApDesignAxis :side="track?.side === 'shared' ? undefined : track?.side" :prefix="line.chainage_prefix" :local="line.positioning === 'local'" :projection="axis(engineering?.aux_alignments?.[line.id])"
                 :points="points" :selected-id="selectedPoint?.id" :viewport-width="axisWidth" shared-viewport :show-spacing="layers.spacing"
-                :spacing-labels="spacing" show-point-chainage @point="openPoint" />
+                :spacing-labels="spacing" show-point-chainage edge-endpoint-labels @point="openPoint" />
               <div v-if="!engineering?.aux_alignments?.[line.id]" class="preview-point-links">
                 <button v-for="point in points.filter(item => item.auxiliary_id === line.id)" :key="point.id" type="button" @click="openPoint(point)">{{ point.code }}</button>
               </div>
@@ -343,6 +354,8 @@ h3, h4 { font-size: 13px; }
 .preview-viewport:active { cursor: grabbing; }
 .preview-viewport:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
 .preview-auxiliary { display: grid; gap: 4px; min-width: 0; }
+.preview-source-bounds { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 12px; color: var(--nc-text-secondary); font-size: 12px; }
+.preview-endpoint-pending { color: var(--el-color-warning); }
 .preview-point-links { display: flex; flex-wrap: wrap; gap: 4px; }
 .preview-facilities { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 @media (max-width: 1100px) {

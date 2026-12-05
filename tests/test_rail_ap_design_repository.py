@@ -96,6 +96,33 @@ def test_legacy_read_and_denied_write_never_add_schema(storage):
     assert _read_sql(database, "SELECT name, sql FROM sqlite_master ORDER BY name") == previous
 
 
+def test_saving_workbook_point_remark_preserves_unrelated_pending_intervals(storage):
+    _, _, repo = storage
+    edited = point(str(uuid4()), source="workbook")
+    pending = point(str(uuid4()), code="Z01-02", mileage=200, source="workbook",
+                    interval_id="", interval_source="pending")
+    data = DesignData(
+        rules={"source_workbook_identity": {"sha256": "a" * 64, "source_version": "V1"}},
+        left={"start_m": 0, "end_m": 2000, "direction": "down"},
+        stations=[{"id": "design-a", "name": "车站", "left_m": 1000}],
+        points=[edited, pending],
+    )
+    initial = repo.ingest_published_workbook("工程原表", data, apply=True)
+    project_id, published_id = initial["project_id"], initial["version_id"]
+    published = repo.workspace(project_id, published_id).version
+    draft = repo.create_version(project_id, published_id).version
+    remark = {**edited, "remark": "验收备注"}
+    saved = repo.save(project_id, draft.id, draft.revision, data.model_copy(update={"points": [remark, pending]}))
+    assert saved.version.data.points == [remark, pending]
+    assert repo.workspace(project_id, published_id).version == published
+
+    moved = {**pending, "mileage_m": 250}
+    relocated = repo.save(
+        project_id, draft.id, saved.version.revision, data.model_copy(update={"points": [remark, moved]}),
+    )
+    assert relocated.version.data.points[1]["interval_source"] == "design_geometry"
+
+
 def test_historical_ingest_is_atomic_idempotent_and_returns_conflict_diff(storage):
     _, database, repo = storage
     identity = {"sha256": "a" * 64, "source_version": "V1.0.2"}

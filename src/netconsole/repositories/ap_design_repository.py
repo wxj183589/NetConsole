@@ -564,9 +564,16 @@ class ApDesignRepository:
             impact = engineering_impact(stored.model_dump(), updated)
             affected = set(impact["affected_point_ids"])
             old_points = {point["id"]: point for point in stored.points}
+            interval_fields = (
+                "side", "direction", "mileage_m", "chainage_segment", "auxiliary_id", "interval_id",
+                "interval_source", "from_station_id", "to_station_id",
+            )
             candidates = [
-                point for point in updated["points"] if point["id"] not in affected or point != old_points.get(point["id"])
+                point for point in updated["points"]
+                if point["id"] not in old_points
+                or any(point.get(key) != old_points[point["id"]].get(key) for key in interval_fields)
             ]
+            # Keep unrelated saved interval references intact during a point metadata edit.
             assign_intervals({**updated, "points": candidates}, project_id)
             data = DesignData(**updated)
             payload = _json(data.model_dump(exclude={"points"}))

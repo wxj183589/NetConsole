@@ -35,6 +35,30 @@ const engineering: RailDesignEngineeringPreview = {
 }
 
 describe('AP construction drawing preview', () => {
+  it('distinguishes the observed workbook span from confirmed engineering endpoints and preserves boundary labels', () => {
+    const line = { id: 'access', name: '车辆段入段线', type: 'depot_entry', positioning: 'chainage', chainage_prefix: 'CRDK' }
+    const sourceTrack = { ...line, id: 'source-access', parent_id: 'access', side: 'shared' as const,
+      bounds_source: 'observed_points' as const, point_ids: [], start_m: 0, end_m: 545 }
+    const wrapper = mount(Preview, { props: {
+      data: { ...data, auxiliary: [line] },
+      engineering: { ...engineering, source_auxiliary_tracks: [sourceTrack], aux_alignments: {
+        'source-access': {
+          start_m: 0, end_m: 545, length_m: 545, direction: 'not_applicable', points: [], ranges: [], intervals: [],
+          anchors: [
+            { id: 'start', name: '首个源表 AP（辅助线路原始记录中的长名称）', kind: 'endpoint', mileage_m: 0, position_m: 0 },
+            { id: 'end', name: '末个源表 AP（辅助线路原始记录中的长名称）', kind: 'endpoint', mileage_m: 545, position_m: 545 },
+          ],
+        },
+      } },
+    } })
+    const axis = wrapper.get('[data-aux-track=source-access]')
+    expect(axis.get('.preview-source-bounds').text()).toContain('CRDK0+000 – CRDK0+545')
+    expect(axis.get('.preview-endpoint-pending').text()).toBe('端点资料待补充')
+    expect(axis.get('.axis-anchor-edge-start').attributes('title')).toContain('首个源表 AP（辅助线路原始记录中的长名称）')
+    expect(axis.get('.axis-anchor-edge-end').attributes('title')).toContain('末个源表 AP（辅助线路原始记录中的长名称）')
+    wrapper.unmount()
+  })
+
   it('crops the engineering axis to the selected interval and uses read-only point details', async () => {
     const wrapper = mount(Preview, { props: { data, engineering, projectName: '工程', versionLabel: 'V1' } })
     const axis = wrapper.get('.preview-viewport > .engineering-axis')

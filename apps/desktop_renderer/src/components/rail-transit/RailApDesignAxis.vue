@@ -18,6 +18,7 @@ const props = defineProps<{
   showPointChainage?: boolean
   showSpacing?: boolean
   spacingLabels?: Readonly<Record<string, string>>
+  edgeEndpointLabels?: boolean
 }>()
 const emit = defineEmits<{
   point: [point: RailDesignPoint]
@@ -88,8 +89,13 @@ function spanStyle(start: number, end: number) {
           @click="openInterval(interval)"
         >{{ interval.name }}</button>
         <button v-for="anchor in projection.anchors" :key="anchor.id" class="axis-anchor" type="button"
+          :class="{
+            'axis-anchor-edge-start': edgeEndpointLabels && anchor.kind === 'endpoint' && anchor.position_m === 0,
+            'axis-anchor-edge-end': edgeEndpointLabels && anchor.kind === 'endpoint' && anchor.position_m === projection.length_m,
+          }"
           :data-axis-anchor="anchor.kind" :style="{ left: percentage(anchor.position_m) }"
           :aria-label="anchor.name"
+          :title="[anchor.name, anchorPosition(anchor.mileage_m)].filter(Boolean).join(' · ')"
           @click="openAnchor(anchor)"
         >
           <strong v-if="showStationLabels !== false || anchor.kind === 'endpoint'">{{ anchor.name }}</strong>
@@ -129,6 +135,13 @@ button:focus-visible { z-index: 3; outline: 2px solid var(--el-color-primary); }
 .axis-anchor::after, .axis-point::before { position: absolute; width: 7px; height: 7px; border-radius: 50%; left: calc(50% - 3px); content: ''; background: var(--el-color-primary); }
 .axis-anchor::after { top: 43px; }
 .axis-anchor small { color: var(--nc-text-secondary); }
+.axis-anchor-edge-start, .axis-anchor-edge-end { top: 23px; width: max-content; max-width: 42%; min-height: 55px; white-space: normal; gap: 2px; align-content: end; padding-bottom: 12px; }
+.axis-anchor-edge-start { transform: none; justify-items: start; text-align: left; }
+.axis-anchor-edge-end { transform: translateX(-100%); justify-items: end; text-align: right; }
+.axis-anchor-edge-start strong, .axis-anchor-edge-end strong { min-width: 0; overflow-wrap: anywhere; line-height: 1.15; }
+.axis-anchor-edge-start::after, .axis-anchor-edge-end::after { top: 52px; }
+.axis-anchor-edge-start::after { left: -3px; }
+.axis-anchor-edge-end::after { left: auto; right: -3px; }
 .axis-point { top: 78px; height: 60px; transform: translateX(-50%); color: var(--nc-text-secondary); }
 .axis-point::before { top: -2px; width: 5px; height: 5px; }
 .axis-point span { display: block; writing-mode: vertical-rl; white-space: nowrap; font-size: 10px; }
