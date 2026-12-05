@@ -808,18 +808,29 @@ def test_section_service_does_not_hide_legacy_physical_station(tmp_path):
                 source_kind="manual",
             ),
         )
-        repo._replace_metadata_row(
-            conn,
-            "demo",
-            "section",
-            "",
-            dict(
-                section_id="section-1",
-                name="服务区间",
-                source_kind="manual",
-                section_kind="manual",
-            ),
-        )
+        for section_id, direction, start_uid, end_uid in (
+            ("section-1", "increasing", "station-1", "station-2"),
+            ("section-2", "decreasing", "station-2", "station-1"),
+        ):
+            repo._replace_metadata_row(
+                conn,
+                "demo",
+                "section",
+                "",
+                dict(
+                    section_id=section_id,
+                    name=f"服务区间 {direction}",
+                    source_kind="manual",
+                    section_kind="between_stations",
+                    engineering_area_type="mainline",
+                    interval_uid="service-interval",
+                    direction_role=direction,
+                    start_node_type="station",
+                    start_node_uid=start_uid,
+                    end_node_type="station",
+                    end_node_uid=end_uid,
+                ),
+            )
         conn.execute(
             "UPDATE devices SET station_id='physical-id' WHERE device_uuid='mr-temp'"
         )
@@ -828,7 +839,9 @@ def test_section_service_does_not_hide_legacy_physical_station(tmp_path):
     owners = {
         n.uid for n in facts.nodes if any(d.device_uuid == "mr-temp" for d in n.devices)
     }
-    assert owners == {"physical-node", "section-1"}
+    assert owners == {"physical-node", "service-interval"}
+    interval = next(node for node in facts.nodes if node.uid == "service-interval")
+    assert {section.id for section in interval.sections} == {"section-1", "section-2"}
     assert not any(d.device_uuid == "mr-temp" for d in facts.unassociated_devices)
 
 
