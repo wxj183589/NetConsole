@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import type { InfrastructureNode } from '../../../api/railInfrastructure'
 import type { Section } from '../../../types/railTransitBaseData'
 import RailDualTrackMap from './RailDualTrackMap.vue'
+import mapSource from './RailDualTrackMap.vue?raw'
 import { buildRailMapPresentation } from './railMapPresentation'
 
 function station(uid: string, code: string, order: number | null, mileage: number | null): InfrastructureNode {
@@ -123,9 +124,27 @@ describe('RailDualTrackMap', () => {
     expect(rows[1]!.classes()).toContain('up-track')
     expect(rows[0]!.text()).toMatch(/901.*902/)
     expect(rows[1]!.text()).toMatch(/901.*902/)
-    expect(rows[0]!.findAllComponents({ name: 'ArrowLeft' })).toHaveLength(1)
-    expect(rows[1]!.findAllComponents({ name: 'ArrowRight' })).toHaveLength(1)
+    expect(rows[0]!.get('.track-direction').text()).toBe('下行线')
+    expect(rows[1]!.get('.track-direction').text()).toBe('上行线')
+    expect(rows[0]!.get('.track-direction').findComponent({ name: 'ArrowLeft' }).exists()).toBe(true)
+    expect(rows[1]!.get('.track-direction').findComponent({ name: 'ArrowRight' }).exists()).toBe(true)
+    expect(rows[0]!.findAll('.track-segment')).toHaveLength(1)
+    expect(rows[1]!.findAll('.track-segment')).toHaveLength(1)
     await rows[1]!.find('button').trigger('click')
     expect(wrapper.emitted('station')).toEqual([['a']])
+  })
+
+  it('centers direction labels inside each track without a left label column', () => {
+    const wrapper = mount(RailDualTrackMap, {
+      props: { nodes: [station('b', '902', 2, null), station('a', '901', 1, null)] },
+    })
+    expect(wrapper.find('.track-label').exists()).toBe(false)
+    expect(wrapper.findAll('.track-direction')).toHaveLength(2)
+    expect(wrapper.findAll('.track-direction-slot')).toHaveLength(2)
+    expect(mapSource).toContain('left:50%')
+    expect(mapSource).toContain('width:0')
+    expect(mapSource).toContain('flex:0 0 0')
+    expect(mapSource).toContain('transform:translateX(-50%)')
+    expect(mapSource).not.toContain('position:sticky;left:0')
   })
 })
