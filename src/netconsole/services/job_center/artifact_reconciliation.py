@@ -49,6 +49,7 @@ def managed_artifact_source_root(
         "ac_extension_export": paths.trackside_ap_outputs_dir(site_id),
         "ac_omnipeek_export": paths.trackside_ap_outputs_dir(site_id),
         "ac_fit_ap_resource_export": paths.trackside_ap_outputs_dir(site_id),
+        "ap_design": paths.site_files_dir(site_id) / "rail_ap_design_exports",
         "command_reference_export": paths.site_files_dir(site_id)
         / "command_reference",
         "device_csv_export": paths.site_files_dir(site_id) / "web_artifacts",

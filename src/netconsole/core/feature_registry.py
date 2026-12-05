@@ -247,6 +247,8 @@ FEATURES: tuple[FeatureItem, ...] = (
     FeatureItem("module.rail_base_data", "轨道交通基础资料", "module.rail_transit", "module", requires=("internal.rail_base_data",), delivery_requires=("internal.rail_base_data",)),
     FeatureItem("module.rail_infrastructure", "轨道交通组织结构", "module.rail_transit", "module", requires=("internal.rail_base_data",), delivery_requires=("internal.rail_base_data",)),
     FeatureItem("capability.rail_infrastructure.write", "轨道交通工程关系受控写入", "module.rail_infrastructure", "action"),
+    FeatureItem("module.rail_ap_design", "AP 布点设计", "module.rail_transit", "module"),
+    FeatureItem("capability.rail_ap_design.write", "AP 布点设计受控写入", "module.rail_ap_design", "action"),
     FeatureItem("module.mesh_analysis", "Mesh 原始日志分析", "module.rail_transit", "module"),
     FeatureItem("capability.mesh.import", "MESH 原始日志导入", "module.mesh_analysis", "action"),
     FeatureItem("capability.mesh.report_export", "MESH 分析报告导出", "module.mesh_analysis", "action"),
@@ -494,7 +496,7 @@ def group_id_of(feature_id: str) -> str:
         value.startswith("mesh.") for value in lineage
     ):
         return "mesh"
-    if lineage & {"module.rail_base_data", "module.rail_infrastructure"}:
+    if lineage & {"module.rail_base_data", "module.rail_infrastructure", "module.rail_ap_design"}:
         return "rail_base"
     if "module.rail_transit" in lineage or any(value.startswith("rail.") for value in lineage):
         return "rail_general"

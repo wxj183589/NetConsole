@@ -87,7 +87,7 @@ describe('station dual-track AP layout', () => {
     const model = buildStationDualTrackLayout(nodes, b, resolveStationTrackSides(nodes, b), local, adjacent)
     expect(model.anchors.map(item => [item.uid, item.active])).toEqual([['a', false], ['b', true], ['c', false]])
     expect(model.intervals.map(item => item.uid)).toEqual(['ab', 'bc'])
-    expect(model.intervals[0].tracks.up.map(run => [run.ownerUid, run.points.map(point => point.ap.ap_name)])).toEqual([
+    expect(model.intervals[0].tracks.up.map(run => [run.ownerUid, run.points.map(point => point.ap?.ap_name)])).toEqual([
       ['a', ['AP01']], ['b', ['AP02', 'AP03']], ['a', ['AP04']],
     ])
     expect(model.intervals[1].tracks.down.map(run => [run.ownerUid, run.points[0]?.mileageM])).toEqual([
@@ -120,6 +120,23 @@ describe('station dual-track AP layout', () => {
     expect(model.anchors.map(item => item.uid)).toEqual(['a', 'b', 'c'])
     expect(model.intervals.map(item => item.uid)).toEqual(['', 'bc'])
     expect(model.pending[0]?.reason).toBe('interval')
+  })
+
+  it('only overlays published design points with an exact organization interval mapping', () => {
+    const nodes = [a, b, c, left, right]
+    const published = {
+      project_id: 'p', version_id: 'v', version_number: 1, association: null,
+      from_station_uid: 'a', to_station_uid: 'b', owner_station_uid: 'a', owner_station_name: '925站',
+      point: {
+        id: 'design-a', code: 'YAP925-01', side: 'right', direction: 'up', mileage_m: 1250,
+        continuous_m: 250, station_id: 'station-a', owner_station_id: 'station-a', interval_id: 'design-only-id',
+        source: 'generated', locked: false, active: true, remark: '',
+      },
+    } as const
+    const detached = { ...published, to_station_uid: 'x', point: { ...published.point, id: 'design-x' } }
+    const model = buildStationDualTrackLayout(nodes, b, resolveStationTrackSides(nodes, b), [], [], [published, detached])
+    expect(model.intervals[0].tracks.up[0]?.points[0]).toMatchObject({ design: published, mileageM: 1250 })
+    expect(model.designPending).toEqual([detached])
   })
 })
 

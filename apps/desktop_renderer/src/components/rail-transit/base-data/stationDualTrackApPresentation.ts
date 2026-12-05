@@ -1,4 +1,5 @@
 import type { InfrastructureNode, StationApResource } from '../../../api/railInfrastructure'
+import type { PublishedDesignPoint } from '../../../api/railApDesignAssociation'
 import type { Section } from '../../../types/railTransitBaseData'
 import { t } from '../../../i18n/runtime'
 import { buildRailMapPresentation } from './railMapPresentation'
@@ -11,13 +12,12 @@ export interface TrackAnchor {
   active: boolean
 }
 
-export interface TrackApPoint {
-  ap: StationApResource
+export type TrackApPoint = {
   mileage: string
   mileageM: number
   statusLabel: string
   online: boolean
-}
+} & ({ ap: StationApResource; design?: never } | { ap?: never; design: PublishedDesignPoint })
 
 export interface TrackOwnerRun {
   ownerUid: string
@@ -45,6 +45,7 @@ export interface StationDualTrackLayout {
   intervals: [TrackInterval, TrackInterval]
   pending: PendingTrackAp[]
   orderPending: boolean
+  designPending?: PublishedDesignPoint[]
 }
 
 interface PhysicalInterval {
@@ -144,6 +145,7 @@ export function resolveStationTrackSides(
 export function buildStationDualTrackLayout(
   nodes: InfrastructureNode[], station: InfrastructureNode,
   sides: [TrackSide, TrackSide], stationAps: StationApResource[], neighborAps: StationApResource[],
+  designs: PublishedDesignPoint[] = [],
 ): StationDualTrackLayout {
   const stations = new Map(nodes.filter(node => node.kind === 'station').map(node => [node.uid, node]))
   const pending: PendingTrackAp[] = []
@@ -162,6 +164,7 @@ export function buildStationDualTrackLayout(
     }
   })
   const points = new Map<string, { ownerUid: string; ownerLabel: string; point: TrackApPoint }[]>()
+  const designPending: PublishedDesignPoint[] = []
   const rows = new Map<string, StationApResource>()
   for (const ap of [...stationAps, ...neighborAps.filter(item => sectionIndex.has(item.assignment?.section_uid || ''))]) {
     const identity = ap.ap_identity_entity_id || ap.row_id
@@ -200,10 +203,40 @@ export function buildStationDualTrackLayout(
     points.set(key, group)
   }
 
+  for (const design of designs) {
+    const point = design.point
+    const index = sides.findIndex(({ interval }, side) => interval && (
+      point.interval_id === interval.uid || (
+        design.from_station_uid === (side === 0 ? interval.anchor.uid : station.uid)
+        && design.to_station_uid === (side === 0 ? station.uid : interval.anchor.uid)
+      )
+    ))
+    const direction = point.direction
+    if (point.auxiliary_id || index < 0 || !design.owner_station_uid || (direction !== 'up' && direction !== 'down')
+      || typeof point.mileage_m !== 'number' || !Number.isFinite(point.mileage_m)) {
+      designPending.push(design)
+      continue
+    }
+    const interval = intervals[index]!
+    const key = `${interval.uid}:${direction}`
+    const group = points.get(key) || []
+    const owner = stations.get(design.owner_station_uid)
+    group.push({
+      ownerUid: design.owner_station_uid, ownerLabel: owner ? stationAnchor(owner).label : design.owner_station_name,
+      point: {
+        design, mileage: `${point.mileage_m} m`, mileageM: point.mileage_m, online: false,
+        statusLabel: design.association?.review_required ? t('railApDesign.association.review', '关联待复核')
+          : design.association ? t('railApDesign.track.linked', '已关联') : t('railApDesign.track.design', '设计点位'),
+      },
+    })
+    points.set(key, group)
+  }
+
   for (const interval of intervals) {
     for (const direction of ['down', 'up'] as const) {
       const group = points.get(`${interval.uid}:${direction}`) || []
-      group.sort((a, b) => a.point.mileageM - b.point.mileageM || a.point.ap.row_id.localeCompare(b.point.ap.row_id))
+      group.sort((a, b) => a.point.mileageM - b.point.mileageM
+        || (a.point.ap?.row_id || a.point.design!.point.id).localeCompare(b.point.ap?.row_id || b.point.design!.point.id))
       for (const { ownerUid, ownerLabel, point } of group) {
         const run = interval.tracks[direction].at(-1)
         if (run?.ownerUid === ownerUid) run.points.push(point)
@@ -213,6 +246,6 @@ export function buildStationDualTrackLayout(
   }
   return {
     anchors: [sides[0].anchor, stationAnchor(station, true), sides[1].anchor],
-    intervals, pending, orderPending: sides.some(({ anchor }) => anchor.kind === 'pending'),
+    intervals, pending, designPending, orderPending: sides.some(({ anchor }) => anchor.kind === 'pending'),
   }
 }

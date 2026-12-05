@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, useId, watch } from 'vue'
 import type { StationApResource } from '../../../api/railInfrastructure'
+import type { PublishedDesignPoint } from '../../../api/railApDesignAssociation'
 import { t } from '../../../i18n/runtime'
 import { stationDualTrackApLayoutZh, type StationDualTrackLabel } from '../../../i18n/stationDualTrackApLayout'
 import type { StationDualTrackLayout } from './stationDualTrackApPresentation'
 
 const props = defineProps<{ model: StationDualTrackLayout; selectedApId?: string }>()
-const emit = defineEmits<{ station: [uid: string]; ap: [ap: StationApResource] }>()
+const emit = defineEmits<{ station: [uid: string]; ap: [ap: StationApResource]; design: [point: PublishedDesignPoint] }>()
 
 type Interval = StationDualTrackLayout['intervals'][number]
 type Point = Interval['tracks']['up'][number]['points'][number]
@@ -14,7 +15,7 @@ type Pending = StationDualTrackLayout['pending'][number]
 
 const directions = ['down', 'up'] as const
 const fields = ['name', 'mileage', 'owner', 'status'] as const
-const visible = reactive({ name: true, mileage: true, owner: true, status: true })
+const visible = reactive({ name: true, mileage: true, owner: true, status: true, design: true, actual: true })
 const pendingLabels = {
   mileage: 'missingMileage',
   direction: 'missingDirection',
@@ -48,12 +49,34 @@ function apName(ap: StationApResource): string {
   return ap.ap_name || label('unrecognized')
 }
 
+function pointName(point: Point): string {
+  return point.ap ? apName(point.ap) : point.design.point.code
+}
+
+function pointId(point: Point): string {
+  return point.ap?.row_id || `design-${point.design!.point.id}`
+}
+
+function openPoint(point: Point): void {
+  if (point.ap) emit('ap', point.ap)
+  else emit('design', point.design)
+}
+
+const hasDesign = computed(() => Boolean(props.model.designPending?.length || props.model.intervals.some(interval => directions.some(
+  direction => interval.tracks[direction].some(run => run.points.some(point => point.design)),
+))))
+
+function displayed(point: Point): boolean {
+  return point.design ? visible.design : visible.actual
+}
+
 function placeInterval(interval: Interval) {
   // Both tracks share one slot for each distinct chainage, with extra slots only for same-track ties.
   const pointsByMileage = new Map<number, { down: Point[]; up: Point[] }>()
   for (const direction of directions) {
     for (const run of interval.tracks[direction]) {
       for (const point of run.points) {
+        if (!displayed(point)) continue
         let group = pointsByMileage.get(point.mileageM)
         if (!group) {
           group = { down: [], up: [] }
@@ -75,8 +98,8 @@ function placeInterval(interval: Interval) {
   function placeRuns(direction: typeof directions[number]) {
     const runs = interval.tracks[direction].map(run => ({
       ...run,
-      points: run.points.map(point => ({ ...point, slot: slot.get(point)! })),
-    }))
+      points: run.points.filter(displayed).map(point => ({ ...point, slot: slot.get(point)! })),
+    })).filter(run => run.points.length)
     return runs.map((run, index) => {
       const previous = runs[index - 1]
       const next = runs[index + 1]
@@ -93,10 +116,13 @@ function placeInterval(interval: Interval) {
 const intervals = computed(() => props.model.intervals.map(placeInterval))
 const intervalWidth = computed(() => Math.max(226, ...intervals.value.map(item => item.slotCount * 88)))
 const selectedInterval = computed(() => props.model.intervals.find(interval => interval.uid && interval.uid === selectedIntervalUid.value))
-const intervalCounts = computed(() => directions.map(direction => ({
-  direction,
-  count: selectedInterval.value?.tracks[direction].reduce((count, run) => count + run.points.length, 0) || 0,
-})))
+const intervalCounts = computed(() => directions.map(direction => {
+  const points = selectedInterval.value?.tracks[direction].flatMap(run => run.points) || []
+  return {
+    direction, actual: points.filter(point => point.ap).length, design: points.filter(point => point.design).length,
+    linked: points.filter(point => point.design?.association).length,
+  }
+}))
 
 function toggleInterval(uid: string): void {
   selectedIntervalUid.value = selectedIntervalUid.value === uid ? '' : uid
@@ -124,6 +150,10 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
           <input v-model="visible[field]" type="checkbox">
           {{ label(field) }}
         </label>
+        <template v-if="hasDesign">
+          <label><input v-model="visible.design" type="checkbox">{{ t('railApDesign.track.design', '设计点位') }}</label>
+          <label><input v-model="visible.actual" type="checkbox">{{ t('railApDesign.track.actual', '实际 AP') }}</label>
+        </template>
       </div>
     </header>
 
@@ -211,20 +241,20 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
               ></div>
               <button
                 v-for="point in run.points"
-                :key="point.ap.row_id"
+                :key="pointId(point)"
                 type="button"
                 class="dual-track-ap"
-                :class="{ 'is-selected': isSelected(point.ap) }"
+                :class="{ 'is-selected': point.ap && isSelected(point.ap), 'is-design': point.design }"
                 :style="{ gridColumn: point.slot + 1 }"
                 :data-tone="ownerTones.get(run.ownerUid)"
-                :aria-label="[apName(point.ap), point.mileage, run.ownerLabel, point.statusLabel].join(' · ')"
-                :title="[apName(point.ap), point.mileage, run.ownerLabel, point.statusLabel].join(' · ')"
-                @click="emit('ap', point.ap)"
+                :aria-label="[pointName(point), point.mileage, run.ownerLabel, point.statusLabel].join(' · ')"
+                :title="[pointName(point), point.mileage, run.ownerLabel, point.statusLabel].join(' · ')"
+                @click="openPoint(point)"
               >
                 <span v-if="visible.mileage" class="dual-track-chainage">{{ point.mileage }}</span>
                 <span class="dual-track-ap-id">
                   <i v-if="visible.status" :class="{ online: point.online }" aria-hidden="true"></i>
-                  <span v-if="visible.name">{{ apName(point.ap) }}</span>
+                  <span v-if="visible.name">{{ pointName(point) }}</span>
                   <span v-else class="dual-track-ap-symbol" aria-hidden="true"></span>
                 </span>
                 <small v-if="visible.owner" class="dual-track-ap-owner">{{ run.ownerLabel }}</small>
@@ -240,7 +270,13 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
       <header>
         <h4>{{ selectedInterval.label }}</h4>
         <div class="dual-track-counts">
-          <span v-for="{ direction, count } in intervalCounts" :key="direction">{{ label(direction) }} {{ count }}</span>
+          <span v-for="{ direction, actual, design, linked } in intervalCounts" :key="direction">
+            {{ label(direction) }}
+            <template v-if="hasDesign"> · {{ t('railApDesign.track.actual', '实际 AP') }} {{ actual }} ·
+              {{ t('railApDesign.track.design', '设计点位') }} {{ design }} · {{ t('railApDesign.track.linked', '已关联') }} {{ linked }}
+            </template>
+            <template v-else>{{ actual }}</template>
+          </span>
           <span v-if="selectedInterval.pending.length">{{ label('offTrack') }} {{ selectedInterval.pending.length }}</span>
         </div>
         <button type="button" :aria-label="label('close')" @click="selectedIntervalUid = ''">×</button>
@@ -249,8 +285,8 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
       <ul v-else>
         <template v-for="direction in directions" :key="direction">
           <template v-for="(run, index) in selectedInterval.tracks[direction]" :key="index">
-            <li v-for="point in run.points" :key="point.ap.row_id">
-              <button type="button" @click="emit('ap', point.ap)">{{ apName(point.ap) }}</button>
+            <li v-for="point in run.points.filter(displayed)" :key="pointId(point)">
+              <button type="button" @click="openPoint(point)">{{ pointName(point) }}</button>
               <span>{{ label(direction) }}</span><span>{{ run.ownerLabel }}</span><span>{{ point.mileage }}</span>
             </li>
           </template>
@@ -270,6 +306,13 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
           <span>{{ row.ownerLabel || label('unspecified') }}</span><span>{{ label(pendingLabels[row.reason]) }}</span>
         </li>
       </ul>
+    </details>
+    <details v-if="visible.design && model.designPending?.length" class="dual-track-detail dual-track-pending">
+      <summary>{{ t('railApDesign.track.pending', '设计点位待配置') }} <strong>{{ model.designPending.length }}</strong></summary>
+      <ul><li v-for="design in model.designPending" :key="design.point.id">
+        <button type="button" @click="emit('design', design)">{{ design.point.code }}</button>
+        <span>{{ design.owner_station_name }}</span><span>{{ design.point.location || design.point.mileage_m }}</span>
+      </li></ul>
     </details>
   </section>
 </template>
@@ -553,6 +596,8 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
   border-color: color-mix(in srgb, var(--el-color-primary) 60%, transparent);
   background: var(--el-color-primary-light-9);
 }
+.dual-track-ap.is-design .dual-track-ap-id { border-style: dashed; color: var(--el-color-primary-light-3); }
+.dual-track-ap.is-design::after { border: 1px solid var(--rail); background: var(--nc-bg-panel); border-radius: 0; transform: translateX(-50%) rotate(45deg); }
 .dual-track-chainage, .dual-track-ap-id, .dual-track-ap-owner, .dual-track-status {
   max-width: 100%;
   overflow: hidden;

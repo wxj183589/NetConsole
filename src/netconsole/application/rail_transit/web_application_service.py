@@ -245,6 +245,7 @@ class RailTransitWebApplicationService:
         "web_export_car_network_point_table",
         "web_export_trackside_ap_business",
         "web_export_trackside_ap_base_xlsx",
+        "web_export_ap_design_xlsx",
         "web_export_trackside_ap_rename_commands",
         "web_export_multi_sheet_xlsx",
         "web_export_table_xlsx",
@@ -261,6 +262,7 @@ class RailTransitWebApplicationService:
         "car_network_point_table": "web_export_car_network_point_table",
         "trackside_ap_business": "web_export_trackside_ap_business",
         "trackside_ap_base": "web_export_trackside_ap_base_xlsx",
+        "ap_design": "web_export_ap_design_xlsx",
         "trackside_ap_rename_commands": "web_export_trackside_ap_rename_commands",
         "trackside_ap_plan": "web_export_multi_sheet_xlsx",
         "vehicle_mr_history": "web_export_vehicle_mr_history_xlsx",
@@ -277,6 +279,7 @@ class RailTransitWebApplicationService:
         "web_export_car_network_point_table": "car_network_point_table_export",
         "web_export_trackside_ap_business": "trackside_ap_business_export",
         "web_export_trackside_ap_base_xlsx": "trackside_ap_base_export",
+        "web_export_ap_design_xlsx": "ap_design_export",
         "web_export_trackside_ap_rename_commands": "trackside_ap_rename_command_export",
         "web_export_multi_sheet_xlsx": "trackside_ap_plan_export",
         "web_export_table_xlsx": "trackside_ap_plan_export",
@@ -293,6 +296,7 @@ class RailTransitWebApplicationService:
         "car_network_point_table": "car_network_point_table_export",
         "trackside_ap_business": "trackside_ap_business_export",
         "trackside_ap_base": "trackside_ap_base_export",
+        "ap_design": "ap_design_export",
         "trackside_ap_rename_commands": "trackside_ap_rename_command_export",
         "trackside_ap_plan": "trackside_ap_plan_export",
         "vehicle_mr_history": "vehicle_mr_history_export",
@@ -1041,6 +1045,28 @@ class RailTransitWebApplicationService:
         artifact_id: str,
     ) -> tuple[Path, str]:
         return self._open_artifact(site_id, artifact_id, "trackside_ap_base")
+
+    def start_ap_design_export(self, site_id: str, project_name: str, version: int, data: dict) -> RailTransitTaskDTO:
+        site_id = self._site(site_id)
+        task_id = f"rail-export-{uuid4().hex}"
+        try:
+            reservation = self.artifact_store.reserve(
+                site_id=site_id,
+                owner=self._OWNER,
+                source="ap_design",
+                artifact_type="xlsx",
+                task_id=task_id,
+                task_type=self._ARTIFACT_TASK_TYPES["ap_design"],
+                output_root=self.paths.site_files_dir(site_id) / "rail_ap_design_exports",
+                preferred_name=f"AP布点设计-v{version}.xlsx",
+            )
+        except WebArtifactError as exc:
+            self._task_window_blocked("AP 布点设计导出", exc)
+        job = ExportTaskSpec(
+            task_type="ap_design_xlsx", output_path=str(reservation.output_path),
+            payload={"project_name": project_name, "data": data}, site_name=site_id,
+        ).to_job(task_id)
+        return self._start_export(site_id, job, "ap_design_export", reservation)
 
     def start_trackside_ap_rename_command_export(
         self,

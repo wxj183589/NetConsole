@@ -1,0 +1,231 @@
+from contextlib import closing
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+from netconsole.application.rail_transit.ap_design_application_service import RailApDesignApplicationService
+from netconsole.backend.api.main import create_app
+from netconsole.core.database import Database
+from netconsole.core.paths import PathResolver
+from netconsole.models.api.rail_ap_design import (
+    DesignAssociationRequest,
+    DesignData,
+    DesignProjectCreate,
+    DesignPublish,
+)
+from netconsole.repositories.ap_design_repository import ApDesignError, ApDesignRepository
+from netconsole.services.rail_transit.base_data_write_guard import BaseDataWriteGuard
+
+
+@pytest.fixture
+def storage(tmp_path):
+    paths = PathResolver(tmp_path)
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    return paths, database, ApDesignRepository(database)
+
+
+def point(identifier, code="Z01-01", mileage=1000, **changes):
+    return {
+        "id": identifier, "code": code, "side": "left", "direction": "down", "mileage_m": mileage,
+        "continuous_m": mileage, "station_id": "design-a", "owner_station_id": "design-a", "interval_id": "interval-ab",
+        "source": "manual", "locked": True, "active": True, "remark": "", **changes,
+    }
+
+
+def _read_sql(database, sql):
+    with closing(database.connect_readonly()) as conn:
+        return [tuple(row) for row in conn.execute(sql)]
+
+
+def _publish(repo, workspace):
+    preview = repo.publish_preview(workspace.project.id, workspace.version.id, workspace.version.revision)
+    return repo.publish(workspace.project.id, workspace.version.id, DesignPublish(
+        revision=workspace.version.revision,
+        explicit_confirmation=True,
+        expected_published_version_id=preview.expected_published_version_id,
+    ))
+
+
+def test_legacy_read_and_denied_write_never_add_schema(storage):
+    paths, database, repo = storage
+    previous = _read_sql(database, "SELECT name, sql FROM sqlite_master ORDER BY name")
+    assert repo.list_projects() == []
+    assert repo.published_points() == []
+    assert repo.association_history("ap-1").history == []
+    with pytest.raises(ApDesignError, match="找不到设计项目"):
+        repo.workspace("invalid")
+    denied = RailApDesignApplicationService(paths, guard=BaseDataWriteGuard(paths, write_enabled=False))
+    with pytest.raises(ApDesignError) as error:
+        denied.create_project("demo", DesignProjectCreate(name="测试线"))
+    assert error.value.status == 403
+    assert _read_sql(database, "SELECT name, sql FROM sqlite_master ORDER BY name") == previous
+
+
+def test_design_publication_and_manually_audited_association(storage):
+    _, database, repo = storage
+    first = repo.create_project("测试线", DesignData())
+    assert first.version.status == "draft" and first.project.published_version_id is None
+    project_id, version_id = first.project.id, first.version.id
+    point_id, other_id = str(uuid4()), str(uuid4())
+    draft = repo.save(project_id, version_id, 0, DesignData(
+        stations=[{"id": "design-a", "station_uid": "org-a", "name": "车站甲"},
+                  {"id": "design-b", "station_uid": "org-b", "name": "车站乙"}],
+        points=[point(point_id), point(other_id, "Z01-02", 1100, station_id="design-b", owner_station_id="design-b")],
+    ))
+    assert repo.published_points() == []
+    assert draft.version.revision == 1
+    with pytest.raises(ApDesignError, match="已更新"):
+        repo.save(project_id, version_id, 0, DesignData())
+    initial = _publish(repo, draft)
+    assert initial.project.published_version_id == version_id
+    assert _publish_commit_retry(repo, project_id, version_id).version == initial.version
+    assert [row.point["id"] for row in repo.published_points("org-a")] == [point_id]
+    assert [row.point["id"] for row in repo.published_points("org-a", ("interval-ab",))] == [point_id, other_id]
+    assert repo.published_points("alias-a") == []
+    projected = repo.published_points(point_id=other_id)[0]
+    assert projected.point["id"] == other_id and projected.owner_station_uid == "org-b"
+    assert projected.owner_station_name == "车站乙"
+
+    with closing(database.connect()) as conn, conn:
+        for uuid in ("ap-1", "ap-2"):
+            conn.execute(
+                "INSERT INTO ap_entities(ap_uuid, ap_name, created_at, updated_at) VALUES (?, ?, 'now', 'now')",
+                (uuid, f"resource-{uuid}"),
+            )
+            conn.execute(
+                "INSERT INTO ac_fit_ap_resources(ap_uuid, ac_device_uuid, collected_at, updated_at) "
+                "VALUES (?, 'ac-demo', 'now', 'now')", (uuid,),
+            )
+    before = _read_sql(database, "SELECT ap_uuid, ap_name FROM ap_entities ORDER BY ap_uuid")
+    link = DesignAssociationRequest(action="link", explicit_confirmation=True, point_id=point_id,
+                                    expected_published_version_id=version_id)
+    manual = repo.change_association("ap-1", link)
+    assert manual.current.ap_uuid == "ap-1" and manual.current.point_id == point_id
+    assert manual.history[0].action == "link"
+    assert repo.published_points("org-a")[0].association.id == manual.current.id
+    with pytest.raises(ApDesignError) as occupied:
+        repo.change_association("ap-2", link)
+    assert occupied.value.code == "AP_DESIGN_POINT_OCCUPIED"
+    with pytest.raises(ApDesignError) as missing:
+        repo.change_association("resource-ap-1", link)
+    assert missing.value.code == "AP_DESIGN_ACTUAL_AP_NOT_FOUND"
+
+    next_draft = repo.create_version(project_id, version_id)
+    next_id = next_draft.version.id
+    assert next_draft.version.data.points[0]["id"] == point_id
+    altered_data = next_draft.version.data.model_copy(update={
+        "points": [point(point_id, mileage=1040), {
+            **next_draft.version.data.points[1], "from_station_id": "design-a", "to_station_id": "design-b",
+        }],
+    })
+    altered = repo.save(project_id, next_id, 0, altered_data)
+    assert repo.published_points("org-a")[0].point["mileage_m"] == 1000
+    delta = repo.publish_preview(project_id, next_id, 1)
+    assert delta.changed[0]["mileage_m"] == 1040
+    with pytest.raises(ApDesignError) as stale:
+        repo.publish(project_id, next_id, DesignPublish(
+            revision=1, explicit_confirmation=True, expected_published_version_id=None,
+        ))
+    assert stale.value.code == "AP_DESIGN_STALE_PUBLICATION"
+    _publish(repo, altered)
+    projected = repo.published_points("org-a")[1]
+    assert projected.point["id"] == other_id
+    assert (projected.from_station_uid, projected.to_station_uid) == ("org-a", "org-b")
+    assert repo.workspace(project_id, version_id).version.status == "archived"
+    archived = repo.workspace(project_id, version_id).version
+    assert archived.data.points[0]["mileage_m"] == 1000
+    with pytest.raises(ApDesignError, match="只能查看"):
+        repo.save(project_id, version_id, archived.revision, DesignData())
+    flagged = repo.association_history("ap-1")
+    assert flagged.current.id == manual.current.id and flagged.current.review_required
+    assert _read_sql(database, "SELECT ap_uuid, ap_name FROM ap_entities ORDER BY ap_uuid") == before
+
+    replacement = repo.change_association("ap-1", DesignAssociationRequest(
+        action="replace", explicit_confirmation=True, point_id=other_id,
+        expected_published_version_id=next_id, expected_association_id=flagged.current.id,
+    ))
+    assert replacement.current.point_id == other_id and not replacement.current.review_required
+    assert [event.action for event in replacement.history] == ["replace", "link"]
+    with closing(database.connect()) as conn, conn:
+        conn.execute("DELETE FROM ac_fit_ap_resources WHERE ap_uuid='ap-1'")
+        conn.execute("DELETE FROM ap_entities WHERE ap_uuid='ap-1'")
+    assert repo.association_history("ap-1").current.point_id == other_id
+
+    retired_draft = repo.create_version(project_id, next_id)
+    retired_data = retired_draft.version.data.model_copy(update={
+        "points": [{**point, "active": False} for point in retired_draft.version.data.points],
+    })
+    _publish(repo, repo.save(project_id, retired_draft.version.id, 0, retired_data))
+    assert repo.published_points() == []
+    with pytest.raises(ApDesignError) as retired:
+        repo.published_points(point_id=other_id)
+    assert retired.value.code == "AP_DESIGN_STALE_POINT"
+    assert repo.association_history("ap-1").current.review_required
+
+    closed = repo.change_association("ap-1", DesignAssociationRequest(
+        action="close", explicit_confirmation=True, expected_association_id=replacement.current.id,
+    ))
+    assert closed.current is None and closed.history[0].after.status == "closed"
+    assert len(repo.workspace(project_id, version_id).version.data.points) == 2
+    assert _read_sql(database, "PRAGMA foreign_key_check") == []
+
+
+def _publish_commit_retry(repo, project_id, version_id):
+    return repo.publish(project_id, version_id, DesignPublish(
+        revision=1, explicit_confirmation=True, expected_published_version_id=None,
+    ))
+
+
+def test_duplicate_or_foreign_point_id_rolls_back_draft(storage):
+    _, _, repo = storage
+    first = repo.create_project("甲", DesignData())
+    second = repo.create_project("乙", DesignData())
+    identifier = str(uuid4())
+    one = DesignData(points=[point(identifier)])
+    repo.save(first.project.id, first.version.id, 0, one)
+    with pytest.raises(ApDesignError) as foreign:
+        repo.save(second.project.id, second.version.id, 0, one)
+    assert foreign.value.code == "AP_DESIGN_FOREIGN_POINT"
+    with pytest.raises(ApDesignError) as duplicate:
+        repo.save(second.project.id, second.version.id, 0, DesignData(points=[point(identifier), point(identifier)]))
+    assert duplicate.value.code == "AP_DESIGN_DUPLICATE_POINT"
+    snapshot = repo.workspace(second.project.id)
+    assert snapshot.version.revision == 0 and snapshot.version.data.points == []
+
+
+def test_design_routes_confirm_publication_and_keep_project_store_readonly_when_disabled(storage):
+    paths, _, _ = storage
+    app = create_app(paths=paths, frontend_dist=paths.app_root / "missing")
+    gate = app.state.feature_gate
+    gate.features["module.rail_ap_design"] = dict(visible=True, enabled=True)
+    gate.features["capability.rail_ap_design.write"] = dict(visible=True, enabled=False)
+    service = RailApDesignApplicationService(paths, guard=BaseDataWriteGuard(
+        paths, feature_enabled=True, write_enabled=True, real_write_enabled=True,
+    ))
+    app.state.rail_ap_design_application_service = service
+    client = TestClient(app)
+    api = "/api/rail-transit/ap-design"
+    site = {"site_id": "demo"}
+    assert client.get(f"{api}/projects", params=site).json() == {"items": []}
+    assert client.post(f"{api}/projects", params=site, json={"name": "新设计"}).status_code == 404
+    gate.features["capability.rail_ap_design.write"] = dict(visible=True, enabled=True)
+    response = client.post(f"{api}/projects", params=site, json={"name": "新设计", "preset": "taizhou_s2"})
+    assert response.status_code == 200, response.text
+    workspace = response.json()
+    assert workspace["version"]["data"]["rules"]["target_spacing_m"] == 100
+    identifier = str(uuid4())
+    version = f"{api}/projects/{workspace['project']['id']}/versions/{workspace['version']['id']}"
+    saved = client.put(version, params=site, json={"revision": 0, "data": {"points": [point(identifier)]}})
+    assert saved.status_code == 200, saved.text
+    revision = saved.json()["version"]["revision"]
+    preview = client.post(f"{version}/publish-preview", params=site, json={"revision": revision})
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["added"][0]["id"] == identifier
+    params = {"revision": revision, "expected_published_version_id": None}
+    assert client.post(f"{version}/publish", params=site, json=params).status_code == 422
+    published = client.post(f"{version}/publish", params=site, json={**params, "explicit_confirmation": True})
+    assert published.status_code == 200, published.text
+    points = client.get(f"{api}/published-points", params=site)
+    assert points.json()["items"][0]["point"]["id"] == identifier

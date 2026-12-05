@@ -7,10 +7,14 @@ import {
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { InfrastructureNode, StationApResource, StationWorkspace, ApAreaType, ApDirection } from '../../../api/railInfrastructure'
 import { changeApAssignments, getStationWorkspace } from '../../../api/railInfrastructure'
+import { publishedDesignPoints, type PublishedDesignPoint } from '../../../api/railApDesignAssociation'
+import { isFeatureEnabled } from '../../../features'
+import { t } from '../../../i18n/runtime'
 import { relationshipHistory } from '../../../api/railRelationships'
 import type { RailRelationshipHistoryRecord } from '../../../types/railTransitBaseData'
 import { compareInterfaces } from './interfaceSort'
 import RailEngineeringIcon from './RailEngineeringIcon.vue'
+import RailApDesignAssociation from './RailApDesignAssociation.vue'
 import RailDualTrackMap from './RailDualTrackMap.vue'
 import StationDualTrackApLayout from './StationDualTrackApLayout.vue'
 import { apLinkOnline as online, buildStationDualTrackLayout, resolveStationTrackSides } from './stationDualTrackApPresentation'
@@ -37,7 +41,14 @@ const expandedSwitches = ref<string[]>([])
 const selectedIds = ref<string[]>([])
 const activeAp = ref<StationApResource>()
 const drawerOpen = ref(false)
-const drawerTab = ref<'base' | 'assignment' | 'history'>('base')
+const drawerTab = ref<'base' | 'assignment' | 'history' | 'design'>('base')
+const designs = ref<PublishedDesignPoint[]>([])
+const designDetails = ref<PublishedDesignPoint>()
+const designDialog = ref(false)
+const designRefresh = ref(0)
+const designLoadFailed = ref(false)
+const designEnabled = computed(() => isFeatureEnabled('module.rail_ap_design'))
+const designWritable = computed(() => isFeatureEnabled('capability.rail_ap_design.write'))
 const history = ref<RailRelationshipHistoryRecord[]>([])
 const historyLoading = ref(false)
 const editorOpen = ref(false)
@@ -95,6 +106,8 @@ const trackLayout = computed(() => buildStationDualTrackLayout(
   topology.value, props.node, trackSides.value,
   filterAps(workspace.value?.aps || [], true),
   filterAps(workspace.value?.interval_aps || [], true),
+  designs.value.filter(item => (!directionFilter.value || item.point.direction === directionFilter.value)
+    && (!query.value.trim() || item.point.code.toLocaleLowerCase().includes(query.value.trim().toLocaleLowerCase()))),
 ))
 const selectedAps = computed(() => (workspace.value?.aps || []).filter(ap => selectedIds.value.includes(ap.ap_identity_entity_id)))
 const directionOptions = computed(() => {
@@ -230,6 +243,21 @@ watch([() => props.siteId, () => props.node.uid], () => {
 
 watch(view, selected => { if (selected === 'section') void load() })
 
+watch([() => props.siteId, () => props.node.uid, view, designEnabled, designRefresh], async ([site, uid, selected, enabled], _, onCleanup) => {
+  designs.value = []
+  designLoadFailed.value = false
+  designDialog.value = false
+  if (!enabled || selected !== 'section') return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  try {
+    const points = await publishedDesignPoints(site, uid, controller.signal)
+    if (!controller.signal.aborted) designs.value = points
+  } catch {
+    if (!controller.signal.aborted) designLoadFailed.value = true
+  }
+}, { immediate: true })
+
 onBeforeUnmount(() => workspaceRequest?.abort())
 watch(() => props.focusApId, id => {
   const ap = workspace.value?.aps.find(item => item.ap_identity_entity_id === id || item.row_id === id)
@@ -301,9 +329,19 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
       </section>
 
       <section v-else class="section-view">
+        <p v-if="designLoadFailed" role="status">{{ t('railApDesign.track.loadFailed', '已发布设计点位暂不可用') }}</p>
         <StationDualTrackApLayout :key="node.uid" :model="trackLayout" :selected-ap-id="activeAp?.row_id"
-          @ap="selectAp" @station="emit('station', $event)" />
+          @ap="selectAp" @station="emit('station', $event)"
+          @design="designDetails = $event; designDialog = true" />
       </section>
+      <el-dialog v-if="designDetails" v-model="designDialog" :title="designDetails.point.code" width="420px" append-to-body>
+        <dl class="detail-list">
+          <div><dt>{{ t('railApDesign.track.version', '设计版本') }}</dt><dd>V{{ designDetails.version_number }}</dd></div>
+          <div><dt>{{ t('station_dual_track.owner', '归属车站') }}</dt><dd>{{ designDetails.owner_station_name || '—' }}</dd></div>
+          <div><dt>{{ t('station_dual_track.mileage', '公里标') }}</dt><dd>{{ designDetails.point.mileage_m ?? designDetails.point.location ?? '—' }}</dd></div>
+          <div><dt>{{ t('railApDesign.track.design', '设计点位') }}</dt><dd>{{ designDetails.association?.review_required ? t('railApDesign.association.review', '关联待复核') : designDetails.association ? t('railApDesign.track.linked', '已关联') : t('railApDesign.association.none', '未关联设计点位') }}</dd></div>
+        </dl>
+      </el-dialog>
 
       <footer v-if="activeAp" class="path-bar">
         <span class="path-ap"><RailEngineeringIcon /><strong>{{ activeAp.ap_name || '身份未确认' }}</strong><el-tag :type="online(activeAp)?'success':'info'">{{ online(activeAp)?'在线':'未知' }}</el-tag></span>
@@ -313,9 +351,13 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
 
       <el-drawer v-model="drawerOpen" class="ap-detail-drawer" :size="340" append-to-body destroy-on-close>
         <template #header><h3><RailEngineeringIcon />AP 详情</h3></template>
-        <nav class="drawer-tabs"><button :class="{active:drawerTab==='base'}" @click="drawerTab='base'">基本信息</button><button :class="{active:drawerTab==='assignment'}" @click="drawerTab='assignment'">工程归属</button><button :class="{active:drawerTab==='history'}" @click="drawerTab='history'">变更历史</button></nav>
+        <nav class="drawer-tabs"><button :class="{active:drawerTab==='base'}" @click="drawerTab='base'">基本信息</button><button :class="{active:drawerTab==='assignment'}" @click="drawerTab='assignment'">工程归属</button><button :class="{active:drawerTab==='history'}" @click="drawerTab='history'">变更历史</button>
+          <button v-if="designEnabled" :class="{active:drawerTab==='design'}" @click="drawerTab='design'">{{ t('railApDesign.association.title', '设计关联') }}</button>
+        </nav>
         <dl v-if="activeAp && drawerTab==='base'" class="detail-list"><div><dt>AP 名称</dt><dd>{{ activeAp.ap_name || '身份未确认' }}</dd></div><div><dt>MAC 地址</dt><dd>{{ activeAp.ap_mac || '—' }}</dd></div><div><dt>序列号</dt><dd>{{ activeAp.serial_number || '—' }}</dd></div><div><dt>设备型号</dt><dd>{{ activeAp.model || '—' }}</dd></div><div><dt>在线状态</dt><dd :class="online(activeAp)?'online':'offline'">{{ online(activeAp)?'在线':activeAp.link_status||'未知' }}</dd></div><div><dt>接入交换机</dt><dd>{{ activeAp.switch_name }}</dd></div><div><dt>物理端口</dt><dd>{{ activeAp.interface_name || '未知端口' }}</dd></div></dl>
         <dl v-else-if="activeAp && drawerTab==='assignment'" class="detail-list"><div><dt>物理站点</dt><dd :class="{ conflict: activeAp.station_affiliation_status === 'conflict' }">{{ physicalStationLabel(activeAp) }}</dd></div><div><dt>归属依据</dt><dd>{{ activeAp.physical_station_source === 'switch_lldp_exact' ? '组织交换机 + 精确 LLDP' : '待确认' }}</dd></div><div><dt>方向</dt><dd>{{ directionLabels[activeAp.assignment?.direction || 'unspecified'] }}</dd></div><div><dt>区间</dt><dd>{{ activeAp.assignment?.section_name || '尚未配置' }}</dd></div><div><dt>区域类型</dt><dd>{{ areaLabels[activeAp.assignment?.area_type || 'unspecified'] }}</dd></div><div><dt>更新时间</dt><dd>{{ activeAp.assignment?.updated_at || '—' }}</dd></div></dl>
+        <RailApDesignAssociation v-else-if="activeAp && drawerTab==='design'" :site-id="siteId" :station-uid="node.uid"
+          :ap="activeAp" :writable="designWritable" @changed="designRefresh++" />
         <div v-else class="history-panel"><el-skeleton v-if="historyLoading" :rows="5" animated /><ul v-else-if="history.length"><li v-for="item in history" :key="item.event_id"><strong>{{ item.action }}</strong><p>{{ item.reason }}</p><time>{{ item.changed_at }}</time></li></ul><el-empty v-else description="暂无归属变更记录" /></div>
         <template #footer><el-button v-if="activeAp && workspace.writable && activeAp.station_affiliation_status === 'confirmed'" type="primary" :icon="Edit" @click="openEditor([activeAp])">编辑工程区域</el-button><el-button :icon="Close" @click="drawerOpen=false">关闭</el-button></template>
       </el-drawer>

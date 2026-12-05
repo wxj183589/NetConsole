@@ -42,7 +42,7 @@ describe('Web navigation registry', () => {
     expect(flattenNavigation().some((item) => item.navigation_id === 'ac.mesh-links')).toBe(false)
     expect(flattenNavigation().some((item) => item.navigation_id === 'ac.optical')).toBe(false)
     expect(navigationRegistry.find((item) => item.navigation_id === 'rail')?.children.map((item) => item.title)).toEqual([
-      '组织结构', '轨旁 AP 业务', '基础资料', '轨道交通无线看板', '地面无人值守 · 实时采集', '地面无人值守 · 归档回放', 'MR 原始 MESH 日志分析', '车载 MR 实时采集', '车载 MR 归档回放',
+      '组织结构', '轨旁 AP 业务', '基础资料', 'AP 布点设计', '轨道交通无线看板', '地面无人值守 · 实时采集', '地面无人值守 · 归档回放', 'MR 原始 MESH 日志分析', '车载 MR 实时采集', '车载 MR 归档回放',
     ])
     expect(flattenNavigation().some((item) => item.navigation_id === 'rail.train-online')).toBe(false)
     expect(navigationRegistry.find((item) => item.navigation_id === 'files')?.children.map((item) => item.title)).toEqual([

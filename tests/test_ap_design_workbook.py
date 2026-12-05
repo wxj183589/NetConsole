@@ -1,0 +1,262 @@
+import io
+import zipfile
+
+import pytest
+from openpyxl import Workbook, load_workbook
+
+from netconsole.services.rail_transit.ap_design_workbook import (
+    read_design_workbook,
+    write_design_workbook,
+)
+
+
+def workbook_bytes(workbook):
+    output = io.BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def add_cached_result(content, sheet, formula, expected):
+    target = f"xl/worksheets/sheet{sheet}.xml"
+    source = io.BytesIO(content)
+    output = io.BytesIO()
+    with (
+        zipfile.ZipFile(source) as incoming,
+        zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as outgoing,
+    ):
+        for path in incoming.namelist():
+            data = incoming.read(path)
+            if path == target:
+                empty = f"<f>{formula}</f><v></v>".encode()
+                assert empty in data
+                data = data.replace(
+                    empty, f"<f>{formula}</f><v>{expected}</v>".encode()
+                )
+            outgoing.writestr(path, data)
+    return output.getvalue()
+
+
+def test_historical_formats_and_cached_formula_evidence():
+    workbook = Workbook()
+    workbook.active.title = "封面"
+    stations = workbook.create_sheet("站点信息")
+    stations.append(
+        ["序号", "车站名称", "车站形式", "地理位置", "换乘线路", "站台长度备注"]
+    )
+    stations.append(["22", "测试站", "高架岛式", "测试坐标", "R2", "保留原始备注"])
+    left = workbook.create_sheet("左线正线段")
+    left.append(["AP编号", "里程", "归属车站", "原始说明", "方向"])
+    left.append(["ZAP22-01", "=24000+200", "测试站", "凭证 A", "下行"])
+    left.append(["ZAP22-02", "=24100+50", None, "凭证 B", "下行"])
+    left.merge_cells("C2:C3")
+    right = workbook.create_sheet("右线正线段")
+    right.append(["AP编号", "里程", "归属车站", "方向"])
+    right.append(["YAP22-01", "YDK24+180", "未登记站", "上行"])
+    special = workbook.create_sheet("车辆段&停车场出入线（双线部署）")
+    special.append(["AP编号", "公里标", "线别", "方向"])
+    special.append(["C-01", "CDK2+150", "共用", "不适用"])
+    workbook.create_sheet("咽喉区&运用库")["A1"] = "原始场段"
+    adjustments = workbook.create_sheet("AP归属区间 (调整)")
+    adjustments.append(["序号", "调整日期", "左线小里程方向数量", "调整说明"])
+    adjustments.append([22, "2024-01-02", 7, "保留拆分"])
+    workbook.create_sheet("工程附注")["A1"] = "未知字段须保留"
+    content = add_cached_result(workbook_bytes(workbook), 3, "24000+200", 24200)
+    result = read_design_workbook(content, identity_scope="fixture")
+    station = result["data"]["stations"][0]
+    assert (station["code"], station["environment"], station["platform_type"]) == (
+        "22",
+        "elevated",
+        "island",
+    )
+    assert station["remark"] == "保留原始备注"
+    by_code = {row["code"]: row for row in result["data"]["points"]}
+    assert by_code["ZAP22-01"]["mileage_m"] == 24200
+    assert by_code["ZAP22-01"]["source_extra_fields"] == {"原始说明": "凭证 A"}
+    assert by_code["ZAP22-02"]["mileage_m"] is None
+    assert (
+        by_code["ZAP22-01"]["owner_station_id"]
+        == by_code["ZAP22-02"]["owner_station_id"]
+        == station["id"]
+    )
+    assert by_code["YAP22-01"]["original_owner_station_id"] == "未登记站"
+    assert by_code["YAP22-01"]["owner_station_id"] == ""
+    assert by_code["C-01"]["source_area"] == "车辆段&停车场出入线（双线部署）"
+    [line] = result["data"]["auxiliary"]
+    assert line["id"] == by_code["C-01"]["auxiliary_id"]
+    assert line["name"] == "车辆段&停车场出入线（双线部署）"
+    sheets = {sheet["name"]: sheet for sheet in result["layout"]["sheets"]}
+    assert sheets["左线正线段"]["merged_ranges"] == ["C2:C3"]
+    assert sheets["左线正线段"]["formulas"] == {
+        "B2": {"formula": "=24000+200", "cached": 24200},
+        "B3": {"formula": "=24100+50", "cached": None},
+    }
+    assert sheets["AP归属区间 (调整)"]["rows"][1][2:] == [7, "保留拆分"]
+    assert sheets["工程附注"]["rows"] == [["未知字段须保留"]]
+    codes = {entry["code"] for entry in result["issues"]}
+    assert {"FORMULA_UNRESOLVED", "STATION_UNRESOLVED", "UNKNOWN_SHEET"}.issubset(codes)
+
+
+def test_stable_ids_and_duplicate_codes_require_confirmation():
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "左线正线段"
+    worksheet.append(["AP编号", "公里标", "方向"])
+    worksheet.append(["ZAP22-01", 100, "下行"])
+    worksheet.append(["zap22-01", 300, "下行"])
+    worksheet.append(["ZAP22-02", 450, "下行"])
+    first = read_design_workbook(workbook_bytes(workbook), identity_scope="project")
+    worksheet["B4"] = 451
+    second = read_design_workbook(workbook_bytes(workbook), identity_scope="project")
+    duplicate_ids = [row["id"] for row in first["data"]["points"][:2]]
+    assert len(set(duplicate_ids)) == 2
+    assert duplicate_ids == [row["id"] for row in second["data"]["points"][:2]]
+    assert (
+        len(
+            [issue for issue in first["issues"] if issue["code"] == "DUPLICATE_AP_CODE"]
+        )
+        == 2
+    )
+    assert first["data"]["points"][2]["id"] == second["data"]["points"][2]["id"]
+
+
+def test_historical_alignment_reads_explicit_design_limits_and_embedded_side_curves():
+    workbook = Workbook()
+    left = workbook.active
+    left.title = "左线正线段"
+    left.append(["设计起点", "ZDK20+000", "设计终点", "ZDK21+000", "方向", "下行"])
+    left.append(["AP编号", "里程", "方向", "曲线开始", "曲线终点", "曲线半径"])
+    left.append(["ZAP22-01", "ZDK20+500", "下行", "ZDK20+400", "ZDK20+600", 800])
+    left.append(["ZAP22-02", "ZDK20+550", "下行", "ZDK20+400", "ZDK20+600", 800])
+    right = workbook.create_sheet("右线正线段")
+    right.append(["AP编号", "里程", "方向", "曲线开始", "曲线终点", "曲线半径"])
+    right.append(["YAP22-01", "YDK20+300", "上行", "YDK20+200", "YDK20+350", 500])
+    result = read_design_workbook(workbook_bytes(workbook))
+    data = result["data"]
+    assert (
+        data["left"]["start_m"],
+        data["left"]["end_m"],
+        data["left"]["direction"],
+    ) == (20_000, 21_000, "down")
+    assert len(data["left"]["curves"]) == len(data["right"]["curves"]) == 1
+    assert data["left"]["curves"][0]["radius_m"] == 800
+    assert data["right"]["curves"][0]["radius_m"] == 500
+    assert "start_m" not in data["right"]
+
+
+def test_native_workbook_roundtrip_keeps_stable_identity_and_input_scope():
+    row = {
+        "id": "p-left",
+        "code": "ZAP22-01",
+        "side": "left",
+        "direction": "down",
+        "mileage_m": 1000,
+        "continuous_m": 985,
+        "station_id": "station",
+        "owner_station_id": "station",
+        "interval_id": "segment",
+        "source": "manual",
+        "locked": True,
+        "active": True,
+        "remark": "=1+2",
+        "source_extra_fields": {"来源列": "复测"},
+    }
+    shared = {
+        **row,
+        "id": "p-shared",
+        "code": "C01",
+        "side": "shared",
+        "direction": "not_applicable",
+        "quantity": 3,
+        "owner_station_id": "",
+        "active": False,
+    }
+    auxiliary = {"id": "aux", "name": "场段", "type": "depot", "points": [shared]}
+    data = {
+        "rules": {
+            "min_spacing_m": 80,
+            "target_spacing_m": 100,
+            "max_spacing_m": 150,
+            "end_clearance_m": 30,
+            "variants": [
+                {
+                    "environment": "tunnel",
+                    "min_spacing_m": 60,
+                    "target_spacing_m": 70,
+                    "max_spacing_m": 80,
+                }
+            ],
+        },
+        "stations": [
+            {
+                "id": "station",
+                "station_uid": "node",
+                "name": "测试",
+                "code": "022",
+                "left_m": 100,
+                "right_m": 105,
+            }
+        ],
+        "left": {
+            "start_m": 100,
+            "end_m": 1800,
+            "direction": "down",
+            "prefix": "ZAP",
+            "curves": [{"code": "C22", "start_m": 140, "end_m": 200, "radius_m": 600}],
+            "environments": [{"start_m": 100, "end_m": 1800, "environment": "tunnel"}],
+            "ownership_boundaries": [
+                {
+                    "from_station_id": "station",
+                    "to_station_id": "station2",
+                    "mileage_m": 980,
+                }
+            ],
+        },
+        "right": {"start_m": 90, "end_m": 1850, "direction": "up", "prefix": "YAP"},
+        "chainages": [
+            {"side": "left", "before_m": 300, "after_m": 315, "remark": "里程变更"}
+        ],
+        "auxiliary": [auxiliary],
+        "points": [shared, row],
+    }
+    provenance = {
+        "sheets": [
+            {"name": "原工作表", "formulas": {"B2": {"formula": "=1", "cached": 1}}}
+        ]
+    }
+    content = write_design_workbook(data, project_name="测试", layout=provenance)
+    result = read_design_workbook(content, identity_scope="fixture")
+    assert not result["issues"]
+    assert result["layout"]["prior_source"] == provenance
+    for exported, imported in zip(
+        data["points"], result["data"]["points"], strict=True
+    ):
+        assert {field: imported[field] for field in exported} == exported
+    assert result["data"]["stations"][0]["code"] == "022"
+    assert result["data"]["left"]["curves"][0]["radius_m"] == 600
+    assert result["data"]["left"]["ownership_boundaries"][0]["mileage_m"] == 980
+    assert result["data"]["rules"]["variants"][0]["target_spacing_m"] == 70
+    assert result["data"]["chainages"][0]["after_m"] == 315
+    assert result["data"]["auxiliary"][0]["points"] == [shared]
+    with io.BytesIO(content) as stream:
+        workbook = load_workbook(stream)
+        assert not any(
+            cell.data_type == "f"
+            for sheet in workbook
+            for line in sheet
+            for cell in line
+        )
+        assert workbook["左线正线段"].freeze_panes == "A2"
+        workbook.close()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"not an Excel file",
+        pytest.param(b"PK" * (11 * 1024 * 1024), id="oversized"),
+    ],
+)
+def test_invalid_workbook_is_rejected(content):
+    with pytest.raises(ValueError):
+        read_design_workbook(content)
