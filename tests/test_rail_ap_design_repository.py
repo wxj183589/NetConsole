@@ -358,10 +358,15 @@ def test_design_routes_confirm_publication_and_keep_project_store_readonly_when_
     saved_projection = client.get(engineering_url, params=site)
     assert saved_projection.status_code == 200, saved_projection.text
     assert saved_projection.json()["engineering_summary"]["point_total"] == 1
+    revision = published.json()["version"]["revision"]
+    assert client.get(engineering_url, params={**site, "revision": revision}).status_code == 200
+    assert client.get(engineering_url, params={**site, "revision": revision + 1}).status_code == 409
     edited = {"points": [point(identifier)], "project_engineering": {"cad_origin": {"x": -125, "y": 123}}}
-    draft_projection = client.post(engineering_url, params=site, json={"data": edited})
+    draft_projection = client.post(f"{version}/engineering-draft-preview", params=site, json={"data": edited})
     assert draft_projection.status_code == 200, draft_projection.text
     assert draft_projection.json()["review"]["affected_point_ids"] == [identifier]
+    assert client.post(engineering_url, params=site, json={"data": edited}).status_code == 405
+    assert client.get(f"{version}/engineering-draft-preview", params=site).status_code == 405
     assert client.get(engineering_url, params=site).json()["review"]["affected_point_ids"] == []
 
 

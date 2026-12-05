@@ -27,7 +27,7 @@ from netconsole.models.api.rail_ap_design import (
     PublishedDesignPoint,
 )
 
-_VERSION_COLUMNS = "id, number, status, revision"
+_VERSION_COLUMNS = "id, number, status, revision, created_at"
 _LINK_COLUMNS = "id, ap_uuid, point_id, version_id, status, review_required, created_at, updated_at"
 _MATERIAL_POINT_FIELDS = (
     "side", "direction", "mileage_m", "continuous_m", "chainage_segment", "station_id", "owner_station_id",
@@ -157,7 +157,7 @@ def _workspace(conn: sqlite3.Connection, project_id: str, version_id: str = "") 
         versions=versions,
         version=DesignVersionDetail(
             id=selected["id"], number=selected["number"], status=selected["status"],
-            revision=selected["revision"], data=data,
+            revision=selected["revision"], created_at=selected["created_at"], data=data,
         ),
     )
 

@@ -1,9 +1,10 @@
 """Feature-gated AP design and explicit actual AP association endpoints."""
 
 import logging
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
 from netconsole.application.rail_transit.ap_design_application_service import (
@@ -13,6 +14,7 @@ from netconsole.application.rail_transit.ap_design_application_service import (
 )
 from netconsole.backend.api.feature_access import require_feature
 from netconsole.core.ap_design_geometry import geometry_interval_names, geometry_name
+from netconsole.models.api.common import ApiModel
 from netconsole.models.api.rail_ap_design import (
     DesignAssociationHistory,
     DesignAssociationRequest,
@@ -117,7 +119,7 @@ def generate_preview(request: Request, project_id: str, version_id: str, payload
     return _call(lambda: _service(request).generate_preview(site_id, project_id, version_id, payload))
 
 
-@router.post(f"{_version}/engineering-preview")
+@router.post(f"{_version}/engineering-draft-preview")
 def engineering_preview(request: Request, project_id: str, version_id: str, payload: DesignEngineeringPreview, site_id: SiteId):
     return _call(lambda: _service(request).engineering_preview(
         site_id, project_id, version_id, payload.data,
@@ -127,8 +129,12 @@ def engineering_preview(request: Request, project_id: str, version_id: str, payl
 
 
 @router.get(f"{_version}/engineering-preview")
-def saved_engineering_preview(request: Request, project_id: str, version_id: str, site_id: SiteId):
+def saved_engineering_preview(
+    request: Request, project_id: str, version_id: str, site_id: SiteId, revision: Annotated[int | None, Query(ge=0)] = None,
+):
     workspace = get_project(request, project_id, site_id, version_id)
+    if revision is not None and revision != workspace.version.revision:
+        raise HTTPException(409, detail={"code": "AP_DESIGN_STALE_REVISION", "message": "设计版本已更新，请刷新"})
     return _call(lambda: _service(request).engineering_preview(
         site_id, project_id, version_id, workspace.version.data,
         interval_labels=(lambda: _interval_labels(request, site_id))
@@ -172,6 +178,40 @@ def export_workbook(request: Request, project_id: str, version_id: str, site_id:
     data["engineering_summary_project_id"] = project_id
     return _call(lambda: request.app.state.rail_transit_web_application_service.start_ap_design_export(
         site_id, workspace.project.name, workspace.version.number, data,
+    ))
+
+
+class DesignPdfSelection(ApiModel):
+    scope: Literal["all", "station", "interval", "conditions", "facilities"]
+    station_id: str = Field(default="", max_length=160)
+    interval_id: str = Field(default="", max_length=160)
+    region_id: str = Field(default="", max_length=160)
+    revision: int | None = Field(default=None, ge=0)
+
+
+@router.post(f"{_version}/export-pdf")
+def export_pdf(request: Request, project_id: str, version_id: str, site_id: SiteId, selection: DesignPdfSelection):
+    workspace = get_project(request, project_id, site_id, version_id)
+    if selection.revision is not None and selection.revision != workspace.version.revision:
+        raise HTTPException(409, detail={"code": "AP_DESIGN_STALE_REVISION", "message": "设计版本已更新，请刷新"})
+    data = workspace.version.data.model_dump(mode="json")
+    data["rules"].pop("workbook_source", None)
+    if selection.scope == "station" and not any(row.get("id") == selection.station_id for row in data["stations"]):
+        raise HTTPException(422, detail="请选择当前版本的设计车站")
+    if selection.scope == "interval" and (not selection.interval_id or not any(
+        point.get("interval_id") == selection.interval_id for point in data["points"]
+    )):
+        derived = geometry_interval_names(data, project_id)
+        if not any(selection.interval_id in names for names in derived.values()):
+            raise HTTPException(422, detail="请选择当前版本的物理区间")
+    if selection.scope == "facilities" and selection.region_id and not any(
+        row.get("id") == selection.region_id and row.get("type") in {"depot", "parking_yard"} for row in data["regions"]
+    ):
+        raise HTTPException(422, detail="请选择当前版本的车辆段或停车场")
+    return _call(lambda: request.app.state.rail_transit_web_application_service.start_ap_design_export(
+        site_id, workspace.project.name, workspace.version.number, data,
+        pdf={"selection": selection.model_dump(), "project_id": project_id, "version_status": workspace.version.status,
+             "interval_labels": workspace.point_interval_labels, "revision": workspace.version.revision},
     ))
 
 

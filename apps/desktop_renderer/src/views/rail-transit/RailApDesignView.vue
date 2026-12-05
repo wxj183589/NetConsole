@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 import {
-  cloneRailDesignVersion, createRailDesignProject, getRailDesignProject, listRailDesignProjects,
+  cloneRailDesignVersion, createRailDesignProject, getRailDesignProject, getSavedRailDesignEngineering, listRailDesignProjects,
   previewRailDesignEngineering, previewRailDesignGeneration, previewRailDesignPublication, previewRailDesignWorkbook,
-  publishRailDesignVersion, saveRailDesignVersion, startRailDesignExport,
+  publishRailDesignVersion, saveRailDesignVersion, startRailDesignExport, startRailDesignPdfExport,
   type RailDesignAlignment, type RailDesignChainage, type RailDesignChainageSegment, type RailDesignData,
   type RailDesignGeneratePreview, type RailDesignIssue, type RailDesignRegion,
   type RailDesignPoint, type RailDesignPreset, type RailDesignProject, type RailDesignPublishPreview, type RailDesignSide,
@@ -15,6 +15,9 @@ import {
 import { getInfrastructure, type Infrastructure } from '../../api/railInfrastructure'
 import RailApDesignRecordTable from '../../components/rail-transit/RailApDesignRecordTable.vue'
 import RailApDesignAxis from '../../components/rail-transit/RailApDesignAxis.vue'
+import RailApDesignConstructionPreview from '../../components/rail-transit/RailApDesignConstructionPreview.vue'
+import RailApDesignPrintReport from '../../components/rail-transit/RailApDesignPrintReport.vue'
+import { compareRailDesignVersions } from '../../components/rail-transit/railApDesignVersionComparison'
 import RailApDesignEngineeringSummary from '../../components/rail-transit/RailApDesignEngineeringSummary.vue'
 import RailApDesignStationPaste from '../../components/rail-transit/RailApDesignStationPaste.vue'
 import {
@@ -39,6 +42,7 @@ const presets = { custom: '自定义', hangzhou_9_15: '杭州 9 号线 / 15 号�
 const publishGroups = [['added', '新增'], ['changed', '修改'], ['removed', '移除']] as const
 const writeFeature = 'capability.rail_ap_design.write'
 const exportAction = 'rail.ap_design_workbook'
+const pdfAction = 'rail.ap_design_pdf'
 const { submitExportAfterDestinationSelected, hasActiveExportAction } = useUserSelectedExport()
 
 const siteId = computed(() => activeSiteContext.value?.siteId || '')
@@ -76,6 +80,17 @@ const stationError = ref('')
 const notice = ref('')
 const loading = ref(false)
 const busy = ref(false)
+const mode = ref<'preview' | 'edit'>('edit')
+const modeChangeOpen = ref(false)
+const compareOpen = ref(false)
+const compareVersionId = ref('')
+const compareResult = shallowRef<ReturnType<typeof compareRailDesignVersions>>()
+const compareLoading = ref(false)
+const compareError = ref(false)
+const reportScope = ref<{ kind: 'all' | 'station' | 'interval' | 'conditions' | 'facilities'; id?: string }>({ kind: 'all' })
+const printing = ref(false)
+let printTimer: number | undefined
+let compareController: AbortController | undefined
 const infrastructure = shallowRef<Infrastructure>()
 let loadController: AbortController | undefined
 
@@ -83,7 +98,10 @@ const sourceData = shallowRef<RailDesignData>()
 const address = computed(() => workspace.value && ({
   siteId: siteId.value, projectId: workspace.value.project.id, versionId: workspace.value.version.id,
 }))
-const editable = computed(() => isFeatureEnabled(writeFeature) && workspace.value?.version.status === 'draft' && !loading.value && !busy.value)
+const editable = computed(() => mode.value === 'edit' && isFeatureEnabled(writeFeature)
+  && workspace.value?.version.status === 'draft' && !loading.value && !busy.value)
+const versionLabel = computed(() => workspace.value
+  ? `V${workspace.value.version.number} · ${label(statusNames[workspace.value.version.status])}` : '')
 const dirty = computed(() => Boolean(draft.value && sourceData.value && draft.value !== sourceData.value))
 const side = computed<RailDesignSide | undefined>(() => {
   if (tab.value === 'left' || tab.value === 'left_conditions') return 'left'
@@ -259,6 +277,14 @@ function normalizeData(data: RailDesignData): RailDesignData {
 }
 
 function setWorkspace(value: RailDesignWorkspace): void {
+  const changedVersion = workspace.value?.version.id !== value.version.id
+    || workspace.value?.version.status !== value.version.status
+  if (changedVersion) {
+    mode.value = value.version.status === 'draft' && isFeatureEnabled(writeFeature) ? 'edit' : 'preview'
+    compareOpen.value = false
+    compareController?.abort()
+    reportScope.value = { kind: 'all' }
+  }
   workspace.value = value
   const normalized = normalizeData(value.version.data)
   sourceData.value = normalized
@@ -275,6 +301,85 @@ function setWorkspace(value: RailDesignWorkspace): void {
   if (projects.value.some(item => item.id === value.project.id)) {
     projects.value = projects.value.map(item => item.id === value.project.id ? value.project : item)
   } else projects.value = [...projects.value, value.project]
+}
+
+function finishPrinting(): void {
+  printing.value = false
+  window.clearTimeout(printTimer)
+  window.removeEventListener('afterprint', finishPrinting)
+}
+
+async function printDesign(): Promise<void> {
+  if (mode.value !== 'preview' || dirty.value || !engineering.value || projectionLoading.value || projectionFailed.value) return
+  printing.value = true
+  await nextTick()
+  window.addEventListener('afterprint', finishPrinting, { once: true })
+  printTimer = window.setTimeout(finishPrinting, 60_000)
+  window.print()
+}
+
+async function changeMode(next: 'preview' | 'edit'): Promise<void> {
+  if (mode.value === next || busy.value || !workspace.value) return
+  if (next === 'preview') {
+    if (dirty.value) modeChangeOpen.value = true
+    else mode.value = 'preview'
+    return
+  }
+  if (!isFeatureEnabled(writeFeature)) return
+  if (workspace.value.version.status === 'draft') {
+    mode.value = 'edit'
+    return
+  }
+  try {
+    await ElMessageBox.confirm(label('将当前版本复制成新草稿后进入设计编辑。'), label('进入设计编辑'), { type: 'info' })
+  } catch {
+    return
+  }
+  await createVersion()
+}
+
+async function resolveModeChange(save: boolean): Promise<void> {
+  if (busy.value || !sourceData.value) return
+  if (save) {
+    await saveDraft()
+    if (dirty.value) return
+  } else {
+    draft.value = sourceData.value
+    validation.value = []
+    generation.value = undefined
+    workbook.value = undefined
+    publication.value = undefined
+  }
+  modeChangeOpen.value = false
+  mode.value = 'preview'
+}
+
+function openComparison(): void {
+  compareResult.value = undefined
+  compareError.value = false
+  compareVersionId.value = workspace.value?.versions.find(version => version.id !== address.value?.versionId)?.id || ''
+  compareOpen.value = true
+  void loadComparison()
+}
+
+async function loadComparison(): Promise<void> {
+  compareController?.abort()
+  compareResult.value = undefined
+  compareError.value = false
+  const target = address.value
+  const current = sourceData.value
+  if (!target || !current || !compareVersionId.value) return
+  const controller = new AbortController()
+  compareController = controller
+  compareLoading.value = true
+  try {
+    const other = await getRailDesignProject(target.siteId, target.projectId, compareVersionId.value, controller.signal)
+    if (!controller.signal.aborted) compareResult.value = compareRailDesignVersions(normalizeData(other.version.data), current)
+  } catch {
+    if (!controller.signal.aborted) compareError.value = true
+  } finally {
+    if (!controller.signal.aborted) compareLoading.value = false
+  }
 }
 
 function updateData<Key extends keyof RailDesignData>(key: Key, value: RailDesignData[Key]): void {
@@ -582,6 +687,26 @@ async function exportWorkbook(): Promise<void> {
   })
 }
 
+async function exportPdf(): Promise<void> {
+  const target = address.value
+  const value = workspace.value
+  if (!target || !value || mode.value !== 'preview' || dirty.value || hasActiveExportAction(pdfAction)) return
+  const { kind, id } = reportScope.value
+  await run(async () => {
+    await submitExportAfterDestinationSelected({
+      action: pdfAction,
+      suggestedName: `${value.project.name.replace(/[<>:"/\\|?*]/g, '_')}-V${value.version.number}.pdf`,
+      context: { project_id: target.projectId, version_id: target.versionId },
+      submit: () => startRailDesignPdfExport(target, {
+        scope: kind, station_id: kind === 'station' ? id : undefined,
+        interval_id: kind === 'interval' ? id : undefined,
+        region_id: kind === 'facilities' ? id : undefined, revision: value.version.revision,
+      }),
+      taskId: task => task.task_id,
+    })
+  })
+}
+
 function stationRow() {
   return { id: crypto.randomUUID(), code: '', name: '', platform_length_m: 140, sequence: stationRows.value.length + 1 }
 }
@@ -742,8 +867,9 @@ function updateAuxiliaryRule(key: 'min_spacing_m' | 'target_spacing_m' | 'max_sp
     ? { ...line, rules: { ...line.rules, [key]: value } } : line))
 }
 
-watch([address, draft, projectionAttempt], ([target, data, attempt], previous, onCleanup) => {
-  if (previous?.[0]?.versionId !== target?.versionId) engineering.value = undefined
+const projectionData = computed(() => mode.value === 'preview' ? sourceData.value : draft.value)
+watch([address, projectionData, projectionAttempt, mode], ([target, data, attempt, currentMode], previous, onCleanup) => {
+  if (previous?.[0]?.versionId !== target?.versionId || previous?.[3] !== currentMode) engineering.value = undefined
   projectionError.value = ''
   projectionFailed.value = false
   projectionLoading.value = Boolean(target && data)
@@ -751,7 +877,9 @@ watch([address, draft, projectionAttempt], ([target, data, attempt], previous, o
   const controller = new AbortController()
   const timer = window.setTimeout(async () => {
     try {
-      const result = await previewRailDesignEngineering(target, data, controller.signal)
+      const result = currentMode === 'preview'
+        ? await getSavedRailDesignEngineering(target, workspace.value?.version.revision ?? 0, controller.signal)
+        : await previewRailDesignEngineering(target, data, controller.signal)
       if (!controller.signal.aborted) engineering.value = result
     } catch (reason) {
       if (!controller.signal.aborted) {
@@ -772,6 +900,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   loadController?.abort()
+  compareController?.abort()
+  finishPrinting()
   window.removeEventListener(BEFORE_SITE_SWITCH_EVENT, beforeSiteSwitch)
 })
 onBeforeRouteLeave(mayLeave)
@@ -788,7 +918,7 @@ onBeforeRouteLeave(mayLeave)
             <option v-for="project in projects" :key="project.id" :value="project.id">{{ project.name }}</option>
           </select>
         </label>
-        <el-button v-if="isFeatureVisible(writeFeature)" :disabled="loading || busy || !isFeatureEnabled(writeFeature)" @click="createOpen = true">{{ label('新建项目') }}</el-button>
+        <el-button v-if="isFeatureVisible(writeFeature) && (!workspace || mode === 'edit')" :disabled="loading || busy || !isFeatureEnabled(writeFeature)" @click="createOpen = true">{{ label('新建项目') }}</el-button>
         <el-button :disabled="loading || busy" @click="refreshDesign">{{ label('刷新') }}</el-button>
       </div>
       <el-button v-else @click="loadSite">{{ label('刷新') }}</el-button>
@@ -799,7 +929,7 @@ onBeforeRouteLeave(mayLeave)
     <div v-else v-loading="loading" class="design-content">
       <el-empty v-if="!workspace || !draft" :description="label('当前局点暂无设计项目')" />
       <template v-else>
-        <details v-if="workbookIdentity" class="design-source" :aria-label="label('来源设计资料')">
+        <details v-if="workbookIdentity && mode === 'edit'" class="design-source" :aria-label="label('来源设计资料')">
           <summary class="design-source-title">
             <strong>{{ workspace.project.name }}</strong>
             <span v-if="workbookIdentity.source_version">{{ workbookIdentity.source_version }}</span>
@@ -815,24 +945,56 @@ onBeforeRouteLeave(mayLeave)
           </dl>
         </details>
         <div class="design-toolbar">
+          <div class="design-modes" role="group" :aria-label="label('工作模式')">
+            <button type="button" :aria-pressed="mode === 'preview'" :disabled="busy" @click="changeMode('preview')">{{ label('预览模式') }}</button>
+            <button type="button" :aria-pressed="mode === 'edit'" :disabled="busy || !isFeatureEnabled(writeFeature)" @click="changeMode('edit')">{{ label('设计编辑模式') }}</button>
+          </div>
           <label>
             {{ label('设计版本') }}
             <select :value="workspace.version.id" :disabled="busy" @change="switchWorkspace($event, true)">
               <option v-for="version in workspace.versions" :key="version.id" :value="version.id">V{{ version.number }} · {{ label(statusNames[version.status]) }}</option>
             </select>
           </label>
-          <el-button v-if="isFeatureVisible(writeFeature) && workspace.version.status !== 'archived'" :disabled="busy || !isFeatureEnabled(writeFeature)" @click="createVersion">{{ label('新建草稿') }}</el-button>
-          <el-button v-if="isFeatureVisible(writeFeature) && workspace.version.status === 'archived'" :disabled="busy || !isFeatureEnabled(writeFeature)" @click="restoreArchivedVersion">{{ label('恢复为新草稿') }}</el-button>
-          <template v-if="workspace.version.status === 'draft' && isFeatureVisible(writeFeature)">
+          <el-button v-if="mode === 'edit' && isFeatureVisible(writeFeature)" :disabled="busy || !isFeatureEnabled(writeFeature)" @click="createVersion">{{ label('新建草稿') }}</el-button>
+          <el-button v-if="mode === 'preview' && isFeatureVisible(writeFeature) && workspace.version.status === 'archived'" :disabled="busy || !isFeatureEnabled(writeFeature)" @click="restoreArchivedVersion">{{ label('恢复为新草稿') }}</el-button>
+          <template v-if="mode === 'edit' && workspace.version.status === 'draft' && isFeatureVisible(writeFeature)">
             <input ref="fileInput" type="file" accept=".xlsx" hidden @change="previewWorkbook">
             <el-button :disabled="!editable" @click="fileInput?.click()">{{ label('导入 Excel') }}</el-button>
             <el-button :disabled="!editable || dirty" @click="publishPreview">{{ label('发布预览') }}</el-button>
             <el-button type="primary" :disabled="!editable || !dirty" @click="saveDraft">{{ label('保存草稿') }}</el-button>
             <span v-if="dirty" class="design-dirty">{{ label('草稿有未保存的修改') }}</span>
           </template>
+          <template v-if="mode === 'preview'">
+            <el-button :disabled="workspace.versions.length < 2 || busy" @click="openComparison">{{ label('版本对比') }}</el-button>
+            <el-button :disabled="projectionLoading || projectionFailed || !engineering || printing" @click="printDesign">{{ label('打印') }}</el-button>
+            <el-button :disabled="busy || hasActiveExportAction(pdfAction) || projectionLoading || projectionFailed || !engineering" @click="exportPdf">{{ label('导出 PDF') }}</el-button>
+          </template>
           <el-button :disabled="busy || dirty || hasActiveExportAction(exportAction)" :title="dirty ? label('请先保存草稿再导出') : undefined" @click="exportWorkbook">{{ label('导出 Excel') }}</el-button>
         </div>
-        <div class="engineering-workbench">
+        <section v-if="sourceData" v-show="mode === 'preview'" class="design-preview-shell">
+          <header class="design-preview-meta">
+            <div><h3>{{ workspace.project.name }}</h3><span>{{ sourceData.project_engineering?.line_name || sourceData.rules.line_name }}</span></div>
+            <span>{{ versionLabel }}</span>
+            <span v-if="workspace.version.created_at">{{ label('版本创建时间') }} {{ new Date(workspace.version.created_at).toLocaleString() }}</span>
+            <span>{{ label('已保存版本') }} · {{ label('无未保存修改') }}</span>
+            <span>{{ label('设计点位') }} {{ engineering?.engineering_summary?.point_total ?? counts.total }}</span>
+            <span>{{ label('左线') }} {{ engineering?.statistics.left ?? counts.left }}</span>
+            <span>{{ label('右线') }} {{ engineering?.statistics.right ?? counts.right }}</span>
+            <span>{{ label('车站') }} {{ sourceData.stations.length }}</span>
+          </header>
+          <div v-if="projectionFailed" class="projection-warning" role="status">
+            <span>{{ label(projectionError === '405' ? '工程接口版本不匹配，请重新启动 NetConsole 后重试' : projectionError === '409' ? '设计版本已更新，请刷新' : '工程计算暂不可用') }} <small v-if="projectionError">HTTP {{ projectionError }}</small></span>
+            <el-button @click="projectionError === '409' ? refreshDesign() : projectionAttempt++">{{ label('重试') }}</el-button>
+          </div>
+          <RailApDesignConstructionPreview :key="workspace.project.id" :data="sourceData" :engineering="mode === 'preview' ? engineering : undefined"
+            :interval-labels="workspace.point_interval_labels" :project-name="workspace.project.name" :version-label="versionLabel"
+            @scope="reportScope = $event" />
+          <Teleport to="body">
+            <RailApDesignPrintReport v-if="printing" :data="sourceData" :engineering="engineering" :project="workspace.project.name"
+              :version="versionLabel" :scope="reportScope" :interval-labels="workspace.point_interval_labels" />
+          </Teleport>
+        </section>
+        <div v-if="mode === 'edit'" class="engineering-workbench">
           <nav class="engineering-navigation" :aria-label="label('工程工作区')">
             <section v-for="(stage, index) in engineeringStages" :key="stage.key">
               <button type="button" class="workflow-stage" :aria-expanded="currentStage?.key === stage.key"
@@ -1162,7 +1324,33 @@ onBeforeRouteLeave(mayLeave)
       </template>
     </div>
 
-    <RailApDesignStationPaste v-if="draft" v-model="stationPasteOpen" :stations="stationRows"
+    <el-dialog v-model="modeChangeOpen" :title="label('存在未保存修改')" width="min(480px, 94vw)">
+      <p>{{ label('预览使用已保存版本。请保存或放弃当前修改。') }}</p>
+      <template #footer>
+        <el-button :disabled="busy" @click="modeChangeOpen = false">{{ label('取消') }}</el-button>
+        <el-button :disabled="busy" @click="resolveModeChange(false)">{{ label('放弃修改') }}</el-button>
+        <el-button type="primary" :disabled="busy" @click="resolveModeChange(true)">{{ label('保存并预览') }}</el-button>
+      </template>
+    </el-dialog>
+    <el-dialog v-model="compareOpen" :title="label('版本对比')" width="min(780px, 94vw)" @closed="compareController?.abort()">
+      <label class="version-comparison-select">{{ label('基准版本') }}
+        <select v-model="compareVersionId" @change="loadComparison">
+          <option v-for="version in workspace?.versions.filter(item => item.id !== workspace?.version.id)" :key="version.id" :value="version.id">V{{ version.number }} · {{ label(statusNames[version.status]) }}</option>
+        </select>
+      </label>
+      <p v-if="compareLoading" role="status">{{ label('正在加载版本') }}</p>
+      <p v-else-if="compareError" role="alert">{{ label('版本对比暂不可用') }} <el-button @click="loadComparison">{{ label('重试') }}</el-button></p>
+      <div v-else-if="compareResult" class="version-comparison">
+        <p>{{ label('当前版本') }} {{ versionLabel }} · {{ label('新增') }} {{ compareResult.added.length }} · {{ label('修改') }} {{ compareResult.changed.length }} · {{ label('移除') }} {{ compareResult.removed.length }}</p>
+        <p v-if="compareResult.sections.length">{{ label('工程资料变更') }} · {{ compareResult.sections.map(label).join('、') }}</p>
+        <ul>
+          <li v-for="point in compareResult.added" :key="point.id">{{ label('新增') }} · {{ point.code }} {{ formatRailDesignChainage(point) }}</li>
+          <li v-for="point in compareResult.removed" :key="point.id">{{ label('移除') }} · {{ point.code }} {{ formatRailDesignChainage(point) }}</li>
+          <li v-for="{ before, after, fields } in compareResult.changed" :key="after.id">{{ label('修改') }} · {{ before.code }} {{ formatRailDesignChainage(before) }} → {{ after.code }} {{ formatRailDesignChainage(after) }} <span v-if="fields.length"> · {{ fields.map(label).join('、') }}</span><span v-if="before.remark !== after.remark"> · {{ before.remark || '—' }} → {{ after.remark || '—' }}</span></li>
+        </ul>
+      </div>
+    </el-dialog>
+    <RailApDesignStationPaste v-if="editable" v-model="stationPasteOpen" :stations="stationRows"
       @apply="updateData('stations', $event)" />
     <el-dialog v-model="curvePasteOpen" :title="label('批量粘贴曲线资料')" width="min(900px, 94vw)">
       <label class="design-curve-paste">
@@ -1263,6 +1451,16 @@ onBeforeRouteLeave(mayLeave)
 .design-source dd { margin: 0; overflow-wrap: anywhere; }
 .design-source-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 12px; padding-top: 6px; max-height: 85px; overflow: auto; }
 .design-toolbar { padding: 8px 0; }
+.design-modes { display: flex; padding: 2px; gap: 2px; border: 1px solid var(--nc-border); border-radius: 6px; }
+.design-modes button { border: 0; border-radius: 4px; padding: 5px 10px; background: transparent; color: var(--nc-text-primary); cursor: pointer; }
+.design-modes button[aria-pressed='true'] { background: var(--el-color-primary-light-9); color: var(--el-color-primary); font-weight: 600; }
+.design-modes button:disabled { opacity: .5; cursor: default; }
+.design-preview-shell { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow: auto; gap: 9px; }
+.design-preview-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; padding: 9px 12px; border: 1px solid var(--nc-border); border-radius: 6px; }
+.design-preview-meta h3 { margin: 0; font-size: 15px; }
+.design-preview-meta span { font-size: 12px; color: var(--nc-text-secondary); }
+.version-comparison-select { display: flex; gap: 8px; align-items: center; }
+.version-comparison ul { max-height: 44vh; overflow: auto; padding-inline-start: 20px; }
 .design-toolbar label, .design-projects label, .design-auxiliary-select { display: flex; align-items: center; gap: 7px; color: var(--nc-text-secondary); font-size: 12px; }
 .design-body { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; padding: 0 2px 6px; }
 .design-body > * { flex: 0 0 auto; }

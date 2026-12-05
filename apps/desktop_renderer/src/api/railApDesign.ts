@@ -316,6 +316,7 @@ export interface RailDesignVersion {
   number: number
   status: RailDesignVersionStatus
   revision: number
+  created_at?: string
 }
 
 export interface RailDesignWorkspace {
@@ -432,10 +433,28 @@ export function startRailDesignExport(address: VersionAddress): Promise<{ task_i
   return apiRequest(versionPath(address, '/export'), { method: 'POST' })
 }
 
+export interface RailDesignPdfSelection {
+  scope: 'all' | 'station' | 'interval' | 'conditions' | 'facilities'
+  station_id?: string
+  interval_id?: string
+  region_id?: string
+  revision?: number
+}
+
+export function startRailDesignPdfExport(address: VersionAddress, selection: RailDesignPdfSelection): Promise<{ task_id: string }> {
+  return apiRequest(versionPath(address, '/export-pdf'), { method: 'POST', body: JSON.stringify(selection) })
+}
+
 export function previewRailDesignEngineering(
   address: VersionAddress, data: RailDesignData, signal?: AbortSignal,
 ): Promise<RailDesignEngineeringPreview> {
-  return apiRequest(versionPath(address, '/engineering-preview'), {
+  return apiRequest(versionPath(address, '/engineering-draft-preview'), {
     method: 'POST', body: JSON.stringify({ data }), signal,
   })
+}
+
+export function getSavedRailDesignEngineering(
+  address: VersionAddress, revision: number, signal?: AbortSignal,
+): Promise<RailDesignEngineeringPreview> {
+  return apiRequest(`${versionPath(address, '/engineering-preview')}&revision=${revision}`, { method: 'GET', signal })
 }

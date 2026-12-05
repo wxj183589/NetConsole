@@ -17,10 +17,12 @@ const api = vi.hoisted(() => ({
   saveRailDesignVersion: vi.fn(),
   previewRailDesignGeneration: vi.fn(),
   previewRailDesignEngineering: vi.fn(),
+  getSavedRailDesignEngineering: vi.fn(),
   previewRailDesignPublication: vi.fn(),
   publishRailDesignVersion: vi.fn(),
   previewRailDesignWorkbook: vi.fn(),
   startRailDesignExport: vi.fn(),
+  startRailDesignPdfExport: vi.fn(),
 }))
 const confirm = vi.hoisted(() => vi.fn())
 const exportCoordinator = vi.hoisted(() => ({
@@ -104,6 +106,67 @@ afterEach(() => {
 })
 
 describe('AP placement design workspace', () => {
+  it('opens a published snapshot read-only and forks only after explicit confirmation', async () => {
+    const published = { ...workspace, version: { ...workspace.version, status: 'published' as const } }
+    api.getRailDesignProject.mockResolvedValue(published)
+    api.cloneRailDesignVersion.mockResolvedValue({ ...workspace, version: { ...workspace.version, id: 'new-draft' } })
+    const { button, view } = await openPage()
+    expect(view.get('.design-modes [aria-pressed=true]').text()).toBe('预览模式')
+    expect(view.find('.engineering-workbench').exists()).toBe(false)
+    await vi.waitFor(() => expect(api.getSavedRailDesignEngineering).toHaveBeenCalledWith(
+      { siteId: 'test-site', projectId: project.id, versionId: version.id }, version.revision, expect.any(AbortSignal),
+    ))
+    expect(api.previewRailDesignEngineering).not.toHaveBeenCalled()
+    confirm.mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm')
+    await button('设计编辑模式').trigger('click')
+    await flushPromises()
+    expect(api.cloneRailDesignVersion).not.toHaveBeenCalled()
+    await button('设计编辑模式').trigger('click')
+    await flushPromises()
+    expect(api.cloneRailDesignVersion).toHaveBeenCalledOnce()
+    expect(view.get('.design-modes [aria-pressed=true]').text()).toBe('设计编辑模式')
+  })
+
+  it('requires a decision before previewing dirty data and discards only after confirmation', async () => {
+    const { button, view, stage } = await openPage()
+    await stage('工程基础资料')
+    const line = view.findAll('label').find(item => item.text().includes('线路名称'))!
+    await line.get('input').setValue('未保存设计')
+    await button('预览模式').trigger('click')
+    expect(view.find('[aria-label="存在未保存修改"]').exists()).toBe(true)
+    await button('取消').trigger('click')
+    expect((line.get('input').element as HTMLInputElement).value).toBe('未保存设计')
+    await button('预览模式').trigger('click')
+    await button('放弃修改').trigger('click')
+    expect(view.get('.design-modes [aria-pressed=true]').text()).toBe('预览模式')
+    expect(view.get('.design-preview-meta').text()).not.toContain('未保存设计')
+    expect(api.saveRailDesignVersion).not.toHaveBeenCalled()
+    expect(api.cloneRailDesignVersion).not.toHaveBeenCalled()
+  })
+
+  it('saves dirty data before preview and compares saved versions without changing selection', async () => {
+    const archived = { ...version, id: 'previous', number: 0, status: 'archived' as const }
+    const versions = [version, archived]
+    api.getRailDesignProject.mockResolvedValueOnce({ ...workspace, versions })
+    api.getRailDesignProject.mockResolvedValueOnce({ ...workspace, versions, version: { ...workspace.version, ...archived } })
+    api.saveRailDesignVersion.mockImplementation(async (_target, _revision, data) => ({
+      ...workspace, versions, version: { ...workspace.version, revision: 4, data: { ...data, points: [point] } },
+    }))
+    const { button, view, stage } = await openPage()
+    await stage('工程基础资料')
+    const line = view.findAll('label').find(item => item.text().includes('线路名称'))!
+    await line.get('input').setValue('已保存工程线路')
+    await button('预览模式').trigger('click')
+    await button('保存并预览').trigger('click')
+    await flushPromises()
+    expect(api.saveRailDesignVersion).toHaveBeenCalledOnce()
+    expect(view.get('.design-preview-meta').text()).toContain('已保存工程线路')
+    await button('版本对比').trigger('click')
+    await flushPromises()
+    expect(view.get('.version-comparison').text()).toContain('新增 1')
+    expect(view.get<HTMLSelectElement>('.design-toolbar label select').element.value).toBe(version.id)
+  })
+
   it('creates mainline points without the previously selected auxiliary track', async () => {
     api.getRailDesignProject.mockResolvedValue({
       ...workspace, version: {
@@ -217,7 +280,7 @@ describe('AP placement design workspace', () => {
     api.getRailDesignProject.mockResolvedValue({
       ...workspace,
       version: {
-        ...workspace.version, status: 'published',
+        ...workspace.version,
         data: {
           ...workspace.version.data,
           rules: {

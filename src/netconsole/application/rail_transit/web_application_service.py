@@ -1046,25 +1046,28 @@ class RailTransitWebApplicationService:
     ) -> tuple[Path, str]:
         return self._open_artifact(site_id, artifact_id, "trackside_ap_base")
 
-    def start_ap_design_export(self, site_id: str, project_name: str, version: int, data: dict) -> RailTransitTaskDTO:
+    def start_ap_design_export(
+        self, site_id: str, project_name: str, version: int, data: dict, *, pdf: dict | None = None,
+    ) -> RailTransitTaskDTO:
         site_id = self._site(site_id)
         task_id = f"rail-export-{uuid4().hex}"
+        extension = "pdf" if pdf is not None else "xlsx"
         try:
             reservation = self.artifact_store.reserve(
                 site_id=site_id,
                 owner=self._OWNER,
                 source="ap_design",
-                artifact_type="xlsx",
+                artifact_type=extension,
                 task_id=task_id,
                 task_type=self._ARTIFACT_TASK_TYPES["ap_design"],
                 output_root=self.paths.site_files_dir(site_id) / "rail_ap_design_exports",
-                preferred_name=f"AP布点设计-v{version}.xlsx",
+                preferred_name=f"AP布点设计-v{version}.{extension}",
             )
         except WebArtifactError as exc:
             self._task_window_blocked("AP 布点设计导出", exc)
         job = ExportTaskSpec(
-            task_type="ap_design_xlsx", output_path=str(reservation.output_path),
-            payload={"project_name": project_name, "data": data}, site_name=site_id,
+            task_type=f"ap_design_{extension}", output_path=str(reservation.output_path),
+            payload={"project_name": project_name, "version": version, "data": data, **(pdf or {})}, site_name=site_id,
         ).to_job(task_id)
         return self._start_export(site_id, job, "ap_design_export", reservation)
 
@@ -4414,6 +4417,7 @@ class RailTransitWebApplicationService:
                 job,
                 task_name=action,
                 owner=self._OWNER,
+                **({"task_type": reservation.task_type} if job.job_type == "ap_design_pdf" else {}),
                 public_result={
                     "artifact_id": reservation.artifact_id,
                     "artifact_name": reservation.display_name,

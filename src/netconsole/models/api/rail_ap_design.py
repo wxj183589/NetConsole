@@ -39,6 +39,7 @@ class DesignVersion(ApiModel):
     number: int
     status: VersionStatus
     revision: int
+    created_at: str = ""
 
 
 class DesignVersionDetail(DesignVersion):
