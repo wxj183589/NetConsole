@@ -484,19 +484,27 @@ class ApDesignRepository:
 
     def save(self, project_id: str, version_id: str, revision: int, data: DesignData) -> DesignWorkspace:
         from netconsole.core.ap_design_geometry import assign_intervals, engineering_references
+        from netconsole.core.ap_design_workflow import engineering_impact, engineering_workflow_error
 
         updated = data.model_dump()
-        if error := engineering_references(updated):
+        if error := engineering_references(updated) or engineering_workflow_error(updated):
             raise ApDesignError("AP_DESIGN_ENGINEERING_REFERENCE", error, 422)
-        data = DesignData(**assign_intervals(updated, project_id))
         ids = _point_ids(data.points)
-        payload = _json(data.model_dump(exclude={"points"}))
-        point_payloads = [_json(point) for point in data.points]
         with self._transaction(write=True) as conn:
             _project(conn, project_id)
             selected = _version(conn, project_id, version_id)
             _check_draft(selected, revision)
-            stored = DesignData(**json.loads(selected["data_json"]))
+            stored = DesignData(**json.loads(selected["data_json"]), points=_points(conn, version_id))
+            impact = engineering_impact(stored.model_dump(), updated)
+            affected = set(impact["affected_point_ids"])
+            old_points = {point["id"]: point for point in stored.points}
+            candidates = [
+                point for point in updated["points"] if point["id"] not in affected or point != old_points.get(point["id"])
+            ]
+            assign_intervals({**updated, "points": candidates}, project_id)
+            data = DesignData(**updated)
+            payload = _json(data.model_dump(exclude={"points"}))
+            point_payloads = [_json(point) for point in data.points]
             if payload == _json(stored.model_dump(exclude={"points"})) and data.points == _points(conn, version_id):
                 return _workspace(conn, project_id, version_id)
             conn.executemany(
@@ -517,7 +525,12 @@ class ApDesignRepository:
                 "UPDATE rail_ap_design_version SET revision = revision + 1, data_json = ? WHERE id = ?",
                 (payload, version_id),
             )
-            _audit(conn, version_id, "save", {"revision": revision + 1, "point_count": len(ids)})
+            previous_review = self._saved_review(conn, version_id)
+            impact["affected_point_ids"] = sorted(
+                (set(previous_review["affected_point_ids"]) | set(impact["affected_point_ids"])) & set(ids)
+            )
+            impact["changed_sections"] = sorted(set(previous_review["changed_sections"]) | set(impact["changed_sections"]))
+            _audit(conn, version_id, "save", {"revision": revision + 1, "point_count": len(ids), "engineering_review": impact})
             return _workspace(conn, project_id, version_id)
 
     def check_draft(self, project_id: str, version_id: str, revision: int) -> None:
@@ -525,10 +538,23 @@ class ApDesignRepository:
             _project(conn, project_id)
             _check_draft(_version(conn, project_id, version_id), revision)
 
-    def check_version(self, project_id: str, version_id: str) -> None:
+    @staticmethod
+    def _saved_review(conn, version_id):
+        row = conn.execute(
+            "SELECT details_json FROM rail_ap_design_audit WHERE version_id = ? AND action = 'save' ORDER BY id DESC LIMIT 1",
+            (version_id,),
+        ).fetchone()
+        details = json.loads(row["details_json"]) if row else {}
+        return details.get("engineering_review", {"changed_sections": [], "affected_point_ids": []})
+
+    def engineering_context(self, project_id, version_id):
         with self._transaction() as conn:
             _project(conn, project_id)
-            _version(conn, project_id, version_id)
+            version = _version(conn, project_id, version_id)
+            review = self._saved_review(conn, version_id) if version["status"] == "draft" else {
+                "changed_sections": [], "affected_point_ids": [],
+            }
+            return DesignData(**json.loads(version["data_json"])), review
 
     def publish_preview(self, project_id: str, version_id: str, revision: int) -> DesignPublishPreview:
         with self._transaction() as conn:
@@ -540,6 +566,7 @@ class ApDesignRepository:
             changed_station_ids = _changed_station_ids(prior, row["data_json"]) if prior else set()
             delta = _publish_diff(conn, version_id, previous_id, changed_station_ids)
             delta.engineering_changes = _validate_engineering_publication(conn, row, version_id, prior)
+            delta.review_point_ids = self._saved_review(conn, version_id)["affected_point_ids"]
             return delta
 
     def publish(self, project_id: str, version_id: str, request: DesignPublish) -> DesignWorkspace:
@@ -588,6 +615,7 @@ class ApDesignRepository:
                 "changed": [point["id"] for point in delta.changed],
                 "removed": [point["id"] for point in delta.removed],
                 "engineering_changes": changed_engineering,
+                "review_point_ids": self._saved_review(conn, version_id)["affected_point_ids"],
             })
             return _workspace(conn, project_id, version_id)
 

@@ -47,8 +47,8 @@ export interface RailDesignStation {
   id: string
   name: string
   code: string
-  left_m: number
-  right_m: number
+  left_m?: number
+  right_m?: number
   platform_length_m: number
   left_clearance_m?: number
   right_clearance_m?: number
@@ -66,6 +66,10 @@ export interface RailDesignStation {
   equipment_other?: string[]
   location?: string
   transfer_lines?: string
+  sequence?: number
+  station_type?: string
+  shared_center_m?: number
+  remark?: string
 }
 
 interface RailDesignRange {
@@ -80,6 +84,8 @@ export interface RailDesignCurve extends RailDesignRange {
   code?: string
   transition_length_m?: number
   remark?: string
+  length_m?: number
+  curve_direction?: string
 }
 
 export interface RailDesignEnvironment extends RailDesignRange {
@@ -121,6 +127,7 @@ export interface RailDesignAuxiliaryLine {
   id: string
   name: string
   type: string
+  station_id?: string
   points?: RailDesignPoint[]
   region_id?: string
   start_name?: string
@@ -191,8 +198,35 @@ export interface RailDesignData {
   chainages: RailDesignChainage[]
   chainage_segments?: RailDesignChainageSegment[]
   regions?: RailDesignRegion[]
+  project_engineering?: RailDesignProjectEngineering
+  facility_counts?: RailDesignFacilityCount[]
   auxiliary: RailDesignAuxiliaryLine[]
   points: RailDesignPoint[]
+}
+
+export interface RailDesignProjectEngineering {
+  line_name?: string
+  design_version?: string
+  description?: string
+  cad_origin?: { x?: number; y?: number; unit?: string; crs?: string }
+  drawings?: RailDesignDrawing[]
+}
+
+export interface RailDesignDrawing {
+  id: string
+  name: string
+  version?: string
+  reference?: string
+  remark?: string
+}
+
+export interface RailDesignFacilityCount {
+  id: string
+  region_id: string
+  indoor_count: number
+  yard_count: number
+  other_count: number
+  remark?: string
 }
 
 export interface RailDesignAxisProjection {
@@ -204,6 +238,15 @@ export interface RailDesignAxisProjection {
   intervals: { id: string; name: string; from_id: string; to_id: string; direction: RailDesignDirection; start_m: number; end_m: number }[]
   points: { id: string; position_m: number; interval_id: string }[]
   ranges: { id: string; kind: 'curve' | 'environment' | 'chainage'; start_m: number; end_m: number; label: string }[]
+  auxiliary_links?: { station_id: string; name: string; position_m: number; lines: { id: string; name: string; type: string }[] }[]
+}
+
+export interface RailDesignAxisFeature {
+  title: string
+  kind: string
+  from?: string
+  to?: string
+  lines?: { id: string; name: string; type: string }[]
 }
 
 export interface RailDesignStatisticRow {
@@ -222,6 +265,9 @@ export interface RailDesignStatisticRow {
 
 export interface RailDesignEngineeringPreview {
   issues: RailDesignIssue[]
+  engineering_summary?: RailDesignEngineeringSummary
+  review?: { affected_point_ids: string[]; changed_sections: string[] }
+  point_spacing?: Record<string, { distance_m: number; source: 'source' | 'geometry'; status: 'pending' | 'compliant' | 'exceeded' }>
   alignments: Partial<Record<RailDesignSide, RailDesignAxisProjection | null>>
   aux_alignments?: Record<string, RailDesignAxisProjection>
   statistics: {
@@ -240,6 +286,23 @@ export interface RailDesignEngineeringPreview {
     by_auxiliary: RailDesignStatisticRow[]
     by_line?: RailDesignStatisticRow[]
   }
+}
+
+export interface RailDesignEngineeringSummary {
+  totals: (RailDesignStatisticRow & { source: 'points' | 'manual' })[]
+  stations: (RailDesignStatisticRow & {
+    left: number; left_low: number; left_high: number; left_pending: number
+    right: number; right_low: number; right_high: number; right_pending: number
+    stabling: number; auxiliary: number; access: number; remark?: string
+  })[]
+  facilities: {
+    id: string; name: string; type: string; indoor_count: number; yard_count: number; other_count: number
+    count: number; remark?: string; source: 'manual'
+  }[]
+  access: (RailDesignStatisticRow & { type: string })[]
+  total: number
+  point_total: number
+  manual_total: number
 }
 
 export interface RailDesignProject {
@@ -268,6 +331,7 @@ export interface RailDesignPublishPreview {
   changed: RailDesignPoint[]
   removed: RailDesignPoint[]
   engineering_changes?: string[]
+  review_point_ids?: string[]
 }
 
 export interface RailDesignIssue {

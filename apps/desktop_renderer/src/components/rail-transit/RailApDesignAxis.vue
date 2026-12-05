@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { RailDesignAxisProjection, RailDesignPoint, RailDesignSide } from '../../api/railApDesign'
+import type { RailDesignAxisFeature, RailDesignAxisProjection, RailDesignPoint, RailDesignSide } from '../../api/railApDesign'
 import { formatRailChainage, formatRailDesignChainage } from '../../utils/railChainage'
 import { designLabel as label } from './railApDesignFields'
 
@@ -14,7 +14,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   point: [point: RailDesignPoint]
-  feature: [feature: { title: string; kind: string; from?: string; to?: string }]
+  feature: [feature: RailDesignAxisFeature]
 }>()
 
 const pointsById = computed(() => new Map(props.points.map(point => [point.id, point])))
@@ -24,6 +24,7 @@ const plotted = computed(() => props.projection?.points.flatMap(({ id, position_
 }) || [])
 const displayWidth = computed(() => Math.max(860, Math.min(7800, 100 + plotted.value.length * 22)))
 const options = computed(() => ({ side: props.side, prefix: props.prefix }))
+const stationLinks = computed(() => new Map(props.projection?.auxiliary_links?.map(link => [link.station_id, link.lines])))
 
 function anchorPosition(meters: number): string {
   return props.local ? `${meters} m` : formatRailChainage(meters, options.value)
@@ -66,7 +67,7 @@ function spanStyle(start: number, end: number) {
         >{{ interval.name }}</button>
         <button v-for="anchor in projection.anchors" :key="anchor.id" class="axis-anchor" type="button"
           :data-axis-anchor="anchor.kind" :style="{ left: percentage(anchor.position_m) }"
-          @click="emit('feature', { title: anchor.name, kind: label(anchor.kind === 'station' ? '车站' : '线路端点'), from: anchorPosition(anchor.mileage_m) })"
+          @click="emit('feature', { title: anchor.name, kind: label(anchor.kind === 'station' ? '车站' : '线路端点'), from: anchorPosition(anchor.mileage_m), lines: stationLinks.get(anchor.id) })"
         >
           <strong>{{ anchor.name }}</strong>
           <small>{{ anchorPosition(anchor.mileage_m) }}</small>

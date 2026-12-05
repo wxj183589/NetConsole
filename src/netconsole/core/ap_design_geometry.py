@@ -45,6 +45,11 @@ def _number(value: object, field: str) -> float:
     return float(value)
 
 
+def station_center(station: dict, side: str):
+    value = station.get(f"{side}_m")
+    return station.get("shared_center_m") if value is None else value
+
+
 @dataclass(frozen=True)
 class ChainageSegment:
     start: float
@@ -152,7 +157,7 @@ def align_geometry(data, side, scope):
             "mileage_m": line[field], "position_m": position,
         })
     for station in data.get("stations", []):
-        mileage = station.get(f"{side}_m")
+        mileage = station_center(station, side)
         if mileage is None:
             raise DesignInputError("STATION_CHAINAGE_MISSING", f'{station.get("name", "")}缺少工程里程')
         position = axis.coordinate(mileage, station.get(f"{side}_segment"), "站台中心")
@@ -233,7 +238,7 @@ def engineering_publication_issue(data):
         for field, column in (("curves", "radius_m"), ("environments", "environment")):
             _ranges(axis, line.get(field, []), "工程区段", column)
         for station in data.get("stations", []):
-            axis.coordinate(station.get(f"{side}_m"), station.get(f"{side}_segment"), "站台中心")
+            axis.coordinate(station_center(station, side), station.get(f"{side}_segment"), "站台中心")
         for row in line.get("ownership_boundaries", []):
             axis.coordinate(row.get("mileage_m"), row.get("segment"), "归属分界")
         for point in data["points"]:
@@ -244,7 +249,7 @@ def engineering_publication_issue(data):
 def engineering_changes(before, after):
     return [key for key, default in {
         "left": {}, "right": {}, "stations": [], "chainages": [], "chainage_segments": [],
-        "regions": [], "auxiliary": [], "rules": {},
+        "regions": [], "auxiliary": [], "rules": {}, "project_engineering": {}, "facility_counts": [],
     }.items() if before.get(key, default) != after.get(key, default)]
 
 

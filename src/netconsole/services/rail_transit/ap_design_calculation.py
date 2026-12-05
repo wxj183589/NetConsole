@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from math import ceil, floor
 from uuid import NAMESPACE_URL, uuid5
 
-from netconsole.core.ap_design_geometry import ChainageAxis, DesignInputError, _numeric, _number, _ranges, assign_intervals
+from netconsole.core.ap_design_geometry import ChainageAxis, DesignInputError, _number, _numeric, _ranges, assign_intervals, station_center
 
 
 @dataclass(frozen=True)
@@ -74,7 +74,7 @@ def _alignment(
     environments = _ranges(axis, line.get("environments", []), "环境区段", "environment")
     stations = []
     for station in data.get("stations", []):
-        center = axis.coordinate(station.get(f"{side}_m"), station.get(f"{side}_segment"), str(station.get("name")))
+        center = axis.coordinate(station_center(station, side), station.get(f"{side}_segment"), str(station.get("name")))
         length = _number(station.get("platform_length_m"), "站台长度")
         clearance = _number(station.get(f"{side}_clearance_m", rules.get("end_clearance_m")), "端部安全距离")
         span = length / 2 + clearance

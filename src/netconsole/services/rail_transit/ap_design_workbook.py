@@ -73,6 +73,9 @@ STATION = {
     "station_uid": ("组织站点ID",),
     "code": ("车站序号", "序号", "车站编号", "站点编号"),
     "name": ("车站名称", "站点名称", "车站", "站点", "站名"),
+    "sequence": ("工程顺序",),
+    "station_type": ("车站类型",),
+    "shared_center_m": ("共用中心里程",),
     "left_m": ("左线里程", "左线中心里程"),
     "right_m": ("右线里程", "右线中心里程"),
     "platform_length_m": ("站台长度米", "站台长度"),
@@ -101,6 +104,8 @@ CURVE = {
     "start_m": ("曲线开始", "曲线起点", "曲线开始里程"),
     "end_m": ("曲线终点", "曲线结束", "曲线终点里程"),
     "transition_length_m": ("缓和曲线长度",),
+    "length_m": ("曲线长度",),
+    "curve_direction": ("曲线转向",),
     "remark": ("备注",),
 }
 ENVIRONMENT = {
@@ -139,12 +144,37 @@ REGION = {
     "station_uid": ("组织站点ID",),
     "remark": ("备注",),
 }
+PROJECT_ENGINEERING = {
+    "line_name": ("线路名称",),
+    "design_version": ("设计版本",),
+    "description": ("设计说明",),
+    "cad_x": ("CAD起点X",),
+    "cad_y": ("CAD起点Y",),
+    "cad_unit": ("CAD坐标单位",),
+    "cad_crs": ("CAD坐标系",),
+}
+PROJECT_DRAWING = {
+    "id": ("图纸ID",),
+    "name": ("图纸名称",),
+    "version": ("图纸版本",),
+    "reference": ("图纸引用",),
+    "remark": ("备注",),
+}
+FACILITY_COUNT = {
+    "id": ("数量记录ID",),
+    "region_id": ("工程区域ID",),
+    "indoor_count": ("库内AP数量",),
+    "yard_count": ("场站内AP数量",),
+    "other_count": ("其他区域AP数量",),
+    "remark": ("备注",),
+}
 AUXILIARY = {
     "id": ("辅助线路ID",),
     "name": ("辅助线路名称", "区域名称"),
     "type": ("区域类型",),
     "region_id": ("工程区域ID",),
     "start_name": ("线路起点名称",),
+    "station_id": ("所属设计车站ID",),
     "end_name": ("线路终点名称",),
     "connection_uid": ("接轨节点ID",),
     "length_m": ("线路长度米",),
@@ -174,6 +204,10 @@ _NUMERIC = frozenset(
         "end_segment",
         "segment",
         "number",
+        "sequence",
+        "indoor_count",
+        "yard_count",
+        "other_count",
     }
 )
 _SHEET_NAMES = {
@@ -192,6 +226,10 @@ _SHEET_NAMES = {
     "长短链管理": "chainages",
     "链段管理": "chainage_segments",
     "工程区域": "regions",
+    "工程基础资料": "project_engineering",
+    "CAD图纸资料": "drawings",
+    "场段人工数量": "facility_counts",
+    "工程AP数量统计": "engineering_statistics",
     "辅助线路": "auxiliary",
     "AP布置清单": "points",
     "设计点位资源清单": "points",
@@ -263,6 +301,8 @@ def _empty_data() -> dict[str, Any]:
         "chainages": [],
         "chainage_segments": [],
         "regions": [],
+        "project_engineering": {},
+        "facility_counts": [],
         "auxiliary": [],
         "points": [],
     }
@@ -288,6 +328,12 @@ def _number(value: Any) -> int | float | None:
 
 
 def _parsed(field: str, value: Any) -> Any:
+    if field in {"cad_x", "cad_y"}:
+        try:
+            coordinate = float(value) if not isinstance(value, bool) else math.nan
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return coordinate if math.isfinite(coordinate) else None
     if field == "rules":
         try:
             parsed = json.loads(value)
@@ -346,6 +392,7 @@ def _mapping(header: list, fields: dict[str, tuple[str, ...]]) -> dict[int, str]
 def _read_rows(
     rows: list[list], fields: dict, required: set[str], sheet: str, issues: list[dict],
     *, preserve_distance_evidence: bool = False, distance_decimals: dict[str, str] | None = None,
+    allow_empty_required: bool = False,
 ) -> list[dict]:
     result: list[dict] = []
     header: list = []
@@ -359,7 +406,7 @@ def _read_rows(
         if not mapping or all(
             values[index] in (None, "")
             for index, field in mapping.items()
-            if field in required
+            if allow_empty_required or field in required
         ):
             continue
         item = {}
@@ -740,12 +787,29 @@ def _apply_sheet(
                 data["rules"].setdefault("variants", []).append(item)
             else:
                 data["rules"].update(item)
-    elif kind in {"chainages", "chainage_segments", "regions", "auxiliary"}:
+    elif kind in {"project_engineering", "drawings"}:
+        fields, required = (
+            (PROJECT_ENGINEERING, {"line_name"}) if kind == "project_engineering" else (PROJECT_DRAWING, {"name"})
+        )
+        items = _read_rows(rows, fields, required, title, issues, allow_empty_required=kind == "project_engineering")
+        engineering = data["project_engineering"]
+        if kind == "project_engineering" and items:
+            project = {key: value for key, value in items[0].items() if key not in {"source_sheet", "source_row"}}
+            origin = {key.removeprefix("cad_"): project.pop(key) for key in tuple(project) if key.startswith("cad_")}
+            if origin:
+                project["cad_origin"] = origin
+            engineering.update(project)
+            if len(items) > 1:
+                _issue(issues, "MULTIPLE_PROJECT_HEADERS", "工程基础资料包含多行，请核对", title)
+        elif kind == "drawings" and items:
+            engineering["drawings"] = items
+    elif kind in {"chainages", "chainage_segments", "regions", "auxiliary", "facility_counts"}:
         fields, required = {
             "chainages": (CHAINAGE, {"before_m", "after_m"}),
             "chainage_segments": (CHAINAGE_SEGMENT, {"side", "number"}),
             "regions": (REGION, {"name"}),
             "auxiliary": (AUXILIARY, {"name"}),
+            "facility_counts": (FACILITY_COUNT, {"id"}),
         }[kind]
         items = _read_rows(rows, fields, required, title, issues)
         data[kind].extend(items)
@@ -991,6 +1055,7 @@ def read_design_workbook(content: bytes, *, identity_scope: str = "") -> dict[st
                     "ownership",
                     "adjustments",
                     "summary",
+                    "engineering_statistics",
                     "history",
                 }
                 and not canonical
@@ -1068,6 +1133,47 @@ def _append_rows(
         sheet.column_dimensions[get_column_letter(fields.index(field) + 1)].hidden = True
 
 
+def _append_engineering_statistics(workbook, summary: dict) -> None:
+    sheet = workbook.create_sheet("工程AP数量统计")
+    sheet.append(["全线合计", "数量", "来源"])
+    for row in summary.get("totals", []):
+        sheet.append([row.get("name"), row.get("count"), "人工统计" if row.get("source") == "manual" else "设计点位"])
+    sheet.append(["全线设计点位量", summary.get("point_total"), "设计点位"])
+    sheet.append(["全线人工数量", summary.get("manual_total"), "人工统计"])
+    sheet.append(["全线AP总数", summary.get("total"), "汇总"])
+    sheet.append([])
+    sheet.append([
+        "归属车站", "归属AP", "左线", "左线小里程", "左线大里程", "左线待确认", "右线", "右线小里程",
+        "右线大里程", "右线待确认", "存车线及折返线", "辅助线路", "出入线", "备注",
+    ])
+    station_fields = (
+        "name", "count", "left", "left_low", "left_high", "left_pending", "right", "right_low", "right_high",
+        "right_pending", "stabling", "auxiliary", "access", "remark",
+    )
+    for row in summary.get("stations", []):
+        sheet.append([row.get(key) for key in station_fields])
+    sheet.append([])
+    sheet.append(["车辆段及停车场", "区域类型", "库内AP", "场站内AP", "其他区域AP", "AP合计", "来源", "备注"])
+    facility_types = {"depot": "车辆段", "parking_yard": "停车场", "yard": "停车场", "parking": "停车场"}
+    for row in summary.get("facilities", []):
+        sheet.append([
+            row.get("name"), facility_types.get(row.get("type"), row.get("type")), row.get("indoor_count"),
+            row.get("yard_count"), row.get("other_count"), row.get("count"), "人工统计", row.get("remark"),
+        ])
+    sheet.append([])
+    sheet.append(["出入线", "线路类型", "AP数量", "来源"])
+    access_types = {
+        "depot_entry": "车辆段入段线", "depot_exit": "车辆段出段线", "depot_access": "车辆段出入线",
+        "yard_entry": "停车场入场线", "yard_exit": "停车场出场线", "yard_access": "停车场出入线",
+    }
+    for row in summary.get("access", []):
+        sheet.append([row.get("name"), access_types.get(row.get("type"), row.get("type")), row.get("count"), "设计点位"])
+    for cells in sheet.iter_rows():
+        for cell in cells:
+            _text(cell, cell.value)
+    sheet.freeze_panes = "A2"
+
+
 def write_design_workbook(
     data: dict, *, project_name: str = "", layout: dict | None = None
 ) -> bytes:
@@ -1093,6 +1199,11 @@ def write_design_workbook(
         ([rules] if rules else []) + variants,
     )
     _append_rows(workbook, "站点信息", STATION, data.get("stations", []))
+    engineering = data.get("project_engineering", {})
+    project_row = {key: value for key, value in engineering.items() if key not in {"cad_origin", "drawings"}}
+    project_row.update({f"cad_{key}": value for key, value in (engineering.get("cad_origin") or {}).items()})
+    _append_rows(workbook, "工程基础资料", PROJECT_ENGINEERING, [project_row] if project_row else [])
+    _append_rows(workbook, "CAD图纸资料", PROJECT_DRAWING, engineering.get("drawings", []))
     targets = {"curves", "environments", "ownership_boundaries"}
     side_rows = [
         {
@@ -1124,7 +1235,15 @@ def write_design_workbook(
     _append_rows(workbook, "长短链", CHAINAGE, data.get("chainages", []))
     _append_rows(workbook, "链段管理", CHAINAGE_SEGMENT, data.get("chainage_segments", []))
     _append_rows(workbook, "工程区域", REGION, data.get("regions", []))
+    _append_rows(workbook, "场段人工数量", FACILITY_COUNT, data.get("facility_counts", []))
     _append_rows(workbook, "辅助线路", AUXILIARY, data.get("auxiliary", []))
+    engineering_summary = data.get("engineering_summary")
+    if project_id := data.get("engineering_summary_project_id"):
+        from netconsole.services.rail_transit.ap_design_engineering import engineering_preview
+
+        engineering_summary = engineering_preview(data, project_id)["engineering_summary"]
+    if isinstance(engineering_summary, dict):
+        _append_engineering_statistics(workbook, engineering_summary)
     interval_labels = data.get("point_interval_labels", {})
     points = [
         {

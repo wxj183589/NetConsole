@@ -11,6 +11,8 @@ VersionStatus = Literal["draft", "published", "archived"]
 
 
 class DesignData(ApiModel):
+    project_engineering: DesignRow = Field(default_factory=dict)
+    facility_counts: list[DesignRow] = Field(default_factory=list, max_length=10000)
     rules: DesignRow = Field(default_factory=dict)
     stations: list[DesignRow] = Field(default_factory=list, max_length=4000)
     left: DesignRow = Field(default_factory=dict)
@@ -86,6 +88,7 @@ class DesignPublishPreview(ApiModel):
     changed: list[DesignRow]
     removed: list[DesignRow]
     engineering_changes: list[str] = Field(default_factory=list)
+    review_point_ids: list[str] = Field(default_factory=list)
 
 
 class PublishedDesignPoint(ApiModel):

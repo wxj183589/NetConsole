@@ -3,7 +3,10 @@
 from collections import defaultdict
 from statistics import mean
 
-from netconsole.core.ap_design_geometry import SIDES, DesignInputError, _measurement, _numeric, _ranges, align_geometry, interval_at
+from netconsole.core.ap_design_geometry import SIDES, DesignInputError, _measurement, _numeric, _ranges, align_geometry, interval_at, station_center
+from netconsole.core.ap_design_workflow import engineering_workflow_error
+from netconsole.services.rail_transit.ap_design_calculation import Spacing, _spacing_at
+from netconsole.services.rail_transit.ap_design_quantity_summary import engineering_quantity_summary
 
 
 def _groups(points, key, names):
@@ -18,7 +21,7 @@ def _groups(points, key, names):
     return list(groups.values())
 
 
-def _line_spacing(line, points, default):
+def _line_spacing(line, points, default, point_spacing=None):
     length = _numeric(line.get("length_m"))
     if length is None and _numeric(line.get("start_m")) is not None and _numeric(line.get("end_m")) is not None:
         length = abs(line["end_m"] - line["start_m"])
@@ -26,16 +29,24 @@ def _line_spacing(line, points, default):
     if not isinstance(rules, dict):
         rules = {}
     low, high = _numeric(rules.get("min_spacing_m")), _numeric(rules.get("max_spacing_m"))
-    gaps = [_numeric(point.get("distance_to_prev_m")) for point in points]
+    evidence = point_spacing or {}
+    gaps = [
+        evidence.get(point["id"], {}).get("distance_m", _numeric(point.get("distance_to_prev_m"))) for point in points
+    ]
     sample = [gap for gap in gaps if gap is not None and gap > 0]
     has_rule = low is not None and high is not None and 0 < low <= high
+    statuses = []
+    for point, gap in zip(points, gaps):
+        state = evidence.get(point["id"], {}).get("status")
+        if state is None and has_rule and gap is not None and gap > 0:
+            state = "compliant" if low <= gap <= high else "exceeded"
+        statuses.append(state or "pending")
     return {
         "length_m": length, "average_spacing_m": mean(sample) if sample else None,
         "min_spacing_m": min(sample, default=None), "max_spacing_m": max(sample, default=None),
-        "compliant": sum(low <= gap <= high for gap in sample) if has_rule else 0,
-        "exceeded": sum(not low <= gap <= high for gap in sample) if has_rule else 0,
-        "pending": sum(bool(point.get("uncertain") or gap is None or (not has_rule and gap > 0))
-                       for point, gap in zip(points, gaps)),
+        "compliant": statuses.count("compliant"),
+        "exceeded": statuses.count("exceeded"),
+        "pending": sum(bool(point.get("uncertain") or status == "pending") for point, status in zip(points, statuses)),
     }
 
 
@@ -63,9 +74,54 @@ def _aux_projection(line, points):
     }
 
 
+def _measured_gaps(mapped, reverse=False):
+    ordered = sorted(mapped, key=lambda row: row["position_m"], reverse=reverse)
+    return {
+        point["id"]: round(abs(point["position_m"] - previous["position_m"]), 6)
+        for previous, point in zip(ordered, ordered[1:])
+    }
+
+
+def _spacing_evidence(mapped, source, rules, reverse=False, design_ranges=None):
+    computed = _measured_gaps(mapped, reverse)
+    low, high = _numeric(rules.get("min_spacing_m")), _numeric(rules.get("max_spacing_m"))
+    result = {}
+    for row in mapped:
+        uid = row["id"]
+        distance = _numeric(source[uid].get("distance_to_prev_m"))
+        origin = "source" if distance is not None else "geometry"
+        distance = computed.get(uid) if distance is None else distance
+        if distance is not None:
+            status = "pending"
+            lower, upper = low, high
+            if design_ranges and distance > 0:
+                middle = row["position_m"] + (distance / 2 if reverse else -distance / 2)
+                curves, environments = design_ranges
+                radius = next((value for start, end, value in curves if start <= middle < end), None)
+                environment = next((value for start, end, value in environments if start <= middle < end), None)
+                try:
+                    requirement = _spacing_at(rules, Spacing.read(rules), radius, environment)
+                    lower, upper = requirement.minimum, requirement.maximum
+                except DesignInputError:
+                    lower = upper = None
+            if distance > 0 and lower is not None and upper is not None and 0 < lower <= upper:
+                status = "compliant" if lower <= distance <= upper else "exceeded"
+            result[uid] = {"distance_m": distance, "source": origin, "status": status}
+    return result
+
+
 def engineering_preview(data, scope, point_interval_labels=None):
     issues, alignments = [], {}
     interval_names, interval_ids = {}, {}
+    spacing = {}
+    links_by_station = defaultdict(list)
+    for line in data.get("auxiliary", []):
+        if line.get("station_id"):
+            links_by_station[line["station_id"]].append({
+                "id": line.get("id"), "name": line.get("name", ""), "type": line.get("type", ""),
+            })
+    if error := engineering_workflow_error(data):
+        issues.append({"code": "ENGINEERING_WORKFLOW", "message": error})
     for side in SIDES:
         try:
             axis, anchors, intervals = align_geometry(data, side, scope)
@@ -76,9 +132,11 @@ def engineering_preview(data, scope, point_interval_labels=None):
             "id": f"{side}:segment:{number}", "kind": "chainage", "start_m": segment.distance,
             "end_m": segment.distance + segment.end - segment.start, "label": f"分段 {number}",
         } for number, segment in zip(axis.numbers, axis.segments)]
+        design_ranges = {"curve": [], "environment": []}
         for kind, field, value in (("curve", "curves", "radius_m"), ("environment", "environments", "environment")):
             try:
                 rows = _ranges(axis, data[side].get(field, []), "曲线" if kind == "curve" else "环境区段", value)
+                design_ranges[kind] = rows
                 ranges.extend({
                     "id": f"{side}:{kind}:{index}", "kind": kind, "start_m": low, "end_m": high,
                     "label": f"R {label:g} m" if kind == "curve" else str(label or ""),
@@ -109,7 +167,27 @@ def engineering_preview(data, scope, point_interval_labels=None):
             "start_m": data[side]["start_m"], "end_m": data[side]["end_m"], "length_m": axis.end,
             "direction": data[side]["direction"], "anchors": anchors, "intervals": intervals, "points": mapped,
             "ranges": ranges,
+            "auxiliary_links": [
+                {"station_id": anchor["id"], "name": anchor["name"], "position_m": anchor["position_m"],
+                 "lines": links_by_station[anchor["id"]]}
+                for anchor in anchors if anchor["id"] in links_by_station
+            ],
         }
+        source = {point["id"]: point for point in data["points"] if point.get("side") == side}
+        spacing.update(_spacing_evidence(
+            mapped, source, data["rules"], data[side]["direction"] == "down",
+            (design_ranges["curve"], design_ranges["environment"]),
+        ))
+        ordered = [row for row in data.get("stations", []) if type(row.get("sequence")) is int]
+        if len(ordered) > 1:
+            ordered.sort(key=lambda row: row["sequence"])
+            try:
+                positions = [axis.coordinate(station_center(row, side), row.get(f"{side}_segment"), "站台中心")
+                             for row in ordered]
+                if positions != sorted(positions) and positions != sorted(positions, reverse=True):
+                    issues.append({"side": side, "code": "STATION_SEQUENCE_ORDER", "message": "车站顺序与连续工程里程不一致"})
+            except DesignInputError:
+                pass
 
     points = [point for point in data["points"] if point.get("active") is not False]
     lines = {row["id"]: row for row in data.get("auxiliary", []) if row.get("id")}
@@ -123,12 +201,9 @@ def engineering_preview(data, scope, point_interval_labels=None):
     for point in extra:
         by_line[point.get("auxiliary_id")].append(point)
     auxiliary = _groups(extra, lambda point: point.get("auxiliary_id"), {uid: line.get("name", "") for uid, line in lines.items()})
-    for group in auxiliary:
-        group.update(_line_spacing(lines.get(group["id"], {}), by_line[group["id"] or None], data["rules"]))
     for uid, line in lines.items():
         if uid not in by_line:
-            auxiliary.append({"id": uid, "name": line.get("name", ""), "count": 0, "point_ids": [],
-                              **_line_spacing(line, [], data["rules"])})
+            auxiliary.append({"id": uid, "name": line.get("name", ""), "count": 0, "point_ids": []})
     aux_alignments = {
         uid: projection for uid, line in lines.items() if (projection := _aux_projection(line, by_line[uid]))
     }
@@ -138,11 +213,19 @@ def engineering_preview(data, scope, point_interval_labels=None):
                 "code": "AUX_REGION_OR_POSITION", "message": f'{line.get("name", "")}的工程区域或线路定位待完善',
                 "auxiliary_id": uid,
             })
+        if uid in aux_alignments:
+            rules = line.get("rules")
+            spacing.update(_spacing_evidence(
+                aux_alignments[uid]["points"], {point["id"]: point for point in by_line[uid]},
+                rules if isinstance(rules, dict) else data["rules"],
+            ))
+    for group in auxiliary:
+        group.update(_line_spacing(lines.get(group["id"], {}), by_line[group["id"] or None], data["rules"], spacing))
     main_lines = _groups(main, lambda point: point.get("side"), {"left": "左线", "right": "右线"})
     for group in main_lines:
         group.update(_line_spacing(
             {"length_m": alignments.get(group["id"], {}).get("length_m")},
-            [point for point in main if point.get("side") == group["id"]], data["rules"],
+            [point for point in main if point.get("side") == group["id"]], data["rules"], spacing,
         ))
     for point in main:
         name = (point_interval_labels or {}).get(point["id"])
@@ -168,4 +251,7 @@ def engineering_preview(data, scope, point_interval_labels=None):
                           {uid: row.get("name", "") for uid, row in regions.items()}),
         by_auxiliary=auxiliary, by_line=main_lines,
     )
-    return {"issues": issues, "alignments": alignments, "aux_alignments": aux_alignments, "statistics": statistic}
+    return {
+        "issues": issues, "alignments": alignments, "aux_alignments": aux_alignments, "statistics": statistic,
+        "engineering_summary": engineering_quantity_summary(data, alignments), "point_spacing": spacing,
+    }

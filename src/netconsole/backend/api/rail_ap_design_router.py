@@ -126,6 +126,16 @@ def engineering_preview(request: Request, project_id: str, version_id: str, payl
     ))
 
 
+@router.get(f"{_version}/engineering-preview")
+def saved_engineering_preview(request: Request, project_id: str, version_id: str, site_id: SiteId):
+    workspace = get_project(request, project_id, site_id, version_id)
+    return _call(lambda: _service(request).engineering_preview(
+        site_id, project_id, version_id, workspace.version.data,
+        interval_labels=(lambda: _interval_labels(request, site_id))
+        if workspace.point_interval_labels else None,
+    ))
+
+
 @router.post(f"{_version}/publish-preview", response_model=DesignPublishPreview)
 def publish_preview(request: Request, project_id: str, version_id: str, payload: DesignRevision, site_id: SiteId):
     return _call(lambda: _service(request).publish_preview(site_id, project_id, version_id, payload.revision))
@@ -159,6 +169,7 @@ def export_workbook(request: Request, project_id: str, version_id: str, site_id:
     workspace = get_project(request, project_id, site_id, version_id)
     data = workspace.version.data.model_dump(mode="json")
     data["point_interval_labels"] = workspace.point_interval_labels
+    data["engineering_summary_project_id"] = project_id
     return _call(lambda: request.app.state.rail_transit_web_application_service.start_ap_design_export(
         site_id, workspace.project.name, workspace.version.number, data,
     ))

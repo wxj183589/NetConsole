@@ -354,3 +354,25 @@ def test_design_routes_confirm_publication_and_keep_project_store_readonly_when_
     assert published.status_code == 200, published.text
     points = client.get(f"{api}/published-points", params=site)
     assert points.json()["items"][0]["point"]["id"] == identifier
+    engineering_url = f"{version}/engineering-preview"
+    saved_projection = client.get(engineering_url, params=site)
+    assert saved_projection.status_code == 200, saved_projection.text
+    assert saved_projection.json()["engineering_summary"]["point_total"] == 1
+    edited = {"points": [point(identifier)], "project_engineering": {"cad_origin": {"x": -125, "y": 123}}}
+    draft_projection = client.post(engineering_url, params=site, json={"data": edited})
+    assert draft_projection.status_code == 200, draft_projection.text
+    assert draft_projection.json()["review"]["affected_point_ids"] == [identifier]
+    assert client.get(engineering_url, params=site).json()["review"]["affected_point_ids"] == []
+
+
+def test_draft_engineering_impact_is_audited_without_moving_points(storage):
+    _, _, repo = storage
+    identifier = str(uuid4())
+    data = DesignData(points=[point(identifier)])
+    draft = repo.create_project("工程变更核查", data)
+    edited = data.model_copy(update={"project_engineering": {"line_name": "设计线路"}})
+    updated = repo.save(draft.project.id, draft.version.id, 0, edited)
+    _, review = repo.engineering_context(draft.project.id, draft.version.id)
+    assert review == {"changed_sections": ["project_engineering"], "affected_point_ids": [identifier]}
+    assert updated.version.data.points == data.points
+    assert repo.publish_preview(draft.project.id, draft.version.id, 1).review_point_ids == [identifier]
