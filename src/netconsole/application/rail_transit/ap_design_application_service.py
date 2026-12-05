@@ -82,6 +82,9 @@ class RailApDesignApplicationService:
     def list_projects(self, site_id: str) -> DesignProjects:
         return DesignProjects(items=self._repository(site_id).list_projects())
 
+    def ingest_historical_workbook(self, site_id: str, name: str, data: DesignData, *, apply: bool) -> dict:
+        return self._repository(site_id, write=apply).ingest_published_workbook(name, data, apply=apply)
+
     def create_project(self, site_id: str, payload: DesignProjectCreate):
         return self._repository(site_id, write=True).create_project(payload.name, _default_data(payload.preset))
 

@@ -36,6 +36,7 @@ type TrackDirection = 'up' | 'down'
 export interface TrackInterval {
   uid: string
   label: string
+  source: 'formal' | 'workbook_station_chainage' | 'pending'
   tracks: Record<TrackDirection, TrackOwnerRun[]>
   pending: PendingTrackAp[]
 }
@@ -58,6 +59,45 @@ interface PhysicalInterval {
 interface TrackSide {
   anchor: TrackAnchor
   interval?: PhysicalInterval
+}
+
+function endpointsMatch(
+  design: PublishedDesignPoint, side: TrackSide, station: InfrastructureNode, left: boolean, allowMissing = false,
+): boolean {
+  const adjacent = side.anchor.uid
+  const from = design.from_station_uid
+  const to = design.to_station_uid
+  return Boolean(adjacent && adjacent !== station.uid
+    && ((!from && allowMissing) || from === (left ? adjacent : station.uid))
+    && ((!to && allowMissing) || to === (left ? station.uid : adjacent)))
+}
+
+function designInterval(
+  side: TrackSide, station: InfrastructureNode, left: boolean,
+  designs: PublishedDesignPoint[], stations: ReadonlyMap<string, InfrastructureNode>,
+): { uid: string; label: string } | undefined {
+  const adjacent = side.anchor.kind === 'station' && stations.get(side.anchor.uid)
+  if (!adjacent) return
+  const ids = new Set(designs.filter(design => (
+    design.point.active !== false && !design.point.auxiliary_id
+    && design.point.interval_source === 'workbook_station_chainage'
+    && design.point.interval_id
+    && endpointsMatch(design, side, station, left)
+  )).map(design => design.point.interval_id))
+  if (ids.size !== 1) return
+  const uid = [...ids][0]!
+  const conflicting = designs.some(design => design.point.active !== false
+    && !design.point.auxiliary_id
+    && design.point.interval_source === 'workbook_station_chainage'
+    && design.point.interval_id === uid
+    && !endpointsMatch(design, side, station, left))
+  if (conflicting) return
+  const adjacentLabel = adjacent.code || adjacent.name
+  const stationLabel = station.code || station.name
+  return {
+    uid,
+    label: left ? `${adjacentLabel}–${stationLabel}` : `${stationLabel}–${adjacentLabel}`,
+  }
 }
 
 function stationAnchor(node: InfrastructureNode, active = false): TrackAnchor {
@@ -149,13 +189,18 @@ export function buildStationDualTrackLayout(
 ): StationDualTrackLayout {
   const stations = new Map(nodes.filter(node => node.kind === 'station').map(node => [node.uid, node]))
   const pending: PendingTrackAp[] = []
-  const toTrackInterval = ({ interval }: TrackSide): TrackInterval => ({
-    uid: interval?.uid || '',
-    label: interval?.label || t('station_dual_track.intervalPending', '正式区间待配置'),
-    tracks: { up: [], down: [] },
-    pending: [],
-  })
-  const intervals: [TrackInterval, TrackInterval] = [toTrackInterval(sides[0]), toTrackInterval(sides[1])]
+  function toTrackInterval(side: TrackSide, left: boolean): TrackInterval {
+    const derived = side.interval ? undefined : designInterval(side, station, left, designs, stations)
+    const interval = side.interval ?? derived
+    return {
+      uid: interval?.uid || '',
+      label: interval?.label || t('station_dual_track.intervalPending', '正式区间待配置'),
+      source: side.interval ? 'formal' : derived ? 'workbook_station_chainage' : 'pending',
+      tracks: { up: [], down: [] },
+      pending: [],
+    }
+  }
+  const intervals: [TrackInterval, TrackInterval] = [toTrackInterval(sides[0], true), toTrackInterval(sides[1], false)]
   const sectionIndex = new Map<string, { interval: TrackInterval; direction: TrackDirection }>()
   sides.forEach(({ interval }, index) => {
     if (interval) {
@@ -205,12 +250,16 @@ export function buildStationDualTrackLayout(
 
   for (const design of designs) {
     const point = design.point
-    const index = sides.findIndex(({ interval }, side) => interval && (
-      point.interval_id === interval.uid || (
-        design.from_station_uid === (side === 0 ? interval.anchor.uid : station.uid)
-        && design.to_station_uid === (side === 0 ? station.uid : interval.anchor.uid)
-      )
-    ))
+    if (point.active === false) continue
+    const index = intervals.findIndex((interval, index) => {
+      const exactEndpoints = endpointsMatch(design, sides[index]!, station, index === 0)
+      if (interval.source === 'formal') {
+        return exactEndpoints || (point.interval_id === interval.uid
+          && endpointsMatch(design, sides[index]!, station, index === 0, true))
+      }
+      return interval.source === 'workbook_station_chainage' && exactEndpoints
+        && point.interval_source === interval.source && point.interval_id === interval.uid
+    })
     const direction = point.direction
     if (point.auxiliary_id || index < 0 || !design.owner_station_uid || (direction !== 'up' && direction !== 'down')
       || typeof point.mileage_m !== 'number' || !Number.isFinite(point.mileage_m)) {

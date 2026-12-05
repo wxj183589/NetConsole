@@ -3,8 +3,10 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
 import type { ApDirection, InfrastructureNode, StationApResource } from '../../../api/railInfrastructure'
+import type { PublishedDesignPoint } from '../../../api/railApDesignAssociation'
 import type { Section } from '../../../types/railTransitBaseData'
 import RailDualTrackMap from './RailDualTrackMap.vue'
+import StationDualTrackApLayout from './StationDualTrackApLayout.vue'
 import mapSource from './RailDualTrackMap.vue?raw'
 import { buildRailMapPresentation } from './railMapPresentation'
 import { buildStationDualTrackLayout, resolveStationTrackSides } from './stationDualTrackApPresentation'
@@ -65,6 +67,20 @@ function ap(name: string, owner: string, sectionUid: string, direction: ApDirect
     },
     mileage: meters == null ? null : {
       raw: '', normalized: `K${meters}`, meters, line_type: '', valid: true, error: '',
+    },
+  }
+}
+
+function workbookPoint(
+  id: string, intervalId: string, from: string, to: string, direction: 'up' | 'down', chainage: number,
+): PublishedDesignPoint {
+  return {
+    project_id: 'p', version_id: 'v', version_number: 1, association: null,
+    from_station_uid: from, to_station_uid: to, owner_station_uid: from, owner_station_name: from,
+    point: {
+      id, code: id, side: direction === 'up' ? 'right' : 'left', direction, mileage_m: chainage,
+      continuous_m: chainage, station_id: from, owner_station_id: from, interval_id: intervalId,
+      interval_source: 'workbook_station_chainage', source: 'import', locked: false, active: true, remark: '',
     },
   }
 }
@@ -137,6 +153,50 @@ describe('station dual-track AP layout', () => {
     const model = buildStationDualTrackLayout(nodes, b, resolveStationTrackSides(nodes, b), [], [], [published, detached])
     expect(model.intervals[0].tracks.up[0]?.points[0]).toMatchObject({ design: published, mileageM: 1250 })
     expect(model.designPending).toEqual([detached])
+  })
+
+  it('shows both published design-derived intervals by exact ordered neighboring station IDs', async () => {
+    const nodes = [c, a, b, station('d', '928', 4, 4000)]
+    const west = workbookPoint('design-west', 'design-ab', 'a', 'b', 'down', 1650)
+    const east = workbookPoint('design-east', 'design-bc', 'b', 'c', 'up', 2450)
+    const wrongNeighborhood = workbookPoint('design-other', 'design-bd', 'b', 'd', 'up', 2600)
+    const wrongStation = workbookPoint('design-unmapped', 'design-xb', 'bad-a', 'b', 'down', 1500)
+    const actual = ap('actual', 'a', 'design-ab', 'down', 1600)
+    const model = buildStationDualTrackLayout(nodes, b, resolveStationTrackSides(nodes, b), [actual], [], [
+      west, east, wrongNeighborhood, wrongStation,
+    ])
+    expect(model.intervals.map(({ uid, source, label }) => ({ uid, source, label }))).toEqual([
+      { uid: 'design-ab', source: 'workbook_station_chainage', label: '925–926' },
+      { uid: 'design-bc', source: 'workbook_station_chainage', label: '926–927' },
+    ])
+    expect(model.intervals[0].tracks.down[0]?.points[0]?.design).toBe(west)
+    expect(model.intervals[1].tracks.up[0]?.points[0]?.design).toBe(east)
+    expect(model.designPending).toEqual([wrongNeighborhood, wrongStation])
+    expect(model.pending[0]).toMatchObject({ ap: actual, reason: 'interval' })
+
+    const wrapper = mount(StationDualTrackApLayout, { props: { model } })
+    const heading = wrapper.get('[data-interval-uid="design-ab"]')
+    expect(heading.text()).toContain('设计派生区间')
+    expect(heading.attributes('title')).toContain('正式区间待配置')
+    await wrapper.get('[data-track="down"] .dual-track-ap').trigger('click')
+    expect(wrapper.emitted('design')).toEqual([[west]])
+    wrapper.unmount()
+  })
+
+  it('keeps a conflicting derived ID pending and lets formal intervals take precedence', () => {
+    const nodes = [a, b, c, right]
+    const west = workbookPoint('design-west', 'design-ab', 'a', 'b', 'down', 1650)
+    const conflict = workbookPoint('design-conflict', 'design-ab', 'b', 'a', 'down', 1650)
+    const east = workbookPoint('design-east', 'design-bc', 'b', 'c', 'up', 2450)
+    const wrongFormalId = workbookPoint('design-wrong', 'bc', 'a', 'b', 'down', 1800)
+    const model = buildStationDualTrackLayout(nodes, b, resolveStationTrackSides(nodes, b), [], [], [
+      west, conflict, east, wrongFormalId,
+    ])
+    expect(model.intervals.map(({ uid, source }) => ({ uid, source }))).toEqual([
+      { uid: '', source: 'pending' }, { uid: 'bc', source: 'formal' },
+    ])
+    expect(model.intervals[1].tracks.up[0]?.points[0]?.design).toBe(east)
+    expect(model.designPending).toEqual([west, conflict, wrongFormalId])
   })
 })
 

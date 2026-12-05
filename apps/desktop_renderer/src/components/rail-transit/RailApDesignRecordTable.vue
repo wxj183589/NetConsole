@@ -26,10 +26,13 @@ const page = ref(1)
 const pageSize = 100
 
 function displayValue(row: Row, field: DesignField<Row>): unknown {
+  if (field.display) return field.display(row)
   const value = row[field.key]
   if (Array.isArray(value)) return value.map(item => field.options?.find(option => option.value === item)?.label || item)
   return field.options?.find(option => option.value === value)?.label ?? value
 }
+
+const highlightedFields = computed(() => props.fields.filter(field => field.danger))
 
 const filtered = computed(() => {
   const needle = query.value.trim().toLocaleLowerCase()
@@ -132,6 +135,10 @@ watch(() => props.editable, editable => { if (!editable) editing.value = false }
       @selection-change="selected = $event"
       @row-click="emit('select', $event)"
     >
+      <template v-for="field in highlightedFields" :key="field.key" #[`cell-${field.key}`]="{ row }">
+        <strong v-if="field.danger?.(row)" class="source-review-marker">{{ displayValue(row, field) }}</strong>
+        <span v-else>{{ displayValue(row, field) || '—' }}</span>
+      </template>
       <template #cell-actions="{ row }">
         <el-button link type="primary" @click.stop="edit(row)">{{ designLabel('修改') }}</el-button>
         <el-button link type="danger" @click.stop="removeRows([row])">{{ designLabel('移除') }}</el-button>
@@ -199,6 +206,7 @@ watch(() => props.editable, editable => { if (!editable) editing.value = false }
 .design-record-table > header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; }
 .design-record-table h3 { margin: 0 auto 0 0; font-size: 13px; }
 .design-record-table > header :deep(.el-input) { width: min(230px, 100%); }
+.source-review-marker { color: var(--el-color-danger); }
 .design-record-table :deep(.el-pagination) { justify-content: flex-end; padding: 5px 10px; }
 .design-record-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px 16px; }
 .design-record-form label { display: grid; gap: 5px; font-size: 12px; }

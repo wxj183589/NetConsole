@@ -63,6 +63,27 @@ def test_legacy_read_and_denied_write_never_add_schema(storage):
     assert _read_sql(database, "SELECT name, sql FROM sqlite_master ORDER BY name") == previous
 
 
+def test_historical_ingest_is_atomic_idempotent_and_returns_conflict_diff(storage):
+    _, database, repo = storage
+    identity = {"sha256": "a" * 64, "source_version": "V1.0.2"}
+    row = point(str(uuid4()))
+    data = DesignData(rules={"source_workbook_identity": identity}, points=[row])
+    assert repo.ingest_published_workbook("项目", data, apply=False)["state"] == "preview"
+    assert repo.list_projects() == []
+    duplicate = data.model_copy(update={"points": [row, point(str(uuid4()))]})
+    with pytest.raises(ApDesignError, match="唯一"):
+        repo.ingest_published_workbook("项目", duplicate, apply=True)
+    assert repo.list_projects() == []
+    created = repo.ingest_published_workbook("项目", data, apply=True)
+    assert created["state"] == "published"
+    assert repo.ingest_published_workbook("项目", data, apply=True)["state"] == "exists"
+    changed = data.model_copy(update={"points": [{**row, "mileage_m": 1090}]})
+    preview = repo.ingest_published_workbook("项目", changed, apply=True)
+    assert preview["state"] == "conflict" and preview["changed"] == [row["code"]]
+    assert repo.published_points()[0].point == row
+    assert _read_sql(database, "SELECT action FROM rail_ap_design_audit ORDER BY id") == [("create",), ("publish",)]
+
+
 def test_design_publication_and_manually_audited_association(storage):
     _, database, repo = storage
     first = repo.create_project("测试线", DesignData())

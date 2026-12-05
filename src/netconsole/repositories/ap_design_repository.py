@@ -185,6 +185,13 @@ def _insert_version(conn: sqlite3.Connection, project_id: str, number: int, data
     return identifier
 
 
+def _ensure_design_schema(conn: sqlite3.Connection) -> None:
+    if not _connection_has_schema(conn):
+        for statement in AP_DESIGN_SCHEMA:
+            conn.execute(statement)
+        conn.execute("INSERT INTO rail_ap_design_schema(version) VALUES (?)", (AP_DESIGN_SCHEMA_VERSION,))
+
+
 def _publish_diff(
     conn: sqlite3.Connection, version_id: str, previous_id: str | None, changed_station_ids: set[str],
 ) -> DesignPublishPreview:
@@ -275,10 +282,7 @@ class ApDesignRepository:
         if not 1 <= len(name) <= 120:
             raise ApDesignError("AP_DESIGN_PROJECT_NAME_REQUIRED", "请输入设计项目名称", 422)
         with self._transaction(write=True) as conn:
-            if not _connection_has_schema(conn):
-                for statement in AP_DESIGN_SCHEMA:
-                    conn.execute(statement)
-                conn.execute("INSERT INTO rail_ap_design_schema(version) VALUES (?)", (AP_DESIGN_SCHEMA_VERSION,))
+            _ensure_design_schema(conn)
             project_id = str(uuid4())
             conn.execute("INSERT INTO rail_ap_design_project(id, name, created_at) VALUES (?, ?, ?)", (
                 project_id, name, _now(),
@@ -286,6 +290,54 @@ class ApDesignRepository:
             version_id = _insert_version(conn, project_id, 1, _json(data.model_dump(exclude={"points"})))
             _audit(conn, version_id, "create", {"name": name})
             return _workspace(conn, project_id, version_id)
+
+    def ingest_published_workbook(self, name: str, data: DesignData, *, apply: bool) -> dict:
+        identity = data.rules["source_workbook_identity"]
+        ids = _point_ids(data.points)
+        with self._transaction(write=apply) as conn:
+            if _connection_has_schema(conn):
+                matches = conn.execute(
+                    "SELECT p.id AS project_id, v.id, v.data_json FROM rail_ap_design_project p "
+                    "LEFT JOIN rail_ap_design_version v ON p.id = v.project_id WHERE p.name = ?",
+                    (name,),
+                ).fetchall()
+                for row in matches:
+                    prior = json.loads(row["data_json"])["rules"].get("source_workbook_identity") if row["data_json"] else None
+                    if prior and all(prior.get(key) == identity[key] for key in ("sha256", "source_version")):
+                        persisted = {point["id"]: point for point in _points(conn, row["id"])}
+                        proposed = {point["id"]: point for point in data.points}
+                        if persisted == proposed:
+                            return {"state": "exists", "project_id": row["project_id"], "version_id": row["id"], "point_count": len(ids)}
+                if matches:
+                    persisted = _points(conn, matches[0]["id"]) if matches[0]["id"] else []
+                    old = {point["code"]: point for point in persisted}
+                    new = {point["code"]: point for point in data.points}
+                    return {
+                        "state": "conflict", "project_id": matches[0]["project_id"], "point_count": len(ids),
+                        "added": sorted(new.keys() - old.keys()), "removed": sorted(old.keys() - new.keys()),
+                        "changed": sorted(code for code in old.keys() & new.keys() if old[code] != new[code]),
+                    }
+            if not apply:
+                return {"state": "preview", "point_count": len(ids)}
+            _ensure_design_schema(conn)
+            project_id = str(uuid4())
+            conn.execute("INSERT INTO rail_ap_design_project(id, name, created_at) VALUES (?, ?, ?)", (
+                project_id, name, _now(),
+            ))
+            version_id = _insert_version(conn, project_id, 1, _json(data.model_dump(exclude={"points"})))
+            conn.executemany("INSERT INTO rail_ap_design_point_identity(id, project_id) VALUES (?, ?)", (
+                (identifier, project_id) for identifier in ids
+            ))
+            conn.executemany(
+                "INSERT INTO rail_ap_design_point(version_id, point_id, project_id, position, data_json) VALUES (?, ?, ?, ?, ?)",
+                ((version_id, identifier, project_id, index, _json(data.points[index])) for index, identifier in enumerate(ids)),
+            )
+            _publish_diff(conn, version_id, None, set())
+            conn.execute("UPDATE rail_ap_design_version SET status = 'published', revision = 1 WHERE id = ?", (version_id,))
+            conn.execute("UPDATE rail_ap_design_project SET published_version_id = ? WHERE id = ?", (version_id, project_id))
+            _audit(conn, version_id, "create", {"name": name, "workbook": identity})
+            _audit(conn, version_id, "publish", {"previous_version_id": None, "workbook": identity, "added": ids})
+            return {"state": "published", "project_id": project_id, "version_id": version_id, "point_count": len(ids)}
 
     def create_version(self, project_id: str, base_version_id: str) -> DesignWorkspace:
         with self._transaction(write=True) as conn:

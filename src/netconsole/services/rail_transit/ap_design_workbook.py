@@ -359,11 +359,18 @@ def _sheet_snapshot(
     sheet, cached, issues: list[dict]
 ) -> tuple[list[list], dict[str, Any]]:
     formulas: dict[str, dict] = {}
+    red_cells: list[str] = []
     rows = []
     for row in sheet.iter_rows():
         cells = []
         for cell in row:
             value = cell.value
+            color = cell.font.color
+            if value is not None and color and (
+                (color.type == "rgb" and color.rgb[-6:].upper() in {"FF0000", "C00000"})
+                or (color.type == "indexed" and color.indexed in {2, 10})
+            ):
+                red_cells.append(cell.coordinate)
             if cell.data_type == "f":
                 computed = cached[cell.coordinate]
                 value = None if computed.data_type == "e" else computed.value
@@ -403,6 +410,7 @@ def _sheet_snapshot(
         "name": sheet.title,
         "merged_ranges": [str(item) for item in merges],
         "formulas": formulas,
+        "red_cells": red_cells,
     }
 
 

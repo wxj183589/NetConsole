@@ -26,6 +26,12 @@ const tabs = [
   ['chainages', '长短链'], ['auxiliary', '辅助线路'], ['versions', '统计与版本'],
 ] as const
 const statusNames = { draft: '草稿', published: '已发布', archived: '已归档' } as const
+const auxiliaryCategories: Record<string, string> = {
+  stabling: '存车线及折返线', turnback: '存车线及折返线',
+  depot_entry: '车辆段入段线', depot_access: '车辆段出入线', yard_access: '停车场出入线',
+  throat: '咽喉区', operations: '运用库', inspection: '列检库', maintenance: '检修库',
+  scheduled: '定修库', wheel_lathe: '镟轮库', test: '试车线', wash: '洗车线',
+}
 const presets = { custom: '自定义', hangzhou_9_15: '杭州 9 号线 / 15 号线', taizhou_s2: '台州 S2' } as const
 const publishGroups = [['added', '新增'], ['changed', '修改'], ['removed', '移除']] as const
 const writeFeature = 'capability.rail_ap_design.write'
@@ -97,16 +103,38 @@ const mainlinePoints = computed(() => (draft.value?.points || [])
   .sort((a, b) => (a.continuous_m ?? a.mileage_m ?? Infinity) - (b.continuous_m ?? b.mileage_m ?? Infinity)))
 const auxiliaryPoints = computed(() => (draft.value?.points || []).filter(point => point.auxiliary_id === auxiliaryId.value))
 const points = computed(() => (draft.value?.points || []).filter(point => point.active !== false))
+const workbookIdentity = computed(() => draft.value?.rules.source_workbook_identity)
+const sourceFields = computed(() => {
+  const identity = workbookIdentity.value
+  if (!identity) return []
+  return [
+    ['来源工作簿', identity.filename], ['文件 SHA-256', identity.sha256],
+    ['导入时间', identity.imported_at], ['导入人员', identity.imported_by],
+  ].filter((field): field is [string, string] => Boolean(field[1]))
+})
+const auxiliaryById = computed(() => new Map(draft.value?.auxiliary.map(line => [line.id, line])))
 const counts = computed(() => {
-  const result = { left: 0, right: 0, auxiliary: 0, total: 0 }
+  const result = { left: 0, right: 0, total: 0, uncertain: 0, auxiliary: new Map<string, number>() }
   for (const point of points.value) {
     const quantity = point.quantity ?? 1
     result.total += quantity
-    if (point.auxiliary_id || point.side === 'shared') result.auxiliary += quantity
-    else result[point.side] += quantity
+    if (point.uncertain) result.uncertain += quantity
+    if (point.auxiliary_id || point.side === 'shared') {
+      const line = auxiliaryById.value.get(point.auxiliary_id || '')
+      const category = auxiliaryCategories[line?.type || ''] || '其他辅助线路'
+      result.auxiliary.set(category, (result.auxiliary.get(category) ?? 0) + quantity)
+    } else result[point.side] += quantity
   }
   return result
 })
+const metrics = computed(() => [
+  { title: '设计点位', value: counts.value.total },
+  { title: '左线', value: counts.value.left },
+  { title: '右线', value: counts.value.right },
+  ...[...counts.value.auxiliary].map(([title, value]) => ({ title, value })),
+  { title: '车站', value: draft.value?.stations.length ?? 0 },
+  ...(counts.value.uncertain ? [{ title: '待现场确认', value: counts.value.uncertain }] : []),
+])
 const stationNames = computed(() => new Map(stations.value.map(station => [station.value, station.label])))
 const summaryByOwner = computed(() => countsBy(point => stationNames.value.get(point.owner_station_id)))
 const summaryByInterval = computed(() => countsBy(point => point.interval_id))
@@ -479,6 +507,21 @@ onBeforeRouteLeave(mayLeave)
     <div v-else v-loading="loading" class="design-content">
       <el-empty v-if="!workspace || !draft" :description="label('当前局点暂无设计项目')" />
       <template v-else>
+        <section v-if="workbookIdentity" class="design-source" :aria-label="label('来源设计资料')">
+          <div class="design-source-title">
+            <h3>{{ workspace.project.name }}</h3>
+            <p v-if="workbookIdentity.full_name">{{ workbookIdentity.full_name }}</p>
+          </div>
+          <dl class="design-source-summary">
+            <div v-if="workbookIdentity.source_version"><dt>{{ label('来源设计版本') }}</dt><dd>{{ workbookIdentity.source_version }}</dd></div>
+            <div v-if="workbookIdentity.source_date"><dt>{{ label('原始文件日期') }}</dt><dd>{{ workbookIdentity.source_date }}</dd></div>
+            <div v-if="workbookIdentity.source_status"><dt>{{ label('原始文件状态') }}</dt><dd>{{ label(workbookIdentity.source_status) }}</dd></div>
+          </dl>
+          <details v-if="sourceFields.length" class="design-source-details">
+            <summary>{{ label('来源文件明细') }}</summary>
+            <dl><template v-for="[key, value] in sourceFields" :key="key"><dt>{{ label(key) }}</dt><dd>{{ value }}</dd></template></dl>
+          </details>
+        </section>
         <div class="design-toolbar">
           <label>
             {{ label('设计版本') }}
@@ -503,11 +546,7 @@ onBeforeRouteLeave(mayLeave)
         <main class="design-body">
           <template v-if="tab === 'rules'">
             <div class="design-metrics">
-              <span>{{ label('车站') }} <strong>{{ draft.stations.length }}</strong></span>
-              <span>{{ label('左线') }} <strong>{{ counts.left }}</strong></span>
-              <span>{{ label('右线') }} <strong>{{ counts.right }}</strong></span>
-              <span>{{ label('辅助线路') }} <strong>{{ counts.auxiliary }}</strong></span>
-              <span>{{ label('统计总数') }} <strong>{{ counts.total }}</strong></span>
+              <span v-for="metric in metrics" :key="metric.title">{{ label(metric.title) }} <strong>{{ metric.value }}</strong></span>
             </div>
             <div class="design-form">
               <label>
@@ -602,10 +641,7 @@ onBeforeRouteLeave(mayLeave)
           </template>
           <template v-else>
             <div class="design-metrics">
-              <span>{{ label('左线') }} <strong>{{ counts.left }}</strong></span>
-              <span>{{ label('右线') }} <strong>{{ counts.right }}</strong></span>
-              <span>{{ label('辅助线路') }} <strong>{{ counts.auxiliary }}</strong></span>
-              <span>{{ label('统计总数') }} <strong>{{ counts.total }}</strong></span>
+              <span v-for="metric in metrics" :key="metric.title">{{ label(metric.title) }} <strong>{{ metric.value }}</strong></span>
             </div>
             <div class="design-summary">
               <section>
@@ -668,6 +704,18 @@ onBeforeRouteLeave(mayLeave)
 .design-header { justify-content: space-between; }
 .design-header h2 { margin: 0; font-size: 22px; }
 .design-content { min-height: 0; flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+.design-source { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 7px 18px; padding: 9px 12px; border: 1px solid var(--nc-border); border-radius: 6px; }
+.design-source-title h3, .design-source-title p { margin: 0; overflow-wrap: anywhere; }
+.design-source-title h3 { font-size: 17px; }
+.design-source-title p { color: var(--nc-text-secondary); font-size: 12px; }
+.design-source-summary { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.design-source-summary div { display: grid; gap: 2px; }
+.design-source dl { margin: 0; font-size: 12px; }
+.design-source dt { color: var(--nc-text-secondary); }
+.design-source dd { margin: 0; overflow-wrap: anywhere; }
+.design-source-details { grid-column: 1 / -1; color: var(--nc-text-secondary); font-size: 12px; }
+.design-source-details summary { width: fit-content; cursor: pointer; }
+.design-source-details dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 12px; padding-top: 6px; max-height: 85px; overflow: auto; }
 .design-toolbar { padding: 8px 0; }
 .design-toolbar label, .design-projects label, .design-auxiliary-select { display: flex; align-items: center; gap: 7px; color: var(--nc-text-secondary); font-size: 12px; }
 .design-body { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; padding: 0 2px 6px; }

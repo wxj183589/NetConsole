@@ -194,10 +194,16 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
               v-if="interval.uid"
               type="button"
               :data-interval-uid="interval.uid"
+              :data-interval-source="interval.source"
+              :title="interval.source === 'workbook_station_chainage' ? label('derivedIntervalSource') : undefined"
               :aria-expanded="selectedIntervalUid === interval.uid"
               :aria-controls="selectedIntervalUid === interval.uid ? detailsId : undefined"
               @click="toggleInterval(interval.uid)"
-            >{{ interval.label }} <span aria-hidden="true">⌄</span></button>
+            >
+              {{ interval.label }}
+              <span v-if="interval.source === 'workbook_station_chainage'" class="dual-track-interval-source">{{ label('derivedInterval') }}</span>
+              <span aria-hidden="true">⌄</span>
+            </button>
             <span v-else>{{ interval.label || label('intervalPending') }}</span>
           </div>
         </div>
@@ -225,7 +231,7 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
             v-for="(segment, index) in intervals"
             :key="index"
             class="dual-track-segment"
-            :class="{ 'is-unconfigured': !segment.interval.uid }"
+            :class="{ 'is-unconfigured': !segment.interval.uid, 'is-derived': segment.interval.source === 'workbook_station_chainage' }"
             :style="{ gridColumn: 2 + index * 2, '--slots': segment.slotCount }"
           >
             <template v-for="(run, runIndex) in segment[direction]" :key="runIndex">
@@ -460,6 +466,8 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
 }
 .dual-track-interval-heading::before { border-left: 1px solid var(--nc-border); }
 .dual-track-interval-heading::after { border-right: 1px solid var(--nc-border); }
+.dual-track-interval-heading button[data-interval-source='workbook_station_chainage'] { border-style: dashed; }
+.dual-track-interval-source { margin-inline-start: 4px; color: var(--nc-text-secondary); font-size: 10px; }
 .dual-track-row {
   --rail: var(--el-color-primary);
   --track-y: 104px;
@@ -536,6 +544,7 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
   grid-template-rows: var(--track-y) 1fr;
 }
 .dual-track-segment.is-unconfigured::before { border-top-style: dashed; opacity: .4; }
+.dual-track-segment.is-derived::before { border-top-style: dashed; }
 .dual-track-owner-run {
   position: absolute;
   top: calc(var(--track-y) + 9px);

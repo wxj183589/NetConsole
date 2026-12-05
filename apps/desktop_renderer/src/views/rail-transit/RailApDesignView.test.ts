@@ -6,6 +6,7 @@ import type { RailDesignPoint, RailDesignWorkspace } from '../../api/railApDesig
 import { resetRendererFeaturesForTest, setRendererFeaturesForTest } from '../../features'
 import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 import { notifyBeforeSiteSwitch } from '../../workspace/site-switch'
+import { pointFields } from '../../components/rail-transit/railApDesignFields'
 import RailApDesignView from './RailApDesignView.vue'
 
 const api = vi.hoisted(() => ({
@@ -96,6 +97,59 @@ afterEach(() => {
 })
 
 describe('AP placement design workspace', () => {
+  it('shows the source design version and totals classified from the actual auxiliary type', async () => {
+    api.getRailDesignProject.mockResolvedValue({
+      ...workspace,
+      version: {
+        ...workspace.version, status: 'published',
+        data: {
+          ...workspace.version.data,
+          rules: {
+            variants: [],
+            source_workbook_identity: {
+              full_name: '正式工程方案全名', source_version: 'V1.0.2', source_date: '2025-11-07',
+              source_status: '正式发布', filename: '工程资料.xlsx', sha256: 'abc123',
+            },
+          },
+          auxiliary: [
+            { id: 'siding', name: '辅助一区', type: 'stabling' },
+            { id: 'entry', name: '辅助二区', type: 'depot_entry' },
+          ],
+          points: [
+            point, { ...point, id: 'right', side: 'right', quantity: 89 },
+            { ...point, id: 'siding', auxiliary_id: 'siding', quantity: 4, uncertain: true },
+            { ...point, id: 'entry', side: 'right', auxiliary_id: 'entry', quantity: 9, uncertain: true },
+          ],
+        },
+      },
+    } satisfies RailDesignWorkspace)
+    const { view } = await openPage()
+    const source = view.get('[aria-label="来源设计资料"]')
+    expect(source.text()).toContain('正式工程方案全名')
+    expect(source.text()).toContain('来源设计版本V1.0.2')
+    expect(source.text()).toContain('原始文件日期2025-11-07')
+    expect(source.text()).toContain('原始文件状态正式发布')
+    expect(source.get('details').text()).toContain('abc123')
+    const metrics = view.get('.design-metrics').text()
+    expect(metrics).toContain('设计点位 103')
+    expect(metrics).toContain('左线 1')
+    expect(metrics).toContain('右线 89')
+    expect(metrics).toContain('存车线及折返线 4')
+    expect(metrics).toContain('车辆段入段线 9')
+    expect(metrics).toContain('待现场确认 13')
+  })
+
+  it('displays source-review marks only on explicitly uncertain points and exposes their source fields', () => {
+    const fields = pointFields([])
+    const status = fields.find(field => field.key === 'uncertain')
+    const sourcePoint = { ...point, uncertain: true, source_sheet: '原表', source_row: 17 }
+    expect(status?.display?.(sourcePoint)).toBe('待现场确认')
+    expect(status?.danger?.(sourcePoint)).toBe(true)
+    expect(status?.display?.(point)).toBe('')
+    expect(fields.filter(field => ['uncertainty_reasons', 'source_sheet', 'source_row'].includes(field.key)))
+      .toHaveLength(3)
+  })
+
   it('previews generated points, explicitly applies them to the draft, and publishes with the preview token', async () => {
     api.previewRailDesignGeneration.mockResolvedValue({ points: [point], issues: [] })
     const saved: RailDesignWorkspace = { ...workspace, version: {

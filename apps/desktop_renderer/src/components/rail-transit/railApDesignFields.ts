@@ -22,6 +22,8 @@ export interface DesignField<Row extends object> {
   min?: number
   readOnly?: boolean
   hiddenColumn?: boolean
+  display?: (row: Row) => string
+  danger?: (row: Row) => boolean
 }
 
 const optionList = (values: Record<string, string>): DesignFieldOption[] => Object.entries(values)
@@ -130,7 +132,7 @@ export function auxiliaryFields(): DesignField<RailDesignAuxiliaryLine>[] {
   return [
     textField('name', '辅助线路名称', true),
     selectField('type', '辅助线路类型', optionList({
-      stabling: '存车线', turnback: '折返线', depot_access: '车辆段出入线', yard_access: '停车场出入线',
+      stabling: '存车线', turnback: '折返线', depot_entry: '车辆段入段线', depot_access: '车辆段出入线', yard_access: '停车场出入线',
       throat: '咽喉区', operations: '运用库', inspection: '列检库', maintenance: '检修库', scheduled: '定修库',
       wheel_lathe: '镟轮库', test: '试车线', wash: '洗车线', other: '其他',
     }), true),
@@ -162,6 +164,14 @@ export function pointFields(
   )
   return [
     ...fields,
+    {
+      key: 'uncertain', label: designLabel('来源确认状态'), type: 'boolean', readOnly: true,
+      display: row => row.uncertain ? designLabel('待现场确认') : '',
+      danger: row => row.uncertain === true,
+    },
+    { key: 'uncertainty_reasons', label: designLabel('待确认依据'), readOnly: true },
+    { ...textField('source_sheet', '来源工作表'), readOnly: true },
+    { ...numberField('source_row', '来源行号'), readOnly: true },
     { ...selectField('source', '点位来源', optionList({ generated: '自动生成', manual: '人工编辑', import: '导入' })), readOnly: true },
     { key: 'locked', label: designLabel('锁定点位'), type: 'boolean' },
     { key: 'active', label: designLabel('有效'), type: 'boolean' },

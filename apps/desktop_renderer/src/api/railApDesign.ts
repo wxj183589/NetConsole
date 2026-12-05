@@ -16,11 +16,23 @@ export interface RailDesignRuleVariant extends RailDesignSpacing {
   radius_max_m?: number
 }
 
+export interface RailDesignWorkbookIdentity {
+  filename?: string
+  sha256?: string
+  source_version?: string
+  source_date?: string
+  source_status?: string
+  full_name?: string
+  imported_at?: string
+  imported_by?: string
+}
+
 export interface RailDesignRules extends Partial<RailDesignSpacing> {
   end_clearance_m?: number
   variants: RailDesignRuleVariant[]
   line_name?: string
   phase?: string
+  source_workbook_identity?: RailDesignWorkbookIdentity
 }
 
 export interface RailDesignStation {
@@ -110,6 +122,7 @@ export interface RailDesignPoint {
   station_id: string
   owner_station_id: string
   interval_id: string
+  interval_source?: string
   source: 'generated' | 'manual' | 'import'
   locked: boolean
   active: boolean
@@ -121,6 +134,10 @@ export interface RailDesignPoint {
   curve_start_m?: number
   curve_end_m?: number
   distance_to_prev_m?: number
+  uncertain?: boolean
+  uncertainty_reasons?: string[]
+  source_sheet?: string
+  source_row?: number
 }
 
 export interface RailDesignData {
