@@ -36,7 +36,7 @@ def test_generates_repeatable_side_coordinates_with_an_independent_owner_boundar
     assert {420, 580, 1820, 1980}.issubset({point["mileage_m"] for point in left})
     curve = [point["mileage_m"] for point in left if 800 <= point["mileage_m"] <= 1200]
     assert set(b - a for a, b in zip(curve, curve[1:])) == {80}
-    interval = [point for point in left if point["interval_id"]]
+    interval = [point for point in left if point["from_station_id"] and point["to_station_id"]]
     assert len({point["interval_id"] for point in interval}) == 1
     assert {point["owner_station_id"] for point in interval} == {"a", "b"}
     assert all(point["owner_station_id"] == ("a" if point["continuous_m"] < 1400 else "b") for point in interval)

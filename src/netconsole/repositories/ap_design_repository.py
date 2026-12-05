@@ -309,6 +309,17 @@ def _publish_diff(
     )
 
 
+def _validate_engineering_publication(conn, row, version_id, previous_json):
+    from netconsole.core.ap_design_geometry import DesignInputError, engineering_changes, engineering_publication_issue
+
+    data = json.loads(row["data_json"])
+    try:
+        engineering_publication_issue({**data, "points": _points(conn, version_id)})
+    except DesignInputError as error:
+        raise ApDesignError(error.code, str(error), 422) from error
+    return engineering_changes(json.loads(previous_json) if previous_json else {}, data)
+
+
 def _active_association(conn: sqlite3.Connection, ap_uuid: str) -> DesignAssociation | None:
     row = conn.execute(
         f"SELECT {_LINK_COLUMNS} FROM rail_ap_design_association WHERE ap_uuid = ? AND status = 'active'", (ap_uuid,)
@@ -472,6 +483,12 @@ class ApDesignRepository:
             return _workspace(conn, project_id, version_id)
 
     def save(self, project_id: str, version_id: str, revision: int, data: DesignData) -> DesignWorkspace:
+        from netconsole.core.ap_design_geometry import assign_intervals, engineering_references
+
+        updated = data.model_dump()
+        if error := engineering_references(updated):
+            raise ApDesignError("AP_DESIGN_ENGINEERING_REFERENCE", error, 422)
+        data = DesignData(**assign_intervals(updated, project_id))
         ids = _point_ids(data.points)
         payload = _json(data.model_dump(exclude={"points"}))
         point_payloads = [_json(point) for point in data.points]
@@ -479,7 +496,8 @@ class ApDesignRepository:
             _project(conn, project_id)
             selected = _version(conn, project_id, version_id)
             _check_draft(selected, revision)
-            if payload == selected["data_json"] and data.points == _points(conn, version_id):
+            stored = DesignData(**json.loads(selected["data_json"]))
+            if payload == _json(stored.model_dump(exclude={"points"})) and data.points == _points(conn, version_id):
                 return _workspace(conn, project_id, version_id)
             conn.executemany(
                 "INSERT INTO rail_ap_design_point_identity(id, project_id) VALUES (?, ?) ON CONFLICT(id) DO NOTHING",
@@ -507,16 +525,22 @@ class ApDesignRepository:
             _project(conn, project_id)
             _check_draft(_version(conn, project_id, version_id), revision)
 
+    def check_version(self, project_id: str, version_id: str) -> None:
+        with self._transaction() as conn:
+            _project(conn, project_id)
+            _version(conn, project_id, version_id)
+
     def publish_preview(self, project_id: str, version_id: str, revision: int) -> DesignPublishPreview:
         with self._transaction() as conn:
             project = _project(conn, project_id)
             row = _version(conn, project_id, version_id)
             _check_draft(row, revision)
             previous_id = project.published_version_id
-            changed_station_ids = _changed_station_ids(
-                _version(conn, project_id, previous_id)["data_json"], row["data_json"],
-            ) if previous_id else set()
-            return _publish_diff(conn, version_id, previous_id, changed_station_ids)
+            prior = _version(conn, project_id, previous_id)["data_json"] if previous_id else None
+            changed_station_ids = _changed_station_ids(prior, row["data_json"]) if prior else set()
+            delta = _publish_diff(conn, version_id, previous_id, changed_station_ids)
+            delta.engineering_changes = _validate_engineering_publication(conn, row, version_id, prior)
+            return delta
 
     def publish(self, project_id: str, version_id: str, request: DesignPublish) -> DesignWorkspace:
         with self._transaction(write=True) as conn:
@@ -533,10 +557,10 @@ class ApDesignRepository:
             previous_id = project.published_version_id
             if previous_id != (request.expected_published_version_id or None):
                 raise ApDesignError("AP_DESIGN_STALE_PUBLICATION", "当前发布版本已变更，请重新预览")
-            changed_station_ids = _changed_station_ids(
-                _version(conn, project_id, previous_id)["data_json"], row["data_json"],
-            ) if previous_id else set()
+            prior = _version(conn, project_id, previous_id)["data_json"] if previous_id else None
+            changed_station_ids = _changed_station_ids(prior, row["data_json"]) if prior else set()
             delta = _publish_diff(conn, version_id, previous_id, changed_station_ids)
+            changed_engineering = _validate_engineering_publication(conn, row, version_id, prior)
             if previous_id:
                 previous = {point["id"]: point for point in _points(conn, previous_id)}
                 review_ids = {point["id"] for point in (*delta.removed, *delta.added)}
@@ -563,12 +587,15 @@ class ApDesignRepository:
                 "added": [point["id"] for point in delta.added],
                 "changed": [point["id"] for point in delta.changed],
                 "removed": [point["id"] for point in delta.removed],
+                "engineering_changes": changed_engineering,
             })
             return _workspace(conn, project_id, version_id)
 
     def published_points(
         self, station_uid: str = "", interval_ids: tuple[str, ...] = (), point_id: str = "",
     ) -> list[PublishedDesignPoint]:
+        from netconsole.core.ap_design_geometry import geometry_interval_names, geometry_name
+
         with self._transaction() as conn:
             if not _connection_has_schema(conn):
                 if point_id:
@@ -584,7 +611,11 @@ class ApDesignRepository:
             result = []
             for version in versions:
                 station_by_id, org_uids = _station_map(version["data_json"])
-                for point in _points(conn, version["id"], point_id):
+                points = _points(conn, version["id"], point_id)
+                names = geometry_interval_names(json.loads(version["data_json"]), version["project_id"]) if any(
+                    point.get("interval_source") == "design_geometry" for point in points
+                ) else {}
+                for point in points:
                     if not point.get("active", True):
                         continue
                     owner = station_by_id.get(str(point.get("owner_station_id") or ""), {})
@@ -603,6 +634,7 @@ class ApDesignRepository:
                         project_id=version["project_id"], version_id=version["id"], version_number=version["number"],
                         point=point, from_station_uid=lower_uid, to_station_uid=higher_uid,
                         owner_station_uid=owner_uid, owner_station_name=str(owner.get("name") or ""),
+                        physical_interval_label=geometry_name(point, names),
                         association=links.get(point["id"]),
                     ))
             if point_id and not result:

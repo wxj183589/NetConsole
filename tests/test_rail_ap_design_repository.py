@@ -48,6 +48,39 @@ def _publish(repo, workspace):
     ))
 
 
+def test_engineering_version_rollback_restores_endpoints_and_auxiliary_identity(storage):
+    _, _, repo = storage
+    identifier = str(uuid4())
+    region = {"id": "depot", "name": "车辆段", "type": "depot"}
+    line = {"id": "test-line", "region_id": "depot", "name": "试车线", "type": "test"}
+    data = DesignData(
+        left={"start_m": 0, "end_m": 2000, "direction": "down", "low_endpoint_name": "西站（延长线）"},
+        regions=[region], auxiliary=[line],
+        points=[
+            point(identifier, mileage=200, interval_id="", auxiliary_id=line["id"], side="shared",
+                  direction="not_applicable"),
+        ],
+    )
+    initial = repo.create_project("工程回滚", DesignData())
+    project = initial.project.id
+    original = _publish(repo, repo.save(project, initial.version.id, 0, data))
+    newer = repo.create_version(project, original.version.id)
+    invalid = data.model_copy(update={"auxiliary": []})
+    with pytest.raises(ApDesignError, match="仍引用不存在"):
+        repo.save(project, newer.version.id, 0, invalid)
+    changed = data.model_copy(update={"left": {**data.left, "low_endpoint_name": "新端点"}})
+    newer = repo.save(project, newer.version.id, 0, changed)
+    preview = repo.publish_preview(project, newer.version.id, newer.version.revision)
+    assert preview.engineering_changes == ["left"] and preview.changed == []
+    _publish(repo, newer)
+    restored = repo.create_version(project, original.version.id)
+    assert restored.version.data.left["low_endpoint_name"] == "西站（延长线）"
+    restored = _publish(repo, restored)
+    assert restored.version.data.regions == [region] and restored.version.data.auxiliary == [line]
+    assert restored.version.data.points[0]["id"] == identifier
+    assert repo.workspace(project, original.version.id).version.status == "archived"
+
+
 def test_legacy_read_and_denied_write_never_add_schema(storage):
     paths, database, repo = storage
     previous = _read_sql(database, "SELECT name, sql FROM sqlite_master ORDER BY name")

@@ -156,6 +156,33 @@ def test_historical_formats_and_cached_formula_evidence():
     assert sheets["工程附注"]["rows"] == [["未知字段须保留"]]
     codes = {entry["code"] for entry in result["issues"]}
     assert {"FORMULA_UNRESOLVED", "STATION_UNRESOLVED", "UNKNOWN_SHEET"}.issubset(codes)
+    assert result["data"]["chainage_segments"] == []
+    assert result["data"]["regions"] == []
+
+
+def test_workbook_roundtrip_keeps_endpoint_names_chainage_segments_and_regions():
+    data = {
+        "left": {"low_endpoint_name": "西端", "high_endpoint_name": "东端", "start_m": 0, "end_m": 810.125},
+        "right": {"low_endpoint_name": "西端右线", "high_endpoint_name": "东端右线", "start_m": 5, "end_m": 819},
+        "chainage_segments": [dict(
+            side="left", id="segment-left-a", number=0, start_m=0, end_m=660.125,
+            start_segment=0, end_segment=1, remark="长链前",
+        )],
+        "regions": [dict(id="region-yard", name="车辆段", type="depot", station_uid="formal-station", remark="工程区域")],
+        "auxiliary": [dict(
+            id="aux-1", name="入段线", type="depot_entry", region_id="region-yard", start_name="岔口",
+            end_name="停车库", connection_uid="formal-switch", length_m=122.125, positioning="chainage",
+            start_m=0, end_m=122.125, rules={"min_spacing_m": 70, "variants": [{"radius_max_m": 300}]},
+            remark="按设计资料布置",
+        )],
+    }
+    imported = read_design_workbook(write_design_workbook(data))
+    assert imported["issues"] == []
+    for kind in ("left", "right"):
+        assert {field: imported["data"][kind][field] for field in data[kind]} == data[kind]
+    for kind in ("chainage_segments", "regions", "auxiliary"):
+        [source], [record] = data[kind], imported["data"][kind]
+        assert {field: record[field] for field in source} == source
 
 
 def test_stable_ids_and_duplicate_codes_require_confirmation():

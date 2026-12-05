@@ -12,9 +12,12 @@ from netconsole.application.rail_transit.ap_design_application_service import (
     run_design_operation,
 )
 from netconsole.backend.api.feature_access import require_feature
+from netconsole.core.ap_design_geometry import geometry_interval_names, geometry_name
 from netconsole.models.api.rail_ap_design import (
     DesignAssociationHistory,
     DesignAssociationRequest,
+    DesignEngineeringPreview,
+    DesignGenerateRequest,
     DesignProjectCreate,
     DesignProjects,
     DesignPublish,
@@ -60,13 +63,26 @@ def _named_workspace(
     if any(point.get("interval_id") for point in workspace.version.data.points):
         try:
             workspace.point_interval_labels = run_design_operation(
-                lambda: _interval_labels(request, site_id).workspace(workspace.version.data)
+                lambda: _named_points(workspace, _interval_labels(request, site_id))
             )
         except DesignApplicationError:
             if not after_write:
                 raise
             _LOG.exception("Could not load interval labels for committed design version %s", workspace.version.id)
     return workspace
+
+
+def _named_points(workspace: DesignWorkspace, labels: DesignIntervalLabels) -> dict[str, str]:
+    data = workspace.version.data
+    result = labels.workspace(data)
+    if any(point.get("interval_source") == "design_geometry" for point in data.points):
+        names = geometry_interval_names(data.model_dump(exclude={"points"}), workspace.project.id)
+        station_by_id = {row.get("id"): row for row in data.stations}
+        for point in data.points:
+            name = geometry_name(point, names)
+            if name and result.get(point["id"]) == "待确定":
+                result[point["id"]] = labels.design_geometry(point, station_by_id.get(point.get("owner_station_id"), {}), name)
+    return result
 
 
 @router.get("/projects", response_model=DesignProjects)
@@ -97,8 +113,17 @@ def save_version(request: Request, project_id: str, version_id: str, payload: De
 
 
 @router.post(f"{_version}/generate-preview")
-def generate_preview(request: Request, project_id: str, version_id: str, payload: DesignSave, site_id: SiteId):
+def generate_preview(request: Request, project_id: str, version_id: str, payload: DesignGenerateRequest, site_id: SiteId):
     return _call(lambda: _service(request).generate_preview(site_id, project_id, version_id, payload))
+
+
+@router.post(f"{_version}/engineering-preview")
+def engineering_preview(request: Request, project_id: str, version_id: str, payload: DesignEngineeringPreview, site_id: SiteId):
+    return _call(lambda: _service(request).engineering_preview(
+        site_id, project_id, version_id, payload.data,
+        interval_labels=(lambda: _interval_labels(request, site_id))
+        if any(point.get("interval_id") for point in payload.data.points) else None,
+    ))
 
 
 @router.post(f"{_version}/publish-preview", response_model=DesignPublishPreview)
@@ -152,7 +177,12 @@ def published_points(
         if any(item.point.get("interval_id") for item in result.items):
             labels = _interval_labels(request, site_id)
             for item in result.items:
-                item.physical_interval_label = labels.published(item)
+                resolved = labels.published(item)
+                if resolved == "待确定" and item.physical_interval_label:
+                    resolved = " · ".join(filter(None, (item.owner_station_name, {
+                        "up": "上行", "down": "下行",
+                    }.get(item.point.get("direction")), item.physical_interval_label)))
+                item.physical_interval_label = resolved
         return result
 
     return _call(published_with_labels)

@@ -85,7 +85,9 @@ STATION = {
 }
 SIDE = {
     "side": ("线别",),
+    "low_endpoint_name": ("小里程端点名称",),
     "start_m": ("设计起点", "起点里程", "开始里程"),
+    "high_endpoint_name": ("大里程端点名称",),
     "end_m": ("设计终点", "终点里程", "结束里程"),
     "start_segment": ("起点链段",),
     "end_segment": ("终点链段",),
@@ -120,10 +122,36 @@ CHAINAGE = {
     "after_m": ("变更后里程", "断链后里程", "断链后", "目标公里标"),
     "remark": ("备注",),
 }
+CHAINAGE_SEGMENT = {
+    "id": ("链段ID",),
+    "side": ("线别",),
+    "number": ("链段序号",),
+    "start_m": ("起点里程",),
+    "end_m": ("终点里程",),
+    "start_segment": ("起点链段",),
+    "end_segment": ("终点链段",),
+    "remark": ("备注",),
+}
+REGION = {
+    "id": ("工程区域ID",),
+    "name": ("工程区域名称",),
+    "type": ("区域类型",),
+    "station_uid": ("组织站点ID",),
+    "remark": ("备注",),
+}
 AUXILIARY = {
     "id": ("辅助线路ID",),
     "name": ("辅助线路名称", "区域名称"),
     "type": ("区域类型",),
+    "region_id": ("工程区域ID",),
+    "start_name": ("线路起点名称",),
+    "end_name": ("线路终点名称",),
+    "connection_uid": ("接轨节点ID",),
+    "length_m": ("线路长度米",),
+    "positioning": ("定位方式",),
+    "start_m": ("线路起点里程",),
+    "end_m": ("线路终点里程",),
+    "rules": ("线路布点规则",),
     "remark": ("备注",),
 }
 RULE = {
@@ -145,6 +173,7 @@ _NUMERIC = frozenset(
         "start_segment",
         "end_segment",
         "segment",
+        "number",
     }
 )
 _SHEET_NAMES = {
@@ -161,6 +190,8 @@ _SHEET_NAMES = {
     "归属分界": "boundary",
     "长短链": "chainages",
     "长短链管理": "chainages",
+    "链段管理": "chainage_segments",
+    "工程区域": "regions",
     "辅助线路": "auxiliary",
     "AP布置清单": "points",
     "设计点位资源清单": "points",
@@ -230,6 +261,8 @@ def _empty_data() -> dict[str, Any]:
         "stations": [],
         **sides,
         "chainages": [],
+        "chainage_segments": [],
+        "regions": [],
         "auxiliary": [],
         "points": [],
     }
@@ -255,6 +288,12 @@ def _number(value: Any) -> int | float | None:
 
 
 def _parsed(field: str, value: Any) -> Any:
+    if field == "rules":
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
     if field == "distance_to_prev_m" and type(value) in (float, int):
         return value if _cached_excel_number(value) is not None else None
     if field.endswith("_m") or field in _NUMERIC:
@@ -701,12 +740,13 @@ def _apply_sheet(
                 data["rules"].setdefault("variants", []).append(item)
             else:
                 data["rules"].update(item)
-    elif kind in {"chainages", "auxiliary"}:
-        fields, required = (
-            (CHAINAGE, {"before_m", "after_m"})
-            if kind == "chainages"
-            else (AUXILIARY, {"name"})
-        )
+    elif kind in {"chainages", "chainage_segments", "regions", "auxiliary"}:
+        fields, required = {
+            "chainages": (CHAINAGE, {"before_m", "after_m"}),
+            "chainage_segments": (CHAINAGE_SEGMENT, {"side", "number"}),
+            "regions": (REGION, {"name"}),
+            "auxiliary": (AUXILIARY, {"name"}),
+        }[kind]
         items = _read_rows(rows, fields, required, title, issues)
         data[kind].extend(items)
     elif kind in {"side", "curves", "environment", "boundary"}:
@@ -1010,7 +1050,12 @@ def _append_rows(
     )
     for row_index, row in enumerate(rows, start=2):
         for index, field in enumerate(fields, start=1):
-            _text(sheet.cell(row_index, index), row.get(field))
+            value = row.get(field)
+            if field == "rules" and isinstance(value, dict):
+                value = json.dumps(value, ensure_ascii=False, default=_json_value)
+                if len(value) > 32767:
+                    raise ValueError("线路布点规则超出 XLSX 单元格容量")
+            _text(sheet.cell(row_index, index), value)
         extra = {key: value for key, value in row.items() if key not in columns}
         if include_extra and extra:
             encoded = json.dumps(extra, ensure_ascii=False, default=_json_value)
@@ -1077,6 +1122,8 @@ def write_design_workbook(
             ),
         )
     _append_rows(workbook, "长短链", CHAINAGE, data.get("chainages", []))
+    _append_rows(workbook, "链段管理", CHAINAGE_SEGMENT, data.get("chainage_segments", []))
+    _append_rows(workbook, "工程区域", REGION, data.get("regions", []))
     _append_rows(workbook, "辅助线路", AUXILIARY, data.get("auxiliary", []))
     interval_labels = data.get("point_interval_labels", {})
     points = [
