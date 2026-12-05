@@ -5,28 +5,17 @@ import { describe, expect, it } from 'vitest'
 import type { InfrastructureNode } from '../../../api/railInfrastructure'
 import type { Section } from '../../../types/railTransitBaseData'
 import RailDualTrackMap from './RailDualTrackMap.vue'
+import { buildRailMapPresentation } from './railMapPresentation'
 
-function section(id: string, role: 'increasing' | 'decreasing', left: string, right: string): Section {
-  return {
-    id, name: `${left}-${right}-${role}`, section_code: id, section_kind: 'between_stations', path_code: 'MAIN',
-    direction_role: role, engineering_area_type: 'mainline', line_direction: role === 'increasing' ? '上行' : '下行',
-    start_node_type: 'station', start_node_uid: left, start_station: left,
-    end_node_type: 'station', end_node_uid: right, end_station: right, line_side: '', auto_generated: false,
-    generation_key: '', manual_override_fields: [], section_mileage_start_m: null, section_mileage_end_m: null,
-    section_mileage_open_end: false, section_mileage_source: 'manual', enabled: true, source_kind: 'manual',
-    ap_count: 0, mileage_min: null, mileage_max: null, remark: '',
-  }
-}
-
-function station(uid: string, code: string, mileage: number, sections: Section[]): InfrastructureNode {
+function station(uid: string, code: string, order: number | null, mileage: number | null): InfrastructureNode {
   return {
     uid, code, name: `${code}站`, kind: 'station', source: 'engineering', aliases: [], projects: [], devices: [],
-    sections, ac_service_stations: [], station: {
-      id: uid, node_uid: uid, name: `${code}站`, code, line_name: '测试线', sort_order: null, ap_count: 0,
-      section_count: sections.length, mileage_min: null, mileage_max: null, remark: '', source_station_value: '',
+    sections: [], ac_service_stations: [], station: {
+      id: uid, node_uid: uid, name: `${code}站`, code, line_name: '测试线', sort_order: order, ap_count: 0,
+      section_count: 0, mileage_min: null, mileage_max: null, remark: '', source_station_value: '',
       source_station_key: '', source_order_text: '', source_order: null, canonical_station_name: `${code}站`,
       node_type: 'station', path_code: 'MAIN', participates_in_direction: true, structure_type: 'unknown',
-      platform_layout: 'unknown', center_mileage_text: String(mileage), center_mileage_m: mileage,
+      platform_layout: 'unknown', center_mileage_text: mileage == null ? '' : String(mileage), center_mileage_m: mileage,
       is_line_terminal: false, is_service_terminal: false, turnback_capable: false, turnback_type: 'none',
       track_facilities: [], turnback_direction: 'none', terminal_extension_enabled: false,
       terminal_endpoint_label: '', terminal_extension_distance_m: null, terminal_endpoint_mileage_text: '',
@@ -35,21 +24,108 @@ function station(uid: string, code: string, mileage: number, sections: Section[]
   }
 }
 
+function section(id: string, intervalUid: string, role: 'increasing' | 'decreasing', left: string, right: string): Section {
+  const increasing = role === 'increasing'
+  return {
+    id, interval_uid: intervalUid, name: `${left}-${right}-${role}`, section_code: id,
+    section_kind: 'between_stations', path_code: 'MAIN', direction_role: role, engineering_area_type: 'mainline',
+    line_direction: increasing ? '上行' : '下行', start_node_type: 'station',
+    start_node_uid: increasing ? left : right, start_station: increasing ? left : right,
+    end_node_type: 'station', end_node_uid: increasing ? right : left, end_station: increasing ? right : left,
+    line_side: increasing ? '右线' : '左线', auto_generated: false, generation_key: '', manual_override_fields: [],
+    section_mileage_start_m: null, section_mileage_end_m: null, section_mileage_open_end: false,
+    section_mileage_source: 'manual', enabled: true, source_kind: 'manual', ap_count: 0,
+    mileage_min: null, mileage_max: null, remark: '',
+  }
+}
+
+function intervalNode(uid: string, sections: Section[]): InfrastructureNode {
+  return {
+    uid, code: '', name: uid, kind: 'section', source: 'engineering', station: null, aliases: [], projects: [],
+    devices: [], sections, ac_service_stations: [],
+  }
+}
+
+function interval(uid: string, left: string, right: string): Section[] {
+  return [section(`${uid}-up`, uid, 'increasing', left, right), section(`${uid}-down`, uid, 'decreasing', left, right)]
+}
+
+describe('rail map presentation', () => {
+  it('uses confirmed engineering order for a schematic without creating interval identifiers', () => {
+    const nodes = [station('c', '903', 3, null), station('a', '901', 1, null), station('b', '902', 2, null)]
+    const before = JSON.stringify(nodes)
+    const map = buildRailMapPresentation(nodes)
+    expect(map.mode).toBe('schematic')
+    expect(map.title).toBe('站序示意 · 正式里程待配置')
+    expect(map.stations.map(item => item.uid)).toEqual(['a', 'b', 'c'])
+    expect(map.segments.every(item => item.intervalUid === null && !item.confirmed)).toBe(true)
+    expect(JSON.stringify(nodes)).toBe(before)
+  })
+
+  it('refuses incomplete ordering instead of falling back to response order', () => {
+    const map = buildRailMapPresentation([station('a', '901', 1, null), station('c', '903', null, null)])
+    expect(map.mode).toBe('unavailable')
+    expect(map.stations).toEqual([])
+    expect(map.note).toContain('停止绘制')
+  })
+
+  it('accepts only a unique continuous numeric station-code sequence as fallback', () => {
+    const map = buildRailMapPresentation([station('b', '0902', null, null), station('a', '0901', null, null)])
+    expect(map.mode).toBe('schematic')
+    expect(map.orderSource).toBe('station_code')
+    expect(map.stations.map(item => item.uid)).toEqual(['a', 'b'])
+  })
+
+  it('renders a formal map only when mileage and both directions share stable interval ids', () => {
+    const nodes = [
+      station('c', '903', 3, 3000), station('a', '901', 1, 1000), station('b', '902', 2, 2000),
+      intervalNode('ab', interval('interval-ab', 'a', 'b')),
+      intervalNode('bc', interval('interval-bc', 'b', 'c')),
+    ]
+    const map = buildRailMapPresentation(nodes)
+    expect(map.mode).toBe('formal')
+    expect(map.segments.map(item => item.intervalUid)).toEqual(['interval-ab', 'interval-bc'])
+    expect(map.segments[0]!.increasing).toMatchObject({ start_node_uid: 'a', end_node_uid: 'b' })
+    expect(map.segments[0]!.decreasing).toMatchObject({ start_node_uid: 'b', end_node_uid: 'a' })
+  })
+
+  it('keeps confirmed and pending relationships distinct in partial data', () => {
+    const nodes = [
+      station('a', '901', 1, null), station('b', '902', 2, null), station('c', '903', 3, null),
+      intervalNode('ab', interval('interval-ab', 'a', 'b')),
+    ]
+    const map = buildRailMapPresentation(nodes)
+    expect(map.mode).toBe('mixed')
+    expect(map.segments.map(item => item.confirmed)).toEqual([true, false])
+    expect(map.segments[1]!.intervalUid).toBeNull()
+  })
+
+  it('does not choose between duplicate stable intervals for the same adjacent stations', () => {
+    const nodes = [
+      station('a', '901', 1, 1000), station('b', '902', 2, 2000),
+      intervalNode('ab-1', interval('interval-ab-1', 'a', 'b')),
+      intervalNode('ab-2', interval('interval-ab-2', 'a', 'b')),
+    ]
+    const map = buildRailMapPresentation(nodes)
+    expect(map.mode).toBe('mixed')
+    expect(map.segments[0]).toMatchObject({ confirmed: false, intervalUid: null })
+  })
+})
+
 describe('RailDualTrackMap', () => {
-  it('orders three stations by mileage and keeps down above up with opposite arrows', () => {
-    const abUp = section('ab-up', 'increasing', 'a', 'b')
-    const abDown = section('ab-down', 'decreasing', 'a', 'b')
-    const bcUp = section('bc-up', 'increasing', 'b', 'c')
-    const bcDown = section('bc-down', 'decreasing', 'b', 'c')
+  it('keeps down above up with fixed arrows and opens a station from either line', async () => {
     const wrapper = mount(RailDualTrackMap, {
-      props: { nodes: [station('c', '0103', 3000, [bcUp, bcDown]), station('a', '0101', 1000, [abUp, abDown]), station('b', '0102', 2000, [abUp, abDown, bcUp, bcDown])] },
+      props: { nodes: [station('b', '902', 2, null), station('a', '901', 1, null)] },
     })
+    expect(wrapper.attributes('data-map-mode')).toBe('schematic')
     const rows = wrapper.findAll('.track-row')
     expect(rows[0]!.classes()).toContain('down-track')
     expect(rows[1]!.classes()).toContain('up-track')
-    expect(rows[0]!.text()).toMatch(/0101.*0102.*0103/)
-    expect(rows[1]!.text()).toMatch(/0101.*0102.*0103/)
-    expect(rows[0]!.findAllComponents({ name: 'ArrowLeft' })).toHaveLength(2)
-    expect(rows[1]!.findAllComponents({ name: 'ArrowRight' })).toHaveLength(2)
+    expect(rows[0]!.text()).toMatch(/901.*902/)
+    expect(rows[1]!.text()).toMatch(/901.*902/)
+    expect(rows[0]!.findAllComponents({ name: 'ArrowLeft' })).toHaveLength(1)
+    expect(rows[1]!.findAllComponents({ name: 'ArrowRight' })).toHaveLength(1)
+    await rows[1]!.find('button').trigger('click')
+    expect(wrapper.emitted('station')).toEqual([['a']])
   })
 })
