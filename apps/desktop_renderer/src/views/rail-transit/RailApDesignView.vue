@@ -757,10 +757,14 @@ function pointRow(): RailDesignPoint {
   }
 }
 
+const pointDesignFields = [
+  'code', 'mileage_m', 'station_id', 'owner_station_id', 'interval_id', 'chainage_segment',
+  'side', 'quantity', 'location', 'locked', 'active',
+] as const satisfies readonly (keyof RailDesignPoint)[]
+
 function preparePoint(row: RailDesignPoint, original: RailDesignPoint | undefined): RailDesignPoint {
   const changedInterval = (row.interval_id || '') !== (original?.interval_id || '')
-  const changedDesignFields = !original || (Object.keys(row) as (keyof RailDesignPoint)[])
-    .some(key => key !== 'remark' && row[key] !== original[key])
+  const changedDesignFields = !original || pointDesignFields.some(key => row[key] !== original[key])
   return {
     ...row,
     source: changedDesignFields ? 'manual' : original.source,

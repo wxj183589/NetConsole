@@ -192,7 +192,9 @@ describe('AP placement design workspace', () => {
   })
 
   it('saves an imported point remark without overwriting provenance or adding spacing rules', async () => {
-    const imported = { ...point, source: 'import' as const, source_sheet: '左线正线段', source_row: 4 }
+    const imported = {
+      ...point, source: 'import' as const, source_sheet: '左线正线段', source_row: 4, uncertainty_reasons: ['源表标记'],
+    }
     const rules = { min_spacing_m: 70, target_spacing_m: 100, max_spacing_m: 130 }
     const data = { ...workspace.version.data, rules, points: [imported] }
     api.getRailDesignProject.mockResolvedValue({ ...workspace, version: { ...workspace.version, data } })
@@ -204,7 +206,7 @@ describe('AP placement design workspace', () => {
     const table = view.findAllComponents({ name: 'RailApDesignRecordTable' })
       .find(item => item.props('tableId') === 'ap-design-left-points')!
     const prepare = table.props('prepareRow') as (row: RailDesignPoint, original: RailDesignPoint) => RailDesignPoint
-    const remark = { ...imported, remark: '待补拍现场照片' }
+    const remark = { ...imported, remark: '待补拍现场照片', uncertainty_reasons: [...imported.uncertainty_reasons] }
     const edited = prepare(remark, imported)
     expect(edited).toEqual(remark)
     expect(prepare({ ...remark, mileage_m: 145 }, imported).source).toBe('manual')
