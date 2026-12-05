@@ -178,8 +178,8 @@ def test_station_workspace_and_ap_assignment_http_contracts(tmp_path):
 
     class _InfrastructureStub:
         @staticmethod
-        def station_workspace(site_id, station_uid):
-            calls.append(("workspace", site_id, station_uid))
+        def station_workspace(site_id, station_uid, *, include_interval_aps):
+            calls.append(("workspace", site_id, station_uid, include_interval_aps))
             return StationWorkspaceDTO(
                 revision="7", station_uid=station_uid, station_name="车站A",
                 station_code="0101", line_name="测试线", writable=True,
@@ -205,6 +205,11 @@ def test_station_workspace_and_ap_assignment_http_contracts(tmp_path):
     )
     assert workspace.status_code == 200
     assert workspace.json()["station_name"] == "车站A"
+    assert workspace.json()["interval_aps"] == []
+    interval_workspace = client.get(
+        "/api/rail-transit/infrastructure/stations/station-a/workspace?site_id=demo&include_interval_aps=true"
+    )
+    assert interval_workspace.status_code == 200
 
     payload = {
         "revision": "7",
@@ -227,7 +232,8 @@ def test_station_workspace_and_ap_assignment_http_contracts(tmp_path):
     assert preview.json()["changes"][0]["after"] is None
     assert apply.json()["changes"][0]["after"] is None
     assert calls == [
-        ("workspace", "demo", "station-a"),
+        ("workspace", "demo", "station-a", False),
+        ("workspace", "demo", "station-a", True),
         ("assignment", "demo", "unspecified", True),
         ("assignment", "demo", "unspecified", False),
     ]

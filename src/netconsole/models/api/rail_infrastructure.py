@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import Field
 
 from netconsole.models.api.common import ApiModel
-from netconsole.models.api.rail_transit_base_data import SectionDTO, StationDTO
+from netconsole.models.api.rail_transit_base_data import MileageDTO, SectionDTO, StationDTO
 
 ConstructionStage = Literal["phase_1", "phase_2", "phase_3", "other", "unspecified"]
 DebuggingStatus = Literal["included", "excluded", "unspecified"]
@@ -269,6 +269,7 @@ class StationApResourceDTO(ApiModel):
     ap_mac: str = ""
     serial_number: str = ""
     model: str = ""
+    mileage: MileageDTO | None = None
     switch_device_uuid: str = ""
     switch_name: str = ""
     interface_name: str = ""
@@ -314,6 +315,7 @@ class StationWorkspaceDTO(ApiModel):
     writable: bool = False
     switches: list[StationSwitchDTO] = Field(default_factory=list)
     aps: list[StationApResourceDTO] = Field(default_factory=list)
+    interval_aps: list[StationApResourceDTO] = Field(default_factory=list)
     sections: list[SectionDTO] = Field(default_factory=list)
     area_groups: list[StationAreaGroupDTO] = Field(default_factory=list)
 

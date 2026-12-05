@@ -25,7 +25,7 @@
 
 ## 正线车站
 
-设备视图固定为 `车站 -> 交换机 -> 物理端口 -> FIT-AP`。资源来自精确交换机 UUID、LLDP 匹配和稳定 AP Identity，同一 AP 在设备视图、区域视图和详情中复用同一记录。区域入口由正式工程配置动态生成，详见[正线车站 AP 工程归属](STATION_AP_ENGINEERING_ASSIGNMENT.md)。
+设备视图固定为 `车站 -> 交换机 -> 物理端口 -> FIT-AP`。资源来自精确交换机 UUID、LLDP 匹配和稳定 AP Identity，同一 AP 在设备视图、区间视图和详情中复用同一记录。区间视图使用 `StationDualTrackApLayout`，详见[正线车站 AP 工程归属](STATION_AP_ENGINEERING_ASSIGNMENT.md)。
 
 ## 双线地图
 

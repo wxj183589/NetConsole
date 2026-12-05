@@ -1,5 +1,5 @@
 import { apiRequest } from './client'
-import type { Section, Station } from '../types/railTransitBaseData'
+import type { Mileage, Section, Station } from '../types/railTransitBaseData'
 import type { TracksideApBusinessPage, TracksideApBusinessRow } from '../types/tracksideApBusiness'
 import type { ProjectPhase, WorkScopeStatus } from '../types/deviceManagement'
 
@@ -234,6 +234,7 @@ export interface ApEngineeringAssignment {
 }
 export interface StationApResource {
   row_id: string
+  mileage?: Mileage | null
   ap_identity_entity_id: string
   ap_uuid: string
   ap_name: string
@@ -267,6 +268,7 @@ export interface StationWorkspace {
   writable: boolean
   switches: { device_uuid: string; name: string; ap_count: number }[]
   aps: StationApResource[]
+  interval_aps?: StationApResource[]
   sections: Section[]
   area_groups: { key: string; label: string; area_type: ApAreaType; direction: ApDirection; section_uids: string[]; ap_count: number }[]
 }
@@ -284,8 +286,9 @@ export interface ApAssignmentBatchResult {
   changes: { before: ApEngineeringAssignment | null; after: ApEngineeringAssignment | null }[]
   failures: { device_uuid: string; code: string; message: string }[]
 }
-export function getStationWorkspace(siteId: string, stationUid: string, signal: AbortSignal): Promise<StationWorkspace> {
+export function getStationWorkspace(siteId: string, stationUid: string, signal: AbortSignal, includeIntervalAps = false): Promise<StationWorkspace> {
   const query = new URLSearchParams({ site_id: siteId })
+  if (includeIntervalAps) query.set('include_interval_aps', 'true')
   return apiRequest(`${root}/stations/${encodeURIComponent(stationUid)}/workspace?${query}`, { signal })
 }
 export function changeApAssignments(siteId: string, payload: ApAssignmentBatch, action: 'preview' | 'apply'): Promise<ApAssignmentBatchResult> {

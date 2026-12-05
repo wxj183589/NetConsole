@@ -4,6 +4,7 @@ import { railRelationshipsEn } from './railRelationships'
 import { meshBusinessEn } from './meshBusinessLabels'
 import { groundUnattendedEn } from './groundUnattended'
 import { consoleEn } from './console'
+import { stationDualTrackApLayoutEn } from './stationDualTrackApLayout'
 import type { SystemLanguage } from '../types/systemSettings'
 
 const locale = ref<SystemLanguage>('zh_CN')
@@ -191,6 +192,7 @@ const en: Record<string, string> = {
   ...railRelationshipsEn,
   ...groundUnattendedEn,
   ...consoleEn,
+  ...stationDualTrackApLayoutEn,
   ...meshBusinessEn,
   'trackside_ap.import.mainline_rows': 'Mainline',
   'trackside_ap.import.depot_rows': 'Depot',

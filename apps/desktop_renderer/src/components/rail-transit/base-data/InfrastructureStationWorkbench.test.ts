@@ -107,7 +107,7 @@ describe('Infrastructure station workbench', () => {
     wrapper.unmount()
   })
 
-  it('renders only configured region groups and saves a single assignment through preview then apply', async () => {
+  it('opens pending APs from the dual-track view and saves a single assignment through preview then apply', async () => {
     const wrapper = mount(InfrastructureStationWorkbench, {
       attachTo: document.body,
       props: { siteId: 'demo', node: station },
@@ -116,8 +116,8 @@ describe('Infrastructure station workbench', () => {
     await flushPromises()
     button('区间视图').click()
     await flushPromises()
-    expect(wrapper.findAll('.section-group')).toHaveLength(1)
-    expect(wrapper.text()).toContain('上行区间')
+    expect(wrapper.find('.station-dual-track-ap-layout').exists()).toBe(true)
+    expect(wrapper.text()).toContain('区间待配置')
     expect(wrapper.text()).not.toContain('存车线')
     expect(wrapper.text()).not.toContain('出入线')
 
@@ -139,7 +139,8 @@ describe('Infrastructure station workbench', () => {
       '归属变更预览',
       expect.any(Object),
     )
-    expect(api.getStationWorkspace).toHaveBeenCalledTimes(2)
+    expect(api.getStationWorkspace).toHaveBeenCalledTimes(3)
+    expect(api.getStationWorkspace).toHaveBeenLastCalledWith('demo', 'station-a', expect.any(AbortSignal), true)
     wrapper.unmount()
   })
 })
