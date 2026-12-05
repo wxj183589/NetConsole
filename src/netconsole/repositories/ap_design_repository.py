@@ -562,7 +562,6 @@ class ApDesignRepository:
             _check_draft(selected, revision)
             stored = DesignData(**json.loads(selected["data_json"]), points=_points(conn, version_id))
             impact = engineering_impact(stored.model_dump(), updated)
-            affected = set(impact["affected_point_ids"])
             old_points = {point["id"]: point for point in stored.points}
             interval_fields = (
                 "side", "direction", "mileage_m", "chainage_segment", "auxiliary_id", "interval_id",
