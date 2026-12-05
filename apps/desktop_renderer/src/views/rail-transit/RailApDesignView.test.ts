@@ -7,7 +7,6 @@ import { resetRendererFeaturesForTest, setRendererFeaturesForTest } from '../../
 import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 import { notifyBeforeSiteSwitch } from '../../workspace/site-switch'
 import { engineeringPointFields, pointFields } from '../../components/rail-transit/railApDesignFields'
-import RailApDesignRecordTable from '../../components/rail-transit/RailApDesignRecordTable.vue'
 import RailApDesignView from './RailApDesignView.vue'
 
 const api = vi.hoisted(() => ({
