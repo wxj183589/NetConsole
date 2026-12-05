@@ -101,6 +101,8 @@ export interface RailDesignAlignment {
   direction: RailDesignDirection
   prefix: string
   chainage_prefix?: string
+  low_endpoint_name?: string
+  high_endpoint_name?: string
   curves: RailDesignCurve[]
   environments: RailDesignEnvironment[]
   ownership_boundaries: RailDesignOwnershipBoundary[]
@@ -120,6 +122,32 @@ export interface RailDesignAuxiliaryLine {
   name: string
   type: string
   points?: RailDesignPoint[]
+  region_id?: string
+  start_name?: string
+  end_name?: string
+  connection_uid?: string
+  length_m?: number
+  positioning?: string
+  chainage_prefix?: string
+  start_m?: number
+  end_m?: number
+  rules?: Partial<RailDesignSpacing>
+  remark?: string
+}
+
+export interface RailDesignRegion {
+  id: string
+  name: string
+  type: string
+  station_uid?: string
+  remark?: string
+}
+
+export interface RailDesignChainageSegment extends RailDesignRange {
+  id: string
+  side: RailDesignSide
+  number: number
+  remark?: string
 }
 
 export interface RailDesignPoint {
@@ -161,8 +189,57 @@ export interface RailDesignData {
   left: RailDesignAlignment
   right: RailDesignAlignment
   chainages: RailDesignChainage[]
+  chainage_segments?: RailDesignChainageSegment[]
+  regions?: RailDesignRegion[]
   auxiliary: RailDesignAuxiliaryLine[]
   points: RailDesignPoint[]
+}
+
+export interface RailDesignAxisProjection {
+  start_m: number
+  end_m: number
+  length_m: number
+  direction: RailDesignDirection | 'not_applicable'
+  anchors: { id: string; name: string; kind: 'endpoint' | 'station'; mileage_m: number; position_m: number }[]
+  intervals: { id: string; name: string; from_id: string; to_id: string; direction: RailDesignDirection; start_m: number; end_m: number }[]
+  points: { id: string; position_m: number; interval_id: string }[]
+  ranges: { id: string; kind: 'curve' | 'environment' | 'chainage'; start_m: number; end_m: number; label: string }[]
+}
+
+export interface RailDesignStatisticRow {
+  id: string
+  name: string
+  count: number
+  point_ids: string[]
+  length_m?: number | null
+  average_spacing_m?: number | null
+  min_spacing_m?: number | null
+  max_spacing_m?: number | null
+  compliant?: number
+  exceeded?: number
+  pending?: number
+}
+
+export interface RailDesignEngineeringPreview {
+  issues: RailDesignIssue[]
+  alignments: Partial<Record<RailDesignSide, RailDesignAxisProjection | null>>
+  aux_alignments?: Record<string, RailDesignAxisProjection>
+  statistics: {
+    total: number
+    left: number
+    right: number
+    auxiliary: number
+    station_count: number
+    region_count: number
+    auxiliary_count: number
+    pending: number
+    by_owner: RailDesignStatisticRow[]
+    by_interval: RailDesignStatisticRow[]
+    by_direction: RailDesignStatisticRow[]
+    by_region: RailDesignStatisticRow[]
+    by_auxiliary: RailDesignStatisticRow[]
+    by_line?: RailDesignStatisticRow[]
+  }
 }
 
 export interface RailDesignProject {
@@ -190,9 +267,11 @@ export interface RailDesignPublishPreview {
   added: RailDesignPoint[]
   changed: RailDesignPoint[]
   removed: RailDesignPoint[]
+  engineering_changes?: string[]
 }
 
 export interface RailDesignIssue {
+  point_id?: string
   code: string
   message: string
   side?: RailDesignSide
@@ -259,9 +338,11 @@ export function saveRailDesignVersion(address: VersionAddress, revision: number,
 }
 
 export function previewRailDesignGeneration(
-  address: VersionAddress, revision: number, data: RailDesignData,
+  address: VersionAddress, revision: number, data: RailDesignData, auxiliaryId?: string,
 ): Promise<RailDesignGeneratePreview> {
-  return apiRequest(versionPath(address, '/generate-preview'), { method: 'POST', body: JSON.stringify({ revision, data }) })
+  return apiRequest(versionPath(address, '/generate-preview'), {
+    method: 'POST', body: JSON.stringify({ revision, data, auxiliary_id: auxiliaryId }),
+  })
 }
 
 export function previewRailDesignPublication(address: VersionAddress, revision: number): Promise<RailDesignPublishPreview> {
@@ -285,4 +366,12 @@ export function previewRailDesignWorkbook(siteId: string, projectId: string, fil
 
 export function startRailDesignExport(address: VersionAddress): Promise<{ task_id: string }> {
   return apiRequest(versionPath(address, '/export'), { method: 'POST' })
+}
+
+export function previewRailDesignEngineering(
+  address: VersionAddress, data: RailDesignData, signal?: AbortSignal,
+): Promise<RailDesignEngineeringPreview> {
+  return apiRequest(versionPath(address, '/engineering-preview'), {
+    method: 'POST', body: JSON.stringify({ data }), signal,
+  })
 }

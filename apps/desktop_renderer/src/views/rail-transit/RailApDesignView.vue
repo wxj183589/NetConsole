@@ -4,27 +4,29 @@ import { onBeforeRouteLeave } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 import {
   cloneRailDesignVersion, createRailDesignProject, getRailDesignProject, listRailDesignProjects,
-  previewRailDesignGeneration, previewRailDesignPublication, previewRailDesignWorkbook,
+  previewRailDesignEngineering, previewRailDesignGeneration, previewRailDesignPublication, previewRailDesignWorkbook,
   publishRailDesignVersion, saveRailDesignVersion, startRailDesignExport,
-  type RailDesignAlignment, type RailDesignChainage, type RailDesignData, type RailDesignGeneratePreview, type RailDesignIssue,
+  type RailDesignAlignment, type RailDesignChainage, type RailDesignChainageSegment, type RailDesignData,
+  type RailDesignGeneratePreview, type RailDesignIssue, type RailDesignRegion,
   type RailDesignPoint, type RailDesignPreset, type RailDesignProject, type RailDesignPublishPreview, type RailDesignSide,
-  type RailDesignWorkbookPreview, type RailDesignWorkspace,
+  type RailDesignEngineeringPreview, type RailDesignStatisticRow, type RailDesignWorkbookPreview, type RailDesignWorkspace,
 } from '../../api/railApDesign'
 import { getInfrastructure, type Infrastructure } from '../../api/railInfrastructure'
 import RailApDesignRecordTable from '../../components/rail-transit/RailApDesignRecordTable.vue'
+import RailApDesignAxis from '../../components/rail-transit/RailApDesignAxis.vue'
 import {
-  auxiliaryFields, boundaryFields, chainageFields, curveFields, designLabel as label, directionOptions,
-  environmentFields, pointFields, spacingFields, stationFields, variantFields,
+  auxiliaryFields, boundaryFields, chainageFields, chainageSegmentFields, curveFields, designLabel as label, directionOptions,
+  displayPreviousApDistance, engineeringPointFields, environmentFields, pointFields, regionFields, spacingFields, stationFields, variantFields,
 } from '../../components/rail-transit/railApDesignFields'
 import { activeSiteContext, refreshSiteContext } from '../../stores/siteContext'
 import { BEFORE_SITE_SWITCH_EVENT, type BeforeSiteSwitchDetail } from '../../workspace/site-switch'
 import { isFeatureEnabled, isFeatureVisible } from '../../features'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
-import { formatRailChainage } from '../../utils/railChainage'
+import { formatRailChainage, formatRailDesignChainage } from '../../utils/railChainage'
 
 const tabs = [
   ['rules', '设计原则'], ['stations', '车站信息'], ['left', '左线正线'], ['right', '右线正线'],
-  ['chainages', '长短链'], ['auxiliary', '辅助线路'], ['versions', '统计与版本'],
+  ['chainages', '长短链'], ['regions', '区域'], ['auxiliary', '辅助线路'], ['statistics', '统计'], ['review', '校验与版本'],
 ] as const
 const statusNames = { draft: '草稿', published: '已发布', archived: '已归档' } as const
 const auxiliaryCategories: Record<string, string> = {
@@ -43,8 +45,13 @@ const siteId = computed(() => activeSiteContext.value?.siteId || '')
 const projects = shallowRef<RailDesignProject[]>([])
 const workspace = shallowRef<RailDesignWorkspace>()
 const draft = shallowRef<RailDesignData>()
-const tab = ref<typeof tabs[number][0]>('rules')
+const tab = ref<typeof tabs[number][0]>('left')
 const auxiliaryId = ref('')
+const selectedPointId = ref('')
+const selectedFeature = shallowRef<{ title: string; kind: string; from?: string; to?: string }>()
+const drilldown = shallowRef<RailDesignStatisticRow>()
+const engineering = shallowRef<RailDesignEngineeringPreview>()
+const projectionError = ref('')
 const createOpen = ref(false)
 const projectName = ref('')
 const projectPreset = ref<RailDesignPreset>('custom')
@@ -71,12 +78,28 @@ const dirty = computed(() => Boolean(draft.value && sourceData.value && draft.va
 const side = computed<RailDesignSide | undefined>(() => tab.value === 'left' || tab.value === 'right' ? tab.value : undefined)
 const alignment = computed(() => side.value && draft.value?.[side.value])
 const selectedAuxiliary = computed(() => draft.value?.auxiliary.find(item => item.id === auxiliaryId.value))
+const selectedPoint = computed(() => draft.value?.points.find(item => item.id === selectedPointId.value))
+const drilledPoints = computed(() => {
+  const ids = new Set(drilldown.value?.point_ids)
+  return draft.value?.points.filter(point => ids.has(point.id)) || []
+})
+const projectedGroups = [
+  ['by_line', '线路统计'], ['by_owner', '归属站点统计'], ['by_interval', '区间点位统计'], ['by_direction', '方向统计'],
+  ['by_region', '区域统计'], ['by_auxiliary', '辅助线路统计'],
+] as const
+const regions = computed(() => (draft.value?.regions || []).map(region => ({ value: region.id, label: region.name })))
+const sourceReviewPoints = computed(() => draft.value?.points.filter(point => point.uncertain || point.source_sheet) || [])
+const batchPointFields = computed(() => engineeringPointFields(stations.value, false, organizationIntervals.value, intervalLabel)
+  .filter(field => ['owner_station_id', 'interval_id', 'locked', 'active', 'remark'].includes(field.key)))
 
 const stations = computed(() => (draft.value?.stations || []).map(station => ({
   value: station.id, label: [station.code, station.name].filter(Boolean).join(' '),
 })))
 const organizationStations = computed(() => (infrastructure.value?.nodes || [])
   .filter(node => node.kind === 'station' && node.station?.enabled)
+  .map(node => ({ value: node.uid, label: [node.code, node.name].filter(Boolean).join(' ') })))
+const organizationConnections = computed(() => (infrastructure.value?.nodes || [])
+  .filter(node => ['station', 'depot', 'parking_yard'].includes(node.kind) && node.station?.enabled !== false)
   .map(node => ({ value: node.uid, label: [node.code, node.name].filter(Boolean).join(' ') })))
 const organizationIntervals = computed(() => {
   const sectionSets = new Map<string, Map<string, Infrastructure['nodes'][number]['sections'][number]>>()
@@ -101,9 +124,14 @@ const organizationIntervals = computed(() => {
     return [{ value, label: name || [up.start_station, up.end_station].filter(Boolean).join('—') || label('待确定') }]
   })
 })
-const mainlinePoints = computed(() => (draft.value?.points || [])
-  .filter(point => !point.auxiliary_id && point.side === side.value)
-  .sort((a, b) => (a.continuous_m ?? a.mileage_m ?? Infinity) - (b.continuous_m ?? b.mileage_m ?? Infinity)))
+const mainlinePoints = computed<RailDesignPoint[]>((previous) => {
+  const projection = side.value ? engineering.value?.alignments[side.value] : undefined
+  const positions = new Map(projection?.points.map(point => [point.id, point.position_m]))
+  const position = (point: RailDesignPoint) => positions.get(point.id) ?? point.continuous_m ?? point.mileage_m ?? Infinity
+  const rows = (draft.value?.points || []).filter(point => !point.auxiliary_id && point.side === side.value)
+    .sort((a, b) => position(a) - position(b))
+  return previous?.length === rows.length && previous.every((row, index) => row === rows[index]) ? previous : rows
+})
 const auxiliaryPoints = computed(() => (draft.value?.points || []).filter(point => point.auxiliary_id === auxiliaryId.value))
 const points = computed(() => (draft.value?.points || []).filter(point => point.active !== false))
 const workbookIdentity = computed(() => draft.value?.rules.source_workbook_identity)
@@ -176,6 +204,8 @@ function normalizeData(data: RailDesignData): RailDesignData {
   }
   return {
     ...data,
+    regions: data.regions || [],
+    chainage_segments: data.chainage_segments || [],
     rules: { ...data.rules, variants: data.rules.variants || [] },
     left: normalizeAlignment(data.left, 'left'),
     right: normalizeAlignment(data.right, 'right'),
@@ -191,6 +221,9 @@ function setWorkspace(value: RailDesignWorkspace): void {
   validation.value = []
   publication.value = undefined
   workbook.value = undefined
+  selectedPointId.value = ''
+  selectedFeature.value = undefined
+  drilldown.value = undefined
   auxiliaryId.value = ''
   if (projects.value.some(item => item.id === value.project.id)) {
     projects.value = projects.value.map(item => item.id === value.project.id ? value.project : item)
@@ -288,7 +321,16 @@ async function switchWorkspace(event: Event, byVersion = false): Promise<void> {
   const select = event.target as HTMLSelectElement
   const id = select.value
   select.value = (byVersion ? workspace.value?.version.id : workspace.value?.project.id) || ''
-  if (!id || !await mayLeave()) return
+  if (!id || (byVersion && id === workspace.value?.version.id)) return
+  await openWorkspace(id, byVersion)
+}
+
+async function openVersion(id: string): Promise<void> {
+  if (id !== workspace.value?.version.id) await openWorkspace(id, true)
+}
+
+async function openWorkspace(id: string, byVersion: boolean): Promise<void> {
+  if (!await mayLeave()) return
   const site = siteId.value
   const projectId = byVersion ? workspace.value?.project.id : id
   if (!projectId) return
@@ -322,7 +364,7 @@ async function createProject(): Promise<void> {
     projectName.value = ''
     projectPreset.value = 'custom'
     createOpen.value = false
-    tab.value = 'rules'
+    tab.value = 'left'
   })
 }
 
@@ -333,6 +375,17 @@ async function createVersion(): Promise<void> {
     const value = await cloneRailDesignVersion(target)
     if (target.siteId === siteId.value) setWorkspace(value)
   })
+}
+
+async function restoreArchivedVersion(): Promise<void> {
+  if (workspace.value?.version.status !== 'archived') return
+  try {
+    await ElMessageBox.confirm(label('将该历史版本复制成新草稿，确认发布后生效。'), label('恢复为新草稿'))
+  } catch {
+    return
+  }
+  await createVersion()
+  if (workspace.value?.version.status !== 'archived') tab.value = 'review'
 }
 
 async function saveDraft(): Promise<void> {
@@ -350,13 +403,14 @@ async function saveDraft(): Promise<void> {
   })
 }
 
-async function generatePreview(): Promise<void> {
+async function generatePreview(auxiliaryId?: string): Promise<void> {
   const target = address.value
   const current = workspace.value?.version
   const data = draft.value
   if (!target || !current || !data || !editable.value) return
   await run(async () => {
-    const preview = await previewRailDesignGeneration(target, current.revision, data)
+    const preview = auxiliaryId ? await previewRailDesignGeneration(target, current.revision, data, auxiliaryId)
+      : await previewRailDesignGeneration(target, current.revision, data)
     if (target.siteId !== siteId.value) return
     generation.value = preview
     validation.value = preview.issues
@@ -454,6 +508,15 @@ function chainageRow(): RailDesignChainage {
   return { side: 'left', before_m: 0, after_m: 0 }
 }
 
+function chainageSegmentRow(): RailDesignChainageSegment {
+  const left = draft.value?.chainage_segments?.filter(item => item.side === 'left') || []
+  return { id: crypto.randomUUID(), side: 'left', number: Math.max(0, ...left.map(item => item.number)) + 1, start_m: 0, end_m: 0 }
+}
+
+function regionRow(): RailDesignRegion {
+  return { id: crypto.randomUUID(), name: '', type: 'other' }
+}
+
 function auxiliaryRow() {
   return { id: crypto.randomUUID(), name: '', type: '' }
 }
@@ -470,25 +533,86 @@ function pointRow(): RailDesignPoint {
 }
 
 function preparePoint(row: RailDesignPoint, original: RailDesignPoint | undefined): RailDesignPoint {
+  const changedInterval = row.interval_id !== (original?.interval_id || '')
   return {
     ...row,
     source: 'manual',
     mileage_m: row.mileage_m ?? null,
     continuous_m: row.mileage_m === original?.mileage_m && row.chainage_segment === original?.chainage_segment
       ? row.continuous_m : null,
+    ...(changedInterval ? {
+      interval_source: row.interval_id ? 'manual' : 'unassigned_manual', from_station_id: '', to_station_id: '',
+    } : {}),
   }
 }
 
 function updatePoints(replaced: readonly RailDesignPoint[], inserted: RailDesignPoint[]): void {
-  updateData('points', [...(draft.value?.points || []).filter(point => !replaced.includes(point)), ...inserted])
+  const targets = new Set(replaced.map(point => point.id))
+  const updated = new Map(inserted.map(point => [point.id, point]))
+  const result = (draft.value?.points || []).flatMap(point => {
+    if (!targets.has(point.id)) return [point]
+    const revision = updated.get(point.id)
+    updated.delete(point.id)
+    return revision ? [revision] : []
+  })
+  updateData('points', [...result, ...updated.values()])
 }
 
 function updateAuxiliary(lines: RailDesignData['auxiliary']): void {
   const ids = new Set(lines.map(line => line.id))
+  if (draft.value?.points.some(point => point.auxiliary_id && !ids.has(point.auxiliary_id))) {
+    error.value = label('辅助线路下仍有 AP 点位，无法移除')
+    return
+  }
   updateData('auxiliary', lines)
-  updateData('points', (draft.value?.points || []).filter(point => !point.auxiliary_id || ids.has(point.auxiliary_id)))
   if (!ids.has(auxiliaryId.value)) auxiliaryId.value = lines[0]?.id || ''
 }
+
+function updateRegions(items: RailDesignRegion[]): void {
+  const ids = new Set(items.map(item => item.id))
+  if (draft.value?.auxiliary.some(line => line.region_id && !ids.has(line.region_id))) {
+    error.value = label('区域下仍有辅助线路，无法移除')
+    return
+  }
+  updateData('regions', items)
+}
+
+function inspectPoint(point: RailDesignPoint): void {
+  selectedFeature.value = undefined
+  selectedPointId.value = point.id
+}
+
+function inspectFeature(feature: NonNullable<typeof selectedFeature.value>): void {
+  selectedPointId.value = ''
+  selectedFeature.value = feature
+}
+
+function navigate(next: typeof tab.value): void {
+  tab.value = next
+  selectedPointId.value = ''
+  selectedFeature.value = undefined
+}
+
+function updateAuxiliaryRule(key: 'min_spacing_m' | 'target_spacing_m' | 'max_spacing_m', value: number | undefined): void {
+  updateData('auxiliary', (draft.value?.auxiliary || []).map(line => line.id === auxiliaryId.value
+    ? { ...line, rules: { ...line.rules, [key]: value } } : line))
+}
+
+watch([address, draft], ([target, data], _, onCleanup) => {
+  engineering.value = undefined
+  projectionError.value = ''
+  if (!target || !data) return
+  const controller = new AbortController()
+  const timer = window.setTimeout(async () => {
+    try {
+      const result = await previewRailDesignEngineering(target, data, controller.signal)
+      if (!controller.signal.aborted) engineering.value = result
+    } catch (reason) {
+      if (!controller.signal.aborted) projectionError.value = reason instanceof Error ? reason.message : String(reason)
+    }
+  }, 250)
+  onCleanup(() => { window.clearTimeout(timer); controller.abort() })
+})
 
 watch(siteId, loadProjects, { immediate: true })
 onMounted(() => {
@@ -524,21 +648,21 @@ onBeforeRouteLeave(mayLeave)
     <div v-else v-loading="loading" class="design-content">
       <el-empty v-if="!workspace || !draft" :description="label('当前局点暂无设计项目')" />
       <template v-else>
-        <section v-if="workbookIdentity" class="design-source" :aria-label="label('来源设计资料')">
-          <div class="design-source-title">
-            <h3>{{ workspace.project.name }}</h3>
-            <p v-if="workbookIdentity.full_name">{{ workbookIdentity.full_name }}</p>
-          </div>
+        <details v-if="workbookIdentity" class="design-source" :aria-label="label('来源设计资料')">
+          <summary class="design-source-title">
+            <strong>{{ workspace.project.name }}</strong>
+            <span v-if="workbookIdentity.source_version">{{ workbookIdentity.source_version }}</span>
+          </summary>
+          <p v-if="workbookIdentity.full_name">{{ workbookIdentity.full_name }}</p>
           <dl class="design-source-summary">
             <div v-if="workbookIdentity.source_version"><dt>{{ label('来源设计版本') }}</dt><dd>{{ workbookIdentity.source_version }}</dd></div>
             <div v-if="workbookIdentity.source_date"><dt>{{ label('原始文件日期') }}</dt><dd>{{ workbookIdentity.source_date }}</dd></div>
             <div v-if="workbookIdentity.source_status"><dt>{{ label('原始文件状态') }}</dt><dd>{{ label(workbookIdentity.source_status) }}</dd></div>
           </dl>
-          <details v-if="sourceFields.length" class="design-source-details">
-            <summary>{{ label('来源文件明细') }}</summary>
-            <dl><template v-for="[key, value] in sourceFields" :key="key"><dt>{{ label(key) }}</dt><dd>{{ value }}</dd></template></dl>
-          </details>
-        </section>
+          <dl v-if="sourceFields.length" class="design-source-details">
+            <template v-for="[key, value] in sourceFields" :key="key"><dt>{{ label(key) }}</dt><dd>{{ value }}</dd></template>
+          </dl>
+        </details>
         <div class="design-toolbar">
           <label>
             {{ label('设计版本') }}
@@ -546,9 +670,10 @@ onBeforeRouteLeave(mayLeave)
               <option v-for="version in workspace.versions" :key="version.id" :value="version.id">V{{ version.number }} · {{ label(statusNames[version.status]) }}</option>
             </select>
           </label>
-          <el-button v-if="isFeatureVisible(writeFeature)" :disabled="busy || !isFeatureEnabled(writeFeature)" @click="createVersion">{{ label('新建草稿') }}</el-button>
+          <el-button v-if="isFeatureVisible(writeFeature) && workspace.version.status !== 'archived'" :disabled="busy || !isFeatureEnabled(writeFeature)" @click="createVersion">{{ label('新建草稿') }}</el-button>
+          <el-button v-if="isFeatureVisible(writeFeature) && workspace.version.status === 'archived'" :disabled="busy || !isFeatureEnabled(writeFeature)" @click="restoreArchivedVersion">{{ label('恢复为新草稿') }}</el-button>
           <template v-if="workspace.version.status === 'draft' && isFeatureVisible(writeFeature)">
-            <el-button :disabled="!editable" @click="generatePreview">{{ label('预览自动布点') }}</el-button>
+            <el-button :disabled="!editable" @click="generatePreview()">{{ label('预览自动布点') }}</el-button>
             <input ref="fileInput" type="file" accept=".xlsx" hidden @change="previewWorkbook">
             <el-button :disabled="!editable" @click="fileInput?.click()">{{ label('导入 Excel') }}</el-button>
             <el-button :disabled="!editable || dirty" @click="publishPreview">{{ label('发布预览') }}</el-button>
@@ -557,9 +682,11 @@ onBeforeRouteLeave(mayLeave)
           </template>
           <el-button :disabled="busy || dirty || hasActiveExportAction(exportAction)" :title="dirty ? label('请先保存草稿再导出') : undefined" @click="exportWorkbook">{{ label('导出 Excel') }}</el-button>
         </div>
-        <el-tabs v-model="tab" class="design-tabs">
-          <el-tab-pane v-for="[key, name] in tabs" :key="key" :label="label(name)" :name="key" />
-        </el-tabs>
+        <div class="engineering-workbench">
+          <nav class="engineering-navigation" :aria-label="label('工程工作区')">
+            <button v-for="[key, name] in tabs" :key="key" type="button" :aria-current="tab === key ? 'page' : undefined"
+              @click="navigate(key)">{{ label(name) }}</button>
+          </nav>
         <main class="design-body">
           <template v-if="tab === 'rules'">
             <div class="design-metrics">
@@ -603,6 +730,9 @@ onBeforeRouteLeave(mayLeave)
               :new-row="stationRow" ordered @change="updateData('stations', $event)" />
           </template>
           <template v-else-if="side && alignment">
+            <RailApDesignAxis :side="side" :prefix="alignment.chainage_prefix" :projection="engineering?.alignments[side]"
+              :points="mainlinePoints" :selected-id="selectedPointId" @point="inspectPoint" @feature="inspectFeature" />
+            <p v-if="projectionError" class="design-notice" role="status">{{ projectionError }}</p>
             <div class="design-form">
               <label>
                 {{ label('线路方向') }}
@@ -615,6 +745,14 @@ onBeforeRouteLeave(mayLeave)
                 <input :value="alignment.prefix" :readonly="!editable" @input="updateAlignment('prefix', ($event.target as HTMLInputElement).value)">
               </label>
               <label>
+                {{ label('小里程端点名称') }}
+                <input :value="alignment.low_endpoint_name" :readonly="!editable" @input="updateAlignment('low_endpoint_name', ($event.target as HTMLInputElement).value)">
+              </label>
+              <label>
+                {{ label('大里程端点名称') }}
+                <input :value="alignment.high_endpoint_name" :readonly="!editable" @input="updateAlignment('high_endpoint_name', ($event.target as HTMLInputElement).value)">
+              </label>
+              <label>
                 {{ label('起点里程（m）') }}
                 <input v-if="editable" type="number" step="any" :value="alignment.start_m" @input="updateAlignment('start_m', editNumber($event))">
                 <output v-else>{{ formatRailChainage(alignment.start_m, { side, prefix: alignment.chainage_prefix }) || '—' }}</output>
@@ -624,18 +762,12 @@ onBeforeRouteLeave(mayLeave)
                 <input v-if="editable" type="number" step="any" :value="alignment.end_m" @input="updateAlignment('end_m', editNumber($event))">
                 <output v-else>{{ formatRailChainage(alignment.end_m, { side, prefix: alignment.chainage_prefix }) || '—' }}</output>
               </label>
-              <label>
-                {{ label('起点长短链分段') }}
-                <input type="number" min="0" :value="alignment.start_segment" :readonly="!editable" @input="updateAlignment('start_segment', editNumber($event))">
-              </label>
-              <label>
-                {{ label('终点长短链分段') }}
-                <input type="number" min="0" :value="alignment.end_segment" :readonly="!editable" @input="updateAlignment('end_segment', editNumber($event))">
-              </label>
             </div>
             <RailApDesignRecordTable :key="`${side}-points`" :table-id="`ap-design-${side}-points`" :title="label('AP 点位')"
-              :rows="mainlinePoints" :fields="pointFields(stations, false, organizationIntervals, intervalLabel)" :editable="editable"
-              :new-row="pointRow" :prepare-row="preparePoint" @change="updatePoints(mainlinePoints, $event)" />
+              :rows="mainlinePoints" :fields="engineeringPointFields(stations, false, organizationIntervals, intervalLabel)" :editable="editable"
+              :row-key="point => point.id"
+              :batch-fields="batchPointFields"
+              :new-row="pointRow" :prepare-row="preparePoint" @select="inspectPoint" @change="updatePoints(mainlinePoints, $event)" />
             <RailApDesignRecordTable :key="`${side}-curves`" :table-id="`ap-design-${side}-curves`" :title="label('曲线')"
               :rows="alignment.curves" :fields="curveFields(side, alignment.chainage_prefix)" :editable="editable"
               :new-row="() => ({ start_m: 0, end_m: 0, radius_m: 0 })" @change="updateAlignment('curves', $event)" />
@@ -646,12 +778,20 @@ onBeforeRouteLeave(mayLeave)
               :rows="alignment.ownership_boundaries" :fields="boundaryFields(stations, side, alignment.chainage_prefix)" :editable="editable"
               :new-row="() => ({ from_station_id: '', to_station_id: '', mileage_m: 0 })" @change="updateAlignment('ownership_boundaries', $event)" />
           </template>
-          <RailApDesignRecordTable v-else-if="tab === 'chainages'" table-id="ap-design-chainages" :title="label('长短链')"
-            :rows="draft.chainages" :fields="chainageFields()" :editable="editable"
-            :new-row="chainageRow" ordered @change="updateData('chainages', $event)" />
+          <template v-else-if="tab === 'chainages'">
+            <RailApDesignRecordTable table-id="ap-design-chainage-segments" :title="label('连续里程分段')"
+              :rows="draft.chainage_segments || []" :fields="chainageSegmentFields()" :editable="editable"
+              :new-row="chainageSegmentRow" ordered @change="updateData('chainage_segments', $event)" />
+            <RailApDesignRecordTable table-id="ap-design-chainages" :title="label('长短链')"
+              :rows="draft.chainages" :fields="chainageFields()" :editable="editable"
+              :new-row="chainageRow" ordered @change="updateData('chainages', $event)" />
+          </template>
+          <RailApDesignRecordTable v-else-if="tab === 'regions'" table-id="ap-design-regions" :title="label('区域')"
+            :rows="draft.regions || []" :fields="regionFields(organizationStations)" :editable="editable"
+            :new-row="regionRow" @change="updateRegions" />
           <template v-else-if="tab === 'auxiliary'">
             <RailApDesignRecordTable table-id="ap-design-auxiliary" :title="label('辅助线路')"
-              :rows="draft.auxiliary" :fields="auxiliaryFields()" :editable="editable"
+              :rows="draft.auxiliary" :fields="auxiliaryFields(regions, organizationConnections)" :editable="editable"
               :new-row="auxiliaryRow"
               @select="auxiliaryId = $event.id" @change="updateAuxiliary" />
             <label v-if="draft.auxiliary.length" class="design-auxiliary-select">
@@ -661,16 +801,41 @@ onBeforeRouteLeave(mayLeave)
                 <option v-for="line in draft.auxiliary" :key="line.id" :value="line.id">{{ line.name }}</option>
               </select>
             </label>
+            <RailApDesignAxis v-if="selectedAuxiliary" :key="`axis-${selectedAuxiliary.id}`" :prefix="selectedAuxiliary.chainage_prefix"
+              :local="selectedAuxiliary.positioning === 'local'" :projection="engineering?.aux_alignments?.[selectedAuxiliary.id]"
+              :points="auxiliaryPoints" :selected-id="selectedPointId" @point="inspectPoint" @feature="inspectFeature" />
+            <div v-if="selectedAuxiliary" class="design-form" :aria-label="label('辅助线路间距规则')">
+              <label v-for="field in spacingFields()" :key="field.key">
+                {{ field.label }}
+                <input type="number" min="0" step="any" :readonly="!editable" :value="selectedAuxiliary.rules?.[field.key]"
+                  @input="updateAuxiliaryRule(field.key, editNumber($event))">
+              </label>
+              <el-button v-if="editable" @click="generatePreview(selectedAuxiliary.id)">{{ label('预览辅助线路布点') }}</el-button>
+            </div>
             <RailApDesignRecordTable v-if="selectedAuxiliary" :key="selectedAuxiliary.id"
               table-id="ap-design-auxiliary-points" :title="label('AP 点位')"
-              :rows="auxiliaryPoints" :fields="pointFields(stations, true)" :editable="editable" :new-row="pointRow"
-              :prepare-row="preparePoint" @change="updatePoints(auxiliaryPoints, $event)" />
+              :rows="auxiliaryPoints" :fields="engineeringPointFields(stations, true)" :editable="editable" :new-row="pointRow"
+              :row-key="point => point.id"
+              :batch-fields="batchPointFields.filter(field => field.key !== 'interval_id')"
+              :prepare-row="preparePoint" @select="inspectPoint" @change="updatePoints(auxiliaryPoints, $event)" />
           </template>
-          <template v-else>
+          <template v-else-if="tab === 'statistics'">
             <div class="design-metrics">
               <span v-for="metric in metrics" :key="metric.title">{{ label(metric.title) }} <strong>{{ metric.value }}</strong></span>
+              <span v-if="engineering">{{ label('正式车站') }} <strong>{{ engineering.statistics.station_count }}</strong></span>
+              <span v-if="engineering">{{ label('区域') }} <strong>{{ engineering.statistics.region_count }}</strong></span>
+              <span v-if="engineering">{{ label('辅助线路') }} <strong>{{ engineering.statistics.auxiliary_count }}</strong></span>
+              <span v-if="engineering">{{ label('待确定') }} <strong>{{ engineering.statistics.pending }}</strong></span>
             </div>
-            <div class="design-summary">
+            <p v-if="projectionError" class="design-notice" role="status">{{ projectionError }}</p>
+            <div v-if="engineering" class="design-summary">
+              <section v-for="[key, name] in projectedGroups" :key="key">
+                <h3>{{ label(name) }}</h3>
+                <button v-for="row in engineering.statistics[key]" :key="row.id" type="button" class="engineering-statistic"
+                  @click="drilldown = row"><span>{{ label(row.name) }}</span><strong>{{ row.count }}</strong></button>
+              </section>
+            </div>
+            <div v-else class="design-summary">
               <section>
                 <h3>{{ label('归属站点统计') }}</h3>
                 <dl><template v-for="[name, count] in summaryByOwner" :key="name"><dt>{{ name }}</dt><dd>{{ count }}</dd></template></dl>
@@ -680,12 +845,71 @@ onBeforeRouteLeave(mayLeave)
                 <dl><template v-for="[name, count] in summaryByInterval" :key="name"><dt>{{ name }}</dt><dd>{{ count }}</dd></template></dl>
               </section>
             </div>
-            <ul v-if="validation.length" class="design-issues"><li v-for="(issue, index) in validation" :key="index">{{ issueLabel(issue) }}</li></ul>
+          </template>
+          <template v-else>
+            <ul v-if="validation.length || engineering?.issues.length" class="design-issues">
+              <li v-for="(issue, index) in [...(engineering?.issues || []), ...validation]" :key="index">
+                <button v-if="issue.point_id" type="button" class="engineering-issue" @click="selectedFeature = undefined; selectedPointId = issue.point_id">{{ issueLabel(issue) }}</button>
+                <template v-else>{{ issueLabel(issue) }}</template>
+              </li>
+            </ul>
+            <p v-if="projectionError" class="design-notice" role="status">{{ projectionError }}</p>
+            <RailApDesignRecordTable table-id="ap-design-source-review" :title="label('来源与待确认点位')"
+              :rows="sourceReviewPoints" :fields="pointFields(stations, false, organizationIntervals, intervalLabel)"
+              :editable="false" @select="inspectPoint" />
+            <section class="design-versions" :aria-label="label('设计版本')">
+              <h3>{{ label('设计版本') }}</h3>
+              <button v-for="version in workspace.versions" :key="version.id" type="button"
+                :aria-current="version.id === workspace.version.id ? 'true' : undefined" @click="openVersion(version.id)">
+                V{{ version.number }} · {{ label(statusNames[version.status]) }}
+              </button>
+            </section>
           </template>
         </main>
+        <aside v-if="selectedPoint || selectedFeature" class="engineering-inspector" :aria-label="label('工程属性')">
+          <header><h3>{{ label('工程属性') }}</h3>
+            <button type="button" :aria-label="label('关闭属性')" @click="selectedPointId = ''; selectedFeature = undefined">×</button>
+          </header>
+          <template v-if="selectedPoint">
+            <strong>{{ selectedPoint.code }}</strong>
+            <dl>
+              <dt>{{ label('工程公里标（m）') }}</dt><dd>{{ formatRailDesignChainage(selectedPoint) || '—' }}</dd>
+              <dt>{{ label('距上个 AP（m）') }}</dt><dd>{{ displayPreviousApDistance(selectedPoint) || '—' }}</dd>
+              <dt>{{ label('归属车站') }}</dt><dd>{{ stationNames.get(selectedPoint.owner_station_id) || label('待确定') }}</dd>
+              <dt>{{ label('物理区间') }}</dt><dd>{{ intervalLabel(selectedPoint) }}</dd>
+              <template v-if="selectedPoint.uncertain">
+                <dt>{{ label('来源确认状态') }}</dt><dd>{{ label('待现场确认') }}</dd>
+              </template>
+              <template v-if="selectedPoint.source_sheet">
+                <dt>{{ label('来源工作表') }}</dt><dd>{{ selectedPoint.source_sheet }} · {{ selectedPoint.source_row ?? '—' }}</dd>
+              </template>
+              <template v-if="selectedPoint.remark"><dt>{{ label('备注') }}</dt><dd>{{ selectedPoint.remark }}</dd></template>
+            </dl>
+          </template>
+          <template v-else-if="selectedFeature">
+            <strong>{{ selectedFeature.title }}</strong>
+            <p>{{ selectedFeature.kind }} {{ selectedFeature.from }} {{ selectedFeature.to }}</p>
+          </template>
+        </aside>
+        </div>
       </template>
     </div>
 
+    <el-dialog :model-value="Boolean(drilldown)" :title="drilldown?.name" width="min(1100px, 94vw)" @update:model-value="drilldown = undefined">
+      <template v-if="drilldown">
+        <div v-if="drilldown.length_m != null || drilldown.pending != null" class="design-metrics">
+          <span>{{ label('线路长度（m）') }} <strong>{{ drilldown.length_m ?? '—' }}</strong></span>
+          <span>{{ label('平均间距（m）') }} <strong>{{ drilldown.average_spacing_m ?? '—' }}</strong></span>
+          <span>{{ label('最小间距（m）') }} <strong>{{ drilldown.min_spacing_m ?? '—' }}</strong></span>
+          <span>{{ label('最大间距（m）') }} <strong>{{ drilldown.max_spacing_m ?? '—' }}</strong></span>
+          <span>{{ label('超限') }} <strong>{{ drilldown.exceeded ?? 0 }}</strong></span>
+          <span>{{ label('待确定') }} <strong>{{ drilldown.pending ?? 0 }}</strong></span>
+        </div>
+        <RailApDesignRecordTable table-id="ap-design-statistic-drilldown" :title="label('AP 点位')"
+          :rows="drilledPoints" :fields="engineeringPointFields(stations, false, organizationIntervals, intervalLabel)"
+          :editable="false" @select="inspectPoint($event); drilldown = undefined" />
+      </template>
+    </el-dialog>
     <el-dialog v-model="createOpen" :title="label('新建项目')" width="min(440px, 90vw)">
       <form class="design-dialog" @submit.prevent="createProject">
         <label>{{ label('项目名称') }} <input v-model="projectName" maxlength="120" required></label>
@@ -710,6 +934,10 @@ onBeforeRouteLeave(mayLeave)
             <ul><li v-for="point in publication[key]" :key="point.id">{{ point.code }}</li></ul>
           </section>
         </div>
+        <section v-if="publication.engineering_changes?.length">
+          <h3>{{ label('工程资料变更') }}</h3>
+          <ul><li v-for="change in publication.engineering_changes" :key="change">{{ label(change) }}</li></ul>
+        </section>
       </template>
       <template #footer><el-button @click="publication = undefined">{{ label('取消') }}</el-button><el-button type="primary" :disabled="!editable || dirty" @click="publish">{{ label('确认发布') }}</el-button></template>
     </el-dialog>
@@ -736,24 +964,44 @@ onBeforeRouteLeave(mayLeave)
 .design-header { justify-content: space-between; }
 .design-header h2 { margin: 0; font-size: 22px; }
 .design-content { min-height: 0; flex: 1; display: flex; flex-direction: column; overflow: hidden; }
-.design-source { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 7px 18px; padding: 9px 12px; border: 1px solid var(--nc-border); border-radius: 6px; }
-.design-source-title h3, .design-source-title p { margin: 0; overflow-wrap: anywhere; }
-.design-source-title h3 { font-size: 17px; }
-.design-source-title p { color: var(--nc-text-secondary); font-size: 12px; }
+.design-source { padding: 7px 12px; border: 1px solid var(--nc-border); border-radius: 6px; }
+.design-source-title { cursor: pointer; }
+.design-source-title strong { font-size: 15px; }
+.design-source-title span, .design-source > p { color: var(--nc-text-secondary); font-size: 12px; }
+.design-source-title span { margin-inline-start: 9px; }
+.design-source > p { margin: 7px 0; overflow-wrap: anywhere; }
 .design-source-summary { display: flex; flex-wrap: wrap; gap: 6px 16px; }
 .design-source-summary div { display: grid; gap: 2px; }
 .design-source dl { margin: 0; font-size: 12px; }
 .design-source dt { color: var(--nc-text-secondary); }
 .design-source dd { margin: 0; overflow-wrap: anywhere; }
-.design-source-details { grid-column: 1 / -1; color: var(--nc-text-secondary); font-size: 12px; }
-.design-source-details summary { width: fit-content; cursor: pointer; }
-.design-source-details dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 12px; padding-top: 6px; max-height: 85px; overflow: auto; }
+.design-source-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 12px; padding-top: 6px; max-height: 85px; overflow: auto; }
 .design-toolbar { padding: 8px 0; }
 .design-toolbar label, .design-projects label, .design-auxiliary-select { display: flex; align-items: center; gap: 7px; color: var(--nc-text-secondary); font-size: 12px; }
 .design-body { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; padding: 0 2px 6px; }
 .design-body > * { flex: 0 0 auto; }
-.design-tabs :deep(.el-tabs__header) { margin: 0 0 8px; }
-.design-tabs :deep(.el-tabs__content) { display: none; }
+.engineering-workbench { display: grid; grid-template-columns: 140px minmax(0, 1fr) auto; gap: 12px; min-height: 0; flex: 1; }
+.engineering-navigation, .engineering-inspector { min-height: 0; overflow: auto; border: 1px solid var(--nc-border); border-radius: 6px; background: var(--nc-bg-panel); }
+.engineering-navigation { display: grid; align-content: start; padding: 5px; gap: 2px; }
+.engineering-navigation button, .engineering-statistic, .design-versions button, .engineering-inspector header button {
+  border: 0; padding: 8px; text-align: left; color: var(--nc-text-primary); background: transparent; cursor: pointer; border-radius: 4px;
+}
+.engineering-navigation button:hover, .engineering-navigation button[aria-current], .engineering-statistic:hover, .design-versions button[aria-current] {
+  color: var(--el-color-primary); background: var(--el-color-primary-light-9);
+}
+.engineering-inspector { width: 240px; padding: 8px 12px; box-sizing: border-box; }
+.engineering-inspector header { display: flex; align-items: center; justify-content: space-between; }
+.engineering-inspector h3, .design-versions h3 { margin: 0 0 6px; font-size: 13px; }
+.engineering-inspector dl { display: grid; gap: 5px; margin: 10px 0; }
+.engineering-inspector dt { color: var(--nc-text-secondary); font-size: 12px; }
+.engineering-inspector dd { margin: 0 0 5px; overflow-wrap: anywhere; }
+.engineering-statistic { display: flex; justify-content: space-between; width: 100%; gap: 10px; }
+.engineering-issue { display: inline; border: 0; padding: 2px; color: inherit; background: transparent; text-align: left; text-decoration: underline; cursor: pointer; }
+.design-versions { padding: 8px; border: 1px solid var(--nc-border); border-radius: 6px; }
+@media (max-width: 1050px) {
+  .engineering-workbench { grid-template-columns: 115px minmax(0, 1fr); position: relative; }
+  .engineering-inspector { position: absolute; z-index: 4; inset: 0 0 auto auto; max-height: 100%; }
+}
 .design-notice, .design-dirty { margin: 0; color: var(--nc-text-secondary); font-size: 12px; }
 .design-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 10px 14px; padding: 12px; border: 1px solid var(--nc-border); border-radius: 6px; }
 .design-form label, .design-dialog label { display: grid; gap: 5px; font-size: 12px; }

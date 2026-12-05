@@ -9,6 +9,7 @@ from netconsole.core.site_identity import validate_site_name
 from netconsole.models.api.rail_ap_design import (
     DesignAssociationRequest,
     DesignData,
+    DesignGenerateRequest,
     DesignProjectCreate,
     DesignProjects,
     DesignPublish,
@@ -107,11 +108,18 @@ class RailApDesignApplicationService:
     def save(self, site_id: str, project_id: str, version_id: str, payload: DesignSave):
         return self._repository(site_id, write=True).save(project_id, version_id, payload.revision, payload.data)
 
-    def generate_preview(self, site_id: str, project_id: str, version_id: str, payload: DesignSave):
+    def generate_preview(self, site_id: str, project_id: str, version_id: str, payload: DesignGenerateRequest):
         from netconsole.services.rail_transit.ap_design_calculation import calculate_design
 
         self._repository(site_id).check_draft(project_id, version_id, payload.revision)
-        return calculate_design(payload.data.model_dump(), scope=project_id)
+        return calculate_design(payload.data.model_dump(), scope=project_id, auxiliary_id=payload.auxiliary_id)
+
+    def engineering_preview(self, site_id: str, project_id: str, version_id: str, data: DesignData, interval_labels=None):
+        from netconsole.services.rail_transit.ap_design_engineering import engineering_preview
+
+        self._repository(site_id).check_version(project_id, version_id)
+        point_labels = interval_labels().workspace(data) if interval_labels else None
+        return engineering_preview(data.model_dump(), project_id, point_labels)
 
     def publish_preview(self, site_id: str, project_id: str, version_id: str, revision: int):
         return self._repository(site_id).publish_preview(project_id, version_id, revision)

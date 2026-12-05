@@ -1,5 +1,5 @@
 <script setup lang="ts" generic="Row extends object">
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, ref, shallowRef, toRaw, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import NcDataTable from '../table/NcDataTable.vue'
 import type { NcTableColumn } from '../table/NcTableColumn'
@@ -14,14 +14,18 @@ const props = defineProps<{
   newRow?: () => Row
   prepareRow?: (row: Row, original: Row | undefined) => Row
   ordered?: boolean
+  batchFields?: readonly DesignField<Row>[]
+  rowKey?: (row: Row) => string
 }>()
 const emit = defineEmits<{ change: [rows: Row[]]; select: [row: Row] }>()
 
 const query = ref('')
 const editing = ref(false)
-const editIndex = ref(-1)
+const originalRecord = shallowRef<Row>()
 const record = shallowRef<Row>()
 const selected = shallowRef<Row[]>([])
+const batchOpen = ref(false)
+const batchRecord = shallowRef<Record<string, unknown>>({})
 const page = ref(1)
 const pageSize = 100
 
@@ -33,6 +37,7 @@ function displayValue(row: Row, field: DesignField<Row>): unknown {
 }
 
 const highlightedFields = computed(() => props.fields.filter(field => field.danger))
+const editorFields = computed(() => props.fields.filter(field => !field.hiddenEditor))
 
 const filtered = computed(() => {
   const needle = query.value.trim().toLocaleLowerCase()
@@ -52,38 +57,72 @@ const columns = computed<NcTableColumn<Row>[]>(() => {
   }))
   if (!props.editable) return fields
   return [
-    { key: 'selection', label: '', type: 'selection', width: 42, columnAttrs: { reserveSelection: false } },
+    { key: 'selection', label: '', type: 'selection', width: 42, columnAttrs: { reserveSelection: Boolean(props.rowKey) } },
     ...fields,
     { key: 'actions', label: designLabel('操作'), valueType: 'actions', minWidth: props.ordered ? 159 : 93 },
   ]
 })
 
+function rowIdentity(row: Row): string | Row {
+  return props.rowKey ? props.rowKey(row) : toRaw(row)
+}
+
+function rowIndex(row: Row): number {
+  const identity = rowIdentity(row)
+  return props.rows.findIndex(candidate => rowIdentity(candidate) === identity)
+}
+
 function edit(row?: Row): void {
   const value = row || props.newRow?.()
   if (!value) return
-  editIndex.value = row ? props.rows.indexOf(row) : -1
+  if (row && rowIndex(row) < 0) return
+  originalRecord.value = row
   record.value = { ...value }
   editing.value = true
 }
 
 function input(field: DesignField<Row>, event: Event): void {
-  const target = event.target as HTMLInputElement
   if (!record.value) return
-  let value: unknown = target.value
-  if (field.type === 'number') value = target.value === '' ? undefined : target.valueAsNumber
-  if (field.type === 'boolean') value = target.checked
+  record.value = { ...record.value, [field.key]: inputValue(field, event) }
+}
+
+function inputValue(field: DesignField<Row>, event: Event): unknown {
+  const target = event.target as HTMLInputElement
+  if (field.type === 'number') return target.value === '' ? undefined : target.valueAsNumber
+  if (field.type === 'boolean') return target.checked
   if (field.type === 'multiple') {
-    value = Array.from((event.target as HTMLSelectElement).selectedOptions, option => option.value)
+    return Array.from((event.target as HTMLSelectElement).selectedOptions, option => option.value)
   }
-  record.value = { ...record.value, [field.key]: value }
+  return target.value
+}
+
+function stageBatchField(field: DesignField<Row>, event: Event): void {
+  const target = event.target as HTMLInputElement
+  const next = { ...batchRecord.value }
+  if (target.value === '__keep__') delete next[field.key]
+  else next[field.key] = field.type === 'boolean' ? target.value === 'true' : inputValue(field, event)
+  batchRecord.value = next
+}
+
+function commitBatch(): void {
+  if (!props.editable || !Object.keys(batchRecord.value).length) return
+  const targets = new Set(selected.value.map(rowIdentity))
+  emit('change', props.rows.map(row => {
+    if (!targets.has(rowIdentity(row))) return row
+    const updated = { ...row, ...batchRecord.value }
+    return props.prepareRow ? props.prepareRow(updated, row) : updated
+  }))
+  batchOpen.value = false
 }
 
 function commitRow(): void {
   if (!record.value || !props.editable) return
   const rows = [...props.rows]
-  const updated = props.prepareRow ? props.prepareRow(record.value, props.rows[editIndex.value]) : record.value
-  if (editIndex.value < 0) rows.push(updated)
-  else rows[editIndex.value] = updated
+  const index = originalRecord.value ? rowIndex(originalRecord.value) : -1
+  if (originalRecord.value && index < 0) return
+  const updated = props.prepareRow ? props.prepareRow(record.value, rows[index]) : record.value
+  if (index < 0) rows.push(updated)
+  else rows[index] = updated
   emit('change', rows)
   editing.value = false
 }
@@ -96,12 +135,13 @@ async function removeRows(targets: readonly Row[]): Promise<void> {
     return
   }
   if (!props.editable) return
-  emit('change', props.rows.filter(row => !targets.includes(row)))
+  const remove = new Set(targets.map(rowIdentity))
+  emit('change', props.rows.filter(row => !remove.has(rowIdentity(row))))
   selected.value = []
 }
 
 function reorder(row: Row, offset: number): void {
-  const index = props.rows.indexOf(row)
+  const index = rowIndex(row)
   if (!props.editable || index < 0 || !props.rows[index + offset]) return
   const updated = [...props.rows]
   const [moved] = updated.splice(index, 1)
@@ -109,7 +149,14 @@ function reorder(row: Row, offset: number): void {
   emit('change', updated)
 }
 
-watch(() => props.rows, () => { selected.value = [] })
+watch(() => props.rows, rows => {
+  if (!props.rowKey) {
+    selected.value = []
+    return
+  }
+  const retained = new Set(selected.value.map(rowIdentity))
+  selected.value = rows.filter(row => retained.has(rowIdentity(row)))
+})
 watch(query, () => { page.value = 1 })
 watch(() => filtered.value.length, length => {
   page.value = Math.min(page.value, Math.max(1, Math.ceil(length / pageSize)))
@@ -123,6 +170,7 @@ watch(() => props.editable, editable => { if (!editable) editing.value = false }
       <h3>{{ title }}</h3>
       <el-input v-if="rows.length" v-model="query" type="search" clearable :aria-label="designLabel('筛选记录')" :placeholder="designLabel('筛选记录')" />
       <el-button v-if="editable && newRow" @click="edit()">{{ designLabel('新增') }}</el-button>
+      <el-button v-if="editable && selected.length && batchFields?.length" @click="batchRecord = {}; batchOpen = true">{{ designLabel('批量修改') }} ({{ selected.length }})</el-button>
       <el-button v-if="editable && selected.length" type="danger" plain @click="removeRows(selected)">{{ designLabel('批量移除') }} ({{ selected.length }})</el-button>
     </header>
     <NcDataTable
@@ -130,6 +178,7 @@ watch(() => props.editable, editable => { if (!editable) editing.value = false }
       route-key="/rail-transit/ap-design"
       :data="pageRows"
       :columns="columns"
+      :row-key="rowKey"
       :max-height="380"
       compact
       @selection-change="selected = $event"
@@ -143,16 +192,38 @@ watch(() => props.editable, editable => { if (!editable) editing.value = false }
         <el-button link type="primary" @click.stop="edit(row)">{{ designLabel('修改') }}</el-button>
         <el-button link type="danger" @click.stop="removeRows([row])">{{ designLabel('移除') }}</el-button>
         <template v-if="ordered && !query">
-          <el-button link :disabled="rows.indexOf(row) <= 0" :aria-label="designLabel('上移')" @click.stop="reorder(row, -1)">↑</el-button>
-          <el-button link :disabled="rows.indexOf(row) >= rows.length - 1" :aria-label="designLabel('下移')" @click.stop="reorder(row, 1)">↓</el-button>
+          <el-button link :disabled="rowIndex(row) <= 0" :aria-label="designLabel('上移')" @click.stop="reorder(row, -1)">↑</el-button>
+          <el-button link :disabled="rowIndex(row) >= rows.length - 1" :aria-label="designLabel('下移')" @click.stop="reorder(row, 1)">↓</el-button>
         </template>
       </template>
     </NcDataTable>
     <el-pagination v-if="filtered.length > pageSize" v-model:current-page="page" :page-size="pageSize"
-      :total="filtered.length" layout="total, prev, pager, next" @current-change="selected = []" />
+      :total="filtered.length" layout="total, prev, pager, next" @current-change="!rowKey && (selected = [])" />
+    <el-dialog v-model="batchOpen" :title="designLabel('批量修改')" width="min(620px, 92vw)" destroy-on-close>
+      <form class="design-record-form" @submit.prevent="commitBatch">
+        <label v-for="field in batchFields" :key="field.key">
+          <span>{{ field.label }}</span>
+          <select v-if="field.type === 'select'" @change="stageBatchField(field, $event)">
+            <option value="__keep__" selected>{{ designLabel('保持原值') }}</option>
+            <option value="">{{ designLabel('清空') }}</option>
+            <option v-for="option in field.options" :key="option.value" :value="option.value">{{ option.label }}</option>
+          </select>
+          <select v-else-if="field.type === 'boolean'" @change="stageBatchField(field, $event)">
+            <option value="__keep__" selected>{{ designLabel('保持原值') }}</option>
+            <option value="true">{{ designLabel('是') }}</option><option value="false">{{ designLabel('否') }}</option>
+          </select>
+          <input v-else :type="field.type || 'text'" :min="field.min" step="any"
+            @input="stageBatchField(field, $event)">
+        </label>
+        <footer>
+          <el-button @click="batchOpen = false">{{ designLabel('取消') }}</el-button>
+          <el-button type="primary" native-type="submit" :disabled="!Object.keys(batchRecord).length">{{ designLabel('应用到草稿') }}</el-button>
+        </footer>
+      </form>
+    </el-dialog>
     <el-dialog v-model="editing" :title="title" width="min(720px, 92vw)" destroy-on-close>
       <form v-if="record" class="design-record-form" @submit.prevent="commitRow">
-        <label v-for="field in fields" :key="field.key">
+        <label v-for="field in editorFields" :key="field.key">
           <span>{{ field.label }}</span>
           <select
             v-if="field.type === 'select' || field.type === 'multiple'"

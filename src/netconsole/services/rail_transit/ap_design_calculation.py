@@ -2,58 +2,10 @@
 
 from bisect import bisect_right
 from dataclasses import dataclass
-from math import ceil, floor, isfinite
+from math import ceil, floor
 from uuid import NAMESPACE_URL, uuid5
 
-
-class DesignInputError(ValueError):
-    def __init__(self, code: str, message: str):
-        super().__init__(message)
-        self.code = code
-
-
-def _number(value: object, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
-        raise DesignInputError("MISSING_ENGINEERING_VALUE", f"{field}必须填写有效数值")
-    return float(value)
-
-
-@dataclass(frozen=True)
-class ChainageSegment:
-    start: float
-    end: float
-    distance: float
-
-
-class ChainageAxis:
-    def __init__(self, start: float, end: float, equations: list[dict]):
-        self.segments: list[ChainageSegment] = []
-        distance = 0.0
-        for equation in [*equations, {"before_m": end, "after_m": end}]:
-            before = _number(equation.get("before_m"), "断链前里程")
-            after = _number(equation.get("after_m"), "断链后里程")
-            if before <= start:
-                raise DesignInputError("CHAINAGE_ORDER", "长短链按线路连续方向排列，每段长度必须大于零")
-            self.segments.append(ChainageSegment(start, before, distance))
-            distance += before - start
-            start = after
-        self.end = distance
-        self.starts = [segment.distance for segment in self.segments]
-
-    def coordinate(self, mileage: object, segment: int | None, field: str) -> float:
-        value = _number(mileage, field)
-        matches = [
-            item.distance + value - item.start for index, item in enumerate(self.segments, 1)
-            if item.start <= value <= item.end and (segment is None or segment == index)
-        ]
-        if len(set(matches)) != 1:
-            raise DesignInputError("CHAINAGE_AMBIGUOUS", f"{field}超出线路范围或需指定长短链段号：{value:g}")
-        return matches[0]
-
-    def mileage(self, distance: float) -> tuple[float, int]:
-        index = bisect_right(self.starts, distance) - 1
-        segment = self.segments[index]
-        return round(segment.start + distance - segment.distance, 3), index + 1
+from netconsole.core.ap_design_geometry import ChainageAxis, DesignInputError, _numeric, _number, _ranges, assign_intervals
 
 
 @dataclass(frozen=True)
@@ -77,20 +29,6 @@ class Spacing:
         if minimum_count > maximum_count:
             raise DesignInputError("SPACING_CONFLICT", f"{length:.3f} m 的固定区段无法同时满足最小及容忍间距")
         return min(max(round(length / self.target), minimum_count), maximum_count)
-
-
-def _ranges(axis: ChainageAxis, rows: list[dict], label: str, field: str) -> list[tuple[float, float, object]]:
-    result = []
-    for row in rows:
-        start = axis.coordinate(row.get("start_m"), row.get("start_segment"), f"{label}起点")
-        end = axis.coordinate(row.get("end_m"), row.get("end_segment"), f"{label}终点")
-        if end <= start or any(start < high and end > low for low, high, _ in result):
-            raise DesignInputError("RANGE_CONFLICT", f"{label}起止无效或区段重叠")
-        value = row.get(field)
-        if field == "radius_m" and _number(value, "曲线半径") <= 0:
-            raise DesignInputError("RANGE_CONFLICT", "曲线半径必须大于零")
-        result.append((start, end, value))
-    return result
 
 
 def _spacing_at(rules: dict, base: Spacing, radius: float | None, environment: str | None) -> Spacing:
@@ -124,11 +62,7 @@ def _alignment(
 ) -> tuple[list[dict], list[dict]]:
     line = data[side]
     rules = data["rules"]
-    axis = ChainageAxis(
-        _number(line.get("start_m"), "线路起点"),
-        _number(line.get("end_m"), "线路终点"),
-        [row for row in data.get("chainages", []) if row.get("side") == side],
-    )
+    axis = ChainageAxis.for_alignment(data, side)
     if any(row.get("requires_review") for row in data.get("chainages", []) if row.get("side") == side):
         raise DesignInputError("CHAINAGE_REVIEW", "请在计算前复核并更新存在差异的长短链资料")
     direction = line.get("direction")
@@ -234,9 +168,84 @@ def _alignment(
     return generated, fixed_rows
 
 
-def calculate_design(data: dict, *, scope: str = "") -> dict:
+def generate_auxiliary(line, current, scope, used_codes):
+    """Generate an independent alignment only when the line has an explicit local rule."""
+    rules = line.get("rules")
+    if not rules:
+        return current
+    rule = Spacing.read(rules)
+    if line.get("positioning") not in {"chainage", "local"}:
+        raise DesignInputError("AUX_POSITIONING", "辅助线路须选择公里标或独立里程定位")
+    start = _numeric(line.get("start_m"))
+    end = _numeric(line.get("end_m"))
+    length = _numeric(line.get("length_m"))
+    if line["positioning"] == "local":
+        start = 0 if start is None else start
+        end = start + length if end is None and length is not None else end
+    if start is None or end is None or end <= start or (length is not None and abs(end - start - length) > 1e-6):
+        raise DesignInputError("AUX_LENGTH", "辅助线路长度与工程起止里程不一致或尚未配置")
+    prefix = str(line.get("prefix") or line.get("name") or "").strip()
+    if not prefix:
+        raise DesignInputError("AUX_CODE", "辅助线路须填写线路名称或 AP 编号前缀")
+    preserved = [point for point in current if point.get("source") != "generated" or point.get("locked")
+                 or point.get("active") is False]
+    fixed = {}
+    for point in preserved:
+        if point.get("active") is False:
+            continue
+        position = _numeric(point.get("mileage_m"))
+        if position is None or not start <= position <= end or position in fixed:
+            raise DesignInputError("AUX_POINT_POSITION", "辅助线路有效 AP 的工程里程缺失、超界或重叠")
+        fixed[position] = point
+    limits = sorted({start, end, *fixed})
+    locations = {start, end}
+    for left, right in zip(limits, limits[1:]):
+        count = rule.gaps(right - left)
+        if len(locations) + count > 10000:
+            raise DesignInputError("TOO_MANY_DESIGN_POINTS", "单条辅助线路超过 10000 个 AP")
+        locations.update(round(left + (right - left) * index / count, 3) for index in range(1, count))
+    result = list(preserved)
+    sequence = 0
+    previous = None
+    for position in sorted(locations | fixed.keys()):
+        gap = round(position - previous, 3) if previous is not None else None
+        previous = position
+        if position in fixed:
+            continue
+        while True:
+            sequence += 1
+            code = f"{prefix}-{sequence:02d}"
+            if code.casefold() not in used_codes:
+                used_codes.add(code.casefold())
+                break
+        result.append({
+            "id": str(uuid5(NAMESPACE_URL, f"netconsole/ap-design/{scope}/aux/{line['id']}/{position:.3f}")),
+            "auxiliary_id": line["id"], "code": code, "mileage_m": position,
+            "distance_to_prev_m": gap, "side": "shared", "direction": "not_applicable",
+            "source": "generated", "active": True, "locked": False, "owner_station_id": "",
+            "station_id": "", "interval_id": "", "remark": "", "continuous_m": position - start,
+        })
+    return result
+
+
+def calculate_design(data: dict, *, scope: str = "", auxiliary_id: str = "") -> dict:
     if hasattr(data, "model_dump"):
         data = data.model_dump(mode="json", exclude_none=True)
+    if auxiliary_id:
+        line = next((row for row in data.get("auxiliary", []) if row.get("id") == auxiliary_id), {})
+        current = [point for point in data["points"] if point.get("auxiliary_id") == auxiliary_id]
+        retained = [point for point in data["points"] if point.get("auxiliary_id") != auxiliary_id]
+        used = {str(point.get("code") or "").casefold() for point in retained}
+        used.update(
+            str(point.get("code") or "").casefold() for point in current
+            if point.get("source") != "generated" or point.get("locked") or point.get("active") is False
+        )
+        try:
+            if not line.get("rules"):
+                raise DesignInputError("AUX_RULES_MISSING", "请先配置该辅助线路的布点规则")
+            return {"points": [*retained, *generate_auxiliary(line, current, scope, used)], "issues": []}
+        except DesignInputError as error:
+            return {"points": data["points"], "issues": [{"code": error.code, "message": str(error)}]}
     previous = data.get("points", [])
     preserved = [
         point for point in previous
@@ -259,6 +268,39 @@ def calculate_design(data: dict, *, scope: str = "") -> dict:
     if issues:
         return {"points": previous, "issues": issues}
     points = [fixed.get(point["id"], point) for point in preserved] + generated
+    for side in ("left", "right"):
+        ordered = sorted(
+            (point for point in points if point.get("active") is not False and point.get("side") == side
+             and not point.get("auxiliary_id") and point.get("continuous_m") is not None),
+            key=lambda point: point["continuous_m"], reverse=data[side].get("direction") == "down",
+        )
+        for previous, point in zip(ordered, ordered[1:]):
+            if point.get("source") == "generated" and not point.get("locked"):
+                point["distance_to_prev_m"] = round(abs(point["continuous_m"] - previous["continuous_m"]), 3)
+    points_by_line = {}
+    for point in points:
+        if point.get("auxiliary_id"):
+            points_by_line.setdefault(point["auxiliary_id"], []).append(point)
+    used_codes = {str(point.get("code") or "").casefold() for point in points}
+    for line in data.get("auxiliary", []):
+        identifier = line.get("id")
+        if not identifier or not line.get("rules"):
+            continue
+        current = points_by_line.get(identifier, [])
+        used_codes.difference_update(
+            str(point.get("code") or "").casefold() for point in current
+            if point.get("source") == "generated" and not point.get("locked") and point.get("active") is not False
+        )
+        try:
+            points_by_line[identifier] = generate_auxiliary(line, current, scope, used_codes)
+        except DesignInputError as error:
+            issues.append({"code": error.code, "message": str(error), "auxiliary_id": identifier})
+    if issues:
+        return {"points": data.get("points", []), "issues": issues}
+    points = [point for point in points if not point.get("auxiliary_id")] + [
+        point for rows in points_by_line.values() for point in rows
+    ]
+    assign_intervals({**data, "points": points}, scope)
     points.sort(key=lambda point: (
         point.get("side") or "",
         point.get("continuous_m") if point.get("continuous_m") is not None else float("inf"),

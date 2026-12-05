@@ -16,6 +16,8 @@ class DesignData(ApiModel):
     left: DesignRow = Field(default_factory=dict)
     right: DesignRow = Field(default_factory=dict)
     chainages: list[DesignRow] = Field(default_factory=list, max_length=10000)
+    chainage_segments: list[DesignRow] = Field(default_factory=list, max_length=10000)
+    regions: list[DesignRow] = Field(default_factory=list, max_length=10000)
     auxiliary: list[DesignRow] = Field(default_factory=list, max_length=10000)
     points: list[DesignRow] = Field(default_factory=list, max_length=50000)
 
@@ -65,6 +67,14 @@ class DesignSave(DesignRevision):
     data: DesignData
 
 
+class DesignEngineeringPreview(ApiModel):
+    data: DesignData
+
+
+class DesignGenerateRequest(DesignSave):
+    auxiliary_id: str = Field(default="", max_length=80)
+
+
 class DesignPublish(DesignRevision):
     explicit_confirmation: Literal[True]
     expected_published_version_id: str | None = Field(max_length=80)
@@ -75,6 +85,7 @@ class DesignPublishPreview(ApiModel):
     added: list[DesignRow]
     changed: list[DesignRow]
     removed: list[DesignRow]
+    engineering_changes: list[str] = Field(default_factory=list)
 
 
 class PublishedDesignPoint(ApiModel):
