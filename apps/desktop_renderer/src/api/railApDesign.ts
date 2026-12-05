@@ -29,7 +29,7 @@ export interface RailDesignWorkbookIdentity {
 
 export interface RailDesignRules extends Partial<RailDesignSpacing> {
   end_clearance_m?: number
-  variants: RailDesignRuleVariant[]
+  variants?: RailDesignRuleVariant[]
   line_name?: string
   phase?: string
   source_workbook_identity?: RailDesignWorkbookIdentity

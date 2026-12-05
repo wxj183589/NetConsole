@@ -191,6 +191,32 @@ describe('AP placement design workspace', () => {
     expect(newPoint).not.toHaveProperty('auxiliary_id')
   })
 
+  it('saves an imported point remark without overwriting provenance or adding spacing rules', async () => {
+    const imported = { ...point, source: 'import' as const, source_sheet: '左线正线段', source_row: 4 }
+    const rules = { min_spacing_m: 70, target_spacing_m: 100, max_spacing_m: 130 }
+    const data = { ...workspace.version.data, rules, points: [imported] }
+    api.getRailDesignProject.mockResolvedValue({ ...workspace, version: { ...workspace.version, data } })
+    api.saveRailDesignVersion.mockImplementation(async (_target, _revision, saved) => ({
+      ...workspace, version: { ...workspace.version, revision: 4, data: saved },
+    }))
+    const { button, stage, view } = await openPage()
+    await stage('正线 AP 布点')
+    const table = view.findAllComponents({ name: 'RailApDesignRecordTable' })
+      .find(item => item.props('tableId') === 'ap-design-left-points')!
+    const prepare = table.props('prepareRow') as (row: RailDesignPoint, original: RailDesignPoint) => RailDesignPoint
+    const remark = { ...imported, remark: '待补拍现场照片' }
+    const edited = prepare(remark, imported)
+    expect(edited).toEqual(remark)
+    expect(prepare({ ...remark, mileage_m: 145 }, imported).source).toBe('manual')
+    table.vm.$emit('change', [edited])
+    await flushPromises()
+    await button('保存草稿').trigger('click')
+    expect(api.saveRailDesignVersion).toHaveBeenCalledWith(
+      expect.objectContaining({ versionId: version.id }), version.revision,
+      expect.objectContaining({ rules, points: [remark] }),
+    )
+  })
+
   it('keeps unsaved engineering edits and retries a failed projection without showing the raw response', async () => {
     api.previewRailDesignEngineering.mockRejectedValueOnce(Object.assign(new Error('Method Not Allowed: private request details'), { status: 405 }))
       .mockResolvedValueOnce({

@@ -271,7 +271,6 @@ function normalizeData(data: RailDesignData): RailDesignData {
     chainage_segments: data.chainage_segments || [],
     project_engineering: data.project_engineering || {},
     facility_counts: data.facility_counts || [],
-    rules: { ...data.rules, variants: data.rules.variants || [] },
     left: normalizeAlignment(data.left, 'left'),
     right: normalizeAlignment(data.right, 'right'),
   }
@@ -759,10 +758,12 @@ function pointRow(): RailDesignPoint {
 }
 
 function preparePoint(row: RailDesignPoint, original: RailDesignPoint | undefined): RailDesignPoint {
-  const changedInterval = row.interval_id !== (original?.interval_id || '')
+  const changedInterval = (row.interval_id || '') !== (original?.interval_id || '')
+  const changedDesignFields = !original || (Object.keys(row) as (keyof RailDesignPoint)[])
+    .some(key => key !== 'remark' && row[key] !== original[key])
   return {
     ...row,
-    source: 'manual',
+    source: changedDesignFields ? 'manual' : original.source,
     mileage_m: row.mileage_m ?? null,
     continuous_m: row.mileage_m === original?.mileage_m && row.chainage_segment === original?.chainage_segment
       ? row.continuous_m : null,
@@ -1113,7 +1114,7 @@ onBeforeRouteLeave(mayLeave)
               </label>
             </div>
             <RailApDesignRecordTable table-id="ap-design-rule-variants" :title="label('环境与曲线间距规则')"
-              :rows="draft.rules.variants" :fields="variantFields()" :editable="editable"
+              :rows="draft.rules.variants || []" :fields="variantFields()" :editable="editable"
               :new-row="() => ({ min_spacing_m: 0, target_spacing_m: 0, max_spacing_m: 0 })"
               @change="updateData('rules', { ...draft.rules, variants: $event })" />
           </template>

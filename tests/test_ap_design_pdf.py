@@ -11,6 +11,7 @@ from netconsole.models.api.rail_ap_design import DesignData
 from netconsole.services.export.common_exporters import ExportCancelled
 from netconsole.services.export.export_handlers import run_generic_export_handler
 from netconsole.services.export.export_job import ExportJob
+from netconsole.services.rail_transit.ap_design_engineering import engineering_preview
 from netconsole.services.rail_transit.ap_design_pdf import _point_mileage, write_design_pdf
 
 
@@ -112,9 +113,23 @@ def test_pdf_endpoint_validates_scope_and_queues_saved_revision(monkeypatch):
         assert client.post(target, json={"scope": "interval", "interval_id": "formal"}).json() == {"task_id": "engineering-report"}
         assert client.post(target, json={"scope": "interval", "interval_id": derived_id, "revision": 3}).status_code == 200
         assert client.post(target, json={"scope": "facilities", "region_id": "depot", "revision": 3}).status_code == 200
-    [(site, project, version, data, pdf), (_, _, _, _, geometry_pdf), (_, _, _, _, facility_pdf)] = calls
+        data_with_pending_chainage = workspace.version.data.model_dump()
+        data_with_pending_chainage["rules"]["source_workbook_identity"] = {"sha256": "a" * 64}
+        data_with_pending_chainage["chainages"] = [{
+            "side": "left", "before_m": 370, "after_m": 340, "source_sheet": "左线正线段",
+            "source_row": 18, "requires_review": True,
+        }]
+        assert "left" not in geometry_interval_names(data_with_pending_chainage, "test-rail")
+        preview = engineering_preview(data_with_pending_chainage, "test-rail")
+        preview_interval = preview["alignments"]["left"]["intervals"][0]["id"]
+        assert preview_interval not in geometry_interval_names(data_with_pending_chainage, "test-rail")["right"]
+        workspace.version.data = DesignData(**data_with_pending_chainage)
+        assert client.post(target, json={"scope": "interval", "interval_id": preview_interval, "revision": 3}).status_code == 200
+    [(site, project, version, data, pdf), (_, _, _, _, geometry_pdf), (_, _, _, _, facility_pdf),
+     (_, _, _, _, pending_chainage_pdf)] = calls
     assert (site, project, version) == ("demo", "正式工程报告", 2)
     assert "workbook_source" not in data["rules"]
     assert pdf["revision"] == 3 and pdf["version_status"] == "published" and pdf["selection"]["interval_id"] == "formal"
     assert geometry_pdf["selection"]["interval_id"] == derived_id
     assert facility_pdf["selection"]["region_id"] == "depot"
+    assert pending_chainage_pdf["selection"]["interval_id"] == preview_interval

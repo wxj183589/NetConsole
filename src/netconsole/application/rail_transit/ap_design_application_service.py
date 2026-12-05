@@ -140,6 +140,14 @@ class RailApDesignApplicationService:
     def publish_preview(self, site_id: str, project_id: str, version_id: str, revision: int):
         return self._repository(site_id).publish_preview(project_id, version_id, revision)
 
+    @staticmethod
+    def has_preview_interval(data: dict, project_id: str, interval_id: str) -> bool:
+        from netconsole.services.rail_transit.ap_design_engineering import engineering_preview
+
+        projection = engineering_preview(data, project_id)
+        return any(interval["id"] == interval_id for axis in projection["alignments"].values()
+                   for interval in axis["intervals"])
+
     def publish(self, site_id: str, project_id: str, version_id: str, payload: DesignPublish):
         return self._repository(site_id, write=True).publish(project_id, version_id, payload)
 

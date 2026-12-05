@@ -21,6 +21,7 @@ from netconsole.services.rail_transit.ap_design_quantity_summary import engineer
 
 _A4 = (11.69, 8.27)
 _INK, _BLUE, _LINE = "#172A43", "#0C5F80", "#D2DEE8"
+_AP, _INTERVAL = "#4BA387", "#547086"
 _SCOPE = {"all": "全线", "station": "车站", "interval": "物理区间", "conditions": "工程条件", "facilities": "场段统计"}
 _SIDE = {"left": "左线", "right": "右线", "shared": "共用"}
 _DIRECTION = {"up": "上行", "down": "下行", "not_applicable": "不适用"}
@@ -155,6 +156,8 @@ def _axis(plan, preview, point_ids, *, station_id="", interval_id=""):
         axis.annotate("", (high if direction == "up" else low, 0), (low if direction == "up" else high, 0),
                       arrowprops={"arrowstyle": "->", "color": _BLUE, "linewidth": 1.6})
         axis.text(low, .76, f"{_SIDE[side]} · {_DIRECTION.get(direction, '方向待确认')}", fontproperties=plan.font, color=_BLUE)
+        boundaries = {item["start_m"] for item in items if low < item["start_m"] < high}
+        axis.vlines(sorted(boundaries), 0, .11, colors=_INTERVAL, linewidth=.9)
         for index_anchor, anchor in enumerate(alignment["anchors"]):
             position = anchor["position_m"]
             if low <= position <= high:
@@ -162,11 +165,15 @@ def _axis(plan, preview, point_ids, *, station_id="", interval_id=""):
                 axis.text(position, .12 if index_anchor % 2 else .32, _shorten(anchor["name"], 16), rotation=35,
                           fontsize=7, fontproperties=plan.font, ha="left" if position == low else "right")
         positions = [item["position_m"] for item in alignment["points"] if item["id"] in point_ids and low <= item["position_m"] <= high]
-        axis.vlines(positions, -.14, 0, colors="#4BA387", linewidth=.8)
+        axis.vlines(positions, -.14, 0, colors=_AP, linewidth=.8)
         axis.text(low, -.36, f"连续工程坐标 {low:g} m", fontsize=7, fontproperties=plan.font, color=_BLUE)
         axis.text(high, -.36, f"{high:g} m", fontsize=7, fontproperties=plan.font, color=_BLUE, ha="right")
     if not rendered:
         plan.text(figure, .045, .165, "缺少可核验的工程几何，点位表保留源公里标。")
+    else:
+        plan.text(figure, .09, .12, "箭头  线路方向   ·   圆点  车站或端点", color=_BLUE)
+        plan.text(figure, .40, .12, "上刻线  物理区间分界", color=_INTERVAL)
+        plan.text(figure, .62, .12, "下刻线  AP 点位", color=_AP)
     plan.save(figure)
 
 

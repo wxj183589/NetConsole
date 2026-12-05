@@ -201,8 +201,7 @@ def export_pdf(request: Request, project_id: str, version_id: str, site_id: Site
     if selection.scope == "interval" and (not selection.interval_id or not any(
         point.get("interval_id") == selection.interval_id for point in data["points"]
     )):
-        derived = geometry_interval_names(data, project_id)
-        if not any(selection.interval_id in names for names in derived.values()):
+        if not RailApDesignApplicationService.has_preview_interval(data, project_id, selection.interval_id):
             raise HTTPException(422, detail="请选择当前版本的物理区间")
     if selection.scope == "facilities" and selection.region_id and not any(
         row.get("id") == selection.region_id and row.get("type") in {"depot", "parking_yard"} for row in data["regions"]
