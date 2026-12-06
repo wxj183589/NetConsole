@@ -344,6 +344,7 @@ watch(() => props.data, next => {
               :show-points="layers.points" :show-labels="layers.labels" :show-stations="layers.stations"
               :show-ownership="layers.ownership" :show-curves="layers.curve" :show-chainage="layers.mileage"
               :show-intervals="layers.intervals" :show-spacing="layers.spacing" :spacing="spacing" :spacing-status="spacingStatus"
+              :connected-auxiliary-tracks="!filters.station && !filters.interval ? engineering.connected_auxiliary_tracks : []"
               @point="openPoint" @station="openStation" @interval="openInterval" @curve="openCurve" />
             <section v-for="{ line, track } in displayAuxiliary" :key="line.id" class="preview-auxiliary" :data-aux-track="line.id">
               <h3>{{ line.name }}</h3>

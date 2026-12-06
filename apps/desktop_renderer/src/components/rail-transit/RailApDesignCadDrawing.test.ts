@@ -19,6 +19,18 @@ const axis = (start_m: number, length_m: number, id: string, direction: 'up' | '
 })
 
 describe('CAD double-track drawing', () => {
+  it('draws only explicitly projected auxiliary turnout connections', () => {
+    const wrapper = mount(Drawing, { props: {
+      axes: { left: axis(25000, 1000, 'down-ap', 'down'), right: axis(25100, 1200, 'up-ap', 'up') },
+      points: [], prefixes: { left: 'ZDK', right: 'YDK' }, directions: { left: 'down', right: 'up' }, width: 2400,
+      connectedAuxiliaryTracks: [{ id: 'siding', name: '存车线', type: 'stabling', start_side: 'left',
+        start_m: 25200, end_m: 25400, start_position_m: 200, end_position_m: 400,
+        start_connection_position_m: 200 }],
+    } })
+    expect(wrapper.findAll('[data-cad-aux-track]')).toHaveLength(1)
+    expect(wrapper.get('[data-cad-aux-track=siding]').findAll('line')).toHaveLength(2)
+    wrapper.unmount()
+  })
   it('keeps directions, AP coordinates and station chainages independent', () => {
     const wrapper = mount(Drawing, { props: {
       axes: { left: axis(25000, 1000, 'down-ap', 'down'), right: axis(25100, 1200, 'up-ap', 'up') },
@@ -28,6 +40,7 @@ describe('CAD double-track drawing', () => {
     expect(wrapper.findAll('[data-cad-track]')).toHaveLength(2)
     expect(wrapper.get('[data-cad-ap=down-ap] circle').attributes('cy')).toBe('170')
     expect(wrapper.get('[data-cad-ap=up-ap] circle').attributes('cy')).toBe('650')
+    expect(wrapper.get('[data-cad-ap=up-ap] text').attributes('y')).toBe('669')
     expect(wrapper.get('[data-cad-ap=down-ap] circle').attributes('cx')).toBe('1020')
     expect(wrapper.get('[data-cad-ap=up-ap] circle').attributes('cx')).toBe('1020')
     expect(wrapper.get('[data-cad-station=station]').text()).toContain('ZDK25+500')

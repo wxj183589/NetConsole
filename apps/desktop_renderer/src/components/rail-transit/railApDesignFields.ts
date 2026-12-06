@@ -109,7 +109,6 @@ function rangeFields(side?: RailDesignSide, prefix?: RailDesignAlignment['chaina
 
 export function curveFields(side?: RailDesignSide, prefix?: string): DesignField<RailDesignCurve>[] {
   return [
-    textField('code', '曲线编号'),
     ...rangeFields(side, prefix),
     numberField('radius_m', '曲线半径（m）', true, 1),
     selectField('curve_direction', '曲线方向', optionList({ left: '左偏', right: '右偏' })),
@@ -188,6 +187,12 @@ export function auxiliaryFields(
     { ...textField('chainage_prefix', '公里标前缀'), hiddenColumn: true },
     { ...numberField('start_m', '起点里程（m）'), display: row => formatRailChainage(row.start_m) },
     { ...numberField('end_m', '终点里程（m）'), display: row => formatRailChainage(row.end_m) },
+    selectField('connection_mode', '接轨方式', optionList({ single: '单端接轨', double: '双端接轨' })),
+    selectField('start_connection_side', '起点接轨正线', sideOptions()),
+    numberField('start_connection_m', '起点接轨公里标（m）'),
+    selectField('end_connection_side', '终点接轨正线', sideOptions()),
+    numberField('end_connection_m', '终点接轨公里标（m）'),
+    { key: 'active', label: designLabel('有效状态'), type: 'boolean', hiddenColumn: true },
     textField('remark', '备注'),
   ]
 }

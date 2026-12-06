@@ -1393,7 +1393,7 @@ onBeforeRouteLeave(mayLeave)
       @apply="updateData('stations', $event)" />
     <el-dialog v-model="curvePasteOpen" :title="label('批量粘贴曲线资料')" width="min(900px, 94vw)">
       <label class="design-curve-paste">
-        <span>{{ label('按列粘贴：编号、起点米数、终点米数、半径、方向、长度、备注。') }}</span>
+        <span>{{ label('按列粘贴：起点米数、终点米数、半径、方向、长度、缓和曲线长度、备注。旧版含编号的资料仍可导入。') }}</span>
         <textarea v-model="curvePasteText" rows="8"></textarea>
       </label>
       <p v-if="checkedCurvePaste && !curvePaste.issues.length" role="status">{{ label('可应用的曲线') }} {{ curvePaste.rows.length }}</p>
@@ -1404,7 +1404,8 @@ onBeforeRouteLeave(mayLeave)
           @click="applyCurvePaste">{{ label('应用到草稿') }}</el-button>
       </template>
     </el-dialog>
-    <el-dialog :model-value="Boolean(drilldown)" :title="drilldown?.name" width="min(1100px, 94vw)" @update:model-value="drilldown = undefined">
+    <el-dialog :model-value="Boolean(drilldown)" :title="drilldown?.name" width="min(88vw, 1800px)" top="min(9vh, 60px)"
+      class="ap-design-point-dialog" @update:model-value="drilldown = undefined">
       <template v-if="drilldown">
         <div v-if="drilldown.length_m != null || drilldown.pending != null" class="design-metrics">
           <span>{{ label('线路长度（m）') }} <strong>{{ drilldown.length_m ?? '—' }}</strong></span>
@@ -1416,7 +1417,7 @@ onBeforeRouteLeave(mayLeave)
         </div>
         <RailApDesignRecordTable table-id="ap-design-statistic-drilldown" :title="label('AP 点位')"
           :rows="drilledPoints" :fields="engineeringPointFields(stations, false, organizationIntervals, intervalLabel)"
-          :editable="false" @select="inspectPoint($event); drilldown = undefined" />
+          :editable="false" max-height="min(62vh, 760px)" @select="inspectPoint($event); drilldown = undefined" />
       </template>
     </el-dialog>
     <el-dialog v-model="createOpen" :title="label('新建项目')" width="min(440px, 90vw)">
@@ -1500,6 +1501,9 @@ onBeforeRouteLeave(mayLeave)
 .design-preview-shell { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow: auto; gap: 9px; }
 .design-preview-shell.is-editing { flex: 2 1 0; }
 .design-preview-shell.is-editing + .engineering-workbench { flex: 1 1 0; }
+:global(.ap-design-point-dialog.el-dialog) { display: flex; flex-direction: column; max-width: calc(100vw - 24px); max-height: min(82vh, 1000px); }
+:global(.ap-design-point-dialog .el-dialog__header) { flex: none; }
+:global(.ap-design-point-dialog .el-dialog__body) { min-height: 0; overflow: auto; }
 .design-preview-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; padding: 9px 12px; border: 1px solid var(--nc-border); border-radius: 6px; }
 .design-preview-meta h3 { margin: 0; font-size: 15px; }
 .design-preview-meta span { font-size: 12px; color: var(--nc-text-secondary); }

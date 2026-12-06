@@ -94,6 +94,51 @@ def _source_tracks(line, points):
             yield track, projection
 
 
+def _connected_auxiliary_tracks(lines, data, axes, issues):
+    """Project only explicitly documented turnout positions onto the mainline axes."""
+    result = []
+    for line in lines:
+        if line.get("active") is False or line.get("type") not in {"stabling", "turnback", "other"}:
+            continue
+        side = line.get("start_connection_side")
+        start = _numeric(line.get("start_m"))
+        end = _numeric(line.get("end_m"))
+        turnout = _numeric(line.get("start_connection_m"))
+        mode = line.get("connection_mode")
+        if side not in axes or mode not in {"single", "double"} or start is None or end is None or turnout is None:
+            continue
+        if line.get("type") == "turnback" and mode != "double":
+            continue
+        if (line.get("positioning") != "chainage" or not line.get("chainage_prefix")
+                or line.get("chainage_prefix") != data[side].get("chainage_prefix")):
+            continue
+        end_side = line.get("end_connection_side")
+        end_turnout = _numeric(line.get("end_connection_m"))
+        if mode == "double" and (end_side not in axes or end_turnout is None):
+            continue
+        if mode == "double" and line["chainage_prefix"] != data[end_side].get("chainage_prefix"):
+            continue
+        try:
+            first = axes[side].coordinate(start, None, "辅助线路起点")
+            last = axes[side].coordinate(end, None, "辅助线路终点")
+            first_turnout = axes[side].coordinate(turnout, None, "起点接轨公里标")
+            last_turnout = (axes[end_side].coordinate(end_turnout, None, "终点接轨公里标")
+                            if mode == "double" else None)
+        except DesignInputError as error:
+            issues.append({"code": error.code, "auxiliary_id": line["id"], "message": str(error)})
+            continue
+        if last <= first:
+            issues.append({"code": "AUX_TRACK_ORDER", "auxiliary_id": line["id"],
+                           "message": f'{line.get("name", "辅助线路")}的工程起止里程顺序待核查'})
+            continue
+        result.append({"id": line["id"], "name": line.get("name", ""), "type": line["type"],
+                       "start_side": side, "end_side": end_side if last_turnout is not None else None,
+                       "start_m": start, "end_m": end, "start_position_m": first, "end_position_m": last,
+                       "start_connection_position_m": first_turnout,
+                       "end_connection_position_m": last_turnout})
+    return result
+
+
 def _preview_geometry(data, side, scope):
     line = data[side]
     source = data["rules"].get("source_workbook_identity") or {}
@@ -244,6 +289,7 @@ def _observed_owner_ranges(mapped, source, anchors):
 
 def engineering_preview(data, scope, point_interval_labels=None):
     issues, alignments = [], {}
+    axes_by_side = {}
     interval_names, interval_ids = {}, {}
     spacing = {}
     links_by_station = defaultdict(list)
@@ -260,6 +306,7 @@ def engineering_preview(data, scope, point_interval_labels=None):
         except (DesignInputError, KeyError, TypeError) as error:
             issues.append({"side": side, "code": getattr(error, "code", "DESIGN_GEOMETRY"), "message": str(error)})
             continue
+        axes_by_side[side] = axis
         for correction in omissions:
             issues.append({
                 "side": side, "code": "SOURCE_CHAINAGE_REVIEW", "severity": "warning",
@@ -399,6 +446,7 @@ def engineering_preview(data, scope, point_interval_labels=None):
                           {uid: row.get("name", "") for uid, row in regions.items()}),
         by_auxiliary=auxiliary, by_line=main_lines,
     )
+    connected_auxiliary_tracks = _connected_auxiliary_tracks(data.get("auxiliary", []), data, axes_by_side, issues)
     placed = {
         row["id"] for projection in (*alignments.values(), *aux_alignments.values())
         for row in projection["points"]
@@ -418,5 +466,6 @@ def engineering_preview(data, scope, point_interval_labels=None):
         "message": issues[0]["message"] if issues else (f"{missing} 个 AP 尚不能定位" if missing else ""),
         "issues": issues, "alignments": alignments, "aux_alignments": aux_alignments, "statistics": statistic,
         "source_auxiliary_tracks": source_tracks,
+        "connected_auxiliary_tracks": connected_auxiliary_tracks,
         "engineering_summary": engineering_quantity_summary(data, alignments), "point_spacing": spacing,
     }

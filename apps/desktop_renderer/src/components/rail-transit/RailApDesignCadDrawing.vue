@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { RailDesignAxisProjection, RailDesignPoint } from '../../api/railApDesign'
+import type { RailDesignAxisProjection, RailDesignEngineeringPreview, RailDesignPoint } from '../../api/railApDesign'
 import { formatRailChainage, formatRailDesignChainage } from '../../utils/railChainage'
 import { cadPoints, cadX, type CadSide } from './railApCadGeometry'
 
@@ -22,6 +22,7 @@ const props = withDefaults(defineProps<{
   showSpacing?: boolean
   spacing?: Readonly<Record<string, string>>
   spacingStatus?: Readonly<Record<string, 'pending' | 'compliant' | 'exceeded'>>
+  connectedAuxiliaryTracks?: NonNullable<RailDesignEngineeringPreview['connected_auxiliary_tracks']>
 }>(), { showPoints: true, showLabels: true, showStations: true, showOwnership: true,
   showCurves: true, showChainage: true, showIntervals: true, showSpacing: false })
 const emit = defineEmits<{
@@ -44,6 +45,9 @@ const plotWidth = computed(() => Math.max(props.width, 760))
 const x = (position: number) => cadX(position, longest.value, plotWidth.value)
 const plotted = (side: CadSide) => cadPoints(props.axes[side], props.points.filter(point => point.side === side), longest.value, plotWidth.value)
 const mileage = (value: number, side: CadSide) => formatRailChainage(value, { side, prefix: props.prefixes[side] })
+const laneY = (side: CadSide) => lanes.value.find(lane => lane.side === side)?.y
+const connectedTracks = computed(() => lanes.value.length === 2 ? (props.connectedAuxiliaryTracks || [])
+  .filter(track => laneY(track.start_side) != null && (!track.end_side || laneY(track.end_side) != null)) : [])
 const stations = computed(() => {
   const anchors = lanes.value.flatMap(lane => (props.axes[lane.side]?.anchors || [])
     .map(anchor => ({ ...anchor, key: anchor.kind === 'endpoint' ? `endpoint:${anchor.position_m === 0 ? 'low' : 'high'}` : anchor.id,
@@ -102,7 +106,7 @@ function intervalKind(interval: RailDesignAxisProjection['intervals'][number]): 
             @click="emit('point', item.point)" @keydown.enter="emit('point', item.point)">
             <circle :cx="item.x" :cy="lane.y" r="4" :fill="color(item.point)" />
             <line :x1="item.x" :x2="item.x" :y1="lane.y + lane.sign * 5" :y2="lane.y + lane.sign * (45 + item.slot * 50)" :stroke="color(item.point)" stroke-width="1.5" />
-            <text v-if="showChainage !== false" :x="item.x" :y="lane.y - lane.sign * 9" text-anchor="middle" fill="#e2e8f0" font-size="11">{{ formatRailDesignChainage(item.point) }}</text>
+            <text v-if="showChainage !== false" :x="item.x" :y="lane.y - lane.sign * 9 + (lane.name === '上行' ? 10 : 0)" text-anchor="middle" fill="#e2e8f0" font-size="11">{{ formatRailDesignChainage(item.point) }}</text>
             <rect :x="item.x - 31" :y="lane.y + lane.sign * (45 + item.slot * 50) - (lane.sign < 0 ? 27 : 0)" width="62" height="27" rx="2" fill="#101b2a"
               :stroke="color(item.point)" :stroke-width="selectedId === item.point.id ? 2.5 : 1.5" />
             <text v-if="showLabels !== false" :x="item.x" :y="lane.y + lane.sign * (45 + item.slot * 50) + (lane.sign < 0 ? -8 : 19)" text-anchor="middle"
@@ -124,7 +128,19 @@ function intervalKind(interval: RailDesignAxisProjection['intervals'][number]): 
           </g>
         </template>
       </g>
-      <text v-if="lanes.length === 2" :x="plotWidth / 2" y="410" text-anchor="middle" fill="#cbd5e1" font-size="16">← 下行　　上行 →</text>
+      <text v-if="lanes.length === 2 && !connectedTracks.length" :x="plotWidth / 2" y="410" text-anchor="middle" fill="#cbd5e1" font-size="16">← 下行　　上行 →</text>
+      <g v-for="(track, index) in connectedTracks" :key="track.id" :data-cad-aux-track="track.id">
+        <line :x1="x(track.start_position_m)" :x2="x(track.end_position_m)" :y1="410 + index * 24" :y2="410 + index * 24"
+          :stroke="track.type === 'turnback' ? '#c4b5fd' : '#93c5fd'" stroke-width="3" />
+        <line :x1="x(track.start_connection_position_m)" :x2="x(track.start_position_m)" :y1="laneY(track.start_side)" :y2="410 + index * 24"
+          stroke="#93c5fd" stroke-width="2" />
+        <line v-if="track.end_side && track.end_connection_position_m != null"
+          :x1="x(track.end_position_m)" :x2="x(track.end_connection_position_m)" :y1="410 + index * 24" :y2="laneY(track.end_side)"
+          stroke="#93c5fd" stroke-width="2" />
+        <text :x="(x(track.start_position_m) + x(track.end_position_m)) / 2" :y="400 + index * 24"
+          text-anchor="middle" fill="#dbeafe" font-size="12">{{ track.name }}</text>
+        <title>{{ mileage(track.start_m, track.start_side) }} — {{ mileage(track.end_m, track.start_side) }}</title>
+      </g>
       <g v-if="showStations !== false" v-for="station in stations" :key="station.id" :data-cad-station="station.id"
         class="cad-clickable" role="button" tabindex="0" :aria-label="station.name"
         @click="!station.id.startsWith('endpoint:') && emit('station', station.id)"

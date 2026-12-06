@@ -138,6 +138,12 @@ export interface RailDesignAuxiliaryLine {
   chainage_prefix?: string
   start_m?: number
   end_m?: number
+  connection_mode?: 'single' | 'double'
+  start_connection_side?: RailDesignSide
+  end_connection_side?: RailDesignSide
+  start_connection_m?: number
+  end_connection_m?: number
+  active?: boolean
   rules?: Partial<RailDesignSpacing>
   remark?: string
 }
@@ -274,6 +280,11 @@ export interface RailDesignEngineeringPreview {
   point_spacing?: Record<string, { distance_m: number; source: 'source' | 'geometry'; status: 'pending' | 'compliant' | 'exceeded' }>
   alignments: Partial<Record<RailDesignSide, RailDesignAxisProjection | null>>
   aux_alignments?: Record<string, RailDesignAxisProjection>
+  connected_auxiliary_tracks?: {
+    id: string; name: string; type: string; start_side: RailDesignSide; end_side?: RailDesignSide
+    start_m: number; end_m: number; start_position_m: number; end_position_m: number
+    start_connection_position_m: number; end_connection_position_m?: number
+  }[]
   source_auxiliary_tracks?: (RailDesignAuxiliaryLine & {
     parent_id: string
     side: RailDesignSide | 'shared'

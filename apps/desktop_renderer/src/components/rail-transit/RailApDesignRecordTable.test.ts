@@ -3,6 +3,29 @@ import { mount } from '@vue/test-utils'
 import { defineComponent, reactive } from 'vue'
 import { expect, it } from 'vitest'
 import RailApDesignRecordTable from './RailApDesignRecordTable.vue'
+import { curveFields } from './railApDesignFields'
+
+it('keeps curve records compatible while hiding an unused curve number', () => {
+  expect(curveFields('left', 'ZDK').map(field => field.key)).not.toContain('code')
+  expect(curveFields('left', 'ZDK').map(field => field.key)).toEqual(expect.arrayContaining([
+    'start_m', 'end_m', 'radius_m', 'curve_direction', 'length_m', 'transition_length_m',
+  ]))
+})
+
+it('uses a responsive wide editor for AP point rows', async () => {
+  const wrapper = mount(RailApDesignRecordTable<{ id: string }>, {
+    props: { tableId: 'ap-design-left-points', title: 'AP 点位', rows: [], fields: [], editable: true,
+      newRow: () => ({ id: 'new' }) },
+    global: { stubs: { NcDataTable: true, ElInput: true,
+      ElButton: { template: '<button><slot /></button>' },
+      ElDialog: { props: ['modelValue', 'width', 'top'], template: '<div v-if="modelValue" :data-width="width" :data-top="top"><slot /></div>' },
+    } },
+  })
+  await wrapper.find('button').trigger('click')
+  expect(wrapper.get('[data-width]').attributes('data-width')).toBe('min(88vw, 1800px)')
+  expect(wrapper.get('[data-width]').attributes('data-top')).toBe('min(9vh, 60px)')
+  wrapper.unmount()
+})
 
 it('updates the existing raw record when the table supplies a reactive row', async () => {
   const first = { id: 'existing', remark: 'before' }

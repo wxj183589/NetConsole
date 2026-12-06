@@ -36,6 +36,26 @@ def test_termini_are_ordered_by_chainage_and_share_no_fake_station_ids(design):
     assert len(align_geometry(design, "left", "p")[2]) == 2
 
 
+def test_documented_auxiliary_turnouts_project_without_inventing_missing_connections(design):
+    design["auxiliary"] = [
+        {"id": "stabling", "name": "存车线", "type": "stabling", "positioning": "chainage",
+         "chainage_prefix": "ZDK", "start_m": 1500, "end_m": 1800, "start_connection_side": "left",
+         "start_connection_m": 1500, "connection_mode": "single"},
+        {"id": "turnback", "name": "折返线", "type": "turnback", "positioning": "chainage",
+         "chainage_prefix": "ZDK", "start_m": 1900, "end_m": 2100, "start_connection_side": "left",
+         "start_connection_m": 1900, "end_connection_side": "right", "end_connection_m": 2100,
+         "connection_mode": "double"},
+        {"id": "missing", "name": "未确认连接", "type": "stabling", "positioning": "chainage",
+         "chainage_prefix": "ZDK", "start_m": 1200, "end_m": 1300},
+    ]
+    design["left"]["chainage_prefix"] = design["right"]["chainage_prefix"] = "ZDK"
+    projected = engineering_preview(design, "p")["connected_auxiliary_tracks"]
+    assert [row["id"] for row in projected] == ["stabling", "turnback"]
+    assert (projected[0]["start_position_m"], projected[0]["end_position_m"]) == (500, 800)
+    assert projected[0]["end_connection_position_m"] is None
+    assert projected[1]["end_side"] == "right"
+
+
 def test_three_explicit_segments_resolve_repeated_boundary_and_detect_invalid_references(design):
     design["chainages"] = [
         {"side": "left", "before_m": 1500, "after_m": 1400},
