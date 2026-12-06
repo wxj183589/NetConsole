@@ -206,4 +206,39 @@ describe('AP construction drawing preview', () => {
     expect(wrapper.findAll('[data-cad-aux-track]')).toHaveLength(1)
     wrapper.unmount()
   })
+
+  it('shows both observed storage spans by their station on the mainline scale', async () => {
+    const line = { id: 'storage', name: '存车线', type: 'stabling' }
+    const storedPoints = (['left', 'right'] as const).flatMap(side => [150, 250].map((mileage, index) => ({
+      ...point, id: `${side}-${index}`, code: `${side}-${index}`, side,
+      direction: side === 'left' ? 'down' as const : 'up' as const,
+      mileage_m: mileage, continuous_m: mileage, auxiliary_id: 'storage', uncertain: true,
+    })))
+    const tracks = (['left', 'right'] as const).map(side => ({
+      id: `${side}-storage`, parent_id: 'storage', name: `${side}存车线`, type: 'stabling', side,
+      station_id: 'a', bounds_source: 'observed_points' as const, point_ids: [`${side}-0`, `${side}-1`],
+      start_m: 150, end_m: 250, start_side: side, start_position_m: 150, end_position_m: 250,
+      points: [{ id: `${side}-0`, position_m: 150 }, { id: `${side}-1`, position_m: 250 }],
+    }))
+    const wrapper = mount(Preview, { props: {
+      data: { ...data, auxiliary: [line], points: [...data.points, ...storedPoints] },
+      engineering: { ...engineering, alignments: { ...engineering.alignments,
+        right: { ...engineering.alignments.left!, direction: 'up' as const, points: [] },
+      }, source_auxiliary_tracks: tracks.map(track => ({
+        id: track.id, parent_id: track.parent_id, name: track.name, type: track.type,
+        side: track.side, station_id: track.station_id, bounds_source: track.bounds_source,
+        point_ids: track.point_ids, start_m: track.start_m, end_m: track.end_m,
+      })), connected_auxiliary_tracks: tracks },
+    } })
+    expect(wrapper.findAll('[data-cad-aux-track]')).toHaveLength(2)
+    expect(wrapper.findAll('[data-cad-aux-ap]')).toHaveLength(4)
+    expect(wrapper.findAll('[data-aux-track]')).toHaveLength(0)
+    await wrapper.get('.preview-filters select').setValue('a')
+    expect(wrapper.findAll('[data-cad-aux-track]')).toHaveLength(2)
+    expect(wrapper.findAll('[data-cad-aux-ap]')).toHaveLength(4)
+    await wrapper.findAll('.preview-filters select')[3]!.setValue('stabling')
+    expect(wrapper.findAll('[data-cad-aux-track]')).toHaveLength(2)
+    expect(wrapper.findAll('[data-cad-aux-ap]')).toHaveLength(4)
+    wrapper.unmount()
+  })
 })

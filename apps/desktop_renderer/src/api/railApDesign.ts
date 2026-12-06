@@ -283,8 +283,9 @@ export interface RailDesignEngineeringPreview {
   aux_alignments?: Record<string, RailDesignAxisProjection>
   connected_auxiliary_tracks?: {
     id: string; name: string; type: string; start_side: RailDesignSide; end_side?: RailDesignSide
+    station_id?: string; bounds_source?: 'observed_points'
     start_m: number; end_m: number; start_position_m: number; end_position_m: number
-    start_connection_position_m: number; end_connection_position_m?: number
+    start_connection_position_m?: number; end_connection_position_m?: number
     points: { id: string; position_m: number }[]
   }[]
   source_auxiliary_tracks?: (RailDesignAuxiliaryLine & {

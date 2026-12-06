@@ -21,6 +21,8 @@ const props = defineProps<{
   showSpacing?: boolean
   spacingLabels?: Readonly<Record<string, string>>
   edgeEndpointLabels?: boolean
+  hideEndpointLabels?: boolean
+  previewApColors?: boolean
 }>()
 const emit = defineEmits<{
   point: [point: RailDesignPoint]
@@ -74,7 +76,7 @@ function spanStyle(start: number, end: number) {
 </script>
 
 <template>
-  <section class="engineering-axis" :class="{ 'has-projection': projection && projection.length_m > 0, 'is-readable': readable }"
+  <section class="engineering-axis" :class="{ 'has-projection': projection && projection.length_m > 0, 'is-readable': readable, 'preview-ap-colors': previewApColors }"
     :style="sharedViewport && projection ? { minWidth: `${displayWidth + 2}px` } : undefined" :aria-label="label('工程线路示意')">
     <header>
       <h3>{{ label('工程线路示意') }}</h3>
@@ -99,7 +101,7 @@ function spanStyle(start: number, end: number) {
           :title="`${intervalKind(interval)} · ${interval.name}`"
           @click="openInterval(interval)"
         >{{ interval.name }}</button>
-        <button v-for="anchor in projection.anchors" :key="anchor.id" class="axis-anchor" type="button"
+        <button v-for="anchor in projection.anchors.filter(item => !hideEndpointLabels || item.kind !== 'endpoint')" :key="anchor.id" class="axis-anchor" type="button"
           :class="{
             'axis-anchor-edge-start': edgeEndpointLabels && anchor.kind === 'endpoint' && anchor.position_m === 0,
             'axis-anchor-edge-end': edgeEndpointLabels && anchor.kind === 'endpoint' && anchor.position_m === projection.length_m,
@@ -168,6 +170,10 @@ button:focus-visible { z-index: 3; outline: 2px solid var(--el-color-primary); }
 .axis-spacing { position: absolute; inset: 5px auto auto 100%; color: var(--nc-text-secondary); font-size: 9px; white-space: nowrap; }
 .axis-point.is-uncertain { color: var(--el-color-danger); }
 .axis-point.is-selected { color: var(--el-color-primary); font-weight: 700; background: var(--el-color-primary-light-9); }
+.preview-ap-colors .axis-point { color: #059669; }
+.preview-ap-colors .axis-point::before { background: #059669; }
+.preview-ap-colors .axis-point.is-selected { color: #047857; background: color-mix(in srgb, #34d399 14%, transparent); }
+.preview-ap-colors .axis-point.is-uncertain { color: #059669; }
 .axis-interval, .axis-range { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; }
 .axis-interval { top: 13px; border-bottom: 1px dashed var(--nc-divider); }
 .axis-range { top: 143px; min-width: 6px; border-radius: 3px; background: var(--el-color-primary-light-9); }

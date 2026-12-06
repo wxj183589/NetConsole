@@ -53,6 +53,7 @@ const mileage = (value: number, side: CadSide) => formatRailChainage(value, { si
 const laneY = (side: CadSide) => lanes.value.find(lane => lane.side === side)?.y
 const connectedTracks = computed(() => lanes.value.length === 2 ? (props.connectedAuxiliaryTracks || [])
   .filter(track => laneY(track.start_side) != null && (!track.end_side || laneY(track.end_side) != null)) : [])
+const trackY = (track: (typeof connectedTracks.value)[number]) => auxiliaryY(connectedTracks.value.indexOf(track))
 function auxiliaryPoints(track: NonNullable<RailDesignEngineeringPreview['connected_auxiliary_tracks']>[number]) {
   const occupied = [-Infinity, -Infinity, -Infinity, -Infinity]
   return [...track.points].sort((a, b) => a.position_m - b.position_m).map(item => {
@@ -75,8 +76,7 @@ const stations = computed(() => {
   })
 })
 function color(point: RailDesignPoint): string {
-  return point.uncertain || point.interval_source === 'pending' ? '#94a3b8'
-    : point.active === false || props.spacingStatus?.[point.id] === 'exceeded' ? '#f87171' : '#34d399'
+  return point.active === false || props.spacingStatus?.[point.id] === 'exceeded' ? '#f87171' : '#34d399'
 }
 function intervalKind(interval: RailDesignAxisProjection['intervals'][number]): string {
   if (interval.boundary_source !== 'station_boundary') return '站中心参考区间 · 站界待补充'
@@ -144,25 +144,27 @@ function intervalKind(interval: RailDesignAxisProjection['intervals'][number]): 
         </template>
       </g>
       <text v-if="lanes.length === 2 && !connectedTracks.length" :x="plotWidth / 2" :y="middleY" text-anchor="middle" fill="#cbd5e1" font-size="16">← 下行　　上行 →</text>
-      <g v-for="(track, index) in connectedTracks" :key="track.id" :data-cad-aux-track="track.id">
-        <line :x1="x(track.start_position_m)" :x2="x(track.end_position_m)" :y1="auxiliaryY(index)" :y2="auxiliaryY(index)"
+      <g v-for="track in connectedTracks" :key="track.id" :data-cad-aux-track="track.id"
+        :data-cad-bounds-source="track.bounds_source || 'engineering'" :data-cad-station-id="track.station_id">
+        <line :x1="x(track.start_position_m)" :x2="x(track.end_position_m)" :y1="trackY(track)" :y2="trackY(track)"
           :stroke="track.type === 'turnback' ? '#c4b5fd' : '#93c5fd'" stroke-width="3" />
-        <line :x1="x(track.start_connection_position_m)" :x2="x(track.start_position_m)" :y1="laneY(track.start_side)" :y2="auxiliaryY(index)"
+        <line v-if="track.start_connection_position_m != null"
+          :x1="x(track.start_connection_position_m)" :x2="x(track.start_position_m)" :y1="laneY(track.start_side)" :y2="trackY(track)"
           stroke="#93c5fd" stroke-width="2" />
         <line v-if="track.end_side && track.end_connection_position_m != null"
-          :x1="x(track.end_position_m)" :x2="x(track.end_connection_position_m)" :y1="auxiliaryY(index)" :y2="laneY(track.end_side)"
+          :x1="x(track.end_position_m)" :x2="x(track.end_connection_position_m)" :y1="trackY(track)" :y2="laneY(track.end_side)"
           stroke="#93c5fd" stroke-width="2" />
-        <text :x="(x(track.start_position_m) + x(track.end_position_m)) / 2" :y="auxiliaryY(index) - 10"
-          text-anchor="middle" fill="#dbeafe" font-size="12">{{ track.name }}</text>
+        <text :x="x(track.start_position_m)" :y="trackY(track) - 14"
+          text-anchor="start" fill="#dbeafe" font-size="12">{{ track.name }}</text>
         <g v-if="showPoints !== false" v-for="item in auxiliaryPoints(track)" :key="item.id" :data-cad-aux-ap="item.id" class="cad-clickable" role="button" tabindex="0"
           @click="pointById.get(item.id) && emit('point', pointById.get(item.id)!)"
           @keydown.enter="pointById.get(item.id) && emit('point', pointById.get(item.id)!)">
-          <circle :cx="x(item.position_m)" :cy="auxiliaryY(index)" r="4" :fill="pointById.get(item.id) ? color(pointById.get(item.id)!) : '#94a3b8'" />
-          <text v-if="showLabels !== false" :x="x(item.position_m)" :y="auxiliaryY(index) + 22 + item.slot * 14" text-anchor="middle"
-            :fill="pointById.get(item.id) ? color(pointById.get(item.id)!) : '#dbeafe'" font-size="10">{{ pointById.get(item.id)?.code }}</text>
+          <circle :cx="x(item.position_m)" :cy="trackY(track)" r="4" :fill="pointById.get(item.id) ? color(pointById.get(item.id)!) : '#34d399'" />
+          <text v-if="showLabels !== false" :x="x(item.position_m)" :y="trackY(track) + 22 + item.slot * 14" text-anchor="middle"
+            :fill="pointById.get(item.id) ? color(pointById.get(item.id)!) : '#34d399'" font-size="10">{{ pointById.get(item.id)?.code }}</text>
           <title>{{ pointById.get(item.id)?.code }} · {{ pointById.get(item.id) ? formatRailDesignChainage(pointById.get(item.id)!) : '里程待确认' }}</title>
         </g>
-        <title>{{ mileage(track.start_m, track.start_side) }} — {{ mileage(track.end_m, track.start_side) }}</title>
+        <title>{{ mileage(track.start_m, track.start_side) }} — {{ mileage(track.end_m, track.start_side) }}{{ track.bounds_source === 'observed_points' ? ' · 源表 AP 范围' : '' }}</title>
       </g>
       <g v-if="showStations !== false" v-for="station in stations" :key="station.id" :data-cad-station="station.id"
         class="cad-clickable" role="button" tabindex="0" :aria-label="station.name"

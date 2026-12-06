@@ -19,6 +19,27 @@ const axis = (start_m: number, length_m: number, id: string, direction: 'up' | '
 })
 
 describe('CAD double-track drawing', () => {
+  it('uses green for APs with pending association and keeps observed storage between mainlines', () => {
+    const pending = { ...point('pending', 'left', 25300), uncertain: true, interval_source: 'pending' }
+    const wrapper = mount(Drawing, { props: {
+      axes: { left: axis(25000, 1000, 'pending', 'down'), right: axis(25000, 1000, 'up-ap', 'up') },
+      points: [pending, point('storage-ap', 'left', 25300)],
+      prefixes: { left: 'ZDK', right: 'YDK' }, directions: { left: 'down', right: 'up' }, width: 2400,
+      connectedAuxiliaryTracks: [{ id: 'storage', name: '左线存车线', type: 'stabling',
+        station_id: 'station', bounds_source: 'observed_points', start_side: 'left',
+        start_m: 25200, end_m: 25400, start_position_m: 200, end_position_m: 400,
+        points: [{ id: 'storage-ap', position_m: 300 }] }],
+    } })
+    expect(wrapper.get('[data-cad-ap=pending] rect').attributes('stroke')).toBe('#34d399')
+    const storage = wrapper.get('[data-cad-aux-track=storage]')
+    expect(storage.findAll('line')).toHaveLength(1)
+    expect(Number(storage.get('line').attributes('y1'))).toBeGreaterThan(170)
+    expect(Number(storage.get('line').attributes('y1'))).toBeLessThan(810)
+    expect(storage.get('[data-cad-aux-ap=storage-ap] circle').attributes('fill')).toBe('#34d399')
+    expect(storage.text()).toContain('左线存车线')
+    expect(storage.text()).not.toContain('端点资料待补充')
+    wrapper.unmount()
+  })
   it('draws only explicitly projected auxiliary turnout connections', () => {
     const wrapper = mount(Drawing, { props: {
       axes: { left: axis(25000, 1000, 'down-ap', 'down'), right: axis(25100, 1200, 'up-ap', 'up') },
@@ -46,6 +67,7 @@ describe('CAD double-track drawing', () => {
     expect(wrapper.get('svg').attributes('height')).toBe('1140')
     expect(wrapper.get('[data-cad-track=right] line').attributes('y1')).toBe('970')
     expect(wrapper.findAll('[data-cad-aux-ap]')).toHaveLength(3)
+    expect(wrapper.get('[data-cad-aux-track=turnback] [data-cad-aux-ap] circle').attributes('fill')).toBe('#34d399')
     await wrapper.setProps({ showLabels: false, showPoints: false })
     expect(wrapper.findAll('[data-cad-aux-ap]')).toHaveLength(0)
     wrapper.unmount()

@@ -151,6 +151,41 @@ def _connected_auxiliary_tracks(lines, data, axes, issues, points_by_line):
     return result
 
 
+def _observed_stabling_tracks(source_tracks, data, axes, points_by_line):
+    """Place workbook AP spans on their mainline axis without inventing turnout endpoints."""
+    result = []
+    for track in source_tracks:
+        side = track.get("side")
+        if track.get("type") != "stabling" or side not in axes or not track.get("station_id"):
+            continue
+        prefix = track.get("chainage_prefix")
+        main_prefix = data[side].get("chainage_prefix") or ("ZDK" if side == "left" else "YDK")
+        if prefix and prefix != main_prefix:
+            continue
+        selected = {point["id"]: point for point in points_by_line[track["parent_id"]]
+                    if point.get("side") == side and point.get("owner_station_id") == track["station_id"]}
+        if not track.get("point_ids") or any(uid not in selected for uid in track["point_ids"]):
+            continue
+        axis = axes[side]
+        try:
+            mapped = [{"id": uid, "position_m": axis.coordinate(
+                selected[uid]["mileage_m"], selected[uid].get("chainage_segment"), "存车线 AP")}
+                for uid in track["point_ids"]]
+        except DesignInputError:
+            continue
+        positions = [item["position_m"] for item in mapped]
+        if len(positions) < 2 or max(positions) <= min(positions):
+            continue
+        result.append({
+            "id": track["id"], "name": track["name"], "type": "stabling",
+            "station_id": track["station_id"], "bounds_source": "observed_points",
+            "start_side": side, "start_m": track["start_m"], "end_m": track["end_m"],
+            "start_position_m": min(positions), "end_position_m": max(positions),
+            "points": mapped,
+        })
+    return result
+
+
 def _preview_geometry(data, side, scope):
     line = data[side]
     source = data["rules"].get("source_workbook_identity") or {}
@@ -458,7 +493,10 @@ def engineering_preview(data, scope, point_interval_labels=None):
                           {uid: row.get("name", "") for uid, row in regions.items()}),
         by_auxiliary=auxiliary, by_line=main_lines,
     )
-    connected_auxiliary_tracks = _connected_auxiliary_tracks(data.get("auxiliary", []), data, axes_by_side, issues, by_line)
+    connected_auxiliary_tracks = [
+        *_connected_auxiliary_tracks(data.get("auxiliary", []), data, axes_by_side, issues, by_line),
+        *_observed_stabling_tracks(source_tracks, data, axes_by_side, by_line),
+    ]
     placed = {
         row["id"] for projection in (*alignments.values(), *aux_alignments.values())
         for row in projection["points"]

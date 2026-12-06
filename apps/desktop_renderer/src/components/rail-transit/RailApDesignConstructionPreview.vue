@@ -23,7 +23,7 @@ const layerList = [
 ] as const
 const layers = reactive({
   left: true, right: true, points: true, stations: true, curve: true, chainage: true,
-  environment: true, stabling: false, turnback: false, auxiliary: false, access: false, spacing: false,
+  environment: true, stabling: true, turnback: false, auxiliary: false, access: false, spacing: false,
   labels: true, mileage: true, ownership: true, intervals: true,
 })
 const filters = reactive({ station: '', interval: '', direction: '', type: '', region: '' })
@@ -44,6 +44,8 @@ const summary = computed(() => props.engineering?.engineering_summary)
 const stations = computed(() => props.data.stations.map(station => ({ value: station.id, label: station.name })))
 const stationById = computed(() => new Map(props.data.stations.map(station => [station.id, station])))
 const lineById = computed(() => new Map(props.data.auxiliary.map(line => [line.id, line])))
+const sourceTracks = computed(() => props.engineering?.source_auxiliary_tracks || [])
+const sourceTrackForPoint = (point: RailDesignPoint) => sourceTracks.value.find(track => track.point_ids.includes(point.id))
 const regionById = computed(() => new Map(props.data.regions?.map(region => [region.id, region])))
 const intervalById = computed(() => new Map(sides.flatMap(side => props.engineering?.alignments[side]?.intervals || []).map(item => [item.id, item])))
 const projectionIntervals = computed(() => new Map(sides.flatMap(side => props.engineering?.alignments[side]?.points || []).map(item => [item.id, item.interval_id])))
@@ -78,7 +80,8 @@ function matchingPoint(point: RailDesignPoint): boolean {
   const position = projection?.points.find(item => item.id === point.id)?.position_m
   const inFocus = focus && position != null && position >= focus.start && position <= focus.end
   return displayMode.value !== 'conditions' && layers.points && point.active !== false && (type === 'mainline' ? point.side !== 'shared' && layers[point.side] : layers[type])
-    && (!filters.station || (type === 'mainline' ? Boolean(inFocus) : line?.station_id === filters.station))
+    && (!filters.station || (type === 'mainline' ? Boolean(inFocus)
+      : line?.station_id === filters.station || sourceTrackForPoint(point)?.station_id === filters.station))
     && (!filters.interval || pointInterval(point) === filters.interval)
     && (!filters.direction || point.direction === filters.direction)
     && (!filters.type || type === filters.type)
@@ -100,7 +103,9 @@ const axisWidth = computed(() => zoom.value === 0 ? Math.max(900, viewport.value
 const matchingAuxiliary = computed(() => props.data.auxiliary.filter(line => {
   const type = line.type === 'stabling' || line.type === 'turnback' ? line.type : accessLineTypes.has(line.type) ? 'access' : 'auxiliary'
   return displayMode.value !== 'conditions' && layers[type] && (!filters.type || filters.type === type) && (!filters.region || filters.region === line.region_id)
-    && (!filters.station || filters.station === line.station_id || points.value.some(point => point.auxiliary_id === line.id))
+    && (!filters.station || filters.station === line.station_id
+      || sourceTracks.value.some(track => track.parent_id === line.id && track.station_id === filters.station)
+      || points.value.some(point => point.auxiliary_id === line.id))
     && !filters.interval && (!filters.direction || filters.direction === line.direction || filters.direction === 'not_applicable')
 }))
 type SourceTrack = NonNullable<RailDesignEngineeringPreview['source_auxiliary_tracks']>[number]
@@ -124,7 +129,9 @@ const accessPairs = computed<AccessPair[]>(() => {
 const pairedAccessIds = computed(() => new Set(accessPairs.value.flatMap(pair => [pair.down.id, pair.up.id])))
 const displayAuxiliary = computed(() => matchingAuxiliary.value.flatMap<{ line: RailDesignAuxiliaryLine; track?: SourceTrack }>(line => {
   if (pairedAccessIds.value.has(line.id)) return []
-  const tracks = props.engineering?.source_auxiliary_tracks?.filter(track => track.parent_id === line.id) || []
+  const projectedIds = new Set(props.engineering?.connected_auxiliary_tracks?.map(track => track.id))
+  const tracks = sourceTracks.value.filter(track => track.parent_id === line.id && !projectedIds.has(track.id))
+  if (line.type === 'stabling' && sourceTracks.value.some(track => track.parent_id === line.id) && !tracks.length) return []
   return tracks.length ? tracks.map(track => ({ line: track, track })) : [{ line, track: undefined }]
 }))
 function accessAxes(pair: AccessPair): Partial<Record<'left' | 'right', RailDesignAxisProjection>> {
@@ -192,6 +199,7 @@ function axis(projection?: RailDesignAxisProjection | null): RailDesignAxisProje
 const visibleConnectedTracks = computed(() => (props.engineering?.connected_auxiliary_tracks || []).flatMap(track => {
   const layer = track.type === 'stabling' ? 'stabling' : track.type === 'turnback' ? 'turnback' : 'auxiliary'
   if (!layers[layer] || filters.type && filters.type !== layer || filters.region) return []
+  if (filters.station && track.station_id && track.station_id !== filters.station) return []
   const source = props.engineering?.alignments[track.start_side]
   if (!source) return []
   const interval = source.intervals.find(item => item.id === filters.interval)
@@ -205,7 +213,7 @@ const visibleConnectedTracks = computed(() => (props.engineering?.connected_auxi
   const endStart = endInterval?.start_m ?? endFocus?.start ?? 0
   return [{ ...track, start_position_m: track.start_position_m - start,
     end_position_m: track.end_position_m - start,
-    start_connection_position_m: track.start_connection_position_m - start,
+    start_connection_position_m: track.start_connection_position_m == null ? undefined : track.start_connection_position_m - start,
     end_connection_position_m: track.end_connection_position_m == null ? undefined : track.end_connection_position_m - endStart,
     points: track.points.filter(item => item.position_m >= start && item.position_m <= end)
       .map(item => ({ ...item, position_m: item.position_m - start })) }]
@@ -399,9 +407,9 @@ watch(() => props.data, next => {
             <button type="button" @click="applyZoom(0)">{{ label('适应宽度') }}</button>
             <button type="button" @click="resetView">{{ label('重置视图') }}</button>
           </div>
-          <div ref="viewport" class="preview-viewport" :class="{ 'station-focus': focusMode, 'auxiliary-only': Boolean(filters.type && filters.type !== 'mainline') }" tabindex="0" :aria-label="label('工程线路示意')"
+          <div ref="viewport" class="preview-viewport" :class="{ 'station-focus': focusMode, 'auxiliary-only': Boolean(filters.type && filters.type !== 'mainline' && !visibleConnectedTracks.length) }" tabindex="0" :aria-label="label('工程线路示意')"
             @pointerdown="beginPan" @pointermove="pan" @pointerup="endPan" @pointercancel="endPan" @keydown="scrollWithKeyboard">
-            <RailApDesignCadDrawing v-if="(!filters.type || filters.type === 'mainline') && !filters.region && engineering"
+            <RailApDesignCadDrawing v-if="(!filters.type || filters.type === 'mainline' || visibleConnectedTracks.length > 0) && !filters.region && engineering"
               :axes="{
                 left: layers.left && (!filters.direction || engineering.alignments.left?.direction === filters.direction)
                   && (!filters.interval || engineering.alignments.left?.intervals.some(item => item.id === filters.interval))
@@ -432,11 +440,12 @@ watch(() => props.data, next => {
               <p v-if="accessPairIssue(line)" class="preview-endpoint-pending">{{ accessPairIssue(line) }}</p>
               <p v-if="track?.bounds_source === 'observed_points'" class="preview-source-bounds">
                 <span>{{ label('源表点位范围') }} {{ sourceTrackRange(track) }}</span>
-                <span class="preview-endpoint-pending">{{ label('端点资料待补充') }}</span>
+                <span v-if="line.type !== 'stabling'" class="preview-endpoint-pending">{{ label('端点资料待补充') }}</span>
               </p>
               <RailApDesignAxis :side="track?.side === 'shared' ? undefined : track?.side" :prefix="line.chainage_prefix" :local="line.positioning === 'local'" :projection="axis(engineering?.aux_alignments?.[line.id])"
                 :points="points" :selected-id="selectedPoint?.id" :viewport-width="axisWidth" shared-viewport readable :show-spacing="layers.spacing"
-                :spacing-labels="spacing" show-point-chainage edge-endpoint-labels @point="openPoint" />
+                :spacing-labels="spacing" show-point-chainage :edge-endpoint-labels="line.type !== 'stabling'"
+                :hide-endpoint-labels="line.type === 'stabling'" preview-ap-colors @point="openPoint" />
               <div v-if="!engineering?.aux_alignments?.[line.id]" class="preview-point-links">
                 <button v-for="point in points.filter(item => item.auxiliary_id === line.id)" :key="point.id" type="button" @click="openPoint(point)">{{ point.code }}</button>
               </div>

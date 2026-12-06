@@ -59,6 +59,27 @@ def test_documented_auxiliary_turnouts_project_without_inventing_missing_connect
     assert projected[1]["end_side"] == "right"
 
 
+def test_observed_left_and_right_stabling_spans_use_mainline_chainage_without_turnouts(design):
+    station = design["stations"][1]["id"]
+    tracks = []
+    for side in ("left", "right"):
+        tracks.append({"id": f"{side}-storage", "name": f"{side}存车线", "side": side,
+                       "station_id": station, "point_ids": [f"{side}-1", f"{side}-2"],
+                       "observed_start_m": 1450, "observed_end_m": 1600})
+        design["points"].extend({"id": f"{side}-{index}", "side": side,
+                                 "auxiliary_id": "storage", "owner_station_id": station,
+                                 "mileage_m": mileage, "active": True}
+                                for index, mileage in ((1, 1450), (2, 1600)))
+    design["auxiliary"] = [{"id": "storage", "name": "存车线", "type": "stabling",
+                            "source_tracks": tracks}]
+    projected = engineering_preview(design, "p")["connected_auxiliary_tracks"]
+    assert [(row["id"], row["start_side"], row["start_position_m"], row["end_position_m"])
+            for row in projected] == [("left-storage", "left", 450, 600),
+                                      ("right-storage", "right", 450, 600)]
+    assert all(row["bounds_source"] == "observed_points" and "start_connection_position_m" not in row
+               and row["station_id"] == station and len(row["points"]) == 2 for row in projected)
+
+
 def test_three_explicit_segments_resolve_repeated_boundary_and_detect_invalid_references(design):
     design["chainages"] = [
         {"side": "left", "before_m": 1500, "after_m": 1400},
