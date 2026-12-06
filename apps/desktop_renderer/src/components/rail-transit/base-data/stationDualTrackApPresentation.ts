@@ -38,6 +38,7 @@ export interface TrackInterval {
   uid: string
   label: string
   source: 'formal' | 'workbook_station_chainage' | 'pending'
+  mileageBounds?: [number, number]
   tracks: Record<TrackDirection, TrackOwnerRun[]>
   pending: PendingTrackAp[]
 }
@@ -193,10 +194,17 @@ export function buildStationDualTrackLayout(
   function toTrackInterval(side: TrackSide, left: boolean): TrackInterval {
     const derived = side.interval ? undefined : designInterval(side, station, left, designs, stations)
     const interval = side.interval ?? derived
+    const section = side.interval?.sections.up
+    const adjacentMileage = stations.get(side.anchor.uid)?.station?.center_mileage_m
+    const stationMileage = station.station?.center_mileage_m
+    const start = section?.section_mileage_start_m ?? adjacentMileage
+    const end = section?.section_mileage_end_m ?? stationMileage
     return {
       uid: interval?.uid || '',
       label: interval?.label || t('station_dual_track.intervalPending', '正式区间待配置'),
       source: side.interval ? 'formal' : derived ? 'workbook_station_chainage' : 'pending',
+      mileageBounds: typeof start === 'number' && typeof end === 'number' && start !== end
+        ? [Math.min(start, end), Math.max(start, end)] : undefined,
       tracks: { up: [], down: [] },
       pending: [],
     }

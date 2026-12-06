@@ -30,7 +30,7 @@ const props = defineProps<{
 const emit = defineEmits<{ workspace: [value: StationWorkspace]; refresh: []; station: [uid: string] }>()
 
 type ViewKey = 'overview' | 'device' | 'section'
-const view = ref<ViewKey>('device')
+const view = ref<ViewKey>('section')
 const workspace = ref<StationWorkspace>()
 const loading = ref(false)
 const loadError = ref('')
@@ -234,6 +234,8 @@ function updateAreaType(value: string | number | boolean | undefined): void {
 }
 
 watch([() => props.siteId, () => props.node.uid], () => {
+  const alreadyShowingSection = view.value === 'section'
+  view.value = 'section'
   workspace.value = undefined
   switchFilter.value = ''
   areaFilter.value = ''
@@ -241,7 +243,7 @@ watch([() => props.siteId, () => props.node.uid], () => {
   selectedIds.value = []
   activeAp.value = undefined
   drawerOpen.value = false
-  void load()
+  if (alreadyShowingSection) void load()
 }, { immediate: true })
 
 watch(view, selected => { if (selected === 'section') void load() })
