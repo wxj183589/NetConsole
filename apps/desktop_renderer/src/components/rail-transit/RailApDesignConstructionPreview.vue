@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import type { RailDesignAuxiliaryLine, RailDesignAxisProjection, RailDesignData, RailDesignEngineeringPreview, RailDesignPoint, RailDesignSide, RailDesignStatisticRow } from '../../api/railApDesign'
 import { formatRailChainage, formatRailDesignChainage } from '../../utils/railChainage'
 import RailApDesignAxis from './RailApDesignAxis.vue'
@@ -29,6 +29,21 @@ const layers = reactive({
 const filters = reactive({ station: '', interval: '', direction: '', type: '', region: '' })
 const zoom = ref(1)
 const viewport = ref<HTMLElement>()
+const directionCenterX = ref<number>()
+let viewportObserver: ResizeObserver | undefined
+function updateDirectionCenter(): void {
+  const el = viewport.value
+  directionCenterX.value = el ? el.scrollLeft + el.clientWidth / 2 : undefined
+}
+watch(viewport, el => {
+  viewportObserver?.disconnect()
+  if (el && typeof ResizeObserver !== 'undefined') {
+    viewportObserver = new ResizeObserver(updateDirectionCenter)
+    viewportObserver.observe(el)
+  }
+  updateDirectionCenter()
+}, { flush: 'post' })
+onBeforeUnmount(() => viewportObserver?.disconnect())
 const selectedPoint = ref<RailDesignPoint>()
 const selectedStation = ref('')
 const selectedInterval = ref('')
@@ -407,7 +422,7 @@ watch(() => props.data, next => {
             <button type="button" @click="applyZoom(0)">{{ label('适应宽度') }}</button>
             <button type="button" @click="resetView">{{ label('重置视图') }}</button>
           </div>
-          <div ref="viewport" class="preview-viewport" :class="{ 'station-focus': focusMode, 'auxiliary-only': Boolean(filters.type && filters.type !== 'mainline' && !visibleConnectedTracks.length) }" tabindex="0" :aria-label="label('工程线路示意')"
+          <div ref="viewport" class="preview-viewport" :class="{ 'station-focus': focusMode, 'auxiliary-only': Boolean(filters.type && filters.type !== 'mainline' && !visibleConnectedTracks.length) }" tabindex="0" :aria-label="label('工程线路示意')" @scroll="updateDirectionCenter"
             @pointerdown="beginPan" @pointermove="pan" @pointerup="endPan" @pointercancel="endPan" @keydown="scrollWithKeyboard">
             <RailApDesignCadDrawing v-if="(!filters.type || filters.type === 'mainline' || visibleConnectedTracks.length > 0) && !filters.region && engineering"
               :axes="{
@@ -420,7 +435,7 @@ watch(() => props.data, next => {
               }"
               :prefixes="{ left: data.left.chainage_prefix, right: data.right.chainage_prefix }"
               :directions="{ left: data.left.direction, right: data.right.direction }"
-              :points="points" :width="axisWidth" :selected-id="selectedPoint?.id" :focused-station-id="filters.station"
+              :points="points" :width="axisWidth" :direction-center-x="directionCenterX" :selected-id="selectedPoint?.id" :focused-station-id="filters.station"
               :show-points="layers.points" :show-labels="layers.labels" :show-stations="layers.stations"
               :show-ownership="layers.ownership" :show-curves="layers.curve" :show-chainage="layers.mileage"
               :show-intervals="layers.intervals" :show-spacing="layers.spacing" :spacing="spacing" :spacing-status="spacingStatus"
@@ -428,7 +443,7 @@ watch(() => props.data, next => {
               @point="openPoint" @station="openStation" @interval="openInterval" @curve="openCurve" />
             <section v-for="pair in accessPairs" :key="pair.id" class="preview-access-pair" :data-access-pair="pair.id">
               <h3>{{ regionById.get(pair.down.region_id || '')?.name || pair.down.name }}</h3>
-              <RailApDesignCadDrawing :axes="accessAxes(pair)" :points="accessPoints(pair)" :width="axisWidth"
+              <RailApDesignCadDrawing :axes="accessAxes(pair)" :points="accessPoints(pair)" :width="axisWidth" :direction-center-x="directionCenterX"
                 :prefixes="{ left: pair.down.chainage_prefix, right: pair.up.chainage_prefix }"
                 :directions="{ left: 'down', right: 'up' }" :selected-id="selectedPoint?.id"
                 :show-points="layers.points" :show-labels="layers.labels" :show-chainage="layers.mileage"

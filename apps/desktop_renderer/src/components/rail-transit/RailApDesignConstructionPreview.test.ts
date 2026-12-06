@@ -36,6 +36,24 @@ const engineering: RailDesignEngineeringPreview = {
 const propertiesText = () => document.querySelector('.preview-properties')?.textContent || ''
 
 describe('AP construction drawing preview', () => {
+  it('keeps both direction labels centered in the scrolling CAD viewport', async () => {
+    const wrapper = mount(Preview, { props: { data, engineering: {
+      ...engineering, alignments: { ...engineering.alignments,
+        right: { ...engineering.alignments.left!, direction: 'up' as const, points: [] },
+      },
+    } } })
+    const viewport = wrapper.get('.preview-viewport')
+    Object.defineProperty(viewport.element, 'clientWidth', { value: 800, configurable: true })
+    viewport.element.scrollLeft = 500
+    await viewport.trigger('scroll')
+    expect(wrapper.get('[data-cad-direction=down]').attributes('x')).toBe('900')
+    expect(wrapper.get('[data-cad-direction=up]').attributes('x')).toBe('900')
+    viewport.element.scrollLeft = 700
+    await viewport.trigger('scroll')
+    expect(wrapper.get('[data-cad-direction=down]').attributes('x')).toBe('1100')
+    expect(wrapper.get('[data-cad-direction=up]').attributes('x')).toBe('1100')
+    wrapper.unmount()
+  })
   it('opens the source curve chainages and design interval from the drawing band', async () => {
     const withCurve = { ...engineering, alignments: { left: {
       ...engineering.alignments.left!, ranges: [{ id: 'curve', kind: 'curve' as const,
