@@ -63,6 +63,9 @@ const selectedPointId = ref('')
 const selectedFeature = shallowRef<RailDesignAxisFeature>()
 const drilldown = shallowRef<RailDesignStatisticRow>()
 const engineering = shallowRef<RailDesignEngineeringPreview>()
+const showEngineeringWarning = computed(() => Boolean(engineering.value?.code && engineering.value.code !== 'OK'
+  && engineering.value.message && !engineering.value.issues.some(issue =>
+    issue.code === 'SOURCE_CHAINAGE_REVIEW' && issue.message === engineering.value?.message)))
 const associationPreview = shallowRef<AssociationPreview>()
 const projectionError = ref('')
 const projectionMessage = ref('')
@@ -1037,7 +1040,7 @@ onBeforeRouteLeave(mayLeave)
             <span>{{ projectionMessage || label(projectionError === '405' ? '工程接口版本不匹配，请重新启动 NetConsole 后重试' : projectionError === '409' ? '设计版本已更新，请刷新' : '工程计算暂不可用') }} <small v-if="projectionError">HTTP {{ projectionError }}</small></span>
             <el-button @click="projectionError === '409' ? refreshDesign() : projectionAttempt++">{{ label('重试') }}</el-button>
           </div>
-          <div v-if="engineering?.code && engineering.code !== 'OK' && engineering.message" class="projection-warning" role="status">{{ engineering.message }}</div>
+          <div v-if="showEngineeringWarning" class="projection-warning" role="status">{{ engineering?.message }}</div>
           <RailApDesignConstructionPreview :key="workspace.project.id" :data="projectionData!" :engineering="engineering"
             :interval-labels="workspace.point_interval_labels" :project-name="workspace.project.name" :version-label="versionLabel"
             @scope="reportScope = $event" />
@@ -1065,7 +1068,7 @@ onBeforeRouteLeave(mayLeave)
             <span>{{ projectionMessage || label('工程计算暂不可用') }} <small v-if="projectionError">HTTP {{ projectionError }}</small></span>
             <el-button size="small" @click="projectionAttempt++">{{ label('重试') }}</el-button>
           </div>
-          <div v-if="engineering?.code && engineering.code !== 'OK' && engineering.message && ['left', 'right', 'access', 'auxiliary', 'statistics'].includes(tab)" class="projection-warning" role="status">{{ engineering.message }}</div>
+          <div v-if="showEngineeringWarning && ['left', 'right', 'access', 'auxiliary', 'statistics'].includes(tab)" class="projection-warning" role="status">{{ engineering?.message }}</div>
           <template v-if="tab === 'project'">
             <div class="design-form">
               <label>{{ label('项目名称') }} <output>{{ workspace.project.name }}</output></label>

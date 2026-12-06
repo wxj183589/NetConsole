@@ -118,6 +118,19 @@ describe('AP placement design workspace', () => {
     expect(view.get('.design-modes [aria-pressed=true]').text()).toBe('设计编辑模式')
     expect(view.findComponent({ name: 'RailApDesignConstructionPreview' }).exists()).toBe(true)
   })
+  it('hides the source chainage review banner while retaining the engineering issue', async () => {
+    const message = '长短链原文与差值待核查，图中暂未应用此修正：ZDK48+152.175长链2.175米=ZDK48+15.000'
+    api.getSavedRailDesignEngineering.mockResolvedValue({
+      code: 'AP_DESIGN_PARTIAL_ENGINEERING_AXIS', message,
+      issues: [{ code: 'SOURCE_CHAINAGE_REVIEW', message, side: 'left' }], alignments: {},
+      statistics: { total: 0, left: 0, right: 0, auxiliary: 0, station_count: 0, region_count: 0, auxiliary_count: 0,
+        pending: 0, by_owner: [], by_interval: [], by_direction: [], by_region: [], by_auxiliary: [] },
+    } satisfies RailDesignEngineeringPreview)
+    const { view } = await openPage(false)
+    await vi.waitFor(() => expect(api.getSavedRailDesignEngineering).toHaveBeenCalled())
+    expect(view.findAll('.projection-warning')).toHaveLength(0)
+    expect(view.text()).not.toContain(message)
+  })
   it('opens a published snapshot read-only and forks only after explicit confirmation', async () => {
     const published = { ...workspace, version: { ...workspace.version, status: 'published' as const } }
     api.getRailDesignProject.mockResolvedValue(published)
