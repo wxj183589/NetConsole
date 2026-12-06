@@ -29,7 +29,17 @@ def main() -> int:
     parser.add_argument("--backfill-distance", action="store_true", help="仅按原始工作簿补录现有发布版本缺失的前序 AP 距离")
     parser.add_argument("--backfill-chainage-prefix", action="store_true", help="仅按原始工作簿补录现有发布版本缺失的线路公里标前缀")
     parser.add_argument("--backfill-distance-display", action="store_true", help="仅按原始工作簿补录现有发布版本缺失的精确公式距离显示值")
+    parser.add_argument("--backfill-geometry-version", action="append", default=[], metavar="UUID",
+                        help="按原始工作簿核对指定设计版本的辅助线路和断链投影元数据，可重复指定")
+    parser.add_argument("--geometry-fingerprint", default="", help="几何元数据补录预览的指纹")
     args = parser.parse_args()
+    if args.backfill_geometry_version:
+        if args.backfill_distance or args.backfill_chainage_prefix or args.backfill_distance_display:
+            parser.error("几何投影元数据补录须独立执行")
+        if args.apply and not args.geometry_fingerprint:
+            parser.error("应用几何补录前须使用预览指纹")
+    elif args.geometry_fingerprint:
+        parser.error("预览指纹须与指定设计版本一并使用")
     dev_root = Path(r"D:\NetConsoleData-dev")
     if dev_root.resolve() != dev_root or not dev_root.is_dir():
         parser.error("真实开发数据根不存在或指向其他路径")
@@ -56,6 +66,7 @@ def main() -> int:
         aliases=aliases, evidence=args.station_evidence, apply=args.apply, backfill_distance=args.backfill_distance,
         backfill_chainage_prefix=args.backfill_chainage_prefix,
         backfill_distance_display=args.backfill_distance_display,
+        geometry_version_ids=args.backfill_geometry_version, geometry_fingerprint=args.geometry_fingerprint,
     )
     print(json.dumps({
         **result, "site_id": site,

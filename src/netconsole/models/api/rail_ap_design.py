@@ -11,11 +11,15 @@ VersionStatus = Literal["draft", "published", "archived"]
 
 
 class DesignData(ApiModel):
+    project_engineering: DesignRow = Field(default_factory=dict)
+    facility_counts: list[DesignRow] = Field(default_factory=list, max_length=10000)
     rules: DesignRow = Field(default_factory=dict)
     stations: list[DesignRow] = Field(default_factory=list, max_length=4000)
     left: DesignRow = Field(default_factory=dict)
     right: DesignRow = Field(default_factory=dict)
     chainages: list[DesignRow] = Field(default_factory=list, max_length=10000)
+    chainage_segments: list[DesignRow] = Field(default_factory=list, max_length=10000)
+    regions: list[DesignRow] = Field(default_factory=list, max_length=10000)
     auxiliary: list[DesignRow] = Field(default_factory=list, max_length=10000)
     points: list[DesignRow] = Field(default_factory=list, max_length=50000)
 
@@ -35,6 +39,7 @@ class DesignVersion(ApiModel):
     number: int
     status: VersionStatus
     revision: int
+    created_at: str = ""
 
 
 class DesignVersionDetail(DesignVersion):
@@ -65,6 +70,14 @@ class DesignSave(DesignRevision):
     data: DesignData
 
 
+class DesignEngineeringPreview(ApiModel):
+    data: DesignData
+
+
+class DesignGenerateRequest(DesignSave):
+    auxiliary_id: str = Field(default="", max_length=80)
+
+
 class DesignPublish(DesignRevision):
     explicit_confirmation: Literal[True]
     expected_published_version_id: str | None = Field(max_length=80)
@@ -75,6 +88,8 @@ class DesignPublishPreview(ApiModel):
     added: list[DesignRow]
     changed: list[DesignRow]
     removed: list[DesignRow]
+    engineering_changes: list[str] = Field(default_factory=list)
+    review_point_ids: list[str] = Field(default_factory=list)
 
 
 class PublishedDesignPoint(ApiModel):

@@ -156,6 +156,89 @@ def test_historical_formats_and_cached_formula_evidence():
     assert sheets["工程附注"]["rows"] == [["未知字段须保留"]]
     codes = {entry["code"] for entry in result["issues"]}
     assert {"FORMULA_UNRESOLVED", "STATION_UNRESOLVED", "UNKNOWN_SHEET"}.issubset(codes)
+    assert result["data"]["chainage_segments"] == []
+    assert result["data"]["regions"] == []
+
+
+def test_workbook_roundtrip_keeps_endpoint_names_chainage_segments_and_regions():
+    data = {
+        "left": {"low_endpoint_name": "西端", "high_endpoint_name": "东端", "start_m": 0, "end_m": 810.125},
+        "right": {"low_endpoint_name": "西端右线", "high_endpoint_name": "东端右线", "start_m": 5, "end_m": 819},
+        "chainage_segments": [dict(
+            side="left", id="segment-left-a", number=0, start_m=0, end_m=660.125,
+            start_segment=0, end_segment=1, remark="长链前",
+        )],
+        "regions": [dict(id="region-yard", name="车辆段", type="depot", station_uid="formal-station", remark="工程区域")],
+        "auxiliary": [dict(
+            id="aux-1", name="入段线", type="depot_entry", region_id="region-yard", start_name="岔口",
+            end_name="停车库", connection_uid="formal-switch", length_m=122.125, positioning="chainage",
+            start_m=0, end_m=122.125, rules={"min_spacing_m": 70, "variants": [{"radius_max_m": 300}]},
+            remark="按设计资料布置",
+        )],
+    }
+    imported = read_design_workbook(write_design_workbook(data))
+    assert imported["issues"] == []
+    for kind in ("left", "right"):
+        assert {field: imported["data"][kind][field] for field in data[kind]} == data[kind]
+    for kind in ("chainage_segments", "regions", "auxiliary"):
+        [source], [record] = data[kind], imported["data"][kind]
+        assert {field: record[field] for field in source} == source
+
+
+def test_workbook_roundtrip_keeps_cad_station_curve_and_manual_facility_inputs():
+    data = {
+        "project_engineering": {
+            "line_name": "九号线", "design_version": "V2", "description": "项目说明",
+            "cad_origin": {"x": -10.125, "y": 0, "unit": "m", "crs": "现场坐标系"},
+            "drawings": [{"id": "cad-01", "name": "工程基图", "version": "A2", "reference": "归档图号123", "remark": "不含实物"}],
+        },
+        "stations": [{"id": "station-1", "name": "示例站", "sequence": 0, "station_type": "underground", "shared_center_m": 0}],
+        "left": {"start_m": 0, "end_m": 980, "curves": [{"radius_m": 600, "start_m": 100, "end_m": 270, "length_m": 180.25, "curve_direction": "left"}]},
+        "facility_counts": [{"id": "count-1", "region_id": "depot-1", "indoor_count": 11, "yard_count": 0, "other_count": 1, "remark": "根据图纸统计"}],
+        "engineering_summary": {
+            "totals": [{"name": "正线左线", "count": 6, "source": "points"}], "point_total": 6, "manual_total": 12, "total": 18,
+            "stations": [{"name": "示例站", "count": 6, "left_low": 2, "left_high": 4}],
+            "facilities": [{"name": "示例车辆段", "type": "depot", "indoor_count": 11, "yard_count": 0, "other_count": 1, "count": 12}],
+            "access": [{"name": "正线联络", "type": "depot_entry", "count": 0}],
+        },
+    }
+    encoded = write_design_workbook(data)
+    result = read_design_workbook(encoded)
+    assert result["issues"] == []
+    for kind in ("stations", "facility_counts"):
+        [source], [record] = data[kind], result["data"][kind]
+        assert {field: record[field] for field in source} == source
+    engineering = result["data"]["project_engineering"]
+    assert engineering["cad_origin"] == data["project_engineering"]["cad_origin"]
+    assert {field: engineering[field] for field in ("line_name", "design_version", "description")} == {
+        field: data["project_engineering"][field] for field in ("line_name", "design_version", "description")
+    }
+    [drawing] = data["project_engineering"]["drawings"]
+    assert {field: engineering["drawings"][0][field] for field in drawing} == drawing
+    [curve] = data["left"]["curves"]
+    assert {field: result["data"]["left"]["curves"][0][field] for field in curve} == curve
+    assert "engineering_summary" not in result["data"]
+    workbook = load_workbook(io.BytesIO(encoded), read_only=True)
+    stats_rows = [tuple(cell for cell in row if cell is not None) for row in workbook["工程AP数量统计"].values]
+    assert ("全线AP总数", 18, "汇总") in stats_rows
+    assert ("示例车辆段", "车辆段", 11, 0, 1, 12, "人工统计") in stats_rows
+    workbook.close()
+
+
+def test_export_job_derives_summary_from_version_data():
+    from netconsole.models.api.rail_ap_design import DesignData
+
+    data = DesignData(
+        regions=[{"id": "yard", "name": "北停车场", "type": "parking_yard"}],
+        facility_counts=[{"id": "count", "region_id": "yard", "indoor_count": 9}],
+        points=[{"id": "left", "code": "Z-01", "side": "left", "direction": "down", "quantity": 3}],
+    ).model_dump()
+    workbook = load_workbook(io.BytesIO(write_design_workbook({
+        **data, "engineering_summary_project_id": "project",
+    })), read_only=True)
+    rows = [tuple(cell for cell in row if cell is not None) for row in workbook["工程AP数量统计"].values]
+    assert ("全线AP总数", 12, "汇总") in rows
+    workbook.close()
 
 
 def test_stable_ids_and_duplicate_codes_require_confirmation():

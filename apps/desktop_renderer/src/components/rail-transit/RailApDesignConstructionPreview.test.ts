@@ -1,0 +1,131 @@
+// @vitest-environment happy-dom
+import { mount } from '@vue/test-utils'
+import { describe, expect, it } from 'vitest'
+import type { RailDesignData, RailDesignEngineeringPreview, RailDesignPoint } from '../../api/railApDesign'
+import Preview from './RailApDesignConstructionPreview.vue'
+
+const point: RailDesignPoint = {
+  id: 'one', code: 'AP-01', side: 'left', direction: 'down', mileage_m: 150, continuous_m: 150,
+  station_id: 'a', owner_station_id: 'a', interval_id: 'ab', source: 'import', active: true, locked: false, remark: '原表',
+}
+const alignment = { prefix: 'Z', direction: 'down' as const, curves: [], environments: [], ownership_boundaries: [] }
+const data: RailDesignData = {
+  rules: { variants: [] },
+  left: alignment, right: { ...alignment, direction: 'up' },
+  stations: [{ id: 'a', code: '1', name: '甲站', platform_length_m: 100 }, { id: 'b', code: '2', name: '乙站', platform_length_m: 100 }],
+  chainages: [], auxiliary: [], points: [point],
+  regions: [{ id: 'yard', name: '测试停车场', type: 'parking_yard' }],
+}
+const interval = { id: 'ab', name: '甲—乙', from_id: 'a', to_id: 'b', direction: 'down' as const, start_m: 100, end_m: 200 }
+const engineering: RailDesignEngineeringPreview = {
+  issues: [],
+  alignments: { left: {
+    start_m: 0, end_m: 400, length_m: 400, direction: 'down',
+    anchors: [{ id: 'a', name: '甲站', kind: 'station', mileage_m: 100, position_m: 100 }],
+    intervals: [interval], points: [{ id: 'one', position_m: 150, interval_id: 'ab' }], ranges: [],
+  } },
+  statistics: {
+    total: 1, left: 1, right: 0, auxiliary: 0, station_count: 2, region_count: 1, auxiliary_count: 0,
+    pending: 0, by_owner: [], by_interval: [], by_direction: [], by_region: [], by_auxiliary: [],
+  },
+  engineering_summary: {
+    total: 4, point_total: 1, manual_total: 3, stations: [], access: [], totals: [],
+    facilities: [{ id: 'yard', name: '测试停车场', type: 'parking_yard', indoor_count: 1, yard_count: 2, other_count: 0, count: 3, source: 'manual' }],
+  },
+}
+
+describe('AP construction drawing preview', () => {
+  it('distinguishes the observed workbook span from confirmed engineering endpoints and preserves boundary labels', () => {
+    const line = { id: 'access', name: '车辆段入段线', type: 'depot_entry', positioning: 'chainage', chainage_prefix: 'CRDK' }
+    const sourceTrack = { ...line, id: 'source-access', parent_id: 'access', side: 'shared' as const,
+      bounds_source: 'observed_points' as const, point_ids: [], start_m: 0, end_m: 545 }
+    const wrapper = mount(Preview, { props: {
+      data: { ...data, auxiliary: [line] },
+      engineering: { ...engineering, source_auxiliary_tracks: [sourceTrack], aux_alignments: {
+        'source-access': {
+          start_m: 0, end_m: 545, length_m: 545, direction: 'not_applicable', points: [], ranges: [], intervals: [],
+          anchors: [
+            { id: 'start', name: '首个源表 AP（辅助线路原始记录中的长名称）', kind: 'endpoint', mileage_m: 0, position_m: 0 },
+            { id: 'end', name: '末个源表 AP（辅助线路原始记录中的长名称）', kind: 'endpoint', mileage_m: 545, position_m: 545 },
+          ],
+        },
+      } },
+    } })
+    const axis = wrapper.get('[data-aux-track=source-access]')
+    expect(axis.get('.preview-source-bounds').text()).toContain('CRDK0+000 – CRDK0+545')
+    expect(axis.get('.preview-endpoint-pending').text()).toBe('端点资料待补充')
+    expect(axis.get('.axis-anchor-edge-start').attributes('title')).toContain('首个源表 AP（辅助线路原始记录中的长名称）')
+    expect(axis.get('.axis-anchor-edge-end').attributes('title')).toContain('末个源表 AP（辅助线路原始记录中的长名称）')
+    wrapper.unmount()
+  })
+
+  it('crops the engineering axis to the selected interval and uses read-only point details', async () => {
+    const wrapper = mount(Preview, { props: { data, engineering, projectName: '工程', versionLabel: 'V1' } })
+    const axis = wrapper.get('.preview-viewport > .engineering-axis')
+    expect(axis.attributes('style')).toContain('2402px')
+    await wrapper.findAll('button').find(button => button.text() === '放大')!.trigger('click')
+    expect(axis.attributes('style')).toContain('3002px')
+    await wrapper.get('[data-axis-anchor="station"]').trigger('click')
+    expect(wrapper.get('.preview-properties').text()).toContain('相邻区间')
+    const marker = wrapper.get('[data-point-id="one"]')
+    expect(marker.attributes('style')).toContain('38.25%')
+    await wrapper.get('[data-axis-interval=ab]').trigger('click')
+    expect(wrapper.get('[data-point-id="one"]').attributes('style')).toContain('50%')
+    expect(wrapper.emitted('scope')).toContainEqual([{ kind: 'interval', id: 'ab' }])
+    expect(wrapper.get('[data-point-id="one"] .axis-point-chainage').text()).toBe('ZDK0+150')
+    await wrapper.findAll('button').find(button => button.text() === '统计')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '工程线路示意')!.trigger('click')
+    expect(wrapper.get('[data-point-id="one"]').attributes('style')).toContain('50%')
+    await wrapper.get('[data-point-id=one]').trigger('click')
+    expect(wrapper.get('.preview-properties').text()).toContain('ZDK0+150')
+    expect(wrapper.get('.preview-properties').text()).toContain('原表')
+    await wrapper.get('input[type=checkbox]:nth-child(1)').setValue(false)
+    expect(wrapper.find('[data-point-id=one]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('focuses a station and its neighboring intervals without changing projected positions', async () => {
+    const focusedData = { ...data, stations: [
+      { id: 'a', code: '1', name: '甲站', platform_length_m: 100 },
+      { id: 'b', code: '2', name: '乙站', platform_length_m: 100 },
+      { id: 'c', code: '3', name: '丙站', platform_length_m: 100 },
+      { id: 'd', code: '4', name: '丁站', platform_length_m: 100 },
+    ] }
+    const focusedEngineering = { ...engineering, alignments: { left: {
+      ...engineering.alignments.left!, length_m: 800, end_m: 800,
+      anchors: [100, 300, 500, 700].map((position_m, index) => ({
+        id: ['a', 'b', 'c', 'd'][index]!, name: ['甲站', '乙站', '丙站', '丁站'][index]!,
+        kind: 'station' as const, mileage_m: position_m, position_m,
+      })),
+      intervals: [
+        { ...interval, start_m: 100, end_m: 300 },
+        { ...interval, id: 'bc', name: '乙—丙', from_id: 'b', to_id: 'c', start_m: 300, end_m: 500 },
+        { ...interval, id: 'cd', name: '丙—丁', from_id: 'c', to_id: 'd', start_m: 500, end_m: 700 },
+      ],
+      points: [{ id: 'one', position_m: 150, interval_id: 'ab' }],
+    } } }
+    const wrapper = mount(Preview, { props: { data: focusedData, engineering: focusedEngineering } })
+    await wrapper.get('.preview-filters select').setValue('b')
+    const axis = wrapper.get('.preview-viewport > .engineering-axis')
+    expect(wrapper.get('.preview-viewport').classes()).toContain('station-focus')
+    expect(axis.findAll('[data-axis-anchor=station]').map(item => item.attributes('aria-label'))).toEqual(['甲站', '乙站', '丙站'])
+    expect(axis.findAll('[data-axis-interval]').map(item => item.attributes('data-axis-interval'))).toEqual(['ab', 'bc'])
+    expect(axis.get('[data-point-id=one]').attributes('style')).toContain('14.75%')
+    expect(axis.get('.axis-anchor.is-focused').attributes('aria-label')).toBe('乙站')
+    await wrapper.get('.preview-filters select').setValue('')
+    expect(wrapper.get('.preview-viewport').classes()).not.toContain('station-focus')
+    expect(axis.findAll('[data-axis-anchor=station]')).toHaveLength(4)
+    wrapper.unmount()
+  })
+
+  it('keeps manual facility quantities independent from design points', async () => {
+    const wrapper = mount(Preview, { props: { data, engineering } })
+    await wrapper.findAll('button').find(button => button.text() === '车辆段与停车场')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '测试停车场')!.trigger('click')
+    const attributes = wrapper.get('.preview-properties').text()
+    expect(attributes).toContain('人工数量 3')
+    expect(attributes).toContain('设计点位 0')
+    expect(wrapper.emitted('scope')).toContainEqual([{ kind: 'facilities', id: 'yard' }])
+    wrapper.unmount()
+  })
+})

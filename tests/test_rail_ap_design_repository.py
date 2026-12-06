@@ -48,6 +48,39 @@ def _publish(repo, workspace):
     ))
 
 
+def test_engineering_version_rollback_restores_endpoints_and_auxiliary_identity(storage):
+    _, _, repo = storage
+    identifier = str(uuid4())
+    region = {"id": "depot", "name": "车辆段", "type": "depot"}
+    line = {"id": "test-line", "region_id": "depot", "name": "试车线", "type": "test"}
+    data = DesignData(
+        left={"start_m": 0, "end_m": 2000, "direction": "down", "low_endpoint_name": "西站（延长线）"},
+        regions=[region], auxiliary=[line],
+        points=[
+            point(identifier, mileage=200, interval_id="", auxiliary_id=line["id"], side="shared",
+                  direction="not_applicable"),
+        ],
+    )
+    initial = repo.create_project("工程回滚", DesignData())
+    project = initial.project.id
+    original = _publish(repo, repo.save(project, initial.version.id, 0, data))
+    newer = repo.create_version(project, original.version.id)
+    invalid = data.model_copy(update={"auxiliary": []})
+    with pytest.raises(ApDesignError, match="仍引用不存在"):
+        repo.save(project, newer.version.id, 0, invalid)
+    changed = data.model_copy(update={"left": {**data.left, "low_endpoint_name": "新端点"}})
+    newer = repo.save(project, newer.version.id, 0, changed)
+    preview = repo.publish_preview(project, newer.version.id, newer.version.revision)
+    assert preview.engineering_changes == ["left"] and preview.changed == []
+    _publish(repo, newer)
+    restored = repo.create_version(project, original.version.id)
+    assert restored.version.data.left["low_endpoint_name"] == "西站（延长线）"
+    restored = _publish(repo, restored)
+    assert restored.version.data.regions == [region] and restored.version.data.auxiliary == [line]
+    assert restored.version.data.points[0]["id"] == identifier
+    assert repo.workspace(project, original.version.id).version.status == "archived"
+
+
 def test_legacy_read_and_denied_write_never_add_schema(storage):
     paths, database, repo = storage
     previous = _read_sql(database, "SELECT name, sql FROM sqlite_master ORDER BY name")
@@ -61,6 +94,33 @@ def test_legacy_read_and_denied_write_never_add_schema(storage):
         denied.create_project("demo", DesignProjectCreate(name="测试线"))
     assert error.value.status == 403
     assert _read_sql(database, "SELECT name, sql FROM sqlite_master ORDER BY name") == previous
+
+
+def test_saving_workbook_point_remark_preserves_unrelated_pending_intervals(storage):
+    _, _, repo = storage
+    edited = point(str(uuid4()), source="workbook")
+    pending = point(str(uuid4()), code="Z01-02", mileage=200, source="workbook",
+                    interval_id="", interval_source="pending")
+    data = DesignData(
+        rules={"source_workbook_identity": {"sha256": "a" * 64, "source_version": "V1"}},
+        left={"start_m": 0, "end_m": 2000, "direction": "down"},
+        stations=[{"id": "design-a", "name": "车站", "left_m": 1000}],
+        points=[edited, pending],
+    )
+    initial = repo.ingest_published_workbook("工程原表", data, apply=True)
+    project_id, published_id = initial["project_id"], initial["version_id"]
+    published = repo.workspace(project_id, published_id).version
+    draft = repo.create_version(project_id, published_id).version
+    remark = {**edited, "remark": "验收备注"}
+    saved = repo.save(project_id, draft.id, draft.revision, data.model_copy(update={"points": [remark, pending]}))
+    assert saved.version.data.points == [remark, pending]
+    assert repo.workspace(project_id, published_id).version == published
+
+    moved = {**pending, "mileage_m": 250}
+    relocated = repo.save(
+        project_id, draft.id, saved.version.revision, data.model_copy(update={"points": [remark, moved]}),
+    )
+    assert relocated.version.data.points[1]["interval_source"] == "design_geometry"
 
 
 def test_historical_ingest_is_atomic_idempotent_and_returns_conflict_diff(storage):
@@ -321,3 +381,30 @@ def test_design_routes_confirm_publication_and_keep_project_store_readonly_when_
     assert published.status_code == 200, published.text
     points = client.get(f"{api}/published-points", params=site)
     assert points.json()["items"][0]["point"]["id"] == identifier
+    engineering_url = f"{version}/engineering-preview"
+    saved_projection = client.get(engineering_url, params=site)
+    assert saved_projection.status_code == 200, saved_projection.text
+    assert saved_projection.json()["engineering_summary"]["point_total"] == 1
+    revision = published.json()["version"]["revision"]
+    assert client.get(engineering_url, params={**site, "revision": revision}).status_code == 200
+    assert client.get(engineering_url, params={**site, "revision": revision + 1}).status_code == 409
+    edited = {"points": [point(identifier)], "project_engineering": {"cad_origin": {"x": -125, "y": 123}}}
+    draft_projection = client.post(f"{version}/engineering-draft-preview", params=site, json={"data": edited})
+    assert draft_projection.status_code == 200, draft_projection.text
+    assert draft_projection.json()["review"]["affected_point_ids"] == [identifier]
+    assert client.post(engineering_url, params=site, json={"data": edited}).status_code == 405
+    assert client.get(f"{version}/engineering-draft-preview", params=site).status_code == 405
+    assert client.get(engineering_url, params=site).json()["review"]["affected_point_ids"] == []
+
+
+def test_draft_engineering_impact_is_audited_without_moving_points(storage):
+    _, _, repo = storage
+    identifier = str(uuid4())
+    data = DesignData(points=[point(identifier)])
+    draft = repo.create_project("工程变更核查", data)
+    edited = data.model_copy(update={"project_engineering": {"line_name": "设计线路"}})
+    updated = repo.save(draft.project.id, draft.version.id, 0, edited)
+    _, review = repo.engineering_context(draft.project.id, draft.version.id)
+    assert review == {"changed_sections": ["project_engineering"], "affected_point_ids": [identifier]}
+    assert updated.version.data.points == data.points
+    assert repo.publish_preview(draft.project.id, draft.version.id, 1).review_point_ids == [identifier]

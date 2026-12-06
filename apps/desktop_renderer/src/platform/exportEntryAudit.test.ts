@@ -33,7 +33,7 @@ const COORDINATED_EXPORTS: CoordinatedExportEntry[] = [
   entry('views/rail-transit/RailTransitBaseDataView.vue',
     ['rail.trackside_base_template', 'rail.trackside_base_current', 'rail.trackside_base_import_issues', 'rail.trackside_rename_commands'],
     ['exportTracksideApBase', 'exportTracksideApImportIssues', 'exportTracksideApRenameCommands']),
-  entry('views/rail-transit/RailApDesignView.vue', ['rail.ap_design_workbook'], ['startRailDesignExport']),
+  entry('views/rail-transit/RailApDesignView.vue', ['rail.ap_design_workbook', 'rail.ap_design_pdf'], ['startRailDesignExport', 'startRailDesignPdfExport']),
   entry('views/rail-transit/OnlineMrAnalysisView.vue', ['rail.online_mr_report'], ['exportOnlineMrReport']),
   entry('views/rail-transit/TimelinePage.vue', ['rail.ground_history'], ['startGroundHistoryExport']),
   entry('components/ground-unattended/GroundHistoryPlayback.vue', ['rail.ground_history', 'rail.ground_history_json', 'rail.ground_archive_syslog'], ['startGroundHistoryExport']),

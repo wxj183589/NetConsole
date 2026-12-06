@@ -1,4 +1,4 @@
-import { apiRequest } from './client'
+import { ApiRequestError, apiRequest } from './client'
 
 export type RailDesignSide = 'left' | 'right'
 export type RailDesignDirection = 'up' | 'down'
@@ -29,7 +29,7 @@ export interface RailDesignWorkbookIdentity {
 
 export interface RailDesignRules extends Partial<RailDesignSpacing> {
   end_clearance_m?: number
-  variants: RailDesignRuleVariant[]
+  variants?: RailDesignRuleVariant[]
   line_name?: string
   phase?: string
   source_workbook_identity?: RailDesignWorkbookIdentity
@@ -47,8 +47,8 @@ export interface RailDesignStation {
   id: string
   name: string
   code: string
-  left_m: number
-  right_m: number
+  left_m?: number
+  right_m?: number
   platform_length_m: number
   left_clearance_m?: number
   right_clearance_m?: number
@@ -66,6 +66,10 @@ export interface RailDesignStation {
   equipment_other?: string[]
   location?: string
   transfer_lines?: string
+  sequence?: number
+  station_type?: string
+  shared_center_m?: number
+  remark?: string
 }
 
 interface RailDesignRange {
@@ -80,6 +84,8 @@ export interface RailDesignCurve extends RailDesignRange {
   code?: string
   transition_length_m?: number
   remark?: string
+  length_m?: number
+  curve_direction?: string
 }
 
 export interface RailDesignEnvironment extends RailDesignRange {
@@ -101,6 +107,8 @@ export interface RailDesignAlignment {
   direction: RailDesignDirection
   prefix: string
   chainage_prefix?: string
+  low_endpoint_name?: string
+  high_endpoint_name?: string
   curves: RailDesignCurve[]
   environments: RailDesignEnvironment[]
   ownership_boundaries: RailDesignOwnershipBoundary[]
@@ -119,7 +127,34 @@ export interface RailDesignAuxiliaryLine {
   id: string
   name: string
   type: string
+  station_id?: string
   points?: RailDesignPoint[]
+  region_id?: string
+  start_name?: string
+  end_name?: string
+  connection_uid?: string
+  length_m?: number
+  positioning?: string
+  chainage_prefix?: string
+  start_m?: number
+  end_m?: number
+  rules?: Partial<RailDesignSpacing>
+  remark?: string
+}
+
+export interface RailDesignRegion {
+  id: string
+  name: string
+  type: string
+  station_uid?: string
+  remark?: string
+}
+
+export interface RailDesignChainageSegment extends RailDesignRange {
+  id: string
+  side: RailDesignSide
+  number: number
+  remark?: string
 }
 
 export interface RailDesignPoint {
@@ -161,8 +196,122 @@ export interface RailDesignData {
   left: RailDesignAlignment
   right: RailDesignAlignment
   chainages: RailDesignChainage[]
+  chainage_segments?: RailDesignChainageSegment[]
+  regions?: RailDesignRegion[]
+  project_engineering?: RailDesignProjectEngineering
+  facility_counts?: RailDesignFacilityCount[]
   auxiliary: RailDesignAuxiliaryLine[]
   points: RailDesignPoint[]
+}
+
+export interface RailDesignProjectEngineering {
+  line_name?: string
+  design_version?: string
+  description?: string
+  cad_origin?: { x?: number; y?: number; unit?: string; crs?: string }
+  drawings?: RailDesignDrawing[]
+}
+
+export interface RailDesignDrawing {
+  id: string
+  name: string
+  version?: string
+  reference?: string
+  remark?: string
+}
+
+export interface RailDesignFacilityCount {
+  id: string
+  region_id: string
+  indoor_count: number
+  yard_count: number
+  other_count: number
+  remark?: string
+}
+
+export interface RailDesignAxisProjection {
+  start_m: number
+  end_m: number
+  length_m: number
+  direction: RailDesignDirection | 'not_applicable'
+  anchors: { id: string; name: string; kind: 'endpoint' | 'station'; mileage_m: number; position_m: number }[]
+  intervals: { id: string; name: string; from_id: string; to_id: string; direction: RailDesignDirection; start_m: number; end_m: number }[]
+  points: { id: string; position_m: number; interval_id: string }[]
+  ranges: { id: string; kind: 'curve' | 'environment' | 'chainage'; start_m: number; end_m: number; label: string }[]
+  auxiliary_links?: { station_id: string; name: string; position_m: number; lines: { id: string; name: string; type: string }[] }[]
+}
+
+export interface RailDesignAxisFeature {
+  title: string
+  kind: string
+  from?: string
+  to?: string
+  lines?: { id: string; name: string; type: string }[]
+}
+
+export interface RailDesignStatisticRow {
+  id: string
+  name: string
+  count: number
+  point_ids: string[]
+  length_m?: number | null
+  average_spacing_m?: number | null
+  min_spacing_m?: number | null
+  max_spacing_m?: number | null
+  compliant?: number
+  exceeded?: number
+  pending?: number
+}
+
+export interface RailDesignEngineeringPreview {
+  success?: boolean
+  code?: string
+  message?: string
+  issues: RailDesignIssue[]
+  engineering_summary?: RailDesignEngineeringSummary
+  review?: { affected_point_ids: string[]; changed_sections: string[] }
+  point_spacing?: Record<string, { distance_m: number; source: 'source' | 'geometry'; status: 'pending' | 'compliant' | 'exceeded' }>
+  alignments: Partial<Record<RailDesignSide, RailDesignAxisProjection | null>>
+  aux_alignments?: Record<string, RailDesignAxisProjection>
+  source_auxiliary_tracks?: (RailDesignAuxiliaryLine & {
+    parent_id: string
+    side: RailDesignSide | 'shared'
+    bounds_source: 'engineering' | 'observed_points'
+    point_ids: string[]
+  })[]
+  statistics: {
+    total: number
+    left: number
+    right: number
+    auxiliary: number
+    station_count: number
+    region_count: number
+    auxiliary_count: number
+    pending: number
+    by_owner: RailDesignStatisticRow[]
+    by_interval: RailDesignStatisticRow[]
+    by_direction: RailDesignStatisticRow[]
+    by_region: RailDesignStatisticRow[]
+    by_auxiliary: RailDesignStatisticRow[]
+    by_line?: RailDesignStatisticRow[]
+  }
+}
+
+export interface RailDesignEngineeringSummary {
+  totals: (RailDesignStatisticRow & { source: 'points' | 'manual' })[]
+  stations: (RailDesignStatisticRow & {
+    left: number; left_low: number; left_high: number; left_pending: number
+    right: number; right_low: number; right_high: number; right_pending: number
+    stabling: number; auxiliary: number; access: number; remark?: string
+  })[]
+  facilities: {
+    id: string; name: string; type: string; indoor_count: number; yard_count: number; other_count: number
+    count: number; remark?: string; source: 'manual'
+  }[]
+  access: (RailDesignStatisticRow & { type: string })[]
+  total: number
+  point_total: number
+  manual_total: number
 }
 
 export interface RailDesignProject {
@@ -176,6 +325,7 @@ export interface RailDesignVersion {
   number: number
   status: RailDesignVersionStatus
   revision: number
+  created_at?: string
 }
 
 export interface RailDesignWorkspace {
@@ -190,9 +340,12 @@ export interface RailDesignPublishPreview {
   added: RailDesignPoint[]
   changed: RailDesignPoint[]
   removed: RailDesignPoint[]
+  engineering_changes?: string[]
+  review_point_ids?: string[]
 }
 
 export interface RailDesignIssue {
+  point_id?: string
   code: string
   message: string
   side?: RailDesignSide
@@ -259,9 +412,11 @@ export function saveRailDesignVersion(address: VersionAddress, revision: number,
 }
 
 export function previewRailDesignGeneration(
-  address: VersionAddress, revision: number, data: RailDesignData,
+  address: VersionAddress, revision: number, data: RailDesignData, auxiliaryId?: string,
 ): Promise<RailDesignGeneratePreview> {
-  return apiRequest(versionPath(address, '/generate-preview'), { method: 'POST', body: JSON.stringify({ revision, data }) })
+  return apiRequest(versionPath(address, '/generate-preview'), {
+    method: 'POST', body: JSON.stringify({ revision, data, auxiliary_id: auxiliaryId }),
+  })
 }
 
 export function previewRailDesignPublication(address: VersionAddress, revision: number): Promise<RailDesignPublishPreview> {
@@ -285,4 +440,38 @@ export function previewRailDesignWorkbook(siteId: string, projectId: string, fil
 
 export function startRailDesignExport(address: VersionAddress): Promise<{ task_id: string }> {
   return apiRequest(versionPath(address, '/export'), { method: 'POST' })
+}
+
+export interface RailDesignPdfSelection {
+  scope: 'all' | 'station' | 'interval' | 'conditions' | 'facilities'
+  station_id?: string
+  interval_id?: string
+  region_id?: string
+  revision?: number
+}
+
+export function startRailDesignPdfExport(address: VersionAddress, selection: RailDesignPdfSelection): Promise<{ task_id: string }> {
+  return apiRequest(versionPath(address, '/export-pdf'), { method: 'POST', body: JSON.stringify(selection) })
+}
+
+async function engineeringResponse(path: string, options: RequestInit): Promise<RailDesignEngineeringPreview> {
+  const result = await apiRequest<RailDesignEngineeringPreview>(path, options)
+  if (!result || typeof result.success !== 'boolean' || !result.alignments || !result.statistics || !Array.isArray(result.issues)) {
+    throw new ApiRequestError('后端未返回工程计算结果，请重新启动 NetConsole 后重试。', 0, 'INVALID_ENGINEERING_RESPONSE')
+  }
+  return result
+}
+
+export function previewRailDesignEngineering(
+  address: VersionAddress, data: RailDesignData, signal?: AbortSignal,
+): Promise<RailDesignEngineeringPreview> {
+  return engineeringResponse(versionPath(address, '/engineering-draft-preview'), {
+    method: 'POST', body: JSON.stringify({ data }), signal,
+  })
+}
+
+export function getSavedRailDesignEngineering(
+  address: VersionAddress, revision: number, signal?: AbortSignal,
+): Promise<RailDesignEngineeringPreview> {
+  return engineeringResponse(`${versionPath(address, '/engineering-preview')}&revision=${revision}`, { method: 'GET', signal })
 }

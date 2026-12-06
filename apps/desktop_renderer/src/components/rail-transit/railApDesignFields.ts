@@ -1,8 +1,9 @@
 import { t } from '../../i18n/runtime'
 import { formatRailChainage, formatRailDesignChainage } from '../../utils/railChainage'
+import { accessLineTypes } from './railApDesignWorkflow'
 import type {
-  RailDesignAlignment, RailDesignAuxiliaryLine, RailDesignChainage, RailDesignCurve, RailDesignEnvironment, RailDesignSide,
-  RailDesignOwnershipBoundary, RailDesignPoint, RailDesignRuleVariant, RailDesignStation,
+  RailDesignAlignment, RailDesignAuxiliaryLine, RailDesignChainage, RailDesignChainageSegment, RailDesignCurve, RailDesignEnvironment, RailDesignSide,
+  RailDesignDrawing, RailDesignFacilityCount, RailDesignOwnershipBoundary, RailDesignPoint, RailDesignRegion, RailDesignRuleVariant, RailDesignStation,
 } from '../../api/railApDesign'
 
 export function designLabel(label: string): string {
@@ -27,6 +28,7 @@ export interface DesignField<Row extends object> {
   min?: number
   readOnly?: boolean
   hiddenColumn?: boolean
+  hiddenEditor?: boolean
   display?: (row: Row) => string
   danger?: (row: Row) => boolean
 }
@@ -68,11 +70,14 @@ export function stationFields(organizationStations: DesignFieldOption[]): Design
   return [
     textField('code', '车站编号', true),
     textField('name', '车站名称', true),
+    numberField('sequence', '车站顺序', false, 1),
+    textField('station_type', '车站类型'),
     selectField('station_uid', '组织结构车站', organizationStations),
     selectField('environment', '线路环境', environmentOptions()),
     selectField('platform_type', '站台形式', optionList({ side: '侧式', island: '岛式', other: '其他' })),
-    { ...numberField('left_m', '左线中心里程（m）', true), display: row => formatRailChainage(row.left_m, { side: 'left' }) },
-    { ...numberField('right_m', '右线中心里程（m）', true), display: row => formatRailChainage(row.right_m, { side: 'right' }) },
+    { ...numberField('shared_center_m', '共用中心里程（m）'), display: row => formatRailChainage(row.shared_center_m) },
+    { ...numberField('left_m', '左线中心里程（m）'), display: row => formatRailChainage(row.left_m, { side: 'left' }) },
+    { ...numberField('right_m', '右线中心里程（m）'), display: row => formatRailChainage(row.right_m, { side: 'right' }) },
     numberField('platform_length_m', '站台长度（m）', true, 1),
     { ...numberField('left_segment', '左线长短链分段', false, 0), hiddenColumn: true },
     { ...numberField('right_segment', '右线长短链分段', false, 0), hiddenColumn: true },
@@ -84,6 +89,7 @@ export function stationFields(organizationStations: DesignFieldOption[]): Design
     { ...numberField('right_high_offset_m', '右线站台大里程端偏移（m）', false, 0), hiddenColumn: true },
     { ...textField('location', '地理位置'), hiddenColumn: true },
     { ...textField('transfer_lines', '换乘线路'), hiddenColumn: true },
+    textField('remark', '备注'),
     { key: 'equipment_before', label: designLabel('站前配线'), type: 'multiple', options: trackOptions, hiddenColumn: true },
     { key: 'equipment_after', label: designLabel('站后配线'), type: 'multiple', options: trackOptions, hiddenColumn: true },
     { key: 'equipment_other', label: designLabel('其他配线'), type: 'multiple', options: optionList({
@@ -106,6 +112,8 @@ export function curveFields(side?: RailDesignSide, prefix?: string): DesignField
     textField('code', '曲线编号'),
     ...rangeFields(side, prefix),
     numberField('radius_m', '曲线半径（m）', true, 1),
+    selectField('curve_direction', '曲线方向', optionList({ left: '左偏', right: '右偏' })),
+    numberField('length_m', '曲线长度（m）', false, 0),
     numberField('transition_length_m', '缓和曲线长度（m）', false, 0),
     textField('remark', '备注'),
   ]
@@ -133,14 +141,73 @@ export function chainageFields(): DesignField<RailDesignChainage>[] {
   ]
 }
 
-export function auxiliaryFields(): DesignField<RailDesignAuxiliaryLine>[] {
+export function chainageSegmentFields(): DesignField<RailDesignChainageSegment>[] {
+  return [
+    selectField('side', '所属线路', sideOptions(), true),
+    numberField('number', '分段编号', true, 1),
+    { ...numberField('start_m', '起点里程（m）', true), display: row => formatRailChainage(row.start_m, { side: row.side }) },
+    { ...numberField('end_m', '终点里程（m）', true), display: row => formatRailChainage(row.end_m, { side: row.side }) },
+    numberField('start_segment', '起点长短链分段', false, 0),
+    numberField('end_segment', '终点长短链分段', false, 0),
+    textField('remark', '备注'),
+  ]
+}
+
+export function regionFields(stations: DesignFieldOption[]): DesignField<RailDesignRegion>[] {
+  return [
+    textField('name', '区域名称', true),
+    selectField('type', '区域类型', optionList({
+      station: '车站', station_tracks: '车站配线', stabling: '存车线', depot: '车辆段', parking_yard: '停车场', other: '其他',
+    }), true),
+    { ...selectField('station_uid', '组织结构车站', stations), display: row => stations.find(item => item.value === row.station_uid)?.label || '' },
+    textField('remark', '备注'),
+  ]
+}
+
+export function auxiliaryFields(
+  regions: DesignFieldOption[] = [], stations: DesignFieldOption[] = [], access?: boolean, designStations: DesignFieldOption[] = [],
+): DesignField<RailDesignAuxiliaryLine>[] {
   return [
     textField('name', '辅助线路名称', true),
     selectField('type', '辅助线路类型', optionList({
-      stabling: '存车线', turnback: '折返线', depot_entry: '车辆段入段线', depot_access: '车辆段出入线', yard_access: '停车场出入线',
+      station_before: '站前配线', station_after: '站后配线', stabling: '存车线', turnback: '折返线',
+      single_crossover: '单渡线', double_crossover: '双渡线', front_crossover: '站前渡线', back_crossover: '站后渡线',
+      depot_entry: '车辆段入段线', depot_exit: '车辆段出段线', depot_access: '车辆段出入线',
+      yard_entry: '停车场入场线', yard_exit: '停车场出场线', yard_access: '停车场出入线', parking_area: '停车区域',
       throat: '咽喉区', operations: '运用库', inspection: '列检库', maintenance: '检修库', scheduled: '定修库',
       wheel_lathe: '镟轮库', test: '试车线', wash: '洗车线', other: '其他',
-    }), true),
+    }).filter(option => access === undefined || accessLineTypes.has(option.value) === access), true),
+    { ...selectField('region_id', '区域', regions), display: row => regions.find(item => item.value === row.region_id)?.label || '' },
+    { ...selectField('station_id', '所属设计车站', designStations), display: row => designStations.find(item => item.value === row.station_id)?.label || '' },
+    textField('start_name', '起点名称'),
+    textField('end_name', '终点名称'),
+    { ...selectField('connection_uid', '连接车站或工程对象', stations), hiddenColumn: true,
+      display: row => stations.find(item => item.value === row.connection_uid)?.label || '' },
+    numberField('length_m', '线路长度（m）', false, 0),
+    selectField('positioning', '定位方式', optionList({ local: '局部坐标', chainage: '工程里程' })),
+    { ...textField('chainage_prefix', '公里标前缀'), hiddenColumn: true },
+    { ...numberField('start_m', '起点里程（m）'), display: row => formatRailChainage(row.start_m) },
+    { ...numberField('end_m', '终点里程（m）'), display: row => formatRailChainage(row.end_m) },
+    textField('remark', '备注'),
+  ]
+}
+
+export function drawingFields(): DesignField<RailDesignDrawing>[] {
+  return [
+    textField('name', '图纸名称', true),
+    textField('version', '图纸版本'),
+    textField('reference', '图纸引用'),
+    textField('remark', '备注'),
+  ]
+}
+
+export function facilityFields(regions: DesignFieldOption[]): DesignField<RailDesignFacilityCount>[] {
+  return [
+    { ...selectField('region_id', '区域', regions, true), display: row => regions.find(item => item.value === row.region_id)?.label || '' },
+    numberField('indoor_count', '库内 AP', true, 0),
+    numberField('yard_count', '场站内 AP', true, 0),
+    numberField('other_count', '其他区域 AP', true, 0),
+    textField('remark', '备注'),
   ]
 }
 
@@ -189,4 +256,16 @@ export function pointFields(
     { key: 'active', label: designLabel('有效'), type: 'boolean' },
     textField('remark', '备注'),
   ]
+}
+
+const pointSourceFields = new Set(['uncertain', 'uncertainty_reasons', 'source_sheet', 'source_row', 'source'])
+
+export function engineeringPointFields(
+  stations: DesignFieldOption[], auxiliary = false, intervals: DesignFieldOption[] = [],
+  intervalLabel?: (point: RailDesignPoint) => string,
+): DesignField<RailDesignPoint>[] {
+  return pointFields(stations, auxiliary, intervals, intervalLabel)
+    .filter(field => !pointSourceFields.has(field.key))
+    .map(field => ['continuous_m', 'chainage_segment', 'curve_start_m', 'curve_end_m'].includes(field.key)
+      ? { ...field, hiddenColumn: true, hiddenEditor: field.key !== 'chainage_segment' } : field)
 }

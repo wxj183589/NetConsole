@@ -30,6 +30,11 @@ def _adjacent_stations(nodes: dict[str, InfrastructureNodeDTO]) -> set[tuple[str
 
 
 class DesignIntervalLabels:
+    def design_geometry(self, point: DesignRow, owner: DesignRow, name: str) -> str:
+        formal = self.stations.get(owner.get("station_uid"))
+        owner_name = formal.name if formal else owner.get("name")
+        return " · ".join(filter(None, (owner_name, _DIRECTIONS.get(point.get("direction")), name)))
+
     def __init__(self, nodes: list[InfrastructureNodeDTO]):
         self.stations = {
             node.uid: node for node in nodes

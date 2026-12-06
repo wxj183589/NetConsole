@@ -1,12 +1,12 @@
 // @vitest-environment happy-dom
-import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RouterView, createMemoryHistory, createRouter } from 'vue-router'
-import type { RailDesignPoint, RailDesignWorkspace } from '../../api/railApDesign'
+import type { RailDesignEngineeringPreview, RailDesignPoint, RailDesignWorkspace } from '../../api/railApDesign'
 import { resetRendererFeaturesForTest, setRendererFeaturesForTest } from '../../features'
 import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 import { notifyBeforeSiteSwitch } from '../../workspace/site-switch'
-import { pointFields } from '../../components/rail-transit/railApDesignFields'
+import { engineeringPointFields, pointFields } from '../../components/rail-transit/railApDesignFields'
 import RailApDesignView from './RailApDesignView.vue'
 
 const api = vi.hoisted(() => ({
@@ -16,10 +16,13 @@ const api = vi.hoisted(() => ({
   cloneRailDesignVersion: vi.fn(),
   saveRailDesignVersion: vi.fn(),
   previewRailDesignGeneration: vi.fn(),
+  previewRailDesignEngineering: vi.fn(),
+  getSavedRailDesignEngineering: vi.fn(),
   previewRailDesignPublication: vi.fn(),
   publishRailDesignVersion: vi.fn(),
   previewRailDesignWorkbook: vi.fn(),
   startRailDesignExport: vi.fn(),
+  startRailDesignPdfExport: vi.fn(),
 }))
 const confirm = vi.hoisted(() => vi.fn())
 const exportCoordinator = vi.hoisted(() => ({
@@ -72,12 +75,18 @@ async function openPage() {
     },
   })
   await flushPromises()
+  await view.findAll('button').find(button => button.text() === '设计原则')?.trigger('click')
   return {
     view, router,
     button: (name: string) => {
       const button = view.findAll('button').find(item => item.text() === name)
       if (!button) throw new Error(`Button not rendered: ${name}`)
       return button
+    },
+    stage: async (name: string) => {
+      const stage = view.findAll('.workflow-stage').find(item => item.get('strong').text() === name)
+      if (!stage) throw new Error(`Engineering stage not rendered: ${name}`)
+      await stage.trigger('click')
     },
   }
 }
@@ -97,6 +106,211 @@ afterEach(() => {
 })
 
 describe('AP placement design workspace', () => {
+  it('opens a published snapshot read-only and forks only after explicit confirmation', async () => {
+    const published = { ...workspace, version: { ...workspace.version, status: 'published' as const } }
+    api.getRailDesignProject.mockResolvedValue(published)
+    api.cloneRailDesignVersion.mockResolvedValue({ ...workspace, version: { ...workspace.version, id: 'new-draft' } })
+    const { button, view } = await openPage()
+    expect(view.get('.design-modes [aria-pressed=true]').text()).toBe('预览模式')
+    expect(view.find('.engineering-workbench').exists()).toBe(false)
+    await vi.waitFor(() => expect(api.getSavedRailDesignEngineering).toHaveBeenCalledWith(
+      { siteId: 'test-site', projectId: project.id, versionId: version.id }, version.revision, expect.any(AbortSignal),
+    ))
+    expect(api.previewRailDesignEngineering).not.toHaveBeenCalled()
+    confirm.mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm')
+    await button('设计编辑模式').trigger('click')
+    await flushPromises()
+    expect(api.cloneRailDesignVersion).not.toHaveBeenCalled()
+    await button('设计编辑模式').trigger('click')
+    await flushPromises()
+    expect(api.cloneRailDesignVersion).toHaveBeenCalledOnce()
+    expect(view.get('.design-modes [aria-pressed=true]').text()).toBe('设计编辑模式')
+  })
+
+  it('requires a decision before previewing dirty data and discards only after confirmation', async () => {
+    const { button, view, stage } = await openPage()
+    await stage('工程基础资料')
+    const line = view.findAll('label').find(item => item.text().includes('线路名称'))!
+    await line.get('input').setValue('未保存设计')
+    await button('预览模式').trigger('click')
+    expect(view.find('[aria-label="存在未保存修改"]').exists()).toBe(true)
+    await button('取消').trigger('click')
+    expect((line.get('input').element as HTMLInputElement).value).toBe('未保存设计')
+    await button('预览模式').trigger('click')
+    await button('放弃修改').trigger('click')
+    expect(view.get('.design-modes [aria-pressed=true]').text()).toBe('预览模式')
+    expect(view.get('.design-preview-meta').text()).not.toContain('未保存设计')
+    expect(api.saveRailDesignVersion).not.toHaveBeenCalled()
+    expect(api.cloneRailDesignVersion).not.toHaveBeenCalled()
+  })
+
+  it('saves dirty data before preview and compares saved versions without changing selection', async () => {
+    const archived = { ...version, id: 'previous', number: 0, status: 'archived' as const }
+    const versions = [version, archived]
+    api.getRailDesignProject.mockResolvedValueOnce({ ...workspace, versions })
+    api.getRailDesignProject.mockResolvedValueOnce({ ...workspace, versions, version: { ...workspace.version, ...archived } })
+    api.saveRailDesignVersion.mockImplementation(async (_target, _revision, data) => ({
+      ...workspace, versions, version: { ...workspace.version, revision: 4, data: { ...data, points: [point] } },
+    }))
+    const { button, view, stage } = await openPage()
+    await stage('工程基础资料')
+    const line = view.findAll('label').find(item => item.text().includes('线路名称'))!
+    await line.get('input').setValue('已保存工程线路')
+    await button('预览模式').trigger('click')
+    await button('保存并预览').trigger('click')
+    await flushPromises()
+    expect(api.saveRailDesignVersion).toHaveBeenCalledOnce()
+    expect(view.get('.design-preview-meta').text()).toContain('已保存工程线路')
+    await button('版本对比').trigger('click')
+    await flushPromises()
+    expect(view.get('.version-comparison').text()).toContain('新增 1')
+    expect(view.get<HTMLSelectElement>('.design-toolbar label select').element.value).toBe(version.id)
+  })
+
+  it('creates mainline points without the previously selected auxiliary track', async () => {
+    api.getRailDesignProject.mockResolvedValue({
+      ...workspace, version: {
+        ...workspace.version, data: {
+          ...workspace.version.data, auxiliary: [{ id: 'siding', name: '存车线 A', type: 'stabling' }],
+        },
+      },
+    } satisfies RailDesignWorkspace)
+    const { button, stage, view } = await openPage()
+    await stage('正线工程条件')
+    await button('存车线及辅助线路').trigger('click')
+    const tables = () => view.findAllComponents({ name: 'RailApDesignRecordTable' }) as VueWrapper<{
+      $props: { tableId: string; newRow?: () => RailDesignPoint }
+    }>[]
+    const auxiliaryTable = tables().find(table => table.props('tableId') === 'ap-design-auxiliary-points')
+    expect(auxiliaryTable?.props('newRow')?.()).toMatchObject({ auxiliary_id: 'siding', side: 'shared', direction: 'not_applicable' })
+
+    await stage('正线 AP 布点')
+    const mainlineTable = tables().find(table => table.props('tableId') === 'ap-design-left-points')
+    const newPoint = mainlineTable?.props('newRow')?.()
+    expect(newPoint).toMatchObject({ side: 'left', direction: 'down' })
+    expect(newPoint).not.toHaveProperty('auxiliary_id')
+  })
+
+  it('saves an imported point remark without overwriting provenance or adding spacing rules', async () => {
+    const imported = {
+      ...point, source: 'import' as const, source_sheet: '左线正线段', source_row: 4, uncertainty_reasons: ['源表标记'],
+    }
+    const rules = { min_spacing_m: 70, target_spacing_m: 100, max_spacing_m: 130 }
+    const data = { ...workspace.version.data, rules, points: [imported] }
+    api.getRailDesignProject.mockResolvedValue({ ...workspace, version: { ...workspace.version, data } })
+    api.saveRailDesignVersion.mockImplementation(async (_target, _revision, saved) => ({
+      ...workspace, version: { ...workspace.version, revision: 4, data: saved },
+    }))
+    const { button, stage, view } = await openPage()
+    await stage('正线 AP 布点')
+    const table = view.findAllComponents({ name: 'RailApDesignRecordTable' })
+      .find(item => item.props('tableId') === 'ap-design-left-points')!
+    const prepare = table.props('prepareRow') as (row: RailDesignPoint, original: RailDesignPoint) => RailDesignPoint
+    const remark = { ...imported, remark: '待补拍现场照片', uncertainty_reasons: [...imported.uncertainty_reasons] }
+    const edited = prepare(remark, imported)
+    expect(edited).toEqual(remark)
+    expect(prepare({ ...remark, mileage_m: 145 }, imported).source).toBe('manual')
+    table.vm.$emit('change', [edited])
+    await flushPromises()
+    await button('保存草稿').trigger('click')
+    expect(api.saveRailDesignVersion).toHaveBeenCalledWith(
+      expect.objectContaining({ versionId: version.id }), version.revision,
+      expect.objectContaining({ rules, points: [remark] }),
+    )
+  })
+
+  it('keeps unsaved engineering edits and retries a failed projection without showing the raw response', async () => {
+    api.previewRailDesignEngineering.mockRejectedValueOnce(Object.assign(new Error('Method Not Allowed: private request details'), { status: 405 }))
+      .mockResolvedValueOnce({
+        issues: [], alignments: {},
+        statistics: {
+          total: 0, left: 0, right: 0, auxiliary: 0, station_count: 0, region_count: 0, auxiliary_count: 0, pending: 0,
+          by_owner: [], by_interval: [], by_direction: [], by_region: [], by_auxiliary: [],
+        },
+        engineering_summary: { total: 18, manual_total: 18, point_total: 0, totals: [], stations: [], access: [], facilities: [] },
+      } satisfies RailDesignEngineeringPreview)
+    const { button, stage, view } = await openPage()
+    await stage('CAD 坐标与里程')
+    const x = view.findAll('label').find(item => item.text().startsWith('X '))?.get('input')
+      || view.findAll('label').find(item => item.text() === 'X')!.get('input')
+    await x.setValue('355.125')
+    await stage('统计、校验与版本')
+    await vi.waitFor(() => expect(view.text()).toContain('工程计算暂不可用'))
+    expect(view.text()).toContain('HTTP 405')
+    expect(view.text()).not.toContain('private request details')
+    await button('重试').trigger('click')
+    await vi.waitFor(() => expect(view.get('.engineering-summary').text()).toContain('全线 AP 总数18'))
+    expect(api.previewRailDesignEngineering).toHaveBeenLastCalledWith(
+      expect.objectContaining({ versionId: version.id }),
+      expect.objectContaining({ project_engineering: { cad_origin: { x: 355.125 } } }),
+      expect.any(AbortSignal),
+    )
+    expect(api.saveRailDesignVersion).not.toHaveBeenCalled()
+  })
+
+  it('distinguishes a non-JSON HTTP 200 from a valid business failure', async () => {
+    api.getRailDesignProject.mockResolvedValue({
+      ...workspace, version: { ...workspace.version, status: 'published' },
+    })
+    api.getSavedRailDesignEngineering
+      .mockRejectedValueOnce(Object.assign(new Error('HTML fallback'), { status: 200, code: 'INVALID_JSON_RESPONSE' }))
+      .mockResolvedValueOnce({
+        success: false, code: 'AP_DESIGN_NO_ENGINEERING_AXIS', message: '左线长短链分段待核查',
+        issues: [], alignments: {},
+        statistics: { left: 0, right: 0 },
+      })
+    const { button, view } = await openPage()
+    await vi.waitFor(() => expect(view.text()).toContain('后端未返回工程数据'))
+    expect(view.text()).not.toContain('HTTP 200')
+    await button('重试').trigger('click')
+    await vi.waitFor(() => expect(view.text()).toContain('左线长短链分段待核查'))
+    expect(view.text()).not.toContain('HTTP 200')
+  })
+
+  it('projects the engineering axis, opens point attributes, and drills into server statistic IDs', async () => {
+    api.getRailDesignProject.mockResolvedValue({
+      ...workspace, version: { ...workspace.version, data: { ...workspace.version.data, points: [point] } },
+    })
+    api.previewRailDesignEngineering.mockResolvedValue({
+      issues: [],
+      alignments: { left: {
+        start_m: 0, end_m: 250, length_m: 250, direction: 'down',
+        anchors: [{ id: 'endpoint', name: '线路起点', kind: 'endpoint', mileage_m: 0, position_m: 0 }],
+        intervals: [], ranges: [], points: [{ id: point.id, position_m: 140, interval_id: 'interval-1' }],
+      } },
+      statistics: {
+        total: 1, left: 1, right: 0, auxiliary: 0, station_count: 1, region_count: 0, auxiliary_count: 0, pending: 0,
+        by_owner: [{ id: 'station-1', name: '车站 A', count: 1, point_ids: [point.id] }],
+        by_interval: [], by_direction: [], by_region: [], by_auxiliary: [],
+      },
+    } satisfies RailDesignEngineeringPreview)
+    const { view, stage } = await openPage()
+    await stage('正线 AP 布点')
+    await vi.waitFor(() => expect(view.find('[data-point-id="point-1"]').exists()).toBe(true))
+    await view.get('[data-point-id="point-1"]').trigger('click')
+    expect(view.get('.engineering-inspector').text()).toContain('ZDK0+140')
+
+    await stage('统计、校验与版本')
+    await view.get('.engineering-statistic').trigger('click')
+    expect(view.find('[aria-label="车站 A"]').exists()).toBe(true)
+    const fields = engineeringPointFields([])
+    expect(fields.some(field => field.key === 'source_sheet' || field.key === 'uncertain')).toBe(false)
+    expect(fields.find(field => field.key === 'continuous_m')?.hiddenColumn).toBe(true)
+  })
+
+  it('restores an archived version into a writable draft without publishing', async () => {
+    const archived = { ...version, status: 'archived' as const }
+    api.getRailDesignProject.mockResolvedValue({ ...workspace, version: { ...workspace.version, ...archived } })
+    api.cloneRailDesignVersion.mockResolvedValue(workspace)
+    confirm.mockResolvedValue('confirm')
+    const { button, view } = await openPage()
+    await button('恢复为新草稿').trigger('click')
+    await flushPromises()
+    expect(api.cloneRailDesignVersion).toHaveBeenCalledWith({ siteId: 'test-site', projectId: project.id, versionId: archived.id })
+    expect(view.get('[aria-current=page]').text()).toBe('校验与版本')
+    expect(api.publishRailDesignVersion).not.toHaveBeenCalled()
+  })
+
   it('shows resolved interval labels and exact distance display without changing raw values', () => {
     const raw = { ...point, distance_to_prev_m: 99.9250000000029, distance_to_prev_display_m: '99.925' }
     const fields = pointFields([], false, [], () => '甲站 · 下行 · 甲站—乙站区间')
@@ -113,7 +327,7 @@ describe('AP placement design workspace', () => {
     api.getRailDesignProject.mockResolvedValue({
       ...workspace,
       version: {
-        ...workspace.version, status: 'published',
+        ...workspace.version,
         data: {
           ...workspace.version.data,
           rules: {
@@ -142,7 +356,7 @@ describe('AP placement design workspace', () => {
     expect(source.text()).toContain('来源设计版本V1.0.2')
     expect(source.text()).toContain('原始文件日期2025-11-07')
     expect(source.text()).toContain('原始文件状态正式发布')
-    expect(source.get('details').text()).toContain('abc123')
+    expect(source.text()).toContain('abc123')
     expect(view.get('.design-source-spacing').text()).toContain('90–130')
     const metrics = view.get('.design-metrics').text()
     expect(metrics).toContain('设计点位 103')
@@ -172,12 +386,15 @@ describe('AP placement design workspace', () => {
     api.saveRailDesignVersion.mockResolvedValue(saved)
     api.previewRailDesignPublication.mockResolvedValue({ expected_published_version_id: 'publication-base', added: [point], changed: [], removed: [] })
     api.publishRailDesignVersion.mockResolvedValue({ ...saved, version: { ...saved.version, status: 'published' } })
-    const { button, view } = await openPage()
+    const { button, view, stage } = await openPage()
     const address = { siteId: 'test-site', projectId: 'project-1', versionId: 'version-1' }
 
+    await stage('正线 AP 布点')
     await button('预览自动布点').trigger('click')
     await flushPromises()
-    expect(api.previewRailDesignGeneration).toHaveBeenCalledWith(address, 3, workspace.version.data)
+    expect(api.previewRailDesignGeneration).toHaveBeenCalledWith(address, 3, {
+      ...workspace.version.data, regions: [], chainage_segments: [], project_engineering: {}, facility_counts: [],
+    })
     expect(api.saveRailDesignVersion).not.toHaveBeenCalled()
     await button('应用到草稿').trigger('click')
     expect(view.text()).toContain('草稿有未保存的修改')
