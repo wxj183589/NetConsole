@@ -135,9 +135,16 @@ export interface RailDesignAuxiliaryLine {
   connection_uid?: string
   length_m?: number
   positioning?: string
+  direction?: 'up' | 'down'
   chainage_prefix?: string
   start_m?: number
   end_m?: number
+  connection_mode?: 'single' | 'double'
+  start_connection_side?: RailDesignSide
+  end_connection_side?: RailDesignSide
+  start_connection_m?: number
+  end_connection_m?: number
+  active?: boolean
   rules?: Partial<RailDesignSpacing>
   remark?: string
 }
@@ -235,9 +242,10 @@ export interface RailDesignAxisProjection {
   length_m: number
   direction: RailDesignDirection | 'not_applicable'
   anchors: { id: string; name: string; kind: 'endpoint' | 'station'; mileage_m: number; position_m: number }[]
-  intervals: { id: string; name: string; from_id: string; to_id: string; direction: RailDesignDirection; start_m: number; end_m: number }[]
+  intervals: { id: string; name: string; from_id: string; to_id: string; direction: RailDesignDirection; start_m: number; end_m: number; terminal?: boolean; boundary_source?: 'station_boundary' | 'station_center_reference' }[]
   points: { id: string; position_m: number; interval_id: string }[]
-  ranges: { id: string; kind: 'curve' | 'environment' | 'chainage'; start_m: number; end_m: number; label: string }[]
+  ranges: { id: string; source_id?: string; kind: 'curve' | 'environment' | 'chainage'; start_m: number; end_m: number; label: string; source_start_m?: number; source_end_m?: number }[]
+  ownership_segments?: { start_m: number; end_m: number; owner_station_id: string; source: 'explicit' | 'terminal_adjacent' | 'pending' | 'observed_points'; tone?: 'green' | 'orange' | 'pending' }[]
   auxiliary_links?: { station_id: string; name: string; position_m: number; lines: { id: string; name: string; type: string }[] }[]
 }
 
@@ -273,6 +281,13 @@ export interface RailDesignEngineeringPreview {
   point_spacing?: Record<string, { distance_m: number; source: 'source' | 'geometry'; status: 'pending' | 'compliant' | 'exceeded' }>
   alignments: Partial<Record<RailDesignSide, RailDesignAxisProjection | null>>
   aux_alignments?: Record<string, RailDesignAxisProjection>
+  connected_auxiliary_tracks?: {
+    id: string; name: string; type: string; start_side: RailDesignSide; end_side?: RailDesignSide
+    station_id?: string; bounds_source?: 'observed_points'
+    start_m: number; end_m: number; start_position_m: number; end_position_m: number
+    start_connection_position_m?: number; end_connection_position_m?: number
+    points: { id: string; position_m: number }[]
+  }[]
   source_auxiliary_tracks?: (RailDesignAuxiliaryLine & {
     parent_id: string
     side: RailDesignSide | 'shared'

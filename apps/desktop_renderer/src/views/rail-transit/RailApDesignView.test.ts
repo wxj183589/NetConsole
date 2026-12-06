@@ -55,7 +55,7 @@ const workspace: RailDesignWorkspace = {
   },
 }
 
-async function openPage() {
+async function openPage(edit = true) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{ path: '/rail-transit/ap-design', component: RailApDesignView }, { path: '/other', component: { template: '<div />' } }],
@@ -75,7 +75,11 @@ async function openPage() {
     },
   })
   await flushPromises()
-  await view.findAll('button').find(button => button.text() === '设计原则')?.trigger('click')
+  if (edit) {
+    await view.findAll('button').find(button => button.text() === '设计编辑模式')?.trigger('click')
+    await flushPromises()
+    await view.findAll('button').find(button => button.text() === '设计原则')?.trigger('click')
+  }
   return {
     view, router,
     button: (name: string) => {
@@ -106,11 +110,32 @@ afterEach(() => {
 })
 
 describe('AP placement design workspace', () => {
+  it('opens a draft in preview and uses the same drawing after entering edit mode', async () => {
+    const { button, view } = await openPage(false)
+    expect(view.get('.design-modes [aria-pressed=true]').text()).toBe('预览模式')
+    expect(view.findComponent({ name: 'RailApDesignConstructionPreview' }).exists()).toBe(true)
+    await button('设计编辑模式').trigger('click')
+    expect(view.get('.design-modes [aria-pressed=true]').text()).toBe('设计编辑模式')
+    expect(view.findComponent({ name: 'RailApDesignConstructionPreview' }).exists()).toBe(true)
+  })
+  it('hides the source chainage review banner while retaining the engineering issue', async () => {
+    const message = '长短链原文与差值待核查，图中暂未应用此修正：ZDK48+152.175长链2.175米=ZDK48+15.000'
+    api.getSavedRailDesignEngineering.mockResolvedValue({
+      code: 'AP_DESIGN_PARTIAL_ENGINEERING_AXIS', message,
+      issues: [{ code: 'SOURCE_CHAINAGE_REVIEW', message, side: 'left' }], alignments: {},
+      statistics: { total: 0, left: 0, right: 0, auxiliary: 0, station_count: 0, region_count: 0, auxiliary_count: 0,
+        pending: 0, by_owner: [], by_interval: [], by_direction: [], by_region: [], by_auxiliary: [] },
+    } satisfies RailDesignEngineeringPreview)
+    const { view } = await openPage(false)
+    await vi.waitFor(() => expect(api.getSavedRailDesignEngineering).toHaveBeenCalled())
+    expect(view.findAll('.projection-warning')).toHaveLength(0)
+    expect(view.text()).not.toContain(message)
+  })
   it('opens a published snapshot read-only and forks only after explicit confirmation', async () => {
     const published = { ...workspace, version: { ...workspace.version, status: 'published' as const } }
     api.getRailDesignProject.mockResolvedValue(published)
     api.cloneRailDesignVersion.mockResolvedValue({ ...workspace, version: { ...workspace.version, id: 'new-draft' } })
-    const { button, view } = await openPage()
+    const { button, view } = await openPage(false)
     expect(view.get('.design-modes [aria-pressed=true]').text()).toBe('预览模式')
     expect(view.find('.engineering-workbench').exists()).toBe(false)
     await vi.waitFor(() => expect(api.getSavedRailDesignEngineering).toHaveBeenCalledWith(
@@ -231,9 +256,8 @@ describe('AP placement design workspace', () => {
       } satisfies RailDesignEngineeringPreview)
     const { button, stage, view } = await openPage()
     await stage('CAD 坐标与里程')
-    const x = view.findAll('label').find(item => item.text().startsWith('X '))?.get('input')
-      || view.findAll('label').find(item => item.text() === 'X')!.get('input')
-    await x.setValue('355.125')
+    const startMileage = view.findAll('label').find(item => item.text().includes('起点里程（m）'))!.get('input')
+    await startMileage.setValue('355.125')
     await stage('统计、校验与版本')
     await vi.waitFor(() => expect(view.text()).toContain('工程计算暂不可用'))
     expect(view.text()).toContain('HTTP 405')
@@ -242,7 +266,7 @@ describe('AP placement design workspace', () => {
     await vi.waitFor(() => expect(view.get('.engineering-summary').text()).toContain('全线 AP 总数18'))
     expect(api.previewRailDesignEngineering).toHaveBeenLastCalledWith(
       expect.objectContaining({ versionId: version.id }),
-      expect.objectContaining({ project_engineering: { cad_origin: { x: 355.125 } } }),
+      expect.objectContaining({ left: expect.objectContaining({ start_m: 355.125 }) }),
       expect.any(AbortSignal),
     )
     expect(api.saveRailDesignVersion).not.toHaveBeenCalled()
@@ -259,7 +283,7 @@ describe('AP placement design workspace', () => {
         issues: [], alignments: {},
         statistics: { left: 0, right: 0 },
       })
-    const { button, view } = await openPage()
+    const { button, view } = await openPage(false)
     await vi.waitFor(() => expect(view.text()).toContain('后端未返回工程数据'))
     expect(view.text()).not.toContain('HTTP 200')
     await button('重试').trigger('click')
@@ -303,7 +327,7 @@ describe('AP placement design workspace', () => {
     api.getRailDesignProject.mockResolvedValue({ ...workspace, version: { ...workspace.version, ...archived } })
     api.cloneRailDesignVersion.mockResolvedValue(workspace)
     confirm.mockResolvedValue('confirm')
-    const { button, view } = await openPage()
+    const { button, view } = await openPage(false)
     await button('恢复为新草稿').trigger('click')
     await flushPromises()
     expect(api.cloneRailDesignVersion).toHaveBeenCalledWith({ siteId: 'test-site', projectId: project.id, versionId: archived.id })
@@ -416,8 +440,9 @@ describe('AP placement design workspace', () => {
   it('preserves the draft when the user cancels leaving after a revision conflict', async () => {
     api.saveRailDesignVersion.mockRejectedValue(new Error('设计草稿已更新，请刷新后重试'))
     confirm.mockRejectedValue('cancel')
-    const { button, router, view } = await openPage()
-    const lineName = view.findAll('label').find(item => item.text().includes('所属线路'))
+    const { button, router, view, stage } = await openPage()
+    await stage('工程基础资料')
+    const lineName = view.findAll('label').find(item => item.text().includes('线路名称'))
     await lineName!.get('input').setValue('线路一')
     await button('保存草稿').trigger('click')
     await flushPromises()

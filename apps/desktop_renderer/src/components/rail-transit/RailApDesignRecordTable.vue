@@ -15,6 +15,7 @@ const props = defineProps<{
   prepareRow?: (row: Row, original: Row | undefined) => Row
   ordered?: boolean
   batchFields?: readonly DesignField<Row>[]
+  maxHeight?: string | number
   rowKey?: (row: Row) => string
 }>()
 const emit = defineEmits<{ change: [rows: Row[]]; select: [row: Row] }>()
@@ -28,6 +29,7 @@ const batchOpen = ref(false)
 const batchRecord = shallowRef<Record<string, unknown>>({})
 const page = ref(1)
 const pageSize = 100
+const pointEditor = computed(() => props.tableId.includes('points'))
 
 function displayValue(row: Row, field: DesignField<Row>): unknown {
   if (field.display) return field.display(row)
@@ -179,7 +181,7 @@ watch(() => props.editable, editable => { if (!editable) editing.value = false }
       :data="pageRows"
       :columns="columns"
       :row-key="rowKey"
-      :max-height="380"
+      :max-height="maxHeight ?? 380"
       compact
       @selection-change="selected = $event"
       @row-click="emit('select', $event)"
@@ -221,7 +223,8 @@ watch(() => props.editable, editable => { if (!editable) editing.value = false }
         </footer>
       </form>
     </el-dialog>
-    <el-dialog v-model="editing" :title="title" width="min(720px, 92vw)" destroy-on-close>
+    <el-dialog v-model="editing" :title="title" :width="pointEditor ? 'min(88vw, 1800px)' : 'min(720px, 92vw)'"
+      :top="pointEditor ? 'min(9vh, 60px)' : undefined" :class="pointEditor ? 'design-point-editor' : undefined" destroy-on-close>
       <form v-if="record" class="design-record-form" @submit.prevent="commitRow">
         <label v-for="field in editorFields" :key="field.key">
           <span>{{ field.label }}</span>
@@ -293,4 +296,8 @@ watch(() => props.editable, editable => { if (!editable) editing.value = false }
 }
 .design-record-form input[type='checkbox'] { justify-self: start; }
 .design-record-form footer { display: flex; justify-content: flex-end; gap: 7px; grid-column: 1 / -1; }
+:global(.design-point-editor.el-dialog) { display: flex; flex-direction: column; max-width: calc(100vw - 24px); max-height: min(82vh, 1000px); }
+:global(.design-point-editor .el-dialog__header) { flex: none; }
+:global(.design-point-editor .el-dialog__body) { min-height: 0; overflow: auto; }
+.design-point-editor .design-record-form footer { position: sticky; bottom: 0; padding-block: 10px; background: var(--nc-bg-panel); }
 </style>

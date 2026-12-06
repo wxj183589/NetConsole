@@ -5,6 +5,10 @@
   --nc-primary-hover: color-mix(in srgb, var(--nc-primary), #ffffff 20%);
   --nc-primary-active: color-mix(in srgb, var(--nc-primary), #000000 18%);
   --nc-success: #52c41a;
+  --nc-rail-ap-green: #059669;
+  --nc-rail-ap-green-strong: #047857;
+  --nc-rail-ap-highlight: #34d399;
+  --nc-rail-cad-canvas: #101b2a;
   --nc-warning: #faad14;
   --nc-danger: #ff4d4f;
   --nc-info: #909399;

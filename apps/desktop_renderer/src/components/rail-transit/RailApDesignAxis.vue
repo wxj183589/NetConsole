@@ -21,6 +21,8 @@ const props = defineProps<{
   showSpacing?: boolean
   spacingLabels?: Readonly<Record<string, string>>
   edgeEndpointLabels?: boolean
+  hideEndpointLabels?: boolean
+  previewApColors?: boolean
 }>()
 const emit = defineEmits<{
   point: [point: RailDesignPoint]
@@ -46,7 +48,13 @@ function openAnchor(anchor: RailDesignAxisProjection['anchors'][number]): void {
 
 function openInterval(interval: RailDesignAxisProjection['intervals'][number]): void {
   emit('interval', interval)
-  emit('feature', { title: interval.name, kind: label('物理区间') })
+  emit('feature', { title: interval.name, kind: interval.boundary_source === 'station_boundary'
+    ? interval.terminal ? '设计端接区间' : '设计派生区间' : '站中心参考范围 · 站界待补充' })
+}
+
+function intervalKind(interval: RailDesignAxisProjection['intervals'][number]): string {
+  return interval.boundary_source === 'station_boundary'
+    ? interval.terminal ? '设计端接区间' : '设计派生区间' : '站中心参考范围 · 站界待补充'
 }
 
 function anchorPosition(meters: number): string {
@@ -68,7 +76,7 @@ function spanStyle(start: number, end: number) {
 </script>
 
 <template>
-  <section class="engineering-axis" :class="{ 'has-projection': projection && projection.length_m > 0, 'is-readable': readable }"
+  <section class="engineering-axis" :class="{ 'has-projection': projection && projection.length_m > 0, 'is-readable': readable, 'preview-ap-colors': previewApColors }"
     :style="sharedViewport && projection ? { minWidth: `${displayWidth + 2}px` } : undefined" :aria-label="label('工程线路示意')">
     <header>
       <h3>{{ label('工程线路示意') }}</h3>
@@ -79,6 +87,9 @@ function spanStyle(start: number, end: number) {
     <div v-if="projection && projection.length_m > 0" class="engineering-axis-scroll"
       :class="{ 'axis-shared-viewport': sharedViewport }" :tabindex="sharedViewport ? undefined : 0" :aria-label="label('工程线路示意')">
       <div class="engineering-axis-canvas" :style="{ minWidth: `${displayWidth}px` }">
+        <div v-for="(segment, index) in projection.ownership_segments" :key="index" class="axis-owner-band"
+          :data-owner-source="segment.source" :data-tone="segment.tone || 'pending'"
+          :style="spanStyle(segment.start_m, segment.end_m)" :title="segment.source === 'observed_points' ? '现有 AP 归属点位覆盖范围，非区间边界' : segment.owner_station_id ? '车站归属区段' : '归属待确认'"></div>
         <div class="axis-line"></div>
         <button v-for="range in projection.ranges" :key="range.id" class="axis-range" type="button"
           :data-axis-range="range.kind" :style="spanStyle(range.start_m, range.end_m)"
@@ -87,10 +98,10 @@ function spanStyle(start: number, end: number) {
         >{{ range.label }}</button>
         <button v-for="interval in projection.intervals" :key="interval.id" class="axis-interval" type="button"
           :data-axis-interval="interval.id" :style="spanStyle(interval.start_m, interval.end_m)"
-          :title="interval.name"
+          :title="`${intervalKind(interval)} · ${interval.name}`"
           @click="openInterval(interval)"
         >{{ interval.name }}</button>
-        <button v-for="anchor in projection.anchors" :key="anchor.id" class="axis-anchor" type="button"
+        <button v-for="anchor in projection.anchors.filter(item => !hideEndpointLabels || item.kind !== 'endpoint')" :key="anchor.id" class="axis-anchor" type="button"
           :class="{
             'axis-anchor-edge-start': edgeEndpointLabels && anchor.kind === 'endpoint' && anchor.position_m === 0,
             'axis-anchor-edge-end': edgeEndpointLabels && anchor.kind === 'endpoint' && anchor.position_m === projection.length_m,
@@ -131,6 +142,12 @@ header strong { margin-inline-start: auto; font-size: 12px; }
 .engineering-axis-scroll { overflow-x: auto; background: var(--nc-bg-page); }
 .engineering-axis-scroll.axis-shared-viewport { overflow-x: visible; }
 .engineering-axis-canvas { position: relative; min-height: 198px; }
+.axis-owner-band { position: absolute; top: 72px; bottom: 30px; pointer-events: none; }
+.axis-owner-band[data-tone='green'] { background: color-mix(in srgb, var(--el-color-success) 9%, transparent); }
+.axis-owner-band[data-tone='orange'] { background: color-mix(in srgb, var(--el-color-warning) 10%, transparent); }
+.axis-owner-band[data-tone='pending'] { background: repeating-linear-gradient(45deg, color-mix(in srgb, var(--nc-text-secondary) 5%, transparent) 0 6px, transparent 6px 12px); }
+.axis-owner-band[data-owner-source='observed_points'][data-tone='green'] { background: color-mix(in srgb, var(--el-color-success) 14%, transparent); }
+.axis-owner-band[data-owner-source='observed_points'][data-tone='orange'] { background: color-mix(in srgb, var(--el-color-warning) 15%, transparent); }
 .axis-line { position: absolute; inset: 78px 3% auto; border-top: 2px solid var(--el-color-primary); }
 button { position: absolute; border: 0; color: var(--nc-text-primary); background: transparent; padding: 2px 3px; cursor: pointer; }
 button:focus-visible { z-index: 3; outline: 2px solid var(--el-color-primary); }
@@ -153,8 +170,12 @@ button:focus-visible { z-index: 3; outline: 2px solid var(--el-color-primary); }
 .axis-spacing { position: absolute; inset: 5px auto auto 100%; color: var(--nc-text-secondary); font-size: 9px; white-space: nowrap; }
 .axis-point.is-uncertain { color: var(--el-color-danger); }
 .axis-point.is-selected { color: var(--el-color-primary); font-weight: 700; background: var(--el-color-primary-light-9); }
+.preview-ap-colors .axis-point { color: var(--nc-rail-ap-green); }
+.preview-ap-colors .axis-point::before { background: var(--nc-rail-ap-green); }
+.preview-ap-colors .axis-point.is-selected { color: var(--nc-rail-ap-green-strong); background: color-mix(in srgb, var(--nc-rail-ap-highlight) 14%, transparent); }
+.preview-ap-colors .axis-point.is-uncertain { color: var(--nc-rail-ap-green); }
 .axis-interval, .axis-range { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; }
-.axis-interval { top: 13px; border-bottom: 1px solid var(--nc-divider); }
+.axis-interval { top: 13px; border-bottom: 1px dashed var(--nc-divider); }
 .axis-range { top: 143px; min-width: 6px; border-radius: 3px; background: var(--el-color-primary-light-9); }
 .axis-range[data-axis-range='environment'] { top: 161px; background: var(--el-color-success-light-9); }
 .axis-range[data-axis-range='chainage'] { top: 179px; background: var(--el-color-warning-light-9); }

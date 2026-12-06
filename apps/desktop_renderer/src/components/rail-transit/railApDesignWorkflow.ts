@@ -79,19 +79,27 @@ export function prepareCurvePaste(text: string): { rows: RailDesignCurve[]; issu
   const issues: number[] = []
   for (const [index, raw] of text.split(/\r?\n/).entries()) {
     if (!raw.trim()) continue
-    const [code, from, to, radius, direction, length, remark] = raw.split('\t').map(cell => cell.trim())
+    const cells = raw.split('\t').map(cell => cell.trim())
+    const legacy = !Number.isFinite(parseNumber(cells[0]))
+    const [from, to, radius, direction, length, extra, last] = legacy ? cells.slice(1) : cells
+    const code = legacy ? cells[0] : undefined
+    const transition = legacy ? undefined : extra
+    const remark = legacy ? extra : last
     const start_m = parseNumber(from)
     const end_m = parseNumber(to)
     const radius_m = parseNumber(radius)
     const length_m = parseNumber(length)
+    const transition_length_m = parseNumber(transition)
     const curve_direction = direction === '左偏' || direction === 'left' ? 'left'
       : direction === '右偏' || direction === 'right' ? 'right' : undefined
     if (start_m == null || !Number.isFinite(start_m) || end_m == null || !Number.isFinite(end_m)
       || radius_m == null || !Number.isFinite(radius_m) || radius_m <= 0
-      || (direction && !curve_direction) || (length_m != null && (!Number.isFinite(length_m) || length_m <= 0))) {
+      || (direction && !curve_direction) || (length_m != null && (!Number.isFinite(length_m) || length_m <= 0))
+      || (transition_length_m != null && (!Number.isFinite(transition_length_m) || transition_length_m < 0))) {
       issues.push(index + 1)
     } else {
-      rows.push({ code, start_m, end_m, radius_m, curve_direction, length_m, remark })
+      rows.push({ ...(code ? { code } : {}), start_m, end_m, radius_m, curve_direction, length_m,
+        ...(transition_length_m != null ? { transition_length_m } : {}), remark })
     }
   }
   return { rows, issues }

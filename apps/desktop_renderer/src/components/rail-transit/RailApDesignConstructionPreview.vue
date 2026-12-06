@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import type { RailDesignAuxiliaryLine, RailDesignAxisProjection, RailDesignData, RailDesignEngineeringPreview, RailDesignPoint, RailDesignSide, RailDesignStatisticRow } from '../../api/railApDesign'
 import { formatRailChainage, formatRailDesignChainage } from '../../utils/railChainage'
 import RailApDesignAxis from './RailApDesignAxis.vue'
+import RailApDesignCadDrawing from './RailApDesignCadDrawing.vue'
 import RailApDesignEngineeringSummary from './RailApDesignEngineeringSummary.vue'
 import RailApDesignRecordTable from './RailApDesignRecordTable.vue'
+import NcFloatingWindow from '../workspace/NcFloatingWindow.vue'
 import { designLabel as label, displayPreviousApDistance, engineeringPointFields } from './railApDesignFields'
 import { accessLineTypes } from './railApDesignWorkflow'
 
@@ -14,31 +16,54 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ scope: [scope: { kind: 'all' | 'station' | 'interval' | 'conditions' | 'facilities'; id?: string }] }>()
 const layerList = [
-  ['left', '左线'], ['right', '右线'], ['points', 'AP 点位'], ['stations', '车站'], ['curve', '曲线'],
+  ['left', '下行'], ['right', '上行'], ['points', 'AP 点位'], ['stations', '车站'], ['curve', '曲线'],
   ['chainage', '长短链'], ['environment', '环境区段'], ['stabling', '存车线'], ['turnback', '折返线'],
-  ['auxiliary', '辅助线路'], ['access', '出入线 AP'], ['spacing', 'AP 间距'],
+  ['auxiliary', '辅助线路'], ['access', '出入线 AP'], ['spacing', 'AP 间距'], ['labels', 'AP 编号'],
+  ['mileage', '工程公里标'], ['ownership', '车站归属'], ['intervals', '设计区间'],
 ] as const
 const layers = reactive({
   left: true, right: true, points: true, stations: true, curve: true, chainage: true,
-  environment: true, stabling: true, turnback: true, auxiliary: true, access: true, spacing: false,
+  environment: true, stabling: true, turnback: false, auxiliary: false, access: false, spacing: false,
+  labels: true, mileage: true, ownership: true, intervals: true,
 })
 const filters = reactive({ station: '', interval: '', direction: '', type: '', region: '' })
 const zoom = ref(1)
 const viewport = ref<HTMLElement>()
+const directionCenterX = ref<number>()
+let viewportObserver: ResizeObserver | undefined
+function updateDirectionCenter(): void {
+  const el = viewport.value
+  directionCenterX.value = el ? el.scrollLeft + el.clientWidth / 2 : undefined
+}
+watch(viewport, el => {
+  viewportObserver?.disconnect()
+  if (el && typeof ResizeObserver !== 'undefined') {
+    viewportObserver = new ResizeObserver(updateDirectionCenter)
+    viewportObserver.observe(el)
+  }
+  updateDirectionCenter()
+}, { flush: 'post' })
+onBeforeUnmount(() => viewportObserver?.disconnect())
 const selectedPoint = ref<RailDesignPoint>()
 const selectedStation = ref('')
 const selectedInterval = ref('')
+const selectedCurve = ref<{ side: RailDesignSide; range: RailDesignAxisProjection['ranges'][number]; intervalName: string }>()
 const selectedRegion = ref('')
 const showDetails = ref(true)
 const drilldown = ref<RailDesignStatisticRow>()
 const displayMode = ref<'drawing' | 'conditions' | 'facilities' | 'summary'>('drawing')
-let drag: { pointer: number; x: number; scroll: number } | undefined
+let drag: { pointer: number; x: number; y: number; scrollLeft: number; scrollTop: number; moved: boolean } | undefined
+const dragging = ref(false)
+let suppressClick = false
+let clickResetTimer: ReturnType<typeof setTimeout> | undefined
 
 const sides = ['left', 'right'] as const
 const summary = computed(() => props.engineering?.engineering_summary)
 const stations = computed(() => props.data.stations.map(station => ({ value: station.id, label: station.name })))
 const stationById = computed(() => new Map(props.data.stations.map(station => [station.id, station])))
 const lineById = computed(() => new Map(props.data.auxiliary.map(line => [line.id, line])))
+const sourceTracks = computed(() => props.engineering?.source_auxiliary_tracks || [])
+const sourceTrackForPoint = (point: RailDesignPoint) => sourceTracks.value.find(track => track.point_ids.includes(point.id))
 const regionById = computed(() => new Map(props.data.regions?.map(region => [region.id, region])))
 const intervalById = computed(() => new Map(sides.flatMap(side => props.engineering?.alignments[side]?.intervals || []).map(item => [item.id, item])))
 const projectionIntervals = computed(() => new Map(sides.flatMap(side => props.engineering?.alignments[side]?.points || []).map(item => [item.id, item.interval_id])))
@@ -73,7 +98,8 @@ function matchingPoint(point: RailDesignPoint): boolean {
   const position = projection?.points.find(item => item.id === point.id)?.position_m
   const inFocus = focus && position != null && position >= focus.start && position <= focus.end
   return displayMode.value !== 'conditions' && layers.points && point.active !== false && (type === 'mainline' ? point.side !== 'shared' && layers[point.side] : layers[type])
-    && (!filters.station || (type === 'mainline' ? Boolean(inFocus) : line?.station_id === filters.station))
+    && (!filters.station || (type === 'mainline' ? Boolean(inFocus)
+      : line?.station_id === filters.station || sourceTrackForPoint(point)?.station_id === filters.station))
     && (!filters.interval || pointInterval(point) === filters.interval)
     && (!filters.direction || point.direction === filters.direction)
     && (!filters.type || type === filters.type)
@@ -85,22 +111,67 @@ const visibleIds = computed(() => new Set(points.value.map(point => point.id)))
 const spacing = computed(() => Object.fromEntries(points.value.map(point => [
   point.id, displayPreviousApDistance(point) || String(props.engineering?.point_spacing?.[point.id]?.distance_m ?? ''),
 ])))
+const spacingStatus = computed(() => Object.fromEntries(Object.entries(props.engineering?.point_spacing || {})
+  .map(([id, value]) => [id, value.status])))
 const focusMode = computed(() => Boolean(filters.station) && !filters.interval)
 const defaultWidth = computed(() => focusMode.value
   ? Math.max(2200, Math.min(7800, 400 + points.value.length * 60))
   : Math.max(2400, Math.min(9000, 400 + points.value.length * 36)))
-const axisWidth = computed(() => zoom.value === 0 ? 0 : Math.round(defaultWidth.value * zoom.value))
+const axisWidth = computed(() => zoom.value === 0 ? Math.max(900, viewport.value?.clientWidth || 1200) : Math.round(defaultWidth.value * zoom.value))
 const matchingAuxiliary = computed(() => props.data.auxiliary.filter(line => {
   const type = line.type === 'stabling' || line.type === 'turnback' ? line.type : accessLineTypes.has(line.type) ? 'access' : 'auxiliary'
   return displayMode.value !== 'conditions' && layers[type] && (!filters.type || filters.type === type) && (!filters.region || filters.region === line.region_id)
-    && (!filters.station || filters.station === line.station_id || points.value.some(point => point.auxiliary_id === line.id))
-    && !filters.interval && (!filters.direction || filters.direction === 'not_applicable')
+    && (!filters.station || filters.station === line.station_id
+      || sourceTracks.value.some(track => track.parent_id === line.id && track.station_id === filters.station)
+      || points.value.some(point => point.auxiliary_id === line.id))
+    && !filters.interval && (!filters.direction || filters.direction === line.direction || filters.direction === 'not_applicable')
 }))
 type SourceTrack = NonNullable<RailDesignEngineeringPreview['source_auxiliary_tracks']>[number]
+type AccessPair = { id: string; down: RailDesignAuxiliaryLine; up: RailDesignAuxiliaryLine }
+const accessPairs = computed<AccessPair[]>(() => {
+  const grouped = new Map<string, RailDesignAuxiliaryLine[]>()
+  for (const line of matchingAuxiliary.value) {
+    if (!accessLineTypes.has(line.type) || line.positioning !== 'chainage' || !line.connection_uid
+      || !line.region_id || !line.start_name || !line.end_name || !line.chainage_prefix
+      || typeof line.start_m !== 'number' || typeof line.end_m !== 'number' || line.start_m >= line.end_m
+      || !props.engineering?.aux_alignments?.[line.id] || !['up', 'down'].includes(line.direction || '')) continue
+    const key = JSON.stringify([line.connection_uid, line.region_id, line.start_name, line.end_name])
+    grouped.set(key, [...(grouped.get(key) || []), line])
+  }
+  return [...grouped].flatMap(([id, lines]) => {
+    const down = lines.filter(line => line.direction === 'down')
+    const up = lines.filter(line => line.direction === 'up')
+    return down.length === 1 && up.length === 1 ? [{ id, down: down[0]!, up: up[0]! }] : []
+  })
+})
+const pairedAccessIds = computed(() => new Set(accessPairs.value.flatMap(pair => [pair.down.id, pair.up.id])))
 const displayAuxiliary = computed(() => matchingAuxiliary.value.flatMap<{ line: RailDesignAuxiliaryLine; track?: SourceTrack }>(line => {
-  const tracks = props.engineering?.source_auxiliary_tracks?.filter(track => track.parent_id === line.id) || []
+  if (pairedAccessIds.value.has(line.id)) return []
+  const projectedIds = new Set(props.engineering?.connected_auxiliary_tracks?.map(track => track.id))
+  const tracks = sourceTracks.value.filter(track => track.parent_id === line.id && !projectedIds.has(track.id))
+  if (line.type === 'stabling' && sourceTracks.value.some(track => track.parent_id === line.id) && !tracks.length) return []
   return tracks.length ? tracks.map(track => ({ line: track, track })) : [{ line, track: undefined }]
 }))
+function accessAxes(pair: AccessPair): Partial<Record<'left' | 'right', RailDesignAxisProjection>> {
+  const make = (line: RailDesignAuxiliaryLine) => {
+    const projection = props.engineering?.aux_alignments?.[line.id]
+    if (!projection) return undefined
+    return { ...projection, direction: line.direction!, anchors: [
+      { id: `access:${pair.id}:start`, name: line.start_name!, kind: 'endpoint' as const,
+        mileage_m: line.start_m!, position_m: 0 },
+      { id: `access:${pair.id}:end`, name: line.end_name!, kind: 'endpoint' as const,
+        mileage_m: line.end_m!, position_m: projection.length_m },
+    ], points: projection.points.filter(item => points.value.some(point => point.id === item.id)) }
+  }
+  return { left: make(pair.down), right: make(pair.up) }
+}
+function accessPoints(pair: AccessPair): RailDesignPoint[] {
+  return points.value.filter(point => point.auxiliary_id === pair.down.id || point.auxiliary_id === pair.up.id)
+    .map(point => ({ ...point, side: point.auxiliary_id === pair.down.id ? 'left' : 'right',
+      direction: point.auxiliary_id === pair.down.id ? 'down' : 'up',
+      chainage_prefix: point.chainage_prefix || (point.auxiliary_id === pair.down.id
+        ? pair.down.chainage_prefix : pair.up.chainage_prefix) }))
+}
 
 function sourceTrackRange(track: SourceTrack): string {
   const side = track.side === 'shared' ? undefined : track.side
@@ -108,6 +179,16 @@ function sourceTrackRange(track: SourceTrack): string {
   const start = formatRailChainage(track.start_m, options)
   const end = formatRailChainage(track.end_m, options)
   return start && end ? `${start} – ${end}` : ''
+}
+function accessPairIssue(line: RailDesignAuxiliaryLine): string {
+  if (!accessLineTypes.has(line.type) || pairedAccessIds.value.has(line.id)) return ''
+  const missing = [
+    !line.direction && '上下行方向', !line.connection_uid && '接轨对象',
+    !line.region_id && '工程区域', !line.start_name && '站端名称', !line.end_name && '场段端名称',
+    (line.positioning !== 'chainage' || typeof line.start_m !== 'number' || typeof line.end_m !== 'number') && '工程起止里程',
+    !line.chainage_prefix && '公里标前缀',
+  ].filter(Boolean)
+  return missing.length ? `双线图待完善：缺少${missing.join('、')}` : '双线图待完善：缺少同一连接关系的另一方向工程线路'
 }
 
 function axis(projection?: RailDesignAxisProjection | null): RailDesignAxisProjection | undefined {
@@ -120,15 +201,41 @@ function axis(projection?: RailDesignAxisProjection | null): RailDesignAxisProje
   return {
     ...projection, length_m: end - start,
     anchors: projection.anchors.filter(item => (!layers.stations ? item.kind === 'endpoint' : true)
-      && item.position_m >= start && item.position_m <= end).map(item => ({ ...item, position_m: item.position_m - start })),
+      && (item.position_m >= start && item.position_m <= end || Boolean(interval && [interval.from_id, interval.to_id].includes(item.id))))
+      .map(item => ({ ...item, position_m: Math.max(0, Math.min(end - start, item.position_m - start)) })),
     points: projection.points.filter(item => visibleIds.value.has(item.id)
       && item.position_m >= start && item.position_m <= end).map(item => ({ ...item, position_m: item.position_m - start })),
     intervals: projection.intervals.filter(item => (interval ? item.id === interval.id : item.start_m < end && item.end_m > start))
       .map(item => ({ ...item, start_m: Math.max(start, item.start_m) - start, end_m: Math.min(end, item.end_m) - start })),
     ranges: projection.ranges.filter(item => layers[item.kind] && item.start_m < end && item.end_m > start)
       .map(item => ({ ...item, start_m: Math.max(start, item.start_m) - start, end_m: Math.min(end, item.end_m) - start })),
+    ownership_segments: projection.ownership_segments?.filter(item => item.start_m < end && item.end_m > start)
+      .map(item => ({ ...item, start_m: Math.max(start, item.start_m) - start, end_m: Math.min(end, item.end_m) - start })),
   }
 }
+
+const visibleConnectedTracks = computed(() => (props.engineering?.connected_auxiliary_tracks || []).flatMap(track => {
+  const layer = track.type === 'stabling' ? 'stabling' : track.type === 'turnback' ? 'turnback' : 'auxiliary'
+  if (!layers[layer] || filters.type && filters.type !== layer || filters.region) return []
+  if (filters.station && track.station_id && track.station_id !== filters.station) return []
+  const source = props.engineering?.alignments[track.start_side]
+  if (!source) return []
+  const interval = source.intervals.find(item => item.id === filters.interval)
+  const focus = focusRange(source)
+  const start = interval?.start_m ?? focus?.start ?? 0
+  const end = interval?.end_m ?? focus?.end ?? source.length_m
+  if (track.start_position_m < start || track.end_position_m > end) return []
+  const endSource = track.end_side && props.engineering?.alignments[track.end_side]
+  const endFocus = endSource && focusRange(endSource)
+  const endInterval = endSource?.intervals.find(item => item.id === filters.interval)
+  const endStart = endInterval?.start_m ?? endFocus?.start ?? 0
+  return [{ ...track, start_position_m: track.start_position_m - start,
+    end_position_m: track.end_position_m - start,
+    start_connection_position_m: track.start_connection_position_m == null ? undefined : track.start_connection_position_m - start,
+    end_connection_position_m: track.end_connection_position_m == null ? undefined : track.end_connection_position_m - endStart,
+    points: track.points.filter(item => item.position_m >= start && item.position_m <= end)
+      .map(item => ({ ...item, position_m: item.position_m - start })) }]
+}))
 
 function focusRange(projection: RailDesignAxisProjection): { start: number; end: number } | undefined {
   if (!focusMode.value) return
@@ -145,12 +252,16 @@ function resetDetails() {
   selectedPoint.value = undefined
   selectedStation.value = ''
   selectedInterval.value = ''
+  selectedCurve.value = undefined
   selectedRegion.value = ''
   drilldown.value = undefined
   showDetails.value = true
 }
 
 function openPoint(point: RailDesignPoint) { resetDetails(); selectedPoint.value = point }
+function openCurve(side: RailDesignSide, range: RailDesignAxisProjection['ranges'][number], intervalName: string) {
+  resetDetails(); selectedCurve.value = { side, range, intervalName }
+}
 function centerStation(): void {
   void nextTick(() => {
     const el = viewport.value
@@ -170,6 +281,15 @@ function openStation(id: string) {
 function openInterval(id: string) {
   resetDetails(); selectedInterval.value = id; filters.station = ''; filters.interval = id; displayMode.value = 'drawing'
   emit('scope', { kind: 'interval', id })
+}
+function closeIntervalFilter(): void {
+  filters.interval = ''
+  resetDetails()
+  emit('scope', { kind: 'all' })
+}
+function changeIntervalFilter(): void {
+  if (filters.interval) openInterval(filters.interval)
+  else closeIntervalFilter()
 }
 function openRegion(id: string) {
   resetDetails(); selectedRegion.value = id; filters.region = id
@@ -209,14 +329,47 @@ function resetView(): void {
 }
 
 function beginPan(event: PointerEvent) {
-  if (event.button !== 0 || !viewport.value || (event.target as Element).closest('button')) return
-  drag = { pointer: event.pointerId, x: event.clientX, scroll: viewport.value.scrollLeft }
-  viewport.value.setPointerCapture?.(event.pointerId)
+  if (event.button !== 0 || event.pointerType && event.pointerType !== 'mouse' || !viewport.value
+    || (event.target as Element).closest('button, input, select, textarea, a')) return
+  drag = { pointer: event.pointerId, x: event.clientX, y: event.clientY,
+    scrollLeft: viewport.value.scrollLeft, scrollTop: viewport.value.scrollTop, moved: false }
 }
 function pan(event: PointerEvent) {
-  if (drag?.pointer === event.pointerId && viewport.value) viewport.value.scrollLeft = drag.scroll + drag.x - event.clientX
+  if (drag?.pointer !== event.pointerId || !viewport.value || event.buttons === 0) return
+  if (!drag.moved && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return
+  if (!drag.moved) {
+    drag.moved = true
+    dragging.value = true
+    viewport.value.setPointerCapture?.(event.pointerId)
+  }
+  event.preventDefault()
+  viewport.value.scrollLeft = drag.scrollLeft + drag.x - event.clientX
+  viewport.value.scrollTop = drag.scrollTop + drag.y - event.clientY
 }
-function endPan() { drag = undefined }
+function endPan(event?: PointerEvent) {
+  if (!drag || event && drag.pointer !== event.pointerId) return
+  const finished = drag
+  drag = undefined
+  dragging.value = false
+  if (finished.moved) {
+    suppressClick = true
+    if (clickResetTimer) clearTimeout(clickResetTimer)
+    clickResetTimer = setTimeout(() => { suppressClick = false; clickResetTimer = undefined }, 0)
+  }
+  if (viewport.value?.hasPointerCapture?.(finished.pointer)) viewport.value.releasePointerCapture(finished.pointer)
+}
+function preventClickAfterPan(event: MouseEvent) {
+  if (!suppressClick) return
+  event.preventDefault()
+  event.stopPropagation()
+  suppressClick = false
+}
+function cancelPanOnBlur() { endPan() }
+window.addEventListener('blur', cancelPanOnBlur)
+onBeforeUnmount(() => {
+  window.removeEventListener('blur', cancelPanOnBlur)
+  if (clickResetTimer) clearTimeout(clickResetTimer)
+})
 
 function scrollWithKeyboard(event: KeyboardEvent): void {
   const el = viewport.value
@@ -240,7 +393,7 @@ const fields = computed(() => engineeringPointFields(stations.value, false, [], 
 )))
 const ownerPosition = computed(() => {
   const point = selectedPoint.value
-  if (!point || point.side === 'shared') return ''
+  if (!point || point.side === 'shared' || point.auxiliary_id) return ''
   const station = stationById.value.get(point.owner_station_id)
   const projected = props.engineering?.alignments[point.side]
   const located = projected?.points.find(item => item.id === point.id)?.position_m
@@ -248,6 +401,7 @@ const ownerPosition = computed(() => {
   return located == null || anchor == null || located === anchor ? label('待确定') : label(located < anchor ? '小里程' : '大里程')
 })
 watch(() => props.versionLabel, () => { clearFilters(); zoom.value = 1 })
+watch(() => props.engineering, () => { if (focusMode.value && displayMode.value === 'drawing') centerStation() })
 watch(() => props.data, next => {
   if (selectedPoint.value) selectedPoint.value = next.points.find(point => point.id === selectedPoint.value?.id)
 })
@@ -267,7 +421,7 @@ watch(() => props.data, next => {
       <label>{{ label('车站') }} <select v-model="filters.station" @change="filters.station ? openStation(filters.station) : clearFilters()">
         <option value="">{{ label('全部') }}</option><option v-for="station in stations" :key="station.value" :value="station.value">{{ station.label }}</option>
       </select></label>
-      <label>{{ label('物理区间') }} <select v-model="filters.interval" @change="filters.interval ? openInterval(filters.interval) : emit('scope', { kind: 'all' })">
+      <label>工程区间 <select v-model="filters.interval" @change="changeIntervalFilter">
         <option value="">{{ label('全部') }}</option><option v-for="item in intervalById.values()" :key="item.id" :value="item.id">{{ item.name }}</option>
       </select></label>
       <label>{{ label('线路方向') }} <select v-model="filters.direction">
@@ -304,49 +458,86 @@ watch(() => props.data, next => {
             <button type="button" @click="applyZoom(0)">{{ label('适应宽度') }}</button>
             <button type="button" @click="resetView">{{ label('重置视图') }}</button>
           </div>
-          <div ref="viewport" class="preview-viewport" :class="{ 'station-focus': focusMode }" tabindex="0" :aria-label="label('工程线路示意')"
-            @pointerdown="beginPan" @pointermove="pan" @pointerup="endPan" @pointercancel="endPan" @keydown="scrollWithKeyboard">
-            <template v-for="side in sides" :key="side">
-              <RailApDesignAxis v-if="layers[side] && (!filters.type || filters.type === 'mainline') && !filters.region
-                && (!filters.direction || engineering?.alignments[side]?.direction === filters.direction)
-                && (!filters.interval || engineering?.alignments[side]?.intervals.some(item => item.id === filters.interval))"
-                :side="side" :prefix="data[side].chainage_prefix" :projection="axis(engineering?.alignments[side])"
-                :points="points" :selected-id="selectedPoint?.id" :focused-station-id="filters.station" :viewport-width="axisWidth" shared-viewport readable
-                show-station-labels show-point-labels show-point-chainage :show-spacing="layers.spacing" :spacing-labels="spacing" @point="openPoint"
-                @anchor="$event.kind === 'station' && openStation($event.id)" @interval="openInterval($event.id)" />
-            </template>
+          <div ref="viewport" class="preview-viewport" :class="{ 'station-focus': focusMode, 'auxiliary-only': Boolean(filters.type && filters.type !== 'mainline' && !visibleConnectedTracks.length), 'is-panning': dragging }" tabindex="0" :aria-label="label('工程线路示意')" @scroll="updateDirectionCenter"
+            @pointerdown="beginPan" @pointermove="pan" @pointerup="endPan" @pointercancel="endPan" @lostpointercapture="endPan" @click.capture="preventClickAfterPan" @keydown="scrollWithKeyboard">
+            <RailApDesignCadDrawing v-if="(!filters.type || filters.type === 'mainline' || visibleConnectedTracks.length > 0) && !filters.region && engineering"
+              :axes="{
+                left: layers.left && (!filters.direction || engineering.alignments.left?.direction === filters.direction)
+                  && (!filters.interval || engineering.alignments.left?.intervals.some(item => item.id === filters.interval))
+                  ? axis(engineering.alignments.left) : undefined,
+                right: layers.right && (!filters.direction || engineering.alignments.right?.direction === filters.direction)
+                  && (!filters.interval || engineering.alignments.right?.intervals.some(item => item.id === filters.interval))
+                  ? axis(engineering.alignments.right) : undefined,
+              }"
+              :prefixes="{ left: data.left.chainage_prefix, right: data.right.chainage_prefix }"
+              :directions="{ left: data.left.direction, right: data.right.direction }"
+              :points="points" :width="axisWidth" :direction-center-x="directionCenterX" :selected-id="selectedPoint?.id" :focused-station-id="filters.station"
+              :show-points="layers.points" :show-labels="layers.labels" :show-stations="layers.stations"
+              :show-ownership="layers.ownership" :show-curves="layers.curve" :show-chainage="layers.mileage"
+              :show-intervals="layers.intervals" :show-spacing="layers.spacing" :spacing="spacing" :spacing-status="spacingStatus"
+              :connected-auxiliary-tracks="visibleConnectedTracks"
+              @point="openPoint" @station="openStation" @interval="openInterval" @curve="openCurve" />
+            <section v-for="pair in accessPairs" :key="pair.id" class="preview-access-pair" :data-access-pair="pair.id">
+              <h3>{{ regionById.get(pair.down.region_id || '')?.name || pair.down.name }}</h3>
+              <RailApDesignCadDrawing :axes="accessAxes(pair)" :points="accessPoints(pair)" :width="axisWidth" :direction-center-x="directionCenterX"
+                :prefixes="{ left: pair.down.chainage_prefix, right: pair.up.chainage_prefix }"
+                :directions="{ left: 'down', right: 'up' }" :selected-id="selectedPoint?.id"
+                :show-points="layers.points" :show-labels="layers.labels" :show-chainage="layers.mileage"
+                :show-stations="layers.stations" :show-curves="false" :show-intervals="false" :show-ownership="false"
+                @point="openPoint" />
+            </section>
             <section v-for="{ line, track } in displayAuxiliary" :key="line.id" class="preview-auxiliary" :data-aux-track="line.id">
               <h3>{{ line.name }}</h3>
+              <p v-if="accessPairIssue(line)" class="preview-endpoint-pending">{{ accessPairIssue(line) }}</p>
               <p v-if="track?.bounds_source === 'observed_points'" class="preview-source-bounds">
                 <span>{{ label('源表点位范围') }} {{ sourceTrackRange(track) }}</span>
-                <span class="preview-endpoint-pending">{{ label('端点资料待补充') }}</span>
+                <span v-if="line.type !== 'stabling'" class="preview-endpoint-pending">{{ label('端点资料待补充') }}</span>
               </p>
               <RailApDesignAxis :side="track?.side === 'shared' ? undefined : track?.side" :prefix="line.chainage_prefix" :local="line.positioning === 'local'" :projection="axis(engineering?.aux_alignments?.[line.id])"
                 :points="points" :selected-id="selectedPoint?.id" :viewport-width="axisWidth" shared-viewport readable :show-spacing="layers.spacing"
-                :spacing-labels="spacing" show-point-chainage edge-endpoint-labels @point="openPoint" />
+                :spacing-labels="spacing" show-point-chainage :edge-endpoint-labels="line.type !== 'stabling'"
+                :hide-endpoint-labels="line.type === 'stabling'" preview-ap-colors @point="openPoint" />
               <div v-if="!engineering?.aux_alignments?.[line.id]" class="preview-point-links">
                 <button v-for="point in points.filter(item => item.auxiliary_id === line.id)" :key="point.id" type="button" @click="openPoint(point)">{{ point.code }}</button>
               </div>
             </section>
           </div>
+          <RailApDesignRecordTable v-if="filters.type && filters.type !== 'mainline' && points.length"
+            table-id="ap-design-auxiliary-preview" :title="label('AP 点位')" :rows="points"
+            :fields="fields" :editable="false" :max-height="420" @select="openPoint" />
         </template>
         <RailApDesignRecordTable v-if="drilldown" table-id="ap-design-construction-drilldown" :title="drilldown.name"
           :rows="drilled" :fields="fields" :editable="false" @select="openPoint" />
       </main>
-      <aside v-if="showDetails && (selectedPoint || stationDetails || intervalDetails || regionDetails)" class="preview-properties" :aria-label="label('工程属性')">
-        <header><h3>{{ label('工程属性') }}</h3><button type="button" :aria-label="label('关闭属性')" @click="showDetails = false">×</button></header>
+      <NcFloatingWindow v-if="selectedPoint || selectedCurve || stationDetails || intervalDetails || regionDetails"
+        v-model="showDetails" :title="label('工程属性')" route-key="/rail-transit/ap-design" window-id="engineering-properties"
+        :min-width="320" :min-height="300" :preferred-width="380" :preferred-height="640" initial-position="right">
+      <aside class="preview-properties" :aria-label="label('工程属性')">
         <template v-if="selectedPoint">
           <strong>{{ selectedPoint.code }}</strong>
           <dl>
             <dt>{{ label('归属车站') }}</dt><dd>{{ stationById.get(selectedPoint.owner_station_id)?.name || '—' }}</dd>
-            <dt>{{ label('物理区间') }}</dt><dd>{{ intervalLabels?.[selectedPoint.id] || intervalById.get(pointInterval(selectedPoint))?.name || '—' }}</dd>
-            <dt>{{ label('所属线路') }}</dt><dd>{{ label(selectedPoint.side === 'left' ? '左线' : selectedPoint.side === 'right' ? '右线' : '共用') }}</dd>
+            <dt>区间类型</dt><dd>{{ selectedPoint.interval_source === 'design_geometry' || selectedPoint.interval_source === 'workbook_station_chainage' ? '设计派生区间' : selectedPoint.interval_id ? '正式或人工区间' : '未关联' }}</dd>
+            <dt>工程区间</dt><dd>{{ intervalLabels?.[selectedPoint.id] || intervalById.get(pointInterval(selectedPoint))?.name || '—' }}</dd>
+            <dt>关联来源</dt><dd>{{ selectedPoint.interval_source || '待确认' }}{{ selectedPoint.locked ? ' · 已锁定' : '' }}</dd>
+            <dt>{{ label('所属线路') }}</dt><dd>{{ lineById.get(selectedPoint.auxiliary_id || '')?.name || label(selectedPoint.side === 'left' ? '左线' : selectedPoint.side === 'right' ? '右线' : '共用') }}</dd>
+            <dt>行车方向</dt><dd>{{ selectedPoint.direction === 'up' ? '上行' : selectedPoint.direction === 'down' ? '下行' : '不适用' }}</dd>
             <dt>{{ label('工程公里标（m）') }}</dt><dd>{{ formatRailDesignChainage(selectedPoint) || selectedPoint.location || '—' }}</dd>
+            <dt>曲线半径</dt><dd>{{ selectedPoint.curve_radius_m == null ? '—' : `R ${selectedPoint.curve_radius_m} m` }}</dd>
             <dt v-if="ownerPosition">{{ label('归属里程侧') }}</dt><dd v-if="ownerPosition">{{ ownerPosition }}</dd>
             <dt>{{ label('辅助线路') }}</dt><dd>{{ lineById.get(selectedPoint.auxiliary_id || '')?.name || '—' }}</dd>
             <dt>{{ label('距上个 AP（m）') }}</dt><dd>{{ spacing[selectedPoint.id] || displayPreviousApDistance(selectedPoint) || '—' }}</dd>
             <dt>{{ label('备注') }}</dt><dd>{{ selectedPoint.remark || '—' }}</dd>
             <dt>{{ label('点位来源') }}</dt><dd>{{ label(selectedPoint.source === 'import' ? '导入' : selectedPoint.source === 'manual' ? '人工编辑' : '自动生成') }} {{ selectedPoint.source_sheet }} {{ selectedPoint.source_row }}</dd>
+          </dl>
+        </template>
+        <template v-else-if="selectedCurve">
+          <strong>{{ selectedCurve.range.label }}</strong>
+          <dl>
+            <dt>行车方向</dt><dd>{{ selectedCurve.side === 'left' ? data.left.direction === 'down' ? '下行' : '上行' : data.right.direction === 'down' ? '下行' : '上行' }}</dd>
+            <dt>原始曲线起点</dt><dd>{{ selectedCurve.range.source_start_m == null ? '资料缺失' : formatRailChainage(selectedCurve.range.source_start_m, { side: selectedCurve.side, prefix: data[selectedCurve.side].chainage_prefix }) }}</dd>
+            <dt>原始曲线终点</dt><dd>{{ selectedCurve.range.source_end_m == null ? '资料缺失' : formatRailChainage(selectedCurve.range.source_end_m, { side: selectedCurve.side, prefix: data[selectedCurve.side].chainage_prefix }) }}</dd>
+            <dt>所属设计区间</dt><dd>{{ selectedCurve.intervalName }}</dd>
           </dl>
         </template>
         <template v-else-if="stationDetails">
@@ -371,6 +562,7 @@ watch(() => props.data, next => {
           <div class="preview-point-links"><button v-for="point in regionPoints" :key="point.id" type="button" @click="openPoint(point)">{{ point.code }}</button></div>
         </template>
       </aside>
+      </NcFloatingWindow>
     </div>
   </section>
 </template>
@@ -385,28 +577,30 @@ watch(() => props.data, next => {
 .preview-filters select, button { color: inherit; background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-radius: 4px; padding: 3px 6px; font-size: 12px; }
 button, select { cursor: pointer; }
 button[aria-pressed='true'] { color: var(--el-color-primary); border-color: var(--el-color-primary); }
-.preview-workspace { display: grid; grid-template-columns: 113px minmax(0, 1fr) auto; gap: 8px; flex: 1; min-height: 0; }
+.preview-workspace { display: grid; grid-template-columns: 113px minmax(0, 1fr); gap: 8px; flex: 1; min-height: 0; }
 .preview-layers, .preview-properties { display: grid; align-content: start; gap: 6px; overflow: auto; min-height: 0; border: 1px solid var(--nc-border); padding: 8px; border-radius: 5px; background: var(--nc-bg-panel); }
-.preview-properties { width: 225px; box-sizing: border-box; }
-.preview-properties header { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
+.preview-properties { width: 100%; box-sizing: border-box; }
 h3, h4, p, dl, dd { margin: 0; }
 h3, h4 { font-size: 13px; }
 .preview-properties dl { display: grid; gap: 4px; overflow-wrap: anywhere; }
 .preview-properties dt { color: var(--nc-text-secondary); font-size: 11px; }
 .preview-properties p, .preview-properties dd, .preview-line { font-size: 12px; }
-.preview-body { min-width: 0; min-height: 0; overflow: auto; display: grid; align-content: start; gap: 8px; }
-.preview-viewport { display: flex; flex-direction: column; min-width: 0; gap: 18px; overflow-x: auto; cursor: grab; }
+.preview-body { min-width: 0; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+.preview-viewport { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; gap: 18px; overflow: auto; background: var(--nc-rail-cad-canvas); cursor: grab; user-select: none; -webkit-user-select: none; }
+.preview-viewport :deep(*) { user-select: none; -webkit-user-select: none; }
 .preview-viewport.station-focus { gap: 24px; }
+.preview-viewport.auxiliary-only { flex: 0 1 auto; min-height: 340px; max-height: min(58vh, 540px); }
 .preview-viewport > * { flex: 0 0 auto; }
-.preview-viewport:active { cursor: grabbing; }
+.preview-viewport > .cad-drawing { margin-block: auto; }
+.preview-viewport.is-panning, .preview-viewport.is-panning :deep(*) { cursor: grabbing; }
 .preview-viewport:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
 .preview-auxiliary { display: grid; gap: 4px; min-width: 0; }
+.preview-access-pair { display: grid; gap: 4px; min-width: 0; }
 .preview-source-bounds { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 12px; color: var(--nc-text-secondary); font-size: 12px; }
 .preview-endpoint-pending { color: var(--el-color-warning); }
 .preview-point-links { display: flex; flex-wrap: wrap; gap: 4px; }
 .preview-facilities { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 @media (max-width: 1100px) {
   .preview-workspace { grid-template-columns: 95px minmax(0, 1fr); position: relative; }
-  .preview-properties { position: absolute; inset: 0 0 auto auto; z-index: 4; max-height: 100%; }
 }
 </style>
