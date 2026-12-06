@@ -35,7 +35,20 @@ const engineering: RailDesignEngineeringPreview = {
 }
 
 describe('AP construction drawing preview', () => {
-  it('distinguishes the observed workbook span from confirmed engineering endpoints and preserves boundary labels', () => {
+  it('opens the source curve chainages and design interval from the drawing band', async () => {
+    const withCurve = { ...engineering, alignments: { left: {
+      ...engineering.alignments.left!, ranges: [{ id: 'curve', kind: 'curve' as const,
+        start_m: 120, end_m: 180, source_start_m: 120, source_end_m: 180, label: 'R 450 m' }],
+    } } }
+    const wrapper = mount(Preview, { props: { data, engineering: withCurve } })
+    await wrapper.get('.cad-drawing [aria-label="R 450 m"]').trigger('click')
+    expect(wrapper.get('.preview-properties').text()).toContain('ZDK0+120')
+    expect(wrapper.get('.preview-properties').text()).toContain('ZDK0+180')
+    expect(wrapper.get('.preview-properties').text()).toContain('甲—乙')
+    wrapper.unmount()
+  })
+
+  it('distinguishes the observed workbook span from confirmed engineering endpoints and preserves boundary labels', async () => {
     const line = { id: 'access', name: '车辆段入段线', type: 'depot_entry', positioning: 'chainage', chainage_prefix: 'CRDK' }
     const sourceTrack = { ...line, id: 'source-access', parent_id: 'access', side: 'shared' as const,
       bounds_source: 'observed_points' as const, point_ids: [], start_m: 0, end_m: 545 }
@@ -51,6 +64,8 @@ describe('AP construction drawing preview', () => {
         },
       } },
     } })
+    expect(wrapper.find('[data-aux-track=source-access]').exists()).toBe(false)
+    await wrapper.findAll('.preview-layers label').find(item => item.text().includes('出入线 AP'))!.find('input').setValue(true)
     const axis = wrapper.get('[data-aux-track=source-access]')
     expect(axis.get('.preview-source-bounds').text()).toContain('CRDK0+000 – CRDK0+545')
     expect(axis.get('.preview-endpoint-pending').text()).toBe('端点资料待补充')
@@ -61,26 +76,29 @@ describe('AP construction drawing preview', () => {
 
   it('crops the engineering axis to the selected interval and uses read-only point details', async () => {
     const wrapper = mount(Preview, { props: { data, engineering, projectName: '工程', versionLabel: 'V1' } })
-    const axis = wrapper.get('.preview-viewport > .engineering-axis')
-    expect(axis.attributes('style')).toContain('2402px')
+    const axis = wrapper.get('.preview-viewport > .cad-drawing')
+    expect(axis.attributes('style')).toContain('2400px')
     await wrapper.findAll('button').find(button => button.text() === '放大')!.trigger('click')
-    expect(axis.attributes('style')).toContain('3002px')
-    await wrapper.get('[data-axis-anchor="station"]').trigger('click')
+    expect(axis.attributes('style')).toContain('3000px')
+    await wrapper.get('[data-cad-station="a"]').trigger('click')
     expect(wrapper.get('.preview-properties').text()).toContain('相邻区间')
-    const marker = wrapper.get('[data-point-id="one"]')
-    expect(marker.attributes('style')).toContain('38.25%')
-    await wrapper.get('[data-axis-interval=ab]').trigger('click')
-    expect(wrapper.get('[data-point-id="one"]').attributes('style')).toContain('50%')
+    const marker = wrapper.get('[data-cad-ap="one"]')
+    expect(Number(marker.find('circle').attributes('cx'))).toBeGreaterThan(120)
+    await wrapper.get('[data-cad-interval=ab]').trigger('click')
+    expect(Number(wrapper.get('[data-cad-ap="one"] circle').attributes('cx'))).toBeGreaterThan(120)
     expect(wrapper.emitted('scope')).toContainEqual([{ kind: 'interval', id: 'ab' }])
-    expect(wrapper.get('[data-point-id="one"] .axis-point-chainage').text()).toBe('ZDK0+150')
+    expect(wrapper.get('[data-cad-ap="one"]').text()).toContain('ZDK0+150')
+    await wrapper.findAll('.preview-filters select')[1]!.setValue('')
+    expect(wrapper.find('[data-cad-ap="one"]').exists()).toBe(true)
+    await wrapper.get('[data-cad-interval=ab]').trigger('click')
     await wrapper.findAll('button').find(button => button.text() === '统计')!.trigger('click')
     await wrapper.findAll('button').find(button => button.text() === '工程线路示意')!.trigger('click')
-    expect(wrapper.get('[data-point-id="one"]').attributes('style')).toContain('50%')
-    await wrapper.get('[data-point-id=one]').trigger('click')
+    expect(Number(wrapper.get('[data-cad-ap="one"] circle').attributes('cx'))).toBeGreaterThan(120)
+    await wrapper.get('[data-cad-ap=one]').trigger('click')
     expect(wrapper.get('.preview-properties').text()).toContain('ZDK0+150')
     expect(wrapper.get('.preview-properties').text()).toContain('原表')
     await wrapper.get('input[type=checkbox]:nth-child(1)').setValue(false)
-    expect(wrapper.find('[data-point-id=one]').exists()).toBe(false)
+    expect(wrapper.find('[data-cad-ap=one]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -106,16 +124,16 @@ describe('AP construction drawing preview', () => {
     } } }
     const wrapper = mount(Preview, { props: { data: focusedData, engineering: focusedEngineering } })
     await wrapper.get('.preview-filters select').setValue('b')
-    const axis = wrapper.get('.preview-viewport > .engineering-axis')
+    const axis = wrapper.get('.preview-viewport > .cad-drawing')
     expect(wrapper.get('.preview-viewport').classes()).toContain('station-focus')
-    expect(axis.findAll('[data-axis-anchor=station]').map(item => item.attributes('aria-label'))).toEqual(['甲站', '乙站', '丙站'])
-    expect(axis.findAll('[data-axis-interval]').map(item => item.attributes('data-axis-interval'))).toEqual(['ab', 'bc'])
-    expect(axis.get('[data-point-id=one]').attributes('style')).toContain('14.75%')
-    expect(axis.get('[data-point-id=one]').text()).toContain('AP-01')
-    expect(axis.get('.axis-anchor.is-focused').attributes('aria-label')).toBe('乙站')
+    expect(axis.findAll('[data-cad-station]').map(item => item.attributes('aria-label'))).toEqual(['甲站', '乙站', '丙站'])
+    expect(axis.findAll('[data-cad-interval]').map(item => item.attributes('data-cad-interval'))).toEqual(['ab', 'bc'])
+    expect(axis.get('[data-cad-ap=one] circle').attributes('cx')).toBe('365')
+    expect(axis.get('[data-cad-ap=one]').text()).toContain('AP-01')
+    expect(axis.get('[data-cad-station=b] rect').attributes('stroke')).toBe('#38bdf8')
     await wrapper.get('.preview-filters select').setValue('')
     expect(wrapper.get('.preview-viewport').classes()).not.toContain('station-focus')
-    expect(axis.findAll('[data-axis-anchor=station]')).toHaveLength(4)
+    expect(axis.findAll('[data-cad-station]')).toHaveLength(4)
     wrapper.unmount()
   })
 

@@ -1003,6 +1003,8 @@ onBeforeRouteLeave(mayLeave)
         <section v-if="mode === 'edit' && associationPreview" class="design-association-review" aria-label="自动关联预览">
           <strong>自动关联预览</strong>
           <span>可匹配 {{ associationPreview.counts.matched }}</span>
+          <span>已有关联 {{ associationPreview.existing }}</span>
+          <span>已确认关联 {{ associationPreview.confirmed }}</span>
           <span>待确认 {{ associationPreview.counts.pending }}</span>
           <span>归属冲突 {{ associationPreview.counts.conflict }}</span>
           <span>无工程里程 {{ associationPreview.counts.missing_mileage }}</span>

@@ -120,7 +120,8 @@ def test_saving_workbook_point_remark_preserves_unrelated_pending_intervals(stor
     relocated = repo.save(
         project_id, draft.id, saved.version.revision, data.model_copy(update={"points": [remark, moved]}),
     )
-    assert relocated.version.data.points[1]["interval_source"] == "design_geometry"
+    # A station center alone does not establish a surveyed interval boundary.
+    assert relocated.version.data.points[1]["interval_source"] == "pending"
 
 
 def test_historical_ingest_is_atomic_idempotent_and_returns_conflict_diff(storage):

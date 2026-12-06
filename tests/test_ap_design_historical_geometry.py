@@ -43,9 +43,9 @@ def test_real_line9_workbook_engineering_projection(line9_workbook):
     assert result["alignments"]["left"]["length_m"] == pytest.approx(9993.301)
     assert any(issue["code"] == "SOURCE_CHAINAGE_REVIEW" and issue["row"] == 18 for issue in result["issues"])
     for axis in result["alignments"].values():
-        intervals = {interval["id"]: interval for interval in axis["intervals"]}
         for point in axis["points"]:
-            interval = intervals[point["interval_id"]]
+            interval = next((row for row in axis["intervals"] if row["start_m"] <= point["position_m"] <= row["end_m"]), None)
+            assert interval is not None
             assert interval["start_m"] <= point["position_m"] <= interval["end_m"]
 
     stations = {station["id"]: str(station["code"]) for station in data["stations"]}

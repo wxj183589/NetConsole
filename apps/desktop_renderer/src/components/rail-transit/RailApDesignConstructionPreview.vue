@@ -3,6 +3,7 @@ import { computed, nextTick, reactive, ref, watch } from 'vue'
 import type { RailDesignAuxiliaryLine, RailDesignAxisProjection, RailDesignData, RailDesignEngineeringPreview, RailDesignPoint, RailDesignSide, RailDesignStatisticRow } from '../../api/railApDesign'
 import { formatRailChainage, formatRailDesignChainage } from '../../utils/railChainage'
 import RailApDesignAxis from './RailApDesignAxis.vue'
+import RailApDesignCadDrawing from './RailApDesignCadDrawing.vue'
 import RailApDesignEngineeringSummary from './RailApDesignEngineeringSummary.vue'
 import RailApDesignRecordTable from './RailApDesignRecordTable.vue'
 import { designLabel as label, displayPreviousApDistance, engineeringPointFields } from './railApDesignFields'
@@ -14,13 +15,15 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ scope: [scope: { kind: 'all' | 'station' | 'interval' | 'conditions' | 'facilities'; id?: string }] }>()
 const layerList = [
-  ['left', '左线'], ['right', '右线'], ['points', 'AP 点位'], ['stations', '车站'], ['curve', '曲线'],
+  ['left', '下行'], ['right', '上行'], ['points', 'AP 点位'], ['stations', '车站'], ['curve', '曲线'],
   ['chainage', '长短链'], ['environment', '环境区段'], ['stabling', '存车线'], ['turnback', '折返线'],
-  ['auxiliary', '辅助线路'], ['access', '出入线 AP'], ['spacing', 'AP 间距'],
+  ['auxiliary', '辅助线路'], ['access', '出入线 AP'], ['spacing', 'AP 间距'], ['labels', 'AP 编号'],
+  ['mileage', '工程公里标'], ['ownership', '车站归属'], ['intervals', '设计区间'],
 ] as const
 const layers = reactive({
   left: true, right: true, points: true, stations: true, curve: true, chainage: true,
-  environment: true, stabling: true, turnback: true, auxiliary: true, access: true, spacing: false,
+  environment: true, stabling: false, turnback: false, auxiliary: false, access: false, spacing: false,
+  labels: true, mileage: true, ownership: true, intervals: true,
 })
 const filters = reactive({ station: '', interval: '', direction: '', type: '', region: '' })
 const zoom = ref(1)
@@ -28,6 +31,7 @@ const viewport = ref<HTMLElement>()
 const selectedPoint = ref<RailDesignPoint>()
 const selectedStation = ref('')
 const selectedInterval = ref('')
+const selectedCurve = ref<{ side: RailDesignSide; range: RailDesignAxisProjection['ranges'][number]; intervalName: string }>()
 const selectedRegion = ref('')
 const showDetails = ref(true)
 const drilldown = ref<RailDesignStatisticRow>()
@@ -85,11 +89,13 @@ const visibleIds = computed(() => new Set(points.value.map(point => point.id)))
 const spacing = computed(() => Object.fromEntries(points.value.map(point => [
   point.id, displayPreviousApDistance(point) || String(props.engineering?.point_spacing?.[point.id]?.distance_m ?? ''),
 ])))
+const spacingStatus = computed(() => Object.fromEntries(Object.entries(props.engineering?.point_spacing || {})
+  .map(([id, value]) => [id, value.status])))
 const focusMode = computed(() => Boolean(filters.station) && !filters.interval)
 const defaultWidth = computed(() => focusMode.value
   ? Math.max(2200, Math.min(7800, 400 + points.value.length * 60))
   : Math.max(2400, Math.min(9000, 400 + points.value.length * 36)))
-const axisWidth = computed(() => zoom.value === 0 ? 0 : Math.round(defaultWidth.value * zoom.value))
+const axisWidth = computed(() => zoom.value === 0 ? Math.max(900, viewport.value?.clientWidth || 1200) : Math.round(defaultWidth.value * zoom.value))
 const matchingAuxiliary = computed(() => props.data.auxiliary.filter(line => {
   const type = line.type === 'stabling' || line.type === 'turnback' ? line.type : accessLineTypes.has(line.type) ? 'access' : 'auxiliary'
   return displayMode.value !== 'conditions' && layers[type] && (!filters.type || filters.type === type) && (!filters.region || filters.region === line.region_id)
@@ -120,7 +126,8 @@ function axis(projection?: RailDesignAxisProjection | null): RailDesignAxisProje
   return {
     ...projection, length_m: end - start,
     anchors: projection.anchors.filter(item => (!layers.stations ? item.kind === 'endpoint' : true)
-      && item.position_m >= start && item.position_m <= end).map(item => ({ ...item, position_m: item.position_m - start })),
+      && (item.position_m >= start && item.position_m <= end || Boolean(interval && [interval.from_id, interval.to_id].includes(item.id))))
+      .map(item => ({ ...item, position_m: Math.max(0, Math.min(end - start, item.position_m - start)) })),
     points: projection.points.filter(item => visibleIds.value.has(item.id)
       && item.position_m >= start && item.position_m <= end).map(item => ({ ...item, position_m: item.position_m - start })),
     intervals: projection.intervals.filter(item => (interval ? item.id === interval.id : item.start_m < end && item.end_m > start))
@@ -147,12 +154,16 @@ function resetDetails() {
   selectedPoint.value = undefined
   selectedStation.value = ''
   selectedInterval.value = ''
+  selectedCurve.value = undefined
   selectedRegion.value = ''
   drilldown.value = undefined
   showDetails.value = true
 }
 
 function openPoint(point: RailDesignPoint) { resetDetails(); selectedPoint.value = point }
+function openCurve(side: RailDesignSide, range: RailDesignAxisProjection['ranges'][number], intervalName: string) {
+  resetDetails(); selectedCurve.value = { side, range, intervalName }
+}
 function centerStation(): void {
   void nextTick(() => {
     const el = viewport.value
@@ -172,6 +183,15 @@ function openStation(id: string) {
 function openInterval(id: string) {
   resetDetails(); selectedInterval.value = id; filters.station = ''; filters.interval = id; displayMode.value = 'drawing'
   emit('scope', { kind: 'interval', id })
+}
+function closeIntervalFilter(): void {
+  filters.interval = ''
+  resetDetails()
+  emit('scope', { kind: 'all' })
+}
+function changeIntervalFilter(): void {
+  if (filters.interval) openInterval(filters.interval)
+  else closeIntervalFilter()
 }
 function openRegion(id: string) {
   resetDetails(); selectedRegion.value = id; filters.region = id
@@ -211,7 +231,7 @@ function resetView(): void {
 }
 
 function beginPan(event: PointerEvent) {
-  if (event.button !== 0 || !viewport.value || (event.target as Element).closest('button')) return
+  if (event.button !== 0 || !viewport.value || (event.target as Element).closest('button, [role="button"]')) return
   drag = { pointer: event.pointerId, x: event.clientX, scroll: viewport.value.scrollLeft }
   viewport.value.setPointerCapture?.(event.pointerId)
 }
@@ -269,7 +289,7 @@ watch(() => props.data, next => {
       <label>{{ label('车站') }} <select v-model="filters.station" @change="filters.station ? openStation(filters.station) : clearFilters()">
         <option value="">{{ label('全部') }}</option><option v-for="station in stations" :key="station.value" :value="station.value">{{ station.label }}</option>
       </select></label>
-      <label>工程区间 <select v-model="filters.interval" @change="filters.interval ? openInterval(filters.interval) : emit('scope', { kind: 'all' })">
+      <label>工程区间 <select v-model="filters.interval" @change="changeIntervalFilter">
         <option value="">{{ label('全部') }}</option><option v-for="item in intervalById.values()" :key="item.id" :value="item.id">{{ item.name }}</option>
       </select></label>
       <label>{{ label('线路方向') }} <select v-model="filters.direction">
@@ -308,15 +328,22 @@ watch(() => props.data, next => {
           </div>
           <div ref="viewport" class="preview-viewport" :class="{ 'station-focus': focusMode }" tabindex="0" :aria-label="label('工程线路示意')"
             @pointerdown="beginPan" @pointermove="pan" @pointerup="endPan" @pointercancel="endPan" @keydown="scrollWithKeyboard">
-            <template v-for="side in sides" :key="side">
-              <RailApDesignAxis v-if="layers[side] && (!filters.type || filters.type === 'mainline') && !filters.region
-                && (!filters.direction || engineering?.alignments[side]?.direction === filters.direction)
-                && (!filters.interval || engineering?.alignments[side]?.intervals.some(item => item.id === filters.interval))"
-                :side="side" :prefix="data[side].chainage_prefix" :projection="axis(engineering?.alignments[side])"
-                :points="points" :selected-id="selectedPoint?.id" :focused-station-id="filters.station" :viewport-width="axisWidth" shared-viewport readable
-                show-station-labels show-point-labels show-point-chainage :show-spacing="layers.spacing" :spacing-labels="spacing" @point="openPoint"
-                @anchor="$event.kind === 'station' && openStation($event.id)" @interval="openInterval($event.id)" />
-            </template>
+            <RailApDesignCadDrawing v-if="(!filters.type || filters.type === 'mainline') && !filters.region && engineering"
+              :axes="{
+                left: layers.left && (!filters.direction || engineering.alignments.left?.direction === filters.direction)
+                  && (!filters.interval || engineering.alignments.left?.intervals.some(item => item.id === filters.interval))
+                  ? axis(engineering.alignments.left) : undefined,
+                right: layers.right && (!filters.direction || engineering.alignments.right?.direction === filters.direction)
+                  && (!filters.interval || engineering.alignments.right?.intervals.some(item => item.id === filters.interval))
+                  ? axis(engineering.alignments.right) : undefined,
+              }"
+              :prefixes="{ left: data.left.chainage_prefix, right: data.right.chainage_prefix }"
+              :directions="{ left: data.left.direction, right: data.right.direction }"
+              :points="points" :width="axisWidth" :selected-id="selectedPoint?.id" :focused-station-id="filters.station"
+              :show-points="layers.points" :show-labels="layers.labels" :show-stations="layers.stations"
+              :show-ownership="layers.ownership" :show-curves="layers.curve" :show-chainage="layers.mileage"
+              :show-intervals="layers.intervals" :show-spacing="layers.spacing" :spacing="spacing" :spacing-status="spacingStatus"
+              @point="openPoint" @station="openStation" @interval="openInterval" @curve="openCurve" />
             <section v-for="{ line, track } in displayAuxiliary" :key="line.id" class="preview-auxiliary" :data-aux-track="line.id">
               <h3>{{ line.name }}</h3>
               <p v-if="track?.bounds_source === 'observed_points'" class="preview-source-bounds">
@@ -335,7 +362,7 @@ watch(() => props.data, next => {
         <RailApDesignRecordTable v-if="drilldown" table-id="ap-design-construction-drilldown" :title="drilldown.name"
           :rows="drilled" :fields="fields" :editable="false" @select="openPoint" />
       </main>
-      <aside v-if="showDetails && (selectedPoint || stationDetails || intervalDetails || regionDetails)" class="preview-properties" :aria-label="label('工程属性')">
+      <aside v-if="showDetails && (selectedPoint || selectedCurve || stationDetails || intervalDetails || regionDetails)" class="preview-properties" :aria-label="label('工程属性')">
         <header><h3>{{ label('工程属性') }}</h3><button type="button" :aria-label="label('关闭属性')" @click="showDetails = false">×</button></header>
         <template v-if="selectedPoint">
           <strong>{{ selectedPoint.code }}</strong>
@@ -353,6 +380,15 @@ watch(() => props.data, next => {
             <dt>{{ label('距上个 AP（m）') }}</dt><dd>{{ spacing[selectedPoint.id] || displayPreviousApDistance(selectedPoint) || '—' }}</dd>
             <dt>{{ label('备注') }}</dt><dd>{{ selectedPoint.remark || '—' }}</dd>
             <dt>{{ label('点位来源') }}</dt><dd>{{ label(selectedPoint.source === 'import' ? '导入' : selectedPoint.source === 'manual' ? '人工编辑' : '自动生成') }} {{ selectedPoint.source_sheet }} {{ selectedPoint.source_row }}</dd>
+          </dl>
+        </template>
+        <template v-else-if="selectedCurve">
+          <strong>{{ selectedCurve.range.label }}</strong>
+          <dl>
+            <dt>行车方向</dt><dd>{{ selectedCurve.side === 'left' ? data.left.direction === 'down' ? '下行' : '上行' : data.right.direction === 'down' ? '下行' : '上行' }}</dd>
+            <dt>原始曲线起点</dt><dd>{{ selectedCurve.range.source_start_m == null ? '资料缺失' : formatRailChainage(selectedCurve.range.source_start_m, { side: selectedCurve.side, prefix: data[selectedCurve.side].chainage_prefix }) }}</dd>
+            <dt>原始曲线终点</dt><dd>{{ selectedCurve.range.source_end_m == null ? '资料缺失' : formatRailChainage(selectedCurve.range.source_end_m, { side: selectedCurve.side, prefix: data[selectedCurve.side].chainage_prefix }) }}</dd>
+            <dt>所属设计区间</dt><dd>{{ selectedCurve.intervalName }}</dd>
           </dl>
         </template>
         <template v-else-if="stationDetails">

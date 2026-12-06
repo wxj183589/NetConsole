@@ -39,4 +39,31 @@ describe('AP engineering association preview', () => {
     expect(preview.counts).toMatchObject({ matched: 0, pending: 1 })
     expect(applyAutoAssociation(data, preview)).toEqual(data.points)
   })
+  it('can confirm a design interval from station-center geometry when the documented AP owner agrees', () => {
+    const data = { points: [point('owned', { owner_station_id: 'st1' }),
+      point('wrong', { owner_station_id: 'st3' })] } as RailDesignData
+    const projection = { alignments: { left: {
+      length_m: 1500, direction: 'down',
+      intervals: [{ id: 'reference', name: '参考', from_id: 'st1', to_id: 'st2', start_m: 0, end_m: 300, boundary_source: 'station_center_reference' }],
+      points: data.points.map(item => ({ id: item.id, position_m: 100 })),
+    } } } as RailDesignEngineeringPreview
+    const preview = previewAutoAssociation(data, projection)
+    expect(preview.counts).toMatchObject({ matched: 1, conflict: 1 })
+    expect(applyAutoAssociation(data, preview)[0]?.interval_id).toBe('reference')
+  })
+  it('preserves imported station-chainage relationships with matching endpoints', () => {
+    const imported = point('imported', { owner_station_id: 'st1', interval_id: 'workbook-id',
+      interval_source: 'workbook_station_chainage', from_station_id: 'st1', to_station_id: 'st2' })
+    const data = { points: [imported] } as RailDesignData
+    const projection = { alignments: { left: {
+      length_m: 1500, direction: 'down',
+      intervals: [{ id: 'derived-id', name: '设计区间', from_id: 'st2', to_id: 'st1',
+        start_m: 0, end_m: 300, boundary_source: 'station_center_reference' }],
+      points: [{ id: imported.id, position_m: 100 }],
+    } } } as RailDesignEngineeringPreview
+    const preview = previewAutoAssociation(data, projection)
+    expect(preview.counts).toMatchObject({ matched: 0, unchanged: 1 })
+    expect(preview.existing).toBe(1)
+    expect(applyAutoAssociation(data, preview)).toEqual(data.points)
+  })
 })

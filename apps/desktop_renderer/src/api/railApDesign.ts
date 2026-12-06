@@ -237,7 +237,7 @@ export interface RailDesignAxisProjection {
   anchors: { id: string; name: string; kind: 'endpoint' | 'station'; mileage_m: number; position_m: number }[]
   intervals: { id: string; name: string; from_id: string; to_id: string; direction: RailDesignDirection; start_m: number; end_m: number; terminal?: boolean; boundary_source?: 'station_boundary' | 'station_center_reference' }[]
   points: { id: string; position_m: number; interval_id: string }[]
-  ranges: { id: string; source_id?: string; kind: 'curve' | 'environment' | 'chainage'; start_m: number; end_m: number; label: string }[]
+  ranges: { id: string; source_id?: string; kind: 'curve' | 'environment' | 'chainage'; start_m: number; end_m: number; label: string; source_start_m?: number; source_end_m?: number }[]
   ownership_segments?: { start_m: number; end_m: number; owner_station_id: string; source: 'explicit' | 'terminal_adjacent' | 'pending' | 'observed_points'; tone?: 'green' | 'orange' | 'pending' }[]
   auxiliary_links?: { station_id: string; name: string; position_m: number; lines: { id: string; name: string; type: string }[] }[]
 }

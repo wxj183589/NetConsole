@@ -1,0 +1,148 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import type { RailDesignAxisProjection, RailDesignPoint } from '../../api/railApDesign'
+import { formatRailChainage, formatRailDesignChainage } from '../../utils/railChainage'
+import { cadPoints, cadX, type CadSide } from './railApCadGeometry'
+
+const props = withDefaults(defineProps<{
+  axes: Partial<Record<CadSide, RailDesignAxisProjection | undefined>>
+  points: readonly RailDesignPoint[]
+  prefixes: Partial<Record<CadSide, string | undefined>>
+  directions: Record<CadSide, 'up' | 'down'>
+  width: number
+  focusedStationId?: string
+  selectedId?: string
+  showPoints?: boolean
+  showLabels?: boolean
+  showStations?: boolean
+  showOwnership?: boolean
+  showCurves?: boolean
+  showChainage?: boolean
+  showIntervals?: boolean
+  showSpacing?: boolean
+  spacing?: Readonly<Record<string, string>>
+  spacingStatus?: Readonly<Record<string, 'pending' | 'compliant' | 'exceeded'>>
+}>(), { showPoints: true, showLabels: true, showStations: true, showOwnership: true,
+  showCurves: true, showChainage: true, showIntervals: true, showSpacing: false })
+const emit = defineEmits<{
+  point: [point: RailDesignPoint]
+  station: [id: string]
+  interval: [id: string]
+  curve: [side: CadSide, range: RailDesignAxisProjection['ranges'][number], intervalName: string]
+}>()
+const lanes = computed(() => {
+  const all = [
+    { side: (props.directions.left === 'down' ? 'left' : 'right') as CadSide, y: 110, name: '下行', color: '#f87171' },
+    { side: (props.directions.left === 'up' ? 'left' : 'right') as CadSide, y: 400, name: '上行', color: '#34d399' },
+  ]
+  const visible = all.filter(lane => props.axes[lane.side])
+  return visible.length === 1 ? [{ ...visible[0]!, y: 110 }] : visible
+})
+const plotHeight = computed(() => lanes.value.length === 1 ? 390 : 680)
+const longest = computed(() => Math.max(1, ...lanes.value.map(lane => props.axes[lane.side]?.length_m || 0)))
+const plotWidth = computed(() => Math.max(props.width, 760))
+const x = (position: number) => cadX(position, longest.value, plotWidth.value)
+const plotted = (side: CadSide) => cadPoints(props.axes[side], props.points.filter(point => point.side === side), longest.value, plotWidth.value)
+const mileage = (value: number, side: CadSide) => formatRailChainage(value, { side, prefix: props.prefixes[side] })
+const stations = computed(() => {
+  const anchors = lanes.value.flatMap(lane => (props.axes[lane.side]?.anchors || [])
+    .map(anchor => ({ ...anchor, key: anchor.kind === 'endpoint' ? `endpoint:${anchor.position_m === 0 ? 'low' : 'high'}` : anchor.id,
+      side: lane.side, x: x(anchor.position_m) })))
+  return [...new Set(anchors.map(anchor => anchor.key))].map(key => {
+    const pair = anchors.filter(anchor => anchor.key === key)
+    return { id: key, name: pair[0]?.name || '', x: pair.reduce((total, anchor) => total + anchor.x, 0) / pair.length,
+      top: pair.find(anchor => anchor.side === lanes.value[0]?.side),
+      bottom: pair.find(anchor => anchor.side === lanes.value[1]?.side) }
+  })
+})
+function color(point: RailDesignPoint): string {
+  return point.uncertain || point.interval_source === 'pending' ? '#94a3b8'
+    : point.active === false || props.spacingStatus?.[point.id] === 'exceeded' ? '#f87171' : '#34d399'
+}
+function intervalKind(interval: RailDesignAxisProjection['intervals'][number]): string {
+  if (interval.boundary_source !== 'station_boundary') return '站中心参考区间 · 站界待补充'
+  return interval.terminal ? '设计端接区间' : '设计派生区间'
+}
+</script>
+
+<template>
+  <section class="cad-drawing" aria-label="CAD 风格双线 AP 工程布置图" :style="{ width: `${plotWidth}px` }">
+    <svg :width="plotWidth" :height="plotHeight" :viewBox="`0 0 ${plotWidth} ${plotHeight}`" role="img" aria-label="下行与上行双线工程布置图">
+      <defs>
+        <pattern id="cad-grid" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M 20 0 L 0 0 0 20" fill="none" stroke="#334155" stroke-width=".45" /></pattern>
+      </defs>
+      <rect :width="plotWidth" :height="plotHeight" fill="#101b2a" />
+      <rect :width="plotWidth" :height="plotHeight" fill="url(#cad-grid)" />
+      <g v-for="lane in lanes" :key="lane.side" :data-cad-track="lane.side">
+        <template v-if="axes[lane.side]">
+          <g v-if="showOwnership !== false">
+            <rect v-for="(segment, index) in axes[lane.side]?.ownership_segments || []" :key="index"
+              :data-cad-owner="segment.source" :x="x(segment.start_m)" :y="lane.y - 52"
+              :width="Math.max(0, x(segment.end_m) - x(segment.start_m))" height="290"
+              :fill="segment.tone === 'green' ? '#22c55e' : segment.tone === 'orange' ? '#fb923c' : '#64748b'"
+              :opacity="segment.source === 'pending' ? .035 : .09">
+              <title>{{ segment.source === 'observed_points' ? '既有 AP 归属观测范围，非工程边界' : segment.owner_station_id || '归属待确认' }}</title>
+            </rect>
+          </g>
+          <g v-if="showIntervals !== false">
+            <g v-for="interval in axes[lane.side]?.intervals || []" :key="interval.id" :data-cad-interval="interval.id"
+              class="cad-clickable" role="button" tabindex="0" :aria-label="`${intervalKind(interval)} ${interval.name}`"
+              @click="emit('interval', interval.id)" @keydown.enter="emit('interval', interval.id)">
+              <line :x1="x(interval.start_m)" :x2="x(interval.start_m)" :y1="lane.y - 40" :y2="lane.y + 220" stroke="#94a3b8" stroke-dasharray="4 5" opacity=".55" />
+              <line :x1="x(interval.end_m)" :x2="x(interval.end_m)" :y1="lane.y - 40" :y2="lane.y + 220" stroke="#94a3b8" stroke-dasharray="4 5" opacity=".55" />
+              <text :x="(x(interval.start_m) + x(interval.end_m)) / 2" :y="lane.y - 41" text-anchor="middle" fill="#dbeafe" font-size="13">{{ interval.name }}</text>
+              <title>{{ intervalKind(interval) }}</title>
+            </g>
+          </g>
+          <line x1="120" :x2="x(axes[lane.side]?.length_m || 0)" :y1="lane.y" :y2="lane.y" :stroke="lane.color" stroke-width="3" />
+          <text x="24" :y="lane.y - 10" :fill="lane.color" font-size="17" font-weight="700">{{ lane.name }}轨道</text>
+          <g v-if="showPoints !== false" v-for="item in plotted(lane.side)" :key="item.point.id"
+            :data-cad-ap="item.point.id" class="cad-clickable" role="button" tabindex="0"
+            :aria-label="`${item.point.code} ${formatRailDesignChainage(item.point)}`"
+            @click="emit('point', item.point)" @keydown.enter="emit('point', item.point)">
+            <circle :cx="item.x" :cy="lane.y" r="4" :fill="color(item.point)" />
+            <line :x1="item.x" :x2="item.x" :y1="lane.y + 5" :y2="lane.y + 35 + item.slot * 50" :stroke="color(item.point)" stroke-width="1.5" />
+            <text v-if="showChainage !== false" :x="item.x" :y="lane.y - 9 - item.slot * 15" text-anchor="middle" fill="#e2e8f0" font-size="11">{{ formatRailDesignChainage(item.point) }}</text>
+            <rect :x="item.x - 31" :y="lane.y + 35 + item.slot * 50" width="62" height="27" rx="2" fill="#101b2a"
+              :stroke="color(item.point)" :stroke-width="selectedId === item.point.id ? 2.5 : 1.5" />
+            <text v-if="showLabels !== false" :x="item.x" :y="lane.y + 54 + item.slot * 50" text-anchor="middle"
+              :fill="color(item.point)" font-size="11" font-weight="700">{{ item.point.code }}</text>
+            <text v-if="showSpacing && spacing?.[item.point.id]" :x="item.x" :y="lane.y + 78 + item.slot * 50"
+              text-anchor="middle" fill="#cbd5e1" font-size="10">{{ spacing[item.point.id] }} m</text>
+            <title>{{ item.point.code }} · {{ formatRailDesignChainage(item.point) }}{{ showSpacing && spacing?.[item.point.id] ? ` · 前序 ${spacing[item.point.id]} m` : '' }}</title>
+          </g>
+          <g v-if="showCurves !== false" v-for="range in axes[lane.side]?.ranges.filter(item => item.kind === 'curve') || []" :key="range.id"
+            class="cad-clickable" role="button" tabindex="0" :aria-label="range.label"
+            @click.stop="emit('curve', lane.side, range, axes[lane.side]?.intervals.find(item => item.start_m <= range.start_m && item.end_m >= range.end_m)?.name || '区间待确认')"
+            @keydown.enter="emit('curve', lane.side, range, axes[lane.side]?.intervals.find(item => item.start_m <= range.start_m && item.end_m >= range.end_m)?.name || '区间待确认')">
+            <rect :x="x(range.start_m)" :y="lane.y + 218" :width="Math.max(20, x(range.end_m) - x(range.start_m))" height="46" fill="transparent" pointer-events="all" />
+            <line :x1="x(range.start_m)" :x2="x(range.end_m)" :y1="lane.y + 230" :y2="lane.y + 230" stroke="#60a5fa" stroke-width="4" />
+            <line :x1="x(range.start_m)" :x2="x(range.start_m)" :y1="lane.y + 223" :y2="lane.y + 237" stroke="#60a5fa" />
+            <line :x1="x(range.end_m)" :x2="x(range.end_m)" :y1="lane.y + 223" :y2="lane.y + 237" stroke="#60a5fa" />
+            <text :x="(x(range.start_m) + x(range.end_m)) / 2" :y="lane.y + 247" text-anchor="middle" fill="#93c5fd" font-size="11">{{ range.label }}</text>
+            <title>{{ range.source_start_m == null ? '起点待确认' : mileage(range.source_start_m, lane.side) }} — {{ range.source_end_m == null ? '终点待确认' : mileage(range.source_end_m, lane.side) }} · {{ range.label }}</title>
+          </g>
+        </template>
+      </g>
+      <text v-if="lanes.length === 2" :x="plotWidth / 2" y="381" text-anchor="middle" fill="#cbd5e1" font-size="16">← 下行　　上行 →</text>
+      <g v-if="showStations !== false" v-for="station in stations" :key="station.id" :data-cad-station="station.id"
+        class="cad-clickable" role="button" tabindex="0" :aria-label="station.name"
+        @click="!station.id.startsWith('endpoint:') && emit('station', station.id)"
+        @keydown.enter="!station.id.startsWith('endpoint:') && emit('station', station.id)">
+        <line v-if="station.top" :x1="station.x" :x2="station.top.x" y1="110" y2="110" stroke="#e2e8f0" />
+        <line v-if="station.bottom && lanes.length === 2" :x1="station.x" :x2="station.bottom.x" y1="400" y2="400" stroke="#e2e8f0" />
+        <rect :x="station.x - 25" y="55" width="50" :height="lanes.length === 1 ? 300 : 600" fill="#101b2a" fill-opacity=".96"
+          :stroke="station.id === focusedStationId ? '#38bdf8' : '#e2e8f0'" stroke-width="2" />
+        <text :x="station.x" y="74" text-anchor="middle" fill="#e2e8f0" font-size="11">{{ station.top ? mileage(station.top.mileage_m, station.top.side) : '—' }}</text>
+        <text v-if="lanes.length === 2" :x="station.x" y="642" text-anchor="middle" fill="#e2e8f0" font-size="11">{{ station.bottom ? mileage(station.bottom.mileage_m, station.bottom.side) : '—' }}</text>
+        <text :x="station.x" :y="lanes.length === 1 ? 150 : 275" text-anchor="middle" fill="#f8fafc" font-size="16" writing-mode="tb">{{ station.name }}</text>
+      </g>
+    </svg>
+  </section>
+</template>
+
+<style scoped>
+.cad-drawing { flex: 0 0 auto; border: 1px solid var(--nc-border); border-radius: 6px; overflow: hidden; }
+.cad-clickable { cursor: pointer; }
+.cad-clickable:focus-visible { outline: 2px solid #38bdf8; }
+</style>

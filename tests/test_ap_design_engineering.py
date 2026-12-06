@@ -83,6 +83,16 @@ def test_missing_station_edges_remain_reference_only(design):
     assert "interval_id" not in design["points"][0]
 
 
+def test_imported_interval_identity_is_preserved_in_projection_and_save_assignment(design):
+    design["points"] = [{"id": "imported", "side": "left", "direction": "down", "mileage_m": 1500,
+                         "interval_id": "workbook-id", "interval_source": "workbook_station_chainage",
+                         "from_station_id": "st1", "to_station_id": "st2"}]
+    mapped = engineering_preview(design, "p")["alignments"]["left"]["points"][0]
+    assert mapped["interval_id"] == "workbook-id"
+    assign_intervals(design, "p")
+    assert design["points"][0]["interval_id"] == "workbook-id"
+
+
 def test_known_station_edges_produce_real_terminal_and_between_station_spans(design):
     for station in design["stations"]:
         station["platform_length_m"] = 100

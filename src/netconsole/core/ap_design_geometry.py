@@ -239,6 +239,7 @@ def assign_intervals(data, scope):
                 point.get("side") != side or point.get("auxiliary_id")
                 or point.get("direction") != data[side].get("direction")
                 or point.get("interval_source") in {"manual", "unassigned_manual"}
+                or point.get("interval_source") == "workbook_station_chainage"
                 or (point.get("interval_id") and point.get("interval_source") != "design_geometry")
             ):
                 continue

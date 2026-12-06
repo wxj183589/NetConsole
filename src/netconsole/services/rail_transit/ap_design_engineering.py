@@ -278,7 +278,8 @@ def engineering_preview(data, scope, point_interval_labels=None):
                 ranges.extend({
                     "id": f"{side}:{kind}:{index}", "kind": kind, "start_m": low, "end_m": high,
                     "label": f"R {label:g} m" if kind == "curve" else str(label or ""),
-                } for index, (low, high, label) in enumerate(rows))
+                    "source_start_m": source_row.get("start_m"), "source_end_m": source_row.get("end_m"),
+                } for index, ((low, high, label), source_row) in enumerate(zip(rows, data[side].get(field, []))))
             except DesignInputError as error:
                 issues.append({"side": side, "code": error.code, "message": str(error)})
         mapped = []
@@ -293,7 +294,7 @@ def engineering_preview(data, scope, point_interval_labels=None):
             interval = interval_at(intervals, position)
             identifier = point.get("interval_id")
             if interval and point.get("interval_source") != "unassigned_manual" and (
-                not identifier or point.get("interval_source") in {"design_geometry", "workbook_station_chainage"}
+                not identifier or point.get("interval_source") == "design_geometry"
             ):
                 identifier = interval["id"]
             identifier = identifier or ""
