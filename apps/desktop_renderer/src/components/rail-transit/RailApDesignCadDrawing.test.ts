@@ -26,6 +26,8 @@ describe('CAD double-track drawing', () => {
       prefixes: { left: 'ZDK', right: 'YDK' }, directions: { left: 'down', right: 'up' }, width: 2400,
     } })
     expect(wrapper.findAll('[data-cad-track]')).toHaveLength(2)
+    expect(wrapper.get('[data-cad-ap=down-ap] circle').attributes('cy')).toBe('170')
+    expect(wrapper.get('[data-cad-ap=up-ap] circle').attributes('cy')).toBe('650')
     expect(wrapper.get('[data-cad-ap=down-ap] circle').attributes('cx')).toBe('1020')
     expect(wrapper.get('[data-cad-ap=up-ap] circle').attributes('cx')).toBe('1020')
     expect(wrapper.get('[data-cad-station=station]').text()).toContain('ZDK25+500')

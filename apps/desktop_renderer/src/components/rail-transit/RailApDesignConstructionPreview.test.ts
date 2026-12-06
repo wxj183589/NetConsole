@@ -137,6 +137,19 @@ describe('AP construction drawing preview', () => {
     wrapper.unmount()
   })
 
+  it('centers a selected station when engineering projection arrives later', async () => {
+    const wrapper = mount(Preview, { props: { data } })
+    const viewport = wrapper.get('.preview-viewport').element as HTMLElement
+    Object.defineProperty(viewport, 'scrollWidth', { configurable: true, value: 4000 })
+    Object.defineProperty(viewport, 'clientWidth', { configurable: true, value: 1000 })
+    await wrapper.get('.preview-filters select').setValue('a')
+    expect(viewport.scrollLeft).toBe(0)
+    await wrapper.setProps({ engineering })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(viewport.scrollLeft).toBeGreaterThan(0)
+    wrapper.unmount()
+  })
+
   it('keeps manual facility quantities independent from design points', async () => {
     const wrapper = mount(Preview, { props: { data, engineering } })
     await wrapper.findAll('button').find(button => button.text() === '车辆段与停车场')!.trigger('click')

@@ -270,6 +270,7 @@ const ownerPosition = computed(() => {
   return located == null || anchor == null || located === anchor ? label('待确定') : label(located < anchor ? '小里程' : '大里程')
 })
 watch(() => props.versionLabel, () => { clearFilters(); zoom.value = 1 })
+watch(() => props.engineering, () => { if (focusMode.value && displayMode.value === 'drawing') centerStation() })
 watch(() => props.data, next => {
   if (selectedPoint.value) selectedPoint.value = next.points.find(point => point.id === selectedPoint.value?.id)
 })
@@ -436,10 +437,11 @@ h3, h4 { font-size: 13px; }
 .preview-properties dl { display: grid; gap: 4px; overflow-wrap: anywhere; }
 .preview-properties dt { color: var(--nc-text-secondary); font-size: 11px; }
 .preview-properties p, .preview-properties dd, .preview-line { font-size: 12px; }
-.preview-body { min-width: 0; min-height: 0; overflow: auto; display: grid; align-content: start; gap: 8px; }
-.preview-viewport { display: flex; flex-direction: column; min-width: 0; gap: 18px; overflow-x: auto; cursor: grab; }
+.preview-body { min-width: 0; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+.preview-viewport { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; gap: 18px; overflow: auto; background: #101b2a; cursor: grab; }
 .preview-viewport.station-focus { gap: 24px; }
 .preview-viewport > * { flex: 0 0 auto; }
+.preview-viewport > .cad-drawing { margin-block: auto; }
 .preview-viewport:active { cursor: grabbing; }
 .preview-viewport:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
 .preview-auxiliary { display: grid; gap: 4px; min-width: 0; }
