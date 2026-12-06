@@ -586,7 +586,7 @@ h3, h4 { font-size: 13px; }
 .preview-properties dt { color: var(--nc-text-secondary); font-size: 11px; }
 .preview-properties p, .preview-properties dd, .preview-line { font-size: 12px; }
 .preview-body { min-width: 0; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
-.preview-viewport { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; gap: 18px; overflow: auto; background: #101b2a; cursor: grab; user-select: none; -webkit-user-select: none; }
+.preview-viewport { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; gap: 18px; overflow: auto; background: var(--nc-rail-cad-canvas); cursor: grab; user-select: none; -webkit-user-select: none; }
 .preview-viewport :deep(*) { user-select: none; -webkit-user-select: none; }
 .preview-viewport.station-focus { gap: 24px; }
 .preview-viewport.auxiliary-only { flex: 0 1 auto; min-height: 340px; max-height: min(58vh, 540px); }

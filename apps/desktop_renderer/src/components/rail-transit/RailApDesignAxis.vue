@@ -170,10 +170,10 @@ button:focus-visible { z-index: 3; outline: 2px solid var(--el-color-primary); }
 .axis-spacing { position: absolute; inset: 5px auto auto 100%; color: var(--nc-text-secondary); font-size: 9px; white-space: nowrap; }
 .axis-point.is-uncertain { color: var(--el-color-danger); }
 .axis-point.is-selected { color: var(--el-color-primary); font-weight: 700; background: var(--el-color-primary-light-9); }
-.preview-ap-colors .axis-point { color: #059669; }
-.preview-ap-colors .axis-point::before { background: #059669; }
-.preview-ap-colors .axis-point.is-selected { color: #047857; background: color-mix(in srgb, #34d399 14%, transparent); }
-.preview-ap-colors .axis-point.is-uncertain { color: #059669; }
+.preview-ap-colors .axis-point { color: var(--nc-rail-ap-green); }
+.preview-ap-colors .axis-point::before { background: var(--nc-rail-ap-green); }
+.preview-ap-colors .axis-point.is-selected { color: var(--nc-rail-ap-green-strong); background: color-mix(in srgb, var(--nc-rail-ap-highlight) 14%, transparent); }
+.preview-ap-colors .axis-point.is-uncertain { color: var(--nc-rail-ap-green); }
 .axis-interval, .axis-range { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; }
 .axis-interval { top: 13px; border-bottom: 1px dashed var(--nc-divider); }
 .axis-range { top: 143px; min-width: 6px; border-radius: 3px; background: var(--el-color-primary-light-9); }
