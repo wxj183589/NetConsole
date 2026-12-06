@@ -139,6 +139,28 @@ function axis(projection?: RailDesignAxisProjection | null): RailDesignAxisProje
   }
 }
 
+const visibleConnectedTracks = computed(() => (props.engineering?.connected_auxiliary_tracks || []).flatMap(track => {
+  const layer = track.type === 'stabling' ? 'stabling' : track.type === 'turnback' ? 'turnback' : 'auxiliary'
+  if (!layers[layer] || filters.type && filters.type !== layer || filters.region) return []
+  const source = props.engineering?.alignments[track.start_side]
+  if (!source) return []
+  const interval = source.intervals.find(item => item.id === filters.interval)
+  const focus = focusRange(source)
+  const start = interval?.start_m ?? focus?.start ?? 0
+  const end = interval?.end_m ?? focus?.end ?? source.length_m
+  if (track.start_position_m < start || track.end_position_m > end) return []
+  const endSource = track.end_side && props.engineering?.alignments[track.end_side]
+  const endFocus = endSource && focusRange(endSource)
+  const endInterval = endSource?.intervals.find(item => item.id === filters.interval)
+  const endStart = endInterval?.start_m ?? endFocus?.start ?? 0
+  return [{ ...track, start_position_m: track.start_position_m - start,
+    end_position_m: track.end_position_m - start,
+    start_connection_position_m: track.start_connection_position_m - start,
+    end_connection_position_m: track.end_connection_position_m == null ? undefined : track.end_connection_position_m - endStart,
+    points: track.points.filter(item => item.position_m >= start && item.position_m <= end)
+      .map(item => ({ ...item, position_m: item.position_m - start })) }]
+}))
+
 function focusRange(projection: RailDesignAxisProjection): { start: number; end: number } | undefined {
   if (!focusMode.value) return
   const anchors = projection.anchors.filter(item => item.kind === 'station').sort((a, b) => a.position_m - b.position_m)
@@ -344,7 +366,7 @@ watch(() => props.data, next => {
               :show-points="layers.points" :show-labels="layers.labels" :show-stations="layers.stations"
               :show-ownership="layers.ownership" :show-curves="layers.curve" :show-chainage="layers.mileage"
               :show-intervals="layers.intervals" :show-spacing="layers.spacing" :spacing="spacing" :spacing-status="spacingStatus"
-              :connected-auxiliary-tracks="!filters.station && !filters.interval ? engineering.connected_auxiliary_tracks : []"
+              :connected-auxiliary-tracks="visibleConnectedTracks"
               @point="openPoint" @station="openStation" @interval="openInterval" @curve="openCurve" />
             <section v-for="{ line, track } in displayAuxiliary" :key="line.id" class="preview-auxiliary" :data-aux-track="line.id">
               <h3>{{ line.name }}</h3>

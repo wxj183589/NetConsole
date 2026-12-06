@@ -1,11 +1,12 @@
 import type { RailDesignAxisProjection, RailDesignPoint } from '../../api/railApDesign'
+import { engineeringX } from './railEngineeringCoordinates'
 
 export type CadSide = 'left' | 'right'
 export interface CadPoint { point: RailDesignPoint; x: number; slot: number }
 
 /** Both tracks use one metres-per-pixel scale. Label rows never alter engineering x. */
 export function cadX(position: number, longest: number, width: number): number {
-  return 120 + position / Math.max(longest, 1) * Math.max(width - 240, 1)
+  return engineeringX(position, 0, Math.max(width - 240, 1) / Math.max(longest, 1), 120)
 }
 
 export function cadPoints(axis: RailDesignAxisProjection | undefined, source: readonly RailDesignPoint[],

@@ -49,10 +49,13 @@ def test_documented_auxiliary_turnouts_project_without_inventing_missing_connect
          "chainage_prefix": "ZDK", "start_m": 1200, "end_m": 1300},
     ]
     design["left"]["chainage_prefix"] = design["right"]["chainage_prefix"] = "ZDK"
+    design["points"] = [{"id": "aux-ap", "auxiliary_id": "stabling", "mileage_m": 1600,
+                          "side": "shared", "active": True}]
     projected = engineering_preview(design, "p")["connected_auxiliary_tracks"]
     assert [row["id"] for row in projected] == ["stabling", "turnback"]
     assert (projected[0]["start_position_m"], projected[0]["end_position_m"]) == (500, 800)
     assert projected[0]["end_connection_position_m"] is None
+    assert projected[0]["points"] == [{"id": "aux-ap", "position_m": 600}]
     assert projected[1]["end_side"] == "right"
 
 

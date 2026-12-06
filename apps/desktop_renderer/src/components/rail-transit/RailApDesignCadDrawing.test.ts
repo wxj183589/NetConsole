@@ -25,10 +25,29 @@ describe('CAD double-track drawing', () => {
       points: [], prefixes: { left: 'ZDK', right: 'YDK' }, directions: { left: 'down', right: 'up' }, width: 2400,
       connectedAuxiliaryTracks: [{ id: 'siding', name: '存车线', type: 'stabling', start_side: 'left',
         start_m: 25200, end_m: 25400, start_position_m: 200, end_position_m: 400,
-        start_connection_position_m: 200 }],
+        start_connection_position_m: 200, points: [] }],
     } })
     expect(wrapper.findAll('[data-cad-aux-track]')).toHaveLength(1)
     expect(wrapper.get('[data-cad-aux-track=siding]').findAll('line')).toHaveLength(2)
+    wrapper.unmount()
+  })
+  it('reserves separate space for several auxiliary tracks and respects AP layers', async () => {
+    const tracks = ['siding', 'turnback', 'service'].map((id, index) => ({
+      id, name: id, type: index === 1 ? 'turnback' : 'stabling', start_side: 'left' as const,
+      start_m: 25200, end_m: 25400, start_position_m: 200, end_position_m: 400,
+      start_connection_position_m: 200, points: [{ id: `${id}-ap`, position_m: 300 }],
+    }))
+    const wrapper = mount(Drawing, { props: {
+      axes: { left: axis(25000, 1000, 'down-ap', 'down'), right: axis(25100, 1200, 'up-ap', 'up') },
+      points: tracks.map(track => point(track.points[0]!.id, 'left', 25300)),
+      prefixes: { left: 'ZDK', right: 'YDK' }, directions: { left: 'down', right: 'up' }, width: 2400,
+      connectedAuxiliaryTracks: tracks,
+    } })
+    expect(wrapper.get('svg').attributes('height')).toBe('1140')
+    expect(wrapper.get('[data-cad-track=right] line').attributes('y1')).toBe('970')
+    expect(wrapper.findAll('[data-cad-aux-ap]')).toHaveLength(3)
+    await wrapper.setProps({ showLabels: false, showPoints: false })
+    expect(wrapper.findAll('[data-cad-aux-ap]')).toHaveLength(0)
     wrapper.unmount()
   })
   it('keeps directions, AP coordinates and station chainages independent', () => {

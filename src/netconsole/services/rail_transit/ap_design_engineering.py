@@ -94,7 +94,7 @@ def _source_tracks(line, points):
             yield track, projection
 
 
-def _connected_auxiliary_tracks(lines, data, axes, issues):
+def _connected_auxiliary_tracks(lines, data, axes, issues, points_by_line):
     """Project only explicitly documented turnout positions onto the mainline axes."""
     result = []
     for line in lines:
@@ -131,11 +131,22 @@ def _connected_auxiliary_tracks(lines, data, axes, issues):
             issues.append({"code": "AUX_TRACK_ORDER", "auxiliary_id": line["id"],
                            "message": f'{line.get("name", "辅助线路")}的工程起止里程顺序待核查'})
             continue
+        mapped_points = []
+        for point in points_by_line.get(line["id"], []):
+            mileage = _numeric(point.get("mileage_m"))
+            if mileage is None or not start <= mileage <= end:
+                continue
+            try:
+                mapped_points.append({"id": point["id"], "position_m": axes[side].coordinate(
+                    mileage, point.get("chainage_segment"), "辅助线路 AP")})
+            except DesignInputError as error:
+                issues.append({"code": error.code, "auxiliary_id": line["id"], "point_id": point["id"],
+                               "message": str(error)})
         result.append({"id": line["id"], "name": line.get("name", ""), "type": line["type"],
                        "start_side": side, "end_side": end_side if last_turnout is not None else None,
                        "start_m": start, "end_m": end, "start_position_m": first, "end_position_m": last,
                        "start_connection_position_m": first_turnout,
-                       "end_connection_position_m": last_turnout})
+                       "end_connection_position_m": last_turnout, "points": mapped_points})
     return result
 
 
@@ -446,7 +457,7 @@ def engineering_preview(data, scope, point_interval_labels=None):
                           {uid: row.get("name", "") for uid, row in regions.items()}),
         by_auxiliary=auxiliary, by_line=main_lines,
     )
-    connected_auxiliary_tracks = _connected_auxiliary_tracks(data.get("auxiliary", []), data, axes_by_side, issues)
+    connected_auxiliary_tracks = _connected_auxiliary_tracks(data.get("auxiliary", []), data, axes_by_side, issues, by_line)
     placed = {
         row["id"] for projection in (*alignments.values(), *aux_alignments.values())
         for row in projection["points"]

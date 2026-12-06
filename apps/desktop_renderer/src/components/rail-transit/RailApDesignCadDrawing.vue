@@ -31,23 +31,38 @@ const emit = defineEmits<{
   interval: [id: string]
   curve: [side: CadSide, range: RailDesignAxisProjection['ranges'][number], intervalName: string]
 }>()
+const auxiliaryExtra = computed(() => props.connectedAuxiliaryTracks?.length
+  ? 160 + Math.max(0, props.connectedAuxiliaryTracks.length - 1) * 80 : 0)
 const lanes = computed(() => {
   const all = [
     { side: (props.directions.left === 'down' ? 'left' : 'right') as CadSide, y: 170, sign: 1, name: '下行', color: '#f87171' },
-    { side: (props.directions.left === 'up' ? 'left' : 'right') as CadSide, y: 650, sign: -1, name: '上行', color: '#34d399' },
+    { side: (props.directions.left === 'up' ? 'left' : 'right') as CadSide, y: 650 + auxiliaryExtra.value, sign: -1, name: '上行', color: '#34d399' },
   ]
   const visible = all.filter(lane => props.axes[lane.side])
   return visible.length === 1 ? [{ ...visible[0]!, y: 170, sign: 1 }] : visible
 })
-const plotHeight = computed(() => lanes.value.length === 1 ? 430 : 820)
+const plotHeight = computed(() => lanes.value.length === 1 ? 430 : 820 + auxiliaryExtra.value)
+const middleY = computed(() => 410 + auxiliaryExtra.value / 2)
+const auxiliaryY = (index: number) => middleY.value + (index - (connectedTracks.value.length - 1) / 2) * 80
 const longest = computed(() => Math.max(1, ...lanes.value.map(lane => props.axes[lane.side]?.length_m || 0)))
 const plotWidth = computed(() => Math.max(props.width, 760))
 const x = (position: number) => cadX(position, longest.value, plotWidth.value)
 const plotted = (side: CadSide) => cadPoints(props.axes[side], props.points.filter(point => point.side === side), longest.value, plotWidth.value)
+const pointById = computed(() => new Map(props.points.map(point => [point.id, point])))
 const mileage = (value: number, side: CadSide) => formatRailChainage(value, { side, prefix: props.prefixes[side] })
 const laneY = (side: CadSide) => lanes.value.find(lane => lane.side === side)?.y
 const connectedTracks = computed(() => lanes.value.length === 2 ? (props.connectedAuxiliaryTracks || [])
   .filter(track => laneY(track.start_side) != null && (!track.end_side || laneY(track.end_side) != null)) : [])
+function auxiliaryPoints(track: NonNullable<RailDesignEngineeringPreview['connected_auxiliary_tracks']>[number]) {
+  const occupied = [-Infinity, -Infinity, -Infinity, -Infinity]
+  return [...track.points].sort((a, b) => a.position_m - b.position_m).map(item => {
+    const position = x(item.position_m)
+    let slot = occupied.findIndex(previous => position - previous >= 68)
+    if (slot < 0) slot = occupied.indexOf(Math.min(...occupied))
+    occupied[slot] = position
+    return { ...item, slot }
+  })
+}
 const stations = computed(() => {
   const anchors = lanes.value.flatMap(lane => (props.axes[lane.side]?.anchors || [])
     .map(anchor => ({ ...anchor, key: anchor.kind === 'endpoint' ? `endpoint:${anchor.position_m === 0 ? 'low' : 'high'}` : anchor.id,
@@ -128,17 +143,25 @@ function intervalKind(interval: RailDesignAxisProjection['intervals'][number]): 
           </g>
         </template>
       </g>
-      <text v-if="lanes.length === 2 && !connectedTracks.length" :x="plotWidth / 2" y="410" text-anchor="middle" fill="#cbd5e1" font-size="16">← 下行　　上行 →</text>
+      <text v-if="lanes.length === 2 && !connectedTracks.length" :x="plotWidth / 2" :y="middleY" text-anchor="middle" fill="#cbd5e1" font-size="16">← 下行　　上行 →</text>
       <g v-for="(track, index) in connectedTracks" :key="track.id" :data-cad-aux-track="track.id">
-        <line :x1="x(track.start_position_m)" :x2="x(track.end_position_m)" :y1="410 + index * 24" :y2="410 + index * 24"
+        <line :x1="x(track.start_position_m)" :x2="x(track.end_position_m)" :y1="auxiliaryY(index)" :y2="auxiliaryY(index)"
           :stroke="track.type === 'turnback' ? '#c4b5fd' : '#93c5fd'" stroke-width="3" />
-        <line :x1="x(track.start_connection_position_m)" :x2="x(track.start_position_m)" :y1="laneY(track.start_side)" :y2="410 + index * 24"
+        <line :x1="x(track.start_connection_position_m)" :x2="x(track.start_position_m)" :y1="laneY(track.start_side)" :y2="auxiliaryY(index)"
           stroke="#93c5fd" stroke-width="2" />
         <line v-if="track.end_side && track.end_connection_position_m != null"
-          :x1="x(track.end_position_m)" :x2="x(track.end_connection_position_m)" :y1="410 + index * 24" :y2="laneY(track.end_side)"
+          :x1="x(track.end_position_m)" :x2="x(track.end_connection_position_m)" :y1="auxiliaryY(index)" :y2="laneY(track.end_side)"
           stroke="#93c5fd" stroke-width="2" />
-        <text :x="(x(track.start_position_m) + x(track.end_position_m)) / 2" :y="400 + index * 24"
+        <text :x="(x(track.start_position_m) + x(track.end_position_m)) / 2" :y="auxiliaryY(index) - 10"
           text-anchor="middle" fill="#dbeafe" font-size="12">{{ track.name }}</text>
+        <g v-if="showPoints !== false" v-for="item in auxiliaryPoints(track)" :key="item.id" :data-cad-aux-ap="item.id" class="cad-clickable" role="button" tabindex="0"
+          @click="pointById.get(item.id) && emit('point', pointById.get(item.id)!)"
+          @keydown.enter="pointById.get(item.id) && emit('point', pointById.get(item.id)!)">
+          <circle :cx="x(item.position_m)" :cy="auxiliaryY(index)" r="4" :fill="pointById.get(item.id) ? color(pointById.get(item.id)!) : '#94a3b8'" />
+          <text v-if="showLabels !== false" :x="x(item.position_m)" :y="auxiliaryY(index) + 22 + item.slot * 14" text-anchor="middle"
+            :fill="pointById.get(item.id) ? color(pointById.get(item.id)!) : '#dbeafe'" font-size="10">{{ pointById.get(item.id)?.code }}</text>
+          <title>{{ pointById.get(item.id)?.code }} · {{ pointById.get(item.id) ? formatRailDesignChainage(pointById.get(item.id)!) : '里程待确认' }}</title>
+        </g>
         <title>{{ mileage(track.start_m, track.start_side) }} — {{ mileage(track.end_m, track.start_side) }}</title>
       </g>
       <g v-if="showStations !== false" v-for="station in stations" :key="station.id" :data-cad-station="station.id"
@@ -146,12 +169,12 @@ function intervalKind(interval: RailDesignAxisProjection['intervals'][number]): 
         @click="!station.id.startsWith('endpoint:') && emit('station', station.id)"
         @keydown.enter="!station.id.startsWith('endpoint:') && emit('station', station.id)">
         <line v-if="station.top" :x1="station.x" :x2="station.top.x" y1="170" y2="170" stroke="#e2e8f0" />
-        <line v-if="station.bottom && lanes.length === 2" :x1="station.x" :x2="station.bottom.x" y1="650" y2="650" stroke="#e2e8f0" />
-        <rect :x="station.x - 25" y="55" width="50" :height="lanes.length === 1 ? 340 : 710" fill="#101b2a" fill-opacity=".96"
+        <line v-if="station.bottom && lanes.length === 2" :x1="station.x" :x2="station.bottom.x" :y1="650 + auxiliaryExtra" :y2="650 + auxiliaryExtra" stroke="#e2e8f0" />
+        <rect :x="station.x - 25" y="55" width="50" :height="lanes.length === 1 ? 340 : 710 + auxiliaryExtra" fill="#101b2a" fill-opacity=".96"
           :stroke="station.id === focusedStationId ? '#38bdf8' : '#e2e8f0'" stroke-width="2" />
         <text :x="station.x" y="74" text-anchor="middle" fill="#e2e8f0" font-size="11">{{ station.top ? mileage(station.top.mileage_m, station.top.side) : '—' }}</text>
-        <text v-if="lanes.length === 2" :x="station.x" y="750" text-anchor="middle" fill="#e2e8f0" font-size="11">{{ station.bottom ? mileage(station.bottom.mileage_m, station.bottom.side) : '—' }}</text>
-        <text :x="station.x" :y="lanes.length === 1 ? 150 : 365" text-anchor="middle" fill="#f8fafc" font-size="16" writing-mode="tb">{{ station.name }}</text>
+        <text v-if="lanes.length === 2" :x="station.x" :y="750 + auxiliaryExtra" text-anchor="middle" fill="#e2e8f0" font-size="11">{{ station.bottom ? mileage(station.bottom.mileage_m, station.bottom.side) : '—' }}</text>
+        <text :x="station.x" :y="lanes.length === 1 ? 150 : 365 + auxiliaryExtra / 2" text-anchor="middle" fill="#f8fafc" font-size="16" writing-mode="tb">{{ station.name }}</text>
       </g>
     </svg>
   </section>

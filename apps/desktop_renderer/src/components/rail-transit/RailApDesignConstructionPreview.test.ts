@@ -160,4 +160,20 @@ describe('AP construction drawing preview', () => {
     expect(wrapper.emitted('scope')).toContainEqual([{ kind: 'facilities', id: 'yard' }])
     wrapper.unmount()
   })
+
+  it('keeps a documented storage track in the station focus using the same mileage scale', async () => {
+    const line = { id: 'storage', name: '站内存车线', type: 'stabling', station_id: 'a' }
+    const wrapper = mount(Preview, { props: {
+      data: { ...data, auxiliary: [line] },
+      engineering: { ...engineering, alignments: { ...engineering.alignments, right: {
+        ...engineering.alignments.left!, direction: 'up' as const, points: [],
+      } }, connected_auxiliary_tracks: [{ id: 'storage', name: '站内存车线', type: 'stabling',
+        start_side: 'left', start_m: 120, end_m: 180, start_position_m: 120, end_position_m: 180,
+        start_connection_position_m: 120, points: [] }] },
+    } })
+    await wrapper.findAll('.preview-layers label').find(item => item.text().includes('存车线'))!.find('input').setValue(true)
+    await wrapper.get('.preview-filters select').setValue('a')
+    expect(wrapper.findAll('[data-cad-aux-track]')).toHaveLength(1)
+    wrapper.unmount()
+  })
 })
