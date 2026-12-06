@@ -32,7 +32,7 @@ const emit = defineEmits<{
   curve: [side: CadSide, range: RailDesignAxisProjection['ranges'][number], intervalName: string]
 }>()
 const auxiliaryExtra = computed(() => props.connectedAuxiliaryTracks?.length
-  ? 160 + Math.max(0, props.connectedAuxiliaryTracks.length - 1) * 80 : 0)
+  ? 160 + Math.max(0, props.connectedAuxiliaryTracks.length - 1) * 180 : 0)
 const lanes = computed(() => {
   const all = [
     { side: (props.directions.left === 'down' ? 'left' : 'right') as CadSide, y: 170, sign: 1, name: '下行', color: '#f87171' },
@@ -43,7 +43,7 @@ const lanes = computed(() => {
 })
 const plotHeight = computed(() => lanes.value.length === 1 ? 430 : 820 + auxiliaryExtra.value)
 const middleY = computed(() => 410 + auxiliaryExtra.value / 2)
-const auxiliaryY = (index: number) => middleY.value + (index - (connectedTracks.value.length - 1) / 2) * 80
+const auxiliaryY = (index: number) => middleY.value + (index - (connectedTracks.value.length - 1) / 2) * 180
 const longest = computed(() => Math.max(1, ...lanes.value.map(lane => props.axes[lane.side]?.length_m || 0)))
 const plotWidth = computed(() => Math.max(props.width, 760))
 const x = (position: number) => cadX(position, longest.value, plotWidth.value)
@@ -54,11 +54,16 @@ const laneY = (side: CadSide) => lanes.value.find(lane => lane.side === side)?.y
 const connectedTracks = computed(() => lanes.value.length === 2 ? (props.connectedAuxiliaryTracks || [])
   .filter(track => laneY(track.start_side) != null && (!track.end_side || laneY(track.end_side) != null)) : [])
 const trackY = (track: (typeof connectedTracks.value)[number]) => auxiliaryY(connectedTracks.value.indexOf(track))
+const trackSign = (track: (typeof connectedTracks.value)[number]) => connectedTracks.value.indexOf(track) % 2 === 0 ? 1 : -1
+// The faint rail is a local reading guide, not an inferred engineering endpoint.
+const storageRailStart = (track: (typeof connectedTracks.value)[number]) => Math.max(120, x(track.start_position_m) - 400)
+const storageRailEnd = (track: (typeof connectedTracks.value)[number]) =>
+  Math.min(x(props.axes[track.start_side]?.length_m || longest.value), x(track.end_position_m) + 400)
 function auxiliaryPoints(track: NonNullable<RailDesignEngineeringPreview['connected_auxiliary_tracks']>[number]) {
   const occupied = [-Infinity, -Infinity, -Infinity, -Infinity]
   return [...track.points].sort((a, b) => a.position_m - b.position_m).map(item => {
     const position = x(item.position_m)
-    let slot = occupied.findIndex(previous => position - previous >= 68)
+    let slot = occupied.findIndex(previous => position - previous >= 100)
     if (slot < 0) slot = occupied.indexOf(Math.min(...occupied))
     occupied[slot] = position
     return { ...item, slot }
@@ -146,7 +151,11 @@ function intervalKind(interval: RailDesignAxisProjection['intervals'][number]): 
       <text v-if="lanes.length === 2 && !connectedTracks.length" :x="plotWidth / 2" :y="middleY" text-anchor="middle" fill="#cbd5e1" font-size="16">← 下行　　上行 →</text>
       <g v-for="track in connectedTracks" :key="track.id" :data-cad-aux-track="track.id"
         :data-cad-bounds-source="track.bounds_source || 'engineering'" :data-cad-station-id="track.station_id">
-        <line :x1="x(track.start_position_m)" :x2="x(track.end_position_m)" :y1="trackY(track)" :y2="trackY(track)"
+        <line v-if="track.bounds_source === 'observed_points'" data-cad-rail
+          :x1="storageRailStart(track)" :x2="storageRailEnd(track)" :y1="trackY(track)" :y2="trackY(track)"
+          stroke="#93c5fd" stroke-width="2" opacity=".55" />
+        <line :data-cad-observed-span="track.bounds_source === 'observed_points' ? '' : undefined"
+          :x1="x(track.start_position_m)" :x2="x(track.end_position_m)" :y1="trackY(track)" :y2="trackY(track)"
           :stroke="track.type === 'turnback' ? '#c4b5fd' : '#93c5fd'" stroke-width="3" />
         <line v-if="track.start_connection_position_m != null"
           :x1="x(track.start_connection_position_m)" :x2="x(track.start_position_m)" :y1="laneY(track.start_side)" :y2="trackY(track)"
@@ -154,13 +163,27 @@ function intervalKind(interval: RailDesignAxisProjection['intervals'][number]): 
         <line v-if="track.end_side && track.end_connection_position_m != null"
           :x1="x(track.end_position_m)" :x2="x(track.end_connection_position_m)" :y1="trackY(track)" :y2="laneY(track.end_side)"
           stroke="#93c5fd" stroke-width="2" />
-        <text :x="x(track.start_position_m)" :y="trackY(track) - 14"
+        <text :x="track.bounds_source === 'observed_points' ? storageRailStart(track) + 8 : x(track.start_position_m)" :y="trackY(track) - 14"
           text-anchor="start" fill="#dbeafe" font-size="12">{{ track.name }}</text>
         <g v-if="showPoints !== false" v-for="item in auxiliaryPoints(track)" :key="item.id" :data-cad-aux-ap="item.id" class="cad-clickable" role="button" tabindex="0"
           @click="pointById.get(item.id) && emit('point', pointById.get(item.id)!)"
           @keydown.enter="pointById.get(item.id) && emit('point', pointById.get(item.id)!)">
           <circle :cx="x(item.position_m)" :cy="trackY(track)" r="4" :fill="pointById.get(item.id) ? color(pointById.get(item.id)!) : '#34d399'" />
-          <text v-if="showLabels !== false" :x="x(item.position_m)" :y="trackY(track) + 22 + item.slot * 14" text-anchor="middle"
+          <template v-if="track.type === 'stabling'">
+            <line :x1="x(item.position_m)" :x2="x(item.position_m)" :y1="trackY(track) + trackSign(track) * 5"
+              :y2="trackY(track) + trackSign(track) * (45 + item.slot * 50)" stroke="#34d399" stroke-width="1.5" />
+            <text v-if="showChainage !== false && pointById.get(item.id)" :x="x(item.position_m)"
+              :y="trackY(track) - trackSign(track) * 9 + (trackSign(track) < 0 ? 10 : 0)"
+              text-anchor="middle" fill="#e2e8f0" font-size="11">{{ formatRailDesignChainage(pointById.get(item.id)!) }}</text>
+            <rect :x="x(item.position_m) - 48" :y="trackY(track) + trackSign(track) * (45 + item.slot * 50) - (trackSign(track) < 0 ? 27 : 0)"
+              width="96" height="27" rx="2" fill="#101b2a" :stroke="pointById.get(item.id) ? color(pointById.get(item.id)!) : '#34d399'"
+              :stroke-width="selectedId === item.id ? 2.5 : 1.5" />
+            <text v-if="showLabels !== false" :x="x(item.position_m)"
+              :y="trackY(track) + trackSign(track) * (45 + item.slot * 50) + (trackSign(track) < 0 ? -8 : 19)"
+              text-anchor="middle" :fill="pointById.get(item.id) ? color(pointById.get(item.id)!) : '#34d399'"
+              font-size="11" font-weight="700">{{ pointById.get(item.id)?.code }}</text>
+          </template>
+          <text v-else-if="showLabels !== false" :x="x(item.position_m)" :y="trackY(track) + 22 + item.slot * 14" text-anchor="middle"
             :fill="pointById.get(item.id) ? color(pointById.get(item.id)!) : '#34d399'" font-size="10">{{ pointById.get(item.id)?.code }}</text>
           <title>{{ pointById.get(item.id)?.code }} · {{ pointById.get(item.id) ? formatRailDesignChainage(pointById.get(item.id)!) : '里程待确认' }}</title>
         </g>
