@@ -174,6 +174,74 @@ def _spacing_evidence(mapped, source, rules, reverse=False, design_ranges=None):
     return result
 
 
+def _ownership_segments(data, side, axis, anchors, intervals):
+    """Use explicit ownership boundaries; leave undocumented interstation ownership pending."""
+    stations = {row["id"]: row for row in data.get("stations", [])}
+    boundaries = {}
+    for row in data[side].get("ownership_boundaries", []):
+        pair = (row.get("from_station_id"), row.get("to_station_id"))
+        try:
+            boundaries[pair] = axis.coordinate(row.get("mileage_m"), row.get("segment"), "工程归属分界")
+        except DesignInputError:
+            continue
+    result = []
+    for interval in intervals:
+        low, high = interval["start_m"], interval["end_m"]
+        left, right = interval["lower_id"], interval["higher_id"]
+        if left in stations and right in stations:
+            boundary = boundaries.get((left, right))
+            if boundary is not None and low < boundary < high:
+                result.extend((
+                    {"start_m": low, "end_m": boundary, "owner_station_id": left, "source": "explicit"},
+                    {"start_m": boundary, "end_m": high, "owner_station_id": right, "source": "explicit"},
+                ))
+            else:
+                result.append({"start_m": low, "end_m": high, "owner_station_id": "", "source": "pending"})
+        else:
+            owner = left if left in stations else right if right in stations else ""
+            result.append({"start_m": low, "end_m": high, "owner_station_id": owner,
+                           "source": "terminal_adjacent" if owner else "pending"})
+    tones = {anchor["id"]: "orange" if index % 2 else "green"
+             for index, anchor in enumerate(row for row in anchors if row["kind"] == "station")}
+    return [{**row, "tone": tones.get(row["owner_station_id"], "pending")} for row in result]
+
+
+def _split_curve_ranges(ranges, intervals):
+    """Split visual curve spans at interval edges, retaining their original source identity."""
+    result = []
+    for row in ranges:
+        if row["kind"] != "curve":
+            result.append(row)
+            continue
+        cuts = sorted({row["start_m"], row["end_m"], *(
+            edge for interval in intervals for edge in (interval["start_m"], interval["end_m"])
+            if row["start_m"] < edge < row["end_m"]
+        )})
+        result.extend({**row, "id": f'{row["id"]}:{index}', "source_id": row["id"],
+                       "start_m": start, "end_m": end}
+                      for index, (start, end) in enumerate(zip(cuts, cuts[1:])))
+    return result
+
+
+def _observed_owner_ranges(mapped, source, anchors):
+    """Shade only observed AP spans; never treat them as station boundaries."""
+    tones = {anchor["id"]: "orange" if index % 2 else "green"
+             for index, anchor in enumerate(row for row in anchors if row["kind"] == "station")}
+    ordered = sorted((row["position_m"], source[row["id"]].get("owner_station_id") or "")
+                     for row in mapped if row["id"] in source)
+    runs = []
+    for position, owner in ordered:
+        if not owner:
+            continue
+        if runs and runs[-1][0] == owner:
+            runs[-1][2] = position
+        else:
+            runs.append([owner, position, position])
+    return [{"start_m": start, "end_m": end, "owner_station_id": owner,
+             "source": "observed_points", "tone": tones.get(owner, "pending")}
+            for owner, start, end in runs if end > start]
+
+
 def engineering_preview(data, scope, point_interval_labels=None):
     issues, alignments = [], {}
     interval_names, interval_ids = {}, {}
@@ -233,18 +301,20 @@ def engineering_preview(data, scope, point_interval_labels=None):
             interval_ids[point["id"]] = identifier
             if interval and interval["id"] == identifier:
                 interval_names[identifier] = interval["name"]
+        source = {point["id"]: point for point in data["points"] if point.get("side") == side}
+        ownership_segments = _ownership_segments(data, side, axis, anchors, intervals)
         alignments[side] = {
             "start_m": data[side]["start_m"], "end_m": data[side]["end_m"], "length_m": axis.end,
             "direction": data[side]["direction"], "anchors": anchors, "intervals": intervals, "points": mapped,
             "coordinate_basis": "source_with_unresolved_chainage" if omissions else "engineering_chainage",
-            "ranges": ranges,
+            "ranges": _split_curve_ranges(ranges, intervals),
+            "ownership_segments": [*ownership_segments, *_observed_owner_ranges(mapped, source, anchors)],
             "auxiliary_links": [
                 {"station_id": anchor["id"], "name": anchor["name"], "position_m": anchor["position_m"],
                  "lines": links_by_station[anchor["id"]]}
                 for anchor in anchors if anchor["id"] in links_by_station
             ],
         }
-        source = {point["id"]: point for point in data["points"] if point.get("side") == side}
         spacing.update(_spacing_evidence(
             mapped, source, data["rules"], data[side]["direction"] == "down",
             (design_ranges["curve"], design_ranges["environment"]),

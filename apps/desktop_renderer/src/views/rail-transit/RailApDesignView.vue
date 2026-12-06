@@ -20,6 +20,7 @@ import RailApDesignPrintReport from '../../components/rail-transit/RailApDesignP
 import { compareRailDesignVersions } from '../../components/rail-transit/railApDesignVersionComparison'
 import RailApDesignEngineeringSummary from '../../components/rail-transit/RailApDesignEngineeringSummary.vue'
 import RailApDesignStationPaste from '../../components/rail-transit/RailApDesignStationPaste.vue'
+import { applyAutoAssociation, previewAutoAssociation, type AssociationPreview } from '../../components/rail-transit/railApDesignAutoAssociation'
 import {
   auxiliaryFields, boundaryFields, chainageFields, chainageSegmentFields, curveFields, designLabel as label, directionOptions,
   displayPreviousApDistance, drawingFields, engineeringPointFields, environmentFields, facilityFields, pointFields, regionFields, spacingFields, stationFields, variantFields,
@@ -62,6 +63,7 @@ const selectedPointId = ref('')
 const selectedFeature = shallowRef<RailDesignAxisFeature>()
 const drilldown = shallowRef<RailDesignStatisticRow>()
 const engineering = shallowRef<RailDesignEngineeringPreview>()
+const associationPreview = shallowRef<AssociationPreview>()
 const projectionError = ref('')
 const projectionMessage = ref('')
 const projectionFailed = ref(false)
@@ -385,8 +387,21 @@ async function loadComparison(): Promise<void> {
 function updateData<Key extends keyof RailDesignData>(key: Key, value: RailDesignData[Key]): void {
   if (!draft.value || !editable.value) return
   draft.value = { ...draft.value, [key]: value }
+  associationPreview.value = undefined
   validation.value = []
   notice.value = ''
+}
+
+function inspectAutoAssociation(): void {
+  if (!editable.value || !draft.value || !engineering.value || projectionLoading.value || projectionFailed.value) return
+  associationPreview.value = previewAutoAssociation(draft.value, engineering.value)
+}
+
+function confirmAutoAssociation(): void {
+  if (!editable.value || !draft.value || !associationPreview.value) return
+  const updated = applyAutoAssociation(draft.value, associationPreview.value)
+  if (updated.some((point, index) => point !== draft.value?.points[index])) updateData('points', updated)
+  else associationPreview.value = undefined
 }
 
 function updateProject<Key extends keyof RailDesignProjectEngineering>(key: Key, value: RailDesignProjectEngineering[Key]): void {
@@ -973,6 +988,7 @@ onBeforeRouteLeave(mayLeave)
           <template v-if="mode === 'edit' && workspace.version.status === 'draft' && isFeatureVisible(writeFeature)">
             <input ref="fileInput" type="file" accept=".xlsx" hidden @change="previewWorkbook">
             <el-button :disabled="!editable" @click="fileInput?.click()">{{ label('导入 Excel') }}</el-button>
+            <el-button :disabled="!editable || projectionLoading || projectionFailed || !engineering" @click="inspectAutoAssociation">自动关联</el-button>
             <el-button :disabled="!editable || dirty" @click="publishPreview">{{ label('发布预览') }}</el-button>
             <el-button type="primary" :disabled="!editable || !dirty" @click="saveDraft">{{ label('保存草稿') }}</el-button>
             <span v-if="dirty" class="design-dirty">{{ label('草稿有未保存的修改') }}</span>
@@ -984,6 +1000,23 @@ onBeforeRouteLeave(mayLeave)
           </template>
           <el-button :disabled="busy || dirty || hasActiveExportAction(exportAction)" :title="dirty ? label('请先保存草稿再导出') : undefined" @click="exportWorkbook">{{ label('导出 Excel') }}</el-button>
         </div>
+        <section v-if="mode === 'edit' && associationPreview" class="design-association-review" aria-label="自动关联预览">
+          <strong>自动关联预览</strong>
+          <span>可匹配 {{ associationPreview.counts.matched }}</span>
+          <span>待确认 {{ associationPreview.counts.pending }}</span>
+          <span>归属冲突 {{ associationPreview.counts.conflict }}</span>
+          <span>无工程里程 {{ associationPreview.counts.missing_mileage }}</span>
+          <span>未关联 AP {{ associationPreview.unlinked }}</span>
+          <span>人工保护 {{ associationPreview.counts.protected }}</span>
+          <el-button :disabled="!editable || !associationPreview.counts.matched" @click="confirmAutoAssociation">批量确认到草稿</el-button>
+          <el-button @click="associationPreview = undefined">关闭</el-button>
+          <details v-if="associationPreview.counts.conflict || associationPreview.counts.pending || associationPreview.counts.missing_mileage">
+            <summary>查看待处理点位</summary>
+            <ul><li v-for="row in associationPreview.rows.filter(item => ['conflict', 'pending', 'missing_mileage'].includes(item.reason))" :key="row.point.id">
+              {{ row.point.code }} · {{ row.reason === 'conflict' ? '归属与里程冲突' : row.reason === 'missing_mileage' ? '缺少工程里程' : '区间待确认' }}
+            </li></ul>
+          </details>
+        </section>
         <section v-if="sourceData" v-show="mode === 'preview'" class="design-preview-shell">
           <header class="design-preview-meta">
             <div><h3>{{ workspace.project.name }}</h3><span>{{ sourceData.project_engineering?.line_name || sourceData.rules.line_name }}</span></div>
@@ -1473,6 +1506,9 @@ onBeforeRouteLeave(mayLeave)
 .design-source dd { margin: 0; overflow-wrap: anywhere; }
 .design-source-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 12px; padding-top: 6px; max-height: 85px; overflow: auto; }
 .design-toolbar { padding: 8px 0; }
+.design-association-review { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 14px; padding: 9px 12px; border: 1px solid var(--nc-border); border-radius: 6px; background: var(--nc-bg-panel); font-size: 12px; }
+.design-association-review details { flex-basis: 100%; }
+.design-association-review ul { max-height: 160px; overflow: auto; margin: 6px 0 0; padding-left: 22px; }
 .design-modes { display: flex; padding: 2px; gap: 2px; border: 1px solid var(--nc-border); border-radius: 6px; }
 .design-modes button { border: 0; border-radius: 4px; padding: 5px 10px; background: transparent; color: var(--nc-text-primary); cursor: pointer; }
 .design-modes button[aria-pressed='true'] { background: var(--el-color-primary-light-9); color: var(--el-color-primary); font-weight: 600; }

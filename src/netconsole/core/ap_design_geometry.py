@@ -50,6 +50,21 @@ def station_center(station: dict, side: str):
     return station.get("shared_center_m") if value is None else value
 
 
+def station_bounds(station: dict, side: str, center: float, length: float):
+    """Return documented platform edges on the continuous axis, if supplied."""
+    platform = _numeric(station.get("platform_length_m"))
+    if platform is None or platform <= 0:
+        return None
+    clearance = _numeric(station.get(f"{side}_clearance_m")) or 0.0
+    low_offset = _numeric(station.get(f"{side}_low_offset_m")) or 0.0
+    high_offset = _numeric(station.get(f"{side}_high_offset_m")) or 0.0
+    half = platform / 2 + clearance
+    low, high = center - half + low_offset, center + half + high_offset
+    if not 0 <= low < center < high <= length:
+        raise DesignInputError("STATION_BOUNDARY", f'{station.get("name", "")}的站台边界无效')
+    return low, high
+
+
 @dataclass(frozen=True)
 class ChainageSegment:
     start: float
@@ -151,6 +166,7 @@ def align_geometry(data, side, scope, *, axis=None):
             raise DesignInputError("CHAINAGE_REVIEW", "请核查长短链修正关系")
         axis = ChainageAxis.for_alignment(data, side)
     anchors = []
+    bounds = {}
     for bound, position, field in (("low", 0.0, "start_m"), ("high", axis.end, "end_m")):
         anchors.append({
             "id": f"design-endpoint:{side}:{bound}", "kind": "endpoint",
@@ -162,6 +178,7 @@ def align_geometry(data, side, scope, *, axis=None):
         if mileage is None:
             raise DesignInputError("STATION_CHAINAGE_MISSING", f'{station.get("name", "")}缺少工程里程')
         position = axis.coordinate(mileage, station.get(f"{side}_segment"), "站台中心")
+        bounds[station["id"]] = station_bounds(station, side, position, axis.end)
         anchors.append({
             "id": station["id"], "name": station.get("name", ""), "kind": "station",
             "mileage_m": mileage, "position_m": position,
@@ -177,14 +194,24 @@ def align_geometry(data, side, scope, *, axis=None):
             continue
         left, right = lower["id"], higher["id"]
         terminal = lower["kind"] == "endpoint" or higher["kind"] == "endpoint"
+        lower_bound = bounds.get(lower["id"])
+        higher_bound = bounds.get(higher["id"])
+        interval_start = lower_bound[1] if lower_bound else lower["position_m"]
+        interval_end = higher_bound[0] if higher_bound else higher["position_m"]
+        if interval_end <= interval_start:
+            if lower_bound and higher_bound:
+                raise DesignInputError("STATION_BOUNDARY", "相邻车站工程边界重叠或没有区间长度")
+            continue
         seed = f"{scope}/{left}/{right}" if terminal else f"{left}/{right}"
         start, end = (lower, higher) if direction == "up" else (higher, lower)
         intervals.append({
             "id": str(uuid5(NAMESPACE_URL, f"netconsole/ap-design/interval/{seed}")),
             "name": f'{lower["name"]}—{higher["name"]}区间',
             "from_id": start["id"], "to_id": end["id"], "lower_id": left, "higher_id": right,
-            "start_m": lower["position_m"], "end_m": higher["position_m"],
+            "start_m": interval_start, "end_m": interval_end,
             "direction": direction, "terminal": terminal,
+            "boundary_source": "station_boundary" if (lower["kind"] == "endpoint" or lower_bound)
+                and (higher["kind"] == "endpoint" or higher_bound) else "station_center_reference",
         })
     return axis, anchors, intervals
 
@@ -220,7 +247,7 @@ def assign_intervals(data, scope):
             except DesignInputError:
                 continue
             interval = interval_at(intervals, position)
-            if interval:
+            if interval and interval["boundary_source"] == "station_boundary":
                 point.update(
                     interval_id=interval["id"], interval_source="design_geometry",
                     from_station_id="" if interval["lower_id"].startswith("design-endpoint:") else interval["lower_id"],

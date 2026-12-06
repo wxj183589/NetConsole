@@ -59,6 +59,7 @@ def test_three_explicit_segments_resolve_repeated_boundary_and_detect_invalid_re
 
 
 def test_design_assignments_preserve_explicit_references_and_statistical_drilldown(design):
+    design["stations"][1]["platform_length_m"] = 100
     point = {"side": "left", "direction": "down", "owner_station_id": "st1", "mileage_m": 1100, "active": True}
     design["points"] = [
         {**point, "id": "terminal"}, {**point, "id": "explicit", "interval_id": "given"},
@@ -72,6 +73,60 @@ def test_design_assignments_preserve_explicit_references_and_statistical_drilldo
     assert result["statistics"]["total"] == 3
     assert result["statistics"]["by_owner"][0]["point_ids"] == ["terminal", "explicit", "unset"]
     assert result["statistics"]["station_count"] == 1
+
+
+def test_missing_station_edges_remain_reference_only(design):
+    design["points"] = [{"id": "reference", "side": "left", "direction": "down", "mileage_m": 1100}]
+    intervals = align_geometry(design, "left", "p")[2]
+    assert all(row["boundary_source"] == "station_center_reference" for row in intervals)
+    assign_intervals(design, "p")
+    assert "interval_id" not in design["points"][0]
+
+
+def test_known_station_edges_produce_real_terminal_and_between_station_spans(design):
+    for station in design["stations"]:
+        station["platform_length_m"] = 100
+    intervals = align_geometry(design, "left", "p")[2]
+    assert [(row["start_m"], row["end_m"]) for row in intervals] == [
+        (0, 250), (350, 950), (1050, 1500),
+    ]
+    assert all(row["boundary_source"] == "station_boundary" for row in intervals)
+    design["points"] = [{"id": "platform", "side": "left", "direction": "down", "mileage_m": 1300}]
+    assign_intervals(design, "p")
+    assert "interval_id" not in design["points"][0]
+
+
+def test_curve_crosses_intervals_without_losing_source_or_inventing_ownership(design):
+    design["left"]["curves"] = [{"start_m": 1200, "end_m": 2200, "radius_m": 450}]
+    design["left"]["ownership_boundaries"] = [{
+        "from_station_id": "st1", "to_station_id": "st2", "mileage_m": 1600,
+    }]
+    result = engineering_preview(design, "p")
+    left = result["alignments"]["left"]
+    right = result["alignments"]["right"]
+    assert len(left["intervals"]) == len(right["intervals"]) == 3
+    curves = [row for row in left["ranges"] if row["kind"] == "curve"]
+    assert [(row["start_m"], row["end_m"]) for row in curves] == [(200, 300), (300, 1000), (1000, 1200)]
+    assert len({row["source_id"] for row in curves}) == 1
+    assert [(row["owner_station_id"], row["source"]) for row in left["ownership_segments"]] == [
+        ("st1", "terminal_adjacent"), ("st1", "explicit"), ("st2", "explicit"), ("st2", "terminal_adjacent"),
+    ]
+    assert right["ownership_segments"][1]["source"] == "pending"
+
+
+def test_existing_ap_owner_colors_only_observed_span(design):
+    design["points"] = [
+        {"id": uid, "side": "left", "direction": "down", "mileage_m": mileage,
+         "owner_station_id": owner, "active": True}
+        for uid, mileage, owner in (("a", 1450, "st1"), ("b", 1500, "st1"),
+                                    ("c", 1800, "st2"), ("d", 1900, "st2"))
+    ]
+    segments = engineering_preview(design, "p")["alignments"]["left"]["ownership_segments"]
+    observed = [row for row in segments if row["source"] == "observed_points"]
+    assert [(row["start_m"], row["end_m"], row["tone"]) for row in observed] == [
+        (450, 500, "green"), (800, 900, "orange"),
+    ]
+    assert segments[1]["source"] == "pending"
 
 
 def test_independent_yard_and_depot_lines_and_region_statistics(design):

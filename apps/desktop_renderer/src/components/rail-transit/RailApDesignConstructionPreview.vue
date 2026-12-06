@@ -127,6 +127,8 @@ function axis(projection?: RailDesignAxisProjection | null): RailDesignAxisProje
       .map(item => ({ ...item, start_m: Math.max(start, item.start_m) - start, end_m: Math.min(end, item.end_m) - start })),
     ranges: projection.ranges.filter(item => layers[item.kind] && item.start_m < end && item.end_m > start)
       .map(item => ({ ...item, start_m: Math.max(start, item.start_m) - start, end_m: Math.min(end, item.end_m) - start })),
+    ownership_segments: projection.ownership_segments?.filter(item => item.start_m < end && item.end_m > start)
+      .map(item => ({ ...item, start_m: Math.max(start, item.start_m) - start, end_m: Math.min(end, item.end_m) - start })),
   }
 }
 
@@ -267,7 +269,7 @@ watch(() => props.data, next => {
       <label>{{ label('车站') }} <select v-model="filters.station" @change="filters.station ? openStation(filters.station) : clearFilters()">
         <option value="">{{ label('全部') }}</option><option v-for="station in stations" :key="station.value" :value="station.value">{{ station.label }}</option>
       </select></label>
-      <label>{{ label('物理区间') }} <select v-model="filters.interval" @change="filters.interval ? openInterval(filters.interval) : emit('scope', { kind: 'all' })">
+      <label>工程区间 <select v-model="filters.interval" @change="filters.interval ? openInterval(filters.interval) : emit('scope', { kind: 'all' })">
         <option value="">{{ label('全部') }}</option><option v-for="item in intervalById.values()" :key="item.id" :value="item.id">{{ item.name }}</option>
       </select></label>
       <label>{{ label('线路方向') }} <select v-model="filters.direction">
@@ -339,9 +341,13 @@ watch(() => props.data, next => {
           <strong>{{ selectedPoint.code }}</strong>
           <dl>
             <dt>{{ label('归属车站') }}</dt><dd>{{ stationById.get(selectedPoint.owner_station_id)?.name || '—' }}</dd>
-            <dt>{{ label('物理区间') }}</dt><dd>{{ intervalLabels?.[selectedPoint.id] || intervalById.get(pointInterval(selectedPoint))?.name || '—' }}</dd>
+            <dt>区间类型</dt><dd>{{ selectedPoint.interval_source === 'design_geometry' || selectedPoint.interval_source === 'workbook_station_chainage' ? '设计派生区间' : selectedPoint.interval_id ? '正式或人工区间' : '未关联' }}</dd>
+            <dt>工程区间</dt><dd>{{ intervalLabels?.[selectedPoint.id] || intervalById.get(pointInterval(selectedPoint))?.name || '—' }}</dd>
+            <dt>关联来源</dt><dd>{{ selectedPoint.interval_source || '待确认' }}{{ selectedPoint.locked ? ' · 已锁定' : '' }}</dd>
             <dt>{{ label('所属线路') }}</dt><dd>{{ label(selectedPoint.side === 'left' ? '左线' : selectedPoint.side === 'right' ? '右线' : '共用') }}</dd>
+            <dt>行车方向</dt><dd>{{ selectedPoint.direction === 'up' ? '上行' : selectedPoint.direction === 'down' ? '下行' : '不适用' }}</dd>
             <dt>{{ label('工程公里标（m）') }}</dt><dd>{{ formatRailDesignChainage(selectedPoint) || selectedPoint.location || '—' }}</dd>
+            <dt>曲线半径</dt><dd>{{ selectedPoint.curve_radius_m == null ? '—' : `R ${selectedPoint.curve_radius_m} m` }}</dd>
             <dt v-if="ownerPosition">{{ label('归属里程侧') }}</dt><dd v-if="ownerPosition">{{ ownerPosition }}</dd>
             <dt>{{ label('辅助线路') }}</dt><dd>{{ lineById.get(selectedPoint.auxiliary_id || '')?.name || '—' }}</dd>
             <dt>{{ label('距上个 AP（m）') }}</dt><dd>{{ spacing[selectedPoint.id] || displayPreviousApDistance(selectedPoint) || '—' }}</dd>
