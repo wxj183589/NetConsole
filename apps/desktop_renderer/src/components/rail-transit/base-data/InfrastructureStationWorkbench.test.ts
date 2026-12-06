@@ -163,7 +163,7 @@ describe('Infrastructure station workbench', () => {
     button('刷新').click()
     await flushPromises()
     expect(wrapper.find('.overview-view').exists()).toBe(true)
-    expect(api.getStationWorkspace).toHaveBeenLastCalledWith('demo', 'station-a', expect.any(AbortSignal), false)
+    expect(api.getStationWorkspace).toHaveBeenLastCalledWith('demo', 'station-a', expect.any(AbortSignal), true)
 
     await wrapper.setProps({ node: { ...station, uid: 'station-b', name: '车站B' } })
     await flushPromises()
