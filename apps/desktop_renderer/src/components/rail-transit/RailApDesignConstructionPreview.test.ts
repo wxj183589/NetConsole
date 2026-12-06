@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 import type { RailDesignData, RailDesignEngineeringPreview, RailDesignPoint } from '../../api/railApDesign'
 import Preview from './RailApDesignConstructionPreview.vue'
 
@@ -36,6 +37,57 @@ const engineering: RailDesignEngineeringPreview = {
 const propertiesText = () => document.querySelector('.preview-properties')?.textContent || ''
 
 describe('AP construction drawing preview', () => {
+  it('pans after a threshold without selecting text or activating an AP on release', async () => {
+    const wrapper = mount(Preview, { props: { data, engineering } })
+    const viewport = wrapper.get('.preview-viewport')
+    const el = viewport.element as HTMLElement
+    el.scrollLeft = 300
+    const capture = vi.fn()
+    const release = vi.fn()
+    Object.defineProperty(el, 'setPointerCapture', { value: capture, configurable: true })
+    Object.defineProperty(el, 'hasPointerCapture', { value: () => true, configurable: true })
+    Object.defineProperty(el, 'releasePointerCapture', { value: release, configurable: true })
+    const ap = wrapper.get('[data-cad-ap=one]')
+    await ap.trigger('pointerdown', { button: 0, pointerId: 1, pointerType: 'mouse', clientX: 200, clientY: 200 })
+    await ap.trigger('pointermove', { pointerId: 1, buttons: 1, clientX: 197, clientY: 200 })
+    expect(el.scrollLeft).toBe(300)
+    expect(capture).not.toHaveBeenCalled()
+    await ap.trigger('pointermove', { pointerId: 1, buttons: 1, clientX: 120, clientY: 200 })
+    expect(el.scrollLeft).toBe(380)
+    expect(capture).toHaveBeenCalledWith(1)
+    expect(viewport.classes()).toContain('is-panning')
+    await ap.trigger('pointerup', { pointerId: 1 })
+    await ap.trigger('click')
+    expect(propertiesText()).not.toContain('AP-01')
+    expect(viewport.classes()).not.toContain('is-panning')
+    expect(release).toHaveBeenCalledWith(1)
+    await ap.trigger('click')
+    expect(propertiesText()).toContain('AP-01')
+    wrapper.unmount()
+  })
+
+  it('preserves a stationary station click and clears a drag on window blur', async () => {
+    const wrapper = mount(Preview, { props: { data, engineering } })
+    const viewport = wrapper.get('.preview-viewport')
+    const el = viewport.element as HTMLElement
+    const release = vi.fn()
+    Object.defineProperty(el, 'setPointerCapture', { value: vi.fn(), configurable: true })
+    Object.defineProperty(el, 'hasPointerCapture', { value: () => true, configurable: true })
+    Object.defineProperty(el, 'releasePointerCapture', { value: release, configurable: true })
+    const station = wrapper.get('[data-cad-station=a]')
+    await station.trigger('pointerdown', { button: 0, pointerId: 2, pointerType: 'mouse', clientX: 200, clientY: 200 })
+    await station.trigger('pointerup', { pointerId: 2 })
+    await station.trigger('click')
+    expect(viewport.classes()).toContain('station-focus')
+    await station.trigger('pointerdown', { button: 0, pointerId: 3, pointerType: 'mouse', clientX: 200, clientY: 200 })
+    await station.trigger('pointermove', { pointerId: 3, buttons: 1, clientX: 100, clientY: 200 })
+    expect(viewport.classes()).toContain('is-panning')
+    window.dispatchEvent(new Event('blur'))
+    await nextTick()
+    expect(viewport.classes()).not.toContain('is-panning')
+    expect(release).toHaveBeenCalledWith(3)
+    wrapper.unmount()
+  })
   it('keeps both direction labels centered in the scrolling CAD viewport', async () => {
     const wrapper = mount(Preview, { props: { data, engineering: {
       ...engineering, alignments: { ...engineering.alignments,

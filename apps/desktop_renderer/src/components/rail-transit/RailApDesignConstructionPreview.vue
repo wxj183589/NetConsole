@@ -52,7 +52,10 @@ const selectedRegion = ref('')
 const showDetails = ref(true)
 const drilldown = ref<RailDesignStatisticRow>()
 const displayMode = ref<'drawing' | 'conditions' | 'facilities' | 'summary'>('drawing')
-let drag: { pointer: number; x: number; scroll: number } | undefined
+let drag: { pointer: number; x: number; y: number; scrollLeft: number; scrollTop: number; moved: boolean } | undefined
+const dragging = ref(false)
+let suppressClick = false
+let clickResetTimer: ReturnType<typeof setTimeout> | undefined
 
 const sides = ['left', 'right'] as const
 const summary = computed(() => props.engineering?.engineering_summary)
@@ -326,14 +329,47 @@ function resetView(): void {
 }
 
 function beginPan(event: PointerEvent) {
-  if (event.button !== 0 || !viewport.value || (event.target as Element).closest('button, [role="button"]')) return
-  drag = { pointer: event.pointerId, x: event.clientX, scroll: viewport.value.scrollLeft }
-  viewport.value.setPointerCapture?.(event.pointerId)
+  if (event.button !== 0 || event.pointerType && event.pointerType !== 'mouse' || !viewport.value
+    || (event.target as Element).closest('button, input, select, textarea, a')) return
+  drag = { pointer: event.pointerId, x: event.clientX, y: event.clientY,
+    scrollLeft: viewport.value.scrollLeft, scrollTop: viewport.value.scrollTop, moved: false }
 }
 function pan(event: PointerEvent) {
-  if (drag?.pointer === event.pointerId && viewport.value) viewport.value.scrollLeft = drag.scroll + drag.x - event.clientX
+  if (drag?.pointer !== event.pointerId || !viewport.value || event.buttons === 0) return
+  if (!drag.moved && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return
+  if (!drag.moved) {
+    drag.moved = true
+    dragging.value = true
+    viewport.value.setPointerCapture?.(event.pointerId)
+  }
+  event.preventDefault()
+  viewport.value.scrollLeft = drag.scrollLeft + drag.x - event.clientX
+  viewport.value.scrollTop = drag.scrollTop + drag.y - event.clientY
 }
-function endPan() { drag = undefined }
+function endPan(event?: PointerEvent) {
+  if (!drag || event && drag.pointer !== event.pointerId) return
+  const finished = drag
+  drag = undefined
+  dragging.value = false
+  if (finished.moved) {
+    suppressClick = true
+    if (clickResetTimer) clearTimeout(clickResetTimer)
+    clickResetTimer = setTimeout(() => { suppressClick = false; clickResetTimer = undefined }, 0)
+  }
+  if (viewport.value?.hasPointerCapture?.(finished.pointer)) viewport.value.releasePointerCapture(finished.pointer)
+}
+function preventClickAfterPan(event: MouseEvent) {
+  if (!suppressClick) return
+  event.preventDefault()
+  event.stopPropagation()
+  suppressClick = false
+}
+function cancelPanOnBlur() { endPan() }
+window.addEventListener('blur', cancelPanOnBlur)
+onBeforeUnmount(() => {
+  window.removeEventListener('blur', cancelPanOnBlur)
+  if (clickResetTimer) clearTimeout(clickResetTimer)
+})
 
 function scrollWithKeyboard(event: KeyboardEvent): void {
   const el = viewport.value
@@ -422,8 +458,8 @@ watch(() => props.data, next => {
             <button type="button" @click="applyZoom(0)">{{ label('适应宽度') }}</button>
             <button type="button" @click="resetView">{{ label('重置视图') }}</button>
           </div>
-          <div ref="viewport" class="preview-viewport" :class="{ 'station-focus': focusMode, 'auxiliary-only': Boolean(filters.type && filters.type !== 'mainline' && !visibleConnectedTracks.length) }" tabindex="0" :aria-label="label('工程线路示意')" @scroll="updateDirectionCenter"
-            @pointerdown="beginPan" @pointermove="pan" @pointerup="endPan" @pointercancel="endPan" @keydown="scrollWithKeyboard">
+          <div ref="viewport" class="preview-viewport" :class="{ 'station-focus': focusMode, 'auxiliary-only': Boolean(filters.type && filters.type !== 'mainline' && !visibleConnectedTracks.length), 'is-panning': dragging }" tabindex="0" :aria-label="label('工程线路示意')" @scroll="updateDirectionCenter"
+            @pointerdown="beginPan" @pointermove="pan" @pointerup="endPan" @pointercancel="endPan" @lostpointercapture="endPan" @click.capture="preventClickAfterPan" @keydown="scrollWithKeyboard">
             <RailApDesignCadDrawing v-if="(!filters.type || filters.type === 'mainline' || visibleConnectedTracks.length > 0) && !filters.region && engineering"
               :axes="{
                 left: layers.left && (!filters.direction || engineering.alignments.left?.direction === filters.direction)
@@ -550,12 +586,13 @@ h3, h4 { font-size: 13px; }
 .preview-properties dt { color: var(--nc-text-secondary); font-size: 11px; }
 .preview-properties p, .preview-properties dd, .preview-line { font-size: 12px; }
 .preview-body { min-width: 0; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
-.preview-viewport { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; gap: 18px; overflow: auto; background: #101b2a; cursor: grab; }
+.preview-viewport { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; gap: 18px; overflow: auto; background: #101b2a; cursor: grab; user-select: none; -webkit-user-select: none; }
+.preview-viewport :deep(*) { user-select: none; -webkit-user-select: none; }
 .preview-viewport.station-focus { gap: 24px; }
 .preview-viewport.auxiliary-only { flex: 0 1 auto; min-height: 340px; max-height: min(58vh, 540px); }
 .preview-viewport > * { flex: 0 0 auto; }
 .preview-viewport > .cad-drawing { margin-block: auto; }
-.preview-viewport:active { cursor: grabbing; }
+.preview-viewport.is-panning, .preview-viewport.is-panning :deep(*) { cursor: grabbing; }
 .preview-viewport:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
 .preview-auxiliary { display: grid; gap: 4px; min-width: 0; }
 .preview-access-pair { display: grid; gap: 4px; min-width: 0; }
