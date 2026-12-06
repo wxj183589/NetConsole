@@ -177,7 +177,13 @@ function openRegion(id: string) {
   emit('scope', { kind: 'facilities', id })
 }
 function openDrilldown(row: RailDesignStatisticRow) { resetDetails(); drilldown.value = row }
-function clearFilters() { Object.assign(filters, { station: '', interval: '', direction: '', type: '', region: '' }); resetDetails(); zoom.value = 1; emit('scope', { kind: 'all' }) }
+function clearFilters() {
+  Object.assign(filters, { station: '', interval: '', direction: '', type: '', region: '' })
+  resetDetails()
+  zoom.value = 1
+  void nextTick(() => { if (viewport.value) viewport.value.scrollLeft = 0 })
+  emit('scope', { kind: 'all' })
+}
 
 function show(mode: typeof displayMode.value) {
   displayMode.value = mode
@@ -306,7 +312,7 @@ watch(() => props.data, next => {
                 && (!filters.interval || engineering?.alignments[side]?.intervals.some(item => item.id === filters.interval))"
                 :side="side" :prefix="data[side].chainage_prefix" :projection="axis(engineering?.alignments[side])"
                 :points="points" :selected-id="selectedPoint?.id" :focused-station-id="filters.station" :viewport-width="axisWidth" shared-viewport readable
-                show-point-chainage :show-spacing="layers.spacing" :spacing-labels="spacing" @point="openPoint"
+                show-station-labels show-point-labels show-point-chainage :show-spacing="layers.spacing" :spacing-labels="spacing" @point="openPoint"
                 @anchor="$event.kind === 'station' && openStation($event.id)" @interval="openInterval($event.id)" />
             </template>
             <section v-for="{ line, track } in displayAuxiliary" :key="line.id" class="preview-auxiliary" :data-aux-track="line.id">

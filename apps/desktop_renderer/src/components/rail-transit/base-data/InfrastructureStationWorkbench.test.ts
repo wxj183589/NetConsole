@@ -91,6 +91,9 @@ describe('Infrastructure station workbench', () => {
       global: { directives: { loading: () => {} } },
     })
     await flushPromises()
+    expect(wrapper.find('.station-dual-track-ap-layout').exists()).toBe(true)
+    button('设备视图').click()
+    await flushPromises()
     await wrapper.get('.ap-row').trigger('click')
     await flushPromises()
     expect(document.body.textContent).toContain('AP 详情')
@@ -113,8 +116,6 @@ describe('Infrastructure station workbench', () => {
       props: { siteId: 'demo', node: station },
       global: { directives: { loading: () => {} } },
     })
-    await flushPromises()
-    button('区间视图').click()
     await flushPromises()
     expect(wrapper.find('.station-dual-track-ap-layout').exists()).toBe(true)
     expect(wrapper.text()).toContain('区间待配置')
@@ -139,8 +140,36 @@ describe('Infrastructure station workbench', () => {
       '归属变更预览',
       expect.any(Object),
     )
-    expect(api.getStationWorkspace).toHaveBeenCalledTimes(3)
+    expect(api.getStationWorkspace).toHaveBeenCalledTimes(2)
     expect(api.getStationWorkspace).toHaveBeenLastCalledWith('demo', 'station-a', expect.any(AbortSignal), true)
+    wrapper.unmount()
+  })
+
+  it('focuses each selected station and preserves a manual view during refresh', async () => {
+    api.getStationWorkspace.mockImplementation(async (_site: string, uid: string) => ({
+      ...structuredClone(workspace), station_uid: uid, station_name: uid === 'station-b' ? '车站B' : '车站A',
+    }))
+    const wrapper = mount(InfrastructureStationWorkbench, {
+      attachTo: document.body,
+      props: { siteId: 'demo', node: station },
+      global: { directives: { loading: () => {} } },
+    })
+    await flushPromises()
+    expect(wrapper.find('.station-dual-track-ap-layout').exists()).toBe(true)
+    expect(api.getStationWorkspace).toHaveBeenLastCalledWith('demo', 'station-a', expect.any(AbortSignal), true)
+
+    button('综合视图').click()
+    await flushPromises()
+    button('刷新').click()
+    await flushPromises()
+    expect(wrapper.find('.overview-view').exists()).toBe(true)
+    expect(api.getStationWorkspace).toHaveBeenLastCalledWith('demo', 'station-a', expect.any(AbortSignal), false)
+
+    await wrapper.setProps({ node: { ...station, uid: 'station-b', name: '车站B' } })
+    await flushPromises()
+    expect(wrapper.find('.station-dual-track-ap-layout').exists()).toBe(true)
+    expect(wrapper.text()).toContain('车站B')
+    expect(api.getStationWorkspace).toHaveBeenLastCalledWith('demo', 'station-b', expect.any(AbortSignal), true)
     wrapper.unmount()
   })
 })

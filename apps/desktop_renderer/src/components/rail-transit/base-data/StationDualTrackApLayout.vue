@@ -15,6 +15,7 @@ type Point = Interval['tracks']['up'][number]['points'][number]
 type Pending = StationDualTrackLayout['pending'][number]
 
 const directions = ['down', 'up'] as const
+const pixelsPerMeter = .4
 const fields = ['name', 'mileage', 'owner', 'status'] as const
 const visible = reactive({ name: true, mileage: true, owner: true, status: true, design: true, actual: true })
 const pendingLabels = {
@@ -72,50 +73,37 @@ function displayed(point: Point): boolean {
 }
 
 function placeInterval(interval: Interval) {
-  // Both tracks share one slot for each distinct chainage, with extra slots only for same-track ties.
-  const pointsByMileage = new Map<number, { down: Point[]; up: Point[] }>()
-  for (const direction of directions) {
-    for (const run of interval.tracks[direction]) {
-      for (const point of run.points) {
-        if (!displayed(point)) continue
-        let group = pointsByMileage.get(point.mileageM)
-        if (!group) {
-          group = { down: [], up: [] }
-          pointsByMileage.set(point.mileageM, group)
-        }
-        group[direction].push(point)
-      }
-    }
-  }
-  const slot = new Map<Point, number>()
-  let slotCount = 0
-  for (const [, group] of [...pointsByMileage].sort(([left], [right]) => left - right)) {
-    for (const direction of directions) {
-      group[direction].forEach((point, index) => slot.set(point, slotCount + index))
-    }
-    slotCount += Math.max(group.down.length, group.up.length)
-  }
-
+  const allPoints = directions.flatMap(direction => interval.tracks[direction]
+    .flatMap(run => run.points.filter(displayed)))
+  const mileage = allPoints.map(point => point.mileageM)
+  const lower = Math.min(...mileage, interval.mileageBounds?.[0] ?? Infinity)
+  const upper = Math.max(...mileage, interval.mileageBounds?.[1] ?? -Infinity)
+  const span = Number.isFinite(lower) && Number.isFinite(upper) ? Math.max(upper - lower, 1) : 1
+  const width = Math.max(320, Math.ceil(span * pixelsPerMeter) + 112)
+  const position = (point: Point) => `${Number.isFinite(lower) ? (56 + (point.mileageM - lower) * pixelsPerMeter) / width * 100 : 50}%`
   function placeRuns(direction: typeof directions[number]) {
-    const runs = interval.tracks[direction].map(run => ({
-      ...run,
-      points: run.points.filter(displayed).map(point => ({ ...point, slot: slot.get(point)! })),
-    })).filter(run => run.points.length)
-    return runs.map((run, index) => {
-      const previous = runs[index - 1]
-      const next = runs[index + 1]
-      const first = run.points[0]!.slot
-      const last = run.points[run.points.length - 1]!.slot
-      const start = previous ? (previous.points[previous.points.length - 1]!.slot + first + 1) / 2 : first
-      const end = next ? (last + next.points[0]!.slot + 1) / 2 : last + 1
-      return { ...run, start: `${start / slotCount * 100}%`, end: `${end / slotCount * 100}%` }
-    })
+    const lastPosition = [-Infinity, -Infinity, -Infinity, -Infinity]
+    return interval.tracks[direction].map(run => {
+      const points = run.points.filter(displayed).map(point => {
+        const x = 56 + (point.mileageM - lower) * pixelsPerMeter
+        const lane = lastPosition.findIndex(previous => x - previous >= 96)
+        const selectedLane = lane < 0 ? lastPosition.indexOf(Math.min(...lastPosition)) : lane
+        lastPosition[selectedLane] = x
+        return { ...point, position: position(point), lane: selectedLane }
+      })
+      return { ...run, points, start: points[0]?.position || '0%', end: points.at(-1)?.position || '0%' }
+    }).filter(run => run.points.length)
   }
-  return { interval, slotCount: Math.max(slotCount, 1), down: placeRuns('down'), up: placeRuns('up') }
+  return { interval, width, down: placeRuns('down'), up: placeRuns('up') }
 }
 
-const intervals = computed(() => props.model.intervals.map(placeInterval))
-const intervalWidth = computed(() => Math.max(226, ...intervals.value.map(item => item.slotCount * 88)))
+const sides = computed(() => props.model.intervals.map((interval, index) => ({ interval, index }))
+  .filter(({ interval, index }) => interval.uid || props.model.anchors[index === 0 ? 0 : 2].kind === 'station'))
+const renderedSides = computed(() => sides.value.length ? sides.value : props.model.intervals.map((interval, index) => ({ interval, index })))
+const displayedAnchors = computed(() => renderedSides.value.length === 2 ? props.model.anchors
+  : renderedSides.value[0]?.index === 0 ? props.model.anchors.slice(0, 2) : props.model.anchors.slice(1))
+const intervals = computed(() => renderedSides.value.map(({ interval }) => placeInterval(interval)))
+const intervalWidth = computed(() => Math.max(320, ...intervals.value.map(item => item.width)))
 const selectedInterval = computed(() => props.model.intervals.find(interval => interval.uid && interval.uid === selectedIntervalUid.value))
 const intervalCounts = computed(() => directions.map(direction => {
   const points = selectedInterval.value?.tracks[direction].flatMap(run => run.points) || []
@@ -138,7 +126,13 @@ watch(() => props.model.anchors[1].uid, () => {
 })
 watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
   await nextTick()
-  if (scroll.value) scroll.value.scrollLeft = (scroll.value.scrollWidth - scroll.value.clientWidth) / 2
+  const viewport = scroll.value
+  const active = viewport?.querySelector('.dual-track-anchor.is-active')
+  if (viewport && active) {
+    const viewportRect = viewport.getBoundingClientRect()
+    const activeRect = active.getBoundingClientRect()
+    viewport.scrollLeft += activeRect.left + activeRect.width / 2 - viewportRect.left - viewport.clientWidth * .55
+  }
 }, { flush: 'post' })
 </script>
 
@@ -160,14 +154,14 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
 
     <p v-if="model.orderPending" class="dual-track-order" role="status">{{ label('orderPending') }}</p>
     <div ref="scroll" class="dual-track-scroll" tabindex="0" :aria-label="label('scroll')">
-      <div class="dual-track-canvas" :style="{ '--span-width': `${intervalWidth}px` }">
+      <div class="dual-track-canvas" :class="{ 'is-single-interval': intervals.length === 1, 'is-terminal-right': intervals.length === 1 && renderedSides[0]?.index === 0, 'is-terminal-left': intervals.length === 1 && renderedSides[0]?.index === 1 }" :style="{ '--span-left': `${intervals[0]?.width || intervalWidth}px`, '--span-right': `${intervals[1]?.width || intervalWidth}px` }">
         <div class="dual-track-axis" aria-hidden="true">
           <span>{{ label('small') }}</span><i></i><span>{{ label('large') }}</span>
         </div>
 
         <div class="dual-track-anchors">
           <div
-            v-for="(anchor, index) in model.anchors"
+            v-for="(anchor, index) in displayedAnchors"
             :key="index"
             class="dual-track-anchor"
             :class="{ 'is-active': anchor.active }"
@@ -211,7 +205,7 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
 
         <div v-for="direction in directions" :key="direction" class="dual-track-row" :data-track="direction">
           <div
-            v-for="(anchor, index) in model.anchors"
+            v-for="(anchor, index) in displayedAnchors"
             :key="index"
             class="dual-track-axis-point"
             :class="{ 'is-active': anchor.active, 'is-endpoint': anchor.kind === 'endpoint', 'is-pending': anchor.kind === 'pending' }"
@@ -219,7 +213,7 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
           >
             <i aria-hidden="true"></i>
             <strong
-              v-if="index === 1"
+              v-if="anchor.active"
               class="dual-track-direction"
               :aria-label="label(direction === 'down' ? 'downDirection' : 'upDirection')"
             >
@@ -233,7 +227,7 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
             :key="index"
             class="dual-track-segment"
             :class="{ 'is-unconfigured': !segment.interval.uid, 'is-derived': segment.interval.source === 'workbook_station_chainage' }"
-            :style="{ gridColumn: 2 + index * 2, '--slots': segment.slotCount }"
+            :style="{ gridColumn: 2 + index * 2 }"
           >
             <template v-for="(run, runIndex) in segment[direction]" :key="runIndex">
               <div
@@ -252,7 +246,7 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
                 type="button"
                 class="dual-track-ap"
                 :class="{ 'is-selected': point.ap && isSelected(point.ap), 'is-design': point.design }"
-                :style="{ gridColumn: point.slot + 1 }"
+                :style="{ left: point.position, '--point-lane': point.lane }"
                 :data-tone="ownerTones.get(run.ownerUid)"
                 :aria-label="[pointName(point), point.mileage, run.ownerLabel, point.statusLabel].join(' · ')"
                 :title="[pointName(point), point.mileage, run.ownerLabel, point.statusLabel].join(' · ')"
@@ -375,14 +369,23 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
   outline-offset: -2px;
 }
 .dual-track-canvas {
-  --columns: 114px minmax(var(--span-width), 1fr) 146px minmax(var(--span-width), 1fr) 114px;
+  --columns: 114px var(--span-left) 146px var(--span-right) 114px;
   box-sizing: border-box;
-  min-width: max(100%, calc(402px + var(--span-width) * 2));
+  min-width: max(100%, calc(402px + var(--span-left) + var(--span-right)));
   padding: 13px 14px 20px;
   background-image: linear-gradient(to right, color-mix(in srgb, var(--nc-border) 28%, transparent) 1px, transparent 1px),
     linear-gradient(to bottom, color-mix(in srgb, var(--nc-border) 28%, transparent) 1px, transparent 1px);
   background-size: 20px 20px;
 }
+.dual-track-canvas.is-single-interval {
+  --columns: 146px var(--span-left) 146px;
+  min-width: max(100%, calc(292px + var(--span-left)));
+}
+.dual-track-canvas.is-terminal-right, .dual-track-canvas.is-terminal-left {
+  width: calc(292px + var(--span-left) + 50vw);
+}
+.dual-track-canvas.is-terminal-right { padding-right: 50vw; }
+.dual-track-canvas.is-terminal-left { padding-left: 50vw; }
 .dual-track-axis {
   display: grid;
   grid-template-columns: auto 1fr auto;
@@ -471,8 +474,8 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
 .dual-track-interval-source { margin-inline-start: 4px; color: var(--nc-text-secondary); font-size: 10px; }
 .dual-track-row {
   --rail: var(--el-color-primary);
-  --track-y: 104px;
-  min-height: 139px;
+  --track-y: 410px;
+  min-height: 447px;
 }
 .dual-track-row + .dual-track-row { border-top: 1px dashed var(--nc-divider); }
 .dual-track-row[data-track='up'] { --rail: var(--nc-text-secondary); }
@@ -490,7 +493,7 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
   content: '';
 }
 .dual-track-axis-point:first-child::before { left: 50%; }
-.dual-track-axis-point:nth-child(3)::before { right: 50%; }
+.dual-track-axis-point:last-child::before { right: 50%; }
 .dual-track-axis-point::after {
   position: absolute;
   inset: 0 auto 0 50%;
@@ -540,9 +543,7 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
 }
 .dual-track-direction span { font-size: 18px; line-height: 1; }
 .dual-track-segment {
-  display: grid;
-  grid-template-columns: repeat(var(--slots), minmax(0, 1fr));
-  grid-template-rows: var(--track-y) 1fr;
+  position: relative;
 }
 .dual-track-segment.is-unconfigured::before { border-top-style: dashed; opacity: .4; }
 .dual-track-segment.is-derived::before { border-top-style: dashed; }
@@ -566,22 +567,25 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
 [data-tone='2'] { --owner: #b59c76; }
 [data-tone='3'] { --owner: #7d9fa1; }
 .dual-track-ap {
-  position: relative;
+  position: absolute;
   display: grid;
   z-index: 1;
-  grid-row: 1;
   grid-template-rows: 18px 26px 18px 16px;
   align-content: end;
   justify-items: center;
   align-items: center;
-  min-width: 0;
-  margin: 0 4px 14px;
+  width: 96px;
+  --point-top: calc(20px + var(--point-lane) * 95px);
+  top: var(--point-top);
+  height: 82px;
+  margin: 0;
   padding: 4px 2px 3px;
   border: 1px solid transparent;
   border-radius: 5px;
   color: inherit;
   background: transparent;
   cursor: pointer;
+  transform: translateX(-50%);
 }
 .dual-track-ap::before, .dual-track-ap::after {
   position: absolute;
@@ -590,11 +594,11 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
 }
 .dual-track-ap::before {
   top: 100%;
-  height: 16px;
+  height: calc(var(--track-y) - var(--point-top) - 82px);
   border-left: 1px solid var(--rail);
 }
 .dual-track-ap::after {
-  bottom: -19px;
+  top: calc(var(--track-y) - var(--point-top) - 4px);
   width: 7px;
   height: 7px;
   border: 1px solid var(--nc-bg-panel);
@@ -618,7 +622,7 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
   grid-row: 1;
   color: var(--nc-text-secondary);
   font-family: var(--nc-font-mono, monospace);
-  font-size: 11px;
+  font-size: 13px;
 }
 .dual-track-ap-id {
   display: flex;
@@ -629,7 +633,7 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
   border: 1px solid var(--nc-border);
   border-radius: 4px;
   background: var(--nc-bg-panel);
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 650;
 }
 .dual-track-ap-id > span { overflow: hidden; text-overflow: ellipsis; }

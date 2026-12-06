@@ -111,6 +111,7 @@ describe('AP construction drawing preview', () => {
     expect(axis.findAll('[data-axis-anchor=station]').map(item => item.attributes('aria-label'))).toEqual(['甲站', '乙站', '丙站'])
     expect(axis.findAll('[data-axis-interval]').map(item => item.attributes('data-axis-interval'))).toEqual(['ab', 'bc'])
     expect(axis.get('[data-point-id=one]').attributes('style')).toContain('14.75%')
+    expect(axis.get('[data-point-id=one]').text()).toContain('AP-01')
     expect(axis.get('.axis-anchor.is-focused').attributes('aria-label')).toBe('乙站')
     await wrapper.get('.preview-filters select').setValue('')
     expect(wrapper.get('.preview-viewport').classes()).not.toContain('station-focus')

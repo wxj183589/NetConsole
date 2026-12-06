@@ -167,10 +167,11 @@ button:focus-visible { z-index: 3; outline: 2px solid var(--el-color-primary); }
 .is-readable .axis-anchor-edge-start::after, .is-readable .axis-anchor-edge-end::after { top: 63px; }
 .is-readable .axis-anchor.is-focused { color: var(--el-color-primary); font-size: 16px; font-weight: 700; }
 .is-readable .axis-anchor.is-focused::after { width: 14px; height: 14px; left: calc(50% - 7px); top: 51px; box-shadow: 0 0 0 4px var(--el-color-primary-light-9); }
-.is-readable .axis-point { top: 101px; height: 84px; }
+.is-readable .axis-point { top: 101px; height: 70px; min-width: 82px; }
 .is-readable .axis-point::before { top: -3px; width: 7px; height: 7px; }
-.is-readable .axis-point span { font-size: 12px; }
-.is-readable .axis-point .axis-point-chainage { font-size: 11px; }
+.is-readable .axis-point:has(.axis-point-chainage) { flex-direction: column; align-items: center; gap: 3px; }
+.is-readable .axis-point span { writing-mode: horizontal-tb; font-size: 12px; font-weight: 650; }
+.is-readable .axis-point .axis-point-chainage { font-size: 11px; font-weight: 400; }
 .is-readable .axis-interval, .is-readable .axis-range { font-size: 13px; }
 .is-readable .axis-interval { top: 16px; }
 .is-readable .axis-range { top: 193px; }
