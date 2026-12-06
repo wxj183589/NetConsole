@@ -120,7 +120,8 @@ def test_saving_workbook_point_remark_preserves_unrelated_pending_intervals(stor
     relocated = repo.save(
         project_id, draft.id, saved.version.revision, data.model_copy(update={"points": [remark, moved]}),
     )
-    assert relocated.version.data.points[1]["interval_source"] == "design_geometry"
+    # A station center alone does not establish a surveyed interval boundary.
+    assert relocated.version.data.points[1]["interval_source"] == "pending"
 
 
 def test_historical_ingest_is_atomic_idempotent_and_returns_conflict_diff(storage):
@@ -264,6 +265,19 @@ def test_design_publication_and_manually_audited_association(storage):
         repo.change_association("resource-ap-1", link)
     assert missing.value.code == "AP_DESIGN_ACTUAL_AP_NOT_FOUND"
 
+    swap = link.model_copy(update={"expected_replaced_association_id": manual.current.id, "reason": "现场换机"})
+    swapped = repo.change_association("ap-2", swap)
+    assert swapped.current.ap_uuid == "ap-2"
+    assert swapped.history[0].before.ap_uuid == "ap-1"
+    assert swapped.history[0].after.ap_uuid == "ap-2"
+    assert swapped.history[0].actor == "desktop-session"
+    assert swapped.history[0].reason == "现场换机"
+    former = repo.association_history("ap-1")
+    assert former.current is None and former.history[0] == swapped.history[0]
+    with pytest.raises(ApDesignError, match="已变更"):
+        repo.change_association("ap-1", swap)
+    manual = repo.change_association("ap-1", swap.model_copy(update={"expected_replaced_association_id": swapped.current.id}))
+
     next_draft = repo.create_version(project_id, version_id)
     next_id = next_draft.version.id
     assert next_draft.version.data.points[0]["id"] == point_id
@@ -299,7 +313,7 @@ def test_design_publication_and_manually_audited_association(storage):
         expected_published_version_id=next_id, expected_association_id=flagged.current.id,
     ))
     assert replacement.current.point_id == other_id and not replacement.current.review_required
-    assert [event.action for event in replacement.history] == ["replace", "link"]
+    assert [event.action for event in replacement.history] == ["replace", "replace", "replace", "link"]
     with closing(database.connect()) as conn, conn:
         conn.execute("DELETE FROM ac_fit_ap_resources WHERE ap_uuid='ap-1'")
         conn.execute("DELETE FROM ap_entities WHERE ap_uuid='ap-1'")
@@ -395,6 +409,36 @@ def test_design_routes_confirm_publication_and_keep_project_store_readonly_when_
     assert client.post(engineering_url, params=site, json={"data": edited}).status_code == 405
     assert client.get(f"{version}/engineering-draft-preview", params=site).status_code == 405
     assert client.get(engineering_url, params=site).json()["review"]["affected_point_ids"] == []
+
+    with closing(Database(paths.site_db_path("demo")).connect()) as conn, conn:
+        for uuid in ("fit-original", "fit-replacement"):
+            conn.execute(
+                "INSERT INTO ap_entities(ap_uuid, ap_name, created_at, updated_at) VALUES (?, ?, 'now', 'now')",
+                (uuid, uuid),
+            )
+            conn.execute(
+                "INSERT INTO ac_fit_ap_resources(ap_uuid, ac_device_uuid, collected_at, updated_at) "
+                "VALUES (?, 'ac-demo', 'now', 'now')", (uuid,),
+            )
+    original = f"{api}/associations/fit-original"
+    replacement = f"{api}/associations/fit-replacement"
+    payload = {"action": "link", "explicit_confirmation": True, "point_id": identifier,
+               "expected_published_version_id": workspace["version"]["id"], "reason": "安装确认"}
+    linked = client.post(original, params=site, json=payload)
+    assert linked.status_code == 200, linked.text
+    assert client.post(replacement, params=site, json=payload).status_code == 409
+    replaced = client.post(replacement, params=site, json={
+        **payload, "expected_replaced_association_id": linked.json()["current"]["id"], "reason": "现场换机",
+    })
+    assert replaced.status_code == 200, replaced.text
+    assert client.get(original, params=site).json()["history"][0]["after"]["ap_uuid"] == "fit-replacement"
+    unlinked = client.post(replacement, params=site, json={
+        "action": "unlink", "explicit_confirmation": True, "expected_association_id": replaced.json()["current"]["id"],
+        "reason": "拆除",
+    })
+    assert unlinked.status_code == 200, unlinked.text
+    assert unlinked.json()["current"] is None
+    assert [event["reason"] for event in unlinked.json()["history"]] == ["拆除", "现场换机"]
 
 
 def test_draft_engineering_impact_is_audited_without_moving_points(storage):

@@ -335,15 +335,18 @@ def _association_history(conn: sqlite3.Connection, ap_uuid: str) -> DesignAssoci
         "SELECT action, before_json, after_json, created_at FROM rail_ap_design_association_history "
         "WHERE ap_uuid = ? ORDER BY id DESC", (ap_uuid,),
     )
-    return DesignAssociationHistory(
-        current=_active_association(conn, ap_uuid),
-        history=[DesignAssociationEvent(
+    history = []
+    for row in rows:
+        before = json.loads(row["before_json"]) if row["before_json"] else None
+        after = json.loads(row["after_json"]) if row["after_json"] else None
+        metadata = (after or {}).pop("_audit", {})
+        history.append(DesignAssociationEvent(
             action=row["action"],
-            before=json.loads(row["before_json"]) if row["before_json"] else None,
-            after=json.loads(row["after_json"]) if row["after_json"] else None,
+            before=before, after=after,
             created_at=row["created_at"],
-        ) for row in rows],
-    )
+            **metadata,
+        ))
+    return DesignAssociationHistory(current=_active_association(conn, ap_uuid), history=history)
 
 
 class ApDesignRepository:
@@ -757,6 +760,9 @@ class ApDesignRepository:
             if request.action != "link" and before is None:
                 raise ApDesignError("AP_DESIGN_ASSOCIATION_MISSING", "实际 AP 没有可操作的活动关联", 404)
 
+            replaced = None
+            if request.expected_replaced_association_id and (request.action != "link" or not request.reason.strip()):
+                raise ApDesignError("AP_DESIGN_REPLACEMENT_INVALID", "更换实际 AP 需要选择未关联设备并填写原因", 422)
             version_id = ""
             if request.action in {"link", "replace"}:
                 if not conn.execute(
@@ -778,14 +784,21 @@ class ApDesignRepository:
                 if version_id != request.expected_published_version_id:
                     raise ApDesignError("AP_DESIGN_STALE_PUBLICATION", "点位发布版本已变更，请刷新后重试")
                 occupied = conn.execute(
-                    "SELECT ap_uuid FROM rail_ap_design_association WHERE point_id = ? AND status = 'active'",
+                    f"SELECT {_LINK_COLUMNS} FROM rail_ap_design_association WHERE point_id = ? AND status = 'active'",
                     (request.point_id,),
                 ).fetchone()
-                if occupied and occupied["ap_uuid"] != ap_uuid:
+                if request.expected_replaced_association_id:
+                    if not occupied or occupied["id"] != request.expected_replaced_association_id:
+                        raise ApDesignError("AP_DESIGN_STALE_ASSOCIATION", "设计关联已变更，请刷新后重试")
+                    replaced = DesignAssociation(**dict(occupied))
+                elif occupied and occupied["ap_uuid"] != ap_uuid:
                     raise ApDesignError("AP_DESIGN_POINT_OCCUPIED", "设计点位已关联另一台实际 AP")
 
             now = _now()
             after = None
+            if replaced:
+                conn.execute("UPDATE rail_ap_design_association SET status = 'replaced', updated_at = ? WHERE id = ?",
+                             (now, replaced.id))
             if before is not None:
                 status = {"replace": "replaced", "close": "closed", "unlink": "unlinked"}[request.action]
                 conn.execute("UPDATE rail_ap_design_association SET status = ?, updated_at = ? WHERE id = ?", (
@@ -802,10 +815,15 @@ class ApDesignRepository:
                     "VALUES (?, ?, ?, ?, 'active', ?, ?)",
                     (after.id, after.point_id, version_id, ap_uuid, now, now),
                 )
-            conn.execute(
+            previous = replaced or before
+            action = "replace" if replaced else request.action
+            audit_after = after.model_dump() if after else {}
+            audit_after["_audit"] = {"actor": "desktop-session", "reason": request.reason.strip()}
+            event = (action, previous.model_dump_json() if previous else None,
+                     json.dumps(audit_after, ensure_ascii=False), now)
+            conn.executemany(
                 "INSERT INTO rail_ap_design_association_history(ap_uuid, action, before_json, after_json, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
-                (ap_uuid, request.action, before.model_dump_json() if before else None,
-                 after.model_dump_json() if after else None, now),
+                [(uid, *event) for uid in ([ap_uuid, replaced.ap_uuid] if replaced else [ap_uuid])],
             )
             return _association_history(conn, ap_uuid)

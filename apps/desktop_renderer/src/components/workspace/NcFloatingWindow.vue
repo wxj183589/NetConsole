@@ -20,12 +20,18 @@ const props = withDefaults(defineProps<{
   userKey?: string
   minWidth?: number
   minHeight?: number
+  preferredWidth?: number
+  preferredHeight?: number
+  initialPosition?: 'center' | 'right'
   headerOffset?: number
 }>(), {
   subtitle: '',
   userKey: 'local-user',
   minWidth: 760,
   minHeight: 480,
+  preferredWidth: 1180,
+  preferredHeight: 760,
+  initialPosition: 'center',
   headerOffset: 56,
 })
 
@@ -96,10 +102,10 @@ function assignRect(target: WindowRect, value: WindowRect): void {
 
 function defaultRect(): WindowRect {
   const viewport = viewportBounds()
-  const width = Math.min(1180, viewport.width * 0.85)
-  const height = Math.min(760, (viewport.height - viewport.header) * 0.82)
+  const width = Math.min(props.preferredWidth, viewport.width * 0.85)
+  const height = Math.min(props.preferredHeight, (viewport.height - viewport.header) * 0.82)
   return clampRect({
-    left: (viewport.width - width) / 2,
+    left: props.initialPosition === 'right' ? viewport.width - width - 24 : (viewport.width - width) / 2,
     top: viewport.header + Math.max(8, (viewport.height - viewport.header - height) / 2),
     width,
     height,

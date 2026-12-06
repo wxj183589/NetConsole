@@ -6,6 +6,7 @@ import { t } from '../../../i18n/runtime'
 import { stationDualTrackApLayoutZh, type StationDualTrackLabel } from '../../../i18n/stationDualTrackApLayout'
 import type { StationDualTrackLayout } from './stationDualTrackApPresentation'
 import { formatRailDesignChainage } from '../../../utils/railChainage'
+import { engineeringX } from '../railEngineeringCoordinates'
 
 const props = defineProps<{ model: StationDualTrackLayout; selectedApId?: string }>()
 const emit = defineEmits<{ station: [uid: string]; ap: [ap: StationApResource]; design: [point: PublishedDesignPoint] }>()
@@ -80,12 +81,12 @@ function placeInterval(interval: Interval) {
   const upper = Math.max(...mileage, interval.mileageBounds?.[1] ?? -Infinity)
   const span = Number.isFinite(lower) && Number.isFinite(upper) ? Math.max(upper - lower, 1) : 1
   const width = Math.max(320, Math.ceil(span * pixelsPerMeter) + 112)
-  const position = (point: Point) => `${Number.isFinite(lower) ? (56 + (point.mileageM - lower) * pixelsPerMeter) / width * 100 : 50}%`
+  const position = (point: Point) => `${Number.isFinite(lower) ? engineeringX(point.mileageM, lower, pixelsPerMeter, 56) / width * 100 : 50}%`
   function placeRuns(direction: typeof directions[number]) {
     const lastPosition = [-Infinity, -Infinity, -Infinity, -Infinity]
     return interval.tracks[direction].map(run => {
       const points = run.points.filter(displayed).map(point => {
-        const x = 56 + (point.mileageM - lower) * pixelsPerMeter
+        const x = engineeringX(point.mileageM, lower, pixelsPerMeter, 56)
         const lane = lastPosition.findIndex(previous => x - previous >= 96)
         const selectedLane = lane < 0 ? lastPosition.indexOf(Math.min(...lastPosition)) : lane
         lastPosition[selectedLane] = x
@@ -110,6 +111,7 @@ const intervalCounts = computed(() => directions.map(direction => {
   return {
     direction, actual: points.filter(point => point.ap).length, design: points.filter(point => point.design).length,
     linked: points.filter(point => point.design?.association).length,
+    difference: points.filter(point => point.ap).length - points.filter(point => point.design).length,
   }
 }))
 
@@ -271,10 +273,10 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
       <header>
         <h4>{{ selectedInterval.label }}</h4>
         <div class="dual-track-counts">
-          <span v-for="{ direction, actual, design, linked } in intervalCounts" :key="direction">
+          <span v-for="{ direction, actual, design, linked, difference } in intervalCounts" :key="direction">
             {{ label(direction) }}
             <template v-if="hasDesign"> · {{ t('railApDesign.track.actual', '实际 AP') }} {{ actual }} ·
-              {{ t('railApDesign.track.design', '设计点位') }} {{ design }} · {{ t('railApDesign.track.linked', '已关联') }} {{ linked }}
+              {{ t('railApDesign.track.design', '设计点位') }} {{ design }} · {{ t('railApDesign.track.linked', '已关联') }} {{ linked }} · 差异 {{ difference > 0 ? '+' : '' }}{{ difference }}
             </template>
             <template v-else>{{ actual }}</template>
           </span>
@@ -289,6 +291,7 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
             <li v-for="point in run.points.filter(displayed)" :key="pointId(point)">
               <button type="button" @click="openPoint(point)">{{ pointName(point) }}</button>
               <span>{{ label(direction) }}</span><span>{{ run.ownerLabel }}</span><span>{{ point.mileage }}</span>
+              <span v-if="point.design">{{ point.design.association?.review_required ? '关联待复核' : point.design.association ? '已关联实际 AP' : '设计点位待关联' }}</span>
             </li>
           </template>
         </template>

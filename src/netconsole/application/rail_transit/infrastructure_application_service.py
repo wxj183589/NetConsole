@@ -9,6 +9,7 @@ from netconsole.core.database import Database
 from netconsole.core.site_identity import validate_site_name
 from netconsole.models.api.rail_infrastructure import (
     ApAssignmentBatchRequest,
+    ApEngineeringAssignmentDTO,
     InfrastructureDTO,
     InfrastructureNodeDTO,
     InfrastructureSwitchApContextDTO,
@@ -61,6 +62,35 @@ _AREA_ORDER = (
 def _assignment_area_type(section) -> str:
     area_type = str(getattr(section, "engineering_area_type", "mainline") or "mainline")
     return "section" if area_type == "mainline" else area_type
+
+
+def _assignment_candidate(ap: StationApResourceDTO, node: InfrastructureNodeDTO) -> ApEngineeringAssignmentDTO | None:
+    mileage = ap.mileage
+    if (ap.assignment is not None or ap.station_affiliation_status != "confirmed"
+            or ap.recognition_status != "identified" or not mileage or not mileage.valid or mileage.meters is None):
+        return None
+    matches = []
+    for section in node.sections:
+        if (not section.enabled or section.source_kind == "legacy_ap_derived"
+                or section.section_mileage_source == "unavailable" or section.section_mileage_open_end
+                or section.section_mileage_start_m is None or section.section_mileage_end_m is None):
+            continue
+        if mileage.line_type and section.line_side.upper() != mileage.line_type.upper():
+            continue
+        lower, upper = sorted((section.section_mileage_start_m, section.section_mileage_end_m))
+        if lower <= mileage.meters <= upper:
+            matches.append(section)
+    if len(matches) != 1:
+        return None
+    section = matches[0]
+    area_type = _assignment_area_type(section)
+    direction = {"increasing": "up", "decreasing": "down"}.get(section.direction_role) if area_type == "section" else "not_applicable"
+    if not direction:
+        return None
+    return ApEngineeringAssignmentDTO(
+        ap_identity_entity_id=ap.ap_identity_entity_id, station_uid=node.uid, station_name=node.name,
+        direction=direction, section_uid=section.id, section_name=section.name, area_type=area_type,
+    )
 
 
 def _station_area_groups(node, aps: list[StationApResourceDTO]) -> list[StationAreaGroupDTO]:
@@ -474,6 +504,8 @@ class RailInfrastructureApplicationService:
             mileages = self._station_ap_mileages(site, set(resources) | set(interval_resources))
             for resource in (*resources.values(), *interval_resources.values()):
                 resource.mileage = mileages.get(resource.ap_identity_entity_id)
+            for resource in resources.values():
+                resource.assignment_candidate = _assignment_candidate(resource, node)
         aps = sorted(resources.values(), key=_station_ap_sort_key)
         work_scopes = {device.work_scope_status for device in node.devices if device.work_scope_status}
         station = node.station
@@ -512,10 +544,21 @@ class RailInfrastructureApplicationService:
         site = self.site_id(site_id)
         _, node = self._station_node(site, payload.station_uid)
         self._authorize_write(site, confirmed=preview or payload.explicit_confirmation)
+        station_workspace = self.station_workspace(site, node.uid)
+        physical_ids = {
+            ap.ap_identity_entity_id for ap in station_workspace.aps
+            if ap.station_affiliation_status == "confirmed" and ap.recognition_status == "identified"
+            and ap.physical_station_uid == node.uid
+        }
+        if not set(payload.ap_identity_entity_ids) <= physical_ids:
+            raise RelationshipApplicationError(
+                "AP_PHYSICAL_STATION_UNCONFIRMED", "所选 AP 必须由当前车站交换机的精确 LLDP 关系确认",
+            )
         valid_sections = {
             section.id: (section.name, section.direction_role, _assignment_area_type(section))
             for section in node.sections
             if section.enabled and section.source_kind != "legacy_ap_derived"
+            and (_assignment_area_type(section) != "section" or section.direction_role in {"increasing", "decreasing"})
         }
         return self._organization_repository(site).change_ap_assignments(
             site,

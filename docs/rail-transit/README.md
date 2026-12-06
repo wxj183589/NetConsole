@@ -15,6 +15,7 @@
 - [AP 布点设计](./AP_PLACEMENT_DESIGN.md)
 - [组织结构节点模板与双线地图](./ORGANIZATION_WORKBENCH_TEMPLATES.md)
 - [组织结构工作台设计验收](./ORGANIZATION_WORKBENCH_DESIGN_QA.md)
+- [组织结构工程地图与 AP 关联审计](../investigations/organization-engineering-map.md)
 
 - [地面无人值守 V2](./ground-unattended/README.md)
 

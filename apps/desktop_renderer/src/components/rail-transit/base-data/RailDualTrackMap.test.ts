@@ -154,6 +154,24 @@ describe('station dual-track AP layout', () => {
     expect(model.intervals[0].tracks.up[0]?.points[0]).toMatchObject({ design: published, mileageM: 1250 })
     expect(model.designPending).toEqual([detached])
   })
+  it('keeps multiple actual APs under one formal interval beside its design point', async () => {
+    const nodes = [a, b, c, left, right]
+    const design = workbookPoint('design-ab', 'design-derived-ab', 'a', 'b', 'down', 1550)
+    const actualOne = ap('actual-1', 'a', 'ab-down', 'down', 1500)
+    const actualTwo = ap('actual-2', 'a', 'ab-down', 'down', 1600)
+    const model = buildStationDualTrackLayout(nodes, b, resolveStationTrackSides(nodes, b),
+      [actualOne, actualTwo], [], [design])
+    expect(model.intervals[0].uid).toBe('ab')
+    expect(model.intervals[0].tracks.down.flatMap(run => run.points).filter(point => point.ap)).toHaveLength(2)
+    expect(model.intervals[0].tracks.down.flatMap(run => run.points).filter(point => point.design)).toHaveLength(1)
+    const wrapper = mount(StationDualTrackApLayout, { props: { model } })
+    await wrapper.get('[data-interval-uid="ab"]').trigger('click')
+    const details = wrapper.get('.dual-track-detail').text()
+    expect(details).toContain('实际 AP 2')
+    expect(details).toContain('设计点位 1')
+    expect(details).toContain('差异 +1')
+    wrapper.unmount()
+  })
 
   it('shows both published design-derived intervals by exact ordered neighboring station IDs', async () => {
     const nodes = [c, a, b, station('d', '928', 4, 4000)]
@@ -178,6 +196,9 @@ describe('station dual-track AP layout', () => {
     const heading = wrapper.get('[data-interval-uid="design-ab"]')
     expect(heading.text()).toContain('设计派生区间')
     expect(heading.attributes('title')).toContain('正式区间待配置')
+    await heading.trigger('click')
+    expect(wrapper.get('.dual-track-detail').text()).toContain('差异')
+    expect(wrapper.get('.dual-track-detail').text()).toContain('设计点位待关联')
     await wrapper.get('[data-track="down"] .dual-track-ap').trigger('click')
     expect(wrapper.emitted('design')).toEqual([[west]])
     wrapper.unmount()

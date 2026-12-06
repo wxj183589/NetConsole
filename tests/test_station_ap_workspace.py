@@ -1,9 +1,17 @@
 from types import SimpleNamespace
 
-from netconsole.application.rail_transit.infrastructure_application_service import RailInfrastructureApplicationService
+import pytest
+
+from netconsole.application.rail_transit.infrastructure_application_service import (
+    RailInfrastructureApplicationService,
+    RelationshipApplicationError,
+    _assignment_candidate,
+)
 from netconsole.core.database import Database
-from netconsole.models.api.rail_infrastructure import InfrastructureDTO, InfrastructureDeviceDTO, InfrastructureNodeDTO
-from netconsole.models.api.rail_transit_base_data import SectionDTO, StationDTO
+from netconsole.models.api.rail_infrastructure import (
+    ApAssignmentBatchRequest, InfrastructureDTO, InfrastructureDeviceDTO, InfrastructureNodeDTO, StationApResourceDTO,
+)
+from netconsole.models.api.rail_transit_base_data import MileageDTO, SectionDTO, StationDTO
 from netconsole.models.api.trackside_ap_business import TracksideApBusinessPageDTO, TracksideApBusinessRowDTO
 from netconsole.services.ap_identity.query_service import ApIdentityQueryService
 from netconsole.services.rail_transit.base_data_query_service import RailTransitBaseDataQueryService
@@ -37,7 +45,7 @@ class _TracksideQuery:
         )
 
 
-def test_station_workspace_uses_exact_switch_scope_and_natural_port_order(tmp_path):
+def test_station_workspace_uses_exact_switch_scope_and_natural_port_order(tmp_path, monkeypatch):
     db_path = tmp_path / "devices.db"
     Database(db_path).initialize()
     with Database(db_path).connect() as conn:
@@ -100,6 +108,13 @@ def test_station_workspace_uses_exact_switch_scope_and_natural_port_order(tmp_pa
     assert result.aps[-1].mileage.raw == "ZDK1+020.5"
     assert trackside.calls == [("demo", {"page": 1, "page_size": 200})]
 
+    monkeypatch.setattr(service, "_authorize_write", lambda *_args, **_kwargs: None)
+    with pytest.raises(RelationshipApplicationError, match="精确 LLDP"):
+        service.change_ap_assignments("demo", ApAssignmentBatchRequest(
+            revision=result.revision, ap_identity_entity_ids=["foreign"],
+            station_uid="station-a", direction="up", section_uid="section-up", area_type="section",
+        ), preview=True)
+
     with Database(db_path).connect() as conn:
         conn.execute("UPDATE ap_identity_entities SET base_record_id = 'ap:10' WHERE entity_id = 'base:2'")
         conn.commit()
@@ -112,6 +127,24 @@ def test_station_workspace_uses_exact_switch_scope_and_natural_port_order(tmp_pa
     unavailable = service.station_workspace("demo", "station-a", include_interval_aps=True)
     assert [item.row_id for item in unavailable.aps] == [item.row_id for item in result.aps]
     assert all(item.mileage is None for item in unavailable.aps)
+
+
+def test_assignment_candidate_requires_unique_formal_mileage_and_prefix():
+    ap = StationApResourceDTO(
+        row_id="row", ap_identity_entity_id="identity", recognition_status="identified",
+        station_affiliation_status="confirmed",
+        mileage=MileageDTO(valid=True, meters=1020.5, line_type="ZDK"),
+    )
+    section = SectionDTO(
+        id="up", name="A—B 上行", source_kind="manual", line_side="ZDK", direction_role="increasing",
+        section_mileage_start_m=1000, section_mileage_end_m=1100, section_mileage_source="manual",
+    )
+    node = InfrastructureNodeDTO(uid="a", kind="station", name="A", source="engineering", sections=[section])
+    assert _assignment_candidate(ap, node).direction == "up"
+    node.sections.append(section.model_copy(update={"id": "other"}))
+    assert _assignment_candidate(ap, node) is None
+    node.sections[1].line_side = "YDK"
+    assert _assignment_candidate(ap, node).section_uid == "up"
 
 
 def test_station_workspace_interval_projection_includes_neighboring_engineering_owners(tmp_path):

@@ -121,7 +121,9 @@ class RailApDesignApplicationService:
         self._repository(site_id).check_draft(project_id, version_id, payload.revision)
         return calculate_design(payload.data.model_dump(), scope=project_id, auxiliary_id=payload.auxiliary_id)
 
-    def engineering_preview(self, site_id: str, project_id: str, version_id: str, data: DesignData, interval_labels=None):
+    def engineering_preview(
+        self, site_id: str, project_id: str, version_id: str, data: DesignData, interval_labels=None, *, actual_aps=(),
+    ):
         from netconsole.core.ap_design_workflow import engineering_impact
         from netconsole.services.rail_transit.ap_design_engineering import engineering_preview
 
@@ -130,7 +132,7 @@ class RailApDesignApplicationService:
         payload = data.model_dump()
         current = engineering_impact(stored.model_dump(), payload)
         active = {point.get("id") for point in data.points if point.get("active") is not False}
-        result = engineering_preview(payload, project_id, point_labels)
+        result = engineering_preview(payload, project_id, point_labels, actual_aps=actual_aps)
         result["review"] = {
             "changed_sections": sorted(set(review["changed_sections"]) | set(current["changed_sections"])),
             "affected_point_ids": sorted((set(review["affected_point_ids"]) | set(current["affected_point_ids"])) & active),

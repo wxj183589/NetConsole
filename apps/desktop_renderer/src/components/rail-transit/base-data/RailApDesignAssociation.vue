@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { t } from '../../../i18n/runtime'
-import { formatRailDesignChainage } from '../../../utils/railChainage'
+import { formatRailActualChainage, formatRailDesignChainage } from '../../../utils/railChainage'
 import { displayPreviousApDistance } from '../railApDesignFields'
 import type { StationApResource } from '../../../api/railInfrastructure'
 import {
@@ -10,7 +10,10 @@ import {
   type DesignAssociationAction, type DesignAssociationHistory, type PublishedDesignPoint,
 } from '../../../api/railApDesignAssociation'
 
-const props = defineProps<{ siteId: string; stationUid: string; ap: StationApResource; writable: boolean }>()
+const props = defineProps<{
+  siteId: string; stationUid: string; ap: StationApResource; writable: boolean
+  target?: PublishedDesignPoint; physicalIntervalUid?: string
+}>()
 const emit = defineEmits<{ changed: [] }>()
 const points = ref<PublishedDesignPoint[]>([])
 const association = ref<DesignAssociationHistory>()
@@ -22,11 +25,18 @@ const currentDesign = computed(() => points.value.find(item => item.point.id ===
 const currentPoint = computed(() => currentDesign.value?.point)
 const pointName = computed(() => currentPoint.value?.code
   || (current.value ? t('railApDesign.association.pointPending', '已关联点位待确认') : ''))
-const candidates = computed(() => points.value.filter(item => !item.association && item.point.active
-  && item.point.code?.trim() && (item.point.quantity ?? 1) === 1))
+const actualChainage = computed(() => formatRailActualChainage(props.ap.mileage))
+const candidates = computed(() => points.value.filter(item => (!props.target || item.point.id === props.target.point.id)
+  && (!item.association || (props.target && !current.value && item.association.ap_uuid !== props.ap.ap_uuid))
+  && item.point.active && item.point.code?.trim() && (item.point.quantity ?? 1) === 1
+  && (!['up', 'down'].includes(props.ap.assignment?.direction || '') || item.point.direction === props.ap.assignment?.direction)
+  && (item.point.interval_source !== 'manual' || !props.ap.assignment?.section_uid
+    || item.point.interval_id === props.ap.assignment.section_uid
+    || item.point.interval_id === props.physicalIntervalUid)))
+const selectedCandidate = computed(() => candidates.value.find(item => item.point.id === selected.value))
 const labels: Record<DesignAssociationAction, string> = { link: '建立关联', replace: '更换关联', close: '关闭关联', unlink: '解除关联' }
 
-watch(() => [props.siteId, props.stationUid, props.ap.ap_uuid] as const, async ([siteId, stationUid, uuid], _, onCleanup) => {
+watch(() => [props.siteId, props.stationUid, props.ap.ap_uuid, props.target?.point.id] as const, async ([siteId, stationUid, uuid, target], _, onCleanup) => {
   points.value = []
   association.value = undefined
   selected.value = ''
@@ -41,6 +51,7 @@ watch(() => [props.siteId, props.stationUid, props.ap.ap_uuid] as const, async (
     if (!controller.signal.aborted) {
       association.value = history
       points.value = published
+      if (target && candidates.value.some(item => item.point.id === target)) selected.value = target
     }
   } catch (reason) {
     if (!controller.signal.aborted) error.value = reason instanceof Error ? reason.message : String(reason)
@@ -48,16 +59,21 @@ watch(() => [props.siteId, props.stationUid, props.ap.ap_uuid] as const, async (
 }, { immediate: true })
 
 async function submit(action: DesignAssociationAction): Promise<void> {
-  const point = candidates.value.find(item => item.point.id === selected.value)
+  const point = selectedCandidate.value
   const siteId = props.siteId
   const apUuid = props.ap.ap_uuid
   const expected = current.value
+  const replaced = action === 'link' ? point?.association : undefined
   if (!props.writable || busy.value || !apUuid || ((action === 'link' || action === 'replace') && !point)) return
+  let reason: string
   try {
-    await ElMessageBox.confirm(
+    const confirmation = await ElMessageBox.prompt(
       [props.ap.ap_name, point?.point.code || pointName.value].filter(Boolean).join(' → '),
-      t(`railApDesign.association.${action}`, labels[action]), { type: 'warning' },
+      replaced ? t('railApDesign.association.replaceActual', '更换实际 AP') : t(`railApDesign.association.${action}`, labels[action]),
+      { type: 'warning', inputPlaceholder: t('railApDesign.association.reason', '变更原因'),
+        inputValidator: value => Boolean(value?.trim() && value.trim().length <= 500) },
     )
+    reason = confirmation.value.trim()
   } catch {
     return
   }
@@ -65,9 +81,12 @@ async function submit(action: DesignAssociationAction): Promise<void> {
   busy.value = true
   error.value = ''
   try {
-    const updated = await changeDesignAssociation(siteId, apUuid, action, expected, point)
+    const updated = await changeDesignAssociation(siteId, apUuid, action, expected, point, reason, replaced?.id)
     if (siteId === props.siteId && apUuid === props.ap.ap_uuid) {
       association.value = updated
+      if (point && updated.current?.point_id === point.point.id) point.association = updated.current
+      const former = points.value.find(item => item.point.id === expected?.point_id)
+      if (former && former.point.id !== updated.current?.point_id) former.association = null
       selected.value = ''
       emit('changed')
     }
@@ -86,6 +105,7 @@ async function submit(action: DesignAssociationAction): Promise<void> {
     <template v-else-if="association">
       <p>{{ pointName || t('railApDesign.association.none', '未关联设计点位') }}</p>
       <p v-if="currentPoint && formatRailDesignChainage(currentPoint)">{{ formatRailDesignChainage(currentPoint) }}</p>
+      <p>{{ t('railApDesign.track.actualMileage', '实际公里标') }} · {{ actualChainage || '—' }}</p>
       <p v-if="currentDesign?.physical_interval_label">{{ currentDesign.physical_interval_label }}</p>
       <p v-if="currentPoint?.distance_to_prev_m != null">
         {{ t('rail_ap_design.距上个 AP（m）', '距上个 AP（m）') }} {{ displayPreviousApDistance(currentPoint) }}
@@ -98,7 +118,7 @@ async function submit(action: DesignAssociationAction): Promise<void> {
         </el-select>
         <div class="design-association-actions">
           <el-button :disabled="!selected || busy" type="primary" @click="submit(current ? 'replace' : 'link')">
-            {{ current ? t('railApDesign.association.replace', labels.replace) : t('railApDesign.association.link', labels.link) }}
+            {{ selectedCandidate?.association ? t('railApDesign.association.replaceActual', '更换实际 AP') : current ? t('railApDesign.association.replace', labels.replace) : t('railApDesign.association.link', labels.link) }}
           </el-button>
           <el-button v-if="current" :disabled="busy" @click="submit('close')">{{ t('railApDesign.association.close', labels.close) }}</el-button>
           <el-button v-if="current" :disabled="busy" @click="submit('unlink')">{{ t('railApDesign.association.unlink', labels.unlink) }}</el-button>
@@ -108,6 +128,9 @@ async function submit(action: DesignAssociationAction): Promise<void> {
         <summary>{{ t('railApDesign.association.history', '设计关联历史') }}</summary>
         <ul><li v-for="(event, index) in association.history" :key="index">
           {{ t(`railApDesign.association.${event.action}`, labels[event.action]) }} · {{ event.created_at }}
+          <div v-if="event.actor || event.reason">{{ [event.actor, event.reason].filter(Boolean).join(' · ') }}</div>
+          <div>{{ [event.before?.ap_uuid, event.before?.point_id].filter(Boolean).join(' / ') || '—' }}
+            → {{ [event.after?.ap_uuid, event.after?.point_id, event.after?.status].filter(Boolean).join(' / ') || '—' }}</div>
         </li></ul>
       </details>
     </template>

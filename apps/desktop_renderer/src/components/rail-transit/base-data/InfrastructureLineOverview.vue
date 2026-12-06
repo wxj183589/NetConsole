@@ -3,8 +3,9 @@ import { computed } from 'vue'
 import { Guide, OfficeBuilding, Switch, Tickets } from '@element-plus/icons-vue'
 import type { Infrastructure } from '../../../api/railInfrastructure'
 import RailDualTrackMap from './RailDualTrackMap.vue'
+import OrganizationEngineeringMap from './OrganizationEngineeringMap.vue'
 
-const props = defineProps<{ snapshot: Infrastructure }>()
+const props = defineProps<{ siteId: string; snapshot: Infrastructure }>()
 const emit = defineEmits<{ station: [uid: string] }>()
 const stationCount = computed(() => props.snapshot.nodes.filter(node => node.kind === 'station').length)
 const centerCount = computed(() => props.snapshot.nodes.filter(node => ['cocc', 'bocc'].includes(node.kind)).length)
@@ -21,7 +22,9 @@ const associatedDevices = computed(() => new Set(props.snapshot.nodes.flatMap(no
       <article><el-icon><Guide /></el-icon><span>列车</span><strong>{{ trainCount }}</strong></article>
       <article><el-icon><Tickets /></el-icon><span>已归属设备</span><strong>{{ associatedDevices }}</strong></article>
     </div>
-    <RailDualTrackMap :nodes="snapshot.nodes" @station="emit('station', $event)" />
+    <OrganizationEngineeringMap :site-id="siteId" :nodes="snapshot.nodes" @station="emit('station', $event)">
+      <RailDualTrackMap :nodes="snapshot.nodes" @station="emit('station', $event)" />
+    </OrganizationEngineeringMap>
   </section>
 </template>
 

@@ -20,6 +20,7 @@ import RailApDesignPrintReport from '../../components/rail-transit/RailApDesignP
 import { compareRailDesignVersions } from '../../components/rail-transit/railApDesignVersionComparison'
 import RailApDesignEngineeringSummary from '../../components/rail-transit/RailApDesignEngineeringSummary.vue'
 import RailApDesignStationPaste from '../../components/rail-transit/RailApDesignStationPaste.vue'
+import { applyAutoAssociation, previewAutoAssociation, type AssociationPreview } from '../../components/rail-transit/railApDesignAutoAssociation'
 import {
   auxiliaryFields, boundaryFields, chainageFields, chainageSegmentFields, curveFields, designLabel as label, directionOptions,
   displayPreviousApDistance, drawingFields, engineeringPointFields, environmentFields, facilityFields, pointFields, regionFields, spacingFields, stationFields, variantFields,
@@ -62,6 +63,10 @@ const selectedPointId = ref('')
 const selectedFeature = shallowRef<RailDesignAxisFeature>()
 const drilldown = shallowRef<RailDesignStatisticRow>()
 const engineering = shallowRef<RailDesignEngineeringPreview>()
+const showEngineeringWarning = computed(() => Boolean(engineering.value?.code && engineering.value.code !== 'OK'
+  && engineering.value.message && !engineering.value.issues.some(issue =>
+    issue.code === 'SOURCE_CHAINAGE_REVIEW' && issue.message === engineering.value?.message)))
+const associationPreview = shallowRef<AssociationPreview>()
 const projectionError = ref('')
 const projectionMessage = ref('')
 const projectionFailed = ref(false)
@@ -81,7 +86,7 @@ const stationError = ref('')
 const notice = ref('')
 const loading = ref(false)
 const busy = ref(false)
-const mode = ref<'preview' | 'edit'>('edit')
+const mode = ref<'preview' | 'edit'>('preview')
 const modeChangeOpen = ref(false)
 const compareOpen = ref(false)
 const compareVersionId = ref('')
@@ -280,7 +285,7 @@ function setWorkspace(value: RailDesignWorkspace): void {
   const changedVersion = workspace.value?.version.id !== value.version.id
     || workspace.value?.version.status !== value.version.status
   if (changedVersion) {
-    mode.value = value.version.status === 'draft' && isFeatureEnabled(writeFeature) ? 'edit' : 'preview'
+    mode.value = 'preview'
     compareOpen.value = false
     compareController?.abort()
     reportScope.value = { kind: 'all' }
@@ -385,8 +390,21 @@ async function loadComparison(): Promise<void> {
 function updateData<Key extends keyof RailDesignData>(key: Key, value: RailDesignData[Key]): void {
   if (!draft.value || !editable.value) return
   draft.value = { ...draft.value, [key]: value }
+  associationPreview.value = undefined
   validation.value = []
   notice.value = ''
+}
+
+function inspectAutoAssociation(): void {
+  if (!editable.value || !draft.value || !engineering.value || projectionLoading.value || projectionFailed.value) return
+  associationPreview.value = previewAutoAssociation(draft.value, engineering.value)
+}
+
+function confirmAutoAssociation(): void {
+  if (!editable.value || !draft.value || !associationPreview.value) return
+  const updated = applyAutoAssociation(draft.value, associationPreview.value)
+  if (updated.some((point, index) => point !== draft.value?.points[index])) updateData('points', updated)
+  else associationPreview.value = undefined
 }
 
 function updateProject<Key extends keyof RailDesignProjectEngineering>(key: Key, value: RailDesignProjectEngineering[Key]): void {
@@ -560,7 +578,10 @@ async function createVersion(): Promise<void> {
   if (!target || !isFeatureEnabled(writeFeature) || !await mayLeave()) return
   await run(async () => {
     const value = await cloneRailDesignVersion(target)
-    if (target.siteId === siteId.value) setWorkspace(value)
+    if (target.siteId === siteId.value) {
+      setWorkspace(value)
+      mode.value = 'edit'
+    }
   })
 }
 
@@ -973,6 +994,7 @@ onBeforeRouteLeave(mayLeave)
           <template v-if="mode === 'edit' && workspace.version.status === 'draft' && isFeatureVisible(writeFeature)">
             <input ref="fileInput" type="file" accept=".xlsx" hidden @change="previewWorkbook">
             <el-button :disabled="!editable" @click="fileInput?.click()">{{ label('导入 Excel') }}</el-button>
+            <el-button :disabled="!editable || projectionLoading || projectionFailed || !engineering" @click="inspectAutoAssociation">自动关联</el-button>
             <el-button :disabled="!editable || dirty" @click="publishPreview">{{ label('发布预览') }}</el-button>
             <el-button type="primary" :disabled="!editable || !dirty" @click="saveDraft">{{ label('保存草稿') }}</el-button>
             <span v-if="dirty" class="design-dirty">{{ label('草稿有未保存的修改') }}</span>
@@ -984,23 +1006,42 @@ onBeforeRouteLeave(mayLeave)
           </template>
           <el-button :disabled="busy || dirty || hasActiveExportAction(exportAction)" :title="dirty ? label('请先保存草稿再导出') : undefined" @click="exportWorkbook">{{ label('导出 Excel') }}</el-button>
         </div>
-        <section v-if="sourceData" v-show="mode === 'preview'" class="design-preview-shell">
+        <section v-if="mode === 'edit' && associationPreview" class="design-association-review" aria-label="自动关联预览">
+          <strong>自动关联预览</strong>
+          <span>可匹配 {{ associationPreview.counts.matched }}</span>
+          <span>已有关联 {{ associationPreview.existing }}</span>
+          <span>已确认关联 {{ associationPreview.confirmed }}</span>
+          <span>待确认 {{ associationPreview.counts.pending }}</span>
+          <span>归属冲突 {{ associationPreview.counts.conflict }}</span>
+          <span>无工程里程 {{ associationPreview.counts.missing_mileage }}</span>
+          <span>未关联 AP {{ associationPreview.unlinked }}</span>
+          <span>人工保护 {{ associationPreview.counts.protected }}</span>
+          <el-button :disabled="!editable || !associationPreview.counts.matched" @click="confirmAutoAssociation">批量确认到草稿</el-button>
+          <el-button @click="associationPreview = undefined">关闭</el-button>
+          <details v-if="associationPreview.counts.conflict || associationPreview.counts.pending || associationPreview.counts.missing_mileage">
+            <summary>查看待处理点位</summary>
+            <ul><li v-for="row in associationPreview.rows.filter(item => ['conflict', 'pending', 'missing_mileage'].includes(item.reason))" :key="row.point.id">
+              {{ row.point.code }} · {{ row.reason === 'conflict' ? '归属与里程冲突' : row.reason === 'missing_mileage' ? '缺少工程里程' : '区间待确认' }}
+            </li></ul>
+          </details>
+        </section>
+        <section v-if="sourceData && projectionData" class="design-preview-shell" :class="{ 'is-editing': mode === 'edit' }">
           <header class="design-preview-meta">
-            <div><h3>{{ workspace.project.name }}</h3><span>{{ sourceData.project_engineering?.line_name || sourceData.rules.line_name }}</span></div>
+            <div><h3>{{ workspace.project.name }}</h3><span>{{ projectionData.project_engineering?.line_name || projectionData.rules.line_name }}</span></div>
             <span>{{ versionLabel }}</span>
             <span v-if="workspace.version.created_at">{{ label('版本创建时间') }} {{ new Date(workspace.version.created_at).toLocaleString() }}</span>
-            <span>{{ label('已保存版本') }} · {{ label('无未保存修改') }}</span>
+            <span>{{ mode === 'edit' ? label('设计草稿') : label('已保存版本') }} · {{ dirty ? label('存在未保存修改') : label('无未保存修改') }}</span>
             <span>{{ label('设计点位') }} {{ engineering?.engineering_summary?.point_total ?? counts.total }}</span>
             <span>{{ label('左线') }} {{ engineering?.statistics.left ?? counts.left }}</span>
             <span>{{ label('右线') }} {{ engineering?.statistics.right ?? counts.right }}</span>
-            <span>{{ label('车站') }} {{ sourceData.stations.length }}</span>
+            <span>{{ label('车站') }} {{ projectionData.stations.length }}</span>
           </header>
           <div v-if="projectionFailed" class="projection-warning" role="status">
             <span>{{ projectionMessage || label(projectionError === '405' ? '工程接口版本不匹配，请重新启动 NetConsole 后重试' : projectionError === '409' ? '设计版本已更新，请刷新' : '工程计算暂不可用') }} <small v-if="projectionError">HTTP {{ projectionError }}</small></span>
             <el-button @click="projectionError === '409' ? refreshDesign() : projectionAttempt++">{{ label('重试') }}</el-button>
           </div>
-          <div v-if="engineering?.code && engineering.code !== 'OK' && engineering.message" class="projection-warning" role="status">{{ engineering.message }}</div>
-          <RailApDesignConstructionPreview :key="workspace.project.id" :data="sourceData" :engineering="mode === 'preview' ? engineering : undefined"
+          <div v-if="showEngineeringWarning" class="projection-warning" role="status">{{ engineering?.message }}</div>
+          <RailApDesignConstructionPreview :key="workspace.project.id" :data="projectionData!" :engineering="engineering"
             :interval-labels="workspace.point_interval_labels" :project-name="workspace.project.name" :version-label="versionLabel"
             @scope="reportScope = $event" />
           <Teleport to="body">
@@ -1027,7 +1068,7 @@ onBeforeRouteLeave(mayLeave)
             <span>{{ projectionMessage || label('工程计算暂不可用') }} <small v-if="projectionError">HTTP {{ projectionError }}</small></span>
             <el-button size="small" @click="projectionAttempt++">{{ label('重试') }}</el-button>
           </div>
-          <div v-if="engineering?.code && engineering.code !== 'OK' && engineering.message && ['left', 'right', 'access', 'auxiliary', 'statistics'].includes(tab)" class="projection-warning" role="status">{{ engineering.message }}</div>
+          <div v-if="showEngineeringWarning && ['left', 'right', 'access', 'auxiliary', 'statistics'].includes(tab)" class="projection-warning" role="status">{{ engineering?.message }}</div>
           <template v-if="tab === 'project'">
             <div class="design-form">
               <label>{{ label('项目名称') }} <output>{{ workspace.project.name }}</output></label>
@@ -1043,24 +1084,13 @@ onBeforeRouteLeave(mayLeave)
                 {{ label(lineSide === 'left' ? '左线 · 设计范围' : '右线 · 设计范围') }}
                 <output>{{ draft[lineSide].low_endpoint_name || '—' }} → {{ draft[lineSide].high_endpoint_name || '—' }}</output>
               </label>
-              <el-button @click="navigate('cad')">{{ label('录入设计基准') }}</el-button>
+              <el-button @click="navigate('cad')">{{ label('录入工程里程基准') }}</el-button>
             </div>
             <RailApDesignRecordTable table-id="ap-design-cad-drawings" :title="label('CAD 图纸资料')"
               :rows="projectEngineering.drawings || []" :fields="drawingFields()" :editable="editable"
               :new-row="drawingRow" @change="updateProject('drawings', $event)" />
           </template>
           <template v-else-if="tab === 'cad'">
-            <section class="design-cad-origin">
-              <h3>{{ label('CAD 起点平面坐标') }}</h3>
-              <div class="design-form">
-                <label>X <input type="number" step="any" :value="projectEngineering.cad_origin?.x" :readonly="!editable" @input="updateCad('x', editNumber($event))"></label>
-                <label>Y <input type="number" step="any" :value="projectEngineering.cad_origin?.y" :readonly="!editable" @input="updateCad('y', editNumber($event))"></label>
-                <label>{{ label('坐标单位') }} <input :value="projectEngineering.cad_origin?.unit" :readonly="!editable"
-                  @input="updateCad('unit', ($event.target as HTMLInputElement).value)"></label>
-                <label>{{ label('坐标系') }} <input :value="projectEngineering.cad_origin?.crs" :readonly="!editable"
-                  @input="updateCad('crs', ($event.target as HTMLInputElement).value)"></label>
-              </div>
-            </section>
             <section v-for="lineSide in (['left', 'right'] as const)" :key="lineSide" class="design-cad-origin">
               <h3>{{ label(lineSide === 'left' ? '左线工程里程基准' : '右线工程里程基准') }}</h3>
               <div class="design-form">
@@ -1100,10 +1130,6 @@ onBeforeRouteLeave(mayLeave)
               </dl>
             </section>
             <div class="design-form">
-              <label>
-                {{ label('所属线路') }}
-                <input :value="draft.rules.line_name" :readonly="!editable" @input="updateData('rules', { ...draft.rules, line_name: ($event.target as HTMLInputElement).value })">
-              </label>
               <label>
                 {{ label('工程分期') }}
                 <input :value="draft.rules.phase" :readonly="!editable" @input="updateData('rules', { ...draft.rules, phase: ($event.target as HTMLInputElement).value })">
@@ -1181,12 +1207,6 @@ onBeforeRouteLeave(mayLeave)
             <RailApDesignRecordTable v-if="conditions" :key="`${side}-curves`" :table-id="`ap-design-${side}-curves`" :title="label('曲线')"
               :rows="alignment.curves" :fields="conditionCurveFields" :batch-fields="batchCurveFields" :editable="editable"
               :new-row="() => ({ start_m: 0, end_m: 0, radius_m: 0 })" @change="updateAlignment('curves', $event)" />
-            <RailApDesignRecordTable v-if="conditions" :key="`${side}-environments`" :table-id="`ap-design-${side}-environments`" :title="label('环境区段')"
-              :rows="alignment.environments" :fields="environmentFields(side, alignment.chainage_prefix)" :editable="editable"
-              :new-row="() => ({ start_m: 0, end_m: 0, environment: '' })" @change="updateAlignment('environments', $event)" />
-            <RailApDesignRecordTable v-if="conditions" :key="`${side}-boundaries`" :table-id="`ap-design-${side}-boundaries`" :title="label('归属车站分界')"
-              :rows="alignment.ownership_boundaries" :fields="boundaryFields(stations, side, alignment.chainage_prefix)" :editable="editable"
-              :new-row="() => ({ from_station_id: '', to_station_id: '', mileage_m: 0 })" @change="updateAlignment('ownership_boundaries', $event)" />
           </template>
           <template v-else-if="tab === 'chainages'">
             <label class="design-auxiliary-select">{{ label('所属线路') }}
@@ -1376,7 +1396,7 @@ onBeforeRouteLeave(mayLeave)
       @apply="updateData('stations', $event)" />
     <el-dialog v-model="curvePasteOpen" :title="label('批量粘贴曲线资料')" width="min(900px, 94vw)">
       <label class="design-curve-paste">
-        <span>{{ label('按列粘贴：编号、起点米数、终点米数、半径、方向、长度、备注。') }}</span>
+        <span>{{ label('按列粘贴：起点米数、终点米数、半径、方向、长度、缓和曲线长度、备注。旧版含编号的资料仍可导入。') }}</span>
         <textarea v-model="curvePasteText" rows="8"></textarea>
       </label>
       <p v-if="checkedCurvePaste && !curvePaste.issues.length" role="status">{{ label('可应用的曲线') }} {{ curvePaste.rows.length }}</p>
@@ -1387,7 +1407,8 @@ onBeforeRouteLeave(mayLeave)
           @click="applyCurvePaste">{{ label('应用到草稿') }}</el-button>
       </template>
     </el-dialog>
-    <el-dialog :model-value="Boolean(drilldown)" :title="drilldown?.name" width="min(1100px, 94vw)" @update:model-value="drilldown = undefined">
+    <el-dialog :model-value="Boolean(drilldown)" :title="drilldown?.name" width="min(88vw, 1800px)" top="min(9vh, 60px)"
+      class="ap-design-point-dialog" @update:model-value="drilldown = undefined">
       <template v-if="drilldown">
         <div v-if="drilldown.length_m != null || drilldown.pending != null" class="design-metrics">
           <span>{{ label('线路长度（m）') }} <strong>{{ drilldown.length_m ?? '—' }}</strong></span>
@@ -1399,7 +1420,7 @@ onBeforeRouteLeave(mayLeave)
         </div>
         <RailApDesignRecordTable table-id="ap-design-statistic-drilldown" :title="label('AP 点位')"
           :rows="drilledPoints" :fields="engineeringPointFields(stations, false, organizationIntervals, intervalLabel)"
-          :editable="false" @select="inspectPoint($event); drilldown = undefined" />
+          :editable="false" max-height="min(62vh, 760px)" @select="inspectPoint($event); drilldown = undefined" />
       </template>
     </el-dialog>
     <el-dialog v-model="createOpen" :title="label('新建项目')" width="min(440px, 90vw)">
@@ -1473,11 +1494,19 @@ onBeforeRouteLeave(mayLeave)
 .design-source dd { margin: 0; overflow-wrap: anywhere; }
 .design-source-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 12px; padding-top: 6px; max-height: 85px; overflow: auto; }
 .design-toolbar { padding: 8px 0; }
+.design-association-review { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 14px; padding: 9px 12px; border: 1px solid var(--nc-border); border-radius: 6px; background: var(--nc-bg-panel); font-size: 12px; }
+.design-association-review details { flex-basis: 100%; }
+.design-association-review ul { max-height: 160px; overflow: auto; margin: 6px 0 0; padding-left: 22px; }
 .design-modes { display: flex; padding: 2px; gap: 2px; border: 1px solid var(--nc-border); border-radius: 6px; }
 .design-modes button { border: 0; border-radius: 4px; padding: 5px 10px; background: transparent; color: var(--nc-text-primary); cursor: pointer; }
 .design-modes button[aria-pressed='true'] { background: var(--el-color-primary-light-9); color: var(--el-color-primary); font-weight: 600; }
 .design-modes button:disabled { opacity: .5; cursor: default; }
 .design-preview-shell { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow: auto; gap: 9px; }
+.design-preview-shell.is-editing { flex: 2 1 0; }
+.design-preview-shell.is-editing + .engineering-workbench { flex: 1 1 0; }
+:global(.ap-design-point-dialog.el-dialog) { display: flex; flex-direction: column; max-width: calc(100vw - 24px); max-height: min(82vh, 1000px); }
+:global(.ap-design-point-dialog .el-dialog__header) { flex: none; }
+:global(.ap-design-point-dialog .el-dialog__body) { min-height: 0; overflow: auto; }
 .design-preview-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; padding: 9px 12px; border: 1px solid var(--nc-border); border-radius: 6px; }
 .design-preview-meta h3 { margin: 0; font-size: 15px; }
 .design-preview-meta span { font-size: 12px; color: var(--nc-text-secondary); }

@@ -26,6 +26,12 @@ describe('AP design station paste', () => {
 })
 
 describe('AP design curve paste', () => {
+  it('accepts current curve rows without a curve number', () => {
+    expect(prepareCurvePaste('12.125\t25.25\t300\t右偏\t14.3\t5\t原图').rows).toEqual([
+      { start_m: 12.125, end_m: 25.25, radius_m: 300, curve_direction: 'right',
+        length_m: 14.3, transition_length_m: 5, remark: '原图' },
+    ])
+  })
   it('preserves reported lengths, never derives a missing length, and reports malformed rows', () => {
     const result = prepareCurvePaste('曲一\t12.125\t25.25\t300\t右偏\t14.3\t原图\n曲二\t25.25\t40\t400\t左偏\n坏行\t0\t50\t-300')
     expect(result.issues).toEqual([3])

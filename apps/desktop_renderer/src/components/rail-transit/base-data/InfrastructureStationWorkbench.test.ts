@@ -136,7 +136,7 @@ describe('Infrastructure station workbench', () => {
     }), 'preview')
     expect(api.changeApAssignments).toHaveBeenNthCalledWith(2, 'demo', expect.any(Object), 'apply')
     expect(messageBoxConfirm).toHaveBeenCalledWith(
-      expect.stringContaining('物理交换机和端口不会改变'),
+      expect.stringContaining('FIT-AP-01：区间 / 上行 / A-B 上行区间 → 区间 / 上行 / A-B 上行区间'),
       '归属变更预览',
       expect.any(Object),
     )
@@ -163,7 +163,7 @@ describe('Infrastructure station workbench', () => {
     button('刷新').click()
     await flushPromises()
     expect(wrapper.find('.overview-view').exists()).toBe(true)
-    expect(api.getStationWorkspace).toHaveBeenLastCalledWith('demo', 'station-a', expect.any(AbortSignal), false)
+    expect(api.getStationWorkspace).toHaveBeenLastCalledWith('demo', 'station-a', expect.any(AbortSignal), true)
 
     await wrapper.setProps({ node: { ...station, uid: 'station-b', name: '车站B' } })
     await flushPromises()

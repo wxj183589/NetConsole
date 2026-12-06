@@ -61,7 +61,8 @@ def _aux_projection(line, points):
     if start is None or end is None or end <= start or (length is not None and abs(end - start - length) > 1e-6):
         return None
     return {
-        "start_m": start, "end_m": end, "length_m": end - start, "direction": "not_applicable",
+        "start_m": start, "end_m": end, "length_m": end - start,
+        "direction": line.get("direction") if line.get("direction") in {"up", "down"} else "not_applicable",
         "anchors": [{
             "id": bound, "name": line.get(f"{bound}_name") or "线路端点", "kind": "endpoint",
             "mileage_m": mileage, "position_m": mileage - start,
@@ -92,6 +93,97 @@ def _source_tracks(line, points):
         projection = _aux_projection(track, selected)
         if projection and len(projection["points"]) == len(selected):
             yield track, projection
+
+
+def _connected_auxiliary_tracks(lines, data, axes, issues, points_by_line):
+    """Project only explicitly documented turnout positions onto the mainline axes."""
+    result = []
+    for line in lines:
+        if line.get("active") is False or line.get("type") not in {"stabling", "turnback", "other"}:
+            continue
+        side = line.get("start_connection_side")
+        start = _numeric(line.get("start_m"))
+        end = _numeric(line.get("end_m"))
+        turnout = _numeric(line.get("start_connection_m"))
+        mode = line.get("connection_mode")
+        if side not in axes or mode not in {"single", "double"} or start is None or end is None or turnout is None:
+            continue
+        if line.get("type") == "turnback" and mode != "double":
+            continue
+        if (line.get("positioning") != "chainage" or not line.get("chainage_prefix")
+                or line.get("chainage_prefix") != data[side].get("chainage_prefix")):
+            continue
+        end_side = line.get("end_connection_side")
+        end_turnout = _numeric(line.get("end_connection_m"))
+        if mode == "double" and (end_side not in axes or end_turnout is None):
+            continue
+        if mode == "double" and line["chainage_prefix"] != data[end_side].get("chainage_prefix"):
+            continue
+        try:
+            first = axes[side].coordinate(start, None, "辅助线路起点")
+            last = axes[side].coordinate(end, None, "辅助线路终点")
+            first_turnout = axes[side].coordinate(turnout, None, "起点接轨公里标")
+            last_turnout = (axes[end_side].coordinate(end_turnout, None, "终点接轨公里标")
+                            if mode == "double" else None)
+        except DesignInputError as error:
+            issues.append({"code": error.code, "auxiliary_id": line["id"], "message": str(error)})
+            continue
+        if last <= first:
+            issues.append({"code": "AUX_TRACK_ORDER", "auxiliary_id": line["id"],
+                           "message": f'{line.get("name", "辅助线路")}的工程起止里程顺序待核查'})
+            continue
+        mapped_points = []
+        for point in points_by_line.get(line["id"], []):
+            mileage = _numeric(point.get("mileage_m"))
+            if mileage is None or not start <= mileage <= end:
+                continue
+            try:
+                mapped_points.append({"id": point["id"], "position_m": axes[side].coordinate(
+                    mileage, point.get("chainage_segment"), "辅助线路 AP")})
+            except DesignInputError as error:
+                issues.append({"code": error.code, "auxiliary_id": line["id"], "point_id": point["id"],
+                               "message": str(error)})
+        result.append({"id": line["id"], "name": line.get("name", ""), "type": line["type"],
+                       "start_side": side, "end_side": end_side if last_turnout is not None else None,
+                       "start_m": start, "end_m": end, "start_position_m": first, "end_position_m": last,
+                       "start_connection_position_m": first_turnout,
+                       "end_connection_position_m": last_turnout, "points": mapped_points})
+    return result
+
+
+def _observed_stabling_tracks(source_tracks, data, axes, points_by_line):
+    """Place workbook AP spans on their mainline axis without inventing turnout endpoints."""
+    result = []
+    for track in source_tracks:
+        side = track.get("side")
+        if track.get("type") != "stabling" or side not in axes or not track.get("station_id"):
+            continue
+        prefix = track.get("chainage_prefix")
+        main_prefix = data[side].get("chainage_prefix") or ("ZDK" if side == "left" else "YDK")
+        if prefix and prefix != main_prefix:
+            continue
+        selected = {point["id"]: point for point in points_by_line[track["parent_id"]]
+                    if point.get("side") == side and point.get("owner_station_id") == track["station_id"]}
+        if not track.get("point_ids") or any(uid not in selected for uid in track["point_ids"]):
+            continue
+        axis = axes[side]
+        try:
+            mapped = [{"id": uid, "position_m": axis.coordinate(
+                selected[uid]["mileage_m"], selected[uid].get("chainage_segment"), "存车线 AP")}
+                for uid in track["point_ids"]]
+        except DesignInputError:
+            continue
+        positions = [item["position_m"] for item in mapped]
+        if len(positions) < 2 or max(positions) <= min(positions):
+            continue
+        result.append({
+            "id": track["id"], "name": track["name"], "type": "stabling",
+            "station_id": track["station_id"], "bounds_source": "observed_points",
+            "start_side": side, "start_m": track["start_m"], "end_m": track["end_m"],
+            "start_position_m": min(positions), "end_position_m": max(positions),
+            "points": mapped,
+        })
+    return result
 
 
 def _preview_geometry(data, side, scope):
@@ -174,8 +266,77 @@ def _spacing_evidence(mapped, source, rules, reverse=False, design_ranges=None):
     return result
 
 
-def engineering_preview(data, scope, point_interval_labels=None):
+def _ownership_segments(data, side, axis, anchors, intervals):
+    """Use explicit ownership boundaries; leave undocumented interstation ownership pending."""
+    stations = {row["id"]: row for row in data.get("stations", [])}
+    boundaries = {}
+    for row in data[side].get("ownership_boundaries", []):
+        pair = (row.get("from_station_id"), row.get("to_station_id"))
+        try:
+            boundaries[pair] = axis.coordinate(row.get("mileage_m"), row.get("segment"), "工程归属分界")
+        except DesignInputError:
+            continue
+    result = []
+    for interval in intervals:
+        low, high = interval["start_m"], interval["end_m"]
+        left, right = interval["lower_id"], interval["higher_id"]
+        if left in stations and right in stations:
+            boundary = boundaries.get((left, right))
+            if boundary is not None and low < boundary < high:
+                result.extend((
+                    {"start_m": low, "end_m": boundary, "owner_station_id": left, "source": "explicit"},
+                    {"start_m": boundary, "end_m": high, "owner_station_id": right, "source": "explicit"},
+                ))
+            else:
+                result.append({"start_m": low, "end_m": high, "owner_station_id": "", "source": "pending"})
+        else:
+            owner = left if left in stations else right if right in stations else ""
+            result.append({"start_m": low, "end_m": high, "owner_station_id": owner,
+                           "source": "terminal_adjacent" if owner else "pending"})
+    tones = {anchor["id"]: "orange" if index % 2 else "green"
+             for index, anchor in enumerate(row for row in anchors if row["kind"] == "station")}
+    return [{**row, "tone": tones.get(row["owner_station_id"], "pending")} for row in result]
+
+
+def _split_curve_ranges(ranges, intervals):
+    """Split visual curve spans at interval edges, retaining their original source identity."""
+    result = []
+    for row in ranges:
+        if row["kind"] != "curve":
+            result.append(row)
+            continue
+        cuts = sorted({row["start_m"], row["end_m"], *(
+            edge for interval in intervals for edge in (interval["start_m"], interval["end_m"])
+            if row["start_m"] < edge < row["end_m"]
+        )})
+        result.extend({**row, "id": f'{row["id"]}:{index}', "source_id": row["id"],
+                       "start_m": start, "end_m": end}
+                      for index, (start, end) in enumerate(zip(cuts, cuts[1:])))
+    return result
+
+
+def _observed_owner_ranges(mapped, source, anchors):
+    """Shade only observed AP spans; never treat them as station boundaries."""
+    tones = {anchor["id"]: "orange" if index % 2 else "green"
+             for index, anchor in enumerate(row for row in anchors if row["kind"] == "station")}
+    ordered = sorted((row["position_m"], source[row["id"]].get("owner_station_id") or "")
+                     for row in mapped if row["id"] in source)
+    runs = []
+    for position, owner in ordered:
+        if not owner:
+            continue
+        if runs and runs[-1][0] == owner:
+            runs[-1][2] = position
+        else:
+            runs.append([owner, position, position])
+    return [{"start_m": start, "end_m": end, "owner_station_id": owner,
+             "source": "observed_points", "tone": tones.get(owner, "pending")}
+            for owner, start, end in runs if end > start]
+
+
+def engineering_preview(data, scope, point_interval_labels=None, *, actual_aps=()):
     issues, alignments = [], {}
+    axes_by_side = {}
     interval_names, interval_ids = {}, {}
     spacing = {}
     links_by_station = defaultdict(list)
@@ -192,6 +353,7 @@ def engineering_preview(data, scope, point_interval_labels=None):
         except (DesignInputError, KeyError, TypeError) as error:
             issues.append({"side": side, "code": getattr(error, "code", "DESIGN_GEOMETRY"), "message": str(error)})
             continue
+        axes_by_side[side] = axis
         for correction in omissions:
             issues.append({
                 "side": side, "code": "SOURCE_CHAINAGE_REVIEW", "severity": "warning",
@@ -210,7 +372,8 @@ def engineering_preview(data, scope, point_interval_labels=None):
                 ranges.extend({
                     "id": f"{side}:{kind}:{index}", "kind": kind, "start_m": low, "end_m": high,
                     "label": f"R {label:g} m" if kind == "curve" else str(label or ""),
-                } for index, (low, high, label) in enumerate(rows))
+                    "source_start_m": source_row.get("start_m"), "source_end_m": source_row.get("end_m"),
+                } for index, ((low, high, label), source_row) in enumerate(zip(rows, data[side].get(field, []))))
             except DesignInputError as error:
                 issues.append({"side": side, "code": error.code, "message": str(error)})
         mapped = []
@@ -225,7 +388,7 @@ def engineering_preview(data, scope, point_interval_labels=None):
             interval = interval_at(intervals, position)
             identifier = point.get("interval_id")
             if interval and point.get("interval_source") != "unassigned_manual" and (
-                not identifier or point.get("interval_source") in {"design_geometry", "workbook_station_chainage"}
+                not identifier or point.get("interval_source") == "design_geometry"
             ):
                 identifier = interval["id"]
             identifier = identifier or ""
@@ -233,18 +396,20 @@ def engineering_preview(data, scope, point_interval_labels=None):
             interval_ids[point["id"]] = identifier
             if interval and interval["id"] == identifier:
                 interval_names[identifier] = interval["name"]
+        source = {point["id"]: point for point in data["points"] if point.get("side") == side}
+        ownership_segments = _ownership_segments(data, side, axis, anchors, intervals)
         alignments[side] = {
             "start_m": data[side]["start_m"], "end_m": data[side]["end_m"], "length_m": axis.end,
             "direction": data[side]["direction"], "anchors": anchors, "intervals": intervals, "points": mapped,
             "coordinate_basis": "source_with_unresolved_chainage" if omissions else "engineering_chainage",
-            "ranges": ranges,
+            "ranges": _split_curve_ranges(ranges, intervals),
+            "ownership_segments": [*ownership_segments, *_observed_owner_ranges(mapped, source, anchors)],
             "auxiliary_links": [
                 {"station_id": anchor["id"], "name": anchor["name"], "position_m": anchor["position_m"],
                  "lines": links_by_station[anchor["id"]]}
                 for anchor in anchors if anchor["id"] in links_by_station
             ],
         }
-        source = {point["id"]: point for point in data["points"] if point.get("side") == side}
         spacing.update(_spacing_evidence(
             mapped, source, data["rules"], data[side]["direction"] == "down",
             (design_ranges["curve"], design_ranges["environment"]),
@@ -328,6 +493,10 @@ def engineering_preview(data, scope, point_interval_labels=None):
                           {uid: row.get("name", "") for uid, row in regions.items()}),
         by_auxiliary=auxiliary, by_line=main_lines,
     )
+    connected_auxiliary_tracks = [
+        *_connected_auxiliary_tracks(data.get("auxiliary", []), data, axes_by_side, issues, by_line),
+        *_observed_stabling_tracks(source_tracks, data, axes_by_side, by_line),
+    ]
     placed = {
         row["id"] for projection in (*alignments.values(), *aux_alignments.values())
         for row in projection["points"]
@@ -341,11 +510,34 @@ def engineering_preview(data, scope, point_interval_labels=None):
         code = "AP_DESIGN_ENGINEERING_REVIEW"
     else:
         code = "OK"
+    actual_positions = {}
+    for ap in actual_aps:
+        if not ap.ap_uuid or not ap.mileage or not ap.mileage.valid or not ap.assignment:
+            continue
+        if ap.assignment.area_type != "section" or ap.station_affiliation_status != "confirmed":
+            continue
+        sides = [
+            side for side, alignment in alignments.items()
+            if alignment["direction"] == ap.assignment.direction
+            and alignment["coordinate_basis"] == "engineering_chainage"
+            and (not ap.mileage.line_type
+                 or ap.mileage.line_type.upper() == str(data[side].get("chainage_prefix") or "").upper())
+        ]
+        if len(sides) != 1:
+            continue
+        side = sides[0]
+        try:
+            position = axes_by_side[side].coordinate(ap.mileage.meters, None, "实际 AP 工程公里标")
+        except DesignInputError:
+            continue
+        actual_positions[ap.ap_uuid] = {"side": side, "position_m": position}
     return {
         "success": bool(alignments or aux_alignments) and not missing,
         "code": code,
         "message": issues[0]["message"] if issues else (f"{missing} 个 AP 尚不能定位" if missing else ""),
         "issues": issues, "alignments": alignments, "aux_alignments": aux_alignments, "statistics": statistic,
         "source_auxiliary_tracks": source_tracks,
+        "connected_auxiliary_tracks": connected_auxiliary_tracks,
         "engineering_summary": engineering_quantity_summary(data, alignments), "point_spacing": spacing,
+        "actual_positions": actual_positions,
     }
