@@ -62,9 +62,9 @@ describe('AP construction drawing preview', () => {
   it('crops the engineering axis to the selected interval and uses read-only point details', async () => {
     const wrapper = mount(Preview, { props: { data, engineering, projectName: '工程', versionLabel: 'V1' } })
     const axis = wrapper.get('.preview-viewport > .engineering-axis')
-    expect(axis.attributes('style')).toContain('1002px')
+    expect(axis.attributes('style')).toContain('2402px')
     await wrapper.findAll('button').find(button => button.text() === '放大')!.trigger('click')
-    expect(axis.attributes('style')).toContain('1252px')
+    expect(axis.attributes('style')).toContain('3002px')
     await wrapper.get('[data-axis-anchor="station"]').trigger('click')
     expect(wrapper.get('.preview-properties').text()).toContain('相邻区间')
     const marker = wrapper.get('[data-point-id="one"]')
@@ -81,6 +81,40 @@ describe('AP construction drawing preview', () => {
     expect(wrapper.get('.preview-properties').text()).toContain('原表')
     await wrapper.get('input[type=checkbox]:nth-child(1)').setValue(false)
     expect(wrapper.find('[data-point-id=one]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('focuses a station and its neighboring intervals without changing projected positions', async () => {
+    const focusedData = { ...data, stations: [
+      { id: 'a', code: '1', name: '甲站', platform_length_m: 100 },
+      { id: 'b', code: '2', name: '乙站', platform_length_m: 100 },
+      { id: 'c', code: '3', name: '丙站', platform_length_m: 100 },
+      { id: 'd', code: '4', name: '丁站', platform_length_m: 100 },
+    ] }
+    const focusedEngineering = { ...engineering, alignments: { left: {
+      ...engineering.alignments.left!, length_m: 800, end_m: 800,
+      anchors: [100, 300, 500, 700].map((position_m, index) => ({
+        id: ['a', 'b', 'c', 'd'][index]!, name: ['甲站', '乙站', '丙站', '丁站'][index]!,
+        kind: 'station' as const, mileage_m: position_m, position_m,
+      })),
+      intervals: [
+        { ...interval, start_m: 100, end_m: 300 },
+        { ...interval, id: 'bc', name: '乙—丙', from_id: 'b', to_id: 'c', start_m: 300, end_m: 500 },
+        { ...interval, id: 'cd', name: '丙—丁', from_id: 'c', to_id: 'd', start_m: 500, end_m: 700 },
+      ],
+      points: [{ id: 'one', position_m: 150, interval_id: 'ab' }],
+    } } }
+    const wrapper = mount(Preview, { props: { data: focusedData, engineering: focusedEngineering } })
+    await wrapper.get('.preview-filters select').setValue('b')
+    const axis = wrapper.get('.preview-viewport > .engineering-axis')
+    expect(wrapper.get('.preview-viewport').classes()).toContain('station-focus')
+    expect(axis.findAll('[data-axis-anchor=station]').map(item => item.attributes('aria-label'))).toEqual(['甲站', '乙站', '丙站'])
+    expect(axis.findAll('[data-axis-interval]').map(item => item.attributes('data-axis-interval'))).toEqual(['ab', 'bc'])
+    expect(axis.get('[data-point-id=one]').attributes('style')).toContain('14.75%')
+    expect(axis.get('.axis-anchor.is-focused').attributes('aria-label')).toBe('乙站')
+    await wrapper.get('.preview-filters select').setValue('')
+    expect(wrapper.get('.preview-viewport').classes()).not.toContain('station-focus')
+    expect(axis.findAll('[data-axis-anchor=station]')).toHaveLength(4)
     wrapper.unmount()
   })
 

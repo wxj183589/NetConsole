@@ -11,6 +11,8 @@ const props = defineProps<{
   projection?: RailDesignAxisProjection | null
   points: readonly RailDesignPoint[]
   selectedId?: string
+  focusedStationId?: string
+  readable?: boolean
   viewportWidth?: number
   sharedViewport?: boolean
   showStationLabels?: boolean
@@ -66,7 +68,7 @@ function spanStyle(start: number, end: number) {
 </script>
 
 <template>
-  <section class="engineering-axis" :class="{ 'has-projection': projection && projection.length_m > 0 }"
+  <section class="engineering-axis" :class="{ 'has-projection': projection && projection.length_m > 0, 'is-readable': readable }"
     :style="sharedViewport && projection ? { minWidth: `${displayWidth + 2}px` } : undefined" :aria-label="label('工程线路示意')">
     <header>
       <h3>{{ label('工程线路示意') }}</h3>
@@ -92,6 +94,7 @@ function spanStyle(start: number, end: number) {
           :class="{
             'axis-anchor-edge-start': edgeEndpointLabels && anchor.kind === 'endpoint' && anchor.position_m === 0,
             'axis-anchor-edge-end': edgeEndpointLabels && anchor.kind === 'endpoint' && anchor.position_m === projection.length_m,
+            'is-focused': anchor.id === focusedStationId,
           }"
           :data-axis-anchor="anchor.kind" :style="{ left: percentage(anchor.position_m) }"
           :aria-label="anchor.name"
@@ -155,4 +158,22 @@ button:focus-visible { z-index: 3; outline: 2px solid var(--el-color-primary); }
 .axis-range { top: 143px; min-width: 6px; border-radius: 3px; background: var(--el-color-primary-light-9); }
 .axis-range[data-axis-range='environment'] { top: 161px; background: var(--el-color-success-light-9); }
 .axis-range[data-axis-range='chainage'] { top: 179px; background: var(--el-color-warning-light-9); }
+.engineering-axis.is-readable.has-projection { min-height: 292px; }
+.is-readable .engineering-axis-canvas { min-height: 252px; }
+.is-readable .axis-line { top: 101px; border-top-width: 3px; }
+.is-readable .axis-anchor { top: 43px; font-size: 13px; }
+.is-readable .axis-anchor::after { top: 54px; width: 9px; height: 9px; left: calc(50% - 4px); }
+.is-readable .axis-anchor-edge-start, .is-readable .axis-anchor-edge-end { top: 32px; min-height: 65px; }
+.is-readable .axis-anchor-edge-start::after, .is-readable .axis-anchor-edge-end::after { top: 63px; }
+.is-readable .axis-anchor.is-focused { color: var(--el-color-primary); font-size: 16px; font-weight: 700; }
+.is-readable .axis-anchor.is-focused::after { width: 14px; height: 14px; left: calc(50% - 7px); top: 51px; box-shadow: 0 0 0 4px var(--el-color-primary-light-9); }
+.is-readable .axis-point { top: 101px; height: 84px; }
+.is-readable .axis-point::before { top: -3px; width: 7px; height: 7px; }
+.is-readable .axis-point span { font-size: 12px; }
+.is-readable .axis-point .axis-point-chainage { font-size: 11px; }
+.is-readable .axis-interval, .is-readable .axis-range { font-size: 13px; }
+.is-readable .axis-interval { top: 16px; }
+.is-readable .axis-range { top: 193px; }
+.is-readable .axis-range[data-axis-range='environment'] { top: 215px; }
+.is-readable .axis-range[data-axis-range='chainage'] { top: 237px; }
 </style>

@@ -68,8 +68,12 @@ function typeOf(point: RailDesignPoint): 'mainline' | 'stabling' | 'turnback' | 
 function matchingPoint(point: RailDesignPoint): boolean {
   const type = typeOf(point)
   const line = lineById.value.get(point.auxiliary_id || '')
+  const projection = point.side === 'shared' ? undefined : props.engineering?.alignments[point.side]
+  const focus = projection && focusRange(projection)
+  const position = projection?.points.find(item => item.id === point.id)?.position_m
+  const inFocus = focus && position != null && position >= focus.start && position <= focus.end
   return displayMode.value !== 'conditions' && layers.points && point.active !== false && (type === 'mainline' ? point.side !== 'shared' && layers[point.side] : layers[type])
-    && (!filters.station || point.owner_station_id === filters.station || line?.station_id === filters.station)
+    && (!filters.station || (type === 'mainline' ? Boolean(inFocus) : line?.station_id === filters.station))
     && (!filters.interval || pointInterval(point) === filters.interval)
     && (!filters.direction || point.direction === filters.direction)
     && (!filters.type || type === filters.type)
@@ -81,7 +85,11 @@ const visibleIds = computed(() => new Set(points.value.map(point => point.id)))
 const spacing = computed(() => Object.fromEntries(points.value.map(point => [
   point.id, displayPreviousApDistance(point) || String(props.engineering?.point_spacing?.[point.id]?.distance_m ?? ''),
 ])))
-const axisWidth = computed(() => zoom.value === 0 ? 0 : Math.round(Math.max(1000, Math.min(7800, 100 + points.value.length * 15)) * zoom.value))
+const focusMode = computed(() => Boolean(filters.station) && !filters.interval)
+const defaultWidth = computed(() => focusMode.value
+  ? Math.max(2200, Math.min(7800, 400 + points.value.length * 60))
+  : Math.max(2400, Math.min(9000, 400 + points.value.length * 36)))
+const axisWidth = computed(() => zoom.value === 0 ? 0 : Math.round(defaultWidth.value * zoom.value))
 const matchingAuxiliary = computed(() => props.data.auxiliary.filter(line => {
   const type = line.type === 'stabling' || line.type === 'turnback' ? line.type : accessLineTypes.has(line.type) ? 'access' : 'auxiliary'
   return displayMode.value !== 'conditions' && layers[type] && (!filters.type || filters.type === type) && (!filters.region || filters.region === line.region_id)
@@ -106,18 +114,30 @@ function axis(projection?: RailDesignAxisProjection | null): RailDesignAxisProje
   if (!projection) return
   const interval = projection.intervals.find(item => item.id === filters.interval)
   if (filters.interval && !interval) return
-  const start = interval?.start_m ?? 0
-  const end = interval?.end_m ?? projection.length_m
+  const focus = focusRange(projection)
+  const start = interval?.start_m ?? focus?.start ?? 0
+  const end = interval?.end_m ?? focus?.end ?? projection.length_m
   return {
     ...projection, length_m: end - start,
     anchors: projection.anchors.filter(item => (!layers.stations ? item.kind === 'endpoint' : true)
       && item.position_m >= start && item.position_m <= end).map(item => ({ ...item, position_m: item.position_m - start })),
     points: projection.points.filter(item => visibleIds.value.has(item.id)
       && item.position_m >= start && item.position_m <= end).map(item => ({ ...item, position_m: item.position_m - start })),
-    intervals: projection.intervals.filter(item => !interval || item.id === interval.id)
-      .map(item => ({ ...item, start_m: item.start_m - start, end_m: item.end_m - start })),
+    intervals: projection.intervals.filter(item => (interval ? item.id === interval.id : item.start_m < end && item.end_m > start))
+      .map(item => ({ ...item, start_m: Math.max(start, item.start_m) - start, end_m: Math.min(end, item.end_m) - start })),
     ranges: projection.ranges.filter(item => layers[item.kind] && item.start_m < end && item.end_m > start)
       .map(item => ({ ...item, start_m: Math.max(start, item.start_m) - start, end_m: Math.min(end, item.end_m) - start })),
+  }
+}
+
+function focusRange(projection: RailDesignAxisProjection): { start: number; end: number } | undefined {
+  if (!focusMode.value) return
+  const anchors = projection.anchors.filter(item => item.kind === 'station').sort((a, b) => a.position_m - b.position_m)
+  const index = anchors.findIndex(item => item.id === filters.station)
+  if (index < 0) return
+  return {
+    start: index ? anchors[index - 1]!.position_m : 0,
+    end: index < anchors.length - 1 ? anchors[index + 1]!.position_m : projection.length_m,
   }
 }
 
@@ -131,9 +151,24 @@ function resetDetails() {
 }
 
 function openPoint(point: RailDesignPoint) { resetDetails(); selectedPoint.value = point }
-function openStation(id: string) { resetDetails(); selectedStation.value = id; emit('scope', { kind: 'station', id }) }
+function centerStation(): void {
+  void nextTick(() => {
+    const el = viewport.value
+    const projection = [props.engineering?.alignments.left, props.engineering?.alignments.right]
+      .find(item => item?.anchors.some(anchor => anchor.id === filters.station))
+    const range = projection && focusRange(projection)
+    const position = projection?.anchors.find(item => item.id === filters.station)?.position_m
+    if (el && range && position != null && range.end > range.start) {
+      el.scrollLeft = Math.max(0, (position - range.start) / (range.end - range.start) * el.scrollWidth - el.clientWidth / 2)
+    }
+  })
+}
+function openStation(id: string) {
+  resetDetails(); filters.station = id; filters.interval = ''; selectedStation.value = id; zoom.value = 1; displayMode.value = 'drawing'
+  centerStation(); emit('scope', { kind: 'station', id })
+}
 function openInterval(id: string) {
-  resetDetails(); selectedInterval.value = id; filters.interval = id; displayMode.value = 'drawing'
+  resetDetails(); selectedInterval.value = id; filters.station = ''; filters.interval = id; displayMode.value = 'drawing'
   emit('scope', { kind: 'interval', id })
 }
 function openRegion(id: string) {
@@ -142,7 +177,7 @@ function openRegion(id: string) {
   emit('scope', { kind: 'facilities', id })
 }
 function openDrilldown(row: RailDesignStatisticRow) { resetDetails(); drilldown.value = row }
-function clearFilters() { Object.assign(filters, { station: '', interval: '', direction: '', type: '', region: '' }); resetDetails(); emit('scope', { kind: 'all' }) }
+function clearFilters() { Object.assign(filters, { station: '', interval: '', direction: '', type: '', region: '' }); resetDetails(); zoom.value = 1; emit('scope', { kind: 'all' }) }
 
 function show(mode: typeof displayMode.value) {
   displayMode.value = mode
@@ -160,6 +195,11 @@ function applyZoom(value: number) {
   const position = el && el.scrollWidth > el.clientWidth ? el.scrollLeft / (el.scrollWidth - el.clientWidth) : 0
   zoom.value = value
   void nextTick(() => { if (el) el.scrollLeft = position * (el.scrollWidth - el.clientWidth) })
+}
+function resetView(): void {
+  zoom.value = 1
+  if (focusMode.value) centerStation()
+  else if (viewport.value) viewport.value.scrollLeft = 0
 }
 
 function beginPan(event: PointerEvent) {
@@ -218,7 +258,7 @@ watch(() => props.data, next => {
       <button type="button" :aria-pressed="showDetails" @click="showDetails = !showDetails">{{ label('工程属性') }}</button>
     </header>
     <div class="preview-filters">
-      <label>{{ label('车站') }} <select v-model="filters.station" @change="filters.station ? openStation(filters.station) : emit('scope', { kind: 'all' })">
+      <label>{{ label('车站') }} <select v-model="filters.station" @change="filters.station ? openStation(filters.station) : clearFilters()">
         <option value="">{{ label('全部') }}</option><option v-for="station in stations" :key="station.value" :value="station.value">{{ station.label }}</option>
       </select></label>
       <label>{{ label('物理区间') }} <select v-model="filters.interval" @change="filters.interval ? openInterval(filters.interval) : emit('scope', { kind: 'all' })">
@@ -256,16 +296,16 @@ watch(() => props.data, next => {
             <button type="button" :disabled="zoom <= .5 && zoom !== 0" @click="applyZoom(Math.max(.5, (zoom || 1) - .25))">{{ label('缩小') }}</button>
             <button type="button" :disabled="zoom >= 3" @click="applyZoom(Math.min(3, (zoom || 1) + .25))">{{ label('放大') }}</button>
             <button type="button" @click="applyZoom(0)">{{ label('适应宽度') }}</button>
-            <button type="button" @click="applyZoom(1)">{{ label('重置视图') }}</button>
+            <button type="button" @click="resetView">{{ label('重置视图') }}</button>
           </div>
-          <div ref="viewport" class="preview-viewport" tabindex="0" :aria-label="label('工程线路示意')"
+          <div ref="viewport" class="preview-viewport" :class="{ 'station-focus': focusMode }" tabindex="0" :aria-label="label('工程线路示意')"
             @pointerdown="beginPan" @pointermove="pan" @pointerup="endPan" @pointercancel="endPan" @keydown="scrollWithKeyboard">
             <template v-for="side in sides" :key="side">
               <RailApDesignAxis v-if="layers[side] && (!filters.type || filters.type === 'mainline') && !filters.region
                 && (!filters.direction || engineering?.alignments[side]?.direction === filters.direction)
                 && (!filters.interval || engineering?.alignments[side]?.intervals.some(item => item.id === filters.interval))"
                 :side="side" :prefix="data[side].chainage_prefix" :projection="axis(engineering?.alignments[side])"
-                :points="points" :selected-id="selectedPoint?.id" :viewport-width="axisWidth" shared-viewport
+                :points="points" :selected-id="selectedPoint?.id" :focused-station-id="filters.station" :viewport-width="axisWidth" shared-viewport readable
                 show-point-chainage :show-spacing="layers.spacing" :spacing-labels="spacing" @point="openPoint"
                 @anchor="$event.kind === 'station' && openStation($event.id)" @interval="openInterval($event.id)" />
             </template>
@@ -276,7 +316,7 @@ watch(() => props.data, next => {
                 <span class="preview-endpoint-pending">{{ label('端点资料待补充') }}</span>
               </p>
               <RailApDesignAxis :side="track?.side === 'shared' ? undefined : track?.side" :prefix="line.chainage_prefix" :local="line.positioning === 'local'" :projection="axis(engineering?.aux_alignments?.[line.id])"
-                :points="points" :selected-id="selectedPoint?.id" :viewport-width="axisWidth" shared-viewport :show-spacing="layers.spacing"
+                :points="points" :selected-id="selectedPoint?.id" :viewport-width="axisWidth" shared-viewport readable :show-spacing="layers.spacing"
                 :spacing-labels="spacing" show-point-chainage edge-endpoint-labels @point="openPoint" />
               <div v-if="!engineering?.aux_alignments?.[line.id]" class="preview-point-links">
                 <button v-for="point in points.filter(item => item.auxiliary_id === line.id)" :key="point.id" type="button" @click="openPoint(point)">{{ point.code }}</button>
@@ -349,7 +389,8 @@ h3, h4 { font-size: 13px; }
 .preview-properties dt { color: var(--nc-text-secondary); font-size: 11px; }
 .preview-properties p, .preview-properties dd, .preview-line { font-size: 12px; }
 .preview-body { min-width: 0; min-height: 0; overflow: auto; display: grid; align-content: start; gap: 8px; }
-.preview-viewport { display: flex; flex-direction: column; min-width: 0; gap: 6px; overflow-x: auto; cursor: grab; }
+.preview-viewport { display: flex; flex-direction: column; min-width: 0; gap: 18px; overflow-x: auto; cursor: grab; }
+.preview-viewport.station-focus { gap: 24px; }
 .preview-viewport > * { flex: 0 0 auto; }
 .preview-viewport:active { cursor: grabbing; }
 .preview-viewport:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
