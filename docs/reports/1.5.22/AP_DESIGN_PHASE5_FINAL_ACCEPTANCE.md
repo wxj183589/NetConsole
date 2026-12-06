@@ -76,3 +76,15 @@ J18 是文本单元格。源两端里程差为 137.175 m，说明为 2.175 m，�
 ### 3. Git 交付
 
 基线产品 `d3845552`、DevStatus `8deab0a`，车站显示提交 `83b65564`。审计时 PR #133 为 `OPEN`，GitHub CI 47571370148 属于上一基线。`ap-placement-design`、`station-dual-track-ap-layout` 和 `ap-design-station-layout-integration` 已是 `main` 的祖先；工程工作台、工程流程、预览模式、9 号线分支依次为线性后继。主线整合、远端 SHA 和 DevStatus 后续提交以最终交付汇报为准。`PRODUCTION_DATA_MODIFIED=0`，`DATABASES_REMOVED=0`。
+
+## 2026-12-06 主线整合结果
+
+**集成状态：PASS；Phase 5 最终验收状态：PARTIAL。** 本轮按用户指示不处理打印。此处的集成状态只表示指定分支与车站显示代码已进入主线，不表示本机 Full Gate 或真实 Electron 新版聚焦验收通过。
+
+PR [#133](https://github.com/wxj183589/NetConsole/pull/133) 已合并到 `main@5e7b932015c283d8c688d47b171a85e2cd5e607c`，候选头为 `5d6d94f9e9d1e9611a58b31372ebca28cb3257bc`。七个指定分支均已通过 `git merge-base --is-ancestor` 核实为该主线提交的祖先：`ap-placement-design`、`station-dual-track-ap-layout`、`ap-design-station-layout-integration`、`ap-design-engineering-workbench`、`ap-design-engineering-workflow`、`ap-design-preview-mode`、`ap-design-real-line9`。车站聚焦显示提交 `83b65564` 同样位于主线历史中。PR #130 自动标记为合并；已被 #133 完整覆盖的阶段 PR #131、#132 关闭，分支和工作树均保留。
+
+GitHub CI [47613212454](https://github.com/wxj183589/NetConsole/actions/runs/47613212454) 八项全部通过，包括 Python 全量回归、Renderer 测试与构建、Electron 测试与构建、架构契约、主线契约、文档路径检查、基线债务审计和总阻断门。合并提交与 PR 头的代码树 `git diff --stat` 为空。合并后 `main` 上车站预览定向 Renderer 测试为 2 文件、20 项通过，`git diff --check` 通过。没有以此代替真实 Electron 操作验收。
+
+本机 `python -m scripts.check_workspace_layout` 复验仍为 `FAIL`。原五处违规继续存在，且本轮复验发现第六处目录 `D:\study\NetConsole-Workspace\NetConsole-ap-design-engineering-workbench`：它是已登记、干净的 `codex-A/ap-design-engineering-workbench` Git Worktree，创建时间为 2026-12-06 14:03 本地时间，但位于 Workspace 顶层，触发 `UNAPPROVED_WORKSPACE_TOP_LEVEL`、`DUPLICATE_WORKSPACE_REPOSITORY` 和 `WORKTREE_OUTSIDE_CONTAINER`。该目录非本轮创建，未移动或删除。原五处及新增一处均不能隐藏或当作通过。
+
+新版车站聚焦在康泰路、兴元路、塘栖三站及 1920×1080、2560×1440 的真实 Electron 操作和截图仍为 `NOT VERIFIED`。本轮未写入真实开发库、生产数据库或原始 Excel；`PRODUCTION_DATA_MODIFIED=0`，`DATABASES_REMOVED=0`。
