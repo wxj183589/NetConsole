@@ -253,6 +253,7 @@ export interface StationApResource {
   station_affiliation_status: 'confirmed' | 'conflict' | 'unresolved'
   station_affiliation_reason: string
   assignment: ApEngineeringAssignment | null
+  assignment_candidate?: ApEngineeringAssignment | null
 }
 export interface StationWorkspace {
   revision: string

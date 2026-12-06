@@ -11,13 +11,14 @@ import { designLabel as label, displayPreviousApDistance, engineeringPointFields
 import { accessLineTypes } from './railApDesignWorkflow'
 import type { ActualCadMarker } from './railApCadGeometry'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   data: RailDesignData; engineering?: RailDesignEngineeringPreview; intervalLabels?: Record<string, string>
   projectName?: string; versionLabel?: string
   organization?: boolean
   stationId?: string
   actualMarkers?: readonly ActualCadMarker[]
-}>()
+  showDesign?: boolean
+}>(), { showDesign: true })
 const emit = defineEmits<{
   scope: [scope: { kind: 'all' | 'station' | 'interval' | 'conditions' | 'facilities'; id?: string }]
   actual: [id: string]
@@ -114,7 +115,7 @@ function matchingPoint(point: RailDesignPoint): boolean {
     && (!filters.region || line?.region_id === filters.region)
 }
 
-const points = computed(() => props.data.points.filter(matchingPoint))
+const points = computed(() => props.showDesign === false ? [] : props.data.points.filter(matchingPoint))
 const visibleIds = computed(() => new Set(points.value.map(point => point.id)))
 const spacing = computed(() => Object.fromEntries(points.value.map(point => [
   point.id, displayPreviousApDistance(point) || String(props.engineering?.point_spacing?.[point.id]?.distance_m ?? ''),
@@ -446,7 +447,7 @@ watch(() => props.data, next => {
       <button type="button" :aria-pressed="showDetails" @click="showDetails = !showDetails">{{ label('工程属性') }}</button>
     </header>
     <div class="preview-filters">
-      <label>{{ label('车站') }} <select v-model="filters.station" @change="filters.station ? openStation(filters.station) : clearFilters()">
+      <label v-if="!stationId">{{ label('车站') }} <select v-model="filters.station" @change="filters.station ? openStation(filters.station) : clearFilters()">
         <option value="">{{ label('全部') }}</option><option v-for="station in stations" :key="station.value" :value="station.value">{{ station.label }}</option>
       </select></label>
       <label>工程区间 <select v-model="filters.interval" @change="changeIntervalFilter">
@@ -598,7 +599,7 @@ watch(() => props.data, next => {
 
 <style scoped>
 .construction-preview { display: flex; flex-direction: column; min-height: 0; gap: 8px; flex: 1; }
-.organization-preview { min-height: 475px; }
+.organization-preview { min-height: 0; }
 .preview-toolbar, .preview-filters, .preview-zoom { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; }
 .preview-toolbar strong { margin-inline-end: auto; }
 .preview-toolbar small { color: var(--nc-text-secondary); }

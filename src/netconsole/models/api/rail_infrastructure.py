@@ -284,6 +284,7 @@ class StationApResourceDTO(ApiModel):
     )
     station_affiliation_reason: str = ""
     assignment: ApEngineeringAssignmentDTO | None = None
+    assignment_candidate: ApEngineeringAssignmentDTO | None = None
 
 
 class StationSwitchDTO(ApiModel):

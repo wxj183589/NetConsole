@@ -24,6 +24,11 @@ const engineering = shallowRef<RailDesignEngineeringPreview>()
 const status = ref('')
 const loading = ref(false)
 const associationFilter = ref('')
+const pendingPanel = ref<'design' | 'actual'>()
+const pendingSearch = ref('')
+const pendingLimit = ref(30)
+const showActual = ref(true)
+const showDesign = ref(true)
 const stationUids = computed(() => new Set(props.nodes.filter(node => node.kind === 'station').map(node => node.uid)))
 const data = computed(() => workspace.value?.version.data)
 const linkedStations = computed(() => {
@@ -69,6 +74,11 @@ const markers = computed(() => actualAps.value.flatMap(ap => {
 const unlocated = computed(() => actualAps.value.filter(ap => !engineering.value?.actual_positions?.[ap.ap_uuid]))
 const unlinkedDesigns = computed(() => projectPoints.value.filter(item => !item.association && item.point.active
   && item.point.code && (item.point.quantity ?? 1) === 1))
+const pendingDesigns = computed(() => unlinkedDesigns.value.filter(item =>
+  `${item.point.code} ${item.physical_interval_label || ''}`.toLowerCase().includes(pendingSearch.value.trim().toLowerCase())))
+const pendingActual = computed(() => unlocated.value.filter(ap =>
+  [ap.ap_name, ap.ap_mac, ap.serial_number, ap.interface_name].some(value => value?.toLowerCase().includes(pendingSearch.value.trim().toLowerCase()))))
+watch([pendingPanel, pendingSearch], () => { pendingLimit.value = 30 })
 
 function selectActual(id: string) {
   const ap = props.aps?.find(item => item.ap_uuid === id)
@@ -131,7 +141,7 @@ watch(() => [props.siteId, props.stationUid, enabled.value] as const, async ([si
 
 <template>
   <div class="organization-engineering-map" v-loading="loading">
-    <div v-if="stationUid && data" class="association-filters">
+    <div v-if="stationUid && !loading" class="association-filters">
       <details v-if="formalIntervals.length">
         <summary>{{ t('railApDesign.track.formalIntervals', '正式物理区间') }}</summary>
         <ul><li v-for="interval in formalIntervals" :key="interval.uid">
@@ -148,34 +158,37 @@ watch(() => [props.siteId, props.stationUid, enabled.value] as const, async ([si
           <option value="unlocated">{{ t('railApDesign.track.unlocated', '工程位置未确认') }}</option>
         </select>
       </label>
-      <details v-if="unlinkedDesigns.length">
-        <summary>{{ t('railApDesign.track.unlinkedDesign', '未关联设计点位') }} ({{ unlinkedDesigns.length }})</summary>
-        <ul><li v-for="item in unlinkedDesigns" :key="item.point.id">
-          <button type="button" @click="emit('design', item)">{{ item.point.code }} · {{ item.physical_interval_label || item.owner_station_name }}</button>
-        </li></ul>
-      </details>
+      <label v-if="data"><input v-model="showActual" type="checkbox">实际 AP</label>
+      <label v-if="data"><input v-model="showDesign" type="checkbox">设计 AP</label>
+      <button type="button" @click="pendingPanel = 'design'">未关联设计点位（{{ unlinkedDesigns.length }}）</button>
+      <button type="button" @click="pendingPanel = 'actual'">工程位置未确认（{{ unlocated.length }}）</button>
     </div>
     <RailApDesignConstructionPreview v-if="data && engineering && (!stationUid || focused)"
-      :data="data" :engineering="engineering" :station-id="focused" :actual-markers="markers" organization
+      :data="data" :engineering="engineering" :station-id="focused" :actual-markers="showActual ? markers : []" :show-design="showDesign" organization
       @scope="scope => { if (!stationUid && scope.kind === 'station' && scope.id && linkedStations.has(scope.id)) emit('station', linkedStations.get(scope.id)!) }"
       @actual="selectActual"
       @design="selectDesign" />
     <p v-else-if="status || workspace" role="status">{{ status || t('railApDesign.track.stationConflict', '设计车站绑定待确认') }}</p>
     <slot v-if="!data && !loading" />
-    <details v-if="unlocated.length">
-      <summary>{{ t('railApDesign.track.unlocated', '工程位置未确认') }} ({{ unlocated.length }})</summary>
-      <ul><li v-for="ap in unlocated" :key="ap.row_id">
-        <button type="button" @click="emit('actual', ap)">{{ ap.ap_name || ap.ap_mac }} · {{ ap.switch_name }} / {{ ap.interface_name }}
-          <template v-if="ap.assignment?.section_name"> · {{ ap.assignment.section_name }}</template>
+    <el-drawer :model-value="Boolean(pendingPanel)" :title="pendingPanel === 'design' ? '未关联设计点位' : '工程位置未确认'"
+      size="min(460px, 90vw)" append-to-body @close="pendingPanel = undefined; pendingSearch = ''">
+      <el-input v-model="pendingSearch" clearable placeholder="搜索点位或设备" />
+      <ul v-if="pendingPanel === 'design'"><li v-for="item in pendingDesigns.slice(0, pendingLimit)" :key="item.point.id">
+        <button type="button" @click="pendingPanel = undefined; emit('design', item)">{{ item.point.code }} · {{ item.physical_interval_label || item.owner_station_name }}</button>
+      </li></ul>
+      <ul v-else><li v-for="ap in pendingActual.slice(0, pendingLimit)" :key="ap.row_id">
+        <button type="button" @click="pendingPanel = undefined; emit('actual', ap)">
+          {{ ap.ap_name || ap.ap_mac }} · {{ ap.switch_name }} / {{ ap.interface_name }}
         </button>
       </li></ul>
-    </details>
+      <el-button v-if="pendingLimit < (pendingPanel === 'design' ? pendingDesigns.length : pendingActual.length)" @click="pendingLimit += 30">显示更多</el-button>
+    </el-drawer>
   </div>
 </template>
 
 <style scoped>
 .organization-engineering-map { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; gap: 8px; }
 .organization-engineering-map details { flex: none; }
-.association-filters { display: flex; gap: 12px; align-items: baseline; }
+.association-filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; }
 .organization-engineering-map ul { max-height: 220px; overflow: auto; }
 </style>

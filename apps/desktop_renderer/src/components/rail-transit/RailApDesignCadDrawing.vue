@@ -252,7 +252,7 @@ function intervalKind(interval: RailDesignAxisProjection['intervals'][number]): 
 
 <style scoped>
 .cad-drawing { flex: 0 0 auto; border: 1px solid var(--nc-border); border-radius: 6px; overflow: hidden; }
-.cad-fit-height { display: block; height: clamp(390px, calc(100dvh - 540px), 815px); }
+.cad-fit-height { display: block; height: clamp(300px, calc(100dvh - 580px), 815px); }
 .cad-clickable { cursor: pointer; }
 .cad-clickable:focus-visible { outline: 2px solid #38bdf8; }
 </style>
