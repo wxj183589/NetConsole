@@ -19,6 +19,7 @@ import RailEngineeringIcon from './RailEngineeringIcon.vue'
 import RailApDesignAssociation from './RailApDesignAssociation.vue'
 import RailDualTrackMap from './RailDualTrackMap.vue'
 import StationDualTrackApLayout from './StationDualTrackApLayout.vue'
+import OrganizationEngineeringMap from './OrganizationEngineeringMap.vue'
 import { apLinkOnline as online, buildStationDualTrackLayout, resolveStationTrackSides } from './stationDualTrackApPresentation'
 
 const props = defineProps<{
@@ -48,6 +49,7 @@ const designs = ref<PublishedDesignPoint[]>([])
 const designDetails = ref<PublishedDesignPoint>()
 const actualChainage = computed(() => formatRailActualChainage(activeAp.value?.mileage))
 const designDialog = ref(false)
+const designApUuid = ref('')
 const designRefresh = ref(0)
 const designLoadFailed = ref(false)
 const designEnabled = computed(() => isFeatureEnabled('module.rail_ap_design'))
@@ -95,6 +97,20 @@ function filterAps(aps: StationApResource[], useEngineeringArea = false): Statio
 const visibleAps = computed(() => filterAps(workspace.value?.aps || [])
     .sort((left, right) => left.switch_name.localeCompare(right.switch_name) || compareInterfaces(left.interface_name, right.interface_name))
 )
+const engineeringAps = computed(() => [...new Map(
+  filterAps([...(workspace.value?.aps || []), ...(workspace.value?.interval_aps || [])], true)
+    .map(ap => [ap.ap_uuid || ap.row_id, ap]),
+).values()])
+const designAp = computed(() => engineeringAps.value.find(ap => ap.ap_uuid && ap.ap_uuid === designApUuid.value))
+function physicalIntervalUid(ap: StationApResource): string | undefined {
+  return topology.value.flatMap(node => node.sections).find(section => section.id === ap.assignment?.section_uid)?.interval_uid
+}
+
+function showDesign(point: PublishedDesignPoint) {
+  designDetails.value = point
+  designApUuid.value = point.association?.ap_uuid || ''
+  designDialog.value = true
+}
 const switchGroups = computed(() => (workspace.value?.switches || []).map(item => ({
   ...item,
   aps: visibleAps.value.filter(ap => ap.switch_device_uuid === item.device_uuid),
@@ -139,7 +155,7 @@ async function load(): Promise<void> {
   loading.value = true
   loadError.value = ''
   try {
-    const response = await getStationWorkspace(props.siteId, props.node.uid, controller.signal, view.value === 'section')
+    const response = await getStationWorkspace(props.siteId, props.node.uid, controller.signal, view.value !== 'device')
     if (controller.signal.aborted) return
     workspace.value = response
     expandedSwitches.value = response.switches.map(item => item.device_uuid)
@@ -243,21 +259,26 @@ watch([() => props.siteId, () => props.node.uid], () => {
   selectedIds.value = []
   activeAp.value = undefined
   drawerOpen.value = false
+  designDialog.value = false
+  designDetails.value = undefined
   if (alreadyShowingSection) void load()
 }, { immediate: true })
 
-watch(view, selected => { if (selected === 'section') void load() })
+watch(view, selected => { if (selected !== 'device') void load() })
 
 watch([() => props.siteId, () => props.node.uid, view, designEnabled, designRefresh], async ([site, uid, selected, enabled], _, onCleanup) => {
   designs.value = []
   designLoadFailed.value = false
-  designDialog.value = false
-  if (!enabled || selected !== 'section') return
+  if (!enabled || selected === 'device') designDialog.value = false
+  if (!enabled || selected === 'device') return
   const controller = new AbortController()
   onCleanup(() => controller.abort())
   try {
     const points = await publishedDesignPoints(site, uid, controller.signal)
-    if (!controller.signal.aborted) designs.value = points
+    if (!controller.signal.aborted) {
+      designs.value = points
+      if (designDetails.value) designDetails.value = points.find(item => item.point.id === designDetails.value?.point.id)
+    }
   } catch {
     if (!controller.signal.aborted) designLoadFailed.value = true
   }
@@ -317,7 +338,10 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
       <section v-if="view==='overview'" class="overview-view">
         <div class="area-cards"><article v-for="group in areaGroups" :key="group.key"><el-icon><ArrowUp v-if="group.key==='up'" /><ArrowDown v-else-if="group.key==='down'" /><Link v-else /></el-icon><div><span>{{ group.label }}</span><strong>{{ group.ap_count }}</strong></div></article></div>
         <div class="overview-facts"><article><span>交换机</span><strong>{{ workspace.switches.length }}</strong></article><article><span>物理站点已确认</span><strong>{{ workspace.aps.filter(item => item.station_affiliation_status === 'confirmed').length }}</strong></article><article><span>已配置方向 / 区间</span><strong>{{ workspace.aps.filter(hasAreaAssignment).length }}</strong></article><article><span>待确认或待配置</span><strong>{{ workspace.aps.filter(item => item.station_affiliation_status !== 'confirmed' || !hasAreaAssignment(item)).length }}</strong></article></div>
-        <RailDualTrackMap :nodes="topologyNodes || []" :active-station-uid="node.uid" />
+        <OrganizationEngineeringMap :site-id="siteId" :nodes="topology" :station-uid="node.uid"
+          :aps="engineeringAps" :designs="designs" @actual="selectAp" @design="showDesign">
+          <RailDualTrackMap :nodes="topologyNodes || []" :active-station-uid="node.uid" />
+        </OrganizationEngineeringMap>
       </section>
 
       <section v-else-if="view==='device'" class="device-view">
@@ -335,9 +359,11 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
 
       <section v-else class="section-view">
         <p v-if="designLoadFailed" role="status">{{ t('railApDesign.track.loadFailed', '已发布设计点位暂不可用') }}</p>
-        <StationDualTrackApLayout :key="node.uid" :model="trackLayout" :selected-ap-id="activeAp?.row_id"
-          @ap="selectAp" @station="emit('station', $event)"
-          @design="designDetails = $event; designDialog = true" />
+        <OrganizationEngineeringMap :site-id="siteId" :nodes="topology" :station-uid="node.uid"
+          :aps="engineeringAps" :designs="designs" @actual="selectAp" @design="showDesign">
+          <StationDualTrackApLayout :key="node.uid" :model="trackLayout" :selected-ap-id="activeAp?.row_id"
+            @ap="selectAp" @station="emit('station', $event)" @design="showDesign" />
+        </OrganizationEngineeringMap>
       </section>
       <el-dialog v-if="designDetails" v-model="designDialog" :title="designDetails.point.code" width="420px" append-to-body>
         <dl class="detail-list">
@@ -348,6 +374,12 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
           <div><dt>{{ t('rail_ap_design.距上个 AP（m）', '距上个 AP（m）') }}</dt><dd>{{ displayPreviousApDistance(designDetails.point) || '—' }}</dd></div>
           <div><dt>{{ t('railApDesign.track.design', '设计点位') }}</dt><dd>{{ designDetails.association?.review_required ? t('railApDesign.association.review', '关联待复核') : designDetails.association ? t('railApDesign.track.linked', '已关联') : t('railApDesign.association.none', '未关联设计点位') }}</dd></div>
         </dl>
+        <el-select v-if="designWritable" v-model="designApUuid" filterable clearable :placeholder="t('railApDesign.track.chooseActual', '选择实际 FIT-AP')">
+          <el-option v-for="ap in engineeringAps.filter(item => item.ap_uuid && item.station_affiliation_status === 'confirmed')"
+            :key="ap.ap_uuid" :value="ap.ap_uuid" :label="`${ap.ap_name} · ${ap.switch_name} / ${ap.interface_name}`" />
+        </el-select>
+        <RailApDesignAssociation v-if="designAp" :site-id="siteId" :station-uid="node.uid" :ap="designAp"
+          :writable="designWritable" :target="designDetails" :physical-interval-uid="physicalIntervalUid(designAp)" @changed="designRefresh++" />
       </el-dialog>
 
       <footer v-if="activeAp" class="path-bar">
@@ -367,7 +399,8 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
         <dl v-if="activeAp && drawerTab==='base'" class="detail-list"><div><dt>AP 名称</dt><dd>{{ activeAp.ap_name || '身份未确认' }}</dd></div><div><dt>MAC 地址</dt><dd>{{ activeAp.ap_mac || '—' }}</dd></div><div><dt>序列号</dt><dd>{{ activeAp.serial_number || '—' }}</dd></div><div><dt>设备型号</dt><dd>{{ activeAp.model || '—' }}</dd></div><div><dt>在线状态</dt><dd :class="online(activeAp)?'online':'offline'">{{ online(activeAp)?'在线':activeAp.link_status||'未知' }}</dd></div><div><dt>接入交换机</dt><dd>{{ activeAp.switch_name }}</dd></div><div><dt>物理端口</dt><dd>{{ activeAp.interface_name || '未知端口' }}</dd></div></dl>
         <dl v-else-if="activeAp && drawerTab==='assignment'" class="detail-list"><div><dt>物理站点</dt><dd :class="{ conflict: activeAp.station_affiliation_status === 'conflict' }">{{ physicalStationLabel(activeAp) }}</dd></div><div><dt>归属依据</dt><dd>{{ activeAp.physical_station_source === 'switch_lldp_exact' ? '组织交换机 + 精确 LLDP' : '待确认' }}</dd></div><div><dt>方向</dt><dd>{{ directionLabels[activeAp.assignment?.direction || 'unspecified'] }}</dd></div><div><dt>区间</dt><dd>{{ activeAp.assignment?.section_name || '尚未配置' }}</dd></div><div><dt>区域类型</dt><dd>{{ areaLabels[activeAp.assignment?.area_type || 'unspecified'] }}</dd></div><div><dt>更新时间</dt><dd>{{ activeAp.assignment?.updated_at || '—' }}</dd></div></dl>
         <RailApDesignAssociation v-else-if="activeAp && drawerTab==='design'" :site-id="siteId" :station-uid="node.uid"
-          :ap="activeAp" :writable="designWritable" @changed="designRefresh++" />
+          :ap="activeAp" :physical-interval-uid="physicalIntervalUid(activeAp)"
+          :writable="designWritable && activeAp.station_affiliation_status === 'confirmed'" @changed="designRefresh++" />
         <div v-else class="history-panel"><el-skeleton v-if="historyLoading" :rows="5" animated /><ul v-else-if="history.length"><li v-for="item in history" :key="item.event_id"><strong>{{ item.action }}</strong><p>{{ item.reason }}</p><time>{{ item.changed_at }}</time></li></ul><el-empty v-else description="暂无归属变更记录" /></div>
         <template #footer><el-button v-if="activeAp && workspace.writable && activeAp.station_affiliation_status === 'confirmed'" type="primary" :icon="Edit" @click="openEditor([activeAp])">编辑工程区域</el-button><el-button :icon="Close" @click="drawerOpen=false">关闭</el-button></template>
       </el-drawer>

@@ -272,6 +272,7 @@ export interface RailDesignStatisticRow {
 }
 
 export interface RailDesignEngineeringPreview {
+  actual_positions?: Record<string, { side: 'left' | 'right'; position_m: number }>
   success?: boolean
   code?: string
   message?: string
@@ -486,7 +487,9 @@ export function previewRailDesignEngineering(
 }
 
 export function getSavedRailDesignEngineering(
-  address: VersionAddress, revision: number, signal?: AbortSignal,
+  address: VersionAddress, revision: number, signal?: AbortSignal, stationUid?: string,
 ): Promise<RailDesignEngineeringPreview> {
-  return engineeringResponse(`${versionPath(address, '/engineering-preview')}&revision=${revision}`, { method: 'GET', signal })
+  const query = new URLSearchParams({ revision: String(revision) })
+  if (stationUid) query.set('station_uid', stationUid)
+  return engineeringResponse(`${versionPath(address, '/engineering-preview')}&${query}`, { method: 'GET', signal })
 }

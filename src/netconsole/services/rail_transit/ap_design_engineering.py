@@ -334,7 +334,7 @@ def _observed_owner_ranges(mapped, source, anchors):
             for owner, start, end in runs if end > start]
 
 
-def engineering_preview(data, scope, point_interval_labels=None):
+def engineering_preview(data, scope, point_interval_labels=None, *, actual_aps=()):
     issues, alignments = [], {}
     axes_by_side = {}
     interval_names, interval_ids = {}, {}
@@ -510,6 +510,27 @@ def engineering_preview(data, scope, point_interval_labels=None):
         code = "AP_DESIGN_ENGINEERING_REVIEW"
     else:
         code = "OK"
+    actual_positions = {}
+    for ap in actual_aps:
+        if not ap.ap_uuid or not ap.mileage or not ap.mileage.valid or not ap.assignment:
+            continue
+        if ap.assignment.area_type != "section" or ap.station_affiliation_status != "confirmed":
+            continue
+        sides = [
+            side for side, alignment in alignments.items()
+            if alignment["direction"] == ap.assignment.direction
+            and alignment["coordinate_basis"] == "engineering_chainage"
+            and (not ap.mileage.line_type
+                 or ap.mileage.line_type.upper() == str(data[side].get("chainage_prefix") or "").upper())
+        ]
+        if len(sides) != 1:
+            continue
+        side = sides[0]
+        try:
+            position = axes_by_side[side].coordinate(ap.mileage.meters, None, "实际 AP 工程公里标")
+        except DesignInputError:
+            continue
+        actual_positions[ap.ap_uuid] = {"side": side, "position_m": position}
     return {
         "success": bool(alignments or aux_alignments) and not missing,
         "code": code,
@@ -518,4 +539,5 @@ def engineering_preview(data, scope, point_interval_labels=None):
         "source_auxiliary_tracks": source_tracks,
         "connected_auxiliary_tracks": connected_auxiliary_tracks,
         "engineering_summary": engineering_quantity_summary(data, alignments), "point_spacing": spacing,
+        "actual_positions": actual_positions,
     }

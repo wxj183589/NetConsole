@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import type { RailDesignAxisProjection, RailDesignEngineeringPreview, RailDesignPoint } from '../../api/railApDesign'
 import { formatRailChainage, formatRailDesignChainage } from '../../utils/railChainage'
 import { cadPoints, cadX, type CadSide } from './railApCadGeometry'
+import type { ActualCadMarker } from './railApCadGeometry'
 
 const props = withDefaults(defineProps<{
   axes: Partial<Record<CadSide, RailDesignAxisProjection | undefined>>
@@ -24,10 +25,13 @@ const props = withDefaults(defineProps<{
   spacing?: Readonly<Record<string, string>>
   spacingStatus?: Readonly<Record<string, 'pending' | 'compliant' | 'exceeded'>>
   connectedAuxiliaryTracks?: NonNullable<RailDesignEngineeringPreview['connected_auxiliary_tracks']>
+  actualMarkers?: readonly ActualCadMarker[]
+  fitHeight?: boolean
 }>(), { showPoints: true, showLabels: true, showStations: true, showOwnership: true,
   showCurves: true, showChainage: true, showIntervals: true, showSpacing: false })
 const emit = defineEmits<{
   point: [point: RailDesignPoint]
+  actual: [id: string]
   station: [id: string]
   interval: [id: string]
   curve: [side: CadSide, range: RailDesignAxisProjection['ranges'][number], intervalName: string]
@@ -55,6 +59,12 @@ const plotted = (side: CadSide) => cadPoints(props.axes[side], props.points.filt
 const pointById = computed(() => new Map(props.points.map(point => [point.id, point])))
 const mileage = (value: number, side: CadSide) => formatRailChainage(value, { side, prefix: props.prefixes[side] })
 const laneY = (side: CadSide) => lanes.value.find(lane => lane.side === side)?.y
+const actualMarkers = computed(() => (props.actualMarkers || []).flatMap(marker => {
+  const y = laneY(marker.side)
+  if (y === undefined) return []
+  const point = props.axes[marker.side]?.points.find(row => row.id === marker.pointId)
+  return [{ ...marker, y, x: x(marker.position), target: point && x(point.position_m) }]
+}))
 const connectedTracks = computed(() => lanes.value.length === 2 ? (props.connectedAuxiliaryTracks || [])
   .filter(track => laneY(track.start_side) != null && (!track.end_side || laneY(track.end_side) != null)) : [])
 const trackY = (track: (typeof connectedTracks.value)[number]) => auxiliaryY(connectedTracks.value.indexOf(track))
@@ -109,7 +119,9 @@ function intervalKind(interval: RailDesignAxisProjection['intervals'][number]): 
 
 <template>
   <section class="cad-drawing" aria-label="CAD 风格双线 AP 工程布置图" :style="{ width: `${plotWidth}px` }">
-    <svg :width="plotWidth" :height="plotHeight" :viewBox="`0 0 ${plotWidth} ${plotHeight}`" role="img" aria-label="下行与上行双线工程布置图">
+    <svg :width="plotWidth" :height="plotHeight" :viewBox="`0 0 ${plotWidth} ${plotHeight}`"
+      :class="{ 'cad-fit-height': fitHeight }" :preserveAspectRatio="fitHeight ? 'none' : undefined"
+      role="img" aria-label="下行与上行双线工程布置图">
       <defs>
         <pattern id="cad-grid" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M 20 0 L 0 0 0 20" fill="none" stroke="#334155" stroke-width=".45" /></pattern>
       </defs>
@@ -165,6 +177,15 @@ function intervalKind(interval: RailDesignAxisProjection['intervals'][number]): 
             <title>{{ range.source_start_m == null ? '起点待确认' : mileage(range.source_start_m, lane.side) }} — {{ range.source_end_m == null ? '终点待确认' : mileage(range.source_end_m, lane.side) }} · {{ range.label }}</title>
           </g>
         </template>
+      </g>
+      <g v-for="marker in actualMarkers" :key="marker.id" :data-cad-actual-ap="marker.id"
+        class="cad-clickable" role="button" tabindex="0" :aria-label="marker.label"
+        @click="emit('actual', marker.id)" @keydown.enter="emit('actual', marker.id)">
+        <path v-if="marker.target !== undefined" :d="`M ${marker.x} ${marker.y + 10} Q ${(marker.x + marker.target) / 2} ${marker.y + 36} ${marker.target} ${marker.y}`"
+          fill="none" stroke="#34d399" stroke-dasharray="4 3" pointer-events="none" />
+        <rect :x="marker.x - 5" :y="marker.y + 5" width="10" height="10" rx="2"
+          stroke="#34d399" stroke-width="2" :fill="marker.pointId ? '#34d399' : '#101b2a'" />
+        <title>{{ marker.label }}</title>
       </g>
       <g v-for="track in connectedTracks" :key="track.id" :data-cad-aux-track="track.id"
         :data-cad-bounds-source="track.bounds_source || 'engineering'" :data-cad-station-id="track.station_id">
@@ -231,6 +252,7 @@ function intervalKind(interval: RailDesignAxisProjection['intervals'][number]): 
 
 <style scoped>
 .cad-drawing { flex: 0 0 auto; border: 1px solid var(--nc-border); border-radius: 6px; overflow: hidden; }
+.cad-fit-height { display: block; height: clamp(390px, calc(100dvh - 540px), 815px); }
 .cad-clickable { cursor: pointer; }
 .cad-clickable:focus-visible { outline: 2px solid #38bdf8; }
 </style>

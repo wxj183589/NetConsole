@@ -2,6 +2,7 @@ import type { RailDesignAxisProjection, RailDesignPoint } from '../../api/railAp
 import { engineeringX } from './railEngineeringCoordinates'
 
 export type CadSide = 'left' | 'right'
+export interface ActualCadMarker { id: string; side: CadSide; position: number; label: string; pointId?: string }
 export interface CadPoint { point: RailDesignPoint; x: number; slot: number }
 
 /** Both tracks use one metres-per-pixel scale. Label rows never alter engineering x. */

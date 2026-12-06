@@ -131,14 +131,21 @@ def engineering_preview(request: Request, project_id: str, version_id: str, payl
 @router.get(f"{_version}/engineering-preview")
 def saved_engineering_preview(
     request: Request, project_id: str, version_id: str, site_id: SiteId, revision: Annotated[int | None, Query(ge=0)] = None,
+    station_uid: Annotated[str, Query(max_length=100)] = "",
 ):
     workspace = get_project(request, project_id, site_id, version_id)
     if revision is not None and revision != workspace.version.revision:
         raise HTTPException(409, detail={"code": "AP_DESIGN_STALE_REVISION", "message": "设计版本已更新，请刷新"})
+    actual_aps = ()
+    if station_uid and workspace.project.published_version_id == version_id:
+        infrastructure = request.app.state.rail_infrastructure_application_service
+        station = infrastructure.station_workspace(site_id, station_uid, include_interval_aps=True)
+        actual_aps = (*station.aps, *station.interval_aps)
     return _call(lambda: _service(request).engineering_preview(
         site_id, project_id, version_id, workspace.version.data,
         interval_labels=(lambda: _interval_labels(request, site_id))
         if workspace.point_interval_labels else None,
+        actual_aps=actual_aps,
     ))
 
 

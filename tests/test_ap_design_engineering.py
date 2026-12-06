@@ -1,4 +1,5 @@
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
@@ -34,6 +35,17 @@ def test_termini_are_ordered_by_chainage_and_share_no_fake_station_ids(design):
     assert renamed[0]["name"] == "车辆基地西侧—甲站区间"
     design["stations"][1]["left_m"] = 1000
     assert len(align_geometry(design, "left", "p")[2]) == 2
+
+
+def test_actual_ap_uses_same_engineering_axis_without_fabricating_position(design):
+    design["left"]["chainage_prefix"] = "ZDK"
+    assignment = SimpleNamespace(area_type="section", direction="down")
+    mileage = SimpleNamespace(valid=True, line_type="ZDK", meters=1301.25)
+    actual = SimpleNamespace(ap_uuid="actual", mileage=mileage, assignment=assignment, station_affiliation_status="confirmed")
+    missing = SimpleNamespace(**{**vars(actual), "ap_uuid": "missing", "mileage": None})
+    conflict = SimpleNamespace(**{**vars(actual), "ap_uuid": "conflict", "station_affiliation_status": "conflict"})
+    result = engineering_preview(design, "p", actual_aps=[actual, missing, conflict])
+    assert result["actual_positions"] == {"actual": {"side": "left", "position_m": 301.25}}
 
 
 def test_documented_auxiliary_turnouts_project_without_inventing_missing_connections(design):

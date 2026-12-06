@@ -115,6 +115,8 @@ class DesignAssociationRequest(ApiModel):
     point_id: str = Field(default="", max_length=80)
     expected_association_id: str = Field(default="", max_length=80)
     expected_published_version_id: str = Field(default="", max_length=80)
+    expected_replaced_association_id: str = Field(default="", max_length=80)
+    reason: str = Field(default="", max_length=500)
 
 
 class DesignAssociation(ApiModel):
@@ -133,6 +135,8 @@ class DesignAssociationEvent(ApiModel):
     before: DesignAssociation | None = None
     after: DesignAssociation | None = None
     created_at: str
+    actor: str = ""
+    reason: str = ""
 
 
 class DesignAssociationHistory(ApiModel):

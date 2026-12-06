@@ -27,7 +27,8 @@ export interface PublishedDesignPoint {
 
 export interface DesignAssociationHistory {
   current: DesignAssociation | null
-  history: { action: DesignAssociationAction; before: DesignAssociation | null; after: DesignAssociation | null; created_at: string }[]
+  history: { action: DesignAssociationAction; before: DesignAssociation | null; after: DesignAssociation | null;
+    created_at: string; actor: string; reason: string }[]
 }
 
 const root = '/api/rail-transit/ap-design'
@@ -48,12 +49,14 @@ export function getDesignAssociation(siteId: string, apUuid: string, signal: Abo
 
 export function changeDesignAssociation(
   siteId: string, apUuid: string, action: DesignAssociationAction, current: DesignAssociation | null, point?: PublishedDesignPoint,
+  reason = '', expectedReplacedAssociationId = '',
 ): Promise<DesignAssociationHistory> {
   return apiRequest(associationPath(siteId, apUuid), {
     method: 'POST',
     body: JSON.stringify({
       action, explicit_confirmation: true, point_id: point?.point.id || '',
       expected_association_id: current?.id || '', expected_published_version_id: point?.version_id || '',
+      reason, expected_replaced_association_id: expectedReplacedAssociationId,
     }),
   })
 }

@@ -2,6 +2,8 @@
 
 每个 Site 的 `devices.db` 保存该线路的工程实体及关联。设备资产继续引用同库 `device_uuid`。现有车站复用正式 `node_uid` 作为 `station_uid`，名称及编号可独立变化。新节点在创建时分配不可变 ID。
 
+AP 设计关联通过 `rail_ap_design_association` 将稳定设计点位 ID 连接到 `ap_entities.ap_uuid`。同一时刻每台 FIT-AP 和每个设计点位各允许一条活动关联。设备交换机端口来自既有 LLDP 和 AP Identity 投影，正式工程归属引用独立方向区段，设计派生区间仍由发布工程几何生成。实际设备更换以活动关联 ID 和发布版本 ID 做并发校验，在同一事务替换关系并向两台设备写入审计事件。
+
 ```mermaid
 erDiagram
     RAIL_INFRA_NODE ||--o{ RAIL_INFRA_NODE_NAME : aliases

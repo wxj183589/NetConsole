@@ -9,12 +9,20 @@ import RailApDesignRecordTable from './RailApDesignRecordTable.vue'
 import NcFloatingWindow from '../workspace/NcFloatingWindow.vue'
 import { designLabel as label, displayPreviousApDistance, engineeringPointFields } from './railApDesignFields'
 import { accessLineTypes } from './railApDesignWorkflow'
+import type { ActualCadMarker } from './railApCadGeometry'
 
 const props = defineProps<{
   data: RailDesignData; engineering?: RailDesignEngineeringPreview; intervalLabels?: Record<string, string>
   projectName?: string; versionLabel?: string
+  organization?: boolean
+  stationId?: string
+  actualMarkers?: readonly ActualCadMarker[]
 }>()
-const emit = defineEmits<{ scope: [scope: { kind: 'all' | 'station' | 'interval' | 'conditions' | 'facilities'; id?: string }] }>()
+const emit = defineEmits<{
+  scope: [scope: { kind: 'all' | 'station' | 'interval' | 'conditions' | 'facilities'; id?: string }]
+  actual: [id: string]
+  design: [point: RailDesignPoint]
+}>()
 const layerList = [
   ['left', '下行'], ['right', '上行'], ['points', 'AP 点位'], ['stations', '车站'], ['curve', '曲线'],
   ['chainage', '长短链'], ['environment', '环境区段'], ['stabling', '存车线'], ['turnback', '折返线'],
@@ -49,7 +57,7 @@ const selectedStation = ref('')
 const selectedInterval = ref('')
 const selectedCurve = ref<{ side: RailDesignSide; range: RailDesignAxisProjection['ranges'][number]; intervalName: string }>()
 const selectedRegion = ref('')
-const showDetails = ref(true)
+const showDetails = ref(!props.organization)
 const drilldown = ref<RailDesignStatisticRow>()
 const displayMode = ref<'drawing' | 'conditions' | 'facilities' | 'summary'>('drawing')
 let drag: { pointer: number; x: number; y: number; scrollLeft: number; scrollTop: number; moved: boolean } | undefined
@@ -214,6 +222,19 @@ function axis(projection?: RailDesignAxisProjection | null): RailDesignAxisProje
   }
 }
 
+const visibleActualMarkers = computed(() => (props.actualMarkers || []).flatMap(marker => {
+  if (!layers.points || filters.type && filters.type !== 'mainline') return []
+  const projection = props.engineering?.alignments[marker.side]
+  if (!projection || filters.direction && projection.direction !== filters.direction) return []
+  const interval = projection.intervals.find(item => item.id === filters.interval)
+  if (filters.interval && !interval) return []
+  const focus = focusRange(projection)
+  const start = interval?.start_m ?? focus?.start ?? 0
+  const end = interval?.end_m ?? focus?.end ?? projection.length_m
+  return marker.position >= start && marker.position <= end
+    ? [{ ...marker, position: marker.position - start }] : []
+}))
+
 const visibleConnectedTracks = computed(() => (props.engineering?.connected_auxiliary_tracks || []).flatMap(track => {
   const layer = track.type === 'stabling' ? 'stabling' : track.type === 'turnback' ? 'turnback' : 'auxiliary'
   if (!layers[layer] || filters.type && filters.type !== layer || filters.region) return []
@@ -258,7 +279,10 @@ function resetDetails() {
   showDetails.value = true
 }
 
-function openPoint(point: RailDesignPoint) { resetDetails(); selectedPoint.value = point }
+function openPoint(point: RailDesignPoint) {
+  if (props.organization) { emit('design', point); return }
+  resetDetails(); selectedPoint.value = point
+}
 function openCurve(side: RailDesignSide, range: RailDesignAxisProjection['ranges'][number], intervalName: string) {
   resetDetails(); selectedCurve.value = { side, range, intervalName }
 }
@@ -276,6 +300,7 @@ function centerStation(): void {
 }
 function openStation(id: string) {
   resetDetails(); filters.station = id; filters.interval = ''; selectedStation.value = id; zoom.value = 1; displayMode.value = 'drawing'
+  if (props.organization) showDetails.value = false
   centerStation(); emit('scope', { kind: 'station', id })
 }
 function openInterval(id: string) {
@@ -401,6 +426,9 @@ const ownerPosition = computed(() => {
   return located == null || anchor == null || located === anchor ? label('待确定') : label(located < anchor ? '小里程' : '大里程')
 })
 watch(() => props.versionLabel, () => { clearFilters(); zoom.value = 1 })
+watch(() => [props.stationId, props.versionLabel] as const, ([station]) => {
+  if (station) openStation(station)
+}, { immediate: true })
 watch(() => props.engineering, () => { if (focusMode.value && displayMode.value === 'drawing') centerStation() })
 watch(() => props.data, next => {
   if (selectedPoint.value) selectedPoint.value = next.points.find(point => point.id === selectedPoint.value?.id)
@@ -408,8 +436,8 @@ watch(() => props.data, next => {
 </script>
 
 <template>
-  <section class="construction-preview" :aria-label="label('施工图预览')">
-    <header class="preview-toolbar">
+  <section class="construction-preview" :class="{ 'organization-preview': organization }" :aria-label="label('施工图预览')">
+    <header v-if="!organization" class="preview-toolbar">
       <strong>{{ projectName }} <small v-if="versionLabel">{{ versionLabel }}</small></strong>
       <button type="button" :aria-pressed="displayMode === 'drawing'" @click="show('drawing')">{{ label('工程线路示意') }}</button>
       <button type="button" :aria-pressed="displayMode === 'conditions'" @click="show('conditions')">{{ label('正线工程条件') }}</button>
@@ -476,6 +504,7 @@ watch(() => props.data, next => {
               :show-ownership="layers.ownership" :show-curves="layers.curve" :show-chainage="layers.mileage"
               :show-intervals="layers.intervals" :show-spacing="layers.spacing" :spacing="spacing" :spacing-status="spacingStatus"
               :connected-auxiliary-tracks="visibleConnectedTracks"
+              :actual-markers="visibleActualMarkers" :fit-height="organization" @actual="emit('actual', $event)"
               @point="openPoint" @station="openStation" @interval="openInterval" @curve="openCurve" />
             <section v-for="pair in accessPairs" :key="pair.id" class="preview-access-pair" :data-access-pair="pair.id">
               <h3>{{ regionById.get(pair.down.region_id || '')?.name || pair.down.name }}</h3>
@@ -569,6 +598,7 @@ watch(() => props.data, next => {
 
 <style scoped>
 .construction-preview { display: flex; flex-direction: column; min-height: 0; gap: 8px; flex: 1; }
+.organization-preview { min-height: 475px; }
 .preview-toolbar, .preview-filters, .preview-zoom { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; }
 .preview-toolbar strong { margin-inline-end: auto; }
 .preview-toolbar small { color: var(--nc-text-secondary); }
