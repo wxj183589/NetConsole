@@ -110,6 +110,21 @@ describe('NcFloatingWindow', () => {
     second.unmount()
   })
 
+  it('opens a narrow details panel at the right without changing other windows defaults', async () => {
+    const wrapper = mount(NcFloatingWindow, {
+      props: {
+        modelValue: true, title: '工程属性', routeKey: '/rail/ap-design', windowId: 'properties',
+        minWidth: 320, minHeight: 300, preferredWidth: 380, preferredHeight: 640,
+        initialPosition: 'right',
+      }, global,
+    })
+    await flushPromises()
+    const view = wrapper.vm as unknown as { rect: { left: number; width: number; height: number } }
+    expect(view.rect).toMatchObject({ left: 962, width: 380 })
+    expect(view.rect.height).toBeCloseTo((768 - 56) * .82)
+    wrapper.unmount()
+  })
+
   it('removes active pointer and viewport listeners on unmount', async () => {
     const addDocument = vi.spyOn(document, 'addEventListener')
     const removeDocument = vi.spyOn(document, 'removeEventListener')

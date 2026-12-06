@@ -61,7 +61,8 @@ def _aux_projection(line, points):
     if start is None or end is None or end <= start or (length is not None and abs(end - start - length) > 1e-6):
         return None
     return {
-        "start_m": start, "end_m": end, "length_m": end - start, "direction": "not_applicable",
+        "start_m": start, "end_m": end, "length_m": end - start,
+        "direction": line.get("direction") if line.get("direction") in {"up", "down"} else "not_applicable",
         "anchors": [{
             "id": bound, "name": line.get(f"{bound}_name") or "线路端点", "kind": "endpoint",
             "mileage_m": mileage, "position_m": mileage - start,

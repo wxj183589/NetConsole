@@ -172,7 +172,9 @@ def test_workbook_roundtrip_keeps_endpoint_names_chainage_segments_and_regions()
         "auxiliary": [dict(
             id="aux-1", name="入段线", type="depot_entry", region_id="region-yard", start_name="岔口",
             end_name="停车库", connection_uid="formal-switch", length_m=122.125, positioning="chainage",
-            start_m=0, end_m=122.125, rules={"min_spacing_m": 70, "variants": [{"radius_max_m": 300}]},
+            direction="down", chainage_prefix="CRDK", start_m=0, end_m=122.125,
+            connection_mode="single", start_connection_side="left", start_connection_m=0, active=True,
+            rules={"min_spacing_m": 70, "variants": [{"radius_max_m": 300}]},
             remark="按设计资料布置",
         )],
     }

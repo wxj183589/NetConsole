@@ -33,6 +33,7 @@ const engineering: RailDesignEngineeringPreview = {
     facilities: [{ id: 'yard', name: '测试停车场', type: 'parking_yard', indoor_count: 1, yard_count: 2, other_count: 0, count: 3, source: 'manual' }],
   },
 }
+const propertiesText = () => document.querySelector('.preview-properties')?.textContent || ''
 
 describe('AP construction drawing preview', () => {
   it('opens the source curve chainages and design interval from the drawing band', async () => {
@@ -42,9 +43,9 @@ describe('AP construction drawing preview', () => {
     } } }
     const wrapper = mount(Preview, { props: { data, engineering: withCurve } })
     await wrapper.get('.cad-drawing [aria-label="R 450 m"]').trigger('click')
-    expect(wrapper.get('.preview-properties').text()).toContain('ZDK0+120')
-    expect(wrapper.get('.preview-properties').text()).toContain('ZDK0+180')
-    expect(wrapper.get('.preview-properties').text()).toContain('甲—乙')
+    expect(propertiesText()).toContain('ZDK0+120')
+    expect(propertiesText()).toContain('ZDK0+180')
+    expect(propertiesText()).toContain('甲—乙')
     wrapper.unmount()
   })
 
@@ -67,10 +68,39 @@ describe('AP construction drawing preview', () => {
     expect(wrapper.find('[data-aux-track=source-access]').exists()).toBe(false)
     await wrapper.findAll('.preview-layers label').find(item => item.text().includes('出入线 AP'))!.find('input').setValue(true)
     const axis = wrapper.get('[data-aux-track=source-access]')
+    expect(axis.get('.preview-endpoint-pending').text()).toContain('上下行方向')
     expect(axis.get('.preview-source-bounds').text()).toContain('CRDK0+000 – CRDK0+545')
-    expect(axis.get('.preview-endpoint-pending').text()).toBe('端点资料待补充')
+    expect(axis.findAll('.preview-endpoint-pending').at(-1)?.text()).toBe('端点资料待补充')
     expect(axis.get('.axis-anchor-edge-start').attributes('title')).toContain('首个源表 AP（辅助线路原始记录中的长名称）')
     expect(axis.get('.axis-anchor-edge-end').attributes('title')).toContain('末个源表 AP（辅助线路原始记录中的长名称）')
+    wrapper.unmount()
+  })
+
+  it('uses the shared CAD drawing only for an explicitly paired access line', async () => {
+    const lines = (['down', 'up'] as const).map(direction => ({
+      id: `access-${direction}`, name: `出入线${direction}`, type: 'depot_access', region_id: 'yard',
+      connection_uid: 'station-a', start_name: '甲站', end_name: '停车场',
+      positioning: 'chainage', chainage_prefix: 'CRDK', direction, start_m: 0, end_m: 400,
+    }))
+    const accessPoints = lines.map(line => ({ ...point, id: line.id, code: line.id,
+      side: 'shared' as const, direction: line.direction, auxiliary_id: line.id,
+      mileage_m: line.direction === 'up' ? 250 : 150 }))
+    const projection = (id: string, position_m: number) => ({ ...engineering.alignments.left!,
+      direction: 'not_applicable' as const, anchors: [], intervals: [], points: [{ id, position_m, interval_id: '' }],
+    })
+    const wrapper = mount(Preview, { props: {
+      data: { ...data, auxiliary: lines, points: accessPoints },
+      engineering: { ...engineering, aux_alignments: {
+        'access-down': projection('access-down', 150), 'access-up': projection('access-up', 250),
+      } },
+    } })
+    await wrapper.findAll('.preview-layers label').find(item => item.text().includes('出入线 AP'))!.find('input').setValue(true)
+    expect(wrapper.findAll('[data-access-pair]')).toHaveLength(1)
+    expect(wrapper.findAll('[data-access-pair] [data-cad-track]')).toHaveLength(2)
+    expect(wrapper.findAll('[data-access-pair] [data-cad-ap]')).toHaveLength(2)
+    expect(wrapper.get('[data-cad-ap=access-down] circle').attributes('cx')).toBe('930')
+    expect(wrapper.get('[data-cad-ap=access-up] circle').attributes('cx')).toBe('1470')
+    expect(wrapper.findAll('[data-aux-track]')).toHaveLength(0)
     wrapper.unmount()
   })
 
@@ -81,7 +111,7 @@ describe('AP construction drawing preview', () => {
     await wrapper.findAll('button').find(button => button.text() === '放大')!.trigger('click')
     expect(axis.attributes('style')).toContain('3000px')
     await wrapper.get('[data-cad-station="a"]').trigger('click')
-    expect(wrapper.get('.preview-properties').text()).toContain('相邻区间')
+    expect(propertiesText()).toContain('相邻区间')
     const marker = wrapper.get('[data-cad-ap="one"]')
     expect(Number(marker.find('circle').attributes('cx'))).toBeGreaterThan(120)
     await wrapper.get('[data-cad-interval=ab]').trigger('click')
@@ -95,8 +125,8 @@ describe('AP construction drawing preview', () => {
     await wrapper.findAll('button').find(button => button.text() === '工程线路示意')!.trigger('click')
     expect(Number(wrapper.get('[data-cad-ap="one"] circle').attributes('cx'))).toBeGreaterThan(120)
     await wrapper.get('[data-cad-ap=one]').trigger('click')
-    expect(wrapper.get('.preview-properties').text()).toContain('ZDK0+150')
-    expect(wrapper.get('.preview-properties').text()).toContain('原表')
+    expect(propertiesText()).toContain('ZDK0+150')
+    expect(propertiesText()).toContain('原表')
     await wrapper.get('input[type=checkbox]:nth-child(1)').setValue(false)
     expect(wrapper.find('[data-cad-ap=one]').exists()).toBe(false)
     wrapper.unmount()
@@ -154,7 +184,7 @@ describe('AP construction drawing preview', () => {
     const wrapper = mount(Preview, { props: { data, engineering } })
     await wrapper.findAll('button').find(button => button.text() === '车辆段与停车场')!.trigger('click')
     await wrapper.findAll('button').find(button => button.text() === '测试停车场')!.trigger('click')
-    const attributes = wrapper.get('.preview-properties').text()
+    const attributes = propertiesText()
     expect(attributes).toContain('人工数量 3')
     expect(attributes).toContain('设计点位 0')
     expect(wrapper.emitted('scope')).toContainEqual([{ kind: 'facilities', id: 'yard' }])

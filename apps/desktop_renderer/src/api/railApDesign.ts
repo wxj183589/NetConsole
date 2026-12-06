@@ -135,6 +135,7 @@ export interface RailDesignAuxiliaryLine {
   connection_uid?: string
   length_m?: number
   positioning?: string
+  direction?: 'up' | 'down'
   chainage_prefix?: string
   start_m?: number
   end_m?: number

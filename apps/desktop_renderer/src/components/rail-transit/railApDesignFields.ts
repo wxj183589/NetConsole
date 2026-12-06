@@ -184,6 +184,7 @@ export function auxiliaryFields(
       display: row => stations.find(item => item.value === row.connection_uid)?.label || '' },
     numberField('length_m', '线路长度（m）', false, 0),
     selectField('positioning', '定位方式', optionList({ local: '局部坐标', chainage: '工程里程' })),
+    ...(access ? [selectField('direction', '出入线方向', optionList({ down: '下行', up: '上行' }))] : []),
     { ...textField('chainage_prefix', '公里标前缀'), hiddenColumn: true },
     { ...numberField('start_m', '起点里程（m）'), display: row => formatRailChainage(row.start_m) },
     { ...numberField('end_m', '终点里程（m）'), display: row => formatRailChainage(row.end_m) },
