@@ -1,0 +1,16 @@
+# 三域逻辑模型与实际存储
+
+2026-12-08 使用 SQLite URI mode=ro 和 query_only 检查两个数据根下 sites/*/db/devices.db。开发四库，目标九库。下表是开发 hzdt-09 当前结构与目标服务间的映射。
+
+| 业务实体 | 现有持久化标识 | 关系与约束 |
+| --- | --- | --- |
+| 设备与接入 | devices.device_uuid、device_lldp_neighbors、device_optical_modules | 局点内设备与接口产生物理证据 |
+| AC 与实际 AP | ac_fit_ap_resources.ac_device_uuid / ap_uuid / serial_identity_key | 保留 AC 上下文、Radio 原始状态、实体消歧 |
+| 收光观测 | optical_current.side / ap_identity / switch_device_id / switch_interface / rx_dbm / collected_at | 先确定观测侧，再通过设备、端口定位样本。历史在 optical_history |
+| 工程归属 | rail_infra_ap_assignment.ap_identity_entity_id / station_uid / section_uid / direction / area_type | 人工确认的工程关系独立于 LLDP |
+| 设计版本与点位 | rail_ap_design_version.id / project_id，rail_ap_design_point.version_id / point_id | 点位身份由 rail_ap_design_point_identity 保存，版本快照有独立行 |
+| 绑定与审计 | rail_ap_design_association.point_id / version_id / ap_uuid / review_required，rail_ap_design_association_history | 绑定独立于点位和运行实体，历史需保留 |
+
+开发 hzdt-09 有 119 台设备、191 条实际 AP 资源、3 个设计版本、680 条点位身份、870 条版本点位、2 条关联及 2 条关联历史。附件中提到的 490 个设计点位需要按项目和版本核实，不能将跨版本行数与单版本点位数比较。
+
+目标 hzdt-09 有 117 台设备、189 条 AP 资源。目标 hzl10 有 948 条资源，开发同名局点为 939 条。开发独有 demo，目标另有六个开发根缺少的局点。迁移应以目标逐局点保留业务事实，在 staging 按稳定 ID 合并经核验的工程记录。不同来源的数量差不能作为删除依据。

@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import EngineeringContextPanel from '../rail-transit/EngineeringContextPanel.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { CopyDocument, Edit, FolderOpened, Refresh, View } from '@element-plus/icons-vue'
@@ -1297,11 +1296,9 @@ function errorMessage(cause: unknown, fallback: string): string {
                   <el-descriptions-item label="备用地址">{{ formatValue(overview.backup_address) }}</el-descriptions-item>
                   <el-descriptions-item label="MAC">{{ formatValue(overview.mac_address) }}</el-descriptions-item>
                   <el-descriptions-item label="类型">{{ formatValue(overview.device_type) }}</el-descriptions-item>
-                  <el-descriptions-item label="建设阶段">{{ formatEnumeratedValue('project_phase', overview.project_phase) }}</el-descriptions-item>
                   <el-descriptions-item label="当前工作状态">{{ formatEnumeratedValue('work_scope_status', overview.work_scope_status) }}</el-descriptions-item>
                   <el-descriptions-item label="当前工作状态说明">{{ formatValue(overview.work_scope_reason) }}</el-descriptions-item>
                   <el-descriptions-item label="工作状态更新时间">{{ formatTime(overview.work_scope_updated_at) }}</el-descriptions-item>
-                  <el-descriptions-item label="站点">{{ formatValue(overview.station) }}</el-descriptions-item>
                   <el-descriptions-item label="位置">{{ formatValue(overview.location) }}</el-descriptions-item>
                   <el-descriptions-item label="连接状态">{{ formatValue(overview.connection_status) }}</el-descriptions-item>
                   <el-descriptions-item label="型号">{{ formatValue(overview.model) }}</el-descriptions-item>
@@ -1309,10 +1306,6 @@ function errorMessage(cause: unknown, fallback: string): string {
                   <el-descriptions-item label="BootROM">{{ formatValue(overview.bootrom_version) }}</el-descriptions-item>
                   <el-descriptions-item label="运行时间">{{ formatValue(overview.uptime) }}</el-descriptions-item>
                 </el-descriptions>
-
-                <section class="detail-section engineering-context">
-                  <EngineeringContextPanel :context="overview.engineering_context" />
-                </section>
 
               <section class="detail-section">
                 <h3>平台事实</h3>

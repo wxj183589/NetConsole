@@ -86,13 +86,14 @@ describe('AC Management polling store', () => {
     store.filters.ac_id = 'ac-1'
     store.filters.page = 4
     store.multiFilters.statuses = ['online', 'offline']
-    store.multiFilters.stations = ['车站A', '车站B']
+    store.multiFilters.models = ['WA6522']
     store.applyFilters()
     await vi.waitFor(() => expect(listAcAps).toHaveBeenCalledOnce())
     expect(listAcAps).toHaveBeenCalledWith(expect.objectContaining({
       ac_id: 'ac-1', page: 1,
-      statuses: ['online', 'offline'], stations: ['车站A', '车站B'],
+      statuses: ['online', 'offline'], models: ['WA6522'],
     }))
+    expect(vi.mocked(listAcAps).mock.calls[0][0]).not.toHaveProperty('stations')
   })
 
   it('does not overlap AP requests and reports after three failures', async () => {

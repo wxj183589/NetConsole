@@ -91,7 +91,7 @@ describe('AC Management resource view', () => {
     expect(source).toContain("abnormal: '光衰大'")
     expect(source).toContain("no_data: '无数据'")
     expect(source).toContain('v-model="store.multiFilters.optical_statuses"')
-    expect(source).toContain('v-model="store.multiFilters.stations"')
+    expect(source).not.toContain('v-model="store.multiFilters.stations"')
     expect(source).toContain('...store.multiFilters')
     expect(source).not.toContain('label="一般告警" value="warning"')
     expect(source).not.toContain('label="严重告警" value="critical"')
@@ -146,12 +146,12 @@ describe('AC Management resource view', () => {
   })
 
   it('uses generated selectable options for FIT-AP resource metadata filters', () => {
-    expect(source).toContain('store.filterOptions.stations')
-    expect(source).toContain('store.filterOptions.sections')
+    expect(source).not.toContain('store.filterOptions.stations')
+    expect(source).not.toContain('store.filterOptions.sections')
     expect(source).toContain('store.filterOptions.models')
     expect(source).toContain('store.filterOptions.switches')
-    expect(source).toContain('placeholder="全部归属站点"')
-    expect(source).toContain('v-model="store.multiFilters.stations"')
+    expect(source).not.toContain('placeholder="全部归属站点"')
+    expect(source).not.toContain('v-model="store.multiFilters.stations"')
     expect(source).not.toContain('<el-input v-model="store.filters.station"')
     expect(source).not.toContain('<el-input v-model="store.filters.section"')
     expect(source).not.toContain('<el-input v-model="store.filters.model"')
@@ -184,18 +184,13 @@ describe('AC Management resource view', () => {
     expect(source).not.toContain('confirm_token')
   })
 
-  it('places rail metadata after AP-side receive optical attenuation', () => {
-    const orderedColumns = [
-      "acColumn('optical_rx_power', 'AP侧收光光衰'",
-      "acColumn('station', '归属站点'",
-      "acColumn('section', '归属区间'",
-      "acColumn('mileage', '里程'",
-      "acColumn('direction', '线路方向'",
-    ]
-
-    const positions = orderedColumns.map((column) => source.indexOf(column))
-    expect(positions.every((position) => position >= 0)).toBe(true)
-    expect(positions).toEqual([...positions].sort((left, right) => left - right))
+  it('keeps AP optical observations and delegates engineering fields to rail', () => {
+    expect(source).toContain("acColumn('optical_rx_power'")
+    expect(source).toContain('store.selected.optical.switch_rx_power')
+    expect(source).toContain("name: 'rail-trackside-ap-business'")
+    for (const field of ['station', 'section', 'mileage', 'direction']) {
+      expect(source).not.toContain(`acColumn('${field}'`)
+    }
   })
 
   it('uses the shared table component instead of private column sizing and visibility state', () => {
@@ -210,7 +205,7 @@ describe('AC Management resource view', () => {
   it('uses topology ordering, short interface display, and keeps LLDP station inference advisory', () => {
     expect(source).toContain("sort_by: 'topology'")
     expect(source).toContain('displayInterfaceName')
-    expect(source).toContain('自动关联信息（只读）')
+    expect(source).not.toContain('自动关联信息（只读）')
     expect(editorSource).toContain('saveAcFitApMetadata(ap.value.ac_id, ap.value.id, { ...form })')
   })
 

@@ -32,6 +32,7 @@ const props = defineProps<{
   device?: DeviceListItem | null
   deviceUuids: string[]
   selectedDevices: Array<{ device_uuid: string; name: string; primary_address?: string; project_phase?: ProjectPhase | null; work_scope_status?: WorkScopeStatus | null; device_role?: string; device_type?: string | null }>
+  basicOnly?: boolean
   engineeringOnly?: boolean
   categories: Array<{ code: string; label: string; subcategories: Array<{ code: string; label: string }> }>
   vendors: Array<{ value: string; label: string }>
@@ -138,7 +139,8 @@ const singleChangedFields = computed(() => {
 })
 
 function enabledPayload(): Partial<Record<DeviceMaintenanceField, unknown>> {
-  return Object.fromEntries(batchFields.filter(field => enabled[field] && isFieldWritable(field)).map(field => [field, profile.value[field]]))
+  const fields = props.basicOnly ? basicFields : batchFields
+  return Object.fromEntries(fields.filter(field => enabled[field] && isFieldWritable(field)).map(field => [field, profile.value[field]]))
 }
 
 function allTargetsAreAc(): boolean {
@@ -273,7 +275,7 @@ function displayValue(value: unknown): string {
         <div v-if="mode === 'batch'" class="selection-summary">
           <strong>已选择 {{ deviceUuids.length }} 台设备</strong>
           <span v-for="device in selectedSummary" :key="device.device_uuid">
-            {{ device.name }} · {{ device.primary_address || '—' }} · {{ phaseOptions.find(item => item.value === device.project_phase)?.label || '未指定' }} · {{ device.work_scope_status === 'excluded' ? '不参与收集' : device.work_scope_status === 'included' ? '参与收集' : '—' }}
+            {{ device.name }} · {{ device.primary_address || '—' }} <template v-if="!basicOnly">· {{ phaseOptions.find(item => item.value === device.project_phase)?.label || '未指定' }} · {{ device.work_scope_status === 'excluded' ? '不参与收集' : device.work_scope_status === 'included' ? '参与收集' : '—' }}</template>
           </span>
           <small v-if="deviceUuids.length > selectedSummary.length">另有 {{ deviceUuids.length - selectedSummary.length }} 台跨页选择设备</small>
         </div>
@@ -314,7 +316,7 @@ function displayValue(value: unknown): string {
           </div>
         </section>
 
-        <section v-if="group === 'engineering' || mode === 'batch'" class="field-section">
+        <section v-if="!basicOnly && (group === 'engineering' || mode === 'batch')" class="field-section">
           <h3>工程属性</h3>
           <div class="field-grid">
             <el-form-item v-for="field in engineeringFields" :key="field" :label="fieldLabel(field)" class="switch-field">
@@ -330,7 +332,7 @@ function displayValue(value: unknown): string {
           </div>
         </section>
 
-        <section v-if="!engineeringOnly && (group === 'relationships' || mode === 'batch')" class="field-section">
+        <section v-if="!basicOnly && !engineeringOnly && (group === 'relationships' || mode === 'batch')" class="field-section">
           <h3>工程关联</h3>
           <el-alert v-if="!options" title="工程关联选项暂不可用，不允许使用自由文本建立关联" type="warning" :closable="false" />
           <div class="field-grid">

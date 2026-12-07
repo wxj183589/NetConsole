@@ -417,8 +417,8 @@ describe('AC Management optical detail behavior', () => {
 
     await wrapper.findAll('button').find((button) => button.text().includes('更多筛选'))?.trigger('click')
 
-    expect(wrapper.text()).toContain('小洋江站')
-    expect(wrapper.text()).toContain('小洋江-鄞州大道')
+    expect(wrapper.find('[placeholder="全部归属站点"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('小洋江-鄞州大道')
     expect(wrapper.text()).toContain('WA6522')
     expect(wrapper.text()).toContain('01-小洋江站1')
     wrapper.unmount()

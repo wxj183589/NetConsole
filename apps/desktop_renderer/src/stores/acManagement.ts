@@ -57,8 +57,6 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     page_size: 50,
     query: '',
     status: '',
-    station: '',
-    section: '',
     model: '',
     switch: '',
     optical_status: '',
@@ -68,8 +66,6 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   const multiFilters = reactive({
     statuses: [] as string[],
     optical_statuses: [] as string[],
-    stations: [] as string[],
-    sections: [] as string[],
     models: [] as string[],
     switches: [] as string[],
   })

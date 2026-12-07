@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { requestTaskCenterOpen } from '../../task-center/events'
 import ContextPanel from '../../components/workspace/ContextPanel.vue'
-import EngineeringContextPanel from '../../components/rail-transit/EngineeringContextPanel.vue'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Download, MoreFilled, Refresh, View } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
@@ -109,10 +108,8 @@ const lastResourceExportTask = ref<AcWebTask | null>(null)
 const recentInvariantWarnings = new Set<string>()
 const recentTitle = computed(() => ({ radio: 'Radio 最近变化', lldp: 'LLDP 最近变化', optical: '光衰最近变化' }[recentKind.value]))
 const fitApAdvancedFilterCount = computed(() => [
-  store.multiFilters.sections.length,
   store.multiFilters.models.length,
   store.multiFilters.switches.length,
-  store.filters.section,
   store.filters.model,
   store.filters.switch,
 ].filter(Boolean).length)
@@ -157,10 +154,6 @@ const columns: NcTableColumn<AcAp>[] = [
   acColumn('lldp_status', 'LLDP 状态', 'status'),
   acColumn('optical_status', '光衰状态', 'status', { sortable: 'custom', cellKind: 'tag' }),
   acColumn('optical_rx_power', 'AP侧收光光衰', 'number', { sortable: 'custom' }),
-  acColumn('station', '归属站点', 'text', { sortable: 'custom' }),
-  acColumn('section', '归属区间', 'text', { sortable: 'custom' }),
-  acColumn('mileage', '里程', 'mileage', { sortable: 'custom' }),
-  acColumn('direction', '线路方向'),
   acColumn('updated_at', '最近更新时间', 'datetime', { sortable: 'custom' }),
   acColumn('actions', '操作', 'actions', { cellKind: 'actions', actionLabels: ['详情'] }),
 ]
@@ -315,8 +308,6 @@ function clearFilters(): void {
   Object.assign(store.filters, {
     query: '',
     status: '',
-    station: '',
-    section: '',
     model: '',
     switch: '',
     optical_status: '',
@@ -330,10 +321,8 @@ function clearFilters(): void {
 }
 
 function clearFitApAdvancedFilters(): void {
-  store.filters.section = ''
   store.filters.model = ''
   store.filters.switch = ''
-  store.multiFilters.sections = []
   store.multiFilters.models = []
   store.multiFilters.switches = []
   store.applyFilters()
@@ -384,8 +373,6 @@ async function exportFitApResources(command: string): Promise<void> {
           optical_status: store.filters.optical_status,
           ap_group: store.filters.ap_group,
           ap_group_model: store.filters.ap_group_model,
-          station: store.filters.station,
-          section: store.filters.section,
           model: store.filters.model,
           switch: store.filters.switch,
           ...store.multiFilters,
@@ -499,9 +486,6 @@ function handleSort(event: { prop: string; order: 'ascending' | 'descending' | n
     name: 'name',
     ip: 'ip',
     status: 'status',
-    station: 'station',
-    section: 'section',
-    mileage: 'mileage',
     optical_status: 'optical_status',
     optical_rx_power: 'optical_value',
     updated_at: 'updated_at',
@@ -661,7 +645,7 @@ async function copyText(value: string): Promise<void> {
 }
 
 async function copyApRow(row: AcAp): Promise<void> {
-  await copyText([row.name, row.ip, row.mac, statusLabel(row.status), row.model, row.station, row.switch_name, row.switch_interface].join('\t'))
+  await copyText([row.name, row.ip, row.mac, statusLabel(row.status), row.model, row.switch_name, row.switch_interface].join('\t'))
 }
 
 async function requestExternalTerminal(row: AcAp): Promise<void> {
@@ -932,7 +916,6 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
         <el-descriptions-item label="管理地址">{{ display(store.activeAc.management_ip) }}</el-descriptions-item>
         <el-descriptions-item label="HTTPS 端口">{{ display(store.activeAc.https_port) }}</el-descriptions-item>
       </el-descriptions>
-      <EngineeringContextPanel v-if="acDetailsExpanded" :context="store.activeAc.engineering_context" />
     </div>
 
     <div v-if="store.activeAc" class="summary-grid summary-grid--compact">
@@ -953,13 +936,11 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
             <el-input v-model="store.filters.query" clearable placeholder="AP 名称 / IP / MAC" @keyup.enter="store.applyFilters" />
             <NcMultiValueFilter v-model="store.multiFilters.statuses" :options="['online', 'offline', 'unauthenticated']" :labels="{ online: '在线', offline: '离线', unauthenticated: '未认证' }" placeholder="全部 AP 状态" />
             <NcMultiValueFilter v-model="store.multiFilters.optical_statuses" :options="['normal', 'abnormal', 'no_data']" :labels="{ normal: '正常', abnormal: '光衰大', no_data: '无数据' }" placeholder="全部光衰状态" />
-            <NcMultiValueFilter v-model="store.multiFilters.stations" :options="store.filterOptions.stations" placeholder="全部归属站点" />
             <el-button type="primary" @click="store.applyFilters">应用筛选</el-button>
             <el-button :type="fitApAdvancedFiltersActive ? 'primary' : undefined" plain @click="fitApAdvancedExpanded = !fitApAdvancedExpanded">更多筛选<span v-if="fitApAdvancedFilterCount">（{{ fitApAdvancedFilterCount }}）</span></el-button>
             <el-button @click="clearFilters">清除</el-button>
           </div>
           <div v-if="fitApAdvancedExpanded" class="advanced-filter-panel">
-            <NcMultiValueFilter v-model="store.multiFilters.sections" :options="store.filterOptions.sections" placeholder="全部归属区间" />
             <NcMultiValueFilter v-model="store.multiFilters.models" :options="store.filterOptions.models" placeholder="全部型号" />
             <NcMultiValueFilter v-model="store.multiFilters.switches" :options="store.filterOptions.switches" placeholder="全部交换机" />
             <el-button v-if="fitApAdvancedFiltersActive" link type="primary" @click="clearFitApAdvancedFilters">清除高级筛选</el-button>
@@ -1098,8 +1079,6 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
           <el-descriptions-item v-if="store.selected.serial_number !== undefined" label="序列号">{{ display(store.selected.serial_number) }}</el-descriptions-item>
           <el-descriptions-item label="所属 AC">{{ display(store.selected.ap.ac_name) }}</el-descriptions-item>
           <el-descriptions-item :label="t('ac.ap.group', 'AP 分组')">{{ display(store.selected.detail?.ap_group_name) }}</el-descriptions-item>
-          <el-descriptions-item label="站点">{{ display(store.selected.ap.effective_station_name || store.selected.ap.station) }}</el-descriptions-item>
-          <el-descriptions-item label="区间">{{ display(store.selected.ap.section) }}</el-descriptions-item>
           <el-descriptions-item label="无线状态">{{ statusLabel(store.selected.ap.status) }}</el-descriptions-item>
           <el-descriptions-item label="关联交换机">{{ display(store.selected.ap.switch_name) }}</el-descriptions-item>
         </el-descriptions>
@@ -1134,23 +1113,9 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
             <el-descriptions-item label="Boot 版本">{{ display(store.selected.ap.boot_version) }}</el-descriptions-item>
             <el-descriptions-item label="详细信息更新时间">{{ formatTime(store.selected.ap.detail_updated_at) }}</el-descriptions-item>
             <el-descriptions-item label="上线时长">{{ display(store.selected.ap.online_time) }}</el-descriptions-item>
-            <el-descriptions-item label="当前有效归属站点">{{ display(store.selected.ap.effective_station_name || store.selected.ap.station) }}</el-descriptions-item>
-            <el-descriptions-item label="关联来源">{{ display(store.selected.ap.station_source_detail || store.selected.ap.station_source) }}</el-descriptions-item>
-            <el-descriptions-item label="归属区间">{{ display(store.selected.ap.section) }}</el-descriptions-item>
-            <el-descriptions-item label="里程">{{ display(store.selected.ap.mileage) }}</el-descriptions-item>
-            <el-descriptions-item label="线路方向">{{ display(store.selected.ap.direction) }}</el-descriptions-item>
           </el-descriptions>
 
-          <div class="metadata-editor">
-            <div class="section-heading"><h3>自动关联信息（只读）</h3></div>
-            <el-descriptions :column="2" border>
-              <el-descriptions-item label="基础资料站点">{{ display(store.selected.ap.auto_station_name) }}</el-descriptions-item>
-              <el-descriptions-item label="基础资料 AP">{{ display(store.selected.ap.trackside_ap_name) }}</el-descriptions-item>
-              <el-descriptions-item label="LLDP 建议站点">{{ display(store.selected.ap.lldp_suggested_station_name) }}</el-descriptions-item>
-              <el-descriptions-item label="AC 原始站点">{{ display(store.selected.ap.resource_station_text) }}</el-descriptions-item>
-            </el-descriptions>
-            <RouterLink :to="{ name: 'rail-trackside-ap-business', query: { engineering_ap: store.selected.ap.id } }">在轨交中编辑工程关联</RouterLink>
-          </div>
+          <RouterLink :to="{ name: 'rail-trackside-ap-business', query: { engineering_ap: store.selected.ap.id } }">在轨交中编辑工程关联</RouterLink>
 
           <h3 class="detail-section-title">AC 连接记录</h3>
           <el-descriptions :column="2" border>

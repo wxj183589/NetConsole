@@ -4,7 +4,8 @@ import source from './DeviceArchiveMaintenanceDialog.vue?raw'
 
 describe('device archive maintenance dialog', () => {
   it('only submits explicitly enabled batch fields and requires preview confirmation', () => {
-    expect(source).toContain("batchFields.filter(field => enabled[field] && isFieldWritable(field))")
+    expect(source).toContain("props.basicOnly ? basicFields : batchFields")
+    expect(source).toContain("fields.filter(field => enabled[field] && isFieldWritable(field))")
     expect(source).toContain('previewDeviceMaintenance({ device_uuids: props.deviceUuids, fields')
     expect(source).toContain('explicit_confirmation: true')
     expect(source).toContain('未列出的字段保持原值')

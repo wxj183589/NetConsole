@@ -2435,13 +2435,6 @@ function deviceListErrorMessage(cause: unknown): string {
             <template v-if="contextDevice.last_collected_at"><dt>最近采集</dt><dd>{{ contextDevice.last_collected_at }}</dd></template>
           </dl>
         </section>
-        <section class="device-detail-section">
-          <h3>工程关联</h3>
-          <dl>
-            <template v-if="contextDevice.station"><dt>站点</dt><dd>{{ contextDevice.station }}</dd></template>
-            <dt>关联</dt><dd>{{ contextDevice.engineering_affiliation || '—' }}</dd>
-          </dl>
-        </section>
         <div class="device-detail-actions">
           <el-button plain type="primary" @click="openDetail(contextDevice)">{{ t('nav.device-archives', '设备档案') }}</el-button>
           <el-button :disabled="!isFeatureEnabled('capability.devices.write')" @click="editRow(contextDevice)">编辑</el-button>

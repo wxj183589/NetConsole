@@ -8,7 +8,6 @@ interface ArchiveQuery {
   categoryValues: string[]
   subcategoryValues: string[]
   connectionValues: string[]
-  projectPhaseValues: string[]
   workScopeValues: string[]
   page: number
   pageSize: number
@@ -18,7 +17,7 @@ interface ArchiveQuery {
 
 const defaultQuery = (): ArchiveQuery => ({
   group: '', search: '', vendorValues: [], categoryValues: [], subcategoryValues: [], connectionValues: [],
-  projectPhaseValues: [], workScopeValues: [], page: 1, pageSize: 50, sortBy: 'default', sortOrder: 'asc',
+  workScopeValues: [], page: 1, pageSize: 50, sortBy: 'default', sortOrder: 'asc',
 })
 
 let savedQuery: { site: string; query: ArchiveQuery } | undefined
@@ -41,7 +40,7 @@ import { isFeatureEnabled } from '../../features'
 import { t } from '../../i18n/runtime'
 import { readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
 import { activeSiteContext } from '../../stores/siteContext'
-import type { DeviceDetailResponse, DeviceGroup, DeviceListItem, DevicePage, ProjectPhase, WorkScopeStatus } from '../../types/deviceManagement'
+import type { DeviceDetailResponse, DeviceGroup, DeviceListItem, DevicePage, WorkScopeStatus } from '../../types/deviceManagement'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 import { notifyDeviceInventoryChanged, observeDeviceInventoryChanged } from '../../workspace/device-inventory-events'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
@@ -73,7 +72,6 @@ const selectedDeviceRows = ref<Record<string, DeviceListItem>>({})
 let restoringSelection = false
 const maintenanceVisible = ref(false)
 const maintenanceMode = ref<'single' | 'batch'>('single')
-const maintenanceGroup = ref<'basic' | 'engineering' | 'relationships'>('basic')
 const sharedLayoutKey = 'device-management.layout:v1' as const
 const storedLayout = readUiPreference<{ contextWidth?: number }>(sharedLayoutKey, {})
 const detailWidth = ref(storedLayout.contextWidth ?? 384)
@@ -116,16 +114,13 @@ const archiveColumns = computed<NcTableColumn<DeviceListItem>[]>(() => [
   { key: 'mac_address', label: 'MAC 地址', valueType: 'mac', minWidth: 152, stretch: 'normal', visible: false },
   { key: 'serial_number', label: '序列号', valueType: 'text', minWidth: 152, stretch: 'normal', visible: false },
   { key: 'login_protocol', label: '登录协议', valueType: 'text', width: 104, stretch: 'none', visible: false },
-  { key: 'station', label: '归属站点', valueType: 'text', minWidth: 138, stretch: 'normal' },
   { key: 'site_name', label: '所属局点', valueType: 'text', minWidth: 152, stretch: 'normal', visible: false, displayValue: () => result.value?.site_name || '—' },
-  { key: 'project_phase', label: '建设阶段', valueType: 'status', cellKind: 'tag', width: 104, stretch: 'none' },
   { key: 'work_scope_status', label: '参与收集', valueType: 'status', cellKind: 'tag', width: 126, stretch: 'none' },
   { key: 'connection_status', label: '连接状态', valueType: 'status', cellKind: 'tag', width: 112, stretch: 'none' },
   { key: 'metadata_updated_at', label: '资料更新时间', valueType: 'datetime', minWidth: 168, stretch: 'none' },
   { key: 'system_name', label: '系统名', valueType: 'name', minWidth: 150, stretch: 'normal', visible: false },
   { key: 'group_name', label: '设备分组', valueType: 'text', minWidth: 132, stretch: 'normal', visible: false, displayValue: row => row.group_name || '未分组' },
   { key: 'backup_address', label: '备用地址', valueType: 'ip', minWidth: 142, stretch: 'normal', visible: false },
-  { key: 'engineering_affiliation', label: '工程关联', valueType: 'description', minWidth: 180, stretch: 'priority', visible: false },
   { key: 'collection_support', label: '采集适配', valueType: 'status', minWidth: 118, stretch: 'none', visible: false, displayValue: row => row.collection_support?.supported ? '已支持' : '暂未适配' },
   { key: 'remark', label: '备注', valueType: 'description', minWidth: 180, stretch: 'priority', visible: false },
   { key: 'last_collected_at', label: '最后采集时间', valueType: 'datetime', minWidth: 168, stretch: 'none', visible: false },
@@ -144,7 +139,7 @@ async function load(page = query.page): Promise<void> {
     search: query.search, page, page_size: query.pageSize, work_scope_status: 'all' as const,
     group_values: selection.value, vendor_values: query.vendorValues,
     device_category_values: query.categoryValues, device_subcategory_values: query.subcategoryValues,
-    connection_status_values: query.connectionValues, project_phase_values: query.projectPhaseValues,
+    connection_status_values: query.connectionValues,
     work_scope_status_values: query.workScopeValues, sort_by: query.sortBy, sort_order: query.sortOrder,
   }
   await requestPage(JSON.stringify([site, params]), signal => listDevices(params, signal))
@@ -219,14 +214,12 @@ function clearArchiveSelection(): void {
 function openBatchMaintenance(): void {
   if (!selectedDeviceUuids.value.length) return
   maintenanceMode.value = 'batch'
-  maintenanceGroup.value = 'engineering'
   maintenanceVisible.value = true
 }
 
-function openSingleMaintenance(group: typeof maintenanceGroup.value): void {
+function openSingleMaintenance(): void {
   if (!selectedRow.value) return
   maintenanceMode.value = 'single'
-  maintenanceGroup.value = group
   maintenanceVisible.value = true
 }
 
@@ -283,7 +276,6 @@ function openConsole(): void {
 }
 
 function formatValue(value: unknown): string { return value === null || value === undefined || value === '' ? '—' : String(value) }
-function phaseLabel(value: ProjectPhase | undefined): string { return ({ phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' } as Record<string, string>)[value || ''] || '—' }
 function workScopeLabel(value: WorkScopeStatus | undefined): string { return value === 'included' ? '参与收集' : value === 'excluded' ? '不参与收集' : '—' }
 function connectionLabel(value: string): string { return ({ UNKNOWN: '未测试', TESTING: '测试中', REACHABLE: '可达', UNREACHABLE: '不可达', AUTH_FAILED: '认证失败', ERROR: '任务异常' } as Record<string, string>)[value] || value || '—' }
 
@@ -354,11 +346,10 @@ onBeforeUnmount(() => { loadVersion++; detailGeneration++; stopObservingDeviceIn
             <el-button native-type="submit">{{ t('device_archive.search_action', '搜索') }}</el-button>
           </form>
           <div class="archive-filter-row archive-filter-row--advanced">
-            <NcMultiValueFilter v-model="query.projectPhaseValues" :options="['phase_1', 'phase_2', 'phase_3', 'other', 'unspecified']" :labels="{ phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' }" placeholder="全部建设阶段" @change="changeFilters" />
             <NcMultiValueFilter v-model="query.workScopeValues" :options="['included', 'excluded']" :labels="{ included: '参与收集', excluded: '不参与收集' }" placeholder="全部参与范围" @change="changeFilters" />
             <el-select v-model="query.sortBy" aria-label="档案排序字段" @change="changeFilters">
               <el-option label="默认排序" value="default" /><el-option label="按名称" value="name" /><el-option label="按管理 IP" value="primary_address" />
-              <el-option label="按站点" value="station" /><el-option label="按资料更新时间" value="metadata_updated_at" /><el-option label="按最后采集时间" value="last_collected_at" />
+              <el-option label="按资料更新时间" value="metadata_updated_at" /><el-option label="按最后采集时间" value="last_collected_at" />
               <el-option label="按采集状态" value="last_collect_status" /><el-option label="按连接状态" value="status" />
             </el-select>
             <el-select v-model="query.sortOrder" aria-label="档案排序方向" @change="changeFilters"><el-option label="升序" value="asc" /><el-option label="降序" value="desc" /></el-select>
@@ -371,7 +362,6 @@ onBeforeUnmount(() => { loadVersion++; detailGeneration++; stopObservingDeviceIn
           <el-skeleton v-if="showSkeleton" :rows="6" aria-busy="true" />
           <NcDataTable v-else-if="result" ref="archiveTable" v-loading="state === 'REFRESHING'" compact table-id="device-archive-list-v2" route-key="/devices/archive"
             :data="result.items" :columns="archiveColumns" row-key="device_uuid" height="100%" :empty-text="t('device_archive.empty', '没有匹配的设备')" @selection-change="onSelectionChange" @row-dblclick="openArchive">
-            <template #cell-project_phase="{ row }"><el-tag effect="plain">{{ phaseLabel(row.project_phase) }}</el-tag></template>
             <template #cell-work_scope_status="{ row }"><el-tag :type="row.work_scope_status === 'included' ? 'success' : 'info'">{{ workScopeLabel(row.work_scope_status) }}</el-tag></template>
             <template #cell-connection_status="{ row }"><el-tag :type="row.connection_status === 'REACHABLE' ? 'success' : row.connection_status === 'AUTH_FAILED' || row.connection_status === 'ERROR' ? 'danger' : 'info'">{{ connectionLabel(row.connection_status) }}</el-tag></template>
             <template #cell-actions="{ row }"><el-button link type="primary" :icon="View" @click="openArchive(row)">查看</el-button></template>
@@ -399,9 +389,8 @@ onBeforeUnmount(() => { loadVersion++; detailGeneration++; stopObservingDeviceIn
                 <dt>厂商</dt><dd>{{ formatValue(archiveDetail.device.vendor_label || archiveDetail.device.device_vendor) }}</dd><dt>大类</dt><dd>{{ formatValue(archiveDetail.device.device_category_label) }}</dd>
                 <dt>子类</dt><dd>{{ formatValue(archiveDetail.device.device_subcategory_label) }}</dd><dt>型号</dt><dd>{{ formatValue(archiveDetail.fact?.model || archiveDetail.device.device_model) }}</dd>
               </dl></section>
-              <section><h3>工程与运行</h3><dl>
-                <dt>归属站点</dt><dd>{{ formatValue(archiveDetail.device.station) }}</dd><dt>建设阶段</dt><dd>{{ phaseLabel(archiveDetail.device.project_phase) }}</dd>
-                <dt>工程关联</dt><dd>{{ formatValue(archiveDetail.device.engineering_affiliation) }}</dd><dt>物理位置</dt><dd>{{ formatValue(archiveDetail.device.location) }}</dd>
+              <section><h3>设备运行</h3><dl>
+                <dt>物理位置</dt><dd>{{ formatValue(archiveDetail.device.location) }}</dd>
                 <dt>参与收集</dt><dd>{{ workScopeLabel(archiveDetail.device.work_scope_status) }}</dd>
                 <dt>连接状态</dt><dd>{{ connectionLabel(archiveDetail.device.connection_status) }}</dd><dt>系统版本</dt><dd>{{ formatValue(archiveDetail.fact?.software_version) }}</dd>
               </dl></section>
@@ -411,9 +400,7 @@ onBeforeUnmount(() => { loadVersion++; detailGeneration++; stopObservingDeviceIn
                 <dt>最近测试时间</dt><dd>{{ formatValue(archiveDetail.device.last_test_time) }}</dd><dt>备注</dt><dd>{{ formatValue(archiveDetail.device.remark) }}</dd>
               </dl></section>
               <div class="archive-detail-actions">
-                <el-button :icon="Edit" :disabled="!isFeatureEnabled('capability.devices.write')" @click="openSingleMaintenance('basic')">编辑基本资料</el-button>
-                <el-button :icon="Edit" :disabled="!isFeatureEnabled('capability.devices.write')" @click="openSingleMaintenance('engineering')">编辑工程属性</el-button>
-                <el-button :icon="Edit" :disabled="!isFeatureEnabled('capability.devices.write')" @click="openSingleMaintenance('relationships')">编辑关联关系</el-button>
+                <el-button :icon="Edit" :disabled="!isFeatureEnabled('capability.devices.write')" @click="openSingleMaintenance()">编辑基本资料</el-button>
                 <el-button :icon="Connection" @click="openConsole">控制台</el-button>
                 <el-button type="primary" plain @click="openFullDetail">打开完整技术档案</el-button>
               </div>
@@ -422,7 +409,7 @@ onBeforeUnmount(() => { loadVersion++; detailGeneration++; stopObservingDeviceIn
         </ContextPanel>
       </div>
     </div>
-    <DeviceArchiveMaintenanceDialog v-model="maintenanceVisible" :mode="maintenanceMode" :group="maintenanceGroup" :device="selectedRow"
+    <DeviceArchiveMaintenanceDialog v-model="maintenanceVisible" :mode="maintenanceMode" group="basic" basic-only :device="selectedRow"
       :device-uuids="maintenanceMode === 'single' && selectedRow ? [selectedRow.device_uuid] : selectedDeviceUuids"
       :selected-devices="maintenanceMode === 'single' && selectedRow ? [selectedRow] : selectedDevices"
       :categories="categoryRows" :vendors="(result?.classification_catalog?.vendors ?? []).map(item => ({ value: item.value, label: item.label }))"

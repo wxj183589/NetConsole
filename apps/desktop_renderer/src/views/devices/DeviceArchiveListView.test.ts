@@ -85,10 +85,10 @@ describe('device archive workbench', () => {
     expect(source).toContain('<DeviceGroupPanel')
     expect(source).toContain('<NcDataTable')
     expect(source).toContain('<ContextPanel')
-    expect(source).toContain('v-model="query.projectPhaseValues"')
+    expect(source).not.toContain('v-model="query.projectPhaseValues"')
     expect(source).toContain('v-model="query.workScopeValues"')
     expect(source).toContain('table-id="device-archive-list-v2"')
-    expect(source).toContain("key: 'engineering_affiliation', label: '工程关联'")
+    expect(source).not.toContain("key: 'engineering_affiliation', label: '工程关联'")
     expect(source).toContain("key: 'backup_address', label: '备用地址'")
     expect(source).toContain("key: 'mac_address', label: 'MAC 地址'")
     expect(source).toContain("key: 'serial_number', label: '序列号'")
@@ -108,8 +108,8 @@ describe('device archive workbench', () => {
     expect(source).toContain('批量设置')
     expect(source).toContain("position: absolute; inset-block: 0; inset-inline-end: 0")
     expect(source).toContain('编辑基本资料')
-    expect(source).toContain('编辑工程属性')
-    expect(source).toContain('编辑关联关系')
+    expect(source).not.toContain('编辑工程属性')
+    expect(source).not.toContain('编辑关联关系')
   })
 
   it('keeps selected device UUIDs while the current page is reloaded', async () => {
