@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import ElementPlus, { ElSelect, ElInput } from 'element-plus'
+import ElementPlus, { ElSelect, ElInput, ElOption } from 'element-plus'
 import RelationshipEditor from './RelationshipEditor.vue'
 import { setRendererFeaturesForTest } from '../../../features'
 const api = vi.hoisted(() => ({ relationshipCatalog: vi.fn(), currentRelationships: vi.fn(), relationshipHistory: vi.fn(), previewRelationship: vi.fn(), saveRelationship: vi.fn(), saveEngineeringProject: vi.fn(), acRelationshipResources: vi.fn() }))
@@ -55,6 +55,27 @@ describe('Engineering relationship editing', () => {
     api.relationshipCatalog.mockResolvedValue({ ...catalog, revision: 'r3' })
     await click(w, '刷新版本并保留草稿'); await click(w, '预览并校验')
     expect(api.previewRelationship).toHaveBeenLastCalledWith(expect.objectContaining({ source_uid: 'mr-new', base_revision: 'r3' }))
+  })
+  it('shows project metadata and preserves the stable project ID in the preview and save', async () => {
+    const id = 'phase1:a5216963eaf8f3f4'
+    const unnamed = 'phase1:5c328145ab2b9c7f'
+    api.relationshipCatalog.mockResolvedValue({ ...catalog, projects: [
+      { project_id: id, name: '试验线一期改造', stage: '一期' },
+      { project_id: unnamed, name: unnamed, stage: '' },
+    ] })
+    const w = render('station', 's1')
+    await flushPromises()
+    await click(w, '关联已有对象')
+    w.findAllComponents(ElSelect)[0].vm.$emit('update:modelValue', 'node_project')
+    await flushPromises()
+    const targets = w.findAllComponents(ElSelect)[1]
+    expect(targets.findAllComponents(ElOption).map(option => [option.props('label'), option.props('value')]))
+      .toEqual([['试验线一期改造', id], ['未命名建设项目', unnamed]])
+    targets.vm.$emit('update:modelValue', id)
+    await flushPromises()
+    await click(w, '预览并校验')
+    await click(w, '确认保存')
+    expect(api.saveRelationship).toHaveBeenCalledWith(expect.objectContaining({ relationship_type: 'node_project', target_uid: id }))
   })
   it('sends AC batch stations as one preview transaction', async () => {
     const w = render('ac', 'ac-1'); await flushPromises(); await click(w, '关联已有对象')

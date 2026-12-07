@@ -109,6 +109,11 @@ const parkingYardCount = computed(() => snapshot.value?.nodes.filter((item) => i
 const intervalCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'section').length ?? 0)
 const stationCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'station').length ?? 0)
 const trainCount = computed(() => snapshot.value?.nodes.filter((item) => item.kind === 'train').length ?? 0)
+const intervalsExpanded = ref(false)
+function toggleIntervals(event: MouseEvent): void {
+  event.preventDefault()
+  intervalsExpanded.value = !intervalsExpanded.value
+}
 const filteredGroups = computed(() => hierarchyGroups(snapshot.value, search.value))
 const relatedTasks = computed(() => {
   const deviceIds = new Set(selectedDevice.value ? [selectedDevice.value.device_uuid] : node.value?.devices.map(device => device.device_uuid))
@@ -586,8 +591,8 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
           <input v-model="search" type="search" placeholder="搜索编号、名称、历史名称或设备">
         </label>
         <button class="tree-root" type="button" :aria-pressed="!node && !showUnassociated" @click="selectNode()">{{ snapshot?.line_name || t('infrastructure.line_overview', '线路概览') }}</button>
-        <details v-for="group in filteredGroups" :key="group.name" open>
-          <summary>{{ group.name }} <span>{{ group.items.length }}</span></summary>
+        <details v-for="group in filteredGroups" :key="group.name" :open="group.name !== '站间区间' || intervalsExpanded">
+          <summary @click="group.name === '站间区间' && toggleIntervals($event)">{{ group.name }} <span>{{ group.items.length }}</span></summary>
           <InfrastructureTreeNode v-for="item in group.items" :key="item.uid" :node="item" :label="nodeLabel(item)" :selected-uid="selectedUid" :selected-device-id="selectedDevice?.device_uuid" :aps="aps"
             :station-workspace="item.uid === node?.uid ? stationWorkspace : undefined" :station-focus-ap-id="stationFocusApId"
             :style="{ marginInlineStart: `${Math.min(group.depth.get(item.uid) ?? 0, 8) * 12}px` }" @node="selectNode" @device="selectDevice" @ap="selectAp" @station-ap="stationFocusApId = $event" @context="openNodeContext" />
@@ -769,7 +774,7 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
         </section>
         <section v-if="relatedTasks.length && isFeatureEnabled('module.task_center')" class="node-section">
           <h4>{{ t('infrastructure.related_tasks', '相关任务') }}</h4>
-          <el-button v-for="task in relatedTasks" :key="task.id" link type="primary" @click="workspace.openOrActivateRoute('/tasks?task_id=' + encodeURIComponent(task.id))">{{ task.name || task.id }}</el-button>
+          <el-button v-for="task in relatedTasks" :key="task.id" link type="primary" @click="workspace.openOrActivateRoute('/tasks?task_id=' + encodeURIComponent(task.id))">{{ task.name || '未命名任务' }}</el-button>
         </section>
       </div>
       <div v-if="selectedDevice" class="workbench-column device-content" aria-label="设备详情">

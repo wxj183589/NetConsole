@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { engineeringProjectName } from './infrastructurePresentation'
 import { computed, onMounted, ref } from 'vue'
 import NcMultiValueFilter from '../../table/NcMultiValueFilter.vue'
 import { relationshipHistory } from '../../../api/railRelationships'
@@ -86,17 +87,21 @@ function affiliations(ids: string[]) {
   return ids.map(id => props.nodes.find(node => node.uid === id)?.name || id).join('、') || '未分配'
 }
 
+function projectName(id: string, fallback?: string): string {
+  const name = catalog.value?.projects.find(project => project.project_id === id)?.name
+  return engineeringProjectName(id, name?.trim() && name !== id ? name : fallback)
+}
 function projects(ids: string[]) {
-  return ids.map(id => catalog.value?.projects.find(project => project.project_id === id)?.name || id).join('、') || '无'
+  return ids.map(id => projectName(id)).join('、') || '无'
 }
 
 function phaseText(asset: OrganizationAsset) {
-  return asset.engineering_properties.map(item => `${item.project_name || item.project_id}：${({ phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' } as Record<string, string>)[item.construction_stage]}`).join('；') || '未指定'
+  return asset.engineering_properties.map(item => `${projectName(item.project_id, item.project_name)}：${({ phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' } as Record<string, string>)[item.construction_stage]}`).join('；') || '未指定'
 }
 
 function debuggingText(asset: OrganizationAsset) {
   const labels: Record<string, string> = { included: '是', excluded: '否', unspecified: '未指定' }
-  return asset.engineering_properties.map(item => `${item.project_name || item.project_id}：${labels[item.debugging_status]}`).join('；') || '未指定'
+  return asset.engineering_properties.map(item => `${projectName(item.project_id, item.project_name)}：${labels[item.debugging_status]}`).join('；') || '未指定'
 }
 
 function historyValue(row: RailRelationshipHistoryRecord, side: 'before' | 'after', key: string) {
@@ -189,17 +194,17 @@ async function showHistory() {
           <template v-if="!add">
             <el-form-item label="添加建设项目">
               <el-select v-model="addProjects" multiple filterable clearable>
-                <el-option v-for="project in catalog?.projects" :key="project.project_id" :label="project.name" :value="project.project_id" />
+                <el-option v-for="project in catalog?.projects" :key="project.project_id" :label="engineeringProjectName(project.project_id, project.name)" :value="project.project_id" />
               </el-select>
             </el-form-item>
             <el-form-item label="移除建设项目">
               <el-select v-model="removeProjects" multiple filterable clearable>
-                <el-option v-for="project in catalog?.projects" :key="project.project_id" :label="project.name" :value="project.project_id" />
+                <el-option v-for="project in catalog?.projects" :key="project.project_id" :label="engineeringProjectName(project.project_id, project.name)" :value="project.project_id" />
               </el-select>
             </el-form-item>
             <el-form-item label="工程属性项目">
               <el-select v-model="propertyProjects" multiple filterable clearable placeholder="留空则应用于全部现有项目">
-                <el-option v-for="project in availablePropertyProjects" :key="project.project_id" :label="project.name" :value="project.project_id" />
+                <el-option v-for="project in availablePropertyProjects" :key="project.project_id" :label="engineeringProjectName(project.project_id, project.name)" :value="project.project_id" />
               </el-select>
             </el-form-item>
             <el-form-item label="建设阶段">
@@ -236,7 +241,7 @@ async function showHistory() {
       <el-alert v-if="result?.failures.length" class="failure-summary" type="warning" :closable="false"
         :title="`${result.failures.length} 台设备未修改`">
         <ul><li v-for="failure in result.failures" :key="failure.device_uuid">
-          <strong>{{ all.find(asset => asset.device_uuid === failure.device_uuid)?.name || failure.device_uuid }}</strong>
+          <strong>{{ all.find(asset => asset.device_uuid === failure.device_uuid)?.name || '设备名称不可用' }}</strong>
           <span>{{ failure.message }}</span><code>{{ failure.code }}</code>
         </li></ul>
       </el-alert>

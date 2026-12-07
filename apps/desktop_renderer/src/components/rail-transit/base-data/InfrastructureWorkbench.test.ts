@@ -54,6 +54,10 @@ describe('Infrastructure workbench', () => {
       global: { stubs: { DeviceDetailPanel: true, RelationshipEditor: true, ElAlert: true, ElButton: true }, directives: { loading: () => {} } },
     })
     await flushPromises()
+    const intervals = wrapper.findAll('details').find(group => group.get('summary').text().startsWith('站间区间'))!
+    expect(intervals.attributes('open')).toBeUndefined()
+    await intervals.get('summary').trigger('click')
+    expect(intervals.attributes('open')).toBeDefined()
     expect(wrapper.text()).not.toContain('车辆段与停车场')
     expect(wrapper.text()).toContain('车辆段')
     expect(wrapper.text()).toContain('停车场')
@@ -63,7 +67,10 @@ describe('Infrastructure workbench', () => {
     await flushPromises()
     expect(api.getStationWorkspace).toHaveBeenCalledWith('demo', 'station-1', expect.any(AbortSignal), true)
     expect(wrapper.text()).toContain('大道站')
-    expect(wrapper.text()).toContain('方向规则')
+    expect(wrapper.text()).not.toContain('方向规则')
+    expect(intervals.attributes('open')).toBeDefined()
+    await intervals.get('summary').trigger('click')
+    expect(intervals.attributes('open')).toBeUndefined()
     expect(wrapper.find('.context-panel').exists()).toBe(false)
     expect(wrapper.get('.workbench-columns').classes()).toContain('context-closed')
     wrapper.unmount()

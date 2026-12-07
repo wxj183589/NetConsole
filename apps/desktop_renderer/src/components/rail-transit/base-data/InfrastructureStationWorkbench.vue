@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
-  ArrowDown, ArrowUp, Close, Connection, Edit, Guide, Link, Monitor,
+  ArrowDown, ArrowUp, Close, Connection, Edit, Link, Monitor,
   OfficeBuilding, Refresh, Search, Switch,
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -44,8 +44,13 @@ const formalSectionFilter = ref('')
 const expandedSwitches = ref<string[]>([])
 const selectedIds = ref<string[]>([])
 const activeAp = ref<StationApResource>()
-const drawerOpen = ref(false)
-const drawerTab = ref<'base' | 'assignment' | 'history' | 'design'>('base')
+const detailOpen = ref(false)
+const workbenchElement = ref<HTMLElement>()
+const detailElement = ref<HTMLElement>()
+const detailAlignStart = ref(false)
+const detailTop = ref(8)
+let detailTrigger: HTMLElement | undefined
+const detailTab = ref<'base' | 'assignment' | 'history' | 'design'>('base')
 const designs = ref<PublishedDesignPoint[]>([])
 const designDetails = ref<PublishedDesignPoint>()
 const actualChainage = computed(() => formatRailActualChainage(activeAp.value?.mileage))
@@ -289,11 +294,25 @@ async function load(): Promise<void> {
     if (!controller.signal.aborted) loading.value = false
   }
 }
-async function selectAp(ap: StationApResource): Promise<void> {
+function closeApDetail(): void {
+  detailOpen.value = false
+  if (detailTrigger?.isConnected) detailTrigger.focus({ preventScroll: true })
+}
+
+async function selectAp(ap: StationApResource, event?: MouseEvent): Promise<void> {
+  const bounds = workbenchElement.value?.getBoundingClientRect()
+  const trigger = event?.currentTarget || document.activeElement
+  detailTrigger = trigger instanceof HTMLElement && workbenchElement.value?.contains(trigger) ? trigger : undefined
+  const anchor = detailTrigger?.getBoundingClientRect()
+  detailAlignStart.value = Boolean(bounds?.width && anchor && anchor.left + anchor.width / 2 > bounds.left + bounds.width * .6)
+  detailTop.value = bounds?.height && anchor
+    ? Math.max(2, Math.min(18, (anchor.top - bounds.top) / bounds.height * 100)) : 8
   activeAp.value = ap
-  drawerOpen.value = true
-  drawerTab.value = 'base'
+  detailOpen.value = true
+  detailTab.value = 'base'
   history.value = []
+  await nextTick()
+  detailElement.value?.focus({ preventScroll: true })
 }
 async function loadHistory(): Promise<void> {
   if (!activeAp.value?.ap_identity_entity_id || historyLoading.value) return
@@ -402,7 +421,7 @@ function updateAreaType(value: string | number | boolean | undefined): void {
 function inspectPending(ap: StationApResource): void {
   view.value = 'device'
   void selectAp(ap)
-  drawerTab.value = hasAreaAssignment(ap) && designEnabled.value ? 'design' : 'assignment'
+  detailTab.value = hasAreaAssignment(ap) && designEnabled.value ? 'design' : 'assignment'
 }
 
 watch([() => props.siteId, () => props.node.uid], () => {
@@ -418,7 +437,7 @@ watch([() => props.siteId, () => props.node.uid], () => {
   designBatch.value = undefined
   selectedIds.value = []
   activeAp.value = undefined
-  drawerOpen.value = false
+  detailOpen.value = false
   designDialog.value = false
   designDetails.value = undefined
   void load()
@@ -445,11 +464,11 @@ watch(() => props.focusApId, id => {
   const ap = workspace.value?.aps.find(item => item.ap_identity_entity_id === id || item.row_id === id)
   if (ap) void selectAp(ap)
 })
-watch(drawerTab, value => { if (value === 'history') void loadHistory() })
+watch(detailTab, value => { if (value === 'history') void loadHistory() })
 </script>
 
 <template>
-  <section v-loading="loading" class="station-workbench" aria-label="正线车站工作区">
+  <section ref="workbenchElement" v-loading="loading" class="station-workbench" aria-label="正线车站工作区">
     <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" />
     <template v-if="workspace">
       <header class="station-header">
@@ -460,22 +479,17 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
           <el-tag type="info">{{ stageLabels[workspace.construction_stage] }}</el-tag>
           <el-tag :type="workspace.work_scope_status === 'included' ? 'success' : 'info'">{{ workspace.work_scope_status === 'included' ? '参与收集' : workspace.work_scope_status === 'excluded' ? '不参与收集' : '收集状态未指定' }}</el-tag>
         </div>
-        <el-button :icon="Refresh" @click="load">刷新</el-button>
-      </header>
-
-      <div class="station-summary-grid">
-        <div class="direction-rule" :class="{ warning: !workspace.direction_configured }">
-          <el-icon><Guide /></el-icon><span><strong>方向规则：</strong>{{ workspace.direction_rule }}</span>
-          <el-tag v-if="!workspace.direction_configured" size="small" type="warning">里程或方向资料未配置</el-tag>
+        <div class="station-header-actions">
+          <aside class="switch-map">
+            <h3><el-icon><Switch /></el-icon>交换机映射</h3>
+            <button v-for="item in workspace.switches" :key="item.device_uuid" type="button" @click="view='device';switchFilter=item.device_uuid">
+              <span><el-icon><Connection /></el-icon>{{ item.name }}</span><b>下挂 AP：{{ item.ap_count }} 台</b>
+            </button>
+            <p v-if="!workspace.switches.length">当前车站没有关联交换机</p>
+          </aside>
+          <el-button :icon="Refresh" @click="load">刷新</el-button>
         </div>
-        <aside class="switch-map">
-          <h3><el-icon><Switch /></el-icon>交换机映射</h3>
-          <button v-for="item in workspace.switches" :key="item.device_uuid" type="button" @click="view='device';switchFilter=item.device_uuid">
-            <span><el-icon><Connection /></el-icon>{{ item.name }}</span><b>下挂 AP：{{ item.ap_count }} 台</b>
-          </button>
-          <p v-if="!workspace.switches.length">当前车站没有关联交换机</p>
-        </aside>
-      </div>
+      </header>
 
       <nav class="view-tabs" aria-label="车站资源视图">
         <button :class="{active:view==='overview'}" type="button" @click="view='overview'">综合视图</button>
@@ -501,10 +515,6 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
       </div>
 
       <section v-if="view==='overview'" class="overview-view">
-        <p v-if="node.engineering_name" class="station-engineering-name">
-          工程名称 {{ node.engineering_name }} · 正式站名 {{ node.formal_name || '待核实' }}
-          <span v-if="node.formal_name_source"> · {{ node.formal_name_source }}</span>
-        </p>
         <div class="area-cards"><article v-for="group in areaGroups" :key="group.key"><el-icon><ArrowUp v-if="group.key==='up'" /><ArrowDown v-else-if="group.key==='down'" /><Link v-else /></el-icon><div><span>{{ group.label }}</span><strong>{{ group.ap_count }}</strong></div></article></div>
         <div class="overview-facts"><article v-for="stat in stationStats" :key="stat.label"><span>{{ stat.label }}</span><strong>{{ stat.count }}</strong></article></div>
         <section class="station-pending">
@@ -519,7 +529,7 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
         <div class="resource-table table-head"><span></span><span>端口</span><span>AP 名称 / MAC / 序列号</span><span>设计关联</span><span>方向</span><span>区间</span><span>区域类型</span><span>状态</span></div>
         <div v-for="group in switchGroups" :key="group.device_uuid" class="switch-group">
           <button class="switch-row" type="button" @click="toggleSwitch(group.device_uuid)"><el-icon><ArrowDown v-if="expandedSwitches.includes(group.device_uuid)" /><ArrowUp v-else /></el-icon><el-icon><Connection /></el-icon><strong>{{ group.name }}</strong><span>({{ group.aps.length }})</span></button>
-          <button v-for="ap in expandedSwitches.includes(group.device_uuid) ? group.aps : []" :key="ap.row_id" class="resource-table ap-row" :class="{selected:activeAp?.row_id===ap.row_id}" type="button" @click="selectAp(ap)">
+          <button v-for="ap in expandedSwitches.includes(group.device_uuid) ? group.aps : []" :key="ap.row_id" class="resource-table ap-row" :class="{selected:activeAp?.row_id===ap.row_id}" type="button" @click="selectAp(ap, $event)">
             <el-checkbox :model-value="selectedIds.includes(ap.ap_identity_entity_id)" :disabled="!ap.ap_identity_entity_id || ap.station_affiliation_status !== 'confirmed'" @click.stop @change="toggleSelection(Boolean($event), ap.ap_identity_entity_id)" />
             <span><el-icon><Monitor /></el-icon>{{ ap.interface_name || '未知端口' }}</span><span class="asset-identity"><strong>{{ ap.ap_name || '身份未确认' }}</strong><small>{{ [ap.ap_mac, ap.serial_number].filter(Boolean).join(' · ') }}</small></span><span class="asset-identity"><strong v-if="linkedDesigns.has(ap.ap_uuid)">{{ linkedDesigns.get(ap.ap_uuid)?.point.code }}</strong><small>{{ designStatus(ap) }}</small></span><span>{{ directionLabels[projectedAssignment(ap)?.direction || 'unspecified'] }}</span><span>{{ projectedAssignment(ap)?.section_name || '—' }}</span><span>{{ areaLabels[projectedAssignment(ap)?.area_type || 'unspecified'] }}</span><span :class="online(ap) ? 'online' : 'offline'"><i />{{ online(ap) ? '在线' : (ap.link_status || '未知') }}</span>
           </button>
@@ -548,9 +558,7 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
             <div v-else-if="designBatch === 'sync'">
               <strong>{{ node.name }} · {{ ap.interface_name }} · {{ linkedDesigns.get(ap.ap_uuid)?.point.code || '待关联' }}</strong>
               <p>{{ confirmedSnapshot(ap.ap_uuid)?.formal_interval_name || '原区间待核实' }} → {{ linkedDesigns.get(ap.ap_uuid)?.formal_section_name || '目标区间缺失' }}</p>
-              <p>{{ confirmedSnapshot(ap.ap_uuid)?.formal_interval_uid || '—' }} → {{ linkedDesigns.get(ap.ap_uuid)?.formal_interval_uid || '—' }}</p>
               <p>{{ confirmedSnapshot(ap.ap_uuid)?.direction || '—' }} → {{ linkedDesigns.get(ap.ap_uuid)?.point.direction || '—' }} · 历史 {{ batchHistory[ap.ap_uuid]?.history.length ?? '…' }} 条</p>
-              <p>版本 {{ batchHistory[ap.ap_uuid]?.current?.version_id || '—' }} → {{ linkedDesigns.get(ap.ap_uuid)?.version_id || '—' }}</p>
             </div>
             <span v-else>{{ linkedDesigns.get(ap.ap_uuid)?.point.code || '待关联' }}</span>
           </el-form-item>
@@ -574,7 +582,7 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
           <el-option v-for="ap in engineeringAps.filter(item => item.ap_uuid && item.station_affiliation_status === 'confirmed')"
             :key="ap.ap_uuid" :value="ap.ap_uuid" :label="`${ap.ap_name} · ${ap.switch_name} / ${ap.interface_name}`" />
         </el-select>
-        <RailApDesignAssociation v-if="designAp" :site-id="siteId" :station-uid="node.uid" :ap="designAp"
+        <RailApDesignAssociation v-if="designAp" :site-id="siteId" :station-uid="node.uid" :ap="designAp" :station-aps="workspace.aps"
           :writable="designWritable" :target="designDetails" :physical-interval-uid="physicalIntervalUid(designAp)" @changed="designRefresh++" />
       </el-dialog>
 
@@ -584,26 +592,30 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
         <span><b>工程区域：</b>{{ effectiveActiveAssignment ? `${directionLabels[effectiveActiveAssignment.direction]} / ${effectiveActiveAssignment.section_name || '正式区间待配置'} / ${areaLabels[effectiveActiveAssignment.area_type]}` : '物理站点已确定，方向与区间尚未配置' }}</span>
       </footer>
 
-      <el-drawer v-model="drawerOpen" class="ap-detail-drawer" :size="340" append-to-body destroy-on-close>
-        <template #header><h3><RailEngineeringIcon />AP 详情</h3></template>
-        <nav class="drawer-tabs"><button :class="{active:drawerTab==='base'}" @click="drawerTab='base'">基本信息</button><button :class="{active:drawerTab==='assignment'}" @click="drawerTab='assignment'">工程归属</button><button :class="{active:drawerTab==='history'}" @click="drawerTab='history'">变更历史</button>
-          <button v-if="designEnabled" :class="{active:drawerTab==='design'}" @click="drawerTab='design'">{{ t('railApDesign.association.title', '设计关联') }}</button>
+      <section v-if="detailOpen" ref="detailElement" class="ap-detail"
+        :class="{ 'ap-detail-start': detailAlignStart }" :style="{ insetBlockStart: detailTop + '%' }"
+        role="dialog" aria-label="AP 详情" tabindex="-1" @keydown.esc.stop="closeApDetail">
+        <h3 class="ap-detail-title"><RailEngineeringIcon />AP 详情</h3>
+        <nav class="detail-tabs"><button :class="{active:detailTab==='base'}" @click="detailTab='base'">基本信息</button><button :class="{active:detailTab==='assignment'}" @click="detailTab='assignment'">工程归属</button><button :class="{active:detailTab==='history'}" @click="detailTab='history'">变更历史</button>
+          <button v-if="designEnabled" :class="{active:detailTab==='design'}" @click="detailTab='design'">{{ t('railApDesign.association.title', '设计关联') }}</button>
         </nav>
-        <dl v-if="drawerTab === 'base' && actualChainage" class="detail-list">
-          <div><dt>{{ t('station_dual_track.mileage', '公里标') }}</dt><dd>{{ actualChainage }}</dd></div>
-        </dl>
-        <dl v-if="activeDesign && (drawerTab === 'base' || drawerTab === 'assignment')" class="detail-list">
-          <div><dt>设计 AP</dt><dd>{{ activeDesign.point.code }} · {{ formatRailDesignChainage(activeDesign.point) }}</dd></div>
-          <div v-if="!activeDesign.formal_section_uid"><dt>正式区间</dt><dd>发布设计点位尚无唯一对应的正式方向区段。{{ activeDesign.physical_interval_label }}</dd></div>
-        </dl>
-        <dl v-if="activeAp && drawerTab==='base'" class="detail-list"><div><dt>AP 名称</dt><dd>{{ activeAp.ap_name || '身份未确认' }}</dd></div><div><dt>MAC 地址</dt><dd>{{ activeAp.ap_mac || '—' }}</dd></div><div><dt>序列号</dt><dd>{{ activeAp.serial_number || '—' }}</dd></div><div><dt>设备型号</dt><dd>{{ activeAp.model || '—' }}</dd></div><div><dt>在线状态</dt><dd :class="online(activeAp)?'online':'offline'">{{ online(activeAp)?'在线':activeAp.link_status||'未知' }}</dd></div><div><dt>接入交换机</dt><dd>{{ activeAp.switch_name }}</dd></div><div><dt>物理端口</dt><dd>{{ activeAp.interface_name || '未知端口' }}</dd></div></dl>
-        <dl v-else-if="activeAp && drawerTab==='assignment'" class="detail-list"><div><dt>物理站点</dt><dd :class="{ conflict: activeAp.station_affiliation_status === 'conflict' }">{{ physicalStationLabel(activeAp) }}</dd></div><div><dt>归属依据</dt><dd>{{ activeAp.physical_station_source === 'switch_lldp_exact' ? '组织交换机 + 精确 LLDP' : '待确认' }}</dd></div><div><dt>方向</dt><dd>{{ directionLabels[effectiveActiveAssignment?.direction || 'unspecified'] }}</dd></div><div><dt>区间</dt><dd>{{ effectiveActiveAssignment?.section_name || '尚未配置' }}</dd></div><div><dt>区域类型</dt><dd>{{ areaLabels[effectiveActiveAssignment?.area_type || 'unspecified'] }}</dd></div><div><dt>更新时间</dt><dd>{{ effectiveActiveAssignment?.updated_at || '—' }}</dd></div></dl>
-        <RailApDesignAssociation v-else-if="activeAp && drawerTab==='design'" :site-id="siteId" :station-uid="node.uid"
-          :ap="activeAp" :physical-interval-uid="physicalIntervalUid(activeAp)"
-          :writable="designWritable && activeAp.station_affiliation_status === 'confirmed'" @changed="designRefresh++" />
-        <div v-else class="history-panel"><el-skeleton v-if="historyLoading" :rows="5" animated /><ul v-else-if="history.length"><li v-for="item in history" :key="item.event_id"><strong>{{ item.action }}</strong><p>{{ item.reason }}</p><time>{{ item.changed_at }}</time></li></ul><el-empty v-else description="暂无归属变更记录" /></div>
-        <template #footer><el-button v-if="activeAp && workspace.writable && activeAp.station_affiliation_status === 'confirmed'" type="primary" :icon="Edit" @click="openEditor([activeAp])">编辑工程区域</el-button><el-button :icon="Close" @click="drawerOpen=false">关闭</el-button></template>
-      </el-drawer>
+        <div class="ap-detail-body">
+          <dl v-if="detailTab === 'base' && actualChainage" class="detail-list">
+            <div><dt>{{ t('station_dual_track.mileage', '公里标') }}</dt><dd>{{ actualChainage }}</dd></div>
+          </dl>
+          <dl v-if="activeDesign && (detailTab === 'base' || detailTab === 'assignment')" class="detail-list">
+            <div><dt>设计 AP</dt><dd>{{ activeDesign.point.code }} · {{ formatRailDesignChainage(activeDesign.point) }}</dd></div>
+            <div v-if="!activeDesign.formal_section_uid"><dt>正式区间</dt><dd>发布设计点位尚无唯一对应的正式方向区段。{{ activeDesign.physical_interval_label }}</dd></div>
+          </dl>
+          <dl v-if="activeAp && detailTab==='base'" class="detail-list"><div><dt>AP 名称</dt><dd>{{ activeAp.ap_name || '身份未确认' }}</dd></div><div><dt>MAC 地址</dt><dd>{{ activeAp.ap_mac || '—' }}</dd></div><div><dt>序列号</dt><dd>{{ activeAp.serial_number || '—' }}</dd></div><div><dt>设备型号</dt><dd>{{ activeAp.model || '—' }}</dd></div><div><dt>在线状态</dt><dd :class="online(activeAp)?'online':'offline'">{{ online(activeAp)?'在线':activeAp.link_status||'未知' }}</dd></div><div><dt>接入交换机</dt><dd>{{ activeAp.switch_name }}</dd></div><div><dt>物理端口</dt><dd>{{ activeAp.interface_name || '未知端口' }}</dd></div></dl>
+          <dl v-else-if="activeAp && detailTab==='assignment'" class="detail-list"><div><dt>物理站点</dt><dd :class="{ conflict: activeAp.station_affiliation_status === 'conflict' }">{{ physicalStationLabel(activeAp) }}</dd></div><div><dt>归属依据</dt><dd>{{ activeAp.physical_station_source === 'switch_lldp_exact' ? '组织交换机 + 精确 LLDP' : '待确认' }}</dd></div><div><dt>方向</dt><dd>{{ directionLabels[effectiveActiveAssignment?.direction || 'unspecified'] }}</dd></div><div><dt>区间</dt><dd>{{ effectiveActiveAssignment?.section_name || '尚未配置' }}</dd></div><div><dt>区域类型</dt><dd>{{ areaLabels[effectiveActiveAssignment?.area_type || 'unspecified'] }}</dd></div><div><dt>更新时间</dt><dd>{{ effectiveActiveAssignment?.updated_at || '—' }}</dd></div></dl>
+          <RailApDesignAssociation v-else-if="activeAp && detailTab==='design'" :site-id="siteId" :station-uid="node.uid"
+            :ap="activeAp" :station-aps="workspace.aps" :physical-interval-uid="physicalIntervalUid(activeAp)"
+            :writable="designWritable && activeAp.station_affiliation_status === 'confirmed'" @changed="designRefresh++" />
+          <div v-else class="history-panel"><el-skeleton v-if="historyLoading" :rows="5" animated /><ul v-else-if="history.length"><li v-for="item in history" :key="item.event_id"><strong>{{ item.action }}</strong><p>{{ item.reason }}</p><time>{{ item.changed_at }}</time></li></ul><el-empty v-else description="暂无归属变更记录" /></div>
+        </div>
+        <footer class="ap-detail-actions"><el-button v-if="activeAp && workspace.writable && activeAp.station_affiliation_status === 'confirmed'" type="primary" :icon="Edit" @click="openEditor([activeAp])">编辑工程区域</el-button><el-button :icon="Close" @click="closeApDetail">关闭</el-button></footer>
+      </section>
 
       <el-dialog v-model="editorOpen" :title="selectedIds.length > 1 ? '批量编辑 AP 工程归属' : '编辑 AP 工程归属'" width="620px" :close-on-click-modal="false">
         <el-alert title="物理站点由组织交换机和精确 LLDP 自动确定；这里只维护方向、区间和工程区域。" type="info" :closable="false" />
@@ -627,7 +639,6 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
 </template>
 
 <style scoped>
-.station-engineering-name { margin: 12px 12px 0; color: var(--nc-text-secondary); }
 .station-workbench .resource-toolbar { display: flex; flex-wrap: wrap; }
 .resource-toolbar > :deep(.el-input) { flex: 1 1 240px; }
 .resource-toolbar > :deep(.el-select) { width: 140px; }
@@ -637,9 +648,30 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
 .asset-identity small { color: var(--nc-text-secondary); }
 .station-workbench .section-view { display: flex; flex-direction: column; overflow: hidden; }
 :global(.ap-assignment-preview .el-message-box__message) { white-space: pre-line; max-height: 45vh; overflow: auto; }
-.station-workbench{display:flex;flex:1;flex-direction:column;min-width:0;min-height:0;gap:10px;overflow:hidden;color:var(--nc-text-primary)}
-.station-header,.station-summary-grid,.resource-toolbar,.path-bar{flex:none}.station-header{display:flex;align-items:center;justify-content:space-between;gap:12px}.station-identity{display:flex;align-items:center;min-width:0;gap:10px}.station-identity h2,.station-identity p{margin:0}.station-identity h2{font-size:25px}.station-identity p{margin-top:4px;color:var(--nc-text-secondary);font-size:12px}.station-icon{display:grid;width:54px;height:54px;place-items:center;color:var(--el-color-primary-light-9);background:var(--el-color-primary);border-radius:9px;font-size:30px}.station-summary-grid{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:10px}.direction-rule,.switch-map{border:1px solid var(--nc-border);border-radius:8px;background:color-mix(in srgb,var(--nc-bg-panel) 92%,var(--el-color-primary) 8%)}.direction-rule{display:flex;align-items:center;align-self:start;gap:9px;min-height:40px;padding:0 14px;color:var(--el-color-primary-light-3);background:color-mix(in srgb,var(--nc-bg-panel) 82%,var(--el-color-primary) 18%)}.direction-rule.warning{color:var(--el-color-warning)}.switch-map{grid-row:span 2;padding:12px}.switch-map h3{display:flex;align-items:center;gap:7px;margin:0 0 9px;font-size:14px}.switch-map button{display:flex;width:100%;align-items:center;justify-content:space-between;padding:9px 8px;color:inherit;background:transparent;border:0;border-top:1px solid var(--nc-divider);cursor:pointer}.switch-map button span{display:flex;align-items:center;gap:8px}.switch-map button b{font-weight:500}.switch-map p{color:var(--nc-text-secondary);font-size:12px}.view-tabs{display:flex;flex:none;border-bottom:1px solid var(--nc-border)}.view-tabs button,.drawer-tabs button{padding:10px 18px;color:var(--nc-text-secondary);background:transparent;border:0;border-bottom:2px solid transparent;cursor:pointer}.view-tabs button.active,.drawer-tabs button.active{color:var(--el-color-primary);border-bottom-color:var(--el-color-primary);background:var(--el-color-primary-light-9)}.resource-toolbar{display:grid;grid-template-columns:150px 150px 150px minmax(220px,1fr) auto;gap:8px}.device-view,.section-view,.overview-view{flex:1;min-height:0;overflow:auto;border:1px solid var(--nc-border);border-radius:8px;background:var(--nc-bg-panel)}.resource-table{display:grid;grid-template-columns:32px minmax(170px,1.3fr) minmax(130px,1fr) minmax(100px,.9fr) 70px minmax(140px,1.2fr) 84px 74px;align-items:center;gap:8px}.table-head{position:sticky;z-index:1;top:0;min-height:42px;padding:0 14px;color:var(--nc-text-secondary);background:var(--nc-bg-panel);border-bottom:1px solid var(--nc-border);font-size:12px}.switch-row{display:flex;width:100%;align-items:center;gap:8px;padding:11px 17px;color:inherit;background:var(--el-color-primary-light-9);border:0;border-bottom:1px solid var(--nc-divider);cursor:pointer}.ap-row{width:100%;min-height:42px;padding:0 14px;color:inherit;text-align:left;background:transparent;border:0;border-bottom:1px solid var(--nc-divider);cursor:pointer}.ap-row:hover,.ap-row.selected{background:var(--el-color-primary-light-9)}.ap-row>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ap-row>span:nth-child(2){display:flex;align-items:center;gap:7px}.online{color:var(--el-color-success)}.offline{color:var(--nc-text-secondary)}.online i,.offline i{display:inline-block;width:7px;height:7px;margin-right:6px;background:currentColor;border-radius:50%}.empty-row{padding:16px;color:var(--nc-text-secondary);text-align:center}.section-view{padding:10px}.area-cards,.overview-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;padding:12px}.area-cards article,.overview-facts article{display:flex;align-items:center;gap:12px;min-height:86px;padding:15px;background:var(--nc-bg-page);border:1px solid var(--nc-border);border-radius:7px}.area-cards .el-icon{color:var(--el-color-primary);font-size:25px}.area-cards article div,.overview-facts article{display:grid}.area-cards strong,.overview-facts strong{font-size:25px}.area-cards span,.overview-facts span{color:var(--nc-text-secondary)}.path-bar{display:grid;grid-template-columns:210px minmax(0,1fr);gap:5px 16px;padding:11px 14px;border:1px solid var(--nc-border);border-radius:8px;background:var(--nc-bg-panel);font-size:12px}.path-ap{grid-row:span 2;display:flex;align-items:center;gap:9px;font-size:15px}.path-ap .el-icon{color:var(--el-color-primary);font-size:28px}.drawer-tabs{display:flex;border-bottom:1px solid var(--nc-border)}.detail-list{display:grid;margin:16px 0}.detail-list div{display:grid;grid-template-columns:96px minmax(0,1fr);gap:8px;padding:10px 0;border-bottom:1px solid var(--nc-divider)}.detail-list dt{color:var(--nc-text-secondary)}.detail-list dd{margin:0;overflow-wrap:anywhere}.history-panel ul{display:grid;gap:10px;padding:0;list-style:none}.history-panel li{padding:10px;border-left:2px solid var(--el-color-primary);background:var(--nc-bg-page)}.history-panel p{margin:4px 0;color:var(--nc-text-secondary)}.history-panel time{color:var(--nc-text-secondary);font-size:12px}.assignment-form{margin-top:18px}.assignment-form .el-select{width:100%}
+.station-workbench{position:relative;display:flex;flex:1;flex-direction:column;min-width:0;min-height:0;gap:10px;overflow:hidden;color:var(--nc-text-primary)}
+.station-header,.resource-toolbar,.path-bar{flex:none}.station-header{display:flex;align-items:center;justify-content:space-between;gap:12px}.station-identity{display:flex;align-items:center;min-width:0;gap:10px}.station-identity h2,.station-identity p{margin:0}.station-identity h2{font-size:25px}.station-identity p{margin-top:4px;color:var(--nc-text-secondary);font-size:12px}.station-icon{display:grid;width:54px;height:54px;place-items:center;color:var(--el-color-primary-light-9);background:var(--el-color-primary);border-radius:9px;font-size:30px}.station-header-actions{display:flex;align-items:flex-start;gap:12px}.switch-map{width:280px;max-height:108px;overflow:auto;box-sizing:border-box;padding:8px 12px;border:1px solid var(--nc-border);border-radius:8px;background:color-mix(in srgb,var(--nc-bg-panel) 92%,var(--el-color-primary) 8%)}.switch-map h3{display:flex;align-items:center;gap:7px;margin:0 0 9px;font-size:14px}.switch-map button{display:flex;width:100%;align-items:center;justify-content:space-between;padding:9px 8px;color:inherit;background:transparent;border:0;border-top:1px solid var(--nc-divider);cursor:pointer}.switch-map button span{display:flex;align-items:center;gap:8px}.switch-map button b{font-weight:500}.switch-map p{color:var(--nc-text-secondary);font-size:12px}.view-tabs{display:flex;flex:none;border-bottom:1px solid var(--nc-border)}.view-tabs button,.detail-tabs button{padding:10px 18px;color:var(--nc-text-secondary);background:transparent;border:0;border-bottom:2px solid transparent;cursor:pointer}.view-tabs button.active,.detail-tabs button.active{color:var(--el-color-primary);border-bottom-color:var(--el-color-primary);background:var(--el-color-primary-light-9)}.resource-toolbar{display:grid;grid-template-columns:150px 150px 150px minmax(220px,1fr) auto;gap:8px}.device-view,.section-view,.overview-view{flex:1;min-height:0;overflow:auto;border:1px solid var(--nc-border);border-radius:8px;background:var(--nc-bg-panel)}.resource-table{display:grid;grid-template-columns:32px minmax(170px,1.3fr) minmax(130px,1fr) minmax(100px,.9fr) 70px minmax(140px,1.2fr) 84px 74px;align-items:center;gap:8px}.table-head{position:sticky;z-index:1;top:0;min-height:42px;padding:0 14px;color:var(--nc-text-secondary);background:var(--nc-bg-panel);border-bottom:1px solid var(--nc-border);font-size:12px}.switch-row{display:flex;width:100%;align-items:center;gap:8px;padding:11px 17px;color:inherit;background:var(--el-color-primary-light-9);border:0;border-bottom:1px solid var(--nc-divider);cursor:pointer}.ap-row{width:100%;min-height:42px;padding:0 14px;color:inherit;text-align:left;background:transparent;border:0;border-bottom:1px solid var(--nc-divider);cursor:pointer}.ap-row:hover,.ap-row.selected{background:var(--el-color-primary-light-9)}.ap-row>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ap-row>span:nth-child(2){display:flex;align-items:center;gap:7px}.online{color:var(--el-color-success)}.offline{color:var(--nc-text-secondary)}.online i,.offline i{display:inline-block;width:7px;height:7px;margin-right:6px;background:currentColor;border-radius:50%}.empty-row{padding:16px;color:var(--nc-text-secondary);text-align:center}.section-view{padding:10px}.area-cards,.overview-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;padding:12px}.area-cards article,.overview-facts article{display:flex;align-items:center;gap:12px;min-height:86px;padding:15px;background:var(--nc-bg-page);border:1px solid var(--nc-border);border-radius:7px}.area-cards .el-icon{color:var(--el-color-primary);font-size:25px}.area-cards article div,.overview-facts article{display:grid}.area-cards strong,.overview-facts strong{font-size:25px}.area-cards span,.overview-facts span{color:var(--nc-text-secondary)}.path-bar{display:grid;grid-template-columns:210px minmax(0,1fr);gap:5px 16px;padding:11px 14px;border:1px solid var(--nc-border);border-radius:8px;background:var(--nc-bg-panel);font-size:12px}.path-ap{grid-row:span 2;display:flex;align-items:center;gap:9px;font-size:15px}.path-ap .el-icon{color:var(--el-color-primary);font-size:28px}.detail-tabs{display:flex;border-bottom:1px solid var(--nc-border)}.detail-list{display:grid;margin:16px 0}.detail-list div{display:grid;grid-template-columns:96px minmax(0,1fr);gap:8px;padding:10px 0;border-bottom:1px solid var(--nc-divider)}.detail-list dt{color:var(--nc-text-secondary)}.detail-list dd{margin:0;overflow-wrap:anywhere}.history-panel ul{display:grid;gap:10px;padding:0;list-style:none}.history-panel li{padding:10px;border-left:2px solid var(--el-color-primary);background:var(--nc-bg-page)}.history-panel p{margin:4px 0;color:var(--nc-text-secondary)}.history-panel time{color:var(--nc-text-secondary);font-size:12px}.assignment-form{margin-top:18px}.assignment-form .el-select{width:100%}
 .conflict{color:var(--el-color-warning)}
-@media(max-width:1350px){.station-summary-grid{grid-template-columns:1fr}.switch-map{display:none}.resource-table{grid-template-columns:28px minmax(150px,1.3fr) minmax(120px,1fr) minmax(90px,.8fr) 65px minmax(120px,1fr) 76px 65px}.station-identity p{display:none}.resource-toolbar{grid-template-columns:repeat(3,130px) minmax(180px,1fr) auto}}
+@media(max-width:1350px){.switch-map{display:none}.resource-table{grid-template-columns:28px minmax(150px,1.3fr) minmax(120px,1fr) minmax(90px,.8fr) 65px minmax(120px,1fr) 76px 65px}.station-identity p{display:none}.resource-toolbar{grid-template-columns:repeat(3,130px) minmax(180px,1fr) auto}}
 @media(max-width:1050px){.resource-table{grid-template-columns:28px minmax(140px,1fr) minmax(110px,1fr) 70px 72px}.resource-table>:nth-child(4),.resource-table>:nth-child(6),.resource-table>:nth-child(7){display:none}.path-bar{grid-template-columns:1fr}.path-ap{grid-row:auto}.station-identity .el-tag{display:none}}
+.ap-detail {
+  position: absolute;
+  z-index: 3;
+  inset-inline-end: 12px;
+  width: min(400px, calc(100% - 24px));
+  max-height: 80%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--nc-border);
+  border-radius: 10px;
+  background: var(--nc-bg-panel);
+  box-shadow: var(--el-box-shadow-dark);
+}
+.ap-detail-start { inset-inline: 12px auto; }
+.ap-detail-title { display: flex; align-items: center; gap: 8px; margin: 0; padding: 12px 16px 4px; }
+.ap-detail .detail-tabs { flex: none; flex-wrap: wrap; }
+.ap-detail .detail-tabs button { padding-inline: 12px; }
+.ap-detail-body { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 16px; }
+.ap-detail-actions { display: flex; flex: none; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--nc-border); }
+.ap-detail-actions :deep(.el-button) { margin: 0; }
 </style>

@@ -13,7 +13,6 @@ import { useConfirm } from '../../components/feedback/useConfirm'
 import { OPTICAL_ALARM_THRESHOLD_CHANGED } from '../../types/systemSettings'
 import type { RuntimeSelfCheckItem, RuntimeSelfCheckSnapshot, SystemSettingsSnapshot, SystemSettingsValues } from '../../types/systemSettings'
 import SiteStoragePanel from './SiteStoragePanel.vue'
-import DatabaseUpgradePanel from '../../components/settings/DatabaseUpgradePanel.vue'
 import SiteSSHRelayPanel from './SiteSSHRelayPanel.vue'
 import DailyRestartPanel from './DailyRestartPanel.vue'
 
@@ -439,7 +438,6 @@ function message(cause: unknown, fallback: string): string { return cause instan
     <SiteStoragePanel ref="siteStoragePanel" :focused="siteStorageFocused" :switch-blocked="saving || anyDirty" />
     <SiteSSHRelayPanel />
 
-    <DatabaseUpgradePanel v-if="isFeatureEnabled('module.database_upgrade')" />
 
   </section>
 </template>

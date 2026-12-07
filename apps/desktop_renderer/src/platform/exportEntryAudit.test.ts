@@ -33,7 +33,7 @@ const COORDINATED_EXPORTS: CoordinatedExportEntry[] = [
   entry('views/rail-transit/RailTransitBaseDataView.vue',
     ['rail.trackside_base_template', 'rail.trackside_base_current', 'rail.trackside_base_import_issues', 'rail.trackside_rename_commands'],
     ['exportTracksideApBase', 'exportTracksideApImportIssues', 'exportTracksideApRenameCommands']),
-  entry('views/rail-transit/RailApDesignView.vue', ['rail.ap_design_workbook', 'rail.ap_design_pdf'], ['startRailDesignExport', 'startRailDesignPdfExport']),
+  entry('views/rail-transit/RailApDesignView.vue', ['rail.ap_design_workbook'], ['startRailDesignExport']),
   entry('views/rail-transit/OnlineMrAnalysisView.vue', ['rail.online_mr_report'], ['exportOnlineMrReport']),
   entry('views/rail-transit/TimelinePage.vue', ['rail.ground_history'], ['startGroundHistoryExport']),
   entry('components/ground-unattended/GroundHistoryPlayback.vue', ['rail.ground_history', 'rail.ground_history_json', 'rail.ground_archive_syslog'], ['startGroundHistoryExport']),
@@ -120,7 +120,7 @@ describe('visible import/export entry audit', () => {
     const request = readSource('api/fileWorkspace.ts')
     expect(request).toContain('files/${encodeURIComponent(entry.id)}')
   })
-  it('requires every registered task export to select and bind a destination before submission', () => {
+  it('requires every visible task export to select and bind a destination before submission', () => {
     const registeredActions = new Set(Object.keys(userSelectedExportDefinitions))
     const auditedActions = new Set<UserSelectedExportAction>()
     const auditedApiCalls = new Set<string>()
@@ -138,7 +138,10 @@ describe('visible import/export entry audit', () => {
       }
     }
 
+    // Retain the registered action for existing PDF tasks and artifacts.
+    expect(registeredActions.delete('rail.ap_design_pdf')).toBe(true)
     expect(auditedActions).toEqual(registeredActions)
+    expect(readSource('views/rail-transit/RailApDesignView.vue')).not.toContain('startRailDesignPdfExport')
     expect(auditedApiCalls.size).toBeGreaterThan(20)
   })
 

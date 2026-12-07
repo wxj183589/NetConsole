@@ -2,17 +2,17 @@
 import { computed, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { t } from '../../../i18n/runtime'
-import { formatRailActualChainage, formatRailDesignChainage } from '../../../utils/railChainage'
+import { formatRailActualChainage, formatRailChainage, formatRailDesignChainage } from '../../../utils/railChainage'
 import { displayPreviousApDistance } from '../railApDesignFields'
 import type { StationApResource } from '../../../api/railInfrastructure'
 import {
   changeDesignAssociation, getDesignAssociation, publishedDesignPoints,
-  type DesignAssociationAction, type DesignAssociationHistory, type PublishedDesignPoint,
+  type DesignAssociation, type DesignAssociationAction, type DesignAssociationHistory, type DesignAssociationSnapshot, type PublishedDesignPoint,
 } from '../../../api/railApDesignAssociation'
 
 const props = defineProps<{
   siteId: string; stationUid: string; ap: StationApResource; writable: boolean
-  target?: PublishedDesignPoint; physicalIntervalUid?: string
+  target?: PublishedDesignPoint; physicalIntervalUid?: string; stationAps?: StationApResource[]
 }>()
 const emit = defineEmits<{ changed: [] }>()
 const points = ref<PublishedDesignPoint[]>([])
@@ -54,11 +54,9 @@ const comparison = computed(() => {
     { field: '线路', before: a.side && sideNames[a.side], after: sideNames[b.point.side] },
     { field: '方向', before: a.direction && directionNames[a.direction], after: directionNames[b.point.direction] },
     { field: '正式区间', before: a.formal_interval_name, after: b.formal_section_name },
-    { field: 'interval_uid', before: a.formal_interval_uid, after: b.formal_interval_uid },
     { field: '起点', before: a.formal_start_station, after: b.formal_start_station },
     { field: '终点', before: a.formal_end_station, after: b.formal_end_station },
     { field: '公里标', before: a.mileage_m, after: b.point.mileage_m },
-    { field: '版本 ID', before: current.value?.version_id, after: b.version_id },
   ]
 })
 const pointName = computed(() => currentPoint.value?.code
@@ -81,6 +79,47 @@ function engineeringLabel(point?: PublishedDesignPoint): string {
     formatRailDesignChainage(point.point)].filter(Boolean).join(' · ')
 }
 const labels: Record<DesignAssociationAction, string> = { link: '建立关联', replace: '更换关联', close: '关闭关联', unlink: '解除关联' }
+
+function historicalPointName(link: DesignAssociation | null, snapshot?: DesignAssociationSnapshot | null): string {
+  if (snapshot?.code?.trim() && snapshot.code !== link?.point_id) return snapshot.code
+  if (!link) return '原设计点位名称未留存'
+  const point = points.value.find(item => item.point.id === link.point_id)
+  if (point?.version_id === link.version_id && point.point.code !== link.point_id && point.point.code?.trim()) return point.point.code
+  return point ? '原设计点位名称未留存' : '原设计点位已归档或当前不可见'
+}
+
+function currentActualAp(link: DesignAssociation | null): StationApResource | undefined {
+  if (!link) return
+  return link.ap_uuid === props.ap.ap_uuid ? props.ap : props.stationAps?.find(ap => ap.ap_uuid === link.ap_uuid)
+}
+
+function actualApLabel(ap?: StationApResource): string {
+  return ap?.ap_name?.trim() && ap.ap_name !== ap.ap_uuid ? ap.ap_name : '原设备已归档或当前不可见'
+}
+
+const historyRows = computed(() => association.value?.history.map(event => {
+  const ending = event.action === 'unlink' || event.action === 'close'
+  const ap = currentActualAp(ending ? event.before : event.after)
+  const snapshot = ending ? event.before_design_snapshot ?? event.design_snapshot : event.design_snapshot
+  const chainage = snapshot && formatRailChainage(snapshot.mileage_m, { prefix: snapshot.chainage_prefix, side: snapshot.side })
+  const fields: [string, string][] = [
+    ['实际 AP（当前档案）', actualApLabel(ap)],
+  ]
+  if (event.action === 'replace' && event.before?.ap_uuid !== event.after?.ap_uuid) {
+    fields.push(['原实际 AP（当前档案）', actualApLabel(currentActualAp(event.before))])
+  }
+  if (ap?.physical_station_name) fields.push(['当前所属车站', ap.physical_station_name])
+  if (ap?.interface_name) fields.push(['当前接入端口', ap.interface_name])
+  if (event.before) fields.push(['原设计点位', historicalPointName(event.before, event.before_design_snapshot ?? (ending ? snapshot : null))])
+  if (!ending) fields.push([event.before ? '新设计点位' : '设计点位', historicalPointName(event.after, snapshot)])
+  if (snapshot?.direction) fields.push(['线路方向', directionNames[snapshot.direction]])
+  if (snapshot?.formal_interval_name) fields.push(['所属区间', snapshot.formal_interval_name])
+  if (chainage) fields.push(['工程公里标', chainage])
+  fields.push(event.action === 'link' ? ['关联状态', '有效'] : ['操作结果', {
+    replace: '已完成', close: '已关闭', unlink: '已解除',
+  }[event.action]])
+  return { ...event, fields }
+}) ?? [])
 
 watch(() => [props.siteId, props.stationUid, props.ap.ap_uuid, props.target?.point.id] as const, async ([siteId, stationUid, uuid, target], _, onCleanup) => {
   points.value = []
@@ -199,19 +238,15 @@ const priorDesignLabel = computed(() => {
       </template>
       <details v-if="association.history.length">
         <summary>{{ t('railApDesign.association.history', '设计关联历史') }}</summary>
-        <ul><li v-for="(event, index) in association.history" :key="index">
-          {{ t(`railApDesign.association.${event.action}`, labels[event.action]) }} · {{ event.created_at }}
-          <div v-if="event.actor || event.reason">{{ [event.actor, event.reason].filter(Boolean).join(' · ') }}</div>
-          <div v-if="event.before_design_snapshot?.direction !== event.design_snapshot?.direction">
-            方向 · {{ event.before_design_snapshot?.direction ? directionNames[event.before_design_snapshot.direction] : '—' }}
-            → {{ event.design_snapshot?.direction ? directionNames[event.design_snapshot.direction] : '—' }}
-          </div>
+        <ul class="association-history"><li v-for="(event, index) in historyRows" :key="index">
+          <strong>{{ t(`railApDesign.association.${event.action}`, labels[event.action]) }} · {{ event.created_at }}</strong>
+          <dl>
+            <div v-for="[field, value] in event.fields" :key="field"><dt>{{ field }}</dt><dd>{{ value }}</dd></div>
+          </dl>
           <div v-if="event.design_snapshot?.interval_migration">
-            区间身份迁移 · {{ event.design_snapshot.interval_migration.from_uid }} → {{ event.design_snapshot.interval_migration.to_uid }}
-            · {{ event.design_snapshot.interval_migration.evidence }}
+            区间身份迁移 · {{ event.design_snapshot.interval_migration.evidence }}
           </div>
-          <div>{{ [event.before?.ap_uuid, event.before?.point_id].filter(Boolean).join(' / ') || '—' }}
-            → {{ [event.after?.ap_uuid, event.after?.point_id, event.after?.status].filter(Boolean).join(' / ') || '—' }}</div>
+          <div v-if="event.actor || event.reason">{{ [event.actor, event.reason].filter(Boolean).join(' · ') }}</div>
         </li></ul>
       </details>
     </template>
@@ -223,7 +258,12 @@ const priorDesignLabel = computed(() => {
 .design-association :deep(.el-select) { width: 100%; }
 .design-association-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
 .design-association-actions :deep(.el-button) { margin: 0; }
-.design-association li { margin: 8px 0; }
+.association-history { padding: 0; list-style: none; }
+.association-history li { padding: 10px 0; border-top: 1px solid var(--nc-divider); }
+.association-history dl { display: grid; gap: 4px; margin: 8px 0; }
+.association-history dl div { display: grid; grid-template-columns: minmax(110px, 42%) 1fr; gap: 8px; }
+.association-history dt { color: var(--nc-text-secondary); }
+.association-history dd { margin: 0; }
 .association-diff { width: 100%; text-align: left; table-layout: fixed; }
 .association-diff td, .association-diff th { padding: 4px; vertical-align: top; overflow-wrap: anywhere; }
 </style>

@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   cloneRailDesignVersion, createRailDesignProject, getRailDesignProject, getSavedRailDesignEngineering, listRailDesignProjects,
   previewRailDesignEngineering, previewRailDesignGeneration, previewRailDesignPublication, previewRailDesignWorkbook,
-  publishRailDesignVersion, saveRailDesignVersion, startRailDesignExport, startRailDesignPdfExport,
+  publishRailDesignVersion, saveRailDesignVersion, startRailDesignExport,
   type RailDesignAlignment, type RailDesignChainage, type RailDesignChainageSegment, type RailDesignData,
   type RailDesignGeneratePreview, type RailDesignIssue, type RailDesignRegion,
   type RailDesignPoint, type RailDesignPreset, type RailDesignProject, type RailDesignPublishPreview, type RailDesignSide,
@@ -16,7 +16,6 @@ import { getInfrastructure, type Infrastructure } from '../../api/railInfrastruc
 import RailApDesignRecordTable from '../../components/rail-transit/RailApDesignRecordTable.vue'
 import RailApDesignAxis from '../../components/rail-transit/RailApDesignAxis.vue'
 import RailApDesignConstructionPreview from '../../components/rail-transit/RailApDesignConstructionPreview.vue'
-import RailApDesignPrintReport from '../../components/rail-transit/RailApDesignPrintReport.vue'
 import { compareRailDesignVersions } from '../../components/rail-transit/railApDesignVersionComparison'
 import RailApDesignEngineeringSummary from '../../components/rail-transit/RailApDesignEngineeringSummary.vue'
 import RailApDesignStationPaste from '../../components/rail-transit/RailApDesignStationPaste.vue'
@@ -43,7 +42,6 @@ const presets = { custom: '自定义', hangzhou_9_15: '杭州 9 号线 / 15 号�
 const publishGroups = [['added', '新增'], ['changed', '修改'], ['removed', '移除']] as const
 const writeFeature = 'capability.rail_ap_design.write'
 const exportAction = 'rail.ap_design_workbook'
-const pdfAction = 'rail.ap_design_pdf'
 const { submitExportAfterDestinationSelected, hasActiveExportAction } = useUserSelectedExport()
 
 const siteId = computed(() => activeSiteContext.value?.siteId || '')
@@ -93,9 +91,6 @@ const compareVersionId = ref('')
 const compareResult = shallowRef<ReturnType<typeof compareRailDesignVersions>>()
 const compareLoading = ref(false)
 const compareError = ref(false)
-const reportScope = ref<{ kind: 'all' | 'station' | 'interval' | 'conditions' | 'facilities'; id?: string }>({ kind: 'all' })
-const printing = ref(false)
-let printTimer: number | undefined
 let compareController: AbortController | undefined
 const infrastructure = shallowRef<Infrastructure>()
 let loadController: AbortController | undefined
@@ -302,7 +297,6 @@ function setWorkspace(value: RailDesignWorkspace): void {
     mode.value = 'preview'
     compareOpen.value = false
     compareController?.abort()
-    reportScope.value = { kind: 'all' }
   }
   workspace.value = value
   const normalized = normalizeData(value.version.data)
@@ -320,21 +314,6 @@ function setWorkspace(value: RailDesignWorkspace): void {
   if (projects.value.some(item => item.id === value.project.id)) {
     projects.value = projects.value.map(item => item.id === value.project.id ? value.project : item)
   } else projects.value = [...projects.value, value.project]
-}
-
-function finishPrinting(): void {
-  printing.value = false
-  window.clearTimeout(printTimer)
-  window.removeEventListener('afterprint', finishPrinting)
-}
-
-async function printDesign(): Promise<void> {
-  if (mode.value !== 'preview' || dirty.value || !engineering.value || projectionLoading.value || projectionFailed.value) return
-  printing.value = true
-  await nextTick()
-  window.addEventListener('afterprint', finishPrinting, { once: true })
-  printTimer = window.setTimeout(finishPrinting, 60_000)
-  window.print()
 }
 
 async function changeMode(next: 'preview' | 'edit'): Promise<void> {
@@ -738,26 +717,6 @@ async function exportWorkbook(): Promise<void> {
   })
 }
 
-async function exportPdf(): Promise<void> {
-  const target = address.value
-  const value = workspace.value
-  if (!target || !value || mode.value !== 'preview' || dirty.value || hasActiveExportAction(pdfAction)) return
-  const { kind, id } = reportScope.value
-  await run(async () => {
-    await submitExportAfterDestinationSelected({
-      action: pdfAction,
-      suggestedName: `${value.project.name.replace(/[<>:"/\\|?*]/g, '_')}-V${value.version.number}.pdf`,
-      context: { project_id: target.projectId, version_id: target.versionId },
-      submit: () => startRailDesignPdfExport(target, {
-        scope: kind, station_id: kind === 'station' ? id : undefined,
-        interval_id: kind === 'interval' ? id : undefined,
-        region_id: kind === 'facilities' ? id : undefined, revision: value.version.revision,
-      }),
-      taskId: task => task.task_id,
-    })
-  })
-}
-
 function stationRow() {
   return { id: crypto.randomUUID(), code: '', name: '', platform_length_m: 140, sequence: stationRows.value.length + 1 }
 }
@@ -969,7 +928,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   loadController?.abort()
   compareController?.abort()
-  finishPrinting()
   window.removeEventListener(BEFORE_SITE_SWITCH_EVENT, beforeSiteSwitch)
 })
 onBeforeRouteLeave(mayLeave)
@@ -1035,8 +993,6 @@ onBeforeRouteLeave(mayLeave)
           </template>
           <template v-if="mode === 'preview'">
             <el-button :disabled="workspace.versions.length < 2 || busy" @click="openComparison">{{ label('版本对比') }}</el-button>
-            <el-button :disabled="projectionLoading || projectionFailed || !engineering || printing" @click="printDesign">{{ label('打印') }}</el-button>
-            <el-button :disabled="busy || hasActiveExportAction(pdfAction) || projectionLoading || projectionFailed || !engineering" @click="exportPdf">{{ label('导出 PDF') }}</el-button>
           </template>
           <el-button :disabled="busy || dirty || hasActiveExportAction(exportAction)" :title="dirty ? label('请先保存草稿再导出') : undefined" @click="exportWorkbook">{{ label('导出 Excel') }}</el-button>
         </div>
@@ -1079,12 +1035,7 @@ onBeforeRouteLeave(mayLeave)
             {{ label('运营站名待核实') }} · {{ pendingOperatingNames.join('、') }}
           </div>
           <RailApDesignConstructionPreview :key="workspace.project.id" :data="projectionData!" :engineering="engineering"
-            :interval-labels="workspace.point_interval_labels" :project-name="workspace.project.name" :version-label="versionLabel"
-            @scope="reportScope = $event" />
-          <Teleport to="body">
-            <RailApDesignPrintReport v-if="printing" :data="sourceData" :engineering="engineering" :project="workspace.project.name"
-              :version="versionLabel" :scope="reportScope" :interval-labels="workspace.point_interval_labels" />
-          </Teleport>
+            :interval-labels="workspace.point_interval_labels" :project-name="workspace.project.name" :version-label="versionLabel" />
         </section>
         <div v-if="mode === 'edit'" class="engineering-workbench">
           <nav class="engineering-navigation" :aria-label="label('工程工作区')">

@@ -455,6 +455,14 @@ describe('AP placement design workspace', () => {
     expect(lineName!.get('input').element.value).toBe('线路一')
   })
 
+  it('keeps Excel and version comparison available in the simplified preview toolbar', async () => {
+    const { view } = await openPage(false)
+    const buttons = view.findAll('button').map(button => button.text())
+    expect(buttons).toEqual(expect.arrayContaining(['版本对比', '导出 Excel']))
+    expect(buttons).not.toContain('打印')
+    expect(buttons).not.toContain('导出 PDF')
+  })
+
   it('does not request an export task when the destination dialog is cancelled', async () => {
     exportCoordinator.submitExportAfterDestinationSelected.mockResolvedValue({ status: 'cancelled' })
     const { button } = await openPage()

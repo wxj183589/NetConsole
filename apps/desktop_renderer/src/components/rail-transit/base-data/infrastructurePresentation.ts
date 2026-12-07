@@ -1,5 +1,13 @@
 import type { Infrastructure, InfrastructureDevice, InfrastructureNode } from '../../../api/railInfrastructure'
 
+export function engineeringProjectName(id: string, name?: string | null): string {
+  const title = name?.trim()
+  if (!title || title === id || /^(?:phase\d+:[a-f0-9]+|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(title)) {
+    return '未命名建设项目'
+  }
+  return title
+}
+
 export function uniqueDevices(devices: InfrastructureDevice[]): InfrastructureDevice[] {
   return [...new Map(devices.map(device => [device.device_uuid, device])).values()]
 }
@@ -81,7 +89,7 @@ export function nodeFields(node: InfrastructureNode) {
     add('状态来源', node.status_source)
     if (node.center_mileage_m != null) add('中心里程', node.center_mileage_m + ' m')
   }
-  add('建设项目', [...new Map(node.projects.filter(project => project.name.trim()).map(project => [project.project_id, project])).values()].map(project => [project.stage, project.name].filter(Boolean).join(' ')).join('、'))
+  add('建设项目', [...new Map(node.projects.map(project => [project.project_id, project])).values()].map(project => [project.stage, engineeringProjectName(project.project_id, project.name)].filter(Boolean).join(' ')).join('、'))
   add('建设阶段', ({ phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' } as Record<string, string>)[node.construction_stage || 'unspecified'])
   add('参与调试', ({ included: '是', excluded: '否', unspecified: '未指定' } as Record<string, string>)[node.debugging_status || 'unspecified'])
   add('备注', node.remark)

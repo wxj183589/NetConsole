@@ -2,6 +2,7 @@
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
+import { engineeringProjectName } from './infrastructurePresentation'
 import { t } from '../../../i18n/runtime'
 import { isFeatureEnabled } from '../../../features'
 import { relationshipCatalog, currentRelationships, relationshipHistory, previewRelationship, saveRelationship, saveEngineeringProject, acRelationshipResources, type RelationCatalog, type RelationRequest } from '../../../api/railRelationships'
@@ -31,11 +32,39 @@ const labels = computed<Record<string, string>>(() => Object.fromEntries(Object.
 const types = computed<RailRelationshipType[]>(() => props.entityKind === 'train' ? ['train_mr'] : props.entityKind === 'section' ? ['device_section'] : props.entityKind === 'ac' ? ['ac_service'] : props.entityKind === 'station' ? ['device_node', 'node_project'] : ['device_node'])
 const options = computed(() => {
   if (!catalog.value) return []
-  if (form.relationship_type === 'node_project') return catalog.value.projects.map(p => ({ value: p.project_id, label: p.name }))
+  if (form.relationship_type === 'node_project') {
+    const projects = catalog.value.projects.map(project => ({
+      value: project.project_id, label: engineeringProjectName(project.project_id, project.name),
+    }))
+    const selected = targetSelection.value
+    if (typeof selected === 'string' && selected && !projects.some(project => project.value === selected)) {
+      projects.push({ value: selected, label: engineeringProjectName(selected) })
+    }
+    return projects
+  }
   if (form.relationship_type === 'ac_service') return catalog.value.nodes.filter(n => !['train', 'section'].includes(n.kind)).map(n => ({ value: n.uid, label: `${n.code} ${n.name}`.trim() }))
   return catalog.value.devices.filter(d => form.relationship_type !== 'train_mr' || ['mr', 'cloud-ap', 'vehicle_mr'].includes(d.device_type.toLowerCase()) || d.group_name === '车载-MR').map(d => ({ value: d.device_uuid, label: d.name }))
 })
-function label(uid: string) { return catalog.value?.nodes.find(n => n.uid === uid)?.name || catalog.value?.sections.find(n => n.id === uid)?.name || catalog.value?.devices.find(d => d.device_uuid === uid)?.name || catalog.value?.projects.find(p => p.project_id === uid)?.name || uid }
+function label(uid: string, project = false, snapshotName?: unknown) {
+  const savedName = typeof snapshotName === 'string' ? snapshotName : undefined
+  if (!uid) return '—'
+  if (project) {
+    const historical = engineeringProjectName(uid, savedName)
+    return historical === '未命名建设项目'
+      ? engineeringProjectName(uid, catalog.value?.projects.find(p => p.project_id === uid)?.name)
+      : historical
+  }
+  const name = savedName && savedName !== uid ? savedName : (
+    catalog.value?.nodes.find(n => n.uid === uid)?.name
+    || catalog.value?.sections.find(n => n.id === uid)?.name
+    || catalog.value?.devices.find(d => d.device_uuid === uid)?.name
+  )
+  return name && name !== uid ? name : '对象名称不可用'
+}
+function selectedProjectName(): string {
+  const name = engineeringProjectName(projectId.value, catalog.value?.projects.find(p => p.project_id === projectId.value)?.name)
+  return name === '未命名建设项目' ? '' : name
+}
 function message(e: unknown) { return e instanceof Error ? e.message : tr('操作失败') }
 async function load() {
   const token = ++generation
@@ -127,7 +156,7 @@ async function saveProject(preview: boolean) {
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
     <p v-if="catalog && !catalog.can_write" class="muted">{{ catalog.write_denial_reason }}</p>
     <p v-if="resourceCount !== undefined">FIT-AP Current: {{ resourceCount }} · {{ tr('仅当前 AC 观测，工程服务不改变 AP 身份') }}</p>
-    <ul v-if="rows.length" class="relations"><li v-for="row in rows" :key="row.relationship_id"><strong>{{ labels[row.relationship_type] }}</strong><span>{{ label(row.source_uid) }} → {{ label(row.target_uid) }}<template v-if="row.values.position"> · MR-{{ row.values.position }}</template><template v-if="row.values.engineering_role"> · {{ row.values.engineering_role }}</template><template v-if="row.values.installation_location"> · {{ row.values.installation_location }}</template></span><div v-if="canWrite"><el-button link @click="edit(row,'update')">{{ tr('修改') }}</el-button><el-button v-if="row.relationship_type === 'train_mr'" link type="primary" @click="edit(row,'replace')">{{ tr('更换 MR') }}</el-button><el-button link type="danger" @click="edit(row,'terminate')">{{ tr('解除') }}</el-button></div></li></ul>
+    <ul v-if="rows.length" class="relations"><li v-for="row in rows" :key="row.relationship_id"><strong>{{ labels[row.relationship_type] }}</strong><span>{{ label(row.source_uid) }} → {{ label(row.target_uid, row.relationship_type === 'node_project', row.target_name) }}<template v-if="row.values.position"> · MR-{{ row.values.position }}</template><template v-if="row.values.engineering_role"> · {{ row.values.engineering_role }}</template><template v-if="row.values.installation_location"> · {{ row.values.installation_location }}</template></span><div v-if="canWrite"><el-button link @click="edit(row,'update')">{{ tr('修改') }}</el-button><el-button v-if="row.relationship_type === 'train_mr'" link type="primary" @click="edit(row,'replace')">{{ tr('更换 MR') }}</el-button><el-button link type="danger" @click="edit(row,'terminate')">{{ tr('解除') }}</el-button></div></li></ul>
     <p v-else class="muted">{{ tr('暂无正式工程关系') }}</p>
     <el-button v-if="canWrite && entityKind === 'station'" link @click="openProject">{{ tr('建设项目管理') }}</el-button>
     <el-dialog v-model="open" :title="`${actionLabel(form.action)} · ${entityName}`" width="min(620px, 94vw)" :before-close="closeEditor" :close-on-click-modal="false" :close-on-press-escape="!saving">
@@ -144,20 +173,20 @@ async function saveProject(preview: boolean) {
         <el-form-item :label="tr('变更原因')"><el-input v-model="form.reason" type="textarea" :maxlength="1000" /></el-form-item>
       </el-form>
       <el-alert v-if="previewResult" :title="`${tr('校验通过，确认后保存当前变更')} · ${previewResult.changes.length}`" type="success" :closable="false" />
-      <ul v-if="previewResult" class="preview"><li v-for="(change, index) in previewResult.changes" :key="index"><span>{{ change.after?.source_name || label(change.after?.source_uid || '') }} → {{ change.after?.target_name || label(change.after?.target_uid || '') }} · {{ tr(change.after?.status === 'terminated' ? '解除' : '生效时间') }} {{ change.after?.effective_to || change.after?.effective_from }}<template v-if="change.after?.values?.engineering_role"> · {{ change.before?.values?.engineering_role || '—' }} → {{ change.after.values.engineering_role }}</template><template v-if="change.after?.values?.installation_location"> · {{ change.after.values.installation_location }}</template></span></li></ul>
+      <ul v-if="previewResult" class="preview"><li v-for="(change, index) in previewResult.changes" :key="index"><span>{{ label(change.after?.source_uid || '', false, change.after?.source_name) }} → {{ label(change.after?.target_uid || '', form.relationship_type === 'node_project', change.after?.target_name) }} · {{ tr(change.after?.status === 'terminated' ? '解除' : '生效时间') }} {{ change.after?.effective_to || change.after?.effective_from }}<template v-if="change.after?.values?.engineering_role"> · {{ change.before?.values?.engineering_role || '—' }} → {{ change.after.values.engineering_role }}</template><template v-if="change.after?.values?.installation_location"> · {{ change.after.values.installation_location }}</template></span></li></ul>
       <template #footer><el-button :disabled="saving" @click="closeEditor()">{{ tr('取消') }}</el-button><el-button v-if="error" :disabled="saving" @click="refreshDraft">{{ tr('刷新版本并保留草稿') }}</el-button><el-button :loading="saving" @click="preview">{{ tr('预览并校验') }}</el-button><el-button type="primary" :disabled="!previewRequest" :loading="saving" @click="save">{{ tr('确认保存') }}</el-button></template>
     </el-dialog>
     <el-dialog v-model="historyOpen" :title="tr('工程关系历史')" width="min(1000px, 94vw)">
       <el-alert v-if="error" :title="error" type="error" :closable="false" />
-      <div class="history-scroll"><table><thead><tr><th>{{ tr('操作') }}</th><th>{{ tr('对象') }}</th><th>{{ tr('业务生效') }}</th><th>{{ tr('录入时间') }}</th><th>{{ tr('来源') }}</th><th>{{ tr('原因') }}</th></tr></thead><tbody><tr v-for="event in history" :key="event.event_id"><td>{{ actionLabel(event.action) }}</td><td>{{ event.after.source_name || label(event.source_uid) }} → {{ event.after.target_name || label(event.target_uid) }}</td><td>{{ event.effective_from }} / {{ event.effective_to || tr('当前') }}</td><td>{{ event.changed_at }}</td><td>{{ event.actor }}</td><td>{{ event.reason }}</td></tr></tbody></table><p v-if="!history.length">{{ tr('暂无历史') }}</p></div>
+      <div class="history-scroll"><table><thead><tr><th>{{ tr('操作') }}</th><th>{{ tr('对象') }}</th><th>{{ tr('业务生效') }}</th><th>{{ tr('录入时间') }}</th><th>{{ tr('来源') }}</th><th>{{ tr('原因') }}</th></tr></thead><tbody><tr v-for="event in history" :key="event.event_id"><td>{{ actionLabel(event.action) }}</td><td>{{ label(event.source_uid, false, event.after.source_name) }} → {{ label(event.target_uid, event.relationship_type === 'node_project', event.after.target_name) }}</td><td>{{ event.effective_from }} / {{ event.effective_to || tr('当前') }}</td><td>{{ event.changed_at }}</td><td>{{ event.actor }}</td><td>{{ event.reason }}</td></tr></tbody></table><p v-if="!history.length">{{ tr('暂无历史') }}</p></div>
       <el-pagination v-if="historyTotal > 100" :current-page="historyPage" :page-size="100" :total="historyTotal" layout="prev, pager, next" @current-change="showHistory" />
       <div class="time-query"><el-date-picker v-model="atTime" type="datetime" value-format="YYYY-MM-DDTHH:mm:ssZ" /><el-button :disabled="!atTime" @click="queryTime">{{ tr('查询历史时点') }}</el-button></div>
-      <p v-for="r in historicalRows" :key="r.relationship_id">{{ r.source_name || label(r.source_uid) }} → {{ r.target_name || label(r.target_uid) }}</p>
+      <p v-for="r in historicalRows" :key="r.relationship_id">{{ label(r.source_uid, false, r.source_name) }} → {{ label(r.target_uid, r.relationship_type === 'node_project', r.target_name) }}</p>
       <el-button v-if="entityKind==='train'" @click="router.push('/rail-transit/online-mr-analysis')">{{ tr('历史采集会话') }}</el-button>
     </el-dialog>
     <el-dialog v-model="projectOpen" :title="tr('建设项目')" width="min(600px, 94vw)" :before-close="closeEditor" :close-on-click-modal="false">
       <el-alert v-if="error" :title="error" type="error" :closable="false" />
-      <el-form :disabled="saving" label-width="108px"><el-form-item :label="tr('建设项目')"><el-select v-model="projectId" clearable :placeholder="tr('新建项目')" @change="project.name=catalog?.projects.find(p=>p.project_id===projectId)?.name || ''; project.stage=catalog?.projects.find(p=>p.project_id===projectId)?.stage || ''"><el-option v-for="p in catalog?.projects" :key="p.project_id" :label="p.name" :value="p.project_id" /></el-select></el-form-item><el-form-item :label="tr('项目名称')"><el-input v-model="project.name" :maxlength="200" /></el-form-item><el-form-item :label="tr('建设阶段')"><el-input v-model="project.stage" :maxlength="100" /></el-form-item><el-form-item :label="tr('变更原因')"><el-input v-model="project.reason" :maxlength="1000" /></el-form-item></el-form>
+      <el-form :disabled="saving" label-width="108px"><el-form-item :label="tr('建设项目')"><el-select v-model="projectId" clearable :placeholder="tr('新建项目')" @change="project.name=selectedProjectName(); project.stage=catalog?.projects.find(p=>p.project_id===projectId)?.stage || ''"><el-option v-for="p in catalog?.projects" :key="p.project_id" :label="engineeringProjectName(p.project_id, p.name)" :value="p.project_id" /></el-select></el-form-item><el-form-item :label="tr('项目名称')"><el-input v-model="project.name" :maxlength="200" /></el-form-item><el-form-item :label="tr('建设阶段')"><el-input v-model="project.stage" :maxlength="100" /></el-form-item><el-form-item :label="tr('变更原因')"><el-input v-model="project.reason" :maxlength="1000" /></el-form-item></el-form>
       <h4 v-if="projectId">{{ tr('项目涉及站点') }}</h4><p v-for="r in projectRows" :key="r.relationship_id">{{ label(r.source_uid) }}</p>
       <template #footer><el-button @click="closeEditor()">{{ tr('取消') }}</el-button><el-button :loading="saving" @click="saveProject(true)">{{ tr('预览并校验') }}</el-button><el-button type="primary" :disabled="!projectPreview" :loading="saving" @click="saveProject(false)">{{ tr('确认保存') }}</el-button></template>
     </el-dialog>

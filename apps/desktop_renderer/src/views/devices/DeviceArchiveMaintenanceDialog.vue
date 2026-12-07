@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { engineeringProjectName } from '../../components/rail-transit/base-data/infrastructurePresentation'
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 
@@ -336,7 +337,7 @@ function displayValue(value: unknown): string {
             <el-form-item v-for="field in relationshipFields" :key="field" :label="fieldLabel(field)" class="switch-field">
               <el-switch v-if="mode === 'batch'" v-model="enabled[field]" :disabled="!isFieldWritable(field)" :aria-label="`启用${fieldLabel(field)}`" />
               <el-select v-model="profile[field]" :multiple="field === 'service_station_uids'" filterable clearable :disabled="!isFieldWritable(field) || (mode === 'batch' && !enabled[field])" @change="selectRelationship(field, $event)">
-                <el-option v-for="item in options?.[field === 'line_uid' ? 'lines' : field === 'station_uid' ? 'stations' : field === 'section_uid' ? 'sections' : field === 'engineering_node_uid' ? 'engineering_nodes' : field === 'construction_project_uid' ? 'construction_projects' : 'service_stations'] ?? []" :key="item.value" :label="item.label" :value="item.value" />
+                <el-option v-for="item in options?.[field === 'line_uid' ? 'lines' : field === 'station_uid' ? 'stations' : field === 'section_uid' ? 'sections' : field === 'engineering_node_uid' ? 'engineering_nodes' : field === 'construction_project_uid' ? 'construction_projects' : 'service_stations'] ?? []" :key="item.value" :label="field === 'construction_project_uid' ? engineeringProjectName(item.value, item.label) : item.label" :value="item.value" />
               </el-select>
               <small v-if="!isFieldWritable(field)" class="field-restriction">{{ fieldRestriction(field) }}</small>
             </el-form-item>

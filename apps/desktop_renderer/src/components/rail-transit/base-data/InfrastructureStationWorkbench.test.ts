@@ -3,12 +3,15 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { InfrastructureNode, StationWorkspace } from '../../../api/railInfrastructure'
+import { setRendererFeaturesForTest, resetRendererFeaturesForTest } from '../../../features'
 import InfrastructureStationWorkbench from './InfrastructureStationWorkbench.vue'
 
 const api = vi.hoisted(() => ({
   getStationWorkspace: vi.fn(),
   changeApAssignments: vi.fn(),
 }))
+const designApi = vi.hoisted(() => ({ getDesignAssociation: vi.fn(), publishedDesignPoints: vi.fn(), changeDesignAssociationBatch: vi.fn() }))
+vi.mock('../../../api/railApDesignAssociation', () => designApi)
 const relationshipHistory = vi.hoisted(() => vi.fn())
 const messageBoxConfirm = vi.hoisted(() => vi.fn(async () => 'confirm'))
 
@@ -80,11 +83,12 @@ describe('Infrastructure station workbench', () => {
   })
 
   afterEach(() => {
+    resetRendererFeaturesForTest()
     document.body.innerHTML = ''
     vi.clearAllMocks()
   })
 
-  it('opens and closes the AP drawer and loads assignment history on demand', async () => {
+  it('opens and closes the floating AP details and loads assignment history on demand', async () => {
     const wrapper = mount(InfrastructureStationWorkbench, {
       attachTo: document.body,
       props: { siteId: 'demo', node: station },
@@ -96,7 +100,8 @@ describe('Infrastructure station workbench', () => {
     await flushPromises()
     await wrapper.get('.ap-row').trigger('click')
     await flushPromises()
-    expect(document.body.textContent).toContain('AP 详情')
+    expect(wrapper.get('[role=dialog][aria-label="AP 详情"]').text()).toContain('FIT-AP-01')
+    expect(wrapper.findAll('.el-overlay').some(overlay => overlay.isVisible())).toBe(false)
     expect(document.body.textContent).toContain('GE1/0/2')
 
     button('变更历史').click()
@@ -106,7 +111,47 @@ describe('Infrastructure station workbench', () => {
 
     button('关闭').click()
     await flushPromises()
-    expect((wrapper.vm as unknown as { drawerOpen: boolean }).drawerOpen).toBe(false)
+    expect(wrapper.find('[role=dialog][aria-label="AP 详情"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('shows historical design names, current AP metadata and readable missing-object states', async () => {
+    setRendererFeaturesForTest({ 'module.rail_ap_design': { visible: true, enabled: true } })
+    const older = { id: 'link-old', ap_uuid: 'ap-1', point_id: 'old-point-id', version_id: 'old-version', status: 'active' }
+    const newer = { id: 'link-new', ap_uuid: 'ap-1', point_id: 'new-point-id', version_id: 'new-version', status: 'active' }
+    const snapshot = { code: 'YAP25-01', direction: 'up', side: 'right', mileage_m: 50810, formal_interval_name: 'A—B 区间' }
+    designApi.publishedDesignPoints.mockResolvedValue([{ version_id: 'current-version', point: { id: 'old-point-id', code: '现在的点位名' } }])
+    const created_at = '2026-12-07 03:16'
+    designApi.getDesignAssociation.mockResolvedValue({
+      current: null,
+      history: [
+        { action: 'link', before: null, after: older, created_at, design_snapshot: snapshot },
+        { action: 'replace', before: { ...older, ap_uuid: 'missing-ap-id' }, after: newer, created_at,
+          before_design_snapshot: snapshot, design_snapshot: { code: 'YAP25-02', direction: 'down' } },
+        { action: 'unlink', before: newer, after: null, created_at, before_design_snapshot: { code: 'YAP25-02' } },
+        { action: 'close', before: { ...older, point_id: 'archived-point-id' }, after: null, created_at },
+      ],
+    })
+    const wrapper = mount(InfrastructureStationWorkbench, {
+      attachTo: document.body, props: { siteId: 'demo', node: station },
+      global: { directives: { loading: () => {} } },
+    })
+    await flushPromises()
+    button('设备视图').click()
+    await flushPromises()
+    await wrapper.get('.ap-row').trigger('click')
+    const panel = wrapper.get('.ap-detail')
+    await panel.findAll('button').find(item => item.text() === '设计关联')!.trigger('click')
+    await flushPromises()
+    const rows = panel.findAll('.association-history li').map(item => item.text())
+    expect(rows[0]).toContain('FIT-AP-01')
+    expect(rows[0]).toContain('YAP25-01')
+    expect(rows[0]).toContain('YDK50+810')
+    expect(rows[1]).toContain('原设备已归档')
+    expect(rows[1]).toMatch(/原设计点位YAP25-01.*新设计点位YAP25-02/)
+    expect(rows[2]).toMatch(/原设计点位YAP25-02.*已解除/)
+    expect(rows[3]).toContain('原设计点位已归档')
+    expect(rows.join(' ')).not.toMatch(/point-id|link-old|missing-ap-id|现在的点位名/)
     wrapper.unmount()
   })
 
