@@ -79,7 +79,8 @@ def prepare_line9_phase1(numbering, plan, *, nodes=()):
             meters = parse_mileage_to_meters(mileage)
             if station and (match := re.fullmatch(r"(\d+)\.(.+)", str(station))):
                 order, name = match.groups()
-                record = stations.setdefault(name, {"id": _uid(f"station:{name}"), "name": name, "sequence": int(order),
+                record = stations.setdefault(name, {"id": _uid(f"station:{name}"), "name": name, "engineering_name": name,
+                                                    "operating_name_status": "pending", "sequence": int(order),
                                                     "original_station_form": form, "source_sheet": sheet, "source_row": row})
                 record[f"{side}_m"] = meters
             if code and re.fullmatch(f"{prefix}\\d+", str(code)):
@@ -162,9 +163,12 @@ def prepare_line9_phase1(numbering, plan, *, nodes=()):
     if len(points) != 490 or len({point["id"] for point in points}) != 490:
         raise ValueError("两份一期资料未能核对出 490 个唯一 AP 点位")
     for name, station in stations.items():
-        candidates = [node.uid for node in nodes if node.kind == "station" and node.name == name]
+        candidates = [node for node in nodes if node.kind == "station" and (
+            node.name == name or any(alias.name == name and not alias.valid_to for alias in getattr(node, "aliases", ()))
+        )]
         if len(candidates) == 1:
-            station["station_uid"] = candidates[0]
+            station.update(station_uid=candidates[0].uid, official_name=candidates[0].name,
+                           name=candidates[0].name, operating_name_status="verified")
     data["stations"] = sorted(stations.values(), key=lambda row: row["sequence"])
     hashes = [hashlib.sha256(content).hexdigest() for content in (numbering, plan)]
     layout = {"schema": "hangzhou-line9-phase1", "source_sha256": hashlib.sha256("".join(hashes).encode()).hexdigest(),

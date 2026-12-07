@@ -46,6 +46,10 @@ export interface RailDesignSourceSpacing {
 export interface RailDesignStation {
   id: string
   name: string
+  engineering_name?: string
+  official_name?: string
+  operating_name_status?: 'verified' | 'pending'
+  name_history?: string[]
   code: string
   left_m?: number
   right_m?: number

@@ -69,7 +69,9 @@ export function stationFields(organizationStations: DesignFieldOption[]): Design
   const trackOptions = optionList({ single_crossover: '单渡线', double_crossover: '双渡线', single_access: '单出入线', double_access: '双出入线' })
   return [
     textField('code', '车站编号', true),
-    textField('name', '车站名称', true),
+    { ...textField('official_name', '正式运营站名'), display: row => row.official_name
+      || (row.operating_name_status === 'pending' ? `${row.name} · 待核实` : row.name) },
+    textField('engineering_name', '工程站名'),
     numberField('sequence', '车站顺序', false, 1),
     textField('station_type', '车站类型'),
     selectField('station_uid', '组织结构车站', organizationStations),

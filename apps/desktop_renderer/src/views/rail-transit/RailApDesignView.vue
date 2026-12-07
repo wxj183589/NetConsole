@@ -416,7 +416,16 @@ function updateCad(key: 'x' | 'y' | 'unit' | 'crs', value: number | string | und
 }
 
 function stationSequence(rows: RailDesignStation[]): void {
-  updateData('stations', rows.map((row, index) => ({ ...row, sequence: index + 1 })))
+  updateData('stations', rows.map((row, index) => {
+    const official = row.official_name?.trim()
+    const names = row.name && official && row.name !== official
+      ? [...new Set([...(row.name_history || []), row.name])] : row.name_history
+    return {
+      ...row, name: official || row.engineering_name || row.name,
+      operating_name_status: official ? 'verified' : row.engineering_name ? 'pending' : row.operating_name_status,
+      name_history: names, sequence: index + 1,
+    }
+  }))
 }
 
 function stageStatus(stage: EngineeringStage): string {
