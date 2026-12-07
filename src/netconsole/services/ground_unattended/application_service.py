@@ -97,6 +97,7 @@ from netconsole.models.api.ground_unattended import (
     GroundUnattendedTrainDTO,
     GroundUnattendedTrainPageDTO,
 )
+from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository
 from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
 )
@@ -431,6 +432,15 @@ class GroundUnattendedApplicationService:
         except QuickPingError as exc:
             raise GroundUnattendedError(exc.code, exc.message, status_code=exc.status_code) from exc
         return self._quick_ping_dto(run_id)
+
+    def probe_fact_report(self, site_id: str, **query) -> dict:
+        self._require_site(site_id)
+        try:
+            return GroundProbeFactsRepository.alongside(
+                self.repository.db_path, site_id,
+            ).report(**query)
+        except ValueError as exc:
+            raise GroundUnattendedError("GROUND_PROBE_REPORT_INVALID", str(exc), status_code=422) from exc
 
     def history(
         self, site_id: str, *, data_type: str = "", run_id: str = "", train_id: str = "",

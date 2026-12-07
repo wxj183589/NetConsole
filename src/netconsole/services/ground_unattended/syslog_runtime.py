@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository
 from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
 )
@@ -381,6 +382,13 @@ class RawCompressionWorker:
                 raw_output.flush()
                 os.fsync(raw_output.fileno())
             _verify_compressed_raw(temporary, source_size, source_hash.hexdigest())
+            if self.data_type == "ping":
+                GroundProbeFactsRepository.alongside(
+                    self.repository.db_path, self.repository.site_id,
+                ).ingest_current_file(
+                    path, source="heartbeat", segment_id=str(values["file_id"]),
+                    sha256=source_hash.hexdigest(), expected_records=values.get("record_count"),
+                )
             os.replace(temporary, target)
             published = True
             relative = target.relative_to(self.repository.db_path.parent).as_posix()

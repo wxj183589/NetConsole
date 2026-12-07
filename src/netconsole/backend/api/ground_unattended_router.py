@@ -130,6 +130,39 @@ def get_heartbeat_runtime(request: Request) -> HeartbeatRuntimeDTO:
     return _call(lambda: _service(request).heartbeat_runtime(_site_id(request)))
 
 
+@router.get("/history/probe-facts")
+def get_probe_fact_report(
+    request: Request,
+    start: str,
+    end: str,
+    grain: Literal["total", "minute", "hour", "day", "week", "month"] = "total",
+    time_zone: str = "UTC",
+    group_by: list[str] = Query(default=[]),
+    source: str = "",
+    line_id: str = "",
+    direction: str = "",
+    station_id: str = "",
+    train_id: str = "",
+    mr_id: str = "",
+    mr_role: str = "",
+    section_id: str = "",
+    ap_id: str = "",
+    ap_region_id: str = "",
+) -> dict:
+    filters = {
+        key: value for key, value in {
+            "source": source, "line_id": line_id, "direction": direction,
+            "station_id": station_id, "train_id": train_id, "mr_id": mr_id,
+            "mr_role": mr_role, "section_id": section_id, "ap_id": ap_id,
+            "ap_region_id": ap_region_id,
+        }.items() if value
+    }
+    return _call(lambda: _service(request).probe_fact_report(
+        _site_id(request), start=start, end=end, grain=grain, time_zone=time_zone,
+        group_by=tuple(group_by), filters=filters,
+    ))
+
+
 @router.post(
     "/history/export", response_model=RailTransitTaskDTO,
     status_code=status.HTTP_202_ACCEPTED,

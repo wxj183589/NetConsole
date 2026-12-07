@@ -18,12 +18,14 @@ class GroundUnattendedTimelineCorrelator:
         switch_before_seconds: int,
         switch_after_seconds: int,
         event_callback: Callable[..., Any] | None = None,
+        persist_success: bool = True,
     ) -> None:
         self.output_dir = Path(output_dir)
         self.tolerance_seconds = max(1, int(tolerance_seconds))
         self.switch_before_seconds = max(0, int(switch_before_seconds))
         self.switch_after_seconds = max(0, int(switch_after_seconds))
         self.event_callback = event_callback or (lambda **_kwargs: None)
+        self.persist_success = persist_success
         self._lock = threading.RLock()
         self._hour = ""
         self._file = None
@@ -64,7 +66,8 @@ class GroundUnattendedTimelineCorrelator:
                 ),
                 "ts": sample["ts"],
             }
-            self._write(result, ts)
+            if self.persist_success or not sample.get("ok"):
+                self._write(result, ts)
             recent = self._recent.setdefault(
                 str(sample.get("target_ip") or ""), deque()
             )

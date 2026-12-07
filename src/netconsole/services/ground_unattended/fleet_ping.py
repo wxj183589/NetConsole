@@ -430,6 +430,7 @@ class FleetPingSupervisor:
                 tolerance_seconds=correlation_tolerance_seconds,
                 switch_before_seconds=switch_before_seconds,
                 switch_after_seconds=switch_after_seconds,
+                persist_success=not self._durable_projection,
                 event_callback=lambda **values: self.repository.add_event(
                     run_id=run_id, **values
                 ),
@@ -924,6 +925,7 @@ class FleetPingSupervisor:
             seq = sample.seq if sample.seq is not None else self._sample_count + 1
             sample_id = f"{self._run_id}:{sample.target}:{generation}:{seq}:{sample.ts}"
             payload = {
+                "report_schema": 2,
                 "sample_id": sample_id,
                 "ts": ts.isoformat(timespec="milliseconds"),
                 "site_id": self.site_id,
@@ -968,6 +970,10 @@ class FleetPingSupervisor:
             }
             if generation:
                 payload["probe_generation"] = generation
+            if target.ac_received_at and self._correlator is not None:
+                location_time = _parse_sample_ts(target.ac_received_at)
+                if (ts - location_time).total_seconds() > self._correlator.tolerance_seconds:
+                    payload["report_position_stale"] = True
             if sequence_gap:
                 payload["missing_probe_sequences"] = sequence_gap
             timing = _native_probe_timing(sample)

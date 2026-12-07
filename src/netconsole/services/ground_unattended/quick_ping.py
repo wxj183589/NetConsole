@@ -26,6 +26,7 @@ from typing import Any, Callable, Iterator
 
 from netconsole.core.ping.fping_v5_models import FpingV5Sample
 from netconsole.core.ping.fping_v5_runner import run_fping_v5_json
+from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository
 from netconsole.services.ground_unattended.quick_ping_ownership import matching_process, orphan_fping_children, process_identity
 from netconsole.services.ground_unattended.ping_loss import (
     PingLossTracker, acknowledge_loss_events,
@@ -970,7 +971,19 @@ class QuickPingService:
                     verified.update(chunk)
             if verified_size != size or verified.digest() != digest.digest():
                 raise ValueError("compressed Quick Ping segment failed SHA-256 verification")
+            report_schema = None
+            if self.repository is not None:
+                facts = GroundProbeFactsRepository.alongside(self.repository.db_path, self.site_id)
+                segment = {
+                    "source": "fast_ping", "segment_id": path.relative_to(self.output_root).as_posix(),
+                    "sha256": digest.hexdigest(),
+                }
+                facts.ingest_current_file(path, **segment)
+                if facts.contains_segment(**segment):
+                    report_schema = 2
             metadata = {"site_id": self.site_id, "run_id": run_id, "size_bytes": size, "sha256": digest.hexdigest(), "gzip_sha256": _file_sha256(temporary)}
+            if report_schema:
+                metadata["report_schema"] = report_schema
             metadata_temp.write_text(json.dumps(metadata) + "\n", encoding="utf-8")
             # Publish metadata before the compressed payload. A crash between
             # these replaces leaves raw + metadata, never a falsely complete
@@ -1025,6 +1038,14 @@ class QuickPingService:
                                 identity = json.loads(sidecar.read_text(encoding="utf-8"))
                                 if identity.get("site_id") != self.site_id or identity.get("run_id") != record["run_id"]:
                                     raise ValueError("retention compressed segment identity mismatch")
+                                if identity.get("report_schema") == 2:
+                                    facts = GroundProbeFactsRepository.alongside(self.repository.db_path, self.site_id)
+                                    if not facts.contains_segment(
+                                        source="fast_ping",
+                                        segment_id=path.relative_to(self.output_root).as_posix(),
+                                        sha256=identity["sha256"],
+                                    ):
+                                        raise ValueError("retention requires reconciled probe facts")
                             elif gzip_path.exists():
                                 raise ValueError("retention compressed segment has no identity metadata")
                             if path.exists():
@@ -1032,6 +1053,8 @@ class QuickPingService:
                                     identity = json.loads(source.readline(65537))
                                 if identity.get("site_id") != self.site_id or identity.get("quick_ping_run_id") != record["run_id"]:
                                     raise ValueError("retention raw segment identity mismatch")
+                                if identity.get("report_schema") == 2:
+                                    raise ValueError("retention requires a verified compressed probe segment")
                         for path in paths:
                             path.unlink(missing_ok=True)
                             path.with_name(path.name + ".gz").unlink(missing_ok=True)
@@ -1055,6 +1078,7 @@ class QuickPingService:
     def _record_sample(self, run: QuickPingRun, writer: _QuickPingSegmentWriter, sample: FpingV5Sample) -> None:
         target = next(item for item in run.targets if item.target_ip == sample.target)
         payload = {
+            "report_schema": 2,
             "quick_ping_run_id": run.run_id,
             "site_id": run.site_id,
             "target_ip": target.target_ip,
