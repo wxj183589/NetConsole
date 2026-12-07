@@ -2860,7 +2860,7 @@ function openApAc(ap: TracksideAp): void {
       : '未在当前局点的 AC FIT-AP 资源中找到该 AP，请先采集或刷新 AC FIT-AP 数据。')
     return
   }
-  router.push({ name: 'ac-fit-aps', query: { ac_id: ap.runtime.fit_ap_ac_id || undefined, ap: ap.runtime.fit_ap_id } })
+  router.push({ name: 'ac-controllers', query: { ac_id: ap.runtime.fit_ap_ac_id || undefined, ap: ap.runtime.fit_ap_id } })
 }
 function issueType(value: string): 'danger' | 'warning' | 'info' {
   return value === 'error' ? 'danger' : value === 'warning' ? 'warning' : 'info'

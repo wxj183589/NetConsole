@@ -181,6 +181,9 @@ export interface AcOptical {
   source_interface: string
   tx_power: string
   rx_power: string
+  ap_collected_at?: string
+  switch_collected_at?: string
+  switch_rx_source?: string
   switch_rx_power: string
   temperature: string
   voltage: string

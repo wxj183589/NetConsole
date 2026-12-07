@@ -101,7 +101,7 @@ watch([activeSiteContext, siteContextState, refresh], async ([site, state], [pre
           <el-button v-if="isFeatureEnabled('module.console')" @click="openDeviceConsoleTab()">打开控制台</el-button>
           <el-button v-if="isFeatureEnabled('module.logs')" @click="router.push({name:'logs'})">查看操作日志</el-button>
         </div></section>
-        <section v-if="isFeatureEnabled('module.fit_ap')" class="band"><header><h2>无线概况</h2><el-button link type="primary" @click="router.push({name:'ac-fit-aps'})">查看 AP</el-button></header>
+        <section v-if="isFeatureEnabled('module.fit_ap')" class="band"><header><h2>无线概况</h2><el-button link type="primary" @click="router.push({name:'ac-controllers'})">查看 AP</el-button></header>
           <dl class="counts wireless"><div><dt>在线 AP</dt><dd>{{ wireless?.reported_controllers ? wireless.online : '—' }}</dd></div><div><dt>离线 AP</dt><dd>{{ wireless?.reported_controllers ? wireless.offline : '—' }}</dd></div><div><dt>状态未知</dt><dd>{{ wireless?.reported_controllers ? wireless.unknown : '—' }}</dd></div></dl>
           <small v-if="wireless">{{ wireless.reported_controllers ? '已汇报控制器：' + wireless.reported_controllers : '当前局点暂无控制器汇总' }}</small>
         </section>

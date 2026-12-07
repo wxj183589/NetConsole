@@ -73,10 +73,6 @@ AP_COLUMNS = (
     ("radio2_status", "Radio 2 状态"),
     ("radio2_channel", "Radio 2 信道"),
     ("radio2_power", "Radio 2 功率"),
-    ("station", "归属站点"),
-    ("section", "归属区间"),
-    ("point_code", "点位编号"),
-    ("trackside_ap_name", "轨旁AP名称"),
     ("switch_name", "连接交换机"),
     ("switch_ip", "交换机管理地址"),
     ("switch_interface", "连接端口"),
@@ -85,9 +81,11 @@ AP_COLUMNS = (
     ("lldp_neighbor", "LLDP邻居名称"),
     ("lldp_neighbor_interface", "LLDP邻居端口"),
     ("optical_status", "光衰状态"),
-    ("rx_power", "接收光功率（dBm）"),
+    ("rx_power", "AP侧接收光功率（dBm）"),
+    ("switch_rx_power", "交换机侧接收光功率（dBm）"),
     ("tx_power", "发送光功率（dBm）"),
-    ("optical_updated_at", "光衰采集时间"),
+    ("ap_collected_at", "AP侧光衰采集时间"),
+    ("switch_collected_at", "交换机侧光衰采集时间"),
     ("ap_updated_at", "AP资源更新时间"),
     ("lldp_updated_at", "LLDP更新时间"),
     ("radio_updated_at", "Radio更新时间"),
@@ -203,10 +201,6 @@ def export_fit_ap_resource_xlsx(
                 "radio2_status": _radio_value(detail.radios, 2, "status"),
                 "radio2_channel": _radio_value(detail.radios, 2, "channel"),
                 "radio2_power": _radio_value(detail.radios, 2, "tx_power"),
-                "station": ap.station,
-                "section": ap.section,
-                "point_code": ap.point_code,
-                "trackside_ap_name": ap.trackside_ap_name,
                 "switch_name": detail.lldp.switch_name,
                 "switch_ip": detail.lldp.switch_ip,
                 "switch_interface": detail.lldp.interface_name,
@@ -215,9 +209,11 @@ def export_fit_ap_resource_xlsx(
                 "lldp_neighbor": detail.lldp.lldp_neighbor,
                 "lldp_neighbor_interface": detail.lldp.interface_name,
                 "optical_status": _status_label(detail.optical.optical_status),
-                "rx_power": _power_text(detail.optical.rx_power or detail.optical.switch_rx_power),
+                "rx_power": _power_text(detail.optical.rx_power),
+                "switch_rx_power": _power_text(detail.optical.switch_rx_power),
                 "tx_power": _power_text(detail.optical.tx_power),
-                "optical_updated_at": _format_time(detail.optical.updated_at),
+                "ap_collected_at": _format_time(detail.optical.ap_collected_at),
+                "switch_collected_at": _format_time(detail.optical.switch_collected_at),
                 "ap_updated_at": _format_time(ap.updated_at),
                 "lldp_updated_at": _format_time(detail.lldp.updated_at),
                 "radio_updated_at": _format_time(radio_updated_at),
@@ -386,7 +382,6 @@ def _instruction_rows(
         ("光衰正常数量", optical_normal),
         ("光衰异常数量", optical_abnormal),
         ("LLDP正常数量", lldp_normal),
-        ("未关联站点数量", sum(not row["station"] for row in ap_rows)),
         ("数据时间范围", f"{min(data_times)} 至 {max(data_times)}" if data_times else ""),
         ("软件版本", APP_VERSION_DISPLAY),
         ("字段说明", "AP资源清单一台 AP 一行；Radio明细每个持久化 Radio 一行。"),
@@ -404,10 +399,6 @@ def _integrity_issues(detail, mac: str) -> list[str]:
         issues.append("缺少光衰")
     if not detail.lldp.switch_name and not detail.lldp.interface_name:
         issues.append("缺少LLDP")
-    if not detail.ap.station:
-        issues.append("未关联站点")
-    if not detail.ap.section:
-        issues.append("未关联区间")
     if not mac:
         issues.append("缺少AP MAC")
     if not detail.ap.serial_number:

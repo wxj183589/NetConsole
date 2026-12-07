@@ -61,6 +61,8 @@ def test_fit_ap_resource_export_keeps_one_ap_per_row_and_radio_details(tmp_path:
 
     headers = {cell.value: cell.column for cell in ap_sheet[1]}
     header_values = [cell.value for cell in ap_sheet[1]]
+    assert {"归属站点", "归属区间", "点位编号", "轨旁AP名称"}.isdisjoint(header_values)
+    assert {"AP侧接收光功率（dBm）", "交换机侧接收光功率（dBm）"} <= set(header_values)
     assert "项目名称" not in header_values
     assert "线路名称" not in header_values
     assert header_values.index("AP序列号") == header_values.index("AP型号") + 1
@@ -376,7 +378,7 @@ def test_fit_ap_resource_export_uses_topology_natural_sort_and_resequences(tmp_p
     assert radio_seq == list(range(1, len(radio_seq) + 1))
 
 
-def test_fit_ap_resource_export_metadata_uses_schema_v2_and_new_columns(tmp_path: Path) -> None:
+def test_fit_ap_resource_export_metadata_uses_schema_v3_and_new_columns(tmp_path: Path) -> None:
     paths, db_path, _files = build_ac_management_fixture(tmp_path)
     output = tmp_path / "metadata.xlsx"
     spec = fit_ap_resource_xlsx_spec(
@@ -393,7 +395,7 @@ def test_fit_ap_resource_export_metadata_uses_schema_v2_and_new_columns(tmp_path
     workbook = load_workbook(output, data_only=True)
     assert workbook["_netconsole_meta"].sheet_state == "hidden"
     metadata = json.loads(workbook["_netconsole_meta"]["B1"].value)
-    assert metadata["schema_version"] == 2
+    assert metadata["schema_version"] == 3
     ap_columns = metadata["required_columns"]["AP资源清单"]
     instruction_columns = metadata["required_columns"]["导出说明"]
     assert "项目名称" not in ap_columns

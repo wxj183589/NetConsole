@@ -803,12 +803,13 @@ function formatBytes(value: number): string {
   return `${(value / 1024 / 1024).toFixed(1)} MiB`
 }
 
-function opticalEvidenceTitle(label: string, value: unknown, status: string, optical: AcOptical): string {
+function opticalEvidenceTitle(label: string, value: unknown, status: string, optical: AcOptical, side: 'ap' | 'switch'): string {
+  const observedAt = side === 'switch' ? optical.switch_collected_at : optical.ap_collected_at
   const lines = [
     `${label}：${formatOpticalPower(value)}`,
     `判定：${opticalStatusPresentation(status).label}`,
-    optical.updated_at ? `采集时间：${formatTime(optical.updated_at)}` : '',
-    optical.source_switch || optical.source_interface
+    observedAt ? `采集时间：${formatTime(observedAt)}` : '',
+    side === 'switch' && (optical.source_switch || optical.source_interface)
       ? `来源：${[optical.source_switch, displayInterfaceName(optical.source_interface)].filter(Boolean).join(' / ')}`
       : '',
   ]
@@ -1137,7 +1138,7 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
           <el-descriptions :column="2" border class="optical-detail">
             <el-descriptions-item label="Tx Power">
               <el-tooltip
-                :content="opticalEvidenceTitle('AP 侧发光', store.selected.optical.tx_power, store.selected.optical.tx_power_status, store.selected.optical)"
+                :content="opticalEvidenceTitle('AP 侧发光', store.selected.optical.tx_power, store.selected.optical.tx_power_status, store.selected.optical, 'ap')"
                 placement="top"
               >
                 <span
@@ -1148,7 +1149,7 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
             </el-descriptions-item>
             <el-descriptions-item label="Rx Power">
               <el-tooltip
-                :content="opticalEvidenceTitle('AP 侧收光', store.selected.optical.rx_power, store.selected.optical.ap_rx_status, store.selected.optical)"
+                :content="opticalEvidenceTitle('AP 侧收光', store.selected.optical.rx_power, store.selected.optical.ap_rx_status, store.selected.optical, 'ap')"
                 placement="top"
               >
                 <span
@@ -1159,7 +1160,7 @@ function opticalEvidenceTitle(label: string, value: unknown, status: string, opt
             </el-descriptions-item>
             <el-descriptions-item label="交换机 Rx">
               <el-tooltip
-                :content="opticalEvidenceTitle('交换机侧收光', store.selected.optical.switch_rx_power, store.selected.optical.switch_rx_status, store.selected.optical)"
+                :content="opticalEvidenceTitle('交换机侧收光', store.selected.optical.switch_rx_power, store.selected.optical.switch_rx_status, store.selected.optical, 'switch')"
                 placement="top"
               >
                 <span

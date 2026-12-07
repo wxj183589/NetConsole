@@ -1411,8 +1411,7 @@ class AcManagementQueryService:
                 threshold_status="不适用",
             )
         row = project_current_ap_optical_row(self._indexed_row(resource, optical_by_ap))
-        if row is None:
-            return AcOpticalDTO(anomaly_reason="未采集光衰数据")
+        row = row or {}
         switch_name = str(row.get("neighbor_device_name") or row.get("lldp_neighbor_name") or resource.get("lldp_neighbor_name") or "")
         interface = str(row.get("neighbor_interface") or row.get("lldp_neighbor_interface") or resource.get("lldp_neighbor_interface") or "")
         switch_uuid = self._switch_uuid(resource, row, switch_name, context)
@@ -1435,7 +1434,7 @@ class AcManagementQueryService:
             module_rx = module.get("rx_power")
             explicit_module_state = str(module_status or "").strip().casefold()
             has_switch_evidence = bool(
-                re.search(r"[-+]?\d+(?:\.\d+)?", str(module_rx or ""))
+                re.search(r"[-+]?\d+(?:\.\d+)?", str(module_rx if module_rx is not None else ""))
                 or str(port.get("port_status") or port.get("link_status") or "")
                 .strip()
                 .casefold()
@@ -1477,13 +1476,19 @@ class AcManagementQueryService:
                 if has_switch_evidence
                 else "unknown"
             )
-            switch_rx = str(module.get("rx_power") or "")
+            switch_rx = "" if module_rx is None else str(module_rx)
+            switch_source = "device_optical_modules"
+            switch_time = module.get("collected_at") or module.get("updated_at")
         elif row.get("neighbor_rx_power") not in (None, ""):
             switch_status = compute_switch_status(switch_rx_power=row.get("neighbor_rx_power"))
-            switch_rx = str(row.get("neighbor_rx_power") or "")
+            switch_rx = str(row["neighbor_rx_power"])
+            switch_source = "neighbor_rx_power"
+            switch_time = row.get("collected_at") or row.get("updated_at")
         else:
             switch_status = "unknown"
             switch_rx = ""
+            switch_source = ""
+            switch_time = ""
         threshold_dbm = context["optical_rx_threshold_dbm"]
         ap_status = compute_ap_status(row, threshold_dbm=threshold_dbm)
         evaluation = evaluate_dual_optical_rx(
@@ -1529,8 +1534,11 @@ class AcManagementQueryService:
             source_switch=switch_name,
             source_interface=interface,
             tx_power=str(row.get("tx_power") or ""),
-            rx_power=str(row.get("rx_power") or ""),
+            rx_power="" if row.get("rx_power") is None else str(row["rx_power"]),
             switch_rx_power=switch_rx,
+            ap_collected_at=str(row.get("collected_at") or row.get("updated_at") or ""),
+            switch_collected_at=str(switch_time or ""),
+            switch_rx_source=switch_source,
             temperature=str(row.get("temperature") or ""),
             voltage=str(row.get("voltage") or ""),
             bias_current=str(row.get("bias_current") or ""),

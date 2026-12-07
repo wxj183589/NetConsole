@@ -545,6 +545,9 @@ def test_ac_optical_reports_switch_side_alarm_without_coloring_ap_rx(tmp_path: P
 
     assert optical is not None
     assert optical.ap_rx_status == "normal"
+    assert optical.rx_power == "-8.63"
+    assert optical.switch_rx_power == "-19.75"
+    assert optical.switch_rx_source == "device_optical_modules"
     assert optical.switch_rx_status == "abnormal"
     assert optical.tx_power_status == "unknown"
     assert optical.raw_status == "abnormal"

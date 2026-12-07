@@ -143,7 +143,7 @@ onUnmounted(() => {
         {{ membership.has(row.id) ? modes[membership.get(row.id)!.mode] + ' · ' + membership.get(row.id)!.name : local('未登记', 'Unassigned') }}
       </template></el-table-column>
       <el-table-column v-if="isFeatureEnabled('module.fit_ap')" width="130">
-        <template #default="{ row }"><RouterLink :to="{ name: 'ac-fit-aps', query: { ac_id: row.id } }">{{ local('FIT-AP 资源', 'FIT-AP resources') }}</RouterLink></template>
+        <template #default="{ row }"><RouterLink :to="{ name: 'ac-controllers', query: { ac_id: row.id } }">{{ local('无线管理', 'Wireless management') }}</RouterLink></template>
       </el-table-column>
     </el-table>
     </div>
@@ -157,7 +157,7 @@ onUnmounted(() => {
       </el-descriptions>
       <div class="controller-links">
         <RouterLink v-if="isFeatureEnabled('module.devices')" :to="{ name: 'device-detail', params: { deviceId: selectedController.id } }">{{ local('设备档案', 'Device archive') }}</RouterLink>
-        <RouterLink v-if="isFeatureEnabled('module.fit_ap')" :to="{ name: 'ac-fit-aps', query: { ac_id: selectedController.id } }">{{ local('FIT-AP 资源', 'FIT-AP resources') }}</RouterLink>
+        <RouterLink v-if="isFeatureEnabled('module.fit_ap')" :to="{ name: 'ac-controllers', query: { ac_id: selectedController.id } }">{{ local('无线管理', 'Wireless management') }}</RouterLink>
       </div>
     </ContextPanel>
     </div>
