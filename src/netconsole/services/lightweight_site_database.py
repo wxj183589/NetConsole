@@ -83,7 +83,8 @@ _PROJECTED_COLUMNS = {
     """.split()),
     "ac_fit_ap_resources": tuple("""
         id ac_device_uuid ap_uuid ap_name apid ap_ip ap_mac model serial_number serial_identity_key
-        state state_raw state_display group_name online_time connection_ip connection_state connection_time
+        state state_raw state_display
+        group_name online_time connection_ip connection_state connection_time
         site_key site mileage location_note direction lldp_neighbor lldp_source lldp_confidence
         lldp_collected_at lldp_local_interface lldp_local_interface_normalized lldp_neighbor_name
         lldp_neighbor_mac lldp_neighbor_mac_normalized lldp_neighbor_interface lldp_match_status
