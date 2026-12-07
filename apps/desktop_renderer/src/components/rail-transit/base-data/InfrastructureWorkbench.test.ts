@@ -76,6 +76,34 @@ describe('Infrastructure workbench', () => {
     wrapper.unmount()
   })
 
+  it('collapses the navigation and reopens it without losing the station or search', async () => {
+    const wrapper = mount(InfrastructureWorkbench, {
+      props: { siteId: 'demo' },
+      global: { stubs: { DeviceDetailPanel: true, RelationshipEditor: true, ElAlert: true, ElButton: true }, directives: { loading: () => {} } },
+    })
+    await flushPromises()
+    const search = wrapper.get<HTMLInputElement>('input[type=search]')
+    await search.setValue('旧东站')
+    await wrapper.get('.organization .tree-node').trigger('click')
+    await flushPromises()
+    const toggle = wrapper.get('.navigation-toggle')
+    expect(toggle.attributes('aria-label')).toBe('收起组织结构导航')
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(toggle.attributes('aria-label')).toBe('展开组织结构导航')
+    expect(wrapper.get('.workbench-columns').classes()).toContain('navigation-collapsed')
+    expect(wrapper.get<HTMLElement>('.navigation-tree').element.style.display).toBe('none')
+    expect(wrapper.get('.station-workbench h2').text()).toBe('大道站')
+
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(wrapper.get<HTMLElement>('.navigation-tree').element.style.display).not.toBe('none')
+    expect(search.element.value).toBe('旧东站')
+    expect(wrapper.get('.organization .tree-node').attributes('aria-pressed')).toBe('true')
+    sessionStorage.removeItem('nc:organization:demo')
+    wrapper.unmount()
+  })
+
   it('keeps an unidentified or unassigned AP explicit instead of guessing an engineering assignment', async () => {
     api.getStationWorkspace.mockResolvedValue({
       revision:'1',station_uid:'station-1',station_name:'大道站',station_code:'0101',line_name:'试验线',construction_stage:'phase_1',work_scope_status:null,platform_layout:'unknown',direction_rule:'规则',direction_configured:false,writable:true,

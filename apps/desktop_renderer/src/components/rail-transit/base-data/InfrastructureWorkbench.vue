@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, useId, watch } from 'vue'
+import { Expand, Fold } from '@element-plus/icons-vue'
 import ContextPanel from '../../workspace/ContextPanel.vue'
 import NcContextMenu from '../../NcContextMenu.vue'
 import { useTaskStore } from '../../../stores/tasks'
@@ -52,6 +53,9 @@ const props = defineProps<{
 const router = useRouter()
 const workspace = useWorkspaceStore()
 const taskStore = useTaskStore()
+const navigationCollapsed = ref(false)
+const navigationTreeId = useId()
+const navigationToggleLabel = computed(() => navigationCollapsed.value ? '展开组织结构导航' : '收起组织结构导航')
 const contextMode = ref<'open' | 'compact' | 'closed'>('closed')
 type NodeTab = 'devices' | 'node-info' | 'engineering' | 'relations' | 'history'
 const activeNodeTab = ref<NodeTab>('devices')
@@ -580,26 +584,34 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
       <el-button @click="openBaseData('overview')">组织设置</el-button>
     </header>
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
-    <div v-loading="loading" class="workbench-columns" :class="'context-' + ((!node && !showUnassociated) || ['station','cocc','bocc'].includes(node?.kind || '') ? 'closed' : contextMode)">
+    <div v-loading="loading" class="workbench-columns" :class="[navigationCollapsed && 'navigation-collapsed', 'context-' + ((!node && !showUnassociated) || ['station','cocc','bocc'].includes(node?.kind || '') ? 'closed' : contextMode)]">
       <nav class="workbench-column organization" aria-label="组织结构树">
         <header class="navigation-heading">
-          <strong>组织结构导航</strong>
-          <el-button v-if="canWriteOrganization" size="small" aria-label="新增组织节点" @click="nodeDialog = 'add'">+</el-button>
+          <strong v-show="!navigationCollapsed">组织结构导航</strong>
+          <div class="navigation-actions">
+            <el-button v-if="canWriteOrganization && !navigationCollapsed" size="small" aria-label="新增组织节点" @click="nodeDialog = 'add'">+</el-button>
+            <button type="button" class="navigation-toggle" :aria-label="navigationToggleLabel" :title="navigationToggleLabel"
+              :aria-expanded="!navigationCollapsed" :aria-controls="navigationTreeId" @click="navigationCollapsed = !navigationCollapsed">
+              <el-icon aria-hidden="true"><Expand v-if="navigationCollapsed" /><Fold v-else /></el-icon>
+            </button>
+          </div>
         </header>
-        <label class="workbench-search tree-search">
-          <span class="visually-hidden">搜索组织树</span>
-          <input v-model="search" type="search" placeholder="搜索编号、名称、历史名称或设备">
-        </label>
-        <button class="tree-root" type="button" :aria-pressed="!node && !showUnassociated" @click="selectNode()">{{ snapshot?.line_name || t('infrastructure.line_overview', '线路概览') }}</button>
-        <details v-for="group in filteredGroups" :key="group.name" :open="group.name !== '站间区间' || intervalsExpanded">
-          <summary @click="group.name === '站间区间' && toggleIntervals($event)">{{ group.name }} <span>{{ group.items.length }}</span></summary>
-          <InfrastructureTreeNode v-for="item in group.items" :key="item.uid" :node="item" :label="nodeLabel(item)" :selected-uid="selectedUid" :selected-device-id="selectedDevice?.device_uuid" :aps="aps"
-            :station-workspace="item.uid === node?.uid ? stationWorkspace : undefined" :station-focus-ap-id="stationFocusApId"
-            :style="{ marginInlineStart: `${Math.min(group.depth.get(item.uid) ?? 0, 8) * 12}px` }" @node="selectNode" @device="selectDevice" @ap="selectAp" @station-ap="stationFocusApId = $event" @context="openNodeContext" />
-          <div v-if="!group.items.length" class="tree-empty">{{ search ? '无匹配节点' : '暂无已配置工程对象' }}</div>
-        </details>
-        <button v-if="snapshot" class="tree-node unassociated" type="button" :aria-pressed="showUnassociated"
-          @click="selectNode('', true)">未关联设备 <span v-if="snapshot.unassociated_device_count">{{ snapshot.unassociated_device_count }}</span></button>
+        <div v-show="!navigationCollapsed" :id="navigationTreeId" class="navigation-tree">
+          <label class="workbench-search tree-search">
+            <span class="visually-hidden">搜索组织树</span>
+            <input v-model="search" type="search" placeholder="搜索编号、名称、历史名称或设备">
+          </label>
+          <button class="tree-root" type="button" :aria-pressed="!node && !showUnassociated" @click="selectNode()">{{ snapshot?.line_name || t('infrastructure.line_overview', '线路概览') }}</button>
+          <details v-for="group in filteredGroups" :key="group.name" :open="group.name !== '站间区间' || intervalsExpanded">
+            <summary @click="group.name === '站间区间' && toggleIntervals($event)">{{ group.name }} <span>{{ group.items.length }}</span></summary>
+            <InfrastructureTreeNode v-for="item in group.items" :key="item.uid" :node="item" :label="nodeLabel(item)" :selected-uid="selectedUid" :selected-device-id="selectedDevice?.device_uuid" :aps="aps"
+              :station-workspace="item.uid === node?.uid ? stationWorkspace : undefined" :station-focus-ap-id="stationFocusApId"
+              :style="{ marginInlineStart: `${Math.min(group.depth.get(item.uid) ?? 0, 8) * 12}px` }" @node="selectNode" @device="selectDevice" @ap="selectAp" @station-ap="stationFocusApId = $event" @context="openNodeContext" />
+            <div v-if="!group.items.length" class="tree-empty">{{ search ? '无匹配节点' : '暂无已配置工程对象' }}</div>
+          </details>
+          <button v-if="snapshot" class="tree-node unassociated" type="button" :aria-pressed="showUnassociated"
+            @click="selectNode('', true)">未关联设备 <span v-if="snapshot.unassociated_device_count">{{ snapshot.unassociated_device_count }}</span></button>
+        </div>
       </nav>
 
       <main class="organization-main" :class="'density-' + density">
@@ -897,12 +909,21 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
 .compact-switch button { padding: 5px 10px; color: inherit; background: transparent; border: 1px solid var(--nc-border); border-radius: 5px; cursor: pointer; }
 .compact-switch button:disabled { color: var(--nc-text-secondary); cursor: default; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.workbench-columns { position: relative; display: grid; flex: 1; grid-template-columns: clamp(280px, 16cqw, 356px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-width: 0; min-height: 0; gap: var(--nc-space-2); overflow: hidden; }
-.workbench-columns.context-open { grid-template-columns: clamp(280px, 16cqw, 356px) minmax(0, 1fr) clamp(320px, 20cqw, 410px); }
-.workbench-columns.context-compact { grid-template-columns: clamp(280px, 16cqw, 356px) minmax(0, 1fr) 48px; }
+.workbench-columns { --organization-width: clamp(280px, 16cqw, 356px); position: relative; display: grid; flex: 1; grid-template-columns: var(--organization-width) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-width: 0; min-height: 0; gap: var(--nc-space-2); overflow: hidden; }
+.workbench-columns.context-open { grid-template-columns: var(--organization-width) minmax(0, 1fr) clamp(320px, 20cqw, 410px); }
+.workbench-columns.context-compact { grid-template-columns: var(--organization-width) minmax(0, 1fr) 48px; }
+.workbench-columns.navigation-collapsed { --organization-width: 44px; }
 .organization, .organization-main { background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-radius: 8px; }
 .navigation-heading, .list-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.navigation-heading { margin: 8px 0 2px; }
+.workbench-column.organization { display: flex; flex-direction: column; overflow: hidden; }
+.navigation-heading { flex: none; margin: 8px 0 2px; }
+.navigation-actions { display: flex; align-items: center; gap: 6px; }
+.navigation-toggle { display: grid; width: 28px; height: 24px; place-items: center; padding: 0; color: inherit; background: transparent; border: 1px solid var(--nc-border); border-radius: 4px; cursor: pointer; }
+.navigation-toggle:hover { color: var(--el-color-primary); background: var(--el-color-primary-light-9); }
+.navigation-toggle:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 1px; }
+.navigation-tree { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.navigation-collapsed .organization { align-items: center; padding: 6px; }
+.navigation-collapsed .navigation-heading { margin: 0; }
 .navigation-tabs { display: grid; grid-template-columns: 1fr 1fr; margin: -12px -12px 10px; border-bottom: 1px solid var(--nc-border); }
 .navigation-tabs button { padding: 11px 8px; color: var(--nc-text-secondary); background: transparent; border: 0; border-bottom: 2px solid transparent; cursor: pointer; }
 .navigation-tabs button.active { color: var(--el-color-primary); border-bottom-color: var(--el-color-primary); }
@@ -991,6 +1012,8 @@ button[aria-pressed="true"] { color: var(--el-color-primary); }
 @container (max-width: 740px) {
   .preflight-summary { grid-template-columns: 1fr; }
   .workbench-columns { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(100px, .33fr) minmax(0, 1fr); }
+  .workbench-columns.navigation-collapsed { grid-template-rows: auto minmax(0, 1fr); }
+  .navigation-collapsed .organization { align-items: flex-start; }
   .site-counts { order: 1; flex-basis: 100%; }
   .overview-cards, .engineering-summary, .node-info-grid { grid-template-columns: 1fr; }
   .node-tabs { gap: 12px; overflow-x: auto; }
