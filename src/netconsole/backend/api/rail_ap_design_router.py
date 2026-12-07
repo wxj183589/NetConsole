@@ -18,6 +18,7 @@ from netconsole.models.api.common import ApiModel
 from netconsole.models.api.rail_infrastructure import ApEngineeringAssignmentDTO
 from netconsole.models.api.rail_ap_design import (
     DesignAssociationHistory,
+    DesignAssociationBatchRequest,
     DesignAssociationRequest,
     DesignEngineeringPreview,
     DesignGenerateRequest,
@@ -294,4 +295,29 @@ def association_history(request: Request, ap_uuid: str, site_id: SiteId):
 
 @router.post("/associations/{ap_uuid}", response_model=DesignAssociationHistory, dependencies=_write)
 def change_association(request: Request, ap_uuid: str, payload: DesignAssociationRequest, site_id: SiteId):
+    if payload.station_uid:
+        return _call(lambda: _change_station_associations(request, site_id, payload.station_uid, [(ap_uuid, payload)])[0])
+    if payload.action in {"link", "replace"}:
+        raise HTTPException(422, detail={"code": "AP_DESIGN_STATION_REQUIRED", "message": "建立或更新设计关联需要车站身份"})
     return _call(lambda: _service(request).change_association(site_id, ap_uuid, payload))
+
+
+def _change_station_associations(request, site_id, station_uid, items):
+    service = request.app.state.rail_infrastructure_application_service
+    from netconsole.application.rail_transit.infrastructure_application_service import RelationshipApplicationError
+
+    try:
+        station = service.station_workspace(site_id, station_uid)
+    except RelationshipApplicationError as error:
+        raise DesignApplicationError(error.code, str(error), 409) from error
+    return _service(request).change_station_associations(site_id, station_uid, items, {
+        ap.ap_uuid for ap in station.aps if ap.ap_uuid and ap.recognition_status == "identified"
+        and ap.physical_station_uid == station_uid and ap.station_affiliation_status == "confirmed"
+    })
+
+
+@router.post("/association-batches", response_model=list[DesignAssociationHistory], dependencies=_write)
+def change_association_batch(request: Request, payload: DesignAssociationBatchRequest, site_id: SiteId):
+    return _call(lambda: _change_station_associations(
+        request, site_id, payload.station_uid, [(item.ap_uuid, item) for item in payload.items],
+    ))

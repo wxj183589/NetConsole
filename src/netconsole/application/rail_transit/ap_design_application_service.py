@@ -1,7 +1,7 @@
 """AP design workspace and explicit published-device link actions."""
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
@@ -163,3 +163,15 @@ class RailApDesignApplicationService:
 
     def change_association(self, site_id: str, ap_uuid: str, payload: DesignAssociationRequest):
         return self._repository(site_id, write=True).change_association(ap_uuid, payload)
+
+    def change_station_associations(
+        self, site_id: str, station_uid: str, requests: list[tuple[str, DesignAssociationRequest]],
+        actual_ap_ids: Collection[str],
+    ):
+        identities = [ap_uuid for ap_uuid, _ in requests]
+        if len(set(identities)) != len(identities):
+            raise ApDesignError("AP_DESIGN_DUPLICATE_ACTUAL", "同一批次存在重复实际 AP", 422)
+        if not set(identities) <= set(actual_ap_ids):
+            raise ApDesignError("AP_DESIGN_WRONG_STATION", "实际 AP 未在当前车站通过精确 LLDP 确认", 409)
+        scoped = [(ap_uuid, item.model_copy(update={"station_uid": station_uid})) for ap_uuid, item in requests]
+        return self._repository(site_id, write=True).change_associations(scoped)

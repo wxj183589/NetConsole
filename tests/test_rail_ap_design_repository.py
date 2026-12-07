@@ -1,4 +1,5 @@
 from contextlib import closing
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -264,6 +265,13 @@ def test_design_publication_and_manually_audited_association(storage):
     with pytest.raises(ApDesignError) as missing:
         repo.change_association("resource-ap-1", link)
     assert missing.value.code == "AP_DESIGN_ACTUAL_AP_NOT_FOUND"
+    with pytest.raises(ApDesignError, match="归属站"):
+        repo.change_associations([
+            ("ap-1", DesignAssociationRequest(action="unlink", expected_association_id=manual.current.id, explicit_confirmation=True)),
+            ("ap-2", link.model_copy(update={"station_uid": "org-b"})),
+        ])
+    assert repo.association_history("ap-1") == manual
+    assert repo.association_history("ap-2").current is None
 
     swap = link.model_copy(update={"expected_replaced_association_id": manual.current.id, "reason": "现场换机"})
     swapped = repo.change_association("ap-2", swap)
@@ -385,7 +393,10 @@ def test_design_routes_confirm_publication_and_keep_project_store_readonly_when_
     assert workspace["version"]["data"]["rules"]["target_spacing_m"] == 100
     identifier = str(uuid4())
     version = f"{api}/projects/{workspace['project']['id']}/versions/{workspace['version']['id']}"
-    saved = client.put(version, params=site, json={"revision": 0, "data": {"points": [point(identifier)]}})
+    saved = client.put(version, params=site, json={"revision": 0, "data": {
+        "points": [point(identifier)],
+        "stations": [{"id": "design-a", "name": "车站甲", "station_uid": "org-a"}],
+    }})
     assert saved.status_code == 200, saved.text
     revision = saved.json()["version"]["revision"]
     preview = client.post(f"{version}/publish-preview", params=site, json={"revision": revision})
@@ -424,13 +435,21 @@ def test_design_routes_confirm_publication_and_keep_project_store_readonly_when_
             )
     original = f"{api}/associations/fit-original"
     replacement = f"{api}/associations/fit-replacement"
+    app.state.rail_infrastructure_application_service.station_workspace = lambda *_args: SimpleNamespace(aps=[
+        SimpleNamespace(ap_uuid=uid, recognition_status="identified", physical_station_uid="org-a",
+                        station_affiliation_status="confirmed") for uid in ("fit-original", "fit-replacement")
+    ])
     payload = {"action": "link", "explicit_confirmation": True, "point_id": identifier,
                "expected_published_version_id": workspace["version"]["id"], "reason": "安装确认"}
-    linked = client.post(original, params=site, json=payload)
-    assert linked.status_code == 200, linked.text
+    assert client.post(original, params=site, json=payload).status_code == 422
+    payload["station_uid"] = "org-a"
+    batch = client.post(f"{api}/association-batches", params=site, json={
+        "station_uid": "org-a", "items": [{**payload, "ap_uuid": "fit-original"}],
+    })
+    assert batch.status_code == 200, batch.text
     assert client.post(replacement, params=site, json=payload).status_code == 409
     replaced = client.post(replacement, params=site, json={
-        **payload, "expected_replaced_association_id": linked.json()["current"]["id"], "reason": "现场换机",
+        **payload, "expected_replaced_association_id": batch.json()[0]["current"]["id"], "reason": "现场换机",
     })
     assert replaced.status_code == 200, replaced.text
     assert client.get(original, params=site).json()["history"][0]["after"]["ap_uuid"] == "fit-replacement"

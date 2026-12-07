@@ -120,6 +120,16 @@ class DesignAssociationRequest(ApiModel):
     expected_published_version_id: str = Field(default="", max_length=80)
     expected_replaced_association_id: str = Field(default="", max_length=80)
     reason: str = Field(default="", max_length=500)
+    station_uid: str = Field(default="", max_length=160)
+
+
+class DesignAssociationBatchItem(DesignAssociationRequest):
+    ap_uuid: str = Field(min_length=1, max_length=80)
+
+
+class DesignAssociationBatchRequest(ApiModel):
+    station_uid: str = Field(min_length=1, max_length=160)
+    items: list[DesignAssociationBatchItem] = Field(min_length=1, max_length=100)
 
 
 class DesignAssociation(ApiModel):
@@ -141,6 +151,7 @@ class DesignAssociationEvent(ApiModel):
     actor: str = ""
     reason: str = ""
     design_snapshot: DesignRow | None = None
+    before_design_snapshot: DesignRow | None = None
 
 
 class DesignAssociationHistory(ApiModel):

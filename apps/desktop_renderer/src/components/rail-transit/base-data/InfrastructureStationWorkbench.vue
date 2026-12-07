@@ -7,7 +7,7 @@ import {
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { InfrastructureNode, StationApResource, StationWorkspace, ApAreaType, ApDirection } from '../../../api/railInfrastructure'
 import { changeApAssignments, getStationWorkspace } from '../../../api/railInfrastructure'
-import { publishedDesignPoints, type PublishedDesignPoint } from '../../../api/railApDesignAssociation'
+import { changeDesignAssociationBatch, publishedDesignPoints, type PublishedDesignPoint } from '../../../api/railApDesignAssociation'
 import { isFeatureEnabled } from '../../../features'
 import { t } from '../../../i18n/runtime'
 import { formatRailActualChainage, formatRailDesignChainage } from '../../../utils/railChainage'
@@ -170,6 +170,46 @@ const trackLayout = computed(() => buildStationDualTrackLayout(
   designs.value,
 ))
 const selectedAps = computed(() => (workspace.value?.aps || []).filter(ap => selectedIds.value.includes(ap.ap_identity_entity_id)))
+const designBatch = ref<'link' | 'unlink'>()
+const designBatchPicks = ref<Record<string, string>>({})
+const designBatchBusy = ref(false)
+const batchPoints = computed(() => designs.value.filter(item => !item.association && item.owner_station_uid === props.node.uid
+  && item.point.active && item.point.code && (item.point.quantity ?? 1) === 1))
+function openDesignBatch(action: 'link' | 'unlink') {
+  designBatchPicks.value = {}
+  designBatch.value = action
+}
+async function submitDesignBatch() {
+  const action = designBatch.value
+  if (!action || designBatchBusy.value || !designWritable.value) return
+  const rows = selectedAps.value.map(ap => ({ apUuid: ap.ap_uuid, name: ap.ap_name,
+    current: linkedDesigns.value.get(ap.ap_uuid)?.association,
+    point: batchPoints.value.find(item => item.point.id === designBatchPicks.value[ap.ap_uuid]) }))
+  const pointIds = rows.map(row => row.point?.point.id)
+  if (!rows.length || rows.some(row => !row.apUuid || (action === 'link' ? !row.point || row.current : !row.current))
+      || (action === 'link' && new Set(pointIds).size !== rows.length)) {
+    ElMessage.warning('每台 AP 须对应一个不同的可用点位，解除时须有现有关系')
+    return
+  }
+  const site = props.siteId
+  const station = props.node.uid
+  designBatchBusy.value = true
+  try {
+    const confirmation = await ElMessageBox.prompt(rows.map(row =>
+      `${row.name} · ${row.point?.point.code || linkedDesigns.value.get(row.apUuid)?.point.code || ''}`).join('\n'),
+    action === 'link' ? '确认批量关联设计 AP' : '确认批量解除设计关联',
+    { inputPlaceholder: '变更原因', inputValidator: value => Boolean(value?.trim() && value.trim().length <= 500) })
+    if (site !== props.siteId || station !== props.node.uid) return
+    await changeDesignAssociationBatch(site, station, rows, confirmation.value.trim())
+    designRefresh.value++
+    designBatch.value = undefined
+    ElMessage.success('批量设计关联已更新')
+  } catch (error) {
+    if (error !== 'cancel' && error !== 'close') ElMessage.error(error instanceof Error ? error.message : '批量关联失败')
+  } finally {
+    designBatchBusy.value = false
+  }
+}
 const editorAreaOptions = computed(() => {
   const options = new Map<ApAreaType, string>()
   for (const group of editorWorkspace.value?.area_groups || []) {
@@ -331,6 +371,7 @@ watch([() => props.siteId, () => props.node.uid], () => {
   formalSectionFilter.value = ''
   designs.value = []
   editorOpen.value = false
+  designBatch.value = undefined
   selectedIds.value = []
   activeAp.value = undefined
   drawerOpen.value = false
@@ -409,10 +450,15 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
           <el-option v-for="section in workspace.sections.filter(item => item.enabled && item.source_kind !== 'legacy_ap_derived')" :key="section.id" :label="section.name" :value="section.id" />
         </el-select>
         <el-button v-if="workspace.writable && selectedAps.length" type="primary" :icon="Edit" @click="openEditor(selectedAps)">批量编辑（{{ selectedAps.length }}）</el-button>
+        <el-button v-if="designWritable && selectedAps.length" @click="openDesignBatch('link')">批量关联设计 AP</el-button>
+        <el-button v-if="designWritable && selectedAps.length" @click="openDesignBatch('unlink')">批量解除设计关联</el-button>
         </template>
       </div>
 
       <section v-if="view==='overview'" class="overview-view">
+        <p v-if="node.aliases?.some(alias => alias.name_type === 'engineering')" class="station-engineering-name">
+          工程名称 {{ node.aliases.filter(alias => alias.name_type === 'engineering').map(alias => alias.name).join(' / ') }}
+        </p>
         <div class="area-cards"><article v-for="group in areaGroups" :key="group.key"><el-icon><ArrowUp v-if="group.key==='up'" /><ArrowDown v-else-if="group.key==='down'" /><Link v-else /></el-icon><div><span>{{ group.label }}</span><strong>{{ group.ap_count }}</strong></div></article></div>
         <div class="overview-facts"><article v-for="stat in stationStats" :key="stat.label"><span>{{ stat.label }}</span><strong>{{ stat.count }}</strong></article></div>
         <section class="station-pending">
@@ -444,6 +490,19 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
             @ap="selectAp" @station="emit('station', $event)" @design="showDesign" />
         </OrganizationEngineeringMap>
       </section>
+      <el-dialog :model-value="Boolean(designBatch)" :title="designBatch === 'link' ? '批量关联设计 AP' : '批量解除设计关联'"
+        width="min(680px, 94vw)" append-to-body @close="designBatch = undefined">
+        <el-form label-width="160px">
+          <el-form-item v-for="ap in selectedAps" :key="ap.row_id" :label="ap.ap_name">
+            <el-select v-if="designBatch === 'link'" v-model="designBatchPicks[ap.ap_uuid]" filterable placeholder="选择本站设计点位">
+              <el-option v-for="item in batchPoints" :key="item.point.id" :value="item.point.id"
+                :label="[item.point.code, formatRailDesignChainage(item.point), item.formal_section_name].filter(Boolean).join(' · ')" />
+            </el-select>
+            <span v-else>{{ linkedDesigns.get(ap.ap_uuid)?.point.code || '待关联' }}</span>
+          </el-form-item>
+        </el-form>
+        <template #footer><el-button type="primary" :loading="designBatchBusy" @click="submitDesignBatch">预览并确认</el-button></template>
+      </el-dialog>
       <el-dialog v-if="designDetails" v-model="designDialog" :title="designDetails.point.code" width="420px" append-to-body>
         <dl class="detail-list">
           <div><dt>{{ t('rail_ap_design.物理区间', '物理区间') }}</dt><dd>{{ designDetails.physical_interval_label || t('rail_ap_design.未关联', '未关联') }}</dd></div>
@@ -510,6 +569,7 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
 </template>
 
 <style scoped>
+.station-engineering-name { margin: 12px 12px 0; color: var(--nc-text-secondary); }
 .station-workbench .resource-toolbar { display: flex; flex-wrap: wrap; }
 .resource-toolbar > :deep(.el-input) { flex: 1 1 240px; }
 .resource-toolbar > :deep(.el-select) { width: 140px; }

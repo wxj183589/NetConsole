@@ -27,7 +27,9 @@ const pointName = computed(() => currentPoint.value?.code
   || (current.value ? t('railApDesign.association.pointPending', '已关联点位待确认') : ''))
 const actualChainage = computed(() => formatRailActualChainage(props.ap.mileage))
 const candidates = computed(() => points.value.filter(item => (!props.target || item.point.id === props.target.point.id)
-  && (!item.association || (props.target && !current.value && item.association.ap_uuid !== props.ap.ap_uuid))
+  && item.owner_station_uid === props.stationUid
+  && (!item.association || (item.association.ap_uuid === props.ap.ap_uuid && item.association.review_required)
+    || (props.target && !current.value && item.association.ap_uuid !== props.ap.ap_uuid))
   && item.point.active && item.point.code?.trim() && (item.point.quantity ?? 1) === 1
   && (!['up', 'down'].includes(props.ap.assignment?.direction || '') || item.point.direction === props.ap.assignment?.direction)
   && (item.point.interval_source !== 'manual' || !props.ap.assignment?.section_uid
@@ -64,17 +66,18 @@ watch(() => [props.siteId, props.stationUid, props.ap.ap_uuid, props.target?.poi
   }
 }, { immediate: true })
 
-async function submit(action: DesignAssociationAction): Promise<void> {
-  const point = action === 'link' || action === 'replace' ? selectedCandidate.value : undefined
+async function submit(action: DesignAssociationAction, sync = false): Promise<void> {
+  const point = sync ? currentDesign.value : action === 'link' || action === 'replace' ? selectedCandidate.value : undefined
   const siteId = props.siteId
   const apUuid = props.ap.ap_uuid
   const expected = current.value
+  const stationUid = props.stationUid
   const replaced = action === 'link' ? point?.association : undefined
   if (!props.writable || busy.value || !apUuid || ((action === 'link' || action === 'replace') && !point)) return
   let reason: string
   try {
     const confirmation = await ElMessageBox.prompt(
-      `${props.ap.ap_name}：${engineeringLabel(currentDesign.value)} → ${engineeringLabel(point)}`,
+      `${props.ap.ap_name}：${sync ? priorDesignLabel.value : engineeringLabel(currentDesign.value)} → ${engineeringLabel(point)}`,
       replaced ? t('railApDesign.association.replaceActual', '更换实际 AP') : t(`railApDesign.association.${action}`, labels[action]),
       { type: 'warning', inputPlaceholder: t('railApDesign.association.reason', '变更原因'),
         inputValidator: value => Boolean(value?.trim() && value.trim().length <= 500) },
@@ -83,11 +86,11 @@ async function submit(action: DesignAssociationAction): Promise<void> {
   } catch {
     return
   }
-  if (siteId !== props.siteId || apUuid !== props.ap.ap_uuid) return
+  if (siteId !== props.siteId || apUuid !== props.ap.ap_uuid || stationUid !== props.stationUid) return
   busy.value = true
   error.value = ''
   try {
-    const updated = await changeDesignAssociation(siteId, apUuid, action, expected, point, reason, replaced?.id)
+    const updated = await changeDesignAssociation(siteId, apUuid, action, expected, point, reason, replaced?.id, stationUid)
     if (siteId === props.siteId && apUuid === props.ap.ap_uuid) {
       association.value = updated
       if (point && updated.current?.point_id === point.point.id) point.association = updated.current
@@ -102,6 +105,11 @@ async function submit(action: DesignAssociationAction): Promise<void> {
     busy.value = false
   }
 }
+const priorDesignLabel = computed(() => {
+  const snapshot = association.value?.history.find(event => event.after?.id === current.value?.id)?.design_snapshot
+  return snapshot ? [snapshot.code, { up: '上行', down: '下行', not_applicable: '不适用' }[snapshot.direction || 'not_applicable'],
+    snapshot.mileage_m == null ? '' : `${snapshot.mileage_m} m`].filter(Boolean).join(' · ') : '旧版本工程属性待查询'
+})
 </script>
 
 <template>
@@ -117,6 +125,8 @@ async function submit(action: DesignAssociationAction): Promise<void> {
         {{ t('rail_ap_design.距上个 AP（m）', '距上个 AP（m）') }} {{ displayPreviousApDistance(currentPoint) }}
       </p>
       <p v-if="current?.review_required" role="status">{{ t('railApDesign.association.review', '设计版本变更，关联待复核') }}</p>
+      <el-button v-if="writable && current?.review_required && currentDesign?.owner_station_uid === stationUid"
+        :disabled="busy" @click="submit('replace', true)">预览并同步当前设计</el-button>
       <template v-if="writable">
         <el-select v-model="selected" filterable clearable :placeholder="t('railApDesign.association.choose', '选择未关联的发布点位')">
           <el-option v-for="item in candidates" :key="item.point.id" :value="item.point.id"

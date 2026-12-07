@@ -5,6 +5,7 @@ import hashlib
 import json
 from contextlib import closing
 from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
 
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
@@ -16,7 +17,7 @@ from netconsole.services.rail_transit.ap_design_workbook import read_design_work
 SITE = "line9-phase1"
 
 
-def rebuild(root: Path, reset: bool) -> dict:
+def rebuild(root: Path, reset: bool, database_root: Path | None = None) -> dict:
     root = root.resolve(strict=True)
     if tuple(part.lower() for part in root.parts[-3:]) != ("test-data", "netconsole", "line9-phase1-490"):
         raise ValueError("只允许在指定的 line9-phase1-490 隔离数据根重建")
@@ -34,7 +35,11 @@ def rebuild(root: Path, reset: bool) -> dict:
     sections = read("formal-intervals.json")
     stations = read("stations.json")
     verified = [station for station in stations if station["status"] == "verified"]
-    paths = PathResolver(data_root=root)
+    if database_root is not None:
+        database_root = database_root.resolve()
+        if database_root.parent != root.parent or database_root.name != "line9-phase2-acceptance":
+            raise ValueError("Phase 2 验收库必须是同一测试容器中的 line9-phase2-acceptance")
+    paths = PathResolver(data_root=database_root or root)
     db_path = paths.site_db_path(SITE)
     if db_path.resolve() != db_path:
         raise ValueError("隔离数据库路径被重定向")
@@ -52,6 +57,13 @@ def rebuild(root: Path, reset: bool) -> dict:
             uid = station["station_uid"]
             conn.execute("INSERT OR IGNORE INTO rail_infra_node VALUES (?, 'station', ?, ?)",
                          (uid, station["code"], station["official_name"]))
+            if station["engineering_name"] != station["official_name"]:
+                alias_id = str(uuid5(NAMESPACE_URL, f"{uid}:engineering:{station['engineering_name']}"))
+                conn.execute(
+                    "INSERT OR IGNORE INTO rail_infra_node_name(name_id,node_uid,name,name_type,source) "
+                    "VALUES (?,?,?,'engineering',?)",
+                    (alias_id, uid, station["engineering_name"], station.get("mapping_source", {}).get("file", "V1.7")),
+                )
             base._replace_metadata_row(conn, SITE, "station", "", {
                 "station_id": uid, "node_uid": uid, "name": station["official_name"], "code": station["code"],
                 "sort_order": station["sequence"], "path_code": "MAIN", "participates_in_direction": True,
@@ -82,8 +94,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--reset", action="store_true", help="关闭使用本数据集的 Electron 后，仅重建该隔离库")
+    parser.add_argument("--database-root", type=Path, help="使用独立 Phase 2 验收库")
     args = parser.parse_args()
-    print(json.dumps(rebuild(args.root, args.reset), ensure_ascii=False))
+    print(json.dumps(rebuild(args.root, args.reset, args.database_root), ensure_ascii=False))
 
 
 if __name__ == "__main__":

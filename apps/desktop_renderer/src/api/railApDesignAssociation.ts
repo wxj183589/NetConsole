@@ -31,7 +31,8 @@ export interface PublishedDesignPoint {
 export interface DesignAssociationHistory {
   current: DesignAssociation | null
   history: { action: DesignAssociationAction; before: DesignAssociation | null; after: DesignAssociation | null;
-    created_at: string; actor: string; reason: string }[]
+    created_at: string; actor: string; reason: string; design_snapshot?: Partial<RailDesignPoint> | null;
+    before_design_snapshot?: Partial<RailDesignPoint> | null }[]
 }
 
 const root = '/api/rail-transit/ap-design'
@@ -52,14 +53,28 @@ export function getDesignAssociation(siteId: string, apUuid: string, signal: Abo
 
 export function changeDesignAssociation(
   siteId: string, apUuid: string, action: DesignAssociationAction, current: DesignAssociation | null, point?: PublishedDesignPoint,
-  reason = '', expectedReplacedAssociationId = '',
+  reason = '', expectedReplacedAssociationId = '', stationUid = '',
 ): Promise<DesignAssociationHistory> {
   return apiRequest(associationPath(siteId, apUuid), {
     method: 'POST',
     body: JSON.stringify({
       action, explicit_confirmation: true, point_id: point?.point.id || '',
       expected_association_id: current?.id || '', expected_published_version_id: point?.version_id || '',
-      reason, expected_replaced_association_id: expectedReplacedAssociationId,
+      reason, expected_replaced_association_id: expectedReplacedAssociationId, station_uid: stationUid,
     }),
+  })
+}
+
+export function changeDesignAssociationBatch(
+  siteId: string, stationUid: string, rows: { apUuid: string; current?: DesignAssociation | null; point?: PublishedDesignPoint }[],
+  reason: string,
+): Promise<DesignAssociationHistory[]> {
+  return apiRequest(`${root}/association-batches?${new URLSearchParams({ site_id: siteId })}`, {
+    method: 'POST',
+    body: JSON.stringify({ station_uid: stationUid, items: rows.map(({ apUuid, current, point }) => ({
+      ap_uuid: apUuid, action: point ? 'link' : 'unlink', explicit_confirmation: true, reason,
+      point_id: point?.point.id || '', expected_published_version_id: point?.version_id || '',
+      expected_association_id: current?.id || '',
+    })) }),
   })
 }
