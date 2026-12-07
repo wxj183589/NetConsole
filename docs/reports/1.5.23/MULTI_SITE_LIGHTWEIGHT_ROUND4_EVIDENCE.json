@@ -1,0 +1,79 @@
+{
+  "status": "PARTIAL",
+  "original_archive": {
+    "size_bytes": 207159716,
+    "sha256": "be88202202bb6a15955c9040214c931e81dd0c92d2f6aa5e6e7836e94a041fbe",
+    "outer_format": 1,
+    "site_count": 9,
+    "inner_format": 4,
+    "backend_version": "1.5.21",
+    "contains_wps_plaintext_members": true,
+    "wps_members": 9,
+    "nonempty_known_credential_field_values": 2109
+  },
+  "workspace_evidence": "reports/tests/multi-site-lightweight-round4",
+  "files": [
+    "original-audit.json",
+    "historical-projection-size.json",
+    "reconciliation.json",
+    "python-final.log",
+    "renderer-verified.log",
+    "types.log",
+    "build.log",
+    "display-1920.log",
+    "electron-round4.json",
+    "after-settings.png",
+    "after-self-check.png",
+    "after-site-storage.png",
+    "after-native-preflight.png",
+    "after-import-submitted.png",
+    "electron-site-switch.json",
+    "electron.jsonl",
+    "2560-display-increment-preflight.png",
+    "2560-display-attachment-conflict.png",
+    "2560-display-terminal-preview.png",
+    "2560-display-terminal-apply.png",
+    "2560-display-terminal-restore.png"
+  ],
+  "before_ui": "reports/tests/multi-site-lightweight-round3/2560-display-new-site-preflight.png",
+  "data_writes": {
+    "production": 0,
+    "long_term_development": 0
+  },
+  "tests": {
+    "python": {
+      "passed": 211,
+      "skipped": 1
+    },
+    "renderer": {
+      "passed": 1853,
+      "files": 255
+    },
+    "electron_targeted": {
+      "passed": 15,
+      "files": 2
+    },
+    "typescript": "PASS",
+    "ruff": "PASS",
+    "py_compile": "PASS",
+    "renderer_build": "PASS",
+    "settings_api_and_store": {
+      "passed": 20
+    }
+  },
+  "electron": {
+    "display": [
+      2560,
+      1440
+    ],
+    "maximized_window": [
+      2560,
+      1392
+    ],
+    "native_1920_mode": "BLOCKED: Windows -5",
+    "site_switch": "PASS",
+    "native_increment": "PASS",
+    "attachment_conflict": "PASS",
+    "terminal_apply_and_restore": "PASS"
+  }
+}

@@ -60,6 +60,14 @@ describe('workspace validation', () => {
     }
   })
 
+  it('allows independent maintenance routes in desktop workspace state', () => {
+    const siteRoute = '/storage-management?site_focus=1&site_id=station-1'
+    for (const route of ['/runtime-self-check', siteRoute]) {
+      expect(validateWorkspaceRoute(route)).toBe(route)
+      expect(validateWorkspaceWindowSnapshot(snapshot(route)).tabs[0].routeFullPath).toBe(route)
+    }
+  })
+
   it('rejects sensitive query data, local paths, unknown request fields, and unsafe titles', () => {
     expect(() => validateWorkspaceRoute('/tasks?token=secret')).toThrow()
     expect(() => validateWorkspaceRoute('/tasks?confirm_token=secret')).toThrow()

@@ -1536,6 +1536,25 @@ def test_lightweight_import_process_kill_recovers_database_and_assets(
                 process.kill()
             process.wait(timeout=10)
     assert process.returncode != 0
+    if phase == "published_assets":
+        interrupted = subprocess.run(
+            [sys.executable, "-c", """
+import os
+import sys
+from pathlib import Path
+from netconsole.core.paths import PathResolver
+from netconsole.services.site_storage import SitePackageService
+root = Path(sys.argv[1])
+unlink = Path.unlink
+def interrupt(path, *args, **kwargs):
+    unlink(path, *args, **kwargs)
+    if path.name == 'round3.dxf':
+        os._exit(79)
+Path.unlink = interrupt
+SitePackageService(PathResolver(app_root=root/'app', data_root=root/'data-root')).recover_orphaned_staging()
+""", str(tmp_path / "target")], timeout=20,
+        )
+        assert interrupted.returncode == 79
     recovered = subprocess.run(
         [sys.executable, "-c", """
 import json
@@ -1556,6 +1575,9 @@ print(json.dumps(SitePackageService(paths).recover_orphaned_staging().to_dict())
     if existing and phase in {"writing_database", "copying_attachment", "published_assets", "before_db_commit"}:
         assert recovery["rolled_back_lightweight_assets"] == 1
     restarted = SitePackageService(target_paths)
+    second_recovery = restarted.recover_orphaned_staging()
+    assert second_recovery.status == "PASS"
+    assert second_recovery.rolled_back_lightweight_assets == second_recovery.completed_lightweight_assets == 0
     site_root = target_paths.site_dir("source-site")
     assert site_root.exists() == (existing or retained)
     if existing:
@@ -1591,6 +1613,73 @@ print(json.dumps(SitePackageService(paths).recover_orphaned_staging().to_dict())
         assert json.loads(rows[0][0])["project_engineering"]["drawings"][0]["reference"] == relative
         if existing:
             assert connection.execute("SELECT official_name FROM rail_infra_node WHERE node_uid='local-station'").fetchone() == ("本地车站",)
+
+
+@pytest.mark.parametrize("names", [
+    ("../escape",), ("/absolute",), ("C:/absolute",), ("a/../b",),
+    ("site/data", "site/data"), ("site/data", "SITE/DATA"),
+    ("site/data", "site/data/child"), ("site/data:ads",), ("site/CON.txt",),
+    ("site/" + "a" * 256,),
+])
+def test_lightweight_security_rejects_ambiguous_archive_names(tmp_path: Path, names: tuple[str, ...]) -> None:
+    package = tmp_path / "unsafe.zip"
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("manifest.json", "{}")
+        for name in dict.fromkeys(names):
+            archive.writestr(name, b"")
+        if len(set(names)) != len(names):
+            with pytest.warns(UserWarning, match="Duplicate name"):
+                archive.writestr(names[0], b"")
+    with pytest.raises(SiteStorageError) as error:
+        SitePackageService(_paths(tmp_path)).inspect_package(package)
+    assert error.value.code == "SITE_IMPORT_INVALID_PACKAGE"
+    assert "路径" in str(error.value)
+
+
+def test_lightweight_security_rejects_excessive_compression(tmp_path: Path) -> None:
+    package = tmp_path / "compressed.zip"
+    with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        with archive.open("site/data", "w") as stream:
+            for _ in range(20):
+                stream.write(bytes(1024 * 1024))
+    with pytest.raises(SiteStorageError, match="压缩率"):
+        SitePackageService(_paths(tmp_path)).inspect_package(package)
+
+
+def test_lightweight_security_rejects_duplicate_attachment_records() -> None:
+    from netconsole.services.lightweight_site_database import MIGRATION_SCHEMA_VERSION
+    from netconsole.services.site_storage import _validated_lightweight_business_paths
+
+    name = "site/files/rail_transit/design/drawing.dxf"
+    digest = "a" * 64
+    drawing = {
+        "kind": "drawing", "status": "included", "path": name,
+        "original_relative_path": name.removeprefix("site/"), "sha256": digest,
+        "size_bytes": 4,
+    }
+    manifest = {
+        "ap_design_engineering": {"schema_version": MIGRATION_SCHEMA_VERSION},
+        "manifest_integrity": "sha256-sidecar-v1",
+        "file_sizes": {name: 4},
+        "portable_files": [drawing, dict(drawing)],
+    }
+    with pytest.raises(SiteStorageError, match="附件路径冲突"):
+        _validated_lightweight_business_paths(manifest, {name: digest})
+
+
+@pytest.mark.parametrize("macro", [False, True])
+def test_lightweight_security_rejects_invalid_original_xlsx(tmp_path: Path, macro: bool) -> None:
+    from netconsole.services.site_storage import _validate_historical_workbook
+
+    package = tmp_path / "historical.xlsx"
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("[Content_Types].xml", '<Types Type="spreadsheetml.sheet.main+xml"/>')
+        archive.writestr("xl/workbook.xml", "<workbook/>" if macro else "<workbook>")
+        if macro:
+            archive.writestr("xl/vbaProject.bin", "unsupported")
+    with pytest.raises(SiteStorageError) as error:
+        _validate_historical_workbook(package)
+    assert error.value.code == "SITE_EXPORT_WORKBOOK_INVALID"
 
 
 def test_batch_lightweight_bundle_excludes_wps_and_unselected_sites(

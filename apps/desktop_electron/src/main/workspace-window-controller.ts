@@ -577,7 +577,7 @@ function siteSwitchSnapshot(
   for (const tab of active ? [active, ...snapshot.tabs.filter((item) => item.id !== active.id)] : snapshot.tabs) {
     try {
       const pathname = new URL(tab.routeFullPath, 'http://127.0.0.1').pathname
-      if ((pathname === '/' || pathname === '/settings') && !retainedPaths.has(pathname)) {
+      if ((pathname === '/' || pathname === '/settings' || pathname === '/storage-management') && !retainedPaths.has(pathname)) {
         retained.push(tab)
         retainedPaths.add(pathname)
       }

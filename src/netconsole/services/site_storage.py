@@ -15,6 +15,7 @@ import zipfile
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from xml.etree import ElementTree
 from functools import wraps
 from pathlib import Path
 from threading import RLock
@@ -2248,8 +2249,12 @@ class SitePackageService:
                         "SITE_IMPORT_INVALID_PACKAGE", "局点包文件数量超限"
                     )
                 total = 0
+                member_names: dict[str, bool] = {}
                 for info in infos:
-                    _validate_archive_name(info.filename)
+                    name = _validate_archive_name(info.orig_filename).rstrip("/").casefold()
+                    if name in member_names:
+                        raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "局点包包含重复或大小写冲突的路径")
+                    member_names[name] = info.is_dir()
                     if _is_symlink(info):
                         raise SiteStorageError(
                             "SITE_IMPORT_INVALID_PACKAGE", "局点包不允许符号链接"
@@ -2258,15 +2263,25 @@ class SitePackageService:
                         raise SiteStorageError(
                             "SITE_IMPORT_INVALID_PACKAGE", "局点包单文件过大"
                         )
+                    if info.file_size > 16 * 1024 * 1024 and info.file_size > 1000 * max(1, info.compress_size):
+                        raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "局点包文件压缩率异常")
                     total += info.file_size
                     if total > _MAX_PACKAGE_BYTES:
                         raise SiteStorageError(
                             "SITE_IMPORT_INVALID_PACKAGE", "局点包解压总大小超限"
                         )
+                for name in member_names:
+                    parent = name.rpartition("/")[0]
+                    while parent:
+                        if member_names.get(parent) is False:
+                            raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "局点包文件与目录路径冲突")
+                        parent = parent.rpartition("/")[0]
                 try:
+                    if archive.getinfo("manifest.json").file_size > 16 * 1024 * 1024:
+                        raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "局点包清单体积超限")
                     manifest_bytes = archive.read("manifest.json")
-                    manifest = json.loads(manifest_bytes)
-                except (KeyError, json.JSONDecodeError) as exc:
+                    manifest = json.loads(manifest_bytes, object_pairs_hook=_unique_manifest_object)
+                except (KeyError, ValueError) as exc:
                     raise SiteStorageError(
                         "SITE_IMPORT_INVALID_PACKAGE", "局点包缺少有效 manifest"
                     ) from exc
@@ -2391,6 +2406,9 @@ class SitePackageService:
                         checksums,
                         engineering_only=engineering_lightweight,
                     )
+                    if not all(isinstance(manifest.get(key), str) and manifest[key].strip()
+                               for key in ("site_id", "site_uuid", "site_name", "package_id")):
+                        raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包缺少局点或迁移包身份")
                 for name, expected in checksums.items():
                     _validate_archive_name(str(name))
                     try:
@@ -2406,6 +2424,13 @@ class SitePackageService:
                         )
                 if engineering_lightweight and _TERMINAL_PROFILE in checksums:
                     _validate_lightweight_terminal_profile(archive)
+                for record in manifest.get("portable_files", []) if engineering_lightweight else ():
+                    if record["status"] == "included" and record["kind"] in {"trackside_workbook", "historical_workbook"}:
+                        try:
+                            with archive.open(record["path"]) as stream:
+                                _check_xlsx_archive(stream)
+                        except (OSError, KeyError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
+                            raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包内的 Excel 工作簿格式无效") from exc
                 if engineering_lightweight and engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION:
                     from netconsole.services.lightweight_site_database import validate_migration_database
 
@@ -3866,13 +3891,40 @@ def _validate_historical_workbook(path: Path) -> str:
     try:
         if path.suffix.casefold() != ".xlsx" or not path.is_file() or path.stat().st_size > 256 * 1024 * 1024:
             raise ValueError("invalid historical workbook file")
-        with zipfile.ZipFile(path) as workbook:
-            members = set(workbook.namelist())
-            if not {"[Content_Types].xml", "xl/workbook.xml"} <= members or "xl/vbaProject.bin" in members:
-                raise ValueError("unsupported workbook contents")
+        _check_xlsx_archive(path)
         return _sha256(path)
-    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+    except (SiteStorageError, OSError, KeyError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
         raise SiteStorageError("SITE_EXPORT_WORKBOOK_INVALID", "历史工作簿必须是可读取的普通 XLSX 文件") from exc
+
+
+def _check_xlsx_archive(source) -> None:
+    with zipfile.ZipFile(source) as workbook:
+        entries = workbook.infolist()
+        names = {_validate_archive_name(item.orig_filename).rstrip("/").casefold() for item in entries}
+        if (len(entries) > 10_000 or len(names) != len(entries)
+                or not {"[content_types].xml", "xl/workbook.xml"} <= names
+                or any("vbaproject" in name or name.startswith("xl/macrosheets/") for name in names)
+                or sum(item.file_size for item in entries) > 512 * 1024 * 1024
+                or any(_is_symlink(item) or item.flag_bits & 1
+                       or (item.file_size > 16 * 1024 * 1024 and item.file_size > 1000 * max(1, item.compress_size))
+                       for item in entries)
+                or any(workbook.getinfo(name).file_size > 1024 * 1024
+                       for name in ("[Content_Types].xml", "xl/workbook.xml"))):
+            raise ValueError("unsupported workbook contents")
+        types = workbook.read("[Content_Types].xml").lower()
+        if b"macroenabled" in types or b"spreadsheetml.sheet.main+xml" not in types:
+            raise ValueError("unsupported workbook content type")
+        for name, tag in (("[Content_Types].xml", "Types"), ("xl/workbook.xml", "workbook")):
+            data = workbook.read(name)
+            if b"<!doctype" in data.replace(b"\x00", b"").lower():
+                raise ValueError("XLSX metadata contains a document type")
+            try:
+                if ElementTree.fromstring(data).tag.rsplit("}", 1)[-1] != tag:
+                    raise ValueError("invalid XLSX metadata root")
+            except ElementTree.ParseError as exc:
+                raise ValueError("invalid XLSX metadata XML") from exc
+        if workbook.testzip() is not None:
+            raise ValueError("XLSX zip member CRC check failed")
 
 
 def _validate_lightweight_asset_name(name: str, kind: str) -> None:
@@ -3896,6 +3948,7 @@ def _validated_lightweight_business_paths(manifest: dict, checksums: dict) -> se
     if not isinstance(records, list) or len(records) > _MAX_PACKAGE_FILES:
         raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件清单无效")
     paths = set()
+    normalized_paths = set()
     for record in records:
         if not isinstance(record, dict) or record.get("kind") not in {"drawing", "trackside_workbook", "terminal_display", "historical_workbook"}:
             raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件清单无效")
@@ -3906,6 +3959,9 @@ def _validated_lightweight_business_paths(manifest: dict, checksums: dict) -> se
         if record.get("status") != "included" or not isinstance(name, str):
             raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件缺少文件路径")
         _validate_lightweight_asset_name(name, kind)
+        if name.casefold() in normalized_paths:
+            raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件路径冲突")
+        normalized_paths.add(name.casefold())
         if kind == "trackside_workbook":
             revision = record.get("database_revision")
             snapshot = manifest.get("trackside_snapshot") or {}
@@ -3935,8 +3991,6 @@ def _validated_lightweight_business_paths(manifest: dict, checksums: dict) -> se
                 or (manifest.get("file_sizes") or {}).get(name) != record.get("size_bytes")):
             raise SiteStorageError("SITE_IMPORT_CHECKSUM_FAILED", "轻量包附件完整性校验失败")
         paths.add(name)
-    if len({name.casefold() for name in paths}) != len(paths):
-        raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件路径冲突")
     return paths
 
 
@@ -4229,14 +4283,27 @@ def _validate_archive_name(value: str) -> str:
     path = Path(logical_name)
     if (
         not logical_name
+        or len(logical_name) > 1024
         or logical_name.startswith("/")
         or re.match(r"^[A-Za-z]:", logical_name)
         or logical_name.startswith("//")
-        or any(part in {"", ".", ".."} for part in logical_name.split("/"))
+        or any(part in {"", ".", ".."} or len(part.encode("utf-16-le")) > 510
+               or _INVALID_NAME_RE.search(part) or any(ord(char) < 32 for char in part)
+               or part.endswith((".", " ")) or part.split(".")[0].upper() in _RESERVED_NAMES
+               for part in logical_name.split("/"))
         or path.is_absolute()
     ):
         raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "局点包包含不安全路径")
     return f"{logical_name}/" if directory_entry else logical_name
+
+
+def _unique_manifest_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate manifest key")
+        result[key] = value
+    return result
 
 
 def _is_symlink(info: zipfile.ZipInfo) -> bool:

@@ -8,3 +8,5 @@
 - [多局点轻量迁移包第二轮专项报告](MULTI_SITE_LIGHTWEIGHT_ROUND2.md)
 - [多局点轻量迁移包第三轮专项报告](MULTI_SITE_LIGHTWEIGHT_ROUND3.md)
 - [组织结构与 AP 布点设计定向验收](ORGANIZATION_AP_UI_ACCEPTANCE.md)
+
+- [多局点轻量迁移包第四轮安全与发布候选验收](MULTI_SITE_LIGHTWEIGHT_ROUND4.md)

@@ -587,7 +587,7 @@ describe('SiteStoragePanel', () => {
 
     expect(workspace.prepareForSiteSwitch).toHaveBeenCalledWith(
       'line-12',
-      expect.stringMatching(/^\/settings\?section=site-storage&site_focus=site-switch-/),
+      expect.stringMatching(/^\/storage-management\?section=site-storage&site_focus=site-switch-/),
     )
     expect(api.preflightSiteActivation).toHaveBeenCalledWith('line-12')
     expect(api.activateSite).toHaveBeenCalledWith('line-12')

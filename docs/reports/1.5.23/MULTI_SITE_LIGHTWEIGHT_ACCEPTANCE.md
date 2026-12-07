@@ -34,3 +34,7 @@
 
 测试使用 Workspace 内独立生成的数据根。PRODUCTION_DATA_MODIFIED=0，DATABASES_REMOVED=0。真实开发数据未用于写入验收。
 第三轮的事务恢复、历史原件与终端配置证据见 [第三轮专项报告](MULTI_SITE_LIGHTWEIGHT_ROUND3.md)。
+
+## 第四轮验收
+
+正式包环境自检和局点与数据管理现为「软件说明与维护」下的独立工作区页面。页面沿用系统设置的 Feature 权限，旧局点管理链接继续跳转。原生选包、预检、提交及实际显示模式以 [第四轮报告](MULTI_SITE_LIGHTWEIGHT_ROUND4.md) 为准。源库、迁移包和恢复库的合成样本对账见 [对账数据](MULTI_SITE_LIGHTWEIGHT_ROUND4_RECONCILIATION.json)。

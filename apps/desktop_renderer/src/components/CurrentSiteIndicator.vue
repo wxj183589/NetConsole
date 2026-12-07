@@ -54,7 +54,7 @@ async function loadCurrentSite(): Promise<void> {
 
 async function openSiteStorage(): Promise<void> {
   try {
-    const settingsRoute = router.getRoutes().find((record) => record.meta.navigationId === 'settings')
+    const settingsRoute = router.getRoutes().find((record) => record.meta.navigationId === 'site-storage')
     if (!settingsRoute?.name) throw new Error('system settings route is unavailable')
     const target = router.resolve({
       name: settingsRoute.name,
@@ -65,7 +65,7 @@ async function openSiteStorage(): Promise<void> {
     }).fullPath
     await workspace.openOrActivateRoute(target)
   } catch {
-    ElMessage.warning('系统设置页面暂不可用')
+    ElMessage.warning('局点与数据管理页面暂不可用')
   }
 }
 

@@ -137,7 +137,7 @@ async function handleTraySiteSwitchRequested(siteId: string): Promise<void> {
     tray_site_switch: siteId,
   })
   try {
-    await workspace.openOrActivateRoute(`/settings?${query}`)
+    await workspace.openOrActivateRoute(`/storage-management?${query}`)
   } catch {
     getPlatformAdapter().reportSiteSwitchState(false)
     ElMessage.error('无法打开局点切换页面')

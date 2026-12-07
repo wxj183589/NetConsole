@@ -33,9 +33,9 @@ async function mounted() {
       { path: '/', name: 'dashboard', component: { template: '<div />' } },
       {
         path: '/settings',
-        name: 'system-settings',
+        name: 'site-storage',
         component: { template: '<div />' },
-        meta: { navigationId: 'settings' },
+        meta: { navigationId: 'site-storage' },
       },
     ],
   })
@@ -80,16 +80,16 @@ describe('CurrentSiteIndicator', () => {
     await wrapper.get('[data-testid="current-site-indicator"]').trigger('click')
     await flushPromises()
 
-    expect(router.currentRoute.value.name).toBe('system-settings')
+    expect(router.currentRoute.value.name).toBe('site-storage')
     expect(router.currentRoute.value.query.section).toBe('site-storage')
     expect(String(router.currentRoute.value.query.site_focus)).toMatch(/^\d+-1$/)
     const workspace = useWorkspaceStore()
-    expect(workspace.tabs.filter((tab) => tab.routeName === 'system-settings')).toHaveLength(1)
+    expect(workspace.tabs.filter((tab) => tab.routeName === 'site-storage')).toHaveLength(1)
 
     await workspace.openOrActivateRoute('/')
     await wrapper.get('[data-testid="current-site-indicator"]').trigger('click')
     await flushPromises()
-    expect(workspace.tabs.filter((tab) => tab.routeName === 'system-settings')).toHaveLength(1)
+    expect(workspace.tabs.filter((tab) => tab.routeName === 'site-storage')).toHaveLength(1)
     expect(String(router.currentRoute.value.query.site_focus)).toMatch(/^\d+-2$/)
     wrapper.unmount()
   })

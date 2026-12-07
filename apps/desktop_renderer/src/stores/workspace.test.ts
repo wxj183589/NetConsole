@@ -12,6 +12,7 @@ function createTestRouter(initial = '/') {
     routes: [
       { path: '/', name: 'dashboard', component: {}, meta: { title: 'Dashboard' } },
       { path: '/devices', name: 'devices', component: {}, meta: { title: '设备管理' } },
+      { path: '/storage-management', name: 'site-storage', component: {}, meta: { preserveStartupRoute: true } },
       { path: '/rail-transit/base-data', name: 'rail-transit-base-data', component: {}, meta: { title: '基础资料' } },
       { path: '/rail-transit/infrastructure', name: 'rail-transit-infrastructure', component: {}, meta: { title: '基础设施' } },
       { path: '/devices/:deviceId', name: 'device-detail', component: {}, meta: {
@@ -217,6 +218,27 @@ describe('workspace store', () => {
 
     expect(router.currentRoute.value.fullPath).toBe('/rail-transit/base-data')
     expect(store.activeTab?.routeFullPath).toBe('/rail-transit/base-data')
+  })
+
+  it('honors a maintenance bookmark with a restored workspace', async () => {
+    const router = await createTestRouter('/storage-management?site_focus=1')
+    const store = useWorkspaceStore()
+    vi.stubGlobal('netconsoleDesktop', {
+      getWorkspaceWindowState: vi.fn(async () => ({
+        windowId: 'main',
+        snapshot: {
+          schemaVersion: 1, windowId: 'main', activeTabId: 'base-data', tabs: [{
+            id: 'base-data', instanceId: 'base-data', cacheKey: 'base-data',
+            routeFullPath: '/rail-transit/base-data', title: '基础资料',
+            pinned: false, openedAt: 1, lastActivatedAt: 1,
+          }],
+        },
+      })),
+    })
+    await store.initialize(router)
+    expect(router.currentRoute.value.fullPath).toBe('/storage-management?site_focus=1')
+    expect(store.activeTab?.routeName).toBe('site-storage')
+    expect(store.tabs.some(tab => tab.routeName === 'rail-transit-base-data')).toBe(true)
   })
 
   it('honors an explicit base-data bookmark on reload even when a persisted workspace exists', async () => {

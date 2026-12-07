@@ -152,7 +152,7 @@ async function coordinateSiteSwitchInOrder(
     })
     checkpoint = await coordinator.prepareWorkspace(
       target.siteId,
-      `/settings?${focusQuery}`,
+      `/storage-management?${focusQuery}`,
     )
     stageStartedAt = siteSwitchStage('metadata_workspace', stageStartedAt, target.siteId)
     await coordinator.preflight(target.siteId)

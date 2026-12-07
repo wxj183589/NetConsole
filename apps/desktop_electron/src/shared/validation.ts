@@ -89,6 +89,8 @@ const WORKSPACE_ALLOWED_PATHS = new Set([
   '/tasks/upgrade_lab',
   '/tasks/config_generate',
   '/settings',
+  '/storage-management',
+  '/runtime-self-check',
   '/feature-flags',
   '/command-reference',
   '/logs',

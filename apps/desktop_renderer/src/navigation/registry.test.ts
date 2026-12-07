@@ -36,6 +36,9 @@ describe('Web navigation registry', () => {
   })
 
   it('registers the fixed child ordering without exposing unfinished routes', () => {
+    expect(navigationRegistry.find(item => item.navigation_id === 'maintenance')?.children.map(item => item.route_path)).toEqual([
+      '/logs', '/runtime-self-check', '/storage-management', '/settings',
+    ])
     expect(navigationRegistry.find((item) => item.navigation_id === 'ac')?.children.map((item) => item.title)).toEqual([
       'AC 管理', 'AP 在线概览', 'AC 配置快照与对比',
     ])

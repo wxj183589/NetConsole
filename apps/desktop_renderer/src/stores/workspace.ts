@@ -88,10 +88,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     })
     const initialRoute = nextRouter.currentRoute.value
     const explicitBaseDataLink = initialRoute.name === BASE_DATA_ROUTE_NAME && typeof initialRoute.query.tab === 'string'
-    const explicitCompatibilityLink = Boolean(initialRoute.redirectedFrom)
-    if (explicitBaseDataLink || explicitCompatibilityLink) await openOrActivateRoute(initialRoute.fullPath)
+    const explicitDeepLink = explicitBaseDataLink || Boolean(initialRoute.redirectedFrom)
+      || initialRoute.meta.preserveStartupRoute === true
+    if (explicitDeepLink) await openOrActivateRoute(initialRoute.fullPath)
     const restoredTarget = activeTab.value?.routeFullPath || WORKSPACE_DEFAULT_ROUTE
-    const target = explicitBaseDataLink || explicitCompatibilityLink ? initialRoute.fullPath : restored.snapshot
+    const target = explicitDeepLink ? initialRoute.fullPath : restored.snapshot
       ? landingRouteForWorkspaceActivation(restoredTarget)
       : restoredTarget
     if (target !== restoredTarget && activeTab.value) {

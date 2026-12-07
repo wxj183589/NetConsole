@@ -9,6 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as api from '../../api/systemSettings'
 import { currentAppLocale } from '../../i18n/runtime'
 import type { SystemSettingsSnapshot } from '../../types/systemSettings'
+import RuntimeSelfCheckView from './RuntimeSelfCheckView.vue'
+import SiteStorageView from './SiteStorageView.vue'
 import SystemSettingsView from './SystemSettingsView.vue'
 
 vi.mock('../../api/systemSettings')
@@ -87,7 +89,7 @@ const SiteStoragePanelStub = defineComponent({
 async function mounted(): Promise<{ wrapper: VueWrapper; router: ReturnType<typeof createRouter> }> {
   vi.mocked(api.getSystemSettings).mockResolvedValue(snapshot())
   vi.mocked(api.getRuntimeSelfCheck).mockResolvedValue(selfCheckSnapshot())
-  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/settings', component: SystemSettingsView }, { path: '/tools', component: defineComponent({ template: '<div>tools</div>' }) }, { path: '/feature-flags', component: defineComponent({ template: '<div>feature delivery</div>' }) }, { path: '/other', component: defineComponent({ template: '<div>other</div>' }) }] })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/settings', component: SystemSettingsView }, { path: '/runtime-self-check', component: RuntimeSelfCheckView }, { path: '/storage-management', name: 'site-storage', component: SiteStorageView }, { path: '/tools', component: defineComponent({ template: '<div>tools</div>' }) }, { path: '/feature-flags', component: defineComponent({ template: '<div>feature delivery</div>' }) }, { path: '/other', component: defineComponent({ template: '<div>other</div>' }) }] })
   await router.push('/settings'); await router.isReady()
   const wrapper = mount(defineComponent({ template: '<RouterView />' }), {
     global: {
@@ -136,7 +138,11 @@ describe('SystemSettingsView mounted behavior', () => {
       value: { reportRendererReady: vi.fn() },
     })
 
-    const { wrapper } = await mounted()
+    const { wrapper, router } = await mounted()
+    expect(api.getRuntimeSelfCheck).not.toHaveBeenCalled()
+    expect(wrapper.find('#site-storage-management').exists()).toBe(false)
+    await router.push('/runtime-self-check')
+    await flushPromises()
 
     expect(api.getRuntimeSelfCheck).toHaveBeenCalledOnce()
     expect(wrapper.text()).toContain('正式包环境自检')
@@ -280,15 +286,12 @@ describe('SystemSettingsView mounted behavior', () => {
 
     await router.push({ path: '/settings', query: { section: 'site-storage', site_focus: '1' } })
     await flushPromises()
-    expect(siteStorageReload).toHaveBeenCalled()
-    expect(siteStorageFocus).toHaveBeenCalled()
-    expect(wrapper.get('#site-storage-management').classes()).toContain('storage-panel--focused')
+    expect(router.currentRoute.value.name).toBe('site-storage')
+    expect(wrapper.find('#site-storage-management').exists()).toBe(true)
 
-    const reloadCalls = siteStorageReload.mock.calls.length
     const focusCalls = siteStorageFocus.mock.calls.length
-    await router.push({ path: '/settings', query: { section: 'site-storage', site_focus: '2' } })
+    await router.push({ path: '/storage-management', query: { site_focus: '2' } })
     await flushPromises()
-    expect(siteStorageReload.mock.calls.length).toBeGreaterThan(reloadCalls)
     expect(siteStorageFocus.mock.calls.length).toBeGreaterThan(focusCalls)
 
     wrapper.unmount()
@@ -297,7 +300,7 @@ describe('SystemSettingsView mounted behavior', () => {
   it('forwards a validated tray site switch request to the Site Storage safety flow', async () => {
     const { wrapper, router } = await mounted()
 
-    await router.push({ path: '/settings', query: { tray_site_switch: 'line-12' } })
+    await router.push({ path: '/storage-management', query: { tray_site_switch: 'line-12' } })
     await flushPromises()
 
     expect(siteStorageRequestSwitch).toHaveBeenCalledWith('line-12')

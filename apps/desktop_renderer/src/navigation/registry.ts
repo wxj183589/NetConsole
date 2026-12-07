@@ -96,7 +96,9 @@ export const navigationRegistry: NavigationItem[] = [
   ] }),
   item({ navigation_id: 'maintenance', title: '软件说明与维护', order: 90, icon: 'system', parity_state: 'IMPLEMENTED_UNVERIFIED', desktop_only: false, internal_only: false, implemented: true, children: [
     item({ navigation_id: 'logs', title: '日志与维护', route_name: 'logs', route_path: '/logs', feature_id: 'module.logs', parent_id: 'maintenance', order: 10, icon: 'system', legacy_page_id: 'logs', legacy_feature_id: 'module.logs', parity_state: 'IMPLEMENTED_UNVERIFIED', desktop_only: false, internal_only: false, implemented: true }),
-    item({ navigation_id: 'settings', title: '系统设置', route_name: 'system-settings', route_path: '/settings', feature_id: 'module.system_settings', parent_id: 'maintenance', order: 20, icon: 'system', legacy_page_id: 'system_settings', legacy_feature_id: 'module.system_settings', parity_state: 'PARTIAL', desktop_only: true, internal_only: false, implemented: true }),
+    item({ navigation_id: 'runtime-self-check', title: '正式包环境自检', route_name: 'runtime-self-check', route_path: '/runtime-self-check', feature_id: 'module.system_settings', parent_id: 'maintenance', order: 20, icon: 'system', parity_state: 'PARTIAL', desktop_only: true, internal_only: false, implemented: true }),
+    item({ navigation_id: 'site-storage', title: '局点与数据管理', route_name: 'site-storage', route_path: '/storage-management', feature_id: 'module.system_settings', parent_id: 'maintenance', order: 30, icon: 'system', parity_state: 'PARTIAL', desktop_only: true, internal_only: false, implemented: true }),
+    item({ navigation_id: 'settings', title: '系统设置', route_name: 'system-settings', route_path: '/settings', feature_id: 'module.system_settings', parent_id: 'maintenance', order: 40, icon: 'system', legacy_page_id: 'system_settings', legacy_feature_id: 'module.system_settings', parity_state: 'PARTIAL', desktop_only: true, internal_only: false, implemented: true }),
   ] }),
 ]
 
