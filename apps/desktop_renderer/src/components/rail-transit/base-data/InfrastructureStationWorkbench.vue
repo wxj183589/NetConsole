@@ -173,10 +173,12 @@ const selectedAps = computed(() => (workspace.value?.aps || []).filter(ap => sel
 const designBatch = ref<'link' | 'unlink'>()
 const designBatchPicks = ref<Record<string, string>>({})
 const designBatchBusy = ref(false)
+const designBatchError = ref('')
 const batchPoints = computed(() => designs.value.filter(item => !item.association && item.owner_station_uid === props.node.uid
   && item.point.active && item.point.code && (item.point.quantity ?? 1) === 1))
 function openDesignBatch(action: 'link' | 'unlink') {
   designBatchPicks.value = {}
+  designBatchError.value = ''
   designBatch.value = action
 }
 async function submitDesignBatch() {
@@ -194,6 +196,7 @@ async function submitDesignBatch() {
   const site = props.siteId
   const station = props.node.uid
   designBatchBusy.value = true
+  designBatchError.value = ''
   try {
     const confirmation = await ElMessageBox.prompt(rows.map(row =>
       `${row.name} · ${row.point?.point.code || linkedDesigns.value.get(row.apUuid)?.point.code || ''}`).join('\n'),
@@ -205,7 +208,7 @@ async function submitDesignBatch() {
     designBatch.value = undefined
     ElMessage.success('批量设计关联已更新')
   } catch (error) {
-    if (error !== 'cancel' && error !== 'close') ElMessage.error(error instanceof Error ? error.message : '批量关联失败')
+    if (error !== 'cancel' && error !== 'close') designBatchError.value = error instanceof Error ? error.message : '批量关联失败'
   } finally {
     designBatchBusy.value = false
   }
@@ -492,6 +495,7 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
       </section>
       <el-dialog :model-value="Boolean(designBatch)" :title="designBatch === 'link' ? '批量关联设计 AP' : '批量解除设计关联'"
         width="min(680px, 94vw)" append-to-body @close="designBatch = undefined">
+        <el-alert v-if="designBatchError" :title="designBatchError" type="error" :closable="false" />
         <el-form label-width="160px">
           <el-form-item v-for="ap in selectedAps" :key="ap.row_id" :label="ap.ap_name">
             <el-select v-if="designBatch === 'link'" v-model="designBatchPicks[ap.ap_uuid]" filterable placeholder="选择本站设计点位">

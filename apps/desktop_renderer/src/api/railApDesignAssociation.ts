@@ -25,6 +25,8 @@ export interface PublishedDesignPoint {
   formal_interval_uid?: string
   formal_section_uid?: string
   formal_section_name?: string
+  formal_start_station?: string
+  formal_end_station?: string
   association: DesignAssociation | null
 }
 
@@ -32,11 +34,15 @@ export interface DesignAssociationHistory {
   current: DesignAssociation | null
   history: { action: DesignAssociationAction; before: DesignAssociation | null; after: DesignAssociation | null;
     created_at: string; actor: string; reason: string; design_snapshot?: DesignAssociationSnapshot | null;
-    before_design_snapshot?: Partial<RailDesignPoint> | null }[]
+    before_design_snapshot?: DesignAssociationSnapshot | null }[]
 }
 export interface DesignAssociationSnapshot extends Partial<RailDesignPoint> {
   formal_interval_uid?: string
   formal_interval_name?: string
+  formal_start_station?: string
+  formal_end_station?: string
+  formal_endpoint_uids?: string[]
+  interval_migration?: { from_uid: string; to_uid: string; evidence: string }
 }
 
 const root = '/api/rail-transit/ap-design'
@@ -58,6 +64,7 @@ export function getDesignAssociation(siteId: string, apUuid: string, signal: Abo
 export function changeDesignAssociation(
   siteId: string, apUuid: string, action: DesignAssociationAction, current: DesignAssociation | null, point?: PublishedDesignPoint,
   reason = '', expectedReplacedAssociationId = '', stationUid = '',
+  migration?: { fromUid: string; toUid: string; evidence: string },
 ): Promise<DesignAssociationHistory> {
   return apiRequest(associationPath(siteId, apUuid), {
     method: 'POST',
@@ -65,6 +72,7 @@ export function changeDesignAssociation(
       action, explicit_confirmation: true, point_id: point?.point.id || '',
       expected_association_id: current?.id || '', expected_published_version_id: point?.version_id || '',
       reason, expected_replaced_association_id: expectedReplacedAssociationId, station_uid: stationUid,
+      migration_from_uid: migration?.fromUid, migration_to_uid: migration?.toUid, migration_evidence: migration?.evidence,
     }),
   })
 }

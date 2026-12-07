@@ -30,6 +30,7 @@ from netconsole.models.api.rail_ap_design import (
 
 _VERSION_COLUMNS = "id, number, status, revision, created_at"
 _LINK_COLUMNS = "id, ap_uuid, point_id, version_id, status, review_required, created_at, updated_at"
+_FORMAL_SNAPSHOT_FIELDS = ("formal_interval_uid", "formal_interval_name", "formal_start_station", "formal_end_station", "formal_endpoint_uids")
 _MATERIAL_POINT_FIELDS = (
     "side", "direction", "mileage_m", "continuous_m", "chainage_segment", "station_id", "owner_station_id",
     "interval_id", "from_station_id", "to_station_id", "auxiliary_id", "active",
@@ -708,9 +709,16 @@ class ApDesignRepository:
                 "SELECT v.id, v.project_id, v.number, v.data_json FROM rail_ap_design_project p "
                 "JOIN rail_ap_design_version v ON v.id = p.published_version_id ORDER BY p.name, p.id"
             ).fetchall()
-            links = {row["point_id"]: DesignAssociation(**dict(row)) for row in conn.execute(
-                f"SELECT {_LINK_COLUMNS} FROM rail_ap_design_association WHERE status = 'active'"
-            )}
+            links = {}
+            for row in conn.execute(
+                f"SELECT {_LINK_COLUMNS}, (SELECT json_extract(h.after_json, '$._audit.design_snapshot.formal_interval_uid') "
+                "FROM rail_ap_design_association_history h WHERE h.ap_uuid = a.ap_uuid "
+                "AND json_extract(h.after_json, '$.id') = a.id ORDER BY h.id DESC LIMIT 1) AS confirmed_interval "
+                "FROM rail_ap_design_association a WHERE status = 'active'"
+            ):
+                fields = dict(row)
+                confirmed_interval = fields.pop("confirmed_interval") or ""
+                links[row["point_id"]] = (DesignAssociation(**fields), confirmed_interval)
             result = []
             for version in versions:
                 station_by_id, org_uids = _station_map(version["data_json"])
@@ -733,12 +741,13 @@ class ApDesignRepository:
                         and point.get("interval_id") not in interval_ids
                     ):
                         continue
+                    link, confirmed_interval = links.get(point["id"], (None, ""))
                     result.append(PublishedDesignPoint(
                         project_id=version["project_id"], version_id=version["id"], version_number=version["number"],
                         point=point, from_station_uid=lower_uid, to_station_uid=higher_uid,
                         owner_station_uid=owner_uid, owner_station_name=str(owner.get("name") or ""),
                         physical_interval_label=geometry_name(point, names),
-                        association=links.get(point["id"]),
+                        association=link, confirmed_formal_interval_uid=confirmed_interval,
                     ))
             if point_id and not result:
                 raise ApDesignError("AP_DESIGN_STALE_POINT", "点位不再属于当前有效发布版本")
@@ -775,11 +784,13 @@ class ApDesignRepository:
             raise ApDesignError("AP_DESIGN_REPLACEMENT_INVALID", "更换实际 AP 需要选择未关联设备并填写原因", 422)
         version_id = ""
         interval = {}
+        migration = None
         if request.action in {"link", "replace"}:
-            if not conn.execute(
-                "SELECT 1 FROM ap_entities e WHERE e.ap_uuid = ? AND EXISTS "
+            actual_ap = conn.execute(
+                "SELECT e.ap_name FROM ap_entities e WHERE e.ap_uuid = ? AND EXISTS "
                 "(SELECT 1 FROM ac_fit_ap_resources r WHERE r.ap_uuid = e.ap_uuid)", (ap_uuid,),
-            ).fetchone():
+            ).fetchone()
+            if actual_ap is None:
                 raise ApDesignError("AP_DESIGN_ACTUAL_AP_NOT_FOUND", "找不到选中的实际 FIT-AP", 404)
             published = conn.execute(
                 "SELECT p.version_id, p.data_json, v.data_json AS version_data FROM rail_ap_design_point p "
@@ -793,14 +804,40 @@ class ApDesignRepository:
             if not str(point.get("code") or "").strip() or point.get("quantity", 1) != 1:
                 raise ApDesignError("AP_DESIGN_POINT_NOT_INDIVIDUAL", "未编号或合计数量记录不能关联单台实际 AP", 422)
             version_id = published["version_id"]
-            if version_id != request.expected_published_version_id:
-                raise ApDesignError("AP_DESIGN_STALE_PUBLICATION", "点位发布版本已变更，请刷新后重试")
             if request.station_uid:
                 stations, counts = _station_map(published["version_data"])
                 owner = stations.get(point.get("owner_station_id") or point.get("station_id"), {})
                 if _org_uid(owner, counts) != request.station_uid:
-                    raise ApDesignError("AP_DESIGN_WRONG_STATION", f"{point['code']} 的归属站与实际 AP {ap_uuid} 不一致")
+                    actual_station = conn.execute("SELECT official_name FROM rail_infra_node WHERE node_uid=?", (request.station_uid,)).fetchone()
+                    design_station = conn.execute("SELECT official_name FROM rail_infra_node WHERE node_uid=?", (_org_uid(owner, counts),)).fetchone()
+                    raise ApDesignError(
+                        "AP_DESIGN_WRONG_STATION", f"实际 AP {actual_ap[0] or ap_uuid}（{actual_station[0] if actual_station else request.station_uid}）"
+                        f"与设计 AP {point['code']}（{design_station[0] if design_station else owner.get('name') or '待确认'}）归属站冲突",
+                    )
+            if version_id != request.expected_published_version_id:
+                raise ApDesignError("AP_DESIGN_STALE_PUBLICATION", "点位发布版本已变更，请刷新后重试")
             interval = formal_intervals.get((version_id, request.point_id), {})
+            if before and before.point_id == request.point_id:
+                previous = _association_history(conn, ap_uuid)
+                snapshot = next((event.design_snapshot for event in previous.history if event.after and event.after.id == before.id), None) or {}
+                old_uid, new_uid = snapshot.get("formal_interval_uid"), interval.get("formal_interval_uid")
+                endpoints = snapshot.get("formal_endpoint_uids")
+                new_endpoints = interval.get("formal_endpoint_uids")
+                if old_uid and old_uid == new_uid and endpoints and new_endpoints and endpoints != new_endpoints:
+                    raise ApDesignError("AP_DESIGN_INTERVAL_ENDPOINTS_CHANGED", "正式区间起止节点已变化，请先核对工程关系")
+                if old_uid and old_uid != new_uid:
+                    if not endpoints:
+                        version = conn.execute("SELECT data_json FROM rail_ap_design_version WHERE id=?", (before.version_id,)).fetchone()
+                        station_rows, counts = _station_map(version[0])
+                        endpoints = sorted(_org_uid(station_rows.get(snapshot.get(key), {}), counts)
+                                           for key in ("from_station_id", "to_station_id"))
+                    if (not new_uid or not all(endpoints) or endpoints != new_endpoints
+                            or request.migration_from_uid != old_uid or request.migration_to_uid != new_uid
+                            or not request.migration_evidence.strip() or not request.reason.strip()):
+                        raise ApDesignError("AP_DESIGN_INTERVAL_MIGRATION_REQUIRED", "正式区间身份变化须核对同一物理端点及迁移依据后确认")
+                    migration = {"from_uid": old_uid, "to_uid": new_uid, "evidence": request.migration_evidence.strip()}
+            if (request.migration_from_uid or request.migration_to_uid or request.migration_evidence) and not migration:
+                raise ApDesignError("AP_DESIGN_INTERVAL_MIGRATION_STALE", "区间迁移当前状态已变化，请刷新预览")
             if before and before.point_id == request.point_id and before.version_id == version_id and not before.review_required:
                 history = _association_history(conn, ap_uuid)
                 snapshot = next((event.design_snapshot for event in history.history if event.after and event.after.id == before.id), None)
@@ -846,7 +883,7 @@ class ApDesignRepository:
         if previous:
             history = _association_history(conn, previous.ap_uuid)
             stored = next((event.design_snapshot for event in history.history if event.after and event.after.id == previous.id), None)
-            prior_interval = {key: stored[key] for key in ("formal_interval_uid", "formal_interval_name") if stored and key in stored}
+            prior_interval = {key: stored[key] for key in _FORMAL_SNAPSHOT_FIELDS if stored and key in stored}
             saved = conn.execute(
                 "SELECT data_json FROM rail_ap_design_point WHERE version_id = ? AND point_id = ?",
                 (previous.version_id, previous.point_id),
@@ -861,6 +898,7 @@ class ApDesignRepository:
             "actor": "desktop-session", "reason": request.reason.strip(),
             "design_snapshot": {
                 **{key: design.get(key) for key in snapshot_fields}, **(interval if version_id else prior_interval),
+                **({"interval_migration": migration} if migration else {}),
             } if design else None,
             "before_design_snapshot": {**{key: prior_design.get(key) for key in snapshot_fields}, **prior_interval} if prior_design else None,
         }

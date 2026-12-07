@@ -152,6 +152,8 @@ def saved_engineering_preview(
                 del resources[link.ap_uuid]
                 continue
             section = labels.published_formal_section(item)
+            if item.confirmed_formal_interval_uid and (not section or item.confirmed_formal_interval_uid != section.interval_uid):
+                continue
             ap = resources[link.ap_uuid]
             resources[link.ap_uuid] = ap.model_copy(update={"assignment": ApEngineeringAssignmentDTO(
                 ap_identity_entity_id=ap.ap_identity_entity_id, station_uid=item.owner_station_uid,
@@ -269,10 +271,16 @@ def published_points(
             labels = _interval_labels(request, site_id)
             for item in result.items:
                 formal = labels.published_formal_section(item)
+                if item.association and item.confirmed_formal_interval_uid and (
+                    not formal or item.confirmed_formal_interval_uid != formal.interval_uid
+                ):
+                    item.association.review_required = True
                 if formal:
                     item.formal_interval_uid = formal.interval_uid
                     item.formal_section_uid = formal.id
                     item.formal_section_name = formal.name
+                    item.formal_start_station = formal.start_station
+                    item.formal_end_station = formal.end_station
                 resolved = labels.published(item)
                 if formal:
                     resolved = formal.name
@@ -321,6 +329,9 @@ def _change_station_associations(request, site_id, station_uid, items):
                 intervals[(design.version_id, design.point["id"])] = {
                     "formal_interval_uid": section.interval_uid if section else "",
                     "formal_interval_name": section.name if section else "",
+                    "formal_start_station": section.start_station if section else "",
+                    "formal_end_station": section.end_station if section else "",
+                    "formal_endpoint_uids": sorted([section.start_node_uid, section.end_node_uid]) if section else [],
                 }
     return design_service.change_station_associations(site_id, station_uid, items, {
         ap.ap_uuid for ap in station.aps if ap.ap_uuid and ap.recognition_status == "identified"

@@ -96,6 +96,9 @@ class PublishedDesignPoint(ApiModel):
     formal_interval_uid: str = ""
     formal_section_uid: str = ""
     formal_section_name: str = ""
+    formal_start_station: str = ""
+    formal_end_station: str = ""
+    confirmed_formal_interval_uid: str = ""
     project_id: str
     version_id: str
     version_number: int
@@ -121,6 +124,9 @@ class DesignAssociationRequest(ApiModel):
     expected_replaced_association_id: str = Field(default="", max_length=80)
     reason: str = Field(default="", max_length=500)
     station_uid: str = Field(default="", max_length=160)
+    migration_from_uid: str = Field(default="", max_length=200)
+    migration_to_uid: str = Field(default="", max_length=200)
+    migration_evidence: str = Field(default="", max_length=500)
 
 
 class DesignAssociationBatchItem(DesignAssociationRequest):

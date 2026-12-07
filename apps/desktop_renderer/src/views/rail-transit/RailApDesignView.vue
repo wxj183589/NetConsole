@@ -138,6 +138,9 @@ const stationRows = computed(() => [...(draft.value?.stations || [])].sort((a, b
   (a.sequence ?? Infinity) - (b.sequence ?? Infinity)
     || (a.shared_center_m ?? a.left_m ?? a.right_m ?? Infinity) - (b.shared_center_m ?? b.left_m ?? b.right_m ?? Infinity)
 )))
+const pendingOperatingNames = computed(() => (projectionData.value?.stations || [])
+  .filter(station => station.station_uid && station.operating_name_status === 'pending')
+  .map(station => [station.code, station.name].filter(Boolean).join(' ')))
 const reviewPoints = computed(() => {
   const affected = new Set(engineering.value?.review?.affected_point_ids)
   return draft.value?.points.filter(point => affected.has(point.id)) || []
@@ -422,7 +425,7 @@ function stationSequence(rows: RailDesignStation[]): void {
       ? [...new Set([...(row.name_history || []), row.name])] : row.name_history
     return {
       ...row, name: official || row.engineering_name || row.name,
-      operating_name_status: official ? 'verified' : row.engineering_name ? 'pending' : row.operating_name_status,
+      operating_name_status: official ? row.operating_name_status || 'pending' : row.engineering_name ? 'pending' : row.operating_name_status,
       name_history: names, sequence: index + 1,
     }
   }))
@@ -1057,6 +1060,9 @@ onBeforeRouteLeave(mayLeave)
             <el-button @click="projectionError === '409' ? refreshDesign() : projectionAttempt++">{{ label('重试') }}</el-button>
           </div>
           <div v-if="showEngineeringWarning" class="projection-warning" role="status">{{ engineering?.message }}</div>
+          <div v-if="pendingOperatingNames.length" class="projection-warning" role="status">
+            {{ label('运营站名待核实') }} · {{ pendingOperatingNames.join('、') }}
+          </div>
           <RailApDesignConstructionPreview :key="workspace.project.id" :data="projectionData!" :engineering="engineering"
             :interval-labels="workspace.point_interval_labels" :project-name="workspace.project.name" :version-label="versionLabel"
             @scope="reportScope = $event" />

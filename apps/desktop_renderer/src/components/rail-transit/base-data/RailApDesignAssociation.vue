@@ -20,6 +20,7 @@ const association = ref<DesignAssociationHistory>()
 const selected = ref('')
 const error = ref('')
 const busy = ref(false)
+const migrationEvidence = ref('')
 const current = computed(() => association.value?.current || null)
 const currentDesign = computed(() => points.value.find(item => item.point.id === current.value?.point_id))
 const currentPoint = computed(() => currentDesign.value?.point)
@@ -32,10 +33,33 @@ const intervalChange = computed(() => {
   const newUid = next.formal_interval_uid || ''
   const oldName = prior.formal_interval_name
   const newName = next.formal_section_name || ''
+  const identityChanged = Boolean(oldUid && oldUid !== newUid)
   if (!current.value?.review_required && (oldName === undefined || (oldName === newName && oldUid === newUid))) return
-  return { oldUid, newUid, oldName, newName, kind: oldUid === undefined ? '旧区间身份未留存'
-    : oldUid !== newUid ? '区间身份变化' : oldName === undefined ? '旧区间名称未留存'
+  const endpointChanged = prior.formal_endpoint_uids?.length === 2 && next.from_station_uid && next.to_station_uid
+    && prior.formal_endpoint_uids.join() !== [next.from_station_uid, next.to_station_uid].sort().join()
+  return { oldUid, newUid, identityChanged, kind: !newUid ? '正式区间资料缺失'
+    : endpointChanged ? '起止车站变化' : oldUid === undefined ? '旧区间身份未留存，待确认'
+    : identityChanged ? '区间身份变化' : prior.direction !== next.point.direction ? '方向变化'
+    : oldName === undefined ? '旧区间名称未留存，待确认'
     : oldName !== newName ? '同一物理区间名称变化' : '区间未变化' }
+})
+const directionNames = { up: '上行', down: '下行', not_applicable: '不适用' }
+const sideNames = { left: '左线', right: '右线', shared: '共用' }
+const comparison = computed(() => {
+  const a = priorDesign.value
+  const b = currentDesign.value
+  if (!a || !b) return []
+  return [
+    { field: '设计 AP', before: a.code, after: b.point.code },
+    { field: '线路', before: a.side && sideNames[a.side], after: sideNames[b.point.side] },
+    { field: '方向', before: a.direction && directionNames[a.direction], after: directionNames[b.point.direction] },
+    { field: '正式区间', before: a.formal_interval_name, after: b.formal_section_name },
+    { field: 'interval_uid', before: a.formal_interval_uid, after: b.formal_interval_uid },
+    { field: '起点', before: a.formal_start_station, after: b.formal_start_station },
+    { field: '终点', before: a.formal_end_station, after: b.formal_end_station },
+    { field: '公里标', before: a.mileage_m, after: b.point.mileage_m },
+    { field: '版本 ID', before: current.value?.version_id, after: b.version_id },
+  ]
 })
 const pointName = computed(() => currentPoint.value?.code
   || (current.value ? t('railApDesign.association.pointPending', '已关联点位待确认') : ''))
@@ -62,6 +86,7 @@ watch(() => [props.siteId, props.stationUid, props.ap.ap_uuid, props.target?.poi
   points.value = []
   association.value = undefined
   selected.value = ''
+  migrationEvidence.value = ''
   error.value = ''
   if (!uuid) return
   const controller = new AbortController()
@@ -89,10 +114,17 @@ async function submit(action: DesignAssociationAction, sync = false): Promise<vo
   const replaced = action === 'link' ? point?.association : undefined
   if (!props.writable || busy.value || !apUuid || ((action === 'link' || action === 'replace') && !point)) return
   let reason: string
+  const difference = intervalChange.value
+  const migration = difference?.identityChanged && point?.point.id === current.value?.point_id
+    ? { fromUid: difference.oldUid || '', toUid: difference.newUid, evidence: migrationEvidence.value.trim() } : undefined
+  if (migration && (!migration.evidence || !migration.toUid)) {
+    error.value = '请先核对正式新区间并填写迁移依据'
+    return
+  }
   try {
     const confirmation = await ElMessageBox.prompt(
       `${props.ap.ap_name}：${sync ? priorDesignLabel.value : engineeringLabel(currentDesign.value)} → ${engineeringLabel(point)}`,
-      replaced ? t('railApDesign.association.replaceActual', '更换实际 AP') : t(`railApDesign.association.${action}`, labels[action]),
+      migration ? '确认区间身份迁移' : replaced ? t('railApDesign.association.replaceActual', '更换实际 AP') : t(`railApDesign.association.${action}`, labels[action]),
       { type: 'warning', inputPlaceholder: t('railApDesign.association.reason', '变更原因'),
         inputValidator: value => Boolean(value?.trim() && value.trim().length <= 500) },
     )
@@ -104,13 +136,14 @@ async function submit(action: DesignAssociationAction, sync = false): Promise<vo
   busy.value = true
   error.value = ''
   try {
-    const updated = await changeDesignAssociation(siteId, apUuid, action, expected, point, reason, replaced?.id, stationUid)
+    const updated = await changeDesignAssociation(siteId, apUuid, action, expected, point, reason, replaced?.id, stationUid, migration)
     if (siteId === props.siteId && apUuid === props.ap.ap_uuid) {
       association.value = updated
       if (point && updated.current?.point_id === point.point.id) point.association = updated.current
       const former = points.value.find(item => item.point.id === expected?.point_id)
       if (former && former.point.id !== updated.current?.point_id) former.association = null
       selected.value = ''
+      migrationEvidence.value = ''
       emit('changed')
     }
   } catch (reason) {
@@ -142,14 +175,15 @@ const priorDesignLabel = computed(() => {
       <p v-if="current?.review_required" role="status">{{ t('railApDesign.association.review', '设计版本变更，关联待复核') }}</p>
       <details v-if="intervalChange">
         <summary>正式区间差异 · {{ intervalChange.kind }}</summary>
-        <dl>
-          <dt>原区间</dt><dd>{{ intervalChange.oldName || '历史未留存' }} · {{ intervalChange.oldUid || '—' }}</dd>
-          <dt>当前区间</dt><dd>{{ intervalChange.newName || '正式区间待配置' }} · {{ intervalChange.newUid || '—' }}</dd>
-          <dt>受影响范围</dt><dd>{{ ap.physical_station_name }} · {{ ap.ap_name }}（1 台）</dd>
-        </dl>
+        <p>{{ ap.physical_station_name }} · {{ ap.ap_name }} · 本次 1 个设计点位 / 1 台实际 AP</p>
+        <table class="association-diff">
+          <thead><tr><th>属性</th><th>原值</th><th>当前发布</th></tr></thead>
+          <tbody><tr v-for="row in comparison" :key="row.field"><th>{{ row.field }}</th><td>{{ row.before ?? '历史未留存' }}</td><td>{{ row.after ?? '待配置' }}</td></tr></tbody>
+        </table>
+        <el-input v-if="writable && intervalChange.identityChanged" v-model="migrationEvidence" maxlength="500" placeholder="工程迁移依据" />
       </details>
       <el-button v-if="writable && (current?.review_required || intervalChange) && currentDesign?.owner_station_uid === stationUid"
-        :disabled="busy" @click="submit('replace', true)">预览并同步当前设计</el-button>
+        :disabled="busy" @click="submit('replace', true)">{{ intervalChange?.identityChanged ? '预览并确认区间迁移' : '预览并同步当前设计' }}</el-button>
       <template v-if="writable">
         <el-select v-model="selected" filterable clearable :placeholder="t('railApDesign.association.choose', '选择未关联的发布点位')">
           <el-option v-for="item in candidates" :key="item.point.id" :value="item.point.id"
@@ -168,6 +202,14 @@ const priorDesignLabel = computed(() => {
         <ul><li v-for="(event, index) in association.history" :key="index">
           {{ t(`railApDesign.association.${event.action}`, labels[event.action]) }} · {{ event.created_at }}
           <div v-if="event.actor || event.reason">{{ [event.actor, event.reason].filter(Boolean).join(' · ') }}</div>
+          <div v-if="event.before_design_snapshot?.direction !== event.design_snapshot?.direction">
+            方向 · {{ event.before_design_snapshot?.direction ? directionNames[event.before_design_snapshot.direction] : '—' }}
+            → {{ event.design_snapshot?.direction ? directionNames[event.design_snapshot.direction] : '—' }}
+          </div>
+          <div v-if="event.design_snapshot?.interval_migration">
+            区间身份迁移 · {{ event.design_snapshot.interval_migration.from_uid }} → {{ event.design_snapshot.interval_migration.to_uid }}
+            · {{ event.design_snapshot.interval_migration.evidence }}
+          </div>
           <div>{{ [event.before?.ap_uuid, event.before?.point_id].filter(Boolean).join(' / ') || '—' }}
             → {{ [event.after?.ap_uuid, event.after?.point_id, event.after?.status].filter(Boolean).join(' / ') || '—' }}</div>
         </li></ul>
@@ -182,4 +224,6 @@ const priorDesignLabel = computed(() => {
 .design-association-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
 .design-association-actions :deep(.el-button) { margin: 0; }
 .design-association li { margin: 8px 0; }
+.association-diff { width: 100%; text-align: left; table-layout: fixed; }
+.association-diff td, .association-diff th { padding: 4px; vertical-align: top; overflow-wrap: anywhere; }
 </style>

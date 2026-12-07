@@ -273,8 +273,42 @@ def test_design_publication_and_manually_audited_association(storage):
     assert repo.association_history("ap-1") == manual
     assert repo.association_history("ap-2").current is None
 
-    original_interval = {(version_id, point_id): {"formal_interval_uid": "same", "formal_interval_name": "旧区间名称"}}
-    renamed_interval = {(version_id, point_id): {"formal_interval_uid": "same", "formal_interval_name": "新区间名称"}}
+    original = {(version_id, point_id): {
+        "formal_interval_uid": "before", "formal_interval_name": "原", "formal_endpoint_uids": ["org-a", "org-b"],
+    }}
+    migrated = {(version_id, point_id): {
+        "formal_interval_uid": "after", "formal_interval_name": "新", "formal_endpoint_uids": ["org-a", "org-b"],
+    }}
+    change = link.model_copy(update={"action": "replace", "expected_association_id": manual.current.id})
+    manual = repo.change_associations([("ap-1", change)], formal_intervals=original)[0]
+    change = change.model_copy(update={"expected_association_id": manual.current.id})
+    changed_endpoints = {(version_id, point_id): {
+        **original[(version_id, point_id)], "formal_endpoint_uids": ["org-a", "org-c"],
+    }}
+    with pytest.raises(ApDesignError) as endpoints_changed:
+        repo.change_associations([("ap-1", change)], formal_intervals=changed_endpoints)
+    assert endpoints_changed.value.code == "AP_DESIGN_INTERVAL_ENDPOINTS_CHANGED"
+    assert repo.association_history("ap-1") == manual
+    with pytest.raises(ApDesignError) as migration_required:
+        repo.change_associations([("ap-1", change)], formal_intervals=migrated)
+    assert migration_required.value.code == "AP_DESIGN_INTERVAL_MIGRATION_REQUIRED"
+    confirmed = change.model_copy(update={
+        "migration_from_uid": "before", "migration_to_uid": "after", "migration_evidence": "验收换号证明", "reason": "换号",
+    })
+    with pytest.raises(ApDesignError):
+        repo.change_associations([("ap-1", confirmed), ("ap-2", link)], formal_intervals=migrated)
+    assert repo.association_history("ap-1") == manual
+    with pytest.raises(ApDesignError):
+        repo.change_associations([("ap-1", confirmed)], formal_intervals={})
+    manual = repo.change_associations([("ap-1", confirmed)], formal_intervals=migrated)[0]
+    assert manual.history[0].before_design_snapshot["formal_interval_uid"] == "before"
+    assert manual.history[0].design_snapshot["interval_migration"]["to_uid"] == "after"
+    assert manual.history[0].design_snapshot["interval_migration"]["evidence"] == "验收换号证明"
+    with pytest.raises(ApDesignError, match="已变更"):
+        repo.change_associations([("ap-1", confirmed)], formal_intervals=migrated)
+
+    original_interval = {(version_id, point_id): {"formal_interval_uid": "after", "formal_interval_name": "旧区间名称"}}
+    renamed_interval = {(version_id, point_id): {"formal_interval_uid": "after", "formal_interval_name": "新区间名称"}}
     refresh = link.model_copy(update={"action": "replace", "expected_association_id": manual.current.id})
     manual = repo.change_associations([("ap-1", refresh)], formal_intervals=original_interval)[0]
     refresh = refresh.model_copy(update={"expected_association_id": manual.current.id})
@@ -335,7 +369,7 @@ def test_design_publication_and_manually_audited_association(storage):
         expected_published_version_id=next_id, expected_association_id=flagged.current.id,
     ))
     assert replacement.current.point_id == other_id and not replacement.current.review_required
-    assert [event.action for event in replacement.history] == ["replace", "replace", "replace", "replace", "replace", "link"]
+    assert [event.action for event in replacement.history] == ["replace"] * 7 + ["link"]
     with closing(database.connect()) as conn, conn:
         conn.execute("DELETE FROM ac_fit_ap_resources WHERE ap_uuid='ap-1'")
         conn.execute("DELETE FROM ap_entities WHERE ap_uuid='ap-1'")
