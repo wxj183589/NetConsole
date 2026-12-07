@@ -751,12 +751,14 @@ class ApDesignRepository:
     def change_association(self, ap_uuid: str, request: DesignAssociationRequest) -> DesignAssociationHistory:
         return self.change_associations([(ap_uuid, request)])[0]
 
-    def change_associations(self, requests: list[tuple[str, DesignAssociationRequest]]) -> list[DesignAssociationHistory]:
+    def change_associations(
+        self, requests: list[tuple[str, DesignAssociationRequest]], *, formal_intervals: dict | None = None,
+    ) -> list[DesignAssociationHistory]:
         with self._transaction(write=True) as conn:
-            return [self._change_association(conn, ap_uuid, request) for ap_uuid, request in requests]
+            return [self._change_association(conn, ap_uuid, request, formal_intervals or {}) for ap_uuid, request in requests]
 
     def _change_association(
-        self, conn: sqlite3.Connection, ap_uuid: str, request: DesignAssociationRequest,
+        self, conn: sqlite3.Connection, ap_uuid: str, request: DesignAssociationRequest, formal_intervals: dict,
     ) -> DesignAssociationHistory:
         if not _connection_has_schema(conn):
             raise ApDesignError("AP_DESIGN_NO_PUBLISHED_VERSION", "请先发布设计版本")
@@ -772,6 +774,7 @@ class ApDesignRepository:
         if request.expected_replaced_association_id and (request.action != "link" or not request.reason.strip()):
             raise ApDesignError("AP_DESIGN_REPLACEMENT_INVALID", "更换实际 AP 需要选择未关联设备并填写原因", 422)
         version_id = ""
+        interval = {}
         if request.action in {"link", "replace"}:
             if not conn.execute(
                 "SELECT 1 FROM ap_entities e WHERE e.ap_uuid = ? AND EXISTS "
@@ -796,9 +799,13 @@ class ApDesignRepository:
                 stations, counts = _station_map(published["version_data"])
                 owner = stations.get(point.get("owner_station_id") or point.get("station_id"), {})
                 if _org_uid(owner, counts) != request.station_uid:
-                    raise ApDesignError("AP_DESIGN_WRONG_STATION", "发布设计点位的归属站与实际 AP 车站不一致")
+                    raise ApDesignError("AP_DESIGN_WRONG_STATION", f"{point['code']} 的归属站与实际 AP {ap_uuid} 不一致")
+            interval = formal_intervals.get((version_id, request.point_id), {})
             if before and before.point_id == request.point_id and before.version_id == version_id and not before.review_required:
-                return _association_history(conn, ap_uuid)
+                history = _association_history(conn, ap_uuid)
+                snapshot = next((event.design_snapshot for event in history.history if event.after and event.after.id == before.id), None)
+                if all((snapshot or {}).get(key) == value for key, value in interval.items()):
+                    return history
             occupied = conn.execute(
                 f"SELECT {_LINK_COLUMNS} FROM rail_ap_design_association WHERE point_id = ? AND status = 'active'",
                 (request.point_id,),
@@ -835,7 +842,11 @@ class ApDesignRepository:
         action = "replace" if replaced else request.action
         audit_after = after.model_dump() if after else {}
         prior_design = None
+        prior_interval = {}
         if previous:
+            history = _association_history(conn, previous.ap_uuid)
+            stored = next((event.design_snapshot for event in history.history if event.after and event.after.id == previous.id), None)
+            prior_interval = {key: stored[key] for key in ("formal_interval_uid", "formal_interval_name") if stored and key in stored}
             saved = conn.execute(
                 "SELECT data_json FROM rail_ap_design_point WHERE version_id = ? AND point_id = ?",
                 (previous.version_id, previous.point_id),
@@ -849,9 +860,9 @@ class ApDesignRepository:
         audit_after["_audit"] = {
             "actor": "desktop-session", "reason": request.reason.strip(),
             "design_snapshot": {
-                key: design.get(key) for key in snapshot_fields
+                **{key: design.get(key) for key in snapshot_fields}, **(interval if version_id else prior_interval),
             } if design else None,
-            "before_design_snapshot": {key: prior_design.get(key) for key in snapshot_fields} if prior_design else None,
+            "before_design_snapshot": {**{key: prior_design.get(key) for key in snapshot_fields}, **prior_interval} if prior_design else None,
         }
         event = (action, previous.model_dump_json() if previous else None,
                  json.dumps(audit_after, ensure_ascii=False), now)

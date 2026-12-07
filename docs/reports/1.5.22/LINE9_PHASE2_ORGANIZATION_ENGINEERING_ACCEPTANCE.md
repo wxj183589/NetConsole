@@ -26,3 +26,5 @@
 - 真实 Electron 1920×1080 与 2560×1440 各通过观音塘站综合、设备和复用 CAD 的区间视图，只读 API 同时验证 490/420/20。截图清单在 Workspace reports/tests/line9-phase2-electron.json。
 - 927 的 30 台真实样本及两条既有上行关系属于开发样本，未在该隔离库复制或执行实机写入。关联、解除、同步、再次关联、历史及批量操作尚需真实 Electron 可写隔离验收。字段差异预览现覆盖旧记录可取得的编号、方向、里程；正式区间旧名称差异仍待补。
 - PRODUCTION_DATA_MODIFIED=0，DATABASES_REMOVED=0。真实开发业务库写入 0。
+
+Phase 2.9 已完成真实 Electron 在隔离库的单台、换机、解除、再次关联、批量事务、并发回滚、显式同步与重启验收。数据证据及未覆盖的工程场景见 [Phase 2.9 写入验收](./LINE9_PHASE2_9_ELECTRON_WRITE_ACCEPTANCE.md)。

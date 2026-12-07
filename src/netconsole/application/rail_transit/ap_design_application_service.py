@@ -166,12 +166,13 @@ class RailApDesignApplicationService:
 
     def change_station_associations(
         self, site_id: str, station_uid: str, requests: list[tuple[str, DesignAssociationRequest]],
-        actual_ap_ids: Collection[str],
+        actual_ap_ids: Collection[str], formal_intervals: dict | None = None,
     ):
         identities = [ap_uuid for ap_uuid, _ in requests]
         if len(set(identities)) != len(identities):
             raise ApDesignError("AP_DESIGN_DUPLICATE_ACTUAL", "同一批次存在重复实际 AP", 422)
         if not set(identities) <= set(actual_ap_ids):
-            raise ApDesignError("AP_DESIGN_WRONG_STATION", "实际 AP 未在当前车站通过精确 LLDP 确认", 409)
+            invalid = "、".join(sorted(set(identities) - set(actual_ap_ids)))
+            raise ApDesignError("AP_DESIGN_WRONG_STATION", f"实际 AP 未在当前车站通过精确 LLDP 确认：{invalid}", 409)
         scoped = [(ap_uuid, item.model_copy(update={"station_uid": station_uid})) for ap_uuid, item in requests]
-        return self._repository(site_id, write=True).change_associations(scoped)
+        return self._repository(site_id, write=True).change_associations(scoped, formal_intervals=formal_intervals)

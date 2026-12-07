@@ -31,8 +31,12 @@ export interface PublishedDesignPoint {
 export interface DesignAssociationHistory {
   current: DesignAssociation | null
   history: { action: DesignAssociationAction; before: DesignAssociation | null; after: DesignAssociation | null;
-    created_at: string; actor: string; reason: string; design_snapshot?: Partial<RailDesignPoint> | null;
+    created_at: string; actor: string; reason: string; design_snapshot?: DesignAssociationSnapshot | null;
     before_design_snapshot?: Partial<RailDesignPoint> | null }[]
+}
+export interface DesignAssociationSnapshot extends Partial<RailDesignPoint> {
+  formal_interval_uid?: string
+  formal_interval_name?: string
 }
 
 const root = '/api/rail-transit/ap-design'

@@ -310,10 +310,22 @@ def _change_station_associations(request, site_id, station_uid, items):
         station = service.station_workspace(site_id, station_uid)
     except RelationshipApplicationError as error:
         raise DesignApplicationError(error.code, str(error), 409) from error
-    return _service(request).change_station_associations(site_id, station_uid, items, {
+    design_service = _service(request)
+    target_ids = {item.point_id for _, item in items if item.action in {"link", "replace"}}
+    intervals = {}
+    if target_ids:
+        labels = _interval_labels(request, site_id)
+        for design in design_service.published_points(site_id, station_uid).items:
+            if design.point["id"] in target_ids:
+                section = labels.published_formal_section(design)
+                intervals[(design.version_id, design.point["id"])] = {
+                    "formal_interval_uid": section.interval_uid if section else "",
+                    "formal_interval_name": section.name if section else "",
+                }
+    return design_service.change_station_associations(site_id, station_uid, items, {
         ap.ap_uuid for ap in station.aps if ap.ap_uuid and ap.recognition_status == "identified"
         and ap.physical_station_uid == station_uid and ap.station_affiliation_status == "confirmed"
-    })
+    }, intervals)
 
 
 @router.post("/association-batches", response_model=list[DesignAssociationHistory], dependencies=_write)

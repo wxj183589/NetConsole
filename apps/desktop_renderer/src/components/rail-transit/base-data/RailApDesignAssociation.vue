@@ -23,6 +23,20 @@ const busy = ref(false)
 const current = computed(() => association.value?.current || null)
 const currentDesign = computed(() => points.value.find(item => item.point.id === current.value?.point_id))
 const currentPoint = computed(() => currentDesign.value?.point)
+const priorDesign = computed(() => association.value?.history.find(event => event.after?.id === current.value?.id)?.design_snapshot)
+const intervalChange = computed(() => {
+  const prior = priorDesign.value
+  const next = currentDesign.value
+  if (!prior || !next) return
+  const oldUid = prior.formal_interval_uid
+  const newUid = next.formal_interval_uid || ''
+  const oldName = prior.formal_interval_name
+  const newName = next.formal_section_name || ''
+  if (!current.value?.review_required && (oldName === undefined || (oldName === newName && oldUid === newUid))) return
+  return { oldUid, newUid, oldName, newName, kind: oldUid === undefined ? '旧区间身份未留存'
+    : oldUid !== newUid ? '区间身份变化' : oldName === undefined ? '旧区间名称未留存'
+    : oldName !== newName ? '同一物理区间名称变化' : '区间未变化' }
+})
 const pointName = computed(() => currentPoint.value?.code
   || (current.value ? t('railApDesign.association.pointPending', '已关联点位待确认') : ''))
 const actualChainage = computed(() => formatRailActualChainage(props.ap.mileage))
@@ -106,8 +120,9 @@ async function submit(action: DesignAssociationAction, sync = false): Promise<vo
   }
 }
 const priorDesignLabel = computed(() => {
-  const snapshot = association.value?.history.find(event => event.after?.id === current.value?.id)?.design_snapshot
+  const snapshot = priorDesign.value
   return snapshot ? [snapshot.code, { up: '上行', down: '下行', not_applicable: '不适用' }[snapshot.direction || 'not_applicable'],
+    snapshot.formal_interval_name || '原正式区间名称未留存',
     snapshot.mileage_m == null ? '' : `${snapshot.mileage_m} m`].filter(Boolean).join(' · ') : '旧版本工程属性待查询'
 })
 </script>
@@ -125,7 +140,15 @@ const priorDesignLabel = computed(() => {
         {{ t('rail_ap_design.距上个 AP（m）', '距上个 AP（m）') }} {{ displayPreviousApDistance(currentPoint) }}
       </p>
       <p v-if="current?.review_required" role="status">{{ t('railApDesign.association.review', '设计版本变更，关联待复核') }}</p>
-      <el-button v-if="writable && current?.review_required && currentDesign?.owner_station_uid === stationUid"
+      <details v-if="intervalChange">
+        <summary>正式区间差异 · {{ intervalChange.kind }}</summary>
+        <dl>
+          <dt>原区间</dt><dd>{{ intervalChange.oldName || '历史未留存' }} · {{ intervalChange.oldUid || '—' }}</dd>
+          <dt>当前区间</dt><dd>{{ intervalChange.newName || '正式区间待配置' }} · {{ intervalChange.newUid || '—' }}</dd>
+          <dt>受影响范围</dt><dd>{{ ap.physical_station_name }} · {{ ap.ap_name }}（1 台）</dd>
+        </dl>
+      </details>
+      <el-button v-if="writable && (current?.review_required || intervalChange) && currentDesign?.owner_station_uid === stationUid"
         :disabled="busy" @click="submit('replace', true)">预览并同步当前设计</el-button>
       <template v-if="writable">
         <el-select v-model="selected" filterable clearable :placeholder="t('railApDesign.association.choose', '选择未关联的发布点位')">

@@ -273,6 +273,18 @@ def test_design_publication_and_manually_audited_association(storage):
     assert repo.association_history("ap-1") == manual
     assert repo.association_history("ap-2").current is None
 
+    original_interval = {(version_id, point_id): {"formal_interval_uid": "same", "formal_interval_name": "旧区间名称"}}
+    renamed_interval = {(version_id, point_id): {"formal_interval_uid": "same", "formal_interval_name": "新区间名称"}}
+    refresh = link.model_copy(update={"action": "replace", "expected_association_id": manual.current.id})
+    manual = repo.change_associations([("ap-1", refresh)], formal_intervals=original_interval)[0]
+    refresh = refresh.model_copy(update={"expected_association_id": manual.current.id})
+    manual = repo.change_associations([("ap-1", refresh)], formal_intervals=renamed_interval)[0]
+    assert manual.history[0].before_design_snapshot["formal_interval_name"] == "旧区间名称"
+    assert manual.history[0].design_snapshot["formal_interval_name"] == "新区间名称"
+    assert manual.history[0].before_design_snapshot["formal_interval_uid"] == manual.history[0].design_snapshot["formal_interval_uid"]
+    retry = refresh.model_copy(update={"expected_association_id": manual.current.id})
+    assert repo.change_associations([("ap-1", retry)], formal_intervals=renamed_interval)[0] == manual
+
     swap = link.model_copy(update={"expected_replaced_association_id": manual.current.id, "reason": "现场换机"})
     swapped = repo.change_association("ap-2", swap)
     assert swapped.current.ap_uuid == "ap-2"
@@ -323,7 +335,7 @@ def test_design_publication_and_manually_audited_association(storage):
         expected_published_version_id=next_id, expected_association_id=flagged.current.id,
     ))
     assert replacement.current.point_id == other_id and not replacement.current.review_required
-    assert [event.action for event in replacement.history] == ["replace", "replace", "replace", "link"]
+    assert [event.action for event in replacement.history] == ["replace", "replace", "replace", "replace", "replace", "link"]
     with closing(database.connect()) as conn, conn:
         conn.execute("DELETE FROM ac_fit_ap_resources WHERE ap_uuid='ap-1'")
         conn.execute("DELETE FROM ap_entities WHERE ap_uuid='ap-1'")
