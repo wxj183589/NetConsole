@@ -26,6 +26,12 @@ class ApIdentityRepository:
     def __init__(self, database: Database) -> None:
         self.database = database
 
+    @staticmethod
+    def clear_initialized_migration_state(connection: sqlite3.Connection) -> None:
+        """Remove default index rows from a newly initialized migration snapshot."""
+        connection.execute("DELETE FROM main.ap_identity_index_state")
+        connection.execute("DELETE FROM main.ap_identity_source_state")
+
     def rebuild_index(
         self,
         builder: Callable[..., ApIdentityIndexBuild],

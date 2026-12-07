@@ -15,6 +15,7 @@ from netconsole.core.database import Database
 from netconsole.core.device_credential_store import DEVICE_SECRET_STORAGE_FIELDS
 from netconsole.core.sqlite_utils import configure_sqlite_connection
 from netconsole.models.device_address import InvalidDeviceAddressError, normalize_ip_address
+from netconsole.repositories.ap_identity_repository import ApIdentityRepository
 
 
 _DESIGN = {
@@ -99,7 +100,7 @@ _INITIALIZED_RUNTIME_ROWS = (
     "device_interface_retention_meta", "device_lldp_retention_meta", "device_optical_retention_meta",
     "device_fact_retention_meta", "fit_ap_resource_retention_meta", "fit_ap_unauthenticated_retention_meta",
     "station_online_summary_retention_meta", "fit_ap_lldp_retention_meta", "optical_retention_meta",
-    "fit_ap_radio_retention_meta", "ap_identity_index_state", "ap_identity_source_state",
+    "fit_ap_radio_retention_meta",
 )
 _SITE_SCOPED = frozenset({
     "device_groups", "ap_extension_points", "ap_optical_treatment", "ap_optical_treatment_events",
@@ -453,6 +454,7 @@ def build_site_migration_database(source: Path, target: Path, *, site_id: str, p
         source_tables = {row[0] for row in conn.execute("SELECT name FROM frozen.sqlite_schema WHERE type='table'")}
         for table in _INITIALIZED_RUNTIME_ROWS:
             conn.execute(f'DELETE FROM main."{table}"')
+        ApIdentityRepository.clear_initialized_migration_state(conn)
         if source_tables & _DESIGN:
             if not _DESIGN <= source_tables:
                 raise ValueError("源局点 AP 设计表不完整")
