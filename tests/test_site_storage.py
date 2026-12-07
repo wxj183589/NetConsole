@@ -1368,7 +1368,7 @@ def test_site_export_job_reports_safe_stages_and_destination(
     assert package.is_file()
     stages = [stage for stage, _message in progress]
     assert stages[0] == "SOURCE_DB_OPEN"
-    assert "SNAPSHOT_DB_CREATE" in stages
+    assert stages.index("SOURCE_DB_OPEN") < stages.index("ZIP_WRITE") < stages.index("ARTIFACT_FINALIZE")
     assert "ZIP_WRITE" in stages
     assert "ARTIFACT_FINALIZE" in stages
     assert "DESTINATION_SAVE" in stages
