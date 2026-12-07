@@ -1029,11 +1029,19 @@ def test_site_package_sanitizes_credentials_and_has_checksums(tmp_path: Path) ->
 
 def test_lightweight_package_round_trips_device_inventory_without_credentials(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     paths = _paths(tmp_path)
     sites = SiteApplicationService(paths)
     sites.create_site("site-one", "一号线")
     secret = "Lightweight-Device-Password-123"
+    from netconsole.services.terminal_settings import TerminalSettingsService
+
+    TerminalSettingsService(paths).update_settings({"font_size": 18, "manual_log_recent_directory": "D:/machine-only"})
+    drawing_path = "files/rail_transit/design/fixture.dxf"
+    drawing = paths.site_dir("site-one") / drawing_path
+    drawing.parent.mkdir(parents=True, exist_ok=True)
+    drawing.write_bytes(b"0\nEOF\n")
     with sqlite3.connect(paths.site_db_path("site-one")) as connection:
         from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA
         from netconsole.core.sqlite_utils import configure_sqlite_connection
@@ -1061,7 +1069,13 @@ def test_lightweight_package_round_trips_device_inventory_without_credentials(
         connection.execute("INSERT INTO rail_ap_design_schema VALUES (1)")
         connection.execute("INSERT INTO rail_ap_design_project VALUES ('p', '工程', 'v1', '')")
         connection.execute("INSERT INTO rail_ap_design_version VALUES ('v1', 'p', 1, 'published', 1, '{}', '')")
-        connection.execute("INSERT INTO rail_ap_design_version VALUES ('v2', 'p', 2, 'draft', 1, '{}', '')")
+        connection.execute(
+            "INSERT INTO rail_ap_design_version VALUES ('v2', 'p', 2, 'draft', 1, ?, '')",
+            (json.dumps({"project_engineering": {"drawings": [
+                {"id": "cad-1", "reference": drawing_path},
+                {"id": "cad-2", "reference": "files/rail_transit/design/missing.pdf"},
+            ]}}),),
+        )
         connection.execute("INSERT INTO rail_ap_design_point_identity VALUES ('point', 'p')")
         connection.execute(
             "INSERT INTO rail_ap_design_point VALUES (?, 'point', 'p', 0, ?)",
@@ -1094,6 +1108,12 @@ def test_lightweight_package_round_trips_device_inventory_without_credentials(
         manifest_bytes = archive.read("manifest.json")
         manifest = json.loads(manifest_bytes)
         payload = archive.read("site/db/devices.db")
+        files = manifest["portable_files"]
+        workbook = next(item for item in files if item["kind"] == "trackside_workbook")
+        assert workbook["database_revision"] == manifest["trackside_snapshot"]["business_revision"]
+        assert hashlib.sha256(archive.read(workbook["path"])).hexdigest() == workbook["sha256"]
+        assert archive.read(f"site/{drawing_path}") == drawing.read_bytes()
+        assert next(item for item in files if item.get("attachment_id") == "cad-2")["status"] == "missing"
         assert secret.encode() not in payload
         with sqlite3.connect(":memory:") as snapshot:
             snapshot.deserialize(payload)
@@ -1125,9 +1145,72 @@ def test_lightweight_package_round_trips_device_inventory_without_credentials(
     inspected = packages.inspect_package(package)
     assert inspected["can_import"] is True
     assert inspected["package_profile"] == "lightweight"
+    for index, member in enumerate(("manifest.json", workbook["path"], f"site/{drawing_path}")):
+        tampered = tmp_path / f"changed-{index}.zip"
+        with zipfile.ZipFile(package) as source, zipfile.ZipFile(tampered, "w") as target:
+            for entry in source.namelist():
+                contents = source.read(entry)
+                target.writestr(entry, contents + (b"\n" if entry == member else b""))
+        with pytest.raises(SiteStorageError) as changed_error:
+            packages.inspect_package(tampered)
+        assert changed_error.value.code == "SITE_IMPORT_CHECKSUM_FAILED"
+
+    invalid_database = tmp_path / "orphan-reference.db"
+    invalid_database.write_bytes(payload)
+    with sqlite3.connect(invalid_database) as connection:
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute("UPDATE rail_infra_ac_service SET node_uid='missing-station'")
+    invalid_contents = invalid_database.read_bytes()
+    invalid_package = tmp_path / "orphan-reference.zip"
+    with zipfile.ZipFile(package) as source, zipfile.ZipFile(invalid_package, "w") as target:
+        altered_manifest = json.loads(source.read("manifest.json"))
+        member = "site/db/devices.db"
+        altered_manifest["checksums"][member] = hashlib.sha256(invalid_contents).hexdigest()
+        altered_manifest["file_sizes"][member] = len(invalid_contents)
+        altered_manifest_bytes = json.dumps(altered_manifest).encode("utf-8")
+        replacements = {
+            member: invalid_contents, "manifest.json": altered_manifest_bytes,
+            "manifest.sha256": hashlib.sha256(altered_manifest_bytes).hexdigest().encode("ascii"),
+            "checksums.json": json.dumps(altered_manifest["checksums"]).encode("utf-8"),
+        }
+        for entry in source.namelist():
+            contents = replacements[entry] if entry in replacements else source.read(entry)
+            target.writestr(entry, contents)
+    with pytest.raises(SiteStorageError) as orphan:
+        packages.inspect_package(invalid_package)
+    assert orphan.value.code == "SITE_IMPORT_INVALID_PACKAGE"
 
     target_paths = _paths(tmp_path / "target")
+    target_terminal = TerminalSettingsService(target_paths)
+    target_terminal.update_settings({"font_size": 12})
     target_sites = SiteApplicationService(target_paths)
+    target_packages = SitePackageService(target_paths, target_sites)
+    from netconsole.services.job_center.job_context import BackgroundTaskCancelled
+
+    cancel_checks = iter((False, True))
+
+    def cancel_during_extraction():
+        if next(cancel_checks):
+            raise BackgroundTaskCancelled("fixture cancellation")
+
+    with pytest.raises(BackgroundTaskCancelled):
+        target_packages.import_site(package, site_id="restored-site", check_cancel=cancel_during_extraction)
+    assert not target_paths.site_dir("restored-site").exists()
+    assert not list((target_paths.temp_dir / "site-import-staging").glob("*"))
+    open_path = Path.open
+
+    def fail_attachment_write(path, mode="r", *args, **kwargs):
+        if path.name == drawing.name and "site-import-staging" in path.parts and "w" in mode:
+            raise PermissionError("fixture cannot stage the attachment")
+        return open_path(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", fail_attachment_write)
+        with pytest.raises(SiteStorageError) as failed_copy:
+            target_packages.import_site(package, site_id="restored-site")
+    assert failed_copy.value.code == "SITE_IMPORT_STAGE_IO_FAILED"
+    assert not target_paths.site_dir("restored-site").exists()
+    assert not list((target_paths.temp_dir / "site-import-staging").glob("*"))
     imported = SitePackageService(target_paths, target_sites).import_site(
         package,
         site_id="restored-site",
@@ -1139,6 +1222,19 @@ def test_lightweight_package_round_trips_device_inventory_without_credentials(
     assert imported["package_type"] == "lightweight"
     assert restored is not None
     assert restored.ssh_password is None
+    target_root = target_paths.site_dir("restored-site")
+    assert (target_root / drawing_path).read_bytes() == drawing.read_bytes()
+    assert target_terminal.settings()["font_size"] == 12
+    profile = json.loads((target_root / "files/terminal/migration-display-profile.json").read_text(encoding="utf-8"))
+    assert profile["font_size"] == 18
+    assert "manual_log_recent_directory" not in profile
+    from openpyxl import load_workbook
+
+    restored_book = load_workbook(target_root / workbook["path"].removeprefix("site/"), read_only=True)
+    try:
+        assert len(restored_book.sheetnames) >= 2
+    finally:
+        restored_book.close()
     with sqlite3.connect(target_paths.site_db_path("restored-site")) as connection:
         assert connection.execute("SELECT id, site_id, name FROM device_groups WHERE id=42").fetchone() == (42, "restored-site", "无线设备")
         assert connection.execute("SELECT official_name FROM rail_infra_node").fetchone() == ("正式站名",)
@@ -1161,6 +1257,13 @@ def test_lightweight_package_round_trips_device_inventory_without_credentials(
     assert preview["can_import"]
     assert preview["engineering_merge"]["inserts"] == 0
     assert restored_packages.import_site(other_package, site_id="restored-site")["engineering_merge"]["updates"] == 0
+
+    drawing.write_bytes(b"0\nUPDATED\n0\nEOF\n")
+    changed = tmp_path / "drawing-changed.zip"
+    packages.export_site("site-one", changed, package_type="lightweight")
+    changed_preview = restored_packages.inspect_package(changed, target_site_id="restored-site")
+    assert not changed_preview["can_import"]
+    assert "图纸" in changed_preview["engineering_conflict_reason"]
 
 
 def test_engineering_package_previews_version_and_rolls_back_stale_confirmation(tmp_path: Path) -> None:
@@ -1203,6 +1306,11 @@ def test_engineering_package_previews_version_and_rolls_back_stale_confirmation(
     with pytest.raises(SiteStorageError, match="预览后的目标"):
         target.import_site(new, site_id="source-site", engineering_preview_token="stale")
     with sqlite3.connect(target_paths.site_db_path("source-site")) as conn:
+        assert conn.execute("SELECT published_version_id FROM rail_ap_design_project").fetchone() == ("v1",)
+        conn.execute("BEGIN IMMEDIATE")
+        with pytest.raises(SiteStorageError) as locked:
+            target.import_site(new, site_id="source-site", engineering_preview_token=preview["preview_token"])
+        assert locked.value.code == "SITE_IMPORT_DATABASE_LOCKED"
         assert conn.execute("SELECT published_version_id FROM rail_ap_design_project").fetchone() == ("v1",)
     target.import_site(new, site_id="source-site", engineering_preview_token=preview["preview_token"])
     with sqlite3.connect(target_paths.site_db_path("source-site")) as conn:

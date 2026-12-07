@@ -199,6 +199,7 @@ export interface SitePackageInspection {
   can_import: boolean
   app_version?: string
   included_domains?: string[]
+  portable_files?: { kind: 'drawing' | 'trackside_workbook' | 'terminal_display'; status: 'included' | 'missing' | 'external'; file_name?: string; row_count?: number }[]
   trackside_snapshot?: { snapshot_id: string; business_revision: string; generated_at: string; content_sha256: string; source_site_id: string }
   legacy_lightweight_credentials_excluded?: boolean
   lightweight_missing_domains?: string[]

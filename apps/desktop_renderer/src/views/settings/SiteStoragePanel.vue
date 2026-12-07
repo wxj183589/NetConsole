@@ -37,6 +37,14 @@ const importInspection = ref<SitePackageInspection | null>(null)
 const importPackagePath = ref('')
 const importMode = ref<'new' | 'replace' | 'merge'>('new')
 const engineeringMerge = computed(() => [2, 3].includes(importInspection.value?.ap_design_engineering?.schema_version ?? 0))
+const migrationDomainNames: Record<string, string> = {
+  device_archive: '设备档案',
+  table_preferences: '表格设置',
+  rail_base: '轨道交通基础资料',
+  organization: '组织结构',
+  ap_design: 'AP 布点设计',
+  trackside_projection: '轨旁 AP 业务',
+}
 const importSiteId = ref('')
 const importDisplayName = ref('')
 const importTargetSiteId = ref('')
@@ -1099,8 +1107,9 @@ function displayValue(value: unknown): string { if (value === null || value === 
         <el-alert v-if="importInspection.legacy_lightweight_credentials_excluded" title="旧版轻量包含有凭据，导入时会清除设备凭据。" type="warning" :closable="false" show-icon />
         <el-alert v-if="importInspection.lightweight_missing_domains?.length" title="旧版轻量包缺少完整的组织结构与 AP 布点设计数据。" type="warning" :closable="false" show-icon />
         <el-alert v-if="importInspection.package_type === 'full_migration' && importInspection.contains_credentials" title="完整迁移包包含设备用户名和密码，请妥善保管。" type="warning" :closable="false" show-icon />
-        <el-alert v-else-if="engineeringMerge" title="工程包包含设计依赖和关联引用。缺少实际设备的引用需待匹配。" type="info" :closable="false" show-icon />
-        <el-alert v-else-if="importInspection.package_type === 'lightweight'" title="此旧版轻量包包含设备凭据。" type="warning" :closable="false" show-icon />
+        <el-alert v-else-if="engineeringMerge" title="工程包已排除设备凭据和 WPS 连接配置。缺少实际设备的引用需待匹配。" type="info" :closable="false" show-icon />
+        <el-alert v-else-if="importInspection.package_type === 'lightweight' && importInspection.contains_credentials" title="此旧版轻量包包含设备凭据。" type="warning" :closable="false" show-icon />
+        <el-alert v-else-if="importInspection.package_type === 'lightweight' && !importInspection.contains_credentials" title="轻量包已排除设备凭据和 WPS 连接配置。" type="info" :closable="false" show-icon />
         <el-alert v-else-if="importInspection.credential_reentry_count > 0" title="该数据包不包含设备凭据，导入后需要重新录入。" type="warning" :closable="false" show-icon />
 
         <div v-if="importInspection.ap_design_engineering" class="preflight-grid">
@@ -1112,7 +1121,23 @@ function displayValue(value: unknown): string { if (value === null || value === 
         </div>
         <el-alert v-if="importInspection.engineering_conflict_reason" type="error" :title="importInspection.engineering_conflict_reason" :closable="false" />
         <p v-if="importInspection.app_version">来源版本 {{ importInspection.app_version }}</p>
+        <p v-if="importInspection.included_domains?.length">
+          {{ importInspection.included_domains.map((domain) => migrationDomainNames[domain] || domain).join(' · ') }}
+        </p>
         <p v-if="importInspection.trackside_snapshot">轨旁 AP 快照 · {{ importInspection.trackside_snapshot.generated_at }} · 已校验</p>
+        <ul v-if="importInspection.portable_files?.length" class="portable-file-list">
+          <li v-for="(file, index) in importInspection.portable_files" :key="index">
+            <template v-if="file.kind === 'trackside_workbook'">轨旁 AP 工作簿 · {{ file.row_count ?? 0 }} 条</template>
+            <template v-else-if="file.kind === 'terminal_display'">终端显示配置 · 保存为局点参考文件</template>
+            <template v-else>{{ file.file_name || '外部图纸引用' }} · {{ ({ included: '随包迁移', missing: '源文件缺失', external: '需重新配置' })[file.status] }}</template>
+          </li>
+        </ul>
+        <div v-if="importInspection.engineering_merge" class="preflight-grid">
+          <span><strong>{{ importInspection.engineering_merge.inserts }}</strong> 新增</span>
+          <span><strong>{{ importInspection.engineering_merge.updates }}</strong> 更新</span>
+          <span><strong>{{ importInspection.engineering_merge.conflicts.length }}</strong> 冲突</span>
+          <span><strong>{{ importInspection.engineering_merge.unmatched_ap_refs.length }}</strong> 待匹配设备</span>
+        </div>
         <ul v-if="importInspection.engineering_merge?.conflicts.length">
           <li v-for="(reason, index) in importInspection.engineering_merge.conflicts" :key="index">{{ reason }}</li>
         </ul>
@@ -1198,6 +1223,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
 </template>
 
 <style scoped>
+.portable-file-list{overflow-wrap:anywhere}
 .site-batch-toolbar{display:flex;align-items:center;gap:14px;margin:10px 0;color:var(--el-text-color-secondary);font-size:12px}
 .site-batch-toolbar .el-checkbox{flex:none}
 .site-item>.el-checkbox{flex:none;align-self:flex-start;margin-top:6px}

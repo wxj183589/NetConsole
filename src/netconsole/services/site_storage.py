@@ -12,7 +12,7 @@ import tempfile
 import time
 import uuid
 import zipfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import wraps
@@ -41,6 +41,7 @@ from netconsole.models.task_snapshot import TaskSnapshot
 from netconsole.models.task_state import TaskState
 from netconsole.repositories.device_group_repository import DeviceGroupRepository
 from netconsole.services.ap_identity import ApIdentityQueryService
+from netconsole.services.job_center.job_context import BackgroundTaskCancelled
 from netconsole.services.job_center.task_result_rollout import (
     TaskResultRolloutService,
 )
@@ -2142,6 +2143,12 @@ class SitePackageService:
                 preferences = _portable_table_preferences(table_preferences)
                 _atomic_json(root / _LIGHTWEIGHT_TABLE_PREFERENCES, preferences)
                 snapshot = engineering.pop("trackside_snapshot")
+                portable_files = _stage_lightweight_business_files(
+                    root, site.root_path, site.site_id, site.display_name, metadata,
+                    snapshot, check_cancel=check_cancel,
+                )
+                if terminal_profile := _stage_lightweight_terminal_profile(self.paths, root):
+                    portable_files.append(terminal_profile)
                 manifest_files = {
                     item.relative_to(root).as_posix(): _sha256(item)
                     for item in root.rglob("*")
@@ -2155,6 +2162,8 @@ class SitePackageService:
                     "package_type": LIGHTWEIGHT,
                     "ap_design_engineering": engineering,
                     "trackside_snapshot": snapshot,
+                    "portable_files": portable_files,
+                    "manifest_integrity": "sha256-sidecar-v1",
                     "included_domains": ["device_archive", "table_preferences", "rail_base", "organization", "ap_design", "trackside_projection"],
                     "excluded_domains": ["raw_collection", "task_history", "config_backup_history", "runtime_cache", "credentials", "wps"],
                     "integrity_status": "verified",
@@ -2185,6 +2194,7 @@ class SitePackageService:
                     "encrypted": False,
                 }
                 _atomic_json(root / "manifest.json", manifest)
+                (root / "manifest.sha256").write_bytes((_sha256(root / "manifest.json") + "\n").encode("ascii"))
                 _atomic_json(root / "checksums.json", manifest_files)
                 (root / "README.txt").write_text(
                     "NetConsole 局点轻量迁移包。包含设备档案、轨道工程及轨旁 AP 业务数据。\n",
@@ -2248,7 +2258,8 @@ class SitePackageService:
                             "SITE_IMPORT_INVALID_PACKAGE", "局点包解压总大小超限"
                         )
                 try:
-                    manifest = json.loads(archive.read("manifest.json"))
+                    manifest_bytes = archive.read("manifest.json")
+                    manifest = json.loads(manifest_bytes)
                 except (KeyError, json.JSONDecodeError) as exc:
                     raise SiteStorageError(
                         "SITE_IMPORT_INVALID_PACKAGE", "局点包缺少有效 manifest"
@@ -2257,6 +2268,12 @@ class SitePackageService:
                     raise SiteStorageError(
                         "SITE_IMPORT_INVALID_PACKAGE", "局点包 manifest 格式无效"
                     )
+                if manifest.get("manifest_integrity") or "manifest.sha256" in archive.namelist():
+                    if (manifest.get("manifest_integrity") != "sha256-sidecar-v1"
+                            or "manifest.sha256" not in archive.namelist()
+                            or archive.getinfo("manifest.sha256").file_size > 65
+                            or archive.read("manifest.sha256").strip() != hashlib.sha256(manifest_bytes).hexdigest().encode("ascii")):
+                        raise SiteStorageError("SITE_IMPORT_CHECKSUM_FAILED", "局点包清单发生变化")
                 if manifest.get("format") == "netconsole-lightweight-package":
                     return self._inspect_lightweight_package(
                         archive,
@@ -2381,6 +2398,8 @@ class SitePackageService:
                         raise SiteStorageError(
                             "SITE_IMPORT_CHECKSUM_FAILED", "局点包完整性校验失败"
                         )
+                if engineering_lightweight and _TERMINAL_PROFILE in checksums:
+                    _validate_lightweight_terminal_profile(archive)
                 if engineering_lightweight and engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION:
                     from netconsole.services.lightweight_site_database import validate_migration_database
 
@@ -2391,9 +2410,10 @@ class SitePackageService:
                             with archive.open("site/db/devices.db") as src, candidate.open("wb") as dst:
                                 shutil.copyfileobj(src, dst)
                             validate_migration_database(candidate, manifest)
+                            _validate_lightweight_asset_references(candidate, manifest)
                         if manifest.get("file_sizes") != {name: archive.getinfo(name).file_size for name in checksums}:
                             raise ValueError("文件大小与清单不一致")
-                    except (ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+                    except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
                         raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包白名单、快照或数据完整性校验失败") from exc
                 table_preferences: dict[str, object] = {}
                 if manifest.get("table_preferences_path") == _LIGHTWEIGHT_TABLE_PREFERENCES:
@@ -2445,6 +2465,7 @@ class SitePackageService:
                     "app_version": str(manifest.get("app_version") or ""),
                     "included_domains": manifest.get("included_domains", []),
                     "trackside_snapshot": manifest.get("trackside_snapshot"),
+                    "portable_files": manifest.get("portable_files", []),
                 }
                 if (plain_lightweight or engineering_lightweight) and "ap_design_engineering" in manifest:
                     engineering = manifest["ap_design_engineering"]
@@ -2461,6 +2482,11 @@ class SitePackageService:
                             elif engineering_lightweight:
                                 from netconsole.services.lightweight_site_database import merge_engineering
 
+                                try:
+                                    _check_existing_lightweight_business_files(target, manifest)
+                                except SiteStorageError as exc:
+                                    public.update(can_import=False, conflict_count=1, engineering_conflict_reason=str(exc))
+                                    return public
                                 with tempfile.TemporaryDirectory(prefix="engineering-preview-", dir=self.paths.temp_dir) as temporary:
                                     incoming = Path(temporary) / "engineering.db"
                                     with archive.open("site/db/devices.db") as src, incoming.open("wb") as dst:
@@ -2523,7 +2549,7 @@ class SitePackageService:
                     "SITE_IMPORT_INVALID_PACKAGE", "轻量包缺少可恢复核心文件"
                 )
 
-        structural = {"manifest.json", "checksums.json", "README.txt"}
+        structural = {"manifest.json", "checksums.json", "README.txt", "manifest.sha256"}
         optional_payload = {_LIGHTWEIGHT_TABLE_PREFERENCES}
         payload_names = names - structural
         allowed_prefixes = ("site/", *(_LIGHTWEIGHT_COMPONENT_PREFIXES.values()))
@@ -2583,6 +2609,7 @@ class SitePackageService:
         }
         if _LIGHTWEIGHT_TABLE_PREFERENCES in payload_names:
             expected_payload_names.add(_LIGHTWEIGHT_TABLE_PREFERENCES)
+        expected_payload_names.update(_validated_lightweight_business_paths(manifest, checksums))
         if payload_names != expected_payload_names:
             raise SiteStorageError(
                 "SITE_IMPORT_INVALID_PACKAGE", "轻量包包含未声明的文件"
@@ -2704,6 +2731,7 @@ class SitePackageService:
         conflict_resolutions: list[dict[str, object]] | None = None,
         authorization_token: str = "",
         engineering_preview_token: str = "",
+        check_cancel: Callable[[], None] | None = None,
     ) -> dict[str, object]:
         try:
             require_site_operation(
@@ -2757,15 +2785,19 @@ class SitePackageService:
         staging = self.paths.temp_dir / "site-import-staging" / uuid.uuid4().hex
         with storage_lock(self.paths, "site-import"):
             try:
+                if check_cancel and package_type == LIGHTWEIGHT:
+                    check_cancel()
                 staging.mkdir(parents=True)
                 if package_type == LIGHTWEIGHT:
-                    _extract_verified_lightweight_payload(Path(package).resolve(), staging, manifest)
+                    _extract_verified_lightweight_payload(Path(package).resolve(), staging, manifest, check_cancel=check_cancel)
                 else:
                     _extract_outer_package(Path(package).resolve(), staging)
                 imported_root = staging / "site"
                 imported_database = imported_root / "db" / "devices.db"
                 reentry_count = 0
                 engineering = info.get("ap_design_engineering") or {}
+                if check_cancel and package_type == LIGHTWEIGHT:
+                    check_cancel()
                 if engineering.get("schema_version") in (2, MIGRATION_SCHEMA_VERSION):
                     from netconsole.services.lightweight_site_database import merge_engineering
 
@@ -2773,6 +2805,7 @@ class SitePackageService:
                         metadata = self.sites.manager.load_site_metadata(target.name)
                         if metadata.get("site_uuid") != info["site_uuid"]:
                             raise SiteStorageError("SITE_IMPORT_CONFLICT", "目标局点稳定 ID 与迁移包不一致")
+                        _check_existing_lightweight_business_files(target, manifest)
                         inspected_merge = info.get("engineering_merge", {})
                         if not engineering_preview_token and (inspected_merge.get("inserts") or inspected_merge.get("updates")):
                             raise SiteStorageError("SITE_IMPORT_CONFLICT", "请先预览并确认工程资料变更")
@@ -2854,6 +2887,8 @@ class SitePackageService:
                     gc.collect()
                 _quick_check_site(imported_root)
                 _finalize_site_databases(imported_root)
+                if check_cancel and package_type == LIGHTWEIGHT:
+                    check_cancel()
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.exists():
                     if replace_site_id is None:
@@ -2953,7 +2988,7 @@ class SitePackageService:
                     reentry_count,
                     table_preferences=table_preferences,
                 )
-            except SiteStorageError:
+            except (SiteStorageError, BackgroundTaskCancelled):
                 if replacement_journal is not None and replacement_journal.exists():
                     self.staging_lifecycle.promote_persisted_registry_commit(
                         replacement_journal
@@ -2990,6 +3025,10 @@ class SitePackageService:
                             reentry_count,
                             table_preferences=table_preferences,
                         )
+                if isinstance(exc, sqlite3.OperationalError) and (
+                    getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                ) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                    raise SiteStorageError("SITE_IMPORT_DATABASE_LOCKED", "目标局点数据库正在写入，请等待其他任务结束后重试") from exc
                 raise SiteStorageError(
                     "SITE_IMPORT_FAILED", "局点导入失败，已保留原数据"
                 ) from exc
@@ -3625,22 +3664,225 @@ def _export_source_details(source: Path) -> dict[str, object]:
     }
 
 
-def _extract_verified_lightweight_payload(package: Path, target: Path, manifest: dict) -> None:
+_TRACKSIDE_WORKBOOK_DIR = "site/files/rail_transit/trackside_ap/migration"
+_TERMINAL_PROFILE = "site/files/terminal/migration-display-profile.json"
+_TERMINAL_DISPLAY_FIELDS = ("schema_version", "font_family", "font_size", "foreground", "background", "cursor_color", "encoding")
+_DRAWING_EXTENSIONS = {".dwg", ".dxf", ".pdf", ".png", ".jpg", ".jpeg"}
+
+
+def _validate_lightweight_terminal_profile(archive: zipfile.ZipFile) -> None:
+    try:
+        if archive.getinfo(_TERMINAL_PROFILE).file_size > 16 * 1024:
+            raise ValueError("terminal profile too large")
+        settings = json.loads(archive.read(_TERMINAL_PROFILE))
+        if not isinstance(settings, dict) or set(settings) != set(_TERMINAL_DISPLAY_FIELDS):
+            raise ValueError("unexpected terminal profile fields")
+        for field in ("foreground", "background", "cursor_color"):
+            if not re.fullmatch(r"#[a-fA-F0-9]{6}", str(settings[field])):
+                raise ValueError("invalid terminal color")
+        if settings["schema_version"] != 1 or type(settings["font_size"]) is not int:
+            raise ValueError("invalid terminal profile version")
+        if not isinstance(settings["font_family"], str) or not re.fullmatch(r"[\w\s.-]{1,120}", settings["font_family"]):
+            raise ValueError("invalid terminal font")
+        if settings["encoding"] not in {"utf-8", "gbk", "ansi", "big5", "gb2312", "gb18030"}:
+            raise ValueError("invalid terminal encoding")
+    except (TypeError, ValueError) as exc:
+        raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "终端显示配置包含不支持的字段或格式") from exc
+
+
+def _lightweight_drawing_references(database: Path) -> set[tuple[str, str, str, str]]:
+    references = set()
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("PRAGMA trusted_schema=OFF")
+        if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='rail_ap_design_version' AND type='table'").fetchone():
+            return references
+        for project_id, version_id, data in conn.execute(
+            "SELECT project_id, id, data_json FROM rail_ap_design_version"
+        ):
+            for drawing in json.loads(data).get("project_engineering", {}).get("drawings", []):
+                reference = str(drawing.get("reference") or "").strip().replace("\\", "/")
+                if Path(reference).suffix.lower() in _DRAWING_EXTENSIONS:
+                    references.add((project_id, version_id, str(drawing.get("id") or ""), reference))
+    return references
+
+
+def _validate_lightweight_asset_references(database: Path, manifest: dict) -> None:
+    if "portable_files" not in manifest:
+        return
+    expected = {
+        (project, version, attachment, reference if reference.startswith("files/") else None)
+        for project, version, attachment, reference in _lightweight_drawing_references(database)
+    }
+    recorded = {
+        (item.get("project_id"), item.get("version_id"), item.get("attachment_id"), item.get("original_relative_path"))
+        for item in manifest["portable_files"] if item.get("kind") == "drawing"
+    }
+    if recorded != expected or sum(item["kind"] == "trackside_workbook" for item in manifest["portable_files"]) != 1:
+        raise ValueError("迁移文件清单与业务引用不一致")
+
+
+def _stage_lightweight_terminal_profile(paths: PathResolver, root: Path) -> dict | None:
+    from netconsole.services.terminal_settings import TerminalSettingsService
+
+    terminal = TerminalSettingsService(paths)
+    if not terminal.settings_path.is_file() or _has_reparse_ancestor(terminal.settings_path, stop=paths.data_root):
+        return None
+    settings = terminal.settings()
+    destination = root / _TERMINAL_PROFILE
+    _atomic_json(destination, {field: settings[field] for field in _TERMINAL_DISPLAY_FIELDS})
+    return {"kind": "terminal_display", "status": "included", "path": _TERMINAL_PROFILE,
+            "file_name": destination.name, "sha256": _sha256(destination), "size_bytes": destination.stat().st_size}
+
+
+def _stage_lightweight_business_files(
+    root: Path, source: Path, site_id: str, display_name: str, metadata: dict, snapshot: dict,
+    *, check_cancel: Callable[[], None] | None = None,
+) -> list[dict]:
+    from netconsole.services.trackside_ap_export_service import export_trackside_ap_business_from_database
+
+    records: list[dict] = []
+    database = root / "site/db/devices.db"
+    for project_id, version_id, attachment_id, reference in sorted(_lightweight_drawing_references(database)):
+        record = {"kind": "drawing", "status": "external", "project_id": project_id,
+                  "version_id": version_id, "attachment_id": attachment_id}
+        if reference.startswith("files/"):
+            name = _validate_archive_name("site/" + reference)
+            _validate_lightweight_asset_name(name, "drawing")
+            original = source / reference
+            record.update(status="missing", original_relative_path=reference, file_name=original.name)
+            if not _has_reparse_ancestor(original, stop=source) and original.is_file():
+                destination = root / name
+                if not destination.exists():
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    _copy_stable_data_root_file(original, destination)
+                record.update(status="included", path=name, sha256=_sha256(destination),
+                              size_bytes=destination.stat().st_size)
+        records.append(record)
+    if check_cancel:
+        check_cancel()
+    # The canonical renderer can initialize derived indexes. Give it a copy
+    # of the projection, keeping the packaged SQLite snapshot byte-stable.
+    projected_copy = root.parent / "workbook-projection.db"
+    shutil.copyfile(database, projected_copy)
+    revision = snapshot["business_revision"]
+    name = f"{_TRACKSIDE_WORKBOOK_DIR}/{revision}.xlsx"
+    output = root / name
+    try:
+        result = export_trackside_ap_business_from_database(
+            database_path=projected_copy, site_name=site_id, output_path=output,
+            tmp_path=root.parent / "workbook.xlsx.tmp",
+            scope_context={**metadata, "site_name": display_name},
+        )
+    finally:
+        # Some legacy readers leave SQLite handles in unreachable cycles.
+        gc.collect()
+    records.append({
+        "kind": "trackside_workbook", "status": "included", "path": name,
+        "file_name": output.name, "size_bytes": output.stat().st_size, "sha256": _sha256(output),
+        "source_site_id": site_id, "database_revision": revision,
+        "workbook_revision": result["export_revision"], "row_count": result["row_count"],
+        "business_content_sha256": result["content_sha256"],
+    })
+    return records
+
+
+def _validate_lightweight_asset_name(name: str, kind: str) -> None:
+    parts = name.split("/")
+    if (name != _validate_archive_name(name) or not name.startswith("site/files/")
+            or any(_INVALID_NAME_RE.search(part) or part.endswith((".", " "))
+                   or part.split(".")[0].upper() in _RESERVED_NAMES for part in parts)
+            or _LIGHTWEIGHT_FORBIDDEN_PARTS.intersection(part.lower() for part in parts)
+            or (kind == "drawing" and Path(name).suffix.lower() not in _DRAWING_EXTENSIONS)):
+        raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件路径或文件类型不受支持")
+
+
+def _validated_lightweight_business_paths(manifest: dict, checksums: dict) -> set[str]:
+    records = manifest.get("portable_files", [])
+    if "portable_files" in manifest and (
+        (manifest.get("ap_design_engineering") or {}).get("schema_version") != MIGRATION_SCHEMA_VERSION
+        or manifest.get("manifest_integrity") != "sha256-sidecar-v1"
+    ):
+        raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件格式与迁移版本不一致")
+    if not isinstance(records, list) or len(records) > _MAX_PACKAGE_FILES:
+        raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件清单无效")
+    paths = set()
+    for record in records:
+        if not isinstance(record, dict) or record.get("kind") not in {"drawing", "trackside_workbook", "terminal_display"}:
+            raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件清单无效")
+        kind = record["kind"]
+        if kind == "drawing" and record.get("status") in {"external", "missing"} and "path" not in record:
+            continue
+        name = record.get("path")
+        if record.get("status") != "included" or not isinstance(name, str):
+            raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件缺少文件路径")
+        _validate_lightweight_asset_name(name, kind)
+        if kind == "trackside_workbook":
+            revision = record.get("database_revision")
+            snapshot = manifest.get("trackside_snapshot") or {}
+            if (not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision)
+                    or revision != snapshot.get("business_revision")
+                    or record.get("source_site_id") != manifest.get("site_id")
+                    or not re.fullmatch(r"[a-f0-9]{64}", str(record.get("workbook_revision")))
+                    or name != f"{_TRACKSIDE_WORKBOOK_DIR}/{revision}.xlsx"):
+                raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轨旁 AP 工作簿与数据库快照版本不一致")
+        elif kind == "terminal_display":
+            if name != _TERMINAL_PROFILE:
+                raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "终端显示配置位置无效")
+        elif name != f"site/{record.get('original_relative_path')}":
+            raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "图纸文件与原始路径不一致")
+        if (not re.fullmatch(r"[a-f0-9]{64}", str(record.get("sha256")))
+                or checksums.get(name) != record["sha256"]
+                or (manifest.get("file_sizes") or {}).get(name) != record.get("size_bytes")):
+            raise SiteStorageError("SITE_IMPORT_CHECKSUM_FAILED", "轻量包附件完整性校验失败")
+        paths.add(name)
+    if len({name.casefold() for name in paths}) != len(paths):
+        raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件路径冲突")
+    return paths
+
+
+def _check_existing_lightweight_business_files(target: Path, manifest: dict) -> None:
+    for record in manifest.get("portable_files", []):
+        if record["status"] != "included":
+            continue
+        existing = target / record["path"].removeprefix("site/")
+        if _has_reparse_ancestor(existing, stop=target) or not existing.is_file():
+            raise SiteStorageError("SITE_IMPORT_CONFLICT", "目标局点的工作簿版本或图纸文件有差异，请先核对附件")
+        if record["kind"] == "trackside_workbook":
+            checksum = existing.with_suffix(".sha256")
+            if (_has_reparse_ancestor(checksum, stop=target) or not checksum.is_file()
+                    or checksum.stat().st_size > 65 or checksum.read_bytes().strip() != _sha256(existing).encode("ascii")):
+                raise SiteStorageError("SITE_IMPORT_CONFLICT", "目标局点的轨旁 AP 工作簿校验失败")
+        elif _sha256(existing) != record["sha256"]:
+            raise SiteStorageError("SITE_IMPORT_CONFLICT", "目标局点的图纸或终端显示配置有差异，请先核对文件")
+
+
+def _extract_verified_lightweight_payload(
+    package: Path, target: Path, manifest: dict, *, check_cancel: Callable[[], None] | None = None,
+) -> None:
     """Publish only site files that match the original inspection."""
     try:
         with zipfile.ZipFile(package) as archive:
-            for name in _LIGHTWEIGHT_REQUIRED_FILES:
+            business_files = _validated_lightweight_business_paths(manifest, manifest["checksums"])
+            for name in (*_LIGHTWEIGHT_REQUIRED_FILES, *sorted(business_files)):
                 member = archive.getinfo(name)
                 if member.file_size > _MAX_SINGLE_FILE_BYTES:
                     raise ValueError("package member too large")
                 destination = target / name
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(member) as source, destination.open("w+b") as output:
-                    shutil.copyfileobj(source, output)
-                    output.seek(0)
-                    if hashlib.file_digest(output, "sha256").hexdigest() != manifest["checksums"][name]:
+                    digest = hashlib.sha256()
+                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                        if check_cancel:
+                            check_cancel()
+                        output.write(chunk)
+                        digest.update(chunk)
+                    if digest.hexdigest() != manifest["checksums"][name]:
                         raise ValueError("package member changed")
-    except (OSError, KeyError, ValueError, zipfile.BadZipFile) as exc:
+                if name.startswith(f"{_TRACKSIDE_WORKBOOK_DIR}/"):
+                    destination.with_suffix(".sha256").write_bytes((manifest["checksums"][name] + "\n").encode("ascii"))
+    except OSError as exc:
+        raise SiteStorageError("SITE_IMPORT_STAGE_IO_FAILED", "轻量包文件读取或暂存写入失败，未发布局点") from exc
+    except (KeyError, ValueError, zipfile.BadZipFile) as exc:
         raise SiteStorageError("SITE_IMPORT_CHECKSUM_FAILED", "轻量包文件在预检后发生变化") from exc
 
 

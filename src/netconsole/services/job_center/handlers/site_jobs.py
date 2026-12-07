@@ -273,6 +273,7 @@ def site_import(context: JobContext) -> dict[str, object]:
         replace_site_id=str(context.params.get("replace_site_id") or "") or None,
         raw_only=bool(context.params.get("raw_only")),
         engineering_preview_token=str(context.params.get("engineering_preview_token") or ""),
+        check_cancel=context.check_cancelled,
         conflict_resolutions=[
             item
             for item in context.params.get("conflict_resolutions", [])
