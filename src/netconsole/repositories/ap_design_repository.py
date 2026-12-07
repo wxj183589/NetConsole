@@ -764,7 +764,15 @@ class ApDesignRepository:
         self, requests: list[tuple[str, DesignAssociationRequest]], *, formal_intervals: dict | None = None,
     ) -> list[DesignAssociationHistory]:
         with self._transaction(write=True) as conn:
-            return [self._change_association(conn, ap_uuid, request, formal_intervals or {}) for ap_uuid, request in requests]
+            results = []
+            for ap_uuid, request in requests:
+                try:
+                    results.append(self._change_association(conn, ap_uuid, request, formal_intervals or {}))
+                except ApDesignError as exc:
+                    if len(requests) == 1:
+                        raise
+                    raise ApDesignError(exc.code, f"设备 {ap_uuid}：{exc}", exc.status) from exc
+            return results
 
     def _change_association(
         self, conn: sqlite3.Connection, ap_uuid: str, request: DesignAssociationRequest, formal_intervals: dict,

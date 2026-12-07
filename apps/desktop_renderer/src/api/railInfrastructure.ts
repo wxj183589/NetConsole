@@ -30,6 +30,15 @@ export interface InfrastructureDevice {
 }
 
 export interface InfrastructureNode {
+  operational_status?: 'operating' | 'construction' | 'trial' | 'accepted' | 'awaiting_opening' | 'planned' | 'unverified'
+  status_source?: string
+  verified_on?: string
+  center_mileage_m?: number | null
+  transfer_lines?: string[] | null
+  district?: string
+  engineering_name?: string
+  formal_name?: string
+  formal_name_source?: string
   uid: string
   kind: 'station' | 'depot' | 'parking_yard' | 'cocc' | 'bocc' | 'train' | 'section'
   code: string
@@ -141,6 +150,10 @@ export function changeOrganizationAssets(siteId: string, batch: OrganizationBatc
 export type OrganizationNodeKind = Exclude<InfrastructureNode['kind'], 'train' | 'section'>
 
 export interface OrganizationNodeEdit {
+  historical_names?: string[]
+  engineering_name?: string
+  formal_name?: string
+  formal_name_source?: string
   node_uid: string
   parent_uid: string
   kind: OrganizationNodeKind

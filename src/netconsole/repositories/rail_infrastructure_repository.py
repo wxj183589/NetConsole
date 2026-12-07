@@ -181,6 +181,14 @@ class RailInfrastructureRepository:
                         node["name"] = layout["display_name"] or node["name"]
                         node["code"] = layout["display_code"]
                     settings = node_settings.get(node["uid"], {})
+                    if node["kind"] == "station":
+                        node["engineering_name"] = settings.get("engineering_name") or node["name"]
+                        node["formal_name"] = settings.get("formal_name") or ""
+                        node["formal_name_source"] = settings.get("formal_name_source") or ""
+                        for field in ("operational_status", "status_source", "verified_on", "center_mileage_m", "transfer_lines", "district"):
+                            if field in settings:
+                                node[field] = settings[field]
+                        node["name"] = node["formal_name"] or node["engineering_name"]
                     node["construction_stage"] = _construction_stage(settings.get("construction_stage"))
                     node["debugging_status"] = _debugging_status(settings.get("debugging_status"))
                     node["remark"] = str(settings.get("remark") or "")
@@ -751,12 +759,34 @@ class RailInfrastructureRepository:
             }
             before = nodes.get(request.node_uid)
             name = request.name.strip()
+            name_fields = {}
+            if request.kind == "station":
+                previous = settings.get(request.node_uid, {})
+                legacy = (before["display_name"] or before["official_name"]) if before else name
+                engineering = previous.get("engineering_name") or legacy
+                formal = previous.get("formal_name", "")
+                source = previous.get("formal_name_source", "")
+                if request.engineering_name is not None:
+                    engineering = request.engineering_name.strip()
+                elif name and request.formal_name is None and name != (formal or engineering):
+                    if formal:
+                        raise RelationshipError("RELATION_INVALID", "请使用独立站名字段修改已核实的车站")
+                    engineering = name
+                if request.formal_name is not None:
+                    formal = request.formal_name.strip()
+                if request.formal_name_source is not None:
+                    source = request.formal_name_source.strip()
+                if not engineering or (formal and not source):
+                    raise RelationshipError("RELATION_INVALID", "请填写工程名称及正式站名的核实来源")
+                name = formal or engineering
+                name_fields = dict(engineering_name=engineering, formal_name=formal, formal_name_source=source)
             if not name or (request.node_uid and not before):
                 raise RelationshipError("RELATION_INVALID", "组织名称或节点无效")
             if before and before["node_type"] != request.kind:
                 raise RelationshipError("RELATION_INVALID", "既有节点的组织类型不可修改")
             uid = request.node_uid or uuid4().hex
-            parent = request.parent_uid
+            parent = request.parent_uid if not before or "parent_uid" in request.model_fields_set else before["parent_uid"]
+            parent_uid = parent
             visited = {uid}
             while parent:
                 ancestor = nodes.get(parent)
@@ -782,14 +812,38 @@ class RailInfrastructureRepository:
                 "INSERT INTO rail_infra_node_layout VALUES (?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(node_uid) DO UPDATE SET parent_uid=excluded.parent_uid, "
                 "display_name=excluded.display_name, display_code=excluded.display_code, sort_order=excluded.sort_order",
-                (uid, request.parent_uid or None, name, request.code.strip(), request.sort_order, int(not before)),
+                (uid, parent_uid or None, name,
+                 request.code.strip() if not before or "code" in request.model_fields_set else before["display_code"] or before["code"],
+                 request.sort_order if not before or "sort_order" in request.model_fields_set else before["sort_order"] or 0,
+                 int(not before)),
             )
             before_state = settings.get(uid, {})
+            if request.historical_names:
+                if request.kind != "station" or any(len(alias.strip()) > 120 for alias in request.historical_names):
+                    raise RelationshipError("RELATION_INVALID", "历史站名需属于正线车站且不超过 120 个字符")
+                existing = {row[0] for row in conn.execute(
+                    "SELECT name FROM rail_infra_node_name WHERE node_uid=?", (uid,)
+                )}
+                for alias in dict.fromkeys(name.strip() for name in request.historical_names):
+                    if alias and alias not in existing:
+                        conn.execute(
+                            "INSERT INTO rail_infra_node_name(name_id,node_uid,name,name_type,source,valid_to) "
+                            "VALUES (?, ?, ?, 'historical', 'organization', ?)",
+                            (uuid4().hex, uid, alias, changed_at),
+                        )
+            if before and name_fields:
+                old_engineering = before_state.get("engineering_name") or legacy
+                if old_engineering != name_fields["engineering_name"] and (old_engineering != previous_name or previous_name == name):
+                    conn.execute(
+                        "INSERT INTO rail_infra_node_name(name_id,node_uid,name,name_type,source,valid_to) "
+                        "VALUES (?, ?, ?, 'historical', 'organization', ?)",
+                        (uuid4().hex, uid, old_engineering, changed_at),
+                    )
             after_state = {
                 **before_state,
-                "construction_stage": request.construction_stage,
-                "debugging_status": request.debugging_status,
-                "remark": request.remark.strip(),
+                **name_fields,
+                **{field: getattr(request, field).strip() for field in ("construction_stage", "debugging_status", "remark")
+                   if field in request.model_fields_set or field not in before_state},
                 "lifecycle_state": "active",
                 "merged_into": "",
             }

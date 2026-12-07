@@ -11,7 +11,7 @@ export function nodeLabel(node: InfrastructureNode): string {
 export function hierarchyGroups(snapshot: Infrastructure | undefined, search: string) {
   const nodes = snapshot?.nodes ?? []
   const query = search.trim().toLocaleLowerCase()
-  const matches = (item: InfrastructureNode) => [nodeLabel(item), ...item.aliases.map(alias => alias.name), ...item.devices.map(device => device.name)].some(value => value.toLocaleLowerCase().includes(query))
+  const matches = (item: InfrastructureNode) => [nodeLabel(item), item.engineering_name || '', ...item.aliases.map(alias => alias.name), ...item.devices.map(device => device.name)].some(value => value.toLocaleLowerCase().includes(query))
   const select = (kinds: InfrastructureNode['kind'][]) => {
     const candidates = nodes.filter(item => kinds.includes(item.kind))
     const byParent = new Map<string, InfrastructureNode[]>()
@@ -69,7 +69,18 @@ export function nodeFields(node: InfrastructureNode) {
   }
   add(node.kind === 'station' ? '车站编号' : '编号', node.code)
   if (['cocc', 'bocc', 'depot', 'parking_yard'].includes(node.kind)) add('类型', ({ cocc:'COCC', bocc:'BOCC', depot:'车辆段', parking_yard:'停车场' } as Record<string,string>)[node.kind])
-  if (node.kind === 'station') add('工程名称', [...new Set(node.aliases.filter(alias => alias.name_type === 'engineering' && !alias.valid_to && alias.name.trim() && alias.name !== node.name).map(alias => alias.name))].join('、'))
+  if (node.kind === 'station') {
+    add('工程名称', node.engineering_name || node.aliases.find(alias => alias.name_type === 'engineering' && !alias.valid_to)?.name || '')
+    add('正式站名', node.formal_name || '待核实')
+    add('历史名称', [...new Set(node.aliases.map(alias => alias.name))]
+      .filter(name => name !== node.engineering_name && name !== node.formal_name).join('、'))
+    add('核实来源', node.formal_name_source || '')
+    add('车站状态', { operating: '已正式运营', construction: '建设中', trial: '试运行', accepted: '已工程验收',
+      awaiting_opening: '待正式开通', planned: '规划中', unverified: '待核实' }[node.operational_status || 'unverified'])
+    add('核实日期', node.verified_on || '')
+    add('状态来源', node.status_source)
+    if (node.center_mileage_m != null) add('中心里程', node.center_mileage_m + ' m')
+  }
   add('建设项目', [...new Map(node.projects.filter(project => project.name.trim()).map(project => [project.project_id, project])).values()].map(project => [project.stage, project.name].filter(Boolean).join(' ')).join('、'))
   add('建设阶段', ({ phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' } as Record<string, string>)[node.construction_stage || 'unspecified'])
   add('参与调试', ({ included: '是', excluded: '否', unspecified: '未指定' } as Record<string, string>)[node.debugging_status || 'unspecified'])

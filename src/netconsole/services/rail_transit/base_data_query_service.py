@@ -479,6 +479,14 @@ class RailTransitBaseDataQueryService:
                         "interval", section.path_code, endpoints[0], endpoints[1]
                     )
                 })
+            if section.section_kind == "between_stations":
+                start = nodes.get(section.start_node_uid)
+                end = nodes.get(section.end_node_uid)
+                if start and end and (start.formal_name or end.formal_name):
+                    section = section.model_copy(update={
+                        "start_station": start.name, "end_station": end.name,
+                        "name": "-".join(filter(None, (start.name, end.name, section.line_direction))),
+                    })
             sections.append(section)
             for uid in {section.start_node_uid, section.end_node_uid}:
                 if uid in nodes:

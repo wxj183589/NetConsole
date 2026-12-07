@@ -31,6 +31,7 @@
     "src/netconsole/services/site_package_staging.py",
     "src/netconsole/services/site_retention.py",
     "src/netconsole/services/site_storage.py",
+    "src/netconsole/services/lightweight_site_database.py",
     "src/netconsole/services/site_sync.py",
     "src/netconsole/services/runtime_self_check_service.py",
     "scripts/maintenance/check_desktop_bootstrap.py",

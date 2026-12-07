@@ -388,6 +388,42 @@ def test_organization_initializes_once_and_later_assets_require_link(tmp_path):
         assert conn.execute("SELECT work_scope_status FROM devices WHERE device_uuid='new-sw'").fetchone()[0] == "included"
 
 
+def test_station_name_changes_preserve_other_name_identity_and_audit(tmp_path):
+    from netconsole.application.rail_transit.infrastructure_application_service import RailInfrastructureApplicationService
+
+    paths, db_path = build_rail_transit_base_data_fixture(tmp_path)
+    service = RailInfrastructureApplicationService(
+        RailTransitBaseDataQueryService(paths), None,
+        guard=BaseDataWriteGuard(paths, feature_enabled=True, write_enabled=True, real_write_enabled=True),
+    )
+    service.initialize("demo")
+    with closing(Database(db_path).connect()) as conn, conn:
+        conn.execute("INSERT INTO rail_infra_node VALUES ('legacy-station', 'station', '901', '工程站甲')")
+    station = next(node for node in service.infrastructure("demo").nodes if node.uid == "legacy-station")
+
+    def save(**fields):
+        request = OrganizationNodeRequest(
+            revision=service.organization_catalog("demo").revision, node_uid=station.uid,
+            kind="station", explicit_confirmation=True, **fields,
+        )
+        assert service.save_organization_node("demo", request) == station.uid
+        return next(node for node in service.infrastructure("demo").nodes if node.uid == station.uid)
+
+    renamed = save(formal_name="运营站甲", formal_name_source="命名批复")
+    assert renamed.engineering_name == station.name
+    updated = save(engineering_name="建设站乙")
+    assert (updated.name, updated.formal_name, updated.code) == ("运营站甲", "运营站甲", station.code)
+    assert updated.devices == station.devices
+    assert station.name in {alias.name for alias in updated.aliases}
+    pending = save(formal_name="")
+    assert pending.name == "建设站乙"
+    with closing(Database(db_path).connect_readonly()) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM rail_infra_relation_history WHERE relation_type='organization_node' AND source_uid=?",
+            (station.uid,),
+        ).fetchone()[0] == 3
+
+
 def test_node_settings_delete_preflight_and_transactional_merge(tmp_path):
     paths, db_path = build_rail_transit_base_data_fixture(tmp_path)
     from netconsole.application.rail_transit.infrastructure_application_service import (

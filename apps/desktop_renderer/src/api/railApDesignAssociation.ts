@@ -78,13 +78,15 @@ export function changeDesignAssociation(
 }
 
 export function changeDesignAssociationBatch(
-  siteId: string, stationUid: string, rows: { apUuid: string; current?: DesignAssociation | null; point?: PublishedDesignPoint }[],
+  siteId: string, stationUid: string, rows: { apUuid: string; current?: DesignAssociation | null; point?: PublishedDesignPoint;
+    sync?: boolean; migration?: { fromUid: string; toUid: string; evidence: string } }[],
   reason: string,
 ): Promise<DesignAssociationHistory[]> {
   return apiRequest(`${root}/association-batches?${new URLSearchParams({ site_id: siteId })}`, {
     method: 'POST',
-    body: JSON.stringify({ station_uid: stationUid, items: rows.map(({ apUuid, current, point }) => ({
-      ap_uuid: apUuid, action: point ? 'link' : 'unlink', explicit_confirmation: true, reason,
+    body: JSON.stringify({ station_uid: stationUid, items: rows.map(({ apUuid, current, point, sync, migration }) => ({
+      ap_uuid: apUuid, action: sync ? 'replace' : point ? 'link' : 'unlink', explicit_confirmation: true, reason,
+      migration_from_uid: migration?.fromUid, migration_to_uid: migration?.toUid, migration_evidence: migration?.evidence,
       point_id: point?.point.id || '', expected_published_version_id: point?.version_id || '',
       expected_association_id: current?.id || '',
     })) }),

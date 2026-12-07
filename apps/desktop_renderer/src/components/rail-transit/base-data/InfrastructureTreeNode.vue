@@ -24,7 +24,7 @@ watch(() => props.selectedUid === props.node.uid, async selected => {
 <template>
   <div ref="root" class="engineering-tree-node">
     <el-tooltip :content="label" placement="right" :show-after="350">
-      <button class="tree-node" type="button" :aria-pressed="node.uid === selectedUid" @click="emit('node', node.uid)" @contextmenu.prevent="emit('context', $event, node)"><span class="tree-label">{{ label }}</span></button>
+      <button class="tree-node" type="button" :aria-pressed="node.uid === selectedUid" @click="emit('node', node.uid)" @contextmenu.prevent="emit('context', $event, node)"><span class="tree-label">{{ label }}</span><small v-if="node.kind === 'station' && !node.formal_name">待核实</small></button>
     </el-tooltip>
     <ul v-if="node.kind === 'train' && node.uid === selectedUid && node.devices.length" class="tree-devices">
       <li v-for="device in uniqueDevices(node.devices)" :key="device.device_uuid">

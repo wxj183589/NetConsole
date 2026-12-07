@@ -31,6 +31,14 @@ const draft = reactive<OrganizationNodeEdit>({
 })
 const parents = computed(() => props.nodes.filter(node => !['train', 'section'].includes(node.kind) && node.uid !== draft.node_uid && node.source === 'engineering'))
 const revision = ref('')
+const names = reactive({
+  historical_names: [] as string[],
+  engineering_name: props.editing ? current?.engineering_name || current?.name || '' : '',
+  formal_name: props.editing ? current?.formal_name || '' : '',
+  formal_name_source: props.editing ? current?.formal_name_source || '' : '',
+})
+const valid = computed(() => draft.kind === 'station' ? names.engineering_name.trim()
+  && (!names.formal_name.trim() || names.formal_name_source.trim()) : draft.name.trim())
 const busy = ref(false)
 const error = ref('')
 
@@ -43,11 +51,12 @@ onMounted(async () => {
 })
 
 async function save() {
-  if (busy.value || !revision.value || !draft.name.trim()) return
+  if (busy.value || !revision.value || !valid.value) return
   busy.value = true
   error.value = ''
   try {
-    const saved = await saveOrganizationNode(props.siteId, { ...draft, parent_uid: draft.parent_uid || '' }, revision.value)
+    const station = draft.kind === 'station' ? { ...names, name: names.formal_name.trim() || names.engineering_name.trim() } : {}
+    const saved = await saveOrganizationNode(props.siteId, { ...draft, ...station, parent_uid: draft.parent_uid || '' }, revision.value)
     emit('saved', saved.node_uid)
   } catch (issue) {
     error.value = issue instanceof Error ? issue.message : '组织保存失败'
@@ -72,7 +81,16 @@ async function save() {
           <el-option v-for="parent in parents" :key="parent.uid" :label="nodeLabel(parent)" :value="parent.uid" />
         </el-select>
       </el-form-item>
-      <el-form-item label="组织名称"><el-input v-model="draft.name" :maxlength="120" /></el-form-item>
+      <template v-if="draft.kind === 'station'">
+        <el-form-item label="工程名称" required><el-input v-model="names.engineering_name" :maxlength="120" /></el-form-item>
+        <el-form-item label="正式站名"><el-input v-model="names.formal_name" placeholder="待核实" :maxlength="120" /></el-form-item>
+        <el-form-item label="历史别名">
+          <el-tag v-for="alias in [...new Set(current?.aliases.map(item => item.name) || [])]" :key="alias">{{ alias }}</el-tag>
+          <el-input-tag v-model="names.historical_names" placeholder="输入新增别名并按回车" />
+        </el-form-item>
+        <el-form-item label="核实来源"><el-input v-model="names.formal_name_source" :maxlength="500" /></el-form-item>
+      </template>
+      <el-form-item v-else label="组织名称"><el-input v-model="draft.name" :maxlength="120" /></el-form-item>
       <el-form-item label="组织编号"><el-input v-model="draft.code" :maxlength="50" /></el-form-item>
       <el-form-item label="建设阶段">
         <el-select v-model="draft.construction_stage">
@@ -89,7 +107,7 @@ async function save() {
     </el-form>
     <template #footer>
       <el-button :disabled="busy" @click="emit('close')">取消</el-button>
-      <el-button type="primary" :disabled="!revision || !draft.name.trim()" :loading="busy" @click="save">保存</el-button>
+      <el-button type="primary" :disabled="!revision || !valid" :loading="busy" @click="save">保存</el-button>
     </template>
   </el-dialog>
 </template>

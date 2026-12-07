@@ -2206,10 +2206,9 @@ class SitePackageService:
                     site,
                     check_cancel=check_cancel,
                 )
-                _copy_database_snapshot(
-                    snapshot_db,
-                    site_root / "db" / "devices.db",
-                )
+                from netconsole.services.lightweight_site_database import build_lightweight_database
+
+                engineering = build_lightweight_database(snapshot_db, site_root / "db" / "devices.db")
                 component_paths[
                     "rail_transit_base_data"
                 ] = self._lightweight_component_path(
@@ -2231,6 +2230,7 @@ class SitePackageService:
                     "format_version": PACKAGE_FORMAT_VERSION,
                     "package_id": str(uuid.uuid4()),
                     "package_type": LIGHTWEIGHT,
+                    "ap_design_engineering": engineering,
                     "package_profile": package_profile_for_type(LIGHTWEIGHT),
                     "app_version": APP_VERSION.removeprefix("v"),
                     "site_id": site.site_id,
@@ -2617,6 +2617,22 @@ class SitePackageService:
                     "can_import": True,
                     "table_preferences": table_preferences,
                 }
+                if plain_lightweight and "ap_design_engineering" in manifest:
+                    engineering = manifest["ap_design_engineering"]
+                    if not isinstance(engineering, dict) or engineering.get("schema_version") != 1:
+                        raise SiteStorageError("SITE_IMPORT_UNSUPPORTED", "不支持的 AP 工程轻量包版本")
+                    public["ap_design_engineering"] = engineering
+                    if target_site_id:
+                        target = self.paths.sites_dir / validate_site_id(target_site_id)
+                        if target.exists():
+                            metadata = self.sites.manager.load_site_metadata(target.name)
+                            reason = ""
+                            if metadata.get("site_uuid") != public["site_uuid"]:
+                                reason = "目标局点稳定 ID 与迁移包不一致"
+                            elif metadata.get("last_lightweight_package_id") != public["package_id"]:
+                                reason = "目标局点已有资料，需核对不同迁移包的工程关系"
+                            if reason:
+                                public.update(can_import=False, conflict_count=1, engineering_conflict_reason=reason)
                 if package_type == COLLECTION_RETURN:
                     return {
                         **public,
@@ -2852,6 +2868,8 @@ class SitePackageService:
             target_site_id=site_id or replace_site_id,
         )
         if not bool(info.get("can_import")):
+            if info.get("engineering_conflict_reason"):
+                raise SiteStorageError("SITE_IMPORT_CONFLICT", str(info["engineering_conflict_reason"]))
             raise SiteStorageError(
                 "SITE_IMPORT_UNSUPPORTED", "该数据包仅支持检查，不能直接恢复为局点"
             )
@@ -2892,6 +2910,17 @@ class SitePackageService:
                 imported_root = staging / "site"
                 imported_database = imported_root / "db" / "devices.db"
                 reentry_count = 0
+                if target.exists() and info.get("ap_design_engineering"):
+                    from netconsole.services.lightweight_site_database import engineering_difference
+
+                    metadata = self.sites.manager.load_site_metadata(target.name)
+                    if metadata.get("last_lightweight_package_id") != manifest["package_id"]:
+                        raise SiteStorageError("SITE_IMPORT_CONFLICT", "目标局点已存在，请核对工程关系后合并")
+                    difference = engineering_difference(imported_database, target / "db" / "devices.db")
+                    if difference:
+                        raise SiteStorageError("SITE_IMPORT_CONFLICT", f"目标局点工程数据已变化：{difference}")
+                    _remove_temporary_directory(staging)
+                    return self._site_import_result(wanted_id, name, package_type, False, 0, table_preferences=table_preferences)
                 if imported_database.is_file():
                     connection = sqlite3.connect(imported_database)
                     try:
@@ -2979,6 +3008,7 @@ class SitePackageService:
                         "display_name": name,
                         "line_name": line_name or "",
                         "system_type": project_type or "",
+                        **({"last_lightweight_package_id": manifest["package_id"]} if info.get("ap_design_engineering") else {}),
                     },
                 )
                 if package_type == FIELD_COLLECTION:

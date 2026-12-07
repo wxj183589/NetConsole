@@ -1,0 +1,1200 @@
+[
+  {
+    "sequence": 1,
+    "code": "901",
+    "station_uid": "af68d50a-52b4-5447-abac-d17b7b62ae71",
+    "organization_node_id": "af68d50a-52b4-5447-abac-d17b7b62ae71",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "四季青站",
+    "formal_name": "观音塘",
+    "legacy_label": "观音塘站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 17562,
+    "center_right_m": 17562,
+    "structure": "地下二层站(双岛)",
+    "district": null,
+    "transfer_lines": [
+      "7号线"
+    ],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 3,
+      "cell": "A3"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 17562,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "四季青站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "观音塘站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 2,
+    "code": "902",
+    "station_uid": "04290d28-e6ad-5a63-94be-dd5454d42236",
+    "organization_node_id": "04290d28-e6ad-5a63-94be-dd5454d42236",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "中央公园站",
+    "formal_name": "新业路",
+    "legacy_label": "新业路站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 18428,
+    "center_right_m": 18428,
+    "structure": "地下二层站(岛式)",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 19,
+      "cell": "A19"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 18428,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "中央公园站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "新业路站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 3,
+    "code": "903",
+    "station_uid": "fff80c5d-c774-5ea1-8bef-a0debe35106f",
+    "organization_node_id": "fff80c5d-c774-5ea1-8bef-a0debe35106f",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "钱江路站",
+    "formal_name": "钱江路",
+    "legacy_label": "钱江路站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 19083,
+    "center_right_m": 19083,
+    "structure": "地下三层站(岛式)",
+    "district": null,
+    "transfer_lines": [
+      "2号线",
+      "4号线"
+    ],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 34,
+      "cell": "A34"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 19083,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "钱江路站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "钱江路站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 4,
+    "code": "904",
+    "station_uid": "f9f329ce-be4a-5f67-9abb-5a9c42a26f09",
+    "organization_node_id": "f9f329ce-be4a-5f67-9abb-5a9c42a26f09",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "渔人码头站",
+    "formal_name": "江河汇",
+    "legacy_label": "江河汇站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 20221,
+    "center_right_m": 20221,
+    "structure": "地下二层站(岛式)",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 46,
+      "cell": "A46"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 20221,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "江河汇站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "渔人码头站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 5,
+    "code": "905",
+    "station_uid": "c5c24a01-3096-523e-ac74-610473a6b490",
+    "organization_node_id": "c5c24a01-3096-523e-ac74-610473a6b490",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "三堡站",
+    "formal_name": "三堡",
+    "legacy_label": "三堡站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 21079,
+    "center_right_m": 21079,
+    "structure": "地下三层站(岛式)",
+    "district": null,
+    "transfer_lines": [
+      "6号线"
+    ],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 59,
+      "cell": "A59"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 21079,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "三堡站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "三堡站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 6,
+    "code": "906",
+    "station_uid": "3a9ae2de-f014-58a7-af05-86c1449f7293",
+    "organization_node_id": "3a9ae2de-f014-58a7-af05-86c1449f7293",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "御道站",
+    "formal_name": "御道",
+    "legacy_label": "御道站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 22175,
+    "center_right_m": 22175,
+    "structure": "地下二层站(岛式)",
+    "district": null,
+    "transfer_lines": [
+      "19号线"
+    ],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 73,
+      "cell": "A73"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 22175,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "御道站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "御道站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 7,
+    "code": "907",
+    "station_uid": "91f72016-31a9-51c5-ad0f-c05fcdd51bea",
+    "organization_node_id": "91f72016-31a9-51c5-ad0f-c05fcdd51bea",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "五堡站",
+    "formal_name": "五堡",
+    "legacy_label": "五堡站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 23168,
+    "center_right_m": 23168,
+    "structure": "地下二层站(岛式)",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 86,
+      "cell": "A86"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 23168,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "五堡站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "五堡站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 8,
+    "code": "908",
+    "station_uid": "9450c16a-60a3-53dc-b3e1-75184065a02c",
+    "organization_node_id": "9450c16a-60a3-53dc-b3e1-75184065a02c",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "六堡站",
+    "formal_name": "六堡",
+    "legacy_label": "六堡站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 24228,
+    "center_right_m": 24228,
+    "structure": "地下二层站(岛式)",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 98,
+      "cell": "A98"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 24228,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "六堡站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "六堡站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 9,
+    "code": "909",
+    "station_uid": "76fd25b3-6dc0-558c-91ff-8ee8d2b2ccc3",
+    "organization_node_id": "76fd25b3-6dc0-558c-91ff-8ee8d2b2ccc3",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "七堡老街站",
+    "formal_name": "红普南路",
+    "legacy_label": "红普南路站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 25601,
+    "center_right_m": 25601,
+    "structure": "地下二层站(岛式)",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 111,
+      "cell": "A111"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 25601,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "七堡老街站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "红普南路站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 10,
+    "code": "910",
+    "station_uid": "043dc3d6-fbda-58ea-b904-1bcbfe521cf8",
+    "organization_node_id": "043dc3d6-fbda-58ea-b904-1bcbfe521cf8",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "艮山东路站",
+    "formal_name": "九睦路",
+    "legacy_label": "九睦路站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 27110,
+    "center_right_m": 27110,
+    "structure": "地下二层站(岛式)",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 124,
+      "cell": "A124"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 27110,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "艮山东路站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "九睦路站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 11,
+    "code": "911",
+    "station_uid": "17430d6b-b430-52af-8f14-26a8c22541c5",
+    "organization_node_id": "17430d6b-b430-52af-8f14-26a8c22541c5",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "客运中心站",
+    "formal_name": "客运中心",
+    "legacy_label": "客运中心站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 28401,
+    "center_right_m": 28401,
+    "structure": "地下二层站(双岛)",
+    "district": null,
+    "transfer_lines": [
+      "1号线"
+    ],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 137,
+      "cell": "A137"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 28401,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "客运中心站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "客运中心站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 12,
+    "code": "912",
+    "station_uid": "a2428641-9d97-571e-aab3-2da8bb7657d2",
+    "organization_node_id": "a2428641-9d97-571e-aab3-2da8bb7657d2",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "乔司南站",
+    "formal_name": "乔司南",
+    "legacy_label": "乔司南站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 30913,
+    "center_right_m": 30913,
+    "structure": "高架站（侧式）",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 151,
+      "cell": "A151"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 30913,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "乔司南站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "乔司南站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 13,
+    "code": "913",
+    "station_uid": "a1a97933-b932-5ab2-bce7-26ee0e3bde16",
+    "organization_node_id": "a1a97933-b932-5ab2-bce7-26ee0e3bde16",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "乔司站",
+    "formal_name": "乔司",
+    "legacy_label": "乔司站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 33261,
+    "center_right_m": 33261,
+    "structure": "高架站（侧式）",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 165,
+      "cell": "A165"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 33261,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "乔司站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "乔司站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 14,
+    "code": "914",
+    "station_uid": "8b1e0239-5e06-5437-a7a4-e1731dcf1fdb",
+    "organization_node_id": "8b1e0239-5e06-5437-a7a4-e1731dcf1fdb",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "翁梅站",
+    "formal_name": "翁梅",
+    "legacy_label": "翁梅站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 35530,
+    "center_right_m": 35530,
+    "structure": "高架站（侧式）",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 179,
+      "cell": "A179"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 35530,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "翁梅站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "翁梅站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 15,
+    "code": "915",
+    "station_uid": "83aad048-63cb-55c5-bba4-9533bab0d5a1",
+    "organization_node_id": "83aad048-63cb-55c5-bba4-9533bab0d5a1",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "余杭高铁站",
+    "formal_name": "临平南高铁站",
+    "legacy_label": "临平南高铁站站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 37543,
+    "center_right_m": 37543,
+    "structure": "地下二层站(岛式)",
+    "district": null,
+    "transfer_lines": [
+      "杭海城际"
+    ],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 193,
+      "cell": "A193"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 37543,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "临平南高铁站站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "余杭高铁站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 16,
+    "code": "916",
+    "station_uid": "e0eaa467-7458-523a-bf27-24b0c7043456",
+    "organization_node_id": "e0eaa467-7458-523a-bf27-24b0c7043456",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "南苑站",
+    "formal_name": "南苑",
+    "legacy_label": "南苑站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 38969,
+    "center_right_m": 38969,
+    "structure": "地下二层站(岛式)",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 205,
+      "cell": "A205"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 38969,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "南苑站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "南苑站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 17,
+    "code": "917",
+    "station_uid": "1560b943-69ec-51ec-a338-e6b019f39815",
+    "organization_node_id": "1560b943-69ec-51ec-a338-e6b019f39815",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "临平站",
+    "formal_name": "临平",
+    "legacy_label": "临平站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 40142,
+    "center_right_m": 40142,
+    "structure": "地下二层站(岛式)",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 219,
+      "cell": "A219"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 40142,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "临平站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "临平站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 18,
+    "code": "918",
+    "station_uid": "98d7fd74-7a30-5ca3-aa00-87b39e595027",
+    "organization_node_id": "98d7fd74-7a30-5ca3-aa00-87b39e595027",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "邱山大街站",
+    "formal_name": "邱山大街",
+    "legacy_label": "邱山大街站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 42022,
+    "center_right_m": 42022,
+    "structure": "地下二层站(岛式)",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 238,
+      "cell": "A238"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 42022,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "邱山大街站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "邱山大街站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 19,
+    "code": "919",
+    "station_uid": "0af338f6-0246-51da-adf7-326eaa1dbe47",
+    "organization_node_id": "0af338f6-0246-51da-adf7-326eaa1dbe47",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "北沙路站",
+    "formal_name": "荷禹路",
+    "legacy_label": "荷禹路站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 43934,
+    "center_right_m": 43934,
+    "structure": "地下二层站(岛式)",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 250,
+      "cell": "A250"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 43934,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "荷禹路站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "北沙路站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 20,
+    "code": "920",
+    "station_uid": "0f0acb2e-9b4f-5cd3-a5a9-40971b857df6",
+    "organization_node_id": "0f0acb2e-9b4f-5cd3-a5a9-40971b857df6",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "绿洲路站",
+    "formal_name": "五洲路",
+    "legacy_label": "五洲路站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 45165,
+    "center_right_m": 45165,
+    "structure": "地下二层站(岛式)",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 264,
+      "cell": "A264"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 45165,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "五洲路站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "绿洲路站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 21,
+    "code": "921",
+    "station_uid": "e926ea03-ab64-5898-8085-5d6ce48aed22",
+    "organization_node_id": "e926ea03-ab64-5898-8085-5d6ce48aed22",
+    "line_id": "hzdt-09",
+    "phase": 1,
+    "engineering_name": "昌达路站",
+    "formal_name": "龙安",
+    "legacy_label": "龙安站",
+    "source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 46457,
+    "center_right_m": 46457,
+    "structure": "地下二层站(岛式)",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "operating",
+    "engineering_source": {
+      "file": "杭州地铁9号线号线及线网中心PIDS系统VLAN及IP地址分配表V2.0(20210712)(1).xlsx",
+      "sheet": "九号线车站",
+      "row": 278,
+      "cell": "A278"
+    },
+    "formal_name_source": "百度地图、高德地图杭州9号线站点列表（2026-12-07）",
+    "construction_stage": "phase_1",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 46457,
+    "engineering_accepted": null,
+    "aliases": [
+      {
+        "name": "昌达路站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "龙安站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 22,
+    "code": "924",
+    "station_uid": "aa410571-549b-542e-9aa3-7bf50831be35",
+    "organization_node_id": "aa410571-549b-542e-9aa3-7bf50831be35",
+    "line_id": "hzdt-09",
+    "phase": 2,
+    "engineering_name": "康信路站",
+    "formal_name": "康信路",
+    "legacy_label": "康信路",
+    "source": "杭政函〔2026〕86号 · https://www.hangzhou.gov.cn/col/col1229063387/art/2026/art_de10d5d3a46f4c4082e8c0c1013b6388.html",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 47628,
+    "center_right_m": 47628,
+    "structure": "22.康信路站 岛式站台，站前单出入线，接龙安车辆段",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "trial",
+    "engineering_source": {
+      "project": "杭州地铁9号线二期",
+      "station_id": "8a27ab4c-870a-557e-87cc-0ea1f1bc555e"
+    },
+    "formal_name_source": "杭政函〔2026〕86号 · https://www.hangzhou.gov.cn/col/col1229063387/art/2026/art_de10d5d3a46f4c4082e8c0c1013b6388.html",
+    "construction_stage": "phase_2",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 47628,
+    "engineering_accepted": true,
+    "aliases": [
+      {
+        "name": "康信路站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 23,
+    "code": "925",
+    "station_uid": "aeba9d26-bc24-59d0-84df-1faad3b184f5",
+    "organization_node_id": "aeba9d26-bc24-59d0-84df-1faad3b184f5",
+    "line_id": "hzdt-09",
+    "phase": 2,
+    "engineering_name": "兴元路站",
+    "formal_name": "兴元路",
+    "legacy_label": "兴元路站",
+    "source": "杭政函〔2026〕86号 · https://www.hangzhou.gov.cn/col/col1229063387/art/2026/art_de10d5d3a46f4c4082e8c0c1013b6388.html",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 48306,
+    "center_right_m": 48306,
+    "structure": "23.兴元路站 岛式站台",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "trial",
+    "engineering_source": {
+      "project": "杭州地铁9号线二期",
+      "station_id": "70711340-7e83-5350-b6b2-110dd75cf860"
+    },
+    "formal_name_source": "杭政函〔2026〕86号 · https://www.hangzhou.gov.cn/col/col1229063387/art/2026/art_de10d5d3a46f4c4082e8c0c1013b6388.html",
+    "construction_stage": "phase_2",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 48306,
+    "engineering_accepted": true,
+    "aliases": [
+      {
+        "name": "兴元路站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "兴元路站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 24,
+    "code": "926",
+    "station_uid": "a8c7febf-4b2b-5be1-8d8c-54510a985bb8",
+    "organization_node_id": "a8c7febf-4b2b-5be1-8d8c-54510a985bb8",
+    "line_id": "hzdt-09",
+    "phase": 2,
+    "engineering_name": "康泰路站",
+    "formal_name": "康泰路",
+    "legacy_label": "康泰路站",
+    "source": "杭政函〔2026〕86号 · https://www.hangzhou.gov.cn/col/col1229063387/art/2026/art_de10d5d3a46f4c4082e8c0c1013b6388.html",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 50115,
+    "center_right_m": 50115,
+    "structure": "24.康泰路站 岛式站台",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "trial",
+    "engineering_source": {
+      "project": "杭州地铁9号线二期",
+      "station_id": "f4ee2e1c-74f3-526f-9dd0-7cbed68095c5"
+    },
+    "formal_name_source": "杭政函〔2026〕86号 · https://www.hangzhou.gov.cn/col/col1229063387/art/2026/art_de10d5d3a46f4c4082e8c0c1013b6388.html",
+    "construction_stage": "phase_2",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 50115,
+    "engineering_accepted": true,
+    "aliases": [
+      {
+        "name": "康泰路站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "康泰路站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 25,
+    "code": "927",
+    "station_uid": "03e03fa4-537e-539d-a3ec-4dc24f1c844e",
+    "organization_node_id": "03e03fa4-537e-539d-a3ec-4dc24f1c844e",
+    "line_id": "hzdt-09",
+    "phase": 2,
+    "engineering_name": "星河北路站",
+    "formal_name": "泉漳",
+    "legacy_label": "泉漳站",
+    "source": "杭政函〔2026〕86号 · https://www.hangzhou.gov.cn/col/col1229063387/art/2026/art_de10d5d3a46f4c4082e8c0c1013b6388.html",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 51370,
+    "center_right_m": 51370,
+    "structure": "25.星河北路站 岛式站台，站后双渡线联络线，2条存车线",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "trial",
+    "engineering_source": {
+      "project": "杭州地铁9号线二期",
+      "station_id": "4bc58302-af6a-5f15-a254-fc791b960d2f"
+    },
+    "formal_name_source": "杭政函〔2026〕86号 · https://www.hangzhou.gov.cn/col/col1229063387/art/2026/art_de10d5d3a46f4c4082e8c0c1013b6388.html",
+    "construction_stage": "phase_2",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 51370,
+    "engineering_accepted": true,
+    "aliases": [
+      {
+        "name": "星河北路站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "泉漳站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 26,
+    "code": "928",
+    "station_uid": "da38c25b-1285-515f-9c93-06c2e0597afd",
+    "organization_node_id": "da38c25b-1285-515f-9c93-06c2e0597afd",
+    "line_id": "hzdt-09",
+    "phase": 2,
+    "engineering_name": "兴盛路站",
+    "formal_name": "兴盛路",
+    "legacy_label": "兴盛路站",
+    "source": "杭政函〔2026〕86号 · https://www.hangzhou.gov.cn/col/col1229063387/art/2026/art_de10d5d3a46f4c4082e8c0c1013b6388.html",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 53643,
+    "center_right_m": 53643.865,
+    "structure": "26.兴盛路站 岛式车站",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "trial",
+    "engineering_source": {
+      "project": "杭州地铁9号线二期",
+      "station_id": "7214e2a2-f049-58a7-8d56-0bf2dc5ad4aa"
+    },
+    "formal_name_source": "杭政函〔2026〕86号 · https://www.hangzhou.gov.cn/col/col1229063387/art/2026/art_de10d5d3a46f4c4082e8c0c1013b6388.html",
+    "construction_stage": "phase_2",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": null,
+    "engineering_accepted": true,
+    "aliases": [
+      {
+        "name": "兴盛路站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "兴盛路站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 27,
+    "code": "929",
+    "station_uid": "3dcd116b-b37a-5b9a-9fce-a3c93a0953b9",
+    "organization_node_id": "3dcd116b-b37a-5b9a-9fce-a3c93a0953b9",
+    "line_id": "hzdt-09",
+    "phase": 2,
+    "engineering_name": "兴超路站",
+    "formal_name": "港北路",
+    "legacy_label": "港北路站",
+    "source": "杭政函〔2026〕86号 · https://www.hangzhou.gov.cn/col/col1229063387/art/2026/art_de10d5d3a46f4c4082e8c0c1013b6388.html",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 54906,
+    "center_right_m": 54906.314,
+    "structure": "27.兴超路站 岛式站台",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "trial",
+    "engineering_source": {
+      "project": "杭州地铁9号线二期",
+      "station_id": "aa2c7e4d-cdc1-5c7b-ad62-df1c0672a91b"
+    },
+    "formal_name_source": "杭政函〔2026〕86号 · https://www.hangzhou.gov.cn/col/col1229063387/art/2026/art_de10d5d3a46f4c4082e8c0c1013b6388.html",
+    "construction_stage": "phase_2",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": null,
+    "engineering_accepted": true,
+    "aliases": [
+      {
+        "name": "港北路站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "兴超路站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  },
+  {
+    "sequence": 28,
+    "code": "930",
+    "station_uid": "f049a2f9-e969-5548-9475-ebdf7e66854d",
+    "organization_node_id": "f049a2f9-e969-5548-9475-ebdf7e66854d",
+    "line_id": "hzdt-09",
+    "phase": 2,
+    "engineering_name": "塘栖站",
+    "formal_name": "塘栖",
+    "legacy_label": "塘栖站",
+    "source": "杭政函〔2026〕86号 · https://www.hangzhou.gov.cn/col/col1229063387/art/2026/art_de10d5d3a46f4c4082e8c0c1013b6388.html",
+    "source_check_date": "2026-12-07",
+    "center_left_m": 56539,
+    "center_right_m": 56539,
+    "structure": "28.塘栖站 岛式站台,站前双渡线联络线",
+    "district": null,
+    "transfer_lines": [],
+    "operational_status": "trial",
+    "engineering_source": {
+      "project": "杭州地铁9号线二期",
+      "station_id": "60091a71-8bca-5a6a-9268-23d566160886"
+    },
+    "formal_name_source": "杭政函〔2026〕86号 · https://www.hangzhou.gov.cn/col/col1229063387/art/2026/art_de10d5d3a46f4c4082e8c0c1013b6388.html",
+    "construction_stage": "phase_2",
+    "verified_on": "2026-12-07",
+    "status_source": "https://tb.hangzhou.gov.cn/col/col1510407/art/2026/art_fcc378b375bf4dfdb985587679374a98.html",
+    "center_mileage_m": 56539,
+    "engineering_accepted": true,
+    "aliases": [
+      {
+        "name": "塘栖站",
+        "name_type": "engineering",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      },
+      {
+        "name": "塘栖站",
+        "name_type": "historical",
+        "source": "用户核对的杭9全线28站清单（2026-12-07）"
+      }
+    ]
+  }
+]

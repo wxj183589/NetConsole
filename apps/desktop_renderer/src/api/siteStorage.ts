@@ -163,6 +163,8 @@ export interface SitePackageConflict {
 }
 
 export interface SitePackageInspection {
+  ap_design_engineering?: { schema_version: number; counts: Record<string, number> }
+  engineering_conflict_reason?: string
   site_id: string
   target_site_id?: string
   site_uuid: string

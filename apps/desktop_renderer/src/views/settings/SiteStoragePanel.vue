@@ -1085,6 +1085,12 @@ function displayValue(value: unknown): string { if (value === null || value === 
         <el-alert v-else-if="importInspection.package_type === 'lightweight'" title="轻量包可直接恢复为新局点或替换现有局点；仅包含当前基础业务数据和设备凭据，不包含历史、原始文件、报告或运行时缓存。" type="info" :closable="false" show-icon />
         <el-alert v-else-if="importInspection.credential_reentry_count > 0" title="该数据包不包含设备凭据，导入后需要重新录入。" type="warning" :closable="false" show-icon />
 
+        <div v-if="importInspection.ap_design_engineering" class="preflight-grid">
+          <span><strong>{{ importInspection.ap_design_engineering.counts.rail_infra_node || 0 }}</strong> 工程节点</span>
+          <span><strong>{{ importInspection.ap_design_engineering.counts.rail_ap_design_point_identity || 0 }}</strong> 设计点位身份</span>
+          <span><strong>{{ importInspection.ap_design_engineering.counts.rail_ap_design_association || 0 }}</strong> 设备关联记录</span>
+        </div>
+        <el-alert v-if="importInspection.engineering_conflict_reason" type="error" :title="importInspection.engineering_conflict_reason" :closable="false" />
         <div v-if="importInspection.package_type === 'collection_return'" class="preflight-grid">
           <span><strong>{{ importInspection.new_files || 0 }}</strong> 新增文件</span>
           <span><strong>{{ importInspection.new_tasks || 0 }}</strong> 新增任务</span>

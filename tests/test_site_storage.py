@@ -1115,6 +1115,18 @@ def test_lightweight_package_round_trips_core_and_four_business_exports(
     assert restored is not None
     assert restored.password == secret
     assert target_sites.get_site("restored-site")["display_name"] == "恢复轻量局点"
+    restored_packages = SitePackageService(target_paths, target_sites)
+    assert restored_packages.inspect_package(package, target_site_id="restored-site")["can_import"]
+    repeated = restored_packages.import_site(package, site_id="restored-site")
+    assert repeated["site_id"] == imported["site_id"]
+
+    other_package = tmp_path / "exports" / "another-lightweight.zip"
+    packages.export_site("site-one", other_package, package_type="lightweight")
+    preview = restored_packages.inspect_package(other_package, target_site_id="restored-site")
+    assert not preview["can_import"]
+    assert preview["engineering_conflict_reason"]
+    with pytest.raises(SiteStorageError, match="已有资料"):
+        restored_packages.import_site(other_package, site_id="restored-site")
 
 
 def test_batch_lightweight_bundle_contains_original_packages_and_explicit_wps_credentials(

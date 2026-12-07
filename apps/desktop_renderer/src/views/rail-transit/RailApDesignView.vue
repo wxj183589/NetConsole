@@ -134,7 +134,18 @@ const stageByReview: Partial<Record<string, EngineeringStage>> = {
   chainages: 'conditions', chainage_segments: 'conditions', auxiliary: 'access', regions: 'facilities', facility_counts: 'facilities',
 }
 const reviewedStages = computed(() => new Set(engineering.value?.review?.changed_sections.map(key => stageByReview[key])))
-const stationRows = computed(() => [...(draft.value?.stations || [])].sort((a, b) => (
+const organizationNames = computed(() => new Map((infrastructure.value?.nodes || [])
+  .filter(node => node.kind === 'station' && node.engineering_name).map(node => [node.uid, node])))
+function currentStation(station: RailDesignStation): RailDesignStation {
+  const node = organizationNames.value.get(station.station_uid || '')
+  if (!node) return station
+  const history = new Set([...(station.name_history || []), station.name, station.engineering_name,
+    ...node.aliases.map(alias => alias.name)].filter((value): value is string => Boolean(value)))
+  return { ...station, name: node.name, official_name: node.formal_name || '',
+    engineering_name: node.engineering_name, name_history: [...history],
+    operating_name_status: node.formal_name ? 'verified' : 'pending' }
+}
+const stationRows = computed(() => (draft.value?.stations || []).map(currentStation).sort((a, b) => (
   (a.sequence ?? Infinity) - (b.sequence ?? Infinity)
     || (a.shared_center_m ?? a.left_m ?? a.right_m ?? Infinity) - (b.shared_center_m ?? b.left_m ?? b.right_m ?? Infinity)
 )))
@@ -160,7 +171,7 @@ const sourceReviewPoints = computed(() => draft.value?.points.filter(point => po
 const batchPointFields = computed(() => engineeringPointFields(stations.value, false, organizationIntervals.value, intervalLabel)
   .filter(field => ['owner_station_id', 'interval_id', 'locked', 'active', 'remark'].includes(field.key)))
 
-const stations = computed(() => (draft.value?.stations || []).map(station => ({
+const stations = computed(() => stationRows.value.map(station => ({
   value: station.id, label: [station.code, station.name].filter(Boolean).join(' '),
 })))
 const organizationStations = computed(() => (infrastructure.value?.nodes || [])
@@ -419,7 +430,7 @@ function updateCad(key: 'x' | 'y' | 'unit' | 'crs', value: number | string | und
 }
 
 function stationSequence(rows: RailDesignStation[]): void {
-  updateData('stations', rows.map((row, index) => {
+  updateData('stations', rows.map(currentStation).map((row, index) => {
     const official = row.official_name?.trim()
     const names = row.name && official && row.name !== official
       ? [...new Set([...(row.name_history || []), row.name])] : row.name_history
@@ -913,7 +924,11 @@ function updateAuxiliaryRule(key: 'min_spacing_m' | 'target_spacing_m' | 'max_sp
     ? { ...line, rules: { ...line.rules, [key]: value } } : line))
 }
 
-const projectionData = computed(() => mode.value === 'preview' ? sourceData.value : draft.value)
+const projectionData = computed(() => {
+  const snapshot = mode.value === 'preview' ? sourceData.value : draft.value
+  if (!snapshot || organizationNames.value.size === 0) return snapshot
+  return { ...snapshot, stations: snapshot.stations.map(currentStation) }
+})
 watch([address, projectionData, projectionAttempt, mode], ([target, data, attempt, currentMode], previous, onCleanup) => {
   if (previous?.[0]?.versionId !== target?.versionId || previous?.[3] !== currentMode) engineering.value = undefined
   projectionError.value = ''

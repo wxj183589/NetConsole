@@ -28,6 +28,7 @@
   {"path":"src/netconsole/repositories/traffic_run_repository.py","classification":"REPOSITORY_REQUIRED","owner":"traffic","reason":"Traffic run Repository。"},
   {"path":"src/netconsole/repositories/wireless_scan_repository.py","classification":"REPOSITORY_REQUIRED","owner":"network-tools","reason":"无线扫描 Repository。"},
   {"path":"src/netconsole/services/site_storage.py","classification":"REPOSITORY_REQUIRED","owner":"storage","reason":"局点包 SQLite 快照、凭据清洗和完整性校验的存储生命周期所有者。"},
+  {"path":"src/netconsole/services/lightweight_site_database.py","classification":"REPOSITORY_REQUIRED","owner":"storage","reason":"从只读快照生成轻量 SQLite，并只读核对恢复目标工程记录。"},
   {"path":"src/netconsole/services/site_lifecycle.py","classification":"REPOSITORY_REQUIRED","owner":"storage","reason":"局点审计、可恢复清理和 Demo 重建的存储生命周期所有者；只读审计业务表，并在受控 staging 发布前 checkpoint SQLite。"},
   {"path":"src/netconsole/services/site_retention.py","classification":"REPOSITORY_REQUIRED","owner":"storage","reason":"局点保留扫描和受控清理的 SQLite、WAL、ZIP 与数据库生命周期所有者；只接受服务端候选令牌。"},
   {"path":"src/netconsole/services/site_sync.py","classification":"REPOSITORY_REQUIRED","owner":"storage","reason":"局点包导出、回传预检合并、SQLite Backup、凭据清洗和失败恢复的存储生命周期所有者。"},

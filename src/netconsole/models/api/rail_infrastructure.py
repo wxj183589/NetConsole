@@ -64,6 +64,15 @@ class InfrastructureProjectDTO(ApiModel):
 
 
 class InfrastructureNodeDTO(ApiModel):
+    operational_status: Literal["operating", "construction", "trial", "accepted", "awaiting_opening", "planned", "unverified"] = "unverified"
+    status_source: str = ""
+    verified_on: str = ""
+    center_mileage_m: float | None = None
+    transfer_lines: list[str] | None = None
+    district: str = ""
+    engineering_name: str = ""
+    formal_name: str = ""
+    formal_name_source: str = ""
     uid: str
     kind: Literal["station", "depot", "parking_yard", "cocc", "bocc", "train", "section"]
     code: str = ""
@@ -150,11 +159,15 @@ class OrganizationBatchResultDTO(ApiModel):
 
 
 class OrganizationNodeRequest(ApiModel):
+    historical_names: list[str] = Field(default_factory=list, max_length=50)
+    engineering_name: str | None = Field(default=None, max_length=120)
+    formal_name: str | None = Field(default=None, max_length=120)
+    formal_name_source: str | None = Field(default=None, max_length=500)
     revision: str = Field(min_length=1, max_length=40)
     node_uid: str = Field(default="", max_length=160)
     parent_uid: str = Field(default="", max_length=160)
     kind: Literal["station", "depot", "parking_yard", "cocc", "bocc"]
-    name: str = Field(min_length=1, max_length=120)
+    name: str = Field(default="", max_length=120)
     code: str = Field(default="", max_length=50)
     sort_order: int = Field(default=0, ge=-10000, le=10000)
     construction_stage: ConstructionStage = "unspecified"
