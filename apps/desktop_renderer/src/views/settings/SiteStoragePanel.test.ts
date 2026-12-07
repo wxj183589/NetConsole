@@ -496,8 +496,7 @@ describe('SiteStoragePanel', () => {
     await flushPromises()
 
     expect(api.inspectSitePackage).toHaveBeenCalledWith('C:\\packages\\lightweight.zip')
-    expect(wrapper.text()).toContain('轻量包可直接恢复为新局点或替换现有局点')
-    expect(wrapper.text()).toContain('不包含历史、原始文件、报告或运行时缓存')
+    expect(wrapper.text()).toContain('此旧版轻量包包含设备凭据')
   })
 
   it('exposes one stable focus target and applies only a visual focus state', async () => {

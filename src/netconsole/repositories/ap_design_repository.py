@@ -714,11 +714,13 @@ class ApDesignRepository:
                 f"SELECT {_LINK_COLUMNS}, (SELECT json_extract(h.after_json, '$._audit.design_snapshot.formal_interval_uid') "
                 "FROM rail_ap_design_association_history h WHERE h.ap_uuid = a.ap_uuid "
                 "AND json_extract(h.after_json, '$.id') = a.id ORDER BY h.id DESC LIMIT 1) AS confirmed_interval "
+                ", NOT EXISTS (SELECT 1 FROM ac_fit_ap_resources r WHERE r.ap_uuid=a.ap_uuid) AS device_missing "
                 "FROM rail_ap_design_association a WHERE status = 'active'"
             ):
                 fields = dict(row)
                 confirmed_interval = fields.pop("confirmed_interval") or ""
-                links[row["point_id"]] = (DesignAssociation(**fields), confirmed_interval)
+                device_missing = bool(fields.pop("device_missing"))
+                links[row["point_id"]] = (DesignAssociation(**fields), confirmed_interval, device_missing)
             result = []
             for version in versions:
                 station_by_id, org_uids = _station_map(version["data_json"])
@@ -741,13 +743,14 @@ class ApDesignRepository:
                         and point.get("interval_id") not in interval_ids
                     ):
                         continue
-                    link, confirmed_interval = links.get(point["id"], (None, ""))
+                    link, confirmed_interval, device_missing = links.get(point["id"], (None, "", False))
                     result.append(PublishedDesignPoint(
                         project_id=version["project_id"], version_id=version["id"], version_number=version["number"],
                         point=point, from_station_uid=lower_uid, to_station_uid=higher_uid,
                         owner_station_uid=owner_uid, owner_station_name=str(owner.get("name") or ""),
                         physical_interval_label=geometry_name(point, names),
-                        association=link, confirmed_formal_interval_uid=confirmed_interval,
+                        association=link, association_device_missing=device_missing,
+                        confirmed_formal_interval_uid=confirmed_interval,
                     ))
             if point_id and not result:
                 raise ApDesignError("AP_DESIGN_STALE_POINT", "点位不再属于当前有效发布版本")

@@ -568,7 +568,7 @@ watch(drawerTab, value => { if (value === 'history') void loadHistory() })
           <div><dt>{{ t('station_dual_track.owner', '归属车站') }}</dt><dd>{{ designDetails.owner_station_name || '—' }}</dd></div>
           <div><dt>{{ t('station_dual_track.mileage', '公里标') }}</dt><dd>{{ formatRailDesignChainage(designDetails.point) || designDetails.point.location || '—' }}</dd></div>
           <div><dt>{{ t('rail_ap_design.距上个 AP（m）', '距上个 AP（m）') }}</dt><dd>{{ displayPreviousApDistance(designDetails.point) || '—' }}</dd></div>
-          <div><dt>{{ t('railApDesign.track.design', '设计点位') }}</dt><dd>{{ designDetails.association?.review_required ? t('railApDesign.association.review', '关联待复核') : designDetails.association ? t('railApDesign.track.linked', '已关联') : t('railApDesign.association.none', '未关联设计点位') }}</dd></div>
+          <div><dt>{{ t('railApDesign.track.design', '设计点位') }}</dt><dd>{{ designDetails.association_device_missing ? '实际 AP 待匹配' : designDetails.association?.review_required ? t('railApDesign.association.review', '关联待复核') : designDetails.association ? t('railApDesign.track.linked', '已关联') : t('railApDesign.association.none', '未关联设计点位') }}</dd></div>
         </dl>
         <el-select v-if="designWritable" v-model="designApUuid" filterable clearable :placeholder="t('railApDesign.track.chooseActual', '选择实际 FIT-AP')">
           <el-option v-for="ap in engineeringAps.filter(item => item.ap_uuid && item.station_affiliation_status === 'confirmed')"

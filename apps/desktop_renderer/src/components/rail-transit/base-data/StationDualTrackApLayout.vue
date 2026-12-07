@@ -291,7 +291,7 @@ watch([() => props.model.anchors[1].uid, intervalWidth, scroll], async () => {
             <li v-for="point in run.points.filter(displayed)" :key="pointId(point)">
               <button type="button" @click="openPoint(point)">{{ pointName(point) }}</button>
               <span>{{ label(direction) }}</span><span>{{ run.ownerLabel }}</span><span>{{ point.mileage }}</span>
-              <span v-if="point.design">{{ point.design.association?.review_required ? '关联待复核' : point.design.association ? '已关联实际 AP' : '设计点位待关联' }}</span>
+              <span v-if="point.design">{{ point.design.association_device_missing ? '实际 AP 待匹配' : point.design.association?.review_required ? '关联待复核' : point.design.association ? '已关联实际 AP' : '设计点位待关联' }}</span>
             </li>
           </template>
         </template>

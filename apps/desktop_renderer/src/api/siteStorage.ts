@@ -165,6 +165,12 @@ export interface SitePackageConflict {
 export interface SitePackageInspection {
   ap_design_engineering?: { schema_version: number; counts: Record<string, number> }
   engineering_conflict_reason?: string
+  engineering_merge?: {
+    inserts: number; updates: number; conflicts: string[]; unmatched_ap_refs: string[]; preview_token: string
+    publications: { project_id: string; before_version: string; after_version: string; points: {
+      point_id: string; code?: string; kind: string; fields: Record<string, [unknown, unknown]>
+    }[] }[]
+  }
   site_id: string
   target_site_id?: string
   site_uuid: string
@@ -255,7 +261,7 @@ export const exportLightweightBundle = (siteIds: string[], destinationPath: stri
   method: 'POST',
   body: JSON.stringify({ site_ids: siteIds, destination_path: destinationPath, table_preferences: tablePreferences }),
 })
-export const importSite = (payload: { package_path: string; site_id?: string; display_name?: string; replace_site_id?: string; raw_only?: boolean; conflict_resolutions?: SiteConflictResolution[] }, authorizationToken = SITE_OPERATION_AUTHORIZATION.import) => apiRequest<SiteTaskResponse>('/api/v1/sites/import', { method: 'POST', body: JSON.stringify({ ...payload, authorization_token: authorizationToken }) })
+export const importSite = (payload: { package_path: string; site_id?: string; display_name?: string; replace_site_id?: string; engineering_preview_token?: string; raw_only?: boolean; conflict_resolutions?: SiteConflictResolution[] }, authorizationToken = SITE_OPERATION_AUTHORIZATION.import) => apiRequest<SiteTaskResponse>('/api/v1/sites/import', { method: 'POST', body: JSON.stringify({ ...payload, authorization_token: authorizationToken }) })
 export const validateDataRoot = (path: string) => apiRequest<{ valid: boolean; path: string; free_bytes: number; disk?: DataRootSnapshot['disk']; recommended_data_root?: string }>('/api/v1/storage/data-root/validate', { method: 'POST', body: JSON.stringify({ path }) })
 export const migrateDataRoot = (path: string, authorizationToken = SITE_OPERATION_AUTHORIZATION.dataRootMigration) => apiRequest<SiteTaskResponse>('/api/v1/storage/data-root/migrate', { method: 'POST', body: JSON.stringify({ path, authorization_token: authorizationToken }) })
 export const migrateSite = (siteId: string, destinationRoot: string, authorizationToken = SITE_OPERATION_AUTHORIZATION.migrate) => apiRequest<SiteTaskResponse>(`/api/v1/sites/${encodeURIComponent(siteId)}/migrate`, { method: 'POST', body: JSON.stringify({ destination_root: destinationRoot, authorization_token: authorizationToken }) })

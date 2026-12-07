@@ -1027,7 +1027,7 @@ def test_site_package_sanitizes_credentials_and_has_checksums(tmp_path: Path) ->
     ]
 
 
-def test_lightweight_package_round_trips_core_and_four_business_exports(
+def test_lightweight_package_round_trips_engineering_without_device_inventory(
     tmp_path: Path,
 ) -> None:
     paths = _paths(tmp_path)
@@ -1060,25 +1060,24 @@ def test_lightweight_package_round_trips_core_and_four_business_exports(
         "site-one", package, package_type="lightweight"
     )
 
-    assert result["contains_credentials"] is True
-    assert result["device_passwords_included"] is True
+    assert result["contains_credentials"] is False
+    assert result["device_passwords_included"] is False
     with zipfile.ZipFile(package) as archive:
         names = set(archive.namelist())
         manifest_bytes = archive.read("manifest.json")
         manifest = json.loads(manifest_bytes)
-        device_csv = archive.read("device-management/devices.csv").decode(
-            "utf-8-sig"
-        )
+        payload = archive.read("site/db/devices.db")
+        assert secret.encode() not in payload
+        with sqlite3.connect(":memory:") as snapshot:
+            snapshot.deserialize(payload)
+            assert snapshot.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 0
         assert "site/site_meta.json" in names
         assert "site/db/devices.db" in names
         assert "checksums.json" in names
         assert "README.txt" in names
-    assert "device-management/devices.csv" in names
-    assert "ac-management/fit-ap-resources.csv" in names
-    assert any(name.startswith("trackside-ap-business/") for name in names)
-    assert any(name.startswith("rail-transit-base-data/") for name in names)
-    assert "manifest.json" in names
-    assert secret in device_csv
+    assert "device-management/devices.csv" not in names
+    assert "ac-management/fit-ap-resources.csv" not in names
+    assert manifest["ap_design_engineering"]["schema_version"] == 2
     assert secret not in manifest_bytes.decode("utf-8")
     assert not any(
         any(part.casefold() in {"logs", "history", "raw", "artifact", "artifacts", "backup", "cache", "staging", "temp"}
@@ -1093,9 +1092,9 @@ def test_lightweight_package_round_trips_core_and_four_business_exports(
         "site/site_meta.json",
         "site/db/devices.db",
     ]
-    assert manifest["component_paths"]["device_management"] == "device-management/devices.csv"
-    assert manifest["contains_credentials"] is True
-    assert manifest["device_passwords_included"] is True
+    assert manifest["component_paths"] == {}
+    assert manifest["contains_credentials"] is False
+    assert manifest["device_passwords_included"] is False
     inspected = packages.inspect_package(package)
     assert inspected["can_import"] is True
     assert inspected["package_profile"] == "lightweight"
@@ -1112,8 +1111,7 @@ def test_lightweight_package_round_trips_core_and_four_business_exports(
     ).get_by_uuid("device-1")
     assert imported["package_type"] == "lightweight"
     assert imported["requires_credentials"] is False
-    assert restored is not None
-    assert restored.password == secret
+    assert restored is None
     assert target_sites.get_site("restored-site")["display_name"] == "恢复轻量局点"
     restored_packages = SitePackageService(target_paths, target_sites)
     assert restored_packages.inspect_package(package, target_site_id="restored-site")["can_import"]
@@ -1123,10 +1121,59 @@ def test_lightweight_package_round_trips_core_and_four_business_exports(
     other_package = tmp_path / "exports" / "another-lightweight.zip"
     packages.export_site("site-one", other_package, package_type="lightweight")
     preview = restored_packages.inspect_package(other_package, target_site_id="restored-site")
-    assert not preview["can_import"]
-    assert preview["engineering_conflict_reason"]
-    with pytest.raises(SiteStorageError, match="已有资料"):
-        restored_packages.import_site(other_package, site_id="restored-site")
+    assert preview["can_import"]
+    assert preview["engineering_merge"]["inserts"] == 0
+    assert restored_packages.import_site(other_package, site_id="restored-site")["engineering_merge"]["updates"] == 0
+
+
+def test_engineering_package_previews_version_and_rolls_back_stale_confirmation(tmp_path: Path) -> None:
+    source_paths = _paths(tmp_path / "source")
+    source_sites = SiteApplicationService(source_paths)
+    source_sites.create_site("source-site", "源局点")
+    source = SitePackageService(source_paths, source_sites)
+    db = source_paths.site_db_path("source-site")
+    with sqlite3.connect(db) as conn:
+        from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA
+
+        for ddl in AP_DESIGN_SCHEMA:
+            conn.execute(ddl)
+        conn.execute("INSERT INTO rail_ap_design_schema VALUES (1)")
+        conn.execute("INSERT INTO rail_ap_design_project VALUES ('p', '工程', 'v1', '')")
+        conn.execute("INSERT INTO rail_ap_design_version VALUES ('v1', 'p', 1, 'published', 1, '{}', '')")
+        conn.execute("INSERT INTO rail_ap_design_point_identity VALUES ('point', 'p')")
+        conn.execute("INSERT INTO rail_ap_design_point VALUES ('v1', 'point', 'p', 0, ?)",
+                     (json.dumps({"code": "AP-1", "mileage_m": 100, "direction": "up"}),))
+        conn.execute("INSERT INTO rail_ap_design_association VALUES ('a','point','v1','real-uuid','active',0,'','')")
+    old = tmp_path / "old.zip"
+    source.export_site("source-site", old, package_type="lightweight")
+    target_paths = _paths(tmp_path / "target")
+    target = SitePackageService(target_paths)
+    target.import_site(old, site_id="source-site")
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE rail_ap_design_version SET status='archived' WHERE id='v1'")
+        conn.execute("INSERT INTO rail_ap_design_version VALUES ('v2', 'p', 2, 'published', 1, '{}', '')")
+        conn.execute("UPDATE rail_ap_design_project SET published_version_id='v2' WHERE id='p'")
+        conn.execute("INSERT INTO rail_ap_design_point VALUES ('v2', 'point', 'p', 0, ?)",
+                     (json.dumps({"code": "AP-1", "mileage_m": 150, "direction": "down"}),))
+    new = tmp_path / "new.zip"
+    source.export_site("source-site", new, package_type="lightweight")
+    preview = target.inspect_package(new, target_site_id="source-site")["engineering_merge"]
+    assert preview["updates"] == 2
+    assert preview["unmatched_ap_refs"] == ["real-uuid"]
+    assert preview["publications"][0]["points"][0]["fields"]["mileage_m"] == [100, 150]
+    with pytest.raises(SiteStorageError, match="请先预览"):
+        target.import_site(new, site_id="source-site")
+    with pytest.raises(SiteStorageError, match="预览后的目标"):
+        target.import_site(new, site_id="source-site", engineering_preview_token="stale")
+    with sqlite3.connect(target_paths.site_db_path("source-site")) as conn:
+        assert conn.execute("SELECT published_version_id FROM rail_ap_design_project").fetchone() == ("v1",)
+    target.import_site(new, site_id="source-site", engineering_preview_token=preview["preview_token"])
+    with sqlite3.connect(target_paths.site_db_path("source-site")) as conn:
+        assert conn.execute("SELECT published_version_id FROM rail_ap_design_project").fetchone() == ("v2",)
+        assert conn.execute("SELECT status, version_id, review_required FROM rail_ap_design_association").fetchone() == ("active", "v1", 1)
+        assert conn.execute("SELECT COUNT(*) FROM devices").fetchone() == (0,)
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+    assert target.import_site(new, site_id="source-site")["engineering_merge"]["updates"] == 0
 
 
 def test_batch_lightweight_bundle_contains_original_packages_and_explicit_wps_credentials(
@@ -1203,8 +1250,6 @@ def test_lightweight_export_uses_registry_id_and_legacy_directory_database(
     assert stages == [
         "SOURCE_DB_OPEN",
         "SOURCE_DB_OPEN",
-        "SNAPSHOT_DB_CREATE",
-        "SNAPSHOT_DB_CREATE",
         "ZIP_WRITE",
         "ARTIFACT_FINALIZE",
     ]
@@ -1404,7 +1449,7 @@ def test_lightweight_package_rejects_missing_required_file_and_checksum_mismatch
         for info in source.infolist():
             value = (
                 b"tampered"
-                if info.filename == "device-management/devices.csv"
+                if info.filename == "site/db/devices.db"
                 else source.read(info.filename)
             )
             target.writestr(info, value)

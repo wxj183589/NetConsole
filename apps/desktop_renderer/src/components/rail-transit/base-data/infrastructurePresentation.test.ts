@@ -41,9 +41,10 @@ describe('infrastructure hierarchy presentation',()=>{
     expect(fields).toContainEqual({label:'建设项目',value:'一期 初建、二期 扩建'})
     expect(fields).toContainEqual({label:'工程名称',value:'工程名'})
     expect(fields).toContainEqual({label:'下属交换机',value:'1'})
-    expect(fields.some(field=>field.value.includes('过去工程名'))).toBe(false)
+    expect(fields.find(field=>field.label==='历史名称')?.value).toContain('过去工程名')
     expect(uniqueDevices(node.devices)).toHaveLength(1)
     expect(nodeFields({...start,code:'',projects:[]})).toEqual([
+      {label:'正式站名',value:'待核实'}, {label:'车站状态',value:'待核实'},
       {label:'建设阶段',value:'未指定'}, {label:'参与调试',value:'未指定'},
       {label:'下属交换机',value:'0'},
     ])

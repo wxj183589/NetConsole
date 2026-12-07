@@ -28,6 +28,7 @@ export interface PublishedDesignPoint {
   formal_start_station?: string
   formal_end_station?: string
   association: DesignAssociation | null
+  association_device_missing?: boolean
 }
 
 export interface DesignAssociationHistory {

@@ -42,7 +42,6 @@ from netconsole.services.ap_identity import ApIdentityQueryService
 from netconsole.services.job_center.task_result_rollout import (
     TaskResultRolloutService,
 )
-from netconsole.services.job_center.job_context import BackgroundTaskCancelled
 from netconsole.services.site_sync import (
     COLLECTION_RETURN,
     FIELD_COLLECTION,
@@ -2069,7 +2068,7 @@ class SitePackageService:
                         "sites/ 下每个 ZIP 可分别使用原有轻量包导入功能恢复。\n"
                         "wps-connections/ 保存 WPS 文档连接及明文令牌；"
                         "table-column-preferences.json 保存列布局；导入单个局点轻量包后会尝试恢复布局。\n"
-                        "警告：总包未经加密，含设备密码及 WPS 明文令牌，请严格限制访问。\n"
+                        "警告：总包未经加密，含 WPS 明文令牌，请严格限制访问。\n"
                     ))
             if check_cancel is not None:
                 check_cancel()
@@ -2137,86 +2136,21 @@ class SitePackageService:
                 prefix="netconsole-lightweight-export-", dir=self.paths.temp_dir
             ) as temp:
                 root = Path(temp) / "package"
-                module_roots = {
-                    "device_management": root / "device-management",
-                    "ac_management": root / "ac-management",
-                    "trackside_ap_business": root / "trackside-ap-business",
-                    "rail_transit_base_data": root / "rail-transit-base-data",
-                }
-                for module_root in module_roots.values():
-                    module_root.mkdir(parents=True, exist_ok=True)
-                components: dict[str, str] = {}
-                component_paths: dict[str, str] = {}
-
-                site_root = root / "site"
-                _atomic_json(
-                    site_root / "site_meta.json",
-                    self.sites.manager.load_site_metadata(site.root_path.name),
-                )
-                if progress:
-                    progress("SNAPSHOT_DB_CREATE", 1, 4, "正在创建 SQLite 一致性快照")
-                snapshot_db = Path(temp) / "export-source.db"
-                _copy_database_snapshot(source_db, snapshot_db)
-                if progress:
-                    progress("SNAPSHOT_DB_CREATE", 2, 4, "SQLite 一致性快照已创建")
-
-                self._lightweight_export_device_csv(
-                    module_roots["device_management"] / "devices.csv",
-                    site,
-                    check_cancel=check_cancel,
-                )
-                component_paths["device_management"] = self._lightweight_component_path(
-                    root,
-                    module_roots["device_management"],
-                    "devices.csv",
-                )
-                components["device_management"] = "devices.csv"
-
-                self._lightweight_export_ac_csv(
-                    module_roots["ac_management"] / "fit-ap-resources.csv",
-                    site,
-                    check_cancel=check_cancel,
-                )
-                component_paths["ac_management"] = self._lightweight_component_path(
-                    root,
-                    module_roots["ac_management"],
-                    "fit-ap-resources.csv",
-                )
-                components["ac_management"] = "fit-ap-resources.csv"
-
-                trackside_tmp = root / "trackside-ap-business.tmp.xlsx"
-                self._lightweight_export_trackside(
-                    module_roots["trackside_ap_business"] / "trackside-ap-business.xlsx",
-                    site,
-                    trackside_tmp,
-                    check_cancel=check_cancel,
-                )
-                trackside_tmp.unlink(missing_ok=True)
-                component_paths[
-                    "trackside_ap_business"
-                ] = self._lightweight_component_path(
-                    root,
-                    module_roots["trackside_ap_business"],
-                    "trackside-ap-business.xlsx",
-                )
-                components["trackside_ap_business"] = "trackside-ap-business.xlsx"
-
-                self._lightweight_export_base_data(
-                    module_roots["rail_transit_base_data"] / "rail-transit-base-data.xlsx",
-                    site,
-                    check_cancel=check_cancel,
-                )
                 from netconsole.services.lightweight_site_database import build_lightweight_database
 
-                engineering = build_lightweight_database(snapshot_db, site_root / "db" / "devices.db")
-                component_paths[
-                    "rail_transit_base_data"
-                ] = self._lightweight_component_path(
-                    root,
-                    module_roots["rail_transit_base_data"],
-                    "rail-transit-base-data.xlsx",
+                site_root = root / "site"
+                metadata = self.sites.manager.load_site_metadata(site.root_path.name)
+                safe_keys = (
+                    "site_id", "site_uuid", "display_name", "schema_version",
+                    "sync_schema_version", "revision", "line_name", "system_type",
+                    "network_domain", "created_at", "updated_at",
                 )
-                components["rail_transit_base_data"] = "rail-transit-base-data.xlsx"
+                _atomic_json(site_root / "site_meta.json", {key: metadata[key] for key in safe_keys if key in metadata})
+                if check_cancel:
+                    check_cancel()
+                engineering = build_lightweight_database(source_db, site_root / "db" / "devices.db")
+                if check_cancel:
+                    check_cancel()
 
                 preferences = _normalize_table_preferences(table_preferences)
                 _atomic_json(root / _LIGHTWEIGHT_TABLE_PREFERENCES, preferences)
@@ -2244,19 +2178,19 @@ class SitePackageService:
                     "databases": ["site/db/devices.db"],
                     "artifacts": [],
                     "required_files": list(_LIGHTWEIGHT_REQUIRED_FILES),
-                    "components": components,
-                    "component_paths": component_paths,
+                    "components": {},
+                    "component_paths": {},
                     "table_preferences_path": _LIGHTWEIGHT_TABLE_PREFERENCES,
                     "checksums": manifest_files,
-                    "contains_credentials": True,
-                    "contains_sensitive_credentials": True,
-                    "device_passwords_included": True,
+                    "contains_credentials": False,
+                    "contains_sensitive_credentials": False,
+                    "device_passwords_included": False,
                     "encrypted": False,
                 }
                 _atomic_json(root / "manifest.json", manifest)
                 _atomic_json(root / "checksums.json", manifest_files)
                 (root / "README.txt").write_text(
-                    "NetConsole 轻量可恢复包；包含当前局点基础数据和设备凭据，不包含历史、原始文件、报告或运行时缓存。请妥善保管。\n",
+                    "NetConsole AP 工程轻量迁移包。包含设计工程依赖与设备关联引用。\n",
                     encoding="utf-8",
                 )
                 with zipfile.ZipFile(
@@ -2277,147 +2211,12 @@ class SitePackageService:
                 "site_uuid": identity["site_uuid"],
                 "base_revision": identity["revision"],
                 "size_bytes": destination.stat().st_size,
-                "contains_credentials": True,
-                "device_passwords_included": True,
+                "contains_credentials": False,
+                "device_passwords_included": False,
                 "encrypted": False,
             }
         finally:
             self.staging_lifecycle.finish_publish_path(staging, staging_journal)
-
-    @staticmethod
-    def _lightweight_component_path(
-        root: Path,
-        module_root: Path,
-        expected_name: str,
-    ) -> str:
-        expected = module_root / expected_name
-        if expected.is_file():
-            return expected.relative_to(root).as_posix()
-        status = module_root / "export-status.json"
-        if status.is_file():
-            return status.relative_to(root).as_posix()
-        raise SiteStorageError(
-            "SITE_EXPORT_FAILED",
-            f"轻量包缺少 {module_root.name} 模块导出结果",
-        )
-
-    def _lightweight_export_device_csv(
-        self,
-        target: Path,
-        site: SiteRecord,
-        *,
-        check_cancel: Callable[[], None] | None,
-    ) -> None:
-        if check_cancel:
-            check_cancel()
-        from netconsole.services.export.common_exporters import export_device_csv
-
-        try:
-            export_device_csv(
-                target,
-                {
-                    "db_path": str(site.root_path / "db" / "devices.db"),
-                    "site_name": site.root_path.name,
-                    "omit_credentials": False,
-                },
-                should_cancel=_lightweight_should_cancel(check_cancel),
-            )
-        except BackgroundTaskCancelled:
-            raise
-        except Exception:
-            self._write_lightweight_unavailable(target.parent, "设备清单导出暂不可用")
-
-    def _lightweight_export_ac_csv(
-        self,
-        target: Path,
-        site: SiteRecord,
-        *,
-        check_cancel: Callable[[], None] | None,
-    ) -> None:
-        if check_cancel:
-            check_cancel()
-        try:
-            from netconsole.core.database import Database
-            from netconsole.repositories.ac_repository import AcRepository
-            from netconsole.services.fit_ap_import_export import FitApImportExportService
-
-            database = Database(site.root_path / "db" / "devices.db")
-            rows = AcRepository(database).list_all_fit_ap_resources_with_metadata()
-            FitApImportExportService(AcRepository(database)).export_ap_csv(target, rows)
-        except BackgroundTaskCancelled:
-            raise
-        except Exception:
-            self._write_lightweight_unavailable(target.parent, "AC 资源导出暂不可用")
-
-    def _lightweight_export_trackside(
-        self,
-        target: Path,
-        site: SiteRecord,
-        tmp_path: Path,
-        *,
-        check_cancel: Callable[[], None] | None,
-    ) -> None:
-        if check_cancel:
-            check_cancel()
-        try:
-            from netconsole.services.trackside_ap_export_service import (
-                export_trackside_ap_business_prepare_and_render,
-            )
-
-            export_trackside_ap_business_prepare_and_render(
-                database_path=site.root_path / "db" / "devices.db",
-                site_name=site.root_path.name,
-                task_id=f"lightweight-{uuid.uuid4().hex}",
-                snapshot_staging_root=self.paths.staging_dir,
-                output_path=target,
-                tmp_path=tmp_path,
-                scope_context={
-                    "site_id": site.site_id,
-                    "display_name": site.display_name,
-                    "line_name": site.line_name or "",
-                    "project_type": site.project_type or "",
-                },
-                should_cancel=_lightweight_should_cancel(check_cancel),
-            )
-        except BackgroundTaskCancelled:
-            raise
-        except Exception:
-            self._write_lightweight_unavailable(target.parent, "轨旁 AP 业务导出暂不可用")
-
-    def _lightweight_export_base_data(
-        self,
-        target: Path,
-        site: SiteRecord,
-        *,
-        check_cancel: Callable[[], None] | None,
-    ) -> None:
-        if check_cancel:
-            check_cancel()
-        try:
-            from netconsole.services.trackside_ap_base_export import (
-                export_trackside_ap_base_xlsx_task,
-            )
-
-            export_trackside_ap_base_xlsx_task(
-                target,
-                {
-                    "site_id": site.root_path.name,
-                    "app_root": str(self.paths.app_root),
-                    "data_root": str(self.paths.data_root),
-                },
-                should_cancel=_lightweight_should_cancel(check_cancel),
-            )
-        except BackgroundTaskCancelled:
-            raise
-        except Exception:
-            self._write_lightweight_unavailable(target.parent, "轨道交通基础资料导出暂不可用")
-
-    @staticmethod
-    def _write_lightweight_unavailable(directory: Path, message: str) -> None:
-        _atomic_json(
-            directory / "export-status.json",
-            {"status": "unavailable", "message": message},
-        )
 
     def inspect_package(
         self,
@@ -2525,6 +2324,15 @@ class SitePackageService:
                     and manifest.get("contains_credentials") is True
                     and manifest.get("device_passwords_included") is True
                 )
+                engineering = manifest.get("ap_design_engineering")
+                engineering_lightweight = (
+                    package_type == LIGHTWEIGHT and version == PACKAGE_FORMAT_VERSION
+                    and manifest.get("package_profile") == package_profile_for_type(LIGHTWEIGHT)
+                    and manifest.get("encrypted") is False
+                    and manifest.get("contains_credentials") is False
+                    and manifest.get("device_passwords_included") is False
+                    and isinstance(engineering, dict) and engineering.get("schema_version") == 2
+                )
                 if (
                     version == PACKAGE_FORMAT_VERSION
                     and package_type == FULL_MIGRATION
@@ -2534,10 +2342,10 @@ class SitePackageService:
                         "SITE_IMPORT_INVALID_PACKAGE",
                         "v4 完整迁移包必须原样包含凭据且不得加密",
                     )
-                if package_type == LIGHTWEIGHT and not plain_lightweight:
+                if package_type == LIGHTWEIGHT and not (plain_lightweight or engineering_lightweight):
                     raise SiteStorageError(
                         "SITE_IMPORT_INVALID_PACKAGE",
-                        "当前轻量包必须使用 v4 lightweight profile 并明确包含设备凭据",
+                        "不支持的轻量迁移包结构、版本或凭据声明",
                     )
                 if not plain_full and not plain_lightweight:
                     if manifest.get("contains_credentials") is not False:
@@ -2560,6 +2368,7 @@ class SitePackageService:
                         manifest,
                         infos,
                         checksums,
+                        engineering_only=engineering_lightweight,
                     )
                 for name, expected in checksums.items():
                     _validate_archive_name(str(name))
@@ -2617,9 +2426,9 @@ class SitePackageService:
                     "can_import": True,
                     "table_preferences": table_preferences,
                 }
-                if plain_lightweight and "ap_design_engineering" in manifest:
+                if (plain_lightweight or engineering_lightweight) and "ap_design_engineering" in manifest:
                     engineering = manifest["ap_design_engineering"]
-                    if not isinstance(engineering, dict) or engineering.get("schema_version") != 1:
+                    if not isinstance(engineering, dict) or engineering.get("schema_version") != (2 if engineering_lightweight else 1):
                         raise SiteStorageError("SITE_IMPORT_UNSUPPORTED", "不支持的 AP 工程轻量包版本")
                     public["ap_design_engineering"] = engineering
                     if target_site_id:
@@ -2629,6 +2438,20 @@ class SitePackageService:
                             reason = ""
                             if metadata.get("site_uuid") != public["site_uuid"]:
                                 reason = "目标局点稳定 ID 与迁移包不一致"
+                            elif engineering_lightweight:
+                                from netconsole.services.lightweight_site_database import merge_engineering
+
+                                with tempfile.TemporaryDirectory(prefix="engineering-preview-", dir=self.paths.temp_dir) as temporary:
+                                    incoming = Path(temporary) / "engineering.db"
+                                    with archive.open("site/db/devices.db") as src, incoming.open("wb") as dst:
+                                        shutil.copyfileobj(src, dst)
+                                    preview = merge_engineering(
+                                        incoming, target / "db" / "devices.db", apply=False,
+                                        package_id=str(public["package_id"]),
+                                    )
+                                public.update(engineering_merge=preview, conflict_count=len(preview["conflicts"]))
+                                if preview["conflicts"]:
+                                    reason = str(preview["conflicts"][0])
                             elif metadata.get("last_lightweight_package_id") != public["package_id"]:
                                 reason = "目标局点已有资料，需核对不同迁移包的工程关系"
                             if reason:
@@ -2656,6 +2479,8 @@ class SitePackageService:
         manifest: dict[str, object],
         infos: list[zipfile.ZipInfo],
         checksums: dict[object, object],
+        *,
+        engineering_only: bool = False,
     ) -> None:
         names = {
             info.filename
@@ -2703,20 +2528,21 @@ class SitePackageService:
             except (KeyError, json.JSONDecodeError) as exc:
                 raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包列设置文件无效") from exc
 
+        expected_components = () if engineering_only else _LIGHTWEIGHT_COMPONENTS
         component_paths = manifest.get("component_paths")
         if not isinstance(component_paths, dict) or set(component_paths) != set(
-            _LIGHTWEIGHT_COMPONENTS
+            expected_components
         ):
             raise SiteStorageError(
                 "SITE_IMPORT_INVALID_PACKAGE", "轻量包缺少完整业务模块声明"
             )
         if len({str(path) for path in component_paths.values()}) != len(
-            _LIGHTWEIGHT_COMPONENTS
+            expected_components
         ):
             raise SiteStorageError(
                 "SITE_IMPORT_INVALID_PACKAGE", "轻量包业务模块不能共用同一文件"
             )
-        for component in _LIGHTWEIGHT_COMPONENTS:
+        for component in expected_components:
             path = component_paths.get(component)
             prefix = _LIGHTWEIGHT_COMPONENT_PREFIXES[component]
             if not isinstance(path, str) or not path.startswith(prefix):
@@ -2854,6 +2680,7 @@ class SitePackageService:
         raw_only: bool = False,
         conflict_resolutions: list[dict[str, object]] | None = None,
         authorization_token: str = "",
+        engineering_preview_token: str = "",
     ) -> dict[str, object]:
         try:
             require_site_operation(
@@ -2910,6 +2737,36 @@ class SitePackageService:
                 imported_root = staging / "site"
                 imported_database = imported_root / "db" / "devices.db"
                 reentry_count = 0
+                engineering = info.get("ap_design_engineering") or {}
+                if engineering.get("schema_version") == 2:
+                    from netconsole.services.lightweight_site_database import merge_engineering
+
+                    if target.exists():
+                        metadata = self.sites.manager.load_site_metadata(target.name)
+                        if metadata.get("site_uuid") != info["site_uuid"]:
+                            raise SiteStorageError("SITE_IMPORT_CONFLICT", "目标局点稳定 ID 与迁移包不一致")
+                        inspected_merge = info.get("engineering_merge", {})
+                        if not engineering_preview_token and (inspected_merge.get("inserts") or inspected_merge.get("updates")):
+                            raise SiteStorageError("SITE_IMPORT_CONFLICT", "请先预览并确认工程资料变更")
+                        preview = merge_engineering(
+                            imported_database, target / "db" / "devices.db", apply=True,
+                            package_id=str(manifest["package_id"]),
+                            expected_preview=engineering_preview_token or str(inspected_merge.get("preview_token") or ""),
+                        )
+                        if preview["conflicts"]:
+                            raise SiteStorageError("SITE_IMPORT_CONFLICT", str(preview["conflicts"][0]))
+                        _remove_temporary_directory(staging)
+                        return {
+                            **self._site_import_result(wanted_id, name, package_type, False, 0, table_preferences=table_preferences),
+                            "engineering_merge": preview,
+                        }
+                    # Build a local database, importing only the engineering tables.
+                    incoming = staging / "engineering.db"
+                    imported_database.replace(incoming)
+                    Database(imported_database).initialize()
+                    preview = merge_engineering(incoming, imported_database, apply=True, package_id=str(manifest["package_id"]))
+                    if preview["conflicts"]:
+                        raise SiteStorageError("SITE_IMPORT_CONFLICT", str(preview["conflicts"][0]))
                 if target.exists() and info.get("ap_design_engineering"):
                     from netconsole.services.lightweight_site_database import engineering_difference
 

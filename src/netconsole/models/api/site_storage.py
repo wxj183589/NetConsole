@@ -94,6 +94,7 @@ class SiteConflictResolution(ApiModel):
 
 
 class SiteImportRequest(ApiModel):
+    engineering_preview_token: str = Field(default="", max_length=64)
     package_path: str = Field(min_length=1, max_length=32_767)
     site_id: str = Field(default="", max_length=63)
     display_name: str = Field(default="", max_length=128)

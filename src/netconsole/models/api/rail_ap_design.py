@@ -93,6 +93,7 @@ class DesignPublishPreview(ApiModel):
 
 
 class PublishedDesignPoint(ApiModel):
+    association_device_missing: bool = False
     formal_interval_uid: str = ""
     formal_section_uid: str = ""
     formal_section_name: str = ""

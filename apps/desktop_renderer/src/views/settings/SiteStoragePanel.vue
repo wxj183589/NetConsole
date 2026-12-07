@@ -36,6 +36,7 @@ const importDialogVisible = ref(false)
 const importInspection = ref<SitePackageInspection | null>(null)
 const importPackagePath = ref('')
 const importMode = ref<'new' | 'replace' | 'merge'>('new')
+const engineeringMerge = computed(() => importInspection.value?.ap_design_engineering?.schema_version === 2)
 const importSiteId = ref('')
 const importDisplayName = ref('')
 const importTargetSiteId = ref('')
@@ -516,13 +517,6 @@ async function exportCurrent(packageType: SitePackageType): Promise<void> {
     if (packageType === 'full_migration') {
       ElMessage.warning('完整迁移包包含设备用户名和密码，且未加密，请仅保存到可信位置并妥善保管。')
     }
-    if (packageType === 'lightweight') {
-      await ElMessageBox.confirm(
-        '轻量包会包含设备连接密码，并汇总设备、AC、轨旁 AP 和轨道交通基础资料。请仅保存到可信位置；manifest 不包含密码值，脱敏包仍会继续脱敏。',
-        '导出轻量包确认',
-        { type: 'warning', confirmButtonText: '确认导出', cancelButtonText: '取消', closeOnClickModal: false, closeOnPressEscape: false },
-      )
-    }
     const date = new Date().toISOString().slice(0, 10).replaceAll('-', '')
     const displayName = context.displayName || activeRecord?.display_name || context.siteId
     const names: Record<SitePackageType, string> = {
@@ -627,7 +621,7 @@ async function exportSelectedLightweightBundle(): Promise<void> {
   busy.value = true
   try {
     await ElMessageBox.confirm(
-      siteStorageText('site_storage.batch_export.confirm_message', '将 {count} 个局点打包为一个 ZIP，内含各局点轻量包、WPS 连接参数、明文脚本令牌及本地表格列设置。文件不加密，泄露可能导致设备和 WPS 文档被访问。请仅保存到可信位置。', { count: siteIds.length }),
+      siteStorageText('site_storage.batch_export.confirm_message', '将 {count} 个局点打包为一个 ZIP，内含各局点工程轻量包、WPS 连接参数、明文脚本令牌及本地表格列设置。文件不加密，请仅保存到可信位置。', { count: siteIds.length }),
       siteStorageText('site_storage.batch_export.confirm_title', '批量导出敏感信息确认'),
       { type: 'warning', confirmButtonText: siteStorageText('site_storage.batch_export.confirm_button', '我已知晓风险，继续导出'), cancelButtonText: siteStorageText('site_storage.batch_export.cancel_button', '取消'), closeOnClickModal: false },
     )
@@ -672,6 +666,7 @@ async function importPackage(): Promise<void> {
 
 async function executeImport(): Promise<void> {
   const inspected = importInspection.value
+  let engineeringPreviewToken = ''
   if (!inspected || !importPackagePath.value) return
   if (importMode.value === 'new' && (!importSiteId.value.trim() || !importDisplayName.value.trim())) {
     ElMessage.warning('请填写局点标识和显示名称')
@@ -681,7 +676,26 @@ async function executeImport(): Promise<void> {
     ElMessage.warning('请选择要替换的局点')
     return
   }
-  if (importMode.value === 'replace') {
+  if (importMode.value === 'replace' && engineeringMerge.value) {
+    if (!importTargetSiteId.value) return
+    try {
+      const current = await inspectSitePackage(importPackagePath.value, importTargetSiteId.value)
+      importInspection.value = current
+      if (!current.can_import || !current.engineering_merge) return
+      const preview = current.engineering_merge
+      if (inspected.engineering_merge?.preview_token !== preview.preview_token) return
+      engineeringPreviewToken = preview.preview_token
+      const confirmed = await confirmAction({
+        type: 'DANGER', title: '确认合并 AP 工程资料',
+        message: `新增 ${preview.inserts} 条，更新 ${preview.updates} 条，待匹配设备 ${preview.unmatched_ap_refs.length} 台。`,
+        confirmText: '确认合并',
+      })
+      if (!confirmed) return
+    } catch (cause) {
+      showError(cause, '工程迁移预览失败')
+      return
+    }
+  } else if (importMode.value === 'replace') {
     const target = sites.value.find((site) => site.site_id === importTargetSiteId.value)
     const confirmed = await confirmAction({ type: 'DANGER', title: '替换现有局点', message: `“${target?.display_name || importTargetSiteId.value}”将先创建完整备份，再由迁移包替换。`, confirmText: '确认替换局点' })
     if (!confirmed) return
@@ -699,7 +713,8 @@ async function executeImport(): Promise<void> {
     const task = await importSite({
       package_path: importPackagePath.value,
       ...(importMode.value === 'new' ? { site_id: importSiteId.value.trim(), display_name: importDisplayName.value.trim() } : {}),
-      ...(importMode.value === 'replace' ? { replace_site_id: importTargetSiteId.value, display_name: importDisplayName.value.trim() } : {}),
+      ...(importMode.value === 'replace' ? { replace_site_id: importTargetSiteId.value, display_name: importDisplayName.value.trim(),
+        ...(engineeringPreviewToken ? { engineering_preview_token: engineeringPreviewToken } : {}) } : {}),
       ...(importMode.value === 'merge' ? { site_id: inspected.target_site_id || importTargetSiteId.value, raw_only: importRawOnly.value, conflict_resolutions: resolutions } : {}),
     })
     importDialogVisible.value = false
@@ -900,7 +915,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
               <el-dropdown-item command="sanitized_share">导出脱敏分享包</el-dropdown-item>
               <el-dropdown-item command="field_collection">导出现场采集包</el-dropdown-item>
               <el-dropdown-item command="collection_return">导出采集回传包</el-dropdown-item>
-              <el-dropdown-item command="lightweight" divided>导出轻量包（含设备密码）</el-dropdown-item>
+              <el-dropdown-item command="lightweight" divided>导出 AP 工程轻量包</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
@@ -1082,7 +1097,8 @@ function displayValue(value: unknown): string { if (value === null || value === 
           <el-descriptions-item label="版本">基准 {{ importInspection.base_revision }}<template v-if="importInspection.local_revision !== undefined"> / 本地 {{ importInspection.local_revision }}</template></el-descriptions-item>
         </el-descriptions>
         <el-alert v-if="importInspection.package_type === 'full_migration' && importInspection.contains_credentials" title="完整迁移包包含设备用户名和密码，请妥善保管。" type="warning" :closable="false" show-icon />
-        <el-alert v-else-if="importInspection.package_type === 'lightweight'" title="轻量包可直接恢复为新局点或替换现有局点；仅包含当前基础业务数据和设备凭据，不包含历史、原始文件、报告或运行时缓存。" type="info" :closable="false" show-icon />
+        <el-alert v-else-if="engineeringMerge" title="工程包包含设计依赖和关联引用。缺少实际设备的引用需待匹配。" type="info" :closable="false" show-icon />
+        <el-alert v-else-if="importInspection.package_type === 'lightweight'" title="此旧版轻量包包含设备凭据。" type="warning" :closable="false" show-icon />
         <el-alert v-else-if="importInspection.credential_reentry_count > 0" title="该数据包不包含设备凭据，导入后需要重新录入。" type="warning" :closable="false" show-icon />
 
         <div v-if="importInspection.ap_design_engineering" class="preflight-grid">
@@ -1091,6 +1107,16 @@ function displayValue(value: unknown): string { if (value === null || value === 
           <span><strong>{{ importInspection.ap_design_engineering.counts.rail_ap_design_association || 0 }}</strong> 设备关联记录</span>
         </div>
         <el-alert v-if="importInspection.engineering_conflict_reason" type="error" :title="importInspection.engineering_conflict_reason" :closable="false" />
+        <ul v-if="importInspection.engineering_merge?.conflicts.length">
+          <li v-for="(reason, index) in importInspection.engineering_merge.conflicts" :key="index">{{ reason }}</li>
+        </ul>
+        <details v-for="publication in importInspection.engineering_merge?.publications" :key="publication.project_id">
+          <summary>{{ publication.before_version }} → {{ publication.after_version }}（{{ publication.points.length }} 点）</summary>
+          <ul><li v-for="point in publication.points" :key="point.point_id">
+            {{ point.code || point.point_id }} · {{ ({ added: '新增', removed: '移除', changed: '变更' })[point.kind] || point.kind }}
+            <span v-for="(values, field) in point.fields" :key="field"> · {{ field }} {{ values[0] ?? '—' }} → {{ values[1] ?? '—' }}</span>
+          </li></ul>
+        </details>
         <div v-if="importInspection.package_type === 'collection_return'" class="preflight-grid">
           <span><strong>{{ importInspection.new_files || 0 }}</strong> 新增文件</span>
           <span><strong>{{ importInspection.new_tasks || 0 }}</strong> 新增任务</span>
@@ -1105,7 +1131,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
         <div v-if="importInspection.package_type !== 'collection_return'" class="import-options">
           <el-radio-group v-model="importMode">
             <el-radio-button value="new">恢复为新局点</el-radio-button>
-            <el-radio-button value="replace">替换现有局点</el-radio-button>
+            <el-radio-button value="replace">{{ engineeringMerge ? '合并至现有局点' : '替换现有局点' }}</el-radio-button>
           </el-radio-group>
           <el-form label-position="top">
             <template v-if="importMode === 'new'">
@@ -1113,12 +1139,12 @@ function displayValue(value: unknown): string { if (value === null || value === 
               <el-form-item label="显示名称"><el-input v-model="importDisplayName" /></el-form-item>
             </template>
             <template v-else>
-              <el-form-item label="替换目标">
-                <el-select v-model="importTargetSiteId" class="full-width">
+              <el-form-item :label="engineeringMerge ? '合并目标' : '替换目标'">
+                <el-select v-model="importTargetSiteId" class="full-width" @change="engineeringMerge && (importInspection.can_import = true)">
                   <el-option v-for="site in sites" :key="site.site_id" :label="site.display_name" :value="site.site_id" />
                 </el-select>
               </el-form-item>
-              <el-form-item label="导入后显示名称"><el-input v-model="importDisplayName" /></el-form-item>
+              <el-form-item v-if="!engineeringMerge" label="导入后显示名称"><el-input v-model="importDisplayName" /></el-form-item>
             </template>
           </el-form>
         </div>
@@ -1157,7 +1183,9 @@ function displayValue(value: unknown): string { if (value === null || value === 
       </template>
       <template #footer>
         <el-button @click="importDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="busy" :disabled="!importInspection?.can_import" @click="executeImport">导入并合并</el-button>
+        <el-button type="primary" :loading="busy" :disabled="!importInspection?.can_import" @click="executeImport">
+          {{ engineeringMerge && importMode === 'replace' ? (importInspection?.engineering_merge ? '确认合并…' : '预览工程变更') : '导入并合并' }}
+        </el-button>
       </template>
     </el-dialog>
   </section>
