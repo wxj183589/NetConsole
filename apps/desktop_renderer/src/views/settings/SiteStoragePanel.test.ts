@@ -196,7 +196,7 @@ describe('SiteStoragePanel', () => {
     expect(wrapper.text()).toContain('项目类型未填写')
   })
 
-  it('exports selected sites together with column preferences after explicit credential warning', async () => {
+  it('exports only selected sites with column preferences after confirmation', async () => {
     vi.mocked(api.listSites).mockResolvedValueOnce([
       site(), site({ site_id: 'line-12', display_name: '十二号线', active: false }),
     ])
@@ -213,7 +213,7 @@ describe('SiteStoragePanel', () => {
     await flushPromises()
 
     expect(ElMessageBox.confirm).toHaveBeenCalledWith(
-      expect.stringContaining('明文脚本令牌'), expect.any(String), expect.any(Object),
+      expect.stringContaining('WPS 连接配置需在目标环境重新配置'), expect.any(String), expect.any(Object),
     )
     expect(api.exportLightweightBundle).toHaveBeenCalledWith(
       ['demo'], 'C:\\exports\\bundle.zip', expect.any(Object),
@@ -221,7 +221,7 @@ describe('SiteStoragePanel', () => {
     expect(adapter.openTaskWindow).toHaveBeenCalled()
   })
 
-  it('localizes the batch lightweight export risk flow in English', async () => {
+  it('localizes the batch lightweight export confirmation in English', async () => {
     setAppLocale('en_US')
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
     adapter.selectSiteExportDestination.mockResolvedValueOnce({ cancelled: true } as never)
@@ -235,9 +235,9 @@ describe('SiteStoragePanel', () => {
     await flushPromises()
 
     expect(ElMessageBox.confirm).toHaveBeenCalledWith(
-      expect.stringContaining('plaintext script tokens'),
-      'Confirm sensitive batch export',
-      expect.objectContaining({ confirmButtonText: 'I understand the risk and want to continue', cancelButtonText: 'Cancel' }),
+      expect.stringContaining('Reconfigure device passwords and WPS connections'),
+      'Confirm batch export',
+      expect.objectContaining({ confirmButtonText: 'Continue export', cancelButtonText: 'Cancel' }),
     )
   })
 

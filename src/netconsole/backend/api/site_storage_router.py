@@ -633,6 +633,12 @@ def export_site(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(_desktop), Depends(_persistent_storage)],
 )
+@router.post(
+    "/sites/export-lightweight-bundle/v2",
+    response_model=SiteTaskResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(_desktop), Depends(_persistent_storage)],
+)
 def export_lightweight_bundle(
     request: Request, payload: SiteBatchLightweightExportRequest
 ) -> SiteTaskResponse:

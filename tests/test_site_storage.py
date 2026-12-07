@@ -1027,7 +1027,7 @@ def test_site_package_sanitizes_credentials_and_has_checksums(tmp_path: Path) ->
     ]
 
 
-def test_lightweight_package_round_trips_engineering_without_device_inventory(
+def test_lightweight_package_round_trips_device_inventory_without_credentials(
     tmp_path: Path,
 ) -> None:
     paths = _paths(tmp_path)
@@ -1035,12 +1035,39 @@ def test_lightweight_package_round_trips_engineering_without_device_inventory(
     sites.create_site("site-one", "一号线")
     secret = "Lightweight-Device-Password-123"
     with sqlite3.connect(paths.site_db_path("site-one")) as connection:
+        from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA
+        from netconsole.core.sqlite_utils import configure_sqlite_connection
+
+        configure_sqlite_connection(connection)
+        connection.execute("INSERT INTO device_groups VALUES (42, 'site-one', '无线设备', 0, '', '')")
         connection.execute(
             "INSERT INTO devices (device_uuid, name, primary_address, device_vendor, "
             "device_type, username, password, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))",
             ("device-1", "H3C-AC", "192.0.2.20", "H3C", "AC", "admin", secret),
         )
+        connection.execute("UPDATE devices SET group_id=42 WHERE device_uuid='device-1'")
+        connection.execute("INSERT INTO rail_infra_node VALUES ('station-1', 'station', '101', '正式站名')")
+        connection.execute("INSERT INTO rail_infra_node_name VALUES ('name-1', 'station-1', '工程站名', 'engineering', 'fixture', NULL, NULL)")
+        connection.execute("INSERT INTO rail_infra_node_layout (node_uid, sort_order) VALUES ('station-1', 3)")
+        connection.execute("INSERT INTO rail_infra_device_link (node_uid, device_uuid) VALUES ('station-1', 'device-1')")
+        connection.execute("INSERT INTO rail_infra_ac_service VALUES ('device-1', 'station-1')")
+        connection.execute(
+            "INSERT INTO ac_fit_ap_resources (ac_device_uuid, ap_uuid, ap_name, ap_mac, collected_at, updated_at) "
+            "VALUES ('device-1', 'ap-1', '现场 AP', '0011-2233-4455', datetime('now'), datetime('now'))"
+        )
+        for ddl in AP_DESIGN_SCHEMA:
+            connection.execute(ddl)
+        connection.execute("INSERT INTO rail_ap_design_schema VALUES (1)")
+        connection.execute("INSERT INTO rail_ap_design_project VALUES ('p', '工程', 'v1', '')")
+        connection.execute("INSERT INTO rail_ap_design_version VALUES ('v1', 'p', 1, 'published', 1, '{}', '')")
+        connection.execute("INSERT INTO rail_ap_design_version VALUES ('v2', 'p', 2, 'draft', 1, '{}', '')")
+        connection.execute("INSERT INTO rail_ap_design_point_identity VALUES ('point', 'p')")
+        connection.execute(
+            "INSERT INTO rail_ap_design_point VALUES (?, 'point', 'p', 0, ?)",
+            ("v1", json.dumps({"code": "AP-1", "mileage_m": 100, "direction": "up"})),
+        )
+        connection.execute("INSERT INTO rail_ap_design_association VALUES ('a','point','v1','ap-1','active',0,'','')")
         connection.commit()
     for relative in (
         "history/device-history.json",
@@ -1070,14 +1097,14 @@ def test_lightweight_package_round_trips_engineering_without_device_inventory(
         assert secret.encode() not in payload
         with sqlite3.connect(":memory:") as snapshot:
             snapshot.deserialize(payload)
-            assert snapshot.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 0
+            assert snapshot.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
         assert "site/site_meta.json" in names
         assert "site/db/devices.db" in names
         assert "checksums.json" in names
         assert "README.txt" in names
     assert "device-management/devices.csv" not in names
     assert "ac-management/fit-ap-resources.csv" not in names
-    assert manifest["ap_design_engineering"]["schema_version"] == 2
+    assert manifest["ap_design_engineering"]["schema_version"] == 3
     assert secret not in manifest_bytes.decode("utf-8")
     assert not any(
         any(part.casefold() in {"logs", "history", "raw", "artifact", "artifacts", "backup", "cache", "staging", "temp"}
@@ -1110,8 +1137,18 @@ def test_lightweight_package_round_trips_engineering_without_device_inventory(
         Database(target_paths.site_db_path("restored-site"))
     ).get_by_uuid("device-1")
     assert imported["package_type"] == "lightweight"
-    assert imported["requires_credentials"] is False
-    assert restored is None
+    assert restored is not None
+    assert restored.ssh_password is None
+    with sqlite3.connect(target_paths.site_db_path("restored-site")) as connection:
+        assert connection.execute("SELECT id, site_id, name FROM device_groups WHERE id=42").fetchone() == (42, "restored-site", "无线设备")
+        assert connection.execute("SELECT official_name FROM rail_infra_node").fetchone() == ("正式站名",)
+        assert connection.execute("SELECT name_id, name FROM rail_infra_node_name").fetchone() == ("name-1", "工程站名")
+        assert connection.execute("SELECT node_uid, sort_order FROM rail_infra_node_layout").fetchone() == ("station-1", 3)
+        assert connection.execute("SELECT * FROM rail_infra_ac_service").fetchone() == ("device-1", "station-1")
+        assert connection.execute("SELECT ap_uuid, ap_name FROM ac_fit_ap_resources").fetchone() == ("ap-1", "现场 AP")
+        assert connection.execute("SELECT id, status FROM rail_ap_design_version ORDER BY number").fetchall() == [("v1", "published"), ("v2", "draft")]
+        assert connection.execute("SELECT id, point_id, version_id, ap_uuid FROM rail_ap_design_association").fetchone() == ("a", "point", "v1", "ap-1")
+        assert not connection.execute("PRAGMA foreign_key_check").fetchall()
     assert target_sites.get_site("restored-site")["display_name"] == "恢复轻量局点"
     restored_packages = SitePackageService(target_paths, target_sites)
     assert restored_packages.inspect_package(package, target_site_id="restored-site")["can_import"]
@@ -1176,12 +1213,12 @@ def test_engineering_package_previews_version_and_rolls_back_stale_confirmation(
     assert target.import_site(new, site_id="source-site")["engineering_merge"]["updates"] == 0
 
 
-def test_batch_lightweight_bundle_contains_original_packages_and_explicit_wps_credentials(
+def test_batch_lightweight_bundle_excludes_wps_and_unselected_sites(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     paths = _paths(tmp_path)
     sites = SiteApplicationService(paths)
-    for site_id in ("site-one", "site-two"):
+    for site_id in ("site-one", "site-two", "not-selected"):
         sites.create_site(site_id, site_id)
     wps = WpsSyncRepository(paths, "site-one", protect=_test_wps_protection, unprotect=_test_wps_protection)
     wps.initialize()
@@ -1197,7 +1234,7 @@ def test_batch_lightweight_bundle_contains_original_packages_and_explicit_wps_cr
         timeout_seconds=30,
         token="Plaintext-Token-For-Bundle-Test",
     )
-    monkeypatch.setattr(WpsSyncRepository, "resolve_token", lambda self, target: "Plaintext-Token-For-Bundle-Test")
+    monkeypatch.setattr(WpsSyncRepository, "resolve_token", lambda *args: pytest.fail("lightweight export must not resolve tokens"))
     package = tmp_path / "exports" / "bundle.zip"
     result = SitePackageService(paths, sites).export_lightweight_bundle(
         ["site-one", "site-two"], package,
@@ -1206,13 +1243,12 @@ def test_batch_lightweight_bundle_contains_original_packages_and_explicit_wps_cr
     assert result["site_count"] == 2
     with zipfile.ZipFile(package) as bundle:
         manifest = json.loads(bundle.read("manifest.json"))
-        assert manifest["wps_tokens_plaintext"] is True
+        assert manifest["format_version"] == 2
+        assert manifest["wps_tokens_plaintext"] is False
+        assert manifest["contains_credentials"] is False
         assert manifest["encrypted"] is False
-        assert "Plaintext-Token-For-Bundle-Test" not in bundle.read("manifest.json").decode("utf-8")
-        config = json.loads(bundle.read("wps-connections/site-one.json"))
-        assert config["targets"][0]["token"] == "Plaintext-Token-For-Bundle-Test"
-        assert json.loads(bundle.read("wps-connections/site-two.json"))["targets"] == []
-        assert json.loads(bundle.read("table-column-preferences.json"))["rail.trackside-ap-business.table.main"]["order"] == ["site"]
+        assert set(bundle.namelist()) == {"manifest.json", "README.txt", "sites/site-one.zip", "sites/site-two.zip"}
+        assert "app_version" in manifest and "build_commit" in manifest
         for site_id in ("site-one", "site-two"):
             nested = tmp_path / f"{site_id}.zip"
             nested.write_bytes(bundle.read(f"sites/{site_id}.zip"))
@@ -1265,7 +1301,7 @@ def test_lightweight_export_uses_registry_id_and_legacy_directory_database(
         assert connection.execute("PRAGMA schema_version").fetchone() is not None
 
 
-def test_batch_lightweight_export_reads_wps_from_legacy_directory_database(
+def test_batch_lightweight_export_excludes_wps_from_legacy_directory_database(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1303,7 +1339,7 @@ def test_batch_lightweight_export_reads_wps_from_legacy_directory_database(
     monkeypatch.setattr(
         WpsSyncRepository,
         "resolve_token",
-        lambda self, target: "Legacy-Directory-Token",
+        lambda *args: pytest.fail("lightweight export must not resolve tokens"),
     )
 
     package = tmp_path / "exports" / "legacy-batch.zip"
@@ -1313,11 +1349,8 @@ def test_batch_lightweight_export_reads_wps_from_legacy_directory_database(
 
     assert result["site_count"] == 1
     with zipfile.ZipFile(package) as bundle:
-        settings = json.loads(
-            bundle.read(f"wps-connections/{legacy['site_id']}.json")
-        )
-    assert settings["site_id"] == legacy["site_id"]
-    assert settings["targets"][0]["token"] == "Legacy-Directory-Token"
+        assert f"sites/{legacy['site_id']}.zip" in bundle.namelist()
+        assert not any(name.startswith("wps-connections/") for name in bundle.namelist())
 
 
 def test_lightweight_export_missing_source_database_fails_without_autoinit(
@@ -1423,6 +1456,7 @@ def test_lightweight_package_round_trips_table_preferences_and_keeps_old_layout_
 
 def test_lightweight_package_rejects_missing_required_file_and_checksum_mismatch(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     paths = _paths(tmp_path / "source")
     sites = SiteApplicationService(paths)
@@ -1456,6 +1490,19 @@ def test_lightweight_package_rejects_missing_required_file_and_checksum_mismatch
     with pytest.raises(SiteStorageError) as checksum_error:
         packages.inspect_package(tampered)
     assert checksum_error.value.code == "SITE_IMPORT_CHECKSUM_FAILED"
+
+    inspect_package = packages.inspect_package
+
+    def replace_after_inspection(*args, **kwargs):
+        result = inspect_package(*args, **kwargs)
+        tampered.replace(package)
+        return result
+
+    monkeypatch.setattr(packages, "inspect_package", replace_after_inspection)
+    with pytest.raises(SiteStorageError) as changed_error:
+        packages.import_site(package, site_id="changed-after-inspection")
+    assert changed_error.value.code == "SITE_IMPORT_CHECKSUM_FAILED"
+    assert not paths.site_dir("changed-after-inspection").exists()
 
 
 @pytest.mark.parametrize("package_type", ["full_migration", "sanitized_share"])

@@ -21,6 +21,7 @@ from threading import RLock
 from typing import Callable, Iterator
 
 from netconsole.core import app_logger
+from netconsole.core.build_metadata import current_build_metadata
 from netconsole.core.database import Database
 from netconsole.core.device_credential_store import (
     repair_device_credential_states,
@@ -28,6 +29,7 @@ from netconsole.core.device_credential_store import (
 )
 from netconsole.core.interprocess_lock import interprocess_file_lock
 from netconsole.core.paths import PathResolver
+from netconsole.services.lightweight_site_database import MIGRATION_SCHEMA_VERSION
 from netconsole.core.data_root_configuration import (
     describe_data_root_location,
     recommended_data_root,
@@ -266,6 +268,36 @@ def _normalize_table_preferences(value: object) -> dict[str, object]:
     if len(encoded) > 256 * 1024:
         raise SiteStorageError("SITE_EXPORT_PREFERENCES_INVALID", "列设置超过大小限制")
     return normalized
+
+
+def _portable_table_preferences(value: object) -> dict[str, object]:
+    layouts = _normalize_table_preferences(value)
+    portable = {}
+    for key, layout in layouts.items():
+        if not isinstance(layout, dict):
+            continue
+        def identifier(value: object) -> bool:
+            return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", value) is not None
+
+        clean: dict[str, object] = {}
+        if layout.get("version") == 1:
+            clean["version"] = 1
+        if isinstance(layout.get("order"), list):
+            clean["order"] = [column for column in layout["order"] if identifier(column)]
+        if isinstance(layout.get("columns"), list):
+            clean["columns"] = [
+                {
+                    key: value for key, value in column.items()
+                    if key == "key"
+                    or key == "visible" and type(value) is bool
+                    or key == "width" and type(value) is int and 0 < value <= 10000
+                    or key == "fixed" and (value is False or value in ("left", "right"))
+                }
+                for column in layout["columns"]
+                if isinstance(column, dict) and identifier(column.get("key"))
+            ]
+        portable[key] = clean
+    return portable
 
 
 def _atomic_json(path: Path, value: object) -> None:
@@ -1963,29 +1995,20 @@ class SitePackageService:
         check_cancel: Callable[[], None] | None = None,
         progress: Callable[[str, int, int, str], None] | None = None,
     ) -> dict[str, object]:
-        """Export multiple original lightweight packages and portable WPS settings.
-
-        This is an export-only outer ZIP; each nested site ZIP remains an
-        ordinary, independently importable lightweight package. WPS tokens are
-        intentionally plain text per explicit user opt-in and never logged.
-        """
+        """Publish selected, independently restorable packages without WPS data."""
         selected = list(dict.fromkeys(site_ids))
         if not selected or len(selected) > 100 or len(selected) != len(site_ids):
             raise SiteStorageError("SITE_EXPORT_SCOPE_INVALID", "请选择 1 至 100 个不重复局点")
         selected = [validate_site_id(site_id) for site_id in selected]
-        selected_records: dict[str, SiteRecord] = {}
-        for site_id in selected:
-            selected_records[site_id] = self.sites.registry.get(site_id)
-        preferences = _normalize_table_preferences(table_preferences)
-        encoded_preferences = json.dumps(preferences, ensure_ascii=False).encode("utf-8")
+        site_records = {site_id: self.sites.registry.get(site_id) for site_id in selected}
+        preferences = _portable_table_preferences(table_preferences)
+        build = current_build_metadata(self.paths.app_root)
 
         destination = Path(destination).expanduser().resolve()
         if destination.suffix.casefold() != ".zip":
             destination = destination.with_suffix(".zip")
         destination.parent.mkdir(parents=True, exist_ok=True)
         self.paths.temp_dir.mkdir(parents=True, exist_ok=True)
-        from netconsole.models.wps_sync import TRACKSIDE_AP_WPS_BUSINESS_KEY
-        from netconsole.repositories.wps_sync_repository import WpsSyncRepository
 
         staging, journal = self.staging_lifecycle.begin_publish_path(destination)
         try:
@@ -2011,64 +2034,33 @@ class SitePackageService:
                         bundle.write(original_package, package_member, compress_type=zipfile.ZIP_STORED)
                         checksums[package_member] = _sha256(original_package)
 
-                        # The stable registry ID is the package identity, while
-                        # the WPS database remains under the physical site
-                        # directory for legacy Chinese-named sites.
-                        repository = WpsSyncRepository(
-                            self.paths, selected_records[site_id].root_path.name
-                        )
-                        targets: list[dict[str, object]] = []
-                        if repository.path.is_file():
-                            try:
-                                for target in repository.list_targets(TRACKSIDE_AP_WPS_BUSINESS_KEY):
-                                    targets.append({
-                                        "business_key": target.business_key,
-                                        "target_code": target.target_code,
-                                        "target_type": target.target_type.value,
-                                        "target_name": target.target_name,
-                                        "document_open_url": target.document_open_url,
-                                        "webhook_url": target.webhook_url,
-                                        "expected_document_id": target.expected_document_id,
-                                        "enabled": target.enabled,
-                                        "protocol_version": target.protocol_version,
-                                        "timeout_seconds": target.timeout_seconds,
-                                        "binding_id": target.binding_id,
-                                        "token_configured": target.token_configured,
-                                        "token": repository.resolve_token(target),
-                                    })
-                            except Exception as exc:
-                                raise SiteStorageError(
-                                    "SITE_EXPORT_WPS_CREDENTIAL_UNAVAILABLE",
-                                    "当前局点 WPS 连接或令牌无法读取，已停止批量导出",
-                                ) from exc
-                        settings_member = f"wps-connections/{site_id}.json"
-                        settings = json.dumps({"site_id": site_id, "targets": targets}, ensure_ascii=False, indent=2).encode("utf-8")
-                        bundle.writestr(settings_member, settings)
-                        checksums[settings_member] = hashlib.sha256(settings).hexdigest()
-                        site_packages.append({"site_id": site_id, "package": package_member, "wps_settings": settings_member})
+                        site_packages.append({
+                            "site_id": site_id,
+                            "site_name": site_records[site_id].display_name,
+                            "package": package_member,
+                            "size_bytes": original_package.stat().st_size,
+                            "sha256": checksums[package_member],
+                        })
 
-                    preferences_member = "table-column-preferences.json"
-                    bundle.writestr(preferences_member, encoded_preferences)
-                    checksums[preferences_member] = hashlib.sha256(encoded_preferences).hexdigest()
                     manifest = {
                         "format": "netconsole-lightweight-bundle",
-                        "format_version": 1,
+                        "format_version": 2,
+                        "app_version": APP_VERSION.removeprefix("v"),
+                        "build_commit": build.get("backend_commit") or build.get("git_commit_full") or "unknown",
+                        "build_dirty": build.get("build_dirty"),
                         "created_at": _now(),
                         "site_count": len(selected),
                         "sites": site_packages,
-                        "column_preferences": preferences_member,
-                        "contains_credentials": True,
-                        "wps_tokens_plaintext": True,
+                        "contains_credentials": False,
+                        "wps_tokens_plaintext": False,
                         "encrypted": False,
                         "checksums": checksums,
                     }
                     bundle.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
                     bundle.writestr("README.txt", (
                         "NetConsole 多局点轻量包汇总（仅导出）。\n"
-                        "sites/ 下每个 ZIP 可分别使用原有轻量包导入功能恢复。\n"
-                        "wps-connections/ 保存 WPS 文档连接及明文令牌；"
-                        "table-column-preferences.json 保存列布局；导入单个局点轻量包后会尝试恢复布局。\n"
-                        "警告：总包未经加密，含 WPS 明文令牌，请严格限制访问。\n"
+                        "sites/ 下的局点包可以逐个预检与恢复。\n"
+                        "WPS 配置及令牌需在目标环境重新配置。\n"
                     ))
             if check_cancel is not None:
                 check_cancel()
@@ -2083,7 +2075,7 @@ class SitePackageService:
             os.replace(staging, destination)
             if progress is not None:
                 progress("BATCH_EXPORT", len(selected), len(selected), "多局点轻量包导出完成")
-            return {"package_type": "lightweight_bundle", "site_count": len(selected), "size_bytes": destination.stat().st_size, "contains_credentials": True, "wps_tokens_plaintext": True}
+            return {"package_type": "lightweight_bundle", "site_count": len(selected), "size_bytes": destination.stat().st_size, "contains_credentials": False, "wps_tokens_plaintext": False}
         finally:
             self.staging_lifecycle.finish_publish_path(staging, journal)
 
@@ -2096,24 +2088,18 @@ class SitePackageService:
         check_cancel: Callable[[], None] | None,
         progress: Callable[[str, int, int, str], None] | None,
     ) -> dict[str, object]:
-        """Publish a small, directly restorable site package.
-
-        The device CSV deliberately uses the existing sensitive exporter.  The
-        other three files use their existing read-only exporters; if a module
-        has no usable source data, a safe status file keeps the package
-        inspectable while making the missing module explicit.  Only the
-        current site metadata and devices database are retained as the
-        restorable core; histories, raw files, artifacts and runtime state are
-        intentionally not copied.
-        """
-
+        """Publish the AP engineering projection and safe site metadata."""
         site = self.sites.registry.get(site_id)
         source_db = site.root_path / "db" / "devices.db"
         if progress:
             progress("SOURCE_DB_OPEN", 0, 4, "正在打开当前局点数据库")
         _validate_export_source_database(source_db)
-        sync = SiteSyncService(self.paths, self.sites)
-        identity = sync.ensure_sync_identity(site, require_legacy_audit=False)
+        metadata = self.sites.manager.load_site_metadata(site.root_path.name)
+        identity = {
+            "site_uuid": metadata.get("site_uuid") or f"site-{uuid.uuid5(uuid.NAMESPACE_URL, 'netconsole:legacy-site:' + site.site_id)}",
+            "revision": int(metadata.get("revision") or 1),
+        }
+        metadata.update(identity)
         destination = Path(destination).expanduser().resolve()
         if destination.suffix.casefold() != ".zip":
             destination = destination.with_suffix(".zip")
@@ -2136,10 +2122,9 @@ class SitePackageService:
                 prefix="netconsole-lightweight-export-", dir=self.paths.temp_dir
             ) as temp:
                 root = Path(temp) / "package"
-                from netconsole.services.lightweight_site_database import build_lightweight_database
+                from netconsole.services.lightweight_site_database import build_site_migration_database
 
                 site_root = root / "site"
-                metadata = self.sites.manager.load_site_metadata(site.root_path.name)
                 safe_keys = (
                     "site_id", "site_uuid", "display_name", "schema_version",
                     "sync_schema_version", "revision", "line_name", "system_type",
@@ -2148,25 +2133,37 @@ class SitePackageService:
                 _atomic_json(site_root / "site_meta.json", {key: metadata[key] for key in safe_keys if key in metadata})
                 if check_cancel:
                     check_cancel()
-                engineering = build_lightweight_database(source_db, site_root / "db" / "devices.db")
+                engineering = build_site_migration_database(
+                    source_db, site_root / "db" / "devices.db", site_id=site.site_id, physical_site=site.root_path.name,
+                )
                 if check_cancel:
                     check_cancel()
 
-                preferences = _normalize_table_preferences(table_preferences)
+                preferences = _portable_table_preferences(table_preferences)
                 _atomic_json(root / _LIGHTWEIGHT_TABLE_PREFERENCES, preferences)
+                snapshot = engineering.pop("trackside_snapshot")
                 manifest_files = {
                     item.relative_to(root).as_posix(): _sha256(item)
                     for item in root.rglob("*")
                     if item.is_file()
                 }
+                build = current_build_metadata(self.paths.app_root)
                 manifest = {
                     "format": PACKAGE_FORMAT,
                     "format_version": PACKAGE_FORMAT_VERSION,
                     "package_id": str(uuid.uuid4()),
                     "package_type": LIGHTWEIGHT,
                     "ap_design_engineering": engineering,
+                    "trackside_snapshot": snapshot,
+                    "included_domains": ["device_archive", "table_preferences", "rail_base", "organization", "ap_design", "trackside_projection"],
+                    "excluded_domains": ["raw_collection", "task_history", "config_backup_history", "runtime_cache", "credentials", "wps"],
+                    "integrity_status": "verified",
+                    "security_scan": {"policy": "projection-allowlist-v1", "credential_columns_excluded": True, "wps_excluded": True},
                     "package_profile": package_profile_for_type(LIGHTWEIGHT),
                     "app_version": APP_VERSION.removeprefix("v"),
+                    "build_commit": build.get("backend_commit") or build.get("git_commit_full") or "unknown",
+                    "build_dirty": build.get("build_dirty"),
+                    "file_sizes": {name: (root / name).stat().st_size for name in manifest_files},
                     "site_id": site.site_id,
                     "site_uuid": identity["site_uuid"],
                     "site_name": site.display_name,
@@ -2190,7 +2187,7 @@ class SitePackageService:
                 _atomic_json(root / "manifest.json", manifest)
                 _atomic_json(root / "checksums.json", manifest_files)
                 (root / "README.txt").write_text(
-                    "NetConsole AP 工程轻量迁移包。包含设计工程依赖与设备关联引用。\n",
+                    "NetConsole 局点轻量迁移包。包含设备档案、轨道工程及轨旁 AP 业务数据。\n",
                     encoding="utf-8",
                 )
                 with zipfile.ZipFile(
@@ -2224,6 +2221,7 @@ class SitePackageService:
         *,
         target_site_id: str | None = None,
         validate_extension: bool = True,
+        _verified_lightweight_manifest: dict[str, object] | None = None,
     ) -> dict[str, object]:
         package = Path(package).resolve()
         try:
@@ -2331,7 +2329,7 @@ class SitePackageService:
                     and manifest.get("encrypted") is False
                     and manifest.get("contains_credentials") is False
                     and manifest.get("device_passwords_included") is False
-                    and isinstance(engineering, dict) and engineering.get("schema_version") == 2
+                    and isinstance(engineering, dict) and engineering.get("schema_version") in (2, MIGRATION_SCHEMA_VERSION)
                 )
                 if (
                     version == PACKAGE_FORMAT_VERSION
@@ -2373,7 +2371,8 @@ class SitePackageService:
                 for name, expected in checksums.items():
                     _validate_archive_name(str(name))
                     try:
-                        actual = hashlib.sha256(archive.read(str(name))).hexdigest()
+                        with archive.open(str(name)) as member:
+                            actual = hashlib.file_digest(member, "sha256").hexdigest()
                     except KeyError as exc:
                         raise SiteStorageError(
                             "SITE_IMPORT_CHECKSUM_FAILED", "局点包文件缺失"
@@ -2382,6 +2381,20 @@ class SitePackageService:
                         raise SiteStorageError(
                             "SITE_IMPORT_CHECKSUM_FAILED", "局点包完整性校验失败"
                         )
+                if engineering_lightweight and engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION:
+                    from netconsole.services.lightweight_site_database import validate_migration_database
+
+                    self.paths.temp_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        with tempfile.TemporaryDirectory(prefix="lightweight-verify-", dir=self.paths.temp_dir) as temporary:
+                            candidate = Path(temporary) / "devices.db"
+                            with archive.open("site/db/devices.db") as src, candidate.open("wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                            validate_migration_database(candidate, manifest)
+                        if manifest.get("file_sizes") != {name: archive.getinfo(name).file_size for name in checksums}:
+                            raise ValueError("文件大小与清单不一致")
+                    except (ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+                        raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包白名单、快照或数据完整性校验失败") from exc
                 table_preferences: dict[str, object] = {}
                 if manifest.get("table_preferences_path") == _LIGHTWEIGHT_TABLE_PREFERENCES:
                     try:
@@ -2415,6 +2428,10 @@ class SitePackageService:
                     ),
                     "file_count": int(payload_summary["file_count"]),
                     "contains_credentials": bool(plain_full or plain_lightweight),
+                    "legacy_lightweight_credentials_excluded": plain_lightweight,
+                    "lightweight_missing_domains": (
+                        ["organization", "ap_design"] if plain_lightweight and not engineering else []
+                    ),
                     "encrypted": False,
                     "credential_reentry_count": max(
                         0, int(manifest.get("credential_reentry_count") or 0)
@@ -2425,10 +2442,13 @@ class SitePackageService:
                     "estimated_additional_bytes": int(payload_summary["total_bytes"]),
                     "can_import": True,
                     "table_preferences": table_preferences,
+                    "app_version": str(manifest.get("app_version") or ""),
+                    "included_domains": manifest.get("included_domains", []),
+                    "trackside_snapshot": manifest.get("trackside_snapshot"),
                 }
                 if (plain_lightweight or engineering_lightweight) and "ap_design_engineering" in manifest:
                     engineering = manifest["ap_design_engineering"]
-                    if not isinstance(engineering, dict) or engineering.get("schema_version") != (2 if engineering_lightweight else 1):
+                    if not isinstance(engineering, dict) or engineering.get("schema_version") not in ((2, MIGRATION_SCHEMA_VERSION) if engineering_lightweight else (1,)):
                         raise SiteStorageError("SITE_IMPORT_UNSUPPORTED", "不支持的 AP 工程轻量包版本")
                     public["ap_design_engineering"] = engineering
                     if target_site_id:
@@ -2448,6 +2468,7 @@ class SitePackageService:
                                     preview = merge_engineering(
                                         incoming, target / "db" / "devices.db", apply=False,
                                         package_id=str(public["package_id"]),
+                                        migration=engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION,
                                     )
                                 public.update(engineering_merge=preview, conflict_count=len(preview["conflicts"]))
                                 if preview["conflicts"]:
@@ -2467,6 +2488,8 @@ class SitePackageService:
                             target_site_id=target_site_id,
                         ),
                     }
+                if package_type == LIGHTWEIGHT and _verified_lightweight_manifest is not None:
+                    _verified_lightweight_manifest.update(manifest)
                 return public
         except zipfile.BadZipFile as exc:
             raise SiteStorageError(
@@ -2690,9 +2713,11 @@ class SitePackageService:
             raise SiteStorageError(
                 "SITE_OPERATION_AUTHORIZATION_REQUIRED", str(exc)
             ) from exc
+        verified_lightweight_manifest: dict[str, object] = {}
         info = self.inspect_package(
             package,
             target_site_id=site_id or replace_site_id,
+            _verified_lightweight_manifest=verified_lightweight_manifest,
         )
         if not bool(info.get("can_import")):
             if info.get("engineering_conflict_reason"):
@@ -2700,7 +2725,7 @@ class SitePackageService:
             raise SiteStorageError(
                 "SITE_IMPORT_UNSUPPORTED", "该数据包仅支持检查，不能直接恢复为局点"
             )
-        manifest = self._read_manifest(package)
+        manifest = verified_lightweight_manifest or self._read_manifest(package)
         package_type = str(info.get("package_type") or FULL_MIGRATION)
         table_preferences = info.get("table_preferences")
         if not isinstance(table_preferences, dict):
@@ -2733,12 +2758,15 @@ class SitePackageService:
         with storage_lock(self.paths, "site-import"):
             try:
                 staging.mkdir(parents=True)
-                _extract_outer_package(Path(package).resolve(), staging)
+                if package_type == LIGHTWEIGHT:
+                    _extract_verified_lightweight_payload(Path(package).resolve(), staging, manifest)
+                else:
+                    _extract_outer_package(Path(package).resolve(), staging)
                 imported_root = staging / "site"
                 imported_database = imported_root / "db" / "devices.db"
                 reentry_count = 0
                 engineering = info.get("ap_design_engineering") or {}
-                if engineering.get("schema_version") == 2:
+                if engineering.get("schema_version") in (2, MIGRATION_SCHEMA_VERSION):
                     from netconsole.services.lightweight_site_database import merge_engineering
 
                     if target.exists():
@@ -2752,6 +2780,7 @@ class SitePackageService:
                             imported_database, target / "db" / "devices.db", apply=True,
                             package_id=str(manifest["package_id"]),
                             expected_preview=engineering_preview_token or str(inspected_merge.get("preview_token") or ""),
+                            migration=engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION,
                         )
                         if preview["conflicts"]:
                             raise SiteStorageError("SITE_IMPORT_CONFLICT", str(preview["conflicts"][0]))
@@ -2764,7 +2793,10 @@ class SitePackageService:
                     incoming = staging / "engineering.db"
                     imported_database.replace(incoming)
                     Database(imported_database).initialize()
-                    preview = merge_engineering(incoming, imported_database, apply=True, package_id=str(manifest["package_id"]))
+                    preview = merge_engineering(
+                        incoming, imported_database, apply=True, package_id=str(manifest["package_id"]),
+                        migration=engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION,
+                    )
                     if preview["conflicts"]:
                         raise SiteStorageError("SITE_IMPORT_CONFLICT", str(preview["conflicts"][0]))
                 if target.exists() and info.get("ap_design_engineering"):
@@ -2781,13 +2813,16 @@ class SitePackageService:
                 if imported_database.is_file():
                     connection = sqlite3.connect(imported_database)
                     try:
-                        if bool(info.get("contains_credentials")):
+                        if package_type == FULL_MIGRATION and bool(info.get("contains_credentials")):
                             repair_device_credential_states(connection)
                         else:
+                            if info.get("legacy_lightweight_credentials_excluded"):
+                                connection.execute("PRAGMA secure_delete=ON")
                             reentry_count = sanitize_device_credentials_for_package(
                                 connection,
                                 infer_missing=(
-                                    "credential_reentry_count" not in manifest
+                                    (package_type == LIGHTWEIGHT and bool(info.get("contains_credentials")))
+                                    or "credential_reentry_count" not in manifest
                                     or int(
                                         manifest.get("credential_reentry_count") or 0
                                     )
@@ -2795,6 +2830,8 @@ class SitePackageService:
                                 ),
                             )
                         connection.commit()
+                        if info.get("legacy_lightweight_credentials_excluded"):
+                            connection.execute("VACUUM")
                     finally:
                         connection.close()
                     Database(imported_database).initialize()
@@ -3586,6 +3623,25 @@ def _export_source_details(source: Path) -> dict[str, object]:
         "source_exists": resolved.is_file(),
         "source_parent_exists": resolved.parent.is_dir(),
     }
+
+
+def _extract_verified_lightweight_payload(package: Path, target: Path, manifest: dict) -> None:
+    """Publish only site files that match the original inspection."""
+    try:
+        with zipfile.ZipFile(package) as archive:
+            for name in _LIGHTWEIGHT_REQUIRED_FILES:
+                member = archive.getinfo(name)
+                if member.file_size > _MAX_SINGLE_FILE_BYTES:
+                    raise ValueError("package member too large")
+                destination = target / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(member) as source, destination.open("w+b") as output:
+                    shutil.copyfileobj(source, output)
+                    output.seek(0)
+                    if hashlib.file_digest(output, "sha256").hexdigest() != manifest["checksums"][name]:
+                        raise ValueError("package member changed")
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile) as exc:
+        raise SiteStorageError("SITE_IMPORT_CHECKSUM_FAILED", "轻量包文件在预检后发生变化") from exc
 
 
 def _extract_outer_package(package: Path, target: Path) -> None:

@@ -2,12 +2,18 @@
 
 import hashlib
 import json
+import re
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
 from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA
+from netconsole.core.database import Database
+from netconsole.core.device_credential_store import DEVICE_SECRET_STORAGE_FIELDS
+from netconsole.core.sqlite_utils import configure_sqlite_connection
+from netconsole.models.device_address import InvalidDeviceAddressError, normalize_ip_address
 
 
 _DESIGN = {
@@ -29,11 +35,84 @@ _SCOPED = {
         AND json_extract(raw_payload_json,'$.start_node_uid') IN scope_nodes
         AND json_extract(raw_payload_json,'$.end_node_uid') IN scope_nodes)""",
 }
-ENGINEERING_SCHEMA_VERSION = 2
 ENGINEERING_TABLES = frozenset(_DESIGN | _SCOPED.keys())
+
+MIGRATION_SCHEMA_VERSION = 3
+_ORGANIZATION = frozenset({
+    "rail_infra_node", "rail_infra_node_name", "rail_infra_node_layout",
+    "rail_infra_project", "rail_infra_node_project", "rail_infra_device_project",
+    "rail_infra_device_link", "rail_infra_device_section", "rail_infra_ac_service",
+    "rail_infra_train", "rail_infra_train_mr", "rail_infra_ap_assignment",
+    "rail_infra_relation_state", "rail_infra_relation_history",
+})
+# Only columns used by the local device and engineering views. Credentials or
+# arbitrary new columns in the source schema never become transport fields.
+_PROJECTED_COLUMNS = {
+    "devices": tuple("""
+        id device_uuid name system_name mac_address station station_id location group_id
+        device_vendor device_type project_phase work_scope_status work_scope_reason work_scope_updated_at
+        work_scope_updated_by primary_address backup_address protocol port
+        ssh_enabled ssh_port telnet_enabled telnet_port snmp_enabled snmp_v1_enabled snmp_v2c_enabled
+        snmp_port snmp_timeout_ms snmp_retries https_port remark created_at updated_at
+    """.split()),
+    "device_facts": tuple("""
+        id device_uuid sysname model serial_number mac_address software_version bootrom_version
+        vendor uptime collected_at updated_at
+    """.split()),
+    "device_interfaces": tuple("""
+        id site_id device_uuid interface_name link_status admin_status physical_status protocol_status
+        speed interface_type port_status port_mode pvid native_vlan tagged_vlans untagged_vlans
+        description ip_address mac_address vlan collected_at updated_at last_seen_at source_revision
+    """.split()),
+    "device_lldp_neighbors": tuple("""
+        id site_id device_uuid local_interface scope neighbor_sysname neighbor_mac neighbor_interface
+        neighbor_ip neighbor_device_uuid collected_at updated_at last_seen_at source_revision
+    """.split()),
+    "device_optical_modules": tuple("""
+        id site_id device_uuid interface_name rx_power tx_power module_model module_serial_number module_vendor
+        status collected_at updated_at last_seen_at source_revision
+    """.split()),
+    "ac_fit_ap_optical": tuple("""
+        id ac_device_uuid ap_uuid ap_name ap_mac ap_ip site lldp_neighbor lldp_source lldp_confidence
+        lldp_collected_at lldp_local_interface lldp_local_interface_normalized lldp_neighbor_name
+        lldp_neighbor_mac lldp_neighbor_mac_normalized lldp_neighbor_interface lldp_match_status
+        neighbor_interface neighbor_mac neighbor_device_name optical_interface optical_interface_normalized
+        link_match_status source neighbor_name neighbor_rx_power interface_name tx_power rx_power
+        optical_alarm_status status module_model module_serial_number module_vendor collected_at updated_at
+    """.split()),
+    "ac_fit_ap_resources": tuple("""
+        id ac_device_uuid ap_uuid ap_name apid ap_ip ap_mac model serial_number serial_identity_key
+        state state_raw state_display group_name online_time connection_ip connection_state connection_time
+        site_key site mileage location_note direction lldp_neighbor lldp_source lldp_confidence
+        lldp_collected_at lldp_local_interface lldp_local_interface_normalized lldp_neighbor_name
+        lldp_neighbor_mac lldp_neighbor_mac_normalized lldp_neighbor_interface lldp_match_status
+        optical_interface optical_interface_normalized optical_rx_power optical_tx_power
+        optical_collected_at optical_match_status collected_at updated_at
+    """.split()),
+}
+_MIGRATION_TABLES = frozenset(_DESIGN | _ORGANIZATION | _PROJECTED_COLUMNS.keys() | {
+    "ap_extension_points", "device_groups", "ap_optical_treatment", "ap_optical_treatment_events",
+})
+_INITIALIZED_RUNTIME_ROWS = (
+    "device_interface_retention_meta", "device_lldp_retention_meta", "device_optical_retention_meta",
+    "device_fact_retention_meta", "fit_ap_resource_retention_meta", "fit_ap_unauthenticated_retention_meta",
+    "station_online_summary_retention_meta", "fit_ap_lldp_retention_meta", "optical_retention_meta",
+    "fit_ap_radio_retention_meta", "ap_identity_index_state", "ap_identity_source_state",
+)
+_SITE_SCOPED = frozenset({
+    "device_groups", "ap_extension_points", "ap_optical_treatment", "ap_optical_treatment_events",
+    "device_interfaces", "device_lldp_neighbors", "device_optical_modules",
+})
 
 _BUSINESS_KEYS = {
     "rail_infra_node": ("node_type", "code"),
+    "devices": ("device_uuid",),
+    "device_groups": ("site_id", "name"),
+    "device_facts": ("device_uuid",),
+    "device_interfaces": ("device_uuid", "interface_name"),
+    "ac_fit_ap_resources": ("ac_device_uuid", "ap_uuid"),
+    "ap_optical_treatment": ("site_id", "ap_identity"),
+    "ap_optical_treatment_events": ("event_uuid",),
     "rail_ap_design_project": ("name",),
     "rail_ap_design_version": ("project_id", "number"),
     "ap_extension_points": ("belong_type", "section_id"),
@@ -41,13 +120,17 @@ _BUSINESS_KEYS = {
 _LOCAL_EVENT_IDS = frozenset({"rail_ap_design_audit", "rail_ap_design_association_history"})
 
 
-def merge_engineering(incoming: Path, target: Path, *, apply: bool, package_id: str, expected_preview: str = "") -> dict:
+def merge_engineering(
+    incoming: Path, target: Path, *, apply: bool, package_id: str,
+    expected_preview: str = "", migration: bool = False,
+) -> dict:
     """Compare stable records and apply only an unambiguous engineering update."""
     mode = "rw" if apply else "ro"
     with closing(sqlite3.connect(target.resolve().as_uri() + f"?mode={mode}", uri=True)) as conn, conn:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA trusted_schema=OFF")
-        conn.execute("PRAGMA foreign_keys=ON")
+        configure_sqlite_connection(conn, foreign_keys=True)
+        if not apply:
+            conn.execute("PRAGMA trusted_schema=OFF")
         conn.execute("ATTACH DATABASE ? AS package", (incoming.resolve().as_uri() + "?mode=ro",))
         conn.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
         conn.execute("PRAGMA defer_foreign_keys=ON")
@@ -60,25 +143,31 @@ def merge_engineering(incoming: Path, target: Path, *, apply: bool, package_id: 
         pending = []
         publications = []
         review_points = set()
-        for table in sorted(ENGINEERING_TABLES & available):
+        table_scope = _MIGRATION_TABLES if migration else ENGINEERING_TABLES
+        target_scope = target.parent.parent.name
+        for table in sorted(table_scope & available):
             schema = conn.execute(f'PRAGMA package.table_info("{table}")').fetchall()
             keys = tuple(row["name"] for row in sorted(schema, key=lambda row: row["pk"]) if row["pk"])
             columns = tuple(row["name"] for row in schema)
+            target_columns = tuple(row["name"] for row in conn.execute(f'PRAGMA main.table_info("{table}")'))
             if not keys or not all(field.isidentifier() for field in columns):
                 conflicts.append(f"{table}：工程包表结构无效")
-                continue
-            order = ", ".join(f'"{field}"' for field in keys)
-            rows = conn.execute(f'SELECT * FROM package."{table}" ORDER BY {order}').fetchall()
-            if not rows:
                 continue
             if table not in existing and not (table in _DESIGN and missing_design == _DESIGN):
                 conflicts.append(f"{table}：目标局点缺少兼容表")
                 continue
-            target_columns = tuple(row["name"] for row in conn.execute(f'PRAGMA main.table_info("{table}")'))
             if table in existing and target_columns != columns:
                 conflicts.append(f"{table}：列结构不兼容")
                 continue
-            for row in rows:
+            if migration and table in _PROJECTED_COLUMNS:
+                columns = tuple(field for field in columns if field in _PROJECTED_COLUMNS[table])
+            selected = ", ".join(f'"{field}"' for field in columns)
+            order = ", ".join(f'"{field}"' for field in keys)
+            rows = conn.execute(f'SELECT {selected} FROM package."{table}" ORDER BY {order}').fetchall()
+            for item in rows:
+                row = dict(item)
+                if migration and table in _SITE_SCOPED and row.get("site_id"):
+                    row["site_id"] = target_scope
                 key = tuple(row[field] for field in keys)
                 predicate = " AND ".join(f'"{field}" IS ?' for field in keys)
                 local = conn.execute(f'SELECT * FROM main."{table}" WHERE {predicate}', key).fetchone() if table in existing else None
@@ -90,7 +179,7 @@ def merge_engineering(incoming: Path, target: Path, *, apply: bool, package_id: 
                     planned.append((table, fields, tuple(row[field] for field in fields)))
                     continue
                 if local is not None:
-                    if tuple(local) == tuple(row):
+                    if all(local[field] == row[field] for field in columns):
                         continue
                     changes = {field for field in columns if local[field] != row[field]}
                     allowed = _publication_change(conn, table, local, row, changes)
@@ -123,11 +212,25 @@ def merge_engineering(incoming: Path, target: Path, *, apply: bool, package_id: 
                     ).fetchone():
                         conflicts.append(f"{table} {key}：设备或点位已有活动关联")
                         continue
-                planned.append((table, columns, tuple(row)))
+                insert_columns = columns
+                if migration and table == "devices":
+                    try:
+                        address = normalize_ip_address(row["primary_address"], allow_empty=False)
+                    except InvalidDeviceAddressError:
+                        conflicts.append(f"{table} {key}：管理地址无效")
+                        continue
+                    if conn.execute("SELECT 1 FROM main.devices WHERE normalized_primary_address=?", (address,)).fetchone():
+                        conflicts.append(f"{table} {key}：管理地址已被其他设备使用")
+                        continue
+                    insert_columns = (*columns, "normalized_primary_address")
+                    row["normalized_primary_address"] = address
+                planned.append((table, insert_columns, tuple(row[field] for field in insert_columns)))
         if "rail_ap_design_association" in available:
             pending = [row[0] for row in conn.execute(
                 "SELECT DISTINCT a.ap_uuid FROM package.rail_ap_design_association a "
                 "WHERE a.status='active' AND NOT EXISTS (SELECT 1 FROM main.ac_fit_ap_resources r WHERE r.ap_uuid=a.ap_uuid)"
+                + (" AND NOT EXISTS (SELECT 1 FROM package.ac_fit_ap_resources r WHERE r.ap_uuid=a.ap_uuid)"
+                   if migration and "ac_fit_ap_resources" in available else "")
             )]
         token = hashlib.sha256(json.dumps([package_id, planned, updates, publications, pending], sort_keys=True, default=str).encode()).hexdigest()
         if apply and expected_preview and expected_preview != token:
@@ -247,62 +350,137 @@ def engineering_difference(incoming: Path, existing: Path) -> str:
         return ""
 
 
-def build_lightweight_database(source: Path, target: Path) -> dict:
+_TRACKSIDE_TABLES = (
+    "ac_fit_ap_resources", "ap_extension_points", "ap_optical_treatment",
+    "ap_optical_treatment_events", "rail_infra_ap_assignment",
+    "device_interfaces", "device_lldp_neighbors", "device_optical_modules", "ac_fit_ap_optical",
+)
+
+
+def _trackside_content(conn: sqlite3.Connection) -> str:
+    digest = hashlib.sha256()
+    for table in _TRACKSIDE_TABLES:
+        schema = conn.execute(f'PRAGMA main.table_info("{table}")').fetchall()
+        primary_key = [row[1] for row in sorted(schema, key=lambda row: row[5]) if row[5]]
+        order = ", ".join(f'"{column}"' for column in primary_key)
+        digest.update((table + "\n").encode())
+        for row in conn.execute(f'SELECT * FROM "{table}" ORDER BY {order}'):
+            digest.update((json.dumps(tuple(row), ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+    return digest.hexdigest()
+
+
+def validate_migration_database(path: Path, manifest: dict) -> None:
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("PRAGMA trusted_schema=OFF")
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM main.sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'"
+        )}
+        if not {"schema_metadata", *_TRACKSIDE_TABLES} <= tables:
+            raise ValueError("迁移数据库缺少必要表")
+        for table in sorted(tables):
+            if not table.isidentifier():
+                raise ValueError("迁移数据库含无效表名")
+            if table not in _MIGRATION_TABLES and table != "schema_metadata":
+                # APP initialization creates empty schema for compatibility.
+                if conn.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone():
+                    raise ValueError("迁移数据库含白名单外记录")
+                continue
+            columns = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+            if table in _PROJECTED_COLUMNS:
+                omitted = columns.difference(_PROJECTED_COLUMNS[table])
+                for field in sorted(omitted.intersection(DEVICE_SECRET_STORAGE_FIELDS)):
+                    if conn.execute(f'SELECT 1 FROM "{table}" WHERE length("{field}") > 0 LIMIT 1').fetchone():
+                        raise ValueError("迁移数据库含设备连接凭据")
+            if table in _MIGRATION_TABLES:
+                count = conn.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
+                if count != manifest["ap_design_engineering"]["counts"].get(table, 0):
+                    raise ValueError("迁移数据库记录数量与清单不一致")
+                _scan_json_columns(conn, table, columns)
+        snapshot = manifest["trackside_snapshot"]
+        content = _trackside_content(conn)
+        if (snapshot["source_site_id"] != manifest["site_id"] or snapshot["schema_version"] != 1
+                or snapshot["content_sha256"] != content or snapshot["business_revision"] != content
+                or snapshot["snapshot_id"] != content or not snapshot["generated_at"]):
+            raise ValueError("轨旁 AP 业务快照版本或哈希无效")
+        if conn.execute("PRAGMA main.foreign_key_check").fetchone():
+            raise ValueError("轻量包缺少关联记录")
+
+
+_SENSITIVE_KEY = re.compile(r"(?:password|passwd|secret|token|privatekey|community|credential|authentication|authorization)", re.I)
+
+
+def _has_sensitive_json(value: object) -> bool:
+    if isinstance(value, dict):
+        return any(
+            (_SENSITIVE_KEY.search(re.sub(r"[^a-z]", "", field.lower())) and item not in (None, "", False))
+            or _has_sensitive_json(item)
+            for field, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(_has_sensitive_json(item) for item in value)
+    return False
+
+
+def _scan_json_columns(conn: sqlite3.Connection, table: str, columns) -> None:
+    for field in sorted(field for field in columns if field.endswith("_json")):
+        if not field.isidentifier():
+            raise ValueError("迁移数据库含无效字段")
+        for (value,) in conn.execute(f'SELECT "{field}" FROM main."{table}" WHERE "{field}" IS NOT NULL'):
+            if value and _has_sensitive_json(json.loads(value)):
+                raise ValueError(f"{table} 包含未批准的敏感业务字段")
+
+
+def build_site_migration_database(source: Path, target: Path, *, site_id: str, physical_site: str) -> dict:
+    """Generate an independent dataset from a read-only SQLite snapshot."""
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
         raise FileExistsError(target)
-    with closing(sqlite3.connect(target.resolve().as_uri() + "?mode=rwc", uri=True)) as conn, conn:
+    Database(target).initialize()
+    with closing(sqlite3.connect(target.resolve().as_uri() + "?mode=rw", uri=True)) as conn, conn:
+        configure_sqlite_connection(conn)
         conn.execute("ATTACH DATABASE ? AS frozen", (source.resolve().as_uri() + "?mode=ro",))
         conn.execute("BEGIN")
-        schema = conn.execute(
-            "SELECT type,name,sql FROM frozen.sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' "
-            "ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'view' THEN 2 ELSE 3 END"
-        ).fetchall()
-        tables = {name for kind, name, _ in schema if kind == "table"}
-        for kind, _, sql in schema:
-            if kind == "table":
-                conn.execute(sql)
-        conn.execute("CREATE TEMP TABLE scope_nodes(uid TEXT PRIMARY KEY)")
-        if "rail_ap_design_version" in tables:
-            for (payload,) in conn.execute("SELECT data_json FROM frozen.rail_ap_design_version"):
-                data = json.loads(payload)
-                uids = {r.get("station_uid") for r in data.get("stations", [])}
-                uids.update(r.get("node_uid") for r in data.get("regions", []))
-                conn.executemany("INSERT OR IGNORE INTO scope_nodes VALUES (?)", [(uid,) for uid in uids if uid])
-        if "rail_infra_node_layout" in tables:
-            conn.execute("""
-                WITH RECURSIVE ancestors(uid) AS (
-                    SELECT uid FROM scope_nodes UNION SELECT l.parent_uid FROM frozen.rail_infra_node_layout l
-                    JOIN ancestors a ON a.uid=l.node_uid WHERE l.parent_uid IS NOT NULL
-                ) INSERT OR IGNORE INTO scope_nodes SELECT uid FROM ancestors
-            """)
+        source_tables = {row[0] for row in conn.execute("SELECT name FROM frozen.sqlite_schema WHERE type='table'")}
+        for table in _INITIALIZED_RUNTIME_ROWS:
+            conn.execute(f'DELETE FROM main."{table}"')
+        if source_tables & _DESIGN:
+            if not _DESIGN <= source_tables:
+                raise ValueError("源局点 AP 设计表不完整")
+            for statement in AP_DESIGN_SCHEMA:
+                conn.execute(statement)
         counts = {}
-        for name in sorted(tables.intersection(ENGINEERING_TABLES | {"schema_metadata"})):
-            where = " WHERE " + _SCOPED[name] if name in _SCOPED else ""
-            if name == "schema_metadata":
+        for table in sorted((_MIGRATION_TABLES | {"schema_metadata"}) & source_tables):
+            target_columns = tuple(row[1] for row in conn.execute(f'PRAGMA main.table_info("{table}")'))
+            source_columns = {row[1] for row in conn.execute(f'PRAGMA frozen.table_info("{table}")')}
+            columns = tuple(field for field in _PROJECTED_COLUMNS.get(table, target_columns) if field in source_columns)
+            fields = ", ".join(f'"{field}"' for field in columns)
+            where, params = "", ()
+            if table in _SITE_SCOPED:
+                where = " WHERE site_id IN (?, ?, 'current')"
+                params = (site_id, physical_site)
+                if table != "device_groups":
+                    where += " OR site_id IS NULL OR site_id=''"
+            elif table == "schema_metadata":
                 where = " WHERE key IN ('rail_infrastructure_schema_version', 'rail_organization_initialized_v1')"
-            conn.execute(f'INSERT INTO main."{name}" SELECT * FROM frozen."{name}"{where}')
-            if name in ENGINEERING_TABLES:
-                counts[name] = conn.execute("SELECT changes()").fetchone()[0]
-        for kind, _, sql in schema:
-            if kind != "table":
-                conn.execute(sql)
+            verb = "INSERT OR REPLACE" if table == "schema_metadata" else "INSERT"
+            conn.execute(f'{verb} INTO main."{table}" ({fields}) SELECT {fields} FROM frozen."{table}"{where}', params)
+            if table in _MIGRATION_TABLES:
+                counts[table] = conn.execute("SELECT changes()").fetchone()[0]
+                _scan_json_columns(conn, table, columns)
         if conn.execute("PRAGMA main.foreign_key_check").fetchone():
-            raise ValueError("轻量包缺少有关联的工程记录")
-        identities = {}
-        for table, columns in (
-            ("rail_infra_node", ("node_uid",)),
-            ("rail_ap_design_project", ("id", "published_version_id")),
-            ("rail_ap_design_version", ("id", "project_id")),
-            ("rail_ap_design_point_identity", ("id",)),
-        ):
-            if table in tables:
-                identities[table] = conn.execute(
-                    f'SELECT {", ".join(columns)} FROM "{table}" ORDER BY 1'
-                ).fetchall()
-        if "ap_extension_points" in tables:
-            identities["formal_intervals"] = conn.execute(
-                "SELECT section_id, json_extract(raw_payload_json,'$.interval_uid') "
-                "FROM main.ap_extension_points WHERE belong_type='__base_section__' ORDER BY section_id"
-            ).fetchall()
-        return {"schema_version": ENGINEERING_SCHEMA_VERSION, "counts": counts, "identities": identities}
+            raise ValueError("轻量包缺少关联记录")
+        if conn.execute(
+            "SELECT 1 FROM devices d LEFT JOIN device_groups g ON d.group_id=g.id "
+            "WHERE d.group_id IS NOT NULL AND g.id IS NULL"
+        ).fetchone():
+            raise ValueError("轻量包设备引用了缺失或跨局点的分组")
+        content = _trackside_content(conn)
+        snapshot = {
+            "schema_version": 1, "snapshot_id": content, "business_revision": content,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "content_sha256": content, "source_site_id": site_id,
+        }
+        conn.commit()
+        conn.execute("DETACH DATABASE frozen")
+        conn.execute("PRAGMA main.journal_mode=DELETE")
+        return {"schema_version": MIGRATION_SCHEMA_VERSION, "counts": counts, "trackside_snapshot": snapshot}

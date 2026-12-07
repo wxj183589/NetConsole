@@ -397,7 +397,7 @@ def test_batch_lightweight_export_submits_named_task(tmp_path: Path) -> None:
 
     client.app.state.site_process_adapter.start_job = capture
     response = client.post(
-        "/api/v1/sites/export-lightweight-bundle",
+        "/api/v1/sites/export-lightweight-bundle/v2",
         json={
             "destination_path": str(tmp_path / "exports" / "demo-bundle.zip"),
             "site_ids": ["demo"],
@@ -824,7 +824,7 @@ def test_site_package_inspect_and_import_share_the_same_api_entry(
     assert inspected.json()["encrypted"] is False
     assert inspected.json()["contains_credentials"] is (package_type == "full_migration")
     if package_type == "lightweight":
-        assert inspected.json()["ap_design_engineering"]["schema_version"] == 2
+        assert inspected.json()["ap_design_engineering"]["schema_version"] == 3
     assert inspected.json()["package_type"] == package_type
     assert inspected.json()["package_profile"] == (
         "full" if package_type == "full_migration" else "lightweight"

@@ -197,6 +197,11 @@ export interface SitePackageInspection {
   estimated_additional_bytes: number
   create_snapshot?: boolean
   can_import: boolean
+  app_version?: string
+  included_domains?: string[]
+  trackside_snapshot?: { snapshot_id: string; business_revision: string; generated_at: string; content_sha256: string; source_site_id: string }
+  legacy_lightweight_credentials_excluded?: boolean
+  lightweight_missing_domains?: string[]
   contains_credentials: boolean
   encrypted: boolean
   credential_reentry_count: number
@@ -257,7 +262,7 @@ export interface SiteActivationResult {
 export const activateSite = (siteId: string, authorizationToken = SITE_OPERATION_AUTHORIZATION.activate) => apiRequest<SiteActivationResult>(`/api/v1/sites/${encodeURIComponent(siteId)}/activate`, { method: 'POST', body: JSON.stringify({ confirmed: true, authorization_token: authorizationToken }) })
 export const inspectSitePackage = (packagePath: string, targetSiteId = '') => apiRequest<SitePackageInspection>('/api/v1/sites/import/inspect', { method: 'POST', body: JSON.stringify({ package_path: packagePath, target_site_id: targetSiteId }) })
 export const exportSite = (siteId: string, destinationPath: string, packageType: SitePackageType = 'full_migration', tablePreferences: Record<string, unknown> = {}) => apiRequest<SiteTaskResponse>(`/api/v1/sites/${encodeURIComponent(siteId)}/export`, { method: 'POST', body: JSON.stringify({ destination_path: destinationPath, package_type: packageType, table_preferences: tablePreferences }) })
-export const exportLightweightBundle = (siteIds: string[], destinationPath: string, tablePreferences: Record<string, unknown>) => apiRequest<SiteTaskResponse>('/api/v1/sites/export-lightweight-bundle', {
+export const exportLightweightBundle = (siteIds: string[], destinationPath: string, tablePreferences: Record<string, unknown>) => apiRequest<SiteTaskResponse>('/api/v1/sites/export-lightweight-bundle/v2', {
   method: 'POST',
   body: JSON.stringify({ site_ids: siteIds, destination_path: destinationPath, table_preferences: tablePreferences }),
 })
