@@ -15,6 +15,7 @@ from netconsole.application.rail_transit.ap_design_application_service import (
 from netconsole.backend.api.feature_access import require_feature
 from netconsole.core.ap_design_geometry import geometry_interval_names, geometry_name
 from netconsole.models.api.common import ApiModel
+from netconsole.models.api.rail_infrastructure import ApEngineeringAssignmentDTO
 from netconsole.models.api.rail_ap_design import (
     DesignAssociationHistory,
     DesignAssociationRequest,
@@ -140,7 +141,22 @@ def saved_engineering_preview(
     if station_uid and workspace.project.published_version_id == version_id:
         infrastructure = request.app.state.rail_infrastructure_application_service
         station = infrastructure.station_workspace(site_id, station_uid, include_interval_aps=True)
-        actual_aps = (*station.aps, *station.interval_aps)
+        resources = {ap.ap_uuid: ap for ap in (*station.aps, *station.interval_aps) if ap.ap_uuid}
+        labels = _interval_labels(request, site_id)
+        for item in _service(request).published_points(site_id, station_uid).items:
+            link = item.association
+            if not link or link.ap_uuid not in resources or link.review_required:
+                continue
+            if item.version_id != version_id:
+                del resources[link.ap_uuid]
+                continue
+            section = labels.published_formal_section(item)
+            ap = resources[link.ap_uuid]
+            resources[link.ap_uuid] = ap.model_copy(update={"assignment": ApEngineeringAssignmentDTO(
+                ap_identity_entity_id=ap.ap_identity_entity_id, station_uid=item.owner_station_uid,
+                direction=item.point["direction"], section_uid=section.id, section_name=section.name, area_type="section",
+            ) if section else None})
+        actual_aps = tuple(resources.values())
     return _call(lambda: _service(request).engineering_preview(
         site_id, project_id, version_id, workspace.version.data,
         interval_labels=(lambda: _interval_labels(request, site_id))
@@ -161,16 +177,33 @@ def publish_version(request: Request, project_id: str, version_id: str, payload:
 
 
 @router.post("/projects/{project_id}/workbook-preview")
-async def workbook_preview(request: Request, project_id: str, site_id: SiteId, file: UploadFile = File(...)):
+async def workbook_preview(
+    request: Request, project_id: str, site_id: SiteId, file: UploadFile = File(...),
+    engineering_plan: UploadFile | None = File(default=None),
+):
     from netconsole.services.rail_transit.ap_design_workbook import read_design_workbook
 
-    await run_in_threadpool(_call, lambda: _service(request).workspace(site_id, project_id))
+    target = await run_in_threadpool(_call, lambda: _service(request).workspace(site_id, project_id))
     limit = 16 * 1024 * 1024
     content = await file.read(limit + 1)
     if len(content) > limit:
         raise HTTPException(413, detail="AP 布点设计工作簿超过 16 MiB")
     try:
-        result = await run_in_threadpool(read_design_workbook, content, identity_scope=project_id)
+        if engineering_plan is None:
+            result = await run_in_threadpool(read_design_workbook, content, identity_scope=project_id)
+        else:
+            from netconsole.services.rail_transit.ap_design_line9_phase1 import prepare_line9_phase1
+
+            current = target.version.data
+            if (target.project.published_version_id or current.points) and (
+                current.rules.get("source_workbook_identity", {}).get("source_version") != "V1.7 + 一期编号表"
+            ):
+                raise HTTPException(409, detail="请使用独立的一期设计项目，已有其他工程项目不能导入一期双表")
+            plan = await engineering_plan.read(limit + 1)
+            if len(plan) > limit:
+                raise HTTPException(413, detail="AP 工程方案工作簿超过 16 MiB")
+            labels = await run_in_threadpool(_interval_labels, request, site_id)
+            result = await run_in_threadpool(prepare_line9_phase1, content, plan, nodes=labels.stations.values())
     except ValueError as error:
         raise HTTPException(422, detail=str(error)) from error
     result["data"]["rules"]["workbook_source"] = result["layout"]
@@ -234,11 +267,20 @@ def published_points(
         if any(item.point.get("interval_id") for item in result.items):
             labels = _interval_labels(request, site_id)
             for item in result.items:
+                formal = labels.published_formal_section(item)
+                if formal:
+                    item.formal_interval_uid = formal.interval_uid
+                    item.formal_section_uid = formal.id
+                    item.formal_section_name = formal.name
                 resolved = labels.published(item)
+                if formal:
+                    resolved = formal.name
                 if resolved == "待确定" and item.physical_interval_label:
                     resolved = " · ".join(filter(None, (item.owner_station_name, {
                         "up": "上行", "down": "下行",
                     }.get(item.point.get("direction")), item.physical_interval_label)))
+                if resolved == "待确定" and item.point.get("original_interval_label"):
+                    resolved = f'{item.point["original_interval_label"]} · 原始工程资料'
                 item.physical_interval_label = resolved
         return result
 

@@ -34,6 +34,12 @@ const candidates = computed(() => points.value.filter(item => (!props.target || 
     || item.point.interval_id === props.ap.assignment.section_uid
     || item.point.interval_id === props.physicalIntervalUid)))
 const selectedCandidate = computed(() => candidates.value.find(item => item.point.id === selected.value))
+function engineeringLabel(point?: PublishedDesignPoint): string {
+  if (!point) return [props.ap.assignment?.section_name, actualChainage.value].filter(Boolean).join(' · ') || '未配置工程归属'
+  const direction = { up: '上行', down: '下行', not_applicable: '不适用' }[point.point.direction]
+  return [point.point.code, direction, point.formal_section_name || '正式区间待配置',
+    formatRailDesignChainage(point.point)].filter(Boolean).join(' · ')
+}
 const labels: Record<DesignAssociationAction, string> = { link: '建立关联', replace: '更换关联', close: '关闭关联', unlink: '解除关联' }
 
 watch(() => [props.siteId, props.stationUid, props.ap.ap_uuid, props.target?.point.id] as const, async ([siteId, stationUid, uuid, target], _, onCleanup) => {
@@ -59,7 +65,7 @@ watch(() => [props.siteId, props.stationUid, props.ap.ap_uuid, props.target?.poi
 }, { immediate: true })
 
 async function submit(action: DesignAssociationAction): Promise<void> {
-  const point = selectedCandidate.value
+  const point = action === 'link' || action === 'replace' ? selectedCandidate.value : undefined
   const siteId = props.siteId
   const apUuid = props.ap.ap_uuid
   const expected = current.value
@@ -68,7 +74,7 @@ async function submit(action: DesignAssociationAction): Promise<void> {
   let reason: string
   try {
     const confirmation = await ElMessageBox.prompt(
-      [props.ap.ap_name, point?.point.code || pointName.value].filter(Boolean).join(' → '),
+      `${props.ap.ap_name}：${engineeringLabel(currentDesign.value)} → ${engineeringLabel(point)}`,
       replaced ? t('railApDesign.association.replaceActual', '更换实际 AP') : t(`railApDesign.association.${action}`, labels[action]),
       { type: 'warning', inputPlaceholder: t('railApDesign.association.reason', '变更原因'),
         inputValidator: value => Boolean(value?.trim() && value.trim().length <= 500) },

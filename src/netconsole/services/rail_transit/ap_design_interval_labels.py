@@ -130,3 +130,22 @@ class DesignIntervalLabels:
             design.point, (design.from_station_uid, design.to_station_uid),
             owner.name if owner else design.owner_station_name,
         )
+
+    def published_formal_section(self, design: PublishedDesignPoint) -> SectionDTO | None:
+        if design.point.get("auxiliary_id"):
+            return None
+        endpoints = (design.from_station_uid, design.to_station_uid)
+        direction = design.point.get("direction")
+        requested = design.point.get("interval_id")
+        if requested in self.formal:
+            formal_endpoints, sections = self.formal[requested]
+            return sections.get(direction) if all(
+                not known or known == target for known, target in zip(endpoints, formal_endpoints)
+            ) else None
+        if requested in self.formal_ids or design.point.get("interval_source") not in {"workbook_station_chainage", "design_geometry"}:
+            return None
+        if not all(endpoints) or endpoints not in self.adjacent:
+            return None
+        matches = [sections[direction] for formal_endpoints, sections in self.formal.values()
+                   if formal_endpoints == endpoints and direction in sections]
+        return matches[0] if len(matches) == 1 else None

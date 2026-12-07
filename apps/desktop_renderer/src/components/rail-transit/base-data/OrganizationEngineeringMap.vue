@@ -16,6 +16,7 @@ const props = defineProps<{
   stationUid?: string
   aps?: StationApResource[]
   designs?: PublishedDesignPoint[]
+  associationRevision?: number
 }>()
 const emit = defineEmits<{ station: [uid: string]; actual: [ap: StationApResource]; design: [point: PublishedDesignPoint] }>()
 const enabled = computed(() => isFeatureEnabled('module.rail_ap_design'))
@@ -23,6 +24,8 @@ const workspace = shallowRef<RailDesignWorkspace>()
 const engineering = shallowRef<RailDesignEngineeringPreview>()
 const status = ref('')
 const loading = ref(false)
+const publishedProjects = shallowRef<RailDesignWorkspace[]>([])
+const projectId = ref('')
 const associationFilter = ref('')
 const pendingPanel = ref<'design' | 'actual'>()
 const pendingSearch = ref('')
@@ -103,6 +106,8 @@ watch(() => [props.siteId, props.stationUid, enabled.value] as const, async ([si
   status.value = ''
   loading.value = false
   associationFilter.value = ''
+  publishedProjects.value = []
+  projectId.value = ''
   if (!available) return
   const controller = new AbortController()
   cleanup(() => controller.abort())
@@ -115,15 +120,32 @@ watch(() => [props.siteId, props.stationUid, enabled.value] as const, async ([si
     const matching = published.filter(project => project.version.data.stations.filter(station => stationUid
       ? station.station_uid === stationUid : station.station_uid && stationUids.value.has(station.station_uid)).length > 0)
     const candidates = matching.length || stationUid ? matching : published
-    if (candidates.length !== 1) {
-      status.value = candidates.length ? t('railApDesign.track.projectConflict', '存在多个发布工程，请核对线路和车站绑定')
-        : t('railApDesign.track.noPublishedMap', '当前范围尚无已发布工程图')
-      return
-    }
-    const candidate = candidates[0]!
+    publishedProjects.value = candidates
+    if (candidates.length === 1) projectId.value = candidates[0]!.project.id
+    else status.value = candidates.length ? t('railApDesign.track.projectConflict', '请选择发布工程')
+      : t('railApDesign.track.noPublishedMap', '当前范围尚无已发布工程图')
+  } catch (error) {
+    if (!controller.signal.aborted) status.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    if (!controller.signal.aborted) loading.value = false
+  }
+}, { immediate: true })
+
+watch([projectId, () => props.associationRevision], async ([id], _, cleanup) => {
+  const candidate = publishedProjects.value.find(item => item.project.id === id)
+  if (!candidate) return
+  const controller = new AbortController()
+  cleanup(() => controller.abort())
+  if (workspace.value?.project.id !== id) {
+    workspace.value = undefined
+    engineering.value = undefined
+  }
+  status.value = ''
+  loading.value = true
+  try {
     const projection = await getSavedRailDesignEngineering({
-      siteId, projectId: candidate.project.id, versionId: candidate.version.id,
-    }, candidate.version.revision, controller.signal, stationUid)
+      siteId: props.siteId, projectId: candidate.project.id, versionId: candidate.version.id,
+    }, candidate.version.revision, controller.signal, props.stationUid)
     if (controller.signal.aborted) return
     if (!projection.alignments.left && !projection.alignments.right) {
       status.value = t('railApDesign.track.noEngineeringAxis', '发布工程缺少正线坐标')
@@ -136,11 +158,17 @@ watch(() => [props.siteId, props.stationUid, enabled.value] as const, async ([si
   } finally {
     if (!controller.signal.aborted) loading.value = false
   }
-}, { immediate: true })
+})
 </script>
 
 <template>
   <div class="organization-engineering-map" v-loading="loading">
+    <label v-if="publishedProjects.length > 1">{{ t('railApDesign.track.project', '发布工程') }}
+      <select v-model="projectId">
+        <option value="" disabled>{{ t('railApDesign.track.projectConflict', '请选择发布工程') }}</option>
+        <option v-for="project in publishedProjects" :key="project.project.id" :value="project.project.id">{{ project.project.name }}</option>
+      </select>
+    </label>
     <div v-if="stationUid && !loading" class="association-filters">
       <details v-if="formalIntervals.length">
         <summary>{{ t('railApDesign.track.formalIntervals', '正式物理区间') }}</summary>
@@ -163,7 +191,7 @@ watch(() => [props.siteId, props.stationUid, enabled.value] as const, async ([si
       <button type="button" @click="pendingPanel = 'design'">未关联设计点位（{{ unlinkedDesigns.length }}）</button>
       <button type="button" @click="pendingPanel = 'actual'">工程位置未确认（{{ unlocated.length }}）</button>
     </div>
-    <RailApDesignConstructionPreview v-if="data && engineering && (!stationUid || focused)"
+    <RailApDesignConstructionPreview v-if="data && engineering && (!stationUid || focused)" :key="projectId"
       :data="data" :engineering="engineering" :station-id="focused" :actual-markers="showActual ? markers : []" :show-design="showDesign" organization
       @scope="scope => { if (!stationUid && scope.kind === 'station' && scope.id && linkedStations.has(scope.id)) emit('station', linkedStations.get(scope.id)!) }"
       @actual="selectActual"

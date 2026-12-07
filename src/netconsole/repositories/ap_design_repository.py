@@ -818,7 +818,19 @@ class ApDesignRepository:
             previous = replaced or before
             action = "replace" if replaced else request.action
             audit_after = after.model_dump() if after else {}
-            audit_after["_audit"] = {"actor": "desktop-session", "reason": request.reason.strip()}
+            design = point if version_id else None
+            if design is None and previous:
+                saved = conn.execute(
+                    "SELECT data_json FROM rail_ap_design_point WHERE version_id = ? AND point_id = ?",
+                    (previous.version_id, previous.point_id),
+                ).fetchone()
+                design = json.loads(saved["data_json"]) if saved else None
+            audit_after["_audit"] = {
+                "actor": "desktop-session", "reason": request.reason.strip(),
+                "design_snapshot": {
+                    key: design.get(key) for key in ("id", "code", "side", "direction", "mileage_m", "chainage_prefix", "interval_id", "auxiliary_id")
+                } if design else None,
+            }
             event = (action, previous.model_dump_json() if previous else None,
                      json.dumps(audit_after, ensure_ascii=False), now)
             conn.executemany(

@@ -54,6 +54,10 @@ def test_design_interval_labels_follow_organization_and_keep_owner_separate():
         from_station_uid="a", to_station_uid="b", owner_station_uid="c",
     )
     assert labels.published(design) == "丙站 · 下行 · 正式名称"
+    assert labels.published_formal_section(design).id == "down"
+    imported = design.model_copy(update={"point": {**point, "interval_id": "source", "interval_source": "workbook_station_chainage"}})
+    assert labels.published_formal_section(imported).interval_uid == "formal"
+    assert labels.published_formal_section(imported.model_copy(update={"to_station_uid": "c"})) is None
     nodes[0].sections[1].name = "改名后的区间"
     assert DesignIntervalLabels(nodes).workspace(data)["p1"] == "丙站 · 下行 · 改名后的区间"
 

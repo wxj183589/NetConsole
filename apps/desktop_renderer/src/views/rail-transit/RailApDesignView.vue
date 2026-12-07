@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   cloneRailDesignVersion, createRailDesignProject, getRailDesignProject, getSavedRailDesignEngineering, listRailDesignProjects,
   previewRailDesignEngineering, previewRailDesignGeneration, previewRailDesignPublication, previewRailDesignWorkbook,
@@ -655,14 +655,21 @@ async function publish(): Promise<void> {
 
 async function previewWorkbook(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
+  const files = Array.from(input.files || [])
+  const file = files[0]
   input.value = ''
   const target = address.value
   if (!target || !file || !editable.value) return
+  const numbering = files.length === 2 ? files.find(item => item.name.includes('区间AP编号表')) : file
+  if (!numbering || files.length > 2) {
+    ElMessage.warning(label('一期双表导入请选择编号表和工程方案'))
+    return
+  }
   await run(async () => {
-    const preview = await previewRailDesignWorkbook(target.siteId, target.projectId, file)
+    const preview = await previewRailDesignWorkbook(target.siteId, target.projectId, numbering,
+      files.length === 2 ? files.find(item => item !== numbering) : undefined)
     if (target.siteId !== siteId.value) return
-    importFileName.value = file.name
+    importFileName.value = files.map(item => item.name).join(' + ')
     workbook.value = preview
   })
 }
@@ -992,7 +999,7 @@ onBeforeRouteLeave(mayLeave)
           <el-button v-if="mode === 'edit' && isFeatureVisible(writeFeature)" :disabled="busy || !isFeatureEnabled(writeFeature)" @click="createVersion">{{ label('新建草稿') }}</el-button>
           <el-button v-if="mode === 'preview' && isFeatureVisible(writeFeature) && workspace.version.status === 'archived'" :disabled="busy || !isFeatureEnabled(writeFeature)" @click="restoreArchivedVersion">{{ label('恢复为新草稿') }}</el-button>
           <template v-if="mode === 'edit' && workspace.version.status === 'draft' && isFeatureVisible(writeFeature)">
-            <input ref="fileInput" type="file" accept=".xlsx" hidden @change="previewWorkbook">
+            <input ref="fileInput" type="file" accept=".xlsx" multiple hidden @change="previewWorkbook">
             <el-button :disabled="!editable" @click="fileInput?.click()">{{ label('导入 Excel') }}</el-button>
             <el-button :disabled="!editable || projectionLoading || projectionFailed || !engineering" @click="inspectAutoAssociation">自动关联</el-button>
             <el-button :disabled="!editable || dirty" @click="publishPreview">{{ label('发布预览') }}</el-button>

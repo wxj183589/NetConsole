@@ -67,7 +67,15 @@ def _aux_projection(line, points):
             "id": bound, "name": line.get(f"{bound}_name") or "线路端点", "kind": "endpoint",
             "mileage_m": mileage, "position_m": mileage - start,
         } for bound, mileage in (("start", start), ("end", end))],
-        "intervals": [], "ranges": [],
+        "intervals": [], "ranges": [
+            {"id": f'{line["id"]}:curve:{index}', "kind": "curve", "start_m": low - start, "end_m": high - start,
+             "label": f"R {radius:g} m", "source_start_m": low, "source_end_m": high}
+            for index, row in enumerate(line.get("curves") or [])
+            if (low := _numeric(row.get("start_m"))) is not None
+            and (high := _numeric(row.get("end_m"))) is not None
+            and (radius := _numeric(row.get("radius_m"))) is not None
+            and start <= low < high <= end and radius > 0
+        ],
         "points": [
             {"id": point["id"], "position_m": point["mileage_m"] - start, "interval_id": ""}
             for point in points if _numeric(point.get("mileage_m")) is not None and start <= point["mileage_m"] <= end

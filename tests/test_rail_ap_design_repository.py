@@ -272,6 +272,8 @@ def test_design_publication_and_manually_audited_association(storage):
     assert swapped.history[0].after.ap_uuid == "ap-2"
     assert swapped.history[0].actor == "desktop-session"
     assert swapped.history[0].reason == "现场换机"
+    assert swapped.history[0].design_snapshot["id"] == point_id
+    assert swapped.history[0].design_snapshot["direction"] == "down"
     former = repo.association_history("ap-1")
     assert former.current is None and former.history[0] == swapped.history[0]
     with pytest.raises(ApDesignError, match="已变更"):

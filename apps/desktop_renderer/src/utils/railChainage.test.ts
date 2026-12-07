@@ -14,6 +14,8 @@ describe('rail chainage display', () => {
   it('uses the supplied or proven source prefix before the physical side', () => {
     expect(formatRailDesignChainage({ side: 'left', mileage_m: 0, chainage_prefix: 'CRDK' })).toBe('CRDK0+000')
     expect(formatRailChainageSource('CRDK0+035.500')).toBe('CRDK0+036')
+    expect(formatRailChainageSource('K28+401')).toBe('K28+401')
+    expect(formatRailChainage(180, { prefix: 'CDXK', side: 'left' })).toBe('CDXK0+180')
     expect(formatRailChainageSource('125.5')).toBe('DK0+126')
     expect(formatRailChainage(125.5, { prefix: 'YAP', side: 'left' })).toBe('ZDK0+126')
     expect(formatRailActualChainage({

@@ -186,6 +186,7 @@ export interface RailDesignPoint {
   quantity?: number
   location?: string
   auxiliary_id?: string
+  auxiliary_type?: string
   curve_radius_m?: number
   curve_start_m?: number
   curve_end_m?: number
@@ -448,9 +449,10 @@ export function publishRailDesignVersion(
   })
 }
 
-export function previewRailDesignWorkbook(siteId: string, projectId: string, file: File): Promise<RailDesignWorkbookPreview> {
+export function previewRailDesignWorkbook(siteId: string, projectId: string, file: File, engineeringPlan?: File): Promise<RailDesignWorkbookPreview> {
   const form = new FormData()
   form.append('file', file, file.name)
+  if (engineeringPlan) form.append('engineering_plan', engineeringPlan, engineeringPlan.name)
   return apiRequest(sitePath(`${projectPath(projectId)}/workbook-preview`, siteId), { method: 'POST', body: form })
 }
 

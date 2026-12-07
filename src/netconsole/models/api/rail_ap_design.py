@@ -93,6 +93,9 @@ class DesignPublishPreview(ApiModel):
 
 
 class PublishedDesignPoint(ApiModel):
+    formal_interval_uid: str = ""
+    formal_section_uid: str = ""
+    formal_section_name: str = ""
     project_id: str
     version_id: str
     version_number: int
@@ -137,6 +140,7 @@ class DesignAssociationEvent(ApiModel):
     created_at: str
     actor: str = ""
     reason: str = ""
+    design_snapshot: DesignRow | None = None
 
 
 class DesignAssociationHistory(ApiModel):

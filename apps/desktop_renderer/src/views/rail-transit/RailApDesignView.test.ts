@@ -481,7 +481,7 @@ describe('AP placement design workspace', () => {
     Object.defineProperty(input.element, 'files', { value: [file] })
     await input.trigger('change')
     await flushPromises()
-    expect(api.previewRailDesignWorkbook).toHaveBeenCalledWith('test-site', 'project-1', file)
+    expect(api.previewRailDesignWorkbook).toHaveBeenCalledWith('test-site', 'project-1', file, undefined)
     expect(view.text()).toContain('站点信息 · 3 · UNCONFIGURED · 待确认')
     expect(view.text()).not.toContain('草稿有未保存的修改')
     await button('应用到草稿').trigger('click')
@@ -489,5 +489,20 @@ describe('AP placement design workspace', () => {
     expect(view.text()).toContain('草稿有未保存的修改')
     expect(api.saveRailDesignVersion).not.toHaveBeenCalled()
     expect(api.publishRailDesignVersion).not.toHaveBeenCalled()
+  })
+
+  it('passes the phase-one numbering workbook first when both sources are selected', async () => {
+    api.previewRailDesignWorkbook.mockResolvedValue({
+      data: workspace.version.data, issues: [], layout: { schema: 'hangzhou-line9-phase1', sheets: [] },
+    })
+    const { view } = await openPage()
+    const input = view.get<HTMLInputElement>('input[type=file]')
+    const numbers = new File(['numbers'], '杭9区间AP编号表.xlsx')
+    const plan = new File(['plan'], '工程方案_v1.7.xlsx')
+    Object.defineProperty(input.element, 'files', { value: [plan, numbers] })
+    await input.trigger('change')
+    await flushPromises()
+    expect(api.previewRailDesignWorkbook).toHaveBeenCalledWith('test-site', 'project-1', numbers, plan)
+    expect(api.saveRailDesignVersion).not.toHaveBeenCalled()
   })
 })

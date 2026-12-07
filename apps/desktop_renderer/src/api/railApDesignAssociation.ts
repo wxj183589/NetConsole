@@ -22,6 +22,9 @@ export interface PublishedDesignPoint {
   owner_station_uid: string
   owner_station_name: string
   physical_interval_label?: string
+  formal_interval_uid?: string
+  formal_section_uid?: string
+  formal_section_name?: string
   association: DesignAssociation | null
 }
 

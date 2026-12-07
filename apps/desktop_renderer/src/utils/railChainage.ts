@@ -14,7 +14,7 @@ function sourceParts(value = '') {
 
 function qualifiedPrefix(value?: string): string {
   const prefix = value?.trim().toUpperCase() || ''
-  return /^[A-Z]+DK$/.test(prefix) || prefix === 'DK' ? prefix : ''
+  return /^(?:K|[A-Z]*DK|[A-Z]+XK)$/.test(prefix) ? prefix : ''
 }
 
 export function formatRailChainage(meters: number | null | undefined, options: ChainageOptions = {}): string {
