@@ -6,9 +6,10 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +22,8 @@ from netconsole.core.paths import PathResolver
 _JOURNAL_DIR_NAME = "site-package-staging-journal"
 _REPLACEMENT_JOURNAL_DIR_NAME = "site-import-replacement-journal"
 _SYNC_IMPORT_JOURNAL_DIR_NAME = "site-sync-import-journal"
+_LIGHTWEIGHT_MERGE_DIR_NAME = "lightweight-merge-journal"
+LIGHTWEIGHT_ASSET_COMMIT = "lightweight_asset_commit"
 _IMPORT_STAGING_DIR_NAME = "site-import-staging"
 _OPERATION_LOCK_NAME = "site-package-staging-operation.lock"
 _INTERNAL_STAGING_PREFIXES = (
@@ -43,6 +46,8 @@ class SitePackageStagingRecovery:
     completed_site_imports: int = 0
     restored_sync_imports: int = 0
     completed_sync_imports: int = 0
+    rolled_back_lightweight_assets: int = 0
+    completed_lightweight_assets: int = 0
     failures: list[dict[str, str]] = field(default_factory=list)
 
     @property
@@ -109,9 +114,88 @@ class SitePackageStagingLifecycle:
             with interprocess_file_lock(lock):
                 self._recover_replacement_journals(result)
                 self._recover_sync_import_journals(result)
+                self._recover_lightweight_merges(result)
                 self._recover_internal_staging(result)
                 self._recover_publish_journals(result)
         return result
+
+    def begin_lightweight_merge(self, target: Path, files: dict[str, str]) -> Path:
+        journal = self.paths.temp_dir / _LIGHTWEIGHT_MERGE_DIR_NAME / f"{uuid.uuid4().hex}.json"
+        payload = {"schema_version": 1, "site_id": target.name, "files": files}
+        if target != self.paths.sites_dir / target.name:
+            raise ValueError("lightweight merge target must be an owned site directory")
+        list(self._lightweight_paths(journal, payload))
+        self._write_journal(journal, payload)
+        return journal
+
+    def publish_lightweight_files(self, journal: Path, source: Path) -> None:
+        payload = json.loads(journal.read_text(encoding="utf-8"))
+        for relative, destination, temporary, digest in self._lightweight_paths(journal, payload):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with (source / relative).open("rb") as reader, temporary.open("xb") as writer:
+                shutil.copyfileobj(reader, writer)
+                writer.flush()
+                os.fsync(writer.fileno())
+            if _file_sha256(temporary) != digest:
+                raise ValueError("lightweight staged file changed")
+            # Keep the second link until reconciliation can prove ownership.
+            os.link(temporary, destination)
+
+    def reconcile_lightweight_merge(self, journal: Path) -> bool:
+        if journal.parent != self.paths.temp_dir / _LIGHTWEIGHT_MERGE_DIR_NAME:
+            raise ValueError("invalid lightweight merge journal")
+        _check_lightweight_path(journal, self.paths.temp_dir)
+        payload = json.loads(journal.read_text(encoding="utf-8"))
+        files = list(self._lightweight_paths(journal, payload))
+        target = self.paths.sites_dir / payload["site_id"]
+        database = target / "db" / "devices.db"
+        _check_lightweight_path(database, self.paths.sites_dir)
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+            committed = connection.execute(
+                "SELECT 1 FROM rail_infra_relation_audit WHERE audit_id=? AND operation=?",
+                (journal.stem, LIGHTWEIGHT_ASSET_COMMIT),
+            ).fetchone() is not None
+        if committed:
+            for _, destination, _, digest in files:
+                if not destination.is_file() or _file_sha256(destination) != digest:
+                    raise ValueError("committed lightweight file missing or changed")
+        for _, destination, temporary, _ in files:
+            if not committed and temporary.is_file() and destination.is_file() and destination.samefile(temporary):
+                destination.unlink()
+            temporary.unlink(missing_ok=True)
+        journal.unlink()
+        return committed
+
+    def _lightweight_paths(self, journal: Path, payload: dict):
+        site_id = payload["site_id"]
+        if (payload.get("schema_version") != 1
+                or not _OPERATION_ID_RE.fullmatch(journal.stem)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", site_id)):
+            raise ValueError("invalid lightweight transaction identity")
+        target = self.paths.sites_dir / site_id
+        for relative, digest in sorted(payload["files"].items()):
+            parts = relative.split("/")
+            if (parts[0] != "files" or len(parts) < 2
+                    or any(not part or part in {".", ".."} or part.endswith((".", " "))
+                           or any(char in part for char in '\\:<>"|?*') for part in parts)
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                raise ValueError("invalid lightweight transaction path")
+            destination = target.joinpath(*parts)
+            suffix = hashlib.sha256(relative.encode()).hexdigest()[:16]
+            temporary = destination.with_name(f".nc-import-{journal.stem}-{suffix}.tmp")
+            _check_lightweight_path(destination, self.paths.sites_dir)
+            _check_lightweight_path(temporary, self.paths.sites_dir)
+            yield relative, destination, temporary, digest
+
+    def _recover_lightweight_merges(self, result: SitePackageStagingRecovery) -> None:
+        for journal in (self.paths.temp_dir / _LIGHTWEIGHT_MERGE_DIR_NAME).glob("*.json"):
+            try:
+                if self.reconcile_lightweight_merge(journal):
+                    result.completed_lightweight_assets += 1
+                else:
+                    result.rolled_back_lightweight_assets += 1
+            except (OSError, AttributeError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+                result.failures.append({"path": str(journal), "error": exc.__class__.__name__})
 
     def begin_site_replacement(self, target: Path, backup: Path | None) -> Path:
         operation_id = uuid.uuid4().hex
@@ -772,6 +856,27 @@ def _directory_identity(path: Path) -> str:
         marker = f"{relative}\0{child.stat().st_size}\0{file_digest.hexdigest()}\n".encode("utf-8")
         digest.update(marker)
     return digest.hexdigest()
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _check_lightweight_path(path: Path, root: Path) -> None:
+    for candidate in (path, *path.parents):
+        if candidate == root.parent:
+            return
+        try:
+            attributes = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if (stat.S_ISLNK(attributes.st_mode)
+                or getattr(attributes, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError("lightweight transaction path uses a reparse point")
+        if candidate == path and not stat.S_ISREG(attributes.st_mode):
+            raise ValueError("lightweight transaction path must be a regular file")
+    raise ValueError("lightweight transaction path escaped sites root")
 
 
 def _restore_sqlite_snapshot(source: Path, target: Path) -> None:

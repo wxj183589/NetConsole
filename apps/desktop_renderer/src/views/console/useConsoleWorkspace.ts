@@ -953,7 +953,7 @@ export function useConsoleWorkspace() {
       ElMessage.error(error instanceof Error ? error.message : '终端设置读取失败')
     }
     await Promise.all([
-      getTerminalSettings().then(settings => { terminalSettings.value = settings }).catch(reportError),
+      getTerminalSettings(undefined, true).then(settings => { terminalSettings.value = settings }).catch(reportError),
       getTerminalHighlightRules().then(document => { highlightRules.value = document.rules }).catch(reportError),
     ])
   }
@@ -961,6 +961,7 @@ export function useConsoleWorkspace() {
   function applyTerminalPreferences(settings: TerminalSettings, rules: TerminalHighlightRule[]): void {
     terminalSettings.value = settings
     highlightRules.value = rules
+    void getTerminalSettings(undefined, true).then(value => { terminalSettings.value = value }).catch(() => undefined)
   }
 
   async function showHistory(): Promise<void> {

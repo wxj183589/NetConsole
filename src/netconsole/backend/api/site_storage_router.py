@@ -607,12 +607,14 @@ def migrate_site(
     response_model=SiteTaskResponse,
     status_code=status.HTTP_202_ACCEPTED,
     summary="导出局点包",
-    description="完整迁移包原样包含设备凭据；脱敏包和现场包不含密码；轻量包包含当前可恢复基础数据、四类业务导出和设备连接密码，不包含历史、原始文件或运行时数据。",
+    description="轻量迁移包包含当前业务数据和显式纳入的工作簿原件，排除设备凭据与运行时采集历史。",
     dependencies=[Depends(_desktop), Depends(_persistent_storage)],
 )
 def export_site(
     request: Request, site_id: str, payload: SiteExportRequest
 ) -> SiteTaskResponse:
+    if payload.historical_workbook_paths and payload.package_type != "lightweight":
+        raise HTTPException(status_code=422, detail="仅轻量迁移包可附带历史工作簿")
     _call(lambda: _sites(request).get_site(site_id))
     _call(lambda: _sites(request).ensure_no_active_tasks(site_id))
     return _submit(
@@ -623,6 +625,7 @@ def export_site(
             "destination_path": payload.destination_path,
             "package_type": payload.package_type,
             "table_preferences": payload.table_preferences,
+            "historical_workbook_paths": payload.historical_workbook_paths,
         },
     )
 

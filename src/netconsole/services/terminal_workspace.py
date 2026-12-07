@@ -13,7 +13,7 @@ import uuid
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from netconsole.core import app_logger
@@ -598,7 +598,7 @@ class TerminalSessionManager:
     MAX_MESSAGE_CHARS = 65536
     RECONNECT_DELAYS = (1, 2, 4, 8, 16, 30)
 
-    def __init__(self, paths: PathResolver) -> None:
+    def __init__(self, paths: PathResolver, site_scope: Callable[[], str] | None = None) -> None:
         self.paths = paths
         self.recording_root = paths.runtime_dir / "terminal-recordings"
         self.export_root = paths.runtime_dir / "terminal-exports"
@@ -606,7 +606,7 @@ class TerminalSessionManager:
         self.recording_root.mkdir(parents=True, exist_ok=True)
         self.export_root.mkdir(parents=True, exist_ok=True)
         self.manual_log_root.mkdir(parents=True, exist_ok=True)
-        self.settings = TerminalSettingsService(paths)
+        self.settings = TerminalSettingsService(paths, site_scope)
         self.profiles = TerminalProfileStore(paths)
         self.serial_profiles = SerialProfileStore(paths)
         self.serial_ports = SerialPortService()
@@ -656,7 +656,7 @@ class TerminalSessionManager:
             cols=cols,
             rows=rows,
             managed_device=True,
-            encoding=str(self.settings.settings()["encoding"]),
+            encoding=str(self.settings.effective_settings()["encoding"]),
         )
 
     def create_quick_session(

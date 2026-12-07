@@ -36,6 +36,7 @@ from netconsole.core.data_root_configuration import (
 )
 from netconsole.core.runtime_environment import persistent_storage
 from netconsole.services.site_manager import DEFAULT_SITE, SiteManager
+from netconsole.services.terminal_settings import TERMINAL_DISPLAY_FIELDS
 from netconsole.core.version import APP_VERSION
 from netconsole.models.task_snapshot import TaskSnapshot
 from netconsole.models.task_state import TaskState
@@ -59,6 +60,7 @@ from netconsole.services.site_sync import (
     package_profile_for_type,
 )
 from netconsole.services.site_package_staging import (
+    LIGHTWEIGHT_ASSET_COMMIT,
     SitePackageStagingLifecycle,
     SitePackageStagingRecovery,
 )
@@ -1756,6 +1758,7 @@ class SitePackageService:
         *,
         package_type: str = FULL_MIGRATION,
         table_preferences: dict[str, object] | None = None,
+        historical_workbooks: tuple[Path, ...] = (),
         check_cancel: Callable[[], None] | None = None,
         progress: Callable[[str, int, int, str], None] | None = None,
     ) -> dict[str, object]:
@@ -1782,6 +1785,7 @@ class SitePackageService:
                 site_id,
                 destination,
                 table_preferences=table_preferences,
+                historical_workbooks=historical_workbooks,
                 check_cancel=check_cancel,
                 progress=progress,
             )
@@ -2086,6 +2090,7 @@ class SitePackageService:
         destination: Path,
         *,
         table_preferences: dict[str, object] | None,
+        historical_workbooks: tuple[Path, ...],
         check_cancel: Callable[[], None] | None,
         progress: Callable[[str, int, int, str], None] | None,
     ) -> dict[str, object]:
@@ -2145,7 +2150,7 @@ class SitePackageService:
                 snapshot = engineering.pop("trackside_snapshot")
                 portable_files = _stage_lightweight_business_files(
                     root, site.root_path, site.site_id, site.display_name, metadata,
-                    snapshot, check_cancel=check_cancel,
+                    snapshot, historical_workbooks=historical_workbooks, check_cancel=check_cancel,
                 )
                 if terminal_profile := _stage_lightweight_terminal_profile(self.paths, root):
                     portable_files.append(terminal_profile)
@@ -2163,6 +2168,7 @@ class SitePackageService:
                     "ap_design_engineering": engineering,
                     "trackside_snapshot": snapshot,
                     "portable_files": portable_files,
+                    "historical_workbooks_schema": 1,
                     "manifest_integrity": "sha256-sidecar-v1",
                     "included_domains": ["device_archive", "table_preferences", "rail_base", "organization", "ap_design", "trackside_projection"],
                     "excluded_domains": ["raw_collection", "task_history", "config_backup_history", "runtime_cache", "credentials", "wps"],
@@ -2483,7 +2489,7 @@ class SitePackageService:
                                 from netconsole.services.lightweight_site_database import merge_engineering
 
                                 try:
-                                    _check_existing_lightweight_business_files(target, manifest)
+                                    new_files = _check_existing_lightweight_business_files(target, manifest)
                                 except SiteStorageError as exc:
                                     public.update(can_import=False, conflict_count=1, engineering_conflict_reason=str(exc))
                                     return public
@@ -2496,7 +2502,13 @@ class SitePackageService:
                                         package_id=str(public["package_id"]),
                                         migration=engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION,
                                     )
-                                public.update(engineering_merge=preview, conflict_count=len(preview["conflicts"]))
+                                if manifest.get("portable_files"):
+                                    preview["database_preview_token"] = preview["preview_token"]
+                                    preview["preview_token"] = _lightweight_file_preview_token(
+                                        preview["preview_token"], manifest, new_files,
+                                    )
+                                public.update(engineering_merge={**preview, "new_files": len(new_files)},
+                                              conflict_count=len(preview["conflicts"]))
                                 if preview["conflicts"]:
                                     reason = str(preview["conflicts"][0])
                             elif metadata.get("last_lightweight_package_id") != public["package_id"]:
@@ -2780,6 +2792,13 @@ class SitePackageService:
             if replacement is not None
             else self.paths.sites_dir / wanted_id
         )
+        if not (site_id or replace_site_id) and target.exists() and info.get("ap_design_engineering"):
+            confirmed_manifest: dict[str, object] = {}
+            info = self.inspect_package(package, target_site_id=wanted_id, _verified_lightweight_manifest=confirmed_manifest)
+            if confirmed_manifest != verified_lightweight_manifest:
+                raise SiteStorageError("SITE_IMPORT_CHECKSUM_FAILED", "轻量包文件在预检后发生变化")
+            if not info.get("can_import"):
+                raise SiteStorageError("SITE_IMPORT_CONFLICT", str(info.get("engineering_conflict_reason") or "目标局点无法合并"))
         backup: Path | None = None
         replacement_journal: Path | None = None
         staging = self.paths.temp_dir / "site-import-staging" / uuid.uuid4().hex
@@ -2805,16 +2824,44 @@ class SitePackageService:
                         metadata = self.sites.manager.load_site_metadata(target.name)
                         if metadata.get("site_uuid") != info["site_uuid"]:
                             raise SiteStorageError("SITE_IMPORT_CONFLICT", "目标局点稳定 ID 与迁移包不一致")
-                        _check_existing_lightweight_business_files(target, manifest)
+                        new_files = _check_existing_lightweight_business_files(target, manifest)
                         inspected_merge = info.get("engineering_merge", {})
-                        if not engineering_preview_token and (inspected_merge.get("inserts") or inspected_merge.get("updates")):
+                        if not engineering_preview_token and (inspected_merge.get("inserts") or inspected_merge.get("updates") or new_files):
                             raise SiteStorageError("SITE_IMPORT_CONFLICT", "请先预览并确认工程资料变更")
-                        preview = merge_engineering(
-                            imported_database, target / "db" / "devices.db", apply=True,
-                            package_id=str(manifest["package_id"]),
-                            expected_preview=engineering_preview_token or str(inspected_merge.get("preview_token") or ""),
-                            migration=engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION,
-                        )
+                        expected_preview = engineering_preview_token or str(inspected_merge.get("preview_token") or "")
+                        if manifest.get("portable_files"):
+                            database_preview = str(inspected_merge.get("database_preview_token") or "")
+                            if expected_preview != _lightweight_file_preview_token(database_preview, manifest, new_files):
+                                raise SiteStorageError("SITE_IMPORT_CONFLICT", "预览后的目标工程数据或文件已变化，请重新检查")
+                            expected_preview = database_preview
+                        journal = self.staging_lifecycle.begin_lightweight_merge(target, new_files) if new_files else None
+
+                        def publish_assets(connection: sqlite3.Connection) -> None:
+                            if check_cancel:
+                                check_cancel()
+                            try:
+                                self.staging_lifecycle.publish_lightweight_files(journal, imported_root)
+                            except (OSError, ValueError) as exc:
+                                raise SiteStorageError(
+                                    "SITE_IMPORT_ASSET_PUBLISH_FAILED", "新增迁移文件无法发布，数据库变更未提交",
+                                ) from exc
+                            connection.execute(
+                                "INSERT INTO rail_infra_relation_audit(audit_id,site_id,operation,payload_json,created_at) "
+                                "VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                                (journal.stem, target.name, LIGHTWEIGHT_ASSET_COMMIT, json.dumps({"package_id": manifest["package_id"]})),
+                            )
+
+                        try:
+                            preview = merge_engineering(
+                                imported_database, target / "db" / "devices.db", apply=True,
+                                package_id=str(manifest["package_id"]),
+                                expected_preview=expected_preview,
+                                migration=engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION,
+                                before_commit=publish_assets if journal else None,
+                            )
+                        finally:
+                            if journal is not None:
+                                self.staging_lifecycle.reconcile_lightweight_merge(journal)
                         if preview["conflicts"]:
                             raise SiteStorageError("SITE_IMPORT_CONFLICT", str(preview["conflicts"][0]))
                         _remove_temporary_directory(staging)
@@ -3665,8 +3712,8 @@ def _export_source_details(source: Path) -> dict[str, object]:
 
 
 _TRACKSIDE_WORKBOOK_DIR = "site/files/rail_transit/trackside_ap/migration"
+_HISTORICAL_WORKBOOK_DIR = "site/files/rail_transit/trackside_ap/history-workbooks"
 _TERMINAL_PROFILE = "site/files/terminal/migration-display-profile.json"
-_TERMINAL_DISPLAY_FIELDS = ("schema_version", "font_family", "font_size", "foreground", "background", "cursor_color", "encoding")
 _DRAWING_EXTENSIONS = {".dwg", ".dxf", ".pdf", ".png", ".jpg", ".jpeg"}
 
 
@@ -3675,7 +3722,7 @@ def _validate_lightweight_terminal_profile(archive: zipfile.ZipFile) -> None:
         if archive.getinfo(_TERMINAL_PROFILE).file_size > 16 * 1024:
             raise ValueError("terminal profile too large")
         settings = json.loads(archive.read(_TERMINAL_PROFILE))
-        if not isinstance(settings, dict) or set(settings) != set(_TERMINAL_DISPLAY_FIELDS):
+        if not isinstance(settings, dict) or set(settings) != set(TERMINAL_DISPLAY_FIELDS):
             raise ValueError("unexpected terminal profile fields")
         for field in ("foreground", "background", "cursor_color"):
             if not re.fullmatch(r"#[a-fA-F0-9]{6}", str(settings[field])):
@@ -3701,7 +3748,7 @@ def _lightweight_drawing_references(database: Path) -> set[tuple[str, str, str, 
         ):
             for drawing in json.loads(data).get("project_engineering", {}).get("drawings", []):
                 reference = str(drawing.get("reference") or "").strip().replace("\\", "/")
-                if Path(reference).suffix.lower() in _DRAWING_EXTENSIONS:
+                if Path(reference).suffix.lower() in _DRAWING_EXTENSIONS | {".xlsx"}:
                     references.add((project_id, version_id, str(drawing.get("id") or ""), reference))
     return references
 
@@ -3712,10 +3759,12 @@ def _validate_lightweight_asset_references(database: Path, manifest: dict) -> No
     expected = {
         (project, version, attachment, reference if reference.startswith("files/") else None)
         for project, version, attachment, reference in _lightweight_drawing_references(database)
+        if Path(reference).suffix.lower() != ".xlsx" or manifest.get("historical_workbooks_schema") == 1
     }
     recorded = {
         (item.get("project_id"), item.get("version_id"), item.get("attachment_id"), item.get("original_relative_path"))
         for item in manifest["portable_files"] if item.get("kind") == "drawing"
+        or (item.get("kind") == "historical_workbook" and item.get("origin") == "design_reference")
     }
     if recorded != expected or sum(item["kind"] == "trackside_workbook" for item in manifest["portable_files"]) != 1:
         raise ValueError("迁移文件清单与业务引用不一致")
@@ -3729,25 +3778,28 @@ def _stage_lightweight_terminal_profile(paths: PathResolver, root: Path) -> dict
         return None
     settings = terminal.settings()
     destination = root / _TERMINAL_PROFILE
-    _atomic_json(destination, {field: settings[field] for field in _TERMINAL_DISPLAY_FIELDS})
+    _atomic_json(destination, {field: settings[field] for field in TERMINAL_DISPLAY_FIELDS})
     return {"kind": "terminal_display", "status": "included", "path": _TERMINAL_PROFILE,
             "file_name": destination.name, "sha256": _sha256(destination), "size_bytes": destination.stat().st_size}
 
 
 def _stage_lightweight_business_files(
     root: Path, source: Path, site_id: str, display_name: str, metadata: dict, snapshot: dict,
-    *, check_cancel: Callable[[], None] | None = None,
+    *, historical_workbooks: tuple[Path, ...] = (), check_cancel: Callable[[], None] | None = None,
 ) -> list[dict]:
     from netconsole.services.trackside_ap_export_service import export_trackside_ap_business_from_database
 
     records: list[dict] = []
     database = root / "site/db/devices.db"
     for project_id, version_id, attachment_id, reference in sorted(_lightweight_drawing_references(database)):
-        record = {"kind": "drawing", "status": "external", "project_id": project_id,
+        kind = "historical_workbook" if Path(reference).suffix.lower() == ".xlsx" else "drawing"
+        record = {"kind": kind, "status": "external", "project_id": project_id,
                   "version_id": version_id, "attachment_id": attachment_id}
+        if kind == "historical_workbook":
+            record.update(origin="design_reference", source_site_id=site_id)
         if reference.startswith("files/"):
             name = _validate_archive_name("site/" + reference)
-            _validate_lightweight_asset_name(name, "drawing")
+            _validate_lightweight_asset_name(name, kind)
             original = source / reference
             record.update(status="missing", original_relative_path=reference, file_name=original.name)
             if not _has_reparse_ancestor(original, stop=source) and original.is_file():
@@ -3755,9 +3807,33 @@ def _stage_lightweight_business_files(
                 if not destination.exists():
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     _copy_stable_data_root_file(original, destination)
+                if kind == "historical_workbook":
+                    _validate_historical_workbook(destination)
                 record.update(status="included", path=name, sha256=_sha256(destination),
                               size_bytes=destination.stat().st_size)
+                if kind == "historical_workbook":
+                    record["file_version"] = record["sha256"]
         records.append(record)
+    if len(historical_workbooks) > 12:
+        raise SiteStorageError("SITE_EXPORT_WORKBOOK_INVALID", "一次最多选择十二个历史工作簿")
+    for selected in dict.fromkeys(historical_workbooks):
+        if check_cancel:
+            check_cancel()
+        if (not selected.is_absolute() or str(selected).startswith(("\\\\", "//"))
+                or _has_reparse_ancestor(selected, stop=Path(selected.anchor))):
+            raise SiteStorageError("SITE_EXPORT_WORKBOOK_INVALID", "历史工作簿必须是明确选择的本地文件")
+        digest = _validate_historical_workbook(selected)
+        name = f"{_HISTORICAL_WORKBOOK_DIR}/{digest}/{selected.name}"
+        _validate_lightweight_asset_name(name, "historical_workbook")
+        destination = root / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if not destination.exists():
+            _copy_stable_data_root_file(selected, destination)
+        if _sha256(destination) != digest:
+            raise SiteStorageError("SITE_EXPORT_WORKBOOK_INVALID", "历史工作簿在打包期间发生变化")
+        records.append({"kind": "historical_workbook", "status": "included", "origin": "user_selected",
+                        "source_site_id": site_id, "file_version": digest, "file_name": selected.name,
+                        "path": name, "sha256": digest, "size_bytes": destination.stat().st_size})
     if check_cancel:
         check_cancel()
     # The canonical renderer can initialize derived indexes. Give it a copy
@@ -3786,13 +3862,27 @@ def _stage_lightweight_business_files(
     return records
 
 
+def _validate_historical_workbook(path: Path) -> str:
+    try:
+        if path.suffix.casefold() != ".xlsx" or not path.is_file() or path.stat().st_size > 256 * 1024 * 1024:
+            raise ValueError("invalid historical workbook file")
+        with zipfile.ZipFile(path) as workbook:
+            members = set(workbook.namelist())
+            if not {"[Content_Types].xml", "xl/workbook.xml"} <= members or "xl/vbaProject.bin" in members:
+                raise ValueError("unsupported workbook contents")
+        return _sha256(path)
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        raise SiteStorageError("SITE_EXPORT_WORKBOOK_INVALID", "历史工作簿必须是可读取的普通 XLSX 文件") from exc
+
+
 def _validate_lightweight_asset_name(name: str, kind: str) -> None:
     parts = name.split("/")
     if (name != _validate_archive_name(name) or not name.startswith("site/files/")
             or any(_INVALID_NAME_RE.search(part) or part.endswith((".", " "))
                    or part.split(".")[0].upper() in _RESERVED_NAMES for part in parts)
             or _LIGHTWEIGHT_FORBIDDEN_PARTS.intersection(part.lower() for part in parts)
-            or (kind == "drawing" and Path(name).suffix.lower() not in _DRAWING_EXTENSIONS)):
+            or (kind == "drawing" and Path(name).suffix.lower() not in _DRAWING_EXTENSIONS)
+            or (kind == "historical_workbook" and Path(name).suffix.lower() != ".xlsx")):
         raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件路径或文件类型不受支持")
 
 
@@ -3807,10 +3897,10 @@ def _validated_lightweight_business_paths(manifest: dict, checksums: dict) -> se
         raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件清单无效")
     paths = set()
     for record in records:
-        if not isinstance(record, dict) or record.get("kind") not in {"drawing", "trackside_workbook", "terminal_display"}:
+        if not isinstance(record, dict) or record.get("kind") not in {"drawing", "trackside_workbook", "terminal_display", "historical_workbook"}:
             raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件清单无效")
         kind = record["kind"]
-        if kind == "drawing" and record.get("status") in {"external", "missing"} and "path" not in record:
+        if (kind == "drawing" or kind == "historical_workbook" and record.get("origin") == "design_reference") and record.get("status") in {"external", "missing"} and "path" not in record:
             continue
         name = record.get("path")
         if record.get("status") != "included" or not isinstance(name, str):
@@ -3828,6 +3918,16 @@ def _validated_lightweight_business_paths(manifest: dict, checksums: dict) -> se
         elif kind == "terminal_display":
             if name != _TERMINAL_PROFILE:
                 raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "终端显示配置位置无效")
+        elif kind == "historical_workbook":
+            origin = record.get("origin")
+            digest = record.get("sha256")
+            if (record.get("source_site_id") != manifest.get("site_id")
+                    or record.get("file_version") != digest
+                    or record.get("file_name") != Path(name).name
+                    or origin not in {"design_reference", "user_selected"}
+                    or (origin == "design_reference" and name != f"site/{record.get('original_relative_path')}")
+                    or (origin == "user_selected" and name != f"{_HISTORICAL_WORKBOOK_DIR}/{digest}/{Path(name).name}")):
+                raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "历史工作簿的局点、路径或版本不一致")
         elif name != f"site/{record.get('original_relative_path')}":
             raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "图纸文件与原始路径不一致")
         if (not re.fullmatch(r"[a-f0-9]{64}", str(record.get("sha256")))
@@ -3840,13 +3940,30 @@ def _validated_lightweight_business_paths(manifest: dict, checksums: dict) -> se
     return paths
 
 
-def _check_existing_lightweight_business_files(target: Path, manifest: dict) -> None:
+def _lightweight_file_preview_token(database_token: str, manifest: dict, new_files: dict) -> str:
+    payload = (database_token, manifest["checksums"], new_files)
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def _check_existing_lightweight_business_files(target: Path, manifest: dict) -> dict[str, str]:
+    additions = {}
     for record in manifest.get("portable_files", []):
         if record["status"] != "included":
             continue
-        existing = target / record["path"].removeprefix("site/")
-        if _has_reparse_ancestor(existing, stop=target) or not existing.is_file():
-            raise SiteStorageError("SITE_IMPORT_CONFLICT", "目标局点的工作簿版本或图纸文件有差异，请先核对附件")
+        relative = record["path"].removeprefix("site/")
+        existing = target / relative
+        if _has_reparse_ancestor(existing, stop=target) or (existing.exists() and not existing.is_file()):
+            raise SiteStorageError("SITE_IMPORT_CONFLICT", "目标局点的工作簿或图纸路径不可用")
+        if not existing.exists():
+            additions[relative] = record["sha256"]
+            if record["kind"] == "trackside_workbook":
+                checksum = existing.with_suffix(".sha256")
+                if _has_reparse_ancestor(checksum, stop=target) or checksum.exists():
+                    raise SiteStorageError("SITE_IMPORT_CONFLICT", "目标局点的轨旁 AP 工作簿校验文件已存在")
+                additions[str(Path(relative).with_suffix(".sha256").as_posix())] = hashlib.sha256(
+                    (record["sha256"] + "\n").encode("ascii")
+                ).hexdigest()
+            continue
         if record["kind"] == "trackside_workbook":
             checksum = existing.with_suffix(".sha256")
             if (_has_reparse_ancestor(checksum, stop=target) or not checksum.is_file()
@@ -3854,6 +3971,7 @@ def _check_existing_lightweight_business_files(target: Path, manifest: dict) -> 
                 raise SiteStorageError("SITE_IMPORT_CONFLICT", "目标局点的轨旁 AP 工作簿校验失败")
         elif _sha256(existing) != record["sha256"]:
             raise SiteStorageError("SITE_IMPORT_CONFLICT", "目标局点的图纸或终端显示配置有差异，请先核对文件")
+    return additions
 
 
 def _extract_verified_lightweight_payload(

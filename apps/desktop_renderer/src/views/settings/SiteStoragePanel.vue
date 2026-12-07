@@ -7,6 +7,7 @@ import { activateSite, applySiteCleanup, applySiteRetention, auditSite, createSi
 import { ApiRequestError } from '../../api/client'
 import { getPlatformAdapter } from '../../platform/runtime'
 import { getTask } from '../../api/tasks'
+import { changeTerminalMigrationDisplay, previewTerminalMigrationDisplay, type TerminalMigrationDisplay } from '../../api/terminal'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { getSiteContextSnapshot, refreshSiteContext, siteContextState } from '../../stores/siteContext'
 import { useWorkspaceStore } from '../../stores/workspace'
@@ -22,6 +23,37 @@ const selectedBundleSites = ref<string[]>([])
 const root = ref<DataRootSnapshot | null>(null)
 const loading = ref(false)
 const busy = ref(false)
+const terminalDisplay = ref<TerminalMigrationDisplay | null>(null)
+const terminalDisplayVisible = ref(false)
+const displayLabels: Record<string, string> = {
+  font_family: '字体', font_size: '字号', foreground: '文字颜色',
+  background: '背景颜色', cursor_color: '光标颜色', encoding: '编码',
+}
+
+async function openTerminalMigration(): Promise<void> {
+  try {
+    terminalDisplay.value = await previewTerminalMigrationDisplay()
+    terminalDisplayVisible.value = true
+  } catch (cause) {
+    showError(cause, '无法读取局点终端配置')
+  }
+}
+
+async function confirmTerminalMigration(action: 'apply' | 'restore'): Promise<void> {
+  const preview = terminalDisplay.value
+  if (!preview) return
+  const title = action === 'apply' ? '应用到当前局点终端' : '恢复应用前的终端配置'
+  try {
+    await ElMessageBox.confirm('新建或重新打开的终端会话将使用更新后的局点配置。', title, { confirmButtonText: '确认', cancelButtonText: '取消' })
+  } catch { return }
+  busy.value = true
+  try {
+    terminalDisplay.value = await changeTerminalMigrationDisplay(action, preview.token)
+    ElMessage.success(action === 'apply' ? '已应用当前局点终端配置' : '已恢复当前局点终端配置')
+  } catch (cause) {
+    showError(cause, '局点终端配置更新失败')
+  } finally { busy.value = false }
+}
 const restartingApplication = ref(false)
 const error = ref('')
 interface BlockingTask {
@@ -508,7 +540,8 @@ async function handleSiteAction(site: SiteRecord, command: unknown): Promise<voi
   }
 }
 
-async function exportCurrent(packageType: SitePackageType): Promise<void> {
+async function exportCurrent(command: SitePackageType | 'lightweight_with_history'): Promise<void> {
+  const packageType = command === 'lightweight_with_history' ? 'lightweight' : command
   if (isSiteContextSwitching()) {
     ElMessage.warning('局点切换完成前不能导出当前局点')
     return
@@ -522,6 +555,13 @@ async function exportCurrent(packageType: SitePackageType): Promise<void> {
 
   busy.value = true
   try {
+    let historicalPaths: string[] | undefined
+    if (command === 'lightweight_with_history') {
+      const selected = await getPlatformAdapter().selectFile({ multiple: true, filters: [{ name: 'Excel 工作簿', extensions: ['xlsx'] }] })
+      if (selected.cancelled || !selected.paths.length) return
+      if (selected.paths.length > 12) { ElMessage.warning('一次最多选择十二个历史工作簿'); return }
+      historicalPaths = selected.paths
+    }
     if (packageType === 'full_migration') {
       ElMessage.warning('完整迁移包包含设备用户名和密码，且未加密，请仅保存到可信位置并妥善保管。')
     }
@@ -547,7 +587,9 @@ async function exportCurrent(packageType: SitePackageType): Promise<void> {
       return
     }
     const preferences = packageType === 'lightweight' ? await collectTableColumnPreferences() : {}
-    const task = await exportSite(context.siteId, selected.path, packageType, preferences)
+    const task = historicalPaths
+      ? await exportSite(context.siteId, selected.path, packageType, preferences, historicalPaths)
+      : await exportSite(context.siteId, selected.path, packageType, preferences)
     await openTask(task.task_id)
     ElMessage.success(`${packageTypeLabel(packageType)}导出任务已提交`)
   } catch (cause) {
@@ -695,7 +737,7 @@ async function executeImport(): Promise<void> {
       engineeringPreviewToken = preview.preview_token
       const confirmed = await confirmAction({
         type: 'DANGER', title: '确认合并 AP 工程资料',
-        message: `新增 ${preview.inserts} 条，更新 ${preview.updates} 条，待匹配设备 ${preview.unmatched_ap_refs.length} 台。`,
+        message: `新增 ${preview.inserts} 条，更新 ${preview.updates} 条，新增文件 ${preview.new_files || 0} 个，待匹配设备 ${preview.unmatched_ap_refs.length} 台。`,
         confirmText: '确认合并',
       })
       if (!confirmed) return
@@ -903,6 +945,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
       <div v-if="root?.persistent !== false" class="actions">
         <el-button data-testid="create-site" :loading="busy" @click="newSite">新建局点</el-button>
         <el-button data-testid="import-site" :loading="busy" @click="importPackage">导入数据包</el-button>
+        <el-button :disabled="busy" @click="openTerminalMigration">局点终端配置</el-button>
         <el-button data-testid="export-sites-batch" :loading="busy" :disabled="busy || !selectedBundleSites.length" @click="exportSelectedLightweightBundle">{{ siteStorageText('site_storage.batch_export.button', '批量导出轻量包（{count}）', { count: selectedBundleSites.length }) }}</el-button>
         <el-button
           v-if="desktopOnly"
@@ -922,6 +965,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
               <el-dropdown-item command="full_migration">导出完整迁移包</el-dropdown-item>
               <el-dropdown-item command="sanitized_share">导出脱敏分享包</el-dropdown-item>
               <el-dropdown-item command="field_collection">导出现场采集包</el-dropdown-item>
+              <el-dropdown-item command="lightweight_with_history">导出轻量包并选择历史工作簿</el-dropdown-item>
               <el-dropdown-item command="collection_return">导出采集回传包</el-dropdown-item>
               <el-dropdown-item command="lightweight" divided>导出 AP 工程轻量包</el-dropdown-item>
             </el-dropdown-menu>
@@ -1096,6 +1140,25 @@ function displayValue(value: unknown): string { if (value === null || value === 
         <el-button type="primary" :loading="busy" data-testid="save-site-info" @click="saveSiteInfo">保存</el-button>
       </template>
     </el-dialog>
+    <el-dialog v-model="terminalDisplayVisible" width="min(660px, 94vw)" title="局点终端配置">
+      <template v-if="terminalDisplay">
+        <el-alert v-if="!terminalDisplay.reference" title="当前局点没有迁移参考配置" type="info" :closable="false" />
+        <table class="terminal-migration-table">
+          <thead><tr><th>配置项</th><th>当前</th><th>迁移参考</th></tr></thead>
+          <tbody><tr v-for="(label, field) in displayLabels" :key="field">
+            <th scope="row">{{ label }}</th>
+            <td>{{ terminalDisplay.current[field] }}</td>
+            <td :class="{ 'terminal-migration-change': terminalDisplay.reference && terminalDisplay.reference[field] !== terminalDisplay.current[field] }">{{ terminalDisplay.reference?.[field] ?? '—' }}</td>
+          </tr></tbody>
+        </table>
+        <p v-if="terminalDisplay.reference">字体依赖本机安装。字体缺失时请在本机重新配置。</p>
+      </template>
+      <template #footer>
+        <el-button @click="terminalDisplayVisible = false">关闭</el-button>
+        <el-button :disabled="busy || !terminalDisplay?.can_restore" @click="confirmTerminalMigration('restore')">恢复应用前配置</el-button>
+        <el-button type="primary" :disabled="busy || !terminalDisplay?.reference" @click="confirmTerminalMigration('apply')">应用到当前局点</el-button>
+      </template>
+    </el-dialog>
     <el-dialog v-model="importDialogVisible" class="site-import-dialog" width="min(920px, 94vw)" :close-on-click-modal="false" title="数据包导入预检">
       <template v-if="importInspection">
         <el-descriptions :column="2" border>
@@ -1129,12 +1192,14 @@ function displayValue(value: unknown): string { if (value === null || value === 
           <li v-for="(file, index) in importInspection.portable_files" :key="index">
             <template v-if="file.kind === 'trackside_workbook'">轨旁 AP 工作簿 · {{ file.row_count ?? 0 }} 条</template>
             <template v-else-if="file.kind === 'terminal_display'">终端显示配置 · 保存为局点参考文件</template>
+            <template v-else-if="file.kind === 'historical_workbook'">{{ file.file_name || '外部工作簿引用' }} · {{ ({ included: '工作簿原件', missing: '源文件缺失', external: '需重新配置' })[file.status] }}</template>
             <template v-else>{{ file.file_name || '外部图纸引用' }} · {{ ({ included: '随包迁移', missing: '源文件缺失', external: '需重新配置' })[file.status] }}</template>
           </li>
         </ul>
         <div v-if="importInspection.engineering_merge" class="preflight-grid">
           <span><strong>{{ importInspection.engineering_merge.inserts }}</strong> 新增</span>
           <span><strong>{{ importInspection.engineering_merge.updates }}</strong> 更新</span>
+          <span v-if="importInspection.engineering_merge.new_files"><strong>{{ importInspection.engineering_merge.new_files }}</strong> 新增文件</span>
           <span><strong>{{ importInspection.engineering_merge.conflicts.length }}</strong> 冲突</span>
           <span><strong>{{ importInspection.engineering_merge.unmatched_ap_refs.length }}</strong> 待匹配设备</span>
         </div>
@@ -1223,6 +1288,9 @@ function displayValue(value: unknown): string { if (value === null || value === 
 </template>
 
 <style scoped>
+.terminal-migration-table{width:100%;margin-top:12px;border-collapse:collapse;text-align:left;overflow-wrap:anywhere}
+.terminal-migration-table :is(th,td){padding:6px;border-bottom:1px solid var(--el-border-color-lighter)}
+.terminal-migration-change{font-weight:600;color:var(--el-color-primary)}
 .portable-file-list{overflow-wrap:anywhere}
 .site-batch-toolbar{display:flex;align-items:center;gap:14px;margin:10px 0;color:var(--el-text-color-secondary);font-size:12px}
 .site-batch-toolbar .el-checkbox{flex:none}

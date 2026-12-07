@@ -204,6 +204,7 @@ def site_export(context: JobContext) -> dict[str, object]:
             ),
             check_cancel=context.check_cancelled,
             progress=context.progress,
+            historical_workbooks=tuple(Path(path) for path in context.params.get("historical_workbook_paths", ())),
         )
     except SiteStorageError as exc:
         context.structured_progress(

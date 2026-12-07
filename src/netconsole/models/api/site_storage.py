@@ -74,6 +74,7 @@ class SiteExportRequest(ApiModel):
         "full_migration", "sanitized_share", "field_collection", "collection_return", "lightweight"
     ] = "full_migration"
     table_preferences: dict[str, object] = Field(default_factory=dict)
+    historical_workbook_paths: list[str] = Field(default_factory=list, max_length=12)
 
 
 class SiteBatchLightweightExportRequest(ApiModel):

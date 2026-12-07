@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import shutil
 import threading
+import stat
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from uuid import uuid4
 
 from netconsole.core.paths import PathResolver
@@ -37,6 +39,7 @@ _DEFAULT_SETTINGS: dict[str, Any] = {
     "dangerous_command_warning": True,
 }
 _ENCODINGS = {"utf-8", "gbk", "ansi", "big5", "gb2312", "gb18030"}
+TERMINAL_DISPLAY_FIELDS = ("schema_version", "font_family", "font_size", "foreground", "background", "cursor_color", "encoding")
 _DEVICE_TYPE_SCOPE = {
     "AC": "无线",
     "CLOUD-AP": "无线",
@@ -53,10 +56,11 @@ class TerminalSettingsError(ValueError):
 
 
 class TerminalSettingsService:
-    def __init__(self, paths: PathResolver) -> None:
+    def __init__(self, paths: PathResolver, site_scope: Callable[[], str] | None = None) -> None:
         self.paths = paths
         self.root = paths.config_dir / "terminal"
         self.settings_path = self.root / "console-settings.json"
+        self._site_scope = site_scope
         self._rule_paths: dict[RuleKind, Path] = {
             kind: self.root / filename for kind, filename in _RESOURCE_FILES.items()
         }
@@ -93,6 +97,68 @@ class TerminalSettingsService:
             updated = self._validate_settings({**self.settings(), **values})
             self._write_json(self.settings_path, updated)
             return updated
+
+    def _site_display_paths(self) -> tuple[Path, Path]:
+        site = self._site_scope() if self._site_scope else ""
+        if not site or Path(site).name != site or site in {".", ".."}:
+            raise TerminalSettingsError("当前局点无法使用迁移终端配置")
+        directory = self.paths.site_dir(site) / "files" / "terminal"
+        reference = directory / "migration-display-profile.json"
+        state = directory / "active-display-profile.json"
+        for path in (reference, state, directory, *directory.parents):
+            if path == self.paths.sites_dir.parent:
+                break
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise TerminalSettingsError("终端局点配置路径不可用")
+        return reference, state
+
+    @classmethod
+    def _display_values(cls, values: dict[str, Any]) -> dict[str, Any]:
+        validated = cls._validate_settings({**_DEFAULT_SETTINGS, **{key: values[key] for key in TERMINAL_DISPLAY_FIELDS if key in values}})
+        return {key: validated[key] for key in TERMINAL_DISPLAY_FIELDS}
+
+    def effective_settings(self) -> dict[str, Any]:
+        with self._lock:
+            base = self.settings()
+            if self._site_scope is None:
+                return base
+            _, state = self._site_display_paths()
+            active = self._read_json(state, {}).get("active")
+            return {**base, **self._display_values(active)} if active else base
+
+    def migration_display_preview(self) -> dict[str, Any]:
+        with self._lock:
+            reference_path, state_path = self._site_display_paths()
+            reference = self._read_json(reference_path, {})
+            state = self._read_json(state_path, {})
+            preview = {
+                "current": self._display_values(self.effective_settings()),
+                "reference": self._display_values(reference) if reference else None,
+                "can_restore": "previous" in state,
+            }
+            token_data = [self._site_scope(), preview, state]
+            preview["token"] = hashlib.sha256(json.dumps(token_data, sort_keys=True).encode()).hexdigest()
+            return preview
+
+    def change_migration_display(self, action: str, expected_token: str) -> dict[str, Any]:
+        with self._lock:
+            preview = self.migration_display_preview()
+            if preview["token"] != expected_token:
+                raise TerminalSettingsError("终端配置已变化，请重新预览")
+            _, path = self._site_display_paths()
+            state = self._read_json(path, {})
+            if action == "apply" and preview["reference"] is not None:
+                if state.get("active") != preview["reference"]:
+                    self._write_json(path, {"active": preview["reference"], "previous": state.get("active")})
+            elif action == "restore" and "previous" in state:
+                self._write_json(path, {"active": state["previous"]})
+            else:
+                raise TerminalSettingsError("没有可应用或恢复的终端显示配置")
+            return self.migration_display_preview()
 
     def rule_document(self, kind: RuleKind) -> dict[str, Any]:
         path = self._rule_path(kind)
@@ -305,7 +371,7 @@ class TerminalSettingsService:
         return value
 
     def _write_json(self, path: Path, value: dict[str, Any]) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(f"{path.suffix}.tmp")
         temporary.write_text(
             json.dumps(value, ensure_ascii=False, indent=2) + "\n",

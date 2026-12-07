@@ -858,7 +858,7 @@ watch([showSftp, sftpWorkspaceId], () => {
       </div>
     </el-dialog>
 
-    <TerminalSettingsDialog v-model="settingsVisible" :initial-settings="terminalSettings" :initial-highlights="highlightRules" @saved="applyTerminalPreferences" />
+    <TerminalSettingsDialog v-model="settingsVisible" :initial-highlights="highlightRules" @saved="applyTerminalPreferences" />
     <TerminalSerialConnectDialog v-model="serialConnectVisible" @opened="openSerialTab" />
     <TerminalQuickConnectDialog
       v-model="quickConnectVisible"

@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 from uuid import uuid4
 
 from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA
@@ -123,12 +124,15 @@ _LOCAL_EVENT_IDS = frozenset({"rail_ap_design_audit", "rail_ap_design_associatio
 def merge_engineering(
     incoming: Path, target: Path, *, apply: bool, package_id: str,
     expected_preview: str = "", migration: bool = False,
+    before_commit: Callable[[sqlite3.Connection], None] | None = None,
 ) -> dict:
     """Compare stable records and apply only an unambiguous engineering update."""
     mode = "rw" if apply else "ro"
     with closing(sqlite3.connect(target.resolve().as_uri() + f"?mode={mode}", uri=True)) as conn, conn:
         conn.row_factory = sqlite3.Row
         configure_sqlite_connection(conn, foreign_keys=True)
+        if before_commit is not None:
+            conn.execute("PRAGMA main.synchronous=FULL")
         if not apply:
             conn.execute("PRAGMA trusted_schema=OFF")
         conn.execute("ATTACH DATABASE ? AS package", (incoming.resolve().as_uri() + "?mode=ro",))
@@ -237,7 +241,7 @@ def merge_engineering(
             conflicts.append("预览后的目标工程数据已变化，请重新检查")
         result = {"inserts": len(planned), "updates": len(updates), "conflicts": conflicts,
                   "unmatched_ap_refs": sorted(pending), "publications": publications, "preview_token": token}
-        if not apply or conflicts or not (planned or updates):
+        if not apply or conflicts or not (planned or updates or before_commit):
             return result
         if missing_design == _DESIGN and available.intersection(_DESIGN):
             for statement in AP_DESIGN_SCHEMA:
@@ -265,6 +269,11 @@ def merge_engineering(
             "VALUES (?, ?, 'lightweight_engineering_import', ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
             (uuid4().hex, target.parent.parent.name, json.dumps({"package_id": package_id, **result})),
         )
+        violations = conn.execute("PRAGMA main.foreign_key_check").fetchone()
+        if violations:
+            raise sqlite3.IntegrityError(f"工程数据外键校验失败：{violations[0]}")
+        if before_commit is not None:
+            before_commit(conn)
         return result
 
 

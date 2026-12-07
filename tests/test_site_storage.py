@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -100,6 +102,8 @@ def test_site_package_staging_recovers_interrupted_internal_and_publish_work(
         "completed_site_imports": 0,
         "restored_sync_imports": 0,
         "completed_sync_imports": 0,
+        "rolled_back_lightweight_assets": 0,
+        "completed_lightweight_assets": 0,
         "failures": [],
     }
     assert not internal.exists()
@@ -1319,6 +1323,274 @@ def test_engineering_package_previews_version_and_rolls_back_stale_confirmation(
         assert conn.execute("SELECT COUNT(*) FROM devices").fetchone() == (0,)
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
     assert target.import_site(new, site_id="source-site")["engineering_merge"]["updates"] == 0
+
+
+def test_lightweight_preserves_selected_and_linked_historical_workbook_bytes(tmp_path: Path) -> None:
+    from openpyxl import Workbook
+
+    from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA
+
+    paths = _paths(tmp_path / "source")
+    sites = SiteApplicationService(paths)
+    sites.create_site("source-site", "源局点")
+    relative = "files/rail_transit/design/linked.xlsx"
+    linked = paths.site_dir("source-site") / relative
+    selected = tmp_path / "chosen.xlsx"
+    linked.parent.mkdir(parents=True, exist_ok=True)
+    for path in (linked, selected):
+        book = Workbook()
+        book.active.title = "原始记录"
+        book.active.append(["原始列名", "原始内容"])
+        book.create_sheet("第二表")
+        book.save(path)
+        book.close()
+    with sqlite3.connect(paths.site_db_path("source-site")) as connection:
+        for ddl in AP_DESIGN_SCHEMA:
+            connection.execute(ddl)
+        connection.execute("INSERT INTO rail_ap_design_schema VALUES (1)")
+        connection.execute("INSERT INTO rail_ap_design_project VALUES ('p', '工程', 'v1', '')")
+        connection.execute(
+            "INSERT INTO rail_ap_design_version VALUES ('v1', 'p', 1, 'published', 1, ?, '')",
+            (json.dumps({"project_engineering": {"drawings": [{"id": "xlsx-1", "reference": relative}]}}),),
+        )
+    service = SitePackageService(paths, sites)
+    archive_path = tmp_path / "history.zip"
+    service.export_site("source-site", archive_path, package_type="lightweight", historical_workbooks=(selected,))
+    preview = service.inspect_package(archive_path)
+    originals = [record for record in preview["portable_files"] if record["kind"] == "historical_workbook"]
+    assert {record["origin"] for record in originals} == {"user_selected", "design_reference"}
+    destination = _paths(tmp_path / "destination")
+    restored = SitePackageService(destination)
+    restored.import_site(archive_path)
+    restored.import_site(archive_path)
+    for record in originals:
+        original = linked if record["origin"] == "design_reference" else selected
+        assert record["file_version"] == hashlib.sha256(original.read_bytes()).hexdigest()
+        assert (destination.site_dir("source-site") / record["path"].removeprefix("site/")).read_bytes() == original.read_bytes()
+
+
+_LIGHTWEIGHT_KILL_WORKER = """
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+from netconsole.core.paths import PathResolver
+from netconsole.services import lightweight_site_database as database
+from netconsole.services import site_storage as storage
+from netconsole.services.site_package_staging import SitePackageStagingLifecycle
+
+root, package, phase, token = sys.argv[1:]
+paths = PathResolver(app_root=Path(root) / 'app', data_root=Path(root) / 'data-root')
+service = storage.SitePackageService(paths)
+
+def barrier():
+    print('kill-ready', flush=True)
+    while True:
+        time.sleep(1)
+
+def wrap(owner, name, *, before=False, condition=lambda args: True):
+    original = getattr(owner, name)
+    def wrapped(*args, **kwargs):
+        applies = condition(args)
+        if applies and before:
+            barrier()
+        result = original(*args, **kwargs)
+        if applies and not before:
+            barrier()
+        return result
+    setattr(owner, name, wrapped)
+
+if phase == 'preflight':
+    wrap(service, 'inspect_package')
+elif phase == 'extracted':
+    wrap(storage, '_extract_verified_lightweight_payload')
+elif phase == 'staged_database':
+    wrap(storage.Database, 'initialize', condition=lambda args: 'site-import-staging' in str(args[0].path))
+elif phase == 'writing_database':
+    original_configure = database.configure_sqlite_connection
+    def configure(connection, **kwargs):
+        original_configure(connection, **kwargs)
+        def trace(sql):
+            if sql.startswith('INSERT INTO main."rail_ap_design_version"'):
+                barrier()
+        connection.set_trace_callback(trace)
+    database.configure_sqlite_connection = configure
+elif phase == 'copying_attachment':
+    original_copy = shutil.copyfileobj
+    def copy(reader, writer, *args, **kwargs):
+        if '.nc-import-' in str(writer.name):
+            writer.write(reader.read(2))
+            writer.flush()
+            barrier()
+        return original_copy(reader, writer, *args, **kwargs)
+    shutil.copyfileobj = copy
+elif phase == 'published_assets':
+    wrap(SitePackageStagingLifecycle, 'publish_lightweight_files')
+elif phase == 'before_db_commit':
+    original_configure = database.configure_sqlite_connection
+    def configure(connection, **kwargs):
+        original_configure(connection, **kwargs)
+        marker_inserted = False
+        def trace(sql):
+            nonlocal marker_inserted
+            if 'lightweight_asset_commit' in sql:
+                marker_inserted = True
+            if marker_inserted and sql == 'COMMIT':
+                barrier()
+        connection.set_trace_callback(trace)
+    database.configure_sqlite_connection = configure
+elif phase == 'after_db_commit':
+    original_merge = database.merge_engineering
+    def merge(*args, **kwargs):
+        result = original_merge(*args, **kwargs)
+        if kwargs.get('apply') and not result['conflicts']:
+            barrier()
+        return result
+    database.merge_engineering = merge
+elif phase == 'before_site_refresh':
+    wrap(storage.SiteRegistryRepository, 'register', before=True)
+elif phase == 'after_site_commit':
+    wrap(SitePackageStagingLifecycle, 'mark_site_replacement', condition=lambda args: args[2]=='APPLICATION_COMMITTED')
+
+service.import_site(Path(package), site_id='source-site', engineering_preview_token=token)
+"""
+
+
+@pytest.mark.parametrize(
+    ("phase", "existing", "retained"),
+    [
+        ("preflight", False, False),
+        ("extracted", False, False),
+        ("staged_database", False, False),
+        ("writing_database", True, False),
+        ("copying_attachment", True, False),
+        ("published_assets", True, False),
+        ("before_db_commit", True, False),
+        ("after_db_commit", True, True),
+        ("before_site_refresh", False, False),
+        ("after_site_commit", False, True),
+    ],
+)
+def test_lightweight_import_process_kill_recovers_database_and_assets(
+    tmp_path: Path, phase: str, existing: bool, retained: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA
+
+    source_paths = _paths(tmp_path / "source")
+    source_sites = SiteApplicationService(source_paths)
+    source_sites.create_site("source-site", "源局点")
+    source = SitePackageService(source_paths, source_sites)
+    source_db = source_paths.site_db_path("source-site")
+    with sqlite3.connect(source_db) as conn:
+        for statement in AP_DESIGN_SCHEMA:
+            conn.execute(statement)
+        conn.execute("INSERT INTO rail_ap_design_schema VALUES (1)")
+        conn.execute("INSERT INTO rail_ap_design_project VALUES ('p', '工程', 'v1', '')")
+        conn.execute("INSERT INTO rail_ap_design_version VALUES ('v1', 'p', 1, 'published', 1, '{}', '')")
+    target_paths = _paths(tmp_path / "target")
+    target = SitePackageService(target_paths)
+    if existing:
+        baseline = tmp_path / "baseline.zip"
+        source.export_site("source-site", baseline, package_type="lightweight")
+        target.import_site(baseline, site_id="source-site")
+        original = target_paths.site_dir("source-site") / "files/local.txt"
+        original.parent.mkdir(parents=True, exist_ok=True)
+        original.write_bytes(b"local original")
+        with sqlite3.connect(target_paths.site_db_path("source-site")) as connection:
+            connection.execute("INSERT INTO rail_infra_node VALUES ('local-station', 'station', '777', '本地车站')")
+    relative = "files/rail_transit/design/round3.dxf"
+    drawing = source_paths.site_dir("source-site") / relative
+    drawing.parent.mkdir(parents=True, exist_ok=True)
+    drawing.write_bytes(b"0\nEOF\n")
+    with sqlite3.connect(source_db) as conn:
+        conn.execute(
+            "INSERT INTO rail_ap_design_version VALUES ('v2', 'p', 2, 'draft', 1, ?, '')",
+            (json.dumps({"project_engineering": {"drawings": [{"id": "cad-1", "reference": relative}]}}),),
+        )
+    package = tmp_path / "incoming.zip"
+    source.export_site("source-site", package, package_type="lightweight")
+    inspection = target.inspect_package(package, target_site_id="source-site")
+    token = inspection.get("engineering_merge", {}).get("preview_token", "")
+    with (tmp_path / "kill-worker.log").open("w+b") as output:
+        process = subprocess.Popen(
+            [sys.executable, "-c", _LIGHTWEIGHT_KILL_WORKER, str(tmp_path / "target"), str(package), phase, token],
+            stdout=output, stderr=subprocess.STDOUT,
+        )
+        try:
+            import time
+
+            deadline = time.monotonic() + 18
+            reached = False
+            while time.monotonic() < deadline:
+                trace = (tmp_path / "kill-worker.log").read_bytes()
+                if b"kill-ready" in trace:
+                    reached = True
+                    break
+                if process.poll() is not None:
+                    break
+                time.sleep(0.05)
+            assert reached, trace.decode(errors="replace")
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
+    assert process.returncode != 0
+    recovered = subprocess.run(
+        [sys.executable, "-c", """
+import json
+import sys
+from pathlib import Path
+from netconsole.core.paths import PathResolver
+from netconsole.services.site_storage import SitePackageService
+root = Path(sys.argv[1])
+paths = PathResolver(app_root=root / 'app', data_root=root / 'data-root')
+print(json.dumps(SitePackageService(paths).recover_orphaned_staging().to_dict()))
+""", str(tmp_path / "target")],
+        capture_output=True, check=True, timeout=20,
+    )
+    recovery = json.loads(recovered.stdout)
+    assert recovery["status"] == "PASS", recovery["failures"]
+    assert recovery["completed_lightweight_assets"] == int(retained and existing)
+    assert recovery["completed_site_imports"] == int(retained and not existing)
+    if existing and phase in {"writing_database", "copying_attachment", "published_assets", "before_db_commit"}:
+        assert recovery["rolled_back_lightweight_assets"] == 1
+    restarted = SitePackageService(target_paths)
+    site_root = target_paths.site_dir("source-site")
+    assert site_root.exists() == (existing or retained)
+    if existing:
+        assert original.read_bytes() == b"local original"
+    if existing or retained:
+        assert (site_root / relative).exists() == retained
+        with sqlite3.connect(target_paths.site_db_path("source-site")) as connection:
+            assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            assert not connection.execute("PRAGMA foreign_key_check").fetchall()
+            assert bool(connection.execute("SELECT id FROM rail_ap_design_version WHERE id='v2'").fetchone()) == retained
+    fresh_token = restarted.inspect_package(package, target_site_id="source-site").get("engineering_merge", {}).get("preview_token", "")
+    if phase == "published_assets":
+        def prevent_publication(*_args):
+            raise PermissionError("fixture cannot publish the attachment")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "link", prevent_publication)
+            with pytest.raises(SiteStorageError) as failed:
+                restarted.import_site(package, site_id="source-site", engineering_preview_token=fresh_token)
+        assert failed.value.code == "SITE_IMPORT_ASSET_PUBLISH_FAILED"
+        assert not (site_root / relative).exists()
+        with sqlite3.connect(target_paths.site_db_path("source-site")) as connection:
+            assert connection.execute("SELECT id FROM rail_ap_design_version WHERE id='v2'").fetchone() is None
+    restarted.import_site(package, site_id="source-site", engineering_preview_token=fresh_token)
+    restarted.import_site(package, site_id="source-site")
+    assert hashlib.sha256((site_root / relative).read_bytes()).digest() == hashlib.sha256(drawing.read_bytes()).digest()
+    assert not list(site_root.rglob(".nc-import-*.tmp"))
+    with sqlite3.connect(target_paths.site_db_path("source-site")) as connection:
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not connection.execute("PRAGMA foreign_key_check").fetchall()
+        rows = connection.execute("SELECT data_json FROM rail_ap_design_version WHERE id='v2'").fetchall()
+        assert len(rows) == 1
+        assert json.loads(rows[0][0])["project_engineering"]["drawings"][0]["reference"] == relative
+        if existing:
+            assert connection.execute("SELECT official_name FROM rail_infra_node WHERE node_uid='local-station'").fetchone() == ("本地车站",)
 
 
 def test_batch_lightweight_bundle_excludes_wps_and_unselected_sites(

@@ -33,3 +33,4 @@
 - 通过真实 Renderer API 检查 `electron-fixture-b.zip` 的六个域标记与数据库快照版本后，恢复到独立 ID fixture-restored。导入任务进入 COMPLETED，局点注册表可查询到恢复结果。
 
 测试使用 Workspace 内独立生成的数据根。PRODUCTION_DATA_MODIFIED=0，DATABASES_REMOVED=0。真实开发数据未用于写入验收。
+第三轮的事务恢复、历史原件与终端配置证据见 [第三轮专项报告](MULTI_SITE_LIGHTWEIGHT_ROUND3.md)。

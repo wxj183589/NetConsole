@@ -471,8 +471,23 @@ export function terminalExportDownloadRequest(sessionId: string, format: 'txt' |
   }
 }
 
-export function getTerminalSettings(signal?: AbortSignal): Promise<TerminalSettings> {
-  return apiRequest('/api/terminal/settings', { signal })
+export function getTerminalSettings(signal?: AbortSignal, effective = false): Promise<TerminalSettings> {
+  return apiRequest(effective ? '/api/terminal/settings?effective=true' : '/api/terminal/settings', { signal })
+}
+
+export type TerminalMigrationDisplay = {
+  current: Record<string, string | number>
+  reference: Record<string, string | number> | null
+  can_restore: boolean
+  token: string
+}
+
+export function previewTerminalMigrationDisplay(): Promise<TerminalMigrationDisplay> {
+  return apiRequest('/api/terminal/settings/migration-display')
+}
+
+export function changeTerminalMigrationDisplay(action: 'apply' | 'restore', token: string): Promise<TerminalMigrationDisplay> {
+  return apiRequest('/api/terminal/settings/migration-display', { method: 'PUT', body: JSON.stringify({ action, token }) })
 }
 
 export function updateTerminalSettings(values: Partial<TerminalSettings>): Promise<TerminalSettings> {

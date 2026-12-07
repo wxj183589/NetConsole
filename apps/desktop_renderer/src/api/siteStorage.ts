@@ -166,7 +166,7 @@ export interface SitePackageInspection {
   ap_design_engineering?: { schema_version: number; counts: Record<string, number> }
   engineering_conflict_reason?: string
   engineering_merge?: {
-    inserts: number; updates: number; conflicts: string[]; unmatched_ap_refs: string[]; preview_token: string
+    inserts: number; updates: number; conflicts: string[]; unmatched_ap_refs: string[]; preview_token: string; new_files?: number
     publications: { project_id: string; before_version: string; after_version: string; points: {
       point_id: string; code?: string; kind: string; fields: Record<string, [unknown, unknown]>
     }[] }[]
@@ -199,7 +199,7 @@ export interface SitePackageInspection {
   can_import: boolean
   app_version?: string
   included_domains?: string[]
-  portable_files?: { kind: 'drawing' | 'trackside_workbook' | 'terminal_display'; status: 'included' | 'missing' | 'external'; file_name?: string; row_count?: number }[]
+  portable_files?: { kind: 'drawing' | 'trackside_workbook' | 'terminal_display' | 'historical_workbook'; status: 'included' | 'missing' | 'external'; file_name?: string; row_count?: number }[]
   trackside_snapshot?: { snapshot_id: string; business_revision: string; generated_at: string; content_sha256: string; source_site_id: string }
   legacy_lightweight_credentials_excluded?: boolean
   lightweight_missing_domains?: string[]
@@ -262,7 +262,7 @@ export interface SiteActivationResult {
 
 export const activateSite = (siteId: string, authorizationToken = SITE_OPERATION_AUTHORIZATION.activate) => apiRequest<SiteActivationResult>(`/api/v1/sites/${encodeURIComponent(siteId)}/activate`, { method: 'POST', body: JSON.stringify({ confirmed: true, authorization_token: authorizationToken }) })
 export const inspectSitePackage = (packagePath: string, targetSiteId = '') => apiRequest<SitePackageInspection>('/api/v1/sites/import/inspect', { method: 'POST', body: JSON.stringify({ package_path: packagePath, target_site_id: targetSiteId }) })
-export const exportSite = (siteId: string, destinationPath: string, packageType: SitePackageType = 'full_migration', tablePreferences: Record<string, unknown> = {}) => apiRequest<SiteTaskResponse>(`/api/v1/sites/${encodeURIComponent(siteId)}/export`, { method: 'POST', body: JSON.stringify({ destination_path: destinationPath, package_type: packageType, table_preferences: tablePreferences }) })
+export const exportSite = (siteId: string, destinationPath: string, packageType: SitePackageType = 'full_migration', tablePreferences: Record<string, unknown> = {}, historicalWorkbookPaths?: string[]) => apiRequest<SiteTaskResponse>(`/api/v1/sites/${encodeURIComponent(siteId)}/export`, { method: 'POST', body: JSON.stringify({ destination_path: destinationPath, package_type: packageType, table_preferences: tablePreferences, historical_workbook_paths: historicalWorkbookPaths }) })
 export const exportLightweightBundle = (siteIds: string[], destinationPath: string, tablePreferences: Record<string, unknown>) => apiRequest<SiteTaskResponse>('/api/v1/sites/export-lightweight-bundle/v2', {
   method: 'POST',
   body: JSON.stringify({ site_ids: siteIds, destination_path: destinationPath, table_preferences: tablePreferences }),

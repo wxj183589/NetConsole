@@ -257,6 +257,11 @@ class TerminalSettingsUpdateRequest(BaseModel):
     values: dict[str, Any]
 
 
+class TerminalMigrationDisplayRequest(BaseModel):
+    action: Literal["apply", "restore"]
+    token: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class TerminalRulesReplaceRequest(BaseModel):
     rules: list[dict[str, Any]] = Field(max_length=5000)
     repair_invalid: bool = False
@@ -738,8 +743,30 @@ def export_history(
 
 
 @router.get("/settings")
-def get_terminal_settings(request: Request) -> dict[str, Any]:
-    return _manager(request).settings.settings()
+def get_terminal_settings(request: Request, effective: bool = False) -> dict[str, Any]:
+    try:
+        settings = _manager(request).settings
+        return settings.effective_settings() if effective else settings.settings()
+    except Exception as exc:
+        raise _translate_error(exc) from exc
+
+
+@router.get("/settings/migration-display")
+def preview_terminal_migration_display(request: Request) -> dict[str, Any]:
+    try:
+        return _manager(request).settings.migration_display_preview()
+    except Exception as exc:
+        raise _translate_error(exc) from exc
+
+
+@router.put("/settings/migration-display")
+def change_terminal_migration_display(
+    payload: TerminalMigrationDisplayRequest, request: Request,
+) -> dict[str, Any]:
+    try:
+        return _manager(request).settings.change_migration_display(payload.action, payload.token)
+    except Exception as exc:
+        raise _translate_error(exc) from exc
 
 
 @router.put("/settings")

@@ -42,6 +42,37 @@ def test_terminal_rule_resources_preserve_attachment_counts_and_duplicates(tmp_p
     assert sum(1 for item in dangerous["rules"] if item["pattern"] == "reboot") == 3
 
 
+def test_migration_display_api_applies_to_site_and_restores_inheritance(tmp_path) -> None:
+    global_service = _service(tmp_path)
+    global_service.update_settings({"font_size": 12, "automatic_recording": True})
+    site = "site-one"
+    service = TerminalSettingsService(global_service.paths, lambda: site)
+    path = global_service.paths.site_dir(site) / "files/terminal/migration-display-profile.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"font_size": 21, "encoding": "gbk", "automatic_recording": False}), encoding="utf-8")
+    app = FastAPI()
+    app.state.terminal_session_manager = SimpleNamespace(settings=service)
+    app.include_router(router)
+    client = TestClient(app)
+    route = "/terminal/settings/migration-display"
+    preview = client.get(route).json()
+    assert preview["current"]["font_size"] == 12
+    assert preview["reference"]["font_size"] == 21
+    assert "automatic_recording" not in preview["reference"]
+    applied = client.put(route, json={"action": "apply", "token": preview["token"]}).json()
+    assert applied["can_restore"]
+    assert client.get("/terminal/settings?effective=true").json()["font_size"] == 21
+    assert service.effective_settings()["automatic_recording"] is True
+    assert global_service.settings()["font_size"] == 12
+    site = "site-two"
+    assert service.effective_settings()["font_size"] == 12
+    assert client.put(route, json={"action": "restore", "token": applied["token"]}).status_code == 422
+    site = "site-one"
+    restored = client.put(route, json={"action": "restore", "token": applied["token"]}).json()
+    assert restored["current"]["font_size"] == 12
+    assert not restored["can_restore"]
+
+
 def test_terminal_rule_resources_are_included_in_python_packages() -> None:
     root = Path(__file__).resolve().parents[1]
     with (root / "pyproject.toml").open("rb") as stream:
