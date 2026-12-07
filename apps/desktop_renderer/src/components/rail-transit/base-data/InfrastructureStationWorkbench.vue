@@ -128,7 +128,7 @@ const visibleAps = computed(() => searchAps(workspace.value?.aps || [])
     .sort((left, right) => left.switch_name.localeCompare(right.switch_name) || compareInterfaces(left.interface_name, right.interface_name))
 )
 const engineeringAps = computed(() => [...new Map(
-  searchAps([...(workspace.value?.aps || []), ...(workspace.value?.interval_aps || [])])
+  [...(workspace.value?.aps || []), ...(workspace.value?.interval_aps || [])]
     .map(ap => [ap.ap_uuid || ap.row_id, ap]),
 ).values()])
 const designAp = computed(() => engineeringAps.value.find(ap => ap.ap_uuid && ap.ap_uuid === designApUuid.value))
@@ -170,8 +170,8 @@ const topology = computed(() => [
 const trackSides = computed(() => resolveStationTrackSides(topology.value, props.node))
 const trackLayout = computed(() => buildStationDualTrackLayout(
   topology.value, props.node, trackSides.value,
-  searchAps(workspace.value?.aps || []),
-  searchAps(workspace.value?.interval_aps || []),
+  workspace.value?.aps || [],
+  workspace.value?.interval_aps || [],
   designs.value,
 ))
 const selectedAps = computed(() => (workspace.value?.aps || []).filter(ap => selectedIds.value.includes(ap.ap_identity_entity_id)))
@@ -497,7 +497,7 @@ watch(detailTab, value => { if (value === 'history') void loadHistory() })
         <button :class="{active:view==='section'}" type="button" @click="view='section'">区间视图</button>
       </nav>
 
-      <div class="resource-toolbar">
+      <div v-if="view !== 'section'" class="resource-toolbar">
         <el-input v-model="query" :prefix-icon="Search" clearable placeholder="搜索 AP 名称 / MAC / 序列号 / 端口" />
         <template v-if="view === 'device'">
         <el-select v-model="switchFilter" clearable placeholder="全部交换机"><el-option v-for="item in workspace.switches" :key="item.device_uuid" :label="item.name" :value="item.device_uuid" /></el-select>

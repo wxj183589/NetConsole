@@ -88,6 +88,34 @@ describe('Infrastructure station workbench', () => {
     vi.clearAllMocks()
   })
 
+  it('keeps search in the overview and device views without filtering the interval view', async () => {
+    const wrapper = mount(InfrastructureStationWorkbench, {
+      attachTo: document.body,
+      props: { siteId: 'demo', node: station },
+      global: { directives: { loading: () => {} } },
+    })
+    await flushPromises()
+    expect(wrapper.find('.resource-toolbar').exists()).toBe(false)
+    expect(wrapper.get('.section-view').text()).toContain('FIT-AP-01')
+
+    button('设备视图').click()
+    await flushPromises()
+    const search = 'input[placeholder^="搜索 AP 名称"]'
+    await wrapper.get(search).setValue('不存在的设备')
+    expect(wrapper.find('.ap-row').exists()).toBe(false)
+
+    button('综合视图').click()
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>(search).element.value).toBe('不存在的设备')
+    expect(wrapper.get('.station-pending').text()).not.toContain('FIT-AP-01')
+
+    button('区间视图').click()
+    await flushPromises()
+    expect(wrapper.find('.resource-toolbar').exists()).toBe(false)
+    expect(wrapper.get('.section-view').text()).toContain('FIT-AP-01')
+    wrapper.unmount()
+  })
+
   it('opens and closes the floating AP details and loads assignment history on demand', async () => {
     const wrapper = mount(InfrastructureStationWorkbench, {
       attachTo: document.body,
