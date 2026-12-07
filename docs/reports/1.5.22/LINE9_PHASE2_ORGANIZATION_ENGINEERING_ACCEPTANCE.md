@@ -28,3 +28,5 @@
 - PRODUCTION_DATA_MODIFIED=0，DATABASES_REMOVED=0。真实开发业务库写入 0。
 
 Phase 2.9 已完成真实 Electron 在隔离库的单台、换机、解除、再次关联、批量事务、并发回滚、显式同步与重启验收。数据证据及未覆盖的工程场景见 [Phase 2.9 写入验收](./LINE9_PHASE2_9_ELECTRON_WRITE_ACCEPTANCE.md)。
+
+Phase 2.10.1 已将一期数据写入授权开发局点，并复验双站名联动、轻量包往返及隔离 Electron 写入。发布门禁和本轮待验事项见 [1.5.23 验收](../1.5.23/LINE9_PHASE2_10_1_ACCEPTANCE.md)。
