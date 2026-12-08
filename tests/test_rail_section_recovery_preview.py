@@ -12,7 +12,8 @@ from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from netconsole.repositories.rail_transit_base_data_repository import RailTransitBaseDataRepository
 from netconsole.services.rail_transit.base_data_query_service import RailTransitBaseDataQueryService
-from scripts.maintenance.preview_rail_section_recovery import section_recovery_plan
+from netconsole.services.ap_identity.query_service import ApIdentityMapService
+from scripts.maintenance.preview_rail_section_recovery import apply_section_recovery, section_recovery_plan
 
 
 def test_section_recovery_is_idempotent_for_the_same_evidence(tmp_path):
@@ -42,7 +43,11 @@ def test_section_recovery_is_idempotent_for_the_same_evidence(tmp_path):
                          from_station_id="from", to_station_id="to")
             connection.execute("INSERT INTO rail_ap_design_point VALUES('v',?)", (json.dumps(point),))
         revision, changes = section_recovery_plan(connection, "v", "from", "to", repository, "demo", [])
-        repository.apply_base_data_changes("demo", revision, changes)
+        identity = ApIdentityMapService(Database(database_path))
+        identity.ensure_index("test")
+        result = apply_section_recovery(repository, database_path, "demo", revision, changes)
+        assert result["identity_index_refreshed"]
+        assert identity.ensure_index("test") is None
         sections = RailTransitBaseDataQueryService(paths).list_sections("demo").items
         sections.sort(key=lambda item: item.direction_role, reverse=True)
         assert [(item.start_node_uid, item.end_node_uid) for item in sections] == [

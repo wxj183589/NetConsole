@@ -1,5 +1,11 @@
 # NetConsole Workspace 存储治理
 
+## TASK-02 杭 9 正式区间修复阶段
+
+单库回滚备份位于 `test-data/NetConsole/_evidence/task02-engineering/quanzhang-section-apply/devices-before.db`，共 67,796,992 字节，已完成 SQLite 完整性、SHA-256 和内存回灌核验。使用现有统一测试根，新增完整数据根候选 0 个。本次变更涉及 1 个正式数据库，既有正式备份修改 0 个。
+
+组合回归 `combined-interval-acceptance` 共 27 项通过。结束时回收一个临时运行目录、117 个文件，占用 37,777,776 个分配字节。D 盘剩余空间从 50,688,299,008 增至 50,726,109,184 字节，同时存在其他进程活动。后续隔离 Electron 验收与最终回收另据实登记。
+
 审计日期为 2026-12-09，主工作树基线为 b60860e2。生产和开发的长期数据 Authority 位于审计范围之外。扫描跳过 2,632 个重解析点，未发现枚举错误。含 rollback、staging、candidate、rehearsal、backup 或 schema-retirement 的 196 个目录逐项登记于本机报告，父子目录的统计范围可能重叠。
 
 ## 工作区盘点

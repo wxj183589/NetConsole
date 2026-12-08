@@ -1,6 +1,6 @@
 # TASK-02 正式区间关联验收
 
-状态为 **PARTIAL**。2026-12-09 已完成九站资源盘点、杭 9 正式方向段补齐和独立预览复查。安装态操作及审计确认历史需要分别核对。
+状态为 **PARTIAL**。2026-12-09 已完成九站盘点、杭 9 正式数据修复和候选源码 Electron 双分辨率验收。安装版读回另行记录。
 
 ## 来源与实际修复
 
@@ -11,5 +11,9 @@
 正式根 `D:\NetConsoleData-124` 的杭 9 单库新增 2 个方向段，里程窗 50,115–51,370 米。上下行反向使用相同车站端点，共用物理身份 `interval:cc40445463f11081`。写前 Windows 独占句柄检查通过，SQLite Backup API 备份 67,796,992 字节，SHA-256 为 `9fb89e79d6a518d0e3a53d95cea98baf419a09e686ac074ad3b835b36b3170d9`。备份恢复到内存后与原库逐项比较。写后 SQLite 校验通过，重复预览零新增，设计与关联数据摘要一致。收据位于 Workspace 的 `test-data/NetConsole/_evidence/task02-engineering/quanzhang-section-apply/`。
 
 ## 测试与空间
+
+正式方向段写入后，身份索引仍指向旧来源 revision。轨旁查询已按精确 LLDP 命中 30 台泉漳 AP，站点工作台却因缺少有效身份索引键而跳过它们。使用既有单库 `current` 身份索引重建入口后，派生状态从 stale 变为 ready，189 条当前资源的 UUID、MAC 和序列号逐行一致。工作台重新读到站点后，通过原有批量关联服务确认两台 AP，关联变更历史保存了物理 UID。二次事务备份 67,817,472 字节，SHA-256 为 `5107d38f69ef348b5a3cd20a016faec034e9b92bf28eb0895fc4ae0489f4fe87`。独立进程复查待确认数从 2 降至 0。两条活动关联仍指向同一发布版本，设计版本记录逐行一致。回滚收据位于 `test-data/NetConsole/_evidence/task02-engineering/quanzhang-confirm-formal/`。
+
+候选源码 Electron 在 1920×1080 和 2560×1440 窗口核验了泉漳 AP 的端口、正式区间、YAP25-02、上行、YDK50+930，并通过区间筛选。另在 926 站检查组织树与区间视图。截图、脚本和摘要位于 `test-data/NetConsole/_evidence/task02-engineering/source-electron/`。该隔离切片只包含一个已关联 AP，筛选结果数量按切片解释。
 
 区间恢复、区段生成及设计仓储组合测试 27 项通过。该次运行回收 117 个文件、37,777,776 个分配字节，保留单库回滚备份及收据。测试结果见 `test-data/NetConsole/_evidence/task02-engineering/combined-interval-acceptance/`。

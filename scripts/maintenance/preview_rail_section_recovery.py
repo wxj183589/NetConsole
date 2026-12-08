@@ -3,6 +3,8 @@ import hashlib
 import json
 
 from netconsole.models.api.rail_transit_base_data import SectionGenerationLineMetadataDTO, StationDTO
+from netconsole.core.database import Database
+from netconsole.services.ap_identity.query_service import ApIdentityMapService
 from netconsole.services.rail_transit.section_generation_service import SectionGenerationService
 
 
@@ -139,6 +141,12 @@ def design_digest(connection):
     return digest.hexdigest()
 
 
+def apply_section_recovery(repository, database_path, site_id, revision, changes):
+    result = repository.apply_base_data_changes(site_id, revision, changes)
+    rebuild = ApIdentityMapService(Database(database_path)).ensure_index("rail_section_recovery")
+    return {**result, "identity_index_refreshed": rebuild is not None}
+
+
 def main():
     import argparse
     import sqlite3
@@ -200,8 +208,8 @@ def main():
                     "backup_restored_and_compared": True, "revision": plan["revision"],
                     "design_sha256": plan["design_sha256"], "status": "BACKUP_VERIFIED"}
         _atomic_json(rollback, evidence)
-        plan["applied"] = repository.apply_base_data_changes(
-            args.site_id, plan["revision"], plan["changes"],
+        plan["applied"] = apply_section_recovery(
+            repository, database, args.site_id, plan["revision"], plan["changes"],
         )
         sqlite_check(database)
         with closing(readonly(database)) as connection:
