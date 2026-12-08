@@ -194,14 +194,13 @@ def retire_ap_metadata(target: Path) -> None:
     with closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True)) as conn, conn:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("BEGIN IMMEDIATE")
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ac_fit_ap_metadata'").fetchone():
-            return
-        if conn.execute("""SELECT 1 FROM ac_fit_ap_metadata legacy WHERE NOT EXISTS (
-                SELECT 1 FROM rail_ap_engineering rail WHERE rail.ap_uuid=legacy.ap_uuid) LIMIT 1""").fetchone():
-            raise ValueError("legacy AP engineering row does not have a rail authority")
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ac_fit_ap_metadata'").fetchone():
+            if conn.execute("""SELECT 1 FROM ac_fit_ap_metadata legacy WHERE NOT EXISTS (
+                    SELECT 1 FROM rail_ap_engineering rail WHERE rail.ap_uuid=legacy.ap_uuid) LIMIT 1""").fetchone():
+                raise ValueError("legacy AP engineering row does not have a rail authority")
         conn.execute("DROP VIEW IF EXISTS rail_ap_engineering_read")
-        conn.execute("DROP TABLE ac_fit_ap_metadata")
-        conn.execute("""INSERT INTO schema_metadata(key, value, created_at, updated_at)
+        conn.execute("DROP TABLE IF EXISTS ac_fit_ap_metadata")
+        conn.execute("""INSERT OR IGNORE INTO schema_metadata(key, value, created_at, updated_at)
             VALUES ('legacy_ap_metadata_retired', '1', datetime('now'), datetime('now'))""")
         if conn.execute("PRAGMA integrity_check").fetchone() != ("ok",) or conn.execute("PRAGMA foreign_key_check").fetchone():
             raise ValueError("AP metadata retirement integrity check failed")
