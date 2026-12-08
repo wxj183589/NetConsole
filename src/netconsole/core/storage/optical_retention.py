@@ -87,8 +87,6 @@ def _status_for_side(row: dict[str, Any], side: str, rx: object, threshold_dbm: 
         reported = _first(row, "ap_optical_status", "optical_alarm_status", "status")
     else:
         reported = _first(row, "switch_optical_status", "neighbor_optical_status", "neighbor_status")
-        if threshold_dbm is None and reported in (None, ""):
-            reported = _first(row, "optical_alarm_status", "status")
     status = _canonical_status(reported)
     if status in {"success", "ok"}:
         status = ""
@@ -132,11 +130,11 @@ def build_optical_projection(
         rx_value = _first(row, "rx_dbm", "ap_rx_power", "rx_power")
         tx_value = _first(row, "tx_dbm", "ap_tx_power", "tx_power")
     else:
-        rx_value = _first(row, "switch_rx_power", "neighbor_rx_power", "rx_dbm", "rx_power")
-        tx_value = _first(row, "switch_tx_power", "neighbor_tx_power", "tx_dbm", "tx_power")
+        rx_value = _first(row, "switch_rx_power", "neighbor_rx_power")
+        tx_value = _first(row, "switch_tx_power", "neighbor_tx_power")
     status = _status_for_side(row, normalized_side, rx_value, threshold_dbm)
     has_measurement = any(value not in (None, "") for value in (rx_value, tx_value))
-    has_module_metadata = any(
+    has_module_metadata = normalized_side == "AP" and any(
         row.get(field) not in (None, "")
         for field in ("module_model", "module_serial_number", "module_vendor", "temperature", "voltage", "bias_current")
     )
@@ -171,24 +169,15 @@ def build_optical_projection(
     }
 
 
-def _update_current(conn, projection: dict[str, Any], *, now: str) -> None:
-    update_columns = tuple(field for field in _OPTICAL_COLUMNS if field not in _OPTICAL_KEYS)
-    assignments = ", ".join(f"{field}=?" for field in (*update_columns, "last_seen_at", "updated_at"))
-    values = [projection.get(field) for field in update_columns]
-    values.extend([projection["collected_at"], now, *(projection[key] for key in _OPTICAL_KEYS)])
-    conn.execute(
-        f"UPDATE optical_current SET {assignments} WHERE site_id=? AND ap_identity=? AND side=?",
-        values,
-    )
-
-
-def _insert_current(conn, projection: dict[str, Any], *, now: str) -> None:
+def _upsert_current(conn, projection: dict[str, Any], *, now: str) -> None:
     fields = (*_OPTICAL_COLUMNS, "first_seen_at", "created_at", "updated_at")
-    values = [projection.get(field) for field in _OPTICAL_COLUMNS]
-    values.extend([projection["collected_at"], now, now])
+    mutable = [field for field in (*_OPTICAL_COLUMNS, "updated_at") if field not in _OPTICAL_KEYS]
+    values = [projection[field] for field in _OPTICAL_COLUMNS]
     conn.execute(
-        f"INSERT INTO optical_current ({', '.join(fields)}) VALUES ({', '.join('?' for _ in fields)})",
-        values,
+        f"INSERT INTO optical_current ({', '.join(fields)}) VALUES ({', '.join('?' for _ in fields)}) "
+        "ON CONFLICT(site_id, ap_identity, side) DO UPDATE SET "
+        + ", ".join(f"{field}=excluded.{field}" for field in mutable),
+        (*values, projection["collected_at"], now, now),
     )
 
 
@@ -216,7 +205,7 @@ def upsert_optical_current_and_history(
         return None
     conn.execute(
         "INSERT INTO optical_retention_meta(key, value) VALUES ('authority', ?) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value <> excluded.value",
         (OPTICAL_RETENTION_AUTHORITY,),
     )
     current = conn.execute(
@@ -224,14 +213,14 @@ def upsert_optical_current_and_history(
         tuple(projection[key] for key in _OPTICAL_KEYS),
     ).fetchone()
     if current is None:
-        _insert_current(conn, projection, now=now)
+        _upsert_current(conn, projection, now=now)
         return projection
     current_data = dict(current)
     if str(current_data.get("state_fingerprint") or "") == projection["state_fingerprint"]:
-        _update_current(conn, projection, now=now)
+        _upsert_current(conn, projection, now=now)
         return {**current_data, **projection, "last_seen_at": projection["collected_at"]}
     _insert_history(conn, projection, previous_state_json=str(current_data.get("state_json") or "{}"), now=now)
-    _update_current(conn, projection, now=now)
+    _upsert_current(conn, projection, now=now)
     conn.execute(
         "DELETE FROM optical_history WHERE site_id=? AND ap_identity=? AND side=? AND id NOT IN ("
         "SELECT id FROM optical_history WHERE site_id=? AND ap_identity=? AND side=? "
@@ -754,7 +743,14 @@ def merge_optical_current_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any
         except json.JSONDecodeError:
             payload = {}
         if isinstance(payload, dict):
-            target.update(payload)
+            # Each stored payload describes the collection that produced this side.
+            # A prior switch observation can contain AP values from an older poll.
+            if row.get("side") == "AP":
+                target.update({key: value for key, value in payload.items()
+                               if not key.startswith(("switch_", "neighbor_rx_", "neighbor_tx_"))})
+            else:
+                target.update({key: value for key, value in payload.items()
+                               if key.startswith(("switch_", "neighbor_"))})
         target.update({
             "site_id": row.get("site_id"),
             "ap_identity": row.get("ap_identity"),

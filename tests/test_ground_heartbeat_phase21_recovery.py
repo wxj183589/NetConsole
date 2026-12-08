@@ -134,3 +134,25 @@ def test_out_of_order_segments_and_invalid_rows_are_idempotent(tmp_path: Path) -
         "mr_recovered", "heartbeat_projection_input_invalid",
     }
     assert sum(count for count, _ in repo.heartbeat_projection_checkpoints(RUN).values()) == 3
+
+def test_duplicate_projection_batch_skips_writes_and_entity_selects(tmp_path: Path) -> None:
+    repo = GroundUnattendedRepository(tmp_path / "index.sqlite", site_id=SITE)
+    rows = [
+        {
+            "file_id": "segment", "line_number": number, "sample_id": str(number),
+            "projection": {"snapshots": [{
+                "entity_type": "MR", "entity_id": str(number),
+                "snapshot": {"status": "ONLINE", "projection_order": number},
+            }]},
+        }
+        for number in range(1, 65)
+    ]
+    statements = []
+    repo.set_transaction_observability(True)
+    repo._trace_transaction_sql = statements.append
+    assert repo.apply_heartbeat_projections(RUN, rows) == 64
+    selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    assert len(selects) == 1
+    affected = repo.transaction_metrics_snapshot()["transaction_rows_affected"]
+    assert repo.apply_heartbeat_projections(RUN, rows) == 0
+    assert repo.transaction_metrics_snapshot()["transaction_rows_affected"] == affected

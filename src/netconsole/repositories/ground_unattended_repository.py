@@ -3165,7 +3165,7 @@ class GroundUnattendedRepository:
 
     def _write_heartbeat_snapshots(
         self, conn: sqlite3.Connection, run_id: str, snapshots: Iterable[Mapping[str, Any]],
-        *, updated_at: str | None = None,
+        *, updated_at: str | None = None, ordered: bool = False,
     ) -> None:
         rows: list[tuple[Any, ...]] = []
         for item in snapshots:
@@ -3189,6 +3189,11 @@ class GroundUnattendedRepository:
                     updated_at or _now(),
                 )
             )
+        # Projection batches may replay older segments after a newer state was saved.
+        order_guard = """
+            WHERE COALESCE(json_extract(excluded.snapshot_json, '$.projection_order'), 0)
+                >= COALESCE(json_extract(snapshot_json, '$.projection_order'), 0)
+        """ if ordered else ""
         conn.executemany(
                 """
                 INSERT INTO ground_unattended_heartbeat_states(
@@ -3200,7 +3205,7 @@ class GroundUnattendedRepository:
                     engine_state=excluded.engine_state,
                     snapshot_json=excluded.snapshot_json,
                     updated_at=excluded.updated_at
-                """,
+                """ + order_guard,
                 rows,
         )
 
@@ -3226,6 +3231,7 @@ class GroundUnattendedRepository:
         applied = 0
         with self._transaction() as conn:
             cursors: dict[str, tuple[int, int, str]] = {}
+            advanced_files: set[str] = set()
             snapshots: dict[tuple[str, str], dict[str, Any]] = {}
             events: list[dict[str, Any]] = []
             loss: list[dict[str, Any]] = []
@@ -3245,6 +3251,7 @@ class GroundUnattendedRepository:
                     raise ValueError(f"Non-contiguous heartbeat Raw checkpoint: {file_id}:{line_number}")
                 sample_id = str(row.get("sample_id") or "")
                 cursors[file_id] = (line_number, int(row.get("byte_offset") or 0), sample_id)
+                advanced_files.add(file_id)
                 payload = row.get("projection") or {}
                 for item in payload.get("snapshots", ()):
                     key = (item["entity_type"], item["entity_id"])
@@ -3262,16 +3269,9 @@ class GroundUnattendedRepository:
                         "dedup_key": f"heartbeat:projection-error:{file_id}:{line_number}",
                     })
                 applied += 1
-            for item in snapshots.values():
-                persisted = conn.execute(
-                    "SELECT snapshot_json FROM ground_unattended_heartbeat_states "
-                    "WHERE site_id=? AND run_id=? AND entity_type=? AND entity_id=?",
-                    (self.site_id, run_id, item["entity_type"], item["entity_id"]),
-                ).fetchone()
-                data = item["snapshot"]
-                prior = json.loads(persisted["snapshot_json"]) if persisted else {}
-                if prior.get("projection_order", 0) <= data.get("projection_order", 0):
-                    self._write_heartbeat_snapshots(conn, run_id, [item])
+            if not applied:
+                return 0
+            self._write_heartbeat_snapshots(conn, run_id, snapshots.values(), ordered=True)
             self._insert_timeline_events(conn, events)
             self._apply_ping_loss_events(conn, loss, replayable=True)
             conn.executemany(
@@ -3279,7 +3279,7 @@ class GroundUnattendedRepository:
                 "(site_id, run_id, file_id, line_number, byte_offset, last_sample_id) VALUES(?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(site_id, run_id, file_id) DO UPDATE SET line_number=excluded.line_number, "
                 "byte_offset=excluded.byte_offset, last_sample_id=excluded.last_sample_id",
-                [(self.site_id, run_id, file_id, *position) for file_id, position in cursors.items()],
+                [(self.site_id, run_id, file_id, *cursors[file_id]) for file_id in advanced_files],
             )
         return applied
 
