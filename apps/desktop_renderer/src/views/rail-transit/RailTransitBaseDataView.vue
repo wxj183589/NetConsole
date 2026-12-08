@@ -2853,14 +2853,14 @@ async function handleRollback(operationId: string): Promise<void> {
   }
 }
 
-function openApAc(ap: TracksideAp): void {
-  if (!ap.runtime.fit_ap_id) {
+function openApEngineering(ap: TracksideAp): void {
+  if (ap.runtime.fit_ap_match_status !== 'matched' || !ap.runtime.fit_ap_id) {
     ElMessage.warning(ap.runtime.fit_ap_match_status === 'conflict'
       ? '该 AP MAC 匹配到多个 AC FIT-AP，请先处理重复 MAC。'
       : '未在当前局点的 AC FIT-AP 资源中找到该 AP，请先采集或刷新 AC FIT-AP 数据。')
     return
   }
-  router.push({ name: 'ac-controllers', query: { ac_id: ap.runtime.fit_ap_ac_id || undefined, ap: ap.runtime.fit_ap_id } })
+  router.push({ name: 'rail-trackside-ap-business', query: { engineering_ap: ap.runtime.fit_ap_id } })
 }
 function issueType(value: string): 'danger' | 'warning' | 'info' {
   return value === 'error' ? 'danger' : value === 'warning' ? 'warning' : 'info'
@@ -3478,7 +3478,7 @@ function sectionSourceLabel(row: Section): string {
             <template #cell-direction="{ row }"><el-input v-if="canEditRow('trackside_ap', row.id)" v-model="row.direction" @input="markAp(row)" /><span v-else>{{ display(row.direction) }}</span></template>
             <template #cell-remark="{ row }"><el-input v-if="canEditRow('trackside_ap', row.id)" v-model="row.remark" @input="markAp(row)" /><span v-else>{{ display(row.remark) }}</span></template>
             <template #cell-issues="{ row }"><el-tag v-if="row.issue_count" :type="issueType(row.highest_issue_severity)">{{ row.issue_count }}</el-tag><span v-else>--</span></template>
-            <template #cell-actions="{ row }"><el-button link type="primary" @click="openApAc(row)">FIT-AP</el-button><template v-if="editing"><el-tag v-if="row.id.startsWith('new:')" type="success">新增</el-tag><el-button v-if="row.id.startsWith('new:')" link type="danger" :disabled="saving" @click="deleteEntity('trackside_ap', row)">移除</el-button><template v-if="isPendingDelete('trackside_ap', row.id)"><el-tag type="danger">待删除</el-tag><el-button link type="primary" @click="undoDelete('trackside_ap', row)">撤销</el-button></template><el-button v-else-if="!row.id.startsWith('new:')" link type="danger" :disabled="saving" @click="deleteEntity('trackside_ap', row)">删除</el-button></template></template>
+            <template #cell-actions="{ row }"><el-button link type="primary" @click="openApEngineering(row)">工程关联</el-button><template v-if="editing"><el-tag v-if="row.id.startsWith('new:')" type="success">新增</el-tag><el-button v-if="row.id.startsWith('new:')" link type="danger" :disabled="saving" @click="deleteEntity('trackside_ap', row)">移除</el-button><template v-if="isPendingDelete('trackside_ap', row.id)"><el-tag type="danger">待删除</el-tag><el-button link type="primary" @click="undoDelete('trackside_ap', row)">撤销</el-button></template><el-button v-else-if="!row.id.startsWith('new:')" link type="danger" :disabled="saving" @click="deleteEntity('trackside_ap', row)">删除</el-button></template></template>
           </NcDataTable>
           <el-pagination background :disabled="saving" layout="total, prev, pager, next, sizes" :total="apPageTotal" :current-page="apPageCurrent" :page-size="apPageSize" :page-sizes="[20, 50, 100, 200]" @current-change="changeApPage" @size-change="changeApPageSize" />
           <el-dialog v-model="apImportDialogVisible" title="轨旁 AP 导入预览" width="min(1400px, 94vw)" destroy-on-close>

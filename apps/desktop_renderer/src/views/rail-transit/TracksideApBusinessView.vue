@@ -1403,6 +1403,8 @@ onBeforeUnmount(() => {
           <template #cell-ap_optical_status="{ row }"><el-tooltip :content="row.ap_business_reason || '无业务判定说明'"><el-tag :type="apBusinessOpticalPresentation(row).tagType" :class="apBusinessOpticalPresentation(row).className">{{ apBusinessOpticalPresentation(row).label }}</el-tag></el-tooltip></template>
           <template #cell-optical_severity="{ row }"><el-tag :type="tracksideBusinessOpticalPresentation(row).tagType" :class="tracksideBusinessOpticalPresentation(row).className">{{ tracksideBusinessOpticalPresentation(row).label }}</el-tag></template>
           <template #cell-actions="{ row }">
+            <RouterLink v-if="row.ap_terminal_ap_id" class="el-button el-button--primary is-link"
+              :to="{ name: 'rail-trackside-ap-business', query: { ...route?.query, engineering_ap: row.ap_terminal_ap_id } }">{{ t('trackside.engineering.association', '工程关联') }}</RouterLink>
             <el-button link type="primary" @click="engineeringRow = row">{{ t('engineering.context', '工程上下文') }}</el-button>
             <RouterLink
               v-if="row.switch_device_uuid && row.interface_name && isFeatureEnabled('module.devices')"
