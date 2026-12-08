@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from netconsole.core.paths import PathResolver
+from netconsole.core.test_storage import guard_full_candidate
 from netconsole.core.runtime_environment import test_data_root_base
 from netconsole.services.database_footprint_maintenance import (
     sqlite_online_backup_readonly,
@@ -116,11 +117,12 @@ def _package_rehearsal_site(sites: Sequence[Any]) -> Any | None:
 
 
 def _source_root(run_id: str) -> Path:
-    target = (TEST_ROOT / run_id).resolve()
-    if target == TEST_ROOT or not target.is_relative_to(TEST_ROOT):
-        raise ProductionMaintenanceError("evidence run root escapes the test root")
+    from netconsole.core.test_storage import check_space, run_path
+
+    target = run_path(TEST_ROOT, "_runs", "production-current-head-evidence", run_id)
     if target.exists():
         raise FileExistsError(f"evidence run root already exists: {target}")
+    check_space(target, full_rehearsal=True, storage_base=TEST_ROOT)
     target.mkdir(parents=True)
     return target
 
@@ -374,6 +376,7 @@ def _dedicated_report(
     return _write_json(output, value)
 
 
+@guard_full_candidate(lambda: TEST_ROOT)
 def produce_bundle(
     *,
     production_root: Path,
@@ -388,6 +391,7 @@ def produce_bundle(
     root = diagnostic_root.resolve()
     if root.exists():
         raise FileExistsError(f"evidence diagnostic root already exists: {root}")
+    run_root = _source_root(run_id)
     root.mkdir(parents=True)
     production = production_root.resolve(strict=True)
     development_data = development_data_root.resolve(strict=True)
@@ -400,7 +404,6 @@ def produce_bundle(
         production_maintenance_script=ROOT / "scripts" / "maintenance" / "production_database_maintenance.py",
     )
     head = binding.current_implementation_head
-    run_root = _source_root(run_id)
     prod_sites = _site_records(production)
     if len(prod_sites) != 9:
         raise ProductionMaintenanceError("production evidence requires exactly nine registered sites")

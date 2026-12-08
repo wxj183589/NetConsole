@@ -18,6 +18,8 @@ from typing import Any, Iterable, Iterator
 
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
+from netconsole.core.runtime_environment import test_data_root_base
+from netconsole.core.test_storage import check_space, guard_full_candidate, inventory_owned_tree, safe_path
 from netconsole.repositories.history_store import TaskHistoryStore
 from netconsole.repositories.task_repository import TaskRepository
 from netconsole.repositories.task_result_blob_repository import (
@@ -1398,6 +1400,7 @@ def _staging_entries(paths: PathResolver) -> list[str]:
     return sorted(result)
 
 
+@guard_full_candidate(lambda: test_data_root_base(repository_root=Path(__file__).resolve().parents[2]))
 def run(args: argparse.Namespace) -> dict[str, object]:
     run_root = _require_development_path(Path(args.run_root), label="run root")
     diagnostic_root = _require_development_path(
@@ -1432,6 +1435,19 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         raise ValueError("outputs must not be inside the read-only artifact source")
     if not all(path.exists() for path in sources.values()) or not artifact_source.is_dir():
         raise FileNotFoundError("one or more required sources are missing")
+
+    estimated_candidate = sum(
+        sum(item["bytes"] for item in inventory_owned_tree(safe_path(path)))
+        if path.is_dir() else path.stat().st_size
+        for name, path in sources.items()
+        if name != "task_plan"
+    )
+    # Package staging and import verification can coexist with the source copy.
+    base = test_data_root_base(repository_root=Path(__file__).resolve().parents[2])
+    check_space(
+        safe_path(workspace), candidate_bytes=estimated_candidate,
+        temporary_bytes=3 * estimated_candidate, full_rehearsal=True, storage_base=base,
+    )
 
     os.environ["NETCONSOLE_RUNTIME_MODE"] = "test"
     os.environ["NETCONSOLE_STORAGE_MODE"] = "persistent"

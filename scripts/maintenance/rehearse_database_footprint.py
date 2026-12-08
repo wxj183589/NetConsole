@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
 from netconsole.core.paths import PathResolver
+from netconsole.core.runtime_environment import test_data_root_base
+from netconsole.core.test_storage import GB, candidate_slot, check_space, inventory_owned_tree, safe_path
 from netconsole.services.database_footprint_maintenance import (
     DevelopmentDatabaseCompactService,
     assert_development_path,
@@ -152,14 +154,15 @@ def _snapshot(args: argparse.Namespace) -> dict[str, Any]:
             ).get("sites", [])
         ),
     }
-    _write_json(diagnostics / "RESOLVED_SITE.json", resolved)
-    source = run_root / "source"
-    devices = sqlite_online_backup_readonly(
-        site.root_path / "db" / "devices.db", source / "devices.db"
-    )
-    tasks = sqlite_online_backup_readonly(
-        site.root_path / "db" / "tasks.db", source / "tasks.db"
-    )
+    with _snapshot_budget(run_root, site.root_path / "db"):
+        _write_json(diagnostics / "RESOLVED_SITE.json", resolved)
+        source = run_root / "source"
+        devices = sqlite_online_backup_readonly(
+            site.root_path / "db" / "devices.db", source / "devices.db"
+        )
+        tasks = sqlite_online_backup_readonly(
+            site.root_path / "db" / "tasks.db", source / "tasks.db"
+        )
     metadata_after = {
         str(path): {
             "sha256": sha256_file(path),
@@ -189,16 +192,41 @@ def _prepare_rehearsal(args: argparse.Namespace) -> dict[str, Any]:
         _required_path(args.run_root, "--run-root")
     )
     source = run_root / "source"
-    devices = sqlite_online_backup_readonly(
-        source / "devices.db", run_root / "devices-rehearsal" / "devices.db"
-    )
-    tasks = sqlite_online_backup_readonly(
-        source / "tasks.db", run_root / "tasks-rehearsal" / "tasks.db"
-    )
-    (run_root / "devices-rehearsal" / "history").mkdir(
-        parents=True, exist_ok=False
-    )
+    with _snapshot_budget(run_root, source):
+        devices = sqlite_online_backup_readonly(
+            source / "devices.db", run_root / "devices-rehearsal" / "devices.db"
+        )
+        tasks = sqlite_online_backup_readonly(
+            source / "tasks.db", run_root / "tasks-rehearsal" / "tasks.db"
+        )
+        (run_root / "devices-rehearsal" / "history").mkdir(
+            parents=True, exist_ok=False
+        )
     return {"devices": devices, "tasks": tasks, "source_preserved": True}
+
+
+@contextmanager
+def _snapshot_budget(run_root: Path, source: Path):
+    prospective = 0
+    for name in ("devices.db", "tasks.db"):
+        database = source / name
+        prospective += database.stat().st_size
+        wal = source / (name + "-wal")
+        if wal.is_file():
+            prospective += wal.stat().st_size
+    base = test_data_root_base(repository_root=Path(__file__).resolve().parents[2])
+    managed_run = run_root.resolve().is_relative_to(base)
+    with candidate_slot(base, prospective):
+        check_space(
+            safe_path(run_root),
+            candidate_bytes=prospective,
+            retained_bytes=0 if managed_run else sum(
+                item["bytes"] for item in inventory_owned_tree(run_root)
+            ),
+            full_rehearsal=prospective >= GB,
+            storage_base=base,
+        )
+        yield
 
 
 def _task_command(args: argparse.Namespace) -> dict[str, Any]:

@@ -181,13 +181,14 @@ class ApRuntimeContextService:
         state = self.identity.revision_state()
         database = self.identity.repository.database
         with closing(database.connect_readonly()) as conn:
-            base_revision = conn.execute(
-                "SELECT value FROM schema_metadata WHERE key='base_data_revision'"
-            ).fetchone()
+            context_revisions = tuple(conn.execute(
+                "SELECT key, value FROM schema_metadata "
+                "WHERE key IN ('base_data_revision', 'trackside_ap_lldp_revision') ORDER BY key"
+            ))
             design_revision = conn.execute(
                 "SELECT COUNT(*), MAX(updated_at) FROM rail_ap_design_association"
             ).fetchone() if _design_association_available(conn) else ()
-        return state.revision, state.revision_token, tuple(base_revision or ()), tuple(design_revision)
+        return state.revision, state.revision_token, tuple(map(tuple, context_revisions)), tuple(design_revision)
 
 
 def _design_association_available(conn):

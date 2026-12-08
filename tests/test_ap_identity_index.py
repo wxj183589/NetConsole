@@ -1379,6 +1379,43 @@ def test_runtime_cache_recovers_after_transient_loader_failure(tmp_path):
     runtime.close()
 
 
+def test_runtime_cache_refreshes_lldp_revision_without_rebuilding_identity(tmp_path, monkeypatch):
+    from time import monotonic, sleep
+
+    from netconsole.services.ap_identity.runtime_context import ApRuntimeContext, ApRuntimeContextService
+
+    database, _, identity = _fixture(tmp_path)
+    built = identity.publish_collection("test_lldp_revision")
+    ports = iter(("GE1/0/1", "GE1/0/2"))
+
+    def load(batch):
+        port = next(ports)
+        return {mac: ApRuntimeContext(match, switch_port=port) for mac, match in batch.items()}
+
+    runtime = ApRuntimeContextService(identity, load)
+    mac = "001122334455"
+
+    def wait_for_port(expected):
+        deadline = monotonic() + 3
+        while monotonic() < deadline:
+            snapshot = runtime.lookup([mac])
+            if mac in snapshot.contexts and snapshot.contexts[mac].switch_port == expected:
+                return snapshot
+            sleep(0.01)
+        raise AssertionError(f"port did not refresh to {expected}")
+
+    try:
+        assert wait_for_port("GE1/0/1").revision == built.revision
+        with database.connect() as conn:
+            conn.execute(
+                "UPDATE schema_metadata SET value='999' WHERE key='trackside_ap_lldp_revision'"
+            )
+        monkeypatch.setattr(runtime, "_next_refresh_at", 0.0)
+        assert wait_for_port("GE1/0/2").revision == built.revision
+    finally:
+        runtime.close()
+
+
 def test_repeated_collection_preserves_ready_index(tmp_path):
     _, repository, identity = _fixture(tmp_path)
     _base_ap(repository, name="AP-01", mac="4873-97cc-e0e0")

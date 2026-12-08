@@ -288,45 +288,51 @@ def compact_database(
     staging_dir: Path,
     apply: bool,
 ) -> dict[str, object]:
+    from netconsole.core.runtime_environment import test_data_root_base
+    from netconsole.core.test_storage import candidate_slot, check_space, safe_path
+
     if not source.is_file():
         return {"site": site, "source": str(source), "status": "MISSING"}
     token = uuid.uuid4().hex
     candidate = staging_dir / f"{site}.{token}.tasks.compact.candidate.db"
     before_bytes = _physical_bytes(source)
-    build = _build_candidate(source, candidate)
-    parity = _parity(source, candidate)
-    quick_check = _quick_check(candidate)
-    after_bytes = _physical_bytes(candidate)
-    gates = {
-        "task_list_parity": parity["task_list_parity"] == "PASS",
-        "task_detail_parity": parity["task_detail_parity"] == "PASS",
-        "task_result_parity": parity["task_result_parity"] == "PASS",
-        "online_mr_mapping_parity": parity["online_mr_mapping_parity"] == "PASS",
-        "quick_check": quick_check == "ok",
-        "size_reduction": after_bytes < before_bytes,
-    }
-    replaced = False
-    if apply and all(gates.values()):
-        _replace_compact_candidate(candidate, source)
-        replaced = True
-    else:
-        candidate.unlink(missing_ok=True)
-    return {
-        "site": site,
-        "source": str(source),
-        "status": "PASS" if all(gates.values()) else "FAIL",
-        "mode": "APPLY" if apply else "DRY_RUN",
-        "replaced": replaced,
-        "before_bytes": before_bytes,
-        "after_bytes": after_bytes,
-        "reclaimed_bytes": max(0, before_bytes - after_bytes),
-        "reclaim_percent": round(max(0, before_bytes - after_bytes) * 100 / before_bytes, 4) if before_bytes else 0.0,
-        "external_bytes_created": 0,
-        "build": build,
-        "quick_check": quick_check,
-        "parity": parity,
-        "gates": gates,
-    }
+    base = test_data_root_base(repository_root=Path(__file__).resolve().parents[2])
+    with candidate_slot(base, 2 * before_bytes):
+        check_space(safe_path(staging_dir), candidate_bytes=before_bytes, temporary_bytes=before_bytes, storage_base=base)
+        build = _build_candidate(source, candidate)
+        parity = _parity(source, candidate)
+        quick_check = _quick_check(candidate)
+        after_bytes = _physical_bytes(candidate)
+        gates = {
+            "task_list_parity": parity["task_list_parity"] == "PASS",
+            "task_detail_parity": parity["task_detail_parity"] == "PASS",
+            "task_result_parity": parity["task_result_parity"] == "PASS",
+            "online_mr_mapping_parity": parity["online_mr_mapping_parity"] == "PASS",
+            "quick_check": quick_check == "ok",
+            "size_reduction": after_bytes < before_bytes,
+        }
+        replaced = False
+        if apply and all(gates.values()):
+            _replace_compact_candidate(candidate, source)
+            replaced = True
+        else:
+            candidate.unlink(missing_ok=True)
+        return {
+            "site": site,
+            "source": str(source),
+            "status": "PASS" if all(gates.values()) else "FAIL",
+            "mode": "APPLY" if apply else "DRY_RUN",
+            "replaced": replaced,
+            "before_bytes": before_bytes,
+            "after_bytes": after_bytes,
+            "reclaimed_bytes": max(0, before_bytes - after_bytes),
+            "reclaim_percent": round(max(0, before_bytes - after_bytes) * 100 / before_bytes, 4) if before_bytes else 0.0,
+            "external_bytes_created": 0,
+            "build": build,
+            "quick_check": quick_check,
+            "parity": parity,
+            "gates": gates,
+        }
 
 
 def _parser() -> argparse.ArgumentParser:

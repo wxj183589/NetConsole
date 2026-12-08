@@ -72,8 +72,22 @@ Electron 测试 Profile 使用隔离运行根。截图和性能证据放在测�
 | 用途 | 规范路径 |
 | --- | --- |
 | 共享样本 | `test-data\fixtures\`、`test-data\mesh\`、`test-data\device\`、`test-data\integration\` |
-| 自动化测试隔离运行根 | `test-data\NetConsole\<run-id>\`；主仓库及 `worktrees\<task-id>` 中的受管理 Git worktree 共用此 Workspace 容器，CI 使用检出目录旁的隔离容器 |
-| 历史测试证据 | `test-data\historical\`，保持原状 |
+| 自动化测试隔离运行根 | `test-data\NetConsole\_runs\<task-id>\<run-id>\`。主仓库及 `worktrees\<task-id>` 中的受管理 Git worktree 共用此 Workspace 容器，CI 使用检出目录旁的隔离容器 |
+| 历史测试证据 | `test-data\historical\` 及既有旧式运行目录，按原位置保留 |
+
+### NetConsole 测试数据与空间预算
+
+| 容器 | 用途 |
+| --- | --- |
+| `test-data\NetConsole\fixtures` | 有明确来源、版本和校验值的只读可复用最小样本 |
+| `test-data\NetConsole\_active\<task-id>\<run-id>` | 当前任务独占的尝试和暂存 |
+| `test-data\NetConsole\_runs\<task-id>\<run-id>` | 可识别独立运行的中间数据 |
+| `test-data\NetConsole\_evidence\<task-id>\<run-id>` | 运行结果、清单、保留原因和回收统计 |
+| `test-data\NetConsole\_archive\<task-id>\<run-id>` | 经确认需保留的历史运行证据 |
+
+同一任务沿用稳定 task ID，每次独立运行用唯一 run ID。写入前复用已经校验的 fixture 和仍有效的任务候选。SQLite、WAL、可写 fixture 和测试产物均禁止使用可写硬链接。运行入口须在写入前核对目标卷与路径归属，并估算候选、WAL、临时文件及已有保留产物的峰值占用。单个完整候选最多 25 GB，临时数据最多 10 GB，合计最多 35 GB。目标卷剩余不足 80 GB 或容量的 15% 时禁止大型全量创建与演练，可继续运行小型查询和单测。预计超限时，按数据库或阶段分段执行并核对每段预算。
+
+每类运行保留最近两次成功与最近两次失败或部分成功记录，另保留发布候选和最终证据。已保留运行满七天且可复现、来源确认为本任务、无活动引用和唯一证据时，才能进入回收复核。回收前输出逐文件清单，回收后记录文件与字节统计。历史目录、其他 Agent 产物、正式数据和用途不明的内容只进入盘点。pytest 当轮独占、可复现的临时目录在运行结束后清点并清理，结果和统计写入对应的 `_evidence`。
 | 仓库内可再生构建输出 | `NetConsole\dist\`；Renderer、Electron、PyInstaller、日志和 smoke 构建链的普通输出固定在这里 |
 | 正式发布制品 | `release\<version>\` |
 | Workspace 级临时构建/暂存 | `temp\build\<task-id>\`；仅用于仓库外 staging 或明确任务隔离，不复制仓库 `dist\` 的普通输出 |

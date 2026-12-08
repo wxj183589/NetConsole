@@ -25,6 +25,8 @@ import time
 import traceback
 import urllib.request
 
+from netconsole.core.test_storage import GB, candidate_slot, check_space, run_path
+
 REPO = Path(__file__).resolve().parents[2]
 WORKSPACE = REPO.parent.parent if REPO.parent.name.casefold() == "worktrees" else REPO.parent
 BASE = WORKSPACE / "test-data" / "NetConsole"
@@ -172,9 +174,12 @@ def process_tree(roots):
 class Harness:
     def __init__(self, args):
         self.args = args
-        self.root = BASE / args.run_id
+        self.root = run_path(BASE, "_runs", "ground-v2-system-validation", args.run_id)
         if self.root.exists():
             raise RuntimeError("A validation run must use a new root")
+        # Reserve room for logs, SQLite sidecars and compressed evidence.
+        check_space(self.root, temporary_bytes=GB if args.seconds >= 3600 else 64 * 1024**2,
+                    full_rehearsal=args.seconds >= 3600, storage_base=BASE)
         self.root.mkdir(parents=True)
         self.backend_port, self.vite_port, self.cdp_port, self.main_port = [free_port() for _ in range(4)]
         self.udp_port = free_port(socket.SOCK_DGRAM)
@@ -465,16 +470,17 @@ def main():
     args = parser.parse_args()
     if Path(args.run_id).name != args.run_id or args.seconds < 1:
         parser.error("run-id must be one directory name; seconds must be positive")
-    harness = Harness(args)
-    try:
-        harness.run()
-    except BaseException as exc:
-        harness.summary.update({"status": "INTERRUPTED" if isinstance(exc, KeyboardInterrupt) else "FAILED", "error": str(exc), "traceback": traceback.format_exc()})
-        if harness.started:
-            harness.summary["continuous_elapsed_seconds"] = time.monotonic() - harness.started
-        raise
-    finally:
-        harness.close()
+    with candidate_slot(BASE, 0, full_rehearsal=args.seconds >= 3600, storage_base=BASE):
+        harness = Harness(args)
+        try:
+            harness.run()
+        except BaseException as exc:
+            harness.summary.update({"status": "INTERRUPTED" if isinstance(exc, KeyboardInterrupt) else "FAILED", "error": str(exc), "traceback": traceback.format_exc()})
+            if harness.started:
+                harness.summary["continuous_elapsed_seconds"] = time.monotonic() - harness.started
+            raise
+        finally:
+            harness.close()
 
 
 if __name__ == "__main__":

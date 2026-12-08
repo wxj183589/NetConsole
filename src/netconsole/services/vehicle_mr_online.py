@@ -1150,6 +1150,7 @@ class VehicleMrOnlineStore:
                     created_at TEXT,
                     updated_at TEXT
                 );
+                CREATE INDEX IF NOT EXISTS idx_vehicle_mr_links_snapshot ON vehicle_mr_online_links(snapshot_id);
                 CREATE INDEX IF NOT EXISTS idx_vehicle_mr_pass_train_time ON vehicle_mr_train_pass_events(train_id, event_time);
                 CREATE INDEX IF NOT EXISTS idx_vehicle_mr_pass_no_time ON vehicle_mr_train_pass_events(train_no, event_time);
                 CREATE INDEX IF NOT EXISTS idx_vehicle_mr_pass_display_time ON vehicle_mr_train_pass_events(train_display_name, event_time);
