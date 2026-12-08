@@ -132,20 +132,24 @@ class DesignIntervalLabels:
         )
 
     def published_formal_section(self, design: PublishedDesignPoint) -> SectionDTO | None:
+        candidates = self.published_formal_candidates(design)
+        return candidates[0] if len(candidates) == 1 else None
+
+    def published_formal_candidates(self, design: PublishedDesignPoint) -> list[SectionDTO]:
         if design.point.get("auxiliary_id"):
-            return None
+            return []
         endpoints = (design.from_station_uid, design.to_station_uid)
         direction = design.point.get("direction")
         requested = design.point.get("interval_id")
         if requested in self.formal:
             formal_endpoints, sections = self.formal[requested]
-            return sections.get(direction) if all(
+            return [sections[direction]] if direction in sections and all(
                 not known or known == target for known, target in zip(endpoints, formal_endpoints)
-            ) else None
+            ) else []
         if requested in self.formal_ids or design.point.get("interval_source") not in {"workbook_station_chainage", "design_geometry"}:
-            return None
+            return []
         if not all(endpoints) or endpoints not in self.adjacent:
-            return None
+            return []
         matches = [sections[direction] for formal_endpoints, sections in self.formal.values()
                    if formal_endpoints == endpoints and direction in sections]
-        return matches[0] if len(matches) == 1 else None
+        return sorted(matches, key=lambda section: section.id)

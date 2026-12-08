@@ -280,7 +280,11 @@ def test_design_publication_and_manually_audited_association(storage):
         "formal_interval_uid": "after", "formal_interval_name": "新", "formal_endpoint_uids": ["org-a", "org-b"],
     }}
     change = link.model_copy(update={"action": "replace", "expected_association_id": manual.current.id})
+    published_before_confirmation = _read_sql(database, "SELECT * FROM rail_ap_design_version")
     manual = repo.change_associations([("ap-1", change)], formal_intervals=original)[0]
+    assert manual.history[0].design_snapshot["formal_interval_uid"] == "before"
+    assert _read_sql(database, "SELECT * FROM rail_ap_design_version") == published_before_confirmation
+    assert repo.published_points("org-a")[0].confirmed_formal_interval_uid == "before"
     change = change.model_copy(update={"expected_association_id": manual.current.id})
     changed_endpoints = {(version_id, point_id): {
         **original[(version_id, point_id)], "formal_endpoint_uids": ["org-a", "org-c"],

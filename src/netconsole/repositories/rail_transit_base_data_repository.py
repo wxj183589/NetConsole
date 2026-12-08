@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 from pathlib import Path
+from contextlib import closing
 from typing import Any, Iterable, Mapping
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -142,7 +143,7 @@ class RailTransitBaseDataRepository:
 
     def _sqlite_database_hash(self, site_id: str) -> str:
         path = self._database_path(site_id)
-        with self._read_connection(path) as connection:
+        with closing(self._read_connection(path)) as connection:
             try:
                 revision = connection.execute(
                     """
@@ -227,7 +228,7 @@ class RailTransitBaseDataRepository:
     def list_ap_records(self, site_id: str) -> list[dict[str, Any]]:
         path = self._database_path(site_id)
         fields = ("id", *AP_MERGE_FIELDS, "created_at", "updated_at", "import_batch_id")
-        with self._read_connection(path) as connection:
+        with closing(self._read_connection(path)) as connection:
             self._require_table(connection)
             columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(ap_extension_points)")}
             selected = [field for field in fields if field in columns]
@@ -281,7 +282,7 @@ class RailTransitBaseDataRepository:
 
         for _attempt in range(3):
             metadata_before = load_site_metadata(self.paths, site_id)
-            with self._read_connection(path) as connection:
+            with closing(self._read_connection(path)) as connection:
                 connection.execute("BEGIN")
                 revision_row = connection.execute(
                     "SELECT value FROM schema_metadata WHERE key = ? LIMIT 1",
@@ -387,7 +388,7 @@ class RailTransitBaseDataRepository:
         name = str(station_name or "").strip()
         stable_id = str(station_id or "").strip()
         path = self._database_path(site_id)
-        with self._read_connection(path) as connection:
+        with closing(self._read_connection(path)) as connection:
             self._require_table(connection)
             return self._station_reference_summary(
                 connection,
@@ -397,7 +398,7 @@ class RailTransitBaseDataRepository:
 
     def preview_clear_station_section_base_data(self, site_id: str) -> dict[str, int | str]:
         site_id = validate_site_name(site_id)
-        with self._read_connection(self._database_path(site_id)) as connection:
+        with closing(self._read_connection(self._database_path(site_id))) as connection:
             self._require_table(connection)
             counts = self._clear_impact_counts(connection)
         return {"site_id": site_id, "base_revision": self.base_data_revision(site_id), **counts}
@@ -494,14 +495,14 @@ class RailTransitBaseDataRepository:
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists():
             raise FileExistsError(target.name)
-        with self._read_connection(source_path) as source, sqlite3.connect(target) as destination:
+        with closing(self._read_connection(source_path)) as source, sqlite3.connect(target) as destination:
             source.backup(destination)
             row = destination.execute("PRAGMA integrity_check").fetchone()
             if row is None or str(row[0]).casefold() != "ok":
                 raise sqlite3.DatabaseError("backup integrity check failed")
 
     def assert_integrity(self, site_id: str) -> None:
-        with self._read_connection(self._database_path(site_id)) as connection:
+        with closing(self._read_connection(self._database_path(site_id))) as connection:
             self._assert_integrity(connection)
 
     def apply_operations(self, site_id: str, operation_id: str, operations: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:

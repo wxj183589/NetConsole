@@ -270,11 +270,24 @@ def published_points(
         if any(item.point.get("interval_id") for item in result.items):
             labels = _interval_labels(request, site_id)
             for item in result.items:
-                formal = labels.published_formal_section(item)
-                if item.association and item.confirmed_formal_interval_uid and (
-                    not formal or item.confirmed_formal_interval_uid != formal.interval_uid
+                candidates = labels.published_formal_candidates(item)
+                item.formal_interval_candidates = candidates
+                formal = candidates[0] if len(candidates) == 1 else None
+                confirmed = item.confirmed_formal_interval_uid
+                if item.association and confirmed and (
+                    not formal or confirmed != formal.interval_uid
                 ):
                     item.association.review_required = True
+                if item.association and item.association.review_required:
+                    item.formal_interval_status = "REVIEW_REQUIRED"
+                elif len(candidates) > 1:
+                    item.formal_interval_status = "AMBIGUOUS"
+                elif formal:
+                    item.formal_interval_status = (
+                        "CONFIRMED" if confirmed else "RESOLVED"
+                    )
+                elif item.point.get("interval_id"):
+                    item.formal_interval_status = "MISSING_SOURCE"
                 if formal:
                     item.formal_interval_uid = formal.interval_uid
                     item.formal_section_uid = formal.id

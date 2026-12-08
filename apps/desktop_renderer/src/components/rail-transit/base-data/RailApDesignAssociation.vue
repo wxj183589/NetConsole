@@ -247,6 +247,11 @@ const priorDesignLabel = computed(() => {
             区间身份迁移 · {{ event.design_snapshot.interval_migration.evidence }}
           </div>
           <div v-if="event.actor || event.reason">{{ [event.actor, event.reason].filter(Boolean).join(' · ') }}</div>
+          <el-button v-if="writable && !current && (event.action === 'unlink' || event.action === 'close')
+            && candidates.some(item => item.point.id === event.before?.point_id)"
+            :disabled="busy" @click="selected = event.before!.point_id">
+            选用历史点位
+          </el-button>
         </li></ul>
       </details>
     </template>

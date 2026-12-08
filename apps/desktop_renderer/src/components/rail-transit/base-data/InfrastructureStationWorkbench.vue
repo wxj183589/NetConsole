@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   ArrowDown, ArrowUp, Close, Connection, Edit, Link, Monitor,
   OfficeBuilding, Refresh, Search, Switch,
@@ -15,6 +15,7 @@ import { displayPreviousApDistance } from '../railApDesignFields'
 import { relationshipHistory } from '../../../api/railRelationships'
 import type { RailRelationshipHistoryRecord } from '../../../types/railTransitBaseData'
 import { compareInterfaces } from './interfaceSort'
+import NcFloatingWindow from '../../workspace/NcFloatingWindow.vue'
 import RailEngineeringIcon from './RailEngineeringIcon.vue'
 import RailApDesignAssociation from './RailApDesignAssociation.vue'
 import StationDualTrackApLayout from './StationDualTrackApLayout.vue'
@@ -46,9 +47,6 @@ const selectedIds = ref<string[]>([])
 const activeAp = ref<StationApResource>()
 const detailOpen = ref(false)
 const workbenchElement = ref<HTMLElement>()
-const detailElement = ref<HTMLElement>()
-const detailAlignStart = ref(false)
-const detailTop = ref(8)
 let detailTrigger: HTMLElement | undefined
 const detailTab = ref<'base' | 'assignment' | 'history' | 'design'>('base')
 const designs = ref<PublishedDesignPoint[]>([])
@@ -100,7 +98,7 @@ const designAreaTypes: Record<string, ApAreaType> = {
 }
 function projectedAssignment(ap: StationApResource): StationApResource['assignment'] {
   const design = linkedDesigns.value.get(ap.ap_uuid)
-  if (!design || design.association?.review_required) return ap.assignment
+  if (ap.assignment?.section_uid || !design || design.association?.review_required) return ap.assignment
   const direction = design.point.direction
   const area = design.point.auxiliary_id ? designAreaTypes[design.point.auxiliary_type || ''] : 'section'
   return {
@@ -113,18 +111,72 @@ function projectedAssignment(ap: StationApResource): StationApResource['assignme
 }
 const effectiveActiveAssignment = computed(() => activeAp.value && projectedAssignment(activeAp.value))
 const activeDesign = computed(() => activeAp.value && linkedDesigns.value.get(activeAp.value.ap_uuid))
+function associationState(ap: StationApResource): 'linked' | 'unlinked' | 'review' {
+  const design = linkedDesigns.value.get(ap.ap_uuid)
+  if (!design) return 'unlinked'
+  return design.association?.review_required ? 'review' : 'linked'
+}
+function affiliationReason(ap: StationApResource): string {
+  const labels: Record<string, string> = {
+    AP_PHYSICAL_STATION_AMBIGUOUS: '精确 LLDP 指向多个物理站点',
+    STABLE_STATION_ID_MISSING: '接入交换机缺少稳定站点标识',
+    AP_ENGINEERING_STATION_CONFLICT: '物理站点与已配置的工程站点冲突',
+  }
+  if (ap.station_affiliation_reason) return labels[ap.station_affiliation_reason] || ap.station_affiliation_reason
+  return ap.physical_station_source === 'switch_lldp_exact' ? '组织交换机 + 精确 LLDP' : '待确认'
+}
 function designStatus(ap: StationApResource): string {
   const design = linkedDesigns.value.get(ap.ap_uuid)
   if (!design) return '待关联'
-  if (design.association?.review_required) return '待复核'
-  return design.formal_section_uid ? '已关联' : '正式区间待配置'
+  if (associationState(ap) === 'review') return '待复核'
+  return design.formal_section_uid ? '已关联' : '已关联 · 正式区间待配置'
+}
+const formalIntervals = computed(() => {
+  const byUid = new Map<string, string>()
+  for (const section of workspace.value?.sections || []) {
+    if (!section.interval_uid || !section.enabled || section.source_kind === 'legacy_ap_derived') continue
+    if (!byUid.has(section.interval_uid)) {
+      byUid.set(section.interval_uid, [section.start_station, section.end_station].filter(Boolean).join(' — ') || section.name)
+    }
+  }
+  return byUid
+})
+function formalIntervalUid(ap: StationApResource): string {
+  const sectionUid = projectedAssignment(ap)?.section_uid
+  if (!sectionUid) return ''
+  const section = workspace.value?.sections.find(item => item.id === sectionUid)
+  return section?.interval_uid || (ap.assignment?.section_uid ? '' : linkedDesigns.value.get(ap.ap_uuid)?.formal_interval_uid) || ''
+}
+function needsIntervalReview(ap: StationApResource): boolean {
+  const design = linkedDesigns.value.get(ap.ap_uuid)
+  return Boolean(design?.association?.review_required
+    || ['AMBIGUOUS', 'MISSING_SOURCE', 'REVIEW_REQUIRED'].includes(design?.formal_interval_status || '')
+    || ap.station_affiliation_status === 'conflict')
+}
+function formalSectionStatus(ap: StationApResource): string {
+  const section = projectedAssignment(ap)
+  if (section?.section_uid) return section.section_name || section.section_uid
+  const design = linkedDesigns.value.get(ap.ap_uuid)
+  if (design?.formal_interval_status === 'AMBIGUOUS') return '区间歧义'
+  if (design?.formal_interval_status === 'MISSING_SOURCE') return '工程资料缺失'
+  if (design?.formal_interval_status === 'REVIEW_REQUIRED') return '区间待核验'
+  if (design?.association?.review_required) return '区间待核验'
+  return design ? '正式区间待配置' : '未关联正式区间'
+}
+function matchesFormalSection(ap: StationApResource): boolean {
+  const filter = formalSectionFilter.value
+  if (!filter) return true
+  const intervalUid = formalIntervalUid(ap)
+  if (filter === 'status:review') return !intervalUid && needsIntervalReview(ap)
+  if (filter === 'status:unlinked') return !intervalUid && !needsIntervalReview(ap)
+  return intervalUid === filter
 }
 const visibleAps = computed(() => searchAps(workspace.value?.aps || [])
     .filter(ap => !switchFilter.value || ap.switch_device_uuid === switchFilter.value)
     .filter(ap => !onlineFilter.value || online(ap) === (onlineFilter.value === 'online'))
     .filter(ap => !assignmentFilter.value || Boolean(projectedAssignment(ap)?.section_uid) === (assignmentFilter.value === 'assigned'))
-    .filter(ap => !formalSectionFilter.value || projectedAssignment(ap)?.section_uid === formalSectionFilter.value)
-    .filter(ap => !associationFilter.value || linkedDesigns.value.has(ap.ap_uuid) === (associationFilter.value === 'linked'))
+    .filter(matchesFormalSection)
+    .filter(ap => !associationFilter.value || associationState(ap) === associationFilter.value)
     .sort((left, right) => left.switch_name.localeCompare(right.switch_name) || compareInterfaces(left.interface_name, right.interface_name))
 )
 const engineeringAps = computed(() => [...new Map(
@@ -299,20 +351,13 @@ function closeApDetail(): void {
   if (detailTrigger?.isConnected) detailTrigger.focus({ preventScroll: true })
 }
 
-async function selectAp(ap: StationApResource, event?: MouseEvent): Promise<void> {
-  const bounds = workbenchElement.value?.getBoundingClientRect()
+function selectAp(ap: StationApResource, event?: MouseEvent): void {
   const trigger = event?.currentTarget || document.activeElement
   detailTrigger = trigger instanceof HTMLElement && workbenchElement.value?.contains(trigger) ? trigger : undefined
-  const anchor = detailTrigger?.getBoundingClientRect()
-  detailAlignStart.value = Boolean(bounds?.width && anchor && anchor.left + anchor.width / 2 > bounds.left + bounds.width * .6)
-  detailTop.value = bounds?.height && anchor
-    ? Math.max(2, Math.min(18, (anchor.top - bounds.top) / bounds.height * 100)) : 8
   activeAp.value = ap
   detailOpen.value = true
   detailTab.value = 'base'
   history.value = []
-  await nextTick()
-  detailElement.value?.focus({ preventScroll: true })
 }
 async function loadHistory(): Promise<void> {
   if (!activeAp.value?.ap_identity_entity_id || historyLoading.value) return
@@ -503,9 +548,11 @@ watch(detailTab, value => { if (value === 'history') void loadHistory() })
         <el-select v-model="switchFilter" clearable placeholder="全部交换机"><el-option v-for="item in workspace.switches" :key="item.device_uuid" :label="item.name" :value="item.device_uuid" /></el-select>
         <el-select v-model="onlineFilter" clearable placeholder="全部在线状态"><el-option value="online" label="在线" /><el-option value="other" label="离线或未知" /></el-select>
         <el-select v-model="assignmentFilter" clearable placeholder="全部工程归属"><el-option value="assigned" label="已归属" /><el-option value="unassigned" label="待归属" /></el-select>
-        <el-select v-if="designEnabled" v-model="associationFilter" clearable placeholder="全部设计关联"><el-option value="linked" label="已关联" /><el-option value="unlinked" label="待关联" /></el-select>
+        <el-select v-if="designEnabled" v-model="associationFilter" clearable placeholder="全部设计关联"><el-option value="linked" label="已关联" /><el-option value="unlinked" label="待关联" /><el-option value="review" label="待复核" /></el-select>
         <el-select v-model="formalSectionFilter" clearable filterable placeholder="全部正式区间">
-          <el-option v-for="section in workspace.sections.filter(item => item.enabled && item.source_kind !== 'legacy_ap_derived')" :key="section.id" :label="section.name" :value="section.id" />
+          <el-option value="status:unlinked" label="未关联正式区间" />
+          <el-option value="status:review" label="区间待核验" />
+          <el-option v-for="[uid, name] in formalIntervals" :key="uid" :label="name" :value="uid" />
         </el-select>
         <el-button v-if="workspace.writable && selectedAps.length" type="primary" :icon="Edit" @click="openEditor(selectedAps)">批量编辑（{{ selectedAps.length }}）</el-button>
         <el-button v-if="designWritable && selectedAps.length" @click="openDesignBatch('link')">批量关联设计 AP</el-button>
@@ -531,7 +578,7 @@ watch(detailTab, value => { if (value === 'history') void loadHistory() })
           <button class="switch-row" type="button" @click="toggleSwitch(group.device_uuid)"><el-icon><ArrowDown v-if="expandedSwitches.includes(group.device_uuid)" /><ArrowUp v-else /></el-icon><el-icon><Connection /></el-icon><strong>{{ group.name }}</strong><span>({{ group.aps.length }})</span></button>
           <button v-for="ap in expandedSwitches.includes(group.device_uuid) ? group.aps : []" :key="ap.row_id" class="resource-table ap-row" :class="{selected:activeAp?.row_id===ap.row_id}" type="button" @click="selectAp(ap, $event)">
             <el-checkbox :model-value="selectedIds.includes(ap.ap_identity_entity_id)" :disabled="!ap.ap_identity_entity_id || ap.station_affiliation_status !== 'confirmed'" @click.stop @change="toggleSelection(Boolean($event), ap.ap_identity_entity_id)" />
-            <span><el-icon><Monitor /></el-icon>{{ ap.interface_name || '未知端口' }}</span><span class="asset-identity"><strong>{{ ap.ap_name || '身份未确认' }}</strong><small>{{ [ap.ap_mac, ap.serial_number].filter(Boolean).join(' · ') }}</small></span><span class="asset-identity"><strong v-if="linkedDesigns.has(ap.ap_uuid)">{{ linkedDesigns.get(ap.ap_uuid)?.point.code }}</strong><small>{{ designStatus(ap) }}</small></span><span>{{ directionLabels[projectedAssignment(ap)?.direction || 'unspecified'] }}</span><span>{{ projectedAssignment(ap)?.section_name || '—' }}</span><span>{{ areaLabels[projectedAssignment(ap)?.area_type || 'unspecified'] }}</span><span :class="online(ap) ? 'online' : 'offline'"><i />{{ online(ap) ? '在线' : (ap.link_status || '未知') }}</span>
+            <span><el-icon><Monitor /></el-icon>{{ ap.interface_name || '未知端口' }}</span><span class="asset-identity"><strong>{{ ap.ap_name || '身份未确认' }}</strong><small>{{ [ap.ap_mac, ap.serial_number].filter(Boolean).join(' · ') }}</small></span><span class="asset-identity"><strong v-if="linkedDesigns.has(ap.ap_uuid)">{{ linkedDesigns.get(ap.ap_uuid)?.point.code }}</strong><small :title="affiliationReason(ap)">{{ designStatus(ap) }}</small></span><span>{{ directionLabels[projectedAssignment(ap)?.direction || 'unspecified'] }}</span><span>{{ formalSectionStatus(ap) }}</span><span>{{ areaLabels[projectedAssignment(ap)?.area_type || 'unspecified'] }}</span><span :class="online(ap) ? 'online' : 'offline'"><i />{{ online(ap) ? '在线' : (ap.link_status || '未知') }}</span>
           </button>
           <p v-if="!group.aps.length" class="empty-row">当前筛选条件下没有 AP</p>
         </div>
@@ -592,10 +639,10 @@ watch(detailTab, value => { if (value === 'history') void loadHistory() })
         <span><b>工程区域：</b>{{ effectiveActiveAssignment ? `${directionLabels[effectiveActiveAssignment.direction]} / ${effectiveActiveAssignment.section_name || '正式区间待配置'} / ${areaLabels[effectiveActiveAssignment.area_type]}` : '物理站点已确定，方向与区间尚未配置' }}</span>
       </footer>
 
-      <section v-if="detailOpen" ref="detailElement" class="ap-detail"
-        :class="{ 'ap-detail-start': detailAlignStart }" :style="{ insetBlockStart: detailTop + '%' }"
-        role="dialog" aria-label="AP 详情" tabindex="-1" @keydown.esc.stop="closeApDetail">
-        <h3 class="ap-detail-title"><RailEngineeringIcon />AP 详情</h3>
+      <NcFloatingWindow v-model="detailOpen" title="AP 详情" window-id="station-ap-detail"
+        :route-key="siteId + ':' + node.uid" initial-position="right" :min-width="360" :min-height="340"
+        :preferred-width="480" :preferred-height="580" @close="closeApDetail">
+        <div class="ap-detail">
         <nav class="detail-tabs"><button :class="{active:detailTab==='base'}" @click="detailTab='base'">基本信息</button><button :class="{active:detailTab==='assignment'}" @click="detailTab='assignment'">工程归属</button><button :class="{active:detailTab==='history'}" @click="detailTab='history'">变更历史</button>
           <button v-if="designEnabled" :class="{active:detailTab==='design'}" @click="detailTab='design'">{{ t('railApDesign.association.title', '设计关联') }}</button>
         </nav>
@@ -604,18 +651,22 @@ watch(detailTab, value => { if (value === 'history') void loadHistory() })
             <div><dt>{{ t('station_dual_track.mileage', '公里标') }}</dt><dd>{{ actualChainage }}</dd></div>
           </dl>
           <dl v-if="activeDesign && (detailTab === 'base' || detailTab === 'assignment')" class="detail-list">
+            <div v-if="activeAp"><dt>设计关联</dt><dd>{{ designStatus(activeAp) }}</dd></div>
+            <div><dt>设计版本</dt><dd>第 {{ activeDesign.version_number }} 版</dd></div>
+            <div v-if="activeDesign.point.interval_source"><dt>区间来源</dt><dd>{{ activeDesign.point.interval_source === 'manual' ? '人工配置' : activeDesign.point.interval_source }}</dd></div>
             <div><dt>设计 AP</dt><dd>{{ activeDesign.point.code }} · {{ formatRailDesignChainage(activeDesign.point) }}</dd></div>
             <div v-if="!activeDesign.formal_section_uid"><dt>正式区间</dt><dd>发布设计点位尚无唯一对应的正式方向区段。{{ activeDesign.physical_interval_label }}</dd></div>
           </dl>
           <dl v-if="activeAp && detailTab==='base'" class="detail-list"><div><dt>AP 名称</dt><dd>{{ activeAp.ap_name || '身份未确认' }}</dd></div><div><dt>MAC 地址</dt><dd>{{ activeAp.ap_mac || '—' }}</dd></div><div><dt>序列号</dt><dd>{{ activeAp.serial_number || '—' }}</dd></div><div><dt>设备型号</dt><dd>{{ activeAp.model || '—' }}</dd></div><div><dt>在线状态</dt><dd :class="online(activeAp)?'online':'offline'">{{ online(activeAp)?'在线':activeAp.link_status||'未知' }}</dd></div><div><dt>接入交换机</dt><dd>{{ activeAp.switch_name }}</dd></div><div><dt>物理端口</dt><dd>{{ activeAp.interface_name || '未知端口' }}</dd></div></dl>
-          <dl v-else-if="activeAp && detailTab==='assignment'" class="detail-list"><div><dt>物理站点</dt><dd :class="{ conflict: activeAp.station_affiliation_status === 'conflict' }">{{ physicalStationLabel(activeAp) }}</dd></div><div><dt>归属依据</dt><dd>{{ activeAp.physical_station_source === 'switch_lldp_exact' ? '组织交换机 + 精确 LLDP' : '待确认' }}</dd></div><div><dt>方向</dt><dd>{{ directionLabels[effectiveActiveAssignment?.direction || 'unspecified'] }}</dd></div><div><dt>区间</dt><dd>{{ effectiveActiveAssignment?.section_name || '尚未配置' }}</dd></div><div><dt>区域类型</dt><dd>{{ areaLabels[effectiveActiveAssignment?.area_type || 'unspecified'] }}</dd></div><div><dt>更新时间</dt><dd>{{ effectiveActiveAssignment?.updated_at || '—' }}</dd></div></dl>
+          <dl v-else-if="activeAp && detailTab==='assignment'" class="detail-list"><div><dt>物理站点</dt><dd :class="{ conflict: activeAp.station_affiliation_status === 'conflict' }">{{ physicalStationLabel(activeAp) }}</dd></div><div><dt>归属依据</dt><dd>{{ affiliationReason(activeAp) }}</dd></div><div><dt>方向</dt><dd>{{ directionLabels[effectiveActiveAssignment?.direction || 'unspecified'] }}</dd></div><div><dt>区间</dt><dd>{{ formalSectionStatus(activeAp) }}</dd></div><div><dt>区域类型</dt><dd>{{ areaLabels[effectiveActiveAssignment?.area_type || 'unspecified'] }}</dd></div><div><dt>更新时间</dt><dd>{{ effectiveActiveAssignment?.updated_at || '—' }}</dd></div></dl>
           <RailApDesignAssociation v-else-if="activeAp && detailTab==='design'" :site-id="siteId" :station-uid="node.uid"
             :ap="activeAp" :station-aps="workspace.aps" :physical-interval-uid="physicalIntervalUid(activeAp)"
             :writable="designWritable && activeAp.station_affiliation_status === 'confirmed'" @changed="designRefresh++" />
           <div v-else class="history-panel"><el-skeleton v-if="historyLoading" :rows="5" animated /><ul v-else-if="history.length"><li v-for="item in history" :key="item.event_id"><strong>{{ item.action }}</strong><p>{{ item.reason }}</p><time>{{ item.changed_at }}</time></li></ul><el-empty v-else description="暂无归属变更记录" /></div>
         </div>
         <footer class="ap-detail-actions"><el-button v-if="activeAp && workspace.writable && activeAp.station_affiliation_status === 'confirmed'" type="primary" :icon="Edit" @click="openEditor([activeAp])">编辑工程区域</el-button><el-button :icon="Close" @click="closeApDetail">关闭</el-button></footer>
-      </section>
+        </div>
+      </NcFloatingWindow>
 
       <el-dialog v-model="editorOpen" :title="selectedIds.length > 1 ? '批量编辑 AP 工程归属' : '编辑 AP 工程归属'" width="620px" :close-on-click-modal="false">
         <el-alert title="物理站点由组织交换机和精确 LLDP 自动确定；这里只维护方向、区间和工程区域。" type="info" :closable="false" />
@@ -653,22 +704,7 @@ watch(detailTab, value => { if (value === 'history') void loadHistory() })
 .conflict{color:var(--el-color-warning)}
 @media(max-width:1350px){.switch-map{display:none}.resource-table{grid-template-columns:28px minmax(150px,1.3fr) minmax(120px,1fr) minmax(90px,.8fr) 65px minmax(120px,1fr) 76px 65px}.station-identity p{display:none}.resource-toolbar{grid-template-columns:repeat(3,130px) minmax(180px,1fr) auto}}
 @media(max-width:1050px){.resource-table{grid-template-columns:28px minmax(140px,1fr) minmax(110px,1fr) 70px 72px}.resource-table>:nth-child(4),.resource-table>:nth-child(6),.resource-table>:nth-child(7){display:none}.path-bar{grid-template-columns:1fr}.path-ap{grid-row:auto}.station-identity .el-tag{display:none}}
-.ap-detail {
-  position: absolute;
-  z-index: 3;
-  inset-inline-end: 12px;
-  width: min(400px, calc(100% - 24px));
-  max-height: 80%;
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--nc-border);
-  border-radius: 10px;
-  background: var(--nc-bg-panel);
-  box-shadow: var(--el-box-shadow-dark);
-}
-.ap-detail-start { inset-inline: 12px auto; }
-.ap-detail-title { display: flex; align-items: center; gap: 8px; margin: 0; padding: 12px 16px 4px; }
+.ap-detail { display: flex; flex-direction: column; min-height: 0; height: 100%; }
 .ap-detail .detail-tabs { flex: none; flex-wrap: wrap; }
 .ap-detail .detail-tabs button { padding-inline: 12px; }
 .ap-detail-body { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 16px; }

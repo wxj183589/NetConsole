@@ -27,6 +27,8 @@ vi.mock('element-plus', async (importOriginal) => ({
   ElMessageBox: { confirm: messageBoxConfirm },
 }))
 
+const floatingWindowStub = { props: ['modelValue', 'title'], template: '<section v-if="modelValue" role="dialog" :aria-label="title"><slot /></section>' }
+
 const station: InfrastructureNode = {
   uid: 'station-a', kind: 'station', code: '0101', name: '车站A', source: 'engineering',
   station: null, aliases: [], projects: [], sections: [], ac_service_stations: [], devices: [],
@@ -73,6 +75,51 @@ function button(label: string): HTMLButtonElement {
 }
 
 describe('Infrastructure station workbench', () => {
+  it('groups both directions by interval UID and filters backend review reasons', async () => {
+    setRendererFeaturesForTest({ 'module.rail_ap_design': { visible: true, enabled: true } })
+    const up = { ...workspace.sections[0], interval_uid: 'interval-ab' }
+    const down = { ...up, id: 'section-down', line_direction: 'down' }
+    const ap = workspace.aps[0]
+    api.getStationWorkspace.mockResolvedValue({
+      ...workspace, sections: [up, down], aps: [
+        ap,
+        { ...ap, row_id: 'down', ap_identity_entity_id: 'down', ap_uuid: 'down', ap_name: 'Down AP',
+          assignment: { ...ap.assignment, section_uid: down.id } },
+        { ...ap, row_id: 'ambiguous', ap_identity_entity_id: 'ambiguous', ap_uuid: 'ambiguous',
+          ap_name: 'Ambiguous AP', assignment: null },
+        { ...ap, row_id: 'missing', ap_identity_entity_id: 'missing', ap_uuid: 'missing',
+          ap_name: 'Missing AP', assignment: null },
+      ],
+    })
+    designApi.publishedDesignPoints.mockResolvedValue([
+      { point: { id: 'ambiguous-point', code: 'A1' }, association: { ap_uuid: 'ambiguous' },
+        formal_interval_status: 'AMBIGUOUS' },
+      { point: { id: 'missing-point', code: 'A2' }, association: { ap_uuid: 'missing' },
+        formal_interval_status: 'MISSING_SOURCE' },
+    ])
+    const wrapper = mount(InfrastructureStationWorkbench, {
+      attachTo: document.body, props: { siteId: 'demo', node: station },
+      global: { directives: { loading: () => {} }, stubs: { NcFloatingWindow: floatingWindowStub } },
+    })
+    await flushPromises()
+    button('设备视图').click()
+    await flushPromises()
+    const filter = wrapper.findAllComponents({ name: 'ElSelect' })
+      .find(select => select.props('placeholder') === '全部正式区间')!
+    expect(filter.findAllComponents({ name: 'ElOption' })
+      .filter(option => option.props('value') === 'interval-ab')).toHaveLength(1)
+    filter.vm.$emit('update:modelValue', 'interval-ab')
+    await flushPromises()
+    expect(wrapper.findAll('.ap-row').map(row => row.text().includes('AP'))).toEqual([true, true])
+    expect(wrapper.text()).toContain('Down AP')
+    filter.vm.$emit('update:modelValue', 'status:review')
+    await flushPromises()
+    expect(wrapper.findAll('.ap-row')).toHaveLength(2)
+    expect(wrapper.text()).toContain('区间歧义')
+    expect(wrapper.text()).toContain('工程资料缺失')
+    wrapper.unmount()
+  })
+
   beforeEach(() => {
     api.getStationWorkspace.mockResolvedValue(structuredClone(workspace))
     api.changeApAssignments.mockResolvedValue({ revision: '8', changes: [{ before: workspace.aps[0].assignment, after: workspace.aps[0].assignment }], failures: [] })
@@ -92,7 +139,7 @@ describe('Infrastructure station workbench', () => {
     const wrapper = mount(InfrastructureStationWorkbench, {
       attachTo: document.body,
       props: { siteId: 'demo', node: station },
-      global: { directives: { loading: () => {} } },
+      global: { directives: { loading: () => {} }, stubs: { NcFloatingWindow: floatingWindowStub } },
     })
     await flushPromises()
     expect(wrapper.find('.resource-toolbar').exists()).toBe(false)
@@ -120,7 +167,7 @@ describe('Infrastructure station workbench', () => {
     const wrapper = mount(InfrastructureStationWorkbench, {
       attachTo: document.body,
       props: { siteId: 'demo', node: station },
-      global: { directives: { loading: () => {} } },
+      global: { directives: { loading: () => {} }, stubs: { NcFloatingWindow: floatingWindowStub } },
     })
     await flushPromises()
     expect(wrapper.find('.station-dual-track-ap-layout').exists()).toBe(true)
@@ -162,7 +209,7 @@ describe('Infrastructure station workbench', () => {
     })
     const wrapper = mount(InfrastructureStationWorkbench, {
       attachTo: document.body, props: { siteId: 'demo', node: station },
-      global: { directives: { loading: () => {} } },
+      global: { directives: { loading: () => {} }, stubs: { NcFloatingWindow: floatingWindowStub } },
     })
     await flushPromises()
     button('设备视图').click()
@@ -187,7 +234,7 @@ describe('Infrastructure station workbench', () => {
     const wrapper = mount(InfrastructureStationWorkbench, {
       attachTo: document.body,
       props: { siteId: 'demo', node: station },
-      global: { directives: { loading: () => {} } },
+      global: { directives: { loading: () => {} }, stubs: { NcFloatingWindow: floatingWindowStub } },
     })
     await flushPromises()
     expect(wrapper.find('.station-dual-track-ap-layout').exists()).toBe(true)
@@ -225,7 +272,7 @@ describe('Infrastructure station workbench', () => {
     const wrapper = mount(InfrastructureStationWorkbench, {
       attachTo: document.body,
       props: { siteId: 'demo', node: station },
-      global: { directives: { loading: () => {} } },
+      global: { directives: { loading: () => {} }, stubs: { NcFloatingWindow: floatingWindowStub } },
     })
     await flushPromises()
     expect(wrapper.find('.station-dual-track-ap-layout').exists()).toBe(true)

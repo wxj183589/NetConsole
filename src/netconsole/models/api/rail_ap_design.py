@@ -1,3 +1,4 @@
+from netconsole.models.api.rail_transit_base_data import SectionDTO
 """API contracts for the versioned engineering design workspace."""
 
 from typing import Any, Literal
@@ -94,6 +95,8 @@ class DesignPublishPreview(ApiModel):
 
 class PublishedDesignPoint(ApiModel):
     association_device_missing: bool = False
+    formal_interval_status: Literal["CONFIRMED", "RESOLVED", "MISSING_SOURCE", "AMBIGUOUS", "UNLINKED", "REVIEW_REQUIRED"] = "UNLINKED"
+    formal_interval_candidates: list[SectionDTO] = Field(default_factory=list)
     formal_interval_uid: str = ""
     formal_section_uid: str = ""
     formal_section_name: str = ""

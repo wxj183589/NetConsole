@@ -1,5 +1,6 @@
 import { apiRequest } from './client'
 import type { RailDesignPoint } from './railApDesign'
+import type { Section } from '../types/railTransitBaseData'
 
 export type DesignAssociationAction = 'link' | 'replace' | 'close' | 'unlink'
 
@@ -23,6 +24,8 @@ export interface PublishedDesignPoint {
   owner_station_name: string
   physical_interval_label?: string
   formal_interval_uid?: string
+  formal_interval_status?: 'CONFIRMED' | 'RESOLVED' | 'MISSING_SOURCE' | 'AMBIGUOUS' | 'UNLINKED' | 'REVIEW_REQUIRED'
+  formal_interval_candidates?: Section[]
   formal_section_uid?: string
   formal_section_name?: string
   formal_start_station?: string

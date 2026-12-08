@@ -13,7 +13,8 @@ from netconsole.repositories.rail_transit_base_data_repository import (
 from netconsole.services.rail_transit.section_generation_service import (
     SectionGenerationService,
 )
-from tests.support.rail_transit_base_data_fixture import build_rail_transit_base_data_fixture
+from netconsole.core.database import Database
+from netconsole.core.paths import PathResolver
 
 
 def _station(
@@ -60,7 +61,10 @@ def _preview(
     stations: list[StationDTO],
     current: list[SectionDTO] | None = None,
 ):
-    paths, _database = build_rail_transit_base_data_fixture(tmp_path)
+    paths = PathResolver(data_root=tmp_path)
+    database = paths.site_db_path("demo")
+    database.parent.mkdir(parents=True)
+    Database(database).initialize()
     repository = RailTransitBaseDataRepository(paths)
     return SectionGenerationService(repository).preview(
         site_id="demo",
