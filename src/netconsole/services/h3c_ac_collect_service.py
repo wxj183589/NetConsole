@@ -631,13 +631,13 @@ def collect_h3c_fit_ap_resources(
             )
             identity_started = time.monotonic()
             progress("正在更新 AP Identity...")
-            ApIdentityMapService(repository.database).publish_collection(
+            identity_update = ApIdentityMapService(repository.database).ensure_index(
                 "ac_fit_ap_refresh_succeeded"
             )
             identity_elapsed_ms = max(0, int((time.monotonic() - identity_started) * 1000))
             progress(f"AP Identity 更新完成：{identity_elapsed_ms / 1000:.2f}s")
             app_logger.log_info(
-                "FIT_AP_IDENTITY_REBUILT",
+                "FIT_AP_IDENTITY_REBUILT" if identity_update is not None else "FIT_AP_IDENTITY_CURRENT",
                 _detail(
                     ac_device,
                     collect_run_uuid,

@@ -1360,3 +1360,15 @@ def test_runtime_cache_recovers_after_transient_loader_failure(tmp_path):
         sleep(0.005)
     assert runtime.lookup(macs).status == "ready"
     runtime.close()
+
+
+def test_repeated_collection_preserves_ready_index(tmp_path):
+    _, repository, identity = _fixture(tmp_path)
+    _base_ap(repository, name="AP-01", mac="4873-97cc-e0e0")
+    first = identity.ensure_index("first")
+    assert first is not None
+    assert identity.ensure_index("unchanged") is None
+    assert identity.revision_state().revision == first.revision
+    _base_ap(repository, name="AP-02", mac="4873-97cc-d0d0")
+    second = identity.ensure_index("changed")
+    assert second is not None and second.revision > first.revision
