@@ -2762,7 +2762,7 @@ class Database:
                 schema_scripts = (
                     self._schema_scripts_for_existing_database(conn)
                     if existed
-                    else self._all_schema_scripts()
+                    else self._all_schema_scripts(include_legacy_ap_metadata=False, retain_device_projection=False)
                 )
                 conn.execute("BEGIN IMMEDIATE")
                 self._prepare_legacy_schema_compatibility(conn)
@@ -2805,6 +2805,23 @@ class Database:
                 if requires_integrity_check:
                     self._assert_integrity(conn, "设备数据库迁移后完整性校验失败")
                 stage = "schema_version"
+                if not existed:
+                    # Only new empty stores enter the split domain model here.
+                    conn.execute("DROP INDEX IF EXISTS idx_devices_station_id")
+                    conn.execute("DROP INDEX IF EXISTS idx_devices_project_phase")
+                    for table, fields in (
+                        ("devices", ("station", "station_id", "project_phase")),
+                        ("ac_fit_ap_resources", ("mileage", "location_note", "direction")),
+                        ("ap_entities", ("milestone", "location_note", "direction")),
+                    ):
+                        for field in fields:
+                            if self._column_exists(conn, table, field):
+                                conn.execute(f"ALTER TABLE {table} DROP COLUMN {field}")
+                    conn.executemany(
+                        "INSERT INTO schema_metadata(key,value,created_at,updated_at) "
+                        "VALUES (?,'1',datetime('now'),datetime('now'))",
+                        [(k,) for k in ("legacy_device_engineering_retired", "legacy_ap_metadata_retired")],
+                    )
                 self._write_schema_version(conn)
                 stage = "commit"
                 conn.commit()

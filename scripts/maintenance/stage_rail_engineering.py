@@ -27,7 +27,7 @@ def table_fingerprints(conn: sqlite3.Connection, *, sort_columns: bool = False) 
         count = 0
         select = ", ".join('"' + col[1].replace('"', '""') + '"' for col in columns)
         for row in conn.execute(f"SELECT {select} FROM {table} ORDER BY {sort}"):
-            encoded = json.dumps(row, ensure_ascii=True, separators=(",", ":"), default=lambda blob: {"blob": blob.hex()})
+            encoded = json.dumps(tuple(row), ensure_ascii=True, separators=(",", ":"), default=lambda blob: {"blob": blob.hex()})
             digest.update(encoded.encode("ascii") + b"\n")
             count += 1
         result[name] = {"count": count, "sha256": digest.hexdigest(), "columns": [column[1] for column in columns]}

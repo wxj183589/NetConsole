@@ -25,3 +25,11 @@ devices.device_uuid 对应 rail_device_engineering.device_uuid。回填保留原
 ## 2026-12-08 最新候选复核
 
 hzl10 采用内网设备 UUID，在线 MR 使用 AC UUID 核实控制器后重建跨库 snapshot_id。交换机 RX 仅使用明确的交换机来源，缺证 TX 留空。
+
+## 2026-12-08 全新核心 Schema 九局点重建
+
+每个局点先归档旧 devices.operation_status、operation_status_reason、operation_status_updated_at、operation_status_updated_by 和 device_uuid。五个含旧列的局点共归档 414 行。宁波12旧局点键由目录名 SHA-256 派生，按 AP UUID、MAC、侧别和采集时间验证，旧现值 1,894 行留在归档，18,910 行历史保留原始时间并重挂正式局点键。
+
+重建工具从产品空库的 DDL 创建每个候选库。杭州9号线加载正式 AP_DESIGN_SCHEMA 并保留 870 点位记录、680 稳定点位身份、2 活动关联及 2 历史。hzl10 和宁波10号线加载正式 OUTBOX_SCHEMA 并保留 880、907 行 history_state。缺少 neighbor_name 的旧光衰表使用产品字段默认值。旧 Wi-Fi 勘测空表、宁波12一条停用云同步模块配置以及六个局点停用的 SNMPv3 旧配置留在指纹校验后的转换输入中。恢复这些数据依赖保留库及清单，备份须一并保留。
+
+字段类型、源与目标索引、字段差异见 Workspace 下 test-data/NetConsole/v124-legacy-optical-conversion/field-mapping.json。每站原始逐表字段及行指纹见同目录局点 manifest.json；正式模板逐表结果和字段处置记录见 test-data/NetConsole/v124-release-site-assembly/site-schema-reconciliation.json。

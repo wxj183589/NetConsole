@@ -1,7 +1,7 @@
 import sqlite3
 from contextlib import closing
 
-from netconsole.core.database import Database
+from netconsole.core.database import AC_FIT_AP_METADATA_SCHEMA, Database
 from netconsole.repositories.rail_ap_engineering_repository import engineering_read_source
 from scripts.maintenance.stage_rail_engineering import (
     expected_metadata_change,
@@ -11,6 +11,17 @@ from scripts.maintenance.stage_rail_engineering import (
     retire_fit_ap_resource_engineering,
     stage,
 )
+
+
+def initialize_legacy_fixture(path):
+    Database(path).initialize()
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("DELETE FROM schema_metadata WHERE key IN ('legacy_device_engineering_retired','legacy_ap_metadata_retired')")
+        conn.executescript(AC_FIT_AP_METADATA_SCHEMA)
+        conn.execute("ALTER TABLE devices ADD COLUMN station TEXT")
+        conn.execute("ALTER TABLE devices ADD COLUMN station_id TEXT DEFAULT '' NOT NULL")
+        conn.execute("ALTER TABLE devices ADD COLUMN project_phase TEXT DEFAULT 'unspecified' NOT NULL")
+        conn.execute("CREATE INDEX idx_devices_project_phase ON devices(project_phase)")
 
 
 def test_reconciliation_rejects_nonempty_business_change():
@@ -37,7 +48,7 @@ def test_metadata_differences_are_limited_to_known_migration_keys():
 
 def test_staging_already_migrated_database_preserves_ap_metadata(tmp_path):
     source = tmp_path / "source.db"
-    Database(source).initialize()
+    initialize_legacy_fixture(source)
     with closing(sqlite3.connect(source)) as conn, conn:
         conn.execute("INSERT INTO ac_fit_ap_metadata (ap_uuid, ap_name, created_at, updated_at) VALUES ('ap', 'AP', 'created', 'updated')")
         conn.execute("""INSERT INTO devices(device_uuid,name,primary_address,normalized_primary_address,station_id,station,project_phase,created_at,updated_at)
@@ -80,7 +91,7 @@ def test_staging_already_migrated_database_preserves_ap_metadata(tmp_path):
 
 def test_existing_authority_wins_and_null_legacy_station_is_preserved(tmp_path):
     source = tmp_path / "source.db"
-    Database(source).initialize()
+    initialize_legacy_fixture(source)
     with closing(sqlite3.connect(source)) as conn, conn:
         conn.execute("INSERT INTO ac_fit_ap_metadata (ap_uuid, ap_name, created_at, updated_at) VALUES ('ap', 'Legacy AP', 'created', 'updated')")
         conn.execute("INSERT INTO rail_ap_engineering (ap_uuid, ap_name, created_at, updated_at) VALUES ('ap', 'Rail AP', 'created', 'updated')")

@@ -142,7 +142,10 @@ class DeviceRepository:
                         device.primary_address, conflict
                     ) from exc
                 raise
-            if engineering:
+            if engineering and (
+                engineering["station_id"] or engineering["station_name"]
+                or engineering["project_phase"] not in (None, "", "unspecified")
+            ):
                 save_device_engineering(conn, str(device.device_uuid), self.database.path.parent.parent.name, **engineering)
             for field, state in credential_states.items():
                 replace_device_credential_state(

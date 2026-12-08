@@ -526,7 +526,7 @@ def test_rail_device_engineering_projection_survives_stale_device_update(tmp_pat
     from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
 
     repo = make_repository(tmp_path)
-    device = repo.create(Device(name="Switch", primary_address="192.0.2.12"))
+    device = repo.create(Device(name="Switch", primary_address="192.0.2.12", project_phase="unspecified"))
     uid = str(device.device_uuid)
     with repo.database.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
