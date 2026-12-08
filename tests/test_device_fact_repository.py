@@ -323,10 +323,10 @@ def test_replace_and_list_optical_modules(tmp_path):
     )
 
     modules = repository.list_optical_modules("device-1")
-    assert len(modules) == 1
-    assert modules[0]["interface_name"] == "GE1/0/1"
-    assert modules[0]["rx_power"] == "-3.1 dBm"
-    assert modules[0]["module_serial_number"] == "OPT-1"
+    assert len(modules) == 2
+    latest = next(item for item in modules if item["interface_name"] == "GE1/0/1")
+    assert latest["rx_power"] == "-3.1 dBm"
+    assert latest["module_serial_number"] == "OPT-1"
     assert repository.list_optical_modules("device-2")[0]["interface_name"] == "GE1/0/9"
 
 
@@ -424,7 +424,7 @@ def test_list_optical_history_for_uuids_reads_multiple_devices(tmp_path):
     assert rows["device-2"][0]["rx_power"] == "-4.41 dBm"
 
 
-def test_optical_history_keeps_samples_and_module_state_changes(tmp_path):
+def test_collected_optical_module_keeps_current_and_previous_state_without_sample_history(tmp_path):
     repository = make_repository(tmp_path)
 
     def save(**values):
@@ -472,35 +472,15 @@ def test_optical_history_keeps_samples_and_module_state_changes(tmp_path):
         collected_at="2026-08-01T10:05:00",
     )
 
-    history = repository.list_optical_history("device-1", "GE1/0/1")
-    assert len(history) == 6
-    assert [row["change_kind"] for row in history] == [
-        "change",
-        "change",
-        "change",
-        "change",
-        "change",
-        "sample",
-    ]
-    assert [row["status"] for row in history] == [
-        "normal",
-        "no_module",
-        "normal",
-        "normal",
-        "normal",
-        "normal",
-    ]
-    assert [row["module_serial_number"] for row in history] == [
-        "S3",
-        None,
-        "S2",
-        "S1",
-        "S1",
-        "S1",
-    ]
+    assert repository.list_optical_history("device-1", "GE1/0/1") == []
+    current = repository.get_optical_module("device-1", "GE1/0/1")
+    assert current["module_serial_number"] == "S3"
+    assert current["previous_collected_at"] == "2026-08-01T10:03:00"
+    assert '"module_serial_number":"S3"' in current["state_json"]
+    assert current["last_seen_at"] == "2026-08-01T10:05:00"
 
 
-def test_optical_history_keeps_every_successful_sample_and_first_sample(tmp_path):
+def test_repeated_optical_samples_do_not_create_history_and_out_of_order_is_ignored(tmp_path):
     repository = make_repository(tmp_path)
 
     for index in range(14):
@@ -517,19 +497,18 @@ def test_optical_history_keeps_every_successful_sample_and_first_sample(tmp_path
     history = repository.list_object_history_page(
         "optical", "device-1", "GE1/0/1", limit=20
     )
-    assert len(history) == 14
-    assert history[-1]["change_kind"] == "sample"
-    assert history[0]["change_kind"] == "change"
-    assert sum(row["change_kind"] == "sample" for row in history) == 13
-    assert sum(row["change_kind"] == "change" for row in history) == 1
-    assert repository.count_object_history("optical", "device-1", "GE1/0/1") == 14
+    assert history == []
+    assert repository.count_object_history("optical", "device-1", "GE1/0/1") == 0
+    current = repository.get_optical_module("device-1", "GE1/0/1")
+    assert current["rx_power"] == "-7.00 dBm"
+    assert current["previous_collected_at"] == "2026-08-01T10:12:00"
 
     reopened = make_repository(tmp_path)
     persisted = reopened.list_object_history_page(
         "optical", "device-1", "GE1/0/1", limit=20
     )
-    assert len(persisted) == 14
-    assert persisted[0]["rx_power"] == "-7.00 dBm"
+    assert persisted == []
+    assert reopened.get_optical_module("device-1", "GE1/0/1")["rx_power"] == "-7.00 dBm"
 
 
 def test_replace_lldp_neighbors_replaces_only_target_device(tmp_path):
@@ -544,7 +523,7 @@ def test_replace_lldp_neighbors_replaces_only_target_device(tmp_path):
     assert repository.list_lldp_neighbors("device-2")[0]["neighbor_sysname"] == "OTHER"
 
 
-def test_lldp_history_records_neighbor_change_missing_and_recovery(tmp_path, monkeypatch):
+def test_lldp_neighbor_change_and_empty_partial_snapshot_preserve_last_neighbor(tmp_path, monkeypatch):
     repository = make_repository(tmp_path)
     monkeypatch.setattr(repository, "_now", lambda: "2026-08-01T10:02:00")
     repository.replace_lldp_neighbors(
@@ -581,8 +560,11 @@ def test_lldp_history_records_neighbor_change_missing_and_recovery(tmp_path, mon
     )
 
     history = repository.list_lldp_history("device-1", "GE1/0/1")
-    assert len(history) == 3
-    assert [row["neighbor_sysname"] for row in history] == ["SW-B", None, "SW-C"]
+    assert len(history) == 2
+    assert [row["neighbor_sysname"] for row in history] == ["SW-B", "SW-C"]
+    current = repository.list_lldp_neighbors("device-1")[0]
+    assert current["neighbor_sysname"] == "SW-B"
+    assert current["neighbor_present"] == 1
 
 
 def test_replace_lldp_neighbors_preserves_ports_missing_from_partial_collect(tmp_path):
@@ -607,6 +589,57 @@ def test_replace_lldp_neighbors_preserves_ports_missing_from_partial_collect(tmp
     neighbors = repository.list_lldp_neighbors("device-1")
     assert [item["neighbor_mac"] for item in neighbors] == ["0000-0000-0011", "0000-0000-0022", "0000-0000-0003"]
     assert len(repository.list_lldp_history("device-1", "GE1/0/1")) == 1
+
+
+def test_complete_lldp_snapshot_records_missing_and_recovery_without_erasing_last_neighbor(tmp_path, monkeypatch):
+    repository = make_repository(tmp_path)
+    clock = {"now": "2026-08-01T10:01:00"}
+    monkeypatch.setattr(repository, "_now", lambda: clock["now"])
+    neighbor = {
+        "local_interface": "GE1/0/1",
+        "chassis_type": "mac",
+        "chassis_id": "00:11:22:33:44:55",
+        "neighbor_mac": "00:11:22:33:44:55",
+        "neighbor_sysname": "SW-B",
+        "neighbor_interface": "GE1/0/8",
+        "collected_at": "2026-08-01T10:00:00",
+    }
+    repository.replace_lldp_neighbors("device-1", [neighbor])
+
+    clock["now"] = "2026-08-01T10:02:00"
+    repository.replace_lldp_neighbors("device-1", [], complete_snapshot=False)
+    assert repository.list_lldp_neighbors("device-1")[0]["neighbor_present"] == 1
+
+    repository.replace_lldp_neighbors("device-1", [], complete_snapshot=True)
+    missing = repository.list_lldp_neighbors("device-1")[0]
+    assert missing["neighbor_present"] == 0
+    assert missing["neighbor_sysname"] == "SW-B"
+    assert missing["neighbor_interface"] == "GE1/0/8"
+    assert missing["last_seen_at"] == "2026-08-01T10:00:00"
+    assert missing["first_missing_at"] == "2026-08-01T10:02:00"
+
+    clock["now"] = "2026-08-01T10:03:00"
+    repository.replace_lldp_neighbors("device-1", [], complete_snapshot=True)
+    assert len(repository.list_lldp_history("device-1", "GE1/0/1")) == 1
+
+    clock["now"] = "2026-08-01T10:04:00"
+    repository.replace_lldp_neighbors(
+        "device-1", [{**neighbor, "collected_at": clock["now"]}], complete_snapshot=True
+    )
+    recovered = make_repository(tmp_path).list_lldp_neighbors("device-1")[0]
+    assert recovered["neighbor_present"] == 1
+    assert recovered["neighbor_sysname"] == "SW-B"
+    assert recovered["recovered_at"] == "2026-08-01T10:04:00"
+    assert recovered["first_missing_at"] == ""
+    assert [item["change_kind"] for item in repository.list_lldp_history("device-1", "GE1/0/1")] == [
+        "recovered", "missing"
+    ]
+
+    clock["now"] = "2026-08-01T10:05:00"
+    repository.replace_lldp_neighbors("device-1", [], complete_snapshot=True)
+    assert [item["change_kind"] for item in repository.list_lldp_history("device-1", "GE1/0/1")] == [
+        "missing", "recovered", "missing"
+    ]
 
 
 def test_replace_lldp_neighbors_matches_spaced_interface_name(tmp_path):

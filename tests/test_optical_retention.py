@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 from netconsole.core.database import Database
 from netconsole.repositories.ac_repository import AcRepository
 from netconsole.core.storage.optical_retention import (
@@ -22,7 +28,7 @@ def _optical_row(ap_uuid: str, rx: str, collected_at: str) -> dict[str, object]:
     }
 
 
-def test_optical_current_persists_every_successful_sample_and_keeps_change_history(tmp_path) -> None:
+def test_optical_current_keeps_only_previous_and_current_state(tmp_path) -> None:
     repository = AcRepository(Database(tmp_path / "devices.db"))
     repository.database.initialize()
     row = _optical_row("ap-1", "-10.00", "2026-08-01T00:00:00")
@@ -37,10 +43,15 @@ def test_optical_current_persists_every_successful_sample_and_keeps_change_histo
         ).fetchone()[0] == 1
         assert connection.execute(
             "SELECT COUNT(*) FROM optical_history WHERE ap_identity='ap-1' AND side='AP'"
-        ).fetchone()[0] == 1000
-        assert connection.execute(
-            "SELECT COUNT(*) FROM optical_history WHERE ap_identity='ap-1' AND side='AP' AND change_kind='sample'"
-        ).fetchone()[0] == 1000
+        ).fetchone()[0] == 0
+        current = connection.execute(
+            "SELECT rx_dbm, previous_state_json, previous_collected_at, last_changed_at "
+            "FROM optical_current WHERE ap_identity='ap-1' AND side='AP'"
+        ).fetchone()
+        assert current[0] == "-10"
+        assert current[2] == ""
+        assert current[3] == ""
+        assert current[1] == '{}'
 
     for index in range(11):
         repository.replace_fit_ap_optical(
@@ -50,10 +61,15 @@ def test_optical_current_persists_every_successful_sample_and_keeps_change_histo
     with repository.database.connect_readonly() as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM optical_history WHERE ap_identity='ap-1' AND side='AP'"
-        ).fetchone()[0] == 1011
-        assert connection.execute(
-            "SELECT COUNT(*) FROM optical_history WHERE ap_identity='ap-1' AND side='AP' AND change_kind='change'"
-        ).fetchone()[0] == 11
+        ).fetchone()[0] == 0
+        current = connection.execute(
+            "SELECT rx_dbm, previous_state_json, previous_collected_at, last_changed_at "
+            "FROM optical_current WHERE ap_identity='ap-1' AND side='AP'"
+        ).fetchone()
+        assert current[0] == "-20.1"
+        assert '"rx_dbm":"-19.1"' in current[1]
+        assert current[2] == "2026-08-02T00:00:09"
+        assert current[3] == "2026-08-02T00:00:10"
 
 
 def test_ap_optical_treatment_is_one_row_across_abnormal_recovery_and_recurrence(tmp_path) -> None:
@@ -132,7 +148,18 @@ def test_endpoint_readings_remain_independent_after_restart(tmp_path) -> None:
     first = _optical_row("ap-1", "-9", t1)
     repository.replace_fit_ap_optical("ac-1", [first])
     assert [row["side"] for row in repository.list_optical_current("ap-1")] == ["AP"]
-    repository.replace_fit_ap_optical("ac-1", [{**first, "neighbor_rx_power": "-18", "switch_collected_at": "2026-12-01T11:59:00"}])
+    switch_sample = {
+        **first,
+        "neighbor_rx_power": "-18",
+        "switch_collected_at": "2026-12-01T11:59:00",
+        "switch_device_id": "switch-1",
+        "switch_interface": "GE1/0/1",
+    }
+    repository.replace_fit_ap_optical("ac-1", [switch_sample])
+    switch_rows = [row for row in repository.list_optical_current("ap-1") if row["side"] == "SWITCH"]
+    assert len(switch_rows) == 1
+    assert switch_rows[0]["ap_identity"] == "switch:switch-1:gigabitethernet1/0/1"
+    assert switch_rows[0]["rx_dbm"] == "-18"
     repository.replace_fit_ap_optical("ac-1", [_optical_row("ap-1", "-7", t2)])
     repository.list_optical_current("ap-1")
     failed_at = "2026-12-01T12:02:00"
@@ -145,15 +172,35 @@ def test_endpoint_readings_remain_independent_after_restart(tmp_path) -> None:
     assert (attempt["status"], attempt["collected_at"], attempt["rx_power"]) == ("timeout", failed_at, "-7")
     rows = {r["side"]: (r["rx_dbm"], r["collected_at"]) for r in reopened.list_optical_current("ap-1")}
     assert rows == {"AP": ("-7", t2), "SWITCH": ("-18", "2026-12-01T11:59:00")}
-    with reopened.database.connect_readonly() as connection:
-        samples = {
-            row["side"]: connection.execute(
-                "SELECT COUNT(*) FROM optical_history WHERE ap_identity='ap-1' AND side=?",
-                (row["side"],),
-            ).fetchone()[0]
-            for row in reopened.list_optical_current("ap-1")
-        }
-    assert samples == {"AP": 3, "SWITCH": 1}
+    script = """
+import json, sys
+from netconsole.core.database import Database
+from netconsole.repositories.ac_repository import AcRepository
+repo = AcRepository(Database(sys.argv[1]))
+rows = repo.list_optical_current()
+print(json.dumps([{
+    'identity': row['ap_identity'], 'side': row['side'], 'rx': row['rx_dbm'],
+    'collected_at': row['collected_at'], 'endpoint_id': row['endpoint_id'],
+} for row in rows], sort_keys=True))
+"""
+    project_root = str(Path(__file__).resolve().parents[1])
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = os.pathsep.join(
+        filter(None, (project_root, environment.get("PYTHONPATH", "")))
+    )
+    output = subprocess.check_output(
+        [sys.executable, "-c", script, str(database.path)],
+        cwd=project_root,
+        env=environment,
+        text=True,
+    )
+    persisted = json.loads(output)
+    by_side = {row["side"]: row for row in persisted}
+    assert by_side["AP"]["rx"] == "-7"
+    assert by_side["AP"]["collected_at"] == t2
+    assert by_side["SWITCH"]["rx"] == "-18"
+    assert by_side["SWITCH"]["collected_at"] == "2026-12-01T11:59:00"
+    assert by_side["SWITCH"]["identity"] == "switch:switch-1:gigabitethernet1/0/1"
 
 def test_optical_projection_uses_committed_revision_across_repository_instances(tmp_path, monkeypatch) -> None:
     db = Database(tmp_path / "devices.db")
@@ -169,7 +216,13 @@ def test_optical_projection_uses_committed_revision_across_repository_instances(
     monkeypatch.setattr(db, "connect_readonly", traced_connection)
     repository = AcRepository(db)
     sample = _optical_row("ap-1", "-9", "2026-12-01T12:00:00")
-    repository.replace_fit_ap_optical("ac-1", [{**sample, "neighbor_rx_power": "-18"}])
+    repository.replace_fit_ap_optical("ac-1", [{
+        **sample,
+        "neighbor_rx_power": "-18",
+        "switch_collected_at": "2026-12-01T12:00:00",
+        "switch_device_id": "switch-1",
+        "switch_interface": "GE1/0/1",
+    }])
     initial = repository.list_optical_current("ap-1")
     initial[0]["rx_dbm"] = "caller mutation"
     assert AcRepository(db).list_optical_current("ap-1")[0]["rx_dbm"] == "-9"

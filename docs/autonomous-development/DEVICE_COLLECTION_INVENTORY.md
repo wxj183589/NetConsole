@@ -4,8 +4,8 @@
 | --- | --- | --- | --- |
 | AC 基础与 WLAN | h3c_ac_collect_service.collect_h3c_ac_info、collect_h3c_fit_ap_resources；H3C CLI profile | 版本、运行时长、AP 清单、地址、名称、SN、组、上下线、Radio、信道和功率。仓储保存 AC 与资源关系，成功后调用 ApIdentityMapService.ensure_index | WX5540H-HCL，11 条命令、2 台 FIT-AP |
 | 单 AP 详情 | collect_h3c_fit_ap_verbose，parsers/h3c/ac/wlan_ap_verbose_parser | 硬件、软件、启动版本、上线时间和当前控制器。详情缓存与稳定身份分开 | 9、10 号线重建库详情读取 |
-| AP 收光和接线 | collect_h3c_fit_ap_optical，AP CLI，fit_ap_optical_parser、fit_ap_lldp_neighbor_parser | 本端 RX/TX、端口、邻居和侧别采集时间。批量持久化使用 AcRepository.replace_fit_ap_optical | 两台 WA6320-HCL 直读 2/2 成功；一台在本轮隔离库重采后独立进程读回最新值及一条历史 sample |
-| 交换机 | H3CParser、h3c_command_profile、parsers/h3c，ZTE zxr10/vlan | 设备身份、运行时间、接口及描述、VLAN、LLDP 本端/远端、光模块身份和收发光。交换机光模块作为端点独立查询 | S6850 解析有效 RX 55、LLDP 2；本轮未完成端点实采写库读回。MAC 转发表覆盖面待补 |
+| AP 收光和接线 | collect_h3c_fit_ap_optical，AP CLI，fit_ap_optical_parser、fit_ap_lldp_neighbor_parser | 本端 RX/TX、端口、邻居和侧别采集时间。批量持久化使用 AcRepository.replace_fit_ap_optical，current 保存 current/previous 快照；既有 optical_history 保留 | 两台 WA6320-HCL 直读 2/2 成功。隔离库历史采样为旧策略证据；当前重复采集不追加 optical_history |
+| 交换机 | H3CParser、h3c_command_profile、parsers/h3c，ZTE zxr10/vlan | 设备身份、运行时间、接口及描述、VLAN、LLDP 本端/远端、光模块身份和收发光。光模块端点键为交换机稳定 UUID + 规范化物理接口 | HCL S6850 真实只读采集及隔离 SQLite 写入 55/55，独立 Python 进程重启读回 55/55，完整性/外键/重复端点检查通过。LLDP 解析 2 邻居，消失及恢复用真实 SQLite 定向用例验证；MAC 转发表覆盖面待补 |
 | SNMP | device_snmp_client、device_snmp_detect_service | 节点探测与设备能力结果，按 SNMP profile 处理 | test_device_snmp 定向测试，现场各型号节点待验 |
 | AC MESH | ac/mesh_link_resident_polling_service、mesh_link_refresh_service | 调度、原始分段、解析告警、链路与 MR 关联。按局点回放 | 轮询与刷新任务用例通过 |
 | MR 原始 MESH | parsers/mesh_log_parser、mesh_log_analysis_service | 本端与对端、Radio、信号、协商速率、计数器、窗口与趋势 | 真实压缩日志 15,002 条，两版本结果一致 |

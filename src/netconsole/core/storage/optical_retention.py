@@ -9,6 +9,7 @@ from uuid import uuid4
 from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.optical_rx_threshold import evaluate_optical_rx
 from netconsole.core.sources.ap_business_optical import evaluate_ap_business_rx
+from netconsole.utils.interface_normalize import normalize_interface_name
 
 
 OPTICAL_RETENTION_AUTHORITY = "bounded_v1"
@@ -38,7 +39,7 @@ _OPTICAL_COLUMNS = (
     "site_id", "ap_identity", "ap_uuid", "ap_name", "ap_mac", "ap_mac_normalized",
     "serial_number", "side", "switch_device_id", "switch_name", "switch_interface",
     "rx_dbm", "tx_dbm", "status", "source", "collected_at", "last_seen_at",
-    "state_json", "state_fingerprint", "payload_json", "source_revision",
+    "state_json", "state_fingerprint", "payload_json", "source_revision", "endpoint_id",
 )
 
 
@@ -124,7 +125,16 @@ def build_optical_projection(
     normalized_side = _text(side).upper()
     if normalized_side not in {"AP", "SWITCH"}:
         raise ValueError(f"unsupported optical side: {side}")
-    identity = optical_ap_identity(row)
+    switch_device_id = _text(row.get("switch_device_id") or row.get("device_uuid"))
+    switch_interface = normalize_interface_name(
+        row.get("switch_interface") or row.get("neighbor_interface") or row.get("interface_name")
+    )
+    if normalized_side == "SWITCH":
+        if not switch_device_id or not switch_interface:
+            raise ValueError("switch optical endpoint requires device UUID and physical interface")
+        identity = f"switch:{switch_device_id}:{switch_interface.casefold()}"
+    else:
+        identity = optical_ap_identity(row)
     if normalized_side == "AP":
         rx_value = _first(row, "rx_dbm", "ap_rx_power", "rx_power")
         tx_value = _first(row, "tx_dbm", "ap_tx_power", "tx_power")
@@ -139,9 +149,17 @@ def build_optical_projection(
     )
     if not has_measurement and not has_module_metadata and status not in OPTICAL_ISSUE_STATUSES:
         return None
-    collected_at = _text(_first(row, "collected_at", "optical_collected_at", "updated_at")) or now
     if normalized_side == "SWITCH":
         collected_at = _text(row.get("switch_collected_at") or row.get("switch_optical_updated_at"))
+        if not collected_at:
+            raise ValueError("switch optical endpoint requires its own collection timestamp")
+    else:
+        collected_at = _text(_first(row, "collected_at", "optical_collected_at", "updated_at")) or now
+    endpoint_id = (
+        f"switch:{switch_device_id}:{switch_interface.casefold()}"
+        if normalized_side == "SWITCH"
+        else _text(row.get("ap_uuid")) or f"mac:{normalize_mac_key(row.get('ap_mac')) or ''}"
+    )
     rx_dbm = _number_text(rx_value)
     tx_dbm = _number_text(tx_value)
     state_json = _state_json(rx_dbm, tx_dbm, status)
@@ -154,9 +172,9 @@ def build_optical_projection(
         "ap_mac_normalized": normalize_mac_key(row.get("ap_mac")) or "",
         "serial_number": _text(row.get("serial_number")),
         "side": normalized_side,
-        "switch_device_id": _text(row.get("switch_device_id") or row.get("device_uuid")),
+        "switch_device_id": switch_device_id,
         "switch_name": _text(row.get("switch_name") or row.get("neighbor_device_name") or row.get("device_name")),
-        "switch_interface": _text(row.get("switch_interface") or row.get("neighbor_interface") or row.get("interface_name")),
+        "switch_interface": switch_interface,
         "rx_dbm": rx_dbm,
         "tx_dbm": tx_dbm,
         "status": status,
@@ -167,18 +185,45 @@ def build_optical_projection(
         "state_fingerprint": _state_fingerprint(rx_dbm, tx_dbm, status),
         "payload_json": json.dumps(dict(row), ensure_ascii=False, sort_keys=True, default=_json_default, separators=(",", ":")),
         "source_revision": _text(row.get("source_revision") or row.get("collect_run_uuid")),
+        "endpoint_id": endpoint_id,
     }
 
 
 def _upsert_current(conn, projection: dict[str, Any], *, now: str) -> None:
-    fields = (*_OPTICAL_COLUMNS, "first_seen_at", "created_at", "updated_at")
-    mutable = [field for field in (*_OPTICAL_COLUMNS, "updated_at") if field not in _OPTICAL_KEYS]
+    fields = (
+        *_OPTICAL_COLUMNS,
+        "first_seen_at",
+        "created_at",
+        "updated_at",
+        "previous_state_json",
+        "previous_collected_at",
+        "last_changed_at",
+    )
+    mutable = [
+        field
+        for field in (
+            *_OPTICAL_COLUMNS,
+            "updated_at",
+            "previous_state_json",
+            "previous_collected_at",
+            "last_changed_at",
+        )
+        if field not in _OPTICAL_KEYS
+    ]
     values = [projection[field] for field in _OPTICAL_COLUMNS]
     conn.execute(
         f"INSERT INTO optical_current ({', '.join(fields)}) VALUES ({', '.join('?' for _ in fields)}) "
         "ON CONFLICT(site_id, ap_identity, side) DO UPDATE SET "
         + ", ".join(f"{field}=excluded.{field}" for field in mutable),
-        (*values, projection["collected_at"], now, now),
+        (
+            *values,
+            projection["collected_at"],
+            now,
+            now,
+            projection.get("previous_state_json", "{}"),
+            projection.get("previous_collected_at", ""),
+            projection.get("last_changed_at", ""),
+        ),
     )
 
 
@@ -208,6 +253,13 @@ def upsert_optical_current_and_history(
     now: str,
     threshold_dbm: float | None = None,
 ) -> dict[str, Any] | None:
+    side_fields = (
+        ("ap_optical_status", "status", "collection_status", "connection_status")
+        if str(side).upper() == "AP"
+        else ("switch_optical_status", "neighbor_optical_status", "neighbor_status", "collection_status", "connection_status")
+    )
+    if any(_canonical_status(row.get(field)) in OPTICAL_NO_DATA_STATUSES - {""} for field in side_fields):
+        return None
     projection = build_optical_projection(row, site_id=site_id, side=side, now=now, threshold_dbm=threshold_dbm)
     if projection is None:
         return None
@@ -221,21 +273,31 @@ def upsert_optical_current_and_history(
         tuple(projection[key] for key in _OPTICAL_KEYS),
     ).fetchone()
     if current is None:
-        _insert_history(conn, projection, previous_state_json="{}", now=now, change_kind="sample")
+        projection.update(
+            previous_state_json="{}",
+            previous_collected_at="",
+            last_changed_at="",
+        )
         _upsert_current(conn, projection, now=now)
         return projection
     current_data = dict(current)
+    if projection["collected_at"] < str(current_data.get("collected_at") or ""):
+        return {**current_data, "stale_observation": True}
     if str(current_data.get("state_fingerprint") or "") == projection["state_fingerprint"]:
-        _insert_history(
-            conn,
-            projection,
-            previous_state_json=str(current_data.get("state_json") or "{}"),
-            now=now,
-            change_kind="sample",
+        conn.execute(
+            "UPDATE optical_current SET collected_at=?, last_seen_at=?, updated_at=? "
+            "WHERE site_id=? AND ap_identity=? AND side=?",
+            (
+                projection["collected_at"], projection["collected_at"], now,
+                *tuple(projection[key] for key in _OPTICAL_KEYS),
+            ),
         )
-        _upsert_current(conn, projection, now=now)
-        return {**current_data, **projection, "last_seen_at": projection["collected_at"]}
-    _insert_history(conn, projection, previous_state_json=str(current_data.get("state_json") or "{}"), now=now)
+        return {**current_data, "collected_at": projection["collected_at"], "last_seen_at": projection["collected_at"]}
+    projection.update(
+        previous_state_json=str(current_data.get("state_json") or "{}"),
+        previous_collected_at=str(current_data.get("collected_at") or ""),
+        last_changed_at=projection["collected_at"],
+    )
     _upsert_current(conn, projection, now=now)
     return {**current_data, **projection, "last_seen_at": projection["collected_at"]}
 

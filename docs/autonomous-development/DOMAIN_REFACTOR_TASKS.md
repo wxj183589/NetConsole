@@ -94,3 +94,16 @@
 AcRepository.replace_fit_ap_optical 对成功采样在同一个 SQLite 事务更新端点光衰最新值及历史事实。新旧值相同时仍记录采集样本，保留原始时间。端点侧别仍分别提交；失败结果不覆盖有效测量。历史表的本轮代码已移除自动十条裁剪。定向验证在 1,000 次重复读数和 11 次值变化后分别保留 1,000 条 sample 与 11 条 change。test_optical_retention.py、test_fit_ap_optical_partial_success.py 共 10 项通过，Ruff 通过。
 
 本轮补齐交换机侧光衰历史：首次成功采样和后续每次端点采样均在设备事实事务内追加历史，重复读数记 sample，变化记 change，移除交换机光衰 Recent10 清理。历史分页计数不再把 10 当作总数上限，LLDP 仍保持原有 Recent10 策略。`test_device_fact_repository.py`、`test_engineering_recent10_retention.py`、`test_optical_retention.py`、`test_fit_ap_optical_partial_success.py` 共 43 项通过。`test_ac_management.py -k fit_ap_optical` 18 项通过，Ruff 和 Python 编译通过。真实交换机端点入库读回仍未验证。
+
+## 2026-12-08 最终光衰快照与交换机采集闭环
+
+以下结果覆盖本文件较早记录的“每次成功采样追加光衰历史”策略。旧 AP/交换机光衰历史保留，但新采集只更新每端点的 current/previous 快照；相同读数只更新时间，变化滚动上一状态，失败保留有效读数。交换机身份使用稳定设备 UUID + 规范化物理接口。
+
+| 工作项 | 状态 | 本轮证据 |
+| --- | --- | --- |
+| HCL 交换机真实光衰采集、SQLite 写入和独立进程读回 | PASS（隔离库） | S6850 真实只读 CLI 55 个有效 RX；隔离库重开后 55/55 端点的 RX、TX、接口和采集时间一致。SQLite integrity `ok`、外键违规 0、重复端点 0。证据 `test-data/NetConsole/v124-synthetic-design/hcl-switch-optical-write.json` 与 `hcl-switch-optical-restart-readback.json`。 |
+| 光衰双快照、重复值、变化、失败保值、乱序及 AP/SWITCH 隔离 | PASS（定向 SQLite 测试） | `tests/test_optical_retention.py`、`tests/test_device_fact_repository.py`。 |
+| LLDP 保留最后邻居、完整采集确认消失、重复消失抑制、恢复和再消失 | PASS（定向 SQLite 测试） | `test_complete_lldp_snapshot_records_missing_and_recovery_without_erasing_last_neighbor`；当前 LLDP Electron 故障处理闭环未验收。 |
+| 当前分支其他采集协议兼容 | PARTIAL | HCL 覆盖单台 S6850 和模拟 AC；不同设备型号、Comware V5 与真实无人值守综合事件仍待验。 |
+
+本轮没有触碰生产数据根、正式数据切换、版本号或发布包。正式部署与 1.5.24 总发布门禁仍按其独立清单保持未完成状态。

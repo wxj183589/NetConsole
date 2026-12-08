@@ -33,7 +33,7 @@ from netconsole.core.sqlite_utils import (
 from netconsole.models.device_address import InvalidDeviceAddressError, normalize_ip_address
 
 
-CURRENT_SCHEMA_VERSION = "2026.12.04.device_deletion_policy_v1"
+CURRENT_SCHEMA_VERSION = "2026.12.08.optical_lldp_snapshots_v1"
 
 DEVICE_CLASSIFICATION_COLUMNS = (
     "project_phase",
@@ -639,7 +639,9 @@ CREATE TABLE IF NOT EXISTS device_optical_modules (
     first_seen_at TEXT NOT NULL DEFAULT '',
     last_seen_at TEXT NOT NULL DEFAULT '',
     changed_at TEXT,
-    source_revision TEXT NOT NULL DEFAULT ''
+    source_revision TEXT NOT NULL DEFAULT '',
+    previous_state_json TEXT NOT NULL DEFAULT '{}',
+    previous_collected_at TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -675,7 +677,13 @@ CREATE TABLE IF NOT EXISTS device_lldp_neighbors (
     first_seen_at TEXT NOT NULL DEFAULT '',
     last_seen_at TEXT NOT NULL DEFAULT '',
     changed_at TEXT,
-    source_revision TEXT NOT NULL DEFAULT ''
+    source_revision TEXT NOT NULL DEFAULT '',
+    previous_state_json TEXT NOT NULL DEFAULT '{}',
+    previous_collected_at TEXT NOT NULL DEFAULT '',
+    neighbor_present INTEGER NOT NULL DEFAULT 1,
+    last_poll_at TEXT NOT NULL DEFAULT '',
+    first_missing_at TEXT NOT NULL DEFAULT '',
+    recovered_at TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -1794,6 +1802,10 @@ CREATE TABLE IF NOT EXISTS optical_current (
     first_seen_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT '',
+    previous_state_json TEXT NOT NULL DEFAULT '{}',
+    previous_collected_at TEXT NOT NULL DEFAULT '',
+    last_changed_at TEXT NOT NULL DEFAULT '',
+    endpoint_id TEXT NOT NULL DEFAULT '',
     UNIQUE(site_id, ap_identity, side),
     CHECK (side IN ('AP', 'SWITCH'))
 );
@@ -3115,6 +3127,33 @@ class Database:
             for column, definition in interface_retention_columns.items():
                 if self._table_exists(conn, table) and not self._column_exists(conn, table, column):
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        optical_snapshot_columns = {
+            "previous_state_json": "TEXT NOT NULL DEFAULT '{}'",
+            "previous_collected_at": "TEXT NOT NULL DEFAULT ''",
+        }
+        for table in ("device_optical_modules",):
+            for column, definition in optical_snapshot_columns.items():
+                if self._table_exists(conn, table) and not self._column_exists(conn, table, column):
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        lldp_snapshot_columns = {
+            **optical_snapshot_columns,
+            "neighbor_present": "INTEGER NOT NULL DEFAULT 1",
+            "last_poll_at": "TEXT NOT NULL DEFAULT ''",
+            "first_missing_at": "TEXT NOT NULL DEFAULT ''",
+            "recovered_at": "TEXT NOT NULL DEFAULT ''",
+        }
+        for column, definition in lldp_snapshot_columns.items():
+            if self._table_exists(conn, "device_lldp_neighbors") and not self._column_exists(conn, "device_lldp_neighbors", column):
+                conn.execute(f"ALTER TABLE device_lldp_neighbors ADD COLUMN {column} {definition}")
+        optical_current_columns = {
+            "previous_state_json": "TEXT NOT NULL DEFAULT '{}'",
+            "previous_collected_at": "TEXT NOT NULL DEFAULT ''",
+            "last_changed_at": "TEXT NOT NULL DEFAULT ''",
+            "endpoint_id": "TEXT NOT NULL DEFAULT ''",
+        }
+        for column, definition in optical_current_columns.items():
+            if self._table_exists(conn, "optical_current") and not self._column_exists(conn, "optical_current", column):
+                conn.execute(f"ALTER TABLE optical_current ADD COLUMN {column} {definition}")
         for table in ("device_lldp_neighbors_history", "device_optical_modules_history"):
             for column, definition in interface_retention_columns.items():
                 if self._table_exists(conn, table) and not self._column_exists(conn, table, column):

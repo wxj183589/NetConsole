@@ -19,6 +19,7 @@ from netconsole.core.storage.interface_retention import (
 )
 from netconsole.core.storage.optical_read_cache import committed_optical_rows
 from netconsole.core.storage.device_state_retention import (
+    mark_device_lldp_neighbor_missing,
     upsert_device_lldp_current_and_history,
     upsert_device_optical_current_and_history,
 )
@@ -523,13 +524,12 @@ class DeviceFactRepository:
 
     def replace_optical_modules(self, device_uuid: str, modules: list[dict[str, object | None]]) -> None:
         if not modules:
-            raise ValueError("光模块快照为空，保留上一份有效数据")
+            return
         if any(not str(item.get("interface_name") or "").strip() for item in modules):
             raise ValueError("光模块快照包含空接口名，保留上一份有效数据")
         now = self._now()
         with self.database.connect() as conn:
             site_id = self.database.path.parent.parent.name or self.database.path.parent.name
-            current_names: list[str] = []
             for item in modules:
                 if is_zte_optical_record(item):
                     item = normalize_zte_optical_record(item)
@@ -537,16 +537,9 @@ class DeviceFactRepository:
                 self._preserve_optical_module_presence(payload, item)
                 payload["collected_at"] = payload.get("collected_at") or now
                 payload["updated_at"] = payload.get("updated_at") or now
-                current_names.append(str(payload["interface_name"]))
                 upsert_device_optical_current_and_history(
                     conn, payload, site_id=site_id, now=now
                 )
-            placeholders = ", ".join("?" for _ in current_names)
-            conn.execute(
-                f"DELETE FROM device_optical_modules WHERE device_uuid=? "
-                f"AND interface_name NOT IN ({placeholders})",
-                [device_uuid, *current_names],
-            )
             conn.commit()
 
     def list_optical_modules(self, device_uuid: str) -> list[dict[str, object | None]]:
@@ -713,6 +706,7 @@ class DeviceFactRepository:
                 site_id=site_id,
                 now=str(payload["collected_at"]),
                 preserve_current=preserve_current,
+                append_history=True,
             )
             conn.commit()
 
@@ -722,71 +716,35 @@ class DeviceFactRepository:
         neighbors: list[dict[str, object | None]],
         *,
         preserve_existing: bool = True,
+        complete_snapshot: bool | None = None,
     ) -> None:
+        if complete_snapshot is None:
+            complete_snapshot = False
         now = self._now()
         with self.database.connect() as conn:
             existing_rows = conn.execute(
                 "SELECT * FROM device_lldp_neighbors WHERE device_uuid = ?",
                 (device_uuid,),
             ).fetchall()
-            merged: dict[str, dict[str, object | None]] = {}
-            passthrough: list[dict[str, object | None]] = []
-            if preserve_existing:
-                for row in existing_rows:
-                    item = dict(row)
-                    key = _lldp_neighbor_key(item, include_neighbor=False)
-                    if key:
-                        merged[key] = item
-                    else:
-                        passthrough.append(item)
             current_payloads: list[dict[str, object | None]] = []
             for item in neighbors:
                 payload = self._payload(LLDP_FIELDS, {**item, "device_uuid": device_uuid})
                 payload["collected_at"] = payload.get("collected_at") or now
                 payload["updated_at"] = payload.get("updated_at") or now
-                key = _lldp_neighbor_key(
-                    payload,
-                    include_neighbor=not preserve_existing,
-                )
-                if key:
-                    merged[key] = payload
-                else:
-                    passthrough.append(payload)
                 current_payloads.append(payload)
-            if not preserve_existing:
-                observed_interfaces = {
-                    normalize_interface_name(payload.get("local_interface")).casefold()
-                    for payload in current_payloads
-                }
-                for row in existing_rows:
-                    previous = dict(row)
-                    local_interface = normalize_interface_name(
-                        previous.get("local_interface")
-                    )
-                    if not local_interface or local_interface.casefold() in observed_interfaces:
-                        continue
-                    missing = self._payload(
-                        LLDP_FIELDS,
-                        {
-                            "device_uuid": device_uuid,
-                            "local_interface": previous.get("local_interface"),
-                            "collected_at": now,
-                            "updated_at": now,
-                        },
-                    )
-                    current_payloads.append(missing)
             site_id = self.database.path.parent.parent.name or self.database.path.parent.name
-            rows_to_upsert = (
-                current_payloads
-                if not preserve_existing
-                else [*merged.values(), *passthrough]
-            )
             local_counts: dict[str, int] = {}
-            for payload in rows_to_upsert:
+            for payload in current_payloads:
                 local_key = normalize_interface_name(payload.get("local_interface")).casefold()
                 if local_key:
                     local_counts[local_key] = local_counts.get(local_key, 0) + 1
-            for payload in rows_to_upsert:
+            observed: set[tuple[str, str]] = set()
+            for payload in current_payloads:
+                chassis_type = str(payload.get("chassis_type") or "").strip().casefold()
+                chassis_id = str(payload.get("chassis_id") or payload.get("neighbor_mac") or "").strip().casefold()
+                local = normalize_interface_name(payload.get("local_interface")).casefold()
+                if local and chassis_id:
+                    observed.add((local, f"{chassis_type}:{chassis_id}"))
                 upsert_device_lldp_current_and_history(
                     conn,
                     payload,
@@ -798,6 +756,20 @@ class DeviceFactRepository:
                     )
                     == 1,
                 )
+            if complete_snapshot:
+                for row in existing_rows:
+                    previous = dict(row)
+                    local = normalize_interface_name(previous.get("local_interface")).casefold()
+                    chassis_type = str(previous.get("chassis_type") or "").strip().casefold()
+                    chassis_id = str(previous.get("chassis_id") or previous.get("neighbor_mac") or "").strip().casefold()
+                    if not local or not chassis_id or (local, f"{chassis_type}:{chassis_id}") in observed:
+                        continue
+                    mark_device_lldp_neighbor_missing(
+                        conn,
+                        previous,
+                        site_id=site_id,
+                        now=now,
+                    )
             conn.commit()
 
     def list_lldp_neighbors(self, device_uuid: str) -> list[dict[str, object | None]]:

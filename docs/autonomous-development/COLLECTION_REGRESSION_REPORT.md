@@ -6,15 +6,17 @@
 | AC MESH 驻留/任务、可靠 Syslog、心跳恢复 | PASS | 六组定向测试 110 项，详情见 UNATTENDED_COLLECTION_ACCEPTANCE.md |
 | HCL AP 管理 | PASS | AC 返回 2 台 FIT-AP，实验 AC 接受远程控制台命令，两台 AP 随后均返回 success |
 | AP 收光最新值 | PASS（隔离库） | 独立进程重新打开 SQLite，读出两个 AP 侧最新值。侧别 AP，源 ap_optical_diag，RX 20 |
-| AP 历史 | PASS（隔离 HCL 库，单端点重采） | 重采一台 WA6320 后从独立 Python 进程重开 SQLite，读回 `optical_current` 的 AP 侧最新值及 1 条 `optical_history` sample；`AcRepository.list_fit_ap_optical_history()` 返回同一记录。另一台 AP 未在本轮重采 |
-| 交换机收光 | PARTIAL（采集解析） | S6850 共 55 个有效 RX、两个 LLDP 邻居。尚未对交换机光模块端点执行本轮 SQLite 写入与重启读回 |
+| AP 光衰旧历史 | 历史证据（旧策略） | 旧策略期间隔离运行曾写入 1 条 sample。当前策略不再为重复采样追加 `optical_history`，既有历史保留 |
+| 交换机收光 | PASS（隔离 HCL SQLite 闭环） | H3C S6850 真实只读 CLI 采集 55 个有效 RX，55 个端点写入隔离 SQLite。独立 Python 进程重开后 55/55 RX、TX、接口及采集时间一致，完整性 `ok`、外键违规 0、重复端点 0、原始 CLI 证据存在 |
 
 原始命令 profile、parsers 和 adapters/h3c 与 8ba3edc3 比较无 diff。AC 编排服务的相关差异为按源版本更新身份索引，以及传递交换机端点 ID 和真实采集时间。实验配置操作仅作用于已识别的 HCL AC。
 
 九站候选及 689 个 SQLite 库校验通过。生产部署仍受端到端验收约束。
 
-## 2026-12-08 光衰采样历史修正
+## 2026-12-08 光衰与 LLDP 双快照模型收口
 
-本轮按补充要求修正历史语义：每个有效 AP 或交换机端点采样均在同一事务插入 optical_history，当前读投影同时 UPSERT。首次有效采样也入历史。重复值以 change_kind=sample 保留，值变化为 change_kind=change。成功和失败仍分开处理，失败不写有效采样且保留上一有效端点值。已移除自动截断最新 10 条的路径。当前策略保留已提交历史，归档或清理需独立审批和备份方案，不能由瘦身任务隐式执行。
+本节按本轮最终模型覆盖上文历史采样策略。AP 与交换机每个独立端点只保留 `current` 和 `previous` 两个有效状态快照。相同读数仅更新时间，不新增光衰历史；值改变时将原当前值转入 previous。失败采集保留有效快照，不推进成功采集时间。旧 `optical_history` 数据保留为兼容及迁移数据，本轮不删除。交换机端点键使用交换机稳定设备 UUID 与规范化物理接口，且只能按该侧真实采集时间和 RX 写入。
 
-真实 HCL 完整 AC 光衰采集对两台 WA6320 返回 2/2 成功，采集运行标识 b86baadb-4346-4a5b-a74e-8a6b8d8ff924。后续隔离库重采仅对一台 AP 完成历史事务、进程重启读回。光衰读取来自 FIT-AP 直连端，交换机光衰未混入。双侧历史均已通过仓储定向测试，交换机端点实采入库读回仍 NOT VERIFIED。
+修正了 `list_optical_current(ap_uuid)` 仅按 `ap_identity` 过滤的读回缺陷。交换机端点有独立 `ap_identity`，但仍带有关联 AP 的 UUID，因此查询现在按 `ap_identity OR ap_uuid` 取回，且限定当前局点。交换机侧采样不创建 AP 光衰处置投影。真实交换机端点键为交换机稳定 UUID `6e1fabb7-ca40-439d-a640-79de85858413` 加规范化物理接口，原始 CLI、采集摘要和独立进程读回证据位于 `test-data/NetConsole/v124-synthetic-design/hcl-switch-optical-*`。本轮采集摘要 SHA-256 `6c4502791ce086ed716dff3083d1e10ee0d9fc8721e55e74eb0a14ea3ba8f502`，原始 CLI SHA-256 `9540852dc2c2f5790efe89cde432097fc525c3c60866e7f323fa62bfc11f7501`，读回记录 SHA-256 `ca6105d1f2c26a294a31aaa6af0b1ad588893e8ac7c0af72ae5f21d4c074ff64`。
+
+本轮定向结果：`tests/test_optical_retention.py` 与 `tests/test_device_fact_repository.py` 共 38 项通过。Ruff 对本轮修改文件通过。HCL 真实交换机读回记录 `hcl-switch-optical-restart-readback.json` 确认 55/55 端点一致。交换机 LLDP 的完整发现、消失及恢复由真实 SQLite 定向用例验证，HCL 本轮只读采到的两个邻居未写入此光衰采集数据库，设备态 LLDP 故障处理 UI 和操作闭环仍未验收。未验证不同 H3C 型号/Comware V5 的协议覆盖。本轮未访问生产数据根。

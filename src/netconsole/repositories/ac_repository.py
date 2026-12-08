@@ -1964,6 +1964,8 @@ class AcRepository:
                     **payload,
                     "switch_collected_at": row.get("switch_collected_at"),
                     "switch_device_id": row.get("switch_device_id"),
+                    "switch_interface": row.get("switch_interface"),
+                    "switch_rx_power": row.get("switch_rx_power") or row.get("neighbor_rx_power"),
                 })
                 key = _fit_ap_optical_merge_key(payload)
                 current = merged.get(key) if key else None
@@ -2183,8 +2185,8 @@ class AcRepository:
             clauses = ["site_id = ?"]
             params: list[object] = [self.site_id]
             if ap_uuid:
-                clauses.append("ap_identity = ?")
-                params.append(str(ap_uuid))
+                clauses.append("(ap_identity = ? OR ap_uuid = ?)")
+                params.extend([str(ap_uuid), str(ap_uuid)])
             elif ap_name:
                 clauses.append("ap_name = ?")
                 params.append(str(ap_name))
@@ -2207,8 +2209,8 @@ class AcRepository:
             clauses = ["site_id = ?"]
             params: list[object] = [self.site_id]
             if ap_uuid:
-                clauses.append("ap_identity = ?")
-                params.append(str(ap_uuid))
+                clauses.append("(ap_identity = ? OR ap_uuid = ?)")
+                params.extend([str(ap_uuid), str(ap_uuid)])
             def load() -> list[dict[str, object | None]]:
                 rows = conn.execute(
                     "SELECT * FROM optical_current WHERE " + " AND ".join(clauses)
@@ -3394,7 +3396,14 @@ class AcRepository:
         if not ap_uuid:
             return
         now = self._now()
-        for side in ("AP", "SWITCH"):
+        sides = ["AP"]
+        switch_rx = payload.get("switch_rx_power") or payload.get("neighbor_rx_power")
+        switch_collected_at = payload.get("switch_collected_at") or payload.get("switch_optical_updated_at")
+        switch_device_id = payload.get("switch_device_id")
+        switch_interface = payload.get("switch_interface") or payload.get("neighbor_interface")
+        if switch_rx not in (None, "") and switch_collected_at and switch_device_id and switch_interface:
+            sides.append("SWITCH")
+        for side in sides:
             projection = upsert_optical_current_and_history(
                 conn,
                 payload,
@@ -3403,7 +3412,7 @@ class AcRepository:
                 now=now,
                 threshold_dbm=threshold_dbm,
             )
-            if projection is not None:
+            if side == "AP" and projection is not None and not projection.get("stale_observation"):
                 update_ap_optical_treatment(
                     conn,
                     site_id=self.site_id,
