@@ -198,14 +198,26 @@ class RailInfrastructureApplicationService:
 
     def ap_runtime_snapshot(self, site_id: str, macs: list[str]):
         site = self.site_id(site_id)
+        return self.runtime_context(site).lookup(macs)
+
+    def runtime_context(self, site: str) -> ApRuntimeContextService:
         with self._runtime_lock:
             service = self._runtime_contexts.get(site)
             if service is None:
                 database = self._organization_repository(site).database
                 identity = ApIdentityMapService(database)
-                service = ApRuntimeContextService(identity, partial(load_site_contexts, identity))
+                service = ApRuntimeContextService(
+                    identity, partial(load_site_contexts, identity),
+                    resolve=partial(identity.resolve_current_ap_macs, ap_role="trackside"),
+                )
                 self._runtime_contexts[site] = service
-        return service.lookup(macs)
+        return service
+
+    def close_runtime_contexts(self) -> None:
+        with self._runtime_lock:
+            for service in self._runtime_contexts.values():
+                service.close()
+            self._runtime_contexts.clear()
     def site_id(self, supplied: str) -> str:
         site = validate_site_name(supplied or self.base_query.current_site_id())
         return self.resolve_site(site) if self.resolve_site is not None else site

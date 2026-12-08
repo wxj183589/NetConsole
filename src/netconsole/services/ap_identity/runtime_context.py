@@ -34,12 +34,15 @@ class ApRuntimeSnapshot:
 
 
 class ApRuntimeContextService:
-    def __init__(self, identity, load_contexts):
+    def __init__(self, identity, load_contexts, *, resolve=None, max_entries: int = 8192):
         self.identity = identity
         self._load_contexts = load_contexts
+        self._resolve = resolve or identity.resolve_peer_macs
+        self._max_entries = max_entries
+        self._closed = False
         self._condition = Condition()
         self._snapshot = ApRuntimeSnapshot(0, "loading", MappingProxyType({}))
-        self._requested: set[str] = set()
+        self._requested: dict[str, None] = {}
         self._pending: set[str] = set()
         self._loading: set[str] = set()
         self._epoch = 0
@@ -49,11 +52,17 @@ class ApRuntimeContextService:
     def lookup(self, macs) -> ApRuntimeSnapshot:
         keys = {key for value in macs if (key := normalize_mac_key(value))}
         with self._condition:
-            self._requested.update(keys)
+            for key in sorted(keys):
+                self._requested.pop(key, None)
+                self._requested[key] = None
+            while len(self._requested) > self._max_entries:
+                expired = next(iter(self._requested))
+                del self._requested[expired]
+                self._pending.discard(expired)
             if keys and monotonic() >= self._next_refresh_at:
                 self._pending.update(self._requested)
                 self._next_refresh_at = monotonic() + 5.0
-            self._pending.update(keys.difference(self._snapshot.contexts, self._loading))
+            self._pending.update(keys.intersection(self._requested).difference(self._snapshot.contexts, self._loading))
             self._schedule()
             snapshot = self._snapshot
             missing = keys.difference(snapshot.contexts)
@@ -69,8 +78,14 @@ class ApRuntimeContextService:
             self._pending.update(self._requested)
             self._schedule()
 
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._pending.clear()
+            self._condition.notify_all()
+
     def _schedule(self) -> None:
-        if self._pending and self._worker is None:
+        if not self._closed and self._pending and self._worker is None:
             self._worker = Thread(target=self._load, daemon=True, name="ap-runtime-context")
             self._worker.start()
 
@@ -78,14 +93,14 @@ class ApRuntimeContextService:
         while True:
             with self._condition:
                 self._condition.wait(timeout=0.025)
-                if not self._pending:
+                if self._closed or not self._pending:
                     self._worker = None
                     return
                 keys, self._pending = sorted(self._pending), set()
                 self._loading = set(keys)
                 epoch = self._epoch
             try:
-                matches = self.identity.resolve_peer_macs(keys)
+                matches = self._resolve(keys)
                 contexts = self._load_contexts(matches)
                 if self.identity.revision_state().revision != matches.revision:
                     with self._condition:
@@ -100,13 +115,16 @@ class ApRuntimeContextService:
                 return
             with self._condition:
                 self._loading.clear()
-                if self._epoch != epoch:
+                if self._closed or self._epoch != epoch:
                     continue
                 previous = self._snapshot
                 retained = previous.contexts if previous.revision == matches.revision else {}
                 self._snapshot = ApRuntimeSnapshot(
                     matches.revision, matches.index_status,
-                    MappingProxyType({**retained, **contexts}),
+                    MappingProxyType({
+                        key: value for key, value in {**retained, **contexts}.items()
+                        if key in self._requested
+                    }),
                 )
 
 

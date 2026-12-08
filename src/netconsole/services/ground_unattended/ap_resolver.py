@@ -291,6 +291,13 @@ class GroundApDisplayResolver:
         )
         if not compact_keys:
             return {}
+        runtime = getattr(self.query_service, "runtime_context", None)
+        if runtime is not None:
+            snapshot = runtime.lookup(compact_keys)
+            self._identity_revision = snapshot.revision
+            if snapshot.status == "stale":
+                return _unavailable_matches(compact_keys, identity_revision=snapshot.revision)
+            return {key: context.identity for key, context in snapshot.contexts.items()}
         with self._lock:
             self._refresh_revision_if_due()
             missing = [key for key in compact_keys if key not in self._matches]
@@ -337,7 +344,8 @@ class GroundApDisplayResolver:
             )
 
     def _refresh_revision_if_due(self, *, force: bool = False) -> None:
-        if self.query_service is None or self._identity_revision is None:
+        if (getattr(self.query_service, "runtime_context", None) is not None
+                or self.query_service is None or self._identity_revision is None):
             return
         now = self._monotonic()
         if not force and (

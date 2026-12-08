@@ -639,6 +639,7 @@ def create_app(
         ap_identity_query = ApIdentityQueryService(
             Database(paths.site_db_path(target_site_name))
         )
+        ap_identity_query.runtime_context = app.state.rail_infrastructure_application_service.runtime_context(target_site_name)
         supervisor: GroundUnattendedSupervisor | None = None
         try:
             site_database = Database(paths.site_db_path(target_site_name))
@@ -1072,6 +1073,7 @@ def create_app(
                     lambda: asyncio.to_thread(app.state.local_network_services.close),
                 ),
                 shutdown_component("device_exports", device_management_service.stop_exports),
+                shutdown_component("ap_runtime_context", app.state.rail_infrastructure_application_service.close_runtime_contexts),
                 shutdown_component(
                     "web_exports",
                     lambda: asyncio.to_thread(web_export_adapter.shutdown),
@@ -1101,6 +1103,7 @@ def create_app(
                     "terminal_sftp",
                     "local_network_services",
                     "device_exports",
+                    "ap_runtime_context",
                     "web_exports",
                     "local_process",
                     "ac_mesh_link",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 from netconsole.core.database import Database
 from netconsole.models.ap_identity_index import (
@@ -13,6 +14,10 @@ from netconsole.repositories.ap_identity_repository import ApIdentityRepository
 from netconsole.services.ap_topology import AP_TOPOLOGY_PROJECTION_VERSION
 from netconsole.services.ap_identity.index_builder import build_ap_identity_index
 from netconsole.services.ap_identity.normalizers import format_mac, normalize_mac_key
+
+
+if TYPE_CHECKING:
+    from netconsole.services.ap_identity.runtime_context import ApRuntimeContextService
 
 
 _EXACT_ALIAS_ORDER = (
@@ -37,6 +42,7 @@ class ApIdentityMapService:
         site_id: str = "current",
     ) -> None:
         self.repository = ApIdentityRepository(database)
+        self.runtime_context: ApRuntimeContextService | None = None
         self.site_id = str(site_id or "current")
         self._health_cache: tuple[dict[str, object] | None, int] | None = None
         self._health_pinned = False
