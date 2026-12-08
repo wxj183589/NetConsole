@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -53,6 +54,13 @@ class MeshCatalogRepository:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM mr_profiles ORDER BY display_name COLLATE NOCASE").fetchall()
         return [self._row_to_profile(row) for row in rows]
+
+    @classmethod
+    def list_profiles_readonly(cls, path: Path) -> list[MeshMrProfile]:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT * FROM mr_profiles ORDER BY display_name COLLATE NOCASE").fetchall()
+        return [cls._row_to_profile(row) for row in rows]
 
     def get_profile(self, mr_id: str) -> MeshMrProfile | None:
         with self._connect() as conn:
@@ -637,7 +645,8 @@ class MeshCatalogRepository:
             profile.notes,
         )
 
-    def _row_to_profile(self, row: sqlite3.Row) -> MeshMrProfile:
+    @staticmethod
+    def _row_to_profile(row: sqlite3.Row) -> MeshMrProfile:
         return MeshMrProfile(
             mr_id=row["mr_id"],
             display_name=row["display_name"],

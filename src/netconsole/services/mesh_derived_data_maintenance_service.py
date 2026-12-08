@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -115,7 +116,7 @@ class MeshDerivedDataMaintenanceService:
         selected = None if profile_ids is None else {str(value) for value in profile_ids if str(value)}
         entries: list[MeshDerivedProfileInspection] = []
         catalog_path = self.paths.mesh_catalog_path(site)
-        profiles = MeshCatalogRepository(catalog_path).list_profiles() if catalog_path.is_file() else []
+        profiles = MeshCatalogRepository.list_profiles_readonly(catalog_path) if catalog_path.is_file() else []
         for profile in profiles:
             if selected is not None and profile.mr_id not in selected:
                 continue
@@ -205,12 +206,34 @@ class MeshDerivedDataMaintenanceService:
             recoverable=bool(inspection["recoverable"]),
         )
 
+    def is_verified_empty_index(self, site_id: str, folder: str) -> bool:
+        index = self.paths.mesh_mr_db_path(site_id, folder)
+        parsed = self.paths.mesh_mr_parsed_dir(site_id, folder)
+        try:
+            if parsed.exists() and any(parsed.iterdir()):
+                return False
+            wal = index.with_name(index.name + "-wal")
+            if wal.exists() and wal.stat().st_size:
+                return False
+            with closing(sqlite3.connect(index.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "source_files" not in tables or conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    return False
+                for table in tables - {"schema_meta", "meta", "sqlite_sequence"}:
+                    quoted = '"' + table.replace('"', '""') + '"'
+                    if conn.execute(f"SELECT 1 FROM {quoted} LIMIT 1").fetchone():
+                        return False
+                return True
+        except (sqlite3.Error, OSError):
+            return False
+
     def repair(
         self,
         site_id: str,
         *,
         profile_ids: Iterable[str] | None = None,
         include_missing: bool = False,
+        recover_empty_index: bool = False,
         progress: ProgressCallback | None = None,
         should_cancel: CancelCallback | None = None,
         before_mutation: Callable[[str], None] | None = None,
@@ -229,6 +252,17 @@ class MeshDerivedDataMaintenanceService:
                 dict(item)
                 for item in inspection["profiles"]
                 if item.get("status") == "missing" and int(item.get("raw_file_count") or 0) > 0
+            )
+        if recover_empty_index:
+            if not normalized_profile_ids:
+                raise ValueError("Empty-index recovery requires explicit MR profiles")
+            entries.extend(
+                dict(item)
+                for item in inspection["profiles"]
+                if item.get("status") == "compatible"
+                and not item.get("registered_source_count")
+                and int(item.get("raw_file_count") or 0) > 0
+                and self.is_verified_empty_index(site_id, str(item["safe_folder_name"]))
             )
         if not entries:
             self._set_journal_stage(site_id, "ready")
@@ -259,7 +293,9 @@ class MeshDerivedDataMaintenanceService:
                 for source in registered_sources
                 if isinstance((raw_path := source.get("raw_path")), Path)
             ]
-            if include_missing and entry.get("status") == "missing":
+            if (include_missing and entry.get("status") == "missing") or (
+                recover_empty_index and entry.get("status") == "compatible"
+            ):
                 registered_raw_files = self._raw_files(profile_root)
 
             if before_mutation is not None:

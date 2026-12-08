@@ -48,9 +48,12 @@ class MeshRebuildEntry:
     plan_digest: str = ""
 
 
-def build_plan(paths: PathResolver, site_name: str, mr_ids: set[str] | None = None) -> list[MeshRebuildEntry]:
+def build_plan(paths: PathResolver, site_name: str, mr_ids: set[str] | None = None, *,
+               recover_empty_index: bool = False) -> list[MeshRebuildEntry]:
     """开发/运维 dry-run 包装；实际兼容检查由维护服务负责。"""
 
+    if recover_empty_index and not mr_ids:
+        raise ValueError("Empty-index recovery requires explicit MR profiles")
     scope = resolve_mesh_production_scope(paths, site_name)
     site_directory_name = scope.directory_name
     _preflight_catalog_profiles(paths, scope, mr_ids)
@@ -63,15 +66,21 @@ def build_plan(paths: PathResolver, site_name: str, mr_ids: set[str] | None = No
         raw_root = paths.mesh_mr_raw_dir(site_directory_name, safe_folder_name).resolve()
         raw_files = maintenance._raw_files(raw_root)
         status = str(profile["status"])
+        detail = str(profile.get("detail") or "")
         if status == "compatible":
             action = "current"
+            if recover_empty_index and not profile["registered_source_count"] and raw_files:
+                if maintenance.is_verified_empty_index(site_directory_name, safe_folder_name):
+                    action = "recover_empty_index"
+                else:
+                    action = "blocked"
+                    detail = "未能确认索引和解析目录均为空，保留现有数据"
         elif status == "blocked":
             action = "blocked"
         elif status in {"incompatible", "missing"}:
             action = "rebuild" if raw_files else "blocked"
         else:
             action = "blocked"
-        detail = str(profile.get("detail") or "")
         if action == "blocked" and not detail:
             detail = "没有可用于重建的原始 MESH 日志"
         index_path = paths.mesh_mr_db_path(site_directory_name, safe_folder_name).resolve()
@@ -125,7 +134,7 @@ def apply_plan(
     if blocked:
         raise RuntimeError(f"存在 {len(blocked)} 个无法从 raw 重建的 MR")
     maintenance = MeshDerivedDataMaintenanceService(paths)
-    rebuild_ids = [entry.mr_id for entry in entries if entry.action == "rebuild"]
+    rebuild_ids = [entry.mr_id for entry in entries if entry.action in {"rebuild", "recover_empty_index"}]
     if rebuild_ids:
         with mesh_operation_lock(
             paths,
@@ -137,10 +146,12 @@ def apply_plan(
                 scope.directory_name,
                 profile_ids=rebuild_ids,
                 include_missing=True,
+                recover_empty_index=any(entry.action == "recover_empty_index" for entry in entries),
+                allow_legacy_startup_recovery=True,
             )
     return [
         MeshRebuildEntry(**{**asdict(entry), "action": "rebuilt"})
-        if entry.action == "rebuild"
+        if entry.action in {"rebuild", "recover_empty_index"}
         else entry
         for entry in entries
     ]
@@ -315,6 +326,7 @@ def main() -> int:
     parser.add_argument("--mr-id", action="append", default=[])
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--apply", action="store_true", help="执行重建；默认仅输出计划")
+    parser.add_argument("--recover-empty-index", action="store_true", help="显式恢复已选 MR 的空索引")
     parser.add_argument(
         "--allow-production-write",
         action="store_true",
@@ -344,7 +356,8 @@ def main() -> int:
         )
     else:
         scope = resolve_mesh_production_scope(paths, args.site)
-    planned = build_plan(paths, args.site, set(args.mr_id) or None)
+    planned = build_plan(paths, args.site, set(args.mr_id) or None,
+                         recover_empty_index=args.recover_empty_index)
     if args.apply:
         completed = apply_plan(
             paths,

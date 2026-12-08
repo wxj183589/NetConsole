@@ -65,6 +65,24 @@ def test_profiles_without_sources_do_not_block_empty_database_recreate(tmp_path:
     assert MeshDerivedDataMaintenanceService(paths).inspect("demo")["compatible"] is True
 
 
+def test_explicit_empty_index_recovery_preserves_nonempty_business_state(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    storage = MeshStorageService("demo", paths)
+    profile = storage.create_mr_profile("列车07-MR-CW")
+    index = paths.mesh_mr_db_path("demo", profile.safe_folder_name)
+    MeshMrRepository(index)
+    service = MeshDerivedDataMaintenanceService(paths)
+    assert service.is_verified_empty_index("demo", profile.safe_folder_name)
+    with closing(sqlite3.connect(index)) as connection, connection:
+        connection.execute("CREATE TABLE recovery_fixture (id INTEGER)")
+        connection.execute("INSERT INTO recovery_fixture VALUES (1)")
+    assert not service.is_verified_empty_index("demo", profile.safe_folder_name)
+    with closing(sqlite3.connect(index)) as connection, connection:
+        connection.execute("DROP TABLE recovery_fixture")
+        connection.execute("DROP TABLE source_files")
+    assert not service.is_verified_empty_index("demo", profile.safe_folder_name)
+
+
 def test_repair_with_profile_scope_does_not_rebuild_other_profiles(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     storage = MeshStorageService("demo", paths)
