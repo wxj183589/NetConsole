@@ -1282,3 +1282,36 @@ def test_resolve_and_search_do_not_modify_persisted_index(tmp_path: Path) -> Non
     assert service.search_aps("48:73:97:cc:e0:ef")[0]["ap_name"] == "AP0208"
 
     assert hashlib.sha256(database.path.read_bytes()).hexdigest() == before
+
+
+def test_runtime_cache_coalesces_and_retains_revision(tmp_path):
+    from time import monotonic, sleep
+
+    from netconsole.services.ap_identity.runtime_context import (
+        ApRuntimeContextService,
+        load_site_contexts,
+    )
+
+    _database, _repository, identity = _fixture(tmp_path)
+    built = identity.publish_collection("test_collection")
+    calls = []
+
+    def load(matches):
+        calls.append(tuple(matches))
+        return load_site_contexts(identity, matches)
+
+    runtime = ApRuntimeContextService(identity, load)
+    macs = ["00:11:22:33:44:55", "00:11:22:33:44:56"]
+    assert runtime.lookup(macs).status == "loading"
+    deadline = monotonic() + 3
+    while monotonic() < deadline:
+        snapshot = runtime.lookup(macs)
+        if len(snapshot.contexts) == 2:
+            break
+        sleep(0.01)
+    assert snapshot.revision == built.revision
+    assert all(not item.identity.matched for item in snapshot.contexts.values())
+    assert len(calls) == 1
+    assert runtime.lookup(macs).contexts == snapshot.contexts
+    assert len(calls) == 1
+    assert runtime.lookup(macs[:1]).contexts.keys() == {"001122334455"}

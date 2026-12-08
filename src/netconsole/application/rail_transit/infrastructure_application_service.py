@@ -4,6 +4,8 @@ import logging
 import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from functools import partial
+from threading import Lock
 
 from netconsole.core.database import Database
 from netconsole.core.site_identity import validate_site_name
@@ -27,6 +29,7 @@ from netconsole.models.api.rail_transit_base_data import MileageDTO, SectionDTO
 from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
 from netconsole.repositories.rail_relationship_repository import RelationshipError
 from netconsole.services.ap_identity.query_service import ApIdentityMapService
+from netconsole.services.ap_identity.runtime_context import ApRuntimeContextService, load_site_contexts
 from netconsole.services.rail_transit.base_data_write_guard import BaseDataWriteGuard, BaseDataWriteGuardError
 from netconsole.utils.interface_sort import interface_sort_key
 
@@ -190,6 +193,19 @@ class RailInfrastructureApplicationService:
         self.trackside_query = trackside_query
         self.guard = guard
         self.resolve_site = resolve_site
+        self._runtime_contexts: dict[str, ApRuntimeContextService] = {}
+        self._runtime_lock = Lock()
+
+    def ap_runtime_snapshot(self, site_id: str, macs: list[str]):
+        site = self.site_id(site_id)
+        with self._runtime_lock:
+            service = self._runtime_contexts.get(site)
+            if service is None:
+                database = self._organization_repository(site).database
+                identity = ApIdentityMapService(database)
+                service = ApRuntimeContextService(identity, partial(load_site_contexts, identity))
+                self._runtime_contexts[site] = service
+        return service.lookup(macs)
     def site_id(self, supplied: str) -> str:
         site = validate_site_name(supplied or self.base_query.current_site_id())
         return self.resolve_site(site) if self.resolve_site is not None else site

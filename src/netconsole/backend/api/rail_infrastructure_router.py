@@ -292,3 +292,10 @@ def save_fit_ap_metadata(request: Request, ap_id: str, payload: AcFitApMetadataS
         )
     except (AcWebActionError, RailApEngineeringError) as exc:
         raise HTTPException(status_code=422, detail={"code": exc.code, "message": str(exc)}) from exc
+
+
+@router.get("/ap-runtime-context")
+def ap_runtime_context(request: Request, mac: list[str] = Query(max_length=1000), site_id: str = ""):
+    service = request.app.state.rail_infrastructure_application_service
+    snapshot = _call(lambda: service.ap_runtime_snapshot(site_id, mac))
+    return {"revision": snapshot.revision, "status": snapshot.status, "contexts": dict(snapshot.contexts)}

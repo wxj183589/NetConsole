@@ -1,0 +1,161 @@
+"""Versioned AP context cache owned by the Core service."""
+from __future__ import annotations
+
+from collections import defaultdict
+from contextlib import closing
+from dataclasses import dataclass, replace
+from threading import Condition, Thread
+from time import monotonic
+from types import MappingProxyType
+from typing import Mapping
+
+from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
+from netconsole.models.ap_identity_index import ApIdentityMatch
+from netconsole.services.ap_identity.normalizers import normalize_mac_key
+
+
+@dataclass(frozen=True)
+class ApRuntimeContext:
+    identity: ApIdentityMatch
+    ap_uuid: str = ""
+    ac_uuid: str = ""
+    switch_uuid: str = ""
+    switch_port: str = ""
+    access_station: str = ""
+    design_point_id: str = ""
+    design_version_id: str = ""
+
+
+@dataclass(frozen=True)
+class ApRuntimeSnapshot:
+    revision: int
+    status: str
+    contexts: Mapping[str, ApRuntimeContext]
+
+
+class ApRuntimeContextService:
+    def __init__(self, identity, load_contexts):
+        self.identity = identity
+        self._load_contexts = load_contexts
+        self._condition = Condition()
+        self._snapshot = ApRuntimeSnapshot(0, "loading", MappingProxyType({}))
+        self._requested: set[str] = set()
+        self._pending: set[str] = set()
+        self._loading: set[str] = set()
+        self._epoch = 0
+        self._next_refresh_at = 0.0
+        self._worker: Thread | None = None
+
+    def lookup(self, macs) -> ApRuntimeSnapshot:
+        keys = {key for value in macs if (key := normalize_mac_key(value))}
+        with self._condition:
+            self._requested.update(keys)
+            if keys and monotonic() >= self._next_refresh_at:
+                self._pending.update(self._requested)
+                self._next_refresh_at = monotonic() + 5.0
+            self._pending.update(keys.difference(self._snapshot.contexts, self._loading))
+            self._schedule()
+            snapshot = self._snapshot
+            missing = keys.difference(snapshot.contexts)
+            status = "loading" if missing and snapshot.status == "ready" else snapshot.status
+            return replace(snapshot, status=status, contexts=MappingProxyType({
+                key: snapshot.contexts[key] for key in keys if key in snapshot.contexts
+            }))
+
+    def invalidate(self) -> None:
+        with self._condition:
+            self._epoch += 1
+            self._snapshot = replace(self._snapshot, status="stale")
+            self._pending.update(self._requested)
+            self._schedule()
+
+    def _schedule(self) -> None:
+        if self._pending and self._worker is None:
+            self._worker = Thread(target=self._load, daemon=True, name="ap-runtime-context")
+            self._worker.start()
+
+    def _load(self) -> None:
+        while True:
+            with self._condition:
+                self._condition.wait(timeout=0.025)
+                if not self._pending:
+                    self._worker = None
+                    return
+                keys, self._pending = sorted(self._pending), set()
+                self._loading = set(keys)
+                epoch = self._epoch
+            try:
+                matches = self.identity.resolve_peer_macs(keys)
+                contexts = self._load_contexts(matches)
+                if self.identity.revision_state().revision != matches.revision:
+                    with self._condition:
+                        self._pending.update(keys)
+                        self._loading.clear()
+                    continue
+            except Exception:
+                with self._condition:
+                    self._snapshot = replace(self._snapshot, status="stale")
+                    self._loading.clear()
+                    self._worker = None
+                return
+            with self._condition:
+                self._loading.clear()
+                if self._epoch != epoch:
+                    continue
+                previous = self._snapshot
+                retained = previous.contexts if previous.revision == matches.revision else {}
+                self._snapshot = ApRuntimeSnapshot(
+                    matches.revision, matches.index_status,
+                    MappingProxyType({**retained, **contexts}),
+                )
+
+
+def load_site_contexts(identity, matches):
+    database = identity.repository.database
+    ids = sorted({match.matched_entity_id for match in matches.values() if match.matched})
+    contexts = {key: ApRuntimeContext(match) for key, match in matches.items()}
+    if not ids:
+        return contexts
+    affiliations = RailInfrastructureRepository(database).station_device_affiliations()
+    with closing(database.connect_readonly()) as conn:
+        conn.execute("BEGIN")
+        entities = {}
+        for offset in range(0, len(ids), 500):
+            batch = ids[offset:offset + 500]
+            placeholders = ",".join("?" for _ in batch)
+            for row in conn.execute(
+                "SELECT e.entity_id,e.ac_ap_uuid,e.ac_device_uuid,a.point_id,a.version_id "
+                "FROM ap_identity_entities e LEFT JOIN rail_ap_design_association a "
+                "ON a.ap_uuid=e.ac_ap_uuid AND a.status='active' AND a.review_required=0 "
+                f"WHERE e.site_id=? AND e.entity_id IN ({placeholders})",
+                (identity.site_id, *batch),
+            ):
+                entities[row["entity_id"]] = row
+        attachments = defaultdict(set)
+        for row in conn.execute(
+            "SELECT l.neighbor_mac,l.device_uuid,l.local_interface FROM device_lldp_neighbors l "
+            "JOIN devices d ON d.device_uuid=l.device_uuid "
+            "WHERE LOWER(TRIM(d.device_type)) IN ('sw','switch','交换机')"
+        ):
+            key = normalize_mac_key(row["neighbor_mac"])
+            if key:
+                attachments[key].add((str(row["device_uuid"]), str(row["local_interface"])))
+    for key, context in contexts.items():
+        match = context.identity
+        entity = entities.get(match.matched_entity_id)
+        if entity is None:
+            continue
+        links = attachments.get(normalize_mac_key(match.effective_ap_mac), set())
+        switch_uuid, port = next(iter(links)) if len(links) == 1 else ("", "")
+        affiliation = affiliations.get(switch_uuid)
+        contexts[key] = replace(
+            context,
+            ap_uuid=str(entity["ac_ap_uuid"] or ""),
+            ac_uuid=str(entity["ac_device_uuid"] or ""),
+            switch_uuid=switch_uuid,
+            switch_port=port,
+            access_station=affiliation.station_id if affiliation and affiliation.status == "confirmed" else "",
+            design_point_id=str(entity["point_id"] or ""),
+            design_version_id=str(entity["version_id"] or ""),
+        )
+    return contexts
