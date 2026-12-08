@@ -11,6 +11,7 @@ from netconsole.application.rail_transit.relationship_application_service import
     RelationshipApplicationError,
 )
 from netconsole.core.database import Database
+from netconsole.core.rail_infrastructure_schema import RAIL_INFRASTRUCTURE_SCHEMA_VERSION
 from netconsole.backend.api.main import create_app
 from netconsole.models.api.rail_relationship import RelationshipMutationRequest
 from netconsole.services.rail_transit.base_data_write_guard import BaseDataWriteGuard
@@ -665,7 +666,7 @@ def test_phase1_additive_migration_is_idempotent_and_rolls_back_on_failure(
             conn.execute(
                 "SELECT value FROM schema_metadata WHERE key='rail_infrastructure_schema_version'"
             ).fetchone()[0]
-                == "6"
+                == RAIL_INFRASTRUCTURE_SCHEMA_VERSION
         )
         backup_dir = db_path.parent.parent / "files" / "backups" / "database-migrations"
         backups = list(backup_dir.glob("*before-device-deletion-policy-*.sqlite"))
