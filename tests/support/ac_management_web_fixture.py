@@ -183,7 +183,7 @@ def build_ac_management_fixture(
         )
         conn.executemany(
             """
-            INSERT INTO ac_fit_ap_metadata (
+            INSERT INTO rail_ap_engineering (
                 ap_uuid, ap_name, site_name, belong_type, belong_section,
                 mileage, direction, created_at, updated_at
             ) VALUES (?, ?, ?, 'section', ?, ?, ?, ?, ?)

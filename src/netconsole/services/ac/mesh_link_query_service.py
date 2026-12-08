@@ -572,7 +572,7 @@ class AcMeshLinkQueryService:
                 SELECT snapshot.*, session.ac_device_id, session.ac_name
                 FROM vehicle_mr_online_snapshots snapshot
                 LEFT JOIN vehicle_mr_online_sessions session ON session.session_id = snapshot.session_id
-                ORDER BY snapshot.id DESC LIMIT ? OFFSET ?
+                ORDER BY snapshot.local_time DESC, snapshot.id DESC LIMIT ? OFFSET ?
                 """,
                 (size, (current - 1) * size),
             ).fetchall()
@@ -1098,7 +1098,7 @@ class AcMeshLinkQueryService:
                 FROM vehicle_mr_online_snapshots snapshot
                 LEFT JOIN vehicle_mr_online_sessions session ON session.session_id = snapshot.session_id
                 {clause}
-                ORDER BY snapshot.id DESC LIMIT 1
+                ORDER BY snapshot.local_time DESC, snapshot.id DESC LIMIT 1
                 """,
                 params,
             ).fetchone()
@@ -1126,7 +1126,8 @@ class AcMeshLinkQueryService:
             data_status = "recent"
         else:
             data_status = "stale"
-        live_raw = self.paths.ac_mesh_link_snapshot_dir(site_id, str(row.get("session_id") or "")).is_dir()
+        snapshot_dir = self.paths.ac_mesh_link_snapshot_dir(site_id, str(row.get("session_id") or ""))
+        live_raw = (snapshot_dir / "raw" / "mesh_link_raw.log").is_file()
         return AcMeshSnapshotDTO(
             id=int(row["id"]),
             session_id=str(row.get("session_id") or ""),

@@ -121,6 +121,35 @@ def test_refresh_executes_only_fixed_commands_and_atomically_saves_raw_and_snaps
     assert query.get_raw_tail("site-a").available is True
 
 
+def test_snapshot_with_missing_raw_keeps_structured_history(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    service = AcMeshLinkRefreshWorkerService(paths, connection_factory=lambda _config: _FakeConnection(_outputs()))
+    result = service.execute(_context(paths))
+    snapshot_dir = paths.ac_mesh_link_snapshot_dir("site-a", str(result["session_id"]))
+    (snapshot_dir / "raw" / "mesh_link_raw.log").unlink()
+
+    query = AcMeshLinkQueryService(paths)
+    snapshot = query.list_recent_snapshots("site-a").items[0]
+    assert snapshot.source_reference == f"vehicle_mr_online.sqlite#snapshot:{snapshot.id}"
+    tail = query.get_raw_tail("site-a", snapshot_id=snapshot.id)
+    assert not tail.available
+    assert tail.source_reference == snapshot.source_reference
+    assert query.get_snapshot("site-a", snapshot.id).links
+
+
+def test_late_import_does_not_replace_latest_snapshot(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    service = AcMeshLinkRefreshWorkerService(paths, connection_factory=lambda _config: _FakeConnection(_outputs()))
+    latest = service.execute(_context(paths))
+    imported = service.execute(_context(paths))
+    query = AcMeshLinkQueryService(paths)
+    with sqlite3.connect(query._snapshot_db_path("site-a")) as conn:
+        conn.execute("UPDATE vehicle_mr_online_snapshots SET local_time = ? WHERE id = ?",
+                     ("2020-01-01 00:00:00", imported["snapshot_id"]))
+    assert query.list_recent_snapshots("site-a").items[0].id == latest["snapshot_id"]
+    assert query.get_raw_tail("site-a").snapshot_id == latest["snapshot_id"]
+
+
 def test_refresh_accepts_missing_peer_name_when_peer_mac_is_present(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     output = """12:00:00 Beijing Tue 07/14/2026
