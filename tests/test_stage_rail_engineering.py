@@ -1,0 +1,78 @@
+import sqlite3
+from contextlib import closing
+
+from netconsole.core.database import Database
+from scripts.maintenance.stage_rail_engineering import (
+    expected_metadata_change,
+    reconcile_old_tables,
+    stage,
+)
+
+
+def test_reconciliation_rejects_nonempty_business_change():
+    before = {
+        "devices": {"count": 1, "sha256": "original", "columns": ["id"]},
+        "empty": {"count": 0, "sha256": "empty", "columns": ["id"]},
+    }
+    after = {
+        "devices": {"count": 1, "sha256": "modified", "columns": ["id"]},
+        "empty": {"count": 0, "sha256": "empty", "columns": ["id", "new"]},
+    }
+    assert reconcile_old_tables(before, after, {}, {}) == (
+        ["devices"], {"empty": "empty_table_schema_change"}
+    )
+
+
+def test_metadata_differences_are_limited_to_known_migration_keys():
+    before = {"base_data_revision": ("4", "created", "updated"), "custom": ("stable", "created", "updated")}
+    after = {**before, "base_data_revision": ("5", "created", "later")}
+    assert expected_metadata_change("schema_metadata", before, after)
+    assert not expected_metadata_change("schema_metadata", before, {**after, "custom": ("changed", "created", "later")})
+    assert not expected_metadata_change("schema_metadata", before, {**after, "base_data_revision": ("3", "created", "later")})
+
+
+def test_staging_already_migrated_database_preserves_ap_metadata(tmp_path):
+    source = tmp_path / "source.db"
+    Database(source).initialize()
+    with closing(sqlite3.connect(source)) as conn, conn:
+        conn.execute("INSERT INTO ac_fit_ap_metadata (ap_uuid, ap_name, created_at, updated_at) VALUES ('ap', 'AP', 'created', 'updated')")
+        conn.execute("""INSERT INTO devices(device_uuid,name,primary_address,normalized_primary_address,station_id,station,project_phase,created_at,updated_at)
+            VALUES ('device','Device','192.0.2.1','192.0.2.1','station:1','Station 1','phase_2','created','updated')""")
+    first = tmp_path / "first" / "devices.db"
+    second = tmp_path / "second" / "devices.db"
+    result = stage(source, first)
+    assert not result["changed_old_tables"]
+    assert result["missing_engineering"] == 0
+    assert result["missing_device_engineering"] == 0
+    with closing(sqlite3.connect(first)) as conn:
+        assert conn.execute("SELECT device_uuid, station_id, station_name, project_phase FROM rail_device_engineering").fetchall() == [
+            ("device", "station:1", "Station 1", "phase_2")
+        ]
+    result = stage(first, second)
+    assert not result["changed_old_tables"]
+    assert result["missing_engineering"] == 0
+    assert result["missing_device_engineering"] == 0
+    assert result["before"] == result["after"]
+
+
+def test_existing_authority_wins_and_null_legacy_station_is_preserved(tmp_path):
+    source = tmp_path / "source.db"
+    Database(source).initialize()
+    with closing(sqlite3.connect(source)) as conn, conn:
+        conn.execute("INSERT INTO ac_fit_ap_metadata (ap_uuid, ap_name, created_at, updated_at) VALUES ('ap', 'Legacy AP', 'created', 'updated')")
+        conn.execute("INSERT INTO rail_ap_engineering (ap_uuid, ap_name, created_at, updated_at) VALUES ('ap', 'Rail AP', 'created', 'updated')")
+        conn.execute("""INSERT INTO devices(device_uuid,name,primary_address,normalized_primary_address,station,created_at,updated_at)
+            VALUES ('device','Device','192.0.2.1','192.0.2.1',NULL,'created','updated')""")
+        conn.execute("""INSERT INTO devices(device_uuid,name,primary_address,normalized_primary_address,station,created_at,updated_at)
+            VALUES ('other','Other','192.0.2.2','192.0.2.2','Legacy','created','updated')""")
+        conn.execute("INSERT INTO rail_device_engineering(device_uuid,station_name,updated_at) VALUES ('other','Rail station','updated')")
+        conn.execute("UPDATE devices SET station='Legacy' WHERE device_uuid='other'")
+    target = tmp_path / "target" / "devices.db"
+    result = stage(source, target)
+    assert result['missing_engineering'] == result['missing_device_engineering'] == 0
+    assert not result['changed_old_tables']
+    with closing(sqlite3.connect(target)) as conn:
+        assert conn.execute("SELECT ap_name FROM rail_ap_engineering").fetchone() == ('Rail AP',)
+        assert conn.execute("SELECT station_name FROM rail_device_engineering WHERE device_uuid='other'").fetchone() == ('Rail station',)
+        assert conn.execute("SELECT station FROM devices WHERE device_uuid='device'").fetchone() == (None,)
+        assert conn.execute("SELECT station_name FROM rail_device_engineering WHERE device_uuid='device'").fetchone() == ('',)

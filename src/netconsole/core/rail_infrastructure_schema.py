@@ -1,6 +1,6 @@
 """Canonical, additive site schema for rail engineering relationships."""
 
-RAIL_INFRASTRUCTURE_SCHEMA_VERSION = "7"
+RAIL_INFRASTRUCTURE_SCHEMA_VERSION = "8"
 
 RAIL_INFRASTRUCTURE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS rail_ap_engineering (
@@ -28,6 +28,28 @@ CREATE TRIGGER IF NOT EXISTS trg_rail_ap_engineering_revision_insert AFTER INSER
 END;
 CREATE TRIGGER IF NOT EXISTS trg_rail_ap_engineering_revision_update AFTER UPDATE ON rail_ap_engineering BEGIN
     UPDATE schema_metadata SET value = CAST(value AS INTEGER) + 1, updated_at = NEW.updated_at WHERE key = 'base_data_revision';
+END;
+CREATE TABLE IF NOT EXISTS rail_device_engineering (
+    device_uuid TEXT PRIMARY KEY NOT NULL REFERENCES devices(device_uuid) ON DELETE CASCADE,
+    station_id TEXT NOT NULL DEFAULT '',
+    station_name TEXT NOT NULL DEFAULT '',
+    project_phase TEXT NOT NULL DEFAULT 'unspecified'
+        CHECK(project_phase IN ('phase_1', 'phase_2', 'phase_3', 'other', 'unspecified')),
+    updated_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS trg_rail_device_engineering_projection_insert
+AFTER INSERT ON rail_device_engineering BEGIN
+    UPDATE devices SET station_id=NEW.station_id, station=NEW.station_name, project_phase=NEW.project_phase
+        WHERE device_uuid=NEW.device_uuid;
+    UPDATE schema_metadata SET value=CAST(value AS INTEGER)+1, updated_at=NEW.updated_at
+        WHERE key='base_data_revision';
+END;
+CREATE TRIGGER IF NOT EXISTS trg_rail_device_engineering_projection_update
+AFTER UPDATE ON rail_device_engineering BEGIN
+    UPDATE devices SET station_id=NEW.station_id, station=NEW.station_name, project_phase=NEW.project_phase
+        WHERE device_uuid=NEW.device_uuid;
+    UPDATE schema_metadata SET value=CAST(value AS INTEGER)+1, updated_at=NEW.updated_at
+        WHERE key='base_data_revision';
 END;
 CREATE TABLE IF NOT EXISTS rail_infra_node (
     node_uid TEXT PRIMARY KEY NOT NULL CHECK (length(trim(node_uid)) > 0),
@@ -238,7 +260,7 @@ CREATE INDEX IF NOT EXISTS ix_device_maintenance_batch_site_time
     ON device_maintenance_batch(site_id, created_at DESC);
 DROP TRIGGER IF EXISTS trg_rail_history_protect_devices;
 INSERT OR REPLACE INTO schema_metadata(key, value, created_at, updated_at)
-VALUES ('rail_infrastructure_schema_version', '7', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+VALUES ('rail_infrastructure_schema_version', '8', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 CREATE TRIGGER IF NOT EXISTS trg_base_revision_rail_infra_node_project_insert
 AFTER INSERT ON rail_infra_node_project BEGIN
     UPDATE schema_metadata SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE key = 'base_data_revision';
@@ -296,6 +318,7 @@ END;
 RAIL_INFRASTRUCTURE_TABLES = frozenset(
     (
         "rail_ap_engineering",
+        "rail_device_engineering",
         "rail_infra_node",
         "rail_infra_node_layout",
         "rail_infra_node_name",

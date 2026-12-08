@@ -3219,6 +3219,11 @@ def test_field_return_package_previews_and_applies_three_way_merge(
             ),
         )
         connection.commit()
+    with sqlite3.connect(source_paths.site_db_path("line-one")) as connection:
+        connection.execute(
+            "INSERT INTO ac_fit_ap_metadata(ap_uuid,mileage,created_at,updated_at) VALUES (?,?,?,?)",
+            ("ap-1", "K1", "2026-07-24", "2026-07-24"),
+        )
     config_template = source_paths.config_center_root("line-one") / "templates.json"
     config_template.parent.mkdir(parents=True)
     config_template.write_text('{"template":"现场采集"}', encoding="utf-8")
@@ -3251,6 +3256,8 @@ def test_field_return_package_previews_and_applies_three_way_merge(
             ("东门口站至江厦桥东区间", "2026-07-24T10:00:00", "device-1"),
         )
         connection.commit()
+    with sqlite3.connect(field_paths.site_db_path("line-one")) as connection:
+        connection.execute("UPDATE ac_fit_ap_metadata SET mileage='K2' WHERE ap_uuid='ap-1'")
     raw_file = (
         field_paths.site_dir("line-one")
         / "files"
@@ -3322,6 +3329,16 @@ def test_field_return_package_previews_and_applies_three_way_merge(
             "SELECT station FROM devices WHERE device_uuid = ?",
             ("device-1",),
         ).fetchone()
+        assert connection.execute(
+            "SELECT mileage FROM rail_ap_engineering WHERE ap_uuid='ap-1'"
+        ).fetchone() == ("K2",)
+        assert connection.execute(
+            "SELECT mileage FROM ac_fit_ap_metadata WHERE ap_uuid='ap-1'"
+        ).fetchone() == ("K1",)
+        assert connection.execute(
+            "SELECT json_extract(payload_json,'$.mileage'),json_extract(response_json,'$.mileage') "
+            "FROM rail_infra_relation_audit WHERE operation='rail_ap_engineering_sync'"
+        ).fetchall() == [("K1", "K2")]
     assert row == ("东门口站至江厦桥东区间",)
     assert next(
         source_paths.site_backups_dir("line-one").glob("sync-import-*")

@@ -1085,6 +1085,26 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
     )
 
 
+def _split_device_engineering(
+    action: MergeAction, values: dict, rail_enabled: bool
+) -> tuple[dict, dict]:
+    if not rail_enabled or action.table != "devices":
+        return values, {}
+    values = dict(values)
+    fields = {}
+    for source, target in (("station", "station_name"), ("station_id", "station_id"), ("project_phase", "project_phase")):
+        if source in values:
+            fields[target] = values.pop(source)
+    return values, fields
+
+
+def _rail_engineering_snapshot(connection: sqlite3.Connection, ap_uuid: str) -> dict:
+    row = connection.execute(
+        "SELECT * FROM rail_ap_engineering_read WHERE ap_uuid=?", (ap_uuid,)
+    ).fetchone()
+    return {key: row[key] for key in row.keys() if key != "id"} if row else {}
+
+
 def _apply_database_plan(
     local: Path,
     plan: DatabaseMergePlan,
@@ -1105,6 +1125,8 @@ def _apply_database_plan(
             conflict.field
         ] = value
 
+    from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
+
     inserted = 0
     updated = 0
     with closing(connect_sqlite(local)) as connection:
@@ -1112,8 +1134,13 @@ def _apply_database_plan(
         connection.execute("BEGIN IMMEDIATE")
         try:
             # Materialize legacy rows only when a merge needs to update their rail-owned projection.
-            rail_keys = {action.key[0] for action in plan.actions if action.table == "rail_ap_engineering" and action.update_values}
+            rail_keys = {action.key_values[0] for action in plan.actions if action.table == "rail_ap_engineering" and action.update_values}
             rail_keys.update(key for (table, key), values in actions_by_entity.items() if table == "rail_ap_engineering" and "__entity__" not in values)
+            changed_aps = rail_keys | {
+                action.key_values[0] for action in plan.actions
+                if action.table == "rail_ap_engineering" and action.insert_values is not None
+            }
+            before = {key: _rail_engineering_snapshot(connection, key) for key in changed_aps}
             if rail_keys:
                 from netconsole.repositories.rail_ap_engineering_repository import FIT_AP_METADATA_FIELDS
 
@@ -1123,9 +1150,11 @@ def _apply_database_plan(
                     "WHERE ap_uuid=? AND NOT EXISTS (SELECT 1 FROM rail_ap_engineering r WHERE r.ap_uuid=legacy.ap_uuid)",
                     [(key,) for key in rail_keys],
                 )
+            rail_enabled = "rail_device_engineering" in _table_names(connection)
             for action in plan.actions:
+                engineering = {}
                 if action.insert_values is not None:
-                    values = dict(action.insert_values)
+                    values, engineering = _split_device_engineering(action, action.insert_values, rail_enabled)
                     columns = sorted(values)
                     connection.execute(
                         f"INSERT INTO {_quote(action.table)} ({', '.join(_quote(column) for column in columns)}) "
@@ -1134,8 +1163,11 @@ def _apply_database_plan(
                     )
                     inserted += 1
                 if action.update_values:
-                    _update_row(connection, action, action.update_values)
+                    values, engineering = _split_device_engineering(action, action.update_values, rail_enabled)
+                    _update_row(connection, action, values)
                     updated += 1
+                if engineering:
+                    save_device_engineering(connection, action.key_values[0], local.parent.parent.name, **engineering)
             for (table, entity_id), values in actions_by_entity.items():
                 if "__entity__" in values:
                     continue
@@ -1144,8 +1176,22 @@ def _apply_database_plan(
                     continue
                 key = tuple(entity_id.split("|"))
                 action = MergeAction(table, spec, key, None, values)
+                values, engineering = _split_device_engineering(action, values, rail_enabled)
                 _update_row(connection, action, values)
+                if engineering:
+                    save_device_engineering(connection, entity_id, local.parent.parent.name, **engineering)
                 updated += 1
+            for ap_uuid, previous in before.items():
+                current = _rail_engineering_snapshot(connection, ap_uuid)
+                if previous != current:
+                    connection.execute(
+                        """INSERT INTO rail_infra_relation_audit
+                           (audit_id,site_id,operation,payload_json,response_json,created_at)
+                           VALUES (?,?,?,?,?,?)""",
+                        (str(uuid.uuid4()), local.parent.parent.name, "rail_ap_engineering_sync",
+                         json.dumps(previous, ensure_ascii=False), json.dumps(current, ensure_ascii=False),
+                         datetime.now(timezone.utc).isoformat()),
+                    )
             connection.commit()
         except Exception:
             connection.rollback()

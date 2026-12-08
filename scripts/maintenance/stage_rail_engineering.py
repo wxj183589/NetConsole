@@ -9,7 +9,8 @@ from contextlib import closing
 from pathlib import Path
 
 from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA, AP_DESIGN_SCHEMA_VERSION
-from netconsole.core.database import Database
+from netconsole.core.database import CURRENT_SCHEMA_VERSION, Database
+from netconsole.core.rail_infrastructure_schema import RAIL_INFRASTRUCTURE_SCHEMA_VERSION
 from netconsole.repositories.rail_ap_engineering_repository import FIT_AP_METADATA_FIELDS
 
 
@@ -28,6 +29,62 @@ def table_fingerprints(conn: sqlite3.Connection) -> dict:
             count += 1
         result[name] = {"count": count, "sha256": digest.hexdigest(), "columns": [column[1] for column in columns]}
     return result
+
+
+def metadata_rows(conn: sqlite3.Connection) -> dict:
+    return {
+        table: {row[0]: row[1:] for row in conn.execute(f"SELECT * FROM {table}")}
+        for table in ("schema_metadata", "ap_identity_source_state")
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+    }
+
+
+def expected_metadata_change(table: str, before: dict, after: dict) -> bool:
+    if before.keys() - after.keys():
+        return False
+    for key, row in after.items():
+        previous = before.get(key)
+        if previous == row:
+            continue
+        value = row[0]
+        if table == "ap_identity_source_state":
+            if key != "current" or previous is None or value < previous[0]:
+                return False
+        elif key == "schema_version":
+            if value != CURRENT_SCHEMA_VERSION:
+                return False
+        elif key == "rail_infrastructure_schema_version":
+            if value != RAIL_INFRASTRUCTURE_SCHEMA_VERSION:
+                return False
+        elif key in {"base_data_revision", "trackside_ap_business_revision", "trackside_ap_fit_ap_resource_revision", "trackside_ap_treatment_event_revision"}:
+            if not str(value).isdigit() or (previous is not None and int(value) < int(previous[0])):
+                return False
+        elif key == "ap_optical_treatment_serial_backfill":
+            try:
+                counts = json.loads(value)
+                if counts != {"AMBIGUOUS": 0, "MATCHED": 0, "UNMATCHED": 0}:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        else:
+            return False
+    return True
+
+
+def reconcile_old_tables(before: dict, after: dict, before_metadata: dict, after_metadata: dict) -> tuple[list[str], dict]:
+    unexpected = []
+    expected = {}
+    for table, fingerprint in before.items():
+        current = after.get(table)
+        if current == fingerprint:
+            continue
+        if current is not None and fingerprint["count"] == current["count"] == 0:
+            expected[table] = "empty_table_schema_change"
+        elif table in before_metadata and current is not None and current["columns"] == fingerprint["columns"] and expected_metadata_change(table, before_metadata[table], after_metadata.get(table, {})):
+            expected[table] = "known_migration_metadata"
+        else:
+            unexpected.append(table)
+    return unexpected, expected
 
 
 def merge_design(source: Path, dev_site: Path, candidate: Path) -> dict:
@@ -80,21 +137,55 @@ def stage(source: Path, target: Path) -> dict:
         with closing(sqlite3.connect(target)) as copy:
             original.backup(copy)
             before = table_fingerprints(copy)
+            before_metadata = metadata_rows(copy)
+            previous_engineering = set(copy.execute("SELECT * FROM rail_ap_engineering")) if "rail_ap_engineering" in before else set()
+            previous_device_engineering = set(copy.execute("SELECT * FROM rail_device_engineering")) if "rail_device_engineering" in before else set()
     database = Database(target)
     database.initialize()
     with closing(sqlite3.connect(target)) as conn:
         fields = ", ".join(FIT_AP_METADATA_FIELDS)
-        conn.execute(f"INSERT INTO rail_ap_engineering ({fields}) SELECT {fields} FROM ac_fit_ap_metadata")
+        existing_ap = set(conn.execute(f"SELECT {fields} FROM rail_ap_engineering"))
+        new_ap = set(conn.execute(f"SELECT {fields} FROM ac_fit_ap_metadata "
+                                  "WHERE NOT EXISTS (SELECT 1 FROM rail_ap_engineering r WHERE r.ap_uuid=ac_fit_ap_metadata.ap_uuid)"))
+        existing_devices = set(conn.execute("SELECT * FROM rail_device_engineering"))
+        new_devices = set(conn.execute("""SELECT device_uuid, station_id, COALESCE(station, ''), project_phase, updated_at FROM devices
+            WHERE NOT EXISTS (SELECT 1 FROM rail_device_engineering r WHERE r.device_uuid=devices.device_uuid)"""))
+        null_stations = conn.execute("""SELECT device_uuid FROM devices WHERE station IS NULL
+            AND NOT EXISTS (SELECT 1 FROM rail_device_engineering r WHERE r.device_uuid=devices.device_uuid)""").fetchall()
+        conn.execute(f"""INSERT INTO rail_ap_engineering ({fields})
+            SELECT {fields} FROM ac_fit_ap_metadata
+            WHERE NOT EXISTS (SELECT 1 FROM rail_ap_engineering r WHERE r.ap_uuid=ac_fit_ap_metadata.ap_uuid)""")
+        conn.execute("""INSERT INTO rail_device_engineering
+            (device_uuid, station_id, station_name, project_phase, updated_at)
+            SELECT device_uuid, station_id, COALESCE(station, ''), project_phase, updated_at FROM devices
+            WHERE NOT EXISTS (SELECT 1 FROM rail_device_engineering r WHERE r.device_uuid=devices.device_uuid)""")
+        # The compatibility projection trigger writes the canonical empty station
+        # label. Preserve the valid legacy NULL representation in this rebuild.
+        conn.executemany("UPDATE devices SET station=NULL WHERE device_uuid=?", null_stations)
         conn.commit()
-        missing = conn.execute(
-            f"SELECT COUNT(*) FROM (SELECT {fields} FROM ac_fit_ap_metadata EXCEPT SELECT {fields} FROM rail_ap_engineering)"
-        ).fetchone()[0]
+        actual_ap = set(conn.execute(f"SELECT {fields} FROM rail_ap_engineering"))
+        current_device_engineering = set(conn.execute("SELECT * FROM rail_device_engineering"))
+        expected_ap = existing_ap | new_ap
+        expected_devices = existing_devices | new_devices
+        missing = len(expected_ap ^ actual_ap)
+        missing_device_engineering = len(expected_devices ^ current_device_engineering)
         integrity = conn.execute("PRAGMA integrity_check").fetchall()
         fk = conn.execute("PRAGMA foreign_key_check").fetchall()
         after = table_fingerprints(conn)
+        after_metadata = metadata_rows(conn)
+        current_engineering = set(conn.execute("SELECT * FROM rail_ap_engineering"))
     database.initialize(startup_policy="production_safe")
+    changed, expected = reconcile_old_tables(before, after, before_metadata, after_metadata)
+    if "rail_ap_engineering" in changed and missing == 0 and previous_engineering <= current_engineering:
+        changed.remove("rail_ap_engineering")
+        expected["rail_ap_engineering"] = "legacy_engineering_backfill"
+    if ("rail_device_engineering" in changed and missing_device_engineering == 0
+            and previous_device_engineering <= current_device_engineering):
+        changed.remove("rail_device_engineering")
+        expected["rail_device_engineering"] = "legacy_device_engineering_backfill"
     return {"integrity": integrity, "foreign_key_violations": len(fk), "missing_engineering": missing,
-            "before": before, "after": after, "changed_old_tables": [k for k,v in before.items() if after.get(k) != v]}
+            "missing_device_engineering": missing_device_engineering,
+            "before": before, "after": after, "changed_old_tables": changed, "expected_old_table_changes": expected}
 
 
 def main() -> int:
@@ -129,7 +220,7 @@ def main() -> int:
         results[site.name] = result
         print(site.name, result.get("error") or result["changed_old_tables"], flush=True)
         evidence.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-    return int(not results or any(r.get("error") or r.get("foreign_key_violations") or r.get("missing_engineering")
+    return int(not results or any(r.get("error") or r.get("foreign_key_violations") or r.get("missing_engineering") or r.get("missing_device_engineering")
                                   or r.get("integrity") != [("ok",)] or r.get("changed_old_tables") for r in results.values()))
 
 
