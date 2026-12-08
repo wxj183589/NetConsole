@@ -16,3 +16,9 @@ SQLite 按主键 UPSERT 内的顺序条件防止旧分段覆盖新状态。原�
 在隔离 SQLite 上对 AP 上下文查询启用 SQLite trace。2 个 MAC 的首次加载执行 11 次 SELECT，连续热查及查询其子集均为 0 次 SELECT。该样本使用空身份索引，包含版本一致性读取。AC 详情同一页连续查询使用 1 次详情查询。生产数据中的命中、多候选和并行写入负载仍需单独测量。
 
 1,001 个 MAC 的独立内存基准中，首次合批耗时 47.04ms，1,000 次热查中位耗时 1.036ms，底层模拟解析共调用一次。
+
+## 2026-12-08 杭州 10 号线候选冷启动与热查询
+
+在 hzl10 单库上取 128 个不同的有效 Radio/BSSID 或 H3C 派生别名，逐键循环查询 8,192 次。原组装候选冷读返回 identity_index_stale，128 个键均未确认身份。对隔离单库调用现有 ensure_index 后用时 216.77 ms，随后冷加载 63.31 ms，执行 20 次 SELECT，128 个键全部确认。热查询 8,192 次全部命中正确身份，SQL 和写入次数均为 0，P50、P95、P99 分别为 5.6、5.8、6.1 微秒。该测量使用单进程 Core 服务对象，未包含 IPC、现场采集或长时间运行开销。
+
+证据见 Workspace 的 test-data/NetConsole/domain-evidence-01a2524b/v124-context-perf.json 和 v124-context-perf-refreshed.json。正式库启动与局点切换仍需核验实际入口的自动恢复。
