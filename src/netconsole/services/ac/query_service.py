@@ -34,6 +34,7 @@ from netconsole.core.optical_rx_threshold import (
     parse_optical_rx_dbm,
 )
 from netconsole.core.paths import PathResolver
+from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
 from netconsole.core.performance_profiling import ProfilingConnection, profile_repository
 from netconsole.services.site_manager import SiteManager
 from netconsole.core.sources.ap_source import (
@@ -2025,7 +2026,7 @@ class AcManagementQueryService:
         where = "WHERE COALESCE(work_scope_status, 'included') = 'included'" if current_debug_only else ""
         return conn.execute(
             "SELECT device_uuid, name, system_name, station, station_id, primary_address, https_port, device_type, device_vendor, work_scope_status "
-            f"FROM devices {where} ORDER BY name"
+            f"FROM {device_engineering_read_source(conn)} {where} ORDER BY name"
         ).fetchall()
 
     @staticmethod

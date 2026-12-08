@@ -239,13 +239,11 @@ def test_ac_management_router_exposes_only_fixed_controlled_posts(tmp_path: Path
         "/api/ac-management/extensions/export",
         "/api/ac-management/extensions/audits/{audit_id}/rollback",
         "/api/ac-management/fit-aps/delete",
-        "/api/ac-management/fit-aps/metadata/import",
         "/api/ac-management/fit-aps/omnipeek/preview",
         "/api/ac-management/fit-aps/omnipeek/export",
             "/api/ac-management/fit-aps/export",
             "/api/ac-management/fit-aps/verbose",
         "/api/ac-management/fit-aps/{ap_id}/external-terminal",
-        "/api/ac-management/aps/{ap_id}/metadata",
         "/api/ac-management/local-rebuild/{rebuild_kind}",
         "/api/ac-management/refresh/{refresh_kind}",
         "/api/ac-management/trackside-business/local-rebuild",
@@ -256,6 +254,8 @@ def test_ac_management_router_exposes_only_fixed_controlled_posts(tmp_path: Path
         "/api/ac-management/actions/plans/{plan_id}/execute",
         "/api/ac-management/actions/plans/{plan_id}/reconcile",
     }
+    for endpoint in ("fit-aps/metadata/import", "aps/{ap_id}/metadata"):
+        assert "post" in app.openapi()["paths"][f"/api/rail-transit/infrastructure/{endpoint}"]
     assert {(path, method) for path, method in routes if method == "PUT"} == {
         ("/api/ac-management/deployments", "PUT"),
         ("/api/ac-management/fit-aps/omnipeek/preferences", "PUT"),

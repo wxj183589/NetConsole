@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.maintenance.stage_rail_engineering import retire_device_engineering_columns, stage
 from tests.support.ac_management_web_fixture import (
     build_ac_management_fixture,
     sync_ac_management_optical_current,
@@ -22,6 +23,17 @@ from netconsole.services.config_lifecycle_service import extract_h3c_configurati
 
 def _fingerprint(path: Path) -> tuple[str, int]:
     return hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns
+
+
+def test_summary_reads_rebuilt_device_engineering(tmp_path: Path) -> None:
+    paths, source, _ = build_ac_management_fixture(tmp_path)
+    rebuilt = paths.site_db_path("rebuilt")
+    stage(source, rebuilt)
+    retire_device_engineering_columns(rebuilt)
+
+    summary = AcManagementQueryService(paths).get_summary("rebuilt")
+    assert summary.ap_total == 3
+    assert [ac.management_ip for ac in summary.acs] == ["10.0.0.1"]
 
 
 def test_row_value_supports_sqlite_rows_dicts_and_missing_fields(tmp_path: Path) -> None:
