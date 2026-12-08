@@ -100,6 +100,11 @@ async function save(): Promise<void> {
             <td>{{ formatOpticalPower(optical.switch_rx_power) }}</td><td>{{ optical.switch_collected_at || '—' }}</td>
             <td>{{ opticalStatusPresentation(optical.switch_rx_status).label }}</td>
           </template>
+          <template v-else-if="optical.switch_rx_source === 'neighbor_rx_power' && formatOpticalPower(optical.switch_rx_power) !== '--'">
+            <td>{{ formatOpticalPower(optical.switch_rx_power) }}</td>
+            <td>{{ t('trackside.optical.unknown_sample_time', '原端口采集时间未知') }}</td>
+            <td>{{ t('trackside.optical.historical_switch_reading', '历史端口读数') }}</td>
+          </template>
           <template v-else><td>—</td><td>—</td><td>{{ t('trackside.optical.uncollected', '尚未采集') }}</td></template>
         </tr>
       </tbody>
