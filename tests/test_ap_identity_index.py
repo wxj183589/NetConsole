@@ -1328,3 +1328,35 @@ def test_runtime_cache_coalesces_and_retains_revision(tmp_path, monkeypatch):
     assert runtime.lookup(macs[:1]).contexts.keys() == {"001122334455"}
     assert sum(statement.lstrip().upper().startswith("SELECT") for statement in statements) == cold_selects
     print(f"runtime cache cold SELECT={cold_selects}, warm SELECT=0")
+
+
+def test_runtime_cache_recovers_after_transient_loader_failure(tmp_path):
+    from time import monotonic, sleep
+
+    from netconsole.services.ap_identity.runtime_context import (
+        ApRuntimeContextService,
+        load_site_contexts,
+    )
+
+    _database, _repository, identity = _fixture(tmp_path)
+    identity.publish_collection("test_recovery")
+    failed = False
+
+    def load(matches):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError("temporary source failure")
+        return load_site_contexts(identity, matches)
+
+    runtime = ApRuntimeContextService(identity, load)
+    macs = ["00:11:22:33:44:55"]
+    runtime.lookup(macs)
+    deadline = monotonic() + 3
+    while runtime.lookup(macs).status != "stale" and monotonic() < deadline:
+        sleep(0.005)
+    assert runtime.lookup(macs).status == "stale"
+    while not runtime.lookup(macs).contexts and monotonic() < deadline:
+        sleep(0.005)
+    assert runtime.lookup(macs).status == "ready"
+    runtime.close()
