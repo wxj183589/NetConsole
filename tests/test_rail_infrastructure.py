@@ -856,3 +856,57 @@ def test_ap_special_area_requires_not_applicable_direction(tmp_path):
             "demo", request, station_name="车站A",
             valid_sections={"stabling-a": ("车站A存车线", "none", "stabling")}, preview=True,
         )
+
+
+def test_ap_runtime_context_core_serves_distinct_client_processes(tmp_path):
+    import json
+    import socket
+    import subprocess
+    import sys
+    from threading import Thread
+    from time import monotonic, sleep
+
+    import uvicorn
+
+    from netconsole.core.paths import PathResolver
+    from netconsole.services.ap_identity import ApIdentityMapService
+
+    paths = PathResolver(app_root=tmp_path / "app", data_root=tmp_path / "data")
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    expected = ApIdentityMapService(database).publish_collection("test_clients").revision
+    app = create_app(paths=paths, frontend_dist=tmp_path / "missing")
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    url = f"http://127.0.0.1:{sock.getsockname()[1]}/api/rail-transit/infrastructure/ap-runtime-context?site_id=demo&mac=00:11:22:33:44:55"
+    server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="error"))
+    thread = Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    child = """
+import json, sys, time, urllib.request
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline:
+    with urllib.request.urlopen(sys.argv[1], timeout=2) as response:
+        data = json.load(response)
+    if data["contexts"]:
+        print(json.dumps(data))
+        break
+    time.sleep(0.02)
+else:
+    raise SystemExit("context lookup timed out")
+"""
+    try:
+        deadline = monotonic() + 5
+        while not server.started and monotonic() < deadline:
+            sleep(0.01)
+        assert server.started
+        first = json.loads(subprocess.check_output([sys.executable, "-c", child, url], timeout=8))
+        second = json.loads(subprocess.check_output([sys.executable, "-c", child, url], timeout=8))
+        assert first == second
+        assert first["revision"] == expected
+        assert "001122334455" in first["contexts"]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+        app.state.rail_infrastructure_application_service.close_runtime_contexts()
+        sock.close()
