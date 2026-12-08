@@ -1355,6 +1355,9 @@ def create_app(
         guard=rail_infrastructure_write_guard,
         resolve_site=site_application_service.registry.resolve_directory_name,
     )
+    app.state.ac_mesh_link_query_service.runtime_context_for_site = (
+        app.state.rail_infrastructure_application_service.runtime_context
+    )
     from netconsole.application.rail_transit.ap_design_application_service import RailApDesignApplicationService
     app.state.rail_ap_design_application_service = RailApDesignApplicationService(
         paths,

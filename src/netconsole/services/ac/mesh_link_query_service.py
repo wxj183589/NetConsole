@@ -133,6 +133,14 @@ class AcMeshLinkQueryService:
         self.stale_seconds = max(self.fresh_seconds, int(stale_seconds))
         self._ap_cache: dict[str, tuple[tuple[int, int, int, int], _ApIndexes]] = {}
         self._ap_cache_lock = threading.Lock()
+        self.runtime_context_for_site = None
+
+    def _peer_matches(self, site_id: str, identity_query, macs):
+        if self.runtime_context_for_site is not None:
+            snapshot = self.runtime_context_for_site(site_id, peer=True).lookup(macs)
+            if snapshot.status == "ready":
+                return {key: context.identity for key, context in snapshot.contexts.items()}
+        return identity_query.resolve_peer_macs(macs).matches
 
     def current_site_id(self) -> str:
         return self.ac_query.current_site_id()
@@ -506,7 +514,7 @@ class AcMeshLinkQueryService:
         resolver = getattr(type(identity_query), "resolve_peer_mac", None)
         selected_dicts = [dict(row) for row in selected_rows]
         identity_batch = (
-            identity_query.resolve_peer_macs([row.get("local_mac") for row in selected_dicts]).matches
+            self._peer_matches(site_id, identity_query, [row.get("local_mac") for row in selected_dicts])
             if str(getattr(resolver, "__module__", "")).startswith("netconsole.")
             else {}
         )
@@ -794,7 +802,7 @@ class AcMeshLinkQueryService:
             resolver = getattr(type(identity_query), "resolve_peer_mac", None)
             use_batch_identity = str(getattr(resolver, "__module__", "")).startswith("netconsole.")
             identity_batch = (
-                identity_query.resolve_peer_macs([row.get("local_mac") for row in raw_rows]).matches
+                self._peer_matches(site_id, identity_query, [row.get("local_mac") for row in raw_rows])
                 if use_batch_identity
                 else {}
             )
