@@ -9,3 +9,9 @@
 ## Phase 2 回归记录
 
 改造前定向基线 42 项通过。变更后 API、持久任务、轨交、设计及身份套件 77 项通过，查询、导出、AP、快照及设计套件 108 项通过，元数据及光衰套件 11 项通过，Renderer 定向 35 项通过。各组有重叠。补充的 API、持久任务与现场回传套件 32 项通过。候选保留设备原始库及设计增量。光衰 DTO 分别暴露 ap_observation 和 switch_observation。真实 Electron 中的绑定更换、版本迁移、两侧观测详情仍待逐操作验收。
+
+## 2026-12-08 九局点 staging 复核
+
+候选 Electron 在 1920×1080 和 2560×1440 下均打开实际 AP 完整详情。示例 24.KXL-S-01 显示两个 Radio、LLDP、AP 侧 −13.10 dBm、交换机侧 −12.98 dBm 及数据过期状态。杭州 9 号线与 hzl10 往返切换成功，hzl10 页面显示 948 个 AP、1,896 条 Radio。
+
+候选 Electron 已实际将 28.XSL-S-01 关联到 YAP26-01，应用重启后再次打开仍显示该绑定，解除后历史包含建立和解除两条记录与原因。重启前后为两个不同源码工作树状态。截图 actual-ap-associated-after-restart.png 和 actual-ap-association-history.png 保存在任务证据目录。批量关联、版本迁移预览和版本恢复仍待真实 UI 验收。

@@ -5,3 +5,9 @@
 工具保留旧表变化告警。变化涉及 schema_metadata、AP 身份 revision 及原空表新增列；完整业务库和附件仍有未验项。完整备份中九个 devices.db 单独还原并检查成功。
 
 本机证据目录为 `test-data/NetConsole/domain-evidence-01a2524b`。逐局点结果见 reconciliation.json、crash-recovery.json、backup-restore-devices.json 和 design-increment.json。
+
+## 2026-12-08 九局点 staging 复核
+
+逐库检查 9 个 staging devices.db，轨交 Schema v8、698 台设备工程归属、integrity_check、foreign_key_check 及逐表逻辑指纹均通过。杭州 9 号线 2 条活动设计关联可解析。657 个 SQLite 备份文件及对应边车分别执行过隔离还原，完整应用级切换回滚仍待验收。证据为 staging-devices-reconciliation.json 与 backup-restore-sqlite.jsonl。
+
+隔离演练完成实际目录切换及回滚。切换后的 50,006 个文件和回滚后的 45,174 个文件逐一校验通过，原 16,294 个子目录恢复。证据为 rollback-drill-switched-verify.json 和 rollback-drill-restored-verify.json。

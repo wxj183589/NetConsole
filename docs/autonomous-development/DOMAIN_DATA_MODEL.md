@@ -18,3 +18,7 @@
 ## 轨交工程写入现状（d155f504）
 
 轨交 Schema v7 的 `rail_ap_engineering` 以 `ap_uuid` 唯一约束保存手工工程资料。`rail_ap_engineering_read` 优先选择轨交行，无轨交行时读取旧 AC 元数据。保存前后值与实体写入位于同一 SQLite 事务，审计表为 `rail_infra_relation_audit`。AP 与设计点位通过原设计关联表保持独立。`devices.station`、`devices.project_phase` 仍有历史消费者，设备域完全收口待验收。
+
+## 2026-12-08 九局点 staging 复核
+
+轨交 Schema v8 新增 rail_device_engineering，主键 device_uuid 引用设备身份。工程站点 ID、归档站名和建设阶段由轨交写入。现有 devices 站名、站点 ID 和阶段列作为旧查询的兼容投影。工程写入与 rail_infra_relation_audit 同事务提交。

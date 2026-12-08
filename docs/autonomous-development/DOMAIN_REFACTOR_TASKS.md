@@ -33,3 +33,15 @@
 | 生产部署 | 最终目录通过验收 | BLOCKED | DATA_MIGRATION_FINAL_REPORT.md |
 | 回滚验证 | 完整备份 | PARTIAL，九设备库隔离恢复通过，完整应用切换演练待执行 | backup-restore-devices.json |
 | Electron | 设备候选库 | PARTIAL，双尺寸四页面读取通过 | electron.json |
+
+## 2026-12-08 九局点 staging 复核
+
+| 工作项 | 依赖 | 当前状态 | 证据 |
+| --- | --- | --- | --- |
+| 设备工程写入与现场回传 | 轨交 v8 | 设备工程归属有独立事务写入和审计。旧现场包的 AP 工程更新、冲突处理和重放已有回归 | test_device_repository.py、test_site_storage.py |
+| 九局点隔离重建 | 已验证生产备份 | PASS，698 个设备 UUID 均有工程归属行，外键及完整性通过 | staging-devices-reconciliation.json |
+| 开发附件 | 局点 UUID、采集批次和完整路径 | PASS，补齐 5,323 个文件。347 条缺失引用按用户决定保留 | verified-development-attachments.json、attachment-classification.json |
+| 安装态写入与生产切换 | 新旧程序一致读取工程变更 | BLOCKED，既有安装程序的写入无法被轨交权威读取 | installed-writer-compatibility.json |
+| 完整应用回滚及目标根验收 | 可兼容工作的生产程序 | PARTIAL，657 个 SQLite 文件已还原核验，生产未切换 | backup-restore-sqlite.jsonl |
+
+实现提交 8d150728、61f1e1bc。设备 API 与分类定向测试 123 项、旧导入 37 项、Renderer 61 项通过，TypeScript、Renderer Build、Ruff 和 Python 编译通过。隔离演练完成实际目录切换及回滚。切换后的 50,006 个文件和回滚后的 45,174 个文件逐一校验通过，原 16,294 个子目录恢复。证据为 rollback-drill-switched-verify.json 和 rollback-drill-restored-verify.json。

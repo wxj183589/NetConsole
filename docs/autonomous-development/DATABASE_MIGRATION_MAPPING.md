@@ -17,3 +17,7 @@
 ## 已实施的映射
 
 `ac_fit_ap_metadata` 的 17 个业务及时间字段进入 `rail_ap_engineering`，键为实际 AP 的 `ap_uuid`。九库源字段集合对目标执行 EXCEPT，缺行均为零。设计增量先核验局点 UUID、设计 Schema、列、活动 AP 及外键，再按事务导入。杭州 9 号线两条活动绑定与两条历史记录保留。设备一期/二期冲突按生产原值保留。
+
+## 2026-12-08 九局点 staging 复核
+
+devices.device_uuid 对应 rail_device_engineering.device_uuid。回填保留原 station_id、station、project_phase 和 updated_at。hzl10 两侧各自独有的 42 个设备 UUID 的名称与规范地址成对匹配，保留生产身份。杭州 9 号线的开发测试设备及其两个 AP 排除。开发附件按同局点 UUID 和完整批次路径定位，文件散列记录在 verified-development-attachments.json。
