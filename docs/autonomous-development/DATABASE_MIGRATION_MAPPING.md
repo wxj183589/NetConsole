@@ -13,3 +13,7 @@
 | rail_ap_design_association、rail_ap_design_association_history | 轨交绑定与历史 | 按点位、版本、实际 AP 核验绑定、解除、更换和历史操作 |
 
 生产 hzdt-09 缺少开发库已有的设计表。缺表、空表及存有业务事实的表分别记录；其他历史数据库及附件仍需按物理清单核对。
+
+## 已实施的映射
+
+`ac_fit_ap_metadata` 的 17 个业务及时间字段进入 `rail_ap_engineering`，键为实际 AP 的 `ap_uuid`。九库源字段集合对目标执行 EXCEPT，缺行均为零。设计增量先核验局点 UUID、设计 Schema、列、活动 AP 及外键，再按事务导入。杭州 9 号线两条活动绑定与两条历史记录保留。设备一期/二期冲突按生产原值保留。

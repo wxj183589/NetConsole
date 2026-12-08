@@ -16,3 +16,20 @@
 | T50–52 | Electron、审计和交接 | T43 | 双分辨率、重启、多局点、远端 SHA | PENDING |
 
 产品提交按本文件 Git 历史和 DevStatus 追溯。生产仅执行只读盘点。
+
+## 2026-12-08 Phase 2–4 实际进度
+
+实现提交 `d155f504`。证据文件位于 Workspace 的 `test-data/NetConsole/domain-evidence-01a2524b`，全量备份和清单位于同级 `production-backup-01a2524b`。以下记录接续上表。
+
+| 工作项 | 依赖 | 状态 | 提交或证据 |
+| --- | --- | --- | --- |
+| AP 元数据写入、轨交 API | T03、T13 | PASS，编辑和导入进入轨交服务，按 AP UUID 审计 | d155f504，API 与持久任务测试 |
+| AP 解析、设计与两侧收光 | T03 | PARTIAL，定向回归通过，详情和版本操作待实机闭环 | AP_PIPELINE_COMPATIBILITY.md |
+| 三域服务解耦 | 轨交 API | PARTIAL，设备 station/project_phase 和部分同步路径待收口 | DOMAIN_DATA_MODEL.md |
+| 轨交新 Schema 与隔离重建 | 生产基线 | PARTIAL，九个设备库达到 v7，其余业务库待验收 | reconciliation.json |
+| 生产九局点基线 | 目标根只读盘点 | PASS，完整文件已核验 | verification.json、sha256-manifest.jsonl |
+| 开发增量与冲突 | UUID、逐行业务数据 | PARTIAL，已迁入杭州 9 号线设计，设备差异待归因 | design-increment.json、shared-site-row-comparison.json |
+| 最终数据目录生成 | 业务库、附件与开发增量闭合 | BLOCKED，附件存在未解析路径 | attachment-classification.json |
+| 生产部署 | 最终目录通过验收 | BLOCKED | DATA_MIGRATION_FINAL_REPORT.md |
+| 回滚验证 | 完整备份 | PARTIAL，九设备库隔离恢复通过，完整应用切换演练待执行 | backup-restore-devices.json |
+| Electron | 设备候选库 | PARTIAL，双尺寸四页面读取通过 | electron.json |

@@ -5,3 +5,7 @@
 原始样本沿用 tests/fixtures/h3c/ac 下的文件。real_fit_ap_lldp_neighbor.txt 的 SHA-256 为 F66AE753891E246FEBF4AF08E94AB9A7658C72C746079AD0382A23DDF9C91D5A。real_fit_ap_transceiver_diagnosis.txt 为 36A090066FED61D974256985372E1B33167699C4EF7886D415BCF7DDE070E20A。两个输入由 test_ac_management.py 的 test_fit_ap_optical_parser_handles_real_machine_lldp_and_transceiver 消费。
 
 定向基线运行 test_fit_ap_global_serial_unique.py、test_fit_ap_identity_reconciliation.py、test_fit_ap_optical_partial_success.py、test_rail_ap_design_repository.py，42 项通过。设计快照、实际资源、点位身份和关联历史的真实行数见 DOMAIN_DATA_MODEL.md。完整回放还需逐 AP 对比规范化序列号、MAC、AC、Radio、LLDP、冲突、去重与绑定。工程关联按稳定点位 ID 和实际 AP 身份复核，并覆盖解除、更换、版本同步、Excel 往返与原始输入回放。
+
+## Phase 2 回归记录
+
+改造前定向基线 42 项通过。变更后 API、持久任务、轨交、设计及身份套件 77 项通过，查询、导出、AP、快照及设计套件 108 项通过，元数据及光衰套件 11 项通过，Renderer 定向 35 项通过。各组有重叠。补充的 API、持久任务与现场回传套件 32 项通过。候选保留设备原始库及设计增量。光衰 DTO 分别暴露 ap_observation 和 switch_observation。真实 Electron 中的绑定更换、版本迁移、两侧观测详情仍待逐操作验收。
