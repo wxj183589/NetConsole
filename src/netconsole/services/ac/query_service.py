@@ -12,6 +12,7 @@ from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable
 
 from netconsole.core.database import Database
@@ -193,6 +194,38 @@ class AcManagementQueryService:
     ) -> None:
         self.paths = paths
         self._now_provider = now_provider or (lambda: datetime.now(timezone.utc))
+        self._ap_detail_lock = Lock()
+        self._ap_detail_pages: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[tuple, dict]] = {}
+
+    @staticmethod
+    def _database_signature(path: Path) -> tuple:
+        values = []
+        for candidate in (path, path.with_name(path.name + "-wal")):
+            try:
+                stat = candidate.stat()
+                values.append((stat.st_ino, stat.st_size, stat.st_mtime_ns))
+            except FileNotFoundError:
+                values.append(None)
+        return tuple(values)
+
+    def _ap_detail_page(self, site_id: str, keys: tuple[tuple[str, str], ...]) -> dict:
+        path = self._db_path(site_id)
+        cache_key = (site_id, keys)
+        signature = self._database_signature(path)
+        with self._ap_detail_lock:
+            cached = self._ap_detail_pages.get(cache_key)
+            if cached and cached[0] == signature:
+                return cached[1]
+        repository = AcRepository(_ReadonlyDatabase(path))  # type: ignore[arg-type]
+        details = repository.list_fit_ap_details_for_keys(keys)
+        if self._database_signature(path) == signature:
+            with self._ap_detail_lock:
+                self._ap_detail_pages.pop(cache_key, None)
+                self._ap_detail_pages[cache_key] = (signature, details)
+                while len(self._ap_detail_pages) > 64:
+                    del self._ap_detail_pages[next(iter(self._ap_detail_pages))]
+        return details
+
 
     def current_site_id(self, default: str = "demo") -> str:
         try:
@@ -444,13 +477,8 @@ class AcManagementQueryService:
         ]
 
     def _enrich_ap_page_details(self, site_id: str, page: AcApPageDTO) -> AcApPageDTO:
-        repository = AcRepository(_ReadonlyDatabase(self._db_path(site_id)))  # type: ignore[arg-type]
-        page_macs = [item.mac for item in page.items]
-        page_details = repository.list_fit_ap_details_for_macs(page_macs)
-        details = {
-            (str(row.get("ac_device_uuid") or ""), str(row.get("ap_uuid") or "")): row
-            for row in page_details
-        }
+        keys = tuple(sorted({(item.ac_id, item.id) for item in page.items}))
+        details = self._ap_detail_page(site_id, keys)
         return page.model_copy(
             update={
                 "items": [

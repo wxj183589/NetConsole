@@ -288,25 +288,22 @@ def test_fit_ap_list_loads_detail_projection_for_current_page_only(
             "software_version": "V7.1",
         }
     )
-    requested_macs: list[list[str]] = []
-    original = AcRepository.list_fit_ap_details_for_macs
+    requested_keys: list[list[tuple[str, str]]] = []
+    original = AcRepository.list_fit_ap_details_for_keys
 
-    def tracked(self: AcRepository, macs: list[str]):
-        requested_macs.append(list(macs))
-        return original(self, macs)
+    def tracked(self: AcRepository, keys):
+        requested_keys.append(list(keys))
+        return original(self, keys)
 
-    monkeypatch.setattr(AcRepository, "list_fit_ap_details_for_macs", tracked)
+    monkeypatch.setattr(AcRepository, "list_fit_ap_details_for_keys", tracked)
 
-    page = AcManagementQueryService(paths).list_aps(
-        "demo",
-        page=1,
-        page_size=1,
-        status="online",
-        sort_by="name",
-    )
+    service = AcManagementQueryService(paths)
+    params = dict(page=1, page_size=1, status="online", sort_by="name")
+    page = service.list_aps("demo", **params)
+    assert service.list_aps("demo", **params) == page
 
     assert len(page.items) == 1
-    assert requested_macs == [[page.items[0].mac]]
+    assert requested_keys == [[(page.items[0].ac_id, page.items[0].id)]]
     assert page.items[0].detail_available is True
     assert page.items[0].software_version == "V7.1"
 
