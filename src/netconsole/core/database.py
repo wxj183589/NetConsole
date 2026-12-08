@@ -398,6 +398,7 @@ def _trackside_ap_revision_schema() -> str:
         "trackside_ap_fit_ap_resource_revision": (
             "ac_fit_ap_resources",
             "ac_fit_ap_metadata",
+            "rail_ap_engineering",
             "ac_fit_ap_unauthenticated",
         ),
         "trackside_ap_optical_revision": ("ac_fit_ap_optical",),
@@ -967,6 +968,14 @@ CREATE TABLE IF NOT EXISTS ac_fit_ap_resources (
     updated_at TEXT NOT NULL,
     UNIQUE(ac_device_uuid, ap_uuid)
 );
+"""
+
+RAIL_AP_ENGINEERING_READ_VIEW = """
+CREATE VIEW IF NOT EXISTS rail_ap_engineering_read AS
+SELECT id, ap_uuid, ap_name, site_name, station_id, station_override_enabled, station_override_source, belong_type, belong_section, section_start_station, section_end_station, yard_name, area_name, mileage, location_note, direction, created_at, updated_at FROM rail_ap_engineering
+UNION ALL
+SELECT id, ap_uuid, ap_name, site_name, station_id, station_override_enabled, station_override_source, belong_type, belong_section, section_start_station, section_end_station, yard_name, area_name, mileage, location_note, direction, created_at, updated_at FROM ac_fit_ap_metadata legacy
+WHERE NOT EXISTS (SELECT 1 FROM rail_ap_engineering r WHERE r.ap_uuid = legacy.ap_uuid);
 """
 
 AC_FIT_AP_METADATA_SCHEMA = """
@@ -2272,6 +2281,7 @@ def _ap_identity_source_revision_schema() -> str:
         "ac_fit_ap_resources",
         "ap_identity_radio_evidence",
         "ac_fit_ap_metadata",
+        "rail_ap_engineering",
         "ap_entities",
         "ac_fit_ap_optical",
         "trackside_ap_view_cache",
@@ -2756,6 +2766,7 @@ class Database:
                     _execute_sql_script_in_transaction(conn, schema_script)
                 stage = "additive_updates"
                 self._apply_additive_schema_updates(conn)
+                conn.execute(RAIL_AP_ENGINEERING_READ_VIEW)
                 stage = "fit_ap_entity_resource_scope_migration"
                 self._apply_fit_ap_serial_unique_migration(conn)
                 stage = "ap_identity_radio_evidence_backfill"

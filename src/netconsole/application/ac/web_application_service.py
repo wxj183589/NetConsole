@@ -64,7 +64,6 @@ from netconsole.services.external_terminal import (
 )
 from netconsole.services.ap_identity import ApIdentityQueryService
 from netconsole.services.ap_identity.normalizers import normalize_mac_key
-from netconsole.services.fit_ap_import_export import normalize_ap_direction
 from netconsole.services.job_center.local_process_adapter import LocalProcessAdapter, LocalProcessCompletion
 from netconsole.services.job_center.task_application_service import TaskApplicationService, TaskResourceConflictError
 from netconsole.services.job_center.web_export_event_safety import redact_web_task_text, sanitize_web_export_snapshot
@@ -78,7 +77,7 @@ from netconsole.services.omnipeek_name_table_service import (
     save_omnipeek_color_settings,
 )
 from netconsole.services.netmiko_connection import ConnectionTarget
-from netconsole.utils.mileage import mileage_storage_text
+from netconsole.application.rail_transit.ap_engineering_service import RailApEngineeringService
 
 
 ACTION_DEFINITIONS = {
@@ -744,128 +743,11 @@ class AcWebApplicationService:
         )
         return self._task_dto(site_id, task_id)
 
-    def start_fit_ap_metadata_import(self, site_id: str, *, file_name: str, content: bytes) -> AcWebTaskDTO:
-        site_id = self._site(site_id)
-        suffix = Path(str(file_name or "")).suffix.casefold()
-        if suffix not in {".csv", ".xlsx"}:
-            raise AcWebActionError("IMPORT_TYPE_INVALID", "FIT-AP 元数据只支持 CSV 或 XLSX")
-        if not content:
-            raise AcWebActionError("IMPORT_EMPTY", "FIT-AP 元数据导入文件为空")
-        if len(content) > 20 * 1024 * 1024:
-            raise AcWebActionError("IMPORT_TOO_LARGE", "FIT-AP 元数据导入文件不能超过 20 MiB")
-        task_id = f"ac-web-metadata-{uuid4().hex}"
-        input_root = self.paths.trackside_ap_outputs_dir(site_id) / "web_imports"
-        input_path = (input_root / f"{task_id}{suffix}").resolve()
-        if input_root.resolve() not in input_path.parents:
-            raise AcWebActionError("IMPORT_PATH_INVALID", "FIT-AP 元数据暂存路径无效")
-        pending = input_path.with_suffix(f"{suffix}.tmp")
-        try:
-            input_root.mkdir(parents=True, exist_ok=True)
-            pending.write_bytes(content)
-            os.replace(pending, input_path)
-        except OSError as exc:
-            pending.unlink(missing_ok=True)
-            raise AcWebActionError("IMPORT_STAGE_FAILED", "FIT-AP 元数据导入文件暂存失败") from exc
-
-        def completed(_value: LocalProcessCompletion) -> None:
-            self._cleanup_task_runtime(site_id, task_id)
-
-        try:
-            self.process_adapter.start_job(
-                BackgroundJob(
-                    job_id=task_id,
-                    task_type="fit_ap_metadata_import",
-                    params={
-                        "site_name": site_id,
-                        "db_path": str(self.paths.site_db_path(site_id)),
-                        "app_root": str(self.paths.app_root),
-                        "data_root": str(self.paths.data_root),
-                        "task_name": "导入 FIT-AP 元数据",
-                        "owner": self._OWNER,
-                        "task_source": "local",
-                        "path": str(input_path),
-                    },
-                ),
-                on_complete=completed,
-            )
-        except Exception:
-            input_path.unlink(missing_ok=True)
-            pending.unlink(missing_ok=True)
-            raise
-        return self._task_dto(site_id, task_id)
-
-    def start_fit_ap_metadata_save(
-        self,
-        site_id: str,
-        *,
-        ac_id: str,
-        ap_id: str,
-        metadata: dict[str, object],
-    ) -> AcWebTaskDTO:
-        site_id = self._site(site_id)
-        device_uuid = str(self._target(site_id, ac_id).device_uuid)
-        ap_uuid = str(ap_id or "").strip()
-        resource = self._repository(site_id).get_fit_ap_resource_by_uuid(device_uuid, ap_uuid)
-        if resource is None:
-            raise AcWebActionError("AP_TARGET_NOT_AUTHORIZED", "目标 FIT-AP 不属于当前 AC")
-        repository = self._repository(site_id)
-        has_station_contract = "station_id" in metadata or "station_override_enabled" in metadata
-        station_id = str(metadata.get("station_id") or "").strip()
-        station_enabled = bool(metadata.get("station_override_enabled"))
-        station_name = ""
-        if has_station_contract and station_enabled:
-            with repository.database.connect() as conn:
-                station = conn.execute(
-                    """
-                    SELECT station_name
-                    FROM ap_extension_points
-                    WHERE belong_type = '__base_station__' AND station_id = ?
-                    ORDER BY id
-                    LIMIT 2
-                    """,
-                    (station_id,),
-                ).fetchall()
-            if len(station) != 1 or not str(station[0]["station_name"] or "").strip():
-                raise AcWebActionError("STATION_NOT_FOUND", "手工覆盖站点必须选择正式站点")
-            station_name = str(station[0]["station_name"] or "").strip()
-        payload = {
-            "ap_uuid": ap_uuid,
-            "ap_name": str(resource.get("ap_name") or ""),
-            "mileage": mileage_storage_text(metadata.get("mileage")),
-            "location_note": str(metadata.get("location_note") or "").strip(),
-            "direction": normalize_ap_direction(str(metadata.get("direction") or "")),
-        }
-        if has_station_contract:
-            payload.update(
-                {
-                    "station_id": station_id if station_enabled else "",
-                    "station_override_enabled": station_enabled,
-                    "site_name": station_name if station_enabled else "",
-                }
-            )
-        else:
-            # Legacy clients are kept readable; the Vue path always uses station_id.
-            payload["site_name"] = str(metadata.get("site_name") or "").strip()
-        task_id = f"ac-web-metadata-save-{uuid4().hex}"
-        self.process_adapter.start_job(
-            BackgroundJob(
-                job_id=task_id,
-                task_type="fit_ap_metadata_save",
-                params={
-                    "site_name": site_id,
-                    "db_path": str(self.paths.site_db_path(site_id)),
-                    "app_root": str(self.paths.app_root),
-                    "data_root": str(self.paths.data_root),
-                    "task_name": "保存 FIT-AP 元数据",
-                    "owner": self._OWNER,
-                    "task_source": "local",
-                    "device_uuid": device_uuid,
-                    "ac_uuid": device_uuid,
-                    "metadata": payload,
-                },
-            )
+    def rail_ap_engineering(self) -> RailApEngineeringService:
+        return RailApEngineeringService(
+            self.paths, self.process_adapter, self._target, self._task_dto,
+            self._cleanup_task_runtime, self._OWNER, self.base_import_service.guard,
         )
-        return self._task_dto(site_id, task_id)
 
     def start_omnipeek_preview(
         self,

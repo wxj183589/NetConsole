@@ -5,6 +5,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 import sqlite3
+from netconsole.repositories.rail_ap_engineering_repository import engineering_read_source
 from time import monotonic
 
 from netconsole.core.database import Database
@@ -414,7 +415,7 @@ class ApIdentityRepository:
         rows = [
             dict(row)
             for row in connection.execute(
-                """
+                f"""
                 SELECT r.*,
                        d.device_vendor AS vendor,
                        f.model AS ac_model,
@@ -428,7 +429,7 @@ class ApIdentityRepository:
                        m.location_note AS metadata_location_note,
                        m.direction AS metadata_direction
                 FROM ac_fit_ap_resources r
-                LEFT JOIN ac_fit_ap_metadata m ON m.ap_uuid = r.ap_uuid
+                LEFT JOIN {engineering_read_source(connection)} m ON m.ap_uuid = r.ap_uuid
                 LEFT JOIN devices d ON d.device_uuid = r.ac_device_uuid
                 LEFT JOIN device_facts f ON f.device_uuid = r.ac_device_uuid
                 ORDER BY r.updated_at DESC, r.id DESC

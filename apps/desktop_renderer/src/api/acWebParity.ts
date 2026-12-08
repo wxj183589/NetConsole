@@ -73,7 +73,7 @@ export function deleteAcFitAps(acId: string, apIds: string[]): Promise<AcWebTask
 export function importAcFitApMetadata(file: File): Promise<AcWebTask> {
   const form = new FormData()
   form.append('file', file)
-  return apiRequest<AcWebTask>(`${root}/fit-aps/metadata/import`, { method: 'POST', body: form })
+  return apiRequest<AcWebTask>(`/api/rail-transit/infrastructure/fit-aps/metadata/import`, { method: 'POST', body: form })
 }
 
 export function saveAcFitApMetadata(
@@ -88,7 +88,7 @@ export function saveAcFitApMetadata(
     direction: string
   },
 ): Promise<AcWebTask> {
-  return apiRequest<AcWebTask>(`${root}/aps/${encodeURIComponent(apId)}/metadata`, {
+  return apiRequest<AcWebTask>(`/api/rail-transit/infrastructure/aps/${encodeURIComponent(apId)}/metadata`, {
     method: 'POST',
     body: JSON.stringify({ ac_id: acId, ...metadata }),
   })

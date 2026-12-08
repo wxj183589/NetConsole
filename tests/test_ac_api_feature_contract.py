@@ -41,6 +41,7 @@ from netconsole.services.rail_transit.base_data_write_guard import BaseDataWrite
 from netconsole.services.rail_transit.import_preview_service import RailTransitImportPreviewService
 
 AC_FEATURE_IDS = (
+    "capability.rail_infrastructure.write",
     "capability.ac.extensions",
     "capability.ac.extensions.preview",
     "capability.ac.extensions.apply",
@@ -166,7 +167,7 @@ def test_fit_ap_metadata_import_api_starts_persistent_job(tmp_path: Path, monkey
     ).encode("utf-8-sig")
     with client:
         response = client.post(
-            "/api/ac-management/fit-aps/metadata/import",
+            "/api/rail-transit/infrastructure/fit-aps/metadata/import",
             files={"file": ("metadata.csv", content, "text/csv")},
         )
 
@@ -183,7 +184,7 @@ def test_fit_ap_metadata_save_api_starts_normalized_persistent_job(
     client, service = _client(tmp_path, monkeypatch)
     with client:
         response = client.post(
-            "/api/ac-management/aps/ap-online/metadata",
+            "/api/rail-transit/infrastructure/aps/ap-online/metadata",
             json={
                 "ac_id": "ac-1",
                 "site_name": "Web站",

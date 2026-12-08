@@ -19,6 +19,7 @@ from netconsole.core.device_credential_store import (
     credential_reentry_count,
     sanitize_device_credentials_for_package,
 )
+from netconsole.repositories.rail_ap_engineering_repository import engineering_read_source
 from netconsole.core.paths import PathResolver
 from netconsole.core.sqlite_utils import connect_sqlite
 from netconsole.core.version import APP_VERSION
@@ -74,7 +75,7 @@ _MERGE_TABLES = {
     "collect_runs": ("collect_run_uuid",),
     "device_facts": ("device_uuid",),
     "ac_fit_ap_resources": ("ap_uuid",),
-    "ac_fit_ap_metadata": ("ap_uuid",),
+    "rail_ap_engineering": ("ap_uuid",),
     "ap_entities": ("ap_uuid",),
     "ap_resource_snapshots": ("snapshot_uuid",),
     "ap_lldp_history": ("history_uuid",),
@@ -983,20 +984,30 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
         base_db.row_factory = sqlite3.Row
         returned_db.row_factory = sqlite3.Row
         tables = _table_names(returned_db)
+        rail_table = "rail_ap_engineering"
+        if "ac_fit_ap_metadata" in tables and rail_table in _table_names(local_db):
+            tables.discard("ac_fit_ap_metadata")
+            tables.add(rail_table)
         for table in sorted(tables):
             key_columns = _MERGE_TABLES.get(table)
             if not key_columns:
                 if table not in {"schema_metadata", "sqlite_sequence"}:
                     unsupported_records += _table_count(returned_db, table)
                 continue
-            if table not in _table_names(local_db) or table not in _table_names(
-                base_db
-            ):
-                unsupported_records += _table_count(returned_db, table)
+            if table == rail_table and rail_table in _table_names(local_db):
+                local_source, base_source, return_source = (
+                    engineering_read_source(db) for db in (local_db, base_db, returned_db)
+                )
+            else:
+                local_source = base_source = return_source = table
+            if table not in _table_names(local_db) or (
+                base_source == table and table not in _table_names(base_db)
+            ) or (base_source == "ac_fit_ap_metadata" and base_source not in _table_names(base_db)):
+                unsupported_records += _table_count(returned_db, return_source)
                 continue
-            base_rows = _rows_by_key(base_db, table, key_columns)
-            local_rows = _rows_by_key(local_db, table, key_columns)
-            returned_rows = _rows_by_key(returned_db, table, key_columns)
+            base_rows = _rows_by_key(base_db, base_source, key_columns)
+            local_rows = _rows_by_key(local_db, local_source, key_columns)
+            returned_rows = _rows_by_key(returned_db, return_source, key_columns)
             for key in sorted(
                 set(base_rows) | set(returned_rows), key=lambda value: repr(value)
             ):
@@ -1100,6 +1111,18 @@ def _apply_database_plan(
         connection.row_factory = sqlite3.Row
         connection.execute("BEGIN IMMEDIATE")
         try:
+            # Materialize legacy rows only when a merge needs to update their rail-owned projection.
+            rail_keys = {action.key[0] for action in plan.actions if action.table == "rail_ap_engineering" and action.update_values}
+            rail_keys.update(key for (table, key), values in actions_by_entity.items() if table == "rail_ap_engineering" and "__entity__" not in values)
+            if rail_keys:
+                from netconsole.repositories.rail_ap_engineering_repository import FIT_AP_METADATA_FIELDS
+
+                columns = ", ".join(FIT_AP_METADATA_FIELDS)
+                connection.executemany(
+                    f"INSERT INTO rail_ap_engineering ({columns}) SELECT {columns} FROM ac_fit_ap_metadata legacy "
+                    "WHERE ap_uuid=? AND NOT EXISTS (SELECT 1 FROM rail_ap_engineering r WHERE r.ap_uuid=legacy.ap_uuid)",
+                    [(key,) for key in rail_keys],
+                )
             for action in plan.actions:
                 if action.insert_values is not None:
                     values = dict(action.insert_values)

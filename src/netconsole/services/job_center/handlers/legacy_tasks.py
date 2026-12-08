@@ -1991,8 +1991,10 @@ def _fit_ap_detail_load(params: dict[str, Any], progress: ProgressCallback | Non
 
 
 def _fit_ap_metadata_save(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    metadata = _ac_repository(params).upsert_fit_ap_metadata(
-        dict(params.get("metadata") or {})
+    from netconsole.repositories.rail_ap_engineering_repository import RailApEngineeringRepository
+
+    metadata = RailApEngineeringRepository(_ac_repository(params).database).save(
+        dict(params.get("metadata") or {}), ac_uuid=str(params.get("ac_uuid") or params.get("device_uuid") or "")
     )
     _rebuild_ap_identity_index(params, "ac_metadata_saved")
     return {"metadata": metadata}

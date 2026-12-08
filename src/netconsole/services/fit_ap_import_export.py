@@ -181,20 +181,11 @@ class FitApImportExportService:
                 continue
             mileage = parse_track_mileage(payload["里程"])
             direction = normalize_ap_direction(payload.get("方向") or payload.get("上下行")) or mileage.prefix or ""
-            matched = self.repository.update_ap_entity_extension_by_mac(
-                ap_mac,
-                {
-                    "station": payload["归属站点"],
-                    "milestone": mileage_storage_text(payload["里程"]),
-                    "location_note": payload["点位说明"],
-                    "direction": direction,
-                },
-            )
-            if not matched:
-                skipped += 1
-                errors.append(f"Row {line_number}: AP_MAC {payload['AP_MAC']} not matched")
-                continue
             entity = _lookup_ap_entity_by_mac(entity_rows, ap_mac)
+            if not entity or not entity.get("ap_uuid"):
+                skipped += 1
+                errors.append(f"Row {line_number}: AP_MAC {payload['AP_MAC']} not matched uniquely")
+                continue
             metadata_payload = {
                 "ap_uuid": (entity or {}).get("ap_uuid"),
                 "ap_name": payload.get("AP名称") or (entity or {}).get("ap_name"),
@@ -385,7 +376,8 @@ def _lookup_ap_entity_by_mac(rows: list[dict[str, object | None]], ap_mac: str) 
     normalized = normalize_ap_mac(ap_mac)
     if not normalized:
         return None
-    return next((row for row in rows if normalize_ap_mac(row.get("ap_mac")) == normalized), None)
+    matches = [row for row in rows if normalize_ap_mac(row.get("ap_mac")) == normalized]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _normalize_belong_type(value: object) -> str:

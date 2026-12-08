@@ -36,6 +36,7 @@ _CURRENT_SOURCE_TABLES: dict[str, tuple[str, ...]] = {
     "fit_ap_resource_revision": (
         "ac_fit_ap_resources",
         "ac_fit_ap_metadata",
+        "rail_ap_engineering",
         "ac_fit_ap_unauthenticated",
     ),
     "optical_data_revision": ("ac_fit_ap_optical",),

@@ -16,7 +16,7 @@ const ap = ref<AcAp>()
 const stations = ref<Station[]>([])
 const error = ref('')
 const busy = ref(true)
-const canWrite = () => isFeatureEnabled('capability.ac.fit_ap.metadata_write')
+const canWrite = () => isFeatureEnabled('capability.ac.fit_ap.metadata_write') && isFeatureEnabled('capability.rail_infrastructure.write')
 const form = reactive({ station_id: '', station_override_enabled: false, mileage: '', location_note: '', direction: '' })
 let disposed = false
 

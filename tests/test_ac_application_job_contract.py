@@ -18,6 +18,7 @@ from tests.support.rail_transit_base_data_fixture import mark_base_data_copy
 
 from tests.support.job_process_test_support import FakeExportProcessAdapter, FakeLocalProcessAdapter
 
+from netconsole.application.rail_transit.ap_engineering_service import RailApEngineeringError
 from netconsole.application.ac.web_application_service import AcWebActionError, AcWebApplicationService
 
 from netconsole.backend.api.main import create_app
@@ -469,10 +470,10 @@ def test_fit_ap_metadata_upload_runs_existing_import_job_and_cleans_staging_file
         f"{ap['ap_name']},{ap['ap_mac']},Web站,ZDK1+200,站台,上行\n"
     ).encode("utf-8-sig")
 
-    with pytest.raises(AcWebActionError) as invalid_type:
-        service.start_fit_ap_metadata_import("demo", file_name="metadata.txt", content=content)
+    with pytest.raises(RailApEngineeringError) as invalid_type:
+        service.rail_ap_engineering().start_fit_ap_metadata_import("demo", file_name="metadata.txt", content=content)
     assert invalid_type.value.code == "IMPORT_TYPE_INVALID"
-    started = service.start_fit_ap_metadata_import("demo", file_name="metadata.csv", content=content)
+    started = service.rail_ap_engineering().start_fit_ap_metadata_import("demo", file_name="metadata.csv", content=content)
     job = normal.jobs[started.task_id]
     input_path = Path(str(job.params["path"]))
     assert input_path.is_file()
@@ -489,8 +490,8 @@ def test_fit_ap_metadata_upload_runs_existing_import_job_and_cleans_staging_file
 def test_fit_ap_metadata_save_validates_ac_scope_and_persists_through_job(tmp_path: Path) -> None:
     paths, _db_path, _files = build_ac_management_fixture(tmp_path)
     service, normal, _export, _tasks = _service(paths)
-    with pytest.raises(AcWebActionError) as foreign:
-        service.start_fit_ap_metadata_save(
+    with pytest.raises(RailApEngineeringError) as foreign:
+        service.rail_ap_engineering().start_fit_ap_metadata_save(
             "demo",
             ac_id="ac-1",
             ap_id="missing-ap",
@@ -498,7 +499,7 @@ def test_fit_ap_metadata_save_validates_ac_scope_and_persists_through_job(tmp_pa
         )
     assert foreign.value.code == "AP_TARGET_NOT_AUTHORIZED"
 
-    started = service.start_fit_ap_metadata_save(
+    started = service.rail_ap_engineering().start_fit_ap_metadata_save(
         "demo",
         ac_id="ac-1",
         ap_id="ap-online",

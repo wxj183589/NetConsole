@@ -2063,7 +2063,7 @@ def test_ac_repository_metadata_crud_batch_edit_and_delete(tmp_path):
     assert [row["ap_name"] for row in repository.list_fit_ap_resources("ac-1")] == [
         "ap-b"
     ]
-    assert repository.get_fit_ap_metadata("ap-a") is None
+    assert repository.get_fit_ap_metadata("ap-a")["site_name"] == "S2"
 
 
 def test_wlan_ap_parser_extracts_summary_and_ap_list():

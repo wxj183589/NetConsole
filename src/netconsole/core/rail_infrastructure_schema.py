@@ -1,8 +1,34 @@
 """Canonical, additive site schema for rail engineering relationships."""
 
-RAIL_INFRASTRUCTURE_SCHEMA_VERSION = "6"
+RAIL_INFRASTRUCTURE_SCHEMA_VERSION = "7"
 
 RAIL_INFRASTRUCTURE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS rail_ap_engineering (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ap_uuid TEXT NOT NULL UNIQUE,
+    ap_name TEXT,
+    site_name TEXT,
+    station_id TEXT NOT NULL DEFAULT '',
+    station_override_enabled INTEGER NOT NULL DEFAULT 0,
+    station_override_source TEXT NOT NULL DEFAULT '',
+    belong_type TEXT,
+    belong_section TEXT,
+    section_start_station TEXT,
+    section_end_station TEXT,
+    yard_name TEXT,
+    area_name TEXT,
+    mileage TEXT,
+    location_note TEXT,
+    direction TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS trg_rail_ap_engineering_revision_insert AFTER INSERT ON rail_ap_engineering BEGIN
+    UPDATE schema_metadata SET value = CAST(value AS INTEGER) + 1, updated_at = NEW.updated_at WHERE key = 'base_data_revision';
+END;
+CREATE TRIGGER IF NOT EXISTS trg_rail_ap_engineering_revision_update AFTER UPDATE ON rail_ap_engineering BEGIN
+    UPDATE schema_metadata SET value = CAST(value AS INTEGER) + 1, updated_at = NEW.updated_at WHERE key = 'base_data_revision';
+END;
 CREATE TABLE IF NOT EXISTS rail_infra_node (
     node_uid TEXT PRIMARY KEY NOT NULL CHECK (length(trim(node_uid)) > 0),
     node_type TEXT NOT NULL CHECK (node_type IN ('station', 'depot', 'parking_yard', 'cocc', 'bocc')),
@@ -212,7 +238,7 @@ CREATE INDEX IF NOT EXISTS ix_device_maintenance_batch_site_time
     ON device_maintenance_batch(site_id, created_at DESC);
 DROP TRIGGER IF EXISTS trg_rail_history_protect_devices;
 INSERT OR REPLACE INTO schema_metadata(key, value, created_at, updated_at)
-VALUES ('rail_infrastructure_schema_version', '6', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+VALUES ('rail_infrastructure_schema_version', '7', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 CREATE TRIGGER IF NOT EXISTS trg_base_revision_rail_infra_node_project_insert
 AFTER INSERT ON rail_infra_node_project BEGIN
     UPDATE schema_metadata SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE key = 'base_data_revision';
@@ -269,6 +295,7 @@ END;
 
 RAIL_INFRASTRUCTURE_TABLES = frozenset(
     (
+        "rail_ap_engineering",
         "rail_infra_node",
         "rail_infra_node_layout",
         "rail_infra_node_name",

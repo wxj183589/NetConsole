@@ -33,7 +33,6 @@ from netconsole.models.api.ac_management import (
     AcExtensionRollbackRequestDTO,
     AcExtensionRollbackResultDTO,
     AcFitApDeleteRequestDTO,
-    AcFitApMetadataSaveRequestDTO,
     AcFitApVerboseRequestDTO,
     AcFitApResourceExportRequestDTO,
     AcLocalRebuildRequestDTO,
@@ -498,50 +497,6 @@ def delete_fit_aps(request: Request, payload: AcFitApDeleteRequestDTO) -> AcWebT
             ac_id=payload.ac_id,
             ap_ids=payload.ap_ids,
             explicit_confirmation=payload.explicit_confirmation,
-        )
-    except AcWebActionError as exc:
-        _raise_web_error(exc)
-
-
-@router.post(
-    "/fit-aps/metadata/import",
-    response_model=AcWebTaskDTO,
-    status_code=status.HTTP_202_ACCEPTED,
-    dependencies=[
-        Depends(require_feature("capability.ac.fit_ap.metadata_import")),
-        Depends(require_feature("capability.ac.refresh")),
-    ],
-)
-async def import_fit_ap_metadata(request: Request, file: UploadFile = File(...)) -> AcWebTaskDTO:
-    try:
-        content = await file.read()
-        return _web_service(request).start_fit_ap_metadata_import(
-            _web_site_id(request),
-            file_name=file.filename or "",
-            content=content,
-        )
-    except AcWebActionError as exc:
-        _raise_web_error(exc)
-    finally:
-        await file.close()
-
-
-@router.post(
-    "/aps/{ap_id}/metadata",
-    response_model=AcWebTaskDTO,
-    status_code=status.HTTP_202_ACCEPTED,
-    dependencies=[
-        Depends(require_feature("capability.ac.fit_ap.metadata_write")),
-        Depends(require_feature("capability.ac.refresh")),
-    ],
-)
-def save_fit_ap_metadata(request: Request, ap_id: str, payload: AcFitApMetadataSaveRequestDTO) -> AcWebTaskDTO:
-    try:
-        return _web_service(request).start_fit_ap_metadata_save(
-            _web_site_id(request),
-            ac_id=payload.ac_id,
-            ap_id=ap_id,
-            metadata=payload.model_dump(exclude={"ac_id"}, exclude_unset=True),
         )
     except AcWebActionError as exc:
         _raise_web_error(exc)

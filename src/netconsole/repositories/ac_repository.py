@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from netconsole.core import app_logger
 from netconsole.core.database import Database
+from netconsole.repositories.rail_ap_engineering_repository import RailApEngineeringRepository, engineering_read_source
 from netconsole.core.fit_ap_serial_identity import (
     clean_fit_ap_serial,
     fit_ap_serial_identity_key,
@@ -178,25 +179,6 @@ FIT_AP_RESOURCE_FIELDS = (
     "updated_at",
 )
 
-FIT_AP_METADATA_FIELDS = (
-    "ap_uuid",
-    "ap_name",
-    "site_name",
-    "station_id",
-    "station_override_enabled",
-    "station_override_source",
-    "belong_type",
-    "belong_section",
-    "section_start_station",
-    "section_end_station",
-    "yard_name",
-    "area_name",
-    "mileage",
-    "location_note",
-    "direction",
-    "created_at",
-    "updated_at",
-)
 
 FIT_AP_DETAIL_FIELDS = (
     "ap_uuid",
@@ -1020,7 +1002,7 @@ class AcRepository:
     def list_all_fit_ap_resources_with_metadata(self) -> list[dict[str, object | None]]:
         with self.database.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT r.*,
                        e.station AS entity_station,
                        e.connection_state,
@@ -1044,7 +1026,7 @@ class AcRepository:
                        m_uuid.direction AS metadata_direction
                 FROM ac_fit_ap_resources r
                 LEFT JOIN ap_entities e ON e.ap_uuid = r.ap_uuid
-                LEFT JOIN ac_fit_ap_metadata m_uuid ON m_uuid.ap_uuid = r.ap_uuid
+                LEFT JOIN {engineering_read_source(conn)} m_uuid ON m_uuid.ap_uuid = r.ap_uuid
                 ORDER BY r.ap_name, r.id
                 """
             ).fetchall()
@@ -1093,7 +1075,7 @@ class AcRepository:
                        m_uuid.direction AS metadata_direction
                 FROM ac_fit_ap_resources r
                 LEFT JOIN ap_entities e ON e.ap_uuid = r.ap_uuid
-                LEFT JOIN ac_fit_ap_metadata m_uuid ON m_uuid.ap_uuid = r.ap_uuid
+                LEFT JOIN {engineering_read_source(conn)} m_uuid ON m_uuid.ap_uuid = r.ap_uuid
                 WHERE {expression} IN ({placeholders})
                 ORDER BY r.ap_name, r.id
                 """,
@@ -1242,7 +1224,11 @@ class AcRepository:
         with self.database.connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT e.* FROM ap_entities e
+                SELECT e.*, m.ap_uuid AS engineering_id, m.site_name AS engineering_station,
+                       m.direction AS engineering_direction, m.mileage AS engineering_mileage,
+                       m.location_note AS engineering_note
+                FROM ap_entities e
+                LEFT JOIN {engineering_read_source(conn)} m ON m.ap_uuid=e.ap_uuid
                 {where}
                 ORDER BY e.ap_name, e.id
                 """,
@@ -1251,6 +1237,11 @@ class AcRepository:
         result = [dict(row) for row in rows]
         for row in result:
             row.pop("serial_identity_key", None)
+            engineering = row.pop("engineering_id")
+            for key, field in (("station", "station"), ("direction", "direction"), ("mileage", "milestone"), ("note", "location_note")):
+                value = row.pop(f"engineering_{key}")
+                if engineering and value is not None:
+                    row[field] = value
         return result
 
     def list_offline_ap_entities(self, ac_device_uuid: str | None = None) -> list[dict[str, object | None]]:
@@ -2671,59 +2662,32 @@ class AcRepository:
 
     def upsert_fit_ap_metadata(self, data: dict[str, object | None]) -> dict[str, object | None]:
         normalized_data = dict(data)
-        if not normalized_data.get("site_name"):
+        if "site_name" not in normalized_data and ("belong_station" in data or "station_name" in data):
             normalized_data["site_name"] = normalized_data.get("belong_station") or normalized_data.get("station_name")
-        if not normalized_data.get("belong_section"):
+        if "belong_section" not in normalized_data and "section_name" in data:
             normalized_data["belong_section"] = normalized_data.get("section_name")
-        payload = self._payload(FIT_AP_METADATA_FIELDS, normalized_data)
-        payload["station_id"] = str(payload.get("station_id") or "")
-        payload["station_override_enabled"] = bool(payload.get("station_override_enabled"))
-        payload["station_override_source"] = str(payload.get("station_override_source") or "")
-        if not payload.get("ap_uuid") and payload.get("ap_name"):
-            resource = self.get_fit_ap_resource_by_name_any_ac(str(payload["ap_name"]))
-            if resource:
-                payload["ap_uuid"] = resource.get("ap_uuid")
-        if not payload.get("ap_uuid"):
-            payload["ap_uuid"] = str(uuid4())
-        if "station_override_enabled" not in normalized_data:
-            payload["station_override_enabled"] = int(bool(payload.get("station_id") or payload.get("site_name")))
-        else:
-            payload["station_override_enabled"] = int(bool(payload.get("station_override_enabled")))
-        if payload["station_override_enabled"] and not payload.get("station_override_source"):
-            payload["station_override_source"] = "manual"
-        if not payload["station_override_enabled"]:
-            payload["station_id"] = ""
-            payload["site_name"] = ""
-            payload["station_override_source"] = ""
-        now = self._now()
-        payload["created_at"] = payload.get("created_at") or now
-        payload["updated_at"] = payload.get("updated_at") or now
-        columns = ", ".join(FIT_AP_METADATA_FIELDS)
-        placeholders = ", ".join("?" for _ in FIT_AP_METADATA_FIELDS)
-        updates = ", ".join(f"{field} = excluded.{field}" for field in FIT_AP_METADATA_FIELDS if field not in {"ap_uuid", "created_at"})
-        with self.database.connect() as conn:
-            conn.execute(
-                f"""
-                INSERT INTO ac_fit_ap_metadata ({columns})
-                VALUES ({placeholders})
-                ON CONFLICT(ap_uuid) DO UPDATE SET {updates}
-                """,
-                [payload[field] for field in FIT_AP_METADATA_FIELDS],
-            )
-            conn.commit()
-        return self.get_fit_ap_metadata_by_uuid(str(payload["ap_uuid"])) or payload
+        if not normalized_data.get("ap_uuid") and normalized_data.get("ap_name"):
+            with self.database.connect() as conn:
+                matches = conn.execute(
+                    "SELECT DISTINCT ap_uuid FROM ac_fit_ap_resources WHERE ap_name = ? LIMIT 2",
+                    (normalized_data["ap_name"],),
+                ).fetchall()
+            if len(matches) != 1:
+                raise ValueError("AP 名称无法唯一确定实际 AP")
+            normalized_data["ap_uuid"] = matches[0][0]
+        return RailApEngineeringRepository(self.database).save(normalized_data)
 
     def get_fit_ap_metadata(self, ap_name: str) -> dict[str, object | None] | None:
         resource = self.get_fit_ap_resource_by_name_any_ac(ap_name)
         if resource and resource.get("ap_uuid"):
             return self.get_fit_ap_metadata_by_uuid(str(resource["ap_uuid"]))
         with self.database.connect() as conn:
-            row = conn.execute("SELECT * FROM ac_fit_ap_metadata WHERE ap_name = ?", (ap_name,)).fetchone()
+            row = conn.execute(f"SELECT * FROM {engineering_read_source(conn)} WHERE ap_name = ?", (ap_name,)).fetchone()
         return dict(row) if row is not None else None
 
     def get_fit_ap_metadata_by_uuid(self, ap_uuid: str) -> dict[str, object | None] | None:
         with self.database.connect() as conn:
-            row = conn.execute("SELECT * FROM ac_fit_ap_metadata WHERE ap_uuid = ?", (ap_uuid,)).fetchone()
+            row = conn.execute(f"SELECT * FROM {engineering_read_source(conn)} WHERE ap_uuid = ?", (ap_uuid,)).fetchone()
         return dict(row) if row is not None else None
 
     def get_fit_ap_resource_by_name_any_ac(self, ap_name: str) -> dict[str, object | None] | None:
@@ -2737,7 +2701,7 @@ class AcRepository:
 
     def list_fit_ap_metadata(self) -> list[dict[str, object | None]]:
         with self.database.connect() as conn:
-            rows = conn.execute("SELECT * FROM ac_fit_ap_metadata ORDER BY ap_name").fetchall()
+            rows = conn.execute(f"SELECT * FROM {engineering_read_source(conn)} ORDER BY ap_name").fetchall()
         return [dict(row) for row in rows]
 
     def update_fit_ap_site(self, ap_uuids: list[str], site_name: str) -> int:
@@ -2993,7 +2957,6 @@ class AcRepository:
                 f"AND ap_uuid IN ({placeholders})",
                 [ac_device_uuid, *ap_uuids],
             )
-            conn.execute(f"DELETE FROM ac_fit_ap_metadata WHERE ap_uuid IN ({placeholders})", ap_uuids)
             conn.commit()
         return int(count or 0)
 
@@ -4243,7 +4206,7 @@ class AcRepository:
             "SELECT r.*, m.site_name, m.station_id AS metadata_station_id, "
             "m.belong_section AS metadata_section_name, m.direction AS metadata_direction, "
             "e.station AS entity_station FROM ac_fit_ap_resources r "
-            "LEFT JOIN ac_fit_ap_metadata m ON m.ap_uuid = r.ap_uuid "
+            f"LEFT JOIN {engineering_read_source(conn)} m ON m.ap_uuid = r.ap_uuid "
             "LEFT JOIN ap_entities e ON e.ap_uuid = r.ap_uuid "
         )
         if row.get("ap_uuid"):
@@ -4295,7 +4258,7 @@ class AcRepository:
             return self._list_rows("ac_fit_ap_resources", ac_device_uuid, "ap_name, id")
         with self.database.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT r.*,
                        m_uuid.site_name AS site_name,
                        m_uuid.station_id AS metadata_station_id,
@@ -4311,7 +4274,7 @@ class AcRepository:
                        m_uuid.location_note AS metadata_location_note,
                        m_uuid.direction AS metadata_direction
                 FROM ac_fit_ap_resources r
-                LEFT JOIN ac_fit_ap_metadata m_uuid ON m_uuid.ap_uuid = r.ap_uuid
+                LEFT JOIN {engineering_read_source(conn)} m_uuid ON m_uuid.ap_uuid = r.ap_uuid
                 WHERE r.ac_device_uuid = ?
                 ORDER BY r.ap_name, r.id
                 """,

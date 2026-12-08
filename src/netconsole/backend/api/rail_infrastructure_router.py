@@ -1,4 +1,8 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
+
+from netconsole.application.ac.web_application_service import AcWebActionError
+from netconsole.application.rail_transit.ap_engineering_service import RailApEngineeringError
+from netconsole.models.api.ac_management import AcFitApMetadataSaveRequestDTO, AcWebTaskDTO
 
 from netconsole.backend.api.feature_access import require_feature
 from netconsole.models.api.rail_infrastructure import (
@@ -242,3 +246,49 @@ def apply_ap_assignments(
             site_id, payload, preview=False
         )
     )
+
+
+@router.post(
+    "/fit-aps/metadata/import",
+    response_model=AcWebTaskDTO,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[
+        Depends(require_feature("capability.ac.fit_ap.metadata_import")),
+        Depends(require_feature("capability.rail_infrastructure.write")),
+    ],
+)
+async def import_fit_ap_metadata(request: Request, file: UploadFile = File(...)) -> AcWebTaskDTO:
+    try:
+        content = await file.read(20 * 1024 * 1024 + 1)
+        service = request.app.state.ac_web_application_service
+        return service.rail_ap_engineering().start_fit_ap_metadata_import(
+            service.current_site_id(),
+            file_name=file.filename or "",
+            content=content,
+        )
+    except (AcWebActionError, RailApEngineeringError) as exc:
+        raise HTTPException(status_code=422, detail={"code": exc.code, "message": str(exc)}) from exc
+    finally:
+        await file.close()
+
+
+@router.post(
+    "/aps/{ap_id}/metadata",
+    response_model=AcWebTaskDTO,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[
+        Depends(require_feature("capability.ac.fit_ap.metadata_write")),
+        Depends(require_feature("capability.rail_infrastructure.write")),
+    ],
+)
+def save_fit_ap_metadata(request: Request, ap_id: str, payload: AcFitApMetadataSaveRequestDTO) -> AcWebTaskDTO:
+    try:
+        service = request.app.state.ac_web_application_service
+        return service.rail_ap_engineering().start_fit_ap_metadata_save(
+            service.current_site_id(),
+            ac_id=payload.ac_id,
+            ap_id=ap_id,
+            metadata=payload.model_dump(exclude={"ac_id"}, exclude_unset=True),
+        )
+    except (AcWebActionError, RailApEngineeringError) as exc:
+        raise HTTPException(status_code=422, detail={"code": exc.code, "message": str(exc)}) from exc

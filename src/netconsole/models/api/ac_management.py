@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, computed_field
 
 from netconsole.models.api.common import ApiModel
 from netconsole.models.api.device_detail import DeviceEngineeringContextDTO
@@ -99,6 +99,22 @@ class AcOperationSummaryDTO(ApiModel):
     updated_at: str = ""
 
 
+class ApOpticalObservationDTO(ApiModel):
+    rx_power: str
+    tx_power: str
+    collected_at: str
+    status: str
+
+
+class SwitchOpticalObservationDTO(ApiModel):
+    rx_power: str
+    collected_at: str
+    status: str
+    source: str
+    switch: str
+    interface: str
+
+
 class AcOpticalDTO(ApiModel):
     optical_applicable: bool = True
     optical_status: str = "no_data"
@@ -127,6 +143,20 @@ class AcOpticalDTO(ApiModel):
     optical_rx_threshold_dbm: float | None = None
     error_summary: str = ""
     updated_at: str = ""
+
+
+    @computed_field
+    @property
+    def ap_observation(self) -> ApOpticalObservationDTO:
+        return ApOpticalObservationDTO(rx_power=self.rx_power, tx_power=self.tx_power,
+                                       collected_at=self.ap_collected_at, status=self.ap_rx_status)
+
+    @computed_field
+    @property
+    def switch_observation(self) -> SwitchOpticalObservationDTO:
+        return SwitchOpticalObservationDTO(rx_power=self.switch_rx_power, collected_at=self.switch_collected_at,
+                                           status=self.switch_rx_status, source=self.switch_rx_source,
+                                           switch=self.source_switch, interface=self.source_interface)
 
 
 class AcRadioDTO(ApiModel):
