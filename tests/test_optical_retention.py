@@ -135,6 +135,40 @@ def test_endpoint_readings_remain_independent_after_restart(tmp_path) -> None:
     rows = {r["side"]: (r["rx_dbm"], r["collected_at"]) for r in reopened.list_optical_current("ap-1")}
     assert rows == {"AP": ("-7", t2), "SWITCH": ("-18", t1)}
 
+def test_optical_projection_uses_committed_revision_across_repository_instances(tmp_path, monkeypatch) -> None:
+    db = Database(tmp_path / "devices.db")
+    db.initialize()
+    original_connect = db.connect_readonly
+    statements = []
+
+    def traced_connection():
+        connection = original_connect()
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(db, "connect_readonly", traced_connection)
+    repository = AcRepository(db)
+    sample = _optical_row("ap-1", "-9", "2026-12-01T12:00:00")
+    repository.replace_fit_ap_optical("ac-1", [{**sample, "neighbor_rx_power": "-18"}])
+    initial = repository.list_optical_current("ap-1")
+    initial[0]["rx_dbm"] = "caller mutation"
+    assert AcRepository(db).list_optical_current("ap-1")[0]["rx_dbm"] == "-9"
+    assert sum("SELECT * FROM optical_current WHERE" in sql for sql in statements) == 1
+
+    with db.connect() as writer:
+        writer.execute("UPDATE optical_current SET rx_dbm='-11' WHERE side='AP'")
+        assert repository.list_optical_current("ap-1")[0]["rx_dbm"] == "-9"
+        writer.rollback()
+        assert repository.list_optical_current("ap-1")[0]["rx_dbm"] == "-9"
+        writer.execute("UPDATE optical_current SET rx_dbm='-12' WHERE side='AP'")
+        writer.commit()
+
+    assert {
+        row["side"]: row["rx_dbm"] for row in AcRepository(db).list_optical_current("ap-1")
+    } == {"AP": "-12", "SWITCH": "-18"}
+    assert sum("SELECT * FROM optical_current WHERE" in sql for sql in statements) == 2
+
+
 def test_legacy_switch_projection_requires_evidence_from_that_side() -> None:
     from netconsole.core.storage.optical_retention import verified_endpoint_reading
 

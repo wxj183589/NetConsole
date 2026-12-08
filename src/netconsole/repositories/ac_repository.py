@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from netconsole.core import app_logger
 from netconsole.core.database import Database
+from netconsole.core.storage.optical_read_cache import committed_optical_rows
 from netconsole.repositories.rail_ap_engineering_repository import RailApEngineeringRepository, engineering_read_source
 from netconsole.core.fit_ap_serial_identity import (
     clean_fit_ap_serial,
@@ -2195,6 +2196,7 @@ class AcRepository:
 
     def list_optical_current(self, ap_uuid: str | None = None) -> list[dict[str, object | None]]:
         with self.database.connect_readonly() as conn:
+            conn.execute("BEGIN")
             if not self._bounded_optical_authority_enabled(conn):
                 return []
             clauses = ["site_id = ?"]
@@ -2202,12 +2204,18 @@ class AcRepository:
             if ap_uuid:
                 clauses.append("ap_identity = ?")
                 params.append(str(ap_uuid))
-            rows = conn.execute(
-                "SELECT * FROM optical_current WHERE " + " AND ".join(clauses)
-                + " ORDER BY ap_name, ap_identity, side",
-                params,
-            ).fetchall()
-        return [verified_endpoint_reading(dict(row)) for row in rows]
+            def load() -> list[dict[str, object | None]]:
+                rows = conn.execute(
+                    "SELECT * FROM optical_current WHERE " + " AND ".join(clauses)
+                    + " ORDER BY ap_name, ap_identity, side",
+                    params,
+                ).fetchall()
+                return [verified_endpoint_reading(dict(row)) for row in rows]
+
+            return committed_optical_rows(
+                conn, self.database.path, ("ap_endpoints", self.site_id, ap_uuid),
+                "trackside_ap_history_revision", load,
+            )
 
     def list_ap_optical_treatments(self) -> list[dict[str, object | None]]:
         with self.database.connect_readonly() as conn:

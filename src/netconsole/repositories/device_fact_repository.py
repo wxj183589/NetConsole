@@ -17,6 +17,7 @@ from netconsole.core.storage.current_history_retention import (
 from netconsole.core.storage.interface_retention import (
     upsert_interface_current_and_history,
 )
+from netconsole.core.storage.optical_read_cache import committed_optical_rows
 from netconsole.core.storage.device_state_retention import (
     upsert_device_lldp_current_and_history,
     upsert_device_optical_current_and_history,
@@ -549,15 +550,23 @@ class DeviceFactRepository:
             conn.commit()
 
     def list_optical_modules(self, device_uuid: str) -> list[dict[str, object | None]]:
-        with self.database.connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM device_optical_modules WHERE device_uuid = ?",
-                (device_uuid,),
-            ).fetchall()
-        latest = _normalize_optical_rows(
-            _latest_rows_by_interface([dict(row) for row in rows], "interface_name")
-        )
-        return sorted(latest, key=lambda row: interface_sort_key(row.get("interface_name")))
+        with self.database.connect_readonly() as conn:
+            conn.execute("BEGIN")
+
+            def load() -> list[dict[str, object | None]]:
+                rows = conn.execute(
+                    "SELECT * FROM device_optical_modules WHERE device_uuid = ?",
+                    (device_uuid,),
+                ).fetchall()
+                latest = _normalize_optical_rows(
+                    _latest_rows_by_interface([dict(row) for row in rows], "interface_name")
+                )
+                return sorted(latest, key=lambda row: interface_sort_key(row.get("interface_name")))
+
+            return committed_optical_rows(
+                conn, self.database.path, ("switch_modules", device_uuid),
+                "trackside_ap_switch_facts_revision", load,
+            )
 
     def list_optical_modules_for_uuids(
         self, device_uuids: list[str]
