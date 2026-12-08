@@ -7,6 +7,22 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 
+def device_engineering_read_source(conn: sqlite3.Connection) -> str:
+    """Read authority values with a fallback for legacy databases and rows."""
+    device_columns = [column[1] for column in conn.execute("PRAGMA table_info(devices)")]
+    authority = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rail_device_engineering'"
+    ).fetchone()
+    if authority is None:
+        return "devices"
+    fields = {"station": "station_name", "station_id": "station_id", "project_phase": "project_phase"}
+    columns = [f'd."{column}"' for column in device_columns if column not in fields]
+    for legacy, canonical in fields.items():
+        fallback = f'd."{legacy}"' if legacy in device_columns else ("'unspecified'" if legacy == "project_phase" else "''")
+        columns.append(f"COALESCE(e.{canonical}, {fallback}) AS {legacy}")
+    return f"(SELECT {', '.join(columns)} FROM devices d LEFT JOIN rail_device_engineering e USING(device_uuid))"
+
+
 def save_device_engineering(
     conn: sqlite3.Connection,
     device_uuid: str,

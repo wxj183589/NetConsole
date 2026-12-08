@@ -7,7 +7,7 @@ import json
 from typing import Any
 from uuid import uuid4
 
-from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
+from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source, save_device_engineering
 from netconsole.core.database import Database
 from netconsole.core.rail_infrastructure_schema import (
     RAIL_INFRASTRUCTURE_SCHEMA_VERSION,
@@ -130,7 +130,7 @@ class RailInfrastructureRepository:
             ])
             facts.devices = [
                 dict(row) for row in conn.execute(
-                    f"SELECT {fields}, {station_id} FROM devices d ORDER BY d.name, d.device_uuid"
+                    f"SELECT {fields}, {station_id} FROM {device_engineering_read_source(conn)} d ORDER BY d.name, d.device_uuid"
                 )
             ]
             optional_tables = {
@@ -336,7 +336,7 @@ class RailInfrastructureRepository:
                     str(row["station"] or "").strip(),
                 )
                 for row in conn.execute(
-                    "SELECT device_uuid,station_id,station FROM devices"
+                    f"SELECT device_uuid,station_id,station FROM {device_engineering_read_source(conn)}"
                 )
             }
             links: dict[str, list[tuple[str, str]]] = defaultdict(list)
@@ -998,7 +998,7 @@ class RailInfrastructureRepository:
         station_devices = []
         if node.station_id:
             station_devices = list(conn.execute(
-                "SELECT device_uuid,name FROM devices WHERE station_id=? ORDER BY name,device_uuid",
+                f"SELECT device_uuid,name FROM {device_engineering_read_source(conn)} WHERE station_id=? ORDER BY name,device_uuid",
                 (node.station_id,),
             ))
         add(
@@ -1162,7 +1162,7 @@ class RailInfrastructureRepository:
             source_station_devices = []
             if source.station_id:
                 source_station_devices = list(conn.execute(
-                    "SELECT device_uuid,device_type,device_vendor FROM devices WHERE station_id=?",
+                    f"SELECT device_uuid,device_type,device_vendor FROM {device_engineering_read_source(conn)} WHERE station_id=?",
                     (source.station_id,),
                 ))
             if source.station_id:
@@ -1261,7 +1261,7 @@ class RailInfrastructureRepository:
             changed_at = now()
             for device_uuid in dict.fromkeys(request.device_uuids):
                 row = conn.execute(
-                    "SELECT device_uuid,name,station_id,station FROM devices WHERE device_uuid=?",
+                    f"SELECT device_uuid,name,station_id,station FROM {device_engineering_read_source(conn)} WHERE device_uuid=?",
                     (device_uuid,),
                 ).fetchone()
                 if row is None or str(row["station_id"] or "") != source.station_id:
@@ -1509,7 +1509,7 @@ class RailInfrastructureRepository:
     @staticmethod
     def _validate_organization_move(conn, device_uuid: str, target: str, current: list[str]) -> None:
         row = conn.execute(
-            "SELECT device_type, device_vendor, station_id FROM devices WHERE device_uuid=?", (device_uuid,)
+            f"SELECT device_type, device_vendor, station_id FROM {device_engineering_read_source(conn)} WHERE device_uuid=?", (device_uuid,)
         ).fetchone()
         role = normalize_device_role(row["device_type"], vendor=row["device_vendor"])
         if role in {"mobile_router", "access_point"} or len(current) > 1:

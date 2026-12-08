@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
+from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source, save_device_engineering
 from netconsole.core.paths import PathResolver
 from netconsole.core.sqlite_utils import configure_sqlite_connection
 from netconsole.core.site_identity import (
@@ -445,9 +445,9 @@ class RailTransitBaseDataRepository:
                     ),
                 )
             for row in connection.execute(
-                "SELECT device_uuid FROM devices WHERE COALESCE(station_id, '') != ''"
+                f"SELECT device_uuid, station FROM {device_engineering_read_source(connection)} WHERE COALESCE(station_id, '') != ''"
             ).fetchall():
-                save_device_engineering(connection, str(row[0]), site_id, station_id="")
+                save_device_engineering(connection, str(row[0]), site_id, station_id="", station_name=str(row[1] or ""))
 
             connection.execute("DELETE FROM ap_extension_points WHERE belong_type = '__base_section__'")
             connection.execute("DELETE FROM ap_extension_points WHERE belong_type = '__base_station__'")
@@ -470,7 +470,7 @@ class RailTransitBaseDataRepository:
             if remaining is None or int(remaining[0]) != 0:
                 raise sqlite3.DatabaseError("base data clear verification failed")
             dangling_device_bindings = connection.execute(
-                "SELECT COUNT(*) FROM devices WHERE COALESCE(station_id, '') != ''"
+                f"SELECT COUNT(*) FROM {device_engineering_read_source(connection)} WHERE COALESCE(station_id, '') != ''"
             ).fetchone()
             if dangling_device_bindings is None or int(dangling_device_bindings[0]) != 0:
                 raise sqlite3.DatabaseError("device station binding clear verification failed")
@@ -1009,7 +1009,7 @@ class RailTransitBaseDataRepository:
                 ),
             )
             for row in connection.execute(
-                "SELECT device_uuid FROM devices WHERE station_id=?",
+                f"SELECT device_uuid FROM {device_engineering_read_source(connection)} WHERE station_id=?",
                 (source_station_id,),
             ).fetchall():
                 save_device_engineering(
@@ -2010,7 +2010,7 @@ class RailTransitBaseDataRepository:
             ).fetchone()
             ap_count = int(ap_row[0] if ap_row else 0)
             device_row = connection.execute(
-                "SELECT COUNT(*) FROM devices WHERE station_id = ?",
+                f"SELECT COUNT(*) FROM {device_engineering_read_source(connection)} WHERE station_id = ?",
                 (station_id,),
             ).fetchone()
             device_count = int(device_row[0] if device_row else 0)
