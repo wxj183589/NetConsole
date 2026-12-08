@@ -33,4 +33,22 @@ SQLite 外键违规、失联分组、失联节点或设备、缺失 AC 或 AP �
 
 ## 候选 Electron 与重启
 
-隔离根 `test-data/NetConsole/v124-hangzhou-final` 在杭 9（1920×1080）、杭 10（2560×1440）分别从设置页确认立即重启。重启前后均可打开设备档案和组织结构。八张截图及 `hangzhou-electron.jsonl` 保存在候选根。测试模式下未显示杭 10 的切换按钮，本次由离线设置该隔离根的活动局点进入杭 10，页面内直接切换仍为 NOT VERIFIED。验收过程关闭主动采集。
+隔离候选 `test-data/NetConsole/v124-hangzhou-final` 采用标准源码 Electron 持久化开发运行方式，显式指定候选根并关闭主动采集。旧验收采用隔离测试模式，该模式按设计隐藏切换动作并拒绝相关 API。本轮未修改产品保护规则。
+
+从局点管理页面实际点击并确认杭 10 → 杭 9 → 杭 10，通过页面操作重启软件后确认杭 10 恢复，再实际切换杭 10 → 杭 9 → 杭 10。各步骤均核对 Backend 返回的活动局点及实际 DataRoot，并打开设备档案与组织结构页面。五阶段全部 PASS，证据为 `hangzhou-electron-switch.jsonl` 和对应截图。
+
+| 读回核对项 | 杭 9 | 杭 10 |
+| --- | ---: | ---: |
+| 设备档案（全部工作范围） | 117 | 76 |
+| AP 资源名称/MAC 与数据库逐 UUID 一致 | 189/189 | 948/948 |
+| LLDP Current 与候选基线逐行一致 | 189 | 948 |
+| API 组织节点（含派生节点） | 42 | 52 |
+| SQLite 组织节点与候选基线逐行一致 | 30 | 31 |
+| API 设备组织关系 | 33 | 34 |
+| AP 设计项目 | 2 | 0 |
+| AP 设计关联与候选基线逐行一致 | 2 | 0 |
+| AP Current RX 数值与 API 逐 UUID 一致 | 189/189 | 947/947 |
+
+杭 10 初次比对发现两条 AP 侧 Current 缺失。`13.YSL-X-03`、`13.YSL-S-04` 均由同一成功的 `fit_ap_optical` 任务 `a657cdb5-bc08-4429-8b9e-648a6994f361` 采集，来源 `ap_optical_diag`，物理接口均为 AP 自身 `Ten-GigabitEthernet1/0/1`，UUID、AC UUID 和 MAC 唯一匹配。两条分别在 2026-11-10 16:10:10、16:09:22 取得 RX -7.18、-11.20 dBm。原始回显路径为空，无法独立回放原始文本。旧投影只保留了两条遗留交换机侧记录，AP 侧 Current 通过现有持久化函数从已验证采集行补齐，历史记录保留。第三条 `CLD-PIS1301` 最近采集失败，当前 RX 为空。候选独立进程重开后 SQLite 完整性检查为 `ok`，外键违规为 0，全部 947 个可用 AP 当前 RX 与 Electron 实际读回数值一致。
+
+业务读回及对账证据位于同一候选目录的 `hzdt-09-switch-facts.json`、`hzl10-switch-facts.json`、`hangzhou-switch-reconciliation.json`、`hangzhou-optical-missing-current-restored.json`，并包含无线管理、轨旁 AP 和 AP 设计截图。
