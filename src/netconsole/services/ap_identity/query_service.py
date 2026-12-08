@@ -182,6 +182,28 @@ class ApIdentityMapService:
     ) -> ApIdentityBatchResult:
         return self.resolve_ap_macs(macs, ap_role=ap_role)
 
+    def resolve_identity_keys(self, keys: Sequence[str]) -> ApIdentityBatchResult:
+        state, source_revision, rows = self.repository.identity_key_rows(keys, site_id=self.site_id)
+        revision = int((state or {}).get("revision") or 0)
+        reason = _index_health_reason(state, source_revision)
+        candidates: dict[str, list[dict]] = {}
+        for row in rows:
+            candidates.setdefault(row["lookup_key"], []).append(row)
+        matches = {}
+        for key in keys:
+            if key in candidates and not reason:
+                matches[key] = self._result(
+                    candidates[key], identity_revision=revision, query_mac="", query_display="",
+                    require_mac=False,
+                )
+            else:
+                matches[key] = ApIdentityMatch(
+                    status="unresolved", identity_revision=revision,
+                    unresolved_reason=reason or "exact_identity_key_not_found",
+                )
+        return _batch_result(matches, revision=revision, index_status=reason or "ready",
+                             requested_count=len(keys), normalized_count=len(keys))
+
     def resolve_peer_mac(
         self,
         mac: object,
@@ -448,6 +470,7 @@ class ApIdentityMapService:
         identity_revision: int,
         query_mac: str,
         query_display: str,
+        require_mac: bool = True,
     ) -> ApIdentityMatch:
         by_entity: dict[str, Mapping[str, object]] = {}
         for row in rows:
@@ -470,7 +493,7 @@ class ApIdentityMapService:
             )
         row = next(iter(by_entity.values()))
         effective_ap_mac = str(row.get("effective_ap_mac_display") or "")
-        if not normalize_mac_key(effective_ap_mac):
+        if require_mac and not normalize_mac_key(effective_ap_mac):
             return ApIdentityMatch(
                 status="unresolved",
                 identity_revision=identity_revision,

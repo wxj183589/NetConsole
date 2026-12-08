@@ -10,6 +10,7 @@ from netconsole.repositories.rail_ap_engineering_repository import engineering_r
 from time import monotonic
 
 from netconsole.core.database import Database
+from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.models.ap_identity_index import (
     ApIdentityBuildResult,
     ApIdentityIndexBuild,
@@ -327,6 +328,42 @@ class ApIdentityRepository:
                 (site_id, str(entity_id or "")),
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def identity_key_rows(self, keys: Sequence[str], *, site_id: str):
+        """Read exact stable IDs, serials and controller-scoped names in a single snapshot."""
+        with self.database.connect_readonly() as conn:
+            conn.create_function("serial_key", 1, fit_ap_serial_identity_key, deterministic=True)
+            conn.execute("BEGIN")
+            state = conn.execute(
+                "SELECT * FROM ap_identity_index_state WHERE site_id=?", (site_id,)
+            ).fetchone()
+            revision = self._source_revision(conn, site_id=site_id)
+            rows = conn.execute(
+                """
+                WITH requested AS (
+                    SELECT value AS lookup_key, json_extract(value,'$[0]') AS kind,
+                           json_extract(value,'$[1]') AS controller,
+                           json_extract(value,'$[2]') AS wanted FROM json_each(:keys)
+                ), candidates AS (
+                    SELECT k.lookup_key, e.entity_id FROM ap_identity_entities e
+                    JOIN requested k ON k.kind='serial' AND serial_key(e.effective_serial_number)=k.wanted
+                    WHERE e.site_id=:site
+                    UNION ALL
+                    SELECT k.lookup_key, e.entity_id FROM requested k JOIN ap_identity_entities e
+                    ON (e.entity_id=k.wanted OR e.ac_ap_uuid=k.wanted)
+                    WHERE k.kind='ap_id' AND e.site_id=:site
+                    UNION ALL
+                    SELECT k.lookup_key, e.entity_id FROM requested k JOIN ac_fit_ap_resources r
+                    ON r.ac_device_uuid=k.controller AND r.ap_name=k.wanted
+                    JOIN ap_identity_entities e ON e.ac_ap_uuid=r.ap_uuid
+                    WHERE k.kind='ac_name' AND e.site_id=:site
+                )
+                SELECT c.lookup_key,e.* FROM candidates c JOIN ap_identity_entities e
+                ON c.entity_id=e.entity_id ORDER BY c.lookup_key,e.entity_id
+                """,
+                {"keys": json.dumps(keys), "site": site_id},
+            ).fetchall()
+        return _index_state_with_projection_version(state), revision, [dict(row) for row in rows]
 
     def list_entity_rows(
         self,

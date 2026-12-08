@@ -447,10 +447,14 @@ def test_ap_identity_uses_lldp_switch_station_without_base_record(tmp_path: Path
         connection.execute(
             """
             INSERT INTO devices (
-                device_uuid, name, station, station_id, device_type,
+                device_uuid, name, device_type,
                 primary_address, created_at, updated_at
-            ) VALUES ('switch-live', 'SW-LIVE', '现场站', 'station:live', 'SWITCH', '10.0.0.10', '', '')
+            ) VALUES ('switch-live', 'SW-LIVE', 'SWITCH', '10.0.0.10', '', '')
             """
+        )
+        connection.execute(
+            "INSERT INTO rail_device_engineering(device_uuid,station_name,station_id,updated_at) "
+            "VALUES ('switch-live','现场站','station:live','')"
         )
         connection.execute(
             """
@@ -498,14 +502,19 @@ def test_ap_identity_keeps_same_station_lldp_evidence_from_multiple_switches(
         connection.executemany(
             """
             INSERT INTO devices (
-                device_uuid, name, station, station_id, device_type,
+                device_uuid, name, device_type,
                 primary_address, created_at, updated_at
-            ) VALUES (?, ?, '横溪站', 'station:hengxi', 'SWITCH', ?, '', '')
+            ) VALUES (?, ?, 'SWITCH', ?, '', '')
             """,
             [
                 ("switch-hx-1", "HX_1", "10.0.0.11"),
                 ("switch-hx-2", "HX_2", "10.0.0.12"),
             ],
+        )
+        connection.executemany(
+            "INSERT INTO rail_device_engineering(device_uuid,station_name,station_id,updated_at) "
+            "VALUES (?,'横溪站','station:hengxi','')",
+            [("switch-hx-1",), ("switch-hx-2",)],
         )
         connection.executemany(
             """
@@ -662,7 +671,7 @@ def test_peer_resolution_can_be_scoped_to_trackside_role(tmp_path: Path) -> None
     with database.connect() as connection:
         connection.execute(
             """
-            INSERT INTO ac_fit_ap_metadata (
+            INSERT INTO rail_ap_engineering (
                 ap_uuid, ap_name, belong_type, created_at, updated_at
             )
             VALUES (
@@ -1372,3 +1381,79 @@ def test_repeated_collection_preserves_ready_index(tmp_path):
     _base_ap(repository, name="AP-02", mac="4873-97cc-d0d0")
     second = identity.ensure_index("changed")
     assert second is not None and second.revision > first.revision
+
+def test_exact_runtime_keys_follow_controller_names_and_site_identity(tmp_path):
+    from functools import partial
+    from time import monotonic, sleep
+
+    from netconsole.services.ap_identity.runtime_context import ApRuntimeContextService, load_site_contexts
+
+    def make_site(path):
+        database, repository, service = _fixture(path)
+        runtime = ApRuntimeContextService(service, partial(load_site_contexts, service))
+        return repository, service, runtime
+
+    def lookup(runtime, kind, value, controller=""):
+        deadline = monotonic() + 4
+        while monotonic() < deadline:
+            result = runtime.lookup_exact(kind, [value], ac_uuid=controller)
+            if result.status == "ready" and result.contexts:
+                return next(iter(result.contexts.values()))
+            sleep(0.01)
+        pytest.fail(f"runtime key timeout {kind} {result.status}")
+
+    first = {"ap_uuid": "first", "ap_name": "shared", "serial_number": "ABC123", "ap_mac": "0011-2233-4450"}
+    second = {"ap_uuid": "second", "ap_name": "shared", "serial_number": "DEF456", "ap_mac": "0011-2233-4460"}
+    a, service, runtime = make_site(tmp_path / "site-a")
+    b, other, other_runtime = make_site(tmp_path / "site-b")
+    try:
+        a.replace_fit_ap_resources("primary", [first, second])
+        a.replace_fit_ap_resources("standby", [dict(first, ap_name="backup-name")])
+        b.replace_fit_ap_resources("primary", [dict(second, serial_number="ABC123")])
+        service.rebuild_index("site_a")
+        other.rebuild_index("site_b")
+        found = lookup(runtime, "serial", " ＡＢＣ123 ")
+        assert found.ap_uuid
+        assert lookup(other_runtime, "serial", "abc123").identity.effective_ap_mac != found.identity.effective_ap_mac
+        assert lookup(runtime, "ap_id", found.ap_uuid).identity.matched_entity_id == found.identity.matched_entity_id
+        assert lookup(runtime, "ac_name", "shared", "primary").identity.status == "ambiguous"
+        assert lookup(runtime, "ac_name", "backup-name", "standby").ap_uuid == found.ap_uuid
+        assert lookup(runtime, "ac_name", "shared", "standby").identity.status == "unresolved"
+        a.replace_fit_ap_resources("standby", [dict(first, ap_name="renamed")])
+        service.publish_collection("rename")
+        runtime.invalidate()
+        assert lookup(runtime, "ac_name", "backup-name", "standby").identity.status == "unresolved"
+        assert lookup(runtime, "ac_name", "renamed", "standby").ap_uuid == found.ap_uuid
+    finally:
+        runtime.close()
+        other_runtime.close()
+
+def test_exact_runtime_context_http_enforces_controller_scope(tmp_path):
+    from time import monotonic, sleep
+
+    from fastapi.testclient import TestClient
+    from netconsole.backend.api.main import create_app
+    from netconsole.core.paths import PathResolver
+
+    paths = PathResolver(app_root=tmp_path / "app", data_root=tmp_path / "data")
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    AcRepository(database).replace_fit_ap_resources("ac", [
+        {"ap_uuid": "ap", "ap_name": "test-ap", "serial_number": "SER100", "ap_mac": "0011-2233-4450"}
+    ])
+    ApIdentityQueryService(database).rebuild_index("http")
+    app = create_app(paths=paths, frontend_dist=tmp_path / "missing")
+    path = "/api/rail-transit/infrastructure/ap-runtime-context/exact"
+    with TestClient(app) as client:
+        assert client.get(path, params={"kind": "ac_name", "value": "test-ap"}).status_code == 422
+        query = {"site_id": "demo", "kind": "serial", "value": ["ser100", "missing"]}
+        deadline = monotonic() + 4
+        while monotonic() < deadline:
+            response = client.get(path, params=query)
+            assert response.status_code == 200, response.text
+            contexts = response.json()["contexts"]
+            if len(contexts) == 2:
+                break
+            sleep(0.01)
+        assert contexts["ser100"]["identity"]["status"] == "matched"
+        assert contexts["missing"]["identity"]["status"] == "unresolved"

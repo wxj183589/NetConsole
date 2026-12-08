@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 
 from netconsole.application.ac.web_application_service import AcWebActionError
@@ -298,4 +300,21 @@ def save_fit_ap_metadata(request: Request, ap_id: str, payload: AcFitApMetadataS
 def ap_runtime_context(request: Request, mac: list[str] = Query(max_length=1000), site_id: str = ""):
     service = request.app.state.rail_infrastructure_application_service
     snapshot = _call(lambda: service.ap_runtime_snapshot(site_id, mac))
+    return {"revision": snapshot.revision, "status": snapshot.status, "contexts": dict(snapshot.contexts)}
+
+
+@router.get("/ap-runtime-context/exact")
+def ap_exact_runtime_context(
+    request: Request,
+    kind: Literal["serial", "ap_id", "ac_name"],
+    value: list[str] = Query(max_length=1000),
+    ac_uuid: str = "",
+    site_id: str = "",
+):
+    service = request.app.state.rail_infrastructure_application_service
+    if kind == "ac_name" and not ac_uuid.strip():
+        raise HTTPException(status_code=422, detail="ac_uuid is required for ac_name")
+    snapshot = _call(lambda: service.runtime_context(service.site_id(site_id)).lookup_exact(
+        kind, value, ac_uuid=ac_uuid
+    ))
     return {"revision": snapshot.revision, "status": snapshot.status, "contexts": dict(snapshot.contexts)}

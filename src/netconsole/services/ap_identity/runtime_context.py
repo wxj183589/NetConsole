@@ -1,6 +1,7 @@
 """Versioned AP context cache owned by the Core service."""
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -10,6 +11,7 @@ from types import MappingProxyType
 from typing import Mapping
 
 from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
+from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.models.ap_identity_index import ApIdentityMatch
 from netconsole.services.ap_identity.normalizers import normalize_mac_key
 
@@ -52,6 +54,26 @@ class ApRuntimeContextService:
 
     def lookup(self, macs) -> ApRuntimeSnapshot:
         keys = {key for value in macs if (key := normalize_mac_key(value))}
+        return self._lookup_keys(keys)
+
+    def lookup_exact(self, kind, values, *, ac_uuid="") -> ApRuntimeSnapshot:
+        if kind not in {"serial", "ac_name", "ap_id"}:
+            raise ValueError("unsupported identity key")
+        ac_uuid = ac_uuid.strip() if kind == "ac_name" else ""
+        if kind == "ac_name" and not ac_uuid:
+            raise ValueError("ac_uuid is required for ac_name")
+        keys = {}
+        for value in values:
+            normalized = fit_ap_serial_identity_key(value) if kind == "serial" else value.strip()
+            if normalized:
+                key = json.dumps([kind, ac_uuid, normalized], ensure_ascii=False)
+                keys[key] = normalized
+        snapshot = self._lookup_keys(set(keys))
+        return replace(snapshot, contexts=MappingProxyType({
+            keys[key]: context for key, context in snapshot.contexts.items()
+        }))
+
+    def _lookup_keys(self, keys) -> ApRuntimeSnapshot:
         with self._condition:
             for key in sorted(keys):
                 self._requested.pop(key, None)
@@ -109,9 +131,20 @@ class ApRuntimeContextService:
                     with self._condition:
                         self._loading.clear()
                     continue
-                matches = self._resolve(keys)
-                contexts = self._load_contexts(matches)
-                if self._source_token() != source_token or source_token[0] != matches.revision:
+                macs = [key for key in keys if not key.startswith("[")]
+                exact_keys = [key for key in keys if key.startswith("[")]
+                batches = []
+                if macs:
+                    batches.append(self._resolve(macs))
+                if exact_keys:
+                    batches.append(self.identity.resolve_identity_keys(exact_keys))
+                contexts = {}
+                for batch in batches:
+                    contexts.update(self._load_contexts(batch))
+                if self._source_token() != source_token or any(
+                    (batch.revision, batch.index_status) != (source_token[0], batches[0].index_status)
+                    for batch in batches
+                ):
                     with self._condition:
                         self._pending.update(keys)
                         self._loading.clear()
@@ -128,10 +161,10 @@ class ApRuntimeContextService:
                 if self._closed or self._epoch != epoch:
                     continue
                 previous = self._snapshot
-                retained = previous.contexts if previous.revision == matches.revision else {}
+                retained = previous.contexts if previous.revision == source_token[0] else {}
                 self._last_source_token = source_token
                 self._snapshot = ApRuntimeSnapshot(
-                    matches.revision, matches.index_status,
+                    source_token[0], batches[0].index_status,
                     MappingProxyType({
                         key: value for key, value in {**retained, **contexts}.items()
                         if key in self._requested
