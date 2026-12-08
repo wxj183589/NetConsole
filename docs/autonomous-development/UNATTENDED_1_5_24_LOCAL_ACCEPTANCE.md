@@ -38,3 +38,9 @@ Heartbeat 管理 200 个目标、17 个模拟探针分片。停止时 17 个分�
 
 PRODUCTION_DATA_MODIFIED=0
 DATABASES_REMOVED=0
+
+## 2026-12-08 模拟器启动后的设备复测
+
+WX5540H-HCL 通过产品 AC 采集流程执行 11 条命令，返回 SUCCESS_WITH_ROWS，解析出 2 台 FIT-AP。交换机侧读取 55 个有效 RX 和 2 个 LLDP 邻居。两个 FIT-AP 直连入口分别返回认证失败和 Telnet 握手超时。AP 侧现场成功写入仍为 BLOCKED。FleetPing 产品 worker 对 AC 和交换机收到 10 个正常回包，警告为 0，停止后 worker 数为 0，采样计数保持稳定。
+
+原始结果在 Workspace 的 test-data/NetConsole/v124-synthetic-design/live-hcl.json、live-hcl-optical-second.json 和 live-hcl-fleet.json。两侧光衰回放及数据库证据见 OPTICAL_ENDPOINT_SOURCE_ACCEPTANCE.md。

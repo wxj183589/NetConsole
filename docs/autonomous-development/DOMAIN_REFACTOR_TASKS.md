@@ -80,3 +80,11 @@
 | 无人值守与实验设备 | PARTIAL | ca23b802。UDP 实收并完成重启恢复，AC 三链路为模拟输入。捆绑 fping 产品入口对本机 24/24 次探测成功。 |
 | 杭德布点原件 | PARTIAL | XLSX SHA-256 3b2d98a1dcf2fb964f80275d66eabf9c8745dbffe5a24a35dac9f6280387eab3。用户的 25 个站名中 24 个可按候选节点名称定位；东山漾站待确认工程别名。源表存在分期汇总差异，保存原件与逐项预览。 |
 | 正式打包、卸装与数据根重建 | BLOCKED | 依赖采集、完整新库和客户端验收。GitHub 显示产品 PR #136 已于北京时间 2026-12-08 02:56 合并。 |
+
+## 2026-12-08 九个新主库与 HCL 复核
+
+| 工作项 | 状态 | 依赖与证据 |
+| --- | --- | --- |
+| 新 Schema 隔离重建 | PASS（九个主库） | a867734a。以 production_safe 重开后逐表指纹一致，九库完整性正常、外键违规 0，48 项定向测试通过。完整目录组装另验。 |
+| 采集、停止与双侧光衰 | PARTIAL | 模拟器 AC 成功解析两台 FIT-AP，交换机读到 55 个 RX 和两个 LLDP 邻居。FleetPing 停止后零 worker。AP 直连认证与可达性待解决。详见 UNATTENDED_1_5_24_LOCAL_ACCEPTANCE.md。 |
+| Renderer 编译及构建 | PASS | apps/desktop_renderer 的 pnpm build 完成 vue-tsc 与 Vite 构建。构建报告含 CSS highlight 和分块体积警告。 |
