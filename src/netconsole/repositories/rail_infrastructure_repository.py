@@ -523,7 +523,7 @@ class RailInfrastructureRepository:
                 "SELECT d.device_uuid, d.name, COALESCE(d.primary_address, '') AS address, "
                 f"{mac} AS mac, {serial} AS serial, "
                 "COALESCE(d.device_type, '') AS device_type, COALESCE(g.name, '') AS group_name, "
-                "d.project_phase AS legacy_project_phase, d.work_scope_status AS legacy_work_scope_status FROM devices d "
+                f"d.project_phase AS legacy_project_phase, d.work_scope_status AS legacy_work_scope_status FROM {device_engineering_read_source(conn)} d "
                 f"{facts_join} LEFT JOIN device_groups g ON g.id=d.group_id AND g.site_id=? ORDER BY d.name, d.device_uuid",
                 (site_id,),
             )

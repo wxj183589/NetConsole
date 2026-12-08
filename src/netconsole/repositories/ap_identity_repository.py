@@ -5,6 +5,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 import sqlite3
+from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
 from netconsole.repositories.rail_ap_engineering_repository import engineering_read_source
 from time import monotonic
 
@@ -549,14 +550,14 @@ class ApIdentityRepository:
         if not {"device_lldp_neighbors", "devices"}.issubset(tables):
             return {}
         rows = connection.execute(
-            """
+            f"""
             SELECT l.neighbor_mac,
                    d.device_uuid AS switch_device_uuid,
                    d.station_id AS switch_station_id,
                    d.station AS device_station,
                    formal.station_name AS formal_station_name
             FROM device_lldp_neighbors l
-            JOIN devices d ON d.device_uuid = l.device_uuid
+            JOIN {device_engineering_read_source(connection)} d ON d.device_uuid = l.device_uuid
             LEFT JOIN ap_extension_points formal
               ON formal.belong_type = '__base_station__'
              AND formal.station_id = d.station_id

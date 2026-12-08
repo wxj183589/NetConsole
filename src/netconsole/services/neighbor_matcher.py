@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import re
 import unicodedata
 
+from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from netconsole.models.device_address import normalize_ip_address
@@ -358,10 +359,10 @@ def match_neighbor_device(
         compact_mac = mac.replace(":", "")
         with database.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT DISTINCT d.device_uuid, d.name, d.station,
                        COALESCE(i.interface_name, '') AS interface_name
-                FROM devices d
+                FROM {device_engineering_read_source(conn)} d
                 LEFT JOIN device_interfaces i ON i.device_uuid = d.device_uuid
                 LEFT JOIN device_facts f ON f.device_uuid = d.device_uuid
                 WHERE COALESCE(d.work_scope_status, 'included') = 'included'
@@ -391,9 +392,9 @@ def match_neighbor_device(
     if sysname and not is_generic_neighbor_name(sysname):
         with database.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT DISTINCT d.device_uuid, d.name, d.station
-                FROM devices d
+                FROM {device_engineering_read_source(conn)} d
                 LEFT JOIN device_facts f ON f.device_uuid = d.device_uuid
                 WHERE COALESCE(d.work_scope_status, 'included') = 'included'
                   AND (f.sysname = ? OR d.system_name = ? OR d.name = ?)
@@ -431,11 +432,11 @@ def match_ap_from_device_lldp(
     compact_mac = normalized_ap_mac.replace(":", "")
     with database.connect() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT l.local_interface, l.neighbor_interface,
                    d.device_uuid, d.name, d.station
             FROM device_lldp_neighbors l
-            JOIN devices d ON d.device_uuid = l.device_uuid
+            JOIN {device_engineering_read_source(conn)} d ON d.device_uuid = l.device_uuid
             WHERE COALESCE(d.work_scope_status, 'included') = 'included'
               AND lower(
                 replace(replace(replace(l.neighbor_mac, ':', ''), '-', ''), '.', '')

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterable, TypeVar
 from uuid import NAMESPACE_URL, uuid5
 
+from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from netconsole.models.api.rail_transit_base_data import (
@@ -1126,7 +1127,7 @@ class RailTransitBaseDataQueryService:
                      AND a.mac_key = {neighbor_mac_key}
                      AND a.is_active = 1
                      AND a.is_exact = 1
-                    JOIN devices AS d ON d.device_uuid = n.device_uuid
+                    JOIN {device_engineering_read_source(conn)} AS d ON d.device_uuid = n.device_uuid
                     LEFT JOIN ap_extension_points AS s
                       ON s.belong_type = '__base_station__'
                      AND s.station_id = d.station_id
@@ -2144,6 +2145,8 @@ class RailTransitBaseDataQueryService:
                 return {}
             columns = {str(row[1]) for row in conn.execute('PRAGMA table_info("devices")')}
             selected = [field for field in ("station", "group_id", "updated_at") if field in columns]
+            if "station" not in selected and device_engineering_read_source(conn) != "devices":
+                selected.append("station")
             if "station" not in selected or "group_id" not in selected:
                 return {}
             placeholders = ", ".join("?" for _ in ids)
@@ -2155,7 +2158,7 @@ class RailTransitBaseDataQueryService:
             rows = [
                 dict(row)
                 for row in conn.execute(
-                    f'SELECT {", ".join(selected)} FROM devices WHERE group_id IN ({placeholders}){scope_clause}',
+                    f'SELECT {", ".join(selected)} FROM {device_engineering_read_source(conn)} WHERE group_id IN ({placeholders}){scope_clause}',
                     ids,
                 )
             ]
