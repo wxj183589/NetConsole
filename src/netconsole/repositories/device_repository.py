@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
 from netconsole.core.database import Database
 from netconsole.core.ap_identity.normalizers import normalize_mac, normalize_mac_key
 from netconsole.core.device_credential_store import (
@@ -143,7 +144,7 @@ class DeviceRepository:
 
     def get(self, device_id: int) -> Device:
         with self.database.connect() as conn:
-            row = conn.execute("SELECT * FROM devices WHERE id = ?", (device_id,)).fetchone()
+            row = conn.execute(f"SELECT * FROM {device_engineering_read_source(conn)} WHERE id = ?", (device_id,)).fetchone()
             states = read_device_credential_states(conn, [str(row["device_uuid"])]) if row else {}
         if row is None:
             raise KeyError(f"Device not found: {device_id}")
@@ -151,7 +152,7 @@ class DeviceRepository:
 
     def get_by_uuid(self, device_uuid: str) -> Device | None:
         with self.database.connect() as conn:
-            row = conn.execute("SELECT * FROM devices WHERE device_uuid = ?", (device_uuid,)).fetchone()
+            row = conn.execute(f"SELECT * FROM {device_engineering_read_source(conn)} WHERE device_uuid = ?", (device_uuid,)).fetchone()
             states = read_device_credential_states(conn, [device_uuid])
         return self._device_from_row(row, states) if row is not None else None
 
@@ -184,7 +185,7 @@ class DeviceRepository:
             for offset in range(0, len(keys), 900):
                 batch = keys[offset:offset + 900]
                 rows = conn.execute(
-                    f"SELECT {selected} FROM devices WHERE device_uuid IN "
+                    f"SELECT {selected} FROM {device_engineering_read_source(conn)} WHERE device_uuid IN "
                     f"({', '.join('?' for _ in batch)})", batch,
                 ).fetchall()
                 states = read_device_credential_states(conn, batch)
@@ -229,7 +230,7 @@ class DeviceRepository:
         with self.database.connect() as conn:
             ensure_device_credential_schema(conn)
             current = conn.execute(
-                "SELECT * FROM devices WHERE id = ?", (device_id,)
+                f"SELECT * FROM {device_engineering_read_source(conn)} WHERE id = ?", (device_id,)
             ).fetchone()
             if current is None:
                 raise KeyError(f"Device not found: {device_id}")
@@ -290,7 +291,7 @@ class DeviceRepository:
             for field, state in state_updates.items():
                 replace_device_credential_state(conn, device_uuid, field, state)
             persisted = conn.execute(
-                "SELECT * FROM devices WHERE id = ?", (device_id,)
+                f"SELECT * FROM {device_engineering_read_source(conn)} WHERE id = ?", (device_id,)
             ).fetchone()
             if persisted is None:
                 raise sqlite3.DatabaseError("设备凭据保存后复核失败")
@@ -825,7 +826,7 @@ class DeviceRepository:
         rows = conn.execute(
             "SELECT d.*, f.model AS collected_model, "
             "f.serial_number AS collected_serial_number "
-            "FROM devices d LEFT JOIN device_facts f ON f.device_uuid=d.device_uuid "
+            f"FROM {device_engineering_read_source(conn)} d LEFT JOIN device_facts f ON f.device_uuid=d.device_uuid "
             f"WHERE d.device_uuid IN ({placeholders})",
             device_uuids,
         ).fetchall()
@@ -1177,7 +1178,7 @@ class DeviceRepository:
             rows = conn.execute(
                 f"""
                 SELECT *
-                FROM devices
+                FROM {device_engineering_read_source(conn)}
                 WHERE {' AND '.join(clauses)}
                 ORDER BY id
                 LIMIT 2
@@ -1273,7 +1274,7 @@ class DeviceRepository:
             rows = conn.execute(
                 f"""
                 SELECT d.*
-                FROM devices d
+                FROM {device_engineering_read_source(conn)} d
                 LEFT JOIN device_groups g ON g.id = d.group_id
                 {where}
                 ORDER BY d.name ASC, d.system_name ASC, d.primary_address ASC, d.id ASC
