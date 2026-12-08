@@ -8,7 +8,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
+from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source, save_device_engineering
 from netconsole.core.database import Database
 from netconsole.core.ap_identity.normalizers import normalize_mac, normalize_mac_key
 from netconsole.core.device_credential_store import (
@@ -1323,9 +1323,6 @@ class DeviceRepository:
         assignments: list[str] = []
         params: list[object] = []
         now = datetime.now().isoformat(timespec="seconds")
-        if project_phase is not None:
-            assignments.append("project_phase = ?")
-            params.append(normalize_project_phase(project_phase))
         if work_scope_status is not None:
             assignments.extend(
                 (
@@ -1343,7 +1340,7 @@ class DeviceRepository:
                     str(updated_by or "").strip() or None,
                 )
             )
-        if not assignments:
+        if not assignments and project_phase is None:
             raise ValueError("未提供要修改的建设阶段或当前工作状态")
         assignments.append("updated_at = ?")
         params.append(now)
@@ -1358,6 +1355,14 @@ class DeviceRepository:
             )
             if count != len(unique_uuids):
                 raise KeyError("部分设备不存在，未修改任何设备")
+            if project_phase is not None:
+                phase = normalize_project_phase(project_phase)
+                if self._table_exists(conn, "rail_device_engineering"):
+                    for device_uuid in unique_uuids:
+                        save_device_engineering(conn, device_uuid, self.database.path.parent.parent.name, project_phase=phase)
+                else:
+                    assignments.append("project_phase = ?")
+                    params.append(phase)
             cursor = conn.execute(
                 f"""
                 UPDATE devices
