@@ -929,6 +929,7 @@ def test_fit_ap_optical_history_is_appended_and_sorted(tmp_path):
                 "ap_uuid": ap_uuid,
                 "ap_name": "ap-a",
                 "rx_power": "-8",
+                "neighbor_rx_power": "-19",
                 "collected_at": "2026-01-01T00:00:00",
             }
         ],
@@ -940,6 +941,7 @@ def test_fit_ap_optical_history_is_appended_and_sorted(tmp_path):
                 "ap_uuid": ap_uuid,
                 "ap_name": "ap-a",
                 "rx_power": "-7",
+                "neighbor_rx_power": "-17",
                 "temperature": "31.2",
                 "voltage": "3.31",
                 "bias_current": "5.10",
@@ -964,7 +966,7 @@ def test_fit_ap_optical_history_is_appended_and_sorted(tmp_path):
     )
 
     history = repository.list_fit_ap_optical_history_by_ap(ap_uuid)
-    assert [row["rx_power"] for row in history] == ["-7", "-7"]
+    assert {row["side"]: row["rx_power"] for row in history} == {"ap": "-7", "switch": "-17"}
     assert {row["side"] for row in history} == {"ap", "switch"}
     assert history[0]["ap_mac"] == "0011-2233-4455"
     assert history[0]["voltage"] == "3.31"

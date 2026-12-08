@@ -230,9 +230,29 @@ def upsert_optical_current_and_history(
     return {**current_data, **projection, "last_seen_at": projection["collected_at"]}
 
 
+def verified_endpoint_reading(row: dict[str, Any]) -> dict[str, Any]:
+    """Expose only side-specific power from legacy combined AP diagnostic records."""
+    if row.get("side") != "SWITCH" or row.get("source") != "ap_optical_diag":
+        return row
+    try:
+        payload = json.loads(row.get("payload_json") or "{}")
+    except (TypeError, ValueError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    result = dict(row)
+    for measurement in ("rx", "tx"):
+        explicit = _first(payload, f"switch_{measurement}_power", f"neighbor_{measurement}_power")
+        if explicit == "" and result.get(f"{measurement}_dbm") not in (None, ""):
+            result[f"{measurement}_dbm"] = ""
+            if measurement == "rx":
+                result["status"] = "unverified"
+    return result
+
+
 def _current_side_rows(conn, site_id: str, ap_identity: str) -> dict[str, dict[str, Any]]:
     return {
-        str(row["side"]): dict(row)
+        str(row["side"]): verified_endpoint_reading(dict(row))
         for row in conn.execute(
             "SELECT * FROM optical_current WHERE site_id=? AND ap_identity=?",
             (site_id, ap_identity),
@@ -736,6 +756,7 @@ def update_ap_optical_treatment(
 def merge_optical_current_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
     for row in rows:
+        row = verified_endpoint_reading(row)
         key = (str(row.get("site_id") or ""), str(row.get("ap_identity") or ""))
         target = grouped.setdefault(key, {})
         try:

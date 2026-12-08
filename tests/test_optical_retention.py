@@ -134,3 +134,15 @@ def test_endpoint_readings_remain_independent_after_restart(tmp_path) -> None:
     reopened = AcRepository(Database(database.path))
     rows = {r["side"]: (r["rx_dbm"], r["collected_at"]) for r in reopened.list_optical_current("ap-1")}
     assert rows == {"AP": ("-7", t2), "SWITCH": ("-18", t1)}
+
+def test_legacy_switch_projection_requires_evidence_from_that_side() -> None:
+    from netconsole.core.storage.optical_retention import verified_endpoint_reading
+
+    legacy = {"side": "SWITCH", "source": "ap_optical_diag", "rx_dbm": "-7",
+              "tx_dbm": "-3", "status": "normal", "payload_json": '{"rx_power":"-7"}'}
+    projected = verified_endpoint_reading(legacy)
+    assert (projected["rx_dbm"], projected["tx_dbm"], projected["status"]) == ("", "", "unverified")
+    assert legacy["rx_dbm"] == "-7"
+    legacy["payload_json"] = '{"neighbor_rx_power":"-7"}'
+    assert verified_endpoint_reading(legacy)["rx_dbm"] == "-7"
+
