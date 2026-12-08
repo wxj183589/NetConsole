@@ -35,7 +35,7 @@ _EXTRA = "附加字段"
 _SCHEMA = "NetConsole Rail AP Design 1"
 _ARCHIVE_SHEET = "_来源结构"
 _ARCHIVED_RULE_FIELDS = {"workbook_source", "access_line_alternatives"}
-_DISTANCE_HEADERS = ("距上个AP（米）", "距上个AP", "距上一个AP（米）", "距上一个AP", "AP间距", "间距")
+_DISTANCE_HEADERS = ("距上个AP（米）", "距上个AP", "距上一个AP（米）", "距上一个AP", "AP间距", "间距", "距上一AP间距离（米）", "距上一AP（米）")
 _DISTANCE_EVIDENCE_HEADERS = frozenset({"距上个ap米", "距上个ap", "距上一个ap米"})
 _CELL_REFERENCE = re.compile(r"[A-Z]{1,3}[1-9]\d{0,6}\Z")
 _DISTANCE_OPERATORS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
@@ -249,6 +249,11 @@ _SHEET_NAMES = {
     "AP归属区间(调整)": "adjustments",
     "数量合计": "summary",
     "设计版本变更表": "history",
+    "岔道": "auxiliary_points",
+    "折返线&存车线": "auxiliary_points",
+    "车辆段&停车场地下出入线": "auxiliary_points",
+    "试车线": "auxiliary_points",
+    "光纤统计": "fiber_statistics",
     "存车线&折返线": "auxiliary_points",
     "车辆段&停车场出入线": "auxiliary_points",
     "车辆段&停车场出入线(双线部署)": "auxiliary_points",
@@ -627,6 +632,10 @@ def _sheet_snapshot(
         "merged_ranges": [str(item) for item in merges],
         "formulas": formulas,
         "red_cells": red_cells,
+        "red_source_values": {
+            coord: formulas[coord]["formula"] if coord in formulas else _json_value(sheet[coord].value)
+            for coord in red_cells
+        },
     }
 
 
@@ -642,7 +651,7 @@ def _add_station_form(item: dict) -> None:
 
 
 def _read_mainline_metadata(
-    data: dict, kind: str, rows: list[list], title: str, issues: list[dict]
+    data: dict, kind: str, rows: list[list], title: str, issues: list[dict], points: list[dict]
 ) -> None:
     side = data[kind]
     labels = {
@@ -671,7 +680,16 @@ def _read_mainline_metadata(
     if headers:
         station_column = headers["station_id"]
         mileage_column = headers["mileage_m"]
+        project = ""
+        points_by_row = {point["source_row"]: point for point in points}
         for number, row in enumerate(rows, 1):
+            heading = row[mileage_column]
+            if isinstance(heading, str) and re.fullmatch(r".+线(?:[一二三四五六七八九十0-9]+期)?", heading.strip()) and sum(
+                cell not in (None, "") for cell in row
+            ) == 1:
+                project = heading.strip()
+            if project and number in points_by_row:
+                points_by_row[number]["source_project"] = project
             station_text = str(row[station_column] or "").strip()
             mileage = _number(row[mileage_column])
             if mileage is None:
@@ -688,6 +706,8 @@ def _read_mainline_metadata(
                     "code": station[1], "name": station[2], f"{kind}_m": mileage,
                     "source_sheet": title, "source_row": number, "original_station_form": details,
                 }
+                if project:
+                    item["source_project"] = project
                 if platform:
                     item["platform_length_m"] = _number(platform[1])
                 _add_station_form(item)
@@ -742,6 +762,64 @@ def _read_mainline_metadata(
             existing.add(key)
 
 
+def _read_auxiliary_evidence(rows, title, items, issues):
+    if not rows or not items:
+        return
+    header = [_key(value) for value in rows[0]]
+    if _key("AP编号") not in header:
+        return
+    point_by_row = {point["source_row"]: point for point in items}
+    quantity_column = next((i for i, label in enumerate(header) if label in {"数量", "ap数量"}), None)
+    if quantity_column is None:
+        return
+    heading = ""
+    for number, row in enumerate(rows[1:], 2):
+        point = point_by_row.get(number)
+        if title in {"试车线", "车辆段&停车场地下出入线"} and header[0] == "起点里程":
+            if point:
+                if (mileage := _number(row[0])) is not None:
+                    point["mileage_m"] = mileage
+                if heading:
+                    point["auxiliary_name"] = heading
+            elif row[0] is None and len(row) > 1 and isinstance(row[1], str):
+                heading = row[1].strip()
+        if _key(row[0]) == "合计" and (declared := _number(row[quantity_column])) is not None:
+            detail = sum(item.get("quantity", 1) for item in items)
+            if detail != declared:
+                _issue(issues, "SOURCE_QUANTITY_MISMATCH",
+                       f"原表合计 {declared}，编号明细数量 {detail}，待确认", title, number, "quantity")
+
+
+def _check_project_summaries(data, rows_by_sheet, issues):
+    summary = rows_by_sheet.get("数量合计", [])
+    counts = Counter()
+    for point in data["points"]:
+        project = point.get("source_project")
+        if project and point.get("side") in {"left", "right"}:
+            counts[project, point["side"]] += point.get("quantity", 1)
+    ownership_titles = set()
+    ownership = rows_by_sheet.get("AP归属区间", [])
+    for index, row in enumerate(ownership[:-1]):
+        if not row or not isinstance(row[0], str) or not ownership[index + 1] or ownership[index + 1][0] != "车站":
+            continue
+        if row[0] in ownership_titles:
+            _issue(issues, "SOURCE_PROJECT_LABEL_REPEATED",
+                   f"原表重复使用工程名称 {row[0]}，工程对应关系待核实", "AP归属区间", index + 1)
+        ownership_titles.add(row[0])
+    for index in range(2, len(summary)):
+        row = summary[index]
+        header = [_key(value) for value in summary[index - 1]]
+        if not row or row[0] != "已设计" or header[1:3] != ["左线正线段", "右线正线段"]:
+            continue
+        project = str(summary[index - 2][0] or "").strip()
+        for column, side in ((1, "left"), (2, "right")):
+            if (project, side) in counts and _number(row[column]) != counts[project, side]:
+                detail = counts[project, side]
+                _issue(issues, "SOURCE_QUANTITY_MISMATCH",
+                       f"{project}{header[column]}原表汇总 {row[column]}，明细 {detail}，待确认",
+                       "数量合计", index + 1, "quantity")
+
+
 def _apply_sheet(
     data: dict,
     kind: str,
@@ -775,7 +853,9 @@ def _apply_sheet(
                     if coordinate in distance_decimals:
                         item["distance_to_prev_display_m"] = distance_decimals[coordinate]
         if kind in {"left", "right"} and not canonical:
-            _read_mainline_metadata(data, kind, rows, title, issues)
+            _read_mainline_metadata(data, kind, rows, title, issues, items)
+        if kind == "auxiliary_points" and not canonical:
+            _read_auxiliary_evidence(rows, title, items, issues)
         for item in items:
             item.setdefault("source_sheet", title)
             if kind in {"left", "right"}:
@@ -868,28 +948,31 @@ def _assign_ids(
             "id", str(uuid5(NAMESPACE_URL, f"{seeded}:auxiliary:{name}:{area}"))
         )
     if not canonical:
-        merged: dict[str, dict] = {}
+        merged: dict[tuple[str, str, str], dict] = {}
         for station in data["stations"]:
             raw = str(station.get("name") or "")
             named = re.fullmatch(r"(\d+)\s*[.．、-]\s*(\D.+)", raw)
             if named:
                 station.update(code=named[1], name=named[2])
             code = str(station.get("code") or "")
-            key = str(int(code)) if code.isdecimal() else _key(station["name"])
+            key = (station.get("source_project", ""), str(int(code)) if code.isdecimal() else code,
+                   _key(station["name"]))
             if key not in merged:
                 merged[key] = station
             else:
-                if station["name"] != merged[key]["name"]:
-                    merged[key].setdefault("source_station_labels", []).append(station["name"])
                 for field, value in station.items():
                     if value not in (None, ""):
                         merged[key].setdefault(field, value)
         data["stations"] = list(merged.values())
     aliases: dict[str, set[str]] = {}
+    station_names = Counter((item.get("code"), item.get("name")) for item in data["stations"])
     for station in data["stations"]:
         code, name = station.get("code", ""), station.get("name", "")
         if not station.get("id") and (code or name):
-            station["id"] = str(uuid5(NAMESPACE_URL, f"{seeded}:station:{code}:{name}"))
+            identity = f"{seeded}:station:{code}:{name}"
+            if station.get("source_project") and station_names[code, name] > 1:
+                identity += ":" + station["source_project"]
+            station["id"] = str(uuid5(NAMESPACE_URL, identity))
         for value in (station.get("id"), code, name, *station.get("source_station_labels", [])):
             if value:
                 aliases.setdefault(_key(value), set()).add(station["id"])
@@ -1067,6 +1150,7 @@ def read_design_workbook(content: bytes, *, identity_scope: str = "") -> dict[st
                     "adjustments",
                     "summary",
                     "engineering_statistics",
+                    "fiber_statistics",
                     "history",
                 }
                 and not canonical
@@ -1085,6 +1169,7 @@ def read_design_workbook(content: bytes, *, identity_scope: str = "") -> dict[st
             from netconsole.services.rail_transit.ap_design_workbook_15 import supplement_line15_auxiliary
             from netconsole.services.rail_transit.ap_design_workbook_s2 import supplement_parallel_alternatives
 
+            _check_project_summaries(data, rows_by_sheet, issues)
             supplement_line15_auxiliary(data, rows_by_sheet, issues, identity_scope=seed)
             supplement_parallel_alternatives(data, rows_by_sheet, issues, identity_scope=seed)
         _assign_ids(

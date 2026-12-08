@@ -407,3 +407,37 @@ def test_native_workbook_roundtrip_keeps_stable_identity_and_input_scope():
 def test_invalid_workbook_is_rejected(content):
     with pytest.raises(ValueError):
         read_design_workbook(content)
+
+def test_multi_project_workbook_preserves_unconfirmed_stations_ranges_and_source_totals():
+    from openpyxl.styles import Font
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "右线正线段"
+    sheet.append(["右线里程", "车站", "AP编号"])
+    for project, name in (("甲线", "东站"), ("乙线", "西站")):
+        sheet.append([project])
+        sheet.append([100, f"1.{name}"])
+        sheet.append([130, None, project + "-AP01"])
+    access = book.create_sheet("车辆段&停车场地下出入线")
+    access.append(["起点里程", "车站", "数量", "AP编号"])
+    access.append([None, "北车辆段出段线", 2])
+    access.append([150, None, 1, "AP01"])
+    access.append(["合计", None, 2])
+    access["D3"].font = Font(color="FFFF0000")
+    fiber = book.create_sheet("光纤统计")
+    fiber.append(["车站", "光纤"])
+    fiber.append(["东站", 40])
+    facility = book.create_sheet("咽喉区&运用库")
+    facility.append(["位置", "AP数量", "AP编号"])
+    facility.append(["运用库", 32, "YYK01-32"])
+    result = read_design_workbook(workbook_bytes(book))
+    data = result["data"]
+    assert {(x["source_project"], x["name"]) for x in data["stations"]} == {("甲线", "东站"), ("乙线", "西站")}
+    point = next(x for x in data["points"] if x.get("auxiliary_name") == "北车辆段出段线")
+    assert point["mileage_m"] == 150
+    assert [(x["code"], x["quantity"]) for x in data["points"] if x["source_sheet"] == facility.title] == [("YYK01-32", 32)]
+    sources = {x["name"]: x for x in result["layout"]["sheets"]}
+    assert sources[access.title]["red_source_values"] == {"D3": "AP01"}
+    assert sources[fiber.title]["rows"][1] == ["东站", 40]
+    assert [issue["code"] for issue in result["issues"]] == ["SOURCE_QUANTITY_MISMATCH"]
