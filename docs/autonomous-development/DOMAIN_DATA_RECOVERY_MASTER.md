@@ -42,3 +42,7 @@
 - [Electron 两档验收范围和阻断点](DOMAIN_RECOVERY_ELECTRON.md)
 
 正式数据的恢复凭据仅保存在受控 Workspace。正式全量上线和现场采集验收均待满足对应门禁。PRODUCTION_DATA_MODIFIED=1，DATABASES_REMOVED=0。
+
+## TASK-02 存储收尾
+
+泉漳确认隔离运行根已回收 4 个文件，实际分配容量 67,829,912 字节。杭州工作台 45 份验收材料已按原摘要迁入合规报告目录。正式回滚收据继续保留，D 盘仍低于大型全量作业门槛。[存储实测](STORAGE_GOVERNANCE.md)

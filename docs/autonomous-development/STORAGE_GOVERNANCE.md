@@ -156,3 +156,9 @@ D 盘可用容量实测由 70,131,027,968 增至 70,194,659,328 字节。逐文�
 | 合计 | 86 | 940,717,819 | 940,782,976 |
 
 D 盘可用容量实测由 64,253,591,552 增至 65,190,924,288 字节。逐文件清单见 Workspace `test-data/NetConsole/_evidence/domain-recovery-1524/install-slice-rebase-cleanup/receipt.json`。
+
+## TASK-02 收尾回收与布局复核
+
+已回收泉漳区间确认隔离根的 4 个文件，实际分配容量 67,829,912 字节。D 盘可用容量由 51,016,609,792 增至 51,084,419,072 字节。保留隔离的备份回灌证据和正式事务回滚收据。
+
+工作台截图按原内容迁入 `reports/tests/context-panel-electron`。45 份材料均通过迁移前后 SHA-256 比对。逐文件收据见 Workspace `test-data/NetConsole/_evidence/task02-engineering/storage-closeout/receipt.json`。顶层 `.ruff_cache` 缺少可确认的任务归属，保留现状并记为布局违规。

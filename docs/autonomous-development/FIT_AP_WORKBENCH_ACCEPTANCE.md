@@ -28,7 +28,7 @@
 - AP 名称、MAC、SN、在线筛选和 Radio 经过隔离 UI 检查。杭10样本缺 AP 组，分组筛选的真实选项未验证。
 - HCL 实际 AC 服务执行 11 条设备命令，两个 FIT-AP 写入隔离数据库。Electron 点击更新并在同一 HCL 成功采回的全链路仍待验证。现场 V5、多型号 SNMP、两线现网设备未验证。
 - 新旧解析对照覆盖四组 H3C/ZTE Golden（599 条 AP、599 条 Radio、3 条 MESH），另有宁波 MESH 样本 15002 条与 721 条提示指纹一致。各批定向测试有重叠，按批记录，不累计。无线与轨旁后端 86 项，AC 与光衰 58 项，公共窗口与施工图等 81 项，七个附加入口的定向回归 16 项。最终 Renderer 定向复验 5 个文件 54 项通过。vue-tsc 和 Vite build 通过，构建提示既有大 chunk 和 highlight 样式警告。
-- 本机验收材料位于 Workspace 下 reports/context-panel-electron/floating-customer-results.json 及 test-data/NetConsole/v124-hangzhou-final，其中含两种分辨率的设备、FIT-AP 及双侧数值截图。报告中的 PASS 仅适用于列明的操作。
+- 本机验收材料位于 Workspace 下 reports/tests/context-panel-electron/floating-customer-results.json 及 test-data/NetConsole/v124-hangzhou-final，其中含两种分辨率的设备、FIT-AP 及双侧数值截图。报告中的 PASS 仅适用于列明的操作。
 - PRODUCTION_DATA_MODIFIED=0，DATABASES_REMOVED=0。未生成正式制品。
 
 ## 最终入口复核
