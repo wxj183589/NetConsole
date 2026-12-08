@@ -47,6 +47,7 @@ class ApRuntimeContextService:
         self._loading: set[str] = set()
         self._epoch = 0
         self._next_refresh_at = 0.0
+        self._last_source_token = None
         self._worker: Thread | None = None
 
     def lookup(self, macs) -> ApRuntimeSnapshot:
@@ -99,10 +100,18 @@ class ApRuntimeContextService:
                 keys, self._pending = sorted(self._pending), set()
                 self._loading = set(keys)
                 epoch = self._epoch
+                cached = self._snapshot
             try:
+                source_token = self._source_token()
+                if source_token == self._last_source_token and cached.status == "ready":
+                    keys = [key for key in keys if key not in cached.contexts]
+                if not keys:
+                    with self._condition:
+                        self._loading.clear()
+                    continue
                 matches = self._resolve(keys)
                 contexts = self._load_contexts(matches)
-                if self.identity.revision_state().revision != matches.revision:
+                if self._source_token() != source_token or source_token[0] != matches.revision:
                     with self._condition:
                         self._pending.update(keys)
                         self._loading.clear()
@@ -110,6 +119,7 @@ class ApRuntimeContextService:
             except Exception:
                 with self._condition:
                     self._snapshot = replace(self._snapshot, status="stale")
+                    self._last_source_token = None
                     self._loading.clear()
                     self._worker = None
                 return
@@ -119,6 +129,7 @@ class ApRuntimeContextService:
                     continue
                 previous = self._snapshot
                 retained = previous.contexts if previous.revision == matches.revision else {}
+                self._last_source_token = source_token
                 self._snapshot = ApRuntimeSnapshot(
                     matches.revision, matches.index_status,
                     MappingProxyType({
@@ -126,6 +137,24 @@ class ApRuntimeContextService:
                         if key in self._requested
                     }),
                 )
+
+    def _source_token(self):
+        state = self.identity.revision_state()
+        database = self.identity.repository.database
+        with closing(database.connect_readonly()) as conn:
+            base_revision = conn.execute(
+                "SELECT value FROM schema_metadata WHERE key='base_data_revision'"
+            ).fetchone()
+            design_revision = conn.execute(
+                "SELECT COUNT(*), MAX(updated_at) FROM rail_ap_design_association"
+            ).fetchone() if _design_association_available(conn) else ()
+        return state.revision, state.revision_token, tuple(base_revision or ()), tuple(design_revision)
+
+
+def _design_association_available(conn):
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rail_ap_design_association'"
+    ).fetchone() is not None
 
 
 def load_site_contexts(identity, matches):
@@ -138,13 +167,18 @@ def load_site_contexts(identity, matches):
     with closing(database.connect_readonly()) as conn:
         conn.execute("BEGIN")
         entities = {}
+        design_columns = "NULL AS point_id,NULL AS version_id"
+        design_join = ""
+        if _design_association_available(conn):
+            design_columns = "a.point_id,a.version_id"
+            design_join = ("LEFT JOIN rail_ap_design_association a "
+                           "ON a.ap_uuid=e.ac_ap_uuid AND a.status='active' AND a.review_required=0 ")
         for offset in range(0, len(ids), 500):
             batch = ids[offset:offset + 500]
             placeholders = ",".join("?" for _ in batch)
             for row in conn.execute(
-                "SELECT e.entity_id,e.ac_ap_uuid,e.ac_device_uuid,a.point_id,a.version_id "
-                "FROM ap_identity_entities e LEFT JOIN rail_ap_design_association a "
-                "ON a.ap_uuid=e.ac_ap_uuid AND a.status='active' AND a.review_required=0 "
+                f"SELECT e.entity_id,e.ac_ap_uuid,e.ac_device_uuid,{design_columns} "
+                f"FROM ap_identity_entities e {design_join}"
                 f"WHERE e.site_id=? AND e.entity_id IN ({placeholders})",
                 (identity.site_id, *batch),
             ):

@@ -1284,7 +1284,7 @@ def test_resolve_and_search_do_not_modify_persisted_index(tmp_path: Path) -> Non
     assert hashlib.sha256(database.path.read_bytes()).hexdigest() == before
 
 
-def test_runtime_cache_coalesces_and_retains_revision(tmp_path):
+def test_runtime_cache_coalesces_and_retains_revision(tmp_path, monkeypatch):
     from time import monotonic, sleep
 
     from netconsole.services.ap_identity.runtime_context import (
@@ -1295,6 +1295,15 @@ def test_runtime_cache_coalesces_and_retains_revision(tmp_path):
     _database, _repository, identity = _fixture(tmp_path)
     built = identity.publish_collection("test_collection")
     calls = []
+    statements = []
+    original_connect = _database.connect_readonly
+
+    def traced_connect():
+        connection = original_connect()
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(_database, "connect_readonly", traced_connect)
 
     def load(matches):
         calls.append(tuple(matches))
@@ -1312,6 +1321,10 @@ def test_runtime_cache_coalesces_and_retains_revision(tmp_path):
     assert snapshot.revision == built.revision
     assert all(not item.identity.matched for item in snapshot.contexts.values())
     assert len(calls) == 1
+    cold_selects = sum(statement.lstrip().upper().startswith("SELECT") for statement in statements)
+    assert cold_selects > 0
     assert runtime.lookup(macs).contexts == snapshot.contexts
     assert len(calls) == 1
     assert runtime.lookup(macs[:1]).contexts.keys() == {"001122334455"}
+    assert sum(statement.lstrip().upper().startswith("SELECT") for statement in statements) == cold_selects
+    print(f"runtime cache cold SELECT={cold_selects}, warm SELECT=0")
