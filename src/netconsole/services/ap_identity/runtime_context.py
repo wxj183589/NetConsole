@@ -127,6 +127,12 @@ class ApRuntimeContextService:
                 source_token = self._source_token()
                 if source_token == self._last_source_token and cached.status == "ready":
                     keys = [key for key in keys if key not in cached.contexts]
+                elif source_token != self._last_source_token:
+                    # A new lookup can observe a design change before the timed refresh.
+                    # Refresh every retained key before marking the new source token current.
+                    with self._condition:
+                        keys = sorted(self._requested)
+                        self._loading = set(keys)
                 if not keys:
                     with self._condition:
                         self._loading.clear()
@@ -239,7 +245,7 @@ def load_site_contexts(identity, matches):
             ac_uuid=str(entity["ac_device_uuid"] or ""),
             switch_uuid=switch_uuid,
             switch_port=port,
-            access_station=affiliation.station_id if affiliation and affiliation.status == "confirmed" else "",
+            access_station=affiliation.station_id if affiliation and affiliation.status == "matched" else "",
             design_point_id=str(entity["point_id"] or ""),
             design_version_id=str(entity["version_id"] or ""),
         )
