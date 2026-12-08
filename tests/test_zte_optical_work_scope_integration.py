@@ -38,6 +38,7 @@ def _create_switch(
     address: str,
     work_scope_status: str = "included",
     project_phase: str = "phase_1",
+    initial_optical_at: str | None = None,
 ) -> Device:
     device = repository.create(
         Device(
@@ -82,6 +83,8 @@ def _create_switch(
                 "tx_low_alarm": -10.0,
                 "tx_high_alarm": -0.5,
                 "status": "normal",
+                "collected_at": initial_optical_at,
+                "updated_at": initial_optical_at,
             }
         ],
     )
@@ -477,6 +480,7 @@ def test_zte_connection_failure_does_not_present_old_realtime_state(
         group_id=int(station.id or 0),
         name="连接失败",
         address="192.0.2.33",
+        initial_optical_at="2026-08-02T09:00:00+08:00",
     )
     _seed_effective_trackside_aps(repository, [device])
     facts = DeviceFactRepository(repository.database)
