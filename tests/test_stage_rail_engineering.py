@@ -2,9 +2,12 @@ import sqlite3
 from contextlib import closing
 
 from netconsole.core.database import Database
+from netconsole.repositories.rail_ap_engineering_repository import engineering_read_source
 from scripts.maintenance.stage_rail_engineering import (
     expected_metadata_change,
     reconcile_old_tables,
+    retire_ap_metadata,
+    retire_fit_ap_resource_engineering,
     stage,
 )
 
@@ -53,6 +56,15 @@ def test_staging_already_migrated_database_preserves_ap_metadata(tmp_path):
     assert result["missing_engineering"] == 0
     assert result["missing_device_engineering"] == 0
     assert result["before"] == result["after"]
+    retire_ap_metadata(second)
+    retire_fit_ap_resource_engineering(second)
+    Database(second).initialize(startup_policy="production_safe")
+    with closing(sqlite3.connect(second)) as conn:
+        assert engineering_read_source(conn) == "rail_ap_engineering"
+        assert conn.execute("SELECT ap_name FROM rail_ap_engineering").fetchone() == ("AP",)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(ac_fit_ap_resources)")}
+        assert "site" in columns
+        assert columns.isdisjoint({"mileage", "location_note", "direction"})
 
 
 def test_existing_authority_wins_and_null_legacy_station_is_preserved(tmp_path):

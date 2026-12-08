@@ -145,16 +145,17 @@ def stage(source: Path, target: Path) -> dict:
     with closing(sqlite3.connect(target)) as conn:
         fields = ", ".join(FIT_AP_METADATA_FIELDS)
         existing_ap = set(conn.execute(f"SELECT {fields} FROM rail_ap_engineering"))
-        new_ap = set(conn.execute(f"SELECT {fields} FROM ac_fit_ap_metadata "
-                                  "WHERE NOT EXISTS (SELECT 1 FROM rail_ap_engineering r WHERE r.ap_uuid=ac_fit_ap_metadata.ap_uuid)"))
+        new_ap = set()
+        if "ac_fit_ap_metadata" in before:
+            new_ap = set(conn.execute(f"SELECT {fields} FROM ac_fit_ap_metadata "
+                                      "WHERE NOT EXISTS (SELECT 1 FROM rail_ap_engineering r WHERE r.ap_uuid=ac_fit_ap_metadata.ap_uuid)"))
+            placeholders = ", ".join("?" for _ in FIT_AP_METADATA_FIELDS)
+            conn.executemany(f"INSERT INTO rail_ap_engineering ({fields}) VALUES ({placeholders})", sorted(new_ap, key=lambda row: row[0]))
         existing_devices = set(conn.execute("SELECT * FROM rail_device_engineering"))
         new_devices = set(conn.execute("""SELECT device_uuid, station_id, COALESCE(station, ''), project_phase, updated_at FROM devices
             WHERE NOT EXISTS (SELECT 1 FROM rail_device_engineering r WHERE r.device_uuid=devices.device_uuid)"""))
         null_stations = conn.execute("""SELECT device_uuid FROM devices WHERE station IS NULL
             AND NOT EXISTS (SELECT 1 FROM rail_device_engineering r WHERE r.device_uuid=devices.device_uuid)""").fetchall()
-        conn.execute(f"""INSERT INTO rail_ap_engineering ({fields})
-            SELECT {fields} FROM ac_fit_ap_metadata
-            WHERE NOT EXISTS (SELECT 1 FROM rail_ap_engineering r WHERE r.ap_uuid=ac_fit_ap_metadata.ap_uuid)""")
         conn.execute("""INSERT INTO rail_device_engineering
             (device_uuid, station_id, station_name, project_phase, updated_at)
             SELECT device_uuid, station_id, COALESCE(station, ''), project_phase, updated_at FROM devices
@@ -188,9 +189,46 @@ def stage(source: Path, target: Path) -> dict:
             "before": before, "after": after, "changed_old_tables": changed, "expected_old_table_changes": expected}
 
 
+def retire_ap_metadata(target: Path) -> None:
+    """Remove the reconciled legacy AP table from an isolated candidate."""
+    with closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ac_fit_ap_metadata'").fetchone():
+            return
+        if conn.execute("""SELECT 1 FROM ac_fit_ap_metadata legacy WHERE NOT EXISTS (
+                SELECT 1 FROM rail_ap_engineering rail WHERE rail.ap_uuid=legacy.ap_uuid) LIMIT 1""").fetchone():
+            raise ValueError("legacy AP engineering row does not have a rail authority")
+        conn.execute("DROP VIEW IF EXISTS rail_ap_engineering_read")
+        conn.execute("DROP TABLE ac_fit_ap_metadata")
+        if conn.execute("PRAGMA integrity_check").fetchone() != ("ok",) or conn.execute("PRAGMA foreign_key_check").fetchone():
+            raise ValueError("AP metadata retirement integrity check failed")
+
+
+def retire_fit_ap_resource_engineering(target: Path) -> None:
+    """Retire empty engineering columns while retaining the observed site hint."""
+    with closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN IMMEDIATE")
+        for table, fields in (
+            ("ac_fit_ap_resources", ("mileage", "location_note", "direction")),
+            ("ap_entities", ("milestone", "location_note", "direction")),
+        ):
+            columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for field in fields:
+                if field not in columns:
+                    continue
+                if conn.execute(f"SELECT 1 FROM {table} WHERE NULLIF(TRIM({field}), '') IS NOT NULL LIMIT 1").fetchone():
+                    raise ValueError(f"unreconciled FIT AP engineering field: {table}.{field}")
+                conn.execute(f"ALTER TABLE {table} DROP COLUMN {field}")
+        if conn.execute("PRAGMA integrity_check").fetchone() != ("ok",) or conn.execute("PRAGMA foreign_key_check").fetchone():
+            raise ValueError("FIT AP resource retirement integrity check failed")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--development", type=Path)
+    parser.add_argument("--retire-ap-metadata", action="store_true")
     parser.add_argument("source", type=Path)
     parser.add_argument("candidate", type=Path)
     args = parser.parse_args()
@@ -215,6 +253,12 @@ def main() -> int:
             result = stage(path, target)
             if args.development:
                 result["design_increment"] = merge_design(site, args.development / "sites" / site.name, target)
+            if (args.retire_ap_metadata and not result["changed_old_tables"] and not result["missing_engineering"]
+                    and not result["missing_device_engineering"] and not result["foreign_key_violations"]
+                    and result["integrity"] == [("ok",)]):
+                retire_ap_metadata(target)
+                retire_fit_ap_resource_engineering(target)
+                result["retired_ap_metadata"] = True
         except Exception as exc:
             result = {"error": f"{type(exc).__name__}: {exc}"}
         results[site.name] = result

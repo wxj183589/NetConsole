@@ -51,6 +51,7 @@ from netconsole.core.storage.lldp_retention import (
 from netconsole.core.storage.optical_retention import (
     update_ap_optical_treatment,
     upsert_optical_current_and_history,
+    verified_endpoint_reading,
 )
 from netconsole.core.sources.vlan import parse_vlan_set
 from netconsole.utils.mileage import parse_mileage_to_meters
@@ -125,9 +126,6 @@ FIT_AP_RESOURCE_FIELDS = (
     "connection_record_resolved_time",
     "connection_record_collected_at",
     "site",
-    "mileage",
-    "location_note",
-    "direction",
     "rid1_status",
     "rid1_mode",
     "rid1_band",
@@ -604,9 +602,6 @@ AP_ENTITY_FIELDS = (
     "state_raw",
     "state_display",
     "station",
-    "milestone",
-    "direction",
-    "location_note",
     "first_seen_at",
     "last_seen_at",
     "last_online_at",
@@ -1896,15 +1891,14 @@ class AcRepository:
         values = {key: str(value or "").strip() for key, value in fields.items() if key in allowed}
         if not values:
             return 0
-        values["updated_at"] = self._now()
-        assignments = ", ".join(f"{field} = ?" for field in values)
         with self.database.connect() as conn:
-            count = conn.execute(
-                f"UPDATE ap_entities SET {assignments} WHERE site_id = ? AND lower(ap_mac) = ?",
-                [*values.values(), self.site_id, normalized_mac.casefold()],
-            ).rowcount
-            conn.commit()
-        return int(count or 0)
+            matches = conn.execute("SELECT ap_uuid FROM ap_entities WHERE site_id=? AND lower(ap_mac)=?",
+                                   (self.site_id, normalized_mac.casefold())).fetchall()
+        if len(matches) != 1:
+            return 0
+        aliases = {"station": "site_name", "milestone": "mileage"}
+        self.upsert_fit_ap_metadata({"ap_uuid": matches[0][0], **{aliases.get(key, key): value for key, value in values.items()}})
+        return 1
 
     def replace_fit_ap_optical(self, ac_device_uuid: str, rows: list[dict[str, object | None]]) -> None:
         threshold_dbm = site_database_optical_rx_threshold(self.database.path)
@@ -2213,7 +2207,7 @@ class AcRepository:
                 + " ORDER BY ap_name, ap_identity, side",
                 params,
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [verified_endpoint_reading(dict(row)) for row in rows]
 
     def list_ap_optical_treatments(self) -> list[dict[str, object | None]]:
         with self.database.connect_readonly() as conn:
@@ -2350,7 +2344,7 @@ class AcRepository:
 
     @staticmethod
     def _bounded_optical_history_row(row) -> dict[str, object | None]:
-        result = dict(row)
+        result = verified_endpoint_reading(dict(row))
         try:
             payload = json.loads(str(result.get("payload_json") or "{}"))
         except json.JSONDecodeError:
@@ -3457,7 +3451,7 @@ class AcRepository:
                 {
                     key: value
                     for key, value in (previous or {}).items()
-                    if key != "serial_identity_key"
+                    if key not in {"serial_identity_key", "mileage", "location_note", "direction"}
                 }
                 if previous is not None
                 else None
@@ -4007,9 +4001,6 @@ class AcRepository:
                 "state_raw": payload.get("state_raw") or payload.get("state") or existing_data.get("state_raw"),
                 "state_display": state_display or existing_data.get("state_display"),
                 "station": station,
-                "milestone": self._non_empty(existing_data.get("milestone"), payload.get("mileage")),
-                "direction": self._non_empty(existing_data.get("direction"), payload.get("direction")),
-                "location_note": self._non_empty(existing_data.get("location_note"), payload.get("location_note")),
                 "first_seen_at": existing_data.get("first_seen_at") or payload.get("collected_at") or now,
                 "last_seen_at": payload.get("collected_at") or now,
                 "last_online_at": last_online_time or existing_data.get("last_online_at"),

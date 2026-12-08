@@ -33,7 +33,12 @@ def engineering_read_source(connection: sqlite3.Connection) -> str:
     view = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='view' AND name='rail_ap_engineering_read'"
     ).fetchone()
-    return "rail_ap_engineering_read" if view else "ac_fit_ap_metadata"
+    if view:
+        return "rail_ap_engineering_read"
+    legacy = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ac_fit_ap_metadata'"
+    ).fetchone()
+    return "ac_fit_ap_metadata" if legacy else "rail_ap_engineering"
 
 
 class RailApEngineeringRepository:
@@ -52,7 +57,8 @@ class RailApEngineeringRepository:
                 (ac_uuid, ap_uuid),
             ).fetchone():
                 raise ValueError("AP_TARGET_NOT_AUTHORIZED")
-            before = conn.execute("SELECT * FROM rail_ap_engineering_read WHERE ap_uuid=?", (ap_uuid,)).fetchone()
+            source = engineering_read_source(conn)
+            before = conn.execute(f"SELECT * FROM {source} WHERE ap_uuid=?", (ap_uuid,)).fetchone()
             previous = dict(before) if before else {}
             payload = {field: data.get(field, previous.get(field)) for field in FIT_AP_METADATA_FIELDS}
             payload.update(ap_uuid=ap_uuid, created_at=previous.get("created_at") or now, updated_at=now)

@@ -1100,7 +1100,7 @@ def _split_device_engineering(
 
 def _rail_engineering_snapshot(connection: sqlite3.Connection, ap_uuid: str) -> dict:
     row = connection.execute(
-        "SELECT * FROM rail_ap_engineering_read WHERE ap_uuid=?", (ap_uuid,)
+        f"SELECT * FROM {engineering_read_source(connection)} WHERE ap_uuid=?", (ap_uuid,)
     ).fetchone()
     return {key: row[key] for key in row.keys() if key != "id"} if row else {}
 
@@ -1141,7 +1141,7 @@ def _apply_database_plan(
                 if action.table == "rail_ap_engineering" and action.insert_values is not None
             }
             before = {key: _rail_engineering_snapshot(connection, key) for key in changed_aps}
-            if rail_keys:
+            if rail_keys and "ac_fit_ap_metadata" in _table_names(connection):
                 from netconsole.repositories.rail_ap_engineering_repository import FIT_AP_METADATA_FIELDS
 
                 columns = ", ".join(FIT_AP_METADATA_FIELDS)
