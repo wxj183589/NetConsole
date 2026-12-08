@@ -7,12 +7,17 @@ import json
 from datetime import datetime
 from typing import Any
 
+from netconsole.core.storage.lldp_incidents import (
+    lldp_neighbor_key as _lldp_key,
+    record_incident_recovery,
+    record_missing_incident,
+)
 from netconsole.utils.interface_normalize import normalize_interface_name
 
 RETENTION_AUTHORITY = "bounded_v1"
 OPTICAL_FAILURE_STATUSES = frozenset({
     "offline", "not_collected", "failed", "timeout", "stale", "collection_failed",
-    "connection_failed", "authentication_failed", "no_module", "unknown",
+    "connection_failed", "authentication_failed", "unknown",
 })
 
 LLDP_COLUMNS = (
@@ -107,22 +112,6 @@ def _projection(row: dict[str, Any], *, site_id: str, fields: tuple[str, ...], s
     return result
 
 
-def _lldp_key(row: dict[str, Any]) -> tuple[str, str, str, str]:
-    chassis_id = _text(row.get("chassis_id") or row.get("neighbor_mac")).casefold()
-    chassis = _text(row.get("chassis_type")).casefold() + ":" + chassis_id
-    remote_port = ""
-    if not chassis_id:
-        remote_port = _text(row.get("port_id_type")).casefold() + ":" + normalize_interface_name(
-            row.get("neighbor_interface")
-        ).casefold()
-    return (
-        _text(row.get("device_uuid")),
-        normalize_interface_name(row.get("local_interface")).casefold(),
-        chassis,
-        remote_port,
-    )
-
-
 def _history_key_sql(prefix: str = "") -> str:
     return (
         f"{prefix}site_id, {prefix}device_uuid, {prefix}local_interface, "
@@ -188,6 +177,7 @@ def mark_device_lldp_neighbor_missing(
         "UPDATE device_lldp_neighbors SET neighbor_present=0, first_missing_at=?, last_poll_at=? WHERE id=?",
         (now, now, current["id"]),
     )
+    record_missing_incident(conn, current, site_id, now)
     return True
 
 
@@ -219,6 +209,13 @@ def upsert_device_lldp_current_and_history(
         if len(same_interface) == 1:
             current = same_interface[0]
     if current is None:
+        recovered_at = ""
+        if not preserve_current and record_incident_recovery(conn, projection, site_id, projection["collected_at"]):
+            recovered_at = projection["collected_at"]
+            _insert_history(
+                conn, "device_lldp_neighbors_history", LLDP_COLUMNS, projection,
+                previous_state_json="{}", now=timestamp, change_kind="recovered",
+            )
         fields = (*LLDP_COLUMNS, "site_id", "state_json", "state_fingerprint", "first_seen_at", "last_seen_at", "changed_at", "source_revision")
         values = [projection.get(field) for field in fields]
         values[fields.index("first_seen_at")] = projection["collected_at"]
@@ -226,8 +223,8 @@ def upsert_device_lldp_current_and_history(
         values[fields.index("changed_at")] = None
         fields = (*fields, "previous_state_json", "previous_collected_at")
         values.extend(["{}", ""])
-        fields = (*fields, "neighbor_present", "last_poll_at")
-        values.extend([1, projection["collected_at"]])
+        fields = (*fields, "neighbor_present", "last_poll_at", "recovered_at")
+        values.extend([1, projection["collected_at"], recovered_at])
         conn.execute(f"INSERT INTO device_lldp_neighbors ({', '.join(fields)}) VALUES ({', '.join('?' for _ in fields)})", values)
         return projection
     current_data = dict(current)
@@ -235,9 +232,14 @@ def upsert_device_lldp_current_and_history(
         return {**current_data, "stale_observation": True}
     changed = _text(current_data.get("state_fingerprint")) != projection["state_fingerprint"]
     was_missing = int(current_data.get("neighbor_present") or 0) == 0
+    same_neighbor = _lldp_key(current_data) == key
     if changed:
         _insert_history(conn, "device_lldp_neighbors_history", LLDP_COLUMNS, projection, previous_state_json=_text(current_data.get("state_json")) or "{}", now=timestamp)
-    if was_missing:
+    if not preserve_current and (was_missing or not same_neighbor) and (
+        record_incident_recovery(conn, projection, site_id, projection["collected_at"])
+        or (was_missing and same_neighbor)
+    ):
+        recovered_at = projection["collected_at"]
         _insert_history(
             conn,
             "device_lldp_neighbors_history",
@@ -247,14 +249,12 @@ def upsert_device_lldp_current_and_history(
             now=timestamp,
             change_kind="recovered",
         )
+    else:
+        recovered_at = _text(current_data.get("recovered_at")) if same_neighbor else ""
     if preserve_current:
         return current_data
     neighbor_present = 1
-    first_missing_at = _text(current_data.get("first_missing_at"))
-    recovered_at = _text(current_data.get("recovered_at"))
-    if was_missing:
-        recovered_at = projection["collected_at"]
-        first_missing_at = ""
+    first_missing_at = ""
     fields = (*LLDP_COLUMNS, "site_id", "state_json", "state_fingerprint", "last_seen_at", "changed_at", "source_revision", "neighbor_present", "last_poll_at", "first_missing_at", "recovered_at", "previous_state_json", "previous_collected_at")
     values = [projection.get(field) for field in LLDP_COLUMNS]
     values.extend([projection["site_id"], projection["state_json"], projection["state_fingerprint"], projection["collected_at"], projection["collected_at"] if changed else current_data.get("changed_at"), projection["source_revision"], neighbor_present, projection["collected_at"], first_missing_at, recovered_at, current_data.get("state_json") if changed else current_data.get("previous_state_json", "{}"), current_data.get("collected_at") if changed else current_data.get("previous_collected_at", ""), current_data["id"]])
@@ -310,8 +310,16 @@ def upsert_device_optical_current_and_history(
             )
         return projection
     current_data = dict(current)
-    if projection["collected_at"] < _text(current_data.get("collected_at")):
+    observation_at = projection["collected_at"]
+    previous_observation_at = _text(current_data.get("last_seen_at") or current_data.get("collected_at"))
+    if observation_at < previous_observation_at:
         return {**current_data, "stale_observation": True}
+    if status == "no_module":
+        # An absent module is a device state. Keep the last measured power and its provenance.
+        for field in ("rx_power", "tx_power", "collected_at", "collect_run_uuid", "raw_log_path"):
+            projection[field] = current_data.get(field)
+        projection["state_json"] = _state_json(projection, OPTICAL_STATE_COLUMNS)
+        projection["state_fingerprint"] = _fingerprint(projection["state_json"])
     changed = _text(current_data.get("state_fingerprint")) != projection["state_fingerprint"]
     if preserve_current:
         return current_data
@@ -327,10 +335,10 @@ def upsert_device_optical_current_and_history(
         )
     fields = (*OPTICAL_COLUMNS, "site_id", "state_json", "state_fingerprint", "last_seen_at", "changed_at", "source_revision", "previous_state_json", "previous_collected_at")
     values = [projection.get(field) for field in OPTICAL_COLUMNS]
-    values.extend([projection["site_id"], projection["state_json"], projection["state_fingerprint"], projection["collected_at"], projection["collected_at"] if changed else current_data.get("changed_at"), projection["source_revision"], current_data.get("state_json") if changed else current_data.get("previous_state_json", "{}"), current_data.get("collected_at") if changed else current_data.get("previous_collected_at", ""), current_data["id"]])
+    values.extend([projection["site_id"], projection["state_json"], projection["state_fingerprint"], observation_at, observation_at if changed else current_data.get("changed_at"), projection["source_revision"], current_data.get("state_json") if changed else current_data.get("previous_state_json", "{}"), current_data.get("collected_at") if changed else current_data.get("previous_collected_at", ""), current_data["id"]])
     assignments = ", ".join(f"{field}=?" for field in fields)
     conn.execute(f"UPDATE device_optical_modules SET {assignments} WHERE id=?", values)
-    return {**current_data, **projection, "last_seen_at": projection["collected_at"]}
+    return {**current_data, **projection, "last_seen_at": observation_at}
 
 
 __all__ = [

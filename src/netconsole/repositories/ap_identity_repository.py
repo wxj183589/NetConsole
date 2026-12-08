@@ -598,7 +598,7 @@ class ApIdentityRepository:
             LEFT JOIN ap_extension_points formal
               ON formal.belong_type = '__base_station__'
              AND formal.station_id = d.station_id
-            WHERE LOWER(TRIM(d.device_type)) IN ('sw', 'switch', '交换机')
+            WHERE l.neighbor_present=1 AND LOWER(TRIM(d.device_type)) IN ('sw', 'switch', '交换机')
             """
         ).fetchall()
         candidates: dict[str, list[tuple[str, str, str]]] = {}

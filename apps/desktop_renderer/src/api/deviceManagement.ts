@@ -1,5 +1,8 @@
 import { apiRequest } from './client'
 import type {
+  LldpIncident,
+  LldpIncidentAction,
+  LldpIncidentPage,
   DeviceConnectionProtocol,
   DeviceConnectionTest,
   DeviceCredentialReveal,
@@ -128,6 +131,21 @@ export function getDeviceDetailSection(
     `/api/device-management/devices/${encodeURIComponent(deviceUuid)}/${paths[section]}${suffix}`,
     options.signal ? { signal: options.signal } : undefined,
   )
+}
+
+function lldpIncidentsPath(deviceUuid: string): string {
+  return `/api/device-management/devices/${encodeURIComponent(deviceUuid)}/lldp/incidents`
+}
+
+export function getLldpIncidents(deviceUuid: string, page: number, signal: AbortSignal): Promise<LldpIncidentPage> {
+  return apiRequest<LldpIncidentPage>(`${lldpIncidentsPath(deviceUuid)}?page=${page}`, { signal })
+}
+
+export function appendLldpIncidentAction(deviceUuid: string, incidentId: number, action: LldpIncidentAction, note: string): Promise<LldpIncident> {
+  return apiRequest<LldpIncident>(`${lldpIncidentsPath(deviceUuid)}/${incidentId}/actions`, {
+    method: 'POST',
+    body: JSON.stringify({ action, note }),
+  })
 }
 
 export function getDeviceInterfaceDetail(deviceUuid: string, interfaceName: string, signal?: AbortSignal): Promise<DeviceInterfaceDetailResponse> {

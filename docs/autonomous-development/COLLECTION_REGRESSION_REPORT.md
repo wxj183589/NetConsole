@@ -1,5 +1,21 @@
 # 1.5.24 采集回归结果
 
+## Phase 2 定向复核
+
+本轮采集和无人值守共 10 个定向测试模块、260 项通过，有 1 条 Starlette 测试客户端弃用提示。另运行完整的 `test_ac_management.py` 模块，225 项通过、7 项失败，与本轮开工基线的失败集合一致。综合状态为 `PARTIAL`。
+
+| 失败项 | 当前实现与测试预期的差异 |
+| --- | --- |
+| `test_ac_tables_are_created` | 测试要求新建 AC 库含旧工程元数据表 `ac_fit_ap_metadata`。 |
+| `test_fit_ap_resources_same_name_hardware_replacement_creates_new_identity` | 测试流程访问已移出 AC 模型的 `milestone` 列，触发 SQLite 缺列错误。同名硬件替换的完整断言仍待验证。 |
+| `test_fit_ap_optical_history_is_appended_and_sorted` | 测试期望 AP 和交换机各自追加历史，实际读取到空历史。 |
+| `test_fit_ap_optical_telemetry_samples_are_retained`、`test_fit_ap_optical_identical_refresh_keeps_successful_samples`、`test_fit_ap_optical_history_power_tolerance_and_status_change` | 旧历史断言分别期望 2、981、2 条样本，实际均为 0。当前策略使用 current/previous 双快照。 |
+| `test_neighbor_matcher_matches_sysname_mac_and_rx_power` | 邻居已命中，缺失工程站点返回空字符串，测试要求 `None`。站点空值契约仍需核对。 |
+
+本轮 HCL 在线复测覆盖两个实验虚拟目标的 Fast Ping。实机采集表中的 AC、AP 直连和交换机光衰结果为既有证据。 [本轮无人值守实验结果](./UNATTENDED_COLLECTION_ACCEPTANCE.md)
+
+H3C 设备明确报告光模块缺失时，端口状态保存为 `no_module`，上次有效 RX、TX 和测量时间保留。缺失确认时间记录在 `last_seen_at`，晚到的旧读数无法覆盖缺失状态。H3C 采集服务、光衰保留和设备仓储原有用例共 65 项通过，新增缺失状态与晚到读数用例单独通过。
+
 | 范围 | 结果 | 证据 |
 | --- | --- | --- |
 | 解析、设备 golden、SNMP、AP 部分失败、心跳时序 | PASS | pytest 共 158 项，覆盖 test_mesh_log_analysis、test_h3c_parsers、test_device_inventory_replay、test_device_snmp、test_fit_ap_optical_partial_success、test_heartbeat_scheduler_timing |
@@ -20,3 +36,7 @@
 修正了 `list_optical_current(ap_uuid)` 仅按 `ap_identity` 过滤的读回缺陷。交换机端点有独立 `ap_identity`，但仍带有关联 AP 的 UUID，因此查询现在按 `ap_identity OR ap_uuid` 取回，且限定当前局点。交换机侧采样不创建 AP 光衰处置投影。真实交换机端点键为交换机稳定 UUID `6e1fabb7-ca40-439d-a640-79de85858413` 加规范化物理接口，原始 CLI、采集摘要和独立进程读回证据位于 `test-data/NetConsole/v124-synthetic-design/hcl-switch-optical-*`。本轮采集摘要 SHA-256 `6c4502791ce086ed716dff3083d1e10ee0d9fc8721e55e74eb0a14ea3ba8f502`，原始 CLI SHA-256 `9540852dc2c2f5790efe89cde432097fc525c3c60866e7f323fa62bfc11f7501`，读回记录 SHA-256 `ca6105d1f2c26a294a31aaa6af0b1ad588893e8ac7c0af72ae5f21d4c074ff64`。
 
 本轮定向结果：`tests/test_optical_retention.py` 与 `tests/test_device_fact_repository.py` 共 38 项通过。Ruff 对本轮修改文件通过。HCL 真实交换机读回记录 `hcl-switch-optical-restart-readback.json` 确认 55/55 端点一致。交换机 LLDP 的完整发现、消失及恢复由真实 SQLite 定向用例验证，HCL 本轮只读采到的两个邻居未写入此光衰采集数据库，设备态 LLDP 故障处理 UI 和操作闭环仍未验收。未验证不同 H3C 型号/Comware V5 的协议覆盖。本轮未访问生产数据根。
+
+### 集成复测
+
+修复邻居匹配的站点空值契约后，完整 AC 管理模块复测为 226 通过、6 失败。上表列出的旧工程表、旧字段和四项逐采样光衰历史断言仍失败。原有测试断言保留。AP 身份索引、运行态写入可见性和 LLDP 身份专项共 42 项通过。当前连接查询排除了已消失邻居，详情保留其证据。Electron 验收路径记录在 DOMAIN_REFACTOR_TASKS.md。

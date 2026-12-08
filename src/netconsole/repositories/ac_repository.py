@@ -1515,6 +1515,7 @@ class AcRepository:
                                )
                            ) AS ap_mac_key
                     FROM device_lldp_neighbors l
+                    WHERE l.neighbor_present=1
                 )
                 SELECT l.neighbor_mac AS ap_mac,
                        d.station_id,

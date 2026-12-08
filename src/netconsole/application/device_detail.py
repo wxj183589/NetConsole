@@ -13,6 +13,11 @@ from netconsole.models.api.device_detail import (
 )
 from netconsole.services.device_detail_query_service import DeviceDetailQueryService
 from netconsole.services.device_operation_service import DeviceOperationService
+from netconsole.models.api.lldp_incident import (
+    DeviceLldpIncidentActionRequest,
+    DeviceLldpIncidentDTO,
+    DeviceLldpIncidentPageDTO,
+)
 
 
 class DeviceDetailApplicationService:
@@ -44,6 +49,17 @@ class DeviceDetailApplicationService:
 
     def lldp(self, device_uuid: str, **filters: object) -> DeviceLldpPageDTO:
         return self.query_service.lldp(device_uuid, **filters)
+
+    def lldp_incidents(self, device_uuid: str, page: int, page_size: int) -> DeviceLldpIncidentPageDTO:
+        return self.query_service.gateway.lldp_incidents().list(device_uuid, page, page_size)
+
+    def append_lldp_incident_action(
+        self, device_uuid: str, incident_id: int, request: DeviceLldpIncidentActionRequest,
+        *, actor: str | None,
+    ) -> DeviceLldpIncidentDTO:
+        return self.query_service.gateway.lldp_incidents().append_action(
+            device_uuid, incident_id, request, actor=actor
+        )
 
     def config_snapshots(
         self, device_uuid: str, **filters: object

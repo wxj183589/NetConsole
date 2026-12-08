@@ -379,7 +379,7 @@ def match_neighbor_device(
             return NeighborMatchResult(
                 device_uuid=str(row["device_uuid"]),
                 device_name=str(row["name"]),
-                station=row["station"],
+                station=row["station"] or None,
                 local_interface=str(row["interface_name"] or "") or None,
                 matched_by="mac",
                 confidence=1.0,
@@ -408,7 +408,7 @@ def match_neighbor_device(
             return NeighborMatchResult(
                 device_uuid=str(row["device_uuid"]),
                 device_name=str(row["name"]),
-                station=row["station"],
+                station=row["station"] or None,
                 matched_by="sysname",
                 confidence=0.9,
                 match_status="matched",
@@ -437,7 +437,7 @@ def match_ap_from_device_lldp(
                    d.device_uuid, d.name, d.station
             FROM device_lldp_neighbors l
             JOIN {device_engineering_read_source(conn)} d ON d.device_uuid = l.device_uuid
-            WHERE COALESCE(d.work_scope_status, 'included') = 'included'
+            WHERE l.neighbor_present=1 AND COALESCE(d.work_scope_status, 'included') = 'included'
               AND lower(
                 replace(replace(replace(l.neighbor_mac, ':', ''), '-', ''), '.', '')
             ) = ?
@@ -451,7 +451,7 @@ def match_ap_from_device_lldp(
         return NeighborMatchResult(
             device_uuid=str(row["device_uuid"]),
             device_name=str(row["name"]),
-            station=row["station"],
+            station=row["station"] or None,
             local_interface=row["local_interface"],
             ap_interface=row["neighbor_interface"],
             matched_by="device_lldp",

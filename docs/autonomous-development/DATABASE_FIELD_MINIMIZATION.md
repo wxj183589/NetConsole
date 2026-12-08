@@ -28,3 +28,13 @@ AP 和交换机每个独立端点在 SQLite 持久化 current 与 previous 快�
 ## LLDP 当前及上一次快照
 
 `device_lldp_neighbors` 保留端口最后已知邻居快照、上次状态和当前存在标志。仅 `complete_snapshot=True` 的完整成功采集可确认邻居消失。确认消失时保留最后已知 System Name、Chassis ID、MAC、Port ID 和 `last_seen_at`，写入一条 `missing` 变化记录；持续消失仅推进 `last_poll_at`。邻居恢复写入 `recovered` 记录。采集失败、部分响应和普通空列表不标记消失。设备 LLDP UI 和事件处理闭环尚未进行 Electron 验收。
+
+## 2026-12-08 LLDP 设备域的持久化事实
+
+| 表 | 写入者与消费者 | 保存理由、生命周期及索引 |
+| --- | --- | --- |
+| device_lldp_chassis_bindings | 设备发现身份解析器写入，发现与身份回读使用 | 带类型的机箱标识与设备 UUID 的已知绑定。随设备档案保留，组合主键去重，重启可恢复。 |
+| device_lldp_incidents | 设备发现事务记录消失和恢复，处理服务更新处置状态，详情页查询 | 每次消失独立登记。保存首次消失、物理恢复和当时邻居标识。局点、设备和事件 ID 支持分页，未恢复邻居唯一索引抑制重复事件。 |
+| device_lldp_incident_actions | 处置服务追加，设备详情按事件读取 | 措施、关闭原因、提交时间及可核验的操作账号来源是审计事实。按事件 ID 和操作 ID 顺序查询，长期保留。 |
+
+现有邻居表保存最后有效值、上一次不同快照、存在状态和采集时间。未知的历史操作人及消失时间保持未知。归档文件的 SQLite 索引在隔离 PoC 内评估，详见[原始证据归档方案](../investigations/RAW_EVIDENCE_ARCHIVE_POC.md)。

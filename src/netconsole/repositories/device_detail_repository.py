@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from contextlib import closing
 from typing import Protocol
 from ipaddress import ip_address
 
@@ -13,6 +14,8 @@ from netconsole.models.device import Device
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_group_repository import DeviceGroupRepository
 from netconsole.repositories.device_repository import DeviceRepository
+from netconsole.repositories.lldp_incident_repository import LldpIncidentRepository
+from netconsole.repositories.lldp_device_identity import lldp_chassis_key, load_lldp_chassis_bindings
 
 
 def _address(value: object) -> str | None:
@@ -24,6 +27,7 @@ def _address(value: object) -> str | None:
 
 def resolve_lldp_neighbors(
     rows: Iterable[dict[str, object | None]], devices: Iterable[Device], local_uuid: str,
+    chassis_bindings: dict[tuple[str, str], set[str]],
 ) -> list[dict[str, object | None]]:
     by_uuid = {str(device.device_uuid): device for device in devices if device.device_uuid}
     by_mac: dict[str, set[str]] = {}
@@ -40,11 +44,17 @@ def resolve_lldp_neighbors(
         mac = normalize_mac_key(row.get("neighbor_mac"))
         address = _address(row.get("neighbor_ip"))
         candidates = by_mac.get(mac or "", set()) | by_address.get(address or "", set())
-        if recorded in by_uuid and recorded != local_uuid:
-            uuid, source = recorded, "recorded_uuid"
-        elif len(candidates) == 1 and local_uuid not in candidates:
+        chassis = lldp_chassis_key({"chassis_type": row.get("chassis_type"), "chassis_id": row.get("chassis_id")})
+        binding = chassis_bindings.get(chassis, set()) & by_uuid.keys() if chassis else set()
+        if recorded in by_uuid:
+            candidates.add(recorded)
+        candidates.update(binding)
+        if len(candidates) == 1 and local_uuid not in candidates:
             uuid, = candidates
-            source = "mac" if mac and uuid in by_mac.get(mac, set()) else "management_address"
+            if uuid == recorded or uuid in binding:
+                source = "recorded_uuid"
+            else:
+                source = "mac" if mac and uuid in by_mac.get(mac, set()) else "management_address"
         else:
             uuid, source = None, "ambiguous" if len(candidates) > 1 else ""
         results.append({**row, "neighbor_device_uuid": uuid, "association_source": source})
@@ -52,6 +62,7 @@ def resolve_lldp_neighbors(
 
 
 class DeviceDetailDataGateway(Protocol):
+    def lldp_incidents(self) -> LldpIncidentRepository: ...
     def current_site_id(self) -> str: ...
 
     def get_device(self, device_uuid: str) -> Device | None: ...
@@ -158,6 +169,13 @@ class DeviceDetailRepository:
             else self.site_name or current_site_name(self.paths)
         )
         return validate_site_name(str(selected or "demo"))
+
+    def lldp_incidents(self) -> LldpIncidentRepository:
+        site_id = self.current_site_id()
+        path = self.paths.site_db_path(site_id)
+        if not path.is_file():
+            raise KeyError(site_id)
+        return LldpIncidentRepository(Database(path), site_id)
 
     def get_device(self, device_uuid: str) -> Device | None:
         repositories = self._repositories()
@@ -310,6 +328,8 @@ class DeviceDetailRepository:
             raise KeyError("设备数据库不存在")
         devices, facts = repositories
         inventory = devices.list()
+        with closing(devices.database.connect_readonly()) as conn:
+            bindings = load_lldp_chassis_bindings(conn)
         rows, total = facts.list_lldp_neighbors_page(
             device_uuid,
             search=search,
@@ -320,7 +340,7 @@ class DeviceDetailRepository:
             offset=0 if linked_only else offset,
         )
         if not linked_only:
-            return resolve_lldp_neighbors(rows, inventory, device_uuid), total
+            return resolve_lldp_neighbors(rows, inventory, device_uuid, bindings), total
         matches: list[dict[str, object | None]] = []
         matched_total = 0
         for batch_offset in range(0, total, limit):
@@ -329,7 +349,7 @@ class DeviceDetailRepository:
                     device_uuid, search=search, sort_by=sort_by, sort_order=sort_order,
                     limit=limit, offset=batch_offset,
                 )
-            for row in resolve_lldp_neighbors(rows, inventory, device_uuid):
+            for row in resolve_lldp_neighbors(rows, inventory, device_uuid, bindings):
                 if row["neighbor_device_uuid"]:
                     if offset <= matched_total < offset + limit:
                         matches.append(row)
@@ -346,7 +366,9 @@ class DeviceDetailRepository:
         rows, total, truncated = facts.list_lldp_neighbors_for_interface(
             device_uuid, interface_name, limit=limit
         )
-        return resolve_lldp_neighbors(rows, devices.list(), device_uuid), total, truncated
+        with closing(devices.database.connect_readonly()) as conn:
+            bindings = load_lldp_chassis_bindings(conn)
+        return resolve_lldp_neighbors(rows, devices.list(), device_uuid, bindings), total, truncated
 
     def _repositories(
         self,

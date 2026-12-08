@@ -145,11 +145,12 @@ def test_lldp_resolves_only_unique_inventory_identity() -> None:
         {"neighbor_mac": "0011-2233-4455", "neighbor_ip": "192.0.2.3"},
         {"neighbor_device_uuid": "missing", "neighbor_sysname": "peer"},
         {"neighbor_ip": "192.0.2.1"},
+        {"chassis_type": "local", "chassis_id": "verified-peer", "neighbor_ip": "192.0.2.3"},
     ]
-    results = resolve_lldp_neighbors(rows, devices, "local")
+    results = resolve_lldp_neighbors(rows, devices, "local", {("local", "verified-peer"): {"peer"}})
     assert [(row["neighbor_device_uuid"], row["association_source"]) for row in results] == [
         ("peer", "recorded_uuid"), ("peer", "mac"), ("peer", "management_address"),
-        (None, "ambiguous"), (None, ""), (None, ""),
+        (None, "ambiguous"), (None, ""), (None, ""), (None, "ambiguous"),
     ]
 
 

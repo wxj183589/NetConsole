@@ -20,6 +20,7 @@ import {
 import { downloadBackendResource, getPlatformAdapter } from '../../platform/runtime'
 import { useTaskStore } from '../../stores/tasks'
 import NcDataTable from '../table/NcDataTable.vue'
+import LldpIncidentDialog from './LldpIncidentDialog.vue'
 import NcMultiValueFilter from '../table/NcMultiValueFilter.vue'
 import type { NcColumnValueType, NcTableColumn } from '../table/NcTableColumn'
 import type { TaskStatus } from '../../types/task'
@@ -111,6 +112,7 @@ const sectionQuery = reactive({
 })
 const selectedRecord = ref<DeviceDetailRecord | null>(null)
 const selectedRecordSection = ref<DeviceDetailSection>('overview')
+const lldpIncidentsVisible = ref(false)
 const recordDetailVisible = ref(false)
 const configurationSelection = ref<number[]>([])
 const userSelectedExport = useUserSelectedExport()
@@ -216,6 +218,7 @@ const columnsBySection: Record<Exclude<DeviceDetailSection, 'overview'>, NcTable
   ],
   lldp: [
     detailColumn('本地接口', 'local_interface', 'port', { fixed: 'left' }),
+    detailColumn(t('device_archive.lldp_status', '邻居状态'), 'neighbor_present', 'status', { displayValue: (row) => lldpPresence(row.neighbor_present) }),
     detailColumn('邻居系统名', 'neighbor_sysname', 'name'),
     detailColumn('邻居 MAC', 'neighbor_mac', 'mac'),
     detailColumn('邻居接口', 'neighbor_interface', 'port'),
@@ -223,6 +226,8 @@ const columnsBySection: Record<Exclude<DeviceDetailSection, 'overview'>, NcTable
     detailColumn('PVID', 'pvid', 'number'),
     detailColumn('TTL', 'ttl', 'number'),
     detailColumn('邻居描述', 'port_description', 'description'),
+    detailColumn(t('device_archive.lldp_last_seen', '最后发现时间'), 'last_seen_at', 'datetime'),
+    detailColumn(t('device_archive.lldp_first_missing', '首次消失时间'), 'first_missing_at', 'datetime'),
     detailColumn('采集时间', 'collected_at', 'datetime'),
   ],
   configuration: [
@@ -892,8 +897,9 @@ const detailFieldsBySection: Partial<Record<DeviceDetailSection, Array<[string, 
   lldp: [
     ['本地接口', 'local_interface'], ['邻居系统名', 'neighbor_system_name'], ['邻居 MAC', 'neighbor_mac'], ['邻居接口', 'neighbor_interface'],
     ['邻居 IP', 'neighbor_ip'], ['PVID', 'pvid'], ['TTL', 'ttl'], ['邻居描述', 'port_description'],
-    ['系统描述', 'system_description'], ['系统能力', 'system_capabilities'], ['Chassis ID', 'chassis_id'],
-    ['关联状态', 'association_status'], ['关联设备', 'neighbor_device_uuid'], ['采集时间', 'collected_at'],
+    ['系统描述', 'system_description'], ['系统能力', 'system_capabilities'], ['Chassis ID 类型', 'chassis_type'], ['Chassis ID', 'chassis_id'],
+    ['关联状态', 'association_status'], ['关联设备', 'neighbor_device_uuid'], ['端口 ID 类型', 'port_id_type'],
+    ['保持时间', 'holdtime'], ['工作 MAU', 'operational_mau'], ['最大帧长', 'max_frame_size'], ['范围', 'scope'], ['采集时间', 'collected_at'],
   ],
   configuration: [
     ['快照 ID', 'snapshot_id'], ['配置类型', 'snapshot_type'], ['时间', 'timestamp'], ['大小', 'size_bytes'], ['文件名', 'filename'],
@@ -930,6 +936,10 @@ const selectedDetailFields = computed<DetailField[]>(() => {
   const fields = detailFieldsBySection[selectedRecordSection.value] ?? []
   return fields.map(([label, key]) => ({ label, key, value: record[key], context: record }))
 })
+
+function lldpPresence(value: unknown): string {
+  return value === false ? t('device_archive.lldp_missing', '已消失') : t('device_archive.lldp_present', '当前存在')
+}
 
 function formatDetailValue(key: string, value: unknown, context: DeviceDetailRecord): string {
   if (Array.isArray(value)) return value.length ? value.map((item) => formatEnumeratedValue(key, item, context)).join(', ') : '—'
@@ -1385,6 +1395,7 @@ function errorMessage(cause: unknown, fallback: string): string {
                   <NcMultiValueFilter v-if="section === 'interfaces'" v-model="sectionQuery.protocol_status" :options="filterValues(binaryInterfaceStatusOptions)" :labels="filterLabels(binaryInterfaceStatusOptions)" placeholder="全部协议状态" @change="loadSection(section, true)" />
                   <NcMultiValueFilter v-if="section === 'interfaces'" v-model="sectionQuery.media_type" :options="filterValues(interfaceMediaOptions)" :labels="filterLabels(interfaceMediaOptions)" placeholder="全部介质类型" @change="loadSection(section, true)" />
                   <el-checkbox v-if="section === 'lldp'" v-model="sectionQuery.linked_only" @change="loadSection(section, true)">仅已关联</el-checkbox>
+                  <el-button v-if="section === 'lldp'" @click="lldpIncidentsVisible = true">{{ t('device_archive.lldp_incidents', '历史故障') }}</el-button>
                   <NcMultiValueFilter v-if="section === 'configuration'" v-model="sectionQuery.snapshot_type" :options="filterValues(getSectionFilterOptions(section))" :labels="filterLabels(getSectionFilterOptions(section))" placeholder="全部快照" @change="loadSection(section, true)" />
                   <el-button v-if="section === 'configuration'" :disabled="configurationSelection.length !== 2" @click="compareConfigurationSnapshots">比较选中</el-button>
                   <el-button v-if="section === 'configuration' && isFeatureEnabled('capability.config_collection.diff')" @click="compareLatestRunningVersions">比较最近运行版本</el-button>
@@ -1461,8 +1472,32 @@ function errorMessage(cause: unknown, fallback: string): string {
       <template #footer><el-button @click="recentVisible = false">关闭</el-button></template>
     </el-dialog>
 
+    <LldpIncidentDialog v-if="lldpIncidentsVisible" :key="props.deviceUuid" :device-uuid="props.deviceUuid" @close="lldpIncidentsVisible = false" />
+
     <el-dialog v-model="recordDetailVisible" title="详情" width="min(760px, 94vw)">
-      <el-descriptions :column="1" border>
+      <div v-if="selectedRecordSection === 'lldp' && selectedRecord" class="lldp-neighbor-detail">
+        <el-descriptions :column="2" border>
+          <el-descriptions-item :label="t('device_archive.lldp_status', '邻居状态')">{{ lldpPresence(selectedRecord.neighbor_present) }}</el-descriptions-item>
+          <el-descriptions-item :label="t('device_archive.lldp_first_seen', '首次发现时间')">{{ formatValue(selectedRecord.first_seen_at) }}</el-descriptions-item>
+          <el-descriptions-item :label="t('device_archive.lldp_last_seen', '最后发现时间')">{{ formatValue(selectedRecord.last_seen_at) }}</el-descriptions-item>
+          <el-descriptions-item :label="t('device_archive.lldp_last_poll', '最近成功采集时间')">{{ formatValue(selectedRecord.last_poll_at) }}</el-descriptions-item>
+          <el-descriptions-item :label="t('device_archive.lldp_first_missing', '首次消失时间')">{{ formatValue(selectedRecord.first_missing_at) }}</el-descriptions-item>
+          <el-descriptions-item :label="t('device_archive.lldp_recovery_time', '恢复时间')">{{ formatValue(selectedRecord.recovered_at) }}</el-descriptions-item>
+        </el-descriptions>
+        <el-descriptions :title="selectedRecord.neighbor_present === false ? t('device_archive.lldp_last_neighbor_snapshot', '最后一次邻居快照') : t('device_archive.lldp_current_neighbor', '当前邻居')" :column="1" border>
+          <el-descriptions-item v-for="field in selectedDetailFields" :key="field.key" :label="field.label">
+            {{ formatDetailValue(field.key, field.value, field.context) }}
+          </el-descriptions-item>
+        </el-descriptions>
+        <el-descriptions v-if="selectedRecord.previous_collected_at" :title="t('device_archive.lldp_previous_neighbor', '上一次邻居')" :column="1" border>
+          <template v-for="field in selectedDetailFields" :key="field.key">
+            <el-descriptions-item v-if="selectedRecord['previous_' + field.key] != null" :label="field.label">
+              {{ formatDetailValue(field.key, selectedRecord['previous_' + field.key], selectedRecord) }}
+            </el-descriptions-item>
+          </template>
+        </el-descriptions>
+      </div>
+      <el-descriptions v-else :column="1" border>
         <el-descriptions-item v-for="field in selectedDetailFields" :key="field.label" :label="field.label">{{ formatDetailValue(field.key, field.value, field.context) }}</el-descriptions-item>
       </el-descriptions>
     </el-dialog>
@@ -1499,6 +1534,8 @@ function errorMessage(cause: unknown, fallback: string): string {
 .optical-tone-neutral { color: var(--el-text-color-secondary); font-weight: 400; }
 .device-detail-section-pane > :deep(.el-pagination) { flex: none; justify-content: flex-end; padding: 14px 0 0; }
 .record-detail { max-height: 60vh; margin: 0; padding: 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--el-fill-color-light); border-radius: 6px; font: 12px/1.5 Consolas, "Microsoft YaHei", monospace; }
+.lldp-neighbor-detail { max-height: 72vh; overflow: auto; overflow-wrap: anywhere; }
+.lldp-neighbor-detail :deep(.el-descriptions + .el-descriptions) { margin-top: 16px; }
 @media (max-width: 760px) {
   .detail-heading { align-items: flex-start; flex-direction: column; }
   .heading-actions { width: 100%; }

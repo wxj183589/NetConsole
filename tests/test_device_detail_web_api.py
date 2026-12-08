@@ -4,10 +4,11 @@ import inspect
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import pytest
 
 from netconsole.backend.api import device_management_router
-from netconsole.backend.api.main import create_app
-from netconsole.core.database import Database
+from netconsole.backend.api.main import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware, create_app
+from netconsole.core.database import Database, DatabaseMaintenanceRequiredError
 from netconsole.core.paths import PathResolver
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.models.device import Device
@@ -127,6 +128,141 @@ def _client(
     adapter = _CapturingAdapter(tasks)
     app.state.device_detail_application_service.operation_service.process_adapter = adapter
     return TestClient(app), app, adapter, device
+
+
+def test_lldp_incident_lifecycle_persists_manual_actions(tmp_path: Path) -> None:
+    client, _app, _adapter, device = _client(tmp_path)
+    device_uuid = str(device.device_uuid)
+    prefix = f"/api/device-management/devices/{device_uuid}/lldp/incidents"
+    paths = PathResolver(app_root=Path(__file__).parents[1], data_root=tmp_path / "runtime")
+    database = Database(paths.site_db_path("demo"))
+    facts = DeviceFactRepository(database)
+    neighbor = facts.list_lldp_neighbors(device_uuid)[0]
+
+    facts.replace_lldp_neighbors(device_uuid, [], complete_snapshot=False)
+    assert client.get(prefix).json()["items"] == []
+    for _ in range(2):
+        facts.replace_lldp_neighbors(device_uuid, [], complete_snapshot=True)
+    [incident] = client.get(prefix).json()["items"]
+    assert incident["status"] == "open"
+    assert incident["neighbor_sysname"] == "AP-API"
+    assert incident["actions"] == []
+    incident_id = incident["id"]
+    action_url = f"{prefix}/{incident_id}/actions"
+    assert client.post(action_url, json={"action": "close", "note": " "}).status_code == 422
+    wrong_device = DeviceRepository(database).create(
+        Device(name="SW-OTHER", primary_address="192.0.2.51", device_vendor="H3C", device_type="SW")
+    )
+    wrong_prefix = f"/api/device-management/devices/{wrong_device.device_uuid}/lldp/incidents"
+    assert client.post(f"{wrong_prefix}/{incident_id}/actions", json={
+        "action": "processing", "note": "wrong device"
+    }).status_code == 404
+    processing = client.post(action_url, json={"action": "processing", "note": "检查接线"})
+    assert processing.status_code == 200
+    assert processing.json()["status"] == "processing"
+    assert processing.json()["actions"][0]["actor_source"] == "unavailable"
+    measure = client.post(action_url, json={"action": "measure", "note": "重新连接"})
+    assert measure.status_code == 200
+
+    # Reopen the same database and verify the collection-driven transition.
+    database.initialize()
+    facts = DeviceFactRepository(database)
+    facts.replace_lldp_neighbors(device_uuid, [{**neighbor, "collected_at": None}], complete_snapshot=True)
+    [recovered] = client.get(prefix).json()["items"]
+    assert recovered["status"] == "recovered"
+    assert recovered["recovered_at"]
+    closed = client.post(action_url, json={"action": "close", "note": "已确认恢复"})
+    assert closed.status_code == 200
+    assert closed.json()["status"] == "closed"
+    assert [action["note"] for action in closed.json()["actions"]] == ["检查接线", "重新连接", "已确认恢复"]
+    assert client.post(action_url, json={"action": "close", "note": "重复关闭"}).status_code == 409
+    facts.replace_lldp_neighbors(device_uuid, [], complete_snapshot=True)
+    current, previous = client.get(prefix).json()["items"]
+    assert current["id"] != incident_id
+    assert current["status"] == "open"
+    assert previous == closed.json()
+
+
+def test_lldp_incident_replacement_does_not_recover_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, app, _adapter, device = _client(tmp_path)
+    app.state.runtime_mode = RuntimeMode.DESKTOP
+    app.add_middleware(DesktopSessionMiddleware, token="test-local-session")
+    client.headers[DESKTOP_SESSION_HEADER] = "test-local-session"
+    monkeypatch.setattr(device_management_router.os, "getlogin", lambda: "test-operator")
+    device_uuid = str(device.device_uuid)
+    prefix = f"/api/device-management/devices/{device_uuid}/lldp/incidents"
+    paths = PathResolver(app_root=Path(__file__).parents[1], data_root=tmp_path / "runtime")
+    facts = DeviceFactRepository(Database(paths.site_db_path("demo")))
+    original = facts.list_lldp_neighbors(device_uuid)[0]
+    facts.replace_lldp_neighbors(device_uuid, [], complete_snapshot=True)
+    [original_incident] = client.get(prefix).json()["items"]
+
+    facts.replace_lldp_neighbors(
+        device_uuid,
+        [{**original, "chassis_id": "02aa.bbcc.0100", "collected_at": None}],
+        complete_snapshot=True,
+    )
+    assert client.get(prefix).json()["items"] == [original_incident]
+    assert not facts.list_lldp_neighbors(device_uuid)[0]["first_missing_at"]
+    action_url = f"{prefix}/{original_incident['id']}/actions"
+    assert client.post(action_url, json={"action": "close", "note": "临时改接"}).status_code == 200
+    facts.replace_lldp_neighbors(device_uuid, [{**original, "collected_at": None}], complete_snapshot=True)
+    [closed] = client.get(prefix).json()["items"]
+    assert closed["status"] == "closed"
+    assert closed["recovered_at"]
+    assert closed["actions"][0]["actor"] == "test-operator"
+    assert closed["actions"][0]["actor_source"] == "local_desktop_account"
+
+
+def test_lldp_incident_upgrade_backfills_confirmed_missing_neighbor(tmp_path: Path) -> None:
+    client, _app, _adapter, device = _client(tmp_path)
+    device_uuid = str(device.device_uuid)
+    prefix = f"/api/device-management/devices/{device_uuid}/lldp/incidents"
+    paths = PathResolver(app_root=Path(__file__).parents[1], data_root=tmp_path / "runtime")
+    database = Database(paths.site_db_path("demo"))
+    facts = DeviceFactRepository(database)
+    facts.replace_lldp_neighbors(device_uuid, [], complete_snapshot=True)
+    opened_at = facts.list_lldp_neighbors(device_uuid)[0]["first_missing_at"]
+
+    with database.connect() as conn:
+        conn.execute("DROP TABLE device_lldp_incident_actions")
+        conn.execute("DROP TABLE device_lldp_incidents")
+        conn.execute(
+            "UPDATE schema_metadata SET value=? WHERE key='schema_version'",
+            ("2026.12.08.optical_lldp_snapshots_v1",),
+        )
+    with pytest.raises(DatabaseMaintenanceRequiredError):
+        database.initialize(startup_policy="production_safe")
+    database.initialize()
+    database.initialize(startup_policy="production_safe")
+    [incident] = client.get(prefix).json()["items"]
+    assert incident["opened_at"] == opened_at
+    assert incident["status"] == "open"
+
+
+def test_lldp_api_does_not_link_conflicting_verified_chassis(tmp_path: Path) -> None:
+    client, _app, _adapter, device = _client(tmp_path)
+    paths = PathResolver(app_root=Path(__file__).parents[1], data_root=tmp_path / "runtime")
+    database = Database(paths.site_db_path("demo"))
+    devices = DeviceRepository(database)
+    for index in (1, 2):
+        devices.create(Device(
+            name=f"PEER-{index}", primary_address=f"192.0.2.{index}",
+            mac_address=f"0011-2233-510{index}", device_type="SW", device_vendor="H3C",
+        ))
+    facts = DeviceFactRepository(database)
+    device_uuid = str(device.device_uuid)
+    neighbor = {"local_interface": "GE1/0/1", "chassis_type": "local", "chassis_id": "peer"}
+    facts.replace_lldp_neighbors(device_uuid, [{**neighbor, "neighbor_mac": "0011-2233-5101"}])
+    facts = DeviceFactRepository(Database(database.path))
+    facts.replace_lldp_neighbors(device_uuid, [{**neighbor, "neighbor_mac": "0011-2233-5102"}])
+    url = f"/api/device-management/devices/{device_uuid}/lldp"
+    [item] = client.get(url).json()["items"]
+    assert item["neighbor_device_uuid"] is None
+    assert item["association_source"] == "ambiguous"
+    assert client.get(url, params={"linked_only": True}).json()["total"] == 0
 
 
 def test_device_detail_lazy_api_contract_and_refresh(tmp_path: Path) -> None:

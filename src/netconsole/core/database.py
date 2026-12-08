@@ -18,6 +18,7 @@ from netconsole.core.device_credential_store import (
     repair_device_credential_states,
 )
 from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
+from netconsole.core.storage.lldp_incidents import LLDP_INCIDENT_SCHEMA, backfill_missing_incidents
 from netconsole.core.rail_infrastructure_schema import (
     rail_infrastructure_schema,
     RAIL_INFRASTRUCTURE_SCHEMA_VERSION,
@@ -33,7 +34,7 @@ from netconsole.core.sqlite_utils import (
 from netconsole.models.device_address import InvalidDeviceAddressError, normalize_ip_address
 
 
-CURRENT_SCHEMA_VERSION = "2026.12.08.optical_lldp_snapshots_v1"
+CURRENT_SCHEMA_VERSION = "2026.12.08.lldp_device_identity_v1"
 
 DEVICE_CLASSIFICATION_COLUMNS = (
     "project_phase",
@@ -859,6 +860,15 @@ CREATE TABLE IF NOT EXISTS device_lldp_retention_meta (
 );
 INSERT OR IGNORE INTO device_lldp_retention_meta(key, value)
 VALUES ('authority', 'legacy');
+"""
+
+DEVICE_LLDP_CHASSIS_BINDINGS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS device_lldp_chassis_bindings (
+    chassis_type TEXT NOT NULL,
+    chassis_value TEXT NOT NULL,
+    device_uuid TEXT NOT NULL REFERENCES devices(device_uuid) ON DELETE CASCADE,
+    PRIMARY KEY (chassis_type, chassis_value, device_uuid)
+);
 """
 
 DEVICE_OPTICAL_BOUNDED_SCHEMA = """
@@ -2777,11 +2787,16 @@ class Database:
                     else self._all_schema_scripts(include_legacy_ap_metadata=False, retain_device_projection=False)
                 )
                 conn.execute("BEGIN IMMEDIATE")
+                had_lldp_incidents = self._table_exists(conn, "device_lldp_incidents")
                 self._prepare_legacy_schema_compatibility(conn)
                 for schema_script in schema_scripts:
                     _execute_sql_script_in_transaction(conn, schema_script)
                 stage = "additive_updates"
                 self._apply_additive_schema_updates(conn)
+                if existed and not had_lldp_incidents:
+                    stage = "lldp_incident_backfill"
+                    site_id = self.path.parent.parent.name or self.path.parent.name
+                    backfill_missing_incidents(conn, site_id)
                 if self._table_exists(conn, "ac_fit_ap_metadata"):
                     conn.execute(RAIL_AP_ENGINEERING_READ_VIEW)
                 stage = "fit_ap_entity_resource_scope_migration"
@@ -3080,6 +3095,13 @@ class Database:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def _apply_additive_schema_updates(self, conn: sqlite3.Connection) -> None:
+        for column, definition in (
+            ("actor", "TEXT"),
+            ("actor_source", "TEXT NOT NULL DEFAULT 'unavailable'"),
+        ):
+            if not self._column_exists(conn, "device_lldp_incident_actions", column):
+                conn.execute(f"ALTER TABLE device_lldp_incident_actions ADD COLUMN {column} {definition}")
+
         if self._requires_device_address_migration(conn):
             self._apply_device_address_migration(conn)
 
@@ -5272,6 +5294,8 @@ class Database:
             DEVICE_OPTICAL_MODULES_HISTORY_SCHEMA,
             DEVICE_LLDP_NEIGHBORS_HISTORY_SCHEMA,
             DEVICE_LLDP_BOUNDED_SCHEMA,
+            DEVICE_LLDP_CHASSIS_BINDINGS_SCHEMA,
+            LLDP_INCIDENT_SCHEMA,
             DEVICE_OPTICAL_BOUNDED_SCHEMA,
             AC_AP_SUMMARY_SCHEMA,
             AC_FIT_AP_RESOURCES_SCHEMA,

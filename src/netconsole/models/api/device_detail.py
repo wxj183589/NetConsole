@@ -273,6 +273,30 @@ class DeviceLldpNeighborDTO(ApiModel):
     association_status: Literal["matched", "unresolved"] = "unresolved"
     association_source: str = ""
     collected_at: str | None = None
+    neighbor_present: bool = True
+    first_seen_at: str | None = None
+    last_seen_at: str | None = None
+    last_poll_at: str | None = None
+    first_missing_at: str | None = None
+    recovered_at: str | None = None
+    previous_chassis_type: str | None = None
+    previous_chassis_id: str | None = None
+    previous_neighbor_system_name: str | None = None
+    previous_neighbor_mac: str | None = None
+    previous_neighbor_interface: str | None = None
+    previous_neighbor_ip: str | None = None
+    previous_port_id_type: str | None = None
+    previous_holdtime: int | None = None
+    previous_ttl: int | None = None
+    previous_port_description: str | None = None
+    previous_system_description: str | None = None
+    previous_system_capabilities: str | None = None
+    previous_pvid: int | None = None
+    previous_operational_mau: str | None = None
+    previous_max_frame_size: int | None = None
+    previous_neighbor_device_uuid: str | None = None
+    previous_scope: str | None = None
+    previous_collected_at: str | None = None
 
 
 class DeviceLldpPageDTO(ApiModel):

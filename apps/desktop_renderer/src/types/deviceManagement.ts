@@ -432,6 +432,58 @@ export interface DeviceLldpRecord {
   neighbor_device_uuid: string | null
   association_status: 'matched' | 'unresolved'
   collected_at: string | null
+  neighbor_present: boolean
+  first_seen_at: string | null
+  last_seen_at: string | null
+  last_poll_at: string | null
+  first_missing_at: string | null
+  recovered_at: string | null
+  previous_chassis_type: string | null
+  previous_chassis_id: string | null
+  previous_neighbor_system_name: string | null
+  previous_neighbor_mac: string | null
+  previous_neighbor_interface: string | null
+  previous_neighbor_ip: string | null
+  previous_port_id_type: string | null
+  previous_holdtime: number | null
+  previous_ttl: number | null
+  previous_port_description: string | null
+  previous_system_description: string | null
+  previous_system_capabilities: string | null
+  previous_pvid: number | null
+  previous_operational_mau: string | null
+  previous_max_frame_size: number | null
+  previous_neighbor_device_uuid: string | null
+  previous_scope: string | null
+  previous_collected_at: string | null
+}
+
+export type LldpIncidentAction = 'processing' | 'measure' | 'close'
+
+export interface LldpIncident {
+  id: number
+  local_interface: string
+  neighbor_sysname: string | null
+  neighbor_interface: string | null
+  neighbor_mac: string | null
+  opened_at: string
+  recovered_at: string | null
+  status: 'open' | 'processing' | 'recovered' | 'closed'
+  actions: {
+    id: number
+    action: LldpIncidentAction
+    note: string
+    created_at: string
+    actor: string | null
+    actor_source: 'local_desktop_account' | 'unavailable'
+  }[]
+}
+
+export interface LldpIncidentPage {
+  items: LldpIncident[]
+  total: number
+  page: number
+  page_size: number
 }
 
 export interface DeviceConfigSnapshotRecord {

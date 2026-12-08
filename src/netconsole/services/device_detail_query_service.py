@@ -1069,6 +1069,12 @@ class DeviceDetailQueryService:
     def _lldp(row: dict[str, object | None]) -> DeviceLldpNeighborDTO:
         local = str(row.get("local_interface") or "")
         linked = _text(row.get("neighbor_device_uuid"))
+        try:
+            previous_state = json.loads(str(row.get("previous_state_json") or "{}"))
+        except (TypeError, json.JSONDecodeError):
+            previous_state = {}
+        if not isinstance(previous_state, dict):
+            previous_state = {}
         return DeviceLldpNeighborDTO(
             local_interface=local,
             normalized_local_interface=normalize_interface_name(local),
@@ -1092,6 +1098,30 @@ class DeviceDetailQueryService:
             association_status="matched" if linked else "unresolved",
             association_source=str(row.get("association_source") or ""),
             collected_at=_text(row.get("collected_at")),
+            neighbor_present=bool(_integer(row.get("neighbor_present")) if row.get("neighbor_present") is not None else 1),
+            first_seen_at=_text(row.get("first_seen_at")),
+            last_seen_at=_text(row.get("last_seen_at")),
+            last_poll_at=_text(row.get("last_poll_at")),
+            first_missing_at=_text(row.get("first_missing_at")),
+            recovered_at=_text(row.get("recovered_at")),
+            previous_chassis_type=_text(previous_state.get("chassis_type")),
+            previous_chassis_id=_text(previous_state.get("chassis_id")),
+            previous_neighbor_system_name=_text(previous_state.get("neighbor_sysname")),
+            previous_neighbor_mac=_text(previous_state.get("neighbor_mac")),
+            previous_neighbor_interface=_text(previous_state.get("neighbor_interface")),
+            previous_neighbor_ip=_text(previous_state.get("neighbor_ip")),
+            previous_port_id_type=_text(previous_state.get("port_id_type")),
+            previous_holdtime=_integer(previous_state.get("holdtime")),
+            previous_ttl=_integer(previous_state.get("ttl")),
+            previous_port_description=_text(previous_state.get("port_description")),
+            previous_system_description=_text(previous_state.get("system_description")),
+            previous_system_capabilities=_text(previous_state.get("system_capabilities")),
+            previous_pvid=_integer(previous_state.get("pvid")),
+            previous_operational_mau=_text(previous_state.get("operational_mau")),
+            previous_max_frame_size=_integer(previous_state.get("max_frame_size")),
+            previous_neighbor_device_uuid=_text(previous_state.get("neighbor_device_uuid")),
+            previous_scope=_text(previous_state.get("scope")),
+            previous_collected_at=_text(row.get("previous_collected_at")),
         )
 
     @staticmethod

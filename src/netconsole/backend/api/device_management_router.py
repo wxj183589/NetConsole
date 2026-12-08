@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from fastapi import (
     APIRouter,
     Depends,
@@ -13,10 +15,17 @@ from fastapi import (
     status,
 )
 from fastapi.responses import FileResponse
+from netconsole.models.api.lldp_incident import (
+    DeviceLldpIncidentActionRequest,
+    DeviceLldpIncidentDTO,
+    DeviceLldpIncidentPageDTO,
+)
+from netconsole.repositories.lldp_incident_repository import LldpIncidentClosedError
 from netconsole.models.api.asset_deletion import AssetDeletionPreflightRequest
 from netconsole.application.device_detail import DeviceDetailApplicationService
 from netconsole.backend.api.error_mapping import map_api_errors
 from netconsole.backend.api.feature_access import require_feature
+from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.models.api.device_management import (
     DeviceConnectionTestDTO,
     DeviceCredentialRevealDTO,
@@ -698,6 +707,54 @@ def device_lldp(
         ),
         "设备不存在",
     )
+
+
+@router.get(
+    "/devices/{device_uuid}/lldp/incidents",
+    response_model=DeviceLldpIncidentPageDTO,
+    summary="分页读取设备 LLDP 故障",
+)
+def device_lldp_incidents(
+    request: Request,
+    device_uuid: str,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+) -> DeviceLldpIncidentPageDTO:
+    return _not_found(
+        lambda: _detail_service(request).lldp_incidents(device_uuid, page, page_size),
+        "设备不存在",
+    )
+
+
+@router.post(
+    "/devices/{device_uuid}/lldp/incidents/{incident_id}/actions",
+    response_model=DeviceLldpIncidentDTO,
+    summary="追加 LLDP 故障处理记录",
+)
+def append_device_lldp_incident_action(
+    request: Request,
+    device_uuid: str,
+    incident_id: int,
+    payload: DeviceLldpIncidentActionRequest,
+) -> DeviceLldpIncidentDTO:
+    def append_action() -> DeviceLldpIncidentDTO:
+        actor = None
+        if (
+            request.app.state.runtime_mode is RuntimeMode.DESKTOP
+            and getattr(request.state, "desktop_session_authenticated", False)
+        ):
+            try:
+                actor = os.getlogin().strip() or None
+            except OSError:
+                pass
+        try:
+            return _detail_service(request).append_lldp_incident_action(
+                device_uuid, incident_id, payload, actor=actor
+            )
+        except LldpIncidentClosedError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="该故障已关闭") from exc
+
+    return _not_found(append_action, "设备或 LLDP 故障不存在")
 
 
 @router.get(

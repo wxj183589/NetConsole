@@ -226,7 +226,7 @@ def load_site_contexts(identity, matches):
         for row in conn.execute(
             "SELECT l.neighbor_mac,l.device_uuid,l.local_interface FROM device_lldp_neighbors l "
             "JOIN devices d ON d.device_uuid=l.device_uuid "
-            "WHERE LOWER(TRIM(d.device_type)) IN ('sw','switch','交换机')"
+            "WHERE l.neighbor_present=1 AND LOWER(TRIM(d.device_type)) IN ('sw','switch','交换机')"
         ):
             key = normalize_mac_key(row["neighbor_mac"])
             if key:

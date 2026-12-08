@@ -1,5 +1,9 @@
 # 解析兼容性与基线
 
+## Phase 2 Golden 复核
+
+本轮重跑 `test_device_inventory_replay.py`、`test_h3c_parsers.py`、`test_fit_ap_optical_partial_success.py` 和 `test_mesh_log_analysis.py`，均通过。现有 Golden 覆盖 H3C Comware 7/9、ZTE 5960X 与脱敏 C89E4。当前解析器、H3C 适配器和 Golden 文件与稳定基线 `8ba3edc3` 的 Git 路径比较无差异。下表完整跨进程逐字段指纹为既有结果。
+
 稳定发行源取自 1.5.23 Full 和 Portable 制品目录记录的 8ba3edc3。分别从 Git 导出的旧版 src 和当前 src 加载解析器，输入同一份 tests/fixtures。两个独立 Python 进程各自校验模块实际路径。对各层字段及所有输出行按稳定 JSON 序列化计算 SHA-256。设备侧四组结果与仓库既有 golden 一并测试。
 
 | 输入 | 对比结果 |

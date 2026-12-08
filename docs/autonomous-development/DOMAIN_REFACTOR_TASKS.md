@@ -107,3 +107,15 @@ AcRepository.replace_fit_ap_optical 对成功采样在同一个 SQLite 事务更
 | 当前分支其他采集协议兼容 | PARTIAL | HCL 覆盖单台 S6850 和模拟 AC；不同设备型号、Comware V5 与真实无人值守综合事件仍待验。 |
 
 本轮没有触碰生产数据根、正式数据切换、版本号或发布包。正式部署与 1.5.24 总发布门禁仍按其独立清单保持未完成状态。
+
+## 2026-12-08 LLDP、兼容性与归档阶段
+
+| 项目 | 依赖 | 本轮状态及证据 |
+| --- | --- | --- |
+| LLDP 故障闭环和重启 | 双快照、独立设备库、详情 API | PASS（隔离数据）。真实 Electron 两个视口 1920×1080、2560×1440 均覆盖发现、改名、消失、处理、恢复、关闭和再发。关闭隔离启动器后重新启动，两个事件和四条人工记录可读。14 张截图及索引见 Workspace `test-data/NetConsole/lldp-electron-20261208/playwright-report.json`。设置页立即重启在测试模式下未完成重启，该入口单独为 NOT VERIFIED。 |
+| 身份冲突和当前接入投影 | 稳定 UUID、带类型 Chassis ID、MAC/SN、完整采集范围 | SQLite 定向回归覆盖身份切换、冲突保留、同一机箱多远端口、局点内当前物理关系。缺少明确总数的 H3C 响应保持最后邻居；该输出格式下自动识别消失仍待设备验证。 |
+| 采集兼容性 | 基线 Golden、独立 HCL 实验 | PARTIAL，见 COLLECTION_REGRESSION_REPORT.md 与 DEVICE_PARSER_COMPATIBILITY.md。 |
+| 实时归档 | 原始证据与局点索引 | 隔离 PoC 9 项通过。现场写入器接入及设备故障后的磁盘耐久性待验，见 RAW_EVIDENCE_ARCHIVE_POC.md。 |
+| 杭州 9、10 号线最终恢复及发布 | 上述采集门禁 | 待验。本阶段使用隔离库，正式数据修改 0，数据库删除 0。 |
+
+以上任务对应本节所在的产品提交，完整 SHA 登记于 DevStatus。

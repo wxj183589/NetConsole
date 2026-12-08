@@ -474,6 +474,14 @@ def test_ap_identity_uses_lldp_switch_station_without_base_record(tmp_path: Path
     assert match.station_source == "lldp_switch"
     assert match.topology_warning == ""
 
+    with database.connect() as connection:
+        connection.execute("UPDATE device_lldp_neighbors SET neighbor_present=0 WHERE device_uuid='switch-live'")
+        connection.commit()
+    service.rebuild_index("lldp_neighbor_disappeared")
+    retained = service.resolve_peer_mac("74ad-cb9d-332f", ap_role="trackside")
+    assert retained.status == "matched"
+    assert retained.station_source != "lldp_switch"
+
 
 def test_ap_identity_keeps_same_station_lldp_evidence_from_multiple_switches(
     tmp_path: Path,

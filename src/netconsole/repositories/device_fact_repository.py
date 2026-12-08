@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from datetime import datetime
 from uuid import uuid4
 
+from netconsole.repositories.lldp_device_identity import DeviceIdentityResolver
 from netconsole.core.database import Database
 from netconsole.core.optical_severity_engine import (
     is_zte_optical_record,
@@ -722,13 +723,16 @@ class DeviceFactRepository:
             complete_snapshot = False
         now = self._now()
         with self.database.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing_rows = conn.execute(
                 "SELECT * FROM device_lldp_neighbors WHERE device_uuid = ?",
                 (device_uuid,),
             ).fetchall()
+            resolved = DeviceIdentityResolver(conn).resolve_batch(neighbors) if neighbors else []
             current_payloads: list[dict[str, object | None]] = []
-            for item in neighbors:
+            for item, neighbor_uuid in zip(neighbors, resolved, strict=True):
                 payload = self._payload(LLDP_FIELDS, {**item, "device_uuid": device_uuid})
+                payload["neighbor_device_uuid"] = neighbor_uuid
                 payload["collected_at"] = payload.get("collected_at") or now
                 payload["updated_at"] = payload.get("updated_at") or now
                 current_payloads.append(payload)
@@ -738,14 +742,9 @@ class DeviceFactRepository:
                 local_key = normalize_interface_name(payload.get("local_interface")).casefold()
                 if local_key:
                     local_counts[local_key] = local_counts.get(local_key, 0) + 1
-            observed: set[tuple[str, str]] = set()
+            observed_ids: set[int] = set()
             for payload in current_payloads:
-                chassis_type = str(payload.get("chassis_type") or "").strip().casefold()
-                chassis_id = str(payload.get("chassis_id") or payload.get("neighbor_mac") or "").strip().casefold()
-                local = normalize_interface_name(payload.get("local_interface")).casefold()
-                if local and chassis_id:
-                    observed.add((local, f"{chassis_type}:{chassis_id}"))
-                upsert_device_lldp_current_and_history(
+                updated = upsert_device_lldp_current_and_history(
                     conn,
                     payload,
                     site_id=site_id,
@@ -756,13 +755,12 @@ class DeviceFactRepository:
                     )
                     == 1,
                 )
+                if updated.get("id") is not None:
+                    observed_ids.add(int(updated["id"]))
             if complete_snapshot:
                 for row in existing_rows:
                     previous = dict(row)
-                    local = normalize_interface_name(previous.get("local_interface")).casefold()
-                    chassis_type = str(previous.get("chassis_type") or "").strip().casefold()
-                    chassis_id = str(previous.get("chassis_id") or previous.get("neighbor_mac") or "").strip().casefold()
-                    if not local or not chassis_id or (local, f"{chassis_type}:{chassis_id}") in observed:
+                    if previous["id"] in observed_ids or not previous.get("local_interface"):
                         continue
                     mark_device_lldp_neighbor_missing(
                         conn,

@@ -1131,7 +1131,7 @@ class RailTransitBaseDataQueryService:
                     LEFT JOIN ap_extension_points AS s
                       ON s.belong_type = '__base_station__'
                      AND s.station_id = d.station_id
-                    WHERE a.entity_id IN ({placeholders})
+                    WHERE n.neighbor_present=1 AND a.entity_id IN ({placeholders})
                       AND TRIM(COALESCE(d.station_id, '')) != ''
                       AND COALESCE(d.work_scope_status, 'included') = 'included'
                     ORDER BY n.collected_at DESC, n.device_uuid, n.local_interface

@@ -834,6 +834,16 @@ def _emit_progress(
         pass
 
 
+def _confirmed_lldp_inventory(raw: str, neighbors: list[dict]) -> bool:
+    """Only explicit complete response counts authorize a device-wide absence."""
+    if not raw.strip() or re.search(r"(?i)--more--|unrecognized|invalid command|timeout|truncated", raw):
+        return False
+    counts = re.findall(r"(?im)^\s*total(?: number of)?(?: LLDP)? neighbors?\s*[:=]\s*(\d+)\s*$", raw)
+    if len(counts) != 1 or int(counts[0]) != len(neighbors):
+        return False
+    return all(row.get("local_interface") and (row.get("chassis_id") or row.get("neighbor_mac")) for row in neighbors)
+
+
 def _parse_and_write(
     repository: DeviceFactRepository,
     device: Device,
@@ -946,7 +956,10 @@ def _parse_and_write(
             )
             neighbors = [_with_metadata(item, metadata) for item in neighbors]
             emit_writing_progress()
-            repository.replace_lldp_neighbors(str(device.device_uuid), neighbors)
+            repository.replace_lldp_neighbors(
+                str(device.device_uuid), neighbors,
+                complete_snapshot=_confirmed_lldp_inventory(outputs.get("inventory.lldp_list", ""), neighbors),
+            )
             lldp_neighbors_updated = len(neighbors)
             app_logger.log_info("COLLECT_SAVE_LLDP", _detail(device, collect_run_uuid, error=f"lldp_count={lldp_neighbors_updated}, raw_log_path={raw_log_path}"))
     except Exception as exc:
@@ -1234,6 +1247,12 @@ def _parse_zte_and_write(
             str(device.device_uuid),
             lldp_rows,
             preserve_existing=False,
+            complete_snapshot=bool(
+                brief_result is not None
+                and not brief_result.warnings
+                and brief_result.status in {"OK", "NO_NEIGHBOR"}
+                and _confirmed_lldp_inventory(outputs.get("inventory.lldp_list", ""), lldp_rows)
+            ),
         )
         lldp_neighbors_updated = len(lldp_rows)
     app_logger.log_info(

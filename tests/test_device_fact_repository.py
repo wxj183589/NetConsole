@@ -511,6 +511,32 @@ def test_repeated_optical_samples_do_not_create_history_and_out_of_order_is_igno
     assert reopened.get_optical_module("device-1", "GE1/0/1")["rx_power"] == "-7.00 dBm"
 
 
+def test_optical_module_absence_preserves_last_measurement_and_rejects_late_samples(tmp_path):
+    repository = make_repository(tmp_path)
+    sample = {
+        "interface_name": "GE1/0/1",
+        "rx_power": "-10.00 dBm",
+        "tx_power": "-4.00 dBm",
+        "status": "normal",
+        "collected_at": "2026-08-01T10:00:00",
+    }
+    repository.replace_optical_modules("device-1", [sample])
+    repository.replace_optical_modules("device-1", [{
+        "interface_name": "GE1/0/1",
+        "status": "no_module",
+        "collected_at": "2026-08-01T10:02:00",
+    }])
+    repository.replace_optical_modules(
+        "device-1", [{**sample, "collected_at": "2026-08-01T10:01:00"}]
+    )
+    [current] = repository.list_optical_modules("device-1")
+    assert current["status"] == "no_module"
+    assert current["rx_power"] == sample["rx_power"]
+    assert current["tx_power"] == sample["tx_power"]
+    assert current["collected_at"] == sample["collected_at"]
+    assert current["last_seen_at"] == "2026-08-01T10:02:00"
+
+
 def test_replace_lldp_neighbors_replaces_only_target_device(tmp_path):
     repository = make_repository(tmp_path)
     repository.replace_lldp_neighbors("device-1", [{"local_interface": "GE1/0/1", "neighbor_sysname": "OLD"}])
