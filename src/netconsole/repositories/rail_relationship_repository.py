@@ -9,6 +9,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
 from netconsole.core.database import Database
 from netconsole.core.rail_infrastructure_schema import (
     RAIL_INFRASTRUCTURE_SCHEMA_VERSION,
@@ -828,7 +829,7 @@ class RailRelationshipRepository:
                     "设备已有主要安装节点；服务多区间应使用工程服务范围",
                 )
             binding = conn.execute(
-                "SELECT station_id FROM devices WHERE device_uuid=?", (target,)
+                f"SELECT station_id FROM {device_engineering_read_source(conn)} WHERE device_uuid=?", (target,)
             ).fetchone()
             legacy_ids = {source, str((n.get("station") or {}).get("id", ""))}
             if binding and binding[0] and binding[0] not in legacy_ids:

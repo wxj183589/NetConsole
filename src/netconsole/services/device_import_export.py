@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable
 
+from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
 from netconsole.models.device import (
     DEFAULT_WORK_SCOPE_STATUS,
     Device,
@@ -703,7 +704,7 @@ class DeviceImportExportService:
             return
         if station is not None:
             current = conn.execute(
-                "SELECT station_id, station FROM devices WHERE device_uuid=?", (device_uuid,)
+                f"SELECT station_id, station FROM {device_engineering_read_source(conn)} WHERE device_uuid=?", (device_uuid,)
             ).fetchone()
             if current and current["station_id"]:
                 if station != current["station"]:

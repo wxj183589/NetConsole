@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
 from netconsole.core.settings import site_database_optical_rx_threshold
 
 import json
@@ -1465,7 +1466,7 @@ class AcRepository:
 
         with self.database.connect_readonly() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT d.device_uuid,
                        d.name,
                        d.system_name,
@@ -1480,7 +1481,7 @@ class AcRepository:
                        f.sysname AS fact_sysname,
                        f.mac_address AS fact_mac_address,
                        i.mac_address AS interface_mac_address
-                FROM devices d
+                FROM {device_engineering_read_source(conn)} d
                 LEFT JOIN device_facts f ON f.device_uuid = d.device_uuid
                 LEFT JOIN device_interfaces i ON i.device_uuid = d.device_uuid
                 WHERE LOWER(TRIM(d.device_type)) IN ('sw', 'switch', '交换机')
@@ -1504,7 +1505,7 @@ class AcRepository:
     ) -> list[dict[str, object | None]]:
         with self.database.connect_readonly() as conn:
             rows = conn.execute(
-                """
+                f"""
                 WITH normalized_lldp AS (
                     SELECT l.*,
                            LOWER(
@@ -1533,7 +1534,7 @@ class AcRepository:
                        d.work_scope_status,
                        d.project_phase
                 FROM normalized_lldp l
-                JOIN devices d ON d.device_uuid = l.device_uuid
+                JOIN {device_engineering_read_source(conn)} d ON d.device_uuid = l.device_uuid
                 LEFT JOIN device_groups g ON g.id = d.group_id
                 LEFT JOIN ap_extension_points station
                   ON station.belong_type = '__base_station__'

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 from uuid import NAMESPACE_URL, uuid5
 
+from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
 from netconsole.core.paths import PathResolver
 from netconsole.services.site_manager import SiteManager
 from netconsole.models.api.rail_transit_base_data import (
@@ -767,6 +768,8 @@ class StationSourceDiscoveryService:
             return []
         columns = {str(row[1]) for row in conn.execute('PRAGMA table_info("devices")')}
         selected = [field for field in ("id", "device_uuid", "station", "station_id", "group_id", "updated_at") if field in columns]
+        if "station" not in selected and device_engineering_read_source(conn) != "devices":
+            selected.extend(("station", "station_id"))
         if "station" not in selected or "group_id" not in selected:
             return []
         placeholders = ", ".join("?" for _ in ids)
@@ -778,7 +781,7 @@ class StationSourceDiscoveryService:
         return [
             dict(row)
             for row in conn.execute(
-                f'SELECT {", ".join(selected)} FROM devices WHERE group_id IN ({placeholders}){scope_clause}',
+                f'SELECT {", ".join(selected)} FROM {device_engineering_read_source(conn)} WHERE group_id IN ({placeholders}){scope_clause}',
                 ids,
             )
         ]
