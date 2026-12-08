@@ -19,7 +19,7 @@ from netconsole.core.device_credential_store import (
 )
 from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.core.rail_infrastructure_schema import (
-    RAIL_INFRASTRUCTURE_SCHEMA,
+    rail_infrastructure_schema,
     RAIL_INFRASTRUCTURE_SCHEMA_VERSION,
     RAIL_INFRASTRUCTURE_TABLES,
 )
@@ -2705,7 +2705,7 @@ class Database:
                             stage = "rail_infrastructure_schema"
                             with conn:
                                 conn.execute("BEGIN IMMEDIATE")
-                                _execute_sql_script_in_transaction(conn, RAIL_INFRASTRUCTURE_SCHEMA)
+                                _execute_sql_script_in_transaction(conn, rail_infrastructure_schema(retain_device_projection=not self._device_engineering_retired(conn)))
                                 if conn.execute("PRAGMA foreign_key_check").fetchone():
                                     raise sqlite3.IntegrityError("rail infrastructure migration foreign key check failed")
                                 if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
@@ -2908,10 +2908,11 @@ class Database:
             self._schema_version(conn) == CURRENT_SCHEMA_VERSION
             and not self._requires_device_address_migration(conn)
         ):
-            return self._all_schema_scripts(include_legacy_ap_metadata=not retired_ap_metadata)
+            return self._all_schema_scripts(include_legacy_ap_metadata=not retired_ap_metadata, retain_device_projection=not self._device_engineering_retired(conn))
         self._assert_additive_update_safe(conn)
         return self._all_schema_scripts(
             include_legacy_ap_metadata=not retired_ap_metadata,
+            retain_device_projection=not self._device_engineering_retired(conn),
             include_device_address_index=not self._requires_device_address_migration(
                 conn
             )
@@ -3142,13 +3143,11 @@ class Database:
                 "ON ac_fit_ap_metadata(station_id)"
             )
 
-        if self._table_exists(conn, "devices") and not self._column_exists(
-            conn, "devices", "station_id"
-        ):
+        if not self._device_engineering_retired(conn) and not self._column_exists(conn, "devices", "station_id"):
             conn.execute(
                 "ALTER TABLE devices ADD COLUMN station_id TEXT NOT NULL DEFAULT ''"
             )
-        if self._table_exists(conn, "devices"):
+        if not self._device_engineering_retired(conn):
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_devices_station_id ON devices(station_id)"
             )
@@ -3213,13 +3212,16 @@ class Database:
             "work_scope_updated_at": "TEXT",
             "work_scope_updated_by": "TEXT",
         }
+        if self._device_engineering_retired(conn):
+            device_classification_columns.pop("project_phase")
         for column, definition in device_classification_columns.items():
             if not self._column_exists(conn, "devices", column):
                 conn.execute(f"ALTER TABLE devices ADD COLUMN {column} {definition}")
-        conn.execute(
-            "UPDATE devices SET project_phase = 'unspecified' "
-            "WHERE project_phase IS NULL OR TRIM(project_phase) = ''"
-        )
+        if not self._device_engineering_retired(conn):
+            conn.execute(
+                "UPDATE devices SET project_phase = 'unspecified' "
+                "WHERE project_phase IS NULL OR TRIM(project_phase) = ''"
+            )
         if (
             not work_scope_status_existed
             and self._column_exists(conn, "devices", "operation_status")
@@ -3257,10 +3259,11 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_devices_work_scope_status "
             "ON devices(work_scope_status)"
         )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_devices_project_phase "
-            "ON devices(project_phase)"
-        )
+        if not self._device_engineering_retired(conn):
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_devices_project_phase "
+                "ON devices(project_phase)"
+            )
         interface_columns = {
             "admin_status": "TEXT",
             "physical_status": "TEXT",
@@ -4555,6 +4558,11 @@ class Database:
             """
         ).fetchone() is not None
 
+    def _device_engineering_retired(self, conn: sqlite3.Connection) -> bool:
+        return self._table_exists(conn, "schema_metadata") and conn.execute(
+            "SELECT 1 FROM schema_metadata WHERE key='legacy_device_engineering_retired' AND value='1'"
+        ).fetchone() is not None
+
     def _requires_device_classification_migration(
         self, conn: sqlite3.Connection
     ) -> bool:
@@ -4567,16 +4575,15 @@ class Database:
             str(row["name"])
             for row in conn.execute("PRAGMA index_list(devices)").fetchall()
         }
-        if any(index not in indexes for index in DEVICE_CLASSIFICATION_INDEXES):
+        if any(index not in indexes for index in self._required_classification_indexes(conn)):
             return True
         return (
             conn.execute(
-                """
+                f"""
                 SELECT 1
                 FROM devices
-                WHERE project_phase IS NULL
-                   OR TRIM(project_phase) = ''
-                   OR work_scope_status IS NULL
+                WHERE {self._legacy_phase_invalid_sql(conn)}
+                   work_scope_status IS NULL
                    OR TRIM(work_scope_status) = ''
                 LIMIT 1
                 """
@@ -4746,10 +4753,11 @@ class Database:
         self, conn: sqlite3.Connection
     ) -> bool:
         required = (
-            ("devices", "station_id"),
             ("ap_extension_points", "station_id"),
             ("ap_extension_points", "section_id"),
         )
+        if not self._device_engineering_retired(conn):
+            required += (("devices", "station_id"),)
         if any(
             self._table_exists(conn, table)
             and not self._column_exists(conn, table, column)
@@ -4821,10 +4829,11 @@ class Database:
         self, conn: sqlite3.Connection
     ) -> None:
         required = (
-            ("devices", "station_id"),
             ("ap_extension_points", "station_id"),
             ("ap_extension_points", "section_id"),
         )
+        if not self._device_engineering_retired(conn):
+            required += (("devices", "station_id"),)
         missing = [
             f"{table}.{column}"
             for table, column in required
@@ -4854,6 +4863,8 @@ class Database:
                 "idx_base_section_id_unique",
             },
         }
+        if self._device_engineering_retired(conn):
+            expected_indexes.pop("devices")
         for table, names in expected_indexes.items():
             actual = {
                 str(row["name"])
@@ -4981,20 +4992,18 @@ class Database:
             for row in conn.execute("PRAGMA index_list(devices)").fetchall()
         }
         missing_indexes = [
-            index for index in DEVICE_CLASSIFICATION_INDEXES if index not in indexes
+            index for index in self._required_classification_indexes(conn) if index not in indexes
         ]
         if missing_indexes:
             raise sqlite3.DatabaseError(
                 "设备分类索引迁移不完整: " + ",".join(missing_indexes)
             )
         invalid_defaults = conn.execute(
-            """
+            f"""
             SELECT COUNT(*)
             FROM devices
-            WHERE project_phase IS NULL
-               OR TRIM(project_phase) = ''
-               OR project_phase NOT IN ('phase_1', 'phase_2', 'phase_3', 'other', 'unspecified')
-               OR work_scope_status IS NULL
+            WHERE {self._legacy_phase_invalid_sql(conn)}
+               work_scope_status IS NULL
                OR TRIM(work_scope_status) = ''
                OR work_scope_status NOT IN ('included', 'excluded')
             """
@@ -5002,13 +5011,23 @@ class Database:
         if invalid_defaults and int(invalid_defaults[0]) > 0:
             raise sqlite3.DatabaseError("设备分类默认值迁移不完整")
 
+    def _required_classification_indexes(self, conn: sqlite3.Connection) -> tuple[str, ...]:
+        return tuple(index for index in DEVICE_CLASSIFICATION_INDEXES
+                     if index != "idx_devices_project_phase" or not self._device_engineering_retired(conn))
+
+    def _legacy_phase_invalid_sql(self, conn: sqlite3.Connection) -> str:
+        if self._device_engineering_retired(conn):
+            return ""
+        return "project_phase IS NULL OR TRIM(project_phase) = '' OR project_phase NOT IN ('phase_1', 'phase_2', 'phase_3', 'other', 'unspecified') OR"
+
     def _missing_device_classification_columns(
         self, conn: sqlite3.Connection
     ) -> list[str]:
         return [
             column
             for column in DEVICE_CLASSIFICATION_COLUMNS
-            if not self._column_exists(conn, "devices", column)
+            if (column != "project_phase" or not self._device_engineering_retired(conn))
+            and not self._column_exists(conn, "devices", column)
         ]
 
     def _validate_legacy_operation_status_values(
@@ -5178,7 +5197,7 @@ class Database:
 
     @staticmethod
     def _all_schema_scripts(
-        *, include_device_address_index: bool = True, include_legacy_ap_metadata: bool = True
+        *, include_device_address_index: bool = True, include_legacy_ap_metadata: bool = True, retain_device_projection: bool = True
     ) -> tuple[str, ...]:
         scripts = [
             SCHEMA_METADATA_SCHEMA,
@@ -5190,7 +5209,7 @@ class Database:
             DEVICE_INTERFACES_SCHEMA,
             DEVICE_OPTICAL_MODULES_SCHEMA,
             DEVICE_LLDP_NEIGHBORS_SCHEMA,
-            RAIL_INFRASTRUCTURE_SCHEMA,
+            rail_infrastructure_schema(retain_device_projection=retain_device_projection),
             DEVICE_FACTS_HISTORY_SCHEMA,
             DEVICE_INTERFACES_HISTORY_SCHEMA,
             DEVICE_INTERFACE_BOUNDED_SCHEMA,

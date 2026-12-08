@@ -9,8 +9,8 @@ from contextlib import closing
 from pathlib import Path
 
 from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA, AP_DESIGN_SCHEMA_VERSION
-from netconsole.core.database import CURRENT_SCHEMA_VERSION, Database
-from netconsole.core.rail_infrastructure_schema import RAIL_INFRASTRUCTURE_SCHEMA_VERSION
+from netconsole.core.database import CURRENT_SCHEMA_VERSION, Database, _execute_sql_script_in_transaction
+from netconsole.core.rail_infrastructure_schema import RAIL_DEVICE_ENGINEERING_REVISION_SCHEMA, RAIL_INFRASTRUCTURE_SCHEMA_VERSION
 from netconsole.repositories.rail_ap_engineering_repository import FIT_AP_METADATA_FIELDS
 
 
@@ -226,10 +226,37 @@ def retire_fit_ap_resource_engineering(target: Path) -> None:
             raise ValueError("FIT AP resource retirement integrity check failed")
 
 
+def retire_device_engineering_columns(target: Path) -> None:
+    with closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(devices)")}
+        fields = {"station", "station_id", "project_phase"}
+        if not fields & columns:
+            return
+        if not fields <= columns or conn.execute("""SELECT 1 FROM devices d
+                LEFT JOIN rail_device_engineering r USING (device_uuid)
+                WHERE r.device_uuid IS NULL OR COALESCE(d.station,'') != r.station_name
+                  OR d.station_id != r.station_id OR d.project_phase != r.project_phase LIMIT 1""").fetchone():
+            raise ValueError("unreconciled device engineering fields")
+        conn.execute("DROP TRIGGER IF EXISTS trg_rail_device_engineering_projection_insert")
+        conn.execute("DROP TRIGGER IF EXISTS trg_rail_device_engineering_projection_update")
+        conn.execute("DROP INDEX IF EXISTS idx_devices_station_id")
+        conn.execute("DROP INDEX IF EXISTS idx_devices_project_phase")
+        for field in sorted(fields):
+            conn.execute(f"ALTER TABLE devices DROP COLUMN {field}")
+        _execute_sql_script_in_transaction(conn, RAIL_DEVICE_ENGINEERING_REVISION_SCHEMA)
+        conn.execute("""INSERT INTO schema_metadata(key, value, created_at, updated_at)
+            VALUES ('legacy_device_engineering_retired', '1', datetime('now'), datetime('now'))""")
+        if conn.execute("PRAGMA integrity_check").fetchone() != ("ok",) or conn.execute("PRAGMA foreign_key_check").fetchone():
+            raise ValueError("device engineering retirement integrity check failed")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--development", type=Path)
     parser.add_argument("--retire-ap-metadata", action="store_true")
+    parser.add_argument("--retire-device-engineering", action="store_true")
     parser.add_argument("source", type=Path)
     parser.add_argument("candidate", type=Path)
     args = parser.parse_args()
@@ -254,12 +281,17 @@ def main() -> int:
             result = stage(path, target)
             if args.development:
                 result["design_increment"] = merge_design(site, args.development / "sites" / site.name, target)
-            if (args.retire_ap_metadata and not result["changed_old_tables"] and not result["missing_engineering"]
+            if (not result["changed_old_tables"] and not result["missing_engineering"]
                     and not result["missing_device_engineering"] and not result["foreign_key_violations"]
                     and result["integrity"] == [("ok",)]):
-                retire_ap_metadata(target)
-                retire_fit_ap_resource_engineering(target)
-                result["retired_ap_metadata"] = True
+                if args.retire_ap_metadata:
+                    retire_ap_metadata(target)
+                    retire_fit_ap_resource_engineering(target)
+                    result["retired_ap_metadata"] = True
+                if args.retire_device_engineering:
+                    retire_device_engineering_columns(target)
+                    Database(target).initialize(startup_policy="production_safe")
+                    result["retired_device_engineering"] = True
         except Exception as exc:
             result = {"error": f"{type(exc).__name__}: {exc}"}
         results[site.name] = result

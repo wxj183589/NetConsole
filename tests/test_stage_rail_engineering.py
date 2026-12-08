@@ -7,6 +7,7 @@ from scripts.maintenance.stage_rail_engineering import (
     expected_metadata_change,
     reconcile_old_tables,
     retire_ap_metadata,
+    retire_device_engineering_columns,
     retire_fit_ap_resource_engineering,
     stage,
 )
@@ -69,6 +70,12 @@ def test_staging_already_migrated_database_preserves_ap_metadata(tmp_path):
         scripts = Database(second)._schema_scripts_for_existing_database(conn)
         assert all("CREATE TABLE IF NOT EXISTS ac_fit_ap_metadata" not in script for script in scripts)
         assert all(" ON ac_fit_ap_metadata" not in script for script in scripts)
+    retire_device_engineering_columns(second)
+    Database(second).initialize(startup_policy="production_safe")
+    with closing(sqlite3.connect(second)) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(devices)")}
+        assert columns.isdisjoint({"station", "station_id", "project_phase"})
+        assert conn.execute("SELECT station_name FROM rail_device_engineering").fetchone() == ("Station 1",)
 
 
 def test_existing_authority_wins_and_null_legacy_station_is_preserved(tmp_path):

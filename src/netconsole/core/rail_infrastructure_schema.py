@@ -2,6 +2,23 @@
 
 RAIL_INFRASTRUCTURE_SCHEMA_VERSION = "8"
 
+RAIL_DEVICE_ENGINEERING_REVISION_SCHEMA = """
+CREATE TRIGGER IF NOT EXISTS trg_rail_device_engineering_revision_insert
+AFTER INSERT ON rail_device_engineering BEGIN
+    UPDATE schema_metadata SET value=CAST(value AS INTEGER)+1, updated_at=NEW.updated_at
+        WHERE key='base_data_revision';
+    UPDATE ap_identity_source_state SET revision=revision+1, updated_at=NEW.updated_at
+        WHERE site_id='current';
+END;
+CREATE TRIGGER IF NOT EXISTS trg_rail_device_engineering_revision_update
+AFTER UPDATE ON rail_device_engineering BEGIN
+    UPDATE schema_metadata SET value=CAST(value AS INTEGER)+1, updated_at=NEW.updated_at
+        WHERE key='base_data_revision';
+    UPDATE ap_identity_source_state SET revision=revision+1, updated_at=NEW.updated_at
+        WHERE site_id='current';
+END;
+"""
+
 RAIL_INFRASTRUCTURE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS rail_ap_engineering (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -37,20 +54,6 @@ CREATE TABLE IF NOT EXISTS rail_device_engineering (
         CHECK(project_phase IN ('phase_1', 'phase_2', 'phase_3', 'other', 'unspecified')),
     updated_at TEXT NOT NULL
 );
-CREATE TRIGGER IF NOT EXISTS trg_rail_device_engineering_projection_insert
-AFTER INSERT ON rail_device_engineering BEGIN
-    UPDATE devices SET station_id=NEW.station_id, station=NEW.station_name, project_phase=NEW.project_phase
-        WHERE device_uuid=NEW.device_uuid;
-    UPDATE schema_metadata SET value=CAST(value AS INTEGER)+1, updated_at=NEW.updated_at
-        WHERE key='base_data_revision';
-END;
-CREATE TRIGGER IF NOT EXISTS trg_rail_device_engineering_projection_update
-AFTER UPDATE ON rail_device_engineering BEGIN
-    UPDATE devices SET station_id=NEW.station_id, station=NEW.station_name, project_phase=NEW.project_phase
-        WHERE device_uuid=NEW.device_uuid;
-    UPDATE schema_metadata SET value=CAST(value AS INTEGER)+1, updated_at=NEW.updated_at
-        WHERE key='base_data_revision';
-END;
 CREATE TABLE IF NOT EXISTS rail_infra_node (
     node_uid TEXT PRIMARY KEY NOT NULL CHECK (length(trim(node_uid)) > 0),
     node_type TEXT NOT NULL CHECK (node_type IN ('station', 'depot', 'parking_yard', 'cocc', 'bocc')),
@@ -410,3 +413,27 @@ for _table in (
         "device_deletion_audit WHERE device_uuid=NEW.device_uuid) BEGIN "
         "SELECT RAISE(ABORT,'DEVICE_OWNER_NOT_FOUND'); END;\n"
     )
+
+
+RAIL_DEVICE_ENGINEERING_PROJECTION_SCHEMA = """
+CREATE TRIGGER IF NOT EXISTS trg_rail_device_engineering_projection_insert
+AFTER INSERT ON rail_device_engineering BEGIN
+    UPDATE devices SET station_id=NEW.station_id, station=NEW.station_name, project_phase=NEW.project_phase
+        WHERE device_uuid=NEW.device_uuid;
+    UPDATE schema_metadata SET value=CAST(value AS INTEGER)+1, updated_at=NEW.updated_at
+        WHERE key='base_data_revision';
+END;
+CREATE TRIGGER IF NOT EXISTS trg_rail_device_engineering_projection_update
+AFTER UPDATE ON rail_device_engineering BEGIN
+    UPDATE devices SET station_id=NEW.station_id, station=NEW.station_name, project_phase=NEW.project_phase
+        WHERE device_uuid=NEW.device_uuid;
+    UPDATE schema_metadata SET value=CAST(value AS INTEGER)+1, updated_at=NEW.updated_at
+        WHERE key='base_data_revision';
+END;
+"""
+
+
+def rail_infrastructure_schema(*, retain_device_projection: bool = True) -> str:
+    device_schema = (RAIL_DEVICE_ENGINEERING_PROJECTION_SCHEMA if retain_device_projection
+                     else RAIL_DEVICE_ENGINEERING_REVISION_SCHEMA)
+    return RAIL_INFRASTRUCTURE_SCHEMA + device_schema
