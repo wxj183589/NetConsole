@@ -1,4 +1,5 @@
 import { defineConfig, devices } from '@playwright/test'
+import { resolveTestArtifactPath } from '../desktop_electron/scripts/dev-runtime.mjs'
 
 const chromePath = process.env.NETCONSOLE_CHROME_PATH
   || 'C:/Program Files/Google/Chrome/Application/chrome.exe'
@@ -20,7 +21,7 @@ const matrixProjects = [
 
 export default defineConfig({
   testDir: './tests/visual/e2e',
-  outputDir: '../../.local/tests/renderer-visual',
+  outputDir: resolveTestArtifactPath('_evidence', 'renderer-visual'),
   timeout: 30_000,
   fullyParallel: true,
   reporter: [['list']],

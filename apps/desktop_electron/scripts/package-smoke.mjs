@@ -1,9 +1,10 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
-import { basename, join, relative, resolve } from 'node:path'
+import { basename, relative, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { cleanupIsolatedRuntime, createIsolatedRuntime, writeIsolatedRuntimeFailure } from './dev-runtime.mjs'
 import {
   assertProductionApIdentityStartupSmokeLogs,
   parsePackageApIdentityStartupSmoke,
@@ -12,13 +13,6 @@ import {
 const appRoot = resolve(import.meta.dirname, '..')
 const projectRoot = resolve(appRoot, '..', '..')
 const unpackedRoot = resolve(projectRoot, 'dist', 'electron', 'win-unpacked')
-const repositoryParent = resolve(projectRoot, '..')
-const workspaceRoot = basename(repositoryParent).toLowerCase() === 'worktrees'
-  && basename(resolve(repositoryParent, '..')).toLowerCase() === 'netconsole-workspace'
-  && existsSync(resolve(repositoryParent, '..', 'NetConsole', '.git'))
-  ? resolve(repositoryParent, '..')
-  : repositoryParent
-const WINDOWS_TEST_DATA_ROOT = resolve(workspaceRoot, 'test-data', 'NetConsole')
 const buildEdition = String(process.env.NETCONSOLE_BUILD_EDITION || 'full').trim().toLowerCase()
 if (buildEdition !== 'full') {
   throw new Error(`NETCONSOLE_BUILD_EDITION 当前仅允许 full，当前为：${buildEdition}`)
@@ -363,9 +357,9 @@ const runtimeVersions = readElectronRuntimeVersions()
 validateComplianceArtifacts(runtimeVersions)
 validateFrozenTimezoneResources()
 
-mkdirSync(WINDOWS_TEST_DATA_ROOT, { recursive: true })
-const smokeRoot = mkdtempSync(join(WINDOWS_TEST_DATA_ROOT, 'NetConsole-package-smoke-'))
+const { root: smokeRoot } = createIsolatedRuntime(undefined, '', 'electron-package-smoke')
 const smokeDataRoot = smokeRoot
+let smokeFailed = false
 const smokeUserDataRoot = resolve(smokeDataRoot, 'runtime', 'electron', 'user-data')
 mkdirSync(smokeUserDataRoot, { recursive: true })
 try {
@@ -396,8 +390,21 @@ try {
   if (result.status !== 0) throw new Error(`Electron packaged smoke failed with exit code ${result.status}`)
   validatePackagedRuntimeIdentityLogs(smokeDataRoot)
   validatePackagedApIdentityStartupSmoke(smokeRoot, apIdentityStartupSmokeScenarios)
+} catch (error) {
+  smokeFailed = true
+  try {
+    console.error('Package smoke failure evidence:', writeIsolatedRuntimeFailure(smokeRoot, 'package-smoke'))
+  } catch (evidenceError) {
+    console.error('Package smoke failure evidence could not be written:', evidenceError.message)
+  }
+  throw error
 } finally {
-  rmSync(smokeRoot, { recursive: true, force: true })
+  try {
+    cleanupIsolatedRuntime(smokeRoot)
+  } catch (cleanupError) {
+    console.error('Package smoke runtime retained:', smokeRoot, cleanupError.message)
+    if (!smokeFailed) throw cleanupError
+  }
 }
 
 const editionSmokeScope = 'ground unattended status HTTP 200'

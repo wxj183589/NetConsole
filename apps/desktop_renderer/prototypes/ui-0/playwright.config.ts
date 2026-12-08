@@ -1,8 +1,10 @@
 import { defineConfig } from '@playwright/test'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
+import { resolveTestArtifactPath } from '../../../desktop_electron/scripts/dev-runtime.mjs'
 
-const evidence = process.env.NETCONSOLE_UI0_EVIDENCE || resolve('../../.local/tests/ui-0')
+const evidence = process.env.NETCONSOLE_UI0_EVIDENCE || resolveTestArtifactPath('_evidence', 'ui-0')
+process.env.NETCONSOLE_UI0_EVIDENCE = evidence
 export default defineConfig({
   testDir: '.',
   testMatch: 'ui-0.pw.ts',

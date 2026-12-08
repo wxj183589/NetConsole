@@ -1,13 +1,13 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { cleanupIsolatedRuntime, createIsolatedRuntime, discoverProjectPython, resolveDevelopmentIsolation } from './dev-runtime.mjs'
+import { cleanupIsolatedRuntime, createIsolatedRuntime, discoverProjectPython, resolveDevelopmentIsolation, writeIsolatedRuntimeFailure } from './dev-runtime.mjs'
 
 const roots = []
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true }) })
 
 describe('Electron development runtime isolation', () => {
   it('makes Codex development isolated while keeping plain development persistent', () => {
@@ -44,6 +44,41 @@ describe('Electron development runtime isolation', () => {
     expect(second.root).not.toBe(first.root)
     cleanupIsolatedRuntime(second.root, temp)
     expect(existsSync(second.root)).toBe(false)
+  })
+
+  it('preserves explicitly reused and unowned run directories', () => {
+    const temp = mkdtempSync(join(tmpdir(), 'netconsole-dev-runtime-unowned-'))
+    roots.push(temp)
+    const root = join(temp, '_runs', 'electron-dev', 'preexisting')
+    mkdirSync(root, { recursive: true })
+    writeFileSync(join(root, 'fixture.txt'), 'fixture')
+    createIsolatedRuntime(temp, root)
+    expect(() => cleanupIsolatedRuntime(root, temp)).toThrow('does not own')
+    expect(readFileSync(join(root, 'fixture.txt'), 'utf8')).toBe('fixture')
+  })
+
+  it('preserves a directory that replaces a run owned by this process', () => {
+    const temp = mkdtempSync(join(tmpdir(), 'netconsole-dev-runtime-replaced-'))
+    roots.push(temp)
+    const { root } = createIsolatedRuntime(temp)
+    renameSync(root, join(temp, 'relocated'))
+    mkdirSync(root)
+    expect(() => cleanupIsolatedRuntime(root, temp)).toThrow('changed identity')
+    expect(existsSync(root)).toBe(true)
+    expect(existsSync(join(temp, 'relocated', 'runtime'))).toBe(true)
+  })
+
+  it('removes owned test files and keeps failure evidence outside the run', () => {
+    const temp = mkdtempSync(join(tmpdir(), 'netconsole-dev-runtime-evidence-'))
+    roots.push(temp)
+    const { root, userDataRoot } = createIsolatedRuntime(temp)
+    writeFileSync(join(userDataRoot, 'scratch.txt'), 'scratch')
+    const evidence = writeIsolatedRuntimeFailure(root, 'test-smoke', temp)
+    cleanupIsolatedRuntime(root, temp)
+    expect(existsSync(root)).toBe(false)
+    expect(JSON.parse(readFileSync(evidence, 'utf8'))).toMatchObject({
+      taskId: 'electron-dev', status: 'FAIL', stage: 'test-smoke',
+    })
   })
 
   it('fails Python discovery without creating or changing storage', () => {

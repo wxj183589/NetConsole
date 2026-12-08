@@ -6,7 +6,7 @@ import { dirname, relative, resolve, sep } from 'node:path'
 import { createServer } from 'node:net'
 import { fileURLToPath } from 'node:url'
 
-import { cleanupIsolatedRuntime, createIsolatedRuntime, discoverProjectPython, resolveDevelopmentIsolation } from './dev-runtime.mjs'
+import { cleanupIsolatedRuntime, createIsolatedRuntime, discoverProjectPython, resolveDevelopmentIsolation, writeIsolatedRuntimeFailure } from './dev-runtime.mjs'
 
 const require = createRequire(import.meta.url)
 const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -479,13 +479,24 @@ try {
     exitCode = await electronExit
   }
   process.exitCode = exitCode
+} catch (error) {
+  process.exitCode = 1
+  throw error
 } finally {
   await stopChildren()
   if (isolatedRuntime && !explicitIsolatedDataRoot) {
+    if ((smoke || taskCenterSmoke || workspaceTraySmoke) && process.exitCode) {
+      try {
+        process.stderr.write('Electron smoke failure evidence: ' + writeIsolatedRuntimeFailure(isolatedRuntime.root, 'electron-dev-smoke') + '\n')
+      } catch (error) {
+        process.stderr.write('Electron smoke failure evidence could not be written: ' + error.message + '\n')
+      }
+    }
     try {
       cleanupIsolatedRuntime(isolatedRuntime.root)
-    } catch {
-      process.stderr.write('Isolated temporary runtime cleanup failed\n')
+    } catch (error) {
+      process.stderr.write('Isolated runtime retained: ' + isolatedRuntime.root + ' (' + error.message + ')\n')
+      process.exitCode = 1
     }
   }
 }

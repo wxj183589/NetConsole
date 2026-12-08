@@ -1,7 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
 import { resolve } from 'node:path'
 
-const evidence = process.env.NETCONSOLE_UI0_EVIDENCE || resolve('../../.local/tests/ui-0')
+const evidence = process.env.NETCONSOLE_UI0_EVIDENCE
+if (!evidence) throw new Error('Load the UI-0 Playwright configuration to select an evidence directory')
 const modules = [['组织结构','01-organization'],['AC 管理','02-ac'],['MESH 分析','03-mesh'],['任务中心','04-tasks']] as const
 
 async function openModule(page: Page, name: string) {

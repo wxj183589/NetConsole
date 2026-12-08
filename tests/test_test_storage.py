@@ -1,4 +1,7 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
+import os
+import sqlite3
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -6,6 +9,9 @@ from types import SimpleNamespace
 import pytest
 
 from netconsole.core.test_storage import GB, check_space, exclusive_candidate, retention_candidates, run_path
+from netconsole.core.test_storage import (
+    active_sqlite_paths, inventory_owned_tree, probe_cleanup_entry, remove_manifest_entry,
+)
 
 
 def test_space_thresholds_leave_small_queries_available(tmp_path, monkeypatch):
@@ -87,3 +93,55 @@ def test_full_candidate_slot_rejects_second_process(tmp_path):
     following = subprocess.run(command, capture_output=True, text=True, timeout=15)
     assert following.returncode == 0, following.stderr
     assert "candidate acquired" in following.stdout
+
+
+def test_manifest_hashes_sqlite_and_refuses_replaced_file(tmp_path):
+    database = tmp_path / "run.sqlite"
+    with sqlite3.connect(database, autocommit=True) as connection:
+        connection.execute("CREATE TABLE sample (value INTEGER)")
+    connection.close()
+    entry, = inventory_owned_tree(tmp_path, manifest=True, list_symlinks=True)
+    assert entry["type"] == "sqlite"
+    assert entry["sha256"] == hashlib.sha256(database.read_bytes()).hexdigest()
+
+    preserved = tmp_path / "moved.sqlite"
+    database.rename(preserved)
+    database.write_bytes(b"replacement")
+    with pytest.raises(ValueError, match="identity changed"):
+        remove_manifest_entry(tmp_path, entry)
+    assert database.read_bytes() == b"replacement"
+    assert hashlib.sha256(preserved.read_bytes()).hexdigest() == entry["sha256"]
+
+
+def test_cleanup_preserves_entire_wal_group_and_refuses_parent_traversal(tmp_path):
+    root = tmp_path / "run"
+    root.mkdir()
+    database = root / "fixture"
+    database.write_bytes(b"SQLite format 3\x00")
+    wal = root / (database.name + "-wal")
+    wal.write_bytes(b"wal")
+    shm = root / (database.name + "-shm")
+    shm.touch()
+    independent = root / "other"
+    independent.touch()
+    entries = inventory_owned_tree(root, manifest=True)
+    assert active_sqlite_paths(entries) == {database, wal, shm}
+    if os.name == "nt":
+        assert active_sqlite_paths(entries, successful_owned_root=root) == set()
+        with wal.open("rb"):
+            assert active_sqlite_paths(entries, successful_owned_root=root) == {database, wal, shm}
+    external = tmp_path / "outside"
+    external.write_bytes(b"keep")
+    with pytest.raises(ValueError, match="Parent traversal"):
+        remove_manifest_entry(root, {"path": str(root / ".." / external.name)})
+    assert external.read_bytes() == b"keep"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows share mode preflight")
+def test_windows_cleanup_probe_rejects_live_file_handle(tmp_path):
+    file = tmp_path / "held"
+    file.touch()
+    with file.open("rb"):
+        with pytest.raises(OSError):
+            probe_cleanup_entry(file)
+    probe_cleanup_entry(file)

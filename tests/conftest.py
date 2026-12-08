@@ -4,7 +4,6 @@ import gc
 import json
 import os
 import shutil
-import stat
 import tempfile
 import time
 import uuid
@@ -15,7 +14,10 @@ from pathlib import Path
 import pytest
 
 from netconsole.core.runtime_environment import test_data_root_base
-from netconsole.core.test_storage import inventory_owned_tree, retention_candidates, run_path, safe_path
+from netconsole.core.test_storage import (
+    active_sqlite_paths, check_space, inventory_owned_tree, probe_cleanup_entry,
+    remove_manifest_entry, retention_candidates, run_path, safe_path,
+)
 
 # conftest 会在测试模块收集前加载。测试根固定在仓库工作区父目录的
 # test-data/NetConsole 下，并在会话结束时清理。标准主仓库与其 managed
@@ -30,8 +32,12 @@ _EVIDENCE_ROOT = run_path(_TEST_BASE_ROOT, "_evidence", _TASK_ID, _RUN_ID)
 _TEST_BASETEMP_ROOT: Path | None = None
 _FAILED_REPORTS: list[dict[str, str]] = []
 _CLEANUP_DONE = False
+_FAILED_ROOTS: set[Path] = set()
+_UNKNOWN_FAILURES: set[str] = set()
+_RUN_PASSED = False
 if _EVIDENCE_ROOT.exists():
     raise RuntimeError(f"pytest run evidence already exists: {_EVIDENCE_ROOT}")
+check_space(_TEST_RUN_ROOT)
 _TEST_RUN_ROOT.mkdir(parents=True, exist_ok=False)
 (_TEST_RUN_ROOT / "temp").mkdir()
 tempfile.tempdir = str(_TEST_RUN_ROOT / "temp")
@@ -44,73 +50,98 @@ def _cleanup_test_run_root() -> None:
     global _CLEANUP_DONE
     if _CLEANUP_DONE:
         return
-    # Tests may retain a short-lived SQLite connection through a local object
-    # after the test body returns. Collect those objects before fail-closed
-    # cleanup so a Windows file lock is not mistaken for an owned-path escape.
-    gc.collect()
-    preserve_basetemp = os.environ.get("NETCONSOLE_PRESERVE_TEST_BASETEMP") == "1"
-    if not preserve_basetemp:
-        _cleanup_owned_test_path(_TEST_BASETEMP_ROOT)
-    if not (
-        preserve_basetemp and _TEST_BASETEMP_ROOT
-        and _TEST_BASETEMP_ROOT.is_relative_to(_TEST_RUN_ROOT)
-    ):
-        _cleanup_owned_test_path(_TEST_RUN_ROOT)
     _CLEANUP_DONE = True
-
-
-def _cleanup_owned_test_path(target: Path | None) -> None:
-    if target is None:
-        return
-    target = safe_path(Path(target))
-    base = _TEST_BASE_ROOT.resolve()
-    if target == base or not target.is_relative_to(base):
-        raise RuntimeError(f"pytest cleanup path escapes the owned test root: {target}")
-    if not target.exists():
-        return
-    if not target.is_dir():
-        raise RuntimeError(f"pytest cleanup target is not a directory: {target}")
-    inventory = inventory_owned_tree(target, list_symlinks=True)
-    # Ephemeral pytest scratch belongs to this run and is reproducible from the
-    # test selection. Keep its file inventory and the post-cleanup count.
+    gc.collect()
     evidence = run_path(_TEST_BASE_ROOT, "_evidence", _TASK_ID, _RUN_ID)
     evidence.mkdir(parents=True, exist_ok=True)
-    report = evidence / ("run-cleanup.json" if target == _TEST_RUN_ROOT else "basetemp-cleanup.json")
-    with report.open("x", encoding="utf-8") as stream:
-        json.dump({"files_before": inventory}, stream)
+    preserve_requested = os.environ.get("NETCONSOLE_PRESERVE_TEST_BASETEMP") == "1"
+    attached_basetemp = _TEST_BASETEMP_ROOT and _TEST_BASETEMP_ROOT.is_relative_to(_TEST_RUN_ROOT)
+    roots = {"run": _TEST_RUN_ROOT}
+    if _TEST_BASETEMP_ROOT and not attached_basetemp:
+        roots["basetemp"] = _TEST_BASETEMP_ROOT
+    for name, root in roots.items():
+        preserve = preserve_requested and (name == "basetemp" or attached_basetemp)
+        _finish_owned_tree(root, evidence / f"{name}-cleanup.json", preserve=bool(preserve))
 
-    def clear_readonly_and_retry(function, path, error):
-        if not isinstance(error, PermissionError):
-            raise error
-        safe_path(Path(path))
-        os.chmod(path, stat.S_IWRITE)
-        function(path)
 
-    last_error: PermissionError | None = None
-    # Windows can briefly retain a handle after a test closes its SQLite or
-    # background-worker resource. Retry only owned paths, then fail loudly.
-    delays = (0.0, 0.02, 0.05, 0.1, 0.2, 0.5)
-    for index, delay in enumerate(delays):
-        if delay:
-            time.sleep(delay)
-        try:
-            shutil.rmtree(target, onexc=clear_readonly_and_retry)
-            last_error = None
-            break
-        except PermissionError as exc:
-            last_error = exc
-            gc.collect()
-            if index == len(delays) - 1:
-                raise RuntimeError(
-                    f"pytest cleanup remained locked after {len(delays)} attempts: {target}"
-                ) from exc
-    if last_error is not None:
-        raise last_error
-    if target.exists():
-        raise RuntimeError(f"pytest cleanup did not remove its owned path: {target}")
-    with report.open("w", encoding="utf-8") as stream:
-        json.dump({"files_before": inventory, "files_after": 0,
-                   "bytes_removed": sum(item["bytes"] for item in inventory)}, stream)
+def _finish_owned_tree(root: Path, report: Path, *, preserve: bool) -> None:
+    manifest = {
+        "path": str(root),
+        "status": "BLOCKED",
+        "free_bytes_before": shutil.disk_usage(_TEST_BASE_ROOT).free,
+        "files_before": [],
+        "removed_files": 0,
+        "removed_bytes": 0,
+        "removed_allocated_bytes": 0,
+    }
+    flags = "x"
+    try:
+        root = safe_path(root)
+        if not root.is_relative_to(_TEST_BASE_ROOT) or root == _TEST_BASE_ROOT:
+            raise ValueError(f"Cleanup root escapes isolated test storage: {root}")
+        if not root.exists():
+            manifest["status"] = "NOT CREATED"
+            return
+        initial_stat = root.stat()
+        entries = inventory_owned_tree(root, list_symlinks=True, manifest=True)
+        manifest["files_before"] = entries
+        manifest["allocated_bytes_before"] = sum(entry.get("allocated_bytes", 0) for entry in entries)
+        manifest["sqlite_bytes_before"] = sum(
+            entry["bytes"] for entry in entries if entry["type"] == "sqlite"
+        )
+        occupants = active_sqlite_paths(
+            entries, successful_owned_root=_TEST_BASETEMP_ROOT if _RUN_PASSED else None,
+        )
+        retained = {
+            Path(str(entry["path"])) for entry in entries
+            if any(Path(str(entry["path"])).is_relative_to(folder) for folder in _FAILED_ROOTS)
+        } | occupants
+        retained.update(parent for path in tuple(retained) for parent in path.parents
+                        if parent.is_relative_to(root))
+        manifest["failed_items_without_attributed_files"] = sorted(_UNKNOWN_FAILURES)
+        manifest["preserved_paths"] = sorted(map(str, retained))
+        manifest["active_sqlite_paths"] = sorted(map(str, occupants))
+        manifest["status"] = "PRESERVED" if preserve else "PLANNED"
+        with report.open(flags, encoding="utf-8") as stream:
+            json.dump(manifest, stream)
+        flags = "w"
+        if preserve:
+            return
+        probe_cleanup_entry(root, directory=True)
+        for entry in entries:
+            path = Path(str(entry["path"]))
+            if path not in retained and entry["type"] != "symlink":
+                probe_cleanup_entry(path, directory=entry["type"] == "directory")
+        for entry in entries:
+            if Path(str(entry["path"])) in retained:
+                continue
+            for attempt in range(6):
+                try:
+                    remove_manifest_entry(root, entry)
+                    break
+                except PermissionError:
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.02 * (2 ** attempt))
+            if entry["type"] != "directory":
+                manifest["removed_files"] += 1
+                manifest["removed_bytes"] += entry["bytes"]
+                manifest["removed_allocated_bytes"] += entry["allocated_bytes"]
+        if not os.path.samestat(initial_stat, safe_path(root).stat()):
+            raise ValueError(f"Cleanup root identity changed: {root}")
+        if retained:
+            manifest["status"] = "PARTIAL"
+        else:
+            root.rmdir()
+            manifest["status"] = "REMOVED"
+    except (OSError, ValueError) as exc:
+        manifest["status"] = "BLOCKED"
+        manifest["error"] = str(exc)
+        raise
+    finally:
+        manifest["free_bytes_after"] = shutil.disk_usage(_TEST_BASE_ROOT).free
+        with report.open(flags, encoding="utf-8") as stream:
+            json.dump(manifest, stream)
 
 
 atexit.register(_cleanup_test_run_root)
@@ -153,7 +184,22 @@ def pytest_runtest_logreport(report):
         })
 
 
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = (yield).get_result()
+    if report.failed:
+        path = item.funcargs.get("tmp_path")
+        if isinstance(path, Path):
+            folder = safe_path(path)
+            if _TEST_BASETEMP_ROOT and folder != _TEST_BASETEMP_ROOT and folder.is_relative_to(_TEST_BASETEMP_ROOT):
+                _FAILED_ROOTS.add(folder)
+                return
+        _UNKNOWN_FAILURES.add(item.nodeid)
+
+
 def pytest_sessionfinish(session, exitstatus):
+    global _RUN_PASSED
+    _RUN_PASSED = exitstatus == 0
     evidence = run_path(_TEST_BASE_ROOT, "_evidence", _TASK_ID, _RUN_ID)
     evidence.mkdir(parents=True, exist_ok=True)
     result = {
@@ -162,6 +208,7 @@ def pytest_sessionfinish(session, exitstatus):
         "status": {0: "PASS", 1: "FAIL", 5: "NOT RUN"}.get(exitstatus, "PARTIAL"),
         "selection": list(session.config.invocation_params.args),
         "failures": _FAILED_REPORTS,
+        "failed_items_without_attributed_files": sorted(_UNKNOWN_FAILURES),
         "owned": True,
         "reproducible": True,
         "release_candidate": False,

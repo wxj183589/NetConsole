@@ -24,6 +24,16 @@
 
 历史索引位于 Workspace 的 `test-data/NetConsole/domain-evidence-01a2524b/native-1920.json` 与 `native-2560.json`。本轮确认索引引用的 14 个截图文件均存在。两组索引首项分别记录原生窗口 1920×1080、2560×1440 和内容区 1904×1072、2544×1432。历史范围和场景见 [无线管理与设计验收](./WIRELESS_1_5_24_ELECTRON_HCL_ACCEPTANCE.md) 与 [领域拆分验收](./DOMAIN_REFACTOR_ACCEPTANCE.md)。
 
+## 只读替代路径
+
+| 路径 | 本机证据 |
+| --- | --- |
+| 现有 VSS 快照 | `vssadmin list shadows /for=D:` 返回需要提升管理员权限，`Win32_ShadowCopy` 的 CIM 查询初始化失败。现有快照可用性未能确认。即使能读取快照，现有启动链仍需可写的业务数据库。 |
+| 写时复制 | `Get-Volume -DriveLetter D` 确认 D 盘为 NTFS。当前项目和主机未找到已配置的写时复制候选入口。当前剩余约 71.2 GB，占卷容量约 10.7%。 |
+| 受限进程与隔离输出 | `NETCONSOLE_RUNTIME_ROOT` 可隔离运行目录和日志。正式局点数据库和配置文件仍由 `data_root` 解析。项目内未找到为 Backend 和 Electron 子进程提供已验证只读令牌的入口。仅拒绝写入还可能让必经的初始化或恢复失败。 |
+
+本轮保持正式启动和小型正式 UI 验收为 `NOT RUN`。
+
 `PRODUCTION_DATA_MODIFIED=0`
 
 `DATABASES_REMOVED=0`

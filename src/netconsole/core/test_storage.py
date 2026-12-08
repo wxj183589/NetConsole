@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import hashlib
 import re
 import shutil
 import stat
@@ -127,6 +128,8 @@ def check_space(
 def safe_path(path: Path) -> Path:
     """Reject links and junctions before resolving an output path."""
     path = path.absolute()
+    if ".." in path.parts:
+        raise ValueError(f"Parent traversal in test output path: {path}")
     for component in (path, *path.parents):
         try:
             info = component.lstat()
@@ -146,7 +149,34 @@ def run_path(base: Path, section: str, task_id: str, run_id: str) -> Path:
     return safe_path(base / section / task_id / run_id)
 
 
-def inventory_owned_tree(root: Path, *, list_symlinks: bool = False) -> list[dict[str, int | str]]:
+def _allocated_bytes(fd: int, info: os.stat_result) -> int:
+    if os.name != "nt":
+        return info.st_blocks * 512
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class FileStandardInfo(ctypes.Structure):
+        _fields_ = [
+            ("allocation", ctypes.c_longlong),
+            ("end_of_file", ctypes.c_longlong),
+            ("links", wintypes.DWORD),
+            ("delete_pending", ctypes.c_ubyte),
+            ("directory", ctypes.c_ubyte),
+        ]
+
+    query = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandleEx
+    query.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    query.restype = wintypes.BOOL
+    result = FileStandardInfo()
+    if not query(msvcrt.get_osfhandle(fd), 1, ctypes.byref(result), ctypes.sizeof(result)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return result.allocation
+
+
+def inventory_owned_tree(
+    root: Path, *, list_symlinks: bool = False, manifest: bool = False,
+) -> list[dict[str, int | str]]:
     """List regular, individually owned files without following aliases."""
     if not root.exists():
         return []
@@ -154,17 +184,119 @@ def inventory_owned_tree(root: Path, *, list_symlinks: bool = False) -> list[dic
     for path in sorted(root.iterdir()):
         info = path.lstat()
         if list_symlinks and stat.S_ISLNK(info.st_mode):
-            files.append({"path": str(path), "bytes": 0, "type": "symlink"})
+            files.append({"path": str(path), "bytes": 0, "type": "symlink", "allocated_bytes": 0,
+                          "device": info.st_dev, "inode": info.st_ino})
             continue
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             raise ValueError(f"Reparse point in test output: {path}")
         if stat.S_ISDIR(info.st_mode):
-            files.extend(inventory_owned_tree(path, list_symlinks=list_symlinks))
+            files.extend(inventory_owned_tree(path, list_symlinks=list_symlinks, manifest=manifest))
+            if manifest:
+                files.append({"path": str(path), "bytes": 0, "type": "directory",
+                              "device": info.st_dev, "inode": info.st_ino})
         elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-            files.append({"path": str(path), "bytes": info.st_size})
+            entry = {"path": str(path), "bytes": info.st_size}
+            if manifest:
+                with path.open("rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if not os.path.samestat(info, opened) or opened.st_nlink != 1:
+                        raise ValueError(f"Test output changed while opening: {path}")
+                    is_sqlite = stream.read(16) == b"SQLite format 3\x00"
+                    stream.seek(0)
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    after = os.fstat(stream.fileno())
+                    allocated_bytes = _allocated_bytes(stream.fileno(), after)
+                if (after.st_size, after.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+                    raise ValueError(f"Test output changed while hashing: {path}")
+                entry.update({"sha256": digest, "device": info.st_dev, "inode": info.st_ino,
+                              "allocated_bytes": allocated_bytes,
+                              "modified_ns": info.st_mtime_ns,
+                              "type": "sqlite" if is_sqlite else "file"})
+            files.append(entry)
         else:
             raise ValueError(f"Test output is not an individually owned file: {path}")
     return files
+
+
+def remove_manifest_entry(root: Path, entry: dict[str, int | str]) -> None:
+    path = Path(str(entry["path"]))
+    root = safe_path(root)
+    parent = safe_path(path.parent)
+    if path == root or (parent != root and not parent.is_relative_to(root)):
+        raise ValueError(f"Cleanup entry escaped run root: {path}")
+    info = path.lstat()
+    if (info.st_dev, info.st_ino) != (entry["device"], entry["inode"]):
+        raise ValueError(f"Cleanup entry identity changed: {path}")
+    kind = entry["type"]
+    if kind == "symlink" and stat.S_ISLNK(info.st_mode):
+        path.unlink()
+        return
+    safe_path(path)
+    if kind == "directory" and stat.S_ISDIR(info.st_mode):
+        path.rmdir()
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (
+        info.st_size, info.st_mtime_ns
+    ) != (entry["bytes"], entry["modified_ns"]):
+        raise ValueError(f"Cleanup file changed after inventory: {path}")
+    if not info.st_mode & stat.S_IWRITE:
+        path.chmod(stat.S_IWRITE)
+    path.unlink()
+
+
+def probe_cleanup_entry(path: Path, *, directory: bool = False) -> None:
+    """On Windows ask the kernel to reject any conflicting live handle."""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    flags = 0x00200000 | (0x02000000 if directory else 0)
+    handle = create_file(str(safe_path(path)), 0x80000000, 0, None, 3, flags, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    kernel.CloseHandle(handle)
+
+
+def active_sqlite_paths(
+    entries: list[dict[str, int | str]], *, successful_owned_root: Path | None = None,
+) -> set[Path]:
+    """Preserve entire SQLite groups when sidecars indicate an active writer."""
+    paths = {Path(str(entry["path"])): entry for entry in entries}
+    suffixes = ("-wal", "-shm", "-journal")
+    active = set()
+    for path, entry in paths.items():
+        suffix = next((suffix for suffix in suffixes if path.name.endswith(suffix)), None)
+        has_active_sidecar = suffix and entry["bytes"]
+        unverified_sqlite = os.name != "nt" and entry["type"] == "sqlite"
+        if has_active_sidecar or unverified_sqlite:
+            database = path.with_name(path.name.removesuffix(suffix)) if suffix else path
+            group = {database, *(database.with_name(database.name + part) for part in suffixes)}
+            members = group & paths.keys()
+            if (
+                os.name == "nt"
+                and successful_owned_root is not None
+                and database in members
+                and paths[database]["type"] == "sqlite"
+                and all(member.is_relative_to(successful_owned_root) for member in members)
+                and all(paths[member]["type"] in {"file", "sqlite"} for member in members)
+            ):
+                try:
+                    for member in sorted(members):
+                        probe_cleanup_entry(member)
+                except OSError:
+                    active.update(members)
+                continue
+            active.update(members)
+    return active
 
 
 def retention_candidates(records: list[dict], *, now: datetime | None = None) -> list[str]:

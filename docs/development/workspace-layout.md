@@ -74,6 +74,15 @@ Electron 测试 Profile 使用隔离运行根。截图和性能证据放在测�
 | 共享样本 | `test-data\fixtures\`、`test-data\mesh\`、`test-data\device\`、`test-data\integration\` |
 | 自动化测试隔离运行根 | `test-data\NetConsole\_runs\<task-id>\<run-id>\`。主仓库及 `worktrees\<task-id>` 中的受管理 Git worktree 共用此 Workspace 容器，CI 使用检出目录旁的隔离容器 |
 | 历史测试证据 | `test-data\historical\` 及既有旧式运行目录，按原位置保留 |
+| 仓库内可再生构建输出 | `NetConsole\dist\`；Renderer、Electron、PyInstaller、日志和 smoke 构建链的普通输出固定在这里 |
+| 正式发布制品 | `release\<version>\` |
+| Workspace 级临时构建/暂存 | `temp\build\<task-id>\`；仅用于仓库外 staging 或明确任务隔离，不复制仓库 `dist\` 的普通输出 |
+| 安装器验收临时目录 | `temp\installer-test\<task-id>\` |
+| 临时分析 | `temp\analysis\<task-id>\` |
+| 构建日志 | `reports\build\<task-id>\` |
+| 诊断报告 | `reports\diagnostic\<task-id>\` |
+| 测试报告 | `reports\tests\<task-id>\` |
+| 维护报告 | `reports\maintenance\<task-id>\` |
 
 ### NetConsole 测试数据与空间预算
 
@@ -88,15 +97,25 @@ Electron 测试 Profile 使用隔离运行根。截图和性能证据放在测�
 同一任务沿用稳定 task ID，每次独立运行用唯一 run ID。写入前复用已经校验的 fixture 和仍有效的任务候选。SQLite、WAL、可写 fixture 和测试产物均禁止使用可写硬链接。运行入口须在写入前核对目标卷与路径归属，并估算候选、WAL、临时文件及已有保留产物的峰值占用。单个完整候选最多 25 GB，临时数据最多 10 GB，合计最多 35 GB。目标卷剩余不足 80 GB 或容量的 15% 时禁止大型全量创建与演练，可继续运行小型查询和单测。预计超限时，按数据库或阶段分段执行并核对每段预算。
 
 每类运行保留最近两次成功与最近两次失败或部分成功记录，另保留发布候选和最终证据。已保留运行满七天且可复现、来源确认为本任务、无活动引用和唯一证据时，才能进入回收复核。回收前输出逐文件清单，回收后记录文件与字节统计。历史目录、其他 Agent 产物、正式数据和用途不明的内容只进入盘点。pytest 当轮独占、可复现的临时目录在运行结束后清点并清理，结果和统计写入对应的 `_evidence`。
-| 仓库内可再生构建输出 | `NetConsole\dist\`；Renderer、Electron、PyInstaller、日志和 smoke 构建链的普通输出固定在这里 |
-| 正式发布制品 | `release\<version>\` |
-| Workspace 级临时构建/暂存 | `temp\build\<task-id>\`；仅用于仓库外 staging 或明确任务隔离，不复制仓库 `dist\` 的普通输出 |
-| 安装器验收临时目录 | `temp\installer-test\<task-id>\` |
-| 临时分析 | `temp\analysis\<task-id>\` |
-| 构建日志 | `reports\build\<task-id>\` |
-| 诊断报告 | `reports\diagnostic\<task-id>\` |
-| 测试报告 | `reports\tests\<task-id>\` |
-| 维护报告 | `reports\maintenance\<task-id>\` |
+
+#### 各任务的创建与收尾记录
+
+开始开发、解析、迁移、布点、Electron 验收或发布前，检查已有 SQLite 基线、Golden 原文和验收环境。在任务记录写明实际复用了什么。确需新增隔离数据时，先登记无法复用的原因、来源、预计峰值、保留期限、清理入口。单元测试优先用 Mock 或内存库，集成测试在事务或显式复原后共享隔离库，性能样本按需生成。两档 Electron 分辨率串行复用同一环境。
+
+收尾按扫描、分类、预检、执行、复核进行。扫描记录路径、时间、大小、SHA-256 和任务归属。分别登记长期保留、可复用、可清理、待确认。先关闭任务启动的进程、Electron 和 SQLite 连接，再检查句柄、重解析点、WAL 状态、活动引用和独立回滚职责。数据库、附件和 ZIP 的散列以及 ZIP 成员证据只用于判重。运行中的 WAL/SHM 随所属数据库保护。逐项删除已验收、失效、可再生且属于本任务的临时文件。失败时保留最小复现输入与错误记录，部分完成时保留重做未完成步骤所需的输入。
+
+复核正式库完整性、Golden 原文和基线可读性、验收报告及截图、Git 删除清单和实际释放空间。保留发布制品、正式备份、未确认归属的文件和唯一原始证据。AP 正式区间任务在对账、双分辨率验收和最小回归样本保存后，按同一流程核查当轮及历史产物。
+
+| 每项交付须记录 | 计量口径 |
+| --- | --- |
+| 新增测试数据、是否复用 | 新建数据的 GB 数、复用的环境或样本 |
+| 新建临时数据库 | 数量及字节，内存库与磁盘库分别记录 |
+| 清理临时目录、重复文件 | 成功删除的数量，另列保留原因 |
+| 实际释放空间 | 已删除文件分配字节与卷可用量变化分别记录，注明并行写入 |
+| 长期保留数据 | 本任务留下的证据容量、位置和用途 |
+| 正式数据、正式备份修改 | 分别列出数量、范围及收据 |
+
+GB 按十进制换算，GiB 按二进制换算。历史记录缺乏实测时写明未计量，并注明能核验的部分。
 
 已有 `temp\git-pack-quarantine\` 属于历史维护隔离容器，保持现状；新临时任务不得以此作为普通输出目录。
 
