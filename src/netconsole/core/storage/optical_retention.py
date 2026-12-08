@@ -141,6 +141,8 @@ def build_optical_projection(
     if not has_measurement and not has_module_metadata and status not in OPTICAL_ISSUE_STATUSES:
         return None
     collected_at = _text(_first(row, "collected_at", "optical_collected_at", "updated_at")) or now
+    if normalized_side == "SWITCH":
+        collected_at = _text(row.get("switch_collected_at") or row.get("switch_optical_updated_at"))
     rx_dbm = _number_text(rx_value)
     tx_dbm = _number_text(tx_value)
     state_json = _state_json(rx_dbm, tx_dbm, status)
@@ -241,6 +243,7 @@ def verified_endpoint_reading(row: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         payload = {}
     result = dict(row)
+    result["collected_at"] = _text(payload.get("switch_collected_at") or payload.get("switch_optical_updated_at"))
     for measurement in ("rx", "tx"):
         explicit = _first(payload, f"switch_{measurement}_power", f"neighbor_{measurement}_power")
         if explicit == "" and result.get(f"{measurement}_dbm") not in (None, ""):

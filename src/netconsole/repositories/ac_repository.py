@@ -1960,7 +1960,11 @@ class AcRepository:
                 payload["source"] = payload.get("source") or "ap_optical_diag"
                 payload["collected_at"] = payload.get("collected_at") or now
                 payload["updated_at"] = payload.get("updated_at") or now
-                current_payloads.append(payload)
+                current_payloads.append({
+                    **payload,
+                    "switch_collected_at": row.get("switch_collected_at"),
+                    "switch_device_id": row.get("switch_device_id"),
+                })
                 key = _fit_ap_optical_merge_key(payload)
                 current = merged.get(key) if key else None
                 if current is not None and _fit_ap_optical_prefer_score(current)[0] > _fit_ap_optical_prefer_score(payload)[0]:

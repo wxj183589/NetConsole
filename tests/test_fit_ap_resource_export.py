@@ -82,6 +82,9 @@ def test_fit_ap_resource_export_keeps_one_ap_per_row_and_radio_details(tmp_path:
         "GigabitEthernet1/0/2",
         "GigabitEthernet1/0/3",
     ]
+    online_row = next(row for row in range(2, ap_sheet.max_row + 1) if ap_sheet.cell(row, headers["AP名称"]).value == "AP-Online")
+    assert ap_sheet.cell(online_row, headers["AP侧接收光功率（dBm）"]).value == "-10"
+    assert ap_sheet.cell(online_row, headers["交换机侧接收光功率（dBm）"]).value == "-40"
     assert ap_sheet.cell(2, headers["AP IP"]).number_format == "@"
     assert ap_sheet.cell(2, headers["AP MAC"]).number_format == "@"
     assert ap_sheet.cell(2, headers["AC软件版本"]).number_format == "@"

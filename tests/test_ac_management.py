@@ -2737,8 +2737,9 @@ def test_fit_ap_link_view_model_maps_legacy_fields_to_current_fields():
     assert resolved["neighbor_device_name"] == "04-横溪站"
     assert resolved["lldp_source"] == "legacy_compat"
     assert resolved["lldp_match_status"] == "matched"
-    assert resolved["optical_rx_power"] == "-7.55"
-    assert resolved["optical_match_status"] == "matched"
+    assert resolved["neighbor_rx_power"] == "-7.55"
+    assert resolved["optical_rx_power"] == ""
+    assert resolved["optical_match_status"] == "unknown"
 
 
 def test_h3c_ac_collect_service_uses_mock_netmiko(monkeypatch, tmp_path):

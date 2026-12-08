@@ -18,7 +18,7 @@ describe('rail AP optical endpoints', () => {
       ap: { id: 'ap-1', name: 'AP 1' },
       optical: {
         rx_power: '', ap_rx_status: 'no_data', ap_collected_at: '',
-        switch_rx_power: '-18.5', switch_collected_at: '2026-12-08 13:00',
+        switch_rx_power: '-18.5', switch_collected_at: source === 'neighbor_rx_power' ? '' : '2026-12-08 13:00',
         switch_rx_source: source, switch_rx_status: 'normal', source_switch: 'Switch 1', source_interface: 'GE1/0/1',
       },
     })

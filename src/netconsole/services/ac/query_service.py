@@ -1511,7 +1511,7 @@ class AcManagementQueryService:
             switch_status = compute_switch_status(switch_rx_power=row.get("neighbor_rx_power"))
             switch_rx = str(row["neighbor_rx_power"])
             switch_source = "neighbor_rx_power"
-            switch_time = row.get("collected_at") or row.get("updated_at")
+            switch_time = row.get("switch_optical_updated_at") or ""
         else:
             switch_status = "unknown"
             switch_rx = ""
@@ -1648,9 +1648,11 @@ class AcManagementQueryService:
     ) -> str:
         if classify_optical_health(raw_status) == "no_data":
             return "unknown"
-        timestamps = [ap_row.get("updated_at"), ap_row.get("collected_at")]
+        timestamps = []
+        if raw_status == ap_status or raw_status != switch_status:
+            timestamps.append(ap_row.get("collected_at") or ap_row.get("updated_at"))
         if raw_status == switch_status:
-            timestamps.extend((module.get("updated_at"), module.get("collected_at")))
+            timestamps.append(module.get("collected_at") or ap_row.get("switch_optical_updated_at"))
         return classify_optical_freshness(*timestamps, now=self._now())
 
     def _now(self) -> datetime:

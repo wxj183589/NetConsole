@@ -110,8 +110,8 @@ def resolve_fit_ap_link_info(row: dict[str, object | None]) -> dict[str, object 
     neighbor_mac = _first_value(data, ("lldp_neighbor_mac", "neighbor_mac"))
     neighbor_interface = _first_value(data, ("lldp_neighbor_interface", "neighbor_port", "neighbor_interface", "lldp_neighbor_port"))
     optical_interface = _first_value(data, ("optical_interface", "interface_name"))
-    optical_rx_power = _first_value(data, ("optical_rx_power", "neighbor_rx_power", "rx_power", "neighbor_receive_power"))
-    optical_tx_power = _first_value(data, ("optical_tx_power", "tx_power", "neighbor_tx_power", "neighbor_transmit_power"))
+    optical_rx_power = _first_value(data, ("rx_power", "optical_rx_power"))
+    optical_tx_power = _first_value(data, ("tx_power", "optical_tx_power"))
 
     lldp_source = _resolve_lldp_source(data)
     data.update(
@@ -194,7 +194,7 @@ def merge_lldp_payload(existing: dict[str, object | None], incoming: dict[str, o
 def resolve_optical_match_status(lldp: dict[str, object | None], optical: dict[str, object | None]) -> str:
     lldp_key = normalize_interface_key(lldp.get("lldp_local_interface") or lldp.get("interface_name"))
     optical_key = normalize_interface_key(optical.get("optical_interface") or optical.get("interface_name"))
-    rx_power = _first_value(optical, ("optical_rx_power", "neighbor_rx_power", "rx_power", "neighbor_receive_power"))
+    rx_power = _first_value(optical, ("rx_power", "optical_rx_power"))
     if not _has_value(rx_power):
         return "unknown"
     if lldp_key and optical_key:
@@ -207,8 +207,8 @@ def optical_payload_from_row(row: dict[str, object | None]) -> dict[str, object 
     result = {
         "optical_interface": display_interface_name(interface),
         "optical_interface_normalized": normalize_interface_key(interface),
-        "optical_rx_power": _first_value(row, ("optical_rx_power", "neighbor_rx_power", "rx_power", "neighbor_receive_power")),
-        "optical_tx_power": _first_value(row, ("optical_tx_power", "tx_power", "neighbor_tx_power", "neighbor_transmit_power")),
+        "optical_rx_power": _first_value(row, ("rx_power", "optical_rx_power")),
+        "optical_tx_power": _first_value(row, ("tx_power", "optical_tx_power")),
         "optical_collected_at": row.get("collected_at"),
     }
     result["optical_match_status"] = row.get("link_match_status") or row.get("optical_match_status") or resolve_optical_match_status(row, result)

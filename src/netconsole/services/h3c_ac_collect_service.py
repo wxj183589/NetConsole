@@ -2701,7 +2701,10 @@ def _collect_single_fit_ap_optical(
         if _is_invalid_lldp_neighbor(parsed.get("neighbor_device_name")):
             parsed["neighbor_device_name"] = None
         neighbor_optical = find_neighbor_optical_module(site_name, match.device_uuid, str(parsed.get("neighbor_interface") or ""), paths=paths)
-        parsed["neighbor_rx_power"] = str(neighbor_optical.get("rx_power")) if neighbor_optical and neighbor_optical.get("rx_power") else None
+        if neighbor_optical and neighbor_optical.get("rx_power") not in (None, ""):
+            parsed["neighbor_rx_power"] = str(neighbor_optical["rx_power"])
+            parsed["switch_collected_at"] = neighbor_optical.get("collected_at")
+            parsed["switch_device_id"] = match.device_uuid
         # optical_alarm_status is no longer stored — computed real-time by optical_severity_engine
         success = any(parsed.values()) and all(result.success for result in command_results)
         status = "success" if success else "failed"

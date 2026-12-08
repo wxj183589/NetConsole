@@ -126,7 +126,7 @@ def test_endpoint_readings_remain_independent_after_restart(tmp_path) -> None:
     first = _optical_row("ap-1", "-9", t1)
     repository.replace_fit_ap_optical("ac-1", [first])
     assert [row["side"] for row in repository.list_optical_current("ap-1")] == ["AP"]
-    repository.replace_fit_ap_optical("ac-1", [{**first, "neighbor_rx_power": "-18"}])
+    repository.replace_fit_ap_optical("ac-1", [{**first, "neighbor_rx_power": "-18", "switch_collected_at": "2026-12-01T11:59:00"}])
     repository.replace_fit_ap_optical("ac-1", [_optical_row("ap-1", "-7", t2)])
     repository.list_optical_current("ap-1")
     failed_at = "2026-12-01T12:02:00"
@@ -138,7 +138,7 @@ def test_endpoint_readings_remain_independent_after_restart(tmp_path) -> None:
     assert attempt is not None
     assert (attempt["status"], attempt["collected_at"], attempt["rx_power"]) == ("timeout", failed_at, "-7")
     rows = {r["side"]: (r["rx_dbm"], r["collected_at"]) for r in reopened.list_optical_current("ap-1")}
-    assert rows == {"AP": ("-7", t2), "SWITCH": ("-18", t1)}
+    assert rows == {"AP": ("-7", t2), "SWITCH": ("-18", "2026-12-01T11:59:00")}
 
 def test_optical_projection_uses_committed_revision_across_repository_instances(tmp_path, monkeypatch) -> None:
     db = Database(tmp_path / "devices.db")
