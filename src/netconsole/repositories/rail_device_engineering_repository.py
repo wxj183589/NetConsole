@@ -17,15 +17,24 @@ def save_device_engineering(
     project_phase: str | None = None,
 ) -> None:
     """Persist only explicitly supplied engineering values in the caller transaction."""
-    row = conn.execute(
-        "SELECT station_id, station, project_phase FROM devices WHERE device_uuid=?",
+    authority = conn.execute(
+        "SELECT station_id, station_name, project_phase FROM rail_device_engineering WHERE device_uuid=?",
         (device_uuid,),
     ).fetchone()
+    row = authority
+    if row is None:
+        columns = {column[1] for column in conn.execute("PRAGMA table_info(devices)")}
+        projection = (
+            "station_id, station AS station_name, project_phase"
+            if {"station_id", "station", "project_phase"} <= columns
+            else "'' AS station_id, '' AS station_name, 'unspecified' AS project_phase"
+        )
+        row = conn.execute(f"SELECT {projection} FROM devices WHERE device_uuid=?", (device_uuid,)).fetchone()
     if row is None:
         raise ValueError("DEVICE_REFERENCE_MISSING")
     before = {
         "station_id": str(row["station_id"] or ""),
-        "station_name": str(row["station"] or ""),
+        "station_name": str(row["station_name"] or ""),
         "project_phase": str(row["project_phase"] or "unspecified"),
     }
     after = dict(before)
@@ -48,9 +57,7 @@ def save_device_engineering(
         if project_phase not in {"phase_1", "phase_2", "phase_3", "other", "unspecified"}:
             raise ValueError("PROJECT_PHASE_INVALID")
         after["project_phase"] = project_phase
-    if before == after and conn.execute(
-        "SELECT 1 FROM rail_device_engineering WHERE device_uuid=?", (device_uuid,)
-    ).fetchone():
+    if before == after and authority is not None:
         return
     now = datetime.now(timezone.utc).isoformat()
     conn.execute(

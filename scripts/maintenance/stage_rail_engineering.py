@@ -201,6 +201,8 @@ def retire_ap_metadata(target: Path) -> None:
             raise ValueError("legacy AP engineering row does not have a rail authority")
         conn.execute("DROP VIEW IF EXISTS rail_ap_engineering_read")
         conn.execute("DROP TABLE ac_fit_ap_metadata")
+        conn.execute("""INSERT INTO schema_metadata(key, value, created_at, updated_at)
+            VALUES ('legacy_ap_metadata_retired', '1', datetime('now'), datetime('now'))""")
         if conn.execute("PRAGMA integrity_check").fetchone() != ("ok",) or conn.execute("PRAGMA foreign_key_check").fetchone():
             raise ValueError("AP metadata retirement integrity check failed")
 

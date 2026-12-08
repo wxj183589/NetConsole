@@ -65,6 +65,10 @@ def test_staging_already_migrated_database_preserves_ap_metadata(tmp_path):
         columns = {row[1] for row in conn.execute("PRAGMA table_info(ac_fit_ap_resources)")}
         assert "site" in columns
         assert columns.isdisjoint({"mileage", "location_note", "direction"})
+    with closing(Database(second).connect()) as conn:
+        scripts = Database(second)._schema_scripts_for_existing_database(conn)
+        assert all("CREATE TABLE IF NOT EXISTS ac_fit_ap_metadata" not in script for script in scripts)
+        assert all(" ON ac_fit_ap_metadata" not in script for script in scripts)
 
 
 def test_existing_authority_wins_and_null_legacy_station_is_preserved(tmp_path):

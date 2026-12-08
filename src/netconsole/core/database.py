@@ -381,7 +381,7 @@ END;
 """
 
 
-def _trackside_ap_revision_schema() -> str:
+def _trackside_ap_revision_schema(*, include_legacy_ap_metadata: bool = True) -> str:
     """Maintain cheap semantic counters for Trackside AP snapshots.
 
     Snapshot reads must not fingerprint every fact row.  These triggers keep
@@ -434,6 +434,8 @@ def _trackside_ap_revision_schema() -> str:
             "strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));"
         )
         for table in tables:
+            if table == "ac_fit_ap_metadata" and not include_legacy_ap_metadata:
+                continue
             for operation in ("INSERT", "UPDATE", "DELETE"):
                 suffix = operation.casefold()
                 statements.append(
@@ -2275,7 +2277,7 @@ CREATE TABLE IF NOT EXISTS ap_resource_snapshots (
 """
 
 
-def _ap_identity_source_revision_schema() -> str:
+def _ap_identity_source_revision_schema(*, include_legacy_ap_metadata: bool = True) -> str:
     tables = (
         "ap_extension_points",
         "ac_fit_ap_resources",
@@ -2298,6 +2300,8 @@ VALUES ('current', 0, '');
 """
     ]
     for table in tables:
+        if table == "ac_fit_ap_metadata" and not include_legacy_ap_metadata:
+            continue
         safe_name = table.replace("_", "")
         for action in ("INSERT", "UPDATE", "DELETE"):
             statements.append(
@@ -2766,7 +2770,8 @@ class Database:
                     _execute_sql_script_in_transaction(conn, schema_script)
                 stage = "additive_updates"
                 self._apply_additive_schema_updates(conn)
-                conn.execute(RAIL_AP_ENGINEERING_READ_VIEW)
+                if self._table_exists(conn, "ac_fit_ap_metadata"):
+                    conn.execute(RAIL_AP_ENGINEERING_READ_VIEW)
                 stage = "fit_ap_entity_resource_scope_migration"
                 self._apply_fit_ap_serial_unique_migration(conn)
                 stage = "ap_identity_radio_evidence_backfill"
@@ -2896,13 +2901,17 @@ class Database:
     def _schema_scripts_for_existing_database(self, conn: sqlite3.Connection) -> tuple[str, ...]:
         if not self._table_exists(conn, "schema_metadata"):
             raise DatabaseSchemaMismatchError(self._schema_mismatch_message())
+        retired_ap_metadata = conn.execute(
+            "SELECT 1 FROM schema_metadata WHERE key='legacy_ap_metadata_retired' AND value='1'"
+        ).fetchone() is not None
         if (
             self._schema_version(conn) == CURRENT_SCHEMA_VERSION
             and not self._requires_device_address_migration(conn)
         ):
-            return self._all_schema_scripts()
+            return self._all_schema_scripts(include_legacy_ap_metadata=not retired_ap_metadata)
         self._assert_additive_update_safe(conn)
         return self._all_schema_scripts(
+            include_legacy_ap_metadata=not retired_ap_metadata,
             include_device_address_index=not self._requires_device_address_migration(
                 conn
             )
@@ -5169,7 +5178,7 @@ class Database:
 
     @staticmethod
     def _all_schema_scripts(
-        *, include_device_address_index: bool = True
+        *, include_device_address_index: bool = True, include_legacy_ap_metadata: bool = True
     ) -> tuple[str, ...]:
         scripts = [
             SCHEMA_METADATA_SCHEMA,
@@ -5191,7 +5200,6 @@ class Database:
             DEVICE_OPTICAL_BOUNDED_SCHEMA,
             AC_AP_SUMMARY_SCHEMA,
             AC_FIT_AP_RESOURCES_SCHEMA,
-            AC_FIT_AP_METADATA_SCHEMA,
             AC_FIT_AP_DETAILS_SCHEMA,
             AC_FIT_AP_RADIO_DETAILS_SCHEMA,
             AP_EXTENSION_POINTS_SCHEMA,
@@ -5224,10 +5232,12 @@ class Database:
             AC_FIT_AP_RADIO_HISTORY_SCHEMA,
             FIT_AP_RADIO_BOUNDED_SCHEMA,
             CONFIG_SNAPSHOTS_SCHEMA,
-            _ap_identity_source_revision_schema(),
+            _ap_identity_source_revision_schema(include_legacy_ap_metadata=include_legacy_ap_metadata),
             BASE_DATA_REVISION_SCHEMA,
-            _trackside_ap_revision_schema(),
+            _trackside_ap_revision_schema(include_legacy_ap_metadata=include_legacy_ap_metadata),
         ]
+        if include_legacy_ap_metadata:
+            scripts.insert(scripts.index(AC_FIT_AP_RESOURCES_SCHEMA) + 1, AC_FIT_AP_METADATA_SCHEMA)
         if include_device_address_index:
             scripts.insert(2, DEVICE_PRIMARY_ADDRESS_INDEX_SCHEMA)
         return tuple(scripts)
