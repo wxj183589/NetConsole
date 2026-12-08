@@ -28,3 +28,7 @@
 | `task01-parser/offline-regression-fixed-01` | 531 通过 | 回收 2,174 个文件，实际分配字节 240,720,592。 |
 
 运行命令的测试模块、结果和失败回溯记录在 Workspace 的 `test-data/NetConsole/_evidence/task01-parser/<run>/result.json`，每次运行的文件清单及回收统计见同目录 `run-cleanup.json`。本轮现场网络写操作和正式数据写入均为 0。
+
+### 真实离线样本复查
+
+在仓库采集夹具及杭州 10 迁移候选明确的轨旁 AP 和配置中心采集目录中，未定位到可绑定预期结果的 Comware V5 原始版本输出。仓库夹具中也未定位到同一 AC 主备部署的成对切换原文或多型号 SNMP sysObjectID 原始响应。现有 531 项回归里的命令配置、AC 部署校验和模拟 SNMP 传输打包保留为离线覆盖。上述三个真实输入场景维持待验证。

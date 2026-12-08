@@ -19,3 +19,18 @@
 本轮重新计算正式与旧备份的事件 UUID 差集，复核两条既有事务补入已生效。旧备份主库 SHA-256 `ec9cf924e3abbf971ff4da96b4950447625377f2b1a0a2a3345c3d4e0818e563` 与事务收据一致。差集剩 35 条，10 条仍为 OPEN，24 条已恢复但来源缺精确交换机端口证据，1 条已恢复 AP 事件窗口重叠。清单含每条 UUID、原状态、首次和末次异常侧及时间、恢复时间与保留原因。清单位于 Workspace 的 `reports/maintenance/v124-hz10-ap-events-1aeea699/remaining-events-readback.json`，SHA-256 为 `05299458a0c6b746a4f0cd7951f6fcd76d56af6c217ed4857ac818e6b5846974`。[既有事务与隔离回灌](DOMAIN_RECOVERY_P0_P4.md#p3-光衰与-excel)
 
 本次复核业务写入及重新导入均为 0。
+
+
+## 2026-12-09 安装版隔离切换与重启
+
+安装版 1.5.24.0 使用杭州双站主库切片，总计 907,251,712 字节，另有注册表和站点元数据。初次只传入环境局点提示时，双站根以 ACTIVE_SITE_AMBIGUOUS 拒绝启动。复用候选已验证的 application.json 后，安装版 PID 64424 启动实际活动站 hzl10，通过数据管理页的切换与确认控件完成 hzl10 → hzdt-09 → hzl10。每次均核对 API 活动站与隔离根，随后正常关闭。独立启动 PID 63964 无显式局点提示，Backend、Renderer 和托盘均读回 hzl10，收到后端关闭确认，退出码为 0。
+
+启动、双向切换与重启记为 PASS（双站隔离主库）。未复制附件、侧库或完整业务根。正式根窗口、双分辨率操作与真实采集仍按上表范围验收。收据位于 Workspace 的 test-data/NetConsole/_evidence/domain-recovery-1524/hangzhou-install-slice/installed-switch-restart-receipt.json，SHA-256 为 1ddb6ee3bc1f151231a3e741be3055b021e60dad9d3ac5e03dc5ac3530963746。
+
+## 39 台旧设备接口归属复查
+
+正式、升级前备份与开发的杭州 10 站级主库采用 SQLite 不可变只读连接。逐个旧 UUID 对照设备档案、设备采集 Current 和 History 中的精确设备 MAC 与序列号，并复核开发库是否保留该 UUID。39 台旧设备均有可比硬件标识，但在 76 台当前正式设备中硬件标识精确命中为 0。273 条旧接口均保留待核验。逐 UUID 的接口数、来源与匹配结果保存于 Workspace `test-data/NetConsole/_evidence/domain-recovery-1524/hzl10-old-interface-identity/identity.json`。
+
+## 正式安装态复核
+
+正式安装版 1.5.24.0 已切换至本站并完成设备读回。验收后恢复原活动站 hzdt-09，正常退出。进程及重启覆盖范围见 Workspace 收据 `test-data/NetConsole/_runs/domain-recovery-1524/formal-installed-five-sites.json`，SHA-256 为 `c4f4cda0fcb969b5f8fbaa85f5e9504802a51e04ef42e219cdf080cad0a935bc`。

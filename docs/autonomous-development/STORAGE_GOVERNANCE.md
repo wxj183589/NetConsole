@@ -126,3 +126,27 @@ DATABASES_REMOVED=0
 | 正式备份修改 | 0。两份正式事务回滚备份的 SHA-256 与收据一致 |
 
 存储治理后再次只读检查正式根的 173 个 SQLite 文件，全部完整性通过、外键违规 0。测试数据初检 285.695 GiB，超出 35 GB 预算。治理期间新增完整候选 0 个，六处专项中仍保有 1 个明确登记的九局点最终候选。其他回滚和 staging 按各自恢复职责分别保留。
+
+## 绍兴 1 隔离演练回收
+
+完成安装启动及注册回滚核验后，按逐文件 SHA-256 清单与 Windows 独占句柄预检回收本轮两处隔离根。保留 `sxl1-final`、`sxl1-stage` 的安装与注册回滚证据、`sxl1-hardening-check` 的清单与 Registry 收据，以及原始备份。
+
+| 隔离根 | 回收文件 | 逻辑字节 | 实际分配字节 |
+| --- | ---: | ---: | ---: |
+| `sxl1-hardening-root` | 37 | 31,548,706 | 31,601,824 |
+| `sxl1-isolated` | 72 | 32,020,544 | 32,084,368 |
+| 合计 | 109 | 63,569,250 | 63,686,192 |
+
+D 盘可用容量实测由 70,131,027,968 增至 70,194,659,328 字节。逐文件清单与前后指标见 Workspace `test-data/NetConsole/_evidence/domain-recovery-1524/sxl1-rehearsal-cleanup/receipt.json`。
+
+## 杭州安装切片与绍兴重定位演练回收
+
+杭州双局点安装切片与绍兴路径重定位副本分别核对 SHA-256、任务归属和 Windows 独占句柄后已回收。两份证据按原字节迁入 `_evidence/domain-recovery-1524`。杭州保留 `hangzhou-install-slice/installed-switch-restart-receipt.json`，绍兴保留 `sxl1-rebase-stage/prepared.json`。迁入的两份证据合计 8,643 逻辑字节。原始备份、正式交付目录和回滚收据保留在原位置。
+
+| 临时目录 | 回收文件 | 逻辑字节 | 实际分配字节 |
+| --- | ---: | ---: | ---: |
+| `hangzhou-install-slice` | 51 | 909,162,591 | 909,173,272 |
+| `sxl1-rebase-stage` | 35 | 31,555,228 | 31,609,704 |
+| 合计 | 86 | 940,717,819 | 940,782,976 |
+
+D 盘可用容量实测由 64,253,591,552 增至 65,190,924,288 字节。逐文件清单见 Workspace `test-data/NetConsole/_evidence/domain-recovery-1524/install-slice-rebase-cleanup/receipt.json`。

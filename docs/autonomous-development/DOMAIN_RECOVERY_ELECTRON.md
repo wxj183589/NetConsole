@@ -1,5 +1,9 @@
 # 正式数据根 Electron 验收
 
+## 2026-12-09 最终读回
+
+正式注册已从两站增至九站，七个新增局点均已实际撤回、恢复原注册表摘要并重新启用。安装版已在正式根逐站切换、读回设备并恢复原活动站杭州 9。宁波 12 两份空 diff 已纳入正式清单，68 份历史附件仍缺依据。九局点总体验收 PARTIAL，未完成的现场采集与历史身份映射详见逐站报告。运行证据为 Workspace `test-data/NetConsole/_runs/domain-recovery-1524/` 下的 `formal-installed-five-sites.json`、`formal-installed-three-ningbo-sites.json` 和 `formal-installed-ningbo12.json`。以下各阶段记录按当时的核验范围保留。
+
 2026-12-09，基线提交 `b60860e2`。正式数据根 Electron 双分辨率验收 **BLOCKED**。本轮执行启动链路静态检查及历史证据核对。正式实例、两档窗口和安装态场景均未运行。
 
 ## 启动链路复核
