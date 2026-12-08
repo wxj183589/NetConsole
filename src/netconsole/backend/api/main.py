@@ -1073,7 +1073,10 @@ def create_app(
                     lambda: asyncio.to_thread(app.state.local_network_services.close),
                 ),
                 shutdown_component("device_exports", device_management_service.stop_exports),
-                shutdown_component("ap_runtime_context", app.state.rail_infrastructure_application_service.close_runtime_contexts),
+                shutdown_component(
+                    "ap_runtime_context",
+                    lambda: asyncio.to_thread(app.state.rail_infrastructure_application_service.close_runtime_contexts),
+                ),
                 shutdown_component(
                     "web_exports",
                     lambda: asyncio.to_thread(web_export_adapter.shutdown),
