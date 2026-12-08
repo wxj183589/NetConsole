@@ -1,5 +1,9 @@
 # MESH 原始日志解析回归
 
+## 1.5.24 本轮定向回归
+
+`test_mesh_log_analysis.py` 和 `test_ac_mesh_link_resident_polling.py` 通过，覆盖日志分析与 AC 驻留轮询路径。原 15,002 条压缩日志比较仍使用下方历史证据。现场双 AC 切换和长稳为 `NOT VERIFIED`。
+
 宁波 1 号线列车 41 的 2026_08_06_3meshlog.log.gz 来自隔离候选。压缩原件 SHA-256 为 0d890dac9c0cbca63a9c67ebfa4289306afb979076d721d9977bfb2ed96a5355。旧版 8ba3edc3 与当前版分别使用 parse_mesh_log_file 直接读取相同原件。
 
 | 输出 | 1.5.23 | 当前版 |

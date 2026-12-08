@@ -13,6 +13,8 @@ from netconsole.core.sources.ap_source import compute_ap_status
 from netconsole.core.sources.switch_source import build_switch_data_lookup
 from netconsole.core.state_engine import compute_state, STATUS_COLORS
 from netconsole.models.device import Device
+from netconsole.models.api.rail_ap_design import DesignAssociationRequest, DesignData, DesignPublish
+from netconsole.repositories.ap_design_repository import ApDesignRepository
 from netconsole.parsers.h3c.ac.fit_ap_lldp_neighbor_parser import (
     parse_fit_ap_lldp_neighbor,
 )
@@ -364,7 +366,7 @@ def test_ac_tables_are_created(tmp_path):
     assert "ac_ap_summary" in table_names
     assert "ac_fit_ap_resources" in table_names
     assert "ac_fit_ap_optical" in table_names
-    assert "ac_fit_ap_metadata" in table_names
+    assert "ac_fit_ap_metadata" not in table_names
     assert "ac_fit_ap_resource_history" in table_names
     assert "ac_station_ap_capacity" in table_names
     assert "ac_trackside_ap_plan" in table_names
@@ -778,16 +780,24 @@ def test_fit_ap_resources_same_name_hardware_replacement_creates_new_identity(
         ],
     )
     first = repository.list_fit_ap_resources("ac-1")[0]
-    with database.connect() as conn:
-        conn.execute(
-            """
-            UPDATE ap_entities
-            SET station = ?, milestone = ?, direction = ?, location_note = ?
-            WHERE ap_uuid = ?
-            """,
-            ("Station A", "K1+100", "up", "old note", first["ap_uuid"]),
-        )
-        conn.commit()
+    design = ApDesignRepository(database)
+    point_id = "00000000-0000-4000-8000-000000000001"
+    draft = design.create_project("Hardware replacement", DesignData())
+    draft = design.save(draft.project.id, draft.version.id, 0, DesignData(
+        stations=[{"id": "station-a", "name": "Station A"}],
+        points=[{"id": point_id, "code": "AP-1", "side": "left", "direction": "down",
+                 "mileage_m": 1100, "continuous_m": 1100,
+                 "owner_station_id": "station-a", "active": True}],
+    ))
+    preview = design.publish_preview(draft.project.id, draft.version.id, draft.version.revision)
+    design.publish(draft.project.id, draft.version.id, DesignPublish(
+        revision=draft.version.revision, explicit_confirmation=True,
+        expected_published_version_id=preview.expected_published_version_id,
+    ))
+    old_association = design.change_association(first["ap_uuid"], DesignAssociationRequest(
+        action="link", point_id=point_id, expected_published_version_id=draft.version.id,
+        explicit_confirmation=True,
+    ))
 
     repository.replace_fit_ap_resources(
         "ac-1",
@@ -819,10 +829,9 @@ def test_fit_ap_resources_same_name_hardware_replacement_creates_new_identity(
     assert entities[second["ap_uuid"]]["ap_ip"] == "10.0.0.99"
     assert entities[second["ap_uuid"]]["ap_id"] == "2001"
     assert entities[second["ap_uuid"]]["state"] == "R/M"
-    assert entities[second["ap_uuid"]]["station"] in (None, "")
-    assert entities[second["ap_uuid"]]["milestone"] in (None, "")
-    assert entities[second["ap_uuid"]]["direction"] in (None, "")
-    assert entities[second["ap_uuid"]]["location_note"] in (None, "")
+    reopened_design = ApDesignRepository(Database(database.path))
+    assert reopened_design.association_history(first["ap_uuid"]) == old_association
+    assert reopened_design.association_history(second["ap_uuid"]).current is None
     assert {row["serial_number"] for row in history} == {"SN-OLD", "SN-NEW"}
 
 
@@ -908,7 +917,7 @@ def test_fit_ap_optical_and_metadata_use_ap_uuid_association(tmp_path):
     assert repository.get_fit_ap_metadata_by_uuid(ap_uuid)["site_name"] == "Station A"
 
 
-def test_fit_ap_optical_history_is_appended_and_sorted(tmp_path):
+def test_fit_ap_optical_sides_keep_independent_current_and_previous_snapshots(tmp_path):
     repository = AcRepository(make_database(tmp_path))
     repository.replace_fit_ap_resources(
         "ac-1",
@@ -930,6 +939,9 @@ def test_fit_ap_optical_history_is_appended_and_sorted(tmp_path):
                 "ap_name": "ap-a",
                 "rx_power": "-8",
                 "neighbor_rx_power": "-19",
+                "switch_device_id": "managed-switch",
+                "switch_interface": "GE1/0/8",
+                "switch_collected_at": "2025-12-31T23:59:00",
                 "collected_at": "2026-01-01T00:00:00",
             }
         ],
@@ -942,6 +954,9 @@ def test_fit_ap_optical_history_is_appended_and_sorted(tmp_path):
                 "ap_name": "ap-a",
                 "rx_power": "-7",
                 "neighbor_rx_power": "-17",
+                "switch_device_id": "managed-switch",
+                "switch_interface": "GE1/0/8",
+                "switch_collected_at": "2026-01-01T23:59:00",
                 "temperature": "31.2",
                 "voltage": "3.31",
                 "bias_current": "5.10",
@@ -965,22 +980,32 @@ def test_fit_ap_optical_history_is_appended_and_sorted(tmp_path):
         ],
     )
 
-    history = repository.list_fit_ap_optical_history_by_ap(ap_uuid)
-    latest_by_side = {}
-    for row in history:
-        latest_by_side.setdefault(row["side"], row["rx_power"])
-    assert latest_by_side == {"ap": "-7", "switch": "-17"}
-    assert {row["side"] for row in history} == {"ap", "switch"}
-    assert history[0]["ap_mac"] == "0011-2233-4455"
-    assert history[0]["voltage"] == "3.31"
-    assert history[0]["bias_current"] == "5.10"
-    assert history[0]["rx_low_alarm"] == "-19.00"
-    assert history[0]["tx_high_warning"] == "-3.00"
-    assert history[0]["module_vendor"] == "H3C"
-    assert history[0]["wavelength"] == "1310 nm"
-    assert history[0]["transmission_distance"] == "10 km"
-    assert history[0]["connector_type"] == "LC"
-    assert repository.list_fit_ap_optical("ac-1")[0]["rx_power"] == "-7"
+    repository.replace_fit_ap_optical("ac-1", [{
+        "ap_uuid": ap_uuid, "rx_power": "-15", "collected_at": "2026-01-01T11:00:00",
+        "switch_device_id": "managed-switch", "switch_interface": "GE1/0/8",
+        "switch_rx_power": "-16", "switch_collected_at": "2026-01-02T09:00:00",
+    }])
+    repository = AcRepository(Database(repository.database.path))
+    snapshots = {row["side"]: row for row in repository.list_optical_current(ap_uuid)}
+    ap, switch = snapshots["AP"], snapshots["SWITCH"]
+    assert (ap["rx_dbm"], ap["collected_at"], ap["previous_collected_at"]) == (
+        "-7", "2026-01-02T00:00:00", "2026-01-01T00:00:00"
+    )
+    assert (switch["rx_dbm"], switch["collected_at"], switch["previous_collected_at"]) == (
+        "-16", "2026-01-02T09:00:00", "2026-01-01T23:59:00"
+    )
+    assert json.loads(ap["previous_state_json"])["rx_dbm"] == "-8"
+    assert json.loads(switch["previous_state_json"])["rx_dbm"] == "-17"
+    latest = repository.list_fit_ap_optical("ac-1")[0]
+    assert latest["rx_power"] == "-7"
+    assert latest["voltage"] == "3.31"
+    assert latest["bias_current"] == "5.10"
+    assert latest["rx_low_alarm"] == "-19.00"
+    assert latest["tx_high_warning"] == "-3.00"
+    assert latest["module_vendor"] == "H3C"
+    assert latest["wavelength"] == "1310 nm"
+    assert latest["transmission_distance"] == "10 km"
+    assert latest["connector_type"] == "LC"
     with repository.database.connect() as conn:
         legacy_count = conn.execute(
             "SELECT COUNT(*) FROM ac_fit_ap_optical_history WHERE ap_uuid = ?",
@@ -994,7 +1019,7 @@ def test_fit_ap_optical_history_is_appended_and_sorted(tmp_path):
     assert projection_count == 0
 
 
-def test_fit_ap_optical_telemetry_samples_are_retained(tmp_path):
+def test_fit_ap_optical_changed_state_replaces_previous_snapshot(tmp_path):
     repository = AcRepository(make_database(tmp_path))
     repository.replace_fit_ap_resources(
         "ac-1", [{"ap_name": "ap-a", "serial_number": "SN-001"}]
@@ -1011,7 +1036,10 @@ def test_fit_ap_optical_telemetry_samples_are_retained(tmp_path):
             "SELECT COUNT(*) FROM optical_history WHERE ap_identity = ? AND side = 'AP'",
             (ap_uuid,),
         ).fetchone()[0]
-    assert pending == 2
+    assert pending == 0
+    current, = repository.list_optical_current(ap_uuid)
+    assert current["rx_dbm"] == "-10.6"
+    assert json.loads(current["previous_state_json"])["rx_dbm"] == "-10.5"
 
     repository.replace_fit_ap_optical(
         "ac-1", [{"ap_uuid": ap_uuid, "rx_power": "-10.6", "optical_alarm_status": "no_light", "collected_at": "2026-01-01T00:02:00"}]
@@ -1021,10 +1049,13 @@ def test_fit_ap_optical_telemetry_samples_are_retained(tmp_path):
             "SELECT COUNT(*) FROM optical_history WHERE ap_identity = ? AND side = 'AP'",
             (ap_uuid,),
         ).fetchone()[0]
-    assert pending == 3
+    assert pending == 0
+    current, = repository.list_optical_current(ap_uuid)
+    assert current["status"] == "no_light"
+    assert current["previous_collected_at"] == "2026-01-01T00:01:00"
 
 
-def test_fit_ap_optical_identical_refresh_keeps_successful_samples(tmp_path):
+def test_fit_ap_optical_identical_refresh_keeps_one_snapshot_per_ap(tmp_path):
     repository = AcRepository(make_database(tmp_path))
     resources = [
         {"ap_uuid": f"ap-{index}", "ap_name": f"AP-{index}", "ap_mac": f"0011-2233-{index:04x}"}
@@ -1042,11 +1073,14 @@ def test_fit_ap_optical_identical_refresh_keeps_successful_samples(tmp_path):
     assert len(repository.list_fit_ap_optical("ac-1")) == 981
     with repository.database.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM ac_fit_ap_optical WHERE ac_device_uuid = 'ac-1'").fetchone()[0] == 981
-        assert first_events == 981
-        assert conn.execute("SELECT COUNT(*) FROM optical_history WHERE side = 'AP'").fetchone()[0] == first_events * 2
+        assert first_events == 0
+        assert conn.execute("SELECT COUNT(*) FROM optical_history WHERE side = 'AP'").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM optical_current WHERE side = 'AP' AND previous_collected_at = ''"
+        ).fetchone()[0] == 981
 
 
-def test_fit_ap_optical_history_power_tolerance_and_status_change(tmp_path):
+def test_fit_ap_optical_snapshot_tracks_exact_power_and_status_changes(tmp_path):
     repository = AcRepository(make_database(tmp_path))
     repository.replace_fit_ap_resources("ac-1", [{"ap_uuid": "ap-1", "ap_name": "AP-1"}])
     base = {"ap_uuid": "ap-1", "rx_power": "-10.00", "tx_power": "-5.00", "status": "success"}
@@ -1055,13 +1089,19 @@ def test_fit_ap_optical_history_power_tolerance_and_status_change(tmp_path):
     with repository.database.connect() as conn:
         assert conn.execute(
             "SELECT COUNT(*) FROM optical_history WHERE ap_identity = 'ap-1' AND side = 'AP'"
-        ).fetchone()[0] == 2
+        ).fetchone()[0] == 0
+    current, = repository.list_optical_current("ap-1")
+    assert current["rx_dbm"] == "-10.05"
+    assert json.loads(current["previous_state_json"])["rx_dbm"] == "-10"
     repository.replace_fit_ap_optical("ac-1", [{**base, "rx_power": "-10.25"}])
-    repository.replace_fit_ap_optical("ac-1", [{**base, "rx_power": "-10.26", "optical_alarm_status": "alarm"}])
+    repository.replace_fit_ap_optical("ac-1", [{**base, "rx_power": "-10.25", "optical_alarm_status": "no_light"}])
     with repository.database.connect() as conn:
         assert conn.execute(
             "SELECT COUNT(*) FROM optical_history WHERE ap_identity = 'ap-1' AND side = 'AP'"
-        ).fetchone()[0] == 4
+        ).fetchone()[0] == 0
+    current, = repository.list_optical_current("ap-1")
+    assert current["status"] == "no_light"
+    assert json.loads(current["previous_state_json"])["rx_dbm"] == "-10.25"
 
 
 def test_fit_ap_lldp_history_is_appended_and_sorted(tmp_path):

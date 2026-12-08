@@ -70,3 +70,21 @@ def test_only_counted_complete_lldp_output_authorizes_loss():
     assert _confirmed_lldp_inventory("Total neighbors: 0", [])
     for raw in ("", "--More--\nTotal neighbors: 0", "Total neighbors: 2", "total neighbors: 1"):
         assert not _confirmed_lldp_inventory(raw, [])
+
+
+def test_countless_comware_inventory_requires_a_complete_global_frame():
+    samples = Path(__file__).parent / "fixtures" / "h3c" / "ac"
+    for model in ("wa6522", "wa6624x"):
+        capture = (samples / f"real_fit_ap_lldp_neighbor_{model}.txt").read_text(encoding="utf-8").strip()
+        prompt = capture.split(">", 1)[0] + ">"
+        framed = capture + "\n" + prompt
+        rows = H3CParser().parse_lldp(capture)
+        assert len(rows) == 1
+        assert _confirmed_lldp_inventory(framed, rows)
+        assert not _confirmed_lldp_inventory(framed, [dict(rows[0], local_interface="uncovered")])
+        assert not _confirmed_lldp_inventory(framed.replace("Chassis ID :", "Read failed\nChassis ID :"), rows)
+        assert not _confirmed_lldp_inventory(capture, rows)
+        assert not _confirmed_lldp_inventory(capture + "\ntruncated row\n" + prompt, rows)
+        assert not _confirmed_lldp_inventory(framed.replace("list", "list interface GE1/0/1"), rows)
+        empty = capture.rsplit("\n", 1)[0] + "\n" + prompt
+        assert _confirmed_lldp_inventory(empty, [])

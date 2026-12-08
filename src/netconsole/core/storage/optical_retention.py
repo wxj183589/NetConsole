@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import uuid4
@@ -45,6 +46,22 @@ _OPTICAL_COLUMNS = (
 
 def _text(value: object) -> str:
     return str(value or "").strip()
+
+
+def optical_observation_is_older(incoming: object, current: object) -> bool:
+    """Compare collector ISO timestamps. Legacy naive values use local device-service time."""
+    if not current:
+        return False
+    if not incoming:
+        return True
+    try:
+        # timestamp() interprets the legacy naive local time in the host's zone.
+        incoming_time = datetime.fromisoformat(str(incoming)).timestamp()
+        current_time = datetime.fromisoformat(str(current)).timestamp()
+        return incoming_time < current_time
+    except (ValueError, OverflowError, OSError):
+        # Preserve the ordering used by legacy non-ISO sources.
+        return str(incoming) < str(current)
 
 
 def _first(row: dict[str, Any], *fields: str) -> object:
@@ -281,7 +298,7 @@ def upsert_optical_current_and_history(
         _upsert_current(conn, projection, now=now)
         return projection
     current_data = dict(current)
-    if projection["collected_at"] < str(current_data.get("collected_at") or ""):
+    if optical_observation_is_older(projection["collected_at"], current_data.get("collected_at")):
         return {**current_data, "stale_observation": True}
     if str(current_data.get("state_fingerprint") or "") == projection["state_fingerprint"]:
         conn.execute(

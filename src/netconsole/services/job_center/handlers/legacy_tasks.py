@@ -1360,14 +1360,14 @@ def _ac_trackside_business_refresh(params: dict[str, Any], progress: ProgressCal
     interfaces_by_device: dict[str, list[dict[str, object | None]]] = {}
     optical_by_device: dict[str, list[dict[str, object | None]]] = {}
     lldp_by_device: dict[str, list[dict[str, object | None]]] = {}
-    for index, device in enumerate(devices, start=1):
+    for offset in range(0, len(devices), 32):
         _check_cancel(should_cancel)
-        device_uuid = str(device.device_uuid or "")
-        interfaces_by_device[device_uuid] = fact_repository.list_device_interfaces(device_uuid)
-        optical_by_device[device_uuid] = fact_repository.list_optical_modules(device_uuid)
-        lldp_by_device[device_uuid] = fact_repository.list_lldp_neighbors(device_uuid)
-        if index == len(devices) or index % 10 == 0:
-            _emit(progress, "ac_trackside_business_refresh", min(index, len(devices)), max(len(devices), 1), f"正在读取设备事实 {index}/{len(devices)}")
+        batch = [str(device.device_uuid) for device in devices[offset:offset + 32] if device.device_uuid]
+        interfaces_by_device.update(fact_repository.list_device_interfaces_for_uuids(batch))
+        optical_by_device.update(fact_repository.list_optical_modules_for_uuids(batch))
+        lldp_by_device.update(fact_repository.list_lldp_neighbors_for_uuids(batch))
+        completed = min(offset + 32, len(devices))
+        _emit(progress, "ac_trackside_business_refresh", completed, len(devices), f"正在读取设备事实 {completed}/{len(devices)}")
     latest_switch_collect_runs = {
         str(row.get("device_uuid") or ""): str(row.get("collect_run_uuid") or "")
         for row in fact_repository.list_device_facts()

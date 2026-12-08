@@ -119,3 +119,22 @@ AcRepository.replace_fit_ap_optical 对成功采样在同一个 SQLite 事务更
 | 杭州 9、10 号线最终恢复及发布 | 上述采集门禁 | 待验。本阶段使用隔离库，正式数据修改 0，数据库删除 0。 |
 
 以上任务对应本节所在的产品提交，完整 SHA 登记于 DevStatus。
+
+## 2026-12-08 发布准备复核
+
+本轮从产品 f9ccc441、DevStatus 40e1cff8 开始。每项代码与证据可从本节所在提交及 DevStatus 产品提交号追溯。
+
+| 门禁 | 状态 | 范围、依赖及证据 |
+| --- | --- | --- |
+| A · AC 契约及硬件替换 | PASS | 完整 AC 模块 232 项通过，与光衰及设计组合 250 项通过。迟到观测、独立交换机采集时间、旧硬件关联保留见 COLLECTION_REGRESSION_REPORT.md。 |
+| B · LLDP 身份、消失及重启 | PASS（已验范围） | 成对命令边界、可解析的全局列表与计数共同限定消失判断。真实双尺寸设置页重启后身份查询恢复。协议验证按样本和型号见 DEVICE_PARSER_COMPATIBILITY.md。 |
+| B · 全部目标型号及现场运行 | PARTIAL | 定向协议和无人值守 253 项通过。Comware V5、多型号现场 SNMP、主备切换和连续运行缺少现场证据。 |
+| C · 归档 | PASS（隔离 PoC），现场稳定性 NOT VERIFIED | 19 项定向测试，Zstd 与 Deflate 分别压测 80,000 条。进程强杀、SQLite 满盘、发布与索引之间中断及恢复见 RAW_EVIDENCE_ARCHIVE_POC.md。实体卷耗尽、断电和产品运行时接入待验。 |
+| D · 杭 9 设备与关系 | PASS（隔离数据） | 已核验备份，117/117 设备 UUID，251/251 LLDP。凭据及源缺值见 HZ9_DEVICE_RESTORE_AUDIT.md。 |
+| D · 杭 10 设备与关系 | PASS（隔离数据） | 内网源 76/76 UUID，1,026/1,026 LLDP，939 个原始 AC/AP 关系及 9 个核实的生产增量。见 HZ10_DEVICE_RESTORE_AUDIT.md。 |
+| 双侧光衰 | PASS（已核实端点） | 既有 HCL 采集与重开基线见 COLLECTION_REGRESSION_REPORT.md，本轮候选光衰按同侧证据恢复。 |
+| P2 · 热路径与索引 | PARTIAL | 两站设备批量读取消除逐台查询；隔离执行计划及现有多进程度量见 DATABASE_FIELD_MINIMIZATION.md、DATABASE_QUERY_PERFORMANCE.md。现场负载待验。 |
+| 备份及恢复 | PARTIAL | 既有备份与恢复演练适用原有基线。正式切换窗口的静止、备份及回滚复验待执行。 |
+| 新正式根及安装态最终 Electron | NOT VERIFIED | 本阶段仅生成隔离候选。升级、构建、正式重建和安装态验收属于后续阶段。 |
+
+整体 PARTIAL。设备及关系逐项对账见 DEVICE_RELATION_RESTORE_MATRIX.md。PRODUCTION_DATA_MODIFIED=0，DATABASES_REMOVED=0。

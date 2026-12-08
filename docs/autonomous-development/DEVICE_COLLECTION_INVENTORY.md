@@ -1,5 +1,9 @@
 # 设备采集清单
 
+## 1.5.24 本轮定向回归
+
+LLDP 全量判定、设备采集 Golden、SNMP 能力探测、MESH、心跳、Syslog 及 Ping 共 13 个测试模块、253 项通过。H3C 全局列表在数量与解析结果一致，或无计数但命令边界及表格逐行可核对时，可确认邻居消失。原表中的设备在线结果为既有证据。
+
 | 采集对象 | 入口与协议 | 解析事实与业务去向 | 已验范围 |
 | --- | --- | --- | --- |
 | AC 基础与 WLAN | h3c_ac_collect_service.collect_h3c_ac_info、collect_h3c_fit_ap_resources；H3C CLI profile | 版本、运行时长、AP 清单、地址、名称、SN、组、上下线、Radio、信道和功率。仓储保存 AC 与资源关系，成功后调用 ApIdentityMapService.ensure_index | WX5540H-HCL，11 条命令、2 台 FIT-AP |

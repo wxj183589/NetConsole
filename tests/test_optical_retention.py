@@ -253,3 +253,16 @@ def test_legacy_switch_projection_requires_evidence_from_that_side() -> None:
     legacy["payload_json"] = '{"neighbor_rx_power":"-7"}'
     assert verified_endpoint_reading(legacy)["rx_dbm"] == "-7"
 
+
+
+def test_offset_timestamp_cannot_replace_newer_ap_observation(tmp_path):
+    repo = AcRepository(Database(tmp_path / "devices.db"))
+    repo.database.initialize()
+    recent = _optical_row("ap-1", "-8", "2026-08-01T04:00:00Z")
+    late = _optical_row("ap-1", "-12", "2026-08-01T11:00:00+08:00")
+    for row in (recent, late):
+        repo.replace_fit_ap_optical("ac-1", [row])
+    with repo.database.connect_readonly() as conn:
+        for table, field in (("optical_current", "rx_dbm"), ("ac_fit_ap_optical", "rx_power")):
+            item = conn.execute(f"SELECT {field}, collected_at FROM {table}").fetchone()
+            assert tuple(item) == ("-8", recent["collected_at"])

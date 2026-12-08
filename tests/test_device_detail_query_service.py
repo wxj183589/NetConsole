@@ -282,6 +282,7 @@ def _fixture(tmp_path: Path):
                 "rx_low_alarm": "-19.00 dBm",
                 "rx_low_warning": "-16.99 dBm",
                 "module_model": "SFP-GE-LX",
+                "collected_at": "2026-07-18T10:00:00",
             }
         ],
     )
@@ -614,13 +615,13 @@ def test_optical_severity_filter_keeps_natural_order_across_pages(
     )
 
     first = query.transceivers(
-        str(h3c.device_uuid), severity="warning", page=1, page_size=4
+        str(h3c.device_uuid), search="gei-0/3/0/", severity="warning", page=1, page_size=4
     )
     second = query.transceivers(
-        str(h3c.device_uuid), severity="warning", page=2, page_size=4
+        str(h3c.device_uuid), search="gei-0/3/0/", severity="warning", page=2, page_size=4
     )
     multi_value = query.transceivers(
-        str(h3c.device_uuid), severity=["warning"], page=1, page_size=20
+        str(h3c.device_uuid), search="gei-0/3/0/", severity=["warning"], page=1, page_size=20
     )
 
     assert first.total == second.total == 7

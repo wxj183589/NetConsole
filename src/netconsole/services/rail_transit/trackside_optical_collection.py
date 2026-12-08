@@ -1007,9 +1007,9 @@ def _trackside_update_coverage(
 ) -> dict[str, int]:
     fact_repository = DeviceFactRepository(repository.database)
     device_uuids = [str(device.device_uuid or "") for device in devices if str(device.device_uuid or "").strip()]
-    interfaces_by_device = {device_uuid: fact_repository.list_device_interfaces(device_uuid) for device_uuid in device_uuids}
-    optical_by_device = {device_uuid: fact_repository.list_optical_modules(device_uuid) for device_uuid in device_uuids}
-    lldp_by_device = {device_uuid: fact_repository.list_lldp_neighbors(device_uuid) for device_uuid in device_uuids}
+    interfaces_by_device = fact_repository.list_device_interfaces_for_uuids(device_uuids)
+    optical_by_device = fact_repository.list_optical_modules_for_uuids(device_uuids)
+    lldp_by_device = fact_repository.list_lldp_neighbors_for_uuids(device_uuids)
     fit_ap_optical_rows = ac_repository.list_all_fit_ap_optical()
     fit_ap_resource_rows = ac_repository.list_all_fit_ap_resources_with_metadata()
     active_plan = ac_repository.get_active_trackside_pvid_plan()

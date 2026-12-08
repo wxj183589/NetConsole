@@ -1,5 +1,11 @@
 # 数据库字段审查
 
+## P2 查询计划
+
+在隔离设备库实际执行 SQLite `EXPLAIN QUERY PLAN`。设备 UUID 查询 LLDP current、按 UUID 与规范化本端口查询 LLDP current，以及按 UUID 与规范化端口查询光衰 current，基线均为表扫描。隔离试验加入两个以 UUID 开头的复合表达式索引后，三条查询均转为索引查找。局点故障分页、处理记录和 AP MAC 别名分别命中现有 `idx_lldp_incident_device`、`idx_lldp_incident_action` 和 `idx_ap_identity_mac_alias_lookup`。光衰当前值的入口读取 current 快照。样本为隔离 SQLite，计划结果不包含现场吞吐推断。
+
+AP 精确 SN 的规范化比较使用局点索引先缩小候选。AP ID 和 AC 加原始名称使用同一批量精确接口，AC 归属保持控制器作用域。MR 运行会话使用现有会话主键及局点、更新时间索引。两条新索引的现场建索引成本和既有生产库升级仍需独立维护评估。本机证据位于 Workspace 内 `test-data/NetConsole/lldp-electron-20261208/sqlite-query-plans-before.json` 和 `sqlite-recovery-and-query-plans.json`。
+
 每个迁移须随字段列出所属域、来源、写入者、消费者、保留期、持久化理由、可推导性和查询索引。以下为本轮已核实的决策。
 
 | 数据 | 来源与写入者 | 消费者及生命周期 | 持久化与索引 |

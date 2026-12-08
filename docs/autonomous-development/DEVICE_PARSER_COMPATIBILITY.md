@@ -1,5 +1,9 @@
 # 解析兼容性与基线
 
+## 1.5.24 LLDP 响应完整性
+
+使用 WA6522 和 WA6624X 的脱敏输出验证无计数全局列表。完整命令边界及逐行解析一致时接受快照，缺尾提示、截断和接口定向回包保留此前邻居状态。另通过 H3C Comware 7/9、ZTE Goldens 和 SNMP 定向测试。Comware V5 与更多现场型号的本轮覆盖为 `NOT VERIFIED`。
+
 ## Phase 2 Golden 复核
 
 本轮重跑 `test_device_inventory_replay.py`、`test_h3c_parsers.py`、`test_fit_ap_optical_partial_success.py` 和 `test_mesh_log_analysis.py`，均通过。现有 Golden 覆盖 H3C Comware 7/9、ZTE 5960X 与脱敏 C89E4。当前解析器、H3C 适配器和 Golden 文件与稳定基线 `8ba3edc3` 的 Git 路径比较无差异。下表完整跨进程逐字段指纹为既有结果。

@@ -51,6 +51,7 @@ from netconsole.core.storage.lldp_retention import (
     upsert_lldp_current_and_history,
 )
 from netconsole.core.storage.optical_retention import (
+    optical_observation_is_older,
     update_ap_optical_treatment,
     upsert_optical_current_and_history,
     verified_endpoint_reading,
@@ -1963,13 +1964,16 @@ class AcRepository:
                 payload["updated_at"] = payload.get("updated_at") or now
                 current_payloads.append({
                     **payload,
-                    "switch_collected_at": row.get("switch_collected_at"),
+                    "switch_collected_at": row.get("switch_collected_at") or row.get("switch_optical_updated_at"),
                     "switch_device_id": row.get("switch_device_id"),
                     "switch_interface": row.get("switch_interface"),
                     "switch_rx_power": row.get("switch_rx_power") or row.get("neighbor_rx_power"),
+                    "switch_tx_power": row.get("switch_tx_power") or row.get("neighbor_tx_power"),
                 })
                 key = _fit_ap_optical_merge_key(payload)
                 current = merged.get(key) if key else None
+                if current is not None and _fit_ap_optical_observation_is_stale(current, payload):
+                    continue
                 if current is not None and _fit_ap_optical_prefer_score(current)[0] > _fit_ap_optical_prefer_score(payload)[0]:
                     merged[key] = _merge_failed_fit_ap_optical_payload(current, payload)
                     continue
@@ -2013,7 +2017,10 @@ class AcRepository:
                 key = _fit_ap_optical_merge_key(payload)
                 previous = previous_by_key.get(key) if key else None
                 self._record_fit_ap_optical_history(conn, payload, threshold_dbm)
-                if previous is None or _fit_ap_lldp_changed(previous, payload):
+                if previous is None or (
+                    not _fit_ap_optical_observation_is_stale(previous, payload)
+                    and _fit_ap_lldp_changed(previous, payload)
+                ):
                     self._append_resource_lldp_history(conn, payload)
             conn.commit()
 
@@ -4904,6 +4911,12 @@ def _fit_ap_lldp_changed(previous: dict[str, object | None], current: dict[str, 
         "neighbor_device_name", "link_match_status", "lldp_match_status",
     )
     return any(str(previous.get(field) or "") != str(current.get(field) or "") for field in fields)
+
+
+def _fit_ap_optical_observation_is_stale(
+    current: dict[str, object | None], incoming: dict[str, object | None],
+) -> bool:
+    return optical_observation_is_older(incoming.get("collected_at"), current.get("collected_at"))
 
 
 def _is_fit_ap_optical_success_payload(row: dict[str, object | None]) -> bool:

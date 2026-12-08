@@ -839,9 +839,40 @@ def _confirmed_lldp_inventory(raw: str, neighbors: list[dict]) -> bool:
     if not raw.strip() or re.search(r"(?i)--more--|unrecognized|invalid command|timeout|truncated", raw):
         return False
     counts = re.findall(r"(?im)^\s*total(?: number of)?(?: LLDP)? neighbors?\s*[:=]\s*(\d+)\s*$", raw)
-    if len(counts) != 1 or int(counts[0]) != len(neighbors):
+    if not all(row.get("local_interface") and (row.get("chassis_id") or row.get("neighbor_mac")) for row in neighbors):
         return False
-    return all(row.get("local_interface") and (row.get("chassis_id") or row.get("neighbor_mac")) for row in neighbors)
+
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    # A scoped command, even when it reports a total, cannot retire other ports.
+    echo = re.search(r"(?im)^.*?display\s+lldp\s+neighbor-information\b(.*)$", raw)
+    if echo and echo[1].strip().casefold() != "list":
+        return False
+    if counts:
+        return len(counts) == 1 and int(counts[0]) == len(neighbors)
+
+    # Comware list output can omit the total. Require both command boundaries
+    # and account for every data line under a known chassis/port table header.
+    start = re.fullmatch(r"(<[^<>\s]+>)\s*display lldp neighbor-information list", lines[0], re.I)
+    if not start or lines[-1] != start[1]:
+        return False
+    headers = [i for i, line in enumerate(lines) if all(
+        label in line.casefold() for label in ("local interface", "chassis id", "port id")
+    )]
+    if len(headers) != 1:
+        return False
+    header = headers[0]
+    legend = re.compile(r"(?:Chassis ID\s*:\s*\*|#|Default)\s+--\s+--\s+Nearest .+neighbor", re.I)
+    if any(not legend.fullmatch(line) for line in lines[1:header]):
+        return False
+    table = lines[header + 1:-1]
+    listed = H3CParser().parse_lldp(raw)
+    if len(table) != len(listed) or len(table) != len(neighbors):
+        return False
+
+    def observed_ports(rows):
+        return sorted(str(row.get("local_interface") or "").casefold() for row in rows)
+
+    return observed_ports(listed) == observed_ports(neighbors)
 
 
 def _parse_and_write(
