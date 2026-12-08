@@ -21,3 +21,7 @@
 ## 2026-12-08 九局点 staging 复核
 
 devices.device_uuid 对应 rail_device_engineering.device_uuid。回填保留原 station_id、station、project_phase 和 updated_at。hzl10 两侧各自独有的 42 个设备 UUID 的名称与规范地址成对匹配，保留生产身份。杭州 9 号线的开发测试设备及其两个 AP 排除。开发附件按同局点 UUID 和完整批次路径定位，文件散列记录在 verified-development-attachments.json。
+
+## 2026-12-08 最新候选复核
+
+hzl10 采用内网设备 UUID，在线 MR 使用 AC UUID 核实控制器后重建跨库 snapshot_id。交换机 RX 仅使用明确的交换机来源，缺证 TX 留空。

@@ -15,3 +15,7 @@
 候选 Electron 在 1920×1080 和 2560×1440 下均打开实际 AP 完整详情。示例 24.KXL-S-01 显示两个 Radio、LLDP、AP 侧 −13.10 dBm、交换机侧 −12.98 dBm 及数据过期状态。杭州 9 号线与 hzl10 往返切换成功，hzl10 页面显示 948 个 AP、1,896 条 Radio。
 
 候选 Electron 已实际将 28.XSL-S-01 关联到 YAP26-01，应用重启后再次打开仍显示该绑定，解除后历史包含建立和解除两条记录与原因。重启前后为两个不同源码工作树状态。截图 actual-ap-associated-after-restart.png 和 actual-ap-association-history.png 保存在任务证据目录。批量关联、版本迁移预览和版本恢复仍待真实 UI 验收。
+
+## 2026-12-08 最新候选复核
+
+新增 9 个实际 AP 均有 10 个成功采集批次佐证，Radio 与 LLDP 逐实体校验。重启后 FIT-AP 列表共 948 条，13.YSL 精确返回 9 条。截图 hzl10-13-ysl-after-restart.png。

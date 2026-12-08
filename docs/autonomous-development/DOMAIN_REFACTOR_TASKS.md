@@ -54,3 +54,7 @@
 | 光衰事务提交后缓存及失败保值 | PARTIAL | f5e732ad、0f3e0cb9，独立双侧和回滚定向测试通过 |
 | hzl10 内网设备身份与生产增量 | PARTIAL | 用户已确定内网权威。9 个生产 AP 和 4,715 条历史已入隔离库，剩余字段级对账见 DATA_MIGRATION_FINAL_REPORT.md |
 | 最终 Electron 和生产受控切换 | BLOCKED | 最新候选的展示、重启及九局点最终清单仍在核验 |
+
+## 2026-12-08 最新候选复核
+
+九局点主库与 hzl10 字段级增量对账已完成，生产切换受旧程序写入隔离门禁阻挡。最新验收和来源清单详见 DATA_MIGRATION_FINAL_REPORT.md。
