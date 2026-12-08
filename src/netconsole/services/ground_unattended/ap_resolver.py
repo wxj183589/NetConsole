@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any, Callable
 
 from netconsole.models.ap_identity_index import ApIdentityMatch
-from netconsole.services.ap_identity import ApIdentityQueryService
+from netconsole.services.ap_identity import ApIdentityMapService
 from netconsole.services.ap_identity.normalizers import (
     normalize_mac as canonical_normalize_mac,
     normalize_mac_key,
@@ -19,7 +19,7 @@ class GroundApDisplayResolver:
 
     def __init__(
         self,
-        query_service: ApIdentityQueryService | None = None,
+        query_service: ApIdentityMapService | None = None,
         *,
         revision_check_interval_seconds: float = 30.0,
         monotonic_provider: Callable[[], float] = time.monotonic,

@@ -18,7 +18,7 @@ from netconsole.repositories.device_group_repository import (
     canonical_device_group_name,
 )
 from netconsole.repositories.device_repository import DeviceRepository
-from netconsole.services.ap_identity import ApIdentityQueryService
+from netconsole.services.ap_identity import ApIdentityMapService
 from netconsole.services.online_mr_collector import NetmikoShellConnection
 from netconsole.services.ap_identity.normalizers import normalize_mac, normalize_mac_key
 from netconsole.utils.natural_sort import train_natural_sort_key
@@ -803,7 +803,7 @@ def choose_best_links(links: list[VehicleMrMeshLink]) -> dict[str, VehicleMrMesh
 
 
 def resolve_vehicle_mr_identity_snapshot(
-    query_service: ApIdentityQueryService,
+    query_service: ApIdentityMapService,
     links: Sequence[VehicleMrMeshLink],
 ) -> VehicleMrIdentitySnapshot:
     batch = query_service.resolve_peer_macs(
@@ -1471,7 +1471,7 @@ class VehicleMrOnlineStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def backfill_event_stations(self, query_service: ApIdentityQueryService) -> int:
+    def backfill_event_stations(self, query_service: ApIdentityMapService) -> int:
         with self.connect() as conn:
             link_rows = conn.execute(
                 """
@@ -1861,8 +1861,8 @@ def backfill_fit_ap_resource_station_from_optical(repository: DeviceRepository) 
         return len(updates)
 
 
-def load_trackside_ap_lookup(repository: DeviceRepository) -> ApIdentityQueryService:
-    return ApIdentityQueryService(repository.database)
+def load_trackside_ap_lookup(repository: DeviceRepository) -> ApIdentityMapService:
+    return ApIdentityMapService(repository.database)
 
 
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
@@ -1887,7 +1887,7 @@ class VehicleMrOnlineCollector:
         interval_seconds: int,
         store: VehicleMrOnlineStore,
         registered_trains: dict[str, VehicleMrTrainState],
-        identity_query_service: ApIdentityQueryService,
+        identity_query_service: ApIdentityMapService,
         mapping_lookup: dict[str, TrainIdentity] | None,
         connection_config: OnlineMrConnectionConfig,
         connection_factory: VehicleMrConnectionFactory | None = None,

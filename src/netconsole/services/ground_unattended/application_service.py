@@ -107,7 +107,7 @@ from netconsole.services.ground_unattended.deep_scheduler import (
 from netconsole.services.ground_unattended.ap_resolver import (
     GroundApDisplayResolver,
 )
-from netconsole.services.ap_identity import ApIdentityQueryService
+from netconsole.services.ap_identity import ApIdentityMapService
 from netconsole.services.ground_unattended.inventory import TrainInventorySyncService
 from netconsole.services.ground_unattended.identity import (
     GroundIdentityResolutionError,
@@ -238,7 +238,7 @@ class GroundUnattendedApplicationService:
         desktop_action_service: DesktopActionPort | None = None,
         network_service: SystemNetworkApplicationService | None = None,
         process_adapter: GroundDeletionProcessPort | None = None,
-        ap_identity_query_service: ApIdentityQueryService | None = None,
+        ap_identity_query_service: ApIdentityMapService | None = None,
         quick_ping_service: QuickPingService | None = None,
         task_service: TaskApplicationService | None = None,
     ) -> None:
@@ -273,7 +273,7 @@ class GroundUnattendedApplicationService:
         self.ap_identity_query_service = (
             ap_identity_query_service
             or shared_identity_query
-            or ApIdentityQueryService(Database(paths.site_db_path(site_id)))
+            or ApIdentityMapService(Database(paths.site_db_path(site_id)))
         )
         self._ap_display_cache = GroundApDisplayResolver(
             self.ap_identity_query_service

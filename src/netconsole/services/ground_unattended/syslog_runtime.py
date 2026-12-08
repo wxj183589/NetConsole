@@ -27,7 +27,7 @@ from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
 )
 from netconsole.core.storage_io import StorageIOProfile
-from netconsole.services.ap_identity import ApIdentityQueryService
+from netconsole.services.ap_identity import ApIdentityMapService
 from netconsole.services.ground_unattended.ap_resolver import (
     GroundApDisplayResolver,
 )
@@ -1106,7 +1106,7 @@ class SyslogUdpReceiver:
         repository: GroundUnattendedRepository,
         site_id: str,
         parser: WmeshRealtimeParser | None = None,
-        ap_identity_query_service: ApIdentityQueryService | None = None,
+        ap_identity_query_service: ApIdentityMapService | None = None,
     ) -> None:
         self.repository = repository
         self.site_id = site_id

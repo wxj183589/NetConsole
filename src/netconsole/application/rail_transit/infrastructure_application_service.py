@@ -26,7 +26,7 @@ from netconsole.models.api.rail_infrastructure import (
 from netconsole.models.api.rail_transit_base_data import MileageDTO, SectionDTO
 from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
 from netconsole.repositories.rail_relationship_repository import RelationshipError
-from netconsole.services.ap_identity.query_service import ApIdentityQueryService
+from netconsole.services.ap_identity.query_service import ApIdentityMapService
 from netconsole.services.rail_transit.base_data_write_guard import BaseDataWriteGuard, BaseDataWriteGuardError
 from netconsole.utils.interface_sort import interface_sort_key
 
@@ -355,7 +355,7 @@ class RailInfrastructureApplicationService:
         if not entities:
             return {}
         try:
-            identity = ApIdentityQueryService(Database(self.base_query.paths.site_db_path(site)))
+            identity = ApIdentityMapService(Database(self.base_query.paths.site_db_path(site)))
             revision = identity.revision_state()
             if revision.status != "ready":
                 return {}

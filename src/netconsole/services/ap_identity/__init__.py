@@ -33,12 +33,13 @@ from .normalizers import (
     same_mac,
 )
 from .resolver import ApIdentityResolver
-from .query_service import ApIdentityQueryService
+from .query_service import ApIdentityMapService, ApIdentityQueryService
 
 __all__ = [
     "ApIdentityCandidate",
     "ApIdentityBatchResult",
     "ApIdentityResolver",
+    "ApIdentityMapService",
     "ApIdentityQueryService",
     "ApIdentityRevisionState",
     "ApMatchEvidence",

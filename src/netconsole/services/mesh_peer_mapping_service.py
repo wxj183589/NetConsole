@@ -8,7 +8,7 @@ from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from netconsole.models.ap_identity_index import ApIdentityMatch
 from netconsole.services.ap_identity import (
-    ApIdentityQueryService,
+    ApIdentityMapService,
     normalize_mac_key,
 )
 
@@ -23,7 +23,7 @@ class MeshPeerMappingService:
     def __init__(self, site_name: str, paths: PathResolver) -> None:
         self.site_name = site_name
         self.paths = paths
-        self._query_service: ApIdentityQueryService | None = None
+        self._query_service: ApIdentityMapService | None = None
         self._last_batch_identity_revision: int | None = None
         self.last_remap_summary: dict[str, object] = {}
 
@@ -183,7 +183,7 @@ class MeshPeerMappingService:
         state = service.index_state() or {}
         return int(state.get("revision") or 0)
 
-    def _get_query_service(self) -> ApIdentityQueryService | None:
+    def _get_query_service(self) -> ApIdentityMapService | None:
         if self._query_service is not None:
             return self._query_service
         db_path = Path(self.paths.site_db_path(self.site_name))
@@ -191,7 +191,7 @@ class MeshPeerMappingService:
             return None
         try:
             database = Database(db_path)
-            self._query_service = ApIdentityQueryService(database)
+            self._query_service = ApIdentityMapService(database)
         except (sqlite3.Error, RuntimeError, OSError):
             return None
         return self._query_service

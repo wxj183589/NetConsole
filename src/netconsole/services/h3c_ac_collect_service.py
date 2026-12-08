@@ -67,7 +67,7 @@ from netconsole.services.h3c_capability_bootstrap import (
     H3cVersionProbe,
     probe_h3c_comware_version,
 )
-from netconsole.services.ap_identity import ApIdentityQueryService
+from netconsole.services.ap_identity import ApIdentityMapService
 from netconsole.services.device_web_service import matching_https_port_lines, parse_https_port
 from netconsole.services.h3c_collect_service import CommandResult
 from netconsole.services.fit_ap_link_info import normalize_interface_key
@@ -631,7 +631,7 @@ def collect_h3c_fit_ap_resources(
             )
             identity_started = time.monotonic()
             progress("正在更新 AP Identity...")
-            ApIdentityQueryService(repository.database).rebuild_index(
+            ApIdentityMapService(repository.database).publish_collection(
                 "ac_fit_ap_refresh_succeeded"
             )
             identity_elapsed_ms = max(0, int((time.monotonic() - identity_started) * 1000))

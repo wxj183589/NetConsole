@@ -38,7 +38,7 @@ from netconsole.services.ac.mesh_link_resident_polling_service import (
 )
 from netconsole.services.ac.ac_models import AcResourceRefreshRequest
 from netconsole.services.ac.ac_service import AcService
-from netconsole.services.ap_identity import ApIdentityQueryService
+from netconsole.services.ap_identity import ApIdentityMapService
 from netconsole.services.ground_unattended.eligibility import (
     GroundUnattendedEligibilityClassifier,
     StationaryTracker,
@@ -120,7 +120,7 @@ class GroundUnattendedSupervisor:
         network_service: SystemNetworkApplicationService | None = None,
         now_provider: Callable[[], datetime] | None = None,
         tick_seconds: float = 1.0,
-        ap_identity_query_service: ApIdentityQueryService | None = None,
+        ap_identity_query_service: ApIdentityMapService | None = None,
         task_service: Any | None = None,
     ) -> None:
         self.paths = paths
@@ -168,7 +168,7 @@ class GroundUnattendedSupervisor:
             self.deep_scheduler.inventory_sync = self.inventory_sync
         self.ap_identity_query_service = (
             ap_identity_query_service
-            or ApIdentityQueryService(Database(paths.site_db_path(site_id)))
+            or ApIdentityMapService(Database(paths.site_db_path(site_id)))
         )
         try:
             self.ap_identity_query_service.ensure_index("ground_unattended_startup")

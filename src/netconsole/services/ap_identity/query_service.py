@@ -29,7 +29,7 @@ _EXACT_ALIAS_ORDER = (
 _PEER_ALIAS_ORDER = _EXACT_ALIAS_ORDER[:5]
 
 
-class ApIdentityQueryService:
+class ApIdentityMapService:
     def __init__(
         self,
         database: Database,
@@ -50,6 +50,12 @@ class ApIdentityQueryService:
         self._health_cache = None
         self._health_pinned = False
         return result
+
+    def publish_collection(self, source: str) -> ApIdentityBuildResult:
+        """Publish the site map after a collector commits authoritative observations."""
+        if not source.strip():
+            raise ValueError("collection source is required")
+        return self.rebuild_index(source)
 
     def index_state(self) -> dict[str, object] | None:
         return self.repository.index_state(site_id=self.site_id)
@@ -667,4 +673,6 @@ def _matches_ap_role(row: Mapping[str, object], requested_role: str | None) -> b
     return entity_role == role
 
 
-__all__ = ["ApIdentityQueryService"]
+ApIdentityQueryService = ApIdentityMapService
+
+__all__ = ["ApIdentityMapService", "ApIdentityQueryService"]

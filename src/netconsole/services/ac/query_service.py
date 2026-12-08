@@ -65,7 +65,7 @@ from netconsole.repositories.ac_repository import AcRepository
 from netconsole.services.ac.fit_ap_resource_identity import coalesce_fit_ap_resource_rows
 from netconsole.services.ac.ac_models import is_ac_device_type
 from netconsole.services.ap_extension_import import normalize_ap_mac
-from netconsole.services.ap_identity import ApIdentityQueryService
+from netconsole.services.ap_identity import ApIdentityMapService
 from netconsole.services.ap_identity.normalizers import normalize_mac_key
 from netconsole.services.ap_topology import (
     ApTopologyEvidence,
@@ -479,7 +479,7 @@ class AcManagementQueryService:
     def _apply_identity_query(self, site_id: str, items: list[AcApDTO], query: str) -> list[AcApDTO]:
         if not normalize_mac_key(query):
             return items
-        identity_rows = ApIdentityQueryService(
+        identity_rows = ApIdentityMapService(
             Database(self._db_path(site_id))
         ).search_aps(query)
         matched_macs = {
