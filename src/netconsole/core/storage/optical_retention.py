@@ -11,7 +11,6 @@ from netconsole.core.optical_rx_threshold import evaluate_optical_rx
 from netconsole.core.sources.ap_business_optical import evaluate_ap_business_rx
 
 
-OPTICAL_HISTORY_LIMIT = 10
 OPTICAL_RETENTION_AUTHORITY = "bounded_v1"
 OPTICAL_ISSUE_STATUSES = frozenset(
     {"abnormal", "alarm", "link_abnormal", "link_down", "no_light", "notice", "warning"}
@@ -183,10 +182,17 @@ def _upsert_current(conn, projection: dict[str, Any], *, now: str) -> None:
     )
 
 
-def _insert_history(conn, projection: dict[str, Any], *, previous_state_json: str, now: str) -> None:
+def _insert_history(
+    conn,
+    projection: dict[str, Any],
+    *,
+    previous_state_json: str,
+    now: str,
+    change_kind: str = "change",
+) -> None:
     fields = (*_OPTICAL_COLUMNS, "previous_state_json", "changed_at", "change_kind", "created_at")
     values = [projection.get(field) for field in _OPTICAL_COLUMNS]
-    values.extend([previous_state_json, projection["collected_at"], "change", now])
+    values.extend([previous_state_json, projection["collected_at"], change_kind, now])
     conn.execute(
         f"INSERT INTO optical_history ({', '.join(fields)}) VALUES ({', '.join('?' for _ in fields)})",
         values,
@@ -215,20 +221,22 @@ def upsert_optical_current_and_history(
         tuple(projection[key] for key in _OPTICAL_KEYS),
     ).fetchone()
     if current is None:
+        _insert_history(conn, projection, previous_state_json="{}", now=now, change_kind="sample")
         _upsert_current(conn, projection, now=now)
         return projection
     current_data = dict(current)
     if str(current_data.get("state_fingerprint") or "") == projection["state_fingerprint"]:
+        _insert_history(
+            conn,
+            projection,
+            previous_state_json=str(current_data.get("state_json") or "{}"),
+            now=now,
+            change_kind="sample",
+        )
         _upsert_current(conn, projection, now=now)
         return {**current_data, **projection, "last_seen_at": projection["collected_at"]}
     _insert_history(conn, projection, previous_state_json=str(current_data.get("state_json") or "{}"), now=now)
     _upsert_current(conn, projection, now=now)
-    conn.execute(
-        "DELETE FROM optical_history WHERE site_id=? AND ap_identity=? AND side=? AND id NOT IN ("
-        "SELECT id FROM optical_history WHERE site_id=? AND ap_identity=? AND side=? "
-        "ORDER BY changed_at DESC, id DESC LIMIT ?)",
-        (*tuple(projection[key] for key in _OPTICAL_KEYS), *tuple(projection[key] for key in _OPTICAL_KEYS), OPTICAL_HISTORY_LIMIT),
-    )
     return {**current_data, **projection, "last_seen_at": projection["collected_at"]}
 
 
@@ -802,7 +810,6 @@ def merge_optical_current_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any
 
 
 __all__ = [
-    "OPTICAL_HISTORY_LIMIT",
     "OPTICAL_RETENTION_AUTHORITY",
     "OPTICAL_ISSUE_STATUSES",
     "build_optical_projection",

@@ -278,7 +278,7 @@ def test_device_fact_history_keeps_fact_compatibility_without_engineering_fallba
     assert facts.count_object_history("optical", "device-1", "GE1/0/1") == 0
 
 
-def test_fit_ap_refresh_uses_bounded_history_after_legacy_tables_are_retired(tmp_path) -> None:
+def test_fit_ap_refresh_keeps_optical_sample_after_legacy_tables_are_retired(tmp_path) -> None:
     repository = _repository(tmp_path)
     _drop_legacy_history_tables(repository)
     first_round = [
@@ -353,5 +353,9 @@ def test_fit_ap_refresh_uses_bounded_history_after_legacy_tables_are_retired(tmp
     assert current[0]["collected_at"] == "2026-08-01T00:32:00"
     assert current[0]["neighbor_interface"] == "GigabitEthernet1/0/9"
     assert repository.list_fit_ap_radio_history_by_ap(ap_one) == []
-    assert repository.list_fit_ap_optical_history_by_ap(ap_one) == []
+    optical_history = repository.list_fit_ap_optical_history_by_ap(ap_one)
+    assert len(optical_history) == 1
+    assert optical_history[0]["side"] == "ap"
+    assert optical_history[0]["change_kind"] == "sample"
+    assert optical_history[0]["collected_at"] == "2026-08-01T00:32:00"
     assert repository.list_fit_ap_resource_history("ac-1")

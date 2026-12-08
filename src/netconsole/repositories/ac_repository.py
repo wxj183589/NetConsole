@@ -2568,10 +2568,8 @@ class AcRepository:
                     f"SELECT COUNT(*) AS total FROM {table} WHERE site_id=? AND {identity_column}=?",
                     (self.site_id, str(ap_uuid)),
                 ).fetchone()
-        # The detail contract is Current + Recent10.  The list query already
-        # bounds each page, so keep its reported total aligned with the rows
-        # that the UI can actually expose.
-        return min(10, int(row["total"] if row is not None else 0))
+        total = int(row["total"] if row is not None else 0)
+        return total if normalized_kind == "optical" else min(10, total)
 
     def get_fit_ap_recent_change_counts(self, ap_uuid: str) -> dict[str, int]:
         counts = {"radio": 0, "lldp": 0, "optical": 0}

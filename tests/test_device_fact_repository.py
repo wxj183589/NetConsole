@@ -380,7 +380,7 @@ def test_list_optical_history_orders_by_collected_at_desc(tmp_path):
     repository.append_optical_history({"device_uuid": "device-1", "interface_name": "GE1/0/1", "collected_at": "2026-06-13T10:00:00", "rx_power": "-3.30 dBm"})
     repository.append_optical_history({"device_uuid": "device-1", "interface_name": "GE1/0/1", "collected_at": "2026-06-13T11:00:00", "rx_power": "-3.21 dBm"})
 
-    assert [item["rx_power"] for item in repository.list_optical_history("device-1", "GE1/0/1")] == ["-3.21 dBm", "-3.30 dBm"]
+    assert [item["rx_power"] for item in repository.list_optical_history("device-1", "GE1/0/1")] == ["-3.21 dBm", "-3.30 dBm", "-3.45 dBm"]
 
 
 def test_list_optical_history_for_uuids_reads_multiple_devices(tmp_path):
@@ -424,7 +424,7 @@ def test_list_optical_history_for_uuids_reads_multiple_devices(tmp_path):
     assert rows["device-2"][0]["rx_power"] == "-4.41 dBm"
 
 
-def test_optical_history_uses_power_tolerance_and_keeps_module_changes(tmp_path):
+def test_optical_history_keeps_samples_and_module_state_changes(tmp_path):
     repository = make_repository(tmp_path)
 
     def save(**values):
@@ -473,10 +473,19 @@ def test_optical_history_uses_power_tolerance_and_keeps_module_changes(tmp_path)
     )
 
     history = repository.list_optical_history("device-1", "GE1/0/1")
-    assert len(history) == 5
+    assert len(history) == 6
+    assert [row["change_kind"] for row in history] == [
+        "change",
+        "change",
+        "change",
+        "change",
+        "change",
+        "sample",
+    ]
     assert [row["status"] for row in history] == [
         "normal",
         "no_module",
+        "normal",
         "normal",
         "normal",
         "normal",
@@ -487,7 +496,40 @@ def test_optical_history_uses_power_tolerance_and_keeps_module_changes(tmp_path)
         "S2",
         "S1",
         "S1",
+        "S1",
     ]
+
+
+def test_optical_history_keeps_every_successful_sample_and_first_sample(tmp_path):
+    repository = make_repository(tmp_path)
+
+    for index in range(14):
+        repository.replace_optical_modules(
+            "device-1",
+            [{
+                "interface_name": "GE1/0/1",
+                "rx_power": "-8.00 dBm" if index < 13 else "-7.00 dBm",
+                "status": "normal",
+                "collected_at": f"2026-08-01T10:{index:02d}:00",
+            }],
+        )
+
+    history = repository.list_object_history_page(
+        "optical", "device-1", "GE1/0/1", limit=20
+    )
+    assert len(history) == 14
+    assert history[-1]["change_kind"] == "sample"
+    assert history[0]["change_kind"] == "change"
+    assert sum(row["change_kind"] == "sample" for row in history) == 13
+    assert sum(row["change_kind"] == "change" for row in history) == 1
+    assert repository.count_object_history("optical", "device-1", "GE1/0/1") == 14
+
+    reopened = make_repository(tmp_path)
+    persisted = reopened.list_object_history_page(
+        "optical", "device-1", "GE1/0/1", limit=20
+    )
+    assert len(persisted) == 14
+    assert persisted[0]["rx_power"] == "-7.00 dBm"
 
 
 def test_replace_lldp_neighbors_replaces_only_target_device(tmp_path):

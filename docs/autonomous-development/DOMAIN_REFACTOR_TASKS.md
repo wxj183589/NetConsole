@@ -88,3 +88,9 @@
 | 新 Schema 隔离重建 | PASS（九个主库） | a867734a。以 production_safe 重开后逐表指纹一致，九库完整性正常、外键违规 0，48 项定向测试通过。完整目录组装另验。 |
 | 采集、停止与双侧光衰 | PARTIAL | 模拟器 AC 成功解析两台 FIT-AP，交换机读到 55 个 RX 和两个 LLDP 邻居。FleetPing 停止后零 worker。AP 直连认证与可达性待解决。详见 UNATTENDED_1_5_24_LOCAL_ACCEPTANCE.md。 |
 | Renderer 编译及构建 | PASS | apps/desktop_renderer 的 pnpm build 完成 vue-tsc 与 Vite 构建。构建报告含 CSS highlight 和分块体积警告。 |
+
+## 2026-12-08 光衰历史事务回归
+
+AcRepository.replace_fit_ap_optical 对成功采样在同一个 SQLite 事务更新端点光衰最新值及历史事实。新旧值相同时仍记录采集样本，保留原始时间。端点侧别仍分别提交；失败结果不覆盖有效测量。历史表的本轮代码已移除自动十条裁剪。定向验证在 1,000 次重复读数和 11 次值变化后分别保留 1,000 条 sample 与 11 条 change。test_optical_retention.py、test_fit_ap_optical_partial_success.py 共 10 项通过，Ruff 通过。
+
+本轮补齐交换机侧光衰历史：首次成功采样和后续每次端点采样均在设备事实事务内追加历史，重复读数记 sample，变化记 change，移除交换机光衰 Recent10 清理。历史分页计数不再把 10 当作总数上限，LLDP 仍保持原有 Recent10 策略。`test_device_fact_repository.py`、`test_engineering_recent10_retention.py`、`test_optical_retention.py`、`test_fit_ap_optical_partial_success.py` 共 43 项通过。`test_ac_management.py -k fit_ap_optical` 18 项通过，Ruff 和 Python 编译通过。真实交换机端点入库读回仍未验证。

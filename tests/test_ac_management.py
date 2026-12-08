@@ -966,7 +966,10 @@ def test_fit_ap_optical_history_is_appended_and_sorted(tmp_path):
     )
 
     history = repository.list_fit_ap_optical_history_by_ap(ap_uuid)
-    assert {row["side"]: row["rx_power"] for row in history} == {"ap": "-7", "switch": "-17"}
+    latest_by_side = {}
+    for row in history:
+        latest_by_side.setdefault(row["side"], row["rx_power"])
+    assert latest_by_side == {"ap": "-7", "switch": "-17"}
     assert {row["side"] for row in history} == {"ap", "switch"}
     assert history[0]["ap_mac"] == "0011-2233-4455"
     assert history[0]["voltage"] == "3.31"
@@ -991,7 +994,7 @@ def test_fit_ap_optical_history_is_appended_and_sorted(tmp_path):
     assert projection_count == 0
 
 
-def test_fit_ap_optical_telemetry_jitter_does_not_create_change_event(tmp_path):
+def test_fit_ap_optical_telemetry_samples_are_retained(tmp_path):
     repository = AcRepository(make_database(tmp_path))
     repository.replace_fit_ap_resources(
         "ac-1", [{"ap_name": "ap-a", "serial_number": "SN-001"}]
@@ -1008,7 +1011,7 @@ def test_fit_ap_optical_telemetry_jitter_does_not_create_change_event(tmp_path):
             "SELECT COUNT(*) FROM optical_history WHERE ap_identity = ? AND side = 'AP'",
             (ap_uuid,),
         ).fetchone()[0]
-    assert pending == 1
+    assert pending == 2
 
     repository.replace_fit_ap_optical(
         "ac-1", [{"ap_uuid": ap_uuid, "rx_power": "-10.6", "optical_alarm_status": "no_light", "collected_at": "2026-01-01T00:02:00"}]
@@ -1018,10 +1021,10 @@ def test_fit_ap_optical_telemetry_jitter_does_not_create_change_event(tmp_path):
             "SELECT COUNT(*) FROM optical_history WHERE ap_identity = ? AND side = 'AP'",
             (ap_uuid,),
         ).fetchone()[0]
-    assert pending == 2
+    assert pending == 3
 
 
-def test_fit_ap_optical_identical_refresh_is_incremental_and_change_only(tmp_path):
+def test_fit_ap_optical_identical_refresh_keeps_successful_samples(tmp_path):
     repository = AcRepository(make_database(tmp_path))
     resources = [
         {"ap_uuid": f"ap-{index}", "ap_name": f"AP-{index}", "ap_mac": f"0011-2233-{index:04x}"}
@@ -1039,7 +1042,8 @@ def test_fit_ap_optical_identical_refresh_is_incremental_and_change_only(tmp_pat
     assert len(repository.list_fit_ap_optical("ac-1")) == 981
     with repository.database.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM ac_fit_ap_optical WHERE ac_device_uuid = 'ac-1'").fetchone()[0] == 981
-        assert conn.execute("SELECT COUNT(*) FROM optical_history WHERE side = 'AP'").fetchone()[0] == first_events
+        assert first_events == 981
+        assert conn.execute("SELECT COUNT(*) FROM optical_history WHERE side = 'AP'").fetchone()[0] == first_events * 2
 
 
 def test_fit_ap_optical_history_power_tolerance_and_status_change(tmp_path):
@@ -1051,13 +1055,13 @@ def test_fit_ap_optical_history_power_tolerance_and_status_change(tmp_path):
     with repository.database.connect() as conn:
         assert conn.execute(
             "SELECT COUNT(*) FROM optical_history WHERE ap_identity = 'ap-1' AND side = 'AP'"
-        ).fetchone()[0] == 1
+        ).fetchone()[0] == 2
     repository.replace_fit_ap_optical("ac-1", [{**base, "rx_power": "-10.25"}])
     repository.replace_fit_ap_optical("ac-1", [{**base, "rx_power": "-10.26", "optical_alarm_status": "alarm"}])
     with repository.database.connect() as conn:
         assert conn.execute(
             "SELECT COUNT(*) FROM optical_history WHERE ap_identity = 'ap-1' AND side = 'AP'"
-        ).fetchone()[0] == 3
+        ).fetchone()[0] == 4
 
 
 def test_fit_ap_lldp_history_is_appended_and_sorted(tmp_path):

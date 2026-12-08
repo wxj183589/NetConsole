@@ -1053,7 +1053,8 @@ class DeviceFactRepository:
                 f"WHERE site_id=? AND device_uuid=? AND LOWER(TRIM({object_column})) IN ({placeholders})",
                 (site_id, device_uuid, *aliases),
             ).fetchone()
-        return min(10, int(row["total"] if row is not None else 0))
+        total = int(row["total"] if row is not None else 0)
+        return total if normalized_kind in {"optical", "optical_module"} else min(10, total)
 
     def list_object_history_counts(self, device_uuid: str) -> list[dict[str, object]]:
         specs = (

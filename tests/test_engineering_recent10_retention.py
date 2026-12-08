@@ -81,7 +81,7 @@ def test_interface_same_state_and_changes_are_bounded(tmp_path) -> None:
         conn.close()
 
 
-def test_device_lldp_and_optical_same_state_do_not_create_recent(tmp_path) -> None:
+def test_device_lldp_history_is_bounded_but_optical_keeps_all_samples(tmp_path) -> None:
     database = _database(tmp_path)
     lldp = {"device_uuid": "sw-1", "local_interface": "GigabitEthernet1/0/1", "chassis_id": "00:aa:bb:cc:dd:ee", "neighbor_interface": "GE1/0/2", "neighbor_sysname": "SW-2"}
     optical = {"device_uuid": "sw-1", "interface_name": "GigabitEthernet1/0/1", "rx_power": "-7.77", "tx_power": "-2.00", "status": "normal"}
@@ -94,11 +94,17 @@ def test_device_lldp_and_optical_same_state_do_not_create_recent(tmp_path) -> No
             upsert_device_lldp_current_and_history(conn, {**lldp, "collected_at": timestamp}, site_id="site-a")
             upsert_device_optical_current_and_history(conn, {**optical, "collected_at": timestamp}, site_id="site-a")
         assert _count(conn, "device_lldp_neighbors_history") == 0
-        assert _count(conn, "device_optical_modules_history") == 0
+        assert _count(conn, "device_optical_modules_history") == 1001
         for index in range(100):
             upsert_device_lldp_current_and_history(conn, {**lldp, "neighbor_sysname": f"SW-{index + 2}"}, site_id="site-a")
             upsert_device_optical_current_and_history(conn, {**optical, "rx_power": f"-{8 + index / 100:.2f}"}, site_id="site-a")
         assert _count(conn, "device_lldp_neighbors_history") <= 10
-        assert _count(conn, "device_optical_modules_history") == 10
+        assert _count(conn, "device_optical_modules_history") == 1101
+        assert conn.execute(
+            "SELECT COUNT(*) FROM device_optical_modules_history WHERE change_kind='sample'"
+        ).fetchone()[0] == 1001
+        assert conn.execute(
+            "SELECT COUNT(*) FROM device_optical_modules_history WHERE change_kind='change'"
+        ).fetchone()[0] == 100
     finally:
         conn.close()

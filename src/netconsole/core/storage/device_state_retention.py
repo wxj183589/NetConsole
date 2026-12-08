@@ -1,4 +1,4 @@
-"""Bounded Current + Recent10 storage for device LLDP and optical facts."""
+"""Current device facts with change-only LLDP history and complete optical samples."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from typing import Any
 from netconsole.utils.interface_normalize import normalize_interface_name
 
 DEVICE_LLDP_HISTORY_LIMIT = 10
-DEVICE_OPTICAL_HISTORY_LIMIT = 10
 RETENTION_AUTHORITY = "bounded_v1"
 
 LLDP_COLUMNS = (
@@ -121,10 +120,19 @@ def _history_key_sql(prefix: str = "") -> str:
     )
 
 
-def _insert_history(conn, table: str, fields: tuple[str, ...], projection: dict[str, Any], *, previous_state_json: str, now: str) -> None:
+def _insert_history(
+    conn,
+    table: str,
+    fields: tuple[str, ...],
+    projection: dict[str, Any],
+    *,
+    previous_state_json: str,
+    now: str,
+    change_kind: str = "change",
+) -> None:
     all_fields = (*fields, "site_id", "state_json", "state_fingerprint", "previous_state_json", "changed_at", "source_revision", "change_kind", "created_at")
     values = [projection.get(field) for field in fields]
-    values.extend([projection["site_id"], projection["state_json"], projection["state_fingerprint"], previous_state_json, projection["collected_at"], projection["source_revision"], "change", now])
+    values.extend([projection["site_id"], projection["state_json"], projection["state_fingerprint"], previous_state_json, projection["collected_at"], projection["source_revision"], change_kind, now])
     conn.execute(
         f"INSERT INTO {table} ({', '.join(all_fields)}) VALUES ({', '.join('?' for _ in all_fields)})",
         values,
@@ -246,42 +254,39 @@ def upsert_device_optical_current_and_history(
         values[fields.index("last_seen_at")] = projection["collected_at"]
         values[fields.index("changed_at")] = None
         conn.execute(f"INSERT INTO device_optical_modules ({', '.join(fields)}) VALUES ({', '.join('?' for _ in fields)})", values)
+        _insert_history(
+            conn,
+            "device_optical_modules_history",
+            OPTICAL_COLUMNS,
+            projection,
+            previous_state_json="{}",
+            now=timestamp,
+            change_kind="sample",
+        )
         return projection
     current_data = dict(current)
     changed = _text(current_data.get("state_fingerprint")) != projection["state_fingerprint"]
-    if changed:
-        _insert_history(conn, "device_optical_modules_history", OPTICAL_COLUMNS, projection, previous_state_json=_text(current_data.get("state_json")) or "{}", now=timestamp)
+    _insert_history(
+        conn,
+        "device_optical_modules_history",
+        OPTICAL_COLUMNS,
+        projection,
+        previous_state_json=_text(current_data.get("state_json")) or "{}",
+        now=timestamp,
+        change_kind="change" if changed else "sample",
+    )
     if preserve_current:
-        if changed:
-            history_key = (projection["site_id"], *key)
-            conn.execute(
-                "DELETE FROM device_optical_modules_history WHERE site_id=? AND device_uuid=? "
-                "AND lower(interface_name)=? AND id NOT IN (SELECT id FROM device_optical_modules_history "
-                "WHERE site_id=? AND device_uuid=? AND lower(interface_name)=? "
-                "ORDER BY changed_at DESC, id DESC LIMIT ?)",
-                (*history_key, *history_key, DEVICE_OPTICAL_HISTORY_LIMIT),
-            )
         return current_data
     fields = (*OPTICAL_COLUMNS, "site_id", "state_json", "state_fingerprint", "last_seen_at", "changed_at", "source_revision")
     values = [projection.get(field) for field in OPTICAL_COLUMNS]
     values.extend([projection["site_id"], projection["state_json"], projection["state_fingerprint"], projection["collected_at"], projection["collected_at"] if changed else current_data.get("changed_at"), projection["source_revision"], current_data["id"]])
     assignments = ", ".join(f"{field}=?" for field in fields)
     conn.execute(f"UPDATE device_optical_modules SET {assignments} WHERE id=?", values)
-    if changed:
-        history_key = (projection["site_id"], *key)
-        conn.execute(
-            "DELETE FROM device_optical_modules_history WHERE site_id=? AND device_uuid=? "
-            "AND lower(interface_name)=? AND id NOT IN (SELECT id FROM device_optical_modules_history "
-            "WHERE site_id=? AND device_uuid=? AND lower(interface_name)=? "
-            "ORDER BY changed_at DESC, id DESC LIMIT ?)",
-            (*history_key, *history_key, DEVICE_OPTICAL_HISTORY_LIMIT),
-        )
     return {**current_data, **projection, "last_seen_at": projection["collected_at"]}
 
 
 __all__ = [
     "DEVICE_LLDP_HISTORY_LIMIT",
-    "DEVICE_OPTICAL_HISTORY_LIMIT",
     "device_lldp_retention_authority_enabled",
     "device_optical_retention_authority_enabled",
     "upsert_device_lldp_current_and_history",

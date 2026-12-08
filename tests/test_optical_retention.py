@@ -22,7 +22,7 @@ def _optical_row(ap_uuid: str, rx: str, collected_at: str) -> dict[str, object]:
     }
 
 
-def test_optical_current_deduplicates_identical_values_and_bounds_history(tmp_path) -> None:
+def test_optical_current_persists_every_successful_sample_and_keeps_change_history(tmp_path) -> None:
     repository = AcRepository(Database(tmp_path / "devices.db"))
     repository.database.initialize()
     row = _optical_row("ap-1", "-10.00", "2026-08-01T00:00:00")
@@ -37,7 +37,10 @@ def test_optical_current_deduplicates_identical_values_and_bounds_history(tmp_pa
         ).fetchone()[0] == 1
         assert connection.execute(
             "SELECT COUNT(*) FROM optical_history WHERE ap_identity='ap-1' AND side='AP'"
-        ).fetchone()[0] == 0
+        ).fetchone()[0] == 1000
+        assert connection.execute(
+            "SELECT COUNT(*) FROM optical_history WHERE ap_identity='ap-1' AND side='AP' AND change_kind='sample'"
+        ).fetchone()[0] == 1000
 
     for index in range(11):
         repository.replace_fit_ap_optical(
@@ -47,7 +50,10 @@ def test_optical_current_deduplicates_identical_values_and_bounds_history(tmp_pa
     with repository.database.connect_readonly() as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM optical_history WHERE ap_identity='ap-1' AND side='AP'"
-        ).fetchone()[0] == 10
+        ).fetchone()[0] == 1011
+        assert connection.execute(
+            "SELECT COUNT(*) FROM optical_history WHERE ap_identity='ap-1' AND side='AP' AND change_kind='change'"
+        ).fetchone()[0] == 11
 
 
 def test_ap_optical_treatment_is_one_row_across_abnormal_recovery_and_recurrence(tmp_path) -> None:
@@ -139,6 +145,15 @@ def test_endpoint_readings_remain_independent_after_restart(tmp_path) -> None:
     assert (attempt["status"], attempt["collected_at"], attempt["rx_power"]) == ("timeout", failed_at, "-7")
     rows = {r["side"]: (r["rx_dbm"], r["collected_at"]) for r in reopened.list_optical_current("ap-1")}
     assert rows == {"AP": ("-7", t2), "SWITCH": ("-18", "2026-12-01T11:59:00")}
+    with reopened.database.connect_readonly() as connection:
+        samples = {
+            row["side"]: connection.execute(
+                "SELECT COUNT(*) FROM optical_history WHERE ap_identity='ap-1' AND side=?",
+                (row["side"],),
+            ).fetchone()[0]
+            for row in reopened.list_optical_current("ap-1")
+        }
+    assert samples == {"AP": 3, "SWITCH": 1}
 
 def test_optical_projection_uses_committed_revision_across_repository_instances(tmp_path, monkeypatch) -> None:
     db = Database(tmp_path / "devices.db")
