@@ -141,10 +141,11 @@ describe('AC Management polling store', () => {
     await vi.runAllTicks()
     await Promise.resolve()
     await Promise.resolve()
-    const calls = vi.mocked(listAcAps).mock.calls.length
+    await vi.advanceTimersByTimeAsync(31_000)
+    expect(listAcAps).not.toHaveBeenCalled()
     store.stopPolling()
     await vi.advanceTimersByTimeAsync(60_000)
-    expect(listAcAps).toHaveBeenCalledTimes(calls)
+    expect(listAcAps).not.toHaveBeenCalled()
     expect('startFitApRefresh' in store).toBe(true)
     expect('save' in store).toBe(false)
     expect('startFitApDelete' in store).toBe(true)

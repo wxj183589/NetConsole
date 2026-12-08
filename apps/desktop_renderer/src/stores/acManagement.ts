@@ -80,8 +80,6 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   let snapshotBusy = false
   let polling = false
   let summaryTimer: number | null = null
-  let apsTimer: number | null = null
-  let detailTimer: number | null = null
   let snapshotTimer: number | null = null
   let taskTimer: number | null = null
   let actionTaskTimer: number | null = null
@@ -237,7 +235,7 @@ export const useAcManagementStore = defineStore('ac-management', () => {
 
   async function manualRefresh(): Promise<void> {
     await refreshSummary()
-    await Promise.all([refreshAps(), refreshSnapshots(), refreshSelected()])
+    await refreshSnapshots()
   }
 
   async function startRefresh(kind: 'ac' | 'fit-ap' | 'ap-detail' | 'optical', apId = ''): Promise<void> {
@@ -414,7 +412,6 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     selected.value = null
     aps.value = []
     total.value = 0
-    void refreshAps(true)
     if (acChanged) {
       snapshotPage.value = 1
       void refreshSnapshots()
@@ -454,31 +451,21 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     void manualRefresh()
     void recoverRefreshTask()
     scheduleSummary()
-    scheduleAps()
-    scheduleDetail()
     scheduleSnapshots()
   }
 
   function stopPolling(): void {
     polling = false
-    for (const timer of [summaryTimer, apsTimer, detailTimer, snapshotTimer, taskTimer, actionTaskTimer]) {
+    for (const timer of [summaryTimer, snapshotTimer, taskTimer, actionTaskTimer]) {
       if (timer !== null) window.clearTimeout(timer)
     }
-    summaryTimer = apsTimer = detailTimer = snapshotTimer = null
+    summaryTimer = snapshotTimer = null
     taskTimer = null
     actionTaskTimer = null
   }
 
   function scheduleSummary(): void {
     summaryTimer = schedule(refreshSummary, 'summary', 15_000, scheduleSummary)
-  }
-
-  function scheduleAps(): void {
-    apsTimer = schedule(refreshAps, 'aps', 30_000, scheduleAps)
-  }
-
-  function scheduleDetail(): void {
-    detailTimer = schedule(refreshSelected, 'detail', 15_000, scheduleDetail)
   }
 
   function scheduleSnapshots(): void {

@@ -365,7 +365,7 @@ function mountView(selectedOptical = optical()): VueWrapper {
   })
 }
 
-describe('AC Management optical detail behavior', () => {
+describe('AC management controller actions', () => {
   beforeEach(() => {
     setRendererFeaturesForTest({
       'capability.ac.dangerous_actions': { visible: true, enabled: true },
@@ -392,7 +392,7 @@ describe('AC Management optical detail behavior', () => {
     expect(wrapper.text()).toContain('一键固化新上线 AP')
     expect(wrapper.text()).toContain('一键开启 AP 远程登入')
     expect(wrapper.text()).toContain('导出 OmniPeek 名称表')
-    expect(wrapper.find('[data-table-id="ac-fit-ap-resources"]').attributes('data-menu-count')).toBe('5')
+    expect(wrapper.find('[data-table-id="ac-config-snapshots"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -402,149 +402,13 @@ describe('AC Management optical detail behavior', () => {
     expect(wrapper.text()).not.toContain('AC 任务 · 运行中')
     expect(wrapper.text()).not.toContain('打开任务中心')
     expect(wrapper.find('.task-summary').exists()).toBe(false)
-    expect(wrapper.find('[data-table-id="ac-fit-ap-resources"]').exists()).toBe(true)
+    expect(wrapper.find('[data-table-id="ac-fit-ap-resources"]').exists()).toBe(false)
 
     await wrapper.findAll('button').find((button) => button.text().includes('更新 AC 信息'))!.trigger('click')
     await wrapper.findAll('button').find((button) => button.text().includes('更新 FIT-AP 资源'))!.trigger('click')
 
     expect(mocks.store!.startAcInfoRefresh).toHaveBeenCalledOnce()
     expect(mocks.store!.startFitApRefresh).toHaveBeenCalledOnce()
-    wrapper.unmount()
-  })
-
-  it('renders generated FIT-AP resource filter options', async () => {
-    const wrapper = mountView()
-
-    await wrapper.findAll('button').find((button) => button.text().includes('更多筛选'))?.trigger('click')
-
-    expect(wrapper.find('[placeholder="全部归属站点"]').exists()).toBe(false)
-    expect(wrapper.text()).not.toContain('小洋江-鄞州大道')
-    expect(wrapper.text()).toContain('WA6522')
-    expect(wrapper.text()).toContain('01-小洋江站1')
-    wrapper.unmount()
-  })
-
-  it('shows a preserved AP MAC independently from an offline AP address', async () => {
-    const wrapper = mountView()
-    Object.assign((mocks.store!.selected as Record<string, Record<string, unknown>>).ap, {
-      ip: '',
-      mac: 'bc5a-3457-b5e0',
-      status: 'offline',
-    })
-    await wrapper.vm.$nextTick()
-
-    expect(wrapper.find('.detail-heading p').text()).toBe('-- · bc5a-3457-b5e0')
-    expect(wrapper.find('.detail-heading .el-tag').text()).toBe('离线')
-    wrapper.unmount()
-  })
-
-  it('keeps external terminal enabled in Electron and disabled with a reason in Browser mode', () => {
-    const wrapper = mountView()
-    const menu = wrapper.findComponent(dataTableStub).props('contextMenuItems') as Array<Record<string, unknown>>
-    const external = menu.find((item) => item.key === 'external-terminal')!
-    const row = { id: 'ap-1', name: 'AP-1', ip: '10.0.0.2', status: 'online' }
-
-    expect((external.disabled as (context: unknown) => boolean)({ row })).toBe(false)
-    mocks.hostType = 'browser'
-    const browserWrapper = mountView()
-    const browserMenu = browserWrapper.findComponent(dataTableStub).props('contextMenuItems') as Array<Record<string, unknown>>
-    const browserExternal = browserMenu.find((item) => item.key === 'external-terminal')!
-    expect((browserExternal.disabled as (context: unknown) => boolean)({ row })).toBe(true)
-    expect((browserExternal.disabledReason as (context: unknown) => string)({ row })).toContain('仅桌面版')
-    wrapper.unmount()
-    browserWrapper.unmount()
-    resetRendererFeaturesForTest()
-  })
-
-  it('does not render or call the removed FIT-AP remote login profile flow', async () => {
-    mocks.getExternalTerminalOptions.mockResolvedValue({
-      default_terminal_type: 'securecrt',
-      options: [{ terminal_type: 'securecrt', label: 'SecureCRT' }],
-    })
-    const legacyMissingCode = ['AP', 'CREDENTIALS', 'MISSING'].join('_')
-    mocks.openExternalTerminal.mockRejectedValue(Object.assign(new Error('legacy missing credentials'), { code: legacyMissingCode }))
-    const wrapper = mountView()
-    const menu = wrapper.findComponent(dataTableStub).props('contextMenuItems') as Array<Record<string, unknown>>
-    const external = menu.find((item) => item.key === 'external-terminal')!
-
-    await (external.action as (context: unknown) => Promise<void>)({
-      row: { id: 'ap-1', name: 'AP-1', ip: '10.0.0.2', status: 'online' },
-    })
-    await vi.waitFor(() => expect(mocks.openExternalTerminal).toHaveBeenCalledWith('ap-1', 'ac-1', 'securecrt'))
-
-    expect(wrapper.text()).not.toContain(['配置 FIT-AP', '远程登录'].join(' '))
-    expect(wrapper.text()).not.toContain(['保存并', '打开终端'].join(''))
-    expect(wrapper.text()).not.toContain(['远程登录', '密码'].join(''))
-    wrapper.unmount()
-  })
-
-  it('colors only the side that actually triggers the optical alarm', () => {
-    const wrapper = mountView()
-
-    const txPower = wrapper.find('[data-testid="optical-tx-power"]')
-    const apRxPower = wrapper.find('[data-testid="optical-ap-rx-power"]')
-    const switchRxPower = wrapper.find('[data-testid="optical-switch-rx-power"]')
-    const threshold = wrapper.find('[data-testid="optical-threshold-status"]')
-
-    expect(txPower.text()).toBe('-6.13 dBm')
-    expect(txPower.classes()).toContain('optical-value-muted')
-    expect(txPower.classes()).not.toContain('optical-value-danger')
-    expect(apRxPower.text()).toBe('-8.63 dBm')
-    expect(apRxPower.classes()).toContain('optical-value-normal')
-    expect(apRxPower.classes()).not.toContain('optical-value-danger')
-    expect(switchRxPower.text()).toBe('-19.75 dBm')
-    expect(switchRxPower.classes()).toContain('optical-value-danger')
-    expect(threshold.text()).toContain('光衰大')
-    expect(threshold.classes()).toContain('optical-value-danger')
-    expect(wrapper.find('[data-testid="optical-judgement"]').text()).toBe('异常')
-    wrapper.unmount()
-  })
-
-  it('renders a low Rx sample as normal when the configured threshold permits it in the detail view', () => {
-    const wrapper = mountView(optical({
-      optical_status: 'normal',
-      optical_severity: 'normal',
-      raw_status: 'normal',
-      ap_rx_status: 'normal',
-      switch_rx_status: 'normal',
-      tx_power_status: 'unknown',
-      is_current_anomaly: false,
-      anomaly_reason: '光衰结果正常',
-      rx_power: '-7.72',
-      switch_rx_power: '-14.50',
-      optical_rx_threshold_dbm: -15,
-      tx_power: '-19.10',
-      threshold_status: '正常',
-    }))
-
-    expect(wrapper.get('[data-testid="optical-ap-rx-power"]').classes()).toContain('optical-value-normal')
-    expect(wrapper.get('[data-testid="optical-switch-rx-power"]').classes()).toContain('optical-value-normal')
-    expect(wrapper.get('[data-testid="optical-tx-power"]').classes()).toContain('optical-value-muted')
-    expect(wrapper.get('[data-testid="optical-threshold-status"]').text()).not.toContain('光衰大')
-    expect(wrapper.get('[data-testid="optical-judgement"]').text()).toBe('正常')
-    expect(wrapper.text()).toContain('交换机侧收光正常：-14.50 dBm')
-    expect(wrapper.text()).not.toContain('光衰大')
-    expect(wrapper.text()).not.toContain('严重告警')
-    wrapper.unmount()
-  })
-
-  it('uses stale tone instead of current danger when data is expired', () => {
-    const wrapper = mountView(optical({ data_freshness: 'stale', is_current_anomaly: false }))
-    const switchRxPower = wrapper.find('[data-testid="optical-switch-rx-power"]')
-
-    expect(switchRxPower.classes()).toContain('optical-value-stale')
-    expect(switchRxPower.classes()).not.toContain('optical-value-danger')
-    expect(wrapper.find('[data-testid="optical-judgement"]').text()).toBe('数据已过期')
-    wrapper.unmount()
-  })
-
-  it('does not append dBm to empty optical values', () => {
-    const wrapper = mountView(optical({ rx_power: '', ap_rx_status: 'unknown' }))
-    const apRxPower = wrapper.find('[data-testid="optical-ap-rx-power"]')
-
-    expect(apRxPower.text()).toBe('--')
-    expect(apRxPower.text()).not.toContain('dBm')
-    expect(apRxPower.classes()).toContain('optical-value-muted')
     wrapper.unmount()
   })
 
