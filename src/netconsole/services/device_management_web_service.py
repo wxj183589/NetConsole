@@ -1090,13 +1090,8 @@ class DeviceManagementWebService:
                 "device_subcategory",
                 "login_protocol",
                 "remark",
-                "project_phase",
                 "work_scope_status",
                 "work_scope_reason",
-                "station_uid",
-                "section_uid",
-                "engineering_node_uid",
-                "service_station_uids",
                 "location",
             ],
             unsupported_fields=[
@@ -1450,6 +1445,9 @@ class DeviceManagementWebService:
             ):
                 raise ValueError("参与收集与参与范围状态设置冲突")
             patch["work_scope_status"] = mapped_status
+        engineering_fields = {"project_phase", "station_uid", "engineering_node_uid", "section_uid", "service_station_uids"}
+        if engineering_fields.intersection(fields):
+            raise DeviceMaintenanceNotSupportedError("工程归属与建设阶段请在轨道交通中维护")
         mapping = {
             "login_protocol": "protocol",
             "mac_address": "mac_address",
@@ -1638,6 +1636,9 @@ class DeviceManagementWebService:
                 "device_uuid": None,
                 "primary_address": "",
                 "normalized_primary_address": None,
+                "station": "",
+                "station_id": "",
+                "project_phase": "unspecified",
                 "created_at": None,
                 "updated_at": None,
             }
@@ -1799,6 +1800,8 @@ class DeviceManagementWebService:
         self, payload: DeviceClassificationUpdateRequestDTO
     ) -> DeviceClassificationUpdateDTO:
         devices, _groups, _facts = self._repositories(self.current_site_id())
+        if payload.project_phase is not None:
+            raise ValueError("建设阶段请在轨道交通中维护")
         if any(
             value is not None
             for value in (
@@ -2934,6 +2937,15 @@ class DeviceManagementWebService:
         groups: DeviceGroupRepository,
     ) -> Device:
         values = payload.model_dump()
+        for field in ("station", "project_phase"):
+            requested = values.pop(field, None)
+            if field not in payload.model_fields_set:
+                continue
+            prior = getattr(existing, field, None)
+            if requested not in (prior, "", None):
+                raise ValueError("工程归属与建设阶段请在轨道交通中维护")
+        if existing is None:
+            values["project_phase"] = "unspecified"
         for virtual_field in (
             "device_role",
             "device_category",
@@ -4318,7 +4330,7 @@ class DeviceManagementWebService:
             else None
         )
         write_payload = DeviceWriteRequestDTO.model_validate(
-            payload.model_dump(exclude={"protocol", "device_uuid"})
+            payload.model_dump(exclude={"protocol", "device_uuid", "station", "project_phase"}, exclude_unset=True)
         )
         device = self._device_from_write(write_payload, existing, groups)
         protocol = payload.protocol.upper()

@@ -1250,14 +1250,15 @@ def test_device_create_defaults_and_duplicate_preserves_explicit_scope(
     )
 
     assert defaulted.status_code == 201, defaulted.text
-    assert defaulted.json()["device"]["project_phase"] == "phase_1"
+    assert defaulted.json()["device"]["project_phase"] == "unspecified"
     assert defaulted.json()["device"]["work_scope_status"] == "included"
-    assert explicit.status_code == 201, explicit.text
-    source_uuid = explicit.json()["device"]["device_uuid"]
+    assert explicit.status_code == 422, explicit.text
+    source = devices.create(Device(name="Legacy scope", primary_address="192.0.2.82", project_phase="phase_2", work_scope_status="excluded"))
+    source_uuid = str(source.device_uuid)
     duplicated = client.post(f"/api/device-management/devices/{source_uuid}/duplicate")
 
     assert duplicated.status_code == 201, duplicated.text
-    assert duplicated.json()["device"]["project_phase"] == "phase_2"
+    assert duplicated.json()["device"]["project_phase"] == "unspecified"
     assert duplicated.json()["device"]["work_scope_status"] == "excluded"
     assert devices.get_by_uuid(source_uuid).project_phase == "phase_2"
 
@@ -4713,11 +4714,14 @@ def test_device_list_defaults_to_included_and_supports_classification_filters(
     tmp_path: Path,
 ) -> None:
     client, _service, _adapter, devices, _facts, mr, sw = _fixture(tmp_path)
+    from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
+    with devices.database.connect() as conn:
+        save_device_engineering(conn, str(sw.device_uuid), "demo", project_phase="phase_2")
+        conn.commit()
     response = client.patch(
         "/api/device-management/devices/classification",
         json={
             "device_uuids": [sw.device_uuid],
-            "project_phase": "phase_2",
             "work_scope_status": "excluded",
             "reason": "暂不参与当前调试",
         },
@@ -4995,7 +4999,7 @@ def test_device_maintenance_patch_is_sparse_audited_and_revision_guarded(
         },
     )
     assert atomic_failure.status_code == 422
-    assert atomic_failure.json()["detail"]["code"] == "RELATION_REFERENCE_MISSING"
+    assert atomic_failure.json()["detail"]["code"] == "NOT_SUPPORTED"
     assert devices.get_by_uuid(str(sw.device_uuid)).system_name == before_atomic.system_name
 
 
@@ -5068,7 +5072,7 @@ def test_batch_maintenance_classification_and_explicit_field_conflicts(
 def test_batch_maintenance_all_skipped_is_completed_and_exportable(
     tmp_path: Path,
 ) -> None:
-    client, _service, _adapter, devices, _facts, _mr, sw = _fixture(
+    client, service, _adapter, devices, _facts, _mr, sw = _fixture(
         tmp_path, app_root=Path(__file__).parents[1]
     )
     current = devices.get_by_uuid(str(sw.device_uuid))
@@ -5078,7 +5082,7 @@ def test_batch_maintenance_all_skipped_is_completed_and_exportable(
         json={
             "device_uuids": [str(sw.device_uuid)],
             "base_revision": revision,
-            "fields": {"project_phase": current.project_phase},
+            "fields": {"remark": current.remark},
         },
     )
     assert preview.status_code == 200, preview.text
@@ -5101,10 +5105,20 @@ def test_batch_maintenance_all_skipped_is_completed_and_exportable(
         f"/api/device-management/devices/batch-maintenance/{body['batch_id']}/export"
     )
     assert export.status_code == 202, export.text
+    task_id = export.json()["task_id"]
+    deadline = monotonic() + 15
+    while monotonic() < deadline:
+        result = service.get_export_task(task_id)
+        if result.task_status in {"COMPLETED", "FAILED", "CANCELLED"}:
+            break
+        sleep(0.05)
+    else:
+        pytest.fail("设备维护结果导出未进入终态")
+    assert result.task_status == "COMPLETED"
 
 
 def test_batch_maintenance_persists_partial_result_and_retries_failures_only(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, service, _adapter, devices, _facts, _mr, sw = _fixture(tmp_path)
     ac = devices.create(
@@ -5119,12 +5133,24 @@ def test_batch_maintenance_persists_partial_result_and_retries_failures_only(
         conn.commit()
     revision = devices.base_revision()
 
+    original_apply = DeviceRepository.apply_maintenance_patch
+    def fail_second(self, device_uuid, **kwargs):
+        if device_uuid == str(sw.device_uuid):
+            error = ValueError("fixture failure")
+            self.record_maintenance_failure(
+                batch_id=kwargs["batch_id"], site_id=kwargs["site_id"], device_uuid=device_uuid,
+                actor=kwargs["actor"], patch=kwargs["patch"], before={}, error_code="FIXTURE_ERROR",
+                error_message=str(error), attempt=kwargs["attempt"],
+            )
+            raise error
+        return original_apply(self, device_uuid, **kwargs)
+    monkeypatch.setattr(DeviceRepository, "apply_maintenance_patch", fail_second)
     preview = client.post(
         "/api/device-management/devices/batch-maintenance/preview",
         json={
             "device_uuids": [str(ac.device_uuid), str(sw.device_uuid)],
             "base_revision": revision,
-            "fields": {"service_station_uids": ["station-maint"]},
+            "fields": {"remark": "maintenance result"},
         },
     )
     assert preview.status_code == 200, preview.text
@@ -5343,16 +5369,16 @@ def test_edit_profile_returns_revision_and_relationship_set_replaces_and_clears(
             },
         },
     )
-    assert replaced.status_code == 200, replaced.text
+    assert replaced.status_code == 422, replaced.text
     with database.connect_readonly() as conn:
         assert conn.execute(
             "SELECT node_uid FROM rail_infra_device_link WHERE device_uuid=?",
             (str(sw.device_uuid),),
-        ).fetchone()[0] == "station-new"
+        ).fetchone()[0] == "station-old"
         assert conn.execute(
             "SELECT section_uid FROM rail_infra_device_section WHERE device_uuid=?",
             (str(sw.device_uuid),),
-        ).fetchone()[0] == "section-new"
+        ).fetchone()[0] == "section-old"
 
     cleared = client.patch(
         f"/api/device-management/devices/{sw.device_uuid}/maintenance",
@@ -5361,16 +5387,16 @@ def test_edit_profile_returns_revision_and_relationship_set_replaces_and_clears(
             "fields": {"station_uid": "", "section_uid": ""},
         },
     )
-    assert cleared.status_code == 200, cleared.text
+    assert cleared.status_code == 422, cleared.text
     with database.connect_readonly() as conn:
         assert conn.execute(
             "SELECT 1 FROM rail_infra_device_link WHERE device_uuid=?",
             (str(sw.device_uuid),),
-        ).fetchone() is None
+        ).fetchone() is not None
         assert conn.execute(
             "SELECT 1 FROM rail_infra_device_section WHERE device_uuid=?",
             (str(sw.device_uuid),),
-        ).fetchone() is None
+        ).fetchone() is not None
         actions = {
             str(row[0])
             for row in conn.execute(
@@ -5379,4 +5405,4 @@ def test_edit_profile_returns_revision_and_relationship_set_replaces_and_clears(
                 (str(sw.device_uuid), str(sw.device_uuid)),
             )
         }
-    assert actions == {"create", "terminate"}
+    assert actions == set()

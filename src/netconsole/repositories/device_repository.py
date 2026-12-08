@@ -234,6 +234,12 @@ class DeviceRepository:
             if current is None:
                 raise KeyError(f"Device not found: {device_id}")
             current_values = dict(current)
+            if self._table_exists(conn, "rail_device_engineering") and conn.execute(
+                "SELECT 1 FROM rail_device_engineering WHERE device_uuid=?",
+                (current_values["device_uuid"],),
+            ).fetchone():
+                for field in ("station", "station_id", "project_phase"):
+                    record.pop(field, None)
             current_states = read_device_credential_states(
                 conn, [str(device.device_uuid or current_values.get("device_uuid") or "")]
             ).get(str(device.device_uuid or current_values.get("device_uuid") or ""), {})

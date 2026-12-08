@@ -389,7 +389,7 @@ const batchClassificationColumns: NcTableColumn<DeviceClassificationBatchResult>
   { key: 'success', label: '结果', valueType: 'status', cellKind: 'tag', stretch: 'none' },
   { key: 'message', label: '说明', valueType: 'text', stretch: 'priority' },
 ]
-const DEVICE_CREATE_DEFAULTS = { project_phase: 'phase_1' as const, work_scope_status: 'included' as const }
+const DEVICE_CREATE_DEFAULTS = { work_scope_status: 'included' as const }
 const writeForm = reactive<DeviceWriteRequest>({ name: '', primary_address: '', device_vendor: 'H3C', device_type: 'SW', device_role: 'SW', device_category: 'NETWORK', device_subcategory: 'SWITCH', ...DEVICE_CREATE_DEFAULTS, work_scope_reason: '', ssh_enabled: true, ssh_port: 22, telnet_enabled: false, telnet_port: 23, snmp_enabled: true, snmp_v2c_enabled: true, snmp_port: 161 })
 const writeVendor = computed(() => catalogVendors.value.find((vendor) => vendor.value === writeForm.device_vendor))
 const writeCategoryOptions = computed(() => writeVendor.value?.categories ?? [])
@@ -1088,7 +1088,6 @@ function currentDeviceWriteValues(): DeviceWriteRequest | null {
   return {
     name: profile.name,
     system_name: profile.system_name,
-    station: profile.station,
     location: profile.location,
     group_id: profile.group_id,
     device_vendor: profile.device_vendor,
@@ -1096,7 +1095,6 @@ function currentDeviceWriteValues(): DeviceWriteRequest | null {
     device_role: profile.device_role,
     device_category: profile.device_category === 'UNCLASSIFIED' ? '' : profile.device_category,
     device_subcategory: profile.device_subcategory === 'UNCLASSIFIED' ? '' : profile.device_subcategory,
-    project_phase: profile.project_phase,
     work_scope_status: profile.work_scope_status,
     work_scope_reason: profile.work_scope_reason,
     primary_address: profile.primary_address,
@@ -1227,7 +1225,7 @@ function openCreate(): void {
   writeMode.value = 'create'
   resetSecretClears()
   Object.assign(writeForm, {
-    name: '', system_name: '', station: '', location: '', group_id: null, device_vendor: 'H3C', device_type: 'SW', device_role: 'SW', device_category: 'NETWORK', device_subcategory: 'SWITCH', ...DEVICE_CREATE_DEFAULTS, work_scope_reason: '', primary_address: '', backup_address: '',
+    name: '', system_name: '', location: '', group_id: null, device_vendor: 'H3C', device_type: 'SW', device_role: 'SW', device_category: 'NETWORK', device_subcategory: 'SWITCH', ...DEVICE_CREATE_DEFAULTS, work_scope_reason: '', primary_address: '', backup_address: '',
     ssh_enabled: true, ssh_port: 22, ssh_username: '', ssh_password: '', telnet_enabled: false, telnet_port: 23, telnet_username: '', telnet_password: '',
     tunnel_enabled: false, tunnel1_enabled: false, tunnel1_host: '', tunnel1_port: 22, tunnel1_username: '', tunnel1_password: '', tunnel2_enabled: false, tunnel2_host: '', tunnel2_port: 22, tunnel2_username: '', tunnel2_password: '',
     snmp_enabled: true, snmp_v1_enabled: false, snmp_v2c_enabled: true, snmp_port: 161, snmp_ro_community: '', snmp_timeout_ms: 2000, snmp_retries: 1,
@@ -1351,6 +1349,8 @@ function clearWriteSecrets(): void {
 
 function deviceWritePayload(): DeviceWriteRequest {
   const payload: DeviceWriteRequest = { ...writeForm }
+  delete payload.station
+  delete payload.project_phase
   const clearSecretFields = (Object.keys(secretClears) as DeviceSecretField[]).filter((field) => secretClears[field])
   for (const field of clearSecretFields) delete payload[field]
   if (clearSecretFields.length) payload.clear_secret_fields = clearSecretFields

@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from netconsole.models.device import (
-    DEFAULT_PROJECT_PHASE,
     DEFAULT_WORK_SCOPE_STATUS,
     Device,
     legacy_operation_status_to_work_scope_status,
@@ -26,6 +25,7 @@ from netconsole.models.device_classification import (
     validate_classification_selection,
 )
 from netconsole.repositories.device_group_repository import DeviceGroupRepository
+from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.utils.text_encoding import FILE_ENCODING_ERROR, TEXT_ENCODINGS
 from netconsole.services.file_contract import ImportValidationError, read_validated_csv_rows, validate_csv_import
@@ -364,6 +364,8 @@ class DeviceImportExportService:
                     record = device.to_record()
                     record.update({"created_at": now, "updated_at": now})
                     record.pop("id", None)
+                    for key in ("station", "station_id", "project_phase"):
+                        record.pop(key, None)
                     columns = list(record)
                     try:
                         conn.execute(
@@ -376,6 +378,7 @@ class DeviceImportExportService:
                                 f"第 {line_number} 行主用地址已存在：{address}"
                             ) from exc
                         raise
+                    self.save_imported_engineering(conn, str(device.device_uuid), source_payload)
                     created += 1
                     existing_addresses.add(address)
                 conn.commit()
@@ -693,10 +696,33 @@ class DeviceImportExportService:
         payload["group_id"] = group.id
         return created
 
+    def save_imported_engineering(self, conn, device_uuid, payload) -> None:
+        station = payload.get("station")
+        phase = payload.get("project_phase")
+        if station is None and phase is None:
+            return
+        if station is not None:
+            current = conn.execute(
+                "SELECT station_id, station FROM devices WHERE device_uuid=?", (device_uuid,)
+            ).fetchone()
+            if current and current["station_id"]:
+                if station != current["station"]:
+                    raise ValueError("已绑定正式站点的设备请在轨道交通中调整归属")
+                station = None
+        if station is None and phase is None:
+            return
+        site_id = self.group_repository.site_id if self.group_repository else self.repository.database.path.parent.parent.name
+        save_device_engineering(
+            conn, device_uuid, site_id,
+            station_id="" if station is not None else None,
+            station_name=str(station) if station is not None else None,
+            project_phase=normalize_project_phase(phase) if phase is not None else None,
+        )
+
     def _apply_defaults(self, payload: dict[str, object]) -> None:
         payload.setdefault("device_vendor", "H3C")
         payload.setdefault("device_type", "SW")
-        payload.setdefault("project_phase", DEFAULT_PROJECT_PHASE)
+        payload.setdefault("project_phase", "unspecified")
         payload.setdefault("work_scope_status", DEFAULT_WORK_SCOPE_STATUS)
         payload["device_vendor"], payload["device_type"] = validate_device_vendor_type(
             payload["device_vendor"], payload["device_type"]

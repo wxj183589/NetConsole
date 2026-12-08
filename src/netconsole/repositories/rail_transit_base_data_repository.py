@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
 from netconsole.core.paths import PathResolver
 from netconsole.core.sqlite_utils import configure_sqlite_connection
 from netconsole.core.site_identity import (
@@ -443,14 +444,11 @@ class RailTransitBaseDataRepository:
                         int(row["id"]),
                     ),
                 )
-            connection.execute(
-                """
-                UPDATE devices
-                SET station_id = '', updated_at = ?
-                WHERE COALESCE(station_id, '') != ''
-                """,
-                (now,),
-            )
+            for row in connection.execute(
+                "SELECT device_uuid FROM devices WHERE COALESCE(station_id, '') != ''"
+            ).fetchall():
+                save_device_engineering(connection, str(row[0]), site_id, station_id="")
+
             connection.execute("DELETE FROM ap_extension_points WHERE belong_type = '__base_section__'")
             connection.execute("DELETE FROM ap_extension_points WHERE belong_type = '__base_station__'")
             plan_cursor = connection.execute("DELETE FROM ac_trackside_ap_plan")
@@ -626,7 +624,7 @@ class RailTransitBaseDataRepository:
                     )
                 elif entity_type == "device_station_binding":
                     counts["device_binding_count"] += self._replace_device_station_bindings(
-                        connection, values
+                        connection, site_id, values
                     )
                 elif entity_type == "section":
                     self._apply_section_change(
@@ -819,6 +817,7 @@ class RailTransitBaseDataRepository:
                 name,
                 source_station_id=station_id,
                 target_station_id=station_id,
+                site_id=site_id,
             )
         if action == "replace":
             source_names = [
@@ -860,6 +859,7 @@ class RailTransitBaseDataRepository:
                     name,
                     source_station_id=source_id,
                     target_station_id=station_id,
+                    site_id=site_id,
                 )
             if source_uids:
                 self._migrate_section_node_uids(
@@ -983,6 +983,7 @@ class RailTransitBaseDataRepository:
         *,
         source_station_id: str = "",
         target_station_id: str = "",
+        site_id: str = "",
     ) -> None:
         if not old_name:
             return
@@ -1007,17 +1008,15 @@ class RailTransitBaseDataRepository:
                     old_name,
                 ),
             )
-            connection.execute(
-                "UPDATE devices SET station_id = ?, station = ?, updated_at = ? "
-                "WHERE station_id = ? OR (station_id = '' AND station = ?)",
-                (
-                    target_station_id or source_station_id,
-                    new_name,
-                    now,
-                    source_station_id,
-                    old_name,
-                ),
-            )
+            for row in connection.execute(
+                "SELECT device_uuid FROM devices WHERE station_id=?",
+                (source_station_id,),
+            ).fetchall():
+                save_device_engineering(
+                    connection, str(row[0]), site_id,
+                    station_id=target_station_id or source_station_id,
+                    station_name=new_name,
+                )
         else:
             connection.execute(
                 """
@@ -1027,12 +1026,6 @@ class RailTransitBaseDataRepository:
                 """,
                 (target_station_id, new_name, now, old_name),
             )
-            if target_station_id:
-                connection.execute(
-                    "UPDATE devices SET station_id = ?, station = ?, updated_at = ? "
-                    "WHERE station_id = '' AND station = ?",
-                    (target_station_id, new_name, now, old_name),
-                )
         connection.execute(
             "UPDATE ap_extension_points SET section_start_station = ?, updated_at = ? WHERE section_start_station = ?",
             (new_name, now, old_name),
@@ -1561,6 +1554,7 @@ class RailTransitBaseDataRepository:
     def _replace_device_station_bindings(
         self,
         connection: sqlite3.Connection,
+        site_id: str,
         values: Mapping[str, Any],
     ) -> int:
         bindings = values.get("bindings")
@@ -1588,38 +1582,23 @@ class RailTransitBaseDataRepository:
                 raise RailTransitBaseDataConstraintError(
                     "设备绑定引用的 station_id 不存在"
                 )
-            cursor = connection.execute(
-                """
-                UPDATE devices
-                SET station_id = ?, station = ?, updated_at = ?
-                WHERE device_uuid = ? OR CAST(id AS TEXT) = ?
-                """,
-                (
-                    station_id,
-                    format_station_display_name(
-                        station["station_name"],
-                        source_station_value=_metadata_value(
-                            station["raw_payload_json"], "source_station_value"
-                        ),
-                        source_order_text=_metadata_value(
-                            station["raw_payload_json"], "source_order_text"
-                        ),
-                        sort_order=_metadata_value(
-                            station["raw_payload_json"], "sort_order"
-                        ),
-                        source_kind=_metadata_value(
-                            station["raw_payload_json"], "source_kind"
-                        ),
-                    ),
-                    self._now(),
-                    device_id,
-                    device_id,
+            row = connection.execute(
+                "SELECT device_uuid FROM devices WHERE device_uuid=? OR CAST(id AS TEXT)=?",
+                (device_id, device_id),
+            ).fetchall()
+            if len(row) != 1:
+                raise RailTransitBaseDataConstraintError(f"来源设备不存在或存在冲突: {device_id}")
+            save_device_engineering(
+                connection, str(row[0][0]), site_id,
+                station_id=station_id,
+                station_name=format_station_display_name(
+                    station["station_name"],
+                    source_station_value=_metadata_value(station["raw_payload_json"], "source_station_value"),
+                    source_order_text=_metadata_value(station["raw_payload_json"], "source_order_text"),
+                    sort_order=_metadata_value(station["raw_payload_json"], "sort_order"),
+                    source_kind=_metadata_value(station["raw_payload_json"], "source_kind"),
                 ),
             )
-            if cursor.rowcount != 1:
-                raise RailTransitBaseDataConstraintError(
-                    f"来源设备不存在: {device_id}"
-                )
             updated += 1
         return updated
 

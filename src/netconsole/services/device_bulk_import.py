@@ -662,6 +662,8 @@ class DeviceBulkImportService:
         record = device.to_record()
         record.update({"created_at": now, "updated_at": now})
         record.pop("id", None)
+        for key in ("station", "station_id", "project_phase"):
+            record.pop(key, None)
         columns = list(record)
         conn.execute(
             f"""
@@ -670,6 +672,7 @@ class DeviceBulkImportService:
             """,
             [record[column] for column in columns],
         )
+        self.base.save_imported_engineering(conn, str(device.device_uuid), row.source)
         for secret_field in DEVICE_SECRET_FIELDS:
             state = (
                 CredentialFieldResolution("available", "local_database")
@@ -689,6 +692,8 @@ class DeviceBulkImportService:
         record.pop("id", None)
         record.pop("device_uuid", None)
         record.pop("created_at", None)
+        for key in ("station", "station_id", "project_phase"):
+            record.pop(key, None)
         columns = list(record)
         conn.execute(
             f"""
@@ -698,6 +703,7 @@ class DeviceBulkImportService:
             """,
             [record[column] for column in columns] + [int(target.id)],
         )
+        self.base.save_imported_engineering(conn, str(target.device_uuid), row.source)
         explicit_fields = {
             key
             for key, value in row.source.items()

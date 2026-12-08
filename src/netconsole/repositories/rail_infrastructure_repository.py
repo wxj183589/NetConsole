@@ -7,6 +7,7 @@ import json
 from typing import Any
 from uuid import uuid4
 
+from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
 from netconsole.core.database import Database
 from netconsole.core.rail_infrastructure_schema import (
     RAIL_INFRASTRUCTURE_SCHEMA_VERSION,
@@ -1267,9 +1268,9 @@ class RailInfrastructureRepository:
                     raise RelationshipError(
                         "RELATION_CONFLICT", "设备站点归属已变化，请重新执行删除预检"
                     )
-                conn.execute(
-                    "UPDATE devices SET station_id=?,station=?,updated_at=? WHERE device_uuid=?",
-                    (target.station_id, target.station_name or target.name, changed_at, device_uuid),
+                save_device_engineering(
+                    conn, device_uuid, site_id, station_id=target.station_id,
+                    station_name=target.station_name or target.name,
                 )
                 conn.execute(
                     "DELETE FROM rail_infra_device_link WHERE node_uid=? AND device_uuid=?",
@@ -1576,6 +1577,12 @@ class RailInfrastructureRepository:
                     )
                     action = "update"
                 property_events.append((uid, project_id, action, old, new))
+            if before_properties != after_properties:
+                stages = {
+                    item.construction_stage for item in after_properties.values()
+                }
+                phase = next(iter(stages)) if len(stages) == 1 else "unspecified"
+                save_device_engineering(conn, uid, site_id, project_phase=phase)
         event_id = uuid4().hex
         # Store only stable identities and changed attributes in the engineering audit.
         payload = [

@@ -520,3 +520,25 @@ def test_repository_updates_https_port(tmp_path):
         pass
     else:
         raise AssertionError("invalid HTTPS port should fail")
+
+
+def test_rail_device_engineering_projection_survives_stale_device_update(tmp_path):
+    from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
+
+    repo = make_repository(tmp_path)
+    device = repo.create(Device(name="Switch", primary_address="192.0.2.12"))
+    uid = str(device.device_uuid)
+    with repo.database.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        save_device_engineering(conn, uid, "demo", project_phase="phase_2")
+        conn.commit()
+    device.remark = "new remark"
+    assert repo.update(device).project_phase == "phase_2"
+    with repo.database.connect() as conn:
+        assert conn.execute(
+            "SELECT project_phase FROM rail_device_engineering WHERE device_uuid=?", (uid,)
+        ).fetchone()[0] == "phase_2"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM rail_infra_relation_audit WHERE operation='rail_device_engineering_save'"
+        ).fetchone()[0] == 1
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []

@@ -78,7 +78,8 @@ describe('Device Management Web view', () => {
   })
 
   it('uses the shared create defaults for the initial form and reset', () => {
-    expect(source).toContain("const DEVICE_CREATE_DEFAULTS = { project_phase: 'phase_1'")
+    expect(source).toContain("delete payload.project_phase")
+    expect(source).toContain("delete payload.station")
     expect(source).toContain('...DEVICE_CREATE_DEFAULTS')
     expect(source).not.toContain("project_phase: 'unspecified'")
   })
