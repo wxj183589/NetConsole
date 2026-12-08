@@ -603,9 +603,13 @@ class ApIdentityRepository:
         columns: Sequence[str],
         aliases: Mapping[str, str],
     ) -> list[dict[str, object]]:
+        available = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        selected = [column for column in columns if column in available]
+        if not selected:
+            return []
         result: list[dict[str, object]] = []
         for row in connection.execute(
-            f"SELECT {', '.join(columns)} FROM {table}"
+            f"SELECT {', '.join(selected)} FROM {table}"
         ).fetchall():
             payload = dict(row)
             for source, target in aliases.items():
