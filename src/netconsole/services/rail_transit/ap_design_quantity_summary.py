@@ -13,6 +13,20 @@ _MANUAL_GROUPS = {
 }
 
 
+def fiber_quantity_summary(data: dict) -> dict:
+    rows = {}
+    for row in data.get("project_engineering", {}).get("fiber_quantities", []):
+        source = (row.get("source_sha256"), row.get("source_sheet"), row.get("source_row"))
+        if all(source):
+            rows.setdefault(source, row)
+
+    totals = {}
+    for field in ("two_spare_odf", "one_spare_odf"):
+        values = [row.get(field) for row in rows.values()]
+        totals[field] = sum(values) if values and all(type(value) is int and value >= 0 for value in values) else None
+    return {"rows": list(rows.values()), **totals}
+
+
 def engineering_quantity_summary(data: dict, alignments: dict) -> dict:
     totals = {
         key: {"id": key, "name": label, "count": 0, "source": source, "point_ids": []}
@@ -102,5 +116,5 @@ def engineering_quantity_summary(data: dict, alignments: dict) -> dict:
     return {
         "totals": list(totals.values()), "stations": list(stations.values()), "facilities": facilities,
         "access": list(access.values()), "total": point_total + manual_total, "point_total": point_total,
-        "manual_total": manual_total,
+        "manual_total": manual_total, "fiber": fiber_quantity_summary(data),
     }

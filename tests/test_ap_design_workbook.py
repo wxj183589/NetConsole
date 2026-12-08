@@ -441,3 +441,34 @@ def test_multi_project_workbook_preserves_unconfirmed_stations_ranges_and_source
     assert sources[access.title]["red_source_values"] == {"D3": "AP01"}
     assert sources[fiber.title]["rows"][1] == ["东站", 40]
     assert [issue["code"] for issue in result["issues"]] == ["SOURCE_QUANTITY_MISMATCH"]
+
+
+def test_fiber_quantity_source_round_trip_and_totals():
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "光纤统计"
+    sheet.append([
+        "车站", "正线AP数量（左）", "正线AP数量（右）", "左线上", "右线上", "左线下", "右线下",
+        "AP需ODF点位数量（融二备二）", "左线上", "右线上", "左线下", "右线下", "AP需ODF点位数量（融二备一）",
+    ])
+    sheet.append(["杭德"])
+    sheet.append(["1.仁和北站", 26, 26, 4, 4, 100, 100, 208, 3, 3, 90, 90, 186])
+    sheet.append(["2.车辆段", 73, None, None, None, None, None, 292])
+    sheet.append(["杭10二期"])
+    sheet.append(["1.双城站", 26, 26, 68, 68, 36, 36, 208, 51, 51, 27, 27, 156])
+    result = read_design_workbook(workbook_bytes(workbook))
+    engineering = result["data"]["project_engineering"]
+    source_rows = engineering["fiber_quantities"]
+    assert [row["source_project"] for row in source_rows] == ["杭德线", "杭德线", "杭州10号线二期"]
+    assert [row["source_row"] for row in source_rows] == [3, 4, 6]
+    assert all(row["source_sha256"] == result["layout"]["source_sha256"] for row in source_rows)
+    engineering["fiber_quantities"] = [*source_rows[:2], source_rows[0]]
+    content = write_design_workbook(result["data"])
+    exported = load_workbook(io.BytesIO(content), read_only=True)
+    assert list(exported["光纤数量合计"].values)[1:] == [
+        ("融二备二", 500, "光纤统计"),
+        ("融二备一", None, "光纤统计"),
+    ]
+    exported.close()
+    reparsed = read_design_workbook(content)["data"]["project_engineering"]
+    assert reparsed["fiber_quantities"] == source_rows[:2]

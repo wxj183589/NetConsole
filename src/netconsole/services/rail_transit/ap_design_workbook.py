@@ -147,6 +147,31 @@ REGION = {
     "station_uid": ("组织站点ID",),
     "remark": ("备注",),
 }
+FIBER_QUANTITY = {
+    "name": ("车站或区域",),
+    "source_project": ("来源项目",),
+    "left_ap": ("正线AP数量（左）",),
+    "right_ap": ("正线AP数量（右）",),
+    "two_spare_left_up": ("融二备二左线上",),
+    "two_spare_right_up": ("融二备二右线上",),
+    "two_spare_left_down": ("融二备二左线下",),
+    "two_spare_right_down": ("融二备二右线下",),
+    "two_spare_odf": ("AP需ODF点位数量（融二备二）",),
+    "one_spare_left_up": ("融二备一左线上",),
+    "one_spare_right_up": ("融二备一右线上",),
+    "one_spare_left_down": ("融二备一左线下",),
+    "one_spare_right_down": ("融二备一右线下",),
+    "one_spare_odf": ("AP需ODF点位数量（融二备一）",),
+    "source_sheet": ("来源工作表",),
+    "source_row": ("来源行",),
+    "source_sha256": ("来源工作簿 SHA-256",),
+}
+_FIBER_SOURCE_HEADER = (
+    "车站", "正线AP数量（左）", "正线AP数量（右）", "左线上", "右线上", "左线下", "右线下",
+    "AP需ODF点位数量（融二备二）", "左线上", "右线上", "左线下", "右线下", "AP需ODF点位数量（融二备一）",
+)
+_FIBER_PROJECTS = {"杭10二期": "杭州10号线二期", "杭10三期": "杭州10号线三期", "杭德": "杭德线"}
+
 PROJECT_ENGINEERING = {
     "line_name": ("线路名称",),
     "design_version": ("设计版本",),
@@ -254,6 +279,7 @@ _SHEET_NAMES = {
     "车辆段&停车场地下出入线": "auxiliary_points",
     "试车线": "auxiliary_points",
     "光纤统计": "fiber_statistics",
+    "光纤数量合计": "summary",
     "存车线&折返线": "auxiliary_points",
     "车辆段&停车场出入线": "auxiliary_points",
     "车辆段&停车场出入线(双线部署)": "auxiliary_points",
@@ -820,6 +846,40 @@ def _check_project_summaries(data, rows_by_sheet, issues):
                        "数量合计", index + 1, "quantity")
 
 
+def _read_fiber_quantities(rows: list[list], title: str, issues: list[dict], *, canonical: bool) -> list[dict]:
+    if canonical:
+        items = _read_rows(rows, FIBER_QUANTITY, {"name"}, title, issues)
+        for item in items:
+            for field in tuple(FIBER_QUANTITY)[2:14] + ("source_row",):
+                if field in item:
+                    value = item.pop(field)
+                    if value.isdecimal():
+                        item[field] = int(value)
+                    else:
+                        _issue(issues, "INVALID_VALUE", "光纤统计数量待确认", title, item.get("source_row"), field)
+        return items
+    if not rows or tuple(rows[0][:13]) != _FIBER_SOURCE_HEADER:
+        return []
+    fields = tuple(FIBER_QUANTITY)[2:14]
+    items = []
+    project = None
+    for index, values in enumerate(rows[1:], start=2):
+        label = values[0]
+        if label in _FIBER_PROJECTS and all(value is None for value in values[1:13]):
+            project = _FIBER_PROJECTS[label]
+            continue
+        if not project or not isinstance(label, str) or not label.partition(".")[0].isdigit():
+            continue
+        item = {"name": label, "source_project": project, "source_sheet": title, "source_row": index}
+        for key, value in zip(fields, values[1:13]):
+            if type(value) is int and value >= 0:
+                item[key] = value
+            elif value is not None:
+                _issue(issues, "INVALID_VALUE", "光纤统计数量待确认", title, index, key)
+        items.append(item)
+    return items
+
+
 def _apply_sheet(
     data: dict,
     kind: str,
@@ -878,6 +938,10 @@ def _apply_sheet(
                 data["rules"].setdefault("variants", []).append(item)
             else:
                 data["rules"].update(item)
+    elif kind == "fiber_statistics":
+        items = _read_fiber_quantities(rows, title, issues, canonical=canonical)
+        if items:
+            data["project_engineering"]["fiber_quantities"] = items
     elif kind in {"project_engineering", "drawings"}:
         fields, required = (
             (PROJECT_ENGINEERING, {"line_name"}) if kind == "project_engineering" else (PROJECT_DRAWING, {"name"})
@@ -1128,6 +1192,9 @@ def read_design_workbook(content: bytes, *, identity_scope: str = "") -> dict[st
                     if "display_decimal" in formula
                 },
             )
+            if kind == "fiber_statistics" and not canonical:
+                for item in items:
+                    item["source_sha256"] = layout["source_sha256"]
             if kind not in {"cover"} and (
                 not items or kind in {"ownership", "adjustments", "history"}
             ):
@@ -1298,10 +1365,20 @@ def write_design_workbook(
     )
     _append_rows(workbook, "站点信息", STATION, data.get("stations", []))
     engineering = data.get("project_engineering", {})
-    project_row = {key: value for key, value in engineering.items() if key not in {"cad_origin", "drawings"}}
+    project_row = {key: value for key, value in engineering.items() if key not in {"cad_origin", "drawings", "fiber_quantities"}}
     project_row.update({f"cad_{key}": value for key, value in (engineering.get("cad_origin") or {}).items()})
     _append_rows(workbook, "工程基础资料", PROJECT_ENGINEERING, [project_row] if project_row else [])
     _append_rows(workbook, "CAD图纸资料", PROJECT_DRAWING, engineering.get("drawings", []))
+    if engineering.get("fiber_quantities"):
+        from netconsole.services.rail_transit.ap_design_quantity_summary import fiber_quantity_summary
+
+        fiber = fiber_quantity_summary(data)
+        _append_rows(workbook, "光纤统计", FIBER_QUANTITY, fiber["rows"])
+        sheet = workbook.create_sheet("光纤数量合计")
+        sheet.append(["口径", "AP需ODF点位数量", "来源"])
+        sheet.append(["融二备二", fiber["two_spare_odf"], "光纤统计"])
+        sheet.append(["融二备一", fiber["one_spare_odf"], "光纤统计"])
+        sheet.freeze_panes = "A2"
     targets = {"curves", "environments", "ownership_boundaries"}
     side_rows = [
         {

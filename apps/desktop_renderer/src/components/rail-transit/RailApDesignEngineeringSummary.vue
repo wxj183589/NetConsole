@@ -46,6 +46,10 @@ const ranked = computed(() => [...props.summary.stations].sort((a, b) => b.count
 <template>
   <section class="engineering-summary" :aria-label="label('全线 AP 数量汇总')">
     <div class="summary-metrics">
+      <template v-if="summary.fiber?.rows.length">
+        <article><span>{{ label('ODF 点位（融二备二）') }}</span><strong>{{ summary.fiber.two_spare_odf ?? label('待核验') }}</strong></article>
+        <article><span>{{ label('ODF 点位（融二备一）') }}</span><strong>{{ summary.fiber.one_spare_odf ?? label('待核验') }}</strong></article>
+      </template>
       <article><span>{{ label('全线 AP 总数') }}</span><strong>{{ summary.total }}</strong></article>
       <article><span>{{ label('设计点位') }}</span><strong>{{ summary.point_total }}</strong></article>
       <article><span>{{ label('人工数量') }}</span><strong>{{ summary.manual_total }}</strong></article>

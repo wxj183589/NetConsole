@@ -332,6 +332,7 @@ export interface RailDesignEngineeringSummary {
   access: (RailDesignStatisticRow & { type: string })[]
   total: number
   point_total: number
+  fiber?: { rows: unknown[]; two_spare_odf: number | null; one_spare_odf: number | null }
   manual_total: number
 }
 

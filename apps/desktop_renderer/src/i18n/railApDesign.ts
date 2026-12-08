@@ -1,4 +1,6 @@
 const en: Record<string, string> = {
+  'ODF 点位（融二备二）': 'ODF positions (two spliced, two spare)',
+  'ODF 点位（融二备一）': 'ODF positions (two spliced, one spare)',
   '端点资料待补充': 'Engineering endpoint data pending',
   '后端未返回工程数据，请重新启动 NetConsole 后重试': 'The backend did not return engineering data. Restart NetConsole and try again.',
   '源表点位范围': 'Source point extent',
