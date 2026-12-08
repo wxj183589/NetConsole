@@ -46,3 +46,13 @@
 ## 正式安装态复核
 
 正式安装版 1.5.24.0 已切换至本站并完成设备读回。验收后恢复原活动站 hzdt-09，正常退出。进程及重启覆盖范围见 Workspace 收据 `test-data/NetConsole/_runs/domain-recovery-1524/formal-installed-three-ningbo-sites.json`，SHA-256 为 `da97e3be5ef5a32f8f4a2c01ebc48cb64705cf4dbe03d833536b5beba05317e6`。
+
+## 宁波 6 号线 7cw 正式索引与回放
+
+旧 7cw 与旧列车 07 CW 侧库保有同一批 6 月 28 日原文和 117 个会话。正式档案实际使用 files/rail_transit/mr_raw_mesh 下的独立索引，修复前登记来源为 0。按同站原文摘要及档案身份定向重建，正式索引登记 2 份来源。6 月 27 日和 28 日分库分别包含 301 和 116 个解析会话。两个分库和索引的 integrity_check 均为 ok，外键违规 0。目录和索引的 SQLite Backup API 前镜像共 352,256 字节，分别通过内存回灌和完整性检查。原文沿用既有文件。
+
+6 月 28 日逐行对账得到 2,121 个样本和 4,340 条链路。当前解析规则排除 31 条零值占位行及无效主链快照的 11 条链路，并识别旧版遗漏的 6 条链路。旧库独有会话起于 01:51:52，其主链 LinkCnt 为零。旧库保留供复查。四条缺件均属 CT。
+
+正式安装版 1.5.24.0 在 1920×1080 与 2560×1440 两种窗口中，从规范 CW 档案打开原文尾部，并核对 2026-06-28 01:32:47.495 的 Radio 1、ACTIVE、Peer 和原文 SHA-256。包含独立重启。同窗口调整大小后第二次定位曾超时，2560×1440 使用新进程复测通过。结束时恢复活动站 hzdt-09。按旧别名字面搜索没有单独建立第二份档案。
+
+Workspace 收据位于 `test-data/NetConsole/_runs/domain-recovery-1524/nb6-final/` 的 `formal-7cw-rebuild.json` 与 `installed-7cw-replay-after-rebuild.json`。逐行对账为 `test-data/NetConsole/_evidence/domain-recovery-1524/nb6-07cw-20260628-reconciliation.json`。

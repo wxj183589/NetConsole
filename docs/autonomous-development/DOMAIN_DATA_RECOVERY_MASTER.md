@@ -1,6 +1,10 @@
 # NetConsole 1.5.24 全局业务数据恢复总表
 
-## 2026-12-09 最终读回
+## 2026-12-09 收尾结论
+
+九站正式启用及离线恢复门禁 PASS，历史资料例外逐项保留。宁波 6 规范档案已建成两个原文索引并经安装版双分辨率回放。现场实机验证统一登记为 DEFERRED_NO_FIELD_ENVIRONMENT。具体证据见 [最终验收](TASK01_FINAL_ACCEPTANCE.md)。以下为各阶段历史记录。
+
+## 2026-12-09 正式注册与设备读回
 
 正式注册已从两站增至九站，七个新增局点均已实际撤回、恢复原注册表摘要并重新启用。安装版已在正式根逐站切换、读回设备并恢复原活动站杭州 9。宁波 12 两份空 diff 已纳入正式清单，68 份历史附件仍缺依据。九局点总体验收 PARTIAL，未完成的现场采集与历史身份映射详见逐站报告。运行证据为 Workspace `test-data/NetConsole/_runs/domain-recovery-1524/` 下的 `formal-installed-five-sites.json`、`formal-installed-three-ningbo-sites.json` 和 `formal-installed-ningbo12.json`。以下各阶段记录按当时的核验范围保留。
 
@@ -9,7 +13,7 @@
 | 任务 | 来源与范围 | 正式恢复前 → 后 | 冲突、跳过和门禁 | 状态 |
 | --- | --- | --- | --- | --- |
 | S0 存储 | Workspace、六个重点目录、发布和工作树 | 历史清理 0 文件、0 字节。本轮回收与保留逐批记录，含杭州隔离安装切片和绍兴演练副本 | 旧回滚库 1 个含非空 WAL，两项低空间条件均触发。ZIP、SQLite 和表格重复量见存储专项 | PARTIAL，全量重建停建 |
-| P0 设备和 FIT-AP | 正式两站、原备份及开发事实 | 杭 9 设备 117、AP 189；杭 10 设备 76、AP 948；本轮新增 0 | 杭 10 有 273 条端口关联旧设备身份 | PARTIAL |
+| P0 设备和 FIT-AP | 正式两站、原备份及开发事实 | 杭 9 设备 117、AP 189；杭 10 设备 76、AP 948；本轮新增 0 | 杭 10 的 273 条接口分属 39 台旧 UUID，与当前库存无精确 MAC 或序列号匹配 | PARTIAL |
 | P1 AP 身份查询 | Core 共享身份快照、LLDP revision | 业务库新增 0；已修复 LLDP 变化后的缓存刷新 | 定向回归通过；源码尚未作为新版安装到现场 | PASS（源码定向） |
 | P2 LLDP | 两站正式邻居及备份 | 当前交换机邻居分别 251、1,026；新增 0 | 杭 10 的 10 项差异缺 Chassis ID，历史保留范围须区分 | PARTIAL |
 | P3 双侧光衰 | 两份 A 级备份、正式端点历史、指定 Excel | 杭 10 异常事件 129 → 131 | 37 条备份独有事件中恢复 2 条，余 35 条。Excel 966 行中 659 行能解析 AP，缺可靠双侧独立时标 | PARTIAL |
@@ -27,10 +31,11 @@
 
 **绍兴 1。** 正式登记 2→3、撤回 3→2、再登记 2→3，撤回期间原 Registry SHA-256 一致。正式只读核验 34 个文件、12 个 SQLite 库及 3 个 ZIP，设备数为 0。安装版两次重启证据覆盖隔离根。 [绍兴恢复报告](DOMAIN_RECOVERY_SITE_SXL1.md)
 
-**另外六站。** 杭州 4 信号 A/B 网、宁波 1/6/10 已完成正式注册、撤回、再注册及独立只读复核。宁波 12 已通过安装版隔离重启，正式注册表已读回原局点 ID 和站内路径，最终事务收据见站级报告。宁波 6 有四条 MESH 原文待核验。宁波 12 有两条空 diff 已在隔离区重建及校验，另有 68 条历史附件待核验。[其他局点报告](DOMAIN_RECOVERY_OTHER_SITES.md)
+**另外六站。** 杭州 4 信号 A/B 网、宁波 1/6/10 已完成正式注册、撤回、再注册及独立只读复核。宁波 12 在正式根完成安装版切站及独立重启，两次均读回 100 台设备、8 个 MESH 会话、36 个 MESH 档案，最终切回杭州 9。宁波 6 有四条 MESH 原文待核验。宁波 12 有两条空 diff 已在隔离区重建及校验，另有 68 条历史附件待核验。[其他局点报告](DOMAIN_RECOVERY_OTHER_SITES.md)
 
 ## 验证与交接
 
+- [TASK-01 最终验收](TASK01_FINAL_ACCEPTANCE.md)
 - [存储实测与可回收量](STORAGE_GOVERNANCE.md) · [长期目录与预算](../development/workspace-layout.md)
 - [设备、身份缓存、LLDP、光衰和工程恢复明细](DOMAIN_RECOVERY_P0_P4.md) · [共享缓存既有性能测量](DATABASE_QUERY_PERFORMANCE.md)
 - [地面无人值守与车载 MR 核对](DOMAIN_RECOVERY_GROUND_MR.md) · [正式库完整性及查询计划](DOMAIN_RECOVERY_INTEGRITY.md)
