@@ -59,3 +59,16 @@ v124-nine-site-query-plans.json 保存九库四种现用查询的 EXPLAIN QUERY 
 hzl10 的 12,031 个生产独有光衰历史键中，9,608 个已合入，2,422 个证据不足，另 1 个同 RX 键未重复写入。复核源行 32130、33331 和候选行显示，同一交换机端点在同一时刻均报告 RX −8.17 dBm。第二个源行另载 TX −5.69 dBm，候选保留 TX 空值。两个源行指纹不同，TX 的交换机侧来源仍无法确认。生产和内网共有的 5,837 个完整状态键中，22 个键仅 created_at 不同。首批、次批和共有键证据分别为 intranet-production-delta-843f0c417d51.json、hzl10-verified-switch-rx-db2abd750f40.json 和 optical-history-shared-key-audit.json。
 
 旧表间以局点、AP UUID、端点侧别及原始采集时间精确匹配有效数值 RX。ap_optical_history 与 ac_fit_ap_optical_history 的 AP 本端读数共有 43,016 个观测键，均为相同 RX，涉及 hzl10 17,055 个、宁波10号线 21,238 个、宁波1号线 3,520 个、宁波6号线 1,203 个。按上述条件与 optical_history 的原样 collected_at 比对，无共同有效读数键。这项统计仅覆盖时间文本完全相同的读数，不能用作跨表事件删除依据。证据为 v124-legacy-optical-observation-overlap.json。
+
+### 宁波1、6号线历史光衰重放
+
+从生产备份的两个历史表逐行向独立的空光衰库投影。AP 本端采用本端 RX/TX，交换机采用同一源行内有邻居 MAC、端口佐证的 neighbor_rx_power。初次有效读数和后续读数或状态变化写入历史，相同观测和失败记录保留原始行引用及完整行摘要。每个端点的当前行取本次历史输入最后一条有效读数，其新鲜度取采集原时间。
+
+| 局点 | 侧别 | 当前端点 | 历史记录 | 同时刻重复观测 | 跨时刻无变化 | 采集失败 | 缺数值 RX |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 宁波地铁1号线 | AP | 683 | 2,664 | 4,688 | 856 | 1 | 81 |
+| 宁波地铁1号线 | 交换机 | 682 | 1,458 | 584 | 2,142 | 1 | 1 |
+| 宁波地铁6号线 | AP | 602 | 966 | 2,407 | 237 | 0 | 0 |
+| 宁波地铁6号线 | 交换机 | 602 | 860 | 602 | 343 | 0 | 0 |
+
+在 Workspace 的 test-data/NetConsole/v124-ningbo-optical-final 下，summary.json 保存逐表指纹，每个局点的 source-decisions.jsonl 记录对应源表、行 ID、侧别、SHA-256 和处理理由。重新打开独立库验证 integrity_check 与 foreign_key_check，通过。逐源行复算 SHA-256，1 号线 12,476 个侧别决定、6 号线 5,415 个侧别决定均与生产备份匹配。两库交换机历史 TX 非空行均为 0。生产目录未写入。
