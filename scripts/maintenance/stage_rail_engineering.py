@@ -14,16 +14,19 @@ from netconsole.core.rail_infrastructure_schema import RAIL_DEVICE_ENGINEERING_R
 from netconsole.repositories.rail_ap_engineering_repository import FIT_AP_METADATA_FIELDS
 
 
-def table_fingerprints(conn: sqlite3.Connection) -> dict:
+def table_fingerprints(conn: sqlite3.Connection, *, sort_columns: bool = False) -> dict:
     result = {}
     for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"):
         table = '"' + name.replace('"', '""') + '"'
         columns = list(conn.execute(f"PRAGMA table_info({table})"))
+        if sort_columns:
+            columns.sort(key=lambda col: col[1])
         order = sorted((row[5], index + 1) for index, row in enumerate(columns) if row[5])
         sort = ", ".join(str(index) for _, index in order) or "rowid"
         digest = hashlib.sha256()
         count = 0
-        for row in conn.execute(f"SELECT * FROM {table} ORDER BY {sort}"):
+        select = ", ".join('"' + col[1].replace('"', '""') + '"' for col in columns)
+        for row in conn.execute(f"SELECT {select} FROM {table} ORDER BY {sort}"):
             encoded = json.dumps(row, ensure_ascii=True, separators=(",", ":"), default=lambda blob: {"blob": blob.hex()})
             digest.update(encoded.encode("ascii") + b"\n")
             count += 1
