@@ -136,7 +136,7 @@ const formalIntervals = computed(() => {
   for (const section of workspace.value?.sections || []) {
     if (!section.interval_uid || !section.enabled || section.source_kind === 'legacy_ap_derived') continue
     if (!byUid.has(section.interval_uid)) {
-      byUid.set(section.interval_uid, [section.start_station, section.end_station].filter(Boolean).join(' — ') || section.name)
+      byUid.set(section.interval_uid, section.name || section.interval_uid)
     }
   }
   return byUid

@@ -106,8 +106,10 @@ describe('Infrastructure station workbench', () => {
     await flushPromises()
     const filter = wrapper.findAllComponents({ name: 'ElSelect' })
       .find(select => select.props('placeholder') === '全部正式区间')!
-    expect(filter.findAllComponents({ name: 'ElOption' })
-      .filter(option => option.props('value') === 'interval-ab')).toHaveLength(1)
+    const intervals = filter.findAllComponents({ name: 'ElOption' })
+      .filter(option => option.props('value') === 'interval-ab')
+    expect(intervals).toHaveLength(1)
+    expect(intervals[0].props('label')).toBe(up.name)
     filter.vm.$emit('update:modelValue', 'interval-ab')
     await flushPromises()
     expect(wrapper.findAll('.ap-row').map(row => row.text().includes('AP'))).toEqual([true, true])
