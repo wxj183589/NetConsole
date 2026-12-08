@@ -910,8 +910,6 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
 .compact-switch button:disabled { color: var(--nc-text-secondary); cursor: default; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .workbench-columns { --organization-width: clamp(280px, 16cqw, 356px); position: relative; display: grid; flex: 1; grid-template-columns: var(--organization-width) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-width: 0; min-height: 0; gap: var(--nc-space-2); overflow: hidden; }
-.workbench-columns.context-open { grid-template-columns: var(--organization-width) minmax(0, 1fr) clamp(320px, 20cqw, 410px); }
-.workbench-columns.context-compact { grid-template-columns: var(--organization-width) minmax(0, 1fr) 48px; }
 .workbench-columns.navigation-collapsed { --organization-width: 44px; }
 .organization, .organization-main { background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-radius: 8px; }
 .navigation-heading, .list-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }

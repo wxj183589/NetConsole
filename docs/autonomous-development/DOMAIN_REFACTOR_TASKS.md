@@ -142,3 +142,7 @@ AcRepository.replace_fit_ap_optical 对成功采样在同一个 SQLite 事务更
 ## 2026-12-09 杭州两线历史取证
 
 4,469 条旧索引已逐项核对。4,467 份 AC 轮询原始回显离线复算通过，另两条仅有结构化观测。安装态两站指定快照及重启读回 PASS。默认回放排序已在源码修复。现场实时流和车载原始会话仍为 NOT VERIFIED。详见 [逐项审计](../release/MR_SESSION_RESTORE_AUDIT.md) 和 [历史回放验收](../release/MR_HISTORY_REPLAY_ACCEPTANCE.md)。
+
+## FIT-AP 资源与双侧光衰工作台
+
+无线工作台、轨旁 AP 工作台与共享浮动详情的实现和未验证项目见 [专项验收](FIT_AP_WORKBENCH_ACCEPTANCE.md)。实采服务、Electron 交互和离线回放分别登记。

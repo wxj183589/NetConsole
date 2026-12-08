@@ -66,6 +66,7 @@ async function openPage(edit = true) {
     global: {
       plugins: [router],
       stubs: {
+        Teleport: true,
         ElAlert: { props: ['title'], template: '<div role="alert">{{ title }}</div>' },
         ElButton: { props: ['nativeType'], template: '<button :type="nativeType || \'button\'"><slot /></button>' },
         ElDialog: { props: ['modelValue', 'title'], template: '<section v-if="modelValue" :aria-label="title"><slot /><slot name="footer" /></section>' },

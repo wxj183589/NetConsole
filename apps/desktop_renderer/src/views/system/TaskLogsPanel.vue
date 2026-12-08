@@ -7,6 +7,8 @@ import { startTaskLogExport } from '../../api/deviceOperations'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { isFeatureEnabled } from '../../features'
 import { getTaskLogs } from '../../api/tasks'
+import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
+import { t } from '../../i18n/runtime'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import type { TaskLogLine } from '../../types/task'
@@ -147,7 +149,11 @@ onMounted(() => load())
       <el-button :disabled="loading || pageCursors.length === 1" @click="load(pageCursors.slice(0, -1), loadedId)">较新</el-button>
       <el-button :disabled="loading || nextCursor === undefined" @click="load([...pageCursors, nextCursor], loadedId)">较早</el-button>
     </nav>
-    <pre v-if="selected" class="details">{{ selected.message }}<template v-if="selected.details && Object.keys(selected.details).length">{{ '\n\n' + JSON.stringify(selected.details, null, 2) }}</template></pre>
+    <NcFloatingWindow :model-value="Boolean(selected)" :title="t('system.task-log-record', '任务日志详情')"
+      initial-position="right" window-id="task-log-record" route-key="system" :preferred-width="760" :preferred-height="520"
+      @update:model-value="!$event && (selected = undefined)">
+      <pre v-if="selected" class="details">{{ selected.message }}<template v-if="selected.details && Object.keys(selected.details).length">{{ '\n\n' + JSON.stringify(selected.details, null, 2) }}</template></pre>
+    </NcFloatingWindow>
   </section>
 </template>
 
@@ -157,5 +163,5 @@ onMounted(() => load())
 .filters .el-input { width: min(280px, 100%); }
 .filters .el-select { width: 125px; }
 .table-host { flex: 1; min-height: 0; }
-.details { max-height: 30%; margin: 0; padding: 10px; overflow: auto; background: var(--el-fill-color-light); white-space: pre-wrap; overflow-wrap: anywhere; }
+.details { flex: 1; min-height: 0; min-width: 0; margin: 0; padding: 10px; overflow: auto; background: var(--el-fill-color-light); white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

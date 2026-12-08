@@ -18,6 +18,7 @@ import type {
   AcConfigDiff,
   AcConfigSnapshot,
   AcManagementSummary,
+  AcRadioStatusFilter,
 } from '../types/acManagement'
 import type { AcWebTask } from '../types/acWebParity'
 
@@ -33,6 +34,7 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   const aps = ref<AcAp[]>([])
   const filterOptions = ref<AcApFilterOptions>(emptyFilterOptions())
   const total = ref(0)
+  const displayedApFilters = ref<ReturnType<typeof readApFilters> | null>(null)
   const selected = ref<AcApDetail | null>(null)
   const snapshots = ref<AcConfigSnapshot[]>([])
   const snapshotTotal = ref(0)
@@ -56,6 +58,7 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     page: 1,
     page_size: 50,
     query: '',
+    radio_status: '' as AcRadioStatusFilter | '',
     status: '',
     model: '',
     switch: '',
@@ -69,6 +72,24 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     models: [] as string[],
     switches: [] as string[],
   })
+  function readApFilters() {
+    return {
+      query: filters.query,
+      status: filters.status,
+      radio_status: filters.radio_status || undefined,
+      optical_status: filters.optical_status,
+      ap_group: filters.ap_group,
+      ap_group_model: filters.ap_group_model,
+      model: filters.model,
+      switch: filters.switch,
+      statuses: [...multiFilters.statuses],
+      optical_statuses: [...multiFilters.optical_statuses],
+      models: [...multiFilters.models],
+      switches: [...multiFilters.switches],
+    }
+  }
+
+  let appliedApFilters = readApFilters()
   const snapshotPage = ref(1)
   const snapshotPageSize = ref(30)
   const snapshotType = ref('')
@@ -78,8 +99,11 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   let detailRequestId = 0
   let apsRequestId = 0
   let snapshotBusy = false
+  let snapshotRequestId = 0
   let polling = false
   let summaryTimer: number | null = null
+  let apsTimer: number | null = null
+  let detailTimer: number | null = null
   let snapshotTimer: number | null = null
   let taskTimer: number | null = null
   let actionTaskTimer: number | null = null
@@ -96,10 +120,8 @@ export const useAcManagementStore = defineStore('ac-management', () => {
       const selectedStillAvailable = nextSummary.acs.some((item) => item.id === filters.ac_id)
       summary.value = nextSummary
       if (!selectedStillAvailable) {
-        filters.ac_id = nextSummary.acs[0]?.id || ''
-        filters.ap_group = ''
-        filters.ap_group_model = ''
-        selected.value = null
+        const nextAcId = nextSummary.acs[0]?.id || ''
+        if (nextAcId !== filters.ac_id) setAcId(nextAcId)
       }
       recordSuccess('summary')
     } catch (cause) {
@@ -115,7 +137,7 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     apsBusy = true
     loading.value = !aps.value.length
     try {
-      if (!filters.ac_id && (summary.value?.acs.length ?? 0) > 0) {
+      if (!filters.ac_id && summary.value) {
         aps.value = []
         filterOptions.value = emptyFilterOptions()
         total.value = 0
@@ -123,9 +145,12 @@ export const useAcManagementStore = defineStore('ac-management', () => {
         recordSuccess('aps')
         return
       }
-      const result = await listAcAps({ ...filters, ...multiFilters })
+      const requested = appliedApFilters
+      const { ac_id, page, page_size, sort_by, sort_order } = filters
+      const result = await listAcAps({ ...requested, ac_id, page, page_size, sort_by, sort_order })
       if (requestId !== apsRequestId) return
       aps.value = result.items
+      displayedApFilters.value = requested
       filterOptions.value = result.filter_options || emptyFilterOptions()
       total.value = result.total
       recordSuccess('aps')
@@ -140,12 +165,14 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   }
 
   async function selectAp(apId: string): Promise<void> {
+    if (selected.value?.ap.id !== apId) selected.value = null
+    const acId = filters.ac_id
     const requestId = ++detailRequestId
     detailBusy = true
     detailLoading.value = true
     try {
       const detail = await getAcApDetail(apId)
-      if (requestId === detailRequestId) {
+      if (requestId === detailRequestId && (!acId || detail.ap.ac_id === acId)) {
         selected.value = detail
         recordSuccess('detail')
       }
@@ -162,11 +189,12 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   }
 
   async function refreshSelected(): Promise<void> {
-    if (selected.value) await selectAp(selected.value.ap.id)
+    if (selected.value && !detailBusy) await selectAp(selected.value.ap.id)
   }
 
-  async function refreshSnapshots(): Promise<void> {
-    if (snapshotBusy) return
+  async function refreshSnapshots(force = false): Promise<void> {
+    if (snapshotBusy && !force) return
+    const requestId = ++snapshotRequestId
     snapshotBusy = true
     try {
       if (!filters.ac_id && (summary.value?.acs.length ?? 0) > 0) {
@@ -181,13 +209,14 @@ export const useAcManagementStore = defineStore('ac-management', () => {
         page: snapshotPage.value,
         page_size: snapshotPageSize.value,
       })
+      if (requestId !== snapshotRequestId) return
       snapshots.value = result.items
       snapshotTotal.value = result.total
       recordSuccess('snapshots')
     } catch (cause) {
-      recordFailure('snapshots', cause)
+      if (requestId === snapshotRequestId) recordFailure('snapshots', cause)
     } finally {
-      snapshotBusy = false
+      if (requestId === snapshotRequestId) snapshotBusy = false
     }
   }
 
@@ -235,7 +264,7 @@ export const useAcManagementStore = defineStore('ac-management', () => {
 
   async function manualRefresh(): Promise<void> {
     await refreshSummary()
-    await refreshSnapshots()
+    await Promise.all([refreshAps(), refreshSnapshots(), refreshSelected()])
   }
 
   async function startRefresh(kind: 'ac' | 'fit-ap' | 'ap-detail' | 'optical', apId = ''): Promise<void> {
@@ -410,28 +439,38 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     detailBusy = false
     detailLoading.value = false
     selected.value = null
-    aps.value = []
-    total.value = 0
+    appliedApFilters = { ...appliedApFilters, ap_group: group, ap_group_model: model }
     if (acChanged) {
+      recordSuccess('aps')
+      recordSuccess('detail')
+      recordSuccess('snapshots')
+      aps.value = []
+      filterOptions.value = emptyFilterOptions()
+      total.value = 0
+      displayedApFilters.value = null
+      snapshots.value = []
+      snapshotTotal.value = 0
       snapshotPage.value = 1
-      void refreshSnapshots()
+      void refreshSnapshots(true)
     }
+    void refreshAps(true)
   }
 
   function applyFilters(): void {
     filters.page = 1
-    void refreshAps()
+    appliedApFilters = readApFilters()
+    void refreshAps(true)
   }
 
   function setPage(page: number): void {
     filters.page = page
-    void refreshAps()
+    void refreshAps(true)
   }
 
   function setPageSize(size: number): void {
     filters.page_size = size
     filters.page = 1
-    void refreshAps()
+    void refreshAps(true)
   }
 
   function setSnapshotPage(page: number): void {
@@ -451,21 +490,31 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     void manualRefresh()
     void recoverRefreshTask()
     scheduleSummary()
+    scheduleAps()
+    scheduleDetail()
     scheduleSnapshots()
   }
 
   function stopPolling(): void {
     polling = false
-    for (const timer of [summaryTimer, snapshotTimer, taskTimer, actionTaskTimer]) {
+    for (const timer of [summaryTimer, apsTimer, detailTimer, snapshotTimer, taskTimer, actionTaskTimer]) {
       if (timer !== null) window.clearTimeout(timer)
     }
-    summaryTimer = snapshotTimer = null
+    summaryTimer = apsTimer = detailTimer = snapshotTimer = null
     taskTimer = null
     actionTaskTimer = null
   }
 
   function scheduleSummary(): void {
     summaryTimer = schedule(refreshSummary, 'summary', 15_000, scheduleSummary)
+  }
+
+  function scheduleAps(): void {
+    apsTimer = schedule(refreshAps, 'aps', 30_000, scheduleAps)
+  }
+
+  function scheduleDetail(): void {
+    detailTimer = schedule(refreshSelected, 'detail', 15_000, scheduleDetail)
   }
 
   function scheduleSnapshots(): void {
@@ -496,6 +545,7 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     aps,
     filterOptions,
     total,
+    displayedApFilters,
     selected,
     snapshots,
     snapshotTotal,

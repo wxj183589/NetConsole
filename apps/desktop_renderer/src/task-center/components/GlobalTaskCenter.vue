@@ -876,15 +876,6 @@ function terminalTitle(task: TaskItem, kind: 'success' | 'warning' | 'failure'):
 .task-status-counts { display: flex; flex-wrap: wrap; gap: 2px; }
 .task-status-counts button { color: inherit; font: inherit; border: 0; background: transparent; cursor: pointer; padding: 3px 6px; }
 .task-status-counts button:hover { color: var(--nc-text-active); background: var(--nc-bg-hover); }
-.global-task-center :deep(.task-inline-context) {
-  position: fixed;
-  inset-block: var(--nc-shell-header-height) 34px;
-  inset-inline-end: 0;
-  width: min(clamp(420px, 21vw, 520px), 100vw);
-  z-index: 20;
-  box-shadow: var(--nc-shadow-sidebar);
-}
-.global-task-center :deep(.task-inline-context.compact) { width: 48px; }
 .global-task-center :deep(.task-inline-context .task-detail-content) { padding: 12px; }
 .global-task-center { flex: 0 0 auto; }
 .global-task-indicator { display: grid; width: 34px; height: 34px; padding: 0; place-items: center; border: 1px solid var(--nc-border-light); border-radius: 9px; background: var(--nc-bg-card); color: var(--nc-text-secondary); cursor: pointer; }

@@ -1,6 +1,14 @@
+<script lang="ts">
+import { shallowReactive } from 'vue'
+
+const windowStack = shallowReactive<symbol[]>([])
+</script>
+
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { Close, FullScreen, ScaleToOriginal } from '@element-plus/icons-vue'
+
+defineOptions({ inheritAttrs: false })
 
 interface WindowRect {
   left: number
@@ -12,6 +20,7 @@ interface WindowRect {
 type ResizeEdge = 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'nw'
 
 const props = withDefaults(defineProps<{
+  active?: boolean
   modelValue: boolean
   title: string
   subtitle?: string
@@ -25,6 +34,7 @@ const props = withDefaults(defineProps<{
   initialPosition?: 'center' | 'right'
   headerOffset?: number
 }>(), {
+  active: true,
   subtitle: '',
   userKey: 'local-user',
   minWidth: 760,
@@ -39,6 +49,15 @@ const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   close: []
 }>()
+
+const source = ref<HTMLElement | null>(null)
+const routeActive = ref(true)
+const sourceVisible = ref(true)
+const visible = computed(() => props.modelValue && props.active && routeActive.value && sourceVisible.value)
+const windowToken = Symbol()
+const layerStyle = computed(() => ({ zIndex: 1980 + Math.max(0, windowStack.indexOf(windowToken)) }))
+let visibilityObserver: MutationObserver | undefined
+let boundsObserver: ResizeObserver | undefined
 
 const windowRef = ref<HTMLElement | null>(null)
 const rect = reactive<WindowRect>({ left: 0, top: 0, width: 0, height: 0 })
@@ -73,21 +92,37 @@ function shellHeaderHeight(): number {
   return Number.isFinite(parsed) ? parsed : props.headerOffset
 }
 
+function workspaceHost(): HTMLElement | null {
+  return source.value?.closest('.app-main') ?? document.querySelector('.app-shell .app-main')
+}
+
 function viewportBounds() {
-  const header = shellHeaderHeight()
-  const width = Math.max(320, document.documentElement.clientWidth || window.innerWidth || 0)
-  const height = Math.max(header + 240, document.documentElement.clientHeight || window.innerHeight || 0)
-  return { header, width, height }
+  const width = document.documentElement.clientWidth || window.innerWidth
+  const height = document.documentElement.clientHeight || window.innerHeight
+  const workspace = workspaceHost()?.getBoundingClientRect()
+  if (workspace && workspace.width > 0 && workspace.height > 0) {
+    const left = Math.max(0, workspace.left)
+    const top = Math.max(0, workspace.top)
+    return {
+      left,
+      top,
+      width: Math.max(0, Math.min(width, workspace.right) - left),
+      height: Math.max(0, Math.min(height, workspace.bottom) - top),
+    }
+  }
+  const top = Math.min(height, shellHeaderHeight())
+  return { left: 0, top, width, height: height - top }
 }
 
 function clampRect(value: WindowRect): WindowRect {
   const viewport = viewportBounds()
-  const width = Math.min(Math.max(Math.min(props.minWidth, viewport.width - 16), value.width), viewport.width - 16)
-  const availableHeight = Math.max(240, viewport.height - viewport.header - 8)
-  const height = Math.min(Math.max(Math.min(props.minHeight, availableHeight), value.height), availableHeight)
+  const horizontalGap = Math.min(8, viewport.width / 2)
+  const verticalGap = Math.min(8, viewport.height)
+  const width = Math.min(Math.max(props.minWidth, value.width), viewport.width - 2 * horizontalGap)
+  const height = Math.min(Math.max(props.minHeight, value.height), viewport.height - verticalGap)
   return {
-    left: Math.min(Math.max(8, value.left), Math.max(8, viewport.width - width - 8)),
-    top: Math.min(Math.max(viewport.header, value.top), Math.max(viewport.header, viewport.height - height - 8)),
+    left: Math.min(Math.max(viewport.left + horizontalGap, value.left), viewport.left + viewport.width - width - horizontalGap),
+    top: Math.min(Math.max(viewport.top, value.top), viewport.top + viewport.height - height - verticalGap),
     width,
     height,
   }
@@ -103,10 +138,10 @@ function assignRect(target: WindowRect, value: WindowRect): void {
 function defaultRect(): WindowRect {
   const viewport = viewportBounds()
   const width = Math.min(props.preferredWidth, viewport.width * 0.85)
-  const height = Math.min(props.preferredHeight, (viewport.height - viewport.header) * 0.82)
+  const height = Math.min(props.preferredHeight, viewport.height * 0.82)
   return clampRect({
-    left: props.initialPosition === 'right' ? viewport.width - width - 24 : (viewport.width - width) / 2,
-    top: viewport.header + Math.max(8, (viewport.height - viewport.header - height) / 2),
+    left: viewport.left + (props.initialPosition === 'right' ? viewport.width - width - 24 : (viewport.width - width) / 2),
+    top: viewport.top + Math.max(8, (viewport.height - height) / 2),
     width,
     height,
   })
@@ -132,7 +167,7 @@ function restorePersistedRect(): void {
 }
 
 function persistRect(): void {
-  if (maximized.value) return
+  if (maximized.value || !rect.width || !rect.height) return
   try {
     localStorage.setItem(storageKey.value, JSON.stringify(clampRect(rect)))
   } catch {
@@ -155,13 +190,7 @@ function toggleMaximize(): void {
     return
   }
   assignRect(restoreRect, clampRect(rect))
-  const viewport = viewportBounds()
-  assignRect(rect, {
-    left: 0,
-    top: viewport.header,
-    width: viewport.width,
-    height: viewport.height - viewport.header,
-  })
+  assignRect(rect, viewportBounds())
   maximized.value = true
 }
 
@@ -232,50 +261,121 @@ function endPointerSession(): void {
 }
 
 function handleViewportResize(): void {
-  if (maximized.value) {
-    const viewport = viewportBounds()
-    assignRect(rect, {
-      left: 0,
-      top: viewport.header,
-      width: viewport.width,
-      height: viewport.height - viewport.header,
-    })
-  } else {
-    assignRect(rect, clampRect(rect))
-  }
+  if (!visible.value) return
+  assignRect(rect, maximized.value ? viewportBounds() : clampRect(rect))
 }
 
-watch(() => props.modelValue, (visible) => {
-  if (!visible) {
-    endPointerSession()
-    return
+function removeFromStack(): void {
+  const index = windowStack.indexOf(windowToken)
+  if (index >= 0) windowStack.splice(index, 1)
+}
+
+function raiseWindow(): void {
+  if (!visible.value || windowStack.at(-1) === windowToken) return
+  removeFromStack()
+  windowStack.push(windowToken)
+}
+
+function handleEscape(event: KeyboardEvent): void {
+  if (event.key !== 'Escape' || event.defaultPrevented || !visible.value || windowStack.at(-1) !== windowToken) return
+  const overlays = document.querySelectorAll('.el-overlay [role="dialog"], .el-select__popper, .el-dropdown__popper, .el-picker__popper')
+  if (Array.from(overlays).some(element => element.getClientRects().length > 0)) return
+  event.preventDefault()
+  close()
+}
+
+function updateSourceVisibility(): void {
+  let element = source.value?.parentElement
+  while (element) {
+    if (element.hidden || getComputedStyle(element).display === 'none') {
+      sourceVisible.value = false
+      return
+    }
+    element = element.parentElement
   }
-  restorePersistedRect()
-  void nextTick(() => windowRef.value?.focus())
+  sourceVisible.value = true
+}
+
+function observeWorkspace(): void {
+  visibilityObserver?.disconnect()
+  boundsObserver?.disconnect()
+  updateSourceVisibility()
+  let ancestor = source.value?.parentElement
+  while (ancestor && ancestor !== document.body) {
+    visibilityObserver?.observe(ancestor, { attributes: true, attributeFilter: ['style', 'hidden', 'class'] })
+    ancestor = ancestor.parentElement
+  }
+  const host = workspaceHost()
+  if (host) boundsObserver?.observe(host)
+}
+
+watch(() => props.modelValue, open => {
+  if (open) restorePersistedRect()
+  else endPointerSession()
 })
 watch(storageKey, () => {
   if (props.modelValue) restorePersistedRect()
 })
+watch(visible, async show => {
+  if (!show) {
+    endPointerSession()
+    removeFromStack()
+    return
+  }
+  handleViewportResize()
+  raiseWindow()
+  await nextTick()
+  if (visible.value && windowStack.at(-1) === windowToken) windowRef.value?.focus({ preventScroll: true })
+})
 
 onMounted(() => {
+  if (typeof MutationObserver !== 'undefined') visibilityObserver = new MutationObserver(updateSourceVisibility)
+  if (typeof ResizeObserver !== 'undefined') boundsObserver = new ResizeObserver(handleViewportResize)
+  observeWorkspace()
   window.addEventListener('resize', handleViewportResize)
-  if (props.modelValue) restorePersistedRect()
+  window.addEventListener('keydown', handleEscape)
+  if (props.modelValue) {
+    restorePersistedRect()
+    raiseWindow()
+    if (visible.value) windowRef.value?.focus({ preventScroll: true })
+  }
+})
+
+onActivated(() => {
+  observeWorkspace()
+  routeActive.value = true
+})
+
+onDeactivated(() => {
+  routeActive.value = false
+  visibilityObserver?.disconnect()
+  boundsObserver?.disconnect()
+  endPointerSession()
+  removeFromStack()
 })
 
 onBeforeUnmount(() => {
   endPointerSession()
   persistRect()
+  removeFromStack()
+  visibilityObserver?.disconnect()
+  boundsObserver?.disconnect()
   window.removeEventListener('resize', handleViewportResize)
+  window.removeEventListener('keydown', handleEscape)
 })
 
 defineExpose({ rect, maximized, startDrag, startResize, toggleMaximize })
 </script>
 
 <template>
+  <span ref="source" hidden />
   <Teleport to="body">
-    <div v-if="modelValue" class="nc-floating-layer">
+    <div v-if="modelValue" v-show="visible" class="nc-floating-layer" :style="layerStyle">
       <section
         ref="windowRef"
+        v-bind="$attrs"
+        @pointerdown.capture="raiseWindow"
+        @focusin="raiseWindow"
         class="nc-floating-window"
         :class="{ 'is-maximized': maximized }"
         :style="windowStyle"

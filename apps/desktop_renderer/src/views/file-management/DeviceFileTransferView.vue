@@ -37,7 +37,6 @@ const resourceWidth = ref(Math.min(320, Math.max(176, Number(initialLayout.resou
 const detailWidth = ref(Math.min(720, Math.max(320, Number(initialLayout.detailWidth) || 420)))
 const resourceCollapsed = ref(Boolean(initialLayout.resourceCollapsed))
 const resourceWidthPreview = ref<number | null>(null)
-const detailWidthPreview = ref<number | null>(null)
 let layoutEdited = false
 let stopObservingLayout: (() => void) | undefined
 let deviceLoadGeneration = 0
@@ -173,7 +172,7 @@ watch(() => route.query.device_uuid, value => {
 </script>
 
 <template>
-  <section class="file-management-workbench" :style="{ '--file-resource-width': `${resourceWidthPreview ?? resourceWidth}px`, '--file-detail-width': `${detailWidthPreview ?? detailWidth}px` }">
+  <section class="file-management-workbench" :style="{ '--file-resource-width': `${resourceWidthPreview ?? resourceWidth}px`, '--file-detail-width': `${detailWidth}px` }">
     <aside id="file-resource-pane" class="file-resource-nav" :class="{ 'is-collapsed': resourceCollapsed }" aria-label="文件管理资源">
       <header><h1 v-if="!resourceCollapsed">文件管理</h1><el-button link :icon="resourceCollapsed ? Expand : Fold" :aria-label="resourceCollapsed ? '展开文件资源栏' : '折叠文件资源栏'" @click="persistLayout({ resourceCollapsed: !resourceCollapsed })" /></header>
       <button v-if="canTransfer" type="button" :class="{ active: view === 'sftp' }" @click="changeView('sftp')">
@@ -219,8 +218,7 @@ watch(() => route.query.device_uuid, value => {
     </main>
 
     <div v-if="detailMode !== 'closed'" class="file-detail-drawer" :class="{ compact: detailMode === 'compact' }">
-      <DevicePaneDivider v-if="detailMode === 'open'" label="调整文件详情宽度" controls="file-detail-panel" side="right" :width="detailWidthPreview ?? detailWidth" :min="320" :max="720" @preview="detailWidthPreview = $event" @resize="persistLayout({ detailWidth: $event ?? 420 })" />
-      <ContextPanel id="file-detail-panel" class="file-detail-panel" title="文件详情与传输任务" kind="task" :mode="detailMode" @update:mode="setDetailMode">
+      <ContextPanel :preferred-width="detailWidth" id="file-detail-panel" class="file-detail-panel" title="文件详情与传输任务" kind="task" :mode="detailMode" @update:mode="setDetailMode">
       <div class="file-detail-content">
         <section>
           <h2>当前设备</h2>
@@ -339,4 +337,5 @@ watch(() => route.query.device_uuid, value => {
 @media (max-width: 860px) {
   .file-resource-nav:not(.is-collapsed) { flex-basis: min(var(--file-resource-width), 176px); }
 }
+.file-detail-drawer { display: contents; }
 </style>

@@ -181,6 +181,7 @@ export const acOmniPeekArtifactDownloadRequest = (artifactId: string, suggestedN
 export type AcFitApResourceExportScope = 'filtered' | 'selected' | 'all'
 
 export interface AcFitApResourceExportFilters {
+  radio_status?: import('../types/acManagement').AcRadioStatusFilter
   query?: string
   status?: string
   optical_status?: string

@@ -165,7 +165,6 @@ const workspaceWidth = ref(0)
 const groupExpandedOverride = ref<boolean | null>(null)
 const layout = ref(readDeviceLayout(readUiPreference(deviceLayoutKey, null)))
 const groupWidthPreview = ref<number | null>(null)
-const contextWidthPreview = ref<number | null>(null)
 let layoutEdited = false
 let stopObservingLayout: (() => void) | undefined
 
@@ -189,7 +188,7 @@ const narrowWorkspace = computed(() => workspaceWidth.value > 0 && workspaceWidt
 const wideWorkspace = computed(() => workspaceWidth.value >= 2000)
 const groupExpanded = computed(() => groupExpandedOverride.value ?? !narrowWorkspace.value)
 const groupWidth = computed(() => groupWidthPreview.value ?? layout.value.groupWidth ?? (wideWorkspace.value ? 232 : 200))
-const contextWidth = computed(() => contextWidthPreview.value ?? layout.value.contextWidth ?? (wideWorkspace.value ? 384 : 320))
+const contextWidth = computed(() => layout.value.contextWidth ?? (wideWorkspace.value ? 384 : 320))
 let contextTrigger: HTMLElement | undefined
 
 watch(workspaceElement, (element, _, onCleanup) => {
@@ -2407,10 +2406,7 @@ function deviceListErrorMessage(cause: unknown): string {
       </div>
     <div v-if="contextDevice && contextMode !== 'closed'" class="device-detail-drawer"
       :class="{ 'is-compact': contextMode === 'compact' }" @keydown.esc.stop="setContextMode('closed')">
-    <DevicePaneDivider v-if="contextMode === 'open' && !narrowWorkspace" label="调整设备详情宽度" controls="device-context-pane" side="right"
-      :width="contextWidth" v-bind="devicePaneLimits.context"
-      @preview="contextWidthPreview = $event" @resize="setLayout({ contextWidth: $event })" />
-    <ContextPanel id="device-context-pane" :mode="contextMode" kind="device"
+    <ContextPanel :preferred-width="contextWidth" id="device-context-pane" :mode="contextMode" kind="device"
       title="设备详情" class="device-context" :class="{ 'device-context-glass': glassDetails }" @update:mode="setContextMode">
       <div class="device-context-body">
         <div class="device-detail-summary">
@@ -2927,4 +2923,5 @@ function deviceListErrorMessage(cause: unknown): string {
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 @media (max-width: 1500px) { .filter-core-row { grid-template-columns: minmax(220px, 2fr) repeat(2, minmax(150px, 1fr)); } }
 @media (max-width: 760px) {  .table-card { min-height: 55dvh; flex: none; } .filters, .form-grid, .form-grid.two-columns, .export-scope-summary, .batch-classification-form { grid-template-columns: 1fr; } .page-heading { align-items: flex-start; } }
+.device-detail-drawer { display: contents; }
 </style>

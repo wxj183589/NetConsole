@@ -938,6 +938,7 @@ class AcWebApplicationService:
         scope: str,
         selected_ap_ids: list[str],
         filters: dict[str, object] | None = None,
+        allow_serial_search: bool = False,
     ) -> AcWebTaskDTO:
         site_id = self._site(site_id)
         if self.export_adapter is None:
@@ -949,13 +950,18 @@ class AcWebApplicationService:
         selected = list(dict.fromkeys(str(value or "").strip() for value in selected_ap_ids if str(value or "").strip()))
         if scope == "selected" and not selected:
             raise AcWebActionError("AP_SELECTION_REQUIRED", "请先选择要导出的 FIT-AP")
-        allowed_filters = {"query", "status", "optical_status", "station", "section", "model", "switch"}
+        allowed_filters = {
+            "query", "status", "optical_status", "station", "section", "model", "switch",
+            "radio_status", "ap_group", "ap_group_model",
+        }
         values = {
             key: str(value or "").strip()
             for key, value in dict(filters or {}).items()
             if key in allowed_filters and str(value or "").strip()
         }
         effective_filters = values if scope == "filtered" else {}
+        if scope == "filtered" and allow_serial_search:
+            effective_filters["allow_serial_search"] = True
         effective_selected = selected if scope == "selected" else []
         details = AcManagementQueryService(self.paths).list_ap_details_for_export(
             site_id,

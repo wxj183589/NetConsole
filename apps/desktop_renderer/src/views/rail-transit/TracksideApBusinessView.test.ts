@@ -612,7 +612,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).not.toContain('结果项')
     expect(buttons(wrapper, '打开任务中心')).toHaveLength(0)
     expect(wrapper.find('.business-table-host').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="trackside-core-summary"]').findAll('.kpi-item')).toHaveLength(9)
+    expect(wrapper.find('[data-testid="trackside-core-summary"]').findAll('.kpi-item')).toHaveLength(8)
     expect(wrapper.find('[data-testid="trackside-online-overview"]').text()).toContain('在线978')
     expect(wrapper.find('[data-testid="trackside-online-overview"]').text()).toContain('98.6%')
     expect(wrapper.find('[data-testid="trackside-diagnostic-summary"]').findAll('.diagnostic-item')).toHaveLength(5)
@@ -637,7 +637,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
-  it('shows DOWN as the primary switch state and keeps old Rx only in the tooltip', async () => {
+  it('shows switch link down without substituting a historical Rx sample', async () => {
     const downRow: TracksideApBusinessRow = {
       ...rows[0],
       link_status: 'DOWN',
@@ -645,6 +645,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
       switch_optical_status: 'link_down',
       switch_optical_data_status: 'stale',
       switch_optical_valid: false,
+      switch_optical: { rx_power: '', status: 'link_down', freshness: 'unknown', collected_at: '', collection_status: '', error: '' },
       switch_last_known_rx_power: '-36.96',
       switch_last_known_optical_updated_at: '2026-09-14T16:18:26+08:00',
     }
@@ -653,13 +654,14 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const wrapper = await mountView()
 
     expect(wrapper.find('[data-metric="port-down"]').text()).toContain('端口 DOWN1')
-    expect(wrapper.find('[data-testid="trackside-switch-rx"]').text()).toBe('—')
-    expect(wrapper.find('[data-testid="trackside-switch-rx"]').attributes('title')).toContain('Rx -36.96 dBm')
-    expect(wrapper.find('[data-table-id="trackside-ap-business"]').text()).toContain('端口 DOWN')
+    const table = wrapper.get('[data-table-id="trackside-ap-business"]')
+    expect(table.text()).toContain('暂无有效采样')
+    expect(table.text()).toContain('链路断开')
+    expect(table.text()).not.toContain('-36.96')
     wrapper.unmount()
   })
 
-  it('renders the explicit port statistics and neutral empty-port reason', async () => {
+  it('keeps planning and physical AP counts while omitting identification metrics', async () => {
     const items = rows.map((row, index) => index === 0
       ? {
           ...row,
@@ -687,15 +689,15 @@ describe('TracksideApBusinessView mounted behavior', () => {
 
     const wrapper = await mountView()
 
-    expect(wrapper.text()).toContain('端口识别621 / 956')
+    expect(wrapper.text()).not.toContain('端口识别621 / 956')
     expect(wrapper.text()).toContain('规划 AP673')
     expect(wrapper.text()).toContain('物理 AP621')
-    expect(wrapper.text()).toContain('未识别端口 335')
-    expect(wrapper.text()).toContain('空闲/未接 AP')
-    expect(wrapper.find('.recognition-reason-neutral').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('未识别端口 335')
+    expect(wrapper.text()).not.toContain('空闲/未接 AP')
+    expect(wrapper.find('.recognition-reason-neutral').exists()).toBe(false)
     const columns = wrapper.getComponent(NcDataTableStub).props('columns') as Array<Record<string, unknown>>
-    expect(columns.find((column) => column.key === 'recognition_status')).toMatchObject({ label: '识别状态' })
-    expect(columns.find((column) => column.key === 'primary_reason_code')).toMatchObject({ label: '未识别原因' })
+    expect(columns.find((column) => column.key === 'recognition_status')).toBeUndefined()
+    expect(columns.find((column) => column.key === 'primary_reason_code')).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -1669,7 +1671,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.getComponent(NcDataTableStub).props('data')).toHaveLength(2)
     const overview = wrapper.find('[data-testid="trackside-online-overview"]').text()
     expect(overview).toContain('AC 资源加载失败')
-    expect(overview).toContain('端口识别1 / 2')
+    expect(overview).not.toContain('端口识别1 / 2')
     wrapper.unmount()
   })
 
@@ -1705,7 +1707,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
       '—',
       '—',
       '—',
-      '— / —',
       '—',
       '—',
     ])
@@ -1809,7 +1810,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
-  it('keeps vendor, LLDP and optical columns without bidirectional loss', async () => {
+  it('keeps vendor and side-specific optical columns', async () => {
     const wrapper = await mountView()
     const columns = wrapper.getComponent(NcDataTableStub).props('columns') as Array<{
       key: string
@@ -1824,33 +1825,18 @@ describe('TracksideApBusinessView mounted behavior', () => {
     }
 
     expect(byKey.get('switch_vendor')?.displayValue?.(zteRow)).toBe('中兴 ZTE')
-    expect(byKey.get('lldp_match_status')?.displayValue?.(zteRow)).toBe(
-      '待真实样本验证',
-    )
-    expect(byKey.get('ap_business_threshold_dbm')?.displayValue?.(zteRow)).toBe(
-      'AP Rx ≥ -13.99 dBm 且交换机 Rx ≥ -13.99 dBm',
-    )
-    expect(columns.map((column) => column.label)).toContain('交换机侧业务光衰')
-    expect(columns.map((column) => column.label)).not.toContain('双向光衰')
-    expect(columns.map((column) => column.key)).not.toContain('calculation_status')
-    expect(columns.map((column) => column.key).slice(
-      columns.findIndex((column) => column.key === 'ap_device_optical_status'),
-      columns.findIndex((column) => column.key === 'updated_at') + 1,
-    )).toEqual([
-      'ap_device_optical_status',
-      'ap_optical_status',
-      'ap_business_threshold_dbm',
-      'ap_business_reason',
-      'optical_severity',
-      'updated_at',
-    ])
-    expect(columns.map((column) => column.label)).not.toContain('交换机光衰')
+    for (const removed of ['lldp_match_status', 'ap_business_threshold_dbm', 'ap_business_reason', 'calculation_status']) {
+      expect(byKey.has(removed)).toBe(false)
+    }
+    expect(columns.map(column => column.label)).toContain('交换机侧光衰状态')
     wrapper.unmount()
   })
 
   it('renders canonical AP optical states without exposing raw warning levels', async () => {
     api.listTracksideApBusiness.mockResolvedValueOnce(page([{
       ...rows[0],
+      ap_optical: { rx_power: '-8.00', status: 'abnormal', collected_at: '', freshness: 'fresh', collection_status: '', error: '' },
+      switch_optical: { rx_power: '-12.73', status: 'normal', collected_at: '', freshness: 'fresh', collection_status: '', error: '' },
       ap_rx_power: '-8.00',
       ap_device_optical_status: 'warning',
       ap_business_optical_status: 'abnormal',
@@ -1868,30 +1854,23 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
-  it('renders the canonical backend optical projection without recomputing from Rx', async () => {
+  it('renders switch-first paired optical columns and sample evidence', async () => {
     api.listTracksideApBusiness.mockResolvedValueOnce(page([{
       ...rows[0],
-      model: 'WA6528X-E',
-      ap_rx_power: '-20.00',
-      ap_tx_power: '-19.10',
-      ap_device_optical_status: 'critical',
-      ap_optical_status: 'normal',
-      switch_rx_power: '-19.10',
-      switch_tx_power: '-20.00',
-      switch_device_optical_status: 'normal',
-      switch_optical_status: 'normal',
-      ap_business_optical_status: 'normal',
-      optical_severity: 'normal',
+      switch_optical: { rx_power: '-19.10', status: 'normal', collected_at: '2026-12-09T01:02:03Z', freshness: 'fresh', collection_status: '', error: '' },
+      ap_optical: { rx_power: '-20.00', status: 'critical', collected_at: '2026-12-09T00:02:03Z', freshness: 'stale', collection_status: '', error: '' },
     }]))
-
     const wrapper = await mountView()
     const table = wrapper.get('[data-table-id="trackside-ap-business"]')
-
-    expect(table.get('[data-testid="trackside-ap-rx"]').classes()).toContain('optical-normal')
-    expect(table.get('[data-testid="trackside-switch-rx"]').classes()).toContain('optical-normal')
-    expect(table.get('[data-testid="trackside-switch-tx"]').classes()).not.toContain('optical-alarm')
-    expect(table.get('[data-testid="trackside-ap-tx"]').classes()).not.toContain('optical-alarm')
-    expect(table.text()).not.toContain('光衰大')
+    const columns = wrapper.getComponent(NcDataTableStub).props('columns') as Array<Record<string, unknown>>
+    const index = columns.findIndex(column => column.key === 'switch_rx_power')
+    expect(columns.slice(index, index + 4).map(column => column.key)).toEqual([
+      'switch_rx_power', 'switch_optical_status', 'ap_rx_power', 'ap_optical_status',
+    ])
+    expect(table.text()).toContain('-19.10 dBm')
+    expect(table.text()).toContain('-20.00 dBm')
+    expect(table.text()).toContain('2026-12-09T00:02:03Z')
+    expect(table.text()).toContain('已过期')
     wrapper.unmount()
   })
 
@@ -1914,8 +1893,8 @@ describe('TracksideApBusinessView mounted behavior', () => {
 
   it('renders ZTE unknown and unavailable DOM module states without calling them faults', async () => {
     api.listTracksideApBusiness.mockResolvedValueOnce(page([
-      { ...rows[0], switch_optical_status: 'unverified' },
-      { ...rows[1], switch_optical_status: 'dom_unavailable' },
+      { ...rows[0], switch_optical: { rx_power: '', status: 'unverified', collected_at: '', freshness: 'unknown', collection_status: '', error: '' } },
+      { ...rows[1], switch_optical: { rx_power: '', status: 'dom_unavailable', collected_at: '', freshness: 'unknown', collection_status: '', error: '' } },
     ]))
 
     const wrapper = await mountView()

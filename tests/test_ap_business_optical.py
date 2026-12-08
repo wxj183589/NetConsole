@@ -85,3 +85,25 @@ def test_dual_rx_business_overrides_stale_switch_normal_status() -> None:
     assert result.switch_status == "abnormal"
     assert result.status == "abnormal"
     assert "交换机侧收光 -19.10 dBm 低于业务门限 -13.99 dBm" in result.reason
+
+
+def test_optical_observation_preserves_stale_alarm_and_unknown_time_value():
+    from netconsole.models.api.optical_observation import OpticalObservationDTO
+
+    stale = OpticalObservationDTO.from_evidence(
+        rx_power="-24 dBm", status="critical", collected_at="2026-07-14T12:00:00",
+        freshness="stale", threshold_dbm=-13.99,
+    )
+    assert stale.rx_power == ""
+    assert stale.status == stale.last_known_status == "critical"
+    assert stale.last_known_rx_power == "-24 dBm"
+    assert stale.last_known_collected_at == "2026-07-14T12:00:00"
+
+    no_timestamp = OpticalObservationDTO.from_evidence(
+        rx_power="-8", status="critical", collected_at="",
+        freshness="unknown", threshold_dbm=-13.99,
+    )
+    assert no_timestamp.rx_power == "-8"
+    assert no_timestamp.status == "normal"
+    assert no_timestamp.freshness == "unknown"
+    assert no_timestamp.collected_at == ""

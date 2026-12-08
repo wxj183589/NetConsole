@@ -136,6 +136,7 @@ def list_aps(
     ac_id: str = Query(default="", max_length=100),
     ap_group: str = Query(default="", max_length=200),
     ap_group_model: str = Query(default="", max_length=100),
+    radio_status: str = Query(default="", pattern="^(up|down|unknown)?$"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     query: str = Query(default="", max_length=200),
@@ -160,6 +161,8 @@ def list_aps(
             ac_id=ac_id,
             ap_group=ap_group,
             ap_group_model=ap_group_model,
+            radio_status=radio_status,
+            allow_serial_search=getattr(request.state, "desktop_session_authenticated", False),
             page=page,
             page_size=page_size,
             query=query,
@@ -213,7 +216,11 @@ def ap_detail(request: Request, ap_id: str) -> AcApDetailDTO:
     tasks = _query(lambda: request.app.state.task_service.list_fit_ap_collection_tasks(
         site_id, detail.ap.ac_id, detail.ap.id,
     ))
+    mesh_links = _query(lambda: request.app.state.ac_mesh_link_query_service.current_links_for_fit_ap(
+        site_id, controller_id=detail.ap.ac_id, ap_id=detail.ap.id,
+    ))
     return detail.model_copy(update={
+        "mesh_links": mesh_links,
         "serial_number": detail.ap.serial_number.strip(),
         "collection_tasks": tasks,
     })
@@ -584,6 +591,7 @@ def export_fit_ap_resources(request: Request, payload: AcFitApResourceExportRequ
             scope=payload.scope,
             selected_ap_ids=payload.selected_ap_ids,
             filters=payload.filters.model_dump(),
+            allow_serial_search=getattr(request.state, "desktop_session_authenticated", False),
         )
     except AcWebActionError as exc:
         _raise_web_error(exc)

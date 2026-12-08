@@ -65,11 +65,15 @@ def test_desktop_ap_detail_returns_stored_serial_and_empty_value(tmp_path: Path)
         headers = {"x-netconsole-session": "fixture-session"}
         online = client.get(f"{endpoint}/ap-online", headers=headers)
         offline = client.get(f"{endpoint}/ap-offline", headers=headers)
+        serial_search = client.get(endpoint, params={"query": "secret-sn-1"}, headers=headers)
 
     assert online.status_code == offline.status_code == 200
     assert online.json()["serial_number"] == "SECRET-SN-1"
     assert offline.json()["serial_number"] == ""
     assert online.json()["collection_tasks"] == []
+    assert serial_search.status_code == 200
+    assert serial_search.json()["total"] == 1
+    assert serial_search.json()["items"][0]["desktop_serial_number"] == "SECRET-SN-1"
 
 
 def test_ap_detail_returns_collected_group_for_the_selected_ap(tmp_path: Path) -> None:
@@ -90,10 +94,13 @@ def test_ap_detail_returns_collected_group_for_the_selected_ap(tmp_path: Path) -
         headers = {"x-netconsole-session": "fixture-session"}
         online = client.get("/api/ac-management/aps/ap-online", headers=headers)
         offline = client.get("/api/ac-management/aps/ap-offline", headers=headers)
+        page = client.get("/api/ac-management/aps", params={"query": "AP-Online"}, headers=headers)
 
     assert online.status_code == offline.status_code == 200
     assert online.json()["detail"]["ap_group_name"] == "Line12"
     assert not offline.json()["detail"].get("ap_group_name")
+    assert page.status_code == 200
+    assert page.json()["items"][0]["ap_group_name"] == "Line12"
 
 
 def test_ac_management_get_api_is_read_only_and_redacts_serial_number(tmp_path: Path) -> None:
@@ -123,6 +130,7 @@ def test_ac_management_get_api_is_read_only_and_redacts_serial_number(tmp_path: 
         summary = client.get("/api/ac-management/summary")
         aps = client.get("/api/ac-management/aps?page=1&page_size=2&status=offline")
         online_aps = client.get("/api/ac-management/aps?page=1&page_size=2&status=online")
+        serial_search = client.get("/api/ac-management/aps", params={"query": "secret-sn-1"})
         detail = client.get("/api/ac-management/aps/ap-offline")
         optical_anomalies = client.get("/api/ac-management/optical-anomalies")
         radio_history = client.get("/api/ac-management/aps/ap-online/history/radio")
@@ -149,6 +157,10 @@ def test_ac_management_get_api_is_read_only_and_redacts_serial_number(tmp_path: 
     }
     assert [item["id"] for item in online_aps.json()["items"]] == ["ap-online"]
     assert online_aps.json()["items"][0]["state_display"] == "运行(备)"
+    assert "desktop_serial_number" not in online_aps.json()["items"][0]
+    assert "SECRET-SN" not in online_aps.text
+    assert serial_search.status_code == 200
+    assert serial_search.json()["total"] == 0
     assert detail.status_code == 200
     assert radio_history.status_code == 200
     assert radio_history.json()["total"] == 2

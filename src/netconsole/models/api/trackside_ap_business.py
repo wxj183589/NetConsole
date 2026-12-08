@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import AliasChoices, Field
 
 from netconsole.models.api.common import ApiModel
+from netconsole.models.api.optical_observation import OpticalObservationDTO
 from netconsole.models.api.device_detail import DeviceEngineeringContextDTO
 from netconsole.models.api.rail_transit_base_data import TracksideApDTO
 
@@ -84,6 +85,8 @@ class TracksideApBusinessRowDTO(ApiModel):
     vlan_group_name: str = ""
     pvid_plan_status: Literal["matched", "mismatched", "unresolved"] = "unresolved"
     switch_rx_power: Any = None
+    ap_optical: OpticalObservationDTO = Field(default_factory=OpticalObservationDTO)
+    switch_optical: OpticalObservationDTO = Field(default_factory=OpticalObservationDTO)
     switch_tx_power: Any = None
     switch_rx_low_alarm: Any = None
     switch_rx_high_alarm: Any = None

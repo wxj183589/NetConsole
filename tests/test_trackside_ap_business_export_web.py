@@ -602,10 +602,12 @@ def test_trackside_business_workbook_preserves_sheets_and_export_style(
     main_headers = [cell.value for cell in main[1]]
     interface_column = main_headers.index("接口名称") + 1
     assert main.cell(2, interface_column).value == "GE2/0/1"
-    reason_column = main_headers.index("AP业务判定原因") + 1
-    assert main.cell(2, reason_column).alignment.horizontal == "left"
-    assert main.cell(2, reason_column).alignment.vertical == "center"
-    assert main.cell(2, reason_column).alignment.wrap_text is True
+    switch_rx_column = main_headers.index("交换机侧收光光衰") + 1
+    assert main_headers[switch_rx_column - 1:switch_rx_column + 3] == [
+        "交换机侧收光光衰", "交换机侧光衰状态", "AP侧收光光衰", "AP侧光衰状态",
+    ]
+    assert "AP业务判定原因" not in main_headers
+    assert "AP业务正常门槛" not in main_headers
     assert main.cell(2, 1).alignment.horizontal == "center"
     assert main.row_dimensions[1].height == 24
     assert main.row_dimensions[2].height == 24

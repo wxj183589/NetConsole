@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 
 import { flushPromises, mount } from '@vue/test-utils'
+import { defineComponent, h, KeepAlive, nextTick, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import NcFloatingWindow from './NcFloatingWindow.vue'
@@ -122,6 +123,62 @@ describe('NcFloatingWindow', () => {
     const view = wrapper.vm as unknown as { rect: { left: number; width: number; height: number } }
     expect(view.rect).toMatchObject({ left: 962, width: 380 })
     expect(view.rect.height).toBeCloseTo((768 - 56) * .82)
+    wrapper.unmount()
+  })
+
+  it('uses the business viewport for maximization and forwards attributes to the window', async () => {
+    const host = document.createElement('main')
+    host.className = 'app-main'
+    vi.spyOn(host, 'getBoundingClientRect').mockReturnValue(new DOMRect(80, 46, 1_200, 672))
+    document.body.append(host)
+    const wrapper = mount(NcFloatingWindow, {
+      attachTo: host,
+      props: { modelValue: true, title: '工程属性', routeKey: '/rail/ap-design', windowId: 'properties' },
+      attrs: { 'data-testid': 'engineering-window' },
+      global,
+    })
+    await flushPromises()
+    document.body.querySelector<HTMLButtonElement>('[data-testid="engineering-window"] button[title="最大化"]')!.click()
+    await nextTick()
+    const section = document.body.querySelector<HTMLElement>('[data-testid="engineering-window"]')!
+    expect(section.tagName).toBe('SECTION')
+    expect(section.style).toMatchObject({ left: '80px', top: '46px', width: '1200px', height: '672px' })
+    wrapper.unmount()
+  })
+
+  it('raises the selected window and sends Escape only to the foreground window', async () => {
+    const first = mount(NcFloatingWindow, { props: { modelValue: true, title: 'First', routeKey: '/rail', windowId: 'first' }, global })
+    const second = mount(NcFloatingWindow, { props: { modelValue: true, title: 'Second', routeKey: '/rail', windowId: 'second' }, global })
+    const firstWindow = document.querySelector('[aria-label="First"]')!
+    firstWindow.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
+    await nextTick()
+    const foreground = firstWindow.parentElement!.style.zIndex
+    const background = document.querySelector('[aria-label="Second"]')!.parentElement!.style.zIndex
+    expect(Number(foreground)).toBeGreaterThan(Number(background))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))
+    expect(first.emitted('close')).toHaveLength(1)
+    expect(second.emitted('close')).toBeUndefined()
+    first.unmount()
+    second.unmount()
+  })
+
+  it('hides the teleported layer during KeepAlive deactivation and restores it on return', async () => {
+    const active = ref(true)
+    const page = defineComponent(() => () => h(NcFloatingWindow, {
+      modelValue: true, title: 'Cached', routeKey: '/rail', windowId: 'cached',
+    }))
+    const otherPage = defineComponent(() => () => h('div'))
+    const wrapper = mount(defineComponent(() => () => h(KeepAlive, null, () => h(active.value ? page : otherPage))), {
+      attachTo: document.body, global,
+    })
+    const layer = () => document.querySelector<HTMLElement>('[aria-label="Cached"]')!.parentElement!
+    expect(layer().style.display).not.toBe('none')
+    active.value = false
+    await flushPromises()
+    expect(layer().style.display).toBe('none')
+    active.value = true
+    await flushPromises()
+    expect(layer().style.display).not.toBe('none')
     wrapper.unmount()
   })
 

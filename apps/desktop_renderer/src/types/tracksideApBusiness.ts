@@ -1,6 +1,9 @@
+import type { OpticalSideEvidence } from './acManagement'
 import type { RailTransitTask } from './railTransitWeb'
 
 export interface TracksideApBusinessRow {
+  switch_optical?: OpticalSideEvidence
+  ap_optical?: OpticalSideEvidence
   switch_engineering_context?: DeviceEngineeringContext
   point_engineering_context?: DeviceEngineeringContext
   row_id?: string

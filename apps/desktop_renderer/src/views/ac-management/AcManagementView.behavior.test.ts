@@ -123,9 +123,9 @@ const optionStub = defineComponent({
 
 const dataTableStub = defineComponent({
   name: 'NcDataTable',
-  props: { tableId: { type: String, default: '' }, contextMenuItems: { type: Array, default: () => [] } },
+  props: { tableId: { type: String, default: '' }, contextMenuItems: { type: Array, default: () => [] }, data: { type: Array, default: () => [] } },
   setup(props) {
-    return () => h('div', { class: 'nc-data-table', 'data-table-id': props.tableId, 'data-menu-count': props.contextMenuItems.length })
+    return () => h('div', { class: 'nc-data-table', 'data-table-id': props.tableId, 'data-menu-count': props.contextMenuItems.length, 'data-row-count': props.data.length })
   },
 })
 
@@ -143,7 +143,7 @@ const stubs: Record<string, Component> = {
   ElCheckbox: passthrough,
   ElDescriptions: passthrough,
   ElDescriptionsItem: descriptionsItemStub,
-  ElDrawer: passthrough,
+  NcFloatingWindow: passthrough,
   ElDropdown: dropdownStub,
   ElDropdownItem: dropdownItemStub,
   ElDropdownMenu: passthrough,
@@ -298,6 +298,9 @@ function makeStore(selectedOptical = optical()) {
         optical_rx_power: '-8.63',
         updated_at: '',
       },
+      detail: { forwarding_mode: 'local', capwap_data_tunnel_status: 'Up' },
+      collection_tasks: [{ id: 'task-1', name: 'AP detail collection', status: 'COMPLETED' }],
+      mesh_links: [{ id: 42, mr_name: 'MR-1', peer_radio: '2', rssi: -54 }],
       radios: [],
       lldp: {
         switch_name: '01-小洋江站1',
@@ -365,7 +368,17 @@ function mountView(selectedOptical = optical()): VueWrapper {
   })
 }
 
-describe('AC management controller actions', () => {
+describe('AC Management optical detail behavior', () => {
+  it('binds FIT-AP detail to collected WLAN, MESH, and task evidence', () => {
+    const wrapper = mountView()
+    expect(wrapper.find('[data-label="转发模式"]').text()).toContain('local')
+    expect(wrapper.find('[data-label="CAPWAP 数据隧道"]').text()).toContain('Up')
+    expect(wrapper.find('[data-table-id="ac-fit-ap-mesh"]').attributes('data-row-count')).toBe('1')
+    expect(wrapper.text()).toContain('AP detail collection')
+    expect(wrapper.text()).toContain('COMPLETED')
+    wrapper.unmount()
+  })
+
   beforeEach(() => {
     setRendererFeaturesForTest({
       'capability.ac.dangerous_actions': { visible: true, enabled: true },
@@ -392,7 +405,7 @@ describe('AC management controller actions', () => {
     expect(wrapper.text()).toContain('一键固化新上线 AP')
     expect(wrapper.text()).toContain('一键开启 AP 远程登入')
     expect(wrapper.text()).toContain('导出 OmniPeek 名称表')
-    expect(wrapper.find('[data-table-id="ac-config-snapshots"]').exists()).toBe(true)
+    expect(wrapper.find('[data-table-id="ac-fit-ap-resources"]').attributes('data-menu-count')).toBe('4')
     wrapper.unmount()
   })
 
@@ -402,13 +415,109 @@ describe('AC management controller actions', () => {
     expect(wrapper.text()).not.toContain('AC 任务 · 运行中')
     expect(wrapper.text()).not.toContain('打开任务中心')
     expect(wrapper.find('.task-summary').exists()).toBe(false)
-    expect(wrapper.find('[data-table-id="ac-fit-ap-resources"]').exists()).toBe(false)
+    expect(wrapper.find('[data-table-id="ac-fit-ap-resources"]').exists()).toBe(true)
 
     await wrapper.findAll('button').find((button) => button.text().includes('更新 AC 信息'))!.trigger('click')
     await wrapper.findAll('button').find((button) => button.text().includes('更新 FIT-AP 资源'))!.trigger('click')
 
     expect(mocks.store!.startAcInfoRefresh).toHaveBeenCalledOnce()
     expect(mocks.store!.startFitApRefresh).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('renders generated FIT-AP resource filter options', async () => {
+    const wrapper = mountView()
+
+    await wrapper.findAll('button').find((button) => button.text().includes('更多筛选'))?.trigger('click')
+
+    expect(wrapper.find('[placeholder="全部归属站点"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('小洋江-鄞州大道')
+    expect(wrapper.text()).toContain('WA6522')
+    expect(wrapper.text()).toContain('01-小洋江站1')
+    wrapper.unmount()
+  })
+
+  it('shows a preserved AP MAC independently from an offline AP address', async () => {
+    const wrapper = mountView()
+    Object.assign((mocks.store!.selected as Record<string, Record<string, unknown>>).ap, {
+      ip: '',
+      mac: 'bc5a-3457-b5e0',
+      status: 'offline',
+    })
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.find('.detail-heading p').text()).toBe('-- · bc5a-3457-b5e0')
+    expect(wrapper.find('.detail-heading .el-tag').text()).toBe('离线')
+    wrapper.unmount()
+  })
+
+  it('keeps external terminal enabled in Electron and disabled with a reason in Browser mode', () => {
+    const wrapper = mountView()
+    const menu = wrapper.findComponent(dataTableStub).props('contextMenuItems') as Array<Record<string, unknown>>
+    const external = menu.find((item) => item.key === 'external-terminal')!
+    const row = { id: 'ap-1', name: 'AP-1', ip: '10.0.0.2', status: 'online' }
+
+    expect((external.disabled as (context: unknown) => boolean)({ row })).toBe(false)
+    mocks.hostType = 'browser'
+    const browserWrapper = mountView()
+    const browserMenu = browserWrapper.findComponent(dataTableStub).props('contextMenuItems') as Array<Record<string, unknown>>
+    const browserExternal = browserMenu.find((item) => item.key === 'external-terminal')!
+    expect((browserExternal.disabled as (context: unknown) => boolean)({ row })).toBe(true)
+    expect((browserExternal.disabledReason as (context: unknown) => string)({ row })).toContain('仅桌面版')
+    wrapper.unmount()
+    browserWrapper.unmount()
+    resetRendererFeaturesForTest()
+  })
+
+  it('does not render or call the removed FIT-AP remote login profile flow', async () => {
+    mocks.getExternalTerminalOptions.mockResolvedValue({
+      default_terminal_type: 'securecrt',
+      options: [{ terminal_type: 'securecrt', label: 'SecureCRT' }],
+    })
+    const legacyMissingCode = ['AP', 'CREDENTIALS', 'MISSING'].join('_')
+    mocks.openExternalTerminal.mockRejectedValue(Object.assign(new Error('legacy missing credentials'), { code: legacyMissingCode }))
+    const wrapper = mountView()
+    const menu = wrapper.findComponent(dataTableStub).props('contextMenuItems') as Array<Record<string, unknown>>
+    const external = menu.find((item) => item.key === 'external-terminal')!
+
+    await (external.action as (context: unknown) => Promise<void>)({
+      row: { id: 'ap-1', name: 'AP-1', ip: '10.0.0.2', status: 'online' },
+    })
+    await vi.waitFor(() => expect(mocks.openExternalTerminal).toHaveBeenCalledWith('ap-1', 'ac-1', 'securecrt'))
+
+    expect(wrapper.text()).not.toContain(['配置 FIT-AP', '远程登录'].join(' '))
+    expect(wrapper.text()).not.toContain(['保存并', '打开终端'].join(''))
+    expect(wrapper.text()).not.toContain(['远程登录', '密码'].join(''))
+    wrapper.unmount()
+  })
+
+  it('renders independent optical samples in switch-first order and marks only the stale side', () => {
+    const wrapper = mountView(optical({
+      switch_optical: { rx_power: '-19.75', status: 'critical', collected_at: '2026-12-09T01:02:03+08:00', freshness: 'stale' },
+      ap_optical: { rx_power: '-8.63', status: 'normal', collected_at: '2026-12-09T02:03:04+08:00', freshness: 'fresh' },
+    }))
+    const sw = wrapper.get('[data-label="交换机侧收光光衰"]')
+    const ap = wrapper.get('[data-label="AP侧收光光衰"]')
+    expect(sw.text()).toContain('-19.75 dBm')
+    expect(sw.text()).toContain('2026-12-09T01:02:03+08:00')
+    expect(sw.text()).toContain('已过期')
+    expect(sw.find('.optical-value-danger').exists()).toBe(true)
+    expect(ap.text()).toContain('-8.63 dBm')
+    expect(ap.text()).toContain('2026-12-09T02:03:04+08:00')
+    expect(ap.text()).not.toContain('已过期')
+    expect(wrapper.text().indexOf('交换机侧收光光衰')).toBeLessThan(wrapper.text().indexOf('AP侧收光光衰'))
+    wrapper.unmount()
+  })
+
+  it('shows the last valid sample and its status separately from failed collection', () => {
+    const wrapper = mountView(optical({
+      switch_optical: { rx_power: '', status: 'link_down', collected_at: '', freshness: 'unknown', last_known_rx_power: '-12.45', last_known_collected_at: '2026-12-09T01:02:03Z', last_known_status: 'normal' },
+    }))
+    const sw = wrapper.get('[data-label="交换机侧收光光衰"]')
+    expect(sw.text()).toContain('-12.45 dBm')
+    expect(sw.text()).toContain('2026-12-09T01:02:03Z')
+    expect(sw.text()).toContain('已过期')
+    expect(wrapper.get('[data-label="交换机侧光衰状态"]').text()).toContain('正常')
     wrapper.unmount()
   })
 

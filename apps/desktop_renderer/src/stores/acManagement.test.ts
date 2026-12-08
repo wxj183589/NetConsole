@@ -87,13 +87,51 @@ describe('AC Management polling store', () => {
     store.filters.page = 4
     store.multiFilters.statuses = ['online', 'offline']
     store.multiFilters.models = ['WA6522']
+    store.filters.radio_status = 'down'
     store.applyFilters()
     await vi.waitFor(() => expect(listAcAps).toHaveBeenCalledOnce())
     expect(listAcAps).toHaveBeenCalledWith(expect.objectContaining({
       ac_id: 'ac-1', page: 1,
-      statuses: ['online', 'offline'], models: ['WA6522'],
+      statuses: ['online', 'offline'], models: ['WA6522'], radio_status: 'down',
     }))
     expect(vi.mocked(listAcAps).mock.calls[0][0]).not.toHaveProperty('stations')
+  })
+
+  it('keeps the displayed filter criteria when drafts change or a refresh fails', async () => {
+    const store = useAcManagementStore()
+    store.filters.query = 'serial-123'
+    store.filters.radio_status = 'up'
+    store.applyFilters()
+    await vi.waitFor(() => expect(store.displayedApFilters?.query).toBe('serial-123'))
+
+    store.filters.query = 'unapplied'
+    await store.refreshAps()
+    expect(listAcAps).toHaveBeenLastCalledWith(expect.objectContaining({ query: 'serial-123', radio_status: 'up' }))
+
+    vi.mocked(listAcAps).mockRejectedValueOnce(new Error('unavailable'))
+    store.applyFilters()
+    await vi.waitFor(() => expect(store.error).toBeTruthy())
+    expect(store.displayedApFilters).toMatchObject({ query: 'serial-123', radio_status: 'up' })
+  })
+
+  it('ignores AP and detail responses arriving after the user switches AC', async () => {
+    const store = useAcManagementStore()
+    let resolveOldList!: (page: Awaited<ReturnType<typeof listAcAps>>) => void
+    let resolveOldDetail!: (detail: Awaited<ReturnType<typeof getAcApDetail>>) => void
+    vi.mocked(listAcAps).mockImplementationOnce(() => new Promise((resolve) => { resolveOldList = resolve }))
+    vi.mocked(getAcApDetail).mockImplementationOnce(() => new Promise((resolve) => { resolveOldDetail = resolve }))
+    store.setAcId('ac-old')
+    const oldDetailRequest = store.selectAp('ap-old')
+
+    vi.mocked(listAcAps).mockResolvedValueOnce({ items: [{ id: 'ap-new' }] as never, total: 1, page: 1, page_size: 50 })
+    store.setAcId('ac-new')
+    await vi.waitFor(() => expect(store.aps[0]?.id).toBe('ap-new'))
+
+    resolveOldList({ items: [{ id: 'ap-old' }] as never, total: 1, page: 1, page_size: 50 })
+    resolveOldDetail({ ap: { id: 'ap-old', ac_id: 'ac-old' } } as never)
+    await oldDetailRequest
+    expect(store.aps[0]?.id).toBe('ap-new')
+    expect(store.selected).toBeNull()
   })
 
   it('does not overlap AP requests and reports after three failures', async () => {
@@ -114,6 +152,11 @@ describe('AC Management polling store', () => {
 
   it('keeps successful partial refresh data and its AP error independently', async () => {
     const store = useAcManagementStore()
+    store.filters.ac_id = 'ac-1'
+    vi.mocked(getAcSummary).mockResolvedValue({
+      site_id: 'demo', acs: [{ id: 'ac-1' } as never], ap_total: 1, online_aps: 1, offline_aps: 0,
+      unauthenticated_aps: 0, radio_total: 0, optical_anomalies: 0, updated_at: '', message: '',
+    })
     store.aps = [{ id: 'ap-existing', name: 'existing' }] as never
     vi.mocked(listAcAps).mockRejectedValue(new Error('AP refresh unavailable'))
     await store.refreshAps()
@@ -141,11 +184,10 @@ describe('AC Management polling store', () => {
     await vi.runAllTicks()
     await Promise.resolve()
     await Promise.resolve()
-    await vi.advanceTimersByTimeAsync(31_000)
-    expect(listAcAps).not.toHaveBeenCalled()
+    const calls = vi.mocked(listAcAps).mock.calls.length
     store.stopPolling()
     await vi.advanceTimersByTimeAsync(60_000)
-    expect(listAcAps).not.toHaveBeenCalled()
+    expect(listAcAps).toHaveBeenCalledTimes(calls)
     expect('startFitApRefresh' in store).toBe(true)
     expect('save' in store).toBe(false)
     expect('startFitApDelete' in store).toBe(true)

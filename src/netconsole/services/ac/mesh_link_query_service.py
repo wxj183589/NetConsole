@@ -233,6 +233,41 @@ class AcMeshLinkQueryService:
         items.sort(key=lambda item: self._link_sort_key(item, sort_by), reverse=sort_order == "desc")
         return self._page_links(items, page, page_size)
 
+    def current_links_for_fit_ap(
+        self, site_id: str, *, controller_id: str, ap_id: str,
+    ) -> list[AcMeshLinkRecordDTO]:
+        """Read the selected controller's latest snapshot and exact AP matches."""
+        if not controller_id or not ap_id:
+            return []
+        db_path = self._snapshot_db_path(site_id)
+        if not db_path.is_file():
+            return []
+        devices = self._device_rows(site_id)
+        controller = next((row for row in devices if row.get("device_uuid") == controller_id), None)
+        if controller is None:
+            return []
+        with closing(self._connect(db_path)) as conn:
+            if not self._table_exists(conn, "vehicle_mr_online_snapshots"):
+                return []
+            row = conn.execute(
+                """
+                SELECT snapshot.*, session.ac_device_id, session.ac_name
+                FROM vehicle_mr_online_snapshots snapshot
+                JOIN vehicle_mr_online_sessions session ON session.session_id = snapshot.session_id
+                WHERE session.ac_device_id = ?
+                ORDER BY snapshot.local_time DESC, snapshot.id DESC LIMIT 1
+                """,
+                (controller["id"],),
+            ).fetchone()
+        if row is None:
+            return []
+        snapshot = self._snapshot_dto(site_id, dict(row), devices)
+        return [
+            item for item in self._link_rows(site_id, snapshot=snapshot)
+            if item.controller_id == controller_id and item.peer_ap_id == ap_id
+            and item.match_method != "unmatched"
+        ]
+
     def current_link_summaries_for_ap_macs(
         self,
         site_id: str,

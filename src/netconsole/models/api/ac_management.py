@@ -4,7 +4,9 @@ from typing import Literal
 
 from pydantic import Field, computed_field
 
+from netconsole.models.api.ac_mesh_link import AcMeshLinkRecordDTO
 from netconsole.models.api.common import ApiModel
+from netconsole.models.api.optical_observation import OpticalObservationDTO
 from netconsole.models.api.device_detail import DeviceEngineeringContextDTO
 
 
@@ -116,6 +118,8 @@ class SwitchOpticalObservationDTO(ApiModel):
 
 
 class AcOpticalDTO(ApiModel):
+    ap_optical: OpticalObservationDTO = Field(default_factory=OpticalObservationDTO)
+    switch_optical: OpticalObservationDTO = Field(default_factory=OpticalObservationDTO)
     optical_applicable: bool = True
     optical_status: str = "no_data"
     optical_severity: str = "no_data"
@@ -213,6 +217,8 @@ class AcCurrentLldpDTO(ApiModel):
 
 
 class AcApDTO(ApiModel):
+    ap_optical: OpticalObservationDTO = Field(default_factory=OpticalObservationDTO)
+    switch_optical: OpticalObservationDTO = Field(default_factory=OpticalObservationDTO)
     id: str
     ac_id: str
     ac_name: str = ""
@@ -223,6 +229,8 @@ class AcApDTO(ApiModel):
     state_display: str = ""
     model: str = ""
     serial_number: str = Field(default="", exclude=True)
+    desktop_serial_number: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    ap_group_name: str = ""
     online_time: str = ""
     is_unauthenticated: bool = False
     unauthenticated_state: str = "UNKNOWN"
@@ -300,6 +308,7 @@ class AcApDetailDTO(ApiModel):
     ap: AcApDTO
     serial_number: str | None = Field(default=None, exclude_if=lambda value: value is None)
     collection_tasks: list[dict[str, str]] | None = Field(default=None, exclude_if=lambda value: value is None)
+    mesh_links: list[AcMeshLinkRecordDTO] | None = Field(default=None, exclude_if=lambda value: value is None)
     radios: list[AcRadioDTO] = Field(default_factory=list)
     lldp: AcLldpDTO
     optical: AcOpticalDTO
@@ -513,6 +522,7 @@ class AcFitApMetadataSaveRequestDTO(ApiModel):
 
 
 class AcFitApResourceExportFiltersDTO(ApiModel):
+    radio_status: Literal["", "up", "down", "unknown"] = ""
     ap_group: str = Field(default="", max_length=200)
     ap_group_model: str = Field(default="", max_length=100)
     query: str = Field(default="", max_length=200)

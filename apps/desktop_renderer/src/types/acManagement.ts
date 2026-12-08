@@ -1,3 +1,5 @@
+import type { AcMeshLinkRecord } from './acMeshLink'
+
 import type { DeviceEngineeringContext } from './deviceManagement'
 export interface AcOverview {
   ap_groups?: {
@@ -49,9 +51,13 @@ export interface AcManagementSummary {
 }
 
 export interface AcAp {
+  switch_optical?: OpticalSideEvidence
+  ap_optical?: OpticalSideEvidence
   id: string
   ac_id: string
   ac_name: string
+  desktop_serial_number?: string
+  ap_group_name?: string
   name: string
   ip: string
   mac: string
@@ -164,7 +170,21 @@ export interface AcCurrentLldp {
   collected_at: string
 }
 
+export interface OpticalSideEvidence {
+  rx_power: string
+  status: string
+  collected_at: string
+  freshness: string
+  collection_status: string
+  error: string
+  last_known_status?: string
+  last_known_rx_power?: string
+  last_known_collected_at?: string
+}
+
 export interface AcOptical {
+  switch_optical?: OpticalSideEvidence
+  ap_optical?: OpticalSideEvidence
   optical_applicable?: boolean
   optical_status: string
   optical_severity: string
@@ -198,7 +218,13 @@ export interface AcApDetail {
   ap: AcAp
   serial_number?: string
   collection_tasks?: Array<{ id: string; name: string; status: string }>
-  detail?: { ap_group_name?: string | null }
+  mesh_links?: AcMeshLinkRecord[]
+  detail?: {
+    ap_group_name?: string | null
+    forwarding_mode?: string | null
+    capwap_data_tunnel_status?: string | null
+    collected_at?: string | null
+  }
   radios: AcRadio[]
   lldp: AcLldp
   optical: AcOptical
@@ -277,7 +303,10 @@ export interface AcConfigDiff {
   truncated: boolean
 }
 
+export type AcRadioStatusFilter = 'up' | 'down' | 'unknown'
+
 export interface AcApQuery {
+  radio_status?: AcRadioStatusFilter
   ap_group?: string
   ap_group_model?: string
   ac_id?: string

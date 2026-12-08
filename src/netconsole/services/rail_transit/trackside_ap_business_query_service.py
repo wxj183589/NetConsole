@@ -8,6 +8,7 @@ from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from netconsole.core.performance_profiling import profile_repository
 from netconsole.services.site_manager import SiteManager
+from netconsole.models.api.optical_observation import OpticalObservationDTO
 from netconsole.models.api.trackside_ap_business import (
     TracksideApBusinessPageDTO,
     TracksideApBusinessRowDTO,
@@ -365,7 +366,28 @@ class TracksideApBusinessQueryService:
         ap_ac_id, ap_id, ap_available, ap_reason = (
             TracksideApBusinessQueryService._fit_ap_terminal_status(row)
         )
+        threshold = row.get("ap_business_threshold_dbm")
+        threshold = float(threshold) if threshold is not None else OPTICAL_BUSINESS_RX_MIN_DBM
         return TracksideApBusinessRowDTO(
+            switch_optical=OpticalObservationDTO.from_evidence(
+                rx_power=row.get("switch_rx_power"), status=row.get("switch_optical_status"),
+                freshness=row.get("switch_optical_data_status"),
+                collected_at=row.get("switch_optical_updated_at"), threshold_dbm=threshold,
+                collection_status=row.get("switch_optical_collection_status"),
+                error=row.get("switch_optical_collection_error"),
+                last_known_rx_power=row.get("switch_last_known_rx_power"),
+                last_known_collected_at=row.get("switch_last_known_optical_updated_at"),
+            ),
+            ap_optical=OpticalObservationDTO.from_evidence(
+                rx_power=row.get("ap_observed_rx_power"), status=row.get("ap_observed_rx_status"),
+                freshness=(
+                    row.get("ap_optical_data_freshness")
+                    if row.get("ap_optical_applicable", True) else "not_applicable"
+                ),
+                collected_at=row.get("ap_optical_collected_at"), threshold_dbm=threshold,
+                collection_status=row.get("ap_optical_collection_status"),
+                error=row.get("ap_optical_collection_error"),
+            ),
             switch_engineering_context=row.get("switch_engineering_context") or {},
             point_engineering_context=row.get("point_engineering_context") or {},
             row_id=str(row.get("business_row_id") or ""),

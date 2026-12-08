@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { OPTICAL_ALARM_THRESHOLD_CHANGED } from '../../types/systemSettings'
+import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
 import EngineeringContextPanel from '../../components/rail-transit/EngineeringContextPanel.vue'
 import TracksideApEngineeringEditor from './TracksideApEngineeringEditor.vue'
 import TracksideApIssuesDialog from './TracksideApIssuesDialog.vue'
@@ -21,6 +22,7 @@ import {
   startTracksideApUpdate,
   syncTracksideWpsDocument,
 } from '../../api/tracksideApBusiness'
+import NcOpticalEvidence from '../../components/table/NcOpticalEvidence.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
@@ -54,19 +56,9 @@ import { displayInterfaceName } from '../../utils/interfaceName'
 import { TRACKSIDE_AP_BUSINESS_EXPORT_TASK_TYPE } from './tracksideApBusinessArtifact'
 import { activeTaskStatuses } from '../../utils/taskStatus'
 import {
-  displayLldpStatus,
-  displayPowerThreshold,
-  displayTracksideApReason,
-  displayTracksideApRecognitionStatus,
   displaySwitchVendor,
-  displaySwitchLastKnownOptical,
   displayTracksideSnapshotTime,
   displayTracksideValue,
-  tracksideApRecognitionPresentation,
-  tracksideBusinessOpticalPresentation,
-  tracksideApBusinessOpticalPresentation,
-  tracksideApDeviceOpticalPresentation,
-  tracksideSwitchOpticalPresentation,
 } from './tracksideApBusinessDisplay'
 
 const userSelectedExport = useUserSelectedExport()
@@ -125,6 +117,7 @@ const opticalUpdateTaskId = ref('')
 const wpsSyncTaskId = ref('')
 const selectedRows = ref<TracksideApBusinessRow[]>([])
 const engineeringRow = ref<TracksideApBusinessRow>()
+const engineeringVisible = ref(false)
 const issueTarget = ref<{ site: string; apUuid: string; apName: string }>()
 const selectedStationNames = ref<string[]>([])
 const filters = reactive({ station: '', query: '', optical_anomaly_only: false, page: 1, page_size: 50 })
@@ -180,30 +173,18 @@ const businessColumns: NcTableColumn<TracksideApBusinessRow>[] = [
   { key: 'device_name', label: '车站交换机', valueType: 'name' },
   { key: 'switch_vendor', label: '交换机厂商', valueType: 'name', displayValue: (row) => displaySwitchVendor(row.switch_vendor) },
   { key: 'interface_name', label: '接口', valueType: 'port', displayValue: (row) => displayTracksideValue(displayInterfaceName(row.interface_name)) },
-  { key: 'recognition_status', label: '识别状态', valueType: 'status', cellKind: 'tag', displayValue: (row) => displayTracksideApRecognitionStatus(row.recognition_status) },
-  { key: 'primary_reason_code', label: '未识别原因', valueType: 'description', displayValue: (row) => displayTracksideApReason(row.primary_reason_code), showOverflowTooltip: true },
-  { key: 'lldp_match_status', label: 'LLDP 状态', valueType: 'status', displayValue: (row) => displayLldpStatus(row.lldp_match_status) },
   { key: 'link_status', label: '链路', valueType: 'status' },
   { key: 'switch_interface_updated_at', label: t('trackside.snapshot.interface_time', '接口采集时间'), valueType: 'datetime', displayValue: (row) => displayTracksideSnapshotTime(row.switch_interface_updated_at, row.switch_interface_data_status) },
   { key: 'port_type', label: '端口类型', valueType: 'status', width: 100 },
   { key: 'description', label: '描述', valueType: 'description', width: 90, maxWidth: 120, align: 'center', headerAlign: 'center', stretch: 'none', showOverflowTooltip: true },
   { key: 'pvid', label: 'PVID', valueType: 'number', displayValue: (row) => displayTracksideValue(row.pvid) },
   { key: 'vlan', label: 'VLAN', displayValue: (row) => displayTracksideValue(row.vlan) },
-  { key: 'switch_rx_power', label: '本端 Rx (dBm)', valueType: 'number' },
-  { key: 'switch_tx_power', label: '本端 Tx (dBm)', valueType: 'number' },
-  { key: 'switch_rx_low_alarm', label: 'Rx 门限', displayValue: (row) => displayPowerThreshold(row.switch_rx_low_alarm, row.switch_rx_high_alarm) },
-  { key: 'switch_tx_low_alarm', label: 'Tx 门限', displayValue: (row) => displayPowerThreshold(row.switch_tx_low_alarm, row.switch_tx_high_alarm) },
-  { key: 'switch_optical_status', label: '交换机侧业务光衰', valueType: 'status', cellKind: 'tag' },
-  { key: 'switch_optical_updated_at', label: t('trackside.snapshot.optical_time', '模块采集时间'), valueType: 'datetime', displayValue: (row) => displayTracksideSnapshotTime(row.switch_optical_updated_at, row.switch_optical_data_status) },
   { key: 'ap_mac', label: 'AP MAC', valueType: 'mac', stretch: 'priority' },
   { key: 'ap_name', label: '当前轨旁 AP', valueType: 'name' },
-  { key: 'ap_rx_power', label: 'AP Rx (dBm)', valueType: 'number' },
-  { key: 'ap_tx_power', label: 'AP Tx (dBm)', valueType: 'number' },
-  { key: 'ap_device_optical_status', label: t('trackside.ap_device_optical_status', 'AP 设备模块状态'), valueType: 'status', cellKind: 'tag' },
-  { key: 'ap_optical_status', label: t('trackside.ap_optical_status', 'AP 侧业务光衰'), valueType: 'status', cellKind: 'tag' },
-  { key: 'ap_business_threshold_dbm', label: t('trackside.ap_business_threshold', '收光业务门槛'), minWidth: 300, displayValue: (row) => row.ap_optical_applicable === false ? '不适用' : `AP Rx ≥ ${row.ap_business_threshold_dbm ?? '—'} dBm 且交换机 Rx ≥ ${row.ap_business_threshold_dbm ?? '—'} dBm` },
-  { key: 'ap_business_reason', label: t('trackside.ap_business_reason', '双侧业务判定原因'), valueType: 'description', align: 'left', alignmentReason: 'long-text', minWidth: 360, showOverflowTooltip: true },
-  { key: 'optical_severity', label: t('trackside.business_overall_status', '业务综合状态'), valueType: 'status', cellKind: 'tag' },
+  { key: 'switch_rx_power', label: t('optical.switch_rx', '交换机侧收光光衰'), valueType: 'number' },
+  { key: 'switch_optical_status', label: t('optical.switch_status', '交换机侧光衰状态'), valueType: 'status', cellKind: 'tag' },
+  { key: 'ap_rx_power', label: t('optical.ap_rx', 'AP侧收光光衰'), valueType: 'number' },
+  { key: 'ap_optical_status', label: t('optical.ap_status', 'AP侧光衰状态'), valueType: 'status', cellKind: 'tag' },
   { key: 'updated_at', label: t('trackside.snapshot.business_time', '业务更新时间'), valueType: 'datetime' },
   { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: [t('engineering.context', '工程上下文'), '端口光衰历史', '问题记录', '更新站点', '更新 AP'] },
 ]
@@ -388,28 +369,6 @@ const unmatchedLabel = computed(() => {
   if (planningMissingCount.value && !lldpPendingCount.value && !lldpConflictCount.value) return '基础资料待补充'
   return '未完成关联在线 AP'
 })
-
-function switchRxPresentation(row: TracksideApBusinessRow) {
-  return tracksideSwitchOpticalPresentation(row)
-}
-
-function switchOpticalTooltip(row: TracksideApBusinessRow) {
-  const lastKnown = displaySwitchLastKnownOptical(row)
-  const reason = row.switch_optical_unavailable_reason || row.switch_optical_collection_error || ''
-  return [reason, lastKnown].filter(Boolean).join('；')
-}
-
-function apRxPresentation(row: TracksideApBusinessRow) {
-  return tracksideApDeviceOpticalPresentation(row)
-}
-
-function apDeviceOpticalPresentation(row: TracksideApBusinessRow) {
-  return tracksideApDeviceOpticalPresentation(row)
-}
-
-function apBusinessOpticalPresentation(row: TracksideApBusinessRow) {
-  return tracksideApBusinessOpticalPresentation(row)
-}
 
 const businessContextMenuItems = computed<NcDataTableContextMenuItem<TracksideApBusinessRow>[]>(() => [
   {
@@ -1317,8 +1276,6 @@ onBeforeUnmount(() => {
         LLDP {{ displayTracksideSnapshotTime(page.runtime_snapshot?.switch_lldp_collected_at, 'current') }}
         <b v-if="page.runtime_snapshot?.snapshot_status === 'lldp_stale'">⚠ 已过期</b>
       </span>
-      <el-button v-if="lldpPendingCount" link type="warning" @click="unmatchedVisible = true">等待 LLDP 同步 {{ lldpPendingCount }}</el-button>
-      <el-button v-if="lldpConflictCount" link type="danger" @click="unmatchedVisible = true">当前 LLDP 冲突 {{ lldpConflictCount }}</el-button>
       <el-button v-if="switchNotFoundCount" link type="warning" @click="unmatchedVisible = true">交换机未匹配 {{ switchNotFoundCount }}</el-button>
       <el-button v-if="switchIdentityConflictCount" link type="danger" @click="unmatchedVisible = true">交换机身份冲突 {{ switchIdentityConflictCount }}</el-button>
       <el-button v-if="apPlanMissingCount" link type="warning" @click="unmatchedVisible = true">AP 规划缺失 {{ apPlanMissingCount }}</el-button>
@@ -1335,14 +1292,12 @@ onBeforeUnmount(() => {
         <span class="kpi-item" data-metric="physical-ap"><small>物理 AP</small><strong>{{ metricValue(page?.physical_ap_total, ['fit_ap_resources']) }}</strong></span>
         <span class="kpi-item kpi-online"><small>在线</small><strong>{{ metricValue(onlineOverviewValues.actualOnline, ['fit_ap_resources']) }}</strong><em>/ {{ onlineOverviewRate }}</em></span>
         <span class="kpi-item" data-metric="offline-ap"><small>离线</small><strong>{{ metricValue(onlineOverviewValues.offline, ['fit_ap_resources']) }}</strong></span>
-        <span class="kpi-item" data-metric="identified-ap-ports"><small>端口识别</small><strong>{{ metricValue(page?.identified_ap_port_total, ['switch_devices', 'interfaces', 'planning']) }} / {{ metricValue(page?.configured_ap_port_total ?? page?.candidate_interface_count, ['switch_devices', 'interfaces', 'planning']) }}</strong></span>
         <span class="kpi-item" data-metric="port-down"><small>端口 DOWN</small><strong>{{ metricValue(page?.link_down_count, ['interfaces']) }}</strong></span>
         <span class="kpi-item online-overview-optical-problem"><small v-for="line in TRACKSIDE_AP_ONLINE_OPTICAL_PROBLEM_HEADER_LINES" :key="line">{{ line }}</small><strong>{{ metricValue(onlineOverviewValues.opticalProblem, ['fit_ap_resources']) }}</strong></span>
       </div>
       <div class="kpi-secondary">
         <span v-if="onlineStatusLoading" class="refresh-indicator">正在加载</span>
         <span v-if="onlineStatusError" class="online-status-error">{{ onlineStatusError }}</span>
-        <span class="kpi-badge">未识别端口 {{ metricValue(page?.unidentified_ap_port_total, ['switch_devices', 'interfaces', 'planning']) }}</span>
         <span class="kpi-badge">已关联上线 {{ metricValue(onlineOverviewValues.matchedOnline, ['fit_ap_resources']) }}</span>
         <span class="kpi-badge">未关联在线 {{ metricValue(onlineOverviewValues.unmatchedOnline, ['fit_ap_resources']) }}</span>
         <span class="kpi-badge">状态未知 {{ metricValue(onlineOverviewValues.unknown, ['fit_ap_resources']) }}</span>
@@ -1392,20 +1347,14 @@ onBeforeUnmount(() => {
           :empty-text="emptyReasonLabel(page?.empty_reason || '')"
           @selection-change="(rows: TracksideApBusinessRow[]) => selectedRows = rows"
         >
-          <template #cell-switch_rx_power="{ row }"><span data-testid="trackside-switch-rx" :title="switchOpticalTooltip(row)" :class="switchRxPresentation(row).className">{{ displayTracksideValue(row.switch_rx_power) }}</span></template>
-          <template #cell-switch_tx_power="{ row }"><span data-testid="trackside-switch-tx" :title="switchOpticalTooltip(row)">{{ displayTracksideValue(row.switch_tx_power) }}</span></template>
-          <template #cell-recognition_status="{ row }"><el-tag :type="tracksideApRecognitionPresentation(row.recognition_status).tagType" :class="tracksideApRecognitionPresentation(row.recognition_status).className">{{ tracksideApRecognitionPresentation(row.recognition_status).label }}</el-tag></template>
-          <template #cell-primary_reason_code="{ row }"><span data-testid="trackside-recognition-reason" :title="row.primary_reason_code || ''" :class="row.primary_reason_code === 'EMPTY_CONFIGURED_PORT' ? 'recognition-reason-neutral' : 'recognition-reason-info'">{{ displayTracksideApReason(row.primary_reason_code) }}</span></template>
-          <template #cell-switch_optical_status="{ row }"><el-tag :title="switchOpticalTooltip(row)" :type="switchRxPresentation(row).tagType" :class="switchRxPresentation(row).className">{{ switchRxPresentation(row).label }}</el-tag></template>
-          <template #cell-ap_rx_power="{ row }"><span data-testid="trackside-ap-rx" :class="apRxPresentation(row).className">{{ displayTracksideValue(row.ap_rx_power) }}</span></template>
-          <template #cell-ap_tx_power="{ row }"><span data-testid="trackside-ap-tx">{{ displayTracksideValue(row.ap_tx_power) }}</span></template>
-          <template #cell-ap_device_optical_status="{ row }"><el-tag :type="apDeviceOpticalPresentation(row).tagType" :class="apDeviceOpticalPresentation(row).className">{{ apDeviceOpticalPresentation(row).label }}</el-tag></template>
-          <template #cell-ap_optical_status="{ row }"><el-tooltip :content="row.ap_business_reason || '无业务判定说明'"><el-tag :type="apBusinessOpticalPresentation(row).tagType" :class="apBusinessOpticalPresentation(row).className">{{ apBusinessOpticalPresentation(row).label }}</el-tag></el-tooltip></template>
-          <template #cell-optical_severity="{ row }"><el-tag :type="tracksideBusinessOpticalPresentation(row).tagType" :class="tracksideBusinessOpticalPresentation(row).className">{{ tracksideBusinessOpticalPresentation(row).label }}</el-tag></template>
+          <template #cell-switch_rx_power="{ row }"><NcOpticalEvidence :evidence="row.switch_optical" /></template>
+          <template #cell-switch_optical_status="{ row }"><NcOpticalEvidence :evidence="row.switch_optical" status-only /></template>
+          <template #cell-ap_rx_power="{ row }"><NcOpticalEvidence :evidence="row.ap_optical" /></template>
+          <template #cell-ap_optical_status="{ row }"><NcOpticalEvidence :evidence="row.ap_optical" status-only /></template>
           <template #cell-actions="{ row }">
             <RouterLink v-if="row.ap_terminal_ap_id" class="el-button el-button--primary is-link"
               :to="{ name: 'rail-trackside-ap-business', query: { ...route?.query, engineering_ap: row.ap_terminal_ap_id } }">{{ t('trackside.engineering.association', '工程关联') }}</RouterLink>
-            <el-button link type="primary" @click="engineeringRow = row">{{ t('engineering.context', '工程上下文') }}</el-button>
+            <el-button link type="primary" @click="engineeringRow = row; engineeringVisible = true">{{ t('engineering.context', '工程上下文') }}</el-button>
             <RouterLink
               v-if="row.switch_device_uuid && row.interface_name && isFeatureEnabled('module.devices')"
               class="el-button el-button--primary is-link"
@@ -1419,10 +1368,12 @@ onBeforeUnmount(() => {
       </div>
       <div class="pagination"><span>共 {{ page ? page.total : '—' }} 条</span><el-pagination :current-page="page?.page || filters.page" :page-size="filters.page_size" :page-sizes="[20, 50, 100, 200]" layout="sizes, prev, pager, next" :total="page?.total || 0" @current-change="(value: number) => { filters.page = value; loadRows() }" @size-change="(value: number) => { filters.page_size = value; filters.page = 1; loadRows() }" /></div>
     </div>
-    <el-drawer :model-value="Boolean(engineeringRow)" :title="t('engineering.context', '工程上下文')" size="620px" @close="engineeringRow = undefined">
-      <EngineeringContextPanel :context="engineeringRow?.point_engineering_context" />
-      <EngineeringContextPanel :context="engineeringRow?.switch_engineering_context" />
-    </el-drawer>
+    <NcFloatingWindow v-if="engineeringRow" v-model="engineeringVisible" :title="t('engineering.context', '工程上下文')" initial-position="right" window-id="trackside-engineering-context" route-key="/rail-transit/trackside-ap-business" :preferred-width="620" :min-width="420">
+      <div style="width: 100%; min-width: 0; overflow: auto">
+        <EngineeringContextPanel :context="engineeringRow?.point_engineering_context" />
+        <EngineeringContextPanel :context="engineeringRow?.switch_engineering_context" />
+      </div>
+    </NcFloatingWindow>
     <TracksideApIssuesDialog v-if="issueTarget" v-bind="issueTarget" @close="issueTarget = undefined" />
     <el-dialog
       v-model="onlineStatusVisible"
@@ -1535,7 +1486,6 @@ onBeforeUnmount(() => {
 .diagnostic-summary{display:flex;min-width:0;flex:none;align-items:center;gap:10px;padding:6px 10px}.diagnostic-title{flex:none;font-size:13px}.diagnostic-items{display:flex;min-width:0;flex:1;align-items:center;gap:4px;overflow:hidden}.diagnostic-item{border:0;background:transparent;color:var(--el-text-color-secondary);cursor:pointer;font:inherit;font-size:12px;line-height:22px;padding:0 6px;white-space:nowrap}.diagnostic-item:not(:last-child)::after{content:'|';margin-left:10px;color:var(--el-border-color)}.diagnostic-item b{font-weight:600}.diagnostic-warning{color:var(--el-color-warning)}.diagnostic-danger{color:var(--el-color-danger)}.diagnostic-toggle{flex:none;padding:0;white-space:nowrap}
 .content-card{display:flex;min-height:0;min-width:0;flex:1;flex-direction:column;padding:8px 10px;overflow:hidden}.business-table-host{min-height:0;min-width:0;flex:1;overflow:hidden}.toolbar{position:relative;z-index:1;flex:none;margin-bottom:5px}.toolbar .el-input{width:230px}.station-select{width:260px}.refresh-indicator{color:var(--el-color-primary);font-size:13px}.work-scope-filter-hint{color:var(--el-text-color-secondary);font-size:12px}.pagination{flex-wrap:wrap;padding-top:6px}.optical-normal{color:var(--el-color-success)}.optical-notice,.optical-warning{color:var(--el-color-warning)}.optical-alarm,.optical-link-abnormal,.optical-link-down,.optical-no-light,.optical-offline{color:var(--el-color-danger);font-weight:600}.optical-no-module,.optical-missing,.optical-skipped,.optical-not-collected,.optical-unknown{color:var(--el-text-color-secondary)}
 .trackside-concurrency-select{width:112px}
-.recognition-identified{color:var(--el-color-success)}.recognition-unidentified{color:var(--el-text-color-secondary)}.recognition-reason-neutral{color:var(--el-text-color-secondary)}.recognition-reason-info{color:var(--el-color-info)}
 @media(max-height:850px) and (min-width:1001px){.trackside-page{gap:5px}.page-heading h1{font-size:20px}.page-heading>div:first-child>p:last-child{display:none}.scope-summary{min-height:19px;line-height:18px}.kpi-strip{padding:4px 8px}.kpi-primary{gap:8px}.kpi-item small{font-size:11px}.kpi-item strong{font-size:14px}.kpi-secondary{gap:3px}.kpi-badge{line-height:17px;padding:0 5px}.diagnostic-summary{padding:3px 8px}.diagnostic-item{line-height:20px}.content-card{padding:6px 8px}.toolbar{margin-bottom:4px}.pagination{padding-top:4px}}
 @media(max-height:700px) and (min-width:1001px){.page-heading .eyebrow{display:none}.scope-summary{font-size:11px}.kpi-strip{padding:3px 6px}.kpi-primary{gap:6px}.kpi-item small{font-size:10px}.kpi-item strong{font-size:13px}.kpi-badge{font-size:10px}.diagnostic-title,.diagnostic-item{font-size:11px}.toolbar .el-input{width:200px}.station-select{width:220px}}
 @media(max-width:1300px){.kpi-strip{align-items:flex-start;flex-direction:column;gap:4px}.kpi-primary{width:100%;justify-content:flex-start;overflow-x:auto}.kpi-secondary{width:100%;overflow-x:auto}.diagnostic-items{overflow-x:auto}}

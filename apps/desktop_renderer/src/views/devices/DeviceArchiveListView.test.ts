@@ -106,7 +106,7 @@ describe('device archive workbench', () => {
     expect(source).toContain("key: 'selection'")
     expect(source).toContain('archive-batch-bar')
     expect(source).toContain('批量设置')
-    expect(source).toContain("position: absolute; inset-block: 0; inset-inline-end: 0")
+    expect(source).toContain(".archive-detail-drawer { display: contents; }")
     expect(source).toContain('编辑基本资料')
     expect(source).not.toContain('编辑工程属性')
     expect(source).not.toContain('编辑关联关系')
@@ -139,6 +139,10 @@ describe('device archive workbench', () => {
     await flushPromises()
     expect(getDevice).toHaveBeenCalledWith('device-1')
     expect(wrapper.text()).toContain('SN-001')
+    const detailCalls = vi.mocked(getDevice).mock.calls.length
+    await wrapper.get('[data-table] button:not([data-select])').trigger('click')
+    await flushPromises()
+    expect(getDevice).toHaveBeenCalledTimes(detailCalls)
     expect(listDevices).toHaveBeenCalledTimes(listCalls)
 
     await wrapper.get('[data-close]').trigger('click')

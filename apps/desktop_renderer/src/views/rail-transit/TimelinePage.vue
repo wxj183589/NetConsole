@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
 import { t } from '../../i18n/runtime'
 import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus'
@@ -75,12 +76,16 @@ async function exportTimeline(): Promise<void> {
             />
           </template>
         </NcLogWorkspace>
-        <el-drawer v-model="detailOpen" :title="selectedEvent?.title || t('ground.details', '详情')" size="min(680px, 92vw)" append-to-body>
+        <NcFloatingWindow v-model="detailOpen" :title="selectedEvent?.title || t('ground.details', '详情')" initial-position="right" window-id="timeline-event" route-key="timeline-event" :preferred-width="720"><div class="floating-record-content">
           <template v-if="selectedEvent"><p>{{ selectedEvent.message }}</p><el-descriptions :column="1" border><el-descriptions-item :label="t('ground.event_time', '事件时间')">{{ selectedEvent.event_at || selectedEvent.ts || '—' }}</el-descriptions-item><el-descriptions-item :label="t('ground.run_date', '运行日期')">{{ selectedEvent.run_date || '—' }}</el-descriptions-item><el-descriptions-item :label="t('ground.event_source', '事件来源')">{{ selectedEvent.source || '—' }}</el-descriptions-item><el-descriptions-item :label="t('ground.device_time', '设备时间')">{{ selectedEvent.device_time || '—' }}</el-descriptions-item><el-descriptions-item :label="t('ground.received_at', '接收时间')">{{ selectedEvent.received_at || '—' }}</el-descriptions-item></el-descriptions><pre class="event-detail">{{ JSON.stringify(selectedEvent, null, 2) }}</pre></template>
-        </el-drawer>
+        </div></NcFloatingWindow>
 
 </section>
 </template>
 
 <style scoped src="./groundUnattended.css"></style>
 <style scoped>.event-detail{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}</style>
+
+<style scoped>
+.floating-record-content { flex: 1; min-width: 0; min-height: 0; overflow: auto; }
+</style>

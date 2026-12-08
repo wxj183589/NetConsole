@@ -62,6 +62,7 @@ from netconsole.models.api.ac_management import (
     AcOverviewDTO,
     AcRadioDTO,
 )
+from netconsole.models.api.optical_observation import OpticalObservationDTO
 from netconsole.parsers.h3c.ac.state_mapper import classify_fit_ap_state
 from netconsole.repositories.ac_repository import AcRepository
 from netconsole.services.ac.fit_ap_resource_identity import coalesce_fit_ap_resource_rows
@@ -296,6 +297,7 @@ class AcManagementQueryService:
         with closing(self._connect(db_path)) as conn:
             ac_rows = self._ac_rows(conn)
             context = self._switch_context(conn)
+            context["ap_optical_evidence"] = self._ap_optical_evidence(repository)
             context["optical_rx_threshold_dbm"] = read_optical_rx_threshold(self.paths)
         resources_by_ac: dict[str, list[dict[str, object | None]]] = defaultdict(list)
         for row in repository.list_all_fit_ap_resources_with_metadata():
@@ -407,6 +409,8 @@ class AcManagementQueryService:
         ac_id: str = "",
         ap_group: str = "",
         ap_group_model: str = "",
+        radio_status: str = "",
+        allow_serial_search: bool = False,
         page: int = 1,
         page_size: int = 50,
         query: str = "",
@@ -430,12 +434,17 @@ class AcManagementQueryService:
         all_items = self._filter_ap_group(
             site_id, ac_id, [record[0] for record in records], ap_group, ap_group_model,
         )
-        items = self._apply_identity_query(site_id, all_items, query)
-        if items is not all_items:
+        radio_keys = self._matching_radio_keys(records, radio_status)
+        candidates = all_items if radio_keys is None else [
+            item for item in all_items if (item.ac_id, item.id) in radio_keys
+        ]
+        items = self._apply_identity_query(site_id, candidates, query)
+        if items is not candidates:
             query = ""
         items = self._filter_ap_items(
             items,
             query=query,
+            allow_serial_search=allow_serial_search,
             status=status,
             station=station,
             section=section,
@@ -457,7 +466,51 @@ class AcManagementQueryService:
             page_size,
             filter_options=self._ap_filter_options(all_items),
         )
+        memberships = self._ap_group_names(site_id, [record[0] for record in records], page_result.items)
+        page_result = page_result.model_copy(update={"items": [
+            item.model_copy(update={
+                "ap_group_name": memberships.get((item.ac_id, item.id), ""),
+                "desktop_serial_number": item.serial_number.strip() if allow_serial_search else None,
+            })
+            for item in page_result.items
+        ]})
         return self._enrich_ap_page_details(site_id, page_result)
+
+    def _ap_group_names(
+        self, site_id: str, items: list[AcApDTO], page_items: list[AcApDTO],
+    ) -> dict[tuple[str, str], str]:
+        names: dict[tuple[str, str], list[str]] = {}
+        for ac_id in {item.ac_id for item in page_items if item.ac_id}:
+            records = [
+                (item.id, item.name, item.mac)
+                for item in items if item.ac_id == ac_id and not item.is_unauthenticated
+            ]
+            snapshot, _ = read_ap_groups(self.paths, site_id, ac_id, records)
+            for group in snapshot.groups:
+                for ap_id in {member.ap_id for member in group.members if member.ap_id}:
+                    names.setdefault((ac_id, ap_id), []).append(group.name)
+        return {key: "、".join(groups) for key, groups in names.items()}
+
+    @classmethod
+    def _matching_radio_keys(
+        cls, records: list[tuple[AcApDTO, dict[str, object | None], AcOpticalDTO, AcLldpDTO]], status: str,
+    ) -> set[tuple[str, str]] | None:
+        if not status:
+            return None
+        return {
+            (item.ac_id, item.id)
+            for item, raw, _, _ in records
+            if status in ({cls._radio_filter_state(radio.status) for radio in cls._radios(raw)} or {"unknown"})
+        }
+
+    @staticmethod
+    def _radio_filter_state(value: str) -> str:
+        state = value.strip().casefold()
+        if state in {"up", "on", "enabled"}:
+            return "up"
+        if state in {"down", "off", "disabled"}:
+            return "down"
+        return "unknown"
 
     def _filter_ap_group(
         self, site_id: str, ac_id: str, items: list[AcApDTO], name: str, model: str,
@@ -485,6 +538,9 @@ class AcManagementQueryService:
                 "items": [
                     item.model_copy(
                         update={
+                            "ap_group_name": item.ap_group_name or (
+                                "" if item.is_unauthenticated else str(details.get((item.ac_id, item.id), {}).get("ap_group_name") or "")
+                            ),
                             "software_version": str(
                                 details.get((item.ac_id, item.id), {}).get("software_version") or ""
                             ),
@@ -511,23 +567,14 @@ class AcManagementQueryService:
         identity_rows = ApIdentityMapService(
             Database(self._db_path(site_id))
         ).search_aps(query)
-        matched_macs = {
+        matched_macs = {normalize_mac_key(query)}
+        matched_macs.update(
             mac
             for row in identity_rows
             for field in ("ap_mac", "ac_ap_mac", "base_ap_mac")
             if (mac := normalize_mac_key(row.get(field)))
-        }
-        matched_names = {
-            str(row.get("ap_name") or "").strip().casefold()
-            for row in identity_rows
-            if str(row.get("ap_name") or "").strip()
-        }
-        return [
-            item
-            for item in items
-            if normalize_mac_key(item.mac) in matched_macs
-            or str(item.name or "").strip().casefold() in matched_names
-        ]
+        )
+        return [item for item in items if normalize_mac_key(item.mac) in matched_macs]
 
     def _filtered_aps(
         self,
@@ -745,6 +792,7 @@ class AcManagementQueryService:
                 if str(row.get("ac_device_uuid") or "") in current_ac_ids
             ]
             context = self._switch_context_for_resources(conn, resources, optical_rows)
+            context["ap_optical_evidence"] = self._ap_optical_evidence(repository)
             context["optical_rx_threshold_dbm"] = read_optical_rx_threshold(self.paths)
             ac_names = {
                 str(_row_value(row, "device_uuid") or ""): str(
@@ -802,12 +850,19 @@ class AcManagementQueryService:
     ) -> list[AcApDetailDTO]:
         values = dict(filters or {})
         records = self._ap_records(site_id, ac_id=ac_id)
+        candidates = self._filter_ap_group(
+            site_id, ac_id, [record[0] for record in records],
+            str(values.get("ap_group") or ""), str(values.get("ap_group_model") or ""),
+        )
+        radio_keys = self._matching_radio_keys(records, str(values.get("radio_status") or ""))
+        if radio_keys is not None:
+            candidates = [item for item in candidates if (item.ac_id, item.id) in radio_keys]
+        query = str(values.get("query") or "")
+        items = self._apply_identity_query(site_id, candidates, query)
         items = self._filter_ap_items(
-            self._filter_ap_group(
-                site_id, ac_id, [record[0] for record in records],
-                str(values.get("ap_group") or ""), str(values.get("ap_group_model") or ""),
-            ),
-            query=str(values.get("query") or ""),
+            items,
+            query=query if items is candidates else "",
+            allow_serial_search=values.get("allow_serial_search") is True,
             status=str(values.get("status") or ""),
             station=str(values.get("station") or ""),
             section=str(values.get("section") or ""),
@@ -1058,6 +1113,7 @@ class AcManagementQueryService:
         items: list[AcApDTO],
         *,
         query: str = "",
+        allow_serial_search: bool = False,
         status: str = "",
         station: str = "",
         section: str = "",
@@ -1077,7 +1133,11 @@ class AcManagementQueryService:
         items = list(items)
         keyword = str(query or "").strip().casefold()
         if keyword:
-            items = [item for item in items if keyword in " ".join((item.name, item.ip, item.mac)).casefold()]
+            items = [
+                item for item in items
+                if keyword in " ".join((item.name, item.ip, item.mac)).casefold()
+                or (allow_serial_search and keyword in item.serial_number.casefold())
+            ]
         if status:
             items = [item for item in items if item.status == status]
         selected_statuses = self._multi_filter_values(statuses)
@@ -1213,6 +1273,7 @@ class AcManagementQueryService:
         optical_by_ap = self._optical_index(optical_rows)
         with closing(self._connect(db_path)) as conn:
             context = self._switch_context(conn)
+            context["ap_optical_evidence"] = self._ap_optical_evidence(repository)
             context["optical_rx_threshold_dbm"] = read_optical_rx_threshold(self.paths)
             ac_names = {
                 str(_row_value(row, "device_uuid") or ""): str(
@@ -1378,6 +1439,8 @@ class AcManagementQueryService:
             optical_data_freshness=optical.data_freshness,
             optical_is_current_anomaly=optical.is_current_anomaly,
             optical_rx_power=optical.rx_power,
+            ap_optical=optical.ap_optical,
+            switch_optical=optical.switch_optical,
             optical_ap_rx_status=optical.ap_rx_status,
             updated_at=self._latest_text(row.get("updated_at"), optical.updated_at, lldp.updated_at),
         )
@@ -1418,6 +1481,22 @@ class AcManagementQueryService:
             updated_at=str(row.get("updated_at") or row.get("collected_at") or ""),
         )
 
+    @staticmethod
+    def _ap_optical_evidence(repository: AcRepository) -> dict[tuple[str, str], dict[str, object | None]]:
+        evidence = {}
+        for row in repository.list_optical_current():
+            if row.get("side") != "AP" or parse_optical_rx_dbm(row.get("rx_dbm")) is None:
+                continue
+            try:
+                payload = json.loads(row.get("payload_json") or "{}")
+            except (TypeError, ValueError):
+                continue
+            ac_id = str(payload.get("ac_device_uuid") or "") if isinstance(payload, dict) else ""
+            ap_id = str(row.get("ap_uuid") or "")
+            if ac_id and ap_id:
+                evidence[(ac_id, ap_id)] = row
+        return evidence
+
     def _optical_for(
         self,
         resource: dict[str, object | None],
@@ -1428,6 +1507,8 @@ class AcManagementQueryService:
             offline = is_fit_ap_offline(resource)
             return AcOpticalDTO(
                 optical_applicable=False,
+                ap_optical=OpticalObservationDTO(status='not_applicable', freshness='not_applicable'),
+                switch_optical=OpticalObservationDTO(status='not_applicable', freshness='not_applicable'),
                 optical_status=OPTICAL_NOT_APPLICABLE_STATUS,
                 optical_severity=OPTICAL_NOT_APPLICABLE_STATUS,
                 raw_status=OPTICAL_NOT_APPLICABLE_STATUS,
@@ -1441,8 +1522,27 @@ class AcManagementQueryService:
                 anomaly_reason=OPTICAL_NOT_APPLICABLE_REASON,
                 threshold_status="不适用",
             )
-        row = project_current_ap_optical_row(self._indexed_row(resource, optical_by_ap))
-        row = row or {}
+        stored_row = self._indexed_row(resource, optical_by_ap) or {}
+        row = project_current_ap_optical_row(stored_row, now=self._now()) or {}
+        ap_time = row.get('collected_at') or row.get('updated_at')
+        ap_freshness = classify_optical_freshness(ap_time, now=self._now())
+        threshold_dbm = context['optical_rx_threshold_dbm']
+        ap_status = compute_ap_status(row, threshold_dbm=threshold_dbm) if row else 'unknown'
+        previous_ap = context.get("ap_optical_evidence", {}).get((
+            str(resource.get("ac_device_uuid") or ""), str(resource.get("ap_uuid") or ""),
+        ), {}) if parse_optical_rx_dbm(row.get("rx_power")) is None else {}
+        ap_observation = OpticalObservationDTO.from_evidence(
+            rx_power=row.get('rx_power'), status=ap_status, collected_at=ap_time,
+            freshness=(
+                row.get("data_freshness")
+                if row.get("data_freshness") in {"stale", "unknown"} else ap_freshness
+            ),
+            threshold_dbm=threshold_dbm, collection_status=row.get('status'),
+            error=row.get('error_message'),
+            last_known_rx_power=previous_ap.get('rx_dbm'),
+            last_known_collected_at=previous_ap.get('collected_at'),
+            last_known_status=previous_ap.get('status'),
+        )
         switch_name = str(row.get("neighbor_device_name") or row.get("lldp_neighbor_name") or resource.get("lldp_neighbor_name") or "")
         interface = str(row.get("neighbor_interface") or row.get("lldp_neighbor_interface") or resource.get("lldp_neighbor_interface") or "")
         switch_uuid = self._switch_uuid(resource, row, switch_name, context)
@@ -1453,6 +1553,7 @@ class AcManagementQueryService:
         has_switch_data = bool(module) or row.get("neighbor_rx_power") not in (None, "")
         if not has_ap_data and not has_switch_data and str(row.get("status") or "").casefold() != "success":
             return AcOpticalDTO(
+                ap_optical=ap_observation,
                 anomaly_reason="光衰采集无有效结果",
                 data_freshness=str(row.get("data_freshness") or "unknown"),
                 source_switch=switch_name,
@@ -1520,8 +1621,11 @@ class AcManagementQueryService:
             switch_rx = ""
             switch_source = ""
             switch_time = ""
-        threshold_dbm = context["optical_rx_threshold_dbm"]
-        ap_status = compute_ap_status(row, threshold_dbm=threshold_dbm)
+        switch_observation = OpticalObservationDTO.from_evidence(
+            rx_power=switch_rx, status=switch_status, collected_at=switch_time,
+            freshness=classify_optical_freshness(switch_time, now=self._now()),
+            threshold_dbm=threshold_dbm,
+        )
         evaluation = evaluate_dual_optical_rx(
             row.get("rx_power"),
             switch_rx,
@@ -1541,6 +1645,8 @@ class AcManagementQueryService:
         label = display_optical_status(raw_status)
         ap_online_status = "offline" if offline else self._online_status(resource)
         return AcOpticalDTO(
+            ap_optical=ap_observation,
+            switch_optical=switch_observation,
             optical_status=status,
             optical_severity=status,
             raw_status=raw_status,

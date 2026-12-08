@@ -2,20 +2,97 @@ import { describe, expect, it } from 'vitest'
 
 import source from './AcManagementView.vue?raw'
 import omniPeekSource from './AcOmniPeekExportDialog.vue?raw'
+import editorSource from '../rail-transit/TracksideApEngineeringEditor.vue?raw'
 
 describe('AC Management resource view', () => {
-  it('keeps AP collection behind AC actions and removes the independent AP workspace', () => {
-    expect(source).toContain('store.startFitApRefresh')
-    expect(source).toContain('store.startOpticalRefresh')
-    expect(source).toContain('store.startAcInfoRefresh')
-    expect(source).toContain('store.loadDiff')
-    expect(source).not.toContain('ac-fit-ap-resources')
-    expect(source).not.toContain('FIT-AP 详情')
-    expect(source).not.toContain('openDetailById')
+  it('renders AP groups as navigation while leaving member rows in the resource table', () => {
+    expect(source).toContain('全部分组')
+    expect(source).toContain('group.models')
+    expect(source).toContain('group.description')
+    expect(source).toContain('activeGroups.collected_at')
+    expect(source).not.toContain('group.members')
+    expect(source).toContain('@click="selectApGroup(store.filters.ac_id, group.name)"')
   })
   it('uses the full routed workspace width instead of centering a fixed-width shell', () => {
     expect(source).toContain('.ac-management { width: 100%; max-width: none; margin: 0; }')
     expect(source).not.toContain('max-width: 1780px')
+  })
+
+  it('shows real refresh, connection record, radio fields, optical relation and config diff', () => {
+    expect(source).toContain('更新 FIT-AP 资源')
+    expect(source).toContain('更新 AC 信息')
+    expect(source).toContain('打开 AC Web')
+    expect(source).toContain('getPlatformAdapter().openExternalUrl')
+    expect(source).toContain("getRuntimeConfig().hostType === 'electron'")
+    expect(source).toContain('更新当前 AP 详细信息')
+    expect(source).not.toContain('store.startOpticalRefresh')
+    expect(source).toContain('批量删除')
+    expect(source).not.toContain('导入 AP 元数据')
+    expect(source).toContain('在轨交中编辑工程关联')
+    expect(source).not.toContain('保存手工覆盖')
+    expect(source).toContain("openRecentChanges('radio')")
+    expect(source).toContain("openRecentChanges('lldp')")
+    expect(source).toContain('getAcApRecentChanges')
+    expect(source).toContain('最近变化：暂无')
+    expect(source).toContain('recent_change_counts')
+    expect(source).toContain('getAcApCurrentLldp')
+    expect(source).toContain('table-id="ac-fit-ap-current-lldp"')
+    expect(source).toContain('当前 LLDP 关系（最多 10 条）')
+    expect(source).not.toContain('accept=".csv,.xlsx"')
+    expect(source).toContain('选择本页')
+    expect(source).toContain('反选本页')
+    expect(source).toContain('useConfirm')
+    expect(source).toContain('confirm({')
+    expect(source).toContain('FIT-AP 资源')
+    expect(source).toContain('AC 连接记录')
+    expect(source).toContain('<h3>Radio</h3>')
+    expect(source).toContain('利用率 (%)')
+    expect(source).toContain('客户端')
+    expect(source).not.toContain('未关联 AP 离线')
+    expect(source).toContain('配置采集与对比')
+    expect(source).not.toContain('label="FIT-AP 光衰"')
+    expect(source).not.toContain('Radio 3')
+    expect(source).not.toContain('client_count')
+    expect(source).toContain('window-id="fit-ap-detail"')
+    expect(source).toContain('window-id="ac-detail"')
+    expect(source).toContain('display(store.selected.serial_number || store.selected.ap.desktop_serial_number)')
+    expect(source).toContain('一键固化新上线 AP')
+    expect(source).toContain('一键开启 AP 远程登入')
+    expect(source).toContain("prepareAcAction('persist_auto_ap')")
+    expect(source).toContain("prepareAcAction('enable_ap_remote_login')")
+    expect(source).toContain('createAcActionPlan')
+    expect(source).toContain('confirmAcActionPlan')
+    expect(source).toContain('executeAcActionPlan')
+    expect(source).toContain('getAcActionPlan')
+    expect(source).toContain('getAcActionAudit')
+    expect(source).not.toContain('save force')
+  })
+
+  it.each([
+    ['radio', 'Radio 最近变化'],
+    ['lldp', 'LLDP 最近变化'],
+  ] as const)('uses count-driven %s recent changes for Recent=0/1/10', (kind, label) => {
+    expect(source).toContain(`recentChangeCount('${kind}') > 0`)
+    expect(source).toContain(`openRecentChanges('${kind}')`)
+    expect(source).toContain(label)
+    expect(source).toContain('recent_change_counts')
+    expect(source).toContain('expected <=10')
+  })
+
+  it('keeps AP optical as the current site/AP ledger without a history entry', () => {
+    expect(source).toContain('<h3>光衰台账</h3>')
+    expect(source).not.toContain("openRecentChanges('optical')")
+  })
+
+  it('exposes only the canonical AP optical filter labels', () => {
+    expect(source).toContain("normal: '正常'")
+    expect(source).toContain("abnormal: '光衰大'")
+    expect(source).toContain("no_data: '无数据'")
+    expect(source).toContain('v-model="store.multiFilters.optical_statuses"')
+    expect(source).not.toContain('v-model="store.multiFilters.stations"')
+    expect(source).toContain('store.displayedApFilters')
+    expect(source).not.toContain('label="一般告警" value="warning"')
+    expect(source).not.toContain('label="严重告警" value="critical"')
   })
 
   it('removes the page-level AC task banner without leaving its legacy task-window entry', () => {
@@ -43,12 +120,91 @@ describe('AC Management resource view', () => {
     expect(source).toContain('导出 OmniPeek 名称表')
     expect(source).toContain("isFeatureEnabled('ac.omnipeek_name_table_export')")
     expect(source).toContain('<AcOmniPeekExportDialog')
-    expect(source).toContain(':ap-ids="[]"')
+    expect(source).toContain(':ap-ids="omniPeekScopeIds"')
     expect(omniPeekSource).toContain('startAcOmniPeekPreview(props.acId, props.apIds')
     expect(omniPeekSource).toContain('startAcOmniPeekExport(props.acId, props.apIds')
     expect(omniPeekSource).toContain('selected_item_keys')
     expect(omniPeekSource).toContain('force_export_keys')
     expect(omniPeekSource).toContain('downloadBackendResource')
+  })
+
+  it('offers three FIT-AP export scopes and preserves Artifact retry', () => {
+    expect(source).toContain("isFeatureEnabled('capability.ac.fit_ap.resource_export')")
+    expect(source).toContain('导出当前筛选结果')
+    expect(source).toContain('导出已选择 AP')
+    expect(source).toContain('导出当前 AC 全部 AP')
+    expect(source).toContain(":disabled=\"!selectedApIds.size\"")
+    expect(source).toContain('scope === \'filtered\'')
+    expect(source).toContain('scope === \'selected\'')
+    expect(source).toContain('submitExportAfterDestinationSelected')
+    expect(source).toContain("'ac.fit_ap_resources'")
+    expect(source).not.toContain('waitForResourceExport')
+    expect(source).toContain('saveResourceExportArtifact')
+    expect(source).toContain('导出文件仍保留在任务中心')
+  })
+
+  it('uses generated selectable options for FIT-AP resource metadata filters', () => {
+    expect(source).not.toContain('store.filterOptions.stations')
+    expect(source).not.toContain('store.filterOptions.sections')
+    expect(source).toContain('store.filterOptions.models')
+    expect(source).toContain('store.filterOptions.switches')
+    expect(source).not.toContain('placeholder="全部归属站点"')
+    expect(source).not.toContain('v-model="store.multiFilters.stations"')
+    expect(source).not.toContain('<el-input v-model="store.filters.station"')
+    expect(source).not.toContain('<el-input v-model="store.filters.section"')
+    expect(source).not.toContain('<el-input v-model="store.filters.model"')
+    expect(source).not.toContain('<el-input v-model="store.filters.switch"')
+  })
+
+  it('loads every station page within the backend contract and retains bounded export scopes', () => {
+    expect(editorSource).toContain('listAllStations')
+    expect(editorSource).toContain("filter(item => item.enabled !== false)")
+    expect(source).not.toContain('page_size: 500')
+    expect(source).toContain('导出当前筛选结果')
+    expect(source).toContain('导出已选择 AP')
+    expect(source).toContain('导出当前 AC 全部 AP')
+  })
+
+  it('adds a bounded row context menu while retaining detail and copy actions', () => {
+    expect(source).toContain(':context-menu-items="fitApContextMenuItems"')
+    expect(source).toContain('NcDataTableContextMenuItem')
+    expect(source).toContain('查看详情')
+    expect(source).toContain('打开外部终端')
+    expect(source).not.toContain('store.startApOpticalRefresh')
+    expect(source).toContain('复制单元格')
+    expect(source).toContain('复制整行')
+    expect(source).toContain("getRuntimeConfig().hostType === 'electron'")
+    expect(source).toContain("isFeatureEnabled('capability.ac.external_terminal')")
+    expect(source).toContain('useExternalTerminalLauncher')
+    expect(source).toContain('requestFitApTerminal({ apId: row.id, acId: store.filters.ac_id })')
+    expect(source).not.toContain('document.addEventListener(\'click\'')
+    expect(source).not.toContain('subprocess')
+    expect(source).not.toContain('confirm_token')
+  })
+
+  it('keeps AP optical observations and delegates engineering fields to rail', () => {
+    expect(source).toContain("acColumn('optical_rx_power'")
+    expect(source).toContain('store.selected.optical.switch_optical')
+    expect(source).toContain("name: 'rail-trackside-ap-business'")
+    for (const field of ['station', 'section', 'mileage', 'direction']) {
+      expect(source).not.toContain(`acColumn('${field}'`)
+    }
+  })
+
+  it('uses the shared table component instead of private column sizing and visibility state', () => {
+    expect(source).toContain('table-id="ac-fit-ap-resources"')
+    expect(source).toContain('table-id="ac-config-snapshots"')
+    expect(source).toContain('table-id="ac-fit-ap-radios"')
+    expect(source).toContain('table-id="ac-fit-ap-recent-changes"')
+    expect(source).not.toContain('<el-table')
+    expect(source).not.toContain('columnVisibility')
+  })
+
+  it('uses topology ordering, short interface display, and keeps LLDP station inference advisory', () => {
+    expect(source).toContain("sort_by: 'topology'")
+    expect(source).toContain('displayInterfaceName')
+    expect(source).not.toContain('自动关联信息（只读）')
+    expect(editorSource).toContain('saveAcFitApMetadata(ap.value.ac_id, ap.value.id, { ...form })')
   })
 
   it('stops polling when hidden and exposes no unapproved device write action', () => {

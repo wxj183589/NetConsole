@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -57,6 +58,7 @@ const curvePaste = computed(() => prepareCurvePaste(checkedCurvePaste.value))
 const facilitySelection = ref('')
 const chainageSide = ref<RailDesignSide>('left')
 const auxiliaryId = ref('')
+const inspectorVisible = ref(false)
 const selectedPointId = ref('')
 const selectedFeature = shallowRef<RailDesignAxisFeature>()
 const drilldown = shallowRef<RailDesignStatisticRow>()
@@ -828,11 +830,13 @@ function updateRegions(items: RailDesignRegion[]): void {
 function inspectPoint(point: RailDesignPoint): void {
   selectedFeature.value = undefined
   selectedPointId.value = point.id
+  inspectorVisible.value = true
 }
 
 function inspectFeature(feature: NonNullable<typeof selectedFeature.value>): void {
   selectedPointId.value = ''
   selectedFeature.value = feature
+  inspectorVisible.value = true
 }
 
 function navigate(next: EngineeringView): void {
@@ -1296,7 +1300,7 @@ onBeforeRouteLeave(mayLeave)
           <template v-else>
             <ul v-if="validation.length || engineering?.issues.length" class="design-issues">
               <li v-for="(issue, index) in [...(engineering?.issues || []), ...validation]" :key="index">
-                <button v-if="issue.point_id" type="button" class="engineering-issue" @click="selectedFeature = undefined; selectedPointId = issue.point_id">{{ issueLabel(issue) }}</button>
+                <button v-if="issue.point_id" type="button" class="engineering-issue" @click="selectedFeature = undefined; selectedPointId = issue.point_id; inspectorVisible = true">{{ issueLabel(issue) }}</button>
                 <template v-else>{{ issueLabel(issue) }}</template>
               </li>
             </ul>
@@ -1316,40 +1320,41 @@ onBeforeRouteLeave(mayLeave)
             </section>
           </template>
         </main>
-        <aside v-if="selectedPoint || selectedFeature" class="engineering-inspector" :aria-label="label('工程属性')">
-          <header><h3>{{ label('工程属性') }}</h3>
-            <button type="button" :aria-label="label('关闭属性')" @click="selectedPointId = ''; selectedFeature = undefined">×</button>
-          </header>
-          <template v-if="selectedPoint">
-            <strong>{{ selectedPoint.code }}</strong>
-            <dl>
-              <dt>{{ label('工程公里标（m）') }}</dt><dd>{{ formatRailDesignChainage(selectedPoint) || '—' }}</dd>
-              <dt>{{ label('距上个 AP（m）') }}</dt><dd>{{ spacingLabel(selectedPoint) || '—' }}</dd>
-              <template v-if="selectedSpacing">
-                <dt>{{ label('间距校验') }}</dt>
-                <dd :class="{ 'review-count': selectedSpacing.status === 'exceeded' }">
-                  {{ label(selectedSpacing.status === 'exceeded' ? '超限' : selectedSpacing.status === 'compliant' ? '合规' : '待确定') }}
-                  · {{ label(selectedSpacing.source === 'source' ? '来源距离' : '连续里程计算') }}
-                </dd>
-              </template>
-              <dt>{{ label('归属车站') }}</dt><dd>{{ stationNames.get(selectedPoint.owner_station_id) || label('待确定') }}</dd>
-              <dt>{{ label('物理区间') }}</dt><dd>{{ intervalLabel(selectedPoint) }}</dd>
-              <template v-if="selectedPoint.uncertain">
-                <dt>{{ label('来源确认状态') }}</dt><dd>{{ label('待现场确认') }}</dd>
-              </template>
-              <template v-if="selectedPoint.source_sheet">
-                <dt>{{ label('来源工作表') }}</dt><dd>{{ selectedPoint.source_sheet }} · {{ selectedPoint.source_row ?? '—' }}</dd>
-              </template>
-              <template v-if="selectedPoint.remark"><dt>{{ label('备注') }}</dt><dd>{{ selectedPoint.remark }}</dd></template>
-            </dl>
-          </template>
-          <template v-else-if="selectedFeature">
-            <strong>{{ selectedFeature.title }}</strong>
-            <p>{{ selectedFeature.kind }} {{ selectedFeature.from }} {{ selectedFeature.to }}</p>
-            <button v-for="line in selectedFeature.lines" :key="line.id" class="engineering-statistic" type="button"
-              @click="openAuxiliaryLine(line.id, line.type)">{{ line.name }}</button>
-          </template>
-        </aside>
+        <NcFloatingWindow v-if="selectedPoint || selectedFeature" v-model="inspectorVisible" :title="label('工程属性')" initial-position="right" window-id="ap-design-inspector" route-key="/rail-transit/ap-design" :preferred-width="380" :min-width="320" :preferred-height="640" :min-height="300">
+          <div style="width: 100%; min-width: 0; overflow: auto">
+            <div class="engineering-inspector">
+            <template v-if="selectedPoint">
+              <strong>{{ selectedPoint.code }}</strong>
+              <dl>
+                <dt>{{ label('工程公里标（m）') }}</dt><dd>{{ formatRailDesignChainage(selectedPoint) || '—' }}</dd>
+                <dt>{{ label('距上个 AP（m）') }}</dt><dd>{{ spacingLabel(selectedPoint) || '—' }}</dd>
+                <template v-if="selectedSpacing">
+                  <dt>{{ label('间距校验') }}</dt>
+                  <dd :class="{ 'review-count': selectedSpacing.status === 'exceeded' }">
+                    {{ label(selectedSpacing.status === 'exceeded' ? '超限' : selectedSpacing.status === 'compliant' ? '合规' : '待确定') }}
+                    · {{ label(selectedSpacing.source === 'source' ? '来源距离' : '连续里程计算') }}
+                  </dd>
+                </template>
+                <dt>{{ label('归属车站') }}</dt><dd>{{ stationNames.get(selectedPoint.owner_station_id) || label('待确定') }}</dd>
+                <dt>{{ label('物理区间') }}</dt><dd>{{ intervalLabel(selectedPoint) }}</dd>
+                <template v-if="selectedPoint.uncertain">
+                  <dt>{{ label('来源确认状态') }}</dt><dd>{{ label('待现场确认') }}</dd>
+                </template>
+                <template v-if="selectedPoint.source_sheet">
+                  <dt>{{ label('来源工作表') }}</dt><dd>{{ selectedPoint.source_sheet }} · {{ selectedPoint.source_row ?? '—' }}</dd>
+                </template>
+                <template v-if="selectedPoint.remark"><dt>{{ label('备注') }}</dt><dd>{{ selectedPoint.remark }}</dd></template>
+              </dl>
+            </template>
+            <template v-else-if="selectedFeature">
+              <strong>{{ selectedFeature.title }}</strong>
+              <p>{{ selectedFeature.kind }} {{ selectedFeature.from }} {{ selectedFeature.to }}</p>
+              <button v-for="line in selectedFeature.lines" :key="line.id" class="engineering-statistic" type="button"
+                @click="openAuxiliaryLine(line.id, line.type)">{{ line.name }}</button>
+            </template>
+            </div>
+          </div>
+        </NcFloatingWindow>
         </div>
       </template>
     </div>
@@ -1395,22 +1400,24 @@ onBeforeRouteLeave(mayLeave)
           @click="applyCurvePaste">{{ label('应用到草稿') }}</el-button>
       </template>
     </el-dialog>
-    <el-dialog :model-value="Boolean(drilldown)" :title="drilldown?.name" width="min(88vw, 1800px)" top="min(9vh, 60px)"
-      class="ap-design-point-dialog" @update:model-value="drilldown = undefined">
-      <template v-if="drilldown">
-        <div v-if="drilldown.length_m != null || drilldown.pending != null" class="design-metrics">
-          <span>{{ label('线路长度（m）') }} <strong>{{ drilldown.length_m ?? '—' }}</strong></span>
-          <span>{{ label('平均间距（m）') }} <strong>{{ drilldown.average_spacing_m ?? '—' }}</strong></span>
-          <span>{{ label('最小间距（m）') }} <strong>{{ drilldown.min_spacing_m ?? '—' }}</strong></span>
-          <span>{{ label('最大间距（m）') }} <strong>{{ drilldown.max_spacing_m ?? '—' }}</strong></span>
-          <span>{{ label('超限') }} <strong>{{ drilldown.exceeded ?? 0 }}</strong></span>
-          <span>{{ label('待确定') }} <strong>{{ drilldown.pending ?? 0 }}</strong></span>
-        </div>
-        <RailApDesignRecordTable table-id="ap-design-statistic-drilldown" :title="label('AP 点位')"
-          :rows="drilledPoints" :fields="engineeringPointFields(stations, false, organizationIntervals, intervalLabel)"
-          :editable="false" max-height="min(62vh, 760px)" @select="inspectPoint($event); drilldown = undefined" />
-      </template>
-    </el-dialog>
+    <NcFloatingWindow :model-value="Boolean(drilldown)" :title="drilldown?.name || label('AP 点位')" initial-position="right" window-id="ap-design-statistic-drilldown" route-key="/rail-transit/ap-design" :preferred-width="1400"
+      @close="drilldown = undefined">
+      <div style="width: 100%; min-width: 0; overflow: auto">
+        <template v-if="drilldown">
+          <div v-if="drilldown.length_m != null || drilldown.pending != null" class="design-metrics">
+            <span>{{ label('线路长度（m）') }} <strong>{{ drilldown.length_m ?? '—' }}</strong></span>
+            <span>{{ label('平均间距（m）') }} <strong>{{ drilldown.average_spacing_m ?? '—' }}</strong></span>
+            <span>{{ label('最小间距（m）') }} <strong>{{ drilldown.min_spacing_m ?? '—' }}</strong></span>
+            <span>{{ label('最大间距（m）') }} <strong>{{ drilldown.max_spacing_m ?? '—' }}</strong></span>
+            <span>{{ label('超限') }} <strong>{{ drilldown.exceeded ?? 0 }}</strong></span>
+            <span>{{ label('待确定') }} <strong>{{ drilldown.pending ?? 0 }}</strong></span>
+          </div>
+          <RailApDesignRecordTable table-id="ap-design-statistic-drilldown" :title="label('AP 点位')"
+            :rows="drilledPoints" :fields="engineeringPointFields(stations, false, organizationIntervals, intervalLabel)"
+            :editable="false" max-height="min(62vh, 760px)" @select="inspectPoint($event); drilldown = undefined" />
+        </template>
+      </div>
+    </NcFloatingWindow>
     <el-dialog v-model="createOpen" :title="label('新建项目')" width="min(440px, 90vw)">
       <form class="design-dialog" @submit.prevent="createProject">
         <label>{{ label('项目名称') }} <input v-model="projectName" maxlength="120" required></label>
@@ -1503,8 +1510,8 @@ onBeforeRouteLeave(mayLeave)
 .design-toolbar label, .design-projects label, .design-auxiliary-select { display: flex; align-items: center; gap: 7px; color: var(--nc-text-secondary); font-size: 12px; }
 .design-body { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; padding: 0 2px 6px; }
 .design-body > * { flex: 0 0 auto; }
-.engineering-workbench { display: grid; grid-template-columns: 166px minmax(0, 1fr) auto; gap: 12px; min-height: 0; flex: 1; }
-.engineering-navigation, .engineering-inspector { min-height: 0; overflow: auto; border: 1px solid var(--nc-border); border-radius: 6px; background: var(--nc-bg-panel); }
+.engineering-workbench { display: grid; grid-template-columns: 166px minmax(0, 1fr); gap: 12px; min-height: 0; flex: 1; }
+.engineering-navigation { min-height: 0; overflow: auto; border: 1px solid var(--nc-border); border-radius: 6px; background: var(--nc-bg-panel); }
 .engineering-navigation { display: grid; align-content: start; padding: 5px; gap: 2px; }
 .workflow-stage { display: grid; align-items: center; grid-template-columns: 20px 1fr; gap: 6px; width: 100%; }
 .workflow-stage strong, .workflow-stage small { display: block; }
@@ -1520,15 +1527,14 @@ onBeforeRouteLeave(mayLeave)
 .design-form .design-span { grid-column: 1 / -1; }
 .design-curve-paste { display: grid; gap: 7px; }
 .design-form textarea, .design-curve-paste textarea { width: 100%; min-width: 0; box-sizing: border-box; padding: 6px 8px; color: var(--nc-text-primary); background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-radius: 4px; resize: vertical; }
-.engineering-navigation button, .engineering-statistic, .design-versions button, .engineering-inspector header button {
+.engineering-navigation button, .engineering-statistic, .design-versions button {
   border: 0; padding: 8px; text-align: left; color: var(--nc-text-primary); background: transparent; cursor: pointer; border-radius: 4px;
 }
 .engineering-navigation button:hover, .engineering-navigation button[aria-current], .engineering-statistic:hover, .design-versions button[aria-current] {
   color: var(--el-color-primary); background: var(--el-color-primary-light-9);
 }
-.engineering-inspector { width: 240px; padding: 8px 12px; box-sizing: border-box; }
-.engineering-inspector header { display: flex; align-items: center; justify-content: space-between; }
-.engineering-inspector h3, .design-versions h3 { margin: 0 0 6px; font-size: 13px; }
+.engineering-inspector { padding: 8px 12px; }
+.design-versions h3 { margin: 0 0 6px; font-size: 13px; }
 .engineering-inspector dl { display: grid; gap: 5px; margin: 10px 0; }
 .engineering-inspector dt { color: var(--nc-text-secondary); font-size: 12px; }
 .engineering-inspector dd { margin: 0 0 5px; overflow-wrap: anywhere; }
@@ -1537,7 +1543,6 @@ onBeforeRouteLeave(mayLeave)
 .design-versions { padding: 8px; border: 1px solid var(--nc-border); border-radius: 6px; }
 @media (max-width: 1050px) {
   .engineering-workbench { grid-template-columns: 115px minmax(0, 1fr); position: relative; }
-  .engineering-inspector { position: absolute; z-index: 4; inset: 0 0 auto auto; max-height: 100%; }
 }
 .design-notice, .design-dirty { margin: 0; color: var(--nc-text-secondary); font-size: 12px; }
 .design-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 10px 14px; padding: 12px; border: 1px solid var(--nc-border); border-radius: 6px; }

@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 
-from scripts.maintenance.stage_rail_engineering import retire_device_engineering_columns, stage
 from tests.support.ac_management_web_fixture import (
     build_ac_management_fixture,
     sync_ac_management_optical_current,
@@ -27,11 +26,10 @@ def _fingerprint(path: Path) -> tuple[str, int]:
 
 def test_summary_reads_rebuilt_device_engineering(tmp_path: Path) -> None:
     paths, source, _ = build_ac_management_fixture(tmp_path)
-    rebuilt = paths.site_db_path("rebuilt")
-    stage(source, rebuilt)
-    retire_device_engineering_columns(rebuilt)
+    with Database(source).connect() as conn:
+        assert "station" not in {row[1] for row in conn.execute("PRAGMA table_info(devices)")}
 
-    summary = AcManagementQueryService(paths).get_summary("rebuilt")
+    summary = AcManagementQueryService(paths).get_summary("demo")
     assert summary.ap_total == 3
     assert [ac.management_ip for ac in summary.acs] == ["10.0.0.1"]
 
@@ -180,6 +178,15 @@ def test_ac_query_does_not_expose_retained_failed_fit_ap_optical_values(tmp_path
     # must nevertheless remain unknown/empty after the failed AP collection.
     assert optical.data_freshness == "fresh"
     assert optical.error_summary == "WinError 10054"
+    assert optical.ap_optical.collection_status == "failed"
+    assert optical.ap_optical.error == "WinError 10054"
+    assert optical.ap_optical.rx_power == ""
+    assert optical.ap_optical.collected_at == ""
+    assert optical.ap_optical.last_known_rx_power == "-10"
+    assert optical.ap_optical.last_known_collected_at
+    assert optical.ap_optical.last_known_status == "normal"
+    assert optical.switch_optical.freshness == "fresh"
+    assert optical.switch_optical.error == ""
 
 
 def test_ac_query_service_never_exposes_unknown_snapshot_as_current_unauthenticated(tmp_path: Path) -> None:
@@ -401,6 +408,20 @@ def test_ac_query_service_coalesces_unmatched_unauthenticated_duplicate_by_seria
     assert page.items[0].mac == "0000-0000-0001"
 
 
+def test_ac_query_service_filters_any_radio_before_pagination(tmp_path: Path) -> None:
+    paths, db_path, _ = build_ac_management_fixture(tmp_path)
+    with Database(db_path).connect() as conn:
+        conn.execute("UPDATE ac_fit_ap_resources SET rid3_status = 'Down' WHERE ap_uuid = 'ap-offline'")
+        conn.commit()
+
+    service = AcManagementQueryService(paths)
+    page = service.list_aps("demo", radio_status="down", page_size=1)
+    assert page.total == 1
+    assert [item.id for item in page.items] == ["ap-offline"]
+    export = service.list_ap_details_for_export("demo", ac_id="ac-1", filters={"radio_status": "down"})
+    assert [item.ap.id for item in export] == ["ap-offline"]
+
+
 def test_ac_query_service_searches_actual_radio_mac_via_identity_index(
     tmp_path: Path,
 ) -> None:
@@ -408,7 +429,8 @@ def test_ac_query_service_searches_actual_radio_mac_via_identity_index(
     database = Database(db_path)
     ApIdentityQueryService(database).rebuild_index("test_fixture_ready")
 
-    page = AcManagementQueryService(paths).list_aps(
+    service = AcManagementQueryService(paths)
+    page = service.list_aps(
         "demo",
         query="00:00:00:01:00:01",
     )
@@ -416,13 +438,19 @@ def test_ac_query_service_searches_actual_radio_mac_via_identity_index(
     assert page.total == 1
     assert page.items[0].id == "ap-online"
     assert page.items[0].name == "AP-Online"
+    same_name_other_controller = page.items[0].model_copy(update={"id": "other", "ac_id": "ac-2", "mac": "0000-0000-00ff"})
+    matches = service._apply_identity_query("demo", [page.items[0], same_name_other_controller], "00:00:00:01:00:01")
+    assert [item.id for item in matches] == ["ap-online"]
 
 
 def test_ac_query_service_suggests_station_from_unique_lldp_switch_without_writes(tmp_path: Path) -> None:
     paths, db_path, _files = build_ac_management_fixture(tmp_path)
     database = Database(db_path)
     with database.connect() as conn:
-        conn.execute("UPDATE devices SET station = '车辆段A' WHERE device_uuid = 'switch-1'")
+        conn.execute(
+            "INSERT INTO rail_device_engineering(device_uuid, station_name, updated_at) "
+            "VALUES ('switch-1', '车辆段A', '2026-07-14T12:00:00')"
+        )
         conn.execute(
             "UPDATE ac_fit_ap_resources SET site = NULL, lldp_neighbor_name = 'SW-TEST' WHERE ap_uuid = 'ap-unauth'"
         )
@@ -455,15 +483,18 @@ def test_ac_query_service_does_not_suggest_station_when_switch_station_is_empty(
 def test_ac_query_service_does_not_guess_station_for_ambiguous_switch_name(tmp_path: Path) -> None:
     paths, db_path, _files = build_ac_management_fixture(tmp_path)
     with Database(db_path).connect() as conn:
-        conn.execute("UPDATE devices SET station = '车辆段A' WHERE device_uuid = 'switch-1'")
+        conn.execute(
+            "INSERT INTO rail_device_engineering(device_uuid, station_name, updated_at) "
+            "VALUES ('switch-1', '车辆段A', '2026-07-14T12:00:00')"
+        )
         conn.execute("UPDATE ac_fit_ap_resources SET site = NULL WHERE ap_uuid = 'ap-unauth'")
         conn.execute(
             """
             INSERT INTO devices (
-                device_uuid, name, system_name, station, device_vendor, device_type,
+                device_uuid, name, system_name, device_vendor, device_type,
                 primary_address, created_at, updated_at
             ) VALUES (
-                'switch-2', '接入交换机', 'SW-OTHER', '车辆段B', 'H3C', 'SW',
+                'switch-2', '接入交换机', 'SW-OTHER', 'H3C', 'SW',
                 '10.0.0.3', '2026-07-14T12:00:00', '2026-07-14T12:00:00'
             )
             """
@@ -556,6 +587,12 @@ def test_ac_optical_reports_switch_side_alarm_without_coloring_ap_rx(tmp_path: P
     assert optical.ap_rx_status == "normal"
     assert optical.rx_power == "-8.63"
     assert optical.switch_rx_power == "-19.75"
+    assert optical.switch_optical.rx_power == "-19.75"
+    assert optical.switch_optical.status == "abnormal"
+    assert optical.switch_optical.collected_at == optical.switch_collected_at
+    assert optical.ap_optical.rx_power == "-8.63"
+    assert optical.ap_optical.status == "normal"
+    assert optical.ap_optical.collected_at == optical.ap_collected_at
     assert optical.switch_rx_source == "device_optical_modules"
     assert optical.switch_rx_status == "abnormal"
     assert optical.tx_power_status == "unknown"

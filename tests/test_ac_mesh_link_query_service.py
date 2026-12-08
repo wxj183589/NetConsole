@@ -107,6 +107,9 @@ def test_mesh_link_query_reads_latest_snapshot_and_enriches_exact_matches(tmp_pa
     assert by_mr["列车01-MR-CT"].peer_ap_name == "AP-Online"
     assert by_mr["列车01-MR-CT"].peer_radio == "Mesh Radio 1"
     assert by_mr["列车01-MR-CT"].match_method == "actual_bbssid_exact"
+    assert service.current_links_for_fit_ap("demo", controller_id="ac-1", ap_id="ap-online") == [by_mr["列车01-MR-CT"]]
+    assert service.current_links_for_fit_ap("demo", controller_id="ac-1", ap_id="ap-offline") == []
+    assert service.current_links_for_fit_ap("demo", controller_id="ac-2", ap_id="ap-online") == []
     assert by_mr["列车01-MR-CT"].ap_rx_power == "-10 dBm"
     assert by_mr["列车01-MR-CT"].switch_rx_power == "-40 dBm"
     assert by_mr["列车02-MR-CT"].peer_ap_name == "AP-Offline"

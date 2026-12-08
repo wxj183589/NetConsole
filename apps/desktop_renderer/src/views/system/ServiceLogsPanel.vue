@@ -2,6 +2,8 @@
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 
 import { listLocalServices, readLocalServiceLogs, type ServiceLogEntry } from '../../api/localNetworkServices'
+import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
+import { t } from '../../i18n/runtime'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import { serviceLogLabel as label } from '../../i18n/serviceLogs'
@@ -143,7 +145,11 @@ onUnmounted(deactivate)
         @row-click="selected = $event"
       />
     </div>
-    <pre v-if="selected" class="details">{{ selected.raw }}</pre>
+    <NcFloatingWindow :model-value="Boolean(selected)" :title="t('system.service-log-record', '服务日志详情')"
+      initial-position="right" window-id="service-log-record" route-key="system" :preferred-width="760" :preferred-height="520"
+      @update:model-value="!$event && (selected = undefined)">
+      <pre v-if="selected" class="details">{{ selected.raw }}</pre>
+    </NcFloatingWindow>
   </section>
 </template>
 
@@ -155,5 +161,5 @@ onUnmounted(deactivate)
 .filters :deep(.el-date-editor) { max-width: 100%; }
 .tail { color: var(--el-text-color-secondary); }
 .table-host { flex: 1; min-height: 150px; }
-.details { margin: 0; max-height: 30%; padding: 10px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--el-fill-color-light); }
+.details { margin: 0; flex: 1; min-height: 0; min-width: 0; padding: 10px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--el-fill-color-light); }
 </style>

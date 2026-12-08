@@ -38,13 +38,12 @@ import { usePageLoad } from '../../composables/usePageLoad'
 import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
 import { isFeatureEnabled } from '../../features'
 import { t } from '../../i18n/runtime'
-import { readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
+import { readUiPreference } from '../../platform/uiPreferences'
 import { activeSiteContext } from '../../stores/siteContext'
 import type { DeviceDetailResponse, DeviceGroup, DeviceListItem, DevicePage, WorkScopeStatus } from '../../types/deviceManagement'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 import { notifyDeviceInventoryChanged, observeDeviceInventoryChanged } from '../../workspace/device-inventory-events'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
-import DevicePaneDivider from './DevicePaneDivider.vue'
 import DeviceArchiveMaintenanceDialog from './DeviceArchiveMaintenanceDialog.vue'
 
 interface TableSelectionController<Row> {
@@ -74,8 +73,7 @@ const maintenanceVisible = ref(false)
 const maintenanceMode = ref<'single' | 'batch'>('single')
 const sharedLayoutKey = 'device-management.layout:v1' as const
 const storedLayout = readUiPreference<{ contextWidth?: number }>(sharedLayoutKey, {})
-const detailWidth = ref(storedLayout.contextWidth ?? 384)
-const detailWidthPreview = ref<number | null>(null)
+const detailPanelWidth = storedLayout.contextWidth ?? 384
 let detailGeneration = 0
 let loadVersion = 0
 let stopObservingDeviceInventory: (() => void) | undefined
@@ -94,7 +92,6 @@ const vendorOptions = computed(() => (result.value?.classification_catalog?.vend
 const vendorLabels = computed(() => Object.fromEntries((result.value?.classification_catalog?.vendors ?? []).map(vendor => [vendor.value, vendor.label])))
 const selectedRow = computed(() => result.value?.items.find(item => item.device_uuid === detailDeviceUuid.value) ?? null)
 const selectedDevices = computed(() => selectedDeviceUuids.value.map(uuid => selectedDeviceRows.value[uuid]).filter(Boolean))
-const detailPanelWidth = computed(() => detailWidthPreview.value ?? detailWidth.value)
 const loadErrorTitle = computed(() => {
   const detail = apiErrorDetail(error.value)
   if (detail.status === 401 || detail.status === 403) return t('device_archive.load_denied', '当前账号无权读取设备档案')
@@ -223,20 +220,18 @@ function openSingleMaintenance(): void {
   maintenanceVisible.value = true
 }
 
-function resizeDetail(width: number | null): void {
-  if (width === null) detailWidth.value = 384
-  else detailWidth.value = width
-  const current = readUiPreference<Record<string, unknown>>(sharedLayoutKey, {})
-  void saveUiPreference(sharedLayoutKey, { ...current, contextWidth: detailWidth.value }).catch(() => undefined)
-}
-
 function handleMaintenanceSaved(deviceUuids: string[]): void {
   notifyDeviceInventoryChanged({ siteId: site, updatedDeviceUuids: deviceUuids })
 }
 
 async function openArchive(row: DeviceListItem): Promise<void> {
-  detailDeviceUuid.value = row.device_uuid
+  await loadArchive(row, false)
+}
+
+async function loadArchive(row: DeviceListItem, refresh: boolean): Promise<void> {
   detailMode.value = 'open'
+  if (!refresh && detailDeviceUuid.value === row.device_uuid && (archiveDetail.value || detailLoading.value)) return
+  detailDeviceUuid.value = row.device_uuid
   archiveDetail.value = null
   detailError.value = ''
   detailLoading.value = true
@@ -300,7 +295,7 @@ function handleDeviceInventoryChanged(detail: { siteId: string; deletedDeviceUui
   selectedDeviceUuids.value = selectedDeviceUuids.value.filter(uuid => !deleted.has(uuid))
   selectedDeviceRows.value = Object.fromEntries(Object.entries(selectedDeviceRows.value).filter(([uuid]) => !deleted.has(uuid)))
   if (deleted.has(detailDeviceUuid.value)) setDetailMode('closed')
-  else if (updatedDeviceUuids.includes(detailDeviceUuid.value) && selectedRow.value) void openArchive(selectedRow.value)
+  else if (updatedDeviceUuids.includes(detailDeviceUuid.value) && selectedRow.value) void loadArchive(selectedRow.value, true)
   void loadGroups()
   void load(query.page)
 }
@@ -371,10 +366,8 @@ onBeforeUnmount(() => { loadVersion++; detailGeneration++; stopObservingDeviceIn
         </section>
       </main>
 
-      <div v-if="detailMode !== 'closed'" class="archive-detail-drawer" :class="{ 'is-compact': detailMode === 'compact' }" :style="{ '--archive-detail-width': detailPanelWidth + 'px' }">
-        <DevicePaneDivider v-if="detailMode === 'open'" label="调整设备档案详情宽度" controls="archive-detail-panel" side="right" :width="detailPanelWidth" :min="320" :max="720"
-          @preview="detailWidthPreview = $event" @resize="resizeDetail" />
-        <ContextPanel id="archive-detail-panel" title="设备档案详情" :mode="detailMode" kind="device" @update:mode="setDetailMode">
+      <div v-if="detailMode !== 'closed'" class="archive-detail-drawer">
+        <ContextPanel :preferred-width="detailPanelWidth" id="archive-detail-panel" title="设备档案详情" :mode="detailMode" kind="device" @update:mode="setDetailMode">
           <div class="archive-detail-body">
             <el-skeleton v-if="detailLoading" :rows="9" animated />
             <el-alert v-else-if="detailError" :title="detailError" type="error" :closable="false" />
@@ -436,9 +429,6 @@ onBeforeUnmount(() => { loadVersion++; detailGeneration++; stopObservingDeviceIn
 .archive-alert { flex: none; margin-bottom: var(--nc-space-2); }
 .archive-table-card { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; padding: 0 0 var(--nc-space-2); overflow: hidden; }
 .archive-table-card :deep(.el-pagination) { flex: none; justify-content: flex-end; gap: var(--nc-space-1); padding: var(--nc-space-2) var(--nc-space-3) 0; }
-.archive-detail-drawer { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 4; display: flex; min-width: 0; width: min(calc(var(--archive-detail-width) + 8px), calc(100% - 56px)); transition: width .18s ease; filter: drop-shadow(-10px 0 18px rgb(0 0 0 / 24%)); }
-.archive-detail-drawer.is-compact { width: 48px; }
-.archive-detail-drawer :deep(.context-panel) { flex: 1; min-width: 0; background: var(--nc-bg-elevated); box-shadow: var(--nc-shadow-floating); }
 .archive-detail-body { display: grid; gap: var(--nc-space-3); padding: var(--nc-space-4); overflow: auto; }
 .archive-detail-title { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--nc-space-2); }
 .archive-detail-title h2 { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
@@ -451,5 +441,6 @@ onBeforeUnmount(() => { loadVersion++; detailGeneration++; stopObservingDeviceIn
 .archive-detail-actions { display: flex; flex-wrap: wrap; gap: var(--nc-space-2); }
 .archive-detail-actions :deep(.el-button + .el-button) { margin-inline-start: 0; }
 @media (max-width: 1500px) { .archive-filter-row--core { grid-template-columns: minmax(220px, 2fr) repeat(2, minmax(150px, 1fr)); } .archive-filter-row--advanced { grid-template-columns: repeat(2, minmax(150px, 1fr)); } }
-@media (max-width: 980px) { .archive-workspace { flex-wrap: wrap; overflow: auto; } .archive-workspace :deep(.device-groups) { flex-basis: 200px; } .archive-main { min-width: min(620px, 100%); } .archive-detail-drawer { position: fixed; inset: auto 0 0 auto; width: min(var(--archive-detail-width), 100vw); height: min(78dvh, 760px); } }
+@media (max-width: 980px) { .archive-workspace { flex-wrap: wrap; overflow: auto; } .archive-workspace :deep(.device-groups) { flex-basis: 200px; } .archive-main { min-width: min(620px, 100%); } }
+.archive-detail-drawer { display: contents; }
 </style>

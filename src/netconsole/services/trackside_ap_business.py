@@ -24,7 +24,7 @@ from netconsole.core.optical_severity_engine import (
     normalize_zte_optical_record,
     worse_optical_severity,
 )
-from netconsole.core.sources.ap_source import project_current_ap_optical_row
+from netconsole.core.sources.ap_source import compute_ap_status, project_current_ap_optical_row
 from netconsole.core.sources.switch_source import build_switch_data_lookup
 from netconsole.core.sources.vlan import parse_vlan_set
 from netconsole.models.device import Device, is_device_eligible_for_automatic_collection
@@ -240,16 +240,13 @@ TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS = (
     ("ac.indoor_switch", "device_name"),
     ("details.interface_name", "interface_name"),
     ("details.link", "link_status"),
-    ("ac.indoor_switch_rx_power", "switch_rx_power"),
-    ("trackside.switch_optical_status", "switch_optical_status"),
     ("ac.ap_mac", "ap_mac"),
     ("ac.ap_name", "ap_name"),
-    ("ac.ap_side_rx_power", "ap_rx_power"),
-    ("trackside.ap_device_optical_status", "ap_device_optical_status"),
-    ("trackside.ap_optical_status", "ap_optical_status"),
+    ("optical.switch_rx", "switch_observed_rx"),
+    ("optical.switch_status", "switch_observed_status"),
+    ("optical.ap_rx", "ap_observed_rx"),
+    ("optical.ap_status", "ap_observed_status"),
     ("trackside_ap.last_collected_at", "updated_at"),
-    ("trackside.ap_business_threshold", "ap_business_threshold_dbm"),
-    ("trackside.ap_business_reason", "ap_business_reason"),
     ("trackside.engineering_line", "engineering_line"),
     ("trackside.engineering_projects", "engineering_projects"),
     ("trackside.engineering_sections", "engineering_sections"),
@@ -1582,6 +1579,11 @@ def build_trackside_ap_business_rows(
                     "ap_rx_low_warning": fit_ap.get("rx_low_warning"),
                     "ap_optical_status": ap_status,
                     "ap_optical_data_freshness": fit_ap.get("data_freshness"),
+                    "ap_observed_rx_power": ap_candidate["ap_rx_power"],
+                    "ap_observed_rx_status": compute_ap_status(fit_ap, threshold_dbm=threshold_dbm) if fit_ap else "unknown",
+                    "ap_optical_collected_at": fit_ap.get("collected_at") or fit_ap.get("updated_at"),
+                    "ap_optical_collection_status": fit_ap.get("status"),
+                    "ap_optical_collection_error": fit_ap.get("error_message"),
                     "ap_side_has_data": ap_side_has_data,
                     "updated_at": fit_ap.get("updated_at") or optical.get("updated_at") or current_interface.get("updated_at") or current_interface.get("collected_at"),
                     "source_device": fit_ap.get("device_name") or fit_ap.get("neighbor_device_name") or device.name,
@@ -3015,7 +3017,30 @@ def _float_value(value: object) -> float | None:
         return None
 
 
+def format_optical_side_export(optical: object, *, status_only: bool = False, language: str = "zh") -> str:
+    evidence = optical if isinstance(optical, Mapping) else {}
+    current_rx = str(evidence.get("rx_power") or "").strip()
+    previous_rx = str(evidence.get("last_known_rx_power") or "").strip()
+    use_last_known = not current_rx and bool(previous_rx)
+    if status_only:
+        status = evidence.get("last_known_status") or "unknown" if use_last_known else evidence.get("status") or "no_data"
+        return display_optical_status(str(status), language)
+    rx = previous_rx if use_last_known else current_rx
+    if not rx:
+        return "No valid sample" if language.startswith("en") else "暂无有效采样"
+    if not rx.casefold().endswith("dbm"):
+        rx += " dBm"
+    observed_at = str(evidence.get("last_known_collected_at" if use_last_known else "collected_at") or "")
+    is_stale = use_last_known or evidence.get("freshness") == "stale"
+    stale = ("Stale" if language.startswith("en") else "已过期") if is_stale else ""
+    return " · ".join(part for part in (rx, observed_at, stale) if part)
+
+
 def format_trackside_display_value(field: str, row: dict[str, object | None], language: str = "zh") -> str:
+    for side in ("switch", "ap"):
+        if field in {f"{side}_observed_rx", f"{side}_observed_status"}:
+            optical = row.get(f"{side}_optical")
+            return format_optical_side_export(optical, status_only=field.endswith("_status"), language=language)
     if field == "event_status":
         return format_optical_event_status(row.get(field))
     if field == "match_source":

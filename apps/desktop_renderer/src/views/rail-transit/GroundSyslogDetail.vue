@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
 import { computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useGroundContext } from './useGroundUnattended'
@@ -22,7 +23,9 @@ async function copySyslogRaw() {
 </script>
 
 <template>
-    <el-drawer v-model="syslogDetailDrawer" title="Syslog 原始记录详情" size="min(720px, 92vw)" destroy-on-close>
+    <NcFloatingWindow v-model="syslogDetailDrawer" :title="t('ground.syslog.raw_details', 'Syslog 原始记录详情')"
+      route-key="ground-syslog" initial-position="right" window-id="syslog-record" :preferred-width="760">
+      <div class="syslog-detail-content">
       <template v-if="selectedSyslogRecord">
         <el-descriptions :column="1" border>
           <el-descriptions-item label="运行上下文">{{ runDate || '—' }} · {{ runId || '—' }}</el-descriptions-item>
@@ -53,7 +56,12 @@ async function copySyslogRaw() {
         <el-button @click="copySyslogRaw">{{ t('ground.syslog.copy_raw', '复制原始内容') }}</el-button>
         <pre class="raw-record">{{ selectedSyslogRecord.raw_text }}</pre>
       </template>
-    </el-drawer>
+      </div>
+    </NcFloatingWindow>
 </template>
 
 <style scoped src="./groundUnattended.css"></style>
+
+<style scoped>
+.syslog-detail-content { flex: 1; min-width: 0; min-height: 0; overflow: auto; }
+</style>
