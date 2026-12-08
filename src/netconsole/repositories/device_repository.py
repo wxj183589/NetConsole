@@ -121,11 +121,18 @@ class DeviceRepository:
                 if record.get(field)
                 else None
             )
-        columns = list(record.keys())
-        placeholders = ", ".join("?" for _ in columns)
-        sql = f"INSERT INTO devices ({', '.join(columns)}) VALUES ({placeholders})"
         with self.database.connect() as conn:
             ensure_device_credential_schema(conn)
+            engineering = {}
+            if not any(row[1] == "project_phase" for row in conn.execute("PRAGMA table_info(devices)")):
+                engineering = {
+                    "station_name": record.pop("station", None),
+                    "station_id": record.pop("station_id", None),
+                    "project_phase": record.pop("project_phase", None),
+                }
+            columns = list(record)
+            placeholders = ", ".join("?" for _ in columns)
+            sql = f"INSERT INTO devices ({', '.join(columns)}) VALUES ({placeholders})"
             try:
                 cursor = conn.execute(sql, [record[column] for column in columns])
             except sqlite3.IntegrityError as exc:
@@ -135,6 +142,8 @@ class DeviceRepository:
                         device.primary_address, conflict
                     ) from exc
                 raise
+            if engineering:
+                save_device_engineering(conn, str(device.device_uuid), self.database.path.parent.parent.name, **engineering)
             for field, state in credential_states.items():
                 replace_device_credential_state(
                     conn, str(device.device_uuid), field, state
@@ -235,10 +244,10 @@ class DeviceRepository:
             if current is None:
                 raise KeyError(f"Device not found: {device_id}")
             current_values = dict(current)
-            if self._table_exists(conn, "rail_device_engineering") and conn.execute(
+            if not any(row[1] == "project_phase" for row in conn.execute("PRAGMA table_info(devices)")) or (self._table_exists(conn, "rail_device_engineering") and conn.execute(
                 "SELECT 1 FROM rail_device_engineering WHERE device_uuid=?",
                 (current_values["device_uuid"],),
-            ).fetchone():
+            ).fetchone()):
                 for field in ("station", "station_id", "project_phase"):
                     record.pop(field, None)
             current_states = read_device_credential_states(
