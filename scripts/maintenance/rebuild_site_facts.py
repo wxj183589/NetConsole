@@ -82,7 +82,8 @@ def rebuild_site(source: Path, template: sqlite3.Connection, target: Path) -> di
         return after
 
 
-def rebuild(facts: Path, template: Path, output: Path, *, expected_sites: int = 9) -> None:
+def rebuild(facts: Path, template: Path, output: Path, *, expected_sites: int = 9,
+            recover_legacy_optical: bool = False) -> None:
     facts, template, output = facts.resolve(strict=True), template.resolve(strict=True), output.resolve()
     if output.exists() or facts.is_relative_to(output) or output.is_relative_to(facts):
         raise ValueError("use a fresh output directory disjoint from source facts")
@@ -92,12 +93,39 @@ def rebuild(facts: Path, template: Path, output: Path, *, expected_sites: int = 
     with TemporaryDirectory(prefix=".fact-rebuild-", dir=output.parent) as temp:
         staging = Path(temp) / "dataset"
         report = {}
+        optical = {}
         for site in sites:
             rel = Path("sites") / site.name / "db/devices.db"
             schema_path = template / rel if template.is_dir() else template
             with closing(read_only(schema_path)) as schema:
                 schema.execute("BEGIN")
                 report[site.name] = rebuild_site(facts / rel, schema, staging / rel)
+            if recover_legacy_optical:
+                from scripts.maintenance.rebuild_legacy_optical import assemble_site
+
+                with closing(read_only(staging / rel)) as db:
+                    old_meta = {r[0]: r[1:] for r in db.execute("SELECT * FROM schema_metadata")}
+                optical[site.name] = assemble_site(staging / rel, site.name, staging / "optical-evidence")
+                with closing(read_only(staging / rel)) as db:
+                    new_meta = {r[0]: r[1:] for r in db.execute("SELECT * FROM schema_metadata")}
+                    if old_meta.keys() != new_meta.keys():
+                        raise ValueError(f"{site.name}: metadata keys changed")
+                    for key, current in new_meta.items():
+                        if current == old_meta[key]:
+                            continue
+                        if (key not in {"trackside_ap_history_revision", "trackside_ap_business_revision"}
+                                or int(current[0]) <= int(old_meta[key][0]) or current[1] != old_meta[key][1]):
+                            raise ValueError(f"{site.name}: unexpected metadata change for {key}")
+                    if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or db.execute("PRAGMA foreign_key_check").fetchone():
+                        raise ValueError(f"{site.name}: reconstructed main database failed integrity checks")
+                    final = table_fingerprints(db, sort_columns=True)
+                    for table, entry in report[site.name].items():
+                        if table not in ("optical_history", "optical_current", "schema_metadata") and final[table] != entry:
+                            raise ValueError(f"{site.name}: optical assembly modified {table}")
+                    report[site.name] = final
+        if optical:
+            (staging / "optical-reconciliation.json").write_text(
+                json.dumps(optical, ensure_ascii=False, indent=2), encoding="utf-8")
         (staging / "site-facts-reconciliation.json").write_text(
             json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
         )
@@ -117,11 +145,12 @@ def main() -> None:
     parser.add_argument("facts_root", type=Path)
     parser.add_argument("release_schema_db", type=Path, help="release-initialized database or per-site template root")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--recover-legacy-optical", action="store_true")
     args = parser.parse_args()
     allowed = (Path(__file__).resolve().parents[3] / "test-data/NetConsole").resolve()
     if allowed not in args.output.resolve().parents:
         parser.error("output must be a new workspace test-data/NetConsole subdirectory")
-    rebuild(args.facts_root, args.release_schema_db, args.output)
+    rebuild(args.facts_root, args.release_schema_db, args.output, recover_legacy_optical=args.recover_legacy_optical)
 
 
 if __name__ == "__main__":

@@ -111,6 +111,33 @@ def project(source, target, site):
     return ledger
 
 
+def assemble_site(main_db: Path, site: str, evidence: Path) -> dict:
+    """Fill an empty modern projection from the site's own audited legacy rows."""
+    with closing(sqlite3.connect(main_db.as_uri() + "?mode=rw", uri=True)) as dst, dst:
+        dst.row_factory = sqlite3.Row
+        dst.execute("BEGIN IMMEDIATE")
+        counts = {table: dst.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in
+                  ("optical_current", "optical_history", "ac_fit_ap_optical_history", "ap_optical_history")}
+        report = {"before": counts, "site": site}
+        if counts["optical_current"] or counts["optical_history"]:
+            report["decision"] = "preserved_existing_modern_projection"
+        elif not (counts["ac_fit_ap_optical_history"] or counts["ap_optical_history"]):
+            report["decision"] = "no_legacy_observations"
+        else:
+            ledger = project(dst, dst, site)
+            report["decision"] = "reconstructed_from_site_legacy_rows"
+            report["decisions"] = dict(Counter(f"{i['side']}/{i['decision']}" for i in ledger))
+            evidence.mkdir(parents=True, exist_ok=True)
+            with (evidence / f"{site}.jsonl").open("x", encoding="utf-8") as file:
+                for entry in ledger:
+                    file.write(json.dumps(entry) + "\n")
+        report["after_by_side"] = {
+            table: dict(dst.execute(f"SELECT side,count(*) FROM {table} GROUP BY side"))
+            for table in ("optical_current", "optical_history")
+        }
+        return report
+
+
 def rebuild(source_root: Path, output: Path, sites: list[str]) -> None:
     if output.exists():
         raise FileExistsError(output)
