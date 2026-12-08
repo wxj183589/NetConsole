@@ -1015,6 +1015,8 @@ class AcManagementQueryService:
         if selected is None:
             return None
         other = self._snapshot_row(site_id, other_snapshot_id) if other_snapshot_id is not None else None
+        if other_snapshot_id is not None and other is None:
+            return None
         running, saved = self._config_pair(site_id, selected, other)
         running_text = self._snapshot_text(site_id, running)
         saved_text = self._snapshot_text(site_id, saved)

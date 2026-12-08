@@ -938,6 +938,8 @@ def test_ac_config_snapshot_content_diff_and_path_isolation(tmp_path: Path) -> N
     assert diff is not None
     assert "10.0.0.1" in diff.raw_diff
     assert "10.0.0.9" in diff.raw_diff
+    missing_id = max(item.id for item in page.items) + 1
+    assert service.get_config_diff("demo", running.id, other_snapshot_id=missing_id) is None
     assert _fingerprint(files["running"]) == running_before
     assert _fingerprint(db_path) == db_before
 
