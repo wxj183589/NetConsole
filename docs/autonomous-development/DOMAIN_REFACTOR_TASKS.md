@@ -45,3 +45,12 @@
 | 完整应用回滚及目标根验收 | 可兼容工作的生产程序 | PARTIAL，657 个 SQLite 文件已还原核验，生产未切换 | backup-restore-sqlite.jsonl |
 
 实现提交 8d150728、61f1e1bc。设备 API 与分类定向测试 123 项、旧导入 37 项、Renderer 61 项通过，TypeScript、Renderer Build、Ruff 和 Python 编译通过。隔离演练完成实际目录切换及回滚。切换后的 50,006 个文件和回滚后的 45,174 个文件逐一校验通过，原 16,294 个子目录恢复。证据为 rollback-drill-switched-verify.json 和 rollback-drill-restored-verify.json。
+
+## 2026-12-08 共享运行态与内网基线
+
+| 工作项 | 状态 | 依赖和证据 |
+| --- | --- | --- |
+| AC 详情缓存、Mesh-Link 局点身份、跨进程查询 | PARTIAL | bcc34437、f96a4a0d、9a05ea7c、35dbd790；专项验收见 SHARED_RUNTIME_CACHE_ACCEPTANCE.md |
+| 光衰事务提交后缓存及失败保值 | PARTIAL | f5e732ad、0f3e0cb9，独立双侧和回滚定向测试通过 |
+| hzl10 内网设备身份与生产增量 | PARTIAL | 用户已确定内网权威。9 个生产 AP 和 4,715 条历史已入隔离库，剩余字段级对账见 DATA_MIGRATION_FINAL_REPORT.md |
+| 最终 Electron 和生产受控切换 | BLOCKED | 最新候选的展示、重启及九局点最终清单仍在核验 |

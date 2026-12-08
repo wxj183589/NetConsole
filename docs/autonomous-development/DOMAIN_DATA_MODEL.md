@@ -22,3 +22,7 @@
 ## 2026-12-08 九局点 staging 复核
 
 轨交 Schema v8 新增 rail_device_engineering，主键 device_uuid 引用设备身份。工程站点 ID、归档站名和建设阶段由轨交写入。现有 devices 站名、站点 ID 和阶段列作为旧查询的兼容投影。工程写入与 rail_infra_relation_audit 同事务提交。
+
+## 数据生命周期与端点权威
+
+AP 侧和交换机侧各自在 SQLite 中保存最近一次有效端点读数和历史。事务提交后由 Core 共享读缓存反映新版本，采集失败单独记录尝试状态。字段、索引及生命周期详见 [字段审查](DATABASE_FIELD_MINIMIZATION.md)、[运行态生命周期](RUNTIME_DATA_LIFECYCLE.md) 和 [AP 身份索引](AP_IDENTITY_MAP_ARCHITECTURE.md)。
