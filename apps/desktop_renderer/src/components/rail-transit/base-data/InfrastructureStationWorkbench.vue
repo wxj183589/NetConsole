@@ -121,9 +121,12 @@ function affiliationReason(ap: StationApResource): string {
     AP_PHYSICAL_STATION_AMBIGUOUS: '精确 LLDP 指向多个物理站点',
     STABLE_STATION_ID_MISSING: '接入交换机缺少稳定站点标识',
     AP_ENGINEERING_STATION_CONFLICT: '物理站点与已配置的工程站点冲突',
+    LLDP_SNAPSHOT_STALE: '组织交换机 + 历史精确 LLDP（快照过期）',
   }
   if (ap.station_affiliation_reason) return labels[ap.station_affiliation_reason] || ap.station_affiliation_reason
-  return ap.physical_station_source === 'switch_lldp_exact' ? '组织交换机 + 精确 LLDP' : '待确认'
+  return ['switch_lldp_exact', 'switch_lldp_exact_stale'].includes(ap.physical_station_source)
+    ? '组织交换机 + 精确 LLDP'
+    : '待确认'
 }
 function designStatus(ap: StationApResource): string {
   const design = linkedDesigns.value.get(ap.ap_uuid)

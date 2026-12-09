@@ -458,11 +458,19 @@ class RailInfrastructureApplicationService:
         while switches or interval_section_ids or terminal_section_ids:
             result = self.trackside_query.list_rows(site, page=page, page_size=200)
             for item in result.items:
-                if (
-                    item.lldp_match_status != "MATCHED"
-                    or item.ap_match_source not in {"LLDP_MAC", "LLDP_SWITCH_INTERFACE"}
-                    or not item.ap_identity_entity_id
-                ):
+                current_lldp_match = (
+                    item.lldp_match_status == "MATCHED"
+                    and item.ap_match_source in {"LLDP_MAC", "LLDP_SWITCH_INTERFACE"}
+                    and bool(item.ap_identity_entity_id)
+                )
+                historical_lldp_match = (
+                    item.lldp_match_status == "LLDP_SNAPSHOT_STALE"
+                    and item.lldp_history_status == "stale_snapshot"
+                    and bool(item.ap_identity_entity_id)
+                    and bool(item.switch_device_uuid)
+                    and bool(item.interface_name)
+                )
+                if not (current_lldp_match or historical_lldp_match):
                     continue
                 key = item.ap_identity_entity_id
                 switch_id = item.switch_device_uuid
@@ -516,9 +524,17 @@ class RailInfrastructureApplicationService:
                     physical_station_uid=physical_station_uid,
                     physical_station_id=physical_station_id,
                     physical_station_name=physical_station_name,
-                    physical_station_source="switch_lldp_exact",
+                    physical_station_source=(
+                        "switch_lldp_exact_stale"
+                        if historical_lldp_match
+                        else "switch_lldp_exact"
+                    ),
                     station_affiliation_status=affiliation_status,
-                    station_affiliation_reason=affiliation_reason,
+                    station_affiliation_reason=(
+                        "LLDP_SNAPSHOT_STALE"
+                        if historical_lldp_match and not affiliation_reason
+                        else affiliation_reason
+                    ),
                     assignment=assignment,
                 )
                 if in_station:

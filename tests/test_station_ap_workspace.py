@@ -108,6 +108,20 @@ def test_station_workspace_uses_exact_switch_scope_and_natural_port_order(tmp_pa
     assert result.aps[-1].mileage.raw == "ZDK1+020.5"
     assert trackside.calls == [("demo", {"page": 1, "page_size": 200})]
 
+    stale_trackside = _TracksideQuery([*rows, TracksideApBusinessRowDTO(
+        row_id="row-stale", ap_identity_entity_id="stale-identity", ap_uuid="stale-ap",
+        ap_name="历史 AP", ap_mac="0000-0000-0099", switch_device_uuid="switch-a",
+        device_name="SW-01", interface_name="GE1/0/99", link_status="UP",
+        recognition_status="identified", lldp_match_status="LLDP_SNAPSHOT_STALE",
+        lldp_history_status="stale_snapshot",
+    )])
+    stale = RailInfrastructureApplicationService(
+        _BaseQuery(db_path, snapshot), stale_trackside,
+    ).station_workspace("demo", "station-a")
+    assert stale.switches[0].ap_count == 5
+    assert stale.aps[-1].physical_station_source == "switch_lldp_exact_stale"
+    assert stale.aps[-1].station_affiliation_reason == "LLDP_SNAPSHOT_STALE"
+
     monkeypatch.setattr(service, "_authorize_write", lambda *_args, **_kwargs: None)
     with pytest.raises(RelationshipApplicationError, match="精确 LLDP"):
         service.change_ap_assignments("demo", ApAssignmentBatchRequest(
