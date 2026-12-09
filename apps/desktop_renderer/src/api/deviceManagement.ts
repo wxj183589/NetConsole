@@ -14,6 +14,8 @@ import type {
   DeviceDetailRefreshTask,
   DeviceDetailSectionResponse,
   DeviceInterfaceDetailResponse,
+  DeviceInterfaceEngineeringScope,
+  DeviceInterfaceEngineeringOverride,
   DeviceDetailSection,
   DeviceDetailSectionQuery,
   DeviceExportRequest,
@@ -152,6 +154,17 @@ export function getDeviceInterfaceDetail(deviceUuid: string, interfaceName: stri
   return apiRequest<DeviceInterfaceDetailResponse>(
     `/api/device-management/devices/${encodeURIComponent(deviceUuid)}/interfaces/${encodeURIComponent(interfaceName)}`,
     signal ? { signal } : undefined,
+  )
+}
+
+export function updateDeviceInterfaceEngineering(
+  deviceUuid: string,
+  interfaceName: string,
+  payload: DeviceInterfaceEngineeringOverride,
+): Promise<DeviceInterfaceEngineeringScope> {
+  return apiRequest<DeviceInterfaceEngineeringScope>(
+    `/api/device-management/devices/${encodeURIComponent(deviceUuid)}/interfaces/${encodeURIComponent(interfaceName)}/engineering`,
+    { method: 'POST', body: JSON.stringify(payload) },
   )
 }
 

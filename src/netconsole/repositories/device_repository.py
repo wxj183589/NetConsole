@@ -27,6 +27,7 @@ from netconsole.models.device import (
     is_device_eligible_for_automatic_collection,
     normalize_device_vendor_text,
     normalize_project_phase,
+    normalize_debugging_status,
     normalize_work_scope_status,
     validate_device_vendor_type,
 )
@@ -602,6 +603,7 @@ class DeviceRepository:
         allowed = {
             "name", "system_name", "location", "group_id", "device_vendor", "mac_address",
             "device_type", "project_phase", "work_scope_status", "work_scope_reason",
+            "debugging_status",
             "work_scope_updated_at", "work_scope_updated_by",
             "primary_address", "backup_address", "protocol", "remark",
         }
@@ -618,6 +620,8 @@ class DeviceRepository:
             if values["work_scope_status"] != str(row["work_scope_status"] or "included"):
                 values["work_scope_updated_at"] = datetime.now().isoformat(timespec="seconds")
                 values["work_scope_updated_by"] = "local-desktop"
+        if "debugging_status" in values:
+            values["debugging_status"] = normalize_debugging_status(values["debugging_status"])
         vendor = str(values.get("device_vendor", row["device_vendor"]) or "")
         role = str(values.get("device_type", row["device_type"]) or "")
         if "device_vendor" in values or "device_type" in values:
@@ -1033,6 +1037,7 @@ class DeviceRepository:
             "device_type",
             "project_phase",
             "work_scope_status",
+            "debugging_status",
             "primary_address",
             "normalized_primary_address",
             "backup_address",
@@ -1218,6 +1223,7 @@ class DeviceRepository:
         group_filter: int | str | None = None,
         project_phase: str | None = None,
         work_scope_status: str | None = None,
+        debugging_status: str | None = None,
         group_values: list[str] | None = None,
         vendor_values: list[str] | None = None,
         device_type_values: list[str] | None = None,
@@ -1225,6 +1231,7 @@ class DeviceRepository:
         device_subcategory_values: list[str] | None = None,
         project_phase_values: list[str] | None = None,
         work_scope_status_values: list[str] | None = None,
+        debugging_status_values: list[str] | None = None,
     ) -> list[Device]:
         clauses: list[str] = []
         params: list[object] = []
@@ -1244,6 +1251,9 @@ class DeviceRepository:
         if work_scope_status and work_scope_status != "all":
             clauses.append("d.work_scope_status = ?")
             params.append(normalize_work_scope_status(work_scope_status))
+        if debugging_status and debugging_status != "all":
+            clauses.append("d.debugging_status = ?")
+            params.append(normalize_debugging_status(debugging_status))
         if group_filter == "__ungrouped__":
             clauses.append("d.group_id IS NULL")
         elif group_filter is not None:
@@ -1254,6 +1264,7 @@ class DeviceRepository:
             (device_type_values, "d.device_type"),
             (project_phase_values, "d.project_phase"),
             (work_scope_status_values, "d.work_scope_status"),
+            (debugging_status_values, "d.debugging_status"),
         ):
             selected = self._normalized_list_filter(values)
             if not selected:
@@ -1262,6 +1273,8 @@ class DeviceRepository:
                 selected = [normalize_project_phase(value) for value in selected]
             elif field == "d.work_scope_status":
                 selected = [normalize_work_scope_status(value) for value in selected]
+            elif field == "d.debugging_status":
+                selected = [normalize_debugging_status(value) for value in selected]
             clauses.append(f"{field} IN ({','.join('?' for _ in selected)})")
             params.extend(selected)
         selected_groups = self._normalized_list_filter(group_values)
@@ -1326,6 +1339,7 @@ class DeviceRepository:
         *,
         project_phase: str | None = None,
         work_scope_status: str | None = None,
+        debugging_status: str | None = None,
         reason: str | None = None,
         updated_by: str | None = None,
     ) -> int:
@@ -1352,8 +1366,11 @@ class DeviceRepository:
                     str(updated_by or "").strip() or None,
                 )
             )
+        if debugging_status is not None:
+            assignments.extend(("debugging_status = ?",))
+            params.append(normalize_debugging_status(debugging_status))
         if not assignments and project_phase is None:
-            raise ValueError("未提供要修改的建设阶段或当前工作状态")
+            raise ValueError("未提供要修改的建设阶段、调试状态或收集范围")
         assignments.append("updated_at = ?")
         params.append(now)
         placeholders = ", ".join("?" for _ in unique_uuids)

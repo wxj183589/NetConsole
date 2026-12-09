@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass, replace
 from threading import Condition, Thread
@@ -10,10 +9,10 @@ from time import monotonic
 from types import MappingProxyType
 from typing import Mapping
 
-from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
 from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.models.ap_identity_index import ApIdentityMatch
 from netconsole.services.ap_identity.normalizers import normalize_mac_key
+from netconsole.services.ap_identity.query_service import load_site_contexts_from_identity
 
 
 @dataclass(frozen=True)
@@ -198,56 +197,4 @@ def _design_association_available(conn):
 
 
 def load_site_contexts(identity, matches):
-    database = identity.repository.database
-    ids = sorted({match.matched_entity_id for match in matches.values() if match.matched})
-    contexts = {key: ApRuntimeContext(match) for key, match in matches.items()}
-    if not ids:
-        return contexts
-    affiliations = RailInfrastructureRepository(database).station_device_affiliations()
-    with closing(database.connect_readonly()) as conn:
-        conn.execute("BEGIN")
-        entities = {}
-        design_columns = "NULL AS point_id,NULL AS version_id"
-        design_join = ""
-        if _design_association_available(conn):
-            design_columns = "a.point_id,a.version_id"
-            design_join = ("LEFT JOIN rail_ap_design_association a "
-                           "ON a.ap_uuid=e.ac_ap_uuid AND a.status='active' AND a.review_required=0 ")
-        for offset in range(0, len(ids), 500):
-            batch = ids[offset:offset + 500]
-            placeholders = ",".join("?" for _ in batch)
-            for row in conn.execute(
-                f"SELECT e.entity_id,e.ac_ap_uuid,e.ac_device_uuid,{design_columns} "
-                f"FROM ap_identity_entities e {design_join}"
-                f"WHERE e.site_id=? AND e.entity_id IN ({placeholders})",
-                (identity.site_id, *batch),
-            ):
-                entities[row["entity_id"]] = row
-        attachments = defaultdict(set)
-        for row in conn.execute(
-            "SELECT l.neighbor_mac,l.device_uuid,l.local_interface FROM device_lldp_neighbors l "
-            "JOIN devices d ON d.device_uuid=l.device_uuid "
-            "WHERE l.neighbor_present=1 AND LOWER(TRIM(d.device_type)) IN ('sw','switch','交换机')"
-        ):
-            key = normalize_mac_key(row["neighbor_mac"])
-            if key:
-                attachments[key].add((str(row["device_uuid"]), str(row["local_interface"])))
-    for key, context in contexts.items():
-        match = context.identity
-        entity = entities.get(match.matched_entity_id)
-        if entity is None:
-            continue
-        links = attachments.get(normalize_mac_key(match.effective_ap_mac), set())
-        switch_uuid, port = next(iter(links)) if len(links) == 1 else ("", "")
-        affiliation = affiliations.get(switch_uuid)
-        contexts[key] = replace(
-            context,
-            ap_uuid=str(entity["ac_ap_uuid"] or ""),
-            ac_uuid=str(entity["ac_device_uuid"] or ""),
-            switch_uuid=switch_uuid,
-            switch_port=port,
-            access_station=affiliation.station_id if affiliation and affiliation.status == "matched" else "",
-            design_point_id=str(entity["point_id"] or ""),
-            design_version_id=str(entity["version_id"] or ""),
-        )
-    return contexts
+    return load_site_contexts_from_identity(identity, matches)

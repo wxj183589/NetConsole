@@ -118,6 +118,7 @@ class AcResourceService:
             ),
             warnings=tuple(getattr(result, "warnings", ())),
             skipped_components=["WLAN_OPTIONAL"] if getattr(result, "warnings", ()) else [],
+            status=str(getattr(result, "status", "") or ""),
         )
 
     def refresh_ap_detail(
@@ -181,6 +182,7 @@ class AcResourceService:
             failed_components=["AP_DETAIL"] if not result.success else [],
             warnings=tuple(getattr(result, "warnings", ())),
             skipped_components=["WLAN_OPTIONAL"] if getattr(result, "warnings", ()) else [],
+            status=str(getattr(result, "status", "") or ""),
         )
 
     def refresh_fit_ap_verbose(
@@ -218,6 +220,7 @@ class AcResourceService:
             failed_components=["AP_DETAIL"] if not result.success else [],
             warnings=tuple(getattr(result, "warnings", ())),
             skipped_components=["WLAN_OPTIONAL"] if getattr(result, "warnings", ()) else [],
+            status=str(getattr(result, "status", "") or ""),
         )
 
     def _refresh_cli(
@@ -279,6 +282,7 @@ class AcResourceService:
             failed_components=["FIT_AP"] if not result.success else [],
             warnings=tuple(getattr(result, "warnings", ())),
             skipped_components=["WLAN_OPTIONAL"] if getattr(result, "warnings", ()) else [],
+            status=str(getattr(result, "status", "") or ""),
         )
 
     def _load_device(self, device_uuid: str) -> Device:

@@ -8,7 +8,14 @@ from typing import Iterable
 from netconsole.core.atomic_file import atomic_write_bytes, locked_file
 from netconsole.core.paths import PathResolver
 from netconsole.models.api.ac_management import AcApGroupDTO, AcApGroupMemberDTO, AcApGroupSnapshotDTO
-from netconsole.parsers.h3c.ac.wlan_ap_group_parser import ApGroupMember, WlanApGroup, parse_wlan_ap_groups
+from netconsole.parsers.h3c.ac.wlan_ap_group_parser import (
+    ApGroupMember,
+    WlanApGroup,
+    merge_wlan_ap_groups,
+    parse_wlan_ap_group_table,
+    parse_wlan_ap_groups,
+    parse_wlan_ap_models,
+)
 from netconsole.utils.mac_utils import MacAddressError, normalize_mac
 
 
@@ -27,7 +34,12 @@ def _read(path: Path) -> dict:
 
 def save_ap_group_attempt(
     paths: PathResolver, site: str, ac_id: str, started_at: str,
-    status: str, message: str, successful_output: str | None,
+    status: str,
+    message: str,
+    successful_output: str | None,
+    *,
+    inventory_output: str | None = None,
+    model_output: str | None = None,
 ) -> None:
     path = _path(paths, site, ac_id)
     with locked_file(path):
@@ -36,6 +48,10 @@ def save_ap_group_attempt(
             previous.update(status=status, message=message, attempted_at=started_at)
         if successful_output is not None and started_at >= previous.get("collected_at", ""):
             previous.update(output=successful_output, collected_at=started_at)
+        if inventory_output is not None and started_at >= previous.get("inventory_collected_at", ""):
+            previous.update(inventory_output=inventory_output, inventory_collected_at=started_at)
+        if model_output is not None and started_at >= previous.get("model_collected_at", ""):
+            previous.update(model_output=model_output, model_collected_at=started_at)
         atomic_write_bytes(path, json.dumps(previous, ensure_ascii=False).encode("utf-8"))
 
 
@@ -44,12 +60,36 @@ def read_ap_groups(
     records: Iterable[tuple[str, str, str]] = (),
 ) -> tuple[AcApGroupSnapshotDTO, tuple[WlanApGroup, ...]]:
     value = _read(_path(paths, site, ac_id))
-    groups = ()
+    collections: list[tuple[WlanApGroup, ...]] = []
+    parse_error = False
     if value.get("output"):
         try:
-            groups = parse_wlan_ap_groups(value["output"])
+            collections.append(parse_wlan_ap_groups(value["output"]))
         except (TypeError, ValueError):
-            return AcApGroupSnapshotDTO(status="FAILED", message="分组快照无法解析"), ()
+            parse_error = True
+    if value.get("inventory_output"):
+        try:
+            collections.append(parse_wlan_ap_group_table(value["inventory_output"]))
+        except (TypeError, ValueError):
+            parse_error = True
+    if value.get("model_output"):
+        try:
+            collections.append(tuple(
+                WlanApGroup(
+                    name=item.name,
+                    description=None,
+                    models=(),
+                    members=tuple(ApGroupMember(name=name) for name in item.created_ap_names) or None,
+                    created_ap_names=item.created_ap_names,
+                    not_created_ap_names=item.not_created_ap_names,
+                )
+                for item in parse_wlan_ap_models(value["model_output"])
+            ))
+        except (TypeError, ValueError):
+            parse_error = True
+    groups = merge_wlan_ap_groups(*collections)
+    if not groups and parse_error and value.get("output"):
+        return AcApGroupSnapshotDTO(status="FAILED", message="分组快照无法解析"), ()
     by_mac, by_name, names = _membership_index(records)
     return AcApGroupSnapshotDTO(
         status=value.get("status", "UNAVAILABLE"),
@@ -59,6 +99,8 @@ def read_ap_groups(
         groups=[AcApGroupDTO(
             name=item.name, description=item.description, models=list(item.models),
             member_count=None if item.members is None else len(item.members),
+            created_ap_names=list(item.created_ap_names),
+            not_created_ap_names=list(item.not_created_ap_names),
             members=[
                 AcApGroupMemberDTO(
                     label=names.get(ap_id or "") or member.name or member.mac or "",

@@ -1058,6 +1058,12 @@ def is_trackside_layer2_interface(interface: dict[str, object | None]) -> bool:
 
 
 def is_trackside_ap_interface(device: Device, interface: dict[str, object | None], active_plan: dict | None = None) -> tuple[bool, str]:
+    scope = interface.get("engineering_scope")
+    if isinstance(scope, Mapping):
+        if scope.get("collect_enabled") is False:
+            return False, "engineering_collect_excluded"
+        if str(scope.get("debugging_status") or "").casefold() == "excluded":
+            return False, "engineering_debugging_excluded"
     if not is_trackside_layer2_interface(interface):
         return False, "none"
     by_description = description_contains_ap(interface.get("description"))

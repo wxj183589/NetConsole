@@ -71,6 +71,7 @@ const selectedDeviceRows = ref<Record<string, DeviceListItem>>({})
 let restoringSelection = false
 const maintenanceVisible = ref(false)
 const maintenanceMode = ref<'single' | 'batch'>('single')
+const maintenanceGroup = ref<'basic' | 'engineering'>('basic')
 const sharedLayoutKey = 'device-management.layout:v1' as const
 const storedLayout = readUiPreference<{ contextWidth?: number }>(sharedLayoutKey, {})
 const detailPanelWidth = storedLayout.contextWidth ?? 384
@@ -211,12 +212,28 @@ function clearArchiveSelection(): void {
 function openBatchMaintenance(): void {
   if (!selectedDeviceUuids.value.length) return
   maintenanceMode.value = 'batch'
+  maintenanceGroup.value = 'basic'
+  maintenanceVisible.value = true
+}
+
+function openBatchEngineeringMaintenance(): void {
+  if (!selectedDeviceUuids.value.length) return
+  maintenanceMode.value = 'batch'
+  maintenanceGroup.value = 'engineering'
   maintenanceVisible.value = true
 }
 
 function openSingleMaintenance(): void {
   if (!selectedRow.value) return
   maintenanceMode.value = 'single'
+  maintenanceGroup.value = 'basic'
+  maintenanceVisible.value = true
+}
+
+function openSingleEngineeringMaintenance(): void {
+  if (!selectedRow.value) return
+  maintenanceMode.value = 'single'
+  maintenanceGroup.value = 'engineering'
   maintenanceVisible.value = true
 }
 
@@ -327,6 +344,7 @@ onBeforeUnmount(() => { loadVersion++; detailGeneration++; stopObservingDeviceIn
         <div v-if="selectedDeviceUuids.length" class="content-card archive-batch-bar" role="group" aria-label="设备档案批量操作">
           <strong>已选 {{ selectedDeviceUuids.length }} 台</strong>
           <el-button type="primary" plain :icon="Edit" :disabled="!isFeatureEnabled('capability.devices.write')" @click="openBatchMaintenance">批量设置</el-button>
+          <el-button plain :icon="Edit" :disabled="!isFeatureEnabled('capability.devices.write')" @click="openBatchEngineeringMaintenance">批量设置工程属性</el-button>
           <el-button link @click="clearArchiveSelection">清空选择</el-button>
           <small>跨分页选择会保留，仅修改批量表单中明确启用的字段</small>
         </div>
@@ -394,6 +412,7 @@ onBeforeUnmount(() => { loadVersion++; detailGeneration++; stopObservingDeviceIn
               </dl></section>
               <div class="archive-detail-actions">
                 <el-button :icon="Edit" :disabled="!isFeatureEnabled('capability.devices.write')" @click="openSingleMaintenance()">编辑基本资料</el-button>
+                <el-button :icon="Edit" :disabled="!isFeatureEnabled('capability.devices.write')" @click="openSingleEngineeringMaintenance()">编辑工程属性</el-button>
                 <el-button :icon="Connection" @click="openConsole">控制台</el-button>
                 <el-button type="primary" plain @click="openFullDetail">打开完整技术档案</el-button>
               </div>
@@ -402,7 +421,7 @@ onBeforeUnmount(() => { loadVersion++; detailGeneration++; stopObservingDeviceIn
         </ContextPanel>
       </div>
     </div>
-    <DeviceArchiveMaintenanceDialog v-model="maintenanceVisible" :mode="maintenanceMode" group="basic" basic-only :device="selectedRow"
+    <DeviceArchiveMaintenanceDialog v-model="maintenanceVisible" :mode="maintenanceMode" :group="maintenanceGroup" :basic-only="maintenanceGroup === 'basic'" :engineering-only="maintenanceGroup === 'engineering'" :device="selectedRow"
       :device-uuids="maintenanceMode === 'single' && selectedRow ? [selectedRow.device_uuid] : selectedDeviceUuids"
       :selected-devices="maintenanceMode === 'single' && selectedRow ? [selectedRow] : selectedDevices"
       :categories="categoryRows" :vendors="(result?.classification_catalog?.vendors ?? []).map(item => ({ value: item.value, label: item.label }))"

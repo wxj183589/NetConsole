@@ -38,10 +38,10 @@ const mocks = vi.hoisted(() => ({
   getActiveSite: vi.fn(),
   deviceQueryStore: {
     activateSite: vi.fn((_siteId?: string): DeviceManagementQueryState => ({
-      search: '', group: '', vendor: '', device_type: '', connection_status: '', project_phase: 'all', work_scope_status: 'included',
+      search: '', group: '', vendor: '', device_type: '', connection_status: '', project_phase: 'all', work_scope_status: 'included', debugging_status: 'all',
       group_values: [], vendor_values: [], device_category_values: [], device_subcategory_values: [],
       device_type_values: [], connection_status_values: [], project_phase_values: [],
-      work_scope_status_values: ['included'], sort_by: 'default',
+      work_scope_status_values: ['included'], debugging_status_values: [], sort_by: 'default',
       sort_order: 'asc', page: 1, page_size: 50,
     })),
     save: vi.fn(),
@@ -521,10 +521,10 @@ beforeEach(() => {
   window.sessionStorage.clear()
   mocks.getActiveSite.mockResolvedValue({ site_id: 'test-site', display_name: '测试局点' })
   mocks.deviceQueryStore.activateSite.mockImplementation(() => ({
-    search: '', group: '', vendor: '', device_type: '', connection_status: '', project_phase: 'all', work_scope_status: 'included',
+    search: '', group: '', vendor: '', device_type: '', connection_status: '', project_phase: 'all', work_scope_status: 'included', debugging_status: 'all',
     group_values: [], vendor_values: [], device_type_values: [],
     device_category_values: [], device_subcategory_values: [], connection_status_values: [],
-    project_phase_values: [], work_scope_status_values: ['included'], sort_by: 'default',
+    project_phase_values: [], work_scope_status_values: ['included'], debugging_status_values: [], sort_by: 'default',
     sort_order: 'asc', page: 1, page_size: 50,
   }))
   Object.defineProperty(navigator, 'clipboard', {
@@ -734,11 +734,11 @@ describe('DeviceManagementView mounted interactions', () => {
 
   it('restores classification filters from the newly active Site only', async () => {
     mocks.deviceQueryStore.activateSite.mockImplementation((siteId?: string): DeviceManagementQueryState => ({
-      search: '', group: '', vendor: '', device_type: '', connection_status: '', project_phase: 'all', work_scope_status: 'included',
+      search: '', group: '', vendor: '', device_type: '', connection_status: '', project_phase: 'all', work_scope_status: 'included', debugging_status: 'all',
       group_values: [], vendor_values: [], device_type_values: [],
       device_category_values: siteId === 'other-site' ? ['NETWORK'] : ['SERVER'],
       device_subcategory_values: siteId === 'other-site' ? ['SWITCH'] : ['H3C_SERVER'],
-      connection_status_values: [], project_phase_values: [], work_scope_status_values: ['included'],
+      connection_status_values: [], project_phase_values: [], work_scope_status_values: ['included'], debugging_status_values: [],
       sort_by: 'default', sort_order: 'asc', page: 1, page_size: 50,
     }))
     const wrapper = await renderView()

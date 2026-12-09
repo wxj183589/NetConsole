@@ -67,6 +67,7 @@ export interface DeviceClassificationCatalog {
 
 export type ProjectPhase = 'phase_1' | 'phase_2' | 'phase_3' | 'other' | 'unspecified'
 export type WorkScopeStatus = 'included' | 'excluded'
+export type DebuggingStatus = 'included' | 'excluded' | 'unspecified'
 
 export interface DeviceListItem {
   id: number
@@ -100,6 +101,7 @@ export interface DeviceListItem {
   remark: string
   project_phase: ProjectPhase
   work_scope_status: WorkScopeStatus
+  debugging_status: DebuggingStatus
   work_scope_reason: string
   work_scope_updated_at: string
   primary_address: string
@@ -288,6 +290,7 @@ export interface DeviceOverviewResponse {
   device_type: string | null
   project_phase?: ProjectPhase
   work_scope_status?: WorkScopeStatus
+  debugging_status?: DebuggingStatus
   work_scope_reason?: string | null
   work_scope_updated_at?: string | null
   station: string | null
@@ -374,6 +377,43 @@ export interface DeviceInterfaceRecord {
   mac_address: string | null
   vlan: string | null
   collected_at: string | null
+  engineering_scope: {
+    project_phase: string
+    debugging_status: 'included' | 'excluded' | 'unspecified'
+    collect_enabled: boolean
+    project_phase_source: 'inherited' | 'custom'
+    debugging_status_source: 'inherited' | 'custom'
+    collect_enabled_source: 'inherited' | 'custom'
+    reason: string
+    updated_by: string
+    updated_at: string
+  }
+  engineering_project_phase: string
+  engineering_debugging_status: 'included' | 'excluded' | 'unspecified'
+  engineering_collect_enabled: boolean
+  engineering_scope_source: 'inherited' | 'custom'
+}
+
+export interface DeviceInterfaceEngineeringScope {
+  device_uuid: string
+  interface_name: string
+  project_phase: string
+  debugging_status: 'included' | 'excluded' | 'unspecified'
+  collect_enabled: boolean
+  project_phase_source: 'inherited' | 'custom'
+  debugging_status_source: 'inherited' | 'custom'
+  collect_enabled_source: 'inherited' | 'custom'
+  reason: string
+  updated_by: string
+  updated_at: string
+}
+
+export interface DeviceInterfaceEngineeringOverride {
+  project_phase_override?: string | null
+  debugging_status_override?: 'included' | 'excluded' | 'unspecified' | null
+  collect_enabled_override?: boolean | null
+  reason?: string
+  updated_by?: string
 }
 
 export interface DeviceTransceiverRecord {
@@ -751,6 +791,7 @@ export type DeviceMaintenanceField =
   | 'remark'
   | 'project_phase'
   | 'work_scope_status'
+  | 'debugging_status'
   | 'work_scope_reason'
   | 'line_uid'
   | 'station_uid'
@@ -810,6 +851,7 @@ export interface DeviceMaintenancePreviewItem {
   primary_address: string
   project_phase: ProjectPhase
   work_scope_status: WorkScopeStatus
+  debugging_status?: DebuggingStatus
   changes: DeviceMaintenanceChange[]
   status: 'pending' | 'skipped' | 'invalid'
   message: string
@@ -898,6 +940,7 @@ export interface DeviceListQuery {
   connection_status_values?: string[]
   project_phase?: ProjectPhase | 'all'
   work_scope_status?: WorkScopeStatus | 'all'
+  debugging_status?: DebuggingStatus | 'all'
   group_values?: string[]
   vendor_values?: string[]
   device_type_values?: string[]
@@ -905,6 +948,7 @@ export interface DeviceListQuery {
   device_subcategory_values?: string[]
   project_phase_values?: string[]
   work_scope_status_values?: string[]
+  debugging_status_values?: string[]
   page?: number
   page_size?: number
   sort_by?: DeviceListSortField
@@ -920,6 +964,7 @@ export interface DeviceManagementQueryState {
   connection_status_values: string[]
   project_phase: ProjectPhase | 'all'
   work_scope_status: WorkScopeStatus | 'all'
+  debugging_status: DebuggingStatus | 'all'
   group_values: string[]
   vendor_values: string[]
   device_type_values: string[]
@@ -927,6 +972,7 @@ export interface DeviceManagementQueryState {
   device_subcategory_values: string[]
   project_phase_values: string[]
   work_scope_status_values: string[]
+  debugging_status_values: string[]
   sort_by: DeviceListSortField
   sort_order: 'asc' | 'desc'
   page: number
@@ -937,6 +983,7 @@ export interface DeviceClassificationUpdateRequest {
   device_uuids: string[]
   project_phase?: ProjectPhase
   work_scope_status?: WorkScopeStatus
+  debugging_status?: DebuggingStatus
   device_vendor?: string
   device_category?: string
   device_subcategory?: string

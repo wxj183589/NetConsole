@@ -21,6 +21,7 @@ import type {
   DeviceMaintenancePreview,
   ProjectPhase,
   WorkScopeStatus,
+  DebuggingStatus,
 } from '../../types/deviceManagement'
 
 type EditGroup = 'basic' | 'engineering' | 'relationships'
@@ -31,7 +32,7 @@ const props = defineProps<{
   group: EditGroup
   device?: DeviceListItem | null
   deviceUuids: string[]
-  selectedDevices: Array<{ device_uuid: string; name: string; primary_address?: string; project_phase?: ProjectPhase | null; work_scope_status?: WorkScopeStatus | null; device_role?: string; device_type?: string | null }>
+  selectedDevices: Array<{ device_uuid: string; name: string; primary_address?: string; project_phase?: ProjectPhase | null; work_scope_status?: WorkScopeStatus | null; debugging_status?: DebuggingStatus | null; device_role?: string; device_type?: string | null }>
   basicOnly?: boolean
   engineeringOnly?: boolean
   categories: Array<{ code: string; label: string; subcategories: Array<{ code: string; label: string }> }>
@@ -76,7 +77,7 @@ const selectedSummary = computed(() => props.selectedDevices.slice(0, 20))
 const failedCount = computed(() => result.value?.items.filter(item => item.status === 'failed').length ?? 0)
 
 const basicFields: DeviceMaintenanceField[] = ['device_vendor', 'device_category', 'device_subcategory', 'login_protocol', 'remark']
-const engineeringFields: DeviceMaintenanceField[] = ['project_phase', 'work_scope_status', 'work_scope_reason', 'location']
+const engineeringFields: DeviceMaintenanceField[] = ['project_phase', 'debugging_status', 'work_scope_status', 'work_scope_reason', 'location']
 const relationshipFields: DeviceMaintenanceField[] = ['line_uid', 'station_uid', 'section_uid', 'engineering_node_uid', 'construction_project_uid', 'service_station_uids']
 const batchFields = [...engineeringFields, ...relationshipFields, ...basicFields]
 
@@ -112,7 +113,7 @@ async function initialise(): Promise<void> {
     } else {
       options.value = await optionRequest
       profile.value = {
-        project_phase: 'unspecified', work_scope_status: 'included', work_scope_reason: '', location: '',
+        project_phase: 'unspecified', work_scope_status: 'included', debugging_status: 'included', work_scope_reason: '', location: '',
         device_vendor: '', device_category: '', device_subcategory: '', login_protocol: 'SSH', remark: '',
         line_uid: '', station_uid: '', section_uid: '', engineering_node_uid: '', construction_project_uid: '', service_station_uids: [],
       }
@@ -255,7 +256,7 @@ function fieldLabel(field: string): string {
     name: '设备名称', system_name: '系统名称', primary_address: '管理 IP', backup_address: '备用地址',
     mac_address: 'MAC 地址', serial_number: '序列号', device_vendor: '厂商', device_category: '设备大类',
     device_subcategory: '设备子类', device_model: '设备型号', login_protocol: '登录协议', remark: '备注',
-    project_phase: '建设阶段', work_scope_status: '参与收集', work_scope_reason: '不参与原因', location: '安装位置',
+    project_phase: '建设阶段', work_scope_status: '参与收集', debugging_status: '参与调试', work_scope_reason: '不参与原因', location: '安装位置',
     line_uid: '所属线路', station_uid: '所属站点', section_uid: '所属区间', engineering_node_uid: '工程节点',
     construction_project_uid: '建设项目', service_station_uids: '工程服务站点',
   } as Record<string, string>)[field] || field
@@ -275,7 +276,7 @@ function displayValue(value: unknown): string {
         <div v-if="mode === 'batch'" class="selection-summary">
           <strong>已选择 {{ deviceUuids.length }} 台设备</strong>
           <span v-for="device in selectedSummary" :key="device.device_uuid">
-            {{ device.name }} · {{ device.primary_address || '—' }} <template v-if="!basicOnly">· {{ phaseOptions.find(item => item.value === device.project_phase)?.label || '未指定' }} · {{ device.work_scope_status === 'excluded' ? '不参与收集' : device.work_scope_status === 'included' ? '参与收集' : '—' }}</template>
+            {{ device.name }} · {{ device.primary_address || '—' }} <template v-if="!basicOnly">· {{ phaseOptions.find(item => item.value === device.project_phase)?.label || '未指定' }} · {{ device.debugging_status === 'excluded' ? '不参与调试' : device.debugging_status === 'included' ? '参与调试' : '未指定' }} · {{ device.work_scope_status === 'excluded' ? '不参与收集' : device.work_scope_status === 'included' ? '参与收集' : '—' }}</template>
           </span>
           <small v-if="deviceUuids.length > selectedSummary.length">另有 {{ deviceUuids.length - selectedSummary.length }} 台跨页选择设备</small>
         </div>
@@ -326,6 +327,9 @@ function displayValue(value: unknown): string {
               </el-select>
               <el-select v-else-if="field === 'work_scope_status'" v-model="profile[field]" :disabled="!isFieldWritable(field) || (mode === 'batch' && !enabled[field])">
                 <el-option v-for="item in participationOptions" :key="item.value" :label="item.label" :value="item.value" />
+              </el-select>
+              <el-select v-else-if="field === 'debugging_status'" v-model="profile[field]" :disabled="!isFieldWritable(field) || (mode === 'batch' && !enabled[field])">
+                <el-option label="参与调试" value="included" /><el-option label="不参与调试" value="excluded" /><el-option label="未指定" value="unspecified" />
               </el-select>
               <el-input v-else v-model="profile[field]" :disabled="!isFieldWritable(field) || (mode === 'batch' && !enabled[field])" />
             </el-form-item>

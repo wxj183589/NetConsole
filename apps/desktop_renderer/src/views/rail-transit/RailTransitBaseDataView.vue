@@ -170,13 +170,13 @@ const subPageEditContexts = reactive<Record<EditableSubPage, SubPageEditContext>
 const draftLoadPromises: Partial<Record<EditableSubPage, Promise<void>>> = {}
 const editApPage = ref(1)
 const editApPageSize = ref(50)
-const allowedTabs = new Set(['overview', 'stations', 'trackside-ap', 'trackside-ap-planning', 'quality', 'import-preview', 'import-audit'])
+const allowedTabs = new Set(['overview', 'stations', 'trackside-ap', 'trackside-ap-planning'])
 const activeTab = computed({
   get: () => allowedTabs.has(String(route.query.tab || '')) ? String(route.query.tab) : 'overview',
   set: (value: string) => { void router.replace({ query: { ...route.query, tab: value } }) },
 })
 const contextCanFilter = computed(() => Boolean(props.contextNodeName) && (
-  activeTab.value === 'trackside-ap' || activeTab.value === 'quality'
+  activeTab.value === 'trackside-ap'
 ))
 
 function openOrganization(nodeUid = props.contextNodeUid): void {
@@ -197,9 +197,6 @@ function applyOrganizationContextFilter(): void {
     if (props.contextNodeKind === 'section') store.apFilters.section = label
     else store.apFilters.station = label
     store.applyApFilters()
-  } else if (activeTab.value === 'quality') {
-    store.issueFilters.query = label
-    store.applyIssueFilters()
   }
 }
 function editScopeForTab(tab: string): EditableSubPage | null {
@@ -707,7 +704,6 @@ watch(stationRows, async (rows) => {
   }
 })
 onMounted(() => {
-  document.addEventListener('visibilitychange', handleVisibility)
   window.addEventListener('beforeunload', beforeUnload)
   window.addEventListener(BEFORE_SITE_SWITCH_EVENT, handleBeforeSiteSwitch)
   void initializeEditing()
@@ -718,20 +714,13 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
-  document.removeEventListener('visibilitychange', handleVisibility)
   window.removeEventListener('beforeunload', beforeUnload)
   window.removeEventListener(BEFORE_SITE_SWITCH_EVENT, handleBeforeSiteSwitch)
-  store.stopPolling()
 })
 onBeforeRouteLeave(async () => {
   if (anySaving.value) return false
   return !anyDirty.value || resolveDirtyBeforeLeaving()
 })
-
-function handleVisibility(): void {
-  if (document.hidden) store.stopPolling()
-  else store.startPolling()
-}
 
 function beforeUnload(event: BeforeUnloadEvent): void {
   if (!anyDirty.value) return
@@ -762,15 +751,24 @@ async function initializeEditing(): Promise<void> {
     for (const scope of editableSubPages) {
       resetDraftContext(scope, session.can_write, session.write_denial_reason)
     }
-    store.startPolling()
+    await refreshActiveTabData()
   } catch (cause) {
     for (const scope of editableSubPages) {
       resetDraftContext(scope, false, '无法建立可靠服务器快照')
     }
-    store.startPolling()
+    await refreshActiveTabData()
     ElMessage.error(message(cause, '基础资料编辑会话加载失败'))
   }
 }
+
+async function refreshActiveTabData(): Promise<void> {
+  if (activeTab.value === 'overview') await store.refreshSummary()
+  else if (activeTab.value === 'stations') await store.refreshStationBaseData()
+  else if (activeTab.value === 'trackside-ap') await store.refreshTracksideApBaseData()
+  else if (activeTab.value === 'trackside-ap-planning') await store.refreshTracksideApPlanningData()
+}
+
+watch(activeTab, () => { void refreshActiveTabData() }, { immediate: true })
 
 function pageIsDirty(scope: EditableSubPage): boolean {
   const context = subPageEditContexts[scope]
@@ -3433,7 +3431,7 @@ function sectionSourceLabel(row: Section): string {
           </el-tabs>
         </el-tab-pane>
 
-        <el-tab-pane label="轨旁 AP" name="trackside-ap" lazy>
+        <el-tab-pane label="静态轨旁 AP 拓扑关系" name="trackside-ap" lazy>
           <SubPageEditToolbar
             :state="subPageEditContexts.trackside_ap.state"
             :dirty="pageIsDirty('trackside_ap')"
@@ -3521,7 +3519,7 @@ function sectionSourceLabel(row: Section): string {
           />
         </el-tab-pane>
 
-        <el-tab-pane label="数据质量问题" name="quality" lazy>
+        <el-tab-pane v-if="false" label="数据质量问题" name="quality" lazy>
           <div class="filter-bar">
             <el-input v-model="store.issueFilters.query" clearable placeholder="实体 / 错误码 / 说明" @keyup.enter="store.applyIssueFilters" />
             <NcMultiValueFilter v-model="store.issueFilters.blocking_values" :options="['true', 'false']" :labels="{ true: '只看阻断问题', false: '排除阻断问题' }" placeholder="全部阻断状态" />
@@ -3538,7 +3536,7 @@ function sectionSourceLabel(row: Section): string {
           <el-pagination background layout="total, prev, pager, next" :total="store.issueGroupTotal" :current-page="store.issueFilters.page" :page-size="store.issueFilters.page_size" @current-change="store.setIssuePage" />
         </el-tab-pane>
 
-        <el-tab-pane label="导入预览" name="import-preview" lazy>
+        <el-tab-pane v-if="activeTab === 'import-preview'" label="导入预览" name="import-preview" lazy>
           <el-alert title="逐行校验并导入有效数据" description="支持 XLSX、CSV、JSON；冲突和无效行会跳过，未匹配 FIT-AP 仅提示且不影响基础资料导入。" type="info" :closable="false" show-icon />
           <div class="preview-toolbar">
              <label v-if="editing" class="file-picker"><el-icon><UploadFilled /></el-icon><span>{{ store.selectedFileName || '选择预览文件' }}</span><input type="file" accept=".xlsx,.csv,.json" @change="handleFile" /></label>
@@ -3595,7 +3593,7 @@ function sectionSourceLabel(row: Section): string {
           </NcDataTable>
         </el-tab-pane>
 
-        <el-tab-pane label="导入审计" name="import-audit" lazy>
+        <el-tab-pane v-if="false" label="导入审计" name="import-audit" lazy>
           <el-alert title="审计记录只保存文件摘要、字段差异和操作结果，不保存上传原文件。" type="info" :closable="false" show-icon />
           <NcDataTable table-id="rail-base-import-operations" route-key="/rail-transit/base-data" :data="store.importOperations" :columns="operationColumns" class="operation-table" empty-text="暂无导入操作">
             <template #cell-actions="{ row }">

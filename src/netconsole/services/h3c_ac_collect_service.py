@@ -29,7 +29,14 @@ from netconsole.parsers.h3c.ac.wlan_ap_connection_record_parser import (
     parse_wlan_ap_connection_records,
 )
 from netconsole.parsers.h3c.ac.wlan_ap_lldp_parser import parse_wlan_ap_lldp
-from netconsole.parsers.h3c.ac.wlan_ap_group_parser import parse_wlan_ap_groups
+from netconsole.parsers.h3c.ac.wlan_ap_group_parser import (
+    ApGroupMember,
+    WlanApGroup,
+    merge_wlan_ap_groups,
+    parse_wlan_ap_group_table,
+    parse_wlan_ap_groups,
+    parse_wlan_ap_models,
+)
 from netconsole.services.ac.ap_group_snapshot import save_ap_group_attempt
 from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list, parse_wlan_ap_summary
 from netconsole.parsers.h3c.ac.wlan_ap_radio_parser import parse_wlan_ap_radios
@@ -94,6 +101,7 @@ FIT_AP_RESOURCE_OPTIONAL_COMMANDS = (
     "display wlan ap all lldp",
     "display wlan ap-group",
 )
+FIT_AP_RESOURCE_V5_OPTIONAL_COMMANDS = ("display wlan ap-model",)
 FIT_AP_RESOURCE_COMMANDS = FIT_AP_RESOURCE_REQUIRED_COMMANDS
 
 AC_OVERVIEW_COMMANDS = (
@@ -211,6 +219,18 @@ class AcResourceCollectResult:
     duplicate_ap_entity_created: int = 0
     fit_ap_snapshot_status: str = "NOT_COLLECTED"
     warnings: tuple[str, ...] = ()
+    status: str = ""
+
+    def __post_init__(self) -> None:
+        status = str(self.status or "").strip().upper()
+        if status not in {"SUCCESS", "PARTIAL", "FAILED"}:
+            if not self.success:
+                status = "FAILED"
+            elif any(not result.success for result in self.command_results):
+                status = "PARTIAL"
+            else:
+                status = "SUCCESS"
+        object.__setattr__(self, "status", status)
 
 
 @dataclass(frozen=True)
@@ -277,7 +297,7 @@ def collect_h3c_ac_resources(
         should_cancel=should_cancel,
     )
     return AcResourceCollectResult(
-        success=resource_result.success and info_result.success,
+        success=resource_result.success,
         ac_device_uuid=resource_result.ac_device_uuid,
         collect_run_uuid=resource_result.collect_run_uuid,
         raw_log_path=resource_result.raw_log_path,
@@ -287,7 +307,7 @@ def collect_h3c_ac_resources(
         https_port_collected=info_result.https_port_collected,
         https_port_persisted=info_result.https_port_persisted,
         https_port_error=info_result.https_port_error,
-        error_message=info_result.error_message or resource_result.error_message,
+        error_message=resource_result.error_message or info_result.error_message,
         command_results=[*resource_result.command_results, *info_result.command_results],
         unauthenticated_updated=resource_result.unauthenticated_updated,
         unauthenticated_rows_updated=resource_result.unauthenticated_rows_updated,
@@ -306,6 +326,13 @@ def collect_h3c_ac_resources(
         duplicate_ap_entity_created=resource_result.duplicate_ap_entity_created,
         fit_ap_snapshot_status=resource_result.fit_ap_snapshot_status,
         warnings=tuple((*resource_result.warnings, *info_result.warnings)),
+        status=(
+            "FAILED"
+            if not resource_result.success
+            else "SUCCESS"
+            if resource_result.status == "SUCCESS" and info_result.status == "SUCCESS"
+            else "PARTIAL"
+        ),
     )
 
 
@@ -357,14 +384,24 @@ def collect_h3c_fit_ap_resources(
     group_attempt_finished = False
 
     def record_group_attempt(
-        status: str, message: str, output: str | None,
+        status: str,
+        message: str,
+        output: str | None,
+        *,
+        inventory_output: str | None = None,
+        model_output: str | None = None,
     ) -> None:
         nonlocal group_attempt_finished
         group_attempt_finished = True
         try:
             save_ap_group_attempt(
                 paths, site_name, str(ac_device.device_uuid),
-                group_attempt_started_at, status, message, output,
+                group_attempt_started_at,
+                status,
+                message,
+                output,
+                inventory_output=inventory_output,
+                model_output=model_output,
             )
         except OSError as exc:
             progress(f"AP Group FAILED：无法保存分组快照（{exc}）")
@@ -413,6 +450,7 @@ def collect_h3c_fit_ap_resources(
             if not _is_safe_ap_name(target_name):
                 raise RuntimeError("FIT-AP 名称不符合受控命令规则")
             commands = profile.fit_ap_verbose_commands(target_name)
+            _append_unsupported_capability_results(profile, command_results)
             command_results, outputs = _execute_h3c_ac_command_list(
                 ac_device,
                 collect_run_uuid,
@@ -491,10 +529,16 @@ def collect_h3c_fit_ap_resources(
                 None,
                 command_results,
             )
+        resource_commands = (
+            profile.fit_ap_detail_commands
+            if deep_refresh
+            else profile.fit_ap_resource_commands
+        )
+        _append_unsupported_capability_results(profile, command_results)
         command_results, outputs = _execute_h3c_ac_command_list(
             ac_device,
             collect_run_uuid,
-            profile.fit_ap_detail_commands if deep_refresh else profile.fit_ap_resource_commands,
+            resource_commands,
             "ac_fit_ap_detail_collect" if deep_refresh else "ac_fit_ap_resource_collect",
             progress,
             should_cancel,
@@ -516,7 +560,13 @@ def collect_h3c_fit_ap_resources(
         if not deep_refresh:
             group_status, group_message, group_output = _ap_group_collection_result(command_results)
             progress(f"AP Group {group_status}：{group_message}")
-            record_group_attempt(group_status, group_message, group_output)
+            record_group_attempt(
+                group_status,
+                group_message,
+                group_output,
+                inventory_output=outputs.get("display wlan ap all"),
+                model_output=outputs.get("display wlan ap-model"),
+            )
         connection_result = next(
             (
                 result
@@ -834,8 +884,21 @@ def collect_h3c_fit_ap_resources(
     except Exception as exc:
         message = sanitize_sensitive_text(str(exc), ac_device)
         if not deep_refresh and not group_attempt_finished:
-            if any(row.command == "display wlan ap-group" for row in command_results):
-                record_group_attempt(*_ap_group_collection_result(command_results))
+            if any(row.command in {"display wlan ap-group", "display wlan ap-model"} for row in command_results):
+                group_status, group_message, group_output = _ap_group_collection_result(command_results)
+                record_group_attempt(
+                    group_status,
+                    group_message,
+                    group_output,
+                    inventory_output=next(
+                        (row.output for row in command_results if row.command == "display wlan ap all" and row.success),
+                        None,
+                    ),
+                    model_output=next(
+                        (row.output for row in command_results if row.command == "display wlan ap-model" and row.success),
+                        None,
+                    ),
+                )
             else:
                 record_group_attempt("FAILED", message, None)
         _write_raw_files(
@@ -915,6 +978,7 @@ def collect_h3c_fit_ap_verbose(
         outputs_by_ap: dict[str, str] = {}
         if not selected_ids:
             commands = profile.fit_ap_verbose_all_commands
+            _append_unsupported_capability_results(profile, command_results)
             command_results, outputs = _execute_h3c_ac_command_list(
                 ac_device,
                 collect_run_uuid,
@@ -954,6 +1018,7 @@ def collect_h3c_fit_ap_verbose(
                         command_results.append(CommandResult(command=f"display wlan ap name {ap_name} verbose", success=False, error_message="AP 名称不符合受控命令规则"))
                         continue
                     command = profile.fit_ap_verbose_commands(ap_name)[-1]
+                    _append_unsupported_capability_results(profile, command_results)
                     command_guard.validate_command_list((command,), "ac_fit_ap_verbose_selected_collect")
                     progress(f"正在获取 {ap_name} 详细信息...")
                     result = _run_command(connection, command, ac_device, collect_run_uuid, read_timeout=180, context="ac_fit_ap_verbose_selected_collect", preserve_echo=True)
@@ -1081,6 +1146,7 @@ def collect_h3c_ac_info(
             for command in profile.ac_info_commands
             if command != H3C_VERSION_PROBE_COMMAND
         )
+        _append_unsupported_capability_results(profile, command_results)
         command_results, outputs = _execute_h3c_ac_command_list(
             ac_device,
             collect_run_uuid,
@@ -1091,6 +1157,7 @@ def collect_h3c_ac_info(
             paths=paths,
             site_id=site_name,
             initial_outputs={H3C_VERSION_PROBE_COMMAND: version_probe.output},
+            result_sink=command_results,
         )
         _write_raw_files(raw_log_file, commands_file, ac_device, collect_run_uuid, command_results)
         progress("正在解析AC信息...")
@@ -1118,6 +1185,7 @@ def collect_h3c_ac_info(
             persistence.error_message,
             error_message or None,
             command_results,
+            warnings=_unsupported_capability_warnings(command_results),
         )
     except CollectionCancelled:
         message = "用户已取消更新"
@@ -2790,7 +2858,7 @@ def _run_command(
         return CommandResult(command=command, success=False, error_message=reason)
     _safe_log_info("COMMAND_ALLOWED", _detail(device, collect_run_uuid, command=command))
     try:
-        if command == "display wlan ap-group" and isinstance(getattr(connection, "channel", None), (SSHChannel, TelnetChannel)):
+        if command in {"display wlan ap-group", "display wlan ap-model"} and isinstance(getattr(connection, "channel", None), (SSHChannel, TelnetChannel)):
             # Netmiko decodes each channel chunk with errors=ignore. Carry bytes
             # losslessly through its paging reader and decode the complete report.
             channel = connection.channel
@@ -2820,7 +2888,7 @@ def _run_command(
         message = sanitize_sensitive_text(str(exc), device)
         return CommandResult(command=command, success=False, error_message=message)
     output_text = str(output or "")
-    if (detect_cli_failures or command == "display wlan ap-group") and _contains_cli_failure(output_text):
+    if (detect_cli_failures or command in {"display wlan ap-group", "display wlan ap-model"}) and _contains_cli_failure(output_text):
         return CommandResult(command=command, success=False, output=output_text, error_message=_cli_failure_summary(output_text))
     return CommandResult(command=command, success=True, output=output_text)
 
@@ -2886,6 +2954,7 @@ def _write_raw_files(
             [
                 f"===== COMMAND: {result.command} =====",
                 f"Success: {result.success}",
+                f"Status: {result.status}",
                 f"Error: {result.error_message or ''}",
                 result.output or "",
                 "",
@@ -2896,7 +2965,7 @@ def _write_raw_files(
     raw_log_file.write_text("\n".join(lines), encoding="utf-8")
     with commands_file.open("w", encoding="utf-8") as file:
         for result in command_results:
-            file.write(json.dumps({"command": result.command, "success": result.success, "error_message": result.error_message}, ensure_ascii=False) + "\n")
+            file.write(json.dumps({"command": result.command, "success": result.success, "status": result.status, "error_message": result.error_message}, ensure_ascii=False) + "\n")
 
 
 def _persist_raw_logs() -> bool:
@@ -2909,32 +2978,109 @@ def _raise_if_cancelled(should_cancel: CancelCheck) -> None:
 
 
 def _command_error_summary(command_results: list[CommandResult]) -> str:
-    return "; ".join(f"{item.command}: {item.error_message}" for item in command_results if not item.success)
+    return "; ".join(
+        f"{item.command}: {item.error_message}"
+        for item in command_results
+        if item.status == "FAILED"
+    )
+
+
+def _unsupported_capability_warnings(
+    command_results: list[CommandResult],
+) -> tuple[str, ...]:
+    return tuple(
+        f"{result.selector or result.command}: UNSUPPORTED，已跳过（{result.error_message or '未注册能力'}）"
+        for result in command_results
+        if result.status == "UNSUPPORTED"
+    )
 
 
 def _optional_wlan_warnings(command_results: list[CommandResult]) -> tuple[str, ...]:
-    return tuple(
-        f"H3C Comware AC：{result.command} 能力当前设备不支持或不可用，已跳过"
-        for result in command_results
-        if result.command in FIT_AP_RESOURCE_OPTIONAL_COMMANDS and not result.success
+    return (
+        *_unsupported_capability_warnings(command_results),
+        *tuple(
+            f"H3C Comware AC：{result.command} 能力当前设备不支持或不可用，已跳过"
+            for result in command_results
+            if result.command in (*FIT_AP_RESOURCE_OPTIONAL_COMMANDS, *FIT_AP_RESOURCE_V5_OPTIONAL_COMMANDS)
+            and not result.success
+        ),
     )
+
+
+def _append_unsupported_capability_results(
+    profile: H3cAcCommandProfile,
+    command_results: list[CommandResult],
+) -> None:
+    existing = {
+        str(result.selector or "")
+        for result in command_results
+        if result.status == "UNSUPPORTED"
+    }
+    for capability, reason in profile.unsupported_capabilities.items():
+        selector = f"capability.{capability}"
+        if selector in existing:
+            continue
+        command_results.append(
+            CommandResult(
+                command=f"capability={capability}",
+                success=False,
+                selector=selector,
+                error_message=reason,
+                status="UNSUPPORTED",
+            )
+        )
 
 
 def _ap_group_collection_result(
     command_results: list[CommandResult],
 ) -> tuple[str, str, str | None]:
-    result = next((row for row in command_results if row.command == "display wlan ap-group"), None)
-    if result is None:
-        return "UNAVAILABLE", "未执行命令", None
-    if not result.success:
-        return "FAILED", result.error_message or "命令执行失败", None
-    if not result.output.strip():
+    group_result = next((row for row in command_results if row.command == "display wlan ap-group"), None)
+    inventory_result = next((row for row in command_results if row.command == "display wlan ap all"), None)
+    model_result = next((row for row in command_results if row.command == "display wlan ap-model"), None)
+    parsed_group: tuple = ()
+    parsed_table: tuple = ()
+    parsed_model: tuple = ()
+    group_error = ""
+    group_parsed = False
+    if group_result is not None and group_result.success and group_result.output.strip():
+        try:
+            parsed_group = parse_wlan_ap_groups(group_result.output)
+            group_parsed = True
+        except ValueError as exc:
+            group_error = str(exc)
+    elif group_result is not None and not group_result.success:
+        group_error = group_result.error_message or "命令执行失败"
+    if inventory_result is not None and inventory_result.success and inventory_result.output.strip():
+        parsed_table = parse_wlan_ap_group_table(inventory_result.output)
+    if model_result is not None and model_result.success and model_result.output.strip():
+        try:
+            parsed_model = tuple(
+                WlanApGroup(
+                    name=item.name,
+                    description=None,
+                    models=(),
+                    members=tuple(ApGroupMember(name=name) for name in item.created_ap_names) or None,
+                    created_ap_names=item.created_ap_names,
+                    not_created_ap_names=item.not_created_ap_names,
+                )
+                for item in parse_wlan_ap_models(model_result.output)
+            )
+        except ValueError as exc:
+            if not parsed_group and not parsed_table:
+                group_error = str(exc)
+    groups = merge_wlan_ap_groups(parsed_group, parsed_table, parsed_model)
+    if groups:
+        if parsed_group:
+            return "SUCCESS", f"{len(groups)} 个分组", group_result.output if group_result else None
+        source = "AP model" if parsed_model else "AP 表"
+        return "PARTIAL", f"{len(groups)} 个分组（来自 {source}，分组详情命令不可用）", None
+    if group_result is None and model_result is None:
+        return "UNAVAILABLE", "未执行分组命令", None
+    if group_result is not None and group_result.success and not group_result.output.strip():
         return "UNAVAILABLE", "命令未返回分组信息", None
-    try:
-        groups = parse_wlan_ap_groups(result.output)
-    except ValueError as exc:
-        return "FAILED", str(exc), None
-    return ("SUCCESS" if groups else "EMPTY"), f"{len(groups)} 个分组", result.output
+    if group_parsed:
+        return "EMPTY", "命令确认没有 AP 分组", group_result.output if group_result else None
+    return "FAILED", group_error or "分组信息无法解析", None
 
 
 _SAFE_AP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")

@@ -15,8 +15,8 @@ ANSI_CONTROL_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))"
 )
 PAGER_PROMPT_RE = re.compile(
-    r"(?im)(?:\x08|\s)*(?:--+\s*More\s*--+|--More--|"
-    r"----\s*More\s*----|More)(?:\x08|\s)*"
+    r"(?im)(?:[\x08\x7f]|\s)*(?:--+\s*More\s*--+|--More--|"
+    r"----\s*More\s*----|More)(?:[\x08\x7f]|\s)*"
 )
 
 
@@ -159,7 +159,7 @@ def clean_interactive_device_text(
         value = PAGER_PROMPT_RE.sub("\n", value)
     chars: list[str] = []
     for char in value:
-        if char == "\b":
+        if char in {"\b", "\x7f"}:
             if chars:
                 chars.pop()
             continue

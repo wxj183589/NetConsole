@@ -253,13 +253,45 @@ def test_terminal_session_passes_interactive_input_and_records_history(
     )  # Real device output is retained.
     assert all(event.get("event_type") != "INPUT_REJECTED" for event in events)
     assert any(
-        event.get("event_type") == "INPUT" and event.get("data") == "system-view\r"
+        event.get("event_type") == "COMMAND" and event.get("data") == "system-view"
         for event in events
     )
+    assert not any(event.get("event_type") == "INPUT" for event in events)
     txt_path, _ = manager.export_path(session_id, "txt")
     assert "system-view" in txt_path.read_text(encoding="utf-8")
     assert "save" in txt_path.read_text(encoding="utf-8")
     assert transport.closed is True
+
+
+def test_terminal_recording_persists_only_edited_commands_for_bs_and_del(
+    tmp_path: Path, monkeypatch
+) -> None:
+    manager, device, transport = _manager_fixture(tmp_path, monkeypatch)
+    snapshot, _ticket = manager.create_session(str(device.device_uuid))
+    session_id = str(snapshot["session_id"])
+    _wait_until(lambda: manager.get_runtime(session_id).snapshot.state == "RUNNING")
+
+    manager.input(session_id, "display verx")
+    manager.input(session_id, "\x08")
+    manager.input(session_id, "sion\r")
+    manager.input(session_id, "display wlan ap")
+    manager.input(session_id, "\x7f" * len("display wlan ap"))
+    manager.input(session_id, "display version\r")
+    _wait_until(lambda: len(transport.writes) >= 6)
+
+    manager.close_session(session_id)
+    _wait_until(lambda: manager.get_runtime(session_id).snapshot.state == "CLOSED")
+    events = manager.recording_events(session_id, limit=2000)
+    commands = [item["data"] for item in events if item.get("event_type") == "COMMAND"]
+
+    assert commands == ["display version", "display version"]
+    assert not any(item.get("event_type") == "INPUT" for item in events)
+    assert all(
+        "\x08" not in str(item.get("data", ""))
+        and "\x7f" not in str(item.get("data", ""))
+        for item in events
+    )
+    manager.close()
 
 
 def test_terminal_session_replays_bounded_display_backlog_on_reattach(
@@ -341,12 +373,49 @@ def test_manual_session_log_has_independent_pause_resume_and_file(
     events = [
         json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()
     ]
-    recorded_inputs = [item["data"] for item in events if item["event_type"] == "INPUT"]
+    recorded_inputs = [item["data"] for item in events if item["event_type"] == "COMMAND"]
 
     assert filename == "commissioning.jsonl"
     assert stopped["manual_log_status"] == "COMPLETE"
-    assert recorded_inputs == ["display version\r", "save\r"]
+    assert recorded_inputs == ["display version", "save"]
+    assert not any(item["event_type"] == "INPUT" for item in events)
     assert manager.recording_events(session_id, limit=2000)
+    manager.close_session(session_id)
+
+
+def test_manual_session_log_projects_edits_to_submitted_commands_only(
+    tmp_path: Path, monkeypatch
+) -> None:
+    manager, device, transport = _manager_fixture(tmp_path, monkeypatch)
+    snapshot, _ticket = manager.create_session(str(device.device_uuid))
+    session_id = str(snapshot["session_id"])
+    _wait_until(lambda: manager.get_runtime(session_id).snapshot.state == "RUNNING")
+
+    started = manager.start_manual_log(session_id, filename="editing", log_format="jsonl")
+    log_id = str(started["manual_log_id"])
+    manager.input(session_id, "display wlan xxx")
+    manager.input(session_id, "\x7f\x7f\x7f")
+    manager.input(session_id, "ap\r")
+    manager.input(session_id, "display verx")
+    manager.input(session_id, "\x08")
+    manager.input(session_id, "sion\r")
+    _wait_until(lambda: len(transport.writes) >= 6)
+    manager.get_runtime(session_id).manual_log.append("OUTPUT", data="---- More ----")
+    manager.get_runtime(session_id).manual_log.append(
+        "OUTPUT", data="\r        \r<TELNET>\r\n"
+    )
+    manager.stop_manual_log(session_id)
+
+    log_path, _filename = manager.manual_log_export_path(session_id, log_id)
+    events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert [item["data"] for item in events if item["event_type"] == "COMMAND"] == [
+        "display wlan ap",
+        "display version",
+    ]
+    assert not any(item["event_type"] == "INPUT" for item in events)
+    serialized = log_path.read_text(encoding="utf-8")
+    assert "---- More ----" in serialized
+    assert "\x08" not in serialized and "\x7f" not in serialized
     manager.close_session(session_id)
 
 

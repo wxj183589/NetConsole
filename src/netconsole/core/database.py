@@ -465,6 +465,8 @@ CREATE TABLE IF NOT EXISTS devices (
         CHECK(project_phase IN ('phase_1', 'phase_2', 'phase_3', 'other', 'unspecified')),
     work_scope_status TEXT NOT NULL DEFAULT 'included'
         CHECK(work_scope_status IN ('included', 'excluded')),
+    debugging_status TEXT NOT NULL DEFAULT 'included'
+        CHECK(debugging_status IN ('included', 'excluded', 'unspecified')),
     work_scope_reason TEXT,
     work_scope_updated_at TEXT,
     work_scope_updated_by TEXT,
@@ -3289,6 +3291,10 @@ class Database:
             "work_scope_reason": "TEXT",
             "work_scope_updated_at": "TEXT",
             "work_scope_updated_by": "TEXT",
+            "debugging_status": (
+                "TEXT NOT NULL DEFAULT 'included' "
+                "CHECK(debugging_status IN ('included', 'excluded', 'unspecified'))"
+            ),
         }
         if self._device_engineering_retired(conn):
             device_classification_columns.pop("project_phase")
@@ -3332,6 +3338,14 @@ class Database:
         conn.execute(
             "UPDATE devices SET work_scope_status = 'included' "
             "WHERE work_scope_status IS NULL OR TRIM(work_scope_status) = ''"
+        )
+        conn.execute(
+            "UPDATE devices SET debugging_status = 'included' "
+            "WHERE debugging_status IS NULL OR TRIM(debugging_status) = ''"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_devices_debugging_status "
+            "ON devices(debugging_status)"
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_devices_work_scope_status "

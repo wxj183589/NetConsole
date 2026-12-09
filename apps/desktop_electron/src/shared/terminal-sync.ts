@@ -10,9 +10,13 @@ export function validateTerminalSyncRequest(value: unknown): TerminalSyncRequest
     && request.ids.every(id => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id))) {
     return { action: 'select', ids: [...new Set(request.ids as string[])] }
   }
-  if (request.action === 'input' && count === 3 && (request.kind === 'keys' || request.kind === 'paste')
-    && typeof request.data === 'string' && request.data.length > 0 && request.data.length <= 1_048_576) {
-    return { action: 'input', kind: request.kind, data: request.data }
+  if (request.action === 'input' && (count === 3 || count === 4) && (request.kind === 'keys' || request.kind === 'paste')
+    && typeof request.data === 'string' && request.data.length > 0 && request.data.length <= 1_048_576
+    && (request.inputKey === undefined || (request.kind === 'keys' && request.inputKey === 'Backspace'))) {
+    return {
+      action: 'input', kind: request.kind, data: request.data,
+      ...(request.inputKey === 'Backspace' ? { inputKey: request.inputKey } : {}),
+    }
   }
   throw new Error('终端同步请求无效')
 }

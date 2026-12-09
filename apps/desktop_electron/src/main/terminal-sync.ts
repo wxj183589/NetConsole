@@ -43,7 +43,7 @@ export class TerminalSync {
         throw new Error('独立终端同步请求无效')
       }
       if (request.action === 'input' && this.selected.includes(detached)) {
-        const event = { type: 'input' as const, kind: request.kind, data: request.data, origin: detached }
+        const event = { type: 'input' as const, kind: request.kind, data: request.data, ...(request.inputKey ? { inputKey: request.inputKey } : {}), origin: detached }
         this.options.sendOwner(event, this.selectionOwner)
         for (const id of this.selected) this.options.sendDetached(id, event)
         return []
@@ -69,7 +69,7 @@ export class TerminalSync {
       }
     }
     if (request.action === 'input' && sender === this.selectionOwner) {
-      for (const id of this.selected) this.options.sendDetached(id, { type: 'input', kind: request.kind, data: request.data })
+      for (const id of this.selected) this.options.sendDetached(id, { type: 'input', kind: request.kind, data: request.data, ...(request.inputKey ? { inputKey: request.inputKey } : {}) })
     }
     return this.targets()
   }

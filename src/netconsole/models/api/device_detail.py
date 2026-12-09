@@ -111,6 +111,7 @@ class DeviceOverviewDTO(ApiModel):
     device_type: str | None = None
     project_phase: str = "unspecified"
     work_scope_status: str = "included"
+    debugging_status: str = "included"
     work_scope_reason: str | None = None
     work_scope_updated_at: str | None = None
     station: str | None = None
@@ -151,6 +152,18 @@ class DeviceOverviewDTO(ApiModel):
     )
 
 
+class DeviceInterfaceEngineeringScopeDTO(ApiModel):
+    project_phase: str = "unspecified"
+    debugging_status: Literal["included", "excluded", "unspecified"] = "unspecified"
+    collect_enabled: bool = True
+    project_phase_source: Literal["inherited", "custom"] = "inherited"
+    debugging_status_source: Literal["inherited", "custom"] = "inherited"
+    collect_enabled_source: Literal["inherited", "custom"] = "inherited"
+    reason: str = ""
+    updated_by: str = ""
+    updated_at: str = ""
+
+
 class DeviceInterfaceDTO(ApiModel):
     name: str
     normalized_name: str
@@ -182,6 +195,13 @@ class DeviceInterfaceDTO(ApiModel):
     optical_status: str | None = None
     lldp_summary: str | None = None
     collected_at: str | None = None
+    engineering_scope: DeviceInterfaceEngineeringScopeDTO = Field(
+        default_factory=DeviceInterfaceEngineeringScopeDTO
+    )
+    engineering_project_phase: str = "unspecified"
+    engineering_debugging_status: Literal["included", "excluded", "unspecified"] = "unspecified"
+    engineering_collect_enabled: bool = True
+    engineering_scope_source: Literal["inherited", "custom"] = "inherited"
 
 
 class DeviceInterfacePageDTO(ApiModel):

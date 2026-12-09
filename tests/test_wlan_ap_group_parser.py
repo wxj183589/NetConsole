@@ -4,7 +4,12 @@ from types import SimpleNamespace
 
 from netconsole.parsers.h3c.ac.wlan_ap_group_parser import (
     ApGroupMember,
+    merge_wlan_ap_groups,
+    parse_wlan_ap_group_table,
     parse_wlan_ap_groups,
+    parse_wlan_ap_models,
+    WlanApGroup,
+    WlanApModelGroup,
 )
 from netconsole.models.device import Device
 from netconsole.services import netmiko_connection
@@ -154,3 +159,122 @@ def test_group_snapshot_isolation_and_stale_attempts(tmp_path):
     detail = query.get_ap_detail("demo", "ap-online")
     assert detail is not None
     assert detail.detail["ap_group_name"] == "default-group、shangxing"
+
+
+def test_group_parser_rejoins_v9_fixed_width_wraps_and_merges_repeated_reports():
+    report = """Total number of AP groups: 2
+AP group name      : default-group
+Description        : Not configured
+AP model           : WA7628XE
+APs                : 24.KXL-CRD-0
+                     4, 24.KXL-CRD-05
+
+AP group name      : xiaxing
+Description        : Not configured
+AP model           : WA7628XE
+AP grouping rules:
+  AP name          : 27.QZ-X-01, 27.QZ-X-0
+                     2
+  Serial ID        : Not configured
+APs                : 27.QZ-X-01 (A
+                     P name), 27.QZ-X-02 (AP name)
+"""
+
+    groups = parse_wlan_ap_groups(report + "\n<HZDT>display wlan ap\n" + report)
+
+    assert [group.name for group in groups] == ["default-group", "xiaxing"]
+    assert groups[0].members == (
+        ApGroupMember(name="24.KXL-CRD-04"),
+        ApGroupMember(name="24.KXL-CRD-05"),
+    )
+    assert groups[1].rules["ap name"] == ("27.QZ-X-01", "27.QZ-X-02")
+    assert groups[1].members == (
+        ApGroupMember(name="27.QZ-X-01"),
+        ApGroupMember(name="27.QZ-X-02"),
+    )
+
+
+def test_group_table_is_merged_without_duplicate_members():
+    table = """AP name APID State Model Serial ID Group name Online time Clients Mode IP address
+27.QZ-X-01 1 R/M WA7628XE SN-1 xiaxing 1:00 0 Fit 10.0.0.1
+27.QZ-X-02 2 R/M WA7628XE SN-2 xiaxing 1:00 0 Fit 10.0.0.2
+"""
+    from_group = (
+        WlanApGroup(
+            name="xiaxing",
+            description=None,
+            models=(),
+            members=(ApGroupMember(name="27.QZ-X-01"),),
+        ),
+    )
+
+    table_groups = parse_wlan_ap_group_table(table)
+    merged = merge_wlan_ap_groups(from_group, table_groups)
+
+    assert [member.name for member in merged[0].members or ()] == [
+        "27.QZ-X-01", "27.QZ-X-02",
+    ]
+    assert merged[0].models == ("WA7628XE",)
+
+
+def test_v5_ap_model_parser_reads_created_and_not_created_lists():
+    output = """AP Group Information
+AP-Group Name       :hzdt9yx
+Description         :None
+Created AP List     :la-y207,
+                     la-y208,
+                     la-y209
+Not Created AP List :None
+AP-Group Name       :hzdt9zx
+Created AP List     :None
+Not Created AP List :la-z207,
+                     la-z208
+"""
+
+    groups = parse_wlan_ap_models(output)
+
+    assert groups == (
+        WlanApModelGroup(
+            name="hzdt9yx",
+            created_ap_names=("la-y207", "la-y208", "la-y209"),
+            not_created_ap_names=(),
+        ),
+        WlanApModelGroup(
+            name="hzdt9zx",
+            created_ap_names=(),
+            not_created_ap_names=("la-z207", "la-z208"),
+        ),
+    )
+
+
+def test_group_snapshot_merges_inventory_and_v5_model_fallbacks(tmp_path):
+    paths, _, _ = build_ac_management_fixture(tmp_path)
+    model_output = """AP Group Information
+AP-Group Name       :hzdt9yx
+Description         :None
+Created AP List     :la-y207,
+                     la-y208
+Not Created AP List :None
+"""
+    inventory_output = """AP name APID State Model Serial ID Group name Online time Clients Mode IP address
+la-y207 1 R/M WA6624X SN-1 hzdt9yx 1:00 0 Fit 10.0.0.1
+"""
+
+    save_ap_group_attempt(
+        paths,
+        "demo",
+        "ac-1",
+        "2026-12-04T00:01:00Z",
+        "PARTIAL",
+        "display wlan ap-group unavailable",
+        None,
+        inventory_output=inventory_output,
+        model_output=model_output,
+    )
+
+    snapshot, _ = read_ap_groups(paths, "demo", "ac-1")
+
+    assert snapshot.status == "PARTIAL"
+    assert snapshot.groups[0].name == "hzdt9yx"
+    assert snapshot.groups[0].created_ap_names == ["la-y207", "la-y208"]
+    assert [member.label for member in snapshot.groups[0].members] == ["la-y207", "la-y208"]

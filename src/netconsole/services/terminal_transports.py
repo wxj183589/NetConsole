@@ -99,6 +99,7 @@ class TerminalTransport(Protocol):
     def connect(self, cols: int, rows: int) -> None: ...
     def read(self, maximum: int = 65536) -> str: ...
     def write(self, data: str) -> None: ...
+    def write_input(self, data: str, *, input_key: str = "") -> None: ...
     def resize(self, cols: int, rows: int) -> None: ...
     def close(self) -> None: ...
 
@@ -269,6 +270,11 @@ class SshInteractiveTransport:
             raise RuntimeError("SSH shell is not connected")
         self._channel.sendall(str(data).encode(self.encoding, errors="replace"))
 
+    def write_input(self, data: str, *, input_key: str = "") -> None:
+        # SSH keeps the existing PTY byte contract. The remote shell remains
+        # authoritative for line editing and echo, including its configured DEL.
+        self.write(data)
+
     def resize(self, cols: int, rows: int) -> None:
         if self._channel is not None:
             self._channel.resize_pty(width=int(cols), height=int(rows))
@@ -410,8 +416,16 @@ class TelnetInteractiveTransport:
                 self._auth_visible = ""
 
     def write(self, data: str) -> None:
+        self.write_input(data)
+
+    def write_input(self, data: str, *, input_key: str = "") -> None:
         if not data:
             return
+        # xterm sends DEL for the physical Backspace key. H3C Comware Telnet
+        # line editors accept BS consistently across V5/V7/V9, so both the
+        # browser's semantic Backspace and raw DEL are normalized at this
+        # protocol boundary. SSH is deliberately not passed through here.
+        data = str(data).replace("\x7f", "\x08")
         # xterm emits CR for Enter. Encode each logical newline once for Telnet,
         # including a CRLF pair split across consecutive input messages.
         previous_cr = self._previous_write_ended_with_cr
@@ -577,6 +591,9 @@ class SerialInteractiveTransport:
         return self._decoder.decode(data, final=False)
 
     def write(self, data: str) -> None:
+        self.write_input(data)
+
+    def write_input(self, data: str, *, input_key: str = "") -> None:
         options = self.options
         value = re.sub(
             r"\r\n|\r|\n",

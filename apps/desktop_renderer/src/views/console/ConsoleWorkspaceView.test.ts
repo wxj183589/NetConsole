@@ -65,6 +65,13 @@ describe('ConsoleWorkspaceView responsive toolbar', () => {
     expect(terminalPaneSource).toContain('清屏并清除回滚缓冲区')
   })
 
+  it('preserves physical Backspace intent through console sync and keeps tabs pale green', () => {
+    expect(terminalPaneSource).toContain('terminal.onKey')
+    expect(terminalPaneSource).toContain("input_key: inputKey")
+    expect(source).toContain('event.inputKey')
+    expect(source).toContain('color: #8fd69f')
+  })
+
   it('opens a registered device passed from device management exactly once', () => {
     expect(workspaceSource).toContain("query.device_uuid")
     expect(workspaceSource).toContain('openRequestedDevice(requestedDeviceUuid')

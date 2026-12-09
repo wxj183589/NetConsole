@@ -19,7 +19,13 @@ def device_engineering_read_source(conn: sqlite3.Connection) -> str:
     columns = [f'd."{column}"' for column in device_columns if column not in fields]
     for legacy, canonical in fields.items():
         fallback = f'd."{legacy}"' if legacy in device_columns else ("'unspecified'" if legacy == "project_phase" else "''")
-        columns.append(f"COALESCE(e.{canonical}, {fallback}) AS {legacy}")
+        # Construction phase is a device-owned attribute. The rail table keeps
+        # compatibility history, but a stale project row must not mask a direct
+        # device edit or make the device depend on a project relationship.
+        if legacy == "project_phase" and legacy in device_columns:
+            columns.append(f"{fallback} AS {legacy}")
+        else:
+            columns.append(f"COALESCE(e.{canonical}, {fallback}) AS {legacy}")
     return f"(SELECT {', '.join(columns)} FROM devices d LEFT JOIN rail_device_engineering e USING(device_uuid))"
 
 

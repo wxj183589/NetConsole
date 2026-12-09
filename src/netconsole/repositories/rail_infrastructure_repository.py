@@ -118,19 +118,27 @@ class RailInfrastructureRepository:
             if "devices" not in tables:
                 return facts
             columns = {row[1] for row in conn.execute("PRAGMA table_info(devices)")}
-            station_id = "d.station_id" if "station_id" in columns else "'' AS station_id"
+            engineering_source = device_engineering_read_source(conn)
+            source_has_engineering_projection = "rail_device_engineering" in tables
+            source_columns = columns | (
+                {"station_id", "station", "project_phase"}
+                if source_has_engineering_projection
+                else set()
+            )
+            station_id = "d.station_id" if "station_id" in source_columns else "'' AS station_id"
             fields = ", ".join([
                 _DEVICE_FIELDS,
                 "COALESCE(d.primary_address, '') AS primary_address" if "primary_address" in columns else "'' AS primary_address",
-                "d.project_phase" if "project_phase" in columns else "NULL AS project_phase",
+                "d.project_phase" if "project_phase" in source_columns else "NULL AS project_phase",
                 "d.work_scope_status" if "work_scope_status" in columns else "NULL AS work_scope_status",
+                "d.debugging_status" if "debugging_status" in columns else "'unspecified' AS debugging_status",
                 "COALESCE((SELECT f.model FROM device_facts f WHERE f.device_uuid=d.device_uuid), '') AS model"
                 if "device_facts" in tables and "model" in {row[1] for row in conn.execute("PRAGMA table_info(device_facts)")}
                 else "'' AS model",
             ])
             facts.devices = [
                 dict(row) for row in conn.execute(
-                    f"SELECT {fields}, {station_id} FROM {device_engineering_read_source(conn)} d ORDER BY d.name, d.device_uuid"
+                    f"SELECT {fields}, {station_id} FROM {engineering_source} d ORDER BY d.name, d.device_uuid"
                 )
             ]
             optional_tables = {
@@ -195,10 +203,10 @@ class RailInfrastructureRepository:
                     node["remark"] = str(settings.get("remark") or "")
             for row in conn.execute(
                 f"SELECT l.node_uid AS uid, {fields}, l.engineering_role AS role, l.section_uid "
-                "FROM rail_infra_device_link l JOIN devices d ON d.device_uuid = l.device_uuid "
+                f"FROM rail_infra_device_link l JOIN {engineering_source} d ON d.device_uuid = l.device_uuid "
                 "UNION ALL "
                 f"SELECT a.train_uid, {fields}, 'MR-' || a.position, NULL "
-                "FROM rail_infra_train_mr a JOIN devices d ON d.device_uuid = a.device_uuid "
+                f"FROM rail_infra_train_mr a JOIN {engineering_source} d ON d.device_uuid = a.device_uuid "
                 "WHERE a.active_to IS NULL ORDER BY role, name, device_uuid"
             ):
                 values = dict(row)
@@ -222,7 +230,7 @@ class RailInfrastructureRepository:
                 facts.projects[uid].append(InfrastructureProjectDTO(**values))
             section_rows = conn.execute(
                 f"SELECT s.section_uid, {fields}, s.engineering_role AS role "
-                "FROM rail_infra_device_section s JOIN devices d ON d.device_uuid=s.device_uuid"
+                f"FROM rail_infra_device_section s JOIN {engineering_source} d ON d.device_uuid=s.device_uuid"
             ) if "rail_infra_device_section" in tables else []
             for row in section_rows:
                 values = dict(row)
@@ -441,9 +449,10 @@ class RailInfrastructureRepository:
                 elif len(matches) == 1:
                     centers[kind.upper()] = matches[0]["node_uid"]
 
+            engineering_source = device_engineering_read_source(conn)
             rows = conn.execute(
                 f"SELECT {_DEVICE_FIELDS}, d.station_id, COALESCE(g.name, '') AS group_name "
-                "FROM devices d LEFT JOIN device_groups g ON g.id=d.group_id AND g.site_id=? "
+                f"FROM {engineering_source} d LEFT JOIN device_groups g ON g.id=d.group_id AND g.site_id=? "
                 "WHERE NOT EXISTS (SELECT 1 FROM rail_infra_device_link l WHERE l.device_uuid=d.device_uuid) "
                 "AND NOT EXISTS (SELECT 1 FROM rail_infra_train_mr m WHERE m.device_uuid=d.device_uuid AND m.active_to IS NULL)",
                 (site_id,),
@@ -523,7 +532,8 @@ class RailInfrastructureRepository:
                 "SELECT d.device_uuid, d.name, COALESCE(d.primary_address, '') AS address, "
                 f"{mac} AS mac, {serial} AS serial, "
                 "COALESCE(d.device_type, '') AS device_type, COALESCE(g.name, '') AS group_name, "
-                f"d.project_phase AS legacy_project_phase, d.work_scope_status AS legacy_work_scope_status FROM {device_engineering_read_source(conn)} d "
+                f"d.project_phase AS legacy_project_phase, d.work_scope_status AS legacy_work_scope_status, "
+                f"COALESCE(d.debugging_status, 'unspecified') AS legacy_debugging_status FROM {device_engineering_read_source(conn)} d "
                 f"{facts_join} LEFT JOIN device_groups g ON g.id=d.group_id AND g.site_id=? ORDER BY d.name, d.device_uuid",
                 (site_id,),
             )

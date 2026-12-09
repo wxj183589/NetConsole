@@ -77,6 +77,7 @@ class FakeAcConnection:
             "display wlan ap all radio": "AP name RID State Channel BW Usage TxPower Clients\nAP-A 1 Up 1 20 0 20 0\n",
             "display wlan ap all radio verbose filter bbssid": "",
             "display wlan ap all lldp": "",
+            "display wlan ap-model": "",
         }[command]
 
     def disconnect(self):

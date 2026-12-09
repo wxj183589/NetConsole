@@ -12,6 +12,7 @@ export const DEVICE_MANAGEMENT_QUERY_DEFAULTS: DeviceManagementQueryState = {
   connection_status_values: [],
   project_phase: 'all',
   work_scope_status: 'included',
+  debugging_status: 'all',
   group_values: [],
   vendor_values: [],
   device_type_values: [],
@@ -19,6 +20,7 @@ export const DEVICE_MANAGEMENT_QUERY_DEFAULTS: DeviceManagementQueryState = {
   device_subcategory_values: [],
   project_phase_values: [],
   work_scope_status_values: ['included'],
+  debugging_status_values: [],
   sort_by: 'default',
   sort_order: 'asc',
   page: 1,
@@ -36,6 +38,7 @@ function copyState(state: DeviceManagementQueryState): DeviceManagementQueryStat
     device_subcategory_values: [...state.device_subcategory_values],
     project_phase_values: [...state.project_phase_values],
     work_scope_status_values: [...state.work_scope_status_values],
+    debugging_status_values: [...state.debugging_status_values],
   }
 }
 

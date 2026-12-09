@@ -90,6 +90,7 @@ class AcResourceRefreshResult:
     skipped_components: list[str] = field(default_factory=list)
     unauthenticated_status: str = "NOT_COLLECTED"
     warnings: tuple[str, ...] = ()
+    status: str = ""
 
     def __post_init__(self) -> None:
         """兼容旧 collector 返回值，同时给 Task Center 一个稳定的组件账本。"""
@@ -121,16 +122,20 @@ class AcResourceRefreshResult:
         object.__setattr__(self, "failed_components", failed)
         object.__setattr__(self, "skipped_components", list(self.skipped_components))
         object.__setattr__(self, "warnings", tuple(str(value) for value in self.warnings))
+        status = str(self.status or "").strip().upper()
+        if status not in {"SUCCESS", "PARTIAL", "FAILED"}:
+            status = "SUCCESS" if self.success else "FAILED"
+        object.__setattr__(self, "status", status)
 
     @property
     def partial_success(self) -> bool:
-        return bool(self.persisted_components and self.failed_components)
+        return self.status == "PARTIAL" or bool(self.persisted_components and self.failed_components)
 
     @property
     def business_outcome(self) -> str:
         if self.partial_success:
             return "PARTIAL_SUCCESS"
-        return "SUCCESS" if self.success else "FAILED"
+        return self.status
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -166,6 +171,7 @@ class AcResourceRefreshResult:
                 "skipped_components": list(self.skipped_components),
                 "partial_success": self.partial_success,
                 "business_outcome": self.business_outcome,
+                "status": self.status,
                 "error_message": self.error_message,
             },
         }
@@ -208,6 +214,7 @@ class AcResourceRefreshResult:
             "skipped_components": list(self.skipped_components),
             "partial_success": self.partial_success,
             "business_outcome": self.business_outcome,
+            "status": self.status,
             "error_message": str(self.error_message),
         }
         return {

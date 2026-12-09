@@ -20,7 +20,7 @@
 | 标签关闭与后端终止分离；活动会话重新附着并恢复有界显示缓冲 | IMPLEMENTED / MOCK_VERIFIED |
 | 左右/上下分屏、拖动比例 | IMPLEMENTED / BUILD_VERIFIED |
 | xterm 输入、复制、粘贴、滚动、清屏、resize | IMPLEMENTED / BUILD_VERIFIED |
-| Backspace、左右光标、上下历史、Tab 补全 | IMPLEMENTED / MOCK_VERIFIED |
+| Backspace、左右光标、上下历史、Tab 补全 | IMPLEMENTED / SIMULATOR_VERIFIED (SSH + Telnet, 2026-12-09) |
 | 会话历史、查看、TXT/JSONL 导出 | IMPLEMENTED / BUILD_VERIFIED |
 | 设备详情跳转、会话右键结束/重连/查看记录 | IMPLEMENTED / BUILD_VERIFIED |
 | 快速连接、保存会话、文件夹、收藏 | IMPLEMENTED / TESTED |
@@ -31,3 +31,9 @@
 
 页面和 REST/WS 使用独立 `module.console` 门禁；设备树继续复用 Device Service，没有建立重复设备数据源。
 设备管理的单设备操作可直接进入内置控制台；控制台消费一次性 `device_uuid` 路由参数并自动建立会话，随后清除参数以避免恢复页面时重复连接。
+
+## 2026-12-09 实机模拟器验收
+
+- Electron 通过快速连接直接登录 `192.168.56.2`，账号为测试用 `admin`；SSH `22` 与 Telnet `23` 均建立会话。
+- 两种协议均用实际键盘 Backspace 完成 `display verx` → `display version`，并验证连续退格、插入式粘贴后继续编辑；设备回显为 Comware V7.1.064。
+- 本记录是 AC 模拟器验收，不等同于现场 H3C Comware V5/V7/V9 全量验收；分页长输出需在设备实际出现 `---- More ----` 时继续补做现场证据。

@@ -13,15 +13,18 @@ describe('Rail Transit base data maintenance view', () => {
     expect(source).not.toContain('max-width: 1760px')
   })
 
-  it('lazy-mounts the seven retained static-data tabs and pages scoped AP drafts', () => {
+  it('lazy-mounts the four maintained base-data tabs and pages scoped AP drafts', () => {
     expect(source).not.toMatch(/<el-tab-pane(?![^>]*\slazy)[^>]*>/)
     expect(source).toContain('pageRows(sortTracksideAps(currentPageDraft.value.aps, stationRows.value), editApPage.value, editApPageSize.value)')
     expect(source).toContain(':total="apPageTotal"')
     expect(source).toContain('cloneDto(editingDraft.value?.aps ?? [])')
-    expect([...source.matchAll(/<el-tab-pane label="[^"]+" name="[^"]+" lazy>/g)]).toHaveLength(9)
-    for (const tab of ['overview', 'stations', 'trackside-ap', 'trackside-ap-planning', 'quality', 'import-preview', 'import-audit']) {
+    expect([...source.matchAll(/<el-tab-pane label="[^"]+" name="[^"]+" lazy>/g)]).toHaveLength(6)
+    for (const tab of ['overview', 'stations', 'trackside-ap', 'trackside-ap-planning']) {
       expect(source).toContain(`name="${tab}"`)
     }
+    expect(source).toContain('<el-tab-pane v-if="false" label="数据质量问题" name="quality" lazy>')
+    expect(source).toContain('<el-tab-pane v-if="activeTab === \'import-preview\'" label="导入预览" name="import-preview" lazy>')
+    expect(source).toContain('<el-tab-pane v-if="false" label="导入审计" name="import-audit" lazy>')
   })
 
   it('owns independent locked draft scopes and only unlocks the active subpage', () => {
@@ -56,7 +59,7 @@ describe('Rail Transit base data maintenance view', () => {
     for (const contract of [
       '总览',
       '站点与区间',
-      '轨旁 AP',
+      '静态轨旁 AP 拓扑关系',
       '轨旁 AP 导入预览',
       'exportTracksideApBase',
       'useTaskStore',
@@ -65,7 +68,6 @@ describe('Rail Transit base data maintenance view', () => {
       '导入 {{ previewImportableCount }} 条有效数据到草稿',
       '未匹配 FIT-AP',
       'TracksideApPlanningTab',
-      '数据质量问题',
       '线路与方向参数',
       '站序递增时的行驶头端',
       '设备管理 · 站点字段',
@@ -130,11 +132,8 @@ describe('Rail Transit base data maintenance view', () => {
       '仅显示无效',
       '导出问题明细',
       '不影响基础资料导入及 MR 日志识别',
-      '导入审计',
       '回滚',
       '<el-pagination',
-      'handleVisibility',
-      'store.stopPolling()',
       'onBeforeRouteLeave',
       "window.addEventListener('beforeunload'",
       'route.query.tab',
@@ -167,7 +166,6 @@ describe('Rail Transit base data maintenance view', () => {
       'netconsole.trackside-ap-base.last-task',
       '打开任务中心',
       'reloadPlan',
-      'watch(activeTab',
     ]) expect(source).not.toContain(forbidden)
   })
 

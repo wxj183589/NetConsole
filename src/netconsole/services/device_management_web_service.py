@@ -56,6 +56,8 @@ from netconsole.models.api.device_management import (
     DeviceConnectionTestDTO,
     DeviceCredentialRevealDTO,
     DeviceDetailDTO,
+    DeviceInterfaceEngineeringOverrideRequest,
+    DeviceInterfaceEngineeringScopeDTO,
     DeviceEditProfileDTO,
     DeviceDetailItemDTO,
     DeviceBatchRefreshRequestDTO,
@@ -140,6 +142,9 @@ from netconsole.repositories.device_repository import (
     DeviceMaintenanceConflictError,
     DeviceMaintenanceNotSupportedError,
     DeviceRepository,
+)
+from netconsole.repositories.device_interface_engineering_repository import (
+    DeviceInterfaceEngineeringRepository,
 )
 from netconsole.repositories.rail_relationship_repository import (
     RailRelationshipRepository,
@@ -520,6 +525,7 @@ class DeviceManagementWebService:
         connection_status_values: list[str] | None = None,
         project_phase: str = "all",
         work_scope_status: str = "included",
+        debugging_status: str = "all",
         group_values: list[str] | None = None,
         vendor_values: list[str] | None = None,
         device_type_values: list[str] | None = None,
@@ -527,6 +533,7 @@ class DeviceManagementWebService:
         device_subcategory_values: list[str] | None = None,
         project_phase_values: list[str] | None = None,
         work_scope_status_values: list[str] | None = None,
+        debugging_status_values: list[str] | None = None,
         page: int = 1,
         page_size: int = 10,
         sort_by: str = DEVICE_DEFAULT_SORT_FIELD,
@@ -549,6 +556,7 @@ class DeviceManagementWebService:
                 group_filter="__ungrouped__" if ungrouped else group_id,
                 project_phase=project_phase,
                 work_scope_status=work_scope_status,
+                debugging_status=debugging_status,
                 group_values=group_values,
                 vendor_values=vendor_values,
                 device_type_values=device_type_values,
@@ -556,6 +564,7 @@ class DeviceManagementWebService:
                 device_subcategory_values=device_subcategory_values,
                 project_phase_values=project_phase_values,
                 work_scope_status_values=work_scope_status_values,
+                debugging_status_values=debugging_status_values,
             )
         selected_status = connection_status.strip().upper()
         selected_statuses = self._normalized_connection_statuses(connection_status_values)
@@ -1057,6 +1066,35 @@ class DeviceManagementWebService:
             action="updated", device=self._write_result_item(saved, group_repository)
         )
 
+    def update_device_interface_engineering(
+        self,
+        device_uuid: str,
+        interface_name: str,
+        payload: DeviceInterfaceEngineeringOverrideRequest,
+    ) -> DeviceInterfaceEngineeringScopeDTO:
+        site = self.current_site_id()
+        devices, _groups, _facts = self._repositories(site)
+        repository = DeviceInterfaceEngineeringRepository(devices.database)
+        if (
+            payload.project_phase_override is None
+            and payload.debugging_status_override is None
+            and payload.collect_enabled_override is None
+            and not payload.reason.strip()
+        ):
+            repository.clear_override(device_uuid=device_uuid, interface_name=interface_name)
+        else:
+            repository.save_override(
+                device_uuid=device_uuid,
+                interface_name=interface_name,
+                project_phase_override=payload.project_phase_override,
+                debugging_status_override=payload.debugging_status_override,
+                collect_enabled_override=payload.collect_enabled_override,
+                reason=payload.reason,
+                updated_by=payload.updated_by,
+            )
+        scope = repository.effective_scope(device_uuid=device_uuid, interface_name=interface_name)
+        return DeviceInterfaceEngineeringScopeDTO(device_uuid=device_uuid, interface_name=interface_name, **scope)
+
     def get_maintenance_options(self) -> DeviceMaintenanceOptionsDTO:
         site = self.current_site_id()
         devices, _groups, _facts = self._repositories(site)
@@ -1090,8 +1128,10 @@ class DeviceManagementWebService:
                 "device_subcategory",
                 "login_protocol",
                 "remark",
+                "project_phase",
                 "work_scope_status",
                 "work_scope_reason",
+                "debugging_status",
                 "location",
             ],
             unsupported_fields=[
@@ -1445,7 +1485,7 @@ class DeviceManagementWebService:
             ):
                 raise ValueError("参与收集与参与范围状态设置冲突")
             patch["work_scope_status"] = mapped_status
-        engineering_fields = {"project_phase", "station_uid", "engineering_node_uid", "section_uid", "service_station_uids"}
+        engineering_fields = {"station_uid", "engineering_node_uid", "section_uid", "service_station_uids"}
         if engineering_fields.intersection(fields):
             raise DeviceMaintenanceNotSupportedError("工程归属与建设阶段请在轨道交通中维护")
         mapping = {
@@ -1461,6 +1501,7 @@ class DeviceManagementWebService:
             "device_type",
             "project_phase",
             "work_scope_status",
+            "debugging_status",
             "work_scope_reason",
             "primary_address",
             "backup_address",
@@ -1531,7 +1572,7 @@ class DeviceManagementWebService:
         known = {
             "name", "system_name", "location", "group_id", "device_vendor",
             "device_type", "device_category", "device_subcategory", "project_phase",
-            "work_scope_status", "work_scope_reason", "primary_address", "backup_address",
+            "work_scope_status", "work_scope_reason", "debugging_status", "primary_address", "backup_address",
             "login_protocol", "mac_address", "remark", "station_uid", "section_uid",
             "engineering_node_uid", "service_station_uids",
             "collection_enabled",
@@ -1553,7 +1594,7 @@ class DeviceManagementWebService:
             "name": "设备名称", "system_name": "系统名称", "primary_address": "管理 IP",
             "backup_address": "备用地址", "mac_address": "MAC 地址", "device_vendor": "厂商",
             "device_type": "设备类型", "project_phase": "建设阶段",
-            "work_scope_status": "参与收集", "work_scope_reason": "不参与原因",
+            "work_scope_status": "参与收集", "work_scope_reason": "不参与原因", "debugging_status": "参与调试",
             "location": "安装位置", "protocol": "登录协议", "remark": "备注",
         }
         changes = [
@@ -1800,8 +1841,6 @@ class DeviceManagementWebService:
         self, payload: DeviceClassificationUpdateRequestDTO
     ) -> DeviceClassificationUpdateDTO:
         devices, _groups, _facts = self._repositories(self.current_site_id())
-        if payload.project_phase is not None:
-            raise ValueError("建设阶段请在轨道交通中维护")
         if any(
             value is not None
             for value in (
@@ -1817,6 +1856,22 @@ class DeviceManagementWebService:
                 device_subcategory=payload.device_subcategory,
                 updated_by="local_user",
             )
+            if any(
+                value is not None
+                for value in (
+                    payload.project_phase,
+                    payload.work_scope_status,
+                    payload.debugging_status,
+                )
+            ):
+                devices.update_classification_many(
+                    self._unique_ids(payload.device_uuids),
+                    project_phase=payload.project_phase,
+                    work_scope_status=payload.work_scope_status,
+                    debugging_status=payload.debugging_status,
+                    reason=payload.reason,
+                    updated_by="local_user",
+                )
             return DeviceClassificationUpdateDTO(
                 updated=sum(bool(item.get("success")) for item in results),
                 failed=sum(not bool(item.get("success")) for item in results),
@@ -1826,6 +1881,7 @@ class DeviceManagementWebService:
             self._unique_ids(payload.device_uuids),
             project_phase=payload.project_phase,
             work_scope_status=payload.work_scope_status,
+            debugging_status=payload.debugging_status,
             reason=payload.reason,
             updated_by="local_user",
         )
@@ -2937,14 +2993,14 @@ class DeviceManagementWebService:
         groups: DeviceGroupRepository,
     ) -> Device:
         values = payload.model_dump()
-        for field in ("station", "project_phase"):
+        for field in ("station",):
             requested = values.pop(field, None)
             if field not in payload.model_fields_set:
                 continue
             prior = getattr(existing, field, None)
             if requested not in (prior, "", None):
                 raise ValueError("工程归属与建设阶段请在轨道交通中维护")
-        if existing is None:
+        if existing is None and "project_phase" not in payload.model_fields_set:
             values["project_phase"] = "unspecified"
         for virtual_field in (
             "device_role",
@@ -2956,6 +3012,7 @@ class DeviceManagementWebService:
             for field in (
                 "project_phase",
                 "work_scope_status",
+                "debugging_status",
                 "work_scope_reason",
             ):
                 if field not in payload.model_fields_set:
@@ -2991,6 +3048,7 @@ class DeviceManagementWebService:
             "device_type",
             "project_phase",
             "work_scope_status",
+            "debugging_status",
             "work_scope_reason",
             "primary_address",
             "backup_address",
@@ -3797,6 +3855,7 @@ class DeviceManagementWebService:
             "group_filter": payload.group_filter,
             "project_phase": payload.project_phase,
             "work_scope_status": payload.work_scope_status,
+            "debugging_status": payload.debugging_status,
             "group_values": payload.group_values,
             "vendor_values": payload.vendor_values,
             "device_type_values": payload.device_type_values,
@@ -3804,6 +3863,7 @@ class DeviceManagementWebService:
             "device_subcategory_values": payload.device_subcategory_values,
             "project_phase_values": payload.project_phase_values,
             "work_scope_status_values": payload.work_scope_status_values,
+            "debugging_status_values": payload.debugging_status_values,
         }
         if payload.connection_status_values:
             statuses = self._normalized_connection_statuses(payload.connection_status_values)
@@ -3815,6 +3875,7 @@ class DeviceManagementWebService:
                 ungrouped=payload.group_filter == "__ungrouped__",
                 project_phase=payload.project_phase,
                 work_scope_status=payload.work_scope_status,
+                debugging_status=payload.debugging_status,
                 group_values=payload.group_values,
                 vendor_values=payload.vendor_values,
                 device_type_values=payload.device_type_values,
@@ -3822,6 +3883,7 @@ class DeviceManagementWebService:
                 device_subcategory_values=payload.device_subcategory_values,
                 project_phase_values=payload.project_phase_values,
                 work_scope_status_values=payload.work_scope_status_values,
+                debugging_status_values=payload.debugging_status_values,
                 connection_status_values=sorted(statuses),
                 page_size=1_000_000,
             )
@@ -4791,6 +4853,7 @@ class DeviceManagementWebService:
             remark=str(device.remark or ""),
             project_phase=str(device.project_phase or "unspecified"),
             work_scope_status=str(device.work_scope_status or "included"),
+            debugging_status=str(device.debugging_status or "included"),
             work_scope_reason=str(device.work_scope_reason or ""),
             work_scope_updated_at=str(
                 device.work_scope_updated_at or ""

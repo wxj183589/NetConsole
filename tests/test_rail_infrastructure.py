@@ -91,10 +91,15 @@ def test_station_device_affiliation_projects_organization_and_rejects_legacy_con
         )
         for device_uuid, station_id in (("switch-a", ""), ("switch-conflict", "base-b")):
             conn.execute(
-                "INSERT INTO devices(device_uuid,name,device_type,station_id,station,"
+                "INSERT INTO devices(device_uuid,name,device_type,"
                 "primary_address,normalized_primary_address,created_at,updated_at) "
-                "VALUES (?,?, 'SW', ?, '', ?, ?, 't', 't')",
-                (device_uuid, device_uuid, station_id, f"192.0.2.{1 if not station_id else 2}", f"192.0.2.{1 if not station_id else 2}"),
+                "VALUES (?,?, 'SW', ?, ?, 't', 't')",
+                (device_uuid, device_uuid, f"192.0.2.{1 if not station_id else 2}", f"192.0.2.{1 if not station_id else 2}"),
+            )
+            conn.execute(
+                "INSERT INTO rail_device_engineering(device_uuid,station_id,station_name,updated_at) "
+                "VALUES (?,?, '', 't')",
+                (device_uuid, station_id),
             )
             conn.execute(
                 "INSERT INTO rail_infra_device_link(node_uid,device_uuid) VALUES ('station-a',?)",
@@ -155,11 +160,13 @@ def test_stable_nodes_multiple_projects_and_exact_device_projection(tmp_path):
                 ('name-2', 'node-101', '东站', 'historical', '运营记录', NULL, NULL);
             INSERT INTO rail_infra_project VALUES ('phase-1', '初建', '一期'), ('phase-2', '扩建', '二期');
             INSERT INTO rail_infra_node_project VALUES ('node-101','phase-1'), ('node-101','phase-2');
-            INSERT INTO devices (device_uuid, name, device_type, station, primary_address, created_at, updated_at) VALUES
-                ('infra-switch-1', 'SW-1', 'switch', '', '192.0.2.10', '2026-07-14', '2026-07-14'),
-                ('switch-guess', '大道站-SW', 'switch', '大道站', '192.0.2.11', '2026-07-14', '2026-07-14'),
-                ('infra-ac-1', 'AC-1', 'wireless_controller', '', '192.0.2.12', '2026-07-14', '2026-07-14');
-            UPDATE devices SET project_phase='phase_2', work_scope_status='excluded' WHERE device_uuid='infra-switch-1';
+            INSERT INTO devices (device_uuid, name, device_type, primary_address, created_at, updated_at) VALUES
+                ('infra-switch-1', 'SW-1', 'switch', '192.0.2.10', '2026-07-14', '2026-07-14'),
+                ('switch-guess', '大道站-SW', 'switch', '192.0.2.11', '2026-07-14', '2026-07-14'),
+                ('infra-ac-1', 'AC-1', 'wireless_controller', '192.0.2.12', '2026-07-14', '2026-07-14');
+            INSERT INTO rail_device_engineering(device_uuid, project_phase, updated_at)
+                VALUES ('infra-switch-1', 'phase_2', '2026-07-14');
+            UPDATE devices SET work_scope_status='excluded' WHERE device_uuid='infra-switch-1';
             INSERT INTO device_facts(device_uuid, model, collected_at, updated_at) VALUES
                 ('infra-switch-1', 'SW-Test', '2026-07-14', '2026-07-14');
             INSERT INTO rail_infra_device_link VALUES
@@ -556,10 +563,15 @@ def test_base_depot_device_reference_can_be_reassigned_then_physically_deleted(t
         )
         conn.execute(
             "INSERT INTO devices "
-            "(device_uuid,name,device_type,station_id,station,primary_address,created_at,updated_at) "
-            "VALUES ('53b2e961-46e7-49c1-b5a7-a446dd59fcbc','922-车辆段','SW',?,?,"
+            "(device_uuid,name,device_type,primary_address,created_at,updated_at) "
+            "VALUES ('53b2e961-46e7-49c1-b5a7-a446dd59fcbc','922-车辆段','SW',"
             "'192.0.2.92',?,?)",
-            (source_station_id, "922-车辆段", now, now),
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO rail_device_engineering(device_uuid,station_id,station_name,updated_at) "
+            "VALUES ('53b2e961-46e7-49c1-b5a7-a446dd59fcbc',?,?,?)",
+            (source_station_id, "922-车辆段", now),
         )
 
     from netconsole.application.rail_transit.infrastructure_application_service import (
@@ -608,7 +620,7 @@ def test_base_depot_device_reference_can_be_reassigned_then_physically_deleted(t
 
     with closing(database.connect_readonly()) as conn:
         device = conn.execute(
-            "SELECT station_id,station FROM devices WHERE device_uuid=?",
+            "SELECT station_id,station_name FROM rail_device_engineering WHERE device_uuid=?",
             ("53b2e961-46e7-49c1-b5a7-a446dd59fcbc",),
         ).fetchone()
         assert tuple(device) == (target_station_id, "923-车辆段")
@@ -665,9 +677,14 @@ def test_base_parking_yard_merge_migrates_station_references_and_removes_source(
         )
         conn.execute(
             "INSERT INTO devices "
-            "(device_uuid,name,device_type,station_id,station,primary_address,created_at,updated_at) "
-            "VALUES ('parking-device','停车场交换机','SW',?,?, '192.0.2.93',?,?)",
-            (source_station_id, "源停车场", now, now),
+            "(device_uuid,name,device_type,primary_address,created_at,updated_at) "
+            "VALUES ('parking-device','停车场交换机','SW','192.0.2.93',?,?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO rail_device_engineering(device_uuid,station_id,station_name,updated_at) "
+            "VALUES ('parking-device',?,?,?)",
+            (source_station_id, "源停车场", now),
         )
 
     repository = RailInfrastructureRepository(database)
@@ -685,7 +702,7 @@ def test_base_parking_yard_merge_migrates_station_references_and_removes_source(
     with closing(database.connect_readonly()) as conn:
         assert tuple(
             conn.execute(
-                "SELECT station_id,station FROM devices WHERE device_uuid='parking-device'"
+                "SELECT station_id,station_name FROM rail_device_engineering WHERE device_uuid='parking-device'"
             ).fetchone()
         ) == (target_station_id, "目标停车场")
         assert conn.execute(

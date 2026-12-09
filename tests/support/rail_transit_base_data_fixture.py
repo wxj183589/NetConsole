@@ -6,6 +6,71 @@ from pathlib import Path
 from tests.support.ac_management_web_fixture import build_ac_management_fixture
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
+from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
+
+
+def insert_device_station_source_rows(
+    conn,
+    rows: list[tuple[str, ...]],
+    now: str,
+    *,
+    site_id: str = "demo",
+) -> None:
+    """Insert station-source devices through the current engineering authority.
+
+    Rows use ``(uuid, name, system_name, station_name, group_id, address)``;
+    stale-binding cases may add ``station_id`` before ``group_id``.
+    """
+    normalized: list[tuple[str, str, str, str, str, int, str]] = []
+    for row in rows:
+        if len(row) == 6:
+            device_uuid, name, system_name, station_name, group_id, address = row
+            station_id = ""
+        elif len(row) == 7:
+            device_uuid, name, system_name, station_name, station_id, group_id, address = row
+        else:
+            raise ValueError(f"invalid station-source fixture row: {row!r}")
+        normalized.append(
+            (
+                str(device_uuid),
+                str(name),
+                str(system_name),
+                str(station_name),
+                str(station_id),
+                int(group_id),
+                str(address),
+            )
+        )
+    conn.executemany(
+        """
+        INSERT INTO devices (
+            device_uuid, name, system_name, group_id, primary_address,
+            device_vendor, device_type, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'H3C', 'SWITCH', ?, ?)
+        """,
+        [
+            (device_uuid, name, system_name, group_id, address, now, now)
+            for device_uuid, name, system_name, _station_name, _station_id, group_id, address in normalized
+        ],
+    )
+    for device_uuid, _name, _system_name, station_name, station_id, _group_id, _address in normalized:
+        if station_id.startswith("station:deleted"):
+            conn.execute(
+                """
+                INSERT INTO rail_device_engineering(
+                    device_uuid, station_id, station_name, project_phase, updated_at
+                ) VALUES (?, ?, ?, 'unspecified', ?)
+                """,
+                (device_uuid, station_id, station_name, now),
+            )
+        else:
+            save_device_engineering(
+                conn,
+                device_uuid,
+                site_id,
+                station_id=station_id,
+                station_name=station_name,
+            )
 
 
 def build_rail_transit_base_data_fixture(tmp_path: Path) -> tuple[PathResolver, Path]:
@@ -21,15 +86,15 @@ def build_rail_transit_base_data_fixture(tmp_path: Path) -> tuple[PathResolver, 
         conn.executemany(
             """
             INSERT INTO devices (
-                device_uuid, name, system_name, mac_address, station, group_id,
+                device_uuid, name, system_name, mac_address, group_id,
                 device_vendor, device_type, primary_address, protocol, port,
                 username, password, remark, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'H3C', 'Cloud-AP', ?, 'ssh', 22, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, 'H3C', 'Cloud-AP', ?, 'ssh', 22, ?, ?, ?, ?, ?)
             """,
             [
-                ("mr-01-ct", "列车01-MR-CT", "MR01CT", "0011-2233-4401", "列车01车头", group_id, "10.10.0.1", "private-user", "private-pass", "正式 MR", now, now),
-                ("mr-01-cw", "列车01-MR-CW", "MR01CW", "0011-2233-4402", "列车01车尾", group_id, "10.10.0.2", "private-user", "private-pass", "正式 MR", now, now),
-                ("mr-temp", "临时目标", "TEMP", "", "", group_id, "10.10.0.3", "private-user", "private-pass", "Agent 临时名称", now, now),
+                ("mr-01-ct", "列车01-MR-CT", "MR01CT", "0011-2233-4401", group_id, "10.10.0.1", "private-user", "private-pass", "正式 MR", now, now),
+                ("mr-01-cw", "列车01-MR-CW", "MR01CW", "0011-2233-4402", group_id, "10.10.0.2", "private-user", "private-pass", "正式 MR", now, now),
+                ("mr-temp", "临时目标", "TEMP", "", group_id, "10.10.0.3", "private-user", "private-pass", "Agent 临时名称", now, now),
             ],
         )
         conn.executemany(
@@ -83,4 +148,8 @@ def mark_base_data_copy(paths: PathResolver, site_id: str = "demo", source_sha25
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-__all__ = ["build_rail_transit_base_data_fixture", "mark_base_data_copy"]
+__all__ = [
+    "build_rail_transit_base_data_fixture",
+    "insert_device_station_source_rows",
+    "mark_base_data_copy",
+]

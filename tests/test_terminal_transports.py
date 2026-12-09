@@ -86,6 +86,33 @@ def test_telnet_ttype_subnegotiation_survives_recv_fragmentation(tmp_path) -> No
     ]
 
 
+def test_telnet_backspace_wire_contract_accepts_bs_and_del(tmp_path) -> None:
+    transport, capture = _transport(tmp_path)
+
+    transport.write_input("\x7f", input_key="Backspace")
+    transport.write_input("\x08")
+
+    assert capture.sent == [b"\x08", b"\x08"]
+
+
+def test_ssh_backspace_wire_contract_is_unchanged() -> None:
+    class Channel:
+        def __init__(self) -> None:
+            self.sent: list[bytes] = []
+
+        def sendall(self, data: bytes) -> None:
+            self.sent.append(data)
+
+    channel = Channel()
+    transport = object.__new__(SshInteractiveTransport)
+    transport._channel = channel
+    transport.encoding = "utf-8"
+
+    transport.write_input("\x7f", input_key="Backspace")
+
+    assert channel.sent == [b"\x7f"]
+
+
 class _SshServer(paramiko.ServerInterface):
     def __init__(self) -> None:
         self.shell_requested = threading.Event()
