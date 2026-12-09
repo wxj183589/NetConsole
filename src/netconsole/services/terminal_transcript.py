@@ -11,6 +11,9 @@ PROMPT = re.compile(
     r"^(?P<prompt><[^<>\r\n]{1,160}>|\[[^\[\]\r\n]{1,160}\]|[\w.@:/~-]+[#$>])\s*(?P<command>.*)$"
 )
 PAGER = re.compile(r"^\s*-{2,}\s*More\s*-{2,}\s*$", re.I)
+PAGER_OUTPUT = re.compile(
+    r"(?i)[\x08\x7f \t]*-{2,}\s*More\s*-{2,}[\x08\x7f \t]*"
+)
 SGR = re.compile(r"\x1b\[[0-9;]*m")
 DEFAULT_STYLE = ("39", "49", ())
 
@@ -77,6 +80,35 @@ class InputEditor:
                 self.line = self.line[: self.cursor] + char + self.line[self.cursor :]
                 self.cursor += 1
         return commands
+
+
+class InteractiveOutputCleaner:
+    """Project device echo/pager control sequences without losing cursor edits."""
+
+    def __init__(self) -> None:
+        self._stream = StringIO()
+        self._transcript = Transcript(self._stream)
+        self._pending = ""
+
+    def feed(self, data: object) -> str:
+        before = self._stream.tell()
+        value = self._pending + str(data or "")
+        self._pending = ""
+        if value and max(value.rfind("\r"), value.rfind("\n")) < 0 and re.search(
+            r"(?i)(?:-+\s*)?more", value
+        ):
+            self._pending = value
+            return ""
+        self._transcript.output(PAGER_OUTPUT.sub("", value))
+        return self._stream.getvalue()[before:]
+
+    def flush(self) -> str:
+        before = self._stream.tell()
+        if self._pending:
+            self._transcript.output(PAGER_OUTPUT.sub("", self._pending))
+            self._pending = ""
+        self._transcript.finish()
+        return self._stream.getvalue()[before:]
 
 
 class Transcript:

@@ -10,6 +10,7 @@ import pytest
 
 from netconsole.services.terminal_transcript import (
     InputEditor,
+    InteractiveOutputCleaner,
     render_colored_preview,
     render_events,
     search_transcript,
@@ -103,6 +104,17 @@ def test_character_echo_commands_paging_and_sensitive_output_are_preserved():
 )
 def test_input_editor_handles_edits(typed, expected):
     assert InputEditor().feed(typed + "\r") == [(expected, True)]
+
+
+def test_input_editor_and_manual_output_projection_handle_both_backspace_codes():
+    editor = InputEditor()
+    assert editor.feed("display wlan xxx\x7f\x7f\x7fap\r") == [("display wlan ap", True)]
+    assert editor.feed("display verx\x08sion\r") == [("display version", True)]
+
+    cleaner = InteractiveOutputCleaner()
+    assert cleaner.feed("---- More ----") == ""
+    assert cleaner.feed("\r        \rinterface Vlan-interface1\r\n") == "interface Vlan-interface1\n"
+    assert "\x08" not in cleaner.flush() and "\x7f" not in cleaner.flush()
 
 
 def test_echo_off_repeated_and_multiline_commands_not_deduplicated():

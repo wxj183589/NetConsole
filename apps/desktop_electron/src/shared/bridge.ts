@@ -541,11 +541,11 @@ export type TerminalSyncRequest =
   | { action: 'list' }
   | { action: 'ready'; ready: boolean }
   | { action: 'select'; ids: string[] }
-  | { action: 'input'; kind: 'keys' | 'paste'; data: string }
+  | { action: 'input'; kind: 'keys' | 'paste'; data: string; inputKey?: 'Backspace' }
 export type TerminalSyncEvent =
   | { type: 'targets'; targets: TerminalSyncTarget[] }
   | { type: 'member'; selected: boolean }
-  | { type: 'input'; kind: 'keys' | 'paste'; data: string; origin?: string }
+  | { type: 'input'; kind: 'keys' | 'paste'; data: string; inputKey?: 'Backspace'; origin?: string }
 
 export const DESKTOP_IPC = Object.freeze({
   terminalSync: 'netconsole:desktop:terminal-sync',

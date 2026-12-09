@@ -1405,10 +1405,14 @@ async def terminal_websocket(websocket: WebSocket, session_id: str) -> None:
                     generation = message.get("connection_generation", 1)
                     if type(generation) is not int or generation < 1:
                         raise ValueError("invalid terminal connection generation")
+                    input_key = str(message.get("input_key") or "")
+                    if input_key not in {"", "Backspace"}:
+                        raise ValueError("invalid terminal input key")
                     manager.input(
                         session_id,
                         str(message.get("data") or ""),
                         connection_generation=generation,
+                        input_key=input_key,
                     )
                 elif message_type == "resize":
                     manager.resize(

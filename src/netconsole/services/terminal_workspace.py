@@ -36,6 +36,8 @@ from netconsole.services.terminal_serial import (
 )
 from netconsole.services.terminal_settings import TerminalSettingsService
 from netconsole.services.terminal_transcript import (
+    InputEditor,
+    InteractiveOutputCleaner,
     render_colored_preview,
     render_events,
     search_transcript,
@@ -456,6 +458,33 @@ class TerminalManualLogWriter:
         self._closed.set()
 
     def _run(self, session: dict[str, Any]) -> None:
+        editor = InputEditor()
+        output_cleaner = InteractiveOutputCleaner()
+        pending_command_echoes: list[str] = []
+
+        def remove_command_echo(text: str) -> str:
+            if not text or not pending_command_echoes:
+                return text
+            lines = text.splitlines(keepends=True)
+            projected: list[str] = []
+            for line in lines:
+                if pending_command_echoes and line.strip():
+                    command = pending_command_echoes.pop(0)
+                    visible = line.strip()
+                    if visible == command or visible.endswith(f" {command}"):
+                        continue
+                projected.append(line)
+            return "".join(projected)
+
+        def write_event(stream, event: dict[str, Any]) -> None:
+            if self.log_format == "jsonl":
+                stream.write(
+                    json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+                    + "\n"
+                )
+            else:
+                self._write_text_event(stream, event)
+
         with self.path.open("a", encoding="utf-8", newline="\n") as stream:
             if self.log_format == "txt":
                 stream.write(
@@ -467,16 +496,36 @@ class TerminalManualLogWriter:
             while True:
                 event = self._queue.get()
                 if event is None:
+                    tail = remove_command_echo(output_cleaner.flush())
+                    if tail:
+                        write_event(
+                            stream,
+                            {"at_ms": _utc_ms(), "event_type": "OUTPUT", "data": tail},
+                        )
                     stream.flush()
                     os.fsync(stream.fileno())
                     return
-                if self.log_format == "jsonl":
-                    stream.write(
-                        json.dumps(event, ensure_ascii=False, separators=(",", ":"))
-                        + "\n"
+                event_type = str(event.get("event_type") or "")
+                if event_type == "INPUT":
+                    for command, reliable in editor.feed(str(event.get("data") or "")):
+                        if not command.strip() and reliable:
+                            continue
+                        projected = dict(event)
+                        projected["event_type"] = "COMMAND"
+                        projected["data"] = command
+                        projected["reliable"] = reliable
+                        pending_command_echoes.append(command.strip())
+                        write_event(stream, projected)
+                elif event_type == "OUTPUT":
+                    cleaned = remove_command_echo(
+                        output_cleaner.feed(event.get("data") or "")
                     )
+                    if cleaned:
+                        projected = dict(event)
+                        projected["data"] = cleaned
+                        write_event(stream, projected)
                 else:
-                    self._write_text_event(stream, event)
+                    write_event(stream, event)
                 stream.flush()
 
     @staticmethod
@@ -488,8 +537,8 @@ class TerminalManualLogWriter:
         event_type = str(event.get("event_type") or "")
         if event_type == "OUTPUT":
             stream.write(str(event.get("data") or ""))
-        elif event_type == "INPUT":
-            stream.write(f"\n[{timestamp}] INPUT {event.get('data') or ''}\n")
+        elif event_type == "COMMAND":
+            stream.write(f"\n[{timestamp}] COMMAND {event.get('data') or ''}\n")
         elif event_type == "RISK":
             stream.write(f"\n[{timestamp}] WARNING {event.get('command') or ''}\n")
         elif event_type == "STATE":
@@ -1217,7 +1266,8 @@ class TerminalSessionManager:
                 session.input_queue.put_nowait(("resize", dimensions))
 
     def input(
-        self, session_id: str, data: str, *, receipt=None, connection_generation: int | None = None,
+        self, session_id: str, data: str, *, receipt=None,
+        connection_generation: int | None = None, input_key: str = "",
     ) -> None:
         session = self.get_runtime(session_id)
         if len(data) > self.MAX_MESSAGE_CHARS:
@@ -1250,7 +1300,12 @@ class TerminalSessionManager:
                         }
                     )
             session.input_queue.put_nowait(
-                ("write", {"data": data, "receipt": receipt} if receipt else data)
+                (
+                    "write",
+                    {"data": data, "receipt": receipt, "input_key": input_key}
+                    if receipt or input_key
+                    else data,
+                )
             )
             session.snapshot.command_count += data.count("\r") + data.count("\n")
 
@@ -1566,6 +1621,7 @@ class TerminalSessionManager:
             if action == "write":
                 receipt = value.get("receipt") if isinstance(value, dict) else None
                 data = value["data"] if isinstance(value, dict) else str(value)
+                input_key = value.get("input_key", "") if isinstance(value, dict) else ""
                 try:
                     if (
                         session.close_event.is_set()
@@ -1585,7 +1641,11 @@ class TerminalSessionManager:
                         )
                         receipt["done"].set()
                         continue
-                    transport.write(data)
+                    writer = getattr(transport, "write_input", None)
+                    if writer is None:
+                        transport.write(data)
+                    else:
+                        writer(data, input_key=str(input_key or ""))
                     self._record(session, "INPUT", data=data)
                     if (
                         isinstance(transport, SerialInteractiveTransport)

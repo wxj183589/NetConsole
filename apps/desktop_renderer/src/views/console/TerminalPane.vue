@@ -22,6 +22,8 @@ import NcContextMenu from '../../components/NcContextMenu.vue'
 import TerminalPasteDialog from './TerminalPasteDialog.vue'
 import { describeTerminalPaste, extractTerminalUrl, isMultilinePaste, quotePastedLines } from './terminalContextActions'
 
+type TerminalInputKey = '' | 'Backspace'
+
 const props = defineProps<{
   session: TerminalSession
   ticket?: string
@@ -38,7 +40,7 @@ const emit = defineEmits<{
   session: [value: TerminalSession]
   notice: [message: string]
   connection: [connected: boolean]
-  input: [data: string]
+  input: [data: string, inputKey?: TerminalInputKey]
   synchronizedPaste: [text: string]
 }>()
 
@@ -57,6 +59,7 @@ let reconnectAttempts = 0
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 let lastDimensions = ''
 let opening = false
+let pendingInputKey: TerminalInputKey = ''
 const contextMenu = ref<{ left: number; top: number; selectedText: string; url: string } | null>(null)
 const findVisible = ref(false)
 const findQuery = ref('')
@@ -418,9 +421,14 @@ function createTerminal(): void {
   host.value.addEventListener('contextmenu', openContextMenu)
   host.value.addEventListener('keydown', handleTerminalKeydown, true)
   terminal.writeln('\x1b[1;36mNetConsole Interactive Console\x1b[0m')
+  terminal.onKey(({ domEvent }) => {
+    pendingInputKey = domEvent.key === 'Backspace' ? 'Backspace' : ''
+  })
   terminal.onData((data) => {
-    if (props.syncInput && !receivingSynchronizedPaste) emit('input', data)
-    else sendInput(data)
+    const inputKey = pendingInputKey
+    pendingInputKey = ''
+    if (props.syncInput && !receivingSynchronizedPaste) emit('input', data, inputKey)
+    else sendInput(data, inputKey)
   })
   terminal.onResize(({ cols, rows }) => {
     const dimensions = `${cols}:${rows}`
@@ -434,9 +442,14 @@ function createTerminal(): void {
   fit()
 }
 
-function sendInput(data: string): void {
+function sendInput(data: string, inputKey: TerminalInputKey = ''): void {
   if (terminalEnded() || !usableTransport() || socket?.readyState !== WebSocket.OPEN) return
-  socket.send(JSON.stringify({ type: 'input', data, connection_generation: latestGeneration }))
+  socket.send(JSON.stringify({
+    type: 'input',
+    data,
+    connection_generation: latestGeneration,
+    ...(inputKey ? { input_key: inputKey } : {}),
+  }))
 }
 
 function receiveSynchronizedPaste(text: string): void {

@@ -18,7 +18,7 @@ terminal-recordings/<session-id>/events.jsonl
 - 队列满时丢弃新录制事件并累计 `recording_dropped_events`，最终标记 `INCOMPLETE`，不伪报完整。
 - 正常结束 flush + fsync，并计算 JSONL SHA-256，标记 `COMPLETE`。
 - metadata 原子替换并有进程内写锁。
-- TXT 导出流式读取完整 JSONL，不再截断在 2000 条；JSONL 导出保留原始事件。
+- TXT 导出流式读取完整 JSONL，不再截断在 2000 条；自动 JSONL 保留原始事件，便于审计和回放。
 
 ## 状态
 
@@ -30,4 +30,5 @@ terminal-recordings/<session-id>/events.jsonl
 
 - 自动操作日志在会话创建时启动，按会话保存 metadata/JSONL。
 - 手动会话日志由用户单独启动、暂停、恢复和停止，可导出 TXT/JSONL，并记住最近保存目录。
+- 手动日志在 writer 内使用同一套行编辑器投影 `COMMAND`：只写入已提交的完整命令，支持 BS (`0x08`)、DEL (`0x7f`)、连续退格和粘贴后编辑；设备回显中的退格及 `More` 分页提示不落盘。
 - 两套 writer、状态和丢弃计数独立；SFTP 传输不阻塞终端日志线程。

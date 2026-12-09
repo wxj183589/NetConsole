@@ -326,7 +326,7 @@ onMounted(() => {
         ? (detachedSelected.value ? [detachedId.value] : [])
         : (syncEnabled.value && event.origin && remoteIds.value.includes(event.origin) ? syncTargets.value.map(tab => tab.id) : [])
       for (const id of ids) {
-        if (event.kind === 'keys') terminalRefs.value[id]?.sendInput(event.data)
+        if (event.kind === 'keys') terminalRefs.value[id]?.sendInput(event.data, event.inputKey)
         else terminalRefs.value[id]?.receiveSynchronizedPaste(event.data)
       }
     }
@@ -334,10 +334,10 @@ onMounted(() => {
   if (!detachedId.value) void bridge?.terminalSync?.({ action: 'list' }).then(targets => { detachedTargets.value = targets }).catch(() => undefined)
 })
 
-function broadcastInput(source: string, data: string): void {
+function broadcastInput(source: string, data: string, inputKey: '' | 'Backspace' = ''): void {
   if (!syncEnabledFor(source)) return
-  if (!detachedId.value) for (const tab of syncTargets.value) terminalRefs.value[tab.id]?.sendInput(data)
-  if (detachedId.value || remoteIds.value.length) relay({ action: 'input', kind: 'keys', data })
+  if (!detachedId.value) for (const tab of syncTargets.value) terminalRefs.value[tab.id]?.sendInput(data, inputKey)
+  if (detachedId.value || remoteIds.value.length) relay({ action: 'input', kind: 'keys', data, ...(inputKey ? { inputKey } : {}) })
 }
 
 const broadcastDraft = ref<{ source: string; text: string; revision: number; target: string; generations: Array<number | undefined> }>()
@@ -964,12 +964,12 @@ watch([showSftp, sftpWorkspaceId], () => {
 .session-device-group { display: block; }
 .terminal-tabs { display: flex; align-items: stretch; min-width: 0; overflow-x: auto; border-bottom: 1px solid var(--nc-border-code); color: var(--nc-text-code-muted); background: var(--nc-bg-code-header); }
 .terminal-tabs > span { align-self: center; padding: 0 12px; font-size: 12px; }
-.terminal-tab { display: flex; align-items: center; gap: 7px; height: 35px; padding: 0 10px; border: 0; border-right: 1px solid var(--nc-border-code); color: var(--nc-text-code-muted); background: var(--nc-bg-code-header); white-space: nowrap; cursor: pointer; }
-.terminal-tab.active { color: var(--nc-text-code); background: var(--nc-bg-code); }
+.terminal-tab { display: flex; align-items: center; gap: 7px; height: 35px; padding: 0 10px; border: 0; border-right: 1px solid var(--nc-border-code); color: #8fd69f; background: var(--nc-bg-code-header); white-space: nowrap; cursor: pointer; }
+.terminal-tab.active { color: #c4f2ca; background: var(--nc-bg-code); }
 .terminal-tab.visible { border-bottom: 1px solid var(--nc-border-strong); }
 .terminal-tab__select, .terminal-tab__close, .terminal-pane__label { display: inline-flex; align-items: center; gap: 7px; border: 0; padding: 0; color: inherit; background: transparent; cursor: pointer; }
 .terminal-tab button:disabled { cursor: wait; }
-.terminal-tab small { color: var(--nc-text-code-muted); font-size: 9px; }
+.terminal-tab small { color: #6fb982; font-size: 9px; }
 .terminal-tab__close { opacity: .55; }
 .terminal-tab__close:hover { opacity: 1; color: var(--nc-text-code-danger); }
 
