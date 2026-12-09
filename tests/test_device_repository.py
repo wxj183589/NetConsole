@@ -59,11 +59,14 @@ def test_device_repository_multiselect_filters_use_or_within_column_and_and_betw
     second_group = groups.create("控制中心")
     records = [
         repository.create(Device(name="H3C-Station", primary_address="192.0.2.11", group_id=first_group.id,
-                                 device_vendor="H3C", device_type="SW", project_phase="phase_1", work_scope_status="included")),
+                                 device_vendor="H3C", device_type="SW", project_phase="phase_1", work_scope_status="included",
+                                 debugging_status="included")),
         repository.create(Device(name="ZTE-Center", primary_address="192.0.2.12", group_id=second_group.id,
-                                 device_vendor="ZTE", device_type="AC", project_phase="phase_2", work_scope_status="excluded")),
+                                 device_vendor="ZTE", device_type="AC", project_phase="phase_2", work_scope_status="excluded",
+                                 debugging_status="excluded")),
         repository.create(Device(name="H3C-Ungrouped", primary_address="192.0.2.13",
-                                 device_vendor="H3C", device_type="AC", project_phase="phase_2", work_scope_status="included")),
+                                 device_vendor="H3C", device_type="AC", project_phase="phase_2", work_scope_status="included",
+                                 debugging_status="included")),
     ]
 
     def uuids(**filters):
@@ -79,6 +82,10 @@ def test_device_repository_multiselect_filters_use_or_within_column_and_and_betw
     assert uuids(project_phase_values=["phase_1", "phase_2"],
                  vendor_values=["ZTE"], work_scope_status_values=["excluded"]) == {
         records[1].device_uuid,
+    }
+    assert uuids(debugging_status_values=["excluded"]) == {records[1].device_uuid}
+    assert uuids(debugging_status_values=["included"], device_type_values=["AC"]) == {
+        records[2].device_uuid,
     }
     assert uuids(group_values=[str(second_group.id)], vendor_values=["H3C"]) == set()
 

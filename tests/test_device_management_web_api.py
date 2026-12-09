@@ -1252,8 +1252,10 @@ def test_device_create_defaults_and_duplicate_preserves_explicit_scope(
     assert defaulted.status_code == 201, defaulted.text
     assert defaulted.json()["device"]["project_phase"] == "unspecified"
     assert defaulted.json()["device"]["work_scope_status"] == "included"
-    assert explicit.status_code == 422, explicit.text
-    source = devices.create(Device(name="Legacy scope", primary_address="192.0.2.82", project_phase="phase_2", work_scope_status="excluded"))
+    assert explicit.status_code == 201, explicit.text
+    assert explicit.json()["device"]["project_phase"] == "phase_2"
+    assert explicit.json()["device"]["work_scope_status"] == "excluded"
+    source = devices.create(Device(name="Legacy scope", primary_address="192.0.2.83", project_phase="phase_2", work_scope_status="excluded"))
     source_uuid = str(source.device_uuid)
     duplicated = client.post(f"/api/device-management/devices/{source_uuid}/duplicate")
 
@@ -4863,7 +4865,9 @@ def test_device_list_reports_schema_not_ready_with_safe_diagnostics(
         event == "DEVICE_DATABASE_QUERY_FAILED"
         and "sqlite_errorcode=1" in message
         and "sqlite_errorname=SQLITE_ERROR" in message
-        and "missing_columns=work_scope_status" in message
+            and "missing_columns=" in message
+            and "work_scope_status" in message
+            and "debugging_status" in message
         and "traceback=" in message
         for event, message in log_rows
     )

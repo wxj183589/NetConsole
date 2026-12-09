@@ -165,6 +165,7 @@ describe('Rail Transit base data polling store', () => {
     const store = useRailTransitBaseDataStore()
 
     await store.refreshStatic()
+    await store.refreshQuality()
 
     expect(store.stations).toEqual([station])
     expect(store.sections).toEqual([section])
@@ -413,17 +414,10 @@ describe('Rail Transit base data polling store', () => {
     expect(listTrains).toHaveBeenCalledOnce()
   })
 
-  it('stops all polling timers and keeps persistence unauthorized by default', async () => {
-    vi.useFakeTimers()
-    window.setTimeout = setTimeout
-    window.clearTimeout = clearTimeout
+  it('keeps base-data refresh manual and persistence unauthorized by default', async () => {
     const store = useRailTransitBaseDataStore()
-    store.startPolling()
-    await vi.runAllTicks()
-    const calls = vi.mocked(getRailTransitSummary).mock.calls.length
-    store.stopPolling()
-    await vi.advanceTimersByTimeAsync(180_000)
-    expect(getRailTransitSummary).toHaveBeenCalledTimes(calls)
+    await store.manualRefresh()
+    expect(getRailTransitSummary).toHaveBeenCalledOnce()
     expect(listTrains).not.toHaveBeenCalled()
     expect(listVehicleMrs).not.toHaveBeenCalled()
     expect(listRelations).not.toHaveBeenCalled()
@@ -433,7 +427,6 @@ describe('Rail Transit base data polling store', () => {
     expect('deleteAp' in store).toBe(false)
     expect('updateDevice' in store).toBe(false)
     expect(store.editSession?.can_write).toBe(false)
-    vi.useRealTimers()
   })
 
   it('applies only after copy-write authorization and refreshes the audit list', async () => {

@@ -23,6 +23,7 @@ _OPTIONAL_CAPABILITIES = frozenset(
         "wlan_ap_unauthenticated",
         "wlan_ap_lldp",
         "wlan_ap_group",
+        "wlan_ap_model",
         "wlan_ap_verbose_all",
         "wlan_ap_verbose_name",
     }
@@ -60,7 +61,7 @@ class H3cAcCommandProfile:
 
     @property
     def fit_ap_resource_commands(self) -> tuple[str, ...]:
-        return self._capability_commands(
+        capabilities = [
             "session_prepare",
             "wlan_ap_all",
             "wlan_ap_address",
@@ -71,6 +72,14 @@ class H3cAcCommandProfile:
             "wlan_ap_unauthenticated",
             "wlan_ap_lldp",
             "wlan_ap_group",
+        ]
+        # Comware V5 exposes the AP group membership under ap-model.  Do not
+        # issue the extra command to V7/V9 devices where it is not part of the
+        # verified resource contract.
+        if self.version == "V5":
+            capabilities.append("wlan_ap_model")
+        return self._capability_commands(
+            *capabilities,
         )
 
     @property

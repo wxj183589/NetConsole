@@ -11,6 +11,7 @@ from netconsole.models.device import (
     normalize_device_vendor_text,
     normalize_project_phase,
     normalize_work_scope_status,
+    normalize_debugging_status,
     validate_device_vendor_type,
 )
 from netconsole.models.device_classification import (
@@ -55,6 +56,7 @@ ProjectPhaseValue = Literal[
     "phase_1", "phase_2", "phase_3", "other", "unspecified"
 ]
 WorkScopeStatusValue = Literal["included", "excluded"]
+DebuggingStatusValue = Literal["included", "excluded", "unspecified"]
 
 
 class DeviceCapabilityDTO(ApiModel):
@@ -129,6 +131,7 @@ class DeviceListItemDTO(ApiModel):
     remark: str = ""
     project_phase: ProjectPhaseValue = "unspecified"
     work_scope_status: WorkScopeStatusValue = "included"
+    debugging_status: DebuggingStatusValue = "included"
     work_scope_reason: str = ""
     work_scope_updated_at: str = ""
     primary_address: str = ""
@@ -276,6 +279,28 @@ class DeviceDetailDTO(ApiModel):
     trackside_ap_business: list[dict[str, object | None]] = Field(default_factory=list)
 
 
+class DeviceInterfaceEngineeringOverrideRequest(ApiModel):
+    project_phase_override: str | None = None
+    debugging_status_override: Literal["included", "excluded", "unspecified"] | None = None
+    collect_enabled_override: bool | None = None
+    reason: str = Field(default="", max_length=1000)
+    updated_by: str = Field(default="local_user", max_length=120)
+
+
+class DeviceInterfaceEngineeringScopeDTO(ApiModel):
+    device_uuid: str
+    interface_name: str
+    project_phase: str
+    debugging_status: Literal["included", "excluded", "unspecified"]
+    collect_enabled: bool
+    project_phase_source: Literal["inherited", "custom"]
+    debugging_status_source: Literal["inherited", "custom"]
+    collect_enabled_source: Literal["inherited", "custom"]
+    reason: str = ""
+    updated_by: str = ""
+    updated_at: str = ""
+
+
 class DeviceWriteRequestDTO(ApiModel):
     """设备写入字段；普通详情不读秘密，清除必须显式声明。"""
 
@@ -291,6 +316,7 @@ class DeviceWriteRequestDTO(ApiModel):
     device_subcategory: str = Field(default="", max_length=40)
     project_phase: ProjectPhaseValue = DEFAULT_PROJECT_PHASE
     work_scope_status: WorkScopeStatusValue = DEFAULT_WORK_SCOPE_STATUS
+    debugging_status: DebuggingStatusValue = "included"
     work_scope_reason: str = Field(default="", max_length=1000)
     primary_address: str = Field(default="", max_length=255)
     backup_address: str = Field(default="", max_length=255)
@@ -603,6 +629,7 @@ class DeviceClassificationUpdateRequestDTO(ApiModel):
     device_uuids: list[str] = Field(min_length=1, max_length=500)
     project_phase: ProjectPhaseValue | None = None
     work_scope_status: WorkScopeStatusValue | None = None
+    debugging_status: DebuggingStatusValue | None = None
     device_vendor: str | None = Field(default=None, max_length=40)
     device_category: str | None = Field(default=None, max_length=40)
     device_subcategory: str | None = Field(default=None, max_length=40)
@@ -617,6 +644,11 @@ class DeviceClassificationUpdateRequestDTO(ApiModel):
     @classmethod
     def normalize_status(cls, value: object) -> str | None:
         return None if value is None else normalize_work_scope_status(value)
+
+    @field_validator("debugging_status", mode="before")
+    @classmethod
+    def normalize_debugging(cls, value: object) -> str | None:
+        return None if value is None else normalize_debugging_status(value)
 
     @field_validator("device_vendor", mode="before")
     @classmethod
@@ -640,6 +672,7 @@ class DeviceClassificationUpdateRequestDTO(ApiModel):
             for value in (
                 self.project_phase,
                 self.work_scope_status,
+                self.debugging_status,
                 self.device_vendor,
                 self.device_category,
                 self.device_subcategory,
@@ -908,6 +941,7 @@ class DeviceExportRequestDTO(ApiModel):
         "all", "phase_1", "phase_2", "phase_3", "other", "unspecified"
     ] = "all"
     work_scope_status: Literal["all", "included", "excluded"] = "included"
+    debugging_status: Literal["all", "included", "excluded", "unspecified"] = "all"
     group_values: list[str] = Field(default_factory=list, max_length=100)
     vendor_values: list[str] = Field(default_factory=list, max_length=100)
     device_type_values: list[str] = Field(default_factory=list, max_length=100)
@@ -915,6 +949,7 @@ class DeviceExportRequestDTO(ApiModel):
     device_subcategory_values: list[str] = Field(default_factory=list, max_length=100)
     project_phase_values: list[str] = Field(default_factory=list, max_length=100)
     work_scope_status_values: list[str] = Field(default_factory=list, max_length=100)
+    debugging_status_values: list[str] = Field(default_factory=list, max_length=100)
     connection_status_values: list[str] = Field(default_factory=list, max_length=6)
     include_credentials: bool = False
 

@@ -24,6 +24,11 @@ from netconsole.core.storage.device_state_retention import (
     upsert_device_lldp_current_and_history,
     upsert_device_optical_current_and_history,
 )
+from netconsole.repositories.device_interface_engineering_repository import (
+    DeviceInterfaceEngineeringRepository,
+)
+from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
+from netconsole.services.interface_engineering_scope import annotate_interface_rows
 from netconsole.utils.interface_normalize import normalize_interface_name
 from netconsole.utils.interface_sort import interface_sort_key
 from netconsole.utils.natural_sort import natural_text_key
@@ -443,7 +448,8 @@ class DeviceFactRepository:
                 (device_uuid,),
             ).fetchall()
         latest = _latest_rows_by_interface([dict(row) for row in rows], "interface_name")
-        return sorted(latest, key=lambda row: interface_sort_key(row.get("interface_name")))
+        ordered = sorted(latest, key=lambda row: interface_sort_key(row.get("interface_name")))
+        return self._annotate_interface_engineering(device_uuid, ordered)
 
     def list_device_interfaces_for_uuids(
         self, device_uuids: list[str]
@@ -451,9 +457,12 @@ class DeviceFactRepository:
         values = self._normalized_device_uuids(device_uuids)
         grouped = self._list_current_rows_for_devices("device_interfaces", values)
         return {
-            device_uuid: sorted(
-                _latest_rows_by_interface(rows, "interface_name"),
-                key=lambda row: interface_sort_key(row.get("interface_name")),
+            device_uuid: self._annotate_interface_engineering(
+                device_uuid,
+                sorted(
+                    _latest_rows_by_interface(rows, "interface_name"),
+                    key=lambda row: interface_sort_key(row.get("interface_name")),
+                ),
             )
             for device_uuid, rows in grouped.items()
         }
@@ -486,7 +495,7 @@ class DeviceFactRepository:
             ("media_type", media_type),
         ):
             _append_value_filter(clauses, params, field, selected)
-        return self._current_page(
+        rows, total = self._current_page(
             "device_interfaces",
             "interface_name",
             clauses,
@@ -496,12 +505,53 @@ class DeviceFactRepository:
             sort_by=sort_by,
             sort_order=sort_order,
         )
+        return self._annotate_interface_engineering(device_uuid, rows), total
 
     def get_device_interface(
         self, device_uuid: str, interface_name: str
     ) -> dict[str, object | None] | None:
-        return self._get_current_interface_row(
+        row = self._get_current_interface_row(
             "device_interfaces", "interface_name", device_uuid, interface_name
+        )
+        return self._annotate_interface_engineering(device_uuid, [row])[0] if row else None
+
+    def _annotate_interface_engineering(
+        self,
+        device_uuid: str,
+        rows: list[dict[str, object | None]],
+    ) -> list[dict[str, object | None]]:
+        if not rows:
+            return rows
+        device_phase = "unspecified"
+        collect_enabled = True
+        debugging_status = "unspecified"
+        with self.database.connect_readonly() as conn:
+            row = conn.execute(
+                f"SELECT project_phase, work_scope_status FROM {device_engineering_read_source(conn)} d WHERE d.device_uuid=?",
+                (device_uuid,),
+            ).fetchone()
+            if row is not None:
+                device_phase = str(row["project_phase"] or "unspecified")
+                collect_enabled = str(row["work_scope_status"] or "included") == "included"
+            tables = {str(item[0]) for item in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if {"rail_infra_device_project", "rail_infra_project"} <= tables:
+                statuses = {
+                    str(item[0] or "").strip().casefold()
+                    for item in conn.execute(
+                        "SELECT engineering_status FROM rail_infra_device_project WHERE device_uuid=?",
+                        (device_uuid,),
+                    )
+                    if str(item[0] or "").strip().casefold() in {"included", "excluded"}
+                }
+                if len(statuses) == 1:
+                    debugging_status = next(iter(statuses))
+        overrides = DeviceInterfaceEngineeringRepository(self.database).list_overrides(device_uuid)
+        return annotate_interface_rows(
+            rows,
+            device_project_phase=device_phase,
+            device_debugging_status=debugging_status,
+            device_collect_enabled=collect_enabled,
+            overrides=overrides,
         )
 
     def append_interface_history(

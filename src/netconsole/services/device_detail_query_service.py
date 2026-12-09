@@ -227,6 +227,7 @@ class DeviceDetailQueryService:
             device_type=_text(device.device_type),
             project_phase=str(device.project_phase or "unspecified"),
             work_scope_status=str(device.work_scope_status or "included"),
+            debugging_status=str(device.debugging_status or "included"),
             work_scope_reason=_text(device.work_scope_reason),
             work_scope_updated_at=_text(device.work_scope_updated_at),
             station=_text(device.station),
@@ -979,6 +980,22 @@ class DeviceDetailQueryService:
             optical_status=optical_status,
             lldp_summary=lldp_summary,
             collected_at=_text(row.get("collected_at")),
+            engineering_scope=row.get("engineering_scope") or {},
+            engineering_project_phase=str((row.get("engineering_scope") or {}).get("project_phase") or "unspecified"),
+            engineering_debugging_status=str((row.get("engineering_scope") or {}).get("debugging_status") or "unspecified"),
+            engineering_collect_enabled=bool((row.get("engineering_scope") or {}).get("collect_enabled", True)),
+            engineering_scope_source=(
+                "custom"
+                if any(
+                    str((row.get("engineering_scope") or {}).get(field) or "") == "custom"
+                    for field in (
+                        "project_phase_source",
+                        "debugging_status_source",
+                        "collect_enabled_source",
+                    )
+                )
+                else "inherited"
+            ),
         )
 
     def _optical_rx_threshold(self) -> float:

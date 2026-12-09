@@ -21,6 +21,7 @@ import { useDeviceConsoleTab } from '../../../composables/useDeviceConsoleTab'
 import RelationshipEditor from './RelationshipEditor.vue'
 import InfrastructureTreeNode from './InfrastructureTreeNode.vue'
 import OrganizationAssetsDialog from './OrganizationAssetsDialog.vue'
+import DeviceArchiveMaintenanceDialog from '../../../views/devices/DeviceArchiveMaintenanceDialog.vue'
 import OrganizationNodeDialog from './OrganizationNodeDialog.vue'
 import InfrastructureStationWorkbench from './InfrastructureStationWorkbench.vue'
 import InfrastructureControlCenterWorkbench from './InfrastructureControlCenterWorkbench.vue'
@@ -67,6 +68,7 @@ const selectedRows = ref<InfrastructureDevice[]>([])
 const assetTargets = ref<string[]>([])
 const phaseFilters = ref<string[]>([])
 const debuggingFilters = ref<string[]>([])
+const collectionFilters = ref<string[]>([])
 const { openDeviceConsoleTab } = useDeviceConsoleTab()
 const kindOptions = [
   ['cocc','中心控制室'], ['bocc','备用控制室'], ['station','正线车站'],
@@ -88,6 +90,8 @@ const nodeApFailed = ref(false)
 const nodeApLoading = ref(false)
 const relationshipNodeUid = ref('')
 const assetDialog = ref<'add' | 'edit'>()
+const engineeringMaintenanceVisible = ref(false)
+const engineeringMaintenanceTargets = ref<InfrastructureDevice[]>([])
 const nodeDialog = ref<'add' | 'edit'>()
 const contextMenu = ref<{ x: number; y: number; node: InfrastructureNode }>()
 const mergeDialog = ref(false)
@@ -132,9 +136,11 @@ const fields = computed(() => {
 const devices = computed(() => uniqueDevices((showUnassociated.value ? snapshot.value?.unassociated_devices : node.value?.devices) ?? []))
 const lineDevices = computed(() => uniqueDevices(snapshot.value?.nodes.flatMap(item => item.devices) ?? []))
 function deviceStages(item: InfrastructureDevice): string[] {
+  if (item.project_phase && item.project_phase !== 'unspecified') return [item.project_phase]
   return item.engineering_properties?.map(property => property.construction_stage) ?? []
 }
 function deviceDebuggingStatuses(item: InfrastructureDevice): string[] {
+  if (item.debugging_status) return [item.debugging_status]
   return item.engineering_properties?.map(property => property.debugging_status) ?? []
 }
 function deviceStageText(item: InfrastructureDevice): string {
@@ -144,12 +150,16 @@ function deviceDebuggingText(item: InfrastructureDevice): string {
   const labels: Record<string, string> = { included: '是', excluded: '否', unspecified: '未指定' }
   return [...new Set(deviceDebuggingStatuses(item))].map(value => labels[value] || value).join('、') || '未指定'
 }
+function deviceCollectionText(item: InfrastructureDevice): string {
+  return item.work_scope_status === 'excluded' ? '不参与收集' : item.work_scope_status === 'included' ? '参与收集' : '未指定'
+}
 const deviceRows = computed(() => {
   const query = search.value.trim().toLocaleLowerCase()
   const scope = node.value || showUnassociated.value ? devices.value : lineDevices.value
   return scope.filter(item => [item.name, item.device_type, item.role, item.vendor, item.primary_address].some(value => value?.toLocaleLowerCase().includes(query))
     && (!phaseFilters.value.length || deviceStages(item).some(value => phaseFilters.value.includes(value)))
-    && (!debuggingFilters.value.length || deviceDebuggingStatuses(item).some(value => debuggingFilters.value.includes(value))))
+    && (!debuggingFilters.value.length || deviceDebuggingStatuses(item).some(value => debuggingFilters.value.includes(value)))
+    && (!collectionFilters.value.length || collectionFilters.value.includes(item.work_scope_status || 'included')))
 })
 const phaseLabels: Record<string, string> = { phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' }
 const deviceColumns: NcTableColumn<InfrastructureDevice>[] = [
@@ -160,7 +170,8 @@ const deviceColumns: NcTableColumn<InfrastructureDevice>[] = [
   { key: 'device_type', label: '设备类型', sortable: 'custom' },
   { key: 'model', label: '型号', sortable: 'custom' },
   { key: 'project_phase', label: '建设阶段', displayValue: deviceStageText },
-  { key: 'work_scope_status', label: '参与调试', displayValue: deviceDebuggingText },
+  { key: 'debugging_status', label: '参与调试', displayValue: deviceDebuggingText },
+  { key: 'work_scope_status', label: '参与收集', displayValue: deviceCollectionText },
   { key: 'role', label: '关联关系', sortable: 'custom' },
   { key: 'actions', label: '操作', valueType: 'actions', actionLabels: ['详情', '档案', '控制台'] },
 ]
@@ -181,7 +192,7 @@ const otherDeviceCount = computed(() => Math.max(0, scopedDevices.value.length -
 const canWriteOrganization = computed(() => Boolean(snapshot.value?.organization_initialized && snapshot.value.organization_writable
   && isFeatureEnabled('capability.rail_infrastructure.write')))
 const canMaintainDevices = computed(() => canWriteOrganization.value)
-watch([search, selectedUid, showUnassociated, pageSize, phaseFilters, debuggingFilters], () => { page.value = 1 })
+watch([search, selectedUid, showUnassociated, pageSize, phaseFilters, debuggingFilters, collectionFilters], () => { page.value = 1 })
 watch(page, () => { selectedRows.value = [] })
 watch(activeNodeTab, () => { page.value = 1; sort.value = undefined; selectedRows.value = [] })
 watch(listTotal, total => { page.value = Math.min(page.value, Math.max(1, Math.ceil(total / pageSize.value))) })
@@ -209,8 +220,8 @@ function editSelectedNode(): void {
   else if (node.value.kind !== 'train') nodeDialog.value = 'edit'
 }
 function openMaintenance(rows: InfrastructureDevice[]): void {
-  assetTargets.value = rows.map(row => row.device_uuid)
-  assetDialog.value = 'edit'
+  engineeringMaintenanceTargets.value = [...rows]
+  engineeringMaintenanceVisible.value = true
 }
 function saveWorkbenchState(): void {
   if (snapshot.value?.site_id !== props.siteId) return
@@ -637,7 +648,7 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
             <div v-if="snapshot" class="overview-cards">
               <button type="button"><span>设备总数</span><strong>{{ scopedDevices.length }}</strong></button>
               <button type="button"><span>交换机</span><strong>{{ switchCount }}</strong></button>
-              <button type="button"><span>轨旁 AP</span><strong>{{ apCount }}</strong></button>
+              <button type="button"><span>静态 AP 拓扑</span><strong>{{ apCount }}</strong></button>
               <button type="button"><span>其他设备</span><strong>{{ otherDeviceCount }}</strong></button>
             </div>
             <div class="list-toolbar">
@@ -649,6 +660,8 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
                 :labels="{ phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定' }" placeholder="全部建设阶段" />
               <NcMultiValueFilter v-model="debuggingFilters" :options="['included','excluded','unspecified']"
                 :labels="{ included: '参与调试', excluded: '不参与调试', unspecified: '未指定' }" placeholder="全部调试状态" />
+              <NcMultiValueFilter v-model="collectionFilters" :options="['included','excluded']"
+                :labels="{ included: '参与收集', excluded: '不参与收集' }" placeholder="全部收集范围" />
               <el-button v-if="canMaintainDevices && selectedRows.length" @click="openMaintenance(selectedRows)">批量设置（{{ selectedRows.length }}）</el-button>
             </div>
             <div class="organization-table">
@@ -672,18 +685,19 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
             <el-empty v-else description="请选择一个组织节点查看静态资料" />
             <div v-if="node" class="business-links">
               <el-button v-if="['station','depot','parking_yard','section'].includes(node.kind)" @click="openBaseData('stations')">在基础资料中查看站点与区间</el-button>
-              <el-button v-if="['station','depot','parking_yard','section'].includes(node.kind)" @click="openBaseData('trackside-ap')">在基础资料中查看轨旁 AP</el-button>
+              <el-button v-if="['station','depot','parking_yard','section'].includes(node.kind)" @click="openBaseData('trackside-ap')">查看静态 AP 拓扑关系</el-button>
             </div>
           </section>
 
           <section v-show="activeNodeTab === 'engineering'" class="tab-workspace detail-workspace" aria-label="工程属性">
-            <header class="tab-heading"><div><h3>工程属性</h3><p>建设阶段和参与调试由组织结构统一维护</p></div><el-button v-if="canMaintainDevices && scopedDevices.length" type="primary" @click="openMaintenance(selectedRows.length ? selectedRows : scopedDevices)">批量编辑</el-button></header>
+            <header class="tab-heading"><div><h3>设备工程属性</h3><p>建设阶段、参与调试和参与收集直接归属设备，组织关系单独维护</p></div><el-button v-if="canMaintainDevices && scopedDevices.length" type="primary" @click="openMaintenance(selectedRows.length ? selectedRows : scopedDevices)">批量编辑</el-button></header>
             <div class="engineering-summary">
               <article><span>建设阶段</span><strong>{{ node?.construction_stage ? phaseLabels[node.construction_stage] : [...new Set(scopedDevices.flatMap(deviceStages))].map(value => phaseLabels[value] || value).join('、') || '未指定' }}</strong></article>
               <article><span>参与调试</span><strong>{{ node?.debugging_status === 'included' ? '是' : node?.debugging_status === 'excluded' ? '否' : [...new Set(scopedDevices.flatMap(deviceDebuggingStatuses))].map(value => value === 'included' ? '是' : value === 'excluded' ? '否' : '未指定').join('、') || '未指定' }}</strong></article>
+              <article><span>参与收集</span><strong>{{ [...new Set(scopedDevices.map(device => device.work_scope_status || 'included'))].map(value => value === 'included' ? '是' : '否').join('、') }}</strong></article>
               <article><span>关联设备</span><strong>{{ scopedDevices.length }}</strong></article>
             </div>
-            <div class="engineering-device-list"><article v-for="device in scopedDevices" :key="device.device_uuid"><button type="button" @click="selectDevice(device)">{{ device.name }}</button><span>{{ deviceStageText(device) }}</span><span>{{ deviceDebuggingText(device) }}</span><el-button v-if="canMaintainDevices" link type="primary" @click="openMaintenance([device])">编辑</el-button></article><el-empty v-if="!scopedDevices.length" description="当前节点没有关联设备" /></div>
+            <div class="engineering-device-list"><article v-for="device in scopedDevices" :key="device.device_uuid"><button type="button" @click="selectDevice(device)">{{ device.name }}</button><span>{{ deviceStageText(device) }}</span><span>{{ deviceDebuggingText(device) }}</span><span>{{ deviceCollectionText(device) }}</span><el-button v-if="canMaintainDevices" link type="primary" @click="openMaintenance([device])">编辑</el-button></article><el-empty v-if="!scopedDevices.length" description="当前节点没有关联设备" /></div>
           </section>
 
           <section v-show="activeNodeTab === 'relations'" class="tab-workspace detail-workspace" aria-label="关联关系">
@@ -713,9 +727,8 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
           </dl>
           <div class="business-links">
             <el-button v-if="node.kind === 'depot' || node.kind === 'parking_yard' || node.kind === 'section'" size="small" @click="openBaseData('stations')">站点与区间</el-button>
-            <el-button v-if="node.kind === 'depot' || node.kind === 'parking_yard' || node.kind === 'section'" size="small" @click="openBaseData('trackside-ap')">轨旁 AP</el-button>
+            <el-button v-if="node.kind === 'depot' || node.kind === 'parking_yard' || node.kind === 'section'" size="small" @click="openBaseData('trackside-ap')">静态 AP 拓扑</el-button>
             <el-button v-if="node.kind === 'depot' || node.kind === 'parking_yard'" size="small" @click="openBaseData('trackside-ap-planning')">AP 规划</el-button>
-            <el-button size="small" @click="openBaseData('quality')">质量检查</el-button>
           </div>
           <p v-if="['station','depot','parking_yard'].includes(node.kind)" class="empty-state">{{ t('infrastructure.switch_ap', '交换机关联 AP') }} · {{ nodeApLoading ? t('infrastructure.querying', '查询中') : nodeApFailed ? t('infrastructure.query_failed', '查询失败') : nodeApCount ?? t('infrastructure.count_unconfirmed', '数量未确认') }}</p>
           <details v-if="historyNames.length" class="node-section name-history">
@@ -738,6 +751,7 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
             <div v-if="selectedDevice.primary_address"><dt>管理 IP</dt><dd>{{ selectedDevice.primary_address }}</dd></div>
             <div><dt>建设阶段</dt><dd>{{ deviceStageText(selectedDevice) }}</dd></div>
             <div><dt>参与调试</dt><dd>{{ deviceDebuggingText(selectedDevice) }}</dd></div>
+            <div><dt>参与收集</dt><dd>{{ deviceCollectionText(selectedDevice) }}</dd></div>
             <div v-if="deviceOverview?.model"><dt>{{ t('infrastructure.model', '设备型号') }}</dt><dd>{{ deviceOverview.model }}</dd></div>
             <div v-if="node"><dt>{{ t('infrastructure.owner', '工程节点') }}</dt><dd>{{ node.name }}</dd></div>
             <div v-if="deviceOverview?.engineering_context?.physical_location"><dt>{{ t('infrastructure.location', '安装位置') }}</dt><dd>{{ deviceOverview.engineering_context.physical_location }}</dd></div>
@@ -804,6 +818,18 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
       </div>
       </ContextPanel>
     </div>
+    <DeviceArchiveMaintenanceDialog
+      v-if="engineeringMaintenanceVisible"
+      v-model="engineeringMaintenanceVisible"
+      mode="batch"
+      group="engineering"
+      engineering-only
+      :device-uuids="engineeringMaintenanceTargets.map(device => device.device_uuid)"
+      :selected-devices="engineeringMaintenanceTargets"
+      :categories="[]"
+      :vendors="[]"
+      @saved="engineeringMaintenanceVisible = false; engineeringMaintenanceTargets = []; retry++"
+    />
     <OrganizationAssetsDialog v-if="assetDialog && snapshot" :key="siteId" :site-id="siteId" :nodes="snapshot.nodes"
       :current-uid="node?.uid ?? ''" :add="assetDialog === 'add'" :initial-device-uuids="assetTargets"
       @close="assetDialog = undefined; assetTargets = []" @saved="assetDialog = undefined; assetTargets = []; retry++" />
@@ -957,7 +983,7 @@ defineExpose({ confirmRelationshipNavigation: mayLeaveRelationship, refreshDevic
 .engineering-summary article { display: grid; gap: 7px; padding: 14px 16px; background: var(--nc-bg-page); border: 1px solid var(--nc-border); border-radius: 7px; }
 .engineering-summary span, .engineering-device-list span { color: var(--nc-text-secondary); font-size: 12px; }
 .engineering-device-list { display: grid; border: 1px solid var(--nc-border); border-radius: 7px; }
-.engineering-device-list article { display: grid; grid-template-columns: minmax(180px, 1fr) 120px 120px auto; align-items: center; gap: 12px; min-height: 46px; padding: 8px 12px; border-bottom: 1px solid var(--nc-divider); }
+.engineering-device-list article { display: grid; grid-template-columns: minmax(180px, 1fr) 120px 120px 120px auto; align-items: center; gap: 12px; min-height: 46px; padding: 8px 12px; border-bottom: 1px solid var(--nc-divider); }
 .engineering-device-list article:last-of-type { border-bottom: 0; }
 .engineering-device-list article > button { overflow: hidden; color: var(--el-color-primary); text-align: left; text-overflow: ellipsis; white-space: nowrap; background: transparent; border: 0; cursor: pointer; }
 .history-timeline { display: grid; gap: 0; padding: 0; margin: 0; list-style: none; }

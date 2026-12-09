@@ -21,10 +21,12 @@ class AcApGroupDTO(ApiModel):
     models: list[str] = Field(default_factory=list)
     member_count: int | None = None
     members: list[AcApGroupMemberDTO] = Field(default_factory=list)
+    created_ap_names: list[str] = Field(default_factory=list)
+    not_created_ap_names: list[str] = Field(default_factory=list)
 
 
 class AcApGroupSnapshotDTO(ApiModel):
-    status: Literal["SUCCESS", "EMPTY", "UNAVAILABLE", "FAILED"] = "UNAVAILABLE"
+    status: Literal["SUCCESS", "PARTIAL", "EMPTY", "UNAVAILABLE", "FAILED"] = "UNAVAILABLE"
     message: str = ""
     attempted_at: str = ""
     collected_at: str = ""

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from contextlib import closing
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from netconsole.core.database import Database
@@ -11,6 +14,7 @@ from netconsole.models.ap_identity_index import (
     ApIdentityRevisionState,
 )
 from netconsole.repositories.ap_identity_repository import ApIdentityRepository
+from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
 from netconsole.services.ap_topology import AP_TOPOLOGY_PROJECTION_VERSION
 from netconsole.services.ap_identity.index_builder import build_ap_identity_index
 from netconsole.services.ap_identity.normalizers import format_mac, normalize_mac_key
@@ -32,6 +36,59 @@ _EXACT_ALIAS_ORDER = (
 )
 
 _PEER_ALIAS_ORDER = _EXACT_ALIAS_ORDER[:5]
+
+
+def load_site_affiliations(identity):
+    """Load station affiliations for AP runtime context enrichment.
+
+    Keep the repository dependency at the unified AP identity service boundary;
+    runtime_context only coordinates cache and identity matches.
+    """
+    return RailInfrastructureRepository(
+        identity.repository.database
+    ).station_device_affiliations()
+
+
+def load_site_contexts_from_identity(identity, matches):
+    """Enrich identity matches with site-owned runtime context."""
+    from netconsole.services.ap_identity.runtime_context import ApRuntimeContext
+
+    ids = sorted({match.matched_entity_id for match in matches.values() if match.matched})
+    contexts = {key: ApRuntimeContext(match) for key, match in matches.items()}
+    if not ids:
+        return contexts
+    affiliations = load_site_affiliations(identity)
+    entities = identity.repository.runtime_entity_context_rows(ids, site_id=identity.site_id)
+    with closing(identity.repository.database.connect_readonly()) as conn:
+        conn.execute("BEGIN")
+        attachments = defaultdict(set)
+        for row in conn.execute(
+            "SELECT l.neighbor_mac,l.device_uuid,l.local_interface FROM device_lldp_neighbors l "
+            "JOIN devices d ON d.device_uuid=l.device_uuid "
+            "WHERE l.neighbor_present=1 AND LOWER(TRIM(d.device_type)) IN ('sw','switch','交换机')"
+        ):
+            key = normalize_mac_key(row["neighbor_mac"])
+            if key:
+                attachments[key].add((str(row["device_uuid"]), str(row["local_interface"])))
+    for key, context in contexts.items():
+        match = context.identity
+        entity = entities.get(match.matched_entity_id)
+        if entity is None:
+            continue
+        links = attachments.get(normalize_mac_key(match.effective_ap_mac), set())
+        switch_uuid, port = next(iter(links)) if len(links) == 1 else ("", "")
+        affiliation = affiliations.get(switch_uuid)
+        contexts[key] = replace(
+            context,
+            ap_uuid=str(entity["ac_ap_uuid"] or ""),
+            ac_uuid=str(entity["ac_device_uuid"] or ""),
+            switch_uuid=switch_uuid,
+            switch_port=port,
+            access_station=affiliation.station_id if affiliation and affiliation.status == "matched" else "",
+            design_point_id=str(entity["point_id"] or ""),
+            design_version_id=str(entity["version_id"] or ""),
+        )
+    return contexts
 
 
 class ApIdentityMapService:

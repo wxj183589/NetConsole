@@ -40,6 +40,7 @@ class InfrastructureDeviceDTO(ApiModel):
     model: str = ""
     project_phase: str | None = None
     work_scope_status: Literal["included", "excluded"] | None = None
+    debugging_status: Literal["included", "excluded", "unspecified"] | None = None
     device_type: str
     device_role: str = ''
     role: str = ""
@@ -121,6 +122,7 @@ class OrganizationAssetDTO(ApiModel):
     engineering_properties: list[OrganizationEngineeringPropertyDTO] = Field(default_factory=list)
     legacy_project_phase: str | None = None
     legacy_work_scope_status: Literal["included", "excluded"] | None = None
+    legacy_debugging_status: Literal["included", "excluded", "unspecified"] | None = None
 
 
 class OrganizationCatalogDTO(ApiModel):

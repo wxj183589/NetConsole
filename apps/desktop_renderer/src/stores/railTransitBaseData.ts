@@ -105,7 +105,8 @@ const REFRESH_ENDPOINTS: Record<RefreshEndpointKey, {
   health: { domain: 'health', label: 'Backend 健康检查', path: '/api/health' },
 }
 const SUMMARY_ENDPOINTS: RefreshEndpointKey[] = ['summary']
-const STATIC_ENDPOINTS: RefreshEndpointKey[] = ['stations', 'sections', 'tracksideApPlan', 'tracksideAps', 'issueGroups']
+const STATIC_ENDPOINTS: RefreshEndpointKey[] = ['stations', 'sections', 'tracksideApPlan', 'tracksideAps']
+const QUALITY_ENDPOINTS: RefreshEndpointKey[] = ['issueGroups']
 const RUNTIME_ENDPOINTS: RefreshEndpointKey[] = ['trains', 'vehicleMrs', 'relations']
 const GOVERNANCE_ENDPOINTS: RefreshEndpointKey[] = ['importPolicies', 'importOperations', 'editSession', 'editSnapshot']
 const CORE_ENDPOINTS: RefreshEndpointKey[] = ['summary', 'stations', 'sections', 'tracksideApPlan', 'tracksideAps']
@@ -153,11 +154,11 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
   const healthError = ref<BaseDataRefreshError | null>(null)
   const backendState = ref<'unknown' | 'online' | 'offline'>('unknown')
   const summaryError = computed(() => endpointErrors.summary || null)
-  const staticError = computed(() => errorsFor(STATIC_ENDPOINTS))
+  const staticError = computed(() => errorsFor([...STATIC_ENDPOINTS, 'issueGroups']))
   const runtimeError = computed(() => errorsFor(RUNTIME_ENDPOINTS))
   const governanceError = computed(() => errorsFor(GOVERNANCE_ENDPOINTS))
   const refreshErrors = computed(() => [
-    ...errorsFor([...SUMMARY_ENDPOINTS, ...STATIC_ENDPOINTS, ...RUNTIME_ENDPOINTS, ...GOVERNANCE_ENDPOINTS]),
+    ...errorsFor([...SUMMARY_ENDPOINTS, ...STATIC_ENDPOINTS, ...QUALITY_ENDPOINTS, ...RUNTIME_ENDPOINTS, ...GOVERNANCE_ENDPOINTS]),
     ...(healthError.value ? [healthError.value] : []),
   ])
   const backendOffline = computed(() => backendState.value === 'offline')
@@ -170,12 +171,9 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
   const apFilters = reactive({ query: '', station: '', section: '', line_side: '', uplink_switch: '', uplink_port: '', build_phase: '', source_type: '', location_class: '', has_issue_values: [] as string[], page: 1, page_size: 50, sort_by: 'station_switch_port', sort_order: 'asc' })
   const mrFilters = reactive({ query: '', train: '', mr_roles: [] as string[], has_issue: undefined as boolean | undefined, page: 1, page_size: 50, sort_by: 'train_no', sort_order: 'asc' })
   const issueFilters = reactive({ query: '', blocking_values: [] as string[], needs_confirmation_values: [] as string[], page: 1, page_size: 50 })
-  let summaryTimer: number | null = null
-  let staticTimer: number | null = null
   let summaryRequest: Promise<void> | null = null
   let runtimeRequest: Promise<void> | null = null
   let staticRequest: Promise<void> | null = null
-  let polling = false
   let healthProbe: Promise<void> | null = null
 
   function refreshSummary(probeBackend = true): Promise<void> {
@@ -224,13 +222,6 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
         refreshEndpoint('tracksideAps', () => listTracksideAps(apFilters), (page) => {
           aps.value = page.items
           apTotal.value = page.total
-        }),
-        refreshEndpoint('issueGroups', () => listDataQualityIssueGroups(issueFilters), (page) => {
-          issueGroups.value = page.items
-          issues.value = page.items.flatMap((item) => item.issues)
-          issueTotal.value = page.issue_total
-          issueGroupTotal.value = page.total
-          issueCodeCounts.value = page.code_counts
         }),
       ])
       if (probeBackend) await evaluateBackendReachability()
@@ -405,6 +396,17 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
     await evaluateBackendReachability()
   }
 
+  async function refreshQuality(): Promise<void> {
+    await refreshEndpoint('issueGroups', () => listDataQualityIssueGroups(issueFilters), (page) => {
+      issueGroups.value = page.items
+      issues.value = page.items.flatMap((item) => item.issues)
+      issueTotal.value = page.issue_total
+      issueGroupTotal.value = page.total
+      issueCodeCounts.value = page.code_counts
+    })
+    await evaluateBackendReachability()
+  }
+
   async function refreshVehicleBaseData(): Promise<void> {
     await Promise.all([
       refreshEndpoint('trains', () => listTrains({ page: 1, page_size: 100 }), (page) => {
@@ -476,34 +478,8 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
   function setApPage(page: number): void { apFilters.page = page; void refreshTracksideApBaseData() }
   function applyMrFilters(): void { mrFilters.page = 1; void refreshRuntime() }
   function setMrPage(page: number): void { mrFilters.page = page; void refreshRuntime() }
-  function applyIssueFilters(): void { issueFilters.page = 1; void refreshStatic() }
-  function setIssuePage(page: number): void { issueFilters.page = page; void refreshStatic() }
-
-  function startPolling(): void {
-    if (polling) return
-    polling = true
-    void manualRefresh()
-    scheduleSummary(); scheduleStatic()
-  }
-
-  function stopPolling(): void {
-    polling = false
-    for (const timer of [summaryTimer, staticTimer]) if (timer !== null) window.clearTimeout(timer)
-    summaryTimer = staticTimer = null
-  }
-
-  function scheduleSummary(): void { summaryTimer = schedule(refreshSummary, 30_000, scheduleSummary, SUMMARY_ENDPOINTS) }
-  function scheduleStatic(): void { staticTimer = schedule(refreshStatic, 60_000, scheduleStatic, STATIC_ENDPOINTS) }
-  function schedule(
-    callback: () => Promise<void>,
-    delay: number,
-    again: () => void,
-    keys: RefreshEndpointKey[],
-  ): number | null {
-    if (!polling) return null
-    const repeatedFailure = keys.some((key) => endpointFailureCounts[key] >= 3)
-    return window.setTimeout(async () => { await callback(); if (polling) again() }, repeatedFailure ? 120_000 : delay)
-  }
+  function applyIssueFilters(): void { issueFilters.page = 1; void refreshQuality() }
+  function setIssuePage(page: number): void { issueFilters.page = page; void refreshQuality() }
 
   function errorsFor(keys: RefreshEndpointKey[]): BaseDataRefreshError[] {
     return keys.flatMap((key) => endpointErrors[key] ? [endpointErrors[key]!] : [])
@@ -588,10 +564,9 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
     failures, error, summaryError, staticError, runtimeError, governanceError, refreshErrors, backendOffline,
     apFilters, mrFilters, issueFilters,
     refreshSummary, refreshRuntime, refreshStatic, manualRefresh,
-    refreshStationBaseData, refreshTracksideApBaseData, refreshTracksideApPlanningData, refreshVehicleBaseData,
+    refreshStationBaseData, refreshTracksideApBaseData, refreshTracksideApPlanningData, refreshQuality, refreshVehicleBaseData,
     previewImport, refreshStationSourcePreview, previewStationTemplateFile, previewSectionsFromDraft,
     refreshImportGovernance, refreshEditSession, refreshEditSnapshot, previewClearAll, clearAll, validateChanges, saveChanges, canApplyImport, applyImport, selectImportOperation, rollbackImport,
     applyApFilters, setApPage, applyMrFilters, setMrPage, applyIssueFilters, setIssuePage,
-    startPolling, stopPolling,
   }
 })

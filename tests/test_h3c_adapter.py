@@ -72,6 +72,19 @@ def test_v5_profile_skips_unsupported_ac_overview_without_skipping_ap_inventory(
     assert {"cpu_usage", "memory", "device", "https_port"}.issubset(
         profile.unsupported_capabilities
     )
+    assert "display wlan ap-model" in profile.fit_ap_resource_commands
+
+
+def test_v7_profile_does_not_add_v5_ap_model_command():
+    device = Device(device_type="AC", device_vendor="H3C")
+    facts = identify_device_platform(
+        vendor="H3C",
+        device_type="AC",
+        software_version="H3C Comware Software, Version 7.1.070, Release 3507P12",
+    )
+    profile = H3cAcCommandProfile(device, platform_facts=facts)
+
+    assert "display wlan ap-model" not in profile.fit_ap_resource_commands
 
 
 def test_parser_interfaces_keep_management_ports_and_chinese_descriptions():

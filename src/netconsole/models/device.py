@@ -92,11 +92,18 @@ class WorkScopeStatus(StrEnum):
     EXCLUDED = "excluded"
 
 
+class DebuggingStatus(StrEnum):
+    INCLUDED = "included"
+    EXCLUDED = "excluded"
+    UNSPECIFIED = "unspecified"
+
+
 # Defaults for newly created assets. Historical ``unspecified`` rows are not
 # migrated by this change; these constants only apply when a new write omits
 # the fields.
 DEFAULT_PROJECT_PHASE = ProjectPhase.PHASE_1.value
 DEFAULT_WORK_SCOPE_STATUS = WorkScopeStatus.INCLUDED.value
+DEFAULT_DEBUGGING_STATUS = DebuggingStatus.INCLUDED.value
 
 
 PROJECT_PHASE_LABELS = {
@@ -107,8 +114,8 @@ PROJECT_PHASE_LABELS = {
     ProjectPhase.UNSPECIFIED.value: "未指定",
 }
 WORK_SCOPE_STATUS_LABELS = {
-    WorkScopeStatus.INCLUDED.value: "参与当前调试",
-    WorkScopeStatus.EXCLUDED.value: "暂不参与",
+    WorkScopeStatus.INCLUDED.value: "参与收集",
+    WorkScopeStatus.EXCLUDED.value: "不参与收集",
 }
 LEGACY_OPERATION_STATUS_LABELS = {
     "in_service": "在用",
@@ -155,6 +162,18 @@ def normalize_work_scope_status(value: object) -> str:
     normalized = aliases.get(text.casefold())
     if normalized is None:
         raise ValueError(f"不支持的当前工作状态：{text or '空值'}")
+    return normalized
+
+
+def normalize_debugging_status(value: object) -> str:
+    text = str(value or "").strip().casefold()
+    aliases = {
+        "included": "included", "excluded": "excluded", "unspecified": "unspecified",
+        "参与调试": "included", "不参与调试": "excluded", "未指定": "unspecified",
+    }
+    normalized = aliases.get(text)
+    if normalized is None:
+        raise ValueError(f"不支持的调试状态：{text or '空值'}")
     return normalized
 
 
@@ -258,6 +277,7 @@ class Device:
     device_type: str | None = "SW"
     project_phase: str = DEFAULT_PROJECT_PHASE
     work_scope_status: str = DEFAULT_WORK_SCOPE_STATUS
+    debugging_status: str = DEFAULT_DEBUGGING_STATUS
     work_scope_reason: str | None = None
     work_scope_updated_at: str | None = None
     work_scope_updated_by: str | None = None
@@ -322,6 +342,8 @@ class Device:
             kwargs["work_scope_status"] = normalize_work_scope_status(
                 kwargs["work_scope_status"]
             )
+        if "debugging_status" in kwargs:
+            kwargs["debugging_status"] = normalize_debugging_status(kwargs["debugging_status"])
         field_names = set(self.field_names())
         unknown = set(kwargs) - field_names
         if unknown:

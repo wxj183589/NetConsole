@@ -124,6 +124,7 @@ class RailInfrastructureRepository:
                 "COALESCE(d.primary_address, '') AS primary_address" if "primary_address" in columns else "'' AS primary_address",
                 "d.project_phase" if "project_phase" in columns else "NULL AS project_phase",
                 "d.work_scope_status" if "work_scope_status" in columns else "NULL AS work_scope_status",
+                "d.debugging_status" if "debugging_status" in columns else "'unspecified' AS debugging_status",
                 "COALESCE((SELECT f.model FROM device_facts f WHERE f.device_uuid=d.device_uuid), '') AS model"
                 if "device_facts" in tables and "model" in {row[1] for row in conn.execute("PRAGMA table_info(device_facts)")}
                 else "'' AS model",
@@ -523,7 +524,8 @@ class RailInfrastructureRepository:
                 "SELECT d.device_uuid, d.name, COALESCE(d.primary_address, '') AS address, "
                 f"{mac} AS mac, {serial} AS serial, "
                 "COALESCE(d.device_type, '') AS device_type, COALESCE(g.name, '') AS group_name, "
-                f"d.project_phase AS legacy_project_phase, d.work_scope_status AS legacy_work_scope_status FROM {device_engineering_read_source(conn)} d "
+                f"d.project_phase AS legacy_project_phase, d.work_scope_status AS legacy_work_scope_status, "
+                f"COALESCE(d.debugging_status, 'unspecified') AS legacy_debugging_status FROM {device_engineering_read_source(conn)} d "
                 f"{facts_join} LEFT JOIN device_groups g ON g.id=d.group_id AND g.site_id=? ORDER BY d.name, d.device_uuid",
                 (site_id,),
             )

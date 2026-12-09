@@ -81,6 +81,7 @@ import type {
   DeviceListSortField,
   ProjectPhase,
   WorkScopeStatus,
+  DebuggingStatus,
   DevicePage,
   DeviceSecretField,
   DeviceTaskReference,
@@ -305,6 +306,7 @@ const filters = reactive({
   connection_status_values: [] as string[],
   project_phase: 'all' as ProjectPhase | 'all',
   work_scope_status: 'included' as WorkScopeStatus | 'all',
+  debugging_status: 'all' as DebuggingStatus | 'all',
   group_values: [] as string[],
   vendor_values: [] as string[],
   device_type_values: [] as string[],
@@ -312,6 +314,7 @@ const filters = reactive({
   device_subcategory_values: [] as string[],
   project_phase_values: [] as string[],
   work_scope_status_values: ['included'] as string[],
+  debugging_status_values: [] as string[],
   sort_by: 'default' as DeviceListSortField,
   sort_order: 'asc' as 'asc' | 'desc',
   page: 1,
@@ -344,6 +347,7 @@ const deviceColumns = computed<NcTableColumn<DeviceListItem>[]>(() => [
   { key: 'primary_address', label: '管理 IP', valueType: 'ip', minWidth: 160, maxWidth: 280, stretch: 'normal', stretchWeight: 2 },
   { key: 'device_vendor', label: '厂商', valueType: 'text', minWidth: 132, maxWidth: 420, stretch: 'normal', stretchWeight: 2, displayValue: (row) => row.vendor_label || row.device_vendor || '未分类' },
   { key: 'device_subcategory', label: '设备类型', valueType: 'text', minWidth: 156, maxWidth: 520, stretch: 'normal', stretchWeight: 3, displayValue: (row) => row.device_subcategory_label || '未分类' },
+  { key: 'debugging_status', label: '参与调试', valueType: 'status', cellKind: 'tag', width: 112, stretch: 'none', displayValue: (row) => row.debugging_status === 'included' ? '参与调试' : row.debugging_status === 'excluded' ? '不参与调试' : '未指定' },
   { key: 'connection_status', label: '连接状态', valueType: 'status', cellKind: 'tag', width: 116, stretch: 'none' },
   { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['详情', '编辑', '更多'], width: 184, fixed: 'right', stretch: 'none' },
 ])
@@ -621,6 +625,7 @@ const filterReloadKey = computed(() => JSON.stringify({
   connection_status_values: filters.connection_status_values,
   project_phase_values: filters.project_phase_values,
   work_scope_status_values: filters.work_scope_status_values,
+  debugging_status_values: filters.debugging_status_values,
   sort_by: filters.sort_by,
   sort_order: filters.sort_order,
 }))
@@ -737,6 +742,7 @@ async function initializeSiteContext(committedSiteId = ''): Promise<void> {
   Object.assign(filters, savedTab?.filters ?? defaults)
   filters.project_phase_values = []
   filters.work_scope_status_values = ['included']
+  filters.debugging_status_values = []
   filters.sort_by = 'default'
   filters.sort_order = 'asc'
   if (savedTab) {
@@ -824,6 +830,7 @@ async function loadDevices(resetPage = false, preserveSelection = false): Promis
       connection_status_values: filters.connection_status_values,
       project_phase_values: filters.project_phase_values,
       work_scope_status_values: filters.work_scope_status_values,
+      debugging_status_values: filters.debugging_status_values,
       project_phase: 'all',
       work_scope_status: 'all',
       page: filters.page,
@@ -1861,6 +1868,7 @@ function currentExportFilters(
     device_subcategory_values: [...filters.device_subcategory_values],
     project_phase_values: [...filters.project_phase_values],
     work_scope_status_values: [...filters.work_scope_status_values],
+    debugging_status_values: [...filters.debugging_status_values],
     connection_status_values: [...filters.connection_status_values],
     project_phase: 'all',
     work_scope_status: 'all',
@@ -2334,12 +2342,13 @@ function deviceListErrorMessage(cause: unknown): string {
       <NcMultiValueFilter v-model="filters.device_subcategory_values" :options="subtypeOptions" :labels="subcategoryLabels" placeholder="全部子类" />
       <NcMultiValueFilter v-model="filters.connection_status_values" :options="['UNKNOWN', 'TESTING', 'REACHABLE', 'UNREACHABLE', 'AUTH_FAILED', 'ERROR']" :labels="{ UNKNOWN: '未测试', TESTING: '测试中', REACHABLE: '可达', UNREACHABLE: '不可达', AUTH_FAILED: '认证失败', ERROR: '任务异常' }" placeholder="全部连接状态" />
       <NcMultiValueFilter v-model="filters.vendor_values" :options="vendorFilterOptions.map((vendor) => vendor.value)" :labels="Object.fromEntries(vendorFilterOptions.map((vendor) => [vendor.value, vendor.label]))" allow-custom placeholder="全部厂商" />
+      <NcMultiValueFilter v-model="filters.debugging_status_values" :options="['included', 'excluded', 'unspecified']" :labels="{ included: '参与调试', excluded: '不参与调试', unspecified: '未指定' }" placeholder="全部调试状态" />
       </div>
     </div>
 
     <el-alert
       v-if="!(filters.work_scope_status_values.length === 1 && filters.work_scope_status_values[0] === 'included')"
-      title="当前正在查看包含暂不参与当前调试的设备。这些设备默认不参与自动任务，但仍可筛选查看并执行明确的手动操作。"
+      title="当前正在查看包含不参与收集的设备。这些设备默认不参与自动任务，但仍可筛选查看并执行明确的手动操作。"
       type="info"
       :closable="false"
       show-icon

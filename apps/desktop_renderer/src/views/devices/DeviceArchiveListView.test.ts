@@ -108,7 +108,7 @@ describe('device archive workbench', () => {
     expect(source).toContain('批量设置')
     expect(source).toContain(".archive-detail-drawer { display: contents; }")
     expect(source).toContain('编辑基本资料')
-    expect(source).not.toContain('编辑工程属性')
+    expect(source).toContain('编辑工程属性')
     expect(source).not.toContain('编辑关联关系')
   })
 

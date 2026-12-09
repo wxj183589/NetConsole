@@ -39,6 +39,8 @@ from netconsole.models.api.device_management import (
     DeviceDeleteRequestDTO,
     DeviceDeletionTokenDTO,
     DeviceDetailDTO,
+    DeviceInterfaceEngineeringOverrideRequest,
+    DeviceInterfaceEngineeringScopeDTO,
     DeviceEditProfileDTO,
     DeviceDeletionTokenRequestDTO,
     DeviceExternalTerminalActionDTO,
@@ -155,6 +157,10 @@ def list_devices(
         default="included",
         pattern="^(all|included|excluded)$",
     ),
+    debugging_status: str = Query(
+        default="all",
+        pattern="^(all|included|excluded|unspecified)$",
+    ),
     group_values: list[str] | None = Query(default=None),
     vendor_values: list[str] | None = Query(default=None),
     device_type_values: list[str] | None = Query(default=None),
@@ -162,6 +168,7 @@ def list_devices(
     device_subcategory_values: list[str] | None = Query(default=None),
     project_phase_values: list[str] | None = Query(default=None),
     work_scope_status_values: list[str] | None = Query(default=None),
+    debugging_status_values: list[str] | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=200),
     sort_by: str = Query(
@@ -181,6 +188,7 @@ def list_devices(
             connection_status_values=connection_status_values,
             project_phase=project_phase,
             work_scope_status=work_scope_status,
+            debugging_status=debugging_status,
             group_values=group_values,
             vendor_values=vendor_values,
             device_type_values=device_type_values,
@@ -188,6 +196,7 @@ def list_devices(
             device_subcategory_values=device_subcategory_values,
             project_phase_values=project_phase_values,
             work_scope_status_values=work_scope_status_values,
+            debugging_status_values=debugging_status_values,
             page=page,
             page_size=page_size,
             sort_by=sort_by,
@@ -639,6 +648,25 @@ def device_interface_detail(
 ) -> DeviceInterfaceDetailDTO:
     return _not_found(
         lambda: _detail_service(request).interface_detail(device_uuid, interface_name),
+        "设备或接口不存在",
+    )
+
+
+@router.post(
+    "/devices/{device_uuid}/interfaces/{interface_name:path}/engineering",
+    response_model=DeviceInterfaceEngineeringScopeDTO,
+    dependencies=[Depends(require_feature("capability.devices.write"))],
+)
+def update_device_interface_engineering(
+    request: Request,
+    device_uuid: str,
+    interface_name: str,
+    payload: DeviceInterfaceEngineeringOverrideRequest,
+) -> DeviceInterfaceEngineeringScopeDTO:
+    return _not_found(
+        lambda: _service(request).update_device_interface_engineering(
+            device_uuid, interface_name, payload
+        ),
         "设备或接口不存在",
     )
 

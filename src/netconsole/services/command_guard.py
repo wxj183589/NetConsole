@@ -91,6 +91,7 @@ SAFE_AC_FIT_AP_RESOURCE_COLLECT_COMMANDS = {
     "display wlan ap unauthenticated",
     "display wlan ap all lldp",
     "display wlan ap-group",
+    "display wlan ap-model",
 }
 
 SAFE_AC_FIT_AP_DETAIL_COLLECT_COMMANDS = {

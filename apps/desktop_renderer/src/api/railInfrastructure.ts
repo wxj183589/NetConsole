@@ -20,6 +20,7 @@ export interface InfrastructureDevice {
   model?: string
   project_phase?: ProjectPhase | null
   work_scope_status?: WorkScopeStatus | null
+  debugging_status?: EngineeringDebuggingStatus | null
   engineering_properties?: OrganizationEngineeringProperty[]
   service_stations?: string[]
   device_type: string

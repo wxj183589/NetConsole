@@ -329,6 +329,41 @@ class ApIdentityRepository:
             ).fetchone()
         return dict(row) if row is not None else None
 
+    def runtime_entity_context_rows(
+        self,
+        entity_ids: Sequence[str],
+        *,
+        site_id: str = "current",
+    ) -> dict[str, dict[str, object]]:
+        """Read the identity/entity fields needed by runtime context enrichment."""
+        ids = [str(entity_id or "") for entity_id in entity_ids if str(entity_id or "")]
+        if not ids:
+            return {}
+        with self.database.connect_readonly() as connection:
+            has_design_association = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rail_ap_design_association'"
+            ).fetchone() is not None
+            design_columns = "NULL AS point_id,NULL AS version_id"
+            design_join = ""
+            if has_design_association:
+                design_columns = "a.point_id,a.version_id"
+                design_join = (
+                    "LEFT JOIN rail_ap_design_association a "
+                    "ON a.ap_uuid=e.ac_ap_uuid AND a.status='active' AND a.review_required=0 "
+                )
+            rows = {}
+            for offset in range(0, len(ids), 500):
+                batch = ids[offset:offset + 500]
+                placeholders = ",".join("?" for _ in batch)
+                for row in connection.execute(
+                    f"SELECT e.entity_id,e.ac_ap_uuid,e.ac_device_uuid,{design_columns} "
+                    f"FROM ap_identity_entities e {design_join}"
+                    f"WHERE e.site_id=? AND e.entity_id IN ({placeholders})",
+                    (site_id, *batch),
+                ):
+                    rows[str(row["entity_id"])] = dict(row)
+        return rows
+
     def identity_key_rows(self, keys: Sequence[str], *, site_id: str):
         """Read exact stable IDs, serials and controller-scoped names in a single snapshot."""
         with self.database.connect_readonly() as conn:

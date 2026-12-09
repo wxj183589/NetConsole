@@ -14,6 +14,7 @@ import {
   getDeviceRecentChanges,
   getDeviceRecentChangeCounts,
   getDeviceInterfaceDetail,
+  updateDeviceInterfaceEngineering,
   getDeviceOverview,
   refreshDeviceDetails,
 } from '../../api/deviceManagement'
@@ -133,6 +134,14 @@ let recentLoadGeneration = 0
 let recentChangeSummaryGeneration = 0
 let interfaceDetailGeneration = 0
 let interfaceDetailAbortController: AbortController | null = null
+const interfaceEngineeringVisible = ref(false)
+const interfaceEngineeringRow = ref<DeviceDetailRecord | null>(null)
+const interfaceEngineeringForm = reactive({
+  project_phase_override: null as string | null,
+  debugging_status_override: null as 'included' | 'excluded' | 'unspecified' | null,
+  collect_enabled_override: null as boolean | null,
+  reason: '',
+})
 const pollingConsumer = 'device-detail-panel'
 
 const detailSectionOrder: DeviceDetailSection[] = [
@@ -190,6 +199,10 @@ const columnsBySection: Record<Exclude<DeviceDetailSection, 'overview'>, NcTable
     detailColumn('双工', 'duplex', 'status'),
     detailColumn('介质', 'media_type', 'status'),
     detailColumn('接口类别', 'category', 'status'),
+    detailColumn('工程阶段', 'engineering_project_phase', 'status'),
+    detailColumn('调试范围', 'engineering_debugging_status', 'status'),
+    detailColumn('收集范围', 'engineering_collect_enabled', 'status'),
+    detailColumn('属性来源', 'engineering_scope_source', 'status'),
     detailColumn('端口模式', 'port_mode', 'status', {
       displayValue: (row) => formatEnumeratedValue('port_mode', row.port_mode || row.port_status, row),
     }),
@@ -296,6 +309,31 @@ const currentColumns = computed(() => {
   ))
 })
 const currentRows = computed(() => currentPage.value?.items ?? [])
+
+function openInterfaceEngineering(row: DeviceDetailRecord): void {
+  const scope = (row.engineering_scope || {}) as Record<string, unknown>
+  interfaceEngineeringRow.value = row
+  interfaceEngineeringForm.project_phase_override = scope.project_phase_source === 'custom' ? String(scope.project_phase || '') : null
+  interfaceEngineeringForm.debugging_status_override = scope.debugging_status_source === 'custom' ? (String(scope.debugging_status || '') as 'included' | 'excluded' | 'unspecified') : null
+  interfaceEngineeringForm.collect_enabled_override = scope.collect_enabled_source === 'custom' ? Boolean(scope.collect_enabled) : null
+  interfaceEngineeringForm.reason = String(scope.reason || '')
+  interfaceEngineeringVisible.value = true
+}
+
+async function saveInterfaceEngineering(): Promise<void> {
+  const row = interfaceEngineeringRow.value
+  if (!row) return
+  const name = String(row.interface_name || row.name || '').trim()
+  if (!name) return
+  try {
+    await updateDeviceInterfaceEngineering(props.deviceUuid, name, { ...interfaceEngineeringForm })
+    interfaceEngineeringVisible.value = false
+    await loadSection('interfaces', true)
+    ElMessage.success('接口工程属性已保存')
+  } catch (cause) {
+    ElMessage.error(cause instanceof Error ? cause.message : '接口工程属性保存失败')
+  }
+}
 const actionSections: DeviceDetailSection[] = ['interfaces', 'optical', 'lldp', 'configuration', 'tasks', 'business']
 const currentTableColumns = computed<NcTableColumn<DeviceDetailRecord>[]>(() => [
   ...(selectedSection.value === 'configuration' ? [{
@@ -1088,6 +1126,18 @@ const displayEnumLabels: Record<string, Record<string, string>> = {
     included: '参与当前调试',
     excluded: '暂不参与',
   },
+  engineering_project_phase: {
+    phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定',
+  },
+  engineering_debugging_status: {
+    included: '参与调试', excluded: '不参与调试', unspecified: '未指定',
+  },
+  engineering_collect_enabled: {
+    true: '参与收集', false: '不参与收集',
+  },
+  engineering_scope_source: {
+    inherited: '继承设备', custom: '接口自定义',
+  },
   severity: {
     normal: '正常',
     notice: '注意',
@@ -1436,6 +1486,7 @@ function errorMessage(cause: unknown, fallback: string): string {
                         <el-button v-else-if="recentCount(section, row) > 0" link :icon="View" @click="openRecentChanges(section, row)">最近变化 ({{ recentCount(section, row) }})</el-button>
                         <span v-else class="recent-change-empty">{{ recentSummaryText() }}</span>
                       </template>
+                      <el-button v-if="section === 'interfaces' && isFeatureEnabled('capability.devices.write')" link :icon="Edit" @click="openInterfaceEngineering(row)">工程属性</el-button>
                       <el-button v-if="section !== 'tasks'" link :icon="CopyDocument" @click="openRowDetail(section, row)">详情</el-button>
                       <el-button v-if="section === 'tasks'" link @click="openTaskWindow(recordText(row, 'task_id'))">任务中心</el-button>
                       <RouterLink v-if="section === 'lldp' && row.neighbor_device_uuid" :to="{ name: 'device-detail', params: { deviceId: String(row.neighbor_device_uuid) } }">对端设备档案</RouterLink>
@@ -1470,6 +1521,31 @@ function errorMessage(cause: unknown, fallback: string): string {
         <span v-if="recentPage">共 {{ recentPage.total }} 条最近变化</span>
       </div>
       <template #footer><el-button @click="recentVisible = false">关闭</el-button></template>
+    </el-dialog>
+
+    <el-dialog v-model="interfaceEngineeringVisible" title="接口工程属性" width="min(560px, 94vw)">
+      <template v-if="interfaceEngineeringRow">
+        <p class="dialog-hint">{{ interfaceEngineeringRow.interface_name || interfaceEngineeringRow.name }} · 留空表示继承设备属性</p>
+        <el-form label-width="120px">
+          <el-form-item label="建设阶段">
+            <el-select v-model="interfaceEngineeringForm.project_phase_override" clearable placeholder="继承设备">
+              <el-option label="一期" value="phase_1" /><el-option label="二期" value="phase_2" /><el-option label="三期" value="phase_3" /><el-option label="其他" value="other" /><el-option label="未指定" value="unspecified" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="参与调试">
+            <el-select v-model="interfaceEngineeringForm.debugging_status_override" clearable placeholder="继承设备">
+              <el-option label="参与调试" value="included" /><el-option label="不参与调试" value="excluded" /><el-option label="未指定" value="unspecified" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="参与收集">
+            <el-select v-model="interfaceEngineeringForm.collect_enabled_override" clearable placeholder="继承设备">
+              <el-option label="参与收集" :value="true" /><el-option label="不参与收集" :value="false" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="修改原因"><el-input v-model="interfaceEngineeringForm.reason" type="textarea" :rows="3" maxlength="1000" show-word-limit /></el-form-item>
+        </el-form>
+      </template>
+      <template #footer><el-button @click="interfaceEngineeringVisible = false">取消</el-button><el-button type="primary" @click="saveInterfaceEngineering">保存</el-button></template>
     </el-dialog>
 
     <LldpIncidentDialog v-if="lldpIncidentsVisible" :key="props.deviceUuid" :device-uuid="props.deviceUuid" @close="lldpIncidentsVisible = false" />
