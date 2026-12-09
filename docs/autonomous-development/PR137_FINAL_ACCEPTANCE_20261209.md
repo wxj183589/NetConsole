@@ -126,7 +126,7 @@ EXTERNAL_PROTECTED_ROOT_RESTORED=1
 - 产品初始提交：`5ad41f81`
 - 产品验收提交：`1484871b6b989cb6ced2b023b326a2449c0f3d43`，已推送至 `github/codex-A/netconsole-wireless-org-ap-data`，并已进入 `main` 的合并提交。
 - 本报告交付信息修订：在 PR 合并后的 `main` 分支作为独立文档修订提交；不修改产品代码、不重新打开或回滚 PR。
-- DevStatus 提交：`f7df5c1`，已推送至 `github/codex-A/20261209-wireless-org-ap-data-status`。
+- DevStatus 初始交接提交：`f7df5c1`；本轮正式审查状态同步提交：`5b12b26663899207bcab0258657b87f6a1c412ec`，均已推送至 `github/codex-A/20261209-wireless-org-ap-data-status`。
 - PR #137 实际状态：`MERGED`，时间 `2026-12-09T14:36:07Z`，merge commit `280b4dd4970380e6b04741780b6f5c609e15d462`；原计划的 Open / Draft 状态已被外部状态改变。
 - PR 描述已同步软件实现 PASS、现场设备 PARTIAL、数据安全字段、Actions 非全绿结果和证据入口。
 - GitHub Actions：run `48322971740` 对产品 head `1484871b`；Electron job PASS，其余 Architecture、Main contract、Renderer、Docs/path、Baseline debt gate FAIL，Python regression 在核对时仍运行中；未宣称 GitHub CI PASS。
