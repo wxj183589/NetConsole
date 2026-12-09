@@ -164,3 +164,13 @@ D 盘可用容量实测由 64,253,591,552 增至 65,190,924,288 字节。逐文�
 工作台截图按原内容迁入 `reports/tests/context-panel-electron`。45 份材料均通过迁移前后 SHA-256 比对。逐文件收据见 Workspace `test-data/NetConsole/_evidence/task02-engineering/storage-closeout/receipt.json`。顶层 `.ruff_cache` 缺少可确认的任务归属，保留现状并记为布局违规。
 
 2026-12-09 复查了 Workspace 顶层 Ruff 缓存归属。本会话 03:02 的 Ruff 定向命令与缓存创建时间一致，两份缓存内容均指向该命令指定的三个 NetConsole 文件。核验四个文件的摘要及独占读取后，逐项回收共 297 个逻辑字节。Workspace 布局检查恢复 PASS。收据见 `reports/maintenance/task03-owned-ruff-cleanup.json`。
+
+## TASK-02 复跑收尾与 TASK-03 留存
+
+TASK-02 首轮 section-recovery-preview 的失败记录及 r2、r3 通过收据均已留存。确认无关联 pytest 进程并逐文件独占核对后，回收首轮 60 个临时文件，共 18,865,410 逻辑字节、18,865,560 已分配字节。D 盘该次测量可用空间增加 18,870,272 字节。逐项摘要见 test-data/NetConsole/_evidence/task02-engineering/section-recovery-preview/final-cleanup.json。
+
+TASK-03 留存 839,651,648 逻辑字节。其中 _evidence/task03-engineering 新增且留存 837,288,929 字节，含 836,718,592 字节的写前单库回滚备份、三个项目各两份最近草稿 Excel 共 388,386 字节及源对账与收据。reports/maintenance 下任务相关报告和截图留存 2,362,719 字节。TASK-03 本轮精确回收 297 逻辑字节的 Ruff 缓存，见前述清理收据。
+
+## TASK-02 源码 Electron 验收副本保留
+
+2026-12-09 保留 `test-data/NetConsole/_runs/task02-engineering/source-restart` 与 `source-restart-profile`，合计 78 个文件、2,450,984 字节。它们包含两台 AP 最小写入验收副本及 Electron 重启配置。既有存储清理调用被系统策略拒绝，本轮依指示不再调用删除，保留两个精确目录以维持证据与回滚上下文。正式数据根未修改。

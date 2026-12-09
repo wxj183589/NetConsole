@@ -15,3 +15,11 @@
 真实源码 Electron 在隔离局点以 1920×1080、2560×1440 浏览三个项目，六张截图由 `reports/maintenance/task03-design-electron.json` 索引。产品模块 20 项 Renderer 定向回归通过。正式发布、正式方案导出及安装升级仍待相应门禁。
 
 正式库只在杭州 10 号线设计库写入本轮草稿。现场采集状态为 DEFERRED_NO_FIELD_ENVIRONMENT。
+
+## Electron 写入闭环及工程资料门禁
+
+杭德线点位搜索和详情在真实源码 Electron 通过。源码 Electron 编辑请求被隔离测试只读门禁以 HTTP 403 `ISOLATED_TEST_READONLY` 拒绝。另在带 `copy_validation` 来源标记的独立测试副本通过 API 修改 `Z01-AP01` 备注，HTTP 200；重建 FastAPI 应用后再次读取 HTTP 200，修订从 2 增至 3，确认写入持久化。结构化收据为 Workspace `reports/maintenance/task03-edit-electron.json`，光纤双分辨率复核为 `task03-fiber-electron.json`。这项 API 验证不能替代 Electron 编辑保存及 GUI 重启验收，后者仍为 NOT VERIFIED。
+
+三工程仍是 V1-r2 草稿，发布版本数为 0。项目端点、线形/长短链归属、二期站名异文、杭德站名与数量差异以及三期十条折返/存车线来源需按 `TASK03_HANGDE_SOURCE_PREFLIGHT.md` 逐项确认。不能以草稿通过浏览或导出验收替代正式工程复核。
+
+TASK-03 最终状态维持 PARTIAL。现场资料缺失项可以并行整理，正式发布不得标记 PASS。

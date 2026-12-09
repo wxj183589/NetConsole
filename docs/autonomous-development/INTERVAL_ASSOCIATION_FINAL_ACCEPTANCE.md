@@ -30,3 +30,18 @@
 重启前后均以 Electron 实际内容区 1920×1080 和 2560×1440 重复查询，外框实测为 2560×1552。重启前的结构化读回保存在 Workspace 的 `reports/maintenance/task02-installed-check.json`。重启后证据为四张 PNG 和安装版重启日志，PNG 像素与 SHA-256 复核索引为 `reports/maintenance/task02-installed-restart-screenshot-index.json`。候选源码的共享区间筛选和交互更新见上节。正式名称采用 926 康泰路站、927 泉漳站。设计资料的星河北路站对应 927 的工程别名，康慈路异文未取得同一节点证据。
 
 本次应用正常退出。日志记录 Backend PID 54120 以状态码 0 退出，应用于 2026-12-08T21:27:52.680Z 完成关闭。退出后系统未发现安装目录所属进程。启动与重启日志均确认现场采集停用，活动局点保持杭州 9。
+
+## 源码 Electron 工程归属写入与重启
+
+在 Workspace 的验收副本中，使用泉漳站 GE2/0/1、GE2/0/3 两条最小设备事实，通过精确 LLDP 识别两台 AP。源码 Electron 使用带来源摘要的 `copy_validation` 局点及副本写入开关。两台 AP 在设备视图内批量选择区间、上行和「康泰路站-泉漳站-上行」。预览分别列出两台 AP，确认后界面提示保存成功。退出源码 Electron 后重新启动，工作台再次显示两条相同的正式区间归属。该切片覆盖工程区域写入，发布设计关联由正式安装版验收覆盖。证据位于 Workspace 的 `test-data/NetConsole/_evidence/task02-engineering/source-electron/restart-results.json`。
+
+四张源码 Electron 步骤截图已复核并保留，文件名、大小和 SHA-256 如下：
+
+| 步骤 | 文件 | 字节 | SHA-256 |
+| --- | --- | ---: | --- |
+| 编辑 | restart-01-edit.png | 145,132 | BAE15782FE05C0C09BC153C7B6462617D9BA9D1BB4EDF15922B418EC486A1FBE |
+| 预览 | restart-02-preview.png | 154,964 | 54866B9B996ED0417026BDADADBD9A0136A9CB815180951DD1D754D465A9F510 |
+| 保存 | restart-03-saved.png | 123,939 | 0A6A80EEA4B0669ACE66DFE7E4356407B9450EB341ED2CF5DBEE085782D9B7D4 |
+| 重启读回 | restart-04-persisted.png | 120,233 | E2C540FFEBF6B6D7B36AAC1FE5415C2B7064A273BD88F788F073A79961E4065D |
+
+双分辨率源码 Electron 编辑闭环仍为 **NOT RUN**。本轮使用单一 1920×1080 实际窗口和两台 AP 最小 fixture，因此本项不能替代双分辨率证据。报告整体维持 **PARTIAL**，康慈路工程命名仍待原始来源证明。
