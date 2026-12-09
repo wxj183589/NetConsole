@@ -338,15 +338,17 @@ describe('Electron-only packaging', () => {
     expect(script).toContain('netconsole_electron_smoke_test'.toLowerCase())
   })
 
-  it('runs the packaged Electron smoke only in a unique D-drive test root', () => {
+  it('runs the packaged Electron smoke only in a managed workspace test root', () => {
     const script = readFileSync(resolve(appRoot, 'scripts', 'package-smoke.mjs'), 'utf8')
 
-    expect(script).toContain("const WINDOWS_TEST_DATA_ROOT = resolve(workspaceRoot, 'test-data', 'NetConsole')")
-    expect(script).toContain("basename(repositoryParent).toLowerCase() === 'worktrees'")
-    expect(script).toContain("mkdtempSync(join(WINDOWS_TEST_DATA_ROOT, 'NetConsole-package-smoke-'))")
+    expect(script).toContain("from './dev-runtime.mjs'")
+    expect(script).toContain("const { root: smokeRoot } = createIsolatedRuntime(undefined, '', 'electron-package-smoke')")
+    expect(script).toContain('const smokeDataRoot = smokeRoot')
+    expect(script).toContain('NETCONSOLE_DATA_ROOT: smokeDataRoot')
     expect(script).toContain("NETCONSOLE_RUNTIME_MODE: 'test'")
     expect(script).toContain("NETCONSOLE_STORAGE_MODE: 'isolated_test'")
-    expect(script).not.toContain("mkdtempSync(join(tmpdir(), 'NetConsole-Codex-package-smoke-'))")
+    expect(script).toContain("writeIsolatedRuntimeFailure(smokeRoot, 'package-smoke')")
+    expect(script).toContain('cleanupIsolatedRuntime(smokeRoot)')
   })
 
   it('requests the frozen Backend ground unattended status with packaged tzdata', () => {
