@@ -27,13 +27,21 @@ function intersect(keys: string[], isIntersecting = true) {
   observer.callback(entries, observer as unknown as IntersectionObserver)
 }
 function deferred<T>() { let resolve!: (value: T) => void; let reject!: (reason: Error) => void; const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
-function mounted() { const wrapper = mount(MeshPhase11Workbench, { props: { sessionId: session.session_id, session }, global: { stubs } }); wrappers.push(wrapper); return wrapper }
-async function nav(wrapper: VueWrapper, index: number) { await wrapper.findAll('.phase11-nav button')[index]!.trigger('click'); await flushPromises() }
+function mounted() { const wrapper = mount(MeshPhase11Workbench, { props: { sessionId: session.session_id, session }, global: { stubs: { ...stubs, teleport: true } } }); wrappers.push(wrapper); return wrapper }
+async function openDetail(wrapper: VueWrapper) {
+  const button = wrapper.findAll('.phase11-range button').find(button => button.text() === '主链路详情')
+  await button?.trigger('click')
+}
+async function nav(wrapper: VueWrapper, index: number) {
+  await wrapper.findAll('.phase11-nav button')[index]!.trigger('click')
+  await flushPromises()
+  if (index === 4) await openDetail(wrapper)
+}
 function charts(wrapper: VueWrapper) { return wrapper.findAllComponents({ name: 'MeshMetricChart' }) }
 function metrics() { return api.links.mock.calls.filter(([, query]) => query.metric_group) }
 function timeQueries() { return api.links.mock.calls.filter(([, query]) => query.nearest_time) }
 async function control(wrapper: VueWrapper, name: string, index: number, value: unknown) { const component = wrapper.findAllComponents({ name })[index]!; component.vm.$emit('update:modelValue', value); component.vm.$emit('change', value); await flushPromises() }
-async function context(wrapper: VueWrapper, value: Record<string, unknown>) { const result = (wrapper.vm as any).openContext(value); await flushPromises(); await result; await flushPromises() }
+async function context(wrapper: VueWrapper, value: Record<string, unknown>) { const result = (wrapper.vm as any).openContext(value); await flushPromises(); await result; await flushPromises(); await openDetail(wrapper) }
 const range = (minute: string) => ({ start: '2026-11-09 10:' + minute + ':00.000', end: '2026-11-09 10:' + (Number(minute) + 1) + ':00.000' })
 beforeEach(() => {
   vi.useRealTimers(); vi.resetAllMocks(); wrappers = []

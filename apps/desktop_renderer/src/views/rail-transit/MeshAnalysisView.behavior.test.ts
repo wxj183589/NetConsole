@@ -128,7 +128,8 @@ vi.mock('../../stores/tasks', async () => {
   mocks.taskStore = store
   return { useTaskStore: () => store }
 })
-vi.mock('vue-router', () => ({
+vi.mock('vue-router', async importOriginal => ({
+  ...await importOriginal<typeof import('vue-router')>(),
   useRouter: () => ({
     push: mocks.routerPush,
     replace: mocks.routerReplace,
