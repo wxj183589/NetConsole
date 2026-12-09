@@ -2,8 +2,9 @@
 
 日期：2026-12-09
 分支：`codex-A/netconsole-wireless-org-ap-data`
-验收基线：产品 `5ad41f81`，本报告随本轮修复提交
-PR：[#137](https://github.com/wxj183589/NetConsole/pull/137)，保持 Draft / Open，未合并
+验收基线：产品 `5ad41f81`（PR 开发起点）
+产品验收提交：`1484871b6b989cb6ced2b023b326a2449c0f3d43`
+PR：[#137](https://github.com/wxj183589/NetConsole/pull/137)，当前已被 GitHub 合并；本轮未执行合并操作
 
 ## 最终结论
 
@@ -121,11 +122,15 @@ EXTERNAL_PROTECTED_ROOT_RESTORED=1
 
 ## 7. PR 与交付状态
 
-- 产品分支保留：`codex-A/netconsole-wireless-org-ap-data`
+- 原产品分支：`codex-A/netconsole-wireless-org-ap-data`（PR 合并后远端分支已删除）
 - 产品初始提交：`5ad41f81`
-- 产品提交/Push：以最终交付汇报中的实际 commit 和 `github` 远端核验为准。
-- PR #137 最新状态：Open、Draft；本轮不合并。
-- DevStatus：沿用 `codex-A/20261209-wireless-org-ap-data-status` 独立仓库更新，产品 commit 与状态 commit 分离。
+- 产品验收提交：`1484871b6b989cb6ced2b023b326a2449c0f3d43`，已推送至 `github/codex-A/netconsole-wireless-org-ap-data`，并已进入 `main` 的合并提交。
+- 本报告交付信息修订：在 PR 合并后的 `main` 分支作为独立文档修订提交；不修改产品代码、不重新打开或回滚 PR。
+- DevStatus 提交：`f7df5c1`，已推送至 `github/codex-A/20261209-wireless-org-ap-data-status`。
+- PR #137 实际状态：`MERGED`，时间 `2026-12-09T14:36:07Z`，merge commit `280b4dd4970380e6b04741780b6f5c609e15d462`；原计划的 Open / Draft 状态已被外部状态改变。
+- PR 描述已同步软件实现 PASS、现场设备 PARTIAL、数据安全字段、Actions 非全绿结果和证据入口。
+- GitHub Actions：run `48322971740` 对产品 head `1484871b`；Electron job PASS，其余 Architecture、Main contract、Renderer、Docs/path、Baseline debt gate FAIL，Python regression 在核对时仍运行中；未宣称 GitHub CI PASS。
+- Review：未发现已提交 review submission 或未解决 review thread。
 
 剩余事项：
 
