@@ -253,13 +253,45 @@ def test_terminal_session_passes_interactive_input_and_records_history(
     )  # Real device output is retained.
     assert all(event.get("event_type") != "INPUT_REJECTED" for event in events)
     assert any(
-        event.get("event_type") == "INPUT" and event.get("data") == "system-view\r"
+        event.get("event_type") == "COMMAND" and event.get("data") == "system-view"
         for event in events
     )
+    assert not any(event.get("event_type") == "INPUT" for event in events)
     txt_path, _ = manager.export_path(session_id, "txt")
     assert "system-view" in txt_path.read_text(encoding="utf-8")
     assert "save" in txt_path.read_text(encoding="utf-8")
     assert transport.closed is True
+
+
+def test_terminal_recording_persists_only_edited_commands_for_bs_and_del(
+    tmp_path: Path, monkeypatch
+) -> None:
+    manager, device, transport = _manager_fixture(tmp_path, monkeypatch)
+    snapshot, _ticket = manager.create_session(str(device.device_uuid))
+    session_id = str(snapshot["session_id"])
+    _wait_until(lambda: manager.get_runtime(session_id).snapshot.state == "RUNNING")
+
+    manager.input(session_id, "display verx")
+    manager.input(session_id, "\x08")
+    manager.input(session_id, "sion\r")
+    manager.input(session_id, "display wlan ap")
+    manager.input(session_id, "\x7f" * len("display wlan ap"))
+    manager.input(session_id, "display version\r")
+    _wait_until(lambda: len(transport.writes) >= 6)
+
+    manager.close_session(session_id)
+    _wait_until(lambda: manager.get_runtime(session_id).snapshot.state == "CLOSED")
+    events = manager.recording_events(session_id, limit=2000)
+    commands = [item["data"] for item in events if item.get("event_type") == "COMMAND"]
+
+    assert commands == ["display version", "display version"]
+    assert not any(item.get("event_type") == "INPUT" for item in events)
+    assert all(
+        "\x08" not in str(item.get("data", ""))
+        and "\x7f" not in str(item.get("data", ""))
+        for item in events
+    )
+    manager.close()
 
 
 def test_terminal_session_replays_bounded_display_backlog_on_reattach(
@@ -382,7 +414,8 @@ def test_manual_session_log_projects_edits_to_submitted_commands_only(
     ]
     assert not any(item["event_type"] == "INPUT" for item in events)
     serialized = log_path.read_text(encoding="utf-8")
-    assert "More" not in serialized and "\x08" not in serialized and "\x7f" not in serialized
+    assert "---- More ----" in serialized
+    assert "\x08" not in serialized and "\x7f" not in serialized
     manager.close_session(session_id)
 
 

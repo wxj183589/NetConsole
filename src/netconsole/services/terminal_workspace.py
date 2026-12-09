@@ -86,7 +86,7 @@ def _utc_ms() -> int:
 
 
 def _sanitize_terminal_data(data: str, device: Device) -> str:
-    """Redact credentials without changing terminal control sequences or line endings."""
+    """Redact credentials and keep interactive edit controls out of persisted logs."""
 
     safe = str(data or "")
     secrets_to_redact = {
@@ -102,11 +102,18 @@ def _sanitize_terminal_data(data: str, device: Device) -> str:
     }
     for secret in sorted(secrets_to_redact, key=len, reverse=True):
         safe = safe.replace(secret, "***")
+    safe = safe.replace("\x08", "").replace("\x7f", "")
     return re.sub(
         r"(?i)((?:password|passwd|secret|community|token)\s*[:=]\s*)[^\s,;|]+",
         r"\1***",
         safe,
     )
+
+
+def _strip_terminal_edit_controls(data: str) -> str:
+    """Keep device output intact except for non-persistable line-edit controls."""
+
+    return str(data or "").replace("\x08", "").replace("\x7f", "")
 
 
 @dataclass(slots=True)
@@ -506,7 +513,11 @@ class TerminalManualLogWriter:
                     os.fsync(stream.fileno())
                     return
                 event_type = str(event.get("event_type") or "")
-                if event_type == "INPUT":
+                if event_type == "COMMAND":
+                    command = str(event.get("data") or "")
+                    pending_command_echoes.append(command.strip())
+                    write_event(stream, event)
+                elif event_type == "INPUT":
                     for command, reliable in editor.feed(str(event.get("data") or "")):
                         if not command.strip() and reliable:
                             continue
@@ -597,6 +608,7 @@ class _TerminalSession:
     risk_input_buffer: str = ""
     risk_escape_state: str = ""
     risk_last_was_cr: bool = False
+    command_editor: InputEditor = field(default_factory=InputEditor)
     manual_log: TerminalManualLogWriter | None = None
     receive_condition: threading.Condition = field(default_factory=threading.Condition)
     receive_buffer: bytearray = field(default_factory=bytearray)
@@ -1499,6 +1511,7 @@ class TerminalSessionManager:
                             transport.resize(*latest_dimensions)
                         snapshot.connected_at_ms = _utc_ms()
                         snapshot.connection_generation += 1
+                        session.command_editor.reset()
                         snapshot.disconnect_reason = snapshot.error_code = snapshot.error_message = ""
                         self._record(
                             session,
@@ -1578,6 +1591,7 @@ class TerminalSessionManager:
                 self._discard_pending_input(session, "连接已中断，旧输入未发送")
                 session.risk_input_buffer = session.risk_escape_state = ""
                 session.risk_last_was_cr = False
+                session.command_editor.reset()
                 return True
             app_logger.log_error(
                 "TERMINAL_SESSION_FAILED",
@@ -1622,6 +1636,7 @@ class TerminalSessionManager:
                 receipt = value.get("receipt") if isinstance(value, dict) else None
                 data = value["data"] if isinstance(value, dict) else str(value)
                 input_key = value.get("input_key", "") if isinstance(value, dict) else ""
+                write_data = data or ("\x7f" if str(input_key or "") == "Backspace" else data)
                 try:
                     if (
                         session.close_event.is_set()
@@ -1634,7 +1649,7 @@ class TerminalSessionManager:
                             session,
                             "BATCH_SEND",
                             session_id=session.snapshot.session_id,
-                            data=data,
+                            data=_sanitize_terminal_data(data, session.device),
                             scope=receipt["scope"],
                             result="CANCELLED_PENDING",
                             sent_at_ms=_utc_ms(),
@@ -1643,10 +1658,17 @@ class TerminalSessionManager:
                         continue
                     writer = getattr(transport, "write_input", None)
                     if writer is None:
-                        transport.write(data)
+                        transport.write(write_data)
                     else:
-                        writer(data, input_key=str(input_key or ""))
-                    self._record(session, "INPUT", data=data)
+                        writer(write_data, input_key=str(input_key or ""))
+                    for command, reliable in session.command_editor.feed(write_data):
+                        if command.strip() or not reliable:
+                            self._record(
+                                session,
+                                "COMMAND",
+                                data=_sanitize_terminal_data(command, session.device),
+                                reliable=reliable,
+                            )
                     if (
                         isinstance(transport, SerialInteractiveTransport)
                         and session.serial_options is not None
@@ -1658,7 +1680,7 @@ class TerminalSessionManager:
                             session,
                             "BATCH_SEND",
                             session_id=session.snapshot.session_id,
-                            data=data,
+                            data=_sanitize_terminal_data(data, session.device),
                             scope=receipt["scope"],
                             result="WRITTEN",
                             sent_at_ms=_utc_ms(),
@@ -1719,7 +1741,11 @@ class TerminalSessionManager:
                             del session.receive_buffer[:overflow]
                             session.receive_base_offset += overflow
                         session.receive_condition.notify_all()
-                self._record(session, "OUTPUT", data=output)
+                self._record(
+                    session,
+                    "OUTPUT",
+                    data=_strip_terminal_edit_controls(output),
+                )
                 session.publish({"type": "output", "data": output})
 
     def _transition(

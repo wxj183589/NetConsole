@@ -100,6 +100,13 @@ class CommandResult:
     raw_output: str = ""
     page_count: int = 0
     output_size: int = 0
+    status: str = ""
+
+    def __post_init__(self) -> None:
+        status = str(self.status or "").strip().upper()
+        if status not in {"SUCCESS", "FAILED", "UNSUPPORTED"}:
+            status = "SUCCESS" if self.success else "FAILED"
+        object.__setattr__(self, "status", status)
 
 
 InterfaceDiscoveryExecutor = Callable[[object, DeviceCommandStep], CommandResult]

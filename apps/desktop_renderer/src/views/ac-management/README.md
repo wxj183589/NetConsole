@@ -14,6 +14,8 @@ FIT-AP 资源按所属 AC 查询。可搜索名称、IP、MAC 和桌面授权可
 
 FIT-AP 资源、配置快照、Radio、历史和 AP 扩展表格使用 `NcDataTable`。FIT-AP 页面原有私有列显隐已由公共列设置替代；排序、筛选、光衰状态、选择和详情操作继续使用原 Store/API 语义。页面不得重新直接声明 `el-table-column` 或私有列宽算法。
 
+AC/FIT-AP CLI 采集采用资源优先的容错语义：`display wlan ap all`、地址和 Radio 是主资源链，主资源成功后独立保存；AP Group、未认证 AP、连接记录、Radio 类型、LLDP、BBSSID 和 AC 概览属于可选组件。能力未登记为 `UNSUPPORTED`，实际命令错误或超时为 `FAILED`，两者都不能覆盖已经保存的有效资源或历史字段；最终结果使用 `SUCCESS`、`PARTIAL`、`FAILED`，并保持重复刷新幂等。
+
 AC running/saved 快照对比通过 `configDiffAdapter.ts` 转为共享配置 Diff 模型，并复用 `apps/desktop_renderer/src/components/config-diff/ConfigDiffViewer.vue`。Renderer 不解析 Unified Diff 还原正文；完整左右文本、标签、结构化行和摘要均由 AC 后端按快照 ID 与受控局点路径返回。
 
 AP 点表导入入口归属“轨道交通 / 基础资料”；AC 管理不显示独立“导入 AP 元数据”按钮。FIT-AP 仍可按 MAC 消费共享基础资料关联结果，但不得在 AC 页面建立第二套点表预览或写入流程。

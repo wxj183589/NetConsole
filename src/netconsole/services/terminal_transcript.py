@@ -11,15 +11,15 @@ PROMPT = re.compile(
     r"^(?P<prompt><[^<>\r\n]{1,160}>|\[[^\[\]\r\n]{1,160}\]|[\w.@:/~-]+[#$>])\s*(?P<command>.*)$"
 )
 PAGER = re.compile(r"^\s*-{2,}\s*More\s*-{2,}\s*$", re.I)
-PAGER_OUTPUT = re.compile(
-    r"(?i)[\x08\x7f \t]*-{2,}\s*More\s*-{2,}[\x08\x7f \t]*"
-)
 SGR = re.compile(r"\x1b\[[0-9;]*m")
 DEFAULT_STYLE = ("39", "49", ())
 
 
 class InputEditor:
     def __init__(self):
+        self.reset()
+
+    def reset(self):
         self.line = ""
         self.cursor = 0
         self.escape = ""
@@ -77,6 +77,10 @@ class InputEditor:
                 self.uncertain = True
             elif char >= " ":
                 self.last_cr = False
+                # A pager continuation is commonly sent as a bare space. Keep
+                # it out of the next command without changing normal editing.
+                if not char.isspace() and not self.line.strip():
+                    self.line, self.cursor = "", 0
                 self.line = self.line[: self.cursor] + char + self.line[self.cursor :]
                 self.cursor += 1
         return commands
@@ -88,25 +92,14 @@ class InteractiveOutputCleaner:
     def __init__(self) -> None:
         self._stream = StringIO()
         self._transcript = Transcript(self._stream)
-        self._pending = ""
 
     def feed(self, data: object) -> str:
         before = self._stream.tell()
-        value = self._pending + str(data or "")
-        self._pending = ""
-        if value and max(value.rfind("\r"), value.rfind("\n")) < 0 and re.search(
-            r"(?i)(?:-+\s*)?more", value
-        ):
-            self._pending = value
-            return ""
-        self._transcript.output(PAGER_OUTPUT.sub("", value))
+        self._transcript.output(str(data or ""))
         return self._stream.getvalue()[before:]
 
     def flush(self) -> str:
         before = self._stream.tell()
-        if self._pending:
-            self._transcript.output(PAGER_OUTPUT.sub("", self._pending))
-            self._pending = ""
         self._transcript.finish()
         return self._stream.getvalue()[before:]
 
@@ -133,7 +126,12 @@ class Transcript:
 
     def event(self, event):
         kind, data = event.get("event_type"), str(event.get("data") or "")
-        if kind in {"INPUT", "COMMAND_INPUT"}:
+        if kind == "COMMAND":
+            command = data
+            reliable = bool(event.get("reliable", True))
+            if command.strip() or not reliable:
+                self.pending.append((command, reliable))
+        elif kind in {"INPUT", "COMMAND_INPUT"}:
             # A pager's continuation is an interaction control, not a command.
             if self.pager_active or PAGER.search("".join(self.line)):
                 self.pagers += 1
@@ -157,6 +155,8 @@ class Transcript:
             self.output(data)
 
     def output(self, data):
+        if self.pager_active and data:
+            self._flush_pager_prompt()
         for char in data:
             if self.escape:
                 self.escape += char
@@ -285,9 +285,9 @@ class Transcript:
         self.line, self.cursor = [], 0
         if PAGER.search(text):
             self.pagers += 1
-            text = PAGER.sub("", text).rstrip()
-            if not text:
-                return
+            self._write(text, colors)
+            self.pager_active = True
+            return
         self.pager_active = False
         match = PROMPT.match(text)
         if match:
@@ -334,6 +334,18 @@ class Transcript:
         elif text.strip():
             self.last_prompt = ""
         self._write(text, colors)
+
+    def _flush_pager_prompt(self):
+        if not self.pager_active:
+            return
+        if self.line:
+            text = "".join(self.line).rstrip()
+            colors = self.colors
+            if colors is not None:
+                self.colors = []
+            self.line, self.cursor = [], 0
+            self._write(text, colors)
+        self.pager_active = False
 
     def finish(self):
         if self.line:

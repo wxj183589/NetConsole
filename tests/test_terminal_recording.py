@@ -87,7 +87,7 @@ def test_character_echo_commands_paging_and_sensitive_output_are_preserved():
     )
     text, info = transcript(*events)
     assert text.count("display current-configuration") == 1
-    assert "More" not in text
+    assert "---- More ----" in text
     assert "interface Vlan-interface1" in text and "中文配置" in text
     assert "password hash $abc" in text and "snmp-agent community public" in text
     assert info["pagers_removed"] >= 1
@@ -113,7 +113,9 @@ def test_input_editor_and_manual_output_projection_handle_both_backspace_codes()
 
     cleaner = InteractiveOutputCleaner()
     assert cleaner.feed("---- More ----") == ""
-    assert cleaner.feed("\r        \rinterface Vlan-interface1\r\n") == "interface Vlan-interface1\n"
+    assert cleaner.feed("\r        \rinterface Vlan-interface1\r\n") == (
+        "---- More ----\ninterface Vlan-interface1\n"
+    )
     assert "\x08" not in cleaner.flush() and "\x7f" not in cleaner.flush()
 
 
@@ -248,7 +250,7 @@ def test_original_user_samples_are_read_only_and_real_configuration_survives(
             start = match.end()
         events.append(("OUTPUT", raw[start:]))
         text, info = transcript(*events)
-    assert "---- More ----" not in text
+    assert "---- More ----" in text
     assert "version 7.1.064, Alpha 7165" in text
     assert "ip address 192.168.56.2 255.255.255.0" in text
     assert "interface GigabitEthernet1/0/0" in text

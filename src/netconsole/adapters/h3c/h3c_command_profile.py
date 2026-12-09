@@ -2,7 +2,31 @@ from __future__ import annotations
 
 from netconsole.models.device import Device
 from netconsole.models.device_detail import DevicePlatformFacts
-from netconsole.services.device_command_profile_service import resolve_h3c_capability
+from netconsole.services.device_command_profile_service import (
+    DeviceCommandProfileNotFound,
+    resolve_h3c_capability,
+)
+
+
+_OPTIONAL_CAPABILITIES = frozenset(
+    {
+        "cpu_usage",
+        "memory",
+        "version",
+        "device",
+        "device_manuinfo",
+        "https",
+        "https_port",
+        "wlan_ap_radio_verbose",
+        "wlan_ap_connection_record",
+        "wlan_ap_radio_type",
+        "wlan_ap_unauthenticated",
+        "wlan_ap_lldp",
+        "wlan_ap_group",
+        "wlan_ap_verbose_all",
+        "wlan_ap_verbose_name",
+    }
+)
 
 
 class H3cAcCommandProfile:
@@ -28,6 +52,11 @@ class H3cAcCommandProfile:
             platform_facts.software_version if platform_facts else None
         )
         self.version = self._detect_version()
+        self._unsupported_capabilities: dict[str, str] = {}
+
+    @property
+    def unsupported_capabilities(self) -> dict[str, str]:
+        return dict(self._unsupported_capabilities)
 
     @property
     def fit_ap_resource_commands(self) -> tuple[str, ...]:
@@ -140,11 +169,17 @@ class H3cAcCommandProfile:
                     raise KeyError(capability)
                 commands.extend(resolved_commands)
                 continue
-            resolved = resolve_h3c_capability(
-                self.device,
-                capability,
-                software_version=self.software_version,
-            )
+            try:
+                resolved = resolve_h3c_capability(
+                    self.device,
+                    capability,
+                    software_version=self.software_version,
+                )
+            except DeviceCommandProfileNotFound as exc:
+                if capability not in _OPTIONAL_CAPABILITIES:
+                    raise
+                self._unsupported_capabilities[capability] = str(exc)
+                continue
             command = resolved.commands[0]
             if command_suffix:
                 command = command.replace("<name>", command_suffix).replace(

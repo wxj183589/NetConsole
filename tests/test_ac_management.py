@@ -2976,6 +2976,37 @@ def test_h3c_ac_resource_only_collect_skips_overview_commands(monkeypatch, tmp_p
     )
 
 
+def test_v5_unsupported_ac_overview_keeps_ap_inventory_and_returns_partial(
+    monkeypatch, tmp_path
+):
+    connection = FakeConnection(
+        {"display version": "H3C Comware Software, Version 5.20, Release R1517"}
+    )
+    monkeypatch.setattr(
+        h3c_ac_collect_service.netmiko_connection,
+        "ConnectHandler",
+        lambda **_kwargs: connection,
+    )
+    repository = AcRepository(make_database(tmp_path))
+
+    result = h3c_ac_collect_service.collect_h3c_ac_resources(
+        make_ac_device(),
+        "demo",
+        repository=repository,
+        paths=PathResolver(tmp_path),
+    )
+
+    assert result.success is True
+    assert result.status == "PARTIAL"
+    assert result.fit_ap_resources_updated == 2
+    assert len(repository.list_fit_ap_resources(str(make_ac_device().device_uuid))) == 2
+    unsupported = [
+        item for item in result.command_results if item.status == "UNSUPPORTED"
+    ]
+    assert any(item.selector == "capability.cpu_usage" for item in unsupported)
+    assert not any(item.status == "UNSUPPORTED" and item.error_message == "命令执行失败" for item in unsupported)
+
+
 def test_h3c_ac_resource_collect_reports_optional_bbssid_failure_without_losing_resources(
     monkeypatch, tmp_path
 ):
@@ -2996,6 +3027,7 @@ def test_h3c_ac_resource_collect_reports_optional_bbssid_failure_without_losing_
     )
 
     assert result.success is True
+    assert result.status == "PARTIAL"
     assert result.fit_ap_resources_updated == 2
     assert result.bbssid_rows_parsed == 0
     assert result.bbssid_collect_status == "failed"
