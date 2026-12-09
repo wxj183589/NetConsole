@@ -13,13 +13,18 @@ from netconsole.backend.api.main import create_app
 from netconsole.core.database import Database
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories import rail_transit_base_data_repository as base_data_repository_module
+from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
 from netconsole.repositories.rail_transit_base_data_repository import (
     RailTransitBaseDataCompensationError,
     RailTransitBaseDataConstraintError,
     RailTransitBaseDataRepository,
 )
 from netconsole.services.rail_transit.base_data_query_service import RailTransitBaseDataQueryService
-from tests.support.rail_transit_base_data_fixture import build_rail_transit_base_data_fixture, mark_base_data_copy
+from tests.support.rail_transit_base_data_fixture import (
+    build_rail_transit_base_data_fixture,
+    insert_device_station_source_rows,
+    mark_base_data_copy,
+)
 
 
 class _NoopAsyncService:
@@ -234,11 +239,13 @@ def test_device_vehicle_mr_projection_is_visible_through_base_data_api(
     paths, db_path = build_rail_transit_base_data_fixture(tmp_path)
     with Database(db_path).connect() as connection:
         connection.execute(
-            "UPDATE devices SET name = 'LC32-MR-CT', station = '32车', primary_address = '10.82.24.232' WHERE device_uuid = 'mr-01-ct'"
+            "UPDATE devices SET name = 'LC32-MR-CT', primary_address = '10.82.24.232' WHERE device_uuid = 'mr-01-ct'"
         )
         connection.execute(
-            "UPDATE devices SET name = 'LC32-MR-CW', station = '32车', primary_address = '10.82.25.232' WHERE device_uuid = 'mr-01-cw'"
+            "UPDATE devices SET name = 'LC32-MR-CW', primary_address = '10.82.25.232' WHERE device_uuid = 'mr-01-cw'"
         )
+        save_device_engineering(connection, "mr-01-ct", "demo", station_name="32车")
+        save_device_engineering(connection, "mr-01-cw", "demo", station_name="32车")
         connection.commit()
 
     with TestClient(_app(paths, tmp_path)) as client:
@@ -301,7 +308,15 @@ def test_clear_all_removes_formal_and_legacy_locations_but_preserves_assets(
     with Database(database).connect() as connection:
         connection.execute("UPDATE ap_extension_points SET site_id = NULL")
         connection.execute(
-            "UPDATE devices SET station = '01-保留来源文本', station_id = 'station:orphan' WHERE device_uuid = 'mr-temp'"
+            """
+            INSERT INTO rail_device_engineering(
+                device_uuid, station_id, station_name, project_phase, updated_at
+            ) VALUES ('mr-temp', 'station:orphan', '01-保留来源文本', 'unspecified', '2026-07-28')
+            ON CONFLICT(device_uuid) DO UPDATE SET
+                station_id=excluded.station_id,
+                station_name=excluded.station_name,
+                updated_at=excluded.updated_at
+            """
         )
         connection.execute(
             "UPDATE ap_extension_points SET station_id = 'station:orphan', section_id = 'section:orphan' WHERE ap_point_code IN ('AP001', 'AP002', 'AP003')"
@@ -383,10 +398,10 @@ def test_clear_all_removes_formal_and_legacy_locations_but_preserves_assets(
     with Database(database).connect() as connection:
         assert connection.execute("SELECT COUNT(*) FROM devices").fetchone()[0] >= 3
         assert connection.execute(
-            "SELECT station FROM devices WHERE device_uuid = 'mr-temp'"
+            "SELECT station_name FROM rail_device_engineering WHERE device_uuid = 'mr-temp'"
         ).fetchone()[0] == "01-保留来源文本"
         assert connection.execute(
-            "SELECT COUNT(*) FROM devices WHERE COALESCE(station_id, '') != ''"
+            "SELECT COUNT(*) FROM rail_device_engineering WHERE COALESCE(station_id, '') != ''"
         ).fetchone()[0] == 0
         assert connection.execute(
             """
@@ -933,13 +948,8 @@ def test_twenty_six_source_devices_create_eleven_stable_station_relations(
             """,
             (now, now),
         ).lastrowid
-        connection.executemany(
-            """
-            INSERT INTO devices (
-                device_uuid, name, system_name, station, station_id, group_id,
-                primary_address, device_vendor, device_type, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, '', ?, ?, 'H3C', 'SWITCH', ?, ?)
-            """,
+        insert_device_station_source_rows(
+            connection,
             [
                 (
                     f"source-device-{index:02d}",
@@ -952,14 +962,13 @@ def test_twenty_six_source_devices_create_eleven_stable_station_relations(
                     ),
                     group_id,
                     f"10.88.0.{index}",
-                    now,
-                    now,
                 )
                 for index, station_index in (
                     (index, ((index - 1) % 11) + 1)
                     for index in range(1, 27)
                 )
             ],
+            now,
         )
         connection.commit()
     mark_base_data_copy(paths)
@@ -1122,7 +1131,7 @@ def test_twenty_six_source_devices_create_eleven_stable_station_relations(
         device_ids = {
             str(row[0])
             for row in connection.execute(
-                "SELECT station_id FROM devices WHERE device_uuid LIKE 'source-device-%'"
+                "SELECT station_id FROM rail_device_engineering WHERE device_uuid LIKE 'source-device-%'"
             )
         }
         master_ids = {

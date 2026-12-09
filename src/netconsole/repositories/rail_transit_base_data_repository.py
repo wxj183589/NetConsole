@@ -634,7 +634,9 @@ class RailTransitBaseDataRepository:
                 elif entity_type == "trackside_ap":
                     self._apply_ap_change(connection, site_id, action, change.get("entity_id"), values)
                 elif entity_type == "vehicle_mr":
-                    mr_id = self._apply_mr_change(connection, action, change.get("entity_id"), values)
+                    mr_id = self._apply_mr_change(
+                        connection, site_id, action, change.get("entity_id"), values
+                    )
                     if "backup_monitoring_strategy" in values:
                         mr_strategies[mr_id] = values["backup_monitoring_strategy"]
                         mr_strategies_changed = True
@@ -1606,6 +1608,7 @@ class RailTransitBaseDataRepository:
     def _apply_mr_change(
         self,
         connection: sqlite3.Connection,
+        site_id: str,
         action: str,
         entity_id: Any,
         values: Mapping[str, Any],
@@ -1628,9 +1631,9 @@ class RailTransitBaseDataRepository:
         except ValueError as exc:
             raise RailTransitBaseDataConstraintError(str(exc)) from exc
         assert primary_address is not None
+        station_name = str(values.get("station") or "").strip()
         safe = {
             "name": str(values.get("name") or "").strip(),
-            "station": str(values.get("station") or "").strip(),
             "mac_address": str(values.get("mac_address") or "").strip(),
             "primary_address": primary_address,
             "normalized_primary_address": primary_address,
@@ -1670,6 +1673,12 @@ class RailTransitBaseDataRepository:
                         f"车载 MR 管理地址 {primary_address} 在当前局点内已被其他设备使用"
                     ) from exc
                 raise
+            save_device_engineering(
+                connection,
+                str(safe["device_uuid"]),
+                site_id,
+                station_name=station_name,
+            )
             return str(safe["device_uuid"])
         assignments = ", ".join(f'"{field}" = ?' for field in safe)
         try:
@@ -1685,6 +1694,13 @@ class RailTransitBaseDataRepository:
             raise
         if cursor.rowcount != 1:
             raise RailTransitBaseDataConstraintError("车载 MR 不存在")
+
+        save_device_engineering(
+            connection,
+            str(entity_id or ""),
+            site_id,
+            station_name=station_name,
+        )
 
         return str(entity_id or "")
 

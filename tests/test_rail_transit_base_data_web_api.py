@@ -9,7 +9,10 @@ from urllib.parse import unquote
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 
-from tests.support.rail_transit_base_data_fixture import build_rail_transit_base_data_fixture
+from tests.support.rail_transit_base_data_fixture import (
+    build_rail_transit_base_data_fixture,
+    insert_device_station_source_rows,
+)
 from netconsole.backend.api.main import create_app
 from netconsole.core.database import Database
 from netconsole.core.runtime_mode import RuntimeMode
@@ -89,15 +92,7 @@ def _insert_station_source_devices(db_path: Path) -> None:
             (f"station-bulk-{index}", f"批量设备{index}", f"BULK-{index}", "34-批量站", station_group, f"10.21.0.{index}")
             for index in range(1, 206)
         )
-        conn.executemany(
-            """
-            INSERT INTO devices (
-                device_uuid, name, system_name, station, group_id, primary_address,
-                device_vendor, device_type, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'H3C', 'SWITCH', ?, ?)
-            """,
-            [(uuid, name, system_name, station, group_id, address, now, now) for uuid, name, system_name, station, group_id, address in rows],
-        )
+        insert_device_station_source_rows(conn, rows, now)
         conn.commit()
     database.initialize()
     with database.connect() as conn:
@@ -334,20 +329,16 @@ def test_station_source_preview_normalizes_prefix_variants_and_matches_existing_
             "INSERT INTO device_groups (site_id, name, sort_order, created_at, updated_at) VALUES ('demo', '车站', 2, ?, ?)",
             (now, now),
         ).lastrowid
-        conn.executemany(
-            """
-            INSERT INTO devices (
-                device_uuid, name, system_name, station, group_id, primary_address,
-                device_vendor, device_type, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'H3C', 'SWITCH', ?, ?)
-            """,
+        insert_device_station_source_rows(
+            conn,
             [
-                ("station-prefix-a", "设备A", "SYS-A", "01车站A", group_id, "10.23.0.1", now, now),
-                ("station-prefix-b", "设备B", "SYS-B", "1.车站A", group_id, "10.23.0.2", now, now),
-                ("station-no-prefix", "设备C", "SYS-C", "车站B", group_id, "10.23.0.3", now, now),
-                ("station-depot", "设备D", "SYS-D", "11云龙车辆段", group_id, "10.23.0.4", now, now),
-                ("station-existing-numbered", "设备E", "SYS-E", "车站C", group_id, "10.23.0.5", now, now),
+                ("station-prefix-a", "设备A", "SYS-A", "01车站A", group_id, "10.23.0.1"),
+                ("station-prefix-b", "设备B", "SYS-B", "1.车站A", group_id, "10.23.0.2"),
+                ("station-no-prefix", "设备C", "SYS-C", "车站B", group_id, "10.23.0.3"),
+                ("station-depot", "设备D", "SYS-D", "11云龙车辆段", group_id, "10.23.0.4"),
+                ("station-existing-numbered", "设备E", "SYS-E", "车站C", group_id, "10.23.0.5"),
             ],
+            now,
         )
         conn.commit()
 
@@ -423,14 +414,10 @@ def test_station_source_preview_blocks_same_name_with_different_node_type(
             "INSERT INTO device_groups (site_id, name, sort_order, created_at, updated_at) VALUES ('demo', '车站', 2, ?, ?)",
             (now, now),
         ).lastrowid
-        conn.execute(
-            """
-            INSERT INTO devices (
-                device_uuid, name, system_name, station, group_id, primary_address,
-                device_vendor, device_type, created_at, updated_at
-            ) VALUES ('station-node-type', '设备A', 'SYS-A', '11云龙车辆段', ?, '10.24.0.1', 'H3C', 'SWITCH', ?, ?)
-            """,
-            (group_id, now, now),
+        insert_device_station_source_rows(
+            conn,
+            [("station-node-type", "设备A", "SYS-A", "11云龙车辆段", group_id, "10.24.0.1")],
+            now,
         )
         conn.commit()
 
@@ -455,19 +442,15 @@ def test_station_source_preview_flags_code_and_name_conflicts(tmp_path: Path) ->
             "INSERT INTO device_groups (site_id, name, sort_order, created_at, updated_at) VALUES ('demo', '车站', 2, ?, ?)",
             (now, now),
         ).lastrowid
-        conn.executemany(
-            """
-            INSERT INTO devices (
-                device_uuid, name, system_name, station, group_id, primary_address,
-                device_vendor, device_type, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'H3C', 'SWITCH', ?, ?)
-            """,
+        insert_device_station_source_rows(
+            conn,
             [
-                ("station-code-a", "设备A", "SYS-A", "10-甲站", group_id, "10.22.0.1", now, now),
-                ("station-code-b", "设备B", "SYS-B", "10-乙站", group_id, "10.22.0.2", now, now),
-                ("station-name-a", "设备C", "SYS-C", "11-丙站", group_id, "10.22.0.3", now, now),
-                ("station-name-b", "设备D", "SYS-D", "12-丙站", group_id, "10.22.0.4", now, now),
+                ("station-code-a", "设备A", "SYS-A", "10-甲站", group_id, "10.22.0.1"),
+                ("station-code-b", "设备B", "SYS-B", "10-乙站", group_id, "10.22.0.2"),
+                ("station-name-a", "设备C", "SYS-C", "11-丙站", group_id, "10.22.0.3"),
+                ("station-name-b", "设备D", "SYS-D", "12-丙站", group_id, "10.22.0.4"),
             ],
+            now,
         )
         conn.commit()
     with TestClient(_app(paths, tmp_path)) as client:
@@ -547,19 +530,9 @@ def test_station_source_preview_matches_real_style_numbered_batch_without_duplic
                         station,
                         group_id,
                         f"10.27.{sequence // 250}.{sequence % 250 + 1}",
-                        now,
-                        now,
                     )
                 )
-        conn.executemany(
-            """
-            INSERT INTO devices (
-                device_uuid, name, system_name, station, group_id, primary_address,
-                device_vendor, device_type, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'H3C', 'SWITCH', ?, ?)
-            """,
-            rows,
-        )
+        insert_device_station_source_rows(conn, rows, now)
         conn.commit()
 
     with TestClient(_app(paths, tmp_path)) as client:
@@ -602,14 +575,10 @@ def test_station_source_preview_recovers_single_stale_device_binding(
             "INSERT INTO device_groups (site_id, name, sort_order, created_at, updated_at) VALUES ('demo', '车站', 2, ?, ?)",
             (now, now),
         ).lastrowid
-        conn.execute(
-            """
-            INSERT INTO devices (
-                device_uuid, name, system_name, station, station_id, group_id,
-                primary_address, device_vendor, device_type, created_at, updated_at
-            ) VALUES ('station-stale', '设备A', 'SYS-A', '01-新站', 'station:deleted', ?, '10.25.0.1', 'H3C', 'SWITCH', ?, ?)
-            """,
-            (group_id, now, now),
+        insert_device_station_source_rows(
+            conn,
+            [("station-stale", "设备A", "SYS-A", "01-新站", "station:deleted", group_id, "10.25.0.1")],
+            now,
         )
         conn.commit()
 
@@ -641,17 +610,13 @@ def test_station_source_preview_keeps_multiple_stale_bindings_blocking(
             "INSERT INTO device_groups (site_id, name, sort_order, created_at, updated_at) VALUES ('demo', '车站', 2, ?, ?)",
             (now, now),
         ).lastrowid
-        conn.executemany(
-            """
-            INSERT INTO devices (
-                device_uuid, name, system_name, station, station_id, group_id,
-                primary_address, device_vendor, device_type, created_at, updated_at
-            ) VALUES (?, ?, ?, '02-多ID站', ?, ?, ?, 'H3C', 'SWITCH', ?, ?)
-            """,
+        insert_device_station_source_rows(
+            conn,
             [
-                ("station-stale-a", "设备A", "SYS-A", "station:deleted-a", group_id, "10.26.0.1", now, now),
-                ("station-stale-b", "设备B", "SYS-B", "station:deleted-b", group_id, "10.26.0.2", now, now),
+                ("station-stale-a", "设备A", "SYS-A", "02-多ID站", "station:deleted-a", group_id, "10.26.0.1"),
+                ("station-stale-b", "设备B", "SYS-B", "02-多ID站", "station:deleted-b", group_id, "10.26.0.2"),
             ],
+            now,
         )
         conn.commit()
 
