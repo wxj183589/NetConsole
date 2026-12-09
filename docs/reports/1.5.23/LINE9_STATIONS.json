@@ -917,7 +917,7 @@
   },
   {
     "sequence": 22,
-    "code": "924",
+    "code": "922",
     "station_uid": "aa410571-549b-542e-9aa3-7bf50831be35",
     "organization_node_id": "aa410571-549b-542e-9aa3-7bf50831be35",
     "line_id": "hzdt-09",
@@ -953,7 +953,7 @@
   },
   {
     "sequence": 23,
-    "code": "925",
+    "code": "923",
     "station_uid": "aeba9d26-bc24-59d0-84df-1faad3b184f5",
     "organization_node_id": "aeba9d26-bc24-59d0-84df-1faad3b184f5",
     "line_id": "hzdt-09",
@@ -994,7 +994,7 @@
   },
   {
     "sequence": 24,
-    "code": "926",
+    "code": "924",
     "station_uid": "a8c7febf-4b2b-5be1-8d8c-54510a985bb8",
     "organization_node_id": "a8c7febf-4b2b-5be1-8d8c-54510a985bb8",
     "line_id": "hzdt-09",
@@ -1035,7 +1035,7 @@
   },
   {
     "sequence": 25,
-    "code": "927",
+    "code": "925",
     "station_uid": "03e03fa4-537e-539d-a3ec-4dc24f1c844e",
     "organization_node_id": "03e03fa4-537e-539d-a3ec-4dc24f1c844e",
     "line_id": "hzdt-09",
@@ -1076,7 +1076,7 @@
   },
   {
     "sequence": 26,
-    "code": "928",
+    "code": "926",
     "station_uid": "da38c25b-1285-515f-9c93-06c2e0597afd",
     "organization_node_id": "da38c25b-1285-515f-9c93-06c2e0597afd",
     "line_id": "hzdt-09",
@@ -1117,7 +1117,7 @@
   },
   {
     "sequence": 27,
-    "code": "929",
+    "code": "927",
     "station_uid": "3dcd116b-b37a-5b9a-9fce-a3c93a0953b9",
     "organization_node_id": "3dcd116b-b37a-5b9a-9fce-a3c93a0953b9",
     "line_id": "hzdt-09",
@@ -1158,7 +1158,7 @@
   },
   {
     "sequence": 28,
-    "code": "930",
+    "code": "928",
     "station_uid": "f049a2f9-e969-5548-9475-ebdf7e66854d",
     "organization_node_id": "f049a2f9-e969-5548-9475-ebdf7e66854d",
     "line_id": "hzdt-09",
