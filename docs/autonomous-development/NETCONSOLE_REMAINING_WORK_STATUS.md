@@ -3,11 +3,11 @@
 更新时间：2026-12-11
 基线：`github/main` / `679c6094717cba6482c4871dcf8d54bce30134b1`
 当前分支：`codex-A/p0-ci-stability-20261210`
-当前产品 HEAD：`cca8241fb5e606a0bc06f1ddf7608cf626c9b341`
+当前产品 HEAD：`3bb1eee562316a469592f7a769472c9c45259bfa`
 
 ## 第三阶段最终复核快照（2026-12-11）
 
-本轮重新读取 GitHub PR 元数据：#138–#143 均仍为 `open + Draft + mergeable=true`，无 Review、无 Review Thread、无合并冲突。当前远端 head 分别为 `cca8241f`、`aa61efae`、`4e3af5ca`、`ef1b761d`、`2d7f8e38`、`28f6c16b`。#138 新 run `48593080520` 正在运行；上一 run `48477839043` 的 Python Regression 因 55 分钟超时被取消，blocking gate 随之失败。
+本轮重新读取 GitHub PR 元数据：#138–#143 均仍为 `open + Draft + mergeable=true`，无 Review、无 Review Thread、无合并冲突。当前远端 head 分别为 `3bb1eee5`、`aa61efae`、`4e3af5ca`、`ef1b761d`、`2d7f8e38`、`28f6c16b`。#138 新 run `48593821703` 正在运行；上一 run `48477839043` 的 Python Regression 因 55 分钟超时被取消，blocking gate 随之失败。
 
 本轮已实际修复并验证：光衰 `preserve_current` 不再丢失显式追加 History；Demo 历史样本不再使用早于 Current 的 stale 时间；终态 payload 严格断言补齐 `status`；旧测试夹具改用当前 `rail_device_engineering` 权威表；崩溃恢复硬链接由测试清理器安全保留；baseline-aware wrapper 修复 Windows nested Git fixture 路径过长。定向结果为受影响测试 `6 passed`、设备事实仓储 `32 passed`、清理/原始证据流 `22 passed`、Workspace layout `14 passed`；canonical Python Regression `6348 passed, 4 skipped, 2 deselected, 39 warnings`，Renderer `257 files / 1863 tests passed`。
 
@@ -37,11 +37,11 @@ Task DB `db.zip` 仍未找到，最终性能报告明确 `DB_SOURCE_BLOCKED`；H
 
 ## 六个 Draft PR 远端统一验收矩阵
 
-远端检查项目包括 PR 存在性、Draft 状态、最新提交、Merge Conflict、Review Comment、Review、未解决 Thread 和 CI。检查结果：六个 PR 均为 `open + Draft + mergeable=true`，均无评论、Review 或 Review Thread；没有发现 GitHub 报告的合并冲突。PR 文件范围没有六者之间的相同源码文件；#138 与 #139 均涉及 `device_fact_repository.py`，但 #138 是已推送的 CI/架构收口分支，#139 是自动归属实现分支，不能直接混合提交。
+远端检查项目包括 PR 存在性、Draft 状态、最新提交、Merge Conflict、Review Comment、Review、未解决 Thread 和 CI。检查结果：六个 PR 均为 `open + Draft + mergeable=true`，均无评论、Review 或 Review Thread；没有发现 GitHub 报告的合并冲突。实际 changed-file 交集为：#138/#139 共同涉及 `src/netconsole/repositories/ac_repository.py`、`src/netconsole/repositories/device_fact_repository.py`，#138/#143 共同涉及 `tests/test_wps_trackside_ap_sync.py`。这些分支职责不同，不能直接混合提交，必须以最新 main 重新对比和逐文件验收。
 
 | PR | 主题 | 当前 head | 最新 CI run | 远端状态 | 本阶段验收结论 |
 | --- | --- | --- | --- | --- | --- |
-| #138 | CI 修复 | `cca8241f` | `48593080520`，当前 `in_progress` | Draft、无 Review | 本地全量 Python/Renderer 已通过；等待新 run 完成 |
+| #138 | CI 修复 | `3bb1eee5` | `48593821703`，当前 `in_progress` | Draft、无 Review | 本地全量 Python/Renderer 已通过；等待新 run 完成 |
 | #139 | HZL10 自动 AP 归属 | `aa61efae` | `48465577901`，failure | Draft、无 Review | 805 条关系与 67 条未匹配已审计；Electron 未验证 |
 | #140 | Task DB 优化 | `4e3af5ca` | `48467025636`，failure | Draft、无 Review | 查询前后对比已补齐；`db.zip` 和 Electron 仍阻塞 |
 | #141 | Comware V5/V9 | `ef1b761d` | `48468561678`，failure | Draft、无 Review | 离线兼容性通过；真实 V5/V9 设备未接入 |
@@ -52,9 +52,9 @@ Task DB `db.zip` 仍未找到，最终性能报告明确 `DB_SOURCE_BLOCKED`；H
 
 ## CI 失败根因与处理边界
 
-- #138 原失败是 `tests/test_project_docs_layout.py::test_markdown_relative_links_exist` 的 1 个失败：三个验收文档引用了仓库外 `reports` 截图/CSV/JSON。已将链接改为明确的 Workspace 绝对路径代码文本；本轮产品提交 `cca8241fb5e606a0bc06f1ddf7608cf626c9b341` 还补齐 Python 全量收尾和 Windows 长路径门禁，新 run `48593080520` 正在运行。
+- #138 原失败是 `tests/test_project_docs_layout.py::test_markdown_relative_links_exist` 的 1 个失败：三个验收文档引用了仓库外 `reports` 截图/CSV/JSON。已将链接改为明确的 Workspace 绝对路径代码文本；本轮产品提交 `cca8241fb5e606a0bc06f1ddf7608cf626c9b341` 还补齐 Python 全量收尾和 Windows 长路径门禁，新 run `48593821703` 正在运行。
 - #139/#140/#141/#142/#143 的旧 run 仍暴露共同基线问题：Docs guard 发现历史外部证据链接或活动文档名；Main contract 在临时 pytest 目录清理后报 `FileNotFoundError`；Renderer 约 20 个测试因 `element-plus` mock 缺少 `ElFormItem` 及既有文案断言失败；Architecture guard 分别报告 3 或 6 个既有边界 finding。它们不是本阶段通过删测试、降断言或新增 Skip 处理的对象，应在 #138 基线收口后按最新 main 重新判断是否为新增回归。
-- #138 首轮被取消的 Python regression 是 blocking gate 级联取消，不代表 Python 回归通过或失败；本地 canonical regression 已 PASS，新 run 必须以完整远端 Job 结论为准。
+- #138 首轮被取消的 Python regression 是 blocking gate 级联取消，不代表 Python 回归通过或失败；本地 canonical regression 已 PASS，新 run `48593821703` 必须以完整远端 Job 结论为准。
 
 ## 本阶段已补齐的专项证据
 
