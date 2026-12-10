@@ -10,7 +10,7 @@ GitHub base：`github/main@679c6094717cba6482c4871dcf8d54bce30134b1`
 
 | PR | 当前 head | 远端状态 | 本轮结论 | 未关闭项 |
 | --- | --- | --- | --- | --- |
-| #138 CI | `3bb1eee5` | open / Draft / mergeable；run `48593821703` in_progress | PARTIAL | 新提交 Actions 正在运行；本地 Python/Renderer 全量已通过 |
+| #138 CI | `3bb1eee5` | open / Draft / mergeable；run `48593821703` success | PARTIAL | 本地与远端 blocking jobs 均通过；Review、Draft 状态和远端合并仍未完成 |
 | #139 HZL10 AP 归属 | `aa61efae` | open / Draft / mergeable | PARTIAL | 805 条开发关系已审计；67 条均为 `AC_FIT_AP_INFO_MISSING`，权威 AC/Identity 资料和 Electron 读回待补 |
 | #140 Task DB | `4e3af5ca` | open / Draft / mergeable | PARTIAL | `db.zip` 缺失；读量、锁竞争、Electron Task Center 未验证 |
 | #141 Comware V5/V9 | `ef1b761d` | open / Draft / mergeable | PARTIAL | 离线解析/回放通过；真实 V5/V9 只读设备未接入 |
@@ -21,7 +21,7 @@ GitHub 复核结果：六个 PR 均仍存在、仍为 Draft、无合并冲突、
 
 ## #138 CI 收口
 
-远端 run `48477839043` 的非 Python job 已通过；Python Regression 在 55 分钟 job 超时后被取消，Engineering Hardening 因 `PYTHON_RESULT=cancelled` 失败。日志没有显示 Python assertion failure，根因是完整回归未在 job timeout 内完成。本轮将 timeout 调整为 75 分钟，并把测试根短 token 化以避免 Windows nested Git fixture 超过 MAX_PATH；新 run `48593821703` 正在运行。
+远端 run `48477839043` 的非 Python job 已通过；Python Regression 在 55 分钟 job 超时后被取消，Engineering Hardening 因 `PYTHON_RESULT=cancelled` 失败。日志没有显示 Python assertion failure，根因是完整回归未在 job timeout 内完成。本轮将 timeout 调整为 75 分钟，并把测试根短 token 化以避免 Windows nested Git fixture 超过 MAX_PATH；新 run `48593821703` 的 Python Regression 与 blocking gate 均成功。
 
 本地补充回放发现并修复了真实缺陷：
 
@@ -32,7 +32,7 @@ GitHub 复核结果：六个 PR 均仍存在、仍为 Draft、无合并冲突、
 5. 崩溃恢复测试故意留下硬链接发布文件；测试清理器现在保留并记录非独占文件，不再因安全保留策略使 pytest 收尾失败。
 6. baseline-aware Python wrapper 的隔离目录改用短 token，并为子进程设置短任务标识，修复本机 Windows Git fixture 路径过长。
 
-定向证据：上述受影响测试 `6 passed`，`tests/test_device_fact_repository.py` `32 passed`，测试清理/原始证据流 `22 passed`，Workspace layout `14 passed`；canonical Python Regression `6348 passed, 4 skipped, 2 deselected, 39 warnings`，Renderer `257 files / 1863 tests passed`，无生产数据写入。远端新 Actions run `48593821703` 仍待最终结论。
+定向证据：上述受影响测试 `6 passed`，`tests/test_device_fact_repository.py` `32 passed`，测试清理/原始证据流 `22 passed`，Workspace layout `14 passed`；canonical Python Regression `6348 passed, 4 skipped, 2 deselected, 39 warnings`，Renderer `257 files / 1863 tests passed`，无生产数据写入。远端新 Actions run `48593821703` 完成且成功。
 
 ## HZL10 805/67 审计
 
@@ -45,7 +45,7 @@ GitHub 复核结果：六个 PR 均仍存在、仍为 Draft、无合并冲突、
 
 ## 现场/外部验收状态
 
-真实 Electron GUI、Excel/WPS GUI、Windows 安装生命周期、Comware V5/V9 现场设备、AP 工程权威资料、67 条未匹配原始 AC/Identity 证据和远端新 CI/Review 均未由当前环境独立完成。详细的提供者、动作和标准见 `EXTERNAL_ACCEPTANCE_RESOURCE_CHECKLIST.md`。
+真实 Electron GUI、Excel/WPS GUI、Windows 安装生命周期、Comware V5/V9 现场设备、AP 工程权威资料、67 条未匹配原始 AC/Identity 证据和 PR Review 仍未由当前环境独立完成；远端新 CI run `48593821703` 已成功。详细的提供者、动作和标准见 `EXTERNAL_ACCEPTANCE_RESOURCE_CHECKLIST.md`。
 
 ## 安全旗标
 

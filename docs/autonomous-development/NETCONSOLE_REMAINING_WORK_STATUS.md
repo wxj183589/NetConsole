@@ -7,7 +7,7 @@
 
 ## 第三阶段最终复核快照（2026-12-11）
 
-本轮重新读取 GitHub PR 元数据：#138–#143 均仍为 `open + Draft + mergeable=true`，无 Review、无 Review Thread、无合并冲突。当前远端 head 分别为 `3bb1eee5`、`aa61efae`、`4e3af5ca`、`ef1b761d`、`2d7f8e38`、`28f6c16b`。#138 新 run `48593821703` 正在运行；上一 run `48477839043` 的 Python Regression 因 55 分钟超时被取消，blocking gate 随之失败。
+本轮重新读取 GitHub PR 元数据：#138–#143 均仍为 `open + Draft + mergeable=true`，无 Review、无 Review Thread、无合并冲突。当前远端 head 分别为 `3bb1eee5`、`aa61efae`、`4e3af5ca`、`ef1b761d`、`2d7f8e38`、`28f6c16b`。#138 新 run `48593821703` 已完成且成功；上一 run `48477839043` 的 Python Regression 因 55 分钟超时被取消，blocking gate 随之失败。
 
 本轮已实际修复并验证：光衰 `preserve_current` 不再丢失显式追加 History；Demo 历史样本不再使用早于 Current 的 stale 时间；终态 payload 严格断言补齐 `status`；旧测试夹具改用当前 `rail_device_engineering` 权威表；崩溃恢复硬链接由测试清理器安全保留；baseline-aware wrapper 修复 Windows nested Git fixture 路径过长。定向结果为受影响测试 `6 passed`、设备事实仓储 `32 passed`、清理/原始证据流 `22 passed`、Workspace layout `14 passed`；canonical Python Regression `6348 passed, 4 skipped, 2 deselected, 39 warnings`，Renderer `257 files / 1863 tests passed`。
 
@@ -41,7 +41,7 @@ Task DB `db.zip` 仍未找到，最终性能报告明确 `DB_SOURCE_BLOCKED`；H
 
 | PR | 主题 | 当前 head | 最新 CI run | 远端状态 | 本阶段验收结论 |
 | --- | --- | --- | --- | --- | --- |
-| #138 | CI 修复 | `3bb1eee5` | `48593821703`，当前 `in_progress` | Draft、无 Review | 本地全量 Python/Renderer 已通过；等待新 run 完成 |
+| #138 | CI 修复 | `3bb1eee5` | `48593821703`，`success` | Draft、无 Review | 本地与远端 blocking jobs 均通过；Review、Draft 状态和远端合并仍未完成 |
 | #139 | HZL10 自动 AP 归属 | `aa61efae` | `48465577901`，failure | Draft、无 Review | 805 条关系与 67 条未匹配已审计；Electron 未验证 |
 | #140 | Task DB 优化 | `4e3af5ca` | `48467025636`，failure | Draft、无 Review | 查询前后对比已补齐；`db.zip` 和 Electron 仍阻塞 |
 | #141 | Comware V5/V9 | `ef1b761d` | `48468561678`，failure | Draft、无 Review | 离线兼容性通过；真实 V5/V9 设备未接入 |
@@ -52,9 +52,9 @@ Task DB `db.zip` 仍未找到，最终性能报告明确 `DB_SOURCE_BLOCKED`；H
 
 ## CI 失败根因与处理边界
 
-- #138 原失败是 `tests/test_project_docs_layout.py::test_markdown_relative_links_exist` 的 1 个失败：三个验收文档引用了仓库外 `reports` 截图/CSV/JSON。已将链接改为明确的 Workspace 绝对路径代码文本；本轮产品提交 `cca8241fb5e606a0bc06f1ddf7608cf626c9b341` 还补齐 Python 全量收尾和 Windows 长路径门禁，新 run `48593821703` 正在运行。
+- #138 原失败是 `tests/test_project_docs_layout.py::test_markdown_relative_links_exist` 的 1 个失败：三个验收文档引用了仓库外 `reports` 截图/CSV/JSON。已将链接改为明确的 Workspace 绝对路径代码文本；本轮产品提交 `cca8241fb5e606a0bc06f1ddf7608cf626c9b341` 还补齐 Python 全量收尾和 Windows 长路径门禁，新 run `48593821703` 已成功。
 - #139/#140/#141/#142/#143 的旧 run 仍暴露共同基线问题：Docs guard 发现历史外部证据链接或活动文档名；Main contract 在临时 pytest 目录清理后报 `FileNotFoundError`；Renderer 约 20 个测试因 `element-plus` mock 缺少 `ElFormItem` 及既有文案断言失败；Architecture guard 分别报告 3 或 6 个既有边界 finding。它们不是本阶段通过删测试、降断言或新增 Skip 处理的对象，应在 #138 基线收口后按最新 main 重新判断是否为新增回归。
-- #138 首轮被取消的 Python regression 是 blocking gate 级联取消，不代表 Python 回归通过或失败；本地 canonical regression 已 PASS，新 run `48593821703` 必须以完整远端 Job 结论为准。
+- #138 首轮被取消的 Python regression 是 blocking gate 级联取消，不代表 Python 回归通过或失败；本地 canonical regression 已 PASS，新 run `48593821703` 的 Python Regression 与 blocking gate 均已成功。
 
 ## 本阶段已补齐的专项证据
 
@@ -84,7 +84,7 @@ Task DB `db.zip` 仍未找到，最终性能报告明确 `DB_SOURCE_BLOCKED`；H
 
 | 优先级 | 任务 | 状态 | 下一步 |
 | --- | --- | --- | --- |
-| P0 | CI 主契约、架构、文档和 Renderer 稳定性 | PARTIAL | 等待 #138 新 run 完成；再对其余 Draft PR 按新基线复跑 |
+| P0 | CI 主契约、架构、文档和 Renderer 稳定性 | PASS | #138 run `48593821703` 的 blocking jobs 已成功；其余 Draft PR 仍需按最新 main 独立复跑 |
 | P1 | Task DB 审计与性能 | PARTIAL | 性能对比和数据安全已完成；补充 `db.zip` 后重跑同一 profiler，并完成 Electron/锁竞争验证 |
 | P1 | Comware V5/V9 | PARTIAL | 保留离线 PASS；取得脱敏真实 V5/V9 只读回显后做现场复验 |
 | P1 | Installer/DataRoot | BLOCKED | 在独立 Windows VM/系统盘+数据盘执行已准备脚本，完成安装、升级、Repair、卸载和重装 |
@@ -95,7 +95,7 @@ Task DB `db.zip` 仍未找到，最终性能报告明确 `DB_SOURCE_BLOCKED`；H
 
 | 外部事项 | 当前状态 | 缺少内容 | 提供后动作 | 验收标准 | 对应 PR |
 | --- | --- | --- | --- | --- | --- |
-| GitHub CI/PR Review | `PARTIAL` | #138 新 run 完整结论；其余 PR 需基线收口后复跑；当前无 Review/Thread | 轮询 run、按新增 finding 修复、重新检查 Draft PR | 所有 blocking jobs PASS、无 unresolved thread、main 兼容 | #138–#143 |
+| GitHub CI/PR Review | `PARTIAL` | #138 新 run 已成功；其余 PR 仍需基线复跑，且当前无 Review/Thread | 按最新 main 复跑其余 PR、请求 Review、确认兼容后再决定远端合并 | 所有相关 blocking jobs PASS、无 unresolved thread、main 兼容 | #138–#143 |
 | 真实 Electron UI | `NOT VERIFIED` | 可启动的 Electron 会话和验收窗口 | 执行冷启动、局点切换、Update All、重启读回和截图/日志核对 | 真实数据读回、窗口布局和错误反馈符合用例 | #139/#140/#143 |
 | Excel/WPS GUI | `NOT VERIFIED` | Excel/WPS 可操作桌面会话；原始 190-AP 工作簿 | 打开、Save As、重启读回 15 列布局、格式、筛选、冻结和精度 | Excel/WPS 原生保存文件结构与应用读回一致 | #143 |
 | 独立 Windows 安装生命周期 | `BLOCKED` | 独立 VM、系统盘/数据盘、非 Production/Dev DataRoot | 运行 `windows_installer_lifecycle.ps1 -Execute` 并保留报告 | 首装、升级、Repair、普通卸载、重装；数据与指针策略正确 | #142 |
