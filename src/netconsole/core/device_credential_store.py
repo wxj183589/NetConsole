@@ -107,8 +107,12 @@ def resolve_device_credentials(
 def read_device_credential_states(
     connection: sqlite3.Connection,
     device_uuids: list[str] | None = None,
+    *,
+    table_exists: bool | None = None,
 ) -> dict[str, dict[str, CredentialFieldResolution]]:
-    if not _table_exists(connection, "device_credential_states"):
+    if table_exists is False or (
+        table_exists is None and not _table_exists(connection, "device_credential_states")
+    ):
         return {}
     params: list[object] = []
     where = ""
@@ -358,13 +362,9 @@ def _field_was_configured(values: Mapping[str, object], field: str) -> bool:
 
 
 def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
-    return (
-        connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
-            (table,),
-        ).fetchone()
-        is not None
-    )
+    return connection.execute(
+        f"PRAGMA table_info({_quote(table)})"
+    ).fetchone() is not None
 
 
 def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:

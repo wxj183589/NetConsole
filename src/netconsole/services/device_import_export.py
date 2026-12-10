@@ -9,6 +9,7 @@ from typing import Callable, Iterable
 
 from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
 from netconsole.models.device import (
+    DEFAULT_PROJECT_PHASE,
     DEFAULT_WORK_SCOPE_STATUS,
     Device,
     legacy_operation_status_to_work_scope_status,
@@ -379,7 +380,7 @@ class DeviceImportExportService:
                                 f"第 {line_number} 行主用地址已存在：{address}"
                             ) from exc
                         raise
-                    self.save_imported_engineering(conn, str(device.device_uuid), source_payload)
+                    self.save_imported_engineering(conn, str(device.device_uuid), payload)
                     created += 1
                     existing_addresses.add(address)
                 conn.commit()
@@ -723,7 +724,7 @@ class DeviceImportExportService:
     def _apply_defaults(self, payload: dict[str, object]) -> None:
         payload.setdefault("device_vendor", "H3C")
         payload.setdefault("device_type", "SW")
-        payload.setdefault("project_phase", "unspecified")
+        payload.setdefault("project_phase", DEFAULT_PROJECT_PHASE)
         payload.setdefault("work_scope_status", DEFAULT_WORK_SCOPE_STATUS)
         payload["device_vendor"], payload["device_type"] = validate_device_vendor_type(
             payload["device_vendor"], payload["device_type"]

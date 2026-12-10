@@ -255,12 +255,19 @@ def _make_source_revision_stale(database_path: Path) -> None:
 
 def _source_snapshot(database_path: Path) -> list[list[object]]:
     with closing(sqlite3.connect(database_path)) as connection:
+        available_tables = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
         return [
             [
                 table,
                 [list(row) for row in connection.execute(f"SELECT * FROM {table} ORDER BY rowid")],
             ]
             for table in SOURCE_TABLES
+            if table in available_tables
         ]
 
 

@@ -1,0 +1,57 @@
+# NetConsole 第三阶段最终验收记录
+
+更新时间：2026-12-10  
+产品基线：`7c3855dc82bead0964d448728c43727e3a85dcc2`  
+DevStatus 基线：`564ffe56`  
+GitHub base：`github/main@679c6094717cba6482c4871dcf8d54bce30134b1`
+
+## 六个 Draft PR 统一结论
+
+| PR | 当前 head | 远端状态 | 本轮结论 | 未关闭项 |
+| --- | --- | --- | --- | --- |
+| #138 CI | `7c3855dc` | open / Draft / mergeable；run `48477839043` cancelled | PARTIAL | Python 全量回归和新提交 Actions 需完成；本轮修复已在本地验证 |
+| #139 HZL10 AP 归属 | `aa61efae` | open / Draft / mergeable | PARTIAL | 805 条开发关系已审计；67 条均为 `AC_FIT_AP_INFO_MISSING`，权威 AC/Identity 资料和 Electron 读回待补 |
+| #140 Task DB | `4e3af5ca` | open / Draft / mergeable | PARTIAL | `db.zip` 缺失；读量、锁竞争、Electron Task Center 未验证 |
+| #141 Comware V5/V9 | `ef1b761d` | open / Draft / mergeable | PARTIAL | 离线解析/回放通过；真实 V5/V9 只读设备未接入 |
+| #142 Installer/DataRoot | `2d7f8e38` | open / Draft / mergeable | BLOCKED | 独立 Windows VM、系统盘/数据盘和非真实 DataRoot 缺失 |
+| #143 AP/Excel/WPS | `28f6c16b` | open / Draft / mergeable | PARTIAL | 308 passed、1 skipped；原始 190-AP 工作簿和真实 Electron/Excel/WPS GUI 未验证 |
+
+GitHub 复核结果：六个 PR 均仍存在、仍为 Draft、无合并冲突、无 Review、无 Review Thread；当前没有授权合并或转正式 PR。
+
+## #138 CI 收口
+
+远端 run `48477839043` 的非 Python job 已通过；Python Regression 在 55 分钟 job 超时后被取消，Engineering Hardening 因 `PYTHON_RESULT=cancelled` 失败。日志没有显示 Python assertion failure，根因是完整回归未在 job timeout 内完成。
+
+本地补充回放发现并修复了真实缺陷：
+
+1. `upsert_device_optical_current_and_history` 在 `preserve_current=True` 时提前返回，丢失显式追加的光衰历史；现在保留 Current 同时写入 History。
+2. Demo 历史首条样本时间早于当前快照，被正确判定为 stale；样本时间调整到当前快照之后。
+3. 终态 payload 现有 `status` 字段漏在严格断言中，补齐断言。
+4. 四个旧测试夹具仍向已退役的 `devices.station/station_id` 写入，改为使用当前 `rail_device_engineering` 权威表；未恢复已退役列。
+
+定向证据：上述受影响测试 `6 passed`，`tests/test_device_fact_repository.py` `32 passed`，无生产数据写入。完整 Python Regression 在本记录生成时仍以本地进程为准，最终结论以进程退出结果和新 Actions run 更新。
+
+## HZL10 805/67 审计
+
+- 当前关系：805 条；来源为开发 Authority 的 `ap_physical` current 关系。
+- 身份：唯一关系 ID、精确 MAC 来源；重复交换机端口 0、重复站点+端口 0、多 AC Identity 0、最大 AC 资源数 1。
+- 历史/审计：current 805、history 805、audit 805；重复执行新增 history 0。
+- 未匹配：67 行、67 个唯一 lldp_id，全部 `AC_FIT_AP_INFO_MISSING`；未发现身份不一致、多解、多物理候选或端口冲突分类。
+- 清单：`D:\study\NetConsole-Workspace\reports\maintenance\task-hzl10-organization-20261209\unmatched-lldp-20261210.csv`。
+- 当前没有真实人工 `ap_physical` 冲突样本，人工保护仅由隔离测试覆盖；不将开发库结果应用到生产。
+
+## 现场/外部验收状态
+
+真实 Electron GUI、Excel/WPS GUI、Windows 安装生命周期、Comware V5/V9 现场设备、AP 工程权威资料、67 条未匹配原始 AC/Identity 证据和远端新 CI/Review 均未由当前环境独立完成。详细的提供者、动作和标准见 `EXTERNAL_ACCEPTANCE_RESOURCE_CHECKLIST.md`。
+
+## 安全旗标
+
+```text
+PRODUCTION_DATA_MODIFIED=0
+DATABASES_REMOVED=0
+HKLM_MODIFIED=0
+INSTALLER_EXECUTED_OUTSIDE_VM=0
+UNAUTHORIZED_DEVICE_WRITES=0
+```
+
+因此本阶段整体状态为 `PARTIAL`，不能声明六个 Draft PR 已正式验收或可合并。

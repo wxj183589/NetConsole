@@ -1853,6 +1853,7 @@ CREATE TABLE IF NOT EXISTS optical_history (
     changed_at TEXT NOT NULL DEFAULT '',
     change_kind TEXT NOT NULL DEFAULT 'change',
     created_at TEXT NOT NULL DEFAULT '',
+    endpoint_id TEXT NOT NULL DEFAULT '',
     CHECK (side IN ('AP', 'SWITCH'))
 );
 CREATE INDEX IF NOT EXISTS idx_optical_history_resource_time
@@ -3178,6 +3179,12 @@ class Database:
         for column, definition in optical_current_columns.items():
             if self._table_exists(conn, "optical_current") and not self._column_exists(conn, "optical_current", column):
                 conn.execute(f"ALTER TABLE optical_current ADD COLUMN {column} {definition}")
+        if self._table_exists(conn, "optical_history") and not self._column_exists(
+            conn, "optical_history", "endpoint_id"
+        ):
+            conn.execute(
+                "ALTER TABLE optical_history ADD COLUMN endpoint_id TEXT NOT NULL DEFAULT ''"
+            )
         for table in ("device_lldp_neighbors_history", "device_optical_modules_history"):
             for column, definition in interface_retention_columns.items():
                 if self._table_exists(conn, table) and not self._column_exists(conn, table, column):

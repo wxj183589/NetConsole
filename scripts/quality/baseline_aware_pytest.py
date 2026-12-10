@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import uuid
@@ -27,7 +28,8 @@ def main() -> int:
         manifest_path = ROOT / manifest_path
     manifest = _load_manifest(manifest_path.resolve())
     nodeids = [str(item["nodeid"]) for item in manifest["python"]]
-    basetemp = _test_root() / f"python-regression-{uuid.uuid4().hex}"
+    token = uuid.uuid4().hex[:8]
+    basetemp = _test_root() / f"python-regression-{token}"
     basetemp.mkdir(parents=True, exist_ok=True)
     command = [
         sys.executable,
@@ -43,7 +45,14 @@ def main() -> int:
     print("BASELINE_EXCLUSIONS=" + str(len(nodeids)))
     for nodeid in nodeids:
         print(f"BASELINE_EXCLUDE_EXACT {nodeid}")
-    result = subprocess.run(command, cwd=ROOT, check=False)
+    environment = dict(os.environ)
+    # The wrapper owns this isolated run. Short, deterministic identifiers
+    # keep nested Git fixture paths below Windows MAX_PATH.
+    environment.update({
+        "NETCONSOLE_TEST_TASK_ID": "pyreg",
+        "NETCONSOLE_TEST_RUN_ID": token,
+    })
+    result = subprocess.run(command, cwd=ROOT, env=environment, check=False)
     if result.returncode == 0:
         print("PYTHON_REGRESSION_NEW_FAILURES=0")
         print("NEW_FAILURES=0")

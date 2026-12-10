@@ -356,6 +356,7 @@ def test_ac_fit_ap_collect_terminal_payload_is_bounded_for_large_snapshot() -> N
             "skipped_components": [],
             "partial_success": False,
             "business_outcome": "SUCCESS",
+            "status": "SUCCESS",
             "error_message": "",
         },
     }

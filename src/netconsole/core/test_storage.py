@@ -176,8 +176,15 @@ def _allocated_bytes(fd: int, info: os.stat_result) -> int:
 
 def inventory_owned_tree(
     root: Path, *, list_symlinks: bool = False, manifest: bool = False,
+    preserve_unowned: bool = False,
 ) -> list[dict[str, int | str]]:
-    """List regular, individually owned files without following aliases."""
+    """List regular, individually owned files without following aliases.
+
+    A crash can leave a deliberately published hard link alongside its staging
+    path.  Test cleanup must retain that file rather than treating the whole
+    run as an inventory failure; callers that need that behavior opt in with
+    ``preserve_unowned``.
+    """
     if not root.exists():
         return []
     files = []
@@ -190,7 +197,12 @@ def inventory_owned_tree(
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             raise ValueError(f"Reparse point in test output: {path}")
         if stat.S_ISDIR(info.st_mode):
-            files.extend(inventory_owned_tree(path, list_symlinks=list_symlinks, manifest=manifest))
+            files.extend(inventory_owned_tree(
+                path,
+                list_symlinks=list_symlinks,
+                manifest=manifest,
+                preserve_unowned=preserve_unowned,
+            ))
             if manifest:
                 files.append({"path": str(path), "bytes": 0, "type": "directory",
                               "device": info.st_dev, "inode": info.st_ino})
@@ -213,6 +225,17 @@ def inventory_owned_tree(
                               "modified_ns": info.st_mtime_ns,
                               "type": "sqlite" if is_sqlite else "file"})
             files.append(entry)
+        elif stat.S_ISREG(info.st_mode) and preserve_unowned:
+            files.append({
+                "path": str(path),
+                "bytes": info.st_size,
+                "type": "unowned",
+                "device": info.st_dev,
+                "inode": info.st_ino,
+                "allocated_bytes": info.st_size,
+                "modified_ns": info.st_mtime_ns,
+                "link_count": info.st_nlink,
+            })
         else:
             raise ValueError(f"Test output is not an individually owned file: {path}")
     return files

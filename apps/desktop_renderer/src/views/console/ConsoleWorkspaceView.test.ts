@@ -69,7 +69,7 @@ describe('ConsoleWorkspaceView responsive toolbar', () => {
     expect(terminalPaneSource).toContain('terminal.onKey')
     expect(terminalPaneSource).toContain("input_key: inputKey")
     expect(source).toContain('event.inputKey')
-    expect(source).toContain('color: #8fd69f')
+    expect(source).toContain('color: var(--nc-text-code-success)')
   })
 
   it('opens a registered device passed from device management exactly once', () => {

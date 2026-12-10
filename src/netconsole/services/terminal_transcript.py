@@ -105,7 +105,7 @@ class InteractiveOutputCleaner:
 
 
 class Transcript:
-    def __init__(self, stream, *, retain_color=False):
+    def __init__(self, stream, *, retain_color=False, remove_pagers=False):
         self.stream = stream
         self.editor = InputEditor()
         self.pending = deque()
@@ -120,6 +120,7 @@ class Transcript:
         self.blank = False
         self.last_prompt = ""
         self.pagers = 0
+        self.remove_pagers = remove_pagers
         self.uncertain_commands = 0
         self.draft_echo = ""
         self.pager_active = False
@@ -285,7 +286,8 @@ class Transcript:
         self.line, self.cursor = [], 0
         if PAGER.search(text):
             self.pagers += 1
-            self._write(text, colors)
+            if not self.remove_pagers:
+                self._write(text, colors)
             self.pager_active = True
             return
         self.pager_active = False
@@ -344,7 +346,8 @@ class Transcript:
             if colors is not None:
                 self.colors = []
             self.line, self.cursor = [], 0
-            self._write(text, colors)
+            if not self.remove_pagers:
+                self._write(text, colors)
         self.pager_active = False
 
     def finish(self):
@@ -359,8 +362,10 @@ class Transcript:
                 self._write("[命令无法可靠还原：历史/补全未返回完整回显]")
 
 
-def render_events(events, destination, *, retain_color=False):
-    transcript = Transcript(destination, retain_color=retain_color)
+def render_events(events, destination, *, retain_color=False, remove_pagers=False):
+    transcript = Transcript(
+        destination, retain_color=retain_color, remove_pagers=remove_pagers
+    )
     for event in events:
         transcript.event(event)
     transcript.finish()

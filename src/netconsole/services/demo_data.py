@@ -311,7 +311,7 @@ def insert_demo_ac_management(ac_repository: AcRepository, ac_uuid: str, run_uui
 
 def insert_demo_history(fact_repository: DeviceFactRepository, sw01_uuid: str, sw02_uuid: str) -> None:
     samples = (
-        ("2026-06-13T09:00:00", "-3.45 dBm"),
+        ("2026-06-13T09:01:00", "-3.45 dBm"),
         ("2026-06-13T10:00:00", "-3.38 dBm"),
         ("2026-06-13T11:00:00", "-3.21 dBm"),
     )

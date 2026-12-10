@@ -34,22 +34,30 @@ from scripts.backfill_ap_optical_treatment_events import _apply_plan, _plan
 def _record(database: Database, payload: dict[str, object], collected_at: str) -> None:
     site_id = database.path.parent.parent.name or database.path.parent.name
     with database.connect() as connection:
+        ap_projection = None
         for side in ("AP", "SWITCH"):
+            source_row = {
+                **payload,
+                "collected_at": collected_at,
+                "switch_collected_at": collected_at,
+            }
             projection = upsert_optical_current_and_history(
                 connection,
-                {**payload, "collected_at": collected_at},
+                source_row,
                 site_id=site_id,
                 side=side,
                 now=collected_at,
             )
-            if projection is not None:
-                update_ap_optical_treatment(
-                    connection,
-                    site_id=site_id,
-                    ap_identity=str(projection["ap_identity"]),
-                    source_row={**payload, "collected_at": collected_at},
-                    now=collected_at,
-                )
+            if side == "AP":
+                ap_projection = projection
+        if ap_projection is not None:
+            update_ap_optical_treatment(
+                connection,
+                site_id=site_id,
+                ap_identity=str(ap_projection["ap_identity"]),
+                source_row=source_row,
+                now=collected_at,
+            )
         connection.commit()
 
 
@@ -61,6 +69,8 @@ def _payload(**values: object) -> dict[str, object]:
         "status": "success",
         "ap_optical_status": "normal",
         "switch_optical_status": "normal",
+        "switch_device_id": "switch-event-1",
+        "switch_interface": "GigabitEthernet1/0/1",
         "rx_power": "-10",
         "switch_rx_power": "-10",
         **values,
@@ -191,8 +201,8 @@ def test_event_lifecycle_keeps_history_and_summary_projection(tmp_path: Path) ->
         ),
         "2026-09-01T00:05:00",
     )
-    _record(database, alarm, "2026-09-01T00:01:00")
-    _record(database, alarm, "2026-09-01T00:01:00")
+    _record(database, alarm, "2026-09-01T00:05:30")
+    _record(database, alarm, "2026-09-01T00:05:30")
     assert len(repository.list_ap_optical_treatment_events()) == 2
     _record(
         database,

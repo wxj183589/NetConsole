@@ -71,8 +71,9 @@ jobs:
   python-regression:
     name: Python regression without baseline debt
     runs-on: windows-latest
-    # Full Windows regression took nearly 42 minutes before setup and cleanup.
-    timeout-minutes: 55
+    # Full Windows regression took nearly 42 minutes before setup and cleanup;
+    # keep headroom for dependency setup and the baseline-aware collection.
+    timeout-minutes: 75
     env:
       NETCONSOLE_DATA_ROOT: "${{ github.workspace }}\\..\\test-data\\NetConsole\\github-actions\\${{ github.run_id }}-${{ github.run_attempt }}-python"
     steps:

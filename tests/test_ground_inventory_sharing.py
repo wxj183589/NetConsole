@@ -62,7 +62,7 @@ def test_device_batch_deduplicates_and_crosses_900_parameters_on_one_connection(
     result, counts = _count(lambda: read(iter(keys)))
     assert set(result) == {str(device.device_uuid)}
     assert counts["connections"] == 1
-    assert counts["select_with"] == 6  # device + credential table/state per bounded batch
+    assert counts["select_with"] == 5  # source + device/state reads per bounded batch
     assert counts["transaction"] == 1
 
 

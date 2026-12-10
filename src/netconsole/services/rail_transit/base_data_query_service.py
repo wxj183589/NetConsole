@@ -1775,7 +1775,15 @@ class RailTransitBaseDataQueryService:
             return []
         if device_rows is None or group_rows is None:
             with closing(self._connect(db_path)) as conn:
-                rows = self._select_rows(conn, "devices", _DEVICE_FIELDS)
+                device_source = device_engineering_read_source(conn)
+                if device_source == "devices":
+                    rows = self._select_rows(conn, "devices", _DEVICE_FIELDS)
+                else:
+                    selected = ", ".join(f'"{field}"' for field in _DEVICE_FIELDS)
+                    rows = [
+                        dict(row)
+                        for row in conn.execute(f"SELECT {selected} FROM {device_source}")
+                    ]
                 groups = {
                     int(row["id"]): str(row["name"] or "")
                     for row in self._select_rows(conn, "device_groups", ("id", "name"))
@@ -2078,7 +2086,15 @@ class RailTransitBaseDataQueryService:
         if not db_path.is_file():
             return VehicleMrReconciliationResult()
         with closing(self._connect(db_path)) as conn:
-            rows = self._select_rows(conn, "devices", _DEVICE_FIELDS)
+            device_source = device_engineering_read_source(conn)
+            if device_source == "devices":
+                rows = self._select_rows(conn, "devices", _DEVICE_FIELDS)
+            else:
+                selected = ", ".join(f'"{field}"' for field in _DEVICE_FIELDS)
+                rows = [
+                    dict(row)
+                    for row in conn.execute(f"SELECT {selected} FROM {device_source}")
+                ]
             groups = {
                 int(row["id"]): str(row["name"] or "")
                 for row in self._select_rows(conn, "device_groups", ("id", "name"))

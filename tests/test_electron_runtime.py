@@ -833,8 +833,11 @@ def test_electron_backend_initializes_legacy_active_site_before_device_query(
         )
     )
     with database.connect() as connection:
-        connection.execute("DROP INDEX idx_devices_work_scope_status")
-        connection.execute("DROP INDEX idx_devices_project_phase")
+        connection.execute("DROP INDEX IF EXISTS idx_devices_work_scope_status")
+        connection.execute("DROP INDEX IF EXISTS idx_devices_project_phase")
+        columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(devices)")
+        }
         for column in (
             "work_scope_updated_by",
             "work_scope_updated_at",
@@ -842,7 +845,8 @@ def test_electron_backend_initializes_legacy_active_site_before_device_query(
             "work_scope_status",
             "project_phase",
         ):
-            connection.execute(f"ALTER TABLE devices DROP COLUMN {column}")
+            if column in columns:
+                connection.execute(f"ALTER TABLE devices DROP COLUMN {column}")
         connection.execute(
             "UPDATE schema_metadata SET value = ? WHERE key = 'schema_version'",
             ("2026.07.29.device_primary_address_identity",),
@@ -862,7 +866,7 @@ def test_electron_backend_initializes_legacy_active_site_before_device_query(
     assert response.status_code == 200
     assert response.json()["total"] == 1
     assert response.json()["items"][0]["device_uuid"] == created.device_uuid
-    assert response.json()["items"][0]["project_phase"] == "unspecified"
+    assert response.json()["items"][0]["project_phase"] == "phase_1"
     assert response.json()["items"][0]["work_scope_status"] == "included"
 
     backups = sorted(

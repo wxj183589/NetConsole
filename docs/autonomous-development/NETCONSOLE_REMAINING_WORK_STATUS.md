@@ -4,6 +4,20 @@
 基线：`github/main` / `679c6094717cba6482c4871dcf8d54bce30134b1`
 当前分支：`codex-A/p0-ci-stability-20261210`
 
+## 第三阶段复核快照（2026-12-10）
+
+本轮重新读取 GitHub PR 元数据：#138–#143 均仍为 `open + Draft + mergeable=true`，无 Review、无 Review Thread、无合并冲突。当前远端 head 分别为 `7c3855dc`、`aa61efae`、`4e3af5ca`、`ef1b761d`、`2d7f8e38`、`28f6c16b`。#138 的 run `48477839043` 已结束为 `cancelled`：非 Python job 通过，Python Regression 因 55 分钟超时被取消，blocking gate 随之失败。
+
+本轮已实际修复并验证：光衰 `preserve_current` 不再丢失显式追加 History；Demo 历史样本不再使用早于 Current 的 stale 时间；终态 payload 严格断言补齐 `status`；四个旧测试夹具改用当前 `rail_device_engineering` 权威表，不恢复已退役 `devices.station/station_id`。定向结果为受影响测试 `6 passed`，设备事实仓储 `32 passed`。完整 Python Regression 仍以当前本地进程退出结果和新远端 Actions 为准。
+
+本阶段新增交付文档：
+
+- `docs/autonomous-development/EXTERNAL_ACCEPTANCE_RESOURCE_CHECKLIST.md`
+- `docs/autonomous-development/TASK_DATABASE_PERFORMANCE_FINAL_REPORT.md`
+- `docs/autonomous-development/NETCONSOLE_PHASE3_FINAL_ACCEPTANCE.md`
+
+Task DB `db.zip` 仍未找到，最终性能报告明确 `DB_SOURCE_BLOCKED`；HZL10 805/67 审计和逐条未匹配清单保持开发库只读边界。六个 PR 仍不可声明正式验收或合并，外部阻塞详见第三阶段最终验收记录。
+
 ## 本轮完成的 P0 门禁修复
 
 | 项目 | 状态 | 证据 |
