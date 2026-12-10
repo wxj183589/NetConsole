@@ -6,18 +6,18 @@
 DevStatus 基线：`564ffe56`
 GitHub base：`github/main@679c6094717cba6482c4871dcf8d54bce30134b1`
 
-## 六个 Draft PR 统一结论
+## 六个 PR 统一结论
 
 | PR | 当前 head | 远端状态 | 本轮结论 | 未关闭项 |
 | --- | --- | --- | --- | --- |
-| #138 CI | `3bb1eee5` | open / Draft / mergeable；run `48593821703` success | PARTIAL | 本地与远端 blocking jobs 均通过；Review、Draft 状态和远端合并仍未完成 |
-| #139 HZL10 AP 归属 | `aa61efae` | open / Draft / mergeable | PARTIAL | 805 条开发关系已审计；67 条均为 `AC_FIT_AP_INFO_MISSING`，权威 AC/Identity 资料和 Electron 读回待补 |
-| #140 Task DB | `4e3af5ca` | open / Draft / mergeable | PARTIAL | `db.zip` 缺失；读量、锁竞争、Electron Task Center 未验证 |
-| #141 Comware V5/V9 | `ef1b761d` | open / Draft / mergeable | PARTIAL | 离线解析/回放通过；真实 V5/V9 只读设备未接入 |
-| #142 Installer/DataRoot | `2d7f8e38` | open / Draft / mergeable | BLOCKED | 独立 Windows VM、系统盘/数据盘和非真实 DataRoot 缺失 |
-| #143 AP/Excel/WPS | `28f6c16b` | open / Draft / mergeable | PARTIAL | 308 passed、1 skipped；原始 190-AP 工作簿和真实 Electron/Excel/WPS GUI 未验证 |
+| #138 CI | `3bb1eee5` | closed / merged；run `48593821703` success | PASS | CI 门禁通过并已进入主线；Review 记录仍需归档核对 |
+| #139 HZL10 AP 归属 | `aa61efae` | open / Draft / mergeable=false | PARTIAL | 805 条开发关系已审计；67 条均为 `AC_FIT_AP_INFO_MISSING`，权威 AC/Identity 资料和 Electron 读回待补 |
+| #140 Task DB | `4e3af5ca` | open / Draft / mergeable=false | PARTIAL | `db.zip` 缺失；读量、锁竞争、Electron Task Center 未验证 |
+| #141 Comware V5/V9 | `ef1b761d` | open / Draft / mergeable=false | PARTIAL | 离线解析/回放通过；真实 V5/V9 只读设备未接入 |
+| #142 Installer/DataRoot | `2d7f8e38` | open / Draft / mergeable=false | BLOCKED | 独立 Windows VM、系统盘/数据盘和非真实 DataRoot 缺失 |
+| #143 AP/Excel/WPS | `28f6c16b` | closed / merged | PARTIAL | 308 passed、1 skipped；原始 190-AP 工作簿和真实 Electron/Excel/WPS GUI 未验证，已随主线进入代码 |
 
-GitHub 复核结果：六个 PR 均仍存在、仍为 Draft、无合并冲突、无 Review、无 Review Thread；当前没有授权合并或转正式 PR。
+GitHub 复核结果：#138、#143 已合并；#139–#142 仍为 Draft 且 `mergeable=false`。本次主线推送未使用强推；#139–#142 不应在外部验收前直接合并。
 
 ## #138 CI 收口
 
@@ -57,4 +57,4 @@ INSTALLER_EXECUTED_OUTSIDE_VM=0
 UNAUTHORIZED_DEVICE_WRITES=0
 ```
 
-因此本阶段整体状态为 `PARTIAL`，不能声明六个 Draft PR 已正式验收或可合并。
+因此本阶段整体状态为 `PARTIAL`：#138、#143 已进入主线，但 #139–#142 及现场验收仍未完成。

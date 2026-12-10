@@ -2,12 +2,12 @@
 
 更新时间：2026-12-11
 基线：`github/main` / `679c6094717cba6482c4871dcf8d54bce30134b1`
-当前分支：`main`（本地已合并；远端 `github/main` 未推送）
-当前产品代码 HEAD：`c5ebb45e83364088946c7cc8061a5f7fc326849c`
+当前分支：`main`（已推送 `github/main`）
+当前产品 HEAD：`11552e91d52762a6f0d9cd6f21cc4d2139f826b6`
 
 ## 第三阶段最终复核快照（2026-12-11）
 
-本轮重新读取 GitHub PR 元数据：#138–#143 均仍为 `open + Draft + mergeable=true`，无 Review、无 Review Thread、无合并冲突。当前远端 head 分别为 `3bb1eee5`、`aa61efae`、`4e3af5ca`、`ef1b761d`、`2d7f8e38`、`28f6c16b`。#138 新 run `48593821703` 已完成且成功；上一 run `48477839043` 的 Python Regression 因 55 分钟超时被取消，blocking gate 随之失败。
+主线已通过 merge commit `11552e91d52762a6f0d9cd6f21cc4d2139f826b6` 推送。GitHub 随后将 #138、#143 标记为已合并；#139–#142 仍为 `open + Draft`，当前 `mergeable=false`，需按新主线重新核对。#138 run `48593821703` 已完成且成功；主线新 run `48610209124` 正在运行。
 
 本轮已实际修复并验证：光衰 `preserve_current` 不再丢失显式追加 History；Demo 历史样本不再使用早于 Current 的 stale 时间；终态 payload 严格断言补齐 `status`；旧测试夹具改用当前 `rail_device_engineering` 权威表；崩溃恢复硬链接由测试清理器安全保留；baseline-aware wrapper 修复 Windows nested Git fixture 路径过长。定向结果为受影响测试 `6 passed`、设备事实仓储 `32 passed`、清理/原始证据流 `22 passed`、Workspace layout `14 passed`；canonical Python Regression `6348 passed, 4 skipped, 2 deselected, 39 warnings`，Renderer `257 files / 1863 tests passed`。
 
@@ -17,7 +17,7 @@
 - `docs/autonomous-development/TASK_DATABASE_PERFORMANCE_FINAL_REPORT.md`
 - `docs/autonomous-development/NETCONSOLE_PHASE3_FINAL_ACCEPTANCE.md`
 
-Task DB `db.zip` 仍未找到，最终性能报告明确 `DB_SOURCE_BLOCKED`；HZL10 805/67 审计和逐条未匹配清单保持开发库只读边界。六个 PR 仍不可声明正式验收或合并，外部阻塞详见第三阶段最终验收记录。
+Task DB `db.zip` 仍未找到，最终性能报告明确 `DB_SOURCE_BLOCKED`；HZL10 805/67 审计和逐条未匹配清单保持开发库只读边界。#139–#142 仍不可声明正式验收或合并，外部阻塞详见第三阶段最终验收记录。
 
 ## 本轮完成的 P0 门禁修复
 
@@ -35,20 +35,20 @@ Task DB `db.zip` 仍未找到，最终性能报告明确 `DB_SOURCE_BLOCKED`；H
 
 本轮还将历史验收审计文件归档到项目内既有归档目录，修复文档中的失效仓库截图引用，并将架构债务固化为精确基线清单。基线清单只记录既有债务，不放宽新问题门禁。
 
-## 六个 Draft PR 远端统一验收矩阵
+## 六个 PR 远端统一验收矩阵
 
-远端检查项目包括 PR 存在性、Draft 状态、最新提交、Merge Conflict、Review Comment、Review、未解决 Thread 和 CI。检查结果：六个 PR 均为 `open + Draft + mergeable=true`，均无评论、Review 或 Review Thread；没有发现 GitHub 报告的合并冲突。实际 changed-file 交集为：#138/#139 共同涉及 `src/netconsole/repositories/ac_repository.py`、`src/netconsole/repositories/device_fact_repository.py`，#138/#143 共同涉及 `tests/test_wps_trackside_ap_sync.py`。这些分支职责不同，不能直接混合提交，必须以最新 main 重新对比和逐文件验收。
+远端检查项目包括 PR 存在性、Draft 状态、最新提交、Merge Conflict、Review Comment、Review、未解决 Thread 和 CI。#138、#143 已随主线 merge commit 合并；#139–#142 仍为 `open + Draft + mergeable=false`。实际 changed-file 交集为：#138/#139 共同涉及 `src/netconsole/repositories/ac_repository.py`、`src/netconsole/repositories/device_fact_repository.py`，#138/#143 共同涉及 `tests/test_wps_trackside_ap_sync.py`。这些分支职责不同，后续必须以最新 main 重新对比和逐文件验收。
 
 | PR | 主题 | 当前 head | 最新 CI run | 远端状态 | 本阶段验收结论 |
 | --- | --- | --- | --- | --- | --- |
-| #138 | CI 修复 | `3bb1eee5` | `48593821703`，`success` | Draft、无 Review | 本地与远端 blocking jobs 均通过；Review、Draft 状态和远端合并仍未完成 |
-| #139 | HZL10 自动 AP 归属 | `aa61efae` | `48465577901`，failure | Draft、无 Review | 805 条关系与 67 条未匹配已审计；Electron 未验证 |
-| #140 | Task DB 优化 | `4e3af5ca` | `48467025636`，failure | Draft、无 Review | 查询前后对比已补齐；`db.zip` 和 Electron 仍阻塞 |
-| #141 | Comware V5/V9 | `ef1b761d` | `48468561678`，failure | Draft、无 Review | 离线兼容性通过；真实 V5/V9 设备未接入 |
-| #142 | Installer/DataRoot | `2d7f8e38` | `48471679631`，当时 `in_progress` | Draft、无 Review | Windows 生命周期脚本已准备；独立 VM 仍阻塞 |
-| #143 | AP 设计与 Excel/WPS | `28f6c16b` | `48473403278`，当时 `in_progress` | Draft、无 Review | `308 passed, 1 skipped`；GUI/WPS 未验证 |
+| #138 | CI 修复 | `3bb1eee5` | `48593821703`，`success` | closed / merged | 本地与远端 blocking jobs 均通过，已进入主线 |
+| #139 | HZL10 自动 AP 归属 | `aa61efae` | `48465577901`，failure | open / Draft / mergeable=false | 805 条关系与 67 条未匹配已审计；需新主线复核和 Electron 验证 |
+| #140 | Task DB 优化 | `4e3af5ca` | `48467025636`，failure | open / Draft / mergeable=false | 查询前后对比已补齐；`db.zip` 和 Electron 仍阻塞 |
+| #141 | Comware V5/V9 | `ef1b761d` | `48468561678`，failure | open / Draft / mergeable=false | 离线兼容性通过；真实 V5/V9 设备未接入 |
+| #142 | Installer/DataRoot | `2d7f8e38` | `48471679631`，failure | open / Draft / mergeable=false | Windows 生命周期脚本已准备；独立 VM 仍阻塞 |
+| #143 | AP 设计与 Excel/WPS | `28f6c16b` | `48473403278`，partial | closed / merged | `308 passed, 1 skipped`；GUI/WPS 未验证，已随主线进入代码 |
 
-上述 CI 状态是远端轮询快照，不把 Draft PR 创建或单个本地测试结果当作合并通过。各 PR 仍不得直接合并；需要先处理共同基线失败、完成对应外部验收，并重新检查最新 head。
+上述 CI 状态是远端轮询快照。#138、#143 的代码已进入主线，但不等于所有外部验收完成；#139–#142 需要处理 `mergeable=false`、按最新 main 复跑并完成对应外部验收。
 
 ## CI 失败根因与处理边界
 
@@ -95,7 +95,7 @@ Task DB `db.zip` 仍未找到，最终性能报告明确 `DB_SOURCE_BLOCKED`；H
 
 | 外部事项 | 当前状态 | 缺少内容 | 提供后动作 | 验收标准 | 对应 PR |
 | --- | --- | --- | --- | --- | --- |
-| GitHub CI/PR Review | `PARTIAL` | #138 新 run 已成功；其余 PR 仍需基线复跑，且当前无 Review/Thread | 按最新 main 复跑其余 PR、请求 Review、确认兼容后再决定远端合并 | 所有相关 blocking jobs PASS、无 unresolved thread、main 兼容 | #138–#143 |
+| GitHub CI/PR Review | `PARTIAL` | #138/#143 已合并；#139–#142 仍 Draft 且 `mergeable=false`，Review/Thread 尚未完成 | 按最新 main 复跑 #139–#142、请求 Review、确认兼容 | 所有相关 blocking jobs PASS、无 unresolved thread、main 兼容 | #139–#142 |
 | 真实 Electron UI | `NOT VERIFIED` | 可启动的 Electron 会话和验收窗口 | 执行冷启动、局点切换、Update All、重启读回和截图/日志核对 | 真实数据读回、窗口布局和错误反馈符合用例 | #139/#140/#143 |
 | Excel/WPS GUI | `NOT VERIFIED` | Excel/WPS 可操作桌面会话；原始 190-AP 工作簿 | 打开、Save As、重启读回 15 列布局、格式、筛选、冻结和精度 | Excel/WPS 原生保存文件结构与应用读回一致 | #143 |
 | 独立 Windows 安装生命周期 | `BLOCKED` | 独立 VM、系统盘/数据盘、非 Production/Dev DataRoot | 运行 `windows_installer_lifecycle.ps1 -Execute` 并保留报告 | 首装、升级、Repair、普通卸载、重装；数据与指针策略正确 | #142 |
