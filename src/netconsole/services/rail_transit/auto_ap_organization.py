@@ -19,6 +19,7 @@ from uuid import uuid4
 from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.database import Database
 from netconsole.repositories.ap_identity_repository import ApIdentityRepository
+from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
 
 RELATION_TYPE = "ap_physical"
 
@@ -108,6 +109,9 @@ class AutomaticApOrganizationService:
                 result.skipped = True
                 result.reasons.append("identity_schema_missing")
                 return result
+            station_affiliations = RailInfrastructureRepository(
+                self.database
+            ).station_device_affiliations()
             conn.execute("BEGIN IMMEDIATE")
             identities_by_mac: dict[str, list[dict[str, Any]]] = defaultdict(list)
             identities_by_uuid: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -145,20 +149,61 @@ class AutomaticApOrganizationService:
             ]
             result.scanned_rows = len(observations)
             by_entity: dict[str, list[dict[str, Any]]] = defaultdict(list)
-            for observation in observations:
-                matched, identity_conflict = self._resolve_identity(
-                    observation, identities_by_mac, identities_by_uuid
-                )
-                if identity_conflict:
-                    observation["identity_conflict"] = identity_conflict
-                if matched is None:
-                    result.unmatched_rows += 1
-                    continue
-                observation["identity"] = matched
-                observation["serial_conflict"] = self._serial_conflict(
-                    matched, resources_by_ap.get(_text(matched.get("ac_ap_uuid")), [])
-                )
-                by_entity[_text(matched["entity_id"])].append(observation)
+
+            def add_observations(
+                rows: list[dict[str, Any]],
+                *,
+                allowed_entities: set[str] | None = None,
+            ) -> None:
+                for observation in rows:
+                    affiliation = station_affiliations.get(
+                        _text(observation.get("device_uuid"))
+                    )
+                    if affiliation and affiliation.status == "matched":
+                        observation["station_id"] = affiliation.station_id
+                        observation["station_name"] = (
+                            affiliation.station_name
+                            or _text(observation.get("station_name"))
+                        )
+                    else:
+                        observation["station_id"] = ""
+                        if affiliation:
+                            observation["identity_conflict"] = (
+                                affiliation.reason or "STABLE_STATION_ID_MISSING"
+                            )
+                    matched, identity_conflict = self._resolve_identity(
+                        observation, identities_by_mac, identities_by_uuid
+                    )
+                    if identity_conflict:
+                        observation["identity_conflict"] = identity_conflict
+                    if matched is None:
+                        if allowed_entities is None:
+                            result.unmatched_rows += 1
+                        continue
+                    entity_id = _text(matched["entity_id"])
+                    if allowed_entities is not None and entity_id not in allowed_entities:
+                        continue
+                    observation["identity"] = matched
+                    observation["serial_conflict"] = self._serial_conflict(
+                        matched, resources_by_ap.get(_text(matched.get("ac_ap_uuid")), [])
+                    )
+                    candidate_key = (
+                        _text(observation.get("device_uuid")),
+                        _text(observation.get("local_interface")),
+                        _text(observation.get("station_uid")),
+                    )
+                    if not any(
+                        (
+                            _text(existing_row.get("device_uuid")),
+                            _text(existing_row.get("local_interface")),
+                            _text(existing_row.get("station_uid")),
+                        )
+                        == candidate_key
+                        for existing_row in by_entity[entity_id]
+                    ):
+                        by_entity[entity_id].append(observation)
+
+            add_observations(observations)
 
             existing = {
                 _text(row["source_uid"]): (dict(row), _load_json(row["state_json"]))
@@ -168,6 +213,29 @@ class AutomaticApOrganizationService:
                 )
                 if _text(row["source_uid"])
             }
+            if _text(device_uuid):
+                relevant_entities = set(by_entity)
+                relevant_entities.update(
+                    entity_id
+                    for entity_id, (old_row, _old_state) in existing.items()
+                    if _text(old_row.get("target_uid")) == _text(device_uuid)
+                )
+                if relevant_entities:
+                    all_observations = [
+                        dict(row)
+                        for row in conn.execute(
+                            "SELECT l.*, link.node_uid AS station_uid, n.code AS station_id, "
+                            "n.official_name AS station_name "
+                            "FROM device_lldp_neighbors l "
+                            "JOIN rail_infra_device_link link ON link.device_uuid=l.device_uuid "
+                            "JOIN rail_infra_node n ON n.node_uid=link.node_uid "
+                            "AND n.node_type='station' "
+                            "WHERE COALESCE(l.neighbor_present, 1)=1 "
+                            "ORDER BY l.device_uuid, l.local_interface, l.id"
+                        )
+                    ]
+                    add_observations(all_observations, allowed_entities=relevant_entities)
+
             changed_at = _now()
             for entity_id, rows in by_entity.items():
                 result.observed_entities += 1
@@ -205,12 +273,17 @@ class AutomaticApOrganizationService:
                 for entity_id, (old_row, old_state) in existing.items():
                     if entity_id in observed_ids or _text(old_row.get("target_uid")) != _text(device_uuid):
                         continue
-                    if old_state.get("ownership_mode") == "manual":
-                        state = dict(old_state)
-                        state.update({"status": "historical", "last_missing_at": changed_at})
-                    else:
-                        state = dict(old_state)
-                        state.update({"status": "historical", "last_missing_at": changed_at})
+                    if _text(old_state.get("status")) == "historical":
+                        result.historical_relations += 1
+                        continue
+                    state = dict(old_state)
+                    state.update(
+                        {
+                            "status": "historical",
+                            "last_missing_at": _text(old_state.get("last_missing_at"))
+                            or changed_at,
+                        }
+                    )
                     result.historical_relations += 1
                     result.history_events += self._persist_state(
                         conn,

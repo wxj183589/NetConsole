@@ -123,6 +123,12 @@ def test_port_change_and_complete_missing_keep_history_and_last_relation(tmp_pat
     assert state["target_uid"] == switch
     assert state["interface_name"].endswith("/2")
     assert _history_count(database) == 3
+    first_missing_at = state["last_missing_at"]
+    repeated = service.sync("hzl10", device_uuid=switch, complete_snapshot=True)
+    assert repeated.history_events == 0
+    assert repeated.historical_relations == 1
+    assert _history_count(database) == 3
+    assert _state(database)["last_missing_at"] == first_missing_at
 
 
 def test_partial_snapshot_does_not_mark_relation_missing(tmp_path: Path) -> None:
@@ -189,3 +195,72 @@ def test_ambiguous_station_ownership_is_pending_without_guessing(tmp_path: Path)
     assert state["status"] == "pending"
     assert state["target_uid"] == ""
     assert state["conflict_reason"] == "MULTIPLE_PHYSICAL_CANDIDATES"
+
+
+def test_scoped_sync_keeps_cross_switch_candidates_for_same_ap(tmp_path: Path) -> None:
+    database, _entity, switch, other = _fixture(tmp_path)
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT INTO rail_infra_device_link(node_uid,device_uuid) VALUES ('station-1',?)",
+            (other,),
+        )
+        conn.execute(
+            "INSERT INTO device_lldp_neighbors(device_uuid,local_interface,neighbor_mac,chassis_id,"
+            "neighbor_device_uuid,collected_at,updated_at,neighbor_present) "
+            "VALUES (?, 'Ten-GigabitEthernet1/0/2','0011-2233-4455','0011-2233-4455','ap-1',?,?,1)",
+            (other, "2026-12-10T00:00:00Z", "2026-12-10T00:00:00Z"),
+        )
+        conn.commit()
+    result = AutomaticApOrganizationService(database).sync(
+        "hzl10", device_uuid=switch, complete_snapshot=True
+    )
+    assert result.pending == 1
+    state = _state(database)
+    assert state["status"] == "pending"
+    assert state["conflict_reason"] == "MULTIPLE_PHYSICAL_CANDIDATES"
+
+
+def test_relation_uses_canonical_stable_station_id(tmp_path: Path) -> None:
+    database, _entity, switch, _other = _fixture(tmp_path)
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_metadata(key,value,created_at,updated_at) "
+            "VALUES ('rail_organization_initialized_v1','1',?,?)",
+            ("2026-12-10T00:00:00Z", "2026-12-10T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO ap_extension_points(site_id,belong_type,station_id,station_name,"
+            "raw_payload_json,created_at,updated_at) VALUES ('hzl10','__base_station__',?,?,?, ?,?)",
+            (
+                "OFFICIAL-S01",
+                "权威车站一",
+                '{"node_uid":"station-1"}',
+                "2026-12-10T00:00:00Z",
+                "2026-12-10T00:00:00Z",
+            ),
+        )
+        conn.commit()
+    AutomaticApOrganizationService(database).sync(
+        "hzl10", device_uuid=switch, complete_snapshot=True
+    )
+    state = _state(database)
+    assert state["station_id"] == "OFFICIAL-S01"
+    assert state["station_id"] != "S01"
+
+
+def test_missing_stable_station_id_stays_unconfirmed(tmp_path: Path) -> None:
+    database, _entity, switch, _other = _fixture(tmp_path)
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_metadata(key,value,created_at,updated_at) "
+            "VALUES ('rail_organization_initialized_v1','1',?,?)",
+            ("2026-12-10T00:00:00Z", "2026-12-10T00:00:00Z"),
+        )
+        conn.commit()
+    result = AutomaticApOrganizationService(database).sync(
+        "hzl10", device_uuid=switch, complete_snapshot=True
+    )
+    assert result.pending == 1
+    state = _state(database)
+    assert state["status"] == "pending"
+    assert state["conflict_reason"] == "STABLE_STATION_ID_MISSING"
