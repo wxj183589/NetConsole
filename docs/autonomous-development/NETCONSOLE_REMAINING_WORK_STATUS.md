@@ -2,8 +2,8 @@
 
 更新时间：2026-12-11
 基线：`github/main` / `679c6094717cba6482c4871dcf8d54bce30134b1`
-当前分支：`codex-A/p0-ci-stability-20261210`
-当前产品 HEAD：`3bb1eee562316a469592f7a769472c9c45259bfa`
+当前分支：`main`（本地已合并；远端 `github/main` 未推送）
+当前产品代码 HEAD：`c5ebb45e83364088946c7cc8061a5f7fc326849c`
 
 ## 第三阶段最终复核快照（2026-12-11）
 
