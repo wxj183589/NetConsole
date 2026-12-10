@@ -66,6 +66,7 @@ WPS   = C:\Users\18358\AppData\Local\Kingsoft\WPS Office\12.1.0.29690\office6\wp
 | --- | --- |
 | WPS DTO 专项测试 | `108 passed` |
 | AP 设计/工作簿/导入导出/WPS 定向回归 | `308 passed, 1 skipped, 2 warnings` |
+| skipped 原因 | `tests/test_ap_design_historical_geometry.py:31` 要求 `NETCONSOLE_LINE9_ENGINEERING_WORKBOOK` 指向原始 190-AP 工作簿；当前环境无该权威文件，状态为 `NOT RUN`，不是功能通过 |
 | Ruff（修改文件） | `PASS` |
 | Excel GUI 打开/保存/读回 | `NOT VERIFIED` |
 | WPS GUI 打开/保存/读回 | `NOT VERIFIED` |
@@ -81,5 +82,7 @@ WPS   = C:\Users\18358\AppData\Local\Kingsoft\WPS Office\12.1.0.29690\office6\wp
 PRODUCTION_DATA_MODIFIED=0
 DATABASES_REMOVED=0
 ```
+
+历史几何测试缺少原始工作簿时，不以模拟文件代替工程权威资料；取得文件后应在隔离测试根重新执行该单项，并核对左右线、公里标精度和历史几何回读。
 
 后续需要在取得权威工程资料后，逐项补齐 330 个待核实点位、3 个站名身份、18/36 等专项调查资料，并在发布版本和真实设备证据具备后再做 FIT-AP 关联。桌面验收需分别用 Excel 和 WPS 完成打开、保存副本、结构读回、格式读回及 Electron 结果回读；云端同步仍需另行授权，不由本任务隐含开展。
