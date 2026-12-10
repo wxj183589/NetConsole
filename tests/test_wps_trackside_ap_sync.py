@@ -1323,14 +1323,14 @@ def test_workbook_dto_emits_stable_layout_types_for_real_business_columns(
         "normal",
         "identifier",
         "normal",
+        "compact",
         "normal",
-        "normal",
-        "normal",
+        "compact",
         "normal",
         "datetime",
         "normal",
         "normal",
-        "normal",
+        "long_text",
         "normal",
     )
     assert dto.column_layouts["E"] == {
@@ -1338,6 +1338,13 @@ def test_workbook_dto_emits_stable_layout_types_for_real_business_columns(
         "min_width": 10.0,
         "max_width": 28.0,
         "wrap_text": False,
+    }
+    assert dto.column_layouts["G"]["layout_type"] == "compact"
+    assert dto.column_layouts["N"] == {
+        "layout_type": "long_text",
+        "min_width": 16.0,
+        "max_width": 48.0,
+        "wrap_text": True,
     }
     assert dto.column_layouts["K"]["layout_type"] == "datetime"
 
