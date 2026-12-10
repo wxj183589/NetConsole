@@ -1,7 +1,7 @@
 # NetConsole Phase4 专项验收
 
-更新时间：2026-12-11（Asia/Shanghai）  
-基线：`github/main@be137b9de6e526e7f9fd50900587cb8940d4dde5`  
+更新时间：2026-12-11（Asia/Shanghai）
+基线：`github/main@be137b9de6e526e7f9fd50900587cb8940d4dde5`
 范围：仅 #138、#139、#140、#143。#141/#142 本轮不安排新增设备、虚拟机、外部资源或开发任务。
 
 ## 交付矩阵
