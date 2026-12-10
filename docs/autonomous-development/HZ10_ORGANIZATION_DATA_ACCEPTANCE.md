@@ -236,12 +236,12 @@ SHA-256：`3B2D98A1DCF2FB964F80275D66EABF9C8745DBFFE5A24A35DAC9F6280387EAB3`
 
 | 验收项 | 结果 | 证据 |
 | --- | --- | --- |
-| 2560×1440 桌面捕获 | PASS | [最终组织结构读回](../../../reports/tests/task-hzl10-electron-20261209/electron-final-organization-refresh-2560-clean.png) |
-| 1920×1080 Electron 窗口 | PASS | [最终组织结构读回](../../../reports/tests/task-hzl10-electron-20261209/electron-final-organization-1920x1080.png) |
+| 2560×1440 桌面捕获 | PASS | Workspace 证据：`D:\study\NetConsole-Workspace\reports\tests\task-hzl10-electron-20261209\electron-final-organization-refresh-2560-clean.png` |
+| 1920×1080 Electron 窗口 | PASS | Workspace 证据：`D:\study\NetConsole-Workspace\reports\tests\task-hzl10-electron-20261209\electron-final-organization-1920x1080.png` |
 | 单一杭州10号线 | PASS | 两个分辨率页面标题、底部线路名一致 |
 | 正线顺序 13 后为 16 | PASS | 组织结构树显示 `13 逸盛路` 后为 `16 双城站` |
 | 14/15 不作为正线车站 | PASS | 正线车站统计 27；数据库 raw payload 和投影均为 depot/不参与正线 |
-| 站点与区间基础资料 | PASS | [站点读回](../../../reports/tests/task-hzl10-electron-20261209/electron-stations-sections-1920.png)、[区间读回](../../../reports/tests/task-hzl10-electron-20261209/electron-sections-1920.png) |
+| 站点与区间基础资料 | PASS | Workspace 证据：`D:\study\NetConsole-Workspace\reports\tests\task-hzl10-electron-20261209\electron-stations-sections-1920.png`、`D:\study\NetConsole-Workspace\reports\tests\task-hzl10-electron-20261209\electron-sections-1920.png` |
 | 页面刷新 | PASS | 开发实例组织结构页执行刷新后仍读回同一线路和站点树 |
 | 完全退出后重启 | PASS | 最终修正后停止并重新启动 Electron，组织结构页面重新读回 27/26 |
 | AP 设计页 | PARTIAL | 当前页无可展示的正式 AP 扩展设计资料；运行态 AP 资源仍由无线管理模块维护 |

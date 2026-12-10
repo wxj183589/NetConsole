@@ -233,13 +233,13 @@ PlaybackMode：ENABLED
 - 选择下渚湖站后显示“下挂 AP：52 台”；
 - 站点左树显示车站交换机及 AP 数量 52；
 - 页面刷新后仍显示下渚湖站 52 台；
-- 截图：[electron-1920-restart-readback.png](../../../reports/maintenance/task-hzl10-lldp-ap-association-20261209/electron-1920-restart-readback.png)。
+- 截图：`D:\study\NetConsole-Workspace\reports\maintenance\task-hzl10-lldp-ap-association-20261209\electron-1920-restart-readback.png`。
 
 ### 9.2 2560×1440 Renderer viewport
 
 - 下渚湖站展开到交换机、端口和实际 AP；
 - AP 详情显示 AP MAC、序列号、在线状态、接入交换机 `22-下渚湖站` 和物理端口 `gei-0/3/0/1`；
-- 截图：[electron-2560-ap-detail.png](../../../reports/maintenance/task-hzl10-lldp-ap-association-20261209/electron-2560-ap-detail.png)。
+- 截图：`D:\study\NetConsole-Workspace\reports\maintenance\task-hzl10-lldp-ap-association-20261209\electron-2560-ap-detail.png`。
 
 ### 9.3 轨旁 AP 业务页
 
@@ -252,7 +252,7 @@ PlaybackMode：ENABLED
 - 离线 299；
 - 页面显示 LLDP 快照已过期，且关联诊断没有把过期记录伪装成当前一致；
 - 表格同时显示站点、车站交换机、接口、AP MAC 和当前轨旁 AP；
-- 截图：[electron-1920-trackside-ap.png](../../../reports/maintenance/task-hzl10-lldp-ap-association-20261209/electron-1920-trackside-ap.png)。
+- 截图：`D:\study\NetConsole-Workspace\reports\maintenance\task-hzl10-lldp-ap-association-20261209\electron-1920-trackside-ap.png`。
 
 ### 9.4 完全退出及重启读回
 
@@ -265,7 +265,7 @@ PlaybackMode：ENABLED
 5. 读回下挂 AP 52 台、车站树和 AP 端口节点。
 
 重启读回状态：**PASS**。
-重启截图：[electron-1920-restart-readback.png](../../../reports/maintenance/task-hzl10-lldp-ap-association-20261209/electron-1920-restart-readback.png)。
+重启截图：`D:\study\NetConsole-Workspace\reports\maintenance\task-hzl10-lldp-ap-association-20261209\electron-1920-restart-readback.png`。
 
 ## 10. 证据与回滚
 
