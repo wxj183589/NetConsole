@@ -1,14 +1,15 @@
 # NetConsole 剩余任务状态
 
-更新时间：2026-12-10
+更新时间：2026-12-11
 基线：`github/main` / `679c6094717cba6482c4871dcf8d54bce30134b1`
 当前分支：`codex-A/p0-ci-stability-20261210`
+当前产品 HEAD：`cca8241fb5e606a0bc06f1ddf7608cf626c9b341`
 
-## 第三阶段复核快照（2026-12-10）
+## 第三阶段最终复核快照（2026-12-11）
 
-本轮重新读取 GitHub PR 元数据：#138–#143 均仍为 `open + Draft + mergeable=true`，无 Review、无 Review Thread、无合并冲突。当前远端 head 分别为 `7c3855dc`、`aa61efae`、`4e3af5ca`、`ef1b761d`、`2d7f8e38`、`28f6c16b`。#138 的 run `48477839043` 已结束为 `cancelled`：非 Python job 通过，Python Regression 因 55 分钟超时被取消，blocking gate 随之失败。
+本轮重新读取 GitHub PR 元数据：#138–#143 均仍为 `open + Draft + mergeable=true`，无 Review、无 Review Thread、无合并冲突。当前远端 head 分别为 `cca8241f`、`aa61efae`、`4e3af5ca`、`ef1b761d`、`2d7f8e38`、`28f6c16b`。#138 新 run `48593080520` 正在运行；上一 run `48477839043` 的 Python Regression 因 55 分钟超时被取消，blocking gate 随之失败。
 
-本轮已实际修复并验证：光衰 `preserve_current` 不再丢失显式追加 History；Demo 历史样本不再使用早于 Current 的 stale 时间；终态 payload 严格断言补齐 `status`；四个旧测试夹具改用当前 `rail_device_engineering` 权威表，不恢复已退役 `devices.station/station_id`。定向结果为受影响测试 `6 passed`，设备事实仓储 `32 passed`。完整 Python Regression 仍以当前本地进程退出结果和新远端 Actions 为准。
+本轮已实际修复并验证：光衰 `preserve_current` 不再丢失显式追加 History；Demo 历史样本不再使用早于 Current 的 stale 时间；终态 payload 严格断言补齐 `status`；旧测试夹具改用当前 `rail_device_engineering` 权威表；崩溃恢复硬链接由测试清理器安全保留；baseline-aware wrapper 修复 Windows nested Git fixture 路径过长。定向结果为受影响测试 `6 passed`、设备事实仓储 `32 passed`、清理/原始证据流 `22 passed`、Workspace layout `14 passed`；canonical Python Regression `6348 passed, 4 skipped, 2 deselected, 39 warnings`，Renderer `257 files / 1863 tests passed`。
 
 本阶段新增交付文档：
 
@@ -26,9 +27,9 @@ Task DB `db.zip` 仍未找到，最终性能报告明确 `DB_SOURCE_BLOCKED`；H
 | Architecture boundary | PASS | `check_architecture_boundaries.py`：0 finding |
 | Baseline debt audit | PASS | 73 条既有 architecture 债务精确匹配；新增 0；ruff 新增 0 |
 | Docs/path guard | PASS | 定向质量测试：22 passed |
-| Python 质量回归 | NOT RUN | 本轮未运行全量 Python 回归；已运行主契约及受影响模块定向测试 |
+| Python 质量回归 | PASS | canonical `baseline_aware_pytest`：6348 passed, 4 skipped, 2 deselected, 39 warnings；仅精确排除 2 个既有 architecture aggregate node |
 | Renderer 定向回归 | PASS | 2 个受影响文件：57 passed |
-| Renderer 全量回归 | BLOCKED / NOT VERIFIED | canonical Vitest 全量运行依赖本机 `localhost:3000` 服务，出现 `ECONNREFUSED` / `ECONNRESET`；未将其报告为 PASS |
+| Renderer 全量回归 | PASS | `pnpm exec vitest run`：257 files / 1863 tests passed；中间网络错误日志来自未启动的本机 API 重试，不影响测试退出结果 |
 | Renderer typecheck | PASS | `pnpm exec vue-tsc -b` |
 | Renderer build | PASS | `pnpm exec vite build`；仅有既有 CSS/大 chunk 警告 |
 
@@ -40,7 +41,7 @@ Task DB `db.zip` 仍未找到，最终性能报告明确 `DB_SOURCE_BLOCKED`；H
 
 | PR | 主题 | 当前 head | 最新 CI run | 远端状态 | 本阶段验收结论 |
 | --- | --- | --- | --- | --- | --- |
-| #138 | CI 修复 | `c047147e` | `48475059690`，轮询时 `in_progress` | Draft、无 Review | Docs/path guard 已修复；等待新 run 完成 |
+| #138 | CI 修复 | `cca8241f` | `48593080520`，当前 `in_progress` | Draft、无 Review | 本地全量 Python/Renderer 已通过；等待新 run 完成 |
 | #139 | HZL10 自动 AP 归属 | `aa61efae` | `48465577901`，failure | Draft、无 Review | 805 条关系与 67 条未匹配已审计；Electron 未验证 |
 | #140 | Task DB 优化 | `4e3af5ca` | `48467025636`，failure | Draft、无 Review | 查询前后对比已补齐；`db.zip` 和 Electron 仍阻塞 |
 | #141 | Comware V5/V9 | `ef1b761d` | `48468561678`，failure | Draft、无 Review | 离线兼容性通过；真实 V5/V9 设备未接入 |
@@ -51,9 +52,9 @@ Task DB `db.zip` 仍未找到，最终性能报告明确 `DB_SOURCE_BLOCKED`；H
 
 ## CI 失败根因与处理边界
 
-- #138 原失败是 `tests/test_project_docs_layout.py::test_markdown_relative_links_exist` 的 1 个失败：三个验收文档引用了仓库外 `reports` 截图/CSV/JSON。已将链接改为明确的 Workspace 绝对路径代码文本，产品提交 `c047147e`；新 run `48475059690` 的 Docs/path、Architecture、Main contract、Renderer、Electron 和 Baseline jobs 已先后通过，Python regression 在本记录更新时仍在运行。
+- #138 原失败是 `tests/test_project_docs_layout.py::test_markdown_relative_links_exist` 的 1 个失败：三个验收文档引用了仓库外 `reports` 截图/CSV/JSON。已将链接改为明确的 Workspace 绝对路径代码文本；本轮产品提交 `cca8241fb5e606a0bc06f1ddf7608cf626c9b341` 还补齐 Python 全量收尾和 Windows 长路径门禁，新 run `48593080520` 正在运行。
 - #139/#140/#141/#142/#143 的旧 run 仍暴露共同基线问题：Docs guard 发现历史外部证据链接或活动文档名；Main contract 在临时 pytest 目录清理后报 `FileNotFoundError`；Renderer 约 20 个测试因 `element-plus` mock 缺少 `ElFormItem` 及既有文案断言失败；Architecture guard 分别报告 3 或 6 个既有边界 finding。它们不是本阶段通过删测试、降断言或新增 Skip 处理的对象，应在 #138 基线收口后按最新 main 重新判断是否为新增回归。
-- #138 首轮被取消的 Python regression 是 blocking gate 级联取消，不代表 Python 回归通过或失败；新 run 必须以完整 Job 结论为准。
+- #138 首轮被取消的 Python regression 是 blocking gate 级联取消，不代表 Python 回归通过或失败；本地 canonical regression 已 PASS，新 run 必须以完整远端 Job 结论为准。
 
 ## 本阶段已补齐的专项证据
 
