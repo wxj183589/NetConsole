@@ -75,6 +75,22 @@ ON task_snapshots(site_name, task_type, status, updated_time DESC, task_id DESC)
 
 结果查询计划改为同时命中 `site_name/task_type/status` 等值条件，平均耗时降为 24.76 ms，约下降 18.3%。候选副本加索引后 `integrity_check=ok`、`foreign_key_check=0`；该索引没有写入开发 Authority 或生产数据库。
 
+### 同一数据集前后对比
+
+在同一份 `deep/tasks.db` 内存副本上，先移除审计候选索引作为 before，再只添加 `idx_task_snapshots_site_type_status_updated` 作为 after；每个查询预热 10 次、正式测量 100 次。结果行数保持一致，单次请求均为 1 条主 SQL：
+
+| 指标 | 优化前 | 优化后 | 变化 | SQL/请求 |
+| --- | ---: | ---: | ---: | ---: |
+| 默认任务列表 | 0.0184 ms | 0.0176 ms | -4.3% | 1 → 1 |
+| site/type/status 任务列表 | 0.1714 ms | 0.1125 ms | -34.3% | 1 → 1 |
+| 任务详情 | 0.0067 ms | 0.0067 ms | 持平 | 1 → 1 |
+| 日志分页 | 0.0161 ms | 0.0158 ms | -1.9% | 1 → 1 |
+| 任务结果读取 | 0.0471 ms | 0.0460 ms | -2.3% | 1 → 1 |
+
+任务列表、任务详情、日志分页和结果读取的返回行数分别为 `12/200/1/23/50`，前后相同。`EXPLAIN QUERY PLAN` 显示筛选列表从原 `idx_task_snapshots_type_updated` 加临时排序，变为新的覆盖索引直接满足 `site_name/task_type/status`；详情继续使用任务主键，日志继续使用 `(task_id, sequence)` 索引，未引入重复查询。
+
+SQLite Python 驱动没有提供本轮可用的逐查询 page-read/bytes-read 计数器，因此“数据库读取量”不伪造数值：记录为 `NOT MEASURED`；同一副本的页大小为 4096、基准页数为 36,303，候选索引在隔离内存副本中验证，Authority 未写入。写入阻塞也未执行并发写压测，状态为 `NOT VERIFIED`；本轮只读查询没有产生写锁。
+
 ## 本轮实施
 
 - 将上述复合索引加入 `TaskRepository` 的幂等 schema 初始化脚本。它是可回滚的 additive index，不改表、不改数据、不改变结果 authority；旧库在下一次正常 TaskRepository 初始化时创建。
@@ -96,6 +112,7 @@ ON task_snapshots(site_name, task_type, status, updated_time DESC, task_id DESC)
 
 - `db.zip` 原始来源仍为 `DB_SOURCE_BLOCKED`；若用户补充该文件，需在相同 profiler 和查询计划框架下重新核对，不能把 HZL10 开发库结论升级为用户样本结论。
 - 当前优化尚未完成真实 Electron Task Center/API 端到端交互测量；自动化查询和服务测试不能代替 GUI 验收，状态为 `NOT VERIFIED`。
+- 数据库逐查询 page-read/bytes-read 计数和并发写入阻塞尚未由当前 SQLite 驱动测得，不能把本轮单进程只读耗时当作锁竞争或 IO 压力结论。
 - freelist 空间只形成证据，未执行 VACUUM、候选替换或生产压缩。任何物理 compact 都必须另行建立稳定基线、外部恢复副本、完整 parity 和回滚门禁。
 
 ```text
