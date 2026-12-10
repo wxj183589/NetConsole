@@ -86,10 +86,49 @@ restart-safe repository readback = 805 rows
 
 本次只调用了 HZL10 开发库的关系同步入口；`PRODUCTION_DATA_MODIFIED=0`，`DATABASES_REMOVED=0`。未执行任何完整数据根复制、生产覆盖、数据库删除或破坏性测试。
 
+### 805 条关系审计与 67 条未匹配清单
+
+对 Authority 实库同步结果做只读审计：
+
+```text
+current ap_physical relations = 805
+unique source_observation_key = 805
+unique relation_id = 805
+ownership_mode = auto: 805
+source = exact_mac: 805
+duplicate switch+port = 0
+duplicate station+switch+port = 0
+multi-AC identity entities = 0
+max AC resource per identity = 1
+ap_physical history rows = 805
+ap_physical audit rows = 805
+history action = create: 805
+repeat sync new history = 0
+manual current ap_physical relations = 0
+```
+
+上述结果说明本次开发库中的 805 条当前关系均来自唯一精确匹配，未发现重复端口、重复站点端口或同一 AP 多 AC 归属。当前库没有人工 `ap_physical` 关系，因此人工关系保护由 `tests/test_auto_ap_organization.py` 的隔离测试覆盖，不能将其表述为真实库中的人工关系冲突验收。
+
+67 条未匹配 LLDP 已按 LLDP 主键逐条导出，并与开发库逐字段核对：
+
+```text
+CSV = D:\study\NetConsole-Workspace\reports\maintenance\task-hzl10-organization-20261209\unmatched-lldp-20261210.csv
+rows = 67
+unique lldp_id = 67
+CSV-to-Authority field comparison = PASS
+AC_FIT_AP_INFO_MISSING = 67
+identity mismatch = 0
+identity ambiguous = 0
+multiple physical candidates = 0
+port ambiguity = 0
+```
+
+`AC_FIT_AP_INFO_MISSING` 表示该 LLDP 记录按精确邻居 MAC、Chassis ID 和邻居 UUID 均没有唯一 AP Identity/AC FIT-AP 资源，不能安全生成归属。清单保留交换机 UUID、端口、邻居标识、车站、采集时间和原因，可供后续补充原始 AC/LLDP 证据后复核；本轮没有猜测归属、伪造设备或应用到生产目录。
+
 ## 尚未完成与风险
 
 - Electron 冷启动、真实 UI 车站切换、Update All 后读回和进程重启后的界面证据本轮未执行：`NOT VERIFIED`。后续必须用真实 Electron 会话补做，不能以后端持久化测试替代。
-- 67 条交换机 LLDP 未能与当前 AP Identity 建立稳定精确身份，当前没有生成猜测性归属；需逐条查看原始 LLDP 和 AC Identity 证据后再决定是否形成冲突/待定记录。
+- 67 条交换机 LLDP 当前均分类为 `AC_FIT_AP_INFO_MISSING`，清单已完成逐条字段核对；仍需补充对应 AC FIT-AP 或其他权威身份资料后，才能决定是否形成冲突/待定记录。
 - 项目 Workspace 布局检查当前为 `FAIL`，原因是已有 `.pytest_cache`、历史未登记 worktree、既有 `temp/electron` 以及外部 DevStatus worktree；本任务未删除或移动这些既有内容。
 - P0 完整 Renderer canonical 测试和全量 Python 回归不属于本任务定向门禁，本轮未宣称通过。
 
