@@ -9,7 +9,7 @@
 | 专项 | 最终状态 | Commit | 测试 | PR | 剩余问题 |
 | --- | --- | --- | --- | --- | --- |
 | #138 CI | `PASS` | PR head `3bb1eee5`；主线 `be137b9d` | Run `48593821703`：Python 6348 passed；Renderer 257 files / 1863 tests passed；blocking jobs PASS | #138 closed / merged | 无本轮 CI 交付阻塞；不再执行 Ready 操作 |
-| #139 AP 归属 | `PARTIAL` | `7c344bb0` | HZL10 只读复核 805 条；定向测试 272 passed；架构失败组 9 passed；Ruff PASS；Electron 组织结构页实际读回 PASS；Run `48634183618` attempt 2：7/7 Job + blocking gate success，Python `6349 passed` | #139 open / Ready for Review；Review/Thread 0；未合并 | Identity 架构失败已修复；attempt 1 的两个 Windows 波动失败在 attempt 2 未复现；67 条缺少权威 AC/FIT-AP 身份资料，仍待用户最终验收 |
+| #139 AP 归属 | `PARTIAL` | `f8c0d0e0` | HZL10 只读复核 805 条；新增审查回归 12 passed；相关收集/身份/设备测试 71 passed；Ruff PASS；Electron 组织结构页实际读回 PASS；新 Run `48656602150` 进行中 | #139 open / Ready for Review；新 head Review/CI 待完成；未合并 | 已修复跨交换机候选、稳定站点 ID 和重复历史写入；67 条缺少权威 AC/FIT-AP 身份资料，仍待用户最终验收 |
 | #140 Task DB | `PARTIAL` | `180db205` | 真实 `db.zip` 隔离样本；定向回归 172 passed, 1 warning；Ruff PASS；Electron Task Center 首次加载/切页实际读回 | #140 open / Draft；当前 head 当时无新 CI run；无 Review/Thread | 设备任务为空导致详情/日志/结果分页未覆盖；逐查询读量、并发锁等待、多局点未验证 |
 | #143 AP 设计/Excel | `PARTIAL` | PR head `28f6c16b`；主线 `be137b9d` | 308 passed, 1 skipped, 2 warnings；Electron AP 设计页实际读回；原始 190-AP 工作簿 skipped 保留 | #143 closed / merged | Electron 编辑/发布/恢复未写入验证；Excel/WPS 原生打开/保存/重开未验证；原始工程资料缺口仍在 |
 
@@ -21,6 +21,7 @@
 - `ownership_mode=auto`、`source=exact_mac`、`status=current` 均为 805；历史 805，审计 805，重复同步新增历史 0。
 - 805 条均能精确关联 AC Identity；多 AC 0，最大 AC 资源数 1；MAC 标准化后与 AC/FIT-AP 资源一致。
 - 当前开发库没有人工 `ap_physical` 样本；人工关系不被覆盖由隔离定向测试覆盖，不能冒充真实人工冲突数据。
+- 新增审查修复：设备范围同步在判断归属时补齐局点内同一 AP 的其他当前 LLDP 候选；稳定站点 ID 仅来自 `station_device_affiliations()`，缺失或冲突时保持未确认；持续缺失的 historical 关系保留首次 `last_missing_at`，不重复新增 history/audit。
 - 67 条未匹配均为 `AC_FIT_AP_INFO_MISSING`，不猜测所属 AC，不自动创建虚假关系。
 - Electron `--real-dev` 只读启动成功，组织结构页实际读回杭州地铁 10 号线：线路设备 34、车站 27、站间区间 26、车辆段 2、停车场 0、关联异常 0。
 
@@ -83,4 +84,4 @@ HKLM_MODIFIED=0
 UNAUTHORIZED_DEVICE_WRITES=0
 ```
 
-本报告不授权合并 PR。#138/#143 已经是远端既有合并状态；#139/#140 保持 Draft，由用户决定最终集中验收、Ready 和合并。
+本报告不授权合并 PR。#138/#143 已经是远端既有合并状态；#139 保持 Ready for Review，#140 保持 Draft，由用户决定最终集中验收和合并。

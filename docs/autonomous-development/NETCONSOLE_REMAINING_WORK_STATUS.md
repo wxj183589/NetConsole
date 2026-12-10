@@ -3,11 +3,11 @@
 更新时间：2026-12-11
 基线：`github/main` / `be137b9de6e526e7f9fd50900587cb8940d4dde5`
 当前分支：`codex-A/phase4-closeout-20261211`（待用户集中验收后决定是否合并）
-当前产品 HEAD：`be137b9de6e526e7f9fd50900587cb8940d4dde5`
+当前产品 HEAD：`51aa004f7a548ca59aec27c4579f207407a783ed`（本报告更新后将生成新提交）
 
 ## 第三阶段最终复核快照（2026-12-11）
 
-主线已包含 #138、#143 的合并结果，当前 `github/main` 为 `be137b9d`。#138/#143 已关闭且已合并；#139 已为 `open + Ready for Review`，#140 仍为 `open + Draft`，本轮不擅自合并。#138 run `48593821703` 已成功；#139 run `48634183618` attempt 2 已完成，全部 blocking jobs success。
+主线已包含 #138、#143 的合并结果，当前 `github/main` 为 `be137b9d`。#138/#143 已关闭且已合并；#139 为 `open + Ready for Review`，#140 为 `open + Draft`，本轮不擅自合并。#139 新 head `f8c0d0e0` 的 Run `48656602150` 正在执行，不能沿用旧 head 的 CI/Review 结论。
 
 本轮已实际修复并验证：光衰 `preserve_current` 不再丢失显式追加 History；Demo 历史样本不再使用早于 Current 的 stale 时间；终态 payload 严格断言补齐 `status`；旧测试夹具改用当前 `rail_device_engineering` 权威表；崩溃恢复硬链接由测试清理器安全保留；baseline-aware wrapper 修复 Windows nested Git fixture 路径过长。定向结果为受影响测试 `6 passed`、设备事实仓储 `32 passed`、清理/原始证据流 `22 passed`、Workspace layout `14 passed`；canonical Python Regression `6348 passed, 4 skipped, 2 deselected, 39 warnings`，Renderer `257 files / 1863 tests passed`。
 
@@ -42,7 +42,7 @@ Task DB `db.zip` 已由用户提供并完成隔离 `tasks.db` 样本审计，`DB
 | PR | 主题 | 当前 head | 最新 CI run | 远端状态 | 本阶段验收结论 |
 | --- | --- | --- | --- | --- | --- |
 | #138 | CI 修复 | `3bb1eee5` | `48593821703`，`success` | closed / merged | 本地与远端 blocking jobs 均通过，已进入主线 |
-| #139 | HZL10 自动 AP 归属 | `7c344bb0` | `48634183618` attempt 2，success（7/7 Job + blocking gate success；Python 6349 passed） | open / Ready for Review / mergeable=true | Identity 架构失败已修复；attempt 1 的两个 Windows 波动失败在 attempt 2 未复现；805 条关系已交付准备；67 条仍待权威身份资料 |
+| #139 | HZL10 自动 AP 归属 | `f8c0d0e0` | `48656602150`，in progress | open / Ready for Review / mergeable=true | 已修复跨交换机候选、稳定站点 ID 和重复历史写入；新 CI/Review 待完成；805 条关系已交付准备；67 条仍待权威身份资料 |
 | #140 | Task DB 优化 | `180db205` | 当前 head 暂无新 run | open / Draft / mergeable=false | `db.zip` 已核对；Electron、锁等待和多局点仍未验证 |
 | #141 | Comware V5/V9 | `ef1b761d` | `48468561678`，failure | open / Draft / mergeable=false | 离线兼容性通过；真实 V5/V9 设备未接入 |
 | #142 | Installer/DataRoot | `2d7f8e38` | `48471679631`，failure | open / Draft / mergeable=false | Windows 生命周期脚本已准备；独立 VM 仍阻塞 |
