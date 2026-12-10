@@ -28,7 +28,7 @@ from netconsole.repositories.device_interface_engineering_repository import (
     DeviceInterfaceEngineeringRepository,
 )
 from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
-from netconsole.services.interface_engineering_scope import annotate_interface_rows
+from netconsole.utils.interface_engineering_scope import annotate_interface_rows
 from netconsole.utils.interface_normalize import normalize_interface_name
 from netconsole.utils.interface_sort import interface_sort_key
 from netconsole.utils.natural_sort import natural_text_key
@@ -819,24 +819,6 @@ class DeviceFactRepository:
                         now=now,
                     )
             conn.commit()
-        try:
-            from netconsole.services.rail_transit.auto_ap_organization import (
-                AutomaticApOrganizationService,
-            )
-
-            AutomaticApOrganizationService(self.database).sync(
-                site_id=site_id,
-                device_uuid=device_uuid,
-                complete_snapshot=bool(complete_snapshot),
-                reason="switch_lldp_refresh",
-            )
-        except Exception as exc:  # collection data remains durable if projection fails
-            from netconsole.core import app_logger
-
-            app_logger.log_error(
-                "AUTO_AP_ORGANIZATION_SYNC_FAILED",
-                f"device_uuid={device_uuid}; error={exc}",
-            )
 
     def list_lldp_neighbors(self, device_uuid: str) -> list[dict[str, object | None]]:
         with self.database.connect() as conn:

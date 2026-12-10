@@ -86,6 +86,7 @@ from netconsole.services.neighbor_matcher import (
 )
 from netconsole.services.netmiko_connection import build_netmiko_params, choose_connection_target, sanitize_sensitive_text
 from netconsole.services.offline_ap_ledger import is_fit_ap_offline
+from netconsole.services.rail_transit.auto_ap_organization import AutomaticApOrganizationService
 
 
 FIT_AP_RESOURCE_REQUIRED_COMMANDS = (
@@ -492,6 +493,16 @@ def collect_h3c_fit_ap_resources(
                         str(ac_device.device_uuid),
                         {**target_resource, **legacy_row, "ap_uuid": target_resource.get("ap_uuid")},
                     )
+                    try:
+                        AutomaticApOrganizationService(repository.database).sync(
+                            site_id=site_name,
+                            reason="ac_fit_ap_inventory_refresh",
+                        )
+                    except Exception as exc:  # keep the successful AC snapshot durable
+                        app_logger.log_error(
+                            "AUTO_AP_ORGANIZATION_SYNC_FAILED",
+                            f"ac_device_uuid={ac_device.device_uuid}; error={exc}",
+                        )
                     fact_repository.update_collect_run_status(collect_run_uuid, "success")
                     return AcResourceCollectResult(True, str(ac_device.device_uuid), collect_run_uuid, result_raw_log_path, False, 1, None, False, False, None, None, command_results, fit_ap_snapshot_status="NOT_COLLECTED")
             parsed = _select_verified_verbose_ap(parsed_rows, target_resource)
@@ -695,10 +706,6 @@ def collect_h3c_fit_ap_resources(
                 ),
             )
             try:
-                from netconsole.services.rail_transit.auto_ap_organization import (
-                    AutomaticApOrganizationService,
-                )
-
                 AutomaticApOrganizationService(repository.database).sync(
                     site_id=site_name,
                     reason="ac_fit_ap_identity_refresh",

@@ -855,21 +855,6 @@ class AcRepository:
             else:
                 conn.execute("DELETE FROM ac_fit_ap_resources WHERE ac_device_uuid = ?", (ac_device_uuid,))
             conn.commit()
-        try:
-            from netconsole.services.rail_transit.auto_ap_organization import (
-                AutomaticApOrganizationService,
-            )
-
-            site_id = self.database.path.parent.parent.name or self.database.path.parent.name
-            AutomaticApOrganizationService(self.database).sync(
-                site_id=site_id,
-                reason="ac_fit_ap_inventory_refresh",
-            )
-        except Exception as exc:  # inventory data remains durable if projection fails
-            app_logger.log_error(
-                "AUTO_AP_ORGANIZATION_SYNC_FAILED",
-                f"ac_device_uuid={ac_device_uuid}; error={exc}",
-            )
         result = FitApResourcePersistenceResult(**batch_metrics)
         app_logger.log_info(
             "FIT_AP_BATCH_IDENTITY_RECONCILED",
@@ -892,21 +877,6 @@ class AcRepository:
         with self.database.connect() as conn:
             payload = self._upsert_fit_ap_resource(conn, ac_device_uuid, row, self._now())
             conn.commit()
-        try:
-            from netconsole.services.rail_transit.auto_ap_organization import (
-                AutomaticApOrganizationService,
-            )
-
-            site_id = self.database.path.parent.parent.name or self.database.path.parent.name
-            AutomaticApOrganizationService(self.database).sync(
-                site_id=site_id,
-                reason="ac_fit_ap_inventory_refresh",
-            )
-        except Exception as exc:  # inventory data remains durable if projection fails
-            app_logger.log_error(
-                "AUTO_AP_ORGANIZATION_SYNC_FAILED",
-                f"ac_device_uuid={ac_device_uuid}; error={exc}",
-            )
         return payload
 
     def _upsert_fit_ap_resource(

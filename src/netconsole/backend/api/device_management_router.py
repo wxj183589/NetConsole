@@ -20,9 +20,11 @@ from netconsole.models.api.lldp_incident import (
     DeviceLldpIncidentDTO,
     DeviceLldpIncidentPageDTO,
 )
-from netconsole.repositories.lldp_incident_repository import LldpIncidentClosedError
 from netconsole.models.api.asset_deletion import AssetDeletionPreflightRequest
-from netconsole.application.device_detail import DeviceDetailApplicationService
+from netconsole.application.device_detail import (
+    DeviceDetailApplicationService,
+    DeviceLldpIncidentClosedError,
+)
 from netconsole.backend.api.error_mapping import map_api_errors
 from netconsole.backend.api.feature_access import require_feature
 from netconsole.core.runtime_mode import RuntimeMode
@@ -779,7 +781,7 @@ def append_device_lldp_incident_action(
             return _detail_service(request).append_lldp_incident_action(
                 device_uuid, incident_id, payload, actor=actor
             )
-        except LldpIncidentClosedError as exc:
+        except DeviceLldpIncidentClosedError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="该故障已关闭") from exc
 
     return _not_found(append_action, "设备或 LLDP 故障不存在")

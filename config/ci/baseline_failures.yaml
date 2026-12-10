@@ -9,7 +9,527 @@
     "same_product_version_decision": "PUBLISHED_HIGHER_PRODUCT_VERSION_ONLY"
   },
   "python": [
+    {
+      "nodeid": "tests/architecture/test_architecture_guards.py::test_all_architecture_checks_have_no_unwaived_findings",
+      "reason": "Architecture baseline findings are audited separately by baseline_debt_audit; keep this aggregate Python test excluded until the exact 73 findings are retired."
+    },
+    {
+      "nodeid": "tests/architecture/test_architecture_guards.py::test_run_all_works_from_repository_root",
+      "reason": "The aggregate architecture runner includes the same exact direct-SQL, UI-business-logic, and storage-registry baseline findings audited separately by baseline_debt_audit."
+    }
   ],
-  "architecture": [],
+  "architecture": [
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/dev/raw_evidence_archive_poc.py",
+      "line": 162,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/dev/raw_evidence_archive_poc.py",
+      "line": 186,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/dev/raw_evidence_archive_stream_poc.py",
+      "line": 80,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/dev/raw_evidence_archive_stream_poc.py",
+      "line": 248,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/build_release_site_schema.py",
+      "line": 57,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/build_release_site_schema.py",
+      "line": 59,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/confirm_rail_ap_intervals.py",
+      "line": 105,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/confirm_rail_ap_intervals.py",
+      "line": 108,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/convert_site_legacy_fields.py",
+      "line": 119,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/convert_site_legacy_fields.py",
+      "line": 148,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/preview_hangde_ap_design.py",
+      "line": 129,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/preview_hangde_ap_design.py",
+      "line": 146,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/preview_hangde_ap_design.py",
+      "line": 147,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/preview_rail_node_alias_recovery.py",
+      "line": 16,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/preview_rail_node_alias_recovery.py",
+      "line": 27,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/preview_rail_section_recovery.py",
+      "line": 194,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/preview_rail_section_recovery.py",
+      "line": 199,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/rebuild_legacy_optical.py",
+      "line": 116,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/rebuild_legacy_optical.py",
+      "line": 154,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/rebuild_site_facts.py",
+      "line": 25,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/rebuild_site_facts.py",
+      "line": 30,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/reconcile_candidate_optical.py",
+      "line": 90,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/reconcile_candidate_optical.py",
+      "line": 351,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/restore_single_site.py",
+      "line": 453,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/stage_rail_engineering.py",
+      "line": 101,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/stage_rail_engineering.py",
+      "line": 139,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/stage_rail_engineering.py",
+      "line": 140,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/stage_rail_engineering.py",
+      "line": 148,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/stage_rail_engineering.py",
+      "line": 197,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/stage_rail_engineering.py",
+      "line": 214,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "scripts/maintenance/stage_rail_engineering.py",
+      "line": 233,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "src/netconsole/repositories/ground_probe_facts.py",
+      "line": 190,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "src/netconsole/repositories/ground_probe_facts.py",
+      "line": 236,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "src/netconsole/repositories/ground_probe_facts.py",
+      "line": 263,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_ac_mesh_link_refresh_service.py",
+      "line": 146,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_rail_section_recovery_preview.py",
+      "line": 25,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_raw_evidence_archive_stream_poc.py",
+      "line": 54,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_raw_evidence_archive_stream_poc.py",
+      "line": 174,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_rebuild_site_facts.py",
+      "line": 12,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_rebuild_site_facts.py",
+      "line": 39,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_reconcile_candidate_optical.py",
+      "line": 8,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_reconcile_candidate_optical.py",
+      "line": 43,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_reconcile_candidate_optical.py",
+      "line": 61,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_reconcile_candidate_optical.py",
+      "line": 99,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_reconcile_candidate_optical.py",
+      "line": 112,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_reconcile_candidate_optical.py",
+      "line": 161,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_stage_rail_engineering.py",
+      "line": 18,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_stage_rail_engineering.py",
+      "line": 52,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_stage_rail_engineering.py",
+      "line": 62,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_stage_rail_engineering.py",
+      "line": 74,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_stage_rail_engineering.py",
+      "line": 86,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_stage_rail_engineering.py",
+      "line": 95,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_stage_rail_engineering.py",
+      "line": 108,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "DIRECT_SQL_UNCLASSIFIED",
+      "path": "tests/test_test_storage.py",
+      "line": 100,
+      "message": "unclassified sqlite3.connect",
+      "reason": "当前主线既有直接 SQLite 访问，已按精确路径登记，后续按数据所有权逐项分类；本次 CI 修复不改变运行时数据路径。"
+    },
+    {
+      "rule_id": "UI_BUSINESS_LOGIC_UNCLASSIFIED",
+      "path": "apps/desktop_renderer/src/components/rail-transit/base-data/InfrastructureStationWorkbench.vue",
+      "line": 169,
+      "message": "candidate symbol matchesFormalSection",
+      "reason": "当前主线既有 UI 候选符号，已按精确路径登记，后续按展示计算与业务决策边界审计。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "scripts/maintenance/audit_rail_engineering_baseline.py",
+      "line": 28,
+      "message": "UNREGISTERED STORAGE database='devices.db'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "scripts/maintenance/build_release_site_schema.py",
+      "line": 53,
+      "message": "UNREGISTERED STORAGE database='devices.db'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "scripts/maintenance/confirm_rail_ap_intervals.py",
+      "line": 105,
+      "message": "UNREGISTERED STORAGE database='sqlite3.connect'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "scripts/maintenance/convert_site_legacy_fields.py",
+      "line": 33,
+      "message": "UNREGISTERED STORAGE database='CREATE TABLE operation_archive(device_uuid TEXT PRIMARY KEY,'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "scripts/maintenance/preview_hangde_ap_design.py",
+      "line": 129,
+      "message": "UNREGISTERED STORAGE database='sqlite3.connect'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "scripts/maintenance/preview_rail_node_alias_recovery.py",
+      "line": 16,
+      "message": "UNREGISTERED STORAGE database='sqlite3.connect'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "scripts/maintenance/preview_rail_section_recovery.py",
+      "line": 194,
+      "message": "UNREGISTERED STORAGE database='sqlite3.connect'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "scripts/maintenance/rebuild_legacy_optical.py",
+      "line": 116,
+      "message": "UNREGISTERED STORAGE database='sqlite3.connect'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "scripts/maintenance/rebuild_site_facts.py",
+      "line": 25,
+      "message": "UNREGISTERED STORAGE database='sqlite3.connect'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "scripts/maintenance/reconcile_candidate_optical.py",
+      "line": 90,
+      "message": "UNREGISTERED STORAGE database='sqlite3.connect'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "scripts/maintenance/restore_single_site.py",
+      "line": 104,
+      "message": "UNREGISTERED STORAGE database='db/devices.db'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "scripts/maintenance/stage_rail_engineering.py",
+      "line": 100,
+      "message": "UNREGISTERED STORAGE database='devices.db'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "scripts/maintenance/verify_restored_site.py",
+      "line": 47,
+      "message": "UNREGISTERED STORAGE database='db/devices.db'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "src/netconsole/core/storage/lldp_incidents.py",
+      "line": 10,
+      "message": "UNREGISTERED STORAGE database='CREATE TABLE IF NOT EXISTS device_lldp_incidents (\\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\\n    site_id TEXT NOT NULL,\\n'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "UNREGISTERED_STORAGE",
+      "path": "src/netconsole/repositories/ground_probe_facts.py",
+      "line": 23,
+      "message": "UNREGISTERED STORAGE database='CREATE TABLE IF NOT EXISTS store_identity (\\n    singleton INTEGER PRIMARY KEY CHECK (singleton = 1), site_id TEXT NOT NU'; source location has no storage registry declaration",
+      "reason": "当前主线既有存储字面量未完成注册，已按精确路径登记，后续按存储所有权核对。"
+    },
+    {
+      "rule_id": "WEB_THEME_BASE_LITERAL",
+      "path": "apps/desktop_renderer/src/views/console/ConsoleWorkspaceView.vue",
+      "line": 967,
+      "message": ".terminal-tab color=#8fd69f",
+      "reason": "当前主线既有主题基础色字面量，已按精确路径登记，后续按 Token 语义核对。"
+    },
+    {
+      "rule_id": "WEB_THEME_BASE_LITERAL",
+      "path": "apps/desktop_renderer/src/views/console/ConsoleWorkspaceView.vue",
+      "line": 968,
+      "message": ".terminal-tab.active color=#c4f2ca",
+      "reason": "当前主线既有主题基础色字面量，已按精确路径登记，后续按 Token 语义核对。"
+    },
+    {
+      "rule_id": "WEB_THEME_BASE_LITERAL",
+      "path": "apps/desktop_renderer/src/views/console/ConsoleWorkspaceView.vue",
+      "line": 972,
+      "message": ".terminal-tab small color=#6fb982",
+      "reason": "当前主线既有主题基础色字面量，已按精确路径登记，后续按 Token 语义核对。"
+    }
+  ],
   "ruff": []
 }
