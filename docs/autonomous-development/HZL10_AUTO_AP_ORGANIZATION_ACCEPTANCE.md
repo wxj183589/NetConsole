@@ -4,7 +4,7 @@
 
 状态：`PARTIAL`
 
-日期：2026-12-10（Asia/Shanghai）
+日期：2026-12-11（Asia/Shanghai）
 
 ## 范围与数据边界
 
@@ -88,6 +88,8 @@ restart-safe repository readback = 805 rows
 
 ### 805 条关系审计与 67 条未匹配清单
 
+2026-12-11 本轮仅对 D:\NetConsoleData-dev\sites\hzl10\db\devices.db 使用 SQLite mode=ro 做复核，未执行同步、事务写入、checkpoint、VACUUM 或 WAL/SHM 清理。以下数字是当前读回结果，不把历史写入动作重复计算为本轮写入。
+
 对 Authority 实库同步结果做只读审计：
 
 ```text
@@ -105,6 +107,13 @@ ap_physical audit rows = 805
 history action = create: 805
 repeat sync new history = 0
 manual current ap_physical relations = 0
+relation_state ap_physical rows = 805
+relation_state total rows = 832
+relation_history ap_physical rows = 805
+relation_audit auto_ap_organization rows = 805
+AP MAC normalized identity/resource equality = 805
+AC device identities = 1
+max AC per AP identity = 1
 ```
 
 上述结果说明本次开发库中的 805 条当前关系均来自唯一精确匹配，未发现重复端口、重复站点端口或同一 AP 多 AC 归属。当前库没有人工 `ap_physical` 关系，因此人工关系保护由 `tests/test_auto_ap_organization.py` 的隔离测试覆盖，不能将其表述为真实库中的人工关系冲突验收。
@@ -112,11 +121,13 @@ manual current ap_physical relations = 0
 67 条未匹配 LLDP 已按 LLDP 主键逐条导出，并与开发库逐字段核对：
 
 ```text
-CSV = D:\study\NetConsole-Workspace\reports\maintenance\task-hzl10-organization-20261209\unmatched-lldp-20261210.csv
+CSV = D:\study\NetConsole-Workspace\reports\maintenance\task-hzl10-organization-20261209\unmatched-lldp-20261211.csv
+补录模板 = D:\study\NetConsole-Workspace\reports\maintenance\task-hzl10-organization-20261209\unmatched-lldp-authority-enrichment-template-20261211.csv
 rows = 67
 unique lldp_id = 67
 CSV-to-Authority field comparison = PASS
 AC_FIT_AP_INFO_MISSING = 67
+authority AP name/MAC/AC UUID/AP UUID/serial = NOT_PROVIDED
 identity mismatch = 0
 identity ambiguous = 0
 multiple physical candidates = 0
