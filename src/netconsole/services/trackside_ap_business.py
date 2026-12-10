@@ -539,6 +539,7 @@ _TRACKSIDE_LONG_TEXT_FIELDS = {
     "ap_business_reason",
     "description",
     "detail",
+    "engineering_sections",
     "reason",
     "remark",
     "source_revisions",
@@ -557,6 +558,7 @@ _TRACKSIDE_IDENTIFIER_FIELDS = {
     "serial_number",
 }
 _TRACKSIDE_COMPACT_FIELDS = {
+    "ap_observed_rx",
     "ap_rx_power",
     "fixed_rx_power",
     "first_rx_power",
@@ -574,6 +576,7 @@ _TRACKSIDE_COMPACT_FIELDS = {
     "online_rate",
     "pvid",
     "switch_rx_power",
+    "switch_observed_rx",
     "total",
     "total_aps",
     "vlan",
