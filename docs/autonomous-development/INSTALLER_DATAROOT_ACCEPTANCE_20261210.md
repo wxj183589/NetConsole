@@ -75,6 +75,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build/package_window
 
 结果：`PASS`；预检确认 Git HEAD、Python、Node.js、pnpm、Python 依赖和工作树状态，未安装依赖、未运行全量测试、未生成安装包。
 
+## 独立 Windows 生命周期验收脚本
+
+已准备 `scripts/acceptance/windows_installer_lifecycle.ps1`。脚本默认只读计划模式，不创建目录、不运行安装器、不写注册表；在独立 Windows VM 中必须显式指定全新的空 `TestRoot` 并传入 `-Execute` 才会执行。脚本会拒绝 `D:\NetConsoleData`、`D:\NetConsoleData-dev` 和当前 HKLM `DataRoot`，并记录首次安装、升级、Repair、普通卸载、重装和 sentinel 保留结果。
+
+计划检查示例：
+
+```powershell
+pwsh -File .\scripts\acceptance\windows_installer_lifecycle.ps1 `
+  -InstallerPath D:\Artifacts\NetConsole-1.5.25-x64-setup.exe `
+  -TestRoot E:\NetConsole-InstallerAcceptance\run-001
+```
+
+真实 VM 执行时另加 `-Execute`，并按需提供独立的 `-UpgradeInstallerPath` / `-RepairInstallerPath`。本机未执行该脚本，状态保持 `BLOCKED`；脚本不会自动进行清洁卸载或递归删除测试根。
+
 Workspace layout 检查结果为 `FAIL`，原因是既有 `.pytest_cache`、未登记的历史 Worktree 和既有 `temp\electron` 容器；本轮未删除、移动或扩展这些历史内容。
 
 ## 数据与注册表安全
