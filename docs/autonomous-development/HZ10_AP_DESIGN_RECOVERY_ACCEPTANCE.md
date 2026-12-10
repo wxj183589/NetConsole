@@ -222,10 +222,10 @@ pnpm dev
 
 截图证据：
 
-- [1920 AP 布点设计读回](../../reports/tests/task-hzl10-ap-design-recovery-20261209/electron-1920-ap-after-interval-link.png)
-- [1920 组织结构读回](../../reports/tests/task-hzl10-ap-design-recovery-20261209/electron-1920-organization-final-after-restart.png)
-- [2560 AP 布点设计读回](../../reports/tests/task-hzl10-ap-design-recovery-20261209/electron-2560-ap-after-interval-link.png)
-- [2560 组织结构读回](../../reports/tests/task-hzl10-ap-design-recovery-20261209/electron-2560-organization-final-after-interval-link.png)
+- 1920 AP 布点设计读回：`reports/tests/task-hzl10-ap-design-recovery-20261209/electron-1920-ap-after-interval-link.png`（本机未跟踪证据）
+- 1920 组织结构读回：`reports/tests/task-hzl10-ap-design-recovery-20261209/electron-1920-organization-final-after-restart.png`（本机未跟踪证据）
+- 2560 AP 布点设计读回：`reports/tests/task-hzl10-ap-design-recovery-20261209/electron-2560-ap-after-interval-link.png`（本机未跟踪证据）
+- 2560 组织结构读回：`reports/tests/task-hzl10-ap-design-recovery-20261209/electron-2560-organization-final-after-interval-link.png`（本机未跟踪证据）
 
 组织页面仍显示“当前范围尚无已发布工程图”，与数据库的 3 个 draft 版本一致；这不是项目丢失，而是没有进行未经授权的发布操作。
 

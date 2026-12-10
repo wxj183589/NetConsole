@@ -28,7 +28,7 @@ from netconsole.repositories.device_interface_engineering_repository import (
     DeviceInterfaceEngineeringRepository,
 )
 from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
-from netconsole.services.interface_engineering_scope import annotate_interface_rows
+from netconsole.utils.interface_engineering_scope import annotate_interface_rows
 from netconsole.utils.interface_normalize import normalize_interface_name
 from netconsole.utils.interface_sort import interface_sort_key
 from netconsole.utils.natural_sort import natural_text_key

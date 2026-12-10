@@ -13,11 +13,16 @@ from netconsole.models.api.device_detail import (
 )
 from netconsole.services.device_detail_query_service import DeviceDetailQueryService
 from netconsole.services.device_operation_service import DeviceOperationService
+from netconsole.repositories.lldp_incident_repository import LldpIncidentClosedError
 from netconsole.models.api.lldp_incident import (
     DeviceLldpIncidentActionRequest,
     DeviceLldpIncidentDTO,
     DeviceLldpIncidentPageDTO,
 )
+
+
+class DeviceLldpIncidentClosedError(Exception):
+    """The requested LLDP incident action targets an already closed incident."""
 
 
 class DeviceDetailApplicationService:
@@ -57,9 +62,12 @@ class DeviceDetailApplicationService:
         self, device_uuid: str, incident_id: int, request: DeviceLldpIncidentActionRequest,
         *, actor: str | None,
     ) -> DeviceLldpIncidentDTO:
-        return self.query_service.gateway.lldp_incidents().append_action(
-            device_uuid, incident_id, request, actor=actor
-        )
+        try:
+            return self.query_service.gateway.lldp_incidents().append_action(
+                device_uuid, incident_id, request, actor=actor
+            )
+        except LldpIncidentClosedError as exc:
+            raise DeviceLldpIncidentClosedError(incident_id) from exc
 
     def config_snapshots(
         self, device_uuid: str, **filters: object
@@ -89,4 +97,4 @@ class DeviceDetailApplicationService:
         return DeviceRefreshTaskDTO(**task.__dict__)
 
 
-__all__ = ["DeviceDetailApplicationService"]
+__all__ = ["DeviceDetailApplicationService", "DeviceLldpIncidentClosedError"]

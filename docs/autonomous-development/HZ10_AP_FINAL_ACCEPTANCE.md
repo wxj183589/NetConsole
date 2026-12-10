@@ -173,12 +173,12 @@
 
 截图证据：
 
-- [1920 杭德延长段 V2](../../reports/tests/task-hzl10-ap-final-20261209/electron-hangde-1920.png)
-- [1920 组织结构、27 站及东山漾](../../reports/tests/task-hzl10-ap-final-20261209/electron-organization-1920.png)
-- [2560 三期 V2、74 点及东山漾](../../reports/tests/task-hzl10-ap-final-20261209/electron-ap-design-restart.png)
-- [2560 二期 V2、90 点](../../reports/tests/task-hzl10-ap-final-20261209/electron-project-2-selected.png)
-- [2560 杭德延长段 V2、422 点](../../reports/tests/task-hzl10-ap-final-20261209/electron-hangde-final.png)
-- [重启后的组织结构](../../reports/tests/task-hzl10-ap-final-20261209/electron-organization-restart.png)
+- 1920 杭德延长段 V2：`reports/tests/task-hzl10-ap-final-20261209/electron-hangde-1920.png`（本机未跟踪证据）
+- 1920 组织结构、27 站及东山漾：`reports/tests/task-hzl10-ap-final-20261209/electron-organization-1920.png`（本机未跟踪证据）
+- 2560 三期 V2、74 点及东山漾：`reports/tests/task-hzl10-ap-final-20261209/electron-ap-design-restart.png`（本机未跟踪证据）
+- 2560 二期 V2、90 点：`reports/tests/task-hzl10-ap-final-20261209/electron-project-2-selected.png`（本机未跟踪证据）
+- 2560 杭德延长段 V2、422 点：`reports/tests/task-hzl10-ap-final-20261209/electron-hangde-final.png`（本机未跟踪证据）
+- 重启后的组织结构：`reports/tests/task-hzl10-ap-final-20261209/electron-organization-restart.png`（本机未跟踪证据）
 
 内存导出/读回数量完全一致：三期 74、二期 90、杭德延长段 422。对应导出哈希为三期 `80a222667f1bbf065032480d91c688e06c6050cb78ad8aaf4fa711f9e28bc16e`、二期 `16a1d4dc3b7b03afc6f2016a023db790371592a921b8b9ed21560ff70381774a`、杭德 `fb5a833e4bd411c045dc0da9a6406a5962c50b4dd125d711a05e6d6e79c18b7a`。原始 CAD/附件未找到；Electron 图为运行时依据正式点位和工程轴生成的图，不宣称恢复了原始图纸。
 

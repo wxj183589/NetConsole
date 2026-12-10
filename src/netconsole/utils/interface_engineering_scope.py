@@ -25,11 +25,7 @@ def resolve_interface_engineering_scope(
     device_collect_enabled: object,
     override: Mapping[str, Any] | None = None,
 ) -> dict[str, object]:
-    """Return field-level effective values and whether each value is inherited.
-
-    The returned values are projections only.  Collection facts remain owned by
-    ``device_interfaces`` and the override row contains only engineering intent.
-    """
+    """Return effective values and whether each value is inherited."""
 
     row = override or {}
     phase_override = normalize_override(row.get("project_phase_override"), _PHASES)
@@ -78,3 +74,12 @@ def annotate_interface_rows(
         )
         result.append({**row, "engineering_scope": scope})
     return result
+
+
+__all__ = [
+    "_DEBUGGING",
+    "_PHASES",
+    "annotate_interface_rows",
+    "normalize_override",
+    "resolve_interface_engineering_scope",
+]
