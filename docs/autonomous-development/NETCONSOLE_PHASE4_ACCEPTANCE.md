@@ -9,7 +9,7 @@
 | 专项 | 最终状态 | Commit | 测试 | PR | 剩余问题 |
 | --- | --- | --- | --- | --- | --- |
 | #138 CI | `PASS` | PR head `3bb1eee5`；主线 `be137b9d` | Run `48593821703`：Python 6348 passed；Renderer 257 files / 1863 tests passed；blocking jobs PASS | #138 closed / merged | 无本轮 CI 交付阻塞；不再执行 Ready 操作 |
-| #139 AP 归属 | `PARTIAL` | `f8c0d0e0` | HZL10 只读复核 805 条；新增审查回归 12 passed；相关收集/身份/设备测试 71 passed；Ruff PASS；Electron 组织结构页实际读回 PASS；新 Run `48656602150` 进行中 | #139 open / Ready for Review；新 head Review/CI 待完成；未合并 | 已修复跨交换机候选、稳定站点 ID 和重复历史写入；67 条缺少权威 AC/FIT-AP 身份资料，仍待用户最终验收 |
+| #139 AP 归属 | `PARTIAL` | `f8c0d0e0` | HZL10 只读复核 805 条；新增审查回归 12 passed；相关收集/身份/设备测试 71 passed；Ruff PASS；Electron 组织结构页实际读回 PASS；Run `48656602150`：8/8 Job success，Python `6352 passed` | #139 open / Ready for Review；旧 3 条 Review Thread 已 resolved；未合并 | 已修复跨交换机候选、稳定站点 ID 和重复历史写入；67 条缺少权威 AC/FIT-AP 身份资料，仍待用户最终验收 |
 | #140 Task DB | `PARTIAL` | `180db205` | 真实 `db.zip` 隔离样本；定向回归 172 passed, 1 warning；Ruff PASS；Electron Task Center 首次加载/切页实际读回 | #140 open / Draft；当前 head 当时无新 CI run；无 Review/Thread | 设备任务为空导致详情/日志/结果分页未覆盖；逐查询读量、并发锁等待、多局点未验证 |
 | #143 AP 设计/Excel | `PARTIAL` | PR head `28f6c16b`；主线 `be137b9d` | 308 passed, 1 skipped, 2 warnings；Electron AP 设计页实际读回；原始 190-AP 工作簿 skipped 保留 | #143 closed / merged | Electron 编辑/发布/恢复未写入验证；Excel/WPS 原生打开/保存/重开未验证；原始工程资料缺口仍在 |
 
