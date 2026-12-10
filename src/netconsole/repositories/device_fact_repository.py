@@ -819,6 +819,24 @@ class DeviceFactRepository:
                         now=now,
                     )
             conn.commit()
+        try:
+            from netconsole.services.rail_transit.auto_ap_organization import (
+                AutomaticApOrganizationService,
+            )
+
+            AutomaticApOrganizationService(self.database).sync(
+                site_id=site_id,
+                device_uuid=device_uuid,
+                complete_snapshot=bool(complete_snapshot),
+                reason="switch_lldp_refresh",
+            )
+        except Exception as exc:  # collection data remains durable if projection fails
+            from netconsole.core import app_logger
+
+            app_logger.log_error(
+                "AUTO_AP_ORGANIZATION_SYNC_FAILED",
+                f"device_uuid={device_uuid}; error={exc}",
+            )
 
     def list_lldp_neighbors(self, device_uuid: str) -> list[dict[str, object | None]]:
         with self.database.connect() as conn:

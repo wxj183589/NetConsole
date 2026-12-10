@@ -694,6 +694,20 @@ def collect_h3c_fit_ap_resources(
                     error=f"rows={len(resources)}, elapsed_ms={identity_elapsed_ms}",
                 ),
             )
+            try:
+                from netconsole.services.rail_transit.auto_ap_organization import (
+                    AutomaticApOrganizationService,
+                )
+
+                AutomaticApOrganizationService(repository.database).sync(
+                    site_id=site_name,
+                    reason="ac_fit_ap_identity_refresh",
+                )
+            except Exception as exc:  # keep the successful AC snapshot durable
+                app_logger.log_error(
+                    "AUTO_AP_ORGANIZATION_SYNC_FAILED",
+                    f"ac_device_uuid={ac_device.device_uuid}; error={exc}",
+                )
         unauth_result = next((result for result in command_results if result.command == "display wlan ap unauthenticated"), None)
         unauthenticated_updated = False
         unauthenticated_rows_updated = 0

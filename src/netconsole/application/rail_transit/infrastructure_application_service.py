@@ -451,6 +451,14 @@ class RailInfrastructureApplicationService:
                     values.append(value)
         section_names = {section.id: section.name for section in node.sections}
         assignments = self._organization_repository(site).ap_assignments(section_names=section_names)
+        persisted_relations = self._organization_repository(site).ap_physical_relations(
+            statuses={"current", "historical", "conflict"}
+        )
+        persisted_by_entity = {
+            str(item.get("source_uid") or item.get("entity_id") or ""): item
+            for item in persisted_relations
+            if str(item.get("source_uid") or item.get("entity_id") or "").strip()
+        }
         resources: dict[str, StationApResourceDTO] = {}
         interval_resources: dict[str, StationApResourceDTO] = {}
         switch_counts: dict[str, int] = {}
@@ -458,6 +466,8 @@ class RailInfrastructureApplicationService:
         while switches or interval_section_ids or terminal_section_ids:
             result = self.trackside_query.list_rows(site, page=page, page_size=200)
             for item in result.items:
+                persisted = persisted_by_entity.get(item.ap_identity_entity_id)
+                persisted_status = str(persisted.get("status") or "") if persisted else ""
                 current_lldp_match = (
                     item.lldp_match_status == "MATCHED"
                     and item.ap_match_source in {"LLDP_MAC", "LLDP_SWITCH_INTERFACE"}
@@ -470,11 +480,32 @@ class RailInfrastructureApplicationService:
                     and bool(item.switch_device_uuid)
                     and bool(item.interface_name)
                 )
-                if not (current_lldp_match or historical_lldp_match):
+                persisted_match = bool(
+                    persisted
+                    and str(persisted.get("target_uid") or persisted.get("switch_device_uuid") or "").strip()
+                    and persisted_status in {"current", "historical", "conflict"}
+                )
+                if not (current_lldp_match or historical_lldp_match or persisted_match):
                     continue
                 key = item.ap_identity_entity_id
-                switch_id = item.switch_device_uuid
+                switch_id = str(
+                    (persisted or {}).get("target_uid")
+                    or (persisted or {}).get("switch_device_uuid")
+                    or item.switch_device_uuid
+                    or ""
+                )
+                interface_name = str(
+                    (persisted or {}).get("interface_name") or item.interface_name or ""
+                )
                 physical_candidates = switch_stations.get(switch_id, [])
+                if persisted and str(persisted.get("station_uid") or "").strip():
+                    physical_candidates = [
+                        (
+                            str(persisted.get("station_uid") or ""),
+                            str(persisted.get("station_id") or ""),
+                            str(persisted.get("station_name") or ""),
+                        )
+                    ]
                 assignment = assignments.get(key)
                 in_station = key not in resources and any(value[0] == node.uid for value in physical_candidates)
                 in_interval = (
@@ -499,7 +530,12 @@ class RailInfrastructureApplicationService:
                     physical_station_uid, physical_station_id, physical_station_name = (
                         physical_candidates[0]
                     )
-                    if not physical_station_id:
+                    if persisted_status == "conflict":
+                        affiliation_status = "conflict"
+                        affiliation_reason = str(
+                            persisted.get("conflict_reason") or "AP_PHYSICAL_RELATION_CONFLICT"
+                        )
+                    elif not physical_station_id:
                         affiliation_status = "unresolved"
                         affiliation_reason = "STABLE_STATION_ID_MISSING"
                     elif assignment and assignment.station_uid != physical_station_uid:
@@ -517,15 +553,19 @@ class RailInfrastructureApplicationService:
                     serial_number=item.serial_number,
                     model=item.model,
                     switch_device_uuid=switch_id,
-                    switch_name=switch_names[switch_id] or item.device_name,
-                    interface_name=item.interface_name,
+                    switch_name=switch_names.get(switch_id, "") or item.device_name,
+                    interface_name=interface_name,
                     link_status=item.link_status,
                     recognition_status=item.recognition_status,
                     physical_station_uid=physical_station_uid,
                     physical_station_id=physical_station_id,
                     physical_station_name=physical_station_name,
                     physical_station_source=(
-                        "switch_lldp_exact_stale"
+                        "persisted_switch_lldp_historical"
+                        if persisted_status == "historical"
+                        else "persisted_switch_lldp_exact"
+                        if persisted
+                        else "switch_lldp_exact_stale"
                         if historical_lldp_match
                         else "switch_lldp_exact"
                     ),
@@ -545,6 +585,79 @@ class RailInfrastructureApplicationService:
             if page * result.page_size >= result.total:
                 break
             page += 1
+        # A persisted relation is the restart-safe source of physical
+        # organization.  Keep the page query as an enrichment source, but do
+        # not lose a durable relation when the transient trackside projection
+        # is empty or stale after process restart.
+        for persisted in persisted_relations:
+            key = str(persisted.get("source_uid") or "")
+            switch_id = str(
+                persisted.get("target_uid") or persisted.get("switch_device_uuid") or ""
+            )
+            if not key or not switch_id or key in resources:
+                continue
+            physical_candidates = [
+                (
+                    str(persisted.get("station_uid") or ""),
+                    str(persisted.get("station_id") or ""),
+                    str(persisted.get("station_name") or ""),
+                )
+            ]
+            if not physical_candidates[0][0]:
+                physical_candidates = switch_stations.get(switch_id, [])
+            assignment = assignments.get(key)
+            in_station = any(value[0] == node.uid for value in physical_candidates)
+            in_interval = (
+                assignment is not None
+                and assignment.area_type == "section"
+                and (
+                    assignment.section_uid in interval_section_ids
+                    or (assignment.section_uid in terminal_section_ids and assignment.station_uid == node.uid)
+                )
+            )
+            if not in_station and not in_interval:
+                continue
+            if len(physical_candidates) != 1:
+                physical_station_uid = physical_station_id = physical_station_name = ""
+                affiliation_status = "conflict"
+                affiliation_reason = "AP_PHYSICAL_STATION_AMBIGUOUS"
+            else:
+                physical_station_uid, physical_station_id, physical_station_name = physical_candidates[0]
+                affiliation_status = "conflict" if persisted.get("status") == "conflict" else "confirmed"
+                affiliation_reason = str(persisted.get("conflict_reason") or "")
+                if not physical_station_id and affiliation_status == "confirmed":
+                    affiliation_status = "unresolved"
+                    affiliation_reason = "STABLE_STATION_ID_MISSING"
+            resource = StationApResourceDTO(
+                row_id=f"auto:{key}",
+                ap_identity_entity_id=key,
+                ap_uuid=str(persisted.get("ap_uuid") or ""),
+                ap_name=str(persisted.get("ap_name") or ""),
+                ap_mac=str(persisted.get("ap_mac") or ""),
+                serial_number=str(persisted.get("serial_number") or ""),
+                model=str(persisted.get("model") or ""),
+                switch_device_uuid=switch_id,
+                switch_name=str(persisted.get("switch_name") or switch_names.get(switch_id) or ""),
+                interface_name=str(persisted.get("interface_name") or ""),
+                link_status="historical" if persisted.get("status") == "historical" else "current",
+                recognition_status="identified" if persisted.get("ap_uuid") else "unidentified",
+                physical_station_uid=physical_station_uid,
+                physical_station_id=physical_station_id,
+                physical_station_name=physical_station_name,
+                physical_station_source=(
+                    "persisted_switch_lldp_historical"
+                    if persisted.get("status") == "historical"
+                    else "persisted_switch_lldp_exact"
+                ),
+                station_affiliation_status=affiliation_status,
+                station_affiliation_reason=affiliation_reason,
+                assignment=assignment,
+            )
+            if in_station:
+                resources[key] = resource
+                switch_counts[switch_id] = switch_counts.get(switch_id, 0) + 1
+            if in_interval:
+                interval_resources[key] = resource
         if include_interval_aps:
             mileages = self._station_ap_mileages(site, set(resources) | set(interval_resources))
             for resource in (*resources.values(), *interval_resources.values()):
