@@ -148,6 +148,8 @@ CREATE INDEX IF NOT EXISTS idx_task_snapshots_type_updated
     ON task_snapshots(task_type, updated_time DESC);
 CREATE INDEX IF NOT EXISTS idx_task_snapshots_file_filter
     ON task_snapshots(task_type, owner, source, site_name, status, updated_time DESC);
+CREATE INDEX IF NOT EXISTS idx_task_snapshots_site_type_status_updated
+    ON task_snapshots(site_name, task_type, status, updated_time DESC, task_id DESC);
 
 CREATE TABLE IF NOT EXISTS task_results (
     result_id TEXT PRIMARY KEY,

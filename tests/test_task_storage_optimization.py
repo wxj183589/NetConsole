@@ -232,6 +232,37 @@ def test_task_center_list_does_not_select_full_result_body(tmp_path: Path) -> No
     )[0][0] == {"status": "SUCCESS", "rows": 2}
 
 
+def test_task_result_filter_uses_site_type_status_index_and_sql_pushdown(
+    tmp_path: Path,
+) -> None:
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path)
+    repository = TaskRepository(paths.site_tasks_db_path("demo"))
+    for task_id, status, created in (
+        ("filtered-completed", TaskState.COMPLETED, "2026-08-27T01:00:00Z"),
+        ("filtered-failed", TaskState.FAILED, "2026-08-27T02:00:00Z"),
+    ):
+        snapshot, event = _terminal(task_id)
+        snapshot = replace(snapshot, status=status, created_time=created, updated_time=created)
+        event = replace(event, time=created)
+        assert repository.record(snapshot, event)
+    query = JobCenterQueryService(paths)
+    with sqlite3.connect(paths.site_tasks_db_path("demo")) as conn:
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT task_id FROM task_snapshots "
+            "WHERE site_name=? AND task_type=? AND status=? "
+            "ORDER BY updated_time DESC, task_id DESC LIMIT ?",
+            ("demo", "storage_test", "COMPLETED", 50),
+        ).fetchall()
+    assert any("idx_task_snapshots_site_type_status_updated" in str(row) for row in plan)
+    tasks = query.list_tasks(
+        "demo",
+        statuses={TaskState.COMPLETED.value},
+        created_from="2026-08-27",
+        created_through="2026-08-27",
+    )
+    assert [task.id for task in tasks] == ["filtered-completed"]
+
+
 def test_task_center_result_list_hydrates_many_bodies_with_bounded_connections(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

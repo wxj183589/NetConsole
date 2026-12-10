@@ -238,6 +238,19 @@ class JobCenterQueryService:
             if not self._table_exists(conn, "task_snapshots"):
                 return []
             statement, params = self._visible_tasks_query(conn, device_only=device_only)
+            normalized_statuses = {str(value).upper() for value in statuses or set() if value}
+            keyword = str(search or "").strip().casefold()
+            device_filter = device_id.strip().casefold()
+            if normalized_statuses:
+                placeholders = ", ".join("?" for _ in normalized_statuses)
+                statement += f" AND task.status IN ({placeholders})"
+                params.extend(sorted(normalized_statuses))
+            if created_from:
+                statement += " AND task.created_time >= ?"
+                params.append(f"{created_from}T00:00:00")
+            if created_through:
+                statement += " AND task.created_time < ?"
+                params.append(f"{created_through}T23:59:59.999999Z")
             order_by = {
                 "updated_desc": "task.updated_time DESC",
                 "created_desc": "task.created_time DESC",
@@ -247,9 +260,6 @@ class JobCenterQueryService:
             statement += f" ORDER BY {order_by}, task.task_id DESC"
             limit = max(1, min(int(limit), 1000))
             offset = max(0, int(offset))
-            normalized_statuses = {str(value).upper() for value in statuses or set() if value}
-            keyword = str(search or "").strip().casefold()
-            device_filter = device_id.strip().casefold()
             filtered = bool(device_filter or keyword or normalized_statuses or warning_only or kind or modules
                             or result_filters or created_from or created_through)
             if not filtered:
