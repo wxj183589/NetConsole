@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.database import Database
+from netconsole.repositories.ap_identity_repository import ApIdentityRepository
 
 RELATION_TYPE = "ap_physical"
 
@@ -100,16 +101,14 @@ class AutomaticApOrganizationService:
                 result.skipped = True
                 result.reasons.append("organization_schema_missing")
                 return result
+            identity_rows = ApIdentityRepository(self.database).relation_identity_rows(
+                site_id=result.site_id
+            )
+            if identity_rows is None:
+                result.skipped = True
+                result.reasons.append("identity_schema_missing")
+                return result
             conn.execute("BEGIN IMMEDIATE")
-            identity_rows = [
-                dict(row)
-                for row in conn.execute(
-                    "SELECT entity_id, site_id, effective_ap_mac_key, effective_serial_number, "
-                    "ac_ap_uuid, ac_device_uuid FROM ap_identity_entities "
-                    "WHERE site_id='current' OR site_id=?",
-                    (result.site_id,),
-                )
-            ]
             identities_by_mac: dict[str, list[dict[str, Any]]] = defaultdict(list)
             identities_by_uuid: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for row in identity_rows:
@@ -237,7 +236,6 @@ class AutomaticApOrganizationService:
             )
         }
         required = {
-            "ap_identity_entities",
             "ac_fit_ap_resources",
             "device_lldp_neighbors",
             "rail_infra_device_link",

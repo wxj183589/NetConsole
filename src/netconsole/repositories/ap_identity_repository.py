@@ -329,6 +329,30 @@ class ApIdentityRepository:
             ).fetchone()
         return dict(row) if row is not None else None
 
+    def relation_identity_rows(
+        self,
+        *,
+        site_id: str = "current",
+    ) -> list[dict[str, object]] | None:
+        """Read the identity fields needed by physical relation projection."""
+
+        with self.database.connect_readonly() as connection:
+            if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ap_identity_entities'"
+            ).fetchone() is None:
+                return None
+            rows = connection.execute(
+                """
+                SELECT entity_id, effective_ap_mac_key, effective_serial_number,
+                       ac_ap_uuid, ac_device_uuid
+                FROM ap_identity_entities
+                WHERE site_id = 'current' OR site_id = ?
+                ORDER BY entity_id
+                """,
+                (site_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def runtime_entity_context_rows(
         self,
         entity_ids: Sequence[str],
