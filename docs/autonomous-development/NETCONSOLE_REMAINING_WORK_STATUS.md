@@ -7,7 +7,7 @@
 
 ## 第三阶段最终复核快照（2026-12-11）
 
-主线已包含 #138、#143 的合并结果，当前 `github/main` 为 `be137b9d`。#138/#143 已关闭且已合并；#139/#140 仍为 `open + Draft`，本轮只更新 #139/#140 证据，不擅自合并。#138 run `48593821703` 已成功；#139 head `7c344bb0` 修复了上一 run `48625212109` 暴露的架构失败，新的 CI 尚待创建并完成。
+主线已包含 #138、#143 的合并结果，当前 `github/main` 为 `be137b9d`。#138/#143 已关闭且已合并；#139/#140 仍为 `open + Draft`，本轮只更新 #139/#140 证据，不擅自合并。#138 run `48593821703` 已成功；#139 head `7c344bb0` 的新 run `48634183618` 已完成，6 个并行 Job 成功，Python 回归为 `6347 passed, 2 failed`。
 
 本轮已实际修复并验证：光衰 `preserve_current` 不再丢失显式追加 History；Demo 历史样本不再使用早于 Current 的 stale 时间；终态 payload 严格断言补齐 `status`；旧测试夹具改用当前 `rail_device_engineering` 权威表；崩溃恢复硬链接由测试清理器安全保留；baseline-aware wrapper 修复 Windows nested Git fixture 路径过长。定向结果为受影响测试 `6 passed`、设备事实仓储 `32 passed`、清理/原始证据流 `22 passed`、Workspace layout `14 passed`；canonical Python Regression `6348 passed, 4 skipped, 2 deselected, 39 warnings`，Renderer `257 files / 1863 tests passed`。
 
@@ -42,7 +42,7 @@ Task DB `db.zip` 已由用户提供并完成隔离 `tasks.db` 样本审计，`DB
 | PR | 主题 | 当前 head | 最新 CI run | 远端状态 | 本阶段验收结论 |
 | --- | --- | --- | --- | --- | --- |
 | #138 | CI 修复 | `3bb1eee5` | `48593821703`，`success` | closed / merged | 本地与远端 blocking jobs 均通过，已进入主线 |
-| #139 | HZL10 自动 AP 归属 | `7c344bb0` | 新 head CI 尚待创建；上一 run `48625212109` 为 failure（Python 6348 passed、1 个架构测试失败） | open / Draft / mergeable=true | `auto_ap_organization` 直接身份表读取已收口到 `ApIdentityRepository`；定向 272 passed；等待新 CI 完整复核；805 条关系与 67 条未匹配已复核 |
+| #139 | HZL10 自动 AP 归属 | `7c344bb0` | `48634183618`，failure（6/7 Job success；Python 6347 passed、2 failed） | open / Draft / mergeable=true | Identity 架构失败已修复；剩余为终端 transcript 断言与 Windows TCP/UDP 临时端口权限失败，本 head 未改相关代码；定向复现通过；805 条关系与 67 条未匹配已复核 |
 | #140 | Task DB 优化 | `180db205` | 当前 head 暂无新 run | open / Draft / mergeable=false | `db.zip` 已核对；Electron、锁等待和多局点仍未验证 |
 | #141 | Comware V5/V9 | `ef1b761d` | `48468561678`，failure | open / Draft / mergeable=false | 离线兼容性通过；真实 V5/V9 设备未接入 |
 | #142 | Installer/DataRoot | `2d7f8e38` | `48471679631`，failure | open / Draft / mergeable=false | Windows 生命周期脚本已准备；独立 VM 仍阻塞 |
@@ -54,7 +54,7 @@ Task DB `db.zip` 已由用户提供并完成隔离 `tasks.db` 样本审计，`DB
 
 - #138 原失败是 `tests/test_project_docs_layout.py::test_markdown_relative_links_exist` 的 1 个失败：三个验收文档引用了仓库外 `reports` 截图/CSV/JSON。已将链接改为明确的 Workspace 绝对路径代码文本；本轮产品提交 `cca8241fb5e606a0bc06f1ddf7608cf626c9b341` 还补齐 Python 全量收尾和 Windows 长路径门禁，新 run `48593821703` 已成功。
 - #139/#140/#141/#142/#143 的旧 run 仍暴露共同基线问题：Docs guard 发现历史外部证据链接或活动文档名；Main contract 在临时 pytest 目录清理后报 `FileNotFoundError`；Renderer 约 20 个测试因 `element-plus` mock 缺少 `ElFormItem` 及既有文案断言失败；Architecture guard 分别报告 3 或 6 个既有边界 finding。它们不是本阶段通过删测试、降断言或新增 Skip 处理的对象，应在 #138 基线收口后按最新 main 重新判断是否为新增回归。
-- #139 run `48625212109` 已验证上一 run 的 3 条真实 repository→service 反向依赖和分支基线漂移已修复；其余 6 个 Job 为 `success`，但 Python 全量回归在 `6348 passed` 后因 `test_new_consumers_cannot_query_identity_tables_directly` 发现 `auto_ap_organization.py` 直接读取身份表而失败。head `7c344bb0` 已将该读取收口到 `ApIdentityRepository`，定向架构组 9 passed、专项回归 272 passed，等待新 CI。
+- #139 run `48625212109` 暴露的 Identity 架构失败已由 head `7c344bb0` 收口到 `ApIdentityRepository`；新 run `48634183618` 已证明该架构失败消失，但 Python 回归剩余两个与本 head 变更无关的失败：终端 transcript 脱敏/时序断言、Windows `WinError 10013` TCP/UDP 临时端口权限。两项本地定向复现均通过，未加入 baseline；专项保持 `PARTIAL`，不转 Ready。
 - #138 首轮被取消的 Python regression 是 blocking gate 级联取消，不代表 Python 回归通过或失败；本地 canonical regression 已 PASS，新 run `48593821703` 的 Python Regression 与 blocking gate 均已成功。
 
 ## 本阶段已补齐的专项证据
@@ -100,7 +100,7 @@ Electron Task Center 首次加载和完整页面切换已实际读回；当前 `
 
 | 外部事项 | 当前状态 | 缺少内容 | 提供后动作 | 验收标准 | 对应 PR |
 | --- | --- | --- | --- | --- | --- |
-| GitHub CI/PR Review | `PARTIAL` | #139 新 head CI 尚待创建，上一 run 已有 1 个架构失败；#140 暂无新 run；Review/Thread 当前为空；#141/#142 本轮不推进 | 仅继续观察 #139/#140 当前 head，满足条件后由用户决定 Ready/合并 | blocking jobs PASS、无 unresolved thread、main 兼容 | #139/#140 |
+| GitHub CI/PR Review | `PARTIAL` | #139 run `48634183618` 的 Python 回归有 2 个失败；#140 暂无新 run；Review/Thread 当前为空；#141/#142 本轮不推进 | 由用户决定是否安排独立复跑或外部环境复核；满足条件后再决定 Ready/合并 | blocking jobs PASS、无 unresolved thread、main 兼容 | #139/#140 |
 | 真实 Electron UI | `PARTIAL` | 任务详情/日志/结果的设备任务样本；完整编辑/发布/恢复写入链路 | 在不写入真实 Authority 的隔离会话补齐设备任务与设计版本动作 | 真实数据读回、窗口布局和错误反馈符合用例 | #139/#140/#143 |
 | Excel/WPS GUI | `NOT VERIFIED` | Excel/WPS 可操作桌面会话；原始 190-AP 工作簿 | 打开、Save As、重启读回 15 列布局、格式、筛选、冻结和精度 | Excel/WPS 原生保存文件结构与应用读回一致 | #143 |
 | 独立 Windows 安装生命周期 | `BLOCKED` | 独立 VM、系统盘/数据盘、非 Production/Dev DataRoot | 运行 `windows_installer_lifecycle.ps1 -Execute` 并保留报告 | 首装、升级、Repair、普通卸载、重装；数据与指针策略正确 | #142 |
