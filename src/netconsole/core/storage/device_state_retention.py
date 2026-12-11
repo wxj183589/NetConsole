@@ -138,6 +138,22 @@ def _insert_history(
     )
 
 
+def _trim_lldp_history(conn, projection: dict[str, Any], *, limit: int = 10) -> None:
+    conn.execute(
+        "DELETE FROM device_lldp_neighbors_history WHERE id IN ("
+        "SELECT id FROM device_lldp_neighbors_history "
+        "WHERE site_id=? AND device_uuid=? AND local_interface=? "
+        "ORDER BY changed_at DESC, id DESC LIMIT -1 OFFSET ?"
+        ")",
+        (
+            projection.get("site_id"),
+            projection.get("device_uuid"),
+            projection.get("local_interface"),
+            limit,
+        ),
+    )
+
+
 def mark_device_lldp_neighbor_missing(
     conn,
     current: dict[str, Any],
@@ -173,6 +189,7 @@ def mark_device_lldp_neighbor_missing(
         now=now,
         change_kind="missing",
     )
+    _trim_lldp_history(conn, projection)
     conn.execute(
         "UPDATE device_lldp_neighbors SET neighbor_present=0, first_missing_at=?, last_poll_at=? WHERE id=?",
         (now, now, current["id"]),
@@ -216,6 +233,7 @@ def upsert_device_lldp_current_and_history(
                 conn, "device_lldp_neighbors_history", LLDP_COLUMNS, projection,
                 previous_state_json="{}", now=timestamp, change_kind="recovered",
             )
+            _trim_lldp_history(conn, projection)
         fields = (*LLDP_COLUMNS, "site_id", "state_json", "state_fingerprint", "first_seen_at", "last_seen_at", "changed_at", "source_revision")
         values = [projection.get(field) for field in fields]
         values[fields.index("first_seen_at")] = projection["collected_at"]
@@ -235,6 +253,7 @@ def upsert_device_lldp_current_and_history(
     same_neighbor = _lldp_key(current_data) == key
     if changed:
         _insert_history(conn, "device_lldp_neighbors_history", LLDP_COLUMNS, projection, previous_state_json=_text(current_data.get("state_json")) or "{}", now=timestamp)
+        _trim_lldp_history(conn, projection)
     if not preserve_current and (was_missing or not same_neighbor) and (
         record_incident_recovery(conn, projection, site_id, projection["collected_at"])
         or (was_missing and same_neighbor)
@@ -249,6 +268,7 @@ def upsert_device_lldp_current_and_history(
             now=timestamp,
             change_kind="recovered",
         )
+        _trim_lldp_history(conn, projection)
     else:
         recovered_at = _text(current_data.get("recovered_at")) if same_neighbor else ""
     if preserve_current:
@@ -322,6 +342,16 @@ def upsert_device_optical_current_and_history(
         projection["state_fingerprint"] = _fingerprint(projection["state_json"])
     changed = _text(current_data.get("state_fingerprint")) != projection["state_fingerprint"]
     if preserve_current:
+        if append_history:
+            _insert_history(
+                conn,
+                "device_optical_modules_history",
+                OPTICAL_COLUMNS,
+                projection,
+                previous_state_json=_text(current_data.get("state_json")) or "{}",
+                now=timestamp,
+                change_kind="change" if changed else "sample",
+            )
         return current_data
     if append_history:
         _insert_history(

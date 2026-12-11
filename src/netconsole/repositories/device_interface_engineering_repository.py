@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import Any
 
 from netconsole.core.database import Database
-from netconsole.services.interface_engineering_scope import (
+from netconsole.utils.interface_engineering_scope import (
     _DEBUGGING,
     _PHASES,
     normalize_override,

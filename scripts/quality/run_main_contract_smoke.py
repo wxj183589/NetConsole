@@ -42,6 +42,8 @@ def _owned_test_root(run_id: str) -> Path:
 def run_main_contract_smoke(*, run_id: str | None = None) -> int:
     run_root = _owned_test_root(run_id or f"main-contract-{uuid4().hex}")
     run_root.mkdir(parents=True, exist_ok=False)
+    pytest_root = run_root / "pytest"
+    pytest_root.mkdir(parents=True, exist_ok=False)
     environment = os.environ.copy()
     environment.update(
         {
@@ -58,7 +60,7 @@ def run_main_contract_smoke(*, run_id: str | None = None) -> int:
         "-q",
         "--tb=short",
         "--basetemp",
-        str(run_root / "pytest"),
+        str(pytest_root),
     ]
     try:
         return subprocess.run(command, cwd=ROOT, env=environment, check=False).returncode

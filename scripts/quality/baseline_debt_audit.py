@@ -248,7 +248,10 @@ def _compare(
 def _test_root() -> Path:
     test_base = test_data_root_base(repository_root=ROOT)
     configured = os.environ.get("NETCONSOLE_DATA_ROOT", "").strip()
-    root = Path(configured).resolve() if configured else test_base / f"baseline-debt-{uuid.uuid4().hex}"
+    # Keep generated audit roots short enough for Windows tools that create
+    # nested Git fixtures and hook files beneath pytest's basetemp.
+    token = uuid.uuid4().hex[:8]
+    root = Path(configured).resolve() if configured else test_base / f"baseline-debt-{token}"
     production = Path(r"D:\NetConsoleData").resolve()
     if root == production or not root.is_relative_to(test_base):
         raise BaselineAuditError(
@@ -259,7 +262,7 @@ def _test_root() -> Path:
 
 
 def _run_python_baseline(entries: list[dict[str, str]]) -> tuple[int, int]:
-    base = _test_root() / f"baseline-nodes-{uuid.uuid4().hex}"
+    base = _test_root() / f"baseline-nodes-{uuid.uuid4().hex[:8]}"
     base.mkdir(parents=True, exist_ok=True)
     retained = 0
     resolved = 0

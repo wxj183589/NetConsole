@@ -113,6 +113,20 @@ def test_manifest_hashes_sqlite_and_refuses_replaced_file(tmp_path):
     assert hashlib.sha256(preserved.read_bytes()).hexdigest() == entry["sha256"]
 
 
+def test_inventory_can_report_hardlink_for_safe_cleanup_retention(tmp_path):
+    source = tmp_path / "source.segment"
+    alias = tmp_path / "published.segment"
+    source.write_bytes(b"crash-safe archive")
+    os.link(source, alias)
+
+    with pytest.raises(ValueError, match="individually owned"):
+        inventory_owned_tree(tmp_path, manifest=True)
+
+    entries = inventory_owned_tree(tmp_path, manifest=True, preserve_unowned=True)
+    assert {entry["type"] for entry in entries} == {"unowned"}
+    assert {entry["link_count"] for entry in entries} == {2}
+
+
 def test_cleanup_preserves_entire_wal_group_and_refuses_parent_traversal(tmp_path):
     root = tmp_path / "run"
     root.mkdir()

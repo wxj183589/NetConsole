@@ -53,6 +53,24 @@ def _create_auxiliary_sqlite(path: Path, value: str) -> None:
         connection.close()
 
 
+def _set_device_station(
+    database_path: Path,
+    device_uuid: str,
+    station_name: str,
+    updated_at: str,
+) -> None:
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            "INSERT INTO rail_device_engineering "
+            "(device_uuid, station_id, station_name, project_phase, updated_at) "
+            "VALUES (?, '', ?, 'unspecified', ?) "
+            "ON CONFLICT(device_uuid) DO UPDATE SET "
+            "station_name=excluded.station_name, updated_at=excluded.updated_at",
+            (device_uuid, station_name, updated_at),
+        )
+        connection.commit()
+
+
 def _test_wps_protection(value: bytes, entropy: bytes) -> bytes:
     key = hashlib.sha256(entropy).digest()
     return bytes(item ^ key[index % len(key)] for index, item in enumerate(value))
@@ -2429,43 +2447,47 @@ def test_full_migration_round_trip_preserves_device_group_contract(
     assert empty_group.id is not None
     with sqlite3.connect(source_database.path) as connection:
         connection.executemany(
-            "INSERT INTO devices (device_uuid, name, station, group_id, device_vendor, "
-            "device_type, project_phase, work_scope_status, primary_address, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))",
+            "INSERT INTO devices (device_uuid, name, group_id, device_vendor, "
+            "device_type, work_scope_status, primary_address, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))",
             [
                 (
                     "device-h3c",
                     "H3C-AC",
-                    "同一站点",
                     int(chinese_group.id),
                     "H3C",
                     "AC",
-                    "phase_2",
                     "included",
                     "192.0.2.41",
                 ),
                 (
                     "device-zte",
                     "ZTE-SW",
-                    "同一站点",
                     int(chinese_group.id),
                     "ZTE",
                     "SW",
-                    "phase_1",
                     "excluded",
                     "192.0.2.42",
                 ),
                 (
                     "device-other",
                     "OTHER-MR",
-                    "另一站点",
                     None,
                     "Other",
                     "MR",
-                    "other",
                     "included",
                     "192.0.2.43",
                 ),
+            ],
+        )
+        connection.executemany(
+            "INSERT INTO rail_device_engineering "
+            "(device_uuid, station_id, station_name, project_phase, updated_at) "
+            "VALUES (?, '', ?, ?, datetime('now'))",
+            [
+                ("device-h3c", "同一站点", "phase_2"),
+                ("device-zte", "同一站点", "phase_1"),
+                ("device-other", "另一站点", "other"),
             ],
         )
         source_groups = connection.execute(
@@ -3206,22 +3228,27 @@ def test_field_return_package_previews_and_applies_three_way_merge(
         connection.execute(
             """
             INSERT INTO devices (
-                device_uuid, name, primary_address, station, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                device_uuid, name, primary_address, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?)
             """,
             (
                 "device-1",
                 "AP-0102",
                 "192.0.2.10",
-                "东门口站",
                 "2026-07-24T08:00:00",
                 "2026-07-24T08:00:00",
             ),
         )
         connection.commit()
+    _set_device_station(
+        source_paths.site_db_path("line-one"),
+        "device-1",
+        "东门口站",
+        "2026-07-24T08:00:00",
+    )
     with sqlite3.connect(source_paths.site_db_path("line-one")) as connection:
         connection.execute(
-            "INSERT INTO ac_fit_ap_metadata(ap_uuid,mileage,created_at,updated_at) VALUES (?,?,?,?)",
+            "INSERT INTO rail_ap_engineering(ap_uuid,mileage,created_at,updated_at) VALUES (?,?,?,?)",
             ("ap-1", "K1", "2026-07-24", "2026-07-24"),
         )
     config_template = source_paths.config_center_root("line-one") / "templates.json"
@@ -3252,12 +3279,12 @@ def test_field_return_package_previews_and_applies_three_way_merge(
 
     with sqlite3.connect(field_paths.site_db_path("line-one")) as connection:
         connection.execute(
-            "UPDATE devices SET station = ?, updated_at = ? WHERE device_uuid = ?",
+            "UPDATE rail_device_engineering SET station_name = ?, updated_at = ? WHERE device_uuid = ?",
             ("东门口站至江厦桥东区间", "2026-07-24T10:00:00", "device-1"),
         )
         connection.commit()
     with sqlite3.connect(field_paths.site_db_path("line-one")) as connection:
-        connection.execute("UPDATE ac_fit_ap_metadata SET mileage='K2' WHERE ap_uuid='ap-1'")
+        connection.execute("UPDATE rail_ap_engineering SET mileage='K2' WHERE ap_uuid='ap-1'")
     raw_file = (
         field_paths.site_dir("line-one")
         / "files"
@@ -3280,12 +3307,12 @@ def test_field_return_package_previews_and_applies_three_way_merge(
     )
     assert return_result["new_or_changed_files"] == 1
 
-    with sqlite3.connect(source_paths.site_db_path("line-one")) as connection:
-        connection.execute(
-            "UPDATE devices SET station = ?, updated_at = ? WHERE device_uuid = ?",
-            ("江厦桥东站", "2026-07-24T09:00:00", "device-1"),
-        )
-        connection.commit()
+    _set_device_station(
+        source_paths.site_db_path("line-one"),
+        "device-1",
+        "江厦桥东站",
+        "2026-07-24T09:00:00",
+    )
 
     preview = source_packages.inspect_package(
         return_package,
@@ -3297,7 +3324,7 @@ def test_field_return_package_previews_and_applies_three_way_merge(
     assert preview["new_files"] == 1
     assert preview["conflict_count"] >= 1
     station_conflict = next(
-        item for item in preview["conflicts"] if item["field"] == "station"
+        item for item in preview["conflicts"] if item["field"] == "station_name"
     )
     assert station_conflict["base_value"] == "东门口站"
     assert station_conflict["local_value"] == "江厦桥东站"
@@ -3326,15 +3353,12 @@ def test_field_return_package_previews_and_applies_three_way_merge(
     assert imported_raw.read_text(encoding="utf-8") == "mesh sample"
     with sqlite3.connect(source_paths.site_db_path("line-one")) as connection:
         row = connection.execute(
-            "SELECT station FROM devices WHERE device_uuid = ?",
+            "SELECT station_name FROM rail_device_engineering WHERE device_uuid = ?",
             ("device-1",),
         ).fetchone()
         assert connection.execute(
             "SELECT mileage FROM rail_ap_engineering WHERE ap_uuid='ap-1'"
         ).fetchone() == ("K2",)
-        assert connection.execute(
-            "SELECT mileage FROM ac_fit_ap_metadata WHERE ap_uuid='ap-1'"
-        ).fetchone() == ("K1",)
         assert connection.execute(
             "SELECT json_extract(payload_json,'$.mileage'),json_extract(response_json,'$.mileage') "
             "FROM rail_infra_relation_audit WHERE operation='rail_ap_engineering_sync'"

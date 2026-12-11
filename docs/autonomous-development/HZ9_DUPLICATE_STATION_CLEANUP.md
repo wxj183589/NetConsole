@@ -183,8 +183,8 @@ RuntimeRoot: D:\NetConsoleRuntime-dev\R5.0.1
 
 验收截图：
 
-- [1920×1080 组织结构验收截图](../../reports/tests/task06-a-hz9-electron/final-1920x1080.png)
-- [2560×1440 组织结构验收截图](../../reports/tests/task06-a-hz9-electron/final-2560x1440.png)
+- 1920×1080 组织结构验收截图：`reports/tests/task06-a-hz9-electron/final-1920x1080.png`（本机未跟踪证据）
+- 2560×1440 组织结构验收截图：`reports/tests/task06-a-hz9-electron/final-2560x1440.png`（本机未跟踪证据）
 
 页面仍显示原有来源失效/待确认统计。这些是设备来源和工程资料状态，不是本次重复站点实体问题；本次没有通过伪造来源字段来消除它们。
 

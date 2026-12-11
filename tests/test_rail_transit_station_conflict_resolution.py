@@ -16,6 +16,7 @@ from netconsole.repositories.rail_transit_base_data_repository import (
     RailTransitBaseDataConstraintError,
     RailTransitBaseDataRepository,
 )
+from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
 from netconsole.services.rail_transit.base_data_query_service import (
     RailTransitBaseDataQueryService,
 )
@@ -520,14 +521,20 @@ def test_station_source_preview_recommends_merge_instead_of_duplicate_create(
         connection.execute(
             """
             INSERT INTO devices (
-                device_uuid, name, system_name, station, group_id,
+                device_uuid, name, system_name, group_id,
                 primary_address, device_vendor, device_type, created_at, updated_at
             ) VALUES (
                 'source-xiaoyangjiang', '现场交换机', 'SW-XIAOYANGJIANG',
-                '01小洋江站', ?, '10.27.1.1', 'H3C', 'SWITCH', ?, ?
+                ?, '10.27.1.1', 'H3C', 'SWITCH', ?, ?
             )
             """,
             (group_id, now, now),
+        )
+        save_device_engineering(
+            connection,
+            "source-xiaoyangjiang",
+            "demo",
+            station_name="01小洋江站",
         )
         connection.commit()
 

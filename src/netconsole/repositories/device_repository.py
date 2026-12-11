@@ -186,6 +186,7 @@ class DeviceRepository:
         result = {}
         with closing(self.database.connect_readonly()) as conn:
             conn.execute("BEGIN")
+            read_source = device_engineering_read_source(conn)
             selected = "*"
             if inventory_only:
                 columns = [str(row[1]) for row in conn.execute("PRAGMA table_info(devices)")]
@@ -198,10 +199,12 @@ class DeviceRepository:
             for offset in range(0, len(keys), 900):
                 batch = keys[offset:offset + 900]
                 rows = conn.execute(
-                    f"SELECT {selected} FROM {device_engineering_read_source(conn)} WHERE device_uuid IN "
+                    f"SELECT {selected} FROM {read_source} WHERE device_uuid IN "
                     f"({', '.join('?' for _ in batch)})", batch,
                 ).fetchall()
-                states = read_device_credential_states(conn, batch)
+                states = read_device_credential_states(
+                    conn, batch
+                )
                 for row in rows:
                     device = self._device_from_row(row, states)
                     if inventory_only:

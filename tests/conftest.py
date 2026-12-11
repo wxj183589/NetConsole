@@ -83,7 +83,12 @@ def _finish_owned_tree(root: Path, report: Path, *, preserve: bool) -> None:
             manifest["status"] = "NOT CREATED"
             return
         initial_stat = root.stat()
-        entries = inventory_owned_tree(root, list_symlinks=True, manifest=True)
+        entries = inventory_owned_tree(
+            root,
+            list_symlinks=True,
+            manifest=True,
+            preserve_unowned=True,
+        )
         manifest["files_before"] = entries
         manifest["allocated_bytes_before"] = sum(entry.get("allocated_bytes", 0) for entry in entries)
         manifest["sqlite_bytes_before"] = sum(
@@ -95,7 +100,9 @@ def _finish_owned_tree(root: Path, report: Path, *, preserve: bool) -> None:
         retained = {
             Path(str(entry["path"])) for entry in entries
             if any(Path(str(entry["path"])).is_relative_to(folder) for folder in _FAILED_ROOTS)
-        } | occupants
+        } | occupants | {
+            Path(str(entry["path"])) for entry in entries if entry["type"] == "unowned"
+        }
         retained.update(parent for path in tuple(retained) for parent in path.parents
                         if parent.is_relative_to(root))
         manifest["failed_items_without_attributed_files"] = sorted(_UNKNOWN_FAILURES)

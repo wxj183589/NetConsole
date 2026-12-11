@@ -6,7 +6,7 @@ from netconsole.repositories.device_interface_engineering_repository import (
 )
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
-from netconsole.services.interface_engineering_scope import resolve_interface_engineering_scope
+from netconsole.utils.interface_engineering_scope import resolve_interface_engineering_scope
 from netconsole.services.trackside_ap_business import is_trackside_ap_interface
 
 

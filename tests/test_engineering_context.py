@@ -3,6 +3,7 @@ from netconsole.core.database import Database
 from netconsole.services.rail_transit.engineering_context_query_service import (
     EngineeringContextQueryService,
 )
+from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
 from tests.test_rail_relationship_application import _service, _mutate
 
 
@@ -280,8 +281,15 @@ def test_trackside_snapshot_context_uses_stable_ids_and_keeps_runtime_independen
         cursor = conn.execute(
             "INSERT INTO device_groups(site_id,name,sort_order,created_at,updated_at) VALUES('demo','车站',0,'2026-01-01','2026-01-01')"
         )
+        save_device_engineering(
+            conn,
+            "switch-1",
+            "demo",
+            station_id="station-meta-1",
+            station_name="车站A",
+        )
         conn.execute(
-            "UPDATE devices SET group_id=?,station='车站A',station_id='station-meta-1' WHERE device_uuid='switch-1'",
+            "UPDATE devices SET group_id=? WHERE device_uuid='switch-1'",
             (cursor.lastrowid,),
         )
         conn.execute("DELETE FROM ap_extension_points WHERE ap_name='AP-Duplicate'")

@@ -77,6 +77,22 @@ def _request(
     )
 
 
+def _set_device_engineering(db_path, device_uuid: str, station_id: str, station_name: str = "") -> None:
+    with closing(Database(db_path).connect()) as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO rail_device_engineering(
+                device_uuid, station_id, station_name, project_phase, updated_at
+            ) VALUES (?, ?, ?, 'unspecified', '2026-12-10T00:00:00+00:00')
+            ON CONFLICT(device_uuid) DO UPDATE SET
+                station_id=excluded.station_id,
+                station_name=excluded.station_name,
+                updated_at=excluded.updated_at
+            """,
+            (device_uuid, station_id, station_name),
+        )
+
+
 def test_relationships_have_transactional_revision_history_and_termination(tmp_path):
     _paths, db_path, service = _service(tmp_path)
     revision = service.list_current("demo").revision
@@ -449,10 +465,7 @@ def test_multiple_project_membership_rename_and_lifecycle_history(tmp_path):
 
 def test_attribute_effective_time_and_physical_station_preservation(tmp_path):
     _paths, db_path, service = _service(tmp_path)
-    with closing(Database(db_path).connect()) as conn, conn:
-        conn.execute(
-            "UPDATE devices SET station_id='legacy-station' WHERE device_uuid='mr-temp'"
-        )
+    _set_device_engineering(db_path, "mr-temp", "legacy-station", "历史站点")
     with pytest.raises(RelationshipApplicationError, match="单站点绑定"):
         _mutate(service, "device_node", "station-1", "mr-temp")
     first = _mutate(
@@ -486,7 +499,7 @@ def test_attribute_effective_time_and_physical_station_preservation(tmp_path):
     with closing(Database(db_path).connect_readonly()) as conn:
         assert (
             conn.execute(
-                "SELECT station_id FROM devices WHERE device_uuid='mr-temp'"
+                "SELECT station_id FROM rail_device_engineering WHERE device_uuid='mr-temp'"
             ).fetchone()[0]
             == "legacy-station"
         )
@@ -525,7 +538,7 @@ def test_nonstation_catalog_keeps_legacy_station_conflict_explicit(tmp_path):
     paths, db_path, service = _service(tmp_path)
     with closing(Database(db_path).connect()) as conn, conn:
         conn.execute("INSERT INTO rail_infra_node VALUES('center-1','cocc','','控制中心')")
-        conn.execute("UPDATE devices SET station_id='legacy-station' WHERE device_uuid='mr-temp'")
+    _set_device_engineering(db_path, "mr-temp", "legacy-station", "历史站点")
     service.query = RailTransitBaseDataQueryService(paths)
     with pytest.raises(RelationshipApplicationError) as error:
         _mutate(service, 'device_node', 'center-1', 'mr-temp')
@@ -832,9 +845,7 @@ def test_section_service_does_not_hide_legacy_physical_station(tmp_path):
                     end_node_uid=end_uid,
                 ),
             )
-        conn.execute(
-            "UPDATE devices SET station_id='physical-id' WHERE device_uuid='mr-temp'"
-        )
+    _set_device_engineering(db_path, "mr-temp", "physical-id", "真实安装站")
     _mutate(service, "device_section", "mr-temp", "section-1")
     facts = query.infrastructure("demo")
     owners = {

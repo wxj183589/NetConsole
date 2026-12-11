@@ -964,12 +964,12 @@ watch([showSftp, sftpWorkspaceId], () => {
 .session-device-group { display: block; }
 .terminal-tabs { display: flex; align-items: stretch; min-width: 0; overflow-x: auto; border-bottom: 1px solid var(--nc-border-code); color: var(--nc-text-code-muted); background: var(--nc-bg-code-header); }
 .terminal-tabs > span { align-self: center; padding: 0 12px; font-size: 12px; }
-.terminal-tab { display: flex; align-items: center; gap: 7px; height: 35px; padding: 0 10px; border: 0; border-right: 1px solid var(--nc-border-code); color: #8fd69f; background: var(--nc-bg-code-header); white-space: nowrap; cursor: pointer; }
-.terminal-tab.active { color: #c4f2ca; background: var(--nc-bg-code); }
+.terminal-tab { display: flex; align-items: center; gap: 7px; height: 35px; padding: 0 10px; border: 0; border-right: 1px solid var(--nc-border-code); color: var(--nc-text-code-success); background: var(--nc-bg-code-header); white-space: nowrap; cursor: pointer; }
+.terminal-tab.active { color: var(--nc-text-code); background: var(--nc-bg-code); }
 .terminal-tab.visible { border-bottom: 1px solid var(--nc-border-strong); }
 .terminal-tab__select, .terminal-tab__close, .terminal-pane__label { display: inline-flex; align-items: center; gap: 7px; border: 0; padding: 0; color: inherit; background: transparent; cursor: pointer; }
 .terminal-tab button:disabled { cursor: wait; }
-.terminal-tab small { color: #6fb982; font-size: 9px; }
+.terminal-tab small { color: var(--nc-text-code-success); font-size: 9px; }
 .terminal-tab__close { opacity: .55; }
 .terminal-tab__close:hover { opacity: 1; color: var(--nc-text-code-danger); }
 

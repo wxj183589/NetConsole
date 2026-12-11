@@ -169,6 +169,12 @@ def _source_snapshot(database: Path) -> tuple[object, ...]:
         "ap_identity_source_state",
     )
     with closing(sqlite3.connect(database)) as connection:
+        available_tables = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
         return tuple(
             (
                 table,
@@ -179,6 +185,7 @@ def _source_snapshot(database: Path) -> tuple[object, ...]:
                 ),
             )
             for table in source_tables
+            if table in available_tables
         )
 
 

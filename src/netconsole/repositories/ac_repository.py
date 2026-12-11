@@ -3411,6 +3411,7 @@ class AcRepository:
         switch_interface = payload.get("switch_interface") or payload.get("neighbor_interface")
         if switch_rx not in (None, "") and switch_collected_at and switch_device_id and switch_interface:
             sides.append("SWITCH")
+        ap_projection = None
         for side in sides:
             projection = upsert_optical_current_and_history(
                 conn,
@@ -3420,14 +3421,16 @@ class AcRepository:
                 now=now,
                 threshold_dbm=threshold_dbm,
             )
-            if side == "AP" and projection is not None and not projection.get("stale_observation"):
-                update_ap_optical_treatment(
-                    conn,
-                    site_id=self.site_id,
-                    ap_identity=str(projection["ap_identity"]),
-                    source_row=payload,
-                    now=now,
-                )
+            if side == "AP":
+                ap_projection = projection
+        if ap_projection is not None and not ap_projection.get("stale_observation"):
+            update_ap_optical_treatment(
+                conn,
+                site_id=self.site_id,
+                ap_identity=str(ap_projection["ap_identity"]),
+                source_row=payload,
+                now=now,
+            )
 
     def _append_resource_lldp_history(
         self,

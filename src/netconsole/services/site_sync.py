@@ -72,6 +72,7 @@ _CREDENTIAL_COLUMNS = {
 }
 _MERGE_TABLES = {
     "devices": ("device_uuid",),
+    "rail_device_engineering": ("device_uuid",),
     "collect_runs": ("collect_run_uuid",),
     "device_facts": ("device_uuid",),
     "ac_fit_ap_resources": ("ap_uuid",),
@@ -1164,7 +1165,32 @@ def _apply_database_plan(
                     inserted += 1
                 if action.update_values:
                     values, engineering = _split_device_engineering(action, action.update_values, rail_enabled)
-                    _update_row(connection, action, values)
+                    if action.table == "rail_device_engineering":
+                        engineering = {
+                            field: values[field]
+                            for field in ("station_id", "station_name", "project_phase")
+                            if field in values
+                        }
+                        if engineering:
+                            save_device_engineering(
+                                connection,
+                                str(action.key_values[0]),
+                                local.parent.parent.name,
+                                **engineering,
+                            )
+                        remaining = {
+                            field: value
+                            for field, value in values.items()
+                            if field not in {"station_id", "station_name", "project_phase"}
+                        }
+                        if remaining:
+                            _update_row(
+                                connection,
+                                action,
+                                remaining,
+                            )
+                    else:
+                        _update_row(connection, action, values)
                     updated += 1
                 if engineering:
                     save_device_engineering(connection, action.key_values[0], local.parent.parent.name, **engineering)
@@ -1177,8 +1203,29 @@ def _apply_database_plan(
                 key = tuple(entity_id.split("|"))
                 action = MergeAction(table, spec, key, None, values)
                 values, engineering = _split_device_engineering(action, values, rail_enabled)
-                _update_row(connection, action, values)
-                if engineering:
+                if table == "rail_device_engineering":
+                    engineering = {
+                        field: values[field]
+                        for field in ("station_id", "station_name", "project_phase")
+                        if field in values
+                    }
+                    if engineering:
+                        save_device_engineering(
+                            connection,
+                            entity_id,
+                            local.parent.parent.name,
+                            **engineering,
+                        )
+                    values = {
+                        field: value
+                        for field, value in values.items()
+                        if field not in {"station_id", "station_name", "project_phase"}
+                    }
+                    if values:
+                        _update_row(connection, action, values)
+                else:
+                    _update_row(connection, action, values)
+                if engineering and table != "rail_device_engineering":
                     save_device_engineering(connection, entity_id, local.parent.parent.name, **engineering)
                 updated += 1
             for ap_uuid, previous in before.items():

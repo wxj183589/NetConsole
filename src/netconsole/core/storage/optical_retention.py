@@ -261,6 +261,14 @@ def _insert_history(
     )
 
 
+def _legacy_optical_history_retired(conn) -> bool:
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master "
+        "WHERE type='table' AND name IN ('ac_fit_ap_optical_history', 'ap_optical_history')"
+    ).fetchall()
+    return not rows
+
+
 def upsert_optical_current_and_history(
     conn,
     row: dict[str, Any],
@@ -296,6 +304,14 @@ def upsert_optical_current_and_history(
             last_changed_at="",
         )
         _upsert_current(conn, projection, now=now)
+        if _legacy_optical_history_retired(conn):
+            _insert_history(
+                conn,
+                projection,
+                previous_state_json="{}",
+                now=now,
+                change_kind="sample",
+            )
         return projection
     current_data = dict(current)
     if optical_observation_is_older(projection["collected_at"], current_data.get("collected_at")):
@@ -340,13 +356,28 @@ def verified_endpoint_reading(row: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _current_side_rows(conn, site_id: str, ap_identity: str) -> dict[str, dict[str, Any]]:
-    return {
-        str(row["side"]): verified_endpoint_reading(dict(row))
-        for row in conn.execute(
+def _current_side_rows(
+    conn,
+    site_id: str,
+    ap_identity: str,
+    *,
+    ap_uuid: str = "",
+) -> dict[str, dict[str, Any]]:
+    if ap_uuid:
+        rows = conn.execute(
+            "SELECT * FROM optical_current "
+            "WHERE site_id=? AND (ap_identity=? OR ap_uuid=?) "
+            "ORDER BY updated_at ASC, id ASC",
+            (site_id, ap_identity, ap_uuid),
+        ).fetchall()
+    else:
+        rows = conn.execute(
             "SELECT * FROM optical_current WHERE site_id=? AND ap_identity=?",
             (site_id, ap_identity),
         ).fetchall()
+    return {
+        str(row["side"]): verified_endpoint_reading(dict(row))
+        for row in rows
     }
 
 
@@ -700,7 +731,12 @@ def update_ap_optical_treatment(
     now: str,
     threshold_dbm: float | None = None,
 ) -> dict[str, Any] | None:
-    rows = _current_side_rows(conn, site_id, ap_identity)
+    rows = _current_side_rows(
+        conn,
+        site_id,
+        ap_identity,
+        ap_uuid=_text(source_row.get("ap_uuid")),
+    )
     ap_row = rows.get("AP")
     switch_row = rows.get("SWITCH")
     ap_status = _canonical_status(ap_row.get("status") if ap_row else "")

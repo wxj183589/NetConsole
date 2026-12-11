@@ -325,7 +325,7 @@ class TerminalRecordingWriter:
                 temporary.open("w", encoding="utf-8", newline="\n") as output,
             ):
                 snapshot.recording_projection = render_events(
-                    (json.loads(line) for line in source), output
+                    (json.loads(line) for line in source), output, remove_pagers=True
                 )
                 output.flush()
                 os.fsync(output.fileno())

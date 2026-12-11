@@ -71,6 +71,8 @@ vi.mock('element-plus', async () => {
     ElDropdown: namedStub('ElDropdown'),
     ElDropdownMenu: namedStub('ElDropdownMenu'),
     ElDropdownItem: namedStub('ElDropdownItem'),
+    ElForm: namedStub('ElForm'),
+    ElFormItem: namedStub('ElFormItem'),
     ElInput: namedStub('ElInput'),
     ElLoadingDirective: {},
     ElMessage: mocks.messages,

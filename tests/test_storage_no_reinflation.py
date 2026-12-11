@@ -760,6 +760,16 @@ def test_device_lldp_ap_association_replay_records_only_semantic_change(
 ) -> None:
     database = Database(tmp_path / f"devices-{replay_count}.db")
     database.initialize()
+    with database.connect() as connection:
+        connection.executemany(
+            "INSERT INTO devices(device_uuid,name,primary_address,created_at,updated_at) "
+            "VALUES (?,?,?,?,datetime('now'))",
+            [
+                ("ap-01", "ap-01", "192.0.2.101", "2026-08-16T00:00:00"),
+                ("ap-02", "ap-02", "192.0.2.102", "2026-08-16T00:00:00"),
+            ],
+        )
+        connection.commit()
     repository = DeviceFactRepository(database)
     unchanged = {
         "local_interface": "GigabitEthernet1/0/1",

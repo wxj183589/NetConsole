@@ -313,8 +313,8 @@ def test_migration_repairs_missing_indexes_once(tmp_path):
     database = Database(tmp_path / "missing-indexes.sqlite")
     database.initialize()
     with database.connect() as connection:
+        connection.execute("DROP INDEX idx_devices_debugging_status")
         connection.execute("DROP INDEX idx_devices_work_scope_status")
-        connection.execute("DROP INDEX idx_devices_project_phase")
         connection.commit()
 
     database.initialize()
@@ -325,8 +325,8 @@ def test_migration_repairs_missing_indexes_once(tmp_path):
             row["name"] for row in connection.execute("PRAGMA index_list(devices)")
         }
     assert {
+        "idx_devices_debugging_status",
         "idx_devices_work_scope_status",
-        "idx_devices_project_phase",
     }.issubset(indexes)
     assert len(_migration_backups(database)) == 1
 
