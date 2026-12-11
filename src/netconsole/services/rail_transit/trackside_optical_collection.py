@@ -16,6 +16,7 @@ from netconsole.adapters.trackside_switch import (
     TracksidePortError,
     resolve_trackside_switch_adapter,
 )
+from netconsole.core import app_logger
 from netconsole.core.optical_severity_engine import (
     compute_optical_severity,
     compute_zte_optical_severity,
@@ -49,6 +50,7 @@ from netconsole.services.netmiko_connection import (
 )
 from netconsole.services.offline_ap_ledger import is_fit_ap_offline
 from netconsole.services.trackside_ap_business import build_trackside_ap_business_rows, is_trackside_ap_interface
+from netconsole.services.rail_transit.auto_ap_organization import AutomaticApOrganizationService
 from netconsole.utils.interface_normalize import normalize_interface_name
 from netconsole.services.rail_transit.station_source_utils import canonical_station_name
 
@@ -769,7 +771,7 @@ def collect_trackside_optical(
     persistence_started = time.monotonic()
     for result in results:
         try:
-            _persist_result(repository, ac_repository, result)
+            _persist_result(repository, ac_repository, result, site_name=site_name)
         except Exception as exc:
             persistence_errors.append(_persistence_error("switch_optical.persist", exc, repository.database.path, "switch_optical_upsert", len(result.rows), persistence_started))
     fit_rows_by_ac: dict[str, list[dict[str, object | None]]] = {}
@@ -1780,7 +1782,13 @@ def _snapshot_can_replace(
     return True
 
 
-def _persist_result(repository: DeviceRepository, ac_repository: AcRepository, result: TracksideDeviceCollectionResult) -> None:
+def _persist_result(
+    repository: DeviceRepository,
+    ac_repository: AcRepository,
+    result: TracksideDeviceCollectionResult,
+    *,
+    site_name: str = "",
+) -> None:
     if result.target.target_type == "SWITCH":
         fact_repository = DeviceFactRepository(repository.database)
         device_uuid = str(result.target.device_uuid or "")
@@ -1881,6 +1889,18 @@ def _persist_result(repository: DeviceRepository, ac_repository: AcRepository, r
             fact_repository.replace_optical_modules(device_uuid, modules)
         if result.lldp_rows:
             fact_repository.replace_lldp_neighbors(device_uuid, [{**row, **metadata} for row in result.lldp_rows])
+            if site_name:
+                try:
+                    AutomaticApOrganizationService(repository.database).sync(
+                        site_id=site_name,
+                        device_uuid=device_uuid,
+                        reason="switch_lldp_refresh",
+                    )
+                except Exception as exc:  # collection data remains durable if projection fails
+                    app_logger.log_error(
+                        "AUTO_AP_ORGANIZATION_SYNC_FAILED",
+                        f"device_uuid={device_uuid}; error={exc}",
+                    )
         return
 
 

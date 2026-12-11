@@ -292,6 +292,121 @@ class RailInfrastructureRepository:
         with closing(self.database.connect_readonly()) as conn:
             return self._base_revision(conn)
 
+    def ap_physical_relations(
+        self, *, statuses: set[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Read the batch-persisted FIT-AP physical organization projection.
+
+        Identity and inventory fields are joined in one read so callers do not
+        turn a station page into an N+1 query loop.  ``rail_infra_ap_assignment``
+        is intentionally not consulted here; it remains a separate engineering
+        ownership projection.
+        """
+        if not self.database.exists():
+            return []
+        with closing(self.database.connect_readonly()) as conn:
+            required = {
+                "rail_infra_relation_state",
+                "ap_identity_entities",
+                "ac_fit_ap_resources",
+                "devices",
+            }
+            tables = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if not required <= tables:
+                return []
+            raw_states = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT relation_id, source_uid, target_uid, state_json "
+                    "FROM rail_infra_relation_state WHERE relation_type=? "
+                    "ORDER BY source_uid",
+                    ("ap_physical",),
+                )
+            ]
+            states: list[dict[str, Any]] = []
+            entity_ids = []
+            target_ids = []
+            for row in raw_states:
+                try:
+                    state = json.loads(str(row.get("state_json") or "{}"))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    state = {}
+                if not isinstance(state, dict):
+                    state = {}
+                status = str(state.get("status") or "pending")
+                if statuses is not None and status not in statuses:
+                    continue
+                state["relation_id"] = row["relation_id"]
+                state["source_uid"] = row["source_uid"]
+                state["target_uid"] = row["target_uid"]
+                states.append(state)
+                entity_ids.append(str(row["source_uid"]))
+                if str(row["target_uid"] or "").strip():
+                    target_ids.append(str(row["target_uid"]))
+            if not states:
+                return []
+            entity_ids = sorted(set(entity_ids))
+            placeholders = ", ".join("?" for _ in entity_ids)
+            entities = {
+                str(row["entity_id"]): dict(row)
+                for row in conn.execute(
+                    "SELECT entity_id, ac_ap_uuid, ac_device_uuid, effective_ap_name, "
+                    "effective_ap_mac_display, effective_ap_mac_key, effective_serial_number "
+                    f"FROM ap_identity_entities WHERE entity_id IN ({placeholders})",
+                    entity_ids,
+                )
+            }
+            ap_uuids = sorted(
+                {
+                    str(row.get("ac_ap_uuid") or "")
+                    for row in entities.values()
+                    if str(row.get("ac_ap_uuid") or "").strip()
+                }
+            )
+            resources: dict[str, dict[str, Any]] = {}
+            if ap_uuids:
+                ap_placeholders = ", ".join("?" for _ in ap_uuids)
+                for row in conn.execute(
+                    "SELECT * FROM ac_fit_ap_resources "
+                    f"WHERE ap_uuid IN ({ap_placeholders}) ORDER BY id DESC",
+                    ap_uuids,
+                ):
+                    resources.setdefault(str(row["ap_uuid"]), dict(row))
+            devices: dict[str, str] = {}
+            target_ids = sorted(set(target_ids))
+            if target_ids:
+                target_placeholders = ", ".join("?" for _ in target_ids)
+                devices = {
+                    str(row["device_uuid"]): str(row["name"] or "")
+                    for row in conn.execute(
+                        "SELECT device_uuid, name FROM devices "
+                        f"WHERE device_uuid IN ({target_placeholders})",
+                        target_ids,
+                    )
+                }
+            output: list[dict[str, Any]] = []
+            for state in states:
+                entity = entities.get(str(state["source_uid"]), {})
+                resource = resources.get(str(entity.get("ac_ap_uuid") or ""), {})
+                output.append(
+                    {
+                        **state,
+                        "ap_uuid": str(entity.get("ac_ap_uuid") or ""),
+                        "ac_device_uuid": str(entity.get("ac_device_uuid") or ""),
+                        "ap_name": str(entity.get("effective_ap_name") or resource.get("ap_name") or ""),
+                        "ap_mac": str(entity.get("effective_ap_mac_display") or resource.get("ap_mac") or ""),
+                        "serial_number": str(entity.get("effective_serial_number") or resource.get("serial_number") or ""),
+                        "model": str(resource.get("model") or ""),
+                        "switch_name": devices.get(str(state.get("target_uid") or ""), ""),
+                    }
+                )
+            return output
+
     def station_device_affiliations(self) -> dict[str, StationDeviceAffiliation]:
         """Project station ownership without mutating legacy device fields.
 

@@ -211,6 +211,8 @@ CREATE TABLE IF NOT EXISTS rail_infra_relation_state (
     target_uid TEXT NOT NULL,
     state_json TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS ix_rail_infra_relation_state_type_source
+    ON rail_infra_relation_state(relation_type, source_uid);
 CREATE TABLE IF NOT EXISTS device_deletion_audit (
     audit_id TEXT PRIMARY KEY NOT NULL,
     site_id TEXT NOT NULL DEFAULT '',

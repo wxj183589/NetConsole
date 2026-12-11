@@ -68,6 +68,7 @@ from netconsole.services.netmiko_connection import (
     safe_send_command_with_paging,
     sanitize_sensitive_text,
 )
+from netconsole.services.rail_transit.auto_ap_organization import AutomaticApOrganizationService
 from netconsole.utils.text_encoding import clean_h3c_device_text
 
 
@@ -479,7 +480,7 @@ def collect_h3c_device_details(
                     if detail_result.success:
                         outputs[detail_selector] = detail_result.output
         _write_raw_files(raw_log_file, commands_file, device, target.protocol, collect_run_uuid, command_results, target_protocol=target.protocol)
-        write_result = _parse_and_write(repository, device, collect_run_uuid, relative_raw_log_path, outputs, progress_callback=progress_callback)
+        write_result = _parse_and_write(repository, device, site_name, collect_run_uuid, relative_raw_log_path, outputs, progress_callback=progress_callback)
         if device.vendor_key == "zte":
             _write_zte_vlan_artifacts(
                 run_dir,
@@ -885,6 +886,7 @@ def _confirmed_lldp_inventory(raw: str, neighbors: list[dict]) -> bool:
 def _parse_and_write(
     repository: DeviceFactRepository,
     device: Device,
+    site_name: str,
     collect_run_uuid: str,
     raw_log_path: str,
     outputs: dict[str, str],
@@ -897,6 +899,7 @@ def _parse_and_write(
         return _parse_zte_and_write(
             repository,
             device,
+            site_name,
             collect_run_uuid,
             outputs,
             metadata,
@@ -998,6 +1001,18 @@ def _parse_and_write(
                 str(device.device_uuid), neighbors,
                 complete_snapshot=_confirmed_lldp_inventory(outputs.get("inventory.lldp_list", ""), neighbors),
             )
+            try:
+                AutomaticApOrganizationService(repository.database).sync(
+                    site_id=site_name,
+                    device_uuid=str(device.device_uuid),
+                    complete_snapshot=_confirmed_lldp_inventory(outputs.get("inventory.lldp_list", ""), neighbors),
+                    reason="switch_lldp_refresh",
+                )
+            except Exception as exc:  # collection data remains durable if projection fails
+                app_logger.log_error(
+                    "AUTO_AP_ORGANIZATION_SYNC_FAILED",
+                    f"device_uuid={device.device_uuid}; error={exc}",
+                )
             lldp_neighbors_updated = len(neighbors)
             app_logger.log_info("COLLECT_SAVE_LLDP", _detail(device, collect_run_uuid, error=f"lldp_count={lldp_neighbors_updated}, raw_log_path={raw_log_path}"))
     except Exception as exc:
@@ -1129,6 +1144,7 @@ def _prompt_sysname(outputs: dict[str, str]) -> str | None:
 def _parse_zte_and_write(
     repository: DeviceFactRepository,
     device: Device,
+    site_name: str,
     collect_run_uuid: str,
     outputs: dict[str, str],
     metadata: dict[str, object | None],
@@ -1292,6 +1308,23 @@ def _parse_zte_and_write(
                 and _confirmed_lldp_inventory(outputs.get("inventory.lldp_list", ""), lldp_rows)
             ),
         )
+        try:
+            AutomaticApOrganizationService(repository.database).sync(
+                site_id=site_name,
+                device_uuid=str(device.device_uuid),
+                complete_snapshot=bool(
+                    brief_result is not None
+                    and not brief_result.warnings
+                    and brief_result.status in {"OK", "NO_NEIGHBOR"}
+                    and _confirmed_lldp_inventory(outputs.get("inventory.lldp_list", ""), lldp_rows)
+                ),
+                reason="switch_lldp_refresh",
+            )
+        except Exception as exc:  # collection data remains durable if projection fails
+            app_logger.log_error(
+                "AUTO_AP_ORGANIZATION_SYNC_FAILED",
+                f"device_uuid={device.device_uuid}; error={exc}",
+            )
         lldp_neighbors_updated = len(lldp_rows)
     app_logger.log_info(
         "COLLECT_ZTE_FIXTURE_PARSE",
