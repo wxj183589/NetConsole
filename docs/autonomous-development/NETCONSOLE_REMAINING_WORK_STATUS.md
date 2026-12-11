@@ -222,3 +222,23 @@ HKLM_MODIFIED=0
 UNAUTHORIZED_DEVICE_WRITES=0
 UNAUTHORIZED_PR_MERGES=0
 ```
+
+## Phase6.1 最终交付与长期维护模式（2026-12-11）
+
+状态：`SOFTWARE_DELIVERY_READY_PENDING_USER_MERGE_APPROVAL`。
+
+- #139：已将 PR 分支以普通非强制方式同步最新 `github/main`，新 Head `b3cd6cb4`；无合并冲突，最新 Run `48739192025` 8/8 success，Python `6352 passed, 8 skipped, 2 deselected, 38 warnings`，新失败数 0。805 条关系保持交付准备完成，67 条保持 `AC_FIT_AP_INFO_MISSING` / `WAITING_FOR_AUTHORITY_DATA`。
+- #140：Head `1cfc8ca0`、Run `48729830785` 8/8 success；Python `6347 passed, 8 skipped, 2 deselected, 39 warnings`；PR 保持 Ready for Review/MERGEABLE，等待用户决定。
+- #138/#143：保持已合并状态；#141/#142：保持 `DEFERRED_BY_USER`，不安排新增设备、虚拟机、外部资源或开发任务。
+- 产品版本 `v1.5.25`，主线 `be137b9d`；SQLite + Blob-first、retention、AP 精确身份匹配和组织结构模型进入长期维护冻结。
+- 原始 190-AP 工作簿、67 条权威身份资料、工程点位资料和 4 条历史结果维护授权移出活动开发队列，只有资料到位或用户明确授权时重新启动。
+- 不启动 Phase7，不主动扩展功能，不重复历史全量测试。
+
+```ini
+PRODUCTION_DATA_MODIFIED=0
+DATABASES_REMOVED=0
+PRODUCTION_WAL_SHM_MODIFIED=0
+HKLM_MODIFIED=0
+UNAUTHORIZED_DEVICE_WRITES=0
+UNAUTHORIZED_PR_MERGES=0
+```

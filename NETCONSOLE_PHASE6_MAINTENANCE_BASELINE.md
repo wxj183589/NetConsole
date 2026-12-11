@@ -48,3 +48,12 @@ HKLM_MODIFIED=0
 UNAUTHORIZED_DEVICE_WRITES=0
 UNAUTHORIZED_PR_MERGES=0
 ```
+
+## Phase6.1 最终交付复核（2026-12-11）
+
+- #139 已在现有干净 Worktree 中普通合并最新 `github/main`，无冲突；新 Head 为 `b3cd6cb49ac3cb3ff5860efa7fa7f84b9d7114a8`，Run `48739192025` 8/8 success；Python `6352 passed, 8 skipped, 2 deselected, 38 warnings`，新失败数 0。805 条有效关系和 67 条 `AC_FIT_AP_INFO_MISSING` 的结论不变。
+- #140 Head `1cfc8ca0d97c8c31652df6b7da6ffa4d37297e5d`、Run `48729830785` 保持 8/8 success；唯一 P2 Review Thread 已 `resolved + outdated`。
+- #139/#140 均未合并，等待用户明确授权；#138/#143 保持既有 merged 状态。
+- 产品版本为 `v1.5.25`，主线仍为 `be137b9de6e526e7f9fd50900587cb8940d4dde5`。架构进入长期维护冻结，不启动 Phase7。
+
+当前最终状态：`SOFTWARE_DELIVERY_READY_PENDING_USER_MERGE_APPROVAL`。
