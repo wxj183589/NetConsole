@@ -9,7 +9,7 @@
 | --- | --- | --- | --- | --- | --- |
 | #138 CI | `PASS / COMPLETED` | merged head `3bb1eee5`；main `be137b9d` | Python 6348 passed；Renderer 257 files / 1863 tests；Run `48593821703` | merged | 无本轮剩余问题 |
 | #139 AP 归属 | `READY_FOR_MERGE_RECOMMENDED` | head `f8c0d0e0dd25264cbc384bab37f3d7efa340c996` | 805 条精确唯一关系；重复端口 0；多 AC 0；历史 805；审计 805；重复同步新增历史 0；Electron 组织结构读回 | #139 Ready for Review；不合并 | 67 条 `AC_FIT_AP_INFO_MISSING`，冻结 `WAITING_FOR_AUTHORITY_DATA` |
-| #140 Task DB | `SOFTWARE_DELIVERY_READY_WITH_EXTERNAL_PENDING` | `04145a86bdda5c204a44f6bf07bcd77474c28810` | Python 163 passed；Renderer 47 passed；Electron 5 passed；Ruff PASS；隔离 Electron 任务链路、多局点、Blob、锁竞争、VACUUM candidate | #140 Ready for Review；CI 新 run 待完成；不合并 | 精确 page-read bytes `NOT_AVAILABLE`；4 条历史结果待授权维护评估 |
+| #140 Task DB | `SOFTWARE_DELIVERY_READY_WITH_EXTERNAL_PENDING` | `2ec414e0ce4829a8eff9a682a61bd300310aafc3` | Python 164 passed；Renderer 47 passed；Electron 5 passed；Ruff PASS；隔离 Electron 任务链路、多局点、Blob、锁竞争、VACUUM candidate；日期截止边界回归 | #140 Ready for Review；CI 新 run 待完成；不合并 | 精确 page-read bytes `NOT_AVAILABLE`；4 条历史结果待授权维护评估 |
 | #143 AP 设计/Excel/WPS | `SOFTWARE_COMPLETED_WITH_EXTERNAL_PENDING` | merged head `28f6c16b6329b124215211af66408b1f1f5305e2`；merge `11552e91d52762a6f0d9cd6f21cc4d2139f826b6` | Electron 1920×1080/2K 既有证据；软件生成导出经 Excel/WPS 原生打开、保存、重开；15 列、中文、筛选、冻结核对 | merged | 原始 190-AP 工作簿及昌达/915/36 点位权威资料待提供 |
 
 ## 冻结基线

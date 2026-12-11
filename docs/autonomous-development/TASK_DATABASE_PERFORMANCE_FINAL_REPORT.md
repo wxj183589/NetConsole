@@ -184,11 +184,11 @@ UNAUTHORIZED_DEVICE_WRITES=0
 
 ### 自动化回归
 
-- Python Task DB/Task Center 定向：`163 passed, 1 warning`。
+- Python Task DB/Task Center 定向：`164 passed, 1 warning`。
 - Renderer Task Center 定向：`5 files / 47 tests passed`。
 - Electron 定向：`2 files / 5 tests passed`。
 - Ruff：`PASS`。
-- 修复项：旧 tasks.db 兼容迁移先补齐 `dismissed_at`，再创建 `idx_task_snapshots_visible_status_created_updated`；修复提交为 `04145a86bdda5c204a44f6bf07bcd77474c28810`。
+- 修复项：旧 tasks.db 兼容迁移先补齐 `dismissed_at`，再创建 `idx_task_snapshots_visible_status_created_updated`；创建日期截止筛选改为次日零点排他上界，并覆盖 `23:59:59.999Z`；最新修复提交为 `2ec414e0ce4829a8eff9a682a61bd300310aafc3`。
 
 ### PRAGMA、索引、WAL 和读取量决策
 

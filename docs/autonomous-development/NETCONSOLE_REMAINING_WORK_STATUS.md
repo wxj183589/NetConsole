@@ -199,7 +199,7 @@ UNAUTHORIZED_DEVICE_WRITES=0
 | --- | --- | --- | --- |
 | #138 CI | `COMPLETED` | merged head `3bb1eee5`；Run `48593821703`；main `be137b9d` | CI 和主线收口完成；用户无需再次合并 |
 | #139 HZL10 AP 归属 | `READY_FOR_MERGE_RECOMMENDED` | head `f8c0d0e0`；Run `48656602150`；Ready for Review | 805 条关系、唯一精确 MAC、历史/审计和幂等复核通过；67 条冻结为 `WAITING_FOR_AUTHORITY_DATA`，用户决定是否合并 |
-| #140 Task DB | `READY_FOR_REVIEW` | head `04145a86`；新 CI 等待 GitHub 调度 | SQLite + Blob-first 冻结；隔离 Electron/多局点/结果链路和数据库候选审计完成；精确 page-read bytes 不可得，4 条历史结果仅待授权维护评估 |
+| #140 Task DB | `READY_FOR_REVIEW` | head `2ec414e0`；新 CI 等待 GitHub 调度 | SQLite + Blob-first 冻结；隔离 Electron/多局点/结果链路和数据库候选审计完成；日期截止边界已修复；精确 page-read bytes 不可得，4 条历史结果仅待授权维护评估 |
 | #141 Comware V5/V9 | `DEFERRED_BY_USER` | 保留既有 PR/代码/报告 | 不安排现场设备、外部设备或新增开发任务 |
 | #142 Installer/DataRoot | `DEFERRED_BY_USER` | 保留既有 PR/代码/报告 | 不安排独立 Windows VM、安装器或新增验收任务 |
 | #143 AP 设计/Excel/WPS | `SOFTWARE_COMPLETED_WITH_EXTERNAL_PENDING` | merged head `28f6c16b`；merge `11552e91` | 软件生成隔离工作簿已完成 Excel/WPS 原生打开、保存、重开；原始 190-AP 工作簿和工程权威资料仍待提供 |
