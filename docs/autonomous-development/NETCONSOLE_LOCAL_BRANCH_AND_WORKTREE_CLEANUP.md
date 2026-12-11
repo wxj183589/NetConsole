@@ -43,9 +43,11 @@ git merge-base --is-ancestor <original-head> main -> 0
 | --- | --- | --- |
 | Phase4 closeout | `D:\study\NetConsole-Workspace\worktrees\phase4-closeout-20261211` | PASS；普通 `git worktree remove` |
 | Phase6.1 PR139 | `D:\study\NetConsole-Workspace\worktrees\phase4-pr139` | PASS；普通 `git worktree remove` |
-| Task DB | `D:\study\NetConsole-Workspace\worktrees\phase4-pr140` | PASS；普通 `git worktree remove` |
+| Task DB | `D:\study\NetConsole-Workspace\worktrees\phase4-pr140` | PARTIAL；普通 `git worktree remove` 已移除 Git 注册和文件，磁盘仅残留空目录层级；未执行绕过策略的目录删除 |
 
 以上三个 Worktree 在回收前均无已跟踪修改、无未跟踪文件，且不是当前 main Worktree。其他 detached Worktree `20261208-恢复-integration-1-5-21` 保留，未触碰。
+
+回收后 `git worktree list --porcelain` 已不再列出三个目标 Worktree。Task DB 路径仍存在但递归文件数为 0，仅有 `apps\desktop_renderer` 空目录及其父目录；尝试删除空目录的命令被当前执行策略拒绝，因此未绕过策略，也未触碰其他目录。
 
 ## 5. 分支回收记录
 
@@ -62,7 +64,7 @@ PHASE6_1_COMMITS_INCLUDED=YES
 TASK_DB_COMMITS_INCLUDED=YES
 MERGE_CONFLICTS=1_RESOLVED
 LOCAL_BRANCH_CLEANUP=PARTIAL
-WORKTREE_CLEANUP=PASS
+WORKTREE_CLEANUP=PARTIAL
 REMOTE_MAIN_PUSHED=0
 REMOTE_BRANCH_DELETED=0
 GITHUB_PR_MERGED=0
