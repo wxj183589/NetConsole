@@ -60,7 +60,7 @@ git merge-base --is-ancestor <original-head> main -> 0
 - 推送前本地 main：`70c441cbfa3007fc5979cb9174b92648de24ab16`。
 - `git push github main:main`：PASS，远端由 `be137b9d` 快进至 `70c441cb`。
 - 推送后 `git fetch github`：本地与 `github/main` 均为 `70c441cbfa3007fc5979cb9174b92648de24ab16`。
-- 本报告更新提交后还需再次推送；最终以末次 `git rev-parse main` 与 `git rev-parse github/main` 核验为准。
+- 报告更新提交 `bed02c09` 已再次推送；随后终态核验以末次 `git rev-parse main` 与 `git rev-parse github/main` 为准。
 
 GitHub 当前读取状态：
 
