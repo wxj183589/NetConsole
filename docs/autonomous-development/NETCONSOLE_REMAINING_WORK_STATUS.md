@@ -120,3 +120,73 @@ INSTALLER_EXECUTED=0
 ```
 
 未完成项不得作为产品验收通过。HZL10 任务必须继续遵守仅限 `D:\NetConsoleData-dev\sites\hzl10`、精确身份匹配、冲突待核验、保留人工归属和不删除最后关系等约束。
+
+## Phase5 最终收口快照（2026-12-11）
+
+本阶段只推进 #138、#139、#140、#143；#141/#142 不启动新增设备、虚拟机、外部
+资源或开发任务，保留其既有代码、PR 和历史记录。
+
+| 专项 | 状态 | 当前 Commit / Run | 本轮结论 |
+| --- | --- | --- | --- |
+| #138 CI | PASS | head `3bb1eee5`；Run `48593821703`；main `be137b9d` | 已 merged，Python 6348 passed、Renderer 257 files/1863 tests；head 已在 main 祖先链 |
+| #139 HZL10 AP 归属 | PARTIAL | head `f8c0d0e0`；Run `48656602150` | 805 条关系只读复核通过；67 条仍缺 AC/FIT-AP 权威身份，CSV/模板保留；PR Ready for Review，不合并 |
+| #140 Task DB | PARTIAL | head `f9fe08f5` | 隔离端到端基准、Blob 校验、并发锁竞争和定向测试完成；4 条孤立历史 result 待授权评估；CI/真实设备任务详情未验证，PR 保持 Draft |
+| #143 AP 设计/Excel/WPS | PARTIAL | head `28f6c16b` | 软件定向回归与已有 Electron 截图证据保留；原始 190-AP 工作簿未找到，Excel/WPS 打开/另存/重开未验证，PR 已 merged |
+
+### #139 HZL10 只读复核
+
+直接读取 `D:\NetConsoleData-dev\sites\hzl10\db\devices.db` 的结果：
+
+- `rail_infra_relation_state` 中 `ap_physical` 为 805 条，关系 ID、标准化 MAC 均唯一；
+  805 条均为 `current / auto / exact_mac`，重复交换机端口 0，人工 current 关系 0。
+- 805 个 AP UUID 均能在 `ac_fit_ap_resources` 中唯一匹配；AP MAC、序列号一致，
+  AC 设备为同一已登记设备；25 个交换机和 25 个站点节点均存在，候选中的交换机、
+  端口和站点 UID 一致，无多 AC。
+- History 805、Audit 805，均为一次 create；审计目标与当前交换机一致；重复同步新增
+  历史 0。自动同步/人工关系保护仍由 `8 passed` 定向测试覆盖，没有改写 Authority。
+- 67 行清单仍全部为 `AC_FIT_AP_INFO_MISSING`，没有当前资料能提供可追溯的唯一 AC/FIT-AP
+  身份；不猜测、不创建虚假关系、不覆盖人工关系。清单和补录模板仍位于既有
+  `reports\maintenance\task-hzl10-organization-20261209` 目录。
+- Electron 组织结构页实际读回截图保留：线路设备 34、车站 27、站间区间 26、车辆段 2、
+  停车场 0、关联异常 0。
+
+### #140 Task DB
+
+用户提供的 `D:\NetConsoleData-dev\sites\hzl10\db\db.zip` SHA-256 为
+`CD1CB4B716CEE42C85F9138EE8250B0C0382E26B399D8879720E10924823832`。隔离样本为
+1,423 snapshots、110 events、346 results、346 blobs；完整性和 Blob 内容校验通过。
+Phase5 追加的实际请求基准、索引计划、SQL 次数和 DELETE/WAL 并发数字见
+`TASK_DATABASE_PERFORMANCE_FINAL_REPORT.md` 的 Phase5 小节。
+
+结论保持 `PARTIAL`：当前数据支持继续使用 SQLite + Blob-first，不支持把 WAL 切换、
+精确 page-read bytes 或真实设备任务详情链路说成已完成。4 条无 snapshot/event/tombstone
+的历史 result 只读登记为后续授权清理评估项；本轮未删除、未压缩、未改变 retention。
+
+### #143 AP 设计、Excel/WPS 与工程资料
+
+- 当前工作区没有可确认的原始 190-AP 工作簿；只找到测试生成工作簿，不能用于真实资料验收。
+  原始文件需求保持：包含 190 个 AP、原始工作表、15 列字段、左右线/车辆段/停车场/公里标
+  和可追溯版本信息的正式工作簿。
+- 已有真实 Electron 截图：
+  `reports\acceptance\phase4-20261211\electron-ap-design-1920x1080-hzl10.png`、
+  `electron-ap-design-2560x1440-hzl10.png`。1920×1080 与 2K 视图、左右线图纸、筛选、
+  图层、缩放和平移的读回证据保留；画布横向滚动和密集文字可读性仍需用户集中验收。
+- 本机发现 Microsoft Excel 与 WPS 可执行文件，但本轮没有目标工作簿，故 Excel/WPS 打开、
+  中文、15 列、筛选/冻结、另存为和重开均为 `NOT VERIFIED`，不标 GUI PASS。
+- 昌达出入线点位、915 运营名称、36 个库内及过渡点位仍缺权威工程资料；不自行编造，不影响
+  已完成的软件功能和代码验收。
+
+### 主线稳定性与安全边界
+
+本地 `main` 与 `github/main` 均为 `be137b9d`，工作树仅保留既有未跟踪
+`docs/research/`，未触碰。#138 head `3bb1eee5` 和 #143 merge commit
+`11552e91` 均在 main 祖先链；#139 未合并，#140 未合并且当前 Draft。没有执行合并、
+force push、生产/开发 Authority 写操作、WAL/SHM 清理、VACUUM、HKLM 修改或设备写操作。
+
+```text
+PRODUCTION_DATA_MODIFIED=0
+DATABASES_REMOVED=0
+PRODUCTION_WAL_SHM_MODIFIED=0
+HKLM_MODIFIED=0
+UNAUTHORIZED_DEVICE_WRITES=0
+```
