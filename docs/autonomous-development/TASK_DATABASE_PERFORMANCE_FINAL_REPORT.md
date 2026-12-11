@@ -71,4 +71,4 @@ DATABASES_REMOVED=0
 - 数据库读取量、并发锁等待和多局点样本：`NOT VERIFIED`。
 - PR 旧 CI 失败来自旧基线的共享门禁问题；本报告不将旧失败伪装为通过，也不擅自合并或强推。
 
-详见同目录 `TASK_DATABASE_AUDIT_20261210.md` 及 Workspace profiler JSON。
+详见 [任务数据库审计记录](../investigations/TASK_DATABASE_AUDIT_20261210.md) 及 Workspace profiler JSON。
