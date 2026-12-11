@@ -5,7 +5,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any, Literal
@@ -250,7 +250,8 @@ class JobCenterQueryService:
                 params.append(f"{created_from}T00:00:00")
             if created_through:
                 statement += " AND task.created_time < ?"
-                params.append(f"{created_through}T23:59:59.999999Z")
+                next_day = date.fromisoformat(created_through) + timedelta(days=1)
+                params.append(f"{next_day.isoformat()}T00:00:00")
             order_by = {
                 "updated_desc": "task.updated_time DESC",
                 "created_desc": "task.created_time DESC",

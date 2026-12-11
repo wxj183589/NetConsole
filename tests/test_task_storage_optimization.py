@@ -306,6 +306,27 @@ def test_task_center_date_status_filter_uses_visible_filter_index(
     assert [task.id for task in tasks] == ["visible-filter-new"]
 
 
+def test_task_center_date_filter_includes_last_millisecond_of_day(
+    tmp_path: Path,
+) -> None:
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path)
+    repository = TaskRepository(paths.site_tasks_db_path("demo"))
+    for task_id, created in (
+        ("visible-filter-boundary", "2026-08-27T23:59:59.999Z"),
+        ("visible-filter-next-day", "2026-08-28T00:00:00Z"),
+    ):
+        snapshot, event = _terminal(task_id)
+        snapshot = replace(snapshot, created_time=created, updated_time=created)
+        event = replace(event, time=created)
+        assert repository.record(snapshot, event)
+
+    tasks = JobCenterQueryService(paths).list_tasks(
+        "demo", created_through="2026-08-27"
+    )
+
+    assert [task.id for task in tasks] == ["visible-filter-boundary"]
+
+
 def test_task_center_result_list_hydrates_many_bodies_with_bounded_connections(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
