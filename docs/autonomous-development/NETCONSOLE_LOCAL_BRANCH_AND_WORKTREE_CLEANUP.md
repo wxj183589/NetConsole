@@ -43,19 +43,37 @@ git merge-base --is-ancestor <original-head> main -> 0
 | --- | --- | --- |
 | Phase4 closeout | `D:\study\NetConsole-Workspace\worktrees\phase4-closeout-20261211` | PASS；普通 `git worktree remove` |
 | Phase6.1 PR139 | `D:\study\NetConsole-Workspace\worktrees\phase4-pr139` | PASS；普通 `git worktree remove` |
-| Task DB | `D:\study\NetConsole-Workspace\worktrees\phase4-pr140` | PARTIAL；普通 `git worktree remove` 已移除 Git 注册和文件，磁盘仅残留空目录层级；未执行绕过策略的目录删除 |
+| Task DB | `D:\study\NetConsole-Workspace\worktrees\phase4-pr140` | PARTIAL；普通 `git worktree remove` 已移除 Git 注册和文件，残留路径含指向主工作树 `node_modules` 的 Junction；为避免误删其他项目内容未删除 |
 
 以上三个 Worktree 在回收前均无已跟踪修改、无未跟踪文件，且不是当前 main Worktree。其他 detached Worktree `20261208-恢复-integration-1-5-21` 保留，未触碰。
 
-回收后 `git worktree list --porcelain` 已不再列出三个目标 Worktree。Task DB 路径仍存在但递归文件数为 0，仅有 `apps\desktop_renderer` 空目录及其父目录；尝试删除空目录的命令被当前执行策略拒绝，因此未绕过策略，也未触碰其他目录。
+回收后 `git worktree list --porcelain` 已不再列出三个目标 Worktree。Task DB 路径仍存在，递归普通文件数为 0，但包含 `apps\desktop_renderer\node_modules` Junction，目标为 `D:\study\NetConsole-Workspace\NetConsole\apps\desktop_renderer\node_modules`。该 Junction 指向当前主工作树内容，不满足“仅剩空目录”的删除条件，因此保留。
 
 ## 5. 分支回收记录
 
 - `codex-A/phase6-1-pr139-main-sync`：已由普通 `git branch -d` 删除。
 - `codex-A/task-db-audit-20261210`：已由普通 `git branch -d` 删除。
-- `codex-A/phase4-closeout-20261211`：保留。普通 `git branch -d` 拒绝删除，因为其上游 `github/main` 尚未包含该提交；但该分支原始 HEAD 已确认是本地 main 的祖先。按安全要求未使用 `-D`，也未删除远端分支。
+- `codex-A/phase4-closeout-20261211`：已删除。推送后本地 main 与 `github/main` 均包含该提交，两个 ancestor 检查通过，使用普通 `git branch -d` 删除；未使用 `-D`，未删除远端分支。
 
-## 6. 最终安全检查
+## 6. 推送与 GitHub PR 状态
+
+- 推送前本地 main：`70c441cbfa3007fc5979cb9174b92648de24ab16`。
+- `git push github main:main`：PASS，远端由 `be137b9d` 快进至 `70c441cb`。
+- 推送后 `git fetch github`：本地与 `github/main` 均为 `70c441cbfa3007fc5979cb9174b92648de24ab16`。
+- 本报告更新提交后还需再次推送；最终以末次 `git rev-parse main` 与 `git rev-parse github/main` 核验为准。
+
+GitHub 当前读取状态：
+
+| PR | 状态 | 合并状态 | 说明 |
+| --- | --- | --- | --- |
+| #138 | closed | merged | 未由本轮直接修改 |
+| #139 | closed | merged | 未由本轮直接调用 PR 合并/关闭操作 |
+| #140 | closed | merged | 未由本轮直接调用 PR 合并/关闭操作 |
+| #143 | closed | merged | 未由本轮直接修改 |
+
+本轮仅执行 main 推送，没有调用 GitHub PR 合并、关闭或远端分支删除操作。
+
+## 7. 最终安全检查
 
 ```ini
 LOCAL_MAIN_MERGE=PASS
@@ -63,15 +81,21 @@ PHASE4_COMMITS_INCLUDED=YES
 PHASE6_1_COMMITS_INCLUDED=YES
 TASK_DB_COMMITS_INCLUDED=YES
 MERGE_CONFLICTS=1_RESOLVED
-LOCAL_BRANCH_CLEANUP=PARTIAL
+LOCAL_BRANCH_CLEANUP=PASS
 WORKTREE_CLEANUP=PARTIAL
-REMOTE_MAIN_PUSHED=0
+REMOTE_MAIN_PUSHED=1
+GITHUB_MAIN_PUSHED=1
+LOCAL_MAIN_EQUALS_GITHUB_MAIN=1
+TARGET_WORKTREES_CLEANED=PARTIAL
 REMOTE_BRANCH_DELETED=0
+REMOTE_FEATURE_BRANCHES_DELETED=0
 GITHUB_PR_MERGED=0
 PRODUCTION_DATA_MODIFIED=0
 DATABASES_REMOVED=0
+PRODUCTION_WAL_SHM_MODIFIED=0
 UNCOMMITTED_DATA_LOST=0
 UNRELATED_WORKTREES_MODIFIED=0
+FORCE_PUSH=0
 ```
 
 本次没有执行 GitHub PR 合并、main 推送、远端分支删除、Force Push、数据库/WAL/SHM 操作或生产数据操作。PR #139/#140 的 GitHub 合并仍由用户单独决定。
