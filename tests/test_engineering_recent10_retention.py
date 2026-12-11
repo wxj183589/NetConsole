@@ -88,16 +88,25 @@ def test_device_lldp_history_is_bounded_but_optical_keeps_all_samples(tmp_path) 
     conn = database.connect()
     try:
         upsert_device_lldp_current_and_history(conn, lldp, site_id="site-a", now="2026-08-26T10:00:00")
-        upsert_device_optical_current_and_history(conn, optical, site_id="site-a", now="2026-08-26T10:00:00")
+        upsert_device_optical_current_and_history(
+            conn, optical, site_id="site-a", now="2026-08-25T10:00:00", append_history=True
+        )
         for index in range(1000):
             timestamp = f"2026-08-26T{index // 3600:02d}:{(index // 60) % 60:02d}:{index % 60:02d}"
             upsert_device_lldp_current_and_history(conn, {**lldp, "collected_at": timestamp}, site_id="site-a")
-            upsert_device_optical_current_and_history(conn, {**optical, "collected_at": timestamp}, site_id="site-a")
+            upsert_device_optical_current_and_history(
+                conn, {**optical, "collected_at": timestamp}, site_id="site-a", append_history=True
+            )
         assert _count(conn, "device_lldp_neighbors_history") == 0
         assert _count(conn, "device_optical_modules_history") == 1001
         for index in range(100):
             upsert_device_lldp_current_and_history(conn, {**lldp, "neighbor_sysname": f"SW-{index + 2}"}, site_id="site-a")
-            upsert_device_optical_current_and_history(conn, {**optical, "rx_power": f"-{8 + index / 100:.2f}"}, site_id="site-a")
+            upsert_device_optical_current_and_history(
+                conn,
+                {**optical, "rx_power": f"-{8 + index / 100:.2f}"},
+                site_id="site-a",
+                append_history=True,
+            )
         assert _count(conn, "device_lldp_neighbors_history") <= 10
         assert _count(conn, "device_optical_modules_history") == 1101
         assert conn.execute(

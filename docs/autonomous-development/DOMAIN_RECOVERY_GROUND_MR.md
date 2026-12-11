@@ -15,6 +15,6 @@
 
 ## 车载 MR 历史和实时采集（P6）
 
-杭州 9 的 AC 快照目录有 226 个非数据库文件，杭州 10 有 13,179 个。这些正式文件全部与两份备份相同。杭州 10 两备份各另有 12 个 resident 的 control.json 和 status.json，属于旧运行控制状态。现有 AC 资料记录 4,467 个有原始回显的快照采集会话。杭州 10 另外两个历史会话只有结构化观测。独立车载 MR 的任务、车辆、设备和时间段元数据缺少原件，正式新增独立车载会话为 0。原始 AC 回放的逐段解析结果来自已有版本验收。[逐项来源清单](../release/MR_SESSION_RESTORE_AUDIT.md) · [历史回放验收](../release/MR_HISTORY_REPLAY_ACCEPTANCE.md)
+杭州 9 的 AC 快照目录有 226 个非数据库文件，杭州 10 有 13,179 个。这些正式文件全部与两份备份相同。杭州 10 两备份各另有 12 个 resident 的 control.json 和 status.json，属于旧运行控制状态。现有 AC 资料记录 4,467 个有原始回显的快照采集会话。杭州 10 另外两个历史会话只有结构化观测。独立车载 MR 的任务、车辆、设备和时间段元数据缺少原件，正式新增独立车载会话为 0。原始 AC 回放的逐段解析结果来自已有版本验收。[逐项来源清单](../archive/acceptance/2026-12/MR_SESSION_RESTORE_AUDIT.md) · [历史回放验收](../release/MR_HISTORY_REPLAY_ACCEPTANCE.md)
 
 本轮执行定向测试 `test_ground_unattended_history_archive_query`、`test_ground_unattended_ac_reconciliation`、`test_online_mr_session_state_check`、`test_online_mr_task_session_contract` 和 `test_ground_unattended_heartbeat_state`，共 65 项通过。现场 MR 加入退出、实际 RSSI 连续采集及独立会话中断恢复仍为 NOT VERIFIED。

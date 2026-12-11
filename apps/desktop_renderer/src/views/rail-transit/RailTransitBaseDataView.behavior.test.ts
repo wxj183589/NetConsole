@@ -264,6 +264,10 @@ const elementStubs = {
   ElInputNumber: InputNumberStub,
   ElOption: OptionStub,
   ElPagination: PaginationStub,
+  ElRadioButton: Passthrough,
+  ElRadioGroup: Passthrough,
+  'el-radio-button': Passthrough,
+  'el-radio-group': Passthrough,
   ElSelect: SelectStub,
   ElTabPane: Passthrough,
   ElTabs: Passthrough,
@@ -734,7 +738,7 @@ describe('轨道交通基础资料编辑闭环', () => {
       page: 1,
       page_size: 50,
     })
-    mocks.issuePage.mockRejectedValue(new Error('connection reset'))
+    mocks.sectionsPage.mockRejectedValue(new Error('connection reset'))
 
     const wrapper = await mountView(false)
 
@@ -742,7 +746,7 @@ describe('轨道交通基础资料编辑闭环', () => {
       (item) => item.text().includes('部分基础资料刷新失败，已保留最后成功数据。'),
     )
     expect(warning?.attributes('data-type')).toBe('warning')
-    expect(warning?.text()).toContain('数据质量问题')
+    expect(warning?.text()).toContain('区间资料')
     expect(warning?.text()).toContain('错误码：UNEXPECTED_ERROR')
     expect(warning?.text()).toContain('连续失败：')
     expect(warning?.text()).toContain('最近成功：尚无成功记录')
@@ -757,7 +761,7 @@ describe('轨道交通基础资料编辑闭环', () => {
   it('总览尚无成功数据且加载失败时不把未知统计显示为零', async () => {
     mocks.summary.mockRejectedValue(new Error('summary unavailable'))
 
-    const wrapper = await mountView(false)
+    const wrapper = await mountView(false, '')
 
     const stationCard = wrapper.findAll('.summary-grid article').find(
       (item) => item.text().includes('站点'),
@@ -1586,8 +1590,8 @@ describe('轨道交通基础资料编辑闭环', () => {
 
     const importButton = button(wrapper, '导入 1 条有效数据到草稿')
     expect(importButton.attributes('disabled')).toBeUndefined()
-    expect(wrapper.text()).toContain('仅显示冲突')
-    expect(wrapper.text()).toContain('仅显示无效')
+    expect(wrapper.text()).toContain('CONFLICT')
+    expect(wrapper.text()).toContain('INVALID')
     expect(wrapper.text()).not.toContain('我已核对差异、冲突和目标局点')
     wrapper.unmount()
   })

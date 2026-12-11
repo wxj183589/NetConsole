@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 import scripts.quality.local_gate as local_gate
+import scripts.quality.run_main_contract_smoke as main_contract_smoke
 from scripts.quality.check_change_impact import DEFAULT_CONFIG, _load_config, classify
 from scripts.quality.local_gate import (
     FAST_SUITES,
@@ -302,3 +303,20 @@ def test_main_contract_smoke_has_one_stable_test_per_entry() -> None:
     assert len(MAIN_CONTRACT_TESTS) == 12
     assert len(set(MAIN_CONTRACT_TESTS)) == 12
     assert all((Path(__file__).resolve().parents[2] / target.split("::", maxsplit=1)[0]).is_file() for target in MAIN_CONTRACT_TESTS)
+
+
+def test_main_contract_smoke_creates_pytest_basetemp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = tmp_path / "test-data"
+    observed: dict[str, bool] = {}
+
+    def fake_run(command: list[str], **_: object) -> object:
+        basetemp = Path(command[command.index("--basetemp") + 1])
+        observed["exists"] = basetemp.is_dir()
+        return type("Completed", (), {"returncode": 0})()
+
+    monkeypatch.setattr(main_contract_smoke, "TEST_BASE_ROOT", base)
+    monkeypatch.setattr(main_contract_smoke.subprocess, "run", fake_run)
+    monkeypatch.setattr(main_contract_smoke, "remove_owned_test_root", lambda *_args, **_kwargs: None)
+
+    assert main_contract_smoke.run_main_contract_smoke(run_id="basetemp-unit") == 0
+    assert observed == {"exists": True}

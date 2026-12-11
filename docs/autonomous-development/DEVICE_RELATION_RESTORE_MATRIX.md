@@ -29,7 +29,7 @@
 | AP 设计关联 | 2 | 0 |
 | 设备工程项目、设备区间、AC 服务节点及列车 MR 关联 | 0 | 0 |
 
-SQLite 外键违规、失联分组、失联节点或设备、缺失 AC 或 AP 的资源关系，以及引用缺失 AP 的设计关系均为 0。比对基线为已组装候选，原生产和开发数据的溯源适用既有迁移报告。各局点验证范围见 [杭 9 审计](./HZ9_DEVICE_RESTORE_AUDIT.md) 和 [杭 10 审计](./HZ10_DEVICE_RESTORE_AUDIT.md)。
+SQLite 外键违规、失联分组、失联节点或设备、缺失 AC 或 AP 的资源关系，以及引用缺失 AP 的设计关系均为 0。比对基线为已组装候选，原生产和开发数据的溯源适用既有迁移报告。各局点验证范围见 [杭 9 审计](../archive/acceptance/2026-12/HZ9_DEVICE_RESTORE_AUDIT.md) 和 [杭 10 审计](../archive/acceptance/2026-12/HZ10_DEVICE_RESTORE_AUDIT.md)。
 
 ## 候选 Electron 与重启
 

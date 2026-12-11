@@ -156,8 +156,12 @@ def test_switch_site_migrates_legacy_database_before_repository_query(tmp_path):
         Device(name="B-SW", primary_address="192.0.2.12")
     )
     with Database(site_b.database_path).connect() as connection:
-        connection.execute("DROP INDEX idx_devices_work_scope_status")
-        connection.execute("DROP INDEX idx_devices_project_phase")
+        connection.execute("DROP INDEX IF EXISTS idx_devices_work_scope_status")
+        connection.execute("DROP INDEX IF EXISTS idx_devices_project_phase")
+        existing_columns = {
+            str(row[1])
+            for row in connection.execute("PRAGMA table_info(devices)").fetchall()
+        }
         for column in (
             "work_scope_updated_by",
             "work_scope_updated_at",
@@ -165,7 +169,8 @@ def test_switch_site_migrates_legacy_database_before_repository_query(tmp_path):
             "work_scope_status",
             "project_phase",
         ):
-            connection.execute(f"ALTER TABLE devices DROP COLUMN {column}")
+            if column in existing_columns:
+                connection.execute(f"ALTER TABLE devices DROP COLUMN {column}")
         connection.execute(
             "UPDATE schema_metadata SET value = ? WHERE key = 'schema_version'",
             ("2026.07.29.device_primary_address_identity",),
@@ -179,7 +184,7 @@ def test_switch_site_migrates_legacy_database_before_repository_query(tmp_path):
     )
 
     assert [device.name for device in devices] == ["B-SW"]
-    assert devices[0].project_phase == "unspecified"
+    assert devices[0].project_phase == "phase_1"
     assert devices[0].work_scope_status == "included"
     assert len(
         list(

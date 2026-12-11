@@ -14,10 +14,10 @@
 | --- | --- |
 | 原始工作簿 | `杭德地铁车地无线子系统轨旁AP布点方案v1.0.1(初版)2025.12.26 - 文字标红修改.xlsx` |
 | 原始工作簿 SHA-256 | `3B2D98A1DCF2FB964F80275D66EABF9C8745DBFFE5A24A35DAC9F6280387EAB3` |
-| 逐项结果 | [hangde_330_interval_reconciliation.csv](../../../reports/maintenance/task-hzl10-ap-interval-repair-20261209/hangde_330_interval_reconciliation.csv) |
-| 推导预审计 | [hangde_330_interval_reconciliation_preview.json](../../../reports/maintenance/task-hzl10-ap-interval-repair-20261209/hangde_330_interval_reconciliation_preview.json) |
-| 仓储/API 读回 | [repository_readback.json](../../../reports/maintenance/task-hzl10-ap-interval-repair-20261209/repository_readback.json) |
-| 最终数据库复核 | [final_database_validation.json](../../../reports/maintenance/task-hzl10-ap-interval-repair-20261209/final_database_validation.json) |
+| 逐项结果 | Workspace 证据：`D:\study\NetConsole-Workspace\reports\maintenance\task-hzl10-ap-interval-repair-20261209\hangde_330_interval_reconciliation.csv` |
+| 推导预审计 | Workspace 证据：`D:\study\NetConsole-Workspace\reports\maintenance\task-hzl10-ap-interval-repair-20261209\hangde_330_interval_reconciliation_preview.json` |
+| 仓储/API 读回 | Workspace 证据：`D:\study\NetConsole-Workspace\reports\maintenance\task-hzl10-ap-interval-repair-20261209\repository_readback.json` |
+| 最终数据库复核 | Workspace 证据：`D:\study\NetConsole-Workspace\reports\maintenance\task-hzl10-ap-interval-repair-20261209\final_database_validation.json` |
 
 源表逐行核对结果：330/330 的源工作表、行号、AP 编号、原始公里标和布点间距可回溯；未发现源行错配或间距校验失败。
 
@@ -119,7 +119,7 @@
 | --- | --- |
 | 修改前 `D:\NetConsoleData-dev\sites\hzl10\db\devices.db` | `9F4B36A3875D84BA0808ED5FA100F040F0E4C98F3CB783EB3EEFDB9F4FC83F88` |
 | 修改后 `D:\NetConsoleData-dev\sites\hzl10\db\devices.db` | `A54E043407E5AD68D1F8C21546CB3FE6836DFDCCA19C98DE887A87E05C7467B7` |
-| 回滚备份 | [rollback/devices.db](../../../reports/maintenance/task-hzl10-ap-interval-repair-20261209/rollback/devices.db) |
+| 回滚备份 | Workspace 证据：`D:\study\NetConsole-Workspace\reports\maintenance\task-hzl10-ap-interval-repair-20261209\rollback\devices.db` |
 | 回滚备份 SHA-256 | `0CB49A3BCF9C2922D86592C11DF2FBD75A440AEBDFF8A18888053C023A1A8AA8` |
 | `site_meta.json` | 未修改，SHA-256 `8DFA5B530A97FFEB918044C5B8CC350AE1A5739A0A746B3F828A5D4818A3EC3F` |
 
@@ -136,10 +136,10 @@
 
 ### 7.1 证据
 
-- [杭德延长段 2560×1440](../../../reports/tests/task-hzl10-ap-interval-repair-20261209/electron-ap-hangde-2560.png)
-- [杭德延长段 1920×1080](../../../reports/tests/task-hzl10-ap-interval-repair-20261209/electron-ap-hangde-1920.png)
-- [重启后杭德延长段 2560×1440](../../../reports/tests/task-hzl10-ap-interval-repair-20261209/electron-ap-hangde-restart-readback-2560.png)
-- [重启初始页面 2560×1440](../../../reports/tests/task-hzl10-ap-interval-repair-20261209/electron-restart-initial-2560.png)
+- 杭德延长段 2560×1440：`D:\study\NetConsole-Workspace\reports\tests\task-hzl10-ap-interval-repair-20261209\electron-ap-hangde-2560.png`
+- 杭德延长段 1920×1080：`D:\study\NetConsole-Workspace\reports\tests\task-hzl10-ap-interval-repair-20261209\electron-ap-hangde-1920.png`
+- 重启后杭德延长段 2560×1440：`D:\study\NetConsole-Workspace\reports\tests\task-hzl10-ap-interval-repair-20261209\electron-ap-hangde-restart-readback-2560.png`
+- 重启初始页面 2560×1440：`D:\study\NetConsole-Workspace\reports\tests\task-hzl10-ap-interval-repair-20261209\electron-restart-initial-2560.png`
 
 ### 7.2 结果
 

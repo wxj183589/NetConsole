@@ -13,6 +13,7 @@ from netconsole.services.rail_transit.base_data_query_service import RailTransit
 from netconsole.services.rail_transit.trackside_ap_location import (
     resolve_trackside_ap_location,
 )
+from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
 from tests.support.rail_transit_base_data_fixture import build_rail_transit_base_data_fixture
 
 
@@ -249,12 +250,17 @@ def test_trackside_ap_lldp_station_suggestion_uses_exact_identity_without_write(
         connection.execute(
             """
             INSERT INTO devices (
-                device_uuid, name, station, station_id, device_type,
-                primary_address, created_at, updated_at
-            ) VALUES ('switch-lldp', 'SW-LLDP', '旧展示站名', 'station:lldp', 'SWITCH',
-                      '10.99.0.1', ?, ?)
+                device_uuid, name, device_type, primary_address, created_at, updated_at
+            ) VALUES ('switch-lldp', 'SW-LLDP', 'SWITCH', '10.99.0.1', ?, ?)
             """,
             (now, now),
+        )
+        save_device_engineering(
+            connection,
+            "switch-lldp",
+            "demo",
+            station_id="station:lldp",
+            station_name="LLDP 建议站",
         )
         connection.execute(
             """

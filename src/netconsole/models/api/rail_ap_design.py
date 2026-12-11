@@ -1,4 +1,3 @@
-from netconsole.models.api.rail_transit_base_data import SectionDTO
 """API contracts for the versioned engineering design workspace."""
 
 from typing import Any, Literal
@@ -6,6 +5,7 @@ from typing import Any, Literal
 from pydantic import Field
 
 from netconsole.models.api.common import ApiModel
+from netconsole.models.api.rail_transit_base_data import SectionDTO
 
 DesignRow = dict[str, Any]
 VersionStatus = Literal["draft", "published", "archived"]

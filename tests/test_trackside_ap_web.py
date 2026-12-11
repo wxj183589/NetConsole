@@ -50,6 +50,7 @@ from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_group_repository import DeviceGroupRepository
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.repositories.history_store import HistoryStore
+from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
 
 
 def test_trackside_optical_history_keeps_repository_order_for_same_second() -> None:
@@ -232,10 +233,35 @@ def _seed_effective_trackside_scope(
     repository.replace_trackside_ap_plan_rows(TRACKSIDE_AP_PLAN_MODE, plan_rows)
     repository.replace_fit_ap_resources("ac-fixture", resource_rows)
     with repository.database.connect() as connection:
+        device_columns = {
+            str(row[1]) for row in connection.execute("PRAGMA table_info(devices)")
+        }
         for station_index, sample in enumerate(samples, start=1):
-            connection.execute(
-                "UPDATE devices SET station_id = ? WHERE station = ?",
-                (_stable_station_id(f"station-node-{station_index}"), sample[0]),
+            if "station" in device_columns:
+                device = connection.execute(
+                    "SELECT device_uuid FROM devices WHERE station = ? LIMIT 1",
+                    (sample[0],),
+                ).fetchone()
+            else:
+                device = connection.execute(
+                    """
+                    SELECT d.device_uuid
+                    FROM devices AS d
+                    JOIN rail_device_engineering AS e
+                      ON e.device_uuid = d.device_uuid
+                    WHERE e.station_name = ?
+                    LIMIT 1
+                    """,
+                    (sample[0],),
+                ).fetchone()
+            if device is None:
+                continue
+            save_device_engineering(
+                connection,
+                str(device["device_uuid"]),
+                site_id,
+                station_id=_stable_station_id(f"station-node-{station_index}"),
+                station_name=sample[0],
             )
         connection.commit()
 
@@ -3308,6 +3334,10 @@ def _seed_optical_threshold_sample(database: Database) -> None:
     from datetime import datetime
 
     stamp = datetime.now().astimezone().isoformat()
+    with database.connect() as conn:
+        conn.execute("DROP TABLE ac_fit_ap_optical_history")
+        conn.execute("DROP TABLE ap_optical_history")
+        conn.commit()
     switch = _seed_trackside_switch(
         DeviceRepository(database), name="SW-OPTICAL-FIXTURE", station="光衰验收站", address="192.0.2.199",
     )

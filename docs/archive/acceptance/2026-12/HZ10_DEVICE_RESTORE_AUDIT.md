@@ -26,7 +26,7 @@ LLDP 稳定关系键由设备 UUID、本端规范化接口、Chassis 类型和 I
 
 候选数据库有 76 行保存设备登录密码，按含密工作库管理。证据只保留设备标识、关系字段和凭据状态。真实设备登录及 SNMP 连通性为 `NOT VERIFIED`。
 
-逐行读回证据位于候选根下 `hzl10-device-audit-initial.json` 和 `hzl10-device-audit-reopen.json`。两份 SHA-256 均为 `116c4e2a9a2a4846e27e6e1e8cebdb16bd43eea5a34652226907b6efd36d0ae8`。关系范围和计数见 [两站关系矩阵](./DEVICE_RELATION_RESTORE_MATRIX.md)。
+逐行读回证据位于候选根下 `hzl10-device-audit-initial.json` 和 `hzl10-device-audit-reopen.json`。两份 SHA-256 均为 `116c4e2a9a2a4846e27e6e1e8cebdb16bd43eea5a34652226907b6efd36d0ae8`。关系范围和计数见 [两站关系矩阵](../../../autonomous-development/DEVICE_RELATION_RESTORE_MATRIX.md)。
 
 ## 光衰恢复
 

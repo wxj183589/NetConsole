@@ -4,6 +4,7 @@ from pathlib import Path
 
 from netconsole.core.database import Database
 from netconsole.repositories.device_repository import DeviceRepository
+from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
 from netconsole.services.rail_transit.base_data_query_service import (
     RailTransitBaseDataQueryService,
 )
@@ -21,13 +22,13 @@ from tests.support.rail_transit_base_data_fixture import (
 def _rename_fixture_mrs(db_path: Path, *, station: str = "32车") -> None:
     with Database(db_path).connect() as connection:
         connection.execute(
-            "UPDATE devices SET name = 'LC32-MR-CT', station = ?, primary_address = '10.82.24.232' WHERE device_uuid = 'mr-01-ct'",
-            (station,),
+            "UPDATE devices SET name = 'LC32-MR-CT', primary_address = '10.82.24.232' WHERE device_uuid = 'mr-01-ct'"
         )
         connection.execute(
-            "UPDATE devices SET name = 'LC32-MR-CW', station = ?, primary_address = '10.82.25.232' WHERE device_uuid = 'mr-01-cw'",
-            (station,),
+            "UPDATE devices SET name = 'LC32-MR-CW', primary_address = '10.82.25.232' WHERE device_uuid = 'mr-01-cw'"
         )
+        save_device_engineering(connection, "mr-01-ct", "demo", station_name=station)
+        save_device_engineering(connection, "mr-01-cw", "demo", station_name=station)
         connection.commit()
 
 
@@ -101,7 +102,7 @@ def test_device_mr_group_move_and_device_updates_rebuild_same_relation(tmp_path:
     assert repository.get_by_uuid("mr-01-ct").name == "LC32-MR-CT-RENAMED"
 
     with Database(db_path).connect() as connection:
-        connection.execute("UPDATE devices SET station = '42车' WHERE device_uuid = 'mr-01-ct'")
+        save_device_engineering(connection, "mr-01-ct", "demo", station_name="42车")
         connection.commit()
     moved_trains = service.list_trains("demo", page_size=200)
     assert {item.id for item in moved_trains.items} == {"train:32", "train:42"}
