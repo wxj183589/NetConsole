@@ -188,7 +188,7 @@ UNAUTHORIZED_DEVICE_WRITES=0
 - Renderer Task Center 定向：`5 files / 47 tests passed`。
 - Electron 定向：`2 files / 5 tests passed`。
 - Ruff：`PASS`。
-- 修复项：旧 tasks.db 兼容迁移先补齐 `dismissed_at`，再创建 `idx_task_snapshots_visible_status_created_updated`；创建日期截止筛选改为次日零点排他上界，并覆盖 `23:59:59.999Z`；最新修复提交为 `2ec414e0ce4829a8eff9a682a61bd300310aafc3`。
+- 修复项：旧 tasks.db 兼容迁移先补齐 `dismissed_at`，再创建 `idx_task_snapshots_visible_status_created_updated`；创建日期截止筛选改为次日零点排他上界，并覆盖 `23:59:59.999Z`；最新同步主线提交为 `1cfc8ca0d97c8c31652df6b7da6ffa4d37297e5d`。PR event CI Run `48729830785` success，blocking gate success；Python `6347 passed, 8 skipped, 2 deselected, 39 warnings`。
 
 ### PRAGMA、索引、WAL 和读取量决策
 
