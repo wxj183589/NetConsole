@@ -43,11 +43,11 @@ git merge-base --is-ancestor <original-head> main -> 0
 | --- | --- | --- |
 | Phase4 closeout | `D:\study\NetConsole-Workspace\worktrees\phase4-closeout-20261211` | PASS；普通 `git worktree remove` |
 | Phase6.1 PR139 | `D:\study\NetConsole-Workspace\worktrees\phase4-pr139` | PASS；普通 `git worktree remove` |
-| Task DB | `D:\study\NetConsole-Workspace\worktrees\phase4-pr140` | PARTIAL；普通 `git worktree remove` 已移除 Git 注册和文件，残留路径含指向主工作树 `node_modules` 的 Junction；为避免误删其他项目内容未删除 |
+| Task DB | `D:\study\NetConsole-Workspace\worktrees\phase4-pr140` | PASS；普通 `git worktree remove` 已移除 Git 注册和文件，随后移除已确认属于该 Worktree 的 Junction 与空目录层级 |
 
 以上三个 Worktree 在回收前均无已跟踪修改、无未跟踪文件，且不是当前 main Worktree。其他 detached Worktree `20261208-恢复-integration-1-5-21` 保留，未触碰。
 
-回收后 `git worktree list --porcelain` 已不再列出三个目标 Worktree。Task DB 路径仍存在，递归普通文件数为 0，但包含 `apps\desktop_renderer\node_modules` Junction，目标为 `D:\study\NetConsole-Workspace\NetConsole\apps\desktop_renderer\node_modules`。该 Junction 指向当前主工作树内容，不满足“仅剩空目录”的删除条件，因此保留。
+回收后 `git worktree list --porcelain` 已不再列出三个目标 Worktree。Task DB 路径中的 `apps\desktop_renderer\node_modules` Junction 已按精确路径移除，未跟随或删除其指向的主工作树内容；确认剩余目录为空后，已逐层移除三个目标路径。
 
 ## 5. 分支回收记录
 
@@ -60,7 +60,7 @@ git merge-base --is-ancestor <original-head> main -> 0
 - 推送前本地 main：`70c441cbfa3007fc5979cb9174b92648de24ab16`。
 - `git push github main:main`：PASS，远端由 `be137b9d` 快进至 `70c441cb`。
 - 推送后 `git fetch github`：本地与 `github/main` 均为 `70c441cbfa3007fc5979cb9174b92648de24ab16`。
-- 报告更新提交 `bed02c09` 已再次推送；随后终态核验以末次 `git rev-parse main` 与 `git rev-parse github/main` 为准。
+- 报告更新提交 `bed02c09` 及后续终态说明提交 `ee2f2bfd` 均已推送；本次 Worktree 最终修订提交也将再次推送并复核一致性。
 
 GitHub 当前读取状态：
 
@@ -82,11 +82,11 @@ PHASE6_1_COMMITS_INCLUDED=YES
 TASK_DB_COMMITS_INCLUDED=YES
 MERGE_CONFLICTS=1_RESOLVED
 LOCAL_BRANCH_CLEANUP=PASS
-WORKTREE_CLEANUP=PARTIAL
+WORKTREE_CLEANUP=PASS
 REMOTE_MAIN_PUSHED=1
 GITHUB_MAIN_PUSHED=1
 LOCAL_MAIN_EQUALS_GITHUB_MAIN=1
-TARGET_WORKTREES_CLEANED=PARTIAL
+TARGET_WORKTREES_CLEANED=PASS
 REMOTE_BRANCH_DELETED=0
 REMOTE_FEATURE_BRANCHES_DELETED=0
 GITHUB_PR_MERGED=0
