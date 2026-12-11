@@ -33,3 +33,32 @@ HKLM_MODIFIED=0
 INSTALLER_EXECUTED_OUTSIDE_VM=0
 UNAUTHORIZED_DEVICE_WRITES=0
 ```
+
+## Phase6 当前状态（2026-12-11）
+
+本节区分软件生成数据的应用兼容性与原始工程资料/现场资源验收；前面的 Phase5 状态保留为历史记录。
+
+| 事项 | 当前状态 | Phase6 证据 | 仍需外部输入 |
+| --- | --- | --- | --- |
+| #139 HZL10 805 条关系 | `READY_FOR_MERGE_RECOMMENDED` | 805 条精确关系、唯一 MAC、端口/AC/交换机关联、历史/审计/幂等和 Electron 组织结构读回通过 | 67 条 `AC_FIT_AP_INFO_MISSING` 的权威 AC/FIT-AP 身份；不阻断 805 条交付 |
+| #140 Task DB 软件链路 | `SOFTWARE_ACCEPTANCE=PASS` | 隔离 Electron 任务详情/日志/结果/1400 条大型结果、多局点同 ID、163 Python + 47 Renderer + 5 Electron；PR #140 已 Ready for Review，CI 等待新 run | 精确 page-read bytes 不可得；4 条历史结果待授权维护评估 |
+| Excel：软件生成隔离导出 | `GUI_COMPATIBILITY=PASS` | NetConsole 软件生成 workbook；Excel 原生打开、15 列 `轨旁AP业务`、筛选、冻结窗格、中文表头、SaveCopyAs、关闭重开均通过 | 原始 190-AP 工作簿仍未提供 |
+| WPS：软件生成隔离导出 | `GUI_COMPATIBILITY=PASS` | WPS Spreadsheets 原生打开同一隔离 workbook；7 个工作表、15 列、筛选、冻结窗格、中文表头、SaveCopyAs、关闭重开均通过 | 原始 190-AP 工作簿仍未提供 |
+| 原始 190-AP 工作簿 | `WAITING_FOR_ORIGINAL_ENGINEERING_WORKBOOK` | 当前仅有软件生成隔离样本，不冒充 190-AP 工程资料 | 含 190 个 AP、原始工作表、15 列、左右线/车辆段/停车场/公里标和版本信息的权威文件 |
+| AP 设计 Electron | `SOFTWARE_PARTIAL` | 1920×1080、2K、左右线、筛选、定位、缩放/平移、图层和侧栏已有截图/读回；未发现需新增修复的可复现缺陷 | 用户集中验收编辑、草稿、发布、历史恢复；工程资料缺口仍待提供 |
+| 昌达/915/36 个工程点位 | `WAITING_FOR_AUTHORITY_DATA` | 未猜测、未填充伪数据 | 权威点位、正式运营名称和库内/过渡点位资料 |
+| #141 Comware V5/V9 | `DEFERRED_BY_USER` | 保留既有 PR、代码和报告 | 不安排现场设备或新增任务 |
+| #142 Installer/DataRoot | `DEFERRED_BY_USER` | 保留既有 PR、代码和报告 | 不安排独立 Windows VM 或新增任务 |
+
+### Phase6 软件生成工作簿证据
+
+隔离文件：`D:\study\NetConsole-Workspace\reports\acceptance\phase6-20261211\excel-wps\netconsole-trackside-ap-isolated-export.xlsx`。原生 round-trip 文件为 `excel-roundtrip.xlsx` 和 `wps-roundtrip.xlsx`。该样本用于验证软件导出与桌面表格应用的打开/保存/重开兼容性，不代表原始 190-AP 工程资料的字段真实性、点位完整性或公里标验收。
+
+```text
+PRODUCTION_DATA_MODIFIED=0
+DATABASES_REMOVED=0
+PRODUCTION_WAL_SHM_MODIFIED=0
+HKLM_MODIFIED=0
+UNAUTHORIZED_DEVICE_WRITES=0
+UNAUTHORIZED_PR_MERGES=0
+```

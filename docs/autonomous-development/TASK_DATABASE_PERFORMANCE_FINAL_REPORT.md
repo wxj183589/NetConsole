@@ -158,3 +158,68 @@ PRODUCTION_WAL_SHM_MODIFIED=0
 HKLM_MODIFIED=0
 UNAUTHORIZED_DEVICE_WRITES=0
 ```
+
+## Phase6 最终软件验收与维护基线（2026-12-11）
+
+`TASK_STORAGE_ARCHITECTURE=SQLITE_BLOB_FIRST`<br>
+`TASK_STORAGE_ARCHITECTURE_FROZEN=YES`<br>
+`SOFTWARE_ACCEPTANCE=PASS`<br>
+`FIELD_DEVICE_ACCEPTANCE=NOT_RUN`<br>
+`EXACT_PAGE_READ_BYTES=NOT_AVAILABLE`<br>
+`WAL_RUNTIME_CHANGE=FROZEN_NO_RUNTIME_CHANGE`
+
+本节补充并覆盖 Phase5 中“真实 Electron 设备任务链路未验证”的当前状态；Phase5 数字仍作为历史基准保留。
+
+### Electron Task Center 隔离回放
+
+隔离根为 `D:\study\NetConsole-Workspace\test-data\NetConsole\phase6-task-center-20261211`，未使用生产或长期真实开发 Authority。回放包含 `demo` 与 `site-b` 两个局点，覆盖成功、部分成功、失败、取消、1400 条大型结果和同 task ID 跨局点路由。
+
+- `demo`：6 条任务；`site-b`：1 条任务；列表统计、状态、业务结果、进度和局点显示正确。
+- Electron 实际读回：首次加载、列表、类型/状态/搜索筛选、任务详情、执行日志、任务日志页、执行结果、1400 条结果、页面切换以及重复打开/关闭均完成。
+- 大型结果详情显示 `成功 1400`，历史日志显示 `已加载 5 条`；结果读取不把完整正文灌入列表摘要。
+- 多局点同 task ID 明确读回 `demo=隔离交换机A-同ID`、`site-b=隔离交换机B-同ID`，无跨局点污染。
+- 截图和 API trace：`D:\study\NetConsole-Workspace\reports\acceptance\phase6-20261211\task-center\`，包括 `task-center-demo-1920.png`、`task-center-large-detail-1920.png`、`task-center-large-result-1920.png`、`task-center-large-logs-1920.png`、`task-center-filter-1920.png` 和 `task-center-api-trace.json`。
+
+这是真实 Electron + 隔离 backend/database 的软件链路验收，不是现场设备验收；本轮没有执行设备连接、配置写入或真实采集。
+
+### 自动化回归
+
+- Python Task DB/Task Center 定向：`163 passed, 1 warning`。
+- Renderer Task Center 定向：`5 files / 47 tests passed`。
+- Electron 定向：`2 files / 5 tests passed`。
+- Ruff：`PASS`。
+- 修复项：旧 tasks.db 兼容迁移先补齐 `dismissed_at`，再创建 `idx_task_snapshots_visible_status_created_updated`；修复提交为 `04145a86bdda5c204a44f6bf07bcd77474c28810`。
+
+### PRAGMA、索引、WAL 和读取量决策
+
+- `TaskRepository` 使用统一 SQLite 连接工厂、busy timeout、外键约束和独立连接生命周期；查询服务只读连接设置 `query_only=ON` / `busy_timeout=5000`。没有证据证明引入连接池会在当前链路安全获益，因此不新增连接池。
+- 新索引保留并延后到兼容字段补齐后创建，服务近期日期+状态筛选；既有局点/类型索引继续保留。端到端基准整体近似持平，不宣称由小样本得出普遍加速。
+- 仍使用 SQLite + Blob-first；不迁移 PostgreSQL/MySQL，不拆分任务库，不盲目重写大字段，不改变 retention。
+- WAL 并发机制基准仅来自隔离 candidate；正式 Authority 不执行 journal/WAL/SHM 改动。结论冻结为 `FROZEN_NO_RUNTIME_CHANGE`。
+- 当前环境没有精确按 SQLite page 统计文件读取量的 VFS/计数器；精确 page-read bytes 为 `NOT_AVAILABLE`，不以 SQL/VM/OS 缓存代理值冒充。
+
+### 4 条历史结果残留审计
+
+只读复核发现以下四条历史导出任务：
+
+| task_id | task_type | 状态 | 发现 | 处理 |
+| --- | --- | --- | --- | --- |
+| `rail-export-5192c7e712c544f09209e7be87ae47a4` | `web_export_trackside_ap_business` | COMPLETED | 有 `task_results`/Blob，但 snapshot 的 `result_path/result_id/result_hash` 为空；event/tombstone 0 | `LEGACY_ORPHAN_PENDING_MAINTENANCE` |
+| `ac-fit-ap-export-9a92e6365126438482f1e09ef17fef14` | `web_export_fit_ap_resource_xlsx` | COMPLETED | 同上 | `LEGACY_ORPHAN_PENDING_MAINTENANCE` |
+| `rail-export-2245ab00154a46dc87b97c742f4af88c` | `web_export_trackside_ap_business` | COMPLETED | 同上 | `LEGACY_ORPHAN_PENDING_MAINTENANCE` |
+| `rail-export-bf8ddf56e00940479e86d78dd816e175` | `web_export_trackside_ap_business` | COMPLETED | 同上 | `LEGACY_ORPHAN_PENDING_MAINTENANCE` |
+
+清单：`D:\study\NetConsole-Workspace\reports\maintenance\task-db-audit-20261211\phase6\legacy-orphan-task-results-20261211.csv`。没有删除、重写、压缩 Authority 或改变保留策略。
+
+### 隔离 VACUUM candidate
+
+对 `D:\study\NetConsole-Workspace\reports\maintenance\task-db-audit-20261211\dbzip\tasks.db` 的单文件副本执行 VACUUM：`148,697,088 -> 32,743,424 bytes`（-77.98%）。candidate 前后 `integrity_check=ok`、`foreign_key_check=0`、`task_snapshots/task_events/task_results/task_result_blobs=1423/110/346/346` 保持一致，346/346 Blob hash、压缩和解压长度校验通过。该结果只说明候选副本可压缩，不能授权替换任何 Authority。
+
+```text
+PRODUCTION_DATA_MODIFIED=0
+DATABASES_REMOVED=0
+PRODUCTION_WAL_SHM_MODIFIED=0
+HKLM_MODIFIED=0
+UNAUTHORIZED_DEVICE_WRITES=0
+UNAUTHORIZED_PR_MERGES=0
+```

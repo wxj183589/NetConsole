@@ -190,3 +190,35 @@ PRODUCTION_WAL_SHM_MODIFIED=0
 HKLM_MODIFIED=0
 UNAUTHORIZED_DEVICE_WRITES=0
 ```
+
+## Phase6 当前维护基线（2026-12-11）
+
+本节是当前状态的唯一依据；前面的 Phase4/Phase5 快照保留为历史证据，不覆盖本节。
+
+| 专项 | 当前状态 | 当前 Head / Run | 当前结论与剩余问题 |
+| --- | --- | --- | --- |
+| #138 CI | `COMPLETED` | merged head `3bb1eee5`；Run `48593821703`；main `be137b9d` | CI 和主线收口完成；用户无需再次合并 |
+| #139 HZL10 AP 归属 | `READY_FOR_MERGE_RECOMMENDED` | head `f8c0d0e0`；Run `48656602150`；Ready for Review | 805 条关系、唯一精确 MAC、历史/审计和幂等复核通过；67 条冻结为 `WAITING_FOR_AUTHORITY_DATA`，用户决定是否合并 |
+| #140 Task DB | `READY_FOR_REVIEW` | head `04145a86`；新 CI 等待 GitHub 调度 | SQLite + Blob-first 冻结；隔离 Electron/多局点/结果链路和数据库候选审计完成；精确 page-read bytes 不可得，4 条历史结果仅待授权维护评估 |
+| #141 Comware V5/V9 | `DEFERRED_BY_USER` | 保留既有 PR/代码/报告 | 不安排现场设备、外部设备或新增开发任务 |
+| #142 Installer/DataRoot | `DEFERRED_BY_USER` | 保留既有 PR/代码/报告 | 不安排独立 Windows VM、安装器或新增验收任务 |
+| #143 AP 设计/Excel/WPS | `SOFTWARE_COMPLETED_WITH_EXTERNAL_PENDING` | merged head `28f6c16b`；merge `11552e91` | 软件生成隔离工作簿已完成 Excel/WPS 原生打开、保存、重开；原始 190-AP 工作簿和工程权威资料仍待提供 |
+
+### Phase6 明确冻结项
+
+- HZL10 67 条未匹配记录保持 `AC_FIT_AP_INFO_MISSING` / `WAITING_FOR_AUTHORITY_DATA`；不猜测 AC，不创建虚假关系，不覆盖人工关系。
+- #140 存储架构冻结为 `SQLite + Blob-first`。本轮只在隔离 candidate 上执行 VACUUM；未改变 Authority 的 WAL/SHM、retention 或数据库文件。
+- #140 精确 SQLite page-read bytes：`NOT_AVAILABLE`。SQL 次数、EXPLAIN、端到端毫秒和并发锁等待仅作为代理证据。
+- #143 原始 190-AP 工作簿：`WAITING_FOR_ORIGINAL_ENGINEERING_WORKBOOK`；昌达出入线、915 运营名称、36 个库内及过渡点位继续列为工程资料缺口，不使用模拟数据冒充工程验收。
+- 未发现需要新增产品缺陷修复的 AP 画布问题；既有 1920×1080/2K 截图和布局限制保留给用户集中验收。
+
+### Phase6 安全边界
+
+```text
+PRODUCTION_DATA_MODIFIED=0
+DATABASES_REMOVED=0
+PRODUCTION_WAL_SHM_MODIFIED=0
+HKLM_MODIFIED=0
+UNAUTHORIZED_DEVICE_WRITES=0
+UNAUTHORIZED_PR_MERGES=0
+```
