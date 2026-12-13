@@ -207,5 +207,6 @@
     "owner": "rail-transit",
     "reason": "Isolated relationship and migration fixtures; no real data access."
   },
-  {"path":"tests/test_asset_deletion_safety.py","classification":"TEST_ONLY","owner":"devices","reason":"Synthetic isolated asset safety fixtures; no real asset deletions or real data roots."}
+  {"path":"tests/test_asset_deletion_safety.py","classification":"TEST_ONLY","owner":"devices","reason":"Synthetic isolated asset safety fixtures; no real asset deletions or real data roots."},
+  {"path":"tests/support/d221_dual_dataroot_fixture.py","classification":"TEST_ONLY","owner":"test","reason":"Creates synthetic Site and History SQLite fixtures only in the task-isolated DataRoots passed by the Electron acceptance harness."}
 ]
