@@ -37,9 +37,9 @@ ZTE AP 自动匹配复用现有 LLDP 与 AP Identity 匹配链；无唯一证据
 
 轨旁查询、筛选项、统计、导出和自动任务目标共用解析后的三层范围：站点/交换机工作范围只要求当前局点、项目/建设阶段匹配和 `work_scope_status=included`，不因缺少 AP reference 或 FIT-AP 资源而删除候选端口；AP 基础资料负责稳定身份与站点关联；FIT-AP 运行态负责在线数、AP 侧光衰和未关联诊断。AP 资料按 UUID/MAC/受控唯一名称去重，明确暂停/排除、跨项目、阶段不匹配或稳定身份歧义才进入 `excluded_items`；在线但未匹配基础资料的资源进入 `unmatched_online_items`。未配置建设阶段时不按站名猜测一期或延长线。Worker 在连接前再次检查当前工作状态，期间转为 `excluded` 时按“当前工作状态为暂不参与”跳过；没有 FIT-AP 资源时 AP 侧记录 `no_fit_ap_resource` skipped，交换机侧仍可完成采集。用户在设备管理中明确发起的手动只读操作仍允许执行。同一局点、同一更新范围的活动任务复用原 Task ID，取消任务会关闭当前设备会话。完整边界和后续清单见 [ZTE 轨旁交换机 Adapter](./trackside-ap/ZTE_SWITCH_ADAPTER.md)。
 
-## 5C-9 无线综合看板
+## 5C-9 无线综合看板（已退役）
 
-Web 入口 `/rail-transit/wireless-dashboard` 通过薄聚合 Query Service 复用基础资料、AC/FIT-AP、Mesh-Link、在线列车通信、Online MR、Job Center、Agent Controller 缓存和 Mesh 离线分析。它只展示既有状态、告警、时效与详情跳转，不连接设备、不创建 Task、不控制 Agent、不修改数据库或 raw，也不新增任何无线质量阈值。详细契约见 [轨道交通无线综合看板](./WIRELESS_DASHBOARD.md)。
+无线综合看板已从 NC 旧版菜单、路由和 API 中退役。AC/FIT-AP、MESH、地面无人值守和车载 MR 的既有数据服务继续由各自业务入口负责，未因看板退役而删除共享事实源。
 
 ## 车内通信检测
 

@@ -902,21 +902,6 @@
 | `POST` | `/tasks/{task_id}/cancel` | `cancel_task` |
 | `POST` | `/tasks/recover` | `recover_tasks` |
 
-### wireless_dashboard_router
-
-[实现](../../src/netconsole/backend/api/wireless_dashboard_router.py)
-
-| 方法 | Router 路径 | 处理函数 |
-| --- | --- | --- |
-| `GET` | `` | `dashboard` |
-| `GET` | `/summary` | `summary` |
-| `GET` | `/infrastructure` | `infrastructure` |
-| `GET` | `/trains` | `trains` |
-| `GET` | `/alerts` | `alerts` |
-| `GET` | `/freshness` | `freshness` |
-| `GET` | `/recent-operations` | `recent_operations` |
-| `GET` | `/analysis` | `analysis` |
-
 ### wps_sync_router
 
 [实现](../../src/netconsole/backend/api/wps_sync_router.py)
@@ -982,7 +967,6 @@
 - [views/rail-transit/QuickPingPage.vue](../../apps/desktop_renderer/src/views/rail-transit/QuickPingPage.vue)
 - [views/rail-transit/RailTransitBaseDataView.vue](../../apps/desktop_renderer/src/views/rail-transit/RailTransitBaseDataView.vue)
 - [views/rail-transit/RailTransitInfrastructureView.vue](../../apps/desktop_renderer/src/views/rail-transit/RailTransitInfrastructureView.vue)
-- [views/rail-transit/RailTransitWirelessDashboardView.vue](../../apps/desktop_renderer/src/views/rail-transit/RailTransitWirelessDashboardView.vue)
 - [views/rail-transit/SettingsPage.vue](../../apps/desktop_renderer/src/views/rail-transit/SettingsPage.vue)
 - [views/rail-transit/SyslogPage.vue](../../apps/desktop_renderer/src/views/rail-transit/SyslogPage.vue)
 - [views/rail-transit/SystemHealthPage.vue](../../apps/desktop_renderer/src/views/rail-transit/SystemHealthPage.vue)
@@ -1055,7 +1039,6 @@
 - [api/traffic.ts](../../apps/desktop_renderer/src/api/traffic.ts)
 - [api/trainCommunication.ts](../../apps/desktop_renderer/src/api/trainCommunication.ts)
 - [api/vehicleMrOnline.ts](../../apps/desktop_renderer/src/api/vehicleMrOnline.ts)
-- [api/wirelessDashboard.ts](../../apps/desktop_renderer/src/api/wirelessDashboard.ts)
 
 ## SQLite 声明
 

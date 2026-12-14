@@ -60,7 +60,6 @@ const WORKSPACE_ALLOWED_PATHS = new Set([
   '/ac-management',
   '/ac-management/fit-aps',
   '/ac-management/extensions',
-  '/rail-transit/wireless-dashboard',
   '/rail-transit/base-data',
   '/rail-transit/infrastructure',
   '/rail-transit/ap-design',

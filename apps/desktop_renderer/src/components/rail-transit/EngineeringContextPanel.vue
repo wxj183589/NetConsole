@@ -42,7 +42,6 @@ function node(uid: string): void {
     </dl>
     <nav v-if="current">
       <el-button v-if="context?.device_uuid && isFeatureEnabled('module.devices')" link type="primary" @click="router.push({ name: 'device-detail', params: { deviceId: context.device_uuid } })">{{ t('engineering.asset', '设备资产') }}</el-button>
-      <el-button v-if="context?.station_id && isFeatureEnabled('capability.rail_transit.wireless_dashboard')" link type="primary" @click="router.push({ name: 'rail-transit-wireless-dashboard', query: { station_id: context.station_id } })">{{ t('engineering.wireless', '无线看板') }}</el-button>
       <el-button v-if="context?.device_uuid && ['CT', 'CW', 'MR-CT', 'MR-CW'].includes(context.role) && isFeatureEnabled('module.online_mr')" link type="primary" @click="router.push({ name: 'online-mr-realtime', query: { mr_id: context.device_uuid } })">Online MR</el-button>
       <el-button v-for="scope in (context?.service_scope || []).filter(s => s.relationship_type === 'ac_service')" v-show="isFeatureEnabled('module.rail_infrastructure')" :key="scope.relationship_id" link type="primary" @click="node(scope.target_uid || '')">{{ scope.target_name || scope.target_uid }}</el-button>
     </nav>

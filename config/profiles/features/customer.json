@@ -521,12 +521,6 @@
       "client_package": true,
       "internal_only": false
     },
-    "capability.rail_transit.wireless_dashboard": {
-      "visible": false,
-      "enabled": true,
-      "client_package": true,
-      "internal_only": false
-    },
     "module.train_online": {
       "visible": false,
       "enabled": true,

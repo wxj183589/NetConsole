@@ -261,7 +261,6 @@ FEATURES: tuple[FeatureItem, ...] = (
     ),
     FeatureItem("capability.mesh.source_open_location", "打开 MESH 原始日志本地目录", "module.mesh_analysis", "action"),
     FeatureItem("capability.rail_transit.task_control", "轨交任务控制", "module.rail_transit", "action", requires=("internal.rail_task_control",), delivery_requires=("internal.rail_task_control",)),
-    FeatureItem("capability.rail_transit.wireless_dashboard", "轨道交通无线看板", "module.rail_transit", "page"),
     FeatureItem("module.train_online", "列车在线情况", "module.rail_transit", "module", requires=("internal.train_online_data",), delivery_requires=("internal.train_online_data",)),
     FeatureItem(
         "module.ground_unattended",

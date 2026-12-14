@@ -127,7 +127,6 @@ from netconsole.services.rail_transit.train_communication_query_service import T
 from netconsole.services.rail_transit.trackside_ap_business_query_service import TracksideApBusinessQueryService
 from netconsole.services.rail_transit.trackside_ap_issues import TracksideIssueService
 from netconsole.services.rail_transit.vehicle_mr_online_query_service import VehicleMrOnlineQueryService
-from netconsole.services.rail_transit.wireless_dashboard_query_service import WirelessDashboardQueryService
 from netconsole.services.wps_trackside_ap_sync import TracksideApWpsSyncService
 from netconsole.services.traffic.application_service import TrafficTestApplicationService
 from netconsole.services.traffic.errors import TrafficErrorCode, TrafficTestError
@@ -1336,16 +1335,6 @@ def create_app(
         base_query=app.state.rail_transit_base_data_query_service,
     )
     app.state.legacy_mesh_v1_application_service = LegacyMeshV1ApplicationService(paths)
-    app.state.wireless_dashboard_query_service = WirelessDashboardQueryService(
-        paths,
-        base_query=app.state.rail_transit_base_data_query_service,
-        ac_query=app.state.ac_management_query_service,
-        mesh_query=app.state.ac_mesh_link_query_service,
-        train_query=app.state.train_communication_query_service,
-        online_mr_query=app.state.online_mr_query_service,
-        job_query=app.state.job_center_query_service,
-        mesh_analysis_query=app.state.mesh_analysis_query_service,
-    )
     if rail_base_data_write_feature_enabled is None:
         rail_base_data_write_feature_enabled = feature_gate.is_enabled(WRITE_FEATURE_ID)
     if rail_base_data_desktop_write_enabled is None:

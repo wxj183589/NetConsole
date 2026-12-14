@@ -251,10 +251,6 @@ def test_health_and_backend_log_report_the_actual_stale_renderer_commit(
             "/api/rail-transit/online-mr/inventory/summary",
         ),
         ("module.mesh_analysis", "/api/rail-transit/mesh-analysis/summary"),
-        (
-            "capability.rail_transit.wireless_dashboard",
-            "/api/rail-transit/wireless-dashboard/summary",
-        ),
     ],
 )
 def test_disabled_web_page_cannot_bypass_backend_feature_gate(

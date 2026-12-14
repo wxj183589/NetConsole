@@ -328,13 +328,10 @@ def test_trackside_snapshot_context_uses_stable_ids_and_keeps_runtime_independen
     )
 
 
-def test_ac_services_remain_separate_from_current_and_wireless_revision_refreshes(
+def test_ac_services_remain_separate_from_current_context_refreshes(
     tmp_path,
 ):
     from netconsole.services.ac.query_service import AcManagementQueryService
-    from netconsole.services.rail_transit.wireless_dashboard_query_service import (
-        WirelessDashboardQueryService,
-    )
 
     paths, db, relations = _service(tmp_path)
     _mutate(relations, "ac_service", "ac-1", "station-1", effective_from="2026-01-01")
@@ -350,15 +347,6 @@ def test_ac_services_remain_separate_from_current_and_wireless_revision_refreshe
     assert engineering.one("demo", "ac-1", at_time="2026-11-01").service_stations == [
         "车站A"
     ]
-    wireless = WirelessDashboardQueryService(paths, cache_ttl_seconds=3600)
-    first = wireless.get_dashboard("demo")
-    assert 'ac-1' in wireless.get_dashboard('demo',station_id='station-1').engineering_contexts
-    _mutate(relations, "node_project", "station-1", "project-1")
-    second = wireless.get_dashboard("demo")
-    assert first.engineering_revision != second.engineering_revision
-    assert not second.summary.cached
-    assert wireless.get_dashboard("demo", section_id="missing").trains.total == 0
-    assert first.summary.ap_total == second.summary.ap_total
 
 
 def test_online_mr_history_keeps_original_identity_after_replacement_and_context_failure(

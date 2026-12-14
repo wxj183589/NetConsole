@@ -67,11 +67,6 @@
 | `/rail-transit/base-data` | `apps/desktop_renderer/src/views/rail-transit/RailTransitBaseDataView.vue:912` | `rail-base-import-operations` | `NcDataTable` | 是 | 是 | 是 | 公共推导 | COMPLIANT |
 | `/rail-transit/base-data` | `apps/desktop_renderer/src/views/rail-transit/RailTransitBaseDataView.vue:921` | `rail-base-import-changes` | `NcDataTable` | 是 | 是 | 是 | 公共推导 | COMPLIANT |
 | `/rail-transit/base-data` | `apps/desktop_renderer/src/views/rail-transit/RailTransitBaseDataView.vue:925` | `rail-base-relations` | `NcDataTable` | 是 | 是 | 是 | 公共推导 | COMPLIANT |
-| `/rail-transit/wireless-dashboard` | `apps/desktop_renderer/src/views/rail-transit/RailTransitWirelessDashboardView.vue:191` | `rail-wireless-dashboard-mesh-links` | `NcDataTable` | 是 | 是 | 是 | 公共推导 | COMPLIANT |
-| `/rail-transit/wireless-dashboard` | `apps/desktop_renderer/src/views/rail-transit/RailTransitWirelessDashboardView.vue:199` | `rail-wireless-dashboard-trains` | `NcDataTable` | 是 | 是 | 是 | 公共推导 | COMPLIANT |
-| `/rail-transit/wireless-dashboard` | `apps/desktop_renderer/src/views/rail-transit/RailTransitWirelessDashboardView.vue:210` | `rail-wireless-dashboard-alerts` | `NcDataTable` | 是 | 是 | 是 | 公共推导 | COMPLIANT |
-| `/rail-transit/wireless-dashboard` | `apps/desktop_renderer/src/views/rail-transit/RailTransitWirelessDashboardView.vue:217` | `rail-wireless-dashboard-freshness` | `NcDataTable` | 是 | 是 | 是 | 公共推导 | COMPLIANT |
-| `/rail-transit/wireless-dashboard` | `apps/desktop_renderer/src/views/rail-transit/RailTransitWirelessDashboardView.vue:231` | `rail-wireless-dashboard-agents` | `NcDataTable` | 是 | 是 | 是 | 公共推导 | COMPLIANT |
 | `/rail-transit/trackside-ap-business` | `apps/desktop_renderer/src/views/rail-transit/TracksideApBusinessView.vue:182` | `trackside-ap-business` | `NcDataTable` | 是 | 是 | 是 | 公共推导 | COMPLIANT |
 | `/rail-transit/trackside-ap-business` | `apps/desktop_renderer/src/views/rail-transit/TracksideApBusinessView.vue:200` | `trackside-ap-business-task-result` | `NcDataTable` | 是 | 是 | 是 | 公共推导 | COMPLIANT |
 | `/rail-transit/train-online` | `apps/desktop_renderer/src/views/rail-transit/VehicleMrOnlineView.vue:295` | `rail-vehicle-mr-online-trains` | `NcDataTable` | 是 | 是 | 是 | 公共推导 | COMPLIANT |

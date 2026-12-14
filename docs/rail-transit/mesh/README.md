@@ -112,4 +112,4 @@ PUT /api/rail-transit/mesh-analysis/analysis-params
 - 报告和链路明细弹窗每次打开都从当前局点上下文 ID 读取同一份 `site_meta.json` 中的完整 MESH 默认参数；读取优先级为 `temporary task override > site default > business template default > system default`。来源 `analysis_params_json` 是不可变的历史解析追溯，不参与新任务默认值或有效参数计算。保存使用原子替换，且不会改写来源或 parsed 数据库；创建报告/链路明细任务时会将完整规范化参数写入 Job options，后续修改局点默认不影响该任务。
 - `link_time_window` 是唯一的切换稳定阈值：仅在有效 ACTIVE 物理身份确实从 A 变为 B 后，按 B 的连续有效持续时间分类，`duration >= link_time_window` 为正常切换，`duration < link_time_window` 为短时建链；首个 ACTIVE 区段和同一物理 AP/Radio 内未变更的区段都不是切换。`LinkCnt=0` 整帧无效快照在进入状态机前丢弃，`LinkCnt=2` 连续有效参与时长但仅作三角链路标记。统一链路模型默认基准时间 4000ms、切换阈值 10、维持链路 22、发现链路 4，建链信号阈值为 26，首个主链路忽略信号阈值。
 - Excel/WPS 报告由 Export Process 生成，包含主链路建链顺序、链路明细、全部 ACTIVE RSSI/空口负载、单 AP 经过时段统计、切换事件和异常摘要；链路明细导出额外包含“分析参数”Sheet，嵌入图表硬上限 5,000 点，完整业务 Sheet 不截断。
-- [轨道交通无线综合看板](../WIRELESS_DASHBOARD.md) 只复用本服务的摘要和最近会话，不读取明细表、不触发重解析，正式分析详情仍由本页面承担。
+- 无线综合看板已退役；MESH 摘要、会话和明细继续由本页面及 MESH 工作区自身入口承担。

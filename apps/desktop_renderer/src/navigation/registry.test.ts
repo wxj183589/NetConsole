@@ -45,7 +45,7 @@ describe('Web navigation registry', () => {
     expect(flattenNavigation().some((item) => item.navigation_id === 'ac.mesh-links')).toBe(false)
     expect(flattenNavigation().some((item) => item.navigation_id === 'ac.optical')).toBe(false)
     expect(navigationRegistry.find((item) => item.navigation_id === 'rail')?.children.map((item) => item.title)).toEqual([
-      '组织结构', '轨旁 AP 业务', '基础资料', 'AP 布点设计', '轨道交通无线看板', '地面无人值守 · 实时采集', '地面无人值守 · 归档回放', 'Syslog 日志工作区', 'MR 原始 MESH 日志分析', '车载 MR 实时采集', '车载 MR 归档回放', '历史数据分析 V2 · D0',
+      '组织结构', '轨旁 AP 业务', '基础资料', 'AP 布点设计', '地面无人值守 · 实时采集', '地面无人值守 · 归档回放', 'Syslog 日志工作区', 'MR 原始 MESH 日志分析', '车载 MR 实时采集', '车载 MR 归档回放', '历史数据分析 V2 · D0',
     ])
     expect(flattenNavigation().some((item) => item.navigation_id === 'rail.train-online')).toBe(false)
     expect(navigationRegistry.find((item) => item.navigation_id === 'files')?.children.map((item) => item.title)).toEqual([
@@ -76,7 +76,6 @@ describe('Web navigation registry', () => {
       'rail.trackside-ap-business',
       'rail.base-data',
       'rail.ap-design',
-      'rail.wireless-dashboard',
       'rail.ground-unattended',
       'rail.ground-unattended-replay',
       'rail.syslog',

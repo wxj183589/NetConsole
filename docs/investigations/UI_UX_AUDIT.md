@@ -15,7 +15,6 @@
 | `/ac-management/extensions` | 菜单候选 | `AcWebParityView.vue` |
 | `/ac-management/mesh-links` | 兼容别名 | `ground-unattended` |
 | `/ac/mesh-link-monitor` | 兼容别名 | `ground-unattended` |
-| `/rail-transit/wireless-dashboard` | 菜单候选 | `RailTransitWirelessDashboardView.vue` |
 | `/rail-transit/infrastructure` | 菜单候选 | `RailTransitInfrastructureView.vue` |
 | `/rail-transit/base-data` | 菜单候选 | `RailTransitBaseDataView.vue` |
 | `/rail-transit/train-online` | 兼容别名 | `ground-unattended` |
