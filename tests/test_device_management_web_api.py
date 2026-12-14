@@ -38,6 +38,8 @@ from netconsole.services.site_manager import SiteManager
 from netconsole.infrastructure.desktop import LocalDesktopAdapter
 from netconsole.models.api.device_management import (
     DeviceConnectionHealthCheckTaskDTO,
+    DeviceDeleteRequestDTO,
+    DeviceDeletionTokenRequestDTO,
     DeviceExportRequestDTO,
     DeviceImportConfirmRequestDTO,
     DeviceSecureCrtExportRequestDTO,
@@ -2871,6 +2873,35 @@ def test_device_delete_blocks_when_an_active_task_owns_the_device(tmp_path: Path
     assert confirmation.status_code == 200
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "DEVICE_DELETE_CONFLICT"
+    assert devices.get_by_uuid(device_uuid) is not None
+
+
+def test_device_delete_rolls_back_task_history_when_device_delete_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _client, service, _adapter, devices, _facts, mr, _sw = _fixture(tmp_path)
+    device_uuid = str(mr.device_uuid)
+    task_id = "rollback-device-delete-task"
+    service.task_service.repository("demo").save(
+        _task(task_id, device_uuid, success=True)
+    )
+    confirmation = service.issue_delete_token(
+        DeviceDeletionTokenRequestDTO(device_uuids=[device_uuid])
+    )
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("injected device delete failure")
+
+    monkeypatch.setattr(DeviceRepository, "delete_many_by_uuid", fail)
+    with pytest.raises(RuntimeError, match="injected device delete failure"):
+        service.delete_devices(
+            DeviceDeleteRequestDTO(
+                device_uuids=[device_uuid],
+                confirmation_token=confirmation.confirmation_token,
+            )
+        )
+
+    assert service.task_service.repository("demo").get(task_id) is not None
     assert devices.get_by_uuid(device_uuid) is not None
 
 

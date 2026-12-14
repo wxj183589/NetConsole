@@ -1812,6 +1812,7 @@ class DeviceManagementWebService:
                 raise DeviceDeletionConflictError("设备删除确认令牌已过期")
             devices, _groups, _facts = self._repositories(site)
             staged_config_files: list[tuple[Path, Path]] = []
+            task_history_transaction = None
             try:
                 staged_config_files = self._stage_device_config_files(site, selected)
                 current_preview = devices.deletion_preview(selected)
@@ -1837,7 +1838,7 @@ class DeviceManagementWebService:
                                 device_uuids=selected,
                             )
                 task_repository = self.task_service.repository(site)
-                task_repository.delete_device_history(
+                task_history_transaction = task_repository.begin_device_history_delete(
                     selected[0], additional_device_uuids=selected[1:]
                 )
                 deleted = devices.delete_many_by_uuid(
@@ -1846,15 +1847,22 @@ class DeviceManagementWebService:
                     deleted_by="local-desktop",
                     site_id=site,
                 )
+                task_history_transaction.commit()
             except TaskDeviceDeletionBlockedError as exc:
+                if task_history_transaction is not None:
+                    task_history_transaction.rollback()
                 self._restore_staged_config_files(staged_config_files)
                 self._delete_tokens.pop(token, None)
                 raise DeviceDeletionConflictError(str(exc), device_uuids=selected) from exc
             except DeviceDeletionConflictError:
+                if task_history_transaction is not None:
+                    task_history_transaction.rollback()
                 self._restore_staged_config_files(staged_config_files)
                 self._delete_tokens.pop(token, None)
                 raise
             except Exception:
+                if task_history_transaction is not None:
+                    task_history_transaction.rollback()
                 self._restore_staged_config_files(staged_config_files)
                 raise
             self._finalize_staged_config_files(staged_config_files)
