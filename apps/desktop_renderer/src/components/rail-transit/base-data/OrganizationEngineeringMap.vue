@@ -113,7 +113,7 @@ watch(() => [props.siteId, props.stationUid, enabled.value] as const, async ([si
   cleanup(() => controller.abort())
   loading.value = true
   try {
-    const { items } = await listRailDesignProjects(siteId, controller.signal)
+    const { items } = await listRailDesignProjects(siteId, controller.signal, stationUid)
     const published = await Promise.all(items.flatMap(item => item.published_version_id
       ? [getRailDesignProject(siteId, item.id, item.published_version_id, controller.signal)] : []))
     if (controller.signal.aborted) return

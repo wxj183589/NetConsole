@@ -97,6 +97,36 @@ def test_legacy_read_and_denied_write_never_add_schema(storage):
     assert _read_sql(database, "SELECT name, sql FROM sqlite_master ORDER BY name") == previous
 
 
+def test_list_projects_scopes_to_unique_published_station(storage):
+    _, _, repo = storage
+
+    data_a = DesignData(stations=[
+        {"id": "design-a", "station_uid": "station-a", "name": "车站甲"},
+    ], points=[point(str(uuid4()), station_id="design-a", owner_station_id="design-a")])
+    station_a = repo.create_project("工程甲", data_a)
+    station_a = _publish(repo, repo.save(
+        station_a.project.id, station_a.version.id, 0, data_a,
+    ))
+    data_b = DesignData(stations=[
+        {"id": "design-b", "station_uid": "station-b", "name": "车站乙"},
+    ], points=[point(str(uuid4()), station_id="design-b", owner_station_id="design-b")])
+    station_b = repo.create_project("工程乙", data_b)
+    station_b = _publish(repo, repo.save(
+        station_b.project.id, station_b.version.id, 0, data_b,
+    ))
+    duplicate_data = DesignData(stations=[
+        {"id": "duplicate-a", "station_uid": "station-a", "name": "车站甲"},
+        {"id": "duplicate-b", "station_uid": "station-a", "name": "车站甲别名"},
+    ], points=[point(str(uuid4()), station_id="duplicate-a", owner_station_id="duplicate-a")])
+    duplicate = repo.create_project("工程重复", duplicate_data)
+    _publish(repo, repo.save(
+        duplicate.project.id, duplicate.version.id, 0, duplicate_data,
+    ))
+
+    assert [item.id for item in repo.list_projects("station-a")] == [station_a.project.id]
+    assert [item.id for item in repo.list_projects("station-b")] == [station_b.project.id]
+
+
 def test_saving_workbook_point_remark_preserves_unrelated_pending_intervals(storage):
     _, _, repo = storage
     edited = point(str(uuid4()), source="workbook")
@@ -235,6 +265,7 @@ def test_design_publication_and_manually_audited_association(storage):
     initial = _publish(repo, draft)
     assert initial.project.published_version_id == version_id
     assert _publish_commit_retry(repo, project_id, version_id).version == initial.version
+    assert [item.id for item in repo.list_projects("org-a")] == [project_id]
     assert [row.point["id"] for row in repo.published_points("org-a")] == [point_id]
     assert [row.point["id"] for row in repo.published_points("org-a", ("interval-ab",))] == [point_id, other_id]
     assert repo.published_points("alias-a") == []

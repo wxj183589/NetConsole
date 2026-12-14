@@ -90,8 +90,12 @@ def _named_points(workspace: DesignWorkspace, labels: DesignIntervalLabels) -> d
 
 
 @router.get("/projects", response_model=DesignProjects)
-def list_projects(request: Request, site_id: SiteId):
-    return _call(lambda: _service(request).list_projects(site_id))
+def list_projects(
+    request: Request,
+    site_id: SiteId,
+    station_uid: str = Query(default="", max_length=160),
+):
+    return _call(lambda: _service(request).list_projects(site_id, station_uid))
 
 
 @router.post("/projects", response_model=DesignWorkspace, dependencies=_write)

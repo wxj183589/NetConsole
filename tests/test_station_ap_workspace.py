@@ -39,10 +39,55 @@ class _TracksideQuery:
 
     def list_rows(self, site, **kwargs):
         self.calls.append((site, kwargs))
+        rows = self.rows
+        stations = kwargs.get("stations", ())
+        if stations and any(item.site for item in rows):
+            rows = [item for item in rows if item.site in stations]
+        page_size = kwargs.get("page_size", 50)
+        start = (kwargs.get("page", 1) - 1) * page_size
         return TracksideApBusinessPageDTO(
-            site_id=site, items=self.rows, total=len(self.rows),
-            page=kwargs.get("page", 1), page_size=kwargs.get("page_size", 50),
+            site_id=site, items=rows[start:start + page_size], total=len(rows),
+            page=kwargs.get("page", 1), page_size=page_size,
         )
+
+
+def test_station_workspace_scopes_large_trackside_page_scan(tmp_path):
+    db_path = tmp_path / "devices.db"
+    Database(db_path).initialize()
+    station = InfrastructureNodeDTO(
+        uid="station-a", kind="station", code="0101", name="车站A", source="engineering",
+        station=StationDTO(id="base-a", node_uid="station-a", name="车站A"),
+        devices=[InfrastructureDeviceDTO(
+            device_uuid="switch-a", name="SW-A", device_type="SW", device_role="switch",
+            source="engineering",
+        )],
+    )
+    snapshot = InfrastructureDTO(
+        site_id="demo", site_name="测试", line_name="测试线", schema_available=True,
+        organization_initialized=True, organization_writable=True, device_count=1,
+        unassociated_device_count=0, unresolved_binding_count=0, nodes=[station],
+    )
+    selected = TracksideApBusinessRowDTO(
+        row_id="selected", site="车站A", ap_identity_entity_id="selected", ap_uuid="ap-selected",
+        switch_device_uuid="switch-a", device_name="SW-A", interface_name="GE1/0/1",
+        link_status="UP", recognition_status="identified", lldp_match_status="MATCHED",
+        ap_match_source="LLDP_MAC",
+    )
+    unrelated = [selected.model_copy(
+        update={
+            "row_id": f"unrelated-{index}", "site": "车站B",
+            "ap_identity_entity_id": f"unrelated-{index}", "ap_uuid": f"ap-{index}",
+        },
+    ) for index in range(450)]
+    trackside = _TracksideQuery([selected, *unrelated])
+
+    result = RailInfrastructureApplicationService(
+        _BaseQuery(db_path, snapshot), trackside,
+    ).station_workspace("demo", "station-a")
+
+    assert [item.row_id for item in result.aps] == ["selected"]
+    assert len(trackside.calls) == 1
+    assert trackside.calls[0][1]["stations"] == ("0101", "车站A")
 
 
 def test_station_workspace_uses_exact_switch_scope_and_natural_port_order(tmp_path, monkeypatch):
@@ -106,7 +151,9 @@ def test_station_workspace_uses_exact_switch_scope_and_natural_port_order(tmp_pa
     assert all(item.station_affiliation_status == "confirmed" for item in result.aps)
     assert [item.mileage.meters if item.mileage else None for item in result.aps] == [None, None, None, 1020.5]
     assert result.aps[-1].mileage.raw == "ZDK1+020.5"
-    assert trackside.calls == [("demo", {"page": 1, "page_size": 200})]
+    assert trackside.calls == [("demo", {
+        "page": 1, "page_size": 200, "stations": ("0101", "车站A"),
+    })]
 
     stale_trackside = _TracksideQuery([*rows, TracksideApBusinessRowDTO(
         row_id="row-stale", ap_identity_entity_id="stale-identity", ap_uuid="stale-ap",
@@ -250,7 +297,13 @@ def test_station_workspace_interval_projection_includes_neighboring_engineering_
     assert [item.assignment.station_uid for item in result.interval_aps] == ["station-a", "station-a", "station-b"]
     assert [item.physical_station_uid for item in result.interval_aps] == ["station-a", "station-a", "station-b"]
     assert [item.assignment.section_uid for item in result.interval_aps] == ["section-up", "terminal-up", "section-up"]
-    assert trackside.calls == [("demo", {"page": 1, "page_size": 200})] * 2
+    assert trackside.calls == [
+        ("demo", {"page": 1, "page_size": 200, "stations": ("0101", "车站A")}),
+        ("demo", {
+            "page": 1, "page_size": 200,
+            "stations": ("0101", "0102", "车站A", "车站B"),
+        }),
+    ]
 
     for section in station_a.sections:
         if section.section_kind == "terminal_extension":

@@ -409,8 +409,12 @@ function versionPath({ siteId, projectId, versionId }: VersionAddress, suffix = 
   return sitePath(`${projectPath(projectId)}/versions/${encodeURIComponent(versionId)}${suffix}`, siteId)
 }
 
-export function listRailDesignProjects(siteId: string, signal?: AbortSignal): Promise<{ items: RailDesignProject[] }> {
-  return apiRequest(sitePath(root, siteId), { signal })
+export function listRailDesignProjects(
+  siteId: string, signal?: AbortSignal, stationUid = '',
+): Promise<{ items: RailDesignProject[] }> {
+  const query = new URLSearchParams({ site_id: siteId })
+  if (stationUid) query.set('station_uid', stationUid)
+  return apiRequest(`${root}?${query}`, { signal })
 }
 
 export function createRailDesignProject(siteId: string, name: string, preset: RailDesignPreset): Promise<RailDesignWorkspace> {

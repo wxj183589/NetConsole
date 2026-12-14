@@ -183,6 +183,43 @@ def _station_terminal_section_ids(node: InfrastructureNodeDTO) -> set[str]:
     return ids
 
 
+def _station_trackside_scope(
+    snapshot: InfrastructureDTO,
+    node: InfrastructureNodeDTO,
+    *,
+    include_interval_aps: bool,
+) -> tuple[str, ...]:
+    station_uids = {node.uid}
+    if include_interval_aps:
+        interval_uids = {node.small_mileage_interval_uid, node.large_mileage_interval_uid} - {""}
+        station_uids.update(
+            endpoint_uid
+            for interval in snapshot.nodes
+            if interval.kind == "section" and interval.uid in interval_uids
+            for section in interval.sections
+            for endpoint_type, endpoint_uid in (
+                (section.start_node_type, section.start_node_uid),
+                (section.end_node_type, section.end_node_uid),
+            )
+            if endpoint_type == "station" and endpoint_uid
+        )
+
+    values: set[str] = set()
+    for station in snapshot.nodes:
+        if station.kind != "station" or station.uid not in station_uids:
+            continue
+        values.update(value for value in (station.name, station.code) if value)
+        values.update(alias.name for alias in station.aliases if alias.name)
+        if station.station is not None:
+            values.update(value for value in (
+                station.station.name,
+                station.station.canonical_station_name,
+                station.station.source_station_value,
+                station.station.source_station_key,
+            ) if value)
+    return tuple(sorted(values))
+
+
 class RailInfrastructureApplicationService:
     def __init__(
         self, base_query, trackside_query, *,
@@ -463,8 +500,13 @@ class RailInfrastructureApplicationService:
         interval_resources: dict[str, StationApResourceDTO] = {}
         switch_counts: dict[str, int] = {}
         page = 1
+        station_scope = _station_trackside_scope(
+            snapshot, node, include_interval_aps=include_interval_aps,
+        )
         while switches or interval_section_ids or terminal_section_ids:
-            result = self.trackside_query.list_rows(site, page=page, page_size=200)
+            result = self.trackside_query.list_rows(
+                site, page=page, page_size=200, stations=station_scope,
+            )
             for item in result.items:
                 persisted = persisted_by_entity.get(item.ap_identity_entity_id)
                 persisted_status = str(persisted.get("status") or "") if persisted else ""

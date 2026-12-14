@@ -361,13 +361,29 @@ class ApDesignRepository:
             conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
 
-    def list_projects(self) -> list[DesignProject]:
+    def list_projects(self, station_uid: str = "") -> list[DesignProject]:
         with self._transaction() as conn:
             if not _connection_has_schema(conn):
                 return []
-            return [_as_project(row) for row in conn.execute(
-                "SELECT id, name, published_version_id FROM rail_ap_design_project ORDER BY name, id"
-            )]
+            rows = conn.execute(
+                "SELECT p.id, p.name, p.published_version_id, v.data_json "
+                "FROM rail_ap_design_project p "
+                "LEFT JOIN rail_ap_design_version v ON v.id = p.published_version_id "
+                "ORDER BY p.name, p.id"
+            )
+            projects = []
+            for row in rows:
+                if station_uid:
+                    if not row["data_json"]:
+                        continue
+                    try:
+                        _, station_counts = _station_map(row["data_json"])
+                    except (TypeError, KeyError, json.JSONDecodeError):
+                        continue
+                    if station_counts[station_uid] != 1:
+                        continue
+                projects.append(_as_project(row))
+            return projects
 
     def workspace(self, project_id: str, version_id: str = "") -> DesignWorkspace:
         with self._transaction() as conn:

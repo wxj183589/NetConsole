@@ -81,8 +81,8 @@ class RailApDesignApplicationService:
                 raise ApDesignError(error.code, str(error), 403) from error
         return ApDesignRepository(database)
 
-    def list_projects(self, site_id: str) -> DesignProjects:
-        return DesignProjects(items=self._repository(site_id).list_projects())
+    def list_projects(self, site_id: str, station_uid: str = "") -> DesignProjects:
+        return DesignProjects(items=self._repository(site_id).list_projects(station_uid))
 
     def ingest_historical_workbook(
         self, site_id: str, name: str, content: bytes, *, identity: dict, nodes: list,
