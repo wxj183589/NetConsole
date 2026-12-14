@@ -72,6 +72,9 @@ const terminalMocks = vi.hoisted(() => ({
   showPreflightSkipped: vi.fn(),
   showLaunchResult: vi.fn(),
 }))
+const consoleMocks = vi.hoisted(() => ({
+  openDeviceConsoleTab: vi.fn(),
+}))
 
 vi.mock('../../api/tracksideApBusiness', () => api)
 vi.mock('../../api/tasks', () => taskApi)
@@ -90,6 +93,9 @@ vi.mock('../../components/feedback/useConfirm', () => ({
 }))
 vi.mock('../../composables/useExternalTerminalLauncher', () => ({
   useExternalTerminalLauncher: () => terminalMocks,
+}))
+vi.mock('../../composables/useDeviceConsoleTab', () => ({
+  useDeviceConsoleTab: () => consoleMocks,
 }))
 
 import TracksideApBusinessView from './TracksideApBusinessView.vue'
@@ -1600,6 +1606,11 @@ describe('TracksideApBusinessView mounted behavior', () => {
 
   it('shows the shared terminal label only on target columns and uses exact switch or FIT-AP targets', async () => {
     platformMocks.hostType = 'electron'
+    setRendererFeaturesForTest({
+      ...fullPackagedFeatureSnapshot,
+      'module.console': { visible: true, enabled: true },
+    })
+    consoleMocks.openDeviceConsoleTab.mockResolvedValue({ id: 'console-tab' })
     terminalMocks.preflightDeviceTerminalTargets
       .mockResolvedValueOnce({ terminalType: 'securecrt', launchableDevices: ['switch-device-1'], skippedDevices: [] })
     const wrapper = await mountView()
@@ -1612,6 +1623,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
       action: (context: { row: TracksideApBusinessRow; columnKey: string; cellValue?: unknown }) => Promise<void>
     }>
     const switchAction = items.find((item) => item.key === 'switch-external-terminal')!
+    const internalConsoleAction = items.find((item) => item.key === 'switch-internal-console')!
     const apAction = items.find((item) => item.key === 'ap-external-terminal')!
     const copyCell = items.find((item) => item.key === 'copy-cell')!
     const copyRow = items.find((item) => item.key === 'copy-row')!
@@ -1623,18 +1635,27 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(apAction.visible(context(rows[0], 'ap_name'))).toBe(true)
     expect(apAction.visible(context(rows[0], 'interface_name'))).toBe(false)
     expect(switchAction.label).toBe('打开外部终端')
+    expect(internalConsoleAction.label).toBe('打开内部控制台')
+    expect(internalConsoleAction.disabled(context(rows[0], 'device_name'))).toBe(false)
+    expect(internalConsoleAction.disabled(context(rows[1], 'device_name'))).toBe(true)
+    expect(internalConsoleAction.disabledReason(context(rows[1], 'device_name'))).toBe('缺少管理地址')
     expect(apAction.label).toBe('打开外部终端')
     expect(switchAction.disabled(context(rows[1], 'device_name'))).toBe(true)
     expect(switchAction.disabledReason(context(rows[1], 'device_name'))).toBe('缺少管理地址')
     expect(apAction.disabledReason(context(rows[1], 'ap_mac'))).toBe('未关联到 FIT-AP 资源')
 
     await switchAction.action(context(rows[0], 'device_name'))
+    await internalConsoleAction.action(context(rows[0], 'device_name'))
     await apAction.action(context(rows[0], 'ap_mac'))
     await apAction.action(context(rows[0], 'ap_name'))
     await copyCell.action({ ...context(rows[0], 'ap_mac'), cellValue: rows[0].ap_mac })
     await copyRow.action(context(rows[0], 'ap_name'))
 
     expect(terminalMocks.preflightDeviceTerminalTargets).toHaveBeenCalledWith(['switch-device-1'])
+    expect(consoleMocks.openDeviceConsoleTab).toHaveBeenCalledWith({
+      deviceUuid: 'switch-device-1',
+      deviceName: 'SW-A',
+    })
     expect(terminalMocks.preflightDeviceTerminalTargets).not.toHaveBeenCalledWith(['ap-1'])
     expect(terminalMocks.preflightDeviceTerminalTargets).not.toHaveBeenCalledWith(['bc5a-3457-8cc0'])
     expect(terminalMocks.launchDeviceTerminalTargets).toHaveBeenCalledTimes(1)

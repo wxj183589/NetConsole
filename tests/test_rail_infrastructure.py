@@ -343,6 +343,19 @@ def test_organization_initializes_once_and_later_assets_require_link(tmp_path):
     with closing(database.connect()) as conn, conn:
         conn.execute("INSERT INTO rail_infra_project VALUES ('p1', '一期工程', '一期'), ('p2', '二期工程', '二期')")
     before = service.organization_catalog("demo")
+    missing_project = OrganizationBatchRequest(
+        revision=before.revision,
+        device_uuids=["new-sw"],
+        construction_stage="phase_1",
+        debugging_status="included",
+    )
+    missing_project_preview = service.change_organization_assets(
+        "demo", missing_project, preview=True,
+    )
+    assert not missing_project_preview.changes
+    assert [(item.device_uuid, item.code) for item in missing_project_preview.failures] == [
+        ("new-sw", "ENGINEERING_PROJECT_REQUIRED"),
+    ]
     request = OrganizationBatchRequest(
         revision=before.revision, device_uuids=["new-sw", "mr-01-ct"], node_uid=center.uid,
         add_projects=["p1", "p2"], property_project_ids=["p1"],

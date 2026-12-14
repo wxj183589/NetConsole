@@ -3004,6 +3004,12 @@ def test_v5_unsupported_ac_overview_keeps_ap_inventory_and_returns_partial(
         item for item in result.command_results if item.status == "UNSUPPORTED"
     ]
     assert any(item.selector == "capability.cpu_usage" for item in unsupported)
+    assert any(item.selector == "capability.memory" for item in unsupported)
+    assert "display cpu-usage" not in connection.commands
+    assert "display memory" not in connection.commands
+    summary = repository.get_ac_ap_summary(str(make_ac_device().device_uuid))
+    assert summary["software_version"]
+    assert result.status == "PARTIAL"
     assert not any(item.status == "UNSUPPORTED" and item.error_message == "命令执行失败" for item in unsupported)
 
 

@@ -10,6 +10,8 @@ describe('AC Management resource view', () => {
     expect(source).toContain('group.models')
     expect(source).toContain('group.description')
     expect(source).toContain('activeGroups.collected_at')
+    expect(source).toContain("activeGroups.status === 'PARTIAL'")
+    expect(source).toContain('activeGroups.message')
     expect(source).not.toContain('group.members')
     expect(source).toContain('@click="selectApGroup(store.filters.ac_id, group.name)"')
   })

@@ -30,6 +30,7 @@ import { isFeatureEnabled } from '../../features'
 import { t } from '../../i18n/runtime'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { useExternalTerminalLauncher } from '../../composables/useExternalTerminalLauncher'
+import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
 import { getPlatformAdapter } from '../../platform/runtime'
 import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
 import {
@@ -64,6 +65,7 @@ import {
 const userSelectedExport = useUserSelectedExport()
 const taskStore = useTaskStore()
 const terminalLauncher = useExternalTerminalLauncher()
+const { openDeviceConsoleTab } = useDeviceConsoleTab()
 const {
   busy: terminalLoading,
   fitApTerminalVisible: terminalVisible,
@@ -382,6 +384,22 @@ const businessContextMenuItems = computed<NcDataTableContextMenuItem<TracksideAp
         ? '外部终端功能未启用'
         : row.switch_terminal_unavailable_reason || '未找到可启动终端的交换机设备记录',
     action: ({ row }) => openDeviceExternalTerminal(row.switch_device_uuid || ''),
+  },
+  {
+    key: 'switch-internal-console',
+    label: '打开内部控制台',
+    disabled: ({ row }) => !isFeatureEnabled('module.console') || !row.switch_terminal_available,
+    disabledReason: ({ row }) => !isFeatureEnabled('module.console')
+      ? '内部控制台功能未启用'
+      : row.switch_terminal_unavailable_reason || '未找到可连接的车站交换机设备记录',
+    action: ({ row }) => {
+      const deviceUuid = cleanIdentity(row.switch_device_uuid)
+      if (!deviceUuid || !row.switch_terminal_available) {
+        ElMessage.warning(row.switch_terminal_unavailable_reason || '当前行未确定有效车站交换机，无法打开内部控制台')
+        return
+      }
+      void openDeviceConsoleTab({ deviceUuid, deviceName: row.device_name })
+    },
   },
   {
     key: 'ap-external-terminal',

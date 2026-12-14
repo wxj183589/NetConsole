@@ -748,8 +748,9 @@ function formatBytes(value: number): string {
         <p v-if="groupCollecting" class="ac-group-note" role="status">{{ t('ac.ap_group.collecting', '正在更新 AP 分组…') }}</p>
         <p v-else-if="!activeGroups" class="ac-group-note">{{ t('ac.ap_group.status_missing', '后端未返回 AP 分组状态') }}</p>
         <p v-else-if="!activeGroups?.attempted_at" class="ac-group-note">{{ t('ac.ap_group.not_collected', '尚未采集 AP 分组') }}</p>
-        <p v-else-if="activeGroups.status === 'FAILED' || activeGroups.status === 'UNAVAILABLE'" class="ac-group-note" :title="activeGroups.message" role="status">
-          {{ activeGroups.status === 'FAILED' ? t('ac.ap_group.failed', '分组采集失败') : t('ac.ap_group.unavailable', '分组信息暂不可用') }}
+        <p v-else-if="activeGroups.status === 'PARTIAL' || activeGroups.status === 'FAILED' || activeGroups.status === 'UNAVAILABLE'" class="ac-group-note" :title="activeGroups.message" role="status">
+          {{ activeGroups.status === 'PARTIAL' ? '分组信息部分可用' : activeGroups.status === 'FAILED' ? t('ac.ap_group.failed', '分组采集失败') : t('ac.ap_group.unavailable', '分组信息暂不可用') }}
+          <span v-if="activeGroups.message">：{{ activeGroups.message }}</span>
           <el-button link type="primary" :disabled="taskActive || store.refreshStarting" @click="store.startFitApRefresh">{{ t('common.retry', '重试') }}</el-button>
         </p>
         <p v-if="activeGroups?.collected_at" class="ac-group-note">
