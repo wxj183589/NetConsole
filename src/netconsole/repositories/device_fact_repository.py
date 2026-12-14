@@ -1017,6 +1017,8 @@ class DeviceFactRepository:
         *,
         limit: int = 100,
         offset: int = 0,
+        start_time: str | None = None,
+        end_time: str | None = None,
     ) -> list[dict[str, object | None]]:
         safe_limit = max(1, min(int(limit), 200))
         safe_offset = max(0, int(offset))
@@ -1033,15 +1035,33 @@ class DeviceFactRepository:
         aliases = _interface_name_aliases(object_name)
         if not aliases:
             return []
+        if (start_time is None) != (end_time is None):
+            raise ValueError("历史时间范围必须同时提供开始和结束时间")
         with self.database.connect_readonly() as conn:
             site_id = self.database.path.parent.parent.name or self.database.path.parent.name
             placeholders = ", ".join("?" for _ in aliases)
-            rows = conn.execute(
-                f"SELECT * FROM {table_name} "
-                f"WHERE site_id=? AND device_uuid=? AND LOWER(TRIM({object_column})) IN ({placeholders}) "
-                "ORDER BY changed_at DESC, id DESC LIMIT ? OFFSET ?",
-                (site_id, device_uuid, *aliases, safe_limit, safe_offset),
-            ).fetchall()
+            identity_sql = (
+                f"site_id=? AND device_uuid=? AND LOWER(TRIM({object_column})) IN ({placeholders})"
+            )
+            identity_params = (site_id, device_uuid, *aliases)
+            if start_time is None:
+                rows = conn.execute(
+                    f"SELECT * FROM {table_name} WHERE {identity_sql} "
+                    "ORDER BY changed_at DESC, id DESC LIMIT ? OFFSET ?",
+                    (*identity_params, safe_limit, safe_offset),
+                ).fetchall()
+            else:
+                recent_limit = "LIMIT 10" if normalized_kind != "optical" else ""
+                rows = conn.execute(
+                    f"WITH recent AS (SELECT * FROM {table_name} WHERE {identity_sql} "
+                    f"ORDER BY changed_at DESC, id DESC {recent_limit}) "
+                    "SELECT * FROM recent "
+                    "WHERE julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) >= julianday(?) "
+                    "AND julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) <= julianday(?) "
+                    "ORDER BY julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) DESC, id DESC "
+                    "LIMIT ? OFFSET ?",
+                    (*identity_params, start_time, end_time, safe_limit, safe_offset),
+                ).fetchall()
         mapped = [dict(row) for row in rows]
         return (
             _normalize_optical_rows(mapped)
@@ -1050,7 +1070,13 @@ class DeviceFactRepository:
         )
 
     def count_object_history(
-        self, history_kind: str, device_uuid: str, object_name: str
+        self,
+        history_kind: str,
+        device_uuid: str,
+        object_name: str,
+        *,
+        start_time: str | None = None,
+        end_time: str | None = None,
     ) -> int:
         normalized_kind = str(history_kind or "").strip().casefold()
         table_name, object_column = {
@@ -1065,14 +1091,30 @@ class DeviceFactRepository:
         aliases = _interface_name_aliases(object_name)
         if not aliases:
             return 0
+        if (start_time is None) != (end_time is None):
+            raise ValueError("历史时间范围必须同时提供开始和结束时间")
         with self.database.connect_readonly() as conn:
             site_id = self.database.path.parent.parent.name or self.database.path.parent.name
             placeholders = ", ".join("?" for _ in aliases)
-            row = conn.execute(
-                f"SELECT COUNT(*) AS total FROM {table_name} "
-                f"WHERE site_id=? AND device_uuid=? AND LOWER(TRIM({object_column})) IN ({placeholders})",
-                (site_id, device_uuid, *aliases),
-            ).fetchone()
+            identity_sql = (
+                f"site_id=? AND device_uuid=? AND LOWER(TRIM({object_column})) IN ({placeholders})"
+            )
+            identity_params = (site_id, device_uuid, *aliases)
+            if start_time is None:
+                row = conn.execute(
+                    f"SELECT COUNT(*) AS total FROM {table_name} WHERE {identity_sql}",
+                    identity_params,
+                ).fetchone()
+            else:
+                recent_limit = "LIMIT 10" if normalized_kind != "optical" else ""
+                row = conn.execute(
+                    f"WITH recent AS (SELECT * FROM {table_name} WHERE {identity_sql} "
+                    f"ORDER BY changed_at DESC, id DESC {recent_limit}) "
+                    "SELECT COUNT(*) AS total FROM recent "
+                    "WHERE julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) >= julianday(?) "
+                    "AND julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) <= julianday(?)",
+                    (*identity_params, start_time, end_time),
+                ).fetchone()
         total = int(row["total"] if row is not None else 0)
         return total if normalized_kind in {"optical", "optical_module"} else min(10, total)
 

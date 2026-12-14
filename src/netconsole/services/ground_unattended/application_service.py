@@ -12,8 +12,10 @@ import uuid
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any, Protocol
 
+from netconsole.core import app_logger
 from netconsole.core.database import Database
 from netconsole.core.model_projection import project_row_for_model
 from netconsole.core.paths import PathResolver
@@ -401,13 +403,13 @@ class GroundUnattendedApplicationService:
 
     def quick_ping_samples(
         self, site_id: str, run_id: str, *, target_ip: str = "", start_time: str = "",
-        end_time: str = "", limit: int = 1000, cursor: str = "",
+        end_time: str = "", limit: int = 1000, cursor: str = "", include_total: bool = False,
     ) -> GroundQuickPingSamplePageDTO:
         self._require_site(site_id)
         try:
             result = self.quick_ping.query_samples(
                 run_id, target_ip=target_ip, start_time=start_time, end_time=end_time,
-                limit=limit, cursor=cursor,
+                limit=limit, cursor=cursor, include_total=include_total,
             )
             rows = [project_quick_sample(row) for row in list(result.get("items") or [])]
             result["items"] = rows
@@ -736,6 +738,18 @@ class GroundUnattendedApplicationService:
 
     def heartbeat(self, site_id: str, *, run_id: str = "", data_mode: str | None = None, query: str = "", status: str = "", station: str = "", abnormal_only: bool = False, page: int = 1, page_size: int = 50, mr_uuid: str = "", role: str = "", reference_time: datetime | None = None) -> GroundHeartbeatPageDTO:
         """Read durable heartbeat facts without deriving reachability from AC data."""
+        profile_enabled = os.environ.get("NETCONSOLE_PERF_PROFILE", "").strip() == "1"
+        profile_started = monotonic()
+        profile_last = [profile_started]
+        profile_stages: dict[str, float] = {}
+
+        def profile_stage(name: str) -> None:
+            if not profile_enabled:
+                return
+            now = monotonic()
+            profile_stages[name] = round((now - profile_last[0]) * 1000, 2)
+            profile_last[0] = now
+
         self._require_site(site_id)
         # Keep direct service callers that predate explicit mode selection
         # compatible; the HTTP boundary always supplies a concrete mode.
@@ -762,6 +776,7 @@ class GroundUnattendedApplicationService:
             if resolved_id
             else []
         )
+        profile_stage("inventory_and_snapshots")
         # A selected historical run can legitimately have no heartbeat facts
         # (for example, a run created before the first probe). Keep that run
         # context in the response, but project the current active inventory so
@@ -788,6 +803,7 @@ class GroundUnattendedApplicationService:
         }
         association_now = reference_time or datetime.now().astimezone()
         syslog_audits = self.repository.latest_syslog_config_audits(endpoints)
+        profile_stage("position_and_syslog_projection")
         arp_repository = getattr(self.supervisor, "arp_repository", None)
         arp_projection: dict[str, Any] = {
             "relations_by_mr": {}, "observations_by_ip": {},
@@ -814,6 +830,7 @@ class GroundUnattendedApplicationService:
                     "relations_by_mr": {}, "observations_by_ip": {},
                     "latest_successful_collection": None,
                 }
+        profile_stage("arp_projection")
 
         def apply_arp_projection(payload: dict[str, Any], mr_uuid: str) -> dict[str, Any]:
             if arp_repository is None:
@@ -887,17 +904,25 @@ class GroundUnattendedApplicationService:
         from netconsole.services.ac.mesh_link_query_service import AcMeshLinkQueryService
         ac_query = getattr(self.supervisor, "mesh_query", None) or AcMeshLinkQueryService(self.paths)
         identity_rows: dict[str, Any] = {}
-        ac_page = 1
         try:
-            while True:
-                result = ac_query.list_mrs(site_id, page=ac_page, page_size=200)
-                for item in result.items:
-                    identity_rows[str(item.mr_device_id)] = item
-                if ac_page * 200 >= result.total:
-                    break
-                ac_page += 1
+            identity_projection = getattr(ac_query, "list_mr_identity_projection", None)
+            if callable(identity_projection):
+                identity_rows = dict(identity_projection(site_id, endpoints.keys()))
+            else:
+                # Compatibility for injected query services from older
+                # callers/tests.  Production services use the lightweight
+                # projection above and do not parse the full MESH snapshot.
+                ac_page = 1
+                while True:
+                    result = ac_query.list_mrs(site_id, page=ac_page, page_size=200)
+                    for item in result.items:
+                        identity_rows[str(item.mr_device_id)] = item
+                    if ac_page * 200 >= result.total:
+                        break
+                    ac_page += 1
         except Exception as exc:
             source_conflicts.append(f"AC_ENRICHMENT_UNAVAILABLE: {type(exc).__name__}")
+        profile_stage("ac_identity_enrichment")
         recent_rtts = self.supervisor.fleet_ping.latest_mr_rtts(resolved_id) if is_current else {}
         mrs: list[GroundHeartbeatMrDTO] = []
         trains: list[GroundHeartbeatTrainDTO] = []
@@ -1018,6 +1043,7 @@ class GroundUnattendedApplicationService:
                 trains.append(GroundHeartbeatTrainDTO(train_id=mr.train_id, train_no=mr.train_no,
                                                        status="UNKNOWN", mr_states=members))
                 snapshotted_train_ids.add(mr.train_id)
+        profile_stage("snapshot_projection")
         mr_counts: dict[str, int] = dict.fromkeys(
             ("ONLINE", "OFFLINE", "OFFLINE_PENDING", "RECOVERING", "UNKNOWN"), 0
         )
@@ -1050,6 +1076,7 @@ class GroundUnattendedApplicationService:
                     candidate = ip.last_probe_at or ip.last_success_at
                     if candidate > latest_sample_at:
                         latest_sample_at = candidate
+        profile_stage("statistics_and_loss_events")
         has_samples = sent_count > 0 or success_count > 0 or lost_count > 0
         run_state = runtime.state if is_current else str((run or {}).get("state") or "").upper()
         if not inventory:
@@ -1125,6 +1152,28 @@ class GroundUnattendedApplicationService:
             mr.engineering_context = current_contexts[mr.mr_uuid]
             if not is_current:
                 mr.historical_engineering_context = historical_contexts.get(mr.mr_uuid, DeviceEngineeringContextDTO(temporal_scope="historical", affiliation_status="unconfirmed", reason_code="HISTORICAL_EVENT_TIME_MISSING"))
+        profile_stage("filters_and_engineering_context")
+        if profile_enabled:
+            app_logger.log_info(
+                "GROUND_HEARTBEAT_PROFILE",
+                json.dumps(
+                    {
+                        "site_id": site_id,
+                        "run_id": resolved_id,
+                        "page": page,
+                        "page_size": page_size,
+                        "snapshot_rows": len(snapshot_rows),
+                        "inventory_trains": len(inventory),
+                        "inventory_endpoints": len(endpoints),
+                        "ac_identity_rows": len(identity_rows),
+                        "mrs": len(mrs),
+                        "stages_ms": profile_stages,
+                        "total_ms": round((monotonic() - profile_started) * 1000, 2),
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+            )
         return GroundHeartbeatPageDTO(
             runtime=runtime, monitoring_enabled=bool(state["enabled"] and (not is_current or runtime.enabled)), source_conflicts=source_conflicts,
             data_cleared_at=str(state["data_cleared_at"]),

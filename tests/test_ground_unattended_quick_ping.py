@@ -168,14 +168,17 @@ def test_quick_ping_pages_full_raw_range_across_segments_and_budget(tmp_path: Pa
     run = _wait_for(service, run_id, {"COMPLETED"})
     assert len(run.recent_samples) == 256
     assert len(run.segment_paths) == 2  # hour rollover
-    first = service.query_samples(run_id, limit=200)
+    first = service.query_samples(run_id, limit=200, include_total=True)
+    assert first["total"] == 350
     second = service.query_samples(run_id, limit=200, cursor=first["next_cursor"])
     assert len(first["items"]) == 200 and len(second["items"]) == 150
     assert not second["has_more"]
     assert [row["sample"]["seq"] for row in first["items"] + second["items"]] == list(range(350))
-    ranged = service.query_samples(run_id, target_ip="192.0.2.10", start_time="2026-11-07T10:00:00+08:00", end_time="2026-11-07T02:00:09Z")
-    assert [row["sample"]["seq"] for row in ranged["items"]] == list(range(60, 70))
-    budget = service.query_samples(run_id, scan_budget_bytes=1)
+    ranged = service.query_samples(run_id, target_ip="192.0.2.10", start_time="2026-11-07T10:00:00+08:00", end_time="2026-11-07T02:00:09Z", limit=3, include_total=True)
+    assert ranged["total"] == 10
+    assert [row["sample"]["seq"] for row in ranged["items"]] == list(range(60, 63))
+    budget = service.query_samples(run_id, scan_budget_bytes=1, include_total=True)
+    assert "total" not in budget
     assert len(budget["items"]) == 1
     assert budget["scan_budget_exhausted"]
     resumed = service.query_samples(run_id, cursor=budget["next_cursor"], limit=1)

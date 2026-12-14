@@ -87,6 +87,24 @@ def test_mesh_link_identity_alias_to_physical_ap_mac_regression(tmp_path: Path) 
     )
 
 
+def test_current_links_use_snapshot_mac_projection_before_full_ap_index(tmp_path: Path, monkeypatch) -> None:
+    paths, _devices_db, _mesh_db = build_ac_mesh_link_fixture(tmp_path)
+    service = AcMeshLinkQueryService(paths, now_provider=lambda: datetime(2026, 7, 14, 12, 0, 10))
+
+    monkeypatch.setattr(
+        service,
+        "_ap_indexes",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("current links should use the snapshot MAC projection")
+        ),
+    )
+
+    page = service.list_current_links("demo")
+
+    assert page.total == 3
+    assert next(item for item in page.items if item.mr_name == "列车01-MR-CT").peer_ap_name == "AP-Online"
+
+
 def test_mesh_link_query_reads_latest_snapshot_and_enriches_exact_matches(tmp_path: Path) -> None:
     paths, devices_db, mesh_db = build_ac_mesh_link_fixture(tmp_path)
     service = AcMeshLinkQueryService(paths, now_provider=lambda: datetime(2026, 7, 14, 12, 0, 10))
@@ -140,6 +158,23 @@ def test_mesh_link_query_reads_latest_snapshot_and_enriches_exact_matches(tmp_pa
     assert "client" not in str(summary.model_dump()).casefold()
     assert "client" not in str(links.model_dump()).casefold()
     assert (_fingerprint(devices_db), _fingerprint(mesh_db)) == before
+
+
+def test_mr_identity_projection_does_not_materialize_current_links(tmp_path: Path, monkeypatch) -> None:
+    paths, _devices_db, _mesh_db = build_ac_mesh_link_fixture(tmp_path)
+    service = AcMeshLinkQueryService(paths, now_provider=lambda: datetime(2026, 7, 14, 12, 0, 10))
+
+    def fail_if_links_are_loaded(*_args, **_kwargs):
+        raise AssertionError("identity-only projection must not load MESH links")
+
+    monkeypatch.setattr(service, "_link_rows", fail_if_links_are_loaded)
+
+    result = service.list_mr_identity_projection("demo", ("mr-01-ct", "mr-03-ct"))
+
+    assert set(result) == {"mr-01-ct", "mr-03-ct"}
+    assert result["mr-01-ct"].mr_device_id == "mr-01-ct"
+    assert result["mr-01-ct"].data_status == "fresh"
+    assert result["mr-01-ct"].identity_status == "unresolved"
 
 
 def test_mesh_link_query_marks_old_snapshot_and_mr_state_as_stale(tmp_path: Path) -> None:

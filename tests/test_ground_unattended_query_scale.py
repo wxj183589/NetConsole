@@ -276,6 +276,48 @@ def test_unfiltered_first_page_stops_before_provably_older_file(
     assert min(item["global_receive_sequence"] for item in result["items"]) == 500
 
 
+def test_explicit_syslog_time_window_has_page_size_independent_exact_total(
+    tmp_path: Path,
+) -> None:
+    paths, repository = _setup(tmp_path)
+    path = (
+        paths.ground_unattended_active_dir("site-a", RUN_DATE)
+        / "realtime"
+        / "syslog"
+        / "window.ndjson"
+    )
+    timestamp = "2026-07-25T09:00:00+08:00"
+    _write_timestamped_syslog(path, 120, timestamp, 0)
+    repository.upsert_raw_file(
+        {
+            **_raw_file_row(
+                file_id="raw-window",
+                relative_path=path.relative_to(repository.db_path.parent).as_posix(),
+                data_type="syslog",
+                record_count=120,
+                size_bytes=path.stat().st_size,
+            ),
+            "start_time": timestamp,
+            "end_time": timestamp,
+        }
+    )
+
+    results = [
+        GroundRawStreamQueryService(repository).syslog_records(
+            run_id=RUN_ID,
+            start_time=timestamp,
+            end_time=timestamp,
+            page=1,
+            page_size=page_size,
+        )
+        for page_size in (50, 100, 500)
+    ]
+
+    assert [result["total"] for result in results] == [120, 120, 120]
+    assert all(result["total_exact"] is True for result in results)
+    assert all(result["diagnostics"]["optimized_latest_page"] is False for result in results)
+
+
 def test_syslog_train_filter_matches_legacy_registry_identity(
     tmp_path: Path,
 ) -> None:

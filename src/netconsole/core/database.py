@@ -31,6 +31,7 @@ from netconsole.core.sqlite_utils import (
     connect_sqlite,
     initialize_sqlite_wal,
 )
+from netconsole.core.startup_detailed_profile import startup_profile
 from netconsole.models.device_address import InvalidDeviceAddressError, normalize_ip_address
 
 
@@ -2612,7 +2613,9 @@ class Database:
         return self.path.exists()
 
     def connect(self) -> sqlite3.Connection:
-        return connect_sqlite(self.path, foreign_keys=True)
+        connection = connect_sqlite(self.path, foreign_keys=True)
+        startup_profile().increment("sqlite_connection_open")
+        return connection
 
     def connect_readonly(self) -> sqlite3.Connection:
         """Open an existing database through SQLite's read-only URI mode.
@@ -2638,6 +2641,7 @@ class Database:
             foreign_keys=True,
         )
         connection.execute("PRAGMA query_only = ON")
+        startup_profile().increment("sqlite_readonly_connection_open")
         return connection
 
     def initialize(self, *, startup_policy: str = "default") -> None:
@@ -2658,15 +2662,28 @@ class Database:
             device_deletion_policy_migration = False
             maintenance_required = True
             initialize_started = monotonic()
+            profiler = startup_profile()
+
+            def set_stage(value: str) -> None:
+                nonlocal stage
+                stage = value
+                profiler.mark(f"devices.database_initialize.{value}")
+
             try:
+                profiler.mark(
+                    "devices.database_initialize.start",
+                    existed=existed,
+                    startup_policy=startup_policy,
+                )
+                set_stage("connect")
                 if startup_policy == "production_safe" and not existed:
                     raise DatabaseMaintenanceRequiredError(
                         "Production startup requires an existing canonical database"
                     )
                 conn = self.connect()
-                stage = "configure"
+                set_stage("configure")
                 if existed:
-                    stage = "inspect"
+                    set_stage("inspect")
                     schema_version_before = self._safe_schema_version(conn)
                     address_migration = self._requires_device_address_migration(conn)
                     classification_migration = self._requires_device_classification_migration(
@@ -2727,7 +2744,7 @@ class Database:
                                 not self._table_exists(conn, table) for table in RAIL_INFRASTRUCTURE_TABLES
                             )
                         ):
-                            stage = "rail_infrastructure_schema"
+                            set_stage("rail_infrastructure_schema")
                             with conn:
                                 conn.execute("BEGIN IMMEDIATE")
                                 _execute_sql_script_in_transaction(conn, rail_infrastructure_schema(retain_device_projection=not self._device_engineering_retired(conn)))
@@ -2767,7 +2784,7 @@ class Database:
                         or rail_base_identity_migration
                         or device_deletion_policy_migration
                     ):
-                        stage = "backup"
+                        set_stage("backup")
                         backup_path = self._backup_before_device_migration(
                             conn,
                             "device-deletion-policy"
@@ -2783,7 +2800,7 @@ class Database:
                             else "rail-base-identity-relations",
                         )
                 initialize_sqlite_wal(conn)
-                stage = "schema"
+                set_stage("schema")
                 schema_scripts = (
                     self._schema_scripts_for_existing_database(conn)
                     if existed
@@ -2794,33 +2811,33 @@ class Database:
                 self._prepare_legacy_schema_compatibility(conn)
                 for schema_script in schema_scripts:
                     _execute_sql_script_in_transaction(conn, schema_script)
-                stage = "additive_updates"
+                set_stage("additive_updates")
                 self._apply_additive_schema_updates(conn)
                 if existed and not had_lldp_incidents:
-                    stage = "lldp_incident_backfill"
+                    set_stage("lldp_incident_backfill")
                     site_id = self.path.parent.parent.name or self.path.parent.name
                     backfill_missing_incidents(conn, site_id)
                 if self._table_exists(conn, "ac_fit_ap_metadata"):
                     conn.execute(RAIL_AP_ENGINEERING_READ_VIEW)
-                stage = "fit_ap_entity_resource_scope_migration"
+                set_stage("fit_ap_entity_resource_scope_migration")
                 self._apply_fit_ap_serial_unique_migration(conn)
-                stage = "ap_identity_radio_evidence_backfill"
+                set_stage("ap_identity_radio_evidence_backfill")
                 self._backfill_ap_identity_radio_evidence(conn)
-                stage = "ap_optical_treatment_serial_backfill"
+                set_stage("ap_optical_treatment_serial_backfill")
                 self._backfill_ap_optical_treatment_serial_numbers(conn)
-                stage = "rail_base_master_identity_backfill"
+                set_stage("rail_base_master_identity_backfill")
                 self._backfill_rail_base_master_ids(conn)
-                stage = "classification_validation"
+                set_stage("classification_validation")
                 self._validate_device_classification_migration(conn)
-                stage = "trackside_ap_location_validation"
+                set_stage("trackside_ap_location_validation")
                 self._validate_trackside_ap_location_migration(conn)
-                stage = "rail_base_identity_validation"
+                set_stage("rail_base_identity_validation")
                 self._validate_rail_base_identity_migration(conn)
-                stage = "ap_vlan_reference_migration"
+                set_stage("ap_vlan_reference_migration")
                 self._migrate_trackside_ap_vlan_allocation_references(conn)
-                stage = "credential_state_repair"
+                set_stage("credential_state_repair")
                 repair_device_credential_states(conn)
-                stage = "integrity_check"
+                set_stage("integrity_check")
                 requires_integrity_check = (
                     not existed
                     or address_migration
@@ -2834,7 +2851,7 @@ class Database:
                 )
                 if requires_integrity_check:
                     self._assert_integrity(conn, "设备数据库迁移后完整性校验失败")
-                stage = "schema_version"
+                set_stage("schema_version")
                 if not existed:
                     # Only new empty stores enter the split domain model here.
                     conn.execute("DROP INDEX IF EXISTS idx_devices_station_id")
@@ -2853,11 +2870,11 @@ class Database:
                         [(k,) for k in ("legacy_device_engineering_retired", "legacy_ap_metadata_retired")],
                     )
                 self._write_schema_version(conn)
-                stage = "commit"
+                set_stage("commit")
                 conn.commit()
                 # 初始化阶段产生的 WAL 必须在 Backend 对外提供只读 API 前落盘；
                 # 否则首个 GET 关闭连接时可能触发延迟 checkpoint，表现为只读请求改写数据库文件。
-                stage = "checkpoint"
+                set_stage("checkpoint")
                 self._checkpoint_wal(conn)
                 if existed and (
                     address_migration

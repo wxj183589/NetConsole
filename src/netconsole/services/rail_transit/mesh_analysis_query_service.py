@@ -454,6 +454,25 @@ class MeshAnalysisQueryService:
     def _schedule_catalog_backfill(self, site_id: str) -> None:
         if not self.schedule_catalog_index:
             return
+        # Production roots and explicitly read-only roots are archive/query
+        # authorities.  The catalog indexer owns a write-capable repository
+        # and may create/migrate catalog state, so a read-only query must not
+        # schedule it merely because the catalog is pending or incomplete.
+        try:
+            environment = self.paths.data_environment
+        except RuntimeError:
+            LOGGER.warning(
+                "跳过 MESH catalog 回填：数据根环境无法确认 site=%s",
+                site_id,
+            )
+            return
+        if environment.is_production or environment.readonly_warning:
+            LOGGER.info(
+                "跳过 MESH catalog 回填：数据根为只读查询权威 site=%s mode=%s",
+                site_id,
+                environment.label,
+            )
+            return
         from netconsole.core.runtime_environment import runtime_mode
         from netconsole.core.runtime_mode import RuntimeMode
         from netconsole.services.mesh_catalog_index_service import MeshCatalogIndexService

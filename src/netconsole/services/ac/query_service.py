@@ -4,6 +4,7 @@ from netconsole.core.settings import read_optical_rx_threshold
 
 import ipaddress
 import json
+import os
 import re
 import sqlite3
 from collections import defaultdict
@@ -13,8 +14,10 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from typing import Any, Callable
 
+from netconsole.core import app_logger
 from netconsole.core.database import Database
 from netconsole.repositories.device_group_repository import DeviceGroupRepository
 from netconsole.services.ac.ap_group_snapshot import group_member_ids, read_ap_groups
@@ -91,6 +94,9 @@ from netconsole.utils.natural_sort import natural_text_key
 
 _AP_HISTORY_FIELDS = {
     "radio": (
+        "id",
+        "changed_at",
+        "source",
         "collected_at",
         "ap_name",
         "rid",
@@ -105,6 +111,8 @@ _AP_HISTORY_FIELDS = {
         "bbssid",
     ),
     "lldp": (
+        "id",
+        "changed_at",
         "collected_at",
         "source",
         "is_changed",
@@ -117,6 +125,11 @@ _AP_HISTORY_FIELDS = {
         "neighbor_name",
     ),
     "optical": (
+        "id",
+        "changed_at",
+        "source",
+        "raw_log_path",
+        "collect_run_uuid",
         "collected_at",
         "interface_name",
         "optical_alarm_status",
@@ -156,6 +169,13 @@ def _row_value(
     if isinstance(row, Mapping):
         return row.get(key, default)
     return default
+
+
+def _history_window_bound(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    return normalized.astimezone(timezone.utc).isoformat()
 
 
 def fit_ap_topology_sort_key(item: AcApDTO) -> tuple[object, ...]:
@@ -231,9 +251,8 @@ class AcManagementQueryService:
 
     def current_site_id(self, default: str = "demo") -> str:
         try:
-            payload = json.loads(self.paths.app_config_path.read_text(encoding="utf-8"))
-            site_id = str(payload.get("current_site") or default) if isinstance(payload, dict) else default
-            return SiteManager(self.paths).validate_site_name(site_id)
+            manager = SiteManager(self.paths)
+            return manager.validate_site_name(manager.get_current_site() or default)
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return default
 
@@ -683,6 +702,8 @@ class AcManagementQueryService:
         *,
         page: int = 1,
         page_size: int = 10,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
     ) -> AcApHistoryPageDTO | None:
         record = self._find_ap(site_id, ap_id)
         if record is None:
@@ -692,15 +713,27 @@ class AcManagementQueryService:
             fields = _AP_HISTORY_FIELDS[kind]
         except KeyError as exc:
             raise ValueError("不支持的 FIT-AP 历史类型") from exc
-        # The engineering detail contract is Current + Recent10. Keep smaller
-        # legacy page sizes working, but never expose more than ten rows.
-        size = max(1, min(int(page_size), 10))
+        if (start_time is None) != (end_time is None):
+            raise ValueError("历史时间范围必须同时提供开始和结束时间")
+        window_start = _history_window_bound(start_time)
+        window_end = _history_window_bound(end_time)
+        if (
+            window_start is not None
+            and window_end is not None
+            and datetime.fromisoformat(window_start) > datetime.fromisoformat(window_end)
+        ):
+            raise ValueError("历史开始时间不能晚于结束时间")
+        # Keep the existing detail API's Recent10 window. History V2 pages
+        # within that retained window and may request up to 200 rows.
+        size = max(1, min(int(page_size), 200 if start_time is not None else 10))
         repository = AcRepository(_ReadonlyDatabase(self._db_path(site_id)))  # type: ignore[arg-type]
         ac_device_uuid = str(record[1].get("ac_device_uuid") or "")
         total = repository.count_fit_ap_history(
             kind,
             record[0].id,
             ac_device_uuid=ac_device_uuid,
+            start_time=window_start,
+            end_time=window_end,
         )
         total_pages = max((total + size - 1) // size, 1)
         current_page = min(max(int(page), 1), total_pages)
@@ -710,11 +743,22 @@ class AcManagementQueryService:
             limit=size,
             offset=(current_page - 1) * size,
             ac_device_uuid=ac_device_uuid,
+            start_time=window_start,
+            end_time=window_end,
         )
         items = [{field: row.get(field) for field in fields} for row in rows]
         return AcApHistoryPageDTO(
             kind=kind,
             ap_id=record[0].id,
+            site_id=site_id,
+            ac_device_uuid=ac_device_uuid or None,
+            ac_name=record[0].ac_name or None,
+            ap_name=record[0].name or None,
+            station=record[0].station or None,
+            station_source=record[0].station_source or None,
+            section=record[0].section or None,
+            direction=record[0].direction or None,
+            mileage=record[0].mileage or None,
             items=items,
             total=total,
             page=current_page,
@@ -1222,6 +1266,18 @@ class AcManagementQueryService:
         ac_id: str = "",
         include_details: bool = True,
     ) -> list[tuple[AcApDTO, dict[str, object | None], AcOpticalDTO, AcLldpDTO]]:
+        profile_enabled = os.environ.get("NETCONSOLE_PERF_PROFILE", "").strip() == "1"
+        profile_started = monotonic()
+        profile_last = [profile_started]
+        profile_stages: dict[str, float] = {}
+
+        def profile_stage(name: str) -> None:
+            if not profile_enabled:
+                return
+            now = monotonic()
+            profile_stages[name] = round((now - profile_last[0]) * 1000, 2)
+            profile_last[0] = now
+
         db_path = self._db_path(site_id)
         if not db_path.is_file():
             return []
@@ -1235,6 +1291,7 @@ class AcManagementQueryService:
                     vendor=_row_value(row, "device_vendor"),
                 )
             }
+        profile_stage("current_ac_ids")
         if ac_id and str(ac_id) not in current_ac_ids:
             return []
         resources = (
@@ -1267,12 +1324,22 @@ class AcManagementQueryService:
                 in {"SUCCESS_WITH_ROWS", "SUCCESS_EMPTY"}
             )
         ]
+        profile_stage("resource_and_unauthenticated_queries")
         resources = self._append_unmatched_unauthenticated(resources, unauthenticated)
         resources = coalesce_fit_ap_resource_rows(resources)
+        profile_stage("resource_coalesce")
         optical_rows = repository.list_fit_ap_optical(ac_id) if ac_id else repository.list_all_fit_ap_optical()
         optical_by_ap = self._optical_index(optical_rows)
+        profile_stage("optical_queries")
         with closing(self._connect(db_path)) as conn:
-            context = self._switch_context(conn)
+            # List projection only needs switch ports/modules referenced by
+            # the current AP resources.  Detail reads retain the complete
+            # context because they may expand additional historical fields.
+            context = (
+                self._switch_context(conn)
+                if include_details
+                else self._switch_context_for_resources(conn, resources, optical_rows)
+            )
             context["ap_optical_evidence"] = self._ap_optical_evidence(repository)
             context["optical_rx_threshold_dbm"] = read_optical_rx_threshold(self.paths)
             ac_names = {
@@ -1300,11 +1367,32 @@ class AcManagementQueryService:
             if include_details
             else {}
         )
+        profile_stage("context_and_detail_queries")
         records = []
         for row in resources:
             optical = self._optical_for(row, optical_by_ap, context)
             lldp = self._lldp_for(row, optical_by_ap, context)
             records.append((self._ap_dto(row, optical, lldp, ac_names, context), row, optical, lldp))
+        profile_stage("dto_projection")
+        if profile_enabled:
+            app_logger.log_info(
+                "AC_AP_RECORDS_PROFILE",
+                json.dumps(
+                    {
+                        "site_id": site_id,
+                        "ac_id": ac_id,
+                        "include_details": include_details,
+                        "resources": len(resources),
+                        "unauthenticated": len(unauthenticated),
+                        "optical_rows": len(optical_rows),
+                        "records": len(records),
+                        "stages_ms": profile_stages,
+                        "total_ms": round((monotonic() - profile_started) * 1000, 2),
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+            )
         return records
 
     @staticmethod

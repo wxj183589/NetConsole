@@ -44,6 +44,7 @@ from netconsole.services.site_storage import (
     SiteApplicationService,
     SitePackageService,
     SiteStorageError,
+    _ephemeral_read_only_site_switch_enabled,
 )
 from netconsole.services.site_ssh_relay import SiteSSHRelayError, SiteSSHRelayService
 from netconsole.services.site_operation_authority import require_site_operation
@@ -569,6 +570,8 @@ def activate_site(
             status_code=422,
             detail={"code": "SITE_SWITCH_BLOCKED", "message": "切换局点前必须确认"},
         )
+    if _ephemeral_read_only_site_switch_enabled():
+        return _call(lambda: _sites(request).switch_site_read_only(site_id))
     _require_site_operation(request, "SITE_ACTIVATE", payload.authorization_token)
     return _call(
         lambda: _sites(request).switch_site(

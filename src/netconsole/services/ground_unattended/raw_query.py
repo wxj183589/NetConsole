@@ -845,8 +845,18 @@ class GroundRawStreamQueryService:
             data_source,
             keyword,
         )
-        latest_page_fast_path = sort_order != "asc" and not any(record_level_filters) and not (
-            train_id and not registered_train_id
+        # A raw-file record_count is a file-level count, not the count inside
+        # an explicit time window.  Using the newest-file shortcut for a
+        # bounded time query therefore produced page-size-dependent totals
+        # (the shortcut returned the registered count while a larger page
+        # forced an exact scan).  Keep the shortcut for the unbounded "latest
+        # page" view only; explicit time windows must have stable exact totals.
+        latest_page_fast_path = (
+            sort_order != "asc"
+            and not start_time.strip()
+            and not end_time.strip()
+            and not any(record_level_filters)
+            and not (train_id and not registered_train_id)
         )
 
         def stop_before_older_file(registered: dict[str, Any]) -> bool:

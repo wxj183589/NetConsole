@@ -6038,6 +6038,14 @@ class GroundUnattendedRepository:
 
     def quick_ping_reservations(self) -> list[dict[str, Any]]:
         with self._connection() as conn:
+            if self.read_only and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='ground_unattended_quick_ping_ip_reservations'"
+            ).fetchone() is None:
+                # Older read-only Ground databases predate Quick Ping
+                # reservations.  Playback has no writer that could create the
+                # optional table, so absence means there are no reservations.
+                return []
             return [dict(row) for row in conn.execute("SELECT * FROM ground_unattended_quick_ping_ip_reservations").fetchall()]
 
     def reserve_quick_ping_ips(self, run_id: str, target_ips: list[str], *, owner_pid: int, owner_identity: str, max_active_runs: int) -> dict[str, Any] | None:

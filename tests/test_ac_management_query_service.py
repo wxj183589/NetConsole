@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -32,6 +33,17 @@ def test_summary_reads_rebuilt_device_engineering(tmp_path: Path) -> None:
     summary = AcManagementQueryService(paths).get_summary("demo")
     assert summary.ap_total == 3
     assert [ac.management_ip for ac in summary.acs] == ["10.0.0.1"]
+
+
+def test_current_site_id_honors_read_only_snapshot_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths, _, _ = build_ac_management_fixture(tmp_path)
+    selected = paths.sites_dir / "snapshot-site"
+    selected.mkdir()
+    monkeypatch.setenv("NETCONSOLE_DEV_REAL_DATA", "1")
+    monkeypatch.setenv("NETCONSOLE_SITE_DATA_MODE", "read_only")
+    monkeypatch.setenv("NETCONSOLE_ACTIVE_SITE_ID", "snapshot-site")
+
+    assert AcManagementQueryService(paths).current_site_id() == "snapshot-site"
 
 
 def test_row_value_supports_sqlite_rows_dicts_and_missing_fields(tmp_path: Path) -> None:
@@ -529,6 +541,16 @@ def test_ac_query_service_returns_allowlisted_radio_history_without_raw_paths(tm
     assert {int(row["rid"]): int(row["clients"] or 0) for row in history.items} == {1: 4, 2: 2}
     assert all("ap_name" in row and "status" in row and "usage" in row for row in history.items)
     assert all("raw_log_path" not in row for row in history.items)
+    windowed = service.get_ap_history(
+        "demo", "ap-online", "radio", page=2, page_size=1,
+        start_time=datetime.fromisoformat("2026-08-01T08:00:30+08:00"),
+        end_time=datetime.fromisoformat("2026-08-01T08:01:00+08:00"),
+    )
+    assert windowed is not None
+    assert windowed.site_id == "demo"
+    assert windowed.total == 2
+    assert windowed.page == 2
+    assert len(windowed.items) == 1
     with pytest.raises(ValueError, match="不支持"):
         service.get_ap_history("demo", "ap-online", "unknown")
 

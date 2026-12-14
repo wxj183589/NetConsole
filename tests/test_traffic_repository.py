@@ -75,6 +75,26 @@ def test_reopen_repairs_missing_schema_object(tmp_path) -> None:
         ).fetchone()
 
 
+def test_reopen_adds_page_index_without_changing_existing_results(tmp_path) -> None:
+    db_path = tmp_path / "traffic.sqlite"
+    repo = TrafficRunRepository(db_path)
+    with repo._connect() as conn:
+        conn.execute("DROP INDEX idx_traffic_runs_page")
+    for run_id in ("run-2", "run-1", "run-3"):
+        repo.create(_run(run_id, site_task=f"task-{run_id}"))
+    original_page = repo.list_page(offset=1, limit=1)
+
+    reopened = TrafficRunRepository(db_path)
+
+    assert reopened.list_page(offset=1, limit=1) == original_page
+    assert [run.traffic_run_id for run in original_page.items] == ["run-2"]
+    assert original_page.total == 3
+    assert original_page.has_more
+    with reopened._connect() as conn:
+        index_columns = conn.execute("PRAGMA index_info(idx_traffic_runs_page)").fetchall()
+        assert [row["name"] for row in index_columns] == ["updated_at", "created_at", "traffic_run_id"]
+
+
 def test_traffic_paths_and_config_contract(tmp_path) -> None:
     paths = PathResolver(tmp_path)
     root = tmp_path / "sites" / "site-a" / "files" / "network_tools" / "traffic"

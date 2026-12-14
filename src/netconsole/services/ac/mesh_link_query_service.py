@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
@@ -85,6 +85,23 @@ class _MrDevice:
 
 
 @dataclass(frozen=True)
+class _MrIdentityProjection:
+    """The AC identity fields needed by cross-domain pages.
+
+    This deliberately does not carry current MESH links.  Ground heartbeat
+    pages can use the device registry and the AP identity index without
+    materialising the latest (potentially very large) link snapshot.
+    """
+
+    mr_device_id: str
+    resolved_ap: str = ""
+    resolved_ap_station: str = ""
+    resolved_ap_section: str = ""
+    identity_status: str = "unresolved"
+    data_status: str = "no_data"
+
+
+@dataclass(frozen=True)
 class _ApCandidate:
     detail: AcApDetailDTO
     radio: AcRadioDTO | None = None
@@ -132,6 +149,9 @@ class AcMeshLinkQueryService:
         self.fresh_seconds = max(1, int(fresh_seconds))
         self.stale_seconds = max(self.fresh_seconds, int(stale_seconds))
         self._ap_cache: dict[str, tuple[tuple[int, int, int, int], _ApIndexes]] = {}
+        self._ap_projection_cache: dict[
+            tuple[str, tuple[int, int, int, int], tuple[str, ...]], _ApIndexes
+        ] = {}
         self._ap_cache_lock = threading.Lock()
         self.runtime_context_for_site = None
 
@@ -437,6 +457,49 @@ class AcMeshLinkQueryService:
             ]
         items.sort(key=lambda item: self._mr_sort_key(item, sort_by), reverse=sort_order == "desc")
         return self._page_mrs(items, page, page_size)
+
+    def list_mr_identity_projection(
+        self,
+        site_id: str,
+        mr_ids: Iterable[str] | None = None,
+    ) -> dict[str, _MrIdentityProjection]:
+        """Resolve MR-to-AP identity without loading the current MESH links.
+
+        Consumers such as Ground heartbeat need only the registered MR's
+        resolved AP and identity status.  Calling ``list_mrs`` for that small
+        projection also parses every link in the latest AC snapshot, which is
+        needlessly expensive for large sites and can be unrelated to a
+        selected historical Ground run.
+        """
+        requested = None if mr_ids is None else {str(value) for value in mr_ids}
+        if requested == set():
+            return {}
+
+        devices = [
+            device for device in self._mr_devices(site_id)
+            if requested is None or device.uuid in requested
+        ]
+        if not devices:
+            return {}
+
+        snapshot = self._latest_snapshot(site_id)
+        data_status = snapshot.data_status if snapshot is not None else "no_data"
+        identity_query = ApIdentityQueryService(Database(self.paths.site_db_path(site_id)))
+        identity_batch = identity_query.resolve_ap_macs(
+            [device.mac_address for device in devices]
+        ).matches
+        result: dict[str, _MrIdentityProjection] = {}
+        for device in devices:
+            identity = self._batch_identity_match(identity_batch, device.mac_address)
+            result[device.uuid] = _MrIdentityProjection(
+                mr_device_id=device.uuid,
+                resolved_ap=(identity.effective_ap_name if identity and identity.matched else ""),
+                resolved_ap_station=(str(identity.station or "").strip() if identity and identity.matched else ""),
+                resolved_ap_section=(str(identity.section or "").strip() if identity and identity.matched else ""),
+                identity_status=identity.status if identity else "unresolved",
+                data_status=data_status,
+            )
+        return result
 
     def list_offline_mrs(self, site_id: str, **kwargs) -> AcMeshMrPageDTO:
         return self.list_mrs(site_id, online_status="offline", **kwargs)
@@ -830,7 +893,6 @@ class AcMeshLinkQueryService:
             raw_rows = [dict(row) for row in rows]
         if preloaded is None:
             devices = self._mr_devices(site_id)
-            ap_indexes = self._ap_indexes(site_id)
             identity_query = ApIdentityQueryService(
                 Database(self.paths.site_db_path(site_id))
             )
@@ -841,6 +903,17 @@ class AcMeshLinkQueryService:
                 if use_batch_identity
                 else {}
             )
+            identity_macs = {
+                _normalize_vehicle_mac(match.effective_ap_mac)
+                for match in identity_batch.values()
+                if match.matched and _normalize_vehicle_mac(match.effective_ap_mac)
+            }
+            identity_macs.update(
+                _normalize_vehicle_mac(row.get("local_mac"))
+                for row in raw_rows
+                if _normalize_vehicle_mac(row.get("local_mac"))
+            )
+            ap_indexes = self._ap_indexes_for_macs(site_id, identity_macs)
             static_by_mac = self._static_ap_index(site_id)
             peer_macs = {
                 _normalize_vehicle_mac(row.get("peer_mac"))
@@ -980,15 +1053,46 @@ class AcMeshLinkQueryService:
             cached = self._ap_cache.get(site_id)
             if cached and cached[0] == signature:
                 return cached[1]
-            by_mac: dict[str, list[_ApCandidate]] = {}
-            for detail in self.ac_query.list_all_ap_details(site_id):
-                candidate = _ApCandidate(detail)
-                self._append_index(by_mac, _normalize_vehicle_mac(detail.ap.mac), candidate)
-                for radio in detail.radios:
-                    self._append_index(by_mac, _normalize_vehicle_mac(radio.bssid), _ApCandidate(detail, radio))
-            indexes = {"mac": by_mac}
+            indexes = self._build_ap_indexes(self.ac_query.list_all_ap_details(site_id))
             self._ap_cache[site_id] = (signature, indexes)
             return indexes
+
+    def _ap_indexes_for_macs(self, site_id: str, macs: set[str]) -> _ApIndexes:
+        """Build a link-match index from only the AP identities in a snapshot.
+
+        The legacy fallback remains available when a snapshot contains no
+        resolvable MACs.  Normal AC snapshots carry exact AP identity aliases,
+        so a link page does not need to materialise every AP detail and radio
+        in the site before it can render the current page.
+        """
+        if not macs:
+            return self._ap_indexes(site_id)
+        signature = self._path_signature(self.paths.site_db_path(site_id))
+        mac_key = tuple(sorted(macs))
+        cache_key = (site_id, signature, mac_key)
+        with self._ap_cache_lock:
+            cached = self._ap_projection_cache.get(cache_key)
+            if cached is not None:
+                return cached
+        details = self.ac_query.list_ap_details_for_macs(site_id, sorted(macs))
+        if not details:
+            return self._ap_indexes(site_id)
+        indexes = self._build_ap_indexes(details)
+        with self._ap_cache_lock:
+            self._ap_projection_cache[cache_key] = indexes
+            if len(self._ap_projection_cache) > 8:
+                oldest = next(iter(self._ap_projection_cache))
+                self._ap_projection_cache.pop(oldest, None)
+        return indexes
+
+    def _build_ap_indexes(self, details: list[AcApDetailDTO]) -> _ApIndexes:
+        by_mac: dict[str, list[_ApCandidate]] = {}
+        for detail in details:
+            candidate = _ApCandidate(detail)
+            self._append_index(by_mac, _normalize_vehicle_mac(detail.ap.mac), candidate)
+            for radio in detail.radios:
+                self._append_index(by_mac, _normalize_vehicle_mac(radio.bssid), _ApCandidate(detail, radio))
+        return {"mac": by_mac}
 
     def _offline_ap_ids(self, site_id: str) -> set[str]:
         return {

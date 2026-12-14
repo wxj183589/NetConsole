@@ -5,6 +5,7 @@ import logging
 import re
 import sqlite3
 import zipfile
+from time import perf_counter
 from collections import defaultdict
 from contextlib import closing
 from datetime import datetime
@@ -13,6 +14,7 @@ from typing import Any, Iterable
 
 from netconsole.core.paths import PathResolver
 from netconsole.core.database import Database
+from netconsole.core.startup_detailed_profile import startup_profile
 from netconsole.models.api.online_mr import (
     OnlineMrArtifactDTO,
     OnlineMrCollectorStatusDTO,
@@ -188,8 +190,19 @@ class OnlineMrQueryService:
         limit, offset = self._pagination(limit, offset)
         after = self._as_datetime(created_after)
         before = self._as_datetime(created_before)
+        profiler = startup_profile()
+        started_perf = perf_counter()
+        session_dirs = self.store.list_session_dirs(site_id)
+        metadata_reads = 0
+        metadata_bytes = 0
         rows: list[OnlineMrSessionSummaryDTO] = []
-        for session_dir in self.store.list_session_dirs(site_id):
+        for session_dir in session_dirs:
+            metadata_reads += 1
+            if profiler.enabled:
+                try:
+                    metadata_bytes += (session_dir / "session_meta.json").stat().st_size
+                except OSError:
+                    pass
             meta = self._read_metadata(session_dir, tolerate_errors=True)
             if meta is None:
                 continue
@@ -206,9 +219,22 @@ class OnlineMrQueryService:
             if has_package is not None and row.has_package is not has_package:
                 continue
             rows.append(row)
+        sort_started = perf_counter()
         reverse = sort != "started_asc"
         rows.sort(key=lambda row: (row.started_at or "", row.session_id), reverse=reverse)
-        return rows[offset : offset + limit]
+        result = rows[offset : offset + limit]
+        profiler.mark(
+            "online_mr.session_list",
+            session_dir_count=len(session_dirs),
+            metadata_reads=metadata_reads,
+            metadata_bytes=metadata_bytes,
+            matched_count=len(rows),
+            result_count=len(result),
+            sort_ms=round((perf_counter() - sort_started) * 1000, 3),
+            pagination_ms=0.0,
+            duration_ms=round((perf_counter() - started_perf) * 1000, 3),
+        )
+        return result
 
     def get_session(self, site_id: str, session_id: str) -> OnlineMrSessionDetailDTO:
         session_dir = self._find_session(site_id, session_id)

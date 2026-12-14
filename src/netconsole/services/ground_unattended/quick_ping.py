@@ -26,6 +26,7 @@ from typing import Any, Callable, Iterator
 
 from netconsole.core.ping.fping_v5_models import FpingV5Sample
 from netconsole.core.ping.fping_v5_runner import run_fping_v5_json
+from netconsole.core.startup_detailed_profile import startup_profile
 from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository
 from netconsole.services.ground_unattended.quick_ping_ownership import matching_process, orphan_fping_children, process_identity
 from netconsole.services.ground_unattended.ping_loss import (
@@ -356,8 +357,10 @@ class QuickPingService:
         self._lock = threading.RLock()
         self._retention_lock = threading.Lock()
         self._runs: dict[str, QuickPingRun] = {}
-        self._cleanup_stale_parts()
-        self._restore_runs()
+        with startup_profile().stage("ground.quick_ping_parts_cleanup"):
+            self._cleanup_stale_parts()
+        with startup_profile().stage("ground.quick_ping_restore"):
+            self._restore_runs()
         self._maintenance_stop = threading.Event()
         self._maintenance_thread: threading.Thread | None = None
         if self.repository is not None:
@@ -578,6 +581,7 @@ class QuickPingService:
     def query_samples(
         self, run_id: str, *, target_ip: str = "", start_time: str = "", end_time: str = "",
         limit: int = 1000, cursor: str = "", scan_budget_bytes: int = 4 * 1024 * 1024,
+        include_total: bool = False,
     ) -> dict[str, Any]:
         """Page through NDJSON with bounded IO/memory; samples stay outside SQLite."""
         run = self.status(run_id)
@@ -668,11 +672,28 @@ class QuickPingService:
                     raise
                 raise QuickPingError("QUICK_PING_RAW_UNREADABLE", "快速 Ping 原始文件无法读取", status_code=503) from exc
         has_more = bool(checkpoints) or index < len(paths) or is_active_quick_ping(snapshot)
-        return {
+        result = {
             "run_id": run_id, "items": items, "has_more": has_more,
             "next_cursor": _encode_sample_cursor(index, offset, fingerprint, checkpoints, turn) if has_more else "",
             "scanned_bytes": scanned, "scan_budget_exhausted": has_more and scanned >= budget,
         }
+        if include_total and not cursor and not is_active_quick_ping(snapshot):
+            total = len(items)
+            continuation = result
+            while continuation["has_more"] and scanned < budget:
+                next_cursor = continuation["next_cursor"]
+                continuation = self.query_samples(
+                    run_id, target_ip=target_ip, start_time=start_time, end_time=end_time,
+                    limit=2000, cursor=next_cursor, scan_budget_bytes=budget - scanned,
+                )
+                if continuation["next_cursor"] == next_cursor:
+                    break
+                scanned += continuation["scanned_bytes"]
+                total += len(continuation["items"])
+            result["scanned_bytes"] = scanned
+            if not continuation["has_more"]:
+                result["total"] = total
+        return result
 
     def close(self) -> None:
         self._maintenance_stop.set()
@@ -898,11 +919,14 @@ class QuickPingService:
     def _cleanup_stale_parts(self) -> None:
         root = self.output_root / "quick_ping"
         if not root.is_dir():
+            startup_profile().mark("ground.quick_ping_parts_scan", part_file_count=0)
             return
         try:
             candidates = list(root.glob("**/*.part"))
         except OSError:
+            startup_profile().mark("ground.quick_ping_parts_scan", part_file_count=None, scan_error=True)
             return
+        startup_profile().mark("ground.quick_ping_parts_scan", part_file_count=len(candidates))
         for candidate in candidates:
             try:
                 self._managed_path(candidate)
@@ -1207,6 +1231,11 @@ class QuickPingService:
             temp.unlink(missing_ok=True)
 
     def _restore_runs(self) -> None:
+        profiler = startup_profile()
+        restore_started = time.perf_counter()
+        manifest_count = 0
+        manifest_bytes = 0
+        recovery_writes = 0
         reservations = self.repository.quick_ping_reservations() if self.repository is not None else []
         protected = {row["run_id"] for row in reservations if matching_process(row["owner_pid"], row["owner_identity"]) or matching_process(row["child_pid"], row["child_identity"]) or orphan_fping_children(row["owner_pid"])}
         restored: list[QuickPingRun] = []
@@ -1225,8 +1254,21 @@ class QuickPingService:
                 restored_ids = set()
         manifest_root = self.output_root / "quick_ping"
         if not manifest_root.is_dir() and not restored:
+            profiler.mark(
+                "ground.quick_ping_restore_summary",
+                manifest_count=0,
+                manifest_bytes=0,
+                restored_count=0,
+                recovery_writes=0,
+                json_parse_ms=round((time.perf_counter() - restore_started) * 1000, 3),
+            )
             return
         for manifest in manifest_root.glob("*/runs/*.json"):
+            manifest_count += 1
+            try:
+                manifest_bytes += manifest.stat().st_size
+            except OSError:
+                pass
             try:
                 value = json.loads(manifest.read_text(encoding="utf-8"))
                 run = _run_from_manifest(value, self.site_id)
@@ -1248,6 +1290,7 @@ class QuickPingService:
             restored_ids.add(run.run_id)
             if interrupted or not value.get("ended_at"):
                 self._write_manifest(run)
+                recovery_writes += 1
         restored.sort(key=lambda run: (run.started_at, run.run_id))
         with self._lock:
             self._runs.update((run.run_id, run) for run in restored)
@@ -1257,6 +1300,7 @@ class QuickPingService:
                 if run.run_id not in sqlite_ids and not run.error.startswith("INTERRUPTED:"):
                     try:
                         self._persist_run(run, event_type="RESTORED_FROM_MANIFEST", force=True)
+                        recovery_writes += 1
                     except Exception:
                         continue
                 if run.state in {"RUNNING", "STOPPING"} and run.run_id not in protected:
@@ -1265,14 +1309,25 @@ class QuickPingService:
                     run.ended_at = _now()
                     try:
                         self._write_manifest(run)
+                        recovery_writes += 1
                     except OSError:
                         pass
                 if run.state == "FAILED" and run.error.startswith("INTERRUPTED:"):
                     try:
                         self._persist_run(run, event_type="INTERRUPTED", force=True)
+                        recovery_writes += 1
                     except Exception:
                         continue
         self._recover_reservations()
+        profiler.mark(
+            "ground.quick_ping_restore_summary",
+            manifest_count=manifest_count,
+            manifest_bytes=manifest_bytes,
+            restored_count=len(restored),
+            recovery_writes=recovery_writes,
+            sqlite_run_count=len(sqlite_ids),
+            json_parse_ms=round((time.perf_counter() - restore_started) * 1000, 3),
+        )
 
     def _trim_runs_locked(self) -> None:
         excess = len(self._runs) - MAX_RETAINED_QUICK_PING_RUNS

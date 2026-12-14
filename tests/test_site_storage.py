@@ -32,6 +32,7 @@ from netconsole.services.site_storage import (
     validate_display_name,
     validate_site_id,
 )
+from netconsole.services.site_manager import SiteManager
 from netconsole.services.site_lifecycle import SiteCleanupApplicationService
 from netconsole.services.site_package_staging import SitePackageStagingLifecycle
 
@@ -639,6 +640,90 @@ def test_legacy_chinese_site_directory_is_discovered_and_switchable(
         == legacy_name
     )
     assert paths.site_db_path(legacy_name).is_file()
+
+
+def test_read_only_snapshot_site_scope_uses_explicit_registry_id_without_rewriting_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _paths(tmp_path)
+    site_name = "宁波地铁12号线"
+    paths.ensure_site_dirs(site_name)
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    paths.app_config_path.write_text(
+        json.dumps({"current_site": "hzl10", "active_site_id": "hzl10"}),
+        encoding="utf-8",
+    )
+    (paths.config_dir / "site_registry.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "sites": [
+                    {
+                        "site_id": "site-nb12",
+                        "display_name": site_name,
+                        "relative_path": f"sites/{site_name}",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    before = paths.app_config_path.read_bytes()
+    monkeypatch.setenv("NETCONSOLE_DEV_REAL_DATA", "1")
+    monkeypatch.setenv("NETCONSOLE_SITE_DATA_MODE", "read_only")
+    monkeypatch.setenv("NETCONSOLE_ACTIVE_SITE_ID", "site-nb12")
+
+    manager = SiteManager(paths)
+
+    assert manager.get_current_site() == site_name
+    assert manager.get_current_site_id() == "site-nb12"
+    assert paths.app_config_path.read_bytes() == before
+
+
+def test_ephemeral_read_only_site_switch_rebinds_without_persisting_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _paths(tmp_path)
+    service = SiteApplicationService(paths)
+    service.create_site("site-a", "局点 A")
+    service.create_site("site-b", "局点 B")
+    monkeypatch.setenv("NETCONSOLE_DEV_REAL_DATA", "1")
+    monkeypatch.setenv("NETCONSOLE_SITE_DATA_MODE", "read_only")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    monkeypatch.setenv("NETCONSOLE_SITE_SWITCH_MODE", "ephemeral_read_only")
+    monkeypatch.setenv("NETCONSOLE_ACTIVE_SITE_ID", "site-a")
+
+    rebound: list[str] = []
+    service.set_runtime_rebind_handler(rebound.append)
+
+    def snapshot() -> list[tuple[str, int, int, str]]:
+        rows: list[tuple[str, int, int, str]] = []
+        for path in sorted(paths.data_root.rglob("*")):
+            if not path.is_file():
+                continue
+            stat = path.stat()
+            rows.append(
+                (
+                    str(path.relative_to(paths.data_root)),
+                    stat.st_size,
+                    stat.st_mtime_ns,
+                    hashlib.sha256(path.read_bytes()).hexdigest(),
+                )
+            )
+        return rows
+
+    before = snapshot()
+    switched_b = service.switch_site_read_only("site-b")
+    assert switched_b["read_only"] is True
+    assert switched_b["previous_site_id"] == "site-a"
+    assert service.active_site_id() == "site-b"
+    assert service.get_runtime_context()["active_site_id"] == "site-b"
+    switched_a = service.switch_site_read_only("site-a")
+    assert switched_a["previous_site_id"] == "site-b"
+    assert service.active_site_id() == "site-a"
+    assert rebound == ["site-b", "site-a"]
+    assert snapshot() == before
 
 
 @pytest.mark.parametrize("value", ["../bad", "a.b", "a b", "a/b", "_"])

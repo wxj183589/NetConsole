@@ -106,6 +106,9 @@ class SiteManager:
         self._save_config(config)
 
     def get_current_site(self) -> str:
+        snapshot_site = self._read_only_snapshot_site()
+        if snapshot_site:
+            return snapshot_site
         config = self._load_config()
         existing = self.list_sites()
         current_site = config.get("current_site")
@@ -128,8 +131,47 @@ class SiteManager:
     def get_current_site_id(self) -> str:
         """Read the optional stable active-site reference without path guessing."""
 
+        if self._read_only_snapshot_site():
+            return str(os.environ.get("NETCONSOLE_ACTIVE_SITE_ID") or "").strip()
         value = self._load_config().get("active_site_id")
         return str(value).strip() if isinstance(value, str) else ""
+
+    def _read_only_snapshot_site(self) -> str:
+        """Resolve the explicit playback site without changing snapshot config."""
+
+        if not (
+            os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
+            and os.environ.get("NETCONSOLE_SITE_DATA_MODE", "").strip().casefold() == "read_only"
+        ):
+            return ""
+        preferred = str(os.environ.get("NETCONSOLE_ACTIVE_SITE_ID") or "").strip()
+        if not preferred:
+            return ""
+        direct = self.paths.sites_dir / preferred
+        if direct.is_dir() and not direct.is_symlink():
+            return preferred
+        registry_path = self.paths.config_dir / "site_registry.json"
+        try:
+            payload = json.loads(registry_path.read_text(encoding="utf-8"))
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            return ""
+        records = payload.get("sites") if isinstance(payload, dict) else None
+        if not isinstance(records, list):
+            return ""
+        for record in records:
+            if not isinstance(record, dict) or str(record.get("site_id") or "").strip() != preferred:
+                continue
+            relative_path = str(record.get("relative_path") or "").strip()
+            if not relative_path:
+                return ""
+            candidate = (self.paths.data_root / relative_path).resolve()
+            try:
+                candidate.relative_to(self.paths.sites_dir.resolve())
+            except ValueError:
+                return ""
+            if candidate.is_dir() and not candidate.is_symlink():
+                return candidate.name
+        return ""
 
     def validate_site_name(self, site_name: str) -> str:
         return validate_site_name(site_name)

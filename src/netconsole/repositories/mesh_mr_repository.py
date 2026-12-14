@@ -45,6 +45,13 @@ SCHEMA_KEY = "schema_" + "version"
 PARSER_VERSION = "meshlog_parser_v1"
 DERIVED_ANALYSIS_VERSION = "6"
 DERIVED_ANALYSIS_KEY = "derived_analysis_version"
+_READ_ONLY_SCHEMA_VERSIONS = frozenset(
+    {
+        SCHEMA_VERSION,
+        "meshlog_compact_v2_single_log",
+        "meshlog_compact_v1",
+    }
+)
 MIN_NORMAL_ACTIVE_SAMPLE_COUNT = 3
 _METRIC_COLUMNS = tuple(dict.fromkeys(column for _name, left, right in PAIRED_METRICS for column in (left, right)))
 _METRIC_SELECT_COLUMNS = ", ".join(_METRIC_COLUMNS)
@@ -281,7 +288,7 @@ class MeshMrRepository:
         self._index_database = index_database
         self._trace_callback = trace_callback
         if read_only:
-            if not self.path.is_file() or not self._is_compact_schema(self.path):
+            if not self.path.is_file() or not self._is_readable_compact_schema(self.path):
                 raise MeshSchemaRebuildRequired("MESH 派生数据库不存在或版本不兼容")
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -726,17 +733,25 @@ class MeshMrRepository:
 
     @staticmethod
     def _is_compact_schema(path: Path) -> bool:
+        return MeshMrRepository._schema_version(path) == SCHEMA_VERSION
+
+    @staticmethod
+    def _is_readable_compact_schema(path: Path) -> bool:
+        return MeshMrRepository._schema_version(path) in _READ_ONLY_SCHEMA_VERSIONS
+
+    @staticmethod
+    def _schema_version(path: Path) -> str | None:
         conn: sqlite3.Connection | None = None
         try:
             conn = sqlite3.connect(_read_only_uri(path), uri=True, timeout=5)
             conn.execute("PRAGMA query_only = ON")
             row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (SCHEMA_KEY,)).fetchone()
             if row is not None:
-                return str(row[0] or "") == SCHEMA_VERSION
+                return str(row[0] or "")
             row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-            return row is not None and str(row[0] or "") == SCHEMA_VERSION
+            return str(row[0] or "") if row is not None else None
         except sqlite3.Error:
-            return False
+            return None
         finally:
             if conn is not None:
                 conn.close()

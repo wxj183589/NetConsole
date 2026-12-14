@@ -2518,6 +2518,8 @@ class AcRepository:
         limit: int = 100,
         offset: int = 0,
         ac_device_uuid: str | None = None,
+        start_time: str | None = None,
+        end_time: str | None = None,
     ) -> list[dict[str, object | None]]:
         normalized_kind = str(history_kind or "").strip().casefold()
         table, identity_column = {
@@ -2528,20 +2530,34 @@ class AcRepository:
         if not table:
             _fit_ap_history_table(history_kind)
             raise ValueError(f"不支持的 FIT-AP 历史类型：{history_kind}")
+        if (start_time is None) != (end_time is None):
+            raise ValueError("历史时间范围必须同时提供开始和结束时间")
         with self.database.connect_readonly() as conn:
             if normalized_kind == "lldp":
                 scope_sql = " AND ac_device_uuid=?" if str(ac_device_uuid or "").strip() else ""
                 scope_params = (str(ac_device_uuid),) if scope_sql else ()
+                identity_sql = f"{identity_column}=?{scope_sql}"
+                identity_params = (str(ap_uuid), *scope_params)
+            else:
+                identity_sql = f"site_id=? AND {identity_column}=?"
+                identity_params = (self.site_id, str(ap_uuid))
+            if start_time is None:
                 rows = conn.execute(
-                    f"SELECT * FROM {table} WHERE {identity_column}=?{scope_sql} "
+                    f"SELECT * FROM {table} WHERE {identity_sql} "
                     "ORDER BY changed_at DESC, id DESC LIMIT ? OFFSET ?",
-                    (str(ap_uuid), *scope_params, max(1, int(limit)), max(0, int(offset))),
+                    (*identity_params, max(1, int(limit)), max(0, int(offset))),
                 ).fetchall()
             else:
+                recent_limit = "LIMIT 10" if normalized_kind in {"radio", "lldp"} else ""
                 rows = conn.execute(
-                    f"SELECT * FROM {table} WHERE site_id=? AND {identity_column}=? "
-                    "ORDER BY changed_at DESC, id DESC LIMIT ? OFFSET ?",
-                    (self.site_id, str(ap_uuid), max(1, int(limit)), max(0, int(offset))),
+                    f"WITH recent AS (SELECT * FROM {table} WHERE {identity_sql} "
+                    f"ORDER BY changed_at DESC, id DESC {recent_limit}) "
+                    "SELECT * FROM recent "
+                    "WHERE julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) >= julianday(?) "
+                    "AND julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) <= julianday(?) "
+                    "ORDER BY julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) DESC, id DESC "
+                    "LIMIT ? OFFSET ?",
+                    (*identity_params, start_time, end_time, max(1, int(limit)), max(0, int(offset))),
                 ).fetchall()
         mapped = [dict(row) for row in rows]
         if normalized_kind == "radio":
@@ -2555,6 +2571,9 @@ class AcRepository:
         history_kind: str,
         ap_uuid: str,
         ac_device_uuid: str | None = None,
+        *,
+        start_time: str | None = None,
+        end_time: str | None = None,
     ) -> int:
         normalized_kind = str(history_kind or "").strip().casefold()
         table, identity_column = {
@@ -2565,18 +2584,31 @@ class AcRepository:
         if not table:
             _fit_ap_history_table(history_kind)
             raise ValueError(f"不支持的 FIT-AP 历史类型：{history_kind}")
+        if (start_time is None) != (end_time is None):
+            raise ValueError("历史时间范围必须同时提供开始和结束时间")
         with self.database.connect_readonly() as conn:
             if normalized_kind == "lldp":
                 scope_sql = " AND ac_device_uuid=?" if str(ac_device_uuid or "").strip() else ""
                 scope_params = (str(ac_device_uuid),) if scope_sql else ()
+                identity_sql = f"{identity_column}=?{scope_sql}"
+                identity_params = (str(ap_uuid), *scope_params)
+            else:
+                identity_sql = f"site_id=? AND {identity_column}=?"
+                identity_params = (self.site_id, str(ap_uuid))
+            if start_time is None:
                 row = conn.execute(
-                    f"SELECT COUNT(*) AS total FROM {table} WHERE {identity_column}=?{scope_sql}",
-                    (str(ap_uuid), *scope_params),
+                    f"SELECT COUNT(*) AS total FROM {table} WHERE {identity_sql}",
+                    identity_params,
                 ).fetchone()
             else:
+                recent_limit = "LIMIT 10" if normalized_kind in {"radio", "lldp"} else ""
                 row = conn.execute(
-                    f"SELECT COUNT(*) AS total FROM {table} WHERE site_id=? AND {identity_column}=?",
-                    (self.site_id, str(ap_uuid)),
+                    f"WITH recent AS (SELECT * FROM {table} WHERE {identity_sql} "
+                    f"ORDER BY changed_at DESC, id DESC {recent_limit}) "
+                    "SELECT COUNT(*) AS total FROM recent "
+                    "WHERE julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) >= julianday(?) "
+                    "AND julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) <= julianday(?)",
+                    (*identity_params, start_time, end_time),
                 ).fetchone()
         total = int(row["total"] if row is not None else 0)
         return total if normalized_kind == "optical" else min(10, total)

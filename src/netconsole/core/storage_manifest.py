@@ -107,6 +107,41 @@ def prepare_storage_manifest(paths: PathResolver) -> StorageManifest:
     return opened
 
 
+def validate_storage_manifest_read_only(paths: PathResolver) -> StorageManifest:
+    """Validate a relocated business-data snapshot without writing to it.
+
+    A read-only snapshot may retain the manifest path of the installation from
+    which it was captured.  The normal startup path intentionally rejects that
+    mismatch and updates ``last_opened_at``; that is correct for an owned
+    persistent root, but unsafe for a forensic/playback snapshot.  This helper
+    therefore validates the manifest format and compatibility contract while
+    deliberately skipping both path rebinding and all writes.
+    """
+
+    _reject_legacy_layout(paths)
+    path = paths.storage_manifest_path
+    if not path.is_file():
+        raise StorageCompatibilityError("只读数据快照缺少 storage-manifest.json")
+    manifest = _load_manifest(path)
+    if manifest.format_version > STORAGE_MANIFEST_FORMAT_VERSION:
+        raise StorageCompatibilityError(
+            f"存储 manifest 格式 {manifest.format_version} 高于当前应用支持的 {STORAGE_MANIFEST_FORMAT_VERSION}"
+        )
+    if manifest.schema_version > CURRENT_STORAGE_SCHEMA_VERSION:
+        raise StorageCompatibilityError(
+            f"存储 schema {manifest.schema_version} 高于当前应用支持的 {CURRENT_STORAGE_SCHEMA_VERSION}"
+        )
+    if manifest.schema_version < CURRENT_STORAGE_SCHEMA_VERSION:
+        raise StorageMigrationConfirmationRequired(
+            "只读数据快照需要迁移，已拒绝修改原始数据。"
+        )
+    if _version_key(APP_VERSION) < _version_key(manifest.minimum_app_version):
+        raise StorageCompatibilityError(
+            f"当前应用版本 {APP_VERSION} 低于数据要求的最低版本 {manifest.minimum_app_version}"
+        )
+    return manifest
+
+
 def prepare_irreversible_storage_migration(
     paths: PathResolver,
     *,
@@ -247,5 +282,6 @@ __all__ = [
     "StorageMigrationConfirmationRequired",
     "prepare_irreversible_storage_migration",
     "prepare_storage_manifest",
+    "validate_storage_manifest_read_only",
     "record_storage_migration",
 ]

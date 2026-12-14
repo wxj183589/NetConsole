@@ -84,6 +84,20 @@ class SiteStorageError(RuntimeError):
         super().__init__(message)
 
 
+def _ephemeral_read_only_site_switch_enabled() -> bool:
+    """Return whether the process was explicitly launched for read-only replay."""
+
+    return (
+        os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
+        and os.environ.get("NETCONSOLE_SITE_DATA_MODE", "").strip().casefold()
+        == "read_only"
+        and os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold()
+        == "disabled"
+        and os.environ.get("NETCONSOLE_SITE_SWITCH_MODE", "").strip().casefold()
+        == "ephemeral_read_only"
+    )
+
+
 @dataclass(frozen=True)
 class SiteRecord:
     site_id: str
@@ -658,6 +672,28 @@ class SiteRegistryRepository:
             payload = b"{}"
         return hashlib.sha256(payload).hexdigest()
 
+    def read_only_revision(self) -> str:
+        """Return the Registry revision without discovery or persistence.
+
+        The ordinary ``revision`` method intentionally refreshes legacy site
+        discovery for the settings workflow.  A real-data playback process
+        must not use that compatibility path because even a harmless-looking
+        refresh may create or rewrite Registry state.
+        """
+
+        if _has_reparse_ancestor(self.path, stop=self.paths.data_root):
+            raise SiteStorageError(
+                "SITE_REGISTRY_INVALID",
+                "局点 Registry 路径不得经过符号链接或 Reparse Point",
+            )
+        try:
+            payload = self.path.read_bytes()
+        except OSError as exc:
+            raise SiteStorageError(
+                "SITE_REGISTRY_INVALID", "局点 Registry 无法读取"
+            ) from exc
+        return hashlib.sha256(payload).hexdigest()
+
     def get(self, site_id: str) -> SiteRecord:
         wanted = validate_site_id(site_id)
         for record in self.list():
@@ -933,6 +969,7 @@ class SiteApplicationService:
         self.manager = SiteManager(paths)
         self.task_service = task_service
         self._runtime_rebind_handler: Callable[[str], None] | None = None
+        self._ephemeral_active_site_id = ""
 
     def set_runtime_rebind_handler(
         self, handler: Callable[[str], None] | None
@@ -1057,8 +1094,17 @@ class SiteApplicationService:
 
     def list_sites(self) -> list[dict[str, object]]:
         active = self.active_site_id()
-        records = self.registry.refresh()
-        registry_revision = self.registry.revision()
+        read_only = _ephemeral_read_only_site_switch_enabled()
+        records = (
+            self.registry.persisted_records()
+            if read_only
+            else self.registry.refresh()
+        )
+        registry_revision = (
+            self.registry.read_only_revision()
+            if read_only
+            else self.registry.revision()
+        )
         from netconsole.services.site_lifecycle import SiteAuditService
 
         latest = SiteAuditService(self.paths).latest() or {}
@@ -1087,10 +1133,15 @@ class SiteApplicationService:
         """Return the active site and tray summaries without scanning site data."""
 
         active = self.active_site_id()
-        sites = self.registry.refresh()
+        read_only = _ephemeral_read_only_site_switch_enabled()
+        sites = self.registry.persisted_records() if read_only else self.registry.refresh()
         return {
             "active_site_id": active,
-            "registry_revision": self.registry.revision(),
+            "registry_revision": (
+                self.registry.read_only_revision()
+                if read_only
+                else self.registry.revision()
+            ),
             "sites": [
                 {
                     "site_id": item.site_id,
@@ -1182,6 +1233,23 @@ class SiteApplicationService:
         }
 
     def active_site_id(self) -> str:
+        if self._ephemeral_active_site_id:
+            return self._ephemeral_active_site_id
+        if _ephemeral_read_only_site_switch_enabled():
+            records = self.registry.persisted_records()
+            stable_reference = self.manager.get_current_site_id()
+            for record in records:
+                if record.site_id == stable_reference:
+                    return record.site_id
+            selected = self.manager.get_current_site()
+            for record in records:
+                if record.root_path.name.casefold() == selected.casefold():
+                    return record.site_id
+            if records:
+                raise SiteStorageError(
+                    "SITE_NOT_FOUND", "只读数据根没有有效的当前局点"
+                )
+            return selected
         stable_reference = self.manager.get_current_site_id()
         if stable_reference:
             try:
@@ -1200,6 +1268,12 @@ class SiteApplicationService:
         return self.get_site(self.active_site_id())
 
     def active_site_directory_name(self) -> str:
+        if _ephemeral_read_only_site_switch_enabled():
+            wanted = self.active_site_id()
+            for record in self.registry.persisted_records():
+                if record.site_id == wanted:
+                    return record.root_path.name
+            raise SiteStorageError("SITE_NOT_FOUND", "局点不存在")
         return self.registry.directory_name(self.active_site_id())
 
     def update_site_info(
@@ -1397,9 +1471,78 @@ class SiteApplicationService:
                     "SITE_SWITCH_BLOCKED", "局点切换失败，已恢复原局点"
                 ) from exc
 
+    def switch_site_read_only(self, site_id: str) -> dict[str, object]:
+        """Switch only the in-process SiteContext for real-data playback.
+
+        This path is intentionally separate from ``switch_site``.  It never
+        calls ``SiteManager.switch_site`` (which initializes a site database
+        and persists the current-site pointer), never acquires the write
+        storage lock, and only accepts records already present in Registry.
+        """
+
+        if not _ephemeral_read_only_site_switch_enabled():
+            raise SiteStorageError(
+                "SITE_SWITCH_READ_ONLY_DISABLED",
+                "只读局点切换仅允许显式真实数据回放模式",
+            )
+        wanted = validate_site_id(site_id)
+        records = self.registry.persisted_records()
+        record = next((item for item in records if item.site_id == wanted), None)
+        if record is None:
+            raise SiteStorageError("SITE_NOT_FOUND", "局点不存在")
+        if not record.root_path.is_dir() or _has_reparse_ancestor(
+            record.root_path, stop=self.paths.data_root
+        ):
+            raise SiteStorageError(
+                "SITE_REGISTRY_INVALID", "只读局点目录不存在或包含 Reparse Point"
+            )
+        previous = self.active_site_id()
+        if wanted == previous:
+            raise SiteStorageError("SITE_ALREADY_ACTIVE", "目标局点已经是当前局点")
+        self._ephemeral_active_site_id = wanted
+        try:
+            if self._runtime_rebind_handler is not None:
+                self._runtime_rebind_handler(record.root_path.name)
+        except Exception as exc:
+            self._ephemeral_active_site_id = previous
+            app_logger.log_error(
+                "SITE_SWITCH_READ_ONLY_FAILED",
+                f"previous_site_id={previous} target_site_id={wanted} "
+                f"error_type={exc.__class__.__name__}",
+            )
+            raise SiteStorageError(
+                "SITE_SWITCH_BLOCKED", "只读局点运行时切换失败，已恢复原局点"
+            ) from exc
+        switch_revision = uuid.uuid4().hex
+        return {
+            **record.to_public(include_path=False),
+            "site_name": record.display_name,
+            "site_root": str(record.root_path),
+            "active": True,
+            "previous_site_id": previous,
+            "registry_revision": self.registry.read_only_revision(),
+            "switch_revision": switch_revision,
+            "revision": switch_revision,
+            "runtime_revision": uuid.uuid4().hex,
+            "restart_required": False,
+            "read_only": True,
+        }
+
     def preflight_site_switch(self, site_id: str) -> dict[str, object]:
         site_id = validate_site_id(site_id)
-        record = self.registry.get(site_id)
+        if _ephemeral_read_only_site_switch_enabled():
+            record = next(
+                (
+                    item
+                    for item in self.registry.persisted_records()
+                    if item.site_id == site_id
+                ),
+                None,
+            )
+            if record is None:
+                raise SiteStorageError("SITE_NOT_FOUND", "局点不存在")
+        else:
+            record = self.registry.get(site_id)
         previous = self.active_site_id()
         if site_id == previous:
             raise SiteStorageError("SITE_ALREADY_ACTIVE", "目标局点已经是当前局点")
@@ -1408,7 +1551,11 @@ class SiteApplicationService:
             "ready": True,
             "target_site_id": record.site_id,
             "previous_site_id": previous,
-            "registry_revision": self.registry.revision(),
+            "registry_revision": (
+                self.registry.read_only_revision()
+                if _ephemeral_read_only_site_switch_enabled()
+                else self.registry.revision()
+            ),
         }
 
     def migrate_site(

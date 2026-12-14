@@ -22,6 +22,7 @@ TRAFFIC_SCHEMA_VERSION = 1
 _V1_OBJECTS = {
     "traffic_schema_meta", "traffic_runs", "traffic_agent_tasks", "traffic_ping_samples",
     "idx_traffic_runs_status_updated", "idx_traffic_runs_agent_sync", "idx_traffic_runs_correlation",
+    "idx_traffic_runs_page",
     "idx_traffic_agent_tasks_recovery", "idx_traffic_ping_run_time",
 }
 
@@ -591,6 +592,7 @@ _SCHEMA_V1 = (
     "CREATE INDEX IF NOT EXISTS idx_traffic_runs_status_updated ON traffic_runs(status, updated_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_traffic_runs_agent_sync ON traffic_runs(agent_id, sync_state, updated_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_traffic_runs_correlation ON traffic_runs(correlation_id) WHERE correlation_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_traffic_runs_page ON traffic_runs(updated_at DESC, created_at DESC, traffic_run_id DESC)",
     """
     CREATE TABLE IF NOT EXISTS traffic_agent_tasks (
         traffic_run_id TEXT PRIMARY KEY,

@@ -13,6 +13,7 @@ from netconsole.core.storage_manifest import (
     StorageCompatibilityError,
     StorageMigrationConfirmationRequired,
     prepare_storage_manifest,
+    validate_storage_manifest_read_only,
 )
 from netconsole.core.version import APP_VERSION
 
@@ -106,6 +107,30 @@ def test_storage_manifest_is_created_and_updated_without_schema_migration(tmp_pa
     assert persisted["format_version"] == 1
     assert persisted["data_root"] == str(paths.data_root)
     assert persisted["installation_id"]
+
+
+def test_read_only_storage_manifest_accepts_relocated_snapshot_without_writing(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    paths.config_dir.mkdir(parents=True)
+    original = {
+        "format_version": 1,
+        "data_root": r"D:\\NetConsoleData",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "last_opened_at": "2026-01-02T00:00:00+00:00",
+        "installation_id": "snapshot-installation",
+        "schema_version": CURRENT_STORAGE_SCHEMA_VERSION,
+        "minimum_app_version": APP_VERSION,
+        "last_opened_app_version": APP_VERSION,
+        "last_migration_time": "",
+        "migration_id": "",
+    }
+    paths.storage_manifest_path.write_text(json.dumps(original), encoding="utf-8")
+    before = paths.storage_manifest_path.read_bytes()
+
+    manifest = validate_storage_manifest_read_only(paths)
+
+    assert manifest.data_root == original["data_root"]
+    assert paths.storage_manifest_path.read_bytes() == before
 
 
 def test_storage_manifest_rejects_newer_schema_and_older_app(tmp_path: Path) -> None:
