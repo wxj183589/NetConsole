@@ -165,8 +165,14 @@ def metrics(
     bucket_seconds: int = Query(default=1, ge=1, le=86_400),
 ) -> ApiResponse[list[OnlineMrMetricSeriesDTO]]:
     try:
+        site_id = _facade(request).current_site_id()
+        synthetic_source = getattr(request.app.state, "online_mr_synthetic_test_source", None)
+        if synthetic_source is not None:
+            failure_status = synthetic_source.before_metric_query(session_id, site_id=site_id)
+            if failure_status is not None:
+                raise HTTPException(status_code=failure_status, detail="synthetic Online MR metric failure")
         data = _rail_service(request).query_metrics(
-            _facade(request).current_site_id(),
+            site_id,
             session_id,
             [value.strip() for value in metric_types.split(",") if value.strip()],
             start_time=start_time,

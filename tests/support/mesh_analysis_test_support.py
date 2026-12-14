@@ -23,9 +23,10 @@ class EmptyOnlineQuery:
         return []
 
 
-def create_mesh_analysis_fixture(tmp_path: Path) -> tuple[PathResolver, str, Path, Path, Path]:
+def create_mesh_analysis_fixture(
+    tmp_path: Path, *, site: str = "demo"
+) -> tuple[PathResolver, str, Path, Path, Path]:
     paths = PathResolver(app_root=tmp_path, data_root=tmp_path)
-    site = "demo"
     Database(paths.site_db_path(site)).initialize()
     mr_id = "12345678-1234-1234-1234-123456789abc"
     mr_name = "列车01-MR-CT"

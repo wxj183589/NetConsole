@@ -49,6 +49,7 @@ from netconsole.core.database import Database
 from netconsole.core.build_metadata import current_build_metadata
 from netconsole.services.field_diagnostic_bundle import safe_runtime_health
 from netconsole.core.paths import PathResolver
+from netconsole.services.ac.mesh_link_archive_reader import AcMeshLinkArchiveReader
 from netconsole.core.performance_profiling import (
     begin_request_profile,
     end_request_profile,
@@ -57,6 +58,7 @@ from netconsole.core.feature_flags import FeatureGate
 from netconsole.core.resources import package_resource_path
 from netconsole.core.runtime_environment import (
     data_environment,
+    desktop_storage_mode,
     is_packaged_runtime,
     prepare_startup_environment,
 )
@@ -66,6 +68,7 @@ from netconsole.core.runtime_profile import (
     read_host_environment_profile,
     read_runtime_performance_mode,
 )
+from netconsole.core.startup_detailed_profile import startup_profile
 from netconsole.services.site_manager import SiteManager
 from netconsole.core.version import APP_NAME, APP_VERSION
 from netconsole.infrastructure.desktop import LocalDesktopAdapter, UnavailableDesktopAdapter
@@ -117,6 +120,9 @@ from netconsole.services.rail_transit.import_preview_service import RailTransitI
 from netconsole.services.rail_transit.station_source_discovery_service import StationSourceDiscoveryService
 from netconsole.services.rail_transit.station_template_service import StationTemplateService
 from netconsole.services.rail_transit.mesh_analysis_query_service import MeshAnalysisQueryService
+from netconsole.services.rail_transit.legacy_mesh_v1_application_service import (
+    LegacyMeshV1ApplicationService,
+)
 from netconsole.services.rail_transit.train_communication_query_service import TrainCommunicationQueryService
 from netconsole.services.rail_transit.trackside_ap_business_query_service import TracksideApBusinessQueryService
 from netconsole.services.rail_transit.trackside_ap_issues import TracksideIssueService
@@ -470,7 +476,8 @@ def create_app(
         raise RuntimeError(f"DATABASE_STARTUP_RECOVERY_BLOCKED: {codes}")
     _emit_startup_stage(startup_stage, "upgrade_recovery_complete")
     _emit_startup_stage(startup_stage, "active_site_resolving")
-    site_name = _current_site_name(paths, startup_stage=startup_stage)
+    with startup_profile().stage("backend.active_site_resolve"):
+        site_name = _current_site_name(paths, startup_stage=startup_stage)
     _emit_startup_stage(startup_stage, "active_site_resolved")
     _emit_startup_stage(startup_stage, "application_services_initializing")
     defer_runtime_start = bool(runtime_mode is RuntimeMode.DESKTOP and desktop_session_token)
@@ -547,9 +554,23 @@ def create_app(
     )
     ac_management_query_service = AcManagementQueryService(paths)
     online_mr_query_service = OnlineMrQueryService(paths)
+    synthetic_online_mr_source = None
+    if (
+        (
+            runtime_mode is RuntimeMode.TEST
+            or os.environ.get("NETCONSOLE_RUNTIME_MODE", "").strip().casefold() == RuntimeMode.TEST.value
+        )
+        and desktop_storage_mode() == "isolated_test"
+        and os.environ.get("NETCONSOLE_ENABLE_ONLINE_MR_SYNTHETIC") == "1"
+    ):
+        from netconsole.services.online_mr.synthetic_test_source import SyntheticOnlineMrTestSource
+
+        synthetic_online_mr_source = SyntheticOnlineMrTestSource(paths)
     rail_transit_base_data_query_service = RailTransitBaseDataQueryService(paths)
     device_compatibility_service = DeviceCompatibilityService(paths)
-    device_detail_gateway = DeviceDetailRepository(paths)
+    device_detail_gateway = DeviceDetailRepository(
+        paths, site_resolver=site_application_service.active_site_directory_name
+    )
     device_operation_service = DeviceOperationService(
         paths,
         device_detail_gateway,
@@ -627,15 +648,16 @@ def create_app(
     ]:
         """为一个明确局点构造完整的 Ground 运行时组合根。"""
 
-        repository = GroundUnattendedRepository(
-            paths.ground_unattended_db_path(target_site_name),
-            site_id=target_site_name,
-            read_only=(
-                collection_disabled
-                and os.environ.get("NETCONSOLE_SITE_DATA_MODE", "").strip().casefold() == "read_only"
-                and paths.ground_unattended_db_path(target_site_name).is_file()
-            ),
-        )
+        with startup_profile().stage("ground.repository_initialize"):
+            repository = GroundUnattendedRepository(
+                paths.ground_unattended_db_path(target_site_name),
+                site_id=target_site_name,
+                read_only=(
+                    collection_disabled
+                    and os.environ.get("NETCONSOLE_SITE_DATA_MODE", "").strip().casefold() == "read_only"
+                    and paths.ground_unattended_db_path(target_site_name).is_file()
+                ),
+            )
         ap_identity_query = ApIdentityQueryService(
             Database(paths.site_db_path(target_site_name))
         )
@@ -650,34 +672,36 @@ def create_app(
                     paths,
                 )
             )
-            supervisor = GroundUnattendedSupervisor(
-                paths,
-                site_id=target_site_name,
-                repository=repository,
-                base_query=app.state.rail_transit_base_data_query_service,
-                mesh_query=app.state.ac_mesh_link_query_service,
-                vehicle_query=app.state.vehicle_mr_online_query_service,
-                ac_refresh_service=ac_mesh_link_refresh_service,
-                ac_resident_service=ac_mesh_link_resident_service,
-                ac_basic_service=ac_basic_service,
-                online_mr_application_service=online_mr_application_service,
-                online_mr_query_service=online_mr_query_service,
-                network_service=app.state.system_network_application_service,
-                ap_identity_query_service=ap_identity_query,
-                task_service=task_service,
-            )
-            application_service = GroundUnattendedApplicationService(
-                paths,
-                site_id=target_site_name,
-                repository=repository,
-                supervisor=supervisor,
-                base_query=app.state.rail_transit_base_data_query_service,
-                desktop_action_service=desktop_action_service,
-                network_service=app.state.system_network_application_service,
-                process_adapter=web_process_adapter,
-                ap_identity_query_service=ap_identity_query,
-                task_service=task_service,
-            )
+            with startup_profile().stage("ground.supervisor_initialize"):
+                supervisor = GroundUnattendedSupervisor(
+                    paths,
+                    site_id=target_site_name,
+                    repository=repository,
+                    base_query=app.state.rail_transit_base_data_query_service,
+                    mesh_query=app.state.ac_mesh_link_query_service,
+                    vehicle_query=app.state.vehicle_mr_online_query_service,
+                    ac_refresh_service=ac_mesh_link_refresh_service,
+                    ac_resident_service=ac_mesh_link_resident_service,
+                    ac_basic_service=ac_basic_service,
+                    online_mr_application_service=online_mr_application_service,
+                    online_mr_query_service=online_mr_query_service,
+                    network_service=app.state.system_network_application_service,
+                    ap_identity_query_service=ap_identity_query,
+                    task_service=task_service,
+                )
+            with startup_profile().stage("ground.application_service_initialize"):
+                application_service = GroundUnattendedApplicationService(
+                    paths,
+                    site_id=target_site_name,
+                    repository=repository,
+                    supervisor=supervisor,
+                    base_query=app.state.rail_transit_base_data_query_service,
+                    desktop_action_service=desktop_action_service,
+                    network_service=app.state.system_network_application_service,
+                    process_adapter=web_process_adapter,
+                    ap_identity_query_service=ap_identity_query,
+                    task_service=task_service,
+                )
             return repository, supervisor, application_service
         except Exception:
             if supervisor is not None:
@@ -1240,6 +1264,10 @@ def create_app(
     app.state.system_network_application_service = SystemNetworkApplicationService()
     app.state.ac_management_query_service = ac_management_query_service
     app.state.ac_mesh_link_query_service = AcMeshLinkQueryService(paths)
+    app.state.ac_mesh_link_archive_reader = AcMeshLinkArchiveReader(
+        paths,
+        site_id=app.state.ac_mesh_link_query_service.current_site_id(),
+    )
     app.state.ac_mesh_link_refresh_service = ac_mesh_link_refresh_service
     app.state.job_center_query_service = JobCenterQueryService(
         paths,
@@ -1285,7 +1313,9 @@ def create_app(
         paths,
         app.state.online_mr_query_service,
         app.state.online_mr_web_control_service,
+        synthetic_session_source=synthetic_online_mr_source,
     )
+    app.state.online_mr_synthetic_test_source = synthetic_online_mr_source
     app.state.vehicle_mr_online_query_service = VehicleMrOnlineQueryService(
         paths,
         mesh_query=app.state.ac_mesh_link_query_service,
@@ -1305,6 +1335,7 @@ def create_app(
         paths,
         base_query=app.state.rail_transit_base_data_query_service,
     )
+    app.state.legacy_mesh_v1_application_service = LegacyMeshV1ApplicationService(paths)
     app.state.wireless_dashboard_query_service = WirelessDashboardQueryService(
         paths,
         base_query=app.state.rail_transit_base_data_query_service,
@@ -1615,6 +1646,10 @@ def create_app(
     _emit_startup_stage(startup_stage, "routers_registering")
     app.include_router(api_router)
     app.include_router(ws_router)
+    if synthetic_online_mr_source is not None:
+        from netconsole.backend.api.online_mr_synthetic_test_router import router as synthetic_online_mr_router
+
+        app.include_router(synthetic_online_mr_router, prefix="/api")
     _emit_startup_stage(startup_stage, "routers_registered")
     if development_api_enabled:
         if runtime_mode is not RuntimeMode.DESKTOP or not desktop_session_token:
@@ -2427,6 +2462,13 @@ def _paths_are_production(paths: PathResolver) -> bool:
     return bool(environment is not None and environment.is_production)
 
 
+def _is_read_only_snapshot() -> bool:
+    return (
+        os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
+        and os.environ.get("NETCONSOLE_SITE_DATA_MODE", "").strip().casefold() == "read_only"
+    )
+
+
 def _current_site_name(
     paths: PathResolver,
     *,
@@ -2434,6 +2476,28 @@ def _current_site_name(
 ) -> str:
     environment = getattr(paths, "data_environment", None)
     registry = SiteRegistryRepository(paths)
+    if _is_read_only_snapshot():
+        preferred = str(os.environ.get("NETCONSOLE_ACTIVE_SITE_ID") or "").strip()
+        if preferred:
+            try:
+                selected = registry.resolve_directory_name(preferred)
+            except SiteStorageError:
+                selected = ""
+            if selected and paths.site_dir(selected).is_dir():
+                _initialize_active_site_database(
+                    paths,
+                    selected,
+                    read_only_snapshot=True,
+                )
+                return selected
+        startup_context = _production_startup_site(paths, preferred or None)
+        _initialize_active_site_database(
+            paths,
+            startup_context.site_name,
+            production_context=startup_context,
+            read_only_snapshot=True,
+        )
+        return startup_context.site_name
     persisted_development = (
         getattr(environment, "mode", None) is DataEnvironmentMode.DEVELOPMENT
         and (registry.path.exists() or _startup_path_is_link_or_reparse(registry.path))
@@ -2491,8 +2555,10 @@ def _initialize_active_site_database(
     production_site_id: str | None = None,
     production_context: _ProductionStartupContext | None = None,
     startup_stage: Callable[[str], None] | None = None,
+    read_only_snapshot: bool = False,
 ) -> None:
-    production = _paths_are_production(paths)
+    snapshot_mode = read_only_snapshot or _is_read_only_snapshot()
+    production = _paths_are_production(paths) and not snapshot_mode
     database_path = paths.site_db_path(site_name)
     if production:
         if production_context is None:
@@ -2520,42 +2586,56 @@ def _initialize_active_site_database(
             )
         raise RuntimeError("当前局点设备数据库不存在，Backend 未启动")
     _emit_startup_stage(startup_stage, "active_site_database_initializing")
-    if production:
-        try:
-            database.initialize(startup_policy="production_safe")
-        except Exception as exc:
-            if isinstance(exc, ActiveSiteStartupError):
-                raise
-            _raise_active_site_startup_error(
-                paths,
-                "ACTIVE_SITE_DATABASE_UNAVAILABLE",
-                f"当前局点数据库不满足安全启动条件：{site_id}",
-                cause=exc,
-            )
-        if production_context is not None:
-            expected_database_path = paths.site_db_path(site_name).resolve()
-            if expected_database_path != production_context.database_path.resolve():
+    if read_only_snapshot:
+        with startup_profile().stage(
+            "devices.database_read_only_open",
+            startup_policy="read_only_snapshot",
+        ):
+            with database.connect_readonly() as connection:
+                connection.execute("SELECT 1").fetchone()
+        _emit_startup_stage(startup_stage, "active_site_database_ready")
+        return
+    with startup_profile().stage(
+        "devices.database_initialize",
+        startup_policy="production_safe" if production else "default",
+    ):
+        if production:
+            try:
+                database.initialize(startup_policy="production_safe")
+            except Exception as exc:
+                if isinstance(exc, ActiveSiteStartupError):
+                    raise
                 _raise_active_site_startup_error(
                     paths,
-                    "ACTIVE_SITE_CONTEXT_CHANGED",
-                    "数据库初始化前后目标局点身份或路径发生变化",
-                    diagnostics=list(production_context.diagnostics),
+                    "ACTIVE_SITE_DATABASE_UNAVAILABLE",
+                    f"当前局点数据库不满足安全启动条件：{site_id}",
+                    cause=exc,
                 )
-    else:
-        database.initialize()
+            if production_context is not None:
+                expected_database_path = paths.site_db_path(site_name).resolve()
+                if expected_database_path != production_context.database_path.resolve():
+                    _raise_active_site_startup_error(
+                        paths,
+                        "ACTIVE_SITE_CONTEXT_CHANGED",
+                        "数据库初始化前后目标局点身份或路径发生变化",
+                        diagnostics=list(production_context.diagnostics),
+                    )
+        else:
+            database.initialize()
     _emit_startup_stage(startup_stage, "active_site_database_ready")
     _recover_orphaned_collect_runs(database, site_name)
     # Database.initialize() may normalize legacy rows and advance the source
     # revision; refresh the read-only identity index before API consumers use it.
     _emit_startup_stage(startup_stage, "ap_identity_index_initializing")
     identity_service = ApIdentityQueryService(database)
-    if production:
-        identity_service.ensure_index(
-            "backend_startup",
-            automatic_safe_only=True,
-        )
-    else:
-        identity_service.ensure_index("backend_startup")
+    with startup_profile().stage("devices.ap_identity_index"):
+        if production:
+            identity_service.ensure_index(
+                "backend_startup",
+                automatic_safe_only=True,
+            )
+        else:
+            identity_service.ensure_index("backend_startup")
     _emit_startup_stage(startup_stage, "ap_identity_index_ready")
 
 

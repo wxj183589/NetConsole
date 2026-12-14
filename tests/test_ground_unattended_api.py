@@ -1116,15 +1116,68 @@ def test_ground_unattended_empty_pages_are_stable(tmp_path) -> None:
         assert operation.json() is None
 
 
-def test_syslog_records_http_api_accepts_multi_value_mr_role_filter(
+@pytest.mark.parametrize(
+    ("endpoint", "method"),
+    [
+        ("quick-ping/shared-run", "quick_ping_status"),
+        ("quick-ping/shared-run/samples", "quick_ping_samples"),
+        ("ping-samples", "ping_samples"),
+        ("syslog-records", "syslog_records"),
+    ],
+)
+def test_ground_history_rejects_a_stale_site_before_reading(
+    tmp_path, monkeypatch, endpoint, method
+) -> None:
+    paths = PathResolver(tmp_path / "app", tmp_path / "data")
+    with TestClient(create_app(paths=paths)) as client:
+        service = client.app.state.ground_unattended_application_service
+
+        def unexpected_read(*args, **kwargs):
+            pytest.fail("a request from another site must not query Ground history")
+
+        monkeypatch.setattr(service, method, unexpected_read)
+        response = client.get(
+            f"/api/rail-transit/ground-unattended/{endpoint}",
+            params={"expected_site_id": "different-site"},
+        )
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "GROUND_SITE_CHANGED"
+
+
+def test_syslog_records_filter_roles_and_isolate_reused_ids_after_site_switch(
     tmp_path: Path,
 ) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
     app = create_app(paths=paths)
-    repository = app.state.ground_unattended_repository
     run_id = "run-syslog-mr-role-filter"
     run_date = "2026-07-29"
     start_time = f"{run_date}T09:00:00+08:00"
+    endpoint = "/api/rail-transit/ground-unattended/syslog-records"
+    params = {"run_id": run_id, "start_time": start_time, "page_size": 1}
+
+    with TestClient(app) as client:
+        site_service = app.state.site_application_service
+        _write_syslog_roles(paths, app.state.ground_unattended_repository, "demo", run_id, run_date, start_time)
+        response = client.get(endpoint, params={**params, "expected_site_id": "demo", "mr_role": ["CT", "CW"]})
+        assert response.status_code == 200
+        assert response.json()["total"] == 2
+        second = client.get(endpoint, params={**params, "expected_site_id": "demo", "page": 2})
+        assert second.status_code == 200
+        assert {response.json()["items"][0]["mr_role"], second.json()["items"][0]["mr_role"]} == {"CT", "CW"}
+
+        site_service.create_site("site-b", "History V2 Site B")
+        site_service.switch_site("site-b")
+        _write_syslog_roles(paths, app.state.ground_unattended_repository, "site-b", run_id, run_date, start_time)
+        response = client.get(endpoint, params={**params, "expected_site_id": "demo"})
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "GROUND_SITE_CHANGED"
+        current = client.get(endpoint, params={**params, "expected_site_id": "site-b", "mr_id": "mr-ct"})
+        assert current.status_code == 200
+        assert current.json()["total"] == 1
+        assert current.json()["items"][0]["raw_text"] == "WMESH LINKUP site-b"
+
+
+def _write_syslog_roles(paths, repository, site, run_id, run_date, start_time) -> None:
     repository.create_or_get_run(
         run_id=run_id,
         run_date=run_date,
@@ -1139,7 +1192,7 @@ def test_syslog_records_http_api_accepts_multi_value_mr_role_filter(
     )
     for role in ("CT", "CW"):
         raw_path = (
-            paths.ground_unattended_active_dir("demo", run_date)
+            paths.ground_unattended_active_dir(site, run_date)
             / "syslog"
             / f"{role.lower()}.ndjson"
         )
@@ -1155,7 +1208,7 @@ def test_syslog_records_http_api_accepts_multi_value_mr_role_filter(
             "mr_name": f"Train 01 MR {role}",
             "mr_role": role,
             "event_type": "MESH_LINKUP",
-            "raw_text": "WMESH LINKUP",
+            "raw_text": f"WMESH LINKUP {site}",
         }
         raw_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
         repository.upsert_raw_file(
@@ -1176,25 +1229,6 @@ def test_syslog_records_http_api_accepts_multi_value_mr_role_filter(
                 "archive_status": "PENDING",
             }
         )
-
-    with TestClient(app) as client:
-        response = client.get(
-            "/api/rail-transit/ground-unattended/syslog-records",
-            params=[
-                ("run_id", run_id),
-                ("mr_role", "CT"),
-                ("mr_role", "CW"),
-                ("page", "1"),
-                ("page_size", "1"),
-            ],
-        )
-
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["total"] == 2
-    assert len(payload["items"]) == 1
-    assert payload["items"][0]["mr_role"] in {"CT", "CW"}
-
 
 def test_syslog_unexpected_failure_returns_request_id_and_keeps_backend_alive(
     tmp_path, monkeypatch

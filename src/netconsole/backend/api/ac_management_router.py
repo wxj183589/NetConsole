@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
 
 from netconsole.backend.api.error_mapping import map_api_errors
 from netconsole.backend.api.feature_access import require_feature
+from netconsole.backend.api.site_scope import same_site_reference
 from netconsole.services.ac.controller_deployments import ControllerDeployments, DeploymentConflict, DeploymentCorrupt
 from netconsole.models.api.ac_management import (
     AcApDetailDTO,
@@ -73,7 +76,7 @@ def _web_site_id(request: Request) -> str:
 @router.get("/controllers", dependencies=[Depends(require_feature("module.ac"))])
 def controllers(request: Request, expected_site: str | None = None) -> list[AcControllerDTO]:
     site = _site_id(request)
-    if expected_site is not None and expected_site != site:
+    if expected_site is not None and not same_site_reference(request.app.state.paths, expected_site, site):
         raise HTTPException(status_code=409, detail={"code": "AC_SITE_CHANGED"})
     return _query(lambda: _service(request).list_controllers(site))
 
@@ -112,7 +115,7 @@ def save_deployments(body: AcDeploymentsDTO, request: Request) -> AcDeploymentsD
 )
 def operation_summary(request: Request, expected_site: str | None = None) -> AcOperationSummaryDTO:
     site = _site_id(request)
-    if expected_site is not None and expected_site != site:
+    if expected_site is not None and not same_site_reference(request.app.state.paths, expected_site, site):
         raise HTTPException(status_code=409, detail={"code": "AC_SITE_CHANGED"})
     return _query(lambda: _service(request).get_operation_summary(site))
 
@@ -133,6 +136,7 @@ def summary(request: Request) -> AcManagementSummaryDTO:
 )
 def list_aps(
     request: Request,
+    expected_site_id: str | None = None,
     ac_id: str = Query(default="", max_length=100),
     ap_group: str = Query(default="", max_length=200),
     ap_group_model: str = Query(default="", max_length=100),
@@ -155,9 +159,14 @@ def list_aps(
     sort_by: str = Query(default="topology", max_length=30),
     sort_order: str = Query(default="asc", pattern="^(asc|desc)$"),
 ) -> AcApPageDTO:
+    site_id = _site_id(request)
+    if expected_site_id is not None and not same_site_reference(
+        request.app.state.paths, expected_site_id, site_id
+    ):
+        raise HTTPException(status_code=409, detail={"code": "AC_AP_SITE_CHANGED"})
     return _query(
         lambda: _service(request).list_aps(
-            _site_id(request),
+            site_id,
             ac_id=ac_id,
             ap_group=ap_group,
             ap_group_model=ap_group_model,
@@ -238,14 +247,24 @@ def ap_history(
     history_kind: str,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=200),
+    expected_site_id: str | None = None,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
 ) -> AcApHistoryPageDTO:
+    site_id = _site_id(request)
+    if expected_site_id is not None and not same_site_reference(
+        request.app.state.paths, expected_site_id, site_id
+    ):
+        raise HTTPException(status_code=409, detail={"code": "AC_HISTORY_SITE_CHANGED"})
     result = _query(
         lambda: _service(request).get_ap_history(
-            _site_id(request),
+            site_id,
             ap_id,
             history_kind,
             page=page,
             page_size=page_size,
+            start_time=start_time,
+            end_time=end_time,
         )
     )
     return _required(result, "AP 不存在")

@@ -198,9 +198,8 @@ class JobCenterQueryService:
 
     def current_site_id(self, default: str = "demo") -> str:
         try:
-            payload = json.loads(self.paths.app_config_path.read_text(encoding="utf-8"))
-            site_id = str(payload.get("current_site") or default) if isinstance(payload, dict) else default
-            return SiteManager(self.paths).validate_site_name(site_id)
+            manager = SiteManager(self.paths)
+            return manager.validate_site_name(manager.get_current_site() or default)
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return default
 

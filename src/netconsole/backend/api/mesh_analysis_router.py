@@ -80,6 +80,16 @@ from netconsole.services.rail_transit.mesh_analysis_query_service import (
     MeshAnalysisQueryService,
     MeshAnalysisTimeRangeError,
 )
+from netconsole.models.api.mesh_legacy import (
+    LegacyMeshV1ReplayPageDTO,
+    LegacyMeshV1SessionPageDTO,
+    LegacyMeshV1SummaryDTO,
+)
+from netconsole.services.rail_transit.legacy_mesh_v1_application_service import (
+    LegacyMeshV1ApplicationService,
+    LegacyMeshV1QueryCancelled,
+    LegacyMeshV1QueryError,
+)
 from netconsole.services.rail_transit.mesh_ap_coverage_audit_service import (
     MeshApCoverageAuditError,
 )
@@ -94,6 +104,13 @@ T = TypeVar("T")
 
 def _service(request: Request) -> MeshAnalysisQueryService:
     return request.app.state.mesh_analysis_query_service
+
+
+def _legacy_v1_service(request: Request) -> LegacyMeshV1ApplicationService:
+    service = getattr(request.app.state, "legacy_mesh_v1_application_service", None)
+    if service is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="旧 MESH v1 服务未接线")
+    return service
 
 
 def _rail_service(request: Request) -> RailTransitWebApplicationService:
@@ -666,6 +683,96 @@ def overview(
             ),
         )
     )
+
+
+@router.get("/legacy-v1/summary", response_model=LegacyMeshV1SummaryDTO)
+def legacy_v1_summary(request: Request) -> LegacyMeshV1SummaryDTO:
+    try:
+        return _legacy_v1_service(request).summary(_current_site_id(request))
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@router.get("/legacy-v1/sessions", response_model=LegacyMeshV1SessionPageDTO)
+async def legacy_v1_sessions(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    start_time: str = Query(default="", max_length=64),
+    end_time: str = Query(default="", max_length=64),
+    query: str = Query(default="", max_length=200),
+) -> LegacyMeshV1SessionPageDTO | Response:
+    cancel = Event()
+
+    async def watch_disconnect() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+        cancel.set()
+
+    watcher = asyncio.create_task(watch_disconnect())
+    try:
+        service = _legacy_v1_service(request)
+        site_id = _current_site_id(request)
+        return await run_in_threadpool(
+            lambda: service.list_sessions(
+                site_id,
+                page=page,
+                page_size=page_size,
+                start_time=start_time,
+                end_time=end_time,
+                query=query,
+                should_cancel=cancel.is_set,
+            )
+        )
+    except LegacyMeshV1QueryCancelled:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    except LegacyMeshV1QueryError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    finally:
+        cancel.set()
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+
+
+@router.get("/legacy-v1/sessions/{session_ref}/replay", response_model=LegacyMeshV1ReplayPageDTO)
+async def legacy_v1_replay(
+    request: Request,
+    session_ref: str,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=100, ge=1, le=500),
+    start_time: str = Query(default="", max_length=64),
+    end_time: str = Query(default="", max_length=64),
+) -> LegacyMeshV1ReplayPageDTO | Response:
+    cancel = Event()
+
+    async def watch_disconnect() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+        cancel.set()
+
+    watcher = asyncio.create_task(watch_disconnect())
+    try:
+        service = _legacy_v1_service(request)
+        site_id = _current_site_id(request)
+        return await run_in_threadpool(
+            lambda: service.replay(
+                site_id,
+                session_ref,
+                page=page,
+                page_size=page_size,
+                start_time=start_time,
+                end_time=end_time,
+                should_cancel=cancel.is_set,
+            )
+        )
+    except LegacyMeshV1QueryCancelled:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    except LegacyMeshV1QueryError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    finally:
+        cancel.set()
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
 
 
 @router.get("/sessions/{session_id}", response_model=MeshAnalysisSessionDetailDTO)

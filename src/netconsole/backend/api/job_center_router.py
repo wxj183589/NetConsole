@@ -16,6 +16,7 @@ from netconsole.application.system_maintenance import (
     SYSTEM_MAINTENANCE_WEB_OWNER,
 )
 from netconsole.backend.api.error_mapping import map_api_errors
+from netconsole.backend.api.site_scope import same_site_reference
 from netconsole.models.api.job_center import (
     JobCenterAcknowledgeRequest,
     JobCenterAcknowledgeResultDTO,
@@ -75,7 +76,7 @@ def _site_id(request: Request) -> str:
 
 def _query_site(request: Request, expected_site: str | None) -> str:
     site_id = _site_id(request)
-    if expected_site is not None and expected_site != site_id:
+    if expected_site is not None and not same_site_reference(_service(request).paths, expected_site, site_id):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="当前局点已切换")
     return site_id
 
@@ -174,7 +175,7 @@ def cleanup_tasks(
     payload: JobCenterCleanupRequest,
 ) -> JobCenterCleanupResultDTO:
     site_id = _site_id(request)
-    if payload.site_id and payload.site_id != site_id:
+    if payload.site_id and not same_site_reference(_service(request).paths, payload.site_id, site_id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="任务清理范围与当前局点不一致",

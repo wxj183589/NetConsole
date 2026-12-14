@@ -115,6 +115,8 @@ from netconsole.models.api.device_detail import (
     DeviceRecentChangeCountDTO,
     DeviceRecentChangeCountsDTO,
 )
+
+
 from netconsole.models.device import Device, validate_device_vendor_type
 from netconsole.models.device_classification import (
     CATALOG_VERSION,
@@ -370,6 +372,13 @@ class DeviceInventoryOperationService(Protocol):
         idempotency_key: str | None = None,
         allow_excluded: bool = False,
     ) -> DeviceOperationTask: ...
+
+
+def _history_window_bound(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    return normalized.astimezone(UTC).isoformat()
 
 
 class DeviceManagementWebService:
@@ -890,6 +899,8 @@ class DeviceManagementWebService:
         *,
         page: int = 1,
         page_size: int = 50,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
     ) -> DeviceHistoryPageDTO:
         devices, _groups, facts = self._repositories(self.current_site_id())
         self._require_device(devices, device_uuid)
@@ -897,10 +908,26 @@ class DeviceManagementWebService:
         name = str(object_name or "").strip()
         if normalized_kind not in {"interface", "optical", "lldp"}:
             raise ValueError("不支持的设备历史类型")
-        # The engineering detail contract is Current + Recent10. Keep smaller
-        # legacy page sizes working, but never expose more than ten rows.
-        size = max(1, min(int(page_size), 10))
-        total = facts.count_object_history(normalized_kind, device_uuid, name)
+        if (start_time is None) != (end_time is None):
+            raise ValueError("历史时间范围必须同时提供开始和结束时间")
+        window_start = _history_window_bound(start_time)
+        window_end = _history_window_bound(end_time)
+        if (
+            window_start is not None
+            and window_end is not None
+            and datetime.fromisoformat(window_start) > datetime.fromisoformat(window_end)
+        ):
+            raise ValueError("历史开始时间不能晚于结束时间")
+        # The legacy detail endpoint remains Recent10. History V2 can page
+        # through the same bounded window, with exact totals inside its range.
+        size = max(1, min(int(page_size), 200 if start_time is not None else 10))
+        total = facts.count_object_history(
+            normalized_kind,
+            device_uuid,
+            name,
+            start_time=window_start,
+            end_time=window_end,
+        )
         total_pages = max(1, math.ceil(total / size))
         selected_page = min(max(1, page), total_pages)
         rows = facts.list_object_history_page(
@@ -909,6 +936,8 @@ class DeviceManagementWebService:
             name,
             limit=size,
             offset=(selected_page - 1) * size,
+            start_time=window_start,
+            end_time=window_end,
         )
         fields = {
             "interface": (
@@ -976,8 +1005,13 @@ class DeviceManagementWebService:
             DeviceHistoryRecordDTO(
                 kind=normalized_kind,
                 object_name=name,
+                id=int(row["id"]) if row.get("id") is not None else None,
                 collected_at=str(row.get("collected_at") or "") or None,
-                values={field: row.get(field) for field in fields},
+                collect_run_uuid=str(row.get("collect_run_uuid") or "") or None,
+                values={
+                    **{field: row.get(field) for field in fields},
+                    **({"raw_log_path": row.get("raw_log_path")} if start_time is not None else {}),
+                },
             )
             for row in rows
         ]

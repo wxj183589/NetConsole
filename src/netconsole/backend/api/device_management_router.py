@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 
 from fastapi import (
     APIRouter,
@@ -27,6 +28,7 @@ from netconsole.application.device_detail import (
 )
 from netconsole.backend.api.error_mapping import map_api_errors
 from netconsole.backend.api.feature_access import require_feature
+from netconsole.backend.api.site_scope import same_site_reference
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.models.api.device_management import (
     DeviceConnectionTestDTO,
@@ -1176,14 +1178,25 @@ def device_history(
     object_name: str = Query(min_length=1, max_length=255),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=200),
+    expected_site_id: str | None = None,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
 ) -> DeviceHistoryPageDTO:
+    service = _service(request)
+    site_id = service.current_site_id()
+    if expected_site_id is not None and not same_site_reference(
+        request.app.state.paths, expected_site_id, site_id
+    ):
+        raise HTTPException(status_code=409, detail={"code": "DEVICE_HISTORY_SITE_CHANGED"})
     return _not_found(
-        lambda: _service(request).get_device_history(
+        lambda: service.get_device_history(
             device_uuid,
             kind,
             object_name,
             page=page,
             page_size=page_size,
+            start_time=start_time,
+            end_time=end_time,
         ),
         "设备或历史记录不存在",
     )

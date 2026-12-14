@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse
 from netconsole.application.rail_transit.web_application_service import RailTransitWebApplicationService, RailTransitWebError
 from netconsole.backend.api.feature_access import require_feature
 from netconsole.backend.api.error_mapping import map_api_errors
+from netconsole.backend.api.site_scope import same_site_reference
 from netconsole.core import app_logger
 from netconsole.services.site_manager import SiteManager
 from netconsole.models.api.rail_transit_web import RailTransitTaskDTO
@@ -89,7 +90,7 @@ def issue_history(
     expected_site: str = Query(min_length=1, max_length=100),
 ) -> dict:
     site_id = _site_id(request)
-    if site_id != expected_site:
+    if not same_site_reference(request.app.state.paths, site_id, expected_site):
         raise HTTPException(status_code=409, detail="当前局点已切换，请重新打开问题记录")
     try:
         return request.app.state.trackside_issue_service.list(site_id, ap_uuid)
@@ -100,7 +101,7 @@ def issue_history(
 @router.post("/issues/{event_uuid}/actions", response_model=TracksideApIssueDTO)
 def issue_action(request: Request, event_uuid: str, payload: TracksideApIssueActionDTO) -> dict:
     site_id = _site_id(request)
-    if site_id != payload.expected_site:
+    if not same_site_reference(request.app.state.paths, site_id, payload.expected_site):
         raise HTTPException(status_code=409, detail="当前局点已切换，请重新打开问题记录")
     try:
         return request.app.state.trackside_issue_service.apply(site_id, event_uuid, payload.action, payload.note)

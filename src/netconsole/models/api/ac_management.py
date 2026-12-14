@@ -300,6 +300,15 @@ class AcApPageDTO(ApiModel):
 class AcApHistoryPageDTO(ApiModel):
     kind: str
     ap_id: str
+    site_id: str | None = None
+    ac_device_uuid: str | None = None
+    ac_name: str | None = None
+    ap_name: str | None = None
+    station: str | None = None
+    station_source: str | None = None
+    section: str | None = None
+    direction: str | None = None
+    mileage: str | None = None
     items: list[dict[str, object | None]] = Field(default_factory=list)
     total: int = 0
     page: int = 1

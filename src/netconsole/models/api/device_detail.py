@@ -441,7 +441,9 @@ class DeviceBusinessAssociationPageDTO(ApiModel):
 class DeviceHistoryRecordDTO(ApiModel):
     kind: Literal["interface", "optical", "lldp"]
     object_name: str
+    id: int | None = None
     collected_at: str | None = None
+    collect_run_uuid: str | None = None
     values: dict[str, Any] = Field(default_factory=dict)
 
 

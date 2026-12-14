@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import json
+import asyncio
 import time
 import traceback
 import uuid
+from threading import Event
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 
 from netconsole.backend.api.feature_access import require_feature
+from netconsole.backend.api.site_scope import same_site_reference
 from netconsole.core import app_logger
 from netconsole.models.api.ground_unattended import (
     GroundActionResponseDTO,
@@ -71,6 +75,10 @@ from netconsole.services.ground_unattended.application_service import (
     GroundUnattendedApplicationService,
     GroundUnattendedError,
 )
+from netconsole.services.ground_unattended.history_v2_archive import (
+    GroundArchiveHistoryV2Error,
+    GroundArchiveHistoryV2Service,
+)
 from netconsole.models.api.system_maintenance import DesktopActionDTO
 from netconsole.models.api.rail_transit_web import RailTransitTaskDTO
 from netconsole.application.rail_transit.web_application_service import RailTransitWebError
@@ -110,6 +118,14 @@ def _service(request: Request) -> GroundUnattendedApplicationService:
 
 def _site_id(request: Request) -> str:
     return _service(request).current_site_id()
+
+
+def _check_expected_site(request: Request, expected_site_id: str, site_id: str) -> None:
+    if expected_site_id and not same_site_reference(request.app.state.paths, expected_site_id, site_id):
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "GROUND_SITE_CHANGED", "message": "当前局点已切换"},
+        )
 
 
 @router.get("/heartbeat/config", response_model=HeartbeatConfigDTO)
@@ -170,7 +186,7 @@ def get_probe_fact_report(
 )
 def export_history(request: Request, payload: GroundHistoryExportRequestDTO, expected_site: str | None = None, output_format: Literal["csv", "json", "syslog_zip"] = "csv", raw_records: bool = False, target_ip: str = Query(default="", max_length=64)) -> RailTransitTaskDTO:
     site = _site_id(request)
-    if expected_site is not None and expected_site != site:
+    if expected_site is not None and not same_site_reference(request.app.state.paths, expected_site, site):
         raise HTTPException(status_code=409, detail="局点已切换，请重新查询后再导出")
     try:
         return request.app.state.rail_transit_web_application_service.start_ground_history_export(
@@ -346,21 +362,32 @@ def list_quick_ping(
 @router.get("/quick-ping/{run_id}/samples", response_model=GroundQuickPingSamplePageDTO)
 def quick_ping_samples(
     request: Request, run_id: str,
+    expected_site_id: str = Query(default="", max_length=100),
     target_ip: str = Query(default="", max_length=255),
     start_time: str = Query(default="", max_length=64),
     end_time: str = Query(default="", max_length=64),
     limit: int = Query(default=1000, ge=1, le=2000),
     cursor: str = Query(default="", max_length=512),
+    include_total: bool = False,
 ) -> GroundQuickPingSamplePageDTO:
-    return _call(lambda: _service(request).quick_ping_samples(
-        _site_id(request), run_id, target_ip=target_ip, start_time=start_time,
-        end_time=end_time, limit=limit, cursor=cursor,
+    service = _service(request)
+    site_id = _call(service.current_site_id)
+    _check_expected_site(request, expected_site_id, site_id)
+    return _call(lambda: service.quick_ping_samples(
+        site_id, run_id, target_ip=target_ip, start_time=start_time,
+        end_time=end_time, limit=limit, cursor=cursor, include_total=include_total,
     ))
 
 
 @router.get("/quick-ping/{run_id}", response_model=GroundQuickPingRunDTO)
-def get_quick_ping(request: Request, run_id: str) -> GroundQuickPingRunDTO:
-    return _call(lambda: _service(request).quick_ping_status(_site_id(request), run_id))
+def get_quick_ping(
+    request: Request, run_id: str,
+    expected_site_id: str = Query(default="", max_length=100),
+) -> GroundQuickPingRunDTO:
+    service = _service(request)
+    site_id = _call(service.current_site_id)
+    _check_expected_site(request, expected_site_id, site_id)
+    return _call(lambda: service.quick_ping_status(site_id, run_id))
 
 
 @router.get("/history", response_model=GroundHistoryPageDTO)
@@ -386,6 +413,62 @@ def history(
         page=page, page_size=page_size, sort_order=sort_order, cursor=cursor,
         include_total=include_total,
     ))
+
+
+@router.get("/history-v2/archive")
+async def history_v2_archive(
+    request: Request,
+    metric: list[str] = Query(default=[]),
+    mr_id: str = Query(default="", max_length=255),
+    start_time: str = Query(default="", max_length=64),
+    end_time: str = Query(default="", max_length=64),
+    resolution: Literal["raw", "1m", "5m", "1h"] = Query(default="1m"),
+    limit: int = Query(default=6000, ge=100, le=10000),
+):
+    """Read HZL10 History V2 from an explicitly configured immutable archive root."""
+    cancel = Event()
+
+    async def watch_disconnect() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+        cancel.set()
+
+    watcher = asyncio.create_task(watch_disconnect())
+    try:
+        service = GroundArchiveHistoryV2Service.from_environment(site_id=_site_id(request))
+        return await run_in_threadpool(
+            lambda: service.query(
+                metrics=metric,
+                mr_id=mr_id,
+                start_time=start_time,
+                end_time=end_time,
+                resolution=resolution,
+                limit=limit,
+                should_cancel=cancel.is_set,
+            )
+        )
+    except GroundArchiveHistoryV2Error as exc:
+        if exc.code == "GROUND_ARCHIVE_CANCELLED":
+            return Response(status_code=status.HTTP_204_NO_CONTENT)
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    finally:
+        cancel.set()
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+
+
+@router.get("/history-v2/archive/metadata")
+def history_v2_archive_metadata(request: Request):
+    try:
+        return GroundArchiveHistoryV2Service.from_environment(site_id=_site_id(request)).metadata()
+    except GroundArchiveHistoryV2Error as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
 
 
 @router.post(
@@ -679,6 +762,7 @@ def ping_series_incremental(
 @router.get("/ping-samples", response_model=GroundPingSamplePageDTO)
 def ping_samples(
     request: Request,
+    expected_site_id: str = Query(default="", max_length=100),
     run_id: str = Query(default="", max_length=100),
     train_id: str = Query(default="", max_length=100),
     mr_id: str = Query(default="", max_length=100),
@@ -690,9 +774,12 @@ def ping_samples(
     page: int = Query(default=1, ge=1, le=200),
     page_size: int = Query(default=100, ge=1, le=500),
 ) -> GroundPingSamplePageDTO:
+    service = _service(request)
+    site_id = _call(service.current_site_id)
+    _check_expected_site(request, expected_site_id, site_id)
     return _call(
-        lambda: _service(request).ping_samples(
-            _site_id(request),
+        lambda: service.ping_samples(
+            site_id,
             run_id=run_id,
             train_id=train_id,
             mr_id=mr_id,
@@ -711,6 +798,7 @@ def ping_samples(
 def syslog_records(
     request: Request,
     response: Response,
+    expected_site_id: str = Query(default="", max_length=100),
     run_id: str = Query(default="", max_length=100),
     train_id: str = Query(default="", max_length=100),
     mr_id: str = Query(default="", max_length=100),
@@ -780,6 +868,7 @@ def syslog_records(
     try:
         service = _service(request)
         site_id = service.current_site_id()
+        _check_expected_site(request, expected_site_id, site_id)
         result = service.syslog_records(
             site_id,
             run_id=run_id,

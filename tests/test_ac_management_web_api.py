@@ -66,12 +66,14 @@ def test_desktop_ap_detail_returns_stored_serial_and_empty_value(tmp_path: Path)
         online = client.get(f"{endpoint}/ap-online", headers=headers)
         offline = client.get(f"{endpoint}/ap-offline", headers=headers)
         serial_search = client.get(endpoint, params={"query": "secret-sn-1"}, headers=headers)
+        stale_site = client.get(endpoint, params={"expected_site_id": "another-site"}, headers=headers)
 
     assert online.status_code == offline.status_code == 200
     assert online.json()["serial_number"] == "SECRET-SN-1"
     assert offline.json()["serial_number"] == ""
     assert online.json()["collection_tasks"] == []
     assert serial_search.status_code == 200
+    assert stale_site.status_code == 409
     assert serial_search.json()["total"] == 1
     assert serial_search.json()["items"][0]["desktop_serial_number"] == "SECRET-SN-1"
 
@@ -134,6 +136,10 @@ def test_ac_management_get_api_is_read_only_and_redacts_serial_number(tmp_path: 
         detail = client.get("/api/ac-management/aps/ap-offline")
         optical_anomalies = client.get("/api/ac-management/optical-anomalies")
         radio_history = client.get("/api/ac-management/aps/ap-online/history/radio")
+        switched_site_history = client.get(
+            "/api/ac-management/aps/ap-online/history/radio",
+            params={"expected_site_id": "another-site"},
+        )
         invalid_history = client.get("/api/ac-management/aps/ap-online/history/unknown")
         snapshots = client.get("/api/ac-management/config-snapshots")
         running_id = next(item["id"] for item in snapshots.json()["items"] if item["type"] == "running")
@@ -163,6 +169,7 @@ def test_ac_management_get_api_is_read_only_and_redacts_serial_number(tmp_path: 
     assert serial_search.json()["total"] == 0
     assert detail.status_code == 200
     assert radio_history.status_code == 200
+    assert switched_site_history.status_code == 409
     assert radio_history.json()["total"] == 2
     assert radio_history.json()["items"][0]["status"] == "Up"
     assert "raw_log_path" not in radio_history.text

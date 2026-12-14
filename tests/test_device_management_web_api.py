@@ -378,7 +378,6 @@ def test_list_supports_filter_sort_pagination_and_never_returns_credentials(
             "page_size": 1,
         },
     )
-
     assert response.status_code == 200
     assert response.json()["total"] == 1
     assert response.json()["items"][0]["device_uuid"] == mr.device_uuid
@@ -1095,8 +1094,17 @@ def test_device_history_uses_real_fact_repository_and_paginates(tmp_path: Path) 
             "page_size": 1,
         },
     )
+    switched_site_response = client.get(
+        f"/api/device-management/devices/{mr.device_uuid}/history",
+        params={
+            "kind": "interface", "object_name": "GE1/0/1",
+            "expected_site_id": "another-site",
+            "start_time": "2026-07-16T10:00:00Z", "end_time": "2026-07-16T11:00:00Z",
+        },
+    )
 
     assert response.status_code == 200
+    assert switched_site_response.status_code == 409
     assert response.json()["total"] == 2
     assert response.json()["total_pages"] == 2
     assert response.json()["items"][0]["values"]["link_status"] == "UP"

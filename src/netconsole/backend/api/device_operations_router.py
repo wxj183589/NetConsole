@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from netconsole.backend.api.feature_access import require_feature
+from netconsole.backend.api.site_scope import same_site_reference
 from netconsole.services.command_template_library import (
     CommandTemplateDefinition,
     CommandTemplateLibrary,
@@ -38,7 +39,7 @@ def _service(request: Request) -> DeviceTaskApplicationService:
 
 def _site(request: Request, expected_site: str = "") -> str:
     site = request.app.state.device_management_service.current_site_id()
-    if expected_site and expected_site != site:
+    if expected_site and not same_site_reference(request.app.state.paths, expected_site, site):
         raise HTTPException(status_code=409, detail="当前局点已切换，请重新打开任务")
     return site
 

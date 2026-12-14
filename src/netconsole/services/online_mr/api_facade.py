@@ -19,10 +19,12 @@ class OnlineMrApiFacade:
         paths: PathResolver,
         query_service: OnlineMrQueryService,
         local_control: OnlineMrWebControlService,
+        synthetic_session_source: object | None = None,
     ) -> None:
         self.paths = paths
         self.query_service = query_service
         self.local_control = local_control
+        self.synthetic_session_source = synthetic_session_source
 
     def current_site_id(self) -> str:
         try:
@@ -82,6 +84,11 @@ class OnlineMrApiFacade:
 
     def current_session(self):
         site_id = self.current_site_id()
+        synthetic_current = getattr(self.synthetic_session_source, "current_session_id", None)
+        if callable(synthetic_current):
+            session_id = synthetic_current(site_id)
+            if session_id:
+                return self.query_service.get_current_session(site_id, session_id=session_id)
         current_session_id = getattr(self.local_control, "current_session_id", None)
         return self.query_service.get_current_session(
             site_id,

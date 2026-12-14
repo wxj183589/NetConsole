@@ -1318,6 +1318,7 @@ class GroundQuickPingPageDTO(ApiModel):
 class GroundQuickPingSamplePageDTO(ApiModel):
     run_id: str
     items: list[dict[str, Any]] = Field(default_factory=list)
+    total: int | None = None
     statistics: dict[str, Any] = Field(default_factory=dict)
     second_loss_buckets: list[dict[str, Any]] = Field(default_factory=list)
     has_more: bool = False

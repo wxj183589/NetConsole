@@ -7,10 +7,12 @@ import sqlite3
 import threading
 from contextlib import closing
 from datetime import datetime
+from time import perf_counter
 from pathlib import Path
 from typing import Any
 
 from netconsole.core.paths import PathResolver
+from netconsole.core.startup_detailed_profile import startup_profile
 from netconsole.parsers.mesh_log_parser import inspect_mesh_log_path
 from netconsole.repositories.mesh_catalog_repository import MeshCatalogRepository
 from netconsole.repositories.mesh_mr_repository import MeshMrRepository, MeshSchemaRebuildRequired
@@ -79,6 +81,8 @@ class MeshCatalogIndexService:
             return False
 
     def _rebuild(self, site_id: str) -> None:
+        profiler = startup_profile()
+        started = perf_counter()
         # 延迟导入，避免只读查询服务与后台索引服务形成模块循环。
         from netconsole.services.rail_transit.mesh_analysis_query_service import (
             MeshAnalysisQueryService,
@@ -198,6 +202,13 @@ class MeshCatalogIndexService:
             discovered=len(discovered),
             indexed=len(discovered),
             detail_indexed=detail_indexed,
+        )
+        profiler.mark(
+            "mesh.catalog_backfill",
+            profile_count=len(profiles),
+            source_count=len(discovered),
+            detail_indexed=detail_indexed,
+            duration_ms=round((perf_counter() - started) * 1000, 3),
         )
 
     @staticmethod

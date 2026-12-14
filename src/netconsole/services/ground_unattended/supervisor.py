@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from netconsole.core.database import Database
+from netconsole.core.startup_detailed_profile import startup_profile
 from netconsole.core.log_policy import LOG_POLICY
 from netconsole.core.paths import PathResolver
 from netconsole.core.storage_io import (
@@ -171,7 +172,8 @@ class GroundUnattendedSupervisor:
             or ApIdentityMapService(Database(paths.site_db_path(site_id)))
         )
         try:
-            self.ap_identity_query_service.ensure_index("ground_unattended_startup")
+            with startup_profile().stage("ground.ap_identity_index"):
+                self.ap_identity_query_service.ensure_index("ground_unattended_startup")
         except (sqlite3.Error, OSError, RuntimeError) as exc:
             LOGGER.warning("Ground AP Identity 索引暂不可用，按未解析状态继续启动: %s", exc)
         self.classifier = GroundUnattendedEligibilityClassifier(

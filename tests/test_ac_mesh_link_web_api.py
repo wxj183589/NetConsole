@@ -90,7 +90,7 @@ def test_mesh_link_router_exposes_one_controlled_post_operation(tmp_path: Path) 
     assert all(
         operation.get("deprecated") is True
         for path, operations in app.openapi()["paths"].items()
-        if path.startswith("/api/ac-management/mesh-links")
+        if path.startswith("/api/ac-management/mesh-links") and "/archive/" not in path
         for operation in operations.values()
     )
     assert "client_count" not in str(app.openapi()).casefold()

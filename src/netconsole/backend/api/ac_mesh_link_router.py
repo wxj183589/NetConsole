@@ -15,7 +15,14 @@ from netconsole.models.api.ac_mesh_link import (
     AcMeshSnapshotDetailDTO,
     AcMeshSnapshotPageDTO,
 )
+from netconsole.models.api.ac_mesh_link_archive import (
+    AcMeshLinkArchiveLinkDTO,
+    AcMeshLinkArchiveLinkPageDTO,
+    AcMeshLinkArchiveSnapshotPageDTO,
+    AcMeshLinkArchiveSourceDTO,
+)
 from netconsole.services.ac.mesh_link_query_service import AcMeshLinkQueryService
+from netconsole.services.ac.mesh_link_archive_reader import AcMeshLinkArchiveReader
 from netconsole.services.ac.mesh_link_refresh_service import (
     AcMeshLinkRefreshApplicationService,
     AcMeshLinkRefreshError,
@@ -38,9 +45,93 @@ def _refresh_service(request: Request) -> AcMeshLinkRefreshApplicationService:
     return request.app.state.ac_mesh_link_refresh_service
 
 
+def _archive_reader(request: Request) -> AcMeshLinkArchiveReader:
+    reader = request.app.state.ac_mesh_link_archive_reader
+    site_id = _site_id(request)
+    if reader.site_id == site_id:
+        return reader
+    return AcMeshLinkArchiveReader(request.app.state.paths, site_id=site_id)
+
+
 @router.get("/summary", response_model=AcMeshLinkSummaryDTO, deprecated=True)
 def summary(request: Request) -> AcMeshLinkSummaryDTO:
     return _query(lambda: _service(request).get_summary(_site_id(request)))
+
+
+@router.get("/archive/source", response_model=AcMeshLinkArchiveSourceDTO)
+def archive_source(request: Request) -> AcMeshLinkArchiveSourceDTO:
+    return _query(lambda: AcMeshLinkArchiveSourceDTO(**_archive_reader(request).source().__dict__))
+
+
+@router.get("/archive/snapshots", response_model=AcMeshLinkArchiveSnapshotPageDTO)
+def archive_snapshots(
+    request: Request,
+    start_time: str = Query(default="", max_length=64),
+    end_time: str = Query(default="", max_length=64),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=30, ge=1, le=100),
+) -> AcMeshLinkArchiveSnapshotPageDTO:
+    def read() -> AcMeshLinkArchiveSnapshotPageDTO:
+        result = _archive_reader(request).list_snapshots(
+            start_time=start_time, end_time=end_time, page=page, page_size=page_size
+        )
+        return AcMeshLinkArchiveSnapshotPageDTO(
+            items=[item.__dict__ for item in result.items],
+            total=result.total,
+            page=result.page,
+            page_size=result.page_size,
+        )
+
+    return _query(read)
+
+
+@router.get("/archive/links", response_model=AcMeshLinkArchiveLinkPageDTO)
+def archive_links(
+    request: Request,
+    snapshot_id: int | None = Query(default=None, ge=1),
+    start_time: str = Query(default="", max_length=64),
+    end_time: str = Query(default="", max_length=64),
+    peer_name: str = Query(default="", max_length=160),
+    ap_name: str = Query(default="", max_length=160),
+    link_status: str = Query(default="", max_length=40),
+    query: str = Query(default="", max_length=200),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=100, ge=1, le=200),
+    cursor: str = Query(default="", max_length=40),
+) -> AcMeshLinkArchiveLinkPageDTO:
+    def read() -> AcMeshLinkArchiveLinkPageDTO:
+        result = _archive_reader(request).list_links(
+            snapshot_id=snapshot_id,
+            start_time=start_time,
+            end_time=end_time,
+            peer_name=peer_name,
+            ap_name=ap_name,
+            status=link_status,
+            query=query,
+            page=page,
+            page_size=page_size,
+            cursor=cursor,
+        )
+        return AcMeshLinkArchiveLinkPageDTO(
+            items=[item.__dict__ for item in result.items],
+            total=result.total,
+            page=result.page,
+            page_size=result.page_size,
+            next_cursor=result.next_cursor,
+        )
+
+    return _query(read)
+
+
+@router.get("/archive/links/{link_id}", response_model=AcMeshLinkArchiveLinkDTO)
+def archive_link_detail(request: Request, link_id: int) -> dict:
+    def read() -> dict:
+        result = _archive_reader(request).get_link(link_id)
+        if result is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="AC Mesh-Link 记录不存在")
+        return result.__dict__
+
+    return _query(read)
 
 
 @router.post("/refresh", response_model=AcMeshLinkRefreshResponseDTO, status_code=status.HTTP_202_ACCEPTED, deprecated=True)

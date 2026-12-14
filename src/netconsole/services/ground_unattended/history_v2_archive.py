@@ -1,0 +1,577 @@
+"""Read-only HZL10 archive source for History V2.
+
+This module deliberately does not use the live GroundUnattendedApplicationService.
+The configured archive root is opened with SQLite immutable/read-only semantics and
+raw files are only referenced, never changed or registered.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+from collections import OrderedDict
+from contextlib import contextmanager
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+
+ARCHIVE_SOURCE_MODE = "archive-read-only"
+ARCHIVE_ROOT_ENV = "NETCONSOLE_GROUND_ARCHIVE_ROOT"
+ARCHIVE_SITE_ID = "hzl10"
+VALID_METRICS = {"ping_rtt", "ping_loss", "mr_online", "mesh_state"}
+ALIASES = {
+    "heartbeat_rtt": "ping_rtt",
+    "rtt_display_ms": "ping_rtt",
+    "heartbeat_loss": "ping_loss",
+    "loss_percent": "ping_loss",
+}
+LOCAL_TZ = timezone(timedelta(hours=8))
+_RANGE_CACHE: dict[tuple[str, str, int, int], tuple[datetime | None, datetime | None]] = {}
+_RANGE_CACHE_LOCK = threading.Lock()
+_TABLE_RANGE_CACHE: dict[tuple[str, str, str, str, int, int], tuple[datetime | None, datetime | None]] = {}
+_QUERY_CACHE: OrderedDict[tuple[object, ...], tuple[dict[str, Any], int]] = OrderedDict()
+_QUERY_CACHE_POINTS = 0
+_QUERY_CACHE_LIMIT = 8
+_QUERY_CACHE_MAX_ITEMS = 50_000
+_QUERY_CACHE_LOCK = threading.Lock()
+
+
+class GroundArchiveHistoryV2Error(ValueError):
+    def __init__(self, code: str, message: str, *, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+
+
+def _parse_time(value: str) -> datetime | None:
+    if not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=LOCAL_TZ)
+    return stamp.astimezone(timezone.utc)
+
+
+def _iso(value: str | None) -> str:
+    stamp = _parse_time(str(value or ""))
+    if stamp is None:
+        return ""
+    return stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _json_details(value: object) -> dict[str, Any]:
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(str(value))
+    except (TypeError, ValueError):
+        return {"raw": str(value)}
+    return parsed if isinstance(parsed, dict) else {"value": parsed}
+
+
+def _db_naive_time(value: datetime) -> str:
+    return value.astimezone(LOCAL_TZ).replace(tzinfo=None).isoformat(timespec="milliseconds")
+
+
+def _normalise_metric(value: str) -> str:
+    token = value.strip()
+    return ALIASES.get(token, token)
+
+
+class GroundArchiveHistoryV2Service:
+    def __init__(self, root: Path, *, site_id: str = ARCHIVE_SITE_ID) -> None:
+        self.root = root.resolve()
+        self.site_id = site_id
+        self.db_path = self.root / "index.sqlite"
+        if not self.root.is_dir() or not self.db_path.is_file():
+            raise GroundArchiveHistoryV2Error(
+                "GROUND_ARCHIVE_UNAVAILABLE",
+                "HZL10 只读归档根或 index.sqlite 不存在",
+                status_code=503,
+            )
+
+    @classmethod
+    def from_environment(cls, *, site_id: str = ARCHIVE_SITE_ID) -> "GroundArchiveHistoryV2Service":
+        configured = os.environ.get(ARCHIVE_ROOT_ENV, "").strip()
+        if not configured:
+            raise GroundArchiveHistoryV2Error(
+                "GROUND_ARCHIVE_NOT_CONFIGURED",
+                f"未配置 {ARCHIVE_ROOT_ENV}，归档模式保持关闭",
+                status_code=503,
+            )
+        configured_root = Path(configured)
+        ground_relative = Path("files") / "rail_transit" / "ground_unattended"
+        candidates = (
+            configured_root / "sites" / site_id / ground_relative,
+            configured_root / site_id / ground_relative,
+            configured_root,
+        )
+        root = next(
+            (candidate for candidate in candidates if (candidate / "index.sqlite").is_file()),
+            None,
+        )
+        if root is None:
+            raise GroundArchiveHistoryV2Error(
+                "GROUND_ARCHIVE_UNAVAILABLE",
+                f"归档根不存在局点 {site_id} 的只读 index.sqlite",
+                status_code=503,
+            )
+        return cls(root, site_id=site_id)
+
+    @contextmanager
+    def _connection(self, should_cancel: Any = None) -> Iterator[sqlite3.Connection]:
+        uri = self.db_path.as_uri() + "?mode=ro&immutable=1"
+        try:
+            connection = sqlite3.connect(uri, uri=True, timeout=0)
+        except sqlite3.DatabaseError as exc:
+            raise GroundArchiveHistoryV2Error(
+                "GROUND_ARCHIVE_INDEX_UNREADABLE", "只读归档索引无法打开", status_code=503,
+            ) from exc
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only=ON")
+        if should_cancel is not None:
+            connection.set_progress_handler(lambda: 1 if should_cancel() else 0, 1000)
+        try:
+            yield connection
+        except sqlite3.OperationalError as exc:
+            if should_cancel is not None and should_cancel():
+                raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_CANCELLED", "归档查询已取消", status_code=499) from exc
+            raise
+        finally:
+            connection.close()
+
+    def metadata(self) -> dict[str, Any]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT device_uuid AS mr_id, train_id, mr_role, device_name, management_ip
+                FROM ground_unattended_train_endpoints
+                WHERE site_id=? ORDER BY train_id, mr_role, device_uuid
+                """,
+                (self.site_id,),
+            ).fetchall()
+            start, end = self._available_range(connection)
+            return {
+                "site_id": self.site_id,
+                "source_mode": ARCHIVE_SOURCE_MODE,
+                "archive_root": str(self.root),
+                "mrs": [dict(row) for row in rows],
+                "full_start_time": _iso(start),
+                "full_end_time": _iso(end),
+                "quick_ping": {"available": False, "reason": "备份未包含 quick_ping 数据"},
+            }
+
+    def query(
+        self,
+        *,
+        metrics: list[str],
+        start_time: str,
+        end_time: str,
+        resolution: str,
+        mr_id: str = "",
+        limit: int = 6000,
+        should_cancel: Any = None,
+    ) -> dict[str, Any]:
+        self._raise_if_cancelled(should_cancel)
+        if resolution not in {"raw", "1m", "5m", "1h"}:
+            raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_RESOLUTION_INVALID", "归档分辨率无效")
+        start = _parse_time(start_time)
+        end = _parse_time(end_time)
+        if start is None or end is None or end <= start:
+            raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_TIME_INVALID", "归档时间范围无效")
+        selected = list(dict.fromkeys(_normalise_metric(item) for item in metrics if _normalise_metric(item) in VALID_METRICS))
+        if not selected:
+            selected = ["ping_rtt", "ping_loss", "mr_online", "mesh_state"]
+        limit = max(100, min(int(limit or 6000), 10000))
+        cache_key = self._query_cache_key(selected, start_time, end_time, resolution, mr_id, limit)
+        cached = self._query_cache_get(cache_key)
+        if cached is not None:
+            cached["cache"] = "hit"
+            return cached
+        with self._connection(should_cancel) as connection:
+            actual_start, actual_end = self._available_range(connection)
+            if actual_start is None or actual_end is None:
+                raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_EMPTY", "归档没有可查询的 Ground 历史数据", status_code=404)
+            start, end = self._clamp_range(start, end, actual_start, actual_end)
+            points: list[dict[str, Any]] = []
+            metric_budget = max(1, limit // max(1, len(selected)))
+            ping_metrics = {metric for metric in selected if metric in {"ping_rtt", "ping_loss"}}
+            ping_points = (
+                self._ping_points_for_metrics(connection, ping_metrics, start, end, resolution, mr_id, metric_budget)
+                if ping_metrics else {}
+            )
+            for metric in selected:
+                self._raise_if_cancelled(should_cancel)
+                if metric in {"ping_rtt", "ping_loss"}:
+                    points.extend(ping_points.get(metric, []))
+                elif metric == "mr_online":
+                    points.extend(self._state_points(connection, "mr_online", start, end, mr_id, metric_budget))
+                elif metric == "mesh_state":
+                    points.extend(self._mesh_points(connection, start, end, mr_id, metric_budget))
+            points.sort(key=lambda item: (str(item["timestamp"]), str(item["metric"]), str(item.get("aggregation_type", ""))))
+            events = self._events(connection, start, end, mr_id, min(1000, limit))
+            self._raise_if_cancelled(should_cancel)
+            result = {
+                "domain": "ground",
+                "query": {
+                    "source_id": f"ground.{self.site_id}.archive",
+                    "site_id": self.site_id,
+                    "mr_id": mr_id,
+                    "metric": selected,
+                    "start_time": start.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                    "end_time": end.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                    "resolution": resolution,
+                    "limit": limit,
+                },
+                "points": points,
+                "events": events,
+                "full_start_time": _iso(actual_start),
+                "full_end_time": _iso(actual_end),
+                "next_cursor": None,
+                "truncated": len(points) >= limit,
+                "cache": "miss",
+                "source_mode": ARCHIVE_SOURCE_MODE,
+            }
+        self._query_cache_set(cache_key, result)
+        return result
+
+    @staticmethod
+    def _raise_if_cancelled(should_cancel: Any) -> None:
+        if should_cancel is not None and should_cancel():
+            raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_CANCELLED", "归档查询已取消", status_code=499)
+
+    def _file_revision(self) -> tuple[int, int]:
+        try:
+            stat = self.db_path.stat()
+            return stat.st_mtime_ns, stat.st_size
+        except OSError:
+            return 0, 0
+
+    def _query_cache_key(
+        self,
+        metrics: list[str],
+        start_time: str,
+        end_time: str,
+        resolution: str,
+        mr_id: str,
+        limit: int,
+    ) -> tuple[object, ...]:
+        mtime_ns, size = self._file_revision()
+        return (
+            str(self.root), self.site_id, mtime_ns, size,
+            tuple(metrics), start_time, end_time, resolution, mr_id, limit,
+        )
+
+    @staticmethod
+    def _query_cache_get(key: tuple[object, ...]) -> dict[str, Any] | None:
+        with _QUERY_CACHE_LOCK:
+            entry = _QUERY_CACHE.get(key)
+            if entry is None:
+                return None
+            _QUERY_CACHE.move_to_end(key)
+            return deepcopy(entry[0])
+
+    @staticmethod
+    def _query_cache_set(key: tuple[object, ...], result: dict[str, Any]) -> None:
+        global _QUERY_CACHE_POINTS
+        item_count = len(result.get("points", [])) + len(result.get("events", []))
+        if item_count > _QUERY_CACHE_MAX_ITEMS:
+            return
+        with _QUERY_CACHE_LOCK:
+            previous = _QUERY_CACHE.pop(key, None)
+            if previous is not None:
+                _QUERY_CACHE_POINTS -= previous[1]
+            _QUERY_CACHE[key] = (deepcopy(result), item_count)
+            _QUERY_CACHE_POINTS += item_count
+            while _QUERY_CACHE and (
+                len(_QUERY_CACHE) > _QUERY_CACHE_LIMIT
+                or _QUERY_CACHE_POINTS > _QUERY_CACHE_MAX_ITEMS
+            ):
+                _, (_, evicted_count) = _QUERY_CACHE.popitem(last=False)
+                _QUERY_CACHE_POINTS -= evicted_count
+
+    @staticmethod
+    def _clamp_range(start: datetime, end: datetime, actual_start: datetime, actual_end: datetime) -> tuple[datetime, datetime]:
+        duration = end - start
+        if end < actual_start or start > actual_end:
+            end = actual_end
+            start = max(actual_start, end - duration)
+        else:
+            start = max(start, actual_start)
+            end = min(end, actual_end)
+        return start, end
+
+    def _available_range(self, connection: sqlite3.Connection) -> tuple[datetime | None, datetime | None]:
+        try:
+            stat = self.db_path.stat()
+            cache_key = (str(self.root), self.site_id, stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            cache_key = (str(self.root), self.site_id, 0, 0)
+        with _RANGE_CACHE_LOCK:
+            cached = _RANGE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+        values: list[str] = []
+        for table, minimum_column, maximum_column in (
+            ("ground_unattended_ping_summaries", "bucket_start", "bucket_start"),
+            ("ground_unattended_ac_snapshots", "received_at", "received_at"),
+            ("ground_unattended_wmesh_events", "event_time", "event_time"),
+            ("ground_unattended_events", "ts", "ts"),
+        ):
+            try:
+                minimum = connection.execute(
+                    f"SELECT {minimum_column} FROM {table} "
+                    "WHERE site_id=? AND COALESCE(TRIM(" + minimum_column + "), '') <> '' "
+                    f"ORDER BY julianday({minimum_column}) ASC LIMIT 1",
+                    (self.site_id,),
+                ).fetchone()
+                maximum = connection.execute(
+                    f"SELECT {maximum_column} FROM {table} "
+                    "WHERE site_id=? AND COALESCE(TRIM(" + maximum_column + "), '') <> '' "
+                    f"ORDER BY julianday({maximum_column}) DESC LIMIT 1",
+                    (self.site_id,),
+                ).fetchone()
+            except sqlite3.DatabaseError:
+                continue
+            for item in (minimum[0] if minimum else None, maximum[0] if maximum else None):
+                if item:
+                    values.append(str(item))
+        parsed = [_parse_time(item) for item in values]
+        parsed = [item for item in parsed if item is not None]
+        result = (min(parsed), max(parsed)) if parsed else (None, None)
+        with _RANGE_CACHE_LOCK:
+            _RANGE_CACHE[cache_key] = result
+            if len(_RANGE_CACHE) > 8:
+                _RANGE_CACHE.pop(next(iter(_RANGE_CACHE)))
+        return result
+
+    def _table_time_range(
+        self,
+        connection: sqlite3.Connection,
+        table: str,
+        column: str,
+    ) -> tuple[datetime | None, datetime | None]:
+        mtime_ns, size = self._file_revision()
+        cache_key = (str(self.root), self.site_id, table, column, mtime_ns, size)
+        with _RANGE_CACHE_LOCK:
+            cached = _TABLE_RANGE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            row = connection.execute(
+                f"SELECT MIN({column}), MAX({column}) FROM {table} WHERE site_id=?",
+                (self.site_id,),
+            ).fetchone()
+        except sqlite3.DatabaseError:
+            result = (None, None)
+        else:
+            result = (_parse_time(str(row[0] or "")), _parse_time(str(row[1] or "")))
+        with _RANGE_CACHE_LOCK:
+            _TABLE_RANGE_CACHE[cache_key] = result
+            if len(_TABLE_RANGE_CACHE) > 16:
+                _TABLE_RANGE_CACHE.pop(next(iter(_TABLE_RANGE_CACHE)))
+        return result
+
+    @staticmethod
+    def _where_mr(mr_id: str, column: str = "mr_id") -> tuple[str, list[str]]:
+        if not mr_id or mr_id.lower() in {"all", "*"}:
+            return "", []
+        return f" AND {column}=?", [mr_id]
+
+    def _ping_points(
+        self,
+        connection: sqlite3.Connection,
+        metric: str,
+        start: datetime,
+        end: datetime,
+        resolution: str,
+        mr_id: str,
+        budget: int,
+    ) -> list[dict[str, Any]]:
+        return self._ping_points_for_metrics(
+            connection, {metric}, start, end, resolution, mr_id, budget
+        ).get(metric, [])
+
+    def _ping_points_for_metrics(
+        self,
+        connection: sqlite3.Connection,
+        metrics: set[str],
+        start: datetime,
+        end: datetime,
+        resolution: str,
+        mr_id: str,
+        budget: int,
+    ) -> dict[str, list[dict[str, Any]]]:
+        bucket = "ap_segment" if resolution == "raw" else ("5m" if resolution in {"5m", "1h"} else "1m")
+        mr_where, mr_params = self._where_mr(mr_id)
+        rows = connection.execute(
+            f"""
+            SELECT MIN(id) AS id,bucket_start,MAX(bucket_end) AS bucket_end,
+                   SUM(raw_sample_count) AS raw_sample_count,
+                   SUM(success_count) AS success_count,
+                   SUM(loss_count) AS loss_count,
+                   CASE WHEN SUM(raw_sample_count) > 0
+                        THEN SUM(loss_count) * 100.0 / SUM(raw_sample_count)
+                        ELSE NULL END AS loss_rate_percent,
+                   MIN(min_rtt_ms) AS min_rtt_ms,
+                   CASE WHEN SUM(success_count) > 0
+                        THEN SUM(CASE WHEN avg_rtt_ms IS NOT NULL THEN avg_rtt_ms * success_count ELSE 0 END)
+                             / SUM(success_count)
+                        ELSE NULL END AS avg_rtt_ms,
+                   MAX(max_rtt_ms) AS max_rtt_ms
+            FROM ground_unattended_ping_summaries
+            WHERE site_id=? AND bucket_kind=?
+              AND julianday(bucket_end)>=julianday(?) AND julianday(bucket_start)<=julianday(?)
+              {mr_where}
+            GROUP BY bucket_start
+            ORDER BY bucket_start
+            """,
+            (self.site_id, bucket, start.isoformat(), end.isoformat(), *mr_params),
+        ).fetchall()
+        output = {metric: [] for metric in metrics}
+        for row in rows:
+            base = _parse_time(row["bucket_start"])
+            if base is None or base < start or base > end:
+                continue
+            raw_ref = f"archive://index.sqlite#ground_unattended_ping_summaries/bucket_start={row['bucket_start']}"
+            if "ping_loss" in output:
+                value = row["loss_rate_percent"]
+                output["ping_loss"].append(self._point(base, "ping_loss", value, "%", "min_max", raw_ref))
+            if "ping_rtt" in output:
+                values = [(row["min_rtt_ms"], "min_max"), (row["avg_rtt_ms"], "first"), (row["max_rtt_ms"], "min_max")]
+                bucket_end = _parse_time(row["bucket_end"]) or base
+                if bucket_end <= base:
+                    fallback_seconds = {"raw": 15, "1m": 60, "5m": 300, "1h": 3600}[resolution]
+                    bucket_end = base + timedelta(seconds=fallback_seconds)
+                for index, (value, aggregation) in enumerate(values):
+                    moment = base + (bucket_end - base) * (index / 2)
+                    output["ping_rtt"].append(self._point(moment, "ping_rtt", value, "ms", aggregation, raw_ref))
+        return {metric: self._thin(points, budget) for metric, points in output.items()}
+
+    def _state_points(
+        self, connection: sqlite3.Connection, metric: str, start: datetime, end: datetime, mr_id: str, budget: int,
+    ) -> list[dict[str, Any]]:
+        mr_where, mr_params = self._where_mr(mr_id)
+        rows = connection.execute(
+            f"""
+            SELECT id,received_at,mr_id,mr_online_status,raw_source_reference
+            FROM ground_unattended_ac_snapshots
+            WHERE site_id=? AND julianday(received_at)>=julianday(?) AND julianday(received_at)<=julianday(?)
+              {mr_where}
+            ORDER BY received_at,id LIMIT ?
+            """,
+            (self.site_id, _db_naive_time(start), _db_naive_time(end), *mr_params, budget * 4),
+        ).fetchall()
+        points = []
+        for row in rows:
+            stamp = _parse_time(str(row["received_at"] or ""))
+            if stamp is None:
+                continue
+            state = str(row["mr_online_status"] or "unknown").lower()
+            points.append(self._point(stamp, metric, 1 if state == "online" else 0, "状态", "latest", f"archive://index.sqlite#ground_unattended_ac_snapshots/id={row['id']}"))
+        return self._thin(points, budget)
+
+    def _mesh_points(
+        self, connection: sqlite3.Connection, start: datetime, end: datetime, mr_id: str, budget: int,
+    ) -> list[dict[str, Any]]:
+        first, last = self._table_time_range(
+            connection, "ground_unattended_wmesh_events", "event_time"
+        )
+        if first is None or last is None or end < first or start > last:
+            return []
+        mr_where, mr_params = self._where_mr(mr_id, "device_uuid")
+        rows = connection.execute(
+            f"""
+            SELECT id,event_time,event_type,raw_file_id,raw_line_number
+            FROM ground_unattended_wmesh_events
+            WHERE site_id=? AND julianday(event_time)>=julianday(?) AND julianday(event_time)<=julianday(?)
+              {mr_where}
+            ORDER BY event_time,id LIMIT ?
+            """,
+            (self.site_id, start.isoformat(), end.isoformat(), *mr_params, budget * 4),
+        ).fetchall()
+        points = []
+        for row in rows:
+            stamp = _parse_time(str(row["event_time"] or ""))
+            if stamp is None:
+                continue
+            event_type = str(row["event_type"] or "")
+            value = 1 if event_type in {"MESH_LINKUP", "MESH_ACTIVELINK_SWITCH"} else 0
+            raw_ref = f"archive://raw_file/{row['raw_file_id']}#line={row['raw_line_number']}"
+            points.append(self._point(stamp, "mesh_state", value, "状态", "latest", raw_ref))
+        return self._thin(points, budget)
+
+    def _events(
+        self, connection: sqlite3.Connection, start: datetime, end: datetime, mr_id: str, limit: int,
+    ) -> list[dict[str, Any]]:
+        events: list[dict[str, Any]] = []
+        mr_where, mr_params = self._where_mr(mr_id)
+        rows = connection.execute(
+            f"""
+            SELECT id,ts,event_type,severity,mr_id,title,message,details_json
+            FROM ground_unattended_events
+            WHERE site_id=? AND julianday(ts)>=julianday(?) AND julianday(ts)<=julianday(?) {mr_where}
+            ORDER BY ts,id LIMIT ?
+            """,
+            (self.site_id, start.isoformat(), end.isoformat(), *mr_params, limit),
+        ).fetchall()
+        for row in rows:
+            stamp = _iso(row["ts"])
+            if not stamp:
+                continue
+            events.append({
+                "event_id": f"archive-event-{row['id']}",
+                "timestamp": stamp,
+                "event_type": str(row["event_type"] or "archive_event"),
+                "metric_id": "mr_online" if "online" in str(row["event_type"] or "") else "mesh_state",
+                "label": str(row["title"] or row["event_type"] or "历史事件"),
+                "severity": str(row["severity"] or "info").lower() if str(row["severity"] or "info").lower() in {"info", "warning", "error"} else "info",
+                "source_id": "ground.archive.events",
+                "time_semantic": "event_time",
+                "raw_ref": f"archive://index.sqlite#ground_unattended_events/id={row['id']}",
+                "details": {"message": str(row["message"] or ""), **_json_details(row["details_json"])},
+            })
+        return events
+
+    @staticmethod
+    def _point(stamp: datetime, metric: str, value: object, unit: str, aggregation: str, raw_ref: str) -> dict[str, Any]:
+        numeric = float(value) if isinstance(value, (int, float)) else None
+        return {
+            "timestamp": stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "metric": metric,
+            "value": numeric,
+            "unit": unit,
+            "source_id": "ground.fleet_ping" if metric in {"ping_rtt", "ping_loss"} else "ground.archive",
+            "data_quality": "gap" if numeric is None else "aggregated",
+            "aggregation_type": aggregation,
+            "raw_ref": raw_ref,
+        }
+
+    @staticmethod
+    def _thin(points: list[dict[str, Any]], budget: int) -> list[dict[str, Any]]:
+        if len(points) <= budget:
+            return points
+        bucket_count = max(1, budget // 4)
+        stride = max(1, (len(points) + bucket_count - 1) // bucket_count)
+        result: list[dict[str, Any]] = []
+        for offset in range(0, len(points), stride):
+            bucket = points[offset:offset + stride]
+            candidate_indexes = {0, len(bucket) - 1}
+            valid_indexes = [index for index, item in enumerate(bucket) if item["value"] is not None]
+            if valid_indexes:
+                candidate_indexes.add(min(valid_indexes, key=lambda index: float(bucket[index]["value"])))
+                candidate_indexes.add(max(valid_indexes, key=lambda index: float(bucket[index]["value"])))
+            result.extend(bucket[index] for index in sorted(candidate_indexes))
+        return result[:budget]
+
+
+__all__ = ["ARCHIVE_ROOT_ENV", "ARCHIVE_SOURCE_MODE", "GroundArchiveHistoryV2Error", "GroundArchiveHistoryV2Service"]
