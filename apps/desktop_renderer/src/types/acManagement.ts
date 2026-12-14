@@ -3,7 +3,7 @@ import type { AcMeshLinkRecord } from './acMeshLink'
 import type { DeviceEngineeringContext } from './deviceManagement'
 export interface AcOverview {
   ap_groups?: {
-    status: 'SUCCESS' | 'EMPTY' | 'UNAVAILABLE' | 'FAILED'
+    status: 'SUCCESS' | 'PARTIAL' | 'EMPTY' | 'UNAVAILABLE' | 'FAILED'
     message: string
     attempted_at: string
     collected_at: string
