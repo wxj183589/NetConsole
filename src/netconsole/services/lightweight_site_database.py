@@ -95,6 +95,7 @@ _PROJECTED_COLUMNS = {
 }
 _MIGRATION_TABLES = frozenset(_DESIGN | _ORGANIZATION | _PROJECTED_COLUMNS.keys() | {
     "ap_extension_points", "device_groups", "ap_optical_treatment", "ap_optical_treatment_events",
+    "trackside_ap_optical_lifecycle",
 })
 _INITIALIZED_RUNTIME_ROWS = (
     "device_interface_retention_meta", "device_lldp_retention_meta", "device_optical_retention_meta",
@@ -104,6 +105,7 @@ _INITIALIZED_RUNTIME_ROWS = (
 )
 _SITE_SCOPED = frozenset({
     "device_groups", "ap_extension_points", "ap_optical_treatment", "ap_optical_treatment_events",
+    "trackside_ap_optical_lifecycle",
     "device_interfaces", "device_lldp_neighbors", "device_optical_modules",
 })
 
@@ -116,6 +118,7 @@ _BUSINESS_KEYS = {
     "ac_fit_ap_resources": ("ac_device_uuid", "ap_uuid"),
     "ap_optical_treatment": ("site_id", "ap_identity"),
     "ap_optical_treatment_events": ("event_uuid",),
+    "trackside_ap_optical_lifecycle": ("site_id", "ap_uuid", "optical_interface"),
     "rail_ap_design_project": ("name",),
     "rail_ap_design_version": ("project_id", "number"),
     "ap_extension_points": ("belong_type", "section_id"),
@@ -363,7 +366,7 @@ def engineering_difference(incoming: Path, existing: Path) -> str:
 
 _TRACKSIDE_TABLES = (
     "ac_fit_ap_resources", "ap_extension_points", "ap_optical_treatment",
-    "ap_optical_treatment_events", "rail_infra_ap_assignment",
+    "ap_optical_treatment_events", "trackside_ap_optical_lifecycle", "rail_infra_ap_assignment",
     "device_interfaces", "device_lldp_neighbors", "device_optical_modules", "ac_fit_ap_optical",
 )
 

@@ -432,6 +432,69 @@ def test_database_migration_backfills_treatment_serial_only_when_identity_is_uni
     assert stats == {"MATCHED": 1, "UNMATCHED": 1, "AMBIGUOUS": 1}
 
 
+def test_database_migration_backfills_independent_trackside_ap_optical_lifecycle(tmp_path):
+    db = Database(tmp_path / "devices.db")
+    db.initialize()
+    site_id = AcRepository(db).site_id
+    with db.connect() as conn:
+        extension_id = conn.execute(
+            """
+            INSERT INTO ap_extension_points (site_id, ap_name, created_at, updated_at)
+            VALUES (?, 'AP-migrate', '2026-12-15T01:00:00', '2026-12-15T01:00:00')
+            RETURNING id
+            """,
+            (site_id,),
+        ).fetchone()[0]
+        conn.execute(
+            """
+            INSERT INTO ap_identity_entities (
+                entity_id, site_id, ac_ap_uuid, base_record_id,
+                effective_source, identity_status, created_at, updated_at
+            ) VALUES ('entity:migrate', ?, 'ap-migrate', ?, 'base_data', 'matched', ?, ?)
+            """,
+            (site_id, f"ap:{extension_id}", "2026-12-15T01:00:00", "2026-12-15T01:00:00"),
+        )
+        conn.execute(
+            """
+            INSERT INTO ap_optical_treatment (
+                site_id, ap_identity, ap_uuid, switch_device_id, switch_name,
+                switch_interface, first_detected_at, last_abnormal_at,
+                current_switch_rx_dbm, current_status, source_revision,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                site_id, "ap-migrate", "ap-migrate", "sw-migrate", "SW-Migrate",
+                "GE1/0/1", "2026-12-15T01:00:00", "2026-12-15T01:05:00",
+                "-18", "ABNORMAL", "rev-1", "2026-12-15T01:00:00", "2026-12-15T01:05:00",
+            ),
+        )
+        conn.execute("DROP TABLE trackside_ap_optical_lifecycle")
+        conn.execute(
+            "UPDATE schema_metadata SET value=? WHERE key='schema_version'",
+            ("2026.12.08.lldp_device_identity_v1",),
+        )
+        conn.commit()
+
+    db.initialize()
+    with db.connect_readonly() as conn:
+        lifecycle = conn.execute(
+            "SELECT * FROM trackside_ap_optical_lifecycle "
+            "WHERE site_id=? AND ap_uuid='ap-migrate'",
+            (site_id,),
+        ).fetchone()
+        assert lifecycle is not None
+        assert lifecycle["status"] == "ACTIVE"
+        assert lifecycle["first_attenuation_at"] == "2026-12-15T01:00:00"
+        assert lifecycle["last_attenuation_at"] == "2026-12-15T01:05:00"
+        assert lifecycle["last_recovered_at"] == ""
+        assert lifecycle["optical_interface"] == "GigabitEthernet1/0/1"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM ap_optical_treatment WHERE site_id=?",
+            (site_id,),
+        ).fetchone()[0] == 1
+
+
 def test_database_initialize_recreates_empty_legacy_fit_ap_resource_table(tmp_path):
     db = Database(tmp_path / "devices.db")
     db.initialize()

@@ -28,6 +28,29 @@ def _optical_row(ap_uuid: str, rx: str, collected_at: str) -> dict[str, object]:
     }
 
 
+def _seed_trackside_identity(repository: AcRepository, ap_uuid: str) -> None:
+    with repository.database.connect() as connection:
+        site_id = repository.site_id
+        extension_id = connection.execute(
+            """
+            INSERT INTO ap_extension_points (site_id, ap_name, created_at, updated_at)
+            VALUES (?, ?, '2026-12-15T00:00:00', '2026-12-15T00:00:00')
+            RETURNING id
+            """,
+            (site_id, f"AP-{ap_uuid}"),
+        ).fetchone()[0]
+        connection.execute(
+            """
+            INSERT INTO ap_identity_entities (
+                entity_id, site_id, ac_ap_uuid, base_record_id,
+                effective_source, identity_status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'base_data', 'matched',
+                      '2026-12-15T00:00:00', '2026-12-15T00:00:00')
+            """,
+            (f"entity:{ap_uuid}", site_id, ap_uuid, f"ap:{extension_id}"),
+        )
+
+
 def test_optical_current_keeps_only_previous_and_current_state(tmp_path) -> None:
     repository = AcRepository(Database(tmp_path / "devices.db"))
     repository.database.initialize()
@@ -98,6 +121,134 @@ def test_ap_optical_treatment_is_one_row_across_abnormal_recovery_and_recurrence
             [{**base, "rx_power": "-14.30", "status": "success", "collected_at": f"2026-08-02T00:01:{index:02d}"}],
         )
     assert len(repository.list_ap_optical_treatments()) == 1
+
+
+def test_trackside_ap_optical_lifecycle_keeps_one_endpoint_across_recurrence(tmp_path) -> None:
+    repository = AcRepository(Database(tmp_path / "devices.db"))
+    repository.database.initialize()
+    _seed_trackside_identity(repository, "ap-life-1")
+    base = {
+        "ap_uuid": "ap-life-1",
+        "ap_name": "AP-Life-1",
+        "ap_mac": "0011-2233-4455",
+        "switch_device_id": "switch-life-1",
+        "switch_name": "SW-Life-1",
+        "switch_interface": "GE1/0/1",
+    }
+
+    def collect(timestamp: str, *, abnormal: bool, rx: str) -> None:
+        repository.replace_fit_ap_optical(
+            "ac-life-1",
+            [{
+                **base,
+                "rx_power": rx,
+                "switch_rx_power": rx,
+                "switch_collected_at": timestamp,
+                "ap_optical_status": "warning" if abnormal else "success",
+                "switch_optical_status": "warning" if abnormal else "success",
+                "status": "success",
+                "collected_at": timestamp,
+            }],
+        )
+
+    collect("2026-12-15T00:00:00", abnormal=True, rx="-18")
+    first = repository.list_trackside_ap_optical_lifecycles("ap-life-1")
+    assert len(first) == 1
+    assert first[0]["status"] == "ACTIVE"
+    assert first[0]["first_attenuation_at"] == "2026-12-15T00:00:00"
+    assert first[0]["last_attenuation_at"] == "2026-12-15T00:00:00"
+    assert first[0]["last_recovered_at"] == ""
+
+    collect("2026-12-15T00:01:00", abnormal=True, rx="-19")
+    continuous = repository.list_trackside_ap_optical_lifecycles("ap-life-1")[0]
+    assert len(repository.list_trackside_ap_optical_lifecycles("ap-life-1")) == 1
+    assert continuous["first_attenuation_at"] == first[0]["first_attenuation_at"]
+    assert continuous["last_attenuation_at"] == "2026-12-15T00:01:00"
+
+    collect("2026-12-15T00:02:00", abnormal=False, rx="-10")
+    recovered = repository.list_trackside_ap_optical_lifecycles("ap-life-1")[0]
+    assert recovered["status"] == "RECOVERED"
+    assert recovered["last_recovered_at"] == "2026-12-15T00:02:00"
+
+    collect("2026-12-15T00:03:00", abnormal=True, rx="-20")
+    recurrent = repository.list_trackside_ap_optical_lifecycles("ap-life-1")[0]
+    assert recurrent["status"] == "ACTIVE"
+    assert recurrent["last_recovered_at"] == ""
+    assert recurrent["first_attenuation_at"] == first[0]["first_attenuation_at"]
+    assert recurrent["last_attenuation_at"] == "2026-12-15T00:03:00"
+
+    collect("2026-12-15T00:04:00", abnormal=False, rx="-9")
+    final = repository.list_trackside_ap_optical_lifecycles("ap-life-1")[0]
+    assert final["status"] == "RECOVERED"
+    assert final["last_recovered_at"] == "2026-12-15T00:04:00"
+
+    with repository.database.connect() as connection:
+        connection.execute("DELETE FROM optical_history WHERE site_id=?", (repository.site_id,))
+        assert connection.execute(
+            "SELECT COUNT(*) FROM trackside_ap_optical_lifecycle WHERE site_id=?",
+            (repository.site_id,),
+        ).fetchone()[0] == 1
+
+
+def test_ordinary_ap_optical_history_does_not_create_trackside_lifecycle(tmp_path) -> None:
+    repository = AcRepository(Database(tmp_path / "devices.db"))
+    repository.database.initialize()
+    repository.replace_fit_ap_optical(
+        "ac-ordinary",
+        [{
+            "ap_uuid": "ap-ordinary",
+            "ap_name": "AP-ordinary",
+            "rx_power": "-18",
+            "status": "warning",
+            "collected_at": "2026-12-15T00:00:00",
+        }],
+    )
+    assert repository.list_trackside_ap_optical_lifecycles("ap-ordinary") == []
+
+
+def test_delete_fit_ap_removes_its_trackside_optical_lifecycle(tmp_path) -> None:
+    repository = AcRepository(Database(tmp_path / "devices.db"))
+    repository.database.initialize()
+    repository.replace_fit_ap_resources(
+        "ac-delete",
+        [{"ap_uuid": "ap-delete", "ap_name": "AP-delete"}],
+    )
+    with repository.database.connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO trackside_ap_optical_lifecycle (
+                site_id, ap_uuid, optical_interface, status,
+                first_attenuation_at, last_attenuation_at, updated_at
+            ) VALUES (?, 'ap-delete', 'GigabitEthernet1/0/1', 'ACTIVE', 't1', 't1', 't1')
+            """,
+            (repository.site_id,),
+        )
+    assert repository.delete_fit_aps("ac-delete", ["ap-delete"]) == 1
+    assert repository.list_trackside_ap_optical_lifecycles("ap-delete") == []
+
+
+def test_trackside_ap_optical_lifecycle_isolated_by_site_ap_and_interface(tmp_path) -> None:
+    database = Database(tmp_path / "devices.db")
+    database.initialize()
+    with database.connect() as connection:
+        for site_id, ap_uuid, interface in (
+            ("site-a", "ap-1", "GigabitEthernet1/0/1"),
+            ("site-b", "ap-1", "GigabitEthernet1/0/1"),
+            ("site-a", "ap-2", "GigabitEthernet1/0/1"),
+            ("site-a", "ap-1", "GigabitEthernet1/0/2"),
+        ):
+            connection.execute(
+                """
+                INSERT INTO trackside_ap_optical_lifecycle (
+                    site_id, ap_uuid, optical_interface, status,
+                    first_attenuation_at, last_attenuation_at, updated_at
+                ) VALUES (?, ?, ?, 'ACTIVE', 't1', 't1', 't1')
+                """,
+                (site_id, ap_uuid, interface),
+            )
+        assert connection.execute(
+            "SELECT COUNT(*) FROM trackside_ap_optical_lifecycle"
+        ).fetchone()[0] == 4
 
 
 def test_treatment_unique_key_scales_to_1500_aps(tmp_path) -> None:

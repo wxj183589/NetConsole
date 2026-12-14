@@ -1074,6 +1074,7 @@ class DeviceRepository:
             ("fit_ap_resource_recent", "ac_device_uuid"),
             ("fit_ap_unauthenticated_recent", "ac_device_uuid"),
             ("ap_resource_snapshots", "ac_device_uuid"),
+            ("trackside_ap_optical_lifecycle", "device_uid"),
         ):
             if self._table_exists(conn, table):
                 conn.execute(f'DELETE FROM "{table}" WHERE "{column}"=?', (device_uuid,))
@@ -1093,6 +1094,12 @@ class DeviceRepository:
                     "DELETE FROM optical_history WHERE ap_uuid IN ("
                     f"{placeholders}) OR switch_device_id=?",
                     [*values, device_uuid],
+                )
+            if self._table_exists(conn, "trackside_ap_optical_lifecycle"):
+                conn.execute(
+                    "DELETE FROM trackside_ap_optical_lifecycle WHERE ap_uuid IN ("
+                    f"{placeholders})",
+                    values,
                 )
         if self._table_exists(conn, "ap_optical_history"):
             conn.execute("DELETE FROM ap_optical_history WHERE device_uuid=?", (device_uuid,))
@@ -1305,7 +1312,7 @@ class DeviceRepository:
         if ap_uuids:
             placeholders = ",".join("?" for _ in ap_uuids)
             values = sorted(ap_uuids)
-            for table in ("fit_ap_radio_current", "optical_current"):
+            for table in ("fit_ap_radio_current", "optical_current", "trackside_ap_optical_lifecycle"):
                 if self._table_exists(conn, table):
                     conn.execute(
                         f'DELETE FROM "{table}" WHERE ap_uuid IN ({placeholders})',
@@ -1324,6 +1331,10 @@ class DeviceRepository:
         if self._table_exists(conn, "optical_current"):
             conn.execute(
                 "DELETE FROM optical_current WHERE switch_device_id=?", (device_uuid,)
+            )
+        if self._table_exists(conn, "trackside_ap_optical_lifecycle"):
+            conn.execute(
+                "DELETE FROM trackside_ap_optical_lifecycle WHERE device_uid=?", (device_uuid,)
             )
         conn.execute(
             "DELETE FROM rail_infra_relation_state WHERE source_uid=? OR target_uid=?",

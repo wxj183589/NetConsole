@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -722,6 +723,157 @@ def _record_ap_optical_treatment_event(
     return values
 
 
+def update_trackside_ap_optical_lifecycle(
+    conn,
+    *,
+    site_id: str,
+    ap_uuid: str,
+    source_row: dict[str, Any],
+    now: str,
+    threshold_dbm: float | None = None,
+) -> dict[str, Any] | None:
+    """Maintain one independent attenuation lifecycle per AP optical endpoint."""
+
+    site_id = _text(site_id)
+    ap_uuid = _text(ap_uuid)
+    if not site_id or not ap_uuid:
+        return None
+    if not _is_trackside_ap_scope(conn, site_id=site_id, ap_uuid=ap_uuid):
+        return None
+    try:
+        conn.execute("SELECT 1 FROM trackside_ap_optical_lifecycle LIMIT 1")
+    except sqlite3.Error:
+        return None
+
+    ap_identity = _text(source_row.get("ap_identity")) or ap_uuid
+    rows = _current_side_rows(conn, site_id, ap_identity, ap_uuid=ap_uuid)
+    ap_row = rows.get("AP") or {}
+    switch_row = rows.get("SWITCH") or {}
+    ap_status = _canonical_status(ap_row.get("status"))
+    switch_status = _canonical_status(switch_row.get("status"))
+    if not (ap_status in OPTICAL_ISSUE_STATUSES or switch_status in OPTICAL_ISSUE_STATUSES):
+        if _source_observation_is_non_valid(source_row):
+            return None
+        if not any(_has_real_data(row) for row in rows.values()):
+            return None
+
+    optical_interface = normalize_interface_name(
+        _first(
+            switch_row,
+            "switch_interface",
+            "neighbor_interface",
+            "interface_name",
+        )
+        or _first(source_row, "switch_interface", "neighbor_interface", "optical_interface", "interface_name")
+    )
+    device_uid = _text(
+        _first(switch_row, "switch_device_id", "device_uuid")
+        or _first(source_row, "switch_device_id", "device_uuid")
+    )
+    if not optical_interface or not device_uid:
+        return None
+
+    collected = [
+        _text(row.get("collected_at"))
+        for row in rows.values()
+        if _text(row.get("collected_at"))
+    ]
+    source_collected = _text(source_row.get("collected_at"))
+    if source_collected:
+        collected.append(source_collected)
+    latest_collected = max(collected or [now])
+    abnormal = ap_status in OPTICAL_ISSUE_STATUSES or switch_status in OPTICAL_ISSUE_STATUSES
+    severity = _event_issue_status(ap_status, switch_status)
+    current_rx = _side_rx(rows, "SWITCH") or _side_rx(rows, "AP")
+    threshold_text = _number_text(threshold_dbm) or _number_text(
+        _first(source_row, "attenuation_threshold_dbm", "optical_threshold_dbm", "threshold_dbm")
+    )
+    threshold_basis = _text(
+        _first(source_row, "threshold_basis", "optical_threshold_basis", "attenuation_basis")
+    ) or ("configured_rx_threshold_dbm" if threshold_text else "")
+    source_revision = _text(source_row.get("source_revision") or source_row.get("collect_run_uuid"))
+    device_name = _text(_first(switch_row, "switch_name", "neighbor_device_name") or _first(source_row, "switch_name", "neighbor_device_name"))
+    interface_identity = f"{device_uid}:{optical_interface}"
+    existing = conn.execute(
+        "SELECT * FROM trackside_ap_optical_lifecycle "
+        "WHERE site_id=? AND ap_uuid=? AND optical_interface=?",
+        (site_id, ap_uuid, optical_interface),
+    ).fetchone()
+    previous = dict(existing) if existing is not None else {}
+
+    values = {
+        "site_id": site_id,
+        "ap_uuid": ap_uuid,
+        "optical_interface": optical_interface,
+        "status": "ACTIVE" if abnormal else "RECOVERED",
+        "first_attenuation_at": _text(previous.get("first_attenuation_at")) or latest_collected,
+        "last_attenuation_at": _text(previous.get("last_attenuation_at")),
+        "last_recovered_at": _text(previous.get("last_recovered_at")),
+        "severity": severity or _text(previous.get("severity")),
+        "threshold_dbm": threshold_text or _text(previous.get("threshold_dbm")),
+        "threshold_basis": threshold_basis or _text(previous.get("threshold_basis")),
+        "current_rx_dbm": current_rx or _text(previous.get("current_rx_dbm")),
+        "device_uid": device_uid,
+        "device_name": device_name or _text(previous.get("device_name")),
+        "interface_identity": interface_identity,
+        "source_revision": source_revision or _text(previous.get("source_revision")),
+        "updated_at": now,
+    }
+    if abnormal:
+        values["last_attenuation_at"] = latest_collected
+        values["last_recovered_at"] = ""
+    elif existing is None:
+        return None
+    elif _text(previous.get("status")) == "RECOVERED":
+        values["first_attenuation_at"] = _text(previous.get("first_attenuation_at"))
+        values["last_attenuation_at"] = _text(previous.get("last_attenuation_at"))
+        values["last_recovered_at"] = _text(previous.get("last_recovered_at"))
+    else:
+        values["last_recovered_at"] = latest_collected
+
+    if existing is None:
+        values["created_at"] = now
+        fields = tuple(values)
+        conn.execute(
+            "INSERT INTO trackside_ap_optical_lifecycle ("
+            + ", ".join(fields)
+            + ") VALUES ("
+            + ", ".join("?" for _ in fields)
+            + ")",
+            [values[field] for field in fields],
+        )
+    else:
+        fields = tuple(field for field in values if field not in {"site_id", "ap_uuid", "optical_interface"})
+        conn.execute(
+            "UPDATE trackside_ap_optical_lifecycle SET "
+            + ", ".join(f"{field}=?" for field in fields)
+            + " WHERE site_id=? AND ap_uuid=? AND optical_interface=?",
+            [*[values[field] for field in fields], site_id, ap_uuid, optical_interface],
+        )
+    return values
+
+
+def _is_trackside_ap_scope(conn, *, site_id: str, ap_uuid: str) -> bool:
+    """Require an exact AP-identity to trackside engineering-record link."""
+
+    try:
+        return conn.execute(
+            """
+            SELECT 1
+            FROM ap_identity_entities e
+            JOIN ap_extension_points p
+              ON p.id = CAST(REPLACE(e.base_record_id, 'ap:', '') AS INTEGER)
+            WHERE e.ac_ap_uuid = ?
+              AND e.site_id IN (?, 'current')
+              AND COALESCE(p.site_id, '') IN ('', ?)
+            LIMIT 1
+            """,
+            (ap_uuid, site_id, site_id),
+        ).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
 def update_ap_optical_treatment(
     conn,
     *,
@@ -752,6 +904,14 @@ def update_ap_optical_treatment(
         return None
     if not (ap_abnormal or switch_abnormal) and not any(_has_real_data(row) for row in rows.values()):
         return None
+    update_trackside_ap_optical_lifecycle(
+        conn,
+        site_id=site_id,
+        ap_uuid=_text(source_row.get("ap_uuid")) or _text((ap_row or {}).get("ap_uuid")),
+        source_row=source_row,
+        now=now,
+        threshold_dbm=threshold_dbm,
+    )
     abnormal_side = "BOTH" if ap_abnormal and switch_abnormal else "AP" if ap_abnormal else "SWITCH" if switch_abnormal else "NONE"
     current_status = "ABNORMAL" if abnormal_side != "NONE" else "NORMAL"
     identity_params = (site_id, ap_identity)
@@ -930,6 +1090,7 @@ __all__ = [
     "build_optical_projection",
     "merge_optical_current_rows",
     "optical_ap_identity",
+    "update_trackside_ap_optical_lifecycle",
     "update_ap_optical_treatment",
     "upsert_optical_current_and_history",
 ]

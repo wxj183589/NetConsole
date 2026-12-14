@@ -2242,6 +2242,23 @@ class AcRepository:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def list_trackside_ap_optical_lifecycles(
+        self, ap_uuid: str | None = None
+    ) -> list[dict[str, object | None]]:
+        with self.database.connect_readonly() as conn:
+            clauses = ["site_id = ?"]
+            params: list[object] = [self.site_id]
+            if ap_uuid:
+                clauses.append("ap_uuid = ?")
+                params.append(str(ap_uuid))
+            rows = conn.execute(
+                "SELECT * FROM trackside_ap_optical_lifecycle WHERE "
+                + " AND ".join(clauses)
+                + " ORDER BY ap_uuid, optical_interface",
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def list_ap_optical_treatment_events(self) -> list[dict[str, object | None]]:
         """List the historical AP optical lifecycle authority.
 
@@ -2994,6 +3011,14 @@ class AcRepository:
                 [ac_device_uuid, *ap_uuids],
             ).rowcount
             conn.execute(f"DELETE FROM ac_fit_ap_optical WHERE ac_device_uuid = ? AND ap_uuid IN ({placeholders})", [ac_device_uuid, *ap_uuids])
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                ("trackside_ap_optical_lifecycle",),
+            ).fetchone():
+                conn.execute(
+                    f"DELETE FROM trackside_ap_optical_lifecycle WHERE site_id = ? AND ap_uuid IN ({placeholders})",
+                    [self.site_id, *ap_uuids],
+                )
             conn.execute(
                 f"DELETE FROM ac_fit_ap_details WHERE ac_device_uuid = ? "
                 f"AND ap_uuid IN ({placeholders})",
@@ -3462,6 +3487,7 @@ class AcRepository:
                 ap_identity=str(ap_projection["ap_identity"]),
                 source_row=payload,
                 now=now,
+                threshold_dbm=threshold_dbm,
             )
 
     def _append_resource_lldp_history(

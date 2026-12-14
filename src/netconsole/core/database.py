@@ -33,9 +33,10 @@ from netconsole.core.sqlite_utils import (
 )
 from netconsole.core.startup_detailed_profile import startup_profile
 from netconsole.models.device_address import InvalidDeviceAddressError, normalize_ip_address
+from netconsole.utils.interface_normalize import normalize_interface_name
 
 
-CURRENT_SCHEMA_VERSION = "2026.12.08.lldp_device_identity_v1"
+CURRENT_SCHEMA_VERSION = "2026.12.15.trackside_ap_optical_lifecycle_v1"
 
 DEVICE_CLASSIFICATION_COLUMNS = (
     "project_phase",
@@ -404,6 +405,9 @@ def _trackside_ap_revision_schema(*, include_legacy_ap_metadata: bool = True) ->
             "ac_fit_ap_unauthenticated",
         ),
         "trackside_ap_optical_revision": ("ac_fit_ap_optical",),
+        "trackside_ap_optical_lifecycle_revision": (
+            "trackside_ap_optical_lifecycle",
+        ),
         "trackside_ap_history_revision": (
             "ap_lldp_history",
             "ac_fit_ap_lldp_history",
@@ -413,6 +417,7 @@ def _trackside_ap_revision_schema(*, include_legacy_ap_metadata: bool = True) ->
             "optical_current",
             "optical_history",
             "ap_optical_treatment",
+            "trackside_ap_optical_lifecycle",
         ),
         "trackside_ap_export_history_revision": (
             "ac_fit_ap_resource_history",
@@ -1975,6 +1980,35 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ap_optical_treatment_events_backfill_key
 CREATE UNIQUE INDEX IF NOT EXISTS idx_ap_optical_treatment_events_one_open
     ON ap_optical_treatment_events(site_id, ap_identity)
     WHERE event_status = 'OPEN';
+
+CREATE TABLE IF NOT EXISTS trackside_ap_optical_lifecycle (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id TEXT NOT NULL,
+    ap_uuid TEXT NOT NULL,
+    optical_interface TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE'
+        CHECK (status IN ('ACTIVE', 'RECOVERED')),
+    first_attenuation_at TEXT NOT NULL DEFAULT '',
+    last_attenuation_at TEXT NOT NULL DEFAULT '',
+    last_recovered_at TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT '',
+    threshold_dbm TEXT NOT NULL DEFAULT '',
+    threshold_basis TEXT NOT NULL DEFAULT '',
+    current_rx_dbm TEXT NOT NULL DEFAULT '',
+    device_uid TEXT NOT NULL DEFAULT '',
+    device_name TEXT NOT NULL DEFAULT '',
+    interface_identity TEXT NOT NULL DEFAULT '',
+    source_revision TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    UNIQUE(site_id, ap_uuid, optical_interface)
+);
+CREATE INDEX IF NOT EXISTS idx_trackside_ap_optical_lifecycle_status
+    ON trackside_ap_optical_lifecycle(site_id, status);
+CREATE INDEX IF NOT EXISTS idx_trackside_ap_optical_lifecycle_ap
+    ON trackside_ap_optical_lifecycle(site_id, ap_uuid, optical_interface);
+CREATE INDEX IF NOT EXISTS idx_trackside_ap_optical_lifecycle_device
+    ON trackside_ap_optical_lifecycle(site_id, device_uid, optical_interface);
 """
 
 AC_FIT_AP_RADIO_HISTORY_SCHEMA = """
@@ -2658,6 +2692,7 @@ class Database:
             identity_schema_migration = False
             fit_ap_entity_resource_scope_migration = False
             trackside_ap_location_migration = False
+            trackside_ap_optical_lifecycle_migration = False
             rail_base_identity_migration = False
             device_deletion_policy_migration = False
             maintenance_required = True
@@ -2698,6 +2733,9 @@ class Database:
                     trackside_ap_location_migration = (
                         self._requires_trackside_ap_location_migration(conn)
                     )
+                    trackside_ap_optical_lifecycle_migration = not self._table_exists(
+                        conn, "trackside_ap_optical_lifecycle"
+                    )
                     rail_base_identity_migration = (
                         self._requires_rail_base_identity_migration(conn)
                     )
@@ -2720,6 +2758,7 @@ class Database:
                         or identity_schema_migration
                         or fit_ap_entity_resource_scope_migration
                         or trackside_ap_location_migration
+                        or trackside_ap_optical_lifecycle_migration
                         or rail_base_identity_migration
                         or device_deletion_policy_migration
                         or self._requires_legacy_schema_compatibility_repair(conn)
@@ -2781,6 +2820,7 @@ class Database:
                         or classification_migration
                         or fit_ap_entity_resource_scope_migration
                         or trackside_ap_location_migration
+                        or trackside_ap_optical_lifecycle_migration
                         or rail_base_identity_migration
                         or device_deletion_policy_migration
                     ):
@@ -2797,6 +2837,8 @@ class Database:
                             if fit_ap_entity_resource_scope_migration
                             else "trackside-ap-location"
                             if trackside_ap_location_migration
+                            else "trackside-ap-optical-lifecycle"
+                            if trackside_ap_optical_lifecycle_migration
                             else "rail-base-identity-relations",
                         )
                 initialize_sqlite_wal(conn)
@@ -2825,6 +2867,8 @@ class Database:
                 self._backfill_ap_identity_radio_evidence(conn)
                 set_stage("ap_optical_treatment_serial_backfill")
                 self._backfill_ap_optical_treatment_serial_numbers(conn)
+                set_stage("trackside_ap_optical_lifecycle_backfill")
+                self._backfill_trackside_ap_optical_lifecycle(conn)
                 set_stage("rail_base_master_identity_backfill")
                 self._backfill_rail_base_master_ids(conn)
                 set_stage("classification_validation")
@@ -2845,6 +2889,7 @@ class Database:
                     or identity_schema_migration
                     or fit_ap_entity_resource_scope_migration
                     or trackside_ap_location_migration
+                    or trackside_ap_optical_lifecycle_migration
                     or rail_base_identity_migration
                     or device_deletion_policy_migration
                     or schema_version_before != CURRENT_SCHEMA_VERSION
@@ -2881,6 +2926,7 @@ class Database:
                     or classification_migration
                     or fit_ap_entity_resource_scope_migration
                     or trackside_ap_location_migration
+                    or trackside_ap_optical_lifecycle_migration
                     or rail_base_identity_migration
                     or device_deletion_policy_migration
                 ):
@@ -2892,6 +2938,9 @@ class Database:
                         fit_ap_entity_resource_scope_migration=fit_ap_entity_resource_scope_migration,
                         trackside_ap_location_migration=(
                             trackside_ap_location_migration
+                        ),
+                        trackside_ap_optical_lifecycle_migration=(
+                            trackside_ap_optical_lifecycle_migration
                         ),
                         rail_base_identity_migration=rail_base_identity_migration,
                         legacy_operation_status_counts=(
@@ -4558,6 +4607,87 @@ class Database:
         except Exception:
             pass
 
+    def _backfill_trackside_ap_optical_lifecycle(self, conn: sqlite3.Connection) -> None:
+        """Seed the independent lifecycle from the legacy AP treatment summary."""
+
+        if not self._table_exists(conn, "trackside_ap_optical_lifecycle") or not self._table_exists(
+            conn, "ap_optical_treatment"
+        ):
+            return
+        rows = conn.execute("SELECT * FROM ap_optical_treatment").fetchall()
+        for row in rows:
+            item = dict(row)
+            site_id = str(item.get("site_id") or "").strip()
+            ap_uuid = str(item.get("ap_uuid") or "").strip()
+            optical_interface = normalize_interface_name(item.get("switch_interface"))
+            first_at = str(item.get("first_detected_at") or "").strip()
+            if (
+                not site_id
+                or not ap_uuid
+                or not optical_interface
+                or not first_at
+                or not self._is_trackside_ap_identity(conn, site_id=site_id, ap_uuid=ap_uuid)
+            ):
+                continue
+            status = "ACTIVE" if str(item.get("current_status") or "").upper() == "ABNORMAL" else "RECOVERED"
+            last_attenuation = str(item.get("last_abnormal_at") or "").strip() or first_at
+            last_recovered = str(item.get("last_resolved_at") or "").strip() if status == "RECOVERED" else ""
+            device_uid = str(item.get("switch_device_id") or "").strip()
+            now = str(item.get("updated_at") or item.get("created_at") or datetime.now().isoformat(timespec="seconds"))
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO trackside_ap_optical_lifecycle (
+                    site_id, ap_uuid, optical_interface, status,
+                    first_attenuation_at, last_attenuation_at, last_recovered_at,
+                    severity, threshold_dbm, threshold_basis, current_rx_dbm,
+                    device_uid, device_name, interface_identity, source_revision,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'legacy_ap_optical_treatment', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    site_id,
+                    ap_uuid,
+                    optical_interface,
+                    status,
+                    first_at,
+                    last_attenuation,
+                    last_recovered,
+                    str(
+                        item.get("current_abnormal_side")
+                        or item.get("first_abnormal_side")
+                        or ""
+                    ).strip(),
+                    str(item.get("current_switch_rx_dbm") or item.get("current_ap_rx_dbm") or "").strip(),
+                    device_uid,
+                    str(item.get("switch_name") or "").strip(),
+                    f"{device_uid}:{optical_interface}" if device_uid else optical_interface,
+                    str(item.get("source_revision") or "").strip(),
+                    now,
+                    now,
+                ),
+            )
+
+    @staticmethod
+    def _is_trackside_ap_identity(
+        conn: sqlite3.Connection, *, site_id: str, ap_uuid: str
+    ) -> bool:
+        try:
+            return conn.execute(
+                """
+                SELECT 1
+                FROM ap_identity_entities e
+                JOIN ap_extension_points p
+                  ON p.id = CAST(REPLACE(e.base_record_id, 'ap:', '') AS INTEGER)
+                WHERE e.ac_ap_uuid = ?
+                  AND e.site_id IN (?, 'current')
+                  AND COALESCE(p.site_id, '') IN ('', ?)
+                LIMIT 1
+                """,
+                (ap_uuid, site_id, site_id),
+            ).fetchone() is not None
+        except sqlite3.Error:
+            return False
+
     @staticmethod
     def _clean_migration_identity_value(value: object) -> str:
         text = str(value or "").strip()
@@ -5492,6 +5622,7 @@ class Database:
         classification_migration: bool,
         fit_ap_entity_resource_scope_migration: bool,
         trackside_ap_location_migration: bool,
+        trackside_ap_optical_lifecycle_migration: bool,
         rail_base_identity_migration: bool,
         legacy_operation_status_counts: dict[str, int],
     ) -> None:
@@ -5510,6 +5641,8 @@ class Database:
                     f"{fit_ap_entity_resource_scope_migration} "
                     "trackside_ap_location_migration="
                     f"{trackside_ap_location_migration} "
+                    "trackside_ap_optical_lifecycle_migration="
+                    f"{trackside_ap_optical_lifecycle_migration} "
                     "rail_base_identity_migration="
                     f"{rail_base_identity_migration} "
                     "legacy_operation_status_counts="
