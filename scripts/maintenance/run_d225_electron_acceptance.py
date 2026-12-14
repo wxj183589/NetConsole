@@ -285,7 +285,7 @@ def _probe(
     for route in routes:
         expression = """(async (target) => {
           history.pushState({}, '', target); window.dispatchEvent(new PopStateEvent('popstate'));
-          await new Promise(resolve => setTimeout(resolve, 900));
+          await new Promise(resolve => setTimeout(resolve, 2000));
           const body = document.body?.innerText || '';
           return { path: location.pathname, title: document.title, app: !!document.querySelector('#app'), body_preview: body.slice(0, 240) };
         })(%s)""" % json.dumps(route)
