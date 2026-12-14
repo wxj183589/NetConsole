@@ -112,6 +112,7 @@ export interface OrganizationAsset {
   engineering_properties: OrganizationEngineeringProperty[]
   legacy_project_phase?: ProjectPhase | null
   legacy_work_scope_status?: WorkScopeStatus | null
+  legacy_debugging_status?: EngineeringDebuggingStatus | null
 }
 
 export interface OrganizationCatalog {

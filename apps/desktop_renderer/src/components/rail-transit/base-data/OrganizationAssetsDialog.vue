@@ -27,9 +27,6 @@ const phaseFilter = ref<string[]>([])
 const debuggingFilter = ref<string[]>([])
 const unassigned = ref(props.add)
 const target = ref(props.add ? props.currentUid : '')
-const addProjects = ref<string[]>([])
-const removeProjects = ref<string[]>([])
-const propertyProjects = ref<string[]>([])
 const constructionStage = ref<OrganizationAsset['legacy_project_phase'] | ''>('')
 const debuggingStatus = ref<EngineeringDebuggingStatus | ''>('')
 const pending = ref<OrganizationBatch>()
@@ -45,10 +42,6 @@ const all = computed(() => catalog.value?.devices ?? [])
 const targets = computed(() => props.nodes.filter(node => node.kind !== 'section' && node.kind !== 'train' && node.source === 'engineering'))
 const groups = computed(() => [...new Set(all.value.map(asset => asset.group_name).filter(Boolean))])
 const types = computed(() => [...new Set(all.value.map(asset => asset.device_type).filter(Boolean))])
-const availablePropertyProjects = computed(() => catalog.value?.projects.filter(project => (
-  addProjects.value.includes(project.project_id)
-  || selected.value.some(deviceUuid => all.value.find(asset => asset.device_uuid === deviceUuid)?.project_ids.includes(project.project_id))
-)) ?? [])
 function stages(asset: OrganizationAsset) {
   return asset.engineering_properties.map(item => item.construction_stage)
 }
@@ -65,8 +58,7 @@ const filtered = computed(() => {
     && [asset.name, asset.address, asset.mac, asset.serial].some(value => value.toLocaleLowerCase().includes(query)))
 })
 const canPreview = computed(() => selected.value.length > 0 && selected.value.length <= 500
-  && (props.add ? Boolean(target.value) : Boolean(target.value || addProjects.value.length || removeProjects.value.length
-    || constructionStage.value || debuggingStatus.value)))
+  && (props.add ? Boolean(target.value) : Boolean(target.value || constructionStage.value || debuggingStatus.value)))
 
 onMounted(async () => {
   busy.value = true
@@ -114,8 +106,8 @@ async function execute(action: 'preview' | 'apply') {
   if (!catalog.value || busy.value) return
   const batch = action === 'apply' ? pending.value : {
     revision: catalog.value.revision, device_uuids: [...selected.value], node_uid: target.value,
-    add_projects: [...addProjects.value], remove_projects: [...removeProjects.value],
-    property_project_ids: [...propertyProjects.value], construction_stage: constructionStage.value || null,
+    add_projects: [], remove_projects: [], property_project_ids: [],
+    construction_stage: constructionStage.value || null,
     debugging_status: debuggingStatus.value || null,
   }
   if (!batch) return
@@ -192,21 +184,6 @@ async function showHistory() {
             </el-select>
           </el-form-item>
           <template v-if="!add">
-            <el-form-item label="添加建设项目">
-              <el-select v-model="addProjects" multiple filterable clearable>
-                <el-option v-for="project in catalog?.projects" :key="project.project_id" :label="engineeringProjectName(project.project_id, project.name)" :value="project.project_id" />
-              </el-select>
-            </el-form-item>
-            <el-form-item label="移除建设项目">
-              <el-select v-model="removeProjects" multiple filterable clearable>
-                <el-option v-for="project in catalog?.projects" :key="project.project_id" :label="engineeringProjectName(project.project_id, project.name)" :value="project.project_id" />
-              </el-select>
-            </el-form-item>
-            <el-form-item label="工程属性项目">
-              <el-select v-model="propertyProjects" multiple filterable clearable placeholder="留空则应用于全部现有项目">
-                <el-option v-for="project in availablePropertyProjects" :key="project.project_id" :label="engineeringProjectName(project.project_id, project.name)" :value="project.project_id" />
-              </el-select>
-            </el-form-item>
             <el-form-item label="建设阶段">
               <el-select v-model="constructionStage" clearable placeholder="保持当前状态">
                 <el-option label="一期" value="phase_1" /><el-option label="二期" value="phase_2" />

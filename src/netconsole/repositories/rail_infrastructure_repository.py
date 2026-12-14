@@ -1600,12 +1600,12 @@ class RailInfrastructureRepository:
                     request.construction_stage is not None
                     or request.debugging_status is not None
                 ) and not targets:
+                    # Project properties remain editable when present, but a
+                    # device-owned phase/debugging change must also work with
+                    # no project relationship at all.
                     targets = set(project_ids)
                 missing_targets = targets - property_map.keys()
-                if missing_targets or ((
-                    request.construction_stage is not None
-                    or request.debugging_status is not None
-                ) and not targets):
+                if missing_targets:
                     failures.append(OrganizationBatchFailureDTO(
                         device_uuid=device_uuid,
                         code="ENGINEERING_PROJECT_REQUIRED",
@@ -1618,10 +1618,18 @@ class RailInfrastructureRepository:
                         "construction_stage": request.construction_stage or current.construction_stage,
                         "debugging_status": request.debugging_status or current.debugging_status,
                     })
+                legacy_phase = asset.legacy_project_phase
+                legacy_debugging = asset.legacy_debugging_status
+                if request.construction_stage is not None:
+                    legacy_phase = request.construction_stage
+                if request.debugging_status is not None:
+                    legacy_debugging = request.debugging_status
                 result = asset.model_copy(update={
                     "node_uids": nodes,
                     "project_ids": project_ids,
                     "engineering_properties": [property_map[key] for key in sorted(property_map)],
+                    "legacy_project_phase": legacy_phase,
+                    "legacy_debugging_status": legacy_debugging,
                 })
                 if result != asset:
                     changes.append(OrganizationAssetChangeDTO(before=asset, after=result))
@@ -1702,12 +1710,42 @@ class RailInfrastructureRepository:
                     )
                     action = "update"
                 property_events.append((uid, project_id, action, old, new))
-            if before_properties != after_properties:
-                stages = {
-                    item.construction_stage for item in after_properties.values()
+            if (
+                before.legacy_project_phase != after.legacy_project_phase
+                or before.legacy_debugging_status != after.legacy_debugging_status
+            ):
+                device_columns = {
+                    str(row[1]) for row in conn.execute("PRAGMA table_info(devices)")
                 }
-                phase = next(iter(stages)) if len(stages) == 1 else "unspecified"
-                save_device_engineering(conn, uid, site_id, project_phase=phase)
+                if (
+                    before.legacy_project_phase != after.legacy_project_phase
+                    and "project_phase" not in device_columns
+                ):
+                    save_device_engineering(
+                        conn,
+                        uid,
+                        site_id,
+                        project_phase=after.legacy_project_phase or "unspecified",
+                    )
+                assignments: list[str] = []
+                values: list[object] = []
+                if (
+                    before.legacy_project_phase != after.legacy_project_phase
+                    and "project_phase" in device_columns
+                ):
+                    assignments.append("project_phase=?")
+                    values.append(after.legacy_project_phase or "unspecified")
+                if (
+                    before.legacy_debugging_status != after.legacy_debugging_status
+                    and "debugging_status" in device_columns
+                ):
+                    assignments.append("debugging_status=?")
+                    values.append(after.legacy_debugging_status or "unspecified")
+                if assignments:
+                    conn.execute(
+                        "UPDATE devices SET " + ", ".join(assignments) + " WHERE device_uuid=?",
+                        [*values, uid],
+                    )
         event_id = uuid4().hex
         # Store only stable identities and changed attributes in the engineering audit.
         payload = [

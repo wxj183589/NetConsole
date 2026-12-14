@@ -352,10 +352,21 @@ def test_organization_initializes_once_and_later_assets_require_link(tmp_path):
     missing_project_preview = service.change_organization_assets(
         "demo", missing_project, preview=True,
     )
-    assert not missing_project_preview.changes
-    assert [(item.device_uuid, item.code) for item in missing_project_preview.failures] == [
-        ("new-sw", "ENGINEERING_PROJECT_REQUIRED"),
-    ]
+    assert not missing_project_preview.failures
+    assert missing_project_preview.changes[0].after.project_ids == []
+    assert missing_project_preview.changes[0].after.legacy_project_phase == "phase_1"
+    assert missing_project_preview.changes[0].after.legacy_debugging_status == "included"
+    service.change_organization_assets(
+        "demo", missing_project.model_copy(update={"explicit_confirmation": True}), preview=False,
+    )
+    saved_without_project = next(
+        device for device in service.organization_catalog("demo").devices if device.device_uuid == "new-sw"
+    )
+    assert saved_without_project.project_ids == []
+    assert (saved_without_project.legacy_project_phase, saved_without_project.legacy_debugging_status) == (
+        "phase_1", "included",
+    )
+    before = service.organization_catalog("demo")
     request = OrganizationBatchRequest(
         revision=before.revision, device_uuids=["new-sw", "mr-01-ct"], node_uid=center.uid,
         add_projects=["p1", "p2"], property_project_ids=["p1"],
@@ -402,7 +413,7 @@ def test_organization_initializes_once_and_later_assets_require_link(tmp_path):
     with pytest.raises(RelationshipError, match="变化"):
         service.change_organization_assets("demo", request, preview=True)
     with closing(database.connect_readonly()) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM rail_infra_relation_audit WHERE operation='organization_assets'").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM rail_infra_relation_audit WHERE operation='organization_assets'").fetchone()[0] == 3
         assert conn.execute("SELECT COUNT(*) FROM rail_infra_relation_history WHERE relation_type='device_node'").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM rail_infra_relation_history WHERE relation_type='device_project'").fetchone()[0] == 3
         assert conn.execute("SELECT work_scope_status FROM devices WHERE device_uuid='new-sw'").fetchone()[0] == "included"

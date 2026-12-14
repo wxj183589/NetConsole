@@ -11,6 +11,10 @@ describe('organization governance contracts', () => {
   it('keeps debugging in organization while collection stays in the existing device contract', () => {
     expect(nodeDialogSource).toContain('draft.debugging_status')
     expect(assetDialogSource).toContain('debugging_status: debuggingStatus.value || null')
+    expect(assetDialogSource).toContain('add_projects: [], remove_projects: [], property_project_ids: []')
+    expect(assetDialogSource).not.toContain('添加建设项目')
+    expect(assetDialogSource).not.toContain('移除建设项目')
+    expect(assetDialogSource).not.toContain('工程属性项目')
     expect(nodeDialogSource).not.toContain('collection_status')
     expect(assetDialogSource).not.toContain('collection_status')
   })
