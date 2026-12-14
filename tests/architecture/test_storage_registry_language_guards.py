@@ -197,3 +197,65 @@ def test_storage_registry_guard_requires_explicit_unknown_active_producer(
         and "boolean active_producer" in item.message
         for item in findings
     )
+
+
+def test_storage_registry_guard_accepts_explicit_source_declaration(tmp_path: Path) -> None:
+    source = tmp_path / "isolated_migration.py"
+    source.write_text("import sqlite3\nsqlite3.connect('devices.db')\n", encoding="utf-8")
+    registry_path = _registry(
+        tmp_path / "registry.json",
+        source="some/other/source.py",
+        database="sites/{site_id}/db/devices.db",
+    )
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    registry["source_declarations"] = [
+        {
+            "path": source.as_posix(),
+            "classification": "MIGRATION_TOOL",
+            "reason": "isolated candidate migration",
+            "storage_ids": ["test.current"],
+            "database_name_patterns": ["devices.db"],
+        }
+    ]
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+
+    findings = storage_registry_findings(
+        registry_path,
+        source_roots=[tmp_path],
+        direct_sql_path=_direct_sql(tmp_path / "direct.json"),
+    )
+
+    assert not [item for item in findings if item.rule_id == "UNREGISTERED_STORAGE"]
+
+
+def test_storage_registry_guard_ignores_declared_in_memory_sqlite(tmp_path: Path) -> None:
+    source = tmp_path / "memory_rehearsal.py"
+    source.write_text(
+        "import sqlite3\n"
+        "sqlite3.connect('file:phase-c?mode=memory&cache=shared', uri=True)\n",
+        encoding="utf-8",
+    )
+    registry_path = _registry(
+        tmp_path / "registry.json",
+        source="some/other/source.py",
+        database="sites/{site_id}/db/devices.db",
+    )
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    registry["source_declarations"] = [
+        {
+            "path": source.as_posix(),
+            "classification": "IN_MEMORY_ONLY",
+            "reason": "rehearsal does not persist a database",
+            "storage_ids": [],
+            "database_name_patterns": [],
+        }
+    ]
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+
+    findings = storage_registry_findings(
+        registry_path,
+        source_roots=[tmp_path],
+        direct_sql_path=_direct_sql(tmp_path / "direct.json"),
+    )
+
+    assert not [item for item in findings if item.rule_id == "UNREGISTERED_STORAGE"]

@@ -502,6 +502,16 @@ def check_worktree_locations(
                     "停止操作并人工确认 Git 元数据，不访问或移动正式数据。",
                 )
             )
+        elif _is_reparse_point(path):
+            result.append(
+                Violation(
+                    "WORKTREE_REPARSE_POINT",
+                    str(path),
+                    "不跟随 Worktree 路径上的 Reparse Point",
+                    "真实 Git Worktree 目录",
+                    "跳过并人工确认，不移动或删除。",
+                )
+            )
         elif enforce_workspace_container and (
             not _inside(path, worktree_root)
             or _absolute(path).parent.as_posix().casefold() != _absolute(worktree_root).as_posix().casefold()
@@ -513,16 +523,6 @@ def check_worktree_locations(
                     "所有新 Codex Worktree 必须位于 worktrees/<task-id>",
                     str(worktree_root / "<task-id>"),
                     "停止创建或切换，优先复用规范容器内已有工作树。",
-                )
-            )
-        elif _is_reparse_point(path):
-            result.append(
-                Violation(
-                    "WORKTREE_REPARSE_POINT",
-                    str(path),
-                    "不跟随 Worktree 路径上的 Reparse Point",
-                    "真实 Git Worktree 目录",
-                    "跳过并人工确认，不移动或删除。",
                 )
             )
     return result

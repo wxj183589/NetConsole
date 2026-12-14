@@ -684,6 +684,158 @@
 
 
   ],
+  "source_declarations": [
+    {
+      "path": "scripts/dev/d2_real_data_readonly_audit.py",
+      "classification": "READ_ONLY_DATA_GATEWAY",
+      "reason": "immutable read-only audit of Ground and online MR databases under an explicit data root",
+      "storage_ids": ["site.ground.index", "site.vehicle_mr.online"],
+      "database_name_patterns": ["index.sqlite", "vehicle_mr_online.sqlite"]
+    },
+    {
+      "path": "src/netconsole/services/ground_unattended/history_v2_archive.py",
+      "classification": "READ_ONLY_DATA_GATEWAY",
+      "reason": "queries the Ground index from the explicitly configured history archive root",
+      "storage_ids": ["site.ground.index"],
+      "database_name_patterns": ["index.sqlite"]
+    },
+    {
+      "path": "src/netconsole/repositories/legacy_mesh_v1_reader.py",
+      "classification": "READ_ONLY_DATA_GATEWAY",
+      "reason": "opens legacy schema v1 in explicit historical and current-layout MESH roots for read-only replay",
+      "storage_ids": ["site.mesh.legacy_v1", "site.mesh.aggregate"],
+      "database_name_patterns": ["mesh.sqlite"]
+    },
+    {
+      "path": "src/netconsole/services/rail_transit/legacy_mesh_v1_application_service.py",
+      "classification": "READ_ONLY_DATA_GATEWAY",
+      "reason": "locates v1 replay sources under the requested site through the legacy reader",
+      "storage_ids": ["site.mesh.legacy_v1", "site.mesh.aggregate"],
+      "database_name_patterns": ["mesh.sqlite"]
+    },
+    {
+      "path": "scripts/maintenance/audit_rail_engineering_baseline.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "read-only audit of an isolated devices.db candidate",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db"]
+    },
+    {
+      "path": "scripts/maintenance/build_release_site_schema.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "builds an isolated release-site schema candidate",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db", "input.db"]
+    },
+    {
+      "path": "scripts/maintenance/confirm_rail_ap_intervals.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "validates rail AP intervals against an isolated site database",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db"]
+    },
+    {
+      "path": "scripts/maintenance/convert_site_legacy_fields.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "converts legacy fields in isolated migration candidates",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db", "archive.db"]
+    },
+    {
+      "path": "scripts/maintenance/preview_hangde_ap_design.py",
+      "classification": "IN_MEMORY_ONLY",
+      "reason": "rehearsal uses SQLite memory URIs and does not persist a database",
+      "storage_ids": [],
+      "database_name_patterns": []
+    },
+    {
+      "path": "scripts/maintenance/preview_rail_node_alias_recovery.py",
+      "classification": "READ_ONLY_DATA_GATEWAY",
+      "reason": "read-only preview against an isolated devices.db candidate",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db"]
+    },
+    {
+      "path": "scripts/maintenance/preview_rail_section_recovery.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "previews recovery against an isolated devices.db candidate",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db"]
+    },
+    {
+      "path": "scripts/maintenance/rebuild_legacy_optical.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "rebuilds an isolated optical candidate from devices.db",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db", "optical.db"]
+    },
+    {
+      "path": "scripts/maintenance/rebuild_site_facts.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "rebuilds site facts in an isolated migration candidate",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db"]
+    },
+    {
+      "path": "scripts/maintenance/reconcile_candidate_optical.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "reconciles an isolated devices.db optical candidate",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db"]
+    },
+    {
+      "path": "scripts/maintenance/restore_single_site.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "restores devices.db and tasks.db into an isolated site candidate",
+      "storage_ids": ["site.devices.current", "site.tasks.current"],
+      "database_name_patterns": ["devices.db", "tasks.db"]
+    },
+    {
+      "path": "scripts/maintenance/stage_rail_engineering.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "stages rail engineering data in an isolated devices.db candidate",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db", "dev.sqlite", "main.sqlite"]
+    },
+    {
+      "path": "scripts/maintenance/verify_restored_site.py",
+      "classification": "READ_ONLY_DATA_GATEWAY",
+      "reason": "verifies an isolated restored site candidate",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db"]
+    },
+    {
+      "path": "scripts/maintenance/rebuild_site_data.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "D2.23 reads explicit source databases read-only, blocks unproven WAL/SHM and production roots, and rebuilds only isolated current-schema candidates",
+      "storage_ids": [
+        "site.devices.current",
+        "site.tasks.current",
+        "site.ground.index",
+        "site.traffic.runs",
+        "site.mesh.catalog",
+        "site.mesh.aggregate",
+        "site.mesh.source_detail",
+        "site.vehicle_mr.online",
+        "site.online_mr.session_parsed",
+        "site.history.catalog",
+        "site.history.shard"
+      ],
+      "database_name_patterns": [
+        "devices.db",
+        "tasks.db",
+        "index.sqlite",
+        "traffic_runs.sqlite",
+        "catalog.sqlite",
+        "mesh.sqlite",
+        "*.mesh.sqlite",
+        "vehicle_mr_online.sqlite",
+        "online_diagnosis.sqlite",
+        "catalog.db",
+        "devices-*.db"
+      ]
+    }
+  ],
   "stores": [
     {
       "id": "site.devices.current",
@@ -724,14 +876,14 @@
           "source_locations": ["src/netconsole/core/rail_infrastructure_schema.py", "src/netconsole/core/database.py", "src/netconsole/repositories/rail_infrastructure_repository.py", "src/netconsole/repositories/rail_relationship_repository.py", "src/netconsole/repositories/asset_reference_repository.py"]
         },
         {
-          "tables": ["ac_ap_summary", "ac_fit_ap_details", "ac_fit_ap_metadata", "ac_fit_ap_optical", "ac_fit_ap_radio_details", "ac_fit_ap_resources", "ac_fit_ap_unauthenticated", "ac_fit_ap_unauthenticated_summary", "ac_station_ap_capacity", "ac_trackside_ap_plan", "ac_trackside_ap_plan_settings", "ap_entities", "ap_extension_points", "ap_identity_conflicts", "ap_identity_entities", "ap_identity_h3c_prefixes", "ap_identity_index_state", "ap_identity_mac_aliases", "ap_identity_radio_evidence", "ap_identity_source_state", "ap_optical_treatment", "ap_optical_treatment_events", "cloud_sync_documents", "cloud_sync_profiles", "device_credential_states", "device_facts", "device_fact_recent", "device_groups", "device_interfaces", "device_lldp_neighbors", "device_optical_modules", "devices", "fit_ap_resource_recent", "fit_ap_unauthenticated_recent", "rail_ap_vlan_allocations", "rail_ap_vlan_assignments", "rail_ap_vlan_group_members", "rail_ap_vlan_groups", "rail_ap_vlan_plans", "schema_metadata", "station_online_summary_current", "station_online_summary_recent"],
+          "tables": ["ac_ap_summary", "ac_fit_ap_details", "ac_fit_ap_metadata", "ac_fit_ap_optical", "ac_fit_ap_radio_details", "ac_fit_ap_resources", "ac_fit_ap_unauthenticated", "ac_fit_ap_unauthenticated_summary", "ac_station_ap_capacity", "ac_trackside_ap_plan", "ac_trackside_ap_plan_settings", "ap_entities", "ap_extension_points", "ap_identity_conflicts", "ap_identity_entities", "ap_identity_h3c_prefixes", "ap_identity_index_state", "ap_identity_mac_aliases", "ap_identity_radio_evidence", "ap_identity_source_state", "ap_optical_treatment", "ap_optical_treatment_events", "cloud_sync_documents", "cloud_sync_profiles", "device_credential_states", "device_facts", "device_fact_recent", "device_groups", "device_interfaces", "device_lldp_incident_actions", "device_lldp_incidents", "device_lldp_neighbors", "device_optical_modules", "devices", "fit_ap_resource_recent", "fit_ap_unauthenticated_recent", "rail_ap_vlan_allocations", "rail_ap_vlan_assignments", "rail_ap_vlan_group_members", "rail_ap_vlan_groups", "rail_ap_vlan_plans", "schema_metadata", "station_online_summary_current", "station_online_summary_recent"],
           "data_class": "OPERATIONAL_CURRENT",
           "authority": "current device, AC and rail base-data authority; bounded Recent10 tables hold effective changes",
           "producer": ["DeviceRepository", "AC repositories", "RailTransitBaseDataRepository", "AP Identity repositories", "OpticalRetentionService", "AP optical backfill tool"],
           "consumers": ["Device Management", "AC", "Trackside AP", "AP Identity", "Ground", "AP optical event export", "Site Package"],
           "lifecycle_owner": "owning repository, OpticalRetentionService and SiteRetentionService",
           "rebuildable": false,
-          "source_locations": ["src/netconsole/core/database.py", "src/netconsole/core/runtime_environment.py", "src/netconsole/repositories/device_repository.py", "src/netconsole/repositories/ac_repository.py", "src/netconsole/repositories/device_fact_repository.py", "src/netconsole/repositories/ap_identity_repository.py", "src/netconsole/repositories/rail_transit_base_data_repository.py", "src/netconsole/core/storage/current_history_retention.py", "src/netconsole/core/storage/optical_retention.py", "src/netconsole/services/trackside_ap_export_service.py", "src/netconsole/backend/api/main.py", "scripts/backfill_ap_optical_treatment_events.py"]
+          "source_locations": ["src/netconsole/core/database.py", "src/netconsole/core/runtime_environment.py", "src/netconsole/core/storage/lldp_incidents.py", "src/netconsole/repositories/device_repository.py", "src/netconsole/repositories/ac_repository.py", "src/netconsole/repositories/device_fact_repository.py", "src/netconsole/repositories/ap_identity_repository.py", "src/netconsole/repositories/lldp_incident_repository.py", "src/netconsole/repositories/rail_transit_base_data_repository.py", "src/netconsole/core/storage/current_history_retention.py", "src/netconsole/core/storage/optical_retention.py", "src/netconsole/services/trackside_ap_export_service.py", "src/netconsole/backend/api/main.py", "scripts/backfill_ap_optical_treatment_events.py"]
         },
         {
           "tables": ["ac_fit_ap_lldp_history", "ac_fit_ap_optical_history", "ac_fit_ap_radio_history", "ac_fit_ap_resource_history", "ac_fit_ap_unauthenticated_history", "ac_station_online_summary_history", "ap_lldp_history", "ap_optical_history", "device_facts_history", "device_interfaces_history", "device_lldp_neighbors_history", "device_optical_modules_history"],
@@ -894,6 +1046,48 @@
       "source_locations": ["src/netconsole/services/site_storage.py", "src/netconsole/services/site_sync.py"]
     },
     {
+      "id": "site.ground.probe_facts",
+      "relative_path": "sites/{site_id}/files/rail_transit/ground_unattended/probe_facts_v2.sqlite",
+      "database_name_patterns": ["probe_facts_v2.sqlite"],
+      "owner": "GroundProbeFactsRepository",
+      "code_owners": ["ground", "storage"],
+      "data_type": "HISTORICAL_TREND",
+      "authority": "minute-level probe facts and idempotent segment-ingest ledger for the isolated Ground probe-facts store",
+      "producer": ["GroundProbeFactsRepository"],
+      "consumers": ["Ground probe facts query", "Ground recovery and diagnostics"],
+      "retention_owner": "GroundProbeFactsRepository and site retention policy",
+      "rebuildable": true,
+      "site_package_policy": "include only through the probe-facts export contract",
+      "backup_policy": "site rollback only; no per-poll full backup",
+      "migration_policy": "repository migration with source/target reconciliation before cutover",
+      "schema_version": "ground probe facts v2",
+      "allowed_data_classes": ["OPERATIONAL_CURRENT", "HISTORICAL_TREND"],
+      "forbidden_data_classes": ["ARTIFACT_OR_RAW_FILE", "STAGING_TEMPORARY", "UNKNOWN"],
+      "table_rules": [
+        {
+          "tables": ["store_identity", "ingested_segment"],
+          "data_class": "OPERATIONAL_CURRENT",
+          "authority": "store binding and idempotent source-segment ledger",
+          "producer": ["GroundProbeFactsRepository"],
+          "consumers": ["Ground probe facts ingest and recovery"],
+          "lifecycle_owner": "GroundProbeFactsRepository and site retention policy",
+          "rebuildable": false,
+          "source_locations": ["src/netconsole/repositories/ground_probe_facts.py"]
+        },
+        {
+          "tables": ["minute_fact"],
+          "data_class": "HISTORICAL_TREND",
+          "authority": "aggregated minute-level probe fact history derived from registered source segments",
+          "producer": ["GroundProbeFactsRepository"],
+          "consumers": ["Ground probe facts query", "Ground diagnostics"],
+          "lifecycle_owner": "GroundProbeFactsRepository and site retention policy",
+          "rebuildable": true,
+          "source_locations": ["src/netconsole/repositories/ground_probe_facts.py"]
+        }
+      ],
+      "source_locations": ["src/netconsole/repositories/ground_probe_facts.py"]
+    },
+    {
       "id": "site.ground.index",
       "relative_path": "sites/{site_id}/files/rail_transit/ground_unattended/index.sqlite",
       "owner": "GroundUnattendedRepository",
@@ -929,7 +1123,7 @@
           "consumers": ["Ground timeline", "historical session query", "incident analysis", "archive service", "Site Package", "MR monitoring read-only bounded evidence snapshot"],
           "lifecycle_owner": "Ground archive service; move or retire only after query parity",
           "rebuildable": false,
-          "source_locations": ["src/netconsole/repositories/ground_unattended_repository.py", "src/netconsole/services/ground_unattended/supervisor.py", "src/netconsole/services/ground_unattended/archive_service.py", "src/netconsole/services/ground_unattended/monitoring.py"]
+          "source_locations": ["src/netconsole/repositories/ground_unattended_repository.py", "src/netconsole/services/ground_unattended/supervisor.py", "src/netconsole/services/ground_unattended/archive_service.py", "src/netconsole/services/ground_unattended/monitoring.py", "scripts/maintenance/rehearse_legacy_site_ground_syslog.py"]
         },
         {
           "tables": ["ground_unattended_heartbeat_states"],
@@ -1037,6 +1231,36 @@
           "authority": "UNKNOWN_PROTECT",
           "producer": ["NO_PRODUCER_FOUND"],
           "consumers": ["NO_CONSUMER_FOUND"],
+          "lifecycle_owner": "UNKNOWN_PROTECT",
+          "rebuildable": false,
+          "source_locations": ["src/netconsole/repositories/ground_unattended_repository.py"]
+        },
+        {
+          "tables": ["ground_unattended_ac_basic_controls", "ground_unattended_heartbeat_config", "ground_unattended_heartbeat_inventory_state", "ground_unattended_run_sessions", "ground_unattended_syslog_position_states"],
+          "data_class": "OPERATIONAL_CURRENT",
+          "authority": "current unattended control, heartbeat inventory, recovery-session and Syslog cursor state",
+          "producer": ["GroundUnattendedRepository", "HeartbeatStateEngine", "Syslog receiver"],
+          "consumers": ["Ground restart", "heartbeat recovery", "Syslog recovery", "Ground UI"],
+          "lifecycle_owner": "GroundUnattendedRepository; preserve current state across restart",
+          "rebuildable": false,
+          "source_locations": ["src/netconsole/repositories/ground_unattended_repository.py"]
+        },
+        {
+          "tables": ["ground_unattended_ac_deltas", "ground_unattended_position_reconciliations"],
+          "data_class": "HISTORICAL_RAW_FACT",
+          "authority": "timestamped AC delta and position-reconciliation facts retained for unattended recovery evidence",
+          "producer": ["GroundUnattendedRepository", "Ground collectors"],
+          "consumers": ["Ground timeline", "recovery diagnostics", "incident analysis"],
+          "lifecycle_owner": "Ground archive service; retain until query parity is proven",
+          "rebuildable": false,
+          "source_locations": ["src/netconsole/repositories/ground_unattended_repository.py"]
+        },
+        {
+          "tables": ["ground_unattended_runs_v17"],
+          "data_class": "UNKNOWN",
+          "authority": "UNKNOWN_PROTECT",
+          "producer": ["legacy repository migration compatibility"],
+          "consumers": ["NO_ACTIVE_CONSUMER"],
           "lifecycle_owner": "UNKNOWN_PROTECT",
           "rebuildable": false,
           "source_locations": ["src/netconsole/repositories/ground_unattended_repository.py"]
@@ -1189,6 +1413,26 @@
         }
       ],
       "source_locations": ["src/netconsole/repositories/mesh_mr_repository.py", "src/netconsole/services/mesh_analysis_report.py", "src/netconsole/services/mesh_derived_data_maintenance_service.py", "src/netconsole/services/mesh_parsed_rebuild_service.py", "src/netconsole/services/mesh_report_process.py", "src/netconsole/services/mesh_source_rebuild_service.py", "src/netconsole/services/mesh_bundle_import_service.py", "src/netconsole/services/rail_transit/mesh_analysis_query_service.py", "src/netconsole/services/mesh_business_statistics.py", "src/netconsole/export_worker.py", "scripts/maintenance/remap_mesh_identity.py", "scripts/maintenance/analyze_task_payloads_dev.py", "scripts/maintenance/audit_mesh_database_cleanup.py"]
+    },
+    {
+      "id": "site.mesh.legacy_v1",
+      "relative_path": "sites/{site_id}/rail_transit/mesh/**/mesh.sqlite",
+      "owner": "UNKNOWN_PROTECT",
+      "code_owners": ["mesh"],
+      "data_type": "UNKNOWN",
+      "authority": "UNKNOWN_PROTECT",
+      "producer": ["historical Mesh v1 producer; source lineage unverified"],
+      "consumers": ["LegacyMeshV1ApplicationService and LegacyMeshV1Reader for read-only historical replay"],
+      "retention_owner": "UNKNOWN_PROTECT",
+      "rebuildable": false,
+      "site_package_policy": "protect on discovery pending source provenance and package verification",
+      "backup_policy": "preserve historical database and any sidecars pending consistency verification",
+      "migration_policy": "read-only replay; fail closed on migration until source identity, recovery and query parity are verified",
+      "schema_version": "Mesh v1",
+      "active_producer": false,
+      "allowed_data_classes": ["UNKNOWN"],
+      "forbidden_data_classes": [],
+      "source_locations": ["src/netconsole/repositories/legacy_mesh_v1_reader.py", "src/netconsole/services/rail_transit/legacy_mesh_v1_application_service.py"]
     },
     {
       "id": "site.mesh.legacy_analysis",
@@ -1425,7 +1669,7 @@
           "source_locations": ["src/netconsole/repositories/online_mr_diagnosis_repository.py", "src/netconsole/services/online_mr_session_store.py", "src/netconsole/services/online_mr/parsed_database_upgrade.py", "src/netconsole/services/online_mr/parsed_database_contract.py"]
         }
       ],
-      "source_locations": ["src/netconsole/repositories/online_mr_diagnosis_repository.py", "src/netconsole/repositories/online_mr_parsed_database_metadata.py", "src/netconsole/services/online_mr/db/event_db_writer.py", "src/netconsole/services/online_mr/offline/replay_engine.py", "src/netconsole/services/online_mr/parsed_database_upgrade.py", "src/netconsole/services/online_mr/parsed_database_contract.py", "src/netconsole/services/online_mr/query_service.py", "src/netconsole/services/online_mr/session_lifecycle.py", "src/netconsole/services/online_mr_analysis_report_exporter.py", "src/netconsole/services/online_mr_chart_builder.py", "src/netconsole/services/rail_transit/online_mr_diagnosis_parser.py", "src/netconsole/services/vehicle_mr_offline_excel_report.py"]
+      "source_locations": ["src/netconsole/repositories/online_mr_diagnosis_repository.py", "src/netconsole/repositories/online_mr_parsed_database_metadata.py", "src/netconsole/services/online_mr/db/event_db_writer.py", "src/netconsole/services/online_mr/offline/replay_engine.py", "src/netconsole/services/online_mr/parsed_database_upgrade.py", "src/netconsole/services/online_mr/parsed_database_contract.py", "src/netconsole/services/online_mr/query_service.py", "src/netconsole/services/online_mr/session_lifecycle.py", "src/netconsole/services/online_mr/synthetic_test_source.py", "src/netconsole/services/online_mr_analysis_report_exporter.py", "src/netconsole/services/online_mr_chart_builder.py", "src/netconsole/services/rail_transit/online_mr_diagnosis_parser.py", "src/netconsole/services/vehicle_mr_offline_excel_report.py"]
     },
     {
       "id": "site.online_mr.session_parsed_candidate",
@@ -1587,7 +1831,7 @@
       "data_type": "OPERATIONAL_CURRENT",
       "authority": "current vehicle MR online state",
       "producer": ["VehicleMrOnlineStore"],
-      "consumers": ["Vehicle MR online query", "rail dashboards"],
+      "consumers": ["Vehicle MR online query", "rail dashboards", "AC MESH link archive read-only reconciliation"],
       "retention_owner": "VehicleMrOnlineStore",
       "rebuildable": false,
       "site_package_policy": "FULL_MIGRATION include; other packages declare exclusion",
@@ -1596,7 +1840,7 @@
       "schema_version": "repository",
       "allowed_data_classes": ["OPERATIONAL_CURRENT"],
       "forbidden_data_classes": ["ARTIFACT_OR_RAW_FILE", "BACKUP_ROLLBACK"],
-      "source_locations": ["src/netconsole/services/vehicle_mr_online.py", "src/netconsole/services/ac/mesh_link_query_service.py"]
+      "source_locations": ["src/netconsole/services/vehicle_mr_online.py", "src/netconsole/services/ac/mesh_link_query_service.py", "src/netconsole/services/ac/mesh_link_archive_reader.py"]
     },
     {
       "id": "site.traffic.runs",

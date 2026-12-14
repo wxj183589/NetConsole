@@ -29,6 +29,7 @@ SQL_CLASSIFICATIONS = {
     "MIGRATION_TOOL",
     "TEST_ONLY",
     "VIOLATION",
+    "IN_MEMORY_ONLY",
 }
 STORAGE_REGISTRY_PATH = ROOT / "config" / "storage_registry.yaml"
 STORAGE_REQUIRED_FIELDS = {
@@ -58,6 +59,13 @@ STORAGE_TABLE_RULE_REQUIRED_FIELDS = {
     "lifecycle_owner",
     "rebuildable",
     "source_locations",
+}
+STORAGE_SOURCE_DECLARATION_REQUIRED_FIELDS = {
+    "path",
+    "classification",
+    "reason",
+    "storage_ids",
+    "database_name_patterns",
 }
 SQLITE_LITERAL_PATTERN = re.compile(r"(?:^|[/\\])[^/\\]*(?:\.db|\.sqlite|\.sqlite3)(?:$|[-.])", re.IGNORECASE)
 SQLITE_LITERAL_TOKEN_PATTERN = re.compile(
@@ -270,6 +278,20 @@ def _qualified_name(node: ast.AST, aliases: dict[str, str]) -> str:
     return ""
 
 
+def _is_non_persistent_sqlite_call(node: ast.Call) -> bool:
+    """Return whether a literal sqlite connection is explicitly in-memory."""
+    database_node: ast.AST | None = node.args[0] if node.args else None
+    if database_node is None:
+        for keyword in node.keywords:
+            if keyword.arg in {"database", "uri"}:
+                database_node = keyword.value
+                break
+    if not isinstance(database_node, ast.Constant) or not isinstance(database_node.value, str):
+        return False
+    value = database_node.value.strip().casefold()
+    return value == ":memory:" or (value.startswith("file:") and "mode=memory" in value)
+
+
 def _aliases(tree: ast.AST) -> dict[str, str]:
     result: dict[str, str] = {}
     for node in ast.walk(tree):
@@ -316,6 +338,120 @@ def storage_registry_findings(
     registered_locations: set[str] = set()
     registered_database_patterns: set[str] = set()
     registered_database_patterns_by_location: dict[str, set[str]] = {}
+    store_by_id = {
+        str(item.get("id")): item
+        for item in stores
+        if isinstance(item, dict) and str(item.get("id") or "").strip()
+    }
+    source_declarations = registry.get("source_declarations", [])
+    if not isinstance(source_declarations, list):
+        findings.append(
+            Finding(
+                "STORAGE_REGISTRY_INVALID",
+                registry_display,
+                0,
+                "source_declarations must be a list",
+            )
+        )
+        source_declarations = []
+    for declaration_index, declaration in enumerate(source_declarations, start=1):
+        if not isinstance(declaration, dict):
+            findings.append(
+                Finding(
+                    "STORAGE_REGISTRY_INVALID",
+                    registry_display,
+                    declaration_index,
+                    "source declaration must be an object",
+                )
+            )
+            continue
+        missing_declaration = sorted(
+            STORAGE_SOURCE_DECLARATION_REQUIRED_FIELDS - set(declaration)
+        )
+        if missing_declaration:
+            findings.append(
+                Finding(
+                    "STORAGE_REGISTRY_INVALID",
+                    registry_display,
+                    declaration_index,
+                    "source declaration is missing: " + ", ".join(missing_declaration),
+                )
+            )
+            continue
+        source_path = str(declaration.get("path") or "").replace("\\", "/").strip("/")
+        classification = str(declaration.get("classification") or "")
+        storage_ids = declaration.get("storage_ids")
+        database_name_patterns = declaration.get("database_name_patterns")
+        if not source_path or classification not in SQL_CLASSIFICATIONS:
+            findings.append(
+                Finding(
+                    "STORAGE_REGISTRY_INVALID",
+                    registry_display,
+                    declaration_index,
+                    f"source declaration {source_path or '<empty>'} has invalid classification",
+                )
+            )
+        if not isinstance(storage_ids, list) or not all(
+            isinstance(value, str) and value in store_by_id for value in storage_ids
+        ):
+            findings.append(
+                Finding(
+                    "STORAGE_REGISTRY_INVALID",
+                    registry_display,
+                    declaration_index,
+                    f"source declaration {source_path or '<empty>'}.storage_ids must reference registered stores",
+                )
+            )
+            storage_ids = []
+        if not isinstance(database_name_patterns, list) or not all(
+            isinstance(value, str) and value.strip() for value in database_name_patterns
+        ):
+            findings.append(
+                Finding(
+                    "STORAGE_REGISTRY_INVALID",
+                    registry_display,
+                    declaration_index,
+                    f"source declaration {source_path or '<empty>'}.database_name_patterns must be a list",
+                )
+            )
+            database_name_patterns = []
+        if source_path and source_path in registered_locations:
+            findings.append(
+                Finding(
+                    "STORAGE_REGISTRY_INVALID",
+                    registry_display,
+                    declaration_index,
+                    f"duplicate source declaration: {source_path}",
+                )
+            )
+        if source_path:
+            registered_locations.add(source_path)
+            patterns = {
+                pattern.casefold()
+                for pattern in database_name_patterns
+                if isinstance(pattern, str)
+            }
+            for store_id in storage_ids:
+                patterns.update(
+                    _registry_database_patterns(
+                        str(store_by_id[store_id].get("relative_path") or ""),
+                        store_by_id[store_id].get("database_name_patterns"),
+                    )
+                )
+            registered_database_patterns_by_location[source_path] = patterns
+            registered_database_patterns.update(patterns)
+            declared_source = Path(source_path)
+            if not declared_source.is_absolute():
+                declared_source = ROOT / declared_source
+            if not declared_source.exists():
+                findings.append(
+                    Finding(
+                        "STORAGE_SOURCE_MISSING",
+                        registry_display,
+                        declaration_index,
+                        f"source declaration does not exist: {source_path}",
+                    )
+                )
     for index, item in enumerate(stores, start=1):
         if not isinstance(item, dict):
             findings.append(Finding("STORAGE_REGISTRY_INVALID", registry_display, index, "store must be an object"))
@@ -618,7 +754,11 @@ def storage_registry_findings(
             candidate_lines: list[tuple[int, str]] = []
             database_literals: list[tuple[int, str]] = []
             for node in ast.walk(tree):
-                if isinstance(node, ast.Call) and _qualified_name(node.func, aliases) in SQL_CONNECT_NAMES:
+                if (
+                    isinstance(node, ast.Call)
+                    and _qualified_name(node.func, aliases) in SQL_CONNECT_NAMES
+                    and not _is_non_persistent_sqlite_call(node)
+                ):
                     candidate_lines.append((int(getattr(node, "lineno", 0)), _qualified_name(node.func, aliases)))
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                     value = node.value.strip()

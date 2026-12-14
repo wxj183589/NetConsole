@@ -4,6 +4,8 @@
 
 ## 保留资料
 
+- [D2.8-R2 历史数据库验证](./D2.8_HISTORICAL_DATABASE_INVENTORY.md)：旧 MESH 样本盘点、隔离重建、Schema 与完整性边界；R2 未完成项见同目录 D2.8 文档。
+
 - [工程报告归档](./engineering/README.md)：Current/Recent10、Legacy HistoryStore 和领域模型重构证据。
 - [性能报告归档](./performance/README.md)：2026-08 阶段性能与主线结果记录。
 - [验收归档](./acceptance/README.md)：DEV GUI、导出和领域验收记录。

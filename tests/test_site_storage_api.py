@@ -126,6 +126,88 @@ def test_site_registry_create_list_and_activate(tmp_path: Path) -> None:
     assert client.get("/api/v1/sites/active").json()["site_id"] == "line-12"
 
 
+def test_ephemeral_read_only_site_switch_api_does_not_require_persistent_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _client(tmp_path)
+    for site_id in ("line-a", "line-b"):
+        created = client.post(
+            "/api/v1/sites",
+            json={"site_id": site_id, "display_name": site_id},
+        )
+        assert created.status_code == 201, created.text
+    monkeypatch.setenv("NETCONSOLE_DEV_REAL_DATA", "1")
+    monkeypatch.setenv("NETCONSOLE_SITE_DATA_MODE", "read_only")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    monkeypatch.setenv("NETCONSOLE_SITE_SWITCH_MODE", "ephemeral_read_only")
+
+    switched = client.post(
+        "/api/v1/sites/line-b/activate", json={"confirmed": True}
+    )
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["read_only"] is True
+    assert client.get("/api/v1/sites/active").json()["site_id"] == "line-b"
+
+    switched_back = client.post(
+        "/api/v1/sites/line-a/activate", json={"confirmed": True}
+    )
+    assert switched_back.status_code == 200, switched_back.text
+    assert client.get("/api/v1/sites/active").json()["site_id"] == "line-a"
+
+
+def test_ephemeral_site_switch_rebinds_device_detail_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _client(tmp_path)
+    for site_id in ("line-a", "line-b"):
+        created = client.post(
+            "/api/v1/sites",
+            json={"site_id": site_id, "display_name": site_id},
+        )
+        assert created.status_code == 201, created.text
+
+    def activate(site_id: str) -> None:
+        response = client.post(
+            f"/api/v1/sites/{site_id}/activate", json={"confirmed": True}
+        )
+        assert response.status_code == 200, response.text
+
+    def add_device(name: str) -> str:
+        response = client.post(
+            "/api/device-management/devices",
+            json={"name": name, "primary_address": "192.0.2.50"},
+        )
+        assert response.status_code == 201, response.text
+        return response.json()["device"]["device_uuid"]
+
+    activate("line-a")
+    line_a_uuid = add_device("LINE-A")
+    activate("line-b")
+    line_b_uuid = add_device("LINE-B")
+    activate("line-a")
+
+    monkeypatch.setenv("NETCONSOLE_DEV_REAL_DATA", "1")
+    monkeypatch.setenv("NETCONSOLE_SITE_DATA_MODE", "read_only")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    monkeypatch.setenv("NETCONSOLE_SITE_SWITCH_MODE", "ephemeral_read_only")
+
+    activate("line-b")
+    assert client.get(
+        f"/api/device-management/devices/{line_b_uuid}/overview"
+    ).status_code == 200
+    assert client.get(
+        f"/api/device-management/devices/{line_a_uuid}/overview"
+    ).status_code == 404
+
+    activate("line-a")
+    assert client.get(
+        f"/api/device-management/devices/{line_a_uuid}/overview"
+    ).status_code == 200
+    assert client.get(
+        f"/api/device-management/devices/{line_b_uuid}/overview"
+    ).status_code == 404
+
+
 def test_site_runtime_context_does_not_scan_site_contents(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

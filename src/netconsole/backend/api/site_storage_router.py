@@ -72,6 +72,14 @@ def _persistent_storage() -> None:
         )
 
 
+def _persistent_storage_or_read_only_switch() -> None:
+    """Permit only the explicitly configured ephemeral read-only switch path."""
+
+    if _ephemeral_read_only_site_switch_enabled():
+        return
+    _persistent_storage()
+
+
 def _sites(request: Request) -> SiteApplicationService:
     return request.app.state.site_application_service
 
@@ -550,7 +558,7 @@ def rebuild_demo(request: Request, payload: SiteDemoRebuildRequest) -> SiteTaskR
     "/sites/{site_id}/activate/preflight",
     summary="预检局点切换",
     description="只读检查目标局点与全局阻塞任务，不修改当前局点或数据路径。",
-    dependencies=[Depends(_desktop), Depends(_persistent_storage)],
+    dependencies=[Depends(_desktop), Depends(_persistent_storage_or_read_only_switch)],
 )
 def preflight_site_activation(request: Request, site_id: str) -> dict[str, object]:
     return _call(lambda: _sites(request).preflight_site_switch(site_id))
@@ -560,7 +568,7 @@ def preflight_site_activation(request: Request, site_id: str) -> dict[str, objec
     "/sites/{site_id}/activate",
     summary="切换当前局点",
     description="有活动任务时拒绝；成功后在 Backend 进程内热重绑定所有 Site-scoped Service，返回运行时切换修订号。",
-    dependencies=[Depends(_desktop), Depends(_persistent_storage)],
+    dependencies=[Depends(_desktop), Depends(_persistent_storage_or_read_only_switch)],
 )
 def activate_site(
     request: Request, site_id: str, payload: SiteActivateRequest
