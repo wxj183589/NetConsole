@@ -18,7 +18,11 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.models.task_history_policy import project_business_result
 from netconsole.models.task_snapshot import TaskEvent, TaskSnapshot, utc_now_iso
 from netconsole.models.task_state import TaskState
-from netconsole.repositories.task_repository import TaskRepository, TaskRetiredError
+from netconsole.repositories.task_repository import (
+    TaskDeviceDeletionBlockedError,
+    TaskRepository,
+    TaskRetiredError,
+)
 from netconsole.services.background_job import BackgroundJob
 from netconsole.services.job_center.job_events import finished_event, log_event, progress_event
 from netconsole.services.job_center.task_application_service import (
@@ -937,6 +941,89 @@ def test_snapshot_upsert_preserves_history_management_fields(tmp_path: Path) -> 
     assert restored.dismissed_at == original.dismissed_at
     assert restored.dismissed_by == original.dismissed_by
     assert restored.dismiss_reason == original.dismiss_reason
+
+
+def test_device_history_delete_removes_owned_tasks_and_detaches_shared_tasks(
+    tmp_path: Path,
+) -> None:
+    repository = TaskRepository(PathResolver(tmp_path).site_tasks_db_path("demo"))
+
+    def record(task_id: str, device: str, resource_keys: list[str]) -> None:
+        now = utc_now_iso()
+        snapshot = TaskSnapshot(
+            task_id=task_id,
+            task_type="device_collect",
+            task_name=task_id,
+            status=TaskState.COMPLETED,
+            created_time=now,
+            updated_time=now,
+            finished_time=now,
+            device=device,
+            resource_keys=resource_keys,
+            result={"device_uuid": device.split(",")[0]},
+        )
+        assert repository.record(
+            snapshot,
+            TaskEvent(
+                event_id=f"event-{task_id}",
+                task_id=task_id,
+                type="finished",
+                time=now,
+                payload={},
+            ),
+        )
+
+    record("owned", "device-a", ["device-collection:v1:demo:device-a"])
+    record(
+        "shared",
+        "device-a,device-b",
+        [
+            "device-collection:v1:demo:device-a",
+            "device-collection:v1:demo:device-b",
+        ],
+    )
+    record("other", "device-c", ["device-collection:v1:demo:device-c"])
+
+    assert repository.device_history_counts("device-a") == {
+        "tasks": 1,
+        "task_logs": 1,
+        "shared_tasks": 1,
+        "shared_task_logs": 1,
+        "active_tasks": 0,
+    }
+    assert repository.delete_device_history("device-a") == {
+        "tasks": 1,
+        "task_logs": 1,
+        "shared_tasks": 1,
+        "shared_task_logs": 1,
+    }
+    assert repository.get("owned") is None
+    shared = repository.get("shared")
+    assert shared is not None
+    assert shared.device == "device-b"
+    assert shared.resource_keys == ["device-collection:v1:demo:device-b"]
+    assert repository.get("other") is not None
+
+
+def test_device_history_delete_blocks_active_task(tmp_path: Path) -> None:
+    repository = TaskRepository(PathResolver(tmp_path).site_tasks_db_path("demo"))
+    now = utc_now_iso()
+    repository.save(
+        TaskSnapshot(
+            task_id="active-device-task",
+            task_type="device_collect",
+            task_name="活动任务",
+            status=TaskState.RUNNING,
+            created_time=now,
+            updated_time=now,
+            started_time=now,
+            device="device-a",
+        )
+    )
+
+    with pytest.raises(TaskDeviceDeletionBlockedError):
+        repository.delete_device_history("device-a")
+    assert repository.get("active-device-task") is not None
 
 
 @pytest.mark.parametrize(

@@ -710,7 +710,11 @@ class DeviceDeleteHistoryCountsDTO(ApiModel):
     tasks: int = 0
     task_logs: int = 0
     config_backups: int = 0
+    config_diffs: int = 0
     audit_records: int = 0
+    other_records: int = 0
+    shared_tasks: int = 0
+    shared_task_logs: int = 0
 
 
 class DeviceDeletePreviewDTO(ApiModel):

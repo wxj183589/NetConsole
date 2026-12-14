@@ -235,10 +235,6 @@ CREATE TRIGGER IF NOT EXISTS trg_device_deletion_audit_immutable_update
 BEFORE UPDATE ON device_deletion_audit BEGIN
     SELECT RAISE(ABORT, 'DEVICE_DELETION_AUDIT_IMMUTABLE');
 END;
-CREATE TRIGGER IF NOT EXISTS trg_device_deletion_audit_immutable_delete
-BEFORE DELETE ON device_deletion_audit BEGIN
-    SELECT RAISE(ABORT, 'DEVICE_DELETION_AUDIT_IMMUTABLE');
-END;
 CREATE TABLE IF NOT EXISTS device_maintenance_audit (
     audit_id TEXT PRIMARY KEY NOT NULL,
     batch_id TEXT NOT NULL,
@@ -258,10 +254,6 @@ CREATE INDEX IF NOT EXISTS ix_device_maintenance_audit_batch_device
     ON device_maintenance_audit(batch_id, device_uuid, attempt);
 CREATE TRIGGER IF NOT EXISTS trg_device_maintenance_audit_immutable_update
 BEFORE UPDATE ON device_maintenance_audit BEGIN
-    SELECT RAISE(ABORT, 'DEVICE_MAINTENANCE_AUDIT_IMMUTABLE');
-END;
-CREATE TRIGGER IF NOT EXISTS trg_device_maintenance_audit_immutable_delete
-BEFORE DELETE ON device_maintenance_audit BEGIN
     SELECT RAISE(ABORT, 'DEVICE_MAINTENANCE_AUDIT_IMMUTABLE');
 END;
 CREATE TABLE IF NOT EXISTS device_maintenance_batch (
@@ -393,6 +385,12 @@ for _table, _key in (
 # relation-state row is the durable tombstone that authorizes that one delete.
 # Direct deletion without the tombstone is still rejected when history exists.
 RAIL_INFRASTRUCTURE_SCHEMA += """
+-- Device deletion is an explicit, confirmed purge boundary. Update
+-- immutability remains useful, but device-owned audit rows must be removable
+-- together with the device instead of acting as a permanent tombstone.
+DROP TRIGGER IF EXISTS trg_device_deletion_audit_immutable_delete;
+DROP TRIGGER IF EXISTS trg_device_maintenance_audit_immutable_delete;
+
 DROP TRIGGER IF EXISTS trg_rail_history_protect_rail_infra_node;
 CREATE TRIGGER trg_rail_history_protect_rail_infra_node
 BEFORE DELETE ON rail_infra_node

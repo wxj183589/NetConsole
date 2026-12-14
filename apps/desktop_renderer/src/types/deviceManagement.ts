@@ -1242,7 +1242,11 @@ export interface DeviceDeleteHistoryCounts {
   tasks: number
   task_logs: number
   config_backups: number
+  config_diffs?: number
   audit_records: number
+  other_records?: number
+  shared_tasks?: number
+  shared_task_logs?: number
 }
 
 export interface DeviceDeletePreview {

@@ -145,6 +145,8 @@ from netconsole.repositories.device_repository import (
     DeviceMaintenanceNotSupportedError,
     DeviceRepository,
 )
+from netconsole.repositories.config_snapshot_repository import ConfigSnapshotRepository
+from netconsole.repositories.task_repository import TaskDeviceDeletionBlockedError
 from netconsole.repositories.device_interface_engineering_repository import (
     DeviceInterfaceEngineeringRepository,
 )
@@ -1743,12 +1745,20 @@ class DeviceManagementWebService:
                 tasks=task_counts["tasks"],
                 task_logs=task_counts["task_logs"],
                 config_backups=int(repository_counts.get("config_backups") or 0),
+                config_diffs=int(repository_counts.get("config_diffs") or 0),
                 audit_records=int(repository_counts.get("audit_records") or 0),
+                other_records=int(repository_counts.get("other_records") or 0),
+                shared_tasks=task_counts.get("shared_tasks", 0),
+                shared_task_logs=task_counts.get("shared_task_logs", 0),
             )
             totals.tasks += counts.tasks
             totals.task_logs += counts.task_logs
             totals.config_backups += counts.config_backups
+            totals.config_diffs += counts.config_diffs
             totals.audit_records += counts.audit_records
+            totals.other_records += counts.other_records
+            totals.shared_tasks += counts.shared_tasks
+            totals.shared_task_logs += counts.shared_task_logs
             preview_items.append(
                 DeviceDeletePreviewDTO(
                     device_uuid=str(item["device_uuid"]),
@@ -1766,6 +1776,10 @@ class DeviceManagementWebService:
                 "base_revision": str(preview["base_revision"]),
                 "expires": expires.timestamp(),
                 "result": None,
+                "history_counts": {
+                    str(item.device_uuid): item.history_counts.model_dump()
+                    for item in preview_items
+                },
             }
             while len(self._delete_tokens) > 500:
                 self._delete_tokens.pop(next(iter(self._delete_tokens)))
@@ -1797,23 +1811,60 @@ class DeviceManagementWebService:
                 self._delete_tokens.pop(token, None)
                 raise DeviceDeletionConflictError("设备删除确认令牌已过期")
             devices, _groups, _facts = self._repositories(site)
+            staged_config_files: list[tuple[Path, Path]] = []
             try:
+                staged_config_files = self._stage_device_config_files(site, selected)
+                current_preview = devices.deletion_preview(selected)
+                expected_counts = confirmation.get("history_counts") or {}
+                current_counts = {
+                    str(item["device_uuid"]): {
+                        **dict(item.get("history_counts") or {}),
+                        **self._task_history_counts(site, str(item["device_uuid"])),
+                    }
+                    for item in current_preview.get("items") or []
+                }
+                for device_uuid in selected:
+                    expected = dict(expected_counts.get(device_uuid) or {})
+                    current = current_counts.get(device_uuid) or {}
+                    for key in (
+                        "tasks", "task_logs", "config_backups", "config_diffs",
+                        "audit_records", "other_records", "shared_tasks", "shared_task_logs",
+                    ):
+                        if int(expected.get(key) or 0) != int(current.get(key) or 0):
+                            self._delete_tokens.pop(token, None)
+                            raise DeviceDeletionConflictError(
+                                "设备关联历史已变化，请重新预览删除",
+                                device_uuids=selected,
+                            )
+                task_repository = self.task_service.repository(site)
+                task_repository.delete_device_history(
+                    selected[0], additional_device_uuids=selected[1:]
+                )
                 deleted = devices.delete_many_by_uuid(
                     selected,
                     expected_revision=str(confirmation["base_revision"]),
                     deleted_by="local-desktop",
                     site_id=site,
                 )
+            except TaskDeviceDeletionBlockedError as exc:
+                self._restore_staged_config_files(staged_config_files)
+                self._delete_tokens.pop(token, None)
+                raise DeviceDeletionConflictError(str(exc), device_uuids=selected) from exc
             except DeviceDeletionConflictError:
+                self._restore_staged_config_files(staged_config_files)
                 self._delete_tokens.pop(token, None)
                 raise
+            except Exception:
+                self._restore_staged_config_files(staged_config_files)
+                raise
+            self._finalize_staged_config_files(staged_config_files)
             results = [
                 DeviceDeleteResultItemDTO(
                     device_uuid=str(item.get("device_uuid") or ""),
                     name=str(item.get("device_name") or ""),
                     primary_address=str(item.get("primary_address") or ""),
                     status="deleted",
-                    message="设备主体已删除，历史记录已保留",
+                    message="设备主体及其专属历史已永久删除，共享数据已保留",
                 )
                 for item in list(deleted.get("items") or [])
             ]
@@ -3242,27 +3293,73 @@ class DeviceManagementWebService:
         return result
 
     def _task_history_counts(self, site: str, device_uuid: str) -> dict[str, int]:
-        repository = self.task_service.repository(site)
-        uri = f"{repository.db_path.resolve().as_uri()}?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as connection:
-            predicate = (
-                "(s.device = ? OR instr(',' || replace(s.device, ' ', '') || ',', "
-                "',' || ? || ',') > 0)"
-            )
-            params = (device_uuid, device_uuid)
-            tasks = int(
-                connection.execute(
-                    f"SELECT COUNT(*) FROM task_snapshots s WHERE {predicate}", params
-                ).fetchone()[0]
-            )
-            logs = int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM task_events e JOIN task_snapshots s "
-                    f"ON s.task_id=e.task_id WHERE {predicate}",
-                    params,
-                ).fetchone()[0]
-            )
-        return {"tasks": tasks, "task_logs": logs}
+        return self.task_service.repository(site).device_history_counts(device_uuid)
+
+    def _stage_device_config_files(
+        self, site: str, device_uuids: list[str]
+    ) -> list[tuple[Path, Path]]:
+        repository = ConfigSnapshotRepository(Database(self.paths.site_db_path(site)))
+        snapshots = [
+            snapshot
+            for device_uuid in device_uuids
+            for snapshot in repository.list_for_device(device_uuid)
+        ]
+        selected_raw_counts: dict[str, int] = {}
+        files: dict[Path, None] = {}
+        snapshots_root = self.paths.config_center_snapshots_root(site)
+        raw_logs_root = self.paths.config_center_raw_logs_root(site)
+        site_root = self.paths.site_dir(site)
+        for snapshot in snapshots:
+            snapshot_path = Path(snapshot.file_path)
+            if not snapshot_path.is_absolute():
+                snapshot_path = site_root / snapshot_path
+            files[self._assert_controlled_path(snapshot_path, snapshots_root, require_exists=False)] = None
+            if snapshot.raw_log_path:
+                raw_key = str(snapshot.raw_log_path)
+                selected_raw_counts[raw_key] = selected_raw_counts.get(raw_key, 0) + 1
+        for raw_log_path, selected_count in selected_raw_counts.items():
+            if repository.raw_log_reference_count(raw_log_path) > selected_count:
+                continue
+            raw_path = Path(raw_log_path)
+            if not raw_path.is_absolute():
+                raw_path = site_root / raw_path
+            managed_raw = self._assert_controlled_path(raw_path, raw_logs_root, require_exists=False)
+            files[managed_raw] = None
+            files[managed_raw.with_suffix(".jsonl")] = None
+
+        staged: list[tuple[Path, Path]] = []
+        try:
+            for path in files:
+                if not path.exists():
+                    continue
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError(f"拒绝删除非普通配置文件：{path}")
+                pending = path.with_name(f".{path.name}.netconsole-delete-{uuid.uuid4().hex}.pending")
+                os.replace(path, pending)
+                staged.append((path, pending))
+        except Exception:
+            self._restore_staged_config_files(staged)
+            raise
+        return staged
+
+    @staticmethod
+    def _restore_staged_config_files(staged: list[tuple[Path, Path]]) -> None:
+        for original, pending in reversed(staged):
+            if pending.exists():
+                os.replace(pending, original)
+
+    @staticmethod
+    def _finalize_staged_config_files(staged: list[tuple[Path, Path]]) -> None:
+        for _original, pending in staged:
+            try:
+                pending.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                app_logger.log_warning(
+                    "DEVICE_CONFIG_HISTORY_DELETE_PENDING",
+                    f"path={pending} error={exc}",
+                )
 
     @staticmethod
     def _file_sha256(path: Path) -> str:

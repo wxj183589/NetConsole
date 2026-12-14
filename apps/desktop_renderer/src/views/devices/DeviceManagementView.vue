@@ -1470,7 +1470,7 @@ function deleteHistoryCounts(token: DeviceDeleteToken): Partial<DeviceDeleteHist
   if (token.history_counts) return token.history_counts
   if (!token.devices?.some(device => device.history_counts)) return undefined
   return token.devices.reduce<Partial<DeviceDeleteHistoryCounts>>((total, device) => {
-    for (const key of ['tasks', 'task_logs', 'config_backups', 'audit_records'] as const) {
+    for (const key of ['tasks', 'task_logs', 'config_backups', 'config_diffs', 'audit_records', 'other_records', 'shared_tasks', 'shared_task_logs'] as const) {
       total[key] = Number(total[key] || 0) + Number(device.history_counts?.[key] || 0)
     }
     return total
@@ -1479,8 +1479,8 @@ function deleteHistoryCounts(token: DeviceDeleteToken): Partial<DeviceDeleteHist
 
 function deleteHistoryText(token: DeviceDeleteToken): string {
   const counts = deleteHistoryCounts(token)
-  if (!counts) return '关联历史：服务端未返回数量明细；历史任务、日志、配置备份和审计记录仍会保留。'
-  return `关联历史：任务 ${counts.tasks || 0}、任务日志 ${counts.task_logs || 0}、配置备份 ${counts.config_backups || 0}、审计记录 ${counts.audit_records || 0}`
+  if (!counts) return '关联历史：服务端未返回数量明细；设备专属历史将随设备永久删除。'
+  return `将删除：任务 ${counts.tasks || 0}、任务日志 ${counts.task_logs || 0}、配置备份 ${counts.config_backups || 0}、配置差异 ${counts.config_diffs || 0}、审计记录 ${counts.audit_records || 0}、其他关联数据 ${counts.other_records || 0}；共享任务 ${counts.shared_tasks || 0}、共享日志 ${counts.shared_task_logs || 0} 保留`
 }
 
 function deletePreviewText(rows: DeviceListItem[], token: DeviceDeleteToken): string {
@@ -1503,11 +1503,11 @@ async function deleteDeviceRows(rows: DeviceListItem[]): Promise<void> {
       type: 'DESTRUCTIVE',
       title: rows.length === 1 ? '永久删除设备' : `永久删除 ${rows.length} 台设备`,
       message: deletePreviewText(rows, token),
-      detail: '设备主体、当前凭据、当前分组关系、运行状态和实时关联将永久删除。历史任务、任务日志、配置备份、差异和审计记录不会删除。',
-      notice: '此确认仅用于防止误操作，不会因存在历史关联而阻止删除。',
+      detail: '设备主体、当前凭据、当前分组关系、运行状态、实时关联及设备专属历史将永久删除；其他设备和共享任务数据保留。',
+      notice: '此操作不可恢复；活动任务或删除确认期间关联数据发生变化时，服务端会阻止删除。',
       confirmText: '确认永久删除',
       requireAcknowledgement: true,
-      acknowledgementText: '我已了解设备主体将被永久删除，历史记录将继续保留',
+      acknowledgementText: '我已了解设备及其专属历史数据将永久删除',
       width: 'min(720px, calc(100vw - 32px))',
     })
     if (!accepted) return

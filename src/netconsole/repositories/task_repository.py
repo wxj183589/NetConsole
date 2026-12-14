@@ -45,6 +45,12 @@ from netconsole.repositories.task_cleanup_schema import (
 )
 
 
+class TaskDeviceDeletionBlockedError(RuntimeError):
+    """A live task still owns the device being permanently deleted."""
+
+    code = "DEVICE_TASK_HISTORY_ACTIVE"
+
+
 TASK_SCHEMA = """
 CREATE TABLE IF NOT EXISTS task_schema_meta (
     key TEXT PRIMARY KEY,
@@ -279,6 +285,12 @@ class TaskRepository:
 
     def _connect(self):
         return connect_sqlite(self.db_path, foreign_keys=True)
+
+    @staticmethod
+    def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone() is not None
 
     def initialize(self) -> None:
         def operation() -> None:
@@ -1624,6 +1636,185 @@ class TaskRepository:
                 + orphan_blob_bytes_removed
             ),
         }
+
+    @staticmethod
+    def _task_device_targets(row: sqlite3.Row) -> set[str]:
+        targets: set[str] = set()
+        for raw in str(row["device"] or "").replace(";", ",").split(","):
+            value = raw.strip()
+            if value:
+                targets.add(value)
+        try:
+            resource_keys = json.loads(str(row["resource_keys_json"] or "[]"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            resource_keys = []
+        if isinstance(resource_keys, list):
+            for raw in resource_keys:
+                parts = str(raw or "").split(":")
+                if len(parts) >= 4 and parts[0] == "device-collection" and parts[1] == "v1":
+                    targets.add(parts[3])
+
+        def visit(value: object) -> None:
+            if isinstance(value, dict):
+                for key in ("device_uuid", "device_id"):
+                    item = value.get(key)
+                    if isinstance(item, str) and item.strip():
+                        targets.add(item.strip())
+                for item in value.values():
+                    visit(item)
+            elif isinstance(value, list):
+                for item in value:
+                    visit(item)
+
+        for column in ("result_json", "result_summary_json"):
+            try:
+                visit(json.loads(str(row[column] or "{}")))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+        return targets
+
+    def _device_history_rows(
+        self, conn: sqlite3.Connection, device_uuids: set[str]
+    ) -> tuple[list[sqlite3.Row], list[sqlite3.Row], list[sqlite3.Row]]:
+        if not self._table_exists(conn, "task_snapshots"):
+            return [], [], []
+        rows = conn.execute(
+            "SELECT task_id, status, device, result_json, result_summary_json, resource_keys_json "
+            "FROM task_snapshots"
+        ).fetchall()
+        owned: list[sqlite3.Row] = []
+        shared: list[sqlite3.Row] = []
+        active: list[sqlite3.Row] = []
+        for row in rows:
+            targets = self._task_device_targets(row)
+            if not targets.intersection(device_uuids):
+                continue
+            if targets - device_uuids:
+                shared.append(row)
+            else:
+                owned.append(row)
+            if str(row["status"] or "").upper() in ACTIVE_TASK_STATE_VALUES:
+                active.append(row)
+        return owned, shared, active
+
+    def device_history_counts(self, device_uuid: str) -> dict[str, int]:
+        normalized = str(device_uuid or "").strip()
+        if not normalized:
+            return {"tasks": 0, "task_logs": 0, "shared_tasks": 0, "shared_task_logs": 0, "active_tasks": 0}
+        with self._connect() as conn:
+            owned, shared, active = self._device_history_rows(conn, {normalized})
+            event_counts: dict[str, int] = {}
+            if self._table_exists(conn, "task_events"):
+                ids = [str(row["task_id"]) for row in (*owned, *shared)]
+                if ids:
+                    placeholders = ",".join("?" for _ in ids)
+                    event_counts = {
+                        str(row["task_id"]): int(row["count"] or 0)
+                        for row in conn.execute(
+                            "SELECT task_id, COUNT(*) AS count FROM task_events "
+                            f"WHERE task_id IN ({placeholders}) GROUP BY task_id",
+                            ids,
+                        ).fetchall()
+                    }
+            return {
+                "tasks": sum(
+                    1 for row in owned
+                    if str(row["status"] or "").upper() in TERMINAL_TASK_STATE_VALUES
+                ),
+                "task_logs": sum(event_counts.get(str(row["task_id"]), 0) for row in owned),
+                "shared_tasks": len(shared),
+                "shared_task_logs": sum(event_counts.get(str(row["task_id"]), 0) for row in shared),
+                "active_tasks": len(active),
+            }
+
+    def delete_device_history(
+        self, device_uuid: str, *, additional_device_uuids: Collection[str] = ()
+    ) -> dict[str, int]:
+        normalized = str(device_uuid or "").strip()
+        if not normalized:
+            return {"tasks": 0, "task_logs": 0, "shared_tasks": 0, "shared_task_logs": 0}
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            selected = {
+                normalized,
+                *(str(value).strip() for value in additional_device_uuids if str(value).strip()),
+            }
+            owned, shared, active = self._device_history_rows(conn, selected)
+            if active:
+                conn.rollback()
+                raise TaskDeviceDeletionBlockedError(
+                    f"设备仍被 {len(active)} 个活动任务引用，请先结束任务"
+                )
+            event_counts: dict[str, int] = {}
+            if self._table_exists(conn, "task_events"):
+                ids = [str(row["task_id"]) for row in (*owned, *shared)]
+                if ids:
+                    placeholders = ",".join("?" for _ in ids)
+                    event_counts = {
+                        str(row["task_id"]): int(row["count"] or 0)
+                        for row in conn.execute(
+                            "SELECT task_id, COUNT(*) AS count FROM task_events "
+                            f"WHERE task_id IN ({placeholders}) GROUP BY task_id",
+                            ids,
+                        ).fetchall()
+                    }
+            shared_count = len(shared)
+            shared_log_count = sum(event_counts.get(str(row["task_id"]), 0) for row in shared)
+            for row in shared:
+                targets = self._task_device_targets(row) - selected
+                try:
+                    keys = json.loads(str(row["resource_keys_json"] or "[]"))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    keys = []
+                if not isinstance(keys, list):
+                    keys = []
+                keys = [
+                    item for item in keys
+                    if not (
+                        len(str(item).split(":")) >= 4
+                        and str(item).split(":")[0:2] == ["device-collection", "v1"]
+                        and str(item).split(":")[3] in selected
+                    )
+                ]
+                raw_device = str(row["device"] or "")
+                device_parts = [part.strip() for part in raw_device.replace(";", ",").split(",") if part.strip()]
+                remaining_parts = [part for part in device_parts if part not in selected]
+                if not remaining_parts and targets:
+                    remaining_parts = [sorted(targets)[0]]
+                conn.execute(
+                    "UPDATE task_snapshots SET device=?, resource_keys_json=?, updated_time=? WHERE task_id=?",
+                    (",".join(remaining_parts), json.dumps(keys, ensure_ascii=False), utc_now_iso(), row["task_id"]),
+                )
+            owned = [
+                row for row in owned
+                if str(row["status"] or "").upper() in TERMINAL_TASK_STATE_VALUES
+            ]
+            owned_ids = [str(row["task_id"]) for row in owned]
+            if owned_ids:
+                placeholders = ",".join("?" for _ in owned_ids)
+                if self._table_exists(conn, "task_events"):
+                    conn.execute(f"DELETE FROM task_events WHERE task_id IN ({placeholders})", owned_ids)
+                if self._table_exists(conn, "task_results"):
+                    conn.execute(f"DELETE FROM task_results WHERE task_id IN ({placeholders})", owned_ids)
+                conn.execute(f"DELETE FROM task_snapshots WHERE task_id IN ({placeholders})", owned_ids)
+                if self._table_exists(conn, "task_retention_tombstones"):
+                    conn.execute(
+                        f"DELETE FROM task_retention_tombstones WHERE task_id IN ({placeholders})",
+                        owned_ids,
+                    )
+            if self._table_exists(conn, "task_result_blobs") and self._table_exists(conn, "task_results"):
+                conn.execute(
+                    "DELETE FROM task_result_blobs WHERE NOT EXISTS ("
+                    "SELECT 1 FROM task_results WHERE blob_ready=1 "
+                    "AND content_sha256=task_result_blobs.content_sha256)"
+                )
+            conn.commit()
+            return {
+                "tasks": len(owned_ids),
+                "task_logs": sum(event_counts.get(task_id, 0) for task_id in owned_ids),
+                "shared_tasks": shared_count,
+                "shared_task_logs": shared_log_count,
+            }
 
     def read_task_cleanup_context(self, task_id: str) -> dict[str, object] | None:
         """Read the repository-owned facts needed for a cleanup decision.

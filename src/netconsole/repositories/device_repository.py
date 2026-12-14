@@ -745,6 +745,11 @@ class DeviceRepository:
         with closing(self.database.connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                # Older site databases still have the legacy immutable-delete
+                # triggers; this explicit purge is the approved boundary that
+                # removes those device-owned audit rows in the same transaction.
+                conn.execute("DROP TRIGGER IF EXISTS trg_device_deletion_audit_immutable_delete")
+                conn.execute("DROP TRIGGER IF EXISTS trg_device_maintenance_audit_immutable_delete")
                 revision = self._base_revision(conn)
                 if revision != str(expected_revision):
                     raise DeviceDeletionRevisionConflictError(
@@ -759,35 +764,17 @@ class DeviceRepository:
                     )
 
                 items: list[dict[str, object]] = []
-                relationship_event_ids: list[str] = []
                 for key in keys:
                     row = rows[key]
                     preview = self._deletion_preview_item(conn, row)
-                    relationships = self._relationship_snapshot(conn, key)
-                    relationship_event_ids.extend(
-                        self._append_relationship_termination_history(
-                            conn,
-                            device_uuid=key,
-                            relationships=relationships,
-                            actor=str(deleted_by),
-                        )
-                    )
-                    self._write_deletion_audit(
-                        conn,
-                        row=row,
-                        preview=preview,
-                        relationships=relationships,
-                        base_revision=revision,
-                        deleted_by=str(deleted_by),
-                        site_id=site_id,
-                    )
                     self._remove_current_device_state(conn, key)
+                    self._delete_device_history(conn, key)
                     deleted = conn.execute(
                         "DELETE FROM devices WHERE device_uuid = ?", (key,)
                     ).rowcount
                     if deleted != 1:
                         raise sqlite3.DatabaseError("设备主体删除后复核失败")
-                    self._verify_history_preserved(
+                    self._verify_history_deleted(
                         conn, key, dict(preview["history_counts"])
                     )
                     items.append(
@@ -804,13 +791,6 @@ class DeviceRepository:
                 if remaining:
                     raise sqlite3.DatabaseError("设备主体批量删除后复核失败")
                 result_revision = self._base_revision(conn)
-                if relationship_event_ids:
-                    placeholders = ",".join("?" for _ in relationship_event_ids)
-                    conn.execute(
-                        "UPDATE rail_infra_relation_history SET revision=? "
-                        f"WHERE event_id IN ({placeholders})",
-                        [result_revision, *relationship_event_ids],
-                    )
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -875,7 +855,6 @@ class DeviceRepository:
         self, conn: sqlite3.Connection, device_uuid: str
     ) -> dict[str, int]:
         groups = {
-            "config_backups": (("config_snapshots", "device_uuid"),),
             "fact_history": (
                 ("device_facts_history", "device_uuid"),
                 ("device_interfaces_history", "device_uuid"),
@@ -895,6 +874,18 @@ class DeviceRepository:
             ),
         }
         counts: dict[str, int] = {}
+        if self._table_exists(conn, "config_snapshots"):
+            config_counts = conn.execute(
+                "SELECT SUM(CASE WHEN type='diff' THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN type<>'diff' THEN 1 ELSE 0 END) "
+                "FROM config_snapshots WHERE device_uuid=?",
+                (device_uuid,),
+            ).fetchone()
+            counts["config_diffs"] = int(config_counts[0] or 0)
+            counts["config_backups"] = int(config_counts[1] or 0)
+        else:
+            counts["config_diffs"] = 0
+            counts["config_backups"] = 0
         for key, sources in groups.items():
             counts[key] = sum(
                 int(
@@ -906,6 +897,38 @@ class DeviceRepository:
                 for table, column in sources
                 if self._table_exists(conn, table)
             )
+        ap_uuids = self._related_ap_uuids(conn, device_uuid)
+        if ap_uuids:
+            placeholders = ",".join("?" for _ in ap_uuids)
+            values = sorted(ap_uuids)
+            for table in (
+                "fit_ap_lldp_history",
+                "fit_ap_radio_history",
+                "ap_lldp_history",
+                "ap_optical_history",
+            ):
+                if self._table_exists(conn, table):
+                    counts["ac_history"] += int(
+                        conn.execute(
+                            f'SELECT COUNT(*) FROM "{table}" WHERE ap_uuid IN ({placeholders})',
+                            values,
+                        ).fetchone()[0]
+                    )
+            if self._table_exists(conn, "optical_history"):
+                counts["ac_history"] += int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM optical_history WHERE ap_uuid IN ("
+                        f"{placeholders}) OR switch_device_id=?",
+                        [*values, device_uuid],
+                    ).fetchone()[0]
+                )
+        if self._table_exists(conn, "ap_optical_history"):
+            counts["ac_history"] += int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM ap_optical_history WHERE device_uuid=?",
+                    (device_uuid,),
+                ).fetchone()[0]
+            )
         counts["relation_history"] = int(
             conn.execute(
                 "SELECT COUNT(*) FROM rail_infra_relation_history "
@@ -913,13 +936,171 @@ class DeviceRepository:
                 (device_uuid, device_uuid),
             ).fetchone()[0]
         )
-        counts["audit_records"] = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM device_deletion_audit WHERE device_uuid=?",
-                (device_uuid,),
-            ).fetchone()[0]
+        counts["audit_records"] = sum(
+            int(
+                conn.execute(
+                    f'SELECT COUNT(*) FROM "{table}" WHERE device_uuid=?',
+                    (device_uuid,),
+                ).fetchone()[0]
+            )
+            for table in ("device_deletion_audit", "device_maintenance_audit")
+            if self._table_exists(conn, table)
+        ) + self._relation_audit_count(conn, device_uuid)
+        counts["other_records"] = (
+            counts.get("fact_history", 0)
+            + counts.get("ac_history", 0)
+            + counts.get("relation_history", 0)
         )
         return counts
+
+    @classmethod
+    def _table_columns(cls, conn: sqlite3.Connection, table: str) -> set[str]:
+        if not cls._table_exists(conn, table):
+            return set()
+        return {str(row[1]) for row in conn.execute(f'PRAGMA table_info("{table}")')}
+
+    @classmethod
+    def _related_ap_uuids(cls, conn: sqlite3.Connection, device_uuid: str) -> set[str]:
+        result: set[str] = set()
+        for table in (
+            "ac_fit_ap_resources", "ac_fit_ap_details", "ac_fit_ap_radio_details",
+            "ac_fit_ap_unauthenticated", "ac_fit_ap_optical", "ap_entities",
+            "ap_resource_snapshots", "fit_ap_lldp_current", "fit_ap_radio_current",
+            "optical_current", "trackside_ap_view_cache",
+        ):
+            columns = cls._table_columns(conn, table)
+            if "ac_device_uuid" not in columns or "ap_uuid" not in columns:
+                continue
+            result.update(
+                str(row[0])
+                for row in conn.execute(
+                    f'SELECT ap_uuid FROM "{table}" WHERE ac_device_uuid=?',
+                    (device_uuid,),
+                ).fetchall()
+                if str(row[0] or "")
+            )
+        return result
+
+    @classmethod
+    def _relation_audit_rows(cls, conn: sqlite3.Connection, device_uuid: str) -> list[sqlite3.Row]:
+        if not cls._table_exists(conn, "rail_infra_relation_audit"):
+            return []
+        return conn.execute(
+            "SELECT audit_id, event_id, payload_json, response_json "
+            "FROM rail_infra_relation_audit "
+            "WHERE instr(payload_json, ?) > 0 OR instr(response_json, ?) > 0",
+            (device_uuid, device_uuid),
+        ).fetchall()
+
+    @classmethod
+    def _relation_audit_count(cls, conn: sqlite3.Connection, device_uuid: str) -> int:
+        return len(cls._relation_audit_rows(conn, device_uuid))
+
+    @classmethod
+    def _remove_device_from_json(cls, value: object, device_uuid: str) -> object:
+        identity_keys = ("device_uuid", "device_id", "ac_device_uuid", "source_uid", "target_uid")
+        if isinstance(value, list):
+            result: list[object] = []
+            for item in value:
+                if isinstance(item, dict) and any(
+                    str(item.get(key) or "") == device_uuid for key in identity_keys
+                ):
+                    continue
+                result.append(cls._remove_device_from_json(item, device_uuid))
+            return result
+        if isinstance(value, dict):
+            if any(str(value.get(key) or "") == device_uuid for key in identity_keys):
+                return None
+            return {
+                key: cls._remove_device_from_json(item, device_uuid)
+                for key, item in value.items()
+                if not (key in identity_keys and str(item or "") == device_uuid)
+            }
+        return value
+
+    def _delete_relation_audit_rows(self, conn: sqlite3.Connection, device_uuid: str) -> None:
+        for row in self._relation_audit_rows(conn, device_uuid):
+            values: dict[str, object] = {}
+            for column in ("payload_json", "response_json"):
+                try:
+                    parsed = json.loads(str(row[column] or ""))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                scrubbed = self._remove_device_from_json(parsed, device_uuid)
+                values[column] = None if scrubbed in (None, [], {}) else json.dumps(
+                    scrubbed, ensure_ascii=False, sort_keys=True
+                )
+            if values.get("payload_json") is None or values.get("response_json") is None:
+                conn.execute("DELETE FROM rail_infra_relation_audit WHERE audit_id=?", (row["audit_id"],))
+            elif values:
+                conn.execute(
+                    "UPDATE rail_infra_relation_audit SET payload_json=?, response_json=? WHERE audit_id=?",
+                    (values["payload_json"], values["response_json"], row["audit_id"]),
+                )
+
+    def _delete_device_history(self, conn: sqlite3.Connection, device_uuid: str) -> None:
+        ap_uuids = self._related_ap_uuids(conn, device_uuid)
+        relation_events = [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT event_id FROM rail_infra_relation_history "
+                "WHERE source_uid=? OR target_uid=?",
+                (device_uuid, device_uuid),
+            ).fetchall()
+        ]
+        if relation_events and self._table_exists(conn, "rail_infra_relation_audit"):
+            placeholders = ",".join("?" for _ in relation_events)
+            conn.execute(
+                "DELETE FROM rail_infra_relation_audit WHERE event_id IN ("
+                f"{placeholders})",
+                relation_events,
+            )
+        conn.execute(
+            "DELETE FROM rail_infra_relation_history WHERE source_uid=? OR target_uid=?",
+            (device_uuid, device_uuid),
+        )
+        self._delete_relation_audit_rows(conn, device_uuid)
+        for table, column in (
+            ("device_facts_history", "device_uuid"),
+            ("device_interfaces_history", "device_uuid"),
+            ("device_optical_modules_history", "device_uuid"),
+            ("device_lldp_neighbors_history", "device_uuid"),
+            ("device_fact_recent", "device_uuid"),
+            ("ac_fit_ap_resource_history", "ac_device_uuid"),
+            ("ac_fit_ap_unauthenticated_history", "ac_device_uuid"),
+            ("ac_fit_ap_optical_history", "ac_device_uuid"),
+            ("ac_fit_ap_lldp_history", "ac_device_uuid"),
+            ("ac_fit_ap_radio_history", "ac_device_uuid"),
+            ("fit_ap_resource_recent", "ac_device_uuid"),
+            ("fit_ap_unauthenticated_recent", "ac_device_uuid"),
+            ("ap_resource_snapshots", "ac_device_uuid"),
+        ):
+            if self._table_exists(conn, table):
+                conn.execute(f'DELETE FROM "{table}" WHERE "{column}"=?', (device_uuid,))
+        if ap_uuids:
+            placeholders = ",".join("?" for _ in ap_uuids)
+            values = sorted(ap_uuids)
+            for table in (
+                "fit_ap_lldp_history", "fit_ap_radio_history", "ap_lldp_history", "ap_optical_history",
+            ):
+                if self._table_exists(conn, table) and "ap_uuid" in self._table_columns(conn, table):
+                    conn.execute(
+                        f'DELETE FROM "{table}" WHERE ap_uuid IN ({placeholders})',
+                        values,
+                    )
+            if self._table_exists(conn, "optical_history"):
+                conn.execute(
+                    "DELETE FROM optical_history WHERE ap_uuid IN ("
+                    f"{placeholders}) OR switch_device_id=?",
+                    [*values, device_uuid],
+                )
+        if self._table_exists(conn, "ap_optical_history"):
+            conn.execute("DELETE FROM ap_optical_history WHERE device_uuid=?", (device_uuid,))
+        if self._table_exists(conn, "config_snapshots"):
+            conn.execute("DELETE FROM config_snapshots WHERE device_uuid=?", (device_uuid,))
+        for table in ("device_deletion_audit", "device_maintenance_audit"):
+            if self._table_exists(conn, table):
+                conn.execute(f'DELETE FROM "{table}" WHERE device_uuid=?', (device_uuid,))
 
     @staticmethod
     def _relationship_snapshot(
@@ -1162,17 +1343,17 @@ class DeviceRepository:
         ):
             conn.execute(f'DELETE FROM "{table}" WHERE "{column}"=?', (device_uuid,))
 
-    def _verify_history_preserved(
+    def _verify_history_deleted(
         self,
         conn: sqlite3.Connection,
         device_uuid: str,
         before: dict[str, int],
     ) -> None:
         after = self._history_counts(conn, device_uuid)
-        lost = [key for key, count in before.items() if after.get(key, 0) < count]
-        if lost:
+        remaining = [key for key, count in before.items() if count and after.get(key, 0)]
+        if remaining:
             raise sqlite3.DatabaseError(
-                "设备历史保留复核失败: " + ", ".join(sorted(lost))
+                "设备历史删除复核失败: " + ", ".join(sorted(remaining))
             )
 
     def exists_by_uuid(self, device_uuid: str) -> bool:

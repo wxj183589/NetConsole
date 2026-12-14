@@ -50,6 +50,10 @@ from netconsole.models.task_state import TaskState
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_detail_repository import DeviceDetailRepository
 from netconsole.repositories.device_group_repository import DeviceGroupRepository
+from netconsole.repositories.config_snapshot_repository import (
+    ConfigSnapshot,
+    ConfigSnapshotRepository,
+)
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services.device_management_web_service import (
     DEVICE_CONNECTION_TEST_TASK_TYPE,
@@ -2743,6 +2747,131 @@ def test_device_delete_token_is_idempotent_and_rejects_mismatch_or_stale_revisio
     )
     assert expired.status_code == 409
     assert devices.get_by_uuid(str(expiring.device_uuid)) is not None
+
+
+def test_device_delete_removes_snapshot_files_but_preserves_shared_raw_log(
+    tmp_path: Path,
+) -> None:
+    client, service, _adapter, devices, _facts, mr, sw = _fixture(tmp_path)
+    snapshot_repository = ConfigSnapshotRepository(
+        Database(service.paths.site_db_path("demo"))
+    )
+    site_root = service.paths.site_dir("demo")
+    snapshot_path = (
+        service.paths.config_center_snapshots_root("demo")
+        / "mr"
+        / "running"
+        / "20261215.txt"
+    )
+    shared_raw_path = (
+        service.paths.config_center_raw_logs_root("demo")
+        / "20261215"
+        / "shared.log"
+    )
+    shared_raw_jsonl = shared_raw_path.with_suffix(".jsonl")
+    snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+    shared_raw_path.parent.mkdir(parents=True, exist_ok=True)
+    snapshot_path.write_text("mr config", encoding="utf-8")
+    shared_raw_path.write_text("shared raw", encoding="utf-8")
+    shared_raw_jsonl.write_text("{}\n", encoding="utf-8")
+    snapshot_repository.create(
+        ConfigSnapshot(
+            id=None,
+            device_id=mr.id,
+            device_uuid=str(mr.device_uuid),
+            timestamp="20261215",
+            type="running",
+            file_path=snapshot_path.relative_to(site_root).as_posix(),
+            hash="mr",
+            raw_log_path=shared_raw_path.relative_to(site_root).as_posix(),
+        )
+    )
+    snapshot_repository.create(
+        ConfigSnapshot(
+            id=None,
+            device_id=sw.id,
+            device_uuid=str(sw.device_uuid),
+            timestamp="20261215",
+            type="running",
+            file_path=(
+                service.paths.config_center_snapshots_root("demo")
+                / "sw"
+                / "running"
+                / "20261215.txt"
+            ).relative_to(site_root).as_posix(),
+            hash="sw",
+            raw_log_path=shared_raw_path.relative_to(site_root).as_posix(),
+        )
+    )
+    sw_snapshot = service.paths.config_center_snapshots_root("demo") / "sw" / "running" / "20261215.txt"
+    sw_snapshot.parent.mkdir(parents=True, exist_ok=True)
+    sw_snapshot.write_text("sw config", encoding="utf-8")
+
+    confirmation = client.post(
+        "/api/device-management/devices/delete-confirmation",
+        json={"device_uuids": [str(mr.device_uuid)]},
+    )
+    assert confirmation.status_code == 200
+    deleted = client.post(
+        "/api/device-management/devices/batch-delete",
+        json={
+            "device_uuids": [str(mr.device_uuid)],
+            "confirmation_token": confirmation.json()["confirmation_token"],
+        },
+    )
+
+    assert deleted.status_code == 200
+    assert not snapshot_path.exists()
+    assert sw_snapshot.exists()
+    assert shared_raw_path.exists()
+    assert shared_raw_jsonl.exists()
+    with Database(service.paths.site_db_path("demo")).connect_readonly() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM config_snapshots WHERE device_uuid=?",
+            (str(mr.device_uuid),),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM config_snapshots WHERE device_uuid=?",
+            (str(sw.device_uuid),),
+        ).fetchone()[0] == 1
+    assert devices.get_by_uuid(str(mr.device_uuid)) is None
+    assert devices.get_by_uuid(str(sw.device_uuid)) is not None
+
+
+def test_device_delete_blocks_when_an_active_task_owns_the_device(tmp_path: Path) -> None:
+    client, service, _adapter, devices, _facts, mr, _sw = _fixture(tmp_path)
+    device_uuid = str(mr.device_uuid)
+    now = datetime.now(UTC).isoformat()
+    service.task_service.repository("demo").save(
+        TaskSnapshot(
+            task_id="active-device-delete-block",
+            task_type=DEVICE_CONNECTION_TEST_TASK_TYPE,
+            task_name="活动设备任务",
+            status=TaskState.RUNNING,
+            created_time=now,
+            updated_time=now,
+            started_time=now,
+            device=device_uuid,
+            site_name="demo",
+        )
+    )
+
+    confirmation = client.post(
+        "/api/device-management/devices/delete-confirmation",
+        json={"device_uuids": [device_uuid]},
+    )
+    response = client.post(
+        "/api/device-management/devices/batch-delete",
+        json={
+            "device_uuids": [device_uuid],
+            "confirmation_token": confirmation.json()["confirmation_token"],
+        },
+    )
+
+    assert confirmation.status_code == 200
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "DEVICE_DELETE_CONFLICT"
+    assert devices.get_by_uuid(device_uuid) is not None
 
 
 def test_import_preview_confirm_creates_backup_and_uses_task_center(

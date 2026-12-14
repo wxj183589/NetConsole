@@ -154,7 +154,7 @@ def test_delete_many_by_uuid_is_all_or_nothing(tmp_path):
     assert repository.list() == []
 
 
-def test_physical_delete_removes_current_state_and_preserves_history(tmp_path):
+def test_physical_delete_removes_current_state_and_history(tmp_path):
     repository = make_repository(tmp_path)
     target = repository.create(
         Device(
@@ -184,6 +184,17 @@ def test_physical_delete_removes_current_state_and_preserves_history(tmp_path):
             (uid, "2026-01-01", "startup", "synthetic.cfg", "hash", "2026-01-01"),
         )
         conn.execute(
+            "INSERT INTO config_snapshots(device_uuid,timestamp,type,file_path,hash,created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (uid, "2026-01-02", "diff", "synthetic.diff", "hash-2", "2026-01-02"),
+        )
+        conn.execute(
+            "INSERT INTO device_maintenance_audit "
+            "(audit_id,batch_id,site_id,device_uuid,result,created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            ("audit-1", "batch-1", "demo", uid, "success", "2026-01-02"),
+        )
+        conn.execute(
             "INSERT INTO device_lldp_neighbors(device_uuid,local_interface,neighbor_device_uuid,collected_at,updated_at) "
             "VALUES (?,?,?,?,?)",
             (str(other.device_uuid), "GE1/0/1", uid, "2026-01-01", "2026-01-01"),
@@ -202,6 +213,8 @@ def test_physical_delete_removes_current_state_and_preserves_history(tmp_path):
     item = preview["items"][0]
     assert item["model"] == "WX-100"
     assert item["history_counts"]["config_backups"] == 1
+    assert item["history_counts"]["config_diffs"] == 1
+    assert item["history_counts"]["audit_records"] == 2
     result = repository.delete_many_by_uuid(
         [uid],
         expected_revision=str(preview["base_revision"]),
@@ -214,19 +227,11 @@ def test_physical_delete_removes_current_state_and_preserves_history(tmp_path):
         assert not conn.execute("SELECT 1 FROM device_facts WHERE device_uuid=?", (uid,)).fetchone()
         assert not conn.execute("SELECT 1 FROM device_credential_states WHERE device_uuid=?", (uid,)).fetchone()
         assert not conn.execute("SELECT 1 FROM rail_infra_device_link WHERE device_uuid=?", (uid,)).fetchone()
-        assert conn.execute("SELECT COUNT(*) FROM device_facts_history WHERE device_uuid=?", (uid,)).fetchone()[0] == 1
-        assert conn.execute("SELECT COUNT(*) FROM config_snapshots WHERE device_uuid=?", (uid,)).fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM device_facts_history WHERE device_uuid=?", (uid,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM config_snapshots WHERE device_uuid=?", (uid,)).fetchone()[0] == 0
         assert conn.execute("SELECT neighbor_device_uuid FROM device_lldp_neighbors WHERE device_uuid=?", (str(other.device_uuid),)).fetchone()[0] is None
-        audit = conn.execute("SELECT * FROM device_deletion_audit WHERE device_uuid=?", (uid,)).fetchone()
-        assert audit and audit["device_model"] == "WX-100"
-        assert "private-pass" not in audit["snapshot_json"]
-        with pytest.raises(sqlite3.IntegrityError, match="IMMUTABLE"):
-            conn.execute("DELETE FROM device_deletion_audit WHERE audit_id=?", (audit["audit_id"],))
-        with pytest.raises(sqlite3.IntegrityError, match="DEVICE_OWNER_NOT_FOUND"):
-            conn.execute(
-                "INSERT INTO device_facts(device_uuid,collected_at,updated_at) VALUES (?,?,?)",
-                (uid, "2026-02-01", "2026-02-01"),
-            )
+        assert conn.execute("SELECT COUNT(*) FROM device_maintenance_audit WHERE device_uuid=?", (uid,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM device_deletion_audit WHERE device_uuid=?", (uid,)).fetchone()[0] == 0
 
 
 def test_physical_delete_rolls_back_audit_and_device_on_failure(tmp_path, monkeypatch):
