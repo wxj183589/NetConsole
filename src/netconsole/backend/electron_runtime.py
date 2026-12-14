@@ -31,8 +31,12 @@ from netconsole.core.runtime_environment import (
     prepare_startup_environment,
 )
 from netconsole.core.runtime_mode import RuntimeMode
-from netconsole.core.storage_manifest import prepare_storage_manifest
+from netconsole.core.storage_manifest import (
+    prepare_storage_manifest,
+    validate_storage_manifest_read_only,
+)
 from netconsole.core.runtime_profile import read_host_environment_profile
+from netconsole.core.startup_detailed_profile import startup_profile
 
 
 _SESSION_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,256}$")
@@ -191,19 +195,20 @@ def build_app(
             "startup-app-build", "STARTUP", "/__startup__",
         )
     try:
-        app = create_app(
-            RuntimeMode.DESKTOP,
-            paths=paths,
-            desktop_session_token=session_token,
-            rail_base_data_write_feature_enabled=True,
-            rail_base_data_desktop_write_enabled=True,
-            online_mr_web_control_enabled=True,
-            api_documentation_enabled=options.development,
-            development_api_enabled=options.development,
-            development_runtime_label="electron-development" if options.development else "electron-production",
-            development_frontend_mode="vite" if options.renderer_origin else "dist",
-            startup_stage=startup_stage,
-        )
+        with startup_profile().stage("backend.create_app"):
+            app = create_app(
+                RuntimeMode.DESKTOP,
+                paths=paths,
+                desktop_session_token=session_token,
+                rail_base_data_write_feature_enabled=True,
+                rail_base_data_desktop_write_enabled=True,
+                online_mr_web_control_enabled=True,
+                api_documentation_enabled=options.development,
+                development_api_enabled=options.development,
+                development_runtime_label="electron-development" if options.development else "electron-production",
+                development_frontend_mode="vite" if options.renderer_origin else "dist",
+                startup_stage=startup_stage,
+            )
     except Exception:
         if profile is not None:
             _emit_startup_sql_profile(profile, profile_started, "failed")
@@ -226,7 +231,7 @@ def build_app(
 
 
 def _emit_startup_sql_profile(profile, started_at: float, status: str) -> None:
-    print(json.dumps({
+    payload = {
         "event": "netconsole.electron_backend.startup_sql_profile",
         "status": status,
         "duration_ms": round((monotonic() - started_at) * 1000, 3),
@@ -236,7 +241,11 @@ def _emit_startup_sql_profile(profile, started_at: float, status: str) -> None:
             {"elapsed_ms": round(elapsed_ms, 3), "statement": statement}
             for elapsed_ms, statement in profile.slowest_sql
         ],
-    }, separators=(",", ":")), flush=True)
+    }
+    correlation_id = str(os.environ.get("NETCONSOLE_STARTUP_CORRELATION_ID") or "").strip()
+    if correlation_id:
+        payload["correlation_id"] = correlation_id
+    print(json.dumps(payload, separators=(",", ":")), flush=True)
 
 
 def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
@@ -245,6 +254,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
     handshake = read_runtime_handshake(control_stream)
     session_token = handshake.session_token
     started_at = monotonic()
+    startup_profile().mark("backend.process_started")
     try:
         _emit_startup_stage("paths_resolving", started_at)
         paths = PathResolver()
@@ -260,8 +270,15 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
             warm_handoff_owner_id=handshake.warm_handoff_owner_id,
         ) as instance_lock:
             _emit_startup_stage("instance_lock_acquired", started_at)
+            read_only_snapshot = (
+                os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
+                and os.environ.get("NETCONSOLE_SITE_DATA_MODE", "").strip().casefold() == "read_only"
+            )
             if getattr(instance_lock, "warm_handoff", False):
                 _emit_startup_stage("storage_manifest_reused", started_at)
+            elif read_only_snapshot:
+                validate_storage_manifest_read_only(paths)
+                _emit_startup_stage("storage_manifest_read_only_validated", started_at)
             else:
                 _emit_startup_stage("storage_manifest_preparing", started_at)
                 prepare_storage_manifest(paths)
@@ -489,6 +506,7 @@ class _DesktopUvicornServer(uvicorn.Server):
 
 
 def _emit_startup_stage(stage: str, started_at: float) -> None:
+    startup_profile().mark(f"backend.stage.{stage}", stage=stage)
     print(
         json.dumps(
             {

@@ -41,6 +41,8 @@ describe('workspace validation', () => {
       expect(validateWorkspaceWindowSnapshot(snapshot(path)).tabs[0].routeFullPath).toBe(path)
     }
     expect(validateWorkspaceRoute('/rail-transit/ground-unattended')).toBe('/rail-transit/ground-unattended')
+    expect(validateWorkspaceRoute('/rail-transit/syslog')).toBe('/rail-transit/syslog')
+    expect(validateWorkspaceRoute('/rail-transit/history-v2')).toBe('/rail-transit/history-v2')
     expect(validateWorkspaceRoute('/rail-transit/base-data?node_uid=station-1&tab=overview')).toContain('node_uid=station-1')
     expect(validateWorkspaceRoute('/rail-transit/infrastructure?node_uid=station-1')).toBe('/rail-transit/infrastructure?node_uid=station-1')
     expect(validateWorkspaceRoute('/rail-transit/ap-design')).toBe('/rail-transit/ap-design')

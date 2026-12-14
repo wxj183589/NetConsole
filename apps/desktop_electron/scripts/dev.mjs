@@ -1,8 +1,8 @@
 import { spawn, execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { existsSync, lstatSync, mkdirSync } from 'node:fs'
-import { dirname, relative, resolve, sep } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { createServer } from 'node:net'
 import { fileURLToPath } from 'node:url'
 
@@ -26,8 +26,10 @@ const workspaceTraySmoke = process.argv.includes('--workspace-tray')
 const codex = process.argv.includes('--codex')
 const realDev = process.argv.includes('--real-dev')
 const startupProfile = process.argv.includes('--profile-startup')
-if (realDev && (codex || smoke || taskCenterSmoke || workspaceTraySmoke)) {
-  throw new Error('--real-dev cannot be combined with isolated smoke modes')
+const onlineMrSynthetic = process.argv.includes('--online-mr-synthetic')
+const isolatedDataArgument = process.argv.indexOf('--isolated-test-data')
+if (realDev && (codex || smoke || taskCenterSmoke || workspaceTraySmoke || isolatedDataArgument >= 0)) {
+  throw new Error('--real-dev cannot be combined with isolated development modes')
 }
 if (startupProfile && !realDev) {
   throw new Error('--profile-startup requires --real-dev with an isolated DataRoot')
@@ -37,14 +39,13 @@ if (startupProfile && (!process.env.NETCONSOLE_DEV_REAL_DATA_ROOT?.trim() || isP
   throw new Error('--profile-startup requires an explicit isolated NETCONSOLE_DEV_REAL_DATA_ROOT')
 }
 const realDevSiteId = realDev ? resolveRealDevSiteId(process.env.NETCONSOLE_DEV_REAL_SITE_ID) : ''
-const realDevSite = realDev ? resolve(realDevDataRoot, 'sites', realDevSiteId) : ''
+const realDevSite = realDev ? resolveRealDevSiteRoot(realDevDataRoot, realDevSiteId) : ''
 const realDevRuntimeRoot = realDev ? resolve(process.env.NETCONSOLE_DEV_RUNTIME_ROOT || 'D:\\NetConsoleRuntime-dev\\R5.0.1') : ''
 if (realDev) validateRealDevPaths(realDevDataRoot, realDevSite, realDevRuntimeRoot)
-const isolatedDataArgument = process.argv.indexOf('--isolated-test-data')
 const explicitIsolatedDataRoot = isolatedDataArgument >= 0
   ? process.argv[isolatedDataArgument + 1]
   : ''
-if (isolatedDataArgument >= 0 && !explicitIsolatedDataRoot) {
+if (isolatedDataArgument >= 0 && (!explicitIsolatedDataRoot || !isAbsolute(explicitIsolatedDataRoot))) {
   throw new Error(`--isolated-test-data requires an absolute ${resolve(projectRoot, '..', 'test-data', 'NetConsole', '<run-id>')} path`)
 }
 const isolated = resolveDevelopmentIsolation({
@@ -54,12 +55,16 @@ const isolated = resolveDevelopmentIsolation({
   workspaceTraySmoke,
   explicitRoot: explicitIsolatedDataRoot,
 })
+if (onlineMrSynthetic && !isolated) {
+  throw new Error('--online-mr-synthetic requires an isolated test DataRoot')
+}
 const codexBackendPort = codex ? resolveCodexBackendPort(process.env.NETCONSOLE_DEV_BACKEND_PORT) : 0
 const codexBackendUrl = codex ? `http://127.0.0.1:${codexBackendPort}` : ''
 const codexSessionToken = codex
   ? resolveCodexSessionToken(process.env.NETCONSOLE_DEV_SESSION_TOKEN)
   : ''
 let isolatedRuntime
+let isolatedBuildRuntime
 
 function validateRealDevPaths(dataRoot, siteRoot, runtimeRoot) {
   const productionRoot = resolve('D:\\NetConsoleData')
@@ -113,6 +118,29 @@ function resolveRealDevSiteId(value) {
     throw new Error('NETCONSOLE_DEV_REAL_SITE_ID must be a safe site ID')
   }
   return siteId
+}
+
+function resolveRealDevSiteRoot(dataRoot, siteId) {
+  const direct = resolve(dataRoot, 'sites', siteId)
+  if (existsSync(direct)) return direct
+  const registryPath = resolve(dataRoot, 'config', 'site_registry.json')
+  let payload
+  try {
+    payload = JSON.parse(readFileSync(registryPath, 'utf8'))
+  } catch {
+    throw new Error(`R5.0.1 DEV site is missing: ${siteId}`)
+  }
+  const record = Array.isArray(payload?.sites)
+    ? payload.sites.find((item) => item && item.site_id === siteId)
+    : undefined
+  const relativePath = typeof record?.relative_path === 'string' ? record.relative_path.trim() : ''
+  if (!relativePath) throw new Error(`R5.0.1 DEV site is not registered: ${siteId}`)
+  const candidate = resolve(dataRoot, relativePath)
+  const sitesRoot = resolve(dataRoot, 'sites')
+  if (!isWithin(candidate, sitesRoot) || !existsSync(candidate)) {
+    throw new Error(`R5.0.1 DEV registered site path is missing: ${siteId}`)
+  }
+  return candidate
 }
 
 function resolveCodexSessionToken(value) {
@@ -271,8 +299,6 @@ async function waitForCodexBackend(electronProcess, timeoutMs = 30_000) {
   throw new Error('Codex development backend did not become ready')
 }
 
-await runNode([typescriptCli, '--noEmit', '-p', resolve(appRoot, 'tsconfig.json')], 'Electron typecheck')
-await runNode([buildScript], 'Electron main/preload build')
 const pythonExecutable = discoverProjectPython({
   projectRoot,
   commonRoot: commonWorktreeRoot(),
@@ -347,7 +373,18 @@ process.once('SIGINT', requestGracefulSignalShutdown)
 process.once('SIGTERM', requestGracefulSignalShutdown)
 
 try {
+  await runNode([typescriptCli, '--noEmit', '-p', resolve(appRoot, 'tsconfig.json')], 'Electron typecheck')
+  let electronAppRoot = appRoot
   if (isolated) isolatedRuntime = createIsolatedRuntime(undefined, explicitIsolatedDataRoot)
+  if (isolatedRuntime) {
+    // A caller-owned fixture must not accumulate build output or be cleaned by this process.
+    if (explicitIsolatedDataRoot) isolatedBuildRuntime = createIsolatedRuntime(undefined, '', 'electron-test-build')
+    const { buildIsolatedElectronApp } = await import('./build.mjs')
+    electronAppRoot = await buildIsolatedElectronApp((isolatedBuildRuntime ?? isolatedRuntime).runtimeRoot)
+    process.stdout.write('Electron test build root: ' + electronAppRoot + '\n')
+  } else {
+    await runNode([buildScript], 'Electron main/preload build')
+  }
   process.stdout.write(isolated
     ? explicitIsolatedDataRoot
       ? 'Isolated test runtime - explicit data root will be preserved\n'
@@ -408,7 +445,7 @@ try {
   if (codex) process.stdout.write('Electron starting\n')
   const startElectron = (restartRequestedAt) => spawn(electronExecutable, [
     ...(devToolsPort ? [`--remote-debugging-port=${devToolsPort}`] : []),
-    appRoot,
+    electronAppRoot,
     ...(restartRequestedAt ? [`--netconsole-restart-at=${restartRequestedAt}`] : []),
   ], {
     cwd: projectRoot,
@@ -425,12 +462,14 @@ try {
       NETCONSOLE_RUNTIME_MODE: isolated ? 'test' : 'desktop-development',
       ...(realDev ? {
         NETCONSOLE_DATA_ROOT: realDevDataRoot,
+        NETCONSOLE_GROUND_ARCHIVE_ROOT: realDevDataRoot,
         NETCONSOLE_RUNTIME_ROOT: realDevRuntimeRoot,
         NETCONSOLE_ACTIVE_SITE_ID: realDevSiteId,
         NETCONSOLE_ACTIVE_SITE_MODE: 'bootstrap',
         NETCONSOLE_COLLECTION_MODE: 'disabled',
         NETCONSOLE_PLAYBACK_MODE: 'enabled',
         NETCONSOLE_SITE_DATA_MODE: 'read_only',
+        NETCONSOLE_SITE_SWITCH_MODE: 'ephemeral_read_only',
         NETCONSOLE_DEV_REAL_DATA: '1',
         ...(startupProfile ? {
           NETCONSOLE_STARTUP_SQL_PROFILE: '1',
@@ -439,6 +478,7 @@ try {
       } : {}),
       ...(isolated ? {
         NETCONSOLE_DATA_ROOT: isolatedRuntime.dataRoot,
+        NETCONSOLE_GROUND_ARCHIVE_ROOT: isolatedRuntime.dataRoot,
         NETCONSOLE_DEV_TEMP_DATA_ROOT: '1',
         ...(taskCenterSmoke || workspaceTraySmoke ? { NETCONSOLE_ISOLATED_SMOKE: '1' } : {}),
       } : {}),
@@ -449,6 +489,7 @@ try {
       ...(smoke ? { NETCONSOLE_ELECTRON_SMOKE_TEST: '1' } : {}),
       ...(taskCenterSmoke ? { NETCONSOLE_ELECTRON_TASK_CENTER_SMOKE: '1' } : {}),
       ...(workspaceTraySmoke ? { NETCONSOLE_ELECTRON_WORKSPACE_TRAY_SMOKE: '1' } : {}),
+      ...(onlineMrSynthetic ? { NETCONSOLE_ENABLE_ONLINE_MR_SYNTHETIC: '1' } : {}),
     },
   })
   electron = startElectron()
@@ -492,10 +533,13 @@ try {
         process.stderr.write('Electron smoke failure evidence could not be written: ' + error.message + '\n')
       }
     }
+  }
+  for (const ownedRuntime of [isolatedBuildRuntime, explicitIsolatedDataRoot ? null : isolatedRuntime]) {
+    if (!ownedRuntime) continue
     try {
-      cleanupIsolatedRuntime(isolatedRuntime.root)
+      cleanupIsolatedRuntime(ownedRuntime.root)
     } catch (error) {
-      process.stderr.write('Isolated runtime retained: ' + isolatedRuntime.root + ' (' + error.message + ')\n')
+      process.stderr.write('Isolated runtime retained: ' + ownedRuntime.root + ' (' + error.message + ')\n')
       process.exitCode = 1
     }
   }

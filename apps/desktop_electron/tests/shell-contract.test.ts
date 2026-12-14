@@ -20,8 +20,20 @@ const devSource = readFileSync(
   resolve(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'dev.mjs'),
   'utf8',
 )
+const devRuntimeSource = readFileSync(
+  resolve(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'dev-runtime.mjs'),
+  'utf8',
+)
 
 describe('Electron shell product contract', () => {
+  it('requires an existing absolute explicit isolated data root and preserves it on exit', () => {
+    expect(devSource).toContain("import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'")
+    expect(devSource).toContain('isolatedDataArgument >= 0 && (!explicitIsolatedDataRoot || !isAbsolute(explicitIsolatedDataRoot))')
+    expect(devRuntimeSource).toContain('Explicit isolated test data root must already exist as a directory')
+    expect(devSource).toContain('explicitIsolatedDataRoot ? null : isolatedRuntime')
+    expect(devSource).toContain('explicit data root will be preserved')
+  })
+
   it('allows startup profiling only against an explicitly selected real-data site', () => {
     expect(devSource).toContain("process.argv.includes('--profile-startup')")
     expect(devSource).toContain('--profile-startup requires --real-dev with an isolated DataRoot')
@@ -31,6 +43,12 @@ describe('Electron shell product contract', () => {
     expect(devSource).toContain('NETCONSOLE_DEV_REAL_SITE_ID')
     expect(devSource).toContain("NETCONSOLE_ELECTRON_STARTUP_PROFILE: '1'")
     expect(source).toContain("logger('ELECTRON_STARTUP_PROFILE_COMPLETE')")
+  })
+
+  it('connects real-data Electron playback to the read-only Ground archive root', () => {
+    expect(devSource).toContain('NETCONSOLE_GROUND_ARCHIVE_ROOT: realDevDataRoot')
+    expect(devSource).toContain("NETCONSOLE_SITE_DATA_MODE: 'read_only'")
+    expect(devSource).toContain("NETCONSOLE_COLLECTION_MODE: 'disabled'")
   })
 
   it('keeps renderer loading and reload visibility changes from requesting application exit', () => {

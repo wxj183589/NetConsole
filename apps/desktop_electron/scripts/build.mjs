@@ -1,21 +1,13 @@
 import { execFile } from 'node:child_process'
-import { mkdir, rm } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 import { build } from 'esbuild'
 
 const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const outputRoot = resolve(appRoot, 'dist')
 const execFileAsync = promisify(execFile)
-
-if (!outputRoot.startsWith(`${appRoot}${process.platform === 'win32' ? '\\' : '/'}`)) {
-  throw new Error('Refusing to clean a build directory outside desktop_electron')
-}
-
-await rm(outputRoot, { recursive: true, force: true })
-await mkdir(resolve(outputRoot, 'native'), { recursive: true })
 
 const common = {
   bundle: true,
@@ -27,27 +19,52 @@ const common = {
   logLevel: 'info',
 }
 
-await Promise.all([
-  build({
-    ...common,
-    entryPoints: [resolve(appRoot, 'src/main/index.ts')],
-    outfile: resolve(outputRoot, 'main/index.cjs'),
-  }),
-  build({
-    ...common,
-    entryPoints: [resolve(appRoot, 'src/preload/index.ts')],
-    outfile: resolve(outputRoot, 'preload/index.cjs'),
-  }),
-  execFileAsync('go', [
-    'build',
-    '-trimpath',
-    '-ldflags=-s -w -H=windowsgui',
-    '-o',
-    resolve(outputRoot, 'native/netconsole-elevated-launcher.exe'),
-    resolve(appRoot, 'native/elevated-launcher/main_windows.go'),
-  ], {
-    cwd: appRoot,
-    env: { ...process.env, CGO_ENABLED: '0', GOOS: 'windows', GOARCH: 'amd64' },
-    windowsHide: true,
-  }),
-])
+export async function buildIsolatedElectronApp(runtimeRoot) {
+  const stage = resolve(runtimeRoot, 'electron-test-build')
+  await mkdir(stage)
+  const isolatedApp = resolve(stage, 'apps', 'desktop_electron')
+  const branding = join('resources', 'branding', 'netconsole.ico')
+  await mkdir(isolatedApp, { recursive: true })
+  await mkdir(dirname(resolve(stage, branding)), { recursive: true })
+  await copyFile(resolve(appRoot, '..', '..', branding), resolve(stage, branding))
+  const { name, version, main } = JSON.parse(await readFile(resolve(appRoot, 'package.json'), 'utf8'))
+  await writeFile(resolve(isolatedApp, 'package.json'), JSON.stringify({ name, version, main }), { flag: 'wx' })
+  await buildMain(resolve(isolatedApp, 'dist'))
+  return isolatedApp
+}
+
+async function buildMain(outputRoot) {
+  await mkdir(resolve(outputRoot, 'native'), { recursive: true })
+  const results = await Promise.allSettled([
+    build({
+      ...common,
+      entryPoints: [resolve(appRoot, 'src/main/index.ts')],
+      outfile: resolve(outputRoot, 'main/index.cjs'),
+    }),
+    build({
+      ...common,
+      entryPoints: [resolve(appRoot, 'src/preload/index.ts')],
+      outfile: resolve(outputRoot, 'preload/index.cjs'),
+    }),
+    execFileAsync('go', [
+      'build',
+      '-trimpath',
+      '-ldflags=-s -w -H=windowsgui',
+      '-o',
+      resolve(outputRoot, 'native/netconsole-elevated-launcher.exe'),
+      resolve(appRoot, 'native/elevated-launcher/main_windows.go'),
+    ], {
+      cwd: appRoot,
+      env: { ...process.env, CGO_ENABLED: '0', GOOS: 'windows', GOARCH: 'amd64' },
+      windowsHide: true,
+    }),
+  ])
+  const failure = results.find((result) => result.status === 'rejected')
+  if (failure) throw failure.reason
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const outputRoot = resolve(appRoot, 'dist')
+  await rm(outputRoot, { recursive: true, force: true })
+  await buildMain(outputRoot)
+}

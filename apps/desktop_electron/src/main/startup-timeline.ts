@@ -25,6 +25,7 @@ export class StartupTimeline {
     private readonly startedAt = process.hrtime.bigint(),
     private readonly now = () => process.hrtime.bigint(),
     private readonly stageTracingEnabled = false,
+    private readonly correlationId?: string,
   ) {}
 
   beginStage(stage: string, request?: string): () => void {
@@ -36,6 +37,7 @@ export class StartupTimeline {
       phase: 'start',
       elapsed_ms: Number(elapsedMs.toFixed(1)),
       ...(request ? { request } : {}),
+      ...(this.correlationId ? { correlation_id: this.correlationId } : {}),
     }))
     return () => {
       const endedAt = this.now()
@@ -47,6 +49,7 @@ export class StartupTimeline {
         elapsed_ms: Number(endedElapsedMs.toFixed(1)),
         duration_ms: Number(durationMs.toFixed(1)),
         ...(request ? { request } : {}),
+        ...(this.correlationId ? { correlation_id: this.correlationId } : {}),
       }))
     }
   }
@@ -57,7 +60,10 @@ export class StartupTimeline {
     const elapsedMs = Number(this.now() - this.startedAt) / 1_000_000
     const entry = { event, elapsedMs }
     this.entries.set(event, entry)
-    this.logger('ELECTRON_STARTUP_TIMELINE', `event=${event} elapsed_ms=${elapsedMs.toFixed(1)}`)
+    this.logger(
+      'ELECTRON_STARTUP_TIMELINE',
+      `event=${event} elapsed_ms=${elapsedMs.toFixed(1)}${this.correlationId ? ` correlation_id=${this.correlationId}` : ''}`,
+    )
     return entry
   }
 
@@ -65,13 +71,14 @@ export class StartupTimeline {
     return [...this.entries.values()].map((entry) => ({ ...entry }))
   }
 
-  performanceSummary(): Record<string, number | undefined> {
+  performanceSummary(): Record<string, number | string | undefined> {
     const elapsed = (event: StartupMilestone): number | undefined => this.entries.get(event)?.elapsedMs
     return {
       spawn_first_stdout_ms: elapsed('backend.handshake_received'),
       backend_health_ms: elapsed('backend.health_ready'),
       renderer_ready_ms: elapsed('desktop.interactive'),
       total_ms: elapsed('desktop.interactive'),
+      ...(this.correlationId ? { correlation_id: this.correlationId } : {}),
     }
   }
 }

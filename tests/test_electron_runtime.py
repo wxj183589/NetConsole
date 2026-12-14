@@ -438,6 +438,7 @@ def test_build_app_emits_opt_in_startup_sql_profile(monkeypatch, tmp_path, capsy
 
     monkeypatch.setattr(electron_runtime, 'create_app', profiled_create_app)
     monkeypatch.setenv('NETCONSOLE_STARTUP_SQL_PROFILE', '1')
+    monkeypatch.setenv('NETCONSOLE_STARTUP_CORRELATION_ID', 'phase-c-sql-test')
 
     build_app(ElectronRuntimeOptions(host='127.0.0.1', port=0), 'a' * 32)
 
@@ -446,6 +447,7 @@ def test_build_app_emits_opt_in_startup_sql_profile(monkeypatch, tmp_path, capsy
     assert event['status'] == 'complete'
     assert event['sql_count'] == 3
     assert event['sql_ms'] >= 0
+    assert event['correlation_id'] == 'phase-c-sql-test'
     assert current_request_profile() is None
 
 

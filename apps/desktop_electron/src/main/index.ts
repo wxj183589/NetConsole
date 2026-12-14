@@ -1,5 +1,6 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification as ElectronNotification, screen, shell, Tray } from 'electron'
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
@@ -324,7 +325,12 @@ async function startDesktop(): Promise<void> {
     startupStartedAt,
     () => process.hrtime.bigint(),
     process.env.NETCONSOLE_ELECTRON_STARTUP_PROFILE === '1',
+    process.env.NETCONSOLE_STARTUP_DETAILED_PROFILE === '1' ? randomUUID() : undefined,
   )
+  const startupCorrelationId = startupTimeline.performanceSummary().correlation_id
+  if (typeof startupCorrelationId === 'string') {
+    logger('NETCONSOLE_STARTUP_DETAILED_PROFILE', `enabled=true correlation_id=${startupCorrelationId}`)
+  }
   startupTimeline.mark('electron.app_ready')
   createManagedBackend = (dataRoot, activeSiteId, warmReplacement = false) => new PythonBackendManager({
     executable: config.backendExecutable,
@@ -349,6 +355,9 @@ async function startDesktop(): Promise<void> {
       ...(warmReplacement ? {
         NETCONSOLE_DEV_BACKEND_PORT: '',
       } : {}),
+      ...(typeof startupCorrelationId === 'string'
+        ? { NETCONSOLE_STARTUP_CORRELATION_ID: startupCorrelationId }
+        : {}),
     },
     ...(warmReplacement ? {
       warmHandoffOwnerId: readWarmHandoffOwnerId(dataRoot, activeSiteId),

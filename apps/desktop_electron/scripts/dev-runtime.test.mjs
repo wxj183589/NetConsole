@@ -57,6 +57,16 @@ describe('Electron development runtime isolation', () => {
     expect(readFileSync(join(root, 'fixture.txt'), 'utf8')).toBe('fixture')
   })
 
+  it('fails closed when an explicit isolated data root is missing', () => {
+    const temp = mkdtempSync(join(tmpdir(), 'netconsole-dev-runtime-missing-'))
+    roots.push(temp)
+    const missing = join(temp, '_runs', 'electron-dev', 'missing-sample')
+
+    expect(() => createIsolatedRuntime(temp, missing))
+      .toThrow('must already exist as a directory')
+    expect(existsSync(missing)).toBe(false)
+  })
+
   it('preserves a directory that replaces a run owned by this process', () => {
     const temp = mkdtempSync(join(tmpdir(), 'netconsole-dev-runtime-replaced-'))
     roots.push(temp)

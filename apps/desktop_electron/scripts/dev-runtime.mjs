@@ -65,8 +65,13 @@ export function createIsolatedRuntime(testDataRoot = WINDOWS_TEST_DATA_ROOT, exp
   const runParent = validateIsolatedRoot(resolve(base, '_runs', taskId), base)
   if (!explicitRoot) mkdirSync(runParent, { recursive: true })
   const root = explicitRoot ? validateIsolatedRoot(explicitRoot, base) : mkdtempSync(join(runParent, 'run-'))
-  if (explicitRoot) mkdirSync(root, { recursive: true })
-  else ownedRuns.set(root, { base, taskId, identity: entryIdentity(root) })
+  if (explicitRoot) {
+    if (!existsSync(root) || !lstatSync(root).isDirectory()) {
+      throw new Error('Explicit isolated test data root must already exist as a directory')
+    }
+  } else {
+    ownedRuns.set(root, { base, taskId, identity: entryIdentity(root) })
+  }
   const runtime = {
     root,
     dataRoot: root,
