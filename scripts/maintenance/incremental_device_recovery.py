@@ -204,7 +204,14 @@ def _insert_common(
     )
 
 
-def _scope_check(target_db: Path, historical_db: Path, historical_root: Path, output: Path) -> None:
+def _scope_check(
+    target_db: Path,
+    historical_db: Path,
+    historical_root: Path,
+    output: Path,
+    *,
+    site_id: str,
+) -> None:
     workspace_root = Path("D:/study/NetConsole-Workspace/test-data/NetConsole").resolve()
     if workspace_root not in target_db.resolve().parents:
         raise RecoveryError(f"TARGET_OUTSIDE_WORKSPACE:{target_db}")
@@ -216,6 +223,12 @@ def _scope_check(target_db: Path, historical_db: Path, historical_root: Path, ou
         raise RecoveryError("D1211_OUT_OF_SCOPE")
     if not target_db.is_file() or not historical_db.is_file():
         raise RecoveryError("DATABASE_MISSING")
+    expected_historical = historical_root / "sites" / site_id / "db" / "devices.db"
+    if historical_db.resolve() != expected_historical.resolve():
+        raise RecoveryError(f"HISTORICAL_DATABASE_OUT_OF_SCOPE:{historical_db}")
+    target_tail = tuple(part.casefold() for part in target_db.resolve().parts[-4:])
+    if target_tail != ("sites", site_id.casefold(), "db", "devices.db"):
+        raise RecoveryError(f"TARGET_DATABASE_OUT_OF_SCOPE:{target_db}")
     if target_db.resolve() == historical_db.resolve():
         raise RecoveryError("TARGET_EQUALS_SOURCE")
 
@@ -383,7 +396,13 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        _scope_check(args.target_db, args.historical_db, args.historical_root, args.output)
+        _scope_check(
+            args.target_db,
+            args.historical_db,
+            args.historical_root,
+            args.output,
+            site_id=args.site_id,
+        )
         report = merge_device_database(args.target_db, args.historical_db, site_id=args.site_id)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
