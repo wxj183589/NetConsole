@@ -1,5 +1,7 @@
 [
   {"path":"scripts/dev/d2_real_data_readonly_audit.py","classification":"READ_ONLY_DATA_GATEWAY","owner":"storage","reason":"只读审计指定局点的 Ground 索引与 Vehicle MR 历史库；SQLite 使用 mode=ro、immutable 和 query_only，不调用数据库初始化。"},
+  {"path":"scripts/maintenance/incremental_online_mr_recovery.py","classification":"MIGRATION_TOOL","owner":"storage","reason":"只读验证显式历史 Online MR 源并将关系映射写入 Workspace 隔离候选；拒绝生产目标、来源同文件、硬链接、Reparse/Junction 和报告覆盖。"},
+  {"path":"tests/test_incremental_online_mr_recovery.py","classification":"TEST_ONLY","owner":"test","reason":"Online MR Recovery 的合成 SQLite、幂等和路径安全测试只使用 pytest 隔离临时目录。"},
   {"path":"scripts/maintenance/preview_rail_node_alias_recovery.py","classification":"READ_ONLY_DATA_GATEWAY","owner":"rail-transit","reason":"只读打开源和目标快照，节点名称恢复预演只在内存暂存库执行。"},
   {"path":"src/netconsole/repositories/legacy_mesh_v1_reader.py","classification":"READ_ONLY_DATA_GATEWAY","owner":"mesh","reason":"校验旧版 MESH schema 并使用只读 immutable 连接分页读取会话、链路与事件。"},
   {"path":"src/netconsole/services/ac/mesh_link_archive_reader.py","classification":"READ_ONLY_DATA_GATEWAY","owner":"ac","reason":"以只读 immutable 连接读取 Vehicle MR 库内已存的 AC Mesh-Link 历史快照和链路。"},

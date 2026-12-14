@@ -693,6 +693,13 @@
       "database_name_patterns": ["index.sqlite", "vehicle_mr_online.sqlite"]
     },
     {
+      "path": "scripts/maintenance/incremental_online_mr_recovery.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "read-only historical Online MR source inspection with relationship mapping into an isolated candidate only",
+      "storage_ids": ["site.vehicle_mr.online", "site.online_mr.session_parsed"],
+      "database_name_patterns": ["vehicle_mr_online.sqlite"]
+    },
+    {
       "path": "src/netconsole/services/ground_unattended/history_v2_archive.py",
       "classification": "READ_ONLY_DATA_GATEWAY",
       "reason": "queries the Ground index from the explicitly configured history archive root",
