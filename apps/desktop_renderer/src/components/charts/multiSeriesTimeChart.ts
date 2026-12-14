@@ -29,6 +29,7 @@ export interface MultiSeriesTimeChartBaseOptions {
   viewport?: TimeChartViewportValues | null
   showLegend?: boolean
   reserveLegendSpace?: boolean
+  showDataZoomSlider?: boolean
 }
 
 export function isLargeTimeChart(pointCount: number): boolean {
@@ -96,6 +97,23 @@ export function formatTimeChartAxisSecond(value: string | number): string {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
+export function formatTimeChartAxis(value: string | number, fullStart?: string, fullEnd?: string): string {
+  const date = new Date(value)
+  if (!Number.isFinite(date.getTime())) return ''
+  const start = fullStart ? new Date(fullStart) : null
+  const end = fullEnd ? new Date(fullEnd) : null
+  const crossesDate = Boolean(
+    start && end && Number.isFinite(start.getTime()) && Number.isFinite(end.getTime())
+      && (start.getFullYear() !== end.getFullYear() || start.getMonth() !== end.getMonth() || start.getDate() !== end.getDate()),
+  )
+  if (!crossesDate) return formatTimeChartAxisSecond(value)
+  const pad = (item: number): string => String(item).padStart(2, '0')
+  const datePart = start && end && start.getFullYear() !== end.getFullYear()
+    ? `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+    : `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+  return `${datePart} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
 export function createMultiSeriesTimeChartBaseOption(
   theme: NetConsoleChartTokens,
   options: MultiSeriesTimeChartBaseOptions,
@@ -145,7 +163,7 @@ export function createMultiSeriesTimeChartBaseOption(
       ...axis,
       axisLabel: {
         ...axis.axisLabel,
-        formatter: formatTimeChartAxisSecond,
+        formatter: (value: string | number) => formatTimeChartAxis(value, options.fullDomain?.full_start_time, options.fullDomain?.full_end_time),
       },
     },
     yAxis: {
@@ -167,7 +185,7 @@ export function createMultiSeriesTimeChartBaseOption(
         startValue: options.viewport?.start_time,
         endValue: options.viewport?.end_time,
       },
-      {
+      ...(options.showDataZoomSlider === false ? [] : [{
         type: 'slider',
         height: 18,
         bottom: reserveLegendSpace ? 28 : 12,
@@ -177,7 +195,7 @@ export function createMultiSeriesTimeChartBaseOption(
         startValue: options.viewport?.start_time,
         endValue: options.viewport?.end_time,
         ...createNetConsoleDataZoomStyle(theme),
-      },
+      }]),
     ],
   }
 }

@@ -156,6 +156,10 @@ describe('Mesh profile API', () => {
     expect(fetchMock.mock.calls[0][0]).toBe(
       '/api/rail-transit/mesh-analysis/sessions/c4682b2a-ba83-44f2-8bc9-3d2b37c37237%3A1',
     )
+    await getMeshAnalysisSession('c4682b2a-ba83-44f2-8bc9-3d2b37c37237:1', undefined, 'site-b')
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      '/api/rail-transit/mesh-analysis/sessions/c4682b2a-ba83-44f2-8bc9-3d2b37c37237%3A1?site_id=site-b',
+    )
   })
 
   it('uses typed site parameter and derived artifact delete endpoints', async () => {

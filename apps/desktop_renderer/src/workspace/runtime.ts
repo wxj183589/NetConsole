@@ -43,6 +43,10 @@ export function setWorkspaceWindowTitleContext(dataRoot: string, runtimeMode: st
   updateDesktopWorkspaceTitle(currentPageTitle)
 }
 
+export function getWorkspaceWindowTitleContext(): WorkspaceWindowTitleContext {
+  return { ...titleContext }
+}
+
 export function composeWorkspaceWindowTitle(
   pageTitle: string,
   context: WorkspaceWindowTitleContext = titleContext,

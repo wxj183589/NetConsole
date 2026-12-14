@@ -336,7 +336,7 @@ async function apiRequestInternal<T>(path: string, options: ApiRequestOptions = 
       })
       if (!result.retryStatus) return unwrapApiResponse(result.value)
       try {
-        await prepareQueryRetry(path, attempt, `http_${result.retryStatus}`, options.signal)
+        await waitForQueryRetry(path, attempt, options.signal)
       } catch {
         if (options.signal?.aborted) throw requestAbortedError(path)
         return unwrapApiResponse(result.value)

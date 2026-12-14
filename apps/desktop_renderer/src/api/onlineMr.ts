@@ -22,8 +22,8 @@ interface ApiResponse<T> { ok: boolean; data: T }
 
 const root = '/api/online-mr/sessions'
 
-export async function getCurrentOnlineMrSession(): Promise<OnlineMrSessionDetail | null> {
-  return (await apiRequest<ApiResponse<OnlineMrSessionDetail | null>>(`${root}/current`)).data
+export async function getCurrentOnlineMrSession(signal?: AbortSignal): Promise<OnlineMrSessionDetail | null> {
+  return (await apiRequest<ApiResponse<OnlineMrSessionDetail | null>>(`${root}/current`, { signal })).data
 }
 
 export async function listRecentOnlineMrSessions(limit = 20, signal?: AbortSignal): Promise<OnlineMrSessionSummary[]> {

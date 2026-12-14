@@ -101,13 +101,17 @@ export function listGroundQuickPing(limit = 100, options: RequestInit = {}, filt
   return apiRequest(`${root}/quick-ping?${query}`, options)
 }
 export function getGroundQuickPingSamples(runId: string, filters: {
-  target_ip?: string; start_time?: string; end_time?: string; limit?: number; cursor?: string
+  target_ip?: string; start_time?: string; end_time?: string; limit?: number; cursor?: string; expected_site_id?: string
+  include_total?: boolean
 } = {}, options: RequestInit = {}): Promise<GroundQuickPingSamplePage> {
   const query = new URLSearchParams()
   Object.entries(filters).forEach(([key, value]) => { if (value !== undefined && value !== '') query.set(key, String(value)) })
   return apiRequest(`${root}/quick-ping/${encodeURIComponent(runId)}/samples?${query}`, options)
 }
-export const getGroundQuickPing = (runId: string, options: RequestInit = {}): Promise<GroundQuickPingRun> => apiRequest(`${root}/quick-ping/${encodeURIComponent(runId)}`, options)
+export function getGroundQuickPing(runId: string, options: RequestInit = {}, expectedSiteId?: string): Promise<GroundQuickPingRun> {
+  const search = expectedSiteId ? `?${new URLSearchParams({ expected_site_id: expectedSiteId })}` : ''
+  return apiRequest(`${root}/quick-ping/${encodeURIComponent(runId)}${search}`, options)
+}
 export function listGroundHistory(filters: GroundHistoryFilters & { page?: number; page_size?: number; include_total?: boolean } = {}, options: RequestInit = {}): Promise<GroundHistoryPage> {
   const query = new URLSearchParams()
   Object.entries(filters).forEach(([key, value]) => { if (value !== undefined && value !== '') query.set(key, String(value)) })
@@ -174,6 +178,7 @@ export function getGroundPingSeriesIncremental(params: {
   return apiRequest(`${root}/ping-series/incremental?${query}`, options)
 }
 export function listGroundPingSamples(params: {
+  expected_site_id?: string
   run_id?: string; train_id?: string; mr_id?: string; target_ip?: string; query_identity?: string; start_time?: string; end_time?: string
   include_warmup?: boolean; page?: number; page_size?: number
 }, options: RequestInit = {}): Promise<GroundPagedResult<GroundPingSample> & { raw_sample_count: number; effective_sample_count: number; ignored_sample_count: number }> {
@@ -182,6 +187,7 @@ export function listGroundPingSamples(params: {
   return apiRequest(`${root}/ping-samples?${query}`, options)
 }
 export function listGroundSyslogRecords(params: {
+  expected_site_id?: string
   sort_order?: 'asc' | 'desc'
   run_id?: string; train_id?: string; mr_id?: string; mr_name?: string; source_ip?: string; system_name?: string
   mr_role?: string | string[]; facility?: string; severity?: string | string[]; identity_status?: string | string[]; event_type?: string | string[]; peer_name?: string

@@ -67,15 +67,15 @@ export const openMeshLocalScanCandidateDirectory = (scanId: string, candidateId:
   `${root}/local-scans/${encodeURIComponent(scanId)}/candidates/${encodeURIComponent(candidateId)}/open-directory`,
   { method: 'POST' },
 )
-export const listMeshAnalysisSessions = (values: Record<string, QueryValue>): Promise<Page<MeshAnalysisSession>> => apiRequest(`${root}/sessions${qs(values)}`)
+export const listMeshAnalysisSessions = (values: Record<string, QueryValue>, signal?: AbortSignal): Promise<Page<MeshAnalysisSession>> => apiRequest(`${root}/sessions${qs(values)}`, signal ? { signal } : undefined)
 export const auditMeshApCoverage = (sessionIds: string[]): Promise<MeshApCoverageAudit> => apiRequest(
   `${root}/ap-coverage/audit`, { method: 'POST', body: JSON.stringify({ session_ids: sessionIds }) },
 )
 export const exportMeshApCoverage = (sessionIds: string[]): Promise<RailTransitTask> => apiRequest(
   `${root}/ap-coverage/export`, { method: 'POST', body: JSON.stringify({ session_ids: sessionIds }) },
 )
-export const getMeshAnalysisSession = (id: string, signal?: AbortSignal): Promise<MeshSessionDetail> => apiRequest(
-  `${root}/sessions/${meshSessionPathSegment(id)}`,
+export const getMeshAnalysisSession = (id: string, signal?: AbortSignal, siteId?: string): Promise<MeshSessionDetail> => apiRequest(
+  `${root}/sessions/${meshSessionPathSegment(id)}${qs({ site_id: siteId })}`,
   signal ? { signal } : undefined,
 )
 export const listMeshParseIssues = (id: string, values: Record<string, QueryValue>, signal?: AbortSignal): Promise<MeshParseIssuePage> => apiRequest(
@@ -127,7 +127,7 @@ export const getMeshTracksideSignalChart = (
 )
 export const getMeshPeerSegmentChart = (id: string, values: Record<string, QueryValue>): Promise<MeshPathChart> => apiRequest(`${root}/sessions/${meshSessionPathSegment(id)}/charts/peer-segment${qs(values)}`)
 export const getMeshTimeline = (id: string): Promise<{ items: MeshTimelineItem[]; total: number }> => apiRequest(`${root}/sessions/${meshSessionPathSegment(id)}/timeline`)
-export const listMeshSwitchEvents = (id: string, values: Record<string, QueryValue> = {}): Promise<Page<MeshSwitchEvent>> => apiRequest(`${root}/sessions/${meshSessionPathSegment(id)}/switch-events${qs(values)}`)
+export const listMeshSwitchEvents = (id: string, values: Record<string, QueryValue> = {}, signal?: AbortSignal): Promise<Page<MeshSwitchEvent>> => apiRequest(`${root}/sessions/${meshSessionPathSegment(id)}/switch-events${qs(values)}`, signal ? { signal } : undefined)
 export const getMeshRssi = (id: string): Promise<MeshRssi> => apiRequest(`${root}/sessions/${meshSessionPathSegment(id)}/rssi`)
 export const getMeshChannelBusy = (id: string): Promise<{ items: MeshChannelBusy[]; total: number; downsampled: boolean }> => apiRequest(`${root}/sessions/${meshSessionPathSegment(id)}/channel-busy`)
 export const getMeshRateSeries = (id: string, values: Record<string, string | number | boolean | null | undefined> = {}): Promise<MeshRatePage> => apiRequest(`${root}/sessions/${meshSessionPathSegment(id)}/rate-series${qs(values)}`)

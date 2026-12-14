@@ -20,4 +20,17 @@ describe('workspace detail adapter', () => {
     expect(window.props('modelValue')).toBe(false)
     wrapper.unmount()
   })
+
+  it('also exposes a boolean detail-panel contract for log records', async () => {
+    const wrapper = mount(ContextPanel, {
+      props: { title: 'Syslog 详情', modelValue: true },
+      slots: { default: '<p>raw record</p>' },
+      global: { stubs: { NcFloatingWindow: { props: ['modelValue'], template: '<section><slot /></section>' } } },
+    })
+    const window = wrapper.getComponent(NcFloatingWindow)
+    expect(window.props('modelValue')).toBe(true)
+    window.vm.$emit('update:modelValue', false)
+    expect(wrapper.emitted('update:modelValue')).toEqual([[false]])
+    expect(wrapper.emitted('update:mode')).toEqual([['closed']])
+  })
 })

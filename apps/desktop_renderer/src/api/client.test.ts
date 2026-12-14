@@ -498,7 +498,7 @@ describe('API client errors', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
-  it('preserves the original HTTP error when Electron rebind fails before a GET retry', async () => {
+  it('retries an HTTP 503 without rebinding an already responsive Electron runtime', async () => {
     const bridge = {
       getBackendStatus: vi.fn(async () => ({ state: 'ready' as const, baseUrl: 'http://127.0.0.1:43124' })),
       getRuntimeConfig: vi.fn()
@@ -513,19 +513,22 @@ describe('API client errors', () => {
       netconsoleDesktop: bridge,
       location: { origin: 'http://127.0.0.1:5173', protocol: 'http:', host: '127.0.0.1:5173' },
     })
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail: '暂时不可用' }), {
-      status: 503,
-      headers: { 'Content-Type': 'application/json' },
-    }))
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: '暂时不可用' }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ recovered: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }))
     vi.stubGlobal('fetch', fetchMock)
     await initializePlatformRuntime()
 
-    await expect(apiRequest('/api/recoverable-query')).rejects.toMatchObject({
-      status: 503,
-      message: '暂时不可用',
-    })
+    await expect(apiRequest('/api/recoverable-query')).resolves.toEqual({ recovered: true })
 
-    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(bridge.getRuntimeConfig).toHaveBeenCalledOnce()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
   it.each([

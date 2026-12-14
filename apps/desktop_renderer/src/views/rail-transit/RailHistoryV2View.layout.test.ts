@@ -30,11 +30,13 @@ describe('history V2 compact workspace layout contract', () => {
   })
 
   it('cancels an active Live poll on pause and resumes polling from the selected session', () => {
+    expect(source).toContain("import { SingleFlightPoller } from './singleFlightPoller'")
     expect(source).toContain('watch(paused, (isPaused) => {')
-    expect(source).toContain('if (isPaused) {\n    queryRequest.cancel()')
-    expect(source).toContain('void pollLiveMetrics()')
-    expect(source).toContain('activeTab.value !== \'online-mr\' || paused.value || loading.value')
-    expect(source).toContain('livePollTimer = setInterval(() => { void pollLiveMetrics() }, 10_000)')
+    expect(source).toContain('livePoller.pause()')
+    expect(source).toContain('livePoller.resume()')
+    expect(source).toContain('livePoller.start()')
+    expect(source).toContain('signal.aborted || !currentRequest.isCurrent()')
+    expect(source).not.toContain('setInterval(() => { void pollLiveMetrics() }, 10_000)')
     expect(source).toContain('stopLivePolling()\n  stopReplay()')
   })
 

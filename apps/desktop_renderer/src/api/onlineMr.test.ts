@@ -1,8 +1,23 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { queryOnlineMrMetrics, queryOnlineMrSwitchRssiWindows } from './onlineMr'
+import { getCurrentOnlineMrSession, queryOnlineMrMetrics, queryOnlineMrSwitchRssiWindows } from './onlineMr'
 
 describe('Online MR analysis API client', () => {
+  it('forwards cancellation to the current-session request', async () => {
+    const fetchMock = vi.fn((_input, options: RequestInit = {}) => new Promise<Response>((_resolve, reject) => {
+      options.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const controller = new AbortController()
+
+    const request = getCurrentOnlineMrSession(controller.signal)
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce())
+    controller.abort()
+
+    await expect(request).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetchMock.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
+  })
+
   it('sends time window, paging and downsample parameters to the paged metric endpoint', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true, data: { series: [], limit: 1000, offset: 500, page_size_per_metric: 500, next_offset: 1000, returned_points: 0, has_more: false } }) })
     vi.stubGlobal('fetch', fetchMock)

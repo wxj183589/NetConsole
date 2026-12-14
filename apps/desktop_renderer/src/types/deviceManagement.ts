@@ -641,6 +641,8 @@ export interface DeviceDetailHistoryRecord {
   kind: 'interface' | 'optical' | 'lldp'
   object_name: string
   collected_at: string | null
+  id?: number | null
+  collect_run_uuid?: string | null
   values: Record<string, unknown>
 }
 

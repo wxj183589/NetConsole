@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 
@@ -90,10 +90,11 @@ function currentBuildMetadata(): BuildMetadata {
   }
 }
 
-function desktopRendererBuildMetaPlugin() {
+function desktopRendererBuildMetaPlugin(): Plugin {
   return {
     name: 'netconsole-desktop-renderer-build-meta',
-    closeBundle() {
+    apply: 'build',
+    generateBundle() {
       const buildMetadata = currentBuildMetadata()
       const buildIdentity = buildMetadata.build_dirty
         ? `${buildMetadata.git_commit_full}-dirty`
@@ -105,11 +106,11 @@ function desktopRendererBuildMetaPlugin() {
         navigation_schema_version: navigationSchemaVersion,
         build_id: `${appVersion}+${buildIdentity}`,
       }
-      writeFileSync(
-        resolve(projectRoot, 'apps/desktop_renderer/dist/desktop-renderer-build-meta.json'),
-        `${JSON.stringify(metadata, null, 2)}\n`,
-        'utf8',
-      )
+      this.emitFile({
+        type: 'asset',
+        fileName: 'desktop-renderer-build-meta.json',
+        source: JSON.stringify(metadata, null, 2) + '\n',
+      })
     },
   }
 }

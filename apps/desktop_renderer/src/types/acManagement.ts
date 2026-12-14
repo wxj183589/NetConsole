@@ -240,6 +240,15 @@ export interface AcApDetail {
 export interface AcApHistoryPage {
   kind: 'radio' | 'lldp' | 'optical'
   ap_id: string
+  site_id?: string | null
+  ac_device_uuid?: string | null
+  ac_name?: string | null
+  ap_name?: string | null
+  station?: string | null
+  station_source?: string | null
+  section?: string | null
+  direction?: string | null
+  mileage?: string | null
   items: Array<Record<string, unknown>>
   total: number
   page: number
@@ -306,6 +315,7 @@ export interface AcConfigDiff {
 export type AcRadioStatusFilter = 'up' | 'down' | 'unknown'
 
 export interface AcApQuery {
+  expected_site_id?: string
   radio_status?: AcRadioStatusFilter
   ap_group?: string
   ap_group_model?: string

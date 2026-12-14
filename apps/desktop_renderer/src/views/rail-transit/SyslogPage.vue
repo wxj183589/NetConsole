@@ -1,14 +1,23 @@
 <script setup lang="ts">
 import { t } from '../../i18n/runtime'
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useGroundContext } from './useGroundUnattended'
+import V2QueryToolbar from '../../components/workspace/V2QueryToolbar.vue'
+import V2StatusStrip, { type V2StatusStripItem } from '../../components/workspace/V2StatusStrip.vue'
+import V2VirtualDataList from '../../components/workspace/V2VirtualDataList.vue'
 const { Delete, Refresh, NcDataTable, NcMultiValueFilter, NcLogWorkspace, groundEventLabel, groundSourceLabel, groundStatusLabel, health, syslogRecords, syslogTotal, syslogLoading, syslogAutoRefresh, syslogDiagnostics, syslogTotalExact, syslogBackendState, syslogRequestId, syslogLastAttemptAt, syslogFailureCount, syslogErrorCode, selectedSyslogRecords, syslogAdvancedFiltersOpen, syslogDeleteDerived, syslogDeleteLoading, syslogTimeRange, syslogFilter, syslogIssue, historicalRun, syslogDeleteBlocked, syslogAdvancedFilterCount, syslogHasActiveFilters, syslogColumns, loadSyslog, openBackendLogs, showSyslogRecord, syslogRowKey, handleSyslogSelection, deleteSyslog } = useGroundContext()
 const { syslogStatistics, syslogSortOrder } = useGroundContext()
+const syslogViewMode = ref<'table' | 'stream'>('table')
 const cards = computed(() => [
   ['today_received', '今日接收日志（登记）'], ['active_files', '活动文件'],
   ['parse_failed_files', '解析失败文件'], ['raw_missing_files', '原始数据缺失（登记）'],
   ['wmesh_events', 'WMESH 事件'], ['data_status', '数据状态'],
 ].map(([key, label]) => ({ key, label: t(`ground.syslog.stat_${key}`, label), value: syslogStatistics?.value?.[key] ?? '—' })))
+const statusItems = computed<V2StatusStripItem[]>(() => cards.value.map((card) => ({
+  label: card.label,
+  value: card.key === 'data_status' ? groundStatusLabel(String(card.value)) : card.value,
+  tone: ['parse_failed_files', 'raw_missing_files'].includes(card.key) && Number(card.value) > 0 ? 'danger' : 'default',
+})))
 function sortChanged({ order }: { order: string | null }) {
   syslogSortOrder.value = order === 'ascending' ? 'asc' : 'desc'
   syslogFilter.page = 1
@@ -18,15 +27,11 @@ function sortChanged({ order }: { order: string | null }) {
 
 <template>
 <section class="ground-subpage">
-        <div class="syslog-statistics" aria-label="Syslog 统计">
-          <article v-for="card in cards" :key="card.key" :class="{ abnormal: ['parse_failed_files', 'raw_missing_files'].includes(card.key) && Number(card.value) > 0 }">
-            <span>{{ card.label }}</span><strong>{{ card.key === 'data_status' ? groundStatusLabel(String(card.value)) : card.value }}</strong>
-          </article>
-        </div>
+        <V2StatusStrip :items="statusItems" aria-label="Syslog 统计" />
         <p class="statistics-note">{{ t('ground.syslog.index_scope', '统计范围：所选运行的登记索引，不受列表筛选影响；跨日文件的今日条数显示为空。文件缺失统计不代替磁盘完整性校验。') }}</p>
         <NcLogWorkspace :loading="syslogLoading">
           <template #header>
-            <div class="toolbar log-filter-grid syslog-common-filters">
+            <V2QueryToolbar label="Syslog 查询工具栏" :busy="syslogLoading" class="syslog-common-filters" @submit="syslogFilter.page = 1; loadSyslog()">
               <el-input v-model="syslogFilter.trainId" clearable :placeholder="t('ground.train_id', '列车 ID')" />
               <el-input v-model="syslogFilter.mrName" clearable :placeholder="t('ground.v2.mr_name', 'MR 设备名称')" />
               <NcMultiValueFilter v-model="syslogFilter.mrRole" :options="['CT', 'CW']" placeholder="CT/CW" />
@@ -34,12 +39,13 @@ function sortChanged({ order }: { order: string | null }) {
               <NcMultiValueFilter v-model="syslogFilter.eventType" :options="['MESH_LINKUP', 'MESH_LINKDOWN', 'MESH_ACTIVELINK_SWITCH', 'IFNET_PHY_UPDOWN', 'CFGMAN_CFGCHANGED']" :labels="Object.fromEntries(['MESH_LINKUP', 'MESH_LINKDOWN', 'MESH_ACTIVELINK_SWITCH', 'IFNET_PHY_UPDOWN', 'CFGMAN_CFGCHANGED'].map((value) => [value, groundEventLabel(value)]))" :placeholder="t('ground.v2.raw_event', '原始事件')" />
               <el-input v-model="syslogFilter.peerName" clearable :placeholder="t('ground.v2.ap_name_mac', 'AP 名称或 MAC')" />
               <el-date-picker v-model="syslogTimeRange" type="datetimerange" :start-placeholder="t('ground.v2.syslog_start_time', '开始时间')" :end-placeholder="t('ground.v2.syslog_end_time', '结束时间')" />
-              <el-button @click="syslogAdvancedFiltersOpen = !syslogAdvancedFiltersOpen">
-                {{ t('ground.v2.syslog_advanced_count', '高级筛选（{count} 个条件）').replace('{count}', String(syslogAdvancedFilterCount)) }}
-              </el-button>
-              <el-checkbox v-model="syslogAutoRefresh">{{ t('ground.v2.auto_refresh', '自动刷新') }}{{ historicalRun ? t('ground.syslog.auto_refresh_30', '（30 秒）') : '' }}</el-checkbox>
-              <el-button type="primary" :icon="Refresh" :loading="syslogLoading" @click="syslogFilter.page = 1; loadSyslog()">{{ t('ground.v2.query', '查询') }}</el-button>
-            </div>
+              <template #actions>
+                <el-button @click="syslogAdvancedFiltersOpen = !syslogAdvancedFiltersOpen">{{ t('ground.v2.syslog_advanced_count', '高级筛选（{count} 个条件）').replace('{count}', String(syslogAdvancedFilterCount)) }}</el-button>
+                <el-checkbox v-model="syslogAutoRefresh">{{ t('ground.v2.auto_refresh', '自动刷新') }}{{ historicalRun ? t('ground.syslog.auto_refresh_30', '（30 秒）') : '' }}</el-checkbox>
+                <el-button-group size="small"><el-button :type="syslogViewMode === 'table' ? 'primary' : 'default'" @click="syslogViewMode = 'table'">表格</el-button><el-button :type="syslogViewMode === 'stream' ? 'primary' : 'default'" @click="syslogViewMode = 'stream'">流式列表</el-button></el-button-group>
+                <el-button type="primary" :icon="Refresh" :loading="syslogLoading" native-type="submit">{{ t('ground.v2.query', '查询') }}</el-button>
+              </template>
+            </V2QueryToolbar>
             <el-collapse-transition>
               <div v-show="syslogAdvancedFiltersOpen" class="toolbar log-filter-grid syslog-advanced-filters">
                 <el-input v-model="syslogFilter.systemName" clearable placeholder="system_name" />
@@ -105,6 +111,7 @@ function sortChanged({ order }: { order: string | null }) {
             </div>
           </template>
           <NcDataTable
+            v-if="syslogViewMode === 'table'"
             :data="syslogRecords"
             :columns="syslogColumns"
             table-id="ground-syslog:v2"
@@ -118,6 +125,25 @@ function sortChanged({ order }: { order: string | null }) {
           >
           <template #cell-actions="{ row }"><el-button size="small" text type="primary" @click="showSyslogRecord(row)">{{ t('ground.details', '详情') }}</el-button></template>
           </NcDataTable>
+          <V2VirtualDataList
+            v-else
+            :items="syslogRecords"
+            row-key="record_id"
+            :row-height="72"
+            height="100%"
+            empty-text="当前筛选没有 Syslog 记录"
+            @row-click="(row) => showSyslogRecord(row)"
+          >
+            <template #default="{ row }">
+              <div class="syslog-stream-row">
+                <time>{{ row.receive_time || '—' }}</time>
+                <el-tag size="small" :type="row.severity === 'error' ? 'danger' : row.severity === 'warning' ? 'warning' : 'info'">{{ groundStatusLabel(row.severity) }}</el-tag>
+                <strong>{{ row.mr_name || row.source_ip || '未识别设备' }}</strong>
+                <span>{{ groundEventLabel(row.event_type) }}</span>
+                <small>{{ row.raw_text || '—' }}</small>
+              </div>
+            </template>
+          </V2VirtualDataList>
           <template #pagination>
             <el-pagination
               v-model:current-page="syslogFilter.page"
@@ -136,13 +162,9 @@ function sortChanged({ order }: { order: string | null }) {
 
 <style scoped src="./groundUnattended.css"></style>
 <style scoped>
-.syslog-statistics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
-.syslog-statistics article { min-width:0; padding: 12px 14px; background: var(--el-bg-color); border: 1px solid var(--el-border-color-light); border-radius: 6px; display: grid; gap: 5px; }
-.syslog-statistics span, .statistics-note { color: var(--el-text-color-secondary); font-size: 12px; }
-.syslog-statistics strong { font-size: 21px; color: var(--el-text-color-primary); overflow-wrap:anywhere; }
-.syslog-statistics .abnormal strong { color: var(--el-color-danger); }
+.statistics-note { color: var(--el-text-color-secondary); font-size: 12px; }
 .statistics-note { margin: 2px 0 8px; }
-.syslog-common-filters{grid-template-columns:repeat(6,minmax(0,1fr));align-items:center;gap:8px;padding:8px 0}.syslog-common-filters :deep(.el-date-editor){grid-column:span 2}.syslog-common-filters :deep(.el-button){min-width:0}.syslog-advanced-filters{padding:8px 0;border-top:1px solid var(--el-border-color-lighter)}.syslog-bulk-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px}.syslog-bulk-actions :deep(.el-button+.el-button){margin-left:0}
-@media (max-width: 1350px) { .syslog-statistics { grid-template-columns: repeat(3, minmax(0,1fr)); } .syslog-common-filters{grid-template-columns:repeat(4,minmax(0,1fr))} }
-@media (max-width: 800px) { .syslog-statistics { grid-template-columns: repeat(2, minmax(0,1fr)); } .syslog-common-filters{grid-template-columns:repeat(2,minmax(0,1fr))} }
+.syslog-common-filters :deep(.v2-query-toolbar__fields){display:grid;grid-template-columns:repeat(6,minmax(0,1fr));align-items:center;gap:8px}.syslog-common-filters :deep(.el-date-editor){grid-column:span 2}.syslog-common-filters :deep(.el-button){min-width:0}.syslog-advanced-filters{padding:8px 0;border-top:1px solid var(--el-border-color-lighter)}.syslog-bulk-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px}.syslog-bulk-actions :deep(.el-button+.el-button){margin-left:0}.syslog-stream-row{display:grid;grid-template-columns:165px 84px minmax(120px,1fr) minmax(150px,1fr) minmax(0,2fr);align-items:center;gap:10px;width:100%;padding:0 12px;font-size:12px}.syslog-stream-row time,.syslog-stream-row small{color:var(--el-text-color-secondary)}.syslog-stream-row small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.syslog-stream-row strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (max-width: 1350px) { .syslog-common-filters :deep(.v2-query-toolbar__fields){grid-template-columns:repeat(4,minmax(0,1fr))} }
+@media (max-width: 800px) { .syslog-common-filters :deep(.v2-query-toolbar__fields){grid-template-columns:repeat(2,minmax(0,1fr))}.syslog-stream-row{grid-template-columns:1fr 72px 1fr}.syslog-stream-row span,.syslog-stream-row small{grid-column:1/-1} }
 </style>

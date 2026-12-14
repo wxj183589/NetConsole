@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
+import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import { computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useGroundContext } from './useGroundUnattended'
@@ -23,8 +23,7 @@ async function copySyslogRaw() {
 </script>
 
 <template>
-    <NcFloatingWindow v-model="syslogDetailDrawer" :title="t('ground.syslog.raw_details', 'Syslog 原始记录详情')"
-      route-key="ground-syslog" initial-position="right" window-id="syslog-record" :preferred-width="760">
+    <ContextPanel v-model="syslogDetailDrawer" id="syslog-record" :title="t('ground.syslog.raw_details', 'Syslog 原始记录详情')" :preferred-width="760">
       <div class="syslog-detail-content">
       <template v-if="selectedSyslogRecord">
         <el-descriptions :column="1" border>
@@ -57,7 +56,7 @@ async function copySyslogRaw() {
         <pre class="raw-record">{{ selectedSyslogRecord.raw_text }}</pre>
       </template>
       </div>
-    </NcFloatingWindow>
+    </ContextPanel>
 </template>
 
 <style scoped src="./groundUnattended.css"></style>

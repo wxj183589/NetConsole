@@ -239,6 +239,7 @@ export interface GroundQuickPingRun {
 export interface GroundQuickPingPage { items: GroundQuickPingRun[]; total: number; offset: number; limit: number; active_ips?: Record<string, string> }
 export interface GroundQuickPingSamplePage {
   run_id: string; items: Array<Record<string, unknown>>; has_more: boolean; next_cursor: string
+  total?: number | null
   scanned_bytes: number; scan_budget_exhausted: boolean; statistics?: Record<string, number | null>; second_loss_buckets?: Array<Record<string, unknown>>
 }
 export interface GroundHistoryRecord {

@@ -69,9 +69,11 @@ export const navigationRegistry: NavigationItem[] = [
     item({ navigation_id: 'rail.wireless-dashboard', title: '轨道交通无线看板', route_name: 'rail-transit-wireless-dashboard', route_path: '/rail-transit/wireless-dashboard', feature_id: 'capability.rail_transit.wireless_dashboard', parent_id: 'rail', order: 25, icon: 'rail', parity_state: 'READ_ONLY', desktop_only: false, internal_only: false, implemented: true }),
     item({ navigation_id: 'rail.ground-unattended', title: '地面无人值守 · 实时采集', route_name: 'ground-unattended', route_path: '/rail-transit/ground-unattended', feature_id: 'module.ground_unattended', parent_id: 'rail', order: 30, icon: 'rail', parity_state: 'REAL_DEVICE_PENDING', desktop_only: false, internal_only: false, implemented: true }),
     item({ navigation_id: 'rail.ground-unattended-replay', title: '地面无人值守 · 归档回放', route_name: 'ground-unattended-replay', route_path: '/rail-transit/ground-unattended-replay', feature_id: 'module.ground_unattended', parent_id: 'rail', order: 35, icon: 'rail', parity_state: 'READ_ONLY', desktop_only: false, internal_only: false, implemented: true }),
+  item({ navigation_id: 'rail.syslog', title: 'Syslog 日志工作区', route_name: 'rail-syslog', route_path: '/rail-transit/syslog', feature_id: 'module.ground_unattended', parent_id: 'rail', order: 60, icon: 'rail', parity_state: 'PARTIAL', desktop_only: false, internal_only: false, implemented: true }),
     item({ navigation_id: 'rail.mesh-analysis', title: 'MR 原始 MESH 日志分析', route_name: 'mesh-analysis', route_path: '/rail-transit/mesh-analysis', feature_id: 'module.mesh_analysis', parent_id: 'rail', order: 70, icon: 'rail', legacy_feature_id: 'rail.raw_mesh_log_analysis', parity_state: 'PARTIAL', desktop_only: false, internal_only: false, implemented: true }),
     item({ navigation_id: 'rail.online-mr', title: '车载 MR 实时采集', route_name: 'online-mr-realtime', route_path: '/rail-transit/online-mr', feature_id: 'module.online_mr', parent_id: 'rail', order: 80, icon: 'rail', legacy_feature_id: 'rail.online_mr_collection', parity_state: 'PARTIAL', desktop_only: false, internal_only: false, implemented: true }),
     item({ navigation_id: 'rail.online-mr-analysis', title: '车载 MR 归档回放', route_name: 'online-mr-analysis', route_path: '/rail-transit/online-mr-analysis', feature_id: 'module.online_mr_analysis', parent_id: 'rail', order: 90, icon: 'rail', legacy_feature_id: 'rail.online_mr_analysis', parity_state: 'PARTIAL', desktop_only: false, internal_only: false, implemented: true }),
+    item({ navigation_id: 'rail.history-v2', title: '历史数据分析 V2 · D0', route_name: 'rail-history-v2', route_path: '/rail-transit/history-v2', parent_id: 'rail', order: 100, icon: 'rail', parity_state: 'UI_ONLY', desktop_only: false, internal_only: true, implemented: true }),
   ] }),
   item({ navigation_id: 'device-tasks', title: '任务中心', order: 50, icon: 'tasks', feature_id: 'module.task_center', parity_state: 'IMPLEMENTED_UNVERIFIED', desktop_only: false, internal_only: false, implemented: true, children: [
     ...deviceTaskEntries.map(({ kind, title }, index) => item({
@@ -118,6 +120,7 @@ export function visibleNavigation(
     .map((entry) => ({ ...entry, children: visibleNavigation(isVisible, entry.children) }))
     .filter((entry) => {
       if (!entry.implemented) return false
+      if (entry.internal_only) return false
       if (entry.desktop_only && !(typeof window !== 'undefined' && window.netconsoleDesktop)) return false
       if (entry.feature_id && !isVisible(entry.feature_id)) return false
       return entry.children.length > 0 || Boolean(entry.route_name && entry.route_path)

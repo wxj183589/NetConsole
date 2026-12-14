@@ -45,7 +45,7 @@ describe('Web navigation registry', () => {
     expect(flattenNavigation().some((item) => item.navigation_id === 'ac.mesh-links')).toBe(false)
     expect(flattenNavigation().some((item) => item.navigation_id === 'ac.optical')).toBe(false)
     expect(navigationRegistry.find((item) => item.navigation_id === 'rail')?.children.map((item) => item.title)).toEqual([
-      '组织结构', '轨旁 AP 业务', '基础资料', 'AP 布点设计', '轨道交通无线看板', '地面无人值守 · 实时采集', '地面无人值守 · 归档回放', 'MR 原始 MESH 日志分析', '车载 MR 实时采集', '车载 MR 归档回放',
+      '组织结构', '轨旁 AP 业务', '基础资料', 'AP 布点设计', '轨道交通无线看板', '地面无人值守 · 实时采集', '地面无人值守 · 归档回放', 'Syslog 日志工作区', 'MR 原始 MESH 日志分析', '车载 MR 实时采集', '车载 MR 归档回放', '历史数据分析 V2 · D0',
     ])
     expect(flattenNavigation().some((item) => item.navigation_id === 'rail.train-online')).toBe(false)
     expect(navigationRegistry.find((item) => item.navigation_id === 'files')?.children.map((item) => item.title)).toEqual([
@@ -61,6 +61,29 @@ describe('Web navigation registry', () => {
     expect(visible.every((item) => item.children.length > 0 || Boolean(item.route_name && item.route_path))).toBe(true)
     expect(visible.some((item) => item.navigation_id === 'tools.wireless-scan')).toBe(true)
     expect(visible.some((item) => item.navigation_id === 'command-reference' || item.navigation_id === 'storage-management')).toBe(false)
+  })
+
+  it('keeps History V2 internal while preserving rail-transit business entry points', () => {
+    const flat = flattenNavigation()
+    const ids = new Set(flat.map((item) => item.navigation_id))
+    const history = flat.find((item) => item.navigation_id === 'rail.history-v2')
+
+    expect(history?.internal_only).toBe(true)
+    expect(history?.parity_state).toBe('UI_ONLY')
+    expect(visibleNavigation(() => true).some((item) => item.navigation_id === 'rail.history-v2')).toBe(false)
+    expect([
+      'rail.infrastructure',
+      'rail.trackside-ap-business',
+      'rail.base-data',
+      'rail.ap-design',
+      'rail.wireless-dashboard',
+      'rail.ground-unattended',
+      'rail.ground-unattended-replay',
+      'rail.syslog',
+      'rail.mesh-analysis',
+      'rail.online-mr',
+      'rail.online-mr-analysis',
+    ].every((id) => ids.has(id))).toBe(true)
   })
 
   it('shows independent network service entries in Electron', () => {

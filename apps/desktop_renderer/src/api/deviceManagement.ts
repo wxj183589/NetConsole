@@ -185,8 +185,12 @@ export function getDeviceRecentChanges(
   page = 1,
   pageSize = 10,
   signal?: AbortSignal,
+  window?: { siteId?: string; startTime?: string; endTime?: string },
 ): Promise<DeviceDetailHistoryPage> {
   const params = new URLSearchParams({ kind, object_name: objectName, page: String(page), page_size: String(pageSize) })
+  if (window?.siteId) params.set('expected_site_id', window.siteId)
+  if (window?.startTime) params.set('start_time', window.startTime)
+  if (window?.endTime) params.set('end_time', window.endTime)
   return apiRequest<DeviceDetailHistoryPage>(
     `/api/device-management/devices/${encodeURIComponent(deviceUuid)}/history?${params}`,
     signal ? { signal } : undefined,

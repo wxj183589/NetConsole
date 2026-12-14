@@ -18,10 +18,13 @@ import { ElMessage } from 'element-plus'
 import { ArrowDown, ArrowRight, Delete, Document, Download, FolderOpened, FullScreen, Hide, Lock, MoreFilled, Refresh, Unlock, View, WarningFilled } from '@element-plus/icons-vue'
 import { t } from '../../i18n/runtime'
 import ContextPanel from '../../components/workspace/ContextPanel.vue'
+import V2StatusStrip, { type V2StatusStripItem } from '../../components/workspace/V2StatusStrip.vue'
+import V2VirtualDataList from '../../components/workspace/V2VirtualDataList.vue'
 
 import MeshChannelBusyChart from '../../components/mesh-analysis/MeshChannelBusyChart.vue'
 import MeshRssiChart from '../../components/mesh-analysis/MeshRssiChart.vue'
 import MeshTracksideSignalChart from '../../components/mesh-analysis/MeshTracksideSignalChart.vue'
+import LegacyMeshReplayPanel from '../../components/mesh-analysis/LegacyMeshReplayPanel.vue'
 import RailRssiComparison from '../../components/rail-timeline/RailRssiComparison.vue'
 import { useRailTimelineController } from '../../components/rail-timeline/railTimeline'
 import {
@@ -121,6 +124,7 @@ const meshRuntimeToken = registerMeshAnalysisInstance()
 const taskPollingConsumer = 'mesh-analysis-view'
 const pageActive = ref(true)
 const pageActivatedOnce = ref(false)
+const linkViewMode = ref<'table' | 'stream'>('table')
 const analysisResultUpdatePending = ref(false)
 const analysisResultRefreshError = ref('')
 const loading = ref(false)
@@ -514,6 +518,12 @@ const taskSummary = computed(() => {
   return count ? `已生成 ${count} 项结构化结果，完整内容请在任务中心查看。` : '完整日志、结果与 Artifact 请在任务中心查看。'
 })
 const selectedSource = computed(() => selected.value?.sources[0] || null)
+const meshStatusItems = computed<V2StatusStripItem[]>(() => [
+  { label: '分析来源', value: sessions.value.length },
+  { label: '当前 MR', value: selected.value?.session.mr_name || '未选择' },
+  { label: '链路记录', value: selected.value?.session.link_record_count ?? 0 },
+  { label: '解析状态', value: selected.value?.session.parsed_status || '待选择', tone: selected.value?.session.parsed_status === 'ready' ? 'success' : 'default' },
+])
 const identityMappingStale = computed(() => (
   selected.value?.session.parsed_status === 'ready'
   && selectedSource.value?.identity_mapping_status === 'identity_stale'
@@ -4555,6 +4565,8 @@ function exportTimestamp(now = new Date()): string {
       </div>
       <div class="jump-actions page-actions--compact"><el-button :loading="importContextLoading" :disabled="!isFeatureEnabled('capability.mesh.import')" @click="openImportDialog">导入原始 MESH 日志</el-button><el-button :loading="localScanLoading" :disabled="!isFeatureEnabled('capability.mesh.import')" @click="scanLocalLogs">扫描本地日志</el-button><el-button :icon="Document" type="primary" :loading="taskLoading" :disabled="!selected || ['missing','unreadable'].includes(selected.session.parsed_status) || !isFeatureEnabled('capability.mesh.report_export')" @click="openReportDialog">生成分析报告</el-button><el-button :loading="loading || detailLoading" @click="refreshAnalysisResults()">刷新结果</el-button><el-dropdown trigger="click"><el-button :icon="MoreFilled">更多</el-button><template #dropdown><el-dropdown-menu><el-dropdown-item v-if="localScanResult" @click="localScanVisible = true">查看扫描结果</el-dropdown-item><el-dropdown-item :disabled="!selected || !selectedSource || selected.session.parsed_status !== 'ready' || !isFeatureEnabled('capability.mesh.report_export')" @click="openLinkExportDialog">导出链路明细</el-dropdown-item><el-dropdown-item :disabled="!selected || !selectedSource || selected.session.parsed_status !== 'ready' || !isFeatureEnabled('capability.mesh.report_export')" @click="exportRawLinks">导出原始链路</el-dropdown-item></el-dropdown-menu></template></el-dropdown></div>
     </header>
+    <V2StatusStrip :items="meshStatusItems" aria-label="MESH 分析状态" />
+    <LegacyMeshReplayPanel />
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
     <el-dialog v-model="parseIssuesVisible" title="解析异常明细" width="min(1100px, 94vw)" :close-on-click-modal="false">
       <NcDataTable v-loading="parseIssuesLoading" table-id="mesh-analysis-parse-issues:v1" route-key="/rail-transit/mesh-analysis" :data="parseIssues" :columns="parseIssueColumns" border height="520" empty-text="暂无解析异常" />
@@ -4985,10 +4997,13 @@ function exportTimestamp(now = new Date()): string {
       >
       <template #external>
       <div class="detail-tab-content">
-        <div v-if="activeTab === 'links'" id="pane-links" class="table-pane">
-          <div class="toolbar"><el-input v-model="linkFilters.query" clearable placeholder="对端 AP / MAC / 站点" /><NcMultiValueFilter v-model="linkFilters.link_roles" :options="['ACTIVE', 'STANDBY']" :labels="{ ACTIVE: '主链路', STANDBY: '备份链路' }" placeholder="全部链路角色" /><el-button @click="reloadLinks(1)">筛选</el-button></div>
+         <div v-if="activeTab === 'links'" id="pane-links" class="table-pane">
+           <div class="toolbar"><el-input v-model="linkFilters.query" clearable placeholder="对端 AP / MAC / 站点" /><NcMultiValueFilter v-model="linkFilters.link_roles" :options="['ACTIVE', 'STANDBY']" :labels="{ ACTIVE: '主链路', STANDBY: '备份链路' }" placeholder="全部链路角色" /><el-button @click="reloadLinks(1)">筛选</el-button><el-button-group size="small"><el-button :type="linkViewMode === 'table' ? 'primary' : 'default'" @click="linkViewMode = 'table'">表格</el-button><el-button :type="linkViewMode === 'stream' ? 'primary' : 'default'" @click="linkViewMode = 'stream'">虚拟列表</el-button></el-button-group></div>
           <div ref="linkTableHost" class="table-host" :style="{ height: `${linkPanel.height.value}px` }">
-            <NcDataTable table-id="mesh-analysis-link-details:v3" route-key="/rail-transit/mesh-analysis" :data="links" :columns="linkColumns" :stripe="false" :row-class-name="linkRowClass" border height="100%" @row-dblclick="showLinkChart"><template #cell-link_role="{ row }"><span :class="roleClass(row.link_role)">{{ row.link_role === 'ACTIVE' ? '主用（ACTIVE）' : row.link_role === 'STANDBY' ? '备用（STANDBY）' : row.link_role }}</span></template></NcDataTable>
+             <NcDataTable v-if="linkViewMode === 'table'" table-id="mesh-analysis-link-details:v3" route-key="/rail-transit/mesh-analysis" :data="links" :columns="linkColumns" :stripe="false" :row-class-name="linkRowClass" border height="100%" @row-dblclick="showLinkChart"><template #cell-link_role="{ row }"><span :class="roleClass(row.link_role)">{{ row.link_role === 'ACTIVE' ? '主用（ACTIVE）' : row.link_role === 'STANDBY' ? '备用（STANDBY）' : row.link_role }}</span></template></NcDataTable>
+             <V2VirtualDataList v-else :items="links" row-key="anchor_link_id" height="100%" :row-height="62" empty-text="当前窗口没有链路记录" @row-click="(row) => showLinkChart(row)">
+               <template #default="{ row }"><div class="mesh-stream-row"><time>{{ row.timestamp || '—' }}</time><el-tag size="small" :type="row.link_role === 'ACTIVE' ? 'success' : 'info'">{{ row.link_role || '—' }}</el-tag><strong>{{ row.peer_ap_name || row.peer_ap_mac || '未匹配 AP' }}</strong><span>{{ row.local_radio || '—' }} → {{ row.peer_radio || '—' }}</span><small>RSSI {{ row.local_rssi_db ?? '—' }} / {{ row.peer_rssi_db ?? '—' }}</small></div></template>
+             </V2VirtualDataList>
           </div>
           <div class="pagination"><span>共 {{ linkTotal }} 条</span><el-pagination v-model:page-size="linkFilters.page_size" :page-sizes="[100, 500, 1000]" :current-page="linkFilters.page" layout="sizes, prev, pager, next" :total="linkTotal" @size-change="() => reloadLinks(1)" @current-change="reloadLinks" /></div>
         </div>
@@ -5284,5 +5299,5 @@ function exportTimestamp(now = new Date()): string {
 </style>
 
 <style scoped>
-.mesh-page{gap:8px}.detail-card{overflow:visible}.page-heading{align-items:stretch;flex-direction:column;gap:7px}.page-heading__copy{display:flex;align-items:center;gap:12px;min-width:0}.page-heading h1{margin:0;font-size:18px;white-space:nowrap}.page-heading__current-log{font-size:12px}.compact-task-status{margin-left:auto;color:var(--nc-text-secondary);font-size:12px;white-space:nowrap}.page-heading>.jump-actions{flex-wrap:nowrap;overflow-x:auto}.page-heading>.jump-actions .el-button{flex:none}.detail-card{padding:8px 12px}.mesh-maintenance>summary,.legacy-analysis>summary{font-size:12px;color:var(--nc-text-secondary);cursor:pointer;padding:6px 0}.mesh-maintenance .detail-heading{align-items:flex-start}.legacy-analysis{margin-top:8px}.sessions-panel{padding:0 10px}.sessions-toggle{min-height:30px}
+.mesh-page{gap:8px}.detail-card{overflow:visible}.page-heading{align-items:stretch;flex-direction:column;gap:7px}.page-heading__copy{display:flex;align-items:center;gap:12px;min-width:0}.page-heading h1{margin:0;font-size:18px;white-space:nowrap}.page-heading__current-log{font-size:12px}.compact-task-status{margin-left:auto;color:var(--nc-text-secondary);font-size:12px;white-space:nowrap}.page-heading>.jump-actions{flex-wrap:nowrap;overflow-x:auto}.page-heading>.jump-actions .el-button{flex:none}.detail-card{padding:8px 12px}.mesh-maintenance>summary,.legacy-analysis>summary{font-size:12px;color:var(--nc-text-secondary);cursor:pointer;padding:6px 0}.mesh-maintenance .detail-heading{align-items:flex-start}.legacy-analysis{margin-top:8px}.sessions-panel{padding:0 10px}.sessions-toggle{min-height:30px}.mesh-stream-row{display:grid;grid-template-columns:165px 92px minmax(150px,1fr) 120px 180px;align-items:center;gap:10px;width:100%;padding:0 12px;font-size:12px}.mesh-stream-row time,.mesh-stream-row small{color:var(--nc-text-secondary)}.mesh-stream-row strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 </style>

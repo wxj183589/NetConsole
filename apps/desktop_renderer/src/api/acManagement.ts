@@ -57,8 +57,8 @@ export function saveAcDeployments(value: AcDeployments): Promise<AcDeployments> 
   return apiRequest(`${root}/deployments`, { method: 'PUT', body: JSON.stringify(value) })
 }
 
-export function listAcAps(values: AcApQuery): Promise<AcApPage> {
-  return apiRequest<AcApPage>(`${root}/aps${queryString(values)}`)
+export function listAcAps(values: AcApQuery, options: RequestInit = {}): Promise<AcApPage> {
+  return apiRequest<AcApPage>(`${root}/aps${queryString(values)}`, options)
 }
 
 export function getAcApDetail(apId: string): Promise<AcApDetail> {
@@ -70,9 +70,15 @@ export function getAcApRecentChanges(
   kind: 'radio' | 'lldp' | 'optical',
   page = 1,
   pageSize = 10,
+  options: { siteId?: string; startTime?: string; endTime?: string; signal?: AbortSignal } = {},
 ): Promise<AcApHistoryPage> {
+  const params = {
+    page, page_size: pageSize, expected_site_id: options.siteId,
+    start_time: options.startTime, end_time: options.endTime,
+  }
   return apiRequest<AcApHistoryPage>(
-    `${root}/aps/${encodeURIComponent(apId)}/history/${kind}${queryString({ page, page_size: pageSize })}`,
+    `${root}/aps/${encodeURIComponent(apId)}/history/${kind}${queryString(params)}`,
+    options.signal ? { signal: options.signal } : undefined,
   )
 }
 
