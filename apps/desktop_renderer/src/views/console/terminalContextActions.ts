@@ -17,6 +17,29 @@ export function isMultilinePaste(text: string): boolean {
   return /[\r\n]/.test(text)
 }
 
+export interface TerminalPasteLine {
+  lineNumber: number
+  text: string
+  payload: string
+}
+
+export function terminalPasteLines(text: string, firstLineNumber = 1): TerminalPasteLine[] {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n')
+  return lines
+    .map((line, index) => ({
+      lineNumber: firstLineNumber + index,
+      text: line,
+      payload: line + (index < lines.length - 1 ? '\r' : ''),
+    }))
+    .filter(line => line.payload.length > 0)
+}
+
+export function terminalPasteRemainder(lines: TerminalPasteLine[], failedIndex: number): string {
+  const remaining = lines.slice(Math.max(0, failedIndex))
+  if (!remaining.length) return ''
+  return remaining.map(line => line.text).join('\n') + (remaining.at(-1)?.payload.endsWith('\r') ? '\n' : '')
+}
+
 export function describeTerminalPaste(text: string) {
   const lines = text.split(/\r\n?|\n/)
   return {

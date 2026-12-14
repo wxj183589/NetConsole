@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { describeTerminalPaste, deviceWebUrl, extractTerminalUrl, isMultilinePaste, quotePastedLines } from './terminalContextActions'
+import {
+  describeTerminalPaste,
+  deviceWebUrl,
+  extractTerminalUrl,
+  isMultilinePaste,
+  quotePastedLines,
+  terminalPasteLines,
+  terminalPasteRemainder,
+} from './terminalContextActions'
 
 describe('terminal context action helpers', () => {
   it('extracts HTTP links and trims terminal punctuation', () => {
@@ -22,6 +30,23 @@ describe('terminal context action helpers', () => {
     expect(describeTerminalPaste(text)).toEqual({
       lineCount: 4, hasEmptyLine: true, emptyLineCount: 1, hasConfigCommand: true, preview: 'x'.repeat(2048) + '…',
     })
+  })
+
+  it('keeps original line numbers and a safe retry remainder for sequential paste', () => {
+    const lines = terminalPasteLines('display version\r\n\r\ndisplay clock\r\n')
+    expect(lines).toEqual([
+      { lineNumber: 1, text: 'display version', payload: 'display version\r' },
+      { lineNumber: 2, text: '', payload: '\r' },
+      { lineNumber: 3, text: 'display clock', payload: 'display clock\r' },
+    ])
+    expect(terminalPasteRemainder(lines, 1)).toBe('\ndisplay clock\n')
+    expect(terminalPasteRemainder(lines, 2)).toBe('display clock\n')
+  })
+
+  it('supports an original line offset when retrying a remainder', () => {
+    expect(terminalPasteLines('display clock\n', 3)).toEqual([
+      { lineNumber: 3, text: 'display clock', payload: 'display clock\r' },
+    ])
   })
 })
 

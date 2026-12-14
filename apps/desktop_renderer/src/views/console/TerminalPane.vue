@@ -20,7 +20,14 @@ import {
 } from '../../api/terminal'
 import NcContextMenu from '../../components/NcContextMenu.vue'
 import TerminalPasteDialog from './TerminalPasteDialog.vue'
-import { describeTerminalPaste, extractTerminalUrl, isMultilinePaste, quotePastedLines } from './terminalContextActions'
+import {
+  describeTerminalPaste,
+  extractTerminalUrl,
+  isMultilinePaste,
+  quotePastedLines,
+  terminalPasteLines,
+  terminalPasteRemainder,
+} from './terminalContextActions'
 
 type TerminalInputKey = '' | 'Backspace'
 
@@ -134,7 +141,7 @@ async function readClipboard(): Promise<string | null> {
 
 const pendingPaste = ref<{ text: string; send: (text: string) => void }>()
 let pasteSending = false
-const pasteProgress = ref<{ sent: number; total: number }>()
+const pasteProgress = ref<{ sent: number; total: number; currentLine: number }>()
 let latestGeneration: number | undefined
 let latestConnectionState: string | undefined
 const usableTransport = () => !latestConnectionState || latestConnectionState === 'CONNECTED'
@@ -143,39 +150,90 @@ const pasteTarget = computed(() => [
   props.session.address, props.session.protocol,
 ].filter(Boolean).join(' · '))
 
-async function deliverPaste(text: string, requireFocus: boolean): Promise<void> {
+type PasteFailureKind = 'FAILED' | 'CANCELLED' | 'DELIVERY_UNKNOWN'
+
+const pasteFailure = ref<{
+  line: number
+  total: number
+  remainingText: string
+  reason: string
+  kind: PasteFailureKind
+}>()
+
+async function deliverPaste(text: string, requireFocus: boolean, firstLineNumber = 1): Promise<void> {
   if (!terminal || pasteSending || terminalEnded() || socket?.readyState !== WebSocket.OPEN || !usableTransport()) return
   const target = terminal
   const connection = socket
+  const sessionId = props.session.session_id
   const generation = latestGeneration
   pasteSending = true
   const synchronized = !requireFocus
+  const lines = terminalPasteLines(text, firstLineNumber)
+  const total = lines.at(-1)?.lineNumber || firstLineNumber
+  const progress = lines.length > 1
+    ? { sent: firstLineNumber - 1, total, currentLine: lines[0]?.lineNumber || firstLineNumber }
+    : undefined
+  const fail = (index: number, reason: string, kind: PasteFailureKind = 'FAILED') => {
+    const line = lines[index]
+    pasteFailure.value = {
+      line: line?.lineNumber || firstLineNumber + index,
+      total,
+      remainingText: terminalPasteRemainder(lines, index),
+      reason,
+      kind,
+    }
+  }
+  const stateFailureReason = () => {
+    if (disposed) return '终端已关闭，剩余命令未发送'
+    if (props.session.session_id !== sessionId) return '会话已切换，剩余命令未发送'
+    if (socket !== connection || !usableTransport() || terminalEnded()) return '终端连接已变化，剩余命令未发送'
+    if (generation !== latestGeneration) return '终端代次已变化，剩余命令未发送'
+    if (requireFocus && !mayFocus()) return '终端焦点或目标已变化，剩余命令未发送'
+    if (synchronized && !props.syncInput) return '同步目标已变化，剩余命令未发送'
+    return '终端状态已变化，剩余命令未发送'
+  }
+  pasteFailure.value = undefined
   try {
-    const lines = text.replace(/\r\n?/g, '\n').split('\n')
-    const chunks = lines.map((line, index) => line + (index < lines.length - 1 ? '\r' : '')).filter(Boolean)
-    const progress = chunks.length > 1 ? { sent: 0, total: chunks.length } : undefined
     const interval = describeTerminalPaste(text).hasConfigCommand ? 200 : 30
     if (progress) pasteProgress.value = progress
-    for (const [index, chunk] of chunks.entries()) {
+    for (const [index, line] of lines.entries()) {
       if (disposed || socket !== connection || target !== terminal || generation !== latestGeneration
-        || !usableTransport() || terminalEnded() || (requireFocus && !mayFocus())
-        || (synchronized && !props.syncInput) || (progress && !pasteProgress.value)) return
+        || props.session.session_id !== sessionId || !usableTransport() || terminalEnded()
+        || (requireFocus && !mayFocus()) || (synchronized && !props.syncInput)) {
+        fail(index, stateFailureReason())
+        return
+      }
+      if (progress && pasteProgress.value !== progress) {
+        fail(index, '用户已停止发送，剩余命令未发送', 'CANCELLED')
+        return
+      }
+      if (progress) progress.currentLine = line.lineNumber
       receivingSynchronizedPaste = true
       try {
-        target.paste(chunk)
+        target.paste(line.payload)
+      } catch (error) {
+        fail(index, error instanceof Error ? `${error.message}；投递结果未知，重试可能重复` : '终端写入异常；投递结果未知，重试可能重复', 'DELIVERY_UNKNOWN')
+        return
       } finally {
         receivingSynchronizedPaste = false
       }
-      if (pasteProgress.value) pasteProgress.value.sent = index + 1
-      if (index < chunks.length - 1) await new Promise(resolve => setTimeout(resolve, interval))
+      if (progress && pasteProgress.value === progress) progress.sent = line.lineNumber
+      if (index < lines.length - 1) await new Promise(resolve => setTimeout(resolve, interval))
     }
   } finally {
-    pasteProgress.value = undefined
+    if (pasteProgress.value === progress) pasteProgress.value = undefined
     pasteSending = false
   }
 }
 
-async function pasteText(text: string, quoted = false): Promise<void> {
+function retryFailedPaste(): void {
+  const failure = pasteFailure.value
+  if (!failure?.remainingText || !connected.value || terminalEnded() || !usableTransport()) return
+  pasteFailure.value = undefined
+  void pasteText(failure.remainingText, false, failure.line)
+}
+
+async function pasteText(text: string, quoted = false, firstLineNumber = 1): Promise<void> {
   if (!terminal || terminalEnded() || !connected.value || !usableTransport() || pendingPaste.value || pasteSending) return
   if (props.syncInput) {
     emit('synchronizedPaste', quoted ? quotePastedLines(text) : text)
@@ -186,7 +244,7 @@ async function pasteText(text: string, quoted = false): Promise<void> {
   const generation = latestGeneration
   const send = (edited: string) => {
     if (disposed || props.session.session_id !== id || !mayFocus() || socket !== connection || generation !== latestGeneration) return
-    void deliverPaste(quoted ? quotePastedLines(edited) : edited, true)
+    void deliverPaste(quoted ? quotePastedLines(edited) : edited, true, firstLineNumber)
     terminal?.focus()
   }
   if (isMultilinePaste(text)) {
@@ -651,8 +709,13 @@ defineExpose({ clear, fit, focus, search, inspect, executeMenuFunction, sendInpu
   <div class="terminal-pane" :data-session-id="session.session_id">
     <div ref="host" class="terminal-host" />
     <div v-if="pasteProgress" class="terminal-paste-progress" @pointerdown.prevent>
-      <span role="status">{{ t('console.paste.sending', '正在发送粘贴内容') }} {{ pasteProgress.sent }}/{{ pasteProgress.total }}</span>
+      <span role="status">{{ t('console.paste.sending', '正在发送粘贴内容') }} · 已完成 {{ pasteProgress.sent }}/{{ pasteProgress.total }} · 第 {{ pasteProgress.currentLine }} 行</span>
       <button type="button" @click="pasteProgress = undefined">{{ t('console.paste.stop', '停止发送') }}</button>
+    </div>
+    <div v-if="pasteFailure" class="terminal-paste-failure" role="alert" @pointerdown.stop>
+      <span>第 {{ pasteFailure.line }}/{{ pasteFailure.total }} 行未发送：{{ pasteFailure.reason }}<template v-if="pasteFailure.kind === 'DELIVERY_UNKNOWN'">（请注意，重试可能重复发送）</template></span>
+      <button type="button" :disabled="!connected || terminalEnded()" @click="retryFailedPaste">从失败行重新预览</button>
+      <button type="button" @click="pasteFailure = undefined">关闭</button>
     </div>
     <div v-if="findVisible" class="terminal-find" @pointerdown.stop>
       <input v-model="findQuery" aria-label="查找终端内容" placeholder="查找" @keydown.enter.prevent="findNext(false)" />
@@ -717,6 +780,22 @@ defineExpose({ clear, fit, focus, search, inspect, executeMenuFunction, sendInpu
   background: var(--nc-bg-elevated);
   color: var(--nc-text-primary);
   border: 1px solid var(--nc-border);
+  border-radius: 4px;
+}
+
+.terminal-paste-failure {
+  position: absolute;
+  top: 44px;
+  right: 12px;
+  z-index: 2;
+  display: flex;
+  max-width: min(620px, calc(100% - 24px));
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  color: var(--nc-danger);
+  background: var(--nc-bg-elevated);
+  border: 1px solid var(--nc-danger);
   border-radius: 4px;
 }
 
