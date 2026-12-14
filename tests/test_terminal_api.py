@@ -32,6 +32,7 @@ class _Manager:
     def __init__(self, profiles: TerminalProfileStore) -> None:
         self.profiles = profiles
         self.received_passwords: list[str] = []
+        self.temporary_fit_ap_calls: list[tuple[str, str, str]] = []
 
     def create_quick_session(self, _values, *, password: str, cols: int, rows: int):
         self.received_passwords.append(password)
@@ -56,6 +57,33 @@ class _Manager:
         _profile, password = self.profiles.resolve(profile_id, password_override)
         return self.create_quick_session({}, password=password, cols=cols, rows=rows)
 
+    def create_temporary_fit_ap_session(
+        self, device, target, *, temporary_target_id: str, cols: int, rows: int
+    ):
+        self.temporary_fit_ap_calls.append((device.device_uuid, target.host, temporary_target_id))
+        return (
+            {
+                "session_id": "temporary-fit-ap-session",
+                "device_uuid": device.device_uuid,
+                "address": target.host,
+                "temporary": True,
+                "cols": cols,
+                "rows": rows,
+            },
+            SimpleNamespace(ticket="temporary-fit-ap-ticket", expires_at_ms=456),
+        )
+
+
+class _AcWebService:
+    def current_site_id(self):
+        return "site-a"
+
+    def resolve_fit_ap_terminal_target(self, _site_id: str, *, ac_id: str, ap_id: str):
+        return (
+            SimpleNamespace(device_uuid=ap_id, name="AP-A"),
+            SimpleNamespace(host="10.82.41.25", protocol="telnet", port=23),
+        )
+
 
 def _client(tmp_path: Path, monkeypatch) -> tuple[TestClient, _Manager]:
     monkeypatch.setattr(
@@ -76,8 +104,25 @@ def _client(tmp_path: Path, monkeypatch) -> tuple[TestClient, _Manager]:
     manager = _Manager(profiles)
     app = FastAPI()
     app.state.terminal_session_manager = manager
+    app.state.ac_web_application_service = _AcWebService()
     app.include_router(router, prefix="/api")
     return TestClient(app), manager
+
+
+def test_temporary_fit_ap_session_api_uses_ap_target_without_quick_connect_persistence(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client, manager = _client(tmp_path, monkeypatch)
+
+    response = client.post(
+        "/api/terminal/sessions/fit-ap",
+        json={"ac_id": "ac-1", "ap_id": "ap-1"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["session"]["address"] == "10.82.41.25"
+    assert response.json()["session"]["temporary"] is True
+    assert manager.temporary_fit_ap_calls == [("ap-1", "10.82.41.25", "ap-1")]
 
 
 def test_quick_connect_and_saved_profile_api_never_return_plaintext_password(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -1083,15 +1084,9 @@ class AcWebApplicationService:
         ap_id: str,
         terminal_type: str,
     ) -> AcExternalTerminalActionDTO:
-        site_id = self._site(site_id)
-        device_uuid = str(self._target(site_id, ac_id).device_uuid)
-        detail = AcManagementQueryService(self.paths).get_ap_detail(site_id, str(ap_id or "").strip())
-        if detail is None or detail.ap.ac_id != device_uuid:
-            raise AcWebActionError("AP_TARGET_NOT_AUTHORIZED", "目标 FIT-AP 不属于当前 AC")
-        if not detail.ap.ip:
-            raise AcWebActionError("AP_ADDRESS_MISSING", "当前 AP 没有 IP，无法打开外部终端")
-        if detail.ap.status != "online":
-            raise AcWebActionError("AP_NOT_ONLINE", "当前 AP 离线或状态异常，无法打开外部终端")
+        temporary_device, telnet_target = self.resolve_fit_ap_terminal_target(
+            site_id, ac_id=ac_id, ap_id=ap_id
+        )
         self._require_desktop_runtime()
         configs = {
             config.terminal_type: config
@@ -1100,30 +1095,6 @@ class AcWebApplicationService:
         config = configs.get(str(terminal_type or "").casefold())
         if config is None:
             raise AcWebActionError("TERMINAL_NOT_CONFIGURED", "未配置所选外部终端，请先到工具集配置")
-        temporary_device = Device(
-            device_uuid=detail.ap.id,
-            name=detail.ap.name,
-            device_vendor="H3C",
-            device_type="Cloud-AP",
-            primary_address=detail.ap.ip,
-            protocol="telnet",
-            port=23,
-            username="",
-            password="",
-            ssh_enabled=0,
-            telnet_enabled=1,
-            telnet_port=23,
-            telnet_username="",
-            telnet_password="",
-        )
-        telnet_target = ConnectionTarget(
-            protocol="telnet",
-            device_type="hp_comware_telnet",
-            host=detail.ap.ip,
-            port=23,
-            username="",
-            password="",
-        )
         args = build_external_terminal_command(
             temporary_device,
             telnet_target,
@@ -1135,17 +1106,67 @@ class AcWebApplicationService:
         executable = Path(args[0])
         result = self.desktop_action_service.launch_terminal(
             f"terminal.{config.terminal_type}",
-            detail.ap.id,
+            temporary_device.device_uuid,
             RegisteredLaunch(executable, tuple(args[1:]), executable.parent),
         )
         if not result.success:
             raise AcWebActionError("TERMINAL_LAUNCH_FAILED", result.message or "外部终端启动失败")
         return AcExternalTerminalActionDTO(
-            ap_id=detail.ap.id,
+            ap_id=temporary_device.device_uuid,
             terminal_type=config.terminal_type,
             protocol="telnet",
             port=23,
-            message=f"已打开 {detail.ap.name} 的 Telnet 终端",
+            message=f"已打开 {temporary_device.name} 的 Telnet 终端",
+        )
+
+    def resolve_fit_ap_terminal_target(
+        self,
+        site_id: str,
+        *,
+        ac_id: str,
+        ap_id: str,
+    ) -> tuple[Device, ConnectionTarget]:
+        """Resolve a FIT-AP target without creating a device record."""
+
+        site_id = self._site(site_id)
+        device_uuid = str(self._target(site_id, ac_id).device_uuid)
+        detail = AcManagementQueryService(self.paths).get_ap_detail(
+            site_id, str(ap_id or "").strip()
+        )
+        if detail is None or detail.ap.ac_id != device_uuid:
+            raise AcWebActionError("AP_TARGET_NOT_AUTHORIZED", "目标 FIT-AP 不属于当前 AC")
+        address = str(detail.ap.ip or "").strip()
+        if not address:
+            raise AcWebActionError("AP_ADDRESS_MISSING", "当前 AP 没有 IP，无法打开终端")
+        try:
+            ipaddress.ip_address(address)
+        except ValueError as exc:
+            raise AcWebActionError("AP_ADDRESS_INVALID", "当前 AP 的 IP 地址无效，无法打开终端") from exc
+        if detail.ap.status != "online":
+            raise AcWebActionError("AP_NOT_ONLINE", "当前 AP 离线或状态异常，无法打开终端")
+        temporary_device = Device(
+            device_uuid=detail.ap.id,
+            name=detail.ap.name,
+            device_vendor="H3C",
+            device_type="Cloud-AP",
+            primary_address=address,
+            protocol="telnet",
+            port=23,
+            username="",
+            password="",
+            ssh_enabled=0,
+            telnet_enabled=1,
+            telnet_port=23,
+            telnet_username="",
+            telnet_password="",
+        )
+        return temporary_device, ConnectionTarget(
+            protocol="telnet",
+            device_type="hp_comware_telnet",
+            host=address,
+            port=23,
+            username="",
+            password="",
         )
 
     @staticmethod

@@ -42,6 +42,13 @@ class TerminalCreateRequest(BaseModel):
     rows: int = Field(default=32, ge=5, le=200)
 
 
+class TemporaryFitApSessionCreateRequest(BaseModel):
+    ac_id: str = Field(min_length=1, max_length=128)
+    ap_id: str = Field(min_length=1, max_length=128)
+    cols: int = Field(default=120, ge=20, le=400)
+    rows: int = Field(default=32, ge=5, le=200)
+
+
 class SerialSessionCreateRequest(BaseModel):
     port: str = Field(min_length=1, max_length=260)
     baud_rate: int = Field(default=9600, ge=50, le=4_000_000)
@@ -393,6 +400,37 @@ def create_session(payload: TerminalCreateRequest, request: Request) -> dict[str
             payload.device_uuid,
             protocol=payload.protocol,
             address_role=payload.address_role,
+            cols=payload.cols,
+            rows=payload.rows,
+        )
+        return {
+            "session": session,
+            "ticket": ticket.ticket,
+            "ticket_expires_at_ms": ticket.expires_at_ms,
+        }
+    except BaseException as exc:
+        raise _translate_error(exc) from exc
+
+
+@router.post("/sessions/fit-ap")
+def create_temporary_fit_ap_session(
+    payload: TemporaryFitApSessionCreateRequest,
+    request: Request,
+) -> dict[str, Any]:
+    try:
+        service = getattr(request.app.state, "ac_web_application_service", None)
+        if service is None or not all(
+            callable(getattr(service, name, None))
+            for name in ("current_site_id", "resolve_fit_ap_terminal_target")
+        ):
+            raise RuntimeError("FIT-AP 临时终端服务不可用")
+        device, target = service.resolve_fit_ap_terminal_target(
+            service.current_site_id(), ac_id=payload.ac_id, ap_id=payload.ap_id
+        )
+        session, ticket = _manager(request).create_temporary_fit_ap_session(
+            device,
+            target,
+            temporary_target_id=payload.ap_id,
             cols=payload.cols,
             rows=payload.rows,
         )
@@ -918,6 +956,8 @@ def save_session_profile(session_id: str, request: Request):
     try:
         manager = _manager(request)
         runtime = manager.get_runtime(session_id)
+        if runtime.snapshot.temporary:
+            raise ValueError("FIT-AP 临时会话不能保存为连接模板")
         device, target = runtime.device, runtime.target
         return manager.profiles.save_profile(
             {

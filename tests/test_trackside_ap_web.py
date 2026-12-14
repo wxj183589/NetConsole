@@ -400,6 +400,19 @@ def test_trackside_fit_ap_terminal_rejects_missing_ip_or_offline_state() -> None
     )
 
 
+def test_trackside_fit_ap_terminal_rejects_invalid_ip_without_query_failure() -> None:
+    invalid = trackside_ap_business_query_service.TracksideApBusinessQueryService._fit_ap_terminal_status(
+        {"ac_device_uuid": "ac-1", "ap_uuid": "ap-1", "ap_ip": "999.1.1.1", "ap_state": "R/M"}
+    )
+
+    assert invalid == (
+        "ac-1",
+        "ap-1",
+        False,
+        "当前 AP 的 IP 地址无效，无法打开外部终端",
+    )
+
+
 def test_business_snapshot_and_online_overview_share_effective_scope(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

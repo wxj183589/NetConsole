@@ -332,6 +332,20 @@ describe('workspace store', () => {
     expect(JSON.stringify(store.createSnapshot())).not.toContain('secret')
   })
 
+  it('does not persist temporary FIT-AP console tabs', async () => {
+    const router = await createTestRouter()
+    const store = useWorkspaceStore()
+    await store.initialize(router)
+    const temporary = await store.openOrActivateRoute(
+      '/console?site_id=site-a&device_uuid=terminal-fit-ap-ap-1&temporary_fit_ap=1&fit_ap_ac_id=ac-1&fit_ap_id=ap-1',
+    )
+
+    expect(store.tabs.some(tab => tab.id === temporary.id)).toBe(true)
+    const snapshot = store.createSnapshot()
+    expect(snapshot.tabs.some(tab => tab.id === temporary.id)).toBe(false)
+    expect(snapshot.activeTabId).not.toBe(temporary.id)
+  })
+
   it('ignores and clears legacy tabs on a cold Electron start without touching preferences', async () => {
     localStorage.setItem('netconsole.workspace.v1', JSON.stringify({
       schemaVersion: 1,

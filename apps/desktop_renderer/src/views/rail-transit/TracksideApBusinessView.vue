@@ -388,17 +388,28 @@ const businessContextMenuItems = computed<NcDataTableContextMenuItem<TracksideAp
   {
     key: 'switch-internal-console',
     label: '打开内部控制台',
-    disabled: ({ row }) => !isFeatureEnabled('module.console') || !row.switch_terminal_available,
+    disabled: ({ row }) => !isFeatureEnabled('module.console')
+      || !row.ap_terminal_available
+      || !validIpAddress(row.ap_ip),
     disabledReason: ({ row }) => !isFeatureEnabled('module.console')
       ? '内部控制台功能未启用'
-      : row.switch_terminal_unavailable_reason || '未找到可连接的车站交换机设备记录',
+      : !validIpAddress(row.ap_ip)
+        ? '缺少有效的 FIT-AP 管理地址'
+        : row.ap_terminal_unavailable_reason || '未找到可连接的 FIT-AP 资源',
     action: ({ row }) => {
-      const deviceUuid = cleanIdentity(row.switch_device_uuid)
-      if (!deviceUuid || !row.switch_terminal_available) {
-        ElMessage.warning(row.switch_terminal_unavailable_reason || '当前行未确定有效车站交换机，无法打开内部控制台')
+      const apId = cleanIdentity(row.ap_terminal_ap_id)
+      const acId = cleanIdentity(row.ap_terminal_ac_id)
+      const apIp = cleanIdentity(row.ap_ip)
+      if (!apId || !acId || !row.ap_terminal_available || !validIpAddress(apIp)) {
+        ElMessage.warning(row.ap_terminal_unavailable_reason || '当前行未确定有效 FIT-AP 管理地址，无法打开内部控制台')
         return
       }
-      void openDeviceConsoleTab({ deviceUuid, deviceName: row.device_name })
+      void openDeviceConsoleTab({
+        deviceUuid: `terminal-fit-ap-${apId}`,
+        deviceName: row.ap_name || row.device_name,
+        primaryAddress: apIp,
+        temporaryFitAp: { acDeviceUuid: acId, apUuid: apId },
+      })
     },
   },
   {
@@ -441,6 +452,10 @@ function exportStageFailure(reason: unknown, stage: string): string {
   return `${stage}：${failure(reason, '请稍后重试。')}`
 }
 function cleanIdentity(value: unknown): string { return String(value || '').trim() }
+function validIpAddress(value: unknown): boolean {
+  const parts = cleanIdentity(value).split('.')
+  return parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)
+}
 function businessRowKey(row: TracksideApBusinessRow): string {
   if (cleanIdentity(row.row_id)) return cleanIdentity(row.row_id)
   return [

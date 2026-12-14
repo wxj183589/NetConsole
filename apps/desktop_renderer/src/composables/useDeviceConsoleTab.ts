@@ -7,6 +7,10 @@ export interface DeviceConsoleTarget {
   deviceName?: string | null
   primaryAddress?: string | null
   protocol?: 'SSH' | 'TELNET' | null
+  temporaryFitAp?: {
+    acDeviceUuid: string
+    apUuid: string
+  }
 }
 
 function safeHint(value: string | null | undefined, maxLength = 160): string {
@@ -32,12 +36,20 @@ export function useDeviceConsoleTab(): {
     const deviceName = safeHint(target?.deviceName)
     const primaryAddress = safeHint(target?.primaryAddress, 128)
     const protocol = target?.protocol === 'SSH' || target?.protocol === 'TELNET' ? target.protocol : ''
+    const temporaryFitAp = target?.temporaryFitAp
+    const acDeviceUuid = safeHint(temporaryFitAp?.acDeviceUuid, 128)
+    const apUuid = safeHint(temporaryFitAp?.apUuid, 128)
 
     if (siteId) query.set('site_id', siteId)
     if (deviceUuid) query.set('device_uuid', deviceUuid)
     if (deviceName) query.set('device_name', deviceName)
     if (primaryAddress) query.set('primary_address', primaryAddress)
     if (protocol) query.set('protocol', protocol)
+    if (acDeviceUuid && apUuid) {
+      query.set('temporary_fit_ap', '1')
+      query.set('fit_ap_ac_id', acDeviceUuid)
+      query.set('fit_ap_id', apUuid)
+    }
 
     const route = query.size ? `/console?${query}` : '/console'
     const tab = await workspace.openOrActivateRoute(route)

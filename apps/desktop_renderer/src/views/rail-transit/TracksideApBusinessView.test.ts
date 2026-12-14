@@ -153,6 +153,7 @@ const rows: TracksideApBusinessRow[] = [
     ap_uuid: 'ap-1',
     ap_mac: 'bc5a-3457-8cc0',
     ap_name: 'AP-A',
+    ap_ip: '10.82.41.25',
     ap_rx_power: '-11.2',
     ap_device_optical_status: 'normal',
     ap_business_optical_status: 'normal',
@@ -1638,7 +1639,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(internalConsoleAction.label).toBe('打开内部控制台')
     expect(internalConsoleAction.disabled(context(rows[0], 'device_name'))).toBe(false)
     expect(internalConsoleAction.disabled(context(rows[1], 'device_name'))).toBe(true)
-    expect(internalConsoleAction.disabledReason(context(rows[1], 'device_name'))).toBe('缺少管理地址')
+    expect(internalConsoleAction.disabledReason(context(rows[1], 'device_name'))).toBe('缺少有效的 FIT-AP 管理地址')
     expect(apAction.label).toBe('打开外部终端')
     expect(switchAction.disabled(context(rows[1], 'device_name'))).toBe(true)
     expect(switchAction.disabledReason(context(rows[1], 'device_name'))).toBe('缺少管理地址')
@@ -1653,8 +1654,10 @@ describe('TracksideApBusinessView mounted behavior', () => {
 
     expect(terminalMocks.preflightDeviceTerminalTargets).toHaveBeenCalledWith(['switch-device-1'])
     expect(consoleMocks.openDeviceConsoleTab).toHaveBeenCalledWith({
-      deviceUuid: 'switch-device-1',
-      deviceName: 'SW-A',
+      deviceUuid: 'terminal-fit-ap-ap-1',
+      deviceName: 'AP-A',
+      primaryAddress: '10.82.41.25',
+      temporaryFitAp: { acDeviceUuid: 'ac-1', apUuid: 'ap-1' },
     })
     expect(terminalMocks.preflightDeviceTerminalTargets).not.toHaveBeenCalledWith(['ap-1'])
     expect(terminalMocks.preflightDeviceTerminalTargets).not.toHaveBeenCalledWith(['bc5a-3457-8cc0'])

@@ -27,6 +27,11 @@ import { notifyBeforeSiteSwitch, SiteSwitchCancelled } from '../workspace/site-s
 const SAVE_DEBOUNCE_MS = 250
 const BASE_DATA_ROUTE_NAME = 'rail-transit-base-data'
 
+function isTemporaryFitApRoute(routeFullPath: string): boolean {
+  const [pathname, query = ''] = routeFullPath.split('?', 2)
+  return pathname === '/console' && new URLSearchParams(query).get('temporary_fit_ap') === '1'
+}
+
 export const useWorkspaceStore = defineStore('workspace', () => {
   const windowId = ref('browser-main')
   const tabs = ref<WorkspaceTab[]>([])
@@ -318,11 +323,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function createSnapshot(): WorkspaceWindowState {
+    const persistableTabs = tabs.value.filter(tab => !isTemporaryFitApRoute(tab.routeFullPath))
+    const snapshotTabs = persistableTabs.length
+      ? persistableTabs
+      : [createTab(safeCanonical(WORKSPACE_DEFAULT_ROUTE))]
+    const snapshotActiveTabId = persistableTabs.some(tab => tab.id === activeTabId.value)
+      ? activeTabId.value
+      : snapshotTabs[0]?.id || ''
     return {
       schemaVersion: WORKSPACE_SCHEMA_VERSION,
       windowId: windowId.value,
-      activeTabId: activeTabId.value,
-      tabs: tabs.value.map((tab) => ({
+      activeTabId: snapshotActiveTabId,
+      tabs: snapshotTabs.map((tab) => ({
         ...tab,
         title: sanitizeWorkspaceTitle(tab.title),
       })),

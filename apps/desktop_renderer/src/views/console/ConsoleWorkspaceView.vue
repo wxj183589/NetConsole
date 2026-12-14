@@ -462,7 +462,7 @@ watch([showSftp, sftpWorkspaceId], () => {
         <template #dropdown><el-dropdown-menu>
           <el-dropdown-item @click="serialConnectVisible = true">新建 COM 会话</el-dropdown-item>
           <el-dropdown-item :disabled="!selectedDeviceUuids.length" @click="openSelectedDevices">批量打开</el-dropdown-item>
-          <el-dropdown-item :disabled="!activeTab || closingTabIds.has(activeTab.id)" @click="activeTab && cloneSession(activeTab.session)">克隆会话</el-dropdown-item>
+          <el-dropdown-item :disabled="!activeTab || activeTab.session.temporary || closingTabIds.has(activeTab.id)" @click="activeTab && cloneSession(activeTab.session)">克隆会话</el-dropdown-item>
           <el-dropdown-item :disabled="!activeTab || closingTabIds.has(activeTab.id)" divided @click="terminateActiveSession">结束会话</el-dropdown-item>
         </el-dropdown-menu></template>
       </el-dropdown>
@@ -479,8 +479,8 @@ watch([showSftp, sftpWorkspaceId], () => {
           </el-dropdown-menu>
         </template>
       </el-dropdown>
-      <el-dropdown trigger="click" :disabled="!activeTab">
-        <el-button size="small" :disabled="!activeTab"><el-icon><VideoPlay /></el-icon>会话日志</el-button>
+      <el-dropdown trigger="click" :disabled="!activeTab || activeTab.session.temporary">
+        <el-button size="small" :disabled="!activeTab || activeTab.session.temporary"><el-icon><VideoPlay /></el-icon>会话日志</el-button>
         <template #dropdown>
           <el-dropdown-menu>
             <el-dropdown-item :disabled="activeTab?.session.manual_log_status !== 'STOPPED' && !['COMPLETE', 'INCOMPLETE'].includes(activeTab?.session.manual_log_status || '')" @click="startManualLog">开始记录</el-dropdown-item>
@@ -496,7 +496,7 @@ watch([showSftp, sftpWorkspaceId], () => {
       <el-button size="small" @click="showHistory">
         <el-icon><FullScreen /></el-icon>会话记录
       </el-button>
-      <el-button size="small" title="导出当前会话录制" :disabled="!activeTab" @click="activeTab && exportReplay('jsonl', activeTab.session)"><el-icon><Download /></el-icon>导出</el-button>
+      <el-button size="small" title="导出当前会话录制" :disabled="!activeTab || activeTab.session.temporary" @click="activeTab && exportReplay('jsonl', activeTab.session)"><el-icon><Download /></el-icon>导出</el-button>
       <el-button size="small" title="终端设置" @click="settingsVisible = true"><el-icon><Setting /></el-icon></el-button>
       <span class="console-toolbar__spacer" />
       <span class="console-toolbar__summary">{{ tabs.length }} 个标签 · {{ sessions.filter((item) => ['CONNECTED', 'RUNNING'].includes(item.state)).length }} 个活动会话</span>
@@ -748,9 +748,9 @@ watch([showSftp, sftpWorkspaceId], () => {
       v-if="terminalTabMenu && terminalMenuTab"
       :x="terminalTabMenu.x" :y="terminalTabMenu.y" label="终端标签操作" focus-on-open @dismiss="closeTerminalTabMenu"
     >
-      <button type="button" role="menuitem" @click="cloneSession(terminalMenuTab.session); closeTerminalTabMenu()">克隆会话</button>
+      <button type="button" role="menuitem" :disabled="terminalMenuTab.session.temporary" @click="cloneSession(terminalMenuTab.session); closeTerminalTabMenu()">克隆会话</button>
       <button type="button" role="menuitem" @click="renameSession(terminalMenuTab.session); closeTerminalTabMenu()">重命名</button>
-      <button type="button" role="menuitem" @click="saveConnectionTemplate(terminalMenuTab.session); closeTerminalTabMenu()">保存为连接模板</button>
+      <button type="button" role="menuitem" :disabled="terminalMenuTab.session.temporary" @click="saveConnectionTemplate(terminalMenuTab.session); closeTerminalTabMenu()">保存为连接模板</button>
       <button type="button" role="menuitem" :disabled="closingTabIds.has(terminalMenuTab.id)" @click="closeTab(terminalMenuTab.id); closeTerminalTabMenu()">关闭标签并结束会话</button>
       <button type="button" role="menuitem" @click="closeOtherTabs(terminalMenuTab.id); closeTerminalTabMenu()">关闭其他标签</button>
       <button type="button" role="menuitem" @click="closeAllTabs(); closeTerminalTabMenu()">关闭全部标签</button>
@@ -782,12 +782,12 @@ watch([showSftp, sftpWorkspaceId], () => {
         @click="openDeviceWeb(deviceWebUrl(assignedDevice(contextSession)?.primary_address)); hideContextMenu()">打开主地址网页</button>
       <button type="button" role="menuitem" v-if="assignedDevice(contextSession)?.backup_address !== assignedDevice(contextSession)?.primary_address && deviceWebUrl(assignedDevice(contextSession)?.backup_address)"
         @click="openDeviceWeb(deviceWebUrl(assignedDevice(contextSession)?.backup_address)); hideContextMenu()">打开备用地址网页</button>
-      <button type="button" role="menuitem" @click="showReplay(contextSession); hideContextMenu()">查看会话记录</button>
-      <button type="button" role="menuitem" @click="cloneSession(contextSession); hideContextMenu()">克隆会话</button>
+      <button v-if="!contextSession.temporary" type="button" role="menuitem" @click="showReplay(contextSession); hideContextMenu()">查看会话记录</button>
+      <button type="button" role="menuitem" :disabled="contextSession.temporary" @click="cloneSession(contextSession); hideContextMenu()">克隆会话</button>
       <button type="button" role="menuitem" @click="closeTab(contextSession.session_id); hideContextMenu()">关闭当前标签</button>
       <button type="button" role="menuitem" @click="closeOtherTabs(contextSession.session_id); hideContextMenu()">关闭其他标签</button>
       <button type="button" role="menuitem" @click="renameSession(contextSession); hideContextMenu()">重命名</button>
-      <button type="button" role="menuitem" @click="saveConnectionTemplate(contextSession); hideContextMenu()">保存为连接模板</button>
+      <button type="button" role="menuitem" :disabled="contextSession.temporary" @click="saveConnectionTemplate(contextSession); hideContextMenu()">保存为连接模板</button>
       <button type="button" role="menuitem"
         v-if="!['CLOSED', 'FAILED', 'CANCELLED'].includes(contextSession.state)"
         @click="openSession(contextSession); hideContextMenu()"

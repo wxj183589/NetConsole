@@ -61,7 +61,9 @@ export interface TerminalSession {
   error_message?: string
   command_count: number
   output_bytes: number
-  recording_status: 'RECORDING' | 'FINALIZING' | 'COMPRESSING' | 'COMPLETED' | 'COMPLETE' | 'FAILED' | 'INCOMPLETE'
+  temporary?: boolean
+  temporary_target_id?: string
+  recording_status: 'RECORDING' | 'FINALIZING' | 'COMPRESSING' | 'COMPLETED' | 'COMPLETE' | 'FAILED' | 'INCOMPLETE' | 'NOT_RECORDED'
   recording_sha256: string
   recording_dropped_events: number
   manual_log_status: 'STOPPED' | 'RECORDING' | 'PAUSED' | 'COMPLETE' | 'INCOMPLETE'
@@ -273,6 +275,18 @@ export function createTerminalSession(
   return apiRequest('/api/terminal/sessions', {
     method: 'POST',
     body: JSON.stringify({ device_uuid: deviceUuid, protocol, cols, rows, address_role: addressRole }),
+  })
+}
+
+export function createTemporaryFitApSession(
+  acId: string,
+  apId: string,
+  cols = 120,
+  rows = 32,
+): Promise<TerminalSessionConnection> {
+  return apiRequest('/api/terminal/sessions/fit-ap', {
+    method: 'POST',
+    body: JSON.stringify({ ac_id: acId, ap_id: apId, cols, rows }),
   })
 }
 

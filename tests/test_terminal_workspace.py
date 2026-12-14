@@ -99,6 +99,97 @@ def _manager_fixture(
     return TerminalSessionManager(paths), device, transport
 
 
+def test_temporary_fit_ap_session_uses_ap_ip_without_recording_or_inventory_write(
+    tmp_path: Path, monkeypatch
+) -> None:
+    manager, switch, transport = _manager_fixture(tmp_path, monkeypatch)
+    ap = Device(
+        device_uuid="ap-1",
+        name="AP-A",
+        primary_address="10.82.41.25",
+        telnet_enabled=1,
+        telnet_port=23,
+    )
+    target = ConnectionTarget(
+        protocol="telnet",
+        device_type="hp_comware_telnet",
+        host="10.82.41.25",
+        port=23,
+        username="",
+        password="",
+    )
+    try:
+        snapshot, _ticket = manager.create_temporary_fit_ap_session(
+            ap, target, temporary_target_id="ap-1"
+        )
+        session_id = str(snapshot["session_id"])
+        _wait_until(lambda: transport.connected_with is not None)
+
+        assert snapshot["temporary"] is True
+        assert snapshot["temporary_target_id"] == "ap-1"
+        assert snapshot["address"] == "10.82.41.25"
+        assert snapshot["address"] != "192.0.2.10"
+        assert manager.list_active() == []
+        assert manager.history() == []
+        assert not (manager.recording_root / session_id).exists()
+        assert DeviceRepository(Database(manager.paths.site_db_path("terminal-test"))).get_by_uuid("ap-1") is None
+
+        manager.close_session(session_id)
+        _wait_until(lambda: manager.get_runtime(session_id).snapshot.state == "CLOSED")
+        assert transport.closed is True
+    finally:
+        manager.close()
+
+
+def test_temporary_fit_ap_sessions_are_isolated_by_ap_target(
+    tmp_path: Path, monkeypatch
+) -> None:
+    manager, _switch, _transport = _manager_fixture(tmp_path, monkeypatch)
+    transports: list[_FakeTransport] = []
+
+    def create_transport(*_args, **_kwargs):
+        transport = _FakeTransport()
+        transports.append(transport)
+        return transport
+
+    monkeypatch.setattr(
+        "netconsole.services.terminal_workspace.create_terminal_transport",
+        create_transport,
+    )
+    try:
+        sessions = []
+        for ap_id, address in (("ap-a", "10.82.41.25"), ("ap-b", "10.82.41.26")):
+            device = Device(device_uuid=ap_id, name=ap_id, primary_address=address)
+            target = ConnectionTarget(
+                protocol="telnet",
+                device_type="hp_comware_telnet",
+                host=address,
+                port=23,
+                username="",
+                password="",
+            )
+            snapshot, _ticket = manager.create_temporary_fit_ap_session(
+                device, target, temporary_target_id=ap_id
+            )
+            sessions.append(str(snapshot["session_id"]))
+
+        _wait_until(lambda: len(transports) == 2 and all(item.connected_with for item in transports))
+        assert [manager.get_runtime(session).target.host for session in sessions] == [
+            "10.82.41.25",
+            "10.82.41.26",
+        ]
+
+        manager.close_session(sessions[0])
+        _wait_until(lambda: manager.get_runtime(sessions[0]).snapshot.state == "CLOSED")
+        assert transports[0].closed is True
+        assert transports[1].closed is False
+        manager.close()
+        _wait_until(lambda: manager.get_runtime(sessions[1]).snapshot.state == "CLOSED")
+        assert transports[1].closed is True
+    finally:
+        manager.close()
+
+
 def test_explicit_backup_address_creates_an_independent_session(tmp_path, monkeypatch) -> None:
     manager, device, transport = _manager_fixture(tmp_path, monkeypatch)
     from netconsole.services import terminal_workspace

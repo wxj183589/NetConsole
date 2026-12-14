@@ -19,7 +19,7 @@ from netconsole.models.device import Device
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.adapters.trackside_switch import resolve_trackside_switch_adapter
 from netconsole.parsers.h3c.ac.state_mapper import classify_fit_ap_state
-from netconsole.models.device_address import normalize_ip_address
+from netconsole.models.device_address import InvalidDeviceAddressError, normalize_ip_address
 from netconsole.services.netmiko_connection import connection_targets
 from netconsole.services.device_scope import filter_current_debug_devices
 from netconsole.services.ap_identity.normalizers import normalize_mac_key
@@ -336,7 +336,11 @@ class TracksideApBusinessQueryService:
         ap_id = str(row.get("ap_uuid") or "").strip()
         if not ac_id or not ap_id:
             return "", "", False, "未关联到 FIT-AP 资源"
-        if not normalize_ip_address(row.get("ap_ip")):
+        try:
+            address = normalize_ip_address(row.get("ap_ip"))
+        except InvalidDeviceAddressError:
+            return ac_id, ap_id, False, "当前 AP 的 IP 地址无效，无法打开外部终端"
+        if not address:
             return ac_id, ap_id, False, "当前 AP 没有 IP，无法打开外部终端"
         status = classify_fit_ap_state(
             row.get("ap_state"),

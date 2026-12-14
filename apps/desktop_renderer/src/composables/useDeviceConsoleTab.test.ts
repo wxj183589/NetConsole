@@ -53,4 +53,25 @@ describe('useDeviceConsoleTab', () => {
     expect(Object.fromEntries(parsed.searchParams)).toEqual({ site_id: 'site-a' })
     expect(updateTabTitle).toHaveBeenCalledWith('控制台', 'console-tab')
   })
+
+  it('passes FIT-AP identity and marks the route as temporary', async () => {
+    const { openDeviceConsoleTab } = useDeviceConsoleTab()
+    await openDeviceConsoleTab({
+      deviceUuid: 'terminal-fit-ap-ap-1',
+      deviceName: 'AP-A',
+      primaryAddress: '10.82.41.25',
+      temporaryFitAp: { acDeviceUuid: 'ac-1', apUuid: 'ap-1' },
+    })
+
+    const parsed = new URL(String(openOrActivateRoute.mock.calls[0][0]), 'http://netconsole.local')
+    expect(Object.fromEntries(parsed.searchParams)).toEqual({
+      site_id: 'site-a',
+      device_uuid: 'terminal-fit-ap-ap-1',
+      device_name: 'AP-A',
+      primary_address: '10.82.41.25',
+      temporary_fit_ap: '1',
+      fit_ap_ac_id: 'ac-1',
+      fit_ap_id: 'ap-1',
+    })
+  })
 })

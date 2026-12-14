@@ -5,6 +5,7 @@ import { listDevices } from '../../api/deviceManagement'
 import {
   closeTerminalSession,
   cloneTerminalSession,
+  createTemporaryFitApSession,
   renameTerminalSession,
   deleteTerminalRecording,
   connectTerminalProfile,
@@ -284,7 +285,9 @@ export function useConsoleWorkspace() {
       selectTab(created.session.session_id)
       return
     }
-    if (!sessions.value.some(item => item.session_id === created.session.session_id)) sessions.value.push(created.session)
+    if (!created.session.temporary && !sessions.value.some(item => item.session_id === created.session.session_id)) {
+      sessions.value.push(created.session)
+    }
     const tab: TerminalTab = {
       id: created.session.session_id,
       session: created.session,
@@ -310,6 +313,26 @@ export function useConsoleWorkspace() {
       ElMessage.error(error instanceof Error ? error.message : '终端会话创建失败')
     } finally {
       openingDeviceUuid.value = ''
+    }
+  }
+
+  async function openTemporaryFitAp(apId: string, acId: string): Promise<void> {
+    const targetId = String(apId || '').trim()
+    const controllerId = String(acId || '').trim()
+    if (!targetId || !controllerId) return
+    const existing = tabs.value.find(tab => (
+      tab.session.temporary === true
+      && tab.session.temporary_target_id === targetId
+      && !endedStates.includes(tab.session.state)
+    ))
+    if (existing) {
+      selectTab(existing.id)
+      return
+    }
+    try {
+      addTerminalTab(await createTemporaryFitApSession(controllerId, targetId))
+    } catch (error) {
+      ElMessage.error(error instanceof Error ? error.message : 'FIT-AP 临时终端创建失败')
     }
   }
 
@@ -1064,7 +1087,8 @@ export function useConsoleWorkspace() {
   }
 
   function recordingText(session: TerminalSession): string {
-    return ({ RECORDING: '录制中', FINALIZING: '整理中', COMPRESSING: '压缩中', COMPLETED: '录制完成', COMPLETE: '历史录制', FAILED: '录制失败', INCOMPLETE: '录制中断' })[session.recording_status] || session.recording_status
+    if (session.temporary) return '临时会话（不保存）'
+    return ({ RECORDING: '录制中', FINALIZING: '整理中', COMPRESSING: '压缩中', COMPLETED: '录制完成', COMPLETE: '历史录制', FAILED: '录制失败', INCOMPLETE: '录制中断', NOT_RECORDED: '不保存' })[session.recording_status] || session.recording_status
   }
 
   onMounted(async () => {
@@ -1079,7 +1103,12 @@ export function useConsoleWorkspace() {
       } catch (error) { ElMessage.error(String(error)) }
     }
     const requestedDeviceUuid = String(router.currentRoute.value.query.device_uuid || '').trim()
-    if (requestedDeviceUuid) {
+    const temporaryFitAp = String(router.currentRoute.value.query.temporary_fit_ap || '') === '1'
+    const requestedFitApId = String(router.currentRoute.value.query.fit_ap_id || '').trim()
+    const requestedAcId = String(router.currentRoute.value.query.fit_ap_ac_id || '').trim()
+    if (temporaryFitAp && requestedFitApId && requestedAcId) {
+      await openTemporaryFitAp(requestedFitApId, requestedAcId)
+    } else if (requestedDeviceUuid) {
       await openRequestedDevice(requestedDeviceUuid, String(router.currentRoute.value.query.site_id || ''))
     }
     if (!disposed) activityTimer = setInterval(() => void refreshActiveSessions(), 3000)
@@ -1090,9 +1119,19 @@ export function useConsoleWorkspace() {
     if (activityTimer) clearInterval(activityTimer)
     stopDividerDrag?.()
   })
-  watch(() => [router.currentRoute.value.query.site_id, router.currentRoute.value.query.device_uuid] as const, async ([siteId, deviceUuid]) => {
+  watch(() => [
+    router.currentRoute.value.query.site_id,
+    router.currentRoute.value.query.device_uuid,
+    router.currentRoute.value.query.temporary_fit_ap,
+    router.currentRoute.value.query.fit_ap_id,
+    router.currentRoute.value.query.fit_ap_ac_id,
+  ] as const, async ([siteId, deviceUuid, temporary, apId, acId]) => {
     if (router.currentRoute.value.name !== 'device-console' || !deviceUuid) return
-    await openRequestedDevice(String(deviceUuid), String(siteId || ''))
+    if (String(temporary || '') === '1' && apId && acId) {
+      await openTemporaryFitAp(String(apId), String(acId))
+    } else {
+      await openRequestedDevice(String(deviceUuid), String(siteId || ''))
+    }
   })
 
   return {
@@ -1155,6 +1194,7 @@ export function useConsoleWorkspace() {
     paneClass,
     setTerminalRef,
     openDevice,
+    openTemporaryFitAp,
     openRequestedDevice,
     openSerialTab,
     openDeviceExternalTerminal,

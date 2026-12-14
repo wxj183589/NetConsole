@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import queue
@@ -144,6 +145,8 @@ class TerminalSessionSnapshot:
     command_count: int = 0
     output_bytes: int = 0
     recording_status: str = "RECORDING"
+    temporary: bool = False
+    temporary_target_id: str = ""
     recording_sha256: str = ""
     recording_dropped_events: int = 0
     session_name: str = ""
@@ -386,6 +389,24 @@ class TerminalRecordingWriter:
             os.replace(temporary, self.metadata_path)
 
 
+class NullTerminalRecordingWriter:
+    """Runtime-only session recorder; temporary sessions never touch disk."""
+
+    dropped_events = 0
+    status = "NOT_RECORDED"
+
+    def append(self, _event_type: str, **_detail: Any) -> bool:
+        return True
+
+    def update_metadata(self, snapshot: TerminalSessionSnapshot) -> None:
+        snapshot.recording_status = self.status
+        snapshot.recording_dropped_events = 0
+
+    def close(self, snapshot: TerminalSessionSnapshot) -> None:
+        snapshot.recording_status = self.status
+        snapshot.recording_dropped_events = 0
+
+
 class TerminalManualLogWriter:
     """Independent bounded writer for a user-controlled session log."""
 
@@ -585,7 +606,7 @@ class _TerminalSession:
     snapshot: TerminalSessionSnapshot
     device: Device
     paths: PathResolver
-    recording: TerminalRecordingWriter
+    recording: TerminalRecordingWriter | NullTerminalRecordingWriter
     requested_protocol: str
     target: ConnectionTarget | None
     managed_device: bool
@@ -781,6 +802,37 @@ class TerminalSessionManager:
             encoding=str(connection["encoding"]),
         )
 
+    def create_temporary_fit_ap_session(
+        self,
+        device: Device,
+        target: ConnectionTarget,
+        *,
+        temporary_target_id: str,
+        cols: int = 120,
+        rows: int = 32,
+    ) -> tuple[dict[str, Any], TerminalTicket]:
+        address = str(target.host or "").strip()
+        if not address:
+            raise ValueError("FIT-AP 管理地址缺失")
+        try:
+            ipaddress.ip_address(address)
+        except ValueError as exc:
+            raise ValueError("FIT-AP 管理地址无效") from exc
+        target_id = str(temporary_target_id or "").strip()
+        if not target_id:
+            raise ValueError("FIT-AP 临时会话目标缺失")
+        return self._create_runtime(
+            device,
+            target,
+            requested_protocol=target.protocol.upper(),
+            cols=cols,
+            rows=rows,
+            managed_device=False,
+            encoding=str(self.settings.effective_settings()["encoding"]),
+            temporary=True,
+            temporary_target_id=target_id,
+        )
+
     def create_profile_session(
         self,
         profile_id: str,
@@ -847,6 +899,8 @@ class TerminalSessionManager:
         managed_device: bool,
         encoding: str,
         serial_options: SerialConnectionOptions | None = None,
+        temporary: bool = False,
+        temporary_target_id: str = "",
     ) -> tuple[dict[str, Any], TerminalTicket]:
         site_id = active_site_id(self.paths)
         site_name = SiteManager(self.paths).get_current_site()
@@ -887,6 +941,8 @@ class TerminalSessionManager:
                 username=target.username if target else "",
                 backup_address=backup_target.host if backup_target else "",
                 backup_port=backup_target.port if backup_target else 0,
+                temporary=temporary,
+                temporary_target_id=str(temporary_target_id or ""),
                 serial_port=serial_options.port if serial_options else "",
                 baud_rate=serial_options.baud_rate if serial_options else 0,
                 data_bits=serial_options.data_bits if serial_options else 0,
@@ -896,7 +952,11 @@ class TerminalSessionManager:
                 line_ending=serial_options.line_ending if serial_options else "",
                 session_name=f"{device.name or device.system_name or device.primary_address}-{len(same_device) + 1:02}",
             )
-            recording = TerminalRecordingWriter(self.recording_root, snapshot)
+            if temporary:
+                snapshot.recording_status = "NOT_RECORDED"
+                recording: TerminalRecordingWriter | NullTerminalRecordingWriter = NullTerminalRecordingWriter()
+            else:
+                recording = TerminalRecordingWriter(self.recording_root, snapshot)
             terminal_cols = self._clamp(cols, 20, 400)
             terminal_rows = self._clamp(rows, 5, 200)
             session = _TerminalSession(
@@ -938,6 +998,8 @@ class TerminalSessionManager:
             rows=previous.terminal_rows,
             managed_device=previous.managed_device,
             encoding=previous.snapshot.encoding,
+            temporary=previous.snapshot.temporary,
+            temporary_target_id=previous.snapshot.temporary_target_id,
         )
 
     def send_serial_bytes(self, session_id: str, data: bytes) -> None:
@@ -1130,6 +1192,8 @@ class TerminalSessionManager:
                 rows=previous.terminal_rows,
                 managed_device=previous.managed_device,
                 encoding=previous.snapshot.encoding,
+                temporary=previous.snapshot.temporary,
+                temporary_target_id=previous.snapshot.temporary_target_id,
             )
             previous.replacement_session_id = ticket.session_id
             return snapshot, ticket
@@ -1154,6 +1218,7 @@ class TerminalSessionManager:
                 item
                 for item in self._sessions.values()
                 if item.snapshot.state not in TERMINAL_FINAL_STATES
+                and not item.snapshot.temporary
             ]
         for session in sessions:
             self._refresh_automation_write_status(session)
@@ -1367,6 +1432,8 @@ class TerminalSessionManager:
         log_format: str = "txt",
     ) -> dict[str, Any]:
         session = self.get_runtime(session_id)
+        if session.snapshot.temporary:
+            raise ValueError("FIT-AP 临时会话不支持持久化会话日志")
         if session.snapshot.state not in {"CONNECTED", "RUNNING"}:
             raise ValueError("只有已连接会话可以开始会话日志")
         if session.manual_log is not None:
