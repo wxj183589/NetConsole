@@ -37,13 +37,18 @@ const engineering: RailDesignEngineeringPreview = {
 const propertiesText = () => document.querySelector('.preview-properties')?.textContent || ''
 
 describe('AP construction drawing preview', () => {
-  it('uses compact, collapsible controls for the organization station view', () => {
+  it('uses compact, collapsible controls for the organization station view', async () => {
     const wrapper = mount(Preview, { props: { data, engineering, organization: true, stationId: 'a' } })
 
     expect(wrapper.find('.organization-preview').exists()).toBe(true)
     expect(wrapper.get('.preview-filter-more').attributes('open')).toBeUndefined()
-    expect(wrapper.get('.preview-layers').attributes('open')).toBeUndefined()
-    expect(wrapper.findAll('.preview-layers label')).toHaveLength(16)
+    expect(wrapper.find('.preview-layer-control .preview-layers').exists()).toBe(false)
+    expect(wrapper.findAll('.preview-layer-control .preview-layers label')).toHaveLength(0)
+    await wrapper.get('.preview-layer-control button').trigger('click')
+    expect(wrapper.find('.preview-layer-control .preview-layers').exists()).toBe(true)
+    expect(wrapper.findAll('.preview-layer-control .preview-layers label')).toHaveLength(16)
+    await wrapper.get('.preview-layer-control button').trigger('click')
+    expect(wrapper.find('.preview-layer-control .preview-layers').exists()).toBe(false)
     wrapper.unmount()
   })
 

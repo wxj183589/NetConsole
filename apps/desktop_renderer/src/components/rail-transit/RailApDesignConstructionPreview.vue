@@ -35,6 +35,7 @@ const layers = reactive({
   environment: true, stabling: true, turnback: false, auxiliary: false, access: false, spacing: false,
   labels: true, mileage: true, ownership: true, intervals: true,
 })
+const layersOpen = ref(false)
 const filters = reactive({ station: '', interval: '', direction: '', type: '', region: '' })
 const zoom = ref(1)
 const viewport = ref<HTMLElement>()
@@ -470,10 +471,17 @@ watch(() => props.data, next => {
       <button type="button" @click="clearFilters">{{ label('清空筛选') }}</button>
     </div>
     <div class="preview-workspace">
-        <details class="preview-layers" :open="!organization">
-          <summary>图层</summary>
+      <div v-if="organization" class="preview-layer-control">
+        <button type="button" :aria-expanded="layersOpen" @click="layersOpen = !layersOpen">图层</button>
+        <div v-if="layersOpen" class="preview-layers preview-layers-float">
+          <strong>图层</strong>
+          <label v-for="[key, name] in layerList" :key="key"><input v-model="layers[key]" type="checkbox">{{ label(name) }}</label>
+        </div>
+      </div>
+      <details v-else class="preview-layers" :open="!organization">
+        <summary>图层</summary>
         <label v-for="[key, name] in layerList" :key="key"><input v-model="layers[key]" type="checkbox">{{ label(name) }}</label>
-        </details>
+      </details>
       <main class="preview-body">
         <template v-if="displayMode === 'summary'">
           <RailApDesignEngineeringSummary v-if="summary" :summary="summary" @drill="openDrilldown" @manual="openRegion" />
@@ -645,18 +653,13 @@ h3, h4 { font-size: 13px; }
 .organization-preview .preview-filters label { font-size: 11px; }
 .preview-filter-more { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .organization-preview .preview-filter-more summary { cursor: pointer; color: var(--nc-text-secondary); font-size: 11px; }
-.organization-preview .preview-workspace { grid-template-columns: 92px minmax(0, 1fr); gap: 6px; }
-.organization-preview .preview-workspace:has(.preview-layers[open]) { grid-template-columns: 128px minmax(0, 1fr); }
+.organization-preview .preview-workspace { position: relative; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .organization-preview .preview-layers { gap: 4px; padding: 6px; }
-.organization-preview .preview-body { gap: 4px; overflow: hidden; }
+.organization-preview .preview-body { gap: 4px; }
 .organization-preview .preview-viewport { gap: 8px; }
 .organization-preview .preview-viewport.station-focus { gap: 12px; }
-.organization-preview :deep(.cad-fit-height) { height: clamp(420px, calc(100dvh - 360px), 815px); }
-@media (max-width: 1350px) {
-  .organization-preview .preview-workspace { grid-template-columns: 80px minmax(0, 1fr); }
-  .organization-preview .preview-workspace:has(.preview-layers[open]) { grid-template-columns: 112px minmax(0, 1fr); }
-}
-@media (max-height: 840px) {
-  .organization-preview :deep(.cad-fit-height) { height: clamp(360px, calc(100dvh - 330px), 600px); }
-}
+.organization-preview .preview-layer-control { position: absolute; z-index: 2; top: 6px; left: 6px; }
+.organization-preview .preview-layer-control > button { box-shadow: 0 2px 8px rgb(0 0 0 / 18%); }
+.organization-preview .preview-layers-float { position: absolute; top: calc(100% + 4px); left: 0; width: min(220px, 38vw); max-height: min(60vh, 520px); box-sizing: border-box; box-shadow: 0 6px 18px rgb(0 0 0 / 22%); }
+.organization-preview :deep(.cad-drawing), .organization-preview :deep(.cad-fit-height) { height: 100%; min-height: 0; max-height: none; }
 </style>
