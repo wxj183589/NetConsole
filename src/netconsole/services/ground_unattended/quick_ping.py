@@ -26,7 +26,9 @@ from typing import Any, Callable, Iterator
 
 from netconsole.core.ping.fping_v5_models import FpingV5Sample
 from netconsole.core.ping.fping_v5_runner import run_fping_v5_json
+from netconsole.core.paths import PathResolver
 from netconsole.core.startup_detailed_profile import startup_profile
+from netconsole.core.tool_path_resolver import resolve_network_tool
 from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository
 from netconsole.services.ground_unattended.quick_ping_ownership import matching_process, orphan_fping_children, process_identity
 from netconsole.services.ground_unattended.ping_loss import (
@@ -295,6 +297,7 @@ class QuickPingRun:
     _active_segment_paths: dict[str, str] = field(default_factory=dict, repr=False)
     _loss_trackers: dict[str, PingLossTracker] = field(default_factory=dict, repr=False)
     _pending_loss_events: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    _fping_path: Path | None = field(default=None, repr=False)
 
     def as_dict(self) -> dict[str, Any]:
         with self._lock:
@@ -340,6 +343,7 @@ class QuickPingService:
         site_id: str,
         output_root: Path,
         runner: Callable[..., Iterator[FpingV5Sample]] = run_fping_v5_json,
+        paths: PathResolver | None = None,
         max_active_runs: int = 4,
         repository: GroundUnattendedRepository | None = None,
         persist_interval_seconds: float = 1.0,
@@ -351,6 +355,7 @@ class QuickPingService:
         self.site_id = site_id
         self.output_root = Path(output_root)
         self.runner = runner
+        self.paths = paths
         self.max_active_runs = int(max_active_runs)
         self.repository = repository
         self.persist_interval_seconds = max(0.25, float(persist_interval_seconds))
@@ -399,6 +404,16 @@ class QuickPingService:
             datetime.strptime(date_value, "%Y-%m-%d")
         except ValueError as exc:
             raise QuickPingError("QUICK_PING_RUN_DATE_INVALID", "run_date 必须为 YYYY-MM-DD") from exc
+        fping_path: Path | None = None
+        if self.runner is run_fping_v5_json and self.paths is not None:
+            resolution = resolve_network_tool("fping", self.paths)
+            if resolution.effective_path is None:
+                raise QuickPingError(
+                    "QUICK_PING_TOOL_UNAVAILABLE",
+                    f"快速 Ping 内置 fping 不可用：{resolution.validation_message}",
+                    status_code=503,
+                )
+            fping_path = resolution.effective_path
         with self._lock:
             self._recover_reservations()
             for cached_id in list(self._runs):
@@ -415,6 +430,7 @@ class QuickPingService:
                 run_date=date_value,
                 targets=tuple(normalized),
                 config=config,
+                _fping_path=fping_path,
                 started_at=_now(),
                 target_stats={target.target_ip: QuickPingStats() for target in normalized},
                 target_runtime={target.target_ip: {"state": "QUEUED", "started_at": "", "ended_at": "", "error": ""} for target in normalized},
@@ -856,6 +872,8 @@ class QuickPingService:
         try:
             kwargs: dict[str, Any] = dict(target=ip, targets=[ip], period_ms=run.config.interval_ms, timeout_ms=run.config.timeout_ms, packet_size=run.config.packet_size,
                                           interval_ms=max(1, (run.config.timeout_ms + run.config.max_in_flight - 1) // run.config.max_in_flight), count_json=None, stop_event=run._target_stops[ip])
+            if self.runner is run_fping_v5_json and run._fping_path is not None:
+                kwargs["fping_path"] = run._fping_path
             if self.runner is run_fping_v5_json:
                 def observe(process: Any) -> None:
                     identity = process_identity(process.pid)

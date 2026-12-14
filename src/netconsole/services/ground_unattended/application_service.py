@@ -253,6 +253,7 @@ class GroundUnattendedApplicationService:
             site_id=site_id,
             output_root=paths.ground_unattended_root(site_id),
             repository=repository,
+            paths=paths,
         )
         self.base_query = base_query
         self.desktop_action_service = desktop_action_service

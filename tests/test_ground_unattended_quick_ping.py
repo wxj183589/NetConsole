@@ -8,10 +8,13 @@ import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from netconsole.core.paths import PathResolver
 from netconsole.core.ping.fping_v5_models import FpingV5Sample
+import netconsole.services.ground_unattended.quick_ping as quick_ping_module
 from netconsole.services.ground_unattended.quick_ping import (
     QuickPingConfig,
     QuickPingError,
@@ -78,6 +81,73 @@ def test_quick_ping_defaults_and_input_validation() -> None:
         QuickPingTarget(target_ip="not-an-ip", mr_id="mr-1")
     with pytest.raises(QuickPingError, match="MR UUID"):
         QuickPingTarget(target_ip="192.0.2.1")
+
+
+def test_quick_ping_resolves_packaged_tool_from_injected_application_root(tmp_path: Path, monkeypatch) -> None:
+    app_root = tmp_path / "portable-app"
+    fping = app_root / "tools" / "windows-x64" / "fping" / "fping.exe"
+    fping.parent.mkdir(parents=True)
+    fping.write_text("fake", encoding="utf-8")
+    (fping.parent / "cygwin1.dll").write_text("fake", encoding="utf-8")
+    paths = PathResolver(app_root=app_root, data_root=tmp_path / "data")
+    observed: dict[str, object] = {}
+
+    def packaged_runner(**kwargs):
+        observed.update(kwargs)
+        yield _sample("192.0.2.10", ok=True, rtt=1, seq=1)
+
+    monkeypatch.setattr(quick_ping_module, "run_fping_v5_json", packaged_runner)
+    service = QuickPingService(
+        site_id="demo",
+        output_root=tmp_path / "output",
+        paths=paths,
+        runner=packaged_runner,
+    )
+    try:
+        run = _wait_for(service, service.start(targets=[_target()]), {"COMPLETED"})
+        assert run.state == "COMPLETED"
+        assert observed["fping_path"] == fping.resolve()
+    finally:
+        service.close()
+
+
+def test_quick_ping_keeps_packaged_tool_path_per_concurrent_run(tmp_path: Path, monkeypatch) -> None:
+    first_path = tmp_path / "中文 应用" / ("long-" + "x" * 80) / "fping.exe"
+    second_path = tmp_path / "portable copy" / "fping.exe"
+    resolutions = iter([
+        SimpleNamespace(effective_path=first_path, validation_message=""),
+        SimpleNamespace(effective_path=second_path, validation_message=""),
+    ])
+    monkeypatch.setattr(quick_ping_module, "resolve_network_tool", lambda *_args, **_kwargs: next(resolutions))
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[dict[str, object]] = []
+
+    def packaged_runner(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 2:
+            entered.set()
+        assert release.wait(2)
+        return iter([_sample(kwargs["target"], ok=True, rtt=1, seq=1)])
+
+    monkeypatch.setattr(quick_ping_module, "run_fping_v5_json", packaged_runner)
+    service = QuickPingService(
+        site_id="demo",
+        output_root=tmp_path / "output",
+        runner=packaged_runner,
+        paths=PathResolver(app_root=tmp_path / "应用目录", data_root=tmp_path / "数据目录"),
+        max_active_runs=2,
+    )
+    try:
+        first_id = service.start(targets=[_target("192.0.2.10")])
+        second_id = service.start(targets=[_target("192.0.2.11", mr_id="mr-2")])
+        assert entered.wait(2)
+        release.set()
+        assert _wait_for(service, first_id, {"COMPLETED"}).state == "COMPLETED"
+        assert _wait_for(service, second_id, {"COMPLETED"}).state == "COMPLETED"
+        assert {call["fping_path"] for call in calls} == {first_path, second_path}
+    finally:
+        service.close()
 
 
 def test_duplicate_active_task_is_rejected_and_unexpected_sample_is_not_attributed(tmp_path: Path) -> None:
