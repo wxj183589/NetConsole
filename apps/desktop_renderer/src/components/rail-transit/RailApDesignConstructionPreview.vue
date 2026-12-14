@@ -457,19 +457,23 @@ watch(() => props.data, next => {
         <option value="">{{ label('全部') }}</option><option value="up">{{ label('上行') }}</option><option value="down">{{ label('下行') }}</option>
         <option value="not_applicable">{{ label('不适用') }}</option>
       </select></label>
-      <label>{{ label('线路类型') }} <select v-model="filters.type">
-        <option value="">{{ label('全部') }}</option><option value="mainline">{{ label('正线 AP 布点') }}</option>
-        <option v-for="[key, title] in layerList.slice(7, 11)" :key="key" :value="key">{{ label(title) }}</option>
-      </select></label>
-      <label>{{ label('区域') }} <select v-model="filters.region" @change="filters.region ? openRegion(filters.region) : emit('scope', { kind: 'all' })">
-        <option value="">{{ label('全部') }}</option><option v-for="region in regionById.values()" :key="region.id" :value="region.id">{{ region.name }}</option>
-      </select></label>
+      <details class="preview-filter-more" :open="!organization">
+        <summary v-if="organization">更多筛选</summary>
+        <label>{{ label('线路类型') }} <select v-model="filters.type">
+          <option value="">{{ label('全部') }}</option><option value="mainline">{{ label('正线 AP 布点') }}</option>
+          <option v-for="[key, title] in layerList.slice(7, 11)" :key="key" :value="key">{{ label(title) }}</option>
+        </select></label>
+        <label>{{ label('区域') }} <select v-model="filters.region" @change="filters.region ? openRegion(filters.region) : emit('scope', { kind: 'all' })">
+          <option value="">{{ label('全部') }}</option><option v-for="region in regionById.values()" :key="region.id" :value="region.id">{{ region.name }}</option>
+        </select></label>
+      </details>
       <button type="button" @click="clearFilters">{{ label('清空筛选') }}</button>
     </div>
     <div class="preview-workspace">
-      <nav class="preview-layers" :aria-label="label('图层')">
+        <details class="preview-layers" :open="!organization">
+          <summary>图层</summary>
         <label v-for="[key, name] in layerList" :key="key"><input v-model="layers[key]" type="checkbox">{{ label(name) }}</label>
-      </nav>
+        </details>
       <main class="preview-body">
         <template v-if="displayMode === 'summary'">
           <RailApDesignEngineeringSummary v-if="summary" :summary="summary" @drill="openDrilldown" @manual="openRegion" />
@@ -610,6 +614,7 @@ button, select { cursor: pointer; }
 button[aria-pressed='true'] { color: var(--el-color-primary); border-color: var(--el-color-primary); }
 .preview-workspace { display: grid; grid-template-columns: 113px minmax(0, 1fr); gap: 8px; flex: 1; min-height: 0; }
 .preview-layers, .preview-properties { display: grid; align-content: start; gap: 6px; overflow: auto; min-height: 0; border: 1px solid var(--nc-border); padding: 8px; border-radius: 5px; background: var(--nc-bg-panel); }
+.preview-layers summary { cursor: pointer; font-size: 12px; font-weight: 650; }
 .preview-properties { width: 100%; box-sizing: border-box; }
 h3, h4, p, dl, dd { margin: 0; }
 h3, h4 { font-size: 13px; }
@@ -633,5 +638,25 @@ h3, h4 { font-size: 13px; }
 .preview-facilities { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 @media (max-width: 1100px) {
   .preview-workspace { grid-template-columns: 95px minmax(0, 1fr); position: relative; }
+}
+
+.organization-preview { gap: 4px; }
+.organization-preview .preview-filters { gap: 4px 8px; padding: 3px 6px; border: 1px solid var(--nc-border); border-radius: 5px; background: var(--nc-bg-panel); }
+.organization-preview .preview-filters label { font-size: 11px; }
+.preview-filter-more { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.organization-preview .preview-filter-more summary { cursor: pointer; color: var(--nc-text-secondary); font-size: 11px; }
+.organization-preview .preview-workspace { grid-template-columns: 92px minmax(0, 1fr); gap: 6px; }
+.organization-preview .preview-workspace:has(.preview-layers[open]) { grid-template-columns: 128px minmax(0, 1fr); }
+.organization-preview .preview-layers { gap: 4px; padding: 6px; }
+.organization-preview .preview-body { gap: 4px; overflow: hidden; }
+.organization-preview .preview-viewport { gap: 8px; }
+.organization-preview .preview-viewport.station-focus { gap: 12px; }
+.organization-preview :deep(.cad-fit-height) { height: clamp(420px, calc(100dvh - 360px), 815px); }
+@media (max-width: 1350px) {
+  .organization-preview .preview-workspace { grid-template-columns: 80px minmax(0, 1fr); }
+  .organization-preview .preview-workspace:has(.preview-layers[open]) { grid-template-columns: 112px minmax(0, 1fr); }
+}
+@media (max-height: 840px) {
+  .organization-preview :deep(.cad-fit-height) { height: clamp(360px, calc(100dvh - 330px), 600px); }
 }
 </style>

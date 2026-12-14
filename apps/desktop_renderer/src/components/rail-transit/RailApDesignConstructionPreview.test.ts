@@ -37,6 +37,16 @@ const engineering: RailDesignEngineeringPreview = {
 const propertiesText = () => document.querySelector('.preview-properties')?.textContent || ''
 
 describe('AP construction drawing preview', () => {
+  it('uses compact, collapsible controls for the organization station view', () => {
+    const wrapper = mount(Preview, { props: { data, engineering, organization: true, stationId: 'a' } })
+
+    expect(wrapper.find('.organization-preview').exists()).toBe(true)
+    expect(wrapper.get('.preview-filter-more').attributes('open')).toBeUndefined()
+    expect(wrapper.get('.preview-layers').attributes('open')).toBeUndefined()
+    expect(wrapper.findAll('.preview-layers label')).toHaveLength(16)
+    wrapper.unmount()
+  })
+
   it('pans after a threshold without selecting text or activating an AP on release', async () => {
     const wrapper = mount(Preview, { props: { data, engineering } })
     const viewport = wrapper.get('.preview-viewport')

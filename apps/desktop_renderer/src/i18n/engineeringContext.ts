@@ -17,7 +17,6 @@ export const engineeringContextEn: Record<string, string> = {
   'engineering.location': 'Installation location',
   'engineering.service': 'Engineering service stations',
   'engineering.asset': 'Device asset',
-  'engineering.wireless': 'Wireless dashboard',
   'engineering.context': 'Engineering context',
   'engineering.station': 'Station',
   'engineering.scope': 'Engineering scope',
