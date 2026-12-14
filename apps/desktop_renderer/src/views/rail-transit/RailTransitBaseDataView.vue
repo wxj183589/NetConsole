@@ -30,7 +30,7 @@ import {
   sortTracksideAps,
   sortTracksideApPlanRows,
 } from '../../components/rail-transit/base-data/tracksideApPlanDraft'
-import { useRailTransitBaseDataStore } from '../../stores/railTransitBaseData'
+import { isBaseDataRefreshAbort, useRailTransitBaseDataStore } from '../../stores/railTransitBaseData'
 import { useTaskStore } from '../../stores/tasks'
 import { BEFORE_SITE_SWITCH_EVENT } from '../../workspace/site-switch'
 import type {
@@ -714,6 +714,7 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
+  store.cancelRefreshes()
   window.removeEventListener('beforeunload', beforeUnload)
   window.removeEventListener(BEFORE_SITE_SWITCH_EVENT, handleBeforeSiteSwitch)
 })
@@ -734,14 +735,21 @@ function handleBeforeSiteSwitch(event: Event): void {
     ElMessage.warning('基础资料正在保存，完成后才能切换局点')
     return
   }
-  if (!anyDirty.value) return
+  if (!anyDirty.value) {
+    store.cancelRefreshes()
+    return
+  }
   const waitUntil = (event as CustomEvent<{ waitUntil?: (promise: Promise<boolean>) => void }>).detail?.waitUntil
   if (waitUntil) {
-    waitUntil(resolveDirtyBeforeLeaving())
+    waitUntil(resolveDirtyBeforeLeaving().then((accepted) => {
+      if (accepted) store.cancelRefreshes()
+      return accepted
+    }))
     return
   }
   if (window.confirm('当前基础资料存在未保存修改，切换局点将放弃全部草稿。是否继续？')) {
     for (const scope of editableSubPages) discardChanges(scope)
+    store.cancelRefreshes()
   } else event.preventDefault()
 }
 
@@ -751,12 +759,11 @@ async function initializeEditing(): Promise<void> {
     for (const scope of editableSubPages) {
       resetDraftContext(scope, session.can_write, session.write_denial_reason)
     }
-    await refreshActiveTabData()
   } catch (cause) {
+    if (isBaseDataRefreshAbort(cause)) return
     for (const scope of editableSubPages) {
       resetDraftContext(scope, false, '无法建立可靠服务器快照')
     }
-    await refreshActiveTabData()
     ElMessage.error(message(cause, '基础资料编辑会话加载失败'))
   }
 }
@@ -828,6 +835,7 @@ async function ensureDraftSession(scope: EditableSubPage): Promise<void> {
       if (!snapshot.base_revision) throw new Error('编辑快照缺少 base_revision')
       establishDraftSession(scope, snapshot)
     } catch (cause) {
+      if (isBaseDataRefreshAbort(cause)) return
       resetDraftContext(scope, false, '无法建立可靠服务器快照')
       ElMessage.error(message(cause, '基础资料草稿加载失败'))
     } finally {
@@ -905,7 +913,9 @@ async function refreshPage(scope: EditableSubPage = activeEditScope.value!): Pro
     await refreshScopeData(scope)
     const session = await store.refreshEditSession()
     resetDraftContext(scope, session.can_write, session.write_denial_reason)
-  } catch (cause) { ElMessage.error(message(cause, '基础资料刷新失败')) }
+  } catch (cause) {
+    if (!isBaseDataRefreshAbort(cause)) ElMessage.error(message(cause, '基础资料刷新失败'))
+  }
 }
 
 async function openClearAllDialog(): Promise<void> {

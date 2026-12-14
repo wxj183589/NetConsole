@@ -212,8 +212,8 @@ export function recoverTracksideApTasks(): Promise<TracksideApTask[]> {
   return apiRequest(`${root}/tasks/recover`, { method: 'POST' })
 }
 
-export function getTracksideApPlan(): Promise<TracksideApPlan> {
-  return apiRequest(`${root}/plan`)
+export function getTracksideApPlan(signal?: AbortSignal): Promise<TracksideApPlan> {
+  return apiRequest(`${root}/plan`, signal ? { signal } : undefined)
 }
 
 export function getTracksideApOnlineStatus(): Promise<TracksideApOnlineStatus> {

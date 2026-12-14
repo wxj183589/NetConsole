@@ -806,7 +806,7 @@ describe('轨道交通基础资料编辑闭环', () => {
 
     expect(wrapper.get('[data-table-id="rail-base-stations"]').find('input, select').exists()).toBe(true)
     expect(wrapper.get('[data-table-id="rail-base-sections"]').find('input, select').exists()).toBe(true)
-    expect(mocks.editSnapshot).toHaveBeenCalledWith('stations')
+    expect(mocks.editSnapshot).toHaveBeenCalledWith('stations', expect.any(AbortSignal))
     expect(stations.findAll('button').some((item) => item.text().trim() === '放弃修改')).toBe(true)
     wrapper.unmount()
   })
@@ -819,7 +819,7 @@ describe('轨道交通基础资料编辑闭环', () => {
 
     await wrapper.vm.$router.replace({ query: { tab: 'trackside-ap' } })
     await flushPromises()
-    expect(mocks.editSnapshot).toHaveBeenCalledWith('stations')
+    expect(mocks.editSnapshot).toHaveBeenCalledWith('stations', expect.any(AbortSignal))
     expect(mocks.editSnapshot).not.toHaveBeenCalledWith('trackside_ap')
     expect(wrapper.get('[data-table-id="rail-base-trackside-aps"]').find('input, select').exists()).toBe(false)
     expect(wrapper.find('[name="trackside-ap"]').text()).toContain('解锁当前子页')
@@ -846,7 +846,7 @@ describe('轨道交通基础资料编辑闭环', () => {
     await planning.findAll('button').find((item) => item.text().trim() === '解锁当前子页')!.trigger('click')
     await flushPromises()
     expect(wrapper.findComponent(PlanningStub).props('editing')).toBe(true)
-    expect(mocks.editSnapshot).toHaveBeenCalledWith('trackside_ap_planning')
+    expect(mocks.editSnapshot).toHaveBeenCalledWith('trackside_ap_planning', expect.any(AbortSignal))
 
     await wrapper.vm.$router.replace({ query: { tab: 'trains' } })
     await flushPromises()

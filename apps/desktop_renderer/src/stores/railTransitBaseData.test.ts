@@ -61,6 +61,12 @@ vi.mock('../api/tracksideApBusiness', () => ({
 
 const emptyPage = { items: [], total: 0, page: 1, page_size: 50 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((nextResolve) => { resolve = nextResolve })
+  return { promise, resolve }
+}
+
 describe('Rail Transit base data polling store', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
@@ -412,6 +418,80 @@ describe('Rail Transit base data polling store', () => {
     await Promise.all([firstRuntime, secondRuntime])
     expect(runtimeFinished).toBe(true)
     expect(listTrains).toHaveBeenCalledOnce()
+  })
+
+  it('dedupes the same source while allowing different sources to run concurrently', async () => {
+    const stations = deferred<typeof emptyPage>()
+    const aps = deferred<typeof emptyPage>()
+    vi.mocked(listStations).mockImplementation((_values, _signal) => stations.promise)
+    vi.mocked(listTracksideAps).mockImplementation((_values, _signal) => aps.promise)
+    const store = useRailTransitBaseDataStore()
+
+    const firstStation = store.refreshStationBaseData()
+    const secondStation = store.refreshStationBaseData()
+    const apRefresh = store.refreshTracksideApBaseData()
+    await Promise.resolve()
+    expect(listStations).toHaveBeenCalledOnce()
+    expect(listTracksideAps).toHaveBeenCalledOnce()
+    stations.resolve(emptyPage)
+    aps.resolve(emptyPage)
+    await Promise.all([firstStation, secondStation, apRefresh])
+  })
+
+  it('aborts the old filtered request and only applies the newest response', async () => {
+    const requests: Array<{ signal: AbortSignal; resolve: (value: typeof emptyPage) => void }> = []
+    vi.mocked(listTracksideAps).mockImplementation((_values, signal) => {
+      const pending = deferred<typeof emptyPage>()
+      requests.push({ signal: signal!, resolve: pending.resolve })
+      return pending.promise
+    })
+    const store = useRailTransitBaseDataStore()
+    const oldRefresh = store.refreshTracksideApBaseData()
+    await Promise.resolve()
+    store.apFilters.query = '新筛选'
+    const newRefresh = store.refreshTracksideApBaseData()
+    await Promise.resolve()
+    expect(requests).toHaveLength(2)
+    expect(requests[0].signal.aborted).toBe(true)
+    requests[0].resolve({ ...emptyPage, items: [{ id: 'old' }], total: 1 } as never)
+    requests[1].resolve({ ...emptyPage, items: [{ id: 'new' }], total: 1 } as never)
+    await Promise.all([oldRefresh, newRefresh])
+    expect(store.aps).toEqual([{ id: 'new' }])
+  })
+
+  it('cancels page-exit/site-switch work without recording an error, then accepts a new generation', async () => {
+    const requests: Array<{ signal: AbortSignal; resolve: (value: typeof emptyPage) => void }> = []
+    vi.mocked(listStations).mockImplementation((_values, signal) => {
+      const pending = deferred<typeof emptyPage>()
+      requests.push({ signal: signal!, resolve: pending.resolve })
+      return pending.promise
+    })
+    const store = useRailTransitBaseDataStore()
+    const oldRefresh = store.refreshStationBaseData()
+    await Promise.resolve()
+    store.cancelRefreshes()
+    expect(requests[0].signal.aborted).toBe(true)
+    const newRefresh = store.refreshStationBaseData()
+    await Promise.resolve()
+    requests[0].resolve({ ...emptyPage, items: [{ id: 'old-site' }] } as never)
+    requests[1].resolve({ ...emptyPage, items: [{ id: 'new-site' }] } as never)
+    await Promise.all([oldRefresh, newRefresh])
+    expect(store.stations).toEqual([{ id: 'new-site' }])
+    expect(store.refreshErrors).toEqual([])
+    expect(store.error).toBe('')
+  })
+
+  it('retains good data after a real failure and retries the same source', async () => {
+    const good = { ...emptyPage, items: [{ id: 'good' }], total: 1 } as never
+    vi.mocked(listStations).mockResolvedValueOnce(good).mockRejectedValueOnce(new Error('temporary failure')).mockResolvedValueOnce({ ...emptyPage, items: [{ id: 'recovered' }], total: 1 } as never)
+    const store = useRailTransitBaseDataStore()
+    await store.refreshStationBaseData()
+    await store.refreshStationBaseData()
+    expect(store.stations).toEqual([{ id: 'good' }])
+    expect(store.refreshErrors.map((item) => item.key)).toContain('stations')
+    await store.refreshStationBaseData()
+    expect(store.stations).toEqual([{ id: 'recovered' }])
+    expect(store.refreshErrors.map((item) => item.key)).not.toContain('stations')
   })
 
   it('keeps base-data refresh manual and persistence unauthorized by default', async () => {

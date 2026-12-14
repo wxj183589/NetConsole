@@ -459,8 +459,8 @@ export function apiRequest<T>(path: string, options: ApiRequestOptions = {}): Pr
   return request
 }
 
-export function getHealth(): Promise<HealthResponse> {
-  return apiRequest<HealthResponse>('/api/health')
+export function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
+  return apiRequest<HealthResponse>('/api/health', signal ? { signal } : undefined)
 }
 
 export async function getRendererBuildMeta(): Promise<RendererBuildMeta> {

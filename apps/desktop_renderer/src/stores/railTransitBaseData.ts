@@ -74,6 +74,11 @@ type RefreshEndpointKey =
   | 'editSnapshot'
   | 'health'
 
+export function isBaseDataRefreshAbort(cause: unknown): boolean {
+  return (cause instanceof Error && cause.name === 'AbortError')
+    || (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'REQUEST_ABORTED')
+}
+
 export interface BaseDataRefreshError extends ApiErrorDetail {
   key: RefreshEndpointKey
   domain: RefreshDomain
@@ -171,71 +176,90 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
   const apFilters = reactive({ query: '', station: '', section: '', line_side: '', uplink_switch: '', uplink_port: '', build_phase: '', source_type: '', location_class: '', has_issue_values: [] as string[], page: 1, page_size: 50, sort_by: 'station_switch_port', sort_order: 'asc' })
   const mrFilters = reactive({ query: '', train: '', mr_roles: [] as string[], has_issue: undefined as boolean | undefined, page: 1, page_size: 50, sort_by: 'train_no', sort_order: 'asc' })
   const issueFilters = reactive({ query: '', blocking_values: [] as string[], needs_confirmation_values: [] as string[], page: 1, page_size: 50 })
-  let summaryRequest: Promise<void> | null = null
-  let runtimeRequest: Promise<void> | null = null
-  let staticRequest: Promise<void> | null = null
+  type DomainRequest = { key: string; promise: Promise<void> }
+  type EndpointRequest = { generation: number; id: number; queryKey: string; controller: AbortController; promise: Promise<boolean> }
+  let summaryRequest: DomainRequest | null = null
+  let runtimeRequest: DomainRequest | null = null
+  let staticRequest: DomainRequest | null = null
   let healthProbe: Promise<void> | null = null
+  let refreshGeneration = 0
+  let nextRequestId = 0
+  const endpointRequests = new Map<RefreshEndpointKey, EndpointRequest>()
 
   function refreshSummary(probeBackend = true): Promise<void> {
-    if (summaryRequest) return summaryRequest
-    summaryRequest = (async () => {
+    if (summaryRequest?.key === '') return summaryRequest.promise
+    const generation = refreshGeneration
+    const promise = (async () => {
       await refreshEndpoint('summary', getRailTransitSummary, (value) => { summary.value = value })
-      if (probeBackend) await evaluateBackendReachability()
-    })().finally(() => { summaryRequest = null })
-    return summaryRequest
+      if (probeBackend && generation === refreshGeneration) await evaluateBackendReachability()
+    })()
+    summaryRequest = { key: '', promise }
+    void promise.then(() => { if (summaryRequest?.promise === promise) summaryRequest = null }, () => { if (summaryRequest?.promise === promise) summaryRequest = null })
+    return promise
   }
 
   function refreshRuntime(probeBackend = true): Promise<void> {
-    if (runtimeRequest) return runtimeRequest
-    runtimeRequest = (async () => {
+    const filters = { ...mrFilters, mr_roles: [...mrFilters.mr_roles] }
+    const key = JSON.stringify(filters)
+    if (runtimeRequest?.key === key) return runtimeRequest.promise
+    const generation = refreshGeneration
+    const promise = (async () => {
       await Promise.all([
-        refreshEndpoint('trains', () => listTrains({ page: 1, page_size: 100 }), (page) => {
+        refreshEndpoint('trains', (signal) => listTrains({ page: 1, page_size: 100 }, signal), (page) => {
           trains.value = page.items
           trainTotal.value = page.total
-        }),
-        refreshEndpoint('vehicleMrs', () => listVehicleMrs(mrFilters), (page) => {
+        }, JSON.stringify({ page: 1, page_size: 100 })),
+        refreshEndpoint('vehicleMrs', (signal) => listVehicleMrs(filters, signal), (page) => {
           mrs.value = page.items
           mrTotal.value = page.total
-        }),
-        refreshEndpoint('relations', () => listRelations({ page: 1, page_size: 100 }), (page) => {
+        }, key),
+        refreshEndpoint('relations', (signal) => listRelations({ page: 1, page_size: 100 }, signal), (page) => {
           relations.value = page.items
-        }),
+        }, JSON.stringify({ page: 1, page_size: 100 })),
       ])
-      if (probeBackend) await evaluateBackendReachability()
-    })().finally(() => { runtimeRequest = null })
-    return runtimeRequest
+      if (probeBackend && generation === refreshGeneration) await evaluateBackendReachability()
+    })()
+    runtimeRequest = { key, promise }
+    void promise.then(() => { if (runtimeRequest?.promise === promise) runtimeRequest = null }, () => { if (runtimeRequest?.promise === promise) runtimeRequest = null })
+    return promise
   }
 
   function refreshStatic(probeBackend = true): Promise<void> {
-    if (staticRequest) return staticRequest
-    staticRequest = (async () => {
+    const filters = { ...apFilters, has_issue_values: [...apFilters.has_issue_values] }
+    const key = JSON.stringify(filters)
+    if (staticRequest?.key === key) return staticRequest.promise
+    const generation = refreshGeneration
+    const promise = (async () => {
       await Promise.all([
-        refreshEndpoint('stations', () => listStations({ page: 1, page_size: 200 }), (page) => {
+        refreshEndpoint('stations', (signal) => listStations({ page: 1, page_size: 200 }, signal), (page) => {
           stations.value = page.items
-        }),
-        refreshEndpoint('sections', () => listSections({ page: 1, page_size: 200 }), (page) => {
+        }, JSON.stringify({ page: 1, page_size: 200 })),
+        refreshEndpoint('sections', (signal) => listSections({ page: 1, page_size: 200 }, signal), (page) => {
           sections.value = page.items
-        }),
+        }, JSON.stringify({ page: 1, page_size: 200 })),
         refreshEndpoint('tracksideApPlan', getTracksideApPlan, (plan) => {
           tracksideApPlans.value = plan.items
         }),
-        refreshEndpoint('tracksideAps', () => listTracksideAps(apFilters), (page) => {
+        refreshEndpoint('tracksideAps', (signal) => listTracksideAps(filters, signal), (page) => {
           aps.value = page.items
           apTotal.value = page.total
-        }),
+        }, key),
       ])
-      if (probeBackend) await evaluateBackendReachability()
-    })().finally(() => { staticRequest = null })
-    return staticRequest
+      if (probeBackend && generation === refreshGeneration) await evaluateBackendReachability()
+    })()
+    staticRequest = { key, promise }
+    void promise.then(() => { if (staticRequest?.promise === promise) staticRequest = null }, () => { if (staticRequest?.promise === promise) staticRequest = null })
+    return promise
   }
 
   async function manualRefresh(): Promise<void> {
+    const generation = refreshGeneration
     loading.value = true
     try {
       await Promise.all([refreshSummary(false), refreshStatic(false)])
-      await evaluateBackendReachability()
+      if (generation === refreshGeneration) await evaluateBackendReachability()
     }
-    finally { loading.value = false }
+    finally { if (generation === refreshGeneration) loading.value = false }
   }
 
   async function previewImport(file: File): Promise<void> {
@@ -299,46 +323,60 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
   }
 
   async function refreshImportGovernance(): Promise<void> {
+    const generation = refreshGeneration
     await Promise.all([
       refreshEndpoint('importPolicies', getRailTransitImportPolicies, (value) => { importPolicies.value = value }),
       refreshEndpoint('importOperations', listRailTransitImportOperations, (value) => { importOperations.value = value }),
       refreshEndpoint('editSession', getRailTransitBaseDataEditSession, (value) => { editSession.value = value }),
     ])
-    await evaluateBackendReachability()
+    if (generation === refreshGeneration) await evaluateBackendReachability()
   }
 
   async function refreshEditSession(): Promise<BaseDataEditSession> {
     try {
-      const value = await getRailTransitBaseDataEditSession()
-      editSession.value = value
-      recordEndpointSuccess('editSession')
-      return value
+      let value: BaseDataEditSession | undefined
+      const ok = await refreshEndpoint(
+        'editSession',
+        getRailTransitBaseDataEditSession,
+        (next) => { value = next; editSession.value = next },
+        '',
+        true,
+      )
+      if (ok && value) return value
+      throw refreshAbortError()
     } catch (cause) {
-      recordEndpointFailure('editSession', cause)
-      await evaluateBackendReachability()
+      if (!isBaseDataRefreshAbort(cause)) await evaluateBackendReachability()
       throw cause
     }
   }
 
   async function refreshEditSnapshot(scope: BaseDataEditScope = 'all'): Promise<BaseDataEditSnapshot> {
     try {
-      const value = await getRailTransitBaseDataEditSnapshot(scope)
-      editSnapshot.value = value
-      editSession.value = {
-        site_id: value.site_id,
-        base_revision: value.base_revision,
-        loaded_at: value.loaded_at,
-        can_write: value.can_write,
-        write_scope: value.write_scope,
-        storage_mode: value.storage_mode,
-        write_denial_code: value.write_denial_code,
-        write_denial_reason: value.write_denial_reason,
-      }
-      recordEndpointSuccess('editSnapshot')
-      return value
+      let value: BaseDataEditSnapshot | undefined
+      const ok = await refreshEndpoint(
+        'editSnapshot',
+        (signal) => getRailTransitBaseDataEditSnapshot(scope, signal),
+        (next) => {
+          value = next
+          editSnapshot.value = next
+          editSession.value = {
+            site_id: next.site_id,
+            base_revision: next.base_revision,
+            loaded_at: next.loaded_at,
+            can_write: next.can_write,
+            write_scope: next.write_scope,
+            storage_mode: next.storage_mode,
+            write_denial_code: next.write_denial_code,
+            write_denial_reason: next.write_denial_reason,
+          }
+        },
+        scope,
+        true,
+      )
+      if (ok && value) return value
+      throw refreshAbortError()
     } catch (cause) {
-      recordEndpointFailure('editSnapshot', cause)
-      await evaluateBackendReachability()
+      if (!isBaseDataRefreshAbort(cause)) await evaluateBackendReachability()
       throw cause
     }
   }
@@ -370,55 +408,63 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
   }
 
   async function refreshStationBaseData(): Promise<void> {
+    const generation = refreshGeneration
     await Promise.all([
-      refreshEndpoint('stations', () => listStations({ page: 1, page_size: 200 }), (page) => {
+      refreshEndpoint('stations', (signal) => listStations({ page: 1, page_size: 200 }, signal), (page) => {
         stations.value = page.items
-      }),
-      refreshEndpoint('sections', () => listSections({ page: 1, page_size: 200 }), (page) => {
+      }, JSON.stringify({ page: 1, page_size: 200 })),
+      refreshEndpoint('sections', (signal) => listSections({ page: 1, page_size: 200 }, signal), (page) => {
         sections.value = page.items
-      }),
+      }, JSON.stringify({ page: 1, page_size: 200 })),
     ])
-    await evaluateBackendReachability()
+    if (generation === refreshGeneration) await evaluateBackendReachability()
   }
 
   async function refreshTracksideApBaseData(): Promise<void> {
-    await refreshEndpoint('tracksideAps', () => listTracksideAps(apFilters), (page) => {
+    const filters = { ...apFilters, has_issue_values: [...apFilters.has_issue_values] }
+    const generation = refreshGeneration
+    await refreshEndpoint('tracksideAps', (signal) => listTracksideAps(filters, signal), (page) => {
       aps.value = page.items
       apTotal.value = page.total
-    })
-    await evaluateBackendReachability()
+    }, JSON.stringify(filters))
+    if (generation === refreshGeneration) await evaluateBackendReachability()
   }
 
   async function refreshTracksideApPlanningData(): Promise<void> {
+    const generation = refreshGeneration
     await refreshEndpoint('tracksideApPlan', getTracksideApPlan, (plan) => {
       tracksideApPlans.value = plan.items
     })
-    await evaluateBackendReachability()
+    if (generation === refreshGeneration) await evaluateBackendReachability()
   }
 
   async function refreshQuality(): Promise<void> {
-    await refreshEndpoint('issueGroups', () => listDataQualityIssueGroups(issueFilters), (page) => {
+    const filters = { ...issueFilters, blocking_values: [...issueFilters.blocking_values], needs_confirmation_values: [...issueFilters.needs_confirmation_values] }
+    const generation = refreshGeneration
+    await refreshEndpoint('issueGroups', (signal) => listDataQualityIssueGroups(filters, signal), (page) => {
       issueGroups.value = page.items
       issues.value = page.items.flatMap((item) => item.issues)
       issueTotal.value = page.issue_total
       issueGroupTotal.value = page.total
       issueCodeCounts.value = page.code_counts
-    })
-    await evaluateBackendReachability()
+    }, JSON.stringify(filters))
+    if (generation === refreshGeneration) await evaluateBackendReachability()
   }
 
   async function refreshVehicleBaseData(): Promise<void> {
+    const filters = { ...mrFilters, mr_roles: [...mrFilters.mr_roles] }
+    const generation = refreshGeneration
     await Promise.all([
-      refreshEndpoint('trains', () => listTrains({ page: 1, page_size: 100 }), (page) => {
+      refreshEndpoint('trains', (signal) => listTrains({ page: 1, page_size: 100 }, signal), (page) => {
         trains.value = page.items
         trainTotal.value = page.total
-      }),
-      refreshEndpoint('vehicleMrs', () => listVehicleMrs(mrFilters), (page) => {
+      }, JSON.stringify({ page: 1, page_size: 100 })),
+      refreshEndpoint('vehicleMrs', (signal) => listVehicleMrs(filters, signal), (page) => {
         mrs.value = page.items
         mrTotal.value = page.total
-      }),
+      }, JSON.stringify(filters)),
     ])
-    await evaluateBackendReachability()
+    if (generation === refreshGeneration) await evaluateBackendReachability()
   }
 
   async function saveChanges(scope: BaseDataEditScope, baseRevision: string, changes: BaseDataChange[]): Promise<BaseDataSaveResult> {
@@ -481,6 +527,17 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
   function applyIssueFilters(): void { issueFilters.page = 1; void refreshQuality() }
   function setIssuePage(page: number): void { issueFilters.page = page; void refreshQuality() }
 
+  function cancelRefreshes(): void {
+    refreshGeneration += 1
+    for (const request of endpointRequests.values()) request.controller.abort()
+    endpointRequests.clear()
+    summaryRequest = null
+    runtimeRequest = null
+    staticRequest = null
+    healthProbe = null
+    loading.value = false
+  }
+
   function errorsFor(keys: RefreshEndpointKey[]): BaseDataRefreshError[] {
     return keys.flatMap((key) => endpointErrors[key] ? [endpointErrors[key]!] : [])
   }
@@ -501,18 +558,44 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
 
   async function refreshEndpoint<T>(
     key: RefreshEndpointKey,
-    request: () => Promise<T>,
+    request: (signal: AbortSignal) => Promise<T>,
     apply: (value: T) => void,
+    queryKey = '',
+    throwOnFailure = false,
   ): Promise<boolean> {
-    try {
-      const value = await request()
-      apply(value)
-      recordEndpointSuccess(key)
-      return true
-    } catch (cause) {
-      recordEndpointFailure(key, cause)
-      return false
-    }
+    const generation = refreshGeneration
+    const existing = endpointRequests.get(key)
+    if (existing && existing.generation === generation && existing.queryKey === queryKey) return existing.promise
+    existing?.controller.abort()
+    const controller = new AbortController()
+    const id = ++nextRequestId
+    let promise!: Promise<boolean>
+    promise = (async () => {
+      try {
+        const value = await request(controller.signal)
+        const current = endpointRequests.get(key)
+        if (generation !== refreshGeneration || current?.id !== id) return false
+        apply(value)
+        recordEndpointSuccess(key)
+        return true
+      } catch (cause) {
+        const current = endpointRequests.get(key)
+        if (isBaseDataRefreshAbort(cause) || controller.signal.aborted || generation !== refreshGeneration || current?.id !== id) return false
+        recordEndpointFailure(key, cause)
+        if (throwOnFailure) throw cause
+        return false
+      } finally {
+        if (endpointRequests.get(key)?.id === id) endpointRequests.delete(key)
+      }
+    })()
+    endpointRequests.set(key, { generation, id, queryKey, controller, promise })
+    return promise
+  }
+
+  function refreshAbortError(): Error {
+    const error = new Error('请求已取消')
+    error.name = 'AbortError'
+    return error
   }
 
   function recordEndpointSuccess(key: RefreshEndpointKey): void {
@@ -539,19 +622,19 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
     const healthRecoveryRequired = Boolean(healthError.value)
     if (persistentTransportFailures.length < 2 && !healthRecoveryRequired) return
     if (!healthProbe) {
-      healthProbe = (async () => {
-        try {
-          await getHealth()
-          endpointFailureCounts.health = 0
-          endpointLastSuccessfulAt.health = new Date().toISOString()
+      const generation = refreshGeneration
+      const probe = (async () => {
+        const ok = await refreshEndpoint('health', getHealth, () => {
           backendState.value = 'online'
           healthError.value = null
-        } catch (cause) {
-          endpointFailureCounts.health += 1
+        })
+        if (!ok && generation === refreshGeneration) {
           backendState.value = 'offline'
-          healthError.value = refreshError('health', cause)
+          healthError.value = endpointErrors.health || null
         }
-      })().finally(() => { healthProbe = null })
+      })()
+      healthProbe = probe
+      void probe.then(() => { if (healthProbe === probe) healthProbe = null }, () => { if (healthProbe === probe) healthProbe = null })
     }
     await healthProbe
   }
@@ -564,7 +647,7 @@ export const useRailTransitBaseDataStore = defineStore('rail-transit-base-data',
     failures, error, summaryError, staticError, runtimeError, governanceError, refreshErrors, backendOffline,
     apFilters, mrFilters, issueFilters,
     refreshSummary, refreshRuntime, refreshStatic, manualRefresh,
-    refreshStationBaseData, refreshTracksideApBaseData, refreshTracksideApPlanningData, refreshQuality, refreshVehicleBaseData,
+    refreshStationBaseData, refreshTracksideApBaseData, refreshTracksideApPlanningData, refreshQuality, refreshVehicleBaseData, cancelRefreshes,
     previewImport, refreshStationSourcePreview, previewStationTemplateFile, previewSectionsFromDraft,
     refreshImportGovernance, refreshEditSession, refreshEditSnapshot, previewClearAll, clearAll, validateChanges, saveChanges, canApplyImport, applyImport, selectImportOperation, rollbackImport,
     applyApFilters, setApPage, applyMrFilters, setMrPage, applyIssueFilters, setIssuePage,
