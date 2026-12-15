@@ -681,3 +681,17 @@ def test_baseline_confirmation_rejects_draft_and_records_explicit_history(storag
         version_id=published.version.id, explicit_confirmation=True,
     ))
     assert _read_sql(database, "SELECT action FROM rail_ap_design_baseline_audit") == [("confirm",)]
+
+
+def test_legacy_ap_schema_stays_pending_until_explicit_baseline_confirmation(storage):
+    _, database, repo = storage
+    workspace = repo.create_project("旧 schema 基线", DesignData())
+    published = _publish(repo, repo.save(workspace.project.id, workspace.version.id, 0, DesignData(points=[point(str(uuid4()))])))
+    with closing(database.connect()) as conn, conn:
+        conn.execute("DROP TABLE rail_ap_design_baseline_audit")
+        conn.execute("DROP TABLE rail_ap_design_baseline")
+    assert repo.list_projects()[0].baseline_status == "PENDING_CONFIRMATION"
+    repo.confirm_baseline(workspace.project.id, DesignBaselineConfirm(
+        version_id=published.version.id, explicit_confirmation=True,
+    ))
+    assert repo.list_projects()[0].baseline_status == "CURRENT"
