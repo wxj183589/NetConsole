@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import gzip
 import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -113,12 +114,11 @@ def test_fleet_ping_warmup_is_per_target_persisted_and_restarts_after_readd(
     assert fleet.stop()["success"] is True
 
     raw_file = repository.list_raw_files(data_type="ping", limit=10)[0]
-    rows = [
-        json.loads(line)
-        for line in (
-            repository.db_path.parent / raw_file["relative_path"]
-        ).read_text(encoding="utf-8").splitlines()
-    ]
+    raw_path = repository.db_path.parent / raw_file["relative_path"]
+    with gzip.open(repository.db_path.parent / raw_file["gzip_path"], "rt", encoding="utf-8") as handle:
+        rows = [json.loads(line) for line in handle]
+    assert raw_file["status"] == "RAW_PURGED"
+    assert not raw_path.exists()
     assert [row["warmup_ignored"] for row in rows] == [True, False]
 
     recovered = FleetPingSupervisor(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import gzip
 import sqlite3
 import threading
 import time
@@ -264,7 +265,9 @@ def test_resident_stop_preserves_probe_ids_between_raw_and_derived_events(reside
     repo = owner.repository
     [segment] = repo.list_raw_files_for_run(HEARTBEAT_STREAM_ID)
     path = repo.db_path.parent / segment["relative_path"]
-    raw = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    with gzip.open(repo.db_path.parent / segment["gzip_path"], "rt", encoding="utf-8") as handle:
+        raw = [json.loads(line) for line in handle]
+    assert not path.exists()
     assert [row["connection_state"] for row in raw] == ["PACKET_LOSS", "PACKET_LOSS", "OFFLINE", "RECOVERED"]
     assert len({row["sample_id"] for row in raw}) == 4
     assert repo.heartbeat_projection_checkpoints(HEARTBEAT_STREAM_ID) == {segment["file_id"]: (4, 0)}

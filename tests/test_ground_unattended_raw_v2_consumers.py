@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from netconsole.backend.api.main import create_app
 from netconsole.core.paths import PathResolver
 from netconsole.services.ground_unattended.archive_service import GroundUnattendedArchiveService
+from netconsole.services.ground_unattended.history_export import export_ground_archive_syslog
 from netconsole.services.ground_unattended.history_query import GroundHistoryQueryService
 from netconsole.services.ground_unattended.raw_lifecycle import GroundRawDataLifecycleService
 from netconsole.services.ground_unattended.syslog_runtime import RawCompressionWorker, RawStreamWriter
@@ -60,8 +61,10 @@ def test_per_mr_gzip_keeps_api_history_and_ready_archive_consumers_queryable(tmp
         assert row["gzip_path"] and not row["compressed_path"]
         raw = repository.db_path.parent / row["relative_path"]
         with gzip.open(repository.db_path.parent / row["gzip_path"], "rb") as handle:
-            assert handle.read() == raw.read_bytes()
-        assert json.loads(raw.read_text(encoding="utf-8"))["device_uuid"] == row["device_uuid"]
+            payload = handle.read()
+        assert row["status"] == "RAW_PURGED"
+        assert not raw.exists()
+        assert json.loads(payload)["device_uuid"] == row["device_uuid"]
 
     history = GroundHistoryQueryService(repository.db_path, site_id=repository.site_id)
     assert history.query(data_type="syslog_raw", run_id=run_id)["total"] == 2
@@ -73,6 +76,16 @@ def test_per_mr_gzip_keeps_api_history_and_ready_archive_consumers_queryable(tmp
     )
     assert preview.plan is None
     assert any("READY_ARCHIVE_IMMUTABLE" in reason for reason in preview.blocked_reasons)
+    export_path = repository.db_path.parent / "syslog-export.zip"
+    assert export_ground_archive_syslog(
+        export_path,
+        {
+            "db_path": str(repository.db_path),
+            "site_id": repository.site_id,
+            "filters": {"run_id": run_id},
+        },
+    ) == 2
+    assert export_path.is_file()
 
     with TestClient(app) as client:
         for expected_source in ("ACTIVE", "ARCHIVE"):

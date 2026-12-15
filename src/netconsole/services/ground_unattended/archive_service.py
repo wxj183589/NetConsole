@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import hashlib
 import json
 import os
+import shutil
 import zipfile
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -229,7 +231,7 @@ class GroundUnattendedArchiveService:
                 "正在写入临时 ZIP",
                 {"archive_id": archive_id, "archive_name": final_path.name},
             )
-            self._write_zip(active_dir, temp_path)
+            self._write_zip(active_dir, temp_path, run_id=run_id)
             _progress(
                 progress_callback,
                 "ARCHIVE_VERIFYING",
@@ -412,7 +414,7 @@ class GroundUnattendedArchiveService:
                 target.relative_to(root)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(member, "r") as source, target.open("wb") as sink:
-                    sink.write(source.read())
+                    shutil.copyfileobj(source, sink, length=1024 * 1024)
         return True
 
     def apply_retention(
@@ -587,12 +589,15 @@ class GroundUnattendedArchiveService:
         self, active_dir: Path, run: dict[str, Any], summary: dict[str, Any]
     ) -> dict[str, Any]:
         files = []
+        compressed_raw_members = self._compressed_raw_members(active_dir, str(run["run_id"]))
+        compressed_raw_paths = self._registered_gzip_paths(active_dir, str(run["run_id"]))
         for path in sorted(active_dir.rglob("*")):
             if (
                 not path.is_file()
                 or path.name.endswith(".tmp")
                 or path.name == "manifest.json"
                 or self._is_spool_path(path, active_dir)
+                or path.resolve() in compressed_raw_paths
             ):
                 continue
             self._validate_active_member(path, active_dir)
@@ -601,6 +606,14 @@ class GroundUnattendedArchiveService:
                     "path": path.relative_to(active_dir).as_posix(),
                     "size_bytes": path.stat().st_size,
                     "sha256": _sha256(path),
+                }
+            )
+        for entry, source, row in compressed_raw_members:
+            files.append(
+                {
+                    "path": entry,
+                    "size_bytes": int(row.get("size_bytes") or 0),
+                    "sha256": str(row.get("sha256") or ""),
                 }
             )
         return {
@@ -615,7 +628,12 @@ class GroundUnattendedArchiveService:
             "files": files,
         }
 
-    def _write_zip(self, active_dir: Path, target: Path) -> None:
+    def _write_zip(self, active_dir: Path, target: Path, *, run_id: str) -> None:
+        compressed_raw_members = self._compressed_raw_members(active_dir, run_id)
+        compressed_raw_paths = self._registered_gzip_paths(active_dir, run_id)
+        compressed_raw_entries = {
+            entry for entry, _source, _row in compressed_raw_members
+        }
         with zipfile.ZipFile(
             target, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True
         ) as archive:
@@ -629,10 +647,74 @@ class GroundUnattendedArchiveService:
                     not path.is_file()
                     or path.name.endswith(".tmp")
                     or self._is_spool_path(path, active_dir)
+                    or path.resolve() in compressed_raw_paths
                 ):
                     continue
                 self._validate_active_member(path, active_dir)
-                archive.write(path, path.relative_to(active_dir).as_posix())
+                entry = path.relative_to(active_dir).as_posix()
+                if entry in compressed_raw_entries:
+                    continue
+                archive.write(path, entry)
+            for entry, source, _row in compressed_raw_members:
+                with gzip.open(source, "rb") as compressed, archive.open(
+                    entry, "w", force_zip64=True
+                ) as member:
+                    for chunk in iter(lambda: compressed.read(1024 * 1024), b""):
+                        member.write(chunk)
+
+    def _compressed_raw_members(
+        self, active_dir: Path, run_id: str
+    ) -> list[tuple[str, Path, dict[str, Any]]]:
+        """Map purged raw registry rows back to logical NDJSON ZIP members."""
+        root = self.paths.ground_unattended_root(self.site_id).resolve()
+        active_root = active_dir.resolve()
+        members: list[tuple[str, Path, dict[str, Any]]] = []
+        for row in self.repository.list_raw_files_for_run(run_id):
+            if str(row.get("data_type") or "") not in {"syslog", "ping"}:
+                continue
+            relative = Path(str(row.get("relative_path") or ""))
+            gzip_relative = str(row.get("gzip_path") or "")
+            if not relative.parts:
+                raise OSError("registered raw path is empty")
+            raw_path = (root / relative).resolve()
+            if raw_path.is_file():
+                continue
+            if not gzip_relative:
+                raise OSError(f"registered raw file is missing: {relative}")
+            gzip_path = (root / Path(gzip_relative)).resolve()
+            try:
+                raw_path.relative_to(active_root)
+                gzip_path.relative_to(active_root)
+            except ValueError as exc:
+                raise OSError("registered raw or gzip path is outside the active run") from exc
+            if not gzip_path.is_file():
+                raise OSError(f"registered raw and gzip files are both missing: {relative}")
+            self._validate_active_member(gzip_path, active_dir)
+            _verify_gzip_identity(
+                gzip_path,
+                int(row.get("size_bytes") or 0),
+                str(row.get("sha256") or ""),
+            )
+            members.append((raw_path.relative_to(active_root).as_posix(), gzip_path, row))
+        return members
+
+    def _registered_gzip_paths(self, active_dir: Path, run_id: str) -> set[Path]:
+        root = self.paths.ground_unattended_root(self.site_id).resolve()
+        active_root = active_dir.resolve()
+        paths: set[Path] = set()
+        for row in self.repository.list_raw_files_for_run(run_id):
+            gzip_relative = str(row.get("gzip_path") or "")
+            if not gzip_relative:
+                continue
+            path = (root / Path(gzip_relative)).resolve()
+            try:
+                path.relative_to(active_root)
+            except ValueError as exc:
+                raise OSError("registered gzip path is outside the active run") from exc
+            if path.is_file():
+                self._validate_active_member(path, active_dir)
+                paths.add(path)
+        return paths
 
     @staticmethod
     def _verify_zip(path: Path) -> None:
@@ -814,6 +896,17 @@ def _zip_member_sha256(archive: zipfile.ZipFile, name: str) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _verify_gzip_identity(path: Path, expected_size: int, expected_sha256: str) -> None:
+    digest = hashlib.sha256()
+    size = 0
+    with gzip.open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            size += len(chunk)
+            digest.update(chunk)
+    if size != expected_size or digest.hexdigest() != expected_sha256:
+        raise OSError(f"compressed raw identity mismatch: {path.name}")
 
 
 def _aggregate_daily_ping_by_train(

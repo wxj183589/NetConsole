@@ -27,6 +27,7 @@ from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
 )
 from netconsole.core.storage_io import StorageIOProfile
+from netconsole.core.interprocess_lock import interprocess_file_lock
 from netconsole.services.ap_identity import ApIdentityMapService
 from netconsole.services.ground_unattended.ap_resolver import (
     GroundApDisplayResolver,
@@ -41,6 +42,9 @@ from netconsole.services.local_network_services.protocols import (
     SyslogTcpHandler,
     TcpServer,
 )
+
+RAW_SEGMENT_BYTES = 20 * 1024 * 1024
+RAW_GZIP_LEVEL = 3
 
 _WMESH_EVENT_RE = re.compile(
     r"WMESH/\d+/(?P<event>MESH_LINKUP|MESH_LINKDOWN|MESH_ACTIVELINK_SWITCH)\s*:",
@@ -180,6 +184,8 @@ class RawCompressionWorker:
         self._skipped_count = 0
         self._queue_full_count = 0
         self._recovery_count = 0
+        self._raw_purged_count = 0
+        self._raw_delete_pending_count = 0
         self._skipped_files: set[str] = set()
         self._failed_files: dict[str, str] = {}
         self._last_queue_full_notice_at = 0.0
@@ -250,8 +256,13 @@ class RawCompressionWorker:
             pending_count: int | None = self.repository.count_pending_raw_compression(
                 run_id=self.run_id, data_type=self.data_type
             )
+            pending_cleanup_count = self.repository.count_pending_raw_cleanup(
+                run_id=self.run_id, data_type=self.data_type
+            )
+            pending_count += pending_cleanup_count
         except Exception:
             pending_count = None
+            pending_cleanup_count = None
         with self._lock:
             return {
                 "compression_queue_size": self._queue.qsize(),
@@ -262,7 +273,10 @@ class RawCompressionWorker:
                 "compression_skipped_count": self._skipped_count,
                 "compression_queue_full_count": self._queue_full_count,
                 "compression_recovery_count": self._recovery_count,
+                "raw_purged_count": self._raw_purged_count,
+                "raw_delete_pending_count": self._raw_delete_pending_count,
                 "compression_pending_count": pending_count,
+                "raw_delete_pending_registry_count": pending_cleanup_count,
                 "compression_last_error": self._last_error,
                 "compression_worker_alive": self.alive,
             }
@@ -331,6 +345,12 @@ class RawCompressionWorker:
                 limit=self._DISCOVERY_LIMIT,
                 exclude_file_ids=excluded,
             )
+            rows += self.repository.list_pending_raw_cleanup(
+                run_id=self.run_id,
+                data_type=self.data_type,
+                limit=max(0, self._DISCOVERY_LIMIT - len(rows)),
+                exclude_file_ids=excluded,
+            )
         except Exception as exc:
             with self._lock:
                 self._last_error = f"{exc.__class__.__name__}: {exc}"
@@ -353,13 +373,60 @@ class RawCompressionWorker:
         return accepted
 
     def _compress(self, values: dict[str, Any], path: Path) -> None:
+        file_id = str(values.get("file_id") or "raw")
+        lock_path = (
+            self.repository.db_path.parent
+            / "raw_lifecycle_locks"
+            / f"{hashlib.sha256(file_id.encode('utf-8')).hexdigest()}.lock"
+        )
+        with interprocess_file_lock(
+            lock_path, timeout_seconds=5.0
+        ):
+            self._compress_locked(values, path)
+
+    def _compress_locked(self, values: dict[str, Any], path: Path) -> None:
         existing = self.repository.get_raw_file(str(values["file_id"]))
         if existing and existing.get("gzip_path"):
-            registered_path = self.repository.db_path.parent / str(existing["gzip_path"])
-            if registered_path.is_file():
-                return
+            registered_path = _managed_raw_path(
+                self.repository.db_path.parent, str(existing["gzip_path"])
+            )
+            if not registered_path.is_file():
+                raise FileNotFoundError(str(registered_path))
+            expected_size = int(existing.get("size_bytes") or 0)
+            expected_sha = str(existing.get("sha256") or "")
+            if expected_size <= 0 or not expected_sha:
+                expected_size, expected_sha = _compressed_raw_identity(registered_path)
+                if not self.repository.update_raw_gzip_identity(
+                    str(values["file_id"]),
+                    size_bytes=expected_size,
+                    sha256=expected_sha,
+                ):
+                    current = self.repository.get_raw_file(str(values["file_id"]))
+                    if current is None or (
+                        str(current.get("archive_status") or "") == "ARCHIVED"
+                        or str(current.get("gzip_path") or "") != str(existing.get("gzip_path") or "")
+                    ):
+                        registered_path.unlink(missing_ok=True)
+                    raise RuntimeError("raw gzip registration is no longer eligible")
+                existing = self.repository.get_raw_file(str(values["file_id"])) or existing
+            _verify_compressed_raw(
+                registered_path,
+                expected_size,
+                expected_sha,
+            )
+            self._finalize_raw_purge(
+                existing,
+                path,
+                registered_path.relative_to(self.repository.db_path.parent).as_posix(),
+            )
+            return
         if not path.is_file():
             raise FileNotFoundError(str(path))
+        for stale in path.parent.glob(f".{path.name}.gz.*.tmp"):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
         target = path.with_name(path.name + ".gz")
         temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
         published = False
@@ -372,6 +439,7 @@ class RawCompressionWorker:
                     filename=target.name,
                     mode="wb",
                     fileobj=raw_output,
+                    compresslevel=RAW_GZIP_LEVEL,
                     mtime=0,
                 ) as compressed:
                     with path.open("rb") as raw_input:
@@ -395,6 +463,27 @@ class RawCompressionWorker:
             registered = self.repository.register_raw_gzip(str(values["file_id"]), relative)
             if not registered:
                 raise RuntimeError("raw file is no longer eligible for gzip registration")
+            if int(values.get("size_bytes") or 0) <= 0 or not str(values.get("sha256") or ""):
+                if not self.repository.update_raw_gzip_identity(
+                    str(values["file_id"]),
+                    size_bytes=source_size,
+                    sha256=source_hash.hexdigest(),
+                ):
+                    current = self.repository.get_raw_file(str(values["file_id"]))
+                    if current is None or (
+                        str(current.get("archive_status") or "") == "ARCHIVED"
+                        or str(current.get("gzip_path") or "") != relative
+                    ):
+                        target.unlink(missing_ok=True)
+                    raise RuntimeError("raw gzip identity update is no longer eligible")
+            current = self.repository.get_raw_file(str(values["file_id"]))
+            if current is None or (
+                str(current.get("archive_status") or "") == "ARCHIVED"
+                or str(current.get("gzip_path") or "") != relative
+            ):
+                target.unlink(missing_ok=True)
+            else:
+                self._finalize_raw_purge(current, path, relative)
             with self._lock:
                 self._completed_count += 1
         finally:
@@ -408,6 +497,48 @@ class RawCompressionWorker:
                     target.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    def _finalize_raw_purge(
+        self, registered: dict[str, Any], raw_path: Path, gzip_relative: str
+    ) -> None:
+        file_id = str(registered.get("file_id") or "")
+        current = self.repository.get_raw_file(file_id)
+        if (
+            current is None
+            or str(current.get("gzip_path") or "") != gzip_relative
+            or str(current.get("archive_status") or "") == "ARCHIVED"
+        ):
+            return
+        if not self.repository.mark_raw_file_delete_pending(file_id, gzip_relative):
+            return
+        try:
+            if raw_path.is_symlink():
+                raise OSError("registered raw path is a symbolic link")
+            if not raw_path.is_file():
+                if raw_path.exists():
+                    raise OSError("registered raw path is not a regular file")
+            else:
+                _verify_raw_file(
+                    raw_path,
+                    int(current.get("size_bytes") or 0),
+                    str(current.get("sha256") or ""),
+                )
+                raw_path.unlink()
+        except OSError as exc:
+            with self._lock:
+                self._raw_delete_pending_count += 1
+                self._failed_files[file_id] = f"raw delete pending: {exc}"
+                self._last_error = f"{exc.__class__.__name__}: {exc}"
+            self._record_health(
+                severity="warning",
+                code=f"{self.data_type.upper()}_RAW_DELETE_PENDING",
+                message=f"{self._label} GZIP 已登记，原始文件暂未删除，将在下次恢复时重试",
+                details={"file_id": file_id, "error": str(exc)},
+            )
+            return
+        if self.repository.mark_raw_file_purged(file_id, gzip_relative):
+            with self._lock:
+                self._raw_purged_count += 1
 
     def _record_health(
         self,
@@ -432,14 +563,19 @@ class RawCompressionWorker:
 
 
 def _verify_compressed_raw(path: Path, expected_size: int, expected_sha256: str) -> None:
+    size, digest = _compressed_raw_identity(path)
+    if size != expected_size or digest != expected_sha256:
+        raise ValueError("compressed content does not match raw file")
+
+
+def _compressed_raw_identity(path: Path) -> tuple[int, str]:
     digest = hashlib.sha256()
     size = 0
     with gzip.open(path, "rb") as compressed:
         for chunk in iter(lambda: compressed.read(1024 * 1024), b""):
             digest.update(chunk)
             size += len(chunk)
-    if size != expected_size or digest.hexdigest() != expected_sha256:
-        raise ValueError("compressed content does not match raw file")
+    return size, digest.hexdigest()
 
 
 class RawStreamWriter:
@@ -1338,7 +1474,7 @@ class SyslogUdpReceiver:
             flush_interval_seconds=flush_interval_seconds,
             storage_profile=storage_profile,
             defer_registry=True,
-            max_file_size_bytes=10 * 1024 * 1024,
+            max_file_size_bytes=RAW_SEGMENT_BYTES,
             compression_worker=self._compression_worker,
         )
         spool_dir = Path(active_dir) / "realtime" / "syslog" / "_spool"
@@ -3647,6 +3783,8 @@ def _is_junction(path: Path) -> bool:
 
 
 __all__ = [
+    "RAW_GZIP_LEVEL",
+    "RAW_SEGMENT_BYTES",
     "RawCompressionWorker",
     "RawStreamWriter",
     "SyslogUdpReceiver",
@@ -3654,3 +3792,32 @@ __all__ = [
     "WmeshRealtimeParser",
     "recover_raw_files",
 ]
+
+
+def _managed_raw_path(root: Path, relative_path: str) -> Path:
+    relative = Path(str(relative_path or ""))
+    if (
+        not relative.parts
+        or relative.is_absolute()
+        or any(part in {"", ".", ".."} for part in relative.parts)
+    ):
+        raise ValueError("raw path is outside the managed data root")
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink() or _is_junction(current):
+            raise ValueError("raw path contains a link or junction")
+    resolved = current.resolve()
+    resolved.relative_to(root.resolve())
+    return resolved
+
+
+def _verify_raw_file(path: Path, expected_size: int, expected_sha256: str) -> None:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            size += len(chunk)
+            digest.update(chunk)
+    if size != expected_size or digest.hexdigest() != expected_sha256:
+        raise ValueError("raw content changed after registration")

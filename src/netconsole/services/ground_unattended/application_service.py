@@ -909,7 +909,7 @@ class GroundUnattendedApplicationService:
             identity_projection = getattr(ac_query, "list_mr_identity_projection", None)
             if callable(identity_projection):
                 identity_rows = dict(identity_projection(site_id, endpoints.keys()))
-            else:
+            if not identity_rows:
                 # Compatibility for injected query services from older
                 # callers/tests.  Production services use the lightweight
                 # projection above and do not parse the full MESH snapshot.

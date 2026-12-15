@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import heapq
 import json
@@ -424,7 +425,12 @@ class GroundRawStreamQueryService:
         observed_signatures: set[tuple[str, str]] = set()
         for file_index, registered in enumerate(files):
             path = self._registered_path(str(registered.get("relative_path") or ""))
-            if not path.is_file():
+            gzip_path = (
+                self._registered_path(str(registered.get("gzip_path") or ""))
+                if registered.get("gzip_path")
+                else None
+            )
+            if not path.is_file() and not (gzip_path and gzip_path.is_file()):
                 continue
             file_id = str(registered.get("file_id") or "")
             registered_end = _parse_time(str(registered.get("end_time") or ""))
@@ -437,10 +443,18 @@ class GroundRawStreamQueryService:
             diagnostics["files_scanned"] += 1
             diagnostics["_sources"] = ["ACTIVE"]
             processed_files.append(registered)
-            file_size = path.stat().st_size
+            compressed = not path.is_file()
+            file_size = (
+                int(registered.get("size_bytes") or 0)
+                if compressed
+                else path.stat().st_size
+            )
             offset = min(max(0, offsets.get(file_id, 0)), file_size)
             has_file_offset = file_id in original_offset_ids
-            with path.open("rb") as handle:
+            handle_context = (
+                gzip.open(gzip_path, "rb") if compressed else path.open("rb")
+            )
+            with handle_context as handle:
                 handle.seek(offset)
                 while len(records) < limit:
                     line_offset = handle.tell()
@@ -1128,6 +1142,12 @@ class GroundRawStreamQueryService:
             self._registered_path(str(row.get("relative_path") or ""))
             for row in files
         ]
+        gzip_paths = [
+            self._registered_path(str(row.get("gzip_path") or ""))
+            if row.get("gzip_path")
+            else None
+            for row in files
+        ]
         mixed_sources_possible = any(path.is_file() for path in registered_paths) and any(
             not path.is_file() for path in registered_paths
         )
@@ -1135,7 +1155,9 @@ class GroundRawStreamQueryService:
         started = time.monotonic()
         unavailable_files = 0
 
-        for registered, path in zip(files, registered_paths, strict=True):
+        for registered, path, gzip_path in zip(
+            files, registered_paths, gzip_paths, strict=True
+        ):
             if _budget_exhausted(
                 diagnostics,
                 started,
@@ -1151,6 +1173,9 @@ class GroundRawStreamQueryService:
             lines: Iterator[tuple[bytes, str]]
             if path.is_file():
                 lines = _active_lines(path, allow_incomplete_tail=registered.get("status") == "OPEN")
+            elif gzip_path is not None and gzip_path.is_file():
+                source = "GZIP"
+                lines = _gzip_lines(gzip_path)
             else:
                 if not archive_checked:
                     archive_checked = True
@@ -1241,7 +1266,9 @@ class GroundRawStreamQueryService:
                     item["raw_file_status"] = str(
                         registered.get("status") or ""
                     )
-                    item["data_source"] = source
+                    # GZIP is the durable active-file representation; keep the
+                    # existing API's ACTIVE/ARCHIVE contract for consumers.
+                    item["data_source"] = "ACTIVE" if source == "GZIP" else source
                     item["archive_entry"] = archive_entry if source == "ARCHIVE" else ""
                     yield item
                 if diagnostics["truncated"]:
@@ -1408,12 +1435,13 @@ def _finish_diagnostics(
     diagnostics: dict[str, Any], *, matched_count: int
 ) -> None:
     sources = set(diagnostics.pop("_sources", []))
+    semantic_sources = {"ACTIVE" if source == "GZIP" else source for source in sources}
     unavailable = int(diagnostics.pop("_unavailable_files", 0))
     archive_unavailable = bool(diagnostics.pop("_archive_unavailable", False))
-    if sources == {"ACTIVE", "ARCHIVE"}:
+    if len(semantic_sources) > 1:
         diagnostics["source_kind"] = "MIXED"
     elif sources:
-        diagnostics["source_kind"] = next(iter(sources))
+        diagnostics["source_kind"] = next(iter(semantic_sources))
     if diagnostics.get("data_availability") == "CORRUPT":
         return
     if not diagnostics["files_considered"]:
@@ -1427,11 +1455,11 @@ def _finish_diagnostics(
     else:
         diagnostics["data_availability"] = (
             "MIXED"
-            if sources == {"ACTIVE", "ARCHIVE"}
+            if len(semantic_sources) > 1
             else "ACTIVE_RAW"
-            if sources == {"ACTIVE"}
+            if semantic_sources == {"ACTIVE"}
             else "ARCHIVED_RAW"
-            if sources == {"ARCHIVE"}
+            if semantic_sources == {"ARCHIVE"}
             else "MISSING"
         )
     if (
@@ -1490,6 +1518,12 @@ def _active_lines(path: Path, *, allow_incomplete_tail: bool = False) -> Iterato
             if not line or (allow_incomplete_tail and not line.endswith(b"\n")):
                 break
             remaining -= len(line)
+            yield line, ""
+
+
+def _gzip_lines(path: Path) -> Iterator[tuple[bytes, str]]:
+    with gzip.open(path, "rb") as handle:
+        for line in handle:
             yield line, ""
 
 

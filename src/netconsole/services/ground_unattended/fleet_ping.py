@@ -9,7 +9,7 @@ import uuid
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -22,9 +22,11 @@ from netconsole.services.ground_unattended.timeline import (
     GroundUnattendedTimelineCorrelator,
 )
 from netconsole.services.ground_unattended.syslog_runtime import (
+    RAW_SEGMENT_BYTES,
     RawCompressionWorker,
     RawStreamWriter,
 )
+from netconsole.services.ground_unattended.schedule import resolve_timezone
 
 
 class _ProbeResults:
@@ -327,6 +329,7 @@ class FleetPingSupervisor:
         self._shard_errors: dict[str, str] = {}
         self._shard_retry_at: dict[str, float] = {}
         self._shard_failures: dict[str, int] = {}
+        self._bucket_timezone: tzinfo | None = self._configured_timezone()
 
     @property
     def last_error(self) -> str:
@@ -358,6 +361,7 @@ class FleetPingSupervisor:
                     + (" raw metadata" if not stop_result.get("metadata_persisted", True) else "")
                 )
         self._recover_open_segments(run_id)
+        self._bucket_timezone = self._configured_timezone()
         persisted_run = self.repository.get_run(run_id) or {}
         persisted_daily = self.repository.ping_summary_totals(run_id)
         with self._lock:
@@ -415,7 +419,7 @@ class FleetPingSupervisor:
                 directory_name="fleet_ping",
                 flush_records=100,
                 flush_interval_seconds=1.0,
-                max_file_size_bytes=10 * 1024 * 1024,
+                max_file_size_bytes=RAW_SEGMENT_BYTES,
                 compression_worker=self._raw_compressor,
             )
             self._period_ms = int(period_ms)
@@ -1063,6 +1067,8 @@ class FleetPingSupervisor:
             yield
 
     def _bucket_keys(self, ts: datetime, target: FleetPingTarget):
+        if self._bucket_timezone is not None:
+            ts = ts.astimezone(self._bucket_timezone) if ts.tzinfo else ts.replace(tzinfo=self._bucket_timezone)
         minute = ts.replace(second=0, microsecond=0)
         five = minute.replace(minute=(minute.minute // 5) * 5)
         daily = ts.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1182,18 +1188,30 @@ class FleetPingSupervisor:
             return "AFTER_AP_TRANSITION"
         return ""
 
-    @staticmethod
-    def _bucket_end(kind: str, start: str) -> str:
+    def _bucket_end(self, kind: str, start: str) -> str:
         try:
             value = datetime.fromisoformat(start)
         except ValueError:
             return start
+        if self._bucket_timezone is not None and value.tzinfo is not None:
+            value = value.astimezone(self._bucket_timezone)
         delta = {
             "1m": timedelta(minutes=1),
             "5m": timedelta(minutes=5),
             "daily": timedelta(days=1),
         }.get(kind, timedelta(seconds=0))
         return (value + delta).isoformat(timespec="seconds") if delta else start
+
+    def _configured_timezone(self) -> tzinfo | None:
+        try:
+            configured = getattr(self.repository.get_profile(), "timezone", "")
+            if isinstance(configured, str) and configured.strip():
+                return resolve_timezone(configured)
+        except (AttributeError, TypeError, ValueError):
+            pass
+        # Test doubles and legacy repositories without a profile retain the
+        # timestamp's own offset until a configured business timezone exists.
+        return None
 
 
 def _parse_sample_ts(value: str) -> datetime:

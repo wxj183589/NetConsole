@@ -53,7 +53,7 @@ QUICK_PING_STATES = (
 MAX_QUICK_PING_TARGETS = 32
 MAX_QUICK_PING_ACTIVE_RUNS = 4
 MAX_RETAINED_QUICK_PING_RUNS = 500
-QUICK_PING_SEGMENT_BYTES = 10 * 1024 * 1024
+QUICK_PING_SEGMENT_BYTES = 20 * 1024 * 1024
 
 
 class QuickPingError(ValueError):
@@ -998,7 +998,7 @@ class QuickPingService:
             digest = hashlib.sha256()
             size = 0
             with path.open("rb") as source, temporary.open("wb") as output:
-                with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as compressed:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=output, compresslevel=3, mtime=0) as compressed:
                     for chunk in iter(lambda: source.read(1024 * 1024), b""):
                         size += len(chunk)
                         digest.update(chunk)

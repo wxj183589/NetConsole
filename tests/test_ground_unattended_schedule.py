@@ -340,6 +340,100 @@ def test_manual_config_check_uses_inventory_when_ac_targets_are_missing() -> Non
     assert submitted[0]["repair_enabled"] is True
 
 
+def test_syslog_batch_submits_next_device_only_after_previous_finishes() -> None:
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor._lock = threading.RLock()
+    supervisor._manual_config_checks = {}
+    supervisor._manual_config_task_ids = {}
+    supervisor._manual_syslog_exits = set()
+    supervisor._manual_syslog_exit_task_ids = {}
+    supervisor._manual_syslog_queue = [{
+        "op": "JOIN",
+        "device_uuid": "*",
+        "task_id": "task-1",
+    }]
+    supervisor._config_futures = {}
+    supervisor._config_future_meta = {}
+    supervisor._syslog_task_progress = {
+        "task-1": {
+            "current": 0,
+            "total": 2,
+            "success": 0,
+            "failed": 0,
+            "results": [],
+        }
+    }
+    supervisor._syslog_task_devices = {"task-1": {"mr-1", "mr-2"}}
+    supervisor._cancelled_syslog_tasks = set()
+    supervisor._now = lambda: datetime.fromisoformat("2026-07-25T08:00:00+08:00")
+    events: list[tuple[str, str, dict[str, object]]] = []
+    supervisor._record_syslog_task_event = (
+        lambda task_id, event_type, payload: events.append(
+            (task_id, event_type, payload)
+        )
+    )
+
+    targets = {
+        "192.0.2.10": FleetPingTarget(
+            target_ip="192.0.2.10", train_id="train-1", train_no="01",
+            mr_id="mr-1", mr_position_code="CT",
+        ),
+        "192.0.2.11": FleetPingTarget(
+            target_ip="192.0.2.11", train_id="train-1", train_no="01",
+            mr_id="mr-2", mr_position_code="CW",
+        ),
+    }
+    submitted: list[dict[str, object]] = []
+    futures: list[Future] = []
+
+    class _Repository:
+        def inventory_snapshot(self):
+            return SimpleNamespace(inventory=lambda: [])
+
+        def latest_syslog_config_audit(self, _device_uuid):
+            return None
+
+    class _Executor:
+        def submit(self, _function, **kwargs):
+            submitted.append(kwargs)
+            future = Future()
+            futures.append(future)
+            return future
+
+    class _ConfigService:
+        def check(self, **_kwargs):
+            return None
+
+    supervisor.repository = _Repository()
+    supervisor.fleet_ping = SimpleNamespace(target_summaries=lambda: [])
+    supervisor.heartbeat = SimpleNamespace(
+        _heartbeat_fleet_targets=lambda *, snapshot: targets
+    )
+    supervisor.config_service = _ConfigService()
+    supervisor._config_executor = _Executor()
+
+    profile = GroundUnattendedProfileDTO(
+        site_id="site-a", syslog_server_ip="192.0.2.100", syslog_server_port=514,
+    )
+    run = {"run_id": "run-1", "run_date": "2026-07-25"}
+    supervisor._schedule_config_checks(run, profile, targets)
+
+    assert [item["device_uuid"] for item in submitted] == ["mr-1"]
+    assert supervisor._manual_syslog_queue[0]["expanded_devices"] == ["mr-2"]
+
+    futures[0].set_result(SimpleNamespace(config_status="CONFIG_SENT", audit_id="audit-1"))
+    supervisor._collect_config_checks()
+    assert supervisor._syslog_task_progress["task-1"]["current"] == 1
+    assert not any(kind == "finished" for _task_id, kind, _payload in events)
+    supervisor._schedule_config_checks(run, profile, targets)
+
+    assert [item["device_uuid"] for item in submitted] == ["mr-1", "mr-2"]
+    futures[1].set_result(SimpleNamespace(config_status="CONFIG_PRESENT", audit_id="audit-2"))
+    supervisor._collect_config_checks()
+    assert any(kind == "finished" for _task_id, kind, _payload in events)
+    assert supervisor._syslog_task_progress == {}
+
+
 def test_syslog_task_cancel_discards_queued_devices_and_finishes_task() -> None:
     supervisor = object.__new__(GroundUnattendedSupervisor)
     supervisor._lock = threading.RLock()

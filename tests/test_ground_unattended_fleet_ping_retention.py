@@ -65,6 +65,33 @@ def test_day_of_minute_and_ap_churn_keeps_fleet_cache_bounded_and_reloads_late_s
     assert not fleet._buckets
 
 
+def test_fleet_buckets_normalize_to_configured_business_timezone_and_dst():
+    repository = Mock()
+    repository.get_profile.return_value = type("Profile", (), {"timezone": "Asia/Shanghai"})()
+    fleet = FleetPingSupervisor(repository=repository, site_id="site-a")
+    target = FleetPingTarget("192.0.2.1", "train-1", "train-1", "mr-1", "CT")
+    first = dict((kind, start) for kind, start, _ in fleet._bucket_keys(
+        datetime(2026, 11, 7, 0, 0, tzinfo=timezone.utc), target,
+    ))
+    second = dict((kind, start) for kind, start, _ in fleet._bucket_keys(
+        datetime(2026, 11, 7, 8, 0, tzinfo=timezone(timedelta(hours=8))), target,
+    ))
+    assert first == second
+    assert first["1m"] == "2026-11-07T08:00:00+08:00"
+    assert first["daily"] == "2026-11-07T00:00:00+08:00"
+
+    repository.get_profile.return_value = type("Profile", (), {"timezone": "America/New_York"})()
+    fleet._bucket_timezone = fleet._configured_timezone()
+    before_dst = dict((kind, start) for kind, start, _ in fleet._bucket_keys(
+        datetime(2026, 3, 8, 6, 59, 59, tzinfo=timezone.utc), target,
+    ))
+    after_dst = dict((kind, start) for kind, start, _ in fleet._bucket_keys(
+        datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc), target,
+    ))
+    assert before_dst["1m"] == "2026-03-08T01:59:00-05:00"
+    assert after_dst["1m"] == "2026-03-08T03:00:00-04:00"
+
+
 def test_failed_summary_write_retains_unpersisted_buckets_for_retry():
     repository = Mock()
     repository.get_ping_summary.return_value = None

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import gzip
 import socket
 import time
 from datetime import datetime, timedelta, timezone
@@ -736,7 +737,14 @@ def test_syslog_receiver_routes_multiple_mrs_and_keeps_unidentified_separate(
     assert any(event["train_id"] == "train-02" for event in events)
     assert any(event["data_quality"] == "UNIDENTIFIED_SOURCE" for event in events)
     raw = repository.list_raw_files(data_type="syslog")
-    assert raw and all(row["status"] == "CLOSED" for row in raw)
+    assert raw and all(row["status"] == "RAW_PURGED" for row in raw)
+    for row in raw:
+        raw_path = repository.db_path.parent / row["relative_path"]
+        gzip_path = repository.db_path.parent / row["gzip_path"]
+        assert not raw_path.exists()
+        assert gzip_path.is_file()
+        with gzip.open(gzip_path, "rt", encoding="utf-8") as handle:
+            assert handle.read().strip()
     assert any("train-01/CT" in row["relative_path"] for row in raw)
     assert any("_unidentified" in row["relative_path"] for row in raw)
     assert not any(thread.name.startswith("ground-syslog-") and thread.is_alive() for thread in __import__("threading").enumerate())

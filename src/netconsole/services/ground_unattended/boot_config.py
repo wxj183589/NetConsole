@@ -516,12 +516,53 @@ class MrSyslogConfigService:
                         if command_result["failed"]:
                             raise RuntimeError(f"Syslog 配置命令执行失败：{command}")
                 report("VERIFYING", "正在重新读取并校验 MR Syslog 配置")
-                info_after = str(connection.send_command(READ_COMMANDS[4], config.command_timeout) or "")
-                if _command_failed(info_after):
-                    raise RuntimeError("display info-center 复查失败")
-                config_after, after_command, after_fallback = self._read_configuration(
-                    connection, config.command_timeout
-                )
+                def read_verification() -> tuple[str, str, str, bool]:
+                    nonlocal connection
+                    try:
+                        info = str(
+                            connection.send_command(
+                                READ_COMMANDS[4], config.command_timeout
+                            )
+                            or ""
+                        )
+                        if _command_failed(info):
+                            raise RuntimeError("display info-center 复查失败")
+                        configuration, command, fallback = self._read_configuration(
+                            connection, config.command_timeout
+                        )
+                        return info, configuration, command, fallback
+                    except OSError as exc:
+                        if "socket is closed" not in str(exc).casefold():
+                            raise
+                        if connection is not None:
+                            try:
+                                connection.close()
+                            except Exception:
+                                pass
+                        report("VERIFYING", "复查连接已关闭，重新建立 MR 会话")
+                        connection = self.connection_factory(config)
+                        screen_output = str(
+                            connection.send_command(
+                                READ_COMMANDS[0], config.command_timeout
+                            )
+                            or ""
+                        )
+                        if _command_failed(screen_output):
+                            raise RuntimeError("重连后的 screen-length disable 执行失败")
+                        info = str(
+                            connection.send_command(
+                                READ_COMMANDS[4], config.command_timeout
+                            )
+                            or ""
+                        )
+                        if _command_failed(info):
+                            raise RuntimeError("重连后 display info-center 复查失败")
+                        configuration, command, fallback = self._read_configuration(
+                            connection, config.command_timeout
+                        )
+                        return info, configuration, command, fallback
+
+                info_after, config_after, after_command, after_fallback = read_verification()
                 after = verify_syslog_profile(
                     info_after,
                     config_after,

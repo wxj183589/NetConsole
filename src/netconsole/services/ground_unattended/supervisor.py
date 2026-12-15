@@ -3402,16 +3402,37 @@ class GroundUnattendedSupervisor:
         # Expand wildcard manual operations against the same persisted device
         # inventory, preserving submission order across JOIN and EXIT requests.
         for item in queued:
-            if str(item.get("device_uuid") or "") == "*":
+            if (
+                str(item.get("device_uuid") or "") == "*"
+                and not item.get("expanded_devices")
+            ):
                 item["expanded_devices"] = sorted(endpoints)
         with getattr(self, "_lock", threading.RLock()):
             queue = getattr(self, "_manual_syslog_queue", [])
             blocked_devices: set[str] = set()
             for item in tuple(queue):
                 op = str(item.get("op") or "JOIN")
+                task_id = str(item.get("task_id") or "")
                 devices = item.get("expanded_devices") or [str(item.get("device_uuid") or "")]
                 remaining: list[str] = []
+                task_in_flight = bool(
+                    task_id
+                    and (
+                        any(
+                            str(meta.get("task_id") or "") == task_id
+                            for meta in self._config_future_meta.values()
+                        )
+                        or int(
+                            (self._syslog_task_progress.get(task_id) or {}).get(
+                                "in_flight", 0
+                            )
+                        ) > 0
+                    )
+                )
                 for device_uuid in devices:
+                    if task_in_flight:
+                        remaining.append(device_uuid)
+                        continue
                     if device_uuid in blocked_devices or device_uuid in self._config_futures:
                         remaining.append(device_uuid)
                         continue
@@ -3448,10 +3469,11 @@ class GroundUnattendedSupervisor:
                         "task_id": str(item.get("task_id") or ""),
                         "operation": op,
                     }
-                    progress = self._syslog_task_progress.get(str(item.get("task_id") or ""))
+                    progress = self._syslog_task_progress.get(task_id)
                     if progress is not None:
                         progress.setdefault("in_flight", 0)
                         progress["in_flight"] += 1
+                        task_in_flight = True
                     blocked_devices.add(device_uuid)
                 if remaining:
                     item["expanded_devices"] = remaining
@@ -3677,7 +3699,10 @@ class GroundUnattendedSupervisor:
                     "error": error_message if not future.cancelled() else "",
                 },
             })
-            if progress["current"] + int(progress.get("in_flight", 0)) >= progress["total"]:
+            if (
+                progress["current"] >= progress["total"]
+                and int(progress.get("in_flight", 0)) <= 0
+            ):
                 cancelled = task_id in self._cancelled_syslog_tasks
                 self._finish_syslog_task(task_id, cancelled=cancelled)
                 self._syslog_task_progress.pop(task_id, None)

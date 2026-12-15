@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import gzip
 import json
 import socket
 import sqlite3
@@ -439,6 +440,53 @@ def test_config_check_verifies_after_writes_and_records_evidence(tmp_path: Path)
     fingerprint = repository.latest_boot_session(device_uuid)["config_fingerprint"]
     assert len(fingerprint) == 64
     assert fingerprint != raw_config_fingerprint
+
+
+def test_config_check_reconnects_when_write_closes_verification_socket(tmp_path: Path) -> None:
+    paths, repository, device_uuid = _context(tmp_path)
+    first = _ConfigConnection(
+        config_before="",
+        config_after=FULL_CONFIG_514,
+        info_before="Information Center: Disabled\nLog host: Disabled\n",
+        info_after=FULL_RUNTIME_514,
+    )
+    original_send = first.send_command
+
+    def close_after_write(command: str, timeout: int) -> str:
+        result = original_send(command, timeout)
+        if command == "quit":
+            first_closed[0] = True
+        if first_closed[0] and command == "display info-center":
+            raise OSError("Socket is closed")
+        return result
+
+    first_closed = [False]
+    first.send_command = close_after_write  # type: ignore[method-assign]
+    second = _ConfigConnection(
+        config_before=FULL_CONFIG_514,
+        config_after=FULL_CONFIG_514,
+        info_before=FULL_RUNTIME_514,
+        info_after=FULL_RUNTIME_514,
+    )
+    connections = iter((first, second))
+
+    service = MrSyslogConfigService(
+        paths,
+        site_id="site-a",
+        repository=repository,
+        connection_factory=lambda _config: next(connections),
+    )
+    result = service.check(
+        run_id="run-1",
+        run_date="2026-07-26",
+        device_uuid=device_uuid,
+        target_ip=TARGET_IP,
+        target_port=514,
+        boot_tolerance_seconds=120,
+    )
+
+    assert result.config_status == "CONFIG_SENT"
+    assert second.commands[:2] == ["screen-length disable", "display info-center"]
 
 
 def test_auto_repair_disabled_keeps_incomplete_profile_read_only(
@@ -1224,8 +1272,14 @@ def test_udp_receiver_preserves_sequences_facility_and_identity_states(tmp_path:
             sender.sendto(payload, ("127.0.0.1", port))
     _wait_until(lambda: len(repository.list_wmesh_events(run_id="run-1")) == 2)
     receiver.stop()
-    raw_path = repository.db_path.parent / repository.list_raw_files(data_type="syslog")[0]["relative_path"]
-    raw_rows = [json.loads(line) for line in raw_path.read_text(encoding="utf-8").splitlines()]
+    raw_file = repository.list_raw_files(data_type="syslog")[0]
+    assert raw_file["status"] == "RAW_PURGED"
+    raw_path = repository.db_path.parent / raw_file["relative_path"]
+    gzip_path = repository.db_path.parent / raw_file["gzip_path"]
+    assert not raw_path.exists()
+    assert gzip_path.is_file()
+    with gzip.open(gzip_path, "rt", encoding="utf-8") as handle:
+        raw_rows = [json.loads(line) for line in handle]
     assert [row["global_receive_sequence"] for row in raw_rows] == [1, 2]
     assert [row["source_receive_sequence"] for row in raw_rows] == [1, 2]
     assert raw_rows[0]["facility"] == "local7" and raw_rows[0]["severity"] == "notice"

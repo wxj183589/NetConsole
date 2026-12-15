@@ -810,7 +810,8 @@ def test_manual_restart_persists_raw_and_checkpoint_before_audit(tmp_path: Path)
 
     row, = repository.list_raw_files(data_type="syslog")
     assert row["record_count"] == 12
-    assert row["status"] == "CLOSED"
+    assert row["status"] == "RAW_PURGED"
+    assert (repository.db_path.parent / row["gzip_path"]).is_file()
     assert row["parse_status"] == "PARSED"
     assert receiver.health_snapshot()["parsed"] == 12
     event, = repository.list_events("run-1", event_type="backend_shutdown_quiesced")

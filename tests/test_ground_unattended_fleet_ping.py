@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import gzip
 import threading
 import time
 from datetime import datetime, timedelta
@@ -376,7 +377,7 @@ def test_fleet_hour_segments_compress_and_stop_timeout_keeps_run_for_retry(tmp_p
     real_stop = compressor.stop
     try:
         fleet.update_targets([target])
-        assert fleet._raw_writer.max_file_size_bytes == 10 * 1024 * 1024
+        assert fleet._raw_writer.max_file_size_bytes == 20 * 1024 * 1024
         for seq, hour in enumerate((10, 11), start=1):
             fleet._record_sample(FpingV5Sample(
                 ts=f"2026-07-25T{hour}:00:00+08:00", target=target.target_ip,
@@ -468,10 +469,12 @@ def test_ping_compressor_recovers_registered_abruptly_closed_segment(tmp_path) -
     compressor = RawCompressionWorker(repository=repository, run_id="recovered-run", data_type="ping")
     assert compressor.stop()
     registered = repository.get_raw_file("recovered-ping")
-    assert registered["status"] == "RECOVERED"
+    assert registered["status"] == "RAW_PURGED"
     assert registered["gzip_path"] == "recovered.ndjson.gz"
     assert compressor.snapshot()["compression_pending_count"] == 0
-    assert path.read_text(encoding="utf-8") == raw
+    assert not path.exists()
+    with gzip.open(repository.db_path.parent / registered["gzip_path"], "rt", encoding="utf-8") as handle:
+        assert handle.read() == raw
 
 
 def test_timeline_marks_loss_unknown_when_snapshot_exceeds_tolerance(tmp_path) -> None:

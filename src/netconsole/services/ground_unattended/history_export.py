@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import base64
+import gzip
 import hashlib
 import json
 from contextlib import closing
@@ -76,6 +77,14 @@ def _export_rows(payload, should_cancel):
                 if source.read(1):
                     raise ValueError("Quick Ping 原始分段大小不一致")
             return
+        gzip_relative = str(registered.get("gzip_path") or "")
+        if gzip_relative:
+            gzip_path = stream._registered_path(gzip_relative)
+            if gzip_path.is_file():
+                with gzip.open(gzip_path, "rb") as source:
+                    for line in source:
+                        yield line, relative
+                return
         if kind == "heartbeat":
             try:
                 for line, _ in _active_lines(path, allow_incomplete_tail=registered.get("status") == "OPEN"):
@@ -306,12 +315,22 @@ def export_ground_archive_syslog(
                     raise GroundArchiveReadError("登记的原始文件缺少就绪归档")
                 lines = (line for line, _ in reader.iter_registered_lines(inspection, registered))
             else:
-                if run.get("state") != "COMPLETED" or registered.get("status") != "CLOSED":
+                if run.get("state") != "COMPLETED" or registered.get("status") not in {
+                    "CLOSED", "RAW_DELETE_PENDING", "RAW_PURGED"
+                }:
                     raise GroundArchiveReadError("原始 Syslog 尚未关闭")
                 relative = Path(registered["relative_path"])
                 if relative.parts[:2] != ("active", run.get("run_date")):
                     raise GroundArchiveReadError("原始 Syslog 登记路径不属于所选运行日期")
-                lines = stream._registered_path(str(relative)).open("rb")
+                raw_path = stream._registered_path(str(relative))
+                if raw_path.is_file():
+                    lines = raw_path.open("rb")
+                else:
+                    gzip_relative = str(registered.get("gzip_path") or "")
+                    gzip_path = stream._registered_path(gzip_relative) if gzip_relative else None
+                    if gzip_path is None or not gzip_path.is_file():
+                        raise GroundArchiveReadError("原始 Syslog 与 GZIP 文件均不可读取")
+                    lines = gzip.open(gzip_path, "rb")
             source_digest = hashlib.sha256()
             with closing(lines), output.open(entry, "w", force_zip64=True) as member:
                 for scanned, line in enumerate(lines, 1):

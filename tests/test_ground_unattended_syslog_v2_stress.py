@@ -139,7 +139,11 @@ def test_ground_syslog_tcp_and_udp_share_one_persistence_pipeline(tmp_path, capl
     records = []
     for row in receiver.repository.list_raw_files(data_type="syslog"):
         path = receiver.repository.db_path.parent / row["relative_path"]
-        records.extend(json.loads(line) for line in path.read_text(encoding="utf-8").splitlines())
+        source = path.open(encoding="utf-8") if path.is_file() else gzip.open(
+            receiver.repository.db_path.parent / row["gzip_path"], "rt", encoding="utf-8"
+        )
+        with source:
+            records.extend(json.loads(line) for line in source)
     assert sorted(base64.b64decode(row["raw_bytes_base64"]) for row in records) == sorted([chinese, numeric, second, udp])
     history = GroundRawStreamQueryService(receiver.repository).syslog_records(run_id="stress")
     assert history["total"] == 4
@@ -164,7 +168,11 @@ def test_ground_syslog_tcp_keeps_idle_device_connection(tmp_path):
     records = []
     for row in receiver.repository.list_raw_files(data_type="syslog"):
         path = receiver.repository.db_path.parent / row["relative_path"]
-        records.extend(json.loads(line) for line in path.read_text(encoding="utf-8").splitlines())
+        source = path.open(encoding="utf-8") if path.is_file() else gzip.open(
+            receiver.repository.db_path.parent / row["gzip_path"], "rt", encoding="utf-8"
+        )
+        with source:
+            records.extend(json.loads(line) for line in source)
     assert [base64.b64decode(row["raw_bytes_base64"]) for row in records] == [marker]
 
 
@@ -246,7 +254,10 @@ def test_20000_mock_ingress_burst_keeps_raw_and_bounded_queues(tmp_path: Path, m
     actual = {}
     for row in receiver.repository.list_raw_files(data_type="syslog"):
         path = receiver.repository.db_path.parent / row["relative_path"]
-        with path.open(encoding="utf-8") as handle:
+        source = path.open(encoding="utf-8") if path.is_file() else gzip.open(
+            receiver.repository.db_path.parent / row["gzip_path"], "rt", encoding="utf-8"
+        )
+        with source as handle:
             for line in handle:
                 record = json.loads(line)
                 sequence = record["global_receive_sequence"]
@@ -281,11 +292,10 @@ def test_real_10mib_rotation_and_gzip_roundtrip(tmp_path: Path, data_type: str) 
     indexes = []
     for row in rows:
         assert 0 < row["size_bytes"] <= limit
-        path = repository.db_path.parent / row["relative_path"]
         with gzip.open(repository.db_path.parent / row["gzip_path"], "rb") as compressed:
-            assert compressed.read() == path.read_bytes()
-        with path.open(encoding="utf-8") as handle:
-            indexes.extend(json.loads(line)["index"] for line in handle)
+            payload = compressed.read()
+        assert len(payload) == row["size_bytes"]
+        indexes.extend(json.loads(line)["index"] for line in payload.decode("utf-8").splitlines())
     assert sorted(indexes) == list(range(200))
     assert worker.snapshot()["compression_completed_count"] == 2
 
@@ -403,5 +413,10 @@ def test_enospc_raw_write_is_counted_and_reported_then_receiver_recovers(tmp_pat
     assert "injected disk full" in errors[0]["details"]["error"]
     rows = receiver.repository.list_raw_files(data_type="syslog")
     assert sum(row["record_count"] for row in rows) == 1
-    raw = (receiver.repository.db_path.parent / rows[0]["relative_path"]).read_text(encoding="utf-8")
+    raw_path = receiver.repository.db_path.parent / rows[0]["relative_path"]
+    if raw_path.is_file():
+        raw = raw_path.read_text(encoding="utf-8")
+    else:
+        with gzip.open(receiver.repository.db_path.parent / rows[0]["gzip_path"], "rt", encoding="utf-8") as handle:
+            raw = handle.read()
     assert "recovered" in raw and "unavailable" not in raw

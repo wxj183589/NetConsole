@@ -195,7 +195,9 @@ def test_short_udp_burst_50_trains_100_mrs_preserves_raw_and_position_metrics(
     for row in raw_files:
         raw_path = repository.db_path.parent / str(row["relative_path"])
         gzip_path = repository.db_path.parent / str(row["gzip_path"])
-        assert raw_path.is_file()
+        assert row["status"] == "RAW_PURGED"
+        assert not raw_path.exists()
+        assert gzip_path.is_file()
         assert gzip_path.is_file()
         with gzip.open(gzip_path, "rb") as handle:
             assert handle.read(1)

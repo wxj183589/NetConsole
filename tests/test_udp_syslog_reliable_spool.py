@@ -6,6 +6,7 @@ import subprocess
 import sys
 import errno
 import gzip
+import json
 import threading
 import time
 from contextlib import closing
@@ -19,6 +20,7 @@ import netconsole.services.ground_unattended.syslog_runtime as syslog_runtime
 from netconsole.core.database import Database
 from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
 from netconsole.services.ground_unattended.syslog_runtime import (
+    RAW_SEGMENT_BYTES,
     RawCompressionWorker,
     RawStreamWriter,
     SyslogUdpReceiver,
@@ -382,7 +384,8 @@ def test_gzip_duplicate_submission_and_transient_failure(tmp_path: Path, monkeyp
     assert calls == 2
     assert worker.snapshot()["compression_submitted_count"] == 1
     assert worker.snapshot()["compression_completed_count"] == 1
-    assert path.is_file()
+    assert not path.is_file()
+    assert repository.get_raw_file(file_id)["status"] == "RAW_PURGED"
     assert repository.get_raw_file(file_id)["gzip_path"]
 
 
@@ -843,12 +846,179 @@ def test_raw_syslog_size_rollover_compresses_closed_files_in_background(
     for item in files:
         raw_path = repository.db_path.parent / str(item["relative_path"])
         gzip_path = repository.db_path.parent / str(item["gzip_path"])
-        assert raw_path.is_file()
-        assert raw_path.stat().st_size <= 100
+        assert not raw_path.is_file()
+        assert item["status"] == "RAW_PURGED"
         assert gzip_path.is_file()
         with gzip.open(gzip_path, "rt", encoding="utf-8") as compressed:
             assert '"raw_text":"' + "x" * 28 + '"' in compressed.read()
     assert worker.snapshot()["compression_completed_count"] == 2
+
+
+def test_raw_segment_exact_20_mib_boundary_rotates_without_splitting_record(
+    tmp_path: Path,
+) -> None:
+    repository = GroundUnattendedRepository(
+        tmp_path / "ground" / "index.sqlite", site_id="site-a"
+    )
+    worker = RawCompressionWorker(repository=repository, run_id="exact-20mib")
+    writer = RawStreamWriter(
+        root=tmp_path / "ground" / "active" / "realtime",
+        repository=repository,
+        site_id="site-a",
+        run_id="exact-20mib",
+        run_date="2026-09-04",
+        data_type="syslog",
+        flush_records=1,
+        defer_registry=True,
+        max_file_size_bytes=RAW_SEGMENT_BYTES,
+        compression_worker=worker,
+    )
+    empty = {"train_id": "train-a", "mr_role": "CT", "raw_text": ""}
+    overhead = len((json.dumps(empty, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+    exact = {**empty, "raw_text": "x" * (RAW_SEGMENT_BYTES - overhead)}
+    encoded = (json.dumps(exact, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+    assert len(encoded) == RAW_SEGMENT_BYTES
+    stamp = datetime(2026, 9, 4, 10, 0, tzinfo=timezone.utc)
+    writer.write(exact, stamp)
+    assert writer.open_file_count == 0
+    writer.write({**empty, "raw_text": "tail"}, stamp)
+    writer.close()
+    assert writer.flush_metadata(timeout=10)
+    assert worker.stop(timeout=10)
+
+    rows = repository.list_raw_files(data_type="syslog")
+    sizes = [row["size_bytes"] for row in rows]
+    assert len(rows) == 2
+    assert RAW_SEGMENT_BYTES in sizes
+    assert all(0 < size <= RAW_SEGMENT_BYTES for size in sizes)
+    assert all(row["status"] == "RAW_PURGED" for row in rows)
+    assert all(
+        (repository.db_path.parent / row["gzip_path"]).is_file() for row in rows
+    )
+
+
+def test_raw_delete_failure_keeps_pending_and_restart_retries(tmp_path: Path, monkeypatch) -> None:
+    repository = GroundUnattendedRepository(
+        tmp_path / "ground" / "index.sqlite", site_id="site-a"
+    )
+    raw = repository.db_path.parent / "pending.ndjson"
+    raw.write_text('{"sample_id":"pending"}\n', encoding="utf-8")
+    repository.upsert_raw_file(
+        {
+            "file_id": "pending-raw",
+            "run_id": "pending-run",
+            "data_type": "syslog",
+            "relative_path": raw.name,
+            "record_count": 1,
+            "status": "CLOSED",
+            "archive_status": "PENDING",
+        }
+    )
+    original_unlink = Path.unlink
+
+    def block_registered_raw(path: Path, *args, **kwargs):
+        if path == raw:
+            raise PermissionError("simulated Windows sharing violation")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", block_registered_raw)
+    first = RawCompressionWorker(repository=repository, run_id="pending-run")
+    _wait_until(
+        lambda: repository.get_raw_file("pending-raw")["status"]
+        == "RAW_DELETE_PENDING"
+    )
+    assert first.stop(timeout=10)
+    assert raw.is_file()
+    assert repository.count_pending_raw_cleanup(run_id="pending-run", data_type="syslog") == 1
+
+    monkeypatch.setattr(Path, "unlink", original_unlink)
+    second = RawCompressionWorker(repository=repository, run_id="pending-run")
+    try:
+        _wait_until(
+            lambda: repository.get_raw_file("pending-raw")["status"]
+            == "RAW_PURGED"
+        )
+    finally:
+        assert second.stop(timeout=10)
+    assert not raw.exists()
+
+
+def test_broken_raw_symlink_stays_pending_instead_of_being_purged(tmp_path: Path) -> None:
+    repository = GroundUnattendedRepository(
+        tmp_path / "ground" / "index.sqlite", site_id="site-a"
+    )
+    raw = repository.db_path.parent / "broken.ndjson"
+    try:
+        raw.symlink_to(tmp_path / "missing.ndjson")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symbolic links unavailable: {exc}")
+    repository.upsert_raw_file(
+        {
+            "file_id": "broken-raw",
+            "run_id": "broken-run",
+            "data_type": "syslog",
+            "relative_path": raw.name,
+            "record_count": 1,
+            "status": "CLOSED",
+            "archive_status": "PENDING",
+            "gzip_path": "broken.ndjson.gz",
+            "size_bytes": 1,
+            "sha256": "not-used-before-raw-verification",
+        }
+    )
+    worker = RawCompressionWorker(repository=repository, run_id="broken-run")
+    try:
+        worker._finalize_raw_purge(
+            repository.get_raw_file("broken-raw"), raw, "broken.ndjson.gz"
+        )
+    finally:
+        assert worker.stop(timeout=10)
+
+    assert repository.get_raw_file("broken-raw")["status"] == "RAW_DELETE_PENDING"
+    assert raw.is_symlink()
+
+
+def test_two_workers_same_file_leave_one_verified_gzip_and_no_raw(tmp_path: Path) -> None:
+    repository = GroundUnattendedRepository(
+        tmp_path / "ground" / "index.sqlite", site_id="site-a"
+    )
+    writer = RawStreamWriter(
+        root=tmp_path / "ground" / "active",
+        repository=repository,
+        site_id="site-a",
+        run_id="same-file",
+        run_date="2026-09-04",
+        data_type="syslog",
+    )
+    file_id, _ = writer.write(
+        {"train_id": "train-a", "mr_role": "CT", "raw_text": "same"},
+        datetime(2026, 9, 4, 10, 0, tzinfo=timezone.utc),
+    )
+    writer.close()
+    row = repository.get_raw_file(file_id)
+    raw_path = repository.db_path.parent / row["relative_path"]
+    first = RawCompressionWorker(repository=repository, run_id="same-file")
+    second = RawCompressionWorker(repository=repository, run_id="same-file")
+    first.stop(timeout=10)
+    second.stop(timeout=10)
+    errors: list[BaseException] = []
+
+    def run(worker: RawCompressionWorker) -> None:
+        try:
+            worker._compress(row, raw_path)
+        except BaseException as exc:  # pragma: no cover - assertion below reports it
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(worker,)) for worker in (first, second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not errors
+    current = repository.get_raw_file(file_id)
+    assert current["status"] == "RAW_PURGED"
+    assert not raw_path.exists()
+    assert (repository.db_path.parent / current["gzip_path"]).is_file()
 
 
 def test_raw_syslog_compression_failure_keeps_original_and_records_health(
@@ -947,6 +1117,49 @@ def test_raw_gzip_registration_preserves_concurrent_updates(
         assert (repository.db_path.parent / row["gzip_path"]).is_file()
 
 
+def test_raw_gzip_identity_race_removes_unregistered_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = GroundUnattendedRepository(
+        tmp_path / "ground" / "index.sqlite", site_id="site-a"
+    )
+    raw = repository.db_path.parent / "identity-race.ndjson"
+    raw.write_text('{"sample_id":"identity-race"}\n', encoding="utf-8")
+    repository.upsert_raw_file(
+        {
+            "file_id": "identity-race",
+            "run_id": "identity-race-run",
+            "data_type": "syslog",
+            "relative_path": raw.name,
+            "record_count": 1,
+            "status": "CLOSED",
+            "archive_status": "PENDING",
+            "size_bytes": 0,
+            "sha256": "",
+        }
+    )
+    update = repository.update_raw_gzip_identity
+
+    def archive_before_identity(file_id: str, *, size_bytes: int, sha256: str) -> bool:
+        repository.mark_raw_files_archived("identity-race-run", "archives/run.zip")
+        return update(file_id, size_bytes=size_bytes, sha256=sha256)
+
+    monkeypatch.setattr(repository, "update_raw_gzip_identity", archive_before_identity)
+    worker = RawCompressionWorker(repository=repository, run_id="manual-identity-race")
+    worker.stop(timeout=10)
+    row = repository.get_raw_file("identity-race")
+    assert row is not None
+    with pytest.raises(RuntimeError, match="identity update"):
+        worker._compress(row, raw)
+
+    current = repository.get_raw_file("identity-race")
+    assert current is not None
+    assert current["archive_status"] == "ARCHIVED"
+    assert current["compressed_path"] == "archives/run.zip"
+    assert not raw.with_name(raw.name + ".gz").exists()
+    assert raw.is_file()
+
+
 def test_raw_metadata_preserves_open_close_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1026,10 +1239,10 @@ def test_receiver_metadata_timeout_keeps_owner_and_compressor_until_retry(
         assert compressor.snapshot()["compression_submitted_count"] == 1
         assert compressor.snapshot()["compression_completed_count"] == 1
         row = repository.list_raw_files(data_type="syslog")[0]
-        assert row["status"] == "CLOSED"
+        assert row["status"] == "RAW_PURGED"
         assert row["gzip_path"]
         with gzip.open(repository.db_path.parent / row["gzip_path"], "rb") as handle:
-            assert handle.read() == (repository.db_path.parent / row["relative_path"]).read_bytes()
+            assert handle.read()
     finally:
         release_metadata.set()
         receiver.stop(timeout_seconds=10)

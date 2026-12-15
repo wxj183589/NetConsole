@@ -4087,11 +4087,120 @@ class GroundUnattendedRepository:
             cursor = conn.execute(
                 "UPDATE ground_unattended_raw_files SET gzip_path=?, updated_at=? "
                 "WHERE site_id=? AND file_id=? "
-                "AND (status='CLOSED' OR (data_type='ping' AND status='RECOVERED')) "
+                "AND status IN ('CLOSED','RECOVERED','RAW_DELETE_PENDING') "
                 "AND archive_status!='ARCHIVED'",
                 (relative_path, _now(), self.site_id, file_id),
             )
             return cursor.rowcount == 1
+
+    def mark_raw_file_delete_pending(
+        self, file_id: str, relative_path: str
+    ) -> bool:
+        """Move a verified gzip registration into the safe raw-delete phase."""
+        with self._transaction(busy_timeout_ms=500) as conn:
+            cursor = conn.execute(
+                "UPDATE ground_unattended_raw_files SET status='RAW_DELETE_PENDING', updated_at=? "
+                "WHERE site_id=? AND file_id=? AND gzip_path=? "
+                "AND archive_status!='ARCHIVED' "
+                "AND status IN ('CLOSED','RECOVERED','RAW_DELETE_PENDING')",
+                (_now(), self.site_id, file_id, relative_path),
+            )
+            return cursor.rowcount == 1
+
+    def update_raw_gzip_identity(
+        self, file_id: str, *, size_bytes: int, sha256: str
+    ) -> bool:
+        with self._transaction(busy_timeout_ms=500) as conn:
+            cursor = conn.execute(
+                "UPDATE ground_unattended_raw_files SET size_bytes=?, sha256=?, updated_at=? "
+                "WHERE site_id=? AND file_id=? AND gzip_path!='' "
+                "AND archive_status!='ARCHIVED'",
+                (
+                    max(0, int(size_bytes)),
+                    str(sha256),
+                    _now(),
+                    self.site_id,
+                    file_id,
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def mark_raw_file_purged(self, file_id: str, relative_path: str) -> bool:
+        """Record that the verified raw NDJSON no longer exists."""
+        with self._transaction(busy_timeout_ms=500) as conn:
+            cursor = conn.execute(
+                "UPDATE ground_unattended_raw_files SET status='RAW_PURGED', updated_at=? "
+                "WHERE site_id=? AND file_id=? AND gzip_path=? "
+                "AND status='RAW_DELETE_PENDING'",
+                (_now(), self.site_id, file_id, relative_path),
+            )
+            return cursor.rowcount == 1
+
+    def list_pending_raw_cleanup(
+        self,
+        *,
+        run_id: str = "",
+        data_type: str = "",
+        limit: int = 128,
+        exclude_file_ids: Iterable[str] = (),
+    ) -> list[dict[str, Any]]:
+        """Return gzip-registered files whose raw copy still needs deletion."""
+        where = [
+            "site_id=?",
+            "status='RAW_DELETE_PENDING'",
+            "gzip_path!=''",
+            "archive_status!='ARCHIVED'",
+        ]
+        params: list[Any] = [self.site_id]
+        if run_id:
+            where.append("run_id=?")
+            params.append(run_id)
+        if data_type:
+            where.append("data_type=?")
+            params.append(data_type)
+        excluded = tuple(
+            dict.fromkeys(
+                str(file_id).strip()
+                for file_id in exclude_file_ids
+                if str(file_id).strip()
+            )
+        )
+        if excluded:
+            placeholders = ", ".join("?" for _ in excluded)
+            where.append(f"file_id NOT IN ({placeholders})")
+            params.extend(excluded)
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM ground_unattended_raw_files "
+                f"WHERE {' AND '.join(where)} "
+                "ORDER BY start_time, created_at, file_id LIMIT ?",
+                (*params, max(1, min(int(limit), 1000))),
+            ).fetchall()
+        return [_decode_row(row) for row in rows]
+
+    def count_pending_raw_cleanup(
+        self, *, run_id: str = "", data_type: str = ""
+    ) -> int:
+        where = [
+            "site_id=?",
+            "status='RAW_DELETE_PENDING'",
+            "gzip_path!=''",
+            "archive_status!='ARCHIVED'",
+        ]
+        params: list[Any] = [self.site_id]
+        if run_id:
+            where.append("run_id=?")
+            params.append(run_id)
+        if data_type:
+            where.append("data_type=?")
+            params.append(data_type)
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM ground_unattended_raw_files "
+                f"WHERE {' AND '.join(where)}",
+                params,
+            ).fetchone()
+        return int(row[0] if row else 0)
 
     def list_pending_raw_compression(
         self,
@@ -4109,7 +4218,7 @@ class GroundUnattendedRepository:
         """
         where = [
             "site_id=?",
-            "(status='CLOSED' OR (data_type='ping' AND status='RECOVERED'))",
+            "status IN ('CLOSED','RECOVERED')",
             "archive_status!='ARCHIVED'",
             "(gzip_path IS NULL OR gzip_path='')",
         ]
@@ -4145,7 +4254,7 @@ class GroundUnattendedRepository:
     ) -> int:
         where = [
             "site_id=?",
-            "(status='CLOSED' OR (data_type='ping' AND status='RECOVERED'))",
+            "status IN ('CLOSED','RECOVERED')",
             "archive_status!='ARCHIVED'",
             "(gzip_path IS NULL OR gzip_path='')",
         ]
@@ -4369,7 +4478,7 @@ class GroundUnattendedRepository:
             cursor = conn.execute(
                 "UPDATE ground_unattended_raw_files SET archive_status='ARCHIVED', "
                 "compressed_path=?, gzip_path='', updated_at=? WHERE site_id=? AND run_id=? "
-                "AND status IN ('CLOSED','RECOVERED')",
+                "AND status IN ('CLOSED','RECOVERED','RAW_DELETE_PENDING','RAW_PURGED')",
                 (compressed_path, _now(), self.site_id, run_id),
             )
         return int(cursor.rowcount)
