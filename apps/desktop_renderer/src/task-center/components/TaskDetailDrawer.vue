@@ -199,6 +199,17 @@ const taskDevices = computed(() => (presentation.value?.devices || []).map(devic
 const visibleTaskDevices = computed(() => showAllDevices.value ? taskDevices.value : taskDevices.value.slice(0, 3))
 const failedTaskDevices = computed(() => taskDevices.value.filter(device => device.reason || /fail|error|timeout/i.test(device.status)))
 
+function deviceStatusLabel(status: string): string {
+  const normalized = status.toUpperCase()
+  if (normalized === 'SUCCESS' || normalized === 'COMPLETED') return '成功'
+  if (normalized === 'FAILED' || normalized === 'ERROR') return '失败'
+  if (normalized === 'CONNECTION_INCOMPLETE') return '连接资料不完整'
+  if (normalized === 'EXCLUDED') return '主动排除'
+  if (normalized === 'CANCELLED') return '用户取消'
+  if (normalized === 'SKIPPED') return '已跳过'
+  return status
+}
+
 function openDeviceArchive(id: string): void {
   void workspace.openOrActivateRoute(router.resolve({ name: 'device-detail', params: { deviceId: id } }).fullPath)
 }
@@ -242,7 +253,7 @@ const showCurrentProcessing = computed(() => {
 const currentPhaseLabel = computed(() => phaseLabel(String(selectedDetails.value.phase || store.selected?.stage || '')))
 const currentApProgress = computed(() => {
   const completed = numberDetail('fit_ap_completed', numberDetail('completed', 0))
-  const total = numberDetail('fit_ap_total', numberDetail('total', 0))
+  const total = numberDetail('fit_ap_current_target_count', numberDetail('fit_ap_total', numberDetail('total', 0)))
   return total ? `${completed} / ${total}` : '--'
 })
 const selectedBusinessStatus = computed(() => (
@@ -734,6 +745,7 @@ function handleClosed(): void {
                   <button v-if="device.linked" type="button" class="task-text-button" @click="openDeviceArchive(device.id)">{{ device.name }}</button>
                   <span v-else>{{ device.name }}</span>
                   <small v-if="device.address"> · {{ device.address }}</small>
+                  <small v-if="device.status"> · {{ deviceStatusLabel(device.status) }}</small>
                 </div>
                 <button v-if="taskDevices.length > 3" type="button" class="task-text-button" @click="showAllDevices = !showAllDevices">{{ showAllDevices ? '收起设备' : `查看全部 ${taskDevices.length} 台设备` }}</button>
               </dd>

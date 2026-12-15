@@ -72,6 +72,14 @@ describe('ConsoleWorkspaceView responsive toolbar', () => {
     expect(source).toContain('color: var(--nc-text-code-success)')
   })
 
+  it('uses a stable paste task identity instead of Vue proxy identity', () => {
+    expect(terminalPaneSource).toContain('activePasteTaskId.value !== pasteTaskId')
+    expect(terminalPaneSource).toContain('activePasteTaskId.value === pasteTaskId')
+    expect(terminalPaneSource).toContain('@click="cancelPaste"')
+    expect(terminalPaneSource).not.toContain('pasteProgress.value !== progress')
+    expect(terminalPaneSource).not.toContain('pasteProgress.value === progress')
+  })
+
   it('opens a registered device passed from device management exactly once', () => {
     expect(workspaceSource).toContain("query.device_uuid")
     expect(workspaceSource).toContain('openRequestedDevice(requestedDeviceUuid')

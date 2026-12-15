@@ -591,6 +591,7 @@ describe('Job Center saved artifact capability lifecycle', () => {
         round: 1,
         fit_ap_completed: 37,
         fit_ap_total: 974,
+        fit_ap_current_target_count: 184,
         success_count: 31,
         failed_count: 6,
         effective_concurrency: 64,
@@ -635,7 +636,7 @@ describe('Job Center saved artifact capability lifecycle', () => {
     expect(text).toContain('bc5a-3457-a920')
     expect(text).toContain('10.122.223.4')
     expect(text).toContain('01-小洋江站')
-    expect(text).toContain('37 / 974')
+    expect(text).toContain('37 / 184')
     expect(text).toContain('31 / 6')
     expect(text).toContain('连接超时')
     const logRows = descendants(root).filter((target) => target.props.class && String(target.props.class).includes('log-line'))

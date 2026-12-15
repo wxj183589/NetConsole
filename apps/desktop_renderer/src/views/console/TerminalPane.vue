@@ -142,6 +142,8 @@ async function readClipboard(): Promise<string | null> {
 const pendingPaste = ref<{ text: string; send: (text: string) => void }>()
 let pasteSending = false
 const pasteProgress = ref<{ sent: number; total: number; currentLine: number }>()
+let pasteTaskSequence = 0
+const activePasteTaskId = ref<number>()
 let latestGeneration: number | undefined
 let latestConnectionState: string | undefined
 const usableTransport = () => !latestConnectionState || latestConnectionState === 'CONNECTED'
@@ -166,6 +168,7 @@ async function deliverPaste(text: string, requireFocus: boolean, firstLineNumber
   const connection = socket
   const sessionId = props.session.session_id
   const generation = latestGeneration
+  const pasteTaskId = ++pasteTaskSequence
   pasteSending = true
   const synchronized = !requireFocus
   const lines = terminalPasteLines(text, firstLineNumber)
@@ -195,7 +198,10 @@ async function deliverPaste(text: string, requireFocus: boolean, firstLineNumber
   pasteFailure.value = undefined
   try {
     const interval = describeTerminalPaste(text).hasConfigCommand ? 200 : 30
-    if (progress) pasteProgress.value = progress
+    if (progress) {
+      activePasteTaskId.value = pasteTaskId
+      pasteProgress.value = progress
+    }
     for (const [index, line] of lines.entries()) {
       if (disposed || socket !== connection || target !== terminal || generation !== latestGeneration
         || props.session.session_id !== sessionId || !usableTransport() || terminalEnded()
@@ -203,11 +209,11 @@ async function deliverPaste(text: string, requireFocus: boolean, firstLineNumber
         fail(index, stateFailureReason())
         return
       }
-      if (progress && pasteProgress.value !== progress) {
+      if (progress && activePasteTaskId.value !== pasteTaskId) {
         fail(index, '用户已停止发送，剩余命令未发送', 'CANCELLED')
         return
       }
-      if (progress) progress.currentLine = line.lineNumber
+      if (progress && pasteProgress.value) pasteProgress.value.currentLine = line.lineNumber
       receivingSynchronizedPaste = true
       try {
         target.paste(line.payload)
@@ -217,13 +223,23 @@ async function deliverPaste(text: string, requireFocus: boolean, firstLineNumber
       } finally {
         receivingSynchronizedPaste = false
       }
-      if (progress && pasteProgress.value === progress) progress.sent = line.lineNumber
+      if (progress && activePasteTaskId.value === pasteTaskId && pasteProgress.value) {
+        pasteProgress.value.sent = line.lineNumber
+      }
       if (index < lines.length - 1) await new Promise(resolve => setTimeout(resolve, interval))
     }
   } finally {
-    if (pasteProgress.value === progress) pasteProgress.value = undefined
+    if (activePasteTaskId.value === pasteTaskId) {
+      activePasteTaskId.value = undefined
+      pasteProgress.value = undefined
+    }
     pasteSending = false
   }
+}
+
+function cancelPaste(): void {
+  activePasteTaskId.value = undefined
+  pasteProgress.value = undefined
 }
 
 function retryFailedPaste(): void {
@@ -710,7 +726,7 @@ defineExpose({ clear, fit, focus, search, inspect, executeMenuFunction, sendInpu
     <div ref="host" class="terminal-host" />
     <div v-if="pasteProgress" class="terminal-paste-progress" @pointerdown.prevent>
       <span role="status">{{ t('console.paste.sending', '正在发送粘贴内容') }} · 已完成 {{ pasteProgress.sent }}/{{ pasteProgress.total }} · 第 {{ pasteProgress.currentLine }} 行</span>
-      <button type="button" @click="pasteProgress = undefined">{{ t('console.paste.stop', '停止发送') }}</button>
+      <button type="button" @click="cancelPaste">{{ t('console.paste.stop', '停止发送') }}</button>
     </div>
     <div v-if="pasteFailure" class="terminal-paste-failure" role="alert" @pointerdown.stop>
       <span>第 {{ pasteFailure.line }}/{{ pasteFailure.total }} 行未发送：{{ pasteFailure.reason }}<template v-if="pasteFailure.kind === 'DELIVERY_UNKNOWN'">（请注意，重试可能重复发送）</template></span>

@@ -53,4 +53,21 @@ describe('task detail presentation', () => {
     expect(detail.devices.map(({ name }) => name)).toEqual(['AP-01', 'AP-02'])
     expect(detail.failure?.details).toEqual(['第二项失败'])
   })
+
+  it('shows skipped targets with stable labels, addresses, and distinct statuses', () => {
+    const detail = presentTaskDetail(task({
+      details: {
+        skipped: [
+          { target_type: 'FIT_AP', target_name: 'AP-missing', target_ip: '192.0.2.10', reason: 'connection_incomplete' },
+          { target_type: 'AP', name: 'AP-excluded', host: '192.0.2.11', reason: 'excluded_work_scope' },
+          { target_type: 'SWITCH', name: 'SW-cancelled', host: '192.0.2.12', reason: 'cancelled' },
+        ],
+      },
+    }))
+    expect(detail.devices).toEqual([
+      { id: '', name: 'AP-missing', address: '192.0.2.10', model: '', status: 'CONNECTION_INCOMPLETE', reason: 'connection_incomplete' },
+      { id: '', name: 'AP-excluded', address: '192.0.2.11', model: '', status: 'EXCLUDED', reason: 'excluded_work_scope' },
+      { id: '', name: 'SW-cancelled', address: '192.0.2.12', model: '', status: 'CANCELLED', reason: 'cancelled' },
+    ])
+  })
 })

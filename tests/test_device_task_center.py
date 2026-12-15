@@ -89,6 +89,7 @@ def runtime(tmp_path: Path):
     app.state.feature_gate = FeatureGate(paths.app_root)
     app.state.task_service = tasks
     app.state.site_process_adapter = adapter
+    app.state.paths = paths
     app.state.device_task_application_service = device_task_service.DeviceTaskApplicationService(tasks, adapter)
     app.state.device_management_service = SimpleNamespace(current_site_id=lambda: "demo")
     app.include_router(router)

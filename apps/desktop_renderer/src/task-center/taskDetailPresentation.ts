@@ -48,16 +48,24 @@ function reason(entry: Details): string {
   return text(entry.safe_message, entry.error_message, entry.error_summary, entry.failure_reason, entry.message, entry.reason, entry.reason_code)
 }
 
+function skippedStatus(entry: Details): string {
+  const value = text(entry.status, entry.reason_code, entry.reason).toLowerCase()
+  if (value.includes('cancel') || value.includes('取消')) return 'CANCELLED'
+  if (value.includes('connection_incomplete') || value.includes('资料不完整')) return 'CONNECTION_INCOMPLETE'
+  if (value.includes('excluded') || value.includes('排除')) return 'EXCLUDED'
+  return 'SKIPPED'
+}
+
 function deviceRow(entry: Details, fallbackStatus = ''): TaskDetailDevice {
   const snapshot = { ...record(entry.device), ...record(entry.device_snapshot), ...entry }
   const id = text(snapshot.ap_uuid, snapshot.device_uuid, snapshot.device_id)
-  const name = text(snapshot.ap_name, snapshot.device_name, snapshot.name)
+  const name = text(snapshot.ap_name, snapshot.device_name, snapshot.target_name, snapshot.name)
   const state = text(snapshot.collect_status, snapshot.status, fallbackStatus)
     || (snapshot.success === true ? 'SUCCESS' : snapshot.success === false ? 'FAILED' : '')
   return {
     id,
     name: name === id || /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(name) ? '' : name,
-    address: text(snapshot.ap_ip, snapshot.management_address, snapshot.primary_address, snapshot.management_ip, snapshot.host, snapshot.address),
+    address: text(snapshot.ap_ip, snapshot.target_ip, snapshot.device_ip, snapshot.management_address, snapshot.primary_address, snapshot.management_ip, snapshot.host, snapshot.address),
     model: text(snapshot.device_model, snapshot.ap_model, snapshot.model),
     status: state,
     reason: /^(success|succeeded|completed|ok)$/i.test(state) ? '' : text(
@@ -96,6 +104,10 @@ function devicesForTask(task: TaskItem, detail: Details, logs: readonly TaskLogL
   for (const item of rows(detail.failures)) {
     const entry = record(item)
     append(deviceRow(entry, 'FAILED'), entry.target_type === 'FIT_AP' && !entry.ap_uuid)
+  }
+  for (const item of rows(detail.skipped)) {
+    const entry = record(item)
+    append(deviceRow(entry, skippedStatus(entry)))
   }
   if (task.device_id || task.device_name || detail.device || detail.device_snapshot) {
     append(deviceRow({
