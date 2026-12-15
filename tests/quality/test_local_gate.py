@@ -128,8 +128,23 @@ def test_pytest_step_uses_a_separate_conftest_namespace(tmp_path: Path) -> None:
     )
     step = _pytest_step("python-full", (), context)
     basetemp = Path(step.argv[-1])
-    assert basetemp == tmp_path / "_runs" / "local-gate-tests" / "gate-unit" / "pytest-python-full"
+    assert basetemp == tmp_path / "_runs" / "local-gate-tests" / "gate-unit-python-full" / "pytest-python-full"
     assert not basetemp.exists()
+
+
+def test_run_step_namespaces_each_pytest_run_id(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    observed: dict[str, str] = {}
+
+    def fake_run(_argv, *, env, **_kwargs):
+        observed["run_id"] = env["NETCONSOLE_TEST_RUN_ID"]
+        return type("Completed", (), {"returncode": 0})()
+
+    monkeypatch.setattr(local_gate.subprocess, "run", fake_run)
+    assert _run_step(
+        CommandStep("docs-path-guards", ("python", "-m", "pytest"), tmp_path),
+        {"NETCONSOLE_TEST_RUN_ID": "gate-unit"},
+    ) == 0
+    assert observed == {"run_id": "gate-unit-docs-path-guards"}
 
 
 def test_consumer_and_full_build_renderer_before_python(tmp_path: Path) -> None:

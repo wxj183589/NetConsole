@@ -202,7 +202,8 @@ def isolated_test_environment(
 
 
 def _pytest_step(label: str, targets: Iterable[str], context: GateContext) -> CommandStep:
-    pytest_run_root = context.run_root.parent.parent / "local-gate-tests" / context.run_id
+    pytest_run_id = f"{context.run_id}-{label}"
+    pytest_run_root = context.run_root.parent.parent / "local-gate-tests" / pytest_run_id
     basetemp = pytest_run_root / f"pytest-{label}"
     pytest_run_root.parent.mkdir(parents=True, exist_ok=True)
     return CommandStep(
@@ -436,8 +437,13 @@ def required_suites(context: GateContext) -> tuple[str, ...]:
 
 def _run_step(step: CommandStep, environment: Mapping[str, str]) -> int:
     print(f"  $ {' '.join(step.argv)}")
+    step_environment = dict(environment)
+    if "pytest" in step.argv and step_environment.get("NETCONSOLE_TEST_RUN_ID"):
+        step_environment["NETCONSOLE_TEST_RUN_ID"] = (
+            f"{step_environment['NETCONSOLE_TEST_RUN_ID']}-{step.label}"
+        )
     try:
-        return subprocess.run(step.argv, cwd=step.cwd, env=dict(environment), check=False).returncode
+        return subprocess.run(step.argv, cwd=step.cwd, env=step_environment, check=False).returncode
     except OSError as exc:
         print(f"  ! unable to start {step.label}: {exc}", file=sys.stderr)
         return 127
