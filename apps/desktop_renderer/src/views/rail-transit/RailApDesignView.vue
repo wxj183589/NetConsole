@@ -4,7 +4,7 @@ import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  cloneRailDesignVersion, createRailDesignProject, getRailDesignPlanningSummary, getRailDesignProject, getSavedRailDesignEngineering, listRailDesignProjects,
+  cloneRailDesignVersion, confirmRailDesignBaseline, createRailDesignProject, getRailDesignPlanningSummary, getRailDesignProject, getSavedRailDesignEngineering, listRailDesignProjects,
   previewRailDesignEngineering, previewRailDesignGeneration, previewRailDesignPublication, previewRailDesignWorkbook,
   publishRailDesignVersion, saveRailDesignVersion, startRailDesignExport,
   type RailDesignAlignment, type RailDesignChainage, type RailDesignChainageSegment, type RailDesignData,
@@ -93,9 +93,12 @@ const mode = ref<'preview' | 'edit'>('preview')
 const modeChangeOpen = ref(false)
 const compareOpen = ref(false)
 const compareVersionId = ref('')
+const selectedBaselineVersionId = ref('')
 const compareResult = shallowRef<ReturnType<typeof compareRailDesignVersions>>()
 const compareLoading = ref(false)
 const compareError = ref(false)
+const baselineCandidates = computed(() => (workspace.value?.versions || [])
+  .filter(version => version.status === 'published' || version.status === 'archived'))
 let compareController: AbortController | undefined
 const infrastructure = shallowRef<Infrastructure>()
 let loadController: AbortController | undefined
@@ -305,6 +308,7 @@ function setWorkspace(value: RailDesignWorkspace): void {
     compareController?.abort()
   }
   workspace.value = value
+  selectedBaselineVersionId.value = value.project.baseline_version_id || ''
   const normalized = normalizeData(value.version.data)
   sourceData.value = normalized
   draft.value = normalized
@@ -563,6 +567,18 @@ async function refreshDesign(): Promise<void> {
   await run(async () => {
     const value = await getRailDesignProject(target.siteId, target.projectId, target.versionId)
     if (target.siteId === siteId.value) setWorkspace(value)
+  })
+}
+
+async function confirmBaseline(): Promise<void> {
+  const target = address.value
+  const versionId = selectedBaselineVersionId.value
+  if (!target || !versionId || !isFeatureEnabled(writeFeature) || !await mayLeave()) return
+  await run(async () => {
+    const value = await confirmRailDesignBaseline(target.siteId, target.projectId, versionId)
+    if (target.siteId !== siteId.value) return
+    setWorkspace(value)
+    planningSummary.value = await getRailDesignPlanningSummary(target.siteId, target.projectId)
   })
 }
 
@@ -1300,6 +1316,15 @@ onBeforeRouteLeave(mayLeave)
               <h3>{{ label('正式规划汇总') }}</h3>
               <p v-if="workspace.project.baseline_status === 'PENDING_CONFIRMATION'" class="design-notice" role="status">
                 {{ label('尚未确认正式规划基线，暂不显示基线对比统计。') }}
+                <select v-if="baselineCandidates.length" v-model="selectedBaselineVersionId" aria-label="选择正式规划基线">
+                  <option value="">{{ label('请选择已发布版本') }}</option>
+                  <option v-for="version in baselineCandidates" :key="version.id" :value="version.id">
+                    V{{ version.number }} · {{ statusNames[version.status] }}
+                  </option>
+                </select>
+                <el-button v-if="baselineCandidates.length" :disabled="busy || !selectedBaselineVersionId || !isFeatureEnabled(writeFeature)" @click="confirmBaseline">
+                  {{ label('确认基线') }}
+                </el-button>
               </p>
               <p v-else-if="planningSummaryLoading" class="design-notice" role="status">{{ label('正在加载正式规划汇总') }}</p>
               <template v-else-if="planningSummary">

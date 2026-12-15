@@ -23,6 +23,21 @@ AP_DESIGN_SCHEMA = (
         UNIQUE (project_id, number),
         UNIQUE (id, project_id)
     )""",
+    """CREATE TABLE rail_ap_design_baseline (
+        project_id TEXT PRIMARY KEY NOT NULL REFERENCES rail_ap_design_project(id),
+        version_id TEXT NOT NULL,
+        confirmed_at TEXT NOT NULL,
+        FOREIGN KEY (version_id, project_id) REFERENCES rail_ap_design_version(id, project_id)
+    )""",
+    """CREATE TABLE rail_ap_design_baseline_audit (
+        id INTEGER PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES rail_ap_design_project(id),
+        version_id TEXT NOT NULL,
+        action TEXT NOT NULL CHECK (action IN ('confirm', 'replace')),
+        details_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (version_id, project_id) REFERENCES rail_ap_design_version(id, project_id)
+    )""",
     """CREATE UNIQUE INDEX uq_rail_ap_design_published
         ON rail_ap_design_version(project_id) WHERE status = 'published'""",
     """CREATE TABLE rail_ap_design_point_identity (
@@ -73,3 +88,5 @@ AP_DESIGN_SCHEMA = (
     """CREATE INDEX ix_rail_ap_design_association_history_ap
         ON rail_ap_design_association_history(ap_uuid, id)""",
 )
+
+AP_DESIGN_BASELINE_SCHEMA = AP_DESIGN_SCHEMA[3:5]

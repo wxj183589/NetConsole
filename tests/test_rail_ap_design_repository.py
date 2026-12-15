@@ -11,6 +11,7 @@ from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from netconsole.models.api.rail_ap_design import (
     DesignAssociationRequest,
+    DesignBaselineConfirm,
     DesignData,
     DesignProjectCreate,
     DesignPublish,
@@ -515,7 +516,13 @@ def test_design_routes_confirm_publication_and_keep_project_store_readonly_when_
     published = client.post(f"{version}/publish", params=site, json={**params, "explicit_confirmation": True})
     assert published.status_code == 200, published.text
     listed = client.get(f"{api}/projects", params=site)
-    assert listed.json()["items"][0]["baseline_status"] == "CURRENT"
+    assert listed.json()["items"][0]["baseline_status"] == "PENDING_CONFIRMATION"
+    confirmed = client.post(
+        f"{api}/projects/{workspace['project']['id']}/baseline", params=site,
+        json={"version_id": published.json()["version"]["id"], "explicit_confirmation": True},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    assert client.get(f"{api}/projects", params=site).json()["items"][0]["baseline_status"] == "CURRENT"
     summary = client.get(
         f"{api}/projects/{workspace['project']['id']}/planning-summary", params=site,
     )
@@ -603,6 +610,10 @@ def test_planning_summary_compares_published_baseline_and_preserves_legacy_vlan_
     ])
     draft = repo.create_project("规划汇总", initial_data)
     published = _publish(repo, repo.save(draft.project.id, draft.version.id, 0, initial_data))
+    assert repo.list_projects()[0].baseline_status == "PENDING_CONFIRMATION"
+    repo.confirm_baseline(draft.project.id, DesignBaselineConfirm(
+        version_id=published.version.id, explicit_confirmation=True,
+    ))
 
     with closing(database.connect()) as conn, conn:
         conn.execute(
@@ -632,7 +643,7 @@ def test_planning_summary_compares_published_baseline_and_preserves_legacy_vlan_
     project = repo.list_projects()[0]
     assert project.published_version_id == current.version.id
     assert project.baseline_version_id == published.version.id
-    assert project.baseline_status == "INFERRED"
+    assert project.baseline_status == "CONFIRMED"
 
     summary = repo.planning_summary(project.id)
     assert summary.baseline_total == 2 and summary.current_total == 2
@@ -655,3 +666,18 @@ def test_planning_summary_without_published_version_requires_baseline_confirmati
     assert summary.current_version_id is None
     assert summary.baseline_status == "PENDING_CONFIRMATION"
     assert summary.items == [] and summary.current_total == 0
+
+
+def test_baseline_confirmation_rejects_draft_and_records_explicit_history(storage):
+    _, database, repo = storage
+    workspace = repo.create_project("基线确认", DesignData())
+    with pytest.raises(ApDesignError) as error:
+        repo.confirm_baseline(workspace.project.id, DesignBaselineConfirm(
+            version_id=workspace.version.id, explicit_confirmation=True,
+        ))
+    assert error.value.code == "AP_DESIGN_BASELINE_NOT_PUBLISHED"
+    published = _publish(repo, repo.save(workspace.project.id, workspace.version.id, 0, DesignData(points=[point(str(uuid4()))])))
+    repo.confirm_baseline(workspace.project.id, DesignBaselineConfirm(
+        version_id=published.version.id, explicit_confirmation=True,
+    ))
+    assert _read_sql(database, "SELECT action FROM rail_ap_design_baseline_audit") == [("confirm",)]

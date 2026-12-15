@@ -341,7 +341,7 @@ export interface RailDesignProject {
   name: string
   published_version_id: string | null
   baseline_version_id?: string | null
-  baseline_status?: 'CURRENT' | 'INFERRED' | 'PENDING_CONFIRMATION'
+  baseline_status?: 'CURRENT' | 'CONFIRMED' | 'PENDING_CONFIRMATION'
 }
 
 export interface RailDesignPlanningSummaryItem {
@@ -367,7 +367,7 @@ export interface RailDesignPlanningSummary {
   project_id: string
   baseline_version_id: string | null
   current_version_id: string | null
-  baseline_status: 'CURRENT' | 'INFERRED' | 'PENDING_CONFIRMATION'
+  baseline_status: 'CURRENT' | 'CONFIRMED' | 'PENDING_CONFIRMATION'
   baseline_total: number
   current_total: number
   associated_total: number
@@ -458,6 +458,14 @@ export function getRailDesignPlanningSummary(
   siteId: string, projectId: string, signal?: AbortSignal,
 ): Promise<RailDesignPlanningSummary> {
   return apiRequest(sitePath(`${projectPath(projectId)}/planning-summary`, siteId), { signal })
+}
+
+export function confirmRailDesignBaseline(
+  siteId: string, projectId: string, versionId: string,
+): Promise<RailDesignWorkspace> {
+  return apiRequest(sitePath(`${projectPath(projectId)}/baseline`, siteId), {
+    method: 'POST', body: JSON.stringify({ version_id: versionId, explicit_confirmation: true }),
+  })
 }
 
 export function getRailDesignProject(

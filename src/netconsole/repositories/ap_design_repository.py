@@ -10,13 +10,14 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA, AP_DESIGN_SCHEMA_VERSION
+from netconsole.core.ap_design_schema import AP_DESIGN_BASELINE_SCHEMA, AP_DESIGN_SCHEMA, AP_DESIGN_SCHEMA_VERSION
 from netconsole.core.database import Database
 from netconsole.models.api.rail_ap_design import (
     DesignAssociation,
     DesignAssociationEvent,
     DesignAssociationHistory,
     DesignAssociationRequest,
+    DesignBaselineConfirm,
     DesignData,
     DesignPlanningSummary,
     DesignProject,
@@ -89,23 +90,16 @@ def _connection_has_schema(conn: sqlite3.Connection) -> bool:
     return True
 
 
-def _baseline_version_id(conn: sqlite3.Connection, project_id: str, current_id: str | None) -> str | None:
-    if not current_id:
+def _baseline_version_id(conn: sqlite3.Connection, project_id: str) -> str | None:
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rail_ap_design_baseline'"
+    ).fetchone()
+    if table is None:
         return None
     row = conn.execute(
-        "SELECT v.id FROM rail_ap_design_version v "
-        "JOIN rail_ap_design_audit a ON a.version_id = v.id AND a.action = 'publish' "
-        "WHERE v.project_id = ? ORDER BY v.number, a.id LIMIT 1",
-        (project_id,),
+        "SELECT version_id FROM rail_ap_design_baseline WHERE project_id = ?", (project_id,)
     ).fetchone()
-    if row is not None:
-        return row["id"]
-    row = conn.execute(
-        "SELECT id FROM rail_ap_design_version WHERE project_id = ? AND status IN ('published', 'archived') "
-        "ORDER BY number, id LIMIT 1",
-        (project_id,),
-    ).fetchone()
-    return row["id"] if row is not None else None
+    return row["version_id"] if row is not None else None
 
 
 def _as_project(
@@ -117,7 +111,7 @@ def _as_project(
         baseline_version_id=baseline_version_id,
         baseline_status=(
             "PENDING_CONFIRMATION" if not current_id or not baseline_version_id
-            else "CURRENT" if current_id == baseline_version_id else "INFERRED"
+            else "CURRENT" if current_id == baseline_version_id else "CONFIRMED"
         ),
     )
 
@@ -130,7 +124,7 @@ def _project(conn: sqlite3.Connection, project_id: str) -> DesignProject:
         ).fetchone()
     if row is None:
         raise ApDesignError("AP_DESIGN_PROJECT_NOT_FOUND", "找不到设计项目", 404)
-    return _as_project(row, baseline_version_id=_baseline_version_id(conn, project_id, row["published_version_id"]))
+    return _as_project(row, baseline_version_id=_baseline_version_id(conn, project_id))
 
 
 def _version(conn: sqlite3.Connection, project_id: str, version_id: str) -> sqlite3.Row:
@@ -264,6 +258,9 @@ def _ensure_design_schema(conn: sqlite3.Connection) -> None:
         for statement in AP_DESIGN_SCHEMA:
             conn.execute(statement)
         conn.execute("INSERT INTO rail_ap_design_schema(version) VALUES (?)", (AP_DESIGN_SCHEMA_VERSION,))
+    else:
+        for statement in AP_DESIGN_BASELINE_SCHEMA:
+            conn.execute(statement.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1))
 
 
 def _workbook_point_backfill(
@@ -454,7 +451,7 @@ class ApDesignRepository:
                     if station_counts[station_uid] != 1:
                         continue
                 projects.append(_as_project(
-                    row, baseline_version_id=_baseline_version_id(conn, row["id"], row["published_version_id"]),
+                    row, baseline_version_id=_baseline_version_id(conn, row["id"]),
                 ))
             return projects
 
@@ -656,6 +653,40 @@ class ApDesignRepository:
                 associated_total=sum(item.associated_count for item in items),
                 pending_total=sum(item.pending_count for item in items), items=items,
             )
+
+    def confirm_baseline(self, project_id: str, request: DesignBaselineConfirm) -> DesignWorkspace:
+        with self._transaction(write=True) as conn:
+            _ensure_design_schema(conn)
+            project = _project(conn, project_id)
+            candidate = conn.execute(
+                "SELECT id, status FROM rail_ap_design_version WHERE id = ? AND project_id = ?",
+                (request.version_id, project_id),
+            ).fetchone()
+            if candidate is None:
+                raise ApDesignError("AP_DESIGN_VERSION_NOT_FOUND", "找不到设计版本", 404)
+            if candidate["status"] not in {"published", "archived"}:
+                raise ApDesignError("AP_DESIGN_BASELINE_NOT_PUBLISHED", "基线必须选择已发布或已归档版本", 422)
+            published = conn.execute(
+                "SELECT 1 FROM rail_ap_design_audit WHERE version_id = ? AND action = 'publish' LIMIT 1",
+                (request.version_id,),
+            ).fetchone()
+            if published is None:
+                raise ApDesignError("AP_DESIGN_BASELINE_NOT_PUBLISHED", "基线版本缺少正式发布记录", 422)
+            previous = _baseline_version_id(conn, project_id)
+            if previous != request.version_id:
+                now = _now()
+                conn.execute(
+                    "INSERT INTO rail_ap_design_baseline(project_id, version_id, confirmed_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(project_id) DO UPDATE SET version_id = excluded.version_id, confirmed_at = excluded.confirmed_at",
+                    (project_id, request.version_id, now),
+                )
+                conn.execute(
+                    "INSERT INTO rail_ap_design_baseline_audit(project_id, version_id, action, details_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (project_id, request.version_id, "confirm" if previous is None else "replace",
+                     _json({"previous_version_id": previous, "explicit_confirmation": True}), now),
+                )
+            return _workspace(conn, project_id, project.published_version_id or request.version_id)
 
     def workspace(self, project_id: str, version_id: str = "") -> DesignWorkspace:
         with self._transaction() as conn:

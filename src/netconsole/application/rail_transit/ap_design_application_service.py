@@ -8,6 +8,7 @@ from netconsole.core.paths import PathResolver
 from netconsole.core.site_identity import validate_site_name
 from netconsole.models.api.rail_ap_design import (
     DesignAssociationRequest,
+    DesignBaselineConfirm,
     DesignData,
     DesignGenerateRequest,
     DesignPlanningSummary,
@@ -87,6 +88,9 @@ class RailApDesignApplicationService:
 
     def planning_summary(self, site_id: str, project_id: str) -> DesignPlanningSummary:
         return self._repository(site_id).planning_summary(project_id)
+
+    def confirm_baseline(self, site_id: str, project_id: str, payload: DesignBaselineConfirm):
+        return self._repository(site_id, write=True).confirm_baseline(project_id, payload)
 
     def ingest_historical_workbook(
         self, site_id: str, name: str, content: bytes, *, identity: dict, nodes: list,

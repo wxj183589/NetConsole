@@ -9,7 +9,7 @@ from netconsole.models.api.rail_transit_base_data import SectionDTO
 
 DesignRow = dict[str, Any]
 VersionStatus = Literal["draft", "published", "archived"]
-DesignBaselineStatus = Literal["CURRENT", "INFERRED", "PENDING_CONFIRMATION"]
+DesignBaselineStatus = Literal["CURRENT", "CONFIRMED", "PENDING_CONFIRMATION"]
 
 
 class DesignData(ApiModel):
@@ -116,6 +116,11 @@ class DesignGenerateRequest(DesignSave):
 class DesignPublish(DesignRevision):
     explicit_confirmation: Literal[True]
     expected_published_version_id: str | None = Field(max_length=80)
+
+
+class DesignBaselineConfirm(ApiModel):
+    version_id: str = Field(min_length=1, max_length=80)
+    explicit_confirmation: Literal[True]
 
 
 class DesignPublishPreview(ApiModel):
