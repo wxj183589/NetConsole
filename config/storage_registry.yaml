@@ -841,6 +841,62 @@
         "catalog.db",
         "devices-*.db"
       ]
+    },
+    {
+      "path": "scripts/maintenance/audit_raw_registry_reconciliation.py",
+      "classification": "READ_ONLY_DATA_GATEWAY",
+      "reason": "Read-only reconciliation of Ground raw registry and MESH source databases; physical files and source databases are never mutated.",
+      "storage_ids": ["site.ground.index", "site.mesh.aggregate", "site.mesh.source_detail"],
+      "database_name_patterns": ["index.sqlite", "mesh.sqlite", "*.mesh.sqlite"]
+    },
+    {
+      "path": "scripts/maintenance/device_inventory_migration.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "Explicit source-to-isolated-candidate device migration; source opens read-only and target writes only within the caller's migration transaction.",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db"]
+    },
+    {
+      "path": "scripts/maintenance/incremental_device_recovery.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "Explicit historical device recovery into a workspace candidate; source is read-only and target scope is fail-closed to the isolated site path.",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db"]
+    },
+    {
+      "path": "scripts/maintenance/incremental_site_diff.py",
+      "classification": "READ_ONLY_DATA_GATEWAY",
+      "reason": "Read-only comparison of two explicitly scoped devices.db snapshots; only a diagnostic report is written.",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db"]
+    },
+    {
+      "path": "scripts/maintenance/legacy_schema_evidence.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "Explicit retired-schema evidence export reads selected site SQLite authorities and writes only isolated evidence manifests; it never restores retired tables to runtime.",
+      "storage_ids": ["site.devices.current", "site.tasks.current", "site.ground.index", "site.ground.probe_facts", "site.mesh.catalog", "site.mesh.aggregate", "site.mesh.source_detail", "site.vehicle_mr.online", "site.online_mr.session_parsed", "site.history.catalog", "site.history.shard", "site.agents", "site.traffic.runs", "site.traffic.iperf_results", "site.wireless_scan.results", "site.trackside.optical_results", "site.wps.sync", "site.ssh_relay.credentials", "site.legacy.snmp"],
+      "database_name_patterns": ["*.db", "*.sqlite", "*.sqlite3"]
+    },
+    {
+      "path": "scripts/maintenance/mr_archive_migration.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "Rebuilds an Online MR parsed database in isolated staging, validates its contract, and publishes only after the source archive remains untouched.",
+      "storage_ids": ["site.online_mr.session_parsed", "site.online_mr.session_parsed_candidate"],
+      "database_name_patterns": ["online_diagnosis.sqlite", "online_diagnosis.sqlite.upgrading"]
+    },
+    {
+      "path": "scripts/maintenance/rail_infrastructure_migration.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "Reads legacy rail infrastructure evidence read-only and promotes only validated rows through RailInfrastructureRepository into the explicit target candidate.",
+      "storage_ids": ["site.devices.current"],
+      "database_name_patterns": ["devices.db"]
+    },
+    {
+      "path": "scripts/maintenance/raw_registry_migration.py",
+      "classification": "MIGRATION_TOOL",
+      "reason": "Copies only hash-verified Ground/MESH registry-referenced raw files into an isolated target; source databases and raw files are read-only.",
+      "storage_ids": ["site.ground.index", "site.mesh.catalog", "site.mesh.aggregate", "site.mesh.source_detail"],
+      "database_name_patterns": ["index.sqlite", "catalog.sqlite", "mesh.sqlite", "*.mesh.sqlite"]
     }
   ],
   "stores": [
