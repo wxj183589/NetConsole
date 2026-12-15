@@ -131,6 +131,9 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
         "switch_success_count": switch_success_count,
         "switch_failed_count": switch_failed_count,
         "fit_ap_total": fit_ap_total,
+        "fit_ap_current_target_count": int(getattr(result, "fit_ap_current_target_count", fit_ap_total) or 0),
+        "fit_ap_connection_incomplete_count": int(getattr(result, "fit_ap_connection_incomplete_count", 0) or 0),
+        "fit_ap_excluded_count": int(getattr(result, "fit_ap_excluded_count", 0) or 0),
         "fit_ap_success_count": result.fit_ap_optical_success_count,
         "fit_ap_failed_count": result.fit_ap_optical_failed_count,
         "fit_ap_skipped_count": fit_ap_skipped_count,
@@ -179,11 +182,17 @@ def _task_terminal_state(status: str) -> str:
 
 
 def _skipped_payload(item: object) -> dict[str, str]:
+    name = str(getattr(item, "name", "") or "")
+    host = str(getattr(item, "host", "") or "")
+    target_type = str(getattr(item, "target_type", "") or "")
     return {
-        "name": str(getattr(item, "name", "") or ""),
-        "target_type": str(getattr(item, "target_type", "") or ""),
+        "name": name,
+        "target_name": name,
+        "target_type": target_type,
         "reason": str(getattr(item, "reason", "") or ""),
-        "host": str(getattr(item, "host", "") or ""),
+        "host": host,
+        "target_ip": host,
+        **({"ap_name": name, "ap_ip": host} if target_type.upper() in {"AP", "FIT_AP"} else {}),
     }
 
 

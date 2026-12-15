@@ -659,7 +659,7 @@ h3, h4 { font-size: 13px; }
 .organization-preview .preview-viewport { gap: 8px; }
 .organization-preview .preview-viewport.station-focus { gap: 12px; }
 .organization-preview .preview-layer-control { position: absolute; z-index: 2; top: 6px; left: 6px; }
-.organization-preview .preview-layer-control > button { box-shadow: 0 2px 8px rgb(0 0 0 / 18%); }
-.organization-preview .preview-layers-float { position: absolute; top: calc(100% + 4px); left: 0; width: min(220px, 38vw); max-height: min(60vh, 520px); box-sizing: border-box; box-shadow: 0 6px 18px rgb(0 0 0 / 22%); }
+.organization-preview .preview-layer-control > button { box-shadow: var(--el-box-shadow-light); }
+.organization-preview .preview-layers-float { position: absolute; top: calc(100% + 4px); left: 0; width: min(220px, 38vw); max-height: min(60vh, 520px); box-sizing: border-box; box-shadow: var(--el-box-shadow); }
 .organization-preview :deep(.cad-drawing), .organization-preview :deep(.cad-fit-height) { height: 100%; min-height: 0; max-height: none; }
 </style>

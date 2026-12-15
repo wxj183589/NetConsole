@@ -1145,6 +1145,7 @@ class TracksideApWpsSyncService:
         *,
         target_codes: Sequence[str] = (),
         expected_revision: str = "",
+        project_id: str = "",
         initialize_binding: bool = False,
         stations: Sequence[str] = (),
         progress: Callable[[str, int, int, str], None] | None = None,
@@ -1258,7 +1259,15 @@ class TracksideApWpsSyncService:
                 raise WpsSyncError("TRACKSIDE_AP_SNAPSHOT_STALE", "轨旁 AP 数据已更新，请刷新后重试")
         if progress is not None:
             progress("wps_snapshot", 5, 100, "正在冻结轨旁 AP 业务快照")
-        snapshot = self._build_snapshot(site_id, stations=stations) if stations else self._build_snapshot(site_id)
+        snapshot = (
+            self._build_snapshot(
+                site_id,
+                project_id=project_id,
+                stations=stations,
+            )
+            if stations or str(project_id or "").strip()
+            else self._build_snapshot(site_id)
+        )
         revision = str(snapshot.get("business_revision") or "")
         business_content_sha256 = str(snapshot.get("content_sha256") or "")
         batch_id = f"wps_{uuid4().hex}"
@@ -2067,8 +2076,18 @@ class TracksideApWpsSyncService:
         self._ensure_default_targets(repository)
         return repository.recent_batches(TRACKSIDE_AP_WPS_BUSINESS_KEY, limit)
 
-    def _build_snapshot(self, site_id: str, *, stations: Sequence[str] = ()) -> dict[str, object]:
-        scope_context = self._snapshot_scope_context(site_id)
+    def _build_snapshot(
+        self,
+        site_id: str,
+        *,
+        project_id: str = "",
+        stations: Sequence[str] = (),
+    ) -> dict[str, object]:
+        scope_context = (
+            self._snapshot_scope_context(site_id, project_id=project_id)
+            if str(project_id or "").strip()
+            else self._snapshot_scope_context(site_id)
+        )
         return build_trackside_ap_business_export_snapshot(
             DeviceRepository(Database(self.paths.site_db_path(site_id))),
             site_id,
@@ -2076,14 +2095,17 @@ class TracksideApWpsSyncService:
             stations=stations,
         )
 
-    def _snapshot_scope_context(self, site_id: str) -> dict[str, object]:
+    def _snapshot_scope_context(self, site_id: str, *, project_id: str = "") -> dict[str, object]:
         metadata = SiteManager(self.paths).load_site_metadata(site_id)
-        return {
+        context = {
             **metadata,
             "site_id": site_id,
             "site_display_name": self._site_display_name(site_id),
             "generated_at": _now(),
         }
+        if str(project_id or "").strip():
+            context["rail_ap_design_project_id"] = str(project_id).strip()
+        return context
 
     def _business_revision_preflight(self, site_id: str) -> str:
         metadata = SiteManager(self.paths).load_site_metadata(site_id)

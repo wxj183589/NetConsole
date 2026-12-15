@@ -356,6 +356,7 @@ class TracksideApBusinessExportRequestDTO(ApiModel):
     generated_at: str = ""
     suggested_name: str = Field(default="", max_length=180)
     expected_revision: str = Field(default="", max_length=64)
+    project_id: str = Field(default="", max_length=100)
     station: str = Field(default="", max_length=100)
     stations: list[str] = Field(default_factory=list, max_length=100)
     query: str = Field(default="", max_length=200)
@@ -483,6 +484,7 @@ class TracksideApOnlineStatusDTO(ApiModel):
     unassigned_items: list[TracksideApUnassignedDTO] = Field(default_factory=list)
     updated_at: str = ""
     warning: str = ""
+    planning_missing: bool = False
     count_anomaly: bool = False
     status: Literal["normal", "anomaly"] = "normal"
     scope_description: str = "当前项目 · 当前工作范围轨旁 AP"

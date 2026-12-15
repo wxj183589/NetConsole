@@ -6948,12 +6948,20 @@ def test_trackside_update_combines_fit_ap_service_and_station_switch_collection(
 
     assert resource_calls == [(ac.device_uuid, "demo", False)]
     assert fit_calls == [(ac.device_uuid, "demo", 64, None, None, None, None)]
-    assert result.fit_ap_total == 3
+    assert result.fit_ap_total == 2
+    assert result.fit_ap_current_target_count == 2
+    assert result.fit_ap_connection_incomplete_count == 1
     assert result.station_switch_total == 1
     assert result.success_count == 3
     assert result.failed_count == 0
     assert result.skipped_count == 1
-    assert result.target_count == 4
+    assert result.target_count == 3
+    with (result.session_dir / "session_meta.json").open(encoding="utf-8") as handle:
+        session_meta = json.load(handle)
+    assert session_meta["fit_ap_total"] == 2
+    assert session_meta["fit_ap_current_target_count"] == 2
+    assert session_meta["fit_ap_optical_success_count"] == 2
+    assert session_meta["historical_fit_ap_resource_count"] == 3
     assert not (result.session_dir / "raw").exists()
     assert switch.id is not None
 

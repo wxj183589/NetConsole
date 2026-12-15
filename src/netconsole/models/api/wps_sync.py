@@ -65,6 +65,7 @@ class WpsSyncTargetUpdateDTO(ApiModel):
 class WpsSyncRequestDTO(ApiModel):
     target_codes: list[str] = Field(default_factory=list, max_length=1)
     expected_revision: str = Field(default="", max_length=128)
+    project_id: str = Field(default="", max_length=100)
     initialize_binding: bool = False
     stations: list[str] = Field(default_factory=list, max_length=100)
 

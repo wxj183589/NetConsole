@@ -2,11 +2,97 @@ from __future__ import annotations
 
 import json
 import hashlib
+from types import SimpleNamespace
 
 from netconsole.services.rail_transit.effective_trackside_ap_scope import (
     TracksideApScopeContext,
+    _published_trackside_ap_plan_rows,
     resolve_effective_trackside_ap_scope,
 )
+
+
+def test_published_plan_projection_groups_only_active_project_points() -> None:
+    points = [
+        SimpleNamespace(
+            project_id="phase-1", version_id="version-7", version_number=7,
+            owner_station_uid="station-a", owner_station_name="甲站",
+            point={"quantity": 2, "active": True},
+        ),
+        SimpleNamespace(
+            project_id="phase-1", version_id="version-7", version_number=7,
+            owner_station_uid="station-a", owner_station_name="甲站",
+            point={"quantity": 1, "active": True},
+        ),
+        SimpleNamespace(
+            project_id="phase-2", version_id="version-8", version_number=8,
+            owner_station_uid="station-b", owner_station_name="乙站",
+            point={"quantity": 9, "active": True},
+        ),
+    ]
+
+    class _DesignRepository:
+        def published_points(self):
+            return points
+
+        def list_projects(self):
+            return [SimpleNamespace(id="phase-1", name="一期")]
+
+    class _Database:
+        pass
+
+    # The helper is intentionally exercised through its repository boundary;
+    # no association or write method is involved in formal plan projection.
+    import netconsole.services.rail_transit.effective_trackside_ap_scope as scope_module
+
+    original = scope_module.ApDesignRepository
+    scope_module.ApDesignRepository = lambda _database: _DesignRepository()
+    try:
+        rows = _published_trackside_ap_plan_rows(
+            _Database(),
+            TracksideApScopeContext(site_id="site", project_id="phase-1"),
+        )
+    finally:
+        scope_module.ApDesignRepository = original
+
+    assert rows == [{
+        "station_id": "station-a",
+        "station_name": "甲站",
+        "ap_count": 3,
+        "sequence_no": 1,
+        "project_id": "phase-1",
+        "version_id": "version-7",
+        "version_number": 7,
+        "source": "rail_ap_design_project.published_version_id",
+        "remark": "一期",
+    }]
+
+
+def test_published_plan_projection_does_not_mix_projects_without_selection() -> None:
+    point = SimpleNamespace(
+        project_id="phase-1", version_id="version-1", version_number=1,
+        owner_station_uid="station-a", owner_station_name="甲站",
+        point={"quantity": 1},
+    )
+
+    class _DesignRepository:
+        def published_points(self):
+            return [point, SimpleNamespace(**{**point.__dict__, "project_id": "phase-2"})]
+
+        def list_projects(self):
+            return []
+
+    import netconsole.services.rail_transit.effective_trackside_ap_scope as scope_module
+
+    original = scope_module.ApDesignRepository
+    scope_module.ApDesignRepository = lambda _database: _DesignRepository()
+    try:
+        rows = _published_trackside_ap_plan_rows(
+            object(), TracksideApScopeContext(site_id="site", project_id="site"),
+        )
+    finally:
+        scope_module.ApDesignRepository = original
+
+    assert rows == []
 
 
 def _station(row_id: int, name: str, node_uid: str, sort_order: int) -> dict[str, object]:

@@ -194,6 +194,9 @@ class TracksideOpticalSessionResult:
     current_lldp_port_count: int = 0
     preserved_lldp_port_count: int = 0
     fit_ap_resource_count: int = 0
+    fit_ap_current_target_count: int = 0
+    fit_ap_connection_incomplete_count: int = 0
+    fit_ap_excluded_count: int = 0
     fit_ap_optical_success_count: int = 0
     fit_ap_optical_failed_count: int = 0
     trackside_rows_total: int = 0
@@ -788,6 +791,18 @@ def collect_trackside_optical(
         (int(getattr(result, "effective_concurrency", 0) or 0) for result in fit_ap_results),
         default=0,
     )
+    fit_ap_connection_incomplete_count = sum(
+        1
+        for item in fit_ap_skipped
+        if str(item.target_type or "").upper() in {"AP", "FIT_AP"}
+        and str(item.reason or "").casefold() == "connection_incomplete"
+    )
+    fit_ap_excluded_count = sum(
+        1
+        for item in fit_ap_skipped
+        if str(item.target_type or "").upper() in {"AP", "FIT_AP"}
+        and ("excluded" in str(item.reason or "").casefold() or "排除" in str(item.reason or ""))
+    )
     fit_ap_round_summaries = _fit_ap_result_round_summaries(fit_ap_results)
     target_ap_resource = _find_scoped_fit_ap_resource(
         ac_repository.list_all_fit_ap_resources_with_metadata(),
@@ -819,6 +834,7 @@ def collect_trackside_optical(
     fit_success = sum(max(int(result.optical_rows_updated or 0) - int(result.failed_aps or 0), 0) for result in fit_ap_results)
     fit_failed = sum(int(result.failed_aps or 0) for result in fit_ap_results)
     fit_failures = sum(1 for result in fit_ap_results if not result.success and not result.partial_success and int(result.optical_rows_updated or 0) == 0)
+    fit_ap_current_target_count = fit_ap_total
     total_units = fit_ap_total + len(targets) + len(fit_ap_resource_failures)
     stage("trackside_ap.persist")
     progress_tracker.mark_persisting()
@@ -902,54 +918,65 @@ def collect_trackside_optical(
         if results
         else "SKIPPED"
     )
-    _write_session_meta(
-        session_dir / "session_meta.json",
+    session_meta = {
+        "session_id": session_id,
+        "site": site_name,
+        "started_at": started_at,
+        "ended_at": _now(),
+        "target_count": total_units,
+        "fit_ap_total": fit_ap_total,
+        "fit_ap_resource_count": fit_ap_total,
+        "fit_ap_resource_status": fit_ap_resource_status,
+        "fit_ap_optical_status": fit_ap_optical_status,
+        "station_switch_optical_status": station_switch_status,
+        "fit_ap_resource_failed_count": len(fit_ap_resource_failures),
+        "station_switch_success_count": sum(1 for result in results if result.success),
+        "station_switch_total": len(targets),
+        **coverage,
+        "historical_fit_ap_resource_count": int(coverage.get("fit_ap_resource_count") or 0),
+        "historical_fit_ap_optical_success_count": int(coverage.get("fit_ap_optical_success_count") or 0),
+        "historical_fit_ap_optical_failed_count": int(coverage.get("fit_ap_optical_failed_count") or 0),
+        "fit_ap_current_target_count": fit_ap_current_target_count,
+        "fit_ap_connection_incomplete_count": fit_ap_connection_incomplete_count,
+        "fit_ap_excluded_count": fit_ap_excluded_count,
+        "success_count": success_count,
+        "failed_count": failed_count,
+        "warning_count": warning_count + len(persistence_errors),
+        "warning_reason_counts": warning_reason_counts,
+        "warnings": switch_warnings,
+        "port_errors": switch_port_errors,
+        "skipped_count": len(skipped),
+        "actionable_skipped_count": actionable_skipped_count,
+        "ignored_skipped_count": ignored_skipped_count,
+        "skipped_reason_counts": skipped_reason_counts,
+        "concurrency": safe_requested_concurrency,
+        "requested_concurrency": requested_concurrency,
+        "effective_concurrency": max_workers if targets else 0,
+        "platform_concurrency_limit": platform_concurrency_limit,
+        "fit_ap_effective_concurrency": fit_ap_effective_concurrency,
+        "round_summaries": fit_ap_round_summaries,
+        "command_list": sorted({command for target in targets for command in target.commands}),
+        "commands": sorted({command for target in targets for command in target.commands}),
+        "status": status,
+        "skipped": [item.__dict__ for item in skipped],
+        "scope": "ap" if target_ap_update else ("station" if effective_station else "all"),
+        "target_label": _target_ap_label(target_ap_resource, target_ap_uuid, target_ap_mac, target_ap_name) if target_ap_update else (effective_station or ""),
+        "target_ap_offline": target_ap_offline,
+        "switch_scope": switch_scope,
+        "switch_scope_reason": switch_scope_reason,
+        "persistence_errors": persistence_errors,
+        "failure_reason_counts": failure_reason_counts,
+        "failures": failures,
+    }
+    session_meta.update(
         {
-            "session_id": session_id,
-            "site": site_name,
-            "started_at": started_at,
-            "ended_at": _now(),
-            "target_count": total_units,
-            "fit_ap_total": fit_ap_total,
-            "fit_ap_resource_count": fit_ap_total,
-            "fit_ap_resource_status": fit_ap_resource_status,
-            "fit_ap_optical_status": fit_ap_optical_status,
-            "station_switch_optical_status": station_switch_status,
             "fit_ap_optical_success_count": fit_success,
             "fit_ap_optical_failed_count": fit_failed,
-            "fit_ap_resource_failed_count": len(fit_ap_resource_failures),
-            "station_switch_success_count": sum(1 for result in results if result.success),
-            "station_switch_total": len(targets),
-            **coverage,
-            "success_count": success_count,
-            "failed_count": failed_count,
-            "warning_count": warning_count + len(persistence_errors),
-            "warning_reason_counts": warning_reason_counts,
-            "warnings": switch_warnings,
-            "port_errors": switch_port_errors,
-            "skipped_count": len(skipped),
-            "actionable_skipped_count": actionable_skipped_count,
-            "ignored_skipped_count": ignored_skipped_count,
-            "skipped_reason_counts": skipped_reason_counts,
-            "concurrency": safe_requested_concurrency,
-            "requested_concurrency": requested_concurrency,
-            "effective_concurrency": max_workers if targets else 0,
-            "platform_concurrency_limit": platform_concurrency_limit,
-            "fit_ap_effective_concurrency": fit_ap_effective_concurrency,
-            "round_summaries": fit_ap_round_summaries,
-            "command_list": sorted({command for target in targets for command in target.commands}),
-            "commands": sorted({command for target in targets for command in target.commands}),
-            "status": status,
-            "skipped": [item.__dict__ for item in skipped],
-            "scope": "ap" if target_ap_update else ("station" if effective_station else "all"),
-            "target_label": _target_ap_label(target_ap_resource, target_ap_uuid, target_ap_mac, target_ap_name) if target_ap_update else (effective_station or ""),
-            "target_ap_offline": target_ap_offline,
-            "switch_scope": switch_scope,
-            "switch_scope_reason": switch_scope_reason,
-            "persistence_errors": persistence_errors,
-            "failure_reason_counts": failure_reason_counts,
-            "failures": failures,
-        },
+        }
+    )
+    _write_session_meta(
+        session_dir / "session_meta.json",
+        session_meta,
     )
     progress_tracker.mark_completed()
     return TracksideOpticalSessionResult(
@@ -979,6 +1006,9 @@ def collect_trackside_optical(
         current_lldp_port_count=int(coverage.get("current_lldp_port_count") or 0),
         preserved_lldp_port_count=int(coverage.get("preserved_lldp_port_count") or 0),
         fit_ap_resource_count=int(coverage.get("fit_ap_resource_count") or 0),
+        fit_ap_current_target_count=fit_ap_current_target_count,
+        fit_ap_connection_incomplete_count=fit_ap_connection_incomplete_count,
+        fit_ap_excluded_count=fit_ap_excluded_count,
         fit_ap_optical_success_count=fit_success,
         fit_ap_optical_failed_count=fit_failed,
         trackside_rows_total=int(coverage.get("trackside_rows_total") or 0),
@@ -1196,12 +1226,21 @@ def _fit_ap_failure_details(results: list[object]) -> list[dict[str, object]]:
         ]
         if failed_rows:
             for row in failed_rows:
+                ap_uuid = str(row.get("ap_uuid") or "")
+                ap_name = str(row.get("ap_name") or ap_uuid or "FIT-AP")
+                ap_ip = str(row.get("ap_ip") or "")
                 failures.append(
                     {
                         "target_type": "FIT_AP",
-                        "device_uuid": str(getattr(result, "ac_device_uuid", "") or ""),
-                        "device_name": str(row.get("ap_name") or row.get("ap_uuid") or "FIT-AP"),
-                        "host": str(row.get("ap_ip") or ""),
+                        "device_uuid": ap_uuid,
+                        "ap_uuid": ap_uuid,
+                        "ac_device_uuid": str(getattr(result, "ac_device_uuid", "") or ""),
+                        "device_name": ap_name,
+                        "ap_name": ap_name,
+                        "target_name": ap_name,
+                        "host": ap_ip,
+                        "ap_ip": ap_ip,
+                        "target_ip": ap_ip,
                         "stage": "trackside_ap.fit_ap.collect",
                         "exception_type": "FitApOpticalCollectionError",
                         "message": str(row.get("error_message") or "AP 光衰采集失败"),
@@ -1213,9 +1252,14 @@ def _fit_ap_failure_details(results: list[object]) -> list[dict[str, object]]:
             failures.append(
                 {
                     "target_type": "FIT_AP",
-                    "device_uuid": str(getattr(result, "ac_device_uuid", "") or ""),
-                    "device_name": str(getattr(result, "ac_device_uuid", "") or "FIT-AP"),
+                    "device_uuid": "",
+                    "ac_device_uuid": str(getattr(result, "ac_device_uuid", "") or ""),
+                    "device_name": "FIT-AP",
+                    "ap_name": "FIT-AP",
+                    "target_name": "FIT-AP",
                     "host": "",
+                    "ap_ip": "",
+                    "target_ip": "",
                     "stage": "trackside_ap.fit_ap.collect",
                     "exception_type": "FitApOpticalCollectionError",
                     "message": str(getattr(result, "error_message", "") or "AP 光衰采集失败"),
@@ -1362,8 +1406,12 @@ def _collect_fit_ap_optical_subtasks(
             target_ap_mac=target_ap_mac,
             target_ap_name=target_ap_name,
         )
-        total += len(resources)
-        emit_ac_progress(f"AC {ac_name} 可用 FIT-AP 目标 {len(resources)} 台", event="ac_resource_refresh_completed")
+        connectable_resources = [
+            row for row in resources
+            if row.get("ap_ip") and not is_fit_ap_offline(row)
+        ]
+        total += len(connectable_resources)
+        emit_ac_progress(f"AC {ac_name} 可用 FIT-AP 目标 {len(connectable_resources)} 台", event="ac_resource_refresh_completed")
         if not resources:
             skipped.append(
                 TracksideSkippedTarget(

@@ -180,6 +180,14 @@ def test_trackside_export_contract_and_fill_matrix(tmp_path: Path) -> None:
 
     main_headers = [cell.value for cell in main[1]]
     main_interface_column = main_headers.index("接口名称") + 1
+    main_values = {
+        field: main.cell(row=2, column=index + 1).value
+        for index, (_key, field) in enumerate(TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS)
+    }
+    assert main_values["switch_observed_rx"] == "-8.00 dBm"
+    assert main_values["switch_observed_status"] == "正常"
+    assert main_values["ap_observed_rx"] == "-8.00 dBm"
+    assert main_values["ap_observed_status"] == "正常"
     fills = {
         main.cell(row=index, column=main_interface_column).value: main.cell(row=index, column=1).fill
         for index in range(2, main.max_row + 1)

@@ -51,7 +51,7 @@ const tracksideBusinessArtifactNamePattern = /^.+_轨旁AP业务_\d{8}_\d{6}\.xl
 const switchSampleArtifactNamePattern = /^[a-z0-9._-]+-adapter-sample-[a-z0-9._-]+-\d{8}_\d{6}\.zip$/i
 
 export function listTracksideApBusiness(params: {
-  station?: string; stations?: string[]; query?: string; optical_anomaly_only?: boolean; page?: number; page_size?: number; expected_revision?: string
+  project_id?: string; station?: string; stations?: string[]; query?: string; optical_anomaly_only?: boolean; page?: number; page_size?: number; expected_revision?: string
 } = {}): Promise<TracksideApBusinessPage> {
   const query = new URLSearchParams()
   for (const [key, value] of Object.entries(params)) {
@@ -77,6 +77,7 @@ export function startTracksideApBusinessExport(
         generated_at: request.generated_at,
         suggested_name: request.suggested_name,
         expected_revision: request.expected_revision,
+        project_id: request.project_id,
         station: request.station,
         stations: request.stations,
         query: request.query,
@@ -173,6 +174,7 @@ export function revalidateTracksideWpsDeployment(targetCode: WpsTracksideTargetC
 
 export function syncTracksideWpsDocument(payload: {
   expected_revision?: string
+  project_id?: string
   initialize_binding?: boolean
   stations?: string[]
 } = {}): Promise<TracksideApTask> {
@@ -216,16 +218,21 @@ export function getTracksideApPlan(signal?: AbortSignal): Promise<TracksideApPla
   return apiRequest(`${root}/plan`, signal ? { signal } : undefined)
 }
 
-export function getTracksideApOnlineStatus(): Promise<TracksideApOnlineStatus> {
-  return apiRequest(`${root}/plan/online-status`)
+export function getTracksideApOnlineStatus(projectId = ''): Promise<TracksideApOnlineStatus> {
+  const query = projectId ? `?${new URLSearchParams({ project_id: projectId })}` : ''
+  return apiRequest(`${root}/plan/online-status${query}`)
 }
 
-export function listTracksideApOnlineExcluded(page = 1, pageSize = 50): Promise<TracksideApScopeExcludedPage> {
-  return apiRequest(`${root}/plan/online-status/excluded?page=${page}&page_size=${pageSize}`)
+export function listTracksideApOnlineExcluded(page = 1, pageSize = 50, projectId = ''): Promise<TracksideApScopeExcludedPage> {
+  const query = new URLSearchParams({ page: String(page), page_size: String(pageSize) })
+  if (projectId) query.set('project_id', projectId)
+  return apiRequest(`${root}/plan/online-status/excluded?${query}`)
 }
 
-export function listTracksideApOnlineUnmatched(page = 1, pageSize = 50): Promise<TracksideApUnmatchedOnlinePage> {
-  return apiRequest(`${root}/plan/online-status/unmatched?page=${page}&page_size=${pageSize}`)
+export function listTracksideApOnlineUnmatched(page = 1, pageSize = 50, projectId = ''): Promise<TracksideApUnmatchedOnlinePage> {
+  const query = new URLSearchParams({ page: String(page), page_size: String(pageSize) })
+  if (projectId) query.set('project_id', projectId)
+  return apiRequest(`${root}/plan/online-status/unmatched?${query}`)
 }
 
 export function previewTracksideApPlan(file: File, duplicateStrategy: 'replace' | 'skip' | 'error'): Promise<TracksideApPlanPreview> {

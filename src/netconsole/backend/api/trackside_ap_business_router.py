@@ -114,6 +114,7 @@ def issue_action(request: Request, event_uuid: str, payload: TracksideApIssueAct
 @router.get("/rows", response_model=TracksideApBusinessPageDTO)
 def rows(
     request: Request,
+    project_id: str = Query(default="", max_length=100),
     station: str = Query(default="", max_length=100),
     stations: list[str] = Query(default=[], max_length=100),
     query: str = Query(default="", max_length=200),
@@ -125,6 +126,7 @@ def rows(
     try:
         return _query_service(request).list_rows(
             _site_id(request),
+            project_id=project_id,
             station=station,
             stations=stations,
             query=query,
@@ -219,6 +221,7 @@ def export_business(
             generated_at=payload.generated_at if payload else "",
             suggested_name=payload.suggested_name if payload else "",
             expected_revision=payload.expected_revision if payload else "",
+            project_id=payload.project_id if payload else "",
             station=payload.station if payload else "",
             stations=payload.stations if payload else (),
             query=payload.query if payload else "",
@@ -429,10 +432,14 @@ def plan(request: Request, response: Response) -> TracksideApPlanDTO:
     response_model=TracksideApOnlineStatusDTO,
     dependencies=[Depends(require_feature("capability.trackside_ap.plan"))],
 )
-def plan_online_status(request: Request) -> TracksideApOnlineStatusDTO:
+def plan_online_status(
+    request: Request,
+    project_id: str = Query(default="", max_length=100),
+) -> TracksideApOnlineStatusDTO:
     try:
         return _application_service(request).get_trackside_ap_online_status(
-            _site_id(request)
+            _site_id(request),
+            project_id=project_id,
         )
     except RailTransitWebError as exc:
         _raise_error(exc)
@@ -445,12 +452,14 @@ def plan_online_status(request: Request) -> TracksideApOnlineStatusDTO:
 )
 def plan_online_status_excluded(
     request: Request,
+    project_id: str = Query(default="", max_length=100),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
 ) -> TracksideApScopeExcludedPageDTO:
     try:
         return _application_service(request).list_trackside_ap_online_excluded(
             _site_id(request),
+            project_id=project_id,
             page=page,
             page_size=page_size,
         )
@@ -465,12 +474,14 @@ def plan_online_status_excluded(
 )
 def plan_online_status_unmatched(
     request: Request,
+    project_id: str = Query(default="", max_length=100),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
 ) -> TracksideApUnmatchedOnlinePageDTO:
     try:
         return _application_service(request).list_trackside_ap_online_unmatched(
             _site_id(request),
+            project_id=project_id,
             page=page,
             page_size=page_size,
         )

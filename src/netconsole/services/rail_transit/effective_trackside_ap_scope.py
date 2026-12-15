@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import re
@@ -12,6 +12,8 @@ from uuid import NAMESPACE_URL, uuid5
 from netconsole.core import app_logger
 from netconsole.core.database import Database
 from netconsole.repositories.ac_repository import AcRepository, TRACKSIDE_AP_PLAN_MODE
+from netconsole.repositories.ap_design_repository import ApDesignRepository
+from netconsole.models.api.rail_ap_design import PublishedDesignPoint
 from netconsole.services.ap_identity.normalizers import normalize_mac
 from netconsole.services.ap_online_overview import is_fit_ap_online
 from netconsole.services.neighbor_matcher import (
@@ -68,6 +70,7 @@ class TracksideApScopeContext:
     project_id: str = ""
     line_name: str = ""
     project_phase: str = ""
+    formal_association_only: bool = False
 
     @classmethod
     def from_metadata(
@@ -78,7 +81,14 @@ class TracksideApScopeContext:
         values = metadata or {}
         return cls(
             site_id=str(site_id or "").strip(),
-            project_id=str(values.get("project_id") or site_id or "").strip(),
+            project_id=str(
+                values.get("rail_ap_design_project_id")
+                or values.get("ap_design_project_id")
+                or values.get("formal_project_id")
+                or values.get("project_id")
+                or site_id
+                or ""
+            ).strip(),
             line_name=str(values.get("line_name") or "").strip(),
             project_phase=str(
                 values.get("construction_phase_id")
@@ -86,6 +96,11 @@ class TracksideApScopeContext:
                 or values.get("project_phase")
                 or ""
             ).strip(),
+            formal_association_only=bool(
+                values.get("rail_ap_design_project_id")
+                or values.get("ap_design_project_id")
+                or values.get("formal_project_id")
+            ),
         )
 
 
@@ -744,17 +759,32 @@ def resolve_effective_trackside_ap_scope_from_database(
     detail_limit: int | None = None,
 ) -> EffectiveTracksideApScope:
     repository = AcRepository(database)
-    plans = repository.list_trackside_ap_plan(TRACKSIDE_AP_PLAN_MODE)
-    extension_points = (
+    resolved_context = context or TracksideApScopeContext(site_id=site_id, project_id=site_id)
+    published_points = _selected_published_design_points(database, resolved_context)
+    formal_plans = (
+        None
+        if published_points is None
+        else _published_plan_rows_from_points(database, published_points)
+    )
+    plans = (
+        formal_plans
+        if formal_plans is not None
+        else repository.list_trackside_ap_plan(TRACKSIDE_AP_PLAN_MODE)
+    )
+    station_rows = (
         repository.list_trackside_ap_scope_reference_rows()
         if lightweight
         else repository.list_ap_extension_points()
     )
+    reference_rows = station_rows
+    if published_points is not None:
+        resolved_context = replace(resolved_context, formal_association_only=True)
+        reference_rows = _published_formal_reference_rows(database, published_points)
     return resolve_effective_trackside_ap_scope(
-        context=context or TracksideApScopeContext(site_id=site_id, project_id=site_id),
-        station_rows=extension_points,
+        context=resolved_context,
+        station_rows=station_rows,
         plan_rows=plans,
-        reference_rows=extension_points,
+        reference_rows=reference_rows,
         resource_rows=(
             resource_rows
             if resource_rows is not None
@@ -775,6 +805,137 @@ def resolve_effective_trackside_ap_scope_from_database(
         optical_problem_counts=optical_problem_counts,
         detail_limit=detail_limit,
     )
+
+
+def _published_trackside_ap_plan_rows(
+    database: Database,
+    context: TracksideApScopeContext,
+) -> list[dict[str, object | None]] | None:
+    """Project active published design points into read-only station plans.
+
+    ``None`` means the versioned design schema has no published source and the
+    legacy plan table may be used for backward compatibility.  An empty list
+    is intentional: published projects exist, but the requested project is
+    missing or has no station-owned points, so stale legacy plans must not
+    silently become authoritative.
+    """
+
+    published_points = _selected_published_design_points(database, context)
+    if published_points is None:
+        return None
+    return _published_plan_rows_from_points(database, published_points)
+
+
+def _selected_published_design_points(
+    database: Database,
+    context: TracksideApScopeContext,
+) -> list[PublishedDesignPoint] | None:
+    design_repository = ApDesignRepository(database)
+    published_points = design_repository.published_points()
+    if not published_points:
+        # An installed design schema with only drafts is still authoritative:
+        # do not revive legacy plans while no version is formally published.
+        return [] if design_repository.list_projects() else None
+    project_ids = {str(point.project_id or "").strip() for point in published_points}
+    project_ids.discard("")
+    requested_project_id = str(context.project_id or "").strip()
+    if requested_project_id and requested_project_id != str(context.site_id or "").strip():
+        selected_project_ids = {requested_project_id} if requested_project_id in project_ids else set()
+    elif len(project_ids) == 1:
+        selected_project_ids = project_ids
+    else:
+        # A site with multiple published projects must select a project; mixing
+        # phases would make the planned denominator semantically incorrect.
+        return []
+    return [
+        point
+        for point in published_points
+        if str(point.project_id or "").strip() in selected_project_ids
+    ]
+
+
+def _published_plan_rows_from_points(
+    database: Database,
+    published_points: Iterable[PublishedDesignPoint],
+) -> list[dict[str, object | None]]:
+    design_repository = ApDesignRepository(database)
+    project_names = {
+        str(project.id): str(project.name or "")
+        for project in design_repository.list_projects()
+    }
+    grouped: dict[tuple[str, str], dict[str, object | None]] = {}
+    for point in published_points:
+        project_id = str(point.project_id or "").strip()
+        station_id = str(point.owner_station_uid or "").strip()
+        if not station_id:
+            # Auxiliary/depot points are still part of the formal design total,
+            # but have no station scope and must not be assigned to a station.
+            continue
+        key = (project_id, station_id)
+        row = grouped.setdefault(
+            key,
+            {
+                "station_id": station_id,
+                "station_name": str(point.owner_station_name or "").strip(),
+                "ap_count": 0,
+                "sequence_no": len(grouped) + 1,
+                "project_id": project_id,
+                "version_id": str(point.version_id or "").strip(),
+                "version_number": int(point.version_number or 0),
+                "source": "rail_ap_design_project.published_version_id",
+                "remark": project_names.get(project_id, ""),
+            },
+        )
+        quantity = point.point.get("quantity", 1)
+        try:
+            row["ap_count"] = int(row.get("ap_count") or 0) + max(int(quantity or 0), 0)
+        except (TypeError, ValueError):
+            row["ap_count"] = int(row.get("ap_count") or 0) + 1
+    return list(grouped.values())
+
+
+def _published_formal_reference_rows(
+    database: Database,
+    published_points: Iterable[PublishedDesignPoint],
+) -> list[dict[str, object | None]]:
+    resources_by_uuid: dict[str, dict[str, object | None]] = {}
+    with database.connect_readonly() as connection:
+        for row in connection.execute(
+            "SELECT ap_uuid, ap_name, ap_mac FROM ac_fit_ap_resources"
+        ):
+            ap_uuid = str(row["ap_uuid"] or "").strip()
+            if ap_uuid and ap_uuid not in resources_by_uuid:
+                resources_by_uuid[ap_uuid] = dict(row)
+    references: list[dict[str, object | None]] = []
+    for point in published_points:
+        association = point.association
+        if association is None or association.status != "active" or association.review_required:
+            continue
+        ap_uuid = str(association.ap_uuid or "").strip()
+        if not ap_uuid:
+            continue
+        resource = resources_by_uuid.get(ap_uuid, {})
+        references.append(
+            {
+                "id": f"formal-association:{association.id}",
+                "belong_type": "station",
+                "station_id": str(point.owner_station_uid or "").strip(),
+                "station_name": str(point.owner_station_name or "").strip(),
+                "ap_name": str(resource.get("ap_name") or point.point.get("code") or "").strip(),
+                "ap_mac_norm": resource.get("ap_mac"),
+                "raw_payload_json": json.dumps(
+                    {
+                        "ap_uuid": ap_uuid,
+                        "project_id": point.project_id,
+                        "version_id": point.version_id,
+                        "point_id": point.point.get("id"),
+                        "association_id": association.id,
+                    },
+                    ensure_ascii=False,
+                ),
+            }
+        )
+    return references
 
 
 def resolve_effective_trackside_ap_scope(
@@ -978,6 +1139,8 @@ def resolve_effective_trackside_ap_scope(
             aliases,
         )
         binding_source = "base_data"
+        if context.formal_association_only and not reference_id and reason == _BASE_DATA_MISSING_REASON:
+            reason = "当前正式发布版本未建立该 FIT-AP 的人工确认关联。"
         if not reference_id and reason == _BASE_DATA_MISSING_REASON:
             mac = normalize_mac(resource.get("ap_mac")) or ""
             station_ids = runtime_station_index.get(mac, set())
@@ -1911,12 +2074,23 @@ def _excluded_reference(
 def _reference_identity_keys(
     reference: EffectiveTracksideApReference,
 ) -> list[tuple[str, str]]:
-    return [("mac", reference.ap_mac)] if reference.ap_mac else []
+    keys: list[tuple[str, str]] = []
+    if reference.ap_uuid:
+        keys.append(("uuid", reference.ap_uuid))
+    if reference.ap_mac:
+        keys.append(("mac", reference.ap_mac))
+    return keys
 
 
 def _identity_keys(row: Mapping[str, object | None]) -> list[tuple[str, str]]:
+    keys: list[tuple[str, str]] = []
+    ap_uuid = str(row.get("ap_uuid") or "").strip()
+    if ap_uuid:
+        keys.append(("uuid", ap_uuid))
     mac = normalize_mac(row.get("ap_mac") or row.get("mac"))
-    return [("mac", mac)] if mac else []
+    if mac:
+        keys.append(("mac", mac))
+    return keys
 
 
 def _runtime_resource_key(row: Mapping[str, object | None]) -> tuple[str, str]:

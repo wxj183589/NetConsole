@@ -243,6 +243,7 @@ def sync(request: Request, payload: WpsSyncRequestDTO) -> RailTransitTaskDTO:
             _site_id(request),
             target_codes=payload.target_codes,
             expected_revision=payload.expected_revision,
+            project_id=payload.project_id,
             initialize_binding=payload.initialize_binding,
             stations=payload.stations,
         )

@@ -64,6 +64,7 @@ from netconsole.services.rail_transit.effective_trackside_ap_scope import (
     EffectiveTracksideApScope,
     TracksideApScopeContext,
     resolve_effective_trackside_ap_scope,
+    resolve_effective_trackside_ap_scope_from_database,
 )
 from netconsole.services.rail_transit.trackside_ap_runtime_snapshot import (
     TracksideApRuntimeSnapshot,
@@ -598,18 +599,29 @@ def _load_trackside_ap_business_snapshot_once(
         optical_rows=fit_ap_optical_rows,
     )
     station_rows = ac_repository.list_ap_extension_points()
-    scope = resolve_effective_trackside_ap_scope(
-        context=context,
-        station_rows=station_rows,
-        plan_rows=ac_repository.list_trackside_ap_plan(TRACKSIDE_AP_PLAN_MODE),
-        reference_rows=station_rows,
-        resource_rows=fit_ap_resource_input,
-        runtime_station_rows=runtime_station_rows,
-        switch_identity_rows=ac_repository.list_trackside_switch_identity_rows(
-            organization_affiliations
-        ),
-        runtime_snapshot=runtime_snapshot,
+    switch_identity_rows = ac_repository.list_trackside_switch_identity_rows(
+        organization_affiliations
     )
+    if context.formal_association_only or context.project_id != site_name:
+        scope = resolve_effective_trackside_ap_scope_from_database(
+            repository.database,
+            site_id=site_name,
+            context=context,
+            resource_rows=fit_ap_resource_input,
+            runtime_station_rows=runtime_station_rows,
+            switch_identity_rows=switch_identity_rows,
+        )
+    else:
+        scope = resolve_effective_trackside_ap_scope(
+            context=context,
+            station_rows=station_rows,
+            plan_rows=ac_repository.list_trackside_ap_plan(TRACKSIDE_AP_PLAN_MODE),
+            reference_rows=station_rows,
+            resource_rows=fit_ap_resource_input,
+            runtime_station_rows=runtime_station_rows,
+            switch_identity_rows=switch_identity_rows,
+            runtime_snapshot=runtime_snapshot,
+        )
     switch_lookup = build_switch_data_lookup(devices, optical_by_device)
     try:
         latest_lldp, latest_optical = build_current_ap_history_indexes(

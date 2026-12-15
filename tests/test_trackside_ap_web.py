@@ -1542,10 +1542,13 @@ def test_trackside_update_job_calls_existing_collection_service(monkeypatch, tmp
     assert result["ignored_skipped_count"] == 1
     assert result["skipped_reason_counts"] == {"no_station_switches": 1}
     assert result["skipped"][0]["reason"] == "no_station_switches"
+    assert result["skipped"][0]["target_name"] == "车站"
+    assert result["skipped"][0]["target_ip"] == ""
     assert result["requested_concurrency"] == 1000
     assert result["effective_concurrency"] == 2
     assert result["platform_concurrency_limit"] == 64
     assert result["fit_ap_effective_concurrency"] == 2
+    assert result["fit_ap_current_target_count"] == 746
     assert result["warning_count"] == 1
     assert result["warning_reason_counts"] == {
         "switch_interface_snapshot_invalid": 1
@@ -1557,6 +1560,47 @@ def test_trackside_update_job_calls_existing_collection_service(monkeypatch, tmp
     assert result["has_warning"] is True
     assert progress[-1] == ("trackside_ap_optical_update", 1, 2, "正在更新轨旁 AP 光衰")
     assert identity_rebuilds == ["trackside_ap_optical_refresh_succeeded"]
+
+
+def test_fit_ap_failure_details_keep_ap_identity_separate_from_ac() -> None:
+    details = trackside_optical_collection._fit_ap_failure_details(
+        [
+            SimpleNamespace(
+                ac_device_uuid="ac-1",
+                success=False,
+                error_message="AP optical failed",
+                optical_rows=[
+                    {
+                        "status": "failed",
+                        "ap_uuid": "ap-1",
+                        "ap_name": "AP-1",
+                        "ap_ip": "10.0.0.1",
+                        "error_message": "timeout",
+                    }
+                ],
+            )
+        ]
+    )
+
+    assert details == [
+        {
+            "target_type": "FIT_AP",
+            "device_uuid": "ap-1",
+            "ap_uuid": "ap-1",
+            "ac_device_uuid": "ac-1",
+            "device_name": "AP-1",
+            "ap_name": "AP-1",
+            "target_name": "AP-1",
+            "host": "10.0.0.1",
+            "ap_ip": "10.0.0.1",
+            "target_ip": "10.0.0.1",
+            "stage": "trackside_ap.fit_ap.collect",
+            "exception_type": "FitApOpticalCollectionError",
+            "message": "timeout",
+            "reason_code": "fit_ap_collection_failed",
+            "duration_ms": 0,
+        }
+    ]
 
 
 def test_trackside_update_job_rejects_partial_source_snapshot(
@@ -2866,6 +2910,7 @@ def test_trackside_ap_online_status_uses_planned_targets_and_weighted_total(
     assert unmatched_page.items[0].item_id == "ap-unassigned"
     assert "actual_ap_count" not in status.model_dump()
     assert "online_count" not in status.model_dump()
+
     by_name = {row.station_name: row for row in status.items}
     assert by_name["01-小洋江站"].planned_ap_count == 28
     assert by_name["01-小洋江站"].actual_online_count == 28
@@ -2918,6 +2963,38 @@ def test_trackside_ap_online_status_uses_planned_targets_and_weighted_total(
     assert overview["E13"].number_format == "0.0%"
     assert overview["E13"].font.bold is True
     workbook.close()
+
+
+def test_trackside_ap_online_status_marks_missing_formal_plan(
+    tmp_path: Path,
+) -> None:
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path)
+    paths.ensure_site_dirs("demo")
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    repository = AcRepository(database)
+    tasks = TaskApplicationService(paths=paths, site_name="demo")
+    service = RailTransitWebApplicationService(
+        paths,
+        tasks,
+        process_adapter=FakeLocalProcessAdapter(tasks),  # type: ignore[arg-type]
+        export_adapter=FakeExportProcessAdapter(tasks),  # type: ignore[arg-type]
+    )
+    _seed_effective_trackside_scope(
+        repository,
+        [("站点A", 1, 1, 1, "")],
+    )
+    repository.replace_trackside_ap_plan_rows(TRACKSIDE_AP_PLAN_MODE, [])
+
+    status = service.get_trackside_ap_online_status("demo")
+
+    assert status.planning_missing is True
+    assert status.status == "anomaly"
+    assert status.items == []
+    assert status.planned_ap_count == 0
+    assert status.actual_online_count == 0
+    assert status.offline_count == 0
+    assert "正式 AP 规划缺失" in status.warning
 
 
 def test_trackside_ap_online_status_uses_final_business_rows_for_optical_counts(

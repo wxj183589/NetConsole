@@ -3045,10 +3045,34 @@ def format_optical_side_export(optical: object, *, status_only: bool = False, la
     return " · ".join(part for part in (rx, observed_at, stale) if part)
 
 
+def _trackside_export_optical_evidence(
+    row: Mapping[str, object | None],
+    side: str,
+) -> object:
+    optical = row.get(f"{side}_optical")
+    if isinstance(optical, Mapping):
+        return optical
+    if side == "switch":
+        return {
+            "rx_power": row.get("switch_rx_power"),
+            "status": row.get("switch_optical_status") or row.get("switch_device_optical_status"),
+            "freshness": row.get("switch_optical_data_status"),
+            "collected_at": row.get("switch_optical_updated_at"),
+            "last_known_rx_power": row.get("switch_last_known_rx_power"),
+            "last_known_collected_at": row.get("switch_last_known_optical_updated_at"),
+        }
+    return {
+        "rx_power": row.get("ap_observed_rx_power") or row.get("ap_rx_power"),
+        "status": row.get("ap_observed_rx_status") or row.get("ap_device_optical_status") or row.get("ap_optical_status"),
+        "freshness": row.get("ap_optical_data_freshness"),
+        "collected_at": row.get("ap_optical_collected_at"),
+    }
+
+
 def format_trackside_display_value(field: str, row: dict[str, object | None], language: str = "zh") -> str:
     for side in ("switch", "ap"):
         if field in {f"{side}_observed_rx", f"{side}_observed_status"}:
-            optical = row.get(f"{side}_optical")
+            optical = _trackside_export_optical_evidence(row, side)
             return format_optical_side_export(optical, status_only=field.endswith("_status"), language=language)
     if field == "event_status":
         return format_optical_event_status(row.get(field))

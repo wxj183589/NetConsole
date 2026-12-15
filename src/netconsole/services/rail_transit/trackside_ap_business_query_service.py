@@ -3,6 +3,7 @@ from __future__ import annotations
 from netconsole.core.optical_rx_threshold import OPTICAL_BUSINESS_RX_MIN_DBM
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
@@ -111,6 +112,7 @@ class TracksideApBusinessQueryService:
         self,
         site_id: str,
         *,
+        project_id: str = "",
         station: str = "",
         stations: Sequence[str] = (),
         query: str = "",
@@ -126,15 +128,22 @@ class TracksideApBusinessQueryService:
         database = Database(self.paths.site_db_path(site_id))
         repository = DeviceRepository(database)
         identity_query_macs = (query,) if normalize_mac_key(query) else ()
+        scope_context = TracksideApScopeContext.from_metadata(
+            site_id,
+            SiteManager(self.paths).load_site_metadata(site_id),
+        )
+        if str(project_id or "").strip():
+            scope_context = replace(
+                scope_context,
+                project_id=str(project_id).strip(),
+                formal_association_only=True,
+            )
         with profile_repository("trackside.business_snapshot"):
             snapshot = load_trackside_ap_business_snapshot(
                 repository,
                 site_id,
                 generation=0,
-                scope_context=TracksideApScopeContext.from_metadata(
-                    site_id,
-                    SiteManager(self.paths).load_site_metadata(site_id),
-                ),
+                scope_context=scope_context,
                 identity_query_macs=identity_query_macs,
             )
         if expected_revision and expected_revision != snapshot.business_revision:

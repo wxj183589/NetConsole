@@ -176,6 +176,7 @@ def trackside_ap_wps_sync(context):
         str(context.params.get("site_name") or ""),
         target_codes=target_codes,
         expected_revision=str(context.params.get("expected_revision") or ""),
+        project_id=str(context.params.get("project_id") or ""),
         initialize_binding=bool(context.params.get("initialize_binding")),
         stations=[str(value) for value in context.params.get("stations") or () if str(value)],
         progress=context.progress,

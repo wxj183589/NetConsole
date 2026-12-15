@@ -332,7 +332,7 @@ class RailTransitWebApplicationService:
             process_adapter,
         )
         self._trackside_online_cache: dict[
-            str,
+            tuple[str, str],
             tuple[str, TracksideApOnlineStatusDTO],
         ] = {}
         self._trackside_online_cache_lock = threading.RLock()
@@ -729,6 +729,7 @@ class RailTransitWebApplicationService:
         generated_at: str = "",
         suggested_name: str = "",
         expected_revision: str = "",
+        project_id: str = "",
         station: str = "",
         stations: Sequence[str] = (),
         query: str = "",
@@ -777,6 +778,8 @@ class RailTransitWebApplicationService:
             "site_display_name": site_display_name,
             "generated_at": created_at.isoformat(timespec="seconds"),
         }
+        if str(project_id or "").strip():
+            scope_context["rail_ap_design_project_id"] = str(project_id).strip()
         task_id = f"rail-export-{uuid4().hex}"
         app_logger.log_info(
             "TRACKSIDE_EXPORT_REQUEST_STARTED",
@@ -813,6 +816,7 @@ class RailTransitWebApplicationService:
                 "language": "zh_CN",
                 "snapshot_staging_root": str(self.paths.staging_dir),
                 "expected_revision": expected_revision,
+                "project_id": str(project_id or "").strip(),
                 "scope_context": scope_context,
                 "station": station,
                 "stations": list(stations),
@@ -1185,10 +1189,13 @@ class RailTransitWebApplicationService:
         self,
         site_id: str,
         *,
+        project_id: str = "",
         _snapshot_attempt: int = 0,
     ) -> TracksideApOnlineStatusDTO:
         started = time.perf_counter()
         site_id = self._site(site_id)
+        project_id = str(project_id or "").strip()
+        cache_key = (site_id, project_id)
         database = Database(self.paths.site_db_path(site_id))
         repository = AcRepository(database)
         revision, source_revision = self._trackside_online_revision(
@@ -1196,7 +1203,7 @@ class RailTransitWebApplicationService:
             repository,
         )
         with self._trackside_online_cache_lock:
-            cached = self._trackside_online_cache.get(site_id)
+            cached = self._trackside_online_cache.get(cache_key)
         if cached and cached[0] == revision:
             result = cached[1].model_copy(update={"cache_hit": True})
             total_ms = (time.perf_counter() - started) * 1000
@@ -1211,14 +1218,14 @@ class RailTransitWebApplicationService:
             return result
 
         metadata = SiteManager(self.paths).load_site_metadata(site_id)
+        scope_context = TracksideApScopeContext.from_metadata(site_id, metadata)
+        if project_id:
+            scope_context = replace(scope_context, project_id=project_id)
         snapshot = load_trackside_ap_business_snapshot(
             DeviceRepository(database),
             site_id,
             generation=0,
-            scope_context=TracksideApScopeContext.from_metadata(
-                site_id,
-                metadata,
-            ),
+            scope_context=scope_context,
         )
         planning_ms = 0.0
         fit_ap_ms = 0.0
@@ -1241,6 +1248,7 @@ class RailTransitWebApplicationService:
             if _snapshot_attempt < 2:
                 return self.get_trackside_ap_online_status(
                     site_id,
+                    project_id=project_id,
                     _snapshot_attempt=_snapshot_attempt + 1,
                 )
             raise TracksideApBusinessSnapshotError(
@@ -1258,7 +1266,10 @@ class RailTransitWebApplicationService:
         actual_online_total = min(matched_online_total, planned_total)
         optical_problem_total = sum(row.optical_problem_count for row in result)
         anomaly = any(row.count_anomaly for row in result)
+        planning_missing = bool(scope.station_names) and not scope.plans_by_station
         warning_parts = []
+        if planning_missing:
+            warning_parts.append("正式 AP 规划缺失，规划/上线数量暂不可用，请先发布或导入正式规划。")
         if unmatched_summary := scope.unmatched_online_summary():
             warning_parts.append(unmatched_summary)
         if scope.excluded_device_count:
@@ -1284,8 +1295,9 @@ class RailTransitWebApplicationService:
             unassigned_items=[],
             updated_at=scope.updated_at,
             warning=" ".join(warning_parts),
+            planning_missing=planning_missing,
             count_anomaly=anomaly,
-            status="anomaly" if anomaly else "normal",
+            status="anomaly" if anomaly or planning_missing else "normal",
             scope_description=scope.scope_description,
             scope_station_count=scope.scope_station_count,
             scope_device_count=scope.scope_device_count,
@@ -1326,7 +1338,7 @@ class RailTransitWebApplicationService:
         )
         serialization_ms = (time.perf_counter() - serialization_started) * 1000
         with self._trackside_online_cache_lock:
-            self._trackside_online_cache[site_id] = (revision, dto)
+            self._trackside_online_cache[cache_key] = (revision, dto)
         total_ms = (time.perf_counter() - started) * 1000
         detail = (
             f"planning_ms={planning_ms:.1f} fit_ap_ms={fit_ap_ms:.1f} "
@@ -1344,11 +1356,12 @@ class RailTransitWebApplicationService:
         self,
         site_id: str,
         *,
+        project_id: str = "",
         page: int = 1,
         page_size: int = 50,
     ) -> TracksideApScopeExcludedPageDTO:
         site_id = self._site(site_id)
-        scope, revision = self._trackside_online_scope_with_details(site_id)
+        scope, revision = self._trackside_online_scope_with_details(site_id, project_id=project_id)
         current = max(1, int(page))
         size = max(1, min(int(page_size), 200))
         start = (current - 1) * size
@@ -1368,11 +1381,12 @@ class RailTransitWebApplicationService:
         self,
         site_id: str,
         *,
+        project_id: str = "",
         page: int = 1,
         page_size: int = 50,
     ) -> TracksideApUnmatchedOnlinePageDTO:
         site_id = self._site(site_id)
-        scope, revision = self._trackside_online_scope_with_details(site_id)
+        scope, revision = self._trackside_online_scope_with_details(site_id, project_id=project_id)
         current = max(1, int(page))
         size = max(1, min(int(page_size), 200))
         start = (current - 1) * size
@@ -1391,6 +1405,8 @@ class RailTransitWebApplicationService:
     def _trackside_online_scope_with_details(
         self,
         site_id: str,
+        *,
+        project_id: str = "",
     ):
         database = Database(self.paths.site_db_path(site_id))
         repository = AcRepository(database)
@@ -1400,10 +1416,13 @@ class RailTransitWebApplicationService:
                 site_id,
                 repository,
             )
+            scope_context = TracksideApScopeContext.from_metadata(site_id, metadata)
+            if str(project_id or "").strip():
+                scope_context = replace(scope_context, project_id=str(project_id).strip())
             scope = resolve_effective_trackside_ap_scope_from_database(
                 database,
                 site_id=site_id,
-                context=TracksideApScopeContext.from_metadata(site_id, metadata),
+                context=scope_context,
                 lightweight=True,
                 detail_limit=None,
             )
@@ -2541,7 +2560,9 @@ class RailTransitWebApplicationService:
         """清理轨旁运行态内存视图；数据库事实仍由下一次只读查询读取。"""
 
         with self._trackside_online_cache_lock:
-            self._trackside_online_cache.pop(self._site(site_id), None)
+            normalized_site = self._site(site_id)
+            for key in [key for key in self._trackside_online_cache if key[0] == normalized_site]:
+                self._trackside_online_cache.pop(key, None)
 
     @staticmethod
     def _trackside_ap_update_scope_resource_key(
@@ -4325,6 +4346,7 @@ class RailTransitWebApplicationService:
         *,
         target_codes: Sequence[str] = (),
         expected_revision: str = "",
+        project_id: str = "",
         initialize_binding: bool = False,
         stations: Sequence[str] = (),
     ) -> RailTransitTaskDTO:
@@ -4337,6 +4359,7 @@ class RailTransitWebApplicationService:
             {
                 "target_codes": list(selected_codes),
                 "expected_revision": str(expected_revision or ""),
+                "project_id": str(project_id or "").strip(),
                 "initialize_binding": bool(initialize_binding),
                 "stations": list(stations),
                 "resource_keys": [f"wps:{self._site(site_id)}:rail_transit.trackside_ap_business"],

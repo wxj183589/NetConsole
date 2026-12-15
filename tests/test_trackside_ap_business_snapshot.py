@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from openpyxl import load_workbook
 
 from netconsole.application.rail_transit.web_application_service import (
     RailTransitWebApplicationService,
@@ -21,6 +23,7 @@ from netconsole.repositories.history_store import HistoryStore
 from netconsole.services.job_center.task_application_service import TaskApplicationService
 from netconsole.services.rail_transit.effective_trackside_ap_scope import (
     TracksideApScopeContext,
+    resolve_effective_trackside_ap_scope_from_database,
 )
 from netconsole.services.rail_transit.trackside_ap_business_snapshot import (
     TracksideApBusinessSnapshotError,
@@ -48,6 +51,98 @@ def _database(tmp_path: Path) -> Database:
     database = Database(tmp_path / "site.db")
     database.initialize()
     return database
+
+
+def test_snapshot_uses_selected_published_design_project_for_planning(
+    tmp_path: Path,
+) -> None:
+    from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA
+
+    database = _database(tmp_path)
+    project_id = "project-1"
+    version_id = "version-1"
+    point_id = "00000000-0000-4000-8000-000000000001"
+    station_id = "station-1"
+    version_data = {
+        "stations": [{"id": station_id, "station_uid": "node-1", "name": "站点A"}],
+        "points": [],
+    }
+    point_data = {
+        "id": point_id,
+        "active": True,
+        "owner_station_id": station_id,
+        "quantity": 1,
+    }
+    with database.connect() as connection:
+        for ddl in AP_DESIGN_SCHEMA:
+            connection.execute(ddl)
+        connection.execute("INSERT INTO rail_ap_design_schema VALUES (1)")
+        connection.execute(
+            "INSERT INTO rail_ap_design_project VALUES (?, ?, ?, ?)",
+            (project_id, "一期工程", None, "now"),
+        )
+        connection.execute(
+            "INSERT INTO rail_ap_design_version VALUES (?, ?, 1, 'published', 1, ?, ?)",
+            (version_id, project_id, json.dumps(version_data), "now"),
+        )
+        connection.execute(
+            "UPDATE rail_ap_design_project SET published_version_id = ? WHERE id = ?",
+            (version_id, project_id),
+        )
+        connection.execute(
+            "INSERT INTO rail_ap_design_point_identity VALUES (?, ?)",
+            (point_id, project_id),
+        )
+        connection.execute(
+            "INSERT INTO rail_ap_design_point VALUES (?, ?, ?, 1, ?)",
+            (version_id, point_id, project_id, json.dumps(point_data)),
+        )
+        connection.commit()
+
+    from netconsole.repositories.ap_design_repository import ApDesignRepository
+    from netconsole.repositories.ac_repository import AcRepository
+
+    published = ApDesignRepository(database).published_points()
+    assert len(published) == 1
+    assert published[0].owner_station_uid == "node-1"
+    assert AcRepository(database).import_ap_extension_points(
+        [
+            {
+                "site_id": "demo",
+                "belong_type": "__base_station__",
+                "station_id": "station-node-1",
+                "station_name": "站点A",
+                "raw_payload_json": json.dumps({"node_uid": "node-1"}),
+            }
+        ],
+        source_file="fixture.xlsx",
+        template_type="station_fixture",
+    )["error_rows"] == 0
+    direct_scope = resolve_effective_trackside_ap_scope_from_database(
+        database,
+        site_id="demo",
+        context=TracksideApScopeContext(
+            site_id="demo",
+            project_id=project_id,
+            formal_association_only=True,
+        ),
+    )
+    assert direct_scope.planned_ap_total == 1
+
+    snapshot = load_trackside_ap_business_snapshot(
+        DeviceRepository(database),
+        "demo",
+        0,
+        scope_context=TracksideApScopeContext(
+            site_id="demo",
+            project_id=project_id,
+            formal_association_only=True,
+        ),
+    )
+
+    assert snapshot.scope is not None
+    assert snapshot.scope.planned_ap_total == 1
+    assert snapshot.planned_ap_total == 1
 
 
 def _empty_export_payload() -> dict[str, object]:
@@ -1075,6 +1170,44 @@ def test_wps_workbook_uses_already_frozen_payload_without_live_reads(
     assert excel_result["business_revision"] == payload["business_revision"]
     assert excel_result["content_sha256"] == payload["content_sha256"]
     assert excel_result["row_count"] == 1
+
+
+def test_wps_and_excel_render_identical_cells_from_one_frozen_snapshot(
+    tmp_path: Path,
+) -> None:
+    paths = PathResolver(tmp_path)
+    paths.ensure_site_dirs("ordinary-site")
+    payload = _one_row_export_payload()
+    from netconsole.services.wps_trackside_ap_sync import TracksideApWpsSyncService
+
+    excel_path = tmp_path / "frozen-excel.xlsx"
+    snapshot_path, snapshot_sha256 = write_export_snapshot(
+        tmp_path / "staging",
+        site_id="ordinary-site",
+        task_id="same-snapshot",
+        payload=payload,
+    )
+    export_trackside_ap_business_from_snapshot(
+        snapshot_path=snapshot_path,
+        snapshot_sha256=snapshot_sha256,
+        output_path=excel_path,
+        tmp_path=tmp_path / "frozen-excel.xlsx.tmp",
+    )
+    excel = load_workbook(excel_path, data_only=False)
+    try:
+        excel_cells = {
+            sheet.title: [[cell.value for cell in row] for row in sheet.iter_rows()]
+            for sheet in excel.worksheets
+        }
+    finally:
+        excel.close()
+
+    workbook, _digest, _size, _manifest = TracksideApWpsSyncService(paths)._build_workbook_dto(
+        "ordinary-site", "same-snapshot-wps", payload,
+    )
+    wps_cells = {sheet.sheet_name: sheet.cells for sheet in workbook.sheets}
+    excel_cells.pop("_netconsole_meta", None)
+    assert wps_cells == excel_cells
 
 
 def test_snapshot_read_failure_is_not_converted_to_unstable_success(

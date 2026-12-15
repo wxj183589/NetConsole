@@ -9,10 +9,11 @@ import {
   changeDesignAssociation, getDesignAssociation, publishedDesignPoints,
   type DesignAssociation, type DesignAssociationAction, type DesignAssociationHistory, type DesignAssociationSnapshot, type PublishedDesignPoint,
 } from '../../../api/railApDesignAssociation'
+import { recommendActualApAssociations, type OddEvenDirectionRule } from './railApActualAssociationRecommendations'
 
 const props = defineProps<{
   siteId: string; stationUid: string; ap: StationApResource; writable: boolean
-  target?: PublishedDesignPoint; physicalIntervalUid?: string; stationAps?: StationApResource[]
+  target?: PublishedDesignPoint; physicalIntervalUid?: string; stationAps?: StationApResource[]; oddEvenRule?: OddEvenDirectionRule
 }>()
 const emit = defineEmits<{ changed: [] }>()
 const points = ref<PublishedDesignPoint[]>([])
@@ -21,6 +22,7 @@ const selected = ref('')
 const error = ref('')
 const busy = ref(false)
 const migrationEvidence = ref('')
+const recommendationRefresh = ref(0)
 const current = computed(() => association.value?.current || null)
 const currentDesign = computed(() => points.value.find(item => item.point.id === current.value?.point_id))
 const currentPoint = computed(() => currentDesign.value?.point)
@@ -72,6 +74,15 @@ const candidates = computed(() => points.value.filter(item => (!props.target || 
     || item.point.interval_id === props.ap.assignment.section_uid
     || item.point.interval_id === props.physicalIntervalUid)))
 const selectedCandidate = computed(() => candidates.value.find(item => item.point.id === selected.value))
+const recommendations = computed(() => {
+  recommendationRefresh.value
+  return recommendActualApAssociations(props.ap, points.value, props.stationUid, props.oddEvenRule)
+})
+const recommendationLabels = { high: '高置信度', medium: '中置信度', low: '低置信度', conflict: '冲突' }
+function chooseRecommendation(item: typeof recommendations.value[number]): void {
+  if (item.level === 'conflict' || !candidates.value.some(candidate => candidate.point.id === item.point.point.id)) return
+  selected.value = item.point.point.id
+}
 function engineeringLabel(point?: PublishedDesignPoint): string {
   if (!point) return [props.ap.assignment?.section_name, actualChainage.value].filter(Boolean).join(' · ') || '未配置工程归属'
   const direction = { up: '上行', down: '下行', not_applicable: '不适用' }[point.point.direction]
@@ -224,6 +235,19 @@ const priorDesignLabel = computed(() => {
       <el-button v-if="writable && (current?.review_required || intervalChange) && currentDesign?.owner_station_uid === stationUid"
         :disabled="busy" @click="submit('replace', true)">{{ intervalChange?.identityChanged ? '预览并确认区间迁移' : '预览并同步当前设计' }}</el-button>
       <template v-if="writable">
+        <section v-if="recommendations.length" class="association-recommendations" aria-label="智能预关联建议">
+          <div class="recommendation-heading"><strong>智能预关联建议</strong><el-button text @click="recommendationRefresh++">重新推荐</el-button></div>
+          <ul>
+            <li v-for="item in recommendations" :key="item.point.point.id" :class="`recommendation-${item.level}`">
+              <div><strong>{{ item.point.point.code }}</strong><span>{{ recommendationLabels[item.level] }} · {{ item.score }} 分</span></div>
+              <p v-if="item.evidence.length">依据：{{ item.evidence.join('；') }}</p>
+              <p v-if="item.conflicts.length" role="alert">冲突：{{ item.conflicts.join('；') }}</p>
+              <el-button v-if="item.level !== 'conflict'" text :disabled="!candidates.some(candidate => candidate.point.id === item.point.point.id)"
+                @click="chooseRecommendation(item)">选用候选</el-button>
+            </li>
+          </ul>
+          <small>推荐只用于人工审核；不会自动写入正式关联。MAC/LLDP 未进入当前发布点模型，未作为匹配依据。</small>
+        </section>
         <el-select v-model="selected" filterable clearable :placeholder="t('railApDesign.association.choose', '选择未关联的发布点位')">
           <el-option v-for="item in candidates" :key="item.point.id" :value="item.point.id"
             :label="[item.point.code, formatRailDesignChainage(item.point), item.physical_interval_label || item.owner_station_name].filter(Boolean).join(' · ')" />
@@ -271,4 +295,13 @@ const priorDesignLabel = computed(() => {
 .association-history dd { margin: 0; }
 .association-diff { width: 100%; text-align: left; table-layout: fixed; }
 .association-diff td, .association-diff th { padding: 4px; vertical-align: top; overflow-wrap: anywhere; }
+.association-recommendations { margin: 12px 0; padding: 10px; border: 1px solid var(--nc-divider); border-radius: 6px; }
+.recommendation-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.association-recommendations ul { display: grid; gap: 8px; margin: 8px 0; padding: 0; list-style: none; }
+.association-recommendations li { padding: 8px; border-left: 3px solid var(--nc-divider); background: var(--nc-surface-subtle); }
+.association-recommendations li > div { display: flex; justify-content: space-between; gap: 8px; }
+.association-recommendations p { margin: 4px 0; }
+.recommendation-high { border-left-color: var(--el-color-success) !important; }
+.recommendation-medium { border-left-color: var(--el-color-warning) !important; }
+.recommendation-conflict { border-left-color: var(--el-color-danger) !important; }
 </style>

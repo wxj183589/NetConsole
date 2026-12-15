@@ -22,6 +22,8 @@ import {
   startTracksideApUpdate,
   syncTracksideWpsDocument,
 } from '../../api/tracksideApBusiness'
+import { listRailDesignProjects, type RailDesignProject } from '../../api/railApDesign'
+import { getActiveSite } from '../../api/siteStorage'
 import NcOpticalEvidence from '../../components/table/NcOpticalEvidence.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
@@ -107,6 +109,11 @@ const pendingScopeKey = ref('')
 const loadError = ref('')
 const actionError = ref('')
 const page = ref<TracksideApBusinessPage | null>(null)
+const formalProjects = ref<RailDesignProject[]>([])
+const selectedFormalProjectId = ref('')
+const formalProjectLoading = ref(false)
+const formalProjectError = ref('')
+const formalProjectSiteId = ref('')
 const onlineStatus = ref<TracksideApOnlineStatus | null>(null)
 const onlineStatusLoading = ref(false)
 const onlineStatusError = ref('')
@@ -163,11 +170,21 @@ function wpsTargetDeploymentReady(target: WpsTracksideTarget): boolean {
   )
 }
 let loadGeneration = 0
+let onlineStatusGeneration = 0
 let wpsRequestGeneration = 0
+let formalProjectRequest: Promise<boolean> | null = null
 let pageMounted = false
 let taskObservationReady = false
+let siteSwitchPending = false
 const BUSINESS_PAGE_STALE_MS = 5 * 60 * 1000
 const terminalTaskRefreshes = new Set<string>()
+const formalProjectBlocked = computed(() => (
+  !formalProjectLoading.value
+  && (!formalProjects.value.length || !selectedFormalProjectId.value)
+))
+const selectedFormalProject = computed(() => formalProjects.value.find(
+  (project) => project.id === selectedFormalProjectId.value,
+))
 
 const businessColumns: NcTableColumn<TracksideApBusinessRow>[] = [
   { key: 'selection', label: '', type: 'selection', valueType: 'selection', width: 48, fixed: 'left', hideable: false },
@@ -297,6 +314,10 @@ const onlineOverviewRate = computed(() => {
   if (dataAvailability(['fit_ap_resources']) === 'failed') return '加载失败'
   return '—'
 })
+const onlinePlanningMissing = computed(() => onlineStatus.value?.planning_missing === true)
+function onlinePlanningMetric(value: number): string | number {
+  return onlinePlanningMissing.value ? '待补充' : value
+}
 type DiagnosticSeverity = 'muted' | 'warning' | 'danger'
 interface DiagnosticItem { key: string; label: string; value: string | number; severity: DiagnosticSeverity; action?: () => void }
 function diagnosticSeverity(value: number, kind: 'warning' | 'danger' = 'warning'): DiagnosticSeverity {
@@ -337,9 +358,9 @@ function onlineStatusSummaryMethod({ columns }: { columns: Array<{ property: str
   return columns.map((column) => {
     if (column.property === 'station_name') return '合计'
     if (!status) return '—'
-    if (column.property === 'planned_ap_count') return String(status.planned_ap_count)
-    if (column.property === 'actual_online_count') return String(status.actual_online_count)
-    if (column.property === 'offline_count') return String(status.offline_count)
+    if (column.property === 'planned_ap_count') return onlinePlanningMissing.value ? '待补充' : String(status.planned_ap_count)
+    if (column.property === 'actual_online_count') return onlinePlanningMissing.value ? '待补充' : String(status.actual_online_count)
+    if (column.property === 'offline_count') return onlinePlanningMissing.value ? '待补充' : String(status.offline_count)
     if (column.property === 'online_rate') return formatOnlineRate(status.online_rate)
     if (column.property === 'optical_problem_count') return String(status.optical_problem_count ?? 0)
     if (column.property === 'status') {
@@ -553,16 +574,85 @@ function onlineStatusRowClass({ row }: { row: TracksideApOnlineStatusRow }): str
     : ''
 }
 async function loadOnlineStatus(force = false): Promise<void> {
-  if (onlineStatusLoading.value || (!force && onlineStatus.value)) return
+  if (onlineStatusLoading.value || (!force && onlineStatus.value) || !selectedFormalProjectId.value) return
+  const generation = ++onlineStatusGeneration
+  const projectId = selectedFormalProjectId.value
   onlineStatusLoading.value = true
   onlineStatusError.value = ''
   try {
-    onlineStatus.value = await getTracksideApOnlineStatus()
+    const result = await getTracksideApOnlineStatus(projectId)
+    if (generation === onlineStatusGeneration && selectedFormalProjectId.value === projectId) {
+      onlineStatus.value = result
+    }
   } catch (reason) {
-    onlineStatusError.value = failure(reason, 'AP 上线情况加载失败')
+    if (generation === onlineStatusGeneration && selectedFormalProjectId.value === projectId) {
+      onlineStatusError.value = failure(reason, 'AP 上线情况加载失败')
+    }
   } finally {
-    onlineStatusLoading.value = false
+    if (generation === onlineStatusGeneration) onlineStatusLoading.value = false
   }
+}
+
+function formalProjectPreferenceKey(siteId: string): string {
+  return `netconsole:rail:trackside:formal-project:v1:${encodeURIComponent(siteId)}`
+}
+
+function readFormalProjectPreference(siteId: string): string {
+  if (!siteId || typeof localStorage === 'undefined') return ''
+  try { return localStorage.getItem(formalProjectPreferenceKey(siteId)) || '' } catch { return '' }
+}
+
+async function loadFormalProjects(siteId: string): Promise<boolean> {
+  const targetSiteId = cleanIdentity(siteId)
+  if (!targetSiteId) return false
+  if (formalProjectRequest) return formalProjectRequest
+  formalProjectRequest = (async () => {
+  formalProjectLoading.value = true
+  formalProjectError.value = ''
+  try {
+    const result = await listRailDesignProjects(targetSiteId)
+    const published = (result.items || []).filter((project) => Boolean(project.published_version_id))
+    formalProjects.value = published
+    formalProjectSiteId.value = targetSiteId
+    const saved = readFormalProjectPreference(targetSiteId)
+    selectedFormalProjectId.value = published.some((project) => project.id === saved)
+      ? saved
+      : published.length === 1 ? published[0].id : ''
+    return published.length > 0 && Boolean(selectedFormalProjectId.value)
+  } catch (reason) {
+    formalProjects.value = []
+    selectedFormalProjectId.value = ''
+    formalProjectError.value = failure(reason, '正式 AP 项目列表加载失败')
+    return false
+  } finally {
+    formalProjectLoading.value = false
+    formalProjectRequest = null
+  }
+  })()
+  return formalProjectRequest
+}
+
+async function ensureFormalProjectSelection(): Promise<boolean> {
+  const siteId = formalProjectSiteId.value || page.value?.site_id || (await getActiveSite()).site_id
+  if (formalProjectSiteId.value !== siteId || !formalProjects.value.length) {
+    return loadFormalProjects(siteId)
+  }
+  return Boolean(selectedFormalProjectId.value)
+}
+
+function handleFormalProjectChange(projectId: string): void {
+  onlineStatusGeneration += 1
+  onlineStatusLoading.value = false
+  selectedFormalProjectId.value = cleanIdentity(projectId)
+  if (formalProjectSiteId.value && selectedFormalProjectId.value) {
+    try { localStorage.setItem(formalProjectPreferenceKey(formalProjectSiteId.value), selectedFormalProjectId.value) } catch { /* Keep selection for this session. */ }
+  }
+  page.value = null
+  onlineStatus.value = null
+  onlineStatusError.value = ''
+  selectedRows.value = []
+  filters.page = 1
+  void refreshBusinessProjection({ forceNewRevision: true })
 }
 function openOnlineStatusDialog(): void {
   onlineStatusVisible.value = true
@@ -571,6 +661,7 @@ function openOnlineStatusDialog(): void {
 async function loadRows(reset = false, forceNewRevision = false): Promise<boolean> {
   if (reset) filters.page = 1
   const generation = ++loadGeneration
+  const requestSiteId = formalProjectSiteId.value
   const selectedStation = cleanIdentity(filters.station)
   const firstLoad = page.value === null
   if (firstLoad) initialLoading.value = true
@@ -581,11 +672,12 @@ async function loadRows(reset = false, forceNewRevision = false): Promise<boolea
   try {
     const expectedRevision = !forceNewRevision ? cleanIdentity(page.value?.business_revision || '') : ''
     const nextPage = await listTracksideApBusiness({
+      project_id: selectedFormalProjectId.value,
       ...filters,
       ...(selectedStationNames.value.length ? { stations: selectedStationNames.value } : {}),
       ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
     })
-    if (generation === loadGeneration) {
+    if (generation === loadGeneration && nextPage.site_id === requestSiteId) {
       if (page.value?.business_revision && page.value.business_revision !== nextPage.business_revision) {
         selectedRows.value = []
       }
@@ -645,6 +737,15 @@ interface BusinessProjectionRefreshOptions {
 
 async function refreshBusinessProjection(options: BusinessProjectionRefreshOptions = {}): Promise<void> {
   const { reset = false, forceNewRevision = true } = options
+  if (siteSwitchPending) return
+  if (!page.value) initialLoading.value = true
+  if (!await ensureFormalProjectSelection() || siteSwitchPending) {
+    page.value = null
+    onlineStatus.value = null
+    initialLoading.value = false
+    refreshing.value = false
+    return
+  }
   await Promise.all([
     loadRows(reset, forceNewRevision),
     loadOnlineStatus(true),
@@ -792,6 +893,7 @@ async function exportBusiness(): Promise<void> {
           generated_at: proposal.generated_at,
           suggested_name: proposal.suggested_name,
           expected_revision: page.value?.business_revision || '',
+          project_id: selectedFormalProjectId.value,
           station: filters.station,
           ...(selectedStationNames.value.length ? { stations: selectedStationNames.value } : {}),
           query: filters.query,
@@ -937,6 +1039,7 @@ async function prepareWpsSync(): Promise<{ expectedRevision: string; initializeB
 async function submitWpsSyncTask(prepared: { expectedRevision: string; initializeBinding: boolean }): Promise<TracksideApTask> {
   const task = await syncTracksideWpsDocument({
     expected_revision: prepared.expectedRevision,
+    project_id: selectedFormalProjectId.value,
     initialize_binding: prepared.initializeBinding,
     ...(selectedStationNames.value.length ? { stations: selectedStationNames.value } : {}),
   })
@@ -1160,12 +1263,21 @@ watch(
 
 function handleBeforeSiteSwitch(event: Event): void {
   const targetSiteId = (event as CustomEvent<BeforeSiteSwitchDetail>).detail?.targetSiteId || ''
+  siteSwitchPending = true
   loadGeneration += 1
   wpsRequestGeneration += 1
+  onlineStatusGeneration += 1
+  onlineStatusLoading.value = false
   wpsSiteId.value = targetSiteId
   wpsTargets.value = []
   wpsConfigVisible.value = false
   page.value = null
+  onlineStatus.value = null
+  onlineStatusError.value = ''
+  formalProjects.value = []
+  selectedFormalProjectId.value = ''
+  formalProjectSiteId.value = targetSiteId
+  formalProjectError.value = ''
   initialLoading.value = false
   refreshing.value = false
   pageDirty.value = false
@@ -1184,6 +1296,8 @@ function handleOpticalThresholdChanged(): void {
 }
 
 function handleSiteContextChanged(): void {
+  siteSwitchPending = false
+  void refreshBusinessProjection({ forceNewRevision: true })
   void loadWpsTargets()
 }
 
@@ -1274,6 +1388,36 @@ onBeforeUnmount(() => {
         </el-dropdown>
       </div>
     </header>
+    <section class="formal-project-bar" data-testid="trackside-formal-project">
+      <span class="formal-project-label">正式 AP 规划</span>
+      <el-select
+        v-model="selectedFormalProjectId"
+        :loading="formalProjectLoading"
+        :disabled="formalProjectLoading || !formalProjects.length"
+        placeholder="请选择已发布项目"
+        aria-label="正式 AP 规划项目"
+        data-testid="trackside-formal-project-select"
+        @change="handleFormalProjectChange"
+      >
+        <el-option v-for="project in formalProjects" :key="project.id" :label="project.name" :value="project.id" />
+      </el-select>
+      <span v-if="selectedFormalProject" class="formal-project-version">已发布版本 {{ selectedFormalProject.published_version_id }}</span>
+    </section>
+    <el-alert
+      v-if="formalProjectError"
+      :title="formalProjectError"
+      type="error"
+      show-icon
+      :closable="false"
+    />
+    <el-alert
+      v-if="formalProjectBlocked && !formalProjectLoading"
+      title="请先选择一个已发布的正式 AP 项目；未选择项目时不展示规划统计。"
+      type="warning"
+      show-icon
+      :closable="false"
+      data-testid="trackside-formal-project-required"
+    />
     <el-alert v-if="loadError" :title="loadError" type="warning" show-icon :closable="true" @close="loadError = ''" />
     <el-alert
       v-if="page?.partial_data"
@@ -1320,11 +1464,11 @@ onBeforeUnmount(() => {
     <section class="kpi-strip" data-testid="trackside-online-overview">
       <div class="kpi-primary" data-testid="trackside-core-summary">
         <span class="kpi-item" data-metric="switch-devices"><small>交换机</small><strong>{{ metricValue(page?.device_count, ['switch_devices']) }}</strong></span>
-        <span class="kpi-item" data-metric="planned-ap"><small>规划 AP</small><strong>{{ metricValue(page?.planned_ap_total, ['planning']) }}</strong></span>
+        <span class="kpi-item" data-metric="planned-ap"><small>规划 AP</small><strong>{{ onlinePlanningMissing ? '待补充' : metricValue(page?.planned_ap_total, ['planning']) }}</strong></span>
         <span class="kpi-item" data-metric="fit-ap-resources"><small>AC 资源</small><strong>{{ metricValue(onlineOverviewValues.fitTotal, ['fit_ap_resources']) }}</strong></span>
         <span class="kpi-item" data-metric="physical-ap"><small>物理 AP</small><strong>{{ metricValue(page?.physical_ap_total, ['fit_ap_resources']) }}</strong></span>
-        <span class="kpi-item kpi-online"><small>在线</small><strong>{{ metricValue(onlineOverviewValues.actualOnline, ['fit_ap_resources']) }}</strong><em>/ {{ onlineOverviewRate }}</em></span>
-        <span class="kpi-item" data-metric="offline-ap"><small>离线</small><strong>{{ metricValue(onlineOverviewValues.offline, ['fit_ap_resources']) }}</strong></span>
+        <span class="kpi-item kpi-online"><small>在线</small><strong>{{ onlinePlanningMissing ? '待补充' : metricValue(onlineOverviewValues.actualOnline, ['fit_ap_resources']) }}</strong><em>/ {{ onlineOverviewRate }}</em></span>
+        <span class="kpi-item" data-metric="offline-ap"><small>离线</small><strong>{{ onlinePlanningMissing ? '待补充' : metricValue(onlineOverviewValues.offline, ['fit_ap_resources']) }}</strong></span>
         <span class="kpi-item" data-metric="port-down"><small>端口 DOWN</small><strong>{{ metricValue(page?.link_down_count, ['interfaces']) }}</strong></span>
         <span class="kpi-item online-overview-optical-problem"><small v-for="line in TRACKSIDE_AP_ONLINE_OPTICAL_PROBLEM_HEADER_LINES" :key="line">{{ line }}</small><strong>{{ metricValue(onlineOverviewValues.opticalProblem, ['fit_ap_resources']) }}</strong></span>
       </div>
@@ -1337,6 +1481,14 @@ onBeforeUnmount(() => {
         <el-button link type="primary" @click="openOnlineStatusDialog">站点明细</el-button>
       </div>
     </section>
+    <el-alert
+      v-if="onlinePlanningMissing"
+      title="正式 AP 规划缺失，规划/上线数量暂不可用，请先发布或导入正式规划。"
+      type="warning"
+      :closable="false"
+      show-icon
+      data-testid="trackside-online-planning-missing"
+    />
     <section class="diagnostic-summary" data-testid="trackside-diagnostic-summary">
       <strong class="diagnostic-title">关联诊断</strong>
       <div class="diagnostic-items">
@@ -1424,9 +1576,9 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="onlineStatusSummary" class="online-status-summary" data-testid="trackside-online-status-summary">
           <strong class="online-status-summary-title">总计</strong>
-          <span><small>规划 AP</small><b>{{ onlineStatusSummary.plannedApCount }}</b></span>
-          <span><small>实际在线</small><b>{{ onlineStatusSummary.actualOnlineCount }}</b></span>
-          <span :class="{ 'online-status-summary-offline': onlineStatusSummary.offlineCount > 0 }"><small>离线</small><b>{{ onlineStatusSummary.offlineCount }}</b></span>
+          <span><small>规划 AP</small><b>{{ onlinePlanningMetric(onlineStatusSummary.plannedApCount) }}</b></span>
+          <span><small>实际在线</small><b>{{ onlinePlanningMetric(onlineStatusSummary.actualOnlineCount) }}</b></span>
+          <span :class="{ 'online-status-summary-offline': onlineStatusSummary.offlineCount > 0 }"><small>离线</small><b>{{ onlinePlanningMetric(onlineStatusSummary.offlineCount) }}</b></span>
           <span><small>上线率</small><b>{{ formatOnlineRate(onlineStatusSummary.onlineRate) }}</b></span>
           <span class="online-status-summary-optical-problem">
             <small v-for="line in TRACKSIDE_AP_ONLINE_OPTICAL_PROBLEM_HEADER_LINES" :key="line">{{ line }}</small>
@@ -1434,6 +1586,14 @@ onBeforeUnmount(() => {
           </span>
           <span><small>站点</small><b>{{ onlineStatusSummary.stationCount }}</b></span>
         </div>
+        <el-alert
+          v-if="onlinePlanningMissing"
+          title="正式 AP 规划缺失，规划/上线数量暂不可用，请先发布或导入正式规划。"
+          type="warning"
+          :closable="false"
+          show-icon
+          data-testid="trackside-online-dialog-planning-missing"
+        />
         <el-alert v-if="onlineStatusError" :title="onlineStatusError" type="warning" show-icon :closable="false" />
         <div v-loading="onlineStatusLoading" class="online-status-table-host">
           <NcDataTable

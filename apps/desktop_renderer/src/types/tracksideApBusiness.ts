@@ -85,7 +85,7 @@ export interface TracksideApBusinessExportProposal {
 }
 export interface TracksideApBusinessExportRequest {
   generated_at: string; suggested_name: string; expected_revision: string
-  station?: string; stations?: string[]; query?: string; selected_row_ids?: string[]
+  project_id?: string; station?: string; stations?: string[]; query?: string; selected_row_ids?: string[]
 }
 export type TracksideApTask = RailTransitTask
 
@@ -183,7 +183,7 @@ export interface TracksideApOnlineStatus {
   online_rate: number | null
   optical_problem_count?: number
   unassigned_count: number; unassigned_items: TracksideApUnassigned[]
-  updated_at: string; warning: string; count_anomaly?: boolean; status?: 'normal' | 'anomaly'
+  updated_at: string; warning: string; planning_missing?: boolean; count_anomaly?: boolean; status?: 'normal' | 'anomaly'
   scope_description?: string; scope_station_count?: number; scope_device_count?: number
   scope_ap_reference_count?: number; excluded_device_count?: number; excluded_items?: TracksideApScopeExcluded[]
   fit_ap_resource_total_count?: number; fit_ap_matched_count?: number; fit_ap_unmatched_online_count?: number
