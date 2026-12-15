@@ -394,7 +394,7 @@ const en: Record<string, string> = {
   'site_storage.batch_export.button': 'Export lightweight packages ({count})',
   'site_storage.batch_export.select_warning': 'Select at least one site to export',
   'site_storage.batch_export.wait_switch': 'Wait for the site switch to complete',
-  'site_storage.batch_export.confirm_message': 'Save lightweight packages for the {count} selected sites in one ZIP. Reconfigure device passwords and WPS connections at the destination.',
+  'site_storage.batch_export.confirm_message': 'Save lightweight packages for the {count} selected sites in one ZIP. Device accounts, passwords, and connection parameters are included.',
   'site_storage.batch_export.confirm_title': 'Confirm batch export',
   'site_storage.batch_export.confirm_button': 'Continue export',
   'site_storage.batch_export.cancel_button': 'Cancel',

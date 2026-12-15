@@ -540,8 +540,7 @@ async function handleSiteAction(site: SiteRecord, command: unknown): Promise<voi
   }
 }
 
-async function exportCurrent(command: SitePackageType | 'lightweight_with_history'): Promise<void> {
-  const packageType = command === 'lightweight_with_history' ? 'lightweight' : command
+async function exportCurrent(packageType: SitePackageType): Promise<void> {
   if (isSiteContextSwitching()) {
     ElMessage.warning('局点切换完成前不能导出当前局点')
     return
@@ -555,22 +554,8 @@ async function exportCurrent(command: SitePackageType | 'lightweight_with_histor
 
   busy.value = true
   try {
-    let historicalPaths: string[] | undefined
-    if (command === 'lightweight_with_history') {
-      const selected = await getPlatformAdapter().selectFile({ multiple: true, filters: [{ name: 'Excel 工作簿', extensions: ['xlsx'] }] })
-      if (selected.cancelled || !selected.paths.length) return
-      if (selected.paths.length > 12) { ElMessage.warning('一次最多选择十二个历史工作簿'); return }
-      historicalPaths = selected.paths
-    }
     if (packageType === 'full_migration') {
       ElMessage.warning('完整迁移包包含设备用户名和密码，且未加密，请仅保存到可信位置并妥善保管。')
-    }
-    let credentialPassword = ''
-    if (packageType === 'lightweight') {
-      credentialPassword = await promptSecret('请输入用于跨 Windows 环境迁移设备凭据的包密码（至少 8 个字符）。密码不会写入任务记录或数据包清单。', '设置轻量包密码')
-      if (!credentialPassword) return
-      const confirmation = await promptSecret('请再次输入包密码以确认。', '确认轻量包密码')
-      if (!confirmation || confirmation !== credentialPassword) { ElMessage.error('两次输入的包密码不一致'); return }
     }
     const date = new Date().toISOString().slice(0, 10).replaceAll('-', '')
     const displayName = context.displayName || activeRecord?.display_name || context.siteId
@@ -594,9 +579,7 @@ async function exportCurrent(command: SitePackageType | 'lightweight_with_histor
       return
     }
     const preferences = packageType === 'lightweight' ? await collectTableColumnPreferences() : {}
-    const task = historicalPaths
-      ? await exportSite(context.siteId, selected.path, packageType, preferences, historicalPaths, credentialPassword)
-      : await exportSite(context.siteId, selected.path, packageType, preferences, undefined, credentialPassword)
+    const task = await exportSite(context.siteId, selected.path, packageType, preferences)
     await openTask(task.task_id)
     ElMessage.success(`${packageTypeLabel(packageType)}导出任务已提交`)
   } catch (cause) {
@@ -678,7 +661,7 @@ async function exportSelectedLightweightBundle(): Promise<void> {
   busy.value = true
   try {
     await ElMessageBox.confirm(
-      siteStorageText('site_storage.batch_export.confirm_message', '将所选 {count} 个局点的工程轻量包保存到一个 ZIP。设备密码和 WPS 连接配置需在目标环境重新配置。', { count: siteIds.length }),
+      siteStorageText('site_storage.batch_export.confirm_message', '将所选 {count} 个局点的轻量包保存到一个 ZIP。设备账号、密码和连接参数会随包迁移。', { count: siteIds.length }),
       siteStorageText('site_storage.batch_export.confirm_title', '确认批量导出'),
       { type: 'warning', confirmButtonText: siteStorageText('site_storage.batch_export.confirm_button', '继续导出'), cancelButtonText: siteStorageText('site_storage.batch_export.cancel_button', '取消'), closeOnClickModal: false },
     )
@@ -686,11 +669,7 @@ async function exportSelectedLightweightBundle(): Promise<void> {
     if (selected.cancelled || !selected.path) return
     if (isSiteContextSwitching()) { ElMessage.warning(siteStorageText('site_storage.batch_export.context_changed', '局点已切换，请重新发起批量导出')); return }
     const preferences = await collectTableColumnPreferences()
-    const credentialPassword = await promptSecret('请输入用于跨 Windows 环境迁移设备凭据的包密码（至少 8 个字符）。密码不会写入任务记录或数据包清单。', '设置批量轻量包密码')
-    if (!credentialPassword) return
-    const confirmation = await promptSecret('请再次输入包密码以确认。', '确认批量轻量包密码')
-    if (!confirmation || confirmation !== credentialPassword) { ElMessage.error('两次输入的包密码不一致'); return }
-    const task = await exportLightweightBundle(siteIds, selected.path, preferences, credentialPassword)
+    const task = await exportLightweightBundle(siteIds, selected.path, preferences)
     await openTask(task.task_id)
     ElMessage.success(siteStorageText('site_storage.batch_export.submitted', '多局点轻量包导出任务已提交'))
   } catch (cause) {
@@ -769,11 +748,6 @@ async function executeImport(): Promise<void> {
       ...(selection.choice === 'manual' ? { manual_value: selection.manualValue } : {}),
     }
   })
-  let credentialPassword = ''
-  if (inspected.credentials_encrypted) {
-    credentialPassword = await promptSecret('请输入轻量包密码以恢复设备凭据。密码不会写入目标数据库以外的任务记录。', '输入轻量包密码')
-    if (!credentialPassword) return
-  }
   busy.value = true
   try {
     const task = await importSite({
@@ -782,7 +756,6 @@ async function executeImport(): Promise<void> {
       ...(importMode.value === 'replace' ? { replace_site_id: importTargetSiteId.value, display_name: importDisplayName.value.trim(),
         ...(engineeringPreviewToken ? { engineering_preview_token: engineeringPreviewToken } : {}) } : {}),
       ...(importMode.value === 'merge' ? { site_id: inspected.target_site_id || importTargetSiteId.value, raw_only: importRawOnly.value, conflict_resolutions: resolutions } : {}),
-      ...(credentialPassword ? { credential_password: credentialPassword } : {}),
     })
     importDialogVisible.value = false
     await openTask(task.task_id)
@@ -922,16 +895,6 @@ async function prompt(message: string, title: string, inputValue = ''): Promise<
   catch { return '' }
 }
 
-async function promptSecret(message: string, title: string): Promise<string> {
-  try {
-    const result = await ElMessageBox.prompt(message, title, {
-      inputType: 'password', inputPattern: /.{8,}/, inputErrorMessage: '密码至少需要 8 个字符',
-      confirmButtonText: '确定', cancelButtonText: '取消',
-    })
-    return result.value.trim()
-  } catch { return '' }
-}
-
 function showError(cause: unknown, fallback: string): void { error.value = cause instanceof Error && cause.message ? cause.message : fallback; ElMessage.error(error.value) }
 function formatBytes(value: number): string { if (!Number.isFinite(value) || value <= 0) return '0 B'; const units = ['B', 'KB', 'MB', 'GB', 'TB']; const index = Math.min(Math.floor(Math.log(value) / Math.log(1024)), units.length - 1); return `${(value / 1024 ** index).toFixed(index ? 1 : 0)} ${units[index]}` }
 function classificationLabel(value: string): string { return ({ active_site: '当前正式局点', normal_site: '正式局点', managed_demo: '演示局点 · 可重建', legacy_demo: '旧版 Demo 待审计', legacy_valid: 'Legacy 待审计', legacy_alias: 'Legacy 别名', legacy_duplicate: 'Legacy 重复', orphan: '孤立目录', empty_shell: '疑似迁移残留', unknown: '未审计' } as Record<string, string>)[value] || value }
@@ -992,9 +955,8 @@ function displayValue(value: unknown): string { if (value === null || value === 
               <el-dropdown-item command="full_migration">导出完整迁移包</el-dropdown-item>
               <el-dropdown-item command="sanitized_share">导出脱敏分享包</el-dropdown-item>
               <el-dropdown-item command="field_collection">导出现场采集包</el-dropdown-item>
-              <el-dropdown-item command="lightweight_with_history">导出轻量包并选择历史工作簿</el-dropdown-item>
               <el-dropdown-item command="collection_return">导出采集回传包</el-dropdown-item>
-              <el-dropdown-item command="lightweight" divided>导出 AP 工程轻量包</el-dropdown-item>
+              <el-dropdown-item command="lightweight" divided>导出轻量包</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
@@ -1194,12 +1156,8 @@ function displayValue(value: unknown): string { if (value === null || value === 
           <el-descriptions-item label="局点 UUID"><code>{{ importInspection.site_uuid || '旧版包未提供' }}</code></el-descriptions-item>
           <el-descriptions-item label="版本">基准 {{ importInspection.base_revision }}<template v-if="importInspection.local_revision !== undefined"> / 本地 {{ importInspection.local_revision }}</template></el-descriptions-item>
         </el-descriptions>
-        <el-alert v-if="importInspection.legacy_lightweight_credentials_excluded" title="旧版轻量包含有凭据，导入时会清除设备凭据。" type="warning" :closable="false" show-icon />
-        <el-alert v-if="importInspection.lightweight_missing_domains?.length" title="旧版轻量包缺少完整的组织结构与 AP 布点设计数据。" type="warning" :closable="false" show-icon />
         <el-alert v-if="importInspection.package_type === 'full_migration' && importInspection.contains_credentials" title="完整迁移包包含设备用户名和密码，请妥善保管。" type="warning" :closable="false" show-icon />
-        <el-alert v-else-if="engineeringMerge && importInspection.contains_credentials && importInspection.credentials_encrypted" title="AP 工程轻量包包含受包密码保护的设备凭据，导入时输入密码后将恢复到目标局点。缺少实际设备的引用需待匹配。" type="info" :closable="false" show-icon />
-        <el-alert v-else-if="engineeringMerge" title="工程包已排除设备凭据和 WPS 连接配置。缺少实际设备的引用需待匹配。" type="info" :closable="false" show-icon />
-        <el-alert v-else-if="importInspection.package_type === 'lightweight' && importInspection.contains_credentials" title="此旧版轻量包包含设备凭据。" type="warning" :closable="false" show-icon />
+        <el-alert v-else-if="importInspection.package_type === 'lightweight' && importInspection.contains_credentials" title="轻量包包含设备账号、密码及连接参数，导入后可直接使用；请妥善保管数据包。" type="warning" :closable="false" show-icon />
         <el-alert v-else-if="importInspection.package_type === 'lightweight' && !importInspection.contains_credentials" title="轻量包已排除设备凭据和 WPS 连接配置。" type="info" :closable="false" show-icon />
         <el-alert v-else-if="importInspection.credential_reentry_count > 0" title="该数据包不包含设备凭据，导入后需要重新录入。" type="warning" :closable="false" show-icon />
 
@@ -1220,7 +1178,6 @@ function displayValue(value: unknown): string { if (value === null || value === 
           <li v-for="(file, index) in importInspection.portable_files" :key="index">
             <template v-if="file.kind === 'trackside_workbook'">轨旁 AP 工作簿 · {{ file.row_count ?? 0 }} 条</template>
             <template v-else-if="file.kind === 'terminal_display'">终端显示配置 · 保存为局点参考文件</template>
-            <template v-else-if="file.kind === 'historical_workbook'">{{ file.file_name || '外部工作簿引用' }} · {{ ({ included: '工作簿原件', missing: '源文件缺失', external: '需重新配置' })[file.status] }}</template>
             <template v-else>{{ file.file_name || '外部图纸引用' }} · {{ ({ included: '随包迁移', missing: '源文件缺失', external: '需重新配置' })[file.status] }}</template>
           </li>
         </ul>

@@ -652,7 +652,7 @@
 | `POST` | `/sites/{site_id}/activate` | `activate_site` |
 | `POST` | `/sites/{site_id}/migrate` | `migrate_site` |
 | `POST` | `/sites/{site_id}/export` | `export_site` |
-| `POST` | `/sites/export-lightweight-bundle` | `export_lightweight_bundle` |
+| `POST` | `/sites/export-lightweight-bundle/v2` | `export_lightweight_bundle` |
 | `POST` | `/sites/import/inspect` | `inspect_site_package` |
 | `POST` | `/sites/import` | `import_site` |
 | `GET` | `/storage/data-root` | `get_data_root` |

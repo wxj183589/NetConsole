@@ -12,7 +12,6 @@ from uuid import uuid4
 
 from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA
 from netconsole.core.database import Database
-from netconsole.core.device_credential_store import DEVICE_SECRET_STORAGE_FIELDS
 from netconsole.core.sqlite_utils import configure_sqlite_connection
 from netconsole.models.device_address import InvalidDeviceAddressError, normalize_ip_address
 from netconsole.repositories.ap_identity_repository import ApIdentityRepository
@@ -54,7 +53,8 @@ _PROJECTED_COLUMNS = {
         id device_uuid name system_name mac_address location group_id
         device_vendor device_type work_scope_status work_scope_reason work_scope_updated_at
         work_scope_updated_by primary_address backup_address protocol port
-        username ssh_username telnet_username tunnel1_username tunnel2_username
+        username password ssh_username ssh_password telnet_username telnet_password
+        tunnel1_username tunnel1_password tunnel2_username tunnel2_password snmp_ro_community
         ssh_enabled ssh_port telnet_enabled telnet_port snmp_enabled snmp_v1_enabled snmp_v2c_enabled
         snmp_port snmp_timeout_ms snmp_retries https_port remark created_at updated_at
     """.split()),
@@ -401,11 +401,6 @@ def validate_migration_database(path: Path, manifest: dict) -> None:
                     raise ValueError("迁移数据库含白名单外记录")
                 continue
             columns = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
-            if table in _PROJECTED_COLUMNS:
-                omitted = columns.difference(_PROJECTED_COLUMNS[table])
-                for field in sorted(omitted.intersection(DEVICE_SECRET_STORAGE_FIELDS)):
-                    if conn.execute(f'SELECT 1 FROM "{table}" WHERE length("{field}") > 0 LIMIT 1').fetchone():
-                        raise ValueError("迁移数据库含设备连接凭据")
             if table in _MIGRATION_TABLES:
                 count = conn.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
                 if count != manifest["ap_design_engineering"]["counts"].get(table, 0):

@@ -199,13 +199,10 @@ export interface SitePackageInspection {
   can_import: boolean
   app_version?: string
   included_domains?: string[]
-  portable_files?: { kind: 'drawing' | 'trackside_workbook' | 'terminal_display' | 'historical_workbook'; status: 'included' | 'missing' | 'external'; file_name?: string; row_count?: number }[]
+  portable_files?: { kind: 'drawing' | 'trackside_workbook' | 'terminal_display'; status: 'included' | 'missing' | 'external'; file_name?: string; row_count?: number }[]
   trackside_snapshot?: { snapshot_id: string; business_revision: string; generated_at: string; content_sha256: string; source_site_id: string }
-  legacy_lightweight_credentials_excluded?: boolean
-  lightweight_missing_domains?: string[]
   contains_credentials: boolean
   credentials_encrypted: boolean
-  credential_envelope?: { scheme?: string; path?: string; device_count?: number }
   encrypted: boolean
   credential_reentry_count: number
   table_preferences?: Record<string, unknown>
@@ -264,12 +261,12 @@ export interface SiteActivationResult {
 
 export const activateSite = (siteId: string, authorizationToken = SITE_OPERATION_AUTHORIZATION.activate) => apiRequest<SiteActivationResult>(`/api/v1/sites/${encodeURIComponent(siteId)}/activate`, { method: 'POST', body: JSON.stringify({ confirmed: true, authorization_token: authorizationToken }) })
 export const inspectSitePackage = (packagePath: string, targetSiteId = '') => apiRequest<SitePackageInspection>('/api/v1/sites/import/inspect', { method: 'POST', body: JSON.stringify({ package_path: packagePath, target_site_id: targetSiteId }) })
-export const exportSite = (siteId: string, destinationPath: string, packageType: SitePackageType = 'full_migration', tablePreferences: Record<string, unknown> = {}, historicalWorkbookPaths?: string[], credentialPassword?: string) => apiRequest<SiteTaskResponse>(`/api/v1/sites/${encodeURIComponent(siteId)}/export`, { method: 'POST', body: JSON.stringify({ destination_path: destinationPath, package_type: packageType, table_preferences: tablePreferences, historical_workbook_paths: historicalWorkbookPaths, credential_password: credentialPassword }) })
-export const exportLightweightBundle = (siteIds: string[], destinationPath: string, tablePreferences: Record<string, unknown>, credentialPassword?: string) => apiRequest<SiteTaskResponse>('/api/v1/sites/export-lightweight-bundle/v2', {
+export const exportSite = (siteId: string, destinationPath: string, packageType: SitePackageType = 'full_migration', tablePreferences: Record<string, unknown> = {}) => apiRequest<SiteTaskResponse>(`/api/v1/sites/${encodeURIComponent(siteId)}/export`, { method: 'POST', body: JSON.stringify({ destination_path: destinationPath, package_type: packageType, table_preferences: tablePreferences }) })
+export const exportLightweightBundle = (siteIds: string[], destinationPath: string, tablePreferences: Record<string, unknown>) => apiRequest<SiteTaskResponse>('/api/v1/sites/export-lightweight-bundle/v2', {
   method: 'POST',
-  body: JSON.stringify({ site_ids: siteIds, destination_path: destinationPath, table_preferences: tablePreferences, credential_password: credentialPassword }),
+  body: JSON.stringify({ site_ids: siteIds, destination_path: destinationPath, table_preferences: tablePreferences }),
 })
-export const importSite = (payload: { package_path: string; site_id?: string; display_name?: string; replace_site_id?: string; engineering_preview_token?: string; raw_only?: boolean; conflict_resolutions?: SiteConflictResolution[]; credential_password?: string }, authorizationToken = SITE_OPERATION_AUTHORIZATION.import) => apiRequest<SiteTaskResponse>('/api/v1/sites/import', { method: 'POST', body: JSON.stringify({ ...payload, authorization_token: authorizationToken }) })
+export const importSite = (payload: { package_path: string; site_id?: string; display_name?: string; replace_site_id?: string; engineering_preview_token?: string; raw_only?: boolean; conflict_resolutions?: SiteConflictResolution[] }, authorizationToken = SITE_OPERATION_AUTHORIZATION.import) => apiRequest<SiteTaskResponse>('/api/v1/sites/import', { method: 'POST', body: JSON.stringify({ ...payload, authorization_token: authorizationToken }) })
 export const validateDataRoot = (path: string) => apiRequest<{ valid: boolean; path: string; free_bytes: number; disk?: DataRootSnapshot['disk']; recommended_data_root?: string }>('/api/v1/storage/data-root/validate', { method: 'POST', body: JSON.stringify({ path }) })
 export const migrateDataRoot = (path: string, authorizationToken = SITE_OPERATION_AUTHORIZATION.dataRootMigration) => apiRequest<SiteTaskResponse>('/api/v1/storage/data-root/migrate', { method: 'POST', body: JSON.stringify({ path, authorization_token: authorizationToken }) })
 export const migrateSite = (siteId: string, destinationRoot: string, authorizationToken = SITE_OPERATION_AUTHORIZATION.migrate) => apiRequest<SiteTaskResponse>(`/api/v1/sites/${encodeURIComponent(siteId)}/migrate`, { method: 'POST', body: JSON.stringify({ destination_root: destinationRoot, authorization_token: authorizationToken }) })

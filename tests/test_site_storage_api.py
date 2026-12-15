@@ -904,7 +904,7 @@ def test_site_package_inspect_and_import_share_the_same_api_entry(
 
     assert inspected.status_code == 200, inspected.text
     assert inspected.json()["encrypted"] is False
-    assert inspected.json()["contains_credentials"] is (package_type == "full_migration")
+    assert inspected.json()["contains_credentials"] is True
     if package_type == "lightweight":
         assert inspected.json()["ap_design_engineering"]["schema_version"] == 3
     assert inspected.json()["package_type"] == package_type

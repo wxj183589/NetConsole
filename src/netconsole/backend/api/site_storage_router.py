@@ -618,14 +618,12 @@ def migrate_site(
     response_model=SiteTaskResponse,
     status_code=status.HTTP_202_ACCEPTED,
     summary="导出局点包",
-    description="轻量迁移包包含当前业务数据和显式纳入的工作簿原件，排除设备凭据与运行时采集历史。",
+    description="轻量包包含六类可恢复业务数据及设备凭据，排除历史原始采集、运行时数据和外部历史工作簿。",
     dependencies=[Depends(_desktop), Depends(_persistent_storage)],
 )
 def export_site(
     request: Request, site_id: str, payload: SiteExportRequest
 ) -> SiteTaskResponse:
-    if payload.historical_workbook_paths and payload.package_type != "lightweight":
-        raise HTTPException(status_code=422, detail="仅轻量迁移包可附带历史工作簿")
     _call(lambda: _sites(request).get_site(site_id))
     _call(lambda: _sites(request).ensure_no_active_tasks(site_id))
     return _submit(
@@ -636,22 +634,10 @@ def export_site(
             "destination_path": payload.destination_path,
             "package_type": payload.package_type,
             "table_preferences": payload.table_preferences,
-            "historical_workbook_paths": payload.historical_workbook_paths,
-            **(
-                {"_sensitive_bootstrap": {"package_password": payload.credential_password.get_secret_value()}}
-                if payload.credential_password is not None
-                else {}
-            ),
         },
     )
 
 
-@router.post(
-    "/sites/export-lightweight-bundle",
-    response_model=SiteTaskResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-    dependencies=[Depends(_desktop), Depends(_persistent_storage)],
-)
 @router.post(
     "/sites/export-lightweight-bundle/v2",
     response_model=SiteTaskResponse,
@@ -672,11 +658,6 @@ def export_lightweight_bundle(
         "site_ids": payload.site_ids,
         "destination_path": payload.destination_path,
         "table_preferences": payload.table_preferences,
-        **(
-            {"_sensitive_bootstrap": {"package_password": payload.credential_password.get_secret_value()}}
-            if payload.credential_password is not None
-            else {}
-        ),
     })
 
 
@@ -714,11 +695,7 @@ def import_site(request: Request, payload: SiteImportRequest) -> SiteTaskRespons
         )
     )
     _call(_sites(request).ensure_no_active_tasks_anywhere)
-    params = payload.model_dump(exclude={"credential_password"})
-    if payload.credential_password is not None:
-        params["_sensitive_bootstrap"] = {
-            "package_password": payload.credential_password.get_secret_value()
-        }
+    params = payload.model_dump()
     return _submit(request, "site_import", params)
 
 
@@ -814,36 +791,39 @@ def _submit(
         )
     else:
         job_params["site_name"] = _sites(request).active_site_directory_name()
-    request.app.state.site_process_adapter.start_job(
-        BackgroundJob(
-            job_id=task_id,
-            task_type=task_type,
-            params={
-                **job_params,
-                "task_name": {
-                    "site_export": "导出局点",
-                    "site_batch_lightweight_export": "批量导出轻量包",
-                    "site_migration": "迁移单个局点",
-                    "site_import": "导入局点",
-                    "site_data_root_migration": "迁移全部数据",
-                    "site_audit": "审计局点",
-                    "site_cleanup_apply": "安全清理局点",
-                    "site_cleanup_restore": "恢复局点",
-                    "site_demo_rebuild": "重建演示局点",
-                    "site_retention_scan": "扫描可清理数据",
-                    "site_retention_apply": "执行局点数据清理",
-                }[task_type],
-                "owner": "site-storage",
-                "resource_keys": (
-                    [site_database_maintenance_key(str(params.get("site_id") or ""))]
-                    if task_type in {"site_retention_scan", "site_retention_apply"}
-                    else []
-                ),
-                "resource_conflict_message": "该局点已有数据清理任务正在执行",
-            },
-        ),
-        sensitive_bootstrap=sensitive_bootstrap if isinstance(sensitive_bootstrap, dict) else None,
+    background_job = BackgroundJob(
+        job_id=task_id,
+        task_type=task_type,
+        params={
+            **job_params,
+            "task_name": {
+                "site_export": "导出局点",
+                "site_batch_lightweight_export": "批量导出轻量包",
+                "site_migration": "迁移单个局点",
+                "site_import": "导入局点",
+                "site_data_root_migration": "迁移全部数据",
+                "site_audit": "审计局点",
+                "site_cleanup_apply": "安全清理局点",
+                "site_cleanup_restore": "恢复局点",
+                "site_demo_rebuild": "重建演示局点",
+                "site_retention_scan": "扫描可清理数据",
+                "site_retention_apply": "执行局点数据清理",
+            }[task_type],
+            "owner": "site-storage",
+            "resource_keys": (
+                [site_database_maintenance_key(str(params.get("site_id") or ""))]
+                if task_type in {"site_retention_scan", "site_retention_apply"}
+                else []
+            ),
+            "resource_conflict_message": "该局点已有数据清理任务正在执行",
+        },
     )
+    start_kwargs = (
+        {"sensitive_bootstrap": sensitive_bootstrap}
+        if isinstance(sensitive_bootstrap, dict)
+        else {}
+    )
+    request.app.state.site_process_adapter.start_job(background_job, **start_kwargs)
     return SiteTaskResponse(task_id=task_id, task_type=task_type)
 
 

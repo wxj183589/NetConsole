@@ -25,7 +25,6 @@ from netconsole.core import app_logger
 from netconsole.core.build_metadata import current_build_metadata
 from netconsole.core.database import Database
 from netconsole.core.device_credential_store import (
-    DEVICE_SECRET_STORAGE_FIELDS,
     repair_device_credential_states,
     sanitize_device_credentials_for_package,
 )
@@ -40,7 +39,6 @@ from netconsole.core.data_root_configuration import (
     recommended_data_root,
 )
 from netconsole.core.runtime_environment import persistent_storage
-from netconsole.core.portable_credentials import decrypt_portable_data, encrypt_portable_data
 from netconsole.services.site_manager import DEFAULT_SITE, SiteManager
 from netconsole.services.terminal_settings import TERMINAL_DISPLAY_FIELDS
 from netconsole.core.version import APP_VERSION
@@ -256,7 +254,6 @@ _GROUND_CONFIG_TABLES = (
     "ground_unattended_train_endpoints",
     "ground_unattended_train_policies",
 )
-_LIGHTWEIGHT_CREDENTIALS_PATH = "security/device-credentials.enc"
 _LIGHTWEIGHT_FORBIDDEN_PARTS = {
     "logs",
     "history",
@@ -303,71 +300,6 @@ _LOCKS_GUARD = RLock()
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _lightweight_credential_entropy(package_id: str) -> bytes:
-    return f"netconsole-site-package:{package_id}:device-credentials:v1".encode(
-        "utf-8"
-    )
-
-
-def _stage_lightweight_credentials(
-    source_database: Path, root: Path, *, package_id: str, password: str
-) -> dict[str, object]:
-    """Store device secrets in a portable password-protected envelope."""
-
-    try:
-        with closing(sqlite3.connect(source_database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
-            connection.row_factory = sqlite3.Row
-            columns = {
-                str(row[1]) for row in connection.execute("PRAGMA table_info(devices)")
-            }
-            selected = [
-                field for field in ("device_uuid", *DEVICE_SECRET_STORAGE_FIELDS)
-                if field in columns
-            ]
-            devices: list[dict[str, object]] = []
-            if "device_uuid" in selected:
-                quoted_fields = ", ".join(f'"{field}"' for field in selected)
-                for row in connection.execute(
-                    f"SELECT {quoted_fields} FROM devices"
-                ):
-                    values = {
-                        field: row[field]
-                        for field in selected
-                        if field != "device_uuid" and row[field] not in (None, "")
-                    }
-                    if values:
-                        devices.append({"device_uuid": str(row["device_uuid"]), **values})
-    except (OSError, sqlite3.Error) as exc:
-        raise SiteStorageError(
-            "SITE_EXPORT_CREDENTIALS_READ_FAILED", "设备凭据读取失败，轻量包未生成"
-        ) from exc
-
-    payload = json.dumps(
-        {"schema_version": 1, "devices": devices},
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    try:
-        encrypted = encrypt_portable_data(
-            payload, password, _lightweight_credential_entropy(package_id)
-        )
-    except (OSError, TypeError, ValueError) as exc:
-        raise SiteStorageError(
-            "SITE_EXPORT_CREDENTIAL_PASSWORD_INVALID",
-            str(exc) or "包密码无效，轻量包未生成",
-        ) from exc
-    destination = root / _LIGHTWEIGHT_CREDENTIALS_PATH
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(encrypted)
-    return {
-        "path": _LIGHTWEIGHT_CREDENTIALS_PATH,
-        "scheme": "password-aesgcm-scrypt-v1",
-        "device_count": len(devices),
-        "sha256": _sha256(destination),
-        "size_bytes": destination.stat().st_size,
-    }
 
 
 def _json_safe_value(value: object) -> object:
@@ -479,50 +411,6 @@ def _stage_lightweight_component_inventories(
             _atomic_json(destination, payload)
             paths[component] = relative
     return paths
-
-
-def _restore_lightweight_credentials(
-    database: Path, envelope: Path, *, package_id: str, password: str
-) -> int:
-    try:
-        payload = decrypt_portable_data(
-            envelope.read_bytes(), password, _lightweight_credential_entropy(package_id)
-        )
-        value = json.loads(payload.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
-        raise SiteStorageError(
-            "SITE_IMPORT_CREDENTIALS_UNAVAILABLE", "包密码错误或设备凭据封装无法解封"
-        ) from exc
-    if not isinstance(value, dict) or value.get("schema_version") != 1 or not isinstance(value.get("devices"), list):
-        raise SiteStorageError("SITE_IMPORT_CREDENTIALS_INVALID", "轻量包设备凭据封装格式无效")
-    allowed = set(DEVICE_SECRET_STORAGE_FIELDS)
-    with sqlite3.connect(database) as connection:
-        columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(devices)")}
-        device_ids = {
-            str(row[0]) for row in connection.execute("SELECT device_uuid FROM devices")
-        }
-        restored = 0
-        seen: set[str] = set()
-        for item in value["devices"]:
-            if not isinstance(item, dict):
-                raise SiteStorageError("SITE_IMPORT_CREDENTIALS_INVALID", "设备凭据记录格式无效")
-            device_uuid = str(item.get("device_uuid") or "")
-            fields = set(item) - {"device_uuid"}
-            if not device_uuid or device_uuid in seen or not fields <= allowed or not fields <= columns:
-                raise SiteStorageError("SITE_IMPORT_CREDENTIALS_INVALID", "设备凭据记录身份或字段无效")
-            if device_uuid not in device_ids:
-                raise SiteStorageError("SITE_IMPORT_CREDENTIALS_INVALID", "设备凭据引用了不存在的设备")
-            for field in fields:
-                if item[field] is not None and not isinstance(item[field], str):
-                    raise SiteStorageError("SITE_IMPORT_CREDENTIALS_INVALID", "设备凭据字段类型无效")
-            assignments = ", ".join(f'"{field}"=?' for field in sorted(fields))
-            connection.execute(
-                f'UPDATE devices SET {assignments} WHERE device_uuid=?',
-                [item[field] for field in sorted(fields)] + [device_uuid],
-            )
-            seen.add(device_uuid)
-            restored += 1
-        return restored
 
 
 def _restore_ground_unattended_config(
@@ -2222,9 +2110,7 @@ class SitePackageService:
         destination: Path,
         *,
         package_type: str = FULL_MIGRATION,
-        credential_password: str = "",
         table_preferences: dict[str, object] | None = None,
-        historical_workbooks: tuple[Path, ...] = (),
         check_cancel: Callable[[], None] | None = None,
         progress: Callable[[str, int, int, str], None] | None = None,
     ) -> dict[str, object]:
@@ -2251,8 +2137,6 @@ class SitePackageService:
                 site_id,
                 destination,
                 table_preferences=table_preferences,
-                historical_workbooks=historical_workbooks,
-                credential_password=credential_password,
                 check_cancel=check_cancel,
                 progress=progress,
             )
@@ -2464,7 +2348,6 @@ class SitePackageService:
         destination: Path,
         *,
         table_preferences: dict[str, object] | None = None,
-        credential_password: str = "",
         check_cancel: Callable[[], None] | None = None,
         progress: Callable[[str, int, int, str], None] | None = None,
     ) -> dict[str, object]:
@@ -2473,11 +2356,6 @@ class SitePackageService:
         if not selected or len(selected) > 100 or len(selected) != len(site_ids):
             raise SiteStorageError("SITE_EXPORT_SCOPE_INVALID", "请选择 1 至 100 个不重复局点")
         selected = [validate_site_id(site_id) for site_id in selected]
-        if len(str(credential_password or "")) < 8:
-            raise SiteStorageError(
-                "SITE_EXPORT_CREDENTIAL_PASSWORD_INVALID",
-                "AP 工程轻量包密码至少需要 8 个字符",
-            )
         site_records = {site_id: self.sites.registry.get(site_id) for site_id in selected}
         preferences = _portable_table_preferences(table_preferences)
         build = current_build_metadata(self.paths.app_root)
@@ -2505,7 +2383,6 @@ class SitePackageService:
                             site_id,
                             original_package,
                             package_type=LIGHTWEIGHT,
-                            credential_password=credential_password,
                             table_preferences=preferences,
                             check_cancel=check_cancel,
                         )
@@ -2530,7 +2407,8 @@ class SitePackageService:
                         "created_at": _now(),
                         "site_count": len(selected),
                         "sites": site_packages,
-                        "contains_credentials": False,
+                        "contains_credentials": True,
+                        "device_passwords_included": True,
                         "wps_tokens_plaintext": False,
                         "encrypted": False,
                         "checksums": checksums,
@@ -2539,6 +2417,7 @@ class SitePackageService:
                     bundle.writestr("README.txt", (
                         "NetConsole 多局点轻量包汇总（仅导出）。\n"
                         "sites/ 下的局点包可以逐个预检与恢复。\n"
+                        "局点包包含设备账号、密码及连接参数，请妥善保管。\n"
                         "WPS 配置及令牌需在目标环境重新配置。\n"
                     ))
             if check_cancel is not None:
@@ -2554,7 +2433,7 @@ class SitePackageService:
             os.replace(staging, destination)
             if progress is not None:
                 progress("BATCH_EXPORT", len(selected), len(selected), "多局点轻量包导出完成")
-            return {"package_type": "lightweight_bundle", "site_count": len(selected), "size_bytes": destination.stat().st_size, "contains_credentials": False, "wps_tokens_plaintext": False}
+            return {"package_type": "lightweight_bundle", "site_count": len(selected), "size_bytes": destination.stat().st_size, "contains_credentials": True, "device_passwords_included": True, "wps_tokens_plaintext": False}
         finally:
             self.staging_lifecycle.finish_publish_path(staging, journal)
 
@@ -2564,8 +2443,6 @@ class SitePackageService:
         destination: Path,
         *,
         table_preferences: dict[str, object] | None,
-        historical_workbooks: tuple[Path, ...],
-        credential_password: str,
         check_cancel: Callable[[], None] | None,
         progress: Callable[[str, int, int, str], None] | None,
     ) -> dict[str, object]:
@@ -2575,11 +2452,6 @@ class SitePackageService:
         if progress:
             progress("SOURCE_DB_OPEN", 0, 4, "正在打开当前局点数据库")
         _validate_export_source_database(source_db)
-        if len(str(credential_password or "")) < 8:
-            raise SiteStorageError(
-                "SITE_EXPORT_CREDENTIAL_PASSWORD_INVALID",
-                "AP 工程轻量包密码至少需要 8 个字符",
-            )
         metadata = self.sites.manager.load_site_metadata(site.root_path.name)
         identity = {
             "site_uuid": metadata.get("site_uuid") or f"site-{uuid.uuid5(uuid.NAMESPACE_URL, 'netconsole:legacy-site:' + site.site_id)}",
@@ -2631,13 +2503,10 @@ class SitePackageService:
                 snapshot = engineering.pop("trackside_snapshot")
                 portable_files = _stage_lightweight_business_files(
                     root, site.root_path, site.site_id, site.display_name, metadata,
-                    snapshot, historical_workbooks=historical_workbooks, check_cancel=check_cancel,
+                    snapshot, check_cancel=check_cancel,
                 )
                 if terminal_profile := _stage_lightweight_terminal_profile(self.paths, root):
                     portable_files.append(terminal_profile)
-                credential_envelope = _stage_lightweight_credentials(
-                    source_db, root, package_id=package_id, password=credential_password
-                )
                 _stage_ground_unattended_config(
                     site.root_path, root, site_id=site.site_id
                 )
@@ -2663,12 +2532,11 @@ class SitePackageService:
                     "ap_design_engineering": engineering,
                     "trackside_snapshot": snapshot,
                     "portable_files": portable_files,
-                    "historical_workbooks_schema": 1,
                     "manifest_integrity": "sha256-sidecar-v1",
                     "included_domains": list(_LIGHTWEIGHT_COMPONENTS),
                     "excluded_domains": ["raw_collection", "task_history", "config_backup_history", "runtime_cache", "wps"],
                     "integrity_status": "verified",
-                    "security_scan": {"policy": "projection-allowlist-v2", "credential_columns_excluded": True, "credential_envelope_encrypted": True, "wps_excluded": True},
+                    "security_scan": {"policy": "projection-allowlist-v3", "credential_columns_included": True, "credential_envelope_encrypted": False, "wps_excluded": True},
                     "package_profile": package_profile_for_type(LIGHTWEIGHT),
                     "app_version": APP_VERSION.removeprefix("v"),
                     "build_commit": build.get("backend_commit") or build.get("git_commit_full") or "unknown",
@@ -2695,8 +2563,7 @@ class SitePackageService:
                     "contains_credentials": True,
                     "contains_sensitive_credentials": True,
                     "device_passwords_included": True,
-                    "credentials_encrypted": True,
-                    "credential_envelope": credential_envelope,
+                    "credentials_encrypted": False,
                     "credential_reentry_count": 0,
                     "encrypted": False,
                 }
@@ -2704,7 +2571,7 @@ class SitePackageService:
                 (root / "manifest.sha256").write_bytes((_sha256(root / "manifest.json") + "\n").encode("ascii"))
                 _atomic_json(root / "checksums.json", manifest_files)
                 (root / "README.txt").write_text(
-                    "NetConsole 局点轻量迁移包。包含设备档案、轨道工程及轨旁 AP 业务数据。\n",
+                    "NetConsole 局点轻量包。包含六类业务数据及设备账号、密码和连接参数，请妥善保管。\n",
                     encoding="utf-8",
                 )
                 with zipfile.ZipFile(
@@ -2727,7 +2594,7 @@ class SitePackageService:
                 "size_bytes": destination.stat().st_size,
                 "contains_credentials": True,
                 "device_passwords_included": True,
-                "credentials_encrypted": True,
+                "credentials_encrypted": False,
                 "encrypted": False,
             }
         finally:
@@ -2797,13 +2664,9 @@ class SitePackageService:
                             or archive.read("manifest.sha256").strip() != hashlib.sha256(manifest_bytes).hexdigest().encode("ascii")):
                         raise SiteStorageError("SITE_IMPORT_CHECKSUM_FAILED", "局点包清单发生变化")
                 if manifest.get("format") == "netconsole-lightweight-package":
-                    return self._inspect_lightweight_package(
-                        archive,
-                        manifest,
-                        infos,
-                        total,
-                        package,
-                        validate_extension=validate_extension,
+                    raise SiteStorageError(
+                        "SITE_IMPORT_VERSION_UNSUPPORTED",
+                        "旧版轻量包已退役，请使用当前版本重新导出",
                     )
                 try:
                     version = int(manifest.get("format_version") or 0)
@@ -2852,7 +2715,7 @@ class SitePackageService:
                     and manifest.get("encrypted") is False
                     and manifest.get("contains_credentials") is True
                 )
-                secure_lightweight = (
+                current_lightweight = (
                     package_type == LIGHTWEIGHT
                     and version == PACKAGE_FORMAT_VERSION
                     and manifest.get("package_profile")
@@ -2860,21 +2723,12 @@ class SitePackageService:
                     and manifest.get("encrypted") is False
                     and manifest.get("contains_credentials") is True
                     and manifest.get("device_passwords_included") is True
-                    and manifest.get("credentials_encrypted") is True
-                    and isinstance(manifest.get("credential_envelope"), dict)
-                    and manifest["credential_envelope"].get("path") == _LIGHTWEIGHT_CREDENTIALS_PATH
-                    and manifest["credential_envelope"].get("scheme") == "password-aesgcm-scrypt-v1"
+                    and manifest.get("credentials_encrypted") is False
+                    and "credential_envelope" not in manifest
+                    and isinstance(manifest.get("ap_design_engineering"), dict)
+                    and manifest["ap_design_engineering"].get("schema_version") == MIGRATION_SCHEMA_VERSION
                 )
                 engineering = manifest.get("ap_design_engineering")
-                engineering_lightweight = (
-                    package_type == LIGHTWEIGHT and version == PACKAGE_FORMAT_VERSION
-                    and manifest.get("package_profile") == package_profile_for_type(LIGHTWEIGHT)
-                    and manifest.get("encrypted") is False
-                    and manifest.get("contains_credentials") is False
-                    and manifest.get("device_passwords_included") is False
-                    and isinstance(engineering, dict) and engineering.get("schema_version") in (2, MIGRATION_SCHEMA_VERSION)
-                )
-                engineering_package = engineering_lightweight or secure_lightweight
                 if (
                     version == PACKAGE_FORMAT_VERSION
                     and package_type == FULL_MIGRATION
@@ -2884,12 +2738,12 @@ class SitePackageService:
                         "SITE_IMPORT_INVALID_PACKAGE",
                         "v4 完整迁移包必须原样包含凭据且不得加密",
                     )
-                if package_type == LIGHTWEIGHT and not (secure_lightweight or engineering_lightweight):
+                if package_type == LIGHTWEIGHT and not current_lightweight:
                     raise SiteStorageError(
                         "SITE_IMPORT_INVALID_PACKAGE",
                         "不支持的轻量迁移包结构、版本或凭据声明",
                     )
-                if not plain_full and not secure_lightweight:
+                if not plain_full and not current_lightweight:
                     if manifest.get("contains_credentials") is not False:
                         raise SiteStorageError(
                             "SITE_IMPORT_INVALID_PACKAGE",
@@ -2910,7 +2764,6 @@ class SitePackageService:
                         manifest,
                         infos,
                         checksums,
-                        engineering_only=engineering_lightweight,
                     )
                     if not all(isinstance(manifest.get(key), str) and manifest[key].strip()
                                for key in ("site_id", "site_uuid", "site_name", "package_id")):
@@ -2928,16 +2781,16 @@ class SitePackageService:
                         raise SiteStorageError(
                             "SITE_IMPORT_CHECKSUM_FAILED", "局点包完整性校验失败"
                         )
-                if engineering_package and _TERMINAL_PROFILE in checksums:
+                if current_lightweight and _TERMINAL_PROFILE in checksums:
                     _validate_lightweight_terminal_profile(archive)
-                for record in manifest.get("portable_files", []) if engineering_package else ():
-                    if record["status"] == "included" and record["kind"] in {"trackside_workbook", "historical_workbook"}:
+                for record in manifest.get("portable_files", []) if current_lightweight else ():
+                    if record["status"] == "included" and record["kind"] == "trackside_workbook":
                         try:
                             with archive.open(record["path"]) as stream:
                                 _check_xlsx_archive(stream)
                         except (OSError, KeyError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
                             raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包内的 Excel 工作簿格式无效") from exc
-                if engineering_package and engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION:
+                if current_lightweight and engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION:
                     from netconsole.services.lightweight_site_database import validate_migration_database
 
                     self.paths.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -2984,13 +2837,8 @@ class SitePackageService:
                         or package_profile_for_type(package_type)
                     ),
                     "file_count": int(payload_summary["file_count"]),
-                    "contains_credentials": bool(plain_full or secure_lightweight),
-                    "credentials_encrypted": bool(secure_lightweight),
-                    "credential_envelope": manifest.get("credential_envelope"),
-                    "legacy_lightweight_credentials_excluded": engineering_lightweight,
-                    "lightweight_missing_domains": (
-                        ["organization", "ap_design"] if engineering_lightweight and not engineering else []
-                    ),
+                    "contains_credentials": bool(plain_full or current_lightweight),
+                    "credentials_encrypted": False,
                     "encrypted": False,
                     "credential_reentry_count": max(
                         0, int(manifest.get("credential_reentry_count") or 0)
@@ -3006,14 +2854,9 @@ class SitePackageService:
                     "trackside_snapshot": manifest.get("trackside_snapshot"),
                     "portable_files": manifest.get("portable_files", []),
                 }
-                if (secure_lightweight or engineering_lightweight) and "ap_design_engineering" in manifest:
+                if current_lightweight and "ap_design_engineering" in manifest:
                     engineering = manifest["ap_design_engineering"]
-                    accepted_engineering_versions = (
-                        (2, MIGRATION_SCHEMA_VERSION)
-                        if engineering_lightweight
-                        else (MIGRATION_SCHEMA_VERSION,)
-                    )
-                    if not isinstance(engineering, dict) or engineering.get("schema_version") not in accepted_engineering_versions:
+                    if not isinstance(engineering, dict) or engineering.get("schema_version") != MIGRATION_SCHEMA_VERSION:
                         raise SiteStorageError("SITE_IMPORT_UNSUPPORTED", "不支持的 AP 工程轻量包版本")
                     public["ap_design_engineering"] = engineering
                     if target_site_id:
@@ -3023,10 +2866,9 @@ class SitePackageService:
                             reason = ""
                             if metadata.get("site_uuid") != public["site_uuid"]:
                                 reason = "目标局点稳定 ID 与迁移包不一致"
-                            elif engineering_package:
+                            else:
                                 already_applied = (
-                                    secure_lightweight
-                                    and metadata.get("last_lightweight_package_id") == public["package_id"]
+                                    metadata.get("last_lightweight_package_id") == public["package_id"]
                                 )
                                 if already_applied:
                                     public["engineering_merge"] = {
@@ -3064,8 +2906,6 @@ class SitePackageService:
                                                   conflict_count=len(preview["conflicts"]))
                                     if preview["conflicts"]:
                                         reason = str(preview["conflicts"][0])
-                            elif metadata.get("last_lightweight_package_id") != public["package_id"]:
-                                reason = "目标局点已有资料，需核对不同迁移包的工程关系"
                             if reason:
                                 public.update(can_import=False, conflict_count=1, engineering_conflict_reason=reason)
                 if package_type == COLLECTION_RETURN:
@@ -3093,8 +2933,6 @@ class SitePackageService:
         manifest: dict[str, object],
         infos: list[zipfile.ZipInfo],
         checksums: dict[object, object],
-        *,
-        engineering_only: bool = False,
     ) -> None:
         names = {
             info.filename
@@ -3128,7 +2966,6 @@ class SitePackageService:
                 )
             if (
                 name not in optional_payload
-                and name != _LIGHTWEIGHT_CREDENTIALS_PATH
                 and not name.startswith(allowed_prefixes)
             ):
                 raise SiteStorageError(
@@ -3146,21 +2983,20 @@ class SitePackageService:
             except (KeyError, json.JSONDecodeError) as exc:
                 raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包列设置文件无效") from exc
 
-        expected_components = () if engineering_only else _LIGHTWEIGHT_COMPONENTS
         component_paths = manifest.get("component_paths")
         if not isinstance(component_paths, dict) or set(component_paths) != set(
-            expected_components
+            _LIGHTWEIGHT_COMPONENTS
         ):
             raise SiteStorageError(
                 "SITE_IMPORT_INVALID_PACKAGE", "轻量包缺少完整业务模块声明"
             )
         if len({str(path) for path in component_paths.values()}) != len(
-            expected_components
+            _LIGHTWEIGHT_COMPONENTS
         ):
             raise SiteStorageError(
                 "SITE_IMPORT_INVALID_PACKAGE", "轻量包业务模块不能共用同一文件"
             )
-        for component in expected_components:
+        for component in _LIGHTWEIGHT_COMPONENTS:
             path = component_paths.get(component)
             prefix = _LIGHTWEIGHT_COMPONENT_PREFIXES[component]
             if not isinstance(path, str) or not path.startswith(prefix):
@@ -3199,29 +3035,9 @@ class SitePackageService:
                     "SITE_IMPORT_INVALID_PACKAGE", "轻量包业务模块清单与声明不一致"
                 )
 
-        if not engineering_only:
-            envelope = manifest.get("credential_envelope")
-            if (
-                not isinstance(envelope, dict)
-                or envelope.get("path") != _LIGHTWEIGHT_CREDENTIALS_PATH
-                or envelope.get("scheme") != "password-aesgcm-scrypt-v1"
-                or not isinstance(envelope.get("sha256"), str)
-                or not re.fullmatch(r"[0-9a-f]{64}", envelope["sha256"])
-                or not isinstance(envelope.get("size_bytes"), int)
-                or envelope["size_bytes"] <= 0
-                or _LIGHTWEIGHT_CREDENTIALS_PATH not in payload_names
-                or envelope["sha256"] != checksums.get(_LIGHTWEIGHT_CREDENTIALS_PATH)
-                or envelope["size_bytes"] != archive.getinfo(_LIGHTWEIGHT_CREDENTIALS_PATH).file_size
-            ):
-                raise SiteStorageError(
-                    "SITE_IMPORT_INVALID_PACKAGE", "轻量包缺少有效的设备凭据安全封装"
-                )
-
         expected_payload_names = set(_LIGHTWEIGHT_REQUIRED_FILES) | {
             str(path) for path in component_paths.values()
         }
-        if not engineering_only:
-            expected_payload_names.add(_LIGHTWEIGHT_CREDENTIALS_PATH)
         if _LIGHTWEIGHT_TABLE_PREFERENCES in payload_names:
             expected_payload_names.add(_LIGHTWEIGHT_TABLE_PREFERENCES)
         expected_payload_names.update(_validated_lightweight_business_paths(manifest, checksums))
@@ -3245,95 +3061,6 @@ class SitePackageService:
                 "SITE_IMPORT_CHECKSUM_FAILED", "轻量包 checksum 清单不一致"
             )
 
-    @staticmethod
-    def _inspect_lightweight_package(
-        archive: zipfile.ZipFile,
-        manifest: dict[str, object],
-        infos: list[zipfile.ZipInfo],
-        total: int,
-        package: Path,
-        *,
-        validate_extension: bool,
-    ) -> dict[str, object]:
-        package_type = str(manifest.get("package_type") or "")
-        if package_type != LIGHTWEIGHT or (
-            validate_extension and package.suffix.casefold() != ".zip"
-        ):
-            raise SiteStorageError(
-                "SITE_IMPORT_INVALID_PACKAGE", "轻量包类型或扩展名无效"
-            )
-        required_prefixes = (
-            "device-management/",
-            "ac-management/",
-            "trackside-ap-business/",
-            "rail-transit-base-data/",
-        )
-        names = {info.filename.rstrip("/") for info in infos}
-        for prefix in required_prefixes:
-            if not any(name.startswith(prefix) for name in names):
-                raise SiteStorageError(
-                    "SITE_IMPORT_INVALID_PACKAGE", "轻量包缺少业务模块导出"
-                )
-        forbidden_parts = {
-            "logs",
-            "history",
-            "raw",
-            "backup",
-            "backups",
-            "cache",
-            "runtime",
-            "credentials",
-            "token",
-        }
-        for name in names:
-            if name == "manifest.json":
-                continue
-            if forbidden_parts.intersection(part.casefold() for part in name.split("/")):
-                raise SiteStorageError(
-                    "SITE_IMPORT_INVALID_PACKAGE", "轻量包包含禁止的日志、历史或运行时数据"
-                )
-        checksums = manifest.get("checksums")
-        if not isinstance(checksums, dict) or not checksums:
-            raise SiteStorageError(
-                "SITE_IMPORT_INVALID_PACKAGE", "轻量包缺少 checksum"
-            )
-        for name, expected in checksums.items():
-            _validate_archive_name(str(name))
-            try:
-                actual = hashlib.sha256(archive.read(str(name))).hexdigest()
-            except KeyError as exc:
-                raise SiteStorageError(
-                    "SITE_IMPORT_CHECKSUM_FAILED", "轻量包文件缺失"
-                ) from exc
-            if actual != str(expected):
-                raise SiteStorageError(
-                    "SITE_IMPORT_CHECKSUM_FAILED", "轻量包完整性校验失败"
-                )
-        if manifest.get("contains_credentials") is not True or manifest.get("device_passwords_included") is not True:
-            raise SiteStorageError(
-                "SITE_IMPORT_INVALID_PACKAGE", "轻量包必须明确标记设备连接凭据"
-            )
-        return {
-            "site_id": str(manifest.get("site_id") or ""),
-            "site_uuid": str(manifest.get("site_uuid") or ""),
-            "site_name": str(manifest.get("site_name") or ""),
-            "line_name": _read_optional_site_info(manifest.get("line_name")),
-            "project_type": _read_optional_site_info(manifest.get("project_type")),
-            "package_type": LIGHTWEIGHT,
-            "package_id": str(manifest.get("package_id") or ""),
-            "base_revision": int(manifest.get("base_revision") or 1),
-            "file_count": len(infos),
-            "contains_credentials": True,
-            "device_passwords_included": True,
-            "encrypted": False,
-            "credential_reentry_count": 0,
-            "conflict_count": 0,
-            "conflicts": [],
-            "invalid_count": 0,
-            "estimated_additional_bytes": total,
-            "can_import": False,
-        }
-
     @_with_site_package_operation_lease
     def import_site(
         self,
@@ -3342,7 +3069,6 @@ class SitePackageService:
         site_id: str | None = None,
         display_name: str | None = None,
         replace_site_id: str | None = None,
-        credential_password: str = "",
         raw_only: bool = False,
         conflict_resolutions: list[dict[str, object]] | None = None,
         authorization_token: str = "",
@@ -3396,7 +3122,7 @@ class SitePackageService:
             if replacement is not None
             else self.paths.sites_dir / wanted_id
         )
-        if target.exists() and info.get("credentials_encrypted"):
+        if target.exists() and package_type == LIGHTWEIGHT:
             metadata = self.sites.manager.load_site_metadata(target.name)
             if metadata.get("last_lightweight_package_id") == manifest["package_id"]:
                 return self._site_import_result(
@@ -3411,7 +3137,7 @@ class SitePackageService:
             not (site_id or replace_site_id)
             and target.exists()
             and info.get("ap_design_engineering")
-            and not info.get("credentials_encrypted")
+            and package_type == LIGHTWEIGHT
         ):
             confirmed_manifest: dict[str, object] = {}
             info = self.inspect_package(package, target_site_id=wanted_id, _verified_lightweight_manifest=confirmed_manifest)
@@ -3437,7 +3163,7 @@ class SitePackageService:
                 engineering = info.get("ap_design_engineering") or {}
                 if check_cancel and package_type == LIGHTWEIGHT:
                     check_cancel()
-                if engineering.get("schema_version") in (2, MIGRATION_SCHEMA_VERSION):
+                if engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION:
                     from netconsole.services.lightweight_site_database import merge_engineering
 
                     if target.exists():
@@ -3511,18 +3237,6 @@ class SitePackageService:
                     _remove_temporary_directory(staging)
                     return self._site_import_result(wanted_id, name, package_type, False, 0, table_preferences=table_preferences)
                 if imported_database.is_file():
-                    if package_type == LIGHTWEIGHT and bool(info.get("credentials_encrypted")):
-                        if len(str(credential_password or "")) < 8:
-                            raise SiteStorageError(
-                                "SITE_IMPORT_CREDENTIAL_PASSWORD_REQUIRED",
-                                "请输入 AP 工程轻量包密码",
-                            )
-                        _restore_lightweight_credentials(
-                            imported_database,
-                            staging / _LIGHTWEIGHT_CREDENTIALS_PATH,
-                            package_id=str(manifest["package_id"]),
-                            password=credential_password,
-                        )
                     connection = sqlite3.connect(imported_database)
                     try:
                         if (
@@ -3530,12 +3244,10 @@ class SitePackageService:
                             and bool(info.get("contains_credentials"))
                         ) or (
                             package_type == LIGHTWEIGHT
-                            and bool(info.get("credentials_encrypted"))
+                            and bool(info.get("contains_credentials"))
                         ):
                             repair_device_credential_states(connection)
                         else:
-                            if info.get("legacy_lightweight_credentials_excluded"):
-                                connection.execute("PRAGMA secure_delete=ON")
                             reentry_count = sanitize_device_credentials_for_package(
                                 connection,
                                 infer_missing=(
@@ -3548,8 +3260,6 @@ class SitePackageService:
                                 ),
                             )
                         connection.commit()
-                        if info.get("legacy_lightweight_credentials_excluded"):
-                            connection.execute("VACUUM")
                     finally:
                         connection.close()
                     Database(imported_database).initialize()
@@ -3566,7 +3276,7 @@ class SitePackageService:
                     ApIdentityQueryService(Database(imported_database)).rebuild_index(
                         "site_package_import_staging"
                     )
-                    if package_type == LIGHTWEIGHT and bool(info.get("credentials_encrypted")):
+                    if package_type == LIGHTWEIGHT and bool(info.get("contains_credentials")):
                         with sqlite3.connect(imported_database) as connection:
                             device_ids = {
                                 str(row[0])
@@ -4369,7 +4079,6 @@ def _export_source_details(source: Path) -> dict[str, object]:
 
 
 _TRACKSIDE_WORKBOOK_DIR = "site/files/rail_transit/trackside_ap/migration"
-_HISTORICAL_WORKBOOK_DIR = "site/files/rail_transit/trackside_ap/history-workbooks"
 _TERMINAL_PROFILE = "site/files/terminal/migration-display-profile.json"
 _DRAWING_EXTENSIONS = {".dwg", ".dxf", ".pdf", ".png", ".jpg", ".jpeg"}
 
@@ -4416,12 +4125,11 @@ def _validate_lightweight_asset_references(database: Path, manifest: dict) -> No
     expected = {
         (project, version, attachment, reference if reference.startswith("files/") else None)
         for project, version, attachment, reference in _lightweight_drawing_references(database)
-        if Path(reference).suffix.lower() != ".xlsx" or manifest.get("historical_workbooks_schema") == 1
+        if Path(reference).suffix.lower() != ".xlsx"
     }
     recorded = {
         (item.get("project_id"), item.get("version_id"), item.get("attachment_id"), item.get("original_relative_path"))
         for item in manifest["portable_files"] if item.get("kind") == "drawing"
-        or (item.get("kind") == "historical_workbook" and item.get("origin") == "design_reference")
     }
     if recorded != expected or sum(item["kind"] == "trackside_workbook" for item in manifest["portable_files"]) != 1:
         raise ValueError("迁移文件清单与业务引用不一致")
@@ -4442,18 +4150,18 @@ def _stage_lightweight_terminal_profile(paths: PathResolver, root: Path) -> dict
 
 def _stage_lightweight_business_files(
     root: Path, source: Path, site_id: str, display_name: str, metadata: dict, snapshot: dict,
-    *, historical_workbooks: tuple[Path, ...] = (), check_cancel: Callable[[], None] | None = None,
+    *, check_cancel: Callable[[], None] | None = None,
 ) -> list[dict]:
     from netconsole.services.trackside_ap_export_service import export_trackside_ap_business_from_database
 
     records: list[dict] = []
     database = root / "site/db/devices.db"
     for project_id, version_id, attachment_id, reference in sorted(_lightweight_drawing_references(database)):
-        kind = "historical_workbook" if Path(reference).suffix.lower() == ".xlsx" else "drawing"
+        if Path(reference).suffix.lower() == ".xlsx":
+            continue
+        kind = "drawing"
         record = {"kind": kind, "status": "external", "project_id": project_id,
                   "version_id": version_id, "attachment_id": attachment_id}
-        if kind == "historical_workbook":
-            record.update(origin="design_reference", source_site_id=site_id)
         if reference.startswith("files/"):
             name = _validate_archive_name("site/" + reference)
             _validate_lightweight_asset_name(name, kind)
@@ -4464,33 +4172,9 @@ def _stage_lightweight_business_files(
                 if not destination.exists():
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     _copy_stable_data_root_file(original, destination)
-                if kind == "historical_workbook":
-                    _validate_historical_workbook(destination)
                 record.update(status="included", path=name, sha256=_sha256(destination),
                               size_bytes=destination.stat().st_size)
-                if kind == "historical_workbook":
-                    record["file_version"] = record["sha256"]
         records.append(record)
-    if len(historical_workbooks) > 12:
-        raise SiteStorageError("SITE_EXPORT_WORKBOOK_INVALID", "一次最多选择十二个历史工作簿")
-    for selected in dict.fromkeys(historical_workbooks):
-        if check_cancel:
-            check_cancel()
-        if (not selected.is_absolute() or str(selected).startswith(("\\\\", "//"))
-                or _has_reparse_ancestor(selected, stop=Path(selected.anchor))):
-            raise SiteStorageError("SITE_EXPORT_WORKBOOK_INVALID", "历史工作簿必须是明确选择的本地文件")
-        digest = _validate_historical_workbook(selected)
-        name = f"{_HISTORICAL_WORKBOOK_DIR}/{digest}/{selected.name}"
-        _validate_lightweight_asset_name(name, "historical_workbook")
-        destination = root / name
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if not destination.exists():
-            _copy_stable_data_root_file(selected, destination)
-        if _sha256(destination) != digest:
-            raise SiteStorageError("SITE_EXPORT_WORKBOOK_INVALID", "历史工作簿在打包期间发生变化")
-        records.append({"kind": "historical_workbook", "status": "included", "origin": "user_selected",
-                        "source_site_id": site_id, "file_version": digest, "file_name": selected.name,
-                        "path": name, "sha256": digest, "size_bytes": destination.stat().st_size})
     if check_cancel:
         check_cancel()
     # The canonical renderer can initialize derived indexes. Give it a copy
@@ -4517,16 +4201,6 @@ def _stage_lightweight_business_files(
         "business_content_sha256": result["content_sha256"],
     })
     return records
-
-
-def _validate_historical_workbook(path: Path) -> str:
-    try:
-        if path.suffix.casefold() != ".xlsx" or not path.is_file() or path.stat().st_size > 256 * 1024 * 1024:
-            raise ValueError("invalid historical workbook file")
-        _check_xlsx_archive(path)
-        return _sha256(path)
-    except (SiteStorageError, OSError, KeyError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
-        raise SiteStorageError("SITE_EXPORT_WORKBOOK_INVALID", "历史工作簿必须是可读取的普通 XLSX 文件") from exc
 
 
 def _check_xlsx_archive(source) -> None:
@@ -4565,8 +4239,7 @@ def _validate_lightweight_asset_name(name: str, kind: str) -> None:
             or any(_INVALID_NAME_RE.search(part) or part.endswith((".", " "))
                    or part.split(".")[0].upper() in _RESERVED_NAMES for part in parts)
             or _LIGHTWEIGHT_FORBIDDEN_PARTS.intersection(part.lower() for part in parts)
-            or (kind == "drawing" and Path(name).suffix.lower() not in _DRAWING_EXTENSIONS)
-            or (kind == "historical_workbook" and Path(name).suffix.lower() != ".xlsx")):
+            or (kind == "drawing" and Path(name).suffix.lower() not in _DRAWING_EXTENSIONS)):
         raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件路径或文件类型不受支持")
 
 
@@ -4582,10 +4255,10 @@ def _validated_lightweight_business_paths(manifest: dict, checksums: dict) -> se
     paths = set()
     normalized_paths = set()
     for record in records:
-        if not isinstance(record, dict) or record.get("kind") not in {"drawing", "trackside_workbook", "terminal_display", "historical_workbook"}:
+        if not isinstance(record, dict) or record.get("kind") not in {"drawing", "trackside_workbook", "terminal_display"}:
             raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包附件清单无效")
         kind = record["kind"]
-        if (kind == "drawing" or kind == "historical_workbook" and record.get("origin") == "design_reference") and record.get("status") in {"external", "missing"} and "path" not in record:
+        if kind == "drawing" and record.get("status") in {"external", "missing"} and "path" not in record:
             continue
         name = record.get("path")
         if record.get("status") != "included" or not isinstance(name, str):
@@ -4606,16 +4279,6 @@ def _validated_lightweight_business_paths(manifest: dict, checksums: dict) -> se
         elif kind == "terminal_display":
             if name != _TERMINAL_PROFILE:
                 raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "终端显示配置位置无效")
-        elif kind == "historical_workbook":
-            origin = record.get("origin")
-            digest = record.get("sha256")
-            if (record.get("source_site_id") != manifest.get("site_id")
-                    or record.get("file_version") != digest
-                    or record.get("file_name") != Path(name).name
-                    or origin not in {"design_reference", "user_selected"}
-                    or (origin == "design_reference" and name != f"site/{record.get('original_relative_path')}")
-                    or (origin == "user_selected" and name != f"{_HISTORICAL_WORKBOOK_DIR}/{digest}/{Path(name).name}")):
-                raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "历史工作簿的局点、路径或版本不一致")
         elif name != f"site/{record.get('original_relative_path')}":
             raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "图纸文件与原始路径不一致")
         if (not re.fullmatch(r"[a-f0-9]{64}", str(record.get("sha256")))
@@ -4671,8 +4334,6 @@ def _extract_verified_lightweight_payload(
             extra_files = {
                 str(path) for path in component_paths.values()
             }
-            if manifest.get("credentials_encrypted") is True:
-                extra_files.add(_LIGHTWEIGHT_CREDENTIALS_PATH)
             for name in (*_LIGHTWEIGHT_REQUIRED_FILES, *sorted(extra_files), *sorted(business_files)):
                 member = archive.getinfo(name)
                 if member.file_size > _MAX_SINGLE_FILE_BYTES:

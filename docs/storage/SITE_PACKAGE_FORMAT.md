@@ -14,16 +14,14 @@ NetConsole 使用 ZIP 容器传递局点数据。`.ncsite`、`.ncresult` 与 `.z
 
 ### 多局点轻量包汇总（仅导出）
 
-“局点与数据管理”可以勾选 1～100 个局点，合并导出为单个 ZIP（`format=netconsole-lightweight-bundle`、`format_version=1`）。汇总包不是上述单局点 Site Package，不直接接入“导入数据包”：
+“局点与数据管理”可以勾选 1～100 个局点，合并导出为单个 ZIP（`format=netconsole-lightweight-bundle`、`format_version=2`）。汇总包不是单局点 Site Package，不直接接入“导入数据包”：
 
-- `sites/<site_id>.zip`：每个原始 v4 轻量包，仍可拆出并独立导入；
-- `wps-connections/<site_id>.json`：WPS 文档链接、Webhook、开关、超时和**明文脚本令牌**；
-- `table-column-preferences.json`：发起导出的桌面用户当前保存的表格列设置；
-- `manifest.json`、`README.txt`：选中的稳定站点 ID、每个成员的 SHA-256 和敏感信息标记。
+- `sites/<site_id>.zip`：每个统一 v4 轻量包，仍可拆出并独立预检与导入；
+- `manifest.json`、`README.txt`：选中的稳定站点 ID、每个成员的 SHA-256 和凭据包含状态。
 
-这是用户显式选择“包含明文令牌”的可移植备份例外；令牌不进入 manifest、日志、Job 参数或任务结果。汇总包未加密，设备密码和 WPS 令牌均可被 ZIP 持有者读取，必须保存到可信位置。单局点轻量包格式本身不变；WPS 和列设置仅作为独立配置备份，不随原单局点导入动作自动写回本机。失败或取消时不会发布半完成的总包。
+汇总包不包含 WPS 配置、脚本令牌、历史工作簿或列设置文件；设备账号、密码及连接参数随各成员轻量包的受控 SQLite 投影迁移。失败或取消时不会发布半完成的总包。
 
-当前格式版本为 4。完整迁移包和轻量包均使用 `format=netconsole-site-package`、v4、同一 manifest/checksum 机制；差异由 `package_profile` 和内容清单表达。旧版 `format_version=1/2` 的 `.ncsite` 继续兼容读取，但只按无凭据旧包处理；它们不能因类型名称为 `full_migration` 而恢复已被旧流程清除的凭据。历史上生成的实验性 `format=netconsole-lightweight-package` v1 轻量包只有检查语义，因缺少可恢复核心文件仍不可直接导入。曾短暂生成的实验性 `format_version=3` 加密包不属于当前兼容输入；需要从仍持有原局点数据的来源端重新导出 v4 包。
+当前格式版本为 4。完整迁移包和统一轻量包均使用 `format=netconsole-site-package`、v4、同一 manifest/checksum 机制；差异由 `package_profile` 和内容清单表达。旧版 `format=netconsole-lightweight-package`、旧加密轻量包以及其他旧轻量包结构不属于当前兼容输入，导入会明确提示“旧版轻量包已退役，请使用当前版本重新导出”。当前实现只维护最新 Schema 和统一 `lightweight` 协议，不执行旧包猜测式迁移。
 
 ## 通用 manifest
 
@@ -39,7 +37,7 @@ databases / artifacts / checksums
 
 新生成的 `full_migration` 与 `sanitized_share` v4 包还携带可选扩展 `site_scope / relation_summary`；`field_collection`、`collection_return` 继续使用各自的同步 manifest 合同。
 
-`full_migration` 还明确记录 `encrypted=false`。包中不包含加密参数、`payload.enc`、迁移密码或凭据冲突策略。当前轻量包额外记录 `required_files`、六个业务 `component_paths`、凭据封装声明和 `checksums.json`，用于确认可恢复核心与业务导出清单没有被删改。
+`full_migration` 还明确记录 `encrypted=false`。包中不包含加密参数、`payload.enc`、迁移密码或凭据冲突策略。当前轻量包额外记录 `required_files`、六个业务 `component_paths`、凭据包含状态和 `checksums.json`，用于确认可恢复核心与业务导出清单没有被删改。`credentials_encrypted=false` 明确表示本协议不启用轻量包专属加密；密码值只存在于受控 SQLite 投影中，不写入 manifest、README、日志或报告。
 
 `site_id` 是 Registry 的稳定内部标识；`site_uuid` 是跨电脑判断“是否同一局点”的不可变标识。显示名称可修改，不能参与匹配。新局点会创建 `site_uuid`；Legacy 局点必须先完成只读审计，才允许建立同步标识和导出现场/回传包。
 
@@ -53,7 +51,7 @@ databases / artifacts / checksums
 
 完整迁移包保留设备用户名、SSH/Telnet 密码、SNMP community 和隧道凭据。WPS Token 只以 `wps_sync.sqlite` 中原有的 Windows DPAPI 密文迁移，导出过程不得解密、重加密为包内明文或复制到 manifest；跨 Windows 用户/电脑后 DPAPI 无法解密时不得把该密文视为有效凭据，必须在目标机重新配置。导入新局点或替换已有局点都直接使用包内设备数据库及其凭据，不提供 `credential_policy`，也不会因来源电脑不同设置 `needs_reentry`。它不要求或接收迁移密码，也不生成加密载荷；导出页和导入预检会明确警告“完整迁移包包含设备用户名和密码”。该包不提供机密性，必须只保存到可信位置。
 
-轻量包保留 `site/site_meta.json` 和通过 SQLite Backup API 生成的 `site/db/devices.db`，因此可沿用完整迁移包的 staging、路径/符号链接、checksum、SQLite 完整性、事务发布和失败回滚流程。其业务清单固定为：设备管理、设备档案、轨道交通基础资料、组织结构、轨旁 AP 业务、地面无人值守配置。设备凭据放在 `security/device-credentials.enc`，使用包密码通过 Scrypt 派生密钥并以 AES-GCM 封装（`password-aesgcm-scrypt-v1`）；投影数据库、manifest、checksums、README 和日志均不写入密码值，导入时需要输入包密码。该传输协议不依赖导出机器的 Windows DPAPI。无人值守只导出配置表，不导出运行历史、MR/Heartbeat/MESH/Syslog/Ping 原始文件。模块没有可用导出数据时，使用受控组件清单标记，不伪造业务内容。
+轻量包保留 `site/site_meta.json` 和通过 SQLite Backup API 生成的 `site/db/devices.db`，因此可沿用完整迁移包的 staging、路径/符号链接、checksum、SQLite 完整性、事务发布和失败回滚流程。其业务清单固定为：设备管理、设备档案、轨道交通基础资料、组织结构、轨旁 AP 业务、地面无人值守配置。设备账号、密码、SSH/Telnet 参数及其他当前凭据字段随设备数据库投影迁移，不要求包密码，也不依赖源 Windows 用户或源机器 DPAPI。密码值不写入 manifest、README、日志、错误信息或验收报告。无人值守只导出配置表，不导出运行历史、MR/Heartbeat/MESH/Syslog/Ping 原始文件；历史工作簿及外部绑定也不属于轻量包。模块没有可用导出数据时，使用受控组件清单标记，不伪造业务内容。
 
 脱敏分享包、现场采集包和采集回传包均不包含秘密。现场采集包仅下发 `site_meta.json`、清洗后的 `db/devices.db`、配置中心资料和车内通信点表，不下发任务历史、大量原始日志或历史报告。导入现场包后，本机在 `sync/baselines/<baseline_id>/` 保存不可变基准。
 

@@ -201,7 +201,6 @@ describe('SiteStoragePanel', () => {
       site(), site({ site_id: 'line-12', display_name: '十二号线', active: false }),
     ])
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
-    vi.spyOn(ElMessageBox, 'prompt').mockResolvedValue({ value: 'test-password' } as never)
     adapter.selectSiteExportDestination.mockResolvedValueOnce({ cancelled: false, path: 'C:\\exports\\bundle.zip' } as never)
     vi.mocked(api.exportLightweightBundle).mockResolvedValueOnce({ task_id: 'bundle-task', task_type: 'site_batch_lightweight_export' })
     const wrapper = mountPanel()
@@ -214,10 +213,10 @@ describe('SiteStoragePanel', () => {
     await flushPromises()
 
     expect(ElMessageBox.confirm).toHaveBeenCalledWith(
-      expect.stringContaining('WPS 连接配置需在目标环境重新配置'), expect.any(String), expect.any(Object),
+      expect.stringContaining('设备账号、密码和连接参数会随包迁移'), expect.any(String), expect.any(Object),
     )
     expect(api.exportLightweightBundle).toHaveBeenCalledWith(
-      ['demo'], 'C:\\exports\\bundle.zip', expect.any(Object), 'test-password',
+      ['demo'], 'C:\\exports\\bundle.zip', expect.any(Object),
     )
     expect(adapter.openTaskWindow).toHaveBeenCalled()
   })
@@ -236,7 +235,7 @@ describe('SiteStoragePanel', () => {
     await flushPromises()
 
     expect(ElMessageBox.confirm).toHaveBeenCalledWith(
-      expect.stringContaining('Reconfigure device passwords and WPS connections'),
+      expect.stringContaining('Device accounts, passwords, and connection parameters are included'),
       'Confirm batch export',
       expect.objectContaining({ confirmButtonText: 'Continue export', cancelButtonText: 'Cancel' }),
     )
@@ -268,7 +267,6 @@ describe('SiteStoragePanel', () => {
       finishSaveAs = resolve
     }) as never)
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
-    vi.spyOn(ElMessageBox, 'prompt').mockResolvedValue({ value: 'test-password' } as never)
     const warning = vi.spyOn(ElMessage, 'warning')
     const wrapper = mountPanel()
     await flushPromises()
@@ -292,7 +290,6 @@ describe('SiteStoragePanel', () => {
     setActiveSiteContext({ site_id: 'demo', display_name: '演示局点', revision: 'rev-demo' })
     adapter.selectSiteExportDestination.mockResolvedValueOnce({ cancelled: true } as never)
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
-    vi.spyOn(ElMessageBox, 'prompt').mockResolvedValue({ value: 'test-password' } as never)
     const wrapper = mountPanel()
     await flushPromises()
 
@@ -502,17 +499,18 @@ describe('SiteStoragePanel', () => {
     await flushPromises()
 
     expect(api.inspectSitePackage).toHaveBeenCalledWith('C:\\packages\\lightweight.zip')
-    expect(wrapper.text()).toContain('此旧版轻量包包含设备凭据')
+    expect(wrapper.text()).toContain('轻量包包含设备账号、密码及连接参数')
   })
 
-  it('describes password-protected credentials in the current engineering lightweight package', async () => {
-    adapter.selectSitePackage.mockResolvedValueOnce({ cancelled: false, path: 'C:\\packages\\engineering-lightweight.zip' } as never)
+  it('describes portable credentials in the unified lightweight package', async () => {
+    const passwordPrompt = vi.spyOn(ElMessageBox, 'prompt')
+    adapter.selectSitePackage.mockResolvedValueOnce({ cancelled: false, path: 'C:\\packages\\lightweight.zip' } as never)
     vi.mocked(api.inspectSitePackage).mockResolvedValue({
       site_id: 'demo', site_uuid: 'site-1', site_name: '演示局点',
-      package_type: 'lightweight', package_profile: 'lightweight', package_id: 'package-engineering-lightweight',
+      package_type: 'lightweight', package_profile: 'lightweight', package_id: 'package-lightweight',
       base_revision: 1, file_count: 8, conflict_count: 0, conflicts: [], invalid_count: 0,
       estimated_additional_bytes: 4096, can_import: true, contains_credentials: true,
-      credentials_encrypted: true, encrypted: false, credential_reentry_count: 0,
+      credentials_encrypted: false, encrypted: false, credential_reentry_count: 0,
       ap_design_engineering: { schema_version: 3, counts: { devices: 1, rail_ap_design_version: 1, rail_infra_node: 1, rail_ap_design_point_identity: 1, rail_ap_design_association: 1 } },
     } as never)
     const wrapper = mountPanel()
@@ -521,8 +519,8 @@ describe('SiteStoragePanel', () => {
     await wrapper.get('[data-testid="import-site"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('AP 工程轻量包包含受包密码保护的设备凭据')
-    expect(wrapper.text()).not.toContain('工程包已排除设备凭据和 WPS 连接配置')
+    expect(wrapper.text()).toContain('轻量包包含设备账号、密码及连接参数')
+    expect(passwordPrompt).not.toHaveBeenCalled()
   })
 
   it('exposes one stable focus target and applies only a visual focus state', async () => {

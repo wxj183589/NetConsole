@@ -186,9 +186,6 @@ def site_export(context: JobContext) -> dict[str, object]:
         source_db=str(source_db),
     )
     package_type = str(context.params.get("package_type") or "full_migration")
-    credential_password = ""
-    if package_type == "lightweight" and context.sensitive_bootstrap is not None:
-        credential_password = context.consume_sensitive_bootstrap().get("package_password", "")
     destination = str(context.params.get("destination_path") or "")
     if not destination:
         suffix = ".ncresult" if package_type == "collection_return" else ".zip" if package_type == "lightweight" else ".ncsite"
@@ -200,7 +197,6 @@ def site_export(context: JobContext) -> dict[str, object]:
             record.site_id,
             Path(destination),
             package_type=package_type,
-            credential_password=credential_password,
             table_preferences=(
                 context.params.get("table_preferences")
                 if isinstance(context.params.get("table_preferences"), dict)
@@ -208,7 +204,6 @@ def site_export(context: JobContext) -> dict[str, object]:
             ),
             check_cancel=context.check_cancelled,
             progress=context.progress,
-            historical_workbooks=tuple(Path(path) for path in context.params.get("historical_workbook_paths", ())),
         )
     except SiteStorageError as exc:
         context.structured_progress(
@@ -245,14 +240,10 @@ def site_batch_lightweight_export(context: JobContext) -> dict[str, object]:
     if not destination.is_absolute():
         raise SiteStorageError("SITE_EXPORT_DESTINATION_INVALID", "请选择有效的绝对保存路径")
     preferences = context.params.get("table_preferences")
-    credential_password = ""
-    if context.sensitive_bootstrap is not None:
-        credential_password = context.consume_sensitive_bootstrap().get("package_password", "")
     return SitePackageService(context.paths, SiteApplicationService(context.paths)).export_lightweight_bundle(
         site_ids,
         destination,
         table_preferences=preferences if isinstance(preferences, dict) else {},
-        credential_password=credential_password,
         check_cancel=context.check_cancelled,
         progress=context.progress,
     )
@@ -274,16 +265,12 @@ def site_migration(context: JobContext) -> dict[str, object]:
 def site_import(context: JobContext) -> dict[str, object]:
     context.check_cancelled()
     _require_operation(context, "SITE_IMPORT")
-    credential_password = ""
-    if context.sensitive_bootstrap is not None:
-        credential_password = context.consume_sensitive_bootstrap().get("package_password", "")
     sites = SiteApplicationService(context.paths)
     result = SitePackageService(context.paths, sites).import_site(
         Path(str(context.params.get("package_path") or "")),
         site_id=str(context.params.get("site_id") or "") or None,
         display_name=str(context.params.get("display_name") or "") or None,
         replace_site_id=str(context.params.get("replace_site_id") or "") or None,
-        credential_password=credential_password,
         raw_only=bool(context.params.get("raw_only")),
         engineering_preview_token=str(context.params.get("engineering_preview_token") or ""),
         check_cancel=context.check_cancelled,

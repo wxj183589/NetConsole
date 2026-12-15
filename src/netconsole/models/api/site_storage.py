@@ -74,15 +74,12 @@ class SiteExportRequest(ApiModel):
         "full_migration", "sanitized_share", "field_collection", "collection_return", "lightweight"
     ] = "full_migration"
     table_preferences: dict[str, object] = Field(default_factory=dict)
-    historical_workbook_paths: list[str] = Field(default_factory=list, max_length=12)
-    credential_password: SecretStr | None = Field(default=None, repr=False)
 
 
 class SiteBatchLightweightExportRequest(ApiModel):
     destination_path: str = Field(min_length=1, max_length=32_767)
     site_ids: list[str] = Field(min_length=1, max_length=100)
     table_preferences: dict[str, object] = Field(default_factory=dict)
-    credential_password: SecretStr | None = Field(default=None, repr=False)
 
 
 class SiteImportInspectRequest(ApiModel):
@@ -103,7 +100,6 @@ class SiteImportRequest(ApiModel):
     display_name: str = Field(default="", max_length=128)
     replace_site_id: str = Field(default="", max_length=63)
     raw_only: bool = False
-    credential_password: SecretStr | None = Field(default=None, repr=False)
     conflict_resolutions: list[SiteConflictResolution] = Field(
         default_factory=list, max_length=2_000
     )

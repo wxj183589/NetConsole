@@ -1134,7 +1134,7 @@ def test_site_package_sanitizes_credentials_and_has_checksums(tmp_path: Path) ->
     ]
 
 
-def test_lightweight_package_round_trips_device_inventory_with_encrypted_credentials(
+def test_lightweight_package_round_trips_device_inventory_without_package_password(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1204,9 +1204,7 @@ def test_lightweight_package_round_trips_device_inventory_with_encrypted_credent
     package = tmp_path / "exports" / "site-lightweight.zip"
 
     packages = SitePackageService(paths, sites)
-    result = packages.export_site(
-        "site-one", package, package_type="lightweight", credential_password="test-password"
-    )
+    result = packages.export_site("site-one", package, package_type="lightweight")
 
     assert result["contains_credentials"] is True
     assert result["device_passwords_included"] is True
@@ -1221,7 +1219,7 @@ def test_lightweight_package_round_trips_device_inventory_with_encrypted_credent
         assert hashlib.sha256(archive.read(workbook["path"])).hexdigest() == workbook["sha256"]
         assert archive.read(f"site/{drawing_path}") == drawing.read_bytes()
         assert next(item for item in files if item.get("attachment_id") == "cad-2")["status"] == "missing"
-        assert secret.encode() not in payload
+        assert secret.encode() in payload
         with sqlite3.connect(":memory:") as snapshot:
             snapshot.deserialize(payload)
             assert snapshot.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
@@ -1234,7 +1232,7 @@ def test_lightweight_package_round_trips_device_inventory_with_encrypted_credent
             assert not resource_columns.intersection({"mileage", "location_note", "direction"})
         assert "site/site_meta.json" in names
         assert "site/db/devices.db" in names
-        assert "security/device-credentials.enc" in names
+        assert "security/device-credentials.enc" not in names
         assert "checksums.json" in names
         assert "README.txt" in names
     assert "device-management/devices.csv" not in names
@@ -1264,8 +1262,8 @@ def test_lightweight_package_round_trips_device_inventory_with_encrypted_credent
     }
     assert manifest["contains_credentials"] is True
     assert manifest["device_passwords_included"] is True
-    assert manifest["credentials_encrypted"] is True
-    assert manifest["credential_envelope"]["scheme"] == "password-aesgcm-scrypt-v1"
+    assert manifest["credentials_encrypted"] is False
+    assert "credential_envelope" not in manifest
     inspected = packages.inspect_package(package)
     assert inspected["can_import"] is True
     assert inspected["package_profile"] == "lightweight"
@@ -1318,7 +1316,7 @@ def test_lightweight_package_round_trips_device_inventory_with_encrypted_credent
             raise BackgroundTaskCancelled("fixture cancellation")
 
     with pytest.raises(BackgroundTaskCancelled):
-            target_packages.import_site(package, site_id="restored-site", credential_password="test-password", check_cancel=cancel_during_extraction)
+            target_packages.import_site(package, site_id="restored-site", check_cancel=cancel_during_extraction)
     assert not target_paths.site_dir("restored-site").exists()
     assert not list((target_paths.temp_dir / "site-import-staging").glob("*"))
     open_path = Path.open
@@ -1331,7 +1329,7 @@ def test_lightweight_package_round_trips_device_inventory_with_encrypted_credent
     with monkeypatch.context() as patch:
         patch.setattr(Path, "open", fail_attachment_write)
         with pytest.raises(SiteStorageError) as failed_copy:
-            target_packages.import_site(package, site_id="restored-site", credential_password="test-password")
+            target_packages.import_site(package, site_id="restored-site")
     assert failed_copy.value.code == "SITE_IMPORT_STAGE_IO_FAILED"
     assert not target_paths.site_dir("restored-site").exists()
     assert not list((target_paths.temp_dir / "site-import-staging").glob("*"))
@@ -1339,7 +1337,6 @@ def test_lightweight_package_round_trips_device_inventory_with_encrypted_credent
         package,
         site_id="restored-site",
         display_name="恢复轻量局点",
-        credential_password="test-password",
     )
     restored = DeviceRepository(
         Database(target_paths.site_db_path("restored-site"))
@@ -1378,25 +1375,25 @@ def test_lightweight_package_round_trips_device_inventory_with_encrypted_credent
             "UPDATE ap_extension_points SET raw_payload_json = COALESCE(raw_payload_json, '') || ' local-change' WHERE id = (SELECT MIN(id) FROM ap_extension_points)"
         )
     assert restored_packages.inspect_package(package, target_site_id="restored-site")["can_import"]
-    repeated = restored_packages.import_site(package, site_id="restored-site", credential_password="test-password")
+    repeated = restored_packages.import_site(package, site_id="restored-site")
     assert repeated["site_id"] == imported["site_id"]
 
     other_package = tmp_path / "exports" / "another-lightweight.zip"
-    packages.export_site("site-one", other_package, package_type="lightweight", credential_password="test-password")
+    packages.export_site("site-one", other_package, package_type="lightweight")
     preview = restored_packages.inspect_package(other_package, target_site_id="restored-site")
     assert preview["can_import"]
     assert preview["engineering_merge"]["inserts"] == 0
-    assert restored_packages.import_site(other_package, site_id="restored-site", credential_password="test-password")["engineering_merge"]["updates"] == 0
+    assert restored_packages.import_site(other_package, site_id="restored-site")["engineering_merge"]["updates"] == 0
 
     drawing.write_bytes(b"0\nUPDATED\n0\nEOF\n")
     changed = tmp_path / "drawing-changed.zip"
-    packages.export_site("site-one", changed, package_type="lightweight", credential_password="test-password")
+    packages.export_site("site-one", changed, package_type="lightweight")
     changed_preview = restored_packages.inspect_package(changed, target_site_id="restored-site")
     assert not changed_preview["can_import"]
     assert "图纸" in changed_preview["engineering_conflict_reason"]
 
 
-def test_lightweight_package_wrong_password_rolls_back_without_target_site(tmp_path: Path) -> None:
+def test_lightweight_package_import_requires_no_password(tmp_path: Path) -> None:
     source_paths = _paths(tmp_path / "source")
     source_sites = SiteApplicationService(source_paths)
     source_sites.create_site("source-site", "源局点")
@@ -1407,19 +1404,17 @@ def test_lightweight_package_wrong_password_rolls_back_without_target_site(tmp_p
         )
     package = tmp_path / "source-lightweight.zip"
     SitePackageService(source_paths, source_sites).export_site(
-        "source-site", package, package_type="lightweight", credential_password="correct-password"
+        "source-site", package, package_type="lightweight"
     )
 
     target_paths = _paths(tmp_path / "target")
     target_sites = SiteApplicationService(target_paths)
-    with pytest.raises(SiteStorageError) as error:
-        SitePackageService(target_paths, target_sites).import_site(
-            package, site_id="restored-site", credential_password="wrong-password"
-        )
-
-    assert error.value.code == "SITE_IMPORT_CREDENTIALS_UNAVAILABLE"
-    assert not target_paths.site_dir("restored-site").exists()
-    assert not list((target_paths.temp_dir / "site-import-staging").glob("*"))
+    SitePackageService(target_paths, target_sites).import_site(
+        package, site_id="restored-site"
+    )
+    restored = DeviceRepository(Database(target_paths.site_db_path("restored-site"))).get_by_uuid("device-1")
+    assert restored is not None
+    assert restored.password == "fixture-secret"
 
 
 def test_lightweight_package_restores_ground_configuration_only(tmp_path: Path) -> None:
@@ -1452,7 +1447,7 @@ def test_lightweight_package_restores_ground_configuration_only(tmp_path: Path) 
 
     package = tmp_path / "source-lightweight.zip"
     SitePackageService(paths, sites).export_site(
-        "source-site", package, package_type="lightweight", credential_password="test-password"
+        "source-site", package, package_type="lightweight"
     )
     with zipfile.ZipFile(package) as archive:
         config = json.loads(archive.read("ground-unattended/config.json"))
@@ -1471,7 +1466,7 @@ def test_lightweight_package_restores_ground_configuration_only(tmp_path: Path) 
     target_paths = _paths(tmp_path / "target")
     target_sites = SiteApplicationService(target_paths)
     SitePackageService(target_paths, target_sites).import_site(
-        package, site_id="restored-site", credential_password="test-password"
+        package, site_id="restored-site"
     )
     with sqlite3.connect(target_paths.ground_unattended_db_path("restored-site")) as connection:
         assert connection.execute(
@@ -1507,10 +1502,10 @@ def test_engineering_package_previews_version_and_rolls_back_stale_confirmation(
                      (json.dumps({"code": "AP-1", "mileage_m": 100, "direction": "up"}),))
         conn.execute("INSERT INTO rail_ap_design_association VALUES ('a','point','v1','real-uuid','active',0,'','')")
     old = tmp_path / "old.zip"
-    source.export_site("source-site", old, package_type="lightweight", credential_password="test-password")
+    source.export_site("source-site", old, package_type="lightweight")
     target_paths = _paths(tmp_path / "target")
     target = SitePackageService(target_paths)
-    target.import_site(old, site_id="source-site", credential_password="test-password")
+    target.import_site(old, site_id="source-site")
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE rail_ap_design_version SET status='archived' WHERE id='v1'")
         conn.execute("INSERT INTO rail_ap_design_version VALUES ('v2', 'p', 2, 'published', 1, '{}', '')")
@@ -1518,34 +1513,32 @@ def test_engineering_package_previews_version_and_rolls_back_stale_confirmation(
         conn.execute("INSERT INTO rail_ap_design_point VALUES ('v2', 'point', 'p', 0, ?)",
                      (json.dumps({"code": "AP-1", "mileage_m": 150, "direction": "down"}),))
     new = tmp_path / "new.zip"
-    source.export_site("source-site", new, package_type="lightweight", credential_password="test-password")
+    source.export_site("source-site", new, package_type="lightweight")
     preview = target.inspect_package(new, target_site_id="source-site")["engineering_merge"]
     assert preview["updates"] == 2
     assert preview["unmatched_ap_refs"] == ["real-uuid"]
     assert preview["publications"][0]["points"][0]["fields"]["mileage_m"] == [100, 150]
     with pytest.raises(SiteStorageError, match="请先预览"):
-        target.import_site(new, site_id="source-site", credential_password="test-password")
+        target.import_site(new, site_id="source-site")
     with pytest.raises(SiteStorageError, match="预览后的目标"):
-        target.import_site(new, site_id="source-site", credential_password="test-password", engineering_preview_token="stale")
+        target.import_site(new, site_id="source-site", engineering_preview_token="stale")
     with sqlite3.connect(target_paths.site_db_path("source-site")) as conn:
         assert conn.execute("SELECT published_version_id FROM rail_ap_design_project").fetchone() == ("v1",)
         conn.execute("BEGIN IMMEDIATE")
         with pytest.raises(SiteStorageError) as locked:
-            target.import_site(new, site_id="source-site", credential_password="test-password", engineering_preview_token=preview["preview_token"])
+            target.import_site(new, site_id="source-site", engineering_preview_token=preview["preview_token"])
         assert locked.value.code == "SITE_IMPORT_DATABASE_LOCKED"
         assert conn.execute("SELECT published_version_id FROM rail_ap_design_project").fetchone() == ("v1",)
-    target.import_site(new, site_id="source-site", credential_password="test-password", engineering_preview_token=preview["preview_token"])
+    target.import_site(new, site_id="source-site", engineering_preview_token=preview["preview_token"])
     with sqlite3.connect(target_paths.site_db_path("source-site")) as conn:
         assert conn.execute("SELECT published_version_id FROM rail_ap_design_project").fetchone() == ("v2",)
         assert conn.execute("SELECT status, version_id, review_required FROM rail_ap_design_association").fetchone() == ("active", "v1", 1)
         assert conn.execute("SELECT COUNT(*) FROM devices").fetchone() == (0,)
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
-    assert target.import_site(new, site_id="source-site", credential_password="test-password")["engineering_merge"]["updates"] == 0
+    assert target.import_site(new, site_id="source-site")["engineering_merge"]["updates"] == 0
 
 
-def test_lightweight_preserves_selected_and_linked_historical_workbook_bytes(tmp_path: Path) -> None:
-    from openpyxl import Workbook
-
+def test_lightweight_excludes_selected_and_linked_historical_workbooks(tmp_path: Path) -> None:
     from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA
 
     paths = _paths(tmp_path / "source")
@@ -1553,15 +1546,8 @@ def test_lightweight_preserves_selected_and_linked_historical_workbook_bytes(tmp
     sites.create_site("source-site", "源局点")
     relative = "files/rail_transit/design/linked.xlsx"
     linked = paths.site_dir("source-site") / relative
-    selected = tmp_path / "chosen.xlsx"
     linked.parent.mkdir(parents=True, exist_ok=True)
-    for path in (linked, selected):
-        book = Workbook()
-        book.active.title = "原始记录"
-        book.active.append(["原始列名", "原始内容"])
-        book.create_sheet("第二表")
-        book.save(path)
-        book.close()
+    linked.write_bytes(b"historical workbook must not be packaged")
     with sqlite3.connect(paths.site_db_path("source-site")) as connection:
         for ddl in AP_DESIGN_SCHEMA:
             connection.execute(ddl)
@@ -1573,18 +1559,16 @@ def test_lightweight_preserves_selected_and_linked_historical_workbook_bytes(tmp
         )
     service = SitePackageService(paths, sites)
     archive_path = tmp_path / "history.zip"
-    service.export_site("source-site", archive_path, package_type="lightweight", credential_password="test-password", historical_workbooks=(selected,))
+    service.export_site("source-site", archive_path, package_type="lightweight")
     preview = service.inspect_package(archive_path)
-    originals = [record for record in preview["portable_files"] if record["kind"] == "historical_workbook"]
-    assert {record["origin"] for record in originals} == {"user_selected", "design_reference"}
+    assert not any(record["kind"] == "historical_workbook" for record in preview["portable_files"])
     destination = _paths(tmp_path / "destination")
     restored = SitePackageService(destination)
-    restored.import_site(archive_path, credential_password="test-password")
-    restored.import_site(archive_path, credential_password="test-password")
-    for record in originals:
-        original = linked if record["origin"] == "design_reference" else selected
-        assert record["file_version"] == hashlib.sha256(original.read_bytes()).hexdigest()
-        assert (destination.site_dir("source-site") / record["path"].removeprefix("site/")).read_bytes() == original.read_bytes()
+    restored.import_site(archive_path)
+    restored.import_site(archive_path)
+    with zipfile.ZipFile(archive_path) as archive:
+        assert "site/files/rail_transit/design/linked.xlsx" not in archive.namelist()
+    assert not (destination.site_dir("source-site") / relative).exists()
 
 
 _LIGHTWEIGHT_KILL_WORKER = """
@@ -1671,7 +1655,7 @@ elif phase == 'before_site_refresh':
 elif phase == 'after_site_commit':
     wrap(SitePackageStagingLifecycle, 'mark_site_replacement', condition=lambda args: args[2]=='APPLICATION_COMMITTED')
 
-service.import_site(Path(package), site_id='source-site', credential_password='test-password', engineering_preview_token=token)
+service.import_site(Path(package), site_id='source-site', engineering_preview_token=token)
 """
 
 
@@ -1710,8 +1694,8 @@ def test_lightweight_import_process_kill_recovers_database_and_assets(
     target = SitePackageService(target_paths)
     if existing:
         baseline = tmp_path / "baseline.zip"
-        source.export_site("source-site", baseline, package_type="lightweight", credential_password="test-password")
-        target.import_site(baseline, site_id="source-site", credential_password="test-password")
+        source.export_site("source-site", baseline, package_type="lightweight")
+        target.import_site(baseline, site_id="source-site")
         original = target_paths.site_dir("source-site") / "files/local.txt"
         original.parent.mkdir(parents=True, exist_ok=True)
         original.write_bytes(b"local original")
@@ -1727,7 +1711,7 @@ def test_lightweight_import_process_kill_recovers_database_and_assets(
             (json.dumps({"project_engineering": {"drawings": [{"id": "cad-1", "reference": relative}]}}),),
         )
     package = tmp_path / "incoming.zip"
-    source.export_site("source-site", package, package_type="lightweight", credential_password="test-password")
+    source.export_site("source-site", package, package_type="lightweight")
     inspection = target.inspect_package(package, target_site_id="source-site")
     token = inspection.get("engineering_merge", {}).get("preview_token", "")
     with (tmp_path / "kill-worker.log").open("w+b") as output:
@@ -1814,13 +1798,13 @@ print(json.dumps(SitePackageService(paths).recover_orphaned_staging().to_dict())
         with monkeypatch.context() as patch:
             patch.setattr(os, "link", prevent_publication)
             with pytest.raises(SiteStorageError) as failed:
-                restarted.import_site(package, site_id="source-site", credential_password="test-password", engineering_preview_token=fresh_token)
+                restarted.import_site(package, site_id="source-site", engineering_preview_token=fresh_token)
         assert failed.value.code == "SITE_IMPORT_ASSET_PUBLISH_FAILED"
         assert not (site_root / relative).exists()
         with sqlite3.connect(target_paths.site_db_path("source-site")) as connection:
             assert connection.execute("SELECT id FROM rail_ap_design_version WHERE id='v2'").fetchone() is None
-    restarted.import_site(package, site_id="source-site", credential_password="test-password", engineering_preview_token=fresh_token)
-    restarted.import_site(package, site_id="source-site", credential_password="test-password")
+    restarted.import_site(package, site_id="source-site", engineering_preview_token=fresh_token)
+    restarted.import_site(package, site_id="source-site")
     assert hashlib.sha256((site_root / relative).read_bytes()).digest() == hashlib.sha256(drawing.read_bytes()).digest()
     assert not list(site_root.rglob(".nc-import-*.tmp"))
     with sqlite3.connect(target_paths.site_db_path("source-site")) as connection:
@@ -1885,19 +1869,16 @@ def test_lightweight_security_rejects_duplicate_attachment_records() -> None:
         _validated_lightweight_business_paths(manifest, {name: digest})
 
 
-@pytest.mark.parametrize("macro", [False, True])
-def test_lightweight_security_rejects_invalid_original_xlsx(tmp_path: Path, macro: bool) -> None:
-    from netconsole.services.site_storage import _validate_historical_workbook
-
-    package = tmp_path / "historical.xlsx"
+def test_lightweight_security_rejects_retired_package_format(tmp_path: Path) -> None:
+    package = tmp_path / "retired-lightweight.zip"
     with zipfile.ZipFile(package, "w") as archive:
-        archive.writestr("[Content_Types].xml", '<Types Type="spreadsheetml.sheet.main+xml"/>')
-        archive.writestr("xl/workbook.xml", "<workbook/>" if macro else "<workbook>")
-        if macro:
-            archive.writestr("xl/vbaProject.bin", "unsupported")
+        archive.writestr("manifest.json", json.dumps({
+            "format": "netconsole-lightweight-package",
+            "format_version": 1,
+        }))
     with pytest.raises(SiteStorageError) as error:
-        _validate_historical_workbook(package)
-    assert error.value.code == "SITE_EXPORT_WORKBOOK_INVALID"
+        SitePackageService(_paths(tmp_path / "data")).inspect_package(package)
+    assert error.value.code == "SITE_IMPORT_VERSION_UNSUPPORTED"
 
 
 def test_batch_lightweight_bundle_excludes_wps_and_unselected_sites(
@@ -1925,7 +1906,6 @@ def test_batch_lightweight_bundle_excludes_wps_and_unselected_sites(
     package = tmp_path / "exports" / "bundle.zip"
     result = SitePackageService(paths, sites).export_lightweight_bundle(
         ["site-one", "site-two"], package,
-        credential_password="test-password",
         table_preferences={"rail.trackside-ap-business.table.main": {"version": 1, "order": ["site"]}},
     )
     assert result["site_count"] == 2
@@ -1933,7 +1913,7 @@ def test_batch_lightweight_bundle_excludes_wps_and_unselected_sites(
         manifest = json.loads(bundle.read("manifest.json"))
         assert manifest["format_version"] == 2
         assert manifest["wps_tokens_plaintext"] is False
-        assert manifest["contains_credentials"] is False
+        assert manifest["contains_credentials"] is True
         assert manifest["encrypted"] is False
         assert set(bundle.namelist()) == {"manifest.json", "README.txt", "sites/site-one.zip", "sites/site-two.zip"}
         assert "app_version" in manifest and "build_commit" in manifest
@@ -1967,7 +1947,6 @@ def test_lightweight_export_uses_registry_id_and_legacy_directory_database(
         str(legacy["site_id"]),
         package,
         package_type="lightweight",
-        credential_password="test-password",
         progress=lambda stage, _current, _total, _message: stages.append(stage),
     )
 
@@ -2033,7 +2012,7 @@ def test_batch_lightweight_export_excludes_wps_from_legacy_directory_database(
 
     package = tmp_path / "exports" / "legacy-batch.zip"
     result = SitePackageService(paths, sites).export_lightweight_bundle(
-        [legacy["site_id"]], package, credential_password="test-password"
+        [legacy["site_id"]], package
     )
 
     assert result["site_count"] == 1
@@ -2070,8 +2049,6 @@ def test_site_export_job_reports_safe_stages_and_destination(
     sites.create_site("handler-site", "任务导出局点")
     package = tmp_path / "selected output" / "handler.zip"
     progress: list[tuple[str, object]] = []
-    from netconsole.services.job_center.sensitive_bootstrap import SensitiveBootstrap
-
     context = JobContext(
         "job-site-export",
         "site_export",
@@ -2083,7 +2060,6 @@ def test_site_export_job_reports_safe_stages_and_destination(
         lambda stage, _current, _total, message: progress.append((stage, message)),
         lambda: False,
         paths,
-        SensitiveBootstrap({"package_password": "test-password"}),
     )
 
     result = run_site_export(context)
@@ -2125,7 +2101,6 @@ def test_lightweight_package_round_trips_table_preferences_and_keeps_old_layout_
         "source-site",
         package,
         package_type="lightweight",
-        credential_password="test-password",
         table_preferences=preferences,
     )
     inspected = SitePackageService(source_paths, source_sites).inspect_package(package)
@@ -2141,7 +2116,6 @@ def test_lightweight_package_round_trips_table_preferences_and_keeps_old_layout_
     imported = SitePackageService(target_paths, target_sites).import_site(
         package,
         site_id="restored-site",
-        credential_password="test-password",
     )
     assert imported["site_switchable"] is True
     assert imported["table_preferences"] == preferences
@@ -2156,7 +2130,7 @@ def test_lightweight_package_rejects_missing_required_file_and_checksum_mismatch
     sites.create_site("site-one", "一号线")
     package = tmp_path / "site-lightweight.zip"
     packages = SitePackageService(paths, sites)
-    packages.export_site("site-one", package, package_type="lightweight", credential_password="test-password")
+    packages.export_site("site-one", package, package_type="lightweight")
 
     missing = tmp_path / "missing-core.zip"
     with zipfile.ZipFile(package) as source, zipfile.ZipFile(
