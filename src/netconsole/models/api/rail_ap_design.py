@@ -9,6 +9,7 @@ from netconsole.models.api.rail_transit_base_data import SectionDTO
 
 DesignRow = dict[str, Any]
 VersionStatus = Literal["draft", "published", "archived"]
+DesignBaselineStatus = Literal["CURRENT", "INFERRED", "PENDING_CONFIRMATION"]
 
 
 class DesignData(ApiModel):
@@ -29,10 +30,43 @@ class DesignProject(ApiModel):
     id: str
     name: str
     published_version_id: str | None = None
+    baseline_version_id: str | None = None
+    baseline_status: DesignBaselineStatus = "PENDING_CONFIRMATION"
 
 
 class DesignProjects(ApiModel):
     items: list[DesignProject]
+
+
+class DesignStationPlanningSummary(ApiModel):
+    station_id: str = ""
+    station_uid: str = ""
+    station_name: str = ""
+    location_class: Literal["station", "auxiliary", "unassigned"] = "unassigned"
+    baseline_count: int = 0
+    current_count: int = 0
+    added_count: int = 0
+    removed_count: int = 0
+    moved_in_count: int = 0
+    moved_out_count: int = 0
+    associated_count: int = 0
+    pending_count: int = 0
+    review_required_count: int = 0
+    management_vlans: list[str] = Field(default_factory=list)
+    remark: str = ""
+    point_ids: list[str] = Field(default_factory=list)
+
+
+class DesignPlanningSummary(ApiModel):
+    project_id: str
+    baseline_version_id: str | None = None
+    current_version_id: str | None = None
+    baseline_status: DesignBaselineStatus = "PENDING_CONFIRMATION"
+    baseline_total: int = 0
+    current_total: int = 0
+    associated_total: int = 0
+    pending_total: int = 0
+    items: list[DesignStationPlanningSummary] = Field(default_factory=list)
 
 
 class DesignVersion(ApiModel):

@@ -18,10 +18,12 @@ from netconsole.models.api.rail_ap_design import (
     DesignAssociationHistory,
     DesignAssociationRequest,
     DesignData,
+    DesignPlanningSummary,
     DesignProject,
     DesignPublish,
     DesignPublishPreview,
     DesignRow,
+    DesignStationPlanningSummary,
     DesignVersion,
     DesignVersionDetail,
     DesignWorkspace,
@@ -84,8 +86,37 @@ def _connection_has_schema(conn: sqlite3.Connection) -> bool:
     return True
 
 
-def _as_project(row: sqlite3.Row) -> DesignProject:
-    return DesignProject(id=row["id"], name=row["name"], published_version_id=row["published_version_id"])
+def _baseline_version_id(conn: sqlite3.Connection, project_id: str, current_id: str | None) -> str | None:
+    if not current_id:
+        return None
+    row = conn.execute(
+        "SELECT v.id FROM rail_ap_design_version v "
+        "JOIN rail_ap_design_audit a ON a.version_id = v.id AND a.action = 'publish' "
+        "WHERE v.project_id = ? ORDER BY v.number, a.id LIMIT 1",
+        (project_id,),
+    ).fetchone()
+    if row is not None:
+        return row["id"]
+    row = conn.execute(
+        "SELECT id FROM rail_ap_design_version WHERE project_id = ? AND status IN ('published', 'archived') "
+        "ORDER BY number, id LIMIT 1",
+        (project_id,),
+    ).fetchone()
+    return row["id"] if row is not None else None
+
+
+def _as_project(
+    row: sqlite3.Row, *, baseline_version_id: str | None = None,
+) -> DesignProject:
+    current_id = row["published_version_id"]
+    return DesignProject(
+        id=row["id"], name=row["name"], published_version_id=current_id,
+        baseline_version_id=baseline_version_id,
+        baseline_status=(
+            "PENDING_CONFIRMATION" if not current_id or not baseline_version_id
+            else "CURRENT" if current_id == baseline_version_id else "INFERRED"
+        ),
+    )
 
 
 def _project(conn: sqlite3.Connection, project_id: str) -> DesignProject:
@@ -96,7 +127,7 @@ def _project(conn: sqlite3.Connection, project_id: str) -> DesignProject:
         ).fetchone()
     if row is None:
         raise ApDesignError("AP_DESIGN_PROJECT_NOT_FOUND", "找不到设计项目", 404)
-    return _as_project(row)
+    return _as_project(row, baseline_version_id=_baseline_version_id(conn, project_id, row["published_version_id"]))
 
 
 def _version(conn: sqlite3.Connection, project_id: str, version_id: str) -> sqlite3.Row:
@@ -129,6 +160,43 @@ def _station_map(data_json: str) -> tuple[dict[str, DesignRow], Counter[str]]:
 def _org_uid(row: DesignRow, count: Counter[str]) -> str:
     value = row.get("station_uid")
     return value if isinstance(value, str) and count[value] == 1 else ""
+
+
+def _planning_quantity(point: DesignRow) -> int:
+    value = point.get("quantity")
+    if type(value) is int and value >= 0:
+        return value
+    if type(value) is float and math.isfinite(value) and value >= 0 and value.is_integer():
+        return int(value)
+    return 1
+
+
+def _planning_bucket(point: DesignRow) -> tuple[str, str]:
+    auxiliary_id = str(point.get("auxiliary_id") or "").strip()
+    if auxiliary_id:
+        return "auxiliary", auxiliary_id
+    station_id = str(point.get("owner_station_id") or point.get("station_id") or "").strip()
+    return ("station", station_id) if station_id else ("unassigned", "")
+
+
+def _legacy_vlan_values(row: sqlite3.Row) -> list[str]:
+    values = []
+    raw_values = [row["management_vlan"], row["ap_management_vlans"]]
+    for raw in raw_values:
+        if raw in (None, ""):
+            continue
+        text = str(raw).strip()
+        if text.startswith("["):
+            try:
+                raw_values.extend(json.loads(text))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+            continue
+        for value in re.split(r"[,，;；/\s]+", text):
+            value = value.strip()
+            if value.isdigit() and 1 <= int(value) <= 4094 and value not in values:
+                values.append(value)
+    return values
 
 
 def _changed_station_ids(before_json: str, after_json: str) -> set[str]:
@@ -382,8 +450,156 @@ class ApDesignRepository:
                         continue
                     if station_counts[station_uid] != 1:
                         continue
-                projects.append(_as_project(row))
+                projects.append(_as_project(
+                    row, baseline_version_id=_baseline_version_id(conn, row["id"], row["published_version_id"]),
+                ))
             return projects
+
+    def planning_summary(self, project_id: str) -> DesignPlanningSummary:
+        with self._transaction() as conn:
+            project = _project(conn, project_id)
+            current_id = project.published_version_id
+            baseline_id = project.baseline_version_id
+            if not current_id:
+                return DesignPlanningSummary(
+                    project_id=project_id, baseline_version_id=baseline_id,
+                    current_version_id=None, baseline_status=project.baseline_status,
+                )
+
+            current_row = _version(conn, project_id, current_id)
+            current_data = json.loads(current_row["data_json"])
+            current_points = {
+                point["id"]: point for point in _points(conn, current_id)
+                if point.get("active", True)
+            }
+            baseline_points = {}
+            baseline_data = {}
+            if baseline_id:
+                baseline_row = _version(conn, project_id, baseline_id)
+                baseline_data = json.loads(baseline_row["data_json"])
+                baseline_points = {
+                    point["id"]: point for point in _points(conn, baseline_id)
+                    if point.get("active", True)
+                }
+
+            station_maps = {}
+            for key, data in (("current", current_data), ("baseline", baseline_data)):
+                try:
+                    station_maps[key] = _station_map(_json(data))[0]
+                except (KeyError, TypeError, json.JSONDecodeError):
+                    station_maps[key] = {}
+            auxiliary_maps = {
+                key: {
+                    str(row.get("id")): row for row in data.get("auxiliary", [])
+                    if isinstance(row, dict) and row.get("id")
+                }
+                for key, data in (("current", current_data), ("baseline", baseline_data))
+            }
+            entries: dict[tuple[str, str], dict] = {}
+
+            def entry(bucket: tuple[str, str]) -> dict:
+                return entries.setdefault(bucket, {
+                    "location_class": bucket[0], "station_id": bucket[1],
+                    "baseline_count": 0, "current_count": 0,
+                    "added_count": 0, "removed_count": 0,
+                    "moved_in_count": 0, "moved_out_count": 0,
+                    "current_ids": [], "baseline_ids": [],
+                })
+
+            current_buckets = {}
+            for identifier, point in current_points.items():
+                bucket = _planning_bucket(point)
+                current_buckets[identifier] = bucket
+                current_entry = entry(bucket)
+                current_entry["current_count"] += _planning_quantity(point)
+                current_entry["current_ids"].append(identifier)
+            baseline_buckets = {}
+            for identifier, point in baseline_points.items():
+                bucket = _planning_bucket(point)
+                baseline_buckets[identifier] = bucket
+                baseline_entry = entry(bucket)
+                baseline_entry["baseline_count"] += _planning_quantity(point)
+                baseline_entry["baseline_ids"].append(identifier)
+
+            if baseline_id:
+                for identifier in current_points.keys() & baseline_points.keys():
+                    current_bucket = current_buckets[identifier]
+                    baseline_bucket = baseline_buckets[identifier]
+                    current_quantity = _planning_quantity(current_points[identifier])
+                    baseline_quantity = _planning_quantity(baseline_points[identifier])
+                    if current_bucket != baseline_bucket:
+                        entry(current_bucket)["moved_in_count"] += current_quantity
+                        entry(baseline_bucket)["moved_out_count"] += baseline_quantity
+                    elif current_quantity > baseline_quantity:
+                        entry(current_bucket)["added_count"] += current_quantity - baseline_quantity
+                    elif baseline_quantity > current_quantity:
+                        entry(current_bucket)["removed_count"] += baseline_quantity - current_quantity
+                for identifier in current_points.keys() - baseline_points.keys():
+                    entry(current_buckets[identifier])["added_count"] += _planning_quantity(current_points[identifier])
+                for identifier in baseline_points.keys() - current_points.keys():
+                    entry(baseline_buckets[identifier])["removed_count"] += _planning_quantity(baseline_points[identifier])
+
+            associated: dict[str, bool] = {}
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rail_ap_design_association'"
+            ).fetchone():
+                associated = {
+                    row["point_id"]: bool(row["review_required"])
+                    for row in conn.execute(
+                        "SELECT point_id, review_required FROM rail_ap_design_association WHERE status = 'active'"
+                    )
+                }
+
+            legacy_rows = []
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ac_trackside_ap_plan'"
+            ).fetchone():
+                legacy_rows = conn.execute(
+                    "SELECT station_id, station_name, management_vlan, ap_management_vlans, remark "
+                    "FROM ac_trackside_ap_plan WHERE mode = 'unified' ORDER BY sort_order, id"
+                ).fetchall()
+
+            def label_for(bucket: tuple[str, str]) -> tuple[str, str, str]:
+                kind, identifier = bucket
+                if kind == "station":
+                    row = station_maps["current"].get(identifier) or station_maps["baseline"].get(identifier) or {}
+                    return str(row.get("station_uid") or ""), str(row.get("name") or identifier or "待确定"), identifier
+                if kind == "auxiliary":
+                    row = auxiliary_maps["current"].get(identifier) or auxiliary_maps["baseline"].get(identifier) or {}
+                    return "", str(row.get("name") or identifier or "辅助线路"), identifier
+                return "", "待确定", ""
+
+            for bucket, item in entries.items():
+                station_uid, station_name, station_id = label_for(bucket)
+                candidates = {value for value in (station_id, station_uid, station_name) if value}
+                legacy = next((row for row in legacy_rows if (
+                    str(row["station_id"] or "") in candidates or str(row["station_name"] or "") in candidates
+                )), None)
+                item["station_uid"] = station_uid
+                item["station_name"] = station_name
+                item["station_id"] = station_id
+                item["associated_count"] = sum(1 for identifier in item["current_ids"] if identifier in associated)
+                item["review_required_count"] = sum(
+                    1 for identifier in item["current_ids"] if associated.get(identifier, False)
+                )
+                item["pending_count"] = len(item["current_ids"]) - item["associated_count"]
+                item["management_vlans"] = _legacy_vlan_values(legacy) if legacy else []
+                item["remark"] = str(legacy["remark"] or "") if legacy else ""
+
+            items = [DesignStationPlanningSummary(**{
+                key: value for key, value in item.items()
+                if key not in {"current_ids", "baseline_ids"}
+            }) for item in sorted(
+                entries.values(), key=lambda item: (0 if item["location_class"] == "station" else 1, item["station_name"], item["station_id"])
+            )]
+            return DesignPlanningSummary(
+                project_id=project_id, baseline_version_id=baseline_id, current_version_id=current_id,
+                baseline_status=project.baseline_status,
+                baseline_total=sum(item.baseline_count for item in items),
+                current_total=sum(item.current_count for item in items),
+                associated_total=sum(item.associated_count for item in items),
+                pending_total=sum(item.pending_count for item in items), items=items,
+            )
 
     def workspace(self, project_id: str, version_id: str = "") -> DesignWorkspace:
         with self._transaction() as conn:

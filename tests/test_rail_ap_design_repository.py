@@ -487,6 +487,13 @@ def test_design_routes_confirm_publication_and_keep_project_store_readonly_when_
     assert client.post(f"{version}/publish", params=site, json=params).status_code == 422
     published = client.post(f"{version}/publish", params=site, json={**params, "explicit_confirmation": True})
     assert published.status_code == 200, published.text
+    listed = client.get(f"{api}/projects", params=site)
+    assert listed.json()["items"][0]["baseline_status"] == "CURRENT"
+    summary = client.get(
+        f"{api}/projects/{workspace['project']['id']}/planning-summary", params=site,
+    )
+    assert summary.status_code == 200, summary.text
+    assert summary.json()["current_total"] == 1
     points = client.get(f"{api}/published-points", params=site)
     assert points.json()["items"][0]["point"]["id"] == identifier
     engineering_url = f"{version}/engineering-preview"
@@ -554,3 +561,70 @@ def test_draft_engineering_impact_is_audited_without_moving_points(storage):
     assert review == {"changed_sections": ["project_engineering"], "affected_point_ids": [identifier]}
     assert updated.version.data.points == data.points
     assert repo.publish_preview(draft.project.id, draft.version.id, 1).review_point_ids == [identifier]
+
+
+def test_planning_summary_compares_published_baseline_and_preserves_legacy_vlan_metadata(storage):
+    _, database, repo = storage
+    first_id, second_id, removed_id = (str(uuid4()) for _ in range(3))
+    stations = [
+        {"id": "station-a", "station_uid": "org-a", "name": "车站甲"},
+        {"id": "station-b", "station_uid": "org-b", "name": "车站乙"},
+    ]
+    initial_data = DesignData(stations=stations, points=[
+        point(first_id, "A-01", owner_station_id="station-a", station_id="station-a"),
+        point(removed_id, "A-02", owner_station_id="station-a", station_id="station-a", mileage=1100),
+    ])
+    draft = repo.create_project("规划汇总", initial_data)
+    published = _publish(repo, repo.save(draft.project.id, draft.version.id, 0, initial_data))
+
+    with closing(database.connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO ac_trackside_ap_plan(mode, station_id, station_name, ap_count, management_vlan, "
+            "ap_management_vlans, remark, created_at, updated_at) VALUES ('unified', ?, ?, ?, ?, ?, ?, 'now', 'now')",
+            ("org-a", "车站甲", 999, 100, "100,101", "历史 VLAN 备注"),
+        )
+        conn.execute(
+            "INSERT INTO ap_entities(ap_uuid, ap_name, created_at, updated_at) VALUES ('fit-summary', 'FIT-汇总', 'now', 'now')"
+        )
+        conn.execute(
+            "INSERT INTO ac_fit_ap_resources(ap_uuid, ac_device_uuid, collected_at, updated_at) "
+            "VALUES ('fit-summary', 'ac-demo', 'now', 'now')"
+        )
+    repo.change_association("fit-summary", DesignAssociationRequest(
+        action="link", explicit_confirmation=True, point_id=first_id,
+        expected_published_version_id=published.version.id,
+    ))
+
+    next_draft = repo.create_version(draft.project.id, published.version.id)
+    current_data = DesignData(stations=stations, points=[
+        point(first_id, "A-01", owner_station_id="station-b", station_id="station-b"),
+        point(second_id, "A-03", owner_station_id="station-a", station_id="station-a", mileage=1200),
+    ])
+    current = _publish(repo, repo.save(draft.project.id, next_draft.version.id, 0, current_data))
+
+    project = repo.list_projects()[0]
+    assert project.published_version_id == current.version.id
+    assert project.baseline_version_id == published.version.id
+    assert project.baseline_status == "INFERRED"
+
+    summary = repo.planning_summary(project.id)
+    assert summary.baseline_total == 2 and summary.current_total == 2
+    assert summary.associated_total == 1 and summary.pending_total == 1
+    by_name = {item.station_name: item for item in summary.items}
+    station_a = by_name["车站甲"]
+    assert (station_a.baseline_count, station_a.current_count) == (2, 1)
+    assert (station_a.added_count, station_a.removed_count, station_a.moved_out_count) == (1, 1, 1)
+    assert station_a.management_vlans == ["100", "101"]
+    assert station_a.remark == "历史 VLAN 备注"
+    station_b = by_name["车站乙"]
+    assert station_b.current_count == 1 and station_b.moved_in_count == 1
+    assert station_b.associated_count == 1 and station_b.review_required_count == 1
+
+
+def test_planning_summary_without_published_version_requires_baseline_confirmation(storage):
+    _, _, repo = storage
+    draft = repo.create_project("待发布规划", DesignData(points=[point(str(uuid4()))]))
+    summary = repo.planning_summary(draft.project.id)
+    assert summary.current_version_id is None
+    assert summary.baseline_status == "PENDING_CONFIRMATION"
+    assert summary.items == [] and summary.current_total == 0

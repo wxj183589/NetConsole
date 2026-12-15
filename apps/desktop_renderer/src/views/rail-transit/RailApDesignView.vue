@@ -4,13 +4,14 @@ import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  cloneRailDesignVersion, createRailDesignProject, getRailDesignProject, getSavedRailDesignEngineering, listRailDesignProjects,
+  cloneRailDesignVersion, createRailDesignProject, getRailDesignPlanningSummary, getRailDesignProject, getSavedRailDesignEngineering, listRailDesignProjects,
   previewRailDesignEngineering, previewRailDesignGeneration, previewRailDesignPublication, previewRailDesignWorkbook,
   publishRailDesignVersion, saveRailDesignVersion, startRailDesignExport,
   type RailDesignAlignment, type RailDesignChainage, type RailDesignChainageSegment, type RailDesignData,
   type RailDesignGeneratePreview, type RailDesignIssue, type RailDesignRegion,
   type RailDesignPoint, type RailDesignPreset, type RailDesignProject, type RailDesignPublishPreview, type RailDesignSide,
   type RailDesignEngineeringPreview, type RailDesignStatisticRow, type RailDesignWorkbookPreview, type RailDesignWorkspace,
+  type RailDesignPlanningSummary,
   type RailDesignAxisFeature, type RailDesignProjectEngineering, type RailDesignDrawing, type RailDesignFacilityCount, type RailDesignStation,
 } from '../../api/railApDesign'
 import { getInfrastructure, type Infrastructure } from '../../api/railInfrastructure'
@@ -63,6 +64,8 @@ const selectedPointId = ref('')
 const selectedFeature = shallowRef<RailDesignAxisFeature>()
 const drilldown = shallowRef<RailDesignStatisticRow>()
 const engineering = shallowRef<RailDesignEngineeringPreview>()
+const planningSummary = shallowRef<RailDesignPlanningSummary>()
+const planningSummaryLoading = ref(false)
 const showEngineeringWarning = computed(() => Boolean(engineering.value?.code && engineering.value.code !== 'OK'
   && engineering.value.message && !engineering.value.issues.some(issue =>
     issue.code === 'SOURCE_CHAINAGE_REVIEW' && issue.message === engineering.value?.message)))
@@ -96,6 +99,7 @@ const compareError = ref(false)
 let compareController: AbortController | undefined
 const infrastructure = shallowRef<Infrastructure>()
 let loadController: AbortController | undefined
+let planningController: AbortController | undefined
 
 const sourceData = shallowRef<RailDesignData>()
 const address = computed(() => workspace.value && ({
@@ -925,12 +929,26 @@ watch([address, projectionData, projectionAttempt, mode], ([target, data, attemp
 })
 
 watch(siteId, loadProjects, { immediate: true })
+watch(address, target => {
+  planningController?.abort()
+  planningSummary.value = undefined
+  planningSummaryLoading.value = Boolean(target?.projectId && workspace.value?.project.published_version_id)
+  if (!target?.projectId || !workspace.value?.project.published_version_id) return
+  const controller = new AbortController()
+  planningController = controller
+  void getRailDesignPlanningSummary(target.siteId, target.projectId, controller.signal).then(result => {
+    if (!controller.signal.aborted && target.projectId === workspace.value?.project.id) planningSummary.value = result
+  }).catch(() => undefined).finally(() => {
+    if (!controller.signal.aborted) planningSummaryLoading.value = false
+  })
+})
 onMounted(() => {
   if (!siteId.value) void loadSite()
   window.addEventListener(BEFORE_SITE_SWITCH_EVENT, beforeSiteSwitch)
 })
 onBeforeUnmount(() => {
   loadController?.abort()
+  planningController?.abort()
   compareController?.abort()
   window.removeEventListener(BEFORE_SITE_SWITCH_EVENT, beforeSiteSwitch)
 })
@@ -1278,6 +1296,32 @@ onBeforeRouteLeave(mayLeave)
               <span v-if="engineering">{{ label('辅助线路') }} <strong>{{ engineering.statistics.auxiliary_count }}</strong></span>
               <span v-if="engineering">{{ label('待确定') }} <strong>{{ engineering.statistics.pending }}</strong></span>
             </div>
+            <section class="design-planning-summary" aria-label="正式规划汇总">
+              <h3>{{ label('正式规划汇总') }}</h3>
+              <p v-if="workspace.project.baseline_status === 'PENDING_CONFIRMATION'" class="design-notice" role="status">
+                {{ label('尚未确认正式规划基线，暂不显示基线对比统计。') }}
+              </p>
+              <p v-else-if="planningSummaryLoading" class="design-notice" role="status">{{ label('正在加载正式规划汇总') }}</p>
+              <template v-else-if="planningSummary">
+                <div class="design-metrics">
+                  <span>{{ label('基线') }} <strong>{{ planningSummary.baseline_total }}</strong></span>
+                  <span>{{ label('当前发布') }} <strong>{{ planningSummary.current_total }}</strong></span>
+                  <span>{{ label('已关联') }} <strong>{{ planningSummary.associated_total }}</strong></span>
+                  <span>{{ label('待关联') }} <strong>{{ planningSummary.pending_total }}</strong></span>
+                </div>
+                <table class="design-planning-table">
+                  <thead><tr><th>{{ label('归属') }}</th><th>{{ label('基线') }}</th><th>{{ label('当前') }}</th><th>{{ label('新增/移除') }}</th><th>{{ label('移入/移出') }}</th><th>{{ label('关联/待关联') }}</th><th>{{ label('管理 VLAN') }}</th></tr></thead>
+                  <tbody><tr v-for="item in planningSummary.items" :key="`${item.location_class}-${item.station_id}`">
+                    <td>{{ item.station_name }}</td>
+                    <td>{{ item.baseline_count }}</td><td>{{ item.current_count }}</td>
+                    <td>{{ item.added_count }} / {{ item.removed_count }}</td>
+                    <td>{{ item.moved_in_count }} / {{ item.moved_out_count }}</td>
+                    <td>{{ item.associated_count }} / {{ item.pending_count }}<span v-if="item.review_required_count"> · {{ label('待复核') }} {{ item.review_required_count }}</span></td>
+                    <td>{{ item.management_vlans.join('、') || '—' }}</td>
+                  </tr></tbody>
+                </table>
+              </template>
+            </section>
             <p v-if="projectionLoading && !engineering" class="design-notice" role="status">{{ label('正在计算工程统计') }}</p>
             <div v-if="engineering" class="design-summary">
               <section v-for="[key, name] in projectedGroups" :key="key">
@@ -1541,6 +1585,11 @@ onBeforeRouteLeave(mayLeave)
 .engineering-statistic { display: flex; justify-content: space-between; width: 100%; gap: 10px; }
 .engineering-issue { display: inline; border: 0; padding: 2px; color: inherit; background: transparent; text-align: left; text-decoration: underline; cursor: pointer; }
 .design-versions { padding: 8px; border: 1px solid var(--nc-border); border-radius: 6px; }
+.design-planning-summary { display: grid; gap: 7px; padding: 8px 10px; border: 1px solid var(--nc-border); border-radius: 6px; overflow: auto; }
+.design-planning-summary h3 { margin: 0; font-size: 13px; }
+.design-planning-table { width: 100%; border-collapse: collapse; font-size: 12px; white-space: nowrap; }
+.design-planning-table th, .design-planning-table td { padding: 5px 7px; border-bottom: 1px solid var(--nc-divider); text-align: right; }
+.design-planning-table th:first-child, .design-planning-table td:first-child { text-align: left; }
 @media (max-width: 1050px) {
   .engineering-workbench { grid-template-columns: 115px minmax(0, 1fr); position: relative; }
 }

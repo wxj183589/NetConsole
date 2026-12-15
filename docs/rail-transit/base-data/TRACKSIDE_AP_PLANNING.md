@@ -47,7 +47,7 @@ GET  /api/rail-transit/trackside-ap-business/plan/artifacts/{artifact_id}/downlo
 
 ## 上线统计
 
-实际上线数量复用现有 FIT-AP 在线状态，但 AP 规划维护中带有效 `station_id` 的逐站规划是唯一业务统计边界。基础 AP 资料中的完整 MAC 与稳定 `station_id` 是首选关联；没有任何基础 AP 资料命中时，允许使用“当前车站交换机 LLDP 完整邻居 MAC = FIT-AP 完整 MAC”的唯一精确证据进行只读运行态站点投影。只有投影结果的 `station_id` 同时存在于当前逐站规划中，AP 才能计入该站上线数量。站名、VLAN、AP 名称和邻居 IP 不得扩大统计范围；参考资料记录数本身不作为统计字段或上线率分母。
+实际上线数量复用现有 FIT-AP 在线状态。存在正式 AP 设计项目时，已发布设计点是业务规划边界，实际 FIT-AP 必须有显式正式关联；没有正式设计项目的历史局点才使用本页的 `ac_trackside_ap_plan(mode='unified')` 兼容规划。两套来源不得混合统计。基础 AP 资料中的完整 MAC 与稳定 `station_id` 是首选关联；没有任何基础 AP 资料命中时，允许使用“当前车站交换机 LLDP 完整邻居 MAC = FIT-AP 完整 MAC”的唯一精确证据进行只读运行态站点投影。只有投影结果的 `station_id` 同时存在于当前有效规划中，AP 才能计入该站上线数量。站名、VLAN、AP 名称和邻居 IP 不得扩大统计范围；参考资料记录数本身不作为统计字段或上线率分母。
 
 FIT-AP 运行态只把 AC 的 `R/M`、`R/B` 计为在线，其余明确状态计为离线；状态字段全部缺失时保留未知且不计入在线。轨旁业务明细对最新有效 Rx 使用系统光衰告警阈值：严格低于系统光衰告警阈值（默认 `-13.99 dBm`） 标记“光衰大”，等于该值仍为正常，空值、无效值或过期值为“光诊断未采集”或未知。型号去除首尾空格并忽略大小写后等于 `WA6522` 时，AP 光诊断固定为“不适用”，不读取交换机侧数值反推 AP 光衰，也不进入光衰异常数量、筛选或异常导出。
 
@@ -102,6 +102,6 @@ PVID 候选和核验只读取当前逐站规划的 `management_vlan`。完成 AP
 - `rail_ap_vlan_assignments`
 - `rail_ap_vlan_allocations`
 
-这些表只作为历史数据留存，不再由活动 UI 编辑，也不参与当前规划、上线概览、PVID 或共享范围查询。当前逐站事实只保存在 `ac_trackside_ap_plan(mode='unified')`；0 行就是明确的空规划，不会把旧 VLAN 组投影成“复活”的规划行。用户在新页面保存后只替换逐站记录，不覆盖或删除历史分组数据。
+这些表只作为历史数据留存，不再由活动 UI 编辑，也不参与当前规划、上线概览、PVID 或共享范围查询。无正式 AP 设计项目时，历史逐站事实保存在 `ac_trackside_ap_plan(mode='unified')`；存在正式设计项目时，已发布版本和设计点替代它成为正式规划来源，旧表只保留兼容 VLAN/备注。任一来源为空都不会把另一来源的数量静默叠加或复活。用户在新页面保存后只替换逐站记录，不覆盖或删除历史分组数据。
 
 数据库初始化会幂等确保 `station_id`、`sequence_no`、`subnet_mask` 和 `management_vlan` 字段以及有效 `station_id`、正序号的局部唯一索引，但不会在逐站规划与历史 VLAN 表之间复制数据。`ap_start_address`、`mask_length`、`subnet_mask`、`ap_gateway` 和 `ap_management_vlans` 等历史列不删除，但活动页面和当前 DTO 不再使用。序号为零或重复时按既有顺序确定性重排后再建索引。字段、索引和 schema version 写入位于同一初始化事务，失败整体回滚；验证只能使用临时数据库或真实数据库备份副本。

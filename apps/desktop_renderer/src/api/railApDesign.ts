@@ -340,6 +340,39 @@ export interface RailDesignProject {
   id: string
   name: string
   published_version_id: string | null
+  baseline_version_id?: string | null
+  baseline_status?: 'CURRENT' | 'INFERRED' | 'PENDING_CONFIRMATION'
+}
+
+export interface RailDesignPlanningSummaryItem {
+  station_id: string
+  station_uid: string
+  station_name: string
+  location_class: 'station' | 'auxiliary' | 'unassigned'
+  baseline_count: number
+  current_count: number
+  added_count: number
+  removed_count: number
+  moved_in_count: number
+  moved_out_count: number
+  associated_count: number
+  pending_count: number
+  review_required_count: number
+  management_vlans: string[]
+  remark: string
+  point_ids: string[]
+}
+
+export interface RailDesignPlanningSummary {
+  project_id: string
+  baseline_version_id: string | null
+  current_version_id: string | null
+  baseline_status: 'CURRENT' | 'INFERRED' | 'PENDING_CONFIRMATION'
+  baseline_total: number
+  current_total: number
+  associated_total: number
+  pending_total: number
+  items: RailDesignPlanningSummaryItem[]
 }
 
 export interface RailDesignVersion {
@@ -419,6 +452,12 @@ export function listRailDesignProjects(
 
 export function createRailDesignProject(siteId: string, name: string, preset: RailDesignPreset): Promise<RailDesignWorkspace> {
   return apiRequest(sitePath(root, siteId), { method: 'POST', body: JSON.stringify({ name, preset }) })
+}
+
+export function getRailDesignPlanningSummary(
+  siteId: string, projectId: string, signal?: AbortSignal,
+): Promise<RailDesignPlanningSummary> {
+  return apiRequest(sitePath(`${projectPath(projectId)}/planning-summary`, siteId), { signal })
 }
 
 export function getRailDesignProject(

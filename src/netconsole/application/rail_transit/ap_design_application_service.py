@@ -10,6 +10,7 @@ from netconsole.models.api.rail_ap_design import (
     DesignAssociationRequest,
     DesignData,
     DesignGenerateRequest,
+    DesignPlanningSummary,
     DesignProjectCreate,
     DesignProjects,
     DesignPublish,
@@ -83,6 +84,9 @@ class RailApDesignApplicationService:
 
     def list_projects(self, site_id: str, station_uid: str = "") -> DesignProjects:
         return DesignProjects(items=self._repository(site_id).list_projects(station_uid))
+
+    def planning_summary(self, site_id: str, project_id: str) -> DesignPlanningSummary:
+        return self._repository(site_id).planning_summary(project_id)
 
     def ingest_historical_workbook(
         self, site_id: str, name: str, content: bytes, *, identity: dict, nodes: list,

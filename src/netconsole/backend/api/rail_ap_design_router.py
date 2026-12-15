@@ -22,6 +22,7 @@ from netconsole.models.api.rail_ap_design import (
     DesignAssociationRequest,
     DesignEngineeringPreview,
     DesignGenerateRequest,
+    DesignPlanningSummary,
     DesignProjectCreate,
     DesignProjects,
     DesignPublish,
@@ -101,6 +102,11 @@ def list_projects(
 @router.post("/projects", response_model=DesignWorkspace, dependencies=_write)
 def create_project(request: Request, payload: DesignProjectCreate, site_id: SiteId):
     return _call(lambda: _service(request).create_project(site_id, payload))
+
+
+@router.get("/projects/{project_id}/planning-summary", response_model=DesignPlanningSummary)
+def planning_summary(request: Request, project_id: str, site_id: SiteId):
+    return _call(lambda: _service(request).planning_summary(site_id, project_id))
 
 
 @router.get("/projects/{project_id}", response_model=DesignWorkspace)

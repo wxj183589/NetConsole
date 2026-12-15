@@ -4,12 +4,17 @@
 
 `/rail-transit/base-data` 的页面草稿是站点、设备站点绑定、区间、轨旁 AP、逐站规划和车载 MR 的唯一编辑聚合。`TracksideApPlanningTab.vue` 是受控双态组件，只接收 `modelValue / stations / editing / readonly / saving`：`editing=false` 时只渲染文本与状态标签，`editing=true` 时才发出草稿、校验和“从设备管理生成站点”意图；它不加载基线、不维护锁、不保存、不轮询任务。
 
-站名、区间名和 VLAN 都是展示或业务属性，不能作为关系主键。活动关系使用：
+站名、区间名和 VLAN 都是展示或业务属性，不能作为关系主键。正式 AP 规划由版本化设计模型负责：项目的 `published_version_id` 指向当前正式版本，版本中的设计点是正式数量和工程归属的事实源，实际 FIT-AP 只能通过 `rail_ap_design_association` 显式关联。没有正式 AP 设计项目的历史局点才使用 `ac_trackside_ap_plan(mode='unified')` 兼容规划；它不能与正式设计点叠加统计。
+
+活动关系使用：
 
 - `devices.station_id -> __base_station__.station_id`
 - `ap_extension_points.station_id -> __base_station__.station_id`
 - `ap_extension_points.section_id -> __base_section__.section_id`
-- `ac_trackside_ap_plan.station_id -> __base_station__.station_id`
+- `rail_ap_design_project.published_version_id -> rail_ap_design_version.id`
+- `rail_ap_design_point.version_id/point_id -> rail_ap_design_project.id`
+- `rail_ap_design_association.point_id/version_id -> rail_ap_design_point`
+- `ac_trackside_ap_plan.station_id -> __base_station__.station_id`（无正式设计时的历史兼容关系）
 
 新站点 ID 从稳定 `node_uid` 生成；设备来源候选返回 `source_device_ids`。站点与区间子页可以创建站点并绑定设备；轨旁 AP 规划子页只能消费候选已匹配的正式 `station_id`，不能同时创建站点。站名修改只更新展示字段，不改变关系身份。
 
@@ -21,7 +26,9 @@
 | 正式站点/区间 | `ap_extension_points` 的基础记录 | `station_id`、`section_id` | 名称、顺序、里程等属性 |
 | FIT-AP 运行资源 | AC 采集表 | AP UUID、规范 MAC/Radio/BSSID | 在线状态、AC 名称、光功率 |
 | 轨旁 AP 扩展资料 | `ap_extension_points` 的 AP 记录 | 记录 ID、基础 MAC、`station_id`、`section_id` | FIT-AP/LLDP 运行字段只拼接展示 |
-| 逐站规划 | `ac_trackside_ap_plan(mode='unified')` | `station_id` | `station_name` 仅展示快照 |
+| 正式 AP 规划 | `rail_ap_design_project` 的已发布版本和设计点 | 项目 ID、版本 ID、设计点稳定 ID | 草稿、发布边界和关联历史 |
+| 实际 FIT-AP 关联 | `rail_ap_design_association` | 设计点 ID、实际 AP UUID | 活动、待复核、解除和替换状态 |
+| 历史兼容规划 | `ac_trackside_ap_plan(mode='unified')`（无正式设计时） | `station_id` | VLAN、备注和站名快照；旧 AP 数量不进入正式设计统计 |
 | LLDP | `device_lldp_neighbors` 及历史表 | `device_uuid`、接口、完整邻居 MAC | 只提供拓扑证据和站点建议 |
 | AP Identity | Identity 实体、alias 与索引状态 | Identity entity ID、完整 MAC alias | 聚合 AC 与扩展资料，不成为第二套 AP 主表 |
 | 轨旁 AP 业务 | 无独立事实表 | 上述稳定 ID 的只读组合 | 在线、规划、光衰和一致性状态 |
@@ -29,7 +36,9 @@
 ```mermaid
 flowchart LR
     D["设备 devices\ndevice_uuid / station_id"] --> S["正式站点\nstation_id"]
-    S --> P["逐站规划\nstation_id"]
+    S --> P["正式 AP 规划\n已发布版本 / 设计点"]
+    P --> V["实际关联\n设计点 / FIT-AP UUID"]
+    S --> LP["历史兼容规划\n无正式设计时"]
     S --> E["轨旁 AP 扩展\nstation_id / section_id"]
     A["AC / FIT-AP\nAP UUID / MAC / Radio / BSSID"] --> I["AP Identity\nentity_id / exact aliases"]
     E --> I

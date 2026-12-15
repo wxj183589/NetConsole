@@ -93,8 +93,11 @@ holdtime/TTL, descriptions, capabilities, PVID, MAU, and maximum frame size) to
 both LLDP tables. Initialization is idempotent and keeps all existing interface,
 optical, LLDP, and history rows.
 
-The 2026-07-30 additive migration makes
-`ac_trackside_ap_plan(mode='unified')` the current station-plan source of truth.
+The 2026-07-30 additive migration preserves
+`ac_trackside_ap_plan(mode='unified')` as a compatible legacy station-plan
+source for sites without a formal AP design project. For sites with a
+published `rail_ap_design_version`, that published version and its design
+points are the formal planning source of truth.
 It adds `station_id`, `sequence_no`, `subnet_mask`, and `management_vlan`,
 backfills the compatible legacy values, and creates partial unique indexes for
 non-empty station IDs and positive sequence numbers. If historical sequence
@@ -102,16 +105,20 @@ numbers are zero or duplicated, initialization deterministically renumbers the
 rows by their existing order before creating the index. The migration is
 idempotent and runs in the existing initialization transaction.
 
-The active station-plan contract now uses only `station_id`, sequence, station
-name, AP count, `management_vlan`, and remark. Historical address, mask,
-gateway, and multi-VLAN columns remain in the table for backward compatibility,
-but the active DTO, page, template, import preview, and validation ignore them.
+The legacy station-plan compatibility contract uses only `station_id`,
+sequence, station name, `management_vlan`, and remark when formal AP design is
+absent. Its historical AP count is not added to formal design totals.
+Historical address, mask, gateway, and multi-VLAN columns remain in the table
+for backward compatibility, but the active DTO, page, template, import
+preview, and validation ignore them.
 
 The 2026-08-01 additive migration establishes physical rail-base relations:
 
 - `devices.station_id` binds a source device to the formal station master;
 - `ap_extension_points.station_id/section_id` bind AP and auxiliary records;
-- existing `ac_trackside_ap_plan.station_id` is the only active planning relation.
+- existing `ac_trackside_ap_plan.station_id` remains a legacy fallback planning
+  relation; formal AP design points and explicit associations take precedence
+  when a published design exists.
 
 Initialization adds non-unique lookup indexes and deterministically fills blank
 IDs on formal `__base_station__` and `__base_section__` master rows. It does not
@@ -126,10 +133,10 @@ requires the dry-run hash and explicit confirmation. See
 `rail_ap_vlan_allocations` remain unchanged as historical retained data. The
 active read path never projects those rows into the station plan, and database
 initialization no longer generates them from current station rows. An empty
-`ac_trackside_ap_plan(mode='unified')` therefore remains empty. Saving the
-current page replaces only station-plan rows and does not delete or rewrite the
-historical group tables. Existing AP, location, device, MAC, and runtime IP rows
-are not rewritten. See [Trackside AP station planning](../rail-transit/base-data/TRACKSIDE_AP_PLANNING.md).
+the legacy `ac_trackside_ap_plan(mode='unified')` therefore remains empty.
+Saving the current legacy page replaces only station-plan rows and does not
+delete or rewrite the historical group tables. Existing AP, location, device,
+MAC, and runtime IP rows are not rewritten. See [Trackside AP station planning](../rail-transit/base-data/TRACKSIDE_AP_PLANNING.md).
 
 The 2026-07-31 additive migration adds the site-level AP Identity materialized
 index:
