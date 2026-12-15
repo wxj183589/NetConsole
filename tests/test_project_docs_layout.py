@@ -102,6 +102,7 @@ def _active_docs_markdown(docs_root: Path | None = None) -> list[Path]:
     excluded_roots = {
         (docs_root / "archive").resolve(),
         (docs_root / "investigations").resolve(),
+        (docs_root / "research").resolve(),
     }
     return [
         path
