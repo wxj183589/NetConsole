@@ -88,7 +88,10 @@ vi.mock('../../api/client', () => {
     },
   }
 })
-vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
+vi.mock('vue-router', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('vue-router')>()
+  return { ...actual, useRouter: () => ({ push: vi.fn() }) }
+})
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: api.downloadBackendResource }))
 vi.mock('../../components/ground-unattended/GroundPingChart.vue', async () => {
   const { defineComponent, h } = await import('vue')

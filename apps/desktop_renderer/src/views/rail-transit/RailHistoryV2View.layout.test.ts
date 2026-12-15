@@ -37,7 +37,7 @@ describe('history V2 compact workspace layout contract', () => {
     expect(source).toContain('livePoller.start()')
     expect(source).toContain('signal.aborted || !currentRequest.isCurrent()')
     expect(source).not.toContain('setInterval(() => { void pollLiveMetrics() }, 10_000)')
-    expect(source).toContain('stopLivePolling()\n  stopReplay()')
+    expect(source).toMatch(/stopLivePolling\(\)\s+stopReplay\(\)/)
   })
 
   it('invalidates in-flight work and clears page timers when the History view is disposed', () => {
