@@ -187,7 +187,9 @@ def isolated_test_environment(
             "NETCONSOLE_RUNTIME_MODE": "test",
             "NETCONSOLE_STORAGE_MODE": "persistent",
             "NETCONSOLE_DATA_ROOT": str(run_root / "session"),
-            "NETCONSOLE_TEST_TASK_ID": "local-gate",
+            # The gate owns its run root; pytest conftest creates a separate
+            # task-scoped root under the same test base.
+            "NETCONSOLE_TEST_TASK_ID": "local-gate-tests",
             "NETCONSOLE_TEST_RUN_ID": run_id,
         }
     )

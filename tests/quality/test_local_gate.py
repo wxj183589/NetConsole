@@ -205,7 +205,7 @@ def test_isolation_overrides_formal_root_and_cleans_only_owned_run(tmp_path: Pat
     ) as (run_root, environment):
         assert environment["NETCONSOLE_RUNTIME_MODE"] == "test"
         assert Path(environment["NETCONSOLE_DATA_ROOT"]).is_relative_to(run_root)
-        assert environment["NETCONSOLE_TEST_TASK_ID"] == "local-gate"
+        assert environment["NETCONSOLE_TEST_TASK_ID"] == "local-gate-tests"
         assert environment["NETCONSOLE_TEST_RUN_ID"] == "local-gate-unit"
         assert run_root == base / "_runs" / "local-gate" / "local-gate-unit"
         (run_root / "owned.txt").write_text("owned", encoding="utf-8")
