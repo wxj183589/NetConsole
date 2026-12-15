@@ -201,6 +201,7 @@ describe('SiteStoragePanel', () => {
       site(), site({ site_id: 'line-12', display_name: '十二号线', active: false }),
     ])
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
+    vi.spyOn(ElMessageBox, 'prompt').mockResolvedValue({ value: 'test-password' } as never)
     adapter.selectSiteExportDestination.mockResolvedValueOnce({ cancelled: false, path: 'C:\\exports\\bundle.zip' } as never)
     vi.mocked(api.exportLightweightBundle).mockResolvedValueOnce({ task_id: 'bundle-task', task_type: 'site_batch_lightweight_export' })
     const wrapper = mountPanel()
@@ -216,7 +217,7 @@ describe('SiteStoragePanel', () => {
       expect.stringContaining('WPS 连接配置需在目标环境重新配置'), expect.any(String), expect.any(Object),
     )
     expect(api.exportLightweightBundle).toHaveBeenCalledWith(
-      ['demo'], 'C:\\exports\\bundle.zip', expect.any(Object),
+      ['demo'], 'C:\\exports\\bundle.zip', expect.any(Object), 'test-password',
     )
     expect(adapter.openTaskWindow).toHaveBeenCalled()
   })
@@ -267,6 +268,7 @@ describe('SiteStoragePanel', () => {
       finishSaveAs = resolve
     }) as never)
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
+    vi.spyOn(ElMessageBox, 'prompt').mockResolvedValue({ value: 'test-password' } as never)
     const warning = vi.spyOn(ElMessage, 'warning')
     const wrapper = mountPanel()
     await flushPromises()
@@ -290,6 +292,7 @@ describe('SiteStoragePanel', () => {
     setActiveSiteContext({ site_id: 'demo', display_name: '演示局点', revision: 'rev-demo' })
     adapter.selectSiteExportDestination.mockResolvedValueOnce({ cancelled: true } as never)
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
+    vi.spyOn(ElMessageBox, 'prompt').mockResolvedValue({ value: 'test-password' } as never)
     const wrapper = mountPanel()
     await flushPromises()
 
@@ -424,6 +427,7 @@ describe('SiteStoragePanel', () => {
       create_snapshot: true,
       can_import: true,
       contains_credentials: false,
+      credentials_encrypted: false,
       encrypted: false,
       credential_reentry_count: 0,
     })
@@ -454,6 +458,7 @@ describe('SiteStoragePanel', () => {
       estimated_additional_bytes: 4096,
       can_import: true,
       contains_credentials: true,
+      credentials_encrypted: false,
       encrypted: false,
       credential_reentry_count: 0,
     })
@@ -486,6 +491,7 @@ describe('SiteStoragePanel', () => {
       estimated_additional_bytes: 4096,
       can_import: true,
       contains_credentials: true,
+      credentials_encrypted: false,
       encrypted: false,
       credential_reentry_count: 0,
     })
@@ -497,6 +503,26 @@ describe('SiteStoragePanel', () => {
 
     expect(api.inspectSitePackage).toHaveBeenCalledWith('C:\\packages\\lightweight.zip')
     expect(wrapper.text()).toContain('此旧版轻量包包含设备凭据')
+  })
+
+  it('describes password-protected credentials in the current engineering lightweight package', async () => {
+    adapter.selectSitePackage.mockResolvedValueOnce({ cancelled: false, path: 'C:\\packages\\engineering-lightweight.zip' } as never)
+    vi.mocked(api.inspectSitePackage).mockResolvedValue({
+      site_id: 'demo', site_uuid: 'site-1', site_name: '演示局点',
+      package_type: 'lightweight', package_profile: 'lightweight', package_id: 'package-engineering-lightweight',
+      base_revision: 1, file_count: 8, conflict_count: 0, conflicts: [], invalid_count: 0,
+      estimated_additional_bytes: 4096, can_import: true, contains_credentials: true,
+      credentials_encrypted: true, encrypted: false, credential_reentry_count: 0,
+      ap_design_engineering: { schema_version: 3, counts: { devices: 1, rail_ap_design_version: 1, rail_infra_node: 1, rail_ap_design_point_identity: 1, rail_ap_design_association: 1 } },
+    } as never)
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="import-site"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('AP 工程轻量包包含受包密码保护的设备凭据')
+    expect(wrapper.text()).not.toContain('工程包已排除设备凭据和 WPS 连接配置')
   })
 
   it('exposes one stable focus target and applies only a visual focus state', async () => {
@@ -832,7 +858,7 @@ describe('SiteStoragePanel', () => {
       site_id: 'line-6', site_uuid: 'site-6', site_name: '宁波地铁6号线',
       package_type: 'full_migration', package_id: 'package-6', base_revision: 1,
       file_count: 1, conflict_count: 0, conflicts: [], invalid_count: 0,
-      estimated_additional_bytes: 0, can_import: true, contains_credentials: true,
+      estimated_additional_bytes: 0, can_import: true, contains_credentials: true, credentials_encrypted: false,
       encrypted: false, credential_reentry_count: 0,
     })
     vi.mocked(api.importSite).mockResolvedValue({ task_id: 'import-6', task_type: 'site_import' })
@@ -901,7 +927,7 @@ describe('SiteStoragePanel', () => {
       site_id: 'line-6', site_uuid: 'site-6', site_name: '宁波地铁6号线',
       package_type: 'full_migration', package_id: 'package-6', base_revision: 1,
       file_count: 1, conflict_count: 0, conflicts: [], invalid_count: 0,
-      estimated_additional_bytes: 0, can_import: true, contains_credentials: true,
+      estimated_additional_bytes: 0, can_import: true, contains_credentials: true, credentials_encrypted: false,
       encrypted: false, credential_reentry_count: 0,
     })
     vi.mocked(api.importSite).mockResolvedValue({ task_id: 'import-6', task_type: 'site_import' })

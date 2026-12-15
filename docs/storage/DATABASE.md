@@ -210,7 +210,7 @@ At least one of SSH or Telnet must be enabled. SSH is enabled by default on port
 
 ## Device Credential State
 
-Device secrets continue to use the existing local `devices` table storage model. This release does not add DPAPI, a master key, encryption, or a second credential database.
+Device secrets continue to use the existing local `devices` table storage model. This release does not add DPAPI, a master key, encryption, or a second credential database for database-at-rest storage. The lightweight site package is a separate transport boundary: it places exported device secrets in a password-derived AES-GCM envelope and restores them only after package validation and password verification.
 
 `device_credential_states` stores only non-secret migration state keyed by `device_uuid + credential_field`: `available / missing / needs_reentry / key_file_missing`, source, safe error code and update time. A `sanitized_share`, field package, return package or legacy credential-free `.ncsite` clears `password`, SSH/Telnet passwords, SNMP community and tunnel passwords, then records `needs_reentry / imported_reference / CREDENTIAL_REENTRY_REQUIRED` for affected devices. Connection preflight refuses to create a task until the required local credentials are entered again. A v4 `full_migration` package is an unencrypted ordinary ZIP containing the complete database and therefore restores complete credentials without setting `needs_reentry`; it does not accept a migration password or contain `payload.enc`.
 

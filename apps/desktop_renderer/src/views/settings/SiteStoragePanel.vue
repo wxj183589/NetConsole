@@ -565,6 +565,13 @@ async function exportCurrent(command: SitePackageType | 'lightweight_with_histor
     if (packageType === 'full_migration') {
       ElMessage.warning('完整迁移包包含设备用户名和密码，且未加密，请仅保存到可信位置并妥善保管。')
     }
+    let credentialPassword = ''
+    if (packageType === 'lightweight') {
+      credentialPassword = await promptSecret('请输入用于跨 Windows 环境迁移设备凭据的包密码（至少 8 个字符）。密码不会写入任务记录或数据包清单。', '设置轻量包密码')
+      if (!credentialPassword) return
+      const confirmation = await promptSecret('请再次输入包密码以确认。', '确认轻量包密码')
+      if (!confirmation || confirmation !== credentialPassword) { ElMessage.error('两次输入的包密码不一致'); return }
+    }
     const date = new Date().toISOString().slice(0, 10).replaceAll('-', '')
     const displayName = context.displayName || activeRecord?.display_name || context.siteId
     const names: Record<SitePackageType, string> = {
@@ -588,8 +595,8 @@ async function exportCurrent(command: SitePackageType | 'lightweight_with_histor
     }
     const preferences = packageType === 'lightweight' ? await collectTableColumnPreferences() : {}
     const task = historicalPaths
-      ? await exportSite(context.siteId, selected.path, packageType, preferences, historicalPaths)
-      : await exportSite(context.siteId, selected.path, packageType, preferences)
+      ? await exportSite(context.siteId, selected.path, packageType, preferences, historicalPaths, credentialPassword)
+      : await exportSite(context.siteId, selected.path, packageType, preferences, undefined, credentialPassword)
     await openTask(task.task_id)
     ElMessage.success(`${packageTypeLabel(packageType)}导出任务已提交`)
   } catch (cause) {
@@ -679,7 +686,11 @@ async function exportSelectedLightweightBundle(): Promise<void> {
     if (selected.cancelled || !selected.path) return
     if (isSiteContextSwitching()) { ElMessage.warning(siteStorageText('site_storage.batch_export.context_changed', '局点已切换，请重新发起批量导出')); return }
     const preferences = await collectTableColumnPreferences()
-    const task = await exportLightweightBundle(siteIds, selected.path, preferences)
+    const credentialPassword = await promptSecret('请输入用于跨 Windows 环境迁移设备凭据的包密码（至少 8 个字符）。密码不会写入任务记录或数据包清单。', '设置批量轻量包密码')
+    if (!credentialPassword) return
+    const confirmation = await promptSecret('请再次输入包密码以确认。', '确认批量轻量包密码')
+    if (!confirmation || confirmation !== credentialPassword) { ElMessage.error('两次输入的包密码不一致'); return }
+    const task = await exportLightweightBundle(siteIds, selected.path, preferences, credentialPassword)
     await openTask(task.task_id)
     ElMessage.success(siteStorageText('site_storage.batch_export.submitted', '多局点轻量包导出任务已提交'))
   } catch (cause) {
@@ -758,6 +769,11 @@ async function executeImport(): Promise<void> {
       ...(selection.choice === 'manual' ? { manual_value: selection.manualValue } : {}),
     }
   })
+  let credentialPassword = ''
+  if (inspected.credentials_encrypted) {
+    credentialPassword = await promptSecret('请输入轻量包密码以恢复设备凭据。密码不会写入目标数据库以外的任务记录。', '输入轻量包密码')
+    if (!credentialPassword) return
+  }
   busy.value = true
   try {
     const task = await importSite({
@@ -766,6 +782,7 @@ async function executeImport(): Promise<void> {
       ...(importMode.value === 'replace' ? { replace_site_id: importTargetSiteId.value, display_name: importDisplayName.value.trim(),
         ...(engineeringPreviewToken ? { engineering_preview_token: engineeringPreviewToken } : {}) } : {}),
       ...(importMode.value === 'merge' ? { site_id: inspected.target_site_id || importTargetSiteId.value, raw_only: importRawOnly.value, conflict_resolutions: resolutions } : {}),
+      ...(credentialPassword ? { credential_password: credentialPassword } : {}),
     })
     importDialogVisible.value = false
     await openTask(task.task_id)
@@ -903,6 +920,16 @@ async function waitForTask(taskId: string): Promise<string> {
 async function prompt(message: string, title: string, inputValue = ''): Promise<string> {
   try { const result = await ElMessageBox.prompt(message, title, { inputValue, inputPattern: /.+/, inputErrorMessage: '不能为空', confirmButtonText: '确定', cancelButtonText: '取消' }); return result.value.trim() }
   catch { return '' }
+}
+
+async function promptSecret(message: string, title: string): Promise<string> {
+  try {
+    const result = await ElMessageBox.prompt(message, title, {
+      inputType: 'password', inputPattern: /.{8,}/, inputErrorMessage: '密码至少需要 8 个字符',
+      confirmButtonText: '确定', cancelButtonText: '取消',
+    })
+    return result.value.trim()
+  } catch { return '' }
 }
 
 function showError(cause: unknown, fallback: string): void { error.value = cause instanceof Error && cause.message ? cause.message : fallback; ElMessage.error(error.value) }
@@ -1170,6 +1197,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
         <el-alert v-if="importInspection.legacy_lightweight_credentials_excluded" title="旧版轻量包含有凭据，导入时会清除设备凭据。" type="warning" :closable="false" show-icon />
         <el-alert v-if="importInspection.lightweight_missing_domains?.length" title="旧版轻量包缺少完整的组织结构与 AP 布点设计数据。" type="warning" :closable="false" show-icon />
         <el-alert v-if="importInspection.package_type === 'full_migration' && importInspection.contains_credentials" title="完整迁移包包含设备用户名和密码，请妥善保管。" type="warning" :closable="false" show-icon />
+        <el-alert v-else-if="engineeringMerge && importInspection.contains_credentials && importInspection.credentials_encrypted" title="AP 工程轻量包包含受包密码保护的设备凭据，导入时输入密码后将恢复到目标局点。缺少实际设备的引用需待匹配。" type="info" :closable="false" show-icon />
         <el-alert v-else-if="engineeringMerge" title="工程包已排除设备凭据和 WPS 连接配置。缺少实际设备的引用需待匹配。" type="info" :closable="false" show-icon />
         <el-alert v-else-if="importInspection.package_type === 'lightweight' && importInspection.contains_credentials" title="此旧版轻量包包含设备凭据。" type="warning" :closable="false" show-icon />
         <el-alert v-else-if="importInspection.package_type === 'lightweight' && !importInspection.contains_credentials" title="轻量包已排除设备凭据和 WPS 连接配置。" type="info" :closable="false" show-icon />

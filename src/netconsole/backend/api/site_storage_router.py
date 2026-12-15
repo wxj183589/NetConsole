@@ -637,6 +637,11 @@ def export_site(
             "package_type": payload.package_type,
             "table_preferences": payload.table_preferences,
             "historical_workbook_paths": payload.historical_workbook_paths,
+            **(
+                {"_sensitive_bootstrap": {"package_password": payload.credential_password.get_secret_value()}}
+                if payload.credential_password is not None
+                else {}
+            ),
         },
     )
 
@@ -667,6 +672,11 @@ def export_lightweight_bundle(
         "site_ids": payload.site_ids,
         "destination_path": payload.destination_path,
         "table_preferences": payload.table_preferences,
+        **(
+            {"_sensitive_bootstrap": {"package_password": payload.credential_password.get_secret_value()}}
+            if payload.credential_password is not None
+            else {}
+        ),
     })
 
 
@@ -704,7 +714,12 @@ def import_site(request: Request, payload: SiteImportRequest) -> SiteTaskRespons
         )
     )
     _call(_sites(request).ensure_no_active_tasks_anywhere)
-    return _submit(request, "site_import", payload.model_dump())
+    params = payload.model_dump(exclude={"credential_password"})
+    if payload.credential_password is not None:
+        params["_sensitive_bootstrap"] = {
+            "package_password": payload.credential_password.get_secret_value()
+        }
+    return _submit(request, "site_import", params)
 
 
 @router.get(
@@ -774,6 +789,7 @@ def _submit(
 ) -> SiteTaskResponse:
     task_id = uuid.uuid4().hex
     job_params = dict(params)
+    sensitive_bootstrap = job_params.pop("_sensitive_bootstrap", None)
     if task_type == "site_export":
         # Freeze the requested site before the worker starts.  The worker must
         # resolve the stable ID through Registry, never the later active site.
@@ -826,6 +842,7 @@ def _submit(
                 "resource_conflict_message": "该局点已有数据清理任务正在执行",
             },
         ),
+        sensitive_bootstrap=sensitive_bootstrap if isinstance(sensitive_bootstrap, dict) else None,
     )
     return SiteTaskResponse(task_id=task_id, task_type=task_type)
 

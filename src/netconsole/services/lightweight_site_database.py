@@ -51,9 +51,10 @@ _ORGANIZATION = frozenset({
 # arbitrary new columns in the source schema never become transport fields.
 _PROJECTED_COLUMNS = {
     "devices": tuple("""
-        id device_uuid name system_name mac_address station station_id location group_id
-        device_vendor device_type project_phase work_scope_status work_scope_reason work_scope_updated_at
+        id device_uuid name system_name mac_address location group_id
+        device_vendor device_type work_scope_status work_scope_reason work_scope_updated_at
         work_scope_updated_by primary_address backup_address protocol port
+        username ssh_username telnet_username tunnel1_username tunnel2_username
         ssh_enabled ssh_port telnet_enabled telnet_port snmp_enabled snmp_v1_enabled snmp_v2c_enabled
         snmp_port snmp_timeout_ms snmp_retries https_port remark created_at updated_at
     """.split()),
@@ -86,7 +87,7 @@ _PROJECTED_COLUMNS = {
         id ac_device_uuid ap_uuid ap_name apid ap_ip ap_mac model serial_number serial_identity_key
         state state_raw state_display
         group_name online_time connection_ip connection_state connection_time
-        site_key site mileage location_note direction lldp_neighbor lldp_source lldp_confidence
+        site_key site lldp_neighbor lldp_source lldp_confidence
         lldp_collected_at lldp_local_interface lldp_local_interface_normalized lldp_neighbor_name
         lldp_neighbor_mac lldp_neighbor_mac_normalized lldp_neighbor_interface lldp_match_status
         optical_interface optical_interface_normalized optical_rx_power optical_tx_power

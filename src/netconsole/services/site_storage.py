@@ -25,17 +25,22 @@ from netconsole.core import app_logger
 from netconsole.core.build_metadata import current_build_metadata
 from netconsole.core.database import Database
 from netconsole.core.device_credential_store import (
+    DEVICE_SECRET_STORAGE_FIELDS,
     repair_device_credential_states,
     sanitize_device_credentials_for_package,
 )
 from netconsole.core.interprocess_lock import interprocess_file_lock
 from netconsole.core.paths import PathResolver
-from netconsole.services.lightweight_site_database import MIGRATION_SCHEMA_VERSION
+from netconsole.services.lightweight_site_database import (
+    MIGRATION_SCHEMA_VERSION,
+    _has_sensitive_json,
+)
 from netconsole.core.data_root_configuration import (
     describe_data_root_location,
     recommended_data_root,
 )
 from netconsole.core.runtime_environment import persistent_storage
+from netconsole.core.portable_credentials import decrypt_portable_data, encrypt_portable_data
 from netconsole.services.site_manager import DEFAULT_SITE, SiteManager
 from netconsole.services.terminal_settings import TERMINAL_DISPLAY_FIELDS
 from netconsole.core.version import APP_VERSION
@@ -192,16 +197,66 @@ _MAX_PACKAGE_BYTES = 20 * 1024 * 1024 * 1024
 _MAX_SINGLE_FILE_BYTES = 4 * 1024 * 1024 * 1024
 _LIGHTWEIGHT_COMPONENTS = (
     "device_management",
-    "ac_management",
-    "trackside_ap_business",
+    "device_archive",
     "rail_transit_base_data",
+    "organization",
+    "trackside_ap_business",
+    "ground_unattended",
 )
 _LIGHTWEIGHT_COMPONENT_PREFIXES = {
     "device_management": "device-management/",
-    "ac_management": "ac-management/",
-    "trackside_ap_business": "trackside-ap-business/",
+    "device_archive": "device-archive/",
     "rail_transit_base_data": "rail-transit-base-data/",
+    "organization": "organization/",
+    "trackside_ap_business": "trackside-ap-business/",
+    "ground_unattended": "ground-unattended/",
 }
+_LIGHTWEIGHT_COMPONENT_TABLES = {
+    "device_management": ("devices", "device_groups"),
+    "device_archive": (
+        "device_facts",
+        "device_interfaces",
+        "device_optical_modules",
+        "device_lldp_neighbors",
+    ),
+    "rail_transit_base_data": (
+        "rail_infra_project",
+        "rail_infra_node",
+        "rail_infra_node_name",
+        "rail_infra_node_layout",
+    ),
+    "organization": (
+        "rail_infra_node_project",
+        "rail_infra_device_project",
+        "rail_infra_device_link",
+        "rail_infra_device_section",
+        "rail_infra_ac_service",
+        "rail_infra_ap_assignment",
+    ),
+    "trackside_ap_business": (
+        "ac_fit_ap_resources",
+        "ac_fit_ap_optical",
+        "ap_extension_points",
+        "ap_optical_treatment",
+        "ap_optical_treatment_events",
+        "trackside_ap_optical_lifecycle",
+        "rail_ap_design_project",
+        "rail_ap_design_version",
+        "rail_ap_design_point_identity",
+        "rail_ap_design_point",
+        "rail_ap_design_association",
+    ),
+}
+_GROUND_CONFIG_TABLES = (
+    "ground_unattended_profiles",
+    "ground_unattended_heartbeat_config",
+    "ground_unattended_ac_basic_controls",
+    "ground_unattended_priority_trains",
+    "ground_unattended_train_inventory",
+    "ground_unattended_train_endpoints",
+    "ground_unattended_train_policies",
+)
+_LIGHTWEIGHT_CREDENTIALS_PATH = "security/device-credentials.enc"
 _LIGHTWEIGHT_FORBIDDEN_PARTS = {
     "logs",
     "history",
@@ -248,6 +303,268 @@ _LOCKS_GUARD = RLock()
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _lightweight_credential_entropy(package_id: str) -> bytes:
+    return f"netconsole-site-package:{package_id}:device-credentials:v1".encode(
+        "utf-8"
+    )
+
+
+def _stage_lightweight_credentials(
+    source_database: Path, root: Path, *, package_id: str, password: str
+) -> dict[str, object]:
+    """Store device secrets in a portable password-protected envelope."""
+
+    try:
+        with closing(sqlite3.connect(source_database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+            connection.row_factory = sqlite3.Row
+            columns = {
+                str(row[1]) for row in connection.execute("PRAGMA table_info(devices)")
+            }
+            selected = [
+                field for field in ("device_uuid", *DEVICE_SECRET_STORAGE_FIELDS)
+                if field in columns
+            ]
+            devices: list[dict[str, object]] = []
+            if "device_uuid" in selected:
+                quoted_fields = ", ".join(f'"{field}"' for field in selected)
+                for row in connection.execute(
+                    f"SELECT {quoted_fields} FROM devices"
+                ):
+                    values = {
+                        field: row[field]
+                        for field in selected
+                        if field != "device_uuid" and row[field] not in (None, "")
+                    }
+                    if values:
+                        devices.append({"device_uuid": str(row["device_uuid"]), **values})
+    except (OSError, sqlite3.Error) as exc:
+        raise SiteStorageError(
+            "SITE_EXPORT_CREDENTIALS_READ_FAILED", "设备凭据读取失败，轻量包未生成"
+        ) from exc
+
+    payload = json.dumps(
+        {"schema_version": 1, "devices": devices},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    try:
+        encrypted = encrypt_portable_data(
+            payload, password, _lightweight_credential_entropy(package_id)
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        raise SiteStorageError(
+            "SITE_EXPORT_CREDENTIAL_PASSWORD_INVALID",
+            str(exc) or "包密码无效，轻量包未生成",
+        ) from exc
+    destination = root / _LIGHTWEIGHT_CREDENTIALS_PATH
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(encrypted)
+    return {
+        "path": _LIGHTWEIGHT_CREDENTIALS_PATH,
+        "scheme": "password-aesgcm-scrypt-v1",
+        "device_count": len(devices),
+        "sha256": _sha256(destination),
+        "size_bytes": destination.stat().st_size,
+    }
+
+
+def _json_safe_value(value: object) -> object:
+    if isinstance(value, bytes):
+        return value.hex()
+    return value
+
+
+def _stage_ground_unattended_config(
+    source: Path, root: Path, *, site_id: str
+) -> dict[str, object]:
+    """Export only Ground configuration tables, never runs, history or raw."""
+
+    database = source / "files" / "rail_transit" / "ground_unattended" / "index.sqlite"
+    result: dict[str, object] = {
+        "schema_version": 1,
+        "site_id": site_id,
+        "status": "not_configured",
+        "tables": {},
+    }
+    if database.is_file():
+        try:
+            with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+                connection.row_factory = sqlite3.Row
+                tables: dict[str, list[dict[str, object]]] = {}
+                for table in _GROUND_CONFIG_TABLES:
+                    exists = connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (table,),
+                    ).fetchone()
+                    if not exists:
+                        continue
+                    rows = []
+                    for row in connection.execute(f'SELECT * FROM "{table}"'):
+                        values = {key: _json_safe_value(row[key]) for key in row.keys()}
+                        for key, value in list(values.items()):
+                            if key.endswith("_json") and value:
+                                try:
+                                    parsed = json.loads(str(value))
+                                except json.JSONDecodeError:
+                                    raise SiteStorageError(
+                                        "SITE_EXPORT_GROUND_CONFIG_INVALID",
+                                        "无人值守配置 JSON 无效",
+                                    )
+                                if _has_sensitive_json(parsed):
+                                    raise SiteStorageError(
+                                        "SITE_EXPORT_GROUND_CONFIG_INVALID",
+                                        "无人值守配置包含未允许的凭据字段",
+                                    )
+                        rows.append(values)
+                    tables[table] = rows
+                result.update(status="included", tables=tables)
+        except (OSError, sqlite3.Error) as exc:
+            raise SiteStorageError(
+                "SITE_EXPORT_GROUND_CONFIG_READ_FAILED", "无人值守配置读取失败"
+            ) from exc
+    destination = root / "ground-unattended" / "config.json"
+    _atomic_json(destination, result)
+    return {
+        "path": "ground-unattended/config.json",
+        "status": str(result["status"]),
+        "table_count": len(result["tables"]),
+        "record_count": sum(len(rows) for rows in result["tables"].values()),
+        "sha256": _sha256(destination),
+        "size_bytes": destination.stat().st_size,
+    }
+
+
+def _stage_lightweight_component_inventories(
+    root: Path, *, ground_config: dict[str, object]
+) -> dict[str, str]:
+    database = root / "site" / "db" / "devices.db"
+    paths: dict[str, str] = {}
+    with closing(sqlite3.connect(database)) as connection:
+        for component in _LIGHTWEIGHT_COMPONENTS:
+            relative = (
+                "ground-unattended/config.json"
+                if component == "ground_unattended"
+                else f"{_LIGHTWEIGHT_COMPONENT_PREFIXES[component]}component.json"
+            )
+            destination = root / relative
+            if component == "ground_unattended":
+                if not destination.is_file():
+                    _atomic_json(destination, ground_config)
+                paths[component] = relative
+                continue
+            else:
+                tables: dict[str, dict[str, object]] = {}
+                for table in _LIGHTWEIGHT_COMPONENT_TABLES[component]:
+                    exists = connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (table,),
+                    ).fetchone()
+                    if not exists:
+                        continue
+                    columns = [
+                        str(row[1])
+                        for row in connection.execute(f'PRAGMA table_info("{table}")')
+                    ]
+                    count = int(connection.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
+                    tables[table] = {"record_count": count, "columns": columns}
+                payload = {
+                    "schema_version": 1,
+                    "module": component,
+                    "status": "included",
+                    "source": "site/db/devices.db",
+                    "tables": tables,
+                }
+            _atomic_json(destination, payload)
+            paths[component] = relative
+    return paths
+
+
+def _restore_lightweight_credentials(
+    database: Path, envelope: Path, *, package_id: str, password: str
+) -> int:
+    try:
+        payload = decrypt_portable_data(
+            envelope.read_bytes(), password, _lightweight_credential_entropy(package_id)
+        )
+        value = json.loads(payload.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        raise SiteStorageError(
+            "SITE_IMPORT_CREDENTIALS_UNAVAILABLE", "包密码错误或设备凭据封装无法解封"
+        ) from exc
+    if not isinstance(value, dict) or value.get("schema_version") != 1 or not isinstance(value.get("devices"), list):
+        raise SiteStorageError("SITE_IMPORT_CREDENTIALS_INVALID", "轻量包设备凭据封装格式无效")
+    allowed = set(DEVICE_SECRET_STORAGE_FIELDS)
+    with sqlite3.connect(database) as connection:
+        columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(devices)")}
+        device_ids = {
+            str(row[0]) for row in connection.execute("SELECT device_uuid FROM devices")
+        }
+        restored = 0
+        seen: set[str] = set()
+        for item in value["devices"]:
+            if not isinstance(item, dict):
+                raise SiteStorageError("SITE_IMPORT_CREDENTIALS_INVALID", "设备凭据记录格式无效")
+            device_uuid = str(item.get("device_uuid") or "")
+            fields = set(item) - {"device_uuid"}
+            if not device_uuid or device_uuid in seen or not fields <= allowed or not fields <= columns:
+                raise SiteStorageError("SITE_IMPORT_CREDENTIALS_INVALID", "设备凭据记录身份或字段无效")
+            if device_uuid not in device_ids:
+                raise SiteStorageError("SITE_IMPORT_CREDENTIALS_INVALID", "设备凭据引用了不存在的设备")
+            for field in fields:
+                if item[field] is not None and not isinstance(item[field], str):
+                    raise SiteStorageError("SITE_IMPORT_CREDENTIALS_INVALID", "设备凭据字段类型无效")
+            assignments = ", ".join(f'"{field}"=?' for field in sorted(fields))
+            connection.execute(
+                f'UPDATE devices SET {assignments} WHERE device_uuid=?',
+                [item[field] for field in sorted(fields)] + [device_uuid],
+            )
+            seen.add(device_uuid)
+            restored += 1
+        return restored
+
+
+def _restore_ground_unattended_config(
+    root: Path, config_path: Path, *, site_id: str, device_ids: set[str]
+) -> None:
+    try:
+        payload = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SiteStorageError("SITE_IMPORT_GROUND_CONFIG_INVALID", "无人值守配置文件无效") from exc
+    if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+        raise SiteStorageError("SITE_IMPORT_GROUND_CONFIG_INVALID", "无人值守配置版本无效")
+    if payload.get("status") != "included":
+        return
+    tables = payload.get("tables")
+    if not isinstance(tables, dict) or set(tables) - set(_GROUND_CONFIG_TABLES):
+        raise SiteStorageError("SITE_IMPORT_GROUND_CONFIG_INVALID", "无人值守配置包含未允许的数据表")
+    database = root / "files" / "rail_transit" / "ground_unattended" / "index.sqlite"
+    from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
+
+    GroundUnattendedRepository(database, site_id=site_id)
+    with sqlite3.connect(database) as connection:
+        for table, rows in tables.items():
+            if not isinstance(rows, list):
+                raise SiteStorageError("SITE_IMPORT_GROUND_CONFIG_INVALID", "无人值守配置记录格式无效")
+            columns = {
+                str(row[1]) for row in connection.execute(f'PRAGMA table_info("{table}")')
+            }
+            for item in rows:
+                if not isinstance(item, dict) or not set(item) <= columns:
+                    raise SiteStorageError("SITE_IMPORT_GROUND_CONFIG_INVALID", "无人值守配置字段无效")
+                if table == "ground_unattended_ac_basic_controls" and str(item.get("device_uuid") or "") not in device_ids:
+                    raise SiteStorageError("SITE_IMPORT_GROUND_CONFIG_INVALID", "无人值守配置引用了不存在的设备")
+                values = dict(item)
+                if "site_id" in columns:
+                    values["site_id"] = site_id
+                fields = sorted(values)
+                quoted = ", ".join(f'"{field}"' for field in fields)
+                placeholders = ", ".join("?" for _ in fields)
+                connection.execute(
+                    f'INSERT OR REPLACE INTO "{table}" ({quoted}) VALUES ({placeholders})',
+                    [values[field] for field in fields],
+                )
 
 
 def _lightweight_should_cancel(
@@ -1905,6 +2222,7 @@ class SitePackageService:
         destination: Path,
         *,
         package_type: str = FULL_MIGRATION,
+        credential_password: str = "",
         table_preferences: dict[str, object] | None = None,
         historical_workbooks: tuple[Path, ...] = (),
         check_cancel: Callable[[], None] | None = None,
@@ -1934,6 +2252,7 @@ class SitePackageService:
                 destination,
                 table_preferences=table_preferences,
                 historical_workbooks=historical_workbooks,
+                credential_password=credential_password,
                 check_cancel=check_cancel,
                 progress=progress,
             )
@@ -2145,6 +2464,7 @@ class SitePackageService:
         destination: Path,
         *,
         table_preferences: dict[str, object] | None = None,
+        credential_password: str = "",
         check_cancel: Callable[[], None] | None = None,
         progress: Callable[[str, int, int, str], None] | None = None,
     ) -> dict[str, object]:
@@ -2153,6 +2473,11 @@ class SitePackageService:
         if not selected or len(selected) > 100 or len(selected) != len(site_ids):
             raise SiteStorageError("SITE_EXPORT_SCOPE_INVALID", "请选择 1 至 100 个不重复局点")
         selected = [validate_site_id(site_id) for site_id in selected]
+        if len(str(credential_password or "")) < 8:
+            raise SiteStorageError(
+                "SITE_EXPORT_CREDENTIAL_PASSWORD_INVALID",
+                "AP 工程轻量包密码至少需要 8 个字符",
+            )
         site_records = {site_id: self.sites.registry.get(site_id) for site_id in selected}
         preferences = _portable_table_preferences(table_preferences)
         build = current_build_metadata(self.paths.app_root)
@@ -2180,6 +2505,7 @@ class SitePackageService:
                             site_id,
                             original_package,
                             package_type=LIGHTWEIGHT,
+                            credential_password=credential_password,
                             table_preferences=preferences,
                             check_cancel=check_cancel,
                         )
@@ -2239,6 +2565,7 @@ class SitePackageService:
         *,
         table_preferences: dict[str, object] | None,
         historical_workbooks: tuple[Path, ...],
+        credential_password: str,
         check_cancel: Callable[[], None] | None,
         progress: Callable[[str, int, int, str], None] | None,
     ) -> dict[str, object]:
@@ -2248,6 +2575,11 @@ class SitePackageService:
         if progress:
             progress("SOURCE_DB_OPEN", 0, 4, "正在打开当前局点数据库")
         _validate_export_source_database(source_db)
+        if len(str(credential_password or "")) < 8:
+            raise SiteStorageError(
+                "SITE_EXPORT_CREDENTIAL_PASSWORD_INVALID",
+                "AP 工程轻量包密码至少需要 8 个字符",
+            )
         metadata = self.sites.manager.load_site_metadata(site.root_path.name)
         identity = {
             "site_uuid": metadata.get("site_uuid") or f"site-{uuid.uuid5(uuid.NAMESPACE_URL, 'netconsole:legacy-site:' + site.site_id)}",
@@ -2276,6 +2608,7 @@ class SitePackageService:
                 prefix="netconsole-lightweight-export-", dir=self.paths.temp_dir
             ) as temp:
                 root = Path(temp) / "package"
+                package_id = str(uuid.uuid4())
                 from netconsole.services.lightweight_site_database import build_site_migration_database
 
                 site_root = root / "site"
@@ -2302,6 +2635,20 @@ class SitePackageService:
                 )
                 if terminal_profile := _stage_lightweight_terminal_profile(self.paths, root):
                     portable_files.append(terminal_profile)
+                credential_envelope = _stage_lightweight_credentials(
+                    source_db, root, package_id=package_id, password=credential_password
+                )
+                _stage_ground_unattended_config(
+                    site.root_path, root, site_id=site.site_id
+                )
+                ground_config = json.loads(
+                    (root / "ground-unattended" / "config.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                component_paths = _stage_lightweight_component_inventories(
+                    root, ground_config=ground_config
+                )
                 manifest_files = {
                     item.relative_to(root).as_posix(): _sha256(item)
                     for item in root.rglob("*")
@@ -2311,17 +2658,17 @@ class SitePackageService:
                 manifest = {
                     "format": PACKAGE_FORMAT,
                     "format_version": PACKAGE_FORMAT_VERSION,
-                    "package_id": str(uuid.uuid4()),
+                    "package_id": package_id,
                     "package_type": LIGHTWEIGHT,
                     "ap_design_engineering": engineering,
                     "trackside_snapshot": snapshot,
                     "portable_files": portable_files,
                     "historical_workbooks_schema": 1,
                     "manifest_integrity": "sha256-sidecar-v1",
-                    "included_domains": ["device_archive", "table_preferences", "rail_base", "organization", "ap_design", "trackside_projection"],
-                    "excluded_domains": ["raw_collection", "task_history", "config_backup_history", "runtime_cache", "credentials", "wps"],
+                    "included_domains": list(_LIGHTWEIGHT_COMPONENTS),
+                    "excluded_domains": ["raw_collection", "task_history", "config_backup_history", "runtime_cache", "wps"],
                     "integrity_status": "verified",
-                    "security_scan": {"policy": "projection-allowlist-v1", "credential_columns_excluded": True, "wps_excluded": True},
+                    "security_scan": {"policy": "projection-allowlist-v2", "credential_columns_excluded": True, "credential_envelope_encrypted": True, "wps_excluded": True},
                     "package_profile": package_profile_for_type(LIGHTWEIGHT),
                     "app_version": APP_VERSION.removeprefix("v"),
                     "build_commit": build.get("backend_commit") or build.get("git_commit_full") or "unknown",
@@ -2338,13 +2685,19 @@ class SitePackageService:
                     "databases": ["site/db/devices.db"],
                     "artifacts": [],
                     "required_files": list(_LIGHTWEIGHT_REQUIRED_FILES),
-                    "components": {},
-                    "component_paths": {},
+                    "components": {
+                        component: {"path": path}
+                        for component, path in component_paths.items()
+                    },
+                    "component_paths": component_paths,
                     "table_preferences_path": _LIGHTWEIGHT_TABLE_PREFERENCES,
                     "checksums": manifest_files,
-                    "contains_credentials": False,
-                    "contains_sensitive_credentials": False,
-                    "device_passwords_included": False,
+                    "contains_credentials": True,
+                    "contains_sensitive_credentials": True,
+                    "device_passwords_included": True,
+                    "credentials_encrypted": True,
+                    "credential_envelope": credential_envelope,
+                    "credential_reentry_count": 0,
                     "encrypted": False,
                 }
                 _atomic_json(root / "manifest.json", manifest)
@@ -2372,8 +2725,9 @@ class SitePackageService:
                 "site_uuid": identity["site_uuid"],
                 "base_revision": identity["revision"],
                 "size_bytes": destination.stat().st_size,
-                "contains_credentials": False,
-                "device_passwords_included": False,
+                "contains_credentials": True,
+                "device_passwords_included": True,
+                "credentials_encrypted": True,
                 "encrypted": False,
             }
         finally:
@@ -2498,7 +2852,7 @@ class SitePackageService:
                     and manifest.get("encrypted") is False
                     and manifest.get("contains_credentials") is True
                 )
-                plain_lightweight = (
+                secure_lightweight = (
                     package_type == LIGHTWEIGHT
                     and version == PACKAGE_FORMAT_VERSION
                     and manifest.get("package_profile")
@@ -2506,6 +2860,10 @@ class SitePackageService:
                     and manifest.get("encrypted") is False
                     and manifest.get("contains_credentials") is True
                     and manifest.get("device_passwords_included") is True
+                    and manifest.get("credentials_encrypted") is True
+                    and isinstance(manifest.get("credential_envelope"), dict)
+                    and manifest["credential_envelope"].get("path") == _LIGHTWEIGHT_CREDENTIALS_PATH
+                    and manifest["credential_envelope"].get("scheme") == "password-aesgcm-scrypt-v1"
                 )
                 engineering = manifest.get("ap_design_engineering")
                 engineering_lightweight = (
@@ -2516,6 +2874,7 @@ class SitePackageService:
                     and manifest.get("device_passwords_included") is False
                     and isinstance(engineering, dict) and engineering.get("schema_version") in (2, MIGRATION_SCHEMA_VERSION)
                 )
+                engineering_package = engineering_lightweight or secure_lightweight
                 if (
                     version == PACKAGE_FORMAT_VERSION
                     and package_type == FULL_MIGRATION
@@ -2525,12 +2884,12 @@ class SitePackageService:
                         "SITE_IMPORT_INVALID_PACKAGE",
                         "v4 完整迁移包必须原样包含凭据且不得加密",
                     )
-                if package_type == LIGHTWEIGHT and not (plain_lightweight or engineering_lightweight):
+                if package_type == LIGHTWEIGHT and not (secure_lightweight or engineering_lightweight):
                     raise SiteStorageError(
                         "SITE_IMPORT_INVALID_PACKAGE",
                         "不支持的轻量迁移包结构、版本或凭据声明",
                     )
-                if not plain_full and not plain_lightweight:
+                if not plain_full and not secure_lightweight:
                     if manifest.get("contains_credentials") is not False:
                         raise SiteStorageError(
                             "SITE_IMPORT_INVALID_PACKAGE",
@@ -2569,16 +2928,16 @@ class SitePackageService:
                         raise SiteStorageError(
                             "SITE_IMPORT_CHECKSUM_FAILED", "局点包完整性校验失败"
                         )
-                if engineering_lightweight and _TERMINAL_PROFILE in checksums:
+                if engineering_package and _TERMINAL_PROFILE in checksums:
                     _validate_lightweight_terminal_profile(archive)
-                for record in manifest.get("portable_files", []) if engineering_lightweight else ():
+                for record in manifest.get("portable_files", []) if engineering_package else ():
                     if record["status"] == "included" and record["kind"] in {"trackside_workbook", "historical_workbook"}:
                         try:
                             with archive.open(record["path"]) as stream:
                                 _check_xlsx_archive(stream)
                         except (OSError, KeyError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
                             raise SiteStorageError("SITE_IMPORT_INVALID_PACKAGE", "轻量包内的 Excel 工作簿格式无效") from exc
-                if engineering_lightweight and engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION:
+                if engineering_package and engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION:
                     from netconsole.services.lightweight_site_database import validate_migration_database
 
                     self.paths.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -2625,10 +2984,12 @@ class SitePackageService:
                         or package_profile_for_type(package_type)
                     ),
                     "file_count": int(payload_summary["file_count"]),
-                    "contains_credentials": bool(plain_full or plain_lightweight),
-                    "legacy_lightweight_credentials_excluded": plain_lightweight,
+                    "contains_credentials": bool(plain_full or secure_lightweight),
+                    "credentials_encrypted": bool(secure_lightweight),
+                    "credential_envelope": manifest.get("credential_envelope"),
+                    "legacy_lightweight_credentials_excluded": engineering_lightweight,
                     "lightweight_missing_domains": (
-                        ["organization", "ap_design"] if plain_lightweight and not engineering else []
+                        ["organization", "ap_design"] if engineering_lightweight and not engineering else []
                     ),
                     "encrypted": False,
                     "credential_reentry_count": max(
@@ -2645,9 +3006,14 @@ class SitePackageService:
                     "trackside_snapshot": manifest.get("trackside_snapshot"),
                     "portable_files": manifest.get("portable_files", []),
                 }
-                if (plain_lightweight or engineering_lightweight) and "ap_design_engineering" in manifest:
+                if (secure_lightweight or engineering_lightweight) and "ap_design_engineering" in manifest:
                     engineering = manifest["ap_design_engineering"]
-                    if not isinstance(engineering, dict) or engineering.get("schema_version") not in ((2, MIGRATION_SCHEMA_VERSION) if engineering_lightweight else (1,)):
+                    accepted_engineering_versions = (
+                        (2, MIGRATION_SCHEMA_VERSION)
+                        if engineering_lightweight
+                        else (MIGRATION_SCHEMA_VERSION,)
+                    )
+                    if not isinstance(engineering, dict) or engineering.get("schema_version") not in accepted_engineering_versions:
                         raise SiteStorageError("SITE_IMPORT_UNSUPPORTED", "不支持的 AP 工程轻量包版本")
                     public["ap_design_engineering"] = engineering
                     if target_site_id:
@@ -2657,32 +3023,47 @@ class SitePackageService:
                             reason = ""
                             if metadata.get("site_uuid") != public["site_uuid"]:
                                 reason = "目标局点稳定 ID 与迁移包不一致"
-                            elif engineering_lightweight:
-                                from netconsole.services.lightweight_site_database import merge_engineering
+                            elif engineering_package:
+                                already_applied = (
+                                    secure_lightweight
+                                    and metadata.get("last_lightweight_package_id") == public["package_id"]
+                                )
+                                if already_applied:
+                                    public["engineering_merge"] = {
+                                        "inserts": 0,
+                                        "updates": 0,
+                                        "conflicts": [],
+                                        "unmatched_ap_refs": [],
+                                        "publications": [],
+                                        "new_files": 0,
+                                        "preview_token": "already-applied",
+                                    }
+                                else:
+                                    from netconsole.services.lightweight_site_database import merge_engineering
 
-                                try:
-                                    new_files = _check_existing_lightweight_business_files(target, manifest)
-                                except SiteStorageError as exc:
-                                    public.update(can_import=False, conflict_count=1, engineering_conflict_reason=str(exc))
-                                    return public
-                                with tempfile.TemporaryDirectory(prefix="engineering-preview-", dir=self.paths.temp_dir) as temporary:
-                                    incoming = Path(temporary) / "engineering.db"
-                                    with archive.open("site/db/devices.db") as src, incoming.open("wb") as dst:
-                                        shutil.copyfileobj(src, dst)
-                                    preview = merge_engineering(
-                                        incoming, target / "db" / "devices.db", apply=False,
-                                        package_id=str(public["package_id"]),
-                                        migration=engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION,
-                                    )
-                                if manifest.get("portable_files"):
-                                    preview["database_preview_token"] = preview["preview_token"]
-                                    preview["preview_token"] = _lightweight_file_preview_token(
-                                        preview["preview_token"], manifest, new_files,
-                                    )
-                                public.update(engineering_merge={**preview, "new_files": len(new_files)},
-                                              conflict_count=len(preview["conflicts"]))
-                                if preview["conflicts"]:
-                                    reason = str(preview["conflicts"][0])
+                                    try:
+                                        new_files = _check_existing_lightweight_business_files(target, manifest)
+                                    except SiteStorageError as exc:
+                                        public.update(can_import=False, conflict_count=1, engineering_conflict_reason=str(exc))
+                                        return public
+                                    with tempfile.TemporaryDirectory(prefix="engineering-preview-", dir=self.paths.temp_dir) as temporary:
+                                        incoming = Path(temporary) / "engineering.db"
+                                        with archive.open("site/db/devices.db") as src, incoming.open("wb") as dst:
+                                            shutil.copyfileobj(src, dst)
+                                        preview = merge_engineering(
+                                            incoming, target / "db" / "devices.db", apply=False,
+                                            package_id=str(public["package_id"]),
+                                            migration=engineering.get("schema_version") == MIGRATION_SCHEMA_VERSION,
+                                        )
+                                    if manifest.get("portable_files"):
+                                        preview["database_preview_token"] = preview["preview_token"]
+                                        preview["preview_token"] = _lightweight_file_preview_token(
+                                            preview["preview_token"], manifest, new_files,
+                                        )
+                                    public.update(engineering_merge={**preview, "new_files": len(new_files)},
+                                                  conflict_count=len(preview["conflicts"]))
+                                    if preview["conflicts"]:
+                                        reason = str(preview["conflicts"][0])
                             elif metadata.get("last_lightweight_package_id") != public["package_id"]:
                                 reason = "目标局点已有资料，需核对不同迁移包的工程关系"
                             if reason:
@@ -2745,7 +3126,11 @@ class SitePackageService:
                     "SITE_IMPORT_INVALID_PACKAGE",
                     "轻量包包含禁止的日志、历史或运行时数据",
                 )
-            if name not in optional_payload and not name.startswith(allowed_prefixes):
+            if (
+                name not in optional_payload
+                and name != _LIGHTWEIGHT_CREDENTIALS_PATH
+                and not name.startswith(allowed_prefixes)
+            ):
                 raise SiteStorageError(
                     "SITE_IMPORT_INVALID_PACKAGE", "轻量包包含未声明的文件"
                 )
@@ -2787,10 +3172,56 @@ class SitePackageService:
                 raise SiteStorageError(
                     "SITE_IMPORT_INVALID_PACKAGE", "轻量包业务模块文件缺失"
                 )
+            try:
+                inventory = json.loads(archive.read(path))
+            except (KeyError, json.JSONDecodeError) as exc:
+                raise SiteStorageError(
+                    "SITE_IMPORT_INVALID_PACKAGE", "轻量包业务模块清单无效"
+                ) from exc
+            if component == "ground_unattended":
+                valid_inventory = (
+                    isinstance(inventory, dict)
+                    and inventory.get("schema_version") == 1
+                    and inventory.get("status") in {"included", "not_configured"}
+                    and isinstance(inventory.get("tables"), dict)
+                    and not set(inventory["tables"]) - set(_GROUND_CONFIG_TABLES)
+                )
+            else:
+                valid_inventory = (
+                    isinstance(inventory, dict)
+                    and inventory.get("schema_version") == 1
+                    and inventory.get("module") == component
+                    and inventory.get("status") == "included"
+                    and isinstance(inventory.get("tables"), dict)
+                )
+            if not valid_inventory:
+                raise SiteStorageError(
+                    "SITE_IMPORT_INVALID_PACKAGE", "轻量包业务模块清单与声明不一致"
+                )
+
+        if not engineering_only:
+            envelope = manifest.get("credential_envelope")
+            if (
+                not isinstance(envelope, dict)
+                or envelope.get("path") != _LIGHTWEIGHT_CREDENTIALS_PATH
+                or envelope.get("scheme") != "password-aesgcm-scrypt-v1"
+                or not isinstance(envelope.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", envelope["sha256"])
+                or not isinstance(envelope.get("size_bytes"), int)
+                or envelope["size_bytes"] <= 0
+                or _LIGHTWEIGHT_CREDENTIALS_PATH not in payload_names
+                or envelope["sha256"] != checksums.get(_LIGHTWEIGHT_CREDENTIALS_PATH)
+                or envelope["size_bytes"] != archive.getinfo(_LIGHTWEIGHT_CREDENTIALS_PATH).file_size
+            ):
+                raise SiteStorageError(
+                    "SITE_IMPORT_INVALID_PACKAGE", "轻量包缺少有效的设备凭据安全封装"
+                )
 
         expected_payload_names = set(_LIGHTWEIGHT_REQUIRED_FILES) | {
             str(path) for path in component_paths.values()
         }
+        if not engineering_only:
+            expected_payload_names.add(_LIGHTWEIGHT_CREDENTIALS_PATH)
         if _LIGHTWEIGHT_TABLE_PREFERENCES in payload_names:
             expected_payload_names.add(_LIGHTWEIGHT_TABLE_PREFERENCES)
         expected_payload_names.update(_validated_lightweight_business_paths(manifest, checksums))
@@ -2911,6 +3342,7 @@ class SitePackageService:
         site_id: str | None = None,
         display_name: str | None = None,
         replace_site_id: str | None = None,
+        credential_password: str = "",
         raw_only: bool = False,
         conflict_resolutions: list[dict[str, object]] | None = None,
         authorization_token: str = "",
@@ -2964,7 +3396,23 @@ class SitePackageService:
             if replacement is not None
             else self.paths.sites_dir / wanted_id
         )
-        if not (site_id or replace_site_id) and target.exists() and info.get("ap_design_engineering"):
+        if target.exists() and info.get("credentials_encrypted"):
+            metadata = self.sites.manager.load_site_metadata(target.name)
+            if metadata.get("last_lightweight_package_id") == manifest["package_id"]:
+                return self._site_import_result(
+                    wanted_id,
+                    name,
+                    package_type,
+                    False,
+                    0,
+                    table_preferences=table_preferences,
+                )
+        if (
+            not (site_id or replace_site_id)
+            and target.exists()
+            and info.get("ap_design_engineering")
+            and not info.get("credentials_encrypted")
+        ):
             confirmed_manifest: dict[str, object] = {}
             info = self.inspect_package(package, target_site_id=wanted_id, _verified_lightweight_manifest=confirmed_manifest)
             if confirmed_manifest != verified_lightweight_manifest:
@@ -3063,9 +3511,27 @@ class SitePackageService:
                     _remove_temporary_directory(staging)
                     return self._site_import_result(wanted_id, name, package_type, False, 0, table_preferences=table_preferences)
                 if imported_database.is_file():
+                    if package_type == LIGHTWEIGHT and bool(info.get("credentials_encrypted")):
+                        if len(str(credential_password or "")) < 8:
+                            raise SiteStorageError(
+                                "SITE_IMPORT_CREDENTIAL_PASSWORD_REQUIRED",
+                                "请输入 AP 工程轻量包密码",
+                            )
+                        _restore_lightweight_credentials(
+                            imported_database,
+                            staging / _LIGHTWEIGHT_CREDENTIALS_PATH,
+                            package_id=str(manifest["package_id"]),
+                            password=credential_password,
+                        )
                     connection = sqlite3.connect(imported_database)
                     try:
-                        if package_type == FULL_MIGRATION and bool(info.get("contains_credentials")):
+                        if (
+                            package_type == FULL_MIGRATION
+                            and bool(info.get("contains_credentials"))
+                        ) or (
+                            package_type == LIGHTWEIGHT
+                            and bool(info.get("credentials_encrypted"))
+                        ):
                             repair_device_credential_states(connection)
                         else:
                             if info.get("legacy_lightweight_credentials_excluded"):
@@ -3100,6 +3566,25 @@ class SitePackageService:
                     ApIdentityQueryService(Database(imported_database)).rebuild_index(
                         "site_package_import_staging"
                     )
+                    if package_type == LIGHTWEIGHT and bool(info.get("credentials_encrypted")):
+                        with sqlite3.connect(imported_database) as connection:
+                            device_ids = {
+                                str(row[0])
+                                for row in connection.execute(
+                                    "SELECT device_uuid FROM devices"
+                                )
+                            }
+                        ground_path = (
+                            manifest.get("component_paths", {})
+                            .get("ground_unattended")
+                        )
+                        if isinstance(ground_path, str):
+                            _restore_ground_unattended_config(
+                                imported_root,
+                                staging / ground_path,
+                                site_id=wanted_id,
+                                device_ids=device_ids,
+                            )
                     # Legacy repository context managers finish transactions but
                     # can leave unreachable SQLite handles in a reference cycle.
                     # Release them before Windows atomically publishes staging.
@@ -4182,7 +4667,13 @@ def _extract_verified_lightweight_payload(
     try:
         with zipfile.ZipFile(package) as archive:
             business_files = _validated_lightweight_business_paths(manifest, manifest["checksums"])
-            for name in (*_LIGHTWEIGHT_REQUIRED_FILES, *sorted(business_files)):
+            component_paths = manifest.get("component_paths") or {}
+            extra_files = {
+                str(path) for path in component_paths.values()
+            }
+            if manifest.get("credentials_encrypted") is True:
+                extra_files.add(_LIGHTWEIGHT_CREDENTIALS_PATH)
+            for name in (*_LIGHTWEIGHT_REQUIRED_FILES, *sorted(extra_files), *sorted(business_files)):
                 member = archive.getinfo(name)
                 if member.file_size > _MAX_SINGLE_FILE_BYTES:
                     raise ValueError("package member too large")

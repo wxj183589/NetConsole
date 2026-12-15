@@ -39,7 +39,7 @@ databases / artifacts / checksums
 
 新生成的 `full_migration` 与 `sanitized_share` v4 包还携带可选扩展 `site_scope / relation_summary`；`field_collection`、`collection_return` 继续使用各自的同步 manifest 合同。
 
-`full_migration` 还明确记录 `encrypted=false`。包中不包含加密参数、`payload.enc`、迁移密码或凭据冲突策略。当前轻量包额外记录 `required_files`、四个业务 `component_paths` 和 `checksums.json`，用于确认可恢复核心与业务导出清单没有被删改。
+`full_migration` 还明确记录 `encrypted=false`。包中不包含加密参数、`payload.enc`、迁移密码或凭据冲突策略。当前轻量包额外记录 `required_files`、六个业务 `component_paths`、凭据封装声明和 `checksums.json`，用于确认可恢复核心与业务导出清单没有被删改。
 
 `site_id` 是 Registry 的稳定内部标识；`site_uuid` 是跨电脑判断“是否同一局点”的不可变标识。显示名称可修改，不能参与匹配。新局点会创建 `site_uuid`；Legacy 局点必须先完成只读审计，才允许建立同步标识和导出现场/回传包。
 
@@ -53,7 +53,7 @@ databases / artifacts / checksums
 
 完整迁移包保留设备用户名、SSH/Telnet 密码、SNMP community 和隧道凭据。WPS Token 只以 `wps_sync.sqlite` 中原有的 Windows DPAPI 密文迁移，导出过程不得解密、重加密为包内明文或复制到 manifest；跨 Windows 用户/电脑后 DPAPI 无法解密时不得把该密文视为有效凭据，必须在目标机重新配置。导入新局点或替换已有局点都直接使用包内设备数据库及其凭据，不提供 `credential_policy`，也不会因来源电脑不同设置 `needs_reentry`。它不要求或接收迁移密码，也不生成加密载荷；导出页和导入预检会明确警告“完整迁移包包含设备用户名和密码”。该包不提供机密性，必须只保存到可信位置。
 
-轻量包保留 `site/site_meta.json` 和通过 SQLite Backup API 生成的 `site/db/devices.db`，因此可沿用完整迁移包的 staging、路径/符号链接、checksum、SQLite 完整性、事务发布和失败回滚流程。包根同时保留设备清单 CSV、AC FIT-AP CSV、轨旁 AP 业务 Excel 和轨道交通基础资料 Excel；模块没有可用导出数据时，使用受控 `export-status.json` 明确标记，不伪造业务内容。轻量包与完整迁移包一样包含设备凭据，但 manifest、checksums 和说明文件不写入密码值。
+轻量包保留 `site/site_meta.json` 和通过 SQLite Backup API 生成的 `site/db/devices.db`，因此可沿用完整迁移包的 staging、路径/符号链接、checksum、SQLite 完整性、事务发布和失败回滚流程。其业务清单固定为：设备管理、设备档案、轨道交通基础资料、组织结构、轨旁 AP 业务、地面无人值守配置。设备凭据放在 `security/device-credentials.enc`，使用包密码通过 Scrypt 派生密钥并以 AES-GCM 封装（`password-aesgcm-scrypt-v1`）；投影数据库、manifest、checksums、README 和日志均不写入密码值，导入时需要输入包密码。该传输协议不依赖导出机器的 Windows DPAPI。无人值守只导出配置表，不导出运行历史、MR/Heartbeat/MESH/Syslog/Ping 原始文件。模块没有可用导出数据时，使用受控组件清单标记，不伪造业务内容。
 
 脱敏分享包、现场采集包和采集回传包均不包含秘密。现场采集包仅下发 `site_meta.json`、清洗后的 `db/devices.db`、配置中心资料和车内通信点表，不下发任务历史、大量原始日志或历史报告。导入现场包后，本机在 `sync/baselines/<baseline_id>/` 保存不可变基准。
 
