@@ -202,8 +202,9 @@ def isolated_test_environment(
 
 
 def _pytest_step(label: str, targets: Iterable[str], context: GateContext) -> CommandStep:
-    basetemp = context.run_root / f"pytest-{label}"
-    basetemp.mkdir(parents=True, exist_ok=False)
+    pytest_run_root = context.run_root.parent.parent / "local-gate-tests" / context.run_id
+    basetemp = pytest_run_root / f"pytest-{label}"
+    pytest_run_root.parent.mkdir(parents=True, exist_ok=True)
     return CommandStep(
         label,
         (

@@ -40,7 +40,8 @@ def _owned_test_root(run_id: str) -> Path:
 
 
 def run_main_contract_smoke(*, run_id: str | None = None) -> int:
-    run_root = _owned_test_root(run_id or f"main-contract-{uuid4().hex}")
+    actual_run_id = run_id or f"main-contract-{uuid4().hex}"
+    run_root = _owned_test_root(actual_run_id)
     run_root.mkdir(parents=True, exist_ok=False)
     pytest_root = run_root / "pytest"
     pytest_root.mkdir(parents=True, exist_ok=False)
@@ -50,6 +51,8 @@ def run_main_contract_smoke(*, run_id: str | None = None) -> int:
             "NETCONSOLE_RUNTIME_MODE": "test",
             "NETCONSOLE_STORAGE_MODE": "persistent",
             "NETCONSOLE_DATA_ROOT": str(run_root / "session"),
+            "NETCONSOLE_TEST_TASK_ID": "main-contract",
+            "NETCONSOLE_TEST_RUN_ID": actual_run_id,
         }
     )
     command = [

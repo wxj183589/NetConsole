@@ -18,6 +18,7 @@ from scripts.quality.local_gate import (
     _pnpm_command,
     _run_step,
     _workspace_command,
+    _pytest_step,
     execute_suites,
     isolated_test_environment,
     remove_owned_test_root,
@@ -117,6 +118,18 @@ def test_workspace_command_uses_installed_binary(monkeypatch: pytest.MonkeyPatch
 
     assert Path(command[0]).name == "vitest.cmd"
     assert command[1:] == ("run",)
+
+
+def test_pytest_step_uses_a_separate_conftest_namespace(tmp_path: Path) -> None:
+    context = replace(
+        _context(tmp_path),
+        run_id="gate-unit",
+        run_root=tmp_path / "_runs" / "local-gate" / "gate-unit",
+    )
+    step = _pytest_step("python-full", (), context)
+    basetemp = Path(step.argv[-1])
+    assert basetemp == tmp_path / "_runs" / "local-gate-tests" / "gate-unit" / "pytest-python-full"
+    assert not basetemp.exists()
 
 
 def test_consumer_and_full_build_renderer_before_python(tmp_path: Path) -> None:
