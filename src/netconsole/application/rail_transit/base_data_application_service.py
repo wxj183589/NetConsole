@@ -34,6 +34,7 @@ from netconsole.models.device_address import normalize_ip_address
 from netconsole.repositories.ap_management_vlan_repository import (
     ApManagementVlanRevisionConflict,
 )
+from netconsole.repositories.ap_design_repository import ApDesignRepository
 from netconsole.repositories.rail_transit_base_data_repository import (
     RailTransitBaseDataCompensationError,
     RailTransitBaseDataConstraintError,
@@ -460,6 +461,20 @@ class RailTransitBaseDataApplicationService:
                 ))
         if any(issue.code == "BASE_DATA_SCOPE_VIOLATION" for issue in issues):
             return BaseDataValidationResultDTO(valid=False, issues=issues), []
+        planning_policy: dict[str, object] | None = None
+        for index, change in enumerate(change_rows):
+            if change.entity_type != "trackside_ap_plan":
+                continue
+            if planning_policy is None:
+                planning_policy = ApDesignRepository(
+                    Database(self.paths.site_db_path(site_id))
+                ).legacy_planning_policy()
+            if planning_policy["authority"] != "legacy_compatibility":
+                issues.append(self._issue(
+                    index,
+                    "AP_DESIGN_LEGACY_PLAN_READ_ONLY",
+                    str(planning_policy["message"]),
+                ))
         for change in change_rows:
             if (
                 change.entity_type == "station"

@@ -16,6 +16,7 @@ from netconsole.models.api.rail_ap_design import (
     DesignPublish,
 )
 from netconsole.repositories.ap_design_repository import ApDesignError, ApDesignRepository
+from netconsole.repositories.ac_repository import AcRepository, TRACKSIDE_AP_PLAN_MODE
 from netconsole.services.rail_transit.base_data_write_guard import BaseDataWriteGuard
 
 
@@ -95,6 +96,32 @@ def test_legacy_read_and_denied_write_never_add_schema(storage):
         denied.create_project("demo", DesignProjectCreate(name="测试线"))
     assert error.value.status == 403
     assert _read_sql(database, "SELECT name, sql FROM sqlite_master ORDER BY name") == previous
+
+
+def test_legacy_planning_policy_blocks_old_plan_writes_after_formal_publication(storage):
+    _, database, repo = storage
+    assert repo.legacy_planning_policy()["authority"] == "legacy_compatibility"
+
+    data = DesignData(points=[{
+        "id": str(uuid4()), "code": "P-1", "side": "left", "direction": "down",
+        "mileage_m": 1000, "continuous_m": 1000, "station_id": "station-a",
+        "owner_station_id": "station-a", "interval_id": "", "source": "manual",
+        "locked": True, "active": True, "remark": "",
+    }])
+    draft = repo.create_project("待发布项目", data)
+    assert repo.legacy_planning_policy()["authority"] == "formal_pending"
+
+    _publish(repo, repo.save(draft.project.id, draft.version.id, 0, data))
+    policy = repo.legacy_planning_policy()
+    assert policy["authority"] == "formal_published"
+    assert policy["project_names"] == ["待发布项目"]
+
+    with pytest.raises(ApDesignError) as denied:
+        AcRepository(database).replace_trackside_ap_plan_rows(
+            TRACKSIDE_AP_PLAN_MODE,
+            [],
+        )
+    assert denied.value.code == "AP_DESIGN_LEGACY_PLAN_READ_ONLY"
 
 
 def test_list_projects_scopes_to_unique_published_station(storage):

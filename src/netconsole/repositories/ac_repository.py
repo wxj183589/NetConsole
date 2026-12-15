@@ -34,6 +34,7 @@ from netconsole.core.sources.fit_ap_link_info import (
 from netconsole.core.sources.rail_transit.station_ordering import (
     canonicalize_trackside_ap_plan_rows,
 )
+from netconsole.repositories.ap_design_repository import ApDesignRepository
 from netconsole.core.storage.current_history_retention import (
     count_station_online_summary_recent,
     list_fit_ap_resource_recent,
@@ -3140,6 +3141,8 @@ class AcRepository:
 
     def replace_trackside_ap_plan_rows(self, mode: str, rows: list[dict[str, object | None]]) -> None:
         mode = self._normalize_trackside_plan_mode(mode)
+        if mode == TRACKSIDE_AP_PLAN_MODE:
+            ApDesignRepository(self.database).ensure_legacy_planning_write_allowed()
         now = self._now()
         rows_to_save = (
             canonicalize_trackside_ap_plan_rows(
@@ -3163,6 +3166,8 @@ class AcRepository:
 
     def upsert_trackside_ap_plan_row(self, mode: str, row: dict[str, object | None]) -> None:
         mode = self._normalize_trackside_plan_mode(mode)
+        if mode == TRACKSIDE_AP_PLAN_MODE:
+            ApDesignRepository(self.database).ensure_legacy_planning_write_allowed()
         now = self._now()
         payload = self._trackside_plan_payload(mode, row, int(row.get("sort_order") or 0), now)
         columns = ", ".join(TRACKSIDE_PLAN_FIELDS)
@@ -3181,6 +3186,8 @@ class AcRepository:
 
     def delete_trackside_ap_plan_rows(self, mode: str, station_names: list[str]) -> None:
         mode = self._normalize_trackside_plan_mode(mode)
+        if mode == TRACKSIDE_AP_PLAN_MODE:
+            ApDesignRepository(self.database).ensure_legacy_planning_write_allowed()
         names = [str(name or "").strip() for name in station_names if str(name or "").strip()]
         if not names:
             return

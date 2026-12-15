@@ -119,6 +119,7 @@ interface BaseDataDraft {
   sections: Section[]
   aps: TracksideAp[]
   tracksideApPlans: TracksideApPlanRow[]
+  tracksideApPlanningAuthority: BaseDataEditSnapshot['trackside_ap_planning_authority']
   deviceStationBindings: Array<{
     device_id: string
     station_id: string
@@ -815,8 +816,17 @@ function establishDraftSession(scope: EditableSubPage, snapshot: BaseDataEditSna
   context.fieldErrors = {}
   context.planningValid = true
   context.revisionConflict = false
-  context.readOnlyReason = ''
+  const planningAuthority = snapshot.trackside_ap_planning_authority || {
+    authority: 'legacy_compatibility' as const,
+    project_ids: [],
+    project_names: [],
+    message: '',
+  }
+  const planningReadOnly = scope === 'trackside_ap_planning'
+    && planningAuthority.authority !== 'legacy_compatibility'
+  context.readOnlyReason = planningReadOnly ? planningAuthority.message : ''
   context.state = 'EDITING'
+  if (planningReadOnly) context.state = 'READ_ONLY'
   if (scope === 'trackside_ap') editApPage.value = 1
 }
 
@@ -1110,6 +1120,12 @@ function captureBaselines(editSnapshot: BaseDataEditSnapshot, context: SubPageEd
     sections: cloneDto(editSnapshot.sections.map((section) => defaultSection(section))),
     aps: cloneDto(editSnapshot.trackside_aps),
     tracksideApPlans: cloneDto(editSnapshot.trackside_ap_plans),
+    tracksideApPlanningAuthority: cloneDto(editSnapshot.trackside_ap_planning_authority || {
+      authority: 'legacy_compatibility' as const,
+      project_ids: [],
+      project_names: [],
+      message: '',
+    }),
     deviceStationBindings: cloneDto(editSnapshot.device_station_bindings),
     mrs: cloneDto(editSnapshot.vehicle_mrs),
   }
@@ -3523,6 +3539,7 @@ function sectionSourceLabel(row: Section): string {
             :readonly="readOnly"
             :saving="saving"
             :stations="stationRows"
+            :planning-authority="currentPageDraft?.tracksideApPlanningAuthority"
             @update:model-value="handlePlanningChange"
             @validation-change="handlePlanningValidation"
             @request-generate-stations="openStationSourcePreview"

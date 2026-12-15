@@ -47,6 +47,9 @@ class ApDesignError(RuntimeError):
         self.status = status
 
 
+LEGACY_AP_PLAN_READ_ONLY_CODE = "AP_DESIGN_LEGACY_PLAN_READ_ONLY"
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
@@ -454,6 +457,59 @@ class ApDesignRepository:
                     row, baseline_version_id=_baseline_version_id(conn, row["id"], row["published_version_id"]),
                 ))
             return projects
+
+    def legacy_planning_policy(self) -> dict[str, object]:
+        """Describe whether the historical per-station AP plan remains writable."""
+        with self._transaction() as conn:
+            if not _connection_has_schema(conn):
+                return {
+                    "authority": "legacy_compatibility",
+                    "project_ids": [],
+                    "project_names": [],
+                    "message": "当前局点没有正式 AP 设计项目，可维护历史兼容规划。",
+                }
+            rows = conn.execute(
+                "SELECT p.id, p.name, v.status AS published_status "
+                "FROM rail_ap_design_project p "
+                "LEFT JOIN rail_ap_design_version v ON v.id = p.published_version_id "
+                "ORDER BY p.name, p.id"
+            ).fetchall()
+            if not rows:
+                return {
+                    "authority": "legacy_compatibility",
+                    "project_ids": [],
+                    "project_names": [],
+                    "message": "当前局点没有正式 AP 设计项目，可维护历史兼容规划。",
+                }
+            published = [row for row in rows if row["published_status"] == "published"]
+            if len(published) == 1:
+                return {
+                    "authority": "formal_published",
+                    "project_ids": [published[0]["id"]],
+                    "project_names": [published[0]["name"]],
+                    "message": "当前局点已有正式 AP 规划，旧规划入口只读；数量以正式发布版本为准。",
+                }
+            if len(published) > 1:
+                return {
+                    "authority": "formal_ambiguous",
+                    "project_ids": [row["id"] for row in published],
+                    "project_names": [row["name"] for row in published],
+                    "message": "当前局点存在多个正式 AP 项目，旧规划入口只读；请在正式 AP 规划中选择项目。",
+                }
+            return {
+                "authority": "formal_pending",
+                "project_ids": [row["id"] for row in rows],
+                "project_names": [row["name"] for row in rows],
+                "message": "当前局点存在 AP 设计项目但尚无正式发布版本，旧规划入口只读；请先在正式 AP 规划中发布版本。",
+            }
+
+    def ensure_legacy_planning_write_allowed(self) -> None:
+        policy = self.legacy_planning_policy()
+        if policy["authority"] != "legacy_compatibility":
+            raise ApDesignError(
+                LEGACY_AP_PLAN_READ_ONLY_CODE,
+                str(policy["message"]),
+            )
 
     def planning_summary(self, project_id: str) -> DesignPlanningSummary:
         with self._transaction() as conn:

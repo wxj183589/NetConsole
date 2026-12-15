@@ -12,6 +12,8 @@ from netconsole.application.rail_transit.base_data_application_service import (
 from netconsole.backend.api.main import create_app
 from netconsole.core.database import Database
 from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.models.api.rail_ap_design import DesignData, DesignPublish
+from netconsole.repositories.ap_design_repository import ApDesignRepository
 from netconsole.repositories import rail_transit_base_data_repository as base_data_repository_module
 from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
 from netconsole.repositories.rail_transit_base_data_repository import (
@@ -1540,6 +1542,62 @@ def test_edit_snapshot_is_scoped_to_current_subpage_dependencies(
     assert vehicles_payload["vehicle_mrs"]
     assert vehicles_payload["stations"] == []
     assert vehicles_payload["trackside_ap_plans"] == []
+
+
+def test_formal_ap_design_marks_legacy_planning_snapshot_read_only(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _enable_copy_write(monkeypatch)
+    paths, database = build_rail_transit_base_data_fixture(tmp_path)
+    design = ApDesignRepository(Database(database))
+    data = DesignData(points=[{
+        "id": "00000000-0000-0000-0000-000000000001", "code": "P-1", "side": "left",
+        "direction": "down", "mileage_m": 1000, "continuous_m": 1000,
+        "station_id": "station-a", "owner_station_id": "station-a", "interval_id": "",
+        "source": "manual", "locked": True, "active": True, "remark": "",
+    }])
+    workspace = design.create_project("正式 AP 项目", data)
+    saved = design.save(workspace.project.id, workspace.version.id, 0, data)
+    preview = design.publish_preview(
+        workspace.project.id,
+        saved.version.id,
+        saved.version.revision,
+    )
+    design.publish(
+        workspace.project.id,
+        saved.version.id,
+        DesignPublish(
+            revision=saved.version.revision,
+            explicit_confirmation=True,
+            expected_published_version_id=preview.expected_published_version_id,
+        ),
+    )
+    mark_base_data_copy(paths)
+    with TestClient(_app(paths, tmp_path)) as client:
+        snapshot = client.get(
+            "/api/rail-transit/base-data/edit-snapshot",
+            params={"scope": "trackside_ap_planning"},
+        )
+        validation = client.post(
+            "/api/rail-transit/base-data/validate",
+            json={
+                "site_id": "demo",
+                "base_revision": snapshot.json()["base_revision"],
+                "scope": "trackside_ap_planning",
+                "changes": [{
+                    "entity_type": "trackside_ap_plan",
+                    "action": "replace",
+                    "values": {"rows": []},
+                }],
+            },
+        )
+
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json()["trackside_ap_planning_authority"]["authority"] == "formal_published"
+    assert validation.status_code == 200, validation.text
+    assert validation.json()["valid"] is False
+    assert validation.json()["issues"][0]["code"] == "AP_DESIGN_LEGACY_PLAN_READ_ONLY"
 
 
 def test_planning_scope_rejects_station_changes_without_writing(

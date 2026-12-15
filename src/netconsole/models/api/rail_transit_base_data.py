@@ -699,6 +699,18 @@ class BaseDataTracksideApPlanRowDTO(ApiModel):
     candidate_station_ids: list[str] = Field(default_factory=list)
 
 
+class BaseDataTracksideApPlanningAuthorityDTO(ApiModel):
+    authority: Literal[
+        "legacy_compatibility",
+        "formal_pending",
+        "formal_published",
+        "formal_ambiguous",
+    ] = "legacy_compatibility"
+    project_ids: list[str] = Field(default_factory=list)
+    project_names: list[str] = Field(default_factory=list)
+    message: str = ""
+
+
 class BaseDataEditSnapshotDTO(BaseDataEditSessionDTO):
     scope: BaseDataEditScope = "all"
     metadata: RailTransitSummaryDTO
@@ -706,6 +718,9 @@ class BaseDataEditSnapshotDTO(BaseDataEditSessionDTO):
     sections: list[SectionDTO] = Field(default_factory=list)
     trackside_aps: list[TracksideApDTO] = Field(default_factory=list)
     trackside_ap_plans: list[BaseDataTracksideApPlanRowDTO] = Field(default_factory=list)
+    trackside_ap_planning_authority: BaseDataTracksideApPlanningAuthorityDTO = Field(
+        default_factory=BaseDataTracksideApPlanningAuthorityDTO
+    )
     device_station_bindings: list[DeviceStationBindingDTO] = Field(default_factory=list)
     vehicle_mrs: list[VehicleMrDTO] = Field(default_factory=list)
 

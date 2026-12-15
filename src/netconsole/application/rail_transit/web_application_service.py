@@ -64,6 +64,7 @@ from netconsole.models.api.vehicle_mr_online import (
 )
 from netconsole.models.task_state import TERMINAL_TASK_STATES, TaskState
 from netconsole.repositories.ac_repository import AcRepository, TRACKSIDE_AP_PLAN_MODE
+from netconsole.repositories.ap_design_repository import ApDesignRepository, LEGACY_AP_PLAN_READ_ONLY_CODE
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services.ap_identity.normalizers import normalize_mac
 from netconsole.repositories.mesh_catalog_repository import MeshCatalogRepository
@@ -2186,6 +2187,15 @@ class RailTransitWebApplicationService:
         if not explicit_confirmation:
             raise RailTransitWebError(
                 "CONFIRMATION_REQUIRED", "保存轨旁 AP 规划前必须明确确认"
+            )
+        planning_policy = ApDesignRepository(
+            Database(self.paths.site_db_path(site_id))
+        ).legacy_planning_policy()
+        if planning_policy["authority"] != "legacy_compatibility":
+            raise RailTransitWebError(
+                LEGACY_AP_PLAN_READ_ONLY_CODE,
+                str(planning_policy["message"]),
+                details=planning_policy,
             )
         stations, _aps = self._trackside_vlan_context(site_id)
         if draft is None:

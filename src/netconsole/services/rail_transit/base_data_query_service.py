@@ -15,6 +15,7 @@ from uuid import NAMESPACE_URL, uuid5
 from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
+from netconsole.repositories.ap_design_repository import ApDesignRepository
 from netconsole.models.api.rail_transit_base_data import (
     BaseDataEditScope,
     BaseDataTracksideApPlanRowDTO,
@@ -307,6 +308,9 @@ class RailTransitBaseDataQueryService:
             )
             for row in canonicalize_trackside_ap_plan_rows(plan_rows, stations)
         ]
+        planning_authority = ApDesignRepository(
+            Database(self.paths.site_db_path(site_id))
+        ).legacy_planning_policy()
         leading_end = str(metadata.get("increasing_direction_leading_end") or "unknown")
         if leading_end not in {"car_1_end", "car_6_end", "unknown"}:
             leading_end = "unknown"
@@ -349,6 +353,7 @@ class RailTransitBaseDataQueryService:
             "sections": sections if include_sections else [],
             "trackside_aps": trackside_aps if include_aps else [],
             "trackside_ap_plans": plans if include_plans else [],
+            "trackside_ap_planning_authority": planning_authority,
             "device_station_bindings": [
                 {
                     "device_id": str(row.get("device_uuid") or row.get("id") or ""),

@@ -20,6 +20,10 @@ const props = withDefaults(defineProps<{
   editing: boolean
   readonly: boolean
   saving: boolean
+  planningAuthority?: {
+    authority: 'legacy_compatibility' | 'formal_pending' | 'formal_published' | 'formal_ambiguous'
+    message: string
+  }
 }>(), {
   modelValue: () => [],
   stations: () => [],
@@ -295,6 +299,14 @@ function cellError(row: TracksideApPlanRow, field: ValidationIssue['field']): st
         </el-button>
       </div>
     </div>
+
+    <el-alert
+      v-if="planningAuthority && planningAuthority.authority !== 'legacy_compatibility'"
+      type="warning"
+      :closable="false"
+      :title="planningAuthority.message"
+      description="旧规划数量仅作历史兼容展示，不作为正式 AP 规划统计，也不能在此入口修改。"
+    />
 
     <el-alert
       v-if="editing && validationIssues.length"

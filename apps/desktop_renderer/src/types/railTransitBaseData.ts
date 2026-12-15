@@ -550,8 +550,16 @@ export interface BaseDataEditSnapshot extends BaseDataEditSession {
   sections: Section[]
   trackside_aps: TracksideAp[]
   trackside_ap_plans: import('./tracksideApBusiness').TracksideApPlanRow[]
+  trackside_ap_planning_authority: TracksideApPlanningAuthority
   device_station_bindings: DeviceStationBindingDraft[]
   vehicle_mrs: VehicleMr[]
+}
+
+export interface TracksideApPlanningAuthority {
+  authority: 'legacy_compatibility' | 'formal_pending' | 'formal_published' | 'formal_ambiguous'
+  project_ids: string[]
+  project_names: string[]
+  message: string
 }
 
 export interface VehicleMr {

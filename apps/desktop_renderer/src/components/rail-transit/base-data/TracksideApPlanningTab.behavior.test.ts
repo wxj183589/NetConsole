@@ -56,9 +56,14 @@ const DataTableStub = defineComponent({
   },
 })
 
+const AlertStub = defineComponent({
+  props: { title: String, description: String },
+  template: '<div class="alert-stub">{{ title }} {{ description }}</div>',
+})
+
 const stubs = {
   ElButton: ButtonStub,
-  ElAlert: true,
+  ElAlert: AlertStub,
   ElInput: true,
   ElInputNumber: InputNumberStub,
   ElOption: true,
@@ -109,6 +114,26 @@ describe('trackside AP planning controlled draft', () => {
 
     expect(wrapper.text()).toContain('AP 规划')
     expect(wrapper.find('.planning-tab').exists()).toBe(true)
+  })
+
+  it('explains and keeps formal AP planning history read-only', () => {
+    const wrapper = mount(TracksideApPlanningTab, {
+      props: {
+        modelValue: [plan('station:1', '一站')],
+        stations: [station('station:1', '一站', 1)],
+        editing: false,
+        readonly: true,
+        saving: false,
+        planningAuthority: {
+          authority: 'formal_published',
+          message: '当前局点已有正式 AP 规划，旧规划入口只读。',
+        },
+      },
+      global: { stubs },
+    })
+
+    expect(wrapper.text()).toContain('当前局点已有正式 AP 规划，旧规划入口只读。')
+    expect(wrapper.text()).toContain('旧规划数量仅作历史兼容展示')
   })
 
   it('reconciles by station_id and preserves user planning values after a rename', () => {
