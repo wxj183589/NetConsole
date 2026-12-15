@@ -195,6 +195,8 @@ def isolated_test_environment(
 
 
 def _pytest_step(label: str, targets: Iterable[str], context: GateContext) -> CommandStep:
+    basetemp = context.run_root / f"pytest-{label}"
+    basetemp.mkdir(parents=True, exist_ok=False)
     return CommandStep(
         label,
         (
@@ -205,7 +207,7 @@ def _pytest_step(label: str, targets: Iterable[str], context: GateContext) -> Co
             "-q",
             "--tb=short",
             "--basetemp",
-            str(context.run_root / f"pytest-{label}"),
+            str(basetemp),
         ),
     )
 

@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import sqlite3
-from pathlib import Path
-
 from scripts.maintenance.incremental_site_diff import compare_devices
 
 

@@ -11,13 +11,12 @@ import argparse
 import csv
 import gzip
 import json
-import os
 import sqlite3
 import statistics
 import tempfile
 import time
 import tracemalloc
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable

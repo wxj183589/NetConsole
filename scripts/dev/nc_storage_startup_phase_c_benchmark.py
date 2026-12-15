@@ -33,16 +33,16 @@ SITE_ID = "phase-c-synthetic"
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from netconsole.core.database import Database
-from netconsole.core.paths import PathResolver
-from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
-from netconsole.repositories.mesh_catalog_repository import MeshCatalogRepository
-from netconsole.repositories.mesh_mr_repository import MeshMrRepository
-from netconsole.models.mesh_log_models import MeshMrProfile
-from netconsole.services.ground_unattended.quick_ping import QuickPingService
-from netconsole.services.mesh_catalog_index_service import MeshCatalogIndexService
-from netconsole.services.online_mr.query_service import OnlineMrQueryService
-from netconsole.core.startup_detailed_profile import reset_startup_profile_for_tests
+from netconsole.core.database import Database  # noqa: E402
+from netconsole.core.paths import PathResolver  # noqa: E402
+from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository  # noqa: E402
+from netconsole.repositories.mesh_catalog_repository import MeshCatalogRepository  # noqa: E402
+from netconsole.repositories.mesh_mr_repository import MeshMrRepository  # noqa: E402
+from netconsole.models.mesh_log_models import MeshMrProfile  # noqa: E402
+from netconsole.services.ground_unattended.quick_ping import QuickPingService  # noqa: E402
+from netconsole.services.mesh_catalog_index_service import MeshCatalogIndexService  # noqa: E402
+from netconsole.services.online_mr.query_service import OnlineMrQueryService  # noqa: E402
+from netconsole.core.startup_detailed_profile import reset_startup_profile_for_tests  # noqa: E402
 
 
 SCALES: dict[str, dict[str, int]] = {
