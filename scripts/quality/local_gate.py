@@ -143,7 +143,10 @@ def select_mode(requested: str, risk_level: str) -> str:
 
 
 def _test_root(run_id: str, *, base_root: Path = TEST_BASE_ROOT) -> Path:
-    target = (base_root / run_id).resolve()
+    safe_id = str(run_id).strip()
+    if not safe_id or Path(safe_id).name != safe_id or safe_id in {".", ".."}:
+        raise ValueError("Local Gate test root must be a unique child with one safe run-id component")
+    target = (base_root / "_runs" / "local-gate" / safe_id).resolve()
     base = base_root.resolve()
     if target == base or not target.is_relative_to(base):
         raise ValueError("Local Gate test root must be a unique child of the test base root")
@@ -184,6 +187,8 @@ def isolated_test_environment(
             "NETCONSOLE_RUNTIME_MODE": "test",
             "NETCONSOLE_STORAGE_MODE": "persistent",
             "NETCONSOLE_DATA_ROOT": str(run_root / "session"),
+            "NETCONSOLE_TEST_TASK_ID": "local-gate",
+            "NETCONSOLE_TEST_RUN_ID": run_id,
         }
     )
     try:
