@@ -766,12 +766,10 @@ class HeartbeatSupervisor:
         try:
             batch = getattr(self.repository, "upsert_heartbeat_snapshots", None)
             if callable(batch):
-                for offset in range(0, len(records), _HEARTBEAT_PERSIST_BATCH_SIZE):
-                    batch(
-                        run_id,
-                        records[offset : offset + _HEARTBEAT_PERSIST_BATCH_SIZE],
-                        updated_at=updated_at,
-                    )
+                # The repository owns the transaction boundary and already
+                # bounds the selected dirty IDs; slicing here multiplies
+                # SQLite connections and commits without improving safety.
+                batch(run_id, records, updated_at=updated_at)
             else:
                 for record in records:
                     self.repository.upsert_heartbeat_snapshot(
@@ -868,17 +866,15 @@ class HeartbeatSupervisor:
                     acknowledge_loss_events(self._heartbeat_pending_loss_events, loss_batch)
             if not batch:
                 return
-            for offset in range(0, len(batch), _HEARTBEAT_PERSIST_BATCH_SIZE):
-                records = batch[offset:offset + _HEARTBEAT_PERSIST_BATCH_SIZE]
-                try:
-                    self.repository.add_events_batch(records)
-                except Exception as exc:
-                    if not self._heartbeat_event_error.startswith("HEARTBEAT_EVENT_BACKLOG_FULL"):
-                        self._heartbeat_event_error = f"HEARTBEAT_EVENT_WRITE_FAILED: {exc}"
-                    raise
-                with self._heartbeat_lock:
-                    for _ in records:
-                        self._heartbeat_pending_events.popleft()
+            try:
+                self.repository.add_events_batch(batch)
+            except Exception as exc:
+                if not self._heartbeat_event_error.startswith("HEARTBEAT_EVENT_BACKLOG_FULL"):
+                    self._heartbeat_event_error = f"HEARTBEAT_EVENT_WRITE_FAILED: {exc}"
+                raise
+            with self._heartbeat_lock:
+                for _ in batch:
+                    self._heartbeat_pending_events.popleft()
             # A saturation incident needs an operator-visible health record even
             # after draining. Ordinary temporary write failures recover here.
             if not self._heartbeat_event_error.startswith("HEARTBEAT_EVENT_BACKLOG_FULL"):

@@ -518,7 +518,7 @@ export const useTaskStore = defineStore('tasks', () => {
   }
 
   function isTerminalSnapshot(task: TaskItem | null): boolean {
-    return Boolean(task && ['COMPLETED', 'FAILED', 'CANCELLED'].includes(task.status))
+    return Boolean(task && ['COMPLETED', 'FAILED', 'CANCELLED', 'ABORTED', 'STOPPED'].includes(task.status))
   }
 
   function hasTerminalLog(lines: TaskLogLine[]): boolean {
@@ -526,7 +526,7 @@ export const useTaskStore = defineStore('tasks', () => {
       if (['finished', 'error', 'cancelled'].includes(line.type)) return true
       if (line.type !== 'state') return false
       const state = String(line.details?.state || '').toUpperCase()
-      return ['COMPLETED', 'FAILED', 'CANCELLED'].includes(state)
+      return ['COMPLETED', 'FAILED', 'CANCELLED', 'ABORTED', 'STOPPED'].includes(state)
     })
   }
 

@@ -267,6 +267,20 @@ describe('Job Center polling store', () => {
     expect(vi.mocked(listTasks).mock.calls.length).toBe(calls)
   })
 
+  it.each(['ABORTED', 'STOPPED'] as const)('resolves for the %s terminal status', async (status) => {
+    vi.mocked(listTasks)
+      .mockResolvedValueOnce([{ ...task }])
+      .mockResolvedValueOnce([{ ...task, status }])
+    const store = useTaskStore()
+
+    const waiting = store.waitForTaskTerminal(task.id, task.type)
+    await vi.waitFor(() => expect(listTasks).toHaveBeenCalledOnce())
+    await store.refresh()
+
+    await expect(waiting).resolves.toMatchObject({ id: task.id, status })
+    expect(store.tasks[0]?.status).toBe(status)
+  })
+
   it('rejects a terminal snapshot with an unexpected task type', async () => {
     const completed = { ...task, status: 'COMPLETED' as const, progress: 100 }
     vi.mocked(listTasks).mockResolvedValue([completed])

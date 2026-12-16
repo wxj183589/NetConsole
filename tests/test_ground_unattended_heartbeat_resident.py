@@ -525,6 +525,59 @@ def test_snapshot_sqlite_failure_retains_dirty_records_and_recovers(resident, mo
     assert row["snapshot"]["ip_states"][0]["sent_count"] == 1
 
 
+def test_forced_heartbeat_snapshot_flush_uses_one_repository_batch(resident, monkeypatch):
+    owner = resident
+    seed(owner.repository, count=400)
+    owner._configure_heartbeat_targets("run-1")
+    owner._heartbeat_dirty_mrs.update(f"mr-{index}" for index in range(400))
+    owner._heartbeat_force_persist = True
+    calls = []
+    original = owner.repository.upsert_heartbeat_snapshots
+
+    def persist(run_id, records, **kwargs):
+        calls.append(list(records))
+        return original(run_id, records, **kwargs)
+
+    monkeypatch.setattr(owner.repository, "upsert_heartbeat_snapshots", persist)
+    owner._persist_heartbeat_state(at=datetime.now(timezone.utc))
+
+    assert [len(batch) for batch in calls] == [400]
+    assert not owner._heartbeat_dirty_mrs
+
+
+def test_heartbeat_event_flush_uses_one_repository_batch(resident, monkeypatch):
+    owner = resident
+    owner._heartbeat_run_id = "run-1"
+    at = datetime.now(timezone.utc).isoformat()
+    owner._heartbeat_pending_events.extend(
+        {
+            "run_id": "run-1",
+            "event_type": "test_event",
+            "severity": "info",
+            "train_id": "",
+            "mr_id": f"mr-{index}",
+            "title": "test",
+            "message": "test",
+            "details": {},
+            "ts": at,
+            "dedup_key": f"test:{index}",
+        }
+        for index in range(300)
+    )
+    calls = []
+    original = owner.repository.add_events_batch
+
+    def persist(records):
+        calls.append(list(records))
+        return original(records)
+
+    monkeypatch.setattr(owner.repository, "add_events_batch", persist)
+    owner._persist_heartbeat_events()
+
+    assert [len(batch) for batch in calls] == [300]
+    assert not owner._heartbeat_pending_events
+
+
 @pytest.mark.parametrize("dual", [False, True])
 def test_400_mr_concurrent_callbacks_preserve_counts_and_loss(resident, dual, capsys):
     owner = resident
