@@ -5,11 +5,14 @@ import { getGroundHeartbeat, getGroundMrMonitoring, getGroundQuickPingSamples, l
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { isFeatureEnabled, isFeatureVisible } from '../../features'
 import { activeSiteContext } from '../../stores/siteContext'
-import type { GroundHeartbeatMr, GroundHistoryPage, GroundMrMonitoring, GroundRun, GroundTrain } from '../../types/groundUnattended'
+import type { GroundHeartbeatMr, GroundHistoryPage, GroundHistoryRecord, GroundMrMonitoring, GroundRun, GroundTrain } from '../../types/groundUnattended'
 import MrMonitoringChart from './MrMonitoringChart.vue'
 import QuickPingChart from './QuickPingChart.vue'
 import { heartbeatWindowStatistics, heartbeatWindowSummary } from './pingChartStatus'
 import { selectedQuickPingStatistics } from './quickPingStatistics'
+import { formatBusinessDateTime } from '../../utils/dateTime'
+import NcDataTable from '../table/NcDataTable.vue'
+import type { NcTableColumn } from '../table/NcTableColumn'
 
 const props = defineProps<{ siteId: string; runs: GroundRun[]; trains: GroundTrain[]; active: boolean; deleting?: boolean }>()
 const emit = defineEmits<{ 'delete-run': [run: GroundRun]; 'view-syslog': [runId: string] }>()
@@ -101,9 +104,14 @@ const primaryQuickStats = computed(() => selectedQuickPingStatistics(primaryQuic
 const backupQuickStats = computed(() => selectedQuickPingStatistics(backupQuickRows.value))
 
 function format(value: unknown): string {
-  const date = new Date(String(value || ''))
-  return Number.isFinite(date.getTime()) ? date.toLocaleString('zh-CN', { hour12: false }) : '—'
+  const formatted = formatBusinessDateTime(String(value || ''))
+  return formatted === '--' ? '—' : formatted
 }
+const timelineColumns: NcTableColumn<GroundHistoryRecord>[] = [
+  { key: 'ts', label: '时间', prop: 'ts', valueType: 'datetime', minWidth: 170, displayValue: row => format(row.ts) },
+  { key: 'event_type', label: '事件', prop: 'event_type', minWidth: 120 },
+  { key: 'summary', label: '详情', prop: 'summary', valueType: 'description', minWidth: 200 },
+]
 function lossStateLabel(value: unknown): string {
   return ({ OPEN: '丢包中', ACTIVE: '持续异常', RECOVERED: '已恢复', CLOSED: '已恢复' } as Record<string, string>)[String(value || '').toUpperCase()] || '未知'
 }
@@ -481,11 +489,7 @@ onBeforeUnmount(() => { stopResultRequests(); stopHistoryRequest(); clearTimelin
     </div>
     <el-alert v-if="timelineError" :title="timelineError" type="error" :closable="false" />
     <section v-if="timelinePage" aria-label="历史时间轴">
-      <el-table :data="timelinePage.items" row-key="record_id" max-height="360" empty-text="当前条件没有事件">
-        <el-table-column prop="ts" label="时间" min-width="170" />
-        <el-table-column prop="event_type" label="事件" min-width="120" />
-        <el-table-column prop="summary" label="详情" min-width="200" />
-      </el-table>
+      <NcDataTable table-id="ground-history-timeline" route-key="rail.ground-history-playback" :data="timelinePage.items" :columns="timelineColumns" row-key="record_id" max-height="360" empty-text="当前条件没有事件" auto-height />
       <div class="timeline-controls">
         <el-button :disabled="timelineLoading || timelinePageIndex === 0" @click="loadTimeline(timelineCursors[timelinePageIndex - 1], timelinePageIndex - 1)">上一页</el-button>
         <span>第 {{ timelinePageIndex + 1 }} 页</span>

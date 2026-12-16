@@ -25,6 +25,7 @@ import { useTaskStore } from '../../stores/tasks'
 import { t } from '../../i18n/runtime'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { useExternalTerminalLauncher } from '../../composables/useExternalTerminalLauncher'
+import { formatBusinessDateTime } from '../../utils/dateTime'
 import NcOpticalEvidence from '../../components/table/NcOpticalEvidence.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
@@ -716,9 +717,7 @@ function statusType(value: string): 'success' | 'warning' | 'danger' | 'info' {
 }
 
 function formatTime(value: string): string {
-  if (!value) return '--'
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false })
+  return formatBusinessDateTime(value)
 }
 
 function formatBytes(value: number): string {

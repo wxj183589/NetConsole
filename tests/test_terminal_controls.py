@@ -194,6 +194,47 @@ def test_button_store_migrates_legacy_schema_without_dropping_buttons(tmp_path, 
         manager.close()
 
 
+def test_button_store_supplements_new_defaults_without_overwriting_user_buttons(tmp_path, monkeypatch):
+    manager, _, _ = _manager_fixture(tmp_path, monkeypatch)
+    try:
+        store = manager.dispatcher.buttons
+        document = store.defaults()
+        switch = document["groups"][1]
+        switch["buttons"] = [
+            button for button in switch["buttons"]
+            if button["id"] not in {"optical-switch", "lldp-switch"}
+        ]
+        custom_lldp = dict(switch["buttons"][0])
+        custom_lldp.update(id="operator-lldp", name="LLDP", text=r"display clock\r", order=9)
+        switch["buttons"].append(custom_lldp)
+
+        ac = document["groups"][2]
+        ac["buttons"] = [button for button in ac["buttons"] if button["id"] != "ap-list-ac"]
+        ac["buttons"][0]["text"] = r"display device\r"
+
+        ap = document["groups"][3]
+        ap["buttons"] = [
+            button for button in ap["buttons"]
+            if button["id"] not in {"optical-ap", "lldp-ap", "mesh-link-ap"}
+        ]
+        store.save(document)
+
+        migrated = store.read()
+        migrated_groups = {group["name"]: group for group in migrated["groups"]}
+
+        switch_buttons = {button["id"]: button for button in migrated_groups["H3C 交换机"]["buttons"]}
+        assert switch_buttons["operator-lldp"]["text"] == r"display clock\r"
+        assert "lldp-switch" not in switch_buttons
+        assert "optical-switch" in switch_buttons
+        assert {button["id"] for button in migrated_groups["H3C AC"]["buttons"]} >= {"ap-list-ac"}
+        assert migrated_groups["H3C AC"]["buttons"][0]["text"] == r"display device\r"
+        assert {button["id"] for button in migrated_groups["H3C AP"]["buttons"]} >= {
+            "optical-ap", "lldp-ap", "mesh-link-ap"
+        }
+    finally:
+        manager.close()
+
+
 def test_batch_selects_two_of_three_and_audits_existing_stream(tmp_path, monkeypatch):
     manager, device, _ = _manager_fixture(tmp_path, monkeypatch)
     transports = []

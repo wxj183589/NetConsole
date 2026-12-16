@@ -70,45 +70,79 @@ class QuickButtonStore:
 
     @staticmethod
     def defaults():
+        def button(button_id, name, text, color, tooltip, order):
+            return {
+                "id": button_id,
+                "name": name,
+                "action": "SEND_STRING",
+                "text": text,
+                "launch_with_session_context": False,
+                "color": color,
+                "tooltip": tooltip,
+                "disable_tooltip": False,
+                "order": order,
+                "enabled": True,
+            }
+
+        device_buttons = {
+            "H3C 交换机": [
+                button("optical-switch", "光模块/光衰", r"display transceiver diagnosis interface\r", "#e6a23c", "查看光模块诊断与光衰", 2),
+                button("lldp-switch", "LLDP", r"display lldp neighbor-information list\r", "#17a2b8", "查看 LLDP 邻居", 3),
+            ],
+            "H3C AC": [
+                button("ap-list-ac", "查看 AP", r"display wlan ap all\r", "#8e44ad", "查看 AC 下 AP 列表", 2),
+            ],
+            "H3C AP": [
+                button("optical-ap", "光模块/光衰", r"display transceiver diagnosis interface\r", "#e6a23c", "查看 AP 光模块诊断与光衰", 2),
+                button("lldp-ap", "LLDP", r"display lldp neighbor-information list\r", "#17a2b8", "查看 AP LLDP 邻居", 3),
+                button("mesh-link-ap", "MESH Link", r"display wlan mesh-link ap\r", "#9b59b6", "查看 MESH Link 只读信息", 4),
+            ],
+        }
         groups = []
         for index, name in enumerate(
             ["通用网络设备", "H3C 交换机", "H3C AC", "H3C AP", "用户自定义"]
         ):
+            buttons = [] if index == 4 else [
+                button(f"version-{index}", "版本", r"display version\r", "#409eff", "显示设备版本", 0),
+                button(f"interfaces-{index}", "接口", r"display interface brief\r", "#67c23a", "显示接口摘要", 1),
+                *device_buttons.get(name, []),
+            ]
             groups.append(
                 {
                     "id": f"group-{index}",
                     "name": name,
-                    "buttons": []
-                    if index == 4
-                    else [
-                        {
-                            "id": f"version-{index}",
-                            "name": "版本",
-                            "action": "SEND_STRING",
-                            "text": r"display version\r",
-                            "launch_with_session_context": False,
-                            "color": "#409eff",
-                            "tooltip": "显示设备版本",
-                            "disable_tooltip": False,
-                            "order": 0,
-                            "enabled": True,
-                        },
-                        {
-                            "id": f"interfaces-{index}",
-                            "name": "接口",
-                            "action": "SEND_STRING",
-                            "text": r"display interface brief\r",
-                            "launch_with_session_context": False,
-                            "color": "#67c23a",
-                            "tooltip": "显示接口摘要",
-                            "disable_tooltip": False,
-                            "order": 1,
-                            "enabled": True,
-                        },
-                    ],
+                    "buttons": buttons,
                 }
             )
         return {"version": 2, "groups": groups}
+
+    @staticmethod
+    def _supplement_defaults(document):
+        defaults = QuickButtonStore.defaults()
+        groups = document["groups"]
+        groups_by_id = {group["id"]: group for group in groups}
+        groups_by_name = {group["name"]: group for group in groups}
+        existing_ids = {item["id"] for group in groups for item in [group, *group["buttons"]]}
+        changed = False
+        for default_group in defaults["groups"]:
+            if default_group["name"] == "用户自定义":
+                continue
+            target = groups_by_id.get(default_group["id"]) or groups_by_name.get(default_group["name"])
+            if target is None:
+                continue
+            existing_names = {item["name"] for item in target["buttons"]}
+            next_order = max((item["order"] for item in target["buttons"]), default=-1) + 1
+            for default_button in default_group["buttons"]:
+                if default_button["id"] in existing_ids or default_button["name"] in existing_names:
+                    continue
+                item = deepcopy(default_button)
+                item["order"] = next_order
+                next_order += 1
+                target["buttons"].append(item)
+                existing_ids.add(item["id"])
+                existing_names.add(item["name"])
+                changed = True
+        return document, changed
 
     def read(self):
         with self.lock:
@@ -116,7 +150,8 @@ class QuickButtonStore:
                 return self.defaults()
             source = json.loads(self.path.read_text(encoding="utf-8"))
             document = self.validate(source)
-            if source.get("version") != document["version"]:
+            document, supplemented = self._supplement_defaults(document)
+            if source.get("version") != document["version"] or supplemented:
                 self.save(document)
             return document
 

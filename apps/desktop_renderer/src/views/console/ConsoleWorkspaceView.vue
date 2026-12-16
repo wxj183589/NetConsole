@@ -965,7 +965,7 @@ watch([showSftp, sftpWorkspaceId], () => {
 .terminal-tabs { display: flex; align-items: stretch; min-width: 0; overflow-x: auto; border-bottom: 1px solid var(--nc-border-code); color: var(--nc-text-code-muted); background: var(--nc-bg-code-header); }
 .terminal-tabs > span { align-self: center; padding: 0 12px; font-size: 12px; }
 .terminal-tab { display: flex; align-items: center; gap: 7px; height: 35px; padding: 0 10px; border: 0; border-right: 1px solid var(--nc-border-code); color: var(--nc-text-code-success); background: var(--nc-bg-code-header); white-space: nowrap; cursor: pointer; }
-.terminal-tab.active { color: var(--nc-text-code); background: var(--nc-bg-code); }
+.terminal-tab.active { color: var(--nc-text-code); background: var(--nc-bg-code); box-shadow: inset 0 -3px 0 var(--nc-primary); font-weight: 600; }
 .terminal-tab.visible { border-bottom: 1px solid var(--nc-border-strong); }
 .terminal-tab__select, .terminal-tab__close, .terminal-pane__label { display: inline-flex; align-items: center; gap: 7px; border: 0; padding: 0; color: inherit; background: transparent; cursor: pointer; }
 .terminal-tab button:disabled { cursor: wait; }
@@ -983,7 +983,8 @@ watch([showSftp, sftpWorkspaceId], () => {
 .terminal-pane__header span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-pane__header span:nth-child(2) { margin-left: auto; }
 .terminal-pane__label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
-.terminal-grid__pane.is-focused .terminal-pane__header { box-shadow: inset 2px 0 var(--nc-primary); }
+.terminal-grid__pane.is-focused { outline: 1px solid var(--nc-primary); outline-offset: -1px; }
+.terminal-grid__pane.is-focused .terminal-pane__header { box-shadow: inset 4px 0 var(--nc-primary); color: var(--nc-text-code); }
 .terminal-divider { z-index: 2; padding: 0; border: 0; background: var(--nc-border-strong); }
 .terminal-grid.is-horizontal .terminal-divider { grid-column: 2; grid-row: 1; cursor: col-resize; }
 .terminal-grid.is-vertical .terminal-divider { grid-column: 1; grid-row: 2; cursor: row-resize; }
