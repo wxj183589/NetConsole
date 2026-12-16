@@ -6,15 +6,15 @@
 
 | 验收状态 | 截图 |
 | --- | --- |
-| 1309×780，7 天真实归档 | [12-clean-1309x780-archive-7d.png](../../../diagnostic/phase-d1.1/12-clean-1309x780-archive-7d.png) |
-| 1600×900，7 天真实归档 | [13-clean-1600x900-archive-7d.png](../../../diagnostic/phase-d1.1/13-clean-1600x900-archive-7d.png) |
-| 1920×1080，7 天真实归档 | [14-clean-1920x1080-archive-7d.png](../../../diagnostic/phase-d1.1/14-clean-1920x1080-archive-7d.png) |
-| 指标 Popover，Quick Ping 源无数据 | [03-after-metric-picker-1600x900.png](../../../diagnostic/phase-d1.1/03-after-metric-picker-1600x900.png) |
-| 时间范围 Popover | [06-time-range-popover-1600x900.png](../../../diagnostic/phase-d1.1/06-time-range-popover-1600x900.png) |
-| 事件定位和 Raw ref | [05-event-location-1600x900.png](../../../diagnostic/phase-d1.1/05-event-location-1600x900.png) |
-| 回放进行中 | [07-replay-playing-1600x900.png](../../../diagnostic/phase-d1.1/07-replay-playing-1600x900.png) |
-| 单 Track 放大 | [08-track-expanded-1600x900.png](../../../diagnostic/phase-d1.1/08-track-expanded-1600x900.png) |
-| 最终代码快速回归 | [15-final-1600x900-archive-7d.png](../../../diagnostic/phase-d1.1/15-final-1600x900-archive-7d.png) |
+| 1309×780，7 天真实归档 | `diagnostic/phase-d1.1/12-clean-1309x780-archive-7d.png`（历史本机证据，未纳入仓库） |
+| 1600×900，7 天真实归档 | `diagnostic/phase-d1.1/13-clean-1600x900-archive-7d.png`（历史本机证据，未纳入仓库） |
+| 1920×1080，7 天真实归档 | `diagnostic/phase-d1.1/14-clean-1920x1080-archive-7d.png`（历史本机证据，未纳入仓库） |
+| 指标 Popover，Quick Ping 源无数据 | `diagnostic/phase-d1.1/03-after-metric-picker-1600x900.png`（历史本机证据，未纳入仓库） |
+| 时间范围 Popover | `diagnostic/phase-d1.1/06-time-range-popover-1600x900.png`（历史本机证据，未纳入仓库） |
+| 事件定位和 Raw ref | `diagnostic/phase-d1.1/05-event-location-1600x900.png`（历史本机证据，未纳入仓库） |
+| 回放进行中 | `diagnostic/phase-d1.1/07-replay-playing-1600x900.png`（历史本机证据，未纳入仓库） |
+| 单 Track 放大 | `diagnostic/phase-d1.1/08-track-expanded-1600x900.png`（历史本机证据，未纳入仓库） |
+| 最终代码快速回归 | `diagnostic/phase-d1.1/15-final-1600x900-archive-7d.png`（历史本机证据，未纳入仓库） |
 
 ### 实测像素和控件
 

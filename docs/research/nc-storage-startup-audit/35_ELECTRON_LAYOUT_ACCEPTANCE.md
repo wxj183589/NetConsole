@@ -14,9 +14,9 @@
 | 顶部标题收敛 | PASS | 三种全页面截图 |
 | 第一条 Track Y=230–270px | PASS，实测 235px | `layout-metrics.json` |
 | 普通 Track 高度未被压缩 | PASS，图表 210px | 三种全页面截图 |
-| 自定义时间 Popover | PASS | [custom-time](../../../../diagnostic/phase-d0.1.2/1600x900-custom-time.png) |
-| Live 模式 | PASS | [live](../../../../diagnostic/phase-d0.1.2/1600x900-live.png) |
-| Track 放大/还原 | PASS，图表 520px | [expanded](../../../../diagnostic/phase-d0.1.2/1600x900-track-expanded.png) |
+| 自定义时间 Popover | PASS | `diagnostic/phase-d0.1.2/1600x900-custom-time.png`（历史本机证据，未纳入仓库） |
+| Live 模式 | PASS | `diagnostic/phase-d0.1.2/1600x900-live.png`（历史本机证据，未纳入仓库） |
+| Track 放大/还原 | PASS，图表 520px | `diagnostic/phase-d0.1.2/1600x900-track-expanded.png`（历史本机证据，未纳入仓库） |
 | 页面横向溢出 | PASS，工作区无可见横向滚动条 | 三种全页面截图 |
 
 ## 说明

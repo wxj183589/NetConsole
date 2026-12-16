@@ -28,8 +28,8 @@ D0.1.1 用户截图中第一条 Track 约从 Y=390px 开始，本轮以该截图
 
 ## 证据
 
-- [layout-metrics.json](../../../../diagnostic/phase-d0.1.2/layout-metrics.json)
-- [1309×780](../../../../diagnostic/phase-d0.1.2/1309x780-full.png)
-- [1600×900](../../../../diagnostic/phase-d0.1.2/1600x900-full.png)
-- [1920×1080](../../../../diagnostic/phase-d0.1.2/1920x1080-full.png)
+- `diagnostic/phase-d0.1.2/layout-metrics.json`（历史本机证据，未纳入仓库）
+- `diagnostic/phase-d0.1.2/1309x780-full.png`（历史本机证据，未纳入仓库）
+- `diagnostic/phase-d0.1.2/1600x900-full.png`（历史本机证据，未纳入仓库）
+- `diagnostic/phase-d0.1.2/1920x1080-full.png`（历史本机证据，未纳入仓库）
 

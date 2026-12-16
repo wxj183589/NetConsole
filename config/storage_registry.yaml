@@ -686,13 +686,6 @@
   ],
   "source_declarations": [
     {
-      "path": "scripts/dev/d2_real_data_readonly_audit.py",
-      "classification": "READ_ONLY_DATA_GATEWAY",
-      "reason": "immutable read-only audit of Ground and online MR databases under an explicit data root",
-      "storage_ids": ["site.ground.index", "site.vehicle_mr.online"],
-      "database_name_patterns": ["index.sqlite", "vehicle_mr_online.sqlite"]
-    },
-    {
       "path": "scripts/maintenance/incremental_online_mr_recovery.py",
       "classification": "MIGRATION_TOOL",
       "reason": "read-only historical Online MR source inspection with relationship mapping into an isolated candidate only",

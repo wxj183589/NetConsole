@@ -20,18 +20,9 @@
 
 截图：
 
-- [1309×780 归档](../../../diagnostic/phase-d1.0/1309x780-archive.png)
-- [1600×900 归档](../../../diagnostic/phase-d1.0/1600x900-archive.png)
-- [1920×1080 归档](../../../diagnostic/phase-d1.0/1920x1080-archive.png)
-- [自定义时间范围 Popover](../../../diagnostic/phase-d1.0/1600x900-custom-time-popover.png)
-- [回放播放中](../../../diagnostic/phase-d1.0/1600x900-replay-playing.png)
-- [事件原始证据](../../../diagnostic/phase-d1.0/1600x900-event-evidence.png)
-- [Track 放大](../../../diagnostic/phase-d1.0/1600x900-track-expanded.png)
-- [Track 高度调整](../../../diagnostic/phase-d1.0/1600x900-track-height-adjusted.png)
-- [Track 折叠](../../../diagnostic/phase-d1.0/1600x900-track-collapsed.png)
-- [切回合成 Live](../../../diagnostic/phase-d1.0/1600x900-synthetic-live.png)
+- 历史本机截图位于 `diagnostic/phase-d1.0/`，未纳入仓库：1309×780、1600×900、1920×1080、Popover、回放、事件、Track 放大/调整/折叠及合成 Live。
 
-像素和交互记录见 [electron-layout-metrics.json](../../../diagnostic/phase-d1.0/electron-layout-metrics.json)。放大 Track 的图表实测 520px；拖动后实测图表 290px；折叠后标题和统计仍保留。
+像素和交互记录见历史本机文件 `diagnostic/phase-d1.0/electron-layout-metrics.json`（未纳入仓库）。放大 Track 的图表实测 520px；拖动后实测图表 290px；折叠后标题和统计仍保留。
 
 ## 功能验收
 

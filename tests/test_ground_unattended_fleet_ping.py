@@ -6,6 +6,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from unittest.mock import Mock
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -196,7 +197,7 @@ def test_fleet_ping_restart_preserves_run_count_and_overlapping_summary(
     repo = GroundUnattendedRepository(
         tmp_path / "ground" / "index.sqlite", site_id="site-a"
     )
-    now = datetime.now().astimezone()
+    now = datetime.now(ZoneInfo(repo.get_profile().timezone))
     run_date = now.date().isoformat()
     repo.create_or_get_run(
         run_id="run-restart",

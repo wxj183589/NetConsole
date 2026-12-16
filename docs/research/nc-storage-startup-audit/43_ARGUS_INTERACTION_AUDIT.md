@@ -10,10 +10,10 @@
 
 | 状态 | 截图 |
 | --- | --- |
-| 1600×900，顶部和两条 Track | [01-1600x900-archive.png](../../../diagnostic/phase-d1.1/audit-baseline/01-1600x900-archive.png) |
-| 1309×780，顶部和部分第二条 Track | [02-1309x780-archive.png](../../../diagnostic/phase-d1.1/audit-baseline/02-1309x780-archive.png) |
-| 当前指标选择器 | [03-metric-picker-current.png](../../../diagnostic/phase-d1.1/audit-baseline/03-metric-picker-current.png) |
-| 事件面板与底部时间导航 | [04-bottom-events-navigator.png](../../../diagnostic/phase-d1.1/audit-baseline/04-bottom-events-navigator.png) |
+| 1600×900，顶部和两条 Track | `diagnostic/phase-d1.1/audit-baseline/01-1600x900-archive.png`（历史本机证据，未纳入仓库） |
+| 1309×780，顶部和部分第二条 Track | `diagnostic/phase-d1.1/audit-baseline/02-1309x780-archive.png`（历史本机证据，未纳入仓库） |
+| 当前指标选择器 | `diagnostic/phase-d1.1/audit-baseline/03-metric-picker-current.png`（历史本机证据，未纳入仓库） |
+| 事件面板与底部时间导航 | `diagnostic/phase-d1.1/audit-baseline/04-bottom-events-navigator.png`（历史本机证据，未纳入仓库） |
 
 ### 量化基线
 

@@ -12,7 +12,7 @@
 
 使用 `scripts/dev/d2_real_data_readonly_audit.py`，路径解析显式调用 `PathResolver(data_root=...)`。SQLite 使用 `mode=ro&immutable=1`，并设置 `PRAGMA query_only=ON`。Harness 不调用任何 Repository/Store 初始化器，不在备份目录写入缓存、WAL、索引或诊断文件。
 
-可复现输出：[d2-real-data-audit.json](../../../diagnostic/d2-real-data-audit.json)。
+可复现输出为历史本机文件 `diagnostic/d2-real-data-audit.json`（未纳入仓库）。
 
 ## 站点总体规模
 
