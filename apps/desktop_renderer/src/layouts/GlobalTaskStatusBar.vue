@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { getDatabaseUpgradeSnapshot } from '../api/databaseUpgrades'
+import { getActiveSiteRuntimeDatabaseStatus } from '../api/siteStorage'
 import { activeSiteContext } from '../stores/siteContext'
 import GlobalTaskCenter from '../task-center/components/GlobalTaskCenter.vue'
 import { isFeatureEnabled } from '../features'
@@ -9,14 +9,24 @@ import { useWorkspaceStore } from '../stores/workspace'
 
 const props = defineProps<{ backendOnline: boolean; dataRoot: string; unattendedStatus: string }>()
 const workspace = useWorkspaceStore()
-const databaseSummary = ref('')
+const databaseSummary = ref<'not_checked' | 'checking' | 'normal' | 'abnormal' | 'query_failed'>('not_checked')
 const databaseLoading = ref(false)
 let databaseGeneration = 0
+
+function databaseStatusLabel(status: 'not_checked' | 'checking' | 'normal' | 'abnormal' | 'query_failed'): string {
+  return {
+    not_checked: '未检查',
+    checking: '检查中',
+    normal: '正常',
+    abnormal: '异常',
+    query_failed: '查询失败',
+  }[status]
+}
 
 watch(() => [activeSiteContext.value?.siteId, props.backendOnline], () => {
   databaseGeneration++
   databaseLoading.value = false
-  databaseSummary.value = ''
+  databaseSummary.value = 'not_checked'
 })
 
 async function checkDatabaseStatus(): Promise<void> {
@@ -24,14 +34,11 @@ async function checkDatabaseStatus(): Promise<void> {
   const generation = ++databaseGeneration
   databaseLoading.value = true
   try {
-    const { databases } = await getDatabaseUpgradeSnapshot()
+    const result = await getActiveSiteRuntimeDatabaseStatus()
     if (generation !== databaseGeneration) return
-    const healthy = databases.filter(database => database.health_status === 'healthy').length
-    databaseSummary.value = databases.length
-      ? healthy + '/' + databases.length + ' ' + t('shell.database_healthy', '正常')
-      : t('shell.database_empty', '无数据库')
+    databaseSummary.value = result.status
   } catch {
-    if (generation === databaseGeneration) databaseSummary.value = t('shell.database_unavailable', '查询失败')
+    if (generation === databaseGeneration) databaseSummary.value = 'query_failed'
   } finally {
     if (generation === databaseGeneration) databaseLoading.value = false
   }
@@ -46,11 +53,10 @@ async function checkDatabaseStatus(): Promise<void> {
     </div>
     <div class="status-runtime">
       <GlobalTaskCenter status-bar />
-      <button v-if="isFeatureEnabled('module.database_upgrade')" class="status-database" type="button"
+      <button class="status-database" type="button"
         :disabled="!backendOnline || databaseLoading" @click="checkDatabaseStatus">
-        {{ t('shell.database', '数据库') }} · {{ databaseLoading ? '…' : databaseSummary || t('shell.database_check', '查看状态') }}
+        {{ t('shell.database', '数据库') }} · {{ databaseLoading ? databaseStatusLabel('checking') : databaseStatusLabel(databaseSummary) }}
       </button>
-      <span v-else class="status-database">{{ t('shell.database', '数据库') }} · {{ t('shell.status_unknown', '未确认') }}</span>
       <slot name="version" />
       <slot />
       <el-popover placement="top-end" :width="300" trigger="click">

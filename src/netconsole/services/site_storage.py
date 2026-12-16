@@ -1357,6 +1357,51 @@ class SiteApplicationService:
             ],
         }
 
+    def get_runtime_database_status(self) -> dict[str, object]:
+        """Check only the active site's primary database for the status bar.
+
+        This is intentionally a bounded read-only probe.  It does not inspect
+        MESH derived databases, scan the site tree, or run an integrity check.
+        """
+
+        site_id = self.active_site_id()
+        try:
+            site = self.registry.get(site_id)
+            database = (site.root_path / "db" / "devices.db").resolve()
+            if not database.is_file():
+                return {
+                    "site_id": site_id,
+                    "status": "abnormal",
+                    "message": "当前局点主数据库不存在",
+                    "path": str(database),
+                }
+            with closing(
+                sqlite3.connect(
+                    f"{database.as_uri()}?mode=ro",
+                    uri=True,
+                    timeout=1,
+                )
+            ) as connection:
+                connection.execute("SELECT 1").fetchone()
+            stat = database.stat()
+            return {
+                "site_id": site_id,
+                "status": "normal",
+                "message": "当前局点主数据库可读",
+                "path": str(database),
+                "size_bytes": stat.st_size,
+                "modified_at": datetime.fromtimestamp(
+                    stat.st_mtime, timezone.utc
+                ).isoformat(timespec="seconds"),
+            }
+        except (OSError, sqlite3.Error, SiteStorageError) as exc:
+            return {
+                "site_id": site_id,
+                "status": "query_failed",
+                "message": "当前局点主数据库查询失败",
+                "error_type": exc.__class__.__name__,
+            }
+
     def get_site(self, site_id: str) -> dict[str, object]:
         item = self.registry.get(site_id)
         from netconsole.services.site_lifecycle import SiteAuditService

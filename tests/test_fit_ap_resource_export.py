@@ -11,6 +11,7 @@ from tests.support.ac_management_web_fixture import build_ac_management_fixture
 from netconsole.core.database import Database
 from netconsole.repositories.ac_repository import AcRepository
 from netconsole.services.ac.fit_ap_resource_export import (
+    _optical_business_label,
     export_fit_ap_resource_xlsx,
     make_fit_ap_resource_filename,
 )
@@ -42,6 +43,15 @@ def _export(
         },
     )
     return output, result
+
+
+def test_optical_business_label_prioritizes_stale_and_preserves_raw_alarm() -> None:
+    assert _optical_business_label(type("Optical", (), {
+        "threshold_status": "正常", "data_freshness": "stale",
+    })()) == "数据过期"
+    assert _optical_business_label(type("Optical", (), {
+        "threshold_status": "链路断开", "data_freshness": "unknown",
+    })()) == "链路断开"
 
 
 def test_fit_ap_resource_export_keeps_one_ap_per_row_and_radio_details(tmp_path: Path) -> None:

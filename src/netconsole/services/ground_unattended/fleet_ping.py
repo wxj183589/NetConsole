@@ -304,6 +304,8 @@ class FleetPingSupervisor:
         self._stats: dict[str, _Stats] = {}
         self._buckets: dict[tuple[str, str, str, str], _Stats] = {}
         self._dirty_buckets: set[tuple[str, str, str, str]] = set()
+        self._summary_flush_interval_seconds = 2.0
+        self._last_summary_flush_monotonic = 0.0
         self._run_id = ""
         self._run_date = ""
         self._output_dir: Path | None = None
@@ -372,6 +374,7 @@ class FleetPingSupervisor:
             self._stats = {}
             self._buckets = {}
             self._dirty_buckets = set()
+            self._last_summary_flush_monotonic = 0.0
             self._sample_count = int(persisted_run.get("ping_sample_count") or sum(
                 int(row.get("raw_sample_count") or 0) for row in persisted_daily
             ))
@@ -442,8 +445,9 @@ class FleetPingSupervisor:
 
     def update_targets(self, targets: list[FleetPingTarget]) -> None:
         with self._lock:
-            self._flush_summaries_locked()
             desired = {item.target_ip: item for item in targets if item.target_ip}
+            if desired != self._targets:
+                self._flush_summaries_locked(force=True)
             removed = set(self._targets) - set(desired)
             added = set(desired) - set(self._targets)
             now = datetime.now().astimezone().isoformat(timespec="milliseconds")
@@ -507,12 +511,19 @@ class FleetPingSupervisor:
             addresses = tuple(sorted(desired))
         self._reconcile_shards(addresses)
 
-    def flush_summaries(self) -> None:
+    def flush_summaries(self, *, force: bool = True) -> None:
         with self._lock:
-            self._flush_summaries_locked()
+            self._flush_summaries_locked(force=force)
 
-    def _flush_summaries_locked(self) -> None:
+    def _flush_summaries_locked(self, *, force: bool = False) -> None:
         if not self._run_id:
+            return
+        if (
+            self._dirty_buckets
+            and not force
+            and time.monotonic() - self._last_summary_flush_monotonic
+            < self._summary_flush_interval_seconds
+        ):
             return
         now = datetime.now().astimezone().isoformat(timespec="milliseconds")
         pending = []
@@ -532,8 +543,10 @@ class FleetPingSupervisor:
             persisted_keys.append(key)
         # One transaction replaces hundreds of per-bucket connections while the
         # sampler lock is held. Keep every dirty bucket if the batch rolls back.
-        self.repository.upsert_ping_summaries(pending)
-        self._dirty_buckets.difference_update(persisted_keys)
+        if pending:
+            self.repository.upsert_ping_summaries(pending)
+            self._dirty_buckets.difference_update(persisted_keys)
+            self._last_summary_flush_monotonic = time.monotonic()
         # Retain one current bucket per target/kind, rather than a day's worth of
         # minute/AP windows. Late samples reload their persisted totals on demand.
         latest: dict[tuple[str, str], tuple[str, str, str, str]] = {}
@@ -577,7 +590,7 @@ class FleetPingSupervisor:
             self._workers = {}
             self._flush_sample_projections_locked()
             if self._run_id:
-                self.flush_summaries()
+                self.flush_summaries(force=True)
             if self._correlator:
                 self._correlator.close()
             self._correlator = None

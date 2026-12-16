@@ -228,6 +228,20 @@ def test_site_runtime_context_does_not_scan_site_contents(
     ]
 
 
+def test_site_runtime_database_status_checks_active_primary_database(
+    tmp_path: Path,
+) -> None:
+    client = _client(tmp_path)
+
+    response = client.get("/api/v1/sites/runtime-context/database")
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["site_id"] == "demo"
+    assert payload["status"] == "normal"
+    assert payload["size_bytes"] > 0
+
+
 def test_runtime_rebind_closes_old_jump_manager_before_starting_new_site(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

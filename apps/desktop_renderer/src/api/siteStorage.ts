@@ -237,6 +237,14 @@ export const getActiveSiteRuntimeContext = () => apiRequest<{
   registry_revision: string
   sites: Array<{ site_id: string; display_name: string; active: boolean }>
 }>('/api/v1/sites/runtime-context')
+export const getActiveSiteRuntimeDatabaseStatus = () => apiRequest<{
+  site_id: string
+  status: 'normal' | 'abnormal' | 'query_failed'
+  message: string
+  path?: string
+  size_bytes?: number
+  modified_at?: string
+}>('/api/v1/sites/runtime-context/database')
 export const getDataRoot = () => apiRequest<DataRootSnapshot>('/api/v1/storage/data-root')
 export const updateSite = (siteId: string, payload: { display_name: string; line_name: string | null; project_type: string | null }, authorizationToken = SITE_OPERATION_AUTHORIZATION.update) => apiRequest<SiteRecord>(`/api/v1/sites/${encodeURIComponent(siteId)}`, { method: 'PATCH', body: JSON.stringify({ ...payload, authorization_token: authorizationToken }) })
 export const getSiteSSHRelay = (siteId: string) => apiRequest<SiteSSHRelay>(`/api/v1/sites/${encodeURIComponent(siteId)}/ssh-relay`)

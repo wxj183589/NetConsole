@@ -564,13 +564,24 @@ defineExpose({ tableRef, availableWidth, resolvedTableWidth, recalculate, resetL
             </template>
             <template #default="scope">
               <!-- Element Plus probes for nested columns with a synthetic empty row. -->
-              <slot v-if="scope.$index !== -1" :name="`cell-${column.key}`" v-bind="scope" :column-definition="column">
-                <NcTableCell
-                  :value="cellValue(scope.row, column, scope.$index)"
-                  :align="column.align"
-                  :tooltip="column.showOverflowTooltip"
-                />
-              </slot>
+              <template v-if="scope.$index !== -1">
+                <div v-if="column.valueType === 'actions'" class="nc-data-table__actions-cell">
+                  <slot :name="`cell-${column.key}`" v-bind="scope" :column-definition="column">
+                    <NcTableCell
+                      :value="cellValue(scope.row, column, scope.$index)"
+                      :align="column.align"
+                      :tooltip="column.showOverflowTooltip"
+                    />
+                  </slot>
+                </div>
+                <slot v-else :name="`cell-${column.key}`" v-bind="scope" :column-definition="column">
+                  <NcTableCell
+                    :value="cellValue(scope.row, column, scope.$index)"
+                    :align="column.align"
+                    :tooltip="column.showOverflowTooltip"
+                  />
+                </slot>
+              </template>
             </template>
           </el-table-column>
         </template>
@@ -616,6 +627,7 @@ defineExpose({ tableRef, availableWidth, resolvedTableWidth, recalculate, resetL
 .nc-data-table--fill-remaining :deep(.el-table) { height: 100%; min-height: 0; }
 .nc-data-table__tools { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 8px; min-height: 34px; padding: 0 0 8px; }
 .nc-data-table__scroll { flex: 1; min-width: 0; min-height: 0; width: 100%; overflow: hidden; }
+.nc-data-table__actions-cell { display: flex; align-items: center; flex-wrap: nowrap; gap: 4px; min-width: max-content; white-space: nowrap; }
 .nc-data-table :deep(.el-table) { width: 100%; color: var(--nc-text-primary); font-size: var(--nc-font-size-base); }
 .nc-data-table :deep(.el-table__header th.el-table__cell) { height: var(--nc-table-row-height); padding: 0; background: var(--nc-table-header-bg); color: var(--nc-text-secondary); font-weight: 600; text-align: center; }
 .nc-data-table :deep(.el-table__body td.el-table__cell) { height: var(--nc-table-row-height); padding: 0; vertical-align: middle; }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -117,6 +118,29 @@ def test_failed_summary_write_retains_unpersisted_buckets_for_retry():
     assert len(repository.upsert_ping_summaries.call_args.args[0]) == 5
     assert not fleet._dirty_buckets
     assert all(row.raw == 1 for row in fleet._buckets.values())
+
+
+def test_non_forced_summary_flush_batches_recent_dirty_buckets():
+    repository = Mock()
+    repository.get_ping_summary.return_value = None
+    fleet = FleetPingSupervisor(repository=repository, site_id="site-a")
+    fleet._run_id = "batch-run"
+    address = "192.0.2.1"
+    fleet._targets[address] = FleetPingTarget(
+        address, "train-1", "train-1", "mr-1", "CT"
+    )
+    fleet._record_sample(
+        _sample(datetime(2026, 1, 1, tzinfo=timezone.utc), address), "shard-001"
+    )
+    fleet._last_summary_flush_monotonic = time.monotonic()
+
+    fleet.flush_summaries(force=False)
+
+    repository.upsert_ping_summaries.assert_not_called()
+    assert fleet._dirty_buckets
+    fleet.flush_summaries(force=True)
+    repository.upsert_ping_summaries.assert_called_once()
+    assert not fleet._dirty_buckets
 
 
 def test_summary_batch_rolls_back_all_rows_when_one_write_fails(tmp_path):

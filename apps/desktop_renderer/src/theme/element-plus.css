@@ -143,6 +143,12 @@ html[data-theme="dark"] {
   max-width: calc(100vw - 32px);
 }
 
+/* Keep top-right task notices below the Windows overlay controls when present. */
+.el-notification.el-notification--top-right {
+  top: calc(env(titlebar-area-height, 0px) + 16px) !important;
+  right: max(16px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100%) + 16px)) !important;
+}
+
 .nc-task-notification .nc-task-notification__content {
   display: grid;
   gap: 10px;

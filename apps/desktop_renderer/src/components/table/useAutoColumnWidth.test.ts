@@ -114,6 +114,14 @@ describe('automatic table column widths', () => {
     expect(width).toBeLessThanOrEqual(320)
   })
 
+  it('measures actions from valueType without a page-specific cellKind', () => {
+    const column: NcTableColumn<Row> = {
+      key: 'actions', label: '操作', valueType: 'actions', actionLabels: ['详情', '档案', '控制台'],
+    }
+    const width = calculateTableColumnWidths({ columns: [column], rows: [], measure }).actions
+    expect(width).toBeGreaterThan(180)
+  })
+
   it('fills a wider viewport by weighted business columns', () => {
     const columns: NcTableColumn<Row>[] = [
       { key: 'name', label: '名称', valueType: 'name', maxWidth: 300 },

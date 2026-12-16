@@ -192,7 +192,7 @@ const businessColumns: NcTableColumn<TracksideApBusinessRow>[] = [
   { key: 'ap_rx_power', label: t('optical.ap_rx', 'AP侧收光光衰'), valueType: 'number' },
   { key: 'ap_optical_status', label: t('optical.ap_status', 'AP侧光衰状态'), valueType: 'status', cellKind: 'tag' },
   { key: 'updated_at', label: t('trackside.snapshot.business_time', '业务更新时间'), valueType: 'datetime' },
-  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: [t('engineering.context', '工程上下文'), '端口光衰历史', '问题记录', '更新站点', '更新 AP'] },
+  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: [t('trackside.engineering.association', '工程关联'), t('engineering.context', '工程上下文'), '端口光衰历史', '问题记录', '更新站点', '更新 AP'] },
 ]
 
 const excludedColumns: NcTableColumn<TracksideApScopeExcluded>[] = [

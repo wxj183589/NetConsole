@@ -208,7 +208,7 @@ def export_fit_ap_resource_xlsx(
                 "lldp_status": detail.lldp.match_status,
                 "lldp_neighbor": detail.lldp.lldp_neighbor,
                 "lldp_neighbor_interface": detail.lldp.interface_name,
-                "optical_status": _status_label(detail.optical.optical_status),
+                "optical_status": _optical_business_label(detail.optical),
                 "rx_power": _power_text(detail.optical.rx_power),
                 "switch_rx_power": _power_text(detail.optical.switch_rx_power),
                 "tx_power": _power_text(detail.optical.tx_power),
@@ -307,10 +307,11 @@ def export_fit_ap_resource_xlsx(
                 cell.alignment = alignment
     status_fills = {
         "正常": "E2F0D9",
-        "一般告警": "FFF2CC",
-        "严重告警": "F4CCCC",
+        "光衰大": "F4CCCC",
         "离线": "E7E6E6",
         "无数据": "D9EAF7",
+        "数据过期": "D9EAF7",
+        "不适用": "E7E6E6",
     }
     for row in ap_sheet.iter_rows(min_row=2):
         for cell in row:
@@ -365,7 +366,7 @@ def _instruction_rows(
     online = sum(row["online_status"] == "在线" for row in ap_rows)
     offline = sum(row["online_status"] == "离线" for row in ap_rows)
     optical_normal = sum(row["optical_status"] == "正常" for row in ap_rows)
-    optical_abnormal = sum(row["optical_status"] in {"一般告警", "严重告警"} for row in ap_rows)
+    optical_abnormal = sum(row["optical_status"] == "光衰大" for row in ap_rows)
     lldp_normal = sum(bool(row["lldp_status"]) and "冲突" not in str(row["lldp_status"]) for row in ap_rows)
     rows = [
         ("文件名称", file_name),
@@ -465,6 +466,22 @@ def _filter_text(filters: dict[str, object]) -> str:
 
 def _status_label(value: str) -> str:
     return _STATUS_LABELS.get(str(value or ""), str(value or ""))
+
+
+def _optical_business_label(optical: object) -> str:
+    """Use the threshold projection while retaining invalid-data states."""
+
+    freshness = str(getattr(optical, "data_freshness", "") or "").strip().casefold()
+    if freshness in {"stale", "数据过期"}:
+        return "数据过期"
+    label = str(getattr(optical, "threshold_status", "") or "").strip()
+    if label in {"正常", "光衰大", "不适用", "无数据", "数据过期"}:
+        return label
+    # Keep a vendor/raw alarm visible when no current numeric threshold result
+    # exists; never turn an unknown alarm into a false "正常".
+    if label:
+        return label
+    return "无数据"
 
 
 def _display_mac(value: object) -> str:

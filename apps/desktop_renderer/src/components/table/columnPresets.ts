@@ -22,7 +22,7 @@ export const NC_COLUMN_WIDTH_PRESETS: Readonly<Record<NcColumnValueType, NcColum
   mileage: { minWidth: 130, maxWidth: 180 },
   description: { minWidth: 160, maxWidth: 480 },
   error: { minWidth: 180, maxWidth: 520 },
-  actions: { minWidth: 96, maxWidth: 240 },
+  actions: { minWidth: 96, maxWidth: 480 },
 })
 
 export function getColumnWidthPreset(valueType: NcColumnValueType): NcColumnWidthPreset {

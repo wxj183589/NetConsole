@@ -321,7 +321,9 @@ class HeartbeatSupervisor:
                 candidate = target
             targets.append(candidate)
         self.fleet_ping.update_targets(targets)
-        self.fleet_ping.flush_summaries()
+        # shortcut: summaries may lag by at most 2 seconds; stop and target
+        # transitions still force a flush in FleetPingSupervisor.
+        self.fleet_ping.flush_summaries(force=False)
         self._runtime_state = "HEARTBEAT_DEGRADED" if self.fleet_ping.last_error else "RUNNING"
 
     def _configure_heartbeat_targets(self, run_id: str, *, snapshot=None) -> list[HeartbeatTarget]:

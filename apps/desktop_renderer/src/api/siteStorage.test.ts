@@ -7,6 +7,7 @@ vi.mock('./client', () => ({ apiRequest: apiRequestMock }))
 import {
   applySiteRetention,
   getActiveSiteRuntimeContext,
+  getActiveSiteRuntimeDatabaseStatus,
   getLatestSiteRetention,
   scanSiteRetention,
 } from './siteStorage'
@@ -50,5 +51,11 @@ describe('site storage retention API', () => {
     await getActiveSiteRuntimeContext()
 
     expect(apiRequestMock).toHaveBeenCalledWith('/api/v1/sites/runtime-context')
+  })
+
+  it('loads the active-site primary database status', async () => {
+    await getActiveSiteRuntimeDatabaseStatus()
+
+    expect(apiRequestMock).toHaveBeenCalledWith('/api/v1/sites/runtime-context/database')
   })
 })

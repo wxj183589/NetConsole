@@ -139,6 +139,15 @@ def site_runtime_context(request: Request) -> dict[str, object]:
     return _call(_sites(request).get_runtime_context)
 
 
+@router.get(
+    "/sites/runtime-context/database",
+    summary="读取当前局点主数据库轻量状态",
+    dependencies=[Depends(_desktop)],
+)
+def site_runtime_database_status(request: Request) -> dict[str, object]:
+    return _call(_sites(request).get_runtime_database_status)
+
+
 @router.post(
     "/sites",
     status_code=status.HTTP_201_CREATED,

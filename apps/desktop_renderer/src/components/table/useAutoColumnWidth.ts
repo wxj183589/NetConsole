@@ -72,7 +72,7 @@ function calculateContentRequiredWidth<Row extends object>(
     const raw = column.measureValue ? column.measureValue(row, index) : readTableCellValue(row, column, index)
     contentWidth = Math.max(contentWidth, measure(displayTableValue(raw), font))
   })
-  if (column.cellKind === 'actions' && column.actionLabels?.length) {
+  if (column.valueType === 'actions' && column.actionLabels?.length) {
     contentWidth = column.actionLabels.reduce(
       (total, label) => total + measure(label, font) + ACTION_BUTTON_CHROME_WIDTH,
       0,
