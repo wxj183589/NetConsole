@@ -52,6 +52,8 @@ from netconsole.models.api.trackside_ap_business import (
     TracksideApPlanRowDTO,
     TracksideApPointTablePreviewDTO,
     TracksideApPointTableRowDTO,
+    TracksideApMaintenanceScopeDTO,
+    TracksideApMaintenanceScopeUpdateDTO,
     TracksideApScopeExcludedDTO,
     TracksideApScopeExcludedPageDTO,
     TracksideApUnmatchedOnlineDTO,
@@ -114,6 +116,7 @@ from netconsole.services.online_mr.collection_paths import OnlineMrCollectionPat
 from netconsole.services.online_mr.session_lifecycle import online_mr_session_resource_key
 from netconsole.services.rail_transit.base_data_query_service import RailTransitBaseDataQueryService
 from netconsole.services.rail_transit.effective_trackside_ap_scope import (
+    TRACKSIDE_AP_MAINTENANCE_SCOPE_METADATA_KEY,
     TracksideApScopeContext,
     resolve_effective_trackside_ap_scope_from_database,
 )
@@ -4952,6 +4955,90 @@ class RailTransitWebApplicationService:
         if not root.is_dir():
             raise RailTransitWebError("SITE_CONTEXT_INVALID", "当前局点不存在")
         return value
+
+    def get_trackside_ap_maintenance_scope(
+        self, site_id: str
+    ) -> TracksideApMaintenanceScopeDTO:
+        site_id = self._site(site_id)
+        raw = SiteManager(self.paths).load_site_metadata(site_id).get(
+            TRACKSIDE_AP_MAINTENANCE_SCOPE_METADATA_KEY
+        )
+        if not isinstance(raw, dict):
+            return TracksideApMaintenanceScopeDTO()
+        return TracksideApMaintenanceScopeDTO.model_validate(raw)
+
+    def validate_trackside_ap_maintenance_scope(
+        self,
+        site_id: str,
+        payload: TracksideApMaintenanceScopeUpdateDTO,
+    ) -> dict[str, object]:
+        site_id = self._site(site_id)
+        project_ids = list(
+            dict.fromkeys(value.strip() for value in payload.project_ids if value.strip())
+        )
+        published_ids = {
+            str(project.id)
+            for project in ApDesignRepository(
+                Database(self.paths.site_db_path(site_id))
+            ).list_projects()
+            if project.published_version_id
+        }
+        if sorted(set(project_ids) - published_ids):
+            raise RailTransitWebError(
+                "TRACKSIDE_AP_SCOPE_PROJECT_INVALID",
+                "只能选择已发布的正式 AP 项目",
+            )
+        overrides: list[dict[str, object]] = []
+        for override in payload.overrides:
+            values = override.model_dump()
+            level = values["level"]
+            required = {
+                "station": "station_id",
+                "device": "device_uuid",
+                "port": "device_uuid",
+                "ap": "ap_uuid or ap_mac",
+            }[level]
+            if level == "station" and not values["station_id"].strip():
+                raise RailTransitWebError(
+                    "TRACKSIDE_AP_SCOPE_RULE_INVALID",
+                    f"{level}级范围规则缺少 {required}",
+                )
+            if level == "device" and not values["device_uuid"].strip():
+                raise RailTransitWebError(
+                    "TRACKSIDE_AP_SCOPE_RULE_INVALID",
+                    f"{level}级范围规则缺少 {required}",
+                )
+            if level == "port" and (
+                not values["device_uuid"].strip()
+                or not values["interface_name"].strip()
+            ):
+                raise RailTransitWebError(
+                    "TRACKSIDE_AP_SCOPE_RULE_INVALID",
+                    f"{level}级范围规则需要 device_uuid 和 interface_name",
+                )
+            if level == "ap" and not values["ap_uuid"].strip() and not values["ap_mac"].strip():
+                raise RailTransitWebError(
+                    "TRACKSIDE_AP_SCOPE_RULE_INVALID",
+                    f"{level}级范围规则缺少 {required}",
+                )
+            overrides.append(
+                {
+                    key: value.strip() if isinstance(value, str) else value
+                    for key, value in values.items()
+                    if value not in ("", None)
+                }
+            )
+        return {"version": 1, "project_ids": project_ids, "overrides": overrides}
+
+    def save_trackside_ap_maintenance_scope(
+        self, site_id: str, values: dict[str, object]
+    ) -> TracksideApMaintenanceScopeDTO:
+        site_id = self._site(site_id)
+        SiteManager(self.paths).save_site_metadata(
+            site_id,
+            {TRACKSIDE_AP_MAINTENANCE_SCOPE_METADATA_KEY: values},
+        )
+        return TracksideApMaintenanceScopeDTO.model_validate(values)
 
     def _site_display_name(self, site_id: str) -> str:
         try:
