@@ -11,6 +11,7 @@ import pytest
 from netconsole.core.paths import PathResolver
 from netconsole.models.api.ground_unattended import GroundUnattendedProfileDTO
 from netconsole.models.api.rail_transit_base_data import RailTransitSummaryDTO
+from netconsole.models.task_state import TaskState
 from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
 )
@@ -421,6 +422,18 @@ def test_syslog_batch_submits_next_device_only_after_previous_finishes() -> None
     assert [item["device_uuid"] for item in submitted] == ["mr-1"]
     assert supervisor._manual_syslog_queue[0]["expanded_devices"] == ["mr-2"]
 
+    supervisor._record_syslog_stage(
+        "task-1", "mr-1", "JOIN", "CONNECTING", "正在连接 MR"
+    )
+    supervisor._record_syslog_stage(
+        "task-1", "mr-1", "JOIN", "AUTHENTICATING", "正在登录 MR"
+    )
+    assert [
+        payload["state"]
+        for _task_id, kind, payload in events
+        if kind == "state"
+    ] == [TaskState.RUNNING.value]
+
     futures[0].set_result(SimpleNamespace(config_status="CONFIG_SENT", audit_id="audit-1"))
     supervisor._collect_config_checks()
     assert supervisor._syslog_task_progress["task-1"]["current"] == 1
@@ -582,6 +595,11 @@ def test_syslog_batch_results_map_service_status_per_task() -> None:
 def test_running_syslog_batches_recover_independently_after_restart() -> None:
     class _TaskService:
         def list_tasks(self, *, statuses, limit, site_name):
+            assert statuses == {
+                TaskState.PENDING,
+                TaskState.STARTING,
+                TaskState.RUNNING,
+            }
             assert site_name == "site-a"
             return [
                 SimpleNamespace(

@@ -1066,7 +1066,13 @@ class GroundUnattendedSupervisor:
             return
         try:
             tasks = self.task_service.list_tasks(
-                statuses={TaskState.RUNNING}, limit=1000, site_name=self.site_id
+                statuses={
+                    TaskState.PENDING,
+                    TaskState.STARTING,
+                    TaskState.RUNNING,
+                },
+                limit=1000,
+                site_name=self.site_id,
             )
         except (AttributeError, TypeError, RuntimeError):
             LOGGER.warning("无法读取 Syslog 批次任务以恢复待处理设备", exc_info=True)
@@ -3630,6 +3636,19 @@ class GroundUnattendedSupervisor:
         progress = self._syslog_task_progress.get(task_id)
         if progress is not None:
             progress.setdefault("stages", {})[device_uuid] = stage
+            if not progress.get("started"):
+                progress["started"] = True
+                self._record_syslog_task_event(
+                    task_id,
+                    "state",
+                    {
+                        "state": TaskState.RUNNING.value,
+                        "current": progress.get("current", 0),
+                        "total": progress.get("total", 0),
+                        "stage": stage,
+                        "message": message,
+                    },
+                )
         self._record_syslog_task_event(
             task_id,
             "progress",
