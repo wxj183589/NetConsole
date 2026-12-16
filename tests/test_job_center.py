@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 
 from netconsole.core.paths import PathResolver
+from netconsole.models.task_snapshot import TaskSnapshot
+from netconsole.models.task_state import TERMINAL_TASK_STATES, TaskState
 from netconsole.services.background_job import BackgroundJob
 from tests.support.legacy_background_tasks import (
     BackgroundTaskCancelled,
@@ -33,6 +35,7 @@ from netconsole.services.job_center.job_registry import (
 )
 from netconsole.services.job_center.handlers import legacy_tasks
 from netconsole.services.job_center.job_runner import run_job
+from netconsole.services.job_center.task_application_service import TaskApplicationService
 from netconsole.services.job_center.worker_protocol import (
     bind_worker_protocol_stream,
     encode_event,
@@ -70,6 +73,35 @@ def test_registry_contains_all_existing_task_types() -> None:
         "wireless_scan_history_refresh",
         "wireless_scan_result_load",
     } <= tasks
+
+
+def test_task_state_transition_model_covers_every_state_and_rejects_late_overwrites() -> None:
+    active = frozenset({TaskState.PENDING, TaskState.STARTING, TaskState.RUNNING, TaskState.STOPPING})
+    def snapshot(state: TaskState) -> TaskSnapshot:
+        return TaskSnapshot(
+            task_id="model-task", task_type="model", task_name="模型任务", status=state,
+            created_time="2026-01-01T00:00:00Z", updated_time="2026-01-01T00:00:00Z",
+        )
+
+    for current in TaskState:
+        for target in TaskState:
+            allowed = TaskApplicationService._allowed_from(
+                snapshot(current), "state", {"state": target.value},
+            )
+            if current in TERMINAL_TASK_STATES:
+                expected = {current} if target is current else set()
+            elif target is TaskState.PENDING:
+                expected = {TaskState.PENDING}
+            elif target is TaskState.STARTING:
+                expected = {TaskState.PENDING, TaskState.STARTING}
+            elif target is TaskState.RUNNING:
+                expected = {TaskState.PENDING, TaskState.STARTING, TaskState.RUNNING}
+            else:
+                expected = active
+            assert allowed == expected, (current, target, allowed, expected)
+
+    for terminal in TERMINAL_TASK_STATES:
+        assert TaskApplicationService._allowed_from(snapshot(terminal), "finished", {}) == set()
 
 
 def test_legacy_wireless_scan_result_terminal_is_bounded(
