@@ -1226,6 +1226,7 @@ def create_app(
     app_logger.log_info(
         "RUNTIME_CAPABILITY_POLICY",
         f"mode={capability_policy.mode} cpu_workers={capability_policy.cpu_worker_limit} "
+        f"trackside_ap_concurrency={capability_policy.trackside_ap_concurrency_limit} "
         f"disk_maintenance={capability_policy.disk_maintenance_concurrency} "
         f"unattended_priority={capability_policy.unattended_priority}",
     )
@@ -1430,6 +1431,7 @@ def create_app(
         mesh_query_service=app.state.mesh_analysis_query_service,
         vehicle_mr_online_query_service=app.state.vehicle_mr_online_query_service,
         artifact_store=web_artifact_store,
+        runtime_concurrency_limit=capability_policy.trackside_ap_concurrency_limit,
     )
     app.state.mesh_bundle_application_service = MeshBundleApplicationService(
         paths,

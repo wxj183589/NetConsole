@@ -111,3 +111,25 @@ def test_invalid_persisted_values_are_normalized_without_losing_unknown_keys(
     assert persisted["language"] == "zh_CN"
     assert persisted["external_terminal/type"] == "securecrt"
     assert persisted["extension/owned"] == {"keep": True}
+
+
+def test_trackside_concurrency_defaults_and_legacy_values_are_normalized(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    fresh = SettingsStore(paths)
+    assert fresh.get_value("trackside_ap/max_device_concurrency") == 20
+
+    paths.settings_path.parent.mkdir(parents=True, exist_ok=True)
+    paths.settings_path.write_text(
+        json.dumps(
+            {
+                "trackside_ap/max_device_concurrency": 50,
+                "trackside_ap/max_switch_concurrency": 64,
+                "trackside_ap/max_fit_ap_concurrency": 500,
+            }
+        ),
+        encoding="utf-8",
+    )
+    restored = SettingsStore(paths)
+    assert restored.get_value("trackside_ap/max_device_concurrency") == 50
+    assert restored.get_value("trackside_ap/max_switch_concurrency") == 20
+    assert restored.get_value("trackside_ap/max_fit_ap_concurrency") == 500

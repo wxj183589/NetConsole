@@ -30,6 +30,10 @@ export interface TracksideApMaintenanceScope {
   project_ids: string[]
   overrides: TracksideApMaintenanceScopeOverride[]
 }
+export interface TracksideApConcurrency {
+  concurrency: number
+  options: number[]
+}
 export interface TracksideIssue {
   event_uuid: string
   ap_uuid: string
@@ -89,6 +93,17 @@ export function listTracksideApBusiness(params: {
     else if (value !== undefined && value !== '') query.set(key, String(value))
   }
   return apiRequest(`${root}/rows?${query}`)
+}
+
+export function getTracksideApConcurrency(): Promise<TracksideApConcurrency> {
+  return apiRequest(`${root}/concurrency`)
+}
+
+export function saveTracksideApConcurrency(concurrency: number): Promise<TracksideApConcurrency> {
+  return apiRequest(`${root}/concurrency`, {
+    method: 'PUT',
+    body: JSON.stringify({ concurrency }),
+  })
 }
 
 export function startTracksideApUpdate(payload: TracksideApUpdateRequest = {}): Promise<TracksideApTask> {

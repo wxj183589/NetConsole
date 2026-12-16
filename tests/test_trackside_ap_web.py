@@ -1520,7 +1520,13 @@ def test_trackside_update_job_calls_existing_collection_service(monkeypatch, tmp
     context = JobContext(
         "task-1",
         "trackside_ap_optical_update",
-        {"site_name": "demo", "db_path": str(tmp_path / "site.sqlite"), "station": "站点A", "concurrency": 512},
+        {
+            "site_name": "demo",
+            "db_path": str(tmp_path / "site.sqlite"),
+            "station": "站点A",
+            "concurrency": 500,
+            "runtime_concurrency_limit": 2,
+        },
         lambda stage, current, total, message: progress.append((stage, current, total, message)),
         lambda: False,
         PathResolver(app_root=tmp_path, data_root=tmp_path),
@@ -1530,7 +1536,8 @@ def test_trackside_update_job_calls_existing_collection_service(monkeypatch, tmp
 
     assert captured["site_id"] == "demo"
     assert captured["target_station"] == "站点A"
-    assert captured["concurrency"] == 512
+    assert captured["concurrency"] == 500
+    assert captured["runtime_concurrency_limit"] == 2
     assert captured["rows"] == _snapshot().rows
     assert result["session_id"] == "session-1"
     assert result["status"] == "PARTIAL_SUCCESS"
@@ -1755,11 +1762,38 @@ def test_trackside_application_starts_scoped_update(tmp_path: Path) -> None:
     assert "concurrency" not in update_job.params
 
     process.complete(update.task_id, {"success_count": 1})
-    explicit = service.start_trackside_ap_update("demo", station="站点B", concurrency=512)
-    assert process.jobs[explicit.task_id].params["concurrency"] == 512
+    explicit = service.start_trackside_ap_update("demo", station="站点B", concurrency=500)
+    assert process.jobs[explicit.task_id].params["concurrency"] == 500
 
 
-@pytest.mark.parametrize("value", [64, 128, 256, 512])
+def test_trackside_concurrency_setting_persists_and_returns_supported_options(tmp_path: Path) -> None:
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path)
+    paths.ensure_site_dirs("demo")
+    tasks = TaskApplicationService(paths=paths, site_name="demo")
+    process = FakeLocalProcessAdapter(tasks)
+    export = FakeExportProcessAdapter(tasks)
+    service = RailTransitWebApplicationService(
+        paths,
+        tasks,
+        process_adapter=process,  # type: ignore[arg-type]
+        export_adapter=export,  # type: ignore[arg-type]
+    )
+
+    assert service.get_trackside_ap_concurrency("demo").model_dump() == {
+        "concurrency": 20,
+        "options": [10, 20, 50, 100, 200, 500],
+    }
+    assert service.save_trackside_ap_concurrency("demo", 50).concurrency == 50
+    restarted = RailTransitWebApplicationService(
+        paths,
+        tasks,
+        process_adapter=process,  # type: ignore[arg-type]
+        export_adapter=export,  # type: ignore[arg-type]
+    )
+    assert restarted.get_trackside_ap_concurrency("demo").concurrency == 50
+
+
+@pytest.mark.parametrize("value", [10, 20, 50, 100, 200, 500])
 def test_trackside_update_request_accepts_supported_concurrency(value: int) -> None:
     assert TracksideApUpdateRequestDTO(concurrency=value).concurrency == value
 

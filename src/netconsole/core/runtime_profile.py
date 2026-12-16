@@ -219,6 +219,7 @@ def collect_and_write_host_environment_profile(path: Path, *, data_root: Path | 
 class RuntimeCapabilityPolicy:
     cpu_worker_limit: int = 4
     network_concurrency: int = 4
+    trackside_ap_concurrency_limit: int = 64
     disk_maintenance_concurrency: int = 1
     cache_warmup_enabled: bool = True
     mode: str = "standard"
@@ -256,6 +257,7 @@ class RuntimeCapabilityPolicy:
             return cls(
                 cpu_worker_limit=1 if low else 2,
                 network_concurrency=2 if low else 4,
+                trackside_ap_concurrency_limit=2 if low else 64,
                 disk_maintenance_concurrency=1,
                 cache_warmup_enabled=False,
                 mode=selected_mode.value,
@@ -265,6 +267,7 @@ class RuntimeCapabilityPolicy:
         return cls(
             cpu_worker_limit=1 if low else 4,
             network_concurrency=2 if low else 4,
+            trackside_ap_concurrency_limit=2 if low else 64,
             disk_maintenance_concurrency=1,
             cache_warmup_enabled=not low,
             mode=selected_mode.value,

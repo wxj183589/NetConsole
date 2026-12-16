@@ -27,8 +27,10 @@ const api = vi.hoisted(() => ({
   getTracksideApTask: vi.fn(),
   getTracksideApWpsTask: vi.fn(),
   getTracksideApBusinessExportProposal: vi.fn(),
+  getTracksideApConcurrency: vi.fn(),
   startTracksideApBusinessExport: vi.fn(),
   startTracksideApUpdate: vi.fn(),
+  saveTracksideApConcurrency: vi.fn(),
   syncTracksideWpsDocument: vi.fn(),
   testTracksideWpsTarget: vi.fn(),
   migrateTracksideWpsLegacyBinding: vi.fn(),
@@ -533,6 +535,11 @@ describe('TracksideApBusinessView mounted behavior', () => {
     for (const method of Object.values(api)) method.mockReset()
     setRendererFeaturesForTest(fullPackagedFeatureSnapshot)
     api.listTracksideApBusiness.mockResolvedValue(page())
+    api.getTracksideApConcurrency.mockResolvedValue({ concurrency: 20, options: [10, 20, 50, 100, 200, 500] })
+    api.saveTracksideApConcurrency.mockImplementation(async (concurrency: number) => ({
+      concurrency,
+      options: [10, 20, 50, 100, 200, 500],
+    }))
     api.listTracksideWpsTargets.mockResolvedValue([])
     api.updateTracksideWpsTarget.mockResolvedValue({})
     api.testTracksideWpsTarget.mockResolvedValue({ target_code: 'wps_standard_spreadsheet', result: {} })
@@ -2092,7 +2099,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await button(wrapper, '更新全部光衰').trigger('click')
     await flushPromises()
 
-    expect(api.startTracksideApUpdate).toHaveBeenLastCalledWith({ concurrency: 64 })
+    expect(api.startTracksideApUpdate).toHaveBeenLastCalledWith({ concurrency: 20 })
     expect(openTaskWindow).not.toHaveBeenCalled()
     expect(taskApi.listTasks).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).not.toContain('轨旁 AP 任务')
@@ -2106,13 +2113,13 @@ describe('TracksideApBusinessView mounted behavior', () => {
 
     await buttons(wrapper, '更新站点')[0].trigger('click')
     await flushPromises()
-    expect(api.startTracksideApUpdate).toHaveBeenLastCalledWith({ station: '站点A', concurrency: 64 })
+    expect(api.startTracksideApUpdate).toHaveBeenLastCalledWith({ station: '站点A', concurrency: 20 })
 
     await buttons(wrapper, '更新 AP')[0].trigger('click')
     await flushPromises()
     expect(api.startTracksideApUpdate).toHaveBeenLastCalledWith({
       ap_uuid: 'ap-1',
-      concurrency: 64,
+      concurrency: 20,
     })
 
     expect(buttons(wrapper, '更新 AP')[1].attributes('disabled')).toBeUndefined()
@@ -2120,21 +2127,23 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
     expect(api.startTracksideApUpdate).toHaveBeenLastCalledWith({
       ap_mac: '305f-277a-1880',
-      concurrency: 64,
+      concurrency: 20,
     })
     wrapper.unmount()
   })
 
-  it('offers the four supported concurrency values and sends the selected value', async () => {
+  it('offers the six supported concurrency values, persists the selection, and sends it', async () => {
     const wrapper = await mountView()
     const concurrency = wrapper.get('[data-testid="trackside-concurrency"]')
 
-    expect(concurrency.findAll('option').map((option) => option.attributes('value'))).toEqual(['', '64', '128', '256', '512'])
-    await concurrency.setValue('512')
+    expect(concurrency.findAll('option').map((option) => option.attributes('value'))).toEqual(['', '10', '20', '50', '100', '200', '500'])
+    await concurrency.setValue('500')
+    await flushPromises()
+    expect(api.saveTracksideApConcurrency).toHaveBeenLastCalledWith(500)
     await button(wrapper, '更新全部光衰').trigger('click')
     await flushPromises()
 
-    expect(api.startTracksideApUpdate).toHaveBeenLastCalledWith({ concurrency: 512 })
+    expect(api.startTracksideApUpdate).toHaveBeenLastCalledWith({ concurrency: 500 })
     wrapper.unmount()
   })
 
@@ -2160,7 +2169,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect(api.startTracksideApUpdate).toHaveBeenCalledOnce()
-    expect(api.startTracksideApUpdate).toHaveBeenCalledWith({ concurrency: 64 })
+    expect(api.startTracksideApUpdate).toHaveBeenCalledWith({ concurrency: 20 })
     expect(api.syncTracksideWpsDocument).toHaveBeenCalledOnce()
     expect(api.syncTracksideWpsDocument).toHaveBeenCalledWith({ expected_revision: 'rev-101', initialize_binding: false })
     expect(api.getTracksideApTask).toHaveBeenCalledWith('update-1')

@@ -27,6 +27,8 @@ from netconsole.models.api.trackside_ap_business import (
     TracksideApBusinessExportProposalDTO,
     TracksideApBusinessExportRequestDTO,
     TracksideApBusinessPageDTO,
+    TracksideApConcurrencyDTO,
+    TracksideApConcurrencyRequestDTO,
     TracksideApIssueActionDTO,
     TracksideApIssueDTO,
     TracksideApIssueHistoryDTO,
@@ -171,6 +173,32 @@ def rows(
         )
     except TracksideApBusinessSnapshotError as exc:
         _raise_snapshot_error(exc)
+
+
+@router.get("/concurrency", response_model=TracksideApConcurrencyDTO)
+def get_concurrency(request: Request) -> TracksideApConcurrencyDTO:
+    try:
+        return _application_service(request).get_trackside_ap_concurrency(_site_id(request))
+    except RailTransitWebError as exc:
+        _raise_error(exc)
+
+
+@router.put(
+    "/concurrency",
+    response_model=TracksideApConcurrencyDTO,
+    dependencies=[Depends(require_feature("capability.trackside_ap.update"))],
+)
+def put_concurrency(
+    request: Request,
+    payload: TracksideApConcurrencyRequestDTO,
+) -> TracksideApConcurrencyDTO:
+    try:
+        return _application_service(request).save_trackside_ap_concurrency(
+            _site_id(request),
+            payload.concurrency,
+        )
+    except RailTransitWebError as exc:
+        _raise_error(exc)
 
 
 @router.get(

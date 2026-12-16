@@ -23,6 +23,12 @@ from netconsole.application.web_export_process_adapter import WebExportProcessAd
 from netconsole.core.database import Database
 from netconsole.core import app_logger
 from netconsole.core.paths import PathResolver
+from netconsole.core.settings import (
+    DEFAULT_TRACKSIDE_AP_CONCURRENCY,
+    SettingsStore,
+    TRACKSIDE_AP_CONCURRENCY_OPTIONS,
+    normalize_trackside_ap_concurrency,
+)
 from netconsole.services.site_manager import SiteManager
 from netconsole.models.api.online_mr import (
     OnlineMrDownsampleMode,
@@ -43,6 +49,7 @@ from netconsole.models.api.trackside_ap_business import (
     ApManagementVlanPreviewDTO,
     EffectiveManagementNetworkDTO,
     TracksideApBusinessExportProposalDTO,
+    TracksideApConcurrencyDTO,
     TracksideApPlanDTO,
     TracksideApPlanDraftDTO,
     TracksideApOnlineStatusDTO,
@@ -321,6 +328,7 @@ class RailTransitWebApplicationService:
         mesh_query_service: MeshAnalysisQueryService | None = None,
         vehicle_mr_online_query_service: VehicleMrOnlineQueryService | None = None,
         artifact_store: WebArtifactStore | None = None,
+        runtime_concurrency_limit: int | None = None,
     ) -> None:
         self.paths = paths
         self.task_service = task_service
@@ -330,6 +338,7 @@ class RailTransitWebApplicationService:
         self.mesh_query_service = mesh_query_service or MeshAnalysisQueryService(paths)
         self.vehicle_mr_online_query_service = vehicle_mr_online_query_service or VehicleMrOnlineQueryService(paths)
         self.artifact_store = artifact_store or WebArtifactStore(paths, task_service)
+        self.runtime_concurrency_limit = runtime_concurrency_limit
         self.mesh_derived_data_repair_coordinator = MeshDerivedDataRepairCoordinator(
             paths,
             task_service,
@@ -2547,7 +2556,15 @@ class RailTransitWebApplicationService:
             ap_name=ap_name,
         )
         if concurrency is not None:
-            params["concurrency"] = max(1, min(int(concurrency), 512))
+            normalized_concurrency = normalize_trackside_ap_concurrency(concurrency)
+            if int(concurrency) != normalized_concurrency:
+                raise RailTransitWebError(
+                    "TRACKSIDE_AP_CONCURRENCY_INVALID",
+                    "轨旁 AP 并发必须是 10、20、50、100、200 或 500",
+                )
+            params["concurrency"] = normalized_concurrency
+        if self.runtime_concurrency_limit is not None:
+            params["runtime_concurrency_limit"] = max(1, int(self.runtime_concurrency_limit))
         ac_uuids = self._trackside_ap_optical_ac_uuids(
             site_id,
             station=params.get("station", ""),
@@ -2579,6 +2596,33 @@ class RailTransitWebApplicationService:
             trigger_source="api",
             on_complete=lambda _value: self.invalidate_trackside_ap_runtime_views(site_id),
         )
+
+    def get_trackside_ap_concurrency(self, site_id: str) -> TracksideApConcurrencyDTO:
+        self._site(site_id)
+        settings = SettingsStore(self.paths)
+        return TracksideApConcurrencyDTO(
+            concurrency=normalize_trackside_ap_concurrency(
+                settings.get_value("trackside_ap/max_device_concurrency", DEFAULT_TRACKSIDE_AP_CONCURRENCY)
+            ),
+            options=list(TRACKSIDE_AP_CONCURRENCY_OPTIONS),
+        )
+
+    def save_trackside_ap_concurrency(self, site_id: str, concurrency: int) -> TracksideApConcurrencyDTO:
+        self._site(site_id)
+        normalized = normalize_trackside_ap_concurrency(concurrency)
+        if int(concurrency) != normalized:
+            raise RailTransitWebError(
+                "TRACKSIDE_AP_CONCURRENCY_INVALID",
+                "轨旁 AP 并发必须是 10、20、50、100、200 或 500",
+            )
+        SettingsStore(self.paths).update_explicit(
+            {
+                "trackside_ap/max_device_concurrency": normalized,
+                "trackside_ap/max_switch_concurrency": normalized,
+                "trackside_ap/max_fit_ap_concurrency": normalized,
+            }
+        )
+        return self.get_trackside_ap_concurrency(site_id)
 
     def invalidate_trackside_ap_runtime_views(self, site_id: str) -> None:
         """清理轨旁运行态内存视图；数据库事实仍由下一次只读查询读取。"""

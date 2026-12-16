@@ -18,7 +18,7 @@ from netconsole.adapters.h3c.h3c_command_profile import H3cAcCommandProfile
 from netconsole.core import app_logger
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
-from netconsole.core.settings import SettingsStore
+from netconsole.core.settings import SettingsStore, normalize_trackside_ap_concurrency
 from netconsole.models.device import Device
 from netconsole.parsers.h3c.device_parser import parse_device
 from netconsole.parsers.h3c.ac.fit_ap_optical_parser import parse_fit_ap_optical
@@ -1654,7 +1654,9 @@ def _fit_ap_optical_collect_settings(paths: PathResolver) -> dict[str, object]:
     except Exception:
         return defaults
     return {
-        "max_fit_ap_concurrency": _int_setting(store.get_value("trackside_ap/max_fit_ap_concurrency", defaults["max_fit_ap_concurrency"]), defaults["max_fit_ap_concurrency"], minimum=1),
+        "max_fit_ap_concurrency": normalize_trackside_ap_concurrency(
+            store.get_value("trackside_ap/max_fit_ap_concurrency", defaults["max_fit_ap_concurrency"])
+        ),
         "adaptive_concurrency_enabled": bool(store.get_value("trackside_ap/adaptive_concurrency_enabled", defaults["adaptive_concurrency_enabled"])),
         "adaptive_retry_enabled": bool(store.get_value("trackside_ap/adaptive_retry_enabled", defaults["adaptive_retry_enabled"])),
         "retry_count": _int_setting(store.get_value("trackside_ap/retry_count", defaults["retry_count"]), defaults["retry_count"], minimum=0),

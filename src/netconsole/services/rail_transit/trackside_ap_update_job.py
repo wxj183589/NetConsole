@@ -67,6 +67,7 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
         scope_restricted=True,
         concurrency=context.params.get("concurrency"),
         task_id=context.job_id,
+        runtime_concurrency_limit=context.params.get("runtime_concurrency_limit"),
     )
     if int(result.fit_ap_optical_success_count or 0) > 0:
         ApIdentityQueryService(database).rebuild_index(

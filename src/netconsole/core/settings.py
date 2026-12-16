@@ -18,6 +18,16 @@ from netconsole.core.paths import PathResolver
 
 TASK_EVENT_RETENTION_DAYS_OPTIONS = (3, 7, 14, 30)
 DEFAULT_TASK_EVENT_RETENTION_DAYS = 7
+TRACKSIDE_AP_CONCURRENCY_OPTIONS = (10, 20, 50, 100, 200, 500)
+DEFAULT_TRACKSIDE_AP_CONCURRENCY = 20
+
+
+def normalize_trackside_ap_concurrency(value: object) -> int:
+    try:
+        normalized = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_TRACKSIDE_AP_CONCURRENCY
+    return normalized if normalized in TRACKSIDE_AP_CONCURRENCY_OPTIONS else DEFAULT_TRACKSIDE_AP_CONCURRENCY
 
 
 def normalize_task_event_retention_days(value: object) -> int:
@@ -57,9 +67,9 @@ DEFAULT_SETTINGS = {
     "external_tools/ipop_path": "",
     "last_export_path": "",
     "file_transfer_max_concurrency": 1,
-    "trackside_ap/max_device_concurrency": 64,
-    "trackside_ap/max_switch_concurrency": 64,
-    "trackside_ap/max_fit_ap_concurrency": 64,
+    "trackside_ap/max_device_concurrency": DEFAULT_TRACKSIDE_AP_CONCURRENCY,
+    "trackside_ap/max_switch_concurrency": DEFAULT_TRACKSIDE_AP_CONCURRENCY,
+    "trackside_ap/max_fit_ap_concurrency": DEFAULT_TRACKSIDE_AP_CONCURRENCY,
     "trackside_ap/connection_timeout_seconds": 10,
     "trackside_ap/command_timeout_seconds": 20,
     "trackside_ap/adaptive_concurrency_enabled": True,
@@ -209,6 +219,15 @@ class SettingsStore:
         if self.values.get("external_terminal/type") != terminal_type:
             self.values["external_terminal/type"] = terminal_type
             changed = True
+        for key in (
+            "trackside_ap/max_device_concurrency",
+            "trackside_ap/max_switch_concurrency",
+            "trackside_ap/max_fit_ap_concurrency",
+        ):
+            normalized_concurrency = normalize_trackside_ap_concurrency(self.values.get(key))
+            if self.values.get(key) != normalized_concurrency:
+                self.values[key] = normalized_concurrency
+                changed = True
         if changed and self.path.exists():
             self._dirty_keys.update(
                 key for key, value in self.values.items() if self._baseline.get(key) != value

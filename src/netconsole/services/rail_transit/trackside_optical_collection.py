@@ -23,7 +23,12 @@ from netconsole.core.optical_severity_engine import (
     normalize_zte_optical_record,
 )
 from netconsole.core.paths import PathResolver
-from netconsole.core.settings import SettingsStore
+from netconsole.core.settings import (
+    DEFAULT_TRACKSIDE_AP_CONCURRENCY,
+    SettingsStore,
+    TRACKSIDE_AP_CONCURRENCY_OPTIONS,
+    normalize_trackside_ap_concurrency,
+)
 from netconsole.models.device import Device
 from netconsole.parsers.zte.vlan import merge_interface_vlan_facts
 from netconsole.parsers.zte.zxr10 import merge_optical_snapshot as merge_zte_optical_snapshot
@@ -34,7 +39,6 @@ from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services import netmiko_connection
 from netconsole.services.ap_identity.normalizers import normalize_mac
 from netconsole.services.ac.fit_ap_optical_concurrency import (
-    DEFAULT_FIT_AP_OPTICAL_CONCURRENCY,
     fit_ap_optical_platform_concurrency_limit,
 )
 from netconsole.services.ac.ac_models import is_ac_device_type
@@ -61,8 +65,8 @@ TRACKSIDE_OPTICAL_COMMANDS = (
     "display transceiver diagnosis interface",
     "display interface brief",
 )
-DEFAULT_TRACKSIDE_OPTICAL_CONCURRENCY = DEFAULT_FIT_AP_OPTICAL_CONCURRENCY
-TRACKSIDE_OPTICAL_CONCURRENCY_OPTIONS = (64, 128, 256, 512)
+DEFAULT_TRACKSIDE_OPTICAL_CONCURRENCY = DEFAULT_TRACKSIDE_AP_CONCURRENCY
+TRACKSIDE_OPTICAL_CONCURRENCY_OPTIONS = TRACKSIDE_AP_CONCURRENCY_OPTIONS
 TRACKSIDE_OPTICAL_MAX_CONCURRENCY = max(TRACKSIDE_OPTICAL_CONCURRENCY_OPTIONS)
 TRACKSIDE_MAX_DEVICE_CONCURRENCY_KEY = "trackside_ap/max_device_concurrency"
 TRACKSIDE_MAX_SWITCH_CONCURRENCY_KEY = "trackside_ap/max_switch_concurrency"
@@ -629,6 +633,7 @@ def collect_trackside_optical(
     target_ap_name: str | None = None,
     scope_restricted: bool = False,
     task_id: str | None = None,
+    runtime_concurrency_limit: int | None = None,
 ) -> TracksideOpticalSessionResult:
     def stage(key: str, message: str | None = None, **details: object) -> None:
         text = message or STAGE_MESSAGES.get(key) or key
@@ -681,7 +686,10 @@ def collect_trackside_optical(
         directory.mkdir(parents=True, exist_ok=True)
     started_at = _now()
     cancel_event = cancel_event or Event()
-    platform_concurrency_limit = fit_ap_optical_platform_concurrency_limit()
+    platform_concurrency_limit = min(
+        fit_ap_optical_platform_concurrency_limit(),
+        max(1, int(runtime_concurrency_limit or fit_ap_optical_platform_concurrency_limit())),
+    )
     concurrency_settings = _trackside_concurrency_settings(paths, platform_concurrency_limit)
     requested_concurrency = _positive_int_setting(
         concurrency if concurrency is not None else concurrency_settings["device"],
@@ -727,72 +735,66 @@ def collect_trackside_optical(
         message = str(details.pop("message", "") or "正在刷新 AC FIT-AP 资源")
         progress_tracker.emit_stage("trackside_ap.ac_resource_refresh", message, **details)
 
-    with ThreadPoolExecutor(max_workers=1) as branch_executor:
-        stage("trackside_ap.ac_resource_refresh")
-        fit_future = branch_executor.submit(
-            _collect_fit_ap_optical_subtasks,
-            repository,
-            site_name,
-            paths,
-            fit_ap_requested_concurrency,
-            cancel_event,
-            effective_station or None,
-            target_ap_uuid,
-            target_ap_mac,
-            target_ap_name,
-            trackside_rows if scope_restricted else None,
-            progress_tracker.handle_fit_ap_event,
-            ac_progress,
-            platform_concurrency_limit,
-            task_id=task_id,
-            session_id=session_id,
-        )
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            stage("trackside_ap.switch.collect")
-            futures = []
-            for target in targets:
-                if cancel_event.is_set():
-                    skipped.append(TracksideSkippedTarget(target.name, target.target_type, "cancelled", target.host))
-                    continue
-                device_artifact_dir = (
-                    session_dir
-                    / re.sub(
-                        r"[^A-Za-z0-9._-]+",
-                        "-",
-                        str(target.device_uuid or target.name or "switch"),
-                    ).strip(".-")
+    stage("trackside_ap.switch.collect")
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = []
+        for target in targets:
+            if cancel_event.is_set():
+                skipped.append(TracksideSkippedTarget(target.name, target.target_type, "cancelled", target.host))
+                continue
+            device_artifact_dir = (
+                session_dir
+                / re.sub(
+                    r"[^A-Za-z0-9._-]+",
+                    "-",
+                    str(target.device_uuid or target.name or "switch"),
+                ).strip(".-")
+            )
+            futures.append(
+                executor.submit(
+                    _collect_one_target,
+                    target,
+                    device_artifact_dir,
+                    cancel_event,
+                    repository,
+                    paths,
+                    site_name,
                 )
-                futures.append(
-                    executor.submit(
-                        _collect_one_target,
-                        target,
-                        device_artifact_dir,
-                        cancel_event,
-                        repository,
-                        paths,
-                        site_name,
+            )
+        for future in as_completed(futures):
+            result = future.result()
+            if result.skipped_reason:
+                skipped.append(
+                    TracksideSkippedTarget(
+                        result.target.name,
+                        result.target.target_type,
+                        result.skipped_reason,
+                        result.target.host,
                     )
                 )
-            for future in as_completed(futures):
-                result = future.result()
-                if result.skipped_reason:
-                    skipped.append(
-                        TracksideSkippedTarget(
-                            result.target.name,
-                            result.target.target_type,
-                            result.skipped_reason,
-                            result.target.host,
-                        )
-                    )
-                    progress_tracker.mark_switch_skipped(result)
-                    continue
-                results.append(result)
-                progress_tracker.mark_switch_completed(
-                    result,
-                )
-        stage("trackside_ap.fit_ap.collect")
-        fit_ap_results, fit_ap_total, fit_ap_skipped, fit_ap_resource_failures = fit_future.result()
-        progress_tracker.mark_fit_ap_branch_done()
+                progress_tracker.mark_switch_skipped(result)
+                continue
+            results.append(result)
+            progress_tracker.mark_switch_completed(result)
+    stage("trackside_ap.fit_ap.collect")
+    fit_ap_results, fit_ap_total, fit_ap_skipped, fit_ap_resource_failures = _collect_fit_ap_optical_subtasks(
+        repository,
+        site_name,
+        paths,
+        fit_ap_requested_concurrency,
+        cancel_event,
+        effective_station or None,
+        target_ap_uuid,
+        target_ap_mac,
+        target_ap_name,
+        trackside_rows if scope_restricted else None,
+        progress_tracker.handle_fit_ap_event,
+        ac_progress,
+        platform_concurrency_limit,
+        task_id=task_id,
+        session_id=session_id,
+    )
+    progress_tracker.mark_fit_ap_branch_done()
     persistence_errors: list[dict[str, object]] = []
     persistence_started = time.monotonic()
     for result in results:
@@ -974,7 +976,7 @@ def collect_trackside_optical(
         "skipped_reason_counts": skipped_reason_counts,
         "concurrency": safe_requested_concurrency,
         "requested_concurrency": requested_concurrency,
-        "effective_concurrency": max_workers if targets else 0,
+        "effective_concurrency": max(max_workers if targets else 0, fit_ap_effective_concurrency),
         "platform_concurrency_limit": platform_concurrency_limit,
         "fit_ap_effective_concurrency": fit_ap_effective_concurrency,
         "round_summaries": fit_ap_round_summaries,
@@ -1039,7 +1041,7 @@ def collect_trackside_optical(
         rows_without_ap_identity=int(coverage.get("rows_without_ap_identity") or 0),
         current_lldp_identity_count=int(coverage.get("current_lldp_identity_count") or 0),
         requested_concurrency=requested_concurrency,
-        effective_concurrency=max_workers if targets else 0,
+        effective_concurrency=max(max_workers if targets else 0, fit_ap_effective_concurrency),
         platform_concurrency_limit=platform_concurrency_limit,
         fit_ap_effective_concurrency=fit_ap_effective_concurrency,
         fit_ap_round_summaries=fit_ap_round_summaries,
@@ -1159,15 +1161,7 @@ def _trackside_concurrency_settings(
         settings.get_value(TRACKSIDE_MAX_DEVICE_CONCURRENCY_KEY, DEFAULT_TRACKSIDE_OPTICAL_CONCURRENCY),
         safe_platform_limit,
     )
-    switch = _safe_trackside_concurrency(
-        settings.get_value(TRACKSIDE_MAX_SWITCH_CONCURRENCY_KEY, device),
-        safe_platform_limit,
-    )
-    fit_ap = _safe_trackside_concurrency(
-        settings.get_value(TRACKSIDE_MAX_FIT_AP_CONCURRENCY_KEY, device),
-        safe_platform_limit,
-    )
-    return {"device": device, "switch": switch, "fit_ap": fit_ap}
+    return {"device": device, "switch": device, "fit_ap": device}
 
 
 def _trackside_update_status(
@@ -1311,7 +1305,7 @@ def _failure_reason_counts(
 
 
 def _safe_trackside_concurrency(value: object, platform_limit: int) -> int:
-    return max(1, min(_positive_int_setting(value, DEFAULT_TRACKSIDE_OPTICAL_CONCURRENCY), int(platform_limit or 1)))
+    return max(1, min(normalize_trackside_ap_concurrency(value), int(platform_limit or 1)))
 
 
 def _positive_int_setting(value: object, default: int) -> int:

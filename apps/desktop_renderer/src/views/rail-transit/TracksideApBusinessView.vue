@@ -12,6 +12,7 @@ import { ApiRequestError } from '../../api/client'
 
 import {
   getTracksideApBusinessExportProposal,
+  getTracksideApConcurrency,
   getTracksideApOnlineStatus,
   getTracksideApTask,
   getTracksideApWpsTask,
@@ -19,6 +20,7 @@ import {
   listTracksideApBusiness,
   testTracksideWpsTarget,
   startTracksideApBusinessExport,
+  saveTracksideApConcurrency,
   startTracksideApUpdate,
   syncTracksideWpsDocument,
 } from '../../api/tracksideApBusiness'
@@ -99,8 +101,8 @@ const refreshing = ref(false)
 const taskSubmitting = ref(false)
 const wpsSyncing = ref(false)
 const updatingAndSyncing = ref(false)
-const selectedConcurrency = ref(64)
-const concurrencyOptions = [64, 128, 256, 512]
+const selectedConcurrency = ref(20)
+const concurrencyOptions = [10, 20, 50, 100, 200, 500]
 const wpsTargets = ref<WpsTracksideTarget[]>([])
 const wpsSiteId = ref('')
 const wpsConfigVisible = ref(false)
@@ -770,7 +772,35 @@ async function startTask(factory: () => Promise<TracksideApTask>, fallback: stri
 
 function selectedUpdateConcurrency(): number {
   const value = Number(selectedConcurrency.value)
-  return concurrencyOptions.includes(value) ? value : 64
+  return concurrencyOptions.includes(value) ? value : 20
+}
+
+async function loadConcurrency(): Promise<void> {
+  try {
+    const result = await getTracksideApConcurrency()
+    const value = Number(result.concurrency)
+    if (concurrencyOptions.includes(value)) selectedConcurrency.value = value
+  } catch {
+    selectedConcurrency.value = 20
+  }
+}
+
+async function saveConcurrency(value: unknown): Promise<void> {
+  const next = Number(value)
+  if (!concurrencyOptions.includes(next)) {
+    selectedConcurrency.value = 20
+    return
+  }
+  const previous = selectedConcurrency.value
+  selectedConcurrency.value = next
+  try {
+    const result = await saveTracksideApConcurrency(next)
+    const saved = Number(result.concurrency)
+    selectedConcurrency.value = concurrencyOptions.includes(saved) ? saved : next
+  } catch (reason) {
+    selectedConcurrency.value = previous
+    actionError.value = failure(reason, '轨旁 AP 并发配置保存失败')
+  }
 }
 
 function updatePayload(payload: TracksideApUpdateRequest = {}): TracksideApUpdateRequest {
@@ -1236,6 +1266,7 @@ onMounted(() => {
   window.addEventListener(OPTICAL_ALARM_THRESHOLD_CHANGED, handleOpticalThresholdChanged)
   void Promise.all([
     refreshBusinessProjection({ forceNewRevision: true }),
+    loadConcurrency(),
     taskStore.refresh().then(() => {
       currentTaskId.value = taskStore.tasks.find(
         (item) => businessTaskTypes.has(item.type) && activeStates.has(item.status),
@@ -1278,6 +1309,7 @@ onBeforeUnmount(() => {
           aria-label="光衰并发数"
           data-testid="trackside-concurrency"
           :disabled="updateActionsDisabled"
+          @change="saveConcurrency"
         >
           <el-option v-for="value in concurrencyOptions" :key="value" :label="`${value} 并发`" :value="value" />
         </el-select>

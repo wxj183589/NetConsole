@@ -79,6 +79,7 @@ def test_low_host_policy_clamps_noncritical_concurrency() -> None:
     policy = RuntimeCapabilityPolicy.from_profile(profile)
     assert policy.cpu_worker_limit == 1
     assert policy.network_concurrency == 2
+    assert policy.trackside_ap_concurrency_limit == 2
     assert policy.disk_maintenance_concurrency == 1
     assert policy.cache_warmup_enabled is False
 
@@ -93,12 +94,20 @@ def test_server_unattended_mode_reserves_noncritical_capacity(tmp_path: Path) ->
     assert policy.low_priority_work_enabled is False
     assert policy.cache_warmup_enabled is False
     assert policy.cpu_worker_limit == 2
+    assert policy.trackside_ap_concurrency_limit == 64
 
     settings = tmp_path / "settings.json"
     settings.write_text(json.dumps({"app/runtime_performance_mode": "server_unattended"}), encoding="utf-8")
     assert read_runtime_performance_mode(settings) is RuntimePerformanceMode.SERVER_UNATTENDED
     assert read_runtime_performance_mode(tmp_path / "missing.json") is RuntimePerformanceMode.STANDARD
 
+
+def test_standard_host_keeps_trackside_ap_headroom() -> None:
+    profile = HostEnvironmentProfile(
+        cpu={"logical_processors": ProfileValue(8, "test", "high")},
+        memory={"bytes": ProfileValue(16 * 1024**3, "test", "high")},
+    )
+    assert RuntimeCapabilityPolicy.from_profile(profile).trackside_ap_concurrency_limit == 64
 
 def test_runtime_policy_caps_noncritical_cpu_workers() -> None:
     policy = RuntimeCapabilityPolicy(cpu_worker_limit=2)

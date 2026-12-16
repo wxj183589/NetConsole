@@ -6389,7 +6389,7 @@ def test_trackside_fit_ap_default_collection_enumerates_all_h3c_ac_roles(
         repository,
         "demo",
         PathResolver(tmp_path),
-        concurrency=512,
+        concurrency=500,
         cancel_event=trackside_optical_collection.Event(),
         ac_progress_callback=progress_events.append,
     )
@@ -6401,7 +6401,7 @@ def test_trackside_fit_ap_default_collection_enumerates_all_h3c_ac_roles(
     assert {
         (max_workers, platform_limit, requested)
         for _device_uuid, max_workers, platform_limit, requested in optical_calls
-    } == {(expected_limit, expected_limit, 512)}
+        } == {(expected_limit, expected_limit, 500)}
     assert len(resource_calls) == len(optical_calls) == 2
     assert total == 2
     assert len(results) == 2
@@ -6528,12 +6528,12 @@ def test_trackside_collection_dedupes_by_device_id_and_uses_default_concurrency(
         ac_repository, repository, [{"ap_uuid": "ap-shared"}]
     )
 
-    assert DEFAULT_TRACKSIDE_OPTICAL_CONCURRENCY == 64
+    assert DEFAULT_TRACKSIDE_OPTICAL_CONCURRENCY == 20
     assert len(dedupe_targets([*switch_targets, *ap_targets])) == 1
     assert switch_targets[0].device_id == shared.id
 
 
-@pytest.mark.parametrize("concurrency", [64, 128, 256, 512])
+@pytest.mark.parametrize("concurrency", [10, 20, 50, 100, 200, 500])
 def test_trackside_optical_collection_runs_commands_writes_database_and_skips_raw_files(
     tmp_path, monkeypatch, concurrency
 ):
@@ -6986,7 +6986,7 @@ def test_trackside_update_combines_fit_ap_service_and_station_switch_collection(
     )
 
     assert resource_calls == [(ac.device_uuid, "demo", False)]
-    assert fit_calls == [(ac.device_uuid, "demo", 64, None, None, None, None)]
+    assert fit_calls == [(ac.device_uuid, "demo", 20, None, None, None, None)]
     assert result.fit_ap_total == 2
     assert result.fit_ap_current_target_count == 2
     assert result.fit_ap_connection_incomplete_count == 1

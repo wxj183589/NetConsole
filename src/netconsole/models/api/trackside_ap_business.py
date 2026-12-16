@@ -15,6 +15,7 @@ from netconsole.models.api.rail_transit_base_data import TracksideApDTO
 TracksideApIssueAction = Literal["confirm", "handle", "verify", "close"]
 TracksideApScopeOverrideLevel = Literal["station", "device", "port", "ap"]
 TracksideApScopeOverrideMode = Literal["include", "exclude"]
+TracksideApConcurrency = Literal[10, 20, 50, 100, 200, 500]
 
 
 class TracksideApMaintenanceScopeOverrideDTO(ApiModel):
@@ -364,7 +365,16 @@ class TracksideApUpdateRequestDTO(ApiModel):
     ap_uuid: str = ""
     ap_mac: str = ""
     ap_name: str = ""
-    concurrency: int | None = Field(default=None, ge=1, le=512)
+    concurrency: TracksideApConcurrency | None = None
+
+
+class TracksideApConcurrencyRequestDTO(ApiModel):
+    concurrency: TracksideApConcurrency
+
+
+class TracksideApConcurrencyDTO(ApiModel):
+    concurrency: TracksideApConcurrency
+    options: list[int] = Field(default_factory=list)
 
 
 class TracksideApBusinessExportProposalDTO(ApiModel):
