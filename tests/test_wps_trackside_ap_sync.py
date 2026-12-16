@@ -1321,32 +1321,28 @@ def test_workbook_dto_emits_stable_layout_types_for_real_business_columns(
         "normal",
         "normal",
         "normal",
+        "compact",
+        "normal",
         "identifier",
         "normal",
         "compact",
         "normal",
-        "compact",
         "normal",
+        "datetime",
         "datetime",
         "normal",
         "normal",
-        "long_text",
-        "normal",
     )
-    assert dto.column_layouts["E"] == {
+    assert dto.column_layouts["G"] == {
         "layout_type": "identifier",
         "min_width": 10.0,
         "max_width": 28.0,
         "wrap_text": False,
     }
-    assert dto.column_layouts["G"]["layout_type"] == "compact"
-    assert dto.column_layouts["N"] == {
-        "layout_type": "long_text",
-        "min_width": 16.0,
-        "max_width": 48.0,
-        "wrap_text": True,
-    }
-    assert dto.column_layouts["K"]["layout_type"] == "datetime"
+    assert dto.column_layouts["E"]["layout_type"] == "compact"
+    assert dto.column_layouts["I"]["layout_type"] == "compact"
+    assert dto.column_layouts["L"]["layout_type"] == "datetime"
+    assert dto.column_layouts["M"]["layout_type"] == "datetime"
 
 
 def test_workbook_dto_enforces_final_freeze_contract(tmp_path: Path) -> None:

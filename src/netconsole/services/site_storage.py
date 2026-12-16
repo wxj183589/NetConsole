@@ -2488,6 +2488,7 @@ class SitePackageService:
                     "site_id", "site_uuid", "display_name", "schema_version",
                     "sync_schema_version", "revision", "line_name", "system_type",
                     "network_domain", "created_at", "updated_at",
+                    "trackside_ap_maintenance_scope",
                 )
                 _atomic_json(site_root / "site_meta.json", {key: metadata[key] for key in safe_keys if key in metadata})
                 if check_cancel:

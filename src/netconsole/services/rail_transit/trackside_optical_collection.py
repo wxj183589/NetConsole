@@ -471,12 +471,20 @@ def is_connectable_device(device: Device) -> bool:
     return bool(target.host and target.username and target.password and target.port)
 
 
-def build_station_switch_targets(repository: DeviceRepository, site_name: str, station: str | None = None) -> tuple[list[TracksideOpticalTarget], list[TracksideSkippedTarget]]:
+def build_station_switch_targets(
+    repository: DeviceRepository,
+    site_name: str,
+    station: str | None = None,
+    *,
+    allowed_device_ids: set[str] | None = None,
+) -> tuple[list[TracksideOpticalTarget], list[TracksideSkippedTarget]]:
     groups = {group.id: group.name for group in DeviceGroupRepository(repository.database, site_name).list()}
     station_text = str(station or "").strip()
     targets: list[TracksideOpticalTarget] = []
     skipped: list[TracksideSkippedTarget] = []
     for device in sorted(repository.list(), key=lambda item: str(item.name or "").casefold()):
+        if allowed_device_ids is not None and str(device.device_uuid or "").strip() not in allowed_device_ids:
+            continue
         group_name = groups.get(device.group_id or -1, "")
         if station_text and (
             canonical_station_name(device.station).casefold()
@@ -619,6 +627,7 @@ def collect_trackside_optical(
     target_ap_uuid: str | None = None,
     target_ap_mac: str | None = None,
     target_ap_name: str | None = None,
+    scope_restricted: bool = False,
 ) -> TracksideOpticalSessionResult:
     def stage(key: str, message: str | None = None, **details: object) -> None:
         text = message or STAGE_MESSAGES.get(key) or key
@@ -638,7 +647,17 @@ def collect_trackside_optical(
         switch_scope = "ap_switch"
         switch_scope_reason = "target_station_unresolved"
     else:
-        switch_targets, switch_skipped = build_station_switch_targets(repository, site_name, effective_station or None)
+        scoped_device_ids = {
+            str(row.get("device_uuid") or "").strip()
+            for row in trackside_rows
+            if str(row.get("device_uuid") or "").strip()
+        }
+        switch_targets, switch_skipped = build_station_switch_targets(
+            repository,
+            site_name,
+            effective_station or None,
+            allowed_device_ids=None if target_ap_update or not scope_restricted else scoped_device_ids,
+        )
         switch_scope = "station" if effective_station else "all"
         switch_scope_reason = "station_scope" if effective_station else "full_scope"
     if target_ap_update:
@@ -720,6 +739,7 @@ def collect_trackside_optical(
             target_ap_uuid,
             target_ap_mac,
             target_ap_name,
+            trackside_rows if scope_restricted else None,
             progress_tracker.handle_fit_ap_event,
             ac_progress,
             platform_concurrency_limit,
@@ -1327,6 +1347,7 @@ def _collect_fit_ap_optical_subtasks(
     target_ap_uuid: str | None = None,
     target_ap_mac: str | None = None,
     target_ap_name: str | None = None,
+    trackside_rows: list[dict[str, object | None]] | None = None,
     fit_ap_progress_callback: Callable[[Mapping[str, object]], None] | None = None,
     ac_progress_callback: Callable[[Mapping[str, object]], None] | None = None,
     platform_concurrency_limit: int | None = None,
@@ -1337,6 +1358,16 @@ def _collect_fit_ap_optical_subtasks(
     )
     safe_concurrency = _safe_trackside_concurrency(concurrency, safe_platform_limit)
     ac_repository = AcRepository(repository.database)
+    allowed_ap_uuids = {
+        str(row.get("ap_uuid") or "").strip()
+        for row in trackside_rows or []
+        if str(row.get("ap_uuid") or "").strip()
+    }
+    allowed_ap_macs = {
+        normalize_mac(row.get("ap_mac"))
+        for row in trackside_rows or []
+        if normalize_mac(row.get("ap_mac"))
+    }
     results = []
     skipped: list[TracksideSkippedTarget] = []
     failures: list[dict[str, object]] = []
@@ -1406,6 +1437,15 @@ def _collect_fit_ap_optical_subtasks(
             target_ap_mac=target_ap_mac,
             target_ap_name=target_ap_name,
         )
+        if trackside_rows is not None:
+            resources = [
+                row
+                for row in resources
+                if (
+                    str(row.get("ap_uuid") or "").strip() in allowed_ap_uuids
+                    or normalize_mac(row.get("ap_mac")) in allowed_ap_macs
+                )
+            ]
         connectable_resources = [
             row for row in resources
             if row.get("ap_ip") and not is_fit_ap_offline(row)

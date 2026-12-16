@@ -771,6 +771,7 @@ class RailTransitWebApplicationService:
                     "construction_phase_id",
                     "project_phase_id",
                     "project_phase",
+                    "trackside_ap_maintenance_scope",
                     "display_name",
                 )
                 if key in site_metadata
@@ -1221,7 +1222,7 @@ class RailTransitWebApplicationService:
         metadata = SiteManager(self.paths).load_site_metadata(site_id)
         scope_context = TracksideApScopeContext.from_metadata(site_id, metadata)
         if project_id:
-            scope_context = replace(scope_context, project_id=project_id)
+            scope_context = replace(scope_context, project_id=project_id, project_ids=(project_id,))
         snapshot = load_trackside_ap_business_snapshot(
             DeviceRepository(database),
             site_id,
@@ -1419,7 +1420,12 @@ class RailTransitWebApplicationService:
             )
             scope_context = TracksideApScopeContext.from_metadata(site_id, metadata)
             if str(project_id or "").strip():
-                scope_context = replace(scope_context, project_id=str(project_id).strip())
+                selected_project_id = str(project_id).strip()
+                scope_context = replace(
+                    scope_context,
+                    project_id=selected_project_id,
+                    project_ids=(selected_project_id,),
+                )
             scope = resolve_effective_trackside_ap_scope_from_database(
                 database,
                 site_id=site_id,

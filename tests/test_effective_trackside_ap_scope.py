@@ -95,6 +95,131 @@ def test_published_plan_projection_does_not_mix_projects_without_selection() -> 
     assert rows == []
 
 
+def test_published_plan_projection_supports_configured_multi_project_scope() -> None:
+    points = [
+        SimpleNamespace(
+            project_id="phase-2", version_id="version-2", version_number=2,
+            owner_station_uid="station-a", owner_station_name="甲站",
+            point={"quantity": 10},
+        ),
+        SimpleNamespace(
+            project_id="phase-3", version_id="version-3", version_number=3,
+            owner_station_uid="station-b", owner_station_name="乙站",
+            point={"quantity": 20},
+        ),
+    ]
+
+    class _DesignRepository:
+        def published_points(self):
+            return points
+
+        def list_projects(self):
+            return [
+                SimpleNamespace(id="phase-2", name="二期"),
+                SimpleNamespace(id="phase-3", name="三期"),
+            ]
+
+    import netconsole.services.rail_transit.effective_trackside_ap_scope as scope_module
+
+    original = scope_module.ApDesignRepository
+    scope_module.ApDesignRepository = lambda _database: _DesignRepository()
+    try:
+        rows = _published_trackside_ap_plan_rows(
+            object(),
+            TracksideApScopeContext(
+                site_id="site",
+                project_ids=("phase-2", "phase-3"),
+                maintenance_scope={"project_ids": ["phase-2", "phase-3"]},
+            ),
+        )
+    finally:
+        scope_module.ApDesignRepository = original
+
+    assert [(row["project_id"], row["ap_count"]) for row in rows] == [
+        ("phase-2", 10),
+        ("phase-3", 20),
+    ]
+
+
+def test_port_scope_override_keeps_confirmed_port_without_formal_reference() -> None:
+    context = TracksideApScopeContext(
+        site_id="extension",
+        project_id="phase-2",
+        project_ids=("phase-2",),
+        maintenance_scope={
+            "project_ids": ["phase-2"],
+            "overrides": [{
+                "level": "port",
+                "mode": "include",
+                "device_uuid": "switch-13",
+                "interface_name": "GE0/0/1",
+            }],
+        },
+        formal_association_only=True,
+    )
+    scope = resolve_effective_trackside_ap_scope(
+        context=context,
+        station_rows=[],
+        plan_rows=[],
+        reference_rows=[],
+        resource_rows=[],
+    )
+
+    rows = scope.filter_switch_scope_rows([
+        {
+            "device_uuid": "switch-13",
+            "interface_name": "GE0/0/1",
+            "site": "13-逸盛路",
+            "ap_mac": "74ad-cba8-f400",
+        },
+        {
+            "device_uuid": "switch-13",
+            "interface_name": "GE0/0/11",
+            "site": "13-逸盛路",
+            "ap_mac": "74ad-cba8-f401",
+        },
+    ], switch_device_ids={"switch-13"})
+
+    assert [row["interface_name"] for row in rows] == ["GE0/0/1"]
+    assert rows[0]["scope_override_status"] == "include"
+
+
+def test_exact_port_override_wins_over_conflicting_station_default() -> None:
+    context = TracksideApScopeContext(
+        site_id="extension",
+        maintenance_scope={
+            "overrides": [
+                {"level": "station", "mode": "exclude", "station_id": "station:13"},
+                {
+                    "level": "port",
+                    "mode": "include",
+                    "device_uuid": "switch-13",
+                    "interface_name": "GE0/0/1",
+                },
+            ],
+        },
+    )
+    scope = resolve_effective_trackside_ap_scope(
+        context=context,
+        station_rows=[],
+        plan_rows=[],
+        reference_rows=[],
+        resource_rows=[],
+    )
+
+    rows = scope.filter_switch_scope_rows([
+        {
+            "device_uuid": "switch-13",
+            "interface_name": "GE0/0/1",
+            "station_id": "station:13",
+            "site": "13-逸盛路",
+        },
+    ], switch_device_ids={"switch-13"})
+
+    assert len(rows) == 1
+    assert rows[0]["scope_override_status"] == "include"
+
+
 def _station(row_id: int, name: str, node_uid: str, sort_order: int) -> dict[str, object]:
     return {
         "id": row_id,

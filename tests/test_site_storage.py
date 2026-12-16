@@ -70,8 +70,6 @@ def _set_device_station(
             (device_uuid, station_name, updated_at),
         )
         connection.commit()
-
-
 def _test_wps_protection(value: bytes, entropy: bytes) -> bytes:
     key = hashlib.sha256(entropy).digest()
     return bytes(item ^ key[index % len(key)] for index, item in enumerate(value))
@@ -1235,6 +1233,21 @@ def test_lightweight_package_round_trips_device_inventory_without_package_passwo
             ("2026-12-15T01:02:03Z", "2026-12-15T01:02:03Z"),
         )
         connection.commit()
+    SiteManager(paths).save_site_metadata(
+        "site-one",
+        {
+            "trackside_ap_maintenance_scope": {
+                "version": 1,
+                "project_ids": [],
+                "overrides": [{
+                    "level": "port",
+                    "mode": "include",
+                    "device_uuid": "device-1",
+                    "interface_name": "GigabitEthernet0/0/1",
+                }],
+            },
+        },
+    )
     for relative in (
         "history/device-history.json",
         "raw/capture.log",
@@ -1292,6 +1305,9 @@ def test_lightweight_package_round_trips_device_inventory_without_package_passwo
         assert "security/device-credentials.enc" not in names
         assert "checksums.json" in names
         assert "README.txt" in names
+        exported_metadata = json.loads(archive.read("site/site_meta.json"))
+        assert exported_metadata["trackside_ap_maintenance_scope"]["project_ids"] == []
+        assert exported_metadata["trackside_ap_maintenance_scope"]["overrides"][0]["device_uuid"] == "device-1"
     assert "device-management/devices.csv" not in names
     assert "ac-management/fit-ap-resources.csv" not in names
     assert manifest["ap_design_engineering"]["schema_version"] == 3
@@ -1408,6 +1424,8 @@ def test_lightweight_package_round_trips_device_inventory_without_package_passwo
     assert restored.password == secret
     target_root = target_paths.site_dir("restored-site")
     assert (target_root / drawing_path).read_bytes() == drawing.read_bytes()
+    restored_metadata = json.loads((target_root / "site_meta.json").read_text(encoding="utf-8"))
+    assert restored_metadata["trackside_ap_maintenance_scope"]["project_ids"] == []
     assert target_terminal.settings()["font_size"] == 12
     profile = json.loads((target_root / "files/terminal/migration-display-profile.json").read_text(encoding="utf-8"))
     assert profile["font_size"] == 18

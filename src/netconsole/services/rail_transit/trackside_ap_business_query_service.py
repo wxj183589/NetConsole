@@ -45,6 +45,7 @@ from netconsole.services.rail_transit.trackside_ap_business_snapshot import (
 )
 from netconsole.services.rail_transit.effective_trackside_ap_scope import (
     TracksideApScopeContext,
+    configured_maintenance_device_ids,
 )
 
 class TracksideApBusinessQueryService:
@@ -85,10 +86,14 @@ class TracksideApBusinessQueryService:
             SiteManager(self.paths).load_site_metadata(site_id),
         )
         items: list[TracksideSwitchDeviceDTO] = []
-        for device in filter_current_debug_devices(repository.list(device_type="SW")):
+        for device in filter_current_debug_devices(
+            repository.list(device_type="SW"),
+            include_device_ids=configured_maintenance_device_ids(scope_context),
+        ):
             if not is_trackside_device_eligible(
                 device,
                 project_phase=scope_context.project_phase,
+                include_device_ids=configured_maintenance_device_ids(scope_context),
             ):
                 continue
             try:
@@ -136,6 +141,7 @@ class TracksideApBusinessQueryService:
             scope_context = replace(
                 scope_context,
                 project_id=str(project_id).strip(),
+                project_ids=(str(project_id).strip(),),
                 formal_association_only=True,
             )
         with profile_repository("trackside.business_snapshot"):

@@ -15,6 +15,7 @@ from netconsole.repositories.ac_repository import AcRepository, TRACKSIDE_AP_PLA
 from netconsole.repositories.ap_design_repository import ApDesignRepository
 from netconsole.models.api.rail_ap_design import PublishedDesignPoint
 from netconsole.services.ap_identity.normalizers import normalize_mac
+from netconsole.utils.interface_normalize import normalize_interface_name
 from netconsole.services.ap_online_overview import is_fit_ap_online
 from netconsole.services.neighbor_matcher import (
     NeighborDeviceIdentityIndex,
@@ -62,15 +63,25 @@ _FALSE_VALUES = {"0", "false", "no", "off", "disabled", "否"}
 _BASE_DATA_MISSING_REASON = (
     "在线 AP 尚未匹配轨旁 AP 基础资料；基础资料仅作补充，不影响业务生成。"
 )
+TRACKSIDE_AP_MAINTENANCE_SCOPE_METADATA_KEY = "trackside_ap_maintenance_scope"
+_SCOPE_OVERRIDE_LEVELS = ("station", "device", "port", "ap")
+
+
+def _clean_scope_ids(value: object) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple, set)):
+        return ()
+    return tuple(dict.fromkeys(str(item or "").strip() for item in value if str(item or "").strip()))
 
 
 @dataclass(frozen=True)
 class TracksideApScopeContext:
     site_id: str
     project_id: str = ""
+    project_ids: tuple[str, ...] = ()
     line_name: str = ""
     project_phase: str = ""
     formal_association_only: bool = False
+    maintenance_scope: Mapping[str, object] = field(default_factory=dict, compare=False)
 
     @classmethod
     def from_metadata(
@@ -79,16 +90,28 @@ class TracksideApScopeContext:
         metadata: Mapping[str, object] | None = None,
     ) -> "TracksideApScopeContext":
         values = metadata or {}
+        raw_scope = values.get(TRACKSIDE_AP_MAINTENANCE_SCOPE_METADATA_KEY)
+        maintenance_scope = dict(raw_scope) if isinstance(raw_scope, Mapping) else {}
+        configured_project_ids = _clean_scope_ids(maintenance_scope.get("project_ids"))
+        explicit_project_id = str(
+            values.get("rail_ap_design_project_id")
+            or values.get("ap_design_project_id")
+            or values.get("formal_project_id")
+            or ""
+        ).strip()
+        metadata_project_id = str(
+            values.get("project_id")
+            or ""
+        ).strip()
+        project_ids = (
+            (explicit_project_id,)
+            if explicit_project_id
+            else configured_project_ids or ((metadata_project_id,) if metadata_project_id else ())
+        )
         return cls(
             site_id=str(site_id or "").strip(),
-            project_id=str(
-                values.get("rail_ap_design_project_id")
-                or values.get("ap_design_project_id")
-                or values.get("formal_project_id")
-                or values.get("project_id")
-                or site_id
-                or ""
-            ).strip(),
+            project_id=project_ids[0] if project_ids else str(site_id or "").strip(),
+            project_ids=project_ids,
             line_name=str(values.get("line_name") or "").strip(),
             project_phase=str(
                 values.get("construction_phase_id")
@@ -100,8 +123,126 @@ class TracksideApScopeContext:
                 values.get("rail_ap_design_project_id")
                 or values.get("ap_design_project_id")
                 or values.get("formal_project_id")
-            ),
+            ) or bool(configured_project_ids),
+            maintenance_scope=maintenance_scope,
         )
+
+    @property
+    def selected_project_ids(self) -> tuple[str, ...]:
+        values = self.project_ids or (
+            (self.project_id,)
+            if self.project_id
+            else ()
+        )
+        return tuple(dict.fromkeys(project_id.strip() for project_id in values if project_id.strip()))
+
+
+def _scope_override_decision(
+    row: Mapping[str, object | None],
+    metadata: Mapping[str, object],
+    context: TracksideApScopeContext,
+) -> tuple[str, str]:
+    raw_rules = context.maintenance_scope.get("overrides")
+    if not isinstance(raw_rules, (list, tuple)):
+        return "", ""
+    values = {**metadata, **row}
+    station_id = str(
+        values.get("station_id")
+        or values.get("station_node_uid")
+        or values.get("station_uid")
+        or ""
+    ).strip()
+    device_uuid = str(
+        values.get("device_uuid")
+        or values.get("switch_device_uuid")
+        or values.get("switch_id")
+        or ""
+    ).strip()
+    interface_name = normalize_interface_name(
+        values.get("interface_name")
+        or values.get("port")
+        or values.get("local_interface")
+        or values.get("lldp_local_interface")
+        or ""
+    ).casefold()
+    ap_uuid = str(values.get("ap_uuid") or "").strip()
+    ap_mac = normalize_mac(
+        values.get("ap_mac")
+        or values.get("ap_mac_norm")
+        or values.get("ap_mac_display")
+    ) or ""
+    targets = {
+        "station": {station_id} if station_id else set(),
+        "device": {device_uuid} if device_uuid else set(),
+        "port": {(device_uuid, interface_name)} if device_uuid and interface_name else set(),
+        "ap": {("uuid", ap_uuid)} if ap_uuid else set(),
+    }
+    if ap_mac:
+        targets["ap"].add(("mac", ap_mac))
+    matches: list[tuple[str, str]] = []
+    for raw_rule in raw_rules:
+        if not isinstance(raw_rule, Mapping):
+            continue
+        level = str(raw_rule.get("level") or "").strip().casefold()
+        mode = str(raw_rule.get("mode") or "").strip().casefold()
+        if level not in _SCOPE_OVERRIDE_LEVELS or mode not in {"include", "exclude"}:
+            continue
+        if level == "station":
+            matched = str(raw_rule.get("station_id") or "").strip() in targets[level]
+        elif level == "device":
+            matched = str(raw_rule.get("device_uuid") or "").strip() in targets[level]
+        elif level == "port":
+            matched = (
+                str(raw_rule.get("device_uuid") or "").strip(),
+                normalize_interface_name(
+                    raw_rule.get("interface_name") or raw_rule.get("port") or ""
+                ).casefold(),
+            ) in targets[level]
+        else:
+            matched = (
+                ("uuid", str(raw_rule.get("ap_uuid") or "").strip()) in targets[level]
+                or ("mac", normalize_mac(raw_rule.get("ap_mac")) or "") in targets[level]
+            )
+        if matched:
+            matches.append((level, mode))
+    if not matches:
+        return "", ""
+    highest_level = max(_SCOPE_OVERRIDE_LEVELS.index(level) for level, _mode in matches)
+    highest_matches = [
+        (level, mode)
+        for level, mode in matches
+        if _SCOPE_OVERRIDE_LEVELS.index(level) == highest_level
+    ]
+    modes = {mode for _level, mode in highest_matches}
+    if len(modes) > 1:
+        return "conflict", "同一层级稳定身份同时存在纳入和排除规则。"
+    level = highest_matches[0][0]
+    return next(iter(modes)), f"{level}级运维范围覆盖。"
+
+
+def _has_explicit_port_scope(context: TracksideApScopeContext, device_uuid: str) -> bool:
+    raw_rules = context.maintenance_scope.get("overrides")
+    return any(
+        isinstance(rule, Mapping)
+        and str(rule.get("level") or "").strip().casefold() == "port"
+        and str(rule.get("device_uuid") or "").strip() == device_uuid
+        for rule in raw_rules or ()
+    ) if isinstance(raw_rules, (list, tuple)) else False
+
+
+def configured_maintenance_device_ids(context: TracksideApScopeContext) -> set[str]:
+    raw_scope = getattr(context, "maintenance_scope", {})
+    raw_rules = raw_scope.get("overrides") if isinstance(raw_scope, Mapping) else None
+    if not isinstance(raw_rules, (list, tuple)):
+        return set()
+    return {
+        str(rule.get("device_uuid") or "").strip()
+        for rule in raw_rules
+        if isinstance(rule, Mapping)
+        and str(rule.get("mode") or "").strip().casefold() == "include"
+        and str(rule.get("level") or "").strip().casefold() in {"device", "port"}
+        and str(rule.get("device_uuid") or "").strip()
+    }
 
 
 @dataclass(frozen=True)
@@ -511,10 +652,30 @@ class EffectiveTracksideApScope:
             device_id = str(row.get("device_uuid") or "").strip()
             if switch_device_ids and device_id not in switch_device_ids:
                 continue
+            override_mode, override_reason = _scope_override_decision(
+                row,
+                _metadata(row.get("raw_payload_json")),
+                self.context,
+            )
+            if override_mode == "exclude":
+                continue
+            if (
+                override_mode != "include"
+                and device_id
+                and _has_explicit_port_scope(self.context, device_id)
+            ):
+                continue
             reference = self.match_reference(row)
-            if reference is None and self._has_excluded_reference_match(row):
+            if (
+                reference is None
+                and self._has_excluded_reference_match(row)
+                and override_mode != "include"
+            ):
                 continue
             enriched = dict(row)
+            if override_mode:
+                enriched["scope_override_status"] = override_mode
+                enriched["scope_override_reason"] = override_reason
             if reference is not None:
                 enriched.update(
                     {
@@ -536,15 +697,17 @@ class EffectiveTracksideApScope:
                     # Device management defines the switch-port business
                     # skeleton. A formal base-data station ID is optional
                     # enrichment and must not suppress that runtime row.
-                    if switch_device_ids is None or not station_name:
+                    if switch_device_ids is None or (not station_name and override_mode != "include"):
                         continue
+                    if not station_name and override_mode == "include":
+                        station_name = "待确认站点"
                     enriched["site"] = station_name
                     enriched["site_name"] = station_name
                     enriched["station_id"] = ""
                     enriched["effective_station_id"] = ""
                     enriched["station_consistency_status"] = "unresolved"
                     enriched["station_consistency_reason"] = "STATION_ID_MISSING"
-                elif station_id in self.station_scope_ids:
+                elif station_id in self.station_scope_ids or override_mode == "include":
                     enriched["station_id"] = station_id
                     enriched["site"] = self.station_names.get(station_id, station_name)
                     enriched["site_name"] = enriched["site"]
@@ -838,9 +1001,10 @@ def _selected_published_design_points(
         return [] if design_repository.list_projects() else None
     project_ids = {str(point.project_id or "").strip() for point in published_points}
     project_ids.discard("")
-    requested_project_id = str(context.project_id or "").strip()
-    if requested_project_id and requested_project_id != str(context.site_id or "").strip():
-        selected_project_ids = {requested_project_id} if requested_project_id in project_ids else set()
+    requested_project_ids = set(context.selected_project_ids)
+    requested_project_ids.discard(str(context.site_id or "").strip())
+    if requested_project_ids:
+        selected_project_ids = requested_project_ids & project_ids
     elif len(project_ids) == 1:
         selected_project_ids = project_ids
     else:
@@ -1141,6 +1305,42 @@ def resolve_effective_trackside_ap_scope(
         binding_source = "base_data"
         if context.formal_association_only and not reference_id and reason == _BASE_DATA_MISSING_REASON:
             reason = "当前正式发布版本未建立该 FIT-AP 的人工确认关联。"
+        override_mode, override_reason = _scope_override_decision(
+            resource,
+            {},
+            context,
+        )
+        if override_mode == "conflict":
+            reason = override_reason
+        elif not reference_id and override_mode == "include":
+            mac = normalize_mac(resource.get("ap_mac")) or ""
+            station_ids = runtime_station_index.get(mac, set())
+            if len(station_ids) != 1:
+                resolved_station_id, _station_reason = _resolve_station_id(
+                    resource,
+                    {},
+                    station_aliases,
+                    station_node_uids,
+                )
+                station_ids = {resolved_station_id} if resolved_station_id else set()
+            if len(station_ids) == 1:
+                station_id = next(iter(station_ids))
+                reference_id = f"maintenance-scope:{resource.get('ap_uuid') or mac}"
+                runtime_reference = EffectiveTracksideApReference(
+                    reference_id=reference_id,
+                    station_id=station_id,
+                    station_name=station_names.get(station_id, ""),
+                    ap_name=str(resource.get("ap_name") or "").strip(),
+                    ap_mac=mac,
+                    ap_uuid=str(resource.get("ap_uuid") or "").strip(),
+                    operation_status="included",
+                    project_phase=context.project_phase,
+                    row={"_scope_binding_source": "maintenance_scope_override"},
+                )
+                scope_references[reference_id] = runtime_reference
+                eligible_identity_index.setdefault(("mac", mac), set()).add(reference_id)
+                binding_source = "maintenance_scope_override"
+                reason = ""
         if not reference_id and reason == _BASE_DATA_MISSING_REASON:
             mac = normalize_mac(resource.get("ap_mac")) or ""
             station_ids = runtime_station_index.get(mac, set())
@@ -1871,8 +2071,18 @@ def _reference_exclusion_reason(
     row_site_id = str(row.get("site_id") or metadata.get("site_id") or "").strip()
     if row_site_id and row_site_id != context.site_id:
         return "不属于当前局点。"
+    override_mode, override_reason = _scope_override_decision(row, metadata, context)
+    if override_mode == "conflict":
+        return override_reason
+    explicit_scope_include = override_mode == "include"
     row_project_id = str(metadata.get("project_id") or "").strip()
-    if row_project_id and context.project_id and row_project_id != context.project_id:
+    selected_project_ids = set(context.selected_project_ids)
+    if (
+        row_project_id
+        and selected_project_ids
+        and row_project_id not in selected_project_ids
+        and not explicit_scope_include
+    ):
         return "不属于当前项目。"
     row_line_name = str(row.get("line_name") or metadata.get("line_name") or "").strip()
     if (
@@ -1881,15 +2091,15 @@ def _reference_exclusion_reason(
         and _scope_token(row_line_name) != _scope_token(context.line_name)
     ):
         return "不属于当前线路。"
-    if _scope_token(operation_status) not in _IN_SERVICE_STATES:
+    if _scope_token(operation_status) not in _IN_SERVICE_STATES and not explicit_scope_include:
         return "当前工作状态不是参与当前调试。"
     for key in ("enabled", "include_in_statistics", "participates_in_statistics"):
         if _is_false(metadata.get(key)):
             return "已明确设置为不参与当前统计。"
     scope_status = _scope_token(metadata.get("project_scope_status"))
-    if scope_status in _EXCLUDED_SCOPE_STATES:
+    if scope_status in _EXCLUDED_SCOPE_STATES and not explicit_scope_include:
         return "已明确排除在当前项目范围外。"
-    if context.project_phase:
+    if context.project_phase and not explicit_scope_include:
         if not project_phase:
             return "缺少当前项目要求的建设阶段。"
         if _scope_token(project_phase) != _scope_token(context.project_phase):
@@ -2174,9 +2384,11 @@ def _integer(value: object, default: int) -> int:
 __all__ = [
     "EffectiveTracksideApReference",
     "EffectiveTracksideApScope",
+    "TRACKSIDE_AP_MAINTENANCE_SCOPE_METADATA_KEY",
     "TracksideApScopeContext",
     "TracksideApScopeExcludedItem",
     "TracksideApScopeUnmatchedOnlineItem",
     "resolve_effective_trackside_ap_scope",
     "resolve_effective_trackside_ap_scope_from_database",
+    "configured_maintenance_device_ids",
 ]

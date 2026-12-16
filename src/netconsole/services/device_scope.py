@@ -30,8 +30,16 @@ def is_current_debug_device(device: Device) -> bool:
     return is_device_eligible_for_automatic_collection(device)
 
 
-def filter_current_debug_devices(devices: Iterable[T]) -> list[T]:
-    return [device for device in devices if is_current_debug_device(device)]
+def filter_current_debug_devices(
+    devices: Iterable[T],
+    *,
+    include_device_ids: Iterable[str] = (),
+) -> list[T]:
+    included = {str(value or "").strip() for value in include_device_ids if str(value or "").strip()}
+    return [
+        device for device in devices
+        if is_current_debug_device(device) or str(device.device_uuid or "").strip() in included
+    ]
 
 
 def list_current_debug_devices(

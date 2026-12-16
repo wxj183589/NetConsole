@@ -2113,8 +2113,10 @@ class TracksideApWpsSyncService:
         context_payload = {
             "site_id": context.site_id,
             "project_id": context.project_id,
+            "project_ids": list(context.selected_project_ids),
             "line_name": context.line_name,
             "project_phase": context.project_phase,
+            "trackside_ap_maintenance_scope": dict(context.maintenance_scope),
         }
         revisions = read_trackside_ap_source_revisions(
             Database(self.paths.site_db_path(site_id)),
@@ -2140,6 +2142,7 @@ class TracksideApWpsSyncService:
                 language="zh_CN",
                 progress_callback=None,
                 should_cancel=None,
+                export_updated_at=str(snapshot.get("created_at") or ""),
             )
             workbook = workbook_dto_from_xlsx(
                 output,

@@ -13,6 +13,28 @@ from netconsole.models.api.rail_transit_base_data import TracksideApDTO
 
 
 TracksideApIssueAction = Literal["confirm", "handle", "verify", "close"]
+TracksideApScopeOverrideLevel = Literal["station", "device", "port", "ap"]
+TracksideApScopeOverrideMode = Literal["include", "exclude"]
+
+
+class TracksideApMaintenanceScopeOverrideDTO(ApiModel):
+    level: TracksideApScopeOverrideLevel
+    mode: TracksideApScopeOverrideMode
+    station_id: str = Field(default="", max_length=160)
+    device_uuid: str = Field(default="", max_length=128)
+    interface_name: str = Field(default="", max_length=160)
+    ap_uuid: str = Field(default="", max_length=160)
+    ap_mac: str = Field(default="", max_length=64)
+
+
+class TracksideApMaintenanceScopeDTO(ApiModel):
+    version: int = Field(default=1, ge=1, le=1)
+    project_ids: list[str] = Field(default_factory=list, max_length=100)
+    overrides: list[TracksideApMaintenanceScopeOverrideDTO] = Field(default_factory=list, max_length=1000)
+
+
+class TracksideApMaintenanceScopeUpdateDTO(TracksideApMaintenanceScopeDTO):
+    expected_site: str = Field(min_length=1, max_length=100)
 
 
 class TracksideApIssueActionDTO(ApiModel):

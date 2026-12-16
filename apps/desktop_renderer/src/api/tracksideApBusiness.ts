@@ -14,6 +14,22 @@ const root = '/api/rail-transit/trackside-ap-business'
 const wpsRoot = `${root}/wps`
 
 export type TracksideIssueAction = 'confirm' | 'handle' | 'verify' | 'close'
+export type TracksideApScopeOverrideLevel = 'station' | 'device' | 'port' | 'ap'
+export type TracksideApScopeOverrideMode = 'include' | 'exclude'
+export interface TracksideApMaintenanceScopeOverride {
+  level: TracksideApScopeOverrideLevel
+  mode: TracksideApScopeOverrideMode
+  station_id?: string
+  device_uuid?: string
+  interface_name?: string
+  ap_uuid?: string
+  ap_mac?: string
+}
+export interface TracksideApMaintenanceScope {
+  version: number
+  project_ids: string[]
+  overrides: TracksideApMaintenanceScopeOverride[]
+}
 export interface TracksideIssue {
   event_uuid: string
   ap_uuid: string
@@ -49,6 +65,20 @@ export function applyTracksideIssueAction(site: string, eventUuid: string, actio
 const invalidArtifactNamePattern = /[\u0000-\u001f\u007f<>:"/\\|?*]/
 const tracksideBusinessArtifactNamePattern = /^.+_轨旁AP业务_\d{8}_\d{6}\.xlsx$/
 const switchSampleArtifactNamePattern = /^[a-z0-9._-]+-adapter-sample-[a-z0-9._-]+-\d{8}_\d{6}\.zip$/i
+
+export function getTracksideApMaintenanceScope(): Promise<TracksideApMaintenanceScope> {
+  return apiRequest(`${root}/maintenance-scope`)
+}
+
+export function updateTracksideApMaintenanceScope(
+  expectedSite: string,
+  scope: Pick<TracksideApMaintenanceScope, 'project_ids' | 'overrides'>,
+): Promise<TracksideApMaintenanceScope> {
+  return apiRequest(`${root}/maintenance-scope`, {
+    method: 'PUT',
+    body: JSON.stringify({ expected_site: expectedSite, ...scope, version: 1 }),
+  })
+}
 
 export function listTracksideApBusiness(params: {
   project_id?: string; station?: string; stations?: string[]; query?: string; optical_anomaly_only?: boolean; page?: number; page_size?: number; expected_revision?: string

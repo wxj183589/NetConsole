@@ -24,6 +24,8 @@ const api = vi.hoisted(() => ({
   listTracksideApBusiness: vi.fn(),
   listTracksideWpsTargets: vi.fn(),
   getTracksideApOnlineStatus: vi.fn(),
+  getTracksideApMaintenanceScope: vi.fn(),
+  updateTracksideApMaintenanceScope: vi.fn(),
   getTracksideApTask: vi.fn(),
   getTracksideApWpsTask: vi.fn(),
   getTracksideApBusinessExportProposal: vi.fn(),
@@ -437,10 +439,10 @@ const ElementStubs = {
     template: '<button :disabled="disabled || loading" @click="$emit(\'click\')"><slot /></button>',
   }),
   ElSelect: defineComponent({
-    props: { modelValue: [String, Number], placeholder: String, clearable: Boolean, filterable: Boolean },
+    props: { modelValue: [String, Number, Array], placeholder: String, clearable: Boolean, filterable: Boolean, multiple: Boolean },
     emits: ['update:modelValue', 'change'],
     template: `
-      <select :value="modelValue || ''" @change="$emit('update:modelValue', $event.target.value); $emit('change', $event.target.value)">
+      <select :multiple="multiple" :value="modelValue || ''" @change="$emit('update:modelValue', multiple ? Array.from($event.target.selectedOptions).map((option) => option.value) : $event.target.value); $emit('change', multiple ? Array.from($event.target.selectedOptions).map((option) => option.value) : $event.target.value)">
         <option value="">{{ placeholder || '全部站点' }}</option>
         <slot />
       </select>
@@ -557,6 +559,8 @@ describe('TracksideApBusinessView mounted behavior', () => {
     api.getTracksideApTask.mockResolvedValue(task('polled-task', 'COMPLETED', 'trackside_ap_optical_update', { status: 'SUCCESS' }))
     api.getTracksideApWpsTask.mockResolvedValue(task('wps-task', 'COMPLETED', 'trackside_ap_wps_sync', { status: 'SUCCESS' }))
     api.getTracksideApOnlineStatus.mockResolvedValue(onlineStatus())
+    api.getTracksideApMaintenanceScope.mockResolvedValue({ version: 1, project_ids: [], overrides: [] })
+    api.updateTracksideApMaintenanceScope.mockImplementation(async (_site: string, scope: unknown) => ({ version: 1, ...(scope as object) }))
     api.getTracksideApBusinessExportProposal.mockResolvedValue({
       site_id: 'demo',
       site_display_name: '宁波地铁12号线',

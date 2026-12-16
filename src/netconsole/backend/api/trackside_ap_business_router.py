@@ -16,6 +16,8 @@ from netconsole.backend.api.feature_access import require_feature
 from netconsole.backend.api.error_mapping import map_api_errors
 from netconsole.backend.api.site_scope import same_site_reference
 from netconsole.core import app_logger
+from netconsole.core.database import Database
+from netconsole.repositories.ap_design_repository import ApDesignRepository
 from netconsole.services.site_manager import SiteManager
 from netconsole.models.api.rail_transit_web import RailTransitTaskDTO
 from netconsole.models.api.trackside_ap_business import (
@@ -30,6 +32,8 @@ from netconsole.models.api.trackside_ap_business import (
     TracksideApIssueActionDTO,
     TracksideApIssueDTO,
     TracksideApIssueHistoryDTO,
+    TracksideApMaintenanceScopeDTO,
+    TracksideApMaintenanceScopeUpdateDTO,
     TracksideApPlanDTO,
     TracksideApPlanExportRequestDTO,
     TracksideApOnlineStatusDTO,
@@ -49,6 +53,9 @@ from netconsole.services.rail_transit.trackside_ap_issues import (
 )
 from netconsole.services.rail_transit.trackside_ap_business_snapshot import (
     TracksideApBusinessSnapshotError,
+)
+from netconsole.services.rail_transit.effective_trackside_ap_scope import (
+    TRACKSIDE_AP_MAINTENANCE_SCOPE_METADATA_KEY,
 )
 
 
@@ -81,6 +88,73 @@ def _site_id(request: Request) -> str:
         return SiteManager(request.app.state.paths).validate_site_name(_query_service(request).current_site_id())
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="局点标识无效") from exc
+
+
+def _maintenance_scope_payload(request: Request, site_id: str) -> TracksideApMaintenanceScopeDTO:
+    metadata = SiteManager(request.app.state.paths).load_site_metadata(site_id)
+    raw = metadata.get(TRACKSIDE_AP_MAINTENANCE_SCOPE_METADATA_KEY)
+    if not isinstance(raw, dict):
+        return TracksideApMaintenanceScopeDTO()
+    return TracksideApMaintenanceScopeDTO.model_validate(raw)
+
+
+def _validate_maintenance_scope(request: Request, site_id: str, payload: TracksideApMaintenanceScopeUpdateDTO) -> dict[str, object]:
+    if not same_site_reference(request.app.state.paths, site_id, payload.expected_site):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="当前局点已切换，请重新打开运维范围配置")
+    project_ids = list(dict.fromkeys(value.strip() for value in payload.project_ids if value.strip()))
+    published_ids = {
+        str(project.id)
+        for project in ApDesignRepository(Database(request.app.state.paths.site_db_path(site_id))).list_projects()
+        if project.published_version_id
+    }
+    unknown_projects = sorted(set(project_ids) - published_ids)
+    if unknown_projects:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="只能选择已发布的正式 AP 项目")
+    overrides: list[dict[str, object]] = []
+    for override in payload.overrides:
+        values = override.model_dump()
+        level = values["level"]
+        required = {
+            "station": "station_id",
+            "device": "device_uuid",
+            "port": "device_uuid",
+            "ap": "ap_uuid or ap_mac",
+        }[level]
+        if level == "station" and not values["station_id"].strip():
+            raise HTTPException(status_code=422, detail=f"{level}级范围规则缺少 {required}")
+        if level == "device" and not values["device_uuid"].strip():
+            raise HTTPException(status_code=422, detail=f"{level}级范围规则缺少 {required}")
+        if level == "port" and (
+            not values["device_uuid"].strip() or not values["interface_name"].strip()
+        ):
+            raise HTTPException(status_code=422, detail=f"{level}级范围规则需要 device_uuid 和 interface_name")
+        if level == "ap" and not values["ap_uuid"].strip() and not values["ap_mac"].strip():
+            raise HTTPException(status_code=422, detail=f"{level}级范围规则缺少 {required}")
+        overrides.append({key: value.strip() if isinstance(value, str) else value for key, value in values.items() if value not in ("", None)})
+    return {"version": 1, "project_ids": project_ids, "overrides": overrides}
+
+
+@router.get("/maintenance-scope", response_model=TracksideApMaintenanceScopeDTO)
+def get_maintenance_scope(request: Request) -> TracksideApMaintenanceScopeDTO:
+    return _maintenance_scope_payload(request, _site_id(request))
+
+
+@router.put(
+    "/maintenance-scope",
+    response_model=TracksideApMaintenanceScopeDTO,
+    dependencies=[Depends(require_feature("capability.rail_base_data.write"))],
+)
+def put_maintenance_scope(
+    request: Request,
+    payload: TracksideApMaintenanceScopeUpdateDTO,
+) -> TracksideApMaintenanceScopeDTO:
+    site_id = _site_id(request)
+    values = _validate_maintenance_scope(request, site_id, payload)
+    SiteManager(request.app.state.paths).save_site_metadata(
+        site_id,
+        {TRACKSIDE_AP_MAINTENANCE_SCOPE_METADATA_KEY: values},
+    )
+    return TracksideApMaintenanceScopeDTO.model_validate(values)
 
 
 @router.get("/issues", response_model=TracksideApIssueHistoryDTO)

@@ -6125,6 +6125,45 @@ def test_trackside_station_switch_target_filter_can_scope_station(tmp_path):
     assert skipped == []
 
 
+def test_trackside_station_switch_target_filter_can_scope_devices(tmp_path):
+    database = make_database(tmp_path)
+    repository = DeviceRepository(database)
+    station_group = DeviceGroupRepository(database, "demo").create("车站")
+    included = repository.create(
+        Device(
+            name="included",
+            station="Station A",
+            group_id=station_group.id,
+            device_type="SW",
+            device_vendor="H3C",
+            ip_address="10.0.0.1",
+            ssh_username="u",
+            ssh_password="p",
+        )
+    )
+    repository.create(
+        Device(
+            name="excluded",
+            station="Station A",
+            group_id=station_group.id,
+            device_type="SW",
+            device_vendor="H3C",
+            ip_address="10.0.0.2",
+            ssh_username="u",
+            ssh_password="p",
+        )
+    )
+
+    targets, skipped = build_station_switch_targets(
+        repository,
+        "demo",
+        allowed_device_ids={str(included.device_uuid)},
+    )
+
+    assert [target.device_id for target in targets] == [included.id]
+    assert skipped == []
+
+
 def test_trackside_station_switch_target_filter_matches_numbered_display_name(tmp_path):
     database = make_database(tmp_path)
     repository = DeviceRepository(database)

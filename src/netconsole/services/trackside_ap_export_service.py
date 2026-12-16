@@ -61,6 +61,7 @@ from netconsole.services.rail_transit.trackside_ap_identity_shadow import (
     unavailable_trackside_identity_shadow,
 )
 from netconsole.services.rail_transit.effective_trackside_ap_scope import (
+    configured_maintenance_device_ids,
     EffectiveTracksideApScope,
     TracksideApScopeContext,
     resolve_effective_trackside_ap_scope,
@@ -429,13 +430,17 @@ def _load_trackside_ap_business_snapshot_once(
         source_statuses["lldp"] = "failed"
         source_failure("lldp", "车站交换机 LLDP", "SWITCH_LLDP_UNAVAILABLE", exc)
     try:
-        all_devices = filter_current_debug_devices(repository.list())
+        all_devices = filter_current_debug_devices(
+            repository.list(),
+            include_device_ids=configured_maintenance_device_ids(context),
+        )
         devices = filter_station_switch_devices(
             all_devices,
             repository.database,
             site_name,
             project_phase=context.project_phase,
             organization_affiliations=organization_affiliations,
+            include_device_ids=configured_maintenance_device_ids(context),
         )
     except Exception as exc:
         all_devices = []
@@ -784,8 +789,10 @@ def _scope_context_payload(context: TracksideApScopeContext) -> dict[str, object
     return {
         "site_id": context.site_id,
         "project_id": context.project_id,
+        "project_ids": list(context.selected_project_ids),
         "line_name": context.line_name,
         "project_phase": context.project_phase,
+        "trackside_ap_maintenance_scope": dict(context.maintenance_scope),
     }
 
 
@@ -1032,6 +1039,7 @@ def _build_trackside_ap_business_export_snapshot_once(
         repository.database,
         site_name,
         project_phase=scope.context.project_phase,
+        include_device_ids=configured_maintenance_device_ids(scope.context),
     )
     offline_stats, offline_ledger_rows = build_offline_ap_ledger(
         fit_ap_resources=resources,
@@ -1636,6 +1644,7 @@ def _render_trackside_ap_business_export(
     language: str,
     progress_callback: ProgressCallback | None,
     should_cancel: CancelCheck | None,
+    export_updated_at: str | None = None,
 ) -> dict[str, object]:
     output = Path(output_path)
     tmp = Path(tmp_path)
@@ -1718,7 +1727,7 @@ def _render_trackside_ap_business_export(
             i18n.t(key) for key, _field in CURRENT_OPTICAL_ABNORMAL_COLUMNS
         ],
         snapshot_generated_at=str(payload.get("created_at") or ""),
-        export_updated_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+        export_updated_at=export_updated_at if export_updated_at is not None else str(payload.get("created_at") or ""),
     )
     check_cancel()
     from netconsole.services.file_contract import attach_export_metadata

@@ -240,17 +240,15 @@ TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS = (
     ("ac.indoor_switch", "device_name"),
     ("details.interface_name", "interface_name"),
     ("details.link", "link_status"),
+    ("ac.indoor_switch_rx_power", "switch_rx_power"),
+    ("trackside.switch_optical_status", "switch_device_optical_status"),
     ("ac.ap_mac", "ap_mac"),
     ("ac.ap_name", "ap_name"),
-    ("optical.switch_rx", "switch_observed_rx"),
-    ("optical.switch_status", "switch_observed_status"),
-    ("optical.ap_rx", "ap_observed_rx"),
-    ("optical.ap_status", "ap_observed_status"),
-    ("trackside_ap.last_collected_at", "updated_at"),
-    ("trackside.engineering_line", "engineering_line"),
-    ("trackside.engineering_projects", "engineering_projects"),
-    ("trackside.engineering_sections", "engineering_sections"),
-    ("trackside.engineering_status", "engineering_status"),
+    ("ac.ap_side_rx_power", "ap_rx_power"),
+    ("trackside.ap_device_optical_status", "ap_device_optical_status"),
+    ("trackside.ap_optical_status", "ap_business_optical_status"),
+    ("trackside.switch_collected_at", "switch_interface_updated_at"),
+    ("trackside.ap_collected_at", "ap_optical_collected_at"),
 )
 
 CURRENT_OPTICAL_ABNORMAL_COLUMNS = (
@@ -974,6 +972,7 @@ def filter_station_switch_devices(
     *,
     project_phase: str = "",
     organization_affiliations: Mapping[str, object] | None = None,
+    include_device_ids: set[str] | None = None,
 ) -> list[Device]:
     if organization_affiliations is None:
         from netconsole.repositories.rail_infrastructure_repository import (
@@ -994,8 +993,12 @@ def filter_station_switch_devices(
             and affiliation is None
         ):
             continue
-        if not is_switch_device_type(device.device_type) or not is_trackside_device_eligible(
-            device, project_phase=project_phase
+        if not is_switch_device_type(device.device_type):
+            continue
+        if not is_trackside_device_eligible(
+            device,
+            project_phase=project_phase,
+            include_device_ids=include_device_ids,
         ):
             continue
         if affiliation is None:
@@ -1024,9 +1027,12 @@ def is_trackside_device_eligible(
     device: Device,
     *,
     project_phase: str = "",
+    include_device_ids: set[str] | None = None,
 ) -> bool:
     """Trackside automatic scopes use current debugging targets in the configured phase."""
 
+    if str(device.device_uuid or "").strip() in (include_device_ids or set()):
+        return True
     if not is_device_eligible_for_automatic_collection(device):
         return False
     expected_phase = str(project_phase or "").strip().casefold()
@@ -3355,7 +3361,14 @@ def export_trackside_ap_business_xlsx(
         fgColor=_opaque_argb(TRACKSIDE_EXPORT_HEADER_FILL),
     )
     for row_index, row in enumerate(rows, start=1):
-        sheet.append([_export_value(field, row) for _key, field in columns])
+        sheet.append([
+            _export_value(
+                field,
+                row,
+                structured_values=columns == TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS,
+            )
+            for _key, field in columns
+        ])
         fill = fills.get(trackside_export_fill_status(row))
         for cell in sheet[sheet.max_row]:
             if fill:
@@ -3378,6 +3391,19 @@ def export_trackside_ap_business_xlsx(
     )
     header_font = Font(bold=True)
     _format_export_sheet(sheet, alignment, border, header_font, header_fill)
+    export_field_columns = {
+        field: index
+        for index, (_key, field) in enumerate(columns, start=1)
+    }
+    for row_index in range(2, sheet.max_row + 1):
+        for field in ("switch_rx_power", "ap_rx_power"):
+            column_index = export_field_columns.get(field)
+            if column_index:
+                sheet.cell(row=row_index, column=column_index).number_format = "0.00"
+        for field in ("switch_interface_updated_at", "ap_optical_collected_at"):
+            column_index = export_field_columns.get(field)
+            if column_index:
+                sheet.cell(row=row_index, column=column_index).number_format = "yyyy-mm-dd hh:mm:ss"
     sheet.auto_filter.ref = sheet.dimensions
     log_write_phase("write_trackside_sheet", phase_start, rows=len(rows))
     _raise_if_trackside_export_cancelled(should_cancel)
@@ -4243,9 +4269,50 @@ def _apply_trackside_offline_priority(row: dict[str, object | None]) -> None:
     row["port_type"] = _port_type(row.get("port_type") or row.get("port_status"))
 
 
-def _export_value(field: str, row: dict[str, object | None], *, preserve_ap_identity: bool = False) -> str:
+def _export_power_value(value: object) -> float | None:
+    if value in (None, ""):
+        return None
+    match = re.search(r"[-+]?\d+(?:\.\d+)?", str(value))
+    return float(match.group(0)) if match else None
+
+
+def _export_datetime_value(value: object) -> datetime | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
+    return parsed
+
+
+def _export_value(
+    field: str,
+    row: dict[str, object | None],
+    *,
+    preserve_ap_identity: bool = False,
+    structured_values: bool = False,
+) -> object:
     if field == "completed_at" and row.get("treatment_status") == TREATMENT_OPEN_LABEL:
         return ""
+    if structured_values and field in {"switch_rx_power", "ap_rx_power"}:
+        return _export_power_value(row.get(field))
+    if structured_values and field in {"switch_interface_updated_at", "ap_optical_collected_at"}:
+        return _export_datetime_value(row.get(field))
+    if structured_values and field in {"switch_device_optical_status", "ap_device_optical_status", "ap_business_optical_status"}:
+        value = row.get(field)
+        if value in (None, "") and field == "switch_device_optical_status":
+            value = row.get("switch_optical_status")
+        elif value in (None, "") and field == "ap_device_optical_status":
+            value = row.get("ap_optical_status")
+        elif value in (None, "") and field == "ap_business_optical_status":
+            value = row.get("ap_optical_status")
+        return display_optical_status(value) if value not in (None, "") else AP_SIDE_MISSING_DISPLAY
     if preserve_ap_identity and field in {"ap_name", "ap_mac", "serial_number"}:
         value = row.get(field)
         return str(value) if value not in (None, "") else AP_SIDE_MISSING_DISPLAY
