@@ -1183,12 +1183,57 @@ def test_lightweight_package_round_trips_device_inventory_without_package_passwo
                 {"id": "cad-2", "reference": "files/rail_transit/design/missing.pdf"},
             ]}}),),
         )
+        connection.execute(
+            "INSERT INTO rail_ap_design_baseline VALUES ('p', 'v1', '2026-12-15T01:02:03Z')"
+        )
+        connection.execute(
+            "INSERT INTO rail_ap_design_baseline_audit "
+            "(id, project_id, version_id, action, details_json, created_at) "
+            "VALUES (71, 'p', 'v1', 'confirm', ?, '2026-12-15T01:02:03Z')",
+            (json.dumps({"source": "fixture", "previous_version_id": None}),),
+        )
         connection.execute("INSERT INTO rail_ap_design_point_identity VALUES ('point', 'p')")
         connection.execute(
             "INSERT INTO rail_ap_design_point VALUES (?, 'point', 'p', 0, ?)",
             ("v1", json.dumps({"code": "AP-1", "mileage_m": 100, "direction": "up"})),
         )
         connection.execute("INSERT INTO rail_ap_design_association VALUES ('a','point','v1','ap-1','active',0,'','')")
+        connection.execute(
+            "INSERT INTO ac_trackside_ap_plan "
+            "(mode, station_id, sequence_no, planning_order, station_name, ap_count, "
+            "management_vlan, ap_management_vlans, remark, created_at, updated_at) "
+            "VALUES ('unified', 'station-1', 1, 1, '正式站名', 1, 921, '921', 'fixture remark', ?, ?)",
+            ("2026-12-15T01:02:03Z", "2026-12-15T01:02:03Z"),
+        )
+        connection.execute(
+            "INSERT INTO rail_ap_vlan_plans "
+            "(line_id, planning_mode, created_at, updated_at) VALUES ('line-1', 'line_single', ?, ?)",
+            ("2026-12-15T01:02:03Z", "2026-12-15T01:02:03Z"),
+        )
+        connection.execute(
+            "INSERT INTO rail_ap_vlan_groups "
+            "(group_id, line_id, group_code, group_name, sequence, management_vlan, created_at, updated_at) "
+            "VALUES ('group-1', 'line-1', 'G1', '一组', 1, 921, ?, ?)",
+            ("2026-12-15T01:02:03Z", "2026-12-15T01:02:03Z"),
+        )
+        connection.execute(
+            "INSERT INTO rail_ap_vlan_group_members "
+            "(group_id, station_id, station_name, station_sequence, ap_count, created_at, updated_at) "
+            "VALUES ('group-1', 'station-1', '正式站名', 1, 1, ?, ?)",
+            ("2026-12-15T01:02:03Z", "2026-12-15T01:02:03Z"),
+        )
+        connection.execute(
+            "INSERT INTO rail_ap_vlan_assignments "
+            "(assignment_id, assignment_type, target_id, group_id, source, created_at, updated_at) "
+            "VALUES ('assignment-1', 'section_default', 'section-1', 'group-1', 'fixture', ?, ?)",
+            ("2026-12-15T01:02:03Z", "2026-12-15T01:02:03Z"),
+        )
+        connection.execute(
+            "INSERT INTO rail_ap_vlan_allocations "
+            "(ap_id, group_id, planned_ip, allocation_order, source, created_at, updated_at) "
+            "VALUES ('ap-1', 'group-1', '192.0.2.101', 1, 'fixture', ?, ?)",
+            ("2026-12-15T01:02:03Z", "2026-12-15T01:02:03Z"),
+        )
         connection.commit()
     for relative in (
         "history/device-history.json",
@@ -1230,6 +1275,18 @@ def test_lightweight_package_round_trips_device_inventory_without_package_passwo
                 )
             }
             assert not resource_columns.intersection({"mileage", "location_note", "direction"})
+            assert snapshot.execute(
+                "SELECT project_id, version_id, confirmed_at FROM rail_ap_design_baseline"
+            ).fetchone() == ("p", "v1", "2026-12-15T01:02:03Z")
+            assert snapshot.execute(
+                "SELECT project_id, version_id, action, details_json FROM rail_ap_design_baseline_audit"
+            ).fetchone() == (
+                "p", "v1", "confirm", json.dumps({"source": "fixture", "previous_version_id": None})
+            )
+            assert snapshot.execute(
+                "SELECT station_id, management_vlan, remark FROM ac_trackside_ap_plan"
+            ).fetchone() == ("station-1", 921, "fixture remark")
+            assert snapshot.execute("SELECT COUNT(*) FROM rail_ap_vlan_allocations").fetchone() == (1,)
         assert "site/site_meta.json" in names
         assert "site/db/devices.db" in names
         assert "security/device-credentials.enc" not in names
@@ -1238,6 +1295,11 @@ def test_lightweight_package_round_trips_device_inventory_without_package_passwo
     assert "device-management/devices.csv" not in names
     assert "ac-management/fit-ap-resources.csv" not in names
     assert manifest["ap_design_engineering"]["schema_version"] == 3
+    assert manifest["trackside_snapshot"]["schema_version"] == 2
+    assert manifest["ap_design_engineering"]["counts"]["rail_ap_design_baseline"] == 1
+    assert manifest["ap_design_engineering"]["counts"]["rail_ap_design_baseline_audit"] == 1
+    assert manifest["ap_design_engineering"]["counts"]["ac_trackside_ap_plan"] == 1
+    assert manifest["ap_design_engineering"]["counts"]["rail_ap_vlan_allocations"] == 1
     assert secret not in manifest_bytes.decode("utf-8")
     assert not any(
         any(part.casefold() in {"logs", "history", "raw", "artifact", "artifacts", "backup", "cache", "staging", "temp"}
@@ -1366,6 +1428,18 @@ def test_lightweight_package_round_trips_device_inventory_without_package_passwo
         assert connection.execute("SELECT ap_uuid, ap_name FROM ac_fit_ap_resources").fetchone() == ("ap-1", "现场 AP")
         assert connection.execute("SELECT id, status FROM rail_ap_design_version ORDER BY number").fetchall() == [("v1", "published"), ("v2", "draft")]
         assert connection.execute("SELECT id, point_id, version_id, ap_uuid FROM rail_ap_design_association").fetchone() == ("a", "point", "v1", "ap-1")
+        assert connection.execute(
+            "SELECT project_id, version_id, confirmed_at FROM rail_ap_design_baseline"
+        ).fetchone() == ("p", "v1", "2026-12-15T01:02:03Z")
+        assert connection.execute(
+            "SELECT project_id, version_id, action, details_json FROM rail_ap_design_baseline_audit"
+        ).fetchone() == (
+            "p", "v1", "confirm", json.dumps({"source": "fixture", "previous_version_id": None})
+        )
+        assert connection.execute(
+            "SELECT station_id, management_vlan, remark FROM ac_trackside_ap_plan"
+        ).fetchone() == ("station-1", 921, "fixture remark")
+        assert connection.execute("SELECT COUNT(*) FROM rail_ap_vlan_allocations").fetchone() == (1,)
         assert not connection.execute("PRAGMA foreign_key_check").fetchall()
     assert target_sites.get_site("restored-site")["display_name"] == "恢复轻量局点"
     restored_packages = SitePackageService(target_paths, target_sites)
@@ -1415,6 +1489,147 @@ def test_lightweight_package_import_requires_no_password(tmp_path: Path) -> None
     restored = DeviceRepository(Database(target_paths.site_db_path("restored-site"))).get_by_uuid("device-1")
     assert restored is not None
     assert restored.password == "fixture-secret"
+
+
+def test_lightweight_migration_contract_covers_ap_schema_and_planning_tables(tmp_path: Path) -> None:
+    from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA
+    from netconsole.services import lightweight_site_database as migration
+
+    with sqlite3.connect(":memory:") as connection:
+        for statement in AP_DESIGN_SCHEMA:
+            connection.execute(statement)
+        ap_tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+    assert ap_tables <= migration._DESIGN
+    assert ap_tables <= migration._MIGRATION_TABLES
+    assert migration._LOCAL_EVENT_IDS >= {
+        "rail_ap_design_audit", "rail_ap_design_association_history", "rail_ap_design_baseline_audit"
+    }
+
+    schema_path = tmp_path / "initialized.db"
+    Database(schema_path).initialize()
+    with sqlite3.connect(schema_path) as connection:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+    assert migration._TRACKSIDE_PLANNING_TABLES <= tables
+    assert migration._TRACKSIDE_PLANNING_TABLES <= migration._MIGRATION_TABLES
+
+
+def test_lightweight_migration_accepts_legacy_trackside_snapshot_schema(tmp_path: Path) -> None:
+    from netconsole.services.lightweight_site_database import (
+        build_site_migration_database,
+        _trackside_content,
+        validate_migration_database,
+    )
+
+    source_path = tmp_path / "source.db"
+    database_path = tmp_path / "legacy-snapshot.db"
+    Database(source_path).initialize()
+    result = build_site_migration_database(
+        source_path, database_path, site_id="legacy-site", physical_site="legacy-site"
+    )
+    with sqlite3.connect(database_path) as connection:
+        content = _trackside_content(connection, schema_version=1)
+    validate_migration_database(
+        database_path,
+        {
+            "site_id": "legacy-site",
+            "ap_design_engineering": {"counts": result["counts"]},
+            "trackside_snapshot": {
+                "source_site_id": "legacy-site",
+                "schema_version": 1,
+                "snapshot_id": content,
+                "business_revision": content,
+                "content_sha256": content,
+                "generated_at": "2026-12-15T01:02:03Z",
+            },
+        },
+    )
+
+
+def test_lightweight_merge_upgrades_legacy_ap_schema_and_deduplicates_baseline_audit(
+    tmp_path: Path,
+) -> None:
+    from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA
+    from netconsole.services.lightweight_site_database import merge_engineering
+
+    incoming = tmp_path / "incoming.db"
+    target = tmp_path / "target.db"
+    for database_path in (incoming, target):
+        Database(database_path).initialize()
+        with sqlite3.connect(database_path) as connection:
+            for statement in AP_DESIGN_SCHEMA:
+                connection.execute(statement)
+            connection.execute("INSERT INTO rail_ap_design_schema VALUES (1)")
+            connection.execute("INSERT INTO rail_ap_design_project VALUES ('p', '工程', NULL, '')")
+            connection.execute(
+                "INSERT INTO rail_ap_design_version VALUES ('v1', 'p', 1, 'published', 1, '{}', '')"
+            )
+            connection.execute(
+                "INSERT INTO rail_ap_design_baseline VALUES ('p', 'v1', '2026-12-15T01:02:03Z')"
+            )
+            connection.execute(
+                "INSERT INTO rail_ap_design_baseline_audit "
+                "(id, project_id, version_id, action, details_json, created_at) "
+                "VALUES (71, 'p', 'v1', 'confirm', '{}', '2026-12-15T01:02:03Z')"
+            )
+            connection.commit()
+    with sqlite3.connect(target) as connection:
+        connection.execute("DROP TABLE rail_ap_design_baseline_audit")
+        connection.execute("DROP TABLE rail_ap_design_baseline")
+        connection.commit()
+
+    from netconsole.services.lightweight_site_database import build_site_migration_database
+
+    legacy_export = tmp_path / "legacy-export.db"
+    legacy_manifest = build_site_migration_database(
+        target, legacy_export, site_id="legacy-site", physical_site="legacy-site"
+    )
+    assert legacy_manifest["counts"]["rail_ap_design_baseline"] == 0
+    assert legacy_manifest["counts"]["rail_ap_design_baseline_audit"] == 0
+    with sqlite3.connect(legacy_export) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM rail_ap_design_baseline").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM rail_ap_design_baseline_audit").fetchone() == (0,)
+
+    preview = merge_engineering(
+        incoming, target, apply=False, package_id="legacy-upgrade", migration=True
+    )
+    assert preview["conflicts"] == []
+    assert preview["inserts"] == 2
+    applied = merge_engineering(
+        incoming,
+        target,
+        apply=True,
+        package_id="legacy-upgrade",
+        migration=True,
+        expected_preview=preview["preview_token"],
+    )
+    assert applied["conflicts"] == []
+    with sqlite3.connect(target) as connection:
+        assert connection.execute(
+            "SELECT project_id, version_id, confirmed_at FROM rail_ap_design_baseline"
+        ).fetchone() == ("p", "v1", "2026-12-15T01:02:03Z")
+        assert connection.execute(
+            "SELECT COUNT(*) FROM rail_ap_design_baseline_audit"
+        ).fetchone() == (1,)
+
+    repeated = merge_engineering(
+        incoming, target, apply=True, package_id="legacy-upgrade-replay", migration=True
+    )
+    assert repeated["conflicts"] == []
+    assert repeated["inserts"] == 0
+    with sqlite3.connect(target) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM rail_ap_design_baseline_audit"
+        ).fetchone() == (1,)
 
 
 def test_lightweight_package_restores_ground_configuration_only(tmp_path: Path) -> None:

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
-from netconsole.core.ap_design_schema import AP_DESIGN_SCHEMA
+from netconsole.core.ap_design_schema import AP_DESIGN_BASELINE_SCHEMA, AP_DESIGN_SCHEMA
 from netconsole.core.database import Database
 from netconsole.core.sqlite_utils import configure_sqlite_connection
 from netconsole.models.device_address import InvalidDeviceAddressError, normalize_ip_address
@@ -21,7 +21,12 @@ _DESIGN = {
     "rail_ap_design_schema", "rail_ap_design_project", "rail_ap_design_version",
     "rail_ap_design_point_identity", "rail_ap_design_point", "rail_ap_design_audit",
     "rail_ap_design_association", "rail_ap_design_association_history",
+    "rail_ap_design_baseline", "rail_ap_design_baseline_audit",
 }
+_AP_DESIGN_BASELINE_TABLES = frozenset({
+    "rail_ap_design_baseline", "rail_ap_design_baseline_audit",
+})
+_AP_DESIGN_LEGACY_TABLES = frozenset(_DESIGN - _AP_DESIGN_BASELINE_TABLES)
 _SCOPED = {
     "rail_infra_node": "node_uid IN scope_nodes",
     "rail_infra_node_name": "node_uid IN scope_nodes",
@@ -36,7 +41,12 @@ _SCOPED = {
         AND json_extract(raw_payload_json,'$.start_node_uid') IN scope_nodes
         AND json_extract(raw_payload_json,'$.end_node_uid') IN scope_nodes)""",
 }
-ENGINEERING_TABLES = frozenset(_DESIGN | _SCOPED.keys())
+_TRACKSIDE_PLANNING_TABLES = frozenset({
+    "ac_station_ap_capacity", "ac_trackside_ap_plan", "ac_trackside_ap_plan_settings",
+    "rail_ap_vlan_plans", "rail_ap_vlan_groups", "rail_ap_vlan_group_members",
+    "rail_ap_vlan_assignments", "rail_ap_vlan_allocations",
+})
+ENGINEERING_TABLES = frozenset(_DESIGN | _SCOPED.keys() | _TRACKSIDE_PLANNING_TABLES)
 
 MIGRATION_SCHEMA_VERSION = 3
 _ORGANIZATION = frozenset({
@@ -97,7 +107,7 @@ _PROJECTED_COLUMNS = {
 _MIGRATION_TABLES = frozenset(_DESIGN | _ORGANIZATION | _PROJECTED_COLUMNS.keys() | {
     "ap_extension_points", "device_groups", "ap_optical_treatment", "ap_optical_treatment_events",
     "trackside_ap_optical_lifecycle",
-})
+} | _TRACKSIDE_PLANNING_TABLES)
 _INITIALIZED_RUNTIME_ROWS = (
     "device_interface_retention_meta", "device_lldp_retention_meta", "device_optical_retention_meta",
     "device_fact_retention_meta", "fit_ap_resource_retention_meta", "fit_ap_unauthenticated_retention_meta",
@@ -123,8 +133,17 @@ _BUSINESS_KEYS = {
     "rail_ap_design_project": ("name",),
     "rail_ap_design_version": ("project_id", "number"),
     "ap_extension_points": ("belong_type", "section_id"),
+    "ac_station_ap_capacity": ("site_name",),
+    "ac_trackside_ap_plan": ("mode", "station_name"),
+    "rail_ap_vlan_plans": ("line_id",),
+    "rail_ap_vlan_groups": ("line_id", "group_code"),
+    "rail_ap_vlan_group_members": ("group_id", "station_id"),
+    "rail_ap_vlan_assignments": ("assignment_type", "target_id"),
+    "rail_ap_vlan_allocations": ("ap_id",),
 }
-_LOCAL_EVENT_IDS = frozenset({"rail_ap_design_audit", "rail_ap_design_association_history"})
+_LOCAL_EVENT_IDS = frozenset({
+    "rail_ap_design_audit", "rail_ap_design_association_history", "rail_ap_design_baseline_audit",
+})
 
 
 def merge_engineering(
@@ -147,6 +166,10 @@ def merge_engineering(
         existing = {row[0] for row in conn.execute("SELECT name FROM main.sqlite_schema WHERE type='table'")}
         available = {row[0] for row in conn.execute("SELECT name FROM package.sqlite_schema WHERE type='table'")}
         missing_design = _DESIGN - existing
+        baseline_upgrade = (
+            bool(_AP_DESIGN_BASELINE_TABLES & available - existing)
+            and _AP_DESIGN_LEGACY_TABLES <= existing
+        )
         planned = []
         updates = []
         conflicts = []
@@ -163,7 +186,10 @@ def merge_engineering(
             if not keys or not all(field.isidentifier() for field in columns):
                 conflicts.append(f"{table}：工程包表结构无效")
                 continue
-            if table not in existing and not (table in _DESIGN and missing_design == _DESIGN):
+            if table not in existing and not (
+                (table in _DESIGN and missing_design == _DESIGN)
+                or (table in _AP_DESIGN_BASELINE_TABLES and baseline_upgrade)
+            ):
                 conflicts.append(f"{table}：目标局点缺少兼容表")
                 continue
             if table in existing and target_columns != columns:
@@ -249,6 +275,9 @@ def merge_engineering(
                   "unmatched_ap_refs": sorted(pending), "publications": publications, "preview_token": token}
         if not apply or conflicts or not (planned or updates or before_commit):
             return result
+        if baseline_upgrade:
+            for statement in AP_DESIGN_BASELINE_SCHEMA:
+                conn.execute(statement)
         if missing_design == _DESIGN and available.intersection(_DESIGN):
             for statement in AP_DESIGN_SCHEMA:
                 conn.execute(statement)
@@ -360,21 +389,32 @@ def engineering_difference(incoming: Path, existing: Path) -> str:
                 continue
             if not conn.execute("SELECT 1 FROM existing.sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone():
                 return table
-            if conn.execute(f'SELECT * FROM main."{table}" EXCEPT SELECT * FROM existing."{table}" LIMIT 1').fetchone():
+            columns = [row[1] for row in conn.execute(f'PRAGMA main.table_info("{table}")')]
+            if table in _LOCAL_EVENT_IDS:
+                columns = [column for column in columns if column != "id"]
+            selected = ", ".join(f'"{column}"' for column in columns)
+            if conn.execute(
+                f'SELECT {selected} FROM main."{table}" EXCEPT '
+                f'SELECT {selected} FROM existing."{table}" LIMIT 1'
+            ).fetchone():
                 return table
         return ""
 
 
-_TRACKSIDE_TABLES = (
+_TRACKSIDE_TABLES_V1 = (
     "ac_fit_ap_resources", "ap_extension_points", "ap_optical_treatment",
     "ap_optical_treatment_events", "trackside_ap_optical_lifecycle", "rail_infra_ap_assignment",
     "device_interfaces", "device_lldp_neighbors", "device_optical_modules", "ac_fit_ap_optical",
 )
+_TRACKSIDE_TABLES = (*sorted(_TRACKSIDE_PLANNING_TABLES), *_TRACKSIDE_TABLES_V1)
 
 
-def _trackside_content(conn: sqlite3.Connection) -> str:
+def _trackside_content(conn: sqlite3.Connection, *, schema_version: int = 2) -> str:
     digest = hashlib.sha256()
-    for table in _TRACKSIDE_TABLES:
+    tables = _TRACKSIDE_TABLES_V1 if schema_version == 1 else _TRACKSIDE_TABLES
+    if schema_version not in {1, 2}:
+        raise ValueError("不支持的轨旁 AP 业务快照版本")
+    for table in tables:
         schema = conn.execute(f'PRAGMA main.table_info("{table}")').fetchall()
         primary_key = [row[1] for row in sorted(schema, key=lambda row: row[5]) if row[5]]
         order = ", ".join(f'"{column}"' for column in primary_key)
@@ -407,8 +447,9 @@ def validate_migration_database(path: Path, manifest: dict) -> None:
                     raise ValueError("迁移数据库记录数量与清单不一致")
                 _scan_json_columns(conn, table, columns)
         snapshot = manifest["trackside_snapshot"]
-        content = _trackside_content(conn)
-        if (snapshot["source_site_id"] != manifest["site_id"] or snapshot["schema_version"] != 1
+        snapshot_schema = snapshot.get("schema_version")
+        content = _trackside_content(conn, schema_version=snapshot_schema)
+        if (snapshot["source_site_id"] != manifest["site_id"] or snapshot_schema not in {1, 2}
                 or snapshot["content_sha256"] != content or snapshot["business_revision"] != content
                 or snapshot["snapshot_id"] != content or not snapshot["generated_at"]):
             raise ValueError("轨旁 AP 业务快照版本或哈希无效")
@@ -455,11 +496,15 @@ def build_site_migration_database(source: Path, target: Path, *, site_id: str, p
             conn.execute(f'DELETE FROM main."{table}"')
         ApIdentityRepository.clear_initialized_migration_state(conn)
         if source_tables & _DESIGN:
-            if not _DESIGN <= source_tables:
+            if not _AP_DESIGN_LEGACY_TABLES <= source_tables:
                 raise ValueError("源局点 AP 设计表不完整")
             for statement in AP_DESIGN_SCHEMA:
                 conn.execute(statement)
         counts = {}
+        if source_tables & _AP_DESIGN_LEGACY_TABLES:
+            counts.update({table: 0 for table in _DESIGN})
+        if source_tables & _TRACKSIDE_PLANNING_TABLES:
+            counts.update({table: 0 for table in _TRACKSIDE_PLANNING_TABLES})
         for table in sorted((_MIGRATION_TABLES | {"schema_metadata"}) & source_tables):
             target_columns = tuple(row[1] for row in conn.execute(f'PRAGMA main.table_info("{table}")'))
             source_columns = {row[1] for row in conn.execute(f'PRAGMA frozen.table_info("{table}")')}
@@ -487,7 +532,7 @@ def build_site_migration_database(source: Path, target: Path, *, site_id: str, p
             raise ValueError("轻量包设备引用了缺失或跨局点的分组")
         content = _trackside_content(conn)
         snapshot = {
-            "schema_version": 1, "snapshot_id": content, "business_revision": content,
+            "schema_version": 2, "snapshot_id": content, "business_revision": content,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "content_sha256": content, "source_site_id": site_id,
         }
