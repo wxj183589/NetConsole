@@ -520,7 +520,6 @@ function standardSyncArgs(sheetNames: string[]): Record<string, unknown> {
     AP离线情况: 'ap_offline_status',
     AP离线台账: 'ap_offline_ledger',
     新增上线AP概览: 'newly_online_ap_overview',
-    待关联在线AP: 'unmatched_online_ap',
     交换机光模块统计: 'switch_optical_module_summary',
   }
   return {
@@ -1065,7 +1064,7 @@ describe('WPS AirScript deployment sources', () => {
   })
 
   it('reads back percentage display text and freezes all empty business sheets at one row', () => {
-    const emptySheets = ['当前异常光衰', '新增上线AP概览', '待关联在线AP']
+    const emptySheets = ['当前异常光衰', '新增上线AP概览']
     const runtime = standardSpreadsheetRuntime(
       ['AP上线情况概览', ...emptySheets, '_NetConsoleSyncMeta'],
       {
@@ -1138,7 +1137,7 @@ describe('WPS AirScript deployment sources', () => {
       success: true,
       format_results: {
         sample_data: { status: 'SUCCESS', failed_count: 0 },
-        freeze_panes: { status: 'SUCCESS', verified_count: 4, failed_count: 0 },
+        freeze_panes: { status: 'SUCCESS', verified_count: 3, failed_count: 0 },
       },
     })
     expect(result.format_results.sample_data.items).toEqual(expect.arrayContaining([
@@ -1224,7 +1223,7 @@ describe('WPS AirScript deployment sources', () => {
     expect(runtime.freezeSelections).toEqual([{ sheet: '轨旁AP业务', address: 'A2' }])
   })
 
-  it('verifies the complete nine-sheet freeze matrix after switching out and back', () => {
+  it('verifies the complete eight-sheet freeze matrix after switching out and back', () => {
     const businessSheets = [
       'AP上线情况概览',
       '轨旁AP业务',
@@ -1233,7 +1232,6 @@ describe('WPS AirScript deployment sources', () => {
       'AP离线情况',
       'AP离线台账',
       '新增上线AP概览',
-      '待关联在线AP',
       '交换机光模块统计',
     ]
     const runtime = standardSpreadsheetRuntime(
@@ -1263,8 +1261,8 @@ describe('WPS AirScript deployment sources', () => {
     args.workbook.sheets[2].row_count = 1
     args.workbook.sheets[6].cells = [['表头']]
     args.workbook.sheets[6].row_count = 1
-    args.workbook.sheets[8].cells = [['表头'], ['长文本内容']]
-    args.workbook.sheets[8].row_count = 2
+    args.workbook.sheets[7].cells = [['表头'], ['长文本内容']]
+    args.workbook.sheets[7].row_count = 2
 
     const result = executeStandardSpreadsheet(runtime, args)
 
@@ -1273,16 +1271,16 @@ describe('WPS AirScript deployment sources', () => {
       format_results: {
         freeze_panes: {
           status: 'SUCCESS',
-          attempted_count: 9,
-          read_back_count: 9,
-          verified_count: 9,
+          attempted_count: 8,
+          read_back_count: 8,
+          verified_count: 8,
           failed_count: 0,
           warning_count: 0,
         },
       },
     })
     const items = result.format_results.freeze_panes.items as Array<Record<string, any>>
-    expect(items).toHaveLength(9)
+    expect(items).toHaveLength(8)
     for (const sheetName of businessSheets) {
       const expectedMode = sheetName === 'AP上线情况概览' ? 'NONE' : 'FIRST_ROW_ONLY'
       const expectedRows = expectedMode === 'NONE' ? 0 : 1
@@ -1309,7 +1307,7 @@ describe('WPS AirScript deployment sources', () => {
         scrollColumn: 1,
       })
     }
-    expect(runtime.freezeSelections).toHaveLength(8)
+    expect(runtime.freezeSelections).toHaveLength(7)
     expect(runtime.freezeSelections.every(({ address }) => address === 'A2')).toBe(true)
     expect(runtime.freezeSelections.some(({ sheet }) => sheet === 'AP上线情况概览')).toBe(false)
   })

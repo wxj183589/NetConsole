@@ -24,8 +24,6 @@ const api = vi.hoisted(() => ({
   listTracksideApBusiness: vi.fn(),
   listTracksideWpsTargets: vi.fn(),
   getTracksideApOnlineStatus: vi.fn(),
-  getTracksideApMaintenanceScope: vi.fn(),
-  updateTracksideApMaintenanceScope: vi.fn(),
   getTracksideApTask: vi.fn(),
   getTracksideApWpsTask: vi.fn(),
   getTracksideApBusinessExportProposal: vi.fn(),
@@ -51,7 +49,6 @@ const taskApi = vi.hoisted(() => ({
   listTasks: vi.fn(),
 }))
 const siteApi = vi.hoisted(() => ({ getActiveSite: vi.fn() }))
-const railDesignApi = vi.hoisted(() => ({ listRailDesignProjects: vi.fn() }))
 const platformMocks = vi.hoisted(() => ({
   chooseSavePath: vi.fn(),
   downloadBackendResource: vi.fn(),
@@ -82,7 +79,6 @@ const consoleMocks = vi.hoisted(() => ({
 vi.mock('../../api/tracksideApBusiness', () => api)
 vi.mock('../../api/tasks', () => taskApi)
 vi.mock('../../api/siteStorage', () => siteApi)
-vi.mock('../../api/railApDesign', () => railDesignApi)
 vi.mock('../../platform/runtime', () => ({
   downloadBackendResource: platformMocks.downloadBackendResource,
   getPlatformAdapter: () => ({
@@ -559,8 +555,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
     api.getTracksideApTask.mockResolvedValue(task('polled-task', 'COMPLETED', 'trackside_ap_optical_update', { status: 'SUCCESS' }))
     api.getTracksideApWpsTask.mockResolvedValue(task('wps-task', 'COMPLETED', 'trackside_ap_wps_sync', { status: 'SUCCESS' }))
     api.getTracksideApOnlineStatus.mockResolvedValue(onlineStatus())
-    api.getTracksideApMaintenanceScope.mockResolvedValue({ version: 1, project_ids: [], overrides: [] })
-    api.updateTracksideApMaintenanceScope.mockImplementation(async (_site: string, scope: unknown) => ({ version: 1, ...(scope as object) }))
     api.getTracksideApBusinessExportProposal.mockResolvedValue({
       site_id: 'demo',
       site_display_name: '宁波地铁12号线',
@@ -588,10 +582,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.hostType = 'browser'
     siteApi.getActiveSite.mockReset()
     siteApi.getActiveSite.mockResolvedValue({ site_id: 'demo', display_name: '宁波地铁12号线' })
-    railDesignApi.listRailDesignProjects.mockReset()
-    railDesignApi.listRailDesignProjects.mockResolvedValue({
-      items: [{ id: 'project-demo', name: '一期正式规划', published_version_id: 'version-demo' }],
-    })
     terminalMocks.preflightDeviceTerminalTargets.mockReset()
     terminalMocks.launchDeviceTerminalTargets.mockReset()
     terminalMocks.requestFitApTerminal.mockReset()
@@ -654,46 +644,15 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
-  it('requires an explicit published project when more than one project is available', async () => {
-    railDesignApi.listRailDesignProjects.mockResolvedValueOnce({ items: [
-      { id: 'project-phase-1', name: '一期正式规划', published_version_id: 'version-1' },
-      { id: 'project-phase-2', name: '二期正式规划', published_version_id: 'version-2' },
-    ] })
+  it('loads the configured line-level maintenance scope without a daily project selector', async () => {
     const wrapper = await mountView()
 
-    expect(wrapper.get('[data-testid="trackside-formal-project-required"]').text()).toContain('先选择')
-    expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
-
-    await wrapper.get('[data-testid="trackside-formal-project-select"]').setValue('project-phase-2')
-    await flushPromises()
-    expect(api.listTracksideApBusiness).toHaveBeenCalledWith(expect.objectContaining({ project_id: 'project-phase-2' }))
-    expect(api.getTracksideApOnlineStatus).toHaveBeenCalledWith('project-phase-2')
-    wrapper.unmount()
-  })
-
-  it('does not let a previous project overwrite the online overview after switching', async () => {
-    railDesignApi.listRailDesignProjects.mockResolvedValueOnce({ items: [
-      { id: 'project-phase-1', name: '一期正式规划', published_version_id: 'version-1' },
-      { id: 'project-phase-2', name: '二期正式规划', published_version_id: 'version-2' },
-    ] })
-    let releasePhaseOne!: (value: ReturnType<typeof onlineStatus>) => void
-    const phaseOne = new Promise<ReturnType<typeof onlineStatus>>((resolve) => { releasePhaseOne = resolve })
-    const phaseTwo = { ...onlineStatus(), fit_ap_online_total_count: 200 }
-    api.getTracksideApOnlineStatus.mockImplementation((projectId: string) => (
-      projectId === 'project-phase-1' ? phaseOne : Promise.resolve(phaseTwo)
-    ))
-    const wrapper = await mountView()
-
-    await wrapper.get('[data-testid="trackside-formal-project-select"]').setValue('project-phase-1')
-    await flushPromises()
-    await wrapper.get('[data-testid="trackside-formal-project-select"]').setValue('project-phase-2')
-    await flushPromises()
-    expect(api.getTracksideApOnlineStatus).toHaveBeenLastCalledWith('project-phase-2')
-    expect(wrapper.get('[data-testid="trackside-online-overview"]').text()).toContain('在线200')
-
-    releasePhaseOne({ ...onlineStatus(), actual_online_count: 101 })
-    await flushPromises()
-    expect(wrapper.get('[data-testid="trackside-online-overview"]').text()).toContain('在线200')
+    expect(wrapper.find('[data-testid="trackside-formal-project"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('请选择已发布建设项目')
+    expect(api.listTracksideApBusiness).toHaveBeenCalledWith(
+      expect.not.objectContaining({ project_id: expect.anything() }),
+    )
+    expect(api.getTracksideApOnlineStatus).toHaveBeenCalledWith()
     wrapper.unmount()
   })
 
@@ -1477,7 +1436,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await button(wrapper, '查询').trigger('click')
     await flushPromises()
     expect(api.listTracksideApBusiness).toHaveBeenLastCalledWith({
-      project_id: 'project-demo',
       station: '',
       query: '',
       optical_anomaly_only: true,
@@ -2027,7 +1985,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect(api.listTracksideApBusiness).toHaveBeenLastCalledWith({
-      project_id: 'project-demo',
       station: '',
       stations: ['02-云龙火车站'],
       query: '',
@@ -2041,7 +1998,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
     ;(wrapper.vm as unknown as { handleMultiStationChange: (values: string[]) => void }).handleMultiStationChange([])
     await flushPromises()
     expect(api.listTracksideApBusiness).toHaveBeenLastCalledWith({
-      project_id: 'project-demo',
       station: '',
       query: '',
       optical_anomaly_only: false,
@@ -2063,7 +2019,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect(api.listTracksideApBusiness).toHaveBeenLastCalledWith({
-      project_id: 'project-demo',
       station: '',
       query: '',
       optical_anomaly_only: false,
@@ -2091,7 +2046,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect(api.listTracksideApBusiness).toHaveBeenNthCalledWith(1, {
-      project_id: 'project-demo',
       station: '',
       stations: ['02-云龙火车站'],
       query: '',
@@ -2100,7 +2054,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
       page_size: 50,
     })
     expect(api.listTracksideApBusiness).toHaveBeenNthCalledWith(2, {
-      project_id: 'project-demo',
       station: '',
       query: '',
       optical_anomaly_only: false,
@@ -2205,7 +2158,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(api.startTracksideApUpdate).toHaveBeenCalledOnce()
     expect(api.startTracksideApUpdate).toHaveBeenCalledWith({ concurrency: 64 })
     expect(api.syncTracksideWpsDocument).toHaveBeenCalledOnce()
-    expect(api.syncTracksideWpsDocument).toHaveBeenCalledWith({ expected_revision: 'rev-101', initialize_binding: false, project_id: 'project-demo' })
+    expect(api.syncTracksideWpsDocument).toHaveBeenCalledWith({ expected_revision: 'rev-101', initialize_binding: false })
     expect(api.getTracksideApTask).toHaveBeenCalledWith('update-1')
     expect(api.getTracksideApTask).not.toHaveBeenCalledWith('sync-1')
     expect(api.getTracksideApWpsTask).toHaveBeenCalledWith('sync-1')
@@ -2238,7 +2191,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect(api.syncTracksideWpsDocument).toHaveBeenCalledTimes(1)
-    expect(api.syncTracksideWpsDocument).toHaveBeenCalledWith({ expected_revision: 'rev-101', initialize_binding: false, project_id: 'project-demo' })
+    expect(api.syncTracksideWpsDocument).toHaveBeenCalledWith({ expected_revision: 'rev-101', initialize_binding: false })
     expect(successMessage).toHaveBeenCalledWith('光衰更新部分成功，云文档同步完成')
     successMessage.mockRestore()
     wrapper.unmount()
@@ -2387,7 +2340,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect(api.listTracksideApBusiness).toHaveBeenLastCalledWith({
-      project_id: 'project-demo',
       station: '',
       stations: ['02-云龙火车站'],
       query: 'AP-A',
@@ -2430,7 +2382,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect(api.listTracksideApBusiness).toHaveBeenLastCalledWith({
-      project_id: 'project-demo',
       station: '',
       query: '',
       optical_anomaly_only: false,
@@ -2457,7 +2408,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
       generated_at: '2026-07-21T23:45:01+08:00',
       suggested_name: '宁波地铁12号线_轨旁AP业务_20260721_234501.xlsx',
       expected_revision: revision,
-      project_id: 'project-demo',
       station: '',
       query: '',
       selected_row_ids: ['row-1'],
@@ -2518,7 +2468,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('轨旁 AP 数据已更新，请在刷新后重新导出。')
     expect(api.startTracksideApBusinessExport).toHaveBeenCalledOnce()
     expect(api.listTracksideApBusiness).toHaveBeenLastCalledWith({
-      project_id: 'project-demo',
       station: '',
       query: '',
       optical_anomaly_only: false,
@@ -2543,7 +2492,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect(api.listTracksideApBusiness).toHaveBeenNthCalledWith(1, {
-      project_id: 'project-demo',
       station: '',
       query: '',
       optical_anomaly_only: false,
@@ -2552,7 +2500,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
       expected_revision: oldRevision,
     })
     expect(api.listTracksideApBusiness).toHaveBeenNthCalledWith(2, {
-      project_id: 'project-demo',
       station: '',
       query: '',
       optical_anomaly_only: false,

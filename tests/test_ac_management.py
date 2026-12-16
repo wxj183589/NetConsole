@@ -5969,20 +5969,20 @@ def test_trackside_ap_business_filter_by_site_and_search():
 
 def test_trackside_ap_business_sort_uses_natural_switch_and_interface_order():
     rows = [
-        {"site": "10站", "device_name": "SW-10", "interface_name": "GE1/0/2"},
-        {"site": "2站", "device_name": "SW-2", "interface_name": "GE1/0/10"},
-        {"site": "2站", "device_name": "SW-2", "interface_name": "GE1/0/2"},
+        {"site": "10站", "device_name": "SW-A", "interface_name": "GE1/0/2"},
+        {"site": "2站", "device_name": "SW-Z", "interface_name": "GE1/0/10"},
+        {"site": "2站", "device_name": "SW-Z", "interface_name": "GE1/0/2"},
         {"site": "01站", "device_name": "SW-1", "interface_name": "GE1/0/1"},
     ]
 
     assert [
-        (row["device_name"], row["interface_name"])
+        (row["site"], row["device_name"], row["interface_name"])
         for row in sort_trackside_ap_business_rows(rows)
     ] == [
-        ("SW-1", "GE1/0/1"),
-        ("SW-2", "GE1/0/2"),
-        ("SW-2", "GE1/0/10"),
-        ("SW-10", "GE1/0/2"),
+        ("01站", "SW-1", "GE1/0/1"),
+        ("2站", "SW-Z", "GE1/0/2"),
+        ("2站", "SW-Z", "GE1/0/10"),
+        ("10站", "SW-A", "GE1/0/2"),
     ]
 
 

@@ -12,7 +12,6 @@ import { ApiRequestError } from '../../api/client'
 
 import {
   getTracksideApBusinessExportProposal,
-  getTracksideApMaintenanceScope,
   getTracksideApOnlineStatus,
   getTracksideApTask,
   getTracksideApWpsTask,
@@ -22,10 +21,7 @@ import {
   startTracksideApBusinessExport,
   startTracksideApUpdate,
   syncTracksideWpsDocument,
-  updateTracksideApMaintenanceScope,
 } from '../../api/tracksideApBusiness'
-import { listRailDesignProjects, type RailDesignProject } from '../../api/railApDesign'
-import { getActiveSite } from '../../api/siteStorage'
 import NcOpticalEvidence from '../../components/table/NcOpticalEvidence.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
@@ -36,6 +32,7 @@ import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { useExternalTerminalLauncher } from '../../composables/useExternalTerminalLauncher'
 import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
 import { getPlatformAdapter } from '../../platform/runtime'
+import { getActiveSite } from '../../api/siteStorage'
 import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
 import {
   BEFORE_SITE_SWITCH_EVENT,
@@ -111,16 +108,6 @@ const pendingScopeKey = ref('')
 const loadError = ref('')
 const actionError = ref('')
 const page = ref<TracksideApBusinessPage | null>(null)
-const formalProjects = ref<RailDesignProject[]>([])
-const selectedFormalProjectIds = ref<string[]>([])
-const formalProjectLoading = ref(false)
-const formalProjectError = ref('')
-const formalProjectSiteId = ref('')
-const maintenanceScopeSaving = ref(false)
-const maintenanceScopeOverrides = ref<import('../../api/tracksideApBusiness').TracksideApMaintenanceScopeOverride[]>([])
-const maintenanceScopeVisible = ref(false)
-const maintenanceScopeDraft = ref('[]')
-const maintenanceScopeDraftError = ref('')
 const onlineStatus = ref<TracksideApOnlineStatus | null>(null)
 const onlineStatusLoading = ref(false)
 const onlineStatusError = ref('')
@@ -179,27 +166,11 @@ function wpsTargetDeploymentReady(target: WpsTracksideTarget): boolean {
 let loadGeneration = 0
 let onlineStatusGeneration = 0
 let wpsRequestGeneration = 0
-let formalProjectRequest: Promise<boolean> | null = null
 let pageMounted = false
 let taskObservationReady = false
 let siteSwitchPending = false
 const BUSINESS_PAGE_STALE_MS = 5 * 60 * 1000
 const terminalTaskRefreshes = new Set<string>()
-const formalProjectBlocked = computed(() => (
-  !formalProjectLoading.value
-  && (!formalProjects.value.length || !selectedFormalProjectIds.value.length)
-))
-const selectedFormalProjects = computed(() => formalProjects.value.filter(
-  (project) => selectedFormalProjectIds.value.includes(project.id),
-))
-const selectedFormalProjectVersions = computed(() => selectedFormalProjects.value
-  .map((project) => project.published_version_id)
-  .filter(Boolean)
-  .join('、'))
-const selectedFormalProjectId = computed(() => (
-  selectedFormalProjectIds.value.length === 1 ? selectedFormalProjectIds.value[0] : ''
-))
-
 const businessColumns: NcTableColumn<TracksideApBusinessRow>[] = [
   { key: 'selection', label: '', type: 'selection', valueType: 'selection', width: 48, fixed: 'left', hideable: false },
   { key: 'site', label: '站点', valueType: 'name', fixed: 'left' },
@@ -588,12 +559,12 @@ function onlineStatusRowClass({ row }: { row: TracksideApOnlineStatusRow }): str
     : ''
 }
 async function loadOnlineStatus(force = false): Promise<void> {
-  if (onlineStatusLoading.value || (!force && onlineStatus.value) || !selectedFormalProjectIds.value.length) return
+  if (onlineStatusLoading.value || (!force && onlineStatus.value)) return
   const generation = ++onlineStatusGeneration
   onlineStatusLoading.value = true
   onlineStatusError.value = ''
   try {
-    const result = await getTracksideApOnlineStatus(selectedFormalProjectId.value)
+    const result = await getTracksideApOnlineStatus()
     if (generation === onlineStatusGeneration) {
       onlineStatus.value = result
     }
@@ -605,125 +576,6 @@ async function loadOnlineStatus(force = false): Promise<void> {
     if (generation === onlineStatusGeneration) onlineStatusLoading.value = false
   }
 }
-
-function formalProjectPreferenceKey(siteId: string): string {
-  return `netconsole:rail:trackside:formal-project:v1:${encodeURIComponent(siteId)}`
-}
-
-function readFormalProjectPreference(siteId: string): string {
-  if (!siteId || typeof localStorage === 'undefined') return ''
-  try { return localStorage.getItem(formalProjectPreferenceKey(siteId)) || '' } catch { return '' }
-}
-
-async function loadFormalProjects(siteId: string): Promise<boolean> {
-  const targetSiteId = cleanIdentity(siteId)
-  if (!targetSiteId) return false
-  if (formalProjectRequest) return formalProjectRequest
-  formalProjectRequest = (async () => {
-  formalProjectLoading.value = true
-  formalProjectError.value = ''
-  try {
-    const [result, scope] = await Promise.all([
-      listRailDesignProjects(targetSiteId),
-      getTracksideApMaintenanceScope(),
-    ])
-    const published = (result.items || []).filter((project) => Boolean(project.published_version_id))
-    formalProjects.value = published
-    formalProjectSiteId.value = targetSiteId
-    const configured = (scope.project_ids || []).filter((id) => published.some((project) => project.id === id))
-    maintenanceScopeOverrides.value = scope.overrides || []
-    const saved = readFormalProjectPreference(targetSiteId)
-    selectedFormalProjectIds.value = configured.length
-      ? configured
-      : published.some((project) => project.id === saved)
-        ? [saved]
-        : published.length === 1 ? [published[0].id] : []
-    return published.length > 0 && Boolean(selectedFormalProjectIds.value.length)
-  } catch (reason) {
-    formalProjects.value = []
-    selectedFormalProjectIds.value = []
-    formalProjectError.value = failure(reason, '正式 AP 项目列表加载失败')
-    return false
-  } finally {
-    formalProjectLoading.value = false
-    formalProjectRequest = null
-  }
-  })()
-  return formalProjectRequest
-}
-
-async function ensureFormalProjectSelection(): Promise<boolean> {
-  const siteId = formalProjectSiteId.value || page.value?.site_id || (await getActiveSite()).site_id
-  if (formalProjectSiteId.value !== siteId || !formalProjects.value.length) {
-    return loadFormalProjects(siteId)
-  }
-  return Boolean(selectedFormalProjectIds.value.length)
-}
-
-async function handleFormalProjectChange(projectIds: string[]): Promise<void> {
-  onlineStatusGeneration += 1
-  onlineStatusLoading.value = false
-  selectedFormalProjectIds.value = projectIds.map(cleanIdentity).filter(Boolean)
-  if (formalProjectSiteId.value && selectedFormalProjectIds.value.length === 1) {
-    try { localStorage.setItem(formalProjectPreferenceKey(formalProjectSiteId.value), selectedFormalProjectIds.value[0]) } catch { /* Keep selection for this session. */ }
-  }
-  maintenanceScopeSaving.value = true
-  try {
-    await updateTracksideApMaintenanceScope(formalProjectSiteId.value, {
-      project_ids: selectedFormalProjectIds.value,
-      overrides: maintenanceScopeOverrides.value,
-    })
-  } catch (reason) {
-    formalProjectError.value = failure(reason, '轨旁 AP 运维范围保存失败')
-    maintenanceScopeSaving.value = false
-    return
-  }
-  maintenanceScopeSaving.value = false
-  page.value = null
-  onlineStatus.value = null
-  onlineStatusError.value = ''
-  selectedRows.value = []
-  filters.page = 1
-  void refreshBusinessProjection({ forceNewRevision: true })
-}
-function openMaintenanceScopeEditor(): void {
-  maintenanceScopeDraftError.value = ''
-  maintenanceScopeDraft.value = JSON.stringify(maintenanceScopeOverrides.value, null, 2)
-  maintenanceScopeVisible.value = true
-}
-async function saveMaintenanceScopeEditor(): Promise<void> {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(maintenanceScopeDraft.value)
-  } catch {
-    maintenanceScopeDraftError.value = '范围规则必须是有效的 JSON 数组。'
-    return
-  }
-  if (!Array.isArray(parsed) || parsed.some((item) => !item || typeof item !== 'object' || Array.isArray(item))) {
-    maintenanceScopeDraftError.value = '范围规则必须是由对象组成的 JSON 数组。'
-    return
-  }
-  if (!formalProjectSiteId.value) return
-  maintenanceScopeSaving.value = true
-  maintenanceScopeDraftError.value = ''
-  try {
-    const result = await updateTracksideApMaintenanceScope(formalProjectSiteId.value, {
-      project_ids: selectedFormalProjectIds.value,
-      overrides: parsed as import('../../api/tracksideApBusiness').TracksideApMaintenanceScopeOverride[],
-    })
-    maintenanceScopeOverrides.value = result.overrides || []
-    maintenanceScopeVisible.value = false
-    page.value = null
-    onlineStatus.value = null
-    selectedRows.value = []
-    filters.page = 1
-    void refreshBusinessProjection({ forceNewRevision: true })
-  } catch (reason) {
-    maintenanceScopeDraftError.value = failure(reason, '轨旁 AP 运维范围保存失败')
-  } finally {
-    maintenanceScopeSaving.value = false
-  }
-}
 function openOnlineStatusDialog(): void {
   onlineStatusVisible.value = true
   void loadOnlineStatus()
@@ -731,7 +583,7 @@ function openOnlineStatusDialog(): void {
 async function loadRows(reset = false, forceNewRevision = false): Promise<boolean> {
   if (reset) filters.page = 1
   const generation = ++loadGeneration
-  const requestSiteId = formalProjectSiteId.value
+  const requestSiteId = wpsSiteId.value || page.value?.site_id || (await getActiveSite()).site_id
   const selectedStation = cleanIdentity(filters.station)
   const firstLoad = page.value === null
   if (firstLoad) initialLoading.value = true
@@ -743,7 +595,6 @@ async function loadRows(reset = false, forceNewRevision = false): Promise<boolea
     const expectedRevision = !forceNewRevision ? cleanIdentity(page.value?.business_revision || '') : ''
     const nextPage = await listTracksideApBusiness({
       ...filters,
-      ...(selectedFormalProjectId.value ? { project_id: selectedFormalProjectId.value } : {}),
       ...(selectedStationNames.value.length ? { stations: selectedStationNames.value } : {}),
       ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
     })
@@ -809,7 +660,7 @@ async function refreshBusinessProjection(options: BusinessProjectionRefreshOptio
   const { reset = false, forceNewRevision = true } = options
   if (siteSwitchPending) return
   if (!page.value) initialLoading.value = true
-  if (!await ensureFormalProjectSelection() || siteSwitchPending) {
+  if (siteSwitchPending) {
     page.value = null
     onlineStatus.value = null
     initialLoading.value = false
@@ -963,7 +814,6 @@ async function exportBusiness(): Promise<void> {
           generated_at: proposal.generated_at,
           suggested_name: proposal.suggested_name,
           expected_revision: page.value?.business_revision || '',
-          ...(selectedFormalProjectId.value ? { project_id: selectedFormalProjectId.value } : {}),
           station: filters.station,
           ...(selectedStationNames.value.length ? { stations: selectedStationNames.value } : {}),
           query: filters.query,
@@ -1110,7 +960,6 @@ async function submitWpsSyncTask(prepared: { expectedRevision: string; initializ
   const task = await syncTracksideWpsDocument({
     expected_revision: prepared.expectedRevision,
     initialize_binding: prepared.initializeBinding,
-    ...(selectedFormalProjectId.value ? { project_id: selectedFormalProjectId.value } : {}),
     ...(selectedStationNames.value.length ? { stations: selectedStationNames.value } : {}),
   })
   wpsSyncTaskId.value = task.task_id
@@ -1344,11 +1193,6 @@ function handleBeforeSiteSwitch(event: Event): void {
   page.value = null
   onlineStatus.value = null
   onlineStatusError.value = ''
-  formalProjects.value = []
-  selectedFormalProjectIds.value = []
-  maintenanceScopeOverrides.value = []
-  formalProjectSiteId.value = targetSiteId
-  formalProjectError.value = ''
   initialLoading.value = false
   refreshing.value = false
   pageDirty.value = false
@@ -1459,44 +1303,6 @@ onBeforeUnmount(() => {
         </el-dropdown>
       </div>
     </header>
-    <section class="formal-project-bar" data-testid="trackside-formal-project">
-      <span class="formal-project-label">轨旁 AP 运维范围</span>
-      <el-select
-        v-model="selectedFormalProjectIds"
-        multiple
-        collapse-tags
-        collapse-tags-tooltip
-        :loading="formalProjectLoading || maintenanceScopeSaving"
-        :disabled="formalProjectLoading || maintenanceScopeSaving || !formalProjects.length"
-        placeholder="请选择已发布建设项目（可多选）"
-        aria-label="轨旁 AP 运维范围建设项目"
-        data-testid="trackside-formal-project-select"
-        @change="handleFormalProjectChange"
-      >
-        <el-option v-for="project in formalProjects" :key="project.id" :label="project.name" :value="project.id" />
-      </el-select>
-      <span v-if="selectedFormalProjectVersions" class="formal-project-version">已发布版本 {{ selectedFormalProjectVersions }}</span>
-      <el-button
-        size="small"
-        :disabled="formalProjectLoading || maintenanceScopeSaving || !formalProjectSiteId"
-        @click="openMaintenanceScopeEditor"
-      >范围规则{{ maintenanceScopeOverrides.length ? `（${maintenanceScopeOverrides.length}）` : '' }}</el-button>
-    </section>
-    <el-alert
-      v-if="formalProjectError"
-      :title="formalProjectError"
-      type="error"
-      show-icon
-      :closable="false"
-    />
-    <el-alert
-      v-if="formalProjectBlocked && !formalProjectLoading"
-      title="请先选择一个已发布的正式 AP 项目；未选择项目时不展示规划统计。"
-      type="warning"
-      show-icon
-      :closable="false"
-      data-testid="trackside-formal-project-required"
-    />
     <el-alert v-if="loadError" :title="loadError" type="warning" show-icon :closable="true" @close="loadError = ''" />
     <el-alert
       v-if="page?.partial_data"
@@ -1513,15 +1319,6 @@ onBeforeUnmount(() => {
         </span>
       </details>
     </el-alert>
-    <el-dialog v-model="maintenanceScopeVisible" title="轨旁 AP 运维范围规则" width="min(760px, 94vw)">
-      <p class="scope-rule-hint">仅填写已确认的稳定 ID。层级支持 station、device、port、ap；mode 支持 include、exclude。精确层级优先于上级层级，同层级冲突会保留为待复核。</p>
-      <el-input v-model="maintenanceScopeDraft" type="textarea" :rows="14" spellcheck="false" />
-      <el-alert v-if="maintenanceScopeDraftError" :title="maintenanceScopeDraftError" type="error" :closable="false" />
-      <template #footer>
-        <el-button @click="maintenanceScopeVisible = false">取消</el-button>
-        <el-button type="primary" :loading="maintenanceScopeSaving" @click="saveMaintenanceScopeEditor">保存范围规则</el-button>
-      </template>
-    </el-dialog>
     <el-alert v-if="actionError" :title="actionError" type="error" show-icon closable @close="actionError = ''" />
     <el-alert
       v-if="wpsConfigurationMissing"
@@ -1531,7 +1328,7 @@ onBeforeUnmount(() => {
       :closable="false"
     />
     <div v-if="page" class="scope-summary">
-      <strong>统计范围：{{ page.scope_description || '当前项目 · 当前工作范围轨旁 AP' }}</strong>
+      <strong>统计范围：{{ page.scope_description || '当前线路 · 当前工作范围轨旁 AP' }}</strong>
       <span>纳入站点 {{ page.scope_station_count || 0 }}</span>
       <span>基础 AP 资料 {{ page.scope_ap_reference_count ?? page.scope_device_count ?? 0 }}</span>
       <span>排除设备 {{ page.excluded_device_count || 0 }}</span>

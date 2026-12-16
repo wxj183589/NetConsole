@@ -121,6 +121,37 @@ def test_offline_ledger_is_simplified_and_prefers_device_station(tmp_path):
     assert "switch_rx_power" not in ledger[0]
 
 
+def test_offline_ledger_uses_historical_neighbor_uuid_before_switch_name():
+    stats, ledger = build_offline_ap_ledger(
+        fit_ap_resources=[{
+            "ap_uuid": "ap-off",
+            "ap_name": "AP-OFF",
+            "ap_mac": "0011-2233-4455",
+            "state": "I",
+        }],
+        latest_lldp_by_ap={
+            "uuid:ap-off": {
+                "neighbor_device_uuid": "switch-rhn",
+                "neighbor_switch_name": "历史显示名",
+                "neighbor_interface": "GE1/0/1",
+                "collected_at": "2026-12-01T10:00:00",
+            }
+        },
+        device_lookup_by_name=build_device_lookup_by_name([
+            Device(
+                name="HZDT-RHN",
+                sysname="HZDT-RHN",
+                station="18-仁和南站",
+                device_uuid="switch-rhn",
+            )
+        ]),
+    )
+
+    assert stats["offline_aps"] == 1
+    assert ledger[0]["site"] == "18-仁和南站"
+    assert ledger[0]["device_uuid"] == "switch-rhn"
+
+
 def test_offline_ledger_offline_at_uses_current_offline_period_and_sorts():
     resources = [
         {

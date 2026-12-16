@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, uuid5
 from netconsole.core import app_logger
 from netconsole.core.database import Database
 from netconsole.repositories.ac_repository import AcRepository, TRACKSIDE_AP_PLAN_MODE
+from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.repositories.ap_design_repository import ApDesignRepository
 from netconsole.models.api.rail_ap_design import PublishedDesignPoint
 from netconsole.services.ap_identity.normalizers import normalize_mac
@@ -415,6 +416,7 @@ class EffectiveTracksideApScope:
         default_factory=TracksideApRuntimeSnapshot
     )
     optical_problem_counts: dict[str, int] = field(default_factory=dict)
+    maintenance_station_ids: set[str] = field(default_factory=set)
 
     @property
     def eligible_station_ids(self) -> set[str]:
@@ -422,7 +424,9 @@ class EffectiveTracksideApScope:
 
     @property
     def station_scope_ids(self) -> set[str]:
-        return set(self.station_names)
+        if not self.maintenance_station_ids:
+            return set(self.station_names)
+        return set(self.maintenance_station_ids) | set(self.plans_by_station)
 
     @property
     def scope_station_count(self) -> int:
@@ -591,7 +595,7 @@ class EffectiveTracksideApScope:
 
     @property
     def scope_description(self) -> str:
-        parts = ["当前项目"]
+        parts = ["当前线路"]
         if self.context.project_phase:
             parts.append(self.context.project_phase)
         parts.append("当前工作范围轨旁 AP")
@@ -757,16 +761,18 @@ class EffectiveTracksideApScope:
                 online_by_station[reference.station_id] += 1
 
         rows: list[dict[str, object | None]] = []
+        station_ids = set(self.plans_by_station)
+        station_ids.update(self.maintenance_station_ids)
         for station_id in sorted(
-            self.plans_by_station,
+            station_ids,
             key=lambda value: (
                 self.station_sort_orders.get(value, 2**31 - 1),
                 self.station_names.get(value, ""),
             ),
         ):
-            plan = self.plans_by_station[station_id]
-            planning_missing = False
-            planned = max(int(plan.get("ap_count") or 0), 0)
+            plan = self.plans_by_station.get(station_id)
+            planning_missing = plan is None
+            planned = max(int((plan or {}).get("ap_count") or 0), 0)
             observed_online = online_by_station.get(station_id, 0)
             actual = min(observed_online, planned)
             station_name = self.station_names.get(station_id, "")
@@ -775,8 +781,10 @@ class EffectiveTracksideApScope:
                 or optical_counts.get(station_name)
                 or 0
             )
-            status = "normal"
+            status = "planning_missing" if planning_missing else "normal"
             warning_parts: list[str] = []
+            if planning_missing:
+                warning_parts.append("当前运维站点缺少有效正式 AP 规划。")
             if planned == 0 and observed_online > 0:
                 status = "unplanned_online"
                 warning_parts.append("存在未纳入规划的在线 AP。")
@@ -960,6 +968,15 @@ def resolve_effective_trackside_ap_scope_from_database(
             if runtime_station_rows is not None
             else repository.list_trackside_ap_runtime_station_evidence_rows()
         ),
+        maintenance_station_rows=[
+            {
+                "device_uuid": str(device.device_uuid or ""),
+                "station_id": str(device.station_id or ""),
+                "station_name": str(device.station or ""),
+                "work_scope_status": str(device.work_scope_status or ""),
+            }
+            for device in DeviceRepository(database).list(device_type="SW")
+        ],
         switch_identity_rows=(
             switch_identity_rows
             if switch_identity_rows is not None
@@ -1008,9 +1025,10 @@ def _selected_published_design_points(
     elif len(project_ids) == 1:
         selected_project_ids = project_ids
     else:
-        # A site with multiple published projects must select a project; mixing
-        # phases would make the planned denominator semantically incorrect.
-        return []
+        # Trackside operations consume the site-level maintenance scope. The
+        # design editor remains project-scoped, but an unconfigured operations
+        # read must not silently become an empty 0/0/0 report.
+        selected_project_ids = project_ids
     return [
         point
         for point in published_points
@@ -1110,6 +1128,7 @@ def resolve_effective_trackside_ap_scope(
     reference_rows: Iterable[Mapping[str, object | None]],
     resource_rows: Iterable[Mapping[str, object | None]],
     runtime_station_rows: Iterable[Mapping[str, object | None]] | None = None,
+    maintenance_station_rows: Iterable[Mapping[str, object | None]] | None = None,
     switch_identity_rows: Iterable[Mapping[str, object | None]] | None = None,
     runtime_snapshot: TracksideApRuntimeSnapshot | None = None,
     optical_problem_counts: Mapping[str, int] | None = None,
@@ -1127,6 +1146,22 @@ def resolve_effective_trackside_ap_scope(
         station_aliases,
         station_node_uids,
     )
+    maintenance_station_ids: set[str] = set()
+    for raw_station in maintenance_station_rows or ():
+        station = dict(raw_station)
+        status = _scope_token(station.get("work_scope_status"))
+        device_uuid = str(station.get("device_uuid") or "").strip()
+        include_override = device_uuid in configured_maintenance_device_ids(context)
+        if status in _EXCLUDED_SCOPE_STATES and not include_override:
+            continue
+        station_id, _reason = _resolve_station_id(
+            station,
+            {},
+            station_aliases,
+            station_node_uids,
+        )
+        if station_id:
+            maintenance_station_ids.add(station_id)
     switch_identity_index = (
         NeighborDeviceIdentityIndex(switch_identity_rows)
         if switch_identity_rows is not None
@@ -1687,6 +1722,13 @@ def resolve_effective_trackside_ap_scope(
     for key, values in resource_identity_index.items():
         eligible_identity_index.setdefault(key, set()).update(values)
 
+    if maintenance_station_ids:
+        maintenance_station_ids.update(
+            reference.station_id
+            for reference in scope_references.values()
+            if reference.station_id
+        )
+
     return EffectiveTracksideApScope(
         context=context,
         station_names=station_names,
@@ -1713,6 +1755,7 @@ def resolve_effective_trackside_ap_scope(
         _all_identity_index=all_identity_index,
         runtime_snapshot=snapshot,
         optical_problem_counts=dict(optical_problem_counts or {}),
+        maintenance_station_ids=maintenance_station_ids,
     )
 
 

@@ -1012,7 +1012,9 @@ def _build_trackside_ap_business_export_snapshot_once(
             "TRACKSIDE_AP_SNAPSHOT_INVALID",
             "轨旁 AP 有效范围解析失败，请刷新后重试。",
         )
-    resources = scope.runtime_resources
+    # All workbook projections must consume the resolved maintenance scope;
+    # runtime_resources also contains excluded project data.
+    resources = scope.resources
     ac_device_names = {
         str(device.device_uuid or ""): device.name
         for device in snapshot.all_devices

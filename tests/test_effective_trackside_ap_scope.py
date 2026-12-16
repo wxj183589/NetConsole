@@ -67,7 +67,7 @@ def test_published_plan_projection_groups_only_active_project_points() -> None:
     }]
 
 
-def test_published_plan_projection_does_not_mix_projects_without_selection() -> None:
+def test_published_plan_projection_uses_all_published_projects_without_selection() -> None:
     point = SimpleNamespace(
         project_id="phase-1", version_id="version-1", version_number=1,
         owner_station_uid="station-a", owner_station_name="甲站",
@@ -92,7 +92,8 @@ def test_published_plan_projection_does_not_mix_projects_without_selection() -> 
     finally:
         scope_module.ApDesignRepository = original
 
-    assert rows == []
+    assert rows is not None
+    assert {row["project_id"] for row in rows} == {"phase-1", "phase-2"}
 
 
 def test_published_plan_projection_supports_configured_multi_project_scope() -> None:
@@ -318,6 +319,40 @@ def _resolve(
         resource_rows=resources,
         runtime_station_rows=runtime_station_rows,
     )
+
+
+def test_explicit_port_scope_keeps_excluded_device_station_in_operations_scope() -> None:
+    station = _station(100, "13-逸盛路", "node-yisheng", 13)
+    station_id = str(station["station_id"])
+    context = TracksideApScopeContext(
+        site_id="extension",
+        maintenance_scope={
+            "overrides": [{
+                "level": "port",
+                "mode": "include",
+                "device_uuid": "switch-yisheng",
+                "interface_name": "GE0/0/1",
+            }],
+        },
+    )
+
+    scope = resolve_effective_trackside_ap_scope(
+        context=context,
+        station_rows=[station],
+        plan_rows=[],
+        reference_rows=[],
+        resource_rows=[],
+        maintenance_station_rows=[{
+            "device_uuid": "switch-yisheng",
+            "station_id": station_id,
+            "station_name": "13-逸盛路",
+            "work_scope_status": "excluded",
+        }],
+    )
+
+    assert scope.station_scope_ids == {station_id}
+    assert scope.station_statistics()[0]["station_name"] == "13-逸盛路"
+    assert scope.station_statistics()[0]["planning_missing"] is True
 
 
 def test_numbered_station_aliases_group_by_one_station_id_and_dedupe_ac_rows() -> None:

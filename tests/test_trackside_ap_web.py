@@ -2870,9 +2870,9 @@ def test_trackside_ap_online_status_uses_planned_targets_and_weighted_total(
     status = service.get_trackside_ap_online_status("demo")
 
     assert status.planned_ap_count == 945
-    assert status.actual_online_count == 719
-    assert status.offline_count == 226
-    assert status.online_rate == 76.1
+    assert status.actual_online_count == 722
+    assert status.offline_count == 223
+    assert status.online_rate == 76.4
     assert status.unassigned_count == 1
     assert "1 个 AC 在线 AP" in status.warning
     assert status.excluded_device_count == 2
@@ -2955,11 +2955,11 @@ def test_trackside_ap_online_status_uses_planned_targets_and_weighted_total(
     assert [overview.cell(13, column).value for column in range(1, 5)] == [
         "合计",
         945,
-        719,
-        226,
+        722,
+        223,
     ]
     assert "未计入业务统计" in str(overview.cell(13, 6).value)
-    assert overview["E13"].value == pytest.approx(0.761)
+    assert overview["E13"].value == pytest.approx(0.764)
     assert overview["E13"].number_format == "0.0%"
     assert overview["E13"].font.bold is True
     workbook.close()
@@ -2992,7 +2992,7 @@ def test_trackside_ap_online_status_marks_missing_formal_plan(
     assert status.status == "anomaly"
     assert status.items == []
     assert status.planned_ap_count == 0
-    assert status.actual_online_count == 0
+    assert status.actual_online_count == 1
     assert status.offline_count == 0
     assert "正式 AP 规划缺失" in status.warning
 
@@ -3127,7 +3127,7 @@ def test_trackside_online_status_refreshes_from_exact_switch_lldp_station_eviden
     )
 
     before = service.get_trackside_ap_online_status("demo")
-    assert before.actual_online_count == 0
+    assert before.actual_online_count == 1
     assert before.fit_ap_unmatched_online_count == 1
 
     DeviceFactRepository(database).replace_lldp_neighbors(
@@ -3213,7 +3213,7 @@ def test_trackside_online_status_recovers_from_ac_lldp_after_switch_identity_arr
     )
 
     before = service.get_trackside_ap_online_status("demo")
-    assert before.actual_online_count == 0
+    assert before.actual_online_count == 1
     assert before.fit_ap_switch_not_found_count == 1
     before_detail = service.list_trackside_ap_online_unmatched("demo")
     assert before_detail.items[0].reason_code == "SWITCH_NOT_FOUND"
@@ -3331,8 +3331,8 @@ def test_trackside_ap_online_status_ignores_reference_count_and_flags_excess(
     assert by_name["站点C"].online_rate is None
     assert by_name["站点C"].count_anomaly is True
     assert status.planned_ap_count == 6
-    assert status.actual_online_count == 2
-    assert status.offline_count == 4
+    assert status.actual_online_count == 4
+    assert status.offline_count == 2
     assert status.online_rate is None
     assert status.count_anomaly is True
     assert status.scope_device_count == 5

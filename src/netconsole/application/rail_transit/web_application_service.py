@@ -1267,8 +1267,10 @@ class RailTransitWebApplicationService:
             for row in scope.station_statistics(optical_problem_counts)
         ]
         planned_total = sum(row.planned_ap_count for row in result)
-        matched_online_total = sum(row.actual_online_count for row in result)
-        actual_online_total = min(matched_online_total, planned_total)
+        # Keep runtime online and planning coverage as separate facts. Capping
+        # the online total at the plan made an over-planned or unmatched AP
+        # look offline.
+        actual_online_total = scope.fit_ap_online_total_count
         optical_problem_total = sum(row.optical_problem_count for row in result)
         anomaly = any(row.count_anomaly for row in result)
         planning_missing = bool(scope.station_names) and not scope.plans_by_station
@@ -1289,6 +1291,9 @@ class RailTransitWebApplicationService:
             items=result,
             planned_ap_count=planned_total,
             actual_online_count=actual_online_total,
+            # This field is the planned-but-not-online count used by the
+            # overview. Physical offline resources remain exposed separately
+            # as fit_ap_offline_total_count.
             offline_count=max(planned_total - actual_online_total, 0),
             online_rate=(
                 round(actual_online_total * 100 / planned_total, 1)

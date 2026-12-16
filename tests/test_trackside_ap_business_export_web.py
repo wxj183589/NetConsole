@@ -41,6 +41,7 @@ from netconsole.services.trackside_ap_business import (
     TracksideApExportCancelled,
     build_ap_online_history_block,
     export_trackside_ap_business_xlsx,
+    trackside_ap_business_sheet_definition,
     trackside_export_fill_status,
 )
 from netconsole.services.rail_transit.trackside_ap_business_snapshot import (
@@ -82,6 +83,21 @@ def test_trackside_business_export_name_uses_site_display_name_and_sanitizes_win
     assert ".xlsx.xlsx" not in build_trackside_ap_business_export_name("测试.xlsx", created_at)
     with pytest.raises(ValueError, match="缺少局点名称"):
         build_trackside_ap_business_export_name("", created_at)
+
+
+def test_unmatched_online_rows_stay_diagnostic_and_are_not_visible_sheet(tmp_path: Path) -> None:
+    output = tmp_path / "trackside-unmatched-hidden.xlsx"
+    export_trackside_ap_business_xlsx(
+        output,
+        [],
+        TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS,
+        [i18n_key for i18n_key, _field in TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS],
+        unmatched_online_rows=[{"item_id": "ap-unknown", "ap_name": "AP-unknown"}],
+    )
+
+    workbook = load_workbook(output)
+    assert "待关联在线AP" not in workbook.sheetnames
+    assert trackside_ap_business_sheet_definition("待关联在线AP") is None
 
 
 def test_trackside_export_contract_and_fill_matrix(tmp_path: Path) -> None:
@@ -590,7 +606,6 @@ def test_trackside_business_workbook_preserves_sheets_and_export_style(
         "AP离线情况",
         "AP离线台账",
         "新增上线AP概览",
-        "待关联在线AP",
         "交换机光模块统计",
     ]
     assert workbook.sheetnames == [*business_sheets, "_netconsole_meta"]
@@ -693,7 +708,7 @@ def test_trackside_business_workbook_preserves_sheets_and_export_style(
     }
     for name, color in colors.items():
         assert workbook[name].sheet_properties.tabColor.rgb == f"FF{color[1:]}"
-    for name in ("新增上线AP概览", "待关联在线AP", "交换机光模块统计"):
+    for name in ("新增上线AP概览", "交换机光模块统计"):
         assert workbook[name].sheet_properties.tabColor is None
 
     ledger = workbook["AP离线台账"]

@@ -78,6 +78,9 @@ def build_device_lookup_by_name(devices: list[object]) -> dict[str, dict[str, ob
             key = _normalize_name(value)
             if key:
                 lookup[key] = payload
+        device_uuid = _normalize_name(payload["device_uuid"])
+        if device_uuid:
+            lookup[f"uuid:{device_uuid}"] = payload
     return lookup
 
 
@@ -108,7 +111,7 @@ def build_offline_ap_ledger(
             continue
         lldp = lldp_index.get(_ap_key(resource), {})
         switch_name = _historical_switch_name(lldp)
-        switch_device = device_lookup.get(_normalize_name(switch_name), {}) if switch_name else {}
+        switch_device = _historical_switch_device(lldp, device_lookup)
         switch_interface = _historical_switch_interface(lldp)
         has_lldp = bool(lldp)
         site = normalize_station_value(switch_device) or normalize_station_value(resource) or UNASSIGNED_SITE_TEXT
@@ -476,6 +479,30 @@ def _historical_switch_name(lldp: dict[str, object | None]) -> object:
         or lldp.get("lldp_neighbor")
         or lldp.get("neighbor_sysname")
     )
+
+
+def _historical_switch_device(
+    lldp: dict[str, object | None],
+    device_lookup: dict[str, dict[str, object | None]],
+) -> dict[str, object | None]:
+    """Resolve historical ownership by stable device identity before name."""
+
+    for field in (
+        "neighbor_device_uuid",
+        "switch_device_uuid",
+        "lldp_neighbor_device_uuid",
+        "lldp_neighbor_device_id",
+        "neighbor_device_id",
+    ):
+        value = _normalize_name(lldp.get(field))
+        if value:
+            device = device_lookup.get(f"uuid:{value}")
+            if device is not None:
+                return device
+    switch_name = _historical_switch_name(lldp)
+    if switch_name:
+        return device_lookup.get(_normalize_name(switch_name), {})
+    return {}
 
 
 def _historical_switch_interface(lldp: dict[str, object | None]) -> object:

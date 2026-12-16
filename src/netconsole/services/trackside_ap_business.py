@@ -515,14 +515,9 @@ TRACKSIDE_AP_BUSINESS_SHEET_DEFINITIONS = (
         70,
     ),
     TracksideApBusinessSheetDefinition(
-        "unmatched_online_ap",
-        "待关联在线AP",
-        80,
-    ),
-    TracksideApBusinessSheetDefinition(
         "switch_optical_module_summary",
         "交换机光模块统计",
-        90,
+        80,
     ),
 )
 
@@ -587,7 +582,6 @@ _TRACKSIDE_SHEET_COLUMNS = {
     "ap_offline_status": OFFLINE_AP_STATS_COLUMNS,
     "ap_offline_ledger": OFFLINE_AP_LEDGER_COLUMNS,
     "newly_online_ap_overview": NEW_ONLINE_AP_OVERVIEW_COLUMNS,
-    "unmatched_online_ap": TRACKSIDE_AP_UNMATCHED_ONLINE_COLUMNS,
     "switch_optical_module_summary": (
         ("switch", "device_name"),
         ("module_count", "module_count"),
@@ -3175,6 +3169,7 @@ def sort_trackside_ap_business_rows(rows: list[dict[str, object | None]]) -> lis
 
 def _trackside_ap_business_sort_key(row: dict[str, object | None]) -> tuple[object, ...]:
     return (
+        _trackside_sort_text_key(row.get("site") or row.get("station") or row.get("归属站点")),
         _trackside_sort_text_key(
             row.get("device_name")
             or row.get("switch_name")
@@ -3182,7 +3177,6 @@ def _trackside_ap_business_sort_key(row: dict[str, object | None]) -> tuple[obje
             or row.get("室内交换机")
         ),
         interface_sort_key(row.get("interface_name") or row.get("接口名称")),
-        _trackside_sort_text_key(row.get("site") or row.get("station") or row.get("归属站点")),
         _trackside_sort_text_key(row.get("ap_name") or row.get("AP名称")),
         _trackside_sort_text_key(row.get("ap_mac") or row.get("AP MAC")),
     )
@@ -3450,20 +3444,8 @@ def export_trackside_ap_business_xlsx(
     )
     log_write_phase("write_new_online_ap_sheet", phase_start, rows=len(new_online_ap_rows or []))
     _raise_if_trackside_export_cancelled(should_cancel)
-    _emit_trackside_export_progress(progress_callback, "write_unmatched_online_ap", 0, len(unmatched_online_rows or []), "正在写入待关联在线AP")
-    phase_start = perf_counter()
-    _append_export_rows_sheet(
-        workbook,
-        unmatched_online_sheet_title,
-        unmatched_online_rows or [],
-        unmatched_online_columns or TRACKSIDE_AP_UNMATCHED_ONLINE_COLUMNS,
-        unmatched_online_headers or [key for key, _field in (unmatched_online_columns or TRACKSIDE_AP_UNMATCHED_ONLINE_COLUMNS)],
-        alignment,
-        border,
-        header_font,
-        header_fill,
-    )
-    log_write_phase("write_unmatched_online_ap_sheet", phase_start, rows=len(unmatched_online_rows or []))
+    # Unmatched online APs remain in the snapshot/API diagnostics. They are
+    # intentionally not a visible workbook sheet in the operations report.
     _raise_if_trackside_export_cancelled(should_cancel)
     _emit_trackside_export_progress(progress_callback, "write_optical_treatment", 0, len(ap_optical_treatment_rows or []), "正在写入AP光衰处理记录")
     phase_start = perf_counter()
