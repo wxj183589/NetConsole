@@ -4,7 +4,7 @@ import { defineComponent, h } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { closeTerminalSession, type TerminalSession } from '../../api/terminal'
+import { closeTerminalSession, createTemporaryFitApSession, type TerminalSession, type TerminalSessionConnection } from '../../api/terminal'
 import { setActiveSiteContext } from '../../stores/siteContext'
 import source from './ConsoleWorkspaceView.vue?raw'
 import terminalPaneSource from './TerminalPane.vue?raw'
@@ -14,6 +14,7 @@ import workspaceSource from './useConsoleWorkspace.ts?raw'
 vi.mock('../../api/deviceManagement', () => ({ listDevices: vi.fn(async () => ({ items: [] })) }))
 vi.mock('../../api/terminal', () => ({
   closeTerminalSession: vi.fn(),
+  createTemporaryFitApSession: vi.fn(),
   listTerminalSessions: vi.fn(async () => ({ items: [] })),
   listTerminalHistory: vi.fn(async () => ({ items: [] })),
   listTerminalProfiles: vi.fn(async () => ({ profiles: [], folders: [] })),
@@ -23,15 +24,18 @@ vi.mock('../../api/terminal', () => ({
 vi.mock('element-plus', () => ({ ElMessage: { error: vi.fn(), warning: vi.fn() }, ElMessageBox: {} }))
 
 let wrapper: VueWrapper | undefined
+let activeRouter: ReturnType<typeof createRouter> | undefined
 afterEach(() => {
   wrapper?.unmount()
   wrapper = undefined
+  activeRouter = undefined
   vi.clearAllMocks()
 })
 
-async function mountWorkspace() {
+async function mountWorkspace(initialPath = '/console') {
   const router = createRouter({ history: createMemoryHistory(), routes: [{ name: 'device-console', path: '/console', component: { render: () => null } }] })
-  await router.push('/console')
+  activeRouter = router
+  await router.push(initialPath)
   let workspace!: ReturnType<typeof useConsoleWorkspace>
   wrapper = mount(defineComponent({
     setup() {
@@ -91,6 +95,46 @@ describe('ConsoleWorkspaceView responsive toolbar', () => {
 })
 
 describe('Console workspace sessions', () => {
+  it('consumes a temporary FIT-AP route request once and does not reopen it on remount', async () => {
+    vi.mocked(createTemporaryFitApSession).mockResolvedValue({
+      session: { ...session('temporary-session'), temporary: true, temporary_target_id: 'ap-1' },
+      ticket: 'ticket-temp',
+      ticket_expires_at_ms: Date.now() + 60_000,
+    })
+    await mountWorkspace('/console?temporary_fit_ap=1&fit_ap_ac_id=ac-1&fit_ap_id=ap-1&temporary_fit_ap_reopen=token-1')
+
+    expect(createTemporaryFitApSession).toHaveBeenCalledOnce()
+    expect(activeRouter?.currentRoute.value.query.temporary_fit_ap_consumed).toBe('1')
+    expect(activeRouter?.currentRoute.value.query.temporary_fit_ap_reopen).toBeUndefined()
+
+    wrapper?.unmount()
+    wrapper = undefined
+    await mountWorkspace('/console?temporary_fit_ap=1&fit_ap_ac_id=ac-1&fit_ap_id=ap-1&temporary_fit_ap_consumed=1')
+    expect(createTemporaryFitApSession).toHaveBeenCalledOnce()
+  })
+
+  it('closes a late temporary FIT-AP session after the user closes the target during connect', async () => {
+    let resolveCreated!: (value: TerminalSessionConnection) => void
+    vi.mocked(createTemporaryFitApSession).mockReturnValue(new Promise((resolve) => { resolveCreated = resolve }))
+    const workspace = await mountWorkspace('/console?temporary_fit_ap=1&fit_ap_ac_id=ac-1&fit_ap_id=ap-1&temporary_fit_ap_reopen=token-2')
+
+    workspace.addTerminalTab({
+      session: { ...session('manual-temp'), temporary: true, temporary_target_id: 'ap-1' },
+      ticket: 'manual-ticket',
+    })
+    vi.mocked(closeTerminalSession).mockResolvedValueOnce(session('manual-temp', 'CLOSED'))
+    await workspace.closeTab('manual-temp')
+    resolveCreated({
+      session: { ...session('late-temp'), temporary: true, temporary_target_id: 'ap-1' },
+      ticket: 'late-ticket',
+      ticket_expires_at_ms: Date.now() + 60_000,
+    })
+    await flushPromises()
+
+    expect(closeTerminalSession).toHaveBeenCalledWith('late-temp')
+    expect(workspace.tabs.value.some((tab) => tab.id === 'late-temp')).toBe(false)
+  })
+
   it('selects an existing device session instead of creating another one', async () => {
     setActiveSiteContext({ site_id: 'site-a' })
     const workspace = await mountWorkspace()

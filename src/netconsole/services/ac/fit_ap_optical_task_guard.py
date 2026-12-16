@@ -27,8 +27,27 @@ def fit_ap_optical_resource_keys(site_name: str, ac_device_uuids: Iterable[objec
     return list(dict.fromkeys(key for key in keys if key))
 
 
+def ac_web_operation_resource_key(
+    site_name: str,
+    ac_device_uuid: str,
+    operation_type: str,
+    target: str = "",
+) -> str:
+    """Scope one AC Web operation without serializing unrelated operations."""
+
+    site = str(site_name or "demo").strip().casefold() or "demo"
+    ac_uuid = str(ac_device_uuid or "").strip().casefold()
+    operation = str(operation_type or "").strip().casefold()
+    target_key = str(target or "").strip().casefold()
+    if not ac_uuid or not operation:
+        return ""
+    suffix = f"|target:{target_key}" if target_key else ""
+    return f"site:{site}|ac:{ac_uuid}|operation:{operation}{suffix}"
+
+
 __all__ = [
     "FIT_AP_OPTICAL_TASK_TYPES",
+    "ac_web_operation_resource_key",
     "fit_ap_optical_resource_key",
     "fit_ap_optical_resource_keys",
 ]

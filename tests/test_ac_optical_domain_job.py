@@ -409,7 +409,7 @@ def test_ac_optical_job_success_partial_single_failed_cancelled_and_clean_stdout
     assert success.result["reload_required"] is True
     assert "resources" not in success.result
     assert "optical_rows" not in success.result
-    assert state["max_workers"] == 64
+    assert state["max_workers"] == 20
     assert progress == ["ac_fit_ap_optical_collect"]
     assert capsys.readouterr().out == ""
     assert identity_calls == [("rebuild", "ac_fit_ap_optical_refresh_succeeded")]

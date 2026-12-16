@@ -153,7 +153,6 @@ function openInternalTerminal(mr: GroundHeartbeatMr): void {
     deviceUuid: mr.mr_uuid,
     deviceName: endpointName(mr),
     primaryAddress: mr.management_ip,
-    protocol: 'TELNET',
   })).catch((error) => ElMessage.error(error instanceof Error ? error.message : '内部终端打开失败'))
 }
 function toggleSyslogMr(id: string, checked: boolean): void {

@@ -43,7 +43,7 @@ from netconsole.models.device import Device
 from netconsole.models.task_state import TERMINAL_TASK_STATES, TaskState
 from netconsole.repositories.ac_repository import AcRepository, TRACKSIDE_AP_PLAN_MODE
 from netconsole.repositories.device_repository import DeviceRepository
-from netconsole.services.ac.fit_ap_optical_task_guard import fit_ap_optical_resource_key
+from netconsole.services.ac.fit_ap_optical_task_guard import ac_web_operation_resource_key
 from netconsole.services.ac.ac_models import is_ac_device_type
 from netconsole.services.device_scope import (
     DeviceOutOfCurrentDebugScopeError,
@@ -609,10 +609,10 @@ class AcWebApplicationService:
         }
         if task_type == "trackside_ap_plan_refresh":
             params["mode"] = TRACKSIDE_AP_PLAN_MODE
-        if ac_id and task_type in {"ac_info_refresh", "ac_fit_ap_resources_refresh", "ac_fit_ap_optical_refresh"}:
-            params["resource_keys"] = [
-                fit_ap_optical_resource_key(site_id, ac_id)
-            ]
+        if ac_id:
+            resource_key = ac_web_operation_resource_key(site_id, ac_id, task_type)
+            if resource_key:
+                params["resource_keys"] = [resource_key]
         self.process_adapter.start_job(BackgroundJob(job_id=task_id, task_type=task_type, params=params))
         return self._task_dto(site_id, task_id)
 
@@ -647,10 +647,10 @@ class AcWebApplicationService:
             params["ap_uuid"] = ap_uuid
         if refresh_kind == "optical":
             params.update(source="auto", refresh_scope="single" if ap_uuid else "all")
-        if refresh_kind in {"fit-ap", "ap-detail", "optical"}:
-            resource_key = fit_ap_optical_resource_key(site_id, device_uuid)
-            if resource_key:
-                params["resource_keys"] = [resource_key]
+        resource_target = ap_uuid if refresh_kind in {"ap-detail", "optical"} else ""
+        resource_key = ac_web_operation_resource_key(site_id, device_uuid, task_type, resource_target)
+        if resource_key:
+            params["resource_keys"] = [resource_key]
         try:
             self.process_adapter.start_job(BackgroundJob(job_id=task_id, task_type=task_type, params=params))
         except TaskResourceConflictError as exc:
@@ -694,7 +694,7 @@ class AcWebApplicationService:
             "mode": "collect",
             "source": "cli",
         }
-        resource_key = fit_ap_optical_resource_key(site_id, device_uuid)
+        resource_key = ac_web_operation_resource_key(site_id, device_uuid, task_type)
         if resource_key:
             params["resource_keys"] = [resource_key]
         try:

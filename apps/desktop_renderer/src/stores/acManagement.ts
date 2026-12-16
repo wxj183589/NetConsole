@@ -21,8 +21,10 @@ import type {
   AcRadioStatusFilter,
 } from '../types/acManagement'
 import type { AcWebTask } from '../types/acWebParity'
+import { activeSiteContext } from './siteContext'
 
 const ACTIVE_TASK_KEY = 'netconsole.ac.active-task'
+const ACTIVE_TASKS_KEY = 'netconsole.ac.active-tasks'
 const ACTIVE_ACTION_TASK_KEY = 'netconsole.ac.active-action-task'
 const TERMINAL_TASKS = new Set(['COMPLETED', 'FAILED', 'CANCELLED'])
 const REFRESH_ACTIONS = new Set(['ac_info_refresh', 'ac_fit_ap_resources_refresh', 'ac_fit_ap_detail_refresh', 'ac_fit_ap_verbose_all_refresh', 'ac_fit_ap_verbose_selected_refresh', 'ac_fit_ap_optical_refresh', 'ac_fit_ap_delete_many', 'fit_ap_metadata_import', 'fit_ap_metadata_save'])
@@ -48,9 +50,19 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   const failures = computed(() => Math.max(...Object.values(refreshFailureCounts)))
   const operationError = ref('')
   const error = computed(() => [operationError.value, ...Object.values(refreshErrors)].filter(Boolean).join(' '))
-  const refreshTask = ref<AcWebTask | null>(null)
+  const refreshTasks = reactive<Record<string, AcWebTask>>({})
+  const refreshTaskKeys = reactive<Record<string, string>>({})
+  const refreshTaskOrder = ref<string[]>([])
   const actionTask = ref<AcWebTask | null>(null)
-  const refreshStarting = ref(false)
+  const refreshStartingByKey = reactive<Record<string, boolean>>({})
+  const refreshTask = computed(() => {
+    for (const taskId of [...refreshTaskOrder.value].reverse()) {
+      const task = refreshTasks[taskId]
+      if (task) return task
+    }
+    return null
+  })
+  const refreshStarting = computed(() => Object.values(refreshStartingByKey).some(Boolean))
   const filters = reactive({
     ac_id: '',
     ap_group: '',
@@ -111,6 +123,71 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   const activeAc = computed(() => filters.ac_id
     ? summary.value?.acs.find((item) => item.id === filters.ac_id)
     : summary.value?.acs[0])
+
+  function operationKey(action: string, acId: string, target = ''): string {
+    const siteId = String(activeSiteContext.value?.siteId || summary.value?.site_id || '').trim()
+    return `${siteId}|${String(acId || '').trim()}|${String(action || '').trim()}|${String(target || '').trim()}`
+  }
+
+  function taskKey(task: AcWebTask, target = ''): string {
+    return operationKey(task.action, task.target_id || '', target)
+  }
+
+  function activeTaskIds(): string[] {
+    return refreshTaskOrder.value.filter((taskId) => {
+      const task = refreshTasks[taskId]
+      return !!task && !TERMINAL_TASKS.has(task.status)
+    })
+  }
+
+  function persistActiveTaskIds(): void {
+    const active = activeTaskIds()
+    if (active.length) {
+      window.localStorage?.setItem(ACTIVE_TASK_KEY, active[active.length - 1])
+      window.localStorage?.setItem(ACTIVE_TASKS_KEY, JSON.stringify(active))
+    } else {
+      window.localStorage?.removeItem(ACTIVE_TASK_KEY)
+      window.localStorage?.removeItem(ACTIVE_TASKS_KEY)
+    }
+  }
+
+  function rememberRefreshTask(task: AcWebTask, target = ''): void {
+    refreshTasks[task.task_id] = task
+    refreshTaskKeys[task.task_id] = taskKey(task, target)
+    refreshTaskOrder.value = [...refreshTaskOrder.value.filter((id) => id !== task.task_id), task.task_id]
+    persistActiveTaskIds()
+  }
+
+  function taskMatches(taskId: string, action: string, acId: string, target = ''): boolean {
+    const task = refreshTasks[taskId]
+    if (!task || task.action !== action || String(task.target_id || '') !== String(acId || '')) return false
+    if (!target) return true
+    const key = refreshTaskKeys[taskId] || ''
+    // A recovered task may not retain the AP target in localStorage. Keep the
+    // same operation conservative until its terminal state is known.
+    return !key || !key.split('|').at(-1) || key === operationKey(action, acId, target)
+  }
+
+  function refreshTaskTarget(taskId: string): string {
+    return refreshTaskKeys[taskId]?.split('|').at(-1) || ''
+  }
+
+  function isRefreshTaskActive(action: string, acId = filters.ac_id, target = ''): boolean {
+    return refreshTaskOrder.value.some((taskId) => {
+      const task = refreshTasks[taskId]
+      return !!task && !TERMINAL_TASKS.has(task.status) && taskMatches(taskId, action, acId, target)
+    })
+  }
+
+  function isRefreshStarting(action: string, acId = filters.ac_id, target = ''): boolean {
+    return !!refreshStartingByKey[operationKey(action, acId, target)]
+  }
+
+  function setRefreshStarting(action: string, acId: string, target: string, value: boolean): void {
+    const key = operationKey(action, acId, target)
+    if (value) refreshStartingByKey[key] = true
+    else delete refreshStartingByKey[key]
+  }
 
   async function refreshSummary(): Promise<void> {
     if (summaryBusy) return
@@ -268,17 +345,24 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   }
 
   async function startRefresh(kind: 'ac' | 'fit-ap' | 'ap-detail' | 'optical', apId = ''): Promise<void> {
-    if (!filters.ac_id || refreshStarting.value || (refreshTask.value && !TERMINAL_TASKS.has(refreshTask.value.status))) return
-    refreshStarting.value = true
+    const acId = filters.ac_id
+    const action = ({
+      ac: 'ac_info_refresh',
+      'fit-ap': 'ac_fit_ap_resources_refresh',
+      'ap-detail': 'ac_fit_ap_detail_refresh',
+      optical: 'ac_fit_ap_optical_refresh',
+    } as const)[kind]
+    const target = kind === 'ap-detail' || kind === 'optical' ? apId : ''
+    if (!acId || isRefreshStarting(action, acId, target) || isRefreshTaskActive(action, acId, target)) return
+    setRefreshStarting(action, acId, target, true)
     operationError.value = ''
     try {
-      refreshTask.value = await startAcResourceRefresh(kind, filters.ac_id, apId)
-      window.localStorage?.setItem(ACTIVE_TASK_KEY, refreshTask.value.task_id)
+      rememberRefreshTask(await startAcResourceRefresh(kind, acId, apId), target)
       scheduleTask()
     } catch (cause) {
       operationError.value = cause instanceof Error ? cause.message : 'AC / FIT-AP 更新启动失败'
     } finally {
-      refreshStarting.value = false
+      setRefreshStarting(action, acId, target, false)
     }
   }
 
@@ -289,32 +373,33 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   const startApOpticalRefresh = (apId: string) => startRefresh('optical', apId)
 
   async function startFitApDelete(apIds: string[]): Promise<void> {
-    if (!filters.ac_id || !apIds.length || refreshStarting.value || (refreshTask.value && !TERMINAL_TASKS.has(refreshTask.value.status))) return
-    refreshStarting.value = true
+    const acId = filters.ac_id
+    const action = 'ac_fit_ap_delete_many'
+    if (!acId || !apIds.length || isRefreshStarting(action, acId) || isRefreshTaskActive(action, acId)) return
+    setRefreshStarting(action, acId, '', true)
     operationError.value = ''
     try {
-      refreshTask.value = await deleteAcFitAps(filters.ac_id, apIds)
-      window.localStorage?.setItem(ACTIVE_TASK_KEY, refreshTask.value.task_id)
+      rememberRefreshTask(await deleteAcFitAps(acId, apIds))
       scheduleTask()
     } catch (cause) {
       operationError.value = cause instanceof Error ? cause.message : 'FIT-AP 批量删除启动失败'
     } finally {
-      refreshStarting.value = false
+      setRefreshStarting(action, acId, '', false)
     }
   }
 
   async function startFitApMetadataImport(file: File): Promise<void> {
-    if (refreshStarting.value || (refreshTask.value && !TERMINAL_TASKS.has(refreshTask.value.status))) return
-    refreshStarting.value = true
+    const action = 'fit_ap_metadata_import'
+    if (isRefreshStarting(action, '') || isRefreshTaskActive(action, '')) return
+    setRefreshStarting(action, '', '', true)
     operationError.value = ''
     try {
-      refreshTask.value = await importAcFitApMetadata(file)
-      window.localStorage?.setItem(ACTIVE_TASK_KEY, refreshTask.value.task_id)
+      rememberRefreshTask(await importAcFitApMetadata(file))
       scheduleTask()
     } catch (cause) {
       operationError.value = cause instanceof Error ? cause.message : 'FIT-AP 元数据导入启动失败'
     } finally {
-      refreshStarting.value = false
+      setRefreshStarting(action, '', '', false)
     }
   }
 
@@ -326,40 +411,43 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     location_note: string
     direction: string
   }): Promise<void> {
-    if (!filters.ac_id || !selected.value || refreshStarting.value || (refreshTask.value && !TERMINAL_TASKS.has(refreshTask.value.status))) return
-    refreshStarting.value = true
+    const acId = filters.ac_id
+    const action = 'fit_ap_metadata_save'
+    if (!acId || !selected.value || isRefreshStarting(action, acId) || isRefreshTaskActive(action, acId)) return
+    setRefreshStarting(action, acId, '', true)
     operationError.value = ''
     try {
-      refreshTask.value = await saveAcFitApMetadata(filters.ac_id, selected.value.ap.id, metadata)
-      window.localStorage?.setItem(ACTIVE_TASK_KEY, refreshTask.value.task_id)
+      rememberRefreshTask(await saveAcFitApMetadata(acId, selected.value.ap.id, metadata))
       scheduleTask()
     } catch (cause) {
       operationError.value = cause instanceof Error ? cause.message : 'FIT-AP 元数据保存启动失败'
     } finally {
-      refreshStarting.value = false
+      setRefreshStarting(action, acId, '', false)
     }
   }
 
   async function startFitApVerbose(scope: 'all' | 'selected', apIds: string[] = []): Promise<void> {
-    if (!filters.ac_id || refreshStarting.value || (refreshTask.value && !TERMINAL_TASKS.has(refreshTask.value.status))) return
+    const acId = filters.ac_id
+    const action = scope === 'all' ? 'ac_fit_ap_verbose_all_refresh' : 'ac_fit_ap_verbose_selected_refresh'
+    if (!acId || isRefreshStarting(action, acId) || isRefreshTaskActive(action, acId)) return
     if (scope === 'selected' && !apIds.length) return
-    refreshStarting.value = true
+    setRefreshStarting(action, acId, '', true)
     operationError.value = ''
     try {
-      refreshTask.value = await startAcFitApVerbose(filters.ac_id, scope, apIds)
-      window.localStorage?.setItem(ACTIVE_TASK_KEY, refreshTask.value.task_id)
+      rememberRefreshTask(await startAcFitApVerbose(acId, scope, apIds))
       scheduleTask()
     } catch (cause) {
       operationError.value = cause instanceof Error ? cause.message : 'FIT-AP 详细信息更新启动失败'
     } finally {
-      refreshStarting.value = false
+      setRefreshStarting(action, acId, '', false)
     }
   }
 
-  async function cancelRefreshTask(): Promise<void> {
-    if (!refreshTask.value || TERMINAL_TASKS.has(refreshTask.value.status)) return
+  async function cancelRefreshTask(taskId = ''): Promise<void> {
+    const task = refreshTasks[taskId] || refreshTask.value
+    if (!task || TERMINAL_TASKS.has(task.status)) return
     try {
-      refreshTask.value = await cancelAcWebTask(refreshTask.value.task_id)
+      rememberRefreshTask(await cancelAcWebTask(task.task_id), refreshTaskTarget(task.task_id))
       scheduleTask()
     } catch (cause) {
       operationError.value = cause instanceof Error ? cause.message : '取消 AC / FIT-AP 更新失败'
@@ -368,13 +456,25 @@ export const useAcManagementStore = defineStore('ac-management', () => {
 
   async function recoverRefreshTask(): Promise<void> {
     const saved = window.localStorage?.getItem(ACTIVE_TASK_KEY)
+    const savedTasks = window.localStorage?.getItem(ACTIVE_TASKS_KEY)
     const savedAction = window.localStorage?.getItem(ACTIVE_ACTION_TASK_KEY)
     try {
       const tasks = await recoverAcWebTasks()
-      refreshTask.value = tasks.find((item) => item.task_id === saved)
-        || tasks.find((item) => REFRESH_ACTIONS.has(item.action))
-        || null
-      if (refreshTask.value && !TERMINAL_TASKS.has(refreshTask.value.status)) scheduleTask()
+      const savedIds = (() => {
+        try {
+          const parsed = JSON.parse(savedTasks || '[]')
+          return Array.isArray(parsed) ? parsed.map(String) : []
+        } catch {
+          return []
+        }
+      })()
+      const recovered = tasks.filter((item) => REFRESH_ACTIONS.has(item.action))
+      const ordered = [...savedIds, saved || '', ...recovered.map((item) => item.task_id)]
+      for (const taskId of [...new Set(ordered)].filter(Boolean)) {
+        const task = recovered.find((item) => item.task_id === taskId)
+        if (task) rememberRefreshTask(task)
+      }
+      if (activeTaskIds().length) scheduleTask()
       actionTask.value = tasks.find((item) => item.task_id === savedAction)
         || tasks.find((item) => item.action === 'ac_command_action_execute'
           && !TERMINAL_TASKS.has(item.status)
@@ -405,22 +505,29 @@ export const useAcManagementStore = defineStore('ac-management', () => {
 
   async function pollTask(taskId: string): Promise<void> {
     try {
-      refreshTask.value = await getAcWebTask(taskId)
-      if (TERMINAL_TASKS.has(refreshTask.value.status)) {
-        window.localStorage?.removeItem(ACTIVE_TASK_KEY)
-        await manualRefresh()
-      } else {
-        scheduleTask()
-      }
+      const previous = refreshTasks[taskId]
+      const next = await getAcWebTask(taskId)
+      rememberRefreshTask(next, previous ? refreshTaskTarget(taskId) : '')
+      if (TERMINAL_TASKS.has(next.status)) await manualRefresh()
     } catch (cause) {
       operationError.value = cause instanceof Error ? cause.message : 'AC / FIT-AP 更新任务读取失败'
+    } finally {
+      scheduleTask()
     }
   }
 
   function scheduleTask(): void {
-    if (!refreshTask.value || TERMINAL_TASKS.has(refreshTask.value.status)) return
+    if (!activeTaskIds().length) {
+      if (taskTimer !== null) window.clearTimeout(taskTimer)
+      taskTimer = null
+      persistActiveTaskIds()
+      return
+    }
     if (taskTimer !== null) window.clearTimeout(taskTimer)
-    taskTimer = window.setTimeout(() => void pollTask(refreshTask.value!.task_id), 1000)
+    taskTimer = window.setTimeout(() => {
+      taskTimer = null
+      for (const taskId of activeTaskIds()) void pollTask(taskId)
+    }, 1000)
   }
 
   function scheduleActionTask(): void {
@@ -557,8 +664,11 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     failures,
     error,
     refreshTask,
+    refreshTasks,
     actionTask,
     refreshStarting,
+    isRefreshTaskActive,
+    isRefreshStarting,
     filters,
     multiFilters,
     snapshotPage,

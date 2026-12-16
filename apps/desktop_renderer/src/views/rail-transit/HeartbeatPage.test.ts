@@ -188,7 +188,7 @@ describe('persisted heartbeat UI', () => {
     vm.openMenu(new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 20 }), mr)
     vm.openInternalTerminal(mr)
     expect(internalConsole.openDeviceConsoleTab).toHaveBeenCalledWith({
-      deviceUuid: 'mr-1', deviceName: 'Mock CT', primaryAddress: '192.0.2.1', protocol: 'TELNET',
+      deviceUuid: 'mr-1', deviceName: 'Mock CT', primaryAddress: '192.0.2.1',
     })
     wrapper.unmount()
   })

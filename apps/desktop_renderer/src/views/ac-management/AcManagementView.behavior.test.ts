@@ -329,8 +329,11 @@ function makeStore(selectedOptical = optical()) {
     configLoading: false,
     error: '',
     refreshTask: null,
+    refreshTasks: {},
     actionTask: null,
     refreshStarting: false,
+    isRefreshTaskActive: vi.fn(() => false),
+    isRefreshStarting: vi.fn(() => false),
     startPolling: vi.fn(),
     stopPolling: vi.fn(),
     manualRefresh: vi.fn(),
@@ -357,8 +360,13 @@ function makeStore(selectedOptical = optical()) {
   })
 }
 
-function mountView(selectedOptical = optical()): VueWrapper {
+function mountView(selectedOptical = optical(), activeAction = ''): VueWrapper {
   mocks.store = makeStore(selectedOptical)
+  if (activeAction) {
+    ;(mocks.store.isRefreshTaskActive as ReturnType<typeof vi.fn>).mockImplementation(
+      (action: string) => action === activeAction,
+    )
+  }
   mocks.taskStore = reactive({ tasks: [], acquirePolling: vi.fn(), releasePolling: vi.fn(), refresh: vi.fn() })
   return mount(AcManagementView, {
     global: {
@@ -422,6 +430,16 @@ describe('AC Management optical detail behavior', () => {
 
     expect(mocks.store!.startAcInfoRefresh).toHaveBeenCalledOnce()
     expect(mocks.store!.startFitApRefresh).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('keeps unrelated AC operations enabled while one operation is active', async () => {
+    const wrapper = mountView(optical(), 'ac_info_refresh')
+
+    const info = wrapper.findAll('button').find((button) => button.text().includes('更新 AC 信息'))!
+    const fitAp = wrapper.findAll('button').find((button) => button.text().includes('更新 FIT-AP 资源'))!
+    expect(info.attributes('disabled')).toBe('')
+    expect(fitAp.attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 

@@ -232,6 +232,7 @@ class FakeOpticalConnection:
 
     def __init__(self, **kwargs):
         self.host = kwargs.get("host")
+        self.password = kwargs.get("password")
         self.commands = []
         self.disconnected = False
         FakeOpticalConnection.instances.append(self)
@@ -1576,6 +1577,46 @@ def test_fit_ap_telnet_command_failure_reports_command_error_without_ssh_host_ke
     assert "command_failed" in str(row["error_message"])
     assert "optical command failed" in str(row["error_message"])
     assert "target remote server key unavailable" not in str(row["error_message"])
+
+
+def test_fit_ap_optical_reads_the_shared_terminal_password(monkeypatch, tmp_path):
+    import netmiko
+
+    from netconsole.services import site_ssh_relay
+
+    paths = PathResolver(tmp_path)
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    ac_device = make_ac_device()
+
+    monkeypatch.setattr(
+        h3c_ac_collect_service.TerminalProfileStore,
+        "fit_ap_telnet_password",
+        lambda _self: ("configured-secret", True),
+    )
+    monkeypatch.setattr(
+        site_ssh_relay.SiteSSHRelayService,
+        "load",
+        lambda _self, _site_id: (_ for _ in ()).throw(
+            site_ssh_relay.SiteSSHRelayError("SITE_NOT_FOUND", "test site missing")
+        ),
+    )
+    FakeOpticalConnection.instances = []
+    monkeypatch.setattr(netmiko, "ConnectHandler", FakeOpticalConnection)
+
+    row = h3c_ac_collect_service._collect_single_fit_ap_optical(
+        ac_device,
+        {"ap_uuid": "fit-ap-password", "ap_name": "FIT-AP-PASSWORD", "ap_ip": "10.0.0.63"},
+        "demo",
+        "fit-run-password",
+        tmp_path / "fit-ap",
+        paths,
+    )
+
+    assert row["status"] == "success"
+    assert [connection.password for connection in FakeOpticalConnection.instances] == [
+        "configured-secret"
+    ]
 
 
 def test_fit_ap_optical_retry_targets_and_concurrency():

@@ -192,10 +192,13 @@ const meshColumns: NcTableColumn<AcMeshLinkRecord>[] = [
 const detailRadios = computed(() => store.selected?.radios || [])
 const configLines = computed(() => (store.configContent?.content || '').split('\n'))
 const sharedConfigDiff = computed(() => store.configDiff ? acConfigDiffModel(store.configDiff) : null)
-const taskActive = computed(() => !!store.refreshTask && !['COMPLETED', 'FAILED', 'CANCELLED'].includes(store.refreshTask.status))
-const groupCollecting = computed(() => taskActive.value
-  && store.refreshTask?.action === 'ac_fit_ap_resources_refresh'
-  && store.refreshTask.target_id === store.filters.ac_id)
+function taskActiveFor(action: string, target = ''): boolean {
+  return store.isRefreshTaskActive(action, store.filters.ac_id, target)
+}
+function taskStartingFor(action: string, target = ''): boolean {
+  return store.isRefreshStarting(action, store.filters.ac_id, target)
+}
+const groupCollecting = computed(() => taskActiveFor('ac_fit_ap_resources_refresh'))
 const actionTaskActive = computed(() => !!store.actionTask && !['COMPLETED', 'FAILED', 'CANCELLED'].includes(store.actionTask.status))
 const acActionConflict = computed(() => actionTaskActive.value && store.actionTask?.target_id === store.filters.ac_id)
 const currentActionLoading = computed(() => {
@@ -751,7 +754,7 @@ function formatBytes(value: number): string {
         <p v-else-if="activeGroups.status === 'PARTIAL' || activeGroups.status === 'FAILED' || activeGroups.status === 'UNAVAILABLE'" class="ac-group-note" :title="activeGroups.message" role="status">
           {{ activeGroups.status === 'PARTIAL' ? '分组信息部分可用' : activeGroups.status === 'FAILED' ? t('ac.ap_group.failed', '分组采集失败') : t('ac.ap_group.unavailable', '分组信息暂不可用') }}
           <span v-if="activeGroups.message">：{{ activeGroups.message }}</span>
-          <el-button link type="primary" :disabled="taskActive || store.refreshStarting" @click="store.startFitApRefresh">{{ t('common.retry', '重试') }}</el-button>
+          <el-button link type="primary" :disabled="taskActiveFor('ac_fit_ap_resources_refresh') || taskStartingFor('ac_fit_ap_resources_refresh')" @click="store.startFitApRefresh">{{ t('common.retry', '重试') }}</el-button>
         </p>
         <p v-if="activeGroups?.collected_at" class="ac-group-note">
           {{ activeGroups.status === 'SUCCESS' || activeGroups.status === 'EMPTY' ? t('ac.ap_group.updated_at', '分组更新') : t('ac.ap_group.cached', '上次成功快照') }} · {{ formatTime(activeGroups.collected_at) }}
@@ -791,16 +794,16 @@ function formatBytes(value: number): string {
       </div>
       <div class="toolbar-actions">
         <el-button :icon="Refresh" :loading="store.loading" @click="store.manualRefresh">刷新已有数据</el-button>
-        <el-button type="primary" :icon="Refresh" :loading="store.refreshStarting" :disabled="!store.filters.ac_id || taskActive" @click="store.startFitApRefresh">更新 FIT-AP 资源</el-button>
+        <el-button type="primary" :icon="Refresh" :loading="taskStartingFor('ac_fit_ap_resources_refresh')" :disabled="!store.filters.ac_id || taskActiveFor('ac_fit_ap_resources_refresh')" @click="store.startFitApRefresh">更新 FIT-AP 资源</el-button>
         <el-dropdown trigger="click">
           <el-button :icon="MoreFilled">更多操作</el-button>
           <template #dropdown>
             <el-dropdown-menu>
               <el-dropdown-item @click="controllerDirectoryVisible = true">{{ t('ac.controller.directory', '控制器与部署关系') }}</el-dropdown-item>
               <el-dropdown-item v-if="isFeatureEnabled('capability.ac.open_management')" :disabled="!desktopHost || !store.activeAc?.web_url" @click="openAcWeb">打开 AC Web</el-dropdown-item>
-              <el-dropdown-item :disabled="!store.filters.ac_id || taskActive" @click="store.startAcInfoRefresh">更新 AC 信息</el-dropdown-item>
-              <el-dropdown-item :disabled="!store.filters.ac_id || taskActive" @click="startVerboseRefresh('all')">获取全部 AP 详细信息</el-dropdown-item>
-              <el-dropdown-item :disabled="!selectedApIds.size || taskActive" @click="startVerboseRefresh('selected')">获取已选择 AP 详细信息</el-dropdown-item>
+              <el-dropdown-item :disabled="!store.filters.ac_id || taskActiveFor('ac_info_refresh')" @click="store.startAcInfoRefresh">更新 AC 信息</el-dropdown-item>
+              <el-dropdown-item :disabled="!store.filters.ac_id || taskActiveFor('ac_fit_ap_verbose_all_refresh')" @click="startVerboseRefresh('all')">获取全部 AP 详细信息</el-dropdown-item>
+              <el-dropdown-item :disabled="!selectedApIds.size || taskActiveFor('ac_fit_ap_verbose_selected_refresh')" @click="startVerboseRefresh('selected')">获取已选择 AP 详细信息</el-dropdown-item>
               <el-dropdown-item v-if="isFeatureEnabled('capability.ac.dangerous_actions')" :disabled="!store.filters.ac_id || acActionConflict" @click="prepareAcAction('persist_auto_ap')">{{ t('ac.action.persist_auto_ap', '一键固化新上线 AP') }}</el-dropdown-item>
               <el-dropdown-item v-if="isFeatureEnabled('capability.ac.dangerous_actions')" :disabled="!store.filters.ac_id || acActionConflict" @click="prepareAcAction('enable_ap_remote_login')">{{ t('ac.action.enable_remote_login', '一键开启 AP 远程登入') }}</el-dropdown-item>
             </el-dropdown-menu>
@@ -904,8 +907,8 @@ function formatBytes(value: number): string {
               v-if="isFeatureEnabled('capability.ac.fit_ap.delete')"
               type="danger"
               plain
-              :loading="store.refreshStarting"
-              :disabled="!selectedApIds.size || taskActive"
+              :loading="taskStartingFor('ac_fit_ap_delete_many')"
+              :disabled="!selectedApIds.size || taskActiveFor('ac_fit_ap_delete_many')"
               @click="deleteSelectedAps"
             >批量删除（{{ selectedApIds.size }}）</el-button>
           </div>
@@ -1003,7 +1006,7 @@ function formatBytes(value: number): string {
               <div><h2>{{ store.selected.ap.name }}</h2><p>{{ store.selected.ap.ip || '--' }} · {{ store.selected.ap.mac || '--' }}</p></div>
               <div class="toolbar-actions">
                 <el-tag :type="statusType(store.selected.ap.status)" size="large">{{ statusLabel(store.selected.ap.status) }}</el-tag>
-                <el-button type="primary" :icon="Refresh" :loading="store.refreshStarting" :disabled="taskActive" @click="store.startFitApDetailRefresh">更新当前 AP 详细信息</el-button>
+                <el-button type="primary" :icon="Refresh" :loading="taskStartingFor('ac_fit_ap_detail_refresh', store.selected.ap.id)" :disabled="taskActiveFor('ac_fit_ap_detail_refresh', store.selected.ap.id)" @click="store.startFitApDetailRefresh">更新当前 AP 详细信息</el-button>
               </div>
             </div>
             <el-descriptions :column="2" border>

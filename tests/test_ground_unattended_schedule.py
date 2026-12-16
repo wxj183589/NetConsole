@@ -341,6 +341,52 @@ def test_manual_config_check_uses_inventory_when_ac_targets_are_missing() -> Non
     assert submitted[0]["repair_enabled"] is True
 
 
+def test_queued_manual_syslog_check_hydrates_inventory_after_manual_marker_is_consumed() -> None:
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor._lock = threading.RLock()
+    supervisor._manual_config_checks = {"mr-1": (False, True)}
+    supervisor._manual_config_task_ids = {"mr-1": "task-1"}
+    supervisor._manual_syslog_queue = [{"op": "JOIN", "device_uuid": "mr-1", "task_id": "task-1"}]
+    supervisor._manual_syslog_exits = set()
+    supervisor._manual_syslog_exit_task_ids = {}
+    supervisor._config_futures = {}
+    supervisor._config_future_meta = {}
+    supervisor._syslog_task_progress = {"task-1": {"in_flight": 0}}
+    target = FleetPingTarget(
+        target_ip="192.0.2.10", train_id="train-1", train_no="01",
+        mr_id="mr-1", mr_position_code="CT",
+    )
+    submitted: list[dict[str, object]] = []
+
+    class _Repository:
+        def inventory_snapshot(self):
+            return SimpleNamespace(inventory=lambda: [])
+
+    class _Executor:
+        def submit(self, _function, **kwargs):
+            submitted.append(kwargs)
+            return object()
+
+    supervisor.repository = _Repository()
+    supervisor.fleet_ping = SimpleNamespace(target_summaries=lambda: [])
+    supervisor.heartbeat = SimpleNamespace(
+        _heartbeat_fleet_targets=lambda *, snapshot: {target.target_ip: target}
+    )
+    supervisor.config_service = SimpleNamespace(check=lambda **_kwargs: None)
+    supervisor._config_executor = _Executor()
+    supervisor._now = lambda: datetime.fromisoformat("2026-07-25T08:00:00+08:00")
+    profile = GroundUnattendedProfileDTO(
+        site_id="site-a", syslog_server_ip="192.0.2.100", syslog_server_port=514,
+    )
+
+    supervisor._schedule_config_checks(
+        {"run_id": "run-1", "run_date": "2026-07-25"}, profile, {}
+    )
+
+    assert [item["device_uuid"] for item in submitted] == ["mr-1"]
+    assert supervisor._manual_syslog_queue == []
+
+
 def test_syslog_batch_submits_next_device_only_after_previous_finishes() -> None:
     supervisor = object.__new__(GroundUnattendedSupervisor)
     supervisor._lock = threading.RLock()

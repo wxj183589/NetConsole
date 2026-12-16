@@ -3423,19 +3423,33 @@ class GroundUnattendedSupervisor:
         endpoints = {
             target.mr_id: target for target in targets.values() if target.mr_id
         }
+        queued_devices = {
+            str(item.get("device_uuid") or "").strip()
+            for item in queued
+            if str(item.get("device_uuid") or "").strip()
+            and str(item.get("device_uuid") or "").strip() != "*"
+        }
+        queued_wildcard = any(
+            str(item.get("device_uuid") or "").strip() == "*"
+            for item in queued
+        )
         if "*" in manual:
             for device_uuid in endpoints:
                 manual.setdefault(device_uuid, manual["*"])
-        if manual:
+        if manual or queued_devices or queued_wildcard:
             # Explicit operator checks may run before an AC snapshot exists.
             # Use the persisted heartbeat inventory as the identity source while
             # keeping automatic checks bounded by AC eligibility below.
             inventory_targets = self.heartbeat._heartbeat_fleet_targets(snapshot=inventory_snapshot)
             for target in inventory_targets.values():
-                if target.mr_id in manual:
-                    endpoints.setdefault(target.mr_id, target)
-            if "*" in manual:
-                for target in inventory_targets.values():
+                if "*" in manual:
+                    manual.setdefault(target.mr_id, manual["*"])
+                if (
+                    target.mr_id in manual
+                    or target.mr_id in queued_devices
+                    or "*" in manual
+                    or queued_wildcard
+                ):
                     endpoints.setdefault(target.mr_id, target)
         # Expand wildcard manual operations against the same persisted device
         # inventory, preserving submission order across JOIN and EXIT requests.

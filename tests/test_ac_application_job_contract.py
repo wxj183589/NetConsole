@@ -345,7 +345,7 @@ def test_ac_local_rebuild_validates_target_and_task_recovery_scope(tmp_path: Pat
     started = service.start_local_rebuild("demo", "ac_fit_ap_optical_refresh", ac_id="ac-1")
     job = normal.jobs[started.task_id]
     assert job.params["ac_uuid"] == "ac-1"
-    assert job.params["resource_keys"] == ["site:demo|ac:ac-1|fit_ap_optical"]
+    assert job.params["resource_keys"] == ["site:demo|ac:ac-1|operation:ac_fit_ap_optical_refresh"]
     assert "source" not in job.params
     assert "refresh_scope" not in job.params
     assert "mode" not in job.params
@@ -388,6 +388,13 @@ def test_fit_ap_refresh_starts_real_collect_job_with_fixed_parameters(tmp_path: 
     assert job.params["source"] == "cli"
     assert job.params["device_uuid"] == "ac-1"
     assert started.status == "RUNNING"
+
+    ac_started_while_fit_ap_runs = service.start_refresh("demo", "ac", ac_id="ac-1")
+    assert normal.jobs[ac_started_while_fit_ap_runs.task_id].task_type == "ac_info_refresh"
+    assert normal.jobs[ac_started_while_fit_ap_runs.task_id].params["resource_keys"] == [
+        "site:demo|ac:ac-1|operation:ac_info_refresh",
+    ]
+    normal.complete(ac_started_while_fit_ap_runs.task_id)
     normal.complete(started.task_id)
 
     ac_started = service.start_refresh("demo", "ac", ac_id="ac-1")

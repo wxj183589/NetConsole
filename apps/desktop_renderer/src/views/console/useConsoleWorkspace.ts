@@ -75,6 +75,7 @@ export function useConsoleWorkspace() {
   const secondaryTabId = ref('')
   const closingTabIds = ref(new Set<string>())
   const manuallyClosedTemporaryFitAps = new Set<string>()
+  const temporaryFitApGenerations = new Map<string, number>()
   const reconnectingIds = new Set<string>()
   const navigationMode = ref<'devices' | 'profiles' | 'sessions'>('devices')
   const deviceSearch = ref('')
@@ -323,6 +324,8 @@ export function useConsoleWorkspace() {
     if (!targetId || !controllerId) return
     if (reopen) manuallyClosedTemporaryFitAps.delete(targetId)
     if (manuallyClosedTemporaryFitAps.has(targetId)) return
+    const generation = (temporaryFitApGenerations.get(targetId) || 0) + 1
+    temporaryFitApGenerations.set(targetId, generation)
     const existing = tabs.value.find(tab => (
       tab.session.temporary === true
       && tab.session.temporary_target_id === targetId
@@ -333,9 +336,39 @@ export function useConsoleWorkspace() {
       return
     }
     try {
-      addTerminalTab(await createTemporaryFitApSession(controllerId, targetId))
+      const created = await createTemporaryFitApSession(controllerId, targetId)
+      if (temporaryFitApGenerations.get(targetId) !== generation || manuallyClosedTemporaryFitAps.has(targetId)) {
+        await closeTerminalSession(created.session.session_id).catch(() => undefined)
+        return
+      }
+      addTerminalTab(created)
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : 'FIT-AP 临时终端创建失败')
+    }
+  }
+
+  async function handleTemporaryFitApRoute(
+    apId: string,
+    acId: string,
+    reopen: string,
+    consumed: string,
+  ): Promise<void> {
+    if (consumed === '1') return
+    await openTemporaryFitAp(apId, acId, Boolean(reopen.trim()))
+    if (disposed) return
+    const query = router.currentRoute.value.query
+    if (
+      String(query.temporary_fit_ap || '') === '1'
+      && String(query.fit_ap_id || '') === apId
+      && String(query.fit_ap_ac_id || '') === acId
+    ) {
+      await router.replace({
+        query: {
+          ...query,
+          temporary_fit_ap_consumed: '1',
+          temporary_fit_ap_reopen: undefined,
+        },
+      })
     }
   }
 
@@ -706,7 +739,9 @@ export function useConsoleWorkspace() {
       return
     }
     if (tab.session.temporary && tab.session.temporary_target_id) {
-      manuallyClosedTemporaryFitAps.add(tab.session.temporary_target_id)
+      const targetId = tab.session.temporary_target_id
+      manuallyClosedTemporaryFitAps.add(targetId)
+      temporaryFitApGenerations.set(targetId, (temporaryFitApGenerations.get(targetId) || 0) + 1)
     }
     closingTabIds.value.add(tabId)
     try {
@@ -1113,7 +1148,12 @@ export function useConsoleWorkspace() {
     const requestedFitApId = String(router.currentRoute.value.query.fit_ap_id || '').trim()
     const requestedAcId = String(router.currentRoute.value.query.fit_ap_ac_id || '').trim()
     if (temporaryFitAp && requestedFitApId && requestedAcId) {
-      await openTemporaryFitAp(requestedFitApId, requestedAcId)
+      await handleTemporaryFitApRoute(
+        requestedFitApId,
+        requestedAcId,
+        String(router.currentRoute.value.query.temporary_fit_ap_reopen || '').trim(),
+        String(router.currentRoute.value.query.temporary_fit_ap_consumed || '').trim(),
+      )
     } else if (requestedDeviceUuid) {
       await openRequestedDevice(requestedDeviceUuid, String(router.currentRoute.value.query.site_id || ''))
     }
@@ -1130,12 +1170,19 @@ export function useConsoleWorkspace() {
     router.currentRoute.value.query.device_uuid,
     router.currentRoute.value.query.temporary_fit_ap,
     router.currentRoute.value.query.temporary_fit_ap_reopen,
+    router.currentRoute.value.query.temporary_fit_ap_consumed,
     router.currentRoute.value.query.fit_ap_id,
     router.currentRoute.value.query.fit_ap_ac_id,
-  ] as const, async ([siteId, deviceUuid, temporary, reopen, apId, acId]) => {
-    if (router.currentRoute.value.name !== 'device-console' || !deviceUuid) return
-    if (String(temporary || '') === '1' && apId && acId) {
-      await openTemporaryFitAp(String(apId), String(acId), Boolean(reopen))
+  ] as const, async ([siteId, deviceUuid, temporary, reopen, consumed, apId, acId]) => {
+    const temporaryRequest = String(temporary || '') === '1' && apId && acId
+    if (router.currentRoute.value.name !== 'device-console' || (!deviceUuid && !temporaryRequest)) return
+    if (temporaryRequest) {
+      await handleTemporaryFitApRoute(
+        String(apId),
+        String(acId),
+        String(reopen || '').trim(),
+        String(consumed || '').trim(),
+      )
     } else {
       await openRequestedDevice(String(deviceUuid), String(siteId || ''))
     }

@@ -88,6 +88,10 @@ from netconsole.services.netmiko_connection import build_netmiko_params, choose_
 from netconsole.services.offline_ap_ledger import is_fit_ap_offline
 from netconsole.services.raw_capture import RawCaptureStore
 from netconsole.services.rail_transit.auto_ap_organization import AutomaticApOrganizationService
+from netconsole.services.terminal_profiles import (
+    DEFAULT_FIT_AP_TELNET_PASSWORD,
+    TerminalProfileStore,
+)
 
 
 FIT_AP_RESOURCE_REQUIRED_COMMANDS = (
@@ -1337,6 +1341,7 @@ def collect_h3c_fit_ap_optical(
     started_at = _now()
     persist_raw_logs = _persist_raw_logs()
     raw_capture_store = RawCaptureStore(paths)
+    fit_ap_telnet_password, _ = TerminalProfileStore(paths).fit_ap_telnet_password()
     diagnostic_session_id = str(session_id or collect_run_uuid)
     diagnostic_task_id = str(task_id or collect_run_uuid)
     enable_results: list[CommandResult] = []
@@ -1489,6 +1494,7 @@ def collect_h3c_fit_ap_optical(
             lambda done, total_count: progress(f"\u6b63\u5728\u91c7\u96c6 AP\u4fa7\u5149\u8870\uff1a{done}/{total_count}"),
             round_index=1,
             item_progress=item_progress,
+            telnet_password=fit_ap_telnet_password,
         )
         rows.extend(first_round_rows)
         round_summaries.append(_fit_ap_optical_round_summary(1, worker_count, first_round_rows))
@@ -1529,6 +1535,7 @@ def collect_h3c_fit_ap_optical(
                 round_index=round_index,
                 item_progress=item_progress,
                 retry=True,
+                telnet_password=fit_ap_telnet_password,
             )
             rows.extend(retry_rows)
             round_summaries.append(_fit_ap_optical_round_summary(round_index, retry_concurrency, retry_rows))
@@ -1984,6 +1991,7 @@ def _collect_fit_ap_optical_round(
     round_index: int = 1,
     item_progress: FitApOpticalProgressCallback | None = None,
     retry: bool = False,
+    telnet_password: str | None = None,
 ) -> list[dict[str, object | None]]:
     rows: list[dict[str, object | None]] = []
     total = len(resources)
@@ -2018,6 +2026,7 @@ def _collect_fit_ap_optical_round(
                 collect_run_uuid,
                 fit_ap_dir,
                 paths,
+                telnet_password,
             )
             futures[future] = row
             submitted_at[future] = time.monotonic()
@@ -2086,6 +2095,7 @@ def _collect_single_fit_ap_optical_timed(
     collect_run_uuid: str,
     fit_ap_dir: Path,
     paths: PathResolver,
+    telnet_password: str | None = None,
 ) -> tuple[dict[str, object | None], int]:
     started_at = time.monotonic()
     row = _collect_single_fit_ap_optical(
@@ -2095,6 +2105,7 @@ def _collect_single_fit_ap_optical_timed(
         collect_run_uuid,
         fit_ap_dir,
         paths,
+        telnet_password=telnet_password,
     )
     elapsed_ms = max(0, int((time.monotonic() - started_at) * 1000))
     return row, elapsed_ms
@@ -2742,6 +2753,7 @@ def _collect_single_fit_ap_optical(
     collect_run_uuid: str,
     fit_ap_dir: Path,
     paths: PathResolver,
+    telnet_password: str | None = None,
 ) -> dict[str, object | None]:
     started_at = time.monotonic()
     ap_name = str(ap_row.get("ap_name") or ap_row.get("ap_ip") or "fit_ap")
@@ -2772,7 +2784,11 @@ def _collect_single_fit_ap_optical(
         telnet_enabled=1,
         telnet_port=23,
         telnet_username="",
-        telnet_password="h3capadmin",
+        telnet_password=(
+            telnet_password
+            if telnet_password is not None
+            else TerminalProfileStore(paths).fit_ap_telnet_password()[0]
+        ) or DEFAULT_FIT_AP_TELNET_PASSWORD,
     )
     command_results: list[CommandResult] = []
     connection = None
