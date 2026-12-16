@@ -6,14 +6,17 @@ import TerminalSettingsDialog from './TerminalSettingsDialog.vue'
 
 const mocks = vi.hoisted(() => ({
   settings: vi.fn(), highlights: vi.fn(), dangerous: vi.fn(), update: vi.fn(),
+  fitApCredential: vi.fn(), updateFitApCredential: vi.fn(),
   messageError: vi.fn(), messageSuccess: vi.fn(),
 }))
 
 vi.mock('../../api/terminal', () => ({
   getTerminalSettings: mocks.settings,
+  getFitApTelnetCredentialStatus: mocks.fitApCredential,
   getTerminalHighlightRules: mocks.highlights,
   getTerminalDangerousRules: mocks.dangerous,
   updateTerminalSettings: mocks.update,
+  updateFitApTelnetCredential: mocks.updateFitApCredential,
   previewTerminalRulesImport: vi.fn(),
   replaceTerminalHighlightRules: vi.fn(),
   replaceTerminalDangerousRules: vi.fn(),
@@ -32,6 +35,8 @@ const settings: TerminalSettings = {
   automatic_log_max_bytes: 1048576, manual_log_recent_directory: '', dangerous_command_warning: true,
 }
 const wrappers: ReturnType<typeof mount>[] = []
+
+mocks.fitApCredential.mockResolvedValue({ configured: false })
 
 afterEach(() => {
   wrappers.splice(0).forEach(wrapper => wrapper.unmount())

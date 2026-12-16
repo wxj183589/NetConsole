@@ -5,6 +5,7 @@ import { t } from '../../i18n/runtime'
 import { isFeatureEnabled, isFeatureVisible } from '../../features'
 import { applyGroundHeartbeatInventory, getGroundHeartbeat, previewGroundHeartbeatInventory, requestGroundSyslogControl } from '../../api/groundUnattended'
 import { useExternalTerminalLauncher } from '../../composables/useExternalTerminalLauncher'
+import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
 import type { NcTableColumn } from '../../components/table'
 import type { GroundEndpoint, GroundPingTarget, GroundTrain, GroundHeartbeatPage, GroundHeartbeatMr, GroundHeartbeatTrain, GroundHeartbeatInventoryAction, GroundHeartbeatInventoryPreview } from '../../types/groundUnattended'
 import MrMonitoringDrawer from '../../components/ground-unattended/MrMonitoringDrawer.vue'
@@ -39,6 +40,8 @@ const quickPingVisible = computed(() => isFeatureVisible('ground_unattended.quic
 const quickPingEnabled = computed(() => isFeatureEnabled('ground_unattended.quick_ping') && isFeatureEnabled('capability.ground_unattended.quick_ping'))
 const terminalEnabled = computed(() => isFeatureEnabled('capability.desktop_native_integration'))
 const terminal = useExternalTerminalLauncher()
+const { openDeviceConsoleTab } = useDeviceConsoleTab()
+const internalTerminalEnabled = computed(() => isFeatureEnabled('module.console'))
 let generation = 0, controller: AbortController | null = null, timer: ReturnType<typeof setTimeout> | undefined, debounce: ReturnType<typeof setTimeout> | undefined
 let pollDelayMs = 3000
 const labels: Record<string, string> = { ONLINE: '在线', OFFLINE: '离线', OFFLINE_PENDING: '待确认', RECOVERING: '恢复中', UNKNOWN: '待检测', STALE: '数据过期', PAUSED: '已暂停', STOPPED: '已停止', BOTH_ONLINE: '双端在线', CT_ONLY: '仅 CT 可达', CW_ONLY: '仅 CW 可达', BOTH_UNREACHABLE_PENDING: '双端待确认', TRAIN_OFFLINE: '整车离线', SINGLE_ONLINE: '单端在线', SINGLE_OFFLINE: '单端离线', SINGLE_UNREACHABLE_PENDING: '单端待确认' }
@@ -143,6 +146,16 @@ async function openTerminal(mr: GroundHeartbeatMr): Promise<void> {
     if (preflight.launchableDevices.length) { const result = await terminal.launchDeviceTerminalTargets(preflight.launchableDevices, preflight.terminalType); if (result) terminal.showLaunchResult(result) }
   } catch (error) { ElMessage.error(error instanceof Error ? error.message : String(error)) }
 }
+function openInternalTerminal(mr: GroundHeartbeatMr): void {
+  closeMenu()
+  if (!internalTerminalEnabled.value || !mr.management_ip?.trim()) return
+  void Promise.resolve(openDeviceConsoleTab({
+    deviceUuid: mr.mr_uuid,
+    deviceName: endpointName(mr),
+    primaryAddress: mr.management_ip,
+    protocol: 'TELNET',
+  })).catch((error) => ElMessage.error(error instanceof Error ? error.message : '内部终端打开失败'))
+}
 function toggleSyslogMr(id: string, checked: boolean): void {
   selectedSyslogMrs.value = checked ? Array.from(new Set([...selectedSyslogMrs.value, id])) : selectedSyslogMrs.value.filter((item) => item !== id)
 }
@@ -238,6 +251,7 @@ const metrics = computed(() => {
       <template #footer><el-button @click="managementPreview = null">{{ t('common.cancel', '取消') }}</el-button><el-button type="primary" :loading="managementBusy" :disabled="!!managementPreview?.conflict_count" @click="applyManagement">{{ t('common.confirm', '确认') }}</el-button></template>
     </el-dialog>
     <NcContextMenu v-if="menu" class="mr-context-menu" :x="menu.x" :y="menu.y" :label="t('ground.monitor.actions', '操作菜单')" @dismiss="closeMenu">
+      <button type="button" role="menuitem" :disabled="!internalTerminalEnabled || !menu.mr.management_ip?.trim()" @click="openInternalTerminal(menu.mr)">打开内部终端</button>
       <button type="button" role="menuitem" :disabled="!terminalEnabled" @click="openTerminal(menu.mr)">{{ t('ground.monitor.terminal', '外部终端') }}</button>
       <button type="button" role="menuitem" @click="openMonitor(menu.mr)">{{ t('ground.monitor.all', '综合监测') }}</button>
       <button type="button" role="menuitem" @click="openMonitor(menu.mr, 'ping')">通断状态</button>

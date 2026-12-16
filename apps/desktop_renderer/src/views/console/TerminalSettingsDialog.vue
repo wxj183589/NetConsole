@@ -7,10 +7,12 @@ import {
   getTerminalDangerousRules,
   getTerminalHighlightRules,
   getTerminalSettings,
+  getFitApTelnetCredentialStatus,
   previewTerminalRulesImport,
   replaceTerminalDangerousRules,
   replaceTerminalHighlightRules,
   updateTerminalSettings,
+  updateFitApTelnetCredential,
   type TerminalDangerousRule,
   type TerminalHighlightRule,
   type TerminalSettings,
@@ -35,6 +37,8 @@ const pages = ref({ highlight: 1, dangerous: 1 })
 const rulesLoading = ref<Record<RuleKind, boolean>>({ highlight: false, dangerous: false })
 const saving = ref(false)
 const settings = ref<TerminalSettings | null>(null)
+const fitApTelnetPassword = ref('')
+const fitApTelnetPasswordConfigured = ref(false)
 const highlights = ref<TerminalHighlightRule[]>([])
 const dangerous = ref<TerminalDangerousRule[]>([])
 type RuleKind = 'highlight' | 'dangerous'
@@ -72,8 +76,11 @@ async function load(): Promise<void> {
     const loadedSettings = props.initialSettings
       ? { ...props.initialSettings }
       : await getTerminalSettings(reads?.signal)
+    const credential = await getFitApTelnetCredentialStatus()
     if (generation !== loadGeneration) return
     settings.value = loadedSettings
+    fitApTelnetPasswordConfigured.value = credential.configured
+    fitApTelnetPassword.value = ''
     settingsSnapshot = JSON.stringify(settings.value)
     repairing.highlight = false
     repairing.dangerous = false
@@ -151,6 +158,11 @@ async function save(): Promise<void> {
     if (settingsSnapshot !== JSON.stringify(settings.value)) {
       settings.value = await updateTerminalSettings(settings.value)
       settingsSnapshot = JSON.stringify(settings.value)
+    }
+    if (fitApTelnetPassword.value) {
+      await updateFitApTelnetCredential(fitApTelnetPassword.value)
+      fitApTelnetPassword.value = ''
+      fitApTelnetPasswordConfigured.value = true
     }
     emit('saved', settings.value, ruleSnapshots.value.highlight ? highlights.value : props.initialHighlights || [])
     measure('save', saveStartedAt)
@@ -311,6 +323,15 @@ onBeforeUnmount(() => {
 Interface                Link  Speed
 GigabitEthernet1/0/1     UP    1000M
 Error: packet loss detected</pre>
+        </el-tab-pane>
+
+        <el-tab-pane name="fit-ap" label="FIT-AP">
+          <el-form label-width="150px" class="settings-form">
+            <el-form-item label="默认 Telnet 密码">
+              <el-input v-model="fitApTelnetPassword" type="password" show-password autocomplete="new-password" :placeholder="fitApTelnetPasswordConfigured ? '已配置；留空保留' : '未配置；使用默认值 h3capadmin'" />
+              <small>仅在设备返回 Password 提示后自动发送；凭据使用现有 Windows 受保护存储，不写入终端日志。</small>
+            </el-form-item>
+          </el-form>
         </el-tab-pane>
 
         <el-tab-pane name="highlight" lazy :label="`关键字高亮${ruleSnapshots.highlight ? ` (${highlights.length})` : ''}`">

@@ -345,6 +345,7 @@ def test_ac_local_rebuild_validates_target_and_task_recovery_scope(tmp_path: Pat
     started = service.start_local_rebuild("demo", "ac_fit_ap_optical_refresh", ac_id="ac-1")
     job = normal.jobs[started.task_id]
     assert job.params["ac_uuid"] == "ac-1"
+    assert job.params["resource_keys"] == ["site:demo|ac:ac-1|fit_ap_optical"]
     assert "source" not in job.params
     assert "refresh_scope" not in job.params
     assert "mode" not in job.params

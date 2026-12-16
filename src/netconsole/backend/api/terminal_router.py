@@ -49,6 +49,10 @@ class TemporaryFitApSessionCreateRequest(BaseModel):
     rows: int = Field(default=32, ge=5, le=200)
 
 
+class FitApTelnetPasswordUpdateRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=4096)
+
+
 class SerialSessionCreateRequest(BaseModel):
     port: str = Field(min_length=1, max_length=260)
     baud_rate: int = Field(default=9600, ge=50, le=4_000_000)
@@ -814,6 +818,24 @@ def update_terminal_settings(
 ) -> dict[str, Any]:
     try:
         return _manager(request).settings.update_settings(payload.values)
+    except BaseException as exc:
+        raise _translate_error(exc) from exc
+
+
+@router.get("/fit-ap-credentials")
+def get_fit_ap_credentials(request: Request) -> dict[str, Any]:
+    try:
+        return _manager(request).fit_ap_telnet_password_status()
+    except BaseException as exc:
+        raise _translate_error(exc) from exc
+
+
+@router.put("/fit-ap-credentials")
+def update_fit_ap_credentials(
+    payload: FitApTelnetPasswordUpdateRequest, request: Request,
+) -> dict[str, Any]:
+    try:
+        return _manager(request).update_fit_ap_telnet_password(payload.password)
     except BaseException as exc:
         raise _translate_error(exc) from exc
 

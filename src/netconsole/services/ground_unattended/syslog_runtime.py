@@ -422,6 +422,10 @@ class RawCompressionWorker:
             return
         if not path.is_file():
             raise FileNotFoundError(str(path))
+        # A shutdown/retention race can remove the parent between registry
+        # discovery and temporary-file creation. Recreate only this managed
+        # raw directory; a missing source still fails below and remains raw.
+        path.parent.mkdir(parents=True, exist_ok=True)
         for stale in path.parent.glob(f".{path.name}.gz.*.tmp"):
             try:
                 stale.unlink()

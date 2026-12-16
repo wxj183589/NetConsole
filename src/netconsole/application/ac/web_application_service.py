@@ -609,6 +609,10 @@ class AcWebApplicationService:
         }
         if task_type == "trackside_ap_plan_refresh":
             params["mode"] = TRACKSIDE_AP_PLAN_MODE
+        if ac_id and task_type in {"ac_info_refresh", "ac_fit_ap_resources_refresh", "ac_fit_ap_optical_refresh"}:
+            params["resource_keys"] = [
+                fit_ap_optical_resource_key(site_id, ac_id)
+            ]
         self.process_adapter.start_job(BackgroundJob(job_id=task_id, task_type=task_type, params=params))
         return self._task_dto(site_id, task_id)
 

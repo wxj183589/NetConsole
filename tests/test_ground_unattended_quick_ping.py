@@ -259,6 +259,44 @@ def test_quick_ping_pages_full_raw_range_across_segments_and_budget(tmp_path: Pa
     with pytest.raises(QuickPingError) as caught:
         service.query_samples(run_id, start_time="2026-11-07")
     assert caught.value.code == "QUICK_PING_TIME_INVALID"
+
+
+def test_quick_ping_keeps_reading_legacy_long_segment_paths(tmp_path: Path) -> None:
+    service = QuickPingService(site_id="demo", output_root=tmp_path, runner=lambda **_: iter(()))
+    run_id = "quick-ping-legacy"
+    run = QuickPingRun(
+        run_id=run_id,
+        site_id="demo",
+        run_date="2026-11-07",
+        targets=(_target(),),
+        config=QuickPingConfig(),
+        state="COMPLETED",
+        started_at="2026-11-07T10:00:00+08:00",
+        ended_at="2026-11-07T10:00:01+08:00",
+    )
+    relative = (
+        "quick_ping/2026-11-07/trains/train-1/CT/mr-1/quick_ping/"
+        "quick-ping-legacy/192.0.2.10/quick_ping_00.ndjson"
+    )
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps({
+            "quick_ping_run_id": run_id,
+            "site_id": "demo",
+            "target_ip": "192.0.2.10",
+            "received_at": "2026-11-07T10:00:00+08:00",
+            "sample": {"seq": 1, "ok": True},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    run.segment_paths = [relative]
+    service._runs[run_id] = run
+    try:
+        page = service.query_samples(run_id)
+        assert page["items"][0]["sample"]["seq"] == 1
+    finally:
+        service.close()
     with pytest.raises(QuickPingError) as caught:
         service.query_samples(run_id, start_time="2026-11-08T00:00:00Z", end_time="2026-11-07T00:00:00Z")
     assert caught.value.code == "QUICK_PING_TIME_RANGE_INVALID"

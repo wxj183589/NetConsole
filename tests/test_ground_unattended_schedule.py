@@ -658,6 +658,9 @@ def test_running_syslog_batches_recover_independently_after_restart() -> None:
     supervisor = object.__new__(GroundUnattendedSupervisor)
     supervisor.site_id = "site-a"
     supervisor.task_service = _TaskService()
+    supervisor.repository = SimpleNamespace(
+        get_active_run=lambda: {"run_id": "run-1", "state": "RUNNING"}
+    )
     supervisor._manual_syslog_queue = []
     supervisor._syslog_task_progress = {}
     supervisor._syslog_task_devices = {}
@@ -679,6 +682,44 @@ def test_running_syslog_batches_recover_independently_after_restart() -> None:
     assert finished["task-2"]["results"] == [
         {"device_uuid": "mr-1", "status": "ALREADY_CONFIGURED", "audit_id": "audit-2"}
     ]
+
+
+def test_pending_syslog_batch_after_restart_without_run_is_terminal_failed() -> None:
+    recorded: list[tuple[str, str, dict[str, object]]] = []
+
+    class _TaskService:
+        def list_tasks(self, *, statuses, limit, site_name):
+            return [SimpleNamespace(
+                task_id="task-orphan",
+                task_type="ground_unattended_syslog_control",
+                created_time="2026-07-26T01:00:00Z",
+                total=1,
+            )]
+
+        def list_events(self, task_id, *, limit, site_name):
+            return [{"payload": {
+                "event": "BATCH_DEVICES",
+                "operation": "JOIN",
+                "device_uuids": ["mr-1"],
+            }}]
+
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor.site_id = "site-a"
+    supervisor.task_service = _TaskService()
+    supervisor.repository = SimpleNamespace(get_active_run=lambda: None)
+    supervisor._syslog_task_progress = {}
+    supervisor._syslog_task_devices = {}
+    supervisor._manual_syslog_queue = []
+    supervisor._record_syslog_task_event = (
+        lambda task_id, event_type, payload: recorded.append((task_id, event_type, payload))
+    )
+
+    supervisor._recover_syslog_batch_tasks()
+
+    assert supervisor._manual_syslog_queue == []
+    assert recorded[0][1] == "finished"
+    assert recorded[0][2]["terminal_state"] == "FAILED"
+    assert recorded[0][2]["result"]["error_code"] == "GROUND_RUN_NOT_SCHEDULABLE"
 
 
 def test_supervisor_auto_starts_and_finishes_at_window_boundary(tmp_path) -> None:

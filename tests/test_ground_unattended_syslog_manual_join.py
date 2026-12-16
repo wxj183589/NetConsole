@@ -23,10 +23,12 @@ class _JoinHarness:
         data_state: str = "RUNNING",
         transport: str = "UDP",
         tcp_listen_address: str = "",
+        run_state: str = "RUNNING",
     ) -> None:
         self.audit = []
         self.status = status
         self.data_state = data_state
+        self.run_state = run_state
 
         def record_config_check(
             device_uuid: str,
@@ -58,7 +60,7 @@ class _JoinHarness:
         )
 
     def _active(self, site_id: str):
-        return {"run_id": "ground-test", "state": "RUNNING"}
+        return {"run_id": "ground-test", "state": self.run_state}
 
     def _require_collection_enabled(self):
         """Mirror the service admission hook without opening a device session."""
@@ -112,6 +114,31 @@ def test_tcp_syslog_join_passes_transport_to_device_configuration_task() -> None
     )
 
     assert harness.audit == [("mr-online", True, "TCP", result.task_id)]
+
+
+def test_manual_syslog_join_rejects_run_that_is_already_stopping() -> None:
+    harness = _JoinHarness(run_state="STOPPING")
+    with pytest.raises(GroundUnattendedError) as exc:
+        GroundUnattendedApplicationService.request_syslog_control(
+            harness,
+            "demo",
+            GroundSyslogControlRequestDTO(device_uuids=["mr-online"], mode="JOIN"),
+        )
+    assert exc.value.code == "RUN_NOT_READY"
+    assert harness.audit == []
+
+
+def test_manual_syslog_join_rejects_duplicate_device_submission() -> None:
+    harness = _JoinHarness()
+    harness.supervisor.busy_syslog_devices = lambda device_uuids: set(device_uuids)
+    with pytest.raises(GroundUnattendedError) as exc:
+        GroundUnattendedApplicationService.request_syslog_control(
+            harness,
+            "demo",
+            GroundSyslogControlRequestDTO(device_uuids=["mr-online"], mode="JOIN"),
+        )
+    assert exc.value.code == "SYSLOG_TASK_DUPLICATE"
+    assert harness.audit == []
 
 
 @pytest.mark.parametrize("status,data_state,code", [

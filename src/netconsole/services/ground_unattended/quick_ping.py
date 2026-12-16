@@ -1384,15 +1384,13 @@ class QuickPingService:
             self._persist_run(run, event_type="STOPPING", force=True)
 
     def _run_output_root(self, run: QuickPingRun, target: QuickPingTarget) -> Path:
+        # Keep new per-target paths short; persisted segment_paths keep legacy
+        # layouts readable without a data migration.
         return (
             self.output_root
             / "quick_ping"
             / run.run_date
-            / "trains"
-            / _safe_segment(target.train_id or "unknown-train")
-            / _safe_segment(target.mr_role or "unknown-role")
-            / _safe_segment(target.mr_id)
-            / "quick_ping"
+            / "segments"
             / _safe_segment(run.run_id)
             / _safe_segment(target.target_ip)
         )

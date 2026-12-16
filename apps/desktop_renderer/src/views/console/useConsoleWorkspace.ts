@@ -74,6 +74,7 @@ export function useConsoleWorkspace() {
   const primaryTabId = ref('')
   const secondaryTabId = ref('')
   const closingTabIds = ref(new Set<string>())
+  const manuallyClosedTemporaryFitAps = new Set<string>()
   const reconnectingIds = new Set<string>()
   const navigationMode = ref<'devices' | 'profiles' | 'sessions'>('devices')
   const deviceSearch = ref('')
@@ -316,10 +317,12 @@ export function useConsoleWorkspace() {
     }
   }
 
-  async function openTemporaryFitAp(apId: string, acId: string): Promise<void> {
+  async function openTemporaryFitAp(apId: string, acId: string, reopen = false): Promise<void> {
     const targetId = String(apId || '').trim()
     const controllerId = String(acId || '').trim()
     if (!targetId || !controllerId) return
+    if (reopen) manuallyClosedTemporaryFitAps.delete(targetId)
+    if (manuallyClosedTemporaryFitAps.has(targetId)) return
     const existing = tabs.value.find(tab => (
       tab.session.temporary === true
       && tab.session.temporary_target_id === targetId
@@ -701,6 +704,9 @@ export function useConsoleWorkspace() {
     if (['CLOSED', 'FAILED', 'CANCELLED'].includes(tab.session.state)) {
       removeTab(tabId)
       return
+    }
+    if (tab.session.temporary && tab.session.temporary_target_id) {
+      manuallyClosedTemporaryFitAps.add(tab.session.temporary_target_id)
     }
     closingTabIds.value.add(tabId)
     try {
@@ -1123,12 +1129,13 @@ export function useConsoleWorkspace() {
     router.currentRoute.value.query.site_id,
     router.currentRoute.value.query.device_uuid,
     router.currentRoute.value.query.temporary_fit_ap,
+    router.currentRoute.value.query.temporary_fit_ap_reopen,
     router.currentRoute.value.query.fit_ap_id,
     router.currentRoute.value.query.fit_ap_ac_id,
-  ] as const, async ([siteId, deviceUuid, temporary, apId, acId]) => {
+  ] as const, async ([siteId, deviceUuid, temporary, reopen, apId, acId]) => {
     if (router.currentRoute.value.name !== 'device-console' || !deviceUuid) return
     if (String(temporary || '') === '1' && apId && acId) {
-      await openTemporaryFitAp(String(apId), String(acId))
+      await openTemporaryFitAp(String(apId), String(acId), Boolean(reopen))
     } else {
       await openRequestedDevice(String(deviceUuid), String(siteId || ''))
     }

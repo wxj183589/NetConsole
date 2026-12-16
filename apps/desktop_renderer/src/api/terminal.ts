@@ -511,6 +511,18 @@ export function updateTerminalSettings(values: Partial<TerminalSettings>): Promi
   })
 }
 
+export interface FitApTelnetCredentialStatus { configured: boolean }
+
+export function getFitApTelnetCredentialStatus(): Promise<FitApTelnetCredentialStatus> {
+  return apiRequest<FitApTelnetCredentialStatus>('/api/terminal/fit-ap-credentials')
+}
+
+export function updateFitApTelnetCredential(password: string): Promise<FitApTelnetCredentialStatus> {
+  return apiRequest<FitApTelnetCredentialStatus>('/api/terminal/fit-ap-credentials', {
+    method: 'PUT', body: JSON.stringify({ password }),
+  })
+}
+
 export function getTerminalHighlightRules(signal?: AbortSignal): Promise<TerminalRuleDocument<TerminalHighlightRule>> {
   return apiRequest('/api/terminal/rules/highlight', { signal })
 }

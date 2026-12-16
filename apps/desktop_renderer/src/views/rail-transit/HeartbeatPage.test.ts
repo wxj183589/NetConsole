@@ -12,6 +12,8 @@ const injected = vi.hoisted(() => ({ current: {} as Record<string, unknown> }))
 vi.mock('../../api/groundUnattended', () => ({ getGroundHeartbeat: api.heartbeat, listGroundTimeline: api.timeline, requestGroundSyslogControl: api.syslog }))
 vi.mock('./useGroundUnattended', () => ({ useGroundContext: () => injected.current }))
 vi.mock('../../composables/useExternalTerminalLauncher', () => ({ useExternalTerminalLauncher: () => ({}) }))
+const internalConsole = vi.hoisted(() => ({ openDeviceConsoleTab: vi.fn() }))
+vi.mock('../../composables/useDeviceConsoleTab', () => ({ useDeviceConsoleTab: () => internalConsole }))
 
 const snapshot = {
   run_id: 'run-1', run_state: 'RUNNING', mr_counts: { ONLINE: 1, OFFLINE: 0 },
@@ -36,7 +38,7 @@ const global = {
 
 beforeEach(() => {
   vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as never)
-  setRendererFeaturesForTest({ 'ground_unattended.quick_ping': { visible: true, enabled: true }, 'capability.ground_unattended.quick_ping': { visible: true, enabled: true } })
+  setRendererFeaturesForTest({ 'module.console': { visible: true, enabled: true }, 'ground_unattended.quick_ping': { visible: true, enabled: true }, 'capability.ground_unattended.quick_ping': { visible: true, enabled: true } })
   injected.current = {
     activeTab: ref('heartbeat'), pageVisible: ref(true), pageActivated: ref(true), selectedRunId: ref('run-1'), quickContextRevision: ref(0),
     status: ref(null), profile: ref({ syslog_server_ip: '192.0.2.200', syslog_server_port: 514 }), health: ref(null), syslogTransport: ref(null), syslogTransportLoading: ref(false),
@@ -174,6 +176,20 @@ describe('persisted heartbeat UI', () => {
     await vm.controlSyslog('JOIN', mr)
     expect(api.syslog).toHaveBeenCalledWith(['mr-1'], 'JOIN')
     expect(vm.menu).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('opens the existing internal console from the Ground MR context menu with stable identity', async () => {
+    const mr = { ...snapshot.mrs[0], management_ip: '192.0.2.1' }
+    internalConsole.openDeviceConsoleTab.mockResolvedValue({ id: 'console-tab' })
+    const wrapper = shallowMount(HeartbeatPage, { props: props as never, global })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { openMenu: (event: MouseEvent, entry: typeof mr) => void; openInternalTerminal: (entry: typeof mr) => void }
+    vm.openMenu(new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 20 }), mr)
+    vm.openInternalTerminal(mr)
+    expect(internalConsole.openDeviceConsoleTab).toHaveBeenCalledWith({
+      deviceUuid: 'mr-1', deviceName: 'Mock CT', primaryAddress: '192.0.2.1', protocol: 'TELNET',
+    })
     wrapper.unmount()
   })
 

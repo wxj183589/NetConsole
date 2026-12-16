@@ -2019,6 +2019,12 @@ class GroundUnattendedApplicationService:
     ) -> GroundActionResponseDTO:
         self._require_collection_enabled()
         run = self._active(site_id)
+        if str(run.get("state") or "").upper() not in {"RUNNING", "PAUSED"}:
+            raise GroundUnattendedError(
+                "RUN_NOT_READY",
+                "当前无人值守运行正在收口，不能提交 Syslog 任务",
+                status_code=409,
+            )
         profile = self.repository.get_profile()
         syslog_transport = str(
             getattr(profile, "syslog_transport", "UDP") or "UDP"
@@ -2087,6 +2093,15 @@ class GroundUnattendedApplicationService:
                     if address_owners.get(normalized_ip) == "<conflict>":
                         raise GroundUnattendedError("MR_MANAGEMENT_IP_CONFLICT", f"MR 主备地址与其他 MR 冲突: {device_uuid}", status_code=409)
             selected.append(device_uuid)
+        busy_devices = getattr(self.supervisor, "busy_syslog_devices", None)
+        if callable(busy_devices):
+            busy = sorted(busy_devices(selected))
+            if busy:
+                raise GroundUnattendedError(
+                    "SYSLOG_TASK_DUPLICATE",
+                    f"以下 MR 已有 Syslog 任务执行中: {', '.join(busy)}",
+                    status_code=409,
+                )
         task_id = f"ground-syslog-{uuid.uuid4().hex}"
         if self.task_service is not None:
             self.task_service.create_external_task(

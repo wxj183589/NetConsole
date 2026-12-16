@@ -821,6 +821,9 @@ class TerminalSessionManager:
         target_id = str(temporary_target_id or "").strip()
         if not target_id:
             raise ValueError("FIT-AP 临时会话目标缺失")
+        password, _configured = self.profiles.fit_ap_telnet_password()
+        device = replace(device, telnet_password=password)
+        target = replace(target, password=password)
         return self._create_runtime(
             device,
             target,
@@ -832,6 +835,14 @@ class TerminalSessionManager:
             temporary=True,
             temporary_target_id=target_id,
         )
+
+    def fit_ap_telnet_password_status(self) -> dict[str, Any]:
+        _password, configured = self.profiles.fit_ap_telnet_password()
+        return {"configured": configured}
+
+    def update_fit_ap_telnet_password(self, password: str) -> dict[str, Any]:
+        self.profiles.save_fit_ap_telnet_password(password)
+        return {"configured": True}
 
     def create_profile_session(
         self,

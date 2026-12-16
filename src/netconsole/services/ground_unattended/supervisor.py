@@ -1077,6 +1077,10 @@ class GroundUnattendedSupervisor:
         except (AttributeError, TypeError, RuntimeError):
             LOGGER.warning("无法读取 Syslog 批次任务以恢复待处理设备", exc_info=True)
             return
+        active_run = self.repository.get_active_run()
+        run_schedulable = str((active_run or {}).get("state") or "").upper() in {
+            "RUNNING", "PAUSED"
+        }
         for task in sorted(tasks, key=lambda item: str(getattr(item, "created_time", ""))):
             if str(getattr(task, "task_type", "")) != "ground_unattended_syslog_control":
                 continue
@@ -1122,6 +1126,27 @@ class GroundUnattendedSupervisor:
                     }
             pending = [value for key, value in queued.items() if key not in completed]
             if not queued:
+                continue
+            if not run_schedulable:
+                self._record_syslog_task_event(task_id, "finished", {
+                    "terminal_state": "FAILED",
+                    "message": "无人值守运行已结束，Syslog 任务未执行",
+                    "result": {
+                        "success_count": 0,
+                        "failed_count": len(pending),
+                        "business_status": "FAILED",
+                        "error_code": "GROUND_RUN_NOT_SCHEDULABLE",
+                        "devices": [
+                            {
+                                "device_uuid": value["device_uuid"],
+                                "status": "FAILED",
+                                "audit_id": "",
+                                "error_code": "GROUND_RUN_NOT_SCHEDULABLE",
+                            }
+                            for value in pending
+                        ],
+                    },
+                })
                 continue
             self._syslog_task_progress[task_id] = {
                 "current": len(completed),
@@ -1270,6 +1295,7 @@ class GroundUnattendedSupervisor:
             "STOPPING",
             "ERROR",
         }:
+            self._cancel_syslog_tasks_for_unavailable_run()
             self._finalize_run(
                 run,
                 archive=run.get("requested_action")
@@ -1363,6 +1389,12 @@ class GroundUnattendedSupervisor:
             now,
             scheduling_paused=False,
         )
+
+    def _cancel_syslog_tasks_for_unavailable_run(self) -> None:
+        with self._lock:
+            task_ids = tuple(self._syslog_task_progress)
+        for task_id in task_ids:
+            self.cancel_syslog_task(task_id)
 
     def _runtime_profile(
         self, latest: GroundUnattendedProfileDTO

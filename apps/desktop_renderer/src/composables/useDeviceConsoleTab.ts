@@ -49,6 +49,7 @@ export function useDeviceConsoleTab(): {
       query.set('temporary_fit_ap', '1')
       query.set('fit_ap_ac_id', acDeviceUuid)
       query.set('fit_ap_id', apUuid)
+      query.set('temporary_fit_ap_reopen', String(Date.now()))
     }
 
     const route = query.size ? `/console?${query}` : '/console'

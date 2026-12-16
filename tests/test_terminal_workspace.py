@@ -141,6 +141,37 @@ def test_temporary_fit_ap_session_uses_ap_ip_without_recording_or_inventory_writ
         manager.close()
 
 
+def test_temporary_fit_ap_session_applies_configured_telnet_password_without_persisting_device(
+    tmp_path: Path, monkeypatch
+) -> None:
+    manager, _switch, transport = _manager_fixture(tmp_path, monkeypatch)
+    captured: dict[str, object] = {}
+    manager.profiles.fit_ap_telnet_password = lambda: ("configured-secret", True)  # type: ignore[method-assign]
+
+    def create_transport(_paths, device, target, **_kwargs):
+        captured["device"] = device
+        captured["target"] = target
+        return transport
+
+    monkeypatch.setattr("netconsole.services.terminal_workspace.create_terminal_transport", create_transport)
+    target = ConnectionTarget(
+        protocol="telnet", device_type="hp_comware_telnet", host="10.82.41.25",
+        port=23, username="", password="",
+    )
+    try:
+        snapshot, _ticket = manager.create_temporary_fit_ap_session(
+            Device(device_uuid="ap-1", name="AP-A", primary_address="10.82.41.25"),
+            target, temporary_target_id="ap-1",
+        )
+        _wait_until(lambda: transport.connected_with is not None)
+        assert captured["target"].password == "configured-secret"  # type: ignore[union-attr]
+        assert captured["device"].telnet_password == "configured-secret"  # type: ignore[union-attr]
+        assert "configured-secret" not in json.dumps(snapshot, ensure_ascii=False)
+        manager.close_session(str(snapshot["session_id"]))
+    finally:
+        manager.close()
+
+
 def test_temporary_fit_ap_sessions_are_isolated_by_ap_target(
     tmp_path: Path, monkeypatch
 ) -> None:

@@ -64,7 +64,7 @@ describe('useDeviceConsoleTab', () => {
     })
 
     const parsed = new URL(String(openOrActivateRoute.mock.calls[0][0]), 'http://netconsole.local')
-    expect(Object.fromEntries(parsed.searchParams)).toEqual({
+    expect(Object.fromEntries(parsed.searchParams)).toMatchObject({
       site_id: 'site-a',
       device_uuid: 'terminal-fit-ap-ap-1',
       device_name: 'AP-A',
@@ -73,5 +73,6 @@ describe('useDeviceConsoleTab', () => {
       fit_ap_ac_id: 'ac-1',
       fit_ap_id: 'ap-1',
     })
+    expect(parsed.searchParams.get('temporary_fit_ap_reopen')).toMatch(/^\d+$/)
   })
 })

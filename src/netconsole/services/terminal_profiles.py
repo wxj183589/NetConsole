@@ -17,6 +17,8 @@ from netconsole.core.windows_dpapi import protect_windows_data, unprotect_window
 
 _ENCODINGS = {"utf-8", "gbk", "ansi", "big5", "gb2312", "gb18030"}
 _PROTOCOLS = {"SSH", "TELNET"}
+FIT_AP_TELNET_PASSWORD_KEY = "__netconsole_fit_ap_telnet_password__"
+DEFAULT_FIT_AP_TELNET_PASSWORD = "h3capadmin"
 
 
 class TerminalProfileError(ValueError):
@@ -116,6 +118,22 @@ class TerminalProfileStore:
             if not encrypted:
                 raise TerminalProfileError("该会话未保存密码，请输入密码后连接")
             return deepcopy(profile), self._unprotect(value, encrypted)
+
+    def fit_ap_telnet_password(self) -> tuple[str, bool]:
+        with self._lock:
+            encrypted = self._read_secrets().get(FIT_AP_TELNET_PASSWORD_KEY, "")
+            if not encrypted:
+                return DEFAULT_FIT_AP_TELNET_PASSWORD, False
+            return self._unprotect(FIT_AP_TELNET_PASSWORD_KEY, encrypted), True
+
+    def save_fit_ap_telnet_password(self, password: str) -> None:
+        value = str(password or "")
+        if not value or len(value) > 4096:
+            raise TerminalProfileError("FIT-AP Telnet 密码不能为空且不能超过 4096 个字符")
+        with self._lock:
+            secrets = self._read_secrets()
+            secrets[FIT_AP_TELNET_PASSWORD_KEY] = self._protect(FIT_AP_TELNET_PASSWORD_KEY, value)
+            self._write_json(self.secret_path, {"schema_version": 1, "secrets": secrets})
 
     def create_folder(self, name: str) -> dict[str, Any]:
         with self._lock:
