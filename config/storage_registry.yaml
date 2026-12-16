@@ -2070,6 +2070,25 @@
       "source_locations": ["src/netconsole/application/rail_transit/web_application_service.py", "src/netconsole/application/ac/web_application_service.py", "src/netconsole/services/job_center/artifact_reconciliation.py"]
     },
     {
+      "id": "site.diagnostic.raw_captures",
+      "relative_path": "sites/{site_id}/files/diagnostic/raw_captures/**",
+      "owner": "RawCaptureStore",
+      "code_owners": ["diagnostic", "rail-transit"],
+      "data_type": "ARTIFACT_OR_RAW_FILE",
+      "authority": "user-enabled local diagnostic capture archive and manifest",
+      "producer": ["Trackside optical collection"],
+      "consumers": ["local diagnostics", "parser replay", "authorized export"],
+      "retention_owner": "RawCaptureStore user retention and cleanup policy",
+      "rebuildable": false,
+      "site_package_policy": "exclude by default; export separately on explicit user request",
+      "backup_policy": "content-addressed ZIP archive with sidecar manifest; no business DB copy",
+      "migration_policy": "not required for site light package; preserve only by explicit diagnostic export",
+      "schema_version": "raw-capture-v1",
+      "allowed_data_classes": ["ARTIFACT_OR_RAW_FILE"],
+      "forbidden_data_classes": ["OPERATIONAL_CURRENT", "CACHE_REBUILDABLE", "BACKUP_ROLLBACK"],
+      "source_locations": ["src/netconsole/core/paths.py", "src/netconsole/services/raw_capture.py", "scripts/dev/replay_raw_capture.py"]
+    },
+    {
       "id": "site.rail_ap_design.outputs",
       "relative_path": "sites/{site_id}/files/rail_ap_design_exports/**",
       "owner": "RailTransitWebApplicationService and WebArtifactStore",

@@ -202,6 +202,9 @@ class PathResolver:
     def config_center_raw_logs_root(self, site_name: str = "demo") -> Path:
         return self.config_center_root(site_name) / "raw_logs"
 
+    def diagnostic_raw_capture_root(self, site_name: str = "demo") -> Path:
+        return self.site_files_dir(site_name) / "diagnostic" / "raw_captures"
+
     def config_center_raw_logs_dir(self, site_name: str, date_name: str, safe_device_name: str) -> Path:
         return self.config_center_raw_logs_root(site_name) / date_name / safe_device_name
 

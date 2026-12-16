@@ -86,6 +86,7 @@ from netconsole.services.neighbor_matcher import (
 )
 from netconsole.services.netmiko_connection import build_netmiko_params, choose_connection_target, sanitize_sensitive_text
 from netconsole.services.offline_ap_ledger import is_fit_ap_offline
+from netconsole.services.raw_capture import RawCaptureStore
 from netconsole.services.rail_transit.auto_ap_organization import AutomaticApOrganizationService
 
 
@@ -1323,6 +1324,8 @@ def collect_h3c_fit_ap_optical(
     persist: bool = True,
     concurrency_platform_limit: int | None = None,
     requested_concurrency: int | None = None,
+    task_id: str | None = None,
+    session_id: str | None = None,
 ) -> FitApOpticalCollectResult:
     progress = progress or (lambda _message: None)
     should_cancel = should_cancel or (lambda: False)
@@ -1333,6 +1336,10 @@ def collect_h3c_fit_ap_optical(
     collect_run_uuid = str(uuid4())
     started_at = _now()
     persist_raw_logs = _persist_raw_logs()
+    raw_capture_store = RawCaptureStore(paths)
+    diagnostic_session_id = str(session_id or collect_run_uuid)
+    diagnostic_task_id = str(task_id or collect_run_uuid)
+    enable_results: list[CommandResult] = []
     run_dir = paths.trackside_ap_raw_dir(site_name) / "ac" / collect_run_uuid
     fit_ap_dir = run_dir / "fit_ap"
     settings = _fit_ap_optical_collect_settings(paths)
@@ -1375,6 +1382,10 @@ def collect_h3c_fit_ap_optical(
         message = "\u7528\u6237\u5df2\u53d6\u6d88\u66f4\u65b0"
         _safe_log_warning("FIT_AP_OPTICAL_CANCELLED", _detail(ac_device, collect_run_uuid))
         fact_repository.update_collect_run_status(collect_run_uuid, "cancelled", error_message=message)
+        _persist_fit_ap_raw_capture(
+            raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
+            collect_run_uuid, enable_results, [], "CANCELLED",
+        )
         progress("\u5df2\u53d6\u6d88")
         return _fit_ap_optical_result(
             success=False,
@@ -1395,6 +1406,10 @@ def collect_h3c_fit_ap_optical(
         _safe_log_error("FIT_AP_OPTICAL_AC_ENABLE_FAILED", _detail(ac_device, collect_run_uuid, error=f"{message}; traceback={trace}"))
         _safe_log_error("FIT_AP_OPTICAL_FAILED", _detail(ac_device, collect_run_uuid, error=message))
         fact_repository.update_collect_run_status(collect_run_uuid, "failed", error_message=message)
+        _persist_fit_ap_raw_capture(
+            raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
+            collect_run_uuid, enable_results, [], "FAILED",
+        )
         return _fit_ap_optical_result(
             success=False,
             partial_success=False,
@@ -1440,6 +1455,10 @@ def collect_h3c_fit_ap_optical(
     )
     if scoped_refresh and total == 0:
         fact_repository.update_collect_run_status(collect_run_uuid, "success", error_message=None)
+        _persist_fit_ap_raw_capture(
+            raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
+            collect_run_uuid, enable_results, rows, "SUCCESS",
+        )
         _safe_log_info("FIT_AP_OPTICAL_SKIPPED_NO_CONNECTABLE_TARGET", _detail(ac_device, collect_run_uuid))
         progress("\u66f4\u65b0\u5b8c\u6210\uff1a\u6210\u529f 0\uff0c\u5931\u8d25 0\uff0c\u79bb\u7ebf 0")
         return _fit_ap_optical_result(
@@ -1536,6 +1555,10 @@ def collect_h3c_fit_ap_optical(
             save_message = sanitize_sensitive_text(str(save_exc), ac_device)
             _safe_log_error("FIT_AP_OPTICAL_CANCELLED_DB_SAVE_FAILED", _detail(ac_device, collect_run_uuid, error=save_message))
         fact_repository.update_collect_run_status(collect_run_uuid, "cancelled", error_message=message)
+        _persist_fit_ap_raw_capture(
+            raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
+            collect_run_uuid, enable_results, rows, "CANCELLED",
+        )
         progress("\u5df2\u53d6\u6d88")
         return _fit_ap_optical_result(
             success=False,
@@ -1552,12 +1575,42 @@ def collect_h3c_fit_ap_optical(
             round_summaries=round_summaries,
             optical_rows=rows,
         )
+    except Exception as exc:
+        message = sanitize_sensitive_text(str(exc), ac_device)
+        trace = _sanitized_traceback(exc, ac_device)
+        _safe_log_error("FIT_AP_OPTICAL_FAILED", _detail(ac_device, collect_run_uuid, error=f"{message}; traceback={trace}"))
+        rows = _final_fit_ap_optical_rows(rows)
+        failed = sum(1 for row in rows if row.get("status") != "success")
+        fact_repository.update_collect_run_status(collect_run_uuid, "failed", error_message=message)
+        _persist_fit_ap_raw_capture(
+            raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
+            collect_run_uuid, enable_results, rows, "FAILED",
+        )
+        return _fit_ap_optical_result(
+            success=False,
+            partial_success=bool(rows),
+            ac_device_uuid=str(ac_device.device_uuid),
+            collect_run_uuid=collect_run_uuid,
+            optical_rows_updated=len(rows),
+            failed_aps=failed,
+            error_message=message,
+            status="failed",
+            requested_concurrency=requested_concurrency,
+            effective_concurrency=worker_count,
+            platform_concurrency_limit=platform_concurrency_limit,
+            round_summaries=round_summaries,
+            optical_rows=rows,
+        )
     _safe_log_info("FIT_AP_OPTICAL_DB_SAVED", _detail(ac_device, collect_run_uuid, count=len(rows)))
     failed = sum(1 for row in rows if row.get("status") != "success")
     status = "failed" if rows and failed == len(rows) else "partial_success" if failed else "success"
     if not rows:
         status = "failed"
     error_message = f"failed_aps={failed}" if failed else None
+    _persist_fit_ap_raw_capture(
+        raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
+        collect_run_uuid, enable_results, rows, "SUCCESS" if status == "success" else "PARTIAL" if status == "partial_success" else "FAILED",
+    )
     fact_repository.update_collect_run_status(collect_run_uuid, status, error_message=error_message)
     if status == "success":
         _safe_log_info("FIT_AP_OPTICAL_SUCCESS", _detail(ac_device, collect_run_uuid, count=len(rows)))
@@ -2807,6 +2860,7 @@ def _collect_single_fit_ap_optical(
             "status": status,
             "error_message": error_message,
             "duration_ms": max(0, int((time.monotonic() - started_at) * 1000)),
+            "_diagnostic_command_results": command_results,
         }
     except Exception as exc:
         message = sanitize_sensitive_text(str(exc), temp_device)
@@ -2829,6 +2883,7 @@ def _collect_single_fit_ap_optical(
                 raw_log_path=relative_raw_log_path,
             ),
             "duration_ms": max(0, int((time.monotonic() - started_at) * 1000)),
+            "_diagnostic_command_results": command_results,
         }
     finally:
         if connection is not None:
@@ -2861,6 +2916,53 @@ def _select_fit_ap_neighbor_match(
     if reverse_match.match_status == "ambiguous":
         return reverse_match, conflict
     return direct_match, conflict
+
+
+def _persist_fit_ap_raw_capture(
+    store: RawCaptureStore,
+    site_name: str,
+    task_id: str,
+    session_id: str,
+    ac_device: Device,
+    collect_run_uuid: str,
+    enable_results: list[CommandResult],
+    rows: list[dict[str, object | None]],
+    status: str,
+) -> None:
+    command_results: list[object] = list(enable_results)
+    parsed_summary: list[Mapping[str, object]] = []
+    for row in rows:
+        command_results.extend(row.pop("_diagnostic_command_results", []) or [])
+        parsed_summary.append({
+            key: row.get(key)
+            for key in (
+                "ap_uuid", "ap_name", "ap_mac", "ap_ip", "site", "status", "error_message",
+                "rx_power", "tx_power", "neighbor_device_name", "neighbor_interface", "duration_ms",
+            )
+        })
+    try:
+        store.record_batch(
+            site_name=site_name,
+            task_id=task_id,
+            session_id=session_id,
+            device=ac_device,
+            protocol="telnet",
+            task_type="trackside_ap_optical",
+            command_results=command_results,
+            parsed_summary=parsed_summary,
+            status=status,
+            context={
+                "collect_run_uuid": collect_run_uuid,
+                "module": "FIT_AP_OPTICAL",
+                "parser_id": "h3c.fit_ap_optical",
+                "parser_version": "h3c_ac_collect_service:v1",
+            },
+        )
+    except Exception as exc:
+        _safe_log_warning(
+            "FIT_AP_RAW_CAPTURE_WRITE_FAILED",
+            _detail(ac_device, collect_run_uuid, error=sanitize_sensitive_text(str(exc), ac_device)),
+        )
 
 
 def _run_command(

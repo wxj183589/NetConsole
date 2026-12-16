@@ -250,6 +250,32 @@ describe('Job Center polling store', () => {
     vi.useRealTimers()
   })
 
+  it('waits for a shared terminal list snapshot and releases its polling consumer', async () => {
+    vi.mocked(listTasks)
+      .mockResolvedValueOnce([{ ...task }])
+      .mockResolvedValueOnce([{ ...task, status: 'COMPLETED', progress: 100 }])
+    const store = useTaskStore()
+
+    const waiting = store.waitForTaskTerminal(task.id, task.type)
+    await vi.waitFor(() => expect(listTasks).toHaveBeenCalledOnce())
+    await store.refresh()
+
+    await expect(waiting).resolves.toMatchObject({ id: task.id, status: 'COMPLETED' })
+    expect(store.tasks[0]?.status).toBe('COMPLETED')
+    const calls = vi.mocked(listTasks).mock.calls.length
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(vi.mocked(listTasks).mock.calls.length).toBe(calls)
+  })
+
+  it('rejects a terminal snapshot with an unexpected task type', async () => {
+    const completed = { ...task, status: 'COMPLETED' as const, progress: 100 }
+    vi.mocked(listTasks).mockResolvedValue([completed])
+    const store = useTaskStore()
+
+    await expect(store.waitForTaskTerminal(task.id, 'trackside_ap_optical_update'))
+      .rejects.toThrow('任务类型不匹配')
+  })
+
   it('stops log tail polling after a terminal event', async () => {
     vi.useFakeTimers()
     window.setTimeout = setTimeout

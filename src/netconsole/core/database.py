@@ -1357,6 +1357,10 @@ CREATE INDEX IF NOT EXISTS idx_ac_fit_ap_optical_mac_lookup
     ON ac_fit_ap_optical(
         replace(replace(replace(lower(COALESCE(ap_mac, '')), ':', ''), '-', ''), ' ', '')
     );
+CREATE INDEX IF NOT EXISTS idx_ac_fit_ap_optical_ac_name_id
+    ON ac_fit_ap_optical(ac_device_uuid, ap_name, id);
+CREATE INDEX IF NOT EXISTS idx_ac_fit_ap_optical_ac_ap_id
+    ON ac_fit_ap_optical(ac_device_uuid, ap_uuid, id);
 """
 
 AC_STATION_AP_CAPACITY_SCHEMA = """
@@ -1670,6 +1674,8 @@ CREATE TABLE IF NOT EXISTS ac_fit_ap_optical_history (
 );
 CREATE INDEX IF NOT EXISTS idx_fit_ap_optical_history_ap_time
     ON ac_fit_ap_optical_history(ap_uuid, collected_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_fit_ap_optical_history_ac_ap_time
+    ON ac_fit_ap_optical_history(ac_device_uuid, ap_uuid, collected_at DESC, id DESC);
 """
 
 AC_FIT_AP_LLDP_HISTORY_SCHEMA = """

@@ -19,6 +19,13 @@ export interface SystemSettingsValues {
   crt_encoding: 'UTF-8' | 'GBK'
   optical_rx_power_alarm_threshold?: number
   task_event_retention_days: TaskEventRetentionDays
+  // Optional for older renderer fixtures; backend snapshots always provide these values.
+  raw_capture_enabled?: boolean
+  raw_capture_retention_days?: number | null
+  raw_capture_max_gb?: number | null
+  raw_capture_min_free_gb?: number
+  raw_capture_compression?: boolean
+  raw_capture_auto_cleanup?: boolean
 }
 
 export interface SystemSettingsSnapshot {
@@ -28,6 +35,26 @@ export interface SystemSettingsSnapshot {
   current_site_name: string
   current_site_path: string
   language_status: 'BLOCKED_ON_GLOBAL_I18N'
+}
+
+export interface RawCaptureItem {
+  capture_id: string
+  task_id: string
+  session_id: string
+  site_id: string
+  task_type: string
+  status: string
+  integrity_status: string
+  command_count: number
+  ended_at: string
+  archive_size_bytes: number
+}
+
+export interface RawCaptureSnapshot {
+  site_id: string
+  settings: Record<string, unknown>
+  items: RawCaptureItem[]
+  usage: { batches: number; bytes: number; free_bytes: number }
 }
 
 export type NetworkComponentName = 'iperf3' | 'fping'

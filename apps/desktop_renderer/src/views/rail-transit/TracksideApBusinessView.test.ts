@@ -2150,6 +2150,10 @@ describe('TracksideApBusinessView mounted behavior', () => {
     api.syncTracksideWpsDocument.mockResolvedValueOnce(task('sync-1', 'RUNNING', 'trackside_ap_wps_sync'))
     api.getTracksideApTask.mockResolvedValueOnce(task('update-1', 'COMPLETED', 'trackside_ap_optical_update', { status: 'SUCCESS' }))
     api.getTracksideApWpsTask.mockResolvedValueOnce(task('sync-1', 'COMPLETED', 'trackside_ap_wps_sync', { status: 'SUCCESS' }))
+    taskApi.listTasks.mockResolvedValue([
+      globalTask('update-1', 'COMPLETED'),
+      globalTask('sync-1', 'COMPLETED', 'trackside_ap_wps_sync'),
+    ])
     const wrapper = await mountView()
 
     await button(wrapper, '更新光衰并同步').trigger('click')
@@ -2184,6 +2188,10 @@ describe('TracksideApBusinessView mounted behavior', () => {
       ignored_skipped_count: 14,
     }))
     api.getTracksideApWpsTask.mockResolvedValueOnce(task('sync-1', 'COMPLETED', 'trackside_ap_wps_sync', { status: 'SUCCESS' }))
+    taskApi.listTasks.mockResolvedValue([
+      globalTask('update-1', 'COMPLETED'),
+      globalTask('sync-1', 'COMPLETED', 'trackside_ap_wps_sync'),
+    ])
     const successMessage = vi.spyOn(ElMessage, 'success').mockImplementation(() => '' as never)
     const wrapper = await mountView()
 
@@ -2208,6 +2216,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     api.listTracksideApBusiness.mockResolvedValue(snapshotPage())
     api.startTracksideApUpdate.mockResolvedValueOnce(task('update-1', 'RUNNING'))
     api.getTracksideApTask.mockResolvedValueOnce(task('update-1', status, 'trackside_ap_optical_update', { status }))
+    taskApi.listTasks.mockResolvedValue([globalTask('update-1', status as TaskItem['status'])])
     const wrapper = await mountView()
 
     await button(wrapper, '更新光衰并同步').trigger('click')
@@ -2228,6 +2237,10 @@ describe('TracksideApBusinessView mounted behavior', () => {
     api.syncTracksideWpsDocument.mockResolvedValueOnce(task('sync-1', 'RUNNING', 'trackside_ap_wps_sync'))
     api.getTracksideApTask.mockResolvedValueOnce(task('update-1', 'COMPLETED', 'trackside_ap_optical_update', { status: 'SUCCESS' }))
     api.getTracksideApWpsTask.mockResolvedValueOnce(task('sync-1', 'FAILED', 'trackside_ap_wps_sync', { status: 'FAILED', error_message: 'webhook rejected' }))
+    taskApi.listTasks.mockResolvedValue([
+      globalTask('update-1', 'COMPLETED'),
+      globalTask('sync-1', 'FAILED', 'trackside_ap_wps_sync'),
+    ])
     const wrapper = await mountView()
 
     await button(wrapper, '更新光衰并同步').trigger('click')

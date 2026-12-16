@@ -54,6 +54,12 @@ export const useTaskStore = defineStore('tasks', () => {
   let socketRefreshTimer: number | null = null
   let eventLogTimer: number | null = null
   let socketReconnectEnabled = false
+  type TaskTerminalWaiter = {
+    expectedType: string
+    resolve: (task: TaskItem) => void
+    reject: (reason: Error) => void
+  }
+  const terminalWaiters = new Map<string, Set<TaskTerminalWaiter>>()
 
   const runningCount = computed(() => tasks.value.filter((task) => activeTaskStatuses.includes(task.status)).length)
   const activeTasks = computed(() => tasks.value.filter((task) => activeTaskStatuses.includes(task.status)))
@@ -82,6 +88,7 @@ export const useTaskStore = defineStore('tasks', () => {
     loading.value = !tasks.value.length
     try {
       tasks.value = await listTasks()
+      settleTerminalWaiters()
       failures.value = 0
       error.value = ''
     } catch (_cause) {
@@ -89,6 +96,43 @@ export const useTaskStore = defineStore('tasks', () => {
       if (failures.value >= 3) error.value = '任务中心刷新失败，请检查主程序服务。已降低刷新频率。'
     } finally {
       loading.value = false
+    }
+  }
+
+  function waitForTaskTerminal(taskId: string, expectedType = ''): Promise<TaskItem> {
+    const normalizedId = taskId.trim()
+    if (!normalizedId) return Promise.reject(new Error('任务标识不能为空'))
+    const current = tasks.value.find((task) => task.id === normalizedId)
+    if (current && isTerminalSnapshot(current) && (!expectedType || current.type === expectedType)) {
+      return Promise.resolve(current)
+    }
+    if (current && isTerminalSnapshot(current) && expectedType && current.type !== expectedType) {
+      return Promise.reject(new Error(`任务类型不匹配：期望 ${expectedType}，实际 ${current.type}`))
+    }
+    const consumer = `task-terminal:${normalizedId}`
+    acquirePolling(consumer)
+    return new Promise((resolve, reject) => {
+      const waiters = terminalWaiters.get(normalizedId) || new Set<TaskTerminalWaiter>()
+      waiters.add({ expectedType, resolve, reject })
+      terminalWaiters.set(normalizedId, waiters)
+      settleTerminalWaiters()
+    })
+  }
+
+  function settleTerminalWaiters(): void {
+    for (const [taskId, waiters] of terminalWaiters) {
+      const task = tasks.value.find((item) => item.id === taskId)
+      if (!task || !isTerminalSnapshot(task)) continue
+      const pending = [...waiters]
+      terminalWaiters.delete(taskId)
+      releasePolling(`task-terminal:${taskId}`)
+      for (const waiter of pending) {
+        if (waiter.expectedType && waiter.expectedType !== task.type) {
+          waiter.reject(new Error(`任务类型不匹配：期望 ${waiter.expectedType}，实际 ${task.type}`))
+        } else {
+          waiter.resolve(task)
+        }
+      }
     }
   }
 
@@ -530,6 +574,7 @@ export const useTaskStore = defineStore('tasks', () => {
     selectTask,
     refreshSelected,
     refreshLogs,
+    waitForTaskTerminal,
     manualRefresh,
     requestCancel,
     requestCancelTask,

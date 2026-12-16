@@ -1005,26 +1005,20 @@ async function waitForTracksideTask(
     return task
   }
   if (isTerminalTaskStatus(started.status)) return validateTask(started)
-  const deadline = Date.now() + 10 * 60_000
-  while (Date.now() < deadline) {
-    let task: TracksideApTask
-    try {
-      task = validateTask(await lookup(started.task_id))
-    } catch (reason) {
-      console.error('TRACKSIDE_TASK_LOOKUP_FAILED', {
-        phase,
-        requested_task_id: started.task_id,
-        requested_task_type: expectedAction,
-        lookup_endpoint: '/api/rail-transit/trackside-ap-business/tasks/{task_id}',
-        known_task_ids: taskStore.tasks.map((item) => `${item.id}:${item.type}`),
-        error: reason instanceof Error ? reason.message : String(reason || '未知错误'),
-      })
-      throw reason
-    }
-    if (isTerminalTaskStatus(task.status)) return task
-    await new Promise((resolve) => setTimeout(resolve, 500))
+  try {
+    await taskStore.waitForTaskTerminal(started.task_id, expectedAction)
+    return validateTask(await lookup(started.task_id))
+  } catch (reason) {
+    console.error('TRACKSIDE_TASK_LOOKUP_FAILED', {
+      phase,
+      requested_task_id: started.task_id,
+      requested_task_type: expectedAction,
+      lookup_endpoint: '/api/rail-transit/trackside-ap-business/tasks/{task_id}',
+      known_task_ids: taskStore.tasks.map((item) => `${item.id}:${item.type}`),
+      error: reason instanceof Error ? reason.message : String(reason || '未知错误'),
+    })
+    throw reason
   }
-  throw new Error('任务等待超时，请在任务中心确认状态')
 }
 
 function waitForOpticalTask(task: TracksideApTask): Promise<TracksideApTask> {

@@ -6,6 +6,7 @@ import type {
   RuntimeSelfCheckSnapshot,
   SystemSettingsSnapshot,
   SystemSettingsValues,
+  RawCaptureSnapshot,
 } from '../types/systemSettings'
 
 export const getSystemSettings = () => apiRequest<SystemSettingsSnapshot>('/api/settings')
@@ -22,3 +23,13 @@ export const saveNetworkComponent = (
   method: 'PUT',
   body: JSON.stringify({ mode, custom_path: customPath, expected_version: expectedVersion }),
 })
+
+export const getRawCaptureSnapshot = () => apiRequest<RawCaptureSnapshot>('/api/diagnostic/raw-captures')
+export const deleteRawCapture = (captureId: string) => apiRequest<{ deleted: number }>(
+  `/api/diagnostic/raw-captures/${encodeURIComponent(captureId)}`,
+  { method: 'DELETE' },
+)
+export const clearRawCaptures = () => apiRequest<{ deleted: number }>(
+  '/api/diagnostic/raw-captures/clear',
+  { method: 'POST', body: '{}' },
+)

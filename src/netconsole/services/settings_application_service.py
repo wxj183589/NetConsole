@@ -80,6 +80,20 @@ _SAVE_EFFECTS: dict[FeatureConfigurationTarget, str] = {
 }
 
 
+def _positive_int(value: object, default: int) -> int:
+    try:
+        normalized = int(value)
+    except (TypeError, ValueError):
+        return default
+    return normalized if normalized >= 1 else default
+
+
+def _optional_positive_int(value: object, default: int) -> int | None:
+    if value is None or str(value).strip().casefold() in {"", "none", "unlimited"}:
+        return None
+    return _positive_int(value, default)
+
+
 def _readable_feature_title(title_key: str) -> str:
     translated = TRANSLATIONS["zh_CN"].get(title_key, title_key)
     if translated != title_key or not _INTERNAL_TITLE_KEY.fullmatch(title_key):
@@ -117,6 +131,12 @@ class SettingsApplicationService:
                 "external_terminal/default_telnet_port": values["telnet_port"],
                 "external_terminal/crt_encoding": values["crt_encoding"],
                 "task_event_retention_days": values["task_event_retention_days"],
+                "diagnostic/raw_capture_enabled": values["raw_capture_enabled"],
+                "diagnostic/raw_capture_retention_days": values["raw_capture_retention_days"],
+                "diagnostic/raw_capture_max_gb": values["raw_capture_max_gb"],
+                "diagnostic/raw_capture_min_free_gb": values["raw_capture_min_free_gb"],
+                "diagnostic/raw_capture_compression": values["raw_capture_compression"],
+                "diagnostic/raw_capture_auto_cleanup": values["raw_capture_auto_cleanup"],
                 **{key: terminal_paths[name] for name, key in _TERMINAL_KEYS.items()},
             }
             if OPTICAL_RX_THRESHOLD_KEY in payload.model_fields_set:
@@ -284,6 +304,12 @@ class SettingsApplicationService:
             task_event_retention_days=normalize_task_event_retention_days(
                 source.get("task_event_retention_days", DEFAULT_TASK_EVENT_RETENTION_DAYS)
             ),
+            raw_capture_enabled=bool(source.get("diagnostic/raw_capture_enabled", False)),
+            raw_capture_retention_days=_optional_positive_int(source.get("diagnostic/raw_capture_retention_days", 30), 30),
+            raw_capture_max_gb=_optional_positive_int(source.get("diagnostic/raw_capture_max_gb", 50), 50),
+            raw_capture_min_free_gb=_positive_int(source.get("diagnostic/raw_capture_min_free_gb", 20), 20),
+            raw_capture_compression=bool(source.get("diagnostic/raw_capture_compression", True)),
+            raw_capture_auto_cleanup=bool(source.get("diagnostic/raw_capture_auto_cleanup", True)),
         )
 
     def _network_components_snapshot(self, store: SettingsStore) -> NetworkComponentsSnapshotDTO:

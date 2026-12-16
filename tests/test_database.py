@@ -238,6 +238,21 @@ def test_database_initializes_devices_table_with_connection_and_snmp_fields(tmp_
     ):
         assert history_index_columns[table][index_name] == ["ap_uuid", "collected_at", "id"]
     assert "base" + "line" not in config_snapshot_columns
+    fit_ap_optical_indexes = {
+        row["name"]: [column["name"] for column in conn.execute(
+            f"PRAGMA index_info({row['name']})"
+        ).fetchall()]
+        for row in conn.execute("PRAGMA index_list(ac_fit_ap_optical)").fetchall()
+    }
+    assert fit_ap_optical_indexes["idx_ac_fit_ap_optical_ac_name_id"] == [
+        "ac_device_uuid", "ap_name", "id",
+    ]
+    assert fit_ap_optical_indexes["idx_ac_fit_ap_optical_ac_ap_id"] == [
+        "ac_device_uuid", "ap_uuid", "id",
+    ]
+    assert history_index_columns["ac_fit_ap_optical_history"]["idx_fit_ap_optical_history_ac_ap_time"] == [
+        "ac_device_uuid", "ap_uuid", "collected_at", "id",
+    ]
     for column in ("interface_type", "port_status", "pvid"):
         assert column in interface_columns
     for column in (

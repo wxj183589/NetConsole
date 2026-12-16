@@ -3,15 +3,15 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
-  getSystemSettings, reloadSystemSettings, saveSystemSettings,
+  clearRawCaptures, deleteRawCapture, getRawCaptureSnapshot, getSystemSettings, reloadSystemSettings, saveSystemSettings,
 } from '../../api/systemSettings'
 import { isFeatureEnabled } from '../../features'
 import { t } from '../../i18n/runtime'
-import { getPlatformAdapter } from '../../platform/runtime'
+import { downloadBackendResource, getPlatformAdapter } from '../../platform/runtime'
 import { applySystemAppearance, publishSystemAppearanceChange } from '../../settings/appearance'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { OPTICAL_ALARM_THRESHOLD_CHANGED } from '../../types/systemSettings'
-import type { SystemSettingsSnapshot, SystemSettingsValues } from '../../types/systemSettings'
+import type { RawCaptureSnapshot, SystemSettingsSnapshot, SystemSettingsValues } from '../../types/systemSettings'
 import SiteSSHRelayPanel from './SiteSSHRelayPanel.vue'
 import DailyRestartPanel from './DailyRestartPanel.vue'
 
@@ -19,6 +19,8 @@ const emptyValues: SystemSettingsValues = {
   theme: 'light', language: 'zh_CN', theme_color: '#0078D4', iperf_path: '', fping_path: '', ipop_path: '',
   terminal_type: 'securecrt', terminal_paths: { putty: '', securecrt: '', xshell: '' },
   securecrt_sessions_root: '', ssh_port: 22, telnet_port: 23, crt_encoding: 'UTF-8', task_event_retention_days: 7,
+  raw_capture_enabled: false, raw_capture_retention_days: 30, raw_capture_max_gb: 50, raw_capture_min_free_gb: 20,
+  raw_capture_compression: true, raw_capture_auto_cleanup: true,
 }
 const { confirm } = useConfirm()
 const route = useRoute()
@@ -29,6 +31,7 @@ const form = reactive<SystemSettingsValues>(cloneValues(emptyValues))
 const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
+const rawCapture = ref<RawCaptureSnapshot | null>(null)
 const opticalDraft = ref('')
 const opticalThreshold = computed(() => {
   const value = opticalDraft.value.trim()
@@ -64,6 +67,7 @@ onMounted(() => {
   window.addEventListener('beforeunload', beforeUnload)
   void load()
   void loadCloseToTrayState()
+  void loadRawCapture()
   removeCloseToTrayListener = window.netconsoleDesktop?.onCloseToTrayChanged?.((state) => {
     closeToTrayEnabled.value = state.enabled
     closeToTrayAvailable.value = state.available
@@ -101,6 +105,32 @@ async function loadCloseToTrayState(): Promise<void> {
   } catch {
     closeToTrayAvailable.value = false
   }
+}
+
+async function loadRawCapture(): Promise<void> {
+  try { rawCapture.value = await getRawCaptureSnapshot() } catch { rawCapture.value = null }
+}
+
+async function deleteRawCaptureBatch(captureId: string): Promise<void> {
+  try { await deleteRawCapture(captureId); await loadRawCapture(); ElMessage.success('原始采集批次已删除') }
+  catch (cause) { showError(cause, '原始采集批次删除失败') }
+}
+
+async function exportRawCaptureBatch(captureId: string): Promise<void> {
+  try {
+    const result = await downloadBackendResource({
+      apiPath: `/api/diagnostic/raw-captures/${encodeURIComponent(captureId)}/download`,
+      suggestedName: `netconsole-raw-capture-${captureId}.zip`,
+    })
+    if (result.status === 'saved' || result.status === 'started') ElMessage.success('原始采集批次已导出')
+    else if (result.status === 'failed') ElMessage.error(result.error || '原始采集批次导出失败')
+  } catch (cause) { showError(cause, '原始采集批次导出失败') }
+}
+
+async function clearRawCaptureHistory(): Promise<void> {
+  if (!await confirm({ type: 'WARNING', title: '清空原始采集资料', message: '将删除当前局点所有原始采集批次，是否继续？', confirmText: '清空' })) return
+  try { await clearRawCaptures(); await loadRawCapture(); ElMessage.success('原始采集资料已清空') }
+  catch (cause) { showError(cause, '原始采集资料清理失败') }
 }
 
 async function updateCloseToTray(value: boolean): Promise<void> {
@@ -162,7 +192,9 @@ function cancelChanges(): void {
 }
 function previewAppearance(): void { applySystemAppearance(form) }
 function restoreAppearance(): void { if (baseline.value) applySystemAppearance(baseline.value) }
-function cloneValues(value: SystemSettingsValues): SystemSettingsValues { return { ...value, terminal_paths: { ...value.terminal_paths } } }
+function cloneValues(value: SystemSettingsValues): SystemSettingsValues {
+  return { ...emptyValues, ...value, terminal_paths: { ...emptyValues.terminal_paths, ...value.terminal_paths } }
+}
 function beforeUnload(event: BeforeUnloadEvent): void { if (anyDirty.value) { event.preventDefault(); event.returnValue = '' } }
 
 watch(() => [route.query.section, route.query.tray_site_switch], ([section]) => {
@@ -261,6 +293,42 @@ function message(cause: unknown, fallback: string): string { return cause instan
     </section>
 
     <section class="settings-band">
+      <h2>原始采集数据</h2>
+      <el-form class="settings-grid" label-position="top">
+        <el-form-item label="保留原始采集数据">
+          <el-switch v-model="form.raw_capture_enabled" data-testid="raw-capture-enabled" />
+        </el-form-item>
+        <el-form-item label="保留期限">
+          <el-select v-model="form.raw_capture_retention_days" data-testid="raw-capture-retention-days">
+            <el-option label="30 天（默认）" :value="30" /><el-option label="90 天" :value="90" /><el-option label="不限" :value="null" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="最大容量">
+          <el-select v-model="form.raw_capture_max_gb" data-testid="raw-capture-max-gb">
+            <el-option label="50 GB（默认）" :value="50" /><el-option label="100 GB" :value="100" /><el-option label="不限" :value="null" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="磁盘最低剩余空间">
+          <el-input-number v-model="form.raw_capture_min_free_gb" :min="1" data-testid="raw-capture-min-free-gb" />
+        </el-form-item>
+        <el-form-item label="压缩归档"><el-switch v-model="form.raw_capture_compression" /></el-form-item>
+        <el-form-item label="自动清理"><el-switch v-model="form.raw_capture_auto_cleanup" /></el-form-item>
+      </el-form>
+      <p class="settings-help">默认关闭；仅记录后续轨旁 AP 光衰命令回显，归档留在当前局点本地，不上传云端。原始回显已做基础敏感字段脱敏，当前采集层级为解码后的命令回显。</p>
+      <div v-if="rawCapture" class="raw-capture-summary">
+        <span>当前局点 {{ rawCapture.usage.batches }} 个批次，{{ (rawCapture.usage.bytes / 1024 / 1024).toFixed(1) }} MB</span>
+        <el-button size="small" :disabled="!rawCapture.items.length" @click="clearRawCaptureHistory">清空当前局点资料</el-button>
+      </div>
+      <div v-if="rawCapture?.items.length" class="raw-capture-list">
+        <div v-for="item in rawCapture.items.slice(0, 10)" :key="item.capture_id" class="raw-capture-row">
+          <span>{{ item.task_type }} · {{ item.status }} · {{ item.command_count }} 条命令 · {{ item.ended_at }}</span>
+          <el-button size="small" @click="exportRawCaptureBatch(item.capture_id)">导出</el-button>
+          <el-button size="small" @click="deleteRawCaptureBatch(item.capture_id)">删除</el-button>
+        </div>
+      </div>
+    </section>
+
+    <section class="settings-band">
       <h2>任务运行记录</h2>
       <el-form class="settings-grid" label-position="top">
         <el-form-item label="任务运行记录保留时间">
@@ -284,4 +352,5 @@ function message(cause: unknown, fallback: string): string { return cause instan
 <style scoped>
 .settings-page{display:flex;flex-direction:column;gap:16px;max-width:1680px;margin:0 auto}.settings-toolbar,.settings-actions,.section-heading,.inline-actions,.color-control,.desktop-shell-setting{display:flex;align-items:center;gap:10px}.settings-toolbar,.section-heading,.desktop-shell-setting{justify-content:space-between}.settings-toolbar h1,.settings-band h2{margin:0}.settings-toolbar p,.desktop-shell-setting p,.settings-help{margin:6px 0 0;color:var(--nc-text-secondary)}.settings-actions,.inline-actions{flex-wrap:wrap;justify-content:flex-end}.settings-band{padding:18px 20px;background:var(--el-bg-color);border:1px solid var(--el-border-color-light);border-radius:8px}.settings-band h2{margin-bottom:16px;font-size:17px}.settings-grid{display:grid;grid-template-columns:repeat(3,minmax(210px,1fr));gap:0 18px}.settings-grid .wide{grid-column:span 2}.el-select,.el-input-number{width:100%}.color-swatch{width:24px;height:24px;border:1px solid var(--nc-border-strong);border-radius:4px}.site-facts{display:grid;grid-template-columns:1fr 2fr;gap:12px}.site-facts div{min-width:0}.site-facts dt{color:var(--nc-text-secondary);font-size:12px}.site-facts dd{margin:5px 0;overflow-wrap:anywhere;font-family:Consolas,monospace}.section-heading h2{margin-bottom:0}
 @media(max-width:900px){.settings-toolbar,.section-heading,.desktop-shell-setting{align-items:flex-start;flex-direction:column}.settings-actions,.inline-actions{justify-content:flex-start}.settings-grid,.site-facts{grid-template-columns:1fr}.settings-grid .wide{grid-column:auto}}
+.raw-capture-summary,.raw-capture-row{display:flex;align-items:center;justify-content:space-between;gap:12px}.raw-capture-list{display:flex;flex-direction:column;gap:8px;margin-top:12px}.raw-capture-row{padding:8px 0;border-top:1px solid var(--el-border-color-lighter);font-size:12px;color:var(--nc-text-secondary)}
 </style>

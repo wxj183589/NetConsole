@@ -628,6 +628,7 @@ def collect_trackside_optical(
     target_ap_mac: str | None = None,
     target_ap_name: str | None = None,
     scope_restricted: bool = False,
+    task_id: str | None = None,
 ) -> TracksideOpticalSessionResult:
     def stage(key: str, message: str | None = None, **details: object) -> None:
         text = message or STAGE_MESSAGES.get(key) or key
@@ -743,6 +744,8 @@ def collect_trackside_optical(
             progress_tracker.handle_fit_ap_event,
             ac_progress,
             platform_concurrency_limit,
+            task_id=task_id,
+            session_id=session_id,
         )
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             stage("trackside_ap.switch.collect")
@@ -1351,6 +1354,8 @@ def _collect_fit_ap_optical_subtasks(
     fit_ap_progress_callback: Callable[[Mapping[str, object]], None] | None = None,
     ac_progress_callback: Callable[[Mapping[str, object]], None] | None = None,
     platform_concurrency_limit: int | None = None,
+    task_id: str | None = None,
+    session_id: str | None = None,
 ):
     safe_platform_limit = max(
         1,
@@ -1502,6 +1507,10 @@ def _collect_fit_ap_optical_subtasks(
             target_stations=[target_station] if target_station else None,
             should_cancel=cancel_event.is_set,
         )
+        if "session_id" in inspect.signature(collect_h3c_fit_ap_optical).parameters:
+            fit_collect_kwargs["session_id"] = session_id
+        if "task_id" in inspect.signature(collect_h3c_fit_ap_optical).parameters:
+            fit_collect_kwargs["task_id"] = task_id
         if "persist" in inspect.signature(collect_h3c_fit_ap_optical).parameters:
             fit_collect_kwargs["persist"] = False
         if "concurrency_platform_limit" in inspect.signature(collect_h3c_fit_ap_optical).parameters:
