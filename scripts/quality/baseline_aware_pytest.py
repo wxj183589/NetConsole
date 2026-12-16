@@ -11,7 +11,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.architecture.guard_core import ROOT
-from scripts.quality.baseline_debt_audit import _load_manifest, _test_root
+from scripts.quality.baseline_debt_audit import _load_manifest
 from netconsole.core.runtime_environment import test_data_root_base
 from netconsole.core.test_storage import run_path
 
@@ -36,7 +36,6 @@ def main() -> int:
     # do not reject pytest's temporary source as an out-of-workspace path.
     run_root = run_path(test_data_root_base(repository_root=ROOT), "_runs", "pyreg", token)
     basetemp = run_root / "python-regression"
-    basetemp.mkdir(parents=True, exist_ok=True)
     command = [
         sys.executable,
         "-m",
