@@ -384,7 +384,7 @@ const businessContextMenuItems = computed<NcDataTableContextMenuItem<TracksideAp
   {
     key: 'switch-external-terminal',
     label: t('ac.context.external_terminal', '打开外部终端'),
-    visible: ({ columnKey }) => columnKey === 'device_name',
+    visible: ({ columnKey }) => columnKey === 'device_name' || columnKey === 'interface_name',
     disabled: ({ row }) => !desktopHost.value || !deviceTerminalFeatureEnabled.value || !row.switch_terminal_available,
     disabledReason: ({ row }) => !desktopHost.value
       ? '仅 Electron Desktop 可用'
@@ -396,6 +396,33 @@ const businessContextMenuItems = computed<NcDataTableContextMenuItem<TracksideAp
   {
     key: 'switch-internal-console',
     label: '打开内部控制台',
+    visible: ({ columnKey }) => columnKey === 'device_name' || columnKey === 'interface_name',
+    disabled: ({ row }) => !isFeatureEnabled('module.console')
+      || !row.switch_device_uuid
+      || !validIpAddress(row.switch_primary_address),
+    disabledReason: ({ row }) => !isFeatureEnabled('module.console')
+      ? '内部控制台功能未启用'
+      : !validIpAddress(row.switch_primary_address)
+        ? '缺少有效的交换机管理地址'
+        : '未找到可连接的交换机设备记录',
+    action: ({ row }) => {
+      const deviceUuid = cleanIdentity(row.switch_device_uuid)
+      const switchIp = cleanIdentity(row.switch_primary_address)
+      if (!deviceUuid || !validIpAddress(switchIp)) {
+        ElMessage.warning('当前行未确定有效交换机管理地址，无法打开内部控制台')
+        return
+      }
+      void openDeviceConsoleTab({
+        deviceUuid,
+        deviceName: row.device_name,
+        primaryAddress: switchIp,
+      })
+    },
+  },
+  {
+    key: 'ap-internal-console',
+    label: '打开内部控制台',
+    visible: ({ columnKey }) => columnKey === 'ap_mac' || columnKey === 'ap_name',
     disabled: ({ row }) => !isFeatureEnabled('module.console')
       || !row.ap_terminal_available
       || !validIpAddress(row.ap_ip),

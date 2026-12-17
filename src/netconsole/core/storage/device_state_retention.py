@@ -12,6 +12,7 @@ from netconsole.core.storage.lldp_incidents import (
     record_incident_recovery,
     record_missing_incident,
 )
+from netconsole.core.storage.optical_retention import optical_observation_is_older
 from netconsole.utils.interface_normalize import normalize_interface_name
 
 RETENTION_AUTHORITY = "bounded_v1"
@@ -332,7 +333,7 @@ def upsert_device_optical_current_and_history(
     current_data = dict(current)
     observation_at = projection["collected_at"]
     previous_observation_at = _text(current_data.get("last_seen_at") or current_data.get("collected_at"))
-    if observation_at < previous_observation_at:
+    if optical_observation_is_older(observation_at, previous_observation_at):
         return {**current_data, "stale_observation": True}
     if status == "no_module":
         # An absent module is a device state. Keep the last measured power and its provenance.

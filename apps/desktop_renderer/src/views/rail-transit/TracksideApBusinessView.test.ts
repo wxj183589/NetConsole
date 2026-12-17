@@ -165,6 +165,7 @@ const rows: TracksideApBusinessRow[] = [
     updated_at: '2026-07-21T10:00:00+08:00',
     optical_severity: 'normal',
     switch_device_uuid: 'switch-device-1',
+    switch_primary_address: '192.0.2.10',
     switch_terminal_available: true,
     switch_terminal_unavailable_reason: '',
     ap_terminal_ac_id: 'ac-1',
@@ -196,6 +197,7 @@ const rows: TracksideApBusinessRow[] = [
     updated_at: '',
     optical_severity: 'warning',
     switch_device_uuid: 'switch-device-2',
+    switch_primary_address: '',
     switch_terminal_available: false,
     switch_terminal_unavailable_reason: '缺少管理地址',
     ap_terminal_ac_id: '',
@@ -1668,36 +1670,48 @@ describe('TracksideApBusinessView mounted behavior', () => {
       action: (context: { row: TracksideApBusinessRow; columnKey: string; cellValue?: unknown }) => Promise<void>
     }>
     const switchAction = items.find((item) => item.key === 'switch-external-terminal')!
-    const internalConsoleAction = items.find((item) => item.key === 'switch-internal-console')!
+    const switchInternalConsoleAction = items.find((item) => item.key === 'switch-internal-console')!
+    const apInternalConsoleAction = items.find((item) => item.key === 'ap-internal-console')!
     const apAction = items.find((item) => item.key === 'ap-external-terminal')!
     const copyCell = items.find((item) => item.key === 'copy-cell')!
     const copyRow = items.find((item) => item.key === 'copy-row')!
     const context = (row: TracksideApBusinessRow, columnKey: string) => ({ row, columnKey })
 
     expect(switchAction.visible(context(rows[0], 'device_name'))).toBe(true)
+    expect(switchAction.visible(context(rows[0], 'interface_name'))).toBe(true)
     expect(switchAction.visible(context(rows[0], 'ap_mac'))).toBe(false)
     expect(apAction.visible(context(rows[0], 'ap_mac'))).toBe(true)
     expect(apAction.visible(context(rows[0], 'ap_name'))).toBe(true)
     expect(apAction.visible(context(rows[0], 'interface_name'))).toBe(false)
     expect(switchAction.label).toBe('打开外部终端')
-    expect(internalConsoleAction.label).toBe('打开内部控制台')
-    expect(internalConsoleAction.disabled(context(rows[0], 'device_name'))).toBe(false)
-    expect(internalConsoleAction.disabled(context(rows[1], 'device_name'))).toBe(true)
-    expect(internalConsoleAction.disabledReason(context(rows[1], 'device_name'))).toBe('缺少有效的 FIT-AP 管理地址')
+    expect(switchInternalConsoleAction.label).toBe('打开内部控制台')
+    expect(switchInternalConsoleAction.visible(context(rows[0], 'interface_name'))).toBe(true)
+    expect(switchInternalConsoleAction.visible(context(rows[0], 'ap_mac'))).toBe(false)
+    expect(switchInternalConsoleAction.disabled(context(rows[0], 'device_name'))).toBe(false)
+    expect(switchInternalConsoleAction.disabled(context(rows[1], 'device_name'))).toBe(true)
+    expect(switchInternalConsoleAction.disabledReason(context(rows[1], 'device_name'))).toBe('缺少有效的交换机管理地址')
+    expect(apInternalConsoleAction.visible(context(rows[0], 'ap_mac'))).toBe(true)
+    expect(apInternalConsoleAction.visible(context(rows[0], 'device_name'))).toBe(false)
     expect(apAction.label).toBe('打开外部终端')
     expect(switchAction.disabled(context(rows[1], 'device_name'))).toBe(true)
     expect(switchAction.disabledReason(context(rows[1], 'device_name'))).toBe('缺少管理地址')
     expect(apAction.disabledReason(context(rows[1], 'ap_mac'))).toBe('未关联到 FIT-AP 资源')
 
     await switchAction.action(context(rows[0], 'device_name'))
-    await internalConsoleAction.action(context(rows[0], 'device_name'))
+    await switchInternalConsoleAction.action(context(rows[0], 'interface_name'))
+    await apInternalConsoleAction.action(context(rows[0], 'ap_mac'))
     await apAction.action(context(rows[0], 'ap_mac'))
     await apAction.action(context(rows[0], 'ap_name'))
     await copyCell.action({ ...context(rows[0], 'ap_mac'), cellValue: rows[0].ap_mac })
     await copyRow.action(context(rows[0], 'ap_name'))
 
     expect(terminalMocks.preflightDeviceTerminalTargets).toHaveBeenCalledWith(['switch-device-1'])
-    expect(consoleMocks.openDeviceConsoleTab).toHaveBeenCalledWith({
+    expect(consoleMocks.openDeviceConsoleTab).toHaveBeenNthCalledWith(1, {
+      deviceUuid: 'switch-device-1',
+      deviceName: 'SW-A',
+      primaryAddress: '192.0.2.10',
+    })
+    expect(consoleMocks.openDeviceConsoleTab).toHaveBeenNthCalledWith(2, {
       deviceUuid: 'terminal-fit-ap-ap-1',
       deviceName: 'AP-A',
       primaryAddress: '10.82.41.25',

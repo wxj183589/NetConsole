@@ -424,6 +424,9 @@ class TracksideApBusinessQueryService:
             site=str(row.get("site") or ""),
             device_name=str(row.get("device_name") or ""),
             switch_device_uuid=switch_uuid,
+            switch_primary_address=str(
+                switch_device.primary_address if switch_device else ""
+            ),
             switch_terminal_available=switch_available,
             switch_terminal_unavailable_reason=switch_reason,
             switch_vendor=str(row.get("switch_vendor") or ""),

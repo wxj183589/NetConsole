@@ -354,6 +354,7 @@ def test_trackside_terminal_targets_use_exact_switch_and_fit_ap_ids() -> None:
         terminal_devices,
     )
     assert linked_row.switch_device_uuid == "switch-device-1"
+    assert linked_row.switch_primary_address == "192.0.2.10"
     assert linked_row.switch_terminal_available is True
     assert linked_row.ap_terminal_ac_id == "ac-device-1"
     assert linked_row.ap_terminal_ap_id == "fit-ap-1"
@@ -371,6 +372,7 @@ def test_trackside_terminal_targets_use_exact_switch_and_fit_ap_ids() -> None:
         terminal_devices,
     )
     assert missing_row.switch_device_uuid == ""
+    assert missing_row.switch_primary_address == ""
     assert missing_row.switch_terminal_available is False
     assert missing_row.ap_terminal_ac_id == ""
     assert missing_row.ap_terminal_ap_id == ""

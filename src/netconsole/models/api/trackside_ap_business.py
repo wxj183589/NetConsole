@@ -93,6 +93,7 @@ class TracksideApBusinessRowDTO(ApiModel):
     site: str = ""
     device_name: str = ""
     switch_device_uuid: str = ""
+    switch_primary_address: str = ""
     switch_terminal_available: bool = False
     switch_terminal_unavailable_reason: str = ""
     switch_vendor: str = ""

@@ -3149,6 +3149,9 @@ class GroundUnattendedApplicationService:
                 structured_id = int(structured["id"])
                 details = dict(item.get("parsed_details") or {})
                 details.update(structured.get("details") or {})
+                raw_clock_offset_ms = structured.get(
+                    "clock_offset_ms", item.get("clock_offset_ms")
+                )
                 item.update(
                     {
                         "device_time": str(
@@ -3161,8 +3164,8 @@ class GroundUnattendedApplicationService:
                             or item.get("data_quality")
                             or ""
                         ),
-                        "clock_offset_ms": structured.get(
-                            "clock_offset_ms", item.get("clock_offset_ms")
+                        "clock_offset_ms": (
+                            None if raw_clock_offset_ms in (None, "") else raw_clock_offset_ms
                         ),
                         "event_type": str(
                             structured.get("event_type")

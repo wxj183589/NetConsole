@@ -267,5 +267,8 @@
   {"path":"tests/test_raw_registry_migration.py","classification":"TEST_ONLY","owner":"test","reason":"Raw registry migration tests use isolated source and target SQLite/file fixtures only."},
   {"path":"tests/test_sqlite_consistency_diagnostics.py","classification":"TEST_ONLY","owner":"test","reason":"SQLite consistency diagnostics tests create isolated temporary databases and sidecars only."},
   {"path":"tests/test_effective_trackside_ap_scope.py","classification":"TEST_ONLY","owner":"rail-transit","reason":"轨旁 AP 有效范围测试只在 pytest 隔离临时 SQLite 中构造和读取 fixture。"},
-  {"path":"tests/test_vehicle_mr_dual_address_matrix.py","classification":"TEST_ONLY","owner":"online-mr","reason":"双地址 MR 矩阵只在 pytest 隔离临时 SQLite 中构造和读取合成设备/Syslog fixture。"}
+  {"path":"tests/test_vehicle_mr_dual_address_matrix.py","classification":"TEST_ONLY","owner":"online-mr","reason":"双地址 MR 矩阵只在 pytest 隔离临时 SQLite 中构造和读取合成设备/Syslog fixture。"},
+  {"path":"scripts/maintenance/audit_nc_field_018_019.py","classification":"READ_ONLY_DATA_GATEWAY","owner":"rail-transit","reason":"NC-FIELD-018/019 只读审计显式传入的杭州10号线 devices.db；不创建、迁移或修改业务数据库。"},
+  {"path":"scripts/maintenance/repair_nc_field_018_019.py","classification":"MIGRATION_TOOL","owner":"rail-transit","reason":"NC-FIELD-018/019 维护工具默认只读预演，仅在显式开发数据库和修订保护下执行可回滚修复。"},
+  {"path":"tests/test_rail_transit_base_data_edit_api.py","classification":"TEST_ONLY","owner":"rail-transit","reason":"轨道基础资料编辑 API 测试只在 pytest 隔离 SQLite fixture 中准备和验证数据。"}
 ]
