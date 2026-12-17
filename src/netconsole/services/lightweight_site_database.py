@@ -119,6 +119,11 @@ _SITE_SCOPED = frozenset({
     "trackside_ap_optical_lifecycle",
     "device_interfaces", "device_lldp_neighbors", "device_optical_modules",
 })
+# These facts were historically written with the per-database scope key "site".
+_LEGACY_LOCAL_SCOPE_TABLES = frozenset({
+    "ap_extension_points", "device_interfaces", "device_lldp_neighbors",
+    "device_optical_modules",
+})
 
 _BUSINESS_KEYS = {
     "rail_infra_node": ("node_type", "code"),
@@ -512,7 +517,12 @@ def build_site_migration_database(source: Path, target: Path, *, site_id: str, p
             fields = ", ".join(f'"{field}"' for field in columns)
             where, params = "", ()
             if table in _SITE_SCOPED:
-                where = " WHERE site_id IN (?, ?, 'current')"
+                scopes = (
+                    "?, ?, 'current', 'site'"
+                    if table in _LEGACY_LOCAL_SCOPE_TABLES
+                    else "?, ?, 'current'"
+                )
+                where = f" WHERE site_id IN ({scopes})"
                 params = (site_id, physical_site)
                 if table != "device_groups":
                     where += " OR site_id IS NULL OR site_id=''"

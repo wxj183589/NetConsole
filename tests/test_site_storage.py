@@ -1573,6 +1573,78 @@ def test_lightweight_migration_accepts_legacy_trackside_snapshot_schema(tmp_path
     )
 
 
+def test_lightweight_migration_preserves_legacy_local_site_scope(tmp_path: Path) -> None:
+    from netconsole.services.lightweight_site_database import build_site_migration_database
+
+    source_path = tmp_path / "source.db"
+    database_path = tmp_path / "migration.db"
+    Database(source_path).initialize()
+    with sqlite3.connect(source_path) as connection:
+        connection.execute(
+            "INSERT INTO ap_extension_points "
+            "(site_id, belong_type, station_id, station_name, raw_payload_json, created_at, updated_at) "
+            "VALUES ('site', '__base_station__', 'station-1', '一号站', "
+            "'{\"node_uid\":\"station-1\"}', '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z')"
+        )
+        connection.execute(
+            "INSERT INTO device_interfaces "
+            "(site_id, device_uuid, interface_name, collected_at, updated_at) "
+            "VALUES ('site', 'switch-1', 'GigabitEthernet1/0/1', "
+            "'2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z')"
+        )
+        connection.execute(
+            "INSERT INTO device_lldp_neighbors "
+            "(site_id, device_uuid, local_interface, neighbor_mac, collected_at, updated_at) "
+            "VALUES ('site', 'switch-1', 'GigabitEthernet1/0/1', '0011-2233-4455', "
+            "'2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z')"
+        )
+        connection.execute(
+            "INSERT INTO device_optical_modules "
+            "(site_id, device_uuid, interface_name, rx_power, collected_at, updated_at) "
+            "VALUES ('site', 'switch-1', 'GigabitEthernet1/0/1', '-12.3', "
+            "'2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z')"
+        )
+        connection.commit()
+
+    result = build_site_migration_database(
+        source_path, database_path, site_id="hzl10", physical_site="hzl10"
+    )
+
+    assert result["counts"]["ap_extension_points"] == 1
+    assert result["counts"]["device_interfaces"] == 1
+    assert result["counts"]["device_lldp_neighbors"] == 1
+    assert result["counts"]["device_optical_modules"] == 1
+    with sqlite3.connect(database_path) as connection:
+        for table in (
+            "ap_extension_points",
+            "device_interfaces",
+            "device_lldp_neighbors",
+            "device_optical_modules",
+        ):
+            assert connection.execute(
+                f'SELECT site_id FROM "{table}"'
+            ).fetchone() == ("site",)
+
+    restored_path = tmp_path / "restored-site" / "db" / "devices.db"
+    Database(restored_path).initialize()
+    from netconsole.services.lightweight_site_database import merge_engineering
+
+    restored = merge_engineering(
+        database_path, restored_path, apply=True, package_id="legacy-site-scope", migration=True
+    )
+    assert restored["conflicts"] == []
+    with sqlite3.connect(restored_path) as connection:
+        for table in (
+            "ap_extension_points",
+            "device_interfaces",
+            "device_lldp_neighbors",
+            "device_optical_modules",
+        ):
+            assert connection.execute(
+                f'SELECT site_id FROM "{table}"'
+            ).fetchone() == ("restored-site",)
+
+
 def test_lightweight_merge_upgrades_legacy_ap_schema_and_deduplicates_baseline_audit(
     tmp_path: Path,
 ) -> None:
