@@ -1384,7 +1384,21 @@ def build_trackside_ap_business_rows(
                     [candidate for items in interface_candidates for candidate in items]
                 )
                 if interface_resource:
-                    fit_ap = interface_resource
+                    resource_from_identity = _unique_scoped_identity_candidate(
+                        interface_resource,
+                        fit_ap_resources_by_scoped_identity,
+                        fit_ap_resources_by_identity,
+                    )
+                    fit_ap = (
+                        _merge_resource_with_optical(
+                            resource_from_identity,
+                            fit_ap_optical_by_mac,
+                            fit_ap_optical_by_identity,
+                            fit_ap_optical_by_scoped_identity,
+                        )
+                        or resource_from_identity
+                        or interface_resource
+                    )
                     neighbor_mac = normalize_mac_key(
                         interface_resource.get("ap_mac")
                     )
@@ -3601,7 +3615,16 @@ def _merge_resource_with_optical(
     merged = {**resource, **optical}
     # FIT-AP runtime state is authoritative; optical payloads may carry stale
     # or unrelated status fields but must never replace state evidence.
-    for field in ("state", "state_raw", "state_display", "is_online"):
+    for field in (
+        "ap_uuid",
+        "ap_name",
+        "ap_mac",
+        "serial_number",
+        "state",
+        "state_raw",
+        "state_display",
+        "is_online",
+    ):
         if field in resource and resource.get(field) not in (None, ""):
             merged[field] = resource[field]
     return merged

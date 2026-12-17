@@ -756,6 +756,56 @@ def test_trackside_business_keeps_ap_identity_when_ap_optical_missing():
     assert rows[0]["ap_rx_power"] is None
 
 
+def test_trackside_business_enriches_interface_unique_ap_from_same_ac_identity():
+    switch = Device(device_uuid="sw-1", name="SW1", station="Station A", device_type="SW")
+    rows = build_trackside_ap_business_rows(
+        [switch],
+        {
+            "sw-1": [
+                {
+                    "interface_name": "GigabitEthernet1/0/1",
+                    "description": "To AP",
+                    "port_status": "access",
+                }
+            ]
+        },
+        {"sw-1": []},
+        [
+            {
+                "ac_device_uuid": "ac-1",
+                "ap_uuid": "ap-1",
+                "ap_name": "74ad-cba8-d560",
+                "ap_mac": "74ad-cba8-d560",
+                "neighbor_device_name": "SW1",
+                "neighbor_interface": "GigabitEthernet1/0/1",
+                "status": "success",
+                "rx_power": "-8.35",
+                "tx_power": "-5.98",
+            }
+        ],
+        fit_ap_resource_rows=[
+            {
+                "ac_device_uuid": "ac-1",
+                "ap_uuid": "ap-1",
+                "ap_name": "15.WYCLD-4-33-",
+                "ap_mac": "74ad-cba8-d560",
+                "state": "I",
+                "state_display": "Idle",
+                "serial_number": "SN-1",
+            }
+        ],
+    )
+
+    assert len(rows) == 1
+    assert rows[0]["ap_name"] == "15.WYCLD-4-33-"
+    assert rows[0]["ap_state"] == "I"
+    assert rows[0]["ap_state_display"] == "Idle"
+    assert rows[0]["serial_number"] == "SN-1"
+    assert rows[0]["has_fit_ap_resource"] is True
+    assert rows[0]["ap_match_source"] == "INTERFACE_UNIQUE"
+    assert rows[0]["lldp_match_status"] == "INFERRED_INTERFACE"
+
+
 def test_failed_fit_ap_optical_projection_does_not_expose_retained_values():
     row = project_current_ap_optical_row(
         {

@@ -473,7 +473,8 @@ class RailInfrastructureRepository:
                 "FROM rail_infra_device_link l "
                 "JOIN rail_infra_node n ON n.node_uid=l.node_uid "
                 "LEFT JOIN rail_infra_node_layout layout USING(node_uid) "
-                "WHERE n.node_type='station' ORDER BY l.device_uuid,n.node_uid"
+                "WHERE n.node_type IN ('station','depot','parking_yard') "
+                "ORDER BY l.device_uuid,n.node_uid"
             ):
                 value = (str(row["node_uid"]), str(row["node_name"] or "").strip())
                 if value not in links[str(row["device_uuid"])]:

@@ -156,6 +156,54 @@ def test_station_device_affiliation_uses_unique_legacy_station_id_for_stale_node
     assert affiliation.station_name == "车站A"
 
 
+def test_station_device_affiliation_projects_depot_and_parking_yard_links(tmp_path):
+    database = Database(tmp_path / "devices.db")
+    database.initialize()
+    with closing(database.connect()) as conn, conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_metadata(key,value,created_at,updated_at) "
+            "VALUES ('rail_organization_initialized_v1','device_groups','t','t')"
+        )
+        conn.executemany(
+            "INSERT INTO rail_infra_node(node_uid,node_type,code,official_name) "
+            "VALUES (?,?,?,?)",
+            [
+                ("depot-a", "depot", "15", "车辆段A"),
+                ("parking-a", "parking_yard", "16", "停车场A"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO ap_extension_points(site_id,belong_type,station_id,station_name,"
+            "ap_point_code,raw_payload_json,created_at,updated_at) "
+            "VALUES ('demo','__base_station__',?,?,?,?,'t','t')",
+            [
+                ("depot-id", "车辆段A", "-", '{"node_uid":"depot-a","node_type":"depot"}'),
+                ("parking-id", "停车场A", "-", '{"node_uid":"parking-a","node_type":"parking_lot"}'),
+            ],
+        )
+        for device_uuid, node_uid, address in (
+            ("switch-depot", "depot-a", "192.0.2.10"),
+            ("switch-parking", "parking-a", "192.0.2.11"),
+        ):
+            conn.execute(
+                "INSERT INTO devices(device_uuid,name,device_type,primary_address,"
+                "normalized_primary_address,created_at,updated_at) "
+                "VALUES (?,?,'SW',?,?, 't','t')",
+                (device_uuid, device_uuid, address, address),
+            )
+            conn.execute(
+                "INSERT INTO rail_infra_device_link(node_uid,device_uuid) VALUES (?,?)",
+                (node_uid, device_uuid),
+            )
+
+    affiliations = RailInfrastructureRepository(database).station_device_affiliations()
+
+    assert affiliations["switch-depot"].status == "matched"
+    assert affiliations["switch-depot"].station_id == "depot-id"
+    assert affiliations["switch-parking"].status == "matched"
+    assert affiliations["switch-parking"].station_id == "parking-id"
+
+
 def test_node_history_trigger_requires_deleted_tombstone_before_physical_delete(tmp_path):
     database = Database(tmp_path / "devices.db")
     database.initialize()

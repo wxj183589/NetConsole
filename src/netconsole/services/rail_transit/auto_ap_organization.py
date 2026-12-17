@@ -141,7 +141,7 @@ class AutomaticApOrganizationService:
                     "FROM device_lldp_neighbors l "
                     "JOIN rail_infra_device_link link ON link.device_uuid=l.device_uuid "
                     "JOIN rail_infra_node n ON n.node_uid=link.node_uid "
-                    "AND n.node_type='station' "
+                    "AND n.node_type IN ('station','depot','parking_yard') "
                     "WHERE COALESCE(l.neighbor_present, 1)=1" + scope_sql + " "
                     "ORDER BY l.device_uuid, l.local_interface, l.id",
                     scope_params,
@@ -229,7 +229,7 @@ class AutomaticApOrganizationService:
                             "FROM device_lldp_neighbors l "
                             "JOIN rail_infra_device_link link ON link.device_uuid=l.device_uuid "
                             "JOIN rail_infra_node n ON n.node_uid=link.node_uid "
-                            "AND n.node_type='station' "
+                            "AND n.node_type IN ('station','depot','parking_yard') "
                             "WHERE COALESCE(l.neighbor_present, 1)=1 "
                             "ORDER BY l.device_uuid, l.local_interface, l.id"
                         )

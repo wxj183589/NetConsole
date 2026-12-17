@@ -97,6 +97,64 @@ def test_exact_mac_relation_is_persisted_and_idempotent(tmp_path: Path) -> None:
     assert readback[0]["switch_name"] == "S1"
 
 
+def test_depot_lldp_is_included_in_physical_relation_scope(tmp_path: Path) -> None:
+    database, _entity, _switch, other = _fixture(tmp_path)
+    now = "2026-12-10T00:00:00Z"
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_metadata(key,value,created_at,updated_at) "
+            "VALUES ('rail_organization_initialized_v1','1',?,?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO rail_infra_node(node_uid,node_type,code,official_name) "
+            "VALUES ('depot-1','depot','D01','车辆段一')"
+        )
+        conn.execute(
+            "INSERT INTO ap_extension_points(site_id,belong_type,station_id,station_name,"
+            "raw_payload_json,created_at,updated_at) VALUES ('hzl10','__base_station__',"
+            "'D01','车辆段一','{\"node_uid\":\"depot-1\",\"node_type\":\"depot\"}',?,?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO rail_infra_device_link(node_uid,device_uuid) VALUES ('depot-1',?)",
+            (other,),
+        )
+        conn.execute(
+            "INSERT INTO device_lldp_neighbors(device_uuid,local_interface,neighbor_mac,chassis_id,"
+            "neighbor_device_uuid,collected_at,updated_at,neighbor_present) "
+            "VALUES (?, 'Ten-GigabitEthernet1/0/2','0011-2233-4466','0011-2233-4466','ap-2',?,?,1)",
+            (other, now, now),
+        )
+        conn.execute(
+            "INSERT INTO ap_identity_entities(entity_id,site_id,effective_ap_name,effective_ap_mac_key,"
+            "effective_ap_mac_display,effective_serial_number,ac_ap_uuid,ac_device_uuid,effective_source,"
+            "identity_status,created_at,updated_at) VALUES ('entity-2','current','AP-2','001122334466',"
+            "'0011-2233-4466','SER-2','ap-2','ac-1','ac','matched',?,?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO ac_fit_ap_resources(ac_device_uuid,ap_uuid,ap_name,ap_mac,serial_number,"
+            "collected_at,updated_at) VALUES ('ac-1','ap-2','AP-2','0011-2233-4466','SER-2',?,?)",
+            (now, now),
+        )
+        conn.commit()
+
+    result = AutomaticApOrganizationService(database).sync(
+        "hzl10", device_uuid=other, complete_snapshot=True
+    )
+
+    assert result.scanned_rows == 1
+    assert result.current_relations == 1
+    with database.connect_readonly() as conn:
+        row = conn.execute(
+            "SELECT state_json FROM rail_infra_relation_state WHERE relation_type='ap_physical' "
+            "AND source_uid='entity-2'"
+        ).fetchone()
+    assert row is not None
+    assert json.loads(row["state_json"])["station_id"] == "D01"
+
+
 def test_port_change_and_complete_missing_keep_history_and_last_relation(tmp_path: Path) -> None:
     database, _entity, switch, _other = _fixture(tmp_path)
     service = AutomaticApOrganizationService(database)
