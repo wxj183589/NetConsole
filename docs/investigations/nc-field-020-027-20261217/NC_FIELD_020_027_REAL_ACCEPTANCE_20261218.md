@@ -142,6 +142,8 @@
 - Renderer `vue-tsc --noEmit -p tsconfig.json`：**PASS**。
 - Renderer 全量 `pnpm test -- --reporter=dot`：**270 个测试文件通过，1973 个测试通过**。过程中输出了既有测试环境对 `localhost:3000` 的连接拒绝/`socket hang up` 噪声，但 Vitest 进程以 exit 0 完成，未形成失败测试。
 - `git diff --check`：**PASS**。
+- Change Impact Audit：**L2**，无共享高风险区域命中，要求当前模块定向消费者验证；命令 exit 0。
+- Canonical `scripts.quality.local_gate --mode auto`：**PASS**（root-layout、workspace-layout、Change Impact、Ruff、Python direct `72 passed, 1 skipped, 1 warning`、Renderer direct `9 files / 116 passed`、git-diff-check；Electron/architecture 本轮不适用）。
 
 初始修复报告中的“Renderer 65 passed / 正文 62 passed”不是本轮最终口径；本轮最终口径为 Renderer 270 files / 1973 tests 全量通过，并另列定向回归 8 files / 76 tests。本轮仍不把原有能力、回归测试和真实现场验收混为一项。
 
