@@ -3,11 +3,11 @@ import { t } from '../../i18n/runtime'
 import { computed, ref, watch } from 'vue'
 import { useGroundContext } from './useGroundUnattended'
 import type { GroundSyslogRecord } from '../../types/groundUnattended'
-import { classifyGroundSyslogRecord, type GroundSyslogTableKey } from './groundSyslogPresentation'
+import type { GroundSyslogTableKey } from './groundSyslogPresentation'
 import V2QueryToolbar from '../../components/workspace/V2QueryToolbar.vue'
 import V2StatusStrip, { type V2StatusStripItem } from '../../components/workspace/V2StatusStrip.vue'
 import V2VirtualDataList from '../../components/workspace/V2VirtualDataList.vue'
-const { Delete, Refresh, NcDataTable, NcMultiValueFilter, NcLogWorkspace, groundEventLabel, groundSourceLabel, groundStatusLabel, health, syslogRecords, syslogTotal, syslogLoading, syslogAutoRefresh, syslogDiagnostics, syslogTotalExact, syslogBackendState, syslogRequestId, syslogLastAttemptAt, syslogFailureCount, syslogErrorCode, selectedSyslogRecords, syslogAdvancedFiltersOpen, syslogDeleteDerived, syslogDeleteLoading, syslogTimeRange, syslogFilter, syslogIssue, historicalRun, syslogDeleteBlocked, syslogAdvancedFilterCount, syslogHasActiveFilters, syslogColumns, loadSyslog, openBackendLogs, showSyslogRecord, syslogRowKey, deleteSyslog } = useGroundContext()
+const { Delete, Refresh, NcDataTable, NcMultiValueFilter, NcLogWorkspace, groundEventLabel, groundSourceLabel, groundStatusLabel, health, syslogRecords, syslogCategoryPages, syslogCategoryRevision, syslogTotal, syslogLoading, syslogAutoRefresh, syslogDiagnostics, syslogTotalExact, syslogBackendState, syslogRequestId, syslogLastAttemptAt, syslogFailureCount, syslogErrorCode, selectedSyslogRecords, syslogAdvancedFiltersOpen, syslogDeleteDerived, syslogDeleteLoading, syslogTimeRange, syslogFilter, syslogIssue, historicalRun, syslogDeleteBlocked, syslogAdvancedFilterCount, syslogHasActiveFilters, syslogColumns, loadSyslog, resetSyslogCategoryPages, openBackendLogs, showSyslogRecord, syslogRowKey, deleteSyslog } = useGroundContext()
 const { syslogStatistics, syslogSortOrder } = useGroundContext()
 const syslogViewMode = ref<'table' | 'stream'>('table')
 const selectedByTable = new Map<GroundSyslogTableKey, GroundSyslogRecord[]>()
@@ -20,14 +20,14 @@ const syslogTableDefinitions: Array<{ key: GroundSyslogTableKey; title: string; 
 const columnsForTable = (fields: string[]) => syslogColumns.filter((column) => ['selection', 'actions'].includes(String(column.key)) || fields.includes(String(column.key))).map((column) => fields.includes(String(column.key)) ? { ...column, visible: true } : column)
 const syslogTables = computed(() => syslogTableDefinitions.map((definition) => ({
   ...definition,
-  rows: syslogRecords.value.filter((row) => classifyGroundSyslogRecord(row) === definition.key),
+  page: syslogCategoryPages[definition.key],
   columns: columnsForTable(definition.fields),
 })))
 function handleTableSelection(key: GroundSyslogTableKey, rows: GroundSyslogRecord[]): void {
   selectedByTable.set(key, rows)
   selectedSyslogRecords.value = [...selectedByTable.values()].flat()
 }
-watch(syslogRecords, () => {
+watch(syslogCategoryRevision, () => {
   selectedByTable.clear()
   selectedSyslogRecords.value = []
 })
@@ -44,6 +44,16 @@ const statusItems = computed<V2StatusStripItem[]>(() => cards.value.map((card) =
 function sortChanged({ order }: { order: string | null }) {
   syslogSortOrder.value = order === 'ascending' ? 'asc' : 'desc'
   syslogFilter.page = 1
+  resetSyslogCategoryPages()
+  void loadSyslog()
+}
+
+function changeCategoryPage(): void {
+  void loadSyslog()
+}
+
+function changeCategoryPageSize(page: { page: number }): void {
+  page.page = 1
   void loadSyslog()
 }
 </script>
@@ -54,7 +64,7 @@ function sortChanged({ order }: { order: string | null }) {
         <p class="statistics-note">{{ t('ground.syslog.index_scope', '统计范围：所选运行的登记索引，不受列表筛选影响；跨日文件的今日条数显示为空。文件缺失统计不代替磁盘完整性校验。') }}</p>
         <NcLogWorkspace :loading="syslogLoading">
           <template #header>
-            <V2QueryToolbar label="Syslog 查询工具栏" :busy="syslogLoading" class="syslog-common-filters" @submit="syslogFilter.page = 1; loadSyslog()">
+            <V2QueryToolbar label="Syslog 查询工具栏" :busy="syslogLoading" class="syslog-common-filters" @submit="syslogFilter.page = 1; resetSyslogCategoryPages(); loadSyslog()">
               <el-input v-model="syslogFilter.trainId" clearable :placeholder="t('ground.train_id', '列车 ID')" />
               <el-input v-model="syslogFilter.mrName" clearable :placeholder="t('ground.v2.mr_name', 'MR 设备名称')" />
               <NcMultiValueFilter v-model="syslogFilter.mrRole" :options="['CT', 'CW']" placeholder="CT/CW" />
@@ -135,9 +145,9 @@ function sortChanged({ order }: { order: string | null }) {
           </template>
           <template v-if="syslogViewMode === 'table'">
             <section v-for="table in syslogTables" :key="table.key" class="syslog-category-table">
-              <header><h3>{{ table.title }}</h3><span>{{ table.rows.length }} 条</span></header>
+              <header><h3>{{ table.title }}</h3><span>{{ table.page.total }}{{ table.page.totalExact ? '' : '+' }} 条</span></header>
               <NcDataTable
-                :data="table.rows"
+                :data="table.page.items"
                 :columns="table.columns"
                 :table-id="`ground-syslog:v2:${table.key}`"
                 route-key="rail-ground-unattended"
@@ -150,6 +160,15 @@ function sortChanged({ order }: { order: string | null }) {
               >
                 <template #cell-actions="{ row }"><el-button size="small" text type="primary" @click="showSyslogRecord(row)">{{ t('ground.details', '详情') }}</el-button></template>
               </NcDataTable>
+              <el-pagination
+                v-model:current-page="table.page.page"
+                v-model:page-size="table.page.pageSize"
+                :total="table.page.total"
+                :page-sizes="[50, 100, 200, 500]"
+                layout="total, sizes, prev, pager, next"
+                @current-change="changeCategoryPage"
+                @size-change="changeCategoryPageSize(table.page)"
+              />
             </section>
           </template>
           <V2VirtualDataList
@@ -171,7 +190,7 @@ function sortChanged({ order }: { order: string | null }) {
               </div>
             </template>
           </V2VirtualDataList>
-          <template #pagination>
+          <template v-if="syslogViewMode === 'stream'" #pagination>
             <el-pagination
               v-model:current-page="syslogFilter.page"
               v-model:page-size="syslogFilter.pageSize"

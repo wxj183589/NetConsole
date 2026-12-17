@@ -9,7 +9,7 @@
 - 分支：codex-A/nc-field-020-027-20261217
 - 第一批/其他会话在主仓库中的未提交修改未触碰、未暂存、未提交。
 
-结论：020～026 已完成代码或验证范围内的修复；027 已完成逐包表移除、事件分组和底层行为保护，但大范围历史曲线仍受现有服务端分页预算约束，标记 PARTIAL。真实 Electron GUI、现场设备和真实开发数据验收未在本轮执行，不能把自动化结果当作现场验收。
+结论：020～026 已完成代码或验证范围内的修复；027 已完成逐包表移除、事件分组和底层行为保护，但大范围历史曲线仍受现有服务端分页预算约束，标记 PARTIAL。2026-12-18 已在隔离 Worktree 使用 D:\NetConsoleData-dev 的只读历史归档完成真实数据和真实 Electron 补充验收；详细证据见 [NC_FIELD_020_027_REAL_ACCEPTANCE_20261218.md](NC_FIELD_020_027_REAL_ACCEPTANCE_20261218.md)。任务总体仍为 PARTIAL，不进入正式发布。
 
 ## 2. 修复前调查与根因
 
@@ -39,6 +39,8 @@ Quick Ping 后端按 target_ip 保存 target_stats、原始分段和丢包区间
 ### NC-FIELD-024：解析器能力已存在，缺少现场样例回归锁定
 
 现有解析器已从 H3C PRI 189 解析 local7/notice，按设备报文年份生成 device_time，并独立保留 receive_time；解析失败时仍保留原始文本。本轮补充了现场格式回归样例，锁定设备时间、WMESH 模块、MESH_ACTIVELINK_SWITCH、主机名及 PRI 映射。
+
+补充验收发现：现场原始 NDJSON 的原始层记录按设计保留空的解析字段，结构化 WMESH 事件已有 device_time，但旧的历史查询 DTO 未把该字段完整传到 API/Renderer，因此界面缺失的直接根因在查询投影链路，不是 H3C 解析器不支持。已补充结构化字段传递、隔离副本重新解析和本地 UDP 回环验证；真实数据库未批量重写。
 
 ## 3. 修改文件清单
 
@@ -75,11 +77,11 @@ Quick Ping 后端按 target_ip 保存 target_stats、原始分段和丢包区间
 | --- | --- | --- | --- |
 | NC-FIELD-020 | PASS_WITH_EVIDENCE_CAVEATS | 回放 Peer RSSI 固定 0～100，Tooltip、切换事件和 Drawer 使用同一展示规则，原始值未改写 | Renderer 单测通过；真实 Electron 和真实归档未验 |
 | NC-FIELD-021 | PASS_WITH_EVIDENCE_CAVEATS | 真实时间宽度、切入/切出 RSSI 高度、梯形、缺失端点标记、Tooltip、缩放外部窗口保留 | 图表单测通过；现场大数据性能未验 |
-| NC-FIELD-022 | PASS_WITH_EVIDENCE_CAVEATS | 主备 IP 数据链路审计通过，未发现覆盖或丢失；详情保留源 IP/身份状态 | 现有 Quick Ping 独立性及持久化测试通过；未读取现场真实数据 |
+| NC-FIELD-022 | PASS_WITH_EVIDENCE_CAVEATS | 主备 IP 数据链路审计通过，未发现覆盖或丢失；详情保留源 IP/身份状态 | 初版仅有自动化证据；真实 HZDT-09 归档对账见补充报告，存在任务中断导致统计快照与原始样本少量成功数滞后的证据限制 |
 | NC-FIELD-023 | PASS_WITH_EVIDENCE_CAVEATS | 删除独立导航和页面，旧路径重定向到内部 Syslog 页，共享后端能力保留 | Renderer 路由/导航测试通过；真实旧工作区恢复未验 |
-| NC-FIELD-024 | PASS_WITH_EVIDENCE_CAVEATS | H3C 年份、device_time、receive_time、PRI、WMESH 和事件名回归锁定 | Python Syslog 测试通过；未接入现场 UDP 设备 |
+| NC-FIELD-024 | PASS_WITH_EVIDENCE_CAVEATS | H3C 年份、device_time、receive_time、PRI、WMESH 和事件名回归锁定；补齐查询 DTO 投影 | 现场归档、隔离副本重解析、UDP 回环和真实 API 已验证；未批量重写真实数据库，现场安装态仍需复核 |
 | NC-FIELD-025 | PASS_WITH_EVIDENCE_CAVEATS | 来源 IP 与系统身份分开显示，待核实状态不再显示为来源缺失 | 标签/解析测试通过；现场身份冲突样本未验 |
-| NC-FIELD-026 | PASS_WITH_EVIDENCE_CAVEATS | 四类独立表，主字段简化，详情保留扩展字段/原始日志，分页与流式模式保留 | Renderer 单测和类型检查通过；真实大日志滚动未验 |
+| NC-FIELD-026 | PASS_WITH_EVIDENCE_CAVEATS | 四类独立表，主字段简化，详情保留扩展字段/原始日志；四类查询使用独立服务端 event_category、总数和分页 | 真实归档四类总数及跨页去重已验证；导出仍按现有 Syslog 原始范围契约，不宣称为四表独立导出 |
 | NC-FIELD-027 | PARTIAL | 逐包表移除，曲线保留，丢包事件按目标 IP 分组并置于曲线下方，采集/存储/查询代码未改 | Renderer 测试通过；超大历史范围仍使用现有服务端 cursor/预算，实时跟随/暂停及现场内存曲线未新增完整验收 |
 
 状态仅表示本 Worktree 的自动化和静态证据，不表示现场设备或真实开发数据已验收。
@@ -93,12 +95,13 @@ Quick Ping 后端按 target_ip 保存 target_stats、原始分段和丢包区间
 
 ### 本轮定向验证
 
-- Renderer Vitest：6 个测试文件，62 passed。
-- Python：Syslog/Quick Ping 相关 4 个测试文件，82 passed。
+- 初始修复报告快照：Renderer 6 个测试文件，62 passed；Python Syslog/Quick Ping 相关 4 个测试文件，82 passed。这不是本次最终汇报口径。
+- 2026-12-18 Backend 定向回归：5 个测试文件，127 passed，1 skipped，1 warning。
+- 2026-12-18 Renderer 定向回归：8 个测试文件，76 passed。
 - Renderer vue-tsc：exit 0。
 - git diff --check：通过。
 
-未执行全量测试。未执行真实 Electron GUI、安装包测试、真实 UDP 接收、真实设备采集、D:\NetConsoleData 或 D:\NetConsoleData-dev 数据验证。
+真实 Electron、真实归档、UDP 回环及最终 Renderer 全量门禁的结果见补充报告。未执行安装包测试、真实设备采集和生产数据验证。
 
 ## 6. 数据、安全与性能
 
@@ -108,6 +111,7 @@ Quick Ping 后端按 target_ip 保存 target_stats、原始分段和丢包区间
 - 新增 RSSI 逻辑只作用于 Renderer 展示；原始 RSSI、entry/exit 字段和缺失状态不被覆盖。
 - Syslog 分表只改变当前页投影，不删除底层记录；表格仍由现有分页接口提供数据，流式模式仍使用虚拟列表。
 - 现有分页预算、Quick Ping 图表最多渲染点数和大日志边界未扩大；NC-FIELD-027 的连续历史范围体验需后续专门设计。
+- D:\NetConsoleData-dev 仅以 READ_ONLY / Playback 模式访问；验收前后真实 HZDT-09 数据库 SHA-256 未变化。未复制完整数据根，未写入 D:\NetConsoleData。
 
 ## 7. 后续风险与建议
 
@@ -115,3 +119,7 @@ Quick Ping 后端按 target_ip 保存 target_stats、原始分段和丢包区间
 2. NC-FIELD-027 需要决定“完整时间范围聚合查询”或“可视窗口按需加载”的服务端契约，避免继续依赖人工点击下一页。
 3. 现场不同 H3C/MR 型号的 Syslog 文本仍需样本回归；未知格式必须保持 raw_text 和明确的 UNKNOWN 状态。
 4. NC-FIELD-028～067 只在独立需求文档中登记，本轮不实施。
+
+## 8. 2026-12-18 真实验收补充
+
+真实数据、Electron 截图、性能采样、测试口径和剩余限制集中记录于 [NC_FIELD_020_027_REAL_ACCEPTANCE_20261218.md](NC_FIELD_020_027_REAL_ACCEPTANCE_20261218.md)。本补充不改变任务状态：PARTIAL，不合并 main，不发布正式版本。

@@ -27,6 +27,7 @@ from netconsole.services.ground_unattended.boot_config import (
     sanitize_syslog_evidence,
     verify_syslog_profile,
 )
+from netconsole.services.ground_unattended.raw_query import GroundRawStreamQueryService
 from netconsole.services.ground_unattended.syslog_runtime import (
     SyslogUdpReceiver,
     UdpEnvelope,
@@ -1286,6 +1287,12 @@ def test_udp_receiver_preserves_sequences_facility_and_identity_states(tmp_path:
         for payload in payloads:
             sender.sendto(payload, ("127.0.0.1", port))
     _wait_until(lambda: len(repository.list_wmesh_events(run_id="run-1")) == 2)
+    queried = GroundRawStreamQueryService(repository).syslog_records(
+        run_id="run-1", event_category="link-up", page=1, page_size=10
+    )
+    assert queried["total"] == 1
+    assert queried["items"][0]["event_type"] == "MESH_LINKUP"
+    assert queried["items"][0]["device_time"] == "2026-07-26T05:25:35.000+08:00"
     receiver.stop()
     raw_file = repository.list_raw_files(data_type="syslog")[0]
     assert raw_file["status"] == "RAW_PURGED"

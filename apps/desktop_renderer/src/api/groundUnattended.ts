@@ -190,7 +190,7 @@ export function listGroundSyslogRecords(params: {
   expected_site_id?: string
   sort_order?: 'asc' | 'desc'
   run_id?: string; train_id?: string; mr_id?: string; mr_name?: string; source_ip?: string; system_name?: string
-  mr_role?: string | string[]; facility?: string; severity?: string | string[]; identity_status?: string | string[]; event_type?: string | string[]; peer_name?: string
+  mr_role?: string | string[]; facility?: string; severity?: string | string[]; identity_status?: string | string[]; event_type?: string | string[]; event_category?: 'active-link-switch' | 'link-down' | 'link-up' | 'other'; peer_name?: string
   event_family?: string | string[]; cfg_command_source?: string | string[]; physical_state?: string | string[]
   correlation_status?: string | string[]; correlation_confidence?: string | string[]
   data_source?: string | string[]; keyword?: string; start_time?: string; end_time?: string; page?: number; page_size?: number

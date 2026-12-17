@@ -154,6 +154,83 @@ def test_syslog_query_pages_100000_records_without_materializing_all_rows(
     assert result["diagnostics"]["truncated"] is False
 
 
+def test_syslog_categories_have_independent_totals_and_pages(tmp_path: Path) -> None:
+    paths, repository = _setup(tmp_path)
+    path = (
+        paths.ground_unattended_active_dir("site-a", RUN_DATE)
+        / "realtime"
+        / "syslog"
+        / "mixed-categories.ndjson"
+    )
+    event_types = (
+        ["MESH_ACTIVELINK_SWITCH"] * 61
+        + ["MESH_LINKDOWN"] * 53
+        + ["MESH_LINKUP"] * 127
+        + ["IFNET_PHY_UPDOWN"] * 79
+        + ["UNKNOWN_EVENT"] * 40
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for sequence, event_type in enumerate(event_types):
+            handle.write(
+                json.dumps(
+                    {
+                        "global_receive_sequence": sequence,
+                        "receive_time": SAMPLE_TIME,
+                        "event_type": event_type,
+                        "raw_text": event_type,
+                    }
+                )
+                + "\n"
+            )
+    repository.upsert_raw_file(
+        _raw_file_row(
+            file_id="raw-mixed-categories",
+            relative_path=path.relative_to(repository.db_path.parent).as_posix(),
+            data_type="syslog",
+            record_count=len(event_types),
+            size_bytes=path.stat().st_size,
+        )
+    )
+
+    expected = {
+        "active-link-switch": 61,
+        "link-down": 53,
+        "link-up": 127,
+        "other": 119,
+    }
+    query = GroundRawStreamQueryService(repository)
+    for category, total in expected.items():
+        pages = []
+        for page in range(1, (total + 24) // 25 + 1):
+            result = query.syslog_records(
+                run_id=RUN_ID,
+                event_category=category,
+                page=page,
+                page_size=25,
+            )
+            assert result["total"] == total
+            pages.extend(result["items"])
+        keys = [item["global_receive_sequence"] for item in pages]
+        assert len(keys) == total
+        assert len(set(keys)) == total
+        assert all(
+            item["event_type"] not in {
+                "MESH_ACTIVELINK_SWITCH",
+                "MESH_LINKDOWN",
+                "MESH_LINKUP",
+            }
+            for item in pages
+        ) if category == "other" else all(
+            item["event_type"] == {
+                "active-link-switch": "MESH_ACTIVELINK_SWITCH",
+                "link-down": "MESH_LINKDOWN",
+                "link-up": "MESH_LINKUP",
+            }[category]
+            for item in pages
+        )
+
+
 def test_legacy_syslog_display_parse_is_limited_to_returned_page(
     tmp_path: Path, monkeypatch
 ) -> None:

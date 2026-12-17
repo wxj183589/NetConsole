@@ -3046,6 +3046,11 @@ class GroundUnattendedApplicationService:
                 item.update(
                     {
                         "display_enriched": display_enriched,
+                        "device_time": str(
+                            parsed.get("device_time")
+                            or item.get("device_time")
+                            or ""
+                        ),
                         "event_type": str(enriched.get("event_type") or ""),
                         "peer_ap_id": str(details.get("peer_ap_id") or ""),
                         "peer_name": str(enriched.get("peer_name") or ""),
@@ -3146,6 +3151,19 @@ class GroundUnattendedApplicationService:
                 details.update(structured.get("details") or {})
                 item.update(
                     {
+                        "device_time": str(
+                            structured.get("device_time")
+                            or item.get("device_time")
+                            or ""
+                        ),
+                        "data_quality": str(
+                            structured.get("data_quality")
+                            or item.get("data_quality")
+                            or ""
+                        ),
+                        "clock_offset_ms": structured.get(
+                            "clock_offset_ms", item.get("clock_offset_ms")
+                        ),
                         "event_type": str(
                             structured.get("event_type")
                             or item.get("event_type")

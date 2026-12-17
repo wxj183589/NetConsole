@@ -43,6 +43,7 @@ import {
   groundStopTriggerLabel,
   groundSourceLabel, groundStatusLabel, groundTransitionContextLabel,
 } from './groundUnattendedLabels'
+import type { GroundSyslogTableKey } from './groundSyslogPresentation'
 import { inject, provide, type InjectionKey } from 'vue'
 
 // The workspace owns shared requests and lifecycle; pages consume one typed context.
@@ -54,6 +55,15 @@ export interface LoadIssue {
   requestId?: string
   attemptedAt?: string
   backendState?: 'ONLINE' | 'OFFLINE' | 'UNKNOWN'
+}
+
+interface SyslogCategoryPage {
+  items: GroundSyslogRecord[]
+  total: number
+  totalExact: boolean
+  page: number
+  pageSize: number
+  diagnostics: GroundQueryDiagnostics | null
 }
 
 export function createGroundContext(mode: 'live' | 'replay' = 'live') {
@@ -239,6 +249,15 @@ const syslogFilter = reactive({
   correlationStatus: [] as string[], correlationConfidence: [] as string[], peerName: '', dataSource: [] as string[], keyword: '',
   startTime: '', endTime: '', page: 1, pageSize: 100,
 })
+
+const syslogCategoryPages = reactive<Record<GroundSyslogTableKey, SyslogCategoryPage>>({
+  'active-link-switch': { items: [], total: 0, totalExact: true, page: 1, pageSize: 100, diagnostics: null },
+  'link-down': { items: [], total: 0, totalExact: true, page: 1, pageSize: 100, diagnostics: null },
+  'link-up': { items: [], total: 0, totalExact: true, page: 1, pageSize: 100, diagnostics: null },
+  other: { items: [], total: 0, totalExact: true, page: 1, pageSize: 100, diagnostics: null },
+})
+
+const syslogCategoryRevision = ref(0)
 
 const localIpv4Addresses = ref<LocalIpv4Address[]>([])
 
@@ -1445,18 +1464,39 @@ async function loadSyslog(silent = false): Promise<void> {
       page_size: syslogFilter.pageSize,
       sort_order: syslogSortOrder.value,
     }
-  const fingerprint = JSON.stringify(params)
+  const categoryKeys = Object.keys(syslogCategoryPages) as GroundSyslogTableKey[]
+  const categoryParams = categoryKeys.map((category) => ({
+    run_id: syslogRunId.value,
+    ...filters,
+    event_category: category,
+    page: syslogCategoryPages[category].page,
+    page_size: syslogCategoryPages[category].pageSize,
+    sort_order: syslogSortOrder.value,
+  }))
+  const fingerprint = JSON.stringify({ params, categoryParams })
   const hadIssue = loadIssues.value.some((item) => item.key === 'syslog')
   let recovered = false
-  const succeeded = await latestRequest('syslog', 'Syslog 日志', (signal) => {
+  const succeeded = await latestRequest('syslog', 'Syslog 日志', async (signal) => {
     syslogLastAttemptAt.value = new Date().toISOString()
-    return listGroundSyslogRecords(params, { signal })
-  }, (result) => {
-    syslogRecords.value = result.items
-    syslogTotal.value = result.total
-    syslogTotalExact.value = result.total_exact ?? true
-    syslogDiagnostics.value = result.diagnostics ?? null
-    syslogStatistics.value = result.statistics ?? {}
+    const [global, ...categories] = await Promise.all([
+      listGroundSyslogRecords(params, { signal }),
+      ...categoryParams.map((categoryParams) => listGroundSyslogRecords(categoryParams, { signal })),
+    ])
+    return { global, categories }
+  }, ({ global, categories }) => {
+    syslogRecords.value = global.items
+    syslogTotal.value = global.total
+    syslogTotalExact.value = global.total_exact ?? true
+    syslogDiagnostics.value = global.diagnostics ?? null
+    syslogStatistics.value = global.statistics ?? {}
+    categoryKeys.forEach((category, index) => {
+      const result = categories[index]
+      syslogCategoryPages[category].items = result.items
+      syslogCategoryPages[category].total = result.total
+      syslogCategoryPages[category].totalExact = result.total_exact ?? true
+      syslogCategoryPages[category].diagnostics = result.diagnostics ?? null
+    })
+    syslogCategoryRevision.value += 1
     syslogBackendState.value = 'ONLINE'
     syslogRequestId.value = ''
     syslogErrorCode.value = ''
@@ -1465,6 +1505,10 @@ async function loadSyslog(silent = false): Promise<void> {
   }, silent, fingerprint, mapSyslogLoadIssue)
   if (succeeded && recovered) ElMessage.success(t('ground.syslog.recovered', 'Syslog 日志已恢复'))
   if (!silent) syslogLoading.value = false
+}
+
+function resetSyslogCategoryPages(): void {
+  Object.values(syslogCategoryPages).forEach((page) => { page.page = 1 })
 }
 
 async function mapSyslogLoadIssue(reason: unknown): Promise<LoadIssue> {
@@ -2387,6 +2431,8 @@ pingErrorCode,
 pingLastAttemptAt,
 pingSeenSamples,
 syslogRecords,
+syslogCategoryPages,
+syslogCategoryRevision,
 syslogTotal,
 syslogLoading,
 syslogAutoRefresh,
@@ -2531,6 +2577,7 @@ mapPingLoadIssue,
 loadPingIncremental,
 currentSyslogDeleteFilters,
 loadSyslog,
+resetSyslogCategoryPages,
 mapSyslogLoadIssue,
 openBackendLogs,
 openPingBackendLogs,

@@ -1296,9 +1296,9 @@ describe('Ground unattended page loading behavior', () => {
 
   it('reuses an in-flight Syslog request with the same fingerprint', async () => {
     api.getGroundStatus.mockResolvedValue({ ...status(), active_run_id: 'run-active' })
-    let resolveRequest!: (value: { items: []; total: number; page: number; page_size: number }) => void
+    const resolveRequests: Array<(value: { items: []; total: number; page: number; page_size: number }) => void> = []
     api.listGroundSyslogRecords.mockImplementation(() => new Promise((resolve) => {
-      resolveRequest = resolve
+      resolveRequests.push(resolve)
     }))
     const wrapper = mountPage()
     await flushPromises()
@@ -1308,8 +1308,8 @@ describe('Ground unattended page loading behavior', () => {
     const second = view.loadSyslog(true)
     await flushPromises()
 
-    expect(api.listGroundSyslogRecords).toHaveBeenCalledOnce()
-    resolveRequest({ items: [], total: 0, page: 1, page_size: 100 })
+    expect(api.listGroundSyslogRecords).toHaveBeenCalledTimes(5)
+    resolveRequests.forEach((resolveRequest) => resolveRequest({ items: [], total: 0, page: 1, page_size: 100 }))
     await Promise.all([first, second])
     wrapper.unmount()
   })
@@ -1339,11 +1339,16 @@ describe('Ground unattended page loading behavior', () => {
     void view.loadSyslog(true)
     await flushPromises()
 
-    expect(requests).toHaveLength(2)
-    expect(requests[0].signal.aborted).toBe(true)
-    requests[1].resolve({ items: [{ raw_text: 'new' }], total: 1, page: 1, page_size: 100 })
+    expect(requests).toHaveLength(10)
+    expect(requests.slice(0, 5).every(({ signal }) => signal.aborted)).toBe(true)
+    requests.slice(5).forEach((request, index) => request.resolve({
+      items: index === 0 ? [{ raw_text: 'new' }] : [],
+      total: index === 0 ? 1 : 0,
+      page: 1,
+      page_size: 100,
+    }))
     await flushPromises()
-    requests[0].resolve({ items: [{ raw_text: 'old' }], total: 1, page: 1, page_size: 100 })
+    requests.slice(0, 5).forEach((request) => request.resolve({ items: [{ raw_text: 'old' }], total: 1, page: 1, page_size: 100 }))
     await flushPromises()
     expect(view.syslogRecords).toEqual([{ raw_text: 'new' }])
     wrapper.unmount()
@@ -1765,8 +1770,8 @@ describe('Ground unattended page loading behavior', () => {
     await vi.advanceTimersByTimeAsync(10 * 60_000)
     await flushPromises()
 
-    expect(api.listGroundSyslogRecords.mock.calls.length).toBeGreaterThanOrEqual(70)
-    expect(api.listGroundSyslogRecords.mock.calls.length).toBeLessThanOrEqual(80)
+    expect(api.listGroundSyslogRecords.mock.calls.length).toBeGreaterThanOrEqual(350)
+    expect(api.listGroundSyslogRecords.mock.calls.length).toBeLessThanOrEqual(400)
     wrapper.unmount()
   })
   it('hides unavailable pages and falls back when the selected page becomes disabled', async () => {
