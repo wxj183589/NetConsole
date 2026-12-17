@@ -3,6 +3,7 @@ import { t } from '../../i18n/runtime'
 import type { NetConsoleChartTokens } from '../../theme/echarts'
 import { createMultiSeriesTimeChartBaseOption } from '../charts/multiSeriesTimeChart'
 import { PING_CHART_COLORS, compareHeartbeatStateTime, heartbeatPointValues, heartbeatStateTime, isPingFailureStatus, isPingUncertainStatus, pingPointValues, pingStatusLabel, pingTooltipFormatter, type PingChartPoint } from './pingChartStatus'
+import { displayRssiMagnitude, formatDisplayRssi } from './groundRssiPresentation'
 
 const escape = (value: unknown): string => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!)
 const sourceLabel = (value: unknown): string => ({ SYSLOG: 'Syslog', AC: 'AC Mesh-Link' } as Record<string, string>)[String(value || '').toUpperCase()] || '无数据'
@@ -169,24 +170,22 @@ export function mrMonitoringChartOption(
   }
   if (mode === 'peer') {
     const peerData = intervals.map((row, index) => {
-      const rssi = Number.isFinite(row.rssi) ? Number(row.rssi) : null
-      return [Math.max(begin, Date.parse(row.start)), Math.min(finish, Date.parse(row.end)), rssi, index]
+      const entryRssi = displayRssiMagnitude(row.entry_rssi ?? row.raw_rssi ?? row.rssi)
+      const exitRssi = displayRssiMagnitude(row.exit_rssi)
+      return [Math.max(begin, Date.parse(row.start)), Math.min(finish, Date.parse(row.end)), entryRssi, exitRssi, index]
     })
-    const observed = intervals.map((row) => row.rssi).filter((value): value is number => Number.isFinite(value))
-    const peerMin = Math.min(-100, ...(observed.length ? observed : [-100]))
-    const peerMax = Math.max(-30, ...(observed.length ? observed : [-30]))
     return {
-      ...createMultiSeriesTimeChartBaseOption(theme, { unit: 'RSSI', pointCount: intervals.length, showLegend: true }),
+      ...createMultiSeriesTimeChartBaseOption(theme, { unit: 'RSSI 0–100', pointCount: intervals.length, showLegend: true }),
       toolbox: { show: false },
       legend: { top: 4, type: 'scroll', data: peers },
       grid: { left: 65, right: 36, top: 28, bottom: 64, outerBoundsMode: 'same', outerBoundsContain: 'axisLabel' },
       xAxis: { type: 'time', min: begin, max: finish, axisPointer: { show: true, snap: false } },
-      yAxis: { type: 'value', name: 'RSSI', min: peerMin, max: peerMax },
+      yAxis: { type: 'value', name: 'RSSI 0–100', min: 0, max: 100 },
       dataZoom: dataZoom(),
       tooltip: {
         trigger: 'item', confine: true, appendToBody: false,
-        formatter: (params: { data?: [number, number, number, number] }) => {
-          const row = intervals[Number(params.data?.[3])]
+        formatter: (params: { data?: [number, number, number | null, number | null, number] }) => {
+          const row = intervals[Number(params.data?.[4])]
           if (!row) return 'Peer AP：无数据'
           const duration = Math.max(0, Date.parse(row.end) - Date.parse(row.start)) / 1000
           return [
@@ -197,29 +196,40 @@ export function mrMonitoringChartOption(
             `切入时间：${escape(new Date(row.start).toLocaleString())}`,
             `切出时间：${escape(new Date(row.end).toLocaleString())}`,
             `持续时间：${escape(`${duration.toFixed(1)} 秒`)}`,
-            `切入 RSSI：${escape(row.entry_rssi ?? row.raw_rssi ?? '无记录')}`,
-            `切出 RSSI：${escape(row.exit_rssi ?? '无记录')}`,
+            `切入 RSSI：${escape(formatDisplayRssi(row.entry_rssi ?? row.raw_rssi ?? row.rssi))}`,
+            `切出 RSSI：${escape(formatDisplayRssi(row.exit_rssi))}`,
             `数据来源：${escape(sourceLabel(row.source))}`,
           ].join('<br>')
         },
       },
       series: [{
         id: 'peer-rssi-intervals', name: 'Peer AP 主用区间', type: 'custom', data: peerData,
-        encode: { x: [0, 1], y: 2 },
+        encode: { x: [0, 1], y: [2, 3] },
         markLine: selectedTime ? { silent: true, symbol: 'none', data: [{ xAxis: Date.parse(selectedTime), label: { show: false } }] } : { data: [] },
         renderItem: (_params: unknown, api: { value: (index: number) => number; coord: (values: number[]) => number[]; style: (value?: object) => object }) => {
-          const startPoint = api.coord([api.value(0), peerMin])
-          const endPoint = api.coord([api.value(1), Number.isFinite(api.value(2)) ? api.value(2) : peerMin])
-          const hasRssi = Number.isFinite(intervals[api.value(3)]?.rssi)
-          return {
-            type: 'rect',
-            shape: {
-              x: startPoint[0], y: hasRssi ? endPoint[1] : startPoint[1]! - 3,
-              width: Math.max(1, endPoint[0]! - startPoint[0]!),
-              height: hasRssi ? Math.max(2, startPoint[1]! - endPoint[1]!) : 6,
-            },
-            style: api.style({ fill: peerIntervalColor(intervals[api.value(3)]!, intervalColors), opacity: hasRssi ? 1 : 0.35 }),
+          const start = api.value(0), end = api.value(1), entry = api.value(2), exit = api.value(3)
+          const row = intervals[api.value(4)]!
+          const startBase = api.coord([start, 0]), endBase = api.coord([end, 0])
+          const color = peerIntervalColor(row, intervalColors)
+          const style = api.style({ fill: color, stroke: color, opacity: 0.35 })
+          if (Number.isFinite(entry) && Number.isFinite(exit)) {
+            return {
+              type: 'polygon',
+              shape: { points: [startBase, api.coord([start, entry]), api.coord([end, exit]), endBase] },
+              style: api.style({ fill: color, stroke: color, opacity: 0.85 }),
+            }
           }
+          const children: Array<Record<string, unknown>> = [{
+            type: 'line', shape: { x1: startBase[0], y1: startBase[1], x2: endBase[0], y2: endBase[1] },
+            style: { ...style, lineDash: [4, 3] },
+          }]
+          for (const [time, value] of [[start, entry], [end, exit]] as Array<[number, number]>) {
+            if (Number.isFinite(value)) {
+              const point = api.coord([time, value])
+              children.push({ type: 'circle', shape: { cx: point[0], cy: point[1], r: 3 }, style: { fill: color, stroke: color } })
+            }
+          }
+          return { type: 'group', children }
         },
       }],
     }
@@ -299,7 +309,7 @@ export function mrMonitoringChartOption(
         const evidence = intervals.find((row) => Date.parse(row.start) <= time && time < Date.parse(row.end))
         const values = params.filter((row) => row.data && row.data[0] === time && row.data[1] !== null).map((row) => `${escape(row.seriesName)}: ${escape(row.data![1])}${row.seriesName.includes('RTT') ? ' ms' : '%'}`)
         return [Number.isFinite(time) ? escape(new Date(time).toLocaleString()) : '', ...values,
-          evidence ? `Peer AP：${escape(evidence.peer_name || evidence.bssid || '无记录')}<br>MAC：${escape(evidence.bssid || evidence.peer_mac || '无记录')}<br>切入 RSSI：${escape(evidence.entry_rssi ?? evidence.raw_rssi ?? '无记录')}<br>切出 RSSI：${escape(evidence.exit_rssi ?? '无记录')}<br>接入站点：${escape(evidence.station || '无记录')}<br>接入区间：${escape(evidence.section || '无记录')}<br>数据来源：${escape(sourceLabel(evidence.source))}` : 'Peer AP：无记录'].join('<br>')
+          evidence ? `Peer AP：${escape(evidence.peer_name || evidence.bssid || '无记录')}<br>MAC：${escape(evidence.bssid || evidence.peer_mac || '无记录')}<br>切入 RSSI：${escape(formatDisplayRssi(evidence.entry_rssi ?? evidence.raw_rssi ?? evidence.rssi))}<br>切出 RSSI：${escape(formatDisplayRssi(evidence.exit_rssi))}<br>接入站点：${escape(evidence.station || '无记录')}<br>接入区间：${escape(evidence.section || '无记录')}<br>数据来源：${escape(sourceLabel(evidence.source))}` : 'Peer AP：无记录'].join('<br>')
       } },
     series,
   }

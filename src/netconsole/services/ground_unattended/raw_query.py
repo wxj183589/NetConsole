@@ -46,6 +46,12 @@ MAX_SYSLOG_QUERY_SECONDS = 8.0
 MAX_MIXED_DEDUP_KEYS = 250_000
 MAX_INCREMENTAL_POINTS = 500
 MAX_CURSOR_FILES = 32
+SYSLOG_EVENT_CATEGORY_TYPES = {
+    "active-link-switch": "MESH_ACTIVELINK_SWITCH",
+    "link-down": "MESH_LINKDOWN",
+    "link-up": "MESH_LINKUP",
+}
+SYSLOG_EVENT_CATEGORIES = frozenset((*SYSLOG_EVENT_CATEGORY_TYPES, "other"))
 
 
 def _filter_values(value: str | Iterable[str]) -> tuple[str, ...]:
@@ -769,6 +775,7 @@ class GroundRawStreamQueryService:
         severity: str | Iterable[str] = "",
         identity_status: str | Iterable[str] = "",
         event_type: str | Iterable[str] = "",
+        event_category: str = "",
         event_family: str | Iterable[str] = "",
         cfg_command_source: str | Iterable[str] = "",
         physical_state: str | Iterable[str] = "",
@@ -800,6 +807,9 @@ class GroundRawStreamQueryService:
         diagnostics = _new_diagnostics(run_id, start, end)
         page = max(1, min(int(page), 200))
         page_size = max(1, min(int(page_size), 500))
+        event_category = str(event_category or "").strip().casefold()
+        if event_category and event_category not in SYSLOG_EVENT_CATEGORIES:
+            raise GroundRawQueryError("Syslog 事件分类无效", code="INVALID_SYSLOG_CATEGORY")
         keep_count = page * page_size
         rows: list[tuple[float, int, dict[str, Any]]] = []
         matched_count = 0
@@ -832,7 +842,7 @@ class GroundRawStreamQueryService:
                 "physical_state",
                 "peer_name",
             )
-        )
+        ) or bool(event_category)
         correlation_filter_active = bool(correlation_status or correlation_confidence)
         correlated_positions = (
             self.repository.control_event_raw_positions(
@@ -850,6 +860,7 @@ class GroundRawStreamQueryService:
             severity,
             identity_status,
             event_type,
+            event_category,
             event_family,
             cfg_command_source,
             physical_state,
@@ -903,6 +914,8 @@ class GroundRawStreamQueryService:
         ):
             if requires_parsed_fields:
                 _enrich_legacy_syslog(item, parser)
+            if not _syslog_event_category_matches(item, event_category):
+                continue
             if correlation_filter_active and (
                 str(item.get("raw_file_id") or ""),
                 int(item.get("raw_line_number") or 0),
@@ -2035,6 +2048,14 @@ def _syslog_filter_value(item: dict[str, Any], field: str) -> str:
     return str(value or "").casefold()
 
 
+def _syslog_event_category_matches(item: dict[str, Any], category: str) -> bool:
+    if not category:
+        return True
+    event_type = str(item.get("event_type") or "").strip().upper()
+    expected = SYSLOG_EVENT_CATEGORY_TYPES.get(category)
+    return event_type == expected if expected else event_type not in set(SYSLOG_EVENT_CATEGORY_TYPES.values())
+
+
 def _enrich_legacy_syslog(
     item: dict[str, Any], parser: WmeshRealtimeParser
 ) -> None:
@@ -2050,6 +2071,7 @@ def _enrich_legacy_syslog(
     item.update(
         {
             "display_enriched": True,
+            "device_time": parsed.get("device_time", item.get("device_time", "")),
             "event_type": parsed.get("event_type", ""),
             "event_family": parsed.get("event_family", ""),
             "interface_name": parsed.get("interface_name", ""),

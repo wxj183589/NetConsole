@@ -1130,6 +1130,7 @@ def test_legacy_syslog_is_enriched_at_read_time_without_modifying_ndjson(
     assert result.total == 1
     item = result.items[0]
     assert item.display_enriched is True
+    assert item.device_time == "2026-07-25T08:00:00.000+08:00"
     assert item.event_type == "MESH_LINKUP"
     assert item.peer_name == "站点A-AP01"
     assert item.peer_mac == "02:00:00:00:00:01"

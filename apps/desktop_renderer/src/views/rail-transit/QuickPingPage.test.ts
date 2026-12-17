@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setRendererFeaturesForTest, resetRendererFeaturesForTest } from '../../features'
 import { setAppLocale } from '../../i18n/runtime'
 import QuickPingPage from './QuickPingPage.vue'
+import pageSource from './QuickPingPage.vue?raw'
 
 const api = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), start: vi.fn(), stop: vi.fn(), stopTarget: vi.fn(), samples: vi.fn() }))
 vi.mock('../../api/groundUnattended', () => ({
@@ -21,6 +22,27 @@ beforeEach(() => setRendererFeaturesForTest({ 'capability.ground_unattended.quic
 afterEach(() => { vi.clearAllMocks(); vi.useRealTimers(); resetRendererFeaturesForTest(); setAppLocale('zh_CN') })
 
 describe('QuickPingPage', () => {
+  it('keeps loss events per target below the chart and removes the packet detail table', async () => {
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: false } })
+    ;(wrapper.vm as unknown as { selected: unknown }).selected = {
+      ...run,
+      targets: [
+        { target_ip: '192.0.2.1', mr_role: 'CT' },
+        { target_ip: '192.0.2.2', mr_role: 'CT' },
+      ],
+      loss_events: [
+        { target_ip: '192.0.2.1', loss_count: 2 },
+        { target_ip: '192.0.2.2', loss_count: 3 },
+      ],
+    }
+    await flushPromises()
+    const groups = (wrapper.vm as unknown as { lossEventGroups: Array<{ targetIp: string }> }).lossEventGroups
+    expect(groups.map((group) => group.targetIp)).toEqual(['192.0.2.1', '192.0.2.2'])
+    expect(pageSource.indexOf('<QuickPingChart')).toBeLessThan(pageSource.indexOf('v-for="group in lossEventGroups"'))
+    expect(pageSource).not.toContain('<el-table :data="sampleRows"')
+    wrapper.unmount()
+  })
+
   it('updates the live task statistics when the application language changes', async () => {
     setAppLocale('zh_CN')
     const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: false } })

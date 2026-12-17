@@ -8,3 +8,14 @@ export function syslogVisibleDetails(value: unknown): unknown {
   }
   return value
 }
+
+export type GroundSyslogTableKey = 'active-link-switch' | 'link-down' | 'link-up' | 'other'
+
+export function classifyGroundSyslogRecord(value: { event_type?: unknown }): GroundSyslogTableKey {
+  switch (String(value.event_type || '').trim().toUpperCase()) {
+    case 'MESH_ACTIVELINK_SWITCH': return 'active-link-switch'
+    case 'MESH_LINKDOWN': return 'link-down'
+    case 'MESH_LINKUP': return 'link-up'
+    default: return 'other'
+  }
+}

@@ -78,7 +78,7 @@ const statusLabels: Record<string, string> = {
   VERIFIED: '身份已确认',
   UNIDENTIFIED: '来源未识别',
   IDENTITY_CONFLICT: '身份冲突',
-  UNCONFIRMED_SOURCE_IP: '来源 IP 待确认',
+  UNCONFIRMED_SOURCE_IP: '来源 IP 已记录，身份待核实',
   UNCONFIRMED_HOSTNAME: '设备名称待确认',
   COMPLETE: '完整',
   PARSED: '已解析',

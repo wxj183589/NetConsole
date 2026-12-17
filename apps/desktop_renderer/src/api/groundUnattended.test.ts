@@ -253,12 +253,14 @@ describe('ground unattended Syslog failure classification', () => {
 
     await listGroundSyslogRecords({
       event_type: ['MESH_LINKUP', 'MESH_LINKDOWN'],
+      event_category: 'other',
       severity: ['INFO', 'WARNING'],
       correlation_status: ['CORRELATED', 'UNCORRELATED'],
     })
 
     const url = new URL(String(client.apiRequest.mock.calls[0][0]), 'http://localhost')
     expect(url.searchParams.getAll('event_type')).toEqual(['MESH_LINKUP', 'MESH_LINKDOWN'])
+    expect(url.searchParams.get('event_category')).toBe('other')
     expect(url.searchParams.getAll('severity')).toEqual(['INFO', 'WARNING'])
     expect(url.searchParams.getAll('correlation_status')).toEqual(['CORRELATED', 'UNCORRELATED'])
   })
