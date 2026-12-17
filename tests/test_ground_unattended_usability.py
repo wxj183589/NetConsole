@@ -588,14 +588,20 @@ def test_timeline_resolves_device_name_and_stop_operation_is_idempotent(
             "fping_processes_exited": True,
         }
     )
-    supervisor.syslog_receiver = SimpleNamespace(
-        stop=lambda: {
+    syslog_stop_kwargs: dict[str, object] = {}
+
+    def stop_syslog(**kwargs):
+        syslog_stop_kwargs.update(kwargs)
+        return {
             "success": True,
             "received_count": 9,
             "closed_file_count": 2,
             "dropped_count": 0,
             "udp_port_released": True,
         }
+
+    supervisor.syslog_receiver = SimpleNamespace(
+        stop=stop_syslog
     )
     supervisor.archive_service = SimpleNamespace()
     supervisor._active_profile = None
@@ -611,6 +617,7 @@ def test_timeline_resolves_device_name_and_stop_operation_is_idempotent(
     assert operation["operation_state"] == "COMPLETED"
     assert operation["operation_stage"] == "COMPLETED"
     assert operation["result_summary"]["udp_port_released"] is True
+    assert syslog_stop_kwargs["timeout_seconds"] == 30.0
     assert repository.get_run("run-stop")["state"] == "COMPLETED"
 
 

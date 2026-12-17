@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sqlite3
 
 import pytest
 from fastapi.testclient import TestClient
@@ -63,6 +64,61 @@ def test_new_trackside_ap_without_location_defaults_to_mainline() -> None:
     assert values["location_class"] == "MAINLINE"
     assert values["participates_in_mainline"] is True
     assert values["location_class_source"] == "DEFAULT_MAINLINE"
+
+
+def test_stale_station_uid_reuses_unique_organization_identity() -> None:
+    connection = sqlite3.connect(":memory:")
+    connection.executescript(
+        """
+        CREATE TABLE schema_metadata (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE rail_infra_node (
+            node_uid TEXT PRIMARY KEY,
+            node_type TEXT NOT NULL,
+            code TEXT NOT NULL,
+            official_name TEXT NOT NULL
+        );
+        INSERT INTO schema_metadata(key, value)
+        VALUES ('rail_organization_initialized_v1', '1');
+        INSERT INTO rail_infra_node(node_uid, node_type, code, official_name)
+        VALUES ('canonical-19', 'station', '19', '仁和站');
+        """
+    )
+
+    values = RailTransitBaseDataRepository._canonicalize_station_node_uid(
+        connection,
+        {"node_uid": "stale-19", "node_type": "station", "code": "19"},
+        name="仁和站",
+    )
+
+    assert values["node_uid"] == "canonical-19"
+    connection.close()
+
+
+def test_ambiguous_station_identity_is_not_auto_merged() -> None:
+    connection = sqlite3.connect(":memory:")
+    connection.executescript(
+        """
+        CREATE TABLE schema_metadata (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE rail_infra_node (
+            node_uid TEXT PRIMARY KEY,
+            node_type TEXT NOT NULL,
+            code TEXT NOT NULL,
+            official_name TEXT NOT NULL
+        );
+        INSERT INTO schema_metadata(key, value)
+        VALUES ('rail_organization_initialized_v1', '1');
+        INSERT INTO rail_infra_node VALUES ('station-a', 'station', '19', '仁和站');
+        INSERT INTO rail_infra_node VALUES ('station-b', 'station', '19', '仁和站');
+        """
+    )
+
+    with pytest.raises(RailTransitBaseDataConstraintError, match="禁止自动归并"):
+        RailTransitBaseDataRepository._canonicalize_station_node_uid(
+            connection,
+            {"node_uid": "stale-19", "node_type": "station", "code": "19"},
+            name="仁和站",
+        )
+    connection.close()
 
 
 @pytest.mark.parametrize(

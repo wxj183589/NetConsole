@@ -3431,4 +3431,4 @@ def _is_invalid_lldp_neighbor(value: object) -> bool:
 
 
 def _now() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")

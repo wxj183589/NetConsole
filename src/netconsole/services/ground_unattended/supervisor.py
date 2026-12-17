@@ -90,6 +90,7 @@ LOGGER = logging.getLogger(__name__)
 _DEEP_STOP_TIMEOUT_SECONDS = 120.0
 _ONLINE_MR_STOP_BUDGET_SECONDS = 65.0
 _DEEP_STOP_MARGIN_SECONDS = 30.0
+_SYSLOG_STOP_TIMEOUT_SECONDS = 30.0
 _TICK_FATAL_THRESHOLD = 3
 
 
@@ -2925,7 +2926,12 @@ class GroundUnattendedSupervisor:
                 "ping": ping_result,
             },
         )
-        syslog_result = self.syslog_receiver.stop()
+        # Raw metadata and compression are drained after the writer thread;
+        # the old five-second default turned a healthy slow-disk drain into a
+        # permanent failed stop/archive result.
+        syslog_result = self.syslog_receiver.stop(
+            timeout_seconds=_SYSLOG_STOP_TIMEOUT_SECONDS
+        )
         if not bool(syslog_result.get("success")):
             component_failures.append(
                 {

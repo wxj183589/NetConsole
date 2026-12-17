@@ -813,6 +813,11 @@ class RailTransitBaseDataRepository:
                     (old_name,),
                 )
             return
+        values = self._canonicalize_station_node_uid(
+            connection,
+            values,
+            name=name,
+        )
         if action in {"update", "replace"} and old_name != name:
             self._migrate_station_name_references(
                 connection,
@@ -904,6 +909,61 @@ class RailTransitBaseDataRepository:
             old_name=old_name,
             name=name,
         )
+
+    @staticmethod
+    def _canonicalize_station_node_uid(
+        connection: sqlite3.Connection,
+        values: Mapping[str, Any],
+        *,
+        name: str,
+    ) -> dict[str, Any]:
+        """Reuse one exact organization identity instead of creating a duplicate.
+
+        Imports may carry a stale node UID while retaining the authoritative
+        code and formal name. Only one exact organization candidate is safe to
+        adopt; missing or ambiguous candidates remain unresolved.
+        """
+        result = dict(values)
+        node_type = {
+            "station": "station",
+            "depot": "parking_yard",
+            "parking_lot": "parking_yard",
+        }.get(str(result.get("node_type") or "station"))
+        code = str(result.get("code") or "").strip()
+        if not node_type or not code or not name:
+            return result
+        tables = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        if not {"schema_metadata", "rail_infra_node"} <= tables:
+            return result
+        if connection.execute(
+            "SELECT 1 FROM schema_metadata WHERE key='rail_organization_initialized_v1'"
+        ).fetchone() is None:
+            return result
+        current_uid = str(result.get("node_uid") or "").strip()
+        existing = connection.execute(
+            "SELECT node_uid FROM rail_infra_node WHERE node_uid=?",
+            (current_uid,),
+        ).fetchone() if current_uid else None
+        if existing is not None:
+            return result
+        candidates = connection.execute(
+            "SELECT node_uid FROM rail_infra_node "
+            "WHERE node_type=? AND code=? AND official_name=? "
+            "ORDER BY node_uid",
+            (node_type, code, name),
+        ).fetchall()
+        if len(candidates) > 1:
+            raise RailTransitBaseDataConstraintError(
+                "编号和正式名称对应多个组织站点，禁止自动归并"
+            )
+        if len(candidates) == 1:
+            result["node_uid"] = str(candidates[0][0])
+        return result
 
     @classmethod
     def _sync_organization_station_identity(
