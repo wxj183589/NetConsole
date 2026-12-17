@@ -185,6 +185,23 @@ describe('SystemSettingsView mounted behavior', () => {
     wrapper.unmount()
   })
 
+  it('maps unlimited raw capture options to null without rendering null option values', async () => {
+    const { wrapper } = await mounted()
+    const retention = wrapper.findComponent('[data-testid="raw-capture-retention-days"]') as VueWrapper<any>
+    retention.vm.$emit('update:modelValue', 'unlimited')
+    await nextTick()
+    vi.mocked(api.saveSystemSettings).mockImplementationOnce(async (values) => ({ ...snapshot(), values, version: 'next' }))
+
+    await wrapper.find('[data-testid="save"]').trigger('click')
+    await flushPromises()
+
+    expect(api.saveSystemSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ raw_capture_retention_days: null }),
+      'missing',
+    )
+    wrapper.unmount()
+  })
+
   it('previews appearance and restores the saved baseline after save failure and route discard', async () => {
     const { wrapper, router } = await mounted()
     await change(wrapper, 'theme', 'dark'); await change(wrapper, 'language', 'en_US')

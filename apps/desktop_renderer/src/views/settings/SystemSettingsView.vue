@@ -32,6 +32,14 @@ const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
 const rawCapture = ref<RawCaptureSnapshot | null>(null)
+const rawCaptureRetentionDays = computed<number | 'unlimited'>({
+  get: () => form.raw_capture_retention_days ?? 'unlimited',
+  set: value => { form.raw_capture_retention_days = value === 'unlimited' ? null : value },
+})
+const rawCaptureMaxGb = computed<number | 'unlimited'>({
+  get: () => form.raw_capture_max_gb ?? 'unlimited',
+  set: value => { form.raw_capture_max_gb = value === 'unlimited' ? null : value },
+})
 const opticalDraft = ref('')
 const opticalThreshold = computed(() => {
   const value = opticalDraft.value.trim()
@@ -299,13 +307,13 @@ function message(cause: unknown, fallback: string): string { return cause instan
           <el-switch v-model="form.raw_capture_enabled" data-testid="raw-capture-enabled" />
         </el-form-item>
         <el-form-item label="保留期限">
-          <el-select v-model="form.raw_capture_retention_days" data-testid="raw-capture-retention-days">
-            <el-option label="30 天（默认）" :value="30" /><el-option label="90 天" :value="90" /><el-option label="不限" :value="null" />
+          <el-select v-model="rawCaptureRetentionDays" data-testid="raw-capture-retention-days">
+            <el-option label="30 天（默认）" :value="30" /><el-option label="90 天" :value="90" /><el-option label="不限" value="unlimited" />
           </el-select>
         </el-form-item>
         <el-form-item label="最大容量">
-          <el-select v-model="form.raw_capture_max_gb" data-testid="raw-capture-max-gb">
-            <el-option label="50 GB（默认）" :value="50" /><el-option label="100 GB" :value="100" /><el-option label="不限" :value="null" />
+          <el-select v-model="rawCaptureMaxGb" data-testid="raw-capture-max-gb">
+            <el-option label="50 GB（默认）" :value="50" /><el-option label="100 GB" :value="100" /><el-option label="不限" value="unlimited" />
           </el-select>
         </el-form-item>
         <el-form-item label="磁盘最低剩余空间">
