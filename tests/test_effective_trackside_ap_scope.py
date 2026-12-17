@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import hashlib
+import sqlite3
 from types import SimpleNamespace
 
 from netconsole.services.rail_transit.effective_trackside_ap_scope import (
     TracksideApScopeContext,
+    _published_plan_rows_from_points,
     _published_trackside_ap_plan_rows,
     resolve_effective_trackside_ap_scope,
 )
@@ -65,6 +68,80 @@ def test_published_plan_projection_groups_only_active_project_points() -> None:
         "source": "rail_ap_design_project.published_version_id",
         "remark": "一期",
     }]
+
+
+def test_published_plan_projection_applies_quantity_only_business_allocations() -> None:
+    points = [
+        SimpleNamespace(
+            project_id="phase-1", version_id="version-1", version_number=1,
+            owner_station_uid="station-a", owner_station_name="甲站",
+            point={"quantity": 2, "active": True},
+        ),
+        SimpleNamespace(
+            project_id="phase-1", version_id="version-1", version_number=1,
+            owner_station_uid="station-b", owner_station_name="乙站",
+            point={"quantity": 3, "active": True},
+        ),
+        SimpleNamespace(
+            project_id="phase-1", version_id="version-1", version_number=1,
+            owner_station_uid="", owner_station_name="",
+            point={"quantity": 5, "active": True},
+        ),
+    ]
+
+    class _DesignRepository:
+        def list_projects(self):
+            return [SimpleNamespace(id="phase-1", name="一期")]
+
+    class _Database:
+        def __init__(self):
+            self.connection = sqlite3.connect(":memory:")
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute(
+                "CREATE TABLE rail_ap_design_version(id TEXT, data_json TEXT)"
+            )
+            self.connection.execute(
+                "INSERT INTO rail_ap_design_version VALUES (?, ?)",
+                (
+                    "version-1",
+                    json.dumps({
+                        "rules": {
+                            "trackside_ap_business_allocations": [
+                                {
+                                    "id": "move-a-to-b",
+                                    "from_station_uid": "station-a",
+                                    "to_station_uid": "station-b",
+                                    "quantity": 1,
+                                },
+                                {
+                                    "id": "unassigned-to-a",
+                                    "from_station_uid": "",
+                                    "to_station_uid": "station-a",
+                                    "quantity": 2,
+                                },
+                            ]
+                        }
+                    }),
+                ),
+            )
+            self.connection.commit()
+
+        def connect_readonly(self):
+            return nullcontext(self.connection)
+
+    import netconsole.services.rail_transit.effective_trackside_ap_scope as scope_module
+
+    original = scope_module.ApDesignRepository
+    scope_module.ApDesignRepository = lambda _database: _DesignRepository()
+    try:
+        rows = _published_plan_rows_from_points(_Database(), points)
+    finally:
+        scope_module.ApDesignRepository = original
+
+    assert {row["station_id"]: row["ap_count"] for row in rows} == {
+        "station-a": 3,
+        "station-b": 4,
+    }
 
 
 def test_published_plan_projection_uses_all_published_projects_without_selection() -> None:
@@ -604,7 +681,7 @@ def test_scope_excludes_non_service_cross_project_and_ambiguous_station_rows() -
     assert len(rows) == 1
     by_name = {row["station_name"]: row for row in rows}
     assert by_name["18-仁和南站"]["planned_ap_count"] == 0
-    assert by_name["18-仁和南站"]["actual_online_count"] == 0
+    assert by_name["18-仁和南站"]["actual_online_count"] == 1
     assert by_name["18-仁和南站"]["online_rate"] is None
     assert by_name["18-仁和南站"]["status"] == "unplanned_online"
     reasons = {item.reason for item in scope.excluded_items}
@@ -765,7 +842,7 @@ def test_over_planned_rate_is_not_exported_as_a_large_percentage() -> None:
     )
 
     row = scope.station_statistics()[0]
-    assert row["actual_online_count"] == 1
+    assert row["actual_online_count"] == 2
     assert row["online_rate"] is None
     assert row["status"] == "over_planned"
     overview = scope.overview_export_rows()

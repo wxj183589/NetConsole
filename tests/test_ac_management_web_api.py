@@ -267,6 +267,7 @@ def test_ac_management_router_exposes_only_fixed_controlled_posts(tmp_path: Path
         "/api/ac-management/refresh/{refresh_kind}",
         "/api/ac-management/trackside-business/local-rebuild",
         "/api/ac-management/web-tasks/{task_id}/cancel",
+            "/api/ac-management/web-tasks/status",
         "/api/ac-management/web-tasks/recover",
         "/api/ac-management/actions/plans",
         "/api/ac-management/actions/plans/{plan_id}/confirm",

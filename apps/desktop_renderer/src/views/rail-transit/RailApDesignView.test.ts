@@ -500,6 +500,64 @@ describe('AP placement design workspace', () => {
     expect(api.publishRailDesignVersion).not.toHaveBeenCalled()
   })
 
+  it('preserves station business allocations when applying a workbook to the draft', async () => {
+    const allocation = {
+      id: 'allocation-1', from_station_uid: 'station-a', to_station_uid: 'station-b', quantity: 10,
+    }
+    api.getRailDesignProject.mockResolvedValue({
+      ...workspace,
+      version: { ...workspace.version, data: { ...workspace.version.data, rules: { ...workspace.version.data.rules, trackside_ap_business_allocations: [allocation] } } },
+    })
+    api.previewRailDesignWorkbook.mockResolvedValue({
+      data: { ...workspace.version.data, rules: { end_clearance_m: 30 }, points: [point] },
+      issues: [], layout: { schema: 'historical', sheets: [] },
+    })
+    api.saveRailDesignVersion.mockResolvedValue(workspace)
+    confirm.mockResolvedValue('confirm')
+    const { button, view } = await openPage()
+    const input = view.get<HTMLInputElement>('input[type=file]')
+    const file = new File(['sample'], '工程资料.xlsx')
+    Object.defineProperty(input.element, 'files', { value: [file] })
+    await input.trigger('change')
+    await flushPromises()
+    await button('应用到草稿').trigger('click')
+    await flushPromises()
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(api.saveRailDesignVersion).toHaveBeenCalledWith(
+      expect.objectContaining({ versionId: version.id }), version.revision,
+      expect.objectContaining({ rules: expect.objectContaining({ trackside_ap_business_allocations: [allocation] }) }),
+    )
+  })
+
+  it('prefers explicit workbook allocations over the draft allocation', async () => {
+    const existing = { id: 'allocation-old', from_station_uid: 'station-a', to_station_uid: 'station-b', quantity: 10 }
+    const imported = { id: 'allocation-new', from_station_uid: 'station-c', to_station_uid: 'station-d', quantity: 4 }
+    api.getRailDesignProject.mockResolvedValue({
+      ...workspace,
+      version: { ...workspace.version, data: { ...workspace.version.data, rules: { ...workspace.version.data.rules, trackside_ap_business_allocations: [existing] } } },
+    })
+    api.previewRailDesignWorkbook.mockResolvedValue({
+      data: { ...workspace.version.data, rules: { trackside_ap_business_allocations: [imported] }, points: [point] },
+      issues: [], layout: { schema: 'historical', sheets: [] },
+    })
+    api.saveRailDesignVersion.mockResolvedValue(workspace)
+    confirm.mockResolvedValue('confirm')
+    const { button, view } = await openPage()
+    const input = view.get<HTMLInputElement>('input[type=file]')
+    Object.defineProperty(input.element, 'files', { value: [new File(['sample'], '工程资料.xlsx')] })
+    await input.trigger('change')
+    await flushPromises()
+    await button('应用到草稿').trigger('click')
+    await flushPromises()
+    await button('保存草稿').trigger('click')
+    await flushPromises()
+    expect(api.saveRailDesignVersion).toHaveBeenCalledWith(
+      expect.anything(), version.revision,
+      expect.objectContaining({ rules: expect.objectContaining({ trackside_ap_business_allocations: [imported] }) }),
+    )
+  })
+
   it('passes the phase-one numbering workbook first when both sources are selected', async () => {
     api.previewRailDesignWorkbook.mockResolvedValue({
       data: workspace.version.data, issues: [], layout: { schema: 'hangzhou-line9-phase1', sheets: [] },

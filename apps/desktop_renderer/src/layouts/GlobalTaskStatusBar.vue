@@ -27,7 +27,8 @@ watch(() => [activeSiteContext.value?.siteId, props.backendOnline], () => {
   databaseGeneration++
   databaseLoading.value = false
   databaseSummary.value = 'not_checked'
-})
+  if (props.backendOnline) void checkDatabaseStatus()
+}, { immediate: true })
 
 async function checkDatabaseStatus(): Promise<void> {
   if (!props.backendOnline || databaseLoading.value) return

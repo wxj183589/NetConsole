@@ -76,6 +76,12 @@ describe('ConsoleWorkspaceView responsive toolbar', () => {
     expect(source).toContain('color: var(--nc-text-code-success)')
   })
 
+  it('makes the active tab and focused split pane visually unambiguous', () => {
+    expect(source).toContain('background: color-mix(in srgb, var(--nc-primary) 18%, var(--nc-bg-code-header))')
+    expect(source).toContain('box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--nc-primary) 38%, transparent)')
+    expect(source).toContain('.terminal-grid__pane.is-focused .terminal-pane__header')
+  })
+
   it('uses a stable paste task identity instead of Vue proxy identity', () => {
     expect(terminalPaneSource).toContain('activePasteTaskId.value !== pasteTaskId')
     expect(terminalPaneSource).toContain('activePasteTaskId.value === pasteTaskId')

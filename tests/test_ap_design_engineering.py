@@ -3,7 +3,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from netconsole.core.ap_design_geometry import ChainageAxis, DesignInputError, align_geometry, assign_intervals, engineering_references
+from netconsole.core.ap_design_geometry import (
+    ChainageAxis, DesignInputError, align_geometry, assign_intervals, engineering_publication_issue,
+    engineering_references,
+)
 from netconsole.services.rail_transit.ap_design_calculation import generate_auxiliary
 from netconsole.services.rail_transit.ap_design_engineering import engineering_preview
 
@@ -46,6 +49,52 @@ def test_actual_ap_uses_same_engineering_axis_without_fabricating_position(desig
     conflict = SimpleNamespace(**{**vars(actual), "ap_uuid": "conflict", "station_affiliation_status": "conflict"})
     result = engineering_preview(design, "p", actual_aps=[actual, missing, conflict])
     assert result["actual_positions"] == {"actual": {"side": "left", "position_m": 301.25}}
+
+
+def test_missing_station_geometry_keeps_valid_axes_and_reports_review(design):
+    design["stations"].append({
+        "id": "business-station", "name": "业务归属站", "code": "13", "station_uid": "org13",
+        "business_only": True,
+    })
+    design["points"] = [
+        {"id": "left-point", "side": "left", "direction": "down", "mileage_m": 1100, "active": True},
+        {"id": "right-point", "side": "right", "direction": "up", "mileage_m": 1100, "active": True},
+    ]
+
+    result = engineering_preview(design, "p")
+
+    assert result["success"]
+    assert set(result["alignments"]) == {"left", "right"}
+    assert all(len(axis["points"]) == 1 for axis in result["alignments"].values())
+    assert [(issue["side"], issue["code"]) for issue in result["issues"][:2]] == [
+        ("left", "STATION_GEOMETRY_NOT_REQUIRED"), ("right", "STATION_GEOMETRY_NOT_REQUIRED"),
+    ]
+    assert all("不参与主线几何锚定" in issue["message"] for issue in result["issues"][:2])
+
+
+def test_missing_mainline_station_is_not_silently_ignored(design):
+    design["stations"].append({"id": "missing-mainline", "name": "缺资料正线站", "station_type": "station"})
+    result = engineering_preview(design, "p")
+
+    assert result["success"]
+    assert set(result["alignments"]) == {"left", "right"}
+    diagnostics = [issue for issue in result["issues"] if issue["station_id"] == "missing-mainline"]
+    assert {(issue["side"], issue["severity"]) for issue in diagnostics} == {
+        ("left", "error"), ("right", "error"),
+    }
+    assert all("正线节点" in issue["message"] for issue in diagnostics)
+
+
+def test_non_mainline_station_does_not_block_segment_publication(design):
+    design["chainage_segments"] = [
+        {"id": "left-segment", "side": "left", "number": 1, "start_m": 1000, "end_m": 2500},
+        {"id": "right-segment", "side": "right", "number": 1, "start_m": 1000, "end_m": 2500},
+    ]
+    design["stations"].append({
+        "id": "depot", "name": "车辆段", "node_type": "depot", "participates_in_direction": False,
+    })
+
+    engineering_publication_issue({**design, "points": []})
 
 
 def test_documented_auxiliary_turnouts_project_without_inventing_missing_connections(design):

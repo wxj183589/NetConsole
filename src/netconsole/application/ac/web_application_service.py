@@ -709,6 +709,14 @@ class AcWebApplicationService:
         site_id = self._site(site_id)
         return self._task_dto(site_id, task_id)
 
+    def get_tasks(self, site_id: str, task_ids: list[str]) -> list[AcWebTaskDTO]:
+        site_id = self._site(site_id)
+        return [
+            self._task_dto(site_id, task_id)
+            for task_id in dict.fromkeys(str(item or "") for item in task_ids)
+            if task_id
+        ]
+
     def start_fit_ap_delete(
         self,
         site_id: str,

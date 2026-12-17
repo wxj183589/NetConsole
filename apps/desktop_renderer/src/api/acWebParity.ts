@@ -102,6 +102,13 @@ export function getAcWebTask(taskId: string): Promise<AcWebTask> {
   return apiRequest<AcWebTask>(`${root}/web-tasks/${encodeURIComponent(taskId)}`)
 }
 
+export function getAcWebTasks(taskIds: string[]): Promise<AcWebTask[]> {
+  return apiRequest<AcWebTask[]>(`${root}/web-tasks/status`, {
+    method: 'POST',
+    body: JSON.stringify({ task_ids: taskIds }),
+  })
+}
+
 export function cancelAcWebTask(taskId: string): Promise<AcWebTask> {
   return apiRequest<AcWebTask>(`${root}/web-tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' })
 }

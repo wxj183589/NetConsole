@@ -1390,6 +1390,7 @@ def collect_h3c_fit_ap_optical(
         _persist_fit_ap_raw_capture(
             raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
             collect_run_uuid, enable_results, [], "CANCELLED",
+            requested_concurrency, 0, platform_concurrency_limit,
         )
         progress("\u5df2\u53d6\u6d88")
         return _fit_ap_optical_result(
@@ -1414,6 +1415,7 @@ def collect_h3c_fit_ap_optical(
         _persist_fit_ap_raw_capture(
             raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
             collect_run_uuid, enable_results, [], "FAILED",
+            requested_concurrency, 0, platform_concurrency_limit,
         )
         return _fit_ap_optical_result(
             success=False,
@@ -1463,6 +1465,7 @@ def collect_h3c_fit_ap_optical(
         _persist_fit_ap_raw_capture(
             raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
             collect_run_uuid, enable_results, rows, "SUCCESS",
+            requested_concurrency, worker_count, platform_concurrency_limit,
         )
         _safe_log_info("FIT_AP_OPTICAL_SKIPPED_NO_CONNECTABLE_TARGET", _detail(ac_device, collect_run_uuid))
         progress("\u66f4\u65b0\u5b8c\u6210\uff1a\u6210\u529f 0\uff0c\u5931\u8d25 0\uff0c\u79bb\u7ebf 0")
@@ -1565,6 +1568,7 @@ def collect_h3c_fit_ap_optical(
         _persist_fit_ap_raw_capture(
             raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
             collect_run_uuid, enable_results, rows, "CANCELLED",
+            requested_concurrency, worker_count, platform_concurrency_limit,
         )
         progress("\u5df2\u53d6\u6d88")
         return _fit_ap_optical_result(
@@ -1592,6 +1596,7 @@ def collect_h3c_fit_ap_optical(
         _persist_fit_ap_raw_capture(
             raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
             collect_run_uuid, enable_results, rows, "FAILED",
+            requested_concurrency, worker_count, platform_concurrency_limit,
         )
         return _fit_ap_optical_result(
             success=False,
@@ -1617,6 +1622,7 @@ def collect_h3c_fit_ap_optical(
     _persist_fit_ap_raw_capture(
         raw_capture_store, site_name, diagnostic_task_id, diagnostic_session_id, ac_device,
         collect_run_uuid, enable_results, rows, "SUCCESS" if status == "success" else "PARTIAL" if status == "partial_success" else "FAILED",
+        requested_concurrency, worker_count, platform_concurrency_limit,
     )
     fact_repository.update_collect_run_status(collect_run_uuid, status, error_message=error_message)
     if status == "success":
@@ -2946,11 +2952,54 @@ def _persist_fit_ap_raw_capture(
     enable_results: list[CommandResult],
     rows: list[dict[str, object | None]],
     status: str,
+    requested_concurrency: int = 0,
+    effective_concurrency: int = 0,
+    platform_concurrency_limit: int = 0,
 ) -> None:
-    command_results: list[object] = list(enable_results)
+    if not store.settings()["enabled"]:
+        return
+    command_results: list[object] = [
+        {
+            "result": result,
+            "site_id": site_name,
+            "session_id": session_id,
+            "execution_id": f"{collect_run_uuid}:ac",
+            "scope": "ac",
+            "collector_device_uuid": str(getattr(ac_device, "device_uuid", "") or ""),
+        }
+        for result in enable_results
+    ]
     parsed_summary: list[Mapping[str, object]] = []
-    for row in rows:
-        command_results.extend(row.pop("_diagnostic_command_results", []) or [])
+    expected_ap_commands: list[dict[str, object]] = []
+    for row_index, row in enumerate(rows, start=1):
+        identity = {
+            key: row.get(key)
+            for key in ("ap_uuid", "ap_name", "ap_mac", "ap_ip")
+            if row.get(key)
+        }
+        target_key = str(row.get("ap_uuid") or row.get("ap_mac") or row.get("ap_ip") or row.get("ap_name") or row_index)
+        execution_id = f"{collect_run_uuid}:ap:{target_key}"
+        expected_ap_commands.append({
+            "execution_id": execution_id,
+            "ap_identity": identity,
+            "expected_commands": [
+                "display lldp neighbor-information list",
+                "display transceiver diagnosis interface",
+            ],
+        })
+        for attempt, result in enumerate(row.get("_diagnostic_command_results", []) or [], start=1):
+            command_results.append({
+                "result": result,
+                "site_id": site_name,
+                "session_id": session_id,
+                "execution_id": execution_id,
+                "execution_index": row_index,
+                "attempt": attempt,
+                "retry": attempt > 1,
+                "scope": "fit_ap",
+                "collector_device_uuid": str(getattr(ac_device, "device_uuid", "") or ""),
+                "ap_identity": identity,
+            })
         parsed_summary.append({
             key: row.get(key)
             for key in (
@@ -2974,6 +3023,10 @@ def _persist_fit_ap_raw_capture(
                 "module": "FIT_AP_OPTICAL",
                 "parser_id": "h3c.fit_ap_optical",
                 "parser_version": "h3c_ac_collect_service:v1",
+                "requested_concurrency": requested_concurrency,
+                "effective_concurrency": effective_concurrency,
+                "platform_concurrency_limit": platform_concurrency_limit,
+                "expected_ap_commands": expected_ap_commands,
             },
         )
     except Exception as exc:

@@ -46,6 +46,7 @@ from netconsole.models.api.ac_management import (
     AcExternalTerminalRequestDTO,
     AcRefreshRequestDTO,
     AcWebTaskDTO,
+    AcWebTaskStatusRequestDTO,
 )
 from netconsole.application.ac.web_application_service import AcWebActionError, AcWebApplicationService
 from netconsole.services.ac.query_service import AcManagementQueryService
@@ -702,6 +703,18 @@ def trackside_business_local_rebuild(request: Request, payload: AcLocalRebuildRe
 def web_task(request: Request, task_id: str) -> AcWebTaskDTO:
     try:
         return _web_service(request).get_task(_web_site_id(request), task_id)
+    except AcWebActionError as exc:
+        _raise_web_error(exc)
+
+
+@router.post(
+    "/web-tasks/status",
+    response_model=list[AcWebTaskDTO],
+    dependencies=[Depends(require_feature("capability.ac.refresh"))],
+)
+def web_task_status(request: Request, payload: AcWebTaskStatusRequestDTO) -> list[AcWebTaskDTO]:
+    try:
+        return _web_service(request).get_tasks(_web_site_id(request), payload.task_ids)
     except AcWebActionError as exc:
         _raise_web_error(exc)
 

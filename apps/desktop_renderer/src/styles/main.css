@@ -166,6 +166,8 @@ body { overflow: hidden; color: var(--nc-text-primary); background: var(--nc-bg-
 .app-main .el-table { width: 100%; }
 .frontend-build-warning { flex: 0 0 auto; margin-bottom: 12px; }
 .sidebar-overlay { position: fixed; z-index: 19; inset: 0; background: var(--nc-overlay); }
+.el-drawer.nc-shell-safe-drawer.rtl { top: var(--nc-shell-header-height); bottom: 0; height: calc(100% - var(--nc-shell-header-height)); }
+.el-drawer.nc-shell-safe-drawer.mr-monitor-drawer.is-fullscreen { top: 0; height: 100%; }
 
 .el-menu--popup {
   --el-menu-active-color: var(--nc-text-active);

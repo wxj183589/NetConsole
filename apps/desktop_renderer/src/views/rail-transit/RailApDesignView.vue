@@ -717,6 +717,8 @@ async function applyWorkbook(): Promise<void> {
       max_spacing_m: existingRules?.max_spacing_m,
       ...imported.rules,
       variants: imported.rules.variants || existingRules?.variants || [],
+      trackside_ap_business_allocations:
+        imported.rules.trackside_ap_business_allocations || existingRules?.trackside_ap_business_allocations,
     },
   })
   validation.value = workbook.value.issues

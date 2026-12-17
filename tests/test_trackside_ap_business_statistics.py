@@ -2,10 +2,31 @@ from __future__ import annotations
 
 from netconsole.services.trackside_ap_business import (
     TRACKSIDE_AP_UNIDENTIFIED_REASON_CODES,
+    _station_consistency_projection,
     build_trackside_ap_business_statistics,
     classify_trackside_ap_port_reason,
     classify_trackside_ap_port_rows,
 )
+
+
+def test_pvid_station_projection_never_overrides_physical_station_identity() -> None:
+    result = _station_consistency_projection(
+        "station:physical",
+        "",
+        "station:pvid",
+    )
+
+    assert result["effective_station_id"] == "station:physical"
+    assert result["station_consistency_status"] == "partial"
+    assert result["station_consistency_reason"] == "PVID_PLAN_STATION_MISMATCH"
+
+
+def test_pvid_only_station_projection_is_not_business_station_identity() -> None:
+    result = _station_consistency_projection("", "", "station:pvid")
+
+    assert result["effective_station_id"] == ""
+    assert result["station_consistency_status"] == "unresolved"
+    assert result["station_consistency_reason"] == "PVID_STATION_ID_NOT_AUTHORITATIVE"
 
 
 def _port(**overrides: object) -> dict[str, object | None]:

@@ -868,6 +868,8 @@ def effective_pvid_plan(
     pvid: object,
     active_plan: dict | None,
 ) -> dict[str, object]:
+    # planning_station_id is a PVID/VLAN projection for diagnostics only; it
+    # is not the formal AP design or physical switch station authority.
     del ap_name, station_name
     if not isinstance(active_plan, dict):
         return {"pvid_plan_status": "unresolved"}
@@ -932,9 +934,9 @@ def _station_consistency_projection(
             "switch_station_id": switch_id,
             "ap_station_id": ap_id,
             "planning_station_id": planning_id,
-            "effective_station_id": "",
-            "station_consistency_status": "conflict",
-            "station_consistency_reason": "PLANNING_STATION_CONFLICT",
+            "effective_station_id": effective_id,
+            "station_consistency_status": "partial",
+            "station_consistency_reason": "PVID_PLAN_STATION_MISMATCH",
         }
     if effective_id:
         return {
@@ -949,9 +951,11 @@ def _station_consistency_projection(
         "switch_station_id": "",
         "ap_station_id": "",
         "planning_station_id": planning_id,
-        "effective_station_id": planning_id,
-        "station_consistency_status": "planning_only" if planning_id else "unresolved",
-        "station_consistency_reason": "ONLY_PLANNING_STATION_ID" if planning_id else "STATION_ID_MISSING",
+        "effective_station_id": "",
+        "station_consistency_status": "unresolved",
+        "station_consistency_reason": (
+            "PVID_STATION_ID_NOT_AUTHORITATIVE" if planning_id else "STATION_ID_MISSING"
+        ),
     }
 
 

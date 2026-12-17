@@ -3,10 +3,10 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from netconsole.backend.api.site_storage_router import _desktop
 from netconsole.services.raw_capture import RawCaptureError, RawCaptureStore
-from netconsole.services.site_manager import SiteManager
 
 
 class RawCaptureClearRequest(BaseModel):
@@ -24,9 +24,10 @@ router = APIRouter(
 
 def _site_name(request: Request) -> str:
     query = getattr(request.app.state, "trackside_ap_business_query_service", None)
+    if query is None:
+        raise HTTPException(status_code=503, detail="轨旁 AP 查询服务未接线")
     try:
-        candidate = query.current_site_id() if query is not None else SiteManager(request.app.state.paths).get_current_site()
-        return SiteManager(request.app.state.paths).validate_site_name(candidate)
+        return query.current_site_id()
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail="当前局点无效") from exc
 
@@ -53,10 +54,18 @@ def raw_capture_usage(request: Request) -> dict[str, object]:
 def download_raw_capture(request: Request, capture_id: str) -> FileResponse:
     site = _site_name(request)
     store = _store(request)
-    if not any(str(item.get("capture_id") or "") == capture_id for item in store.list(site)):
+    try:
+        path, lease_id = store.begin_download(site, capture_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except FileNotFoundError:
         raise HTTPException(status_code=404, detail="原始采集批次不存在")
-    path = store.root(site) / f"{capture_id}.zip"
-    return FileResponse(path, media_type="application/zip", filename=f"netconsole-raw-capture-{capture_id}.zip")
+    return FileResponse(
+        path,
+        media_type="application/zip",
+        filename=f"netconsole-raw-capture-{capture_id}.zip",
+        background=BackgroundTask(store.end_download, site, capture_id, lease_id),
+    )
 
 
 @router.delete("/{capture_id}")
@@ -66,6 +75,8 @@ def delete_raw_capture(request: Request, capture_id: str) -> dict[str, object]:
         deleted = _store(request).delete(site, capture_id)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RawCaptureError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not deleted:
         raise HTTPException(status_code=404, detail="原始采集批次不存在")
     return {"deleted": 1, "capture_id": capture_id, "usage": _store(request).usage(site)}

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -65,6 +65,7 @@ _BASE_DATA_MISSING_REASON = (
     "在线 AP 尚未匹配轨旁 AP 基础资料；基础资料仅作补充，不影响业务生成。"
 )
 TRACKSIDE_AP_MAINTENANCE_SCOPE_METADATA_KEY = "trackside_ap_maintenance_scope"
+TRACKSIDE_AP_BUSINESS_ALLOCATIONS_RULE_KEY = "trackside_ap_business_allocations"
 _SCOPE_OVERRIDE_LEVELS = ("station", "device", "port", "ap")
 
 
@@ -774,7 +775,9 @@ class EffectiveTracksideApScope:
             planning_missing = plan is None
             planned = max(int((plan or {}).get("ap_count") or 0), 0)
             observed_online = online_by_station.get(station_id, 0)
-            actual = min(observed_online, planned)
+            # Keep actual business-bound online APs intact; planning coverage
+            # is represented separately by offline_count and the anomaly flag.
+            actual = observed_online
             station_name = self.station_names.get(station_id, "")
             optical_problem_count = int(
                 optical_counts.get(station_id)
@@ -878,7 +881,7 @@ class EffectiveTracksideApScope:
             + self.fit_ap_station_master_missing_count
             + self.fit_ap_switch_data_incomplete_count
         )
-        online_total = min(matched_online_total, planned_total)
+        online_total = matched_online_total
         optical_problem_total = sum(
             int(row.get("optical_problem_count") or 0) for row in station_rows
         )
@@ -1046,7 +1049,8 @@ def _published_plan_rows_from_points(
         for project in design_repository.list_projects()
     }
     grouped: dict[tuple[str, str], dict[str, object | None]] = {}
-    for point in published_points:
+    points = list(published_points)
+    for point in points:
         project_id = str(point.project_id or "").strip()
         station_id = str(point.owner_station_uid or "").strip()
         if not station_id:
@@ -1073,7 +1077,110 @@ def _published_plan_rows_from_points(
             row["ap_count"] = int(row.get("ap_count") or 0) + max(int(quantity or 0), 0)
         except (TypeError, ValueError):
             row["ap_count"] = int(row.get("ap_count") or 0) + 1
-    return list(grouped.values())
+    rows = list(grouped.values())
+    _apply_published_business_allocations(database, points, rows)
+    return rows
+
+
+def _apply_published_business_allocations(
+    database: Database,
+    published_points: Iterable[PublishedDesignPoint],
+    rows: list[dict[str, object | None]],
+) -> None:
+    """Apply explicit station-level business overlays without moving design points.
+
+    A published engineering point can remain ownerless when its physical interval
+    is known but its operational station split is only confirmed at quantity
+    level.  The overlay lives in the existing version ``rules`` JSON and is
+    intentionally separate from point ownership and AP associations.
+    """
+
+    if not hasattr(database, "connect_readonly"):
+        return
+    version_ids = {
+        str(point.version_id or "").strip()
+        for point in published_points
+        if str(point.version_id or "").strip()
+    }
+    if not version_ids:
+        return
+    placeholders = ",".join("?" for _ in version_ids)
+    allocations: list[dict[str, object]] = []
+    with database.connect_readonly() as connection:
+        for row in connection.execute(
+            f"SELECT id, data_json FROM rail_ap_design_version WHERE id IN ({placeholders})",
+            tuple(sorted(version_ids)),
+        ):
+            try:
+                version_data = json.loads(row["data_json"] or "{}")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            rules = version_data.get("rules")
+            raw_allocations = rules.get(TRACKSIDE_AP_BUSINESS_ALLOCATIONS_RULE_KEY) if isinstance(rules, dict) else None
+            if not isinstance(raw_allocations, list):
+                continue
+            for raw in raw_allocations:
+                if not isinstance(raw, dict):
+                    continue
+                source_station_uid = str(raw.get("from_station_uid") or "").strip()
+                target_station_uid = str(raw.get("to_station_uid") or "").strip()
+                try:
+                    quantity = int(raw.get("quantity") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not target_station_uid or quantity <= 0:
+                    continue
+                allocations.append(
+                    {
+                        "id": str(raw.get("id") or "").strip(),
+                        "from_station_uid": source_station_uid,
+                        "to_station_uid": target_station_uid,
+                        "quantity": quantity,
+                    }
+                )
+    seen: set[tuple[str, str, str, int]] = set()
+    rows_by_station: dict[str, list[dict[str, object | None]]] = defaultdict(list)
+    for row in rows:
+        rows_by_station[str(row.get("station_id") or "").strip()].append(row)
+    raw_totals: Counter[str] = Counter()
+    for point in published_points:
+        station_uid = str(point.owner_station_uid or "").strip()
+        try:
+            quantity = int(point.point.get("quantity", 1) or 0)
+        except (TypeError, ValueError):
+            quantity = 1
+        raw_totals[station_uid] += max(quantity, 0)
+    unassigned_available = raw_totals.get("", 0)
+    for allocation in allocations:
+        allocation_key = (
+            str(allocation.get("id") or ""),
+            str(allocation.get("from_station_uid") or ""),
+            str(allocation.get("to_station_uid") or ""),
+            int(allocation.get("quantity") or 0),
+        )
+        if allocation_key in seen:
+            continue
+        seen.add(allocation_key)
+        source_station_uid = str(allocation["from_station_uid"])
+        target_station_uid = str(allocation["to_station_uid"])
+        quantity = int(allocation["quantity"])
+        source_rows = rows_by_station.get(source_station_uid, [])
+        target_rows = rows_by_station.get(target_station_uid, [])
+        if len(target_rows) != 1 or (source_station_uid and len(source_rows) != 1):
+            continue
+        if source_station_uid:
+            if raw_totals[source_station_uid] < quantity:
+                continue
+        elif unassigned_available < quantity:
+            continue
+        if source_station_uid:
+            source_rows[0]["ap_count"] = max(
+                int(source_rows[0].get("ap_count") or 0) - quantity,
+                0,
+            )
+        else:
+            unassigned_available -= quantity
+        target_rows[0]["ap_count"] = int(target_rows[0].get("ap_count") or 0) + quantity
 
 
 def _published_formal_reference_rows(
@@ -1338,8 +1445,6 @@ def resolve_effective_trackside_ap_scope(
             aliases,
         )
         binding_source = "base_data"
-        if context.formal_association_only and not reference_id and reason == _BASE_DATA_MISSING_REASON:
-            reason = "当前正式发布版本未建立该 FIT-AP 的人工确认关联。"
         override_mode, override_reason = _scope_override_decision(
             resource,
             {},
@@ -1488,6 +1593,8 @@ def resolve_effective_trackside_ap_scope(
             str(resource.get("updated_at") or resource.get("collected_at") or ""),
         )
         if not reference_id:
+            if context.formal_association_only and reason == _BASE_DATA_MISSING_REASON:
+                reason = "当前正式发布版本未建立该 FIT-AP 的人工确认关联。"
             if online:
                 item_id = str(
                     resource.get("ap_uuid")
@@ -1869,7 +1976,10 @@ def _build_station_index(
             }
         )
         station_names[station_id] = name
-        station_sort_orders[station_id] = _integer(metadata.get("sort_order"), 2**31 - 1)
+        station_sort_orders[station_id] = _integer(
+            metadata.get("sort_order") or metadata.get("source_order"),
+            2**31 - 1,
+        )
         station_node_uids[node_uid] = station_id
         for value in (
             name,
@@ -1892,7 +2002,23 @@ def _build_station_index(
             )
             if raw_station_id and raw_station_id != station_id:
                 station_node_uids[raw_station_id] = station_id
-    canonical_plans = canonicalize_trackside_ap_plan_rows(plans, station_projections)
+    canonical_plans = canonicalize_trackside_ap_plan_rows(
+        [
+            {
+                **plan,
+                "station_id": (
+                    _resolve_plan_station_id(
+                        plan,
+                        station_aliases,
+                        station_node_uids,
+                    )[0]
+                    or plan.get("station_id")
+                ),
+            }
+            for plan in plans
+        ],
+        station_projections,
+    )
     for plan in canonical_plans:
         raw_station_id = str(plan.get("station_id") or "").strip()
         station_id = station_node_uids.get(raw_station_id, raw_station_id)
@@ -1900,6 +2026,8 @@ def _build_station_index(
             display_order = plan.get("display_order")
             if display_order in (None, ""):
                 display_order = plan.get("sequence_no")
+            if plan.get("planning_order") in (None, ""):
+                display_order = station_sort_orders.get(station_id, display_order)
             station_sort_orders[station_id] = _integer(
                 display_order,
                 station_sort_orders.get(station_id, 2**31 - 1),

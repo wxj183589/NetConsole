@@ -1,4 +1,4 @@
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 
 import {
@@ -9,7 +9,7 @@ import {
   listAcAps,
   listAcConfigSnapshots,
 } from '../api/acManagement'
-import { cancelAcWebTask, deleteAcFitAps, getAcWebTask, importAcFitApMetadata, recoverAcWebTasks, saveAcFitApMetadata, startAcFitApVerbose, startAcResourceRefresh } from '../api/acWebParity'
+import { cancelAcWebTask, deleteAcFitAps, getAcWebTask, getAcWebTasks, importAcFitApMetadata, recoverAcWebTasks, saveAcFitApMetadata, startAcFitApVerbose, startAcResourceRefresh } from '../api/acWebParity'
 import type {
   AcAp,
   AcApDetail,
@@ -26,7 +26,8 @@ import { activeSiteContext } from './siteContext'
 const ACTIVE_TASK_KEY = 'netconsole.ac.active-task'
 const ACTIVE_TASKS_KEY = 'netconsole.ac.active-tasks'
 const ACTIVE_ACTION_TASK_KEY = 'netconsole.ac.active-action-task'
-const TERMINAL_TASKS = new Set(['COMPLETED', 'FAILED', 'CANCELLED'])
+const ACTIVE_ACTION_TASK_SITE_KEY = 'netconsole.ac.active-action-task-site'
+const TERMINAL_TASKS = new Set(['COMPLETED', 'FAILED', 'CANCELLED', 'ABORTED', 'STOPPED'])
 const REFRESH_ACTIONS = new Set(['ac_info_refresh', 'ac_fit_ap_resources_refresh', 'ac_fit_ap_detail_refresh', 'ac_fit_ap_verbose_all_refresh', 'ac_fit_ap_verbose_selected_refresh', 'ac_fit_ap_optical_refresh', 'ac_fit_ap_delete_many', 'fit_ap_metadata_import', 'fit_ap_metadata_save'])
 type RefreshDomain = 'summary' | 'aps' | 'detail' | 'snapshots' | 'config'
 const emptyFilterOptions = (): AcApFilterOptions => ({ stations: [], sections: [], models: [], switches: [] })
@@ -52,13 +53,14 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   const error = computed(() => [operationError.value, ...Object.values(refreshErrors)].filter(Boolean).join(' '))
   const refreshTasks = reactive<Record<string, AcWebTask>>({})
   const refreshTaskKeys = reactive<Record<string, string>>({})
+  const refreshTaskSites = reactive<Record<string, string>>({})
   const refreshTaskOrder = ref<string[]>([])
   const actionTask = ref<AcWebTask | null>(null)
   const refreshStartingByKey = reactive<Record<string, boolean>>({})
   const refreshTask = computed(() => {
     for (const taskId of [...refreshTaskOrder.value].reverse()) {
       const task = refreshTasks[taskId]
-      if (task) return task
+      if (task && (!refreshTaskSites[taskId] || refreshTaskSites[taskId] === currentSiteId())) return task
     }
     return null
   })
@@ -119,6 +121,11 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   let snapshotTimer: number | null = null
   let taskTimer: number | null = null
   let actionTaskTimer: number | null = null
+  let taskPollInFlight = false
+  let siteGeneration = 0
+  let persistedActiveTaskSnapshot = ''
+  let actionTaskSiteId = ''
+  let actionTaskGeneration = 0
 
   const activeAc = computed(() => filters.ac_id
     ? summary.value?.acs.find((item) => item.id === filters.ac_id)
@@ -129,19 +136,30 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     return `${siteId}|${String(acId || '').trim()}|${String(action || '').trim()}|${String(target || '').trim()}`
   }
 
+  function currentSiteId(): string {
+    return String(activeSiteContext.value?.siteId || summary.value?.site_id || '').trim()
+  }
+
   function taskKey(task: AcWebTask, target = ''): string {
     return operationKey(task.action, task.target_id || '', target)
   }
 
-  function activeTaskIds(): string[] {
+  function allActiveTaskIds(): string[] {
     return refreshTaskOrder.value.filter((taskId) => {
       const task = refreshTasks[taskId]
       return !!task && !TERMINAL_TASKS.has(task.status)
     })
   }
 
+  function activeTaskIds(): string[] {
+    return allActiveTaskIds().filter((taskId) => !refreshTaskSites[taskId] || refreshTaskSites[taskId] === currentSiteId())
+  }
+
   function persistActiveTaskIds(): void {
-    const active = activeTaskIds()
+    const active = allActiveTaskIds()
+    const snapshot = JSON.stringify([...active].sort())
+    if (snapshot === persistedActiveTaskSnapshot) return
+    persistedActiveTaskSnapshot = snapshot
     if (active.length) {
       window.localStorage?.setItem(ACTIVE_TASK_KEY, active[active.length - 1])
       window.localStorage?.setItem(ACTIVE_TASKS_KEY, JSON.stringify(active))
@@ -151,9 +169,10 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     }
   }
 
-  function rememberRefreshTask(task: AcWebTask, target = ''): void {
+  function rememberRefreshTask(task: AcWebTask, target = '', siteId = currentSiteId()): void {
     refreshTasks[task.task_id] = task
     refreshTaskKeys[task.task_id] = taskKey(task, target)
+    refreshTaskSites[task.task_id] = siteId
     refreshTaskOrder.value = [...refreshTaskOrder.value.filter((id) => id !== task.task_id), task.task_id]
     persistActiveTaskIds()
   }
@@ -161,6 +180,7 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   function taskMatches(taskId: string, action: string, acId: string, target = ''): boolean {
     const task = refreshTasks[taskId]
     if (!task || task.action !== action || String(task.target_id || '') !== String(acId || '')) return false
+    if (refreshTaskSites[taskId] && refreshTaskSites[taskId] !== currentSiteId()) return false
     if (!target) return true
     const key = refreshTaskKeys[taskId] || ''
     // A recovered task may not retain the AP target in localStorage. Keep the
@@ -455,11 +475,15 @@ export const useAcManagementStore = defineStore('ac-management', () => {
   }
 
   async function recoverRefreshTask(): Promise<void> {
+    const generation = siteGeneration
+    const siteId = currentSiteId()
     const saved = window.localStorage?.getItem(ACTIVE_TASK_KEY)
     const savedTasks = window.localStorage?.getItem(ACTIVE_TASKS_KEY)
     const savedAction = window.localStorage?.getItem(ACTIVE_ACTION_TASK_KEY)
+    const savedActionSite = window.localStorage?.getItem(ACTIVE_ACTION_TASK_SITE_KEY)
     try {
       const tasks = await recoverAcWebTasks()
+      if (generation !== siteGeneration || siteId !== currentSiteId()) return
       const savedIds = (() => {
         try {
           const parsed = JSON.parse(savedTasks || '[]')
@@ -472,47 +496,96 @@ export const useAcManagementStore = defineStore('ac-management', () => {
       const ordered = [...savedIds, saved || '', ...recovered.map((item) => item.task_id)]
       for (const taskId of [...new Set(ordered)].filter(Boolean)) {
         const task = recovered.find((item) => item.task_id === taskId)
-        if (task) rememberRefreshTask(task)
+        if (task) rememberRefreshTask(task, '', siteId)
       }
-      if (activeTaskIds().length) scheduleTask()
-      actionTask.value = tasks.find((item) => item.task_id === savedAction)
+      if (polling && activeTaskIds().length) scheduleTask()
+      actionTask.value = savedAction && (!savedActionSite || savedActionSite === siteId)
+        ? tasks.find((item) => item.task_id === savedAction) || null
+        : null
+      actionTaskSiteId = siteId
+      actionTaskGeneration = generation
+      actionTask.value = actionTask.value
         || tasks.find((item) => item.action === 'ac_command_action_execute'
           && !TERMINAL_TASKS.has(item.status)
           && (!filters.ac_id || item.target_id === filters.ac_id))
         || null
-      if (actionTask.value && !TERMINAL_TASKS.has(actionTask.value.status)) scheduleActionTask()
+      if (polling && actionTask.value && !TERMINAL_TASKS.has(actionTask.value.status)) scheduleActionTask()
     } catch {
-      if (saved) await pollTask(saved)
-      if (savedAction) await pollActionTask(savedAction)
+      if (generation !== siteGeneration || siteId !== currentSiteId()) return
+      if (saved) {
+        const [task] = await getAcWebTasks([saved])
+        if (generation !== siteGeneration || siteId !== currentSiteId()) return
+        if (task) rememberRefreshTask(task, '', siteId)
+      }
+      if (savedAction && (!savedActionSite || savedActionSite === siteId)) await pollActionTask(savedAction, generation, siteId)
     }
   }
 
   async function trackActionTask(taskId: string): Promise<void> {
-    actionTask.value = await getAcWebTask(taskId)
+    const generation = siteGeneration
+    const siteId = currentSiteId()
+    let nextTask: AcWebTask
+    try {
+      nextTask = await getAcWebTask(taskId)
+    } catch (cause) {
+      if (generation === siteGeneration && siteId === currentSiteId()) {
+        operationError.value = cause instanceof Error ? cause.message : 'AC 动作任务读取失败'
+      }
+      return
+    }
+    if (generation !== siteGeneration || siteId !== currentSiteId()) return
+    actionTask.value = nextTask
+    actionTaskSiteId = siteId
+    actionTaskGeneration = generation
     window.localStorage?.setItem(ACTIVE_ACTION_TASK_KEY, taskId)
+    window.localStorage?.setItem(ACTIVE_ACTION_TASK_SITE_KEY, siteId)
     scheduleActionTask()
   }
 
-  async function pollActionTask(taskId: string): Promise<void> {
+  async function pollActionTask(taskId: string, generation = actionTaskGeneration, siteId = actionTaskSiteId): Promise<void> {
     try {
-      actionTask.value = await getAcWebTask(taskId)
-      if (TERMINAL_TASKS.has(actionTask.value.status)) window.localStorage?.removeItem(ACTIVE_ACTION_TASK_KEY)
-      else scheduleActionTask()
+      const nextTask = await getAcWebTask(taskId)
+      if (generation !== siteGeneration || siteId !== currentSiteId() || (actionTaskSiteId && actionTaskSiteId !== siteId)) return
+      actionTask.value = nextTask
+      if (TERMINAL_TASKS.has(nextTask.status)) {
+        window.localStorage?.removeItem(ACTIVE_ACTION_TASK_KEY)
+        window.localStorage?.removeItem(ACTIVE_ACTION_TASK_SITE_KEY)
+      }
+      else if (polling) scheduleActionTask()
     } catch (cause) {
-      operationError.value = cause instanceof Error ? cause.message : 'AC 动作任务读取失败'
+      if (generation === siteGeneration && siteId === currentSiteId() && (!actionTaskSiteId || actionTaskSiteId === siteId)) {
+        operationError.value = cause instanceof Error ? cause.message : 'AC 动作任务读取失败'
+      }
     }
   }
 
-  async function pollTask(taskId: string): Promise<void> {
-    try {
-      const previous = refreshTasks[taskId]
-      const next = await getAcWebTask(taskId)
-      rememberRefreshTask(next, previous ? refreshTaskTarget(taskId) : '')
-      if (TERMINAL_TASKS.has(next.status)) await manualRefresh()
-    } catch (cause) {
-      operationError.value = cause instanceof Error ? cause.message : 'AC / FIT-AP 更新任务读取失败'
-    } finally {
+  async function pollTasks(): Promise<void> {
+    if (taskPollInFlight) return
+    const generation = siteGeneration
+    const siteId = currentSiteId()
+    const taskIds = activeTaskIds()
+    if (!taskIds.length) {
       scheduleTask()
+      return
+    }
+    taskPollInFlight = true
+    try {
+      const nextTasks = await getAcWebTasks(taskIds)
+      if (generation !== siteGeneration || siteId !== currentSiteId()) return
+      let terminal = false
+      for (const next of nextTasks) {
+        const previous = refreshTasks[next.task_id]
+        rememberRefreshTask(next, previous ? refreshTaskTarget(next.task_id) : '', siteId)
+        terminal ||= TERMINAL_TASKS.has(next.status)
+      }
+      if (terminal) await manualRefresh()
+    } catch (cause) {
+      if (generation === siteGeneration && siteId === currentSiteId()) {
+        operationError.value = cause instanceof Error ? cause.message : 'AC / FIT-AP 更新任务读取失败'
+      }
+    } finally {
+      taskPollInFlight = false
+      if (polling && activeTaskIds().length) scheduleTask()
     }
   }
 
@@ -526,7 +599,7 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     if (taskTimer !== null) window.clearTimeout(taskTimer)
     taskTimer = window.setTimeout(() => {
       taskTimer = null
-      for (const taskId of activeTaskIds()) void pollTask(taskId)
+      void pollTasks()
     }, 1000)
   }
 
@@ -562,6 +635,25 @@ export const useAcManagementStore = defineStore('ac-management', () => {
     }
     void refreshAps(true)
   }
+
+  watch(() => activeSiteContext.value?.siteId, (next, previous) => {
+    if (next === previous) return
+    siteGeneration++
+    if (taskTimer !== null) window.clearTimeout(taskTimer)
+    taskTimer = null
+    if (actionTaskTimer !== null) window.clearTimeout(actionTaskTimer)
+    actionTaskTimer = null
+    if (actionTask.value && actionTaskSiteId && actionTaskSiteId !== String(next || '').trim()) {
+      actionTask.value = null
+      actionTaskSiteId = ''
+      actionTaskGeneration = siteGeneration
+    }
+    persistActiveTaskIds()
+    if (polling) {
+      void recoverRefreshTask()
+      scheduleTask()
+    }
+  })
 
   function applyFilters(): void {
     filters.page = 1

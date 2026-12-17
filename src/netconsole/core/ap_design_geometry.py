@@ -50,6 +50,18 @@ def station_center(station: dict, side: str):
     return station.get("shared_center_m") if value is None else value
 
 
+def requires_mainline_geometry(station: dict) -> bool:
+    """Require a center only for nodes that participate in mainline geometry."""
+    node_type = str(station.get("node_type") or station.get("station_type") or "station").strip().casefold()
+    if node_type in {"depot", "parking_lot", "parking_yard", "yard"}:
+        return False
+    if station.get("participates_in_direction") is False:
+        return False
+    if station.get("business_only") is True or station.get("mainline_geometry_required") is False:
+        return False
+    return True
+
+
 def station_bounds(station: dict, side: str, center: float, length: float):
     """Return documented platform edges on the continuous axis, if supplied."""
     platform = _numeric(station.get("platform_length_m"))
@@ -267,6 +279,8 @@ def engineering_publication_issue(data):
         for field, column in (("curves", "radius_m"), ("environments", "environment")):
             _ranges(axis, line.get(field, []), "工程区段", column)
         for station in data.get("stations", []):
+            if station_center(station, side) is None and not requires_mainline_geometry(station):
+                continue
             axis.coordinate(station_center(station, side), station.get(f"{side}_segment"), "站台中心")
         for row in line.get("ownership_boundaries", []):
             axis.coordinate(row.get("mileage_m"), row.get("segment"), "归属分界")

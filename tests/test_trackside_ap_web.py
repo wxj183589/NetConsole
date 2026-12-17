@@ -3350,7 +3350,7 @@ def test_trackside_ap_online_status_ignores_reference_count_and_flags_excess(
     assert by_name["站点A"].actual_online_count == 1
     assert by_name["站点A"].offline_count == 4
     assert by_name["站点A"].online_rate == 20.0
-    assert by_name["站点B"].actual_online_count == 1
+    assert by_name["站点B"].actual_online_count == 2
     assert by_name["站点B"].offline_count == 0
     assert by_name["站点B"].online_rate is None
     assert by_name["站点B"].count_anomaly is True
@@ -3360,7 +3360,7 @@ def test_trackside_ap_online_status_ignores_reference_count_and_flags_excess(
         == "实际上线 AP 数量超过当前规划数量，请检查规划资料或 AP 归属关系。"
     )
     assert by_name["站点C"].planned_ap_count == 0
-    assert by_name["站点C"].actual_online_count == 0
+    assert by_name["站点C"].actual_online_count == 1
     assert by_name["站点C"].offline_count == 0
     assert by_name["站点C"].online_rate is None
     assert by_name["站点C"].count_anomaly is True

@@ -434,6 +434,10 @@ class AcWebTaskDTO(ApiModel):
     result_summary: dict[str, object] = Field(default_factory=dict)
 
 
+class AcWebTaskStatusRequestDTO(ApiModel):
+    task_ids: list[str] = Field(default_factory=list, max_length=200)
+
+
 class AcActionPlanDTO(ApiModel):
     plan_id: str
     target_id: str

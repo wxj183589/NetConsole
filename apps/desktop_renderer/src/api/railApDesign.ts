@@ -16,6 +16,16 @@ export interface RailDesignRuleVariant extends RailDesignSpacing {
   radius_max_m?: number
 }
 
+export interface RailDesignBusinessAllocation {
+  id?: string
+  from_station_uid: string
+  to_station_uid: string
+  quantity: number
+  source?: string
+  basis?: string
+  source_group?: string
+}
+
 export interface RailDesignWorkbookIdentity {
   filename?: string
   sha256?: string
@@ -30,6 +40,7 @@ export interface RailDesignWorkbookIdentity {
 export interface RailDesignRules extends Partial<RailDesignSpacing> {
   end_clearance_m?: number
   variants?: RailDesignRuleVariant[]
+  trackside_ap_business_allocations?: RailDesignBusinessAllocation[]
   line_name?: string
   phase?: string
   source_workbook_identity?: RailDesignWorkbookIdentity

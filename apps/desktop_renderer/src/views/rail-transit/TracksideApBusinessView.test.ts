@@ -1937,7 +1937,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     ])
     expect(table.text()).toContain('-19.10 dBm')
     expect(table.text()).toContain('-20.00 dBm')
-    expect(table.text()).toContain('2026-12-09T00:02:03Z')
+    expect(table.text()).toContain('2026-12-09 08:02:03')
     expect(table.text()).toContain('已过期')
     wrapper.unmount()
   })

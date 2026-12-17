@@ -462,6 +462,10 @@ class RailInfrastructureRepository:
                     f"SELECT device_uuid,station_id,station FROM {device_engineering_read_source(conn)}"
                 )
             }
+            station_rows_by_id: dict[str, set[tuple[str, str]]] = defaultdict(set)
+            for values in station_rows.values():
+                for station_id, station_name in values:
+                    station_rows_by_id[station_id].add((station_id, station_name))
             links: dict[str, list[tuple[str, str]]] = defaultdict(list)
             for row in conn.execute(
                 "SELECT l.device_uuid,n.node_uid,"
@@ -486,6 +490,13 @@ class RailInfrastructureRepository:
                     continue
                 node_uid, node_name = nodes[0]
                 stations = station_rows.get(node_uid, [])
+                legacy_station_id, legacy_station_name = legacy.get(device_uuid, ("", ""))
+                if not stations and legacy_station_id:
+                    # A migrated organization link may retain the canonical
+                    # node while the base-data payload has an old node UID.
+                    # An exact, unique stable station_id is safe evidence;
+                    # names remain display-only and never drive the match.
+                    stations = list(station_rows_by_id.get(legacy_station_id, ()))
                 if len(stations) != 1:
                     result[device_uuid] = StationDeviceAffiliation(
                         device_uuid=device_uuid,
@@ -500,7 +511,6 @@ class RailInfrastructureRepository:
                     )
                     continue
                 station_id, station_name = stations[0]
-                legacy_station_id, _legacy_station_name = legacy.get(device_uuid, ("", ""))
                 if legacy_station_id and legacy_station_id != station_id:
                     result[device_uuid] = StationDeviceAffiliation(
                         device_uuid=device_uuid,

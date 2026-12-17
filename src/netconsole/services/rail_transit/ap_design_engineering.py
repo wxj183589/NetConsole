@@ -3,7 +3,10 @@
 from collections import defaultdict
 from statistics import mean
 
-from netconsole.core.ap_design_geometry import SIDES, ChainageAxis, DesignInputError, _numeric, _ranges, align_geometry, interval_at, station_center
+from netconsole.core.ap_design_geometry import (
+    SIDES, ChainageAxis, DesignInputError, _numeric, _ranges, align_geometry, interval_at,
+    requires_mainline_geometry, station_center,
+)
 from netconsole.core.ap_design_workflow import engineering_workflow_error
 from netconsole.services.rail_transit.ap_design_calculation import Spacing, _spacing_at
 from netconsole.services.rail_transit.ap_design_quantity_summary import engineering_quantity_summary
@@ -194,8 +197,26 @@ def _observed_stabling_tracks(source_tracks, data, axes, points_by_line):
     return result
 
 
+def _geometry_input(data, side):
+    """Keep valid axis data while retaining diagnostics for omitted anchors."""
+    stations = []
+    missing = []
+    non_mainline = []
+    for station in data.get("stations", []):
+        if station_center(station, side) is None:
+            (missing if requires_mainline_geometry(station) else non_mainline).append(station)
+        else:
+            stations.append(station)
+    if not missing and not non_mainline:
+        return data, missing, non_mainline
+    # A missing station center is a reviewable omission; it must not erase the
+    # valid mainline axis or move the station's AP points to a made-up position.
+    return {**data, "stations": stations}, missing, non_mainline
+
+
 def _preview_geometry(data, side, scope):
     line = data[side]
+    geometry_data, missing_stations, non_mainline_stations = _geometry_input(data, side)
     source = data["rules"].get("source_workbook_identity") or {}
     corrections = [row for row in data.get("chainages", []) if row.get("side") == side]
     unresolved = [row for row in corrections if row.get("requires_review")]
@@ -210,14 +231,14 @@ def _preview_geometry(data, side, scope):
         axis = ChainageAxis.for_alignment({**data, "chainages": [
             row for row in data.get("chainages", []) if row not in omissions
         ]}, side)
-    axis, anchors, intervals = align_geometry(data, side, scope, axis=axis)
+    axis, anchors, intervals = align_geometry(geometry_data, side, scope, axis=axis)
     bindings = line.get("source_projection_chainage_segments") or {}
     numbered = {
         row.get("source_row"): (index, row)
         for index, row in enumerate((row for row in corrections if row not in omissions), 1)
         if row.get("source_row")
     }
-    return axis, anchors, intervals, omissions, bindings, numbered
+    return axis, anchors, intervals, omissions, bindings, numbered, missing_stations, non_mainline_stations
 
 
 def _project_chainage(point, axis, bindings, equations):
@@ -357,11 +378,23 @@ def engineering_preview(data, scope, point_interval_labels=None, *, actual_aps=(
         issues.append({"code": "ENGINEERING_WORKFLOW", "message": error})
     for side in SIDES:
         try:
-            axis, anchors, intervals, omissions, bindings, equations = _preview_geometry(data, side, scope)
+            axis, anchors, intervals, omissions, bindings, equations, missing_stations, non_mainline_stations = _preview_geometry(data, side, scope)
         except (DesignInputError, KeyError, TypeError) as error:
             issues.append({"side": side, "code": getattr(error, "code", "DESIGN_GEOMETRY"), "message": str(error)})
             continue
         axes_by_side[side] = axis
+        for station in missing_stations:
+            issues.append({
+                "side": side, "code": "STATION_CHAINAGE_MISSING", "severity": "error",
+                "station_id": station.get("id"),
+                "message": f'{station.get("name", "")}缺少必要工程里程，已保留有效主线几何；该正线节点仍需补齐工程资料',
+            })
+        for station in non_mainline_stations:
+            issues.append({
+                "side": side, "code": "STATION_GEOMETRY_NOT_REQUIRED", "severity": "warning",
+                "station_id": station.get("id"),
+                "message": f'{station.get("name", "")}为非正线业务节点，不参与主线几何锚定',
+            })
         for correction in omissions:
             issues.append({
                 "side": side, "code": "SOURCE_CHAINAGE_REVIEW", "severity": "warning",

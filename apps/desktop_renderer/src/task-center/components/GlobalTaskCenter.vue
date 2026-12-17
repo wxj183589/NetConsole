@@ -698,7 +698,7 @@ function terminalTitle(task: TaskItem, kind: 'success' | 'warning' | 'failure'):
       v-model="drawerVisible"
       append-to-body
       size="min(520px, 96vw)"
-      class="task-center-drawer"
+      class="task-center-drawer nc-shell-safe-drawer"
       data-testid="task-center-drawer"
     >
       <template #header>

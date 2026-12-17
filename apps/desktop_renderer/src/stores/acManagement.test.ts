@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
+import { nextTick } from 'vue'
 
 import { useAcManagementStore } from './acManagement'
+import { clearSiteContext, setActiveSiteContext } from './siteContext'
 import {
   getAcApDetail,
   getAcConfigDiff,
@@ -10,7 +12,7 @@ import {
   listAcAps,
   listAcConfigSnapshots,
 } from '../api/acManagement'
-import { deleteAcFitAps, getAcWebTask, importAcFitApMetadata, recoverAcWebTasks, saveAcFitApMetadata, startAcResourceRefresh } from '../api/acWebParity'
+import { deleteAcFitAps, getAcWebTask, getAcWebTasks, importAcFitApMetadata, recoverAcWebTasks, saveAcFitApMetadata, startAcResourceRefresh } from '../api/acWebParity'
 
 vi.mock('../api/acManagement', () => ({
   getAcApDetail: vi.fn(),
@@ -26,6 +28,7 @@ vi.mock('../api/acWebParity', () => ({
   importAcFitApMetadata: vi.fn(),
   saveAcFitApMetadata: vi.fn(),
   getAcWebTask: vi.fn(),
+  getAcWebTasks: vi.fn(),
   recoverAcWebTasks: vi.fn(),
   startAcResourceRefresh: vi.fn(),
 }))
@@ -33,6 +36,7 @@ vi.mock('../api/acWebParity', () => ({
 describe('AC Management polling store', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    clearSiteContext()
     vi.mocked(getAcSummary).mockReset().mockResolvedValue({
       site_id: 'demo', acs: [], ap_total: 0, online_aps: 0, offline_aps: 0,
       unauthenticated_aps: 0, radio_total: 0, optical_anomalies: 0, updated_at: '', message: '',
@@ -48,6 +52,7 @@ describe('AC Management polling store', () => {
     vi.mocked(saveAcFitApMetadata).mockReset()
     vi.mocked(startAcResourceRefresh).mockReset()
     vi.mocked(getAcWebTask).mockReset()
+    vi.mocked(getAcWebTasks).mockReset().mockResolvedValue([])
     vi.stubGlobal('window', { setTimeout, clearTimeout, localStorage: { getItem: vi.fn(), setItem: vi.fn(), removeItem: vi.fn() } })
   })
 
@@ -227,6 +232,130 @@ describe('AC Management polling store', () => {
     await store.startApOpticalRefresh('ap-1')
 
     expect(startAcResourceRefresh).toHaveBeenCalledWith('optical', 'ac-1', 'ap-1')
+  })
+
+  it('polls active refresh tasks in one request and does not rewrite unchanged persistence', async () => {
+    vi.useFakeTimers()
+    window.setTimeout = setTimeout
+    window.clearTimeout = clearTimeout
+    vi.mocked(startAcResourceRefresh).mockResolvedValue({
+      task_id: 'task-fit-ap', action: 'ac_fit_ap_resources_refresh', status: 'QUEUED',
+      progress: 0, stage: 'queued', current: 0, total: 0,
+      artifact_id: '', available: false, sha256: '', size_bytes: 0,
+      message: '', error_message: '', result_summary: {},
+    })
+    vi.mocked(getAcWebTasks).mockResolvedValue([{
+      task_id: 'task-fit-ap', action: 'ac_fit_ap_resources_refresh', status: 'RUNNING',
+      progress: 10, stage: 'running', current: 1, total: 10,
+      artifact_id: '', available: false, sha256: '', size_bytes: 0,
+      message: '', error_message: '', result_summary: {},
+    }])
+    const store = useAcManagementStore()
+    store.filters.ac_id = 'ac-1'
+    await store.startFitApRefresh()
+    const writes = vi.mocked(window.localStorage.setItem).mock.calls.length
+
+    await vi.advanceTimersByTimeAsync(1000)
+
+    expect(getAcWebTasks).toHaveBeenCalledTimes(1)
+    expect(getAcWebTasks).toHaveBeenCalledWith(['task-fit-ap'])
+    expect(vi.mocked(window.localStorage.setItem).mock.calls.length).toBe(writes)
+    store.stopPolling()
+    vi.useRealTimers()
+  })
+
+  it.each([1, 6, 20])('keeps %i unchanged active tasks to one batch request per cycle', async (count) => {
+    vi.useFakeTimers()
+    window.setTimeout = setTimeout
+    window.clearTimeout = clearTimeout
+    setActiveSiteContext({ site_id: 'demo', display_name: 'Demo' })
+    const tasks = Array.from({ length: count }, (_, index) => ({
+      task_id: `task-${index + 1}`,
+      action: 'ac_fit_ap_resources_refresh' as const,
+      status: 'RUNNING' as const,
+      progress: 10, stage: 'running', current: 1, total: 10,
+      artifact_id: '', available: false, sha256: '', size_bytes: 0,
+      message: '', error_message: '', result_summary: {},
+    }))
+    vi.mocked(recoverAcWebTasks).mockResolvedValue(tasks)
+    vi.mocked(getAcWebTasks).mockResolvedValue(tasks)
+    const store = useAcManagementStore()
+
+    await store.recoverRefreshTask()
+    vi.mocked(window.localStorage.setItem).mockClear()
+    store.startPolling()
+    await vi.runAllTicks()
+    await Promise.resolve()
+    await Promise.resolve()
+    await vi.advanceTimersByTimeAsync(4000)
+
+    expect(getAcWebTasks).toHaveBeenCalledTimes(4)
+    expect(vi.mocked(getAcWebTasks).mock.calls.every(([ids]) => ids.length === count)).toBe(true)
+    expect(window.localStorage.setItem).not.toHaveBeenCalled()
+    store.stopPolling()
+    vi.useRealTimers()
+  })
+
+  it('ignores a late task response across an A-B-A site switch', async () => {
+    vi.useFakeTimers()
+    window.setTimeout = setTimeout
+    window.clearTimeout = clearTimeout
+    setActiveSiteContext({ site_id: 'site-a', display_name: 'A' })
+    vi.mocked(startAcResourceRefresh).mockResolvedValue({
+      task_id: 'task-site-a', action: 'ac_fit_ap_resources_refresh', status: 'QUEUED',
+      progress: 0, stage: 'queued', current: 0, total: 0,
+      artifact_id: '', available: false, sha256: '', size_bytes: 0,
+      message: '', error_message: '', result_summary: {},
+    })
+    let resolveStatus!: (tasks: never[]) => void
+    vi.mocked(getAcWebTasks).mockReturnValue(new Promise((resolve) => { resolveStatus = resolve }) as never)
+    const store = useAcManagementStore()
+    store.filters.ac_id = 'ac-1'
+    await store.startFitApRefresh()
+    await vi.advanceTimersByTimeAsync(1000)
+    setActiveSiteContext({ site_id: 'site-b', display_name: 'B' })
+    await nextTick()
+    setActiveSiteContext({ site_id: 'site-a', display_name: 'A' })
+    await nextTick()
+    resolveStatus([{
+      task_id: 'task-site-a', action: 'ac_fit_ap_resources_refresh', status: 'FAILED',
+      progress: 100, stage: 'failed', current: 1, total: 1,
+      artifact_id: '', available: false, sha256: '', size_bytes: 0,
+      message: '', error_message: 'late', result_summary: {},
+    }] as never)
+    await Promise.resolve()
+    expect(store.refreshTask?.status).toBe('QUEUED')
+    store.stopPolling()
+    vi.useRealTimers()
+  })
+
+  it('does not publish an old-site task error into the current site', async () => {
+    vi.useFakeTimers()
+    window.setTimeout = setTimeout
+    window.clearTimeout = clearTimeout
+    setActiveSiteContext({ site_id: 'site-a', display_name: 'A' })
+    vi.mocked(startAcResourceRefresh).mockResolvedValue({
+      task_id: 'task-site-a-error', action: 'ac_fit_ap_resources_refresh', status: 'QUEUED',
+      progress: 0, stage: 'queued', current: 0, total: 0,
+      artifact_id: '', available: false, sha256: '', size_bytes: 0,
+      message: '', error_message: '', result_summary: {},
+    })
+    let rejectStatus!: (reason?: unknown) => void
+    vi.mocked(getAcWebTasks).mockReturnValue(new Promise((_, reject) => { rejectStatus = reject }) as never)
+    const store = useAcManagementStore()
+    store.filters.ac_id = 'ac-1'
+    await store.startFitApRefresh()
+    await vi.advanceTimersByTimeAsync(1000)
+
+    setActiveSiteContext({ site_id: 'site-b', display_name: 'B' })
+    await nextTick()
+    rejectStatus(new Error('old-site-failure'))
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(store.error).not.toContain('old-site-failure')
+    store.stopPolling()
+    vi.useRealTimers()
   })
 
   it('tracks AC configuration actions in an independent recoverable task slot', async () => {

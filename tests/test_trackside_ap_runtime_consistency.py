@@ -196,6 +196,76 @@ def test_ac_side_lldp_switch_identity_recovers_34_aps_without_detail_refresh():
     ) == 34
 
 
+def test_formal_published_scope_keeps_ac_lldp_runtime_binding_for_online_counts():
+    resource = {
+        **_resource(),
+        "lldp_neighbor_name": "HZDT-SC",
+        "lldp_match_status": "matched",
+    }
+
+    scope = resolve_effective_trackside_ap_scope(
+        context=TracksideApScopeContext(
+            site_id="demo",
+            project_id="published-project",
+            formal_association_only=True,
+        ),
+        station_rows=[_station()],
+        plan_rows=[{"station_id": "station-a", "station_name": "Station A", "ap_count": 1}],
+        reference_rows=[],
+        resource_rows=[resource],
+        switch_identity_rows=[
+            {
+                "device_uuid": "sw-zte",
+                "name": "Switch A",
+                "system_name": "HZDT-SC",
+                "station_id": "station-a",
+                "station": "Station A",
+                "device_type": "SW",
+            }
+        ],
+    )
+
+    assert scope.fit_ap_matched_online_count == 1
+    assert scope.fit_ap_unmatched_online_count == 0
+    assert scope.resources[0]["_scope_binding_source"] == "ac_lldp_switch_identity"
+
+
+def test_published_plan_station_uid_is_sorted_by_station_metadata():
+    scope = resolve_effective_trackside_ap_scope(
+        context=TracksideApScopeContext(site_id="demo", project_id="demo"),
+        station_rows=[
+            _station("01-站点A"),
+            {
+                "id": 2,
+                "belong_type": "__base_station__",
+                "station_id": "station-b",
+                "station_name": "站点B",
+                "raw_payload_json": json.dumps({"node_uid": "node-b", "node_type": "depot", "source_order": 2}),
+            },
+            {
+                "id": 3,
+                "belong_type": "__base_station__",
+                "station_id": "station-c",
+                "station_name": "站点C",
+                "raw_payload_json": json.dumps({"node_uid": "node-c", "sort_order": 3}),
+            },
+        ],
+        plan_rows=[
+            {"station_id": "node-b", "station_name": "站点B", "ap_count": 1, "sequence_no": 1},
+            {"station_id": "node-c", "station_name": "站点C", "ap_count": 1, "sequence_no": 2},
+            {"station_id": "node-a", "station_name": "站点A", "ap_count": 1, "sequence_no": 3},
+        ],
+        reference_rows=[],
+        resource_rows=[],
+    )
+
+    assert [row["station_name"] for row in scope.station_statistics()] == [
+        "01-站点A",
+        "站点B",
+        "站点C",
+    ]
+
+
 def test_ac_side_lldp_reports_switch_not_found_instead_of_planning_missing():
     resource = {
         **_resource(),

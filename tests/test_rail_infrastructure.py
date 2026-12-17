@@ -116,6 +116,46 @@ def test_station_device_affiliation_projects_organization_and_rejects_legacy_con
     assert affiliations["switch-conflict"].reason == "LEGACY_ORGANIZATION_STATION_CONFLICT"
 
 
+def test_station_device_affiliation_uses_unique_legacy_station_id_for_stale_node_uid(tmp_path):
+    database = Database(tmp_path / "devices.db")
+    database.initialize()
+    with closing(database.connect()) as conn, conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_metadata(key,value,created_at,updated_at) "
+            "VALUES ('rail_organization_initialized_v1','device_groups','t','t')"
+        )
+        conn.execute(
+            "INSERT INTO rail_infra_node(node_uid,node_type,code,official_name) "
+            "VALUES ('canonical-station','station','0101','车站A')"
+        )
+        conn.execute(
+            "INSERT INTO ap_extension_points(site_id,belong_type,station_id,station_name,"
+            "ap_point_code,raw_payload_json,created_at,updated_at) "
+            "VALUES ('demo','__base_station__','base-a','车站A','-',"
+            "'{\"node_uid\":\"stale-station\",\"node_type\":\"station\"}','t','t')"
+        )
+        conn.execute(
+            "INSERT INTO devices(device_uuid,name,device_type,"
+            "primary_address,normalized_primary_address,created_at,updated_at) "
+            "VALUES ('switch-a','交换机A','SW',"
+            "'192.0.2.1','192.0.2.1','t','t')"
+        )
+        conn.execute(
+            "INSERT INTO rail_device_engineering(device_uuid,station_id,station_name,updated_at) "
+            "VALUES ('switch-a','base-a','车站A','t')"
+        )
+        conn.execute(
+            "INSERT INTO rail_infra_device_link(node_uid,device_uuid) "
+            "VALUES ('canonical-station','switch-a')"
+        )
+
+    affiliation = RailInfrastructureRepository(database).station_device_affiliations()["switch-a"]
+
+    assert affiliation.status == "matched"
+    assert affiliation.station_id == "base-a"
+    assert affiliation.station_name == "车站A"
+
+
 def test_node_history_trigger_requires_deleted_tombstone_before_physical_delete(tmp_path):
     database = Database(tmp_path / "devices.db")
     database.initialize()
