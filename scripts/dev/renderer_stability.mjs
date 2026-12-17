@@ -58,6 +58,12 @@ try {
   })
   page.on('requestfinished', (request) => active.delete(request))
   page.on('requestfailed', (request) => active.delete(request))
+  page.on('framenavigated', (frame) => {
+    if (frame === page.mainFrame()) {
+      active.clear()
+      sockets.clear()
+    }
+  })
   page.on('pageerror', (error) => { pageErrors++; record('pageerror', { message: String(error) }) })
   page.on('crash', () => { crashes++; record('crash') })
   page.on('console', (message) => {
