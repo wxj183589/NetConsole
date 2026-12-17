@@ -266,7 +266,6 @@
   {"path":"tests/test_rail_infrastructure_migration.py","classification":"TEST_ONLY","owner":"test","reason":"Rail infrastructure migration tests use isolated source and target SQLite fixtures only."},
   {"path":"tests/test_raw_registry_migration.py","classification":"TEST_ONLY","owner":"test","reason":"Raw registry migration tests use isolated source and target SQLite/file fixtures only."},
   {"path":"tests/test_sqlite_consistency_diagnostics.py","classification":"TEST_ONLY","owner":"test","reason":"SQLite consistency diagnostics tests create isolated temporary databases and sidecars only."},
-  {"path":"scripts/dev/d2_real_data_readonly_audit.py","classification":"READ_ONLY_DATA_GATEWAY","owner":"storage","reason":"D2 真实开发数据审计只读打开明确范围的数据库并输出隔离诊断，不执行业务写入或迁移。"},
   {"path":"tests/test_effective_trackside_ap_scope.py","classification":"TEST_ONLY","owner":"rail-transit","reason":"轨旁 AP 有效范围测试只在 pytest 隔离临时 SQLite 中构造和读取 fixture。"},
   {"path":"tests/test_vehicle_mr_dual_address_matrix.py","classification":"TEST_ONLY","owner":"online-mr","reason":"双地址 MR 矩阵只在 pytest 隔离临时 SQLite 中构造和读取合成设备/Syslog fixture。"}
 ]
