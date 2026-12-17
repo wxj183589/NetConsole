@@ -607,7 +607,13 @@ const syslogColumns: NcTableColumn<GroundSyslogRecord>[] = [
   { key: 'event_type', label: '事件', valueType: 'status', displayValue: (row) => groundEventLabel(row.event_type) },
   { key: 'peer_name', label: '当前 AP', valueType: 'name', displayValue: (row) => row.peer_name || row.peer_mac || '—' },
   { key: 'previous_peer_name', label: '原 AP', valueType: 'name', displayValue: (row) => row.previous_peer_name || row.previous_peer_mac || '—' },
-  { key: 'rssi', label: 'RSSI', valueType: 'number', displayValue: (row) => row.rssi == null ? '—' : String(row.rssi) },
+  { key: 'rssi', label: 'RSSI', valueType: 'number', displayValue: (row) => row.rssi == null ? '—' : String(Math.abs(row.rssi)) },
+  { key: 'previous_rssi', label: '原 RSSI', valueType: 'number', displayValue: (row) => row.previous_rssi == null ? '—' : String(Math.abs(row.previous_rssi)) },
+  { key: 'parsed_details', visible: false, label: 'Peer / 链路数', valueType: 'text', displayValue: (row) => {
+    const peer = row.parsed_details?.peer_quantity
+    const link = row.parsed_details?.link_quantity
+    return [peer == null ? '' : `Peer ${peer}`, link == null ? '' : `链路 ${link}`].filter(Boolean).join(' / ') || '—'
+  } },
   { key: 'reason_text', label: '原因', valueType: 'description', minWidth: 180 },
   { key: 'interface_name', visible: false, label: '射频接口', valueType: 'text' },
   { key: 'physical_state', label: '接口状态', valueType: 'status', displayValue: (row) => groundStatusLabel(row.physical_state) },

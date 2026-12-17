@@ -118,7 +118,7 @@ describe('Ground unattended page', () => {
     const syslogColumns = source.slice(source.indexOf('const syslogColumns'), source.indexOf('async function latestRequest'))
     expect(syslogColumns).not.toContain("key: 'peer_mac'")
     expect(syslogColumns).not.toContain("key: 'mr_role'")
-    expect(source).toContain('table-id="ground-syslog:v2"')
+    expect(source).toContain('ground-syslog:v2:${table.key}')
   })
 
   it('uses filter-aware deep requests and flexible viewer workspaces', () => {
@@ -169,15 +169,13 @@ describe('Ground unattended page', () => {
     expect(source).toContain('@media(max-width:620px)')
   })
 
-  it('uses one remaining-height workspace for timeline and Syslog consoles', () => {
+  it('uses log workspaces with one remaining-height timeline table', () => {
     expect(source.match(/<NcLogWorkspace/g)).toHaveLength(2)
-    expect(source.match(/fill-remaining-height/g)).toHaveLength(2)
+    expect(source.match(/fill-remaining-height/g)).toHaveLength(1)
     expect(source).toContain('.log-console-pane){display:flex;overflow:hidden}')
     expect(source).toContain('.ground-tabs :deep(.el-tabs__content){flex:1;height:100%;overflow:hidden}')
     expect(source).toContain('.ground-tabs :deep(.el-tab-pane){height:100%;overflow:auto;overscroll-behavior:contain}')
-    expect(source).toContain('ground.v2.syslog_advanced_count')
     expect(source).toContain('v-model:current-page="timelinePage"')
-    expect(source).toContain('v-model:current-page="syslogFilter.page"')
   })
 
   it('centralizes Chinese labels and exposes packet charts and operation progress', () => {

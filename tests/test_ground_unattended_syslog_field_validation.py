@@ -6,7 +6,7 @@ import json
 import socket
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -31,6 +31,8 @@ from netconsole.services.ground_unattended.syslog_runtime import (
     SyslogUdpReceiver,
     UdpEnvelope,
     WmeshRealtimeParser,
+    _extract_facility_severity,
+    _extract_hostname,
 )
 
 
@@ -1224,6 +1226,19 @@ def test_real_syslog_shapes_keep_parser_fields_and_clock_semantics(tmp_path: Pat
     later = receive_time.replace(minute=36)
     quality, _offset = receiver._quality(endpoint, "VERIFIED", "second", rows[1], later)
     assert quality == "CLOCK_JUMP"
+
+
+def test_h3c_year_pri_and_identity_fields_are_preserved_for_active_link_switch() -> None:
+    raw = "<189>Dec 17 19:52:55 2026 HZL09-LC38-MR-CT %%10WMESH/5/MESH_ACTIVELINK_SWITCH: Switch an active link from NA_0000-0000-0000(0) to 0200-0000-00a1_0200-0000-0001(15): peer quantity = 13, link quantity = 1, switch reason = 1."
+    receive_time = datetime(2026, 12, 17, 20, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+    parsed = WmeshRealtimeParser().parse(raw, receive_time=receive_time)
+
+    assert parsed is not None
+    assert parsed["device_time"] == "2026-12-17T19:52:55.000+08:00"
+    assert parsed["event_family"] == "WMESH"
+    assert parsed["event_type"] == "MESH_ACTIVELINK_SWITCH"
+    assert _extract_hostname(raw) == "HZL09-LC38-MR-CT"
+    assert _extract_facility_severity(raw) == ("local7", "notice")
 
 
 def test_udp_receiver_preserves_sequences_facility_and_identity_states(tmp_path: Path) -> None:

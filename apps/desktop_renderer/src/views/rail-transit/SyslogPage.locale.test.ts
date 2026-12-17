@@ -21,6 +21,7 @@ describe('Syslog page language switching', () => {
       NcLogWorkspace: workspace, NcMultiValueFilter: filter,
       NcDataTable: { template: '<div />' },
       syslogFilter: ref({ identityStatus: ['VERIFIED'], page: 1, pageSize: 50 }),
+      syslogRecords: ref([]), syslogColumns: [],
       syslogAdvancedFiltersOpen: ref(true), syslogAdvancedFilterCount: ref(2),
       selectedSyslogRecords: ref([{ id: 1 }]), syslogDiagnostics: ref({ source_kind: 'ACTIVE' }),
       health: ref({ udp_running: true }), groundEventLabel: String,

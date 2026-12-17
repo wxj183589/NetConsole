@@ -56,7 +56,7 @@ describe('MR monitoring evidence chart', () => {
       { ts: '2026-11-07T11:00:00Z', target_ip: '192.0.2.1', ok: true, rtt_ms: 3 },
     ] }, peer_intervals: [{
       start: '2026-11-07T11:00:00Z', end: '2026-11-07T11:00:30Z',
-      peer_name: 'AP 一', bssid: '00:11:22:33:44:55', rssi: -55, raw_rssi: 55, rssi_semantics: 'ABSOLUTE_MAGNITUDE',
+      peer_name: 'AP 一', bssid: '00:11:22:33:44:55', rssi: -55, raw_rssi: 55, entry_rssi: 55, exit_rssi: 72, rssi_semantics: 'ABSOLUTE_MAGNITUDE',
       source: 'SYSLOG', device_time: '', receive_time: '',
     }] } as GroundMrMonitoring
     const theme = readNetConsoleChartTokens()
@@ -67,11 +67,12 @@ describe('MR monitoring evidence chart', () => {
     const peerSeries = (peer.series as Array<{ id: string; data: number[][] }>)[0]!
     expect(peerSeries.id).toBe('peer-rssi-intervals')
     expect(peerSeries.data[0]).toEqual([
-      Date.parse('2026-11-07T11:00:00Z'), Date.parse('2026-11-07T11:00:30Z'), -55, 0,
+      Date.parse('2026-11-07T11:00:00Z'), Date.parse('2026-11-07T11:00:30Z'), 55, 72, 0,
     ])
+    expect(peer.yAxis).toMatchObject({ min: 0, max: 100 })
     const tooltip = peer.tooltip as { formatter: (params: { data: number[] }) => string }
     expect(tooltip.formatter({ data: peerSeries.data[0]! })).toContain('切入 RSSI：55')
-    expect(tooltip.formatter({ data: peerSeries.data[0]! })).toContain('切出 RSSI：无记录')
+    expect(tooltip.formatter({ data: peerSeries.data[0]! })).toContain('切出 RSSI：72')
     expect(tooltip.formatter({ data: peerSeries.data[0]! })).toContain('持续时间：30.0 秒')
   })
 

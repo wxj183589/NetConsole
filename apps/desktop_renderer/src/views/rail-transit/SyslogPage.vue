@@ -1,13 +1,36 @@
 <script setup lang="ts">
 import { t } from '../../i18n/runtime'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useGroundContext } from './useGroundUnattended'
+import type { GroundSyslogRecord } from '../../types/groundUnattended'
+import { classifyGroundSyslogRecord, type GroundSyslogTableKey } from './groundSyslogPresentation'
 import V2QueryToolbar from '../../components/workspace/V2QueryToolbar.vue'
 import V2StatusStrip, { type V2StatusStripItem } from '../../components/workspace/V2StatusStrip.vue'
 import V2VirtualDataList from '../../components/workspace/V2VirtualDataList.vue'
-const { Delete, Refresh, NcDataTable, NcMultiValueFilter, NcLogWorkspace, groundEventLabel, groundSourceLabel, groundStatusLabel, health, syslogRecords, syslogTotal, syslogLoading, syslogAutoRefresh, syslogDiagnostics, syslogTotalExact, syslogBackendState, syslogRequestId, syslogLastAttemptAt, syslogFailureCount, syslogErrorCode, selectedSyslogRecords, syslogAdvancedFiltersOpen, syslogDeleteDerived, syslogDeleteLoading, syslogTimeRange, syslogFilter, syslogIssue, historicalRun, syslogDeleteBlocked, syslogAdvancedFilterCount, syslogHasActiveFilters, syslogColumns, loadSyslog, openBackendLogs, showSyslogRecord, syslogRowKey, handleSyslogSelection, deleteSyslog } = useGroundContext()
+const { Delete, Refresh, NcDataTable, NcMultiValueFilter, NcLogWorkspace, groundEventLabel, groundSourceLabel, groundStatusLabel, health, syslogRecords, syslogTotal, syslogLoading, syslogAutoRefresh, syslogDiagnostics, syslogTotalExact, syslogBackendState, syslogRequestId, syslogLastAttemptAt, syslogFailureCount, syslogErrorCode, selectedSyslogRecords, syslogAdvancedFiltersOpen, syslogDeleteDerived, syslogDeleteLoading, syslogTimeRange, syslogFilter, syslogIssue, historicalRun, syslogDeleteBlocked, syslogAdvancedFilterCount, syslogHasActiveFilters, syslogColumns, loadSyslog, openBackendLogs, showSyslogRecord, syslogRowKey, deleteSyslog } = useGroundContext()
 const { syslogStatistics, syslogSortOrder } = useGroundContext()
 const syslogViewMode = ref<'table' | 'stream'>('table')
+const selectedByTable = new Map<GroundSyslogTableKey, GroundSyslogRecord[]>()
+const syslogTableDefinitions: Array<{ key: GroundSyslogTableKey; title: string; fields: string[] }> = [
+  { key: 'active-link-switch', title: 'WMESH 主链路切换', fields: ['receive_time', 'device_time', 'train_no', 'mr_name', 'source_ip', 'system_name', 'previous_peer_name', 'previous_rssi', 'peer_name', 'rssi', 'parsed_details', 'reason_text', 'identity_status'] },
+  { key: 'link-down', title: 'WMESH Link Down', fields: ['receive_time', 'device_time', 'train_no', 'mr_name', 'source_ip', 'system_name', 'peer_name', 'rssi', 'reason_text', 'identity_status'] },
+  { key: 'link-up', title: 'WMESH Link Up', fields: ['receive_time', 'device_time', 'train_no', 'mr_name', 'source_ip', 'system_name', 'peer_name', 'rssi', 'identity_status'] },
+  { key: 'other', title: '其他 Syslog', fields: ['receive_time', 'device_time', 'train_no', 'mr_name', 'source_ip', 'system_name', 'event_type', 'identity_status'] },
+]
+const columnsForTable = (fields: string[]) => syslogColumns.filter((column) => ['selection', 'actions'].includes(String(column.key)) || fields.includes(String(column.key))).map((column) => fields.includes(String(column.key)) ? { ...column, visible: true } : column)
+const syslogTables = computed(() => syslogTableDefinitions.map((definition) => ({
+  ...definition,
+  rows: syslogRecords.value.filter((row) => classifyGroundSyslogRecord(row) === definition.key),
+  columns: columnsForTable(definition.fields),
+})))
+function handleTableSelection(key: GroundSyslogTableKey, rows: GroundSyslogRecord[]): void {
+  selectedByTable.set(key, rows)
+  selectedSyslogRecords.value = [...selectedByTable.values()].flat()
+}
+watch(syslogRecords, () => {
+  selectedByTable.clear()
+  selectedSyslogRecords.value = []
+})
 const cards = computed(() => [
   ['today_received', '今日接收日志（登记）'], ['active_files', '活动文件'],
   ['parse_failed_files', '解析失败文件'], ['raw_missing_files', '原始数据缺失（登记）'],
@@ -110,21 +133,25 @@ function sortChanged({ order }: { order: string | null }) {
               <span v-if="syslogDeleteBlocked" class="muted">{{ t('ground.v2.delete_prohibited', '活动运行、ERROR 状态、OPEN 文件与最终化阶段禁止删除') }}</span>
             </div>
           </template>
-          <NcDataTable
-            v-if="syslogViewMode === 'table'"
-            :data="syslogRecords"
-            :columns="syslogColumns"
-            table-id="ground-syslog:v2"
-            route-key="rail-ground-unattended"
-            :row-key="syslogRowKey"
-            fill-remaining-height
-            compact
-            @selection-change="handleSyslogSelection"
-            @row-click="showSyslogRecord"
-            @sort-change="sortChanged"
-          >
-          <template #cell-actions="{ row }"><el-button size="small" text type="primary" @click="showSyslogRecord(row)">{{ t('ground.details', '详情') }}</el-button></template>
-          </NcDataTable>
+          <template v-if="syslogViewMode === 'table'">
+            <section v-for="table in syslogTables" :key="table.key" class="syslog-category-table">
+              <header><h3>{{ table.title }}</h3><span>{{ table.rows.length }} 条</span></header>
+              <NcDataTable
+                :data="table.rows"
+                :columns="table.columns"
+                :table-id="`ground-syslog:v2:${table.key}`"
+                route-key="rail-ground-unattended"
+                :row-key="syslogRowKey"
+                max-height="300"
+                compact
+                @selection-change="(rows) => handleTableSelection(table.key, rows)"
+                @row-click="showSyslogRecord"
+                @sort-change="sortChanged"
+              >
+                <template #cell-actions="{ row }"><el-button size="small" text type="primary" @click="showSyslogRecord(row)">{{ t('ground.details', '详情') }}</el-button></template>
+              </NcDataTable>
+            </section>
+          </template>
           <V2VirtualDataList
             v-else
             :items="syslogRecords"
@@ -164,6 +191,7 @@ function sortChanged({ order }: { order: string | null }) {
 <style scoped>
 .statistics-note { color: var(--el-text-color-secondary); font-size: 12px; }
 .statistics-note { margin: 2px 0 8px; }
+.syslog-category-table{display:flex;flex-direction:column;gap:4px;margin-bottom:10px}.syslog-category-table>header{display:flex;align-items:center;justify-content:space-between;padding:4px 2px;color:var(--el-text-color-secondary)}.syslog-category-table h3{margin:0;font-size:13px;color:var(--el-text-color-primary)}
 .syslog-common-filters :deep(.v2-query-toolbar__fields){display:grid;grid-template-columns:repeat(6,minmax(0,1fr));align-items:center;gap:8px}.syslog-common-filters :deep(.el-date-editor){grid-column:span 2}.syslog-common-filters :deep(.el-button){min-width:0}.syslog-advanced-filters{padding:8px 0;border-top:1px solid var(--el-border-color-lighter)}.syslog-bulk-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px}.syslog-bulk-actions :deep(.el-button+.el-button){margin-left:0}.syslog-stream-row{display:grid;grid-template-columns:165px 84px minmax(120px,1fr) minmax(150px,1fr) minmax(0,2fr);align-items:center;gap:10px;width:100%;padding:0 12px;font-size:12px}.syslog-stream-row time,.syslog-stream-row small{color:var(--el-text-color-secondary)}.syslog-stream-row small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.syslog-stream-row strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media (max-width: 1350px) { .syslog-common-filters :deep(.v2-query-toolbar__fields){grid-template-columns:repeat(4,minmax(0,1fr))} }
 @media (max-width: 800px) { .syslog-common-filters :deep(.v2-query-toolbar__fields){grid-template-columns:repeat(2,minmax(0,1fr))}.syslog-stream-row{grid-template-columns:1fr 72px 1fr}.syslog-stream-row span,.syslog-stream-row small{grid-column:1/-1} }
