@@ -92,6 +92,7 @@ class StandardPorts:
 @dataclass(slots=True)
 class _StandardState:
     lock: Lock = field(default_factory=Lock)
+    closing: Event = field(default_factory=Event)
     outstanding: ProjectionDispatcher | None = None
 
 
@@ -154,7 +155,14 @@ class GroundV2Wiring:
 
     def close(self) -> None:
         state = self._standard_state
-        pending_standard = state.outstanding is not None and not state.outstanding.stop(0.5)
+        state.closing.set()
+        pending_standard = True
+        if state.lock.acquire(timeout=0.5):
+            try:
+                worker = state.outstanding
+                pending_standard = worker is not None and not worker.stop(0.5)
+            finally:
+                state.lock.release()
         pending_managed = self.runs is not None and not self.runs.close()
         if pending_standard or pending_managed:
             raise TimeoutError("Ground V2 cooperative stop still pending")
@@ -188,6 +196,8 @@ class GroundV2Wiring:
         if not state.lock.acquire(blocking=False):
             return _dto(CollectionProgress(last_issue=CollectionIssue.BUSY), CollectionMode.STANDARD)
         try:
+            if state.closing.is_set():
+                return _dto(CollectionProgress(last_issue=CollectionIssue.CANCELLED), CollectionMode.STANDARD)
             if state.outstanding is not None:
                 if not state.outstanding.stop():
                     return _dto(CollectionProgress(last_issue=CollectionIssue.BUSY), CollectionMode.STANDARD)
@@ -222,7 +232,7 @@ class GroundV2Wiring:
             state.outstanding = worker
             try:
                 accepted = self.engine.execute(
-                    CollectionMode.STANDARD, stream=opts.sink.stream, stop=Event(), timeout_s=5,
+                    CollectionMode.STANDARD, stream=opts.sink.stream, stop=state.closing, timeout_s=5,
                     selectors=tuple(fixtures), acquire=lambda selector, _remaining, _stop: fixtures[selector],
                     persist=opts.sink.commit, dispatch=worker.submit,
                     pressure=self._pressure if self.resource_probe is not None else None,
