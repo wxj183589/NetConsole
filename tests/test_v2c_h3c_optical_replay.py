@@ -87,3 +87,36 @@ def test_wrong_pin_rejected_missing_port_not_zero_or_offline(captured):
     assert stats.projected == 0 and errors == ["PARSE_FAILED"]
     assert shadow.find_fact(k, FactKind.OPTICAL, pin.port_subject_id, PARSER) is None
     assert journal.read(pin.product_site, pin.product_session, pin.binding.device.device_id, 3).text is not None
+
+
+@pytest.mark.parametrize("commit_first", [False, True])
+def test_real_process_death_before_or_after_versioned_history_commit(captured, commit_first):
+    import multiprocessing
+
+    journal, shadow, pin, _ = captured
+
+    def process():
+        original_fact = Shadow.fact
+
+        def abrupt(self, *args):
+            if commit_first:
+                original_fact(self, *args)
+            os._exit(73)
+
+        Shadow.fact = abrupt
+        H3COpticalReplay(journal, shadow, pin).run(record_failure=lambda *_: None)
+
+    child = multiprocessing.get_context("fork").Process(target=process)
+    child.start()
+    try:
+        child.join(5)
+        assert child.exitcode == 73
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join(3)
+
+    opened = H3COpticalReplay(IsolatedH3CJournal(journal.workspace), Shadow(shadow.root, shadow.site), pin)
+    _, stats = opened.run(record_failure=lambda *_: None)
+    assert (stats.projected, stats.duplicates) == ((0, 1) if commit_first else (1, 0))
+    assert shadow.find_fact(ObservationKey(pin.stream, 3), FactKind.OPTICAL, pin.port_subject_id, PARSER)["rx_power"] == "-3.25 dBm"
