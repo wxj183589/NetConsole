@@ -1,0 +1,1137 @@
+{
+  "schema_version": 1,
+  "task": "NetConsole old version Phase C isolated storage/startup benchmark",
+  "generated_at": "2026-12-11T19:31:10.469804+08:00",
+  "repository": "D:\\study\\NetConsole-Workspace\\NetConsole",
+  "git_revision": "ef2802a80dfb2201969a8f031e175e5ec05b9b63",
+  "environment": {
+    "python": "3.13.9 (tags/v3.13.9:8183fa5, Oct 14 2025, 14:09:13) [MSC v.1944 64 bit (AMD64)]",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "runtime_mode": "test"
+  },
+  "safety": {
+    "synthetic_only": true,
+    "real_data_roots_opened": false,
+    "commit_or_push": false
+  },
+  "runs_per_operation": 5,
+  "scales": {
+    "small": {
+      "fixture": {
+        "device_rows": 100,
+        "ground_rows": 100,
+        "manifests": 10,
+        "sessions": 10,
+        "raw_lines": 1000,
+        "mesh_profiles": 1,
+        "device_db": {
+          "path": "D:/study/NetConsole-Workspace/test-data/NetConsole/_runs/phase-c-storage-startup/phase-c-_6amgog6/small/sites/phase-c-synthetic/db/devices.db",
+          "exists": true,
+          "bytes": 1298432,
+          "page_count": 317,
+          "page_size": 4096,
+          "freelist_count": 0,
+          "journal_mode": "wal",
+          "row_count": 100,
+          "query_plan": [
+            [
+              5,
+              0,
+              62,
+              "SEARCH phase_c_device_facts USING INDEX idx_phase_c_device_facts_site_updated (site_id=?)"
+            ]
+          ]
+        },
+        "ground_db": {
+          "path": "D:/study/NetConsole-Workspace/test-data/NetConsole/_runs/phase-c-storage-startup/phase-c-_6amgog6/small/sites/phase-c-synthetic/files/rail_transit/ground_unattended/index.sqlite",
+          "exists": true,
+          "bytes": 626688,
+          "page_count": 153,
+          "page_size": 4096,
+          "freelist_count": 0,
+          "journal_mode": "wal",
+          "row_count": 100,
+          "query_plan": [
+            [
+              5,
+              0,
+              62,
+              "SEARCH ground_unattended_quick_ping_runs USING INDEX idx_ground_quick_ping_runs_list (site_id=?)"
+            ]
+          ]
+        },
+        "quick_ping_manifest_bytes": 7150,
+        "online_mr_session_count": 10,
+        "mesh_profile_count": 1,
+        "raw_file": {
+          "path": "D:/study/NetConsole-Workspace/test-data/NetConsole/_runs/phase-c-storage-startup/phase-c-_6amgog6/small/sites/phase-c-synthetic/files/rail_transit/ground_unattended/active/2026-12-11/synthetic.ndjson",
+          "exists": true,
+          "bytes": 46300
+        }
+      },
+      "operations": {
+        "devices_database_initialize": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-devices_database_initialize_small-1-0b7b089b",
+              "duration_ms": 7.768,
+              "metrics": {
+                "row_count": 100
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-devices_database_initialize_small-2-24af3003",
+              "duration_ms": 7.292,
+              "metrics": {
+                "row_count": 100
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-devices_database_initialize_small-3-4334934a",
+              "duration_ms": 7.181,
+              "metrics": {
+                "row_count": 100
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-devices_database_initialize_small-4-3d3be7cc",
+              "duration_ms": 7.221,
+              "metrics": {
+                "row_count": 100
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-devices_database_initialize_small-5-45c9e9b0",
+              "duration_ms": 7.417,
+              "metrics": {
+                "row_count": 100
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 7.181,
+            "p50_ms": 7.292,
+            "p95_ms": 7.768,
+            "max_ms": 7.768
+          }
+        },
+        "ground_repository_initialize": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-ground_repository_initialize_small-1-b13b102d",
+              "duration_ms": 7.762,
+              "metrics": {
+                "row_count": 100
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-ground_repository_initialize_small-2-efe3e4f3",
+              "duration_ms": 7.154,
+              "metrics": {
+                "row_count": 100
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-ground_repository_initialize_small-3-60d09b73",
+              "duration_ms": 6.043,
+              "metrics": {
+                "row_count": 100
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-ground_repository_initialize_small-4-be0fe4f8",
+              "duration_ms": 6.567,
+              "metrics": {
+                "row_count": 100
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-ground_repository_initialize_small-5-f5de376a",
+              "duration_ms": 6.196,
+              "metrics": {
+                "row_count": 100
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 6.043,
+            "p50_ms": 6.567,
+            "p95_ms": 7.762,
+            "max_ms": 7.762
+          }
+        },
+        "quick_ping_manifest_restore": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_small-1-90768258",
+              "duration_ms": 7.074,
+              "metrics": {
+                "manifest_count": 10,
+                "manifest_bytes": 7150
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_small-2-67ac2b51",
+              "duration_ms": 2.286,
+              "metrics": {
+                "manifest_count": 10,
+                "manifest_bytes": 7150
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_small-3-c910c146",
+              "duration_ms": 2.203,
+              "metrics": {
+                "manifest_count": 10,
+                "manifest_bytes": 7150
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_small-4-26ea5b75",
+              "duration_ms": 2.158,
+              "metrics": {
+                "manifest_count": 10,
+                "manifest_bytes": 7150
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_small-5-7135c530",
+              "duration_ms": 2.165,
+              "metrics": {
+                "manifest_count": 10,
+                "manifest_bytes": 7150
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 2.158,
+            "p50_ms": 2.203,
+            "p95_ms": 7.074,
+            "max_ms": 7.074
+          }
+        },
+        "online_mr_session_list": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-online_mr_session_list_small-1-7ca901fe",
+              "duration_ms": 3.064,
+              "metrics": {
+                "result_count": 10
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-online_mr_session_list_small-2-5212b170",
+              "duration_ms": 2.417,
+              "metrics": {
+                "result_count": 10
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-online_mr_session_list_small-3-639118c7",
+              "duration_ms": 2.367,
+              "metrics": {
+                "result_count": 10
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-online_mr_session_list_small-4-ed5d09ee",
+              "duration_ms": 2.471,
+              "metrics": {
+                "result_count": 10
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-online_mr_session_list_small-5-e5442a68",
+              "duration_ms": 2.372,
+              "metrics": {
+                "result_count": 10
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 2.367,
+            "p50_ms": 2.417,
+            "p95_ms": 3.064,
+            "max_ms": 3.064
+          }
+        },
+        "mesh_catalog_backfill": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-mesh_catalog_backfill_small-1-3e96bdba",
+              "duration_ms": 241.688,
+              "metrics": {
+                "indexed_session_count": 1
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-mesh_catalog_backfill_small-2-8b415e89",
+              "duration_ms": 8.408,
+              "metrics": {
+                "indexed_session_count": 1
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-mesh_catalog_backfill_small-3-81ba5f97",
+              "duration_ms": 8.324,
+              "metrics": {
+                "indexed_session_count": 1
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-mesh_catalog_backfill_small-4-b6a9cfac",
+              "duration_ms": 13.551,
+              "metrics": {
+                "indexed_session_count": 1
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-mesh_catalog_backfill_small-5-6871873d",
+              "duration_ms": 7.868,
+              "metrics": {
+                "indexed_session_count": 1
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 7.868,
+            "p50_ms": 8.408,
+            "p95_ms": 241.688,
+            "max_ms": 241.688
+          }
+        },
+        "ground_raw_ndjson_scan": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_small-1-004e27a7",
+              "duration_ms": 0.213,
+              "metrics": {
+                "line_count": 1000,
+                "bytes_read": 46300
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_small-2-8cdec7e7",
+              "duration_ms": 0.132,
+              "metrics": {
+                "line_count": 1000,
+                "bytes_read": 46300
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_small-3-9d89ad50",
+              "duration_ms": 0.147,
+              "metrics": {
+                "line_count": 1000,
+                "bytes_read": 46300
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_small-4-cde08511",
+              "duration_ms": 0.116,
+              "metrics": {
+                "line_count": 1000,
+                "bytes_read": 46300
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_small-5-5c6f026c",
+              "duration_ms": 0.115,
+              "metrics": {
+                "line_count": 1000,
+                "bytes_read": 46300
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 0.115,
+            "p50_ms": 0.132,
+            "p95_ms": 0.213,
+            "max_ms": 0.213
+          }
+        }
+      }
+    },
+    "medium": {
+      "fixture": {
+        "device_rows": 1000,
+        "ground_rows": 1000,
+        "manifests": 50,
+        "sessions": 50,
+        "raw_lines": 5000,
+        "mesh_profiles": 3,
+        "device_db": {
+          "path": "D:/study/NetConsole-Workspace/test-data/NetConsole/_runs/phase-c-storage-startup/phase-c-_6amgog6/medium/sites/phase-c-synthetic/db/devices.db",
+          "exists": true,
+          "bytes": 1392640,
+          "page_count": 340,
+          "page_size": 4096,
+          "freelist_count": 0,
+          "journal_mode": "wal",
+          "row_count": 1000,
+          "query_plan": [
+            [
+              5,
+              0,
+              62,
+              "SEARCH phase_c_device_facts USING INDEX idx_phase_c_device_facts_site_updated (site_id=?)"
+            ]
+          ]
+        },
+        "ground_db": {
+          "path": "D:/study/NetConsole-Workspace/test-data/NetConsole/_runs/phase-c-storage-startup/phase-c-_6amgog6/medium/sites/phase-c-synthetic/files/rail_transit/ground_unattended/index.sqlite",
+          "exists": true,
+          "bytes": 897024,
+          "page_count": 219,
+          "page_size": 4096,
+          "freelist_count": 0,
+          "journal_mode": "wal",
+          "row_count": 1000,
+          "query_plan": [
+            [
+              5,
+              0,
+              62,
+              "SEARCH ground_unattended_quick_ping_runs USING INDEX idx_ground_quick_ping_runs_list (site_id=?)"
+            ]
+          ]
+        },
+        "quick_ping_manifest_bytes": 35750,
+        "online_mr_session_count": 50,
+        "mesh_profile_count": 3,
+        "raw_file": {
+          "path": "D:/study/NetConsole-Workspace/test-data/NetConsole/_runs/phase-c-storage-startup/phase-c-_6amgog6/medium/sites/phase-c-synthetic/files/rail_transit/ground_unattended/active/2026-12-11/synthetic.ndjson",
+          "exists": true,
+          "bytes": 235948
+        }
+      },
+      "operations": {
+        "devices_database_initialize": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-devices_database_initialize_medium-1-3e66fe17",
+              "duration_ms": 7.687,
+              "metrics": {
+                "row_count": 1000
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-devices_database_initialize_medium-2-a2c8f6b1",
+              "duration_ms": 7.367,
+              "metrics": {
+                "row_count": 1000
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-devices_database_initialize_medium-3-e829e90a",
+              "duration_ms": 8.77,
+              "metrics": {
+                "row_count": 1000
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-devices_database_initialize_medium-4-9eebbaaa",
+              "duration_ms": 7.916,
+              "metrics": {
+                "row_count": 1000
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-devices_database_initialize_medium-5-4f8d6715",
+              "duration_ms": 7.743,
+              "metrics": {
+                "row_count": 1000
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 7.367,
+            "p50_ms": 7.743,
+            "p95_ms": 8.77,
+            "max_ms": 8.77
+          }
+        },
+        "ground_repository_initialize": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-ground_repository_initialize_medium-1-e51a6388",
+              "duration_ms": 9.695,
+              "metrics": {
+                "row_count": 1000
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-ground_repository_initialize_medium-2-dbc2d17c",
+              "duration_ms": 6.36,
+              "metrics": {
+                "row_count": 1000
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-ground_repository_initialize_medium-3-f6c6286c",
+              "duration_ms": 6.177,
+              "metrics": {
+                "row_count": 1000
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-ground_repository_initialize_medium-4-eae8b4b1",
+              "duration_ms": 6.401,
+              "metrics": {
+                "row_count": 1000
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-ground_repository_initialize_medium-5-d38d0546",
+              "duration_ms": 6.188,
+              "metrics": {
+                "row_count": 1000
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 6.177,
+            "p50_ms": 6.36,
+            "p95_ms": 9.695,
+            "max_ms": 9.695
+          }
+        },
+        "quick_ping_manifest_restore": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_medium-1-4e251f0c",
+              "duration_ms": 8.567,
+              "metrics": {
+                "manifest_count": 50,
+                "manifest_bytes": 35750
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_medium-2-e5785dc1",
+              "duration_ms": 7.433,
+              "metrics": {
+                "manifest_count": 50,
+                "manifest_bytes": 35750
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_medium-3-d1040e8b",
+              "duration_ms": 7.699,
+              "metrics": {
+                "manifest_count": 50,
+                "manifest_bytes": 35750
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_medium-4-cf717544",
+              "duration_ms": 7.107,
+              "metrics": {
+                "manifest_count": 50,
+                "manifest_bytes": 35750
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_medium-5-dee98461",
+              "duration_ms": 7.363,
+              "metrics": {
+                "manifest_count": 50,
+                "manifest_bytes": 35750
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 7.107,
+            "p50_ms": 7.433,
+            "p95_ms": 8.567,
+            "max_ms": 8.567
+          }
+        },
+        "online_mr_session_list": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-online_mr_session_list_medium-1-21e23e8c",
+              "duration_ms": 12.261,
+              "metrics": {
+                "result_count": 25
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-online_mr_session_list_medium-2-babd3a30",
+              "duration_ms": 10.555,
+              "metrics": {
+                "result_count": 25
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-online_mr_session_list_medium-3-2cc2f09b",
+              "duration_ms": 10.349,
+              "metrics": {
+                "result_count": 25
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-online_mr_session_list_medium-4-37499372",
+              "duration_ms": 10.024,
+              "metrics": {
+                "result_count": 25
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-online_mr_session_list_medium-5-4359f66b",
+              "duration_ms": 10.034,
+              "metrics": {
+                "result_count": 25
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 10.024,
+            "p50_ms": 10.349,
+            "p95_ms": 12.261,
+            "max_ms": 12.261
+          }
+        },
+        "mesh_catalog_backfill": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-mesh_catalog_backfill_medium-1-af0b7e6b",
+              "duration_ms": 33.918,
+              "metrics": {
+                "indexed_session_count": 3
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-mesh_catalog_backfill_medium-2-82e722e6",
+              "duration_ms": 10.081,
+              "metrics": {
+                "indexed_session_count": 3
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-mesh_catalog_backfill_medium-3-7a601a99",
+              "duration_ms": 10.533,
+              "metrics": {
+                "indexed_session_count": 3
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-mesh_catalog_backfill_medium-4-7de4e6e0",
+              "duration_ms": 10.5,
+              "metrics": {
+                "indexed_session_count": 3
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-mesh_catalog_backfill_medium-5-5154f893",
+              "duration_ms": 10.047,
+              "metrics": {
+                "indexed_session_count": 3
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 10.047,
+            "p50_ms": 10.5,
+            "p95_ms": 33.918,
+            "max_ms": 33.918
+          }
+        },
+        "ground_raw_ndjson_scan": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_medium-1-03e01c21",
+              "duration_ms": 0.454,
+              "metrics": {
+                "line_count": 5000,
+                "bytes_read": 235948
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_medium-2-ccceafdc",
+              "duration_ms": 0.355,
+              "metrics": {
+                "line_count": 5000,
+                "bytes_read": 235948
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_medium-3-11262e6e",
+              "duration_ms": 0.353,
+              "metrics": {
+                "line_count": 5000,
+                "bytes_read": 235948
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_medium-4-94ad34e4",
+              "duration_ms": 0.346,
+              "metrics": {
+                "line_count": 5000,
+                "bytes_read": 235948
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_medium-5-9f58ef1e",
+              "duration_ms": 0.348,
+              "metrics": {
+                "line_count": 5000,
+                "bytes_read": 235948
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 0.346,
+            "p50_ms": 0.353,
+            "p95_ms": 0.454,
+            "max_ms": 0.454
+          }
+        }
+      }
+    },
+    "large": {
+      "fixture": {
+        "device_rows": 5000,
+        "ground_rows": 5000,
+        "manifests": 200,
+        "sessions": 200,
+        "raw_lines": 20000,
+        "mesh_profiles": 8,
+        "device_db": {
+          "path": "D:/study/NetConsole-Workspace/test-data/NetConsole/_runs/phase-c-storage-startup/phase-c-_6amgog6/large/sites/phase-c-synthetic/db/devices.db",
+          "exists": true,
+          "bytes": 1843200,
+          "page_count": 450,
+          "page_size": 4096,
+          "freelist_count": 0,
+          "journal_mode": "wal",
+          "row_count": 5000,
+          "query_plan": [
+            [
+              5,
+              0,
+              62,
+              "SEARCH phase_c_device_facts USING INDEX idx_phase_c_device_facts_site_updated (site_id=?)"
+            ]
+          ]
+        },
+        "ground_db": {
+          "path": "D:/study/NetConsole-Workspace/test-data/NetConsole/_runs/phase-c-storage-startup/phase-c-_6amgog6/large/sites/phase-c-synthetic/files/rail_transit/ground_unattended/index.sqlite",
+          "exists": true,
+          "bytes": 2121728,
+          "page_count": 518,
+          "page_size": 4096,
+          "freelist_count": 0,
+          "journal_mode": "wal",
+          "row_count": 5000,
+          "query_plan": [
+            [
+              5,
+              0,
+              62,
+              "SEARCH ground_unattended_quick_ping_runs USING INDEX idx_ground_quick_ping_runs_list (site_id=?)"
+            ]
+          ]
+        },
+        "quick_ping_manifest_bytes": 143000,
+        "online_mr_session_count": 200,
+        "mesh_profile_count": 8,
+        "raw_file": {
+          "path": "D:/study/NetConsole-Workspace/test-data/NetConsole/_runs/phase-c-storage-startup/phase-c-_6amgog6/large/sites/phase-c-synthetic/files/rail_transit/ground_unattended/active/2026-12-11/synthetic.ndjson",
+          "exists": true,
+          "bytes": 957122
+        }
+      },
+      "operations": {
+        "devices_database_initialize": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-devices_database_initialize_large-1-80c605bc",
+              "duration_ms": 8.031,
+              "metrics": {
+                "row_count": 5000
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-devices_database_initialize_large-2-02e6781b",
+              "duration_ms": 7.592,
+              "metrics": {
+                "row_count": 5000
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-devices_database_initialize_large-3-dd480dd3",
+              "duration_ms": 7.811,
+              "metrics": {
+                "row_count": 5000
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-devices_database_initialize_large-4-eb5b7a89",
+              "duration_ms": 7.809,
+              "metrics": {
+                "row_count": 5000
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-devices_database_initialize_large-5-6600521c",
+              "duration_ms": 7.571,
+              "metrics": {
+                "row_count": 5000
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 7.571,
+            "p50_ms": 7.809,
+            "p95_ms": 8.031,
+            "max_ms": 8.031
+          }
+        },
+        "ground_repository_initialize": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-ground_repository_initialize_large-1-eaa2cd7c",
+              "duration_ms": 7.23,
+              "metrics": {
+                "row_count": 5000
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-ground_repository_initialize_large-2-ddb189eb",
+              "duration_ms": 6.812,
+              "metrics": {
+                "row_count": 5000
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-ground_repository_initialize_large-3-7d876ba1",
+              "duration_ms": 7.237,
+              "metrics": {
+                "row_count": 5000
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-ground_repository_initialize_large-4-18614e6e",
+              "duration_ms": 6.714,
+              "metrics": {
+                "row_count": 5000
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-ground_repository_initialize_large-5-fd8d82ca",
+              "duration_ms": 6.42,
+              "metrics": {
+                "row_count": 5000
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 6.42,
+            "p50_ms": 6.812,
+            "p95_ms": 7.237,
+            "max_ms": 7.237
+          }
+        },
+        "quick_ping_manifest_restore": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_large-1-135cfdeb",
+              "duration_ms": 34.447,
+              "metrics": {
+                "manifest_count": 200,
+                "manifest_bytes": 143000
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_large-2-c2f73dcc",
+              "duration_ms": 28.335,
+              "metrics": {
+                "manifest_count": 200,
+                "manifest_bytes": 143000
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_large-3-a1ade6ef",
+              "duration_ms": 30.101,
+              "metrics": {
+                "manifest_count": 200,
+                "manifest_bytes": 143000
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_large-4-38adf0f9",
+              "duration_ms": 28.623,
+              "metrics": {
+                "manifest_count": 200,
+                "manifest_bytes": 143000
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-quick_ping_manifest_restore_large-5-3e0873df",
+              "duration_ms": 28.217,
+              "metrics": {
+                "manifest_count": 200,
+                "manifest_bytes": 143000
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 28.217,
+            "p50_ms": 28.623,
+            "p95_ms": 34.447,
+            "max_ms": 34.447
+          }
+        },
+        "online_mr_session_list": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-online_mr_session_list_large-1-b692b2c8",
+              "duration_ms": 50.001,
+              "metrics": {
+                "result_count": 25
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-online_mr_session_list_large-2-ec68ece4",
+              "duration_ms": 41.624,
+              "metrics": {
+                "result_count": 25
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-online_mr_session_list_large-3-c9a86ead",
+              "duration_ms": 41.044,
+              "metrics": {
+                "result_count": 25
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-online_mr_session_list_large-4-5d62cb88",
+              "duration_ms": 41.213,
+              "metrics": {
+                "result_count": 25
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-online_mr_session_list_large-5-2ba124d8",
+              "duration_ms": 41.867,
+              "metrics": {
+                "result_count": 25
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 41.044,
+            "p50_ms": 41.624,
+            "p95_ms": 50.001,
+            "max_ms": 50.001
+          }
+        },
+        "mesh_catalog_backfill": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-mesh_catalog_backfill_large-1-72f8fed5",
+              "duration_ms": 78.212,
+              "metrics": {
+                "indexed_session_count": 8
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-mesh_catalog_backfill_large-2-b4319327",
+              "duration_ms": 17.091,
+              "metrics": {
+                "indexed_session_count": 8
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-mesh_catalog_backfill_large-3-2f178442",
+              "duration_ms": 16.067,
+              "metrics": {
+                "indexed_session_count": 8
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-mesh_catalog_backfill_large-4-4d33d487",
+              "duration_ms": 17.331,
+              "metrics": {
+                "indexed_session_count": 8
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-mesh_catalog_backfill_large-5-ce9930cd",
+              "duration_ms": 17.247,
+              "metrics": {
+                "indexed_session_count": 8
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 16.067,
+            "p50_ms": 17.247,
+            "p95_ms": 78.212,
+            "max_ms": 78.212
+          }
+        },
+        "ground_raw_ndjson_scan": {
+          "status": "PASS",
+          "runs": [
+            {
+              "run": 1,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_large-1-2ae7a966",
+              "duration_ms": 1.466,
+              "metrics": {
+                "line_count": 20000,
+                "bytes_read": 957122
+              }
+            },
+            {
+              "run": 2,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_large-2-ad784868",
+              "duration_ms": 1.289,
+              "metrics": {
+                "line_count": 20000,
+                "bytes_read": 957122
+              }
+            },
+            {
+              "run": 3,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_large-3-f190368b",
+              "duration_ms": 1.421,
+              "metrics": {
+                "line_count": 20000,
+                "bytes_read": 957122
+              }
+            },
+            {
+              "run": 4,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_large-4-53e9bc6d",
+              "duration_ms": 1.284,
+              "metrics": {
+                "line_count": 20000,
+                "bytes_read": 957122
+              }
+            },
+            {
+              "run": 5,
+              "correlation_id": "phase-c-ground_raw_ndjson_scan_large-5-60fad491",
+              "duration_ms": 1.226,
+              "metrics": {
+                "line_count": 20000,
+                "bytes_read": 957122
+              }
+            }
+          ],
+          "summary": {
+            "min_ms": 1.226,
+            "p50_ms": 1.289,
+            "p95_ms": 1.466,
+            "max_ms": 1.466
+          }
+        }
+      }
+    }
+  },
+  "isolation_root": "D:/study/NetConsole-Workspace/test-data/NetConsole/_runs/phase-c-storage-startup/phase-c-_6amgog6"
+}
