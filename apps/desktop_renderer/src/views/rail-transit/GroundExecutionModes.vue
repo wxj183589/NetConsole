@@ -1,55 +1,165 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { getGroundExecutionModes, startGroundMode } from '../../api/groundUnattended'
-import type { GroundModeActionResponse, GroundExecutionMode, GroundExecutionModes } from '../../types/groundUnattended'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
+import { getGroundExecutionModes, getGroundManagedRun, startGroundMode, stopGroundManagedRun } from '../../api/groundUnattended'
+import { ApiRequestError } from '../../api/client'
+import type { GroundModeActionResponse, GroundExecutionMode, GroundExecutionModes, GroundManagedRunKey, GroundManagedRunStatus } from '../../types/groundUnattended'
 import { SITE_CONTEXT_CHANGED_EVENT, LEGACY_SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
 const labels: Record<GroundExecutionMode, string> = {
   STANDARD: '标准采集', COLLECT_ONLY: '仅采集原始数据', OFFLINE_REPLAY: '离线重放',
 }
+const terminal = new Set(['COMPLETED', 'FAILED', 'CANCELLED'])
 const capability = ref<GroundExecutionModes | null>(null)
 const selected = ref<GroundExecutionMode>('STANDARD')
 const pending = ref(false)
+const stopping = ref(false)
 const error = ref('')
+const runError = ref('')
 const result = ref<GroundModeActionResponse | null>(null)
+const runKey = ref<GroundManagedRunKey | null>(null)
+const run = ref<GroundManagedRunStatus | null>(null)
 const current = computed(() => capability.value?.modes.find(row => row.mode === selected.value))
+const trackedCapability = computed(() => {
+  const track = runKey.value
+  if (track && capability.value?.site_id === track.site_id) return capability.value.modes.find(row => row.mode === track.mode)
+})
+const tracking = computed(() => Boolean(runKey.value && !terminal.has(run.value?.state || '')))
+const displayedProgress = computed(() => runKey.value ? run.value?.progress : result.value?.progress)
+const displayedMode = computed(() => runKey.value?.mode || result.value?.mode)
+const canStop = computed(() => tracking.value && trackedCapability.value?.can_stop
+  && !runError.value && (run.value?.state === 'RUNNING' || run.value?.state === 'QUEUED'))
 let revision = 0
+let active = false
+let timer: ReturnType<typeof setTimeout> | undefined
+let polling: AbortController | undefined
 
+function haltPolling() {
+  clearTimeout(timer)
+  timer = undefined
+  polling?.abort()
+  polling = undefined
+}
+function sameRun(key: GroundManagedRunKey, observed: GroundManagedRunStatus) {
+  return key.run_id === observed.run_id && key.site_id === observed.site_id && key.mode === observed.mode
+}
+function forgetRun() {
+  haltPolling()
+  runKey.value = null
+  run.value = null
+  runError.value = ''
+}
+async function poll() {
+  const key = runKey.value
+  if (!active || !key || !tracking.value || !trackedCapability.value?.can_status || polling || stopping.value) return
+  const generation = revision
+  const controller = new AbortController()
+  polling = controller
+  try {
+    const observed = await getGroundManagedRun(key, controller.signal)
+    if (polling !== controller || generation !== revision) return
+    if (!sameRun(key, observed)) throw new Error('后台返回的任务与当前局点不符')
+    run.value = observed
+    runError.value = ''
+  } catch (e) {
+    if (polling !== controller || generation !== revision) return
+    if (e instanceof ApiRequestError && [404, 409].includes(e.status)) {
+      forgetRun()
+      runError.value = '当前局点无此任务，或任务操作已不可用'
+      result.value = null
+      return
+    }
+    runError.value = e instanceof Error ? e.message : '尚未更新当前任务状态'
+  } finally {
+    if (polling === controller) {
+      polling = undefined
+      if (active && generation === revision && tracking.value && trackedCapability.value?.can_status) timer = setTimeout(poll, runError.value ? 5000 : 1000)
+    }
+  }
+}
 async function refresh() {
+  haltPolling()
   const generation = ++revision
   capability.value = null
-  result.value = null
   error.value = ''
   try {
     const data = await getGroundExecutionModes()
-    if (generation === revision) capability.value = data
+    if (generation !== revision) return
+    capability.value = data
+    if (runKey.value && runKey.value.site_id !== data.site_id) forgetRun()
+    void poll()
   } catch (e) {
     if (generation === revision) error.value = e instanceof Error ? e.message : '无法读取当前局点的执行模式'
   }
 }
+function siteChanged() {
+  forgetRun()
+  result.value = null
+  pending.value = false
+  stopping.value = false
+  if (active) void refresh()
+  else ++revision
+}
 async function start() {
   const mode = selected.value
-  if (!current.value?.available || !capability.value || mode === 'STANDARD' || pending.value) return
+  const site = capability.value?.site_id
+  const modeAccess = current.value
+  if (!modeAccess?.available || !site || mode === 'STANDARD' || pending.value || tracking.value) return
   const generation = revision
   pending.value = true
+  forgetRun()
   result.value = null
   error.value = ''
   try {
-    const action = await startGroundMode(mode, capability.value.site_id)
-    if (generation === revision) result.value = action
+    const action = await startGroundMode(mode, site)
+    if (generation !== revision) return
+    result.value = action
+    if (action.accepted && modeAccess.can_status && /^v2run_[0-9a-f]{32}$/.test(action.run_id)) {
+      runKey.value = { mode, run_id: action.run_id, site_id: site }
+      void poll()
+    }
   } catch (e) {
     if (generation === revision) error.value = e instanceof Error ? e.message : '任务未启动'
   } finally {
-    pending.value = false
+    if (generation === revision) pending.value = false
   }
 }
+async function stop() {
+  const key = runKey.value
+  if (!key || !canStop.value || stopping.value) return
+  const generation = revision
+  stopping.value = true
+  haltPolling()
+  try {
+    const observed = await stopGroundManagedRun(key)
+    if (generation !== revision) return
+    if (!sameRun(key, observed)) throw new Error('后台返回的任务与当前局点不符')
+    run.value = observed
+    runError.value = ''
+  } catch (e) {
+    if (generation === revision) runError.value = e instanceof Error ? e.message : '未确认停止请求'
+  } finally {
+    if (generation === revision) {
+      stopping.value = false
+      if (tracking.value && trackedCapability.value?.can_status) timer = setTimeout(poll, 1000)
+    }
+  }
+}
+function activate() {
+  if (active) return
+  active = true
+  if (!pending.value && !stopping.value) void refresh()
+}
+onActivated(activate)
+onDeactivated(() => { active = false; haltPolling() })
 onMounted(() => {
-  void refresh()
-  for (const name of [SITE_CONTEXT_CHANGED_EVENT, LEGACY_SITE_CONTEXT_CHANGED_EVENT]) window.addEventListener(name, refresh)
+  activate()
+  for (const name of [SITE_CONTEXT_CHANGED_EVENT, LEGACY_SITE_CONTEXT_CHANGED_EVENT]) window.addEventListener(name, siteChanged)
 })
 onBeforeUnmount(() => {
+  active = false
+  haltPolling()
   ++revision
-  for (const name of [SITE_CONTEXT_CHANGED_EVENT, LEGACY_SITE_CONTEXT_CHANGED_EVENT]) window.removeEventListener(name, refresh)
+  for (const name of [SITE_CONTEXT_CHANGED_EVENT, LEGACY_SITE_CONTEXT_CHANGED_EVENT]) window.removeEventListener(name, siteChanged)
 })
 </script>
 <template>
@@ -57,7 +167,7 @@ onBeforeUnmount(() => {
     <header><h1>地面无人值守 · 执行模式</h1><RouterLink :to="{ name: 'ground-unattended' }">返回标准工作区</RouterLink></header>
     <p>局点：{{ capability?.site_id || '正在读取' }}</p>
     <label>运行模式
-      <select v-model="selected" :disabled="!capability || pending" @change="result = null; error = ''">
+      <select v-model="selected" :disabled="!capability || pending || tracking" @change="forgetRun(); result = null; error = ''">
         <option v-for="item in capability?.modes || []" :key="item.mode" :value="item.mode">{{ labels[item.mode] }} · {{ item.mode }}</option>
       </select>
     </label>
@@ -65,17 +175,20 @@ onBeforeUnmount(() => {
     <p v-if="selected === 'OFFLINE_REPLAY'">只处理已登记的离线输入，不发起设备采集。</p>
     <p v-if="current && !current.available" role="status">{{ current.reason }}</p>
     <RouterLink v-if="selected === 'STANDARD' && current?.available" :to="{ name: 'ground-unattended' }">进入标准采集控制台</RouterLink>
-    <el-button v-if="selected !== 'STANDARD'" type="primary" :disabled="!current?.available || pending" :loading="pending" @click="start">执行所选模式</el-button>
-    <el-button :disabled="pending" @click="refresh">刷新可用能力</el-button>
-    <p v-if="result" role="status">{{ result.state }} · {{ result.message }} <span v-if="result.task_id">任务 {{ result.task_id }}</span></p>
-    <dl v-if="result?.progress" aria-label="本次任务处理计数">
-      <dt>{{ result.mode === 'OFFLINE_REPLAY' ? '已读取归档观测' : '已接收' }}</dt><dd>{{ result.progress.received }}</dd>
-      <dt>{{ result.mode === 'OFFLINE_REPLAY' ? '已核验原始回执' : '已确认持久化' }}</dt><dd>{{ result.progress.persisted }}</dd>
-      <dt>已解析</dt><dd>{{ result.progress.parsed }}</dd>
-      <dt>已投影</dt><dd>{{ result.progress.projected }}</dd>
-      <dt>失败</dt><dd>{{ result.progress.failed }}</dd>
-      <template v-if="result.mode !== 'OFFLINE_REPLAY'"><dt>重复原始回执</dt><dd>{{ result.progress.duplicate_raw_receipts }}</dd></template>
-      <template v-if="result.progress.last_issue"><dt>最近问题</dt><dd>{{ result.progress.last_issue }}</dd></template>
+    <el-button v-if="selected !== 'STANDARD'" type="primary" :disabled="!current?.available || pending || tracking" :loading="pending" @click="start">执行所选模式</el-button>
+    <el-button :disabled="pending || stopping" @click="refresh">刷新可用能力</el-button>
+    <el-button v-if="trackedCapability?.can_stop && tracking" data-test="stop-managed" :disabled="!canStop || stopping" :loading="stopping" @click="stop">请求停止当前任务</el-button>
+    <p v-if="runKey" role="status">任务 {{ runKey.run_id }} · {{ run?.state || '等待后台状态' }} <span v-if="run?.message">· {{ run.message }}</span></p>
+    <p v-else-if="result" role="status">{{ result.state }} · {{ result.message }} <span v-if="result.task_id">任务 {{ result.task_id }}</span></p>
+    <p v-if="runError" role="alert">{{ runError }}</p>
+    <dl v-if="displayedProgress" aria-label="本次任务处理计数">
+      <dt>{{ displayedMode === 'OFFLINE_REPLAY' ? '已读取归档观测' : '已接收' }}</dt><dd>{{ displayedProgress.received }}</dd>
+      <dt>{{ displayedMode === 'OFFLINE_REPLAY' ? '已核验原始回执' : '已确认持久化' }}</dt><dd>{{ displayedProgress.persisted }}</dd>
+      <dt>已解析</dt><dd>{{ displayedProgress.parsed }}</dd>
+      <dt>已投影</dt><dd>{{ displayedProgress.projected }}</dd>
+      <dt>失败</dt><dd>{{ displayedProgress.failed }}</dd>
+      <template v-if="displayedMode !== 'OFFLINE_REPLAY'"><dt>重复原始回执</dt><dd>{{ displayedProgress.duplicate_raw_receipts }}</dd></template>
+      <template v-if="displayedProgress.last_issue"><dt>最近问题</dt><dd>{{ displayedProgress.last_issue }}</dd></template>
     </dl>
     <p v-if="error" role="alert">{{ error }}</p>
   </section>

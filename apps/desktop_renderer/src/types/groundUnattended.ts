@@ -533,12 +533,36 @@ export interface GroundMrMonitoring {
 import type { DeviceEngineeringContext } from './deviceManagement'
 
 export type GroundExecutionMode = 'STANDARD' | 'COLLECT_ONLY' | 'OFFLINE_REPLAY'
+export type GroundManagedMode = Exclude<GroundExecutionMode, 'STANDARD'>
 export interface GroundExecutionModes {
   site_id: string
-  modes: { mode: GroundExecutionMode; available: boolean; reason: string }[]
+  modes: { mode: GroundExecutionMode; available: boolean; reason: string; can_status?: boolean; can_stop?: boolean }[]
+}
+
+export interface GroundModeProgress {
+  received: number
+  persisted: number
+  parsed: number
+  projected: number
+  failed: number
+  duplicate_raw_receipts: number
+  last_issue: string | null
 }
 
 export type GroundModeActionResponse = GroundActionResponse & {
   mode?: GroundExecutionMode
-  progress?: { received: number; persisted: number; parsed: number; projected: number; failed: number; duplicate_raw_receipts: number; last_issue: string | null }
+  progress?: GroundModeProgress
+}
+
+export interface GroundManagedRunKey {
+  site_id: string
+  mode: GroundManagedMode
+  run_id: string
+}
+
+export type GroundManagedRunState = 'QUEUED' | 'RUNNING' | 'STOP_REQUESTED' | 'COMPLETED' | 'FAILED' | 'CANCELLED'
+export interface GroundManagedRunStatus extends GroundManagedRunKey {
+  state: GroundManagedRunState
+  message: string
+  progress: GroundModeProgress | null
 }

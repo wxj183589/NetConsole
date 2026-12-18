@@ -121,3 +121,76 @@ def test_typed_engine_receipt_exposes_observed_counts_only(ground):
 def test_impossible_mode_counts_rejected(mode, counts):
     with pytest.raises(ValueError):
         GroundMeasuredModeResponseDTO(mode=mode, state="COMPLETED", progress=GroundModeProgressDTO.from_engine(counts))
+
+
+def test_managed_run_routes_validate_scope_before_status_and_stop(ground, monkeypatch):
+    from netconsole.models.api.ground_unattended import GroundModeRunStatusDTO
+
+    service, client, seen = ground
+    site = service.current_site_id()
+    mode = CollectionMode.OFFLINE_REPLAY
+    run_id = "v2run_" + "8" * 32
+    status_url = PATH + "/execution-runs/" + run_id
+    body = {"mode": "OFFLINE_REPLAY", "expected_site_id": site}
+    state = "RUNNING"
+    spoof = False
+
+    def get(site_id, selected_mode, ident):
+        seen.append(("status", site_id, selected_mode, ident))
+        if ident != run_id or not spoof and selected_mode != mode:
+            raise GroundUnattendedError("GROUND_V2_RUN_NOT_FOUND", "未找到任务", status_code=404)
+        return GroundModeRunStatusDTO(site_id="other" if spoof else site_id, mode=mode, run_id=run_id, state=state)
+
+    def stop(site_id, selected_mode, ident):
+        seen.append(("stop", site_id, selected_mode, ident))
+        return GroundModeRunStatusDTO(site_id=site_id, mode=mode, run_id=run_id, state="STOP_REQUESTED")
+
+    def old_stop(*args, **kwargs):
+        pytest.fail("the legacy stop action must not be invoked")
+
+    monkeypatch.setattr(service, "stop", old_stop)
+    service.v2_mode_ports = GroundV2ModePorts(
+        offline_replay=lambda _: GroundActionResponseDTO(state="STARTING", run_id=run_id),
+        collect_only=lambda _: GroundActionResponseDTO(state="STARTING"),
+        status=get, stop=stop,
+    )
+    modes = client.get(PATH + "/execution-modes").json()["modes"]
+    assert all(not entry["can_status"] and not entry["can_stop"] for entry in modes if entry["mode"] == "STANDARD")
+    assert all(entry["can_status"] and entry["can_stop"] for entry in modes if entry["mode"] != "STANDARD")
+    assert client.get(status_url, params=body).headers["cache-control"] == "no-store"
+    assert client.get(status_url, params=body).json()["progress"] is None
+    assert client.post(status_url + "/stop", json=body).json()["state"] == "STOP_REQUESTED"
+    assert seen.count(("stop", site, mode, run_id)) == 1
+    seen.clear()
+    assert client.get(status_url, params={**body, "expected_site_id": "wrong"}).status_code == 409
+    assert client.post(status_url + "/stop", json={**body, "expected_site_id": "wrong"}).status_code == 409
+    assert client.post(status_url + "/stop", json={**body, "mode": "STANDARD"}).status_code == 422
+    assert client.get(status_url, params={**body, "mode": "STANDARD"}).status_code == 422
+    assert client.get(status_url.replace(run_id, "legacy-run"), params=body).status_code == 422
+    assert seen == []
+    assert client.post(status_url + "/stop", json={**body, "mode": "COLLECT_ONLY"}).status_code == 404
+    assert client.post(status_url.replace(run_id, "v2run_" + "0" * 32) + "/stop", json=body).status_code == 404
+    spoof = True
+    assert client.post(status_url + "/stop", json=body).status_code == 404
+    assert not any(call[0] == "stop" for call in seen)
+    spoof = False
+    state = "COMPLETED"
+    assert client.post(status_url + "/stop", json=body).json()["state"] == "COMPLETED"
+    assert not any(call[0] == "stop" for call in seen)
+
+
+def test_unwired_managed_run_has_no_stop_or_status_even_with_start_port(ground):
+    service, client, seen = ground
+    site = service.current_site_id()
+    service.v2_mode_ports = GroundV2ModePorts(
+        collect_only=lambda _: GroundActionResponseDTO(state="COMPLETED"),
+        stop=lambda *args: seen.append(args),
+    )
+    modes = client.get(PATH + "/execution-modes").json()["modes"]
+    collect = next(mode for mode in modes if mode["mode"] == "COLLECT_ONLY")
+    assert collect["available"] and not collect["can_status"] and not collect["can_stop"]
+    url = PATH + "/execution-runs/v2run_" + "a" * 32
+    body = {"mode": "COLLECT_ONLY", "expected_site_id": site}
+    assert client.get(url, params=body).status_code == 409
+    assert client.post(url + "/stop", json=body).status_code == 409
+    assert not seen

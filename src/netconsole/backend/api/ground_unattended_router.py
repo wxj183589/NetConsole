@@ -8,7 +8,7 @@ import uuid
 from threading import Event
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Path as RoutePath, Query, Request, Response, status
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -20,6 +20,9 @@ from netconsole.models.api.ground_unattended import (
     GroundActionResponseDTO,
     GroundExecutionModesDTO,
     GroundMeasuredModeResponseDTO,
+    GroundManagedRunRequestDTO,
+    GroundModeRunStatusDTO,
+    GROUND_V2_RUN_ID_PATTERN,
     GroundStartModeDTO,
     GroundHistoryExportRequestDTO,
     GroundArchiveDTO,
@@ -290,6 +293,41 @@ def update_profile(
 def get_execution_modes(request: Request) -> GroundExecutionModesDTO:
     service = _service(request)
     return _call(lambda: service.execution_modes(service.current_site_id()))
+
+
+@router.get("/execution-runs/{run_id}", response_model=GroundModeRunStatusDTO)
+def get_execution_run(
+    request: Request,
+    response: Response,
+    run_id: str = RoutePath(pattern=GROUND_V2_RUN_ID_PATTERN),
+    mode: Literal[CollectionMode.COLLECT_ONLY, CollectionMode.OFFLINE_REPLAY] = Query(),
+    expected_site_id: str = Query(min_length=1, max_length=255),
+) -> GroundModeRunStatusDTO:
+    response.headers["Cache-Control"] = "no-store"
+    return _managed_run_call(request, run_id, expected_site_id, mode, stop=False)
+
+
+@router.post("/execution-runs/{run_id}/stop", response_model=GroundModeRunStatusDTO)
+def stop_execution_run(
+    request: Request, payload: GroundManagedRunRequestDTO,
+    run_id: str = RoutePath(pattern=GROUND_V2_RUN_ID_PATTERN),
+) -> GroundModeRunStatusDTO:
+    return _managed_run_call(request, run_id, payload.expected_site_id, payload.mode, stop=True)
+
+
+def _managed_run_call(
+    request: Request, run_id: str, expected_site_id: str, mode: CollectionMode, *, stop: bool
+) -> GroundModeRunStatusDTO:
+    service = _service(request)
+
+    def dispatch() -> GroundModeRunStatusDTO:
+        site_id = service.current_site_id()
+        if expected_site_id != site_id:
+            raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，请重新加载", status_code=409)
+        command = service.stop_managed_run if stop else service.managed_run_status
+        return command(site_id, mode, run_id)
+
+    return _call(dispatch)
 
 
 async def _reject_null_start_mode(request: Request) -> None:

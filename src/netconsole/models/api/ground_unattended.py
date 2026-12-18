@@ -1233,6 +1233,8 @@ class GroundModeAvailabilityDTO(ApiModel):
     mode: CollectionMode
     available: bool
     reason: str = ""
+    can_status: bool = False
+    can_stop: bool = False
 
 
 class GroundExecutionModesDTO(ApiModel):
@@ -1275,14 +1277,45 @@ class GroundMeasuredModeResponseDTO(GroundActionResponseDTO):
 
     @model_validator(mode="after")
     def validate_stage_counts(self) -> GroundMeasuredModeResponseDTO:
-        p = self.progress
-        if not (p.projected <= p.parsed <= p.persisted <= p.received and p.duplicate_raw_receipts <= p.persisted):
-            raise ValueError("invalid engine stage counts")
-        if self.mode is CollectionMode.COLLECT_ONLY and (p.parsed or p.projected):
-            raise ValueError("collect-only cannot report business processing")
-        if self.mode is CollectionMode.OFFLINE_REPLAY and (p.received != p.persisted or p.duplicate_raw_receipts):
-            raise ValueError("offline input counts refer to verified existing receipts")
+        _validate_mode_progress(self.mode, self.progress)
         return self
+
+
+GROUND_V2_RUN_ID_PATTERN = r"^v2run_[0-9a-f]{32}$"
+
+
+class GroundManagedRunRequestDTO(ApiModel):
+    mode: Literal[CollectionMode.COLLECT_ONLY, CollectionMode.OFFLINE_REPLAY]
+    expected_site_id: str = Field(min_length=1, max_length=255)
+
+
+GroundModeRunState = Literal["QUEUED", "RUNNING", "STOP_REQUESTED", "COMPLETED", "FAILED", "CANCELLED"]
+
+
+class GroundModeRunStatusDTO(ApiModel):
+    mode: CollectionMode
+    site_id: str = Field(min_length=1, max_length=255)
+    run_id: str = Field(pattern=GROUND_V2_RUN_ID_PATTERN)
+    state: GroundModeRunState
+    progress: GroundModeProgressDTO | None = None
+    message: str = ""
+
+    @model_validator(mode="after")
+    def validate_scope_and_stage_counts(self) -> GroundModeRunStatusDTO:
+        if self.mode is CollectionMode.STANDARD:
+            raise ValueError("legacy standard runs are not managed by V2")
+        if self.progress is not None:
+            _validate_mode_progress(self.mode, self.progress)
+        return self
+
+
+def _validate_mode_progress(mode: CollectionMode, p: GroundModeProgressDTO) -> None:
+    if not (p.projected <= p.parsed <= p.persisted <= p.received and p.duplicate_raw_receipts <= p.persisted):
+        raise ValueError("invalid engine stage counts")
+    if mode is CollectionMode.COLLECT_ONLY and (p.parsed or p.projected):
+        raise ValueError("collect-only cannot report business processing")
+    if mode is CollectionMode.OFFLINE_REPLAY and (p.received != p.persisted or p.duplicate_raw_receipts):
+        raise ValueError("offline input counts refer to verified existing receipts")
 
 
 class GroundQuickPingTargetDTO(ApiModel):

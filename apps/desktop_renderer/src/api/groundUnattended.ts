@@ -4,7 +4,7 @@ import type { BackendDownloadRequest } from '../../../desktop_electron/src/share
 import type {
   HeartbeatConfig, HeartbeatRuntime,
   GroundDeepTaskPage,
-  GroundExecutionMode, GroundExecutionModes, GroundModeActionResponse, GroundActionResponse, GroundArchive, GroundArchiveDetail, GroundDeepCollection, GroundDeepCollectionRecordPage, GroundPage, GroundPingTarget,
+  GroundExecutionModes, GroundModeActionResponse, GroundManagedMode, GroundManagedRunKey, GroundManagedRunStatus, GroundActionResponse, GroundArchive, GroundArchiveDetail, GroundDeepCollection, GroundDeepCollectionRecordPage, GroundPage, GroundPingTarget,
   GroundProfile, GroundStatus, GroundTimelineEvent, GroundTrain, GroundHealth, GroundInventorySummary, GroundRawFile, GroundTrainPolicy,
   GroundOperation, GroundPingSeries, GroundPingSample, GroundRun, GroundSyslogRecord, GroundPagedResult,
   GroundSyslogDeleteAccepted, GroundSyslogDeletePreview, GroundSyslogDeletePreviewRequest,
@@ -82,8 +82,14 @@ export const getGroundArpStatus = (options: RequestInit = {}): Promise<GroundArp
 export const refreshGroundArp = (reason = 'manual'): Promise<GroundArpStatus> => apiRequest(`${root}/arp/refresh`, { method: 'POST', body: JSON.stringify({ reason }) })
 export const saveGroundProfile = (value: GroundProfile & { external_syslog_address_confirmation?: boolean }): Promise<GroundProfile> => apiRequest(`${root}/profile`, { method: 'PUT', body: JSON.stringify(value) })
 export const getGroundExecutionModes = (): Promise<GroundExecutionModes> => apiRequest(`${root}/execution-modes`)
-export const startGroundMode = (mode: Exclude<GroundExecutionMode, 'STANDARD'>, siteId: string): Promise<GroundModeActionResponse> =>
+export const startGroundMode = (mode: GroundManagedMode, siteId: string): Promise<GroundModeActionResponse> =>
   apiRequest(`${root}/start`, { method: 'POST', body: JSON.stringify({ mode, expected_site_id: siteId }) })
+export const getGroundManagedRun = ({ run_id, site_id, mode }: GroundManagedRunKey, signal?: AbortSignal): Promise<GroundManagedRunStatus> => {
+  const scope = new URLSearchParams({ expected_site_id: site_id, mode })
+  return apiRequest(`${root}/execution-runs/${encodeURIComponent(run_id)}?${scope}`, { signal, coalesce: false })
+}
+export const stopGroundManagedRun = ({ run_id, site_id, mode }: GroundManagedRunKey): Promise<GroundManagedRunStatus> =>
+  apiRequest(`${root}/execution-runs/${encodeURIComponent(run_id)}/stop`, { method: 'POST', body: JSON.stringify({ expected_site_id: site_id, mode }) })
 export const startGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/start`, { method: 'POST' })
 export const pauseGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/pause`, { method: 'POST' })
 export const resumeGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/resume`, { method: 'POST' })
