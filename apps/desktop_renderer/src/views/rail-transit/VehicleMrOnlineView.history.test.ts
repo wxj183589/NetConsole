@@ -3,7 +3,6 @@ import { flushPromises, shallowMount } from '@vue/test-utils'
 import { it, expect, vi } from 'vitest'
 import View from './VehicleMrOnlineView.vue'
 import Evidence from '../../components/rail-transit/VehicleHistorySignalEvidence.vue'
-import Table from '../../components/table/NcDataTable.vue'
 
 const api = vi.hoisted(() => ({
   listVehicleMrOnline: vi.fn(), getVehicleMrOnlineDetail: vi.fn(), listVehicleMrEvents: vi.fn(),
@@ -29,14 +28,14 @@ it('keeps evidence and history rows on the newest selected train when requests f
     stubs: { NcFloatingWindow: {template: '<div><slot /></div>'}, VehicleHistorySignalEvidence: false },
   } })
   await flushPromises()
-  const list = w.findAllComponents(Table)[0]
+  const list = w.findAllComponents({ name: 'NcDataTable' })[0]
   list.vm.$emit('row-dblclick', a); await flushPromises()
   expect(w.findComponent(Evidence).exists()).toBe(false)
   list.vm.$emit('row-dblclick', b); await flushPromises()
   expect(w.getComponent(Evidence).text()).toContain('TC2：1 / 1')
   finishA({items: [{car_end_label:'TC1', rssi:33}]}); await flushPromises()
   expect(w.getComponent(Evidence).text()).toContain('TC1：无记录')
-  const history = w.findAllComponents(Table).find(t => t.props('tableId') === 'rail-vehicle-mr-online-history')
+  const history = w.findAllComponents({ name: 'NcDataTable' }).find(t => t.props('tableId') === 'rail-vehicle-mr-online-history')
   expect(history?.props('data')).toEqual([{car_end_label:'TC2', rssi:0}])
   w.unmount()
 })
