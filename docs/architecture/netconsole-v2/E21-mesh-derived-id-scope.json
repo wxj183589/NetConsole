@@ -1,0 +1,35 @@
+{
+  "baseline": "cee2bf7be8245d072820e315484ccf4733ab6c5e",
+  "bulk_complete": "adf2d57ccc10f130aa8b399da285786f4e1a120adb0f1e088135f9369b6804bf",
+  "event_count_by_raw_sha256": {
+    "67b0ce25c91355ebe61f5d1504a4af6598827552378cc040b08664e22e8b3dd7": 12,
+    "99bc1fd0878a74c8aca16802dcdc8f26ddff1bfc6d78846a220a5a2fa674bdd9": 10
+  },
+  "incremental_complete": "22f1367b4da2fd8c2bc7a403882b66380db942aeaaae4916cf24710ed860f2a3",
+  "old_complete_after": "42952d8053559bad0eb7fd29aa426b9c690fe84f0399409f5e9fea49c4adca48",
+  "old_complete_before": "a9a164301fadb848d8b779272360cd13fab88e8ef08528f0a17c74148624fcfb",
+  "old_event_id_before_after": [
+    11,
+    21
+  ],
+  "old_first_segment_id_before_after": [
+    13,
+    25
+  ],
+  "segment_count_by_raw_sha256": {
+    "67b0ce25c91355ebe61f5d1504a4af6598827552378cc040b08664e22e8b3dd7": 14,
+    "99bc1fd0878a74c8aca16802dcdc8f26ddff1bfc6d78846a220a5a2fa674bdd9": 12
+  },
+  "semantic_rows_and_report_sha256": "247586894a31006bc8b36450ae3e104e6f9db8859865c1e135a5ea3040df6aba",
+  "similar_distinct_event": {
+    "event_type": "ACTIVE_SWITCH",
+    "from_peer_mac": "02:00:00:00:00:01",
+    "local_radio": 1,
+    "timestamp": "2026-10-20 03:04:09.004",
+    "to_peer_mac": "02:00:00:00:00:02"
+  },
+  "source_sha256": [
+    "99bc1fd0878a74c8aca16802dcdc8f26ddff1bfc6d78846a220a5a2fa674bdd9",
+    "67b0ce25c91355ebe61f5d1504a4af6598827552378cc040b08664e22e8b3dd7"
+  ]
+}
