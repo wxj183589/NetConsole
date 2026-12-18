@@ -32,6 +32,11 @@ const segmentLabels = {
   NOT_SEALED: '未封段',
   SEAL_FAILED: '封段失败，已确认原始数据保留',
 } as const
+const transferLabels = {
+  EXPORTED: '隔离导出包已写入并回读校验',
+  NOT_EXPORTED: '本次未生成导出包',
+  EXPORT_UNCONFIRMED: '导出未确认，封段原数据保留',
+} as const
 const displayedMode = computed(() => runKey.value?.mode || result.value?.mode)
 const canStop = computed(() => tracking.value && trackedCapability.value?.can_stop
   && !runError.value && (run.value?.state === 'RUNNING' || run.value?.state === 'QUEUED'))
@@ -197,7 +202,7 @@ onBeforeUnmount(() => {
       <template v-if="displayedMode !== 'OFFLINE_REPLAY'"><dt>重复原始回执</dt><dd>{{ displayedProgress.duplicate_raw_receipts }}</dd></template>
       <template v-if="displayedProgress.raw_segment_state">
         <dt>原始数据封段</dt><dd>{{ segmentLabels[displayedProgress.raw_segment_state] }}</dd>
-        <dt>导出</dt><dd>本次未生成导出包</dd>
+        <dt>导出</dt><dd>{{ displayedProgress.raw_transfer_state ? transferLabels[displayedProgress.raw_transfer_state] : '未配置导出' }}</dd>
       </template>
       <template v-if="displayedProgress.last_issue"><dt>最近问题</dt><dd>{{ displayedProgress.last_issue }}</dd></template>
     </dl>

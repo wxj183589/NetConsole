@@ -548,6 +548,7 @@ export interface GroundModeProgress {
   failed: number
   duplicate_raw_receipts: number
   raw_segment_state?: 'SEALED' | 'SEALED_PARTIAL' | 'NOT_SEALED' | 'SEAL_FAILED' | null
+  raw_transfer_state?: 'EXPORTED' | 'NOT_EXPORTED' | 'EXPORT_UNCONFIRMED' | null
   last_issue: string | null
 }
 

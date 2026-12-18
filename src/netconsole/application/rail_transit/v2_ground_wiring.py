@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from threading import Event
 
 from netconsole.core.v2_collection_engine import (
@@ -17,6 +18,7 @@ from netconsole.core.v2_collection_engine import (
     Received,
     SegmentState,
     StreamKey,
+    TransferState,
     VerifiedReplay,
     check_pressure,
 )
@@ -30,6 +32,7 @@ from netconsole.services.v2_ground_run_registry import GroundRunRegistry
 from netconsole.services.v2_h3c_optical_replay import H3COpticalReplay
 from netconsole.services.v2_syslog_history_replay import SyslogHistoryReplay
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
+from netconsole.storage.v2_sealed_transfer import export_sealed_transfer
 from netconsole.services.ground_unattended.application_service import GroundUnattendedError, GroundV2ModePorts
 
 
@@ -40,6 +43,7 @@ class CapturePorts:
     read: Callable[[str, float, Event], Capture]
     confirm: Callable[[Received], DurableReceipt]
     segment: FileReceiptSink | None = None
+    transfer_destination: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +147,10 @@ class GroundV2Wiring:
         self._require_scope(site, opts.stream)
         if opts.segment is not None and (type(opts.segment) is not FileReceiptSink or opts.segment.stream != opts.stream):
             raise GroundUnattendedError("GROUND_V2_SCOPE", "原始数据封段与采集作用域不符", status_code=409)
+        if opts.transfer_destination is not None and (
+            opts.segment is None or not isinstance(opts.transfer_destination, Path)
+        ):
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "导出必须使用本地登记的封段和目标", status_code=409)
         outcome = self.engine.execute(
             CollectionMode.COLLECT_ONLY, stream=opts.stream, stop=stop, timeout_s=5,
             selectors=opts.selectors, acquire=opts.read, persist=opts.confirm,
@@ -150,6 +158,8 @@ class GroundV2Wiring:
         )
         if opts.segment is None:
             return outcome
+        if opts.transfer_destination is not None:
+            outcome = replace(outcome, raw_transfer_state=TransferState.NOT_EXPORTED)
         if not outcome.persisted or outcome.received != outcome.persisted:
             return replace(outcome, raw_segment_state=SegmentState.NOT_SEALED)
         try:
@@ -158,7 +168,17 @@ class GroundV2Wiring:
             return replace(outcome, raw_segment_state=SegmentState.SEAL_FAILED,
                            last_issue=CollectionIssue.SEAL_FAILED, failed=outcome.failed + 1)
         complete = outcome.persisted == len(opts.selectors) and not outcome.failed and outcome.last_issue is None
-        return replace(outcome, raw_segment_state=SegmentState.SEALED if complete else SegmentState.SEALED_PARTIAL)
+        outcome = replace(outcome, raw_segment_state=SegmentState.SEALED if complete else SegmentState.SEALED_PARTIAL)
+        if not complete or opts.transfer_destination is None:
+            return outcome
+        try:
+            export_sealed_transfer(opts.segment, opts.transfer_destination)
+        except (OSError, RuntimeError, ValueError):
+            # May include a post-publication directory fsync failure. Never
+            # advertise absence or claim success on uncertain publication.
+            return replace(outcome, raw_transfer_state=TransferState.EXPORT_UNCONFIRMED,
+                           last_issue=CollectionIssue.EXPORT_UNCONFIRMED, failed=outcome.failed + 1)
+        return replace(outcome, raw_transfer_state=TransferState.EXPORTED)
 
     def _replay(self, site: str) -> GroundActionResponseDTO:
         return self._start(site, CollectionMode.OFFLINE_REPLAY, lambda stop, observe: self._play(site, stop, observe))

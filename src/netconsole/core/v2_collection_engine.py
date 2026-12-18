@@ -56,6 +56,7 @@ class CollectionIssue(str, Enum):
     RESOURCE_STOP = "RESOURCE_STOP"
     RESOURCE_UNAVAILABLE = "RESOURCE_UNAVAILABLE"
     SEAL_FAILED = "SEAL_FAILED"
+    EXPORT_UNCONFIRMED = "EXPORT_UNCONFIRMED"
 
 
 class SegmentState(str, Enum):
@@ -63,6 +64,13 @@ class SegmentState(str, Enum):
     SEALED_PARTIAL = "SEALED_PARTIAL"
     NOT_SEALED = "NOT_SEALED"
     SEAL_FAILED = "SEAL_FAILED"
+
+
+
+class TransferState(str, Enum):
+    EXPORTED = "EXPORTED"
+    NOT_EXPORTED = "NOT_EXPORTED"
+    EXPORT_UNCONFIRMED = "EXPORT_UNCONFIRMED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +134,7 @@ class CollectionProgress:
     dispatched: int = 0
     deferred: int = 0
     raw_segment_state: SegmentState | None = None
+    raw_transfer_state: TransferState | None = None
 
     @property
     def unfinished_raw(self) -> int:
@@ -338,6 +347,11 @@ class CollectionEngine:
             if boundary := halted() or check_pressure(pressure, analysis=True):
                 issue = boundary
                 deferred += 1
+                report()
+                if boundary is CollectionIssue.ANALYSIS_DEFERRED and mode is CollectionMode.STANDARD:
+                    # Soft pressure defers only business work; continue acquiring
+                    # and confirming Raw while disk and admission permit it.
+                    continue
                 break
             if dispatch is not None:
                 try:

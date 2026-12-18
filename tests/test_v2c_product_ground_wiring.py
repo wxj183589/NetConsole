@@ -3,6 +3,7 @@
 import os
 import tempfile
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
@@ -27,6 +28,7 @@ from netconsole.core.v2_identity_contract import (
 )
 from netconsole.repositories.v2_shadow import FactKind, Shadow
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
+from netconsole.storage.v2_sealed_transfer import SealedTransferPin, verify_sealed_transfer
 
 API = "/api/rail-transit/ground-unattended"
 
@@ -36,7 +38,8 @@ def uid(n):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="product Raw slice is POSIX TEST only")
-def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch):
+@pytest.mark.parametrize("transfer_fails", [False, True])
+def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch, transfer_fails):
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
@@ -55,6 +58,14 @@ def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch):
         monkeypatch.setenv("NETCONSOLE_V2_SITE_UUID", shadow.site)
         stream = StreamKey(*(uid(n) for n in (1, 2, 3, 4)))
         sink = FileReceiptSink(root / "v2-capture", stream)
+        transfer = root / "v2-transfer" / "ground-fixture.zip"
+        transfer.parent.mkdir(mode=0o700)
+        if transfer_fails:
+            def unavailable_export(*_args):
+                raise OSError("simulated archive publication failure")
+
+            monkeypatch.setattr("netconsole.application.rail_transit.v2_ground_wiring.export_sealed_transfer",
+                                unavailable_export)
         fixture = b'{"resp":{"host":"192.0.2.11","seq":1,"rtt":2.5}}\r\n'
         calls = []
 
@@ -83,7 +94,8 @@ def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch):
         key = ObservationKey(stream, 1)
         wiring = GroundV2Wiring(
             DEFAULT_SITE, shadow.site, CollectionEngine(),
-            capture=lambda: CapturePorts(stream, ("fixture_probe",), receive, confirm, segment=sink),
+            capture=lambda: CapturePorts(stream, ("fixture_probe",), receive, confirm, segment=sink,
+                                         transfer_destination=transfer),
             replay=lambda: ReplayPorts(stream, lambda: (sink.replay(key),), parse, project),
         )
         app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=active), ground_v2_wiring=wiring)
@@ -106,9 +118,18 @@ def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch):
             assert not calls
 
             collected = client.post(API + "/start", json={"mode": "COLLECT_ONLY", "expected_site_id": DEFAULT_SITE})
-            assert collected.status_code == 202 and collected.json()["state"] == "COMPLETED", collected.text
-            assert collected.json()["progress"]["raw_segment_state"] == "SEALED"
-            assert sink.verify_seal().confirmed_count == 1
+            assert collected.status_code == 202
+            assert collected.json()["state"] == ("ERROR" if transfer_fails else "COMPLETED"), collected.text
+            stage = collected.json()["progress"]
+            assert stage["raw_segment_state"] == "SEALED"
+            assert stage["raw_transfer_state"] == ("EXPORT_UNCONFIRMED" if transfer_fails else "EXPORTED")
+            seal = sink.verify_seal()
+            assert seal.confirmed_count == 1
+            if transfer_fails:
+                assert not transfer.exists()
+            else:
+                pin = SealedTransferPin(stream, seal.ordered_receipts_sha256, sha256(transfer.read_bytes()).hexdigest())
+                assert verify_sealed_transfer(transfer, expected=pin).seal == seal
             assert calls == [("read", "fixture_probe")]
             assert sink.replay(key).received.capture.payload == fixture
             catalog = "/api/v2/sites/" + shadow.site + "/observations/" + "/".join(uid(n) for n in (2, 3, 4)) + "/1"
@@ -147,8 +168,6 @@ def test_product_offline_optical_readback_and_repeat_never_invoke_capture(monkey
     task = repository_workspace_root() / "test-data" / "NetConsole" / "_runs" / "c11-optical-product"
     task.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=task) as temporary, tempfile.TemporaryDirectory(prefix="nc-optical-", dir="/tmp") as raw:
-        from hashlib import sha256
-
         root = Path(temporary).resolve()
         active = root / "active"
         monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
@@ -220,6 +239,8 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
         stream = StreamKey(*(uid(n) for n in (1, 2, 3, 4)))
         raw = root / "v2-capture"
         receipt_store = FileReceiptSink(raw, stream)
+        transfer = root / "v2-transfer" / "incomplete.zip"
+        transfer.parent.mkdir(mode=0o700)
         run_root = root / "v2-run-registry"
         run_root.mkdir(mode=0o700)
         runs = GroundRunRegistry(run_root, active_data_root=active)
@@ -241,7 +262,8 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
 
         wiring = GroundV2Wiring(
             DEFAULT_SITE, shadow.site, CollectionEngine(),
-            capture=lambda: CapturePorts(stream, ("first", "second"), receive, confirm, segment=receipt_store),
+            capture=lambda: CapturePorts(stream, ("first", "second"), receive, confirm, segment=receipt_store,
+                                         transfer_destination=transfer),
             runs=runs, resource_probe=probe,
             budget=ResourceBudget(disk_reserve_bytes=1, disk_soft_bytes=2),
         )
@@ -285,6 +307,7 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
             ended = result(client, run_id)
             assert ended["state"] == "CANCELLED" and ended["progress"]["persisted"] == 1
             assert ended["progress"]["raw_segment_state"] == "SEALED_PARTIAL"
+            assert ended["progress"]["raw_transfer_state"] == "NOT_EXPORTED" and not transfer.exists()
             assert receipt_store.verify_seal().confirmed_count == 1
             assert receipt_store.replay(ObservationKey(stream, 1)).received.capture.payload.startswith(b"already received")
             write_failed.set()

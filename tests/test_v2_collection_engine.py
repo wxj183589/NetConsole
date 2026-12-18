@@ -208,7 +208,7 @@ def test_soft_pressure_preserves_standard_raw_for_later_replay_without_parsing()
         parse=lambda _: pytest.fail("pressure must defer business processing"),
         project=lambda *_a: pytest.fail("pressure must defer business projection"),
     ))
-    assert (result.received, result.persisted, result.parsed, result.deferred) == (1, 1, 0, 1)
+    assert (result.received, result.persisted, result.parsed, result.deferred) == (2, 2, 0, 2)
     assert result.last_issue is CollectionIssue.ANALYSIS_DEFERRED
 
 

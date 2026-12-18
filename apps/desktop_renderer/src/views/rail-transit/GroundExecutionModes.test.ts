@@ -58,7 +58,7 @@ describe('existing Ground route mode selection', () => {
     api.start.mockResolvedValueOnce({
       state: 'ERROR', message: '采集中止', mode: 'COLLECT_ONLY',
       progress: { received: 1, persisted: 1, parsed: 0, projected: 0, failed: 0,
-        duplicate_raw_receipts: 0, last_issue: 'CANCELLED', raw_segment_state: 'SEALED_PARTIAL' },
+        duplicate_raw_receipts: 0, last_issue: 'CANCELLED', raw_segment_state: 'SEALED_PARTIAL', raw_transfer_state: 'NOT_EXPORTED' },
     })
     const wrapper = mount(GroundExecutionModes, options)
     await flushPromises()
