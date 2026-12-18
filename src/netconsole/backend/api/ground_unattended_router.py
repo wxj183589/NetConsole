@@ -15,8 +15,11 @@ from starlette.concurrency import run_in_threadpool
 from netconsole.backend.api.feature_access import require_feature
 from netconsole.backend.api.site_scope import same_site_reference
 from netconsole.core import app_logger
+from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.models.api.ground_unattended import (
     GroundActionResponseDTO,
+    GroundExecutionModesDTO,
+    GroundStartModeDTO,
     GroundHistoryExportRequestDTO,
     GroundArchiveDTO,
     GroundArchiveDetailDTO,
@@ -282,13 +285,41 @@ def update_profile(
     return _call(lambda: _service(request).update_profile(_site_id(request), payload))
 
 
+@router.get("/execution-modes", response_model=GroundExecutionModesDTO)
+def get_execution_modes(request: Request) -> GroundExecutionModesDTO:
+    service = _service(request)
+    return _call(lambda: service.execution_modes(service.current_site_id()))
+
+
+async def _reject_null_start_mode(request: Request) -> None:
+    # Explicit JSON null is not an old bodyless request; it must not start live work.
+    if (await request.body()).strip() == b"null":
+        raise HTTPException(status_code=422, detail="显式请求正文必须包含运行模式")
+
+
 @router.post(
     "/start",
+    dependencies=[Depends(_reject_null_start_mode)],
     response_model=GroundActionResponseDTO,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def start(request: Request) -> GroundActionResponseDTO:
-    return _call(lambda: _service(request).start_now(_site_id(request)))
+def start(request: Request, payload: GroundStartModeDTO | None = None) -> GroundActionResponseDTO:
+    # Never let an unrecognised mode transport silently become a legacy live start.
+    if request.query_params:
+        raise HTTPException(status_code=422, detail="执行模式与局点必须放在请求正文中")
+    service = _service(request)
+
+    def dispatch() -> GroundActionResponseDTO:
+        site_id = service.current_site_id()
+        if payload is None:
+            return service.start_now(site_id)
+        if payload.mode is not CollectionMode.STANDARD and not payload.expected_site_id:
+            raise GroundUnattendedError("GROUND_EXPECTED_SITE_REQUIRED", "此模式必须明确目标局点", status_code=422)
+        if payload.expected_site_id and payload.expected_site_id != site_id:
+            raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，请重新加载", status_code=409)
+        return service.start_now(site_id, mode=payload.mode)
+
+    return _call(dispatch)
 
 
 @router.post(

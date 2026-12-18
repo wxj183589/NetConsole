@@ -41,6 +41,7 @@ function openQuickPing(mrId: string) {
         <h1>{{ t('ground.live_title', '地面无人值守 · 实时采集') }}</h1>
       </div>
       <div class="heading-actions">
+        <RouterLink :to="{ name: 'ground-unattended', query: { tab: 'execution' } }">执行模式</RouterLink>
         <RouterLink v-if="tabVisible('archives') && tabEnabled('archives')" :to="{ name: 'ground-unattended-replay' }">{{ t('ground.replay_title', '归档回放') }}</RouterLink>
         <RouterLink v-if="isFeatureVisible('module.online_mr') && isFeatureEnabled('module.online_mr')" :to="{ name: 'online-mr-realtime' }">{{ t('ground.vehicle_mr_link', '车载 MR') }}</RouterLink>
         <el-button :icon="Refresh" circle :title="t('common.refresh', '刷新')" @click="loadAll()" />

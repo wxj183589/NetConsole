@@ -81,3 +81,12 @@ R2.3 位置语义：Event Time 不可信时使用 Receive Time 并标记时间�
 - [数据布局](../../../../docs/storage/DATA_LAYOUT.md)
 - [Online MR](../../../../docs/rail-transit/online-mr/README.md)
 - [项目架构](../../../../docs/ARCHITECTURE.md)
+
+### V2-C 执行模式（产品入口，隔离验证）
+既有标准工作区和无正文的 `POST /start` 沿用原主管调度；不默认启用 V2。
+从标题栏“执行模式”进入轻量任务控件，该控件不会挂载标准工作区或其高频图表。
+`GET /execution-modes` 返回后端绑定局点和各端口实际可用状态；非标准
+`POST /start` 发送 `{mode, expected_site_id}`。错站、未知模式、未接线和未隔离时
+拒绝执行，不自动回退。COLLECT_ONLY 只调用原始采集端口；OFFLINE_REPLAY 只调用离线端口。
+只有显式 TEST、测试数据根、禁止生产写入、启动即禁用旧采集的进程才可绑定非标准任务。
+能力表不是设备验收；不得将 `available=false` 的来源视为已迁移，也不表示整个产品已可使用该模式。

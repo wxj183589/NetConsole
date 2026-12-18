@@ -9,7 +9,8 @@ import re
 import shutil
 import sqlite3
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from time import monotonic
@@ -19,12 +20,17 @@ from netconsole.core import app_logger
 from netconsole.core.database import Database
 from netconsole.core.model_projection import project_row_for_model
 from netconsole.core.paths import PathResolver
+from netconsole.core.runtime_environment import production_write_allowed, runtime_mode
+from netconsole.core.runtime_mode import DataEnvironmentMode, RuntimeMode
+from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.models.task_state import TaskState
 from netconsole.services.site_manager import SiteManager
 from netconsole.services.ground_unattended.heartbeat_supervisor import HEARTBEAT_STREAM_ID
 from netconsole.models.api.ground_unattended import (
     GroundApIdentityDiagnosticsDTO,
     GroundActionResponseDTO,
+    GroundExecutionModesDTO,
+    GroundModeAvailabilityDTO,
     GroundArchiveDTO,
     GroundArchiveDetailDTO,
     GroundArchiveFileDTO,
@@ -228,6 +234,14 @@ def _syslog_position_projection(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class GroundV2ModePorts:
+    """Site-bound finite task entries; the replay port has no capture capability."""
+
+    collect_only: Callable[[str], GroundActionResponseDTO] | None = None
+    offline_replay: Callable[[str], GroundActionResponseDTO] | None = None
+
+
 class GroundUnattendedApplicationService:
     def __init__(
         self,
@@ -243,12 +257,15 @@ class GroundUnattendedApplicationService:
         ap_identity_query_service: ApIdentityMapService | None = None,
         quick_ping_service: QuickPingService | None = None,
         task_service: TaskApplicationService | None = None,
+        v2_mode_ports: GroundV2ModePorts | None = None,
     ) -> None:
         self.paths = paths
         self.site_id = site_id
         self.repository = repository
         self.supervisor = supervisor
         self.task_service = task_service
+        self.v2_mode_ports = v2_mode_ports or GroundV2ModePorts()
+        self._legacy_collection_disabled_at_init = self._legacy_collection_disabled()
         self.quick_ping = quick_ping_service or QuickPingService(
             site_id=site_id,
             output_root=paths.ground_unattended_root(site_id),
@@ -1582,8 +1599,42 @@ class GroundUnattendedApplicationService:
             updated_at=datetime.now().astimezone().isoformat(timespec="milliseconds"),
         )
 
-    def start_now(self, site_id: str) -> GroundActionResponseDTO:
+    @staticmethod
+    def _legacy_collection_disabled() -> bool:
+        return os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() == "disabled"
+
+    def _mode_reason(self, mode: CollectionMode) -> str:
+        if mode is CollectionMode.STANDARD:
+            return "本进程已禁用传统现场采集" if (self._legacy_collection_disabled_at_init or self._legacy_collection_disabled()) else ""
+        if not (self._legacy_collection_disabled_at_init and self._legacy_collection_disabled()
+                and runtime_mode() is RuntimeMode.TEST and not production_write_allowed()
+                and self.paths.data_environment.mode is DataEnvironmentMode.TEST):
+            return "仅允许在已禁用传统采集的隔离测试进程中执行"
+        port = (self.v2_mode_ports.collect_only if mode is CollectionMode.COLLECT_ONLY
+                else self.v2_mode_ports.offline_replay)
+        return "" if callable(port) else "当前局点未接入此模式，不会改用传统采集"
+
+    def execution_modes(self, site_id: str) -> GroundExecutionModesDTO:
         self._require_site(site_id)
+        rows = []
+        for mode in CollectionMode:
+            reason = self._mode_reason(mode)
+            rows.append(GroundModeAvailabilityDTO(mode=mode, available=not reason, reason=reason))
+        return GroundExecutionModesDTO(site_id=site_id, modes=rows)
+
+    def start_now(
+        self, site_id: str, *, mode: CollectionMode = CollectionMode.STANDARD
+    ) -> GroundActionResponseDTO:
+        self._require_site(site_id)
+        if not isinstance(mode, CollectionMode):
+            raise GroundUnattendedError("GROUND_UNKNOWN_MODE", "未知无人值守执行模式", status_code=422)
+        if mode is not CollectionMode.STANDARD:
+            reason = self._mode_reason(mode)
+            if reason:
+                raise GroundUnattendedError("GROUND_MODE_UNAVAILABLE", reason, status_code=409)
+            if mode is CollectionMode.COLLECT_ONLY:
+                return self.v2_mode_ports.collect_only(site_id)
+            return self.v2_mode_ports.offline_replay(site_id)
         self._require_collection_enabled()
         profile = self.repository.get_profile()
         if not profile.enabled:
@@ -5212,9 +5263,8 @@ class GroundUnattendedApplicationService:
                 "SITE_MISMATCH", "请求局点必须与当前局点一致", status_code=409
             )
 
-    @staticmethod
-    def _require_collection_enabled() -> None:
-        if os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() == "disabled":
+    def _require_collection_enabled(self) -> None:
+        if self._legacy_collection_disabled_at_init or self._legacy_collection_disabled():
             raise GroundUnattendedError(
                 "GROUND_COLLECTION_DISABLED",
                 "当前 DEV 回放运行时已禁用现场采集",

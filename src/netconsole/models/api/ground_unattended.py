@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
 
+from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.models.api.common import ApiModel
 from netconsole.models.api.device_detail import DeviceEngineeringContextDTO
 from netconsole.models.api.online_mr_control import OnlineMrWebFpingDTO
@@ -1221,6 +1222,22 @@ class GroundArchiveDetailDTO(ApiModel):
     validation: GroundArchiveValidationDTO = Field(
         default_factory=GroundArchiveValidationDTO
     )
+
+
+class GroundStartModeDTO(ApiModel):
+    mode: CollectionMode
+    expected_site_id: str = Field(default="", max_length=255)
+
+
+class GroundModeAvailabilityDTO(ApiModel):
+    mode: CollectionMode
+    available: bool
+    reason: str = ""
+
+
+class GroundExecutionModesDTO(ApiModel):
+    site_id: str
+    modes: list[GroundModeAvailabilityDTO]
 
 
 class GroundActionResponseDTO(ApiModel):

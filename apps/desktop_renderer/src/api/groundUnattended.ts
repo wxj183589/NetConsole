@@ -4,7 +4,7 @@ import type { BackendDownloadRequest } from '../../../desktop_electron/src/share
 import type {
   HeartbeatConfig, HeartbeatRuntime,
   GroundDeepTaskPage,
-  GroundActionResponse, GroundArchive, GroundArchiveDetail, GroundDeepCollection, GroundDeepCollectionRecordPage, GroundPage, GroundPingTarget,
+  GroundExecutionMode, GroundExecutionModes, GroundActionResponse, GroundArchive, GroundArchiveDetail, GroundDeepCollection, GroundDeepCollectionRecordPage, GroundPage, GroundPingTarget,
   GroundProfile, GroundStatus, GroundTimelineEvent, GroundTrain, GroundHealth, GroundInventorySummary, GroundRawFile, GroundTrainPolicy,
   GroundOperation, GroundPingSeries, GroundPingSample, GroundRun, GroundSyslogRecord, GroundPagedResult,
   GroundSyslogDeleteAccepted, GroundSyslogDeletePreview, GroundSyslogDeletePreviewRequest,
@@ -81,6 +81,9 @@ export const setGroundAcBasicCollection = (deviceUuid: string, enabled: boolean)
 export const getGroundArpStatus = (options: RequestInit = {}): Promise<GroundArpStatus> => apiRequest(`${root}/arp/status`, options)
 export const refreshGroundArp = (reason = 'manual'): Promise<GroundArpStatus> => apiRequest(`${root}/arp/refresh`, { method: 'POST', body: JSON.stringify({ reason }) })
 export const saveGroundProfile = (value: GroundProfile & { external_syslog_address_confirmation?: boolean }): Promise<GroundProfile> => apiRequest(`${root}/profile`, { method: 'PUT', body: JSON.stringify(value) })
+export const getGroundExecutionModes = (): Promise<GroundExecutionModes> => apiRequest(`${root}/execution-modes`)
+export const startGroundMode = (mode: Exclude<GroundExecutionMode, 'STANDARD'>, siteId: string): Promise<GroundActionResponse> =>
+  apiRequest(`${root}/start`, { method: 'POST', body: JSON.stringify({ mode, expected_site_id: siteId }) })
 export const startGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/start`, { method: 'POST' })
 export const pauseGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/pause`, { method: 'POST' })
 export const resumeGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/resume`, { method: 'POST' })

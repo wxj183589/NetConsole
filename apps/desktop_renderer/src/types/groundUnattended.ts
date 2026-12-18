@@ -531,3 +531,9 @@ export interface GroundMrMonitoring {
   identity_relations?: Array<Record<string, unknown>>; arp_observations?: Array<Record<string, unknown>>; identity_conflicts?: Array<Record<string, unknown>>
 }
 import type { DeviceEngineeringContext } from './deviceManagement'
+
+export type GroundExecutionMode = 'STANDARD' | 'COLLECT_ONLY' | 'OFFLINE_REPLAY'
+export interface GroundExecutionModes {
+  site_id: string
+  modes: { mode: GroundExecutionMode; available: boolean; reason: string }[]
+}
