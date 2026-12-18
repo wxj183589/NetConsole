@@ -17,6 +17,7 @@ from netconsole.models.api.ac_mesh_link import (
 )
 from netconsole.models.api.ac_mesh_link_archive import (
     AcMeshArchiveApEvidenceDTO,
+    AcMeshArchiveVehicleApContextDTO,
     AcMeshLinkArchiveLinkDTO,
     AcMeshLinkArchiveLinkPageDTO,
     AcMeshLinkArchiveSnapshotPageDTO,
@@ -136,6 +137,22 @@ def archive_ap_evidence(
         if reader.site_id != expected_site_id:
             raise HTTPException(status_code=409, detail="归档局点已切换")
         result = reader.read_ap_evidence(link_id, snapshot_id, session_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail="未找到同一快照及会话的归档链路")
+        return result
+    return _query(read)
+
+
+@router.get("/archive/links/{link_id}/vehicle-ap-context", response_model=AcMeshArchiveVehicleApContextDTO)
+def archive_vehicle_ap_context(
+    request: Request, link_id: int, expected_site_id: str = Query(min_length=1, max_length=160),
+    snapshot_id: int = Query(ge=1), session_id: str = Query(min_length=1, max_length=160),
+) -> dict:
+    def read() -> dict:
+        reader = _archive_reader(request)
+        if reader.site_id != expected_site_id:
+            raise HTTPException(status_code=409, detail="归档局点已切换")
+        result = reader.read_vehicle_ap_context(link_id, snapshot_id, session_id)
         if result is None:
             raise HTTPException(status_code=404, detail="未找到同一快照及会话的归档链路")
         return result

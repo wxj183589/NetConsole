@@ -197,3 +197,78 @@ def test_product_record_ap_evidence_is_exact_and_read_only(tmp_path):
         assert inspect().json()["resolution"] == "not_recorded"
         assert inspect().json()["entity_id"] is None
     assert digest() == before
+
+
+def test_product_vehicle_context_uses_same_source_clock_train_and_mapping(tmp_path):
+    import hashlib
+
+    from fastapi.testclient import TestClient
+    from netconsole.backend.api.main import create_app
+    from netconsole.core.runtime_mode import RuntimeMode
+    from netconsole.services.site_manager import SiteManager
+
+    def seed(connection):
+        for field in ("identity_entity_id TEXT", "identity_revision INTEGER", "identity_source TEXT",
+                      "identity_status TEXT", "matched_ap_mac TEXT", "matched_section TEXT", "identity_reason TEXT"):
+            connection.execute(f"ALTER TABLE vehicle_mr_online_links ADD COLUMN {field}")
+        connection.execute("UPDATE vehicle_mr_online_links SET identity_entity_id='stable-ap', identity_revision=3,"
+                           "identity_status='matched', matched_ap_mac='02:00:00:00:00:01', matched_section='S1/S2',"
+                           "identity_source='exact_inventory', rssi=0")
+        connection.execute("""INSERT INTO vehicle_mr_online_snapshots VALUES
+            (2, 'session-1', 2, '2026-11-20 17:14:43', '2026-11-20 17:14:32', 1, 'OK'),
+            (3, 'session-2', 1, '2026-11-20 17:14:43', '2026-11-20 17:14:32', 1, 'OK')""")
+        for row_id, changes in [
+            (2, "matched_ap_mac='0200-0000-0001',car_end='CT',car_end_label='TC1',rssi=NULL"),
+            (3, "identity_status='unresolved',car_end='CT',car_end_label='TC2'"),
+            (4, "identity_revision=4"),
+            (5, "matched_ap_mac='02:00:00:00:00:02'"),
+            (6, "matched_section=NULL"),
+            (7, "identity_source='other_mirror'"),
+            (8, "matched_section='A/B'"),
+            (9, "ac_time='2026-11-20 17:14:44'"),  # Nearby clock does not qualify.
+            (10, "snapshot_id=2"),  # Same clock and same session is still another snapshot.
+            (11, "snapshot_id=3,session_id='session-2'"),
+            (12, "train_id='train-other'"),  # Deliberately same train_no, name, AP and clock.
+            (13, "train_id='Train-1'"),  # No identity comparison by case-folded name.
+            (14, "identity_reason='contradictory evidence'"),
+            *[(row_id, "rssi=-38") for row_id in range(15, 140)],
+        ]:
+            connection.execute("CREATE TEMP TABLE sample AS SELECT * FROM vehicle_mr_online_links WHERE id=1")
+            connection.execute(f"UPDATE sample SET id=?, {changes}", (row_id,))
+            connection.execute("INSERT INTO vehicle_mr_online_links SELECT * FROM sample")
+            connection.execute("DROP TABLE sample")
+
+    paths = _build_archive(tmp_path, site_id="sim", seed=seed)
+    _build_archive(tmp_path, site_id="legacy")
+    watched = [AcMeshLinkArchiveReader(paths, site_id=site).database_path for site in ("sim", "legacy")]
+    watched.append(paths.ac_mesh_link_snapshot_dir("sim", "session-1") / "raw" / "mesh_link_raw.log")
+    before = [hashlib.sha256(path.read_bytes()).hexdigest() for path in watched]
+    SiteManager(paths).switch_site("sim")
+    with TestClient(create_app(RuntimeMode.TEST, paths=paths)) as client:
+        def inspect(link=1, **scope):
+            params = {"expected_site_id": "sim", "snapshot_id": 1, "session_id": "session-1"} | scope
+            return client.get(f"/api/ac-management/mesh-links/archive/links/{link}/vehicle-ap-context", params=params)
+
+        response = inspect()
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert page["source_type"] == AC_MESH_LINK_ARCHIVE
+        assert (page["site_id"], page["session_id"], page["snapshot_id"]) == ("sim", "session-1", 1)
+        assert (page["train_id"], page["section"], page["identity_revision"]) == ("train-1", "S1/S2", 3)
+        assert page["ac_time"] == "2026-11-20 17:14:43"
+        assert page["truncated"] and len(page["items"]) == 100
+        items = {row["link_id"]: row for row in page["items"]}
+        assert not {9, 10, 11, 12, 13} & items.keys()
+        assert items[1] == {"link_id": 1, "car_end_label": "TC2", "link_status": "Forwarding", "rssi": 0, "scope_status": "same_mapping"}
+        assert items[2]["scope_status"] == "same_mapping"
+        assert items[2]["car_end_label"] == "TC1" and items[2]["rssi"] is None
+        assert items[3]["car_end_label"] is None
+        assert all(items[i]["scope_status"] == "unlocated" for i in (3, 6, 14))
+        assert all(items[i]["scope_status"] == "other_mapping" for i in (4, 5, 7, 8))
+        assert inspect(9).status_code == 422  # Anchor clock contradicts its snapshot.
+        assert inspect(6).status_code == 422  # Anchor has no recorded section.
+        assert inspect(snapshot_id=2).status_code == inspect(session_id="session-2").status_code == 404
+        SiteManager(paths).switch_site("legacy")
+        assert inspect().status_code == 409
+        assert inspect(expected_site_id="legacy").status_code == 422
+    assert [hashlib.sha256(path.read_bytes()).hexdigest() for path in watched] == before

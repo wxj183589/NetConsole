@@ -10,10 +10,15 @@ vi.mock('../../api/client', async orig => ({
 it('opens the actual mesh archive event table and inspects only the selected record on demand', async () => {
   const requests: string[] = []
   const row = {id:9, snapshot_id:3, session_id:'S', train_id:'train-Q', status:'Blocking', ac_time:'2026-11-20 11:11:11',raw_reference:'raw.log',rssi:0}
+  const anchor = {link_id:9, snapshot_id:3, session_id:'S', site_id:'sim', train_id:'train-Q', ac_time:row.ac_time, resolution:'matched', entity_id:'ap-Q', identity_source:'index', identity_revision:4, section:'A/B'}
   vi.mocked(apiRequest).mockImplementation(async url => {
     if (url.includes('/archive/links/')) {
       requests.push(url)
-      return {link_id:9, snapshot_id:3, session_id:'S', site_id:'sim', train_id:'train-Q', ac_time:row.ac_time, resolution:'matched', entity_id:'ap-Q', identity_source:'index', identity_revision:4, section:'A/B'}
+      if (url.includes('/vehicle-ap-context?')) return {...anchor, source_type:'AC_MESH_LINK_ARCHIVE', truncated:true, items:[
+        {link_id:9, car_end_label:'TC1', link_status:'Blocking', rssi:0, scope_status:'same_mapping'},
+        {link_id:10, car_end_label:null, link_status:'Forwarding', rssi:null, scope_status:'unlocated'},
+      ]}
+      return anchor
     }
     if (url.includes('/archive/links?')) return {site_id:'sim',items:[row], total:1, next_cursor:null}
     return {items:[]}
@@ -33,8 +38,17 @@ it('opens the actual mesh archive event table and inspects only the selected rec
     await w.get('.track-toolbar-actions button').trigger('click'); await flushPromises()
     await w.get('.events-panel .observation').trigger('click'); await flushPromises()
     expect(requests).toEqual([])
-    await w.get('[aria-label="归档 AP 身份证据"] button').trigger('click'); await flushPromises()
+    await w.findAll('[aria-label="归档 AP 身份证据"] button')[0]!.trigger('click'); await flushPromises()
     expect(requests).toHaveLength(1); expect(requests[0]).toContain('links/9/ap-evidence?')
     expect(w.text()).toContain('AP 实体：ap-Q'); expect(w.text()).toContain('当时的区间标签：A/B')
+    expect(w.find('[aria-label="同批车辆链路"]').exists()).toBe(false)
+    await w.findAll('[aria-label="归档 AP 身份证据"] button')[1]!.trigger('click'); await flushPromises()
+    expect(requests[1]).toContain('links/9/vehicle-ap-context?expected_site_id=sim&snapshot_id=3&session_id=S')
+    const context = w.get('[aria-label="同批车辆链路"]')
+    expect(context.text()).toContain('train-Q · ap-Q · A/B')
+    expect(context.text()).toContain(row.ac_time)
+    expect(context.text()).toContain('只显示前 100 条')
+    expect(context.findAll('tbody tr')[0]!.findAll('td')[3]!.text()).toBe('0')
+    expect(context.findAll('tbody tr')[1]!.text()).toContain('未定位，不归入此 AP 或区间')
   } finally { w.unmount(); clearSiteContext() }
 })

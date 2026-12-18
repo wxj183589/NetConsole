@@ -27,6 +27,7 @@ it('opens only a proven archive row and drops stale or conflicting detail, not a
   await wrapper.get('button').trigger('click'); await flushPromises()
   expect(wrapper.text()).toContain('AP 实体：stable-B')
   expect(wrapper.text()).toContain('当时的区间标签：未记录')
+  expect(wrapper.text()).not.toContain('查看该车同批链路')
   finish({...data,link_id:1,entity_id:'stable-A'}); await flushPromises()
   expect(wrapper.text()).not.toContain('stable-A')
   api.mockResolvedValueOnce({...data, site_id:'wrong'})
@@ -43,4 +44,38 @@ it('opens only a proven archive row and drops stale or conflicting detail, not a
   expect(wrapper.find('button').exists()).toBe(false)
   api.mockResolvedValueOnce({...page,site_id:'other'})
   await expect(new ArchiveMeshDataAdapter().query(query)).rejects.toThrow('局点已切换')
+})
+
+it('rejects a changed identity revision and discards a late context when site changes', async () => {
+  const api = vi.mocked(apiRequest)
+  const clock = '2026-11-10 11:11:11'
+  const page = {site_id:'sim', total:1, next_cursor:null, items:[{
+    id:5, snapshot_id:2, session_id:'session-A', train_id:'train', ac_time:clock,
+    status:'Blocking', rssi:0, raw_reference:'raw',
+  }]}
+  api.mockResolvedValueOnce(page)
+  const result = await new ArchiveMeshDataAdapter().query({...defaultHistoryV2Query('mesh'), site_id:'sim'})
+  const wrapper = mount(Evidence, {props:{event:result.events[0]!, siteId:'sim'}})
+  try {
+    const anchor = {
+      site_id:'sim', link_id:5, session_id:'session-A', snapshot_id:2, train_id:'train', ac_time:clock,
+      resolution:'matched', entity_id:'A', section:'U/V', identity_revision:7, identity_source:'inventory',
+    }
+    api.mockResolvedValueOnce(anchor)
+    await wrapper.get('button').trigger('click'); await flushPromises()
+    const read = () => wrapper.findAll('button')[1]!.trigger('click')
+    const reply = {...anchor, source_type:'AC_MESH_LINK_ARCHIVE', items:[], truncated:false}
+    api.mockResolvedValueOnce({...reply, identity_revision:8})
+    await read(); await flushPromises()
+    expect(wrapper.text()).toContain('车辆链路范围或映射证据已变化')
+    expect(wrapper.find('[aria-label="同批车辆链路"]').exists()).toBe(false)
+    let resolve!: (value:unknown)=>void
+    api.mockImplementationOnce(async () => new Promise(r => { resolve = r }))
+    await read()
+    expect(api.mock.lastCall?.[1]?.cache).toBe('no-store')
+    await wrapper.setProps({siteId:'other'})
+    resolve(reply); await flushPromises()
+    expect(wrapper.find('[aria-label="同批车辆链路"]').exists()).toBe(false)
+    expect(wrapper.find('button').exists()).toBe(false)
+  } finally { wrapper.unmount() }
 })

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field
 
 from netconsole.models.api.common import ApiModel
@@ -74,6 +76,20 @@ class AcMeshArchiveApEvidenceDTO(ApiModel):
     section: str | None
     identity_source: str | None
     identity_revision: int | None
+
+
+class AcMeshArchiveVehicleApObservationDTO(ApiModel):
+    link_id: int
+    car_end_label: str | None
+    link_status: str | None
+    rssi: int | None
+    scope_status: Literal["same_mapping", "other_mapping", "unlocated"]
+
+
+class AcMeshArchiveVehicleApContextDTO(AcMeshArchiveApEvidenceDTO):
+    source_type: Literal["AC_MESH_LINK_ARCHIVE"]
+    items: list[AcMeshArchiveVehicleApObservationDTO]
+    truncated: bool
 
 
 class AcMeshLinkArchiveLinkPageDTO(ApiModel):

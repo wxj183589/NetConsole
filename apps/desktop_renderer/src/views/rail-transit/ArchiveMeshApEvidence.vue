@@ -8,6 +8,14 @@ interface Evidence {
   train_id: string | null; car_end_label: string | null; ac_time: string | null; resolution: string
   entity_id: string | null; section: string | null; identity_source: string | null; identity_revision: number | null
 }
+interface VehicleApContext extends Evidence {
+  source_type: 'AC_MESH_LINK_ARCHIVE'
+  items: Array<{
+    link_id: number; car_end_label: string | null; link_status: string | null; rssi: number | null
+    scope_status: 'same_mapping' | 'other_mapping' | 'unlocated'
+  }>
+  truncated: boolean
+}
 const scope = computed(() => {
   const d = props.event.details
   if (!props.siteId || d?.archive_site !== props.siteId || !Number.isSafeInteger(d.link_id)
@@ -17,14 +25,35 @@ const scope = computed(() => {
     train: d.observed_train_id, clock: d.ac_time_as_stored }
 })
 const record = ref<Evidence | null>(null), reason = ref(''), loading = ref(false)
+const vehicleContext = ref<VehicleApContext | null>(null)
+const contextLoading = ref(false)
+const contextError = ref('')
 let controller: AbortController | null = null
-watch(scope, () => { controller?.abort(); record.value = null; reason.value = ''; loading.value = false }, {flush:'sync'})
-onBeforeUnmount(() => controller?.abort())
+let contextController: AbortController | null = null
+function resetVehicleContext() {
+  contextController?.abort()
+  vehicleContext.value = null
+  contextError.value = ''
+  contextLoading.value = false
+}
+
+watch(scope, () => {
+  controller?.abort()
+  record.value = null
+  reason.value = ''
+  loading.value = false
+  resetVehicleContext()
+}, { flush: 'sync' })
+onBeforeUnmount(() => {
+  controller?.abort()
+  contextController?.abort()
+})
 async function inspect() {
   const key = scope.value
   if (!key || loading.value) return
   controller?.abort()
   const signal = (controller = new AbortController()).signal
+  resetVehicleContext()
   loading.value = true; reason.value = ''; record.value = null
   try {
     const query = new URLSearchParams({expected_site_id: key.site, snapshot_id: String(key.snapshot), session_id: key.session})
@@ -40,6 +69,42 @@ async function inspect() {
 }
 const matched = computed(() => record.value?.resolution === 'matched' && !!record.value.entity_id
   && !!record.value.identity_source && Number.isSafeInteger(record.value.identity_revision) && Number(record.value.identity_revision) > 0)
+const canInspectVehicle = computed(() => matched.value && !!record.value?.train_id
+  && !!record.value.ac_time && !!record.value.section)
+const vehicleScopeLabels: Record<VehicleApContext['items'][number]['scope_status'], string> = {
+  same_mapping: '同一 AP 与区间',
+  other_mapping: '另一条已定位映射，不计入本范围',
+  unlocated: '未定位，不归入此 AP 或区间',
+}
+
+async function inspectVehicleContext() {
+  const key = scope.value
+  const anchor = record.value
+  if (!canInspectVehicle.value || !key || !anchor || contextLoading.value) return
+  resetVehicleContext()
+  const signal = (contextController = new AbortController()).signal
+  contextLoading.value = true
+  try {
+    const query = new URLSearchParams({ expected_site_id: key.site, snapshot_id: String(key.snapshot), session_id: key.session })
+    const data = await apiRequest<VehicleApContext>(
+      `/api/ac-management/mesh-links/archive/links/${key.link}/vehicle-ap-context?${query}`, { signal, cache: 'no-store' },
+    )
+    if (signal.aborted || scope.value !== key || record.value !== anchor) return
+    if (data.source_type !== 'AC_MESH_LINK_ARCHIVE' || data.site_id !== anchor.site_id || data.link_id !== anchor.link_id
+        || data.snapshot_id !== anchor.snapshot_id || data.session_id !== anchor.session_id || data.train_id !== anchor.train_id
+        || data.ac_time !== anchor.ac_time || data.resolution !== 'matched' || data.entity_id !== anchor.entity_id
+        || data.identity_source !== anchor.identity_source || data.identity_revision !== anchor.identity_revision
+        || data.section !== anchor.section || !Array.isArray(data.items) || data.items.length > 100
+        || data.items.some(item => !Object.hasOwn(vehicleScopeLabels, item.scope_status))) {
+      throw new Error('车辆链路范围或映射证据已变化，请重新读取此事件')
+    }
+    vehicleContext.value = data
+  } catch (error) {
+    if (!signal.aborted) contextError.value = error instanceof Error ? error.message : '车辆链路证据不可用'
+  } finally {
+    if (!signal.aborted) contextLoading.value = false
+  }
+}
 const labels: Record<string, string> = {ambiguous:'存在多个身份候选', invalid:'标识无效', unresolved:'未匹配', incomplete:'匹配证据不完整', not_recorded:'归档未记录身份映射'}
 </script>
 <template>
@@ -51,6 +116,22 @@ const labels: Record<string, string> = {ambiguous:'存在多个身份候选', in
       <p>归档列车标识：{{ record.train_id || '未记录' }} · 端别：{{ record.car_end_label || '未明确' }}</p>
       <p v-if="matched">AP 实体：{{ record.entity_id }} · 映射来源：{{ record.identity_source }} · 身份修订：{{ record.identity_revision }} · 当时的区间标签：{{ record.section || '未记录' }}</p>
       <p v-else>AP 身份未确认：{{ labels[record.resolution] || '证据不足' }}。</p>
+      <button v-if="canInspectVehicle" type="button" :disabled="contextLoading" @click="inspectVehicleContext">查看该车同批链路</button>
+      <p v-else>未取得同一条记录的车辆、AP 与区间证据，不能展开车辆链路。</p>
     </template>
+    <p v-if="contextLoading">正在读取同一 AC 快照中的车辆记录…</p>
+    <p v-if="contextError" role="alert">{{ contextError }}</p>
+    <div v-if="vehicleContext" aria-label="同批车辆链路">
+      <h4>{{ vehicleContext.train_id }} · {{ vehicleContext.entity_id }} · {{ vehicleContext.section }}</h4>
+      <p>AC 原样时间：{{ vehicleContext.ac_time }}。仅比较同快照的链路观测，不代表经过次数、切换或丢包。</p>
+      <p v-if="vehicleContext.truncated">只显示前 100 条该车辆记录。</p>
+      <table>
+        <thead><tr><th scope="col">归档行</th><th scope="col">端别</th><th scope="col">链路状态</th><th scope="col">RSSI 原值</th><th scope="col">范围证据</th></tr></thead>
+        <tbody><tr v-for="item in vehicleContext.items" :key="item.link_id">
+          <td>{{ item.link_id }}</td><td>{{ item.car_end_label || '未明确' }}</td><td>{{ item.link_status || '未记录' }}</td>
+          <td>{{ item.rssi ?? '未记录' }}</td><td>{{ vehicleScopeLabels[item.scope_status] }}</td>
+        </tr></tbody>
+      </table>
+    </div>
   </section>
 </template>
