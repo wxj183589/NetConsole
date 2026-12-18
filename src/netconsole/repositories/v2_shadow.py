@@ -45,6 +45,7 @@ class FactKind(Enum):
     LLDP = "lldp"
     AC = "ac"
     FIT_AP = "fit_ap"
+    SYSLOG_EVENT = "syslog_event"
 
 
 # Each file is scoped to exactly one site. Distinct parser versions never overwrite.
@@ -554,6 +555,8 @@ class Shadow:
             or type(kind) is not FactKind
         ):
             raise ValueError("wrong site or type")
+        if kind is FactKind.SYSLOG_EVENT and subject != key.stream.source_id:
+            raise ValueError("Syslog events are scoped to their observation source, not a device")
         _uuid(subject)
         _token(parser)
         if type(payload) is not dict or len(payload) > 32:
@@ -604,7 +607,8 @@ class Shadow:
         ):
             dest.execute("DELETE FROM current_fact")
             for row in source.execute(
-                "SELECT * FROM fact ORDER BY source,session,generation,seq"
+                "SELECT * FROM fact WHERE kind<>? ORDER BY source,session,generation,seq",
+                (FactKind.SYSLOG_EVENT.value,),
             ):
                 dest.execute(
                     "INSERT INTO current_fact VALUES(?,?,?,?,?,?,?,?) ON CONFLICT("
@@ -626,6 +630,8 @@ class Shadow:
             raise ValueError("wrong site or type")
         _uuid(subject)
         _token(parser)
+        if kind is FactKind.SYSLOG_EVENT:
+            return None  # An immutable message is not a current state.
         with self._db(Domain.DYNAMIC) as db:
             return db.execute(
                 "SELECT seq,payload FROM current_fact WHERE source=? AND session=? AND generation=? "

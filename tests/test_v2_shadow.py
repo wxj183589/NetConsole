@@ -125,7 +125,7 @@ def test_catalog_receipts_and_scope(shadow):
         shadow.receipt(batch, "received", "c" * 64)
 
 
-@pytest.mark.parametrize("kind", list(FactKind))
+@pytest.mark.parametrize("kind", [kind for kind in FactKind if kind is not FactKind.SYSLOG_EVENT])
 def test_current_is_rebuilt_only_from_versioned_evidence(shadow, kind):
     import sqlite3
 

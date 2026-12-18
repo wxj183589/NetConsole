@@ -1,0 +1,174 @@
+"""Actual C06 durable port and pure Syslog parser into isolated History only."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from uuid import UUID
+
+import pytest
+
+from netconsole.core.runtime_environment import repository_workspace_root
+from netconsole.core.v2_collection_engine import CollectionIssue, CollectionMode
+from netconsole.repositories.v2_shadow import FactKind, Shadow
+from netconsole.services.ground_unattended.syslog_v2 import SyslogCaptureScope, SyslogV2Capture
+from netconsole.tools.v2_syslog_history_replay import PARSER, SyslogHistoryReplay, SyslogReplayPin
+from netconsole.storage.v2_collection_file_raw import FileReceiptSink
+
+SITE = str(UUID(int=67))
+WHEN = "2026-12-18T08:00:00.123+08:00"
+RECEIVED_NS = 1780000000000000042
+
+
+@pytest.fixture
+def capture(monkeypatch):
+    if os.name != "posix":
+        pytest.skip("C06 POSIX TEST scope")
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    task = repository_workspace_root() / "test-data" / "NetConsole" / "_runs" / "c11-syslog"
+    task.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir="/tmp") as work, TemporaryDirectory(dir=task) as run:
+        root = Path(run)
+        monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(root / "active"))
+        shadow = Shadow(root / "v2-shadow", SITE)
+        shadow.create()
+        stores = {}
+
+        def commit(_scope, item):
+            sink = FileReceiptSink(root / "v2-capture", item.key.stream)
+            stores[item.key.stream] = sink
+            return sink.commit(item)
+
+        cap = SyslogV2Capture("test-site", SITE, commit, CollectionMode.COLLECT_ONLY)
+        bound = cap.bind("test-site", "test-run", Path(work), "127.0.0.1")
+
+        def write(payload, transport="TCP", ordinal=1):
+            scope = SyslogCaptureScope("test-site", "test-run", transport, "192.0.2.4", 5514, ordinal, WHEN)
+            receipt = bound.commit(scope, ordinal, payload, RECEIVED_NS)
+            # Fixture pins are derived from preexisting, independent input bytes,
+            # not from the returned body or a digest loaded from the same store.
+            pin = SyslogReplayPin(receipt.key, scope, sha256(payload).hexdigest(), len(payload), RECEIVED_NS)
+            return stores[receipt.key.stream], shadow, pin
+
+        yield write
+
+
+def fact(shadow, pin):
+    return shadow.find_fact(pin.observation, FactKind.SYSLOG_EVENT, pin.observation.stream.source_id, PARSER)
+
+
+def test_c06_tcp_and_udp_remain_distinct_history_events_without_a_device_clock(capture):
+    payload = b"<34>1 2026-02-11T05:42:31.125-03:00 claimed-host daemon 111 ID47 - fixture event\r\n\x00"
+    tcp = capture(payload, "TCP")
+    udp = capture(payload, "UDP")
+    assert tcp[2].observation.stream.source_id != udp[2].observation.stream.source_id
+    for sink, shadow, pin in (tcp, udp):
+        replay = SyslogHistoryReplay(sink, shadow, pin)
+        count, stats = replay.run()
+        assert (count.dispatched, stats.parsed, stats.projected, stats.failures) == (1, 1, 1, 0)
+        event = fact(shadow, pin)
+        assert event["raw_sha256"] == sha256(payload).hexdigest()
+        assert event["raw_byte_length"] == len(payload)
+        assert event["transport"] == pin.scope.transport
+        assert (event["format"], event["reported_hostname"], event["reported_app_name"]) == (
+            "rfc5424", "claimed-host", "daemon",
+        )
+        assert (event["priority"], event["facility"], event["severity"]) == (34, 4, 2)
+        assert event["message"] == "fixture event"
+        assert event["reported_time_text"] == "2026-02-11T05:42:31.125-03:00"
+        assert event["source_time"] is event["source_timezone"] is None
+        assert event["excluded_terminal_bytes"] == 3 and "device_id" not in event
+        assert event["host_received_ns"] == str(RECEIVED_NS)
+        assert sink.replay(pin.observation).received.capture.payload == payload
+        reopened = Shadow(shadow.root, SITE)
+        _, duplicate = SyslogHistoryReplay(sink, reopened, pin).run()
+        assert (duplicate.duplicates, duplicate.parsed, duplicate.projected) == (1, 0, 0)
+        assert fact(reopened, pin) == event and replay.failure_receipts() == {}
+        with pytest.raises(ValueError, match="not a device"):
+            shadow.fact(pin.observation, FactKind.SYSLOG_EVENT, str(UUID(int=81)), PARSER, event)
+        assert reopened.rebuild_current() == 0
+        assert reopened.current(pin.observation, FactKind.SYSLOG_EVENT, pin.observation.stream.source_id, PARSER) is None
+
+
+def test_missing_priority_rfc3164_date_and_unstructured_hostname_stay_unconfirmed(capture):
+    sink, shadow, pin = capture(b"Mar  7 01:23:45 fake-name worker: observed", "UDP", 1)
+    assert SyslogHistoryReplay(sink, shadow, pin).run()[1].projected == 1
+    event = fact(shadow, pin)
+    assert event["format"] == "rfc3164"
+    assert event["priority"] is event["facility"] is event["severity"] is None
+    assert event["reported_time_text"] == "Mar  7 01:23:45"
+    assert event["source_time"] is event["source_timezone"] is None
+    sink, shadow, pin = capture(b"first-token is text not a hostname", "UDP", 2)
+    assert SyslogHistoryReplay(sink, shadow, pin).run()[1].projected == 1
+    event = fact(shadow, pin)
+    assert event["reported_hostname"] is event["reported_time_text"] is None
+    assert event["message"] == "first-token is text not a hostname"
+    sink, shadow, pin = capture(b"<13>1 - - - - - - No clock available", "TCP", 3)
+    assert SyslogHistoryReplay(sink, shadow, pin).run()[1].projected == 1
+    event = fact(shadow, pin)
+    assert event["reported_app_name"] is event["reported_hostname"] is event["reported_time_text"] is None
+
+
+@pytest.mark.parametrize("payload", [
+    b"\xff\x00\r\n", b"\r\n\x00", b"<191>" + b"x"*2049,
+    b"<13>1 - host app - - - " + b"a"*1501, b"<192> invalid priority",
+])
+def test_failed_parse_is_durable_idempotent_and_preserves_source_bytes(capture, payload):
+    sink, shadow, pin = capture(payload)
+    first = SyslogHistoryReplay(sink, shadow, pin)
+    _, stats = first.run()
+    assert (stats.last_failure, stats.projected) == ("PARSE_FAILED", 0)
+    before = first.failure_receipts()
+    assert set(before) == {"PARSE_FAILED"}
+    assert fact(shadow, pin) is None
+    assert shadow.locate(pin.observation)[0] == sha256(payload).hexdigest()
+    reopened = Shadow(shadow.root, SITE)
+    service = SyslogHistoryReplay(sink, reopened, pin)
+    assert service.failure_receipts() == before
+    assert service.run()[1].last_failure == "PARSE_FAILED"
+    assert service.failure_receipts() == before
+    assert sink.replay(pin.observation).received.capture.payload == payload
+
+
+def test_wrong_transport_origin_digest_and_clock_do_not_create_catalog_or_parse_failure(capture):
+    sink, shadow, pin = capture(b"<13>ok")
+    with pytest.raises(ValueError, match="C06 stream"):
+        replace(pin, scope=replace(pin.scope, transport="UDP"))
+    with pytest.raises(ValueError, match="C06 stream"):
+        replace(pin, scope=replace(pin.scope, peer_port=999))
+    with pytest.raises(ValueError, match="C06 stream"):
+        replace(pin, scope=replace(pin.scope, run_id="other-capture"))
+    for wrong in (replace(pin, expected_sha256="0" * 64),
+                  replace(pin, expected_length=pin.expected_length + 1),
+                  replace(pin, host_received_ns=RECEIVED_NS + 1)):
+        with pytest.raises(ValueError, match="receipt pin mismatch"):
+            SyslogHistoryReplay(sink, shadow, wrong).run()
+    assert shadow.locate(pin.observation) is None
+    assert SyslogHistoryReplay(sink, shadow, pin).failure_receipts() == {}
+    stopped = Event()
+    stopped.set()
+    progress, stats = SyslogHistoryReplay(sink, shadow, pin).run(stop=stopped)
+    assert progress.last_issue is CollectionIssue.CANCELLED and stats.projected == 0
+    assert shadow.locate(pin.observation) is None
+
+
+def test_failed_history_commit_retains_receipt_and_can_retry(capture, monkeypatch):
+    sink, shadow, pin = capture(b"<13>text")
+    service = SyslogHistoryReplay(sink, shadow, pin)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("synthetic history write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Shadow, "fact", fail)
+        assert service.run()[1].last_failure == "PROJECT_FAILED"
+    assert set(service.failure_receipts()) == {"PROJECT_FAILED"}
+    assert fact(shadow, pin) is None
+    assert service.run()[1].projected == 1
+    assert fact(shadow, pin)["message"] == "text"
+    assert set(service.failure_receipts()) == {"PROJECT_FAILED"}
