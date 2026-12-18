@@ -4195,7 +4195,7 @@ def recover_raw_files(
 
     root = repository.db_path.parent.resolve()
     active = Path(active_dir).resolve()
-    active.relative_to(root)
+    relative_active = active.relative_to(root).as_posix()
     known = {
         str(row.get("relative_path") or ""): row
         for row in repository.list_raw_files_for_run(run_id)
@@ -4230,18 +4230,19 @@ def recover_raw_files(
             }
         )
         recovered += 1
+    other_runs = repository.foreign_run_raw_paths_under(run_id, relative_active)
     for path in active.rglob("*.ndjson") if active.is_dir() else ():
         if not path.is_file() or path.is_symlink():
             continue
         relative = path.relative_to(root).as_posix()
         if "_spool" in path.parts:
             continue
-        if relative in known:
+        if relative in known or relative in other_runs:
             continue
         first = _first_json_line(path)
         active_relative = path.relative_to(active)
         data_type = "ping" if active_relative.parts[0] == "fleet_ping" else "syslog"
-        repository.upsert_raw_file(
+        inserted = repository.insert_unregistered_raw_file(
             {
                 "file_id": f"raw_{hashlib.sha256(relative.encode('utf-8')).hexdigest()[:32]}",
                 "run_id": run_id,
@@ -4261,7 +4262,8 @@ def recover_raw_files(
                 "parse_status": "PENDING_RECOVERY",
             }
         )
-        recovered += 1
+        if inserted:
+            recovered += 1
     return recovered
 
 

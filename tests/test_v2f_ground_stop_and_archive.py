@@ -1,0 +1,481 @@
+"""Actual stop-and-archive HTTP and managed dual-source stop, without device I/O."""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import io
+import json
+import socket
+import zipfile
+from dataclasses import replace
+from datetime import datetime
+from hashlib import sha256
+from pathlib import Path
+from queue import Full
+from threading import Event
+from time import monotonic, sleep
+from zoneinfo import ZoneInfo
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from netconsole.application.rail_transit.v2_ground_wiring import GroundV2Wiring
+from netconsole.application.rail_transit.v2_multi_source_capture import CaptureLane, MultiSourceCapturePlan
+from netconsole.backend.api.ground_unattended_router import router
+from netconsole.core.feature_flags import FeatureGate
+from netconsole.core.paths import PathResolver
+from netconsole.core.v2_collection_engine import Capture, CollectionEngine
+from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
+from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
+from netconsole.services.ground_unattended import syslog_runtime as runtime
+from netconsole.services.ground_unattended.application_service import GroundUnattendedApplicationService
+from netconsole.services.ground_unattended.supervisor import GroundUnattendedSupervisor
+from netconsole.services.v2_ground_run_registry import GroundRunRegistry
+from netconsole.storage.v2_collection_file_raw import FileReceiptSink
+from tests.test_ground_unattended_schedule import _BaseQuery, _MeshQuery, _VehicleQuery, _network_service
+from tests.test_v2d_ground_terminal_receipt import MODE, SITE, V2, get, uid
+from tests.test_v2d_ground_terminal_receipt import setup as _managed_setup
+managed_setup = _managed_setup
+
+
+_ROOT = "/api/rail-transit/ground-unattended"
+_SITE = "site-a"
+_LISTEN = ("192.0.2.110", 55140)
+_PEER = ("198.51.100.93", 1514)
+_FIRST = b"<34>1 2026-12-18T13:30:01+08:00 f23-test-app ingest 17 FIRST - test payload one"
+_SECOND = b"<34>1 2026-12-18T13:30:03+08:00 f23-test-app ingest 19 SECOND - test payload two"
+
+
+def _deny(*_args, **_kwargs):
+    pytest.fail("F23 forbids actual socket I/O and device pollers")
+
+
+class _NoUdp:
+    def __init__(self):
+        self.closed = Event()
+
+    def setsockopt(self, *_):
+        pass
+
+    def settimeout(self, *_):
+        pass
+
+    def bind(self, address):
+        assert address == _LISTEN
+
+    def getsockname(self):
+        return _LISTEN
+
+    def close(self):
+        self.closed.set()
+
+    def recvfrom(self, count):
+        assert count >= 4096
+        self.closed.wait(0.02)
+        raise socket.timeout()
+
+
+class _SocketAPI:
+    def __getattr__(self, name):
+        return getattr(socket, name)
+
+    @staticmethod
+    def socket(*_):
+        return _NoUdp()
+
+
+class _NoTcp:
+    def __init__(self, address, handler):
+        assert address == _LISTEN and handler is runtime._GroundTcpHandler
+        self.closed = Event()
+
+    def serve_forever(self, **_):
+        assert self.closed.wait(10)
+
+    def shutdown(self):
+        self.closed.set()
+
+    server_close = shutdown
+
+
+def _wait(predicate):
+    timeout = monotonic() + 6
+    while monotonic() < timeout:
+        value = predicate()
+        if value:
+            return value
+        sleep(0.01)
+    pytest.fail("F23 actual worker did not reach expected state")
+
+
+def _payload(record):
+    return base64.b64decode(record["raw_bytes_base64"], validate=True)
+
+
+def _inject(receiver, payload):
+    handler = object.__new__(runtime._GroundTcpHandler)
+    handler.server = receiver._tcp_server
+    handler.client_address = _PEER
+    handler.rfile = io.BytesIO(str(len(payload)).encode() + b" " + payload)
+    handler.handle()
+
+
+def _legacy_app(paths, monkeypatch):
+    repository = GroundUnattendedRepository(paths.ground_unattended_db_path(_SITE), site_id=_SITE)
+    run_clock = datetime.now(ZoneInfo("Asia/Shanghai")).replace(hour=15, minute=0, second=0, microsecond=0)
+    supervisor = GroundUnattendedSupervisor(
+        paths, site_id=_SITE, repository=repository, base_query=_BaseQuery(),
+        mesh_query=_MeshQuery(), vehicle_query=_VehicleQuery(), network_service=_network_service(),
+        now_provider=lambda: run_clock,
+    )
+    monkeypatch.setattr(supervisor, "_schedule_arp_poll", lambda *_: None)
+    monkeypatch.setattr(supervisor, "_ensure_ac_resident_pollers", lambda *_: None)
+    monkeypatch.setattr(supervisor, "_poll_if_due", lambda *_a, **_kw: None)
+    app = FastAPI()
+    app.state.feature_gate = FeatureGate(root=paths.app_root, packaged_runtime=False)
+    app.state.feature_gate.features["module.ground_unattended"].update(enabled=True)
+    app.state.ground_unattended_application_service = GroundUnattendedApplicationService(
+        paths, site_id=_SITE, repository=repository, supervisor=supervisor, network_service=_network_service(),
+    )
+    app.include_router(router, prefix="/api")
+    return app, repository, supervisor
+
+
+def _close(supervisor, app):
+    supervisor.syslog_receiver.stop()
+    app.state.ground_unattended_application_service.quick_ping.close()
+    for executor in (supervisor._config_executor, supervisor._ac_basic_executor, supervisor._arp_executor):
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.fixture
+def legacy(tmp_path, monkeypatch):
+    monkeypatch.delenv("NETCONSOLE_COLLECTION_MODE", raising=False)
+    monkeypatch.delenv("NETCONSOLE_GROUND_SYSLOG_INGRESS_SPOOL_MAX_KIB", raising=False)
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setattr(runtime, "socket", _SocketAPI())
+    monkeypatch.setattr(runtime, "TcpServer", _NoTcp)
+    for name in ("bind", "connect", "connect_ex"):
+        monkeypatch.setattr(socket.socket, name, _deny)
+    monkeypatch.setattr(socket, "getaddrinfo", _deny)
+    paths = PathResolver(tmp_path / "app", tmp_path / "data")
+    paths.site_dir(_SITE).mkdir(parents=True)
+    app, repo, supervisor = _legacy_app(paths, monkeypatch)
+    repo.save_profile(repo.get_profile().model_copy(update={
+        "enabled": True, "syslog_server_ip": _LISTEN[0], "syslog_server_port": _LISTEN[1],
+        "syslog_transport": "TCP", "udp_queue_capacity": 100,
+    }))
+    try:
+        with TestClient(app) as client:
+            yield paths, app, repo, supervisor, client
+    finally:
+        _close(supervisor, app)
+
+
+def _start(client, supervisor):
+    answer = client.post(_ROOT + "/start", json={"mode": "STANDARD", "expected_site_id": _SITE})
+    assert answer.status_code == 202, answer.text
+    supervisor._tick()
+    run = supervisor.repository.get_active_run()
+    assert run and run["state"] == "RUNNING"
+    return run
+
+
+def _stop(client, supervisor, expected_run):
+    answer = client.post(_ROOT + "/stop-and-archive")
+    assert answer.status_code == 202, answer.text
+    assert answer.json()["run_id"] == expected_run and answer.json()["state"] == "STOPPING"
+    supervisor._tick()
+    result = client.get(_ROOT + "/operations/" + answer.json()["operation_id"])
+    assert result.status_code == 200, result.text
+    return result.json()
+
+
+def _active_raw(repo, run_id):
+    rows = repo.list_raw_files_for_run(run_id)
+    assert rows and all(row["parse_status"] and row["status"] != "OPEN" for row in rows)
+    out = {}
+    for row in rows:
+        rel = row["relative_path"]
+        path = repo.db_path.parent / rel
+        registered = path if path.is_file() else repo.db_path.parent / row["gzip_path"]
+        stored = registered.read_bytes()
+        data = gzip.decompress(stored) if registered != path else stored
+        assert sha256(data).hexdigest() == row["sha256"]
+        out[rel] = (row["file_id"], tuple(_payload(json.loads(line)) for line in data.splitlines()), registered.stat().st_mtime_ns, stored)
+    return out
+
+
+def test_ready_archive_survives_cold_catalog_and_does_not_claim_resident_ping_stopped(legacy, monkeypatch):
+    paths, _, repo, supervisor, client = legacy
+    a = _start(client, supervisor)
+    _inject(supervisor.syslog_receiver, _FIRST)
+    _inject(supervisor.syslog_receiver, _SECOND)
+    _wait(lambda: supervisor.syslog_receiver.health_snapshot()["written"] == 2)
+    op = _stop(client, supervisor, a["run_id"])
+    assert op["operation_state"] == "COMPLETED", op
+    summary = op["result_summary"]
+    assert summary["ping"] == {"success": True, "state": "RESIDENT"} and not summary["fping_processes_exited"]
+    assert summary["syslog"]["data_complete"] and summary["syslog"]["projection_flushed"]
+    assert summary["archive_status"] == "READY"
+    assert summary["syslog_record_count"] == 2
+    row = repo.get_archive(summary["archive_id"])
+    target = paths.ground_unattended_root(_SITE) / row["relative_path"]
+    saved = target.read_bytes()
+    assert sha256(saved).hexdigest() == row["sha256"] == summary["archive_sha256"]
+    with zipfile.ZipFile(target) as archive:
+        assert archive.testzip() is None
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["run_id"] == a["run_id"] and manifest["site_id"] == _SITE
+        [raw] = [file for file in manifest["files"] if file["path"].startswith("realtime/syslog/")]
+        data = archive.read(raw["path"])
+        assert raw["sha256"] == sha256(data).hexdigest()
+        records = [json.loads(line) for line in data.splitlines()]
+        assert [record["global_receive_sequence"] for record in records] == [1, 2]
+        assert tuple(_payload(record) for record in records) == (_FIRST, _SECOND)
+    assert not supervisor.syslog_receiver.running and not repo.get_active_run()
+
+    b = _start(client, supervisor)
+    assert b["run_date"] == a["run_date"] and b["run_id"] != a["run_id"]
+    _inject(supervisor.syslog_receiver, _SECOND)
+    _wait(lambda: supervisor.syslog_receiver.health_snapshot()["written"] == 1)
+    newer = _stop(client, supervisor, b["run_id"])
+    assert newer["result_summary"]["archive_status"] == "READY"
+    assert newer["result_summary"]["archive_id"] != row["archive_id"] and target.read_bytes() == saved
+
+    app2, cold_repo, supervisor2 = _legacy_app(paths, monkeypatch)
+    try:
+        with TestClient(app2) as cold:
+            catalog = cold.get(_ROOT + "/archives")
+            assert catalog.status_code == 200, catalog.text
+            assert {item["archive_id"] for item in catalog.json()["items"]} == {row["archive_id"], newer["result_summary"]["archive_id"]}
+            checked = cold.post(_ROOT + f"/archives/{row['archive_id']}/verify")
+            assert checked.status_code == 200, checked.text
+            assert checked.json()["validation"]["status"] == "READY"
+            assert checked.json()["validation"]["archive_sha256"] == row["sha256"]
+            assert cold_repo.get_archive(row["archive_id"])["sha256"] == sha256(saved).hexdigest()
+            assert not supervisor2.syslog_receiver.running and target.read_bytes() == saved
+    finally:
+        _close(supervisor2, app2)
+
+
+@pytest.mark.parametrize("retained_plain", [False, True], ids=["managed-gzip", "cleanup-pending-plain"])
+def test_same_day_restart_after_write_failure_preserves_confirmed_owner_and_never_publishes_mixed_zip(
+    legacy, monkeypatch, retained_plain,
+):
+    paths, _, repo, supervisor, client = legacy
+    a = _start(client, supervisor)
+    _inject(supervisor.syslog_receiver, _FIRST)
+    _wait(lambda: supervisor.syslog_receiver.health_snapshot()["written"] == 1)
+    with monkeypatch.context() as hook:
+        def fail_export(*_args, **_kwargs):
+            raise OSError("F23 synthetic archive write fault")
+        hook.setattr(supervisor.archive_service, "_write_zip", fail_export)
+        if retained_plain:
+            unlink = Path.unlink
+
+            def keep_registered_copy(path, *args, **kwargs):
+                if path.suffix == ".ndjson" and "realtime" in path.parts and "syslog" in path.parts:
+                    raise OSError("F23 synthetic deferred cleanup")
+                return unlink(path, *args, **kwargs)
+
+            hook.setattr(Path, "unlink", keep_registered_copy)
+        op = _stop(client, supervisor, a["run_id"])
+    assert op["operation_state"] == "FAILED" and op["failure_code"] == "GROUND_UNATTENDED_ARCHIVE_FAILED"
+    assert op["result_summary"]["syslog"]["data_complete"] and op["result_summary"]["syslog"]["projection_flushed"]
+    assert op["result_summary"]["archive_status"] == "FAILED"
+    old = _active_raw(repo, a["run_id"])
+    [old_row] = repo.list_raw_files_for_run(a["run_id"])
+    assert (repo.db_path.parent / old_row["relative_path"]).is_file() is retained_plain
+    assert (repo.db_path.parent / old_row["gzip_path"]).is_file()
+
+    b = _start(client, supervisor)
+    assert b["run_date"] == a["run_date"] and b["run_id"] != a["run_id"]
+    # The old actual raw registry record must not be reassigned at B startup.
+    assert repo.get_raw_file(old_row["file_id"]) == old_row
+    assert not repo.list_raw_files_for_run(b["run_id"])
+    _inject(supervisor.syslog_receiver, _SECOND)
+    _wait(lambda: supervisor.syslog_receiver.health_snapshot()["written"] == 1)
+    after = _stop(client, supervisor, b["run_id"])
+    assert after["operation_state"] == "FAILED" and after["failure_code"] == "GROUND_UNATTENDED_ARCHIVE_FAILED", after
+    assert after["result_summary"]["syslog"]["data_complete"]
+    assert _active_raw(repo, a["run_id"]) == old
+    assert {payload for _, records, _, _ in _active_raw(repo, b["run_id"]).values() for payload in records} == {_SECOND}
+    assert all(archive["archive_status"] != "READY" for archive in repo.list_archives())
+    assert not list(paths.ground_unattended_archives_dir(_SITE).glob("*.zip"))
+    app2, cold_repo, supervisor2 = _legacy_app(paths, monkeypatch)
+    try:
+        # Recovery of the earlier FAILED catalog row uses the same archive service.
+        # It must not absorb the later stopped run or mutate either registration.
+        supervisor2._recover_on_start()
+        assert cold_repo.get_raw_file(old_row["file_id"]) == old_row
+        assert _active_raw(cold_repo, a["run_id"]) == old
+        assert all(archive["archive_status"] != "READY" for archive in cold_repo.list_archives())
+        assert not list(paths.ground_unattended_archives_dir(_SITE).glob("*.zip"))
+    finally:
+        _close(supervisor2, app2)
+
+
+@pytest.mark.parametrize("fault", ["projection", "raw_gap"])
+def test_stop_status_separates_projection_deferral_from_unwritten_raw(legacy, monkeypatch, fault):
+    _paths, _, repo, supervisor, client = legacy
+    run = _start(client, supervisor)
+    receiver = supervisor.syslog_receiver
+    with monkeypatch.context() as hook:
+        if fault == "projection":
+            def full(*_args):
+                raise Full("F23 simulated parser queue admission pressure")
+            hook.setattr(receiver._parser_queue, "put_nowait", full)
+            hook.setattr(receiver, "_PARSER_SPOOL_MAX_BYTES", 1)
+        else:
+            write = runtime.RawStreamWriter.write
+            def reject_second(writer, record, timestamp):
+                if _payload(record) == _SECOND:
+                    raise OSError("F23 synthetic raw sink failure before write")
+                return write(writer, record, timestamp)
+            hook.setattr(runtime.RawStreamWriter, "write", reject_second)
+        _inject(receiver, _FIRST)
+        _inject(receiver, _SECOND)
+        if fault == "projection":
+            _wait(lambda: receiver.health_snapshot()["projection_deferred_count"] == 2)
+        else:
+            _wait(lambda: receiver.health_snapshot()["raw_write_failed_count"] == 1)
+        health = client.get(_ROOT + "/health")
+        assert health.status_code == 200, health.text
+        assert health.json()["received"] == 2
+        op = _stop(client, supervisor, run["run_id"])
+    assert op["operation_state"] == "FAILED"
+    summary = op["result_summary"]
+    assert summary.get("archive_status") != "READY"
+    assert summary["syslog"]["received_count"] == 2 and not summary["syslog"]["alive_thread_names"]
+    codes = {row["code"] for row in summary["stop_failures"]}
+    retained = {payload for _, records, _, _ in _active_raw(repo, run["run_id"]).values() for payload in records}
+    if fault == "projection":
+        assert codes == {"SYSLOG_PROJECTION_DEFERRED"}
+        assert summary["syslog_stop_state"] == "PROJECTION_DEFERRED"
+        assert summary["syslog"]["data_complete"] and not summary["syslog"]["projection_flushed"]
+        assert summary["syslog"]["dropped_count"] == 0 and retained == {_FIRST, _SECOND}
+    else:
+        assert "SYSLOG_RAW_INCOMPLETE" in codes and "SYSLOG_PROJECTION_DEFERRED" not in codes
+        assert not summary["syslog"]["data_complete"] and summary["syslog"]["dropped_count"] == 1
+        assert retained == {_FIRST}
+    assert client.get(_ROOT + "/archives").json()["items"] == []
+
+
+def test_actual_managed_dual_stop_drains_two_sources_and_never_reopens_their_sealed_generations(managed_setup):
+    app, reader, _snapshot, active, ledger = managed_setup
+    base = active.parent / "v2-capture"
+    sources = {
+        "quick_ping": (CaptureFormat.PROCESS_OUTPUT_BYTES, TargetRole.PRIMARY, (
+            b'{"resp":{"host":"192.0.2.9","seq":1,"rtt":0}}\r\n',
+            b'{"resp":{"host":"192.0.2.9","seq":2,"rtt":2.5}}\r\n',
+        )),
+        "syslog": (CaptureFormat.SYSLOG_APPLICATION_BYTES, TargetRole.UNKNOWN, (_FIRST, _SECOND)),
+    }
+    sinks = {
+        name: FileReceiptSink(base, StreamKey(V2, uid(40 + index), uid(50 + index), uid(60 + index)))
+        for index, name in enumerate(sources)
+    }
+    admitted = {name: Event() for name in sources}
+    release_inflight = Event()
+    calls = []
+    phase = "stop"
+
+    def capture_plan():
+        def lane(name, sink):
+            fmt, role, payload = sources[name]
+            def read(selector, _remaining, stop_token):
+                calls.append((phase, name, selector))
+                if phase == "stop":
+                    assert selector in {"one", "two"}
+                    if selector == "two":
+                        admitted[name].set()
+                        assert stop_token.wait(4) and release_inflight.wait(4)
+                return Capture(payload[int(selector == "two")], fmt, role)
+            selectors = ("one", "two", "do-not-read") if phase == "stop" else ("one",)
+            return CaptureLane(name, sink.stream, selectors, read, sink.commit, fmt, role, segment=sink)
+        return MultiSourceCapturePlan(V2, tuple(lane(name, sink) for name, sink in sinks.items()))
+
+    body = {"expected_site_id": SITE, "mode": MODE.value}
+
+    def start(client):
+        result = client.post(_ROOT + "/start", json=body)
+        assert result.status_code == 202, result.text
+        return result.json()["run_id"]
+
+    def terminal(client, run):
+        def settled():
+            answer = get(client, run)
+            assert answer.status_code == 200, answer.text
+            state = answer.json()
+            return state if state["state"] in {"COMPLETED", "FAILED", "CANCELLED"} else None
+        return _wait(settled)
+
+    original = GroundRunRegistry(ledger, active_data_root=active)
+    try:
+        wiring = GroundV2Wiring(SITE, V2, CollectionEngine(), runs=original, capture_plan=capture_plan)
+        with TestClient(app(ground_v2_wiring=wiring)) as client:
+            run = start(client)
+            try:
+                assert all(event.wait(4) for event in admitted.values())
+                for name, sink in sinks.items():
+                    assert sink.replay(ObservationKey(sink.stream, 1)).received.capture.payload == sources[name][2][0]
+                # The daily stop cannot claim or shut down a managed run.
+                legacy_stop = client.post(_ROOT + "/stop-and-archive")
+                assert legacy_stop.status_code == 409, legacy_stop.text
+                stopped = client.post(_ROOT + f"/execution-runs/{run}/stop", json=body)
+                assert stopped.status_code == 200, stopped.text
+                assert stopped.json()["state"] == "STOP_REQUESTED"
+            finally:
+                release_inflight.set()
+            status = terminal(client, run)
+            assert status["state"] == "CANCELLED"
+            progress = status["progress"]
+            assert (progress["received"], progress["persisted"], progress["parsed"], progress["projected"]) == (4, 4, 0, 0)
+            assert "raw_transfer_state" not in progress
+            for source in progress["source_counts"]:
+                assert source["last_issue"] == "CANCELLED" and source["raw_segment_state"] == "SEALED_PARTIAL"
+                assert source["received"] == source["persisted"] == 2
+            assert len(calls) == 4
+            pin = original.pin_terminal(V2, SITE, MODE, run)
+    finally:
+        assert original.close()
+
+    def snapshot():
+        return {
+            name: [(path.name, sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns)
+                   for path in sorted(sink.stream_root.iterdir()) if path.is_file()]
+            for name, sink in sinks.items()
+        }
+
+    before = snapshot()
+    with TestClient(app(ground_v2_terminal_reader=reader(pin))) as readonly:
+        assert get(readonly, run).json() == status
+        assert readonly.get(_ROOT + "/archives").json()["items"] == []
+    for name, sink in sinks.items():
+        assert sink.verify_seal().confirmed_count == 2
+        assert tuple(sink.replay(ObservationKey(sink.stream, i)).received.capture.payload for i in (1, 2)) == sources[name][2]
+
+    old_sinks = dict(sinks)
+    reopened = GroundRunRegistry(ledger, active_data_root=active)
+    try:
+        wiring = GroundV2Wiring(SITE, V2, CollectionEngine(), runs=reopened, capture_plan=capture_plan)
+        with TestClient(app(ground_v2_wiring=wiring)) as new:
+            phase = "same-generation"
+            rejected = terminal(new, start(new))
+            assert rejected["state"] == "FAILED" and len(calls) == 4
+            assert {source["last_issue"] for source in rejected["progress"]["source_counts"]} == {"CAPTURE_GENERATION_UNAVAILABLE"}
+            assert snapshot() == before
+            for offset, (name, sink) in enumerate(sinks.items()):
+                sinks[name] = FileReceiptSink(base, replace(sink.stream, generation_id=uid(70 + offset)))
+            phase = "new-generation"
+            fresh = terminal(new, start(new))
+            assert fresh["state"] == "COMPLETED" and len(calls) == 6
+            assert {source["raw_segment_state"] for source in fresh["progress"]["source_counts"]} == {"SEALED"}
+            assert get(new, run).json() == status
+    finally:
+        assert reopened.close()
+    sinks.update(old_sinks)
+    assert snapshot() == before

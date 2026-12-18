@@ -3985,6 +3985,14 @@ class GroundUnattendedRepository:
             )
 
     def upsert_raw_file(self, values: dict[str, Any]) -> None:
+        self._store_raw_file(values, unregistered_only=False)
+
+    def insert_unregistered_raw_file(self, values: dict[str, Any]) -> bool:
+        # Disk recovery may discover a file but may not reassign an existing
+        # registration, even if a writer registered it after the scan began.
+        return self._store_raw_file(values, unregistered_only=True)
+
+    def _store_raw_file(self, values: dict[str, Any], *, unregistered_only: bool) -> bool:
         allowed = {
             "file_id",
             "site_id",
@@ -4014,6 +4022,16 @@ class GroundUnattendedRepository:
         row.setdefault("created_at", now)
         row["updated_at"] = now
         fields = tuple(row)
+        if unregistered_only:
+            with self._transaction() as conn:
+                cursor = conn.execute(
+                    f"INSERT INTO ground_unattended_raw_files ({', '.join(fields)}) "
+                    f"SELECT {', '.join('?' for _ in fields)} WHERE NOT EXISTS ("
+                    "SELECT 1 FROM ground_unattended_raw_files WHERE site_id=? AND relative_path=?"
+                    ") ON CONFLICT(file_id) DO NOTHING",
+                    (*tuple(row[field] for field in fields), row["site_id"], row["relative_path"]),
+                )
+                return cursor.rowcount == 1
         updates = ", ".join(
             f"{field}=excluded.{field}"
             for field in fields
@@ -4037,6 +4055,7 @@ class GroundUnattendedRepository:
                 f"ON CONFLICT(file_id) DO UPDATE SET {updates}",
                 tuple(row[field] for field in fields),
             )
+        return True
 
     def syslog_ui_statistics(self, *, run_id: str = "", day_start: str, day_end: str) -> dict[str, Any]:
         """Aggregate the registration index only; never read raw logs for cards.
@@ -4370,6 +4389,24 @@ class GroundUnattendedRepository:
                 (self.site_id, run_id),
             ).fetchall()
         return [_decode_row(row) for row in rows]
+
+    def foreign_run_raw_paths_under(self, run_id: str, relative_directory: str) -> set[str]:
+        # The date directory is shared only by the old STANDARD lifecycle.
+        # Use a literal path prefix, not LIKE patterns supplied by a run.
+        prefix = relative_directory.rstrip("/") + "/"
+        if prefix == "/":
+            raise ValueError("raw directory scope is required")
+        with self._read_connection() as conn:
+            rows = conn.execute(
+                "SELECT relative_path, gzip_path FROM ground_unattended_raw_files "
+                "WHERE site_id=? AND run_id<>? AND "
+                "(substr(relative_path,1,length(?))=? OR substr(gzip_path,1,length(?))=?)",
+                (self.site_id, run_id, prefix, prefix, prefix, prefix),
+            ).fetchall()
+        return {
+            str(path) for row in rows for path in (row["relative_path"], row["gzip_path"])
+            if str(path or "").startswith(prefix)
+        }
 
     def raw_registration_states_for_run(self, run_id: str) -> dict[str, tuple[str, str, str]]:
         """Read-only registration index used by exceptional Raw writer recovery."""

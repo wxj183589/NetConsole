@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import zipfile
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -61,11 +62,14 @@ class GroundUnattendedArchiveService:
             raise ValueError("ground unattended run not found")
         run_date = str(run["run_date"])
         active_dir = self.paths.ground_unattended_active_dir(self.site_id, run_date)
-        archive_dir = self.paths.ground_unattended_archives_dir(self.site_id)
-        archive_dir.mkdir(parents=True, exist_ok=True)
         archive_id = f"archive_{run_id}"
+        foreign_message = "同日共享目录仍有其他运行的已登记原始文件，未生成或清理归档"
+        if self._contains_foreign_registered_raw(active_dir, run_id):
+            return ArchiveResult(archive_id, False, foreign_message, True)
         if pending_ingress_evidence(active_dir, run_id):
             return ArchiveResult(archive_id, False, "Syslog 入口有缺口或暂存待核验，不能完整归档")
+        archive_dir = self.paths.ground_unattended_archives_dir(self.site_id)
+        archive_dir.mkdir(parents=True, exist_ok=True)
         # New archives are run-scoped.  The legacy date-only path remains
         # readable through the persisted archive row, but must never be
         # reused by a later same-day run.
@@ -151,7 +155,7 @@ class GroundUnattendedArchiveService:
                     cleanup_pending = True
                 elif cleanup_pending and active_dir.is_dir():
                     try:
-                        self._safe_remove_active_dir(active_dir)
+                        self._safe_remove_active_dir(active_dir, run_id)
                         cleanup_pending = False
                     except OSError:
                         cleanup_pending = True
@@ -253,6 +257,8 @@ class GroundUnattendedArchiveService:
                 },
             )
             self._verify_zip(temp_path)
+            if self._contains_foreign_registered_raw(active_dir, run_id):
+                raise OSError(foreign_message)
             os.replace(temp_path, final_path)
             archive_sha = _sha256(final_path)
             manifest_sha = _sha256(active_dir / "manifest.json")
@@ -304,7 +310,7 @@ class GroundUnattendedArchiveService:
             )
             if not cleanup_pending:
                 try:
-                    self._safe_remove_active_dir(active_dir)
+                    self._safe_remove_active_dir(active_dir, run_id)
                 except OSError:
                     cleanup_pending = True
             self.repository.upsert_archive(
@@ -760,11 +766,37 @@ class GroundUnattendedArchiveService:
                 if _zip_member_sha256(archive, name) != item["sha256"]:
                     raise OSError(f"archive member checksum mismatch: {name}")
 
-    def _safe_remove_active_dir(self, active_dir: Path) -> None:
+    def _contains_foreign_registered_raw(self, active_dir: Path, run_id: str) -> bool:
+        if not active_dir.is_dir():
+            return False
+        root = self.repository.db_path.parent.resolve()
+        relative = active_dir.resolve().relative_to(root).as_posix()
+        for member in self.repository.foreign_run_raw_paths_under(run_id, relative):
+            member_path = Path(member)
+            if member_path.is_absolute() or ".." in member_path.parts:
+                return True
+            current = root / relative
+            for part in member_path.relative_to(relative).parts:
+                current /= part
+                try:
+                    info = current.lstat()
+                except FileNotFoundError:
+                    break
+                except OSError:
+                    return True
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+                    return True
+            else:
+                return True
+        return False
+
+    def _safe_remove_active_dir(self, active_dir: Path, run_id: str) -> None:
         root = self.paths.ground_unattended_active_root(self.site_id).resolve()
         resolved = active_dir.resolve(strict=True)
         if resolved.parent != root or resolved == root:
             raise OSError("active cleanup target is outside the managed run directory")
+        if self._contains_foreign_registered_raw(resolved, run_id):
+            raise OSError("active cleanup blocked by another run's registered raw files")
         if self._has_pending_spool(resolved):
             raise OSError("active cleanup blocked while Syslog spool has pending data")
         self._remove_tree(resolved)
