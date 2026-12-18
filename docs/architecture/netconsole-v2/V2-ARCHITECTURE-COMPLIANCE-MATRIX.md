@@ -108,7 +108,7 @@
 | T09 | 主机无 FIT-AP、从机独立发现后汇总 | B,X | UNVERIFIED | 从机新发现、稳定身份、主机汇总再导入 |
 | T10 | 轻量包 V1 直接升级至 V5 | X | UNVERIFIED | 真实 V1→V5 预览、无破坏发布及回退 |
 | T11 | 同一数据包重复导入十次 | X,B | PARTIAL | [F01](F01-lightweight-repeat-import.md)：现有轻量包实际 Worker 首次导入后同包十次重放、错站拒绝，[F02](F02-native-transfer-handoff.md) 原生包跨运行暂存核验通过；[F03](../../development/V2-F03-single-syslog-receiver.md) 单条合成 Syslog 已验证独立接收、离线重放新增 1 后 0；整包重复入库、多源、Windows 桌面链未验；[F04](../../development/V2-F04-single-quick-ping-raw-receiver.md) 只接收单条 Quick Ping 原文，未历史重建。 [F05](../../development/V2-F05-single-quick-ping-parser-context.md) 新单条带采集凭证可同构离线解析，未写 History。 [F06](../../development/V2-F06-single-quick-ping-history.md) 新采集单条可信样本经现有离线入口入 History，冷重放零新增；无页面读回或整批证据。 [F07](../../development/V2-F07-quick-ping-ground-history-reader.md) 既有归档页可显式读一条已核验事实；非批量、多源或 Windows。 [F08](../../development/V2-F08-finite-quick-ping-receiver.md) 同站点同流 2–32 条受信观测验真后接收 Raw、回执及封段，可独立进程恢复；只承诺 Raw 接收。 [F09](../../development/V2-F09-finite-quick-ping-history.md) 明确登记的 2–32 条同流记录可经现有离线回放，同库事务发布 Catalog/History，在原归档页读回，重复新增为 0。[F10](../../development/V2-F10-selected-dual-ground-replay.md) 在同一隔离产品进程显式选择独立 Quick Ping/Syslog，坏源不污染另一已提交来源，冷重放新增 0；未验任意整包、跨源事务、全源或跨电脑生产切换。 [F11](../../development/V2-F11-ground-replay-preflight.md) 隔离产品增加按来源只读预检，32 条 Ping + 1 条 Syslog 分别交接、重放、历史查读和冷重试，重复新增 0；[F12](../../development/V2-F12-native-ground-sender-handoff.md) 采集时记录受信见证，一键双源隔离闭环，见证失败不抹去已落盘 Raw；[F13](../../development/V2-F13-heartbeat-native-shard-handoff.md) Heartbeat 独立登记和整档验证，拒绝尾片/强退前缀；[F14](../../development/V2-F14-heartbeat-timed-qualification.md) 新的显式计时分片只读核对合格回应或超时与在线 parser 一致，旧分片与诊断保留原语义；[F15](../../development/V2-F15-heartbeat-managed-history.md) 新计时分片经托管 Raw 和原站点凭据进入既有隔离离线/归档读链；仅合格采样写 History，诊断只登记 Catalog，移走收件档后独立冷重放新增 0。未验现场、长时持续采集或多机。 |
-| T12 | 多电脑循环转发数据 | X | UNVERIFIED | 多机循环转发不重复，来源与冲突可追溯 |
+| T12 | 多电脑循环转发数据 | X | PARTIAL | [D26](D26-lightweight-roundtrip.md) 两个隔离根的真实 HTTP 与各自 Worker，A→B 及 B 新导出→A 实证增量、重复 0、A 独有保留与冲突拒绝。物理多机、认证、三方合并、tombstone 未验。 |
 | T13 | 主机删除设备后保留历史 | B,X | UNVERIFIED | 显式删除不破坏原始归档与历史关系 |
 | T14 | 采集、导入、压缩过程中异常关机 | L,B | PARTIAL | 进程退出非断电；三类写入窗口与恢复逐一注入 |
 | T15 | 磁盘空间逐步耗尽 | Q,L | PARTIAL | [D23](D23-syslog-ingress-budget.md) 显式 STANDARD 暂存容量和空闲保留线，在注入盘故障时原前缀保留、缺口阻止完整归档。未实测全盘渐满、跨进程续开与全源治理。 |
@@ -156,7 +156,7 @@
 | M17 | 车辆主备映射与在线信息 | REUSE / P0 | 相邻证据 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M18 | 通信质量模型 | REFACTOR / P1 | D13 单会话 AP 精确范围；完整模型未切换 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M19 | 任务中心、队列与结果 | REFACTOR / P0 | 局部接入 | H/L：D05/D07 终态只读与受管作业；非全局任务中心 |
-| M20 | 多局点/导入导出 | REFACTOR / P0 | 局部隔离证据 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
+| M20 | 多局点/导入导出 | REFACTOR / P0 | 局部隔离证据 | [D26](D26-lightweight-roundtrip.md) 真实提交/Worker 冻结应用、数据、锁和 authority，拒绝错域/过期与冲突；旧无根任务要求重提，未开覆盖或自动重映射。 |
 | M21 | 配置采集/Netconfig | REUSE / P1 | 部分 | [D18](D18-config-fetch-command-receipts.md)：现有配置中心已登记任务逐条保存规范化解码文本及回执；未确认正文不发布新快照，重复正文重用版本。非传输原始字节、跨文件原子、月度清理或 Windows/现场验收。 |
 | M22 | 文件管理、SFTP 与诊断导出 | REUSE / P1 | 未切换 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M23 | 轨旁报表、Excel/WPS | REUSE / P1 | 未切换 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
