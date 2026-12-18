@@ -483,6 +483,7 @@ def get_quick_ping(
 @router.get("/history", response_model=GroundHistoryPageDTO)
 def history(
     request: Request,
+    response: Response,
     data_type: str = Query(default="", max_length=32),
     run_id: str = Query(default="", max_length=255),
     train_id: str = Query(default="", max_length=255),
@@ -496,7 +497,7 @@ def history(
     page_size: int = Query(default=100, ge=1, le=500),
     cursor: str = Query(default="", max_length=4096),
     include_total: bool = True,
-    projection: Literal["legacy", "v2_syslog"] = "legacy",
+    projection: Literal["legacy", "v2_syslog", "v2_quick_ping"] = "legacy",
     expected_site_id: str = Query(default="", max_length=255),
 ) -> GroundHistoryPageDTO:
     query = dict(
@@ -507,14 +508,22 @@ def history(
     )
     if len(request.query_params.getlist("projection")) > 1:
         raise HTTPException(status_code=422, detail="只能选择一种历史来源")
-    if projection == "v2_syslog":
+    if projection != "legacy":
         known = set(query) | {"projection", "expected_site_id"}
         names = [key for key, _ in request.query_params.multi_items()]
         if len(names) != len(set(names)) or set(names) - known:
-            raise HTTPException(status_code=422, detail="V2 Syslog 历史不接受重复或未登记筛选")
-        return _call(lambda: _service(request).history_v2_syslog(
-            _site_id(request), expected_site_id=expected_site_id, **query,
-        ))
+            kind = "Syslog" if projection == "v2_syslog" else "快 Ping"
+            raise HTTPException(status_code=422, detail=f"V2 {kind} 历史不接受重复或未登记筛选")
+        if projection == "v2_quick_ping":
+            response.headers["Cache-Control"] = "no-store"
+        try:
+            return _call(lambda: _service(request).history_v2_pinned(
+                _site_id(request), projection=projection, expected_site_id=expected_site_id, **query,
+            ))
+        except HTTPException as exc:
+            if projection == "v2_quick_ping":
+                exc.headers = {**(exc.headers or {}), "Cache-Control": "no-store"}
+            raise
     return _call(lambda: _service(request).history(_site_id(request), **query))
 
 

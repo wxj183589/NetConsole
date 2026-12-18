@@ -254,7 +254,7 @@ export interface GroundPinnedSyslogHistoryQuery {
   projection: 'v2_syslog'; data_type: 'syslog_parsed'; expected_site_id: string; page: 1; page_size: 1
 }
 export interface GroundHistoryFilters {
-  projection?: 'legacy' | 'v2_syslog'; expected_site_id?: string
+  projection?: 'legacy' | 'v2_syslog' | 'v2_quick_ping'; expected_site_id?: string
   sort_order?: 'asc' | 'desc'
   data_type?: string; run_id?: string; train_id?: string; mr_id?: string; mr_role?: string
   event_type?: string; start_at?: string; end_at?: string; cursor?: string
@@ -542,6 +542,7 @@ export interface GroundExecutionModes {
   site_id: string
   can_resources?: boolean
   isolated_standard_available?: boolean
+  v2_quick_ping_history_available?: boolean
   v2_syslog_history_available?: boolean
   modes: { mode: GroundExecutionMode; available: boolean; reason: string; can_status?: boolean; can_stop?: boolean; can_read_terminal?: boolean }[]
 }

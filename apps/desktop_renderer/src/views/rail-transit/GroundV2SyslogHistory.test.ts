@@ -3,7 +3,7 @@ import { flushPromises, shallowMount } from '@vue/test-utils'
 import { ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import GroundUnattendedReplayView from './GroundUnattendedReplayView.vue'
-import GroundV2SyslogHistory from './GroundV2SyslogHistory.vue'
+import GroundV2PinnedHistory from './GroundV2PinnedHistory.vue'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
 const mocks = vi.hoisted(() => ({ request: vi.fn(), context: vi.fn(), enabled: vi.fn() }))
@@ -39,7 +39,7 @@ function setup() {
   })
   const defaultSlot = { template: '<div><slot /></div>' }
   const wrapper = shallowMount(GroundUnattendedReplayView, { global: { stubs: {
-    GroundV2SyslogHistory: false, ElTabs: defaultSlot, ElTabPane: defaultSlot, ElDialog: true,
+    GroundV2PinnedHistory: false, ElTabs: defaultSlot, ElTabPane: defaultSlot, ElDialog: true,
   } } })
   return { wrapper, profile, runs, historySyslogRunId }
 }
@@ -60,7 +60,7 @@ describe('existing Ground archive replay route: optional V2 Syslog proof', () =>
     mocks.request.mockResolvedValue(reply)
     const { wrapper } = setup()
     await flushPromises()
-    expect(wrapper.findComponent(GroundV2SyslogHistory).exists()).toBe(true)
+    expect(wrapper.findComponent(GroundV2PinnedHistory).exists()).toBe(true)
     expect(wrapper.find('[data-test="select-v2-syslog"]').exists()).toBe(false)
     expect(historyRequests()).toHaveLength(0)
     wrapper.unmount()
@@ -87,6 +87,56 @@ describe('existing Ground archive replay route: optional V2 Syslog proof', () =>
     expect(wrapper.text()).toContain('a'.repeat(64))
     expect(historySyslogRunId.value).toBe('legacy-run')
     expect(runs.value.map(row => row.run_id)).toEqual(['legacy-run'])
+    wrapper.unmount()
+  })
+
+  it.each([['PRIMARY', true, 0], ['BACKUP', false, null]] as const)(
+    'shows %s sample without converting timeout into device state', async (role, ok, rtt) => {
+      const row = {
+        ...evidence.items[0], record_id: 'single-observation', data_type: 'quick_ping', event_type: 'QUICK_PING_SAMPLE',
+        mr_role: role, mr_id: 'MR-X', status: ok ? 'REPLY' : 'TIMEOUT', details: {
+          source_mode: 'v2_pinned_quick_ping', capture_format: 'process_output_bytes', target: '192.0.2.4',
+          site_alias: 'site-a', device_state: 'UNKNOWN', device_time: null, address_role: role, ok, rtt_ms: rtt,
+        },
+      }
+      mocks.request.mockResolvedValueOnce({ site_id: 'site-a', modes: [], v2_quick_ping_history_available: true })
+        .mockResolvedValueOnce({ ...evidence, items: [row], sources: { quick_ping: 'AVAILABLE' } })
+      const { wrapper } = setup()
+      await flushPromises()
+      expect(historyRequests()).toHaveLength(0)
+      await wrapper.get('[data-test="select-v2-ping"]').trigger('click')
+      await flushPromises()
+      const [[url, opts]] = historyRequests()
+      expect(Object.fromEntries(new URL(String(url), 'http://localhost').searchParams)).toEqual({
+        projection: 'v2_quick_ping', data_type: 'quick_ping', expected_site_id: 'site-a', page: '1', page_size: '1',
+      })
+      expect(opts.cache).toBe('no-store')
+      const sample = wrapper.get('[data-test="pinned-v2-ping-sample"]').text()
+      expect(sample).toContain(role)
+      expect(sample).toContain(ok ? '0 ms' : '超时（RTT 未知）')
+      expect(sample).toContain('设备状态未知')
+      expect(sample).not.toContain('离线')
+      wrapper.unmount()
+    },
+  )
+
+  it('does not show a Ping sample for a different authority site or fall back to legacy history', async () => {
+    const row = {
+      ...evidence.items[0], data_type: 'quick_ping', event_type: 'QUICK_PING_SAMPLE', mr_role: 'PRIMARY',
+      status: 'REPLY', details: {
+        source_mode: 'v2_pinned_quick_ping', capture_format: 'process_output_bytes', target: '192.0.2.4',
+        site_alias: 'other', device_state: 'UNKNOWN', device_time: null, address_role: 'PRIMARY', ok: true, rtt_ms: 2,
+      },
+    }
+    mocks.request.mockResolvedValueOnce({ site_id: 'site-a', modes: [], v2_quick_ping_history_available: true })
+      .mockResolvedValueOnce({ ...evidence, items: [row], sources: { quick_ping: 'AVAILABLE' } })
+    const { wrapper } = setup()
+    await flushPromises()
+    await wrapper.get('[data-test="select-v2-ping"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('未改用旧历史')
+    expect(wrapper.find('[data-test="pinned-v2-ping-sample"]').exists()).toBe(false)
+    expect(historyRequests()).toHaveLength(1)
     wrapper.unmount()
   })
 

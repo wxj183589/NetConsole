@@ -35,6 +35,7 @@ from netconsole.models.api.ground_unattended import (
     GroundActionResponseDTO, GroundMeasuredModeResponseDTO, GroundModeProgressDTO, GroundModeResourceDTO,
 )
 from netconsole.repositories.v2_shadow import Shadow
+from netconsole.services.ground_unattended.history_v2_quick_ping import QuickPingHistoryReader
 from netconsole.services.v2_collection_resource_probe import IsolatedResourceProbe
 from netconsole.services.v2_ground_run_registry import GroundRunRegistry
 from netconsole.services.v2_h3c_optical_replay import H3COpticalReplay
@@ -123,6 +124,7 @@ class GroundV2Wiring:
     resource_probe: IsolatedResourceProbe | None = None
     budget: ResourceBudget = ResourceBudget()
     standard: Callable[[], StandardPorts] | None = None
+    quick_ping_history: QuickPingHistoryReader | None = None
     _standard_state: _StandardState = field(default_factory=_StandardState, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -167,9 +169,9 @@ class GroundV2Wiring:
         """Trusted startup only: one captured native output, no acquisition or production routing."""
         from netconsole.application.rail_transit.v2_quick_ping_history import quick_ping_history_ports
 
-        ports = quick_ping_history_ports(site_alias=site_alias, shadow=shadow, staged=staged, archive_pin=archive_pin,
+        ports, read = quick_ping_history_ports(site_alias=site_alias, shadow=shadow, staged=staged, archive_pin=archive_pin,
                                          origin=origin, witness=witness, expected_witness_sha256=expected_witness_sha256)
-        return cls(site_alias, shadow.site, CollectionEngine(), replay=lambda: ports)
+        return cls(site_alias, shadow.site, CollectionEngine(), replay=lambda: ports, quick_ping_history=read)
 
     def ports(self, site_name: str) -> GroundV2ModePorts | None:
         if site_name != self.legacy_site:
@@ -181,6 +183,7 @@ class GroundV2Wiring:
             stop=self.runs.stop if self.runs is not None else None,
             resources=self._resources if self.resource_probe is not None else None,
             isolated_standard=self._standard if callable(self.standard) else None,
+            quick_ping_history=self.quick_ping_history,
             syslog_history=self.syslog_replay.read_published if self.syslog_replay is not None else None,
         )
 

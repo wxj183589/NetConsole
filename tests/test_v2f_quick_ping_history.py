@@ -82,6 +82,17 @@ def test_receiver_product_history(sender_workspace, monkeypatch, role, payload, 
             assert wiring.ports(DEFAULT_SITE).collect_only is None
             app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=dest / "active"), ground_v2_wiring=wiring)
             with TestClient(app) as client:
+                url = "/api/rail-transit/ground-unattended/history"
+                query = dict(projection="v2_quick_ping", data_type="quick_ping", expected_site_id=DEFAULT_SITE,
+                             page=1, page_size=1)
+                capabilities = client.get("/api/rail-transit/ground-unattended/execution-modes").json()
+                assert capabilities["v2_quick_ping_history_available"] and "v2_syslog_history_available" not in capabilities
+                legacy = client.get(url, params={"data_type": "quick_ping"})
+                assert legacy.status_code == 200 and legacy.content == client.get(
+                    url, params={"projection": "legacy", "data_type": "quick_ping"},
+                ).content
+                if turn == 0:
+                    assert client.get(url, params=query).status_code == 409  # GET never projects
                 if turn == 0 and outcome is not None:
                     with monkeypatch.context() as fail:
                         def interrupted(*args, **kwargs):
@@ -98,6 +109,8 @@ def test_receiver_product_history(sender_workspace, monkeypatch, role, payload, 
                 resp = action.json()
                 assert resp["progress"]["projected"] == (turn == 0 and outcome is not None)
                 assert resp["accepted"] is (outcome is not None), action.text
+                _check_history_read(client, url, query, outcome, key, scope, stamp, handoff, shadow, monkeypatch, dest)
+                assert legacy.content == client.get(url, params={"data_type": "quick_ping"}).content
             assert shadow.locate(key)[:2] == (receipt.raw.sha256, len(payload))
             fact = shadow.find_fact(*fact_at)
             if outcome is None:
@@ -122,3 +135,50 @@ def test_receiver_product_history(sender_workspace, monkeypatch, role, payload, 
         assert sha256(staged.read_bytes()).hexdigest() == sha256(out.read_bytes()).hexdigest() == archive_pin.archive_sha256
         assert receiver.verify_seal() == seal
         assert receiver.inspect_receipt(key, max_bytes=len(payload)).received.capture.payload == payload
+
+
+def _check_history_read(client, url, query, outcome, key, scope, stamp, handoff, shadow, monkeypatch, dest):
+    history = shadow.root / "v2-history.sqlite"
+    before = sha256(history.read_bytes()).digest()
+    with monkeypatch.context() as m:
+        # All explicit-source paths must fail closed rather than consulting the legacy reader.
+        from netconsole.services.ground_unattended.application_service import GroundUnattendedApplicationService
+        m.setattr(GroundUnattendedApplicationService, "history", lambda *a, **kw: pytest.fail("legacy fallback"))
+        for extra, code in ((dict(expected_site_id="other"), 409), (dict(expected_site_id=""), 422),
+                            (dict(data_type="syslog_parsed"), 422), (dict(cursor="legacy"), 422),
+                            (dict(target_ip="192.0.2.4"), 422), (dict(projection="v2_syslog"), 409)):
+            assert client.get(url, params=query | extra).status_code == code
+        reply = client.get(url, params=query)
+        assert reply.headers["cache-control"] == "no-store"
+        if outcome is None:
+            assert reply.status_code == 409
+        else:
+            assert reply.status_code == 200, reply.text
+            [row] = reply.json()["items"]
+            stream = key.stream
+            assert row["record_id"] == f"v2_quick_ping:{stream.site_id}:{stream.source_id}:{stream.session_id}:{stream.generation_id}:{key.sequence}"
+            assert (row["ts"], row["mr_id"], row["mr_role"], row["train_id"]) == (stamp, scope.mr_id, scope.address_role, "")
+            assert row["status"] == ("REPLY" if outcome else "TIMEOUT")
+            d = row["details"]
+            assert (d["device_state"], d["gap_state"], d["device_time"]) == ("UNKNOWN", "UNASSESSED", None)
+            assert (d["raw_sha256"], d["capture_witness_sha256"]) == (handoff.origin.raw.sha256, handoff.witness_sha256)
+            assert (d["ok"], d["rtt_ms"], d["fping_sequence"]) == (outcome, 0.0 if outcome else None, 0 if outcome else 7)
+            with m.context() as f:
+                f.setattr(FileReceiptSink, "inspect_receipt", lambda *a, **kw: pytest.fail("cross-scope raw read"))
+                for field, val in (("run_id", "unknown"), ("mr_id", "different"), ("mr_role", "BACKUP" if outcome else "PRIMARY")):
+                    assert client.get(url, params=query | {field: val}).status_code == 409
+            exact = query | dict(run_id=scope.run_id, mr_role=scope.address_role, mr_id=scope.mr_id)
+            assert client.get(url, params=exact).content == reply.content
+            with m.context() as f:
+                original = shadow.find_fact(key, FactKind.QUICK_PING_SAMPLE, stream.source_id, PARSER)
+                f.setattr(Shadow, "find_fact", lambda *a: original | {"rtt_ms": 9999})
+                assert client.get(url, params=query).status_code == 409
+            # Only synthetic receiver bytes are changed, and restored before cold-restart verification.
+            seal_file = FileReceiptSink(dest / "v2-capture", stream).stream_root / "generation.seal"
+            saved = seal_file.read_bytes()
+            try:
+                seal_file.write_bytes(b"invalid")
+                assert client.get(url, params=query).status_code == 409
+            finally:
+                seal_file.write_bytes(saved)
+        assert sha256(history.read_bytes()).digest() == before

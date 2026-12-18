@@ -11,8 +11,9 @@ from netconsole.application.rail_transit.v2_quick_ping_transfer import QuickPing
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationEnvelope, TargetRole
 from netconsole.repositories.v2_shadow import FactKind, Shadow
 from netconsole.services.ground_unattended.application_service import GroundUnattendedError
+from netconsole.services.ground_unattended.history_v2_quick_ping import PARSER, PublishedQuickPing
+from netconsole.storage.v2_single_transfer_adoption import inspect_single_published
 
-PARSER = "ground.quick_ping.fping_v5.v1"
 PROFILE = "ground.quick_ping.timed_native_output.v1"
 
 
@@ -75,4 +76,24 @@ def quick_ping_history_ports(*, site_alias, shadow, staged, archive_pin, origin,
             raise ValueError("unexpected Quick Ping projection scope")
         shadow.fact(key, FactKind.QUICK_PING_SAMPLE, subject, PARSER, payload)
 
-    return ReplayPorts(key.stream, load, parse, project)
+    def read_published(site: str, run_id: str, mr_id: str, mr_role: str):
+        # Revalidate one enrolled raw/receipt and the materialized Catalog/fact. No
+        # replay, file lock, ledger update, Dynamic read, parser repair or cached result.
+        scope = origin.scope
+        if site != scope.site_alias or any(asked and asked != actual for asked, actual in (
+            (run_id, scope.run_id), (mr_id, scope.mr_id), (mr_role, scope.address_role),
+        )):
+            raise ValueError("request does not match enrolled Quick Ping scope")
+        check_run()
+        raw = origin.raw
+        item = inspect_single_published(sink, key, raw, archive_pin.ordered_receipts_sha256)
+        if (shadow.locate(key) != (
+            raw.sha256, raw.byte_length, env.capture_format.value, PROFILE, env.role.value, env.metadata_sha256,
+        )):
+            raise ValueError("Quick Ping observation no longer has its trusted evidence")
+        fact = shadow.find_fact(key, FactKind.QUICK_PING_SAMPLE, subject, PARSER)
+        if fact is None or json.dumps(fact, sort_keys=True) != json.dumps(parse(item.received), sort_keys=True):
+            raise ValueError("Quick Ping History does not match the enrolled sample")
+        return PublishedQuickPing(key, origin.scope, origin.host_received_ns, fact)
+
+    return ReplayPorts(key.stream, load, parse, project), read_published

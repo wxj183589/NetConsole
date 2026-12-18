@@ -150,6 +150,7 @@ from netconsole.services.ground_unattended.quick_ping import (
     QuickPingTarget,
 )
 from netconsole.services.ground_unattended.history_query import GroundHistoryQueryError, GroundHistoryQueryService
+from netconsole.services.ground_unattended.history_v2_quick_ping import QuickPingHistoryReader, query_pinned_quick_ping
 from netconsole.services.ground_unattended.history_v2_syslog import query_pinned_syslog
 from netconsole.services.v2_syslog_history_replay import PublishedSyslogEvent
 from netconsole.services.ground_unattended.syslog_runtime import (
@@ -253,6 +254,7 @@ class GroundV2ModePorts:
     resources: Callable[[str], GroundModeResourceDTO] | None = None
     isolated_standard: Callable[[str], GroundActionResponseDTO] | None = None
     syslog_history: Callable[[], PublishedSyslogEvent] | None = None
+    quick_ping_history: QuickPingHistoryReader | None = None
 
 
 class GroundUnattendedApplicationService:
@@ -494,14 +496,17 @@ class GroundUnattendedApplicationService:
             raise GroundUnattendedError(exc.code, exc.message, status_code=exc.status_code) from exc
         return GroundHistoryPageDTO.model_validate(result)
 
-    def _v2_syslog_history_available(self) -> bool:
+    def _v2_history_available(self, read) -> bool:
         return (
             self._isolated_modes_enabled()
             and os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") == "0"
-            and callable(self.v2_mode_ports.syslog_history)
+            and callable(read)
         )
 
     def history_v2_syslog(self, site_id: str, *, expected_site_id: str, **query) -> GroundHistoryPageDTO:
+        return self.history_v2_pinned(site_id, projection="v2_syslog", expected_site_id=expected_site_id, **query)
+
+    def history_v2_pinned(self, site_id: str, *, projection: str, expected_site_id: str, **query) -> GroundHistoryPageDTO:
         self._require_site(site_id)
         if not expected_site_id:
             raise GroundUnattendedError(
@@ -509,13 +514,19 @@ class GroundUnattendedApplicationService:
             )
         if expected_site_id != site_id:
             raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，请重新加载", status_code=409)
-        read = self.v2_mode_ports.syslog_history
-        if not self._v2_syslog_history_available() or not callable(read):
+        if projection == "v2_quick_ping":
+            read, query_history = self.v2_mode_ports.quick_ping_history, query_pinned_quick_ping
+        elif projection == "v2_syslog":
+            read, query_history = self.v2_mode_ports.syslog_history, query_pinned_syslog
+        else:
+            raise GroundUnattendedError("GROUND_V2_HISTORY_UNAVAILABLE", "未登记的历史来源", status_code=422)
+        if not self._v2_history_available(read):
+            kind = "Syslog" if projection == "v2_syslog" else "快 Ping"
             raise GroundUnattendedError(
-                "GROUND_V2_HISTORY_UNAVAILABLE", "当前局点未登记 V2 Syslog 历史，不会退回旧索引", status_code=409,
+                "GROUND_V2_HISTORY_UNAVAILABLE", f"当前局点未登记 V2 {kind} 历史，不会退回旧索引", status_code=409,
             )
         try:
-            return query_pinned_syslog(read, site_id, **query)
+            return query_history(read, site_id, **query)
         except GroundHistoryQueryError as exc:
             raise GroundUnattendedError(exc.code, exc.message, status_code=exc.status_code) from exc
 
@@ -1679,7 +1690,8 @@ class GroundUnattendedApplicationService:
             isolated_standard_available=(
                 True if self._isolated_modes_enabled() and callable(self.v2_mode_ports.isolated_standard) else None
             ),
-            v2_syslog_history_available=True if self._v2_syslog_history_available() else None,
+            v2_syslog_history_available=True if self._v2_history_available(self.v2_mode_ports.syslog_history) else None,
+            v2_quick_ping_history_available=True if self._v2_history_available(self.v2_mode_ports.quick_ping_history) else None,
         )
 
     def execution_resources(self, site_id: str) -> GroundModeResourceDTO:

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 
-from netconsole.core.v2_collection_engine import Received
-from netconsole.core.v2_identity_contract import RawObject
+from netconsole.core.v2_collection_engine import Received, VerifiedReplay
+from netconsole.core.v2_identity_contract import ObservationKey, RawObject
 from netconsole.storage.v2_collection_file_raw import (
     _GENERATION_SEAL, _MAX_RECEIPT, _MAX_RESPONSE, FileReceiptSink, _fsync, _one, _read, _wire,
 )
@@ -54,3 +54,18 @@ def restore_single(sink: FileReceiptSink, observed: Received, seal: GenerationSe
             _one(receipt_path, metadata, _MAX_RECEIPT)
         if _seal_locked(sink, expected) != seal:
             raise ValueError("receiver reproduction differs from the sender seal")
+
+
+def inspect_single_published(sink: FileReceiptSink, key: ObservationKey, raw: RawObject, ordered_digest: str) -> VerifiedReplay:
+    """Read only the enrolled observation and its exact single-receipt seal, without repair."""
+    item = sink.inspect_receipt(key, max_bytes=raw.byte_length)
+    if item.receipt.raw != raw:
+        raise ValueError("unexpected Raw contents")
+    interval = _range(key.sequence, 1)
+    order = _receipt_hasher(sink.stream, interval, None)
+    order.update(_wire(sink._metadata(item.received, raw)) + b"\n")
+    seal = GenerationSeal(sink.stream, key.sequence, 1, raw.byte_length, None, ordered_digest)
+    if (order.hexdigest() != ordered_digest
+            or _read(sink.stream_root / _GENERATION_SEAL, _MAX_RECEIPT) != _encode(seal)):
+        raise ValueError("published receipt does not reproduce its enrolled seal")
+    return item
