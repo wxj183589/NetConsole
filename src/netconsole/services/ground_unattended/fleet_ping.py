@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from netconsole.core.ping.fping_v5_models import FpingV5Sample
+from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.core.ping.fping_v5_runner import FpingOutputError, run_fping_v5_json
 from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
@@ -302,6 +303,8 @@ class FleetPingSupervisor:
             raise ValueError("V2 Heartbeat requires the native bytes-capable runner")
         self.runner = runner
         self.v2_output = v2_output
+        self.collect_only = v2_output is not None and v2_output.mode is CollectionMode.COLLECT_ONLY
+        self._unsealed_generations: set[str] = set()
         self._capture_session = ""
         self.sample_callback = sample_callback
         self._durable_projection = durable_projection
@@ -339,7 +342,7 @@ class FleetPingSupervisor:
         self._shard_errors: dict[str, str] = {}
         self._shard_retry_at: dict[str, float] = {}
         self._shard_failures: dict[str, int] = {}
-        self._bucket_timezone: tzinfo | None = self._configured_timezone()
+        self._bucket_timezone: tzinfo | None = None if self.collect_only else self._configured_timezone()
 
     @property
     def last_error(self) -> str:
@@ -372,6 +375,22 @@ class FleetPingSupervisor:
                     + (" raw compression" if not stop_result.get("compression_stopped", True) else "")
                     + (" raw metadata" if not stop_result.get("metadata_persisted", True) else "")
                 )
+        if self.collect_only:
+            with self._lock:
+                if self._run_id == run_id:
+                    return
+                self._run_id = run_id
+                self._capture_session = capture_generation()
+                self._output_dir = Path(active_dir)
+                self._period_ms = int(period_ms)
+                self._timeout_ms = int(timeout_ms)
+                self._packet_size = int(packet_size)
+                self._shard_size = int(shard_size)
+                self._shard_errors.clear()
+                self._shard_retry_at.clear()
+                self._shard_failures.clear()
+                self._unsealed_generations.clear()
+            return
         self._recover_open_segments(run_id)
         self._bucket_timezone = self._configured_timezone()
         persisted_run = self.repository.get_run(run_id) or {}
@@ -456,6 +475,12 @@ class FleetPingSupervisor:
             )
 
     def update_targets(self, targets: list[FleetPingTarget]) -> None:
+        if self.collect_only:
+            with self._lock:
+                self._targets = {target.target_ip: target for target in targets if target.target_ip}
+                addresses = tuple(sorted(self._targets))
+            self._reconcile_shards(addresses)
+            return
         with self._lock:
             desired = {item.target_ip: item for item in targets if item.target_ip}
             if desired != self._targets:
@@ -524,6 +549,8 @@ class FleetPingSupervisor:
         self._reconcile_shards(addresses)
 
     def flush_summaries(self, *, force: bool = True) -> None:
+        if self.collect_only:
+            return
         with self._lock:
             self._flush_summaries_locked(force=force)
 
@@ -600,6 +627,21 @@ class FleetPingSupervisor:
             }
         with self._lock:
             self._workers = {}
+            if self.collect_only:
+                self._targets.clear()
+                self._run_id = ""
+                unsealed_count = len(self._unsealed_generations)
+                return {
+                    "success": True,
+                    "worker_count": len(workers),
+                    "stopped_worker_count": len(workers),
+                    "alive_worker_ids": [],
+                    "fping_processes_exited": True,
+                    "sample_count": 0,
+                    "metadata_persisted": unsealed_count == 0,
+                    "unsealed_generation_count": unsealed_count,
+                    "blocked_component": "",
+                }
             self._flush_sample_projections_locked()
             if self._run_id:
                 self.flush_summaries(force=True)
@@ -781,12 +823,13 @@ class FleetPingSupervisor:
             if replacements.get(shard_id) is not worker:
                 worker.stop_event.set()
                 worker.thread.join(timeout=8)
-                self.repository.add_event(
-                    run_id=self._run_id,
-                    event_type="ping_shard_restarted",
-                    title="心跳检测分片已按目标变化重建",
-                    details={"shard_id": shard_id, "targets": list(worker.targets)},
-                )
+                if not self.collect_only:
+                    self.repository.add_event(
+                        run_id=self._run_id,
+                        event_type="ping_shard_restarted",
+                        title="心跳检测分片已按目标变化重建",
+                        details={"shard_id": shard_id, "targets": list(worker.targets)},
+                    )
 
     def _recover_open_segments(self, run_id: str) -> None:
         root = self.repository.db_path.parent.resolve()
@@ -861,7 +904,7 @@ class FleetPingSupervisor:
         worker = _ShardWorker(
             shard_id, generation, targets, stop_event, started_event, thread, roster
         )
-        for address in targets:
+        for address in (() if self.collect_only else targets):
             if address not in self._started_at:
                 now = datetime.now().astimezone().isoformat(timespec="milliseconds")
                 self._started_at[address] = (
@@ -884,7 +927,7 @@ class FleetPingSupervisor:
     ) -> None:
         started_event.set()
         native = self.runner is run_fping_v5_json
-        buffers = {
+        buffers = {} if self.collect_only else {
             target: _ProbeResults(0 if native else None, self._timeout_ms, self._period_ms)
             for target in targets
         }
@@ -903,10 +946,15 @@ class FleetPingSupervisor:
                 if not native:
                     raise ValueError("V2 Heartbeat requires the native bytes-capable runner")
                 self.v2_output.guard(self.site_id, self._output_dir, self.repository.db_path)
-                capture_kwargs["persist_output"] = self.v2_output.bind(
+                capture = self.v2_output.bind(
                     site=self.site_id, session=self._capture_session, generation=generation,
                     roster=capture_roster,
                 )
+                capture_kwargs["persist_output"] = capture.persist
+                if self.collect_only:
+                    capture_kwargs["parse_output"] = False
+                    with self._lock:
+                        self._unsealed_generations.add(generation)
             try:
                 for sample in self.runner(
                     target="",
@@ -919,6 +967,8 @@ class FleetPingSupervisor:
                     **({"native_timestamps": True} if native else {}),
                     **capture_kwargs,
                 ):
+                    if self.collect_only:
+                        raise FpingOutputError("raw-only Heartbeat runner unexpectedly produced a parsed sample")
                     if stop_event.is_set():
                         break
                     if sample.ok is None or sample.target not in buffers:
@@ -931,22 +981,30 @@ class FleetPingSupervisor:
                         record(result, gap)
             if not stop_event.is_set():
                 raise RuntimeError("fping sample stream ended unexpectedly")
+            if self.collect_only:
+                try:
+                    capture.seal()
+                except Exception as exc:
+                    raise FpingOutputError("Heartbeat raw generation seal unconfirmed") from exc
+                with self._lock:
+                    self._unsealed_generations.discard(generation)
         except Exception as exc:
-            if stop_event.is_set() and not isinstance(exc, FpingOutputError):
+            if stop_event.is_set() and not self.collect_only and not isinstance(exc, FpingOutputError):
                 return
             with self._lock:
                 failures = self._shard_failures.get(shard_id, 0) + 1
                 self._shard_failures[shard_id] = failures
                 self._shard_errors[shard_id] = f"{shard_id}: {type(exc).__name__}: {exc}"
                 self._shard_retry_at[shard_id] = time.monotonic() + min(30, 2 ** min(failures, 5))
-            self.repository.add_event(
-                run_id=self._run_id,
-                event_type="ping_shard_failed",
-                severity="error",
-                title="心跳检测分片运行失败",
-                message=f"{exc.__class__.__name__}: {exc}",
-                details={"shard_id": shard_id, "target_count": len(targets)},
-            )
+            if not self.collect_only:
+                self.repository.add_event(
+                    run_id=self._run_id,
+                    event_type="ping_shard_failed",
+                    severity="error",
+                    title="心跳检测分片运行失败",
+                    message=f"{exc.__class__.__name__}: {exc}",
+                    details={"shard_id": shard_id, "target_count": len(targets)},
+                )
             self.repository.add_health_event(
                 run_id=self._run_id,
                 component="heartbeat",
@@ -1119,7 +1177,8 @@ class FleetPingSupervisor:
     def projection_barrier(self):
         """Exclude probe mutation while the scheduler captures lifecycle state."""
         with self._lock:
-            self._flush_sample_projections_locked()
+            if not self.collect_only:
+                self._flush_sample_projections_locked()
             yield
 
     def _bucket_keys(self, ts: datetime, target: FleetPingTarget):

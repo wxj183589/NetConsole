@@ -15,6 +15,7 @@ import pytest
 from netconsole.core.paths import PathResolver
 from netconsole.core.ping import fping_v5_runner as native
 from netconsole.core.runtime_environment import repository_workspace_root
+from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.core.v2_identity_contract import ObservationKey, StreamKey
 from netconsole.models.api.ground_unattended import HeartbeatConfigDTO
 from netconsole.repositories.ground_unattended_repository import (
@@ -42,7 +43,7 @@ def _line(address):
 
 
 @pytest.fixture
-def owner(monkeypatch, tmp_path):
+def owner(monkeypatch, tmp_path, request):
     if os.name != "posix":
         pytest.skip("POSIX isolated native output receipt")
     base = repository_workspace_root() / "test-data" / "NetConsole" / "_runs"
@@ -70,7 +71,12 @@ def owner(monkeypatch, tmp_path):
             ],
         )
         repo.save_heartbeat_config(HeartbeatConfigDTO(enabled=True, warmup_seconds=0))
-        sink = HeartbeatV2Output("demo", SITE, run_root / "v2-capture")
+        sink = HeartbeatV2Output(
+            "demo",
+            SITE,
+            run_root / "v2-capture",
+            mode=getattr(request, "param", CollectionMode.STANDARD),
+        )
         supervisor = HeartbeatSupervisor(
             paths,
             site_id="demo",
@@ -83,6 +89,7 @@ def owner(monkeypatch, tmp_path):
             yield supervisor, sink.capture_root
         finally:
             supervisor.close()
+
 
 def _simulate(monkeypatch, root, output):
     children = []
@@ -216,3 +223,144 @@ def test_restart_preserves_earlier_process_sessions(owner, monkeypatch):
     for stream in streams:
         result = FileReceiptSink(root, stream).replay(ObservationKey(stream, 1))
         assert result.received.capture.payload == _line(A)
+
+
+def _ban_business(supervisor, monkeypatch):
+    from netconsole.services.ground_unattended import fleet_ping, heartbeat_supervisor
+
+    def no_business(*_a, **_kw):
+        pytest.fail(
+            "COLLECT_ONLY called a business parser, projection, archive, or analysis service"
+        )
+
+    for obj, names in (
+        (native, ("parse_fping_v5_json_line",)),
+        (
+            fleet_ping,
+            (
+                "RawCompressionWorker",
+                "RawStreamWriter",
+                "GroundUnattendedTimelineCorrelator",
+                "_ProbeResults",
+            ),
+        ),
+        (heartbeat_supervisor, ("recover_raw_files", "recover_heartbeat_projections")),
+        (
+            supervisor,
+            (
+                "_configure_heartbeat_targets",
+                "_refresh_inventory_heartbeat",
+                "_persist_heartbeat_state",
+                "_quiesce_heartbeat",
+            ),
+        ),
+        (
+            supervisor.fleet_ping,
+            (
+                "_record_sample",
+                "_flush_sample_projections_locked",
+                "_flush_summaries_locked",
+            ),
+        ),
+        (
+            supervisor.repository,
+            (
+                "migrate_resident_heartbeat",
+                "list_heartbeat_snapshots",
+                "ensure_ping_target_activation",
+                "get_run",
+                "ping_summary_totals",
+                "apply_heartbeat_projections",
+                "add_event",
+                "apply_ping_loss_events",
+                "add_events_batch",
+            ),
+        ),
+    ):
+        for name in names:
+            monkeypatch.setattr(obj, name, no_business)
+    assert supervisor.fleet_ping.sample_callback is None
+
+
+@pytest.mark.parametrize("owner", [CollectionMode.COLLECT_ONLY], indirect=True)
+def test_collect_only_native_worker_closes_verified_generation_without_business(
+    owner, monkeypatch
+):
+    supervisor, root = owner
+    _ban_business(supervisor, monkeypatch)
+    payloads = [_line(A), _line(B), b"legacy \xff diagnostics\n"]
+    _simulate(monkeypatch, root, b"".join(payloads))
+    real = FileReceiptSink.commit
+
+    def stop_after_third(sink, item):
+        result = real(sink, item)
+        if item.key.sequence == 3:
+            for worker in supervisor.fleet_ping._workers.values():
+                worker.stop_event.set()
+        return result
+
+    monkeypatch.setattr(FileReceiptSink, "commit", stop_after_third)
+    supervisor._tick()
+    _join(supervisor)
+    [scope] = _load_scopes(root)
+    assert scope["metadata"]["collection_mode"] == "COLLECT_ONLY"
+    assert [r["address_role"] for r in scope["metadata"]["targets"]] == [
+        "PRIMARY",
+        "BACKUP",
+    ]
+    stream = StreamKey(**scope["stream"])
+    sink = FileReceiptSink(root, stream)
+    seal = sink.verify_seal()
+    assert seal.first_sequence == 1 and seal.confirmed_count == len(payloads)
+    for n, raw in enumerate(payloads, 1):
+        event = sink.replay(ObservationKey(stream, n)).received
+        assert event.capture.payload == raw and event.capture.role.value == "UNKNOWN"
+    status = supervisor.status()
+    assert (
+        status.pending_loss_events == 0
+        and status.last_sample_at == ""
+        and status.last_success_at == ""
+    )
+    assert supervisor.fleet_ping.sample_count == 0
+    result = supervisor.fleet_ping.stop()
+    assert (
+        result["success"]
+        and result["metadata_persisted"]
+        and result["unsealed_generation_count"] == 0
+    )
+
+
+@pytest.mark.parametrize("owner", [CollectionMode.COLLECT_ONLY], indirect=True)
+def test_collect_only_failed_receipt_preserves_unsealed_prefix_and_health(
+    owner, monkeypatch
+):
+    supervisor, root = owner
+    _ban_business(supervisor, monkeypatch)
+    _simulate(monkeypatch, root, _line(A) + _line(B))
+    real = FileReceiptSink.commit
+
+    def fail_second(sink, item):
+        if item.key.sequence == 2:
+            raise OSError("simulated disk failure")
+        return real(sink, item)
+
+    monkeypatch.setattr(FileReceiptSink, "commit", fail_second)
+    supervisor._tick()
+    _join(supervisor)
+    [scope] = _load_scopes(root)
+    stream = StreamKey(**scope["stream"])
+    sink = FileReceiptSink(root, stream)
+    assert sink.replay(ObservationKey(stream, 1)).received.capture.payload == _line(A)
+    with pytest.raises(FileNotFoundError):
+        sink.verify_seal()
+    status = supervisor.status()
+    assert (
+        status.state == "HEARTBEAT_DEGRADED" and "FpingOutputError" in status.last_error
+    )
+    assert status.last_sample_at == "" and status.pending_loss_events == 0
+    result = supervisor.fleet_ping.stop()
+    assert (
+        result["success"]
+        and not result["metadata_persisted"]
+        and result["unsealed_generation_count"] == 1
+    )

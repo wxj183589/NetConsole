@@ -12,6 +12,7 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
+from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.models.api.ground_unattended import HeartbeatConfigDTO, HeartbeatRuntimeDTO
 from netconsole.services.ground_unattended.fleet_ping import FleetPingSupervisor, FleetPingTarget
 from netconsole.services.ground_unattended.heartbeat_v2 import HeartbeatV2Output
@@ -72,6 +73,7 @@ class HeartbeatSupervisor:
 
     def __init__(self, paths, *, site_id, repository, base_query, now_provider=None, monotonic_provider=None, tick_seconds=1.0, v2_output: HeartbeatV2Output | None = None):
         self.v2_output = v2_output
+        self.collect_only = v2_output is not None and v2_output.mode is CollectionMode.COLLECT_ONLY
         self.paths = paths
         self.site_id = site_id
         self.repository = repository
@@ -112,8 +114,8 @@ class HeartbeatSupervisor:
         self.fleet_ping = FleetPingSupervisor(
             repository=repository,
             site_id=site_id,
-            sample_callback=self._on_fleet_ping_sample,
-            durable_projection=True,
+            sample_callback=None if self.collect_only else self._on_fleet_ping_sample,
+            durable_projection=not self.collect_only,
             **({"v2_output": v2_output} if v2_output is not None else {}),
         )
         self.inventory_sync = TrainInventorySyncService(
@@ -166,7 +168,8 @@ class HeartbeatSupervisor:
                 raise RuntimeError(f"Heartbeat workers did not stop: {result}")
             self._fleet_started = False
             self._applied_config = None
-            self._quiesce_heartbeat()
+            if not self.collect_only:
+                self._quiesce_heartbeat()
             self._runtime_state = "STOPPED"
 
     def config_updated(self):
@@ -184,6 +187,8 @@ class HeartbeatSupervisor:
             self._last_success_at = ""
 
     def enrich_targets(self, targets):
+        if self.collect_only:
+            return
         # Ground can supplement locations, never create/remove probe identities.
         with self._heartbeat_lock:
             self._enrichment = {target.target_ip: target for target in targets}
@@ -257,16 +262,20 @@ class HeartbeatSupervisor:
             self._config_initialized = True
         else:
             self._config = self.repository.get_heartbeat_config()
-        self._heartbeat_engine.sample_stale_seconds = max(
-            5.0, (3 * self._config.interval_ms + self._config.timeout_ms) / 1000,
-        )
-        now = self._now()
+        if not self.collect_only:
+            self._heartbeat_engine.sample_stale_seconds = max(
+                5.0, (3 * self._config.interval_ms + self._config.timeout_ms) / 1000,
+            )
+            now = self._now()
         try:
             self._refresh_inventory()
             self._inventory_error = ""
         except Exception as exc:
             # Keep monitoring the last verified inventory during source faults.
             self._inventory_error = f"INVENTORY_REFRESH_FAILED: {type(exc).__name__}: {exc}"
+        if self.collect_only:
+            self._tick_collect_only()
+            return
         if not self._heartbeat_projection_recovered:
             recover_raw_files(
                 active_dir=self.paths.ground_unattended_root(self.site_id) / "heartbeat",
@@ -299,22 +308,7 @@ class HeartbeatSupervisor:
             self._last_success_at = max((str(ip.get("last_success_at") or "")
                 for row in rows for ip in row["snapshot"].get("ip_states", [])), default="")
             self._restored = True
-        if self._applied_config != self._config:
-            if self._fleet_started:
-                result = self.fleet_ping.stop()
-                if not result.get("success"):
-                    raise RuntimeError(f"Heartbeat reconfigure pending: {result}")
-                self._fleet_started = False
-            self.fleet_ping.start(
-                run_id=HEARTBEAT_STREAM_ID, run_date="resident",
-                active_dir=self.paths.ground_unattended_root(self.site_id) / "heartbeat",
-                period_ms=self._config.interval_ms, timeout_ms=self._config.timeout_ms,
-                packet_size=self._config.packet_size, shard_size=self._config.shard_size,
-                warmup_seconds=self._config.warmup_seconds,
-                correlation_tolerance_seconds=15, switch_before_seconds=5, switch_after_seconds=5,
-            )
-            self._fleet_started = True
-            self._applied_config = self._config.model_copy(deep=True)
+        self._ensure_fleet_config()
         desired = self._refresh_inventory_heartbeat(
             {"run_id": HEARTBEAT_STREAM_ID}, now, snapshot=inventory_snapshot,
         )
@@ -335,6 +329,40 @@ class HeartbeatSupervisor:
         # transitions still force a flush in FleetPingSupervisor.
         self.fleet_ping.flush_summaries(force=False)
         self._runtime_state = "HEARTBEAT_DEGRADED" if self.fleet_ping.last_error else "RUNNING"
+
+    def _tick_collect_only(self):
+        if not self._config.enabled:
+            if self._fleet_started:
+                result = self.fleet_ping.stop()
+                if not result.get("success"):
+                    raise RuntimeError(f"Heartbeat disable pending: {result}")
+                self._fleet_started = False
+                self._applied_config = None
+            self._runtime_state = "DISABLED"
+            return
+        inventory_snapshot = self.repository.inventory_snapshot()
+        desired = self._heartbeat_fleet_targets(snapshot=inventory_snapshot)
+        self._ensure_fleet_config()
+        self.fleet_ping.update_targets(list(desired.values()))
+        self._runtime_state = "HEARTBEAT_DEGRADED" if self.fleet_ping.last_error else "RUNNING"
+
+    def _ensure_fleet_config(self):
+        if self._applied_config != self._config:
+            if self._fleet_started:
+                result = self.fleet_ping.stop()
+                if not result.get("success"):
+                    raise RuntimeError(f"Heartbeat reconfigure pending: {result}")
+                self._fleet_started = False
+            self.fleet_ping.start(
+                run_id=HEARTBEAT_STREAM_ID, run_date="resident",
+                active_dir=self.paths.ground_unattended_root(self.site_id) / "heartbeat",
+                period_ms=self._config.interval_ms, timeout_ms=self._config.timeout_ms,
+                packet_size=self._config.packet_size, shard_size=self._config.shard_size,
+                warmup_seconds=self._config.warmup_seconds,
+                correlation_tolerance_seconds=15, switch_before_seconds=5, switch_after_seconds=5,
+            )
+            self._fleet_started = True
+            self._applied_config = self._config.model_copy(deep=True)
 
     def _configure_heartbeat_targets(self, run_id: str, *, snapshot=None) -> list[HeartbeatTarget]:
         """Build heartbeat identities from the persisted rail inventory.

@@ -1,4 +1,4 @@
-"""Explicit isolated STANDARD port for real resident Heartbeat fping shards."""
+"""Explicit isolated capture port for real resident Heartbeat fping shards."""
 
 from __future__ import annotations
 
@@ -37,10 +37,17 @@ class _TestBudget:
 
 
 @dataclass(frozen=True, slots=True)
+class HeartbeatOutputBinding:
+    persist: Callable[[bytes], None]
+    seal: Callable[[], None]
+
+
+@dataclass(frozen=True, slots=True)
 class HeartbeatV2Output:
     site_alias: str
     site_uuid: str
     capture_root: Path
+    mode: CollectionMode = CollectionMode.STANDARD
     _budget: _TestBudget = field(default_factory=_TestBudget, init=False, repr=False)
     engine: CollectionEngine = field(
         default_factory=lambda: CollectionEngine(
@@ -49,6 +56,13 @@ class HeartbeatV2Output:
     )
 
     def __post_init__(self) -> None:
+        if type(self.mode) is not CollectionMode or self.mode not in (
+            CollectionMode.STANDARD,
+            CollectionMode.COLLECT_ONLY,
+        ):
+            raise ValueError(
+                "resident Heartbeat accepts STANDARD or COLLECT_ONLY, not OFFLINE_REPLAY"
+            )
         if (
             not self.site_alias
             or str(UUID(self.site_uuid)) != self.site_uuid
@@ -92,7 +106,7 @@ class HeartbeatV2Output:
 
     def bind(
         self, *, site: str, session: str, generation: str, roster: HeartbeatRoster
-    ) -> Callable[[bytes], None]:
+    ) -> HeartbeatOutputBinding:
         if site != self.site_alias:
             raise PermissionError("Heartbeat site mismatch")
         if not roster or any(
@@ -119,6 +133,7 @@ class HeartbeatV2Output:
             {
                 "source_profile": label,
                 "site_alias": site,
+                "collection_mode": self.mode.value,
                 "targets": [
                     {"ip": ip, "mr_id": mr, "address_role": role}
                     for ip, mr, role in roster
@@ -164,7 +179,10 @@ class HeartbeatV2Output:
                 )
             sequence += 1
 
-        return persist
+        def seal() -> None:
+            sink.seal(first_sequence=1, confirmed_count=sequence)
+
+        return HeartbeatOutputBinding(persist, seal)
 
 
 def capture_generation() -> str:
