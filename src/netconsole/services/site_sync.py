@@ -75,7 +75,7 @@ _MERGE_TABLES = {
     "rail_device_engineering": ("device_uuid",),
     "collect_runs": ("collect_run_uuid",),
     "device_facts": ("device_uuid",),
-    "ac_fit_ap_resources": ("ap_uuid",),
+    "ac_fit_ap_resources": ("ac_device_uuid", "ap_uuid"),
     "rail_ap_engineering": ("ap_uuid",),
     "ap_entities": ("ap_uuid",),
     "ap_resource_snapshots": ("snapshot_uuid",),
@@ -208,6 +208,7 @@ class SiteSyncService:
         destination: Path,
         *,
         check_cancel: Callable[[], None] | None = None,
+        exporting_task_id: str = "",
     ) -> dict[str, object]:
         record = self.sites.registry.get(site_id)
         metadata = self._read_metadata(record.root_path)
@@ -297,9 +298,10 @@ class SiteSyncService:
             )
             tasks = record.root_path / "db" / "tasks.db"
             if tasks.is_file():
-                _copy_database(
-                    tasks, payload_root / "databases" / "current" / "tasks.db"
-                )
+                task_copy = payload_root / "databases" / "current" / "tasks.db"
+                _copy_database(tasks, task_copy)
+                if exporting_task_id:
+                    _omit_active_export_envelope(task_copy, exporting_task_id)
 
             checksums = {
                 item.relative_to(temp_root).as_posix(): _sha256(item)
@@ -433,7 +435,11 @@ class SiteSyncService:
         target_site_id: str | None,
         raw_only: bool,
         conflict_resolutions: Iterable[dict[str, object]],
+        verify_scope: Callable[[], None] | None = None,
+        check_cancel: Callable[[], None] | None = None,
     ) -> dict[str, object]:
+        if verify_scope:
+            verify_scope()
         target = self._resolve_target(
             str(manifest.get("site_uuid") or ""), target_site_id
         )
@@ -503,6 +509,10 @@ class SiteSyncService:
                     "回传包仍有未处理冲突，请先在预检页面选择处理方式",
                 )
 
+            if verify_scope:
+                verify_scope()
+            if check_cancel:
+                check_cancel()
             recovery.mkdir(parents=True, exist_ok=False)
             journal = self.staging_lifecycle.begin_sync_import(
                 operation_id=import_id,
@@ -527,6 +537,10 @@ class SiteSyncService:
                         metadata_path.read_bytes()
                     )
                 self.staging_lifecycle.mark_sync_import(journal, "PREPARED")
+                if verify_scope:
+                    verify_scope()
+                if check_cancel:
+                    check_cancel()
                 self.staging_lifecycle.mark_sync_import(journal, "APPLYING")
 
                 file_result = self._merge_return_files(
@@ -807,6 +821,12 @@ class SiteSyncService:
                 "import_id": str(audit.get("import_id") or result.get("import_id") or ""),
                 "backup_created": False,
                 "idempotent_replay": True,
+                "new_records": 0,
+                "updated_records": 0,
+                "new_files": 0,
+                "renamed_files": 0,
+                "new_tasks": 0,
+                "updated_tasks": 0,
             }
         return None
 
@@ -2082,6 +2102,31 @@ def _database_schema_version(path: Path) -> str:
 
 def is_sqlite_database_path(path: str | Path) -> bool:
     return Path(path).suffix.casefold() in _DATABASE_SUFFIXES
+
+
+def _omit_active_export_envelope(task_copy: Path, exporting_task_id: str) -> None:
+    """The running transport is not work performed at the collector; mutate only its private copy."""
+    with closing(connect_sqlite(task_copy, foreign_keys=True)) as db, db:
+        if "task_snapshots" not in _table_names(db):
+            return
+        row = db.execute(
+            "SELECT task_type, status FROM task_snapshots WHERE task_id=?", (exporting_task_id,),
+        ).fetchone()
+        if row is None:
+            return
+        if row["task_type"] != "site_export":
+            _raise("SITE_SYNC_EXPORT_TASK_INVALID", "回传导出任务标识与实际编排任务不一致")
+        if str(row["status"]).upper() not in {"PENDING", "STARTING", "RUNNING", "STOPPING"}:
+            return
+        for table, key in (("task_results", "task_id"), ("online_mr_task_sessions", "controller_task_id")):
+            if table in _table_names(db) and db.execute(
+                f"SELECT 1 FROM {_quote(table)} WHERE {_quote(key)}=? LIMIT 1", (exporting_task_id,),
+            ).fetchone() is not None:
+                _raise("SITE_SYNC_EXPORT_TASK_INVALID", "运行中的回传导出关联业务结果，拒绝生成不完整包")
+        if "task_events" in _table_names(db):
+            # Some older task tables did not yet cascade their child events.
+            db.execute("DELETE FROM task_events WHERE task_id=?", (exporting_task_id,))
+        db.execute("DELETE FROM task_snapshots WHERE task_id=?", (exporting_task_id,))
 
 
 def _copy_database(source: Path, target: Path) -> None:

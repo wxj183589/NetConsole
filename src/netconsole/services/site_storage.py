@@ -192,6 +192,8 @@ _SENSITIVE_PARTS = {
 }
 _MAX_PACKAGE_FILES = 50_000
 _MAX_PACKAGE_BYTES = 20 * 1024 * 1024 * 1024
+_MAX_PINNED_RETURN_BYTES = 512 * 1024 * 1024
+_MAX_PINNED_RETURN_MANIFEST_BYTES = 4 * 1024 * 1024
 _MAX_SINGLE_FILE_BYTES = 4 * 1024 * 1024 * 1024
 _LIGHTWEIGHT_COMPONENTS = (
     "device_management",
@@ -2186,6 +2188,7 @@ class SitePackageService:
         table_preferences: dict[str, object] | None = None,
         check_cancel: Callable[[], None] | None = None,
         progress: Callable[[str, int, int, str], None] | None = None,
+        exporting_task_id: str = "",
     ) -> dict[str, object]:
         normalized_type = str(package_type or FULL_MIGRATION).strip().casefold()
         if normalized_type not in PACKAGE_TYPES:
@@ -2197,7 +2200,7 @@ class SitePackageService:
             )
         if normalized_type == COLLECTION_RETURN:
             return sync.export_return_package(
-                site_id, destination, check_cancel=check_cancel
+                site_id, destination, check_cancel=check_cancel, exporting_task_id=exporting_task_id,
             )
         if normalized_type == FULL_MIGRATION:
             return self._export_full_site(
@@ -2674,14 +2677,77 @@ class SitePackageService:
         finally:
             self.staging_lifecycle.finish_publish_path(staging, staging_journal)
 
+    @contextmanager
+    def _freeze_collection_return(
+        self, package: Path, target_site_id: str | None, authority: object,
+        *, check_cancel: Callable[[], None] | None = None,
+    ) -> Iterator[Path]:
+        """Verify explicit issuance and byte pins before the regular route reads its immutable copy."""
+        required = {"package_sha256", "site_uuid", "baseline_id", "source_package_id"}
+        mismatch = "SITE_IMPORT_RETURN_AUTHORITY_MISMATCH"
+        if (not target_site_id or type(authority) is not dict or set(authority) != required
+                or any(type(authority[key]) is not str for key in required)
+                or not re.fullmatch(r"[0-9a-f]{64}", authority["package_sha256"])
+                or not 0 < len(authority["site_uuid"]) <= 64):
+            raise SiteStorageError(mismatch, "需明确选择目标局点并提供独立登记的现场发行及回传校验")
+        try:
+            if any(str(uuid.UUID(authority[key])) != authority[key] for key in ("baseline_id", "source_package_id")):
+                raise ValueError("noncanonical issuance identifiers")
+        except ValueError as exc:
+            raise SiteStorageError(mismatch, "现场发行的基准或包标识无效") from exc
+        record = self.sites.registry.get(validate_site_id(target_site_id))
+        current = self.sites.manager.load_site_metadata(record.root_path.name)
+        if current.get("site_uuid") != authority["site_uuid"]:
+            raise SiteStorageError(mismatch, "目标局点与独立登记的发行局点不一致")
+        source = Path(package).expanduser()
+        if source.is_symlink():
+            raise SiteStorageError(mismatch, "钉住的回传必须是普通文件")
+        self.paths.temp_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="pinned-field-return-", dir=self.paths.temp_dir) as temporary:
+            staged = Path(temporary) / "collection-return.ncresult"
+            digest = hashlib.sha256()
+            total = 0
+            try:
+                flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                flags |= getattr(os, "O_NONBLOCK", 0)
+                with os.fdopen(os.open(source, flags), "rb") as original, staged.open("xb") as frozen:
+                    info = os.fstat(original.fileno())
+                    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= _MAX_PINNED_RETURN_BYTES:
+                        raise SiteStorageError(mismatch, "钉住的回传文件格式或大小超限")
+                    while chunk := original.read(256 * 1024):
+                        if check_cancel:
+                            check_cancel()
+                        total += len(chunk)
+                        if total > _MAX_PINNED_RETURN_BYTES:
+                            raise SiteStorageError(mismatch, "钉住的回传文件大小超限")
+                        digest.update(chunk)
+                        frozen.write(chunk)
+                if total != info.st_size or digest.hexdigest() != authority["package_sha256"]:
+                    raise SiteStorageError(mismatch, "回传整包 SHA-256 与独立登记不一致")
+                with zipfile.ZipFile(staged) as archive:
+                    manifest_info = archive.getinfo("manifest.json")
+                    if not 0 < manifest_info.file_size <= _MAX_PINNED_RETURN_MANIFEST_BYTES:
+                        raise SiteStorageError(mismatch, "钉住的回传清单大小超限")
+                    manifest = json.loads(archive.read(manifest_info))
+                if (type(manifest) is not dict or manifest.get("package_type") != COLLECTION_RETURN
+                        or any(manifest.get(key) != authority[key] for key in required - {"package_sha256"})):
+                    raise SiteStorageError(mismatch, "回传与本机独立登记的现场发行来源不一致")
+            except (OSError, KeyError, ValueError, zipfile.BadZipFile) as exc:
+                raise SiteStorageError(mismatch, "无法取得符合独立登记的回传文件") from exc
+            yield staged
+
     def inspect_package(
         self,
         package: Path,
         *,
         target_site_id: str | None = None,
         validate_extension: bool = True,
+        return_authority: dict[str, object] | None = None,
         _verified_lightweight_manifest: dict[str, object] | None = None,
     ) -> dict[str, object]:
+        if return_authority is not None:
+            with self._freeze_collection_return(package, target_site_id, return_authority) as copy:
+                return self.inspect_package(copy, target_site_id=target_site_id, validate_extension=validate_extension)
         package = Path(package).resolve()
         try:
             with zipfile.ZipFile(package) as archive:
@@ -3152,7 +3218,10 @@ class SitePackageService:
         engineering_preview_token: str = "",
         check_cancel: Callable[[], None] | None = None,
         verify_scope: Callable[[], None] | None = None,
+        return_authority: dict[str, object] | None = None,
     ) -> dict[str, object]:
+        if verify_scope:
+            verify_scope()
         try:
             require_site_operation(
                 self.paths.data_root, "SITE_IMPORT", authorization_token
@@ -3161,6 +3230,17 @@ class SitePackageService:
             raise SiteStorageError(
                 "SITE_OPERATION_AUTHORIZATION_REQUIRED", str(exc)
             ) from exc
+        if return_authority is not None:
+            if site_id and replace_site_id and site_id != replace_site_id:
+                raise SiteStorageError("SITE_IMPORT_RETURN_AUTHORITY_MISMATCH", "回传目标局点不明确")
+            with self._freeze_collection_return(
+                package, site_id or replace_site_id, return_authority, check_cancel=check_cancel,
+            ) as copy:
+                return self.import_site(
+                    copy, site_id=site_id, display_name=display_name, replace_site_id=replace_site_id,
+                    raw_only=raw_only, conflict_resolutions=conflict_resolutions, authorization_token=authorization_token,
+                    engineering_preview_token=engineering_preview_token, check_cancel=check_cancel, verify_scope=verify_scope,
+                )
         verified_lightweight_manifest: dict[str, object] = {}
         info = self.inspect_package(
             package,
@@ -3179,13 +3259,20 @@ class SitePackageService:
         if not isinstance(table_preferences, dict):
             table_preferences = {}
         if package_type == COLLECTION_RETURN:
-            return SiteSyncService(self.paths, self.sites).import_return_package(
-                Path(package).resolve(),
-                manifest,
-                target_site_id=site_id or replace_site_id,
-                raw_only=raw_only,
-                conflict_resolutions=conflict_resolutions or [],
-            )
+            with storage_lock(self.paths, "site-import"):
+                if verify_scope:
+                    verify_scope()
+                if check_cancel:
+                    check_cancel()
+                return SiteSyncService(self.paths, self.sites).import_return_package(
+                    Path(package).resolve(),
+                    manifest,
+                    target_site_id=site_id or replace_site_id,
+                    raw_only=raw_only,
+                    conflict_resolutions=conflict_resolutions or [],
+                    verify_scope=verify_scope,
+                    check_cancel=check_cancel,
+                )
         original_id = validate_site_id(str(info["site_id"]))
         wanted_id = validate_site_id(site_id or replace_site_id or original_id)
         name = validate_display_name(

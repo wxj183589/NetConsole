@@ -205,6 +205,7 @@ def site_export(context: JobContext) -> dict[str, object]:
             ),
             check_cancel=context.check_cancelled,
             progress=context.progress,
+            **({"exporting_task_id": context.job_id} if package_type == "collection_return" else {}),
         )
     except SiteStorageError as exc:
         context.structured_progress(
@@ -280,6 +281,8 @@ def site_import(context: JobContext) -> dict[str, object]:
         engineering_preview_token=str(context.params.get("engineering_preview_token") or ""),
         check_cancel=context.check_cancelled,
         verify_scope=verify_scope if "site_import_scope" in context.params else None,
+        **({"return_authority": context.params["return_authority"]}
+           if context.params.get("return_authority") is not None else {}),
         conflict_resolutions=[
             item
             for item in context.params.get("conflict_resolutions", [])

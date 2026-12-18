@@ -696,6 +696,7 @@ def inspect_site_package(
         lambda: _packages(request).inspect_package(
             Path(payload.package_path),
             target_site_id=payload.target_site_id or None,
+            **({"return_authority": payload.return_authority.model_dump()} if payload.return_authority else {}),
         )
     )
 
@@ -715,6 +716,7 @@ def import_site(request: Request, payload: SiteImportRequest) -> SiteTaskRespons
         lambda: _packages(request).inspect_package(
             Path(payload.package_path),
             target_site_id=payload.site_id or payload.replace_site_id or None,
+            **({"return_authority": payload.return_authority.model_dump()} if payload.return_authority else {}),
         )
     )
     _call(_sites(request).ensure_no_active_tasks_anywhere)

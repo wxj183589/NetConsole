@@ -1,0 +1,323 @@
+"""T09 slice: existing Desktop HTTP/Workers, and D17 AC discovery with synthetic CLI only."""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import zipfile
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from netconsole.core.database import Database
+from netconsole.core.runtime_mode import DataEnvironmentMode
+from netconsole.services import h3c_ac_collect_service as collector
+from netconsole.services.background_job import BackgroundJob
+from netconsole.services.job_center.job_runner import run_job
+from netconsole.services.site_import_scope import freeze_site_import_scope
+from netconsole.services.site_sync import _apply_database_plan, _plan_database_merge
+from netconsole.repositories.ac_repository import AcRepository
+from tests.test_site_storage_api import _client
+from tests.test_v2d_lightweight_roundtrip import _call, _deliver, _device, _group, _inventory, _make_site, _switch, _wait
+from tests.test_v2f_lightweight_ten_imports import _sha
+
+SITE = "f19-shared"
+OTHER = "f19-independent"
+SITES = "/api/v1/sites"
+APS = "/api/ac-management/aps"
+DEVICES = "/api/device-management/devices"
+AP_NAME = "TEST-DUPLICATE-AP"
+AP_IP = "198.51.100.19"
+
+
+def _controller(client, address, *, group, device_uuid=None):
+    return _call(
+        client, "PUT" if device_uuid else "POST",
+        f"{DEVICES}/{device_uuid}" if device_uuid else DEVICES,
+        200 if device_uuid else 201,
+        json=dict(
+            name=f"TEST controller {address}", primary_address=address, group_id=group,
+            device_vendor="H3C", device_type="AC", ssh_enabled=True,
+            ssh_username="synthetic-admin", ssh_password="synthetic-fixture-password",
+            telnet_enabled=False, snmp_enabled=False,
+        ),
+    )["device"]
+
+
+def _export(client, output, kind):
+    task = _call(client, "POST", f"{SITES}/{SITE}/export", 202,
+                 json={"package_type": kind, "destination_path": str(output)})
+    assert task["task_type"] == "site_export"
+    result = _wait(client, task)["result"]
+    assert result["package_type"] == kind and output.is_file()
+    with zipfile.ZipFile(output) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+    return result, manifest, _sha(output)
+
+
+def _publish(client, package, *, authority=None):
+    payload = {"package_path": str(package), "site_id": SITE}
+    if authority:
+        payload["return_authority"] = authority
+    task = _call(client, "POST", f"{SITES}/import", 202, json=payload)
+    assert task["task_type"] == "site_import"
+    return _wait(client, task)["result"]
+
+
+def _discover(paths, controller, *, serial, mac, label, monkeypatch):
+    required = collector.FIT_AP_RESOURCE_REQUIRED_COMMANDS
+    outputs = {
+        "display version": "H3C Comware Software, Version 7.1.070, Release 6607P20",
+        required[0]: f"Total number of APs: 1\n{AP_NAME} 19 R WA6624X {serial} TEST-GROUP 1d\n",
+        required[1]: f"AP address\n{AP_NAME} {AP_IP} {mac}\n",
+        required[2]: f"{AP_NAME} 1 up 36 20 12 17 0\n",
+        "display wlan ap unauthenticated": "format not recognized",
+    }
+    calls = []
+
+    class Session:
+        def send_command_timing(self, command, **_kwargs):
+            calls.append(command)
+            return outputs.get(command, "")
+
+        def disconnect(self):
+            pass
+
+    def fake_transport(**args):
+        assert args.get("host") == controller["primary_address"]
+        return Session()
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(collector.netmiko_connection, "ConnectHandler", fake_transport)
+        isolated.setenv("NETCONSOLE_DATA_ROOT", str(paths.data_root))
+        result = run_job(BackgroundJob(
+            job_id=label, task_type="ac_fit_ap_resources_refresh", params={
+                "mode": "collect", "device_uuid": controller["device_uuid"], "site_name": SITE,
+                "db_path": str(paths.site_db_path(SITE)), "app_root": str(paths.app_root),
+                "data_root": str(paths.data_root),
+            },
+        ))
+    assert result.ok, result.error
+    assert result.result["persisted_components"] == ["FIT_AP"]
+    assert all(command in calls for command in required)
+    picked = [row for row in _records(paths) if row["serial"] == serial and row["ac_id"] == controller["device_uuid"]]
+    assert len(picked) == 1, picked
+    assert picked[0]["mac"] == mac and picked[0]["ip"] == AP_IP and picked[0]["channel"] == "36"
+    return picked[0]
+
+
+def _records(paths, site=SITE):
+    with closing(Database(paths.site_db_path(site)).connect_readonly()) as conn:
+        conn.row_factory = sqlite3.Row
+        return [dict(row) for row in conn.execute("""
+            SELECT r.id AS resource_id, e.id AS entity_id, r.ac_device_uuid AS ac_id, r.ap_uuid AS uuid,
+                   r.ap_name AS name, r.ap_ip AS ip, r.ap_mac AS mac, r.serial_number AS serial,
+                   r.model, r.group_name, r.rid1_channel AS channel, r.collect_run_uuid AS collect_run,
+                   e.serial_number AS entity_serial, e.ap_mac AS entity_mac, e.site_id AS entity_site
+            FROM ac_fit_ap_resources r LEFT JOIN ap_entities e ON e.ap_uuid = r.ap_uuid
+            ORDER BY r.ac_device_uuid, r.ap_uuid
+        """)]
+
+
+def _scope_hash(paths, site=SITE):
+    return _sha(paths.site_db_path(site)), _sha(paths.site_dir(site) / "site_meta.json"), _records(paths, site)
+
+
+def _audit_workers(client, owner, worker_processes, monkeypatch):
+    adapter = client.app.state.site_process_adapter
+    popen = adapter._popen_factory
+
+    def audit(*args, **kwargs):
+        argv = tuple(args[0])
+        assert "netconsole.background_worker" in argv
+        job = json.loads(Path(argv[argv.index("--job") + 1]).read_bytes())
+        assert job["params"]["data_root"] == str(owner.data_root)
+        assert job["params"]["app_root"] == str(owner.app_root)
+        assert kwargs["env"]["NETCONSOLE_DATA_ROOT"] == str(owner.data_root)
+        if job["task_type"] == "site_import":
+            assert job["params"]["site_import_scope"] == freeze_site_import_scope(owner)
+        process = popen(*args, **kwargs)
+        worker_processes.append((owner.data_root, job, process))
+        return process
+
+    monkeypatch.setattr(adapter, "_popen_factory", audit)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="cloud Desktop child Worker")
+def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_name_address_int_isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "persistent")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    for key in ("NETCONSOLE_ACTIVE_SITE_ID", "NETCONSOLE_DEV_REAL_DATA", "NETCONSOLE_SITE_DATA_MODE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("netconsole.backend.api.main.find_iperf_tool", lambda *_: None)
+    main_root, collecting_root = (tmp_path / child for child in ("host", "collector"))
+    third = tmp_path / "unrelated-data-root"
+    third.mkdir()
+    (third / "canary.txt").write_text("NO WRITES to inherited root", encoding="utf-8")
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(third))
+    workers = []
+    with _client(main_root) as host, _client(collecting_root) as station:
+        host_paths, station_paths = host.app.state.paths, station.app.state.paths
+        assert host_paths.data_root != station_paths.data_root
+        assert host_paths.data_environment.mode is station_paths.data_environment.mode is DataEnvironmentMode.TEST
+        for app_client, paths in ((host, host_paths), (station, station_paths)):
+            _audit_workers(app_client, paths, workers, monkeypatch)
+        _make_site(host, SITE)
+        _switch(host, SITE)
+        group = _group(host, "TEST controllers")
+        ac1 = _controller(host, "192.0.2.61", group=group)
+        ac2 = _controller(host, "192.0.2.62", group=group)
+        assert _records(host_paths) == []
+        assert _call(host, "GET", APS, params={"expected_site_id": SITE})["items"] == []
+
+        field = main_root / "issued.ncsite"
+        issued, forward, field_sha = _export(host, field, "field_collection")
+        assert forward["site_id"] == SITE and forward["baseline_id"] == issued["baseline_id"]
+        assert issued["contains_credentials"] is False
+        delivered = _deliver(field, collecting_root / "inbox")
+        assert _sha(delivered) == field_sha
+        restored = _publish(station, delivered)
+        assert restored["package_type"] == "field_collection"
+        _switch(station, SITE)
+        assert _records(station_paths) == []
+        collector_meta = json.loads((station_paths.site_dir(SITE) / "site_meta.json").read_bytes())
+        assert collector_meta["site_uuid"] == forward["site_uuid"]
+        assert collector_meta["sync_origin"]["source_package_id"] == forward["package_id"]
+        assert collector_meta["sync_origin"]["baseline_id"] == forward["baseline_id"]
+        for ac in (ac1, ac2):
+            # Fake local credentials on the isolated machine, not copied from
+            # the sanitized field package, and never forwarded outside this test.
+            _controller(station, ac["primary_address"], group=group, device_uuid=ac["device_uuid"])
+        # This host-only record is deliberately created after publication so
+        # that it is absent from the return without exercising asset deletion.
+        retained = _device(host, "Host-only switch retained", "198.51.100.191", group)
+        assert retained["device_uuid"] not in {r["device_uuid"] for r in _inventory(station_paths, SITE)}
+
+        station1 = _discover(station_paths, ac1, serial="F19-SERIAL-COLLECTOR", mac="0200-0000-19b1",
+                             label="f19-from-ac1", monkeypatch=monkeypatch)
+        station2 = _discover(station_paths, ac2, serial="F19-SERIAL-COLLECTOR", mac="0200-0000-19b1",
+                             label="f19-from-ac2", monkeypatch=monkeypatch)
+        assert station1["uuid"] == station2["uuid"] and station1["resource_id"] != station2["resource_id"]
+        assert station1["entity_serial"] == station2["entity_serial"] == "F19-SERIAL-COLLECTOR"
+        assert station1["entity_site"] == SITE
+        assert _records(host_paths) == []
+
+        local = _discover(host_paths, ac1, serial="F19-SERIAL-HOST", mac="0200-0000-19a1",
+                          label="f19-host-local", monkeypatch=monkeypatch)
+        assert (local["name"], local["ip"]) == (station1["name"], station1["ip"])
+        assert local["uuid"] != station1["uuid"] and local["mac"] != station1["mac"]
+        assert local["resource_id"] == station1["resource_id"] and local["entity_id"] == station1["entity_id"]
+        _make_site(host, OTHER)
+        _switch(host, OTHER)
+        _device(host, "Independent same IP", AP_IP, _group(host, "Independent TEST"))
+        other_before = _scope_hash(host_paths, OTHER)
+        _switch(host, SITE)
+        host_before = _scope_hash(host_paths)
+
+        returned_path = collecting_root / "returned.ncresult"
+        _, returned, returned_sha = _export(station, returned_path, "collection_return")
+        export_task = workers[-1][1]["job_id"]
+        assert _call(station, "GET", f"/api/tasks/{export_task}")["status"] == "COMPLETED"
+        assert returned["site_uuid"] == forward["site_uuid"] and returned["baseline_id"] == forward["baseline_id"]
+        assert returned["source_package_id"] == forward["package_id"]
+        assert returned["source_machine_id"] != forward["source_machine_id"]
+        authority = dict(package_sha256=returned_sha, site_uuid=forward["site_uuid"],
+                         baseline_id=forward["baseline_id"], source_package_id=forward["package_id"])
+        host_inbox = _deliver(returned_path, main_root / "inbox")
+        params = {"package_path": str(host_inbox), "target_site_id": SITE, "return_authority": authority}
+        wrong = _call(host, "POST", f"{SITES}/import/inspect", 422, json=params | {"target_site_id": OTHER})
+        assert wrong["detail"]["code"] == "SITE_IMPORT_RETURN_AUTHORITY_MISMATCH"
+        wrong_id = _call(host, "POST", f"{SITES}/import/inspect", 422, json=params | {
+            "return_authority": authority | {"source_package_id": returned["package_id"]},
+        })
+        assert wrong_id["detail"]["code"] == "SITE_IMPORT_RETURN_AUTHORITY_MISMATCH"
+        wrong_hash = _call(host, "POST", f"{SITES}/import", 422, json={
+            "package_path": str(host_inbox), "site_id": SITE,
+            "return_authority": authority | {"package_sha256": "0" * 64},
+        })
+        assert wrong_hash["detail"]["code"] == "SITE_IMPORT_RETURN_AUTHORITY_MISMATCH"
+        assert _scope_hash(host_paths) == host_before and _scope_hash(host_paths, OTHER) == other_before
+
+        planned = _call(host, "POST", f"{SITES}/import/inspect", json=params)
+        assert planned["target_site_id"] == SITE and planned["site_identity_match"]
+        assert planned["new_records"] >= 3 and planned["conflict_count"] == 0
+        assert planned["deletion_requests"] == 0
+        first = _publish(host, host_inbox, authority=authority)
+        _call(host, "GET", f"/api/tasks/{export_task}", 404)
+        assert first["new_records"] == planned["new_records"] and first["backup_created"]
+        assert first["deletion_requests_ignored"] == 0
+        assert retained["device_uuid"] in {row["device_uuid"] for row in _inventory(host_paths, SITE)}
+
+        imported = _records(host_paths)
+        previous, = [row for row in imported if row["uuid"] == local["uuid"]]
+        assert previous == local
+        discovered = [row for row in imported if row["uuid"] == station1["uuid"]]
+        assert len(discovered) == 2
+        with closing(Database(host_paths.site_db_path(SITE)).connect_readonly()) as host_db:
+            merged_runs = {row[0] for row in host_db.execute("SELECT collect_run_uuid FROM collect_runs")}
+        assert {row["collect_run"] for row in discovered} <= merged_runs
+        assert len({row["entity_id"] for row in discovered}) == 1
+        assert all(row["entity_id"] != station1["entity_id"] for row in discovered)
+        for observed in discovered:
+            from_ac = station1 if observed["ac_id"] == ac1["device_uuid"] else station2
+            assert all(observed[key] == from_ac[key] for key in set(from_ac) - {"resource_id", "entity_id"})
+            assert observed["resource_id"] != previous["resource_id"]
+            page = _call(host, "GET", APS, params={"expected_site_id": SITE, "ac_id": observed["ac_id"]})
+            [linked] = [row for row in page["items"] if row["id"] == observed["uuid"]]
+            assert linked["ac_id"] == observed["ac_id"] and linked["ip"] == AP_IP
+        assert _scope_hash(host_paths, OTHER) == other_before
+        sealed = _scope_hash(host_paths)
+        collector_before = _scope_hash(station_paths)
+        again = _publish(host, host_inbox, authority=authority)
+        assert again["idempotent_replay"] and not again["backup_created"]
+        assert again["import_id"] == first["import_id"]
+        assert all(again[key] == 0 for key in ("new_records", "updated_records", "new_files", "new_tasks"))
+        assert _scope_hash(host_paths) == sealed and _scope_hash(station_paths) == collector_before
+        # A different package ID, with the same B business rows, also previews no
+        # new/updated facts. This is stronger than same-package audit replay alone.
+        fresh_path = collecting_root / "returned-again.ncresult"
+        _, fresh_return, fresh_sha = _export(station, fresh_path, "collection_return")
+        new_export_task = workers[-1][1]["job_id"]
+        assert fresh_return["package_id"] != returned["package_id"]
+        assert _call(station, "GET", f"/api/tasks/{new_export_task}")["status"] == "COMPLETED"
+        fresh_inbox = _deliver(fresh_path, main_root / "inbox")
+        fresh_pin = authority | {"package_sha256": fresh_sha}
+        fresh = _call(host, "POST", f"{SITES}/import/inspect", json=params | {
+            "package_path": str(fresh_inbox), "return_authority": fresh_pin,
+        })
+        assert fresh["new_records"] == fresh["updated_records"] == 0
+        applied_fresh = _publish(host, fresh_inbox, authority=fresh_pin)
+        assert applied_fresh["new_records"] == applied_fresh["updated_records"] == 0
+        assert _call(host, "GET", f"/api/tasks/{export_task}")["status"] == "COMPLETED"
+        _call(host, "GET", f"/api/tasks/{new_export_task}", 404)
+        assert _records(host_paths) == imported and _scope_hash(host_paths, OTHER) == other_before
+        assert _sha(host_inbox) == returned_sha and _sha(field) == field_sha
+
+    assert {root for root, _, _ in workers} == {host_paths.data_root, station_paths.data_root}
+    assert len({process.pid for _, _, process in workers}) == len(workers)
+    assert all(process.pid != os.getpid() and process.poll() is not None for _, _, process in workers)
+    assert [(third / "canary.txt").relative_to(third)] == [p.relative_to(third) for p in third.rglob("*")]
+    assert (third / "canary.txt").read_text(encoding="utf-8") == "NO WRITES to inherited root"
+
+
+def test_missing_baseline_fit_ap_is_a_reported_non_action_not_a_delete(tmp_path):
+    local, base, returned = [tmp_path / f"{role}.db" for role in ("host", "baseline", "returned")]
+    for path in (local, base, returned):
+        Database(path).initialize()
+    for path in (local, base):
+        AcRepository(Database(path)).upsert_fit_ap_resource("synthetic-owner", {
+            "ap_uuid": "11111111-1111-4111-8111-111111111119",
+            "ap_name": "retained synthetic AP", "ap_mac": "0200-0000-99a1", "serial_number": "F19-RETAINED",
+        })
+    with closing(Database(local).connect_readonly()) as connection:
+        before = [tuple(row) for row in connection.execute("SELECT ap_uuid, serial_number FROM ac_fit_ap_resources")]
+    plan = _plan_database_merge(local, base, returned)
+    assert not plan.actions and not plan.conflicts and plan.deletion_requests == 2  # resource and physical authority row
+    applied = _apply_database_plan(local, plan, {})
+    assert applied["new_records"] == applied["updated_records"] == 0
+    with closing(Database(local).connect_readonly()) as connection:
+        assert [tuple(row) for row in connection.execute("SELECT ap_uuid, serial_number FROM ac_fit_ap_resources")] == before
+        assert connection.execute("SELECT count(*) FROM ap_entities").fetchone()[0] == 1
