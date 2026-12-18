@@ -1,0 +1,96 @@
+{
+  "metrics": {
+    "exact": {
+      "builds": {
+        "case_colon": 0,
+        "distinct": 16,
+        "h3c": 0,
+        "pagination": 0,
+        "repeat": 0,
+        "text_export": 1
+      },
+      "live": 17,
+      "row_graph_bytes_lower_bound": 1099883,
+      "selects": {
+        "case_colon": 144,
+        "distinct": 1600,
+        "h3c": 144,
+        "pagination": 144,
+        "repeat": 144,
+        "text_export": 252
+      }
+    },
+    "old": {
+      "builds": {
+        "case_colon": 16,
+        "distinct": 16,
+        "h3c": 16,
+        "pagination": 0,
+        "repeat": 0,
+        "text_export": 4
+      },
+      "live": 52,
+      "row_graph_bytes_lower_bound": 3344188,
+      "selects": {
+        "case_colon": 1600,
+        "distinct": 1600,
+        "h3c": 1600,
+        "pagination": 144,
+        "repeat": 144,
+        "text_export": 525
+      }
+    }
+  },
+  "overflow": {
+    "exact": {
+      "builds": 66,
+      "retained": 64,
+      "row_graph_bytes_lower_bound": 4113664,
+      "selects": 6609
+    },
+    "old": {
+      "builds": 66,
+      "retained": 64,
+      "row_graph_bytes_lower_bound": 4113664,
+      "selects": 6609
+    }
+  },
+  "overflow_requests_per_arm": 67,
+  "requests_per_arm": 84,
+  "base": "eadaab00865aad903531ccb869d8b6c5d8702d7f",
+  "policy": "TEST_ONLY_NOT_PROMOTED",
+  "capture_offsets_seconds": [
+    0,
+    15,
+    30,
+    45
+  ],
+  "age_delta_seconds": {
+    "old": [
+      0,
+      0,
+      30,
+      30
+    ],
+    "exact": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "no_cache": [
+      0,
+      15,
+      30,
+      45
+    ]
+  },
+  "notes": "Retained row graph lower bound, not RSS. Fixed clock in cardinality comparison. No production code changed.",
+  "tests": {
+    "E09": "6 passed",
+    "Vue_mounted_selected": "2 passed; 72 deselected by name",
+    "architecture": "12/12",
+    "ruff": "pass",
+    "related_python": "139 passed, 1 failed at Linux iperf3 startup before E09 path; reproduced separately on original product tree"
+  }
+}
