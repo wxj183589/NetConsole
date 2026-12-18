@@ -1,7 +1,7 @@
 # NetConsole 8.6 / V2 云端研发资产接收、审计与提交报告
 
 任务状态：CLOUD_V2_ASSET_INTAKE_PARTIAL
-生成时间：2026-12-19 00:59:32 +08:00
+生成时间：2026-12-19 01:01:14 +08:00
 
 ## 1. 接收包完整性
 
@@ -39,7 +39,7 @@
 - 本地归档：D:\study\NetConsole-Workspace\archives\cloud-v2-intake\20261219。
 - 已生成：cloud-v2-intake-report.md/html、artifact-inventory.csv、checkpoint-recovery-matrix.csv、known-checkpoint-object-matrix.csv、architecture-compliance-summary.md、SHA256SUMS.txt、restore-instructions.md。
 - GitHub 产品 nc-v2：未推送，原因是 14476e78 缺失且 c72/3e2 存在有效分叉；main 未改变。
-- archive/netconsole-v2-documents：待将上述轻量报告和矩阵单独提交/非强制推送；不提交原始 ZIP、tar.zst、Bundle、数据库、依赖或构建产物。
+- archive/netconsole-v2-documents：已完成轻量资料提交并非强制推送，首个接收审计提交为 3855f7f6；不提交原始 ZIP、tar.zst、Bundle、数据库、依赖或构建产物。
 
 ## 6. 未完成与风险
 
