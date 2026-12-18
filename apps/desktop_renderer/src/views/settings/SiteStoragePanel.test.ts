@@ -947,3 +947,235 @@ describe('SiteStoragePanel', () => {
     expect(wrapper.text()).toContain('局点导入任务状态：FAILED')
   })
 })
+
+describe('SiteStoragePanel independent field return', () => {
+  const trusted = {
+    package_sha256: 'c'.repeat(64),
+    site_uuid: '11111111-1111-4111-8111-111111111111',
+    baseline_id: '22222222-2222-4222-8222-222222222222',
+    source_package_id: '33333333-3333-4333-8333-333333333333',
+  }
+  const returned = 'C:\\packages\\train-run.ncresult'
+  const otherFile = 'C:\\packages\\later-run.ncresult'
+
+  function preview(target = 'receiver'): api.SitePackageInspection {
+    return {
+      site_id: target, target_site_id: target, site_uuid: trusted.site_uuid, site_name: '接收局点',
+      package_type: 'collection_return', site_identity_match: true,
+      package_id: 'return-id-not-a-source-id', base_revision: 1, file_count: 1,
+      conflict_count: 0, conflicts: [], invalid_count: 0, estimated_additional_bytes: 2048,
+      can_import: true, contains_credentials: false, credentials_encrypted: false,
+      encrypted: false, credential_reentry_count: 0,
+    }
+  }
+
+  async function chooseTarget(wrapper: VueWrapper, siteId = 'receiver') {
+    await wrapper.get('[data-testid="return-target"] .el-select__wrapper').trigger('click')
+    await flushPromises()
+    const option = wrapper.findAll('.el-select-dropdown__item').find((item) => item.text().includes(`（${siteId}）`))
+    expect(option).toBeDefined()
+    await option!.trigger('click')
+    await flushPromises()
+  }
+
+  async function enterPin(wrapper: VueWrapper, pin = trusted) {
+    for (const [input, value] of [
+      ['return-sha', pin.package_sha256], ['return-site-uuid', pin.site_uuid],
+      ['return-baseline', pin.baseline_id], ['return-source-package', pin.source_package_id],
+    ]) {
+      await wrapper.get(`[data-testid="${input}"]`).setValue(value)
+    }
+  }
+
+  async function openReturn() {
+    vi.mocked(api.listSites).mockResolvedValue([
+      site(),
+      site({ site_id: 'receiver', display_name: '接收局点', active: false }),
+      site({ site_id: 'second', display_name: '另一个局点', active: false }),
+    ])
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-testid="open-verified-return"]').trigger('click')
+    await flushPromises()
+    return wrapper
+  }
+
+  function pick(path: string) {
+    adapter.selectSitePackage.mockResolvedValueOnce({ cancelled: false, path } as never)
+  }
+
+  it('uses only manually supplied trust, the explicitly registered target, and the unchanged preview bundle', async () => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue(preview())
+    vi.mocked(api.importSite).mockResolvedValue({ task_id: 'return-1', task_type: 'site_import' })
+    vi.mocked(tasks.getTask).mockResolvedValueOnce({ status: 'COMPLETED' } as never)
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const wrapper = await openReturn()
+
+    expect(wrapper.get('[data-testid="return-inspect"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    expect(api.inspectSitePackage).not.toHaveBeenCalled()
+    for (const selector of ['return-sha', 'return-site-uuid', 'return-baseline', 'return-source-package']) {
+      expect((wrapper.get(`[data-testid="${selector}"]`).element as HTMLInputElement).value).toBe('')
+    }
+
+    await chooseTarget(wrapper)
+    await enterPin(wrapper, { ...trusted, package_sha256: ` ${trusted.package_sha256.toUpperCase()} ` })
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    expect(api.inspectSitePackage).toHaveBeenCalledExactlyOnceWith(returned, 'receiver', trusted, expect.any(AbortSignal))
+    expect(wrapper.get('[data-testid="return-verified"]').text()).toContain('独立登记')
+    expect(api.importSite).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(api.importSite).toHaveBeenCalledExactlyOnceWith({
+      package_path: returned, site_id: 'receiver', return_authority: trusted,
+      raw_only: false, conflict_resolutions: [],
+    })
+    expect(api.activateSite).not.toHaveBeenCalled()
+    expect(adapter.openTaskWindow).toHaveBeenCalledWith({ taskId: 'return-1', module: 'logs' })
+  })
+
+  it('keeps failed and mislabeled previews from submitting or retrying unpinned', async () => {
+    const wrong = { ...trusted, package_sha256: 'b'.repeat(64) }
+    vi.mocked(api.inspectSitePackage).mockRejectedValueOnce(new ApiRequestError(
+      '回传整包 SHA-256 与独立登记不一致', 409, 'SITE_IMPORT_RETURN_AUTHORITY_MISMATCH',
+    )).mockResolvedValueOnce({ ...preview(), target_site_id: 'second' })
+    const wrapper = await openReturn()
+    await chooseTarget(wrapper)
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    await enterPin(wrapper, wrong)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="return-notice"]').text()).toContain('不一致')
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    expect(api.inspectSitePackage).toHaveBeenCalledExactlyOnceWith(returned, 'receiver', wrong, expect.any(AbortSignal))
+    expect(api.importSite).not.toHaveBeenCalled()
+
+    await enterPin(wrapper)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="return-notice"]').text()).toContain('未确认')
+    expect(api.importSite).not.toHaveBeenCalled()
+  })
+
+  it('does not submit a previously verified bundle if the site context changes during confirmation', async () => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue(preview())
+    let accept: (value: never) => void = () => undefined
+    vi.spyOn(ElMessageBox, 'confirm').mockImplementationOnce(() => new Promise((resolve) => { accept = resolve }))
+    const wrapper = await openReturn()
+    await chooseTarget(wrapper)
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    await enterPin(wrapper)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="return-verified"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+
+    markSiteContextSwitching()
+    setActiveSiteContext({ site_id: 'demo', revision: 'reopened-active-scope' })
+    accept('confirm' as never)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
+    expect(api.importSite).not.toHaveBeenCalled()
+  })
+
+  it('refuses a lightweight file in this flow and invalidates a submission rejected by the backend', async () => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue(preview())
+    vi.mocked(api.importSite).mockRejectedValueOnce(new ApiRequestError(
+      '回传整包 SHA-256 与独立登记不一致', 409, 'SITE_IMPORT_RETURN_AUTHORITY_MISMATCH',
+    ))
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const wrapper = await openReturn()
+    await chooseTarget(wrapper)
+    await enterPin(wrapper)
+    pick('C:/packages/train-run.zip')
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="return-notice"]').text()).toContain('.ncresult')
+    expect(wrapper.get('[data-testid="return-inspect"]').attributes('disabled')).toBeDefined()
+    expect(api.inspectSitePackage).not.toHaveBeenCalled()
+
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.importSite).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ return_authority: trusted }))
+    expect(wrapper.get('[data-testid="return-notice"]').text()).toContain('重新核验')
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    expect(api.importSite).toHaveBeenCalledOnce()
+    expect(adapter.openTaskWindow).not.toHaveBeenCalled()
+  })
+
+  it('invalidates on target, package, all four fields, committed context and delayed responses', async () => {
+    vi.mocked(api.inspectSitePackage).mockImplementation(async (_path, target) => preview(target))
+    const wrapper = await openReturn()
+    await chooseTarget(wrapper)
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    await enterPin(wrapper)
+
+    async function inspect() {
+      await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeUndefined()
+    }
+    function invalidated() {
+      expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
+      expect(wrapper.find('[data-testid="return-verified"]').exists()).toBe(false)
+    }
+
+    for (const [selector, value] of [
+      ['return-sha', trusted.package_sha256], ['return-site-uuid', trusted.site_uuid],
+      ['return-baseline', trusted.baseline_id], ['return-source-package', trusted.source_package_id],
+    ]) {
+      await inspect()
+      const input = wrapper.get(`[data-testid="${selector}"]`)
+      await input.setValue('incorrect')
+      invalidated()
+      await input.setValue(value)
+      invalidated() // reverting a field does not resurrect old confirmation
+    }
+    await inspect()
+    await chooseTarget(wrapper, 'second')
+    invalidated()
+    await inspect()
+    pick(otherFile)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    invalidated()
+
+    let completeOld: (value: api.SitePackageInspection) => void = () => undefined
+    vi.mocked(api.inspectSitePackage).mockImplementationOnce(() => new Promise((resolve) => { completeOld = resolve }))
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    const oldSignal = vi.mocked(api.inspectSitePackage).mock.lastCall?.[3]
+    expect(oldSignal?.aborted).toBe(false)
+    markSiteContextSwitching()
+    await flushPromises()
+    expect(oldSignal?.aborted).toBe(true)
+    setActiveSiteContext({ site_id: 'second', revision: 'changed' })
+    completeOld(preview('second'))
+    await flushPromises()
+    invalidated()
+    await inspect()
+    window.dispatchEvent(new CustomEvent('netconsole:current-site-changed'))
+    await flushPromises()
+    invalidated()
+    expect(api.importSite).not.toHaveBeenCalled()
+  })
+})

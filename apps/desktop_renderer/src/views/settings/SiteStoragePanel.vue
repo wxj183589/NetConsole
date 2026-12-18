@@ -1,15 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowDown, MoreFilled } from '@element-plus/icons-vue'
 
-import { activateSite, applySiteCleanup, applySiteRetention, auditSite, createSite, exportSite, exportLightweightBundle, getDataRoot, getLatestSiteAudit, getLatestSiteRetention, importSite, inspectSitePackage, listSites, migrateDataRoot, migrateSite, preflightSiteActivation, prepareSiteCleanup, rebuildDemoSite, scanSiteRetention, trashSite, updateSite, validateDataRoot, type DataRootSnapshot, type SiteConflictChoice, type SiteConflictResolution, type SitePackageInspection, type SitePackageType, type SiteRecord, type SiteRetentionCandidate, type SiteRetentionReport } from '../../api/siteStorage'
+import { activateSite, applySiteCleanup, applySiteRetention, auditSite, createSite, exportSite, exportLightweightBundle, getDataRoot, getLatestSiteAudit, getLatestSiteRetention, importSite, inspectSitePackage, listSites, migrateDataRoot, migrateSite, preflightSiteActivation, prepareSiteCleanup, rebuildDemoSite, scanSiteRetention, trashSite, updateSite, validateDataRoot, type DataRootSnapshot, type SiteCollectionReturnAuthority, type SiteConflictChoice, type SiteConflictResolution, type SitePackageInspection, type SitePackageType, type SiteRecord, type SiteRetentionCandidate, type SiteRetentionReport } from '../../api/siteStorage'
 import { ApiRequestError } from '../../api/client'
 import { getPlatformAdapter } from '../../platform/runtime'
 import { getTask } from '../../api/tasks'
 import { changeTerminalMigrationDisplay, previewTerminalMigrationDisplay, type TerminalMigrationDisplay } from '../../api/terminal'
 import { useConfirm } from '../../components/feedback/useConfirm'
-import { getSiteContextSnapshot, refreshSiteContext, siteContextState } from '../../stores/siteContext'
+import { activeSiteContext, getSiteContextSnapshot, refreshSiteContext, siteContextState } from '../../stores/siteContext'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { coordinateSiteSwitch, LEGACY_SITE_CONTEXT_CHANGED_EVENT, notifySiteContextChanged, SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 import { UI_PREFERENCE_KEYS } from '../../../../desktop_electron/src/shared/bridge'
@@ -82,6 +82,87 @@ const importDisplayName = ref('')
 const importTargetSiteId = ref('')
 const importRawOnly = ref(false)
 const conflictChoices = ref<Record<string, { choice: SiteConflictChoice; manualValue: string }>>({})
+
+const verifiedReturnMode = ref(false)
+const returnInspecting = ref(false)
+const returnPicking = ref(false)
+const returnConfirming = ref(false)
+const returnNotice = ref('')
+const emptyReturnAuthority = (): SiteCollectionReturnAuthority => ({
+  package_sha256: '', site_uuid: '', baseline_id: '', source_package_id: '',
+})
+const returnAuthorityInput = ref(emptyReturnAuthority())
+interface ReturnPreviewRequest {
+  path: string
+  target: string
+  authority: SiteCollectionReturnAuthority
+}
+const verifiedReturnPreview = ref<ReturnPreviewRequest | null>(null)
+const registeredReturnTarget = computed(() => sites.value.find((site) => site.site_id === importTargetSiteId.value))
+const returnPackageName = computed(() => importPackagePath.value.split(/[\\/]/).pop() || '')
+const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+const returnAuthority = computed<SiteCollectionReturnAuthority | null>(() => {
+  const authority = {
+    package_sha256: returnAuthorityInput.value.package_sha256.trim().toLowerCase(),
+    site_uuid: returnAuthorityInput.value.site_uuid.trim(),
+    baseline_id: returnAuthorityInput.value.baseline_id.trim(),
+    source_package_id: returnAuthorityInput.value.source_package_id.trim(),
+  }
+  return /^[0-9a-f]{64}$/.test(authority.package_sha256)
+    && authority.site_uuid.length > 0 && authority.site_uuid.length <= 64
+    && !/[\s\u0000-\u001f\u007f]/.test(authority.site_uuid)
+    && uuidPattern.test(authority.baseline_id)
+    && uuidPattern.test(authority.source_package_id) ? authority : null
+})
+const returnReadyToInspect = computed(() =>
+  Boolean(root.value?.persistent && registeredReturnTarget.value && returnAuthority.value
+    && /\.ncresult$/i.test(returnPackageName.value) && siteContextState.value !== 'switching'),
+)
+let returnInspectionGeneration = 0
+let returnPickerGeneration = 0
+let returnAbort: AbortController | undefined
+
+function invalidateVerifiedReturn(notice = ''): void {
+  if (!verifiedReturnMode.value) return
+  returnInspectionGeneration += 1
+  returnAbort?.abort()
+  returnAbort = undefined
+  returnInspecting.value = false
+  verifiedReturnPreview.value = null
+  importInspection.value = null
+  conflictChoices.value = {}
+  importRawOnly.value = false
+  returnNotice.value = notice
+}
+
+watch([
+  () => importTargetSiteId.value,
+  () => importPackagePath.value,
+  () => returnAuthorityInput.value.package_sha256,
+  () => returnAuthorityInput.value.site_uuid,
+  () => returnAuthorityInput.value.baseline_id,
+  () => returnAuthorityInput.value.source_package_id,
+  () => registeredReturnTarget.value?.path,
+  () => registeredReturnTarget.value?.site_id,
+  () => registeredReturnTarget.value?.registry_revision,
+  () => root.value?.data_root,
+  () => root.value?.active_site_id,
+  () => root.value?.persistent,
+  () => activeSiteContext.value?.siteId,
+  () => activeSiteContext.value?.revision,
+  () => siteContextState.value === 'switching',
+], () => invalidateVerifiedReturn(), { flush: 'sync' })
+
+watch(importDialogVisible, (visible) => {
+  if (visible || !verifiedReturnMode.value) return
+  invalidateVerifiedReturn()
+  returnPickerGeneration += 1
+  returnPicking.value = false
+  returnAuthorityInput.value = emptyReturnAuthority()
+  importPackagePath.value = ''
+  importTargetSiteId.value = ''
+  verifiedReturnMode.value = false
+}, { flush: 'sync' })
 const editDialogVisible = ref(false)
 const editMode = ref<'full' | 'rename'>('full')
 const editingSite = ref<SiteRecord | null>(null)
@@ -134,11 +215,14 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   panelMounted = false
+  invalidateVerifiedReturn()
+  returnPickerGeneration += 1
   window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
   window.removeEventListener(LEGACY_SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
 })
 
 function handleSiteContextChanged(): void {
+  invalidateVerifiedReturn('当前局点上下文已改变，请重新核验。')
   if (busy.value) return
   void reload({ reportError: false }).catch(() => undefined)
 }
@@ -685,20 +769,97 @@ function toggleBundleSite(siteId: string, checked: boolean): void {
   selectedBundleSites.value = [...selected]
 }
 
+function recordImportInspection(inspected: SitePackageInspection): void {
+  importInspection.value = inspected
+  importRawOnly.value = false
+  conflictChoices.value = Object.fromEntries(inspected.conflicts.map((item) => [item.conflict_id, { choice: 'local' as const, manualValue: '' }]))
+}
+
+function openVerifiedReturnImport(): void {
+  if (busy.value || importDialogVisible.value || !root.value?.persistent) return
+  verifiedReturnMode.value = true
+  invalidateVerifiedReturn()
+  importMode.value = 'merge'
+  importTargetSiteId.value = ''
+  importPackagePath.value = ''
+  returnAuthorityInput.value = emptyReturnAuthority()
+  importDialogVisible.value = true
+}
+
+async function chooseVerifiedReturnPackage(): Promise<void> {
+  if (!verifiedReturnMode.value || !importDialogVisible.value || returnPicking.value || busy.value) return
+  invalidateVerifiedReturn()
+  importPackagePath.value = ''
+  const generation = ++returnPickerGeneration
+  returnPicking.value = true
+  try {
+    const selected = await getPlatformAdapter().selectSitePackage()
+    if (!panelMounted || generation !== returnPickerGeneration || selected.cancelled || !selected.path) return
+    if (!/\.ncresult$/i.test(selected.path)) {
+      returnNotice.value = '请选择 .ncresult 采集回传包；普通迁移包或轻量包请使用“导入数据包”。'
+      return
+    }
+    importPackagePath.value = selected.path
+  } catch {
+    if (panelMounted && generation === returnPickerGeneration) returnNotice.value = '无法选择回传包，请重试。'
+  } finally {
+    if (generation === returnPickerGeneration) returnPicking.value = false
+  }
+}
+
+async function inspectVerifiedReturn(): Promise<void> {
+  if (!verifiedReturnMode.value || !importDialogVisible.value || !returnReadyToInspect.value
+      || busy.value || returnInspecting.value || returnPicking.value || !returnAuthority.value) return
+  invalidateVerifiedReturn()
+  const generation = returnInspectionGeneration
+  const request: ReturnPreviewRequest = {
+    path: importPackagePath.value,
+    target: importTargetSiteId.value,
+    authority: { ...returnAuthority.value },
+  }
+  const controller = new AbortController()
+  returnAbort = controller
+  returnInspecting.value = true
+  const isCurrent = () => panelMounted && importDialogVisible.value && verifiedReturnMode.value
+    && generation === returnInspectionGeneration && !controller.signal.aborted
+  try {
+    const inspected = await inspectSitePackage(request.path, request.target, request.authority, controller.signal)
+    if (!isCurrent()) return
+    if (inspected.package_type !== 'collection_return' || inspected.target_site_id !== request.target
+        || inspected.site_identity_match !== true || inspected.site_uuid !== request.authority.site_uuid
+        || !inspected.can_import) {
+      returnNotice.value = 'Backend 未确认这份回传可导入所选局点。请复核登记信息并重新核验。'
+      return
+    }
+    recordImportInspection(inspected)
+    verifiedReturnPreview.value = request
+  } catch (cause) {
+    if (!isCurrent()) return
+    returnNotice.value = cause instanceof ApiRequestError && cause.code === 'SITE_IMPORT_RETURN_AUTHORITY_MISMATCH'
+      ? '回传包、目标局点或独立登记的信息不一致。请向发行方或采集方复核，不能跳过核验。'
+      : '回传核验未完成。请检查所选文件和局点后重试；不会提交导入。'
+  } finally {
+    if (generation === returnInspectionGeneration) {
+      returnAbort = undefined
+      returnInspecting.value = false
+    }
+  }
+}
+
 async function importPackage(): Promise<void> {
-  const selected = await getPlatformAdapter().selectSitePackage()
-  if (selected.cancelled || !selected.path) return
+  if (importDialogVisible.value || busy.value) return
   busy.value = true
   try {
+    const selected = await getPlatformAdapter().selectSitePackage()
+    if (!panelMounted || selected.cancelled || !selected.path) return
     const inspected: SitePackageInspection = await inspectSitePackage(selected.path)
-    importInspection.value = inspected
+    if (!panelMounted) return
+    recordImportInspection(inspected)
     importPackagePath.value = selected.path
     importMode.value = inspected.package_type === 'collection_return' ? 'merge' : 'new'
     importSiteId.value = inspected.site_id
     importDisplayName.value = inspected.site_name
     importTargetSiteId.value = inspected.target_site_id || sites.value.find((site) => site.active)?.site_id || ''
-    importRawOnly.value = false
-    conflictChoices.value = Object.fromEntries(inspected.conflicts.map((item) => [item.conflict_id, { choice: 'local' as const, manualValue: '' }]))
     importDialogVisible.value = true
   } catch (cause) { showError(cause, '数据包预检失败') }
   finally { busy.value = false }
@@ -707,16 +868,34 @@ async function importPackage(): Promise<void> {
 async function executeImport(): Promise<void> {
   const inspected = importInspection.value
   let engineeringPreviewToken = ''
-  if (!inspected || !importPackagePath.value) return
-  if (importMode.value === 'new' && (!importSiteId.value.trim() || !importDisplayName.value.trim())) {
+  if (!inspected || !inspected.can_import || !importPackagePath.value || busy.value) return
+  const protectedReturn = verifiedReturnMode.value ? verifiedReturnPreview.value : null
+  if (verifiedReturnMode.value && (!protectedReturn || !returnReadyToInspect.value || returnConfirming.value
+      || returnPicking.value || returnInspecting.value || !importDialogVisible.value)) return
+  const mode = importMode.value
+  if (protectedReturn) {
+    returnConfirming.value = true
+    try {
+      const accepted = await confirmAction({
+        type: 'WARNING', title: '导入已核验的现场回传',
+        message: `将回传合并到“${registeredReturnTarget.value?.display_name || protectedReturn.target}”。Backend 会重新核验原包和四项独立登记值，不会替换局点或切换当前局点。`,
+        confirmText: '确认导入回传',
+      })
+      if (!accepted || !panelMounted || !importDialogVisible.value || !returnReadyToInspect.value
+          || protectedReturn !== verifiedReturnPreview.value || busy.value) return
+    } finally {
+      returnConfirming.value = false
+    }
+  }
+  if (mode === 'new' && (!importSiteId.value.trim() || !importDisplayName.value.trim())) {
     ElMessage.warning('请填写局点标识和显示名称')
     return
   }
-  if (importMode.value === 'replace' && !importTargetSiteId.value) {
+  if (mode === 'replace' && !importTargetSiteId.value) {
     ElMessage.warning('请选择要替换的局点')
     return
   }
-  if (importMode.value === 'replace' && engineeringMerge.value) {
+  if (mode === 'replace' && engineeringMerge.value) {
     if (!importTargetSiteId.value) return
     try {
       const current = await inspectSitePackage(importPackagePath.value, importTargetSiteId.value)
@@ -735,7 +914,7 @@ async function executeImport(): Promise<void> {
       showError(cause, '工程迁移预览失败')
       return
     }
-  } else if (importMode.value === 'replace') {
+  } else if (mode === 'replace') {
     const target = sites.value.find((site) => site.site_id === importTargetSiteId.value)
     const confirmed = await confirmAction({ type: 'DANGER', title: '替换现有局点', message: `“${target?.display_name || importTargetSiteId.value}”将先创建完整备份，再由迁移包替换。`, confirmText: '确认替换局点' })
     if (!confirmed) return
@@ -750,30 +929,38 @@ async function executeImport(): Promise<void> {
   })
   busy.value = true
   try {
-    const task = await importSite({
+    const task = await importSite(protectedReturn ? {
+      package_path: protectedReturn.path,
+      site_id: protectedReturn.target,
+      return_authority: protectedReturn.authority,
+      raw_only: importRawOnly.value,
+      conflict_resolutions: resolutions,
+    } : {
       package_path: importPackagePath.value,
-      ...(importMode.value === 'new' ? { site_id: importSiteId.value.trim(), display_name: importDisplayName.value.trim() } : {}),
-      ...(importMode.value === 'replace' ? { replace_site_id: importTargetSiteId.value, display_name: importDisplayName.value.trim(),
+      ...(mode === 'new' ? { site_id: importSiteId.value.trim(), display_name: importDisplayName.value.trim() } : {}),
+      ...(mode === 'replace' ? { replace_site_id: importTargetSiteId.value, display_name: importDisplayName.value.trim(),
         ...(engineeringPreviewToken ? { engineering_preview_token: engineeringPreviewToken } : {}) } : {}),
-      ...(importMode.value === 'merge' ? { site_id: inspected.target_site_id || importTargetSiteId.value, raw_only: importRawOnly.value, conflict_resolutions: resolutions } : {}),
+      ...(mode === 'merge' ? { site_id: inspected.target_site_id || importTargetSiteId.value, raw_only: importRawOnly.value, conflict_resolutions: resolutions } : {}),
     })
     importDialogVisible.value = false
     await openTask(task.task_id)
     ElMessage.success('数据包导入任务已提交')
     const completed = await waitForTask(task.task_id)
     if (completed !== 'COMPLETED') throw new Error(`局点导入任务状态：${completed}`)
-    await restoreImportedTablePreferences(inspected.table_preferences)
-    const importedSiteId = importMode.value === 'new'
+    if (!protectedReturn) await restoreImportedTablePreferences(inspected.table_preferences)
+    const importedSiteId = protectedReturn?.target || (mode === 'new'
       ? importSiteId.value.trim()
-      : importMode.value === 'replace'
+      : mode === 'replace'
         ? importTargetSiteId.value
-        : inspected.target_site_id || importTargetSiteId.value
+        : inspected.target_site_id || importTargetSiteId.value)
     await reload({ reportError: false })
     const importedSite = sites.value.find((site) => site.site_id === importedSiteId)
-    if (importMode.value !== 'merge' && !importedSite) {
+    if (mode !== 'merge' && !importedSite) {
       throw new Error('导入已完成，但 Backend 尚未将新局点注册为可切换局点')
     }
-    if (importedSite && !importedSite.active) {
+    if (protectedReturn && !importedSite?.active) {
+      await getPlatformAdapter().refreshSiteContext()
+    } else if (importedSite && !importedSite.active) {
       if (!await switchSite(importedSite, { confirm: false, allowBusy: true })) {
         throw new Error('导入已完成，但当前局点切换失败')
       }
@@ -783,7 +970,12 @@ async function executeImport(): Promise<void> {
       await getPlatformAdapter().refreshSiteContext()
     }
     ElMessage.success('局点数据包导入完成')
-  } catch (cause) { showError(cause, '数据包导入失败') }
+  } catch (cause) {
+    if (protectedReturn && importDialogVisible.value && verifiedReturnMode.value) {
+      invalidateVerifiedReturn('导入未获确认，请重新核验回传；不会改走未核验的导入。')
+    }
+    showError(cause, '数据包导入失败')
+  }
   finally { if (panelMounted) busy.value = false }
 }
 
@@ -935,6 +1127,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
       <div v-if="root?.persistent !== false" class="actions">
         <el-button data-testid="create-site" :loading="busy" @click="newSite">新建局点</el-button>
         <el-button data-testid="import-site" :loading="busy" @click="importPackage">导入数据包</el-button>
+        <el-button v-if="root?.persistent" data-testid="open-verified-return" :disabled="busy || isSiteContextSwitching()" @click="openVerifiedReturnImport">核验现场回传</el-button>
         <el-button :disabled="busy" @click="openTerminalMigration">局点终端配置</el-button>
         <el-button data-testid="export-sites-batch" :loading="busy" :disabled="busy || !selectedBundleSites.length" @click="exportSelectedLightweightBundle">{{ siteStorageText('site_storage.batch_export.button', '批量导出轻量包（{count}）', { count: selectedBundleSites.length }) }}</el-button>
         <el-button
@@ -1148,8 +1341,39 @@ function displayValue(value: unknown): string { if (value === null || value === 
         <el-button type="primary" :disabled="busy || !terminalDisplay?.reference" @click="confirmTerminalMigration('apply')">应用到当前局点</el-button>
       </template>
     </el-dialog>
-    <el-dialog v-model="importDialogVisible" class="site-import-dialog" width="min(920px, 94vw)" :close-on-click-modal="false" title="数据包导入预检">
+    <el-dialog v-model="importDialogVisible" class="site-import-dialog" width="min(920px, 94vw)" :close-on-click-modal="false" :title="verifiedReturnMode ? '核验现场回传包' : '数据包导入预检'">
+      <template v-if="verifiedReturnMode">
+        <p>请从发行方的独立登记取得局点 UUID、基准 ID 和源包 ID，从采集方经独立可信渠道取得整包 SHA-256。不要用待导入包里的清单或本机重算的摘要代替。这不是数字签名认证。</p>
+        <el-form label-position="top" class="return-authority-form" :disabled="busy || returnConfirming">
+          <el-form-item label="目标局点（必须已登记）">
+            <el-select v-model="importTargetSiteId" data-testid="return-target" :teleported="false" class="full-width" placeholder="选择接收回传的局点">
+              <el-option v-for="site in sites" :key="site.site_id" :label="`${site.display_name}（${site.site_id}）`" :value="site.site_id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="回传文件（.ncresult）">
+            <el-button data-testid="return-pick-package" :disabled="busy || returnConfirming || returnPicking" :loading="returnPicking" @click="chooseVerifiedReturnPackage">选择回传包</el-button>
+            <span v-if="returnPackageName" class="return-file-name">{{ returnPackageName }}</span>
+          </el-form-item>
+          <el-form-item label="整包 SHA-256（64 位十六进制）">
+            <el-input v-model="returnAuthorityInput.package_sha256" data-testid="return-sha" placeholder="从采集方的独立记录粘贴" autocomplete="off" :spellcheck="false" />
+          </el-form-item>
+          <el-form-item label="发行局点 UUID">
+            <el-input v-model="returnAuthorityInput.site_uuid" data-testid="return-site-uuid" placeholder="site_uuid" autocomplete="off" :spellcheck="false" />
+          </el-form-item>
+          <el-form-item label="发行基准 ID（不是版本号）">
+            <el-input v-model="returnAuthorityInput.baseline_id" data-testid="return-baseline" placeholder="baseline_id（小写 UUID）" autocomplete="off" :spellcheck="false" />
+          </el-form-item>
+          <el-form-item label="发行源包 ID（不是回传包 ID）">
+            <el-input v-model="returnAuthorityInput.source_package_id" data-testid="return-source-package" placeholder="source_package_id（小写 UUID）" autocomplete="off" :spellcheck="false" />
+          </el-form-item>
+        </el-form>
+        <el-button data-testid="return-inspect" :disabled="!returnReadyToInspect || busy || returnConfirming || returnPicking || returnInspecting" :loading="returnInspecting" @click="inspectVerifiedReturn">核验并预览</el-button>
+        <p v-if="returnNotice" data-testid="return-notice" role="status">{{ returnNotice }}</p>
+        <p v-else-if="verifiedReturnPreview" data-testid="return-verified" role="status">已按独立登记核验此包与目标；提交时 Backend 会再次核验。</p>
+        <p v-else>填写完整并核验后才能导入。文件、目标或登记值一旦改变，必须重新核验。</p>
+      </template>
       <template v-if="importInspection">
+        <el-alert v-if="!verifiedReturnMode && importInspection.package_type === 'collection_return'" title="此兼容入口未核验独立发行信息；如需独立核验，请取消并选择“核验现场回传”。" type="warning" :closable="false" />
         <el-descriptions :column="2" border>
           <el-descriptions-item label="目标局点">{{ importInspection.site_name }}</el-descriptions-item>
           <el-descriptions-item label="包类型">{{ packageTypeLabel(importInspection.package_type) }}</el-descriptions-item>
@@ -1267,7 +1491,8 @@ function displayValue(value: unknown): string { if (value === null || value === 
       </template>
       <template #footer>
         <el-button @click="importDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="busy" :disabled="!importInspection?.can_import" @click="executeImport">
+        <el-button v-if="verifiedReturnMode" data-testid="return-submit" type="primary" :loading="busy || returnConfirming" :disabled="!verifiedReturnPreview || !importInspection?.can_import || !returnReadyToInspect || busy || returnPicking || returnInspecting || returnConfirming" @click="executeImport">导入已核验回传</el-button>
+        <el-button v-else type="primary" :loading="busy" :disabled="!importInspection?.can_import" @click="executeImport">
           {{ engineeringMerge && importMode === 'replace' ? (importInspection?.engineering_merge ? '确认合并…' : '预览工程变更') : '导入并合并' }}
         </el-button>
       </template>
@@ -1276,6 +1501,8 @@ function displayValue(value: unknown): string { if (value === null || value === 
 </template>
 
 <style scoped>
+.return-authority-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));column-gap:16px}
+.return-file-name{display:block;max-width:100%;overflow-wrap:anywhere;color:var(--el-text-color-secondary)}
 .terminal-migration-table{width:100%;margin-top:12px;border-collapse:collapse;text-align:left;overflow-wrap:anywhere}
 .terminal-migration-table :is(th,td){padding:6px;border-bottom:1px solid var(--el-border-color-lighter)}
 .terminal-migration-change{font-weight:600;color:var(--el-color-primary)}
