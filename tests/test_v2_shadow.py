@@ -125,7 +125,7 @@ def test_catalog_receipts_and_scope(shadow):
         shadow.receipt(batch, "received", "c" * 64)
 
 
-@pytest.mark.parametrize("kind", [kind for kind in FactKind if kind is not FactKind.SYSLOG_EVENT])
+@pytest.mark.parametrize("kind", [k for k in FactKind if k not in (FactKind.SYSLOG_EVENT, FactKind.QUICK_PING_SAMPLE)])
 def test_current_is_rebuilt_only_from_versioned_evidence(shadow, kind):
     import sqlite3
 
@@ -238,3 +238,22 @@ def test_parser_failure_namespace_version_and_batch_isolation(shadow):
     assert shadow.batch_receipts(BatchKey(key.stream, 1, 3)) == {"persisted": artifact_sha}
     with pytest.raises(ValueError, match="overlapping"):
         shadow.receipt(BatchKey(key.stream, 2, 4), "persisted", artifact_sha)
+
+
+@pytest.mark.parametrize("kind", (FactKind.SYSLOG_EVENT, FactKind.QUICK_PING_SAMPLE))
+def test_history_only_source_scoped_immutable_sample(shadow, kind):
+    import sqlite3
+
+    key = obs().key
+    args = (key, kind, key.stream.source_id, "parser.v1")
+    with pytest.raises(sqlite3.IntegrityError):
+        shadow.fact(*args, {"value": 0})
+    shadow.record(obs())
+    with pytest.raises(ValueError, match="observation source"):
+        shadow.fact(key, kind, uid(5), "parser.v1", {"value": 0})
+    assert shadow.fact(*args, {"value": 0}) is ReplayDisposition.NEW
+    assert shadow.fact(*args, {"value": 0}) is ReplayDisposition.IDENTICAL_REPLAY
+    with pytest.raises(ValueError, match="different content"):
+        shadow.fact(*args, {"value": 1})
+    assert shadow.find_fact(*args) == {"value": 0}
+    assert shadow.rebuild_current() == 0 and shadow.current(*args) is None

@@ -162,6 +162,15 @@ class GroundV2Wiring:
         target = adopt_syslog_transfer(staged, site_alias=site_alias, shadow=shadow, archive_pin=archive_pin, origin=origin)
         return cls(site_alias, shadow.site, CollectionEngine(), syslog_replay=target)
 
+    @classmethod
+    def for_received_quick_ping(cls, *, site_alias, shadow, staged, archive_pin, origin, witness, expected_witness_sha256):
+        """Trusted startup only: one captured native output, no acquisition or production routing."""
+        from netconsole.application.rail_transit.v2_quick_ping_history import quick_ping_history_ports
+
+        ports = quick_ping_history_ports(site_alias=site_alias, shadow=shadow, staged=staged, archive_pin=archive_pin,
+                                         origin=origin, witness=witness, expected_witness_sha256=expected_witness_sha256)
+        return cls(site_alias, shadow.site, CollectionEngine(), replay=lambda: ports)
+
     def ports(self, site_name: str) -> GroundV2ModePorts | None:
         if site_name != self.legacy_site:
             return None

@@ -163,6 +163,15 @@ def replay_timed_quick_ping(
     Never read an old archive's environment or infer input clocks from receipt nanoseconds.
     No History writes, no collector, no partner clock; diagnostics still retain exact Raw.
     """
+    _, readback, stamp, timeout = _adopt_timed_output(
+        staged, site_alias, site_uuid, archive_pin, origin, witness, expected_witness_sha256,
+    )
+    item = readback.received
+    parsed = _sample(item.capture.payload, origin.scope.target_ip, stamp, timeout)
+    return QuickPingReplayResult(origin, parsed, "PARSED_NATIVE_OUTPUT" if parsed else "RAW_ONLY_UNSUPPORTED")
+
+
+def _adopt_timed_output(staged, site_alias, site_uuid, archive_pin, origin, witness, expected_witness_sha256):
     if (type(witness) is not bytes or not 0 < len(witness) <= _LIMIT
             or sha256(witness).hexdigest() != expected_witness_sha256):
         raise ValueError("trusted original Quick Ping witness required")
@@ -173,5 +182,4 @@ def replay_timed_quick_ping(
     readback = sink.inspect_receipt(item.key, max_bytes=origin.raw.byte_length)
     if readback.received != item or readback.receipt.raw != origin.raw:
         raise ValueError("receiver readback differs from the admitted original")
-    parsed = _sample(item.capture.payload, origin.scope.target_ip, stamp, timeout)
-    return QuickPingReplayResult(origin, parsed, "PARSED_NATIVE_OUTPUT" if parsed else "RAW_ONLY_UNSUPPORTED")
+    return sink, readback, stamp, timeout

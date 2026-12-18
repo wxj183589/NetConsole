@@ -46,6 +46,10 @@ class FactKind(Enum):
     AC = "ac"
     FIT_AP = "fit_ap"
     SYSLOG_EVENT = "syslog_event"
+    QUICK_PING_SAMPLE = "quick_ping_sample"
+
+
+_HISTORY_ONLY = (FactKind.SYSLOG_EVENT, FactKind.QUICK_PING_SAMPLE)
 
 
 # Each file is scoped to exactly one site. Distinct parser versions never overwrite.
@@ -555,8 +559,8 @@ class Shadow:
             or type(kind) is not FactKind
         ):
             raise ValueError("wrong site or type")
-        if kind is FactKind.SYSLOG_EVENT and subject != key.stream.source_id:
-            raise ValueError("Syslog events are scoped to their observation source, not a device")
+        if kind in _HISTORY_ONLY and subject != key.stream.source_id:
+            raise ValueError("History events are scoped to their observation source, not a device")
         _uuid(subject)
         _token(parser)
         if type(payload) is not dict or len(payload) > 32:
@@ -607,8 +611,8 @@ class Shadow:
         ):
             dest.execute("DELETE FROM current_fact")
             for row in source.execute(
-                "SELECT * FROM fact WHERE kind<>? ORDER BY source,session,generation,seq",
-                (FactKind.SYSLOG_EVENT.value,),
+                "SELECT * FROM fact WHERE kind NOT IN (?,?) ORDER BY source,session,generation,seq",
+                tuple(kind.value for kind in _HISTORY_ONLY),
             ):
                 dest.execute(
                     "INSERT INTO current_fact VALUES(?,?,?,?,?,?,?,?) ON CONFLICT("
@@ -630,7 +634,7 @@ class Shadow:
             raise ValueError("wrong site or type")
         _uuid(subject)
         _token(parser)
-        if kind is FactKind.SYSLOG_EVENT:
+        if kind in _HISTORY_ONLY:
             return None  # An immutable message is not a current state.
         with self._db(Domain.DYNAMIC) as db:
             return db.execute(
