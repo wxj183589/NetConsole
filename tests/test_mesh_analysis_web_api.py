@@ -678,15 +678,7 @@ def test_mesh_import_preview_accepts_four_multipart_files_with_same_basename(
     assert all("__uploads__" not in item["stored_filename"] for item in payload["items"])
 
 def test_physical_ap_scope_is_exact_session_projection_and_readonly(tmp_path: Path) -> None:
-    paths, session_id, detail, raw, report = create_mesh_analysis_fixture(tmp_path)
-    # Synthetic aliases and a conflicting sample must never identify the selected AP.
-    db = sqlite3.connect(detail)
-    try:
-        with db:
-            db.execute("UPDATE mesh_links SET peer_ap_name='同名'")
-            db.execute("UPDATE mesh_links SET peer_identity_status='ambiguous' WHERE id=3")
-    finally:
-        db.close()
+    paths, session_id, detail, raw, report = create_mesh_analysis_fixture(tmp_path, conflicting_ap_identity=True)
     app = create_app(RuntimeMode.TEST, paths=paths, frontend_dist=tmp_path / "missing-dist")
     app.state.mesh_analysis_query_service = MeshAnalysisQueryService(paths, base_query=EmptyBaseQuery())
     url = f"/api/rail-transit/mesh-analysis/sessions/{quote(session_id, safe='')}/ap-signal-statistics"
