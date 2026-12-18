@@ -112,7 +112,7 @@
 | T13 | 主机删除设备后保留历史 | B,X | PARTIAL | [D27](D27-device-deletion-evidence-retention.md) 既有两站 Ground 归档、History V2 和旧 UUID 报表在删除、同 IP/整数 ID 复用后维持。设备管理提供显式光模块历史保护，发现原记录即拒绝，不自动归档；旧永久删除仍会清设备专属历史。其他数据域、地址视图、tombstone 与现场未验。 |
 | T14 | 采集、导入、压缩过程中异常关机 | L,B | PARTIAL | 进程退出非断电；三类写入窗口与恢复逐一注入 |
 | T15 | 磁盘空间逐步耗尽 | Q,L | PARTIAL | [D23](D23-syslog-ingress-budget.md) 显式 STANDARD 暂存容量和空闲保留线，在注入盘故障时原前缀保留、缺口阻止完整归档。未实测全盘渐满、跨进程续开与全源治理。 |
-| T16 | 无人值守停止并归档 | L,C | PARTIAL | [F23](../../development/V2-F23-ground-stop-and-archive.md) 实际每日任务拒绝同日别代 Raw 重新登记、打包或清理；无冲突两次 ZIP 独立核验，投影待恢复/Raw 缺口/ZIP 失败分别报告。受管双源单独走停机、保留 4 条确认 Raw，不发统一包；每日停止仍保留常驻 Ping，手动 Quick Ping 单独停止，未验现场/Windows。 |
+| T16 | 无人值守停止并归档 | L,C | PARTIAL | [F23](../../development/V2-F23-ground-stop-and-archive.md) 实际每日任务拒绝同日别代 Raw 重新登记、打包或清理；无冲突两次 ZIP 独立核验，投影待恢复/Raw 缺口/ZIP 失败分别报告。受管双源单独走停机、保留 4 条确认 Raw，不发统一包；每日停止仍保留常驻 Ping，手动 Quick Ping 单独停止。[F24](../../development/V2-F24-ground-archive-outcome.md) 保留现存原文的归属索引，并在产品历史/操作视图区分冲突、待恢复、缺口和 ZIP 状态，不自动修复。未验现场/Windows或外部写入互斥。 |
 | T17 | 8 / 24 / 72 小时长期运行 | Q,E | LOCAL_REQUIRED | 持续混合负载，记录实际有效小时、资源与释放 |
 | T18 | 安装版与免安装版实际运行 | C15 | LOCAL_REQUIRED | 用户 Windows 安装版/免安装版真实打开、升级和回退 |
 | T19 | 低配置环境下自动资源降级 | Q,E | LOCAL_REQUIRED | 4C/8G、2C/4G 真机和降载优先级 |
@@ -170,7 +170,7 @@
 | M31 | 系统工具目录 | KEEP / P2 | 未切换 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M32 | 独立旧 Syslog 工作区 | DEPRECATE / P2 | 旧入口兼容 | 保留深链，回归导航，不恢复独立工作区 |
 | M33 | 历史远端执行 Agent | DEPRECATE / P2 | 禁止恢复 | 维持禁用远端执行边界，不列为待实现 |
-| M34 | 完整跨源通信质量模型（V2 新目标） | REFACTOR / P1 | 未达产品目标 | 构建真正跨源模型、血缘、置信度及工程报告 |
+| M34 | 完整跨源通信质量模型（V2 新目标） | REFACTOR / P1 | 未达产品目标 | [D34](D34-archive-section-label-evidence.md) 区分可对照的归档标签、冲突或缺失，明确工程区间未知；构建真正跨源模型、血缘、置信度及工程报告仍未完成 |
 
 ## 原目标、继承与收口门禁
 
