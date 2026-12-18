@@ -10,7 +10,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit.v2_ground_wiring import GroundV2Wiring
-from netconsole.application.rail_transit.v2_quick_ping_context import sender_quick_ping_handoff, timed_quick_ping_output
+from netconsole.application.rail_transit.v2_native_sender_handoff import export_witnessed_quick_ping_batch
+from netconsole.application.rail_transit.v2_quick_ping_context import timed_quick_ping_output
 from netconsole.backend.api.main import create_app
 from netconsole.core.paths import PathResolver
 from netconsole.core.runtime_mode import RuntimeMode
@@ -22,7 +23,6 @@ from netconsole.repositories.v2_shadow import Domain, FactKind, Shadow
 from netconsole.services.ground_unattended.history_v2_quick_ping import PARSER
 from netconsole.services.ground_unattended import quick_ping as qp
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
-from netconsole.storage.v2_sealed_transfer import export_sealed_transfer
 from test_v2_quick_ping_product import SITE, install_child, run_targets
 from test_v2_sealed_transfer import sink as sender_workspace  # noqa: F401
 
@@ -60,10 +60,11 @@ def lanes(sender_workspace, monkeypatch, request):  # noqa: F811
             assert len(children) == 1 and not result.recent_samples and result.state == "FAILED"
         sender = FileReceiptSink(sender_root, rows[0][1].stream)
         seal = sender.seal(first_sequence=1, confirmed_count=record_count)
-        handoffs = tuple(sender_quick_ping_handoff(sender, key, scope) for scope, key in rows)
         out = sender_root.parent / "v2-transfer" / (role + ".zip")
         out.parent.mkdir(mode=0o700, exist_ok=True)
-        archives.append((out, export_sealed_transfer(sender, out).pin, seal, handoffs))
+        sent = export_witnessed_quick_ping_batch(sender, rows[0][0], out)
+        assert [handoff.origin.observation for handoff in sent.handoffs] == [key for _, key in rows]
+        archives.append((out, sent.archive_pin, seal, sent.handoffs))
     with TemporaryDirectory(dir=sender_root.parent.parent) as work:
         dest = Path(work)
         monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(dest / "active"))

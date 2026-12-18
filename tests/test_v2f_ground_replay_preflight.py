@@ -1,4 +1,5 @@
 """Read-only dual-source preflight through the actual TEST Ground backend."""
+import os
 from hashlib import sha256
 
 import pytest
@@ -140,22 +141,41 @@ def test_api_without_dual_registration_cannot_use_preflight(dual):  # noqa: F811
 
 
 @pytest.mark.parametrize("lanes", [32], indirect=True)
-def test_bounded_product_workflow_at_32_plus_1_reopens_with_no_hidden_state(dual):  # noqa: F811
+def test_bounded_product_workflow_at_32_plus_1_reopens_with_no_hidden_state(dual, record_property):  # noqa: F811
     dest, shadow, _, config = dual
     with TestClient(_app(dest, config)) as c:
         _assert_http_evidence(_inspect(c, "quick_ping"), "quick_ping", "NEEDS_REPLAY", 32)
         _assert_http_evidence(_inspect(c, "syslog"), "syslog", "NEEDS_REPLAY", 1)
-        assert _start(c, "syslog").json()["progress"]["projected"] == 1
-        assert _start(c, "quick_ping").json()["progress"]["projected"] == 32
+        syslog_first = _start(c, "syslog").json()["progress"]["projected"]
+        ping_first = _start(c, "quick_ping").json()["progress"]["projected"]
+        assert (ping_first, syslog_first) == (32, 1)
         result = c.get(_BASE + "/history", params=_QUERY)
         assert result.status_code == 200
         rows = result.json()["items"]
         assert len(rows) == 32 and len({row["record_id"] for row in rows}) == 32
         assert [[row["status"], row["details"]["rtt_ms"]] for row in rows] == [["REPLY", 0.0], ["TIMEOUT", None]] * 16
-    with TestClient(_app(dest, config)) as reopened:
-        before = _digest(dest)
-        _assert_http_evidence(_inspect(reopened, "quick_ping"), "quick_ping", "PUBLISHED", 32)
-        _assert_http_evidence(_inspect(reopened, "syslog"), "syslog", "PUBLISHED", 1)
-        assert _start(reopened, "syslog").json()["progress"]["projected"] == 0
-        assert _start(reopened, "quick_ping").json()["progress"]["projected"] == 0
-        assert _count(shadow) == (33, 33) and _digest(dest) == before
+    before = _digest(dest)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            with TestClient(_app(dest, config)) as reopened:
+                _assert_http_evidence(_inspect(reopened, "quick_ping"), "quick_ping", "PUBLISHED", 32)
+                _assert_http_evidence(_inspect(reopened, "syslog"), "syslog", "PUBLISHED", 1)
+                assert _start(reopened, "syslog").json()["progress"]["projected"] == 0
+                assert _start(reopened, "quick_ping").json()["progress"]["projected"] == 0
+                assert _count(shadow) == (33, 33) and _digest(dest) == before
+        except BaseException:
+            os._exit(68)
+        os._exit(0)
+    result = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    assert result == 0 and _count(shadow) == (33, 33) and _digest(dest) == before
+    record_property("environment", "isolated TEST; fully synthetic")
+    record_property("syslog_capture_transport", config["syslog_origin"].scope.transport)
+    record_property("syslog_peer_receive_sequence", config["syslog_origin"].scope.peer_receive_sequence)
+    record_property("quick_ping_initial_post_projected", ping_first)
+    record_property("syslog_initial_post_projected", syslog_first)
+    record_property("quick_ping_reply_zero_rtt", len([row for row in rows if row["details"]["rtt_ms"] == 0]))
+    record_property("quick_ping_timeout_null_rtt", len([row for row in rows if row["details"]["rtt_ms"] is None]))
+    record_property("quick_ping_archive_sha256", config["ping_archive_pin"].archive_sha256)
+    record_property("syslog_archive_sha256", config["syslog_archive_pin"].archive_sha256)
+    record_property("separate_pid_reopen_zero_additions_and_evidence_unchanged", result == 0)

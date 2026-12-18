@@ -40,7 +40,7 @@ from netconsole.services.ground_unattended.radio_control import (
 )
 from netconsole.services.ground_unattended.position_engine import PositionEngine
 from netconsole.services.ground_unattended.syslog_v2 import (
-    BoundSyslogCapture, SYSLOG_V2_MAX_PAYLOAD, SyslogCaptureScope, SyslogV2Capture,
+    BoundSyslogCapture, SYSLOG_V2_MAX_PAYLOAD, SyslogCaptureScope, SyslogV2Capture, SyslogWitnessUnavailable,
 )
 from netconsole.services.local_network_services.protocols import (
     SYSLOG_TCP_IDLE_TIMEOUT_SECONDS,
@@ -1272,6 +1272,7 @@ class SyslogUdpReceiver:
         self._v2_persisted = 0
         self._v2_persisted_bytes = 0
         self._v2_capture_failed = 0
+        self._v2_capture_witness_failed = 0
         self._v2_tcp_frame_rejected = 0
         self.repository = repository
         self.site_id = site_id
@@ -1429,6 +1430,7 @@ class SyslogUdpReceiver:
                 + ", ".join(stop_result["alive_thread_names"])
             )
         self._v2_persisted = self._v2_persisted_bytes = self._v2_capture_failed = self._v2_tcp_frame_rejected = 0
+        self._v2_capture_witness_failed = 0
         self._queue = queue.Queue(maxsize=max(100, int(queue_capacity)))
         self._parser_queue = queue.Queue(maxsize=max(100, int(queue_capacity)))
         self._run_id = run_id
@@ -1745,7 +1747,8 @@ class SyslogUdpReceiver:
             "raw_write_failed_count": self._raw_write_failed_count,
             "data_complete": (
                 self._dropped_count == 0 and self._written_count == self._received_count
-                and (self._v2_capture is None or not self._v2_tcp_frame_rejected and not self._udp_receive_error_count)
+                and (self._v2_capture is None or not self._v2_tcp_frame_rejected and not self._udp_receive_error_count
+                     and not self._v2_capture_witness_failed)
             ),
             **self._v2_capture_metrics(),
         }
@@ -2102,6 +2105,7 @@ class SyslogUdpReceiver:
             "v2_raw_persisted": self._v2_persisted,
             "v2_raw_persisted_bytes": self._v2_persisted_bytes,
             "v2_raw_failed": self._v2_capture_failed,
+            "v2_capture_witness_failed": self._v2_capture_witness_failed,
             "v2_tcp_frame_rejected": self._v2_tcp_frame_rejected,
         }
 
@@ -2179,6 +2183,17 @@ class SyslogUdpReceiver:
                     self._v2_bound.commit(
                         scope, envelope.global_receive_sequence, envelope.payload, host_received_ns,
                     )
+                except SyslogWitnessUnavailable:
+                    # BoundSyslogCapture has already matched the carried durable
+                    # receipt. Do not count this as lost or authorize projection.
+                    self._v2_capture_witness_failed += 1
+                    self._v2_persisted += 1
+                    self._v2_persisted_bytes += len(envelope.payload)
+                    if self._v2_collect_only:
+                        self._written_count += 1
+                        self._last_write_time = envelope.receive_time
+                    self._last_error = "SYSLOG_V2_CAPTURE_WITNESS_UNCONFIRMED"
+                    return
                 except Exception:
                     self._v2_capture_failed += 1
                     self._raw_write_failed_count += 1

@@ -19,6 +19,14 @@ SYSLOG_V2_MAX_PAYLOAD = 65_535
 _RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 
 
+class SyslogWitnessUnavailable(OSError):
+    """A durable Raw receipt exists, but original sender context is not confirmed."""
+
+    def __init__(self, receipt: DurableReceipt) -> None:
+        super().__init__("Syslog Raw retained; original capture witness unconfirmed")
+        self.receipt = receipt
+
+
 @dataclass(frozen=True, slots=True)
 class SyslogCaptureScope:
     site_alias: str
@@ -93,10 +101,17 @@ class BoundSyslogCapture:
             ObservationKey(stream, sequence), "syslog_" + scope.transport.lower() + "_application",
             1, Capture(payload, CaptureFormat.SYSLOG_APPLICATION_BYTES, TargetRole.UNKNOWN), host_received_ns,
         )
-        receipt = capability.persist(scope, received)
+        witness_error = None
+        try:
+            receipt = capability.persist(scope, received)
+        except SyslogWitnessUnavailable as exc:
+            witness_error = exc
+            receipt = exc.receipt
         if (
             type(receipt) is not DurableReceipt or receipt.key != received.key
             or receipt.raw != RawObject.from_bytes(capability.site_uuid, payload)
         ):
             raise ValueError("Syslog durable receipt does not match the admitted application payload")
+        if witness_error is not None:
+            raise witness_error
         return receipt

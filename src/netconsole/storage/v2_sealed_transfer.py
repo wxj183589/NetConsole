@@ -364,10 +364,13 @@ def _archive(sink: FileReceiptSink, file: BinaryIO) -> GenerationSeal:
     return seal
 
 
-def export_sealed_transfer(sink: FileReceiptSink, destination: Path) -> SealedTransferReport:
+def export_sealed_transfer(
+    sink: FileReceiptSink, destination: Path, *, expected_seal: GenerationSeal | None = None,
+) -> SealedTransferReport:
     """Publish a verified local copy of one sealed generation, never overwriting."""
     _guard(destination)
-    if type(sink) is not FileReceiptSink or destination.parent.parent != sink.root.parent:
+    if (type(sink) is not FileReceiptSink or destination.parent.parent != sink.root.parent
+            or expected_seal is not None and type(expected_seal) is not GenerationSeal):
         raise ValueError("transfer and capture must belong to the same isolated run")
     with sink._validated():
         fd, stage_name = tempfile.mkstemp(prefix=".v2-transfer-", suffix=".tmp", dir=destination.parent)
@@ -375,6 +378,8 @@ def export_sealed_transfer(sink: FileReceiptSink, destination: Path) -> SealedTr
         try:
             with os.fdopen(fd, "w+b") as file:
                 seal = _archive(sink, file)
+                if expected_seal is not None and seal != expected_seal:
+                    raise ValueError("export generation differs from the independently inspected sender seal")
                 file.flush()
                 os.fsync(file.fileno())
                 report = _verified(file, pin=None)

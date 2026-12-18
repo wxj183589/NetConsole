@@ -12,18 +12,19 @@ import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit.v2_ground_wiring import GroundV2Wiring
+from netconsole.application.rail_transit.v2_native_sender_handoff import (
+    export_witnessed_syslog, witnessed_syslog_capture,
+)
 from netconsole.backend.api.main import create_app
 from netconsole.core.paths import PathResolver
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.site_identity import DEFAULT_SITE
-from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.services.ground_unattended import quick_ping as qp
-from netconsole.services.ground_unattended.syslog_v2 import SyslogCaptureScope, SyslogV2Capture
-from netconsole.services.v2_syslog_history_replay import SyslogHistoryReplay, SyslogReplayPin
+from netconsole.services.v2_syslog_history_replay import SyslogHistoryReplay
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
-from netconsole.storage.v2_sealed_transfer import export_sealed_transfer
 from test_v2_quick_ping_product import SITE
 from test_v2_sealed_transfer import sink as sender_workspace  # noqa: F401
+import test_v2_syslog_product as c06
 from test_v2f_quick_ping_batch_history import _BASE, _QUERY, _count, lanes  # noqa: F401
 
 _SOURCE = {"mode": "OFFLINE_REPLAY", "expected_site_id": DEFAULT_SITE}
@@ -38,21 +39,34 @@ def dual(lanes, monkeypatch):  # noqa: F811
     with TemporaryDirectory(dir=dest.parent) as run, TemporaryDirectory(dir="/tmp") as work, monkeypatch.context() as env:
         root = Path(run)
         env.setenv("NETCONSOLE_DATA_ROOT", str(root / "active"))
-        scope = SyslogCaptureScope(DEFAULT_SITE, "synthetic-syslog-run", "TCP", "192.0.2.4", 5514, 1,
-                                   "2026-12-18T08:00:00.123+08:00")
-        def commit(_, item):
-            return FileReceiptSink(root / "v2-capture", item.key.stream).commit(item)
-        capture = SyslogV2Capture(DEFAULT_SITE, SITE, commit, CollectionMode.COLLECT_ONLY).bind(
-            DEFAULT_SITE, "synthetic-syslog-run", Path(work), "127.0.0.1",
-        )
-        stamp = 1780000000000000042
-        receipt = capture.commit(scope, 1, text, stamp)
-        origin = SyslogReplayPin(receipt.key, scope, sha256(text).hexdigest(), len(text), stamp)
-        sink = FileReceiptSink(root / "v2-capture", receipt.key.stream)
+        native = witnessed_syslog_capture(site_alias=DEFAULT_SITE, site_uuid=SITE, capture_root=root / "v2-capture")
+        saved = []
+        def record(scope, item):
+            proof = native.persist(scope, item)
+            saved.append((scope, proof.key, item.host_received_ns))
+            return proof
+        c06.install_fake_transports(env, [])
+        receiver = c06.runtime.SyslogUdpReceiver(repository=object(), site_id=DEFAULT_SITE,
+                                                 v2_capture=replace(native, persist=record))
+        c06.start_receiver(receiver, Path(work), run_id="synthetic-syslog-run")
+        try:
+            c06.receive_tcp(receiver, str(len(text)).encode("ascii") + b" " + text)
+            health = receiver.health_snapshot()
+        finally:
+            stopped = receiver.stop()
+        assert stopped["success"] and stopped["data_complete"]
+        assert health["v2_raw_persisted"] == health["raw_records_written"] == 1
+        assert health["parsed"] == health["queue_accepted_count"] == 0
+        [(scope, key, stamp)] = saved
+        assert scope.transport == "TCP" and (scope.peer_ip, scope.peer_port) == c06.PEER
+        assert scope.peer_receive_sequence == 1
+        sink = FileReceiptSink(root / "v2-capture", key.stream)
         sink.seal(first_sequence=1, confirmed_count=1)
         original = root / "v2-transfer" / "syslog.zip"
         original.parent.mkdir(mode=0o700)
-        pin = export_sealed_transfer(sink, original).pin
+        transferred = export_witnessed_syslog(sink, key, original)
+        pin, origin = transferred.archive_pin, transferred.origin
+        assert (origin.scope, origin.host_received_ns, origin.expected_sha256) == (scope, stamp, sha256(text).hexdigest())
         staged = ping["staged"].with_name("syslog.zip")
         copyfile(original, staged)
         staged.chmod(0o600)

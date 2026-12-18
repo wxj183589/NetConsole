@@ -62,11 +62,18 @@ def timed_quick_ping_output(
         # Independent on-disk evidence, not a cache and not a change to the Raw ZIP format.
         root = capture_root.parent / "v2-quick-ping-witness"
         with sink._validated():
-            root.mkdir(mode=0o700, exist_ok=True)
-            _directory(root)
-            _fsync(root.parent)
+            path = root / f"{sink.stream_root.name}-{item.key.sequence}.witness"
             record = sha256(witness).hexdigest().encode("ascii") + b"\n" + witness
-            _one(root / f"{sink.stream_root.name}-{item.key.sequence}.witness", record, _LIMIT + 65)
+            if receipt.replayed:
+                _directory(root)
+                if _read(path, _LIMIT + 65) != record:
+                    raise ValueError("conflicting original Quick Ping witness")
+                _fsync(root)
+            else:
+                root.mkdir(mode=0o700, exist_ok=True)
+                _directory(root)
+                _fsync(root.parent)
+                _one(path, record, _LIMIT + 65)
         return receipt
 
     def untimed(*_):
