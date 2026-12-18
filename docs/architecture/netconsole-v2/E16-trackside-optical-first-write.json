@@ -1,0 +1,584 @@
+{
+  "stage": "E16",
+  "base_commit": "2e5ae05c06bf09dae234dd14650d9be7c6b3c947",
+  "product_decision": "reuse identical current-side read only in the active caller transaction",
+  "test_boundary": "Linux cloud TEST; registered job using fake H3C CLI; actual ASGI read routes; no POST process, Windows, real archives, site devices, or production database",
+  "first_update_field_cause": "not established; not a T02 closure",
+  "environment": {
+    "warm_page": "HTTP /rows ran before first job",
+    "transport": "1 simulated switch, 1 simulated AC and 16 simulated FIT-APs",
+    "busy_timeout_ms_unchanged": 10000
+  },
+  "registered_runs": [
+    {
+      "history_schema": "legacy",
+      "warm_page_before_first_job": true,
+      "previous_read": true,
+      "pass": "first",
+      "job_ms": 726.81,
+      "status": "SUCCESS",
+      "stage_samples": {
+        "snapshot": {
+          "wall": 5.295,
+          "cpu": 5.284,
+          "calls": 1,
+          "sql_calls": 16,
+          "sql_wall": 4.191,
+          "sql_cpu": 4.194,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ac_refresh": {
+          "wall": 159.721,
+          "cpu": 121.986,
+          "calls": 1,
+          "sql_calls": 215,
+          "sql_wall": 74.212,
+          "sql_cpu": 51.348,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "switch_write": {
+          "wall": 144.756,
+          "cpu": 68.854,
+          "calls": 1,
+          "sql_calls": 90,
+          "sql_wall": 117.838,
+          "sql_cpu": 62.663,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "identity": {
+          "wall": 50.223,
+          "cpu": 42.559,
+          "calls": 2,
+          "sql_calls": 198,
+          "sql_wall": 16.595,
+          "sql_cpu": 15.081,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ap_transport": {
+          "wall": 486.519,
+          "cpu": 309.349,
+          "calls": 16,
+          "sql_calls": 144,
+          "sql_wall": 340.986,
+          "sql_cpu": 229.344,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ap_write": {
+          "wall": 28.935,
+          "cpu": 27.336,
+          "calls": 1,
+          "sql_calls": 377,
+          "sql_wall": 14.603,
+          "sql_cpu": 14.552,
+          "current_side_scopes": 32,
+          "historical_table_probes": 17
+        }
+      }
+    },
+    {
+      "history_schema": "legacy",
+      "warm_page_before_first_job": true,
+      "previous_read": true,
+      "pass": "repeat",
+      "job_ms": 497.507,
+      "status": "SUCCESS",
+      "stage_samples": {
+        "snapshot": {
+          "wall": 4.955,
+          "cpu": 4.953,
+          "calls": 1,
+          "sql_calls": 16,
+          "sql_wall": 3.936,
+          "sql_cpu": 3.938,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ac_refresh": {
+          "wall": 127.063,
+          "cpu": 96.476,
+          "calls": 1,
+          "sql_calls": 215,
+          "sql_wall": 55.297,
+          "sql_cpu": 45.433,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "switch_write": {
+          "wall": 92.87,
+          "cpu": 53.698,
+          "calls": 1,
+          "sql_calls": 90,
+          "sql_wall": 76.225,
+          "sql_cpu": 45.634,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "identity": {
+          "wall": 37.77,
+          "cpu": 30.042,
+          "calls": 2,
+          "sql_calls": 198,
+          "sql_wall": 23.45,
+          "sql_cpu": 18.514,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ap_transport": {
+          "wall": 404.22,
+          "cpu": 267.198,
+          "calls": 16,
+          "sql_calls": 144,
+          "sql_wall": 278.226,
+          "sql_cpu": 186.235,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ap_write": {
+          "wall": 18.013,
+          "cpu": 16.861,
+          "calls": 1,
+          "sql_calls": 312,
+          "sql_wall": 6.745,
+          "sql_cpu": 6.75,
+          "current_side_scopes": 32,
+          "historical_table_probes": 0
+        }
+      }
+    },
+    {
+      "history_schema": "legacy",
+      "warm_page_before_first_job": true,
+      "previous_read": false,
+      "pass": "first",
+      "job_ms": 468.458,
+      "status": "SUCCESS",
+      "stage_samples": {
+        "snapshot": {
+          "wall": 6.425,
+          "cpu": 6.252,
+          "calls": 1,
+          "sql_calls": 16,
+          "sql_wall": 5.151,
+          "sql_cpu": 4.986,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ac_refresh": {
+          "wall": 104.119,
+          "cpu": 79.271,
+          "calls": 1,
+          "sql_calls": 215,
+          "sql_wall": 41.775,
+          "sql_cpu": 35.683,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "switch_write": {
+          "wall": 87.112,
+          "cpu": 42.345,
+          "calls": 1,
+          "sql_calls": 90,
+          "sql_wall": 75.433,
+          "sql_cpu": 37.583,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "identity": {
+          "wall": 30.09,
+          "cpu": 24.91,
+          "calls": 2,
+          "sql_calls": 198,
+          "sql_wall": 17.791,
+          "sql_cpu": 14.836,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ap_transport": {
+          "wall": 370.509,
+          "cpu": 226.484,
+          "calls": 16,
+          "sql_calls": 144,
+          "sql_wall": 260.576,
+          "sql_cpu": 163.925,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ap_write": {
+          "wall": 26.177,
+          "cpu": 22.556,
+          "calls": 1,
+          "sql_calls": 361,
+          "sql_wall": 10.466,
+          "sql_cpu": 10.51,
+          "current_side_scopes": 16,
+          "historical_table_probes": 17
+        }
+      }
+    },
+    {
+      "history_schema": "legacy",
+      "warm_page_before_first_job": true,
+      "previous_read": false,
+      "pass": "repeat",
+      "job_ms": 488.219,
+      "status": "SUCCESS",
+      "stage_samples": {
+        "snapshot": {
+          "wall": 4.937,
+          "cpu": 4.935,
+          "calls": 1,
+          "sql_calls": 16,
+          "sql_wall": 3.737,
+          "sql_cpu": 3.74,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ac_refresh": {
+          "wall": 134.852,
+          "cpu": 92.289,
+          "calls": 1,
+          "sql_calls": 215,
+          "sql_wall": 53.09,
+          "sql_cpu": 44.962,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "switch_write": {
+          "wall": 93.935,
+          "cpu": 38.782,
+          "calls": 1,
+          "sql_calls": 90,
+          "sql_wall": 78.564,
+          "sql_cpu": 34.202,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "identity": {
+          "wall": 32.052,
+          "cpu": 23.809,
+          "calls": 2,
+          "sql_calls": 198,
+          "sql_wall": 14.127,
+          "sql_cpu": 12.77,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ap_transport": {
+          "wall": 372.684,
+          "cpu": 233.172,
+          "calls": 16,
+          "sql_calls": 144,
+          "sql_wall": 253.594,
+          "sql_cpu": 162.98,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ap_write": {
+          "wall": 16.021,
+          "cpu": 14.812,
+          "calls": 1,
+          "sql_calls": 296,
+          "sql_wall": 6.566,
+          "sql_cpu": 6.576,
+          "current_side_scopes": 16,
+          "historical_table_probes": 0
+        }
+      }
+    },
+    {
+      "history_schema": "native",
+      "warm_page_before_first_job": false,
+      "previous_read": false,
+      "pass": "first",
+      "job_ms": 630.435,
+      "status": "SUCCESS",
+      "stage_samples": {
+        "snapshot": {
+          "wall": 190.442,
+          "cpu": 173.615,
+          "calls": 1,
+          "sql_calls": 209,
+          "sql_wall": 76.589,
+          "sql_cpu": 73.753,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "switch_write": {
+          "wall": 80.482,
+          "cpu": 39.995,
+          "calls": 1,
+          "sql_calls": 90,
+          "sql_wall": 65.181,
+          "sql_cpu": 35.229,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ac_refresh": {
+          "wall": 112.248,
+          "cpu": 78.481,
+          "calls": 1,
+          "sql_calls": 215,
+          "sql_wall": 51.798,
+          "sql_cpu": 40.766,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "identity": {
+          "wall": 22.645,
+          "cpu": 17.516,
+          "calls": 2,
+          "sql_calls": 198,
+          "sql_wall": 9.085,
+          "sql_cpu": 9.095,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ap_transport": {
+          "wall": 340.979,
+          "cpu": 240.899,
+          "calls": 16,
+          "sql_calls": 144,
+          "sql_wall": 184.827,
+          "sql_cpu": 139.034,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ap_write": {
+          "wall": 21.92,
+          "cpu": 16.02,
+          "calls": 1,
+          "sql_calls": 378,
+          "sql_wall": 9.4,
+          "sql_cpu": 6.617,
+          "current_side_scopes": 16,
+          "historical_table_probes": 17
+        }
+      }
+    },
+    {
+      "history_schema": "native",
+      "warm_page_before_first_job": false,
+      "previous_read": false,
+      "pass": "repeat",
+      "job_ms": 482.987,
+      "status": "SUCCESS",
+      "stage_samples": {
+        "snapshot": {
+          "wall": 4.842,
+          "cpu": 4.84,
+          "calls": 1,
+          "sql_calls": 16,
+          "sql_wall": 3.67,
+          "sql_cpu": 3.672,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ac_refresh": {
+          "wall": 102.524,
+          "cpu": 77.589,
+          "calls": 1,
+          "sql_calls": 215,
+          "sql_wall": 44.003,
+          "sql_cpu": 38.665,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "switch_write": {
+          "wall": 105.302,
+          "cpu": 31.301,
+          "calls": 1,
+          "sql_calls": 90,
+          "sql_wall": 90.733,
+          "sql_cpu": 27.084,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "identity": {
+          "wall": 23.012,
+          "cpu": 21.25,
+          "calls": 2,
+          "sql_calls": 198,
+          "sql_wall": 10.985,
+          "sql_cpu": 10.997,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ap_transport": {
+          "wall": 410.006,
+          "cpu": 253.334,
+          "calls": 16,
+          "sql_calls": 144,
+          "sql_wall": 264.182,
+          "sql_cpu": 166.17,
+          "current_side_scopes": 0,
+          "historical_table_probes": 0
+        },
+        "ap_write": {
+          "wall": 19.869,
+          "cpu": 18.834,
+          "calls": 1,
+          "sql_calls": 296,
+          "sql_wall": 8.196,
+          "sql_cpu": 8.326,
+          "current_side_scopes": 16,
+          "historical_table_probes": 0
+        }
+      }
+    }
+  ],
+  "external_wal_writer_runs": [
+    {
+      "previous_read": false,
+      "held_to_deadline": false,
+      "switch_insert_ms": 747.198,
+      "switch_stage_cpu_ms": 40.04,
+      "committed_readable_during_hold": true,
+      "job_result": "SUCCESS"
+    },
+    {
+      "previous_read": false,
+      "held_to_deadline": true,
+      "switch_insert_ms": 10040.043,
+      "switch_stage_cpu_ms": 26.106,
+      "committed_readable_during_hold": true,
+      "job_result": "FAILED / TRACKSIDE_PERSISTENCE_FAILED / SQLITE_BUSY"
+    },
+    {
+      "previous_read": true,
+      "held_to_deadline": false,
+      "switch_insert_ms": 641.403,
+      "switch_stage_cpu_ms": 46.947,
+      "committed_readable_during_hold": true,
+      "job_result": "SUCCESS"
+    },
+    {
+      "previous_read": true,
+      "held_to_deadline": true,
+      "switch_insert_ms": 10026.055,
+      "switch_stage_cpu_ms": 40.046,
+      "committed_readable_during_hold": true,
+      "job_result": "FAILED / TRACKSIDE_PERSISTENCE_FAILED / SQLITE_BUSY"
+    }
+  ],
+  "regression": {
+    "e16_scenarios": 10,
+    "focused_python_existing": 96,
+    "renderer": 78,
+    "architecture_guards": "12/12",
+    "ruff": "PASS"
+  },
+  "time_limits": "single instrumented samples, wall vs thread CPU, concurrent stages overlap; no latency percentile or durable write throughput",
+  "differential": {
+    "identical_input_checkpoint_sha256": "2300715fe789aa557ba68f3364493786257073d138b88026fd5839028309993b",
+    "full_output_receipt_sha256": "58e5c409ab2505e7032be009ee9cf24961894270a11c0017f7a51dd59f1224b2",
+    "optical_current_scope_selects": {
+      "repeat-read": 8,
+      "reuse-in-transaction": 4
+    },
+    "complete_http_bodies": 18,
+    "complete_persisted_tables_per_snapshot": 6,
+    "snapshots": 6,
+    "uncompared_fields": []
+  },
+  "isolated_index_experiment": {
+    "enabled_in_product": false,
+    "synthetic_rows": 5005,
+    "matching_full_rows": 4,
+    "create_ms": 16.556,
+    "allocated_page_bytes_added": 139264,
+    "measurements": {
+      "original": {
+        "plan": [
+          [
+            4,
+            0,
+            0,
+            "SEARCH optical_current USING INDEX idx_optical_current_status (site_id=?)"
+          ],
+          [
+            47,
+            0,
+            0,
+            "USE TEMP B-TREE FOR ORDER BY"
+          ]
+        ],
+        "sampled_read_vm_100_calls": 3529300,
+        "read_ms_100_calls": 100.791,
+        "write_rollback_ms_5000_updates": 53.206
+      },
+      "index_only": {
+        "plan": [
+          [
+            4,
+            0,
+            0,
+            "SEARCH optical_current USING INDEX e16_experimental_optical_ap_uuid (site_id=?)"
+          ],
+          [
+            47,
+            0,
+            0,
+            "USE TEMP B-TREE FOR ORDER BY"
+          ]
+        ],
+        "sampled_read_vm_100_calls": 3529300,
+        "read_ms_100_calls": 68.658,
+        "write_rollback_ms_5000_updates": 35.398
+      },
+      "index_and_disjoint_union": {
+        "plan": [
+          [
+            1,
+            0,
+            0,
+            "MERGE (UNION ALL)"
+          ],
+          [
+            3,
+            1,
+            0,
+            "LEFT"
+          ],
+          [
+            7,
+            3,
+            0,
+            "SEARCH optical_current USING INDEX idx_optical_current_ap (site_id=? AND ap_identity=?)"
+          ],
+          [
+            48,
+            3,
+            0,
+            "USE TEMP B-TREE FOR ORDER BY"
+          ],
+          [
+            85,
+            1,
+            0,
+            "RIGHT"
+          ],
+          [
+            89,
+            85,
+            0,
+            "SEARCH optical_current USING INDEX e16_experimental_optical_ap_uuid (site_id=? AND ap_uuid=?)"
+          ],
+          [
+            132,
+            85,
+            0,
+            "USE TEMP B-TREE FOR ORDER BY"
+          ]
+        ],
+        "sampled_read_vm_100_calls": 32900,
+        "read_ms_100_calls": 4.282,
+        "write_rollback_ms_5000_updates": 35.093
+      }
+    }
+  }
+}
