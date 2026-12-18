@@ -111,6 +111,13 @@ FIT_AP_RESOURCE_OPTIONAL_COMMANDS = (
 FIT_AP_RESOURCE_V5_OPTIONAL_COMMANDS = ("display wlan ap-model",)
 FIT_AP_RESOURCE_COMMANDS = FIT_AP_RESOURCE_REQUIRED_COMMANDS
 
+# Comware can complete a read successfully while rejecting the command. Recognize
+# diagnostic lines, not arbitrary words in AP names, serials or group columns.
+_FIT_AP_INVENTORY_REJECTION = re.compile(
+    r"(?im)^[ \t]*(?:%[ \t]*(?:unrecognized command|incomplete command|ambiguous command|"
+    r"wrong parameter|too many parameters|permission denied|invalid input)\b|error:[ \t]+)"
+)
+
 AC_OVERVIEW_COMMANDS = (
     "display cpu-usage",
     "display memory",
@@ -637,11 +644,11 @@ def collect_h3c_fit_ap_resources(
                 resources[0]["ap_mac"] = resources[0].get("ap_mac") or target_resource.get("ap_mac")
         dynamic_summary_available = _can_update_dynamic_summary(command_results, summary)
         progress("正在写入数据库...")
-        resource_commands_ok = all(
-            result.success
-            for result in command_results
+        required_results = {
+            result.command: result.success for result in command_results
             if result.command in FIT_AP_RESOURCE_REQUIRED_COMMANDS
-        )
+        }
+        resource_commands_ok = all(required_results.get(cmd, False) for cmd in FIT_AP_RESOURCE_REQUIRED_COMMANDS)
         resource_snapshot_is_success_empty = _is_success_empty_fit_ap_snapshot(
             outputs, command_results, summary, resources
         )
@@ -847,6 +854,9 @@ def collect_h3c_fit_ap_resources(
             bbssid_error = "BBSSID command succeeded but no valid rows were parsed"
         status = "success" if (resources_persisted if deep_refresh else resource_snapshot_success) else "failed"
         error_message = _command_error_summary([result for result in command_results if result.command not in FIT_AP_RESOURCE_OPTIONAL_COMMANDS])
+        missing = [cmd for cmd in FIT_AP_RESOURCE_REQUIRED_COMMANDS if cmd not in required_results]
+        if missing:
+            error_message = "; ".join(filter(None, (error_message, "缺少必需命令回执：" + ", ".join(missing))))
         if deep_refresh and not resources_persisted and not error_message:
             error_message = "目标 FIT-AP 未从 AC 回显中解析到"
         fact_repository.update_collect_run_status(collect_run_uuid, status, error_message=error_message or None)
@@ -3240,6 +3250,10 @@ def _run_command(
         message = sanitize_sensitive_text(str(exc), device)
         return CommandResult(command=command, success=False, error_message=message)
     output_text = str(output or "")
+    if context == "ac_fit_ap_resource_collect" and command in FIT_AP_RESOURCE_REQUIRED_COMMANDS:
+        rejection = _FIT_AP_INVENTORY_REJECTION.search(output_text)
+        if rejection:
+            return CommandResult(command=command, success=False, output=output_text, error_message="设备拒绝执行必需的资源命令")
     if (detect_cli_failures or command in {"display wlan ap-group", "display wlan ap-model"}) and _contains_cli_failure(output_text):
         return CommandResult(command=command, success=False, output=output_text, error_message=_cli_failure_summary(output_text))
     return CommandResult(command=command, success=True, output=output_text)
