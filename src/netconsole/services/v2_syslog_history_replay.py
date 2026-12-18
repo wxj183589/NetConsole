@@ -31,6 +31,10 @@ _PARSER_VERSION = "v1"
 _PARSER_LIMIT = 2048  # Product parser's source byte limit. This version refuses silent truncation.
 _PRI = re.compile(rb"^<([0-9]{1,3})>")
 _LOG = logging.getLogger(__name__)
+_EVENT_FIELDS = frozenset((
+    "format", "message", "priority", "facility", "severity", "reported_hostname", "reported_app_name",
+    "reported_time_text", "source_time", "source_timezone", "excluded_terminal_bytes",
+))
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +127,14 @@ def _payload_fields(payload: bytes) -> dict:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class PublishedSyslogEvent:
+    observation: ObservationKey
+    scope: SyslogCaptureScope
+    host_received_ns: int
+    fact: dict[str, str | int | None]
+
+
 class SyslogHistoryReplay:
     """One verified C06 observation; owns neither a listener nor a current-status projector."""
 
@@ -137,9 +149,10 @@ class SyslogHistoryReplay:
     def scope(self) -> tuple[str, str]:
         return self._pin.scope.site_alias, self._pin.observation.stream.site_id
 
-    def _read(self) -> tuple[VerifiedReplay, ObservationEnvelope]:
+    def _read(self, *, inspect_only: bool = False) -> tuple[VerifiedReplay, ObservationEnvelope]:
         p = self._pin
-        verified = self._sink.replay(p.observation)
+        verified = (self._sink.inspect_receipt(p.observation, max_bytes=p.expected_length)
+                    if inspect_only else self._sink.replay(p.observation))
         item = verified.received
         raw = RawObject(p.observation.stream.site_id, p.expected_sha256, p.expected_length)
         if (
@@ -158,6 +171,44 @@ class SyslogHistoryReplay:
         ))
         return verified, ObservationEnvelope(item.key, raw, item.capture.format, PROFILE, item.capture.role, metadata)
 
+    def _provenance(self, envelope: ObservationEnvelope) -> dict[str, str | int]:
+        return dict(
+            raw_sha256=envelope.raw.sha256, raw_byte_length=envelope.raw.byte_length,
+            catalog_metadata_sha256=envelope.metadata_sha256, transport=self._pin.scope.transport,
+            host_received_ns=str(self._pin.host_received_ns),
+        )
+
+    def _find_verified_fact(self, provenance: dict[str, str | int]) -> dict | None:
+        key = self._pin.observation
+        fact = self._shadow.find_fact(key, FactKind.SYSLOG_EVENT, key.stream.source_id, PARSER)
+        if fact is None:
+            return None
+        if type(fact) is not dict:
+            raise ValueError("invalid Syslog History record")
+        fact = dict(fact)
+        projection_hash = fact.pop("projection_sha256", None)
+        if (fact.keys() != (_EVENT_FIELDS | provenance.keys())
+                or any(fact.get(key) != value for key, value in provenance.items())
+                or projection_hash != immutable_metadata_digest(fact)):
+            raise ValueError("published Syslog event conflicts with the trusted pin")
+        return dict(fact, projection_sha256=projection_hash)
+
+    def read_published(self) -> PublishedSyslogEvent:
+        """Read exactly one pinned, already materialized event; no parsing or repair."""
+        _, envelope = self._read(inspect_only=True)
+        raw = envelope.raw
+        if self._shadow.locate(envelope.key) != (
+            raw.sha256, raw.byte_length, envelope.capture_format.value,
+            envelope.source_profile, envelope.role.value, envelope.metadata_sha256,
+        ):
+            raise ValueError("Syslog History has no matching Catalog evidence")
+        result = self._find_verified_fact(self._provenance(envelope))
+        if (result is None or type(result.get("message")) is not str
+                or result.get("format") not in ("rfc5424", "rfc3164", "unstructured")
+                or not all(key in result and result[key] is None for key in ("source_time", "source_timezone"))):
+            raise ValueError("no verified Syslog History publication")
+        return PublishedSyslogEvent(envelope.key, self._pin.scope, self._pin.host_received_ns, result)
+
     def failure_receipts(self) -> dict[str, str]:
         return self._shadow.parser_failure_receipts(self._pin.observation, parser=_PARSER_ID, version=_PARSER_VERSION)
 
@@ -173,11 +224,7 @@ class SyslogHistoryReplay:
         self._shadow.record(envelope)
         p = self._pin
         subject = p.observation.stream.source_id
-        provenance = dict(
-            raw_sha256=envelope.raw.sha256, raw_byte_length=envelope.raw.byte_length,
-            catalog_metadata_sha256=envelope.metadata_sha256, transport=p.scope.transport,
-            host_received_ns=str(p.host_received_ns),
-        )
+        provenance = self._provenance(envelope)
         evidence_hash = immutable_metadata_digest(provenance)
         if any(value != evidence_hash for value in self.failure_receipts().values()):
             raise ValueError("published Syslog failure receipt conflicts with the trusted pin")
@@ -188,17 +235,8 @@ class SyslogHistoryReplay:
                 raise ValueError("Syslog evidence changed")
             return current.received
 
-        def completed(ticket: Ticket) -> bool:
-            prior = self._shadow.find_fact(ticket.observation, FactKind.SYSLOG_EVENT, subject, PARSER)
-            if prior is None:
-                return False
-            projection_hash = prior.pop("projection_sha256", None)
-            if (
-                any(prior.get(key) != value for key, value in provenance.items())
-                or projection_hash != immutable_metadata_digest(prior)
-            ):
-                raise ValueError("published Syslog event conflicts with the trusted pin")
-            return True
+        def completed(_ticket: Ticket) -> bool:
+            return self._find_verified_fact(provenance) is not None
 
         def parse(item: Received) -> dict:
             return _payload_fields(item.capture.payload)

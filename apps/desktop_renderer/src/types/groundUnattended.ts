@@ -251,6 +251,7 @@ export interface GroundHistoryPage {
   total_exact?: boolean
 }
 export interface GroundHistoryFilters {
+  projection?: 'legacy' | 'v2_syslog'; expected_site_id?: string
   sort_order?: 'asc' | 'desc'
   data_type?: string; run_id?: string; train_id?: string; mr_id?: string; mr_role?: string
   event_type?: string; start_at?: string; end_at?: string; cursor?: string

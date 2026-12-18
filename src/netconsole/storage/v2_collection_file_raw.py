@@ -183,9 +183,23 @@ class FileReceiptSink:
             _fsync(self.stream_root)
             return verified
 
+    def inspect_receipt(self, key: ObservationKey, *, max_bytes: int) -> VerifiedReplay:
+        """Inspect an immutable published pair without opening a write-capable lock."""
+        if type(max_bytes) is not int or not 0 <= max_bytes <= _MAX_RESPONSE:
+            raise ValueError("explicit read bound required")
+        self._guard()
+        _directory(self.root)
+        _directory(self.stream_root)
+        # Atomic publication writes the raw object first and then its receipt.
+        # An incomplete pair is unavailable, not something a read can repair.
+        return self._read_published_pair(key, max_bytes)[0]
+
     def _replay_locked(
         self, key: ObservationKey, max_bytes: int = _MAX_RESPONSE,
     ) -> tuple[VerifiedReplay, bytes]:
+        return self._read_published_pair(key, max_bytes)
+
+    def _read_published_pair(self, key: ObservationKey, max_bytes: int) -> tuple[VerifiedReplay, bytes]:
         data_path, receipt_path = self._locations(key)
         data = _read(data_path, max_bytes)
         raw = RawObject.from_bytes(self.stream.site_id, data)

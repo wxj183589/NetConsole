@@ -150,6 +150,8 @@ from netconsole.services.ground_unattended.quick_ping import (
     QuickPingTarget,
 )
 from netconsole.services.ground_unattended.history_query import GroundHistoryQueryError, GroundHistoryQueryService
+from netconsole.services.ground_unattended.history_v2_syslog import query_pinned_syslog
+from netconsole.services.v2_syslog_history_replay import PublishedSyslogEvent
 from netconsole.services.ground_unattended.syslog_runtime import (
     WmeshRealtimeParser,
 )
@@ -248,6 +250,7 @@ class GroundV2ModePorts:
     stop: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
     resources: Callable[[str], GroundModeResourceDTO] | None = None
     isolated_standard: Callable[[str], GroundActionResponseDTO] | None = None
+    syslog_history: Callable[[], PublishedSyslogEvent] | None = None
 
 
 class GroundUnattendedApplicationService:
@@ -488,6 +491,24 @@ class GroundUnattendedApplicationService:
         except GroundHistoryQueryError as exc:
             raise GroundUnattendedError(exc.code, exc.message, status_code=exc.status_code) from exc
         return GroundHistoryPageDTO.model_validate(result)
+
+    def history_v2_syslog(self, site_id: str, *, expected_site_id: str, **query) -> GroundHistoryPageDTO:
+        self._require_site(site_id)
+        if not expected_site_id:
+            raise GroundUnattendedError(
+                "GROUND_EXPECTED_SITE_REQUIRED", "V2 历史预览必须明确目标局点", status_code=422,
+            )
+        if expected_site_id != site_id:
+            raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，请重新加载", status_code=409)
+        read = self.v2_mode_ports.syslog_history
+        if not self._isolated_modes_enabled() or not callable(read):
+            raise GroundUnattendedError(
+                "GROUND_V2_HISTORY_UNAVAILABLE", "当前局点未登记 V2 Syslog 历史，不会退回旧索引", status_code=409,
+            )
+        try:
+            return query_pinned_syslog(read, site_id, **query)
+        except GroundHistoryQueryError as exc:
+            raise GroundUnattendedError(exc.code, exc.message, status_code=exc.status_code) from exc
 
     def close(self) -> None:
         """Stop site-scoped diagnostic workers owned by this application service."""

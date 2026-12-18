@@ -160,6 +160,7 @@ class GroundV2Wiring:
             stop=self.runs.stop if self.runs is not None else None,
             resources=self._resources if self.resource_probe is not None else None,
             isolated_standard=self._standard if callable(self.standard) else None,
+            syslog_history=self.syslog_replay.read_published if self.syslog_replay is not None else None,
         )
 
     def close(self) -> None:

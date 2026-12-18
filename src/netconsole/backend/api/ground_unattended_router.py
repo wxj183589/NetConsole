@@ -496,13 +496,26 @@ def history(
     page_size: int = Query(default=100, ge=1, le=500),
     cursor: str = Query(default="", max_length=4096),
     include_total: bool = True,
+    projection: Literal["legacy", "v2_syslog"] = "legacy",
+    expected_site_id: str = Query(default="", max_length=255),
 ) -> GroundHistoryPageDTO:
-    return _call(lambda: _service(request).history(
-        _site_id(request), data_type=data_type, run_id=run_id, train_id=train_id, mr_id=mr_id,
+    query = dict(
+        data_type=data_type, run_id=run_id, train_id=train_id, mr_id=mr_id,
         mr_role=mr_role, event_type=event_type, start_at=start_at, end_at=end_at,
         page=page, page_size=page_size, sort_order=sort_order, cursor=cursor,
         include_total=include_total,
-    ))
+    )
+    if len(request.query_params.getlist("projection")) > 1:
+        raise HTTPException(status_code=422, detail="只能选择一种历史来源")
+    if projection == "v2_syslog":
+        known = set(query) | {"projection", "expected_site_id"}
+        names = [key for key, _ in request.query_params.multi_items()]
+        if len(names) != len(set(names)) or set(names) - known:
+            raise HTTPException(status_code=422, detail="V2 Syslog 历史不接受重复或未登记筛选")
+        return _call(lambda: _service(request).history_v2_syslog(
+            _site_id(request), expected_site_id=expected_site_id, **query,
+        ))
+    return _call(lambda: _service(request).history(_site_id(request), **query))
 
 
 @router.get("/history-v2/archive")

@@ -241,3 +241,150 @@ def test_profile_runs_through_real_ground_product_offline_action(capture, monkey
     assert event["message"] == "api fixture event"
     assert event["source_time"] is None and "device_id" not in event
     assert shadow.rebuild_current() == 0
+
+
+def test_d04_existing_history_http_reads_only_materialized_syslog_with_exact_times(capture, monkeypatch):
+    import json
+    from datetime import UTC, datetime
+
+    from fastapi.testclient import TestClient
+
+    from netconsole.application.rail_transit.v2_ground_wiring import GroundV2Wiring
+    from netconsole.backend.api.main import create_app
+    from netconsole.core.paths import PathResolver
+    from netconsole.core.runtime_mode import RuntimeMode
+    from netconsole.core.site_identity import DEFAULT_SITE
+    from netconsole.core.v2_collection_engine import CollectionEngine
+    from netconsole.services import v2_syslog_history_replay as replay_module
+    from netconsole.services.ground_unattended.history_query import GroundHistoryQueryService
+
+    payload = b"<34>1 2026-02-11T05:42:31.125-03:00 claimed-host daemon 111 ID47 - d04 synthetic event\r\n\x00"
+    sink, shadow, pin = capture(payload, site_alias=DEFAULT_SITE)
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    monkeypatch.setenv("NETCONSOLE_V2_REPOSITORY_ROOT", str(shadow.root))
+    monkeypatch.setenv("NETCONSOLE_V2_SITE_UUID", shadow.site)
+    for name in ("NETCONSOLE_ACTIVE_SITE_ID", "NETCONSOLE_SITE_DATA_MODE", "NETCONSOLE_V2_REPOSITORY_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("History GET must not replay, parse, write, or fall back to legacy on a V2 request")
+
+    wiring = GroundV2Wiring(
+        DEFAULT_SITE, shadow.site, CollectionEngine(),
+        syslog_replay=SyslogHistoryReplay(sink, shadow, pin), capture=forbidden,
+    )
+    app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=shadow.root.parent / "active"),
+                     ground_v2_wiring=wiring)
+    base = "/api/rail-transit/ground-unattended"
+    query = {"projection": "v2_syslog", "data_type": "syslog_parsed", "expected_site_id": DEFAULT_SITE}
+
+    with TestClient(app) as client:
+        def get(**params):
+            return client.get(base + "/history", params={**query, **params})
+
+        baseline = client.get(base + "/history", params={"data_type": "syslog_parsed"}).json()
+        assert baseline["items"] == []
+        assert get().status_code == 409  # Raw exists; no projection yet.
+        response = client.post(base + "/start", json={"mode": "OFFLINE_REPLAY", "expected_site_id": DEFAULT_SITE})
+        assert response.status_code == 202 and response.json()["progress"]["projected"] == 1, response.text
+
+        raw_path = sink.stream_root / "1.raw"
+        sidecar = sink.stream_root / "1.json"
+        files = [raw_path, sidecar, *shadow.root.glob("*.sqlite")]
+        before = {p: sha256(p.read_bytes()).hexdigest() for p in files}
+
+        with monkeypatch.context() as no_mutation:
+            for cls, name in (
+                (SyslogHistoryReplay, "run"), (FileReceiptSink, "commit"), (FileReceiptSink, "replay"),
+                (FileReceiptSink, "_validated"), (Shadow, "record"), (Shadow, "fact"),
+                (Shadow, "record_parser_failure"), (replay_module, "_payload_fields"),
+                (GroundHistoryQueryService, "query"),
+            ):
+                no_mutation.setattr(cls, name, forbidden)
+
+            expected_ts = datetime.fromtimestamp(RECEIVED_NS // 10**9, UTC).strftime("%Y-%m-%dT%H:%M:%S")
+            expected_ts += ".000000042Z"
+            reply = get()
+            assert reply.status_code == 200, reply.text
+            page = reply.json()
+            assert page["total_exact"] and page["total"] == 1 and not page["has_more"] and not page["next_cursor"]
+            [item] = page["items"]
+            assert item["ts"] == expected_ts and item["status"] == "OBSERVED" and item["event_type"] == "SYSLOG_MESSAGE"
+            assert item["run_id"] == pin.scope.run_id and item["summary"] == "d04 synthetic event"
+            assert item["mr_id"] == item["train_id"] == item["mr_role"] == ""
+            detail = item["details"]
+            assert detail["site_uuid"] == SITE and detail["source_id"] == pin.observation.stream.source_id
+            assert detail["raw_sha256"] == sha256(payload).hexdigest() and detail["raw_byte_length"] == len(payload)
+            assert detail["capture_format"] == "syslog_application_bytes"
+            assert detail["transport"] == "TCP" and detail["peer_receive_sequence"] == 1
+            assert detail["capture_receive_time"] == WHEN and detail["host_received_ns"] == str(RECEIVED_NS)
+            assert detail["reported_time_text"] == "2026-02-11T05:42:31.125-03:00"
+            assert detail["reported_hostname"] == "claimed-host" and detail["reported_app_name"] == "daemon"
+            assert (detail["priority"], detail["facility"], detail["severity"]) == (34, 4, 2)
+            assert detail["source_time"] is detail["source_timezone"] is detail["device_id"] is None
+            assert detail["device_state"] == "UNKNOWN" and detail["gap_state"] == "UNASSESSED"
+
+            assert get(start_at=expected_ts, end_at=expected_ts).json()["total"] == 1
+            assert get(start_at=expected_ts.replace("042Z", "043Z")).json()["items"] == []
+            assert get(end_at=expected_ts.replace("042Z", "041Z")).json()["items"] == []
+            assert get(end_at=expected_ts.replace("Z", "+00:00")).json()["total"] == 1
+            assert get(page=2).json()["items"] == [] and get(page=2).json()["total"] == 1
+            assert get(include_total="false").json()["total_exact"] is False
+
+            for bad in (
+                {"data_type": "timeline"}, {"mr_id": "claimed-host"}, {"event_type": "OFFLINE"},
+                {"start_at": expected_ts[:-1]}, {"start_at": expected_ts.replace("Z", "-00:00")},
+                {"start_at": expected_ts, "end_at": expected_ts.replace("042Z", "041Z")},
+                {"cursor": "old-cursor"}, {"expected_site_id": ""}, {"source": "/tmp/not-a-source"},
+            ):
+                assert get(**bad).status_code == 422
+            assert client.get(base + "/history", params=list(query.items()) + [("projection", "legacy")]).status_code == 422
+            assert get(projection="unknown").status_code == 422
+            assert get(expected_site_id="another-site").status_code == 409
+            assert get(run_id="another-run").status_code == 409
+            assert {p: sha256(p.read_bytes()).hexdigest() for p in files} == before
+
+            for path in (raw_path, sidecar):
+                original = path.read_bytes()
+                path.unlink()
+                assert get().status_code == 409
+                # A missing half was not recreated and never counted as a gap.
+                assert not path.exists()
+                path.write_bytes(original)
+            expected_meta = sidecar.read_bytes()
+            replacement = b"X" + payload[1:]
+            raw_path.write_bytes(replacement)
+            assert get().status_code == 409
+            changed = json.loads(expected_meta)
+            changed["raw"]["sha256"] = sha256(replacement).hexdigest()
+            sidecar.write_bytes(json.dumps(changed, sort_keys=True, separators=(",", ":")).encode())
+            assert get().status_code == 409  # Self-consistent replacement cannot match the independent sender SHA.
+            raw_path.write_bytes(payload)
+            sidecar.write_bytes(expected_meta)
+            alternate = raw_path.with_suffix(".alternate")
+            alternate.write_bytes(payload)
+            raw_path.unlink()
+            raw_path.symlink_to(alternate)
+            assert get().status_code == 409 and raw_path.is_symlink()
+            raw_path.unlink()
+            raw_path.write_bytes(payload)
+            alternate.unlink()
+            mutated = json.loads(expected_meta)
+            mutated["host_received_ns"] += 1
+            sidecar.write_bytes(json.dumps(mutated, sort_keys=True, separators=(",", ":")).encode())
+            assert get().status_code == 409
+            sidecar.write_bytes(expected_meta)
+            with monkeypatch.context() as corrupt:
+                real_find = Shadow.find_fact
+
+                def changed_fact(*args, **kwargs):
+                    return {**real_find(*args, **kwargs), "message": "unverified replacement"}
+
+                corrupt.setattr(Shadow, "find_fact", changed_fact)
+                assert get().status_code == 409
+            assert get().status_code == 200
+
+        # Removing the explicit opt-in does not require a migration or side effect.
+        assert client.get(base + "/history", params={"data_type": "syslog_parsed"}).json() == baseline
+        monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
+        assert get().status_code == 409
