@@ -1,0 +1,204 @@
+{
+  "same_business_result": true,
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "cpu_count": 9,
+  "rounds_per_phase": 128,
+  "batch_size": 128,
+  "results": {
+    "DELETE": {
+      "journal_mode": "DELETE",
+      "synchronous": "FULL",
+      "sqlite": "3.46.1",
+      "committed_rows": 32768,
+      "rows_sha256": "65b25490de675be86d7ee5df56f0b78ec935fa0f85f39b245ffa6d2cef60d19f",
+      "observed_family_high_water_bytes": {
+        "b13-journal.sqlite": 2543616,
+        "b13-journal.sqlite-journal": 12824,
+        "b13-journal.sqlite-wal": 0,
+        "b13-journal.sqlite-shm": 0
+      },
+      "closed_family_bytes": {
+        "b13-journal.sqlite": 2543616,
+        "b13-journal.sqlite-journal": 0,
+        "b13-journal.sqlite-wal": 0,
+        "b13-journal.sqlite-shm": 0
+      },
+      "write_phase_wall_ms": 3200.2727,
+      "write_phase_process_cpu_ms": 410.1031,
+      "worker_process_peak_rss_kib_excludes_recovery_child": 21736,
+      "reader_hold_ms": 12,
+      "wal_auto_checkpoint_pages": null,
+      "checkpoint": null,
+      "competing_write_begin": {
+        "sqlite_busy_count": 12,
+        "configured_timeout_ms": 20,
+        "wait_ms": {
+          "n": 12,
+          "p50": 20.4913,
+          "p95": null,
+          "p99": null
+        }
+      },
+      "hard_exit": {
+        "exit_code": 77,
+        "kept_committed_rows": 128,
+        "discarded_uncommitted_rows": 128,
+        "verified_rows_sha256": "1463ec9ba4f9f2ba57ff61227c4333aaf66706bbb1580ff81818f11b2b85a729",
+        "family_bytes_after_exit_before_recovery": {
+          "b13-journal.sqlite": 2555904,
+          "b13-journal.sqlite-journal": 13824,
+          "b13-journal.sqlite-wal": 0,
+          "b13-journal.sqlite-shm": 0
+        },
+        "reopen_full_verify_ms": 191.7472
+      },
+      "write_phases": {
+        "idle": {
+          "begin_ms": {
+            "n": 128,
+            "p50": 0.0106,
+            "p95": 0.0224,
+            "p99": 0.0302
+          },
+          "commit_ms_includes_wait_and_sync": {
+            "n": 128,
+            "p50": 1.6151,
+            "p95": 2.3841,
+            "p99": 3.0307
+          },
+          "batch_ms": {
+            "n": 128,
+            "p50": 1.9232,
+            "p95": 2.6329,
+            "p99": 3.35
+          }
+        },
+        "overlap": {
+          "begin_ms": {
+            "n": 128,
+            "p50": 0.0147,
+            "p95": 0.0233,
+            "p99": 0.0407
+          },
+          "commit_ms_includes_wait_and_sync": {
+            "n": 128,
+            "p50": 20.5309,
+            "p95": 22.2517,
+            "p99": 23.6931
+          },
+          "batch_ms": {
+            "n": 128,
+            "p50": 20.8434,
+            "p95": 22.6103,
+            "p99": 24.1223
+          }
+        }
+      }
+    },
+    "WAL": {
+      "journal_mode": "WAL",
+      "synchronous": "FULL",
+      "sqlite": "3.46.1",
+      "committed_rows": 32768,
+      "rows_sha256": "65b25490de675be86d7ee5df56f0b78ec935fa0f85f39b245ffa6d2cef60d19f",
+      "observed_family_high_water_bytes": {
+        "b13-journal.sqlite": 4096,
+        "b13-journal.sqlite-journal": 0,
+        "b13-journal.sqlite-wal": 5693872,
+        "b13-journal.sqlite-shm": 32768
+      },
+      "closed_family_bytes": {
+        "b13-journal.sqlite": 2543616,
+        "b13-journal.sqlite-journal": 0,
+        "b13-journal.sqlite-wal": 0,
+        "b13-journal.sqlite-shm": 0
+      },
+      "write_phase_wall_ms": 2136.8172,
+      "write_phase_process_cpu_ms": 443.387,
+      "worker_process_peak_rss_kib_excludes_recovery_child": 21896,
+      "reader_hold_ms": 12,
+      "wal_auto_checkpoint_pages": 0,
+      "checkpoint": {
+        "while_reader_busy_log_ckpt": [
+          1,
+          1382,
+          1382
+        ],
+        "while_reader_ms": 24.6157,
+        "after_release_busy_log_ckpt": [
+          0,
+          0,
+          0
+        ],
+        "after_release_ms": 0.646,
+        "before_wal_bytes": 5693872,
+        "after_wal_bytes": 0
+      },
+      "competing_write_begin": {
+        "sqlite_busy_count": 12,
+        "configured_timeout_ms": 20,
+        "wait_ms": {
+          "n": 12,
+          "p50": 20.4791,
+          "p95": null,
+          "p99": null
+        }
+      },
+      "hard_exit": {
+        "exit_code": 77,
+        "kept_committed_rows": 128,
+        "discarded_uncommitted_rows": 128,
+        "verified_rows_sha256": "1463ec9ba4f9f2ba57ff61227c4333aaf66706bbb1580ff81818f11b2b85a729",
+        "family_bytes_after_exit_before_recovery": {
+          "b13-journal.sqlite": 2543616,
+          "b13-journal.sqlite-journal": 0,
+          "b13-journal.sqlite-wal": 28872,
+          "b13-journal.sqlite-shm": 32768
+        },
+        "reopen_full_verify_ms": 165.1801
+      },
+      "write_phases": {
+        "idle": {
+          "begin_ms": {
+            "n": 128,
+            "p50": 0.0104,
+            "p95": 0.0389,
+            "p99": 0.0733
+          },
+          "commit_ms_includes_wait_and_sync": {
+            "n": 128,
+            "p50": 0.9478,
+            "p95": 2.0647,
+            "p99": 3.2407
+          },
+          "batch_ms": {
+            "n": 128,
+            "p50": 1.2548,
+            "p95": 2.8676,
+            "p99": 4.1184
+          }
+        },
+        "overlap": {
+          "begin_ms": {
+            "n": 128,
+            "p50": 0.011,
+            "p95": 0.0403,
+            "p99": 0.129
+          },
+          "commit_ms_includes_wait_and_sync": {
+            "n": 128,
+            "p50": 0.9402,
+            "p95": 1.908,
+            "p99": 2.946
+          },
+          "batch_ms": {
+            "n": 128,
+            "p50": 1.232,
+            "p95": 2.4861,
+            "p99": 3.3128
+          }
+        }
+      }
+    }
+  }
+}
