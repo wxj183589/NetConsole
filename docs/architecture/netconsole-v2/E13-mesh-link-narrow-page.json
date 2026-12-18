@@ -1,0 +1,734 @@
+{
+  "base_sha": "ed07be4534003c9da013dd9b7bc9dea4aed1b660",
+  "synthetic_links_initial": 32000,
+  "policy": "Do not use key preflight for total <= max(1000, 4 * page_size), or other non-table modes; weak row keys fall back. No added transaction or cache.",
+  "digest_contract": "Full HTTP status and JSON with link-query diagnostic clock and UUID instrumented, excludes no JSON field.",
+  "trace_note": "Progress counts sampled once per 1000 VM instructions, not scan or disk IO. key_preflight tracks three external SQL checks plus SQLite logs nested pragma calls in other/statements.",
+  "baseline": {
+    "cases": {
+      "after_late_append": {
+        "cpu_ms": 185.975,
+        "digest": "34695cae3c3c87d6b8a481da616b828219f0c53878454ff0b285b55ba42f27e4",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/rows": 17,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 7739,
+          "pragma/statements": 2
+        },
+        "wall_ms": 186.272
+      },
+      "both_pages": {
+        "cpu_ms": 152.043,
+        "digest": "6d049dc98c9bfae68b219c159926a70fa12661e4af838e2d2e8ddbb3a637e42c",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/rows": 34,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 7741,
+          "pragma/statements": 2
+        },
+        "wall_ms": 153.179
+      },
+      "default": {
+        "cpu_ms": 962.811,
+        "digest": "577e5f62410d2647811928681509bf46a36a4c3c17db55472af86de944df8745",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/rows": 100,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 7751,
+          "pragma/statements": 2
+        },
+        "wall_ms": 961.401
+      },
+      "duplicate_time": {
+        "cpu_ms": 19.014,
+        "digest": "2d0e0c00c3bdbc28f6b29d65fcc97d6df0b8c1fae2683c66e607c45d962c467a",
+        "trace": {
+          "count/statements": 1,
+          "other/statements": 2,
+          "page/rows": 4,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 1,
+          "pragma/statements": 2
+        },
+        "wall_ms": 19.031
+      },
+      "filtered_event": {
+        "cpu_ms": 185.07,
+        "digest": "d9d9cee646baceac32b07e9a3f7ef36ae194d2a9c2ddb1477a5a4eab8c14913c",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 10181,
+          "other/statements": 2,
+          "page/rows": 12,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 10255,
+          "pragma/statements": 2
+        },
+        "wall_ms": 184.735
+      },
+      "first": {
+        "cpu_ms": 149.44,
+        "digest": "c783860ed5614eef27e0a8943ca12fc5cb4298e7cfd240b90b6a9077d4cbf523",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/rows": 17,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 7738,
+          "pragma/statements": 2
+        },
+        "wall_ms": 153.429
+      },
+      "last": {
+        "cpu_ms": 198.72,
+        "digest": "28e16ecd1d14c6558ac2a3a9b80664f86b8f989fa95f3217442a3a016eff41d5",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/rows": 17,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 10331,
+          "pragma/statements": 2
+        },
+        "wall_ms": 200.818
+      },
+      "legacy_nonunique_source": {
+        "cpu_ms": 317.204,
+        "digest": "f2cf9b0b9fe9a859319ab1ae1804162d8ba341f7de65b030dfe380d97deaf593",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/rows": 4,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 14920,
+          "pragma/statements": 2
+        },
+        "wall_ms": 316.993
+      },
+      "metric_unchanged": {
+        "cpu_ms": 23.998,
+        "digest": "8db3acbb50ce83f0418fd21e0cc341111fac08460dfd32fca1230d84b48f263c",
+        "trace": {
+          "/vm_ticks_1000": 47,
+          "other/statements": 2,
+          "page/rows": 115,
+          "pragma/statements": 1
+        },
+        "wall_ms": 24.022
+      },
+      "mixed_page": {
+        "cpu_ms": 159.532,
+        "digest": "18a4277506623cc7a348bc54a64c9d96617d53457957eeb9f509aad24db8a2dd",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/rows": 100,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 7777,
+          "pragma/statements": 2
+        },
+        "wall_ms": 159.83
+      },
+      "mixed_timestamp_text": {
+        "cpu_ms": 24.215,
+        "digest": "cc2259566247031a97124a68313d459d5fd8fca71f55b62dee466174d18b684d",
+        "trace": {
+          "count/statements": 1,
+          "other/statements": 2,
+          "page/rows": 7,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 3,
+          "pragma/statements": 2
+        },
+        "wall_ms": 24.248
+      },
+      "narrow": {
+        "cpu_ms": 17.111,
+        "digest": "082100af3d965cf87f0ff9bff8276ed673452a24089dbc910361e7482398af8b",
+        "trace": {
+          "count/statements": 1,
+          "other/statements": 2,
+          "page/rows": 7,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 7,
+          "pragma/statements": 2
+        },
+        "wall_ms": 17.125
+      },
+      "nearest_unchanged": {
+        "cpu_ms": 18.382,
+        "digest": "2883c93eb49d68796ce2983f57d6b45e06fcb6fc596261d0af0b69cb6947cdd2",
+        "trace": {
+          "other/statements": 6,
+          "page/rows": 1,
+          "page/statements": 1,
+          "pragma/statements": 2
+        },
+        "wall_ms": 18.398
+      },
+      "no_match": {
+        "cpu_ms": 48.099,
+        "digest": "cc2ed214a2a62ef3c3f2abb816d7ef11c147816da4ba709d33fbcdb382804bac",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 536,
+          "other/statements": 2,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 536,
+          "pragma/statements": 2
+        },
+        "wall_ms": 51.941
+      },
+      "over_tail": {
+        "cpu_ms": 248.13,
+        "digest": "2709e050be202b9c2b87b93c14c5059ab8d5aa052ce705db0e8d588e1009cb80",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 10331,
+          "pragma/statements": 2
+        },
+        "wall_ms": 247.256
+      },
+      "page_covers_window": {
+        "cpu_ms": 107.078,
+        "digest": "c81a6bd174256aefd0c06aa102fd6930db89e3b3117d1648438b08df43fd4e68",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 10,
+          "other/statements": 2,
+          "page/rows": 1000,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 506,
+          "pragma/statements": 2
+        },
+        "wall_ms": 107.811
+      },
+      "peer_desc": {
+        "cpu_ms": 212.67,
+        "digest": "2841120ce7790538132b3edd3b310fd926d9ff4e69d17a8929a40476a99e7f8f",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/rows": 31,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 7760,
+          "pragma/statements": 2
+        },
+        "wall_ms": 212.131
+      },
+      "raw_context_unchanged": {
+        "cpu_ms": 19.727,
+        "digest": "7b2deb5db85a446b430be0009a423bb85bbd8370780f05ec45311c595fb2fae5",
+        "trace": {
+          "other/statements": 2,
+          "page/rows": 10,
+          "pragma/statements": 1
+        },
+        "wall_ms": 23.387
+      },
+      "repeat_1": {
+        "cpu_ms": 174.441,
+        "digest": "89041e2271011de07186284f0441ef98ec8b8d37a6255b5c9ed4dc22e6586d9a",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/rows": 50,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 7809,
+          "pragma/statements": 2
+        },
+        "wall_ms": 174.015
+      },
+      "repeat_2": {
+        "cpu_ms": 196.251,
+        "digest": "89041e2271011de07186284f0441ef98ec8b8d37a6255b5c9ed4dc22e6586d9a",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/rows": 50,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 7809,
+          "pragma/statements": 2
+        },
+        "wall_ms": 196.266
+      },
+      "repeat_3": {
+        "cpu_ms": 162.361,
+        "digest": "89041e2271011de07186284f0441ef98ec8b8d37a6255b5c9ed4dc22e6586d9a",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/rows": 50,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 7809,
+          "pragma/statements": 2
+        },
+        "wall_ms": 161.695
+      },
+      "roles": {
+        "cpu_ms": 100.822,
+        "digest": "c17f4ebab57bc4291aaf2453fd5aef134aacf502c619ff1c0eac7ba35ddcc1e4",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 382,
+          "other/statements": 2,
+          "page/rows": 100,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 4096,
+          "pragma/statements": 2
+        },
+        "wall_ms": 100.805
+      },
+      "rssi_asc": {
+        "cpu_ms": 193.754,
+        "digest": "bbef7f294e92e730c5e39287cd5326bedcc18353df88c94691fcfe2b538edfa2",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/rows": 17,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 7744,
+          "pragma/statements": 2
+        },
+        "wall_ms": 193.785
+      },
+      "rssi_desc": {
+        "cpu_ms": 165.665,
+        "digest": "5d2fdc2ab718bab093d468647780baf903c17416165b971b8a8b760d380eab1a",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/rows": 17,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 7750,
+          "pragma/statements": 2
+        },
+        "wall_ms": 165.744
+      },
+      "second": {
+        "cpu_ms": 153.538,
+        "digest": "4edeb450f6ebd1b7f3c38a1f6955922406d94f051328698774e81b876ddf8ad2",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "other/statements": 2,
+          "page/rows": 17,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 7740,
+          "pragma/statements": 2
+        },
+        "wall_ms": 153.199
+      }
+    },
+    "input_sha256": [
+      "65e0cb2142881b7413c7a6ba18d3fd77fd48df95dff5f5ff75bd141ae364a0bb",
+      "ba1792f0a0f57b32d384f29d3acc15261ac217afb2b80abda5bf7a7e4ce9891e",
+      "e8466bc324bfae413ee36d8f616dc4578ccf2c4d9708aab6b05d44d88c2cf412"
+    ]
+  },
+  "narrow_page": {
+    "cases": {
+      "after_late_append": {
+        "cpu_ms": 73.801,
+        "digest": "34695cae3c3c87d6b8a481da616b828219f0c53878454ff0b285b55ba42f27e4",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/rows": 17,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 2207,
+          "pragma/statements": 2
+        },
+        "wall_ms": 73.925
+      },
+      "both_pages": {
+        "cpu_ms": 74.233,
+        "digest": "6d049dc98c9bfae68b219c159926a70fa12661e4af838e2d2e8ddbb3a637e42c",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/rows": 34,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 2210,
+          "pragma/statements": 2
+        },
+        "wall_ms": 74.235
+      },
+      "default": {
+        "cpu_ms": 856.596,
+        "digest": "577e5f62410d2647811928681509bf46a36a4c3c17db55472af86de944df8745",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/rows": 100,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 2221,
+          "pragma/statements": 2
+        },
+        "wall_ms": 861.363
+      },
+      "duplicate_time": {
+        "cpu_ms": 22.329,
+        "digest": "2d0e0c00c3bdbc28f6b29d65fcc97d6df0b8c1fae2683c66e607c45d962c467a",
+        "trace": {
+          "count/statements": 1,
+          "other/statements": 2,
+          "page/rows": 4,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 1,
+          "pragma/statements": 2
+        },
+        "wall_ms": 22.355
+      },
+      "filtered_event": {
+        "cpu_ms": 225.253,
+        "digest": "d9d9cee646baceac32b07e9a3f7ef36ae194d2a9c2ddb1477a5a4eab8c14913c",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 10181,
+          "other/statements": 2,
+          "page/rows": 12,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 10255,
+          "pragma/statements": 2
+        },
+        "wall_ms": 224.643
+      },
+      "first": {
+        "cpu_ms": 67.561,
+        "digest": "c783860ed5614eef27e0a8943ca12fc5cb4298e7cfd240b90b6a9077d4cbf523",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/rows": 17,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 2207,
+          "pragma/statements": 2
+        },
+        "wall_ms": 67.583
+      },
+      "last": {
+        "cpu_ms": 77.101,
+        "digest": "28e16ecd1d14c6558ac2a3a9b80664f86b8f989fa95f3217442a3a016eff41d5",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/rows": 17,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 2300,
+          "pragma/statements": 2
+        },
+        "wall_ms": 77.1
+      },
+      "legacy_nonunique_source": {
+        "cpu_ms": 265.573,
+        "digest": "f2cf9b0b9fe9a859319ab1ae1804162d8ba341f7de65b030dfe380d97deaf593",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/rows": 4,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 14920,
+          "pragma/statements": 2
+        },
+        "wall_ms": 264.985
+      },
+      "metric_unchanged": {
+        "cpu_ms": 38.723,
+        "digest": "8db3acbb50ce83f0418fd21e0cc341111fac08460dfd32fca1230d84b48f263c",
+        "trace": {
+          "/vm_ticks_1000": 47,
+          "other/statements": 2,
+          "page/rows": 115,
+          "pragma/statements": 1
+        },
+        "wall_ms": 38.716
+      },
+      "mixed_page": {
+        "cpu_ms": 104.586,
+        "digest": "18a4277506623cc7a348bc54a64c9d96617d53457957eeb9f509aad24db8a2dd",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/rows": 100,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 2222,
+          "pragma/statements": 2
+        },
+        "wall_ms": 104.53
+      },
+      "mixed_timestamp_text": {
+        "cpu_ms": 20.069,
+        "digest": "cc2259566247031a97124a68313d459d5fd8fca71f55b62dee466174d18b684d",
+        "trace": {
+          "count/statements": 1,
+          "other/statements": 2,
+          "page/rows": 7,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 3,
+          "pragma/statements": 2
+        },
+        "wall_ms": 20.081
+      },
+      "narrow": {
+        "cpu_ms": 18.807,
+        "digest": "082100af3d965cf87f0ff9bff8276ed673452a24089dbc910361e7482398af8b",
+        "trace": {
+          "count/statements": 1,
+          "other/statements": 2,
+          "page/rows": 7,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 7,
+          "pragma/statements": 2
+        },
+        "wall_ms": 18.839
+      },
+      "nearest_unchanged": {
+        "cpu_ms": 28.754,
+        "digest": "2883c93eb49d68796ce2983f57d6b45e06fcb6fc596261d0af0b69cb6947cdd2",
+        "trace": {
+          "other/statements": 6,
+          "page/rows": 1,
+          "page/statements": 1,
+          "pragma/statements": 2
+        },
+        "wall_ms": 28.791
+      },
+      "no_match": {
+        "cpu_ms": 53.076,
+        "digest": "cc2ed214a2a62ef3c3f2abb816d7ef11c147816da4ba709d33fbcdb382804bac",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 536,
+          "other/statements": 2,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 536,
+          "pragma/statements": 2
+        },
+        "wall_ms": 53.167
+      },
+      "over_tail": {
+        "cpu_ms": 79.077,
+        "digest": "2709e050be202b9c2b87b93c14c5059ab8d5aa052ce705db0e8d588e1009cb80",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 2297,
+          "pragma/statements": 2
+        },
+        "wall_ms": 82.185
+      },
+      "page_covers_window": {
+        "cpu_ms": 125.449,
+        "digest": "c81a6bd174256aefd0c06aa102fd6930db89e3b3117d1648438b08df43fd4e68",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 10,
+          "other/statements": 2,
+          "page/rows": 1000,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 506,
+          "pragma/statements": 2
+        },
+        "wall_ms": 125.451
+      },
+      "peer_desc": {
+        "cpu_ms": 70.231,
+        "digest": "2841120ce7790538132b3edd3b310fd926d9ff4e69d17a8929a40476a99e7f8f",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/rows": 31,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 2210,
+          "pragma/statements": 2
+        },
+        "wall_ms": 74.234
+      },
+      "raw_context_unchanged": {
+        "cpu_ms": 28.921,
+        "digest": "7b2deb5db85a446b430be0009a423bb85bbd8370780f05ec45311c595fb2fae5",
+        "trace": {
+          "other/statements": 2,
+          "page/rows": 10,
+          "pragma/statements": 1
+        },
+        "wall_ms": 28.922
+      },
+      "repeat_1": {
+        "cpu_ms": 83.155,
+        "digest": "89041e2271011de07186284f0441ef98ec8b8d37a6255b5c9ed4dc22e6586d9a",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/rows": 50,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 2215,
+          "pragma/statements": 2
+        },
+        "wall_ms": 82.644
+      },
+      "repeat_2": {
+        "cpu_ms": 81.614,
+        "digest": "89041e2271011de07186284f0441ef98ec8b8d37a6255b5c9ed4dc22e6586d9a",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/rows": 50,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 2215,
+          "pragma/statements": 2
+        },
+        "wall_ms": 81.542
+      },
+      "repeat_3": {
+        "cpu_ms": 73.461,
+        "digest": "89041e2271011de07186284f0441ef98ec8b8d37a6255b5c9ed4dc22e6586d9a",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/rows": 50,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 2215,
+          "pragma/statements": 2
+        },
+        "wall_ms": 73.49
+      },
+      "roles": {
+        "cpu_ms": 66.124,
+        "digest": "c17f4ebab57bc4291aaf2453fd5aef134aacf502c619ff1c0eac7ba35ddcc1e4",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 382,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/rows": 100,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 1517,
+          "pragma/statements": 2
+        },
+        "wall_ms": 66.121
+      },
+      "rssi_asc": {
+        "cpu_ms": 68.71,
+        "digest": "bbef7f294e92e730c5e39287cd5326bedcc18353df88c94691fcfe2b538edfa2",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/rows": 17,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 2207,
+          "pragma/statements": 2
+        },
+        "wall_ms": 69.139
+      },
+      "rssi_desc": {
+        "cpu_ms": 66.151,
+        "digest": "5d2fdc2ab718bab093d468647780baf903c17416165b971b8a8b760d380eab1a",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/rows": 17,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 2207,
+          "pragma/statements": 2
+        },
+        "wall_ms": 66.622
+      },
+      "second": {
+        "cpu_ms": 68.807,
+        "digest": "4edeb450f6ebd1b7f3c38a1f6955922406d94f051328698774e81b876ddf8ad2",
+        "trace": {
+          "count/statements": 1,
+          "count/vm_ticks_1000": 161,
+          "key_preflight/statements": 3,
+          "other/statements": 8,
+          "page/narrow_statements": 1,
+          "page/rows": 17,
+          "page/statements": 1,
+          "page/vm_ticks_1000": 2207,
+          "pragma/statements": 2
+        },
+        "wall_ms": 68.793
+      }
+    },
+    "input_sha256": [
+      "65e0cb2142881b7413c7a6ba18d3fd77fd48df95dff5f5ff75bd141ae364a0bb",
+      "ba1792f0a0f57b32d384f29d3acc15261ac217afb2b80abda5bf7a7e4ce9891e",
+      "e8466bc324bfae413ee36d8f616dc4578ccf2c4d9708aab6b05d44d88c2cf412"
+    ]
+  },
+  "validation": {
+    "asgi_each": 1,
+    "asgi_cases_each": 25,
+    "related_python": "131 passed; 2 otherwise unrelated iperf3 Linux startup issues",
+    "vue": "3 passed; 61 deselected",
+    "architecture": "12/12",
+    "ruff": "PASS"
+  }
+}
