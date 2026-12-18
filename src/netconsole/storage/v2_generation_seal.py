@@ -47,6 +47,15 @@ def _range(first: int, count: int) -> range:
     return range(first, first + count)
 
 
+def _receipt_hasher(stream: StreamKey, expected: range, descriptor_digest: str | None):
+    digest = sha256(b"netconsole:v2:ordered-generation-receipts:v1\0")
+    digest.update(_wire({
+        "stream": asdict(stream), "first_sequence": expected.start,
+        "confirmed_count": len(expected), "source_descriptor_sha256": descriptor_digest,
+    }) + b"\n")
+    return digest
+
+
 def _summary(sink: FileReceiptSink, expected: range) -> GenerationSeal:
     """Call with exclusive generation lock held; verify all names and both file halves."""
     count = 0
@@ -86,11 +95,7 @@ def _summary(sink: FileReceiptSink, expected: range) -> GenerationSeal:
             raise ValueError("invalid sealed source descriptor")
         descriptor_digest = sha256(descriptor).hexdigest()
 
-    digest = sha256(b"netconsole:v2:ordered-generation-receipts:v1\0")
-    digest.update(_wire({
-        "stream": asdict(sink.stream), "first_sequence": expected.start,
-        "confirmed_count": len(expected), "source_descriptor_sha256": descriptor_digest,
-    }) + b"\n")
+    digest = _receipt_hasher(sink.stream, expected, descriptor_digest)
     total = 0
     for sequence in expected:
         try:
