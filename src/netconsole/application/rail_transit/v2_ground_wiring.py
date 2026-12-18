@@ -255,16 +255,7 @@ class GroundV2Wiring:
             if not finished:
                 problem = CollectionIssue.DEADLINE
             elif problem is None and counts.failures:
-                last = counts.last_failure or ""
-                if last.endswith("+FAILURE_RECEIPT_FAILED"):
-                    problem = CollectionIssue.FAILURE_RECEIPT_FAILED
-                else:
-                    problem = {
-                        "READ_FAILED": CollectionIssue.RECEIPT_READ_FAILED,
-                        "LEDGER_FAILED": CollectionIssue.ANALYSIS_LEDGER_FAILED,
-                        "PARSE_FAILED": CollectionIssue.PARSE_FAILED,
-                        "PROJECT_FAILED": CollectionIssue.PROJECT_FAILED,
-                    }.get(last, CollectionIssue.PROJECT_FAILED)
+                problem = _projection_issue(counts.last_failure)
             return _dto(replace(accepted, parsed=counts.parsed, projected=counts.projected,
                                 failed=accepted.failed + counts.failures, last_issue=problem),
                         CollectionMode.STANDARD)
@@ -368,9 +359,7 @@ class GroundV2Wiring:
                 received=accepted.received, persisted=accepted.persisted,
                 parsed=worker.parsed, projected=worker.projected,
                 failed=accepted.failed + worker.failures,
-                last_issue=accepted.last_issue or (CollectionIssue(worker.last_failure)
-                                                   if worker.last_failure in {"PARSE_FAILED", "PROJECT_FAILED"}
-                                                   else CollectionIssue.PROJECT_FAILED if worker.failures else None),
+                last_issue=accepted.last_issue or (_projection_issue(worker.last_failure) if worker.failures else None),
             )
         if self.replay is None:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 回放任务绑定不可用", status_code=409)
@@ -383,6 +372,17 @@ class GroundV2Wiring:
             replay=opts.load(), parse=opts.parse, project=opts.project,
             pressure=self._pressure if self.resource_probe is not None else None, observe=observe,
         )
+
+
+def _projection_issue(last_failure: str | None) -> CollectionIssue:
+    if last_failure and last_failure.endswith("+FAILURE_RECEIPT_FAILED"):
+        return CollectionIssue.FAILURE_RECEIPT_FAILED
+    return {
+        "READ_FAILED": CollectionIssue.RECEIPT_READ_FAILED,
+        "LEDGER_FAILED": CollectionIssue.ANALYSIS_LEDGER_FAILED,
+        "PARSE_FAILED": CollectionIssue.PARSE_FAILED,
+        "PROJECT_FAILED": CollectionIssue.PROJECT_FAILED,
+    }.get(last_failure, CollectionIssue.PROJECT_FAILED)
 
 
 def _dto(result: CollectionProgress, mode: CollectionMode) -> GroundActionResponseDTO:

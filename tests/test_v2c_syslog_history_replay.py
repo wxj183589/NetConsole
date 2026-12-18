@@ -176,7 +176,12 @@ def test_failed_history_commit_retains_receipt_and_can_retry(capture, monkeypatc
     assert set(service.failure_receipts()) == {"PROJECT_FAILED"}
 
 
-def test_profile_runs_through_real_ground_product_offline_action(capture, monkeypatch):
+@pytest.mark.parametrize("fault, expected_issue", [
+    (None, None),
+    ("ledger", "ANALYSIS_LEDGER_FAILED"),
+    ("failure-receipt", "FAILURE_RECEIPT_FAILED"),
+])
+def test_profile_runs_through_real_ground_product_offline_action(capture, monkeypatch, fault, expected_issue):
     from fastapi.testclient import TestClient
     from netconsole.application.rail_transit.v2_ground_wiring import GroundV2Wiring
     from netconsole.backend.api.main import create_app
@@ -206,6 +211,26 @@ def test_profile_runs_through_real_ground_product_offline_action(capture, monkey
     app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=shadow.root.parent / "active"),
                      ground_v2_wiring=wiring)
     with TestClient(app) as client:
+        if fault is not None:
+            def fail(*_args, **_kwargs):
+                raise OSError("synthetic isolated storage failure")
+
+            with monkeypatch.context() as patch:
+                if fault == "ledger":
+                    patch.setattr(Shadow, "find_fact", fail)
+                else:
+                    patch.setattr(Shadow, "fact", fail)
+                    patch.setattr(Shadow, "record_parser_failure", fail)
+                response = client.post("/api/rail-transit/ground-unattended/start",
+                                       json={"mode": "OFFLINE_REPLAY", "expected_site_id": DEFAULT_SITE})
+            assert response.status_code == 202 and response.json()["state"] == "ERROR", response.text
+            progress = response.json()["progress"]
+            assert progress["last_issue"] == expected_issue
+            assert (progress["persisted"], progress["projected"], progress["failed"]) == (1, 0, 1)
+            assert sink.replay(pin.observation).received.capture.payload == payload
+            assert fact(shadow, pin) is None
+            assert set(target.failure_receipts()) == ({"LEDGER_FAILED"} if fault == "ledger" else set())
+        # Remove the outage: replay succeeds exactly once against the same pinned Raw.
         for projected in (1, 0):
             response = client.post("/api/rail-transit/ground-unattended/start",
                                    json={"mode": "OFFLINE_REPLAY", "expected_site_id": DEFAULT_SITE})
