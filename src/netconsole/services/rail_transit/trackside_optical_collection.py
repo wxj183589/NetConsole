@@ -5,6 +5,7 @@ import inspect
 import re
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -41,10 +42,15 @@ from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services import netmiko_connection
 from netconsole.services.ap_identity.normalizers import normalize_mac
 from netconsole.services.ac.fit_ap_optical_concurrency import (
+    acquire_trackside_connection,
     fit_ap_optical_platform_concurrency_limit,
 )
 from netconsole.services.ac.ac_models import is_ac_device_type
-from netconsole.services.h3c_ac_collect_service import collect_h3c_ac_resources, collect_h3c_fit_ap_optical
+from netconsole.services.h3c_ac_collect_service import (
+    collect_h3c_ac_resources,
+    collect_h3c_fit_ap_optical,
+    fit_ap_optical_identity_key,
+)
 from netconsole.services.h3c_command_journal import isolated_factory_from_environment
 from netconsole.services.h3c_optical_refresh_service import merge_existing_optical_modules
 from netconsole.services.device_scope import filter_current_debug_devices
@@ -1449,16 +1455,6 @@ def _collect_fit_ap_optical_subtasks(
     )
     safe_concurrency = _safe_trackside_concurrency(concurrency, safe_platform_limit)
     ac_repository = AcRepository(repository.database)
-    allowed_ap_uuids = {
-        str(row.get("ap_uuid") or "").strip()
-        for row in trackside_rows or []
-        if str(row.get("ap_uuid") or "").strip()
-    }
-    allowed_ap_macs = {
-        normalize_mac(row.get("ap_mac"))
-        for row in trackside_rows or []
-        if normalize_mac(row.get("ap_mac"))
-    }
     results = []
     skipped: list[TracksideSkippedTarget] = []
     failures: list[dict[str, object]] = []
@@ -1496,8 +1492,8 @@ def _collect_fit_ap_optical_subtasks(
 
         emit_ac_progress(f"正在刷新 AC {ac_index}/{ac_total} FIT-AP 资源：{ac_name}", event="ac_resource_refresh_started")
         resource_started_at = time.monotonic()
-        if connection_semaphore is not None:
-            connection_semaphore.acquire()
+        if not acquire_trackside_connection(connection_semaphore, cancel_event.is_set):
+            break
         try:
             resource_result = collect_h3c_ac_resources(
                 ac_device,
@@ -1535,14 +1531,9 @@ def _collect_fit_ap_optical_subtasks(
             target_ap_name=target_ap_name,
         )
         if trackside_rows is not None:
-            resources = [
-                row
-                for row in resources
-                if (
-                    str(row.get("ap_uuid") or "").strip() in allowed_ap_uuids
-                    or normalize_mac(row.get("ap_mac")) in allowed_ap_macs
-                )
-            ]
+            resources = _filter_planned_fit_ap_resources(
+                resources, trackside_rows, ac_repository.list_all_fit_ap_resources_with_metadata,
+            )
         connectable_resources = [
             row for row in resources
             if row.get("ap_ip") and not is_fit_ap_offline(row)
@@ -1599,6 +1590,12 @@ def _collect_fit_ap_optical_subtasks(
             target_stations=[target_station] if target_station else None,
             should_cancel=cancel_event.is_set,
         )
+        if trackside_rows is not None:
+            # Carry the already-checked product scope into the actual worker.
+            # Do not convert an empty whitelist to the legacy "any AP" filter.
+            fit_collect_kwargs["eligible_ap_identities"] = frozenset(
+                fit_ap_optical_identity_key(row) for row in connectable_resources
+            )
         if "session_id" in inspect.signature(collect_h3c_fit_ap_optical).parameters:
             fit_collect_kwargs["session_id"] = session_id
         if "task_id" in inspect.signature(collect_h3c_fit_ap_optical).parameters:
@@ -1619,6 +1616,42 @@ def _collect_fit_ap_optical_subtasks(
             result = result_callback(result) or result
             results[-1] = result
     return results, total, skipped, failures
+
+
+def _filter_planned_fit_ap_resources(
+    candidates: list[dict[str, object | None]],
+    planned_rows: list[dict[str, object | None]],
+    site_resources: Callable[[], list[dict[str, object | None]]],
+) -> list[dict[str, object | None]]:
+    macs_by_uuid: dict[str, set[str]] = {}
+    uuids_by_mac: dict[str, set[str]] = {}
+    legacy_macs: set[str] = set()
+    for planned in planned_rows:
+        ap_uuid, mac = fit_ap_optical_identity_key(planned)
+        if ap_uuid:
+            pinned = macs_by_uuid.setdefault(ap_uuid, set())
+            if mac:
+                pinned.add(mac)
+                uuids_by_mac.setdefault(mac, set()).add(ap_uuid)
+        elif mac:
+            legacy_macs.add(mac)
+    legacy_macs.difference_update(uuids_by_mac)
+    # Only MAC-only plans need the whole site's AC view. Do not treat a
+    # duplicate MAC at another AC as independent authority or guess by IP/name.
+    legacy_counts = Counter(
+        mac for resource in site_resources()
+        if (mac := fit_ap_optical_identity_key(resource)[1]) in legacy_macs
+    ) if legacy_macs else Counter()
+    allowed = []
+    for candidate in candidates:
+        ap_uuid, mac = fit_ap_optical_identity_key(candidate)
+        if ap_uuid in macs_by_uuid:
+            expected = macs_by_uuid[ap_uuid]
+            if (not expected or expected == {mac}) and uuids_by_mac.get(mac, {ap_uuid}) == {ap_uuid}:
+                allowed.append(candidate)
+        elif mac in legacy_macs and legacy_counts[mac] == 1:
+            allowed.append(candidate)
+    return allowed
 
 
 def _station_for_target_ap(ac_repository: AcRepository, ap_uuid: str | None, ap_mac: str | None, ap_name: str | None) -> str:

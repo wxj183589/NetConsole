@@ -5,7 +5,7 @@ import re
 import sys
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -57,6 +57,7 @@ from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services.ac.fit_ap_direct_v2 import FitApDirectCapture, FitApDirectSession
 from netconsole.services.ac.fit_ap_optical_concurrency import (
     DEFAULT_FIT_AP_OPTICAL_CONCURRENCY,
+    acquire_trackside_connection,
     clamp_fit_ap_optical_concurrency,
     fit_ap_optical_platform_concurrency_limit,
 )
@@ -1343,11 +1344,12 @@ def collect_h3c_fit_ap_optical(
     session_id: str | None = None,
     connection_semaphore: Semaphore | None = None,
     v2_direct_capture: FitApDirectCapture | None = None,
+    eligible_ap_identities: frozenset[tuple[str, str]] | None = None,
 ) -> FitApOpticalCollectResult:
     if v2_direct_capture is not None:
         if (
             type(v2_direct_capture) is not FitApDirectCapture or persist
-            or repository is not None or paths is not None
+            or repository is not None or paths is not None or eligible_ap_identities is not None
             or any(x is not None for x in (target_ap_uuids, target_ap_macs, target_ap_names, target_stations))
         ):
             raise ValueError("isolated FIT-AP fixture requires explicit pinned targets and no business persistence")
@@ -1398,12 +1400,18 @@ def collect_h3c_fit_ap_optical(
         _safe_log_info("FIT_AP_OPTICAL_AC_ENABLE_STARTED", _detail(ac_device, collect_run_uuid))
         _raise_if_cancelled(should_cancel)
         progress("\u6b63\u5728\u8fde\u63a5AC\u5e76\u542f\u7528AP\u63a7\u5236\u53f0...")
-        enable_results = _enable_fit_ap_console(
-            ac_device,
-            collect_run_uuid,
-            paths=paths,
-            site_id=site_name,
-        )
+        if not acquire_trackside_connection(connection_semaphore, should_cancel):
+            raise CollectionCancelled()
+        try:
+            enable_results = _enable_fit_ap_console(
+                ac_device,
+                collect_run_uuid,
+                paths=paths,
+                site_id=site_name,
+            )
+        finally:
+            if connection_semaphore is not None:
+                connection_semaphore.release()
         _write_raw_files(run_dir / f"{ac_device.device_uuid}.log", run_dir / f"{ac_device.device_uuid}_commands.jsonl", ac_device, collect_run_uuid, enable_results)
         if any(not result.success for result in enable_results):
             raise RuntimeError(_command_error_summary(enable_results) or "AC enable AP console failed")
@@ -1466,7 +1474,10 @@ def collect_h3c_fit_ap_optical(
         target_ap_names=target_ap_names,
         target_stations=target_stations,
     )
-    resources = [row for row in resources if row.get("ap_ip") and not is_fit_ap_offline(row)]
+    resources = [
+        row for row in resources if row.get("ap_ip") and not is_fit_ap_offline(row)
+        and (eligible_ap_identities is None or fit_ap_optical_identity_key(row) in eligible_ap_identities)
+    ]
     rows: list[dict[str, object | None]] = []
     total = len(resources)
     worker_count = clamp_fit_ap_optical_concurrency(
@@ -1882,6 +1893,10 @@ def _float_setting(value: object, default: object, *, minimum: float) -> float:
         return max(minimum, float(default))
 
 
+def fit_ap_optical_identity_key(row: Mapping[str, object]) -> tuple[str, str]:
+    return str(row.get("ap_uuid") or "").strip(), _normalize_mac_text(row.get("ap_mac"))
+
+
 def _filter_fit_ap_optical_targets(
     resources: list[dict[str, object | None]],
     *,
@@ -2084,92 +2099,89 @@ def _collect_fit_ap_optical_round(
     success_count = 0
     failed_count = 0
     worker_count = max(1, min(total, int(concurrency or 1)))
+    targets = iter(enumerate(resources, start=1))
+    stopping = False
+    exhausted = False
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        futures = {}
-        submitted_at: dict[object, float] = {}
-        for index, row in enumerate(resources, start=1):
-            _emit_fit_ap_optical_progress(
-                item_progress,
-                _fit_ap_optical_started_progress(
-                    ac_device,
-                    row,
-                    collect_run_uuid,
-                    round_index=round_index,
-                    index=index,
-                    total=total,
-                    retry=retry,
-                    effective_concurrency=worker_count,
-                ),
-            )
-            future = executor.submit(
-                _collect_single_fit_ap_optical_timed,
-                ac_device,
-                row,
-                site_name,
-                collect_run_uuid,
-                fit_ap_dir,
-                paths,
-                telnet_password,
-                connection_semaphore,
-                **({"v2_direct_capture": v2_direct_capture} if v2_direct_capture is not None else {}),
-            )
-            futures[future] = row
-            submitted_at[future] = time.monotonic()
-        for future in as_completed(futures):
-            if should_cancel():
-                for pending in futures:
-                    pending.cancel()
-                raise CollectionCancelled(completed_rows=rows)
-            resource = futures[future]
-            queued_at = submitted_at.get(future)
-            elapsed_ms = (
-                max(0, int((time.monotonic() - queued_at) * 1000))
-                if queued_at is not None
-                else 0
-            )
-            try:
-                row, elapsed_ms = future.result()
-            except CollectionCancelled as exc:
-                for pending in futures:
-                    pending.cancel()
-                raise CollectionCancelled(completed_rows=[*rows, *exc.completed_rows]) from exc
-            except Exception as exc:
-                message = sanitize_sensitive_text(str(exc), ac_device)
-                category = _fit_ap_optical_error_category(message)
-                trace = _sanitized_traceback(exc, ac_device)
-                _safe_log_error(
-                    "FIT_AP_OPTICAL_AP_FUTURE_FAILED",
-                    _detail(
-                        ac_device,
-                        collect_run_uuid,
-                        ap=str(resource.get("ap_name") or resource.get("ap_ip") or "FIT-AP"),
-                        error=f"category={category}, error={message}, traceback={trace}",
+        pending = {}
+        while True:
+            stopping = stopping or should_cancel()
+            # A finite wave limits queue size as well as active workers. No
+            # refill after cancellation; consume admitted replies until drain.
+            while not stopping and not exhausted and len(pending) < worker_count:
+                target = next(targets, None)
+                if target is None:
+                    exhausted = True
+                    break
+                index, row = target
+                _emit_fit_ap_optical_progress(
+                    item_progress,
+                    _fit_ap_optical_started_progress(
+                        ac_device, row, collect_run_uuid, round_index=round_index, index=index,
+                        total=total, retry=retry, effective_concurrency=worker_count,
                     ),
                 )
-                row = _failed_fit_ap_optical_row(ac_device, resource, collect_run_uuid, category, message)
-            rows.append(row)
-            completed += 1
-            if str(row.get("status") or "").casefold() == "success":
-                success_count += 1
-            else:
-                failed_count += 1
-            _emit_fit_ap_optical_progress(
-                item_progress,
-                _fit_ap_optical_completed_progress(
-                    ac_device,
-                    resource,
-                    row,
-                    collect_run_uuid,
-                    round_index=round_index,
-                    completed=completed,
-                    total=total,
-                    success_count=success_count,
-                    failed_count=failed_count,
-                    elapsed_ms=elapsed_ms,
-                    effective_concurrency=worker_count,
-                ),
-            )
-            progress_round(completed, total)
+                if should_cancel():
+                    stopping = True
+                    break
+                future = executor.submit(
+                    _collect_single_fit_ap_optical_timed,
+                    ac_device, row, site_name, collect_run_uuid, fit_ap_dir, paths, telnet_password,
+                    connection_semaphore, should_cancel=should_cancel,
+                    **({"v2_direct_capture": v2_direct_capture} if v2_direct_capture is not None else {}),
+                )
+                pending[future] = (row, time.monotonic())
+            if not pending:
+                break
+            done, _ = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+            for future in done:
+                resource, queued_at = pending.pop(future)
+                elapsed_ms = max(0, int((time.monotonic() - queued_at) * 1000))
+                try:
+                    row, elapsed_ms = future.result()
+                except CollectionCancelled as exc:
+                    stopping = True
+                    rows.extend(exc.completed_rows)
+                    continue
+                except Exception as exc:
+                    message = sanitize_sensitive_text(str(exc), ac_device)
+                    category = _fit_ap_optical_error_category(message)
+                    trace = _sanitized_traceback(exc, ac_device)
+                    _safe_log_error(
+                        "FIT_AP_OPTICAL_AP_FUTURE_FAILED",
+                        _detail(
+                            ac_device,
+                            collect_run_uuid,
+                            ap=str(resource.get("ap_name") or resource.get("ap_ip") or "FIT-AP"),
+                            error=f"category={category}, error={message}, traceback={trace}",
+                        ),
+                    )
+                    row = _failed_fit_ap_optical_row(ac_device, resource, collect_run_uuid, category, message)
+                rows.append(row)
+                completed += 1
+                if str(row.get("status") or "").casefold() == "success":
+                    success_count += 1
+                else:
+                    failed_count += 1
+                _emit_fit_ap_optical_progress(
+                    item_progress,
+                    _fit_ap_optical_completed_progress(
+                        ac_device,
+                        resource,
+                        row,
+                        collect_run_uuid,
+                        round_index=round_index,
+                        completed=completed,
+                        total=total,
+                        success_count=success_count,
+                        failed_count=failed_count,
+                        elapsed_ms=elapsed_ms,
+                        effective_concurrency=worker_count,
+                    ),
+                )
+                progress_round(completed, total)
+        if stopping or should_cancel():
+            raise CollectionCancelled(completed_rows=rows)
     return rows
 
 
@@ -2183,19 +2195,21 @@ def _collect_single_fit_ap_optical_timed(
     telnet_password: str | None = None,
     connection_semaphore: Semaphore | None = None,
     v2_direct_capture: FitApDirectCapture | None = None,
+    *,
+    should_cancel: CancelCheck | None = None,
 ) -> tuple[dict[str, object | None], int]:
     started_at = time.monotonic()
-    row = _collect_single_fit_ap_optical(
-        ac_device,
-        ap_row,
-        site_name,
-        collect_run_uuid,
-        fit_ap_dir,
-        paths,
-        telnet_password=telnet_password,
-        connection_semaphore=connection_semaphore,
-        **({"v2_direct_capture": v2_direct_capture} if v2_direct_capture is not None else {}),
-    )
+    if not acquire_trackside_connection(connection_semaphore, should_cancel or (lambda: False)):
+        raise CollectionCancelled()
+    try:
+        row = _collect_single_fit_ap_optical(
+            ac_device, ap_row, site_name, collect_run_uuid, fit_ap_dir, paths,
+            telnet_password=telnet_password,
+            **({"v2_direct_capture": v2_direct_capture} if v2_direct_capture is not None else {}),
+        )
+    finally:
+        if connection_semaphore is not None:
+            connection_semaphore.release()
     elapsed_ms = max(0, int((time.monotonic() - started_at) * 1000))
     return row, elapsed_ms
 

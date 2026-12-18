@@ -54,7 +54,7 @@ class JobContext:
             sensitive_bootstrap,
         )
 
-    def progress(self, stage: str, current: int, total: int, message: str) -> None:
+    def progress(self, stage: str, current: int, total: int, message: ProgressMessage) -> None:
         if self.progress_callback is not None:
             self.progress_callback(stage, int(current or 0), int(total or 0), message)
 

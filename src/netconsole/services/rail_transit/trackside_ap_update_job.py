@@ -17,6 +17,21 @@ from netconsole.services.trackside_ap_export_service import (
 )
 
 
+_PROGRESS_FIELDS = frozenset({
+    "phase", "event", "status", "switch_total", "switch_completed", "fit_ap_total", "fit_ap_completed",
+    "logical_total", "logical_current", "success_count", "failed_count", "skipped_count", "prevent_running_100",
+    "device_uuid", "target_name", "target_ip", "ac_device_uuid", "ac_name", "ac_index", "ac_total", "collect_run_uuid",
+    "ap_identity", "ap_uuid", "ap_name", "ap_mac", "ap_ip", "station", "round", "index", "total", "completed",
+    "requested_concurrency", "effective_concurrency", "platform_concurrency_limit", "elapsed_ms",
+    "reason", "reason_code", "error_type", "rx_power", "tx_power",
+})
+
+
+def _progress_fields(details: Mapping[str, object]) -> dict[str, object]:
+    return {key: value for key, value in details.items()
+            if key in _PROGRESS_FIELDS and type(value) in (str, int, float, bool)}
+
+
 def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
     """执行 Qt 轨旁 AP“轻量更新”同一套采集与持久化服务。"""
 
@@ -34,16 +49,24 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
             cancel_event.set()
             # Drain work already admitted, including its raw receipts and session metadata.
         if isinstance(details, Mapping):
-            payload = dict(details)
-            stage = str(payload.pop("stage", "") or "trackside_ap_optical_update")
-            message = str(payload.pop("message", "") or "正在更新轨旁 AP 光衰")
-            context.structured_progress(stage, current, total, message, **payload)
+            payload = _progress_fields(details)
+            stage = str(details.get("stage") or "trackside_ap_optical_update")
+            message = str(details.get("message") or "正在更新轨旁 AP 光衰")
+            if payload.get("status") == "failed":
+                # The existing terminal failure summary remains available.
+                # Live progress carries the typed reason, not raw CLI/errors.
+                message = "AP 侧光衰采集失败" if payload.get("phase") == "fit_ap_optical" else "交换机采集失败"
+            elif payload.get("event") == "ac_resource_refresh":
+                message = "正在刷新 AC FIT-AP 资源"
+            # AP events have their own `total` alongside parent work progress.
+            # Keep the nested total and target details without colliding with
+            # the progress method's outer numeric arguments.
+            context.progress(stage, current, total, {"message": message, **payload})
             return
         context.progress("trackside_ap_optical_update", current, total, "正在更新轨旁 AP 光衰")
 
     def stage_progress(stage: str, message: str | None = None, details: Mapping[str, object] | None = None) -> None:
-        payload = dict(details or {})
-        payload.pop("message", None)
+        payload = _progress_fields(details or {})
         context.structured_progress(
             stage,
             0,

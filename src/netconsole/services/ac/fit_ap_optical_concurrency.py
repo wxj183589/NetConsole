@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
+from threading import Semaphore
 
 from netconsole.core.settings import DEFAULT_TRACKSIDE_AP_CONCURRENCY
 
@@ -27,6 +29,24 @@ def clamp_fit_ap_optical_concurrency(
     return max(1, min(targets, requested, limit))
 
 
+def acquire_trackside_connection(
+    semaphore: Semaphore | None, should_cancel: Callable[[], bool],
+) -> bool:
+    # Do not admit a waiter if cancellation raced with capacity being returned.
+    while not should_cancel():
+        if semaphore is None:
+            return True
+        if semaphore.acquire(timeout=0.1):
+            keep = False
+            try:
+                keep = not should_cancel()
+                return keep
+            finally:
+                if not keep:
+                    semaphore.release()
+    return False
+
+
 def _positive_int(value: object, default: int) -> int:
     try:
         parsed = int(value)
@@ -39,6 +59,7 @@ __all__ = [
     "DEFAULT_FIT_AP_OPTICAL_CONCURRENCY",
     "FIT_AP_OPTICAL_CONCURRENCY_OTHER",
     "FIT_AP_OPTICAL_CONCURRENCY_WINDOWS",
+    "acquire_trackside_connection",
     "clamp_fit_ap_optical_concurrency",
     "fit_ap_optical_platform_concurrency_limit",
 ]
