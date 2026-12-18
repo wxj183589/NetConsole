@@ -23,6 +23,7 @@ from pathlib import Path
 import resource
 import re
 import sqlite3
+from stat import S_ISREG
 import sys
 from tempfile import TemporaryDirectory
 from threading import RLock, local
@@ -285,22 +286,40 @@ def _install_probes(stack, profile, frozen):
         stack.enter_context(patch.object(MeshAnalysisQueryService, "_connect_readonly", staticmethod(read_connect)))
 
 
+def _pinned_asset(path: Path, digest: str, limit: int) -> bytes:
+    # Hash the same bounded byte buffer that the experiment will actually load.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+            raise ValueError("frozen benchmark asset must be a bounded regular file")
+        payload = handle.read(limit + 1)
+    if len(payload) > limit or _sha(payload) != digest:
+        raise ValueError("frozen benchmark asset SHA-256 mismatch")
+    return payload
+
+
 def _set_variant(stack, arm, archived, extension, profile):
     if arm == "current":
         return None
     if archived is None:
         raise ValueError("the archived arm requires the pinned source")
-    source = archived.read_bytes()
-    if _sha(source) != FROZEN_SOURCE:
-        raise ValueError("frozen source SHA-256 mismatch")
+    source = _pinned_asset(archived, FROZEN_SOURCE, 1024 * 1024)
     frozen = ModuleType("_e17_frozen_mesh_parser")
     stack.enter_context(patch.dict(sys.modules, {frozen.__name__: frozen}))
     stack.enter_context(patch.dict(os.environ, {"NETCONSOLE_MESH_NATIVE": "0"}))
     exec(compile(source, archived.name, "exec"), vars(frozen))  # the SHA-pinned committed product parser
     if arm == "archive-rust":
-        if extension is None or _file_sha(extension) != FROZEN_NATIVE:
+        if extension is None:
             raise ValueError("the archived Rust arm requires the pinned local extension")
-        spec = importlib.util.spec_from_file_location("_netconsole_mesh_fast", extension)
+        native_bytes = _pinned_asset(extension, FROZEN_NATIVE, 8 * 1024 * 1024)
+        # A path can be replaced between hashing and import. Load a private
+        # copy of the exact hashed bytes, outside the timed product pipeline.
+        private = Path(stack.enter_context(TemporaryDirectory(prefix="e17-native-")))
+        verified_extension = private / "_netconsole_mesh_fast.so"
+        with verified_extension.open("xb") as handle:
+            handle.write(native_bytes)
+        spec = importlib.util.spec_from_file_location("_netconsole_mesh_fast", verified_extension)
         if spec is None or spec.loader is None:
             raise RuntimeError("cannot load the existing native ELF")
         module = importlib.util.module_from_spec(spec)
