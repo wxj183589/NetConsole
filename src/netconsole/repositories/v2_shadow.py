@@ -379,4 +379,19 @@ class Shadow:
                     key,
                 ).fetchone()
             _hash(digest)
+            # Coordinator may replay an exact range at another stage, but a
+            # competing partially overlapping manifest is never a new batch.
+            overlap = db.execute(
+                "SELECT 1 FROM receipt WHERE source=? AND session=? AND generation=? "
+                "AND first_seq<=? AND last_seq>=? AND NOT(first_seq=? AND last_seq=?) LIMIT 1",
+                (
+                    *key[:3],
+                    batch.last_sequence,
+                    batch.first_sequence,
+                    batch.first_sequence,
+                    batch.last_sequence,
+                ),
+            ).fetchone()
+            if overlap:
+                raise ValueError("competing overlapping batch range")
             return _insert(db, "receipt", cols, (*key, digest))

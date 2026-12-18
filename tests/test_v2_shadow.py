@@ -165,3 +165,18 @@ def test_links_and_hot_sidecar_guard(shadow, tmp_path):
     with pytest.raises(ValueError, match="Reparse"):
         shadow.record(obs())
     assert victim.read_bytes() == b"untouched"
+
+
+def test_receipt_rejects_competing_ranges_in_same_stream_only(shadow):
+    key = obs().key.stream
+    shadow.receipt(BatchKey(key, 3, 5), "received", "a" * 64)
+    for first, last in ((1, 3), (4, 6), (1, 10), (4, 4)):
+        with pytest.raises(ValueError, match="overlapping"):
+            shadow.receipt(BatchKey(key, first, last), "persisted", "b" * 64)
+        assert shadow.receipt(BatchKey(key, first, last), "persisted") is None
+    for batch in (
+        BatchKey(key, 3, 5),
+        BatchKey(key, 6, 8),
+        BatchKey(obs(1, 20).key.stream, 4, 5),
+    ):
+        assert shadow.receipt(batch, "persisted", "b" * 64) is ReplayDisposition.NEW
