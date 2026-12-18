@@ -476,3 +476,49 @@ def test_vehicle_mr_mapping_preview_confirmation_and_template_blocker(tmp_path: 
     with pytest.raises(RailTransitWebError) as template_blocked:
         service.start_vehicle_mr_mapping_template_export("demo")
     assert template_blocked.value.code == "BLOCKED_ON_TASK_WINDOW"
+
+
+def test_vehicle_history_api_applies_only_supplied_bounds_and_site_train_scope(tmp_path: Path) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend.api.vehicle_mr_online_router import router
+    from netconsole.services.vehicle_mr_online import VehicleMrOnlineStore
+
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path)
+    for site, name, train, hour, end, rssi in [
+        ("demo", "A", "alpha", 1, "TC1", 0),
+        ("demo", "B", "alpha", 2, "TC1", None),
+        ("demo", "C", "alpha", 3, "TC2", -53),
+        ("demo", "X", "bravo", 1, "TC1", 11),
+        ("other", "Y", "alpha", 1, "TC1", 13),
+    ]:
+        when = f"2026-01-01 0{hour}:00:00"
+        with VehicleMrOnlineStore(paths, site).connect() as conn:
+            conn.execute(
+                "INSERT INTO vehicle_mr_train_pass_events "
+                "(train_id,train_no,car_end_label,ap_name,rssi,event_time,created_at) VALUES (?,'',?,?,?,?,?)",
+                (train, end, name, rssi, when, when),
+            )
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.state.paths = paths
+    service = vehicle_mr_online_query_service.VehicleMrOnlineQueryService(paths)
+    app.state.vehicle_mr_online_query_service = service
+    with pytest.MonkeyPatch.context() as patch, TestClient(app) as client:
+        patch.setattr(service, "current_site_id", lambda: "demo")
+        url = "/api/rail-transit/train-online/trains/alpha/events"
+
+        def records(**params):
+            response = client.get(url, params=params)
+            assert response.status_code == 200, response.text
+            page = response.json()
+            assert page["total"] == len(page["items"])
+            return [(row["ap_name"], row["rssi"]) for row in page["items"]]
+
+        assert records() == [("C", -53), ("B", None), ("A", 0)]
+        assert records(car_end_label="TC1") == [("A", 0), ("B", None)]
+        assert records(car_end_label="TC1", limit=1) == [("A", 0)]
+        assert records(start_time="2026-01-01 02:00:00") == [("B", None), ("C", -53)]
+        assert records(end_time="2026-01-01 02:00:00") == [("A", 0), ("B", None)]
+        assert records(start_time="2026-01-01 02:00:00", end_time="2026-01-01 02:00:00") == [("B", None)]

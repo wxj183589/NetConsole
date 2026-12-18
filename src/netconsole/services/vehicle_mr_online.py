@@ -1431,7 +1431,7 @@ class VehicleMrOnlineStore:
             rows = conn.execute(
                 """
                 SELECT * FROM vehicle_mr_train_pass_events
-                WHERE train_id = ? OR train_no = ?
+                WHERE train_id = ? OR (train_no != '' AND train_no = ?)
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -1451,8 +1451,14 @@ class VehicleMrOnlineStore:
         limit: int = 5000,
     ) -> list[dict[str, object]]:
         train_no = normalize_train_no(train_identifier)
-        clauses = ["(train_id = ? OR train_no = ? OR train_display_name = ?)", "event_time >= ?", "event_time <= ?"]
-        params: list[object] = [train_identifier, train_no, f"{train_no}车" if train_no else train_identifier, start_time, end_time]
+        clauses = ["(train_id = ? OR (train_no != '' AND train_no = ?) OR train_display_name = ?)"]
+        params: list[object] = [train_identifier, train_no, f"{train_no}车" if train_no else train_identifier]
+        if start_time:
+            clauses.append("event_time >= ?")
+            params.append(start_time)
+        if end_time:
+            clauses.append("event_time <= ?")
+            params.append(end_time)
         car_end_values = _filter_values(car_end_label)
         if car_end_values:
             clauses.append(f"car_end_label IN ({','.join('?' for _ in car_end_values)})")
