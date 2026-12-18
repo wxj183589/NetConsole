@@ -1,4 +1,4 @@
-"""Four TEST-only V2 shadow repositories. No registration in startup or services."""
+"""Four isolated V2 domains. The product read adapter requires explicit TEST opt-in."""
 
 from __future__ import annotations
 
@@ -274,6 +274,14 @@ class Shadow:
     def registered_files() -> tuple[str, ...]:
         """Registered four-domain order used in a publication pin."""
         return tuple(_FILES.values())
+
+    def domain_versions(self) -> dict[str, int]:
+        """Verify site and schema of each domain, without data scans or opening writable DBs."""
+        versions = {}
+        for domain in Domain:
+            with self._db(domain):
+                versions[domain.value] = self._schema(domain)[0]
+        return versions
 
     def validated_files(self) -> tuple[str, ...]:
         """Check all four registered closed SQLite files without mutating them."""

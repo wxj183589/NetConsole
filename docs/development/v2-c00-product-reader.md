@@ -1,0 +1,21 @@
+# V2-C / C00：隔离 Backend 的仓库读取入口
+
+这是 NC 的现有 FastAPI 服务，不是数据导入器。默认的 Server/Desktop 不注册 V2 路由，也不查找或创建 V2 数据库。验证使用真实应用工厂、生命周期和 HTTP 请求；仅数据为合成。此阶段未替换生产设备详情、任务中心、历史查询或 Windows 采集入口。
+
+在受信任的隔离环境中，已有 V2-B Shadow 后，设置：
+
+- `NETCONSOLE_RUNTIME_MODE=test`、`NETCONSOLE_ALLOW_PRODUCTION_WRITE=0`。
+- `NETCONSOLE_DATA_ROOT` 为隔离测试运行目录下的 Backend 活动根；不要使用正式或真实开发数据根。
+- `NETCONSOLE_V2_REPOSITORY_ROOT` 为同一工作区的独立 `test-data/NetConsole/_runs/<task>/<run>/v2-shadow` 绝对路径，不得覆盖、包含或位于活动根内。
+- `NETCONSOLE_V2_SITE_UUID` 为目录中四域已登记的规范站点 UUID，不由客户请求指定。
+- 若不是默认 Schema，需要显式选择 `NETCONSOLE_V2_REPOSITORY_PROFILE`（`base`、`foundation`、`legacy_history` 或 `foundation+legacy_history`）；不猜测版本。
+- 在已有开发环境执行 `python -m uvicorn netconsole.backend.api.main:create_isolated_v2_app --factory --host 127.0.0.1`。仅在隔离云环境内回环使用，不暴露此服务。工厂不会创建 Shadow；缺少任一域、站点错误或 Schema 不匹配时拒绝启动。
+
+## 两个产品入口
+
+1. `GET /api/v2/sites/{site_uuid}/repository`：通过 Repository 只读打开 Static、Dynamic、Tasks、History，核对各自站点和 Schema 后返回版本；不扫描或计数业务表，不声称跨库事务或全量完整性验证。
+2. `GET /api/v2/sites/{site_uuid}/observations/{source}/{session}/{generation}/{sequence}`：主键精确查找 History/Catalog 记录，返回来源、类型、原始对象长度和登记 SHA-256，不输出文件路径或原始内容，不把摘要当作已经读取、复核了 Raw 实体的证明。
+
+已配置的局点以外返回 404。没有观测亦返回 404，而不是补成离线或 0。运行期仓库校验失败返回 503。只读访问不会触碰 Shadow 中任何文件的内容。旧自动采集、SSH Relay 及采集任务自动恢复在该隔离工厂内走已有禁用采集分支；这不是产品所有旧接口的访问控制，不得用于现场或公开服务。
+
+回退：停止隔离进程，移除三个 `NETCONSOLE_V2_*` 变量，使用原来的产品启动入口；不搬迁数据、不改生产 Schema。真实 UI 与 H3C Raw 写入各由后续对应集成项验证。

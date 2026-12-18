@@ -390,6 +390,13 @@ class PerformanceProfilingMiddleware:
                     ),
                 )
             end_request_profile(token)
+def create_isolated_v2_app() -> FastAPI:
+    """Uvicorn factory for explicit, loopback-only integration runs (never a production default)."""
+    if not os.environ.get("NETCONSOLE_V2_REPOSITORY_ROOT") or not os.environ.get("NETCONSOLE_V2_SITE_UUID"):
+        raise ValueError("V2 product factory requires pinned repository and site")
+    return create_app(RuntimeMode.TEST)
+
+
 def create_app(
     runtime_mode: RuntimeMode = RuntimeMode.SERVER,
     *,
@@ -415,6 +422,9 @@ def create_app(
     startup_stage: Callable[[str], None] | None = None,
 ) -> FastAPI:
     paths = paths or PathResolver()
+    from netconsole.services.v2_product_repository import product_reader_from_environment
+
+    v2_reader = product_reader_from_environment(runtime_mode, paths)
     if runtime_mode is not RuntimeMode.TEST and hasattr(paths, "data_root"):
         prepare_startup_environment(paths.data_root)
     if hasattr(paths, "app_log_path"):
@@ -426,7 +436,7 @@ def create_app(
             if runtime_mode is RuntimeMode.TEST
             else data_environment(getattr(paths, "data_root"))
         )
-    collection_disabled = (
+    collection_disabled = v2_reader is not None or (
         os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold()
         == "disabled"
     )
@@ -1234,7 +1244,9 @@ def create_app(
     _emit_startup_stage(startup_stage, "platform_services_initializing")
     app.state.storage_audit_service = StorageAuditService(paths.data_root)
     app.state.local_network_services = LocalNetworkServiceManager(
-        paths.runtime_dir / "local_network_services", iperf_path=find_iperf_tool(paths)
+        paths.runtime_dir / "local_network_services",
+        # The bundled executable is Windows-only; it is optional in isolated backend tests.
+        iperf_path=None if runtime_mode is RuntimeMode.TEST and sys.platform != "win32" else find_iperf_tool(paths),
     )
     app.state.build_metadata = current_build_metadata(paths.app_root)
     app.state.backend_build_id = backend_build_id(paths.app_root)
@@ -1637,6 +1649,11 @@ def create_app(
     _emit_startup_stage(startup_stage, "routers_registering")
     app.include_router(api_router)
     app.include_router(ws_router)
+    if v2_reader is not None:
+        from netconsole.backend.api.v2_product_repository_router import router as v2_repository_router
+
+        app.state.v2_repository_reader = v2_reader
+        app.include_router(v2_repository_router, prefix="/api")
     if synthetic_online_mr_source is not None:
         from netconsole.backend.api.online_mr_synthetic_test_router import router as synthetic_online_mr_router
 
