@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -299,7 +298,7 @@ def _write_raw_files(
 
 
 def _persist_raw_logs() -> bool:
-    return str(os.environ.get("NETCONSOLE_PERSIST_RAW_LOGS") or "").strip().lower() in {"1", "true", "yes", "on"}
+    return True
 
 
 def _command_error_summary(command_results: list[CommandResult]) -> str:

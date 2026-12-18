@@ -6574,6 +6574,99 @@ def test_trackside_collection_dedupes_by_device_id_and_uses_default_concurrency(
     assert switch_targets[0].device_id == shared.id
 
 
+def test_trackside_switch_and_fit_ap_branches_overlap_and_persist_results_early(
+    tmp_path,
+    monkeypatch,
+):
+    database = make_database(tmp_path)
+    repository = DeviceRepository(database)
+    switch = repository.create(
+        Device(
+            name="SW-OVERLAP",
+            device_type="SW",
+            device_vendor="H3C",
+            ip_address="10.0.0.40",
+            ssh_username="u",
+            ssh_password="p",
+        )
+    )
+    target = trackside_optical_collection.TracksideOpticalTarget(
+        key="device:sw-overlap",
+        name=switch.name,
+        host=switch.primary_address,
+        port=22,
+        protocol="ssh",
+        target_type="SWITCH",
+        group_name="车站",
+        device=switch,
+        device_uuid=str(switch.device_uuid),
+    )
+    events: list[str] = []
+    switch_started = trackside_optical_collection.Event()
+    fit_started = trackside_optical_collection.Event()
+
+    monkeypatch.setattr(
+        trackside_optical_collection,
+        "build_station_switch_targets",
+        lambda *_args, **_kwargs: ([target], []),
+    )
+    monkeypatch.setattr(
+        trackside_optical_collection,
+        "_trackside_update_coverage",
+        lambda *_args, **_kwargs: {},
+    )
+
+    def fake_switch_collect(target, *_args, **_kwargs):
+        switch_started.set()
+        assert fit_started.wait(1)
+        events.append("switch-complete")
+        return trackside_optical_collection.TracksideDeviceCollectionResult(target, True)
+
+    def fake_switch_persist(*_args, **_kwargs):
+        events.append("switch-persisted")
+
+    def fake_fit_collect(*_args, result_callback=None, **_kwargs):
+        assert switch_started.wait(1)
+        events.append("fit-start")
+        fit_started.set()
+        result = SimpleNamespace(
+            success=True,
+            partial_success=False,
+            ac_device_uuid="ac-overlap",
+            optical_rows=[{"ap_uuid": "ap-overlap", "status": "success"}],
+            optical_rows_updated=1,
+            failed_aps=0,
+            effective_concurrency=1,
+            round_summaries=[],
+        )
+        if result_callback is not None:
+            result_callback(result)
+        events.append("fit-persisted")
+        return [result], 1, [], []
+
+    monkeypatch.setattr(trackside_optical_collection, "_collect_one_target", fake_switch_collect)
+    monkeypatch.setattr(trackside_optical_collection, "_persist_result", fake_switch_persist)
+    monkeypatch.setattr(trackside_optical_collection, "_collect_fit_ap_optical_subtasks", fake_fit_collect)
+    monkeypatch.setattr(
+        AcRepository,
+        "replace_fit_ap_optical",
+        lambda *_args, **_kwargs: events.append("fit-db-write"),
+    )
+
+    result = collect_trackside_optical(
+        repository,
+        "demo",
+        PathResolver(tmp_path),
+        [],
+        concurrency=2,
+    )
+
+    assert result.status == "SUCCESS"
+    assert events.index("fit-start") < events.index("switch-complete")
+    assert events.index("fit-db-write") < events.index("fit-persisted")
+    assert "switch-persisted" in events
+
+
 @pytest.mark.parametrize("concurrency", [10, 20, 50, 100, 200, 500])
 def test_trackside_optical_collection_runs_commands_writes_database_and_skips_raw_files(
     tmp_path, monkeypatch, concurrency
