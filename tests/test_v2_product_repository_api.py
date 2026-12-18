@@ -147,3 +147,56 @@ def test_product_and_active_roots_must_agree_and_not_overlap(settings, monkeypat
         create_app(RuntimeMode.TEST, paths=PathResolver(data_root=shadow.root))
     assert not paths.data_root.exists()
     assert not shadow.root.exists()
+
+
+def test_real_app_typed_business_reads_are_exact_and_site_scoped(settings, monkeypatch):
+    from netconsole.core.v2_identity_contract import (
+        BatchKey,
+        DeviceKey,
+        LocalDeviceBinding,
+    )
+    from netconsole.repositories.v2_shadow import FactKind
+
+    _, shadow = settings
+    shadow.create()
+    stream = StreamKey(*(uid(n) for n in range(1, 5)))
+    key = ObservationKey(stream, 17)
+    binding = LocalDeviceBinding(
+        uid(7), 50, DeviceKey(uid(1), uid(9)), uid(8), "static"
+    )
+    shadow.register_binding(binding)
+    envelope = ObservationEnvelope(
+        key,
+        RawObject.from_bytes(shadow.site, b"{}"),
+        CaptureFormat.HISTORICAL_JSON,
+        "legacy.quickping",
+        TargetRole.PRIMARY,
+        "a" * 64,
+    )
+    shadow.record(envelope)
+    shadow.receipt(BatchKey(stream, 17, 19), "persisted", "b" * 64)
+    shadow.fact(key, FactKind.STATE, uid(9), "state.v1", {"state": None, "value": 0})
+    shadow.rebuild_current()
+    enable(monkeypatch, shadow)
+    with TestClient(create_isolated_v2_app()) as client:
+        url = f"/api/v2/sites/{shadow.site}"
+        streams = f"/streams/{uid(2)}/{uid(3)}/{uid(4)}"
+        b = f"/bindings/{uid(7)}/{uid(8)}/static/50"
+        assert client.get(url + b).json()["device_id"] == uid(9)
+        assert client.get(url + b.replace(uid(8), uid(88))).status_code == 404
+        assert (
+            client.get(url + f"/bindings/{uid(7)}/{uid(8)}/static/0").status_code == 422
+        )
+        receipt = streams + "/batches/17/19/receipts"
+        assert client.get(url + receipt).json()["receipts"] == {"persisted": "b" * 64}
+        assert client.get(url + receipt.replace("17/19", "17/18")).status_code == 404
+        assert client.get(url + receipt.replace("17/19", "19/17")).status_code == 422
+        cur = streams + f"/current/state/{uid(9)}/state.v1"
+        result = client.get(url + cur).json()
+        assert result["observed_sequence"] == 17 and result["fields"] == {
+            "state": None,
+            "value": 0,
+        }
+        assert client.get(url + cur.replace("state.v1", "state.v2")).status_code == 404
+        for path in (b, receipt, cur):
+            assert client.get(f"/api/v2/sites/{uid(88)}" + path).status_code == 404

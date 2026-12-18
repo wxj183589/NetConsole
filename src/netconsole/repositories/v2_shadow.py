@@ -325,6 +325,30 @@ class Shadow:
                 ),
             )
 
+    def device_id_for_binding(self, authority: str, incarnation: str, domain: str, local_id: int) -> str | None:
+        _uuid(authority)
+        _uuid(incarnation)
+        _token(domain)
+        _num(local_id)
+        with self._db(Domain.STATIC) as db:
+            row = db.execute(
+                "SELECT device FROM binding WHERE authority=? AND incarnation=? AND domain=? AND local_id=?",
+                (authority, incarnation, domain, local_id),
+            ).fetchone()
+            return row[0] if row is not None else None
+
+    def batch_receipts(self, batch: BatchKey) -> dict[str, str]:
+        """Recorded stages for this exact range, from one Tasks read transaction."""
+        if not isinstance(batch, BatchKey) or batch.stream.site_id != self.site:
+            raise ValueError("wrong batch scope")
+        key = (*_key(ObservationKey(batch.stream, batch.first_sequence))[:3], batch.first_sequence, batch.last_sequence)
+        with self._db(Domain.TASKS) as db:
+            return dict(db.execute(
+                "SELECT stage,digest FROM receipt WHERE source=? AND session=? AND generation=? "
+                "AND first_seq=? AND last_seq=?",
+                key,
+            ))
+
     def register_node(self, node: str, kind: str, parent: str | None):
         _uuid(node)
         if kind not in {"line", "station", "depot", "parking_yard"} or (
@@ -589,11 +613,12 @@ class Shadow:
 
     def current(self, key: ObservationKey, kind: FactKind, subject: str, parser: str):
         """Latest for the named stream; key.sequence is not a time/freshness comparator across streams."""
-        if (
-            not isinstance(key, ObservationKey)
-            or key.stream.site_id != self.site
-            or type(kind) is not FactKind
-        ):
+        if not isinstance(key, ObservationKey):
+            raise ValueError("invalid observation key")
+        return self.current_for_stream(key.stream, kind, subject, parser)
+
+    def current_for_stream(self, stream: StreamKey, kind: FactKind, subject: str, parser: str):
+        if type(stream) is not StreamKey or stream.site_id != self.site or type(kind) is not FactKind:
             raise ValueError("wrong site or type")
         _uuid(subject)
         _token(parser)
@@ -601,7 +626,7 @@ class Shadow:
             return db.execute(
                 "SELECT seq,payload FROM current_fact WHERE source=? AND session=? AND generation=? "
                 "AND kind=? AND subject=? AND parser=?",
-                (*_key(key)[:3], kind.value, subject, parser),
+                (stream.source_id, stream.session_id, stream.generation_id, kind.value, subject, parser),
             ).fetchone()
 
     def receipt(self, batch: BatchKey, stage: str, digest: str | None = None):

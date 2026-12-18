@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from dataclasses import dataclass
@@ -11,8 +12,15 @@ from netconsole.core.paths import PathResolver
 from netconsole.core.runtime_environment import repository_workspace_root, runtime_mode
 from netconsole.core.runtime_mode import DataEnvironmentMode, RuntimeMode
 from netconsole.core.test_storage import safe_path
-from netconsole.core.v2_identity_contract import ObservationKey
-from netconsole.repositories.v2_shadow import Shadow
+from netconsole.core.v2_identity_contract import (
+    BatchKey,
+    ObservationKey,
+    StreamKey,
+    _num,
+    _token,
+    _uuid,
+)
+from netconsole.repositories.v2_shadow import FactKind, Shadow
 
 
 class RepositoryUnavailable(RuntimeError):
@@ -36,6 +44,77 @@ class ProductRepositoryReader:
             "site_id": self.site,
             "access": "isolated_read_only",
             "domains": versions,
+        }
+
+    def device_binding(
+        self, authority: str, incarnation: str, domain: str, local_id: int
+    ) -> dict | None:
+        _uuid(authority)
+        _uuid(incarnation)
+        _token(domain)
+        _num(local_id)
+        try:
+            device = self.shadow.device_id_for_binding(
+                authority, incarnation, domain, local_id
+            )
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise RepositoryUnavailable("V2 Static unavailable") from exc
+        if device is None:
+            return None
+        return {
+            "site_id": self.site,
+            "authority": authority,
+            "incarnation": incarnation,
+            "domain": domain,
+            "local_id": local_id,
+            "device_id": device,
+        }
+
+    def receipts(self, batch: BatchKey) -> dict | None:
+        try:
+            stages = self.shadow.batch_receipts(batch)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise RepositoryUnavailable("V2 Tasks unavailable") from exc
+        if not stages:
+            return None
+        return {
+            "site_id": self.site,
+            "source_id": batch.stream.source_id,
+            "session_id": batch.stream.session_id,
+            "generation_id": batch.stream.generation_id,
+            "first_sequence": batch.first_sequence,
+            "last_sequence": batch.last_sequence,
+            "receipts": stages,
+        }
+
+    def current_projection(
+        self, stream: StreamKey, kind: str, subject: str, parser: str
+    ) -> dict | None:
+        category = FactKind(kind)
+        _uuid(subject)
+        _token(parser)
+        try:
+            row = self.shadow.current_for_stream(stream, category, subject, parser)
+            if row is None:
+                return None
+            key = ObservationKey(stream, row[0])
+            if self.shadow.locate(key) is None:
+                raise RepositoryUnavailable(
+                    "Current projection has no visible catalog evidence"
+                )
+            fields = json.loads(row[1])
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise RepositoryUnavailable("V2 Dynamic unavailable") from exc
+        return {
+            "site_id": self.site,
+            "source_id": stream.source_id,
+            "session_id": stream.session_id,
+            "generation_id": stream.generation_id,
+            "observed_sequence": row[0],
+            "kind": kind,
+            "subject": subject,
+            "parser_version": parser,
+            "fields": fields,
         }
 
     def observation(self, key: ObservationKey) -> dict | None:

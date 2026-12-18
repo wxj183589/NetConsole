@@ -19,3 +19,11 @@
 已配置的局点以外返回 404。没有观测亦返回 404，而不是补成离线或 0。运行期仓库校验失败返回 503。只读访问不会触碰 Shadow 中任何文件的内容。旧自动采集、SSH Relay 及采集任务自动恢复在该隔离工厂内走已有禁用采集分支；这不是产品所有旧接口的访问控制，不得用于现场或公开服务。
 
 回退：停止隔离进程，移除三个 `NETCONSOLE_V2_*` 变量，使用原来的产品启动入口；不搬迁数据、不改生产 Schema。真实 UI 与 H3C Raw 写入各由后续对应集成项验证。
+
+## 四域业务读取
+
+同一服务还开放三个按键定位的只读业务入口（均在同一站点前缀下）：
+
+- `/bindings/{authority}/{incarnation}/{domain}/{local_id}`：Static 返回相应设备稳定 UUID；不可用一个局部整数跨电脑推断身份。
+- `/streams/{source}/{session}/{generation}/batches/{first}/{last}/receipts`：Tasks 在同一只读事务中返回精确批次范围已有的各阶段回执摘要；不推算缺少的阶段。
+- `/streams/{source}/{session}/{generation}/current/{kind}/{subject}/{parser}`：Dynamic 返回指定流、类型、对象、解析器的最新投影、实际观测序号；对应的 History/Catalog 观测必须可见。保留 NULL 与 0 的区别。不推断跨流时间顺序，不为缺失数据补状态。
