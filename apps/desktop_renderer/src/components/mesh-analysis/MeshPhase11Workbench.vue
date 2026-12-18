@@ -28,6 +28,7 @@ const business = ref<MeshBusinessSummary | null>(null), aps = ref<MeshApSignal[]
 const apLoading = ref(false), parseLoading = ref(false), summaryError = ref('')
 let parseLoaded = false, parseGeneration = 0
 let parseController = new AbortController()
+const physicalApDraft = ref(''), physicalApScope = ref(''), apScopeNotice = ref('')
 const apTotal = ref(0), apPage = ref(1)
 const apRole = ref<'ACTIVE' | 'STANDBY' | 'ALL'>('ACTIVE'), apRadio = ref<number | undefined>()
 const weakSignalThreshold = ref<number | null>(null), apGoodThreshold = ref(30)
@@ -366,9 +367,11 @@ async function loadAps(): Promise<void> {
     }
     const values = {
       page: apPage.value, page_size: 100, ...scope.value,
+      ...(physicalApScope.value ? { physical_ap_mac: physicalApScope.value } : {}),
       link_role: apRole.value, radio: apRadio.value,
       ...(weakSignalThreshold.value == null ? {} : { weak_signal_threshold: weakSignalThreshold.value }),
     }
+    const requestedAp = physicalApScope.value
     const cacheKey = `${props.sessionId}|${JSON.stringify(values)}`
     const operationId = meshQueryTrace.begin('ap-signal-statistics', cacheKey)
     const cached = apCache.get(cacheKey)
@@ -385,6 +388,14 @@ async function loadAps(): Promise<void> {
     meshQueryTrace.cache(operationId, 'ap-signal-statistics', 'miss', 'page cache')
     const existing = apPending.get(cacheKey)
     const task = existing || listMeshApSignalStatistics(props.sessionId, tracedMeshValues(values, operationId), signal).then(result => {
+      if (requestedAp) {
+        const macKey = (mac: string | null | undefined) => (mac || '').trim().toLowerCase().replace(/[-:.]/g, '')
+        const key = macKey(requestedAp)
+        if (!/^[0-9a-f]{12}$/.test(key) || macKey(result.summary?.page_physical_ap_mac) !== key ||
+          result.items.some(row => row.match_status !== 'matched' || macKey(row.peer_ap_mac) !== key)) {
+          throw new Error('结果未确认所选物理 AP 范围，已停止展示。')
+        }
+      }
       meshQueryTrace.http(operationId, 'ap-signal-statistics', result)
       if (!signal.aborted) putApCache(cacheKey, result)
       return result
@@ -398,7 +409,7 @@ async function loadAps(): Promise<void> {
       apGoodThreshold.value = Number(result.summary?.good_threshold) || 30
       if (weakSignalThreshold.value == null) weakSignalThreshold.value = Number(result.summary?.warning_threshold) || 25
     }
-  } catch (error) { if (!signal.aborted) ElMessage.warning(String(error)) } finally { if (request === apRequest && local === auxGeneration) apLoading.value = false }
+  } catch (error) { if (!signal.aborted) { apScopeNotice.value = 'AP 统计查询失败：' + String(error); ElMessage.warning(String(error)) } } finally { if (request === apRequest && local === auxGeneration) apLoading.value = false }
 }
 async function changeWeakSignalThreshold(value: number | null): Promise<void> {
   if (value == null || !Number.isInteger(value) || value < 1 || value > apGoodThreshold.value) {
@@ -562,7 +573,18 @@ function switchWorkspace(value: Workspace): void {
   if (value === 'main') loadMain(); if (value === 'aps') void loadAps(); if (value === 'overview') { if (!business.value) void loadOverview(); if (!parseIssues.value.length) void loadIssues() }
 }
 function changeScope(): void { auxGeneration++; auxController.abort(); auxController = new AbortController(); business.value = null; emit('scopeChange', scope.value); void loadOverview(); if (workspace.value === 'main') changeFilters(); if (workspace.value === 'aps') void loadAps() }
-function openAp(row: MeshApSignal): void { resetMain(); filters.value.ap = row.peer_ap_mac || ''; filters.value.role = ''; switchWorkspace('main') }
+function applyApScope(value: string): void {
+  physicalApScope.value = value
+  apPage.value = 1; aps.value = []; apTotal.value = 0; apScopeNotice.value = ''
+  void loadAps()
+}
+function openAp(row: MeshApSignal): void {
+  if (row.match_status !== 'matched' || !row.peer_ap_mac) {
+    apScopeNotice.value = '这条记录没有已确认的物理 AP 身份，不能打开指定 AP 的历史。'
+    return
+  }
+  resetMain(); filters.value.ap = row.peer_ap_mac; filters.value.role = ''; switchWorkspace('main')
+}
 async function openContext(context: { ap?: string; radio?: number | null; start: string; end: string; focus?: string | null }): Promise<void> {
   resetMain(); autoSelect = !context.focus; filters.value.include_zero = false; filters.value.ap = context.ap || ''; filters.value.radio = context.radio ?? undefined; filters.value.role = 'ACTIVE'; windowRange.value = { start: context.start, end: context.end }; workspace.value = 'main'; emit('workspaceChange', 'main'); loadMain();
   if (context.focus) {
@@ -588,6 +610,7 @@ function refreshData(): void {
 }
 defineExpose({ openContext, switchWorkspace, refreshData, selectedLink, workspace })
 watch(() => props.sessionId, () => {
+  physicalApDraft.value = ''; physicalApScope.value = ''; apScopeNotice.value = ''; apPage.value = 1; apTotal.value = 0
   parseGeneration++; parseController.abort(); parseController = new AbortController(); parseLoaded = false; parseLoading.value = false
   resetMain(); cancelApRequest(); auxGeneration++; auxController.abort(); auxController = new AbortController(); cache.clear(); derivedMetricCache.clear(); rawSampleCache.clear(); rawFallbacks.clear(); legacySourceQueryCache.clear(); legacySourceQueryPending.clear(); legacyCompleteMetricCache.clear(); historyCache.clear(); recordsCache.clear(); apCache.clear(); apPending.clear(); recordsPending.clear(); loadedScopes.clear(); business.value = null; aps.value = []; parseIssues.value = []; meshQueryTrace.clear(); workspace.value = 'overview'; emit('workspaceChange', 'overview');
   domain.value = { start: props.session.first_sample_time || '', end: props.session.last_sample_time || '' }; windowRange.value = { start: stamp(Math.max(millis(domain.value.start) || 0, (millis(domain.value.end) || 0) - 300_000)), end: domain.value.end }; void loadOverview()
@@ -596,7 +619,7 @@ onDeactivated(() => { pageActive = false; panelObserver?.disconnect(); cancel();
 onActivated(() => { pageActive = true; panelElements.forEach(element => panelObserver?.observe(element)); if (workspace.value === 'main' && !Object.keys(groups.value).length) loadMain() })
 onBeforeUnmount(() => { pageActive = false; cancel(); cancelApRequest(); auxGeneration++; auxController.abort(); parseGeneration++; parseController.abort(); panelObserver?.disconnect(); cache.clear(); derivedMetricCache.clear(); rawSampleCache.clear(); rawFallbacks.clear(); legacySourceQueryCache.clear(); legacySourceQueryPending.clear(); legacyCompleteMetricCache.clear(); historyCache.clear(); recordsCache.clear(); apCache.clear(); apPending.clear(); recordsPending.clear(); meshQueryTrace.clear(); const target = globalThis as typeof globalThis & { [WORKBENCH_DIAGNOSTICS_GLOBAL]?: WorkbenchDiagnostics }; if (target[WORKBENCH_DIAGNOSTICS_GLOBAL]?.owner === workbenchDiagnosticsOwner) delete target[WORKBENCH_DIAGNOSTICS_GLOBAL] })
 function roleLabel(row: MeshLinkDetail): string { return row.link_count === 0 ? '未连接（LinkCnt=0）' : row.link_role === 'ACTIVE' ? '主用（ACTIVE）' : row.link_role === 'STANDBY' ? '备用（STANDBY）' : '未知' }
-const apColumns: NcTableColumn<MeshApSignal>[] = [{ key: 'peer_ap_name', label: 'AP 名称' }, { key: 'peer_ap_mac', label: 'AP MAC' }, { key: 'station', label: '归属站点' }, { key: 'section', label: '归属区间' }, { key: 'link_role', label: '链路角色', displayValue: row => row.link_role === 'ACTIVE' ? '主用（ACTIVE）' : '备用（STANDBY）' }, { key: 'radio', label: '射频口' }, { key: 'avg_rssi', label: '平均 RSSI' }, { key: 'min_rssi', label: '最低 RSSI' }, { key: 'last_rssi', label: '最近 RSSI' }, { key: 'signal_grade', label: '信号质量' }, { key: 'valid_sample_count', label: '有效采样' }, { key: 'weak_sample_count', label: '低于阈值' }, { key: 'weak_ratio', label: '低信号比例', displayValue: row => row.weak_ratio == null ? '暂无数据' : `${(row.weak_ratio * 100).toFixed(1)}%` }, { key: 'last_seen', label: '最近采样时间' }]
+const apColumns: NcTableColumn<MeshApSignal>[] = [{ key: 'peer_ap_name', label: 'AP 名称' }, { key: 'peer_ap_mac', label: 'AP MAC' }, { key: 'match_status', label: '物理身份', displayValue: row => row.match_status === 'matched' && row.peer_ap_mac ? '已匹配' : '未确认' }, { key: 'station', label: '归属站点' }, { key: 'section', label: '归属区间' }, { key: 'link_role', label: '链路角色', displayValue: row => row.link_role === 'ACTIVE' ? '主用（ACTIVE）' : '备用（STANDBY）' }, { key: 'radio', label: '射频口' }, { key: 'avg_rssi', label: '平均 RSSI' }, { key: 'min_rssi', label: '最低 RSSI' }, { key: 'last_rssi', label: '最近 RSSI' }, { key: 'signal_grade', label: '信号质量' }, { key: 'valid_sample_count', label: '有效采样' }, { key: 'weak_sample_count', label: '低于阈值' }, { key: 'weak_ratio', label: '低信号比例', displayValue: row => row.weak_ratio == null ? '暂无数据' : `${(row.weak_ratio * 100).toFixed(1)}%` }, { key: 'last_seen', label: '最近采样时间' }]
 const parseColumns: NcTableColumn<MeshParseIssue>[] = [{ key: 'severity', label: '级别' }, { key: 'code', label: '异常类型' }, { key: 'message', label: '简要原因' }]
 const recordColumns: NcTableColumn<MeshActiveBuildOrder>[] = [{ key: 'sequence', label: '序号' }, { key: 'local_radio', label: '射频口' }, { key: 'first_sample_time', label: '首次采样时间' }, { key: 'build_start_time', label: '建链开始时间', displayValue: row => row.link_count === 0 ? '—' : row.build_start_time }, { key: 'build_end_time', label: '建链结束时间', displayValue: row => row.link_count === 0 ? '—' : row.build_end_time }, { key: 'main_link_duration_seconds', label: '持续时长 (s)' }, { key: 'peer_ap_name', label: 'AP 名称' }, { key: 'peer_ap_mac', label: 'AP MAC' }, { key: 'peer_radio', label: '对端射频口' }, { key: 'build_result', label: '链路状态', displayValue: row => ({ normal: '正常', short: '短时建链', pingpong: '乒乓切换', UNCONNECTED: '未连接' }[row.build_result] || row.build_result) }, { key: 'avg_mr_rssi', label: '平均 RSSI' }, { key: 'min_mr_rssi', label: '最低 RSSI' }, { key: 'p10_mr_rssi', label: 'P10 RSSI' }]
 const historyColumns: NcTableColumn<MeshLinkDetail>[] = [{ key: 'timestamp', label: '采样时间' }, { key: 'peer_ap_name', label: 'AP 名称' }, { key: 'peer_ap_mac', label: 'AP MAC' }, { key: 'local_radio', label: '射频口' }, { key: 'peer_radio', label: '对端射频口' }, { key: 'link_role', label: '历史角色', displayValue: roleLabel }, { key: 'link_count', label: '链路数量' }, { key: 'local_rssi_db', label: '本端 RSSI' }, { key: 'peer_rssi_db', label: '对端 RSSI' }]
@@ -618,7 +641,9 @@ function latest(key: MeshBusinessMetricKey): string { const lines = groups.value
   <div v-else-if="['links', 'rssi', 'switches', 'artifacts'].includes(workspace)"><slot name="external" /></div>
   <div v-else-if="workspace === 'aps'">
     <div class="phase11-ap-filters"><span>弱信号阈值（RSSI 日志值）</span><el-input v-model.number="weakSignalThreshold" type="number" :min="1" :max="apGoodThreshold" :disabled="apLoading" @change="changeWeakSignalThreshold(Number($event))" /><span>低于阈值判为信号较差；良好阈值 {{ apGoodThreshold }}</span><el-select v-model="apRole" aria-label="AP 链路角色" @change="apPage = 1; loadAps()"><el-option value="ACTIVE" label="主用（ACTIVE）" /><el-option value="STANDBY" label="备用（STANDBY）" /><el-option value="ALL" label="全部角色" /></el-select><el-select v-model="apRadio" clearable aria-label="AP 射频口" placeholder="全部射频口" @change="apPage = 1; loadAps()"><el-option :value="1" label="射频口 1" /><el-option :value="2" label="射频口 2" /></el-select></div>
-    <p class="phase11-secondary">{{ apTotal }} 条 AP / 射频口 / 链路角色统计 · 点击查看历史链路与同期指标</p>
+    <label>精确筛选物理 AP MAC <el-input v-model="physicalApDraft" aria-label="精确筛选物理 AP MAC" clearable placeholder="留空显示当前会话全部 AP" @change="applyApScope" /></label>
+    <p v-if="apScopeNotice" role="status">{{ apScopeNotice }}</p>
+    <p class="phase11-secondary">{{ apTotal }} 条 AP / 射频口 / 链路角色统计 · 仅已匹配的物理 AP 可查看历史链路与同期指标</p>
     <NcDataTable table-id="mesh-phase11-aps:v3" route-key="/rail-transit/mesh-analysis" :data="aps" :columns="apColumns" :loading="apLoading" @row-click="openAp" empty-text="当前角色、射频口和范围内暂无有效 RSSI 数据" />
     <el-pagination v-model:current-page="apPage" :page-size="100" :total="apTotal" layout="prev,pager,next" @current-change="loadAps" />
   </div>

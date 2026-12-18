@@ -1193,6 +1193,7 @@ def ap_signal_statistics(
     request: Request,
     session_id: str,
     site_id: str = Query(default="", max_length=100),
+    physical_ap_mac: str = Query(default="", max_length=32),
     query: str = Query(default="", max_length=200),
     station: str = Query(default="", max_length=200),
     signal_grade: str = Query(default="", max_length=30),
@@ -1212,6 +1213,7 @@ def ap_signal_statistics(
         lambda: _service(request).list_ap_signal_statistics(
             _site_id(request, site_id),
             session_id,
+            physical_ap_mac=physical_ap_mac,
             query=query,
             station=station,
             signal_grade=signal_grade,

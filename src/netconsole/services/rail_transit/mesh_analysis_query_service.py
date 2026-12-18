@@ -3125,6 +3125,7 @@ class MeshAnalysisQueryService:
         site_id: str,
         session_id: str,
         *,
+        physical_ap_mac: str = "",
         query: str = "",
         station: str = "",
         signal_grade: str = "",
@@ -3140,7 +3141,9 @@ class MeshAnalysisQueryService:
         trace: bool = False,
         operation_id: str = "",
     ) -> MeshApStatisticsPageDTO:
-        from netconsole.services.mesh_business_statistics import statistics_page
+        from netconsole.services.mesh_business_statistics import canonical_ap_scope, statistics_page
+
+        ap_scope = canonical_ap_scope(physical_ap_mac)
 
         result = self.business_statistics(
             site_id,
@@ -3158,6 +3161,7 @@ class MeshAnalysisQueryService:
             result["aps"],
             page=current,
             page_size=size,
+            physical_ap_mac=ap_scope,
             query=query,
             station=station,
             grade=signal_grade,
@@ -3166,6 +3170,9 @@ class MeshAnalysisQueryService:
         )
         query_trace = result.get("_query_trace", {})
         summary = dict(result["summary"])
+        if ap_scope:
+            # Page scope only; legacy summary totals still describe the whole session.
+            summary["page_physical_ap_mac"] = ap_scope
         if query_trace:
             summary.update({key: query_trace.get(key) for key in ("query_duration_ms", "sql_query_count", "query_kind", "query_id", "operation_id")})
         return MeshApStatisticsPageDTO(

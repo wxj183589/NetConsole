@@ -676,3 +676,40 @@ def test_mesh_import_preview_accepts_four_multipart_files_with_same_basename(
     assert len({item["member_id"] for item in payload["items"]}) == 4
     assert [item["original_name"] for item in payload["items"]] == ["meshlog.log"] * 4
     assert all("__uploads__" not in item["stored_filename"] for item in payload["items"])
+
+def test_physical_ap_scope_is_exact_session_projection_and_readonly(tmp_path: Path) -> None:
+    paths, session_id, detail, raw, report = create_mesh_analysis_fixture(tmp_path)
+    # Synthetic aliases and a conflicting sample must never identify the selected AP.
+    db = sqlite3.connect(detail)
+    try:
+        with db:
+            db.execute("UPDATE mesh_links SET peer_ap_name='同名'")
+            db.execute("UPDATE mesh_links SET peer_identity_status='ambiguous' WHERE id=3")
+    finally:
+        db.close()
+    app = create_app(RuntimeMode.TEST, paths=paths, frontend_dist=tmp_path / "missing-dist")
+    app.state.mesh_analysis_query_service = MeshAnalysisQueryService(paths, base_query=EmptyBaseQuery())
+    url = f"/api/rail-transit/mesh-analysis/sessions/{quote(session_id, safe='')}/ap-signal-statistics"
+    before = [_fingerprint(p) for p in (detail, raw, report)]
+    with TestClient(app) as client:
+        def page(**kwargs):
+            response = client.get(url, params={"site_id": "demo", **kwargs})
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        all_rows = page()
+        assert "page_physical_ap_mac" not in all_rows["summary"]
+        assert all_rows["total"] == 3
+        assert all_rows["items"] == page(physical_ap_mac="")["items"]
+        for mac in ("0000-0000-0010", "00:00:00:00:00:10", "000000000010"):
+            selected = page(physical_ap_mac=mac)
+            assert selected["summary"]["page_physical_ap_mac"] == "0000-0000-0010"
+            assert selected["total"] == 1
+            row = selected["items"][0]
+            assert (row["peer_ap_mac"], row["match_status"], row["valid_sample_count"]) == ("0000-0000-0010", "matched", 1)
+        assert page(physical_ap_mac="00000000001f")["total"] == 0  # raw peer only
+        assert page(physical_ap_mac="000000000010", page=2, page_size=1)["items"] == []
+        assert page(physical_ap_mac="000000000010", link_role="STANDBY")["total"] == 0
+        for invalid in ("同名", "127.0.0.1", "0010", "   "):
+            assert client.get(url, params={"site_id":"demo", "physical_ap_mac":invalid}).status_code == 422
+    assert before == [_fingerprint(p) for p in (detail, raw, report)]
