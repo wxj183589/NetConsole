@@ -180,3 +180,25 @@ def test_receipt_rejects_competing_ranges_in_same_stream_only(shadow):
         BatchKey(obs(1, 20).key.stream, 4, 5),
     ):
         assert shadow.receipt(batch, "persisted", "b" * 64) is ReplayDisposition.NEW
+
+
+def test_bounded_chunk_equivalent_to_replay_and_rolls_back_on_conflict(shadow):
+    initial = [obs(n) for n in range(1, 8)]
+    assert shadow.record_many(iter(initial)) == (7, 0)
+    assert shadow.record_many(iter(initial)) == (0, 7)
+    different = replace(obs(3), raw=RawObject.from_bytes(uid(1), b"changed"))
+    with pytest.raises(ValueError, match="different content"):
+        shadow.record_many(iter([obs(10), different]))
+    assert shadow.locate(obs(10).key) is None
+    assert shadow.locate(obs(3).key)[0] == initial[2].raw.sha256
+    with pytest.raises(ValueError, match="exceeds"):
+        shadow.record_many(obs(n) for n in range(11, 268))
+    assert shadow.locate(obs(11).key) is None
+
+
+def test_chunk_wrong_site_has_no_partial_new_observations(shadow):
+    other_key = ObservationKey(StreamKey(uid(13), uid(2), uid(3), uid(4)), 2)
+    other = replace(obs(), key=other_key, raw=RawObject.from_bytes(uid(13), b"same"))
+    with pytest.raises(ValueError, match="wrong site"):
+        shadow.record_many([obs(14), other])
+    assert shadow.locate(obs(14).key) is None

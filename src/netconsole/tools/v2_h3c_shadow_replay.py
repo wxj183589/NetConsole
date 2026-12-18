@@ -121,8 +121,8 @@ def replay_h3c_shadow(
     plan = BatchPlan(batch, expected_manifest_sha256, tuple(Projection(step, _sha(data)) for step, data in payloads))
     state = journal.begin(plan)
     if Step.HISTORY not in state.completed_steps:
+        shadow.record_many(f.envelope for f in facts)
         for f in facts:
-            shadow.record(f.envelope)
             shadow.fact(f.envelope.key, f.kind, f.subject, _PARSER, f.payload())
         state = journal.apply(plan, *payloads[0])
     _verify_history(shadow, facts)

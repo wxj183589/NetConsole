@@ -9,6 +9,7 @@ import stat
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from enum import Enum
+from itertools import islice
 from pathlib import Path
 from typing import Iterator
 
@@ -255,14 +256,13 @@ class Shadow:
                 (device, node, evidence),
             )
 
-    def record(self, envelope: ObservationEnvelope):
-        """Catalog content-addressed raw locator; does not assert bytes exist or were fsynced."""
+    def _observation_row(self, envelope: ObservationEnvelope):
         if (
-            not isinstance(envelope, ObservationEnvelope)
+            type(envelope) is not ObservationEnvelope
             or envelope.key.stream.site_id != self.site
         ):
             raise ValueError("wrong site or type")
-        row = (
+        return (
             *_key(envelope.key),
             envelope.raw.sha256,
             envelope.raw.byte_length,
@@ -271,8 +271,29 @@ class Shadow:
             envelope.role.value,
             envelope.metadata_sha256,
         )
+
+    def record(self, envelope: ObservationEnvelope):
+        """Catalog a raw locator; does not assert that its bytes were fsynced."""
+        row = self._observation_row(envelope)
         with self._db(Domain.HISTORY, write=True) as db:
             return _insert(db, "observation", _IDS.split(","), row)
+
+    def record_many(self, envelopes):
+        """One bounded shadow History transaction for up to 256 observations.
+
+        An identity conflict rolls the entire chunk back. Chunk publication and
+        cross-domain recovery still require the caller's verified manifest/journal.
+        """
+        rows = [self._observation_row(e) for e in islice(envelopes, 257)]
+        if len(rows) > 256:
+            raise ValueError("shadow History chunk exceeds 256 observations")
+        if not rows:
+            return 0, 0
+        added = 0
+        with self._db(Domain.HISTORY, write=True) as db:
+            for row in rows:
+                added += _insert(db, "observation", _IDS.split(","), row) is ReplayDisposition.NEW
+        return added, len(rows) - added
 
     def locate(self, key: ObservationKey):
         if not isinstance(key, ObservationKey) or key.stream.site_id != self.site:

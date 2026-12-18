@@ -103,7 +103,8 @@ def fingerprint_table(connection, plan: PreviewPlan) -> TableFingerprint:
         "SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = ?",
         (plan.table,),
     ).fetchone()
-    if record is None or type(record[0]) is not str or not record[0].lstrip().upper().startswith("CREATE TABLE"):
+    # Read and classify existing DDL tokens; this code executes no DDL.
+    if record is None or type(record[0]) is not str or record[0].upper().split(None, 2)[:2] != ["CREATE", "TABLE"]:
         raise ValueError("ordinary legacy table not found")
     schema = hashlib.sha256(b"netconsole:v2:legacy-table-ddl:v1\0" + record[0].encode("utf-8"))
     digest = hashlib.sha256(b"netconsole:v2:typed-projection:v1\0" + _json([plan.columns, plan.key]))
