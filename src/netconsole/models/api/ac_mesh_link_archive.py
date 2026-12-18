@@ -78,17 +78,23 @@ class AcMeshArchiveApEvidenceDTO(ApiModel):
     identity_revision: int | None
 
 
+ArchiveSectionLabelStatus = Literal["archive_label_only", "archive_labels_disagree", "archive_label_missing"]
+
+
 class AcMeshArchiveVehicleApObservationDTO(ApiModel):
     link_id: int
     car_end_label: str | None
     link_status: str | None
     rssi: int | None
     scope_status: Literal["same_mapping", "other_mapping", "unlocated"]
+    section_label: str | None
+    section_label_status: ArchiveSectionLabelStatus
 
 
 class AcMeshArchiveVehicleApContextDTO(AcMeshArchiveApEvidenceDTO):
     source_type: Literal["AC_MESH_LINK_ARCHIVE"]
     items: list[AcMeshArchiveVehicleApObservationDTO]
+    section_label_status: ArchiveSectionLabelStatus
     truncated: bool
 
 

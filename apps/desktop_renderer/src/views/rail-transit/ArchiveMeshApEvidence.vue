@@ -8,11 +8,14 @@ interface Evidence {
   train_id: string | null; car_end_label: string | null; ac_time: string | null; resolution: string
   entity_id: string | null; section: string | null; identity_source: string | null; identity_revision: number | null
 }
+type ArchiveSectionLabelStatus = 'archive_label_only' | 'archive_labels_disagree' | 'archive_label_missing'
 interface VehicleApContext extends Evidence {
   source_type: 'AC_MESH_LINK_ARCHIVE'
+  section_label_status?: ArchiveSectionLabelStatus
   items: Array<{
     link_id: number; car_end_label: string | null; link_status: string | null; rssi: number | null
     scope_status: 'same_mapping' | 'other_mapping' | 'unlocated'
+    section_label?: string | null; section_label_status?: ArchiveSectionLabelStatus
   }>
   truncated: boolean
 }
@@ -72,9 +75,19 @@ const matched = computed(() => record.value?.resolution === 'matched' && !!recor
 const canInspectVehicle = computed(() => matched.value && !!record.value?.train_id
   && !!record.value.ac_time && !!record.value.section)
 const vehicleScopeLabels: Record<VehicleApContext['items'][number]['scope_status'], string> = {
-  same_mapping: '同一 AP 与区间',
-  other_mapping: '另一条已定位映射，不计入本范围',
-  unlocated: '未定位，不归入此 AP 或区间',
+  same_mapping: '与锚点同一归档 AP 映射及标签',
+  other_mapping: '不同归档映射或标签，不计入锚点范围',
+  unlocated: '未定位，不归入此 AP 或区间标签',
+}
+
+function sectionLabelEvidence(item: VehicleApContext['items'][number]): string {
+  const label = typeof item.section_label === 'string' && item.section_label ? item.section_label : ''
+  switch (item.section_label_status) {
+    case 'archive_labels_disagree': return label ? `${label} · 同一 AP 的归档标签不一致` : '标签证据不足'
+    case 'archive_label_only': return label ? `${label} · 仅有归档标签` : '标签证据不足'
+    case 'archive_label_missing': return '未记录可用标签'
+    default: return '未返回逐行标签证据'
+  }
 }
 
 async function inspectVehicleContext() {
@@ -122,14 +135,17 @@ const labels: Record<string, string> = {ambiguous:'存在多个身份候选', in
     <p v-if="contextLoading">正在读取同一 AC 快照中的车辆记录…</p>
     <p v-if="contextError" role="alert">{{ contextError }}</p>
     <div v-if="vehicleContext" aria-label="同批车辆链路">
-      <h4>{{ vehicleContext.train_id }} · {{ vehicleContext.entity_id }} · {{ vehicleContext.section }}</h4>
+      <h4>{{ vehicleContext.train_id }} · {{ vehicleContext.entity_id }}</h4>
+      <p>锚点归档标签：{{ vehicleContext.section }} · 工程区间未确认。</p>
+      <p v-if="vehicleContext.section_label_status === 'archive_labels_disagree'" role="status">同一 AP 在已返回记录中的归档标签不一致，不能确认工程区间归属。</p>
       <p>AC 原样时间：{{ vehicleContext.ac_time }}。仅比较同快照的链路观测，不代表经过次数、切换或丢包。</p>
       <p v-if="vehicleContext.truncated">只显示前 100 条该车辆记录。</p>
       <table>
-        <thead><tr><th scope="col">归档行</th><th scope="col">端别</th><th scope="col">链路状态</th><th scope="col">RSSI 原值</th><th scope="col">范围证据</th></tr></thead>
+        <thead><tr><th scope="col">归档行</th><th scope="col">端别</th><th scope="col">链路状态</th><th scope="col">RSSI 原值</th><th scope="col">范围证据</th><th scope="col">归档区间标签证据</th></tr></thead>
         <tbody><tr v-for="item in vehicleContext.items" :key="item.link_id">
           <td>{{ item.link_id }}</td><td>{{ item.car_end_label || '未明确' }}</td><td>{{ item.link_status || '未记录' }}</td>
           <td>{{ item.rssi ?? '未记录' }}</td><td>{{ vehicleScopeLabels[item.scope_status] }}</td>
+          <td>{{ sectionLabelEvidence(item) }}</td>
         </tr></tbody>
       </table>
     </div>

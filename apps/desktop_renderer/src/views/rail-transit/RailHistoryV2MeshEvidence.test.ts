@@ -14,9 +14,15 @@ it('opens the actual mesh archive event table and inspects only the selected rec
   vi.mocked(apiRequest).mockImplementation(async url => {
     if (url.includes('/archive/links/')) {
       requests.push(url)
-      if (url.includes('/vehicle-ap-context?')) return {...anchor, source_type:'AC_MESH_LINK_ARCHIVE', truncated:true, items:[
-        {link_id:9, car_end_label:'TC1', link_status:'Blocking', rssi:0, scope_status:'same_mapping'},
-        {link_id:10, car_end_label:null, link_status:'Forwarding', rssi:null, scope_status:'unlocated'},
+      if (url.includes('/vehicle-ap-context?')) return {...anchor, source_type:'AC_MESH_LINK_ARCHIVE', truncated:true, section_label_status:'archive_labels_disagree', items:[
+        {link_id:9, car_end_label:'TC1', link_status:'Blocking', rssi:0, scope_status:'same_mapping',
+          section_label:'A/B', section_label_status:'archive_labels_disagree'},
+        {link_id:10, car_end_label:null, link_status:'Forwarding', rssi:null, scope_status:'unlocated',
+          section_label:null, section_label_status:'archive_label_missing'},
+        {link_id:11, car_end_label:'TC2', link_status:'Blocking', rssi:18, scope_status:'other_mapping',
+          section_label:'<未证区间>', section_label_status:'archive_labels_disagree'},
+        {link_id:12, car_end_label:'TC1', link_status:'Forwarding', rssi:23, scope_status:'other_mapping',
+          section_label:'C/D', section_label_status:'archive_label_only'},
       ]}
       return anchor
     }
@@ -45,10 +51,18 @@ it('opens the actual mesh archive event table and inspects only the selected rec
     await w.findAll('[aria-label="归档 AP 身份证据"] button')[1]!.trigger('click'); await flushPromises()
     expect(requests[1]).toContain('links/9/vehicle-ap-context?expected_site_id=sim&snapshot_id=3&session_id=S')
     const context = w.get('[aria-label="同批车辆链路"]')
-    expect(context.text()).toContain('train-Q · ap-Q · A/B')
+    expect(context.text()).toContain('train-Q · ap-Q')
+    expect(context.text()).toContain('锚点归档标签：A/B · 工程区间未确认')
+    expect(context.get('[role="status"]').text()).toContain('归档标签不一致')
     expect(context.text()).toContain(row.ac_time)
     expect(context.text()).toContain('只显示前 100 条')
     expect(context.findAll('tbody tr')[0]!.findAll('td')[3]!.text()).toBe('0')
-    expect(context.findAll('tbody tr')[1]!.text()).toContain('未定位，不归入此 AP 或区间')
+    const visible = context.findAll('tbody tr')
+    expect(visible[0]!.text()).toContain('A/B · 同一 AP 的归档标签不一致')
+    expect(visible[1]!.text()).toContain('未定位，不归入此 AP 或区间标签')
+    expect(visible[1]!.text()).toContain('未记录可用标签')
+    expect(visible[2]!.text()).toContain('<未证区间> · 同一 AP 的归档标签不一致')
+    expect(visible[2]!.html()).toContain('&lt;未证区间&gt;')
+    expect(visible[3]!.text()).toContain('C/D · 仅有归档标签')
   } finally { w.unmount(); clearSiteContext() }
 })

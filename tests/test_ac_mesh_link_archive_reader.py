@@ -259,12 +259,25 @@ def test_product_vehicle_context_uses_same_source_clock_train_and_mapping(tmp_pa
         assert page["truncated"] and len(page["items"]) == 100
         items = {row["link_id"]: row for row in page["items"]}
         assert not {9, 10, 11, 12, 13} & items.keys()
-        assert items[1] == {"link_id": 1, "car_end_label": "TC2", "link_status": "Forwarding", "rssi": 0, "scope_status": "same_mapping"}
+        assert page["section_label_status"] == "archive_labels_disagree"
+        assert "section_uid" not in page
+        assert items[1] == {
+            "link_id": 1, "car_end_label": "TC2", "link_status": "Forwarding", "rssi": 0,
+            "scope_status": "same_mapping", "section_label": "S1/S2",
+            "section_label_status": "archive_labels_disagree",
+        }
         assert items[2]["scope_status"] == "same_mapping"
         assert items[2]["car_end_label"] == "TC1" and items[2]["rssi"] is None
         assert items[3]["car_end_label"] is None
         assert all(items[i]["scope_status"] == "unlocated" for i in (3, 6, 14))
         assert all(items[i]["scope_status"] == "other_mapping" for i in (4, 5, 7, 8))
+        # Different AP or mapping revision is not an internal label discrepancy.
+        assert items[4]["section_label_status"] == items[5]["section_label_status"] == "archive_label_only"
+        # The same AP/revision is still the same evidence key using another verified alias source.
+        assert items[7]["section_label_status"] == items[8]["section_label_status"] == "archive_labels_disagree"
+        assert items[8]["section_label"] == "A/B"
+        assert all(items[i]["section_label"] is None for i in (3, 6, 14))
+        assert all(items[i]["section_label_status"] == "archive_label_missing" for i in (3, 6, 14))
         assert inspect(9).status_code == 422  # Anchor clock contradicts its snapshot.
         assert inspect(6).status_code == 422  # Anchor has no recorded section.
         assert inspect(snapshot_id=2).status_code == inspect(session_id="session-2").status_code == 404
@@ -272,3 +285,109 @@ def test_product_vehicle_context_uses_same_source_clock_train_and_mapping(tmp_pa
         assert inspect().status_code == 409
         assert inspect(expected_site_id="legacy").status_code == 422
     assert [hashlib.sha256(path.read_bytes()).hexdigest() for path in watched] == before
+
+
+def test_vehicle_label_evidence_scope_is_visible_batch_not_an_engineering_lookup(tmp_path):
+    import json
+    from contextlib import closing
+
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend.api.main import create_app
+    from netconsole.core.database import Database
+    from netconsole.core.runtime_mode import RuntimeMode
+    from netconsole.services.site_manager import SiteManager
+
+    def seed(connection, *, variant):
+        for field in ("identity_entity_id TEXT", "identity_revision INTEGER", "identity_source TEXT",
+                      "identity_status TEXT", "matched_ap_mac TEXT", "matched_section TEXT", "identity_reason TEXT"):
+            connection.execute(f"ALTER TABLE vehicle_mr_online_links ADD COLUMN {field}")
+        connection.execute(
+            """UPDATE vehicle_mr_online_links SET identity_entity_id='stable-ap', identity_revision=3,
+                       identity_status='matched', matched_ap_mac='02:00:00:00:00:01',
+                       matched_section='同名区间', identity_source='exact_inventory'"""
+        )
+        for row_id in range(2, 103 if variant == "limited" else 4):
+            changes = ""
+            if row_id == 102:
+                changes = ", matched_section='未显示候选的其他标签'"
+            if variant == "same-id-other-site" and row_id == 2:
+                changes = ", matched_section='另一局点当时的标签'"
+            if row_id == 3 and variant == "limited":
+                changes = ", ac_time='2026-11-20 17:14:44', matched_section='相邻时刻不应比较'"
+            connection.execute("CREATE TEMP TABLE sample AS SELECT * FROM vehicle_mr_online_links WHERE id=1")
+            connection.execute(f"UPDATE sample SET id=?{changes}", (row_id,))
+            connection.execute("INSERT INTO vehicle_mr_online_links SELECT * FROM sample")
+            connection.execute("DROP TABLE sample")
+
+    paths = _build_archive(tmp_path, site_id="sim", seed=lambda conn: seed(conn, variant="limited"))
+    _build_archive(tmp_path, site_id="other", seed=lambda conn: seed(conn, variant="same-id-other-site"))
+    engineering_db = Database(paths.site_db_path("sim"))
+    engineering_db.path.parent.mkdir(parents=True, exist_ok=True)
+    engineering_db.initialize()
+    # A plausible exact AP ID, nearby authored time and current stable IDs
+    # still do not supply an archived observation-to-assignment reference.
+    assignment = {
+        "ap_identity_entity_id": "stable-ap",
+        "station_uid": "fixture-engineering-station",
+        "section_uid": "fixture-engineering-section",
+        "section_name": "同名区间",
+        "area_type": "section",
+        "direction": "up",
+        "updated_at": "2026-11-20T17:14:40+00:00",
+    }
+    with closing(engineering_db.connect()) as conn, conn:
+        conn.execute(
+            """INSERT INTO rail_infra_node(node_uid, node_type, code, official_name)
+               VALUES('fixture-engineering-station','station','synthetic','同名车站')"""
+        )
+        conn.execute(
+            """INSERT INTO rail_infra_ap_assignment(
+                   ap_identity_entity_id, station_uid, section_uid, area_type, direction, updated_at
+               ) VALUES('stable-ap','fixture-engineering-station','fixture-engineering-section',
+                        'section','up','2026-11-20T17:14:40+00:00')"""
+        )
+        conn.execute(
+            """INSERT INTO rail_infra_relation_history(
+                   event_id, relation_type, relation_id, action, source_uid, target_uid, after_json, changed_at
+               ) VALUES('fixture-audit','ap_engineering_assignment','fixture-relation','create','stable-ap',
+                        'fixture-engineering-station',?,'2026-11-20T17:14:40+00:00')""",
+            (json.dumps(assignment, ensure_ascii=False),),
+        )
+    with closing(engineering_db.connect_readonly()) as conn:
+        audit_before = tuple(conn.iterdump(filter="rail_infra_relation_history"))
+    watched = [
+        file
+        for site in ("sim", "other")
+        for file in (
+            AcMeshLinkArchiveReader(paths, site_id=site).database_path,
+            paths.ac_mesh_link_snapshot_dir(site, "session-1") / "raw" / "mesh_link_raw.log",
+        )
+    ]
+    before = [file.read_bytes() for file in watched]
+    manager = SiteManager(paths)
+    manager.switch_site("sim")
+    with TestClient(create_app(RuntimeMode.TEST, paths=paths)) as client:
+        def inspect(site, row_id=1):
+            return client.get(f"/api/ac-management/mesh-links/archive/links/{row_id}/vehicle-ap-context", params={
+                "expected_site_id": site, "snapshot_id": 1, "session_id": "session-1",
+            })
+
+        page = inspect("sim").json()
+        assert "fixture-engineering" not in json.dumps(page)
+        assert "fixture-audit" not in json.dumps(page)
+        assert page["truncated"] and page["section_label_status"] == "archive_label_only"
+        assert not {3, 102} & {row["link_id"] for row in page["items"]}
+        assert all(row["section_label"] == "同名区间" for row in page["items"])
+        # An anchor beyond the cap is itself still positive evidence for its own label.
+        later_anchor = inspect("sim", 102).json()
+        assert later_anchor["section"] == "未显示候选的其他标签"
+        assert later_anchor["section_label_status"] == "archive_labels_disagree"
+        manager.switch_site("other")
+        assert inspect("sim").status_code == 409
+        other = inspect("other").json()
+        assert other["site_id"] == "other" and other["section_label_status"] == "archive_labels_disagree"
+        assert [row["section_label"] for row in other["items"]] == ["同名区间", "另一局点当时的标签", "同名区间"]
+    assert [file.read_bytes() for file in watched] == before
+    with closing(engineering_db.connect_readonly()) as conn:
+        assert tuple(conn.iterdump(filter="rail_infra_relation_history")) == audit_before

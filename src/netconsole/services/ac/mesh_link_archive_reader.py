@@ -486,24 +486,34 @@ class AcMeshLinkArchiveReader:
                     ORDER BY id LIMIT ?""",
                 (snapshot_id, session_id, anchor["train_id"], anchor["ac_time"], _VEHICLE_CONTEXT_LIMIT + 1),
             ).fetchall()
-        items = []
+        # Inspect labels only within the already returned batch. Comparing the
+        # same AP at one stored identity revision is not an engineering join.
+        labels = {_section_label_identity(scope): {scope[-1]}}
+        observations = []
         for row in candidates[:_VEHICLE_CONTEXT_LIMIT]:
             candidate = dict(row)
             projected = _project_ap_evidence(candidate)
             mapping = _stored_mapping(candidate, projected)
-            items.append({
-                "link_id": candidate["id"],
-                "car_end_label": projected["car_end_label"],
-                "link_status": _evidence_text(candidate, "status"),
-                "rssi": candidate["rssi"] if type(candidate["rssi"]) is int else None,
-                "scope_status": "same_mapping" if mapping == scope else (
-                    "other_mapping" if mapping else "unlocated"
-                ),
-            })
+            if mapping:
+                labels.setdefault(_section_label_identity(mapping), set()).add(mapping[-1])
+            observations.append((candidate, projected, mapping))
+
+        items = [{
+            "link_id": candidate["id"],
+            "car_end_label": projected["car_end_label"],
+            "link_status": _evidence_text(candidate, "status"),
+            "rssi": candidate["rssi"] if type(candidate["rssi"]) is int else None,
+            "scope_status": "same_mapping" if mapping == scope else (
+                "other_mapping" if mapping else "unlocated"
+            ),
+            "section_label": mapping[-1] if mapping else None,
+            "section_label_status": _section_label_status(mapping, labels),
+        } for candidate, projected, mapping in observations]
         return {
             "site_id": self.site_id, "link_id": link_id, "snapshot_id": snapshot_id,
             "session_id": session_id, "source_type": AC_MESH_LINK_ARCHIVE,
             **evidence, "items": items, "truncated": len(candidates) > _VEHICLE_CONTEXT_LIMIT,
+            "section_label_status": _section_label_status(scope, labels),
         }
 
     def _link(self, row: sqlite3.Row | tuple[object, ...]) -> AcMeshLinkArchiveLink:
@@ -607,6 +617,19 @@ def _stored_mapping(record: dict, evidence: dict) -> tuple | None:
         evidence["entity_id"], normalize_mac_key(record.get("matched_ap_mac")),
         evidence["identity_source"], evidence["identity_revision"], evidence["section"],
     )
+
+
+def _section_label_identity(mapping: tuple) -> tuple:
+    entity, physical_mac, _source, revision, _label = mapping
+    return entity, physical_mac, revision
+
+
+def _section_label_status(mapping: tuple | None, labels: dict[tuple, set[str]]) -> str:
+    if not mapping:
+        return "archive_label_missing"
+    if len(labels[_section_label_identity(mapping)]) > 1:
+        return "archive_labels_disagree"
+    return "archive_label_only"
 
 
 def _optional_int(value: object) -> int | None:
