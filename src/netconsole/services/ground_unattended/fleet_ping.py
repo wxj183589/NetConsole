@@ -967,7 +967,10 @@ class FleetPingSupervisor:
                     site=self.site_id, session=self._capture_session, generation=generation,
                     roster=capture_roster,
                 )
-                capture_kwargs["persist_output"] = capture.persist
+                if capture.persist_timed is not None:
+                    capture_kwargs["persist_timed_output"] = capture.persist_timed
+                else:
+                    capture_kwargs["persist_output"] = capture.persist
                 if self.collect_only:
                     capture_kwargs["parse_output"] = False
                     with self._lock:

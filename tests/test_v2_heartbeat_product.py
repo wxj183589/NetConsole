@@ -74,12 +74,18 @@ def owner(monkeypatch, tmp_path, request):
         )
         repo.save_heartbeat_config(HeartbeatConfigDTO(enabled=True, warmup_seconds=0))
         mode = getattr(request, "param", CollectionMode.STANDARD)
-        mode, expects_incomplete = mode if isinstance(mode, tuple) else (mode, False)
+        timed = False
+        if isinstance(mode, tuple):
+            mode, expects_incomplete, *extra = mode
+            timed = bool(extra and extra[0])
+        else:
+            expects_incomplete = False
         sink = HeartbeatV2Output(
             "demo",
             SITE,
             run_root / "v2-capture",
             mode=mode,
+            timed_witness=timed,
         )
         supervisor = HeartbeatSupervisor(
             paths,

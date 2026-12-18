@@ -311,8 +311,10 @@ def _verified(file: BinaryIO, *, pin: SealedTransferPin | None, collected: list[
         ):
             raise ValueError("transfer differs from the registered shard descriptor or finite range")
         if collected is not None and (
-            seal.confirmed_count != count or descriptor is not None or seal.raw_byte_count > byte_limit
+            seal.confirmed_count != count or (shard is None and descriptor is not None) or seal.raw_byte_count > byte_limit
         ):
+            if shard is not None:
+                raise ValueError("registered shard exceeds the exact receiver count or byte limit")
             if count == 1:
                 raise ValueError("one descriptor-free observation within the receiver byte limit required")
             raise ValueError("descriptor-free batch must match the enrolled count and receiver byte limit")
@@ -357,14 +359,23 @@ def read_sealed_batch(
     return _read_enrolled(path, expected, count=count, byte_limit=byte_limit)
 
 
-def _read_enrolled(path, expected, *, count, byte_limit):
+def read_registered_shard(
+    path: Path, *, expected: SealedTransferPin, shard: RegisteredShardProfile, count: int,
+) -> tuple[SealedTransferReport, tuple[Received, ...]]:
+    """Collect at most one small registered shard, with exact count and independent pins."""
+    if type(shard) is not RegisteredShardProfile or type(count) is not int or not 1 <= count <= MAX_RECEIVER_RECORDS:
+        raise ValueError("explicit bounded receiver shard admission required")
+    return _read_enrolled(path, expected, count=count, byte_limit=MAX_RECEIVER_BATCH_BYTES, shard=shard)
+
+
+def _read_enrolled(path, expected, *, count, byte_limit, shard=None):
     _guard(path)
     if type(expected) is not SealedTransferPin:
         raise ValueError("independent transfer pin required")
     items: list[Received] = []
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
-            report = _verified(file, pin=expected, collected=items, byte_limit=byte_limit, count=count)
+            report = _verified(file, pin=expected, collected=items, byte_limit=byte_limit, count=count, shard=shard)
     except (BadZipFile, struct.error, binascii.Error, KeyError, TypeError, RecursionError) as exc:
         raise ValueError("invalid sealed V2 transfer archive") from exc
     return report, tuple(items)

@@ -19,26 +19,31 @@ from netconsole.core.v2_collection_engine import (
     CollectionEngine,
     CollectionMode,
     Limits,
+    Received,
 )
 from netconsole.core.v2_identity_contract import CaptureFormat, StreamKey, TargetRole
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
+from netconsole.storage.v2_heartbeat_timing_witness import TIMED_HEARTBEAT_SELECTOR, commit_witness
 
 
 # Sorted, immutable roster: target address, MR identity, PRIMARY/BACKUP/UNKNOWN.
 HeartbeatRoster = tuple[tuple[str, str, str], ...]
 HEARTBEAT_NATIVE_PROFILE = "netconsole.heartbeat.fping_shard.v1"
+HEARTBEAT_TIMED_PROFILE = "netconsole.heartbeat.fping_shard_timed.v1"
+UNTIMED_HEARTBEAT_SELECTOR = "fping_combined_output"
 HEARTBEAT_TEST_RECEIPTS = 4096
 HEARTBEAT_TEST_PAYLOAD_BYTES = 16 * 1024 * 1024
 
 
-def heartbeat_shard_source(site_uuid: str, roster: HeartbeatRoster) -> str:
-    role_order = json.dumps([HEARTBEAT_NATIVE_PROFILE, roster], ensure_ascii=True, separators=(",", ":"))
+def heartbeat_shard_source(site_uuid: str, roster: HeartbeatRoster, *, timed: bool = False) -> str:
+    profile = HEARTBEAT_TIMED_PROFILE if timed else HEARTBEAT_NATIVE_PROFILE
+    role_order = json.dumps([profile, roster], ensure_ascii=True, separators=(",", ":"))
     return str(uuid5(UUID(site_uuid), role_order))
 
 
-def heartbeat_shard_descriptor(site: str, mode: CollectionMode, roster: HeartbeatRoster) -> dict:
+def heartbeat_shard_descriptor(site: str, mode: CollectionMode, roster: HeartbeatRoster, *, timed: bool = False) -> dict:
     return {
-        "source_profile": HEARTBEAT_NATIVE_PROFILE,
+        "source_profile": HEARTBEAT_TIMED_PROFILE if timed else HEARTBEAT_NATIVE_PROFILE,
         "site_alias": site,
         "collection_mode": mode.value,
         "targets": [{"ip": ip, "mr_id": mr, "address_role": role} for ip, mr, role in roster],
@@ -66,8 +71,9 @@ class _TestBudget:
 
 @dataclass(frozen=True, slots=True)
 class HeartbeatOutputBinding:
-    persist: Callable[[bytes], None]
+    persist: Callable[[bytes], None] | None
     seal: Callable[[], None]
+    persist_timed: Callable[[bytes, str, int], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +89,11 @@ class HeartbeatV2Output:
         )
     )
 
+    timed_witness: bool = field(default=False, kw_only=True)
+
     def __post_init__(self) -> None:
+        if type(self.timed_witness) is not bool or self.timed_witness and self.mode is not CollectionMode.COLLECT_ONLY:
+            raise ValueError("timed Heartbeat evidence requires explicit COLLECT_ONLY")
         if type(self.mode) is not CollectionMode or self.mode not in (
             CollectionMode.STANDARD,
             CollectionMode.COLLECT_ONLY,
@@ -146,13 +156,14 @@ class HeartbeatV2Output:
             if self._budget.streams >= 64:
                 raise RuntimeError("isolated Heartbeat capture stream budget exhausted")
             self._budget.streams += 1
-        stream = StreamKey(self.site_uuid, heartbeat_shard_source(self.site_uuid, roster), session, generation)
+        stream = StreamKey(self.site_uuid, heartbeat_shard_source(self.site_uuid, roster, timed=self.timed_witness),
+                           session, generation)
         sink = FileReceiptSink(self.capture_root, stream)
-        sink.register_source_descriptor(heartbeat_shard_descriptor(site, self.mode, roster))
+        sink.register_source_descriptor(heartbeat_shard_descriptor(site, self.mode, roster, timed=self.timed_witness))
         sequence = 0
         accepted_record = Event()
 
-        def persist(line: bytes) -> None:
+        def capture(line: bytes, *, stamp: str | None = None, timeout_ms: int | None = None) -> None:
             nonlocal sequence
             with self._budget.lock:
                 if (
@@ -166,17 +177,23 @@ class HeartbeatV2Output:
                 self._budget.payload_bytes += len(line)
             # A record may be diagnostic, invalid text or any member of this shard.
             # It is not honest to claim a particular MR address role before parsing.
+            def persist_received(item: Received):
+                receipt = sink.commit(item)
+                if self.timed_witness:
+                    commit_witness(sink, item, receipt, stamp, timeout_ms)
+                return receipt
+
             progress = self.engine.execute(
                 CollectionMode.COLLECT_ONLY,
                 stream=stream,
                 stop=accepted_record,
                 timeout_s=60,
-                selectors=("fping_combined_output",),
+                selectors=((TIMED_HEARTBEAT_SELECTOR if self.timed_witness else UNTIMED_HEARTBEAT_SELECTOR),),
                 first_sequence=sequence + 1,
                 acquire=lambda *_: Capture(
                     line, CaptureFormat.PROCESS_OUTPUT_BYTES, TargetRole.UNKNOWN
                 ),
-                persist=sink.commit,
+                persist=persist_received if self.timed_witness else sink.commit,
             )
             if (
                 progress.persisted != 1
@@ -191,7 +208,9 @@ class HeartbeatV2Output:
         def seal() -> None:
             sink.seal(first_sequence=1, confirmed_count=sequence)
 
-        return HeartbeatOutputBinding(persist, seal)
+        if self.timed_witness:
+            return HeartbeatOutputBinding(None, seal, lambda line, stamp, timeout: capture(line, stamp=stamp, timeout_ms=timeout))
+        return HeartbeatOutputBinding(capture, seal)
 
 
 def capture_generation() -> str:
