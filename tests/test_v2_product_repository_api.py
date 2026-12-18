@@ -200,3 +200,84 @@ def test_real_app_typed_business_reads_are_exact_and_site_scoped(settings, monke
         assert client.get(url + cur.replace("state.v1", "state.v2")).status_code == 404
         for path in (b, receipt, cur):
             assert client.get(f"/api/v2/sites/{uid(88)}" + path).status_code == 404
+
+
+def test_product_command_evidence_rehashes_persisted_text_not_network_frames(
+    settings, monkeypatch
+):
+    import os
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from netconsole.core.command_observation import CommandObservation
+    from netconsole.services.h3c_command_journal import IsolatedH3CJournal
+
+    if os.name != "posix":
+        pytest.skip("POSIX isolated journal profile")
+    _, shadow = settings
+    shadow.create()
+    enable(monkeypatch, shadow)
+    with TemporaryDirectory(prefix="nc-c00-product-c02-", dir="/tmp") as temp:
+        root = Path(temp)
+        monkeypatch.setenv("NETCONSOLE_V2_H3C_SITE_KEY", "rail-demo")
+        monkeypatch.setenv("NETCONSOLE_V2_H3C_CAPTURE_ROOT", temp)
+        url = (
+            f"/api/v2/product-sites/rail-demo/command-evidence/sample-session/{uid(11)}"
+        )
+        with TestClient(create_isolated_v2_app()) as client:
+            assert client.get(url + "/1").status_code == 404
+            assert list(root.iterdir()) == []  # raw read cannot bootstrap the store
+            journal = IsolatedH3CJournal(root)
+            write = journal.bind("rail-demo", "sample-session", uid(11))
+            text = "设备结果：\r\n样例"
+            for n, message in enumerate((text, "", None), 1):
+                write(
+                    CommandObservation(
+                        n,
+                        "test",
+                        "synthetic-metadata",
+                        "2026-12-01T00:00:00+00:00",
+                        message,
+                        0 if message is not None else None,
+                        None if message is not None else "EOFError",
+                    )
+                )
+            paths = sorted(journal.root.iterdir())
+
+            def snapshot():
+                return [
+                    (p.name, p.stat().st_mtime_ns, sha256(p.read_bytes()).hexdigest())
+                    for p in paths
+                ]
+
+            before = snapshot()
+            for n, message in enumerate((text, "", None), 1):
+                response = client.get(url + f"/{n}")
+                assert response.status_code == 200
+                data = message.encode() if message is not None else None
+                item = response.json()
+                assert (
+                    item["identity_scope"] == "product_site_session_device"
+                    and item["artifact_verified"]
+                )
+                assert item["has_response"] == (data is not None)
+                assert item["response_sha256"] == (
+                    sha256(data).hexdigest() if data is not None else None
+                )
+                assert item["byte_length"] == (len(data) if data is not None else None)
+                assert not item["transport_bytes_verified"]
+                assert not {"text", "command", "path", "site_uuid"}.intersection(item)
+            assert (
+                client.get(url.replace("rail-demo", shadow.site) + "/1").status_code
+                == 404
+            )
+            assert (
+                client.get(
+                    url.replace("sample-session", "other-session") + "/1"
+                ).status_code
+                == 404
+            )
+            assert snapshot() == before
+            target = next(p for p in paths if p.name.endswith("-1.response"))
+            b = target.read_bytes()
+            target.write_bytes(b[:-1] + bytes([b[-1] ^ 1]))
+            assert client.get(url + "/1").status_code == 503

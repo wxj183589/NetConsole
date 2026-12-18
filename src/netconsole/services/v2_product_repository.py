@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
 from netconsole.core.paths import PathResolver
@@ -21,6 +22,8 @@ from netconsole.core.v2_identity_contract import (
     _uuid,
 )
 from netconsole.repositories.v2_shadow import FactKind, Shadow
+from netconsole.services.h3c_command_journal import IsolatedH3CJournal
+from netconsole.services.v2_raw_response_store import require_isolated_raw_workspace
 
 
 class RepositoryUnavailable(RuntimeError):
@@ -30,6 +33,8 @@ class RepositoryUnavailable(RuntimeError):
 @dataclass(frozen=True)
 class ProductRepositoryReader:
     shadow: Shadow
+    command_workspace: Path | None = None
+    command_site: str | None = None
 
     @property
     def site(self) -> str:
@@ -117,6 +122,46 @@ class ProductRepositoryReader:
             "fields": fields,
         }
 
+    def command_evidence(
+        self, site: str, session: str, device: str, sequence: int
+    ) -> dict | None:
+        # Product legacy keys are explicitly separate from all V2 site/stream UUIDs.
+        if self.command_site != site or self.command_workspace is None:
+            return None
+        if not 1 <= sequence <= 4 or not (
+            0 < len(session) <= 256 and 0 < len(device) <= 256
+        ):
+            raise ValueError("invalid product command scope")
+        try:
+            if os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0":
+                raise RepositoryUnavailable("Command authority unavailable")
+            item = IsolatedH3CJournal.read_existing(
+                self.command_workspace, site, session, device, sequence
+            )
+            data = item.text.encode("utf-8") if item.text is not None else None
+            if item.capture_format != "cli_response_text" or (
+                (data is None) != bool(item.failure_type)
+            ):
+                raise ValueError("unsupported command evidence")
+        except FileNotFoundError:
+            return None
+        except (ValueError, OSError, KeyError, TypeError, RecursionError) as exc:
+            raise RepositoryUnavailable("Command artifact failed verification") from exc
+        return {
+            "identity_scope": "product_site_session_device",
+            "site_key": site,
+            "session_key": session,
+            "device_key": device,
+            "sequence": sequence,
+            "artifact_verified": True,
+            "has_response": data is not None,
+            "capture_format": "cli_response_text" if data is not None else None,
+            "encoding": "utf-8" if data is not None else None,
+            "byte_length": len(data) if data is not None else None,
+            "response_sha256": sha256(data).hexdigest() if data is not None else None,
+            "transport_bytes_verified": False,
+        }
+
     def observation(self, key: ObservationKey) -> dict | None:
         try:
             row = self.shadow.locate(key)
@@ -175,13 +220,29 @@ def product_reader_from_environment(
     ):
         raise ValueError("V2 product runtime requires an isolated active TEST DataRoot")
     variants = (profile or "base").split("+")
+    raw_workspace = os.environ.get("NETCONSOLE_V2_H3C_CAPTURE_ROOT")
+    raw_site = os.environ.get("NETCONSOLE_V2_H3C_SITE_KEY")
+    if raw_workspace is not None or raw_site is not None:
+        if (
+            not raw_workspace
+            or not raw_site
+            or len(raw_site) > 256
+            or Path(raw_site).name != raw_site
+            or raw_site in {".", ".."}
+        ):
+            raise ValueError(
+                "V2 command reader requires a separate pinned product site and workspace"
+            )
+        require_isolated_raw_workspace(Path(raw_workspace))
     reader = ProductRepositoryReader(
         Shadow(
             Path(root),
             site,
             foundation="foundation" in variants,
             legacy_history="legacy_history" in variants,
-        )
+        ),
+        Path(raw_workspace) if raw_workspace else None,
+        raw_site,
     )
     reader.domains()
     return reader

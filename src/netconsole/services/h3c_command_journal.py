@@ -67,11 +67,13 @@ class IsolatedH3CJournal:
     def _path(self, scope: dict[str, str], sequence: int) -> Path:
         require_isolated_raw_workspace(self.workspace)
         ensure_private_raw_directory(self.root)
+        return self.root / self._filename(scope, sequence)
+
+    @staticmethod
+    def _filename(scope: dict[str, str], sequence: int) -> str:
         if type(sequence) is not int or not 1 <= sequence <= 4:
             raise ValueError("unexpected H3C trackside command sequence")
-        return self.root / (
-            sha256(_encode(scope)).hexdigest() + f"-{sequence}.response"
-        )
+        return sha256(_encode(scope)).hexdigest() + f"-{sequence}.response"
 
     @staticmethod
     def _read_bytes(path: Path) -> bytes:
@@ -142,9 +144,18 @@ class IsolatedH3CJournal:
     def read(
         self, site: str, session: str, device: str, sequence: int
     ) -> CommandObservation:
+        return self.read_existing(self.workspace, site, session, device, sequence)
+
+    @classmethod
+    def read_existing(
+        cls, workspace: Path, site: str, session: str, device: str, sequence: int
+    ) -> CommandObservation:
+        """Verify a completed publication; never mkdir, create a lock, sync or clean up."""
+        require_isolated_raw_workspace(workspace)
+        root = workspace / "v2c-h3c-commands"
+        require_isolated_raw_workspace(root)
         scope = _scope(site, session, device)
-        path = self._path(scope, sequence)
-        raw = self._read_bytes(path)
+        raw = cls._read_bytes(root / cls._filename(scope, sequence))
         if not raw.startswith(_MAGIC):
             raise ValueError("unknown command evidence format")
         digest, encoded = raw[len(_MAGIC) :].split(b"\n", 1)

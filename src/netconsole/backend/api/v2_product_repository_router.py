@@ -10,7 +10,7 @@ from netconsole.services.v2_product_repository import (
     RepositoryUnavailable,
 )
 
-router = APIRouter(prefix="/v2/sites/{site_uuid}", tags=["v2-repository"])
+site_router = APIRouter(prefix="/v2/sites/{site_uuid}", tags=["v2-repository"])
 
 
 def _reader(request: Request, site_uuid: str) -> ProductRepositoryReader:
@@ -20,7 +20,7 @@ def _reader(request: Request, site_uuid: str) -> ProductRepositoryReader:
     return reader
 
 
-@router.get("/repository")
+@site_router.get("/repository")
 def repository(request: Request, site_uuid: str) -> dict:
     reader = _reader(request, site_uuid)
     try:
@@ -31,7 +31,7 @@ def repository(request: Request, site_uuid: str) -> dict:
         ) from exc
 
 
-@router.get("/observations/{source}/{session}/{generation}/{sequence}")
+@site_router.get("/observations/{source}/{session}/{generation}/{sequence}")
 def observation(
     request: Request,
     site_uuid: str,
@@ -76,7 +76,7 @@ def _lookup(read, *args):
     return result
 
 
-@router.get("/bindings/{authority}/{incarnation}/{domain}/{local_id}")
+@site_router.get("/bindings/{authority}/{incarnation}/{domain}/{local_id}")
 def binding(
     request: Request,
     site_uuid: str,
@@ -89,7 +89,9 @@ def binding(
     return _lookup(reader.device_binding, authority, incarnation, domain, local_id)
 
 
-@router.get("/streams/{source}/{session}/{generation}/batches/{first}/{last}/receipts")
+@site_router.get(
+    "/streams/{source}/{session}/{generation}/batches/{first}/{last}/receipts"
+)
 def receipts(
     request: Request,
     site_uuid: str,
@@ -109,7 +111,7 @@ def receipts(
     return _lookup(read)
 
 
-@router.get(
+@site_router.get(
     "/streams/{source}/{session}/{generation}/current/{kind}/{subject}/{parser}"
 )
 def current(
@@ -130,3 +132,18 @@ def current(
         )
 
     return _lookup(read)
+
+
+router = APIRouter()
+router.include_router(site_router)
+
+
+@router.get(
+    "/v2/product-sites/{product_site}/command-evidence/{session}/{device}/{sequence}",
+    tags=["v2-repository"],
+)
+def command_evidence(
+    request: Request, product_site: str, session: str, device: str, sequence: int
+) -> dict:
+    reader = request.app.state.v2_repository_reader
+    return _lookup(reader.command_evidence, product_site, session, device, sequence)
