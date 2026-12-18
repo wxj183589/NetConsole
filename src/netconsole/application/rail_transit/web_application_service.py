@@ -29,6 +29,7 @@ from netconsole.core.settings import (
     TRACKSIDE_AP_CONCURRENCY_OPTIONS,
     normalize_trackside_ap_concurrency,
 )
+from netconsole.services.rail_transit.trackside_ap_runtime_snapshot import fit_ap_snapshot_age_seconds
 from netconsole.services.site_manager import SiteManager
 from netconsole.models.api.online_mr import (
     OnlineMrDownsampleMode,
@@ -329,6 +330,7 @@ class RailTransitWebApplicationService:
         vehicle_mr_online_query_service: VehicleMrOnlineQueryService | None = None,
         artifact_store: WebArtifactStore | None = None,
         runtime_concurrency_limit: int | None = None,
+        trackside_online_age_clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.paths = paths
         self.task_service = task_service
@@ -349,6 +351,7 @@ class RailTransitWebApplicationService:
             tuple[str, TracksideApOnlineStatusDTO],
         ] = {}
         self._trackside_online_cache_lock = threading.RLock()
+        self._trackside_online_age_clock = trackside_online_age_clock
 
     def create_mesh_staging(self, site_id: str) -> Path:
         site_id = self._site(site_id)
@@ -1199,6 +1202,19 @@ class RailTransitWebApplicationService:
         )
         return result
 
+    def _trackside_response(
+        self, dto: TracksideApOnlineStatusDTO, *, cached: bool = False,
+    ) -> TracksideApOnlineStatusDTO:
+        updates: dict[str, object] = {"cache_hit": True} if cached else {}
+        if self._trackside_online_age_clock is not None:
+            now = self._trackside_online_age_clock()
+            if not isinstance(now, datetime) or now.utcoffset() is None:
+                raise ValueError("trackside request age requires a timezone-aware application clock")
+            # Keep the selected source, consistency categories and the
+            # snapshot generation time; only elapsed age belongs to the GET.
+            updates["snapshot_age_seconds"] = fit_ap_snapshot_age_seconds(now, dto.fit_ap_collected_at)
+        return dto.model_copy(update=updates) if updates else dto
+
     def get_trackside_ap_online_status(
         self,
         site_id: str,
@@ -1219,7 +1235,7 @@ class RailTransitWebApplicationService:
         with self._trackside_online_cache_lock:
             cached = self._trackside_online_cache.get(cache_key)
         if cached and cached[0] == revision:
-            result = cached[1].model_copy(update={"cache_hit": True})
+            result = self._trackside_response(cached[1], cached=True)
             total_ms = (time.perf_counter() - started) * 1000
             app_logger.log_info(
                 "trackside_ap_online_status.performance",
@@ -1369,7 +1385,7 @@ class RailTransitWebApplicationService:
             app_logger.log_warning("trackside_ap_online_status.performance", detail)
         else:
             app_logger.log_info("trackside_ap_online_status.performance", detail)
-        return dto
+        return self._trackside_response(dto)
 
     def list_trackside_ap_online_excluded(
         self,

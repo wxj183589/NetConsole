@@ -428,12 +428,32 @@ def create_app(
     ground_v2_wiring: GroundV2Wiring | None = None,
     ground_v2_terminal_reader: GroundTerminalRunReader | None = None,
     ac_history_single_ap_reader: bool = False,
+    trackside_online_age_clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
     if type(ac_history_single_ap_reader) is not bool:
         raise ValueError("explicit boolean FIT-AP history reader policy required")
     if ac_history_single_ap_reader and runtime_mode is not RuntimeMode.TEST:
         raise ValueError("FIT-AP history candidate requires the TEST product factory")
+    if trackside_online_age_clock is not None and (
+        not callable(trackside_online_age_clock)
+        or runtime_mode is not RuntimeMode.TEST
+        or os.environ.get("NETCONSOLE_RUNTIME_MODE") != RuntimeMode.TEST.value
+        or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
+        or os.environ.get("NETCONSOLE_COLLECTION_MODE") != "disabled"
+        or os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
+    ):
+        raise ValueError("trackside request age candidate requires isolated TEST with collection disabled")
     paths = paths or PathResolver()
+    if trackside_online_age_clock is not None:
+        from netconsole.core.runtime_environment import test_data_root_base
+
+        test_runs = test_data_root_base() / "_runs"
+        if (
+            paths.data_environment.mode is not DataEnvironmentMode.TEST
+            or paths.data_root == test_runs
+            or not paths.data_root.is_relative_to(test_runs)
+        ):
+            raise ValueError("trackside request age candidate requires an isolated TEST DataRoot")
     ac_history_candidate = (
         AcManagementQueryService(paths, history_single_ap_reader=True)
         if ac_history_single_ap_reader else None
@@ -1513,6 +1533,7 @@ def create_app(
         vehicle_mr_online_query_service=app.state.vehicle_mr_online_query_service,
         artifact_store=web_artifact_store,
         runtime_concurrency_limit=capability_policy.trackside_ap_concurrency_limit,
+        trackside_online_age_clock=trackside_online_age_clock,
     )
     app.state.mesh_bundle_application_service = MeshBundleApplicationService(
         paths,
