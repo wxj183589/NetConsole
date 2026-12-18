@@ -1101,6 +1101,7 @@ def safe_send_command_with_paging(
     idle_timeout: int = 10,
     encoding: str = "utf-8",
     cancel_check: Callable[[], bool] | None = None,
+    retain_completed_on_cancel: bool = False,
 ) -> PagedCommandResult:
     if not hasattr(connection, "send_command_timing"):
         output = safe_send_command(
@@ -1123,7 +1124,7 @@ def safe_send_command_with_paging(
         return bool(cancel_check and cancel_check())
 
     def check_limits() -> None:
-        if cancelled():
+        if cancelled() and (not retain_completed_on_cancel or PAGER_PROMPT_RE.search(raw_chunks[-1])):
             _interrupt_device_command(connection, encoding)
             raise CommandCancelled("设备命令已取消")
         if monotonic() - started > command_timeout:

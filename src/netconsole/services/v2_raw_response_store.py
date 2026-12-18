@@ -345,3 +345,10 @@ class TestRawResponseStore:
             # bytes alone are not a receipt; exact replay can complete publication.
             _publish(receipt_path, _receipt(result))
             return result, disposition
+
+
+# Checked primitives shared with product capture in an explicitly isolated run.
+# These do not expose TestRawResponseStore's synthetic metadata or source profile.
+require_isolated_raw_workspace = _guard_workspace
+ensure_private_raw_directory = _mkdir_private
+sync_raw_directory = _sync

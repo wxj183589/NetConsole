@@ -4,10 +4,11 @@ import json
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable
 
+from netconsole.core.command_observation import CommandObservation, CommandSink
 from netconsole.models.device import Device
 from netconsole.models.trackside_switch import (
     CommandCapabilityState,
@@ -398,6 +399,7 @@ class TracksideSwitchAdapter(ABC):
         cancel_check: Callable[[], bool] | None,
         *,
         command_context: str = TRACKSIDE_COMMAND_CONTEXT,
+        retain_completed_on_cancel: bool = False,
     ) -> PagedCommandResult:
         command_guard.validate_command_list((command,), command_context)
         return safe_send_command_with_paging(
@@ -409,6 +411,7 @@ class TracksideSwitchAdapter(ABC):
             idle_timeout=10,
             encoding=self.encoding,
             cancel_check=cancel_check,
+            **({"retain_completed_on_cancel": True} if retain_completed_on_cancel else {}),
         )
 
     def _sampling_commands_by_selector(
@@ -508,6 +511,7 @@ class H3CTracksideSwitchAdapter(TracksideSwitchAdapter):
         artifact_dir: Path | None = None,
         cancel_check: Callable[[], bool] | None = None,
         optical_fast_only: bool = False,
+        response_sink: CommandSink | None = None,
     ) -> TracksideSwitchCollection:
         result = TracksideSwitchCollection(
             self.vendor, self.profile_id, self.capabilities
@@ -518,8 +522,30 @@ class H3CTracksideSwitchAdapter(TracksideSwitchAdapter):
             "optical": "display transceiver diagnosis interface",
             "lldp": "display lldp neighbor-information list",
         }
-        for selector, command in commands.items():
-            command_result = self._execute(connection, command, cancel_check)
+        for ordinal, (selector, command) in enumerate(commands.items(), 1):
+            if response_sink is None:
+                command_result = self._execute(connection, command, cancel_check)
+            else:
+                if cancel_check and cancel_check():
+                    raise CommandCancelled("设备命令已取消")
+                try:
+                    command_result = self._execute(
+                        connection, command, cancel_check, retain_completed_on_cancel=True,
+                    )
+                except Exception as exc:
+                    # Exception messages can contain credentials; record only classification.
+                    response_sink(CommandObservation(
+                        ordinal, selector, command, datetime.now(timezone.utc).isoformat(),
+                        None, None, type(exc).__name__,
+                    ))
+                    raise
+                # No cancellation, parser, or next command between reception and acknowledgement.
+                response_sink(CommandObservation(
+                    ordinal, selector, command, datetime.now(timezone.utc).isoformat(),
+                    command_result.raw_output, command_result.page_count, None,
+                ))
+                if cancel_check and cancel_check():
+                    raise CommandCancelled("设备命令已取消")
             result.raw_outputs[selector] = command_result.raw_output
             result.command_pages[selector] = command_result.page_count
         result.interfaces = parse_h3c_interfaces(result.raw_outputs["interfaces"])

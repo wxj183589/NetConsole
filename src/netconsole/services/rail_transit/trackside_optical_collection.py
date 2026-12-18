@@ -13,10 +13,12 @@ from threading import Event, Lock, Semaphore
 from uuid import uuid4
 
 from netconsole.adapters.trackside_switch import (
+    H3CTracksideSwitchAdapter,
     TracksidePortError,
     resolve_trackside_switch_adapter,
 )
 from netconsole.core import app_logger
+from netconsole.core.command_observation import CommandSinkFactory
 from netconsole.core.optical_severity_engine import (
     compute_optical_severity,
     compute_zte_optical_severity,
@@ -43,6 +45,7 @@ from netconsole.services.ac.fit_ap_optical_concurrency import (
 )
 from netconsole.services.ac.ac_models import is_ac_device_type
 from netconsole.services.h3c_ac_collect_service import collect_h3c_ac_resources, collect_h3c_fit_ap_optical
+from netconsole.services.h3c_command_journal import isolated_factory_from_environment
 from netconsole.services.h3c_optical_refresh_service import merge_existing_optical_modules
 from netconsole.services.device_scope import filter_current_debug_devices
 from netconsole.services.netmiko_connection import (
@@ -634,11 +637,14 @@ def collect_trackside_optical(
     scope_restricted: bool = False,
     task_id: str | None = None,
     runtime_concurrency_limit: int | None = None,
+    h3c_response_sink_factory: CommandSinkFactory | None = None,
 ) -> TracksideOpticalSessionResult:
     def stage(key: str, message: str | None = None, **details: object) -> None:
         text = message or STAGE_MESSAGES.get(key) or key
         _call_stage_callback(stage_callback, key, text, details)
 
+    if h3c_response_sink_factory is None:
+        h3c_response_sink_factory = isolated_factory_from_environment(paths, site_name, repository.database.path)
     stage("trackside_ap.prepare")
     ac_repository = AcRepository(repository.database)
     if target_ap_name and not (target_ap_uuid or target_ap_mac):
@@ -815,6 +821,9 @@ def collect_trackside_optical(
                         paths,
                         site_name,
                         connection_semaphore,
+                        **({"h3c_response_sink_factory": h3c_response_sink_factory,
+                            "collection_session_id": session_id}
+                           if h3c_response_sink_factory is not None else {}),
                     )
                 )
             for future in as_completed(futures):
@@ -1790,6 +1799,9 @@ def _collect_one_target(
     paths: PathResolver | None = None,
     site_name: str = "",
     connection_semaphore: Semaphore | None = None,
+    *,
+    h3c_response_sink_factory: CommandSinkFactory | None = None,
+    collection_session_id: str = "",
 ) -> TracksideDeviceCollectionResult:
     started_at = time.monotonic()
     connection = None
@@ -1811,6 +1823,21 @@ def _collect_one_target(
                     skipped_reason=EXCLUDED_WORK_SCOPE_REASON,
                 )
             current_device = current
+        adapter = resolve_trackside_switch_adapter(current_device)
+        capture_args = {}
+        if isinstance(adapter, H3CTracksideSwitchAdapter) and h3c_response_sink_factory is not None:
+            device_id = str(current_device.device_uuid or "")
+            if not all((site_name, collection_session_id, device_id)):
+                raise ValueError("missing site, session or device identity for CLI capture")
+            sink = h3c_response_sink_factory(site_name, collection_session_id, device_id)
+            if not callable(sink):
+                raise TypeError("CLI response sink unavailable")
+            def capture(event):
+                # Chosen transport, not a guess based on port or device settings.
+                protocol = getattr(connection_target, "protocol", None)
+                sink(replace(event, transport=protocol))
+
+            capture_args["response_sink"] = capture
         with netmiko_connection.ssh_connection_context(
             "trackside_optical",
             "collect",
@@ -1821,15 +1848,16 @@ def _collect_one_target(
             if connection_semaphore is not None:
                 connection_semaphore.acquire()
                 permit_acquired = True
+            connection_target = choose_connection_target(current_device)
             connection = netmiko_connection.ConnectHandler(
-                **build_netmiko_params(choose_connection_target(current_device))
+                **build_netmiko_params(connection_target)
             )  # type: ignore[arg-type]
-        adapter = resolve_trackside_switch_adapter(current_device)
         collected = adapter.collect(
             connection,
             artifact_dir=artifact_dir,
             cancel_check=(cancel_event.is_set if cancel_event is not None else None),
             optical_fast_only=(current_device.vendor_key == "zte"),
+            **capture_args,
         )
         raw_log_path = str(artifact_dir or "")
         rows = [
