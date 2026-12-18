@@ -209,8 +209,17 @@ def test_process_exit_after_ack_recovers_from_disk(workspace):
         reopened.read(*SCOPE, 3)
 
 
+@pytest.mark.parametrize(
+    ("transport", "netmiko_driver", "port"),
+    [("SSH", "hp_comware", 22), ("Telnet", "hp_comware_telnet", 23)],
+)
 def test_actual_product_service_selects_opt_in_without_injected_sink(
-    workspace, monkeypatch, tmp_path
+    workspace,
+    monkeypatch,
+    tmp_path,
+    transport,
+    netmiko_driver,
+    port,
 ):
     from netconsole.core.database import Database
     from netconsole.core.paths import PathResolver
@@ -231,26 +240,47 @@ def test_actual_product_service_selects_opt_in_without_injected_sink(
             device_type="SW",
             device_vendor="H3C",
             primary_address="192.0.2.41",
-            ssh_enabled=1,
+            ssh_enabled=int(transport == "SSH"),
             ssh_username="test",
             ssh_password="fixture",
+            ssh_port=22,
+            telnet_enabled=int(transport == "Telnet"),
+            telnet_username="test",
+            telnet_password="fixture",
+            telnet_port=23,
         )
     )
-    channel = SimulatedChannel(lambda n: "示例响应 " + str(n))
-    monkeypatch.setattr(
-        service.netmiko_connection, "ConnectHandler", lambda **kw: channel
-    )
+    decoded_responses = [f"示例响应 {n}\r\n" for n in (1, 2, 3, 4)]
+    channel = SimulatedChannel(lambda n: decoded_responses[n - 1])
+    connection_attempts = []
+
+    def fake_connect(**kwargs):
+        connection_attempts.append(kwargs)
+        return channel
+
+    # Replace only the last constructor, not the actual configuration/transport selector.
+    monkeypatch.setattr(service.netmiko_connection, "ConnectHandler", fake_connect)
     result = service.collect_trackside_optical(
         repo, "demo", PathResolver(tmp_path), [], concurrency=1
     )
     assert result.success_count == 1 and result.failed_count == 0 and channel.closed
     assert channel.commands == list(COMMANDS)
-    journal = IsolatedH3CJournal(workspace)
+    [attempt] = connection_attempts
     assert (
-        journal.read("demo", result.session_id, str(device.device_uuid), 1).transport
-        == "SSH"
-    )
-    assert [
-        journal.read("demo", result.session_id, str(device.device_uuid), n).text
+        attempt["_netconsole_protocol"],
+        attempt["device_type"],
+        attempt["port"],
+    ) == (transport, netmiko_driver, port)
+    assert attempt["host"] == "192.0.2.41"
+    reopened = IsolatedH3CJournal(workspace)
+    receipts = [
+        reopened.read("demo", result.session_id, str(device.device_uuid), n)
         for n in (1, 2, 3, 4)
-    ] == [f"示例响应 {n}" for n in (1, 2, 3, 4)]
+    ]
+    assert [item.transport for item in receipts] == [transport] * 4
+    assert [item.command for item in receipts] == list(COMMANDS)
+    assert [item.text for item in receipts] == decoded_responses
+    assert all(
+        item.capture_format == "cli_response_text" and item.failure_type is None
+        for item in receipts
+    )
