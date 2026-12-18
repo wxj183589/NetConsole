@@ -107,7 +107,7 @@
 | T08 | A → B → A 多次局点切换 | C15 | UNVERIFIED | 连续切换取消请求、释放及跨站污染为零 |
 | T09 | 主机无 FIT-AP、从机独立发现后汇总 | B,X | UNVERIFIED | 从机新发现、稳定身份、主机汇总再导入 |
 | T10 | 轻量包 V1 直接升级至 V5 | X | UNVERIFIED | 真实 V1→V5 预览、无破坏发布及回退 |
-| T11 | 同一数据包重复导入十次 | X,B | PARTIAL | [F01](F01-lightweight-repeat-import.md)：现有轻量包实际 Worker 首次导入后同包十次重放、错站拒绝，[F02](F02-native-transfer-handoff.md) 原生包跨运行暂存核验通过；[F03](../../development/V2-F03-single-syslog-receiver.md) 单条合成 Syslog 已验证独立接收、离线重放新增 1 后 0；整包重复入库、多源、Windows 桌面链未验；[F04](../../development/V2-F04-single-quick-ping-raw-receiver.md) 只接收单条 Quick Ping 原文，未历史重建。 [F05](../../development/V2-F05-single-quick-ping-parser-context.md) 新单条带采集凭证可同构离线解析，未写 History。 |
+| T11 | 同一数据包重复导入十次 | X,B | PARTIAL | [F01](F01-lightweight-repeat-import.md)：现有轻量包实际 Worker 首次导入后同包十次重放、错站拒绝，[F02](F02-native-transfer-handoff.md) 原生包跨运行暂存核验通过；[F03](../../development/V2-F03-single-syslog-receiver.md) 单条合成 Syslog 已验证独立接收、离线重放新增 1 后 0；整包重复入库、多源、Windows 桌面链未验；[F04](../../development/V2-F04-single-quick-ping-raw-receiver.md) 只接收单条 Quick Ping 原文，未历史重建。 [F05](../../development/V2-F05-single-quick-ping-parser-context.md) 新单条带采集凭证可同构离线解析，未写 History。 [F06](../../development/V2-F06-single-quick-ping-history.md) 新采集单条可信样本经现有离线入口入 History，冷重放零新增；无页面读回或整批证据。 |
 | T12 | 多电脑循环转发数据 | X | UNVERIFIED | 多机循环转发不重复，来源与冲突可追溯 |
 | T13 | 主机删除设备后保留历史 | B,X | UNVERIFIED | 显式删除不破坏原始归档与历史关系 |
 | T14 | 采集、导入、压缩过程中异常关机 | L,B | PARTIAL | 进程退出非断电；三类写入窗口与恢复逐一注入 |
@@ -145,7 +145,7 @@
 | M06 | AP 布点与工程设计 | KEEP / P1 | 未切换 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M07 | AC 管理和 FIT-AP 资源 | REFACTOR / P0 | 相邻证据 | F：仅单 AP 的目标历史，不是 AC 资源发现 |
 | M08 | AC MESH Link | REUSE / P1 | 隔离接入 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
-| M09 | 轨旁 AP 业务与光衰 | REFACTOR / P0 | 隔离接入 | F：年龄语义候选，需光衰/LLDP/导出业务对账 |
+| M09 | 轨旁 AP 业务与光衰 | REFACTOR / P0 | 隔离接入 | F：年龄语义候选，需光衰/LLDP/导出业务对账 [D16](D16-trackside-switch-admission.md) 验证交换机有界准入、取消前不连接及已返回原始回执保留；不等于 FIT-AP 内部并发已迁移。 |
 | M10 | 无人值守生命周期 | REFACTOR / P0 | 隔离接入 | L：D09 回执优先、D10 已关闭代次拒绝重读 |
 | M11 | Quick Ping | REUSE / P0 | 隔离接入 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M12 | Heartbeat | REUSE / P0 | 隔离接入 | C/L：D03 隔离停止和代次拦截 |
