@@ -35,12 +35,18 @@ describe('existing Ground route mode selection', () => {
     await select.setValue('COLLECT_ONLY')
     expect(wrapper.text()).toContain('未接入')
     expect(wrapper.get('button').element.disabled).toBe(true)
+    api.start.mockResolvedValueOnce({
+      state: 'COMPLETED', message: '离线完成', mode: 'OFFLINE_REPLAY',
+      progress: { received: 3, persisted: 3, parsed: 3, projected: 3, failed: 0, duplicate_raw_receipts: 0, last_issue: null },
+    })
     await select.setValue('OFFLINE_REPLAY')
     await wrapper.get('button').trigger('click')
     await flushPromises()
     expect(api.start).toHaveBeenCalledTimes(1)
     expect(api.start).toHaveBeenCalledWith('OFFLINE_REPLAY', 'test-site')
     expect(wrapper.text()).toContain('离线完成')
+    expect(wrapper.text()).toContain('已核验原始回执3')
+    expect(wrapper.text()).not.toContain('已确认持久化')
     wrapper.unmount()
   })
   it('invalidates old-site capability on site switch even when discovery fails', async () => {

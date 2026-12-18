@@ -8,7 +8,8 @@ from fastapi.testclient import TestClient
 
 from netconsole.backend.api.main import create_app
 from netconsole.core.paths import PathResolver
-from netconsole.models.api.ground_unattended import GroundActionResponseDTO
+from netconsole.core.v2_collection_engine import CollectionMode, CollectionProgress
+from netconsole.models.api.ground_unattended import GroundActionResponseDTO, GroundMeasuredModeResponseDTO, GroundModeProgressDTO
 from netconsole.services.ground_unattended.application_service import GroundUnattendedError, GroundV2ModePorts
 
 PATH = "/api/rail-transit/ground-unattended"
@@ -93,3 +94,30 @@ def test_old_client_and_explicit_standard_use_existing_start_path(ground, monkey
     for response in (client.post(PATH + "/start"), client.post(PATH + "/start", json={"mode": "STANDARD"})):
         assert response.status_code == 202 and response.json()["state"] == "STARTING"
     assert seen == ["start", "start"]
+
+
+def test_typed_engine_receipt_exposes_observed_counts_only(ground):
+    service, client, _ = ground
+    site = service.current_site_id()
+    measured = CollectionProgress(received=5, persisted=5, parsed=4, projected=4, failed=1)
+    service.v2_mode_ports = GroundV2ModePorts(offline_replay=lambda _: GroundMeasuredModeResponseDTO(
+        mode=CollectionMode.OFFLINE_REPLAY, state="ERROR", message="fixture; one parse failed",
+        progress=GroundModeProgressDTO.from_engine(measured),
+    ))
+    resp = client.post(PATH + "/start", json={"mode": "OFFLINE_REPLAY", "expected_site_id": site})
+    assert resp.status_code == 202
+    assert resp.json()["progress"] == {"received": 5, "persisted": 5, "parsed": 4, "projected": 4,
+                                      "failed": 1, "duplicate_raw_receipts": 0, "last_issue": None}
+    service.v2_mode_ports = GroundV2ModePorts(offline_replay=lambda _: GroundActionResponseDTO(state="STARTING"))
+    bare = client.post(PATH + "/start", json={"mode": "OFFLINE_REPLAY", "expected_site_id": site})
+    assert "progress" not in bare.json()
+
+
+@pytest.mark.parametrize("mode,counts", [
+    (CollectionMode.COLLECT_ONLY, CollectionProgress(received=1, persisted=1, parsed=1)),
+    (CollectionMode.OFFLINE_REPLAY, CollectionProgress(received=1)),
+    (CollectionMode.STANDARD, CollectionProgress(projected=1)),
+])
+def test_impossible_mode_counts_rejected(mode, counts):
+    with pytest.raises(ValueError):
+        GroundMeasuredModeResponseDTO(mode=mode, state="COMPLETED", progress=GroundModeProgressDTO.from_engine(counts))

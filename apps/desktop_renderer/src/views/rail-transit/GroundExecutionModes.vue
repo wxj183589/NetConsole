@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { getGroundExecutionModes, startGroundMode } from '../../api/groundUnattended'
-import type { GroundActionResponse, GroundExecutionMode, GroundExecutionModes } from '../../types/groundUnattended'
+import type { GroundModeActionResponse, GroundExecutionMode, GroundExecutionModes } from '../../types/groundUnattended'
 import { SITE_CONTEXT_CHANGED_EVENT, LEGACY_SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
 const labels: Record<GroundExecutionMode, string> = {
@@ -11,7 +11,7 @@ const capability = ref<GroundExecutionModes | null>(null)
 const selected = ref<GroundExecutionMode>('STANDARD')
 const pending = ref(false)
 const error = ref('')
-const result = ref<GroundActionResponse | null>(null)
+const result = ref<GroundModeActionResponse | null>(null)
 const current = computed(() => capability.value?.modes.find(row => row.mode === selected.value))
 let revision = 0
 
@@ -68,11 +68,22 @@ onBeforeUnmount(() => {
     <el-button v-if="selected !== 'STANDARD'" type="primary" :disabled="!current?.available || pending" :loading="pending" @click="start">执行所选模式</el-button>
     <el-button :disabled="pending" @click="refresh">刷新可用能力</el-button>
     <p v-if="result" role="status">{{ result.state }} · {{ result.message }} <span v-if="result.task_id">任务 {{ result.task_id }}</span></p>
+    <dl v-if="result?.progress" aria-label="本次任务处理计数">
+      <dt>{{ result.mode === 'OFFLINE_REPLAY' ? '已读取归档观测' : '已接收' }}</dt><dd>{{ result.progress.received }}</dd>
+      <dt>{{ result.mode === 'OFFLINE_REPLAY' ? '已核验原始回执' : '已确认持久化' }}</dt><dd>{{ result.progress.persisted }}</dd>
+      <dt>已解析</dt><dd>{{ result.progress.parsed }}</dd>
+      <dt>已投影</dt><dd>{{ result.progress.projected }}</dd>
+      <dt>失败</dt><dd>{{ result.progress.failed }}</dd>
+      <template v-if="result.mode !== 'OFFLINE_REPLAY'"><dt>重复原始回执</dt><dd>{{ result.progress.duplicate_raw_receipts }}</dd></template>
+      <template v-if="result.progress.last_issue"><dt>最近问题</dt><dd>{{ result.progress.last_issue }}</dd></template>
+    </dl>
     <p v-if="error" role="alert">{{ error }}</p>
   </section>
 </template>
 <style scoped>
 .mode-card { max-width: 54rem; margin: 1.5rem auto; padding: 1.5rem; border: 1px solid var(--el-border-color); border-radius: .5rem; }
 header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; }
+dd { margin: 0; font-variant-numeric: tabular-nums; }
 select { margin-inline-start: .6rem; padding: .35rem; }
 </style>

@@ -19,6 +19,7 @@ from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.models.api.ground_unattended import (
     GroundActionResponseDTO,
     GroundExecutionModesDTO,
+    GroundMeasuredModeResponseDTO,
     GroundStartModeDTO,
     GroundHistoryExportRequestDTO,
     GroundArchiveDTO,
@@ -300,7 +301,7 @@ async def _reject_null_start_mode(request: Request) -> None:
 @router.post(
     "/start",
     dependencies=[Depends(_reject_null_start_mode)],
-    response_model=GroundActionResponseDTO,
+    response_model=GroundMeasuredModeResponseDTO | GroundActionResponseDTO,
     status_code=status.HTTP_202_ACCEPTED,
 )
 def start(request: Request, payload: GroundStartModeDTO | None = None) -> GroundActionResponseDTO:

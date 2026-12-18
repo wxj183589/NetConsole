@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
 
-from netconsole.core.v2_collection_engine import CollectionMode
+from netconsole.core.v2_collection_engine import CollectionIssue, CollectionMode, CollectionProgress
 from netconsole.models.api.common import ApiModel
 from netconsole.models.api.device_detail import DeviceEngineeringContextDTO
 from netconsole.models.api.online_mr_control import OnlineMrWebFpingDTO
@@ -1247,6 +1247,42 @@ class GroundActionResponseDTO(ApiModel):
     operation_id: str = ""
     task_id: str = ""
     message: str = ""
+
+
+class GroundModeProgressDTO(ApiModel):
+    """Measured counts from one bounded engine invocation, not site totals."""
+
+    received: int = Field(ge=0, strict=True)
+    persisted: int = Field(ge=0, strict=True)
+    parsed: int = Field(ge=0, strict=True)
+    projected: int = Field(ge=0, strict=True)
+    failed: int = Field(ge=0, strict=True)
+    duplicate_raw_receipts: int = Field(ge=0, strict=True)
+    last_issue: CollectionIssue | None
+
+    @classmethod
+    def from_engine(cls, progress: CollectionProgress) -> GroundModeProgressDTO:
+        return cls(received=progress.received, persisted=progress.persisted, parsed=progress.parsed,
+                   projected=progress.projected, failed=progress.failed,
+                   duplicate_raw_receipts=progress.replayed, last_issue=progress.last_issue)
+
+
+class GroundMeasuredModeResponseDTO(GroundActionResponseDTO):
+    """Optional richer result; legacy action response shape remains untouched."""
+
+    mode: CollectionMode
+    progress: GroundModeProgressDTO
+
+    @model_validator(mode="after")
+    def validate_stage_counts(self) -> GroundMeasuredModeResponseDTO:
+        p = self.progress
+        if not (p.projected <= p.parsed <= p.persisted <= p.received and p.duplicate_raw_receipts <= p.persisted):
+            raise ValueError("invalid engine stage counts")
+        if self.mode is CollectionMode.COLLECT_ONLY and (p.parsed or p.projected):
+            raise ValueError("collect-only cannot report business processing")
+        if self.mode is CollectionMode.OFFLINE_REPLAY and (p.received != p.persisted or p.duplicate_raw_receipts):
+            raise ValueError("offline input counts refer to verified existing receipts")
+        return self
 
 
 class GroundQuickPingTargetDTO(ApiModel):

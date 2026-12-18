@@ -537,3 +537,8 @@ export interface GroundExecutionModes {
   site_id: string
   modes: { mode: GroundExecutionMode; available: boolean; reason: string }[]
 }
+
+export type GroundModeActionResponse = GroundActionResponse & {
+  mode?: GroundExecutionMode
+  progress?: { received: number; persisted: number; parsed: number; projected: number; failed: number; duplicate_raw_receipts: number; last_issue: string | null }
+}
