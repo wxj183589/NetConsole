@@ -26,6 +26,14 @@ class QuickPingOutputScope:
     address_role: str
 
 
+def quick_ping_source_id(site_uuid: str, scope: QuickPingOutputScope) -> str:
+    """Stable product source key; keep v1 wire identity unchanged."""
+    return str(uuid5(UUID(site_uuid), json.dumps(
+        ["netconsole.quick_ping.fping_output.v1", scope.mr_id, TargetRole(scope.address_role).value, scope.target_ip],
+        separators=(",", ":"), ensure_ascii=True,
+    )))
+
+
 @dataclass(frozen=True, slots=True)
 class QuickPingV2Output:
     """Pinned site mapping and durable sink supplied by the isolated composition."""
@@ -54,11 +62,8 @@ class QuickPingV2Output:
         if scope.site_alias != self.site_alias:
             raise PermissionError("Quick Ping site binding mismatch")
         role = TargetRole(scope.address_role)
-        source = uuid5(UUID(self.site_uuid), json.dumps(
-            ["netconsole.quick_ping.fping_output.v1", scope.mr_id, role.value, scope.target_ip],
-            separators=(",", ":"), ensure_ascii=True,
-        ))
-        stream = StreamKey(self.site_uuid, str(source), str(UUID(scope.run_id.removeprefix("quick-ping-"))), str(uuid4()))
+        source = quick_ping_source_id(self.site_uuid, scope)
+        stream = StreamKey(self.site_uuid, source, str(UUID(scope.run_id.removeprefix("quick-ping-"))), str(uuid4()))
         sequence = 0
         # Upstream already owns a complete bounded record when it calls us.
         # User cancellation may suppress later parsing, not this one write.
