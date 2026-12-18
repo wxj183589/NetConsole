@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+
+from netconsole.core.v2_identity_contract import CaptureFormat, StreamKey, TargetRole
+from netconsole.core.v2_legacy_observation import (
+    LegacyProfile,
+    LegacySegmentBinding,
+    LegacySegmentOrigin,
+    RecordedClock,
+    VerifiedLegacyRow,
+)
+from netconsole.services.v2_legacy_segment_intake import (
+    MAX_DECODED_BYTES,
+    LegacySegmentIntegrityError,
+    prepare_legacy_segment,
+)
+
+if sys.platform == "linux":
+    import fcntl
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="private Linux TEST staging")
+
+SITE = "00000000-0000-4000-8000-000000000001"
+OTHER_SITE = "00000000-0000-4000-8000-000000000002"
+ISSUER = "00000000-0000-4000-8000-000000000003"
+GENERATION = "00000000-0000-4000-8000-000000000004"
+PART = "decoded.jsonl"
+PRIMARY = b'{"role":"PRIMARY","test":1}\r\n'
+BACKUP = b'{"role":"BACKUP","test":1}'
+INPUT = PRIMARY + BACKUP
+
+
+class SyntheticParser:
+    profile = LegacyProfile.QUICK_PING
+
+    def __init__(self) -> None:
+        self.parsed: list[int] = []
+        self.sample_clock: RecordedClock | None = None
+
+    def __call__(self, origin: LegacySegmentOrigin, ordinal: int, line: bytes) -> VerifiedLegacyRow:
+        self.parsed.append(ordinal)
+        value = json.loads(line)
+        if not isinstance(value, dict) or value.get("test") != 1 or "role" not in value:
+            raise ValueError("expected synthetic verified shape")
+        return VerifiedLegacyRow(
+            origin, ordinal, line, TargetRole(value["role"]), sample_clock=self.sample_clock,
+        )
+
+
+@pytest.fixture
+def isolated_intake(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    active = Path(os.environ["NETCONSOLE_DATA_ROOT"])
+    run = next(p for p in active.parents if p.parent.parent.name == "_runs")
+    root = run / "v2-b12-intake"
+    root.mkdir(mode=0o700)
+    try:
+        yield root
+    finally:
+        for name in (PART, "aliased.jsonl"):
+            (root / name).unlink(missing_ok=True)
+        root.rmdir()
+
+
+def _source(root: Path, body: bytes = INPUT, count: int = 2) -> LegacySegmentBinding:
+    path = root / PART
+    path.write_bytes(body)
+    path.chmod(0o400)
+    origin = LegacySegmentOrigin(
+        ISSUER, "test-site", "test-collection", "historical/segment.jsonl.gz",
+        sha256(body).hexdigest(), LegacyProfile.QUICK_PING, count,
+    )
+    return LegacySegmentBinding(origin, StreamKey(SITE, ISSUER, SITE, GENERATION))
+
+
+def _prepare(root, binding, parser, **overrides):
+    controls = {
+        "expected_site_id": SITE,
+        "expected_decoded_sha256": binding.origin.decoded_sha256,
+        "expected_decoded_length": (root / PART).stat().st_size,
+        **overrides,
+    }
+    return prepare_legacy_segment(root, PART, binding, parser, **controls)
+
+
+def test_complete_before_publish_and_preserves_exact_bytes_offsets_and_idempotence(isolated_intake: Path) -> None:
+    binding = _source(isolated_intake)
+    profile = SyntheticParser()
+    with _prepare(isolated_intake, binding, profile) as prepared:
+        assert profile.parsed == [1, 2]
+        rows = list(prepared.rows())
+        first = prepared.receipt
+        assert not first.is_replay_of(None)
+        assert [r.decoded_byte_offset for r in rows] == [0, len(PRIMARY)]
+        assert [r.observation.historical_row for r in rows] == [PRIMARY, BACKUP]
+        assert [r.observation.envelope.role for r in rows] == [TargetRole.PRIMARY, TargetRole.BACKUP]
+        assert all(r.observation.envelope.capture_format is CaptureFormat.HISTORICAL_JSON for r in rows)
+        assert all(r.observation.attachment is None for r in rows)
+        assert rows[0].observation.immutable_metadata["sample_time_text"] is None
+        assert list(isolated_intake.iterdir()) == [isolated_intake / PART]
+    with pytest.raises(ValueError, match="closed file"):
+        list(prepared.rows())
+    profile = SyntheticParser()
+    with _prepare(isolated_intake, binding, profile) as replay:
+        assert replay.receipt.is_replay_of(first)
+    profile.sample_clock = RecordedClock("1.2e3", "UNKNOWN")
+    with _prepare(isolated_intake, binding, profile) as changed:
+        with pytest.raises(LegacySegmentIntegrityError, match="conflicting receipt"):
+            changed.receipt.is_replay_of(first)
+    assert (isolated_intake / PART).read_bytes() == INPUT
+
+
+def test_wrong_site_or_digest_never_invokes_parser(isolated_intake: Path) -> None:
+    binding = _source(isolated_intake)
+    parser = SyntheticParser()
+    with pytest.raises(ValueError, match="independent authority"):
+        with _prepare(isolated_intake, binding, parser, expected_site_id=OTHER_SITE):
+            pytest.fail("unexpected publication")
+    with pytest.raises(ValueError, match="independent authority"):
+        with _prepare(isolated_intake, binding, parser, expected_decoded_sha256="a" * 64):
+            pytest.fail("unexpected publication")
+    forged_binding = replace(binding, origin=replace(binding.origin, decoded_sha256="a" * 64))
+    with pytest.raises(LegacySegmentIntegrityError, match="independent digest"):
+        with _prepare(isolated_intake, forged_binding, parser):
+            pytest.fail("unexpected publication")
+    assert parser.parsed == []
+
+
+def test_prepared_tcp_attachment_has_independent_digest_and_exact_payload(isolated_intake: Path) -> None:
+    payload = b"\x00\xff\r"
+    line = b'{"raw_bytes_base64":"AP8N"}\r\n'
+    binding = _source(isolated_intake, line, 1)
+    binding = replace(binding, origin=replace(binding.origin, profile=LegacyProfile.SYSLOG_TCP))
+
+    class SyntheticTcpParser(SyntheticParser):
+        profile = LegacyProfile.SYSLOG_TCP
+
+        def __call__(self, origin: LegacySegmentOrigin, ordinal: int, raw: bytes) -> VerifiedLegacyRow:
+            assert raw == line
+            return VerifiedLegacyRow(origin, ordinal, raw, TargetRole.UNKNOWN, transport="tcp", tcp_payload=payload)
+
+    with _prepare(isolated_intake, binding, SyntheticTcpParser()) as prepared:
+        mapped = next(prepared.rows()).observation
+        assert mapped.historical_row == line
+        assert mapped.attachment is not None
+        assert mapped.attachment.content == payload
+        assert mapped.attachment.raw.sha256 == sha256(payload).hexdigest()
+        assert mapped.envelope.capture_format is CaptureFormat.HISTORICAL_JSON
+
+
+@pytest.mark.parametrize("tail,count", [(b"{bad tail}", 2), (BACKUP, 1), (b"", 2), (b"\n", 2)])
+def test_tail_defects_cannot_publish_any_partial_observation(isolated_intake: Path, tail: bytes, count: int) -> None:
+    binding = _source(isolated_intake, PRIMARY + tail, count)
+    parser = SyntheticParser()
+    with pytest.raises(LegacySegmentIntegrityError):
+        with _prepare(isolated_intake, binding, parser):
+            pytest.fail("invalid tail must not expose partial rows")
+    assert parser.parsed[0] == 1
+    assert list(isolated_intake.iterdir()) == [isolated_intake / PART]
+
+
+def test_same_descriptor_is_revalidated_after_parser_and_no_rows_escape(isolated_intake: Path) -> None:
+    binding = _source(isolated_intake)
+    path = isolated_intake / PART
+    parser = SyntheticParser()
+
+    class UncooperativeWriter(SyntheticParser):
+        def __call__(self, origin: LegacySegmentOrigin, ordinal: int, line: bytes) -> VerifiedLegacyRow:
+            if ordinal == 2:
+                path.chmod(0o600)
+                path.write_bytes(INPUT.replace(b'"test":1', b'"test":2'))
+                path.chmod(0o400)
+            return parser(origin, ordinal, line)
+
+    with pytest.raises(LegacySegmentIntegrityError, match="changed during intake"):
+        with _prepare(isolated_intake, binding, UncooperativeWriter()):
+            pytest.fail("mutating pinned input must not expose prepared rows")
+    assert parser.parsed == [1, 2]
+
+
+def test_hot_or_nonprivate_input_and_excessive_pin_refused(isolated_intake: Path) -> None:
+    binding = _source(isolated_intake)
+    parser = SyntheticParser()
+    source = isolated_intake / PART
+    with source.open("rb") as writer:
+        fcntl.flock(writer.fileno(), fcntl.LOCK_EX)
+        with pytest.raises(LegacySegmentIntegrityError, match="locked by a writer"):
+            with _prepare(isolated_intake, binding, parser):
+                pytest.fail("a hot archive must not be prepared")
+    link = isolated_intake / "aliased.jsonl"
+    link.hardlink_to(source)
+    with pytest.raises(LegacySegmentIntegrityError, match="private read-only"):
+        with _prepare(isolated_intake, binding, parser):
+            pytest.fail("hard-linked input must not be prepared")
+    with pytest.raises(ValueError, match="size controls"):
+        with _prepare(isolated_intake, binding, parser, expected_decoded_length=MAX_DECODED_BYTES + 1):
+            pytest.fail("oversize control must not open source")
+    assert parser.parsed == []
