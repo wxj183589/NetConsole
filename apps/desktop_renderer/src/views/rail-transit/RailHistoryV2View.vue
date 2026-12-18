@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDown, ArrowUp, Refresh, Plus } from '@element-plus/icons-vue'
 import HistoryV2TimeNavigator from '../../components/charts/HistoryV2TimeNavigator.vue'
 import ArchiveMeshApEvidence from './ArchiveMeshApEvidence.vue'
+import GroundArchiveWmeshSwitches from './GroundArchiveWmeshSwitches.vue'
 import GroundLossEventContext from './GroundLossEventContext.vue'
 import HistoryV2TrackCard from '../../components/charts/HistoryV2Track.vue'
 import V2PageHeader from '../../components/workspace/V2PageHeader.vue'
@@ -817,6 +818,12 @@ function formatTime(value: string): string {
             已读取时间证据；在丢包率轨道定位一个有丢包的汇总桶。
           </span>
         </div>
+        <GroundArchiveWmeshSwitches
+          v-if="canSelectArchiveEvidence && result?.source_mode === 'archive-read-only' && viewport && !loading && !error"
+          :key="activeSiteContext?.revision" :site-id="activeSiteContext?.siteId || ''"
+          :mr-id="mrId === result.query.mr_id && mrId !== 'MR-01' ? mrId : ''"
+          :start-time="viewport.start_time" :end-time="viewport.end_time"
+        />
         <GroundLossEventContext
           v-if="archiveEvidenceSelected && canSelectArchiveEvidence && !loading && !error && result?.verifiedOverviewSite && result.verifiedOverviewSite === activeSiteContext?.siteId"
           :result="result" :point="cursorReadings.find(row => row.track.metric === 'ping_loss')?.point || null"

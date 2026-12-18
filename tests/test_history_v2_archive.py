@@ -375,3 +375,97 @@ def test_archive_http_loss_context_retains_reported_clocks_only_on_request(tmp_p
             assert client.get(url, params=params | extra | {"archive_clock_evidence": True}).status_code == 400
         assert client.get(url, params=params | {"expected_site_id": "other-line", "archive_clock_evidence": True}).status_code == 409
     assert (root / "index.sqlite").read_bytes() == original
+
+
+def test_archive_wmesh_reads_explicit_events_without_clock_or_peer_inference(tmp_path, monkeypatch):
+    import hashlib
+
+    from netconsole.backend.api.main import create_app
+    from netconsole.core.paths import PathResolver
+    from netconsole.core.runtime_mode import RuntimeMode
+
+    table = "ground_unattended_wmesh_events"
+
+    def seed(db):
+        for field in ("run_id", "train_id", "mr_role", "receive_time", "device_time", "event_time_source",
+                      "previous_peer_mac", "peer_mac", "section", "data_quality"):
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {field} TEXT")
+        base = {
+            "site_id": "hzl10", "device_uuid": "mr-1", "event_type": "MESH_ACTIVELINK_SWITCH",
+            "run_id": "run-alpha", "train_id": "vehicle-01", "mr_role": "BACKUP",
+            "receive_time": "2026-11-20T17:01:00.125+08:00", "device_time": None,
+            "event_time": "2026-11-20 16:00:00", "event_time_source": "RECEIVE_TIME",
+            "previous_peer_mac": "02:00:00:00:00:01", "peer_mac": "02:00:00:00:00:02",
+            "section": "S1/S2", "data_quality": "COMPLETE", "raw_file_id": "fabricated-fixture",
+        }
+        for row_id, changes in [
+            (2, {}),  # Equal content, independently received raw lines.
+            (3, {}),
+            (4, {"receive_time": "2026-11-20T09:01:01Z", "device_time": "raw device clock", "mr_role": "PRIMARY"}),
+            (5, {"receive_time": "2026-11-20T09:01:02Z", "previous_peer_mac": "0200-0000-0002"}),
+            (6, {"receive_time": "2026-11-20T09:01:03Z", "raw_file_id": "", "previous_peer_mac": "",
+                 "data_quality": "CLOCK_JUMP", "train_id": "", "section": ""}),
+            (7, {"event_type": "MESH_LINKUP"}),
+            (8, {"site_id": "external"}),
+            (9, {"device_uuid": "other-mr"}),
+            (10, {"receive_time": "2026-11-20 09:01:01"}),  # No timezone.
+            (11, {"receive_time": "2026-11-20T09:01:01-00:00"}),  # Unknown offset.
+            (12, {"receive_time": "2026-11-20T09:02:00.000001Z"}),  # Outside even at submillisecond edge.
+            (13, {"receive_time": "2026-11-20T09:01:04Z", "previous_peer_mac": "02:00:00:00:00:01" + " " * 2000,
+                  "raw_file_id": "X" * 2000, "section": "Y" * 4096}),
+            *[(i, {"receive_time": "2026-11-20T09:01:05Z"}) for i in range(20, 137)],
+        ]:
+            row = {**base, "id": row_id, "raw_line_number": row_id, **changes}
+            db.execute(
+                f"INSERT INTO {table} ({', '.join(row)}) VALUES ({','.join('?' for _ in row)})",
+                list(row.values()),
+            )
+
+    archive = _archive_fixture(tmp_path, seed=seed)
+    blob = archive / "index.sqlite"
+    before = hashlib.sha256(blob.read_bytes()).hexdigest()
+    monkeypatch.setenv(ARCHIVE_ROOT_ENV, str(archive))
+    app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=tmp_path / "application"))
+    params = {"expected_site_id": "hzl10", "mr_id": "mr-1",
+              "start_time": "2026-11-20T09:00:00Z", "end_time": "2026-11-20T09:02:00Z"}
+    url = "/api/rail-transit/ground-unattended/history-v2/archive"
+
+    with TestClient(app) as client:
+        app.state.ground_unattended_application_service = SimpleNamespace(current_site_id=lambda: "hzl10")
+        response = client.get(f"{url}/wmesh-switches", params=params)
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        page = response.json()
+        assert page["source_type"] == "WMESH_SYSLOG" and page["clock_basis"] == "RECEIVE_TIME"
+        assert page["truncated"] and len(page["items"]) == 100
+        rows = {item["id"]: item for item in page["items"]}
+        assert not {1, 7, 8, 9, 10, 11, 12} & rows.keys()
+        assert rows[2]["raw_line_number"] == 2 and rows[3]["raw_line_number"] == 3
+        assert rows[2]["receive_time"] == "2026-11-20T17:01:00.125+08:00"
+        assert rows[2]["device_time"] is None and rows[2]["event_time"] == "2026-11-20 16:00:00"
+        assert rows[2]["mr_role"] == "BACKUP" and rows[2]["evidence_flags"] == ["RECEIVE_CLOCK_OVERLAP"]
+        assert rows[2]["direction_status"] == rows[3]["direction_status"] == "undetermined"
+        assert rows[4]["direction_status"] == "reported" and rows[4]["device_time"] == "raw device clock"
+        assert rows[4]["mr_role"] == "PRIMARY"
+        assert rows[5]["evidence_flags"] == ["PEER_CONFLICT"]
+        assert rows[6]["evidence_flags"] == ["RAW_LOCATOR_MISSING", "SOURCE_QUALITY_NOT_COMPLETE", "PEER_MISSING_OR_INVALID"]
+        assert rows[6]["train_id"] == rows[6]["section"] == "" and rows[6]["raw_line_number"] is None
+        assert rows[13]["raw_file_id"] is rows[13]["previous_peer_mac"] is rows[13]["section"] is None
+        assert rows[13]["direction_status"] == "undetermined"
+        for extra, status in [({"expected_site_id": "external"}, 409), ({"mr_id": "all"}, 400),
+                              ({"start_time": "2026-11-20T09:00:00"}, 400), ({"end_time": "2026-11-23T09:00:00Z"}, 400)]:
+            assert client.get(f"{url}/wmesh-switches", params=params | extra).status_code == status
+        assert client.get(f"{url}/wmesh-switches", params=params | {"mr_id": "missing"}).json()["items"] == []
+        legacy = client.get(url, params=params).json()
+        assert "clock_basis" not in legacy and "source_type" not in legacy
+    assert hashlib.sha256(blob.read_bytes()).hexdigest() == before
+
+
+def test_wmesh_switch_insufficient_legacy_schema_is_explicit(tmp_path):
+    from netconsole.services.ground_unattended.history_v2_archive import GroundArchiveHistoryV2Error
+
+    archive = GroundArchiveHistoryV2Service(_archive_fixture(tmp_path))
+    with pytest.raises(GroundArchiveHistoryV2Error, match="缺少用于核实切换的字段"):
+        archive.wmesh_switch_evidence(
+            mr_id="mr-1", start_time="2026-11-20T09:00:00Z", end_time="2026-11-20T09:01:00Z",
+        )

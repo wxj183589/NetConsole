@@ -546,6 +546,41 @@ async def history_v2_archive(
         if not expected_site_id or target_ip:
             raise HTTPException(status_code=400, detail="时间证据仅支持已指定局点的归档总览")
         response.headers["Cache-Control"] = "no-store"
+    site_id = _site_id(request)
+    if expected_site_id and expected_site_id != site_id:
+        raise HTTPException(status_code=409, detail={"code": "GROUND_SITE_CHANGED", "message": "当前局点已切换"})
+    return await _read_history_archive(
+        request, site_id,
+        lambda service, cancelled: service.query(
+            metrics=metric, target_ip=target_ip, mr_id=mr_id, start_time=start_time,
+            end_time=end_time, resolution=resolution, limit=limit, should_cancel=cancelled,
+            archive_clock_evidence=archive_clock_evidence,
+        ),
+    )
+
+
+@router.get("/history-v2/archive/wmesh-switches")
+async def history_v2_archive_wmesh_switches(
+    request: Request,
+    response: Response,
+    expected_site_id: str = Query(min_length=1, max_length=255),
+    mr_id: str = Query(min_length=1, max_length=255),
+    start_time: str = Query(min_length=1, max_length=64),
+    end_time: str = Query(min_length=1, max_length=64),
+):
+    site_id = _site_id(request)
+    if expected_site_id != site_id:
+        raise HTTPException(status_code=409, detail={"code": "GROUND_SITE_CHANGED", "message": "当前局点已切换"})
+    response.headers["Cache-Control"] = "no-store"
+    return await _read_history_archive(
+        request, site_id,
+        lambda service, cancelled: service.wmesh_switch_evidence(
+            mr_id=mr_id, start_time=start_time, end_time=end_time, should_cancel=cancelled,
+        ),
+    )
+
+
+async def _read_history_archive(request: Request, site_id: str, query):
     cancel = Event()
 
     async def watch_disconnect() -> None:
@@ -555,23 +590,8 @@ async def history_v2_archive(
 
     watcher = asyncio.create_task(watch_disconnect())
     try:
-        site_id = _site_id(request)
-        if expected_site_id and expected_site_id != site_id:
-            raise HTTPException(status_code=409, detail={"code": "GROUND_SITE_CHANGED", "message": "当前局点已切换"})
         service = GroundArchiveHistoryV2Service.from_environment(site_id=site_id)
-        return await run_in_threadpool(
-            lambda: service.query(
-                metrics=metric,
-                target_ip=target_ip,
-                mr_id=mr_id,
-                start_time=start_time,
-                end_time=end_time,
-                resolution=resolution,
-                limit=limit,
-                should_cancel=cancel.is_set,
-                archive_clock_evidence=archive_clock_evidence,
-            )
-        )
+        return await run_in_threadpool(query, service, cancel.is_set)
     except GroundArchiveHistoryV2Error as exc:
         if exc.code == "GROUND_ARCHIVE_CANCELLED":
             return Response(status_code=status.HTTP_204_NO_CONTENT)

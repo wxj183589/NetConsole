@@ -11,7 +11,7 @@ import json
 import os
 import sqlite3
 import threading
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -19,6 +19,9 @@ from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlencode
 from typing import Any, Iterator
+
+
+from netconsole.core.ap_identity.normalizers import normalize_mac_key
 
 
 ARCHIVE_SOURCE_MODE = "archive-read-only"
@@ -47,6 +50,19 @@ _QUERY_CACHE_MAX_ITEMS = 50_000
 _QUERY_CACHE_LOCK = threading.Lock()
 
 
+_SWITCH_LIMIT = 100
+_SWITCH_TEXT_LIMITS = {
+    "event_type": 64, "device_uuid": 255, "run_id": 255, "train_id": 255, "mr_role": 64,
+    "receive_time": 64, "device_time": 64, "event_time": 64, "event_time_source": 64,
+    "previous_peer_mac": 64, "peer_mac": 64, "section": 255, "data_quality": 64, "raw_file_id": 255,
+}
+_SWITCH_FIELDS = ("id", "raw_line_number", *_SWITCH_TEXT_LIMITS)
+_SWITCH_COLUMNS = ", ".join((
+    "id", "raw_line_number",
+    *(f"CASE WHEN length({field}) <= {length} THEN {field} END AS {field}" for field, length in _SWITCH_TEXT_LIMITS.items()),
+))
+
+
 class GroundArchiveHistoryV2Error(ValueError):
     def __init__(self, code: str, message: str, *, status_code: int = 400) -> None:
         super().__init__(message)
@@ -65,6 +81,16 @@ def _parse_time(value: str) -> datetime | None:
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=LOCAL_TZ)
     return stamp.astimezone(timezone.utc)
+
+
+def _explicit_clock(value: str) -> datetime | None:
+    if value.endswith("-00:00"):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp.astimezone(timezone.utc) if stamp.tzinfo is not None else None
 
 
 def _iso(value: str | None) -> str:
@@ -267,6 +293,64 @@ class GroundArchiveHistoryV2Service:
         if cache_key is not None:
             self._query_cache_set(cache_key, result)
         return result
+
+    def wmesh_switch_evidence(self, *, mr_id: str, start_time: str, end_time: str, should_cancel: Any = None) -> dict[str, Any]:
+        """WMESH reports in an explicit receive-clock window, never inferred from snapshots."""
+        self._raise_if_cancelled(should_cancel)
+        start, end = _explicit_clock(start_time), _explicit_clock(end_time)
+        if not mr_id or mr_id.casefold() in {"all", "*"} or mr_id != mr_id.strip():
+            raise GroundArchiveHistoryV2Error("GROUND_WMESH_MR_REQUIRED", "请选择已归档的单个 MR 设备标识")
+        if start is None or end is None or not timedelta(0) < end - start <= timedelta(hours=24):
+            raise GroundArchiveHistoryV2Error("GROUND_WMESH_WINDOW_INVALID", "接收时间窗须带时区，且不超过 24 小时")
+        with self._connection(should_cancel) as connection:
+            columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(ground_unattended_wmesh_events)")}
+            if not {"site_id", *_SWITCH_FIELDS}.issubset(columns):
+                raise GroundArchiveHistoryV2Error("GROUND_WMESH_EVIDENCE_UNAVAILABLE", "此归档缺少用于核实切换的字段", status_code=422)
+            # Explicit receive offsets only. Do not align naive device/receive clocks to the graph.
+            rows = connection.execute(
+                f"""SELECT {_SWITCH_COLUMNS}
+                    FROM ground_unattended_wmesh_events
+                    WHERE site_id=? AND device_uuid=? AND event_type='MESH_ACTIVELINK_SWITCH'
+                      AND (substr(receive_time, -1)='Z'
+                        OR substr(receive_time, -6) GLOB '[+-][0-9][0-9]:[0-9][0-9]')
+                      AND length(receive_time) <= 64 AND receive_time NOT LIKE '%-00:00'
+                      AND julianday(receive_time)>=julianday(?) AND julianday(receive_time)<=julianday(?)
+                    ORDER BY julianday(receive_time), id LIMIT ?""",
+                (self.site_id, mr_id, start.isoformat(), end.isoformat(), _SWITCH_LIMIT + 1),
+            ).fetchall()
+        candidates = [(dict(row), _explicit_clock(str(row["receive_time"] or ""))) for row in rows]
+        collisions = Counter(stamp for _, stamp in candidates if stamp is not None)
+        items = []
+        for row, stamp in candidates[:_SWITCH_LIMIT]:
+            if stamp is None or not start <= stamp <= end:
+                continue
+            old = normalize_mac_key(row["previous_peer_mac"])
+            new = normalize_mac_key(row["peer_mac"])
+            has_locator = bool(row["raw_file_id"]) and type(row["raw_line_number"]) is int and row["raw_line_number"] >= 0
+            flags = []
+            if not has_locator:
+                flags.append("RAW_LOCATOR_MISSING")
+            if row["data_quality"] != "COMPLETE":
+                flags.append("SOURCE_QUALITY_NOT_COMPLETE")
+            if old and new and old == new:
+                flags.append("PEER_CONFLICT")
+            elif not old or not new:
+                flags.append("PEER_MISSING_OR_INVALID")
+            if collisions[stamp] > 1:
+                flags.append("RECEIVE_CLOCK_OVERLAP")
+            items.append({
+                **{key: row[key] for key in _SWITCH_FIELDS if key not in {"raw_file_id", "raw_line_number"}},
+                "raw_file_id": row["raw_file_id"] if has_locator else None,
+                "raw_line_number": row["raw_line_number"] if has_locator else None,
+                "direction_status": "reported" if not flags else "undetermined",
+                "evidence_flags": flags,
+            })
+        self._raise_if_cancelled(should_cancel)
+        return {
+            "source_mode": ARCHIVE_SOURCE_MODE, "source_type": "WMESH_SYSLOG",
+            "site_id": self.site_id, "mr_id": mr_id, "start_time": start_time, "end_time": end_time,
+            "clock_basis": "RECEIVE_TIME", "items": items, "truncated": len(rows) > _SWITCH_LIMIT,
+        }
 
     @staticmethod
     def _raise_if_cancelled(should_cancel: Any) -> None:
