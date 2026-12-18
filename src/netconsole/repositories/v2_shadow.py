@@ -84,6 +84,20 @@ _SCHEMA = {
         f"PRIMARY KEY({_IDS},kind,subject,parser),FOREIGN KEY({_IDS}) REFERENCES observation({_IDS})) WITHOUT ROWID",
     ),
 }
+# This is an explicit Static storage variant, not a change to wire identity.
+_FOUNDATION_STATIC_VERSION = 2
+_FOUNDATION_TABLES = (
+    "CREATE TABLE foundation_base(issuer TEXT,device TEXT,fields TEXT NOT NULL,"
+    "retired INTEGER NOT NULL CHECK(retired IN (0,1)),PRIMARY KEY(issuer,device)) WITHOUT ROWID",
+    "CREATE TABLE foundation_current(device TEXT PRIMARY KEY,owner TEXT NOT NULL,fields TEXT NOT NULL,"
+    "retired INTEGER NOT NULL CHECK(retired IN (0,1))) WITHOUT ROWID",
+    "CREATE TABLE foundation_receipt(issuer TEXT,revision INTEGER,manifest_sha TEXT NOT NULL,"
+    "wire_sha TEXT NOT NULL,PRIMARY KEY(issuer,revision)) WITHOUT ROWID",
+    "CREATE TABLE foundation_event(issuer TEXT,revision INTEGER,device TEXT,action TEXT NOT NULL,"
+    "base_fields TEXT NOT NULL,current_fields TEXT NOT NULL,"
+    "retired INTEGER NOT NULL CHECK(retired IN (0,1)),PRIMARY KEY(issuer,revision,device),"
+    "FOREIGN KEY(issuer,revision) REFERENCES foundation_receipt(issuer,revision)) WITHOUT ROWID",
+)
 _META = "CREATE TABLE shadow_meta(site TEXT,domain TEXT,version INTEGER)"
 _WHERE = "source=? AND session=? AND generation=? AND seq=?"
 
@@ -111,6 +125,16 @@ def _insert(db, table, key_cols, row):
 class Shadow:
     root: Path
     site: str
+    foundation: bool = False
+
+    def __post_init__(self):
+        if type(self.foundation) is not bool:
+            raise ValueError("explicit foundation schema flag must be boolean")
+
+    def _schema(self, domain: Domain):
+        if self.foundation and domain is Domain.STATIC:
+            return _FOUNDATION_STATIC_VERSION, (*_SCHEMA[domain], *_FOUNDATION_TABLES)
+        return SCHEMA_VERSION, _SCHEMA[domain]
 
     def _root(self):
         if (
@@ -141,15 +165,16 @@ class Shadow:
         root = self._root()
         root.mkdir(mode=0o700, exist_ok=False)
         for domain, name in _FILES.items():
+            version, schema = self._schema(domain)
             path = root / name
             with closing(sqlite3.connect(path)) as db:
                 db.execute("BEGIN")
                 db.execute(_META)
-                for ddl in _SCHEMA[domain]:
+                for ddl in schema:
                     db.execute(ddl)
                 db.execute(
                     "INSERT INTO shadow_meta VALUES(?,?,?)",
-                    (self.site, domain.value, SCHEMA_VERSION),
+                    (self.site, domain.value, version),
                 )
                 db.commit()
         (root / "ready").touch(exist_ok=False)
@@ -187,7 +212,8 @@ class Shadow:
                 raise ValueError("unexpected journal mode")
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            expected = {_META, *_SCHEMA[domain]}
+            version, schema = self._schema(domain)
+            expected = {_META, *schema}
             actual = {
                 r[0]
                 for r in db.execute(
@@ -196,7 +222,7 @@ class Shadow:
             }
             if actual != expected or db.execute(
                 "SELECT * FROM shadow_meta LIMIT 2"
-            ).fetchall() != [(self.site, domain.value, SCHEMA_VERSION)]:
+            ).fetchall() != [(self.site, domain.value, version)]:
                 raise ValueError("shadow domain/site/schema mismatch")
             yield db
             if write:
