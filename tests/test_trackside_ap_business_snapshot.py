@@ -646,7 +646,8 @@ def test_export_snapshot_selected_stations_filter_every_station_sheet(
         ],
         context=SimpleNamespace(project_phase="all"),
         planned_ap_total=25,
-        overview_export_rows=lambda *_args: overview_rows,
+        station_statistics_names_by_id={"站点A": "站点A", "站点B": "站点B"},
+        overview_export_rows=lambda *_args, **_kwargs: overview_rows,
         unmatched_online_items=[],
     )
     snapshot = SimpleNamespace(
