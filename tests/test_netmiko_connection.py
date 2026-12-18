@@ -386,7 +386,7 @@ def test_telnet_connection_skips_ssh_host_key_and_strips_internal_protocol(
     assert trust_calls == []
 
 
-def test_ssh_connection_records_remote_key_and_strips_internal_protocol(
+def test_ordinary_ssh_connection_does_not_persist_host_key(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -434,15 +434,10 @@ def test_ssh_connection_records_remote_key_and_strips_internal_protocol(
     assert "_netconsole_protocol" not in raw_kwargs
     assert "_netconsole_paths" not in raw_kwargs
     assert "_netconsole_site_id" not in raw_kwargs
-    assert netmiko_connection.HostKeyTrustService(PathResolver(tmp_path)).is_trusted(
-        "192.0.2.24",
-        22,
-        target_key,
-        role="target",
-    )
+    assert not PathResolver(tmp_path).global_known_hosts_path.exists()
 
 
-def test_ssh_connection_without_remote_key_fails_closed(
+def test_ordinary_ssh_connection_does_not_require_remote_key(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -477,8 +472,9 @@ def test_ssh_connection_without_remote_key_fails_closed(
         }
     )
 
-    with pytest.raises(RuntimeError, match="target remote server key unavailable"):
-        netmiko_connection.ConnectHandler(**params)
+    connection = netmiko_connection.ConnectHandler(**params)
+
+    assert isinstance(connection, FakeConnection)
 
 
 def test_telnet_command_failure_is_not_misclassified_as_missing_ssh_key() -> None:

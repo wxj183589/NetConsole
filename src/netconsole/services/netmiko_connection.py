@@ -19,7 +19,6 @@ from netconsole.services.device_command_profile_service import (
     resolve_device_capability_commands,
 )
 from netconsole.services.host_key_trust_service import HostKeyTrustService
-from netconsole.services.host_key_manager import HostKeyManager, HostKeyManagerError
 from netconsole.services.ssh_tunnel import (
     TunnelConnectionError,
     TunnelManager,
@@ -163,8 +162,6 @@ def ConnectHandler(**kwargs: object) -> Any:  # noqa: N802 - 保持 Netmiko 公�
         raise RuntimeError("netmiko is not installed") from exc
     relay_paths_override = kwargs.pop("_netconsole_paths", None)
     relay_site_override = str(kwargs.pop("_netconsole_site_id", "") or "").strip()
-    host_key_host_override = str(kwargs.pop("_netconsole_host_key_host", "") or "").strip()
-    host_key_port_override = int(kwargs.pop("_netconsole_host_key_port", 0) or 0)
     protocol_override = str(kwargs.pop("_netconsole_protocol", "") or "").strip()
 
     def compatibility_connect(
@@ -216,164 +213,16 @@ def ConnectHandler(**kwargs: object) -> Any:  # noqa: N802 - 保持 Netmiko 公�
                         compatibility_connect=compatibility_connect,
                     )
                     if not relay_config.enabled and getattr(connection, "_netconsole_ssh_mode", "") != "jump":
-                        return _record_direct_host_key(
-                            connection,
-                            kwargs,
-                            relay_paths,
-                            host_override=host_key_host_override,
-                            port_override=host_key_port_override,
-                            protocol_override=protocol_override,
-                        )
+                        return connection
                     return connection
             except SiteSSHRelayError as exc:
                 # Standalone/library callers may not have a Site Registry yet;
                 # preserve the historical direct-SSH behavior in that case.
                 if exc.code == "SITE_NOT_FOUND":
                     connection = compatibility_connect(connect_handler, kwargs)
-                    return _record_direct_host_key(
-                        connection,
-                        kwargs,
-                        relay_paths,
-                        host_override=host_key_host_override,
-                        port_override=host_key_port_override,
-                        protocol_override=protocol_override,
-                    )
+                    return connection
                 raise
     connection = compatibility_connect(connect_handler, kwargs)
-    context = _SSH_CONNECTION_CONTEXT.get()
-    paths = relay_paths_override if isinstance(relay_paths_override, PathResolver) else context.paths
-    return _record_direct_host_key(
-        connection,
-        kwargs,
-        paths,
-        host_override=host_key_host_override,
-        port_override=host_key_port_override,
-        protocol_override=protocol_override,
-    )
-
-
-def _record_direct_host_key(
-    connection: Any,
-    params: dict[str, object],
-    paths: PathResolver | None,
-    *,
-    host_override: str = "",
-    port_override: int = 0,
-    protocol_override: str = "",
-) -> Any:
-    """Record the target server key for direct CLI connections.
-
-    Netmiko deliberately performs the SSH handshake without strict local
-    verification so a changed operational device key can be recovered. The
-    managed service is then the single write/replace authority for both
-    direct and Jump Host paths.
-    """
-
-    if _transport_protocol(params, protocol_override=protocol_override) == "telnet":
-        return connection
-    if paths is None:
-        # Library callers without a runtime context are not product consumers;
-        # normal application jobs always provide PathResolver through context.
-        return connection
-    remote = getattr(connection, "remote_conn_pre", None)
-    transport = None
-    if remote is not None:
-        getter = getattr(remote, "get_transport", None)
-        transport = getter() if callable(getter) else remote
-    if transport is None:
-        transport = getattr(connection, "transport", None)
-    getter = getattr(transport, "get_remote_server_key", None)
-    key = getter() if callable(getter) else None
-    if key is None:
-        raise RuntimeError("target remote server key unavailable")
-    host = str(host_override or params.get("host") or "").strip()
-    port = int(port_override or params.get("port") or 22)
-    context = _SSH_CONNECTION_CONTEXT.get()
-    manager = HostKeyManager(paths)
-    has_device_authority = manager.has_device_resource_authority(context.site_id)
-    managed_target = bool(
-        context.device_uuid
-        and has_device_authority
-        and manager.is_registered_device(context.site_id, context.device_uuid)
-    )
-    manager_result = None
-    pending_token = ""
-    try:
-        if managed_target:
-            if has_device_authority and not managed_target:
-                raise HostKeyManagerError(
-                    "未登记或未授权设备不得自动建立 SSH Host Key 信任。",
-                    {"device_id": context.device_uuid, "host": host, "port": port},
-                    code="HOST_KEY_TARGET_UNAUTHORIZED",
-                )
-            # Direct Netmiko intentionally learns the server key after the
-            # authenticated session exists.  The manager therefore cannot
-            # mark a failed authentication as trusted, and STRICT can still
-            # reject the session before any command is issued.
-            staged = manager.stage_connection(
-                context.device_uuid,
-                host,
-                port,
-                key,
-                authorized=True,
-                reason="netmiko_authenticated_connection",
-            )
-            if not staged.allowed:
-                raise HostKeyManagerError(
-                    "SSH Host Key 策略拒绝当前设备连接。",
-                    staged.as_dict(),
-                    key=key,
-                    code=staged.status,
-                )
-            pending_token = staged.pending_token
-        # Keep the managed known_hosts file as the Paramiko compatibility
-        # cache.  SQLite remains the device-bound authority for policy,
-        # current state, pending state and history.
-        result = HostKeyTrustService(paths).trust_or_replace(host, port, key, role="target")
-        if managed_target:
-            manager_result = manager.commit_success(pending_token)
-    except Exception as exc:
-        if managed_target and pending_token:
-            manager.reject_pending(
-                pending_token,
-                reason=str(exc) or "managed known_hosts cache update failed",
-            )
-        disconnect = getattr(connection, "disconnect", None)
-        if callable(disconnect):
-            try:
-                disconnect()
-            except Exception:
-                pass
-        raise
-    event = {
-        "status": manager_result.status if manager_result is not None else result.status,
-        "action": manager_result.action if manager_result is not None else result.action,
-        "host": host,
-        "port": port,
-        "fingerprint_sha256": (
-            manager_result.details.fingerprint_sha256
-            if manager_result is not None
-            else result.details.fingerprint_sha256
-        ),
-        "old_fingerprint_sha256": (
-            manager_result.old_fingerprint_sha256
-            if manager_result is not None
-            else result.old_fingerprint_sha256
-        ),
-    }
-    try:
-        setattr(connection, "_netconsole_host_key_event", event)
-    except Exception:
-        pass
-    app_logger.log_info(
-        "HOST_KEY_AUTO_REPLACED" if result.action == "REPLACE" else "HOST_KEY_AUTO_ACCEPTED",
-        (
-            f"host={host} port={port} role=target "
-            f"device_uuid={getattr(_SSH_CONNECTION_CONTEXT.get(), 'device_uuid', '')} "
-            f"old_fingerprint={result.old_fingerprint_sha256} "
-            f"new_fingerprint={result.details.fingerprint_sha256}"
-        ),
-    )
     return connection
 
 

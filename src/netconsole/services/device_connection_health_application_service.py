@@ -4,6 +4,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Callable
 
 from netconsole.core.database import Database
@@ -27,6 +28,7 @@ from netconsole.services.netmiko_connection import sanitize_sensitive_text
 
 DIRECT_CONNECTION_HEALTH_TASK_TYPE = "device_connection_health_check"
 _TERMINAL = {"COMPLETED", "FAILED", "CANCELLED"}
+_MAX_RETAINED_TERMINAL_STATES = 128
 
 
 class DeviceConnectionHealthCheckApplicationService:
@@ -160,6 +162,9 @@ class DeviceConnectionHealthCheckApplicationService:
                     state["status"] = "CANCELLED" if cancel_event.is_set() else "COMPLETED"
                     state["stage"] = "cancelled" if cancel_event.is_set() else "completed"
                     state["message"] = "已取消" if cancel_event.is_set() else "测试连接与健康检查已完成"
+                    state["terminal_at"] = monotonic()
+                self._cancel_events.pop(task_id, None)
+                self._prune_terminal_states()
 
     def _run_one(self, task_id: str, site: str, device_uuid: str, cancel_event: threading.Event) -> None:
         if cancel_event.is_set():
@@ -302,6 +307,19 @@ class DeviceConnectionHealthCheckApplicationService:
 
     def _mark_item_cancelled(self, task_id: str, device_uuid: str) -> None:
         self._set_item(task_id, device_uuid, connection_status="CANCELLED", health_status="CANCELLED", message="已取消")
+
+    def _prune_terminal_states(self) -> None:
+        terminal_ids = [
+            task_id
+            for task_id, state in self._states.items()
+            if str(state.get("status") or "") in _TERMINAL
+        ]
+        overflow = len(terminal_ids) - _MAX_RETAINED_TERMINAL_STATES
+        if overflow <= 0:
+            return
+        terminal_ids.sort(key=lambda task_id: float(self._states[task_id].get("terminal_at") or 0))
+        for task_id in terminal_ids[:overflow]:
+            self._states.pop(task_id, None)
 
     def _dto(self, task_id: str, state: dict[str, object]) -> DeviceConnectionHealthCheckTaskDTO:
         raw_items = [DeviceConnectionHealthCheckItemDTO.model_validate(item) for item in list(state.get("items") or [])]
