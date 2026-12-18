@@ -110,8 +110,10 @@ from netconsole.services.online_mr.query_service import OnlineMrQueryService
 from netconsole.services.online_mr.web_control_service import OnlineMrWebControlService
 from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
 from netconsole.application.rail_transit.v2_ground_wiring import GroundV2Wiring
+from netconsole.services.v2_ground_run_registry import GroundTerminalRunReader
 from netconsole.services.ground_unattended.application_service import (
     GroundUnattendedApplicationService,
+    GroundV2ModePorts,
 )
 from netconsole.services.ground_unattended.supervisor import GroundUnattendedSupervisor
 from netconsole.services.rail_transit.base_data_query_service import RailTransitBaseDataQueryService
@@ -424,6 +426,7 @@ def create_app(
     development_frontend_mode: str = "dist",
     startup_stage: Callable[[str], None] | None = None,
     ground_v2_wiring: GroundV2Wiring | None = None,
+    ground_v2_terminal_reader: GroundTerminalRunReader | None = None,
     ac_history_single_ap_reader: bool = False,
 ) -> FastAPI:
     if type(ac_history_single_ap_reader) is not bool:
@@ -448,6 +451,16 @@ def create_app(
         or os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() != "disabled"
     ):
         raise ValueError("Ground V2 wiring requires the matching isolated V2 repository and disabled legacy collection")
+    if ground_v2_terminal_reader is not None:
+        if (
+            type(ground_v2_terminal_reader) is not GroundTerminalRunReader
+            or ground_v2_wiring is not None
+            or runtime_mode is not RuntimeMode.TEST
+            or v2_reader is None or v2_reader.site != ground_v2_terminal_reader.pin.authority_site
+            or paths.data_root != ground_v2_terminal_reader.active_data_root
+        ):
+            raise ValueError("Ground terminal status requires the matching isolated V2 repository and no runner")
+        ground_v2_terminal_reader.require_environment()
     if runtime_mode is not RuntimeMode.TEST and hasattr(paths, "data_root"):
         prepare_startup_environment(paths.data_root)
     if hasattr(paths, "app_log_path"):
@@ -739,6 +752,12 @@ def create_app(
                     ap_identity_query_service=ap_identity_query,
                     task_service=task_service,
                 )
+            mode_ports = ground_v2_wiring.ports(target_site_name) if ground_v2_wiring else None
+            if ground_v2_terminal_reader is not None and target_site_name == ground_v2_terminal_reader.pin.site:
+                mode_ports = GroundV2ModePorts(
+                    terminal_status=ground_v2_terminal_reader.status,
+                    terminal_status_mode=ground_v2_terminal_reader.pin.mode,
+                )
             with startup_profile().stage("ground.application_service_initialize"):
                 application_service = GroundUnattendedApplicationService(
                     paths,
@@ -751,7 +770,7 @@ def create_app(
                     process_adapter=web_process_adapter,
                     ap_identity_query_service=ap_identity_query,
                     task_service=task_service,
-                    v2_mode_ports=(ground_v2_wiring.ports(target_site_name) if ground_v2_wiring else None),
+                    v2_mode_ports=mode_ports,
                 )
             return repository, supervisor, application_service
         except Exception:

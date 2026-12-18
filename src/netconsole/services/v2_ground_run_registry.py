@@ -10,6 +10,8 @@ import os
 import re
 import stat
 from collections.abc import Callable
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from threading import Condition, Event, Thread
 from time import monotonic
@@ -19,6 +21,7 @@ from netconsole.core.runtime_environment import data_environment, production_wri
 from netconsole.core.runtime_mode import DataEnvironmentMode, RuntimeMode
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_collection_engine import CollectionIssue, CollectionMode, CollectionProgress
+from netconsole.core.v2_identity_contract import _hash, _uuid
 from netconsole.models.api.ground_unattended import (
     GROUND_V2_RUN_ID_PATTERN,
     GroundActionResponseDTO,
@@ -133,35 +136,14 @@ class GroundRunRegistry:
 
     def _load(self) -> dict[str, GroundModeRunStatusDTO]:
         try:
-            fd = os.open(_LEDGER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._dir_fd)
+            content, _ = _ledger_bytes(self._dir_fd)
         except FileNotFoundError:
             return {}
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not _private(info) or info.st_size > _MAX_BYTES:
-                raise ValueError("invalid registry ledger storage")
-            payload = stream.read(_MAX_BYTES + 1)
-            if len(payload) != info.st_size:
-                raise ValueError("registry ledger changed during read")
-        value = json.loads(payload)
-        if (type(value) is not dict or set(value) != {"schema", "runs"}
-                or type(value["schema"]) is not int or value["schema"] != 1):
-            raise ValueError("unsupported registry ledger")
-        runs = value["runs"]
-        if type(runs) is not list or len(runs) > _MAX_ROWS:
-            raise ValueError("registry ledger exceeds run limit")
-        rows = {}
-        for item in runs:
-            row = GroundModeRunStatusDTO.model_validate(item)
-            if not _valid_scope(row.site_id, row.mode) or row.run_id in rows or len(row.message) > 128:
-                raise ValueError("invalid registry ledger entry")
-            rows[row.run_id] = row
-        return rows
+        return _decode(content)
 
     def _persist(self, rows: dict[str, GroundModeRunStatusDTO]) -> None:
         self._check_root()
-        payload = json.dumps({"schema": 1, "runs": [row.model_dump(mode="json") for row in rows.values()]},
-                             ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        payload = _encode(rows)
         if len(rows) > _MAX_ROWS or len(payload) > _MAX_BYTES:
             raise ValueError("registry ledger exceeds storage limit")
         fd = os.open(_STAGE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self._dir_fd)
@@ -252,6 +234,30 @@ class GroundRunRegistry:
         with self._barrier:
             self._require_available()
             return self._with_progress(self._lookup(site, mode, run_id))
+
+    def pin_terminal(self, authority_site: str, site: str, mode: CollectionMode, run_id: str) -> GroundTerminalRunPin:
+        """Hand off a writer-confirmed terminal row; reader may open after close."""
+        _uuid(authority_site)
+        with self._barrier:
+            self._require_available()
+            result = self._lookup(site, mode, run_id)
+            if result.state not in _TERMINAL or run_id in self._workers:
+                raise GroundUnattendedError("GROUND_V2_RUN_NOT_TERMINAL", "任务尚无可确认的终态回执", status_code=409)
+            try:
+                _no_staging(self._dir_fd)
+                data, file_pin = _ledger_bytes(self._dir_fd)
+                if data != _encode(self._rows):
+                    raise ValueError("ledger differs from writer's committed rows")
+                lock_pin = _identity(os.fstat(self._lock_fd))
+                _bound_file(self._dir_fd, _LOCK, lock_pin)
+                # Only the writer may settle a recovered directory; GET never syncs it.
+                os.fsync(self._dir_fd)
+                return GroundTerminalRunPin(
+                    authority_site, site, mode, run_id, sha256(data).hexdigest(),
+                    _identity(os.fstat(self._dir_fd)), lock_pin, file_pin,
+                )
+            except (OSError, ValueError) as exc:
+                raise _unavailable() from exc
 
     def stop(self, site: str, mode: CollectionMode, run_id: str) -> GroundModeRunStatusDTO:
         with self._barrier:
@@ -369,3 +375,181 @@ class GroundRunRegistry:
                 self._barrier.wait(remaining)
             self._release()
             return True
+
+
+def _identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
+def _bound_file(directory: int, name: str, identity: tuple[int, int]) -> None:
+    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    if not _private(info) or _identity(info) != identity:
+        raise ValueError("registry file no longer matches its pin")
+
+
+def _no_staging(directory: int) -> None:
+    try:
+        os.stat(_STAGE, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise ValueError("unconfirmed registry staging file exists")
+
+
+def _ledger_bytes(directory: int) -> tuple[bytes, tuple[int, int]]:
+    fd = os.open(_LEDGER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not _private(before) or before.st_size > _MAX_BYTES:
+            raise ValueError("invalid registry ledger storage")
+        content = stream.read(_MAX_BYTES + 1)
+        after = os.fstat(stream.fileno())
+        if (len(content) != before.st_size or before.st_size != after.st_size
+                or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+            raise ValueError("registry ledger changed during read")
+        pin = _identity(before)
+        try:
+            _bound_file(directory, _LEDGER, pin)
+        except FileNotFoundError as exc:
+            raise ValueError("registry ledger vanished after opening") from exc
+        return content, pin
+
+
+def _encode(rows: dict[str, GroundModeRunStatusDTO]) -> bytes:
+    return json.dumps(
+        {"schema": 1, "runs": [row.model_dump(mode="json") for row in rows.values()]},
+        ensure_ascii=True, separators=(",", ":"),
+    ).encode("ascii")
+
+
+def _decode(content: bytes) -> dict[str, GroundModeRunStatusDTO]:
+    def unique(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate registry field")
+            result[key] = value
+        return result
+
+    value = json.loads(content, object_pairs_hook=unique)
+    if (type(value) is not dict or set(value) != {"schema", "runs"}
+            or type(value["schema"]) is not int or value["schema"] != 1):
+        raise ValueError("unsupported registry ledger")
+    runs = value["runs"]
+    if type(runs) is not list or len(runs) > _MAX_ROWS:
+        raise ValueError("registry ledger exceeds run limit")
+    rows = {}
+    for item in runs:
+        row = GroundModeRunStatusDTO.model_validate(item)
+        if not _valid_scope(row.site_id, row.mode) or row.run_id in rows or len(row.message) > 128:
+            raise ValueError("invalid registry ledger entry")
+        rows[row.run_id] = row
+    return rows
+
+
+def _unavailable() -> GroundUnattendedError:
+    return GroundUnattendedError(
+        "GROUND_V2_TERMINAL_RECEIPT_UNAVAILABLE", "已登记的终态回执无法核验", status_code=503,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class GroundTerminalRunPin:
+    authority_site: str
+    site: str
+    mode: CollectionMode
+    run_id: str
+    ledger_sha256: str
+    directory_identity: tuple[int, int]
+    lock_identity: tuple[int, int]
+    ledger_identity: tuple[int, int]
+
+    def __post_init__(self) -> None:
+        _uuid(self.authority_site)
+        _hash(self.ledger_sha256)
+        if (not _valid_scope(self.site, self.mode) or type(self.run_id) is not str
+                or not re.fullmatch(GROUND_V2_RUN_ID_PATTERN, self.run_id)):
+            raise ValueError("invalid terminal pin scope")
+        for ident in (self.directory_identity, self.lock_identity, self.ledger_identity):
+            if (type(ident) is not tuple or len(ident) != 2 or any(type(n) is not int or n < 0 for n in ident)
+                    or ident[1] == 0):
+                raise ValueError("invalid terminal file identity")
+
+
+@dataclass(frozen=True, slots=True)
+class GroundTerminalRunReader:
+    """No writer, live observer, recovery, or file mutation in the product GET."""
+
+    root: Path
+    active_data_root: Path
+    pin: GroundTerminalRunPin
+
+    def __post_init__(self) -> None:
+        self.require_environment()
+
+    def require_environment(self) -> None:
+        configured = Path(os.environ.get("NETCONSOLE_DATA_ROOT", ""))
+        approved = safe_path(test_data_root_base() / "_runs")
+        if (
+            type(self.pin) is not GroundTerminalRunPin or not _test_only()
+            or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
+            or os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() != "disabled"
+            or os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
+            or not configured.is_absolute() or safe_path(configured) != self.active_data_root
+            or not self.root.is_absolute() or safe_path(self.root) != self.root
+            or not self.root.is_relative_to(approved) or self.root == approved
+            or self.root.is_relative_to(self.active_data_root) or self.active_data_root.is_relative_to(self.root)
+            or data_environment(self.active_data_root).mode is not DataEnvironmentMode.TEST
+            or data_environment(self.root).mode is not DataEnvironmentMode.TEST
+        ):
+            raise ValueError("explicit isolated TEST registry and active root required")
+
+    def status(self, site: str, mode: CollectionMode, run_id: str) -> GroundModeRunStatusDTO:
+        if site != self.pin.site:
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "当前局点与终态回执绑定不符", status_code=409)
+        if mode is not self.pin.mode or run_id != self.pin.run_id:
+            raise GroundUnattendedError("GROUND_V2_RUN_NOT_FOUND", "当前局点未找到此任务", status_code=404)
+        try:
+            self.require_environment()
+            row = self._read()
+            self.require_environment()
+            return row
+        except (OSError, ValueError, RecursionError) as exc:
+            raise _unavailable() from exc
+
+    def _check_directory(self, directory: int) -> None:
+        info = self.root.lstat()
+        opened = os.fstat(directory)
+        if (safe_path(self.root) != self.root or not _private(info, directory=True)
+                or not _private(opened, directory=True) or _identity(info) != self.pin.directory_identity
+                or _identity(opened) != self.pin.directory_identity):
+            raise ValueError("registry directory differs from pinned identity")
+
+    def _read(self) -> GroundModeRunStatusDTO:
+        import fcntl
+        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            self._check_directory(directory)
+            lock = os.open(_LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            try:
+                info = os.fstat(lock)
+                if not _private(info) or _identity(info) != self.pin.lock_identity:
+                    raise ValueError("registry lock differs from pinned identity")
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                _bound_file(directory, _LOCK, self.pin.lock_identity)
+                _no_staging(directory)
+                content, identity = _ledger_bytes(directory)
+                if identity != self.pin.ledger_identity or sha256(content).hexdigest() != self.pin.ledger_sha256:
+                    raise ValueError("registry ledger differs from terminal pin")
+                row = _decode(content).get(self.pin.run_id)
+                if (row is None or row.site_id != self.pin.site or row.mode is not self.pin.mode
+                        or row.state not in _TERMINAL):
+                    raise ValueError("no independently confirmed terminal row")
+                self._check_directory(directory)
+                _bound_file(directory, _LOCK, self.pin.lock_identity)
+                _bound_file(directory, _LEDGER, self.pin.ledger_identity)
+                _no_staging(directory)
+                return row
+            finally:
+                os.close(lock)
+        finally:
+            os.close(directory)

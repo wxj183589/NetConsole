@@ -248,6 +248,8 @@ class GroundV2ModePorts:
     offline_replay: Callable[[str], GroundActionResponseDTO] | None = None
     status: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
     stop: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
+    terminal_status: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
+    terminal_status_mode: CollectionMode | None = None
     resources: Callable[[str], GroundModeResourceDTO] | None = None
     isolated_standard: Callable[[str], GroundActionResponseDTO] | None = None
     syslog_history: Callable[[], PublishedSyslogEvent] | None = None
@@ -1660,10 +1662,14 @@ class GroundUnattendedApplicationService:
         for mode in CollectionMode:
             reason = self._mode_reason(mode)
             managed = mode is not CollectionMode.STANDARD and not reason
-            can_status = managed and callable(self.v2_mode_ports.status)
+            live_status = managed and callable(self.v2_mode_ports.status)
+            readback = (
+                mode is self.v2_mode_ports.terminal_status_mode
+                and callable(self.v2_mode_ports.terminal_status) and self._isolated_modes_enabled()
+            )
             rows.append(GroundModeAvailabilityDTO(
-                mode=mode, available=not reason, reason=reason, can_status=can_status,
-                can_stop=can_status and callable(self.v2_mode_ports.stop),
+                mode=mode, available=not reason, reason=reason, can_status=live_status or readback,
+                can_stop=live_status and callable(self.v2_mode_ports.stop),
             ))
         return GroundExecutionModesDTO(
             site_id=site_id, modes=rows,
@@ -1707,18 +1713,26 @@ class GroundUnattendedApplicationService:
             raise GroundUnattendedError("GROUND_UNKNOWN_MODE", "此入口仅用于 V2 非标准模式", status_code=422)
         if not isinstance(run_id, str) or not re.fullmatch(GROUND_V2_RUN_ID_PATTERN, run_id):
             raise GroundUnattendedError("GROUND_V2_RUN_INVALID", "无效的 V2 任务编号", status_code=422)
-        reason = self._mode_reason(mode)
-        port = self.v2_mode_ports.status if operation == "status" else self.v2_mode_ports.stop
-        if reason or not callable(self.v2_mode_ports.status) or not callable(port):
-            raise GroundUnattendedError(
-                "GROUND_V2_RUN_CONTROL_UNAVAILABLE", reason or "当前模式未接入此任务操作", status_code=409
-            )
         def checked(result: GroundModeRunStatusDTO) -> GroundModeRunStatusDTO:
             if (not isinstance(result, GroundModeRunStatusDTO) or result.site_id != site_id
                     or result.mode is not mode or result.run_id != run_id):
                 raise GroundUnattendedError("GROUND_V2_RUN_NOT_FOUND", "当前局点未找到此任务", status_code=404)
             return result
 
+        terminal = self.v2_mode_ports.terminal_status
+        if operation == "status" and callable(terminal):
+            if not self._isolated_modes_enabled():
+                raise GroundUnattendedError(
+                    "GROUND_V2_TERMINAL_RECEIPT_UNAVAILABLE", "已登记的终态回执无法核验", status_code=503,
+                )
+            return checked(terminal(site_id, mode, run_id))
+
+        reason = self._mode_reason(mode)
+        port = self.v2_mode_ports.status if operation == "status" else self.v2_mode_ports.stop
+        if reason or not callable(self.v2_mode_ports.status) or not callable(port):
+            raise GroundUnattendedError(
+                "GROUND_V2_RUN_CONTROL_UNAVAILABLE", reason or "当前模式未接入此任务操作", status_code=409
+            )
         if operation == "stop":
             # Scope validation precedes the side effect even for an injected runner;
             # its own registry must still revalidate under its mutation lock.
