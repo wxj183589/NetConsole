@@ -321,6 +321,21 @@ class Shadow:
                 (*_key(key), kind.value, subject, parser, data),
             )
 
+    def find_fact(self, key: ObservationKey, kind: FactKind, subject: str, parser: str):
+        if (
+            type(key) is not ObservationKey or key.stream.site_id != self.site
+            or type(kind) is not FactKind
+        ):
+            raise ValueError("wrong site or type")
+        _uuid(subject)
+        _token(parser)
+        with self._db(Domain.HISTORY) as db:
+            row = db.execute(
+                "SELECT payload FROM fact WHERE " + _WHERE + " AND kind=? AND subject=? AND parser=?",
+                (*_key(key), kind.value, subject, parser),
+            ).fetchone()
+        return None if row is None else json.loads(row[0])
+
     def rebuild_current(self):
         # Only history facts referenced to cataloged observations can be projected.
         # Snapshot of ONE read DB; atomic replacement in ONE independent shadow DB.
