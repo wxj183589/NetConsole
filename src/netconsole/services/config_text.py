@@ -140,6 +140,20 @@ def has_complete_config_body(raw_text: str) -> bool:
     return False
 
 
+def has_confirmed_h3c_config_response(raw_text: str, extracted_body: str) -> bool:
+    """Publication check only: legacy comparison/read-back still accepts fragments."""
+    if has_complete_config_body(raw_text):
+        return True
+    # Older decoded replies can omit the initial '#'. Require a recognized
+    # body opening AND its actual terminator, not just a non-empty response.
+    lines = extracted_body.strip().splitlines()
+    return bool(
+        len(lines) >= 2
+        and _CONFIG_BODY_START_PATTERN.match(lines[0].strip())
+        and lines[-1].strip().casefold() == "return"
+    )
+
+
 def structure_diff(config_a: str, config_b: str) -> dict[str, list[str]]:
     sections_a = set(config_structure_keys(config_a))
     sections_b = set(config_structure_keys(config_b))

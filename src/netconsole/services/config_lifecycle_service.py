@@ -32,6 +32,7 @@ from netconsole.services.config_text import (
     compare_named_config_text,
     extract_h3c_configuration_body,
     has_complete_config_body,
+    has_confirmed_h3c_config_response,
     structure_diff,
 )
 from netconsole.services.job_center.job_context import BackgroundTaskCancelled
@@ -68,6 +69,7 @@ class ConfigOperationResult:
     raw_log_path: str | None = None
     error_message: str | None = None
     warning_message: str | None = None
+    command_audit_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +176,9 @@ class ConfigLifecycleService:
                     result = self._run_command(
                         connection, command, device, read_timeout=command_timeout or default_timeout,
                     )
+                    # Keep the existing decoded-text audit archive. Append and sync each
+                    # returned command before cancellation, the next command or projection.
+                    self._write_raw_log(raw_log_file, device, timestamp, protocol, [result], append=True)
                     command_results.append(result)
                     if not result["success"]:
                         break
@@ -197,14 +202,13 @@ class ConfigLifecycleService:
                 clean_running = self._snapshot_body_text(device, "running", running_output)
                 if not clean_running.strip():
                     raise ValueError("配置采集返回空内容")
-                self._write_raw_log(raw_log_file, device, timestamp, protocol, command_results)
                 if check_cancelled is not None:
                     check_cancelled()
                 snapshot = self._record_collected_snapshot(device, "running", timestamp, clean_running, relative_raw_log_path)
                 warning = None if has_complete_config_body(running_output) else "配置正文裁剪失败，已保留原始输出用于排查"
                 return ConfigOperationResult(
                     True, str(device.device_uuid), timestamp, [snapshot],
-                    raw_log_path=str(raw_log_file), warning_message=warning,
+                    raw_log_path=str(raw_log_file), warning_message=warning, command_audit_id=collect_uuid,
                 )
             _, running_result, saved_result = command_results
             running_output = str(running_result["output"])
@@ -216,20 +220,17 @@ class ConfigLifecycleService:
             diff = compare_config_text(clean_running, clean_saved)
             if check_cancelled is not None:
                 check_cancelled()
-            self._write_raw_log(raw_log_file, device, timestamp, protocol, command_results)
-            if check_cancelled is not None:
-                check_cancelled()
             running_snapshot = self._record_collected_snapshot(device, "running", timestamp, clean_running, relative_raw_log_path)
             saved_snapshot = self._record_collected_snapshot(device, "saved", timestamp, clean_saved, relative_raw_log_path)
             diff_snapshot = self._record_collected_snapshot(device, "diff", timestamp, diff.raw_diff, relative_raw_log_path)
             warning_message = "配置正文裁剪失败，已保留原始输出用于排查" if not (has_complete_config_body(running_output) and has_complete_config_body(saved_output)) else None
             app_logger.log_info("CONFIG_FETCH_SUCCESS", self._detail(device, raw_log_path=raw_log_file))
-            return ConfigOperationResult(True, str(device.device_uuid), timestamp, [running_snapshot, saved_snapshot, diff_snapshot], diff, str(raw_log_file), warning_message=warning_message)
+            return ConfigOperationResult(True, str(device.device_uuid), timestamp, [running_snapshot, saved_snapshot, diff_snapshot], diff, str(raw_log_file), warning_message=warning_message, command_audit_id=collect_uuid)
         except BackgroundTaskCancelled:
             raise
         except Exception as exc:
             message = sanitize_sensitive_text(str(exc), device)
-            self._write_raw_log(raw_log_file, device, timestamp, protocol, command_results, message)
+            self._write_raw_log(raw_log_file, device, timestamp, protocol, [], message, append=True)
             app_logger.log_error("CONFIG_FETCH_FAILED", self._detail(device, error=message, raw_log_path=raw_log_file))
             return ConfigOperationResult(False, str(device.device_uuid), timestamp, [], raw_log_path=str(raw_log_file), error_message=message)
 
@@ -430,6 +431,12 @@ class ConfigLifecycleService:
 
     def _snapshot_body_text(self, device: Device, snapshot_type: str, text: str) -> str:
         body = extract_h3c_configuration_body(text)
+        if (
+            device.vendor_key == "h3c"
+            and snapshot_type in {"running", "saved"}
+            and not has_confirmed_h3c_config_response(text, body)
+        ):
+            raise ValueError(f"{snapshot_type} 配置响应不完整或未确认，未创建本次快照")
         if snapshot_type in {"running", "saved"} and not has_complete_config_body(text):
             app_logger.log_warning("CONFIG_BODY_EXTRACT_FALLBACK", self._detail(device, error="配置正文裁剪失败，已保留原始输出用于排查"))
         return body
@@ -458,6 +465,8 @@ class ConfigLifecycleService:
         protocol: str,
         command_results: list[dict[str, object]],
         fatal_error: str | None = None,
+        *,
+        append: bool = False,
     ) -> None:
         raw_log_file.parent.mkdir(parents=True, exist_ok=True)
         lines = [
@@ -467,6 +476,8 @@ class ConfigLifecycleService:
             f"Protocol: {protocol}",
             "",
         ]
+        if append and raw_log_file.exists():
+            lines = []
         for result in command_results:
             lines.extend(
                 [
@@ -481,11 +492,23 @@ class ConfigLifecycleService:
             )
         if fatal_error:
             lines.extend(["===== FATAL ERROR =====", fatal_error, ""])
-        raw_log_file.write_text("\n".join(lines), encoding="utf-8")
+        mode = "a" if append else "w"
+        with raw_log_file.open(mode, encoding="utf-8") as file:
+            file.write("\n".join(lines))
+            if append:
+                file.flush()
+                os.fsync(file.fileno())
         commands_file = raw_log_file.with_suffix(".jsonl")
-        with commands_file.open("w", encoding="utf-8") as file:
+        with commands_file.open(mode, encoding="utf-8") as file:
             for result in command_results:
-                file.write(json.dumps({key: result.get(key) for key in ("command", "success", "error_message", "started_at", "ended_at")}, ensure_ascii=False) + "\n")
+                metadata = {key: result.get(key) for key in ("command", "success", "error_message", "started_at", "ended_at")}
+                if append:
+                    metadata["success_scope"] = "command_transport"
+                    metadata["representation"] = "normalized_decoded_text"
+                file.write(json.dumps(metadata, ensure_ascii=False) + "\n")
+            if append and command_results:
+                file.flush()
+                os.fsync(file.fileno())
 
     def _raw_log_file(self, device: Device, timestamp: str, collect_uuid: str) -> Path:
         date_name = timestamp.split("_", 1)[0] if "_" in timestamp else timestamp[:8]
