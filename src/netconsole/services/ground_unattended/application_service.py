@@ -247,6 +247,7 @@ class GroundV2ModePorts:
     status: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
     stop: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
     resources: Callable[[str], GroundModeResourceDTO] | None = None
+    isolated_standard: Callable[[str], GroundActionResponseDTO] | None = None
 
 
 class GroundUnattendedApplicationService:
@@ -1639,6 +1640,9 @@ class GroundUnattendedApplicationService:
         return GroundExecutionModesDTO(
             site_id=site_id, modes=rows,
             can_resources=callable(self.v2_mode_ports.resources) and self._isolated_modes_enabled(),
+            isolated_standard_available=(
+                True if self._isolated_modes_enabled() and callable(self.v2_mode_ports.isolated_standard) else None
+            ),
         )
 
     def execution_resources(self, site_id: str) -> GroundModeResourceDTO:
@@ -1693,6 +1697,15 @@ class GroundUnattendedApplicationService:
             if current.state in {"COMPLETED", "FAILED", "CANCELLED"}:
                 return current
         return checked(port(site_id, mode, run_id))
+
+    def start_isolated_standard(self, site_id: str) -> GroundActionResponseDTO:
+        self._require_site(site_id)
+        run = self.v2_mode_ports.isolated_standard
+        if not self._isolated_modes_enabled() or not callable(run):
+            raise GroundUnattendedError(
+                "GROUND_V2_STANDARD_UNAVAILABLE", "当前局点未登记隔离 STANDARD 样本，不会改用现场采集", status_code=409
+            )
+        return run(site_id)
 
     def start_now(
         self, site_id: str, *, mode: CollectionMode = CollectionMode.STANDARD

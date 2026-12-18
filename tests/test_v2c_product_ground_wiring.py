@@ -324,3 +324,132 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
             assert reopened.status(DEFAULT_SITE, CollectionMode.COLLECT_ONLY, run_id).state == "CANCELLED"
         finally:
             assert reopened.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="product Raw slice is POSIX TEST only")
+@pytest.mark.parametrize("failure", [None, "parser", "sink"])
+def test_product_isolated_standard_strict_body_receipts_before_real_parser_and_projection(monkeypatch, failure):
+    from threading import get_ident
+
+    from netconsole.application.rail_transit.v2_ground_wiring import StandardPorts
+    from netconsole.core.v2_projection_dispatch import Ticket
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    for stale in ("NETCONSOLE_ACTIVE_SITE_ID", "NETCONSOLE_SITE_DATA_MODE", "NETCONSOLE_V2_REPOSITORY_PROFILE"):
+        monkeypatch.delenv(stale, raising=False)
+    task = repository_workspace_root() / "test-data" / "NetConsole" / "_runs" / "c03-standard"
+    task.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=task) as temporary:
+        root = Path(temporary).resolve()
+        active = root / "active"
+        monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+        shadow = Shadow(root / "v2-shadow", uid(1))
+        shadow.create()
+        monkeypatch.setenv("NETCONSOLE_V2_REPOSITORY_ROOT", str(shadow.root))
+        monkeypatch.setenv("NETCONSOLE_V2_SITE_UUID", shadow.site)
+        stream = StreamKey(*(uid(n) for n in (1, 2, 3, 4)))
+        sink = FileReceiptSink(root / "v2-capture", stream)
+        samples = (
+            ("synthetic_reply", Capture(b'{"resp":{"host":"192.0.2.9","seq":1,"rtt":2.5}}\r\n',
+                                        CaptureFormat.PROCESS_OUTPUT_BYTES, TargetRole.PRIMARY)),
+            ("synthetic_second", Capture(
+                b"unrecognized data\r\n" if failure == "parser"
+                else b'{"resp":{"host":"192.0.2.9","seq":2,"rtt":3.5}}\r\n',
+                CaptureFormat.PROCESS_OUTPUT_BYTES, TargetRole.PRIMARY,
+            )),
+        )
+        parsed_on, factory_threads, failures = [], [], []
+
+        def parse(item):
+            assert sink.replay(item.key).received == item
+            parsed_on.append(get_ident())
+            collected = datetime.fromtimestamp(item.host_received_ns / 1e9, UTC).isoformat()
+            sample = parse_fping_v5_json_line(item.capture.payload.decode("utf-8"), collected, 100)
+            if sample is None:
+                raise ValueError("no recognized synthetic fping JSON")
+            return sample
+
+        def project(ticket: Ticket, sample):
+            assert ticket.version == "v1" and ticket.parser == "fixture.fping"
+            item = sink.replay(ticket.observation).received
+            shadow.record(ObservationEnvelope(
+                ticket.observation, ticket.raw, item.capture.format, "c03.standard-synthetic",
+                item.capture.role, immutable_metadata_digest({"selector": item.selector}),
+            ))
+            shadow.fact(ticket.observation, FactKind.STATE, uid(5), "fixture.fping.v1",
+                        {"sample_ok": sample.ok, "rtt_ms": sample.rtt_ms})
+
+        def fixture_ports():
+            factory_threads.append(get_ident())
+            return StandardPorts(
+                sink, samples, "fixture.fping", "v1", parse,
+                lambda ticket: shadow.find_fact(ticket.observation, FactKind.STATE, uid(5), "fixture.fping.v1") is not None,
+                project, lambda ticket, reason: failures.append((ticket.observation.sequence, reason)),
+            )
+
+        wiring = GroundV2Wiring(DEFAULT_SITE, shadow.site, CollectionEngine(), standard=fixture_ports)
+        app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=active), ground_v2_wiring=wiring)
+        service = app.state.ground_unattended_application_service
+
+        def forbidden(*_a, **_kw):
+            pytest.fail("legacy device/supervisor must not run during isolated STANDARD")
+
+        monkeypatch.setattr(service.supervisor, "request", forbidden)
+        monkeypatch.setattr(service.supervisor, "start", forbidden)
+        monkeypatch.setattr(service.supervisor.heartbeat, "start", forbidden)
+        body = {"mode": "STANDARD", "expected_site_id": DEFAULT_SITE, "isolated_v2": True}
+        if failure == "sink":
+            real_commit = FileReceiptSink.commit
+
+            def fail_second(self, item):
+                if item.key.sequence == 2:
+                    raise OSError("synthetic disk write error")
+                return real_commit(self, item)
+
+            monkeypatch.setattr(FileReceiptSink, "commit", fail_second)
+        with TestClient(app) as client:
+            availability = client.get(API + "/execution-modes").json()
+            assert availability["isolated_standard_available"] is True
+            assert {m["mode"]: m["available"] for m in availability["modes"]} == {
+                "STANDARD": False, "COLLECT_ONLY": False, "OFFLINE_REPLAY": False,
+            }
+            assert client.post(API + "/start").status_code == 409
+            assert client.post(API + "/start", json={"mode": "STANDARD"}).status_code == 409
+            assert client.post(API + "/start", json={**body, "mode": "COLLECT_ONLY"}).status_code == 422
+            assert client.post(API + "/start", json={**body, "mode": "unknown"}).status_code == 422
+            assert client.post(API + "/start", json={**body, "isolated_v2": "true"}).status_code == 422
+            assert client.post(API + "/start", json={**body, "expected_site_id": "different"}).status_code == 409
+            assert client.post(API + "/start", json={**body, "expected_site_id": ""}).status_code == 422
+            assert client.post(API + "/start", json={**body, "source_path": "/etc/passwd"}).status_code == 422
+            assert client.post(API + "/start?isolated_v2=true", json=body).status_code == 422
+            monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
+            assert client.post(API + "/start", json=body).status_code == 409
+            assert "isolated_standard_available" not in client.get(API + "/execution-modes").json()
+            monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+            assert not parsed_on and not factory_threads
+            response = client.post(API + "/start", json=body)
+            assert response.status_code == 202, response.text
+            observed = response.json()
+            assert observed["mode"] == "STANDARD"
+            assert observed["state"] == ("ERROR" if failure else "COMPLETED")
+            p = observed["progress"]
+            expected = {
+                None: (2, 2, 2, 2, None),
+                "parser": (2, 2, 1, 1, "PARSE_FAILED"),
+                "sink": (2, 1, 1, 1, "DURABILITY_UNCONFIRMED"),
+            }[failure]
+            assert (p["received"], p["persisted"], p["parsed"], p["projected"], p["last_issue"]) == expected
+            assert failures == ([(2, "PARSE_FAILED")] if failure == "parser" else [])
+            assert len(parsed_on) == (1 if failure == "sink" else 2) and set(parsed_on).isdisjoint(factory_threads)
+            for n, (_, original) in enumerate(samples[:p["persisted"]], 1):
+                assert sink.replay(ObservationKey(stream, n)).received.capture == original
+            if failure == "sink":
+                with pytest.raises(FileNotFoundError):
+                    sink.replay(ObservationKey(stream, 2))
+            assert shadow.find_fact(ObservationKey(stream, 1), FactKind.STATE, uid(5), "fixture.fping.v1") == {
+                "sample_ok": True, "rtt_ms": 2.5,
+            }
+            second = shadow.find_fact(ObservationKey(stream, 2), FactKind.STATE, uid(5), "fixture.fping.v1")
+            assert second == (None if failure else {"sample_ok": True, "rtt_ms": 3.5})

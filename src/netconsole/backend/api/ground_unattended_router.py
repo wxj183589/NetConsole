@@ -290,7 +290,7 @@ def update_profile(
     return _call(lambda: _service(request).update_profile(_site_id(request), payload))
 
 
-@router.get("/execution-modes", response_model=GroundExecutionModesDTO)
+@router.get("/execution-modes", response_model=GroundExecutionModesDTO, response_model_exclude_none=True)
 def get_execution_modes(request: Request) -> GroundExecutionModesDTO:
     service = _service(request)
     return _call(lambda: service.execution_modes(service.current_site_id()))
@@ -370,10 +370,12 @@ def start(request: Request, payload: GroundStartModeDTO | None = None) -> Ground
         site_id = service.current_site_id()
         if payload is None:
             return service.start_now(site_id)
-        if payload.mode is not CollectionMode.STANDARD and not payload.expected_site_id:
+        if (payload.mode is not CollectionMode.STANDARD or payload.isolated_v2) and not payload.expected_site_id:
             raise GroundUnattendedError("GROUND_EXPECTED_SITE_REQUIRED", "此模式必须明确目标局点", status_code=422)
         if payload.expected_site_id and payload.expected_site_id != site_id:
             raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，请重新加载", status_code=409)
+        if payload.isolated_v2:
+            return service.start_isolated_standard(site_id)
         return service.start_now(site_id, mode=payload.mode)
 
     return _call(dispatch)

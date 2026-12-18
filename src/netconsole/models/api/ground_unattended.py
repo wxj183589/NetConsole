@@ -1229,6 +1229,13 @@ class GroundArchiveDetailDTO(ApiModel):
 class GroundStartModeDTO(ApiModel):
     mode: CollectionMode
     expected_site_id: str = Field(default="", max_length=255)
+    isolated_v2: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def validate_preview_flag(self) -> GroundStartModeDTO:
+        if "isolated_v2" in self.model_fields_set and self.mode is not CollectionMode.STANDARD:
+            raise ValueError("isolated_v2 is reserved for an explicitly selected STANDARD fixture")
+        return self
 
 
 class GroundModeAvailabilityDTO(ApiModel):
@@ -1243,6 +1250,7 @@ class GroundExecutionModesDTO(ApiModel):
     site_id: str
     modes: list[GroundModeAvailabilityDTO]
     can_resources: bool = False
+    isolated_standard_available: bool | None = None
 
 
 GroundPressureReason = Literal[

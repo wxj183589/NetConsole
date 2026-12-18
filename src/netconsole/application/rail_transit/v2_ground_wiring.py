@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 
 from netconsole.core.v2_collection_engine import (
     Capture,
@@ -23,7 +24,8 @@ from netconsole.core.v2_collection_engine import (
     check_pressure,
 )
 from netconsole.core.v2_collection_resources import Pressure, ResourceBudget, decide_pressure
-from netconsole.core.v2_identity_contract import _uuid
+from netconsole.core.v2_identity_contract import _token, _uuid
+from netconsole.core.v2_projection_dispatch import ProjectionDispatcher, Ticket
 from netconsole.models.api.ground_unattended import (
     GroundActionResponseDTO, GroundMeasuredModeResponseDTO, GroundModeProgressDTO, GroundModeResourceDTO,
 )
@@ -55,6 +57,45 @@ class ReplayPorts:
 
 
 @dataclass(frozen=True, slots=True)
+class StandardPorts:
+    """Finite synthetic source data, not a physical command or source callback."""
+
+    sink: FileReceiptSink
+    fixtures: tuple[tuple[str, Capture], ...]
+    parser_id: str
+    version: str
+    parse: Callable[[Received], object]
+    completed: Callable[[Ticket], bool]
+    project: Callable[[Ticket, object], None]
+    record_failure: Callable[[Ticket, str], None]
+
+    def __post_init__(self) -> None:
+        if type(self.sink) is not FileReceiptSink or type(self.fixtures) is not tuple or not 1 <= len(self.fixtures) <= 16:
+            raise ValueError("STANDARD preview requires a finite scoped TEST fixture")
+        _token(self.parser_id)
+        _token(self.version)
+        seen = set()
+        for pair in self.fixtures:
+            if type(pair) is not tuple or len(pair) != 2:
+                raise ValueError("invalid STANDARD fixture record")
+            selector, sample = pair
+            _token(selector)
+            if type(sample) is not Capture or len(sample.payload) > 256 * 1024 or selector in seen:
+                raise ValueError("oversized fixture bytes or repeated fixture selector")
+            seen.add(selector)
+        if len({sample.role for _, sample in self.fixtures}) != 1:
+            raise ValueError("one explicit address role per synthetic STANDARD stream")
+        if not all(map(callable, (self.parse, self.completed, self.project, self.record_failure))):
+            raise ValueError("explicit separate parser, ledger, projector and failure ports required")
+
+
+@dataclass(slots=True)
+class _StandardState:
+    lock: Lock = field(default_factory=Lock)
+    outstanding: ProjectionDispatcher | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class GroundV2Wiring:
     """Only internal startup can inject ports; HTTP exposes no input paths or targets.
 
@@ -73,6 +114,8 @@ class GroundV2Wiring:
     runs: GroundRunRegistry | None = None
     resource_probe: IsolatedResourceProbe | None = None
     budget: ResourceBudget = ResourceBudget()
+    standard: Callable[[], StandardPorts] | None = None
+    _standard_state: _StandardState = field(default_factory=_StandardState, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _uuid(self.authority_site)
@@ -94,7 +137,7 @@ class GroundV2Wiring:
                 raise ValueError("native replay must match the two independent site pins")
         if sum(port is not None for port in (self.replay, self.optical_replay, self.syslog_replay)) > 1:
             raise ValueError("choose one trusted replay capability for this product process")
-        if not (self.optical_replay or self.syslog_replay or any(callable(x) for x in (self.capture, self.replay))):
+        if not (self.optical_replay or self.syslog_replay or any(callable(x) for x in (self.capture, self.replay, self.standard))):
             raise ValueError("explicit Ground capabilities required")
 
     def ports(self, site_name: str) -> GroundV2ModePorts | None:
@@ -106,12 +149,15 @@ class GroundV2Wiring:
             status=self.runs.status if self.runs is not None else None,
             stop=self.runs.stop if self.runs is not None else None,
             resources=self._resources if self.resource_probe is not None else None,
+            isolated_standard=self._standard if callable(self.standard) else None,
         )
 
     def close(self) -> None:
-        if self.runs is not None:
-            if not self.runs.close():
-                raise TimeoutError("Ground V2 cooperative stop still pending")
+        state = self._standard_state
+        pending_standard = state.outstanding is not None and not state.outstanding.stop(0.5)
+        pending_managed = self.runs is not None and not self.runs.close()
+        if pending_standard or pending_managed:
+            raise TimeoutError("Ground V2 cooperative stop still pending")
 
     def _resources(self, site: str) -> GroundModeResourceDTO:
         if site != self.legacy_site or self.resource_probe is None:
@@ -134,6 +180,77 @@ class GroundV2Wiring:
     def _require_scope(self, site: str, stream: StreamKey) -> None:
         if site != self.legacy_site or type(stream) is not StreamKey or stream.site_id != self.authority_site:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 任务绑定与当前局点不符", status_code=409)
+
+    def _standard(self, site: str) -> GroundActionResponseDTO:
+        if site != self.legacy_site or not callable(self.standard):
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "隔离 STANDARD 样本未绑定此局点", status_code=409)
+        state = self._standard_state
+        if not state.lock.acquire(blocking=False):
+            return _dto(CollectionProgress(last_issue=CollectionIssue.BUSY), CollectionMode.STANDARD)
+        try:
+            if state.outstanding is not None:
+                if not state.outstanding.stop():
+                    return _dto(CollectionProgress(last_issue=CollectionIssue.BUSY), CollectionMode.STANDARD)
+                state.outstanding = None
+            opts = self.standard()
+            if type(opts) is not StandardPorts:
+                raise GroundUnattendedError("GROUND_V2_SCOPE", "隔离 STANDARD 样本配置无效", status_code=409)
+            self._require_scope(site, opts.sink.stream)
+            max_bytes = min(256 * 1024, self.engine.limits.max_response_bytes)
+            if len(opts.fixtures) > self.engine.limits.max_steps or any(
+                len(sample.payload) > max_bytes for _, sample in opts.fixtures
+            ):
+                return _dto(CollectionProgress(last_issue=CollectionIssue.RAW_LIMIT, failed=1), CollectionMode.STANDARD)
+            try:
+                opts.sink.register_source_descriptor({
+                    "source_profile": "ground_isolated_standard_synthetic_v1",
+                    "fixtures": [
+                        [selector, sample.format.value, len(sample.payload), sha256(sample.payload).hexdigest()]
+                        for selector, sample in opts.fixtures
+                    ],
+                    "address_role": opts.fixtures[0][1].role.value,
+                    "synthetic": True, "parser": opts.parser_id, "version": opts.version,
+                })
+            except (OSError, ValueError) as exc:
+                raise GroundUnattendedError("GROUND_V2_SCOPE", "隔离 STANDARD 样本无法登记", status_code=409) from exc
+            fixtures = dict(opts.fixtures)
+            worker = ProjectionDispatcher(
+                parser=opts.parser_id, version=opts.version, capacity=len(fixtures), max_bytes=max_bytes,
+                load=lambda ticket: opts.sink.replay(ticket.observation).received,
+                completed=opts.completed, parse=opts.parse, project=opts.project, record_failure=opts.record_failure,
+            )
+            state.outstanding = worker
+            try:
+                accepted = self.engine.execute(
+                    CollectionMode.STANDARD, stream=opts.sink.stream, stop=Event(), timeout_s=5,
+                    selectors=tuple(fixtures), acquire=lambda selector, _remaining, _stop: fixtures[selector],
+                    persist=opts.sink.commit, dispatch=worker.submit,
+                    pressure=self._pressure if self.resource_probe is not None else None,
+                )
+            finally:
+                finished = worker.stop(5)
+                if finished:
+                    state.outstanding = None
+            counts = worker.stats()
+            problem = accepted.last_issue
+            if not finished:
+                problem = CollectionIssue.DEADLINE
+            elif problem is None and counts.failures:
+                last = counts.last_failure or ""
+                if last.endswith("+FAILURE_RECEIPT_FAILED"):
+                    problem = CollectionIssue.FAILURE_RECEIPT_FAILED
+                else:
+                    problem = {
+                        "READ_FAILED": CollectionIssue.RECEIPT_READ_FAILED,
+                        "LEDGER_FAILED": CollectionIssue.ANALYSIS_LEDGER_FAILED,
+                        "PARSE_FAILED": CollectionIssue.PARSE_FAILED,
+                        "PROJECT_FAILED": CollectionIssue.PROJECT_FAILED,
+                    }.get(last, CollectionIssue.PROJECT_FAILED)
+            return _dto(replace(accepted, parsed=counts.parsed, projected=counts.projected,
+                                failed=accepted.failed + counts.failures, last_issue=problem),
+                        CollectionMode.STANDARD)
+        finally:
+            state.lock.release()
 
     def _capture(self, site: str) -> GroundActionResponseDTO:
         return self._start(site, CollectionMode.COLLECT_ONLY, lambda stop, observe: self._collect(site, stop, observe))
