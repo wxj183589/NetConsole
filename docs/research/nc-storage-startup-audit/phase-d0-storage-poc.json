@@ -1,0 +1,199 @@
+{
+  "status": "PASS",
+  "safety": {
+    "production_data_modified": 0,
+    "databases_removed": 0,
+    "real_data_accessed": false
+  },
+  "method": {
+    "runs": 5,
+    "ranges": [
+      "1h",
+      "24h",
+      "7d",
+      "30d"
+    ],
+    "scales": {
+      "small": 2000,
+      "medium": 10000,
+      "large": 30000
+    },
+    "query": "SQLite indexed range and segmented Raw; no full real-data root"
+  },
+  "results": [
+    {
+      "scale": "small",
+      "rows": 2000,
+      "runs": 5,
+      "first_page": {
+        "ms": 0.5130999779794365,
+        "rows": 60,
+        "logical_bytes": 1440
+      },
+      "sqlite_ms": {
+        "1h": {
+          "p50": 0.592199998209253,
+          "max": 0.7942999945953488
+        },
+        "24h": {
+          "p50": 1.9215999927837402,
+          "max": 2.398399985395372
+        },
+        "7d": {
+          "p50": 2.6874000031966716,
+          "max": 3.2715999986976385
+        },
+        "30d": {
+          "p50": 2.48609998379834,
+          "max": 2.5010000099428
+        }
+      },
+      "raw_ms": {
+        "1h": {
+          "p50": 0.6457999988924712,
+          "max": 0.7321999873965979
+        },
+        "24h": {
+          "p50": 1.9178999937139452,
+          "max": 1.9619999802671373
+        },
+        "7d": {
+          "p50": 2.5317000108771026,
+          "max": 3.6515000101644546
+        },
+        "30d": {
+          "p50": 2.500700007658452,
+          "max": 2.5531999999657273
+        }
+      },
+      "raw_bytes_read_total": {
+        "1h": 11450,
+        "24h": 35335,
+        "7d": 46780,
+        "30d": 46780
+      },
+      "peak_tracemalloc_bytes": 226440,
+      "parquet_duckdb": {
+        "status": "NOT RUN",
+        "reason": "optional dependency unavailable: ModuleNotFoundError"
+      },
+      "fixture_root": "temporary-only"
+    },
+    {
+      "scale": "medium",
+      "rows": 10000,
+      "runs": 5,
+      "first_page": {
+        "ms": 1.1884999985340983,
+        "rows": 60,
+        "logical_bytes": 1440
+      },
+      "sqlite_ms": {
+        "1h": {
+          "p50": 1.276399998459965,
+          "max": 1.3762000016868114
+        },
+        "24h": {
+          "p50": 2.4886000028345734,
+          "max": 2.6301000034436584
+        },
+        "7d": {
+          "p50": 7.054899993818253,
+          "max": 7.145899988245219
+        },
+        "30d": {
+          "p50": 7.175800012191758,
+          "max": 7.341199991060421
+        }
+      },
+      "raw_ms": {
+        "1h": {
+          "p50": 0.6757000228390098,
+          "max": 0.6887999770697206
+        },
+        "24h": {
+          "p50": 1.909299986436963,
+          "max": 2.2576999908778816
+        },
+        "7d": {
+          "p50": 6.1778000090271235,
+          "max": 6.264000025112182
+        },
+        "30d": {
+          "p50": 6.13240001257509,
+          "max": 6.440700002713129
+        }
+      },
+      "raw_bytes_read_total": {
+        "1h": 11450,
+        "24h": 35335,
+        "7d": 117280,
+        "30d": 117280
+      },
+      "peak_tracemalloc_bytes": 658944,
+      "parquet_duckdb": {
+        "status": "NOT RUN",
+        "reason": "optional dependency unavailable: ModuleNotFoundError"
+      },
+      "fixture_root": "temporary-only"
+    },
+    {
+      "scale": "large",
+      "rows": 30000,
+      "runs": 5,
+      "first_page": {
+        "ms": 2.611500007333234,
+        "rows": 60,
+        "logical_bytes": 1440
+      },
+      "sqlite_ms": {
+        "1h": {
+          "p50": 2.8011999966111034,
+          "max": 3.3786999993026257
+        },
+        "24h": {
+          "p50": 4.0936000004876405,
+          "max": 4.515000007813796
+        },
+        "7d": {
+          "p50": 8.475300011923537,
+          "max": 9.012299997266382
+        },
+        "30d": {
+          "p50": 9.018000011565164,
+          "max": 9.176699997624382
+        }
+      },
+      "raw_ms": {
+        "1h": {
+          "p50": 0.7632000197190791,
+          "max": 0.8074000070337206
+        },
+        "24h": {
+          "p50": 1.9287000177428126,
+          "max": 2.0076000073459
+        },
+        "7d": {
+          "p50": 6.248300021979958,
+          "max": 6.333700002869591
+        },
+        "30d": {
+          "p50": 6.218200025614351,
+          "max": 6.304100010311231
+        }
+      },
+      "raw_bytes_read_total": {
+        "1h": 11450,
+        "24h": 35335,
+        "7d": 117280,
+        "30d": 117280
+      },
+      "peak_tracemalloc_bytes": 658944,
+      "parquet_duckdb": {
+        "status": "NOT RUN",
+        "reason": "optional dependency unavailable: ModuleNotFoundError"
+      },
+      "fixture_root": "temporary-only"
+    }
+  ]
+}
