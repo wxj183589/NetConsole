@@ -10,7 +10,7 @@ Execution scope: local repository and GitHub refs only. No product source, produ
 - Local branches: 2
 - Remote tags: 10 remaining; pre-audit snapshot 76
 - Local tags: 10
-- Deleted branch candidates recorded: 4; skipped/already absent: 87
+- Deleted branch candidates recorded: 91; skipped/already absent: 0
 - Deleted tag candidates recorded: 29; skipped/already absent: 0
 
 ## Retained protected or active refs
