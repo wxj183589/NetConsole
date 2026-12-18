@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from threading import Event
+from typing import Protocol
 
 from netconsole.core.v2_collection_engine import (
     Capture,
@@ -23,6 +24,7 @@ from netconsole.models.api.ground_unattended import (
     GroundActionResponseDTO,
     GroundMeasuredModeResponseDTO,
     GroundModeProgressDTO,
+    GroundModeRunStatusDTO,
 )
 from netconsole.services.v2_h3c_optical_replay import H3COpticalReplay
 from netconsole.services.ground_unattended.application_service import GroundUnattendedError, GroundV2ModePorts
@@ -44,6 +46,14 @@ class ReplayPorts:
     project: Callable[[ObservationKey, object], None]
 
 
+class ManagedGroundRuns(Protocol):
+    def submit(self, site: str, mode: CollectionMode,
+               work: Callable[[Event], CollectionProgress]) -> GroundActionResponseDTO: ...
+    def status(self, site: str, mode: CollectionMode, run_id: str) -> GroundModeRunStatusDTO: ...
+    def stop(self, site: str, mode: CollectionMode, run_id: str) -> GroundModeRunStatusDTO: ...
+    def close(self) -> bool: ...
+
+
 @dataclass(frozen=True, slots=True)
 class GroundV2Wiring:
     """Only internal startup can inject ports; HTTP exposes no input paths or targets.
@@ -59,6 +69,7 @@ class GroundV2Wiring:
     capture: Callable[[], CapturePorts] | None = None
     replay: Callable[[], ReplayPorts] | None = None
     optical_replay: H3COpticalReplay | None = None
+    runs: ManagedGroundRuns | None = None
 
     def __post_init__(self) -> None:
         _uuid(self.authority_site)
@@ -83,52 +94,75 @@ class GroundV2Wiring:
         return GroundV2ModePorts(
             collect_only=self._capture if self.capture is not None else None,
             offline_replay=self._replay if self.replay is not None or self.optical_replay is not None else None,
+            status=self.runs.status if self.runs is not None else None,
+            stop=self.runs.stop if self.runs is not None else None,
         )
+
+    def close(self) -> None:
+        if self.runs is not None:
+            if not self.runs.close():
+                raise TimeoutError("Ground V2 cooperative stop still pending")
+
+    def _start(self, site: str, mode: CollectionMode,
+               work: Callable[[Event], CollectionProgress]) -> GroundActionResponseDTO:
+        if site != self.legacy_site:
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 任务绑定与当前局点不符", status_code=409)
+        if self.runs is not None:
+            return self.runs.submit(site, mode, work)
+        return _dto(work(Event()), mode)
 
     def _require_scope(self, site: str, stream: StreamKey) -> None:
         if site != self.legacy_site or type(stream) is not StreamKey or stream.site_id != self.authority_site:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 任务绑定与当前局点不符", status_code=409)
 
     def _capture(self, site: str) -> GroundActionResponseDTO:
+        return self._start(site, CollectionMode.COLLECT_ONLY, lambda stop: self._collect(site, stop))
+
+    def _collect(self, site: str, stop: Event) -> CollectionProgress:
         if site != self.legacy_site or self.capture is None:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 采集任务绑定不可用", status_code=409)
         opts = self.capture()
         if type(opts) is not CapturePorts:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 采集通道错误", status_code=409)
         self._require_scope(site, opts.stream)
-        return _dto(self.engine.execute(
-            CollectionMode.COLLECT_ONLY, stream=opts.stream, stop=Event(), timeout_s=5,
+        return self.engine.execute(
+            CollectionMode.COLLECT_ONLY, stream=opts.stream, stop=stop, timeout_s=5,
             selectors=opts.selectors, acquire=opts.read, persist=opts.confirm,
-        ), CollectionMode.COLLECT_ONLY)
+        )
 
     def _replay(self, site: str) -> GroundActionResponseDTO:
+        return self._start(site, CollectionMode.OFFLINE_REPLAY, lambda stop: self._play(site, stop))
+
+    def _play(self, site: str, stop: Event) -> CollectionProgress:
         if site != self.legacy_site:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 回放任务绑定不可用", status_code=409)
         if self.optical_replay is not None:
             # Existing Ground action can expose the explicitly scoped, completed
             # offline job without any use of its live acquisition configuration.
             try:
-                accepted, worker = self.optical_replay.run(record_failure=lambda _ticket, _issue: None)
-            except (ValueError, OSError, TimeoutError) as exc:
+                accepted, worker = self.optical_replay.run(stop=stop, record_failure=lambda _ticket, _issue: None)
+            except (ValueError, OSError) as exc:
                 raise GroundUnattendedError(
                     "GROUND_V2_OPTICAL_UNAVAILABLE", "未能验证已保存的光功率响应", status_code=409
                 ) from exc
-            return _dto(CollectionProgress(
+            return CollectionProgress(
                 received=accepted.received, persisted=accepted.persisted,
                 parsed=worker.parsed, projected=worker.projected,
-                failed=accepted.failed + worker.failures, replayed=worker.duplicates,
-                last_issue=accepted.last_issue or (CollectionIssue.PROJECT_FAILED if worker.failures else None),
-            ), CollectionMode.OFFLINE_REPLAY)
+                failed=accepted.failed + worker.failures,
+                last_issue=accepted.last_issue or (CollectionIssue(worker.last_failure)
+                                                   if worker.last_failure in {"PARSE_FAILED", "PROJECT_FAILED"}
+                                                   else CollectionIssue.PROJECT_FAILED if worker.failures else None),
+            )
         if self.replay is None:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 回放任务绑定不可用", status_code=409)
         opts = self.replay()
         if type(opts) is not ReplayPorts:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 回放通道错误", status_code=409)
         self._require_scope(site, opts.stream)
-        return _dto(self.engine.execute(
-            CollectionMode.OFFLINE_REPLAY, stream=opts.stream, stop=Event(), timeout_s=5,
+        return self.engine.execute(
+            CollectionMode.OFFLINE_REPLAY, stream=opts.stream, stop=stop, timeout_s=5,
             replay=opts.load(), parse=opts.parse, project=opts.project,
-        ), CollectionMode.OFFLINE_REPLAY)
+        )
 
 
 def _dto(result: CollectionProgress, mode: CollectionMode) -> GroundActionResponseDTO:

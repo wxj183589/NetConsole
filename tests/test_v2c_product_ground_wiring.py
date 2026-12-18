@@ -126,3 +126,64 @@ def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch):
         monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "standard")
         with pytest.raises(ValueError, match="disabled legacy"):
             create_app(RuntimeMode.TEST, paths=PathResolver(data_root=active), ground_v2_wiring=wiring)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="product Raw slice is POSIX TEST only")
+def test_product_offline_optical_readback_and_repeat_never_invoke_capture(monkeypatch):
+    from netconsole.adapters.trackside_switch import H3CTracksideSwitchAdapter
+    from netconsole.core.v2_identity_contract import DeviceKey, LocalDeviceBinding
+    from netconsole.models.device import Device
+    from netconsole.services.h3c_command_journal import IsolatedH3CJournal
+    from netconsole.services.v2_h3c_optical_replay import PARSER, H3COpticalReplay, OpticalReplayPin
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    monkeypatch.delenv("NETCONSOLE_ACTIVE_SITE_ID", raising=False)
+    monkeypatch.delenv("NETCONSOLE_SITE_DATA_MODE", raising=False)
+    monkeypatch.delenv("NETCONSOLE_V2_REPOSITORY_PROFILE", raising=False)
+    task = repository_workspace_root() / "test-data" / "NetConsole" / "_runs" / "c11-optical-product"
+    task.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=task) as temporary, tempfile.TemporaryDirectory(prefix="nc-optical-", dir="/tmp") as raw:
+        from hashlib import sha256
+
+        root = Path(temporary).resolve()
+        active = root / "active"
+        monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+        shadow = Shadow(root / "v2-shadow", uid(1))
+        shadow.create()
+        monkeypatch.setenv("NETCONSOLE_V2_REPOSITORY_ROOT", str(shadow.root))
+        monkeypatch.setenv("NETCONSOLE_V2_SITE_UUID", shadow.site)
+        stream = StreamKey(*(uid(i) for i in (1, 2, 3, 4)))
+        binding = LocalDeviceBinding(uid(6), 12, DeviceKey(uid(1), uid(5)), uid(7), "switch")
+        shadow.register_binding(binding)
+        journal = IsolatedH3CJournal(Path(raw).resolve())
+        channel_text = ("GigabitEthernet1/0/1 transceiver diagnostic information:\r\n"
+                        "RX Power: -3.25 dBm\r\nTX Power: 0.01 dBm\r\n")
+
+        class CaptureFixture:
+            def send_command_timing(self, command, **_kw):
+                return channel_text if command == "display transceiver diagnosis interface" else ""
+
+        session = "pin-optical-session"
+        H3CTracksideSwitchAdapter(
+            Device(device_uuid=binding.device.device_id, name="fixture", device_vendor="H3C", device_type="SW")
+        ).collect(CaptureFixture(), response_sink=journal.bind(DEFAULT_SITE, session, binding.device.device_id))
+        pin = OpticalReplayPin(DEFAULT_SITE, session, binding, stream,
+                               "GigabitEthernet1/0/1", uid(10), sha256(channel_text.encode()).hexdigest())
+
+        def no_capture():
+            pytest.fail("offline replay must not request any live capability")
+
+        wiring = GroundV2Wiring(DEFAULT_SITE, shadow.site, CollectionEngine(), capture=no_capture,
+                                optical_replay=H3COpticalReplay(journal, shadow, pin))
+        app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=active), ground_v2_wiring=wiring)
+        with TestClient(app) as client:
+            for projected in (1, 0):
+                response = client.post(API + "/start", json={"mode": "OFFLINE_REPLAY", "expected_site_id": DEFAULT_SITE})
+                assert response.status_code == 202 and response.json()["state"] == "COMPLETED", response.text
+                progress = response.json()["progress"]
+                assert (progress["received"], progress["persisted"], progress["projected"],
+                        progress["duplicate_raw_receipts"]) == (1, 1, projected, 0)
+        fact = shadow.find_fact(ObservationKey(stream, 3), FactKind.OPTICAL, uid(10), PARSER)
+        assert fact["rx_power"] == "-3.25 dBm" and fact["raw_sha256"] == pin.expected_sha256

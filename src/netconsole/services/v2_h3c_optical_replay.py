@@ -11,13 +11,14 @@ from datetime import datetime, timedelta, timezone
 from threading import Event
 
 from netconsole.core.v2_collection_engine import (
-    Capture, CollectionEngine, CollectionMode, DurableReceipt, Limits, Received, VerifiedReplay,
+    Capture, CollectionEngine, CollectionIssue, CollectionMode, CollectionProgress, DurableReceipt, Limits,
+    Received, VerifiedReplay,
 )
 from netconsole.core.v2_identity_contract import (
     CaptureFormat, LocalDeviceBinding, ObservationEnvelope, ObservationKey, RawObject,
     StreamKey, TargetRole, _uuid, immutable_metadata_digest,
 )
-from netconsole.core.v2_projection_dispatch import ProjectionDispatcher, Ticket
+from netconsole.core.v2_projection_dispatch import DispatchStats, ProjectionDispatcher, Ticket
 from netconsole.parsers.h3c.transceiver_parser import parse_transceiver_diagnosis
 from netconsole.repositories.v2_shadow import FactKind, Shadow
 from netconsole.services.h3c_command_journal import PROFILE, IsolatedH3CJournal
@@ -93,8 +94,11 @@ class H3COpticalReplay:
         return (VerifiedReplay(item, DurableReceipt(key, raw, True)),
                 ObservationEnvelope(key, raw, item.capture.format, PROFILE, item.capture.role, metadata))
 
-    def run(self, *, record_failure: Callable[[Ticket, str], None]):
+    def run(self, *, record_failure: Callable[[Ticket, str], None], stop: Event | None = None):
         """Await this single offline projection. No rebuild of the global Dynamic table."""
+        stop = Event() if stop is None else stop
+        if stop.is_set():
+            return CollectionProgress(last_issue=CollectionIssue.CANCELLED), DispatchStats(0, 0, 0, 0, 0, None)
         v, envelope = self._read()
         self._shadow.record(envelope)  # locator only; bytes remain in the C02 journal.
         p = self._pin
@@ -129,7 +133,7 @@ class H3COpticalReplay:
             max_bytes=4 * 1024 * 1024, load=load, completed=completed, parse=parse, project=project,
             record_failure=record_failure)
         try:
-            accepted = CollectionEngine(Limits(max_response_bytes=4 * 1024 * 1024)).execute(CollectionMode.OFFLINE_REPLAY, stream=p.stream, stop=Event(),
+            accepted = CollectionEngine(Limits(max_response_bytes=4 * 1024 * 1024)).execute(CollectionMode.OFFLINE_REPLAY, stream=p.stream, stop=stop,
                                                    timeout_s=30, replay=(v,), dispatch=worker.submit)
         finally:
             if not worker.stop(30):

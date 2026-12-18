@@ -1053,6 +1053,14 @@ def create_app(
                     "collect_run_recovery",
                     lambda: asyncio.gather(collect_run_recovery_task, return_exceptions=True),
                 )
+            if ground_v2_wiring is not None:
+                try:
+                    await shutdown_component("ground_v2_runs", lambda: asyncio.to_thread(ground_v2_wiring.close))
+                except Exception as exc:
+                    app_logger.log_error(
+                        "WEB_LIFESPAN_STOP_FAILED",
+                        f"component=ground_v2_runs error={exc.__class__.__name__}",
+                    )
             if ground_unattended_supervisor is not None:
                 try:
                     await shutdown_component(
