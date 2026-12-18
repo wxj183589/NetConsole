@@ -61,7 +61,23 @@ class AcMeshLinkArchiveLinkDTO(ApiModel):
     raw_reference: str = ""
 
 
+class AcMeshArchiveApEvidenceDTO(ApiModel):
+    site_id: str
+    link_id: int
+    snapshot_id: int
+    session_id: str
+    train_id: str | None
+    car_end_label: str | None
+    ac_time: str | None
+    resolution: str
+    entity_id: str | None
+    section: str | None
+    identity_source: str | None
+    identity_revision: int | None
+
+
 class AcMeshLinkArchiveLinkPageDTO(ApiModel):
+    site_id: str = ""
     items: list[AcMeshLinkArchiveLinkDTO] = Field(default_factory=list)
     total: int = 0
     page: int = 1

@@ -12,7 +12,7 @@ from netconsole.services.ac.mesh_link_archive_reader import (
 )
 
 
-def _build_archive(tmp_path, site_id="hzl10", peer_name="MR-1"):
+def _build_archive(tmp_path, site_id="hzl10", peer_name="MR-1", seed=None):
     paths = PathResolver(data_root=tmp_path)
     db = paths.online_mr_root(site_id) / "parsed" / "vehicle_mr_online.sqlite"
     db.parent.mkdir(parents=True)
@@ -43,6 +43,8 @@ def _build_archive(tmp_path, site_id="hzl10", peer_name="MR-1"):
                  'AP-1', 'exact');
             """.format(peer_name=peer_name)
         )
+        if seed:
+            seed(connection)
     return paths
 
 
@@ -133,3 +135,65 @@ def test_reader_short_circuits_time_window_outside_archive(tmp_path) -> None:
 
     assert result.total == 0
     assert result.items == ()
+
+
+def test_product_record_ap_evidence_is_exact_and_read_only(tmp_path):
+    from fastapi.testclient import TestClient
+    from netconsole.backend.api.main import create_app
+    from netconsole.core.runtime_mode import RuntimeMode
+
+    def seed(connection):
+        for field in ("identity_entity_id TEXT", "identity_revision INTEGER", "identity_source TEXT",
+                      "identity_status TEXT", "matched_ap_mac TEXT", "matched_section TEXT", "identity_reason TEXT"):
+            connection.execute(f"ALTER TABLE vehicle_mr_online_links ADD COLUMN {field}")
+        connection.execute("UPDATE vehicle_mr_online_links SET identity_entity_id='stable-ap', identity_revision=3,"
+                           "identity_status='matched', matched_ap_mac='02:00:00:00:00:01', matched_section='S1/S2',"
+                           "identity_source='exact_inventory'")
+        for i, conditions in enumerate((
+            "identity_status='ambiguous'", "identity_source=NULL", "identity_revision=NULL", "identity_entity_id=NULL",
+            "matched_ap_mac='invalid'", "matched_section=NULL,train_id=NULL,car_end='CT'",
+            "identity_reason='contradiction'", "identity_status='unresolved'", "identity_status='invalid'",
+        ), start=2):
+            connection.execute("CREATE TEMP TABLE sample AS SELECT * FROM vehicle_mr_online_links WHERE id=1")
+            connection.execute(f"UPDATE sample SET id=?, {conditions}", (i,))
+            connection.execute("INSERT INTO vehicle_mr_online_links SELECT * FROM sample")
+            connection.execute("DROP TABLE sample")
+
+    paths = _build_archive(tmp_path, site_id="sim", seed=seed)
+    legacy_paths = _build_archive(tmp_path, site_id="other")
+    from netconsole.services.site_manager import SiteManager
+    site = "sim"
+    SiteManager(paths).switch_site(site)
+    app = create_app(RuntimeMode.TEST, paths=paths)
+    def digest():
+        import hashlib
+        return [hashlib.sha256(AcMeshLinkArchiveReader(p, site_id=s).database_path.read_bytes()).digest()
+                for p, s in ((paths, "sim"), (legacy_paths, "other"))]
+    before = digest()
+    root = "/api/ac-management/mesh-links/archive/links"
+    with TestClient(app) as client:
+        def inspect(row=1, **scope):
+            params = {"expected_site_id": site, "snapshot_id": 1, "session_id": "session-1"} | scope
+            return client.get(f"{root}/{row}/ap-evidence", params=params)
+        page = client.get(root, params={"snapshot_id": 1}).json()
+        assert page["site_id"] == site and len({r["ac_time"] for r in page["items"]}) == 1
+        assert inspect().json() == {
+            "site_id": "sim", "link_id": 1, "session_id": "session-1", "snapshot_id": 1,
+            "train_id": "train-1", "car_end_label": "TC2", "ac_time": "2026-11-20 17:14:43",
+            "entity_id": "stable-ap", "section": "S1/S2", "resolution": "matched",
+            "identity_source": "exact_inventory", "identity_revision": 3,
+        }
+        for i in (2, 3, 4, 5, 6, 8, 9, 10):
+            data = inspect(i).json()
+            assert data["resolution"] in {"ambiguous", "incomplete", "unresolved", "invalid"}
+            assert data["entity_id"] is data["section"] is None
+        partial = inspect(7).json()
+        assert partial["resolution"] == "matched" and partial["entity_id"] == "stable-ap"
+        assert partial["train_id"] is partial["car_end_label"] is partial["section"] is None
+        assert inspect(snapshot_id=3).status_code == inspect(session_id="wrong").status_code == 404
+        site = "other"
+        SiteManager(paths).switch_site(site)
+        assert inspect(expected_site_id="sim").status_code == 409
+        assert inspect().json()["resolution"] == "not_recorded"
+        assert inspect().json()["entity_id"] is None
+    assert digest() == before

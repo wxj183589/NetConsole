@@ -345,7 +345,8 @@ function mergeHistoryQuerySegments(query: HistoryV2Query, results: HistoryV2Resu
 }
 
 interface AcMeshArchiveLinkPage {
-  items: Array<{ id: number; ac_time: string; status: string; rssi: number | null; raw_reference: string }>
+  site_id?: string
+  items: Array<{ id: number; snapshot_id?: number; session_id?: string; train_id?: string; ac_time: string; status: string; rssi: number | null; raw_reference: string }>
   total: number
   next_cursor: string | null
 }
@@ -356,7 +357,7 @@ export class ArchiveMeshDataAdapter implements HistoryV2Adapter {
   async query(query: HistoryV2Query, signal?: AbortSignal): Promise<HistoryV2Result> {
     if (signal?.aborted) throw new DOMException('History V2 query cancelled', 'AbortError')
     const limit = Math.max(1, Math.min(10_000, Math.floor(query.limit || 1)))
-    const items: AcMeshArchiveLinkPage['items'] = []
+    const items: Array<AcMeshArchiveLinkPage['items'][number] & { verifiedSite?: string }> = []
     let cursor = ''
     let nextCursor: string | null = null
     let total = 0
@@ -375,7 +376,8 @@ export class ArchiveMeshDataAdapter implements HistoryV2Adapter {
         { signal, queryTimeoutMs: 60_000 },
       )
       if (signal?.aborted) throw new DOMException('History V2 query cancelled', 'AbortError')
-      items.push(...page.items.slice(0, remaining))
+      if (page.site_id && page.site_id !== query.site_id) throw new Error('AC 链路归档局点已切换，请重新查询')
+      items.push(...page.items.slice(0, remaining).map(item => ({...item, verifiedSite: page.site_id || undefined})))
       total = page.total
       nextCursor = items.length < total ? page.next_cursor : null
       if (!nextCursor || page.items.length === 0 || nextCursor === cursor) break
@@ -390,7 +392,12 @@ export class ArchiveMeshDataAdapter implements HistoryV2Adapter {
     const events: HistoryV2Event[] = eventItems.slice(0, 1_000).map((item) => ({
       event_id: `ac-mesh-link-${item.id}`, timestamp: item.ac_time.replace(' ', 'T') + '+08:00', event_type: 'mesh_link_status', metric_id: 'rssi',
       label: `Mesh-Link ${item.status}`, severity: item.status.toLowerCase() === 'blocking' ? 'warning' : 'info', source_id: `${query.site_id || 'unknown-site'}.ac_mesh_link_archive`,
-      time_semantic: 'sample_time', raw_ref: `${item.raw_reference}#link=${item.id}`, details: { status: item.status, link_id: item.id },
+      time_semantic: 'sample_time', raw_ref: `${item.raw_reference}#link=${item.id}`, details: { status: item.status, link_id: item.id,
+        ...(item.verifiedSite && item.session_id && Number.isSafeInteger(item.snapshot_id) ? {
+          archive_site: item.verifiedSite, session_id: item.session_id, snapshot_id: item.snapshot_id!,
+          observed_train_id: item.train_id || '', ac_time_as_stored: item.ac_time,
+        } : {}),
+      },
     }))
     return { domain: this.domain, query, points, events, full_start_time: query.start_time, full_end_time: query.end_time, next_cursor: nextCursor, truncated: Boolean(nextCursor) || eventItems.length > events.length, cache: 'miss', source_mode: 'archive-read-only' }
   }

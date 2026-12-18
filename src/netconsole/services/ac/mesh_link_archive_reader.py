@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Callable
 
 from netconsole.core.paths import PathResolver
+from netconsole.core.ap_identity.normalizers import EMPTY_VALUES, normalize_mac_key
 from netconsole.services.site_manager import SiteManager
 
 
@@ -427,6 +428,50 @@ class AcMeshLinkArchiveReader:
             ).fetchone()
         return self._link(row) if row is not None else None
 
+    def read_ap_evidence(self, link_id: int, snapshot_id: int, session_id: str) -> dict | None:
+        """Inspect only this stored link, never resolve an archive against today's inventory."""
+        self._ensure_archive_available()
+        with self._connect() as connection:
+            columns = self._require_schema(connection)
+            fields = ("train_id", "car_end", "car_end_label", "ac_time", "identity_status", "identity_source",
+                      "identity_entity_id", "identity_reason", "identity_revision", "matched_ap_mac", "matched_section")
+            # Only these fixed schema names may enter SQL; never fetch payload or unrelated columns.
+            selected = ", ".join("l." + key for key in fields if key in columns)
+            row = connection.execute(
+                f"""SELECT {selected} FROM vehicle_mr_online_links AS l
+                   JOIN vehicle_mr_online_snapshots AS s
+                     ON s.id = l.snapshot_id AND s.session_id = l.session_id
+                   WHERE l.id = ? AND l.snapshot_id = ? AND l.session_id = ?""",
+                (link_id, snapshot_id, session_id),
+            ).fetchone()
+        if row is None:
+            return None
+        record = dict(row)
+        def value(key: str) -> str | None:
+            text = record.get(key)
+            return text.strip() if isinstance(text, str) and text.strip().casefold() not in EMPTY_VALUES else None
+        status = value("identity_status")
+        source, entity = value("identity_source"), value("identity_entity_id")
+        raw_revision = record.get("identity_revision")
+        revision = raw_revision if type(raw_revision) is int and raw_revision > 0 else None
+        matched = bool(status == "matched" and entity and source and revision
+                       and normalize_mac_key(record.get("matched_ap_mac")) and not str(record.get("identity_reason") or "").strip())
+        resolution = "matched" if matched else (
+            status if status in {"ambiguous", "invalid", "unresolved"} else
+            "incomplete" if status else "not_recorded"
+        )
+        # Position is a label in that historical identity projection, not a stable interval ID.
+        label = value("car_end_label")
+        expected = {"CT": "TC1", "CW": "TC2"}.get(value("car_end") or "")
+        side = label if label in {"TC1", "TC2"} and label == expected else None
+        return {
+            "site_id": self.site_id, "link_id": link_id, "snapshot_id": snapshot_id,
+            "session_id": session_id, "ac_time": value("ac_time"),
+            "train_id": value("train_id"), "car_end_label": side, "resolution": resolution,
+            "entity_id": entity if matched else None, "section": value("matched_section") if matched else None,
+            "identity_source": source if matched else None, "identity_revision": revision,
+        }
+
     def _link(self, row: sqlite3.Row | tuple[object, ...]) -> AcMeshLinkArchiveLink:
         values = list(row)
         return AcMeshLinkArchiveLink(
@@ -453,14 +498,19 @@ class AcMeshLinkArchiveReader:
         return connection
 
     @staticmethod
-    def _require_schema(connection: sqlite3.Connection) -> None:
+    def _require_schema(connection: sqlite3.Connection) -> set[str]:
+        link_columns: set[str] = set()
         for table, required in _REQUIRED_COLUMNS.items():
             columns = {str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})")}
+            if table == _LINK_TABLE:
+                link_columns = columns
             missing = sorted(required - columns)
             if missing:
                 raise AcMeshLinkArchiveError(
                     f"SOURCE DATA UNAVAILABLE: {table} missing fields: {', '.join(missing)}"
                 )
+
+        return link_columns
 
     @staticmethod
     def _time_filter(column: str, start_time: str, end_time: str) -> tuple[str, list[object]]:
