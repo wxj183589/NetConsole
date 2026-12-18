@@ -40,7 +40,7 @@ from netconsole.services.job_center.task_application_service import (
     TaskApplicationService,
 )
 from netconsole.core.test_storage import safe_path
-from netconsole.services.ac.mesh_link_v2 import MeshLinkV2Capture
+from netconsole.services.ac.mesh_link_v2 import AcMeshPollHandoff, MeshLinkV2Capture
 from netconsole.services.online_mr_collector import NetmikoShellConnection
 
 
@@ -538,6 +538,9 @@ class AcMeshLinkResidentPollingWorkerService:
         self.collector = AcMeshLinkSnapshotCollector(
             paths, now_provider=now_provider, v2_capture=v2_capture
         )
+
+    def export_v2_poll_handoff(self, artifact_key: str, destination: Path) -> AcMeshPollHandoff:
+        return self.collector.export_v2_poll_handoff(artifact_key, destination)
 
     def execute(self, context: JobContext) -> dict[str, object]:
         params = dict(context.params)

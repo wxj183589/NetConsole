@@ -19,7 +19,10 @@ from netconsole.models.online_mr_models import OnlineMrConnectionConfig
 from netconsole.models.task_snapshot import TaskSnapshot
 from netconsole.models.task_state import TERMINAL_TASK_STATES, TaskState
 from netconsole.repositories.device_repository import DeviceRepository
-from netconsole.services.ac.mesh_link_v2 import MeshLinkV2Capture
+from netconsole.services.ac.mesh_link_v2 import (
+    C08_CLOCK, C08_HISTORY, C08_MESH_V5, C08_MESH_V9, CLI_FAILURE_MARKERS,
+    AcMeshPollHandoff, MeshLinkV2Capture, needs_mesh_v5_fallback,
+)
 from netconsole.services.ac.query_service import AcManagementQueryService
 from netconsole.services.background_job import BackgroundJob
 from netconsole.services.job_center.job_context import BackgroundTaskCancelled, JobContext
@@ -48,26 +51,12 @@ from netconsole.services.vehicle_mr_online import (
 MESH_LINK_REFRESH_TASK_TYPE = "ac_mesh_link_refresh"
 MESH_LINK_REFRESH_COMMANDS = (
     "screen-length disable",
-    "display clock",
-    "display wlan mesh-link ap",
+    C08_CLOCK,
+    C08_MESH_V9,
 )
-MESH_LINK_V5_COMMAND = "display wlan mesh-link ap all"
-MESH_LINK_SWITCH_HISTORY_COMMANDS = ("display wlan mesh-link switch-history",)
+MESH_LINK_V5_COMMAND = C08_MESH_V5
+MESH_LINK_SWITCH_HISTORY_COMMANDS = (C08_HISTORY,)
 MESH_LINK_PARSER_VERSION = "H3CComwareVehicleMrMeshLinkParser/v2"
-_V2_COMMAND_SELECTORS = {
-    MESH_LINK_REFRESH_COMMANDS[1]: "ac_clock",
-    MESH_LINK_REFRESH_COMMANDS[-1]: "ac_mesh_link_v9",
-    MESH_LINK_SWITCH_HISTORY_COMMANDS[0]: "ac_mesh_switch_history",
-    MESH_LINK_V5_COMMAND: "ac_mesh_link_v5",
-}
-
-_COMMAND_FAILURE_MARKERS = (
-    "% unrecognized command",
-    "% incomplete command",
-    "% wrong parameter",
-    "permission denied",
-    "error:",
-)
 _VALID_EMPTY_RE = re.compile(r"\b(?:total(?:\s+records?)?\s*[:=]?\s*0|0\s+records?)\b", re.IGNORECASE)
 
 
@@ -255,6 +244,12 @@ class AcMeshLinkRefreshWorkerService:
         self.now_provider = now_provider
         self.v2_capture = v2_capture
 
+    def export_v2_poll_handoff(self, artifact_key: str, destination: Path) -> AcMeshPollHandoff:
+        """Private TEST assembly only, with no new product request args."""
+        if self.v2_capture is None:
+            raise ValueError("native AC Mesh-Link capture is not enabled")
+        return self.v2_capture.export_completed(artifact_key, destination)
+
     def execute(self, context: JobContext) -> dict[str, object]:
         params = dict(context.params)
         site = SiteManager(self.paths).validate_site_name(str(params.get("site_name") or ""))
@@ -357,7 +352,7 @@ class AcMeshLinkRefreshWorkerService:
                 "AC 未返回 Mesh-Link 回显。",
             )
         lowered = text.casefold()
-        if any(marker in lowered for marker in _COMMAND_FAILURE_MARKERS):
+        if any(marker in lowered for marker in CLI_FAILURE_MARKERS):
             raise AcMeshLinkRefreshError(
                 AcMeshLinkRefreshErrorCode.COMMAND_FAILED,
                 "AC 拒绝或不支持 Mesh-Link 白名单命令。",
@@ -365,9 +360,7 @@ class AcMeshLinkRefreshWorkerService:
 
     @staticmethod
     def _needs_v5_fallback(output: str) -> bool:
-        text = str(output or "")
-        lowered = text.casefold()
-        return not text.strip() or any(marker in lowered for marker in _COMMAND_FAILURE_MARKERS)
+        return needs_mesh_v5_fallback(output)
 
     @staticmethod
     def _is_valid_empty(output: str) -> bool:
@@ -491,14 +484,14 @@ class AcMeshLinkSnapshotCollector(AcMeshLinkRefreshWorkerService):
         artifact_key: str,
         source_type: str,
     ) -> dict[str, object]:
-        durable_response = None
+        receipt_poll = None
         if self.v2_capture is not None:
             if isinstance(connection, NetmikoShellConnection):
                 raise PermissionError("V2 Mesh-Link TEST capture cannot use live Netmiko")
             try:
-                durable_response = self.v2_capture.bind(
+                receipt_poll = self.v2_capture.bind(
                     self.paths, site=site, controller_key=str(controller.device_uuid or ""),
-                    artifact_key=artifact_key, source_type=source_type, selectors=_V2_COMMAND_SELECTORS,
+                    artifact_key=artifact_key, source_type=source_type, requested_history=include_switch_history,
                 )
             except Exception:
                 raise AcMeshLinkRefreshError(
@@ -568,12 +561,12 @@ class AcMeshLinkSnapshotCollector(AcMeshLinkRefreshWorkerService):
                 raise AcMeshLinkConnectionError(
                     AcMeshLinkRefreshErrorCode.COMMAND_FAILED, error_message,
                 ) from None
-            if durable_response is None:
+            if receipt_poll is None:
                 return str(output or "")
             try:
                 if type(output) is not str:
                     raise ValueError("the isolated collector requires decoded CLI text")
-                durable_response(command, output)
+                receipt_poll.persist(command, output)
             except Exception:
                 raise AcMeshLinkRefreshError(
                     AcMeshLinkRefreshErrorCode.RAW_RECEIPT_FAILED,
@@ -738,6 +731,10 @@ class AcMeshLinkSnapshotCollector(AcMeshLinkRefreshWorkerService):
             raw_reference = (
                 target / "raw" / "mesh_link_raw.log"
             ).relative_to(self.paths.site_dir(site)).as_posix()
+            if receipt_poll is not None and not (context.should_cancel is not None and context.should_cancel()):
+                # At this point the actual product snapshot and worker session are
+                # complete; handoff refusal does not roll back a published snapshot.
+                receipt_poll.confirm_product_success()
             return {
                 "site_id": site,
                 "controller_id": str(controller.device_uuid or ""),

@@ -73,7 +73,7 @@ class RegisteredShardProfile:
     """External descriptor plus record invariants, checked while streaming one sealed shard."""
 
     descriptor: bytes
-    selector: str
+    selector: str | tuple[str, ...]
     capture_format: CaptureFormat
     role: TargetRole
     max_records: int
@@ -81,15 +81,23 @@ class RegisteredShardProfile:
     max_raw_bytes: int
     require_single_lf: bool = False
     require_utf8: bool = False
+    require_nonempty: bool = True
 
     def __post_init__(self) -> None:
-        _token(self.selector)
+        if type(self.selector) is tuple:
+            if not 1 <= len(self.selector) <= MAX_SEALED_RECEIPTS or len(self.selector) != self.max_records:
+                raise ValueError("registered command plan must declare its exact bounded count")
+            for item in self.selector:
+                _token(item)
+        else:
+            _token(self.selector)
         if (type(self.descriptor) is not bytes or not 0 < len(self.descriptor) <= _SOURCE_DESCRIPTOR_LIMIT
                 or type(self.capture_format) is not CaptureFormat or type(self.role) is not TargetRole
                 or type(self.max_records) is not int or not 1 <= self.max_records <= MAX_SEALED_RECEIPTS
                 or type(self.max_record_bytes) is not int or not 1 <= self.max_record_bytes <= _MAX_RESPONSE
                 or type(self.max_raw_bytes) is not int or not self.max_record_bytes <= self.max_raw_bytes <= MAX_SEALED_RAW_BYTES
-                or type(self.require_single_lf) is not bool or type(self.require_utf8) is not bool):
+                or type(self.require_single_lf) is not bool or type(self.require_utf8) is not bool
+                or type(self.require_nonempty) is not bool):
             raise ValueError("registered shard profile requires a bounded descriptor and record contract")
 
 
@@ -234,7 +242,7 @@ def _audit(file, manifest: dict, seal: GenerationSeal, collected: list[Received]
     for sequence in expected_range:
         header = _manifest_frame(file, _FRAME.size)
         meta_size, raw_size = _FRAME.unpack(header)
-        min_raw = int(shard is not None)
+        min_raw = int(shard is not None and shard.require_nonempty)
         max_raw = shard.max_record_bytes if shard is not None else _MAX_RESPONSE
         if not 0 < meta_size <= _MAX_RECEIPT or not min_raw <= raw_size <= min(max_raw, seal.raw_byte_count - total):
             raise ValueError("observation exceeds transfer byte budget")
@@ -255,11 +263,11 @@ def _audit(file, manifest: dict, seal: GenerationSeal, collected: list[Received]
         )
         if _wire(FileReceiptSink._metadata(received, RawObject.from_bytes(seal.stream.site_id, raw))) != metadata:
             raise ValueError("V2 typed receipt or Raw object mismatch")
-        if shard is not None and (
-            received.selector != shard.selector or received.attempt != 1
-            or received.capture.format is not shard.capture_format or received.capture.role is not shard.role
-        ):
-            raise ValueError("observation violates the registered shard capture type or scope")
+        if shard is not None:
+            selector = shard.selector[sequence - 1] if type(shard.selector) is tuple else shard.selector
+            if (received.selector != selector or received.attempt != 1
+                    or received.capture.format is not shard.capture_format or received.capture.role is not shard.role):
+                raise ValueError("observation violates the registered shard capture type or scope")
         if collected is not None:
             collected.append(received)
         for value in (header, metadata, raw):
@@ -313,6 +321,7 @@ def _verified(file: BinaryIO, *, pin: SealedTransferPin | None, collected: list[
         if shard is not None and (
             descriptor != shard.descriptor or seal.first_sequence != 1
             or not 1 <= seal.confirmed_count <= shard.max_records
+            or type(shard.selector) is tuple and seal.confirmed_count != len(shard.selector)
             or seal.raw_byte_count > shard.max_raw_bytes
         ):
             raise ValueError("transfer differs from the registered shard descriptor or finite range")
