@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-17T15:44:51Z",
-  "updated_at": "2026-12-18T07:43:21Z",
+  "updated_at": "2026-12-18T07:45:09Z",
   "files": {
     ".agents/skills/bug-hunt/SKILL.md": {
       "role": "index",
@@ -404,9 +404,9 @@
     },
     "AGENTS.md": {
       "role": "index",
-      "sha256": "4e1c220810fef9be0a786f0d743987265c5d394998cdbfadeaf91b9952d3491d",
-      "size": 38968,
-      "normalized_sha256": "80b93631467b0ba6b7502892de875b1852783296ceaa669db9d3b7d05f531b1b"
+      "sha256": "17e00a5b529f6aff9a10f7a4980415976616fa8db542ab8e524d38fc099a335a",
+      "size": 39098,
+      "normalized_sha256": "c5e06fa43b6bbcd1078f1675a5f9712636e86b559646eedfef623834c4c053ea"
     },
     "LICENSE": {
       "role": "index",
@@ -428,9 +428,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "7cebe93b8bded1fad07c0cb8f1344a340cf5dcfe4ea697192719f180091a7af7",
-      "size": 1114630,
-      "normalized_sha256": "7cebe93b8bded1fad07c0cb8f1344a340cf5dcfe4ea697192719f180091a7af7"
+      "sha256": "6b93695d0b8f679f8ba713d9d7c2d53c1007ca5328ee24e6a8ab1e3b009177d8",
+      "size": 1114969,
+      "normalized_sha256": "6b93695d0b8f679f8ba713d9d7c2d53c1007ca5328ee24e6a8ab1e3b009177d8"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -8440,9 +8440,9 @@
     },
     "docs/development/aoci-governance.md": {
       "role": "index",
-      "sha256": "57117cec79cd1b17cc8ffbce980bfda40806c37b91d78678e409df3fb937fd3c",
-      "size": 10395,
-      "normalized_sha256": "5ae1ea258944b925c34e0ffb79e9bc99ccba0ef5aa475783d3cc8c85202a6a3a"
+      "sha256": "c15b158176a3100f000a57f7d0ab798c37be05eab91831fa726232bb4190b66c",
+      "size": 11068,
+      "normalized_sha256": "c338f4da8141d2d2b88eb4ea5d9638c8bb0ab57210f73a6a3475aa6ec649b49d"
     },
     "docs/development/local-network-services.md": {
       "role": "index",

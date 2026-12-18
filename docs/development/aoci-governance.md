@@ -5,14 +5,19 @@
 `aoci verify` / `aoci check` / Guide 决定治理是否对齐；`budget_status` 决定预算是否超限，
 后者不能替代前者，也不能用“加大预算”掩盖使用方式问题。
 
-## 2026-12-18 基线事实
+## 2026-12-18 治理事实
 
-- AOCI v0.2.0；Code 条目 3205；受管代码对象 3284；按设计跳过 79。
-- `aoci verify`、`aoci check` 通过；缺失、过时、孤儿、未建基线对象均为 0；
-  `governance_aligned=true`；Guide `stage=aligned`。
-- 完整索引 414,547 tokens；项目配置 `max_tokens=400000`；`budget_status=exceeded`。
-- 上述数字是基线快照；后续通过 `aoci verify --json` / `aoci check --json` 重新核对，
-  不要在文档中手工维护或据旧数字修改索引。
+- 治理前：AOCI v0.2.0；Code 条目 3205；受管代码对象 3284；按设计跳过 79；
+  `aoci verify`、`aoci check` 通过；`governance_aligned=true`；完整索引
+  414,547 tokens 超过 `max_tokens=400000`，`budget_status=exceeded`。
+- 用户批准方案 A 后：把 `docs/reports/**` 从 index 改为 observe（文件保留，仅降认知
+  覆盖）；退役 390 条 orphan（389 份历史报告 + 已删除的 `SyslogWorkspaceView.vue`），
+  并处理同一合并周期内 50 个缺失或陈旧的代码、文档认知候选。
+- 治理后：`aoci verify` / `aoci check` 通过，`governance_aligned=true`；Code 条目
+  2821，受管代码对象 2833；完整索引约 37.2 万 tokens，`budget_status=warning`
+  （低于 400,000 上限，仍高于 300,000 warning 与 200,000 target）。
+- 上述数字是日期快照；后续通过 `aoci verify --json`、`aoci check --json`、
+  `aoci scope status --json` 重新核对，不要在文档中手工维护或据旧数字修改索引。
 
 ## 一、AOCI 实际上不做什么
 
@@ -80,7 +85,7 @@ v0.2.0 的九工具能力边界（已核对工具 schema 和实测返回）：
   1,462 字节。
 - `aoci_overview`：`check_only` 约 2,901 字符 / 3,121 字节；普通调用交付所选
   scope 的完整正文，实测完整交付计划为 **1,244,709 字节、60 个 chunk
-  （chunk_tokens=7000）**、估计 414,547 tokens。没有“只返回项目精简语义总览”
+  （chunk_tokens=7000）**、治理前估计 414,547 tokens。没有“只返回项目精简语义总览”
   的独立模式；`check_only` 只给事实和状态，不是项目总览。
 - 没有按函数/类的符号索引、调用图、自动依赖遍历或“加载少量索引后继续”的
   状态化检索。`R:` 和 F/A/S 里的 `code:<path>` 是文件级语义关系，可以读取
@@ -97,14 +102,15 @@ v0.2.0 的九工具能力边界（已核对工具 schema 和实测返回）：
 
 这是 source-bound 的按需工作方式，不宣称已建立 `current_system_cognition_reliable`。
 `aoci_overview check_only` 此时的 `state=invalid` / `refresh_status=refresh_ready_for_overview`
-不是治理失败；不要把 `budget_status=exceeded`、容量停止或 `check_only` 误报为
+不是治理失败；不要把 `budget_status=exceeded/warning`、容量停止或 `check_only` 误报为
 `governance_aligned=false`。如果任务确实需要正式完整认知，按 AOCI 当前合同调用
 完整 `aoci_overview` 并跟完 cursor；若返回 `capacity_stop`，停止该次完整加载并按
 source-bound 继续，不重试、不调小 chunk_tokens。
 
-本文件不删除任何 Entry、不改预算上限；若未来要降低 token 数，应先单独评审
-非代码历史报告的 scope，保留代码、配置、测试和运行契约认知，不能为了通过预算
-而删掉必要信息。
+2026-12-18 已按用户批准的方案 A 把 `docs/reports/**` 从 index 降为 observe；
+当前仍处于 warning（约 37.2 万 > warning 300,000），若未来要继续压到 warning/target
+以下，应另行评审非代码历史文档范围；必须保留软件代码、配置、测试和运行契约认知，
+不删除代码 Entry，也不直接提高 max_tokens 上限。
 
 ## 四、AOCI 文件 Git 管理清单
 

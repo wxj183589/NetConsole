@@ -272,7 +272,7 @@ Entry 的语义必须来自模型对真实证据的理解。不得仅依据路�
 
 ### NetConsole AOCI 使用边界
 
-- 当前完整索引 414,547 tokens，超过项目 `cognition_budget` 的 400,000 上限；`budget_status=exceeded` 不等于 `governance_aligned=false`，最终以 `aoci verify` / `aoci check` 为准。
+- 2026-12-18 经批准将 `docs/reports/**` 从 index 降为 observe 并对齐后，完整索引约 37.2 万 tokens，低于 400,000 上限但仍高于 300,000 警戒值（`budget_status=warning`）；预算状态只描述预算，对齐以 `aoci verify` / `aoci check` 为准，不得把 exceeded/warning 当作 alignment failure。
 - 日常模块任务优先采用按需检索：`aoci_rules` → `aoci_header` → `aoci_search` / `aoci_get_entries`；必要时沿 Entry 的 `R:code:...` 关系继续读取目标条目。默认不加载约 60 个 chunk 的完整 `aoci_overview`；只有确需完整系统认知且宿主容量允许时才按 AOCI 合同执行完整交付。
 - `aoci_overview check_only` 的 `state=invalid` / `refresh_status=refresh_ready_for_overview` 只说明当前会话尚未完成完整认知回执，不能当作 `governance_aligned=false`。
 - AOCI 不绑定 Git HEAD 或跨 Worktree 共享状态。每个 Worktree 必须使用自己的索引资产与 `--repo <该 Worktree 路径>`；不得把主工作树的索引或 MCP 连接当作其他 Worktree 的源码认知。详见 [`docs/development/aoci-governance.md`](./docs/development/aoci-governance.md)。
