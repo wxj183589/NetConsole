@@ -99,7 +99,7 @@
 |---|---|---|---|---|
 | T01 | 全线交换机与 FIT-AP 并发采集 | C,F | UNVERIFIED | 模拟分源不等于全线交换机/FIT-AP 并发，记录连接上限及结束释放 |
 | T02 | 首次光衰更新及后续重复更新 | F,E | PARTIAL | [D19](D19-trackside-dom-sample-time.md) 区分两侧采样证据；[E16](E16-trackside-optical-first-write.md) 合成设备的实际任务首轮/重复落盘对账并复现外部写锁等待/拒绝，未证现场首次卡顿根因。 |
-| T03 | 无人值守与历史回放同时运行 | C,H | UNVERIFIED | 同机并发采集/回放时原文与任务延迟 |
+| T03 | 无人值守与历史回放同时运行 | C,H | PARTIAL | [D25](D25-ground-standard-archive-overlap.md) 同一 TEST app 内 STANDARD 模拟采集与只读历史归档重叠；断连不留下错误范围、8 条已持久 Raw 不撤销，C11 可排空。未验 F11 装配同机、现场和长稳。 |
 | T04 | 主备 IP 独立数据对账 | B,C | PARTIAL | 9 号线既有证据及 F15 合成原生 Heartbeat 的已登记主备与 0/NULL 验证是局部证据，不代替完整多源与现场对账。 |
 | T05 | MR 原始日志百万级流式解析 | C15 | UNVERIFIED | MR 真格式百万级输入、峰值 RSS 与行级核验 |
 | T06 | MR 日志事后导入及历史补充关联 | C,H | UNVERIFIED | 延迟导入不改原时、补关联可追溯 |
