@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from pathlib import Path
 
 from netconsole.application.rail_transit.v2_ground_wiring import ReplayPorts
@@ -13,6 +14,7 @@ from netconsole.application.rail_transit.v2_quick_ping_history import PROFILE, s
 from netconsole.application.rail_transit.v2_quick_ping_transfer import _validated_batch
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationEnvelope, TargetRole
 from netconsole.repositories.v2_shadow import Shadow
+from netconsole.models.api.ground_unattended import GroundReplayPreflightDTO
 from netconsole.services.ground_unattended.application_service import GroundUnattendedError
 from netconsole.services.ground_unattended.history_v2_quick_ping import (
     PARSER, PublishedQuickPing, QuickPingBatchReader,
@@ -103,10 +105,11 @@ def quick_ping_batch_history_ports(site_alias, shadow, staged, archive_pin, hand
             (run_id, first.run_id), (mr_id, first.mr_id), (mr_role, first.address_role),
         )):
             raise ValueError("query does not match the enrolled target scope")
-        saved = evidence()
-        rows = shadow.quick_ping_batch_snapshot(keys, PARSER)
+        return verify_history(evidence(), shadow.quick_ping_batch_snapshot(keys, PARSER))
+
+    def verify_history(saved, rows, expected_facts=None):
         samples = []
-        for item, row in zip(saved, rows, strict=True):
+        for index, (item, row) in enumerate(zip(saved, rows, strict=True)):
             key = item.received.key
             origin, envelope, _, _ = context[key]
             if row is None or row[:6] != (
@@ -115,9 +118,35 @@ def quick_ping_batch_history_ports(site_alias, shadow, staged, archive_pin, hand
             ):
                 raise ValueError("missing or mismatched Quick Ping Catalog")
             actual = json.loads(row[6])
-            if json.dumps(actual, sort_keys=True) != json.dumps(parse(item.received), sort_keys=True):
+            expected = parse(item.received) if expected_facts is None else expected_facts[index]
+            if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
                 raise ValueError("stored Quick Ping History differs from enrolled sample")
             samples.append(PublishedQuickPing(key, origin.scope, origin.host_received_ns, actual))
         return tuple(samples)
 
-    return ReplayPorts(seal.stream, load, parse, None, publish), QuickPingBatchReader(read)
+    def preflight():
+        common = dict(site_id=first.site_alias, source="quick_ping", source_run_id=first.run_id,
+                      expected_observations=len(keys), verified_facts=0)
+        try:
+            saved = evidence()
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return GroundReplayPreflightDTO(**common, state="BLOCKED", verified_observations=0, issue="RAW_UNVERIFIED")
+        count = len(saved)
+        # Match the existing pure parser before making any facts visible.
+        try:
+            expected_facts = tuple(parse(item.received) for item in saved)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return GroundReplayPreflightDTO(**common, state="BLOCKED", verified_observations=count, issue="PARSER_REJECTED")
+        try:
+            rows = shadow.quick_ping_batch_snapshot(keys, PARSER, include_catalog_only=True)
+            if any(row is not None for row in rows):
+                if not all(row is not None and row[6] is not None for row in rows):
+                    raise ValueError("partial Quick Ping Catalog/History coverage")
+                verify_history(saved, rows, expected_facts)
+                return GroundReplayPreflightDTO(**(common | {"verified_facts": count}),
+                                                state="PUBLISHED", verified_observations=count)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, sqlite3.Error):
+            return GroundReplayPreflightDTO(**common, state="BLOCKED", verified_observations=count, issue="HISTORY_UNVERIFIED")
+        return GroundReplayPreflightDTO(**common, state="NEEDS_REPLAY", verified_observations=count)
+
+    return ReplayPorts(seal.stream, load, parse, None, publish, preflight), QuickPingBatchReader(read)

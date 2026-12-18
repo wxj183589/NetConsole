@@ -5,8 +5,8 @@ import GroundExecutionModes from './GroundExecutionModes.vue'
 import GroundUnattendedEntry from './GroundUnattendedEntry.vue'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
-const api = vi.hoisted(() => ({ modes: vi.fn(), start: vi.fn(), isolatedStandard: vi.fn(), status: vi.fn(), stop: vi.fn(), resources: vi.fn() }))
-vi.mock('../../api/groundUnattended', () => ({ getGroundExecutionModes: api.modes, startGroundMode: api.start, startGroundIsolatedStandard: api.isolatedStandard, getGroundManagedRun: api.status, stopGroundManagedRun: api.stop, getGroundExecutionResources: api.resources }))
+const api = vi.hoisted(() => ({ modes: vi.fn(), preflight: vi.fn(), start: vi.fn(), isolatedStandard: vi.fn(), status: vi.fn(), stop: vi.fn(), resources: vi.fn() }))
+vi.mock('../../api/groundUnattended', () => ({ getGroundExecutionModes: api.modes, getGroundReplayPreflight: api.preflight, startGroundMode: api.start, startGroundIsolatedStandard: api.isolatedStandard, getGroundManagedRun: api.status, stopGroundManagedRun: api.stop, getGroundExecutionResources: api.resources }))
 const options = { global: { stubs: {
   RouterLink: { template: '<a><slot /></a>' },
   ElButton: { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' },
@@ -93,6 +93,43 @@ describe('existing Ground route mode selection', () => {
     window.dispatchEvent(new Event(SITE_CONTEXT_CHANGED_EVENT))
     await flushPromises()
     expect((wrapper.get('[data-test="offline-replay-source"]').element as HTMLSelectElement).value).toBe('')
+    wrapper.unmount()
+  })
+  it('runs source preflight only on request and discards a stale selection without starting replay', async () => {
+    api.modes.mockResolvedValue({ ...modes, v2_replay_sources: ['quick_ping', 'syslog'], v2_replay_preflight_available: true })
+    let delayed!: (value: unknown) => void
+    api.preflight.mockImplementationOnce(() => new Promise(resolve => { delayed = resolve })).mockResolvedValueOnce({
+      site_id: 'test-site', source: 'quick_ping', source_run_id: 'ping-synthetic', state: 'NEEDS_REPLAY',
+      expected_observations: 3, verified_observations: 3, verified_facts: 0,
+    }).mockResolvedValueOnce({
+      site_id: 'test-site', source: 'syslog', source_run_id: 'syslog-synthetic', state: 'BLOCKED',
+      expected_observations: 1, verified_observations: 0, verified_facts: 0, issue: 'RAW_UNVERIFIED',
+    })
+    const wrapper = mount(GroundExecutionModes, options)
+    await flushPromises()
+    await wrapper.get('select').setValue('OFFLINE_REPLAY')
+    const selector = wrapper.get('[data-test="offline-replay-source"]')
+    const button = wrapper.get('[data-test="inspect-offline-replay"]')
+    expect(button.attributes('disabled')).toBeDefined()
+    await selector.setValue('syslog')
+    expect(api.preflight).not.toHaveBeenCalled()
+    await button.trigger('click')
+    const [[, , staleSignal]] = api.preflight.mock.calls
+    await selector.setValue('quick_ping')
+    expect(staleSignal.aborted).toBe(true)
+    await button.trigger('click')
+    await flushPromises()
+    delayed({ site_id: 'test-site', source: 'syslog', state: 'PUBLISHED', source_run_id: 'discarded-run' })
+    await flushPromises()
+    const report = wrapper.get('[data-test="replay-preflight-result"]')
+    expect(report.text()).toContain('快 Ping 批次 · 原始证据已核验，尚未发布历史')
+    expect(report.text()).toContain('3/3')
+    expect(report.text()).not.toContain('discarded-run')
+    await selector.setValue('syslog')
+    await button.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="replay-preflight-result"]').text()).toContain('原始封段或回执不可核验')
+    expect(api.start).not.toHaveBeenCalled()
     wrapper.unmount()
   })
   it.each([

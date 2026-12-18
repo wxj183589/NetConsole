@@ -32,6 +32,7 @@ from netconsole.models.api.ground_unattended import (
     GroundActionResponseDTO,
     GroundExecutionModesDTO,
     GroundReplaySource,
+    GroundReplayPreflightDTO,
     GroundModeAvailabilityDTO,
     GroundModeRunStatusDTO,
     GroundModeResourceDTO,
@@ -251,6 +252,7 @@ class GroundV2ModePorts:
     offline_replay_source: Callable[[str, GroundReplaySource], GroundActionResponseDTO] | None = None
     replay_sources: tuple[GroundReplaySource, ...] = ()
     replay_scope_valid: Callable[[], bool] | None = None
+    replay_preflight: Callable[[str, GroundReplaySource], GroundReplayPreflightDTO] | None = None
     status: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
     stop: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
     terminal_status: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
@@ -1702,6 +1704,9 @@ class GroundUnattendedApplicationService:
             isolated_standard_available=(
                 True if self._isolated_modes_enabled() and callable(self.v2_mode_ports.isolated_standard) else None
             ),
+            v2_replay_preflight_available=True if (
+                callable(self.v2_mode_ports.replay_preflight) and not self._mode_reason(CollectionMode.OFFLINE_REPLAY)
+            ) else None,
             v2_replay_sources=self.v2_mode_ports.replay_sources if (
                 self.v2_mode_ports.replay_sources and not self._mode_reason(CollectionMode.OFFLINE_REPLAY)
             ) else None,
@@ -1712,6 +1717,18 @@ class GroundUnattendedApplicationService:
                 and self._v2_history_available(self.v2_mode_ports.quick_ping_history)
             ) else None,
         )
+
+    def replay_preflight(self, site_id: str, source: GroundReplaySource) -> GroundReplayPreflightDTO:
+        self._require_site(site_id)
+        inspect = self.v2_mode_ports.replay_preflight
+        if (not callable(inspect) or source not in self.v2_mode_ports.replay_sources
+                or self._mode_reason(CollectionMode.OFFLINE_REPLAY)):
+            raise GroundUnattendedError("GROUND_REPLAY_PREFLIGHT_UNAVAILABLE", "当前运行未登记此来源预检", status_code=409)
+        result = inspect(site_id, source)
+        if (type(result) is not GroundReplayPreflightDTO or result.site_id != site_id
+                or result.source != source or self._mode_reason(CollectionMode.OFFLINE_REPLAY)):
+            raise GroundUnattendedError("GROUND_REPLAY_PREFLIGHT_SCOPE", "预检结果不属于当前来源或运行", status_code=409)
+        return result
 
     def execution_resources(self, site_id: str) -> GroundModeResourceDTO:
         self._require_site(site_id)

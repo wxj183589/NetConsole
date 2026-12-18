@@ -43,11 +43,15 @@ def lanes(sender_workspace, monkeypatch, request):  # noqa: F811
         receipt = timed.persist_timed(scope, item, stamp, timeout)
         rows.append((scope, receipt.key))
         return receipt
-    bad_end = getattr(request, "param", False)
+    requested = getattr(request, "param", False)
+    bad_end = requested is True
+    record_count = requested if type(requested) is int else 3
     archives = []
     for role in ("PRIMARY", "BACKUP"):
         rows.clear()
-        payload = _REPLY + _TIMEOUT + (b"bad:\xff\n" if bad_end else _REPLY)
+        payload = (_REPLY + _TIMEOUT) * (record_count // 2)
+        if record_count % 2:
+            payload += b"bad:\xff\n" if bad_end else _REPLY
         with TemporaryDirectory(dir="/tmp") as private, monkeypatch.context() as m:
             children = install_child(m, Path(private), {"192.0.2.4": payload})
             service = qp.QuickPingService(site_id=DEFAULT_SITE, output_root=Path(private),
@@ -55,7 +59,7 @@ def lanes(sender_workspace, monkeypatch, request):  # noqa: F811
             result = run_targets(service, [qp.QuickPingTarget("192.0.2.4", mr_id="MR-X", address_role=role)])
             assert len(children) == 1 and not result.recent_samples and result.state == "FAILED"
         sender = FileReceiptSink(sender_root, rows[0][1].stream)
-        seal = sender.seal(first_sequence=1, confirmed_count=3)
+        seal = sender.seal(first_sequence=1, confirmed_count=record_count)
         handoffs = tuple(sender_quick_ping_handoff(sender, key, scope) for scope, key in rows)
         out = sender_root.parent / "v2-transfer" / (role + ".zip")
         out.parent.mkdir(mode=0o700, exist_ok=True)

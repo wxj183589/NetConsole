@@ -19,6 +19,8 @@ from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.models.api.ground_unattended import (
     GroundActionResponseDTO,
     GroundExecutionModesDTO,
+    GroundReplayPreflightDTO,
+    GroundReplaySource,
     GroundMeasuredModeResponseDTO,
     GroundManagedRunRequestDTO,
     GroundModeRunStatusDTO,
@@ -294,6 +296,31 @@ def update_profile(
 def get_execution_modes(request: Request) -> GroundExecutionModesDTO:
     service = _service(request)
     return _call(lambda: service.execution_modes(service.current_site_id()))
+
+
+@router.get("/execution-replay-preflight", response_model=GroundReplayPreflightDTO, response_model_exclude_none=True)
+def get_execution_replay_preflight(
+    request: Request, response: Response, source: GroundReplaySource = Query(),
+    expected_site_id: str = Query(min_length=1, max_length=255),
+) -> GroundReplayPreflightDTO:
+    no_store = {"Cache-Control": "no-store"}
+    response.headers.update(no_store)
+    if sorted(key for key, _ in request.query_params.multi_items()) != ["expected_site_id", "source"]:
+        raise HTTPException(status_code=422, detail="预检仅接受单一局点和来源", headers=no_store)
+
+    service = _service(request)
+
+    def inspect() -> GroundReplayPreflightDTO:
+        site = service.current_site_id()
+        if expected_site_id != site:
+            raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，请重新加载", status_code=409)
+        return service.replay_preflight(site, source)
+
+    try:
+        return _call(inspect)
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), **no_store}
+        raise
 
 
 @router.get("/execution-resources", response_model=GroundModeResourceDTO)

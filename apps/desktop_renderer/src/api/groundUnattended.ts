@@ -4,7 +4,7 @@ import type { BackendDownloadRequest } from '../../../desktop_electron/src/share
 import type {
   HeartbeatConfig, HeartbeatRuntime,
   GroundDeepTaskPage,
-  GroundExecutionModes, GroundModeResources, GroundModeActionResponse, GroundManagedMode, GroundReplaySource, GroundManagedRunKey, GroundManagedRunStatus, GroundActionResponse, GroundArchive, GroundArchiveDetail, GroundDeepCollection, GroundDeepCollectionRecordPage, GroundPage, GroundPingTarget,
+  GroundExecutionModes, GroundModeResources, GroundModeActionResponse, GroundManagedMode, GroundReplaySource, GroundReplayPreflight, GroundManagedRunKey, GroundManagedRunStatus, GroundActionResponse, GroundArchive, GroundArchiveDetail, GroundDeepCollection, GroundDeepCollectionRecordPage, GroundPage, GroundPingTarget,
   GroundProfile, GroundStatus, GroundTimelineEvent, GroundTrain, GroundHealth, GroundInventorySummary, GroundRawFile, GroundTrainPolicy,
   GroundOperation, GroundPingSeries, GroundPingSample, GroundRun, GroundSyslogRecord, GroundPagedResult,
   GroundSyslogDeleteAccepted, GroundSyslogDeletePreview, GroundSyslogDeletePreviewRequest,
@@ -85,6 +85,10 @@ export const getGroundExecutionModes = (options: RequestInit = {}): Promise<Grou
 export const getGroundExecutionResources = (siteId: string, signal?: AbortSignal): Promise<GroundModeResources> => {
   const scope = new URLSearchParams({ expected_site_id: siteId })
   return apiRequest(`${root}/execution-resources?${scope}`, { signal, coalesce: false })
+}
+export const getGroundReplayPreflight = (siteId: string, source: GroundReplaySource, signal?: AbortSignal): Promise<GroundReplayPreflight> => {
+  const query = new URLSearchParams({ expected_site_id: siteId, source })
+  return apiRequest(`${root}/execution-replay-preflight?${query}`, { signal, cache: 'no-store', coalesce: false })
 }
 export const startGroundMode = (mode: GroundManagedMode, siteId: string, source?: GroundReplaySource): Promise<GroundModeActionResponse> =>
   apiRequest(`${root}/start`, { method: 'POST', body: JSON.stringify({ mode, expected_site_id: siteId, ...(source ? { replay_source: source } : {}) }) })

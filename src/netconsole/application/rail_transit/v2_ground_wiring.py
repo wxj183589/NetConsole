@@ -34,7 +34,7 @@ from netconsole.core.v2_collection_resources import Pressure, ResourceBudget, de
 from netconsole.core.v2_identity_contract import _token, _uuid
 from netconsole.core.v2_projection_dispatch import ProjectionDispatcher, Ticket
 from netconsole.models.api.ground_unattended import (
-    GroundReplaySource, GroundActionResponseDTO, GroundMeasuredModeResponseDTO, GroundModeProgressDTO, GroundModeResourceDTO,
+    GroundReplayPreflightDTO, GroundReplaySource, GroundActionResponseDTO, GroundMeasuredModeResponseDTO, GroundModeProgressDTO, GroundModeResourceDTO,
 )
 from netconsole.repositories.v2_shadow import Shadow
 from netconsole.services.ground_unattended.history_v2_quick_ping import QuickPingBatchReader, QuickPingHistoryReader
@@ -64,6 +64,7 @@ class ReplayPorts:
     parse: Callable[[Received], object]
     project: Callable[[ObservationKey, object], None] | None
     project_batch: Callable[[tuple[tuple[ObservationKey, object], ...]], int] | None = None
+    preflight: Callable[[], GroundReplayPreflightDTO] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +233,7 @@ class GroundV2Wiring:
             offline_replay_source=self._replay_source if self.dual_replay_root is not None else None,
             replay_sources=("quick_ping", "syslog") if self.dual_replay_root is not None else (),
             replay_scope_valid=self._dual_run_matches if self.dual_replay_root is not None else None,
+            replay_preflight=self._replay_preflight if self.dual_replay_root is not None else None,
             status=self.runs.status if self.runs is not None else None,
             stop=self.runs.stop if self.runs is not None else None,
             resources=self._resources if self.resource_probe is not None else None,
@@ -421,6 +423,24 @@ class GroundV2Wiring:
 
     def _replay(self, site: str) -> GroundActionResponseDTO:
         return self._start(site, CollectionMode.OFFLINE_REPLAY, lambda stop, observe: self._play(site, stop, observe))
+
+    def _replay_preflight(self, site: str, source: GroundReplaySource) -> GroundReplayPreflightDTO:
+        if site != self.legacy_site or source not in ("quick_ping", "syslog") or not self._dual_run_matches():
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "未登记的离线来源预检范围", status_code=409)
+        lock = self._dual_replay_busy[0 if source == "quick_ping" else 1]
+        if not lock.acquire(blocking=False):
+            raise GroundUnattendedError("GROUND_REPLAY_PREFLIGHT_BUSY", "该来源正在核验或重放，请稍后再查", status_code=429)
+        try:
+            if source == "syslog" and self.syslog_replay is not None:
+                return self.syslog_replay.preflight()
+            if source == "quick_ping" and self.replay is not None:
+                opts = self.replay()
+                self._require_scope(site, opts.stream)
+                if callable(opts.preflight):
+                    return opts.preflight()
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "该来源没有预检入口", status_code=409)
+        finally:
+            lock.release()
 
     def _replay_source(self, site: str, source: GroundReplaySource) -> GroundActionResponseDTO:
         if site != self.legacy_site or source not in ("quick_ping", "syslog") or not self._dual_run_matches():

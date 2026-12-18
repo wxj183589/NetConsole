@@ -1264,6 +1264,28 @@ class GroundExecutionModesDTO(ApiModel):
     v2_quick_ping_history_batch: bool | None = None
     v2_syslog_history_available: bool | None = None
     v2_replay_sources: tuple[GroundReplaySource, ...] | None = None
+    v2_replay_preflight_available: bool | None = None
+
+
+class GroundReplayPreflightDTO(ApiModel):
+    site_id: str = Field(min_length=1, max_length=96)
+    source: GroundReplaySource
+    source_run_id: str = Field(min_length=1, max_length=128)
+    state: Literal["NEEDS_REPLAY", "PUBLISHED", "BLOCKED"]
+    expected_observations: int = Field(ge=1, le=32)
+    verified_observations: int = Field(ge=0, le=32)
+    verified_facts: int = Field(ge=0, le=32)
+    issue: Literal["RAW_UNVERIFIED", "PARSER_REJECTED", "HISTORY_UNVERIFIED"] | None = None
+
+    @model_validator(mode="after")
+    def validate_evidence(self) -> GroundReplayPreflightDTO:
+        n = self.expected_observations
+        if ((self.source == "syslog" and n != 1) or (self.source == "quick_ping" and n < 2)
+                or self.verified_facts != (n if self.state == "PUBLISHED" else 0)
+                or self.verified_observations != (0 if self.issue == "RAW_UNVERIFIED" else n)
+                or (self.state == "BLOCKED") != (self.issue is not None)):
+            raise ValueError("invalid source-specific evidence state")
+        return self
 
 
 GroundPressureReason = Literal[

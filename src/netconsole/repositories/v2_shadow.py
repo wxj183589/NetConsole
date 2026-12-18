@@ -610,19 +610,20 @@ class Shadow:
                 raise ValueError("cannot adopt a partially published batch")
         return added
 
-    def quick_ping_batch_snapshot(self, keys, parser: str):
+    def quick_ping_batch_snapshot(self, keys, parser: str, *, include_catalog_only: bool = False):
         """Read exact Catalog locators and facts in one snapshot, without repair."""
         _token(parser)
         if (type(keys) is not tuple or not 2 <= len(keys) <= 32
                 or any(type(k) is not ObservationKey or k.stream.site_id != self.site for k in keys)):
             raise ValueError("finite scoped Quick Ping keys required")
+        join = "LEFT JOIN" if include_catalog_only else "JOIN"
         with self._db(Domain.HISTORY) as db:
             return tuple(db.execute(
                 "SELECT o.digest,o.length,o.format,o.profile,o.role,o.metadata,f.payload "
-                "FROM observation o JOIN fact f USING(source,session,generation,seq) "
-                "WHERE o.source=? AND o.session=? AND o.generation=? AND o.seq=? "
-                "AND f.kind=? AND f.subject=? AND f.parser=?",
-                (*_key(k), FactKind.QUICK_PING_SAMPLE.value, k.stream.source_id, parser),
+                f"FROM observation o {join} fact f ON (o.source=f.source AND o.session=f.session "
+                "AND o.generation=f.generation AND o.seq=f.seq AND f.kind=? AND f.subject=? AND f.parser=?) "
+                "WHERE o.source=? AND o.session=? AND o.generation=? AND o.seq=?",
+                (FactKind.QUICK_PING_SAMPLE.value, k.stream.source_id, parser, *_key(k)),
             ).fetchone() for k in keys)
 
     def find_fact(self, key: ObservationKey, kind: FactKind, subject: str, parser: str):

@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -21,6 +22,7 @@ from netconsole.core.v2_identity_contract import (
     CaptureFormat, ObservationEnvelope, ObservationKey, RawObject, TargetRole, _hash, _num, immutable_metadata_digest,
 )
 from netconsole.core.v2_projection_dispatch import DispatchStats, ProjectionDispatcher, Ticket
+from netconsole.models.api.ground_unattended import GroundReplayPreflightDTO
 from netconsole.repositories.v2_shadow import FactKind, Shadow
 from netconsole.services.ground_unattended.syslog_v2 import SYSLOG_V2_MAX_PAYLOAD, SyslogCaptureScope
 from netconsole.services.local_network_services.protocols import parse_syslog_record
@@ -239,6 +241,46 @@ class SyslogHistoryReplay:
         self._require_receiver()
         return self._shadow.parser_failure_receipts(self._pin.observation, parser=_PARSER_ID, version=_PARSER_VERSION)
 
+    def preflight(self) -> GroundReplayPreflightDTO:
+        """Inspect only a transferred Syslog entry; no dispatch or catalog repair."""
+        if self._receipt_order_pin is None:
+            raise ValueError("ordered native transfer pin required")
+        p = self._pin
+        common = dict(site_id=p.scope.site_alias, source="syslog", source_run_id=p.scope.run_id,
+                      expected_observations=1, verified_facts=0)
+        try:
+            verified, envelope = self._read(inspect_only=True)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            return GroundReplayPreflightDTO(**common, state="BLOCKED", verified_observations=0, issue="RAW_UNVERIFIED")
+        try:
+            fields = _payload_fields(verified.received.capture.payload)
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return GroundReplayPreflightDTO(**common, state="BLOCKED", verified_observations=1, issue="PARSER_REJECTED")
+        try:
+            provenance = self._provenance(envelope)
+            pin = immutable_metadata_digest(provenance)
+            if any(value != pin for value in self.failure_receipts().values()):
+                raise ValueError("conflicting Syslog failure receipt")
+            locator = self._shadow.locate(envelope.key)
+            exact = (envelope.raw.sha256, envelope.raw.byte_length, envelope.capture_format.value,
+                     envelope.source_profile, envelope.role.value, envelope.metadata_sha256)
+            fact = self._find_verified_fact(provenance)
+            if (locator is not None and locator != exact
+                    or fact is not None and (locator is None or fact != self._pinned_projection(fields, provenance))):
+                raise ValueError("published Syslog Catalog/History conflicts with pinned evidence")
+            if fact is not None:
+                return GroundReplayPreflightDTO(**(common | {"verified_facts": 1}),
+                                                state="PUBLISHED", verified_observations=1)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, sqlite3.Error):
+            return GroundReplayPreflightDTO(**common, state="BLOCKED", verified_observations=1, issue="HISTORY_UNVERIFIED")
+        # The Catalog may already be present in the existing two-stage Syslog path.
+        return GroundReplayPreflightDTO(**common, state="NEEDS_REPLAY", verified_observations=1)
+
+    @staticmethod
+    def _pinned_projection(fields, provenance):
+        fact = {**fields, **provenance}
+        return dict(fact, projection_sha256=immutable_metadata_digest(fact))
+
     def run(
         self, *, record_failure: Callable[[Ticket, str], None] | None = None, stop: Event | None = None,
     ) -> tuple[CollectionProgress, DispatchStats]:
@@ -269,9 +311,8 @@ class SyslogHistoryReplay:
             return _payload_fields(item.capture.payload)
 
         def project(ticket: Ticket, fields: dict) -> None:
-            fact = {**fields, **provenance}
             self._shadow.fact(ticket.observation, FactKind.SYSLOG_EVENT, subject, PARSER,
-                              dict(fact, projection_sha256=immutable_metadata_digest(fact)))
+                              self._pinned_projection(fields, provenance))
 
         def fail(ticket: Ticket, reason: str) -> None:
             self._shadow.record_parser_failure(

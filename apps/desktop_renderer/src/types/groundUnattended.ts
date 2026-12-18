@@ -537,6 +537,16 @@ export interface GroundMrMonitoring {
 import type { DeviceEngineeringContext } from './deviceManagement'
 
 export type GroundReplaySource = 'quick_ping' | 'syslog'
+export interface GroundReplayPreflight {
+  site_id: string
+  source: GroundReplaySource
+  source_run_id: string
+  state: 'NEEDS_REPLAY' | 'PUBLISHED' | 'BLOCKED'
+  expected_observations: number
+  verified_observations: number
+  verified_facts: number
+  issue?: 'RAW_UNVERIFIED' | 'PARSER_REJECTED' | 'HISTORY_UNVERIFIED'
+}
 export type GroundExecutionMode = 'STANDARD' | 'COLLECT_ONLY' | 'OFFLINE_REPLAY'
 export type GroundManagedMode = Exclude<GroundExecutionMode, 'STANDARD'>
 export interface GroundExecutionModes {
@@ -546,6 +556,7 @@ export interface GroundExecutionModes {
   v2_quick_ping_history_available?: boolean
   v2_quick_ping_history_batch?: boolean
   v2_replay_sources?: GroundReplaySource[]
+  v2_replay_preflight_available?: boolean
   v2_syslog_history_available?: boolean
   modes: { mode: GroundExecutionMode; available: boolean; reason: string; can_status?: boolean; can_stop?: boolean; can_read_terminal?: boolean }[]
 }
