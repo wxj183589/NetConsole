@@ -107,6 +107,7 @@ from netconsole.services.online_mr.errors import OnlineMrWebControlError
 from netconsole.services.online_mr.query_service import OnlineMrQueryService
 from netconsole.services.online_mr.web_control_service import OnlineMrWebControlService
 from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
+from netconsole.application.rail_transit.v2_ground_wiring import GroundV2Wiring
 from netconsole.services.ground_unattended.application_service import (
     GroundUnattendedApplicationService,
 )
@@ -420,11 +421,20 @@ def create_app(
     development_runtime_label: str = "development",
     development_frontend_mode: str = "dist",
     startup_stage: Callable[[str], None] | None = None,
+    ground_v2_wiring: GroundV2Wiring | None = None,
 ) -> FastAPI:
     paths = paths or PathResolver()
     from netconsole.services.v2_product_repository import product_reader_from_environment
 
     v2_reader = product_reader_from_environment(runtime_mode, paths)
+    if ground_v2_wiring is not None and (
+        type(ground_v2_wiring) is not GroundV2Wiring
+        or runtime_mode is not RuntimeMode.TEST
+        or v2_reader is None
+        or v2_reader.site != ground_v2_wiring.authority_site
+        or os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() != "disabled"
+    ):
+        raise ValueError("Ground V2 wiring requires the matching isolated V2 repository and disabled legacy collection")
     if runtime_mode is not RuntimeMode.TEST and hasattr(paths, "data_root"):
         prepare_startup_environment(paths.data_root)
     if hasattr(paths, "app_log_path"):
@@ -710,6 +720,7 @@ def create_app(
                     process_adapter=web_process_adapter,
                     ap_identity_query_service=ap_identity_query,
                     task_service=task_service,
+                    v2_mode_ports=(ground_v2_wiring.ports(target_site_name) if ground_v2_wiring else None),
                 )
             return repository, supervisor, application_service
         except Exception:
