@@ -4390,21 +4390,24 @@ class GroundUnattendedRepository:
             ).fetchall()
         return [_decode_row(row) for row in rows]
 
-    def foreign_run_raw_paths_under(self, run_id: str, relative_directory: str) -> set[str]:
+    def registered_run_raw_paths_under(
+        self, run_id: str, relative_directory: str, *, foreign: bool,
+    ) -> set[tuple[str, str]]:
         # The date directory is shared only by the old STANDARD lifecycle.
         # Use a literal path prefix, not LIKE patterns supplied by a run.
         prefix = relative_directory.rstrip("/") + "/"
         if prefix == "/":
             raise ValueError("raw directory scope is required")
+        relation = "<>" if foreign else "="
         with self._read_connection() as conn:
             rows = conn.execute(
-                "SELECT relative_path, gzip_path FROM ground_unattended_raw_files "
-                "WHERE site_id=? AND run_id<>? AND "
+                "SELECT run_id, relative_path, gzip_path FROM ground_unattended_raw_files "
+                f"WHERE site_id=? AND run_id{relation}? AND "
                 "(substr(relative_path,1,length(?))=? OR substr(gzip_path,1,length(?))=?)",
                 (self.site_id, run_id, prefix, prefix, prefix, prefix),
             ).fetchall()
         return {
-            str(path) for row in rows for path in (row["relative_path"], row["gzip_path"])
+            (str(row["run_id"]), str(path)) for row in rows for path in (row["relative_path"], row["gzip_path"])
             if str(path or "").startswith(prefix)
         }
 

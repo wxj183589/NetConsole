@@ -2917,6 +2917,12 @@ class GroundUnattendedApplicationService:
             raise GroundUnattendedError(
                 "RUN_IN_USE", "不能删除正在使用的无人值守运行", status_code=409
             )
+        # This index-only deletion must not leave a file that another
+        # same-day run can subsequently claim or include as an orphan.
+        if self.supervisor.archive_service.has_owned_active_raw(run_id, str(run["run_date"])):
+            raise GroundUnattendedError(
+                "GROUND_RAW_OWNERSHIP_PROTECTED", "该运行仍有原始文件保留，不能删除其归属记录", status_code=409,
+            )
         deleted = self.repository.delete_run_history(run_id)
         self.repository.add_event(
             event_type="run_history_deleted",

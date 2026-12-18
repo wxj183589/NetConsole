@@ -4230,7 +4230,9 @@ def recover_raw_files(
             }
         )
         recovered += 1
-    other_runs = repository.foreign_run_raw_paths_under(run_id, relative_active)
+    other_runs = {
+        path for _, path in repository.registered_run_raw_paths_under(run_id, relative_active, foreign=True)
+    }
     for path in active.rglob("*.ndjson") if active.is_dir() else ():
         if not path.is_file() or path.is_symlink():
             continue

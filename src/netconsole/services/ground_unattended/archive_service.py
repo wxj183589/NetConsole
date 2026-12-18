@@ -767,28 +767,46 @@ class GroundUnattendedArchiveService:
                     raise OSError(f"archive member checksum mismatch: {name}")
 
     def _contains_foreign_registered_raw(self, active_dir: Path, run_id: str) -> bool:
+        return bool(self._retained_raw_owners(active_dir, run_id, foreign=True, limit=1))
+
+    def has_owned_active_raw(self, run_id: str, run_date: str) -> bool:
+        active_dir = self.paths.ground_unattended_active_dir(self.site_id, run_date)
+        return bool(self._retained_raw_owners(active_dir, run_id, foreign=False, limit=1))
+
+    def _retained_raw_owners(
+        self, active_dir: Path, run_id: str, *, foreign: bool, limit: int,
+    ) -> set[str]:
         if not active_dir.is_dir():
-            return False
+            return set()
         root = self.repository.db_path.parent.resolve()
         relative = active_dir.resolve().relative_to(root).as_posix()
-        for member in self.repository.foreign_run_raw_paths_under(run_id, relative):
-            member_path = Path(member)
-            if member_path.is_absolute() or ".." in member_path.parts:
-                return True
-            current = root / relative
-            for part in member_path.relative_to(relative).parts:
-                current /= part
-                try:
-                    info = current.lstat()
-                except FileNotFoundError:
+        found: set[str] = set()
+        for owner, member in sorted(self.repository.registered_run_raw_paths_under(run_id, relative, foreign=foreign)):
+            if owner in found:
+                continue
+            if self._possible_raw_member(root, relative, member):
+                found.add(owner)
+                if len(found) >= limit:
                     break
-                except OSError:
-                    return True
-                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
-                    return True
-            else:
+        return found
+
+    @staticmethod
+    def _possible_raw_member(root: Path, relative: str, member: str) -> bool:
+        member_path = Path(member)
+        if member_path.is_absolute() or ".." in member_path.parts:
+            return True
+        current = root / relative
+        for part in member_path.relative_to(relative).parts:
+            current /= part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                return False
+            except OSError:
                 return True
-        return False
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+                return True
+        return True
 
     def _safe_remove_active_dir(self, active_dir: Path, run_id: str) -> None:
         root = self.paths.ground_unattended_active_root(self.site_id).resolve()
