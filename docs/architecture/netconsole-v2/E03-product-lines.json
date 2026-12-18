@@ -1,0 +1,68 @@
+{
+  "baseline": {
+    "by_extension": {
+      ".css": {
+        "files": 6,
+        "lines": 619
+      },
+      ".go": {
+        "files": 1,
+        "lines": 186
+      },
+      ".html": {
+        "files": 1,
+        "lines": 15
+      },
+      ".py": {
+        "files": 763,
+        "lines": 359398
+      },
+      ".ts": {
+        "files": 260,
+        "lines": 51239
+      },
+      ".vue": {
+        "files": 181,
+        "lines": 64253
+      }
+    },
+    "commit": "997037d270301037cef49354e115b9f97dfe5dd4",
+    "files": 1212,
+    "lines": 475710
+  },
+  "current": {
+    "by_extension": {
+      ".css": {
+        "files": 6,
+        "lines": 619
+      },
+      ".go": {
+        "files": 1,
+        "lines": 186
+      },
+      ".html": {
+        "files": 1,
+        "lines": 15
+      },
+      ".py": {
+        "files": 803,
+        "lines": 370247
+      },
+      ".ts": {
+        "files": 260,
+        "lines": 51362
+      },
+      ".vue": {
+        "files": 186,
+        "lines": 64880
+      }
+    },
+    "commit": "792f37ffb92a2f6a6145518dcc404dbacae6125d",
+    "files": 1257,
+    "lines": 487309
+  },
+  "lines_above_target": 249454,
+  "metric": "netconsole-product-physical-lines-v1",
+  "net_added_lines": 11599,
+  "target_at_most": 237855
+}
