@@ -708,7 +708,11 @@ class SiteRegistryRepository:
 
     def list(self, *, legacy_roots: set[Path] | None = None) -> list[SiteRecord]:
         registry_exists = self.path.exists() or self.path.is_symlink()
-        raw = self._load()
+        return self._records_from_registry(self._load(), registry_exists, legacy_roots)
+
+    def _records_from_registry(
+        self, raw: dict[str, object], registry_exists: bool, legacy_roots: set[Path] | None
+    ) -> list[SiteRecord]:
         records: dict[str, SiteRecord] = {}
         manager = SiteManager(self.paths)
         for item in raw.get("sites", []):
@@ -808,6 +812,22 @@ class SiteRegistryRepository:
 
         return self.list()
 
+    def refresh_with_revision(self) -> tuple[list[SiteRecord], str]:
+        """Read existing registry records and revision from the same bytes; never cache."""
+        if self.path.exists() or self.path.is_symlink():
+            try:
+                payload = self.path.read_bytes()
+            except OSError:
+                payload = b"{}"
+            try:
+                raw = json.loads(payload.decode("utf-8"))
+            except json.JSONDecodeError:
+                raw = {}
+            sites = self._records_from_registry(raw if isinstance(raw, dict) else {}, True, None)
+            return sites, hashlib.sha256(payload).hexdigest()
+        # Compatibility discovery may publish the first registry; hash *after* discovery.
+        return self.refresh(), self._current_content_revision()
+
     def persisted_records(self) -> list[SiteRecord]:
         """严格读取已持久化的 Registry，不发现或写入历史目录。
 
@@ -871,6 +891,9 @@ class SiteRegistryRepository:
         """返回当前 Registry 内容版本，供 API/Renderer 判断缓存是否过期。"""
 
         self.refresh()
+        return self._current_content_revision()
+
+    def _current_content_revision(self) -> str:
         try:
             payload = self.path.read_bytes()
         except OSError:
@@ -1339,14 +1362,14 @@ class SiteApplicationService:
 
         active = self.active_site_id()
         read_only = _ephemeral_read_only_site_switch_enabled()
-        sites = self.registry.persisted_records() if read_only else self.registry.refresh()
+        if read_only:
+            sites = self.registry.persisted_records()
+            revision = self.registry.read_only_revision()
+        else:
+            sites, revision = self.registry.refresh_with_revision()
         return {
             "active_site_id": active,
-            "registry_revision": (
-                self.registry.read_only_revision()
-                if read_only
-                else self.registry.revision()
-            ),
+            "registry_revision": revision,
             "sites": [
                 {
                     "site_id": item.site_id,
