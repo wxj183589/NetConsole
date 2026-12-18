@@ -6,7 +6,7 @@ Execution scope: local repository and GitHub refs only. No product source, produ
 
 - Main SHA: 4d2b03bef19eaa476711da0f7b3634a4dbea523f (unchanged from pre-audit snapshot)
 - nc-v2: 6ce6b09b2330d43087ef57f62ac03f26a7661614, upstream github/nc-v2
-- Remote branches: 30 remaining; pre-audit snapshot 120
+- Remote branches: 31 remaining; pre-audit snapshot 120
 - Local branches: 2
 - Remote tags: 10 remaining; pre-audit snapshot 76
 - Local tags: 10
@@ -45,6 +45,7 @@ Execution scope: local repository and GitHub refs only. No product source, produ
 - codex-A/v1.5.16-runtime-audit-20261120 at 80be13b6e572aa2dce79784d0071f15e6db052bb: KEEP_UNVERIFIED; PR=0; Worktree=False; 
 - main at 4d2b03bef19eaa476711da0f7b3634a4dbea523f: KEEP_MAIN; PR=0; Worktree=True; 
 - nc-v2 at 6ce6b09b2330d43087ef57f62ac03f26a7661614: KEEP_V2; PR=0; Worktree=False; 
+- archive/netconsole-v2-documents at 51f673da7e686990bc5716ee236475312908897a: ARCHIVE; created after cleanup to hold reviewable V2 documents and governance matrices.
 
 Open PR heads rechecked immediately before branch deletion:
 
