@@ -1,4 +1,4 @@
-"""Explicit isolated Static authority for the display name of one existing GET."""
+"""Isolated V2 Static authority for one field of the existing device overview."""
 
 from __future__ import annotations
 
