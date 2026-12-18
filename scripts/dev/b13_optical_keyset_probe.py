@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from __future__ import annotations
-
 import argparse
 import hashlib
 import json
@@ -45,8 +43,24 @@ UPPER = "2026-12-13T00:00:00Z"
 PAGE = 50
 
 
+def _require_directory(directory: Path) -> Path:
+    if runtime_mode() != RuntimeMode.TEST or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0":
+        raise ValueError("explicit TEST and production-write denial required")
+    base = safe_path(repository_workspace_root(Path(__file__).resolve().parents[2])
+                     / "test-data" / "NetConsole" / "_runs" / "v2-b13-optical-synthetic")
+    scoped = safe_path(directory)
+    if (not directory.is_absolute() or scoped != directory or scoped.parent != base
+            or not scoped.name.startswith("optical-") or not scoped.is_dir()
+            or os.environ.get("NETCONSOLE_DATA_ROOT") != str(scoped)):
+        raise ValueError("requires the probe's exclusive generated TEST directory")
+    return scoped
+
+
 def fixture(path: Path, count: int) -> int:
     """Write only to the new, test-owned fixture. Return independent scoped valid count."""
+    directory = _require_directory(path.parents[3])
+    if path != directory / "legacy" / SITE / "db" / "TEST-optical.sqlite":
+        raise ValueError("optical fixture path mismatch")
     path.parent.mkdir(parents=True, exist_ok=False)
     ddl = OPTICAL_BOUNDED_SCHEMA.split("CREATE TABLE IF NOT EXISTS optical_history (", 1)[1]
     ddl = "CREATE TABLE IF NOT EXISTS optical_history (" + ddl.split(
@@ -177,6 +191,7 @@ def summary(walls: list[float], cpus: list[float]) -> dict:
 
 
 def bench(directory: Path, rows: int, samples: int) -> dict:
+    directory = _require_directory(directory)
     from netconsole.repositories.ac_repository import AcRepository
 
     original = directory / "legacy" / SITE / "db" / "TEST-optical.sqlite"
@@ -281,8 +296,9 @@ def main() -> None:
     parser.add_argument("--rows", type=int, choices=(1000, 10000, 100000), default=100000)
     parser.add_argument("--samples", type=int, choices=(2, 100), default=100)
     args = parser.parse_args()
-    if runtime_mode() != RuntimeMode.TEST or sys.flags.optimize:
-        parser.error("requires explicit NETCONSOLE_RUNTIME_MODE=test and Python assertions")
+    if (runtime_mode() != RuntimeMode.TEST or sys.flags.optimize
+            or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"):
+        parser.error("requires explicit TEST mode, production-write denial and Python assertions")
     root = repository_workspace_root(Path(__file__).resolve().parents[2])
     base = safe_path(root / "test-data" / "NetConsole" / "_runs" / "v2-b13-optical-synthetic")
     if os.environ.get("NETCONSOLE_DATA_ROOT"):

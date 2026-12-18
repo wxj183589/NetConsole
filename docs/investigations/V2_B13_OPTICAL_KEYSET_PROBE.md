@@ -14,7 +14,7 @@
 安装现有项目测试依赖后，在 checkout 根用 Python 3.13 执行（POSIX 示例）：
 
 ```sh
-env -u NETCONSOLE_DATA_ROOT NETCONSOLE_RUNTIME_MODE=test PYTHONPATH=src \
+env -u NETCONSOLE_DATA_ROOT NETCONSOLE_RUNTIME_MODE=test NETCONSOLE_ALLOW_PRODUCTION_WRITE=0 PYTHONPATH=src \
   python -m scripts.dev.b13_optical_keyset_probe --rows 100000 --samples 100
 ```
 
