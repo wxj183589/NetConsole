@@ -10,11 +10,23 @@ from uuid import UUID
 
 import pytest
 
-from netconsole.core.v2_identity_contract import DeviceKey, LocalDeviceBinding
-from netconsole.repositories.v2_shadow import Shadow
+from netconsole.core.v2_identity_contract import (
+    CaptureFormat,
+    DeviceKey,
+    LocalDeviceBinding,
+    ObservationEnvelope,
+    ObservationKey,
+    RawObject,
+    StreamKey,
+    TargetRole,
+    immutable_metadata_digest,
+)
+from netconsole.repositories.v2_shadow import LegacyCatalogReceipt, Shadow
 from netconsole.repositories.v2_shadow_foundation import FoundationExchange
 from netconsole.storage.v2_shadow_switch import (
+    FOUNDATION_LEGACY_PROFILE,
     FOUNDATION_STATIC_PROFILE,
+    LEGACY_HISTORY_PROFILE,
     GenerationPin,
     Pointer,
     ShadowSwitch,
@@ -46,11 +58,18 @@ def switch(tmp_path, monkeypatch):
     return ShadowSwitch(root, uid(1), dig((root / "legacy.sqlite").read_bytes()))
 
 
-def _candidate(switch, gen, fail=False, *, profile=None, foundation=False):
+def _candidate(
+    switch, gen, fail=False, *, profile=None, foundation=False, legacy_state=None
+):
     generation = uid(gen)
     directory = switch.root / generation
     directory.mkdir(mode=0o700)
-    db = Shadow(directory / "v2-shadow", switch.site, foundation=foundation)
+    db = Shadow(
+        directory / "v2-shadow",
+        switch.site,
+        foundation=foundation,
+        legacy_history=legacy_state is not None,
+    )
     db.create()
     db.register_binding(
         LocalDeviceBinding(
@@ -64,6 +83,12 @@ def _candidate(switch, gen, fail=False, *, profile=None, foundation=False):
             expected=None,
             fields=(("fixture.name", "local-test"),),
         )
+    if legacy_state is not None:
+        receipt, records = _catalog_sample(switch, gen)
+        db.prepare_legacy_ingress(receipt)
+        db.stage_legacy_records(receipt, records)
+        if legacy_state == "complete":
+            db.complete_legacy_ingress(receipt, records)
     schema = 2 if profile is not None else 1
     profile_fields = (
         {"schema": schema, "profile": profile} if profile is not None else {}
@@ -98,6 +123,30 @@ def _candidate(switch, gen, fail=False, *, profile=None, foundation=False):
         content,
         profile,
     )
+
+
+def _catalog_sample(switch, gen):
+    stream = StreamKey(switch.site, uid(gen + 100), uid(3), uid(4))
+    payload = b'{"synthetic":true}\n'
+    decoded_sha = dig(payload)
+    raw = RawObject.from_bytes(switch.site, payload)
+    receipt = LegacyCatalogReceipt(
+        stream, decoded_sha, len(payload), 1, dig(b"prepared fixture")
+    )
+    metadata = {
+        "legacy_ordinal": 1,
+        "legacy_segment_decoded_sha256": decoded_sha,
+        "legacy_segment_record_count": 1,
+    }
+    envelope = ObservationEnvelope(
+        ObservationKey(stream, 1),
+        raw,
+        CaptureFormat.HISTORICAL_JSON,
+        "legacy.quickping",
+        TargetRole.PRIMARY,
+        immutable_metadata_digest(metadata),
+    )
+    return receipt, ((envelope, 0, metadata),)
 
 
 def test_failed_stage_never_publishes(switch):
@@ -297,3 +346,76 @@ def test_reject_approved_byte_digest_for_wrong_schema_or_report(switch):
         switch.publish(Pointer(), replace(valid_v2, parity_sha256=dig(bad_report)))
     assert switch.status() == Pointer()
     assert not tuple(switch.root.glob("*.json"))
+
+
+@pytest.mark.parametrize(
+    "profile,foundation",
+    [(LEGACY_HISTORY_PROFILE, False), (FOUNDATION_LEGACY_PROFILE, True)],
+)
+def test_legacy_receipt_must_be_complete_even_with_exact_pins(
+    switch, profile, foundation
+):
+    old = _candidate(switch, 5)
+    first = switch.publish(Pointer(), old)
+    pending = _candidate(
+        switch, 6, profile=profile, foundation=foundation, legacy_state="incomplete"
+    )
+    with pytest.raises(ValueError, match="incomplete legacy History catalog receipt"):
+        switch.publish(first, pending)
+    assert not (switch.root / f"{pending.generation}.json").exists()
+    assert switch.status() == first and switch.select(old).generation == old.generation
+    accepted = _candidate(
+        switch, 7, profile=profile, foundation=foundation, legacy_state="complete"
+    )
+    second = switch.publish(first, accepted)
+    picked = switch.select(accepted, old)
+    assert picked.profile == profile and picked.generation == accepted.generation
+    shadow = Shadow(
+        picked.path, switch.site, foundation=foundation, legacy_history=True
+    )
+    _, records = _catalog_sample(switch, 7)
+    observation, _, metadata = records[0]
+    assert shadow.locate_legacy(observation.key) == (0, metadata)
+    assert shadow.locate(observation.key)[0] == observation.raw.sha256
+    if foundation:
+        assert (
+            FoundationExchange(shadow).current(DeviceKey(switch.site, uid(7)))
+            is not None
+        )
+    with pytest.raises(ValueError, match="active external pin"):
+        switch.select(replace(accepted, schema=1, profile=None), old)
+    switch.rollback(second, old)
+    assert switch.select(old).profile is None
+
+
+def test_wrong_legacy_storage_profiles_and_sideways_downgrade_refused(switch):
+    for candidate in (
+        _candidate(switch, 6, profile=LEGACY_HISTORY_PROFILE, foundation=True),
+        _candidate(
+            switch, 7, profile=FOUNDATION_LEGACY_PROFILE, legacy_state="complete"
+        ),
+        _candidate(
+            switch,
+            8,
+            profile=FOUNDATION_STATIC_PROFILE,
+            foundation=True,
+            legacy_state="complete",
+        ),
+    ):
+        with pytest.raises(ValueError, match="shadow domain/site/schema mismatch"):
+            switch.publish(Pointer(), candidate)
+    old = _candidate(switch, 9, profile=FOUNDATION_STATIC_PROFILE, foundation=True)
+    first = switch.publish(Pointer(), old)
+    sideways = _candidate(
+        switch, 10, profile=LEGACY_HISTORY_PROFILE, legacy_state="complete"
+    )
+    with pytest.raises(ValueError, match="downgrade"):
+        switch.publish(first, sideways)
+    combined = _candidate(
+        switch,
+        11,
+        profile=FOUNDATION_LEGACY_PROFILE,
+        foundation=True,
+        legacy_state="complete",
+    )
+    assert switch.publish(first, combined).previous == first.current

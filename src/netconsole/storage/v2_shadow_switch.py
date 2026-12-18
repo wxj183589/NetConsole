@@ -13,7 +13,7 @@ from netconsole.core.runtime_environment import repository_workspace_root, runti
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_identity_contract import _hash, _num, _uuid
-from netconsole.repositories.v2_shadow import Shadow, _FOUNDATION_STATIC_VERSION
+from netconsole.repositories.v2_shadow import Domain, Shadow
 from netconsole.storage.v2_batch_journal import (
     _decode_unique,
     _open_directory,
@@ -29,7 +29,16 @@ _DB_LIMIT = 2 * 1024**3
 _POINTER = "reader.json"
 _LEGACY = "legacy.sqlite"
 _V1_GENERATION_SCHEMA = 1
+_V2_GENERATION_SCHEMA = 2
 FOUNDATION_STATIC_PROFILE = "foundation-static-v2"
+LEGACY_HISTORY_PROFILE = "legacy-history-v2"
+FOUNDATION_LEGACY_PROFILE = "foundation-static-v2-legacy-history-v2"
+_PROFILES = {
+    None: frozenset(),
+    FOUNDATION_STATIC_PROFILE: frozenset({Domain.STATIC}),
+    LEGACY_HISTORY_PROFILE: frozenset({Domain.HISTORY}),
+    FOUNDATION_LEGACY_PROFILE: frozenset({Domain.STATIC, Domain.HISTORY}),
+}
 _REPORT_FIELDS = {
     "version",
     "site",
@@ -95,9 +104,9 @@ class GenerationPin:
         if type(self.schema) is not int or not (
             (self.schema == _V1_GENERATION_SCHEMA and self.profile is None)
             or (
-                self.schema == _FOUNDATION_STATIC_VERSION
+                self.schema == _V2_GENERATION_SCHEMA
                 and type(self.profile) is str
-                and self.profile == FOUNDATION_STATIC_PROFILE
+                and self.profile in _PROFILES
             )
         ):
             raise ValueError("unsupported or missing migration schema profile")
@@ -105,6 +114,10 @@ class GenerationPin:
             raise ValueError("four externally pinned database digests required")
         for digest in (self.legacy_sha256, self.parity_sha256, *self.content_sha256):
             _hash(digest)
+
+    @property
+    def upgraded_domains(self) -> frozenset[Domain]:
+        return _PROFILES[self.profile]
 
     def manifest(self) -> bytes:
         fields = asdict(self)
@@ -336,7 +349,8 @@ class ShadowSwitch:
                 shadow = Shadow(
                     directory,
                     self.site,
-                    foundation=pin.profile == FOUNDATION_STATIC_PROFILE,
+                    foundation=Domain.STATIC in pin.upgraded_domains,
+                    legacy_history=Domain.HISTORY in pin.upgraded_domains,
                 )
                 names = shadow.registered_files()
 
@@ -380,7 +394,8 @@ class ShadowSwitch:
                 raise ValueError("use rollback to switch to the preceding generation")
             if (
                 old.current is not None
-                and candidate.schema < self._registered_pin(fd, old.current).schema
+                and not self._registered_pin(fd, old.current).upgraded_domains
+                <= candidate.upgraded_domains
             ):
                 raise ValueError(
                     "schema downgrade requires an explicit verified rollback"

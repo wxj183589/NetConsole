@@ -290,6 +290,11 @@ class Shadow:
                     is not None
                 ):
                     raise ValueError("shadow foreign-key conflict")
+                if self.legacy_history and domain is Domain.HISTORY:
+                    if connection.execute(
+                        "SELECT 1 FROM legacy_segment WHERE complete IS NOT 1 LIMIT 1"
+                    ).fetchone() is not None:
+                        raise ValueError("incomplete legacy History catalog receipt")
         return tuple(_FILES.values())
 
     def register_binding(self, binding: LocalDeviceBinding):
