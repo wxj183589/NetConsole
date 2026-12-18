@@ -88,13 +88,17 @@ class FitApDirectCapture:
         target = next((item for item in self.targets if item.product_row() == row), None)
         if target is None:
             raise ValueError("AP is outside the explicitly authorized fixture")
-        source = uuid5(UUID(self.controller.site_id), json.dumps(
-            ["netconsole.fit_ap.direct_cli.v1", self.controller.device_id, target.device.device_id],
-            ensure_ascii=True, separators=(",", ":"),
-        ))
         return FitApDirectSession(
-            self, target, StreamKey(self.controller.site_id, str(source), run, str(uuid4())),
+            self, target, StreamKey(self.controller.site_id, fit_ap_direct_source(self.controller, target.device),
+                                    run, str(uuid4())),
         )
+
+
+def fit_ap_direct_source(controller: DeviceKey, ap: DeviceKey) -> str:
+    return str(uuid5(UUID(controller.site_id), json.dumps(
+        ["netconsole.fit_ap.direct_cli.v1", controller.device_id, ap.device_id],
+        ensure_ascii=True, separators=(",", ":"),
+    )))
 
 
 class FitApDirectSession:

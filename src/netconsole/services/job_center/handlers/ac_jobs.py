@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from netconsole.core.database import Database
+from netconsole.models.device import Device
 from netconsole.repositories.ac_repository import AcRepository
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_repository import DeviceRepository
@@ -15,6 +16,7 @@ from netconsole.services.ac.ac_models import (
     AcOpticalRefreshRequest,
     AcResourceRefreshRequest,
 )
+from netconsole.services.ac.fit_ap_direct_handoff import TASK_TYPE as FIT_AP_NATIVE_TASK_TYPE, FitApNativeHandoff
 from netconsole.services.ac.fit_ap_optical_concurrency import DEFAULT_FIT_AP_OPTICAL_CONCURRENCY
 from netconsole.services.ac.ac_optical_identity_adapter import AcOpticalIdentityAdapter
 from netconsole.services.ac.ac_identity_models import AcOpticalIdentityShadowReport
@@ -26,6 +28,7 @@ from netconsole.services.job_center.handlers import legacy_tasks
 from netconsole.services.job_center.handlers.common import legacy_handler
 from netconsole.services.job_center.job_context import BackgroundTaskCancelled, JobContext
 from netconsole.services.fit_ap_import_export import FitApImportExportService
+from netconsole.services.h3c_ac_collect_service import collect_h3c_fit_ap_optical
 from netconsole.services.ac.mesh_link_refresh_service import run_ac_mesh_link_refresh
 from netconsole.services.ac.mesh_link_resident_polling_service import (
     run_ac_mesh_link_resident_poll,
@@ -366,8 +369,12 @@ def ac_fit_ap_verbose_selected_refresh(context: JobContext) -> dict[str, object]
     return _ac_fit_ap_verbose_refresh(context, selected=True)
 
 
-def ac_fit_ap_optical_refresh(context: JobContext) -> dict[str, object]:
+def ac_fit_ap_optical_refresh(
+    context: JobContext, *, v2_handoff: FitApNativeHandoff | None = None,
+) -> dict[str, object]:
     context.check_cancelled()
+    if v2_handoff is not None:
+        return _run_fit_ap_direct_handoff(context, v2_handoff)
     params = dict(context.params)
     site_name = str(params.get("site_name") or "demo")
     database_path = Path(str(params.get("db_path") or context.paths.site_db_path(site_name)))
@@ -449,6 +456,61 @@ def ac_fit_ap_optical_refresh(context: JobContext) -> dict[str, object]:
         fit_ap_rows=result.snapshot.resources,
         include_items=False,
     )
+
+
+def _run_fit_ap_direct_handoff(context: JobContext, handoff: FitApNativeHandoff) -> dict[str, object]:
+    """Internal TEST attachment of this registered worker; never from job JSON."""
+    params = context.params
+    if (type(handoff) is not FitApNativeHandoff or context.task_type != FIT_AP_NATIVE_TASK_TYPE
+            or params.get("mode") != "collect" or params.get("refresh_scope", "all") != "all"
+            or params.get("source", "auto") not in ("auto", "cli")
+            or any(key in params for key in ("db_path", "target_ap_uuids", "target_ap_macs", "target_ap_names",
+                                              "ap_uuid", "ap_id", "ap_mac", "ap_name"))):
+        raise ValueError("private FIT-AP TEST handoff requires the pinned collect task and no database/target overrides")
+    cancelled = context.should_cancel or (lambda: False)
+    site_name = str(params.get("site_name") or "")
+    controller_id = str(params.get("device_uuid") or params.get("ac_uuid") or "")
+    capture = handoff.start(
+        task_id=context.job_id, site_alias=site_name, controller_id=controller_id,
+        active_root=context.paths.data_root, cancelled=cancelled,
+    )
+    try:
+        requested = int(params.get("concurrency") or params.get("max_workers") or DEFAULT_FIT_AP_OPTICAL_CONCURRENCY)
+        result = collect_h3c_fit_ap_optical(
+            Device(name="FIT-AP TEST controller", device_uuid=controller_id), site_name, persist=False,
+            v2_direct_capture=capture, requested_concurrency=requested, should_cancel=cancelled,
+            progress=lambda message: context.progress("ac_fit_ap_optical_collect", 0, 0, message),
+            item_progress=lambda event: context.structured_progress(
+                "ac_fit_ap_optical_collect", _integer(event.get("completed")), _integer(event.get("total")),
+                "FIT-AP TEST command worker", **{
+                    key: event[key] for key in ("ap_uuid", "status", "collect_run_uuid") if key in event
+                },
+            ),
+        )
+        if result.status == "cancelled" or cancelled():
+            raise BackgroundTaskCancelled("FIT-AP TEST task cancelled; confirmed Raw retained")
+        if not result.success:
+            raise RuntimeError(result.error_message or "FIT-AP TEST product task failed")
+        try:
+            ready = handoff._confirm_product_result(
+                run_id=result.collect_run_uuid, status=result.status, rows=result.optical_rows, cancelled=cancelled,
+            )
+        except InterruptedError as exc:
+            raise BackgroundTaskCancelled(str(exc)) from exc
+        return {
+            "task_id": context.job_id,
+            "ac_uuid": result.ac_device_uuid,
+            "collect_run_uuid": result.collect_run_uuid,
+            "status": result.status,
+            "failed_aps": result.failed_aps,
+            "optical_rows_updated": result.optical_rows_updated,
+            "v2_handoff_ready_ap_uuids": ready,
+            "v2_responses_by_ap": {
+                str(row["ap_uuid"]): int(row.get("v2_responses_persisted") or 0) for row in result.optical_rows
+            },
+        }
+    finally:
+        handoff._close_product_task()
 
 
 def _append_optical_identity_shadow(
