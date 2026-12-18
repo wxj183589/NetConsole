@@ -1,0 +1,855 @@
+{
+  "base_sha": "0838c90c615b304a208583639031bae22731e059",
+  "policy": "same SQL, cache contract and exact ordinal sampling. Long range formats only retained numeric point seeds. Small direct range stays on direct materialization.",
+  "measurement_scope": "Full Ping DTO dictionaries built, not compact seeds/RSS. Observational ABBA, no tail latency claims. SHA over entire JSON value plus status.",
+  "old": {
+    "input_sha256": [
+      "d1d4197a5d79a48215523dc5456e52cd8f280bbe5253f654634b8539c1bed3d8",
+      "3696926e14277ed0a528dc3e17a0a25222d18efc63d6eda40808eeddde2faa93"
+    ],
+    "receipts": {
+      "alternate_clock": {
+        "body_bytes": 5531,
+        "counts": {
+          "full_ping_loss_dicts": 4,
+          "full_ping_rtt_dicts": 12,
+          "ping_projection_cpu_ns": 907333,
+          "ping_projection_wall_ns": 906279,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 3.839,
+        "http_wall_ms": 3.867,
+        "returned_points": 16,
+        "sha256": "8178a3d7d83dd02f4ed00c913a673740948084cb1e318d0b97a340f2eae18586"
+      },
+      "append": {
+        "body_bytes": 117149,
+        "counts": {
+          "full_ping_loss_dicts": 4323,
+          "full_ping_rtt_dicts": 12969,
+          "ping_projection_cpu_ns": 88940274,
+          "ping_projection_wall_ns": 88937112,
+          "sql_selects": 9
+        },
+        "http_cpu_ms": 99.713,
+        "http_wall_ms": 99.724,
+        "returned_points": 346,
+        "sha256": "7ff422b4ce8e6ee6a05a50ee9f9996f06b3b1f2ea883802df5db5ff4dd54bc9b"
+      },
+      "backup_clipped": {
+        "body_bytes": 1129,
+        "counts": {
+          "full_ping_loss_dicts": 1,
+          "full_ping_rtt_dicts": 1,
+          "ping_projection_cpu_ns": 1031538,
+          "ping_projection_wall_ns": 1030675,
+          "sql_selects": 1
+        },
+        "http_cpu_ms": 3.687,
+        "http_wall_ms": 3.706,
+        "returned_points": 2,
+        "sha256": "1854dc23f83b3d2bd9dbd860c42014fbcfbcab60e4eddb5b7225442be4858684"
+      },
+      "backup_unmeasured_avg": {
+        "body_bytes": 1458,
+        "counts": {
+          "full_ping_loss_dicts": 1,
+          "full_ping_rtt_dicts": 2,
+          "ping_projection_cpu_ns": 906192,
+          "ping_projection_wall_ns": 905588,
+          "sql_selects": 1
+        },
+        "http_cpu_ms": 3.687,
+        "http_wall_ms": 3.735,
+        "returned_points": 3,
+        "sha256": "25b400701a85448f747fed19aced1fbf451a73b638526ecf047a7ca53d36742a"
+      },
+      "day2": {
+        "body_bytes": 123432,
+        "counts": {
+          "full_mesh_state_dicts": 206,
+          "full_mr_online_dicts": 289,
+          "full_ping_loss_dicts": 1442,
+          "full_ping_rtt_dicts": 4326,
+          "ping_projection_cpu_ns": 24142641,
+          "ping_projection_wall_ns": 24715149,
+          "sql_selects": 4
+        },
+        "http_cpu_ms": 38.796,
+        "http_wall_ms": 39.396,
+        "returned_points": 328,
+        "sha256": "656add1c22aa3442fa08fb385d75ead9e00540463c95b42345632799a11f89ac"
+      },
+      "day3": {
+        "body_bytes": 123771,
+        "counts": {
+          "full_mesh_state_dicts": 206,
+          "full_mr_online_dicts": 289,
+          "full_ping_loss_dicts": 1441,
+          "full_ping_rtt_dicts": 4323,
+          "ping_projection_cpu_ns": 19928947,
+          "ping_projection_wall_ns": 19927481,
+          "sql_selects": 4
+        },
+        "http_cpu_ms": 35.428,
+        "http_wall_ms": 34.148,
+        "returned_points": 329,
+        "sha256": "d25c3fe829a7a897e6fbab7cbfa91e56e2a9c1a3592d670619720cd7ab3734ef"
+      },
+      "error": {
+        "body_bytes": 106,
+        "counts": {},
+        "http_cpu_ms": 2.604,
+        "http_wall_ms": 2.546,
+        "returned_points": 0,
+        "sha256": "7797a01e72a474e19e8572340e00b571ad9b2e78a0b9ad0924d6b6f91e57744f"
+      },
+      "first24": {
+        "body_bytes": 122869,
+        "counts": {
+          "full_mesh_state_dicts": 206,
+          "full_mr_online_dicts": 289,
+          "full_ping_loss_dicts": 1442,
+          "full_ping_rtt_dicts": 4326,
+          "ping_projection_cpu_ns": 29035576,
+          "ping_projection_wall_ns": 29033777,
+          "sql_selects": 13
+        },
+        "http_cpu_ms": 572.11,
+        "http_wall_ms": 570.088,
+        "returned_points": 327,
+        "sha256": "3dd69e30a7e7ea9b771a4e422951dbe78f11f3cd1d8d4c7d373a4c7c42dcc1eb"
+      },
+      "five_min": {
+        "body_bytes": 1914,
+        "counts": {
+          "full_ping_loss_dicts": 1,
+          "full_ping_rtt_dicts": 3,
+          "ping_projection_cpu_ns": 453456,
+          "ping_projection_wall_ns": 452724,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 3.294,
+        "http_wall_ms": 3.388,
+        "returned_points": 4,
+        "sha256": "f9e292b773499385a395d9a97e466a2310a804d3b7377c771dbafbabdc418273"
+      },
+      "large72_0": {
+        "body_bytes": 210799,
+        "counts": {
+          "full_mesh_state_dicts": 400,
+          "full_mr_online_dicts": 400,
+          "full_ping_loss_dicts": 4322,
+          "full_ping_rtt_dicts": 12966,
+          "ping_projection_cpu_ns": 73792406,
+          "ping_projection_wall_ns": 73787296,
+          "sql_selects": 4
+        },
+        "http_cpu_ms": 90.237,
+        "http_wall_ms": 90.236,
+        "returned_points": 330,
+        "sha256": "c4fc263cda51d37de3432ef461a7538bfa4150a0f59f569cf42f65c843f0a4e0"
+      },
+      "large72_1": {
+        "body_bytes": 210799,
+        "counts": {
+          "full_mesh_state_dicts": 400,
+          "full_mr_online_dicts": 400,
+          "full_ping_loss_dicts": 4322,
+          "full_ping_rtt_dicts": 12966,
+          "ping_projection_cpu_ns": 54689170,
+          "ping_projection_wall_ns": 54695648,
+          "sql_selects": 4
+        },
+        "http_cpu_ms": 69.503,
+        "http_wall_ms": 69.487,
+        "returned_points": 330,
+        "sha256": "c4fc263cda51d37de3432ef461a7538bfa4150a0f59f569cf42f65c843f0a4e0"
+      },
+      "large72_2": {
+        "body_bytes": 210799,
+        "counts": {
+          "full_mesh_state_dicts": 400,
+          "full_mr_online_dicts": 400,
+          "full_ping_loss_dicts": 4322,
+          "full_ping_rtt_dicts": 12966,
+          "ping_projection_cpu_ns": 385112871,
+          "ping_projection_wall_ns": 383607061,
+          "sql_selects": 4
+        },
+        "http_cpu_ms": 402.199,
+        "http_wall_ms": 400.167,
+        "returned_points": 330,
+        "sha256": "c4fc263cda51d37de3432ef461a7538bfa4150a0f59f569cf42f65c843f0a4e0"
+      },
+      "loss_only_min_budget": {
+        "body_bytes": 57825,
+        "counts": {
+          "full_ping_loss_dicts": 4322,
+          "ping_projection_cpu_ns": 21132292,
+          "ping_projection_wall_ns": 21129902,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 28.305,
+        "http_wall_ms": 28.32,
+        "returned_points": 76,
+        "sha256": "a04618daec41925aa926734d6e0322491d9ea885ba61a8c281706765f64cea2c"
+      },
+      "no_data": {
+        "body_bytes": 446,
+        "counts": {
+          "ping_projection_cpu_ns": 1061703,
+          "ping_projection_wall_ns": 1060429,
+          "sql_selects": 1
+        },
+        "http_cpu_ms": 3.591,
+        "http_wall_ms": 3.613,
+        "returned_points": 0,
+        "sha256": "42c2196ea70edc525ec03ef8e610bc674595da830316e302d2567998689f5557"
+      },
+      "one_hour": {
+        "body_bytes": 1914,
+        "counts": {
+          "full_ping_loss_dicts": 1,
+          "full_ping_rtt_dicts": 3,
+          "ping_projection_cpu_ns": 397352,
+          "ping_projection_wall_ns": 396720,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 3.259,
+        "http_wall_ms": 3.279,
+        "returned_points": 4,
+        "sha256": "a2542e042b898fc3ea91162bb87fb243fdb2f76161875f64f33954d3d8057ecd"
+      },
+      "primary_clipped": {
+        "body_bytes": 1804,
+        "counts": {
+          "full_ping_loss_dicts": 2,
+          "full_ping_rtt_dicts": 2,
+          "ping_projection_cpu_ns": 1062074,
+          "ping_projection_wall_ns": 1061521,
+          "sql_selects": 1
+        },
+        "http_cpu_ms": 4.556,
+        "http_wall_ms": 4.61,
+        "returned_points": 4,
+        "sha256": "c5e9ce855d4d53ebb9fed57f497032fefe3a242dd4eb6fa0f6f63ec0c2ae06dd"
+      },
+      "raw": {
+        "body_bytes": 1915,
+        "counts": {
+          "full_ping_loss_dicts": 1,
+          "full_ping_rtt_dicts": 3,
+          "ping_projection_cpu_ns": 438364,
+          "ping_projection_wall_ns": 437632,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 3.858,
+        "http_wall_ms": 3.909,
+        "returned_points": 4,
+        "sha256": "7179392ba2cb9498c5398a1b5fe4c05a68946399a63a3cc35bb6aa4259ebfcc1"
+      },
+      "rtt_only_full_budget": {
+        "body_bytes": 1251105,
+        "counts": {
+          "full_ping_rtt_dicts": 4326,
+          "ping_projection_cpu_ns": 14522385,
+          "ping_projection_wall_ns": 14521552,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 75.686,
+        "http_wall_ms": 75.707,
+        "returned_points": 4326,
+        "sha256": "a75a89e7e5e193db9f066b3eb33e1af5cbdd5f1958adcd19f62953bb3cca02a2"
+      },
+      "same24_hit": {
+        "body_bytes": 122868,
+        "counts": {},
+        "http_cpu_ms": 11.358,
+        "http_wall_ms": 11.401,
+        "returned_points": 327,
+        "sha256": "2a48b4e74ddc2582d66f8aa580c9727ca3c868c89ef8ad9a382e84664a8058f0"
+      },
+      "small_0": {
+        "body_bytes": 4136,
+        "counts": {
+          "full_ping_loss_dicts": 3,
+          "full_ping_rtt_dicts": 9,
+          "ping_projection_cpu_ns": 964529,
+          "ping_projection_wall_ns": 963825,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 6.264,
+        "http_wall_ms": 6.262,
+        "returned_points": 12,
+        "sha256": "21f1f74f618dcf7eff9dd7afba1b63fc0e6619c9682f4d579ad0a8b33d2b2c1e"
+      },
+      "small_1": {
+        "body_bytes": 4136,
+        "counts": {
+          "full_ping_loss_dicts": 3,
+          "full_ping_rtt_dicts": 9,
+          "ping_projection_cpu_ns": 963006,
+          "ping_projection_wall_ns": 962573,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 6.114,
+        "http_wall_ms": 6.108,
+        "returned_points": 12,
+        "sha256": "21f1f74f618dcf7eff9dd7afba1b63fc0e6619c9682f4d579ad0a8b33d2b2c1e"
+      },
+      "small_2": {
+        "body_bytes": 4136,
+        "counts": {
+          "full_ping_loss_dicts": 3,
+          "full_ping_rtt_dicts": 9,
+          "ping_projection_cpu_ns": 1095344,
+          "ping_projection_wall_ns": 1094580,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 6.336,
+        "http_wall_ms": 6.348,
+        "returned_points": 12,
+        "sha256": "21f1f74f618dcf7eff9dd7afba1b63fc0e6619c9682f4d579ad0a8b33d2b2c1e"
+      },
+      "wrong_site": {
+        "body_bytes": 75,
+        "counts": {},
+        "http_cpu_ms": 2.048,
+        "http_wall_ms": 2.069,
+        "returned_points": 0,
+        "sha256": "93343fb8f2b86772da2b913aa0bab4b1498d3c85cdd221bbe71aacd056dde93e"
+      }
+    }
+  },
+  "candidate": {
+    "input_sha256": [
+      "d1d4197a5d79a48215523dc5456e52cd8f280bbe5253f654634b8539c1bed3d8",
+      "3696926e14277ed0a528dc3e17a0a25222d18efc63d6eda40808eeddde2faa93"
+    ],
+    "receipts": {
+      "alternate_clock": {
+        "body_bytes": 5531,
+        "counts": {
+          "full_ping_loss_dicts": 4,
+          "full_ping_rtt_dicts": 12,
+          "ping_projection_cpu_ns": 1305547,
+          "ping_projection_wall_ns": 1304574,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 4.39,
+        "http_wall_ms": 4.433,
+        "returned_points": 16,
+        "sha256": "8178a3d7d83dd02f4ed00c913a673740948084cb1e318d0b97a340f2eae18586"
+      },
+      "append": {
+        "body_bytes": 117149,
+        "counts": {
+          "full_ping_loss_dicts": 150,
+          "full_ping_rtt_dicts": 196,
+          "ping_projection_cpu_ns": 37406599,
+          "ping_projection_wall_ns": 37401255,
+          "sql_selects": 9
+        },
+        "http_cpu_ms": 47.728,
+        "http_wall_ms": 47.789,
+        "returned_points": 346,
+        "sha256": "7ff422b4ce8e6ee6a05a50ee9f9996f06b3b1f2ea883802df5db5ff4dd54bc9b"
+      },
+      "backup_clipped": {
+        "body_bytes": 1129,
+        "counts": {
+          "full_ping_loss_dicts": 1,
+          "full_ping_rtt_dicts": 1,
+          "ping_projection_cpu_ns": 1215733,
+          "ping_projection_wall_ns": 1215009,
+          "sql_selects": 1
+        },
+        "http_cpu_ms": 4.647,
+        "http_wall_ms": 4.664,
+        "returned_points": 2,
+        "sha256": "1854dc23f83b3d2bd9dbd860c42014fbcfbcab60e4eddb5b7225442be4858684"
+      },
+      "backup_unmeasured_avg": {
+        "body_bytes": 1458,
+        "counts": {
+          "full_ping_loss_dicts": 1,
+          "full_ping_rtt_dicts": 2,
+          "ping_projection_cpu_ns": 1108473,
+          "ping_projection_wall_ns": 1107729,
+          "sql_selects": 1
+        },
+        "http_cpu_ms": 3.938,
+        "http_wall_ms": 3.973,
+        "returned_points": 3,
+        "sha256": "25b400701a85448f747fed19aced1fbf451a73b638526ecf047a7ca53d36742a"
+      },
+      "day2": {
+        "body_bytes": 123432,
+        "counts": {
+          "full_mesh_state_dicts": 206,
+          "full_mr_online_dicts": 289,
+          "full_ping_loss_dicts": 75,
+          "full_ping_rtt_dicts": 94,
+          "ping_projection_cpu_ns": 9859542,
+          "ping_projection_wall_ns": 9858462,
+          "sql_selects": 4
+        },
+        "http_cpu_ms": 22.883,
+        "http_wall_ms": 22.913,
+        "returned_points": 328,
+        "sha256": "656add1c22aa3442fa08fb385d75ead9e00540463c95b42345632799a11f89ac"
+      },
+      "day3": {
+        "body_bytes": 123771,
+        "counts": {
+          "full_mesh_state_dicts": 206,
+          "full_mr_online_dicts": 289,
+          "full_ping_loss_dicts": 75,
+          "full_ping_rtt_dicts": 96,
+          "ping_projection_cpu_ns": 9321269,
+          "ping_projection_wall_ns": 9319495,
+          "sql_selects": 4
+        },
+        "http_cpu_ms": 21.614,
+        "http_wall_ms": 21.585,
+        "returned_points": 329,
+        "sha256": "d25c3fe829a7a897e6fbab7cbfa91e56e2a9c1a3592d670619720cd7ab3734ef"
+      },
+      "error": {
+        "body_bytes": 106,
+        "counts": {},
+        "http_cpu_ms": 2.863,
+        "http_wall_ms": 2.925,
+        "returned_points": 0,
+        "sha256": "7797a01e72a474e19e8572340e00b571ad9b2e78a0b9ad0924d6b6f91e57744f"
+      },
+      "first24": {
+        "body_bytes": 122869,
+        "counts": {
+          "full_mesh_state_dicts": 206,
+          "full_mr_online_dicts": 289,
+          "full_ping_loss_dicts": 76,
+          "full_ping_rtt_dicts": 93,
+          "ping_projection_cpu_ns": 19450384,
+          "ping_projection_wall_ns": 18641353,
+          "sql_selects": 13
+        },
+        "http_cpu_ms": 521.656,
+        "http_wall_ms": 525.734,
+        "returned_points": 327,
+        "sha256": "3dd69e30a7e7ea9b771a4e422951dbe78f11f3cd1d8d4c7d373a4c7c42dcc1eb"
+      },
+      "five_min": {
+        "body_bytes": 1914,
+        "counts": {
+          "full_ping_loss_dicts": 1,
+          "full_ping_rtt_dicts": 3,
+          "ping_projection_cpu_ns": 506906,
+          "ping_projection_wall_ns": 506168,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 3.247,
+        "http_wall_ms": 3.262,
+        "returned_points": 4,
+        "sha256": "f9e292b773499385a395d9a97e466a2310a804d3b7377c771dbafbabdc418273"
+      },
+      "large72_0": {
+        "body_bytes": 210799,
+        "counts": {
+          "full_mesh_state_dicts": 400,
+          "full_mr_online_dicts": 400,
+          "full_ping_loss_dicts": 76,
+          "full_ping_rtt_dicts": 94,
+          "ping_projection_cpu_ns": 28256049,
+          "ping_projection_wall_ns": 28278503,
+          "sql_selects": 4
+        },
+        "http_cpu_ms": 48.229,
+        "http_wall_ms": 48.277,
+        "returned_points": 330,
+        "sha256": "c4fc263cda51d37de3432ef461a7538bfa4150a0f59f569cf42f65c843f0a4e0"
+      },
+      "large72_1": {
+        "body_bytes": 210799,
+        "counts": {
+          "full_mesh_state_dicts": 400,
+          "full_mr_online_dicts": 400,
+          "full_ping_loss_dicts": 76,
+          "full_ping_rtt_dicts": 94,
+          "ping_projection_cpu_ns": 34021932,
+          "ping_projection_wall_ns": 34054163,
+          "sql_selects": 4
+        },
+        "http_cpu_ms": 53.219,
+        "http_wall_ms": 53.239,
+        "returned_points": 330,
+        "sha256": "c4fc263cda51d37de3432ef461a7538bfa4150a0f59f569cf42f65c843f0a4e0"
+      },
+      "large72_2": {
+        "body_bytes": 210799,
+        "counts": {
+          "full_mesh_state_dicts": 400,
+          "full_mr_online_dicts": 400,
+          "full_ping_loss_dicts": 76,
+          "full_ping_rtt_dicts": 94,
+          "ping_projection_cpu_ns": 27932502,
+          "ping_projection_wall_ns": 27953177,
+          "sql_selects": 4
+        },
+        "http_cpu_ms": 51.988,
+        "http_wall_ms": 52.086,
+        "returned_points": 330,
+        "sha256": "c4fc263cda51d37de3432ef461a7538bfa4150a0f59f569cf42f65c843f0a4e0"
+      },
+      "loss_only_min_budget": {
+        "body_bytes": 57825,
+        "counts": {
+          "full_ping_loss_dicts": 76,
+          "ping_projection_cpu_ns": 13074356,
+          "ping_projection_wall_ns": 13072734,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 19.444,
+        "http_wall_ms": 19.463,
+        "returned_points": 76,
+        "sha256": "a04618daec41925aa926734d6e0322491d9ea885ba61a8c281706765f64cea2c"
+      },
+      "no_data": {
+        "body_bytes": 446,
+        "counts": {
+          "ping_projection_cpu_ns": 1179940,
+          "ping_projection_wall_ns": 1178755,
+          "sql_selects": 1
+        },
+        "http_cpu_ms": 4.603,
+        "http_wall_ms": 4.69,
+        "returned_points": 0,
+        "sha256": "42c2196ea70edc525ec03ef8e610bc674595da830316e302d2567998689f5557"
+      },
+      "one_hour": {
+        "body_bytes": 1914,
+        "counts": {
+          "full_ping_loss_dicts": 1,
+          "full_ping_rtt_dicts": 3,
+          "ping_projection_cpu_ns": 437021,
+          "ping_projection_wall_ns": 436394,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 3.044,
+        "http_wall_ms": 3.096,
+        "returned_points": 4,
+        "sha256": "a2542e042b898fc3ea91162bb87fb243fdb2f76161875f64f33954d3d8057ecd"
+      },
+      "primary_clipped": {
+        "body_bytes": 1804,
+        "counts": {
+          "full_ping_loss_dicts": 2,
+          "full_ping_rtt_dicts": 2,
+          "ping_projection_cpu_ns": 1077477,
+          "ping_projection_wall_ns": 1076382,
+          "sql_selects": 1
+        },
+        "http_cpu_ms": 8.043,
+        "http_wall_ms": 8.061,
+        "returned_points": 4,
+        "sha256": "c5e9ce855d4d53ebb9fed57f497032fefe3a242dd4eb6fa0f6f63ec0c2ae06dd"
+      },
+      "raw": {
+        "body_bytes": 1915,
+        "counts": {
+          "full_ping_loss_dicts": 1,
+          "full_ping_rtt_dicts": 3,
+          "ping_projection_cpu_ns": 429571,
+          "ping_projection_wall_ns": 428993,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 3.395,
+        "http_wall_ms": 3.425,
+        "returned_points": 4,
+        "sha256": "7179392ba2cb9498c5398a1b5fe4c05a68946399a63a3cc35bb6aa4259ebfcc1"
+      },
+      "rtt_only_full_budget": {
+        "body_bytes": 1251105,
+        "counts": {
+          "full_ping_rtt_dicts": 4326,
+          "ping_projection_cpu_ns": 323507366,
+          "ping_projection_wall_ns": 322108641,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 375.328,
+        "http_wall_ms": 373.524,
+        "returned_points": 4326,
+        "sha256": "a75a89e7e5e193db9f066b3eb33e1af5cbdd5f1958adcd19f62953bb3cca02a2"
+      },
+      "same24_hit": {
+        "body_bytes": 122868,
+        "counts": {},
+        "http_cpu_ms": 14.996,
+        "http_wall_ms": 15.054,
+        "returned_points": 327,
+        "sha256": "2a48b4e74ddc2582d66f8aa580c9727ca3c868c89ef8ad9a382e84664a8058f0"
+      },
+      "small_0": {
+        "body_bytes": 4136,
+        "counts": {
+          "full_ping_loss_dicts": 3,
+          "full_ping_rtt_dicts": 9,
+          "ping_projection_cpu_ns": 1189524,
+          "ping_projection_wall_ns": 1188249,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 6.864,
+        "http_wall_ms": 6.886,
+        "returned_points": 12,
+        "sha256": "21f1f74f618dcf7eff9dd7afba1b63fc0e6619c9682f4d579ad0a8b33d2b2c1e"
+      },
+      "small_1": {
+        "body_bytes": 4136,
+        "counts": {
+          "full_ping_loss_dicts": 3,
+          "full_ping_rtt_dicts": 9,
+          "ping_projection_cpu_ns": 988805,
+          "ping_projection_wall_ns": 988591,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 10.508,
+        "http_wall_ms": 10.597,
+        "returned_points": 12,
+        "sha256": "21f1f74f618dcf7eff9dd7afba1b63fc0e6619c9682f4d579ad0a8b33d2b2c1e"
+      },
+      "small_2": {
+        "body_bytes": 4136,
+        "counts": {
+          "full_ping_loss_dicts": 3,
+          "full_ping_rtt_dicts": 9,
+          "ping_projection_cpu_ns": 1004017,
+          "ping_projection_wall_ns": 1003723,
+          "sql_selects": 2
+        },
+        "http_cpu_ms": 8.94,
+        "http_wall_ms": 8.837,
+        "returned_points": 12,
+        "sha256": "21f1f74f618dcf7eff9dd7afba1b63fc0e6619c9682f4d579ad0a8b33d2b2c1e"
+      },
+      "wrong_site": {
+        "body_bytes": 75,
+        "counts": {},
+        "http_cpu_ms": 2.284,
+        "http_wall_ms": 2.302,
+        "returned_points": 0,
+        "sha256": "93343fb8f2b86772da2b913aa0bab4b1498d3c85cdd221bbe71aacd056dde93e"
+      }
+    }
+  },
+  "same_process_abba_auxiliary": {
+    "72h": {
+      "new": {
+        "measurements": [
+          {
+            "cpu_ms": 378.6698,
+            "ping_cpu_ms": 359.1694,
+            "wall_ms": 377.2911
+          },
+          {
+            "cpu_ms": 48.1078,
+            "ping_cpu_ms": 29.7523,
+            "wall_ms": 48.104
+          },
+          {
+            "cpu_ms": 47.7591,
+            "ping_cpu_ms": 28.315,
+            "wall_ms": 47.7198
+          },
+          {
+            "cpu_ms": 71.275,
+            "ping_cpu_ms": 49.798,
+            "wall_ms": 71.2523
+          },
+          {
+            "cpu_ms": 46.7349,
+            "ping_cpu_ms": 29.8392,
+            "wall_ms": 45.2917
+          },
+          {
+            "cpu_ms": 42.7749,
+            "ping_cpu_ms": 25.9986,
+            "wall_ms": 42.7675
+          },
+          {
+            "cpu_ms": 42.1099,
+            "ping_cpu_ms": 25.657,
+            "wall_ms": 42.113
+          },
+          {
+            "cpu_ms": 41.9281,
+            "ping_cpu_ms": 25.8437,
+            "wall_ms": 41.9249
+          }
+        ],
+        "medians_ms": {
+          "cpu_ms": 47.247,
+          "ping_cpu_ms": 29.0337,
+          "wall_ms": 46.5057
+        }
+      },
+      "old": {
+        "measurements": [
+          {
+            "cpu_ms": 77.4174,
+            "ping_cpu_ms": 55.7757,
+            "wall_ms": 79.6586
+          },
+          {
+            "cpu_ms": 73.7153,
+            "ping_cpu_ms": 54.118,
+            "wall_ms": 73.8983
+          },
+          {
+            "cpu_ms": 73.1517,
+            "ping_cpu_ms": 52.0652,
+            "wall_ms": 73.1471
+          },
+          {
+            "cpu_ms": 65.3287,
+            "ping_cpu_ms": 48.2744,
+            "wall_ms": 65.386
+          },
+          {
+            "cpu_ms": 64.6221,
+            "ping_cpu_ms": 48.215,
+            "wall_ms": 64.6475
+          },
+          {
+            "cpu_ms": 64.709,
+            "ping_cpu_ms": 48.3289,
+            "wall_ms": 64.7295
+          },
+          {
+            "cpu_ms": 63.8452,
+            "ping_cpu_ms": 46.9979,
+            "wall_ms": 63.8546
+          },
+          {
+            "cpu_ms": 64.692,
+            "ping_cpu_ms": 47.8845,
+            "wall_ms": 64.6932
+          }
+        ],
+        "medians_ms": {
+          "cpu_ms": 65.0189,
+          "ping_cpu_ms": 48.3016,
+          "wall_ms": 65.0577
+        }
+      }
+    },
+    "short": {
+      "new": {
+        "measurements": [
+          {
+            "cpu_ms": 3.2504,
+            "ping_cpu_ms": 0.8775,
+            "wall_ms": 3.2784
+          },
+          {
+            "cpu_ms": 3.4583,
+            "ping_cpu_ms": 0.958,
+            "wall_ms": 3.4842
+          },
+          {
+            "cpu_ms": 3.7785,
+            "ping_cpu_ms": 1.0162,
+            "wall_ms": 3.8151
+          },
+          {
+            "cpu_ms": 3.3355,
+            "ping_cpu_ms": 0.857,
+            "wall_ms": 3.3765
+          },
+          {
+            "cpu_ms": 4.1579,
+            "ping_cpu_ms": 1.325,
+            "wall_ms": 4.1736
+          },
+          {
+            "cpu_ms": 3.5704,
+            "ping_cpu_ms": 0.9414,
+            "wall_ms": 3.6151
+          },
+          {
+            "cpu_ms": 3.8571,
+            "ping_cpu_ms": 0.8986,
+            "wall_ms": 3.8943
+          },
+          {
+            "cpu_ms": 3.2486,
+            "ping_cpu_ms": 0.8522,
+            "wall_ms": 3.3531
+          }
+        ],
+        "medians_ms": {
+          "cpu_ms": 3.5143,
+          "ping_cpu_ms": 0.92,
+          "wall_ms": 3.5496
+        }
+      },
+      "old": {
+        "measurements": [
+          {
+            "cpu_ms": 3.5549,
+            "ping_cpu_ms": 0.8379,
+            "wall_ms": 3.5984
+          },
+          {
+            "cpu_ms": 3.5074,
+            "ping_cpu_ms": 0.9081,
+            "wall_ms": 3.5227
+          },
+          {
+            "cpu_ms": 3.4533,
+            "ping_cpu_ms": 0.8867,
+            "wall_ms": 3.4677
+          },
+          {
+            "cpu_ms": 3.6795,
+            "ping_cpu_ms": 1.066,
+            "wall_ms": 3.7219
+          },
+          {
+            "cpu_ms": 3.8259,
+            "ping_cpu_ms": 1.2331,
+            "wall_ms": 3.8249
+          },
+          {
+            "cpu_ms": 4.7397,
+            "ping_cpu_ms": 0.9008,
+            "wall_ms": 5.378
+          },
+          {
+            "cpu_ms": 4.7769,
+            "ping_cpu_ms": 1.3135,
+            "wall_ms": 4.7956
+          },
+          {
+            "cpu_ms": 3.7526,
+            "ping_cpu_ms": 0.8532,
+            "wall_ms": 3.7805
+          }
+        ],
+        "medians_ms": {
+          "cpu_ms": 3.7161,
+          "ping_cpu_ms": 0.9044,
+          "wall_ms": 3.7512
+        }
+      }
+    }
+  },
+  "validation": {
+    "http_cases_each": 23,
+    "existing_python": 15,
+    "mounted_and_archive_vue": 20,
+    "business_adapter": 6,
+    "architecture": "12/12",
+    "ruff": "PASS"
+  }
+}

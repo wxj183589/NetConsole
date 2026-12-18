@@ -13,13 +13,16 @@ import re
 import sqlite3
 import threading
 from collections import Counter, OrderedDict
+from collections.abc import Callable
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
+from itertools import chain
+from operator import attrgetter
 from pathlib import Path
 from urllib.parse import urlencode
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 
 from netconsole.core.ap_identity.normalizers import normalize_mac_key
@@ -62,6 +65,17 @@ _SWITCH_COLUMNS = ", ".join((
     "id", "raw_line_number",
     *(f"CASE WHEN length({field}) <= {length} THEN {field} END AS {field}" for field, length in _SWITCH_TEXT_LIMITS.items()),
 ))
+
+
+class _PingPointSeed(NamedTuple):
+    stamp: datetime
+    value: float | None
+    aggregation: str
+    bucket_start: str
+
+
+def _point_number(value: object) -> float | None:
+    return float(value) if isinstance(value, (int, float)) else None
 
 
 class GroundArchiveHistoryV2Error(ValueError):
@@ -535,7 +549,7 @@ class GroundArchiveHistoryV2Service:
         # In an address-specific summary a success without a measured RTT is
         # not zero. Keep the existing overview query and its outputs unchanged.
         measured = "AND SUM(CASE WHEN success_count>0 AND avg_rtt_ms IS NULL THEN 1 ELSE 0 END)=0" if target_ip else ""
-        rows = connection.execute(
+        cursor = connection.execute(
             f"""
             SELECT MIN(id) AS id,bucket_start,MAX(bucket_end) AS bucket_end,
                    SUM(raw_sample_count) AS raw_sample_count,
@@ -558,21 +572,37 @@ class GroundArchiveHistoryV2Service:
             ORDER BY bucket_start
             """,
             (self.site_id, bucket, start.isoformat(), end.isoformat(), *mr_params),
-        ).fetchall()
-        output = {metric: [] for metric in metrics}
+        )
+        # Read only a small prefix to choose the projection strategy. On long
+        # charts keep compact candidates and format only the retained samples.
+        # A short chart uses the direct projection without staging every point.
+        probe_limit = max(256, budget // (3 if "ping_rtt" in metrics else 1))
+        prefix = cursor.fetchmany(probe_limit + 1)
+        defer = len(prefix) > probe_limit
+        rows = chain(prefix, cursor) if defer else iter(prefix)
+        del prefix
+        output: dict[str, list[dict[str, Any]]] = {metric: [] for metric in metrics}
+        staged: dict[str, list[_PingPointSeed]] = {metric: [] for metric in metrics} if defer else {}
+        locator_prefix = "archive://index.sqlite#ground_unattended_ping_summaries/bucket_start="
+        locator_suffix = (
+            "&" + urlencode({"site_id": self.site_id, "bucket_kind": bucket, "target_ip": target_ip, "mr_id": mr_id})
+            if target_ip else ""
+        )
         for row in rows:
-            base = _parse_time(row["bucket_start"])
+            bucket_start = row["bucket_start"]
+            base = _parse_time(bucket_start)
             if base is None or base < start or base > end:
                 continue
-            raw_ref = f"archive://index.sqlite#ground_unattended_ping_summaries/bucket_start={row['bucket_start']}"
-            if target_ip:
-                raw_ref += "&" + urlencode({"site_id": self.site_id, "bucket_kind": bucket, "target_ip": target_ip, "mr_id": mr_id})
+            raw_ref = locator_prefix + bucket_start + locator_suffix if not defer else ""
             if "ping_loss" in output:
                 value = row["loss_rate_percent"]
-                point = self._point(base, "ping_loss", value, "%", "min_max", raw_ref)
-                if with_clocks and len(row["bucket_start"]) <= 64:
-                    point["archive_timestamp"] = row["bucket_start"]
-                output["ping_loss"].append(point)
+                if defer:
+                    staged["ping_loss"].append(_PingPointSeed(base, _point_number(value), "min_max", bucket_start))
+                else:
+                    point = self._point(base, "ping_loss", value, "%", "min_max", raw_ref)
+                    if with_clocks and len(bucket_start) <= 64:
+                        point["archive_timestamp"] = bucket_start
+                    output["ping_loss"].append(point)
             if "ping_rtt" in output:
                 values = [(row["min_rtt_ms"], "min_max"), (row["avg_rtt_ms"], "first"), (row["max_rtt_ms"], "min_max")]
                 bucket_end = _parse_time(row["bucket_end"]) or base
@@ -583,8 +613,21 @@ class GroundArchiveHistoryV2Service:
                     moment = base + (bucket_end - base) * (index / 2)
                     if target_ip and moment > end:
                         continue
-                    output["ping_rtt"].append(self._point(moment, "ping_rtt", value, "ms", aggregation, raw_ref))
-        return {metric: self._thin(points, budget) for metric, points in output.items()}
+                    if defer:
+                        staged["ping_rtt"].append(_PingPointSeed(moment, _point_number(value), aggregation, bucket_start))
+                    else:
+                        output["ping_rtt"].append(self._point(moment, "ping_rtt", value, "ms", aggregation, raw_ref))
+        if not defer:
+            return {metric: self._thin(points, budget) for metric, points in output.items()}
+        for metric, seeds in staged.items():
+            unit = "%" if metric == "ping_loss" else "ms"
+            for seed in self._thin(seeds, budget, value_of=attrgetter("value")):
+                raw_ref = locator_prefix + seed.bucket_start + locator_suffix
+                point = self._point(seed.stamp, metric, seed.value, unit, seed.aggregation, raw_ref)
+                if metric == "ping_loss" and with_clocks and len(seed.bucket_start) <= 64:
+                    point["archive_timestamp"] = seed.bucket_start
+                output[metric].append(point)
+        return output
 
     def _state_points(
         self, connection: sqlite3.Connection, metric: str, start: datetime, end: datetime, mr_id: str, budget: int,
@@ -702,19 +745,28 @@ class GroundArchiveHistoryV2Service:
         return point
 
     @staticmethod
-    def _thin(points: list[dict[str, Any]], budget: int, *, state_aware: bool = False) -> list[dict[str, Any]]:
+    def _thin(
+        points: list[Any], budget: int, *, state_aware: bool = False,
+        value_of: Callable[[Any], Any] | None = None,
+    ) -> list[Any]:
         if len(points) <= budget:
             return points
         bucket_count = max(1, budget // (6 if state_aware else 4))
         stride = max(1, (len(points) + bucket_count - 1) // bucket_count)
-        result: list[dict[str, Any]] = []
+        result: list[Any] = []
         for offset in range(0, len(points), stride):
             bucket = points[offset:offset + stride]
             candidate_indexes = {0, len(bucket) - 1}
-            valid_indexes = [index for index, item in enumerate(bucket) if item["value"] is not None]
-            if valid_indexes:
-                candidate_indexes.add(min(valid_indexes, key=lambda index: float(bucket[index]["value"])))
-                candidate_indexes.add(max(valid_indexes, key=lambda index: float(bucket[index]["value"])))
+            if value_of is None:
+                valid_indexes = [index for index, item in enumerate(bucket) if item["value"] is not None]
+                if valid_indexes:
+                    candidate_indexes.add(min(valid_indexes, key=lambda index: float(bucket[index]["value"])))
+                    candidate_indexes.add(max(valid_indexes, key=lambda index: float(bucket[index]["value"])))
+            else:
+                valid_indexes = [index for index, item in enumerate(bucket) if value_of(item) is not None]
+                if valid_indexes:
+                    candidate_indexes.add(min(valid_indexes, key=lambda index: float(value_of(bucket[index]))))
+                    candidate_indexes.add(max(valid_indexes, key=lambda index: float(value_of(bucket[index]))))
             if state_aware:
                 # Keep evidence of uncertainty even when it is not at a bucket edge.
                 unknown = next((i for i, point in enumerate(bucket) if point.get("state") == "UNKNOWN"), None)
