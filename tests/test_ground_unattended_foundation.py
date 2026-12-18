@@ -940,3 +940,20 @@ def _wait_until(predicate, timeout: float = 3.0) -> None:
             return
         time.sleep(0.01)
     raise AssertionError("condition was not met")
+
+
+def test_recover_unknown_same_clock_keeps_independent_raw_row_identities(tmp_path: Path) -> None:
+    repository = GroundUnattendedRepository(tmp_path / "index.sqlite", site_id="site-a")
+    receiver = SyslogUdpReceiver(repository=repository, site_id="site-a")
+    receiver._run_id = "unidentified-replay"
+    record = {
+        "receive_time": "2026-07-03T19:19:28+00:00",
+        "raw_text": ("%Jul  3 19:19:27:496 2026 FIXTURE WMESH/5/MESH_LINKUP: "
+                     "Mesh link on interface WLAN-Radio1 is up: peer MAC = 0200-0000-0001, "
+                     "peer radio mode = 1, RSSI = -55"),
+    }
+    cloned = [receiver._recovered_projection(record, raw_file_id="fixture-raw", raw_line_number=i) for i in (1, 2)]
+    events = [item[0] for item in cloned if item]
+    assert [event["dedup_key"] for event in events] == ["raw-syslog:fixture-raw:1", "raw-syslog:fixture-raw:2"]
+    assert repository.insert_wmesh_events(events) == 2
+    assert repository.insert_wmesh_events(events) == 0

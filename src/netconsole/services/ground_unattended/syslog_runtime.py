@@ -3422,12 +3422,14 @@ class SyslogUdpReceiver:
         event["position_dedup_key"] = self._position_dedup_key(
             event, raw_text=raw_text
         )
-        position_result = self._position_engine.apply(
-            event,
-            raw_persist_time=raw_persist_time,
-            parse_complete_time=parse_complete_time,
-        )
-        event["dedup_key"] = f"position:{event['position_dedup_key']}"
+        position_result = None
+        if event["device_uuid"]:
+            position_result = self._position_engine.apply(
+                event,
+                raw_persist_time=raw_persist_time,
+                parse_complete_time=parse_complete_time,
+            )
+            event["dedup_key"] = f"position:{event['position_dedup_key']}"
         event["details"].update(
             {
                 "event_time": event_time,
@@ -3437,13 +3439,16 @@ class SyslogUdpReceiver:
                 "position_commit_time": "",
                 "event_time_precision": event["event_time_precision"],
                 "time_precision_limited": not use_device_time,
+            }
+        )
+        if position_result is not None:
+            event["details"].update({
                 "position_dedup_key": event["position_dedup_key"],
                 "position_result": position_result.reason,
                 "position_state_changed": position_result.position_changed,
                 "position_duplicate": position_result.duplicate,
                 "position_out_of_order": position_result.out_of_order,
-            }
-        )
+            })
         timeline = {
             "run_id": self._run_id,
             "ts": event_time,
@@ -3471,10 +3476,12 @@ class SyslogUdpReceiver:
                 "raw_persist_time": raw_persist_time,
                 "parse_complete_time": parse_complete_time,
                 "position_commit_time": "",
-                "position_result": position_result.reason,
-                "position_state_changed": position_result.position_changed,
-                "position_duplicate": position_result.duplicate,
-                "position_out_of_order": position_result.out_of_order,
+                **{
+                    key: event["details"][key] for key in (
+                        "position_result", "position_state_changed", "position_duplicate", "position_out_of_order",
+                    )
+                    if key in event["details"]
+                },
             },
         }
         return event, timeline
