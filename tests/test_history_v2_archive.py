@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from netconsole.services.ground_unattended.history_v2_archive import (
+    ARCHIVE_ROOT_ENV,
     GroundArchiveHistoryV2Service,
 )
 
@@ -100,6 +104,71 @@ def test_archive_query_uses_naive_hzl10_ac_time_as_local_time(tmp_path: Path) ->
 
     assert result["points"]
     assert result["points"][0]["value"] == 1.0
+
+
+def test_archive_api_preserves_state_evidence_without_filling_unknowns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from netconsole.backend.api.ground_unattended_router import history_v2_archive
+
+    root = _archive_fixture(tmp_path)
+    with sqlite3.connect(root / "index.sqlite") as connection:
+        connection.executescript(
+            """
+            INSERT INTO ground_unattended_ac_snapshots VALUES
+                (2, 'hzl10', '2026-11-20 17:00:31', 'mr-1', 'OFFLINE', 'ac://snapshot/2'),
+                (3, 'hzl10', '2026-11-20 17:00:32', 'mr-1', 'unknown', 'ac://snapshot/3'),
+                (4, 'hzl10', '2026-11-20 17:00:33', 'mr-1', NULL, 'ac://snapshot/4'),
+                (5, 'hzl10', '2026-11-20 17:00:34', 'mr-1', 'unexpected', 'ac://snapshot/5'),
+                (6, 'hzl10', '2026-11-20 17:00:35', 'mr-1', 'GAP', 'ac://snapshot/6'),
+                (7, 'other-line', '2026-11-20 17:00:36', 'mr-1', 'offline', 'ac://snapshot/7'),
+                (8, 'hzl10', '2026-11-20 17:00:37', 'mr-1', '  ', 'ac://snapshot/8');
+            INSERT INTO ground_unattended_wmesh_events VALUES
+                (2, 'hzl10', '2026-11-20T17:00:46+08:00', 'MESH_ACTIVELINK_SWITCH', 'mr-1', 'raw-1', 43),
+                (3, 'hzl10', '2026-11-20T17:00:47+08:00', 'MESH_LINKDOWN', 'mr-1', 'raw-1', 44),
+                (4, 'hzl10', '2026-11-20T17:00:48+08:00', 'MESH_OTHER', 'mr-1', 'raw-1', 45),
+                (5, 'hzl10', '2026-11-20T17:00:49+08:00', 'GAP', 'mr-1', '', NULL);
+            """
+        )
+    before = (root / "index.sqlite").read_bytes()
+    monkeypatch.setenv(ARCHIVE_ROOT_ENV, str(root))
+    app = FastAPI()
+    app.state.ground_unattended_application_service = SimpleNamespace(current_site_id=lambda: "hzl10")
+    # Exercise the actual HTTP handler and JSON encoding without enabling live workers.
+    app.add_api_route("/history-v2/archive", history_v2_archive)
+    with TestClient(app) as client:
+        response = client.get("/history-v2/archive", params=[
+            ("metric", "mr_online"), ("metric", "mesh_state"), ("mr_id", "mr-1"),
+            ("start_time", "2026-11-20T17:00:00+08:00"), ("end_time", "2026-11-20T17:02:00+08:00"),
+        ])
+
+    assert response.status_code == 200
+    points = response.json()["points"]
+    assert [(p["state"], p["value"], p["data_quality"]) for p in points if p["metric"] == "mr_online"] == [
+        ("ONLINE", 1, "aggregated"), ("OFFLINE", 0, "aggregated"), ("UNKNOWN", None, "aggregated"),
+        ("UNKNOWN", None, "aggregated"), ("UNKNOWN", None, "aggregated"), ("GAP", None, "gap"),
+        ("UNKNOWN", None, "aggregated"),
+    ]
+    assert [(p["state"], p["value"], p["data_quality"]) for p in points if p["metric"] == "mesh_state"] == [
+        ("ONLINE", 1, "aggregated"), ("ONLINE", 1, "aggregated"), ("OFFLINE", 0, "aggregated"),
+        ("UNKNOWN", None, "aggregated"), ("GAP", None, "gap"),
+    ]
+    assert points[3]["timestamp"] == "2026-11-20T09:00:33.000Z"
+    assert points[3]["raw_ref"].endswith("/id=4")
+    assert points[-1]["raw_ref"] == "archive://index.sqlite#ground_unattended_wmesh_events/id=5"
+    assert (root / "index.sqlite").read_bytes() == before
+
+
+def test_archive_state_thinning_keeps_unknown_and_gap_representatives() -> None:
+    points = [
+        {"value": None, "state": "UNKNOWN"} if index == 7 else
+        {"value": None, "state": "GAP"} if index == 8 else
+        {"value": index % 2, "state": "ONLINE" if index % 2 else "OFFLINE"}
+        for index in range(20)
+    ]
+    sample = GroundArchiveHistoryV2Service._thin(points, 6, state_aware=True)
+    assert {point["state"] for point in sample} == {"ONLINE", "OFFLINE", "UNKNOWN", "GAP"}
+    assert len(sample) <= 6
 
 
 def test_archive_service_requires_explicit_environment(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -20,6 +20,7 @@ import {
   createHistoryV2EventTrack,
   createHistoryV2Track,
   findNearestHistoryV2Point,
+  formatHistoryV2PointValue,
   selectHistoryV2TrackPoints,
 } from '../../components/charts/historyV2Chart'
 import type {
@@ -134,6 +135,7 @@ const availableMetricKeys = computed(() => new Set(result.value?.points.map((poi
 const visibleTrackCount = computed(() => tracks.value.filter((track) => track.visible).length)
 const chartPointCount = computed(() => result.value?.points.length || 0)
 const gapCount = computed(() => result.value?.points.filter((point) => point.data_quality === 'gap').length || 0)
+const unknownStateCount = computed(() => result.value?.points.filter((point) => point.state === 'UNKNOWN').length || 0)
 const queryLabel = computed(() => result.value ? `${formatTime(result.value.query.start_time)} — ${formatTime(result.value.query.end_time)}` : '—')
 const activeRangeLabel = computed(() => {
   if (range.value === 'custom') return '自定义'
@@ -162,6 +164,7 @@ const qualityItems = computed<V2StatusStripItem[]>(() => result.value ? [
   { label: '分辨率', value: result.value.query.resolution },
   { label: '样本', value: chartPointCount.value.toLocaleString() },
   { label: '缺口', value: gapCount.value, tone: gapCount.value ? 'warning' : 'success', title: '缺失值保持为空，不填充为 0' },
+  ...(unknownStateCount.value ? [{ label: '未知状态', value: unknownStateCount.value }] : []),
   { label: '缓存', value: result.value.cache === 'hit' ? 'Hit' : 'Miss', tone: result.value.cache === 'hit' ? 'success' : 'default' },
   { label: '插值', value: '无' },
 ] : [])
@@ -774,7 +777,7 @@ function formatTime(value: string): string {
           <span>关系 {{ result.business_context.affiliation_status || '不可用' }} · {{ result.business_context.context_source }}</span>
         </div>
         <p v-if="result?.source_status" role="status">{{ result.source_status }}</p><section class="track-toolbar"><div class="track-toolbar-main"><strong>指标轨道</strong><el-popover v-if="activeTab === item.key" v-model:visible="trackPanelOpen" placement="bottom-start" :width="650" trigger="click"><template #reference><el-button type="primary" plain size="small" :icon="Plus">添加 Track</el-button></template><div class="track-picker"><div class="track-picker-heading"><div><b>添加指标轨道</b><span>{{ metricKeys.size }} 个指标已添加 · Ping / Heartbeat 共用来源，Quick Ping 保持独立。</span></div><el-input v-model="metricSearch" size="small" clearable placeholder="搜索指标、来源或类别" /></div><div class="metric-picker-body"><nav class="metric-categories" aria-label="指标分类"><button v-for="category in metricCategories" :key="category" type="button" :class="{ 'is-active': metricCategory === category }" @click="metricCategory = category">{{ category === 'all' ? '全部' : category }}</button></nav><div class="metric-results"><div v-for="(metrics, category) in metricGroups" :key="category" class="metric-group"><span class="metric-group-title">{{ category }}</span><el-button v-for="metric in metrics" :key="metric.key" size="small" :title="`${metric.source_id} · ${metric.authoritative_source}`" :type="metricKeys.has(metric.key) ? 'success' : 'default'" :plain="!metricKeys.has(metric.key)" :disabled="metricKeys.has(metric.key) || metricUnavailable(metric)" @click="addMetric(metric)">{{ metric.label }} · {{ metric.unit }}<small>{{ metricAvailabilityLabel(metric) }}</small></el-button></div><el-empty v-if="!Object.keys(metricGroups).length" description="没有匹配指标" :image-size="40" /></div></div></div></el-popover><span>{{ visibleTrackCount }} / {{ tracks.length }} 条轨道</span><span>{{ metricKeys.size }} 个指标</span><span class="toolbar-hint">拖动 Track 标题可排序</span></div><div class="track-toolbar-actions"><el-button v-if="activeTab !== 'syslog'" text size="small" :icon="eventPanelOpen ? ArrowUp : ArrowDown" @click="eventPanelOpen = !eventPanelOpen">事件 {{ result?.events.length || 0 }}</el-button></div></section>
-        <section v-if="cursorReadings.length" class="cursor-strip" aria-label="共享时间光标读数"><span class="cursor-time">{{ formatTime(selectedTime || '') }}</span><span v-for="reading in cursorReadings" :key="reading.track.id" class="cursor-reading"><b>{{ reading.track.label }}</b><span>{{ reading.point?.value == null ? '无数据' : `${reading.point.value} ${reading.point.unit}` }}</span><small>{{ reading.point?.data_quality || 'gap' }}</small></span></section>
+        <section v-if="cursorReadings.length" class="cursor-strip" aria-label="共享时间光标读数"><span class="cursor-time">{{ formatTime(selectedTime || '') }}</span><span v-for="reading in cursorReadings" :key="reading.track.id" class="cursor-reading"><b>{{ reading.track.label }}</b><span>{{ formatHistoryV2PointValue(reading.point) }}</span><small>{{ reading.point?.state ? `样本：${formatTime(reading.point.timestamp)}` : reading.point?.data_quality || 'gap' }}</small></span></section>
         <section class="track-list"><template v-for="(track, index) in tracks" :key="track.id"><HistoryV2TrackCard v-if="result" :result="result" :track="track" :viewport="viewport" :selected-time="selectedTime" :active="!paused" :can-move-up="index > 0" :can-move-down="index < tracks.length - 1" @toggle="toggleTrack" @toggle-collapse="toggleTrackCollapse" @toggle-expand="toggleTrackExpand" @resize="resizeTrack" @remove="removeTrack" @move-up="moveTrack($event, -1)" @move-down="moveTrack($event, 1)" @select-time="selectTime" @viewport-change="handleViewportChange" @pointer-change="(time) => time && selectTime(time)" @drag-start="trackDragSource = $event" @drop-track="dropTrack" /></template><el-empty v-if="!tracks.length && !loading" description="尚未添加 Track；从上方添加指标或事件轨道" :image-size="60" /></section>
         <section v-if="result?.page_info" aria-label="历史数据分页">
           <div class="section-heading">

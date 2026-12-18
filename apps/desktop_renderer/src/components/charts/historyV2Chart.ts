@@ -4,10 +4,20 @@ import {
   createTimeChartLinePresentation,
   stableTimeChartSeriesColor,
 } from './multiSeriesTimeChart'
-import type { HistoryV2Event, HistoryV2MetricDefinition, HistoryV2Point, HistoryV2Result, HistoryV2Track, HistoryV2Viewport } from '../../types/historyV2'
+import type { HistoryV2Event, HistoryV2MetricDefinition, HistoryV2Point, HistoryV2Result, HistoryV2State, HistoryV2Track, HistoryV2Viewport } from '../../types/historyV2'
+
+const STATE_LABELS: Record<HistoryV2State, string> = {
+  ONLINE: '在线', OFFLINE: '离线', UNKNOWN: '未知', GAP: '缺口',
+}
+
+export function formatHistoryV2PointValue(point?: Pick<HistoryV2Point, 'state' | 'value' | 'unit'> | null): string {
+  if (point?.state) return STATE_LABELS[point.state] || '未知'
+  return point?.value == null ? '无数据' : `${point.value} ${point.unit}`.trim()
+}
 
 export interface HistoryV2ChartDatum {
   value: [string, number | null]
+  state?: HistoryV2State
   data_quality?: string
   aggregation_type?: string
   raw_ref?: string
@@ -128,6 +138,7 @@ export function sampleHistoryV2Viewport(
 function sameHistoryV2ChartDatum(left: HistoryV2ChartDatum, right: HistoryV2ChartDatum): boolean {
   return left.value[0] === right.value[0]
     && left.value[1] === right.value[1]
+    && left.state === right.state
     && left.data_quality === right.data_quality
     && left.aggregation_type === right.aggregation_type
     && left.raw_ref === right.raw_ref
@@ -325,6 +336,7 @@ export function buildHistoryV2ChartOption(
   const eventTimes = viewportWidth ? new Set(result.events.map((event) => Date.parse(event.timestamp))) : undefined
   const series = [...pointsByMetric.entries()].map(([metric, rows], index) => {
     const unitIndex = Math.max(0, units.indexOf(rows[0]?.unit || ''))
+    const hasExplicitState = rows.some((point) => point.state != null)
     return {
       id: metric,
       name: metric,
@@ -333,11 +345,15 @@ export function buildHistoryV2ChartOption(
       itemStyle: { color: stableTimeChartSeriesColor(metric, theme.series) },
       ...createTimeChartLinePresentation(pointCount),
       connectNulls: false,
-      ...(track?.kind === 'state' ? { step: 'end' } : {}),
-      data: (eventTimes && track?.kind !== 'state'
+      // Archive state rows are evidence at an instant, not proof of a state interval.
+      ...(hasExplicitState
+        ? { lineStyle: { opacity: 0 }, showSymbol: true, symbolSize: 5 }
+        : track?.kind === 'state' ? { step: 'end' } : {}),
+      data: (eventTimes && track?.kind !== 'state' && !hasExplicitState
         ? sampleHistoryV2Viewport(rows, viewport || result.query, viewportWidth!, eventTimes)
         : rows).map((point) => ({
         value: [point.timestamp, point.value],
+        state: point.state,
         data_quality: point.data_quality,
         aggregation_type: point.aggregation_type,
         raw_ref: point.raw_ref,
@@ -413,8 +429,10 @@ export function historyV2EventMark(event: HistoryV2Event): { value: string; labe
 function formatHistoryV2Tooltip(raw: unknown): string {
   const rows = Array.isArray(raw) ? raw : [raw]
   const body = rows.map((item) => {
-    const row = item as { seriesName?: string; data?: { value?: [string, number | null]; data_quality?: string; aggregation_type?: string; raw_ref?: string } }
-    const value = row.data?.value?.[1] == null ? '—' : String(row.data.value[1])
+    const row = item as { seriesName?: string; data?: HistoryV2ChartDatum }
+    const value = row.data?.state
+      ? formatHistoryV2PointValue({ state: row.data.state, value: null, unit: '' })
+      : row.data?.value?.[1] == null ? '—' : String(row.data.value[1])
     return `<div><b>${escapeHtml(row.seriesName || '指标')}</b>：${escapeHtml(value)} <small>${escapeHtml(row.data?.data_quality || '')}</small></div>`
   }).join('')
   return `<div>${body}</div>`

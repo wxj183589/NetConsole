@@ -25,7 +25,7 @@ export function mergeHistoryV2LivePoints(
 ): HistoryV2Point[] {
   const points = new Map<string, HistoryV2Point>()
   for (const point of [...previous, ...next]) {
-    const identity = [point.source_id, point.metric, point.timestamp, point.aggregation_type, point.value, point.raw_ref || ''].join('|')
+    const identity = [point.source_id, point.metric, point.timestamp, point.aggregation_type, point.value, point.raw_ref || '', point.state].join('|')
     points.set(identity, point)
   }
   return [...points.values()].sort((left, right) => left.timestamp.localeCompare(right.timestamp) || left.metric.localeCompare(right.metric))
@@ -280,7 +280,7 @@ function mergeHistoryQuerySegments(query: HistoryV2Query, results: HistoryV2Resu
     for (const point of result.points) {
       const identity = JSON.stringify([
         point.source_id, point.metric, point.timestamp, point.aggregation_type,
-        point.raw_ref || '', point.value,
+        point.raw_ref || '', point.value, point.state,
       ])
       if (!pointByIdentity.has(identity)) pointByIdentity.set(identity, point)
     }
@@ -622,7 +622,8 @@ export function downsampleHistoryV2Points(points: HistoryV2Point[], limit: numbe
   const metricBudget = Math.max(1, Math.floor(limit / Math.max(1, groups.size)))
   const result: HistoryV2Point[] = []
   for (const metricPoints of groups.values()) {
-    const bucketCount = metricBudget >= 4 ? Math.max(1, Math.floor(metricBudget / 4)) : 1
+    const hasExplicitState = metricPoints.some((point) => point.state != null)
+    const bucketCount = Math.max(1, Math.floor(metricBudget / (hasExplicitState ? 6 : 4)))
     const bucketSize = Math.max(1, Math.ceil(metricPoints.length / bucketCount))
     for (let cursor = 0; cursor < metricPoints.length; cursor += bucketSize) {
       const bucket = metricPoints.slice(cursor, cursor + bucketSize)
@@ -631,6 +632,14 @@ export function downsampleHistoryV2Points(points: HistoryV2Point[], limit: numbe
       const last = bucket[bucket.length - 1]
       const min = bucketValid.reduce((left, right) => (left.value! <= right.value! ? left : right), bucketValid[0] || first)
       const max = bucketValid.reduce((left, right) => (left.value! >= right.value! ? left : right), bucketValid[0] || first)
+      if (hasExplicitState) {
+        const unknown = bucket.find((point) => point.state === 'UNKNOWN')
+        const gap = bucket.find((point) => point.state === 'GAP')
+        const representatives = new Set([unknown, gap, first, min, max, last].filter(Boolean))
+        const selected = new Set([...representatives].slice(0, metricBudget))
+        result.push(...bucket.filter((point) => selected.has(point)))
+        continue
+      }
       const selected = metricBudget >= 4
         ? [[first, 'first'], [min, 'min_max'], [max, 'min_max'], [last, 'latest']] as const
         : metricBudget === 3

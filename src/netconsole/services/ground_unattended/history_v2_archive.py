@@ -23,6 +23,11 @@ ARCHIVE_SOURCE_MODE = "archive-read-only"
 ARCHIVE_ROOT_ENV = "NETCONSOLE_GROUND_ARCHIVE_ROOT"
 ARCHIVE_SITE_ID = "hzl10"
 VALID_METRICS = {"ping_rtt", "ping_loss", "mr_online", "mesh_state"}
+_MR_STATES = {"online": "ONLINE", "offline": "OFFLINE", "gap": "GAP"}
+_MESH_STATES = {
+    "MESH_LINKUP": "ONLINE", "MESH_ACTIVELINK_SWITCH": "ONLINE",
+    "MESH_LINKDOWN": "OFFLINE", "GAP": "GAP",
+}
 ALIASES = {
     "heartbeat_rtt": "ping_rtt",
     "rtt_display_ms": "ping_rtt",
@@ -476,9 +481,10 @@ class GroundArchiveHistoryV2Service:
             stamp = _parse_time(str(row["received_at"] or ""))
             if stamp is None:
                 continue
-            state = str(row["mr_online_status"] or "unknown").lower()
-            points.append(self._point(stamp, metric, 1 if state == "online" else 0, "状态", "latest", f"archive://index.sqlite#ground_unattended_ac_snapshots/id={row['id']}"))
-        return self._thin(points, budget)
+            state = _MR_STATES.get(str(row["mr_online_status"] or "").strip().lower(), "UNKNOWN")
+            raw_ref = f"archive://index.sqlite#ground_unattended_ac_snapshots/id={row['id']}"
+            points.append(self._state_point(stamp, metric, state, raw_ref))
+        return self._thin(points, budget, state_aware=True)
 
     def _mesh_points(
         self, connection: sqlite3.Connection, start: datetime, end: datetime, mr_id: str, budget: int,
@@ -504,11 +510,15 @@ class GroundArchiveHistoryV2Service:
             stamp = _parse_time(str(row["event_time"] or ""))
             if stamp is None:
                 continue
-            event_type = str(row["event_type"] or "")
-            value = 1 if event_type in {"MESH_LINKUP", "MESH_ACTIVELINK_SWITCH"} else 0
-            raw_ref = f"archive://raw_file/{row['raw_file_id']}#line={row['raw_line_number']}"
-            points.append(self._point(stamp, "mesh_state", value, "状态", "latest", raw_ref))
-        return self._thin(points, budget)
+            state = _MESH_STATES.get(str(row["event_type"] or "").strip().upper(), "UNKNOWN")
+            file_id, line = row["raw_file_id"], row["raw_line_number"]
+            raw_ref = (
+                f"archive://raw_file/{file_id}#line={line}"
+                if file_id and type(line) is int and line >= 0
+                else f"archive://index.sqlite#ground_unattended_wmesh_events/id={row['id']}"
+            )
+            points.append(self._state_point(stamp, "mesh_state", state, raw_ref))
+        return self._thin(points, budget, state_aware=True)
 
     def _events(
         self, connection: sqlite3.Connection, start: datetime, end: datetime, mr_id: str, limit: int,
@@ -556,11 +566,20 @@ class GroundArchiveHistoryV2Service:
             "raw_ref": raw_ref,
         }
 
+    @classmethod
+    def _state_point(cls, stamp: datetime, metric: str, state: str, raw_ref: str) -> dict[str, Any]:
+        value = 1 if state == "ONLINE" else 0 if state == "OFFLINE" else None
+        point = cls._point(stamp, metric, value, "状态", "latest", raw_ref)
+        point["state"] = state
+        # An observed value of unknown is not evidence of an acquisition gap.
+        point["data_quality"] = "gap" if state == "GAP" else "aggregated"
+        return point
+
     @staticmethod
-    def _thin(points: list[dict[str, Any]], budget: int) -> list[dict[str, Any]]:
+    def _thin(points: list[dict[str, Any]], budget: int, *, state_aware: bool = False) -> list[dict[str, Any]]:
         if len(points) <= budget:
             return points
-        bucket_count = max(1, budget // 4)
+        bucket_count = max(1, budget // (6 if state_aware else 4))
         stride = max(1, (len(points) + bucket_count - 1) // bucket_count)
         result: list[dict[str, Any]] = []
         for offset in range(0, len(points), stride):
@@ -570,6 +589,15 @@ class GroundArchiveHistoryV2Service:
             if valid_indexes:
                 candidate_indexes.add(min(valid_indexes, key=lambda index: float(bucket[index]["value"])))
                 candidate_indexes.add(max(valid_indexes, key=lambda index: float(bucket[index]["value"])))
+            if state_aware:
+                # Keep evidence of uncertainty even when it is not at a bucket edge.
+                unknown = next((i for i, point in enumerate(bucket) if point.get("state") == "UNKNOWN"), None)
+                gap = next((i for i, point in enumerate(bucket) if point.get("state") == "GAP"), None)
+                uncertainty = {i for i in (unknown, gap) if i is not None}
+                remaining = budget - len(result)
+                candidate_indexes = set(sorted(uncertainty)[:remaining]) | set(
+                    sorted(candidate_indexes - uncertainty)[:max(0, remaining - len(uncertainty))]
+                )
             result.extend(bucket[index] for index in sorted(candidate_indexes))
         return result[:budget]
 

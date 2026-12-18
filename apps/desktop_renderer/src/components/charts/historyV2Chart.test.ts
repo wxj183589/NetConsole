@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildHistoryV2ChartOption, calculateHistoryV2Coverage, createHistoryV2EventTrack, createHistoryV2Track, findHistoryV2AppendChunks, findNearestHistoryV2Point, sampleHistoryV2Viewport, selectHistoryV2TrackPoints, summarizeHistoryV2Points } from './historyV2Chart'
+import { buildHistoryV2ChartOption, calculateHistoryV2Coverage, createHistoryV2EventTrack, createHistoryV2Track, findHistoryV2AppendChunks, findNearestHistoryV2Point, formatHistoryV2PointValue, sampleHistoryV2Viewport, selectHistoryV2TrackPoints, summarizeHistoryV2Points } from './historyV2Chart'
 import { downsampleHistoryV2Points } from '../../adapters/historyV2'
 import type { HistoryV2Result } from '../../types/historyV2'
 import type { NetConsoleChartTokens } from '../../theme/echarts'
@@ -124,6 +124,33 @@ describe('history V2 chart foundation', () => {
     expect(createHistoryV2EventTrack('ground').kind).toBe('event')
     expect(calculateHistoryV2Coverage(result.points.filter((point) => point.metric === 'rssi'), result.full_start_time, result.full_end_time, '1m')).toBeGreaterThanOrEqual(0)
     expect(calculateHistoryV2Coverage(result.points, result.full_start_time, result.full_end_time, '1m')).toBeLessThanOrEqual(100)
+  })
+
+  it('keeps archive state observations discrete and labels unknown separately from gap', () => {
+    const track = createHistoryV2Track({ key: 'mr_online', label: 'MR 在线', unit: '状态', category: '状态', kind: 'state' })
+    const points: HistoryV2Result['points'] = Array.from({ length: 20 }, (_, i) => ({
+      timestamp: new Date(Date.UTC(2026, 11, 10, 0, i)).toISOString(),
+      metric: 'mr_online', unit: '状态', source_id: 'ground.archive',
+      value: i === 7 || i === 8 ? null : i % 2,
+      state: i === 7 ? 'UNKNOWN' : i === 8 ? 'GAP' : i % 2 ? 'ONLINE' : 'OFFLINE',
+      data_quality: i === 8 ? 'gap' : 'aggregated', aggregation_type: 'latest',
+    }))
+    const selected = downsampleHistoryV2Points(points, 6)
+    expect(selected.length).toBeLessThanOrEqual(6)
+    expect(selected.map((point) => point.state)).toEqual(expect.arrayContaining(['ONLINE', 'OFFLINE', 'UNKNOWN', 'GAP']))
+    expect(selected.find((point) => point.state === 'UNKNOWN')?.data_quality).toBe('aggregated')
+    expect(formatHistoryV2PointValue(points[0])).toBe('离线')
+    expect(formatHistoryV2PointValue(points[7])).toBe('未知')
+    expect(formatHistoryV2PointValue(points[8])).toBe('缺口')
+    const option = buildHistoryV2ChartOption(theme, { ...result, points: selected }, 'MR 在线', null, track) as {
+      series: Array<{ connectNulls: boolean; step?: string; data: Array<{ state: string; value: [string, number | null] }> }>
+      tooltip: { formatter: (item: unknown) => string }
+    }
+    expect(option.series[0]).toMatchObject({ connectNulls: false, showSymbol: true, lineStyle: { opacity: 0 } })
+    expect(option.series[0].step).toBeUndefined()
+    const unknown = option.series[0].data.find((datum) => datum.state === 'UNKNOWN')
+    expect(unknown?.value[1]).toBeNull()
+    expect(option.tooltip.formatter({ data: unknown })).toContain('未知')
   })
 
   it('keeps first/min/max/last representatives and preserves short anomaly peaks', () => {

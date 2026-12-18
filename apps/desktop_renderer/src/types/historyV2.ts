@@ -18,6 +18,8 @@ export type HistoryV2TimeSemantic = 'event_time' | 'sample_time' | 'receive_time
 
 export type HistoryV2TrackKind = 'continuous' | 'state' | 'event'
 
+export type HistoryV2State = 'ONLINE' | 'OFFLINE' | 'UNKNOWN' | 'GAP'
+
 export type HistoryV2MetricAdapter =
   | 'fleet_ping_history'
   | 'heartbeat_state'
@@ -98,6 +100,7 @@ export interface HistoryV2Point {
   timestamp: string
   metric: string
   value: number | null
+  state?: HistoryV2State
   unit: string
   source_id: string
   data_quality: HistoryV2DataQuality
