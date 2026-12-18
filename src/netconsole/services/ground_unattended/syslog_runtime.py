@@ -27,6 +27,8 @@ from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
 )
 from netconsole.core.storage_io import StorageIOProfile
+from netconsole.core.v2_collection_engine import CollectionMode
+from netconsole.core.test_storage import safe_path
 from netconsole.core.interprocess_lock import interprocess_file_lock
 from netconsole.services.ap_identity import ApIdentityMapService
 from netconsole.services.ground_unattended.ap_resolver import (
@@ -37,6 +39,9 @@ from netconsole.services.ground_unattended.radio_control import (
     control_event_dedup_key,
 )
 from netconsole.services.ground_unattended.position_engine import PositionEngine
+from netconsole.services.ground_unattended.syslog_v2 import (
+    BoundSyslogCapture, SYSLOG_V2_MAX_PAYLOAD, SyslogCaptureScope, SyslogV2Capture,
+)
 from netconsole.services.local_network_services.protocols import (
     SYSLOG_TCP_IDLE_TIMEOUT_SECONDS,
     SyslogTcpHandler,
@@ -1229,6 +1234,17 @@ class WmeshRealtimeParser:
 class _GroundTcpHandler(SyslogTcpHandler):
     sequence = 0
 
+    @property
+    def exact_application_boundary(self) -> bool:
+        return getattr(self.server, "v2_capture_rejected", None) is not None
+
+    def reject_frame(self, peer: str, reason: str) -> None:
+        report = getattr(self.server, "v2_capture_rejected", None)
+        if report is None:
+            super().reject_frame(peer, reason)
+        else:
+            report(reason)
+
     def deliver_frame(self, frame: bytes) -> None:
         self.sequence += 1
         self.server.enqueue(frame, self.client_address, self.sequence)
@@ -1247,7 +1263,16 @@ class SyslogUdpReceiver:
         site_id: str,
         parser: WmeshRealtimeParser | None = None,
         ap_identity_query_service: ApIdentityMapService | None = None,
+        v2_capture: SyslogV2Capture | None = None,
     ) -> None:
+        if v2_capture is not None and type(v2_capture) is not SyslogV2Capture:
+            raise ValueError("explicit Syslog capture capability required")
+        self._v2_capture = v2_capture
+        self._v2_bound: BoundSyslogCapture | None = None
+        self._v2_persisted = 0
+        self._v2_persisted_bytes = 0
+        self._v2_capture_failed = 0
+        self._v2_tcp_frame_rejected = 0
         self.repository = repository
         self.site_id = site_id
         self.parser = parser or WmeshRealtimeParser()
@@ -1381,6 +1406,20 @@ class SyslogUdpReceiver:
         spool_critical_percent: float = 85.0,
         spool_emergency_percent: float = 95.0,
     ) -> None:
+        capture = self._v2_capture
+        if capture is not None:
+            bound = capture.bind(self.site_id, run_id, active_dir, listen_host)
+            if not self._v2_collect_only:
+                db_path = self.repository.db_path
+                if not isinstance(db_path, Path) or not safe_path(db_path).is_relative_to(active_dir):
+                    raise PermissionError("guarded STANDARD requires its legacy TEST database inside the capture workspace")
+                spool_dir = safe_path(active_dir / "realtime" / "syslog" / "_spool")
+                if not self.running or self._run_id != run_id:
+                    for name in (f"{run_id}.ndjson", f"{run_id}.parser.ndjson"):
+                        if safe_path(spool_dir / name).exists():
+                            raise PermissionError("guarded STANDARD cannot replay an unverified legacy spool")
+        else:
+            bound = None
         if self.running and self._run_id == run_id:
             return
         stop_result = self.stop()
@@ -1389,6 +1428,7 @@ class SyslogUdpReceiver:
                 "previous Syslog receiver did not stop: "
                 + ", ".join(stop_result["alive_thread_names"])
             )
+        self._v2_persisted = self._v2_persisted_bytes = self._v2_capture_failed = self._v2_tcp_frame_rejected = 0
         self._queue = queue.Queue(maxsize=max(100, int(queue_capacity)))
         self._parser_queue = queue.Queue(maxsize=max(100, int(queue_capacity)))
         self._run_id = run_id
@@ -1423,7 +1463,8 @@ class SyslogUdpReceiver:
         self._last_write_time = ""
         self._raw_file_size = 0
         self._position_engine = PositionEngine()
-        self._position_engine.restore(self.repository.list_syslog_position_states())
+        if not self._v2_collect_only:
+            self._position_engine.restore(self.repository.list_syslog_position_states())
         self._position_batch = {}
         self._parsed_through.clear()
         self._raw_checkpoints.clear()
@@ -1463,44 +1504,46 @@ class SyslogUdpReceiver:
         if storage_profile is not None:
             self._event_batch_size = max(1, int(storage_profile.db_batch_size))
             self._event_batch_interval = max(0.1, storage_profile.db_batch_interval_ms / 1000)
-        self._compression_worker = RawCompressionWorker(
-            repository=self.repository,
-            run_id=run_id,
-        )
-        self._writer = RawStreamWriter(
-            root=Path(active_dir) / "realtime",
-            repository=self.repository,
-            site_id=self.site_id,
-            run_id=run_id,
-            run_date=run_date,
-            data_type="syslog",
-            flush_records=flush_records,
-            flush_interval_seconds=flush_interval_seconds,
-            storage_profile=storage_profile,
-            defer_registry=True,
-            max_file_size_bytes=RAW_SEGMENT_BYTES,
-            compression_worker=self._compression_worker,
-        )
-        spool_dir = Path(active_dir) / "realtime" / "syslog" / "_spool"
         sock: socket.socket | None = None
         try:
-            spool_dir.mkdir(parents=True, exist_ok=True)
-            self._spool_dir = spool_dir
-            self._disk_spool_path = spool_dir / f"{run_id}.ndjson"
-            self._parser_spool_path = spool_dir / f"{run_id}.parser.ndjson"
-            self._disk_spool_handle = self._disk_spool_path.open("a", encoding="utf-8", newline="\n")
-            self._parser_spool_handle = self._parser_spool_path.open("a", encoding="utf-8", newline="\n")
-            self._disk_spool_read_handle = self._disk_spool_path.open("r", encoding="utf-8")
-            self._parser_spool_read_handle = self._parser_spool_path.open("r", encoding="utf-8")
-            # Recount records left by an unclean exit so workers replay the spool.
-            self._disk_queue_count = _line_count(self._disk_spool_path)
-            self._parser_spool_count = _line_count(self._parser_spool_path)
-            recover_raw_files(
-                active_dir=Path(active_dir),
-                repository=self.repository,
-                run_id=run_id,
-            )
-            self.refresh_inventory()
+            if not self._v2_collect_only:
+                self._compression_worker = RawCompressionWorker(
+                    repository=self.repository,
+                    run_id=run_id,
+                )
+                self._writer = RawStreamWriter(
+                    root=Path(active_dir) / "realtime",
+                    repository=self.repository,
+                    site_id=self.site_id,
+                    run_id=run_id,
+                    run_date=run_date,
+                    data_type="syslog",
+                    flush_records=flush_records,
+                    flush_interval_seconds=flush_interval_seconds,
+                    storage_profile=storage_profile,
+                    defer_registry=True,
+                    max_file_size_bytes=RAW_SEGMENT_BYTES,
+                    compression_worker=self._compression_worker,
+                )
+                spool_dir = Path(active_dir) / "realtime" / "syslog" / "_spool"
+                spool_dir.mkdir(parents=True, exist_ok=True)
+                self._spool_dir = spool_dir
+                self._disk_spool_path = spool_dir / f"{run_id}.ndjson"
+                self._parser_spool_path = spool_dir / f"{run_id}.parser.ndjson"
+                self._disk_spool_handle = self._disk_spool_path.open("a", encoding="utf-8", newline="\n")
+                self._parser_spool_handle = self._parser_spool_path.open("a", encoding="utf-8", newline="\n")
+                self._disk_spool_read_handle = self._disk_spool_path.open("r", encoding="utf-8")
+                self._parser_spool_read_handle = self._parser_spool_path.open("r", encoding="utf-8")
+                # Recount records left by an unclean exit so workers replay the spool.
+                self._disk_queue_count = _line_count(self._disk_spool_path)
+                self._parser_spool_count = _line_count(self._parser_spool_path)
+                if bound is None:
+                    recover_raw_files(
+                        active_dir=Path(active_dir),
+                        repository=self.repository,
+                        run_id=run_id,
+                    )
+                self.refresh_inventory()
             port = int(listen_port)
             for attempt in range(8):
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1524,8 +1567,9 @@ class SyslogUdpReceiver:
                 tcp.log = logging.getLogger(__name__)
                 tcp.request_timeout = SYSLOG_TCP_IDLE_TIMEOUT_SECONDS
                 tcp.slots = threading.BoundedSemaphore(32)
-                tcp.max_packet_size = 65_535
+                tcp.max_packet_size = SYSLOG_V2_MAX_PAYLOAD
                 tcp.enqueue = self._enqueue_tcp_frame
+                tcp.v2_capture_rejected = self._report_v2_tcp_rejection if bound is not None else None
         except Exception:
             if self._tcp_server is not None:
                 self._tcp_server.server_close()
@@ -1541,8 +1585,10 @@ class SyslogUdpReceiver:
             self._parser_spool_path = None
             self._spool_dir = None
             self._run_id = ""
+            self._v2_bound = None
             self._stop.set()
             raise
+        self._v2_bound = bound
         self._socket = sock
         actual = sock.getsockname()
         self._listen_host = str(actual[0])
@@ -1554,19 +1600,20 @@ class SyslogUdpReceiver:
             name=f"ground-syslog-recv-{self.site_id}",
             daemon=True,
         )
-        self._writer_thread = threading.Thread(
-            target=self._writer_loop,
-            name=f"ground-syslog-writer-{self.site_id}",
-            daemon=True,
-        )
-        self._process_thread = threading.Thread(
-            target=self._process_loop,
-            name=f"ground-syslog-process-{self.site_id}",
-            daemon=True,
-        )
+        if not self._v2_collect_only:
+            self._writer_thread = threading.Thread(
+                target=self._writer_loop,
+                name=f"ground-syslog-writer-{self.site_id}",
+                daemon=True,
+            )
+            self._process_thread = threading.Thread(
+                target=self._process_loop,
+                name=f"ground-syslog-process-{self.site_id}",
+                daemon=True,
+            )
+            self._writer_thread.start()
+            self._process_thread.start()
         self._recv_thread.start()
-        self._writer_thread.start()
-        self._process_thread.start()
         if self._tcp_server is not None:
             self._tcp_thread = threading.Thread(
                 target=self._tcp_server.serve_forever,
@@ -1575,6 +1622,10 @@ class SyslogUdpReceiver:
                 daemon=True,
             )
             self._tcp_thread.start()
+
+    @property
+    def _v2_collect_only(self) -> bool:
+        return self._v2_capture is not None and self._v2_capture.mode is CollectionMode.COLLECT_ONLY
 
     @property
     def running(self) -> bool:
@@ -1669,6 +1720,7 @@ class SyslogUdpReceiver:
         self._parser_spool_path = None
         self._spool_dir = None
         self._run_id = ""
+        self._v2_bound = None
         self._listen_address = ""
         self._listen_host = ""
         self._listen_port = 0
@@ -1691,7 +1743,11 @@ class SyslogUdpReceiver:
             "received_count": self._received_count,
             "dropped_count": self._dropped_count,
             "raw_write_failed_count": self._raw_write_failed_count,
-            "data_complete": self._dropped_count == 0 and self._written_count == self._received_count,
+            "data_complete": (
+                self._dropped_count == 0 and self._written_count == self._received_count
+                and (self._v2_capture is None or not self._v2_tcp_frame_rejected and not self._udp_receive_error_count)
+            ),
+            **self._v2_capture_metrics(),
         }
 
     def _close_spool_handles(self) -> None:
@@ -1807,8 +1863,9 @@ class SyslogUdpReceiver:
             "udp_queue_pressure": round(self._queue.qsize() / self._queue.maxsize, 4),
             "udp_dropped_count": self._dropped_count,
             "udp_socket_error_count": self._udp_receive_error_count,
-            "raw_records_written": writer.records_written if writer else 0,
-            "raw_bytes_written": writer.bytes_written if writer else 0,
+            "raw_records_written": writer.records_written if writer else self._v2_persisted,
+            "raw_bytes_written": writer.bytes_written if writer else self._v2_persisted_bytes,
+            **self._v2_capture_metrics(),
             "raw_write_rate_bytes_per_second": round(writer.bytes_written / elapsed, 3) if writer else 0.0,
             "raw_last_write_duration_ms": writer.last_write_duration_ms if writer else 0.0,
             "database_pending_count": len(self._event_batch),
@@ -1835,7 +1892,7 @@ class SyslogUdpReceiver:
             "last_error": self._projection_error or self._last_error,
             "raw_file": writer.current_file if writer else "",
             "received": self._received_count,
-            "queue_accepted_count": self._received_count - self._dropped_count,
+            "queue_accepted_count": 0 if self._v2_collect_only else self._received_count - self._dropped_count,
             "written": self._written_count,
             "parsed": self._parsed_count,
             "parse_success_count": self._parse_success_count,
@@ -2037,6 +2094,23 @@ class SyslogUdpReceiver:
             return 0.0
         return max(0.0, (datetime.now().astimezone() - parsed).total_seconds())
 
+    def _v2_capture_metrics(self) -> dict[str, int | str]:
+        if self._v2_capture is None:
+            return {}
+        return {
+            "v2_capture_mode": self._v2_capture.mode.value,
+            "v2_raw_persisted": self._v2_persisted,
+            "v2_raw_persisted_bytes": self._v2_persisted_bytes,
+            "v2_raw_failed": self._v2_capture_failed,
+            "v2_tcp_frame_rejected": self._v2_tcp_frame_rejected,
+        }
+
+    def _report_v2_tcp_rejection(self, reason: str) -> None:
+        with self._ingress_lock:
+            if not self._stop.is_set():
+                self._v2_tcp_frame_rejected += 1
+                self._last_error = reason
+
     def _recv_loop(self) -> None:
         while not self._stop.is_set():
             sock = self._socket
@@ -2071,6 +2145,7 @@ class SyslogUdpReceiver:
         *,
         transport: str = "UDP",
     ) -> None:
+        host_received_ns = time.time_ns() if self._v2_capture is not None else 0
         with self._ingress_lock:
             if self._stop.is_set():
                 return
@@ -2093,6 +2168,29 @@ class SyslogUdpReceiver:
             else:
                 self._udp_received_count += 1
                 self._udp_last_received_at = envelope.receive_time
+            if self._v2_capture is not None:
+                scope = SyslogCaptureScope(
+                    self.site_id, self._run_id, envelope.transport, envelope.source_ip, envelope.source_port,
+                    envelope.source_receive_sequence, envelope.receive_time,
+                )
+                try:
+                    if self._v2_bound is None:
+                        raise RuntimeError("Syslog capture is not bound to this run")
+                    self._v2_bound.commit(
+                        scope, envelope.global_receive_sequence, envelope.payload, host_received_ns,
+                    )
+                except Exception:
+                    self._v2_capture_failed += 1
+                    self._raw_write_failed_count += 1
+                    self._dropped_count += 1
+                    self._raw_write_error = self._last_error = "SYSLOG_V2_DURABILITY_UNCONFIRMED"
+                    return
+                self._v2_persisted += 1
+                self._v2_persisted_bytes += len(envelope.payload)
+                if self._v2_collect_only:
+                    self._written_count += 1
+                    self._last_write_time = envelope.receive_time
+                    return
             self._track_pending(envelope)
             try:
                 self._queue.put_nowait(envelope)

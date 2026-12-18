@@ -1,0 +1,102 @@
+"""Station-scoped opt-in Syslog application payload capture, POSIX TEST only."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import UUID, uuid4, uuid5
+
+from netconsole.core.v2_collection_engine import Capture, CollectionMode, DurableReceipt, Received
+from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, RawObject, StreamKey, TargetRole, _uuid
+from netconsole.services.v2_raw_response_store import _guard_workspace
+
+SYSLOG_V2_MAX_PAYLOAD = 65_535
+_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
+
+
+@dataclass(frozen=True, slots=True)
+class SyslogCaptureScope:
+    site_alias: str
+    run_id: str
+    transport: str
+    peer_ip: str
+    peer_port: int
+    peer_receive_sequence: int
+    receive_time: str
+
+
+@dataclass(frozen=True, slots=True)
+class SyslogV2Capture:
+    """An injected sink must durably retain both scoped peer evidence and the raw bytes."""
+
+    site_alias: str
+    site_uuid: str
+    persist: Callable[[SyslogCaptureScope, Received], DurableReceipt]
+    mode: CollectionMode = CollectionMode.STANDARD
+
+    def __post_init__(self) -> None:
+        _uuid(self.site_uuid)
+        if type(self.site_alias) is not str or not self.site_alias.strip() or not callable(self.persist):
+            raise ValueError("explicit Syslog site and durable sink required")
+        if self.mode is not CollectionMode.STANDARD and self.mode is not CollectionMode.COLLECT_ONLY:
+            raise ValueError("offline/unspecified mode cannot bind a Syslog receiver")
+
+    def bind(self, site_alias: str, run_id: str, workspace: Path, listen_host: str) -> BoundSyslogCapture:
+        if site_alias != self.site_alias or type(run_id) is not str or not _RUN.fullmatch(run_id):
+            raise PermissionError("unexpected Syslog site or collection run")
+        address = ipaddress.ip_address(listen_host)
+        if address.version != 4 or not address.is_loopback:
+            raise PermissionError("guarded Syslog requires an explicit IPv4 loopback listener")
+        _guard(workspace)
+        session = uuid5(UUID(self.site_uuid), "netconsole.ground-syslog.session.v1:" + run_id)
+        return BoundSyslogCapture(self, workspace, run_id, str(session), str(uuid4()))
+
+
+def _guard(workspace: Path) -> None:
+    if os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0":
+        raise PermissionError("explicit production write denial is required")
+    _guard_workspace(workspace)
+
+
+@dataclass(frozen=True, slots=True)
+class BoundSyslogCapture:
+    capability: SyslogV2Capture
+    workspace: Path
+    run_id: str
+    session: str
+    generation: str
+
+    def commit(
+        self, scope: SyslogCaptureScope, sequence: int, payload: bytes, host_received_ns: int
+    ) -> DurableReceipt:
+        _guard(self.workspace)
+        capability = self.capability
+        if (
+            scope.site_alias != capability.site_alias or scope.run_id != self.run_id
+            or scope.transport not in {"TCP", "UDP"}
+            or type(payload) is not bytes or len(payload) > SYSLOG_V2_MAX_PAYLOAD
+            or type(scope.peer_port) is not int or not 0 <= scope.peer_port <= 65_535
+        ):
+            raise ValueError("Syslog application payload or receiver scope is invalid")
+        peer = ipaddress.ip_address(scope.peer_ip)
+        source = uuid5(UUID(capability.site_uuid), json.dumps(
+            ["netconsole.syslog.peer.application.v1", scope.transport, str(peer), scope.peer_port],
+            separators=(",", ":"),
+        ))
+        stream = StreamKey(capability.site_uuid, str(source), self.session, self.generation)
+        received = Received(
+            ObservationKey(stream, sequence), "syslog_" + scope.transport.lower() + "_application",
+            1, Capture(payload, CaptureFormat.CAPTURED_FRAME, TargetRole.UNKNOWN), host_received_ns,
+        )
+        receipt = capability.persist(scope, received)
+        if (
+            type(receipt) is not DurableReceipt or receipt.key != received.key
+            or receipt.raw != RawObject.from_bytes(capability.site_uuid, payload)
+        ):
+            raise ValueError("Syslog durable receipt does not match the admitted application payload")
+        return receipt
