@@ -80,6 +80,7 @@ class RegisteredShardProfile:
     max_record_bytes: int
     max_raw_bytes: int
     require_single_lf: bool = False
+    require_utf8: bool = False
 
     def __post_init__(self) -> None:
         _token(self.selector)
@@ -88,7 +89,7 @@ class RegisteredShardProfile:
                 or type(self.max_records) is not int or not 1 <= self.max_records <= MAX_SEALED_RECEIPTS
                 or type(self.max_record_bytes) is not int or not 1 <= self.max_record_bytes <= _MAX_RESPONSE
                 or type(self.max_raw_bytes) is not int or not self.max_record_bytes <= self.max_raw_bytes <= MAX_SEALED_RAW_BYTES
-                or type(self.require_single_lf) is not bool):
+                or type(self.require_single_lf) is not bool or type(self.require_utf8) is not bool):
             raise ValueError("registered shard profile requires a bounded descriptor and record contract")
 
 
@@ -241,6 +242,11 @@ def _audit(file, manifest: dict, seal: GenerationSeal, collected: list[Received]
         raw = _manifest_frame(file, raw_size)
         if shard is not None and shard.require_single_lf and (not raw.endswith(b"\n") or raw.count(b"\n") != 1):
             raise ValueError("unterminated or combined output record in registered shard")
+        if shard is not None and shard.require_utf8:
+            try:
+                raw.decode("utf-8", errors="strict")
+            except UnicodeError as exc:
+                raise ValueError("record is not the registered UTF-8 adapter text") from exc
         expected = ObservationKey(seal.stream, sequence)
         fields = json.loads(metadata)
         received = Received(

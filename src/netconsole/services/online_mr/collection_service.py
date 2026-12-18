@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import time
 from datetime import datetime
+from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import Callable
 
@@ -11,7 +12,8 @@ from netconsole.models.online_mr_models import STATE_FAILED, OnlineMrConnectionC
 from netconsole.services.online_mr.collection_models import snapshot_to_payload
 from netconsole.services.online_mr.collection_packager import OnlineMrCollectionPackager
 from netconsole.services.online_mr.traffic_coordinator import OnlineMrTrafficCoordinator
-from netconsole.services.online_mr.v2_mesh_stream import MrMeshStreamCapture
+from netconsole.services.online_mr.v2_mesh_stream import MrChannelBusyStreamCapture, MrMeshStreamCapture
+from netconsole.services.online_mr.v2_repeat_transfer import MrRepeatHandoff, export_native_mr_repeat
 from netconsole.services.online_mr.v2_switch_history import MrSwitchHistoryCapture
 from netconsole.services.online_mr_collector import ConnectionFactory, OnlineMrCollector
 from netconsole.services.online_mr_session_store import OnlineMrSessionStore
@@ -31,6 +33,7 @@ class OnlineMrCollectionService:
         clock: Callable[[], float] | None = None,
         v2_switch_history: MrSwitchHistoryCapture | None = None,
         v2_mesh_stream: MrMeshStreamCapture | None = None,
+        v2_channel_busy_stream: MrChannelBusyStreamCapture | None = None,
     ) -> None:
         self.store = store
         self.connection_factory = connection_factory
@@ -39,6 +42,14 @@ class OnlineMrCollectionService:
         self.clock = clock or time.monotonic
         self.v2_switch_history = v2_switch_history
         self.v2_mesh_stream = v2_mesh_stream
+        self.v2_channel_busy_stream = v2_channel_busy_stream
+
+    def export_v2_repeat_handoff(self, destination: Path) -> MrRepeatHandoff:
+        """Private TEST action on the one normally stopped service capture."""
+        capture = self.v2_mesh_stream or self.v2_channel_busy_stream
+        if capture is None or self.v2_mesh_stream is not None and self.v2_channel_busy_stream is not None:
+            raise ValueError("exactly one native Online MR sender lane required")
+        return export_native_mr_repeat(capture, destination)
 
     def run(
         self,
@@ -257,6 +268,7 @@ class OnlineMrCollectionService:
             session_created_callback=on_session_created,
             v2_switch_history=self.v2_switch_history,
             v2_mesh_stream=self.v2_mesh_stream,
+            v2_channel_busy_stream=self.v2_channel_busy_stream,
         )
         monitor = Thread(target=monitor_cancel, name="online-mr-job-cancel-monitor", daemon=True)
         monitor.start()
