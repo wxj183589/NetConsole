@@ -8,6 +8,9 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Event, Lock
 
+from netconsole.application.rail_transit.v2_multi_source_capture import (
+    MultiSourceCapturePlan, MultiSourceCaptureResult, execute_capture_plan,
+)
 from netconsole.core.v2_collection_engine import (
     Capture,
     CollectionEngine,
@@ -18,6 +21,7 @@ from netconsole.core.v2_collection_engine import (
     ObservationKey,
     Received,
     SegmentState,
+    SourceCaptureProgress,
     StreamKey,
     TransferState,
     VerifiedReplay,
@@ -109,6 +113,7 @@ class GroundV2Wiring:
     engine: CollectionEngine
     # Factories run/recover only an explicitly enrolled local TEST job.
     capture: Callable[[], CapturePorts] | None = None
+    capture_plan: Callable[[], MultiSourceCapturePlan] | None = None
     replay: Callable[[], ReplayPorts] | None = None
     optical_replay: H3COpticalReplay | None = None
     syslog_replay: SyslogHistoryReplay | None = None
@@ -138,14 +143,18 @@ class GroundV2Wiring:
                 raise ValueError("native replay must match the two independent site pins")
         if sum(port is not None for port in (self.replay, self.optical_replay, self.syslog_replay)) > 1:
             raise ValueError("choose one trusted replay capability for this product process")
-        if not (self.optical_replay or self.syslog_replay or any(callable(x) for x in (self.capture, self.replay, self.standard))):
+        if self.capture_plan is not None and (not callable(self.capture_plan) or self.capture is not None):
+            raise ValueError("choose one registered single-source or multi-source capture")
+        if not (self.optical_replay or self.syslog_replay or any(
+            callable(x) for x in (self.capture, self.capture_plan, self.replay, self.standard)
+        )):
             raise ValueError("explicit Ground capabilities required")
 
     def ports(self, site_name: str) -> GroundV2ModePorts | None:
         if site_name != self.legacy_site:
             return None
         return GroundV2ModePorts(
-            collect_only=self._capture if self.capture is not None else None,
+            collect_only=self._capture if self.capture is not None or self.capture_plan is not None else None,
             offline_replay=self._replay if any((self.replay, self.optical_replay, self.syslog_replay)) else None,
             status=self.runs.status if self.runs is not None else None,
             stop=self.runs.stop if self.runs is not None else None,
@@ -266,6 +275,8 @@ class GroundV2Wiring:
         return self._start(site, CollectionMode.COLLECT_ONLY, lambda stop, observe: self._collect(site, stop, observe))
 
     def _collect(self, site: str, stop: Event, observe: Callable[[CollectionProgress], None] | None) -> CollectionProgress:
+        if self.capture_plan is not None:
+            return self._collect_many(site, stop, observe)
         if site != self.legacy_site or self.capture is None:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 采集任务绑定不可用", status_code=409)
         opts = self.capture()
@@ -313,6 +324,28 @@ class GroundV2Wiring:
             return replace(outcome, raw_transfer_state=TransferState.EXPORT_UNCONFIRMED,
                            last_issue=CollectionIssue.EXPORT_UNCONFIRMED, failed=outcome.failed + 1)
         return replace(outcome, raw_transfer_state=TransferState.EXPORTED)
+
+    def _collect_many(self, site: str, stop: Event,
+                      observe: Callable[[CollectionProgress], None] | None) -> CollectionProgress:
+        if site != self.legacy_site or self.capture_plan is None:
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "多源计划未绑定此局点", status_code=409)
+        plan = self.capture_plan()
+        if type(plan) is not MultiSourceCapturePlan or plan.authority_site != self.authority_site:
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "多源计划与当前权威局点不符", status_code=409)
+
+        def measured(result: MultiSourceCaptureResult) -> CollectionProgress:
+            return replace(result.progress, source_counts=tuple(
+                SourceCaptureProgress(source.name, source.progress.received, source.progress.persisted,
+                                      source.progress.failed, source.progress.last_issue,
+                                      source.progress.raw_segment_state)
+                for source in result.sources
+            ))
+
+        result = execute_capture_plan(
+            plan, engine=self.engine, stop=stop, pressure=self._pressure if self.resource_probe is not None else None,
+            observe_sources=(lambda snapshot: observe(measured(snapshot))) if observe is not None else None,
+        )
+        return measured(result)
 
     def _replay(self, site: str) -> GroundActionResponseDTO:
         return self._start(site, CollectionMode.OFFLINE_REPLAY, lambda stop, observe: self._play(site, stop, observe))

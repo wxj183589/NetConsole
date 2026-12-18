@@ -211,6 +211,13 @@ onBeforeUnmount(() => {
       </template>
       <template v-if="displayedProgress.last_issue"><dt>最近问题</dt><dd>{{ displayedProgress.last_issue }}</dd></template>
     </dl>
+    <ul v-if="displayedProgress?.source_counts?.length" aria-label="本次任务逐源状态">
+      <li v-for="source in displayedProgress.source_counts" :key="source.name">
+        {{ source.name }}：已接收 {{ source.received }}，已确认持久化 {{ source.persisted }}，失败 {{ source.failed }}
+        <span v-if="source.raw_segment_state"> · {{ segmentLabels[source.raw_segment_state] }}</span>
+        <span v-if="source.last_issue"> · {{ source.last_issue }}</span>
+      </li>
+    </ul>
     <p v-if="error" role="alert">{{ error }}</p>
     <GroundResourceReadout v-if="capability?.can_resources" :site-id="capability.site_id" />
   </section>

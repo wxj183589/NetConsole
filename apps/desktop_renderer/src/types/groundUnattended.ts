@@ -550,6 +550,10 @@ export interface GroundModeProgress {
   duplicate_raw_receipts: number
   raw_segment_state?: 'SEALED' | 'SEALED_PARTIAL' | 'NOT_SEALED' | 'SEAL_FAILED' | null
   raw_transfer_state?: 'EXPORTED' | 'NOT_EXPORTED' | 'EXPORT_UNCONFIRMED' | null
+  source_counts?: Array<{
+    name: string; received: number; persisted: number; failed: number; last_issue: string | null
+    raw_segment_state: 'SEALED' | 'SEALED_PARTIAL' | 'NOT_SEALED' | 'SEAL_FAILED' | null
+  }>
   last_issue: string | null
 }
 

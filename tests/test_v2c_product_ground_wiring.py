@@ -493,3 +493,72 @@ def test_product_isolated_standard_strict_body_receipts_before_real_parser_and_p
         after_shutdown = wiring.ports(DEFAULT_SITE).isolated_standard(DEFAULT_SITE)
         assert after_shutdown.state == "ERROR" and after_shutdown.progress.last_issue.value == "CANCELLED"
         assert len(factory_threads) == count_at_shutdown
+
+
+@pytest.mark.skipif(os.name != "posix", reason="product multi-source capture requires isolated POSIX")
+def test_actual_ground_managed_mode_starts_two_scoped_sources_in_one_task(monkeypatch):
+    from threading import Barrier
+    from time import monotonic, sleep
+
+    from netconsole.application.rail_transit.v2_multi_source_capture import CaptureLane, MultiSourceCapturePlan
+    from netconsole.services.v2_ground_run_registry import GroundRunRegistry
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    for key in ("NETCONSOLE_ACTIVE_SITE_ID", "NETCONSOLE_SITE_DATA_MODE", "NETCONSOLE_V2_REPOSITORY_PROFILE"):
+        monkeypatch.delenv(key, raising=False)
+    task = repository_workspace_root() / "test-data" / "NetConsole" / "_runs" / "c13-multi-source-product"
+    task.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=task) as tmp:
+        root = Path(tmp).resolve()
+        active, job_dir = root / "active", root / "jobs"
+        job_dir.mkdir(mode=0o700)
+        monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+        shadow = Shadow(root / "v2-shadow", uid(1))
+        shadow.create()
+        monkeypatch.setenv("NETCONSOLE_V2_REPOSITORY_ROOT", str(shadow.root))
+        monkeypatch.setenv("NETCONSOLE_V2_SITE_UUID", shadow.site)
+        runs = GroundRunRegistry(job_dir, active_data_root=active)
+        both_running = Barrier(2, timeout=3)
+        payload = b"same bytes, noninterchangeable source roles\r\n"
+        lanes = []
+        for name, source, role, kind in (
+            ("quick_ping", 2, TargetRole.PRIMARY, CaptureFormat.PROCESS_OUTPUT_BYTES),
+            ("syslog", 5, TargetRole.UNKNOWN, CaptureFormat.SYSLOG_APPLICATION_BYTES),
+        ):
+            scope = StreamKey(shadow.site, uid(source), uid(3), uid(4))
+            sink = FileReceiptSink(root / "v2-capture", scope)
+
+            def read(selector, _timeout, _stop, *, source_name=name, f=kind, r=role):
+                assert selector == source_name
+                both_running.wait()
+                return Capture(payload, f, r)
+
+            lanes.append(CaptureLane(name, scope, (name,), read, sink.commit, kind, role, segment=sink))
+        plan = MultiSourceCapturePlan(shadow.site, tuple(lanes))
+        wiring = GroundV2Wiring(DEFAULT_SITE, shadow.site, CollectionEngine(), capture_plan=lambda: plan, runs=runs)
+        app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=active), ground_v2_wiring=wiring)
+        params = {"mode": "COLLECT_ONLY", "expected_site_id": DEFAULT_SITE}
+        with TestClient(app) as client:
+            started = client.post(API + "/start", json=params)
+            assert started.status_code == 202, started.text
+            run_url = API + "/execution-runs/" + started.json()["run_id"]
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                action = client.get(run_url, params=params).json()
+                if action["state"] in ("COMPLETED", "FAILED", "CANCELLED"):
+                    break
+                sleep(0.02)
+            assert action["state"] == "COMPLETED", action
+            progress = action["progress"]
+            assert (progress["received"], progress["persisted"], progress["parsed"], progress["projected"]) == (2, 2, 0, 0)
+            assert "raw_segment_state" not in progress and "raw_transfer_state" not in progress
+            assert [(item["name"], item["persisted"], item["raw_segment_state"]) for item in progress["source_counts"]] == [
+                ("quick_ping", 1, "SEALED"), ("syslog", 1, "SEALED")
+            ]
+        for lane in lanes:
+            item = lane.segment.replay(ObservationKey(lane.stream, 1)).received
+            assert (item.capture.format, item.capture.role, item.capture.payload) == (
+                lane.expected_format, lane.expected_role, payload,
+            )

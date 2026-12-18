@@ -126,6 +126,16 @@ class VerifiedReplay:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceCaptureProgress:
+    name: str
+    received: int
+    persisted: int
+    failed: int
+    last_issue: CollectionIssue | None
+    raw_segment_state: SegmentState | None
+
+
+@dataclass(frozen=True, slots=True)
 class CollectionProgress:
     received: int = 0
     persisted: int = 0
@@ -139,6 +149,7 @@ class CollectionProgress:
     deferred: int = 0
     raw_segment_state: SegmentState | None = None
     raw_transfer_state: TransferState | None = None
+    source_counts: tuple[SourceCaptureProgress, ...] = ()
 
     @property
     def unfinished_raw(self) -> int:

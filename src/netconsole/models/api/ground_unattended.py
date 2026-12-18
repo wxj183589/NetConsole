@@ -1301,6 +1301,25 @@ class GroundActionResponseDTO(ApiModel):
     message: str = ""
 
 
+class GroundModeSourceProgressDTO(ApiModel):
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    received: int = Field(ge=0, strict=True)
+    persisted: int = Field(ge=0, strict=True)
+    failed: int = Field(ge=0, strict=True)
+    last_issue: CollectionIssue | None = None
+    raw_segment_state: SegmentState | None = None
+
+    @model_validator(mode="after")
+    def validate_receipts(self) -> GroundModeSourceProgressDTO:
+        if self.persisted > self.received:
+            raise ValueError("source persistence exceeds received observations")
+        if self.raw_segment_state in (SegmentState.SEALED, SegmentState.SEALED_PARTIAL) and (
+            self.received != self.persisted or self.persisted == 0
+        ):
+            raise ValueError("source seal requires confirmed raw")
+        return self
+
+
 class GroundModeProgressDTO(ApiModel):
     """Measured counts from one bounded engine invocation, not site totals."""
 
@@ -1313,13 +1332,20 @@ class GroundModeProgressDTO(ApiModel):
     last_issue: CollectionIssue | None
     raw_segment_state: SegmentState | None = Field(default=None, exclude_if=lambda value: value is None)
     raw_transfer_state: TransferState | None = Field(default=None, exclude_if=lambda value: value is None)
+    source_counts: list[GroundModeSourceProgressDTO] = Field(default_factory=list, max_length=4, exclude_if=lambda value: not value)
 
     @classmethod
     def from_engine(cls, progress: CollectionProgress) -> GroundModeProgressDTO:
         return cls(received=progress.received, persisted=progress.persisted, parsed=progress.parsed,
                    projected=progress.projected, failed=progress.failed,
                    duplicate_raw_receipts=progress.replayed, last_issue=progress.last_issue,
-                   raw_segment_state=progress.raw_segment_state, raw_transfer_state=progress.raw_transfer_state)
+                   raw_segment_state=progress.raw_segment_state, raw_transfer_state=progress.raw_transfer_state,
+                   source_counts=[
+                       GroundModeSourceProgressDTO(
+                           name=s.name, received=s.received, persisted=s.persisted, failed=s.failed,
+                           last_issue=s.last_issue, raw_segment_state=s.raw_segment_state,
+                       ) for s in progress.source_counts
+                   ])
 
 
 class GroundMeasuredModeResponseDTO(GroundActionResponseDTO):
@@ -1365,6 +1391,14 @@ class GroundModeRunStatusDTO(ApiModel):
 def _validate_mode_progress(mode: CollectionMode, p: GroundModeProgressDTO) -> None:
     if not (p.projected <= p.parsed <= p.persisted <= p.received and p.duplicate_raw_receipts <= p.persisted):
         raise ValueError("invalid engine stage counts")
+    if p.source_counts and (
+        mode is not CollectionMode.COLLECT_ONLY
+        or len({s.name for s in p.source_counts}) != len(p.source_counts)
+        or sum(s.received for s in p.source_counts) != p.received
+        or sum(s.persisted for s in p.source_counts) != p.persisted
+        or sum(s.failed for s in p.source_counts) > p.failed
+    ):
+        raise ValueError("source observations do not reconcile with isolated capture totals")
     if mode is CollectionMode.COLLECT_ONLY and (p.parsed or p.projected):
         raise ValueError("collect-only cannot report business processing")
     if (p.raw_segment_state is not None or p.raw_transfer_state is not None) and mode is not CollectionMode.COLLECT_ONLY:

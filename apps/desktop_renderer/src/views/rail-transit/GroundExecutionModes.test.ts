@@ -75,7 +75,11 @@ describe('existing Ground route mode selection', () => {
     api.start.mockResolvedValueOnce({
       state: 'ERROR', message: '采集中止', mode: 'COLLECT_ONLY',
       progress: { received: 1, persisted: 1, parsed: 0, projected: 0, failed: 0,
-        duplicate_raw_receipts: 0, last_issue: 'CANCELLED', raw_segment_state: 'SEALED_PARTIAL', raw_transfer_state: 'NOT_EXPORTED' },
+        duplicate_raw_receipts: 0, last_issue: 'CANCELLED', raw_segment_state: 'SEALED_PARTIAL', raw_transfer_state: 'NOT_EXPORTED',
+        source_counts: [
+          { name: 'quick_ping', received: 1, persisted: 1, failed: 0, last_issue: 'CANCELLED', raw_segment_state: 'SEALED_PARTIAL' },
+          { name: 'syslog', received: 0, persisted: 0, failed: 0, last_issue: 'CANCELLED', raw_segment_state: 'NOT_SEALED' },
+        ] },
     })
     const wrapper = mount(GroundExecutionModes, options)
     await flushPromises()
@@ -84,6 +88,9 @@ describe('existing Ground route mode selection', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('已封存确认数据，采集未完整完成')
     expect(wrapper.text()).toContain('本次未生成导出包')
+    const sourceRows = wrapper.get('[aria-label="本次任务逐源状态"]')
+    expect(sourceRows.text()).toContain('quick_ping：已接收 1，已确认持久化 1')
+    expect(sourceRows.text()).toContain('syslog：已接收 0，已确认持久化 0')
     wrapper.unmount()
   })
   it('invalidates old-site capability on site switch even when discovery fails', async () => {
