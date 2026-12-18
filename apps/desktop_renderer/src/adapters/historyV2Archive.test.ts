@@ -33,10 +33,7 @@ describe('archive ground history adapter', () => {
     expect(result.source_mode).toBe('archive-read-only')
     expect(mockedApiRequest).toHaveBeenCalledTimes(1)
     const path = mockedApiRequest.mock.calls[0]![0]
-    expect(path).toContain('/api/rail-transit/ground-unattended/history-v2/archive?')
-    expect(path).toContain('metric=ping_rtt')
-    expect(path).toContain('metric=quick_ping_rtt')
-    expect(path).not.toContain('metric=heartbeat_rtt')
+    expect(path).toBe('/api/rail-transit/ground-unattended/history-v2/archive?mr_id=MR-01&start_time=2026-12-10T00%3A00%3A00.000Z&end_time=2026-12-10T01%3A00%3A00.000Z&resolution=1m&limit=4000&metric=ping_rtt&metric=quick_ping_rtt')
   })
 
   it('segments a 24-hour query with inclusive deduplicated boundaries and ordered output', async () => {

@@ -313,3 +313,65 @@ def test_scoped_archive_unknown_rtt_with_success_is_not_projected_as_zero(tmp_pa
     result = service.query(metrics=["ping_rtt"], resolution="1m", target_ip="10.0.0.1",
                            start_time="2026-11-20T08:59:00Z", end_time="2026-11-20T09:03:00Z")
     assert [p["value"] for p in result["points"]] == [11, None, 31]
+
+
+def test_archive_http_loss_context_retains_reported_clocks_only_on_request(tmp_path, monkeypatch):
+    from netconsole.backend.api.main import create_app
+    from netconsole.core.paths import PathResolver
+    from netconsole.core.runtime_mode import RuntimeMode
+
+    def seed(db):
+        for row in (
+            (2, "hzl10", "2026-11-20T17:00:04+08:00", "mr-1"),
+            (3, "other-line", "2026-11-20T17:00:04+08:00", "mr-1"),
+            (4, "hzl10", "2026-11-20T17:00:04+08:00", "other-mr"),
+            # A projected timestamp alone cannot establish the original offset.
+            (5, "hzl10", "2026-11-20 09:00:04", "mr-1"),
+        ):
+            db.execute(
+                "INSERT INTO ground_unattended_events (id,site_id,ts,mr_id,event_type,title) "
+                "VALUES (?,?,?,?,'observation','archive event')", row,
+            )
+
+    root = _archive_fixture(tmp_path, seed=seed)
+    original = (root / "index.sqlite").read_bytes()
+    monkeypatch.setenv(ARCHIVE_ROOT_ENV, str(root))
+    app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=tmp_path / "isolated-app"))
+    url = "/api/rail-transit/ground-unattended/history-v2/archive"
+    params = {"expected_site_id": "hzl10", "mr_id": "mr-1", "metric": "ping_loss", "resolution": "raw",
+              "start_time": "2026-11-20T09:00:00Z", "end_time": "2026-11-20T09:02:00Z"}
+    with TestClient(app) as client:
+        app.state.ground_unattended_application_service = SimpleNamespace(current_site_id=lambda: "hzl10")
+
+        def query(**extra):
+            response = client.get(url, params=params | extra)
+            assert response.status_code == 200, response.text
+            if extra.get("archive_clock_evidence"):
+                assert response.headers["Cache-Control"] == "no-store"
+            else:
+                assert "Cache-Control" not in response.headers
+            return response.json()
+
+        legacy = query()
+        assert "archive_clock_evidence" not in legacy["query"]
+        assert all("archive_timestamp" not in row for row in legacy["points"] + legacy["events"])
+        def deny_response_cache(*args, **kwargs):
+            pytest.fail("evidence request attempted to use the response cache")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(GroundArchiveHistoryV2Service, "_query_cache_get", deny_response_cache)
+            patch.setattr(GroundArchiveHistoryV2Service, "_query_cache_set", deny_response_cache)
+            proof = query(archive_clock_evidence=True)
+            assert query(archive_clock_evidence=True) == proof
+        assert proof["cache"] == "miss" and proof["query"]["archive_clock_evidence"]
+        assert proof["points"][0]["archive_timestamp"] == "2026-11-20T17:00:00+08:00"
+        events = {row["event_id"]: row for row in proof["events"]}
+        assert set(events) == {"archive-event-1", "archive-event-2", "archive-event-5"}
+        assert events["archive-event-2"]["archive_timestamp"] == "2026-11-20T17:00:04+08:00"
+        assert events["archive-event-2"]["timestamp"] == "2026-11-20T09:00:04.000Z"
+        assert events["archive-event-5"]["archive_timestamp"] == "2026-11-20 09:00:04"
+        assert query() == legacy | {"cache": "hit"}
+        for extra in ({"target_ip": "10.0.0.1"}, {"expected_site_id": ""}):
+            assert client.get(url, params=params | extra | {"archive_clock_evidence": True}).status_code == 400
+        assert client.get(url, params=params | {"expected_site_id": "other-line", "archive_clock_evidence": True}).status_code == 409
+    assert (root / "index.sqlite").read_bytes() == original

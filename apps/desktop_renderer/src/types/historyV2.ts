@@ -73,6 +73,7 @@ export interface HistoryV2Viewport {
 }
 
 export interface HistoryV2Query {
+  archive_clock_evidence?: boolean
   source_id?: string
   site_id?: string
   data_root_scope?: string
@@ -97,6 +98,7 @@ export interface HistoryV2Query {
 }
 
 export interface HistoryV2Point {
+  archive_timestamp?: string
   timestamp: string
   metric: string
   value: number | null
@@ -109,6 +111,7 @@ export interface HistoryV2Point {
 }
 
 export interface HistoryV2Event {
+  archive_timestamp?: string
   event_id: string
   timestamp: string
   event_type: string
@@ -133,6 +136,8 @@ export interface HistoryV2Result {
   cache: 'hit' | 'miss'
   source_mode: HistoryV2SourceMode
   business_context?: HistoryV2BusinessContext
+  /** Only set after each Ground archive segment confirms its actual overview scope. */
+  verifiedOverviewSite?: string
   source_status?: string
   page_info?: { count: number; total?: number | null }
   mesh_links?: MeshLinkDetail[]

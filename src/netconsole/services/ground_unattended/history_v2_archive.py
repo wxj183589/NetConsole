@@ -187,6 +187,7 @@ class GroundArchiveHistoryV2Service:
         limit: int = 6000,
         should_cancel: Any = None,
         target_ip: str = "",
+        archive_clock_evidence: bool = False,
     ) -> dict[str, Any]:
         self._raise_if_cancelled(should_cancel)
         if resolution not in {"raw", "1m", "5m", "1h"}:
@@ -207,8 +208,10 @@ class GroundArchiveHistoryV2Service:
         if not selected:
             selected = ["ping_rtt", "ping_loss", "mr_online", "mesh_state"]
         limit = max(100, min(int(limit or 6000), 10000))
+        with_clocks = archive_clock_evidence and not target_ip
         cache_key = None
-        if not target_ip:
+        # Explicit evidence reads must neither populate nor hit the legacy cache.
+        if not target_ip and not with_clocks:
             cache_key = self._query_cache_key(selected, start_time, end_time, resolution, mr_id, limit)
             cached = self._query_cache_get(cache_key)
             if cached is not None:
@@ -224,7 +227,7 @@ class GroundArchiveHistoryV2Service:
             metric_budget = max(1, limit // max(1, len(selected)))
             ping_metrics = {metric for metric in selected if metric in {"ping_rtt", "ping_loss"}}
             ping_points = (
-                self._ping_points_for_metrics(connection, ping_metrics, start, end, resolution, mr_id, metric_budget, target_ip)
+                self._ping_points_for_metrics(connection, ping_metrics, start, end, resolution, mr_id, metric_budget, target_ip, with_clocks)
                 if ping_metrics else {}
             )
             for metric in selected:
@@ -236,7 +239,7 @@ class GroundArchiveHistoryV2Service:
                 elif metric == "mesh_state":
                     points.extend(self._mesh_points(connection, start, end, mr_id, metric_budget))
             points.sort(key=lambda item: (str(item["timestamp"]), str(item["metric"]), str(item.get("aggregation_type", ""))))
-            events = [] if target_ip else self._events(connection, start, end, mr_id, min(1000, limit))
+            events = [] if target_ip else self._events(connection, start, end, mr_id, min(1000, limit), with_clocks)
             self._raise_if_cancelled(should_cancel)
             result = {
                 "domain": "ground",
@@ -244,6 +247,7 @@ class GroundArchiveHistoryV2Service:
                     "source_id": f"ground.{self.site_id}.archive",
                     "site_id": self.site_id,
                     "mr_id": mr_id,
+                    **({"archive_clock_evidence": True} if with_clocks else {}),
                     **({"target_ip": target_ip} if target_ip else {}),
                     "metric": selected,
                     "start_time": start.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
@@ -432,6 +436,7 @@ class GroundArchiveHistoryV2Service:
         mr_id: str,
         budget: int,
         target_ip: str = "",
+        with_clocks: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
         bucket = "ap_segment" if resolution == "raw" else ("5m" if resolution in {"5m", "1h"} else "1m")
         mr_where, mr_params = self._where_mr(mr_id)
@@ -478,7 +483,10 @@ class GroundArchiveHistoryV2Service:
                 raw_ref += "&" + urlencode({"site_id": self.site_id, "bucket_kind": bucket, "target_ip": target_ip, "mr_id": mr_id})
             if "ping_loss" in output:
                 value = row["loss_rate_percent"]
-                output["ping_loss"].append(self._point(base, "ping_loss", value, "%", "min_max", raw_ref))
+                point = self._point(base, "ping_loss", value, "%", "min_max", raw_ref)
+                if with_clocks and len(row["bucket_start"]) <= 64:
+                    point["archive_timestamp"] = row["bucket_start"]
+                output["ping_loss"].append(point)
             if "ping_rtt" in output:
                 values = [(row["min_rtt_ms"], "min_max"), (row["avg_rtt_ms"], "first"), (row["max_rtt_ms"], "min_max")]
                 bucket_end = _parse_time(row["bucket_end"]) or base
@@ -552,6 +560,7 @@ class GroundArchiveHistoryV2Service:
 
     def _events(
         self, connection: sqlite3.Connection, start: datetime, end: datetime, mr_id: str, limit: int,
+        with_clocks: bool = False,
     ) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
         mr_where, mr_params = self._where_mr(mr_id)
@@ -571,6 +580,7 @@ class GroundArchiveHistoryV2Service:
             events.append({
                 "event_id": f"archive-event-{row['id']}",
                 "timestamp": stamp,
+                **({"archive_timestamp": row["ts"]} if with_clocks and len(row["ts"]) <= 64 else {}),
                 "event_type": str(row["event_type"] or "archive_event"),
                 "metric_id": "mr_online" if "online" in str(row["event_type"] or "") else "mesh_state",
                 "label": str(row["title"] or row["event_type"] or "历史事件"),

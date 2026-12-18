@@ -521,6 +521,7 @@ def history(
 @router.get("/history-v2/archive")
 async def history_v2_archive(
     request: Request,
+    response: Response,
     metric: list[str] = Query(default=[]),
     target_ip: str = Query(default="", max_length=64),
     expected_site_id: str = Query(default="", max_length=255),
@@ -529,8 +530,13 @@ async def history_v2_archive(
     end_time: str = Query(default="", max_length=64),
     resolution: Literal["raw", "1m", "5m", "1h"] = Query(default="1m"),
     limit: int = Query(default=6000, ge=100, le=10000),
+    archive_clock_evidence: bool = False,
 ):
     """Read HZL10 History V2 from an explicitly configured immutable archive root."""
+    if archive_clock_evidence:
+        if not expected_site_id or target_ip:
+            raise HTTPException(status_code=400, detail="时间证据仅支持已指定局点的归档总览")
+        response.headers["Cache-Control"] = "no-store"
     cancel = Event()
 
     async def watch_disconnect() -> None:
@@ -554,6 +560,7 @@ async def history_v2_archive(
                 resolution=resolution,
                 limit=limit,
                 should_cancel=cancel.is_set,
+                archive_clock_evidence=archive_clock_evidence,
             )
         )
     except GroundArchiveHistoryV2Error as exc:

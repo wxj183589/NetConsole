@@ -218,6 +218,8 @@ export class ArchiveGroundDataAdapter implements HistoryV2Adapter {
 
   async query(query: HistoryV2Query, signal?: AbortSignal): Promise<HistoryV2Result> {
     if (signal?.aborted) throw new DOMException('History V2 query cancelled', 'AbortError')
+    const clockEvidence = query.archive_clock_evidence === true
+    if (clockEvidence && (!query.site_id || query.target_ip)) throw new Error('时间证据仅支持已指定局点的归档总览')
     const segments = splitHistoryQuery(query.start_time, query.end_time)
     const segmentLimit = Math.max(100, Math.ceil(query.limit / segments.length))
     const results: HistoryV2Result[] = []
@@ -230,6 +232,10 @@ export class ArchiveGroundDataAdapter implements HistoryV2Adapter {
         resolution: query.resolution,
         limit: String(segmentLimit),
       })
+      if (clockEvidence && query.site_id) {
+        params.set('archive_clock_evidence', 'true')
+        params.set('expected_site_id', query.site_id)
+      }
       if (query.target_ip) {
         if (!query.site_id) throw new Error('未选择局点，无法按目标 IP 查询')
         params.set('target_ip', query.target_ip)
@@ -238,15 +244,23 @@ export class ArchiveGroundDataAdapter implements HistoryV2Adapter {
       for (const metric of canonicalizeHistoryV2Metrics('ground', query.metric || [])) params.append('metric', metric)
       const result = await apiRequest<HistoryV2Result>(
         `/api/rail-transit/ground-unattended/history-v2/archive?${params.toString()}`,
-        { signal, queryTimeoutMs: 60_000 },
+        { signal, queryTimeoutMs: 60_000, ...(clockEvidence ? { cache: 'no-store' } : {}) },
       )
       if (signal?.aborted) throw new DOMException('History V2 query cancelled', 'AbortError')
       if (query.target_ip && (result.query.target_ip !== query.target_ip || result.query.site_id !== query.site_id)) {
         throw new Error('归档未确认所选局点和目标 IP，未显示未筛选的数据')
       }
+      // Check actual response before merging: merge retains the requested query.
+      if (clockEvidence && (result.domain !== 'ground' || result.source_mode !== 'archive-read-only' ||
+        result.query?.site_id !== query.site_id || result.query.target_ip ||
+        result.query.archive_clock_evidence !== true || result.query.mr_id !== (query.mr_id || ''))) {
+        throw new Error('归档未确认本次局点、MR 范围或时间证据，未显示证据；可退出重试')
+      }
       results.push(result)
     }
-    return mergeHistoryQuerySegments(query, results)
+    const merged = mergeHistoryQuerySegments(query, results)
+    if (clockEvidence) merged.verifiedOverviewSite = query.site_id
+    return merged
   }
 }
 

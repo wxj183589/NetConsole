@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDown, ArrowUp, Refresh, Plus } from '@element-plus/icons-vue'
 import HistoryV2TimeNavigator from '../../components/charts/HistoryV2TimeNavigator.vue'
+import GroundLossEventContext from './GroundLossEventContext.vue'
 import HistoryV2TrackCard from '../../components/charts/HistoryV2Track.vue'
 import V2PageHeader from '../../components/workspace/V2PageHeader.vue'
 import V2QueryToolbar from '../../components/workspace/V2QueryToolbar.vue'
@@ -94,6 +95,7 @@ const businessSessionId = ref('')
 const targetIp = ref('')
 const archiveTargetIp = ref('')
 const archiveTargetDraft = ref('')
+const archiveEvidenceSelected = ref(false)
 const peerApMac = ref('')
 const meshRadio = ref<number | undefined>()
 const quickTargets = computed(() => quickRuns.value.find((run) => run.run_id === businessSessionId.value)?.targets || [])
@@ -108,6 +110,8 @@ const trackDragSource = ref<HistoryV2Track | null>(null)
 const timeRangeOpen = ref(false)
 const mode = ref<'history' | 'live'>('history')
 const sourceMode = ref<HistoryV2SourceSelection>('business')
+const canSelectArchiveEvidence = computed(() => activeTab.value === 'ground' && sourceMode.value === 'archive' &&
+  !archiveTargetIp.value && siteContextState.value === 'ready' && !!activeSiteContext.value?.siteId)
 const paused = ref(false)
 const replayPlaying = ref(false)
 const replaySpeed = ref<0.5 | 1 | 2 | 5>(1)
@@ -243,6 +247,7 @@ watch(sourceMode, () => {
 })
 watch([() => activeSiteContext.value?.siteId, () => activeSiteContext.value?.revision, siteContextState], ([siteId, revision, state], [previousSiteId, previousRevision, previousState]) => {
   if (siteId === previousSiteId && revision === previousRevision && state === previousState) return
+  archiveEvidenceSelected.value = false
   stopLivePolling()
   queryRequest.cancel()
   mrSessionRequest?.abort()
@@ -395,8 +400,14 @@ function navigatePage(direction: -1 | 1): void {
   void load(true, false, { index, cursor: cursor || undefined })
 }
 
-async function load(preserveViewport = false, more = false, page?: { index: number; cursor?: string }): Promise<void> {
+function readArchiveEvidence(): void {
+  if (canSelectArchiveEvidence.value && !loading.value) void load(true, false, undefined, true)
+}
+
+async function load(preserveViewport = false, more = false, page?: { index: number; cursor?: string }, readEvidence = false): Promise<void> {
   if (siteContextState.value === 'switching') return
+  if (readEvidence && !canSelectArchiveEvidence.value) return
+  archiveEvidenceSelected.value = readEvidence
   const previousViewport = viewport.value
   const currentPage = page ? result.value : null
   const previous = more ? result.value : null
@@ -404,7 +415,8 @@ async function load(preserveViewport = false, more = false, page?: { index: numb
   const currentRequest = queryRequest.begin()
   loading.value = true
   error.value = ''
-  const query = currentPage ? { ...currentPage.query, cursor: page?.cursor }
+  const query = readEvidence ? { ...buildQuery(), archive_clock_evidence: true }
+    : currentPage ? { ...currentPage.query, cursor: page?.cursor }
     : previous ? { ...previous.query, cursor: previous.next_cursor || undefined } : buildQuery()
   try {
     const next = await createHistoryV2Adapter(activeTab.value, sourceMode.value).query(query, currentRequest.signal)
@@ -795,6 +807,19 @@ function formatTime(value: string): string {
         <p v-if="activeTab === 'ground' && sourceMode === 'archive' && archiveTargetIp" role="status">仅看目标 {{ archiveTargetIp }} 的 Ping 汇总，按时桶绘制，不是逐包采样时间。无匹配不代表离线。不叠加未关联事件，不推断设备或主备角色。</p>
         <p v-if="result?.source_status" role="status">{{ result.source_status }}</p><section class="track-toolbar"><div class="track-toolbar-main"><strong>指标轨道</strong><el-popover v-if="activeTab === item.key" v-model:visible="trackPanelOpen" placement="bottom-start" :width="650" trigger="click"><template #reference><el-button type="primary" plain size="small" :icon="Plus">添加 Track</el-button></template><div class="track-picker"><div class="track-picker-heading"><div><b>添加指标轨道</b><span>{{ metricKeys.size }} 个指标已添加 · Ping / Heartbeat 共用来源，Quick Ping 保持独立。</span></div><el-input v-model="metricSearch" size="small" clearable placeholder="搜索指标、来源或类别" /></div><div class="metric-picker-body"><nav class="metric-categories" aria-label="指标分类"><button v-for="category in metricCategories" :key="category" type="button" :class="{ 'is-active': metricCategory === category }" @click="metricCategory = category">{{ category === 'all' ? '全部' : category }}</button></nav><div class="metric-results"><div v-for="(metrics, category) in metricGroups" :key="category" class="metric-group"><span class="metric-group-title">{{ category }}</span><el-button v-for="metric in metrics" :key="metric.key" size="small" :title="`${metric.source_id} · ${metric.authoritative_source}`" :type="metricKeys.has(metric.key) ? 'success' : 'default'" :plain="!metricKeys.has(metric.key)" :disabled="metricKeys.has(metric.key) || metricUnavailable(metric)" @click="addMetric(metric)">{{ metric.label }} · {{ metric.unit }}<small>{{ metricAvailabilityLabel(metric) }}</small></el-button></div><el-empty v-if="!Object.keys(metricGroups).length" description="没有匹配指标" :image-size="40" /></div></div></div></el-popover><span>{{ visibleTrackCount }} / {{ tracks.length }} 条轨道</span><span>{{ metricKeys.size }} 个指标</span><span class="toolbar-hint">拖动 Track 标题可排序</span></div><div class="track-toolbar-actions"><el-button v-if="activeTab !== 'syslog'" text size="small" :icon="eventPanelOpen ? ArrowUp : ArrowDown" @click="eventPanelOpen = !eventPanelOpen">事件 {{ result?.events.length || 0 }}</el-button></div></section>
         <section v-if="cursorReadings.length" class="cursor-strip" aria-label="共享时间光标读数"><span class="cursor-time">{{ formatTime(selectedTime || '') }}</span><span v-for="reading in cursorReadings" :key="reading.track.id" class="cursor-reading"><b>{{ reading.track.label }}</b><span>{{ formatHistoryV2PointValue(reading.point) }}</span><small>{{ reading.point?.state ? `样本：${formatTime(reading.point.timestamp)}` : reading.point?.data_quality || 'gap' }}</small></span></section>
+        <div v-if="canSelectArchiveEvidence" role="group" aria-label="归档时间证据">
+          <button type="button" :disabled="loading" aria-label="读取邻近事件时间证据" @click="readArchiveEvidence">
+            {{ archiveEvidenceSelected ? '刷新邻近事件时间证据' : '读取邻近事件时间证据' }}
+          </button>
+          <button v-if="archiveEvidenceSelected" type="button" @click="load(true)">退出证据模式</button>
+          <span v-if="archiveEvidenceSelected && result?.verifiedOverviewSite && !loading && !error" role="status">
+            已读取时间证据；在丢包率轨道定位一个有丢包的汇总桶。
+          </span>
+        </div>
+        <GroundLossEventContext
+          v-if="archiveEvidenceSelected && canSelectArchiveEvidence && !loading && !error && result?.verifiedOverviewSite && result.verifiedOverviewSite === activeSiteContext?.siteId"
+          :result="result" :point="cursorReadings.find(row => row.track.metric === 'ping_loss')?.point || null"
+        />
         <section class="track-list"><template v-for="(track, index) in tracks" :key="track.id"><HistoryV2TrackCard v-if="result" :result="result" :track="track" :viewport="viewport" :selected-time="selectedTime" :active="!paused" :can-move-up="index > 0" :can-move-down="index < tracks.length - 1" @toggle="toggleTrack" @toggle-collapse="toggleTrackCollapse" @toggle-expand="toggleTrackExpand" @resize="resizeTrack" @remove="removeTrack" @move-up="moveTrack($event, -1)" @move-down="moveTrack($event, 1)" @select-time="selectTime" @viewport-change="handleViewportChange" @pointer-change="(time) => time && selectTime(time)" @drag-start="trackDragSource = $event" @drop-track="dropTrack" /></template><el-empty v-if="!tracks.length && !loading" description="尚未添加 Track；从上方添加指标或事件轨道" :image-size="60" /></section>
         <section v-if="result?.page_info" aria-label="历史数据分页">
           <div class="section-heading">
