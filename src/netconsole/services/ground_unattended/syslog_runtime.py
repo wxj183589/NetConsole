@@ -2543,7 +2543,7 @@ class SyslogUdpReceiver:
                     envelope, record, file_id, line_number, str(value.get("raw_persist_time") or ""),
                 )
                 next_offset = handle.tell()
-            except (KeyError, TypeError, ValueError, OSError) as exc:
+            except (KeyError, TypeError, ValueError, OSError, OverflowError, RecursionError) as exc:
                 # Do not move the cursor or expose later rows. They are already
                 # in Raw; the parser spool is only a disposable scheduling copy.
                 self._parser_spool_read_failed = True

@@ -652,7 +652,9 @@ def test_ingress_spool_disk_failure_is_a_raw_gap_not_projection_deferral(tmp_pat
     assert sum(row["record_count"] for row in receiver.repository.list_raw_files(data_type="syslog")) == 1
 
 
-@pytest.mark.parametrize("damage", ["invalid_json", "truncated", "invalid_base64", "metadata_disagrees"])
+@pytest.mark.parametrize("damage", [
+    "invalid_json", "truncated", "invalid_base64", "metadata_disagrees", "nonfinite_metadata", "excessive_nesting",
+])
 def test_damaged_parser_spool_stops_at_last_good_raw_line(tmp_path, monkeypatch, damage):
     allow_parser = threading.Event()
     run_parser = SyslogUdpReceiver._process_loop
@@ -686,10 +688,14 @@ def test_damaged_parser_spool_stops_at_last_good_raw_line(tmp_path, monkeypatch,
                 lines[1] = b"{invalid JSON}\n"
             elif damage == "truncated":
                 lines = [lines[0], lines[1][:-2]]
+            elif damage == "excessive_nesting":
+                lines[1] = b"[" * 4000 + b"0" + b"]" * 4000 + b"\n"
             else:
                 bad = json.loads(lines[1])
                 if damage == "invalid_base64":
                     bad["envelope"]["payload"] = "bad data@!"
+                elif damage == "nonfinite_metadata":
+                    bad["envelope"]["global_receive_sequence"] = float("inf")
                 else:
                     bad["envelope"]["global_receive_sequence"] += 1
                 lines[1] = json.dumps(bad).encode() + b"\n"
