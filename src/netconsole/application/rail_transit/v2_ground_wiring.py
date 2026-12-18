@@ -18,7 +18,9 @@ from netconsole.core.v2_collection_engine import (
     Received,
     StreamKey,
     VerifiedReplay,
+    check_pressure,
 )
+from netconsole.core.v2_collection_resources import Pressure
 from netconsole.core.v2_identity_contract import _uuid
 from netconsole.models.api.ground_unattended import (
     GroundActionResponseDTO,
@@ -70,6 +72,7 @@ class GroundV2Wiring:
     replay: Callable[[], ReplayPorts] | None = None
     optical_replay: H3COpticalReplay | None = None
     runs: ManagedGroundRuns | None = None
+    pressure: Callable[[], Pressure] | None = None
 
     def __post_init__(self) -> None:
         _uuid(self.authority_site)
@@ -79,6 +82,8 @@ class GroundV2Wiring:
             raise ValueError("a single exact product site must be enrolled")
         if type(self.engine) is not CollectionEngine:
             raise ValueError("bounded collection engine required")
+        if self.pressure is not None and not callable(self.pressure):
+            raise ValueError("explicit resource sampler required")
         if self.optical_replay is not None and (
             type(self.optical_replay) is not H3COpticalReplay
             or self.replay is not None
@@ -127,7 +132,7 @@ class GroundV2Wiring:
         self._require_scope(site, opts.stream)
         return self.engine.execute(
             CollectionMode.COLLECT_ONLY, stream=opts.stream, stop=stop, timeout_s=5,
-            selectors=opts.selectors, acquire=opts.read, persist=opts.confirm,
+            selectors=opts.selectors, acquire=opts.read, persist=opts.confirm, pressure=self.pressure,
         )
 
     def _replay(self, site: str) -> GroundActionResponseDTO:
@@ -136,6 +141,8 @@ class GroundV2Wiring:
     def _play(self, site: str, stop: Event) -> CollectionProgress:
         if site != self.legacy_site:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 回放任务绑定不可用", status_code=409)
+        if issue := check_pressure(self.pressure, analysis=True):
+            return CollectionProgress(last_issue=issue)
         if self.optical_replay is not None:
             # Existing Ground action can expose the explicitly scoped, completed
             # offline job without any use of its live acquisition configuration.
@@ -161,7 +168,7 @@ class GroundV2Wiring:
         self._require_scope(site, opts.stream)
         return self.engine.execute(
             CollectionMode.OFFLINE_REPLAY, stream=opts.stream, stop=stop, timeout_s=5,
-            replay=opts.load(), parse=opts.parse, project=opts.project,
+            replay=opts.load(), parse=opts.parse, project=opts.project, pressure=self.pressure,
         )
 
 

@@ -12,6 +12,7 @@ from enum import Enum
 from threading import BoundedSemaphore, Event
 from time import monotonic, time_ns
 
+from netconsole.core.v2_collection_resources import Pressure, ResourceAction
 from netconsole.core.v2_identity_contract import (
     MAX_SAFE_INTEGER,
     CaptureFormat,
@@ -51,6 +52,9 @@ class CollectionIssue(str, Enum):
     PROJECT_FAILED = "PROJECT_FAILED"
     INVALID_REPLAY = "INVALID_REPLAY"
     ANALYSIS_DEFERRED = "ANALYSIS_DEFERRED"
+    RESOURCE_HOLD = "RESOURCE_HOLD"
+    RESOURCE_STOP = "RESOURCE_STOP"
+    RESOURCE_UNAVAILABLE = "RESOURCE_UNAVAILABLE"
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +141,24 @@ class Limits:
             raise ValueError("aggregate raw admission budget exceeds 64 MiB")
 
 
+def check_pressure(probe: Callable[[], Pressure] | None, *, analysis: bool) -> CollectionIssue | None:
+    if probe is None:
+        return None
+    try:
+        result = probe()
+    except (OSError, RuntimeError, ValueError):
+        return CollectionIssue.RESOURCE_UNAVAILABLE
+    if type(result) is not Pressure:
+        return CollectionIssue.RESOURCE_UNAVAILABLE
+    if result.action is ResourceAction.STOP_CAPTURE:
+        return CollectionIssue.RESOURCE_STOP
+    if result.action is ResourceAction.HOLD_NEW_CAPTURE:
+        return CollectionIssue.RESOURCE_HOLD
+    if analysis and not result.may_start_analysis:
+        return CollectionIssue.ANALYSIS_DEFERRED
+    return None
+
+
 class CollectionEngine:
     """One in-flight raw response per admitted job; no internal wait queue."""
 
@@ -161,6 +183,7 @@ class CollectionEngine:
         parse: Callable[[Received], object] | None = None,
         project: Callable[[ObservationKey, object], None] | None = None,
         dispatch: Callable[[Received, DurableReceipt], DispatchAdmission] | None = None,
+        pressure: Callable[[], Pressure] | None = None,
     ) -> CollectionProgress:
         """Run an explicit mode using bounded adapter-supplied capabilities.
 
@@ -169,6 +192,8 @@ class CollectionEngine:
         """
         if type(mode) is not CollectionMode or type(stream) is not StreamKey:
             raise ValueError("explicit mode and stream required")
+        if pressure is not None and not callable(pressure):
+            raise ValueError("explicit resource sampler required")
         if not isinstance(stop, Event):
             raise ValueError("explicit cooperative stop token required")
         if type(timeout_s) not in (int, float) or not 0 < timeout_s <= 3600:
@@ -196,11 +221,12 @@ class CollectionEngine:
             return CollectionProgress(last_issue=CollectionIssue.BUSY)
         try:
             return self._run(mode, stream, stop, monotonic() + timeout_s, selectors,
-                             first_sequence, acquire, persist, replay, parse, project, dispatch)
+                             first_sequence, acquire, persist, replay, parse, project, dispatch, pressure)
         finally:
             self._slots.release()
 
-    def _run(self, mode, stream, stop, deadline, selectors, first, acquire, persist, replay, parse, project, dispatch):
+    def _run(self, mode, stream, stop, deadline, selectors, first, acquire, persist, replay, parse, project,
+             dispatch, pressure):
         received = persisted = parsed = projected = failed = duplicates = 0
         dispatched = deferred = 0
         issue = None
@@ -245,7 +271,7 @@ class CollectionEngine:
             else:
                 response = None
                 for attempt in range(1, self.limits.retries + 2):
-                    if boundary := halted():
+                    if boundary := halted() or check_pressure(pressure, analysis=False):
                         issue = boundary
                         break
                     try:
@@ -282,10 +308,9 @@ class CollectionEngine:
                 duplicates += int(receipt.replayed)
             if mode is CollectionMode.COLLECT_ONLY:
                 continue
-            if boundary := halted():
+            if boundary := halted() or check_pressure(pressure, analysis=True):
                 issue = boundary
-                if dispatch is not None:
-                    deferred += 1
+                deferred += 1
                 break
             if dispatch is not None:
                 try:

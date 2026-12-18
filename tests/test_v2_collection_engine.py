@@ -170,3 +170,43 @@ def test_bad_mode_invalid_limits_and_large_response():
     assert summary.last_issue is CollectionIssue.RAW_LIMIT and summary.persisted == 0
     with pytest.raises(ValueError, match="aggregate raw"):
         Limits(concurrent=64, max_response_bytes=4 * 1024 * 1024)
+
+
+def test_resource_pressure_holds_new_capture_but_never_drops_a_received_response():
+    from netconsole.core.v2_collection_resources import Pressure, ResourceAction
+
+    state = ResourceAction.NORMAL
+    calls = []
+
+    def acquire(selector, *_a):
+        nonlocal state
+        calls.append(selector)
+        state = ResourceAction.STOP_CAPTURE
+        return data(b"drain-even-under-pressure")
+
+    progress = CollectionEngine().execute(CollectionMode.COLLECT_ONLY, **capture_args(
+        acquire=acquire, pressure=lambda: Pressure(state, ("DISK_RESERVE",)),
+    ))
+    assert calls == ["first"]
+    assert (progress.received, progress.persisted, progress.last_issue) == (1, 1, CollectionIssue.RESOURCE_STOP)
+
+    def unavailable():
+        raise OSError("mount gone")
+
+    denied = CollectionEngine().execute(CollectionMode.COLLECT_ONLY, **capture_args(
+        acquire=lambda *_a: pytest.fail("raw directory unavailable"),
+        pressure=unavailable,
+    ))
+    assert denied.last_issue is CollectionIssue.RESOURCE_UNAVAILABLE and denied.received == 0
+
+
+def test_soft_pressure_preserves_standard_raw_for_later_replay_without_parsing():
+    from netconsole.core.v2_collection_resources import Pressure, ResourceAction
+
+    result = CollectionEngine().execute(CollectionMode.STANDARD, **capture_args(
+        pressure=lambda: Pressure(ResourceAction.DEFER_ANALYSIS, ("CPU_SOFT",)),
+        parse=lambda _: pytest.fail("pressure must defer business processing"),
+        project=lambda *_a: pytest.fail("pressure must defer business projection"),
+    ))
+    assert (result.received, result.persisted, result.parsed, result.deferred) == (1, 1, 0, 1)
+    assert result.last_issue is CollectionIssue.ANALYSIS_DEFERRED
