@@ -1,11 +1,11 @@
 # NetConsole 第二轮 Git 分支及标签治理报告
 
 状态：GIT_GOVERNANCE_ROUND2_COMPLETE
-生成时间：2026-12-18 18:57:32 +08:00
+生成时间：2026-12-18 19:00:20 +08:00
 
 ## 最终引用状态
 
-- GitHub 远端分支：3 个（main=4d2b03bef19eaa476711da0f7b3634a4dbea523f；nc-v2=6702ed0108ba79dd49bbdb8925a60689d0461ee2；archive/netconsole-v2-documents=25e70ca69b16104c7b9847788ca3f5bc929d4ccb）
+- GitHub 远端分支：3 个（main=4d2b03bef19eaa476711da0f7b3634a4dbea523f；nc-v2=6702ed0108ba79dd49bbdb8925a60689d0461ee2；archive/netconsole-v2-documents=6ffd9fe11118d2bc558b47d730ad7bdf40ac0e78）
 - 本地分支：main, nc-v2
 - GitHub 远端标签：12 个；本地标签：12 个
 - 保留标签：9 个正式版本标签 + 3 个 V2 阶段标签。
