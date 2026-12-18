@@ -514,6 +514,29 @@ def test_collect_only_unsealed_exited_shard_does_not_retry_after_backoff(owner, 
 
 
 @pytest.mark.parametrize("owner", [(CollectionMode.COLLECT_ONLY, True)], indirect=True)
+def test_collect_only_resident_quiesces_its_scheduler_on_terminal_raw_failure(owner, monkeypatch):
+    supervisor, root = owner
+    _ban_business(supervisor, monkeypatch)
+    children = _simulate(monkeypatch, root, _line(A))
+    supervisor._tick()
+    _join(supervisor)
+    supervisor.start()
+    try:
+        supervisor._thread.join(2)
+        assert not supervisor._thread.is_alive()
+        assert supervisor.status().state == "HEARTBEAT_DEGRADED"
+        assert supervisor.status().last_error == "HEARTBEAT_RAW_INCOMPLETE"
+        assert len(children) == 1
+        [scope] = _load_scopes(root)
+        stream = StreamKey(**scope["stream"])
+        receipt = FileReceiptSink(root, stream).replay(ObservationKey(stream, 1))
+        assert receipt.received.capture.payload == _line(A)
+    finally:
+        with pytest.raises(HeartbeatRawDrainIncomplete):
+            supervisor.close()
+
+
+@pytest.mark.parametrize("owner", [(CollectionMode.COLLECT_ONLY, True)], indirect=True)
 def test_collect_only_roster_switch_cannot_replace_old_shard_without_seal(owner, monkeypatch):
     supervisor, root = owner
     _ban_business(supervisor, monkeypatch)

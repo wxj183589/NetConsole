@@ -295,6 +295,13 @@ class HeartbeatSupervisor:
                     self._tick()
                 self._failure_count = 0
                 self._last_error = ""
+            except HeartbeatRawDrainIncomplete:
+                # This owner cannot retry a terminal Raw closure hold. A
+                # subsequent explicit close can still drain any other shards.
+                self._runtime_state = "HEARTBEAT_DEGRADED"
+                self._last_error = HEARTBEAT_RAW_INCOMPLETE
+                LOGGER.error("Heartbeat scheduling halted: site=%s raw closure not confirmed", self.site_id)
+                break
             except Exception as exc:
                 self._failure_count += 1
                 self._runtime_state = "HEARTBEAT_DEGRADED"
