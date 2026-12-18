@@ -24,7 +24,7 @@
 |F|目标 FIT-AP 历史既有 HTTP → `services/ac/query_service.py`；`0b139400`，`tests/test_v2d_fit_ap_history_recovered.py`。另见 [C09](C09-fit-ap-direct-capture.md) 直连原文及 [年龄候选](E-trackside-request-age-restored.md)。|单 AP / 已注入的获取路径；不能代表全线光衰、车辆段、Excel/WPS。|
 |H|Ground 现有历史路由 → 单条已投影 Syslog → [回放页](D06-ground-pinned-syslog-history-ui.md)；[终态回读](D07-ground-terminal-readout.md)。`03487c11`、`26b404b3`、`70cbf11e`、`1a7c3619`。|绑定已知 TEST 局点、代次或终态，非完整跨源工作台。|
 |X|[迁移预览](B09-migration-preview.md)、[基础资料交换](B10-foundation-preview.md)、[本地封段传输](C14-native-sealed-transfer.md) 与 [冻结 Bundle 兼容](C14-frozen-bundle-compatibility.md)。|原生归档、旧格式和主从全产品交换分别判定。|
-|E|[E02](E02-ground-archive-http.md) 真实 ASGI 路由 → GroundArchiveHistoryV2Service → 只读合成 SQLite → 完整 HTTP 正文；`84d72c16` 记录基线，候选 `b272f800` 未设默认。|24h/72h 未命中 P50 局部下降约 38%/55%；尾延迟、RSS 并非一致改善；[E05](E05-switch-optical-window.md) 仅确认交换机接口光衰计数指令约减 69%，候选未改默认，不能外推全接口或 AP 侧。 [E06](E06-syslog-ingest-profile.md) C06 隔离持久化实测主要时间落在真实 fsync；未削弱持久性或宣称现场吞吐。 [E07](E07-sealed-export-cost.md) 原始响应单遍校验与独立整包复验已验证；仅隔离 TEST 导出，不改变生产默认。 [E08](E08-trackside-snapshot-retention.md) 同范围旧修订 8→1，重复 SELECT 未增加；未证实进程 RSS 或端到端时延改善。 [E09](E09-trackside-mac-retention.md) 合并规范 MAC 键在同一捕获时间下减少重复查询，但改变接口可见的快照年龄；不启用，真正不同的 MAC 键开销不变。 |
+|E|[E02](E02-ground-archive-http.md) 真实 ASGI 路由 → GroundArchiveHistoryV2Service → 只读合成 SQLite → 完整 HTTP 正文；`84d72c16` 记录基线，候选 `b272f800` 未设默认。|24h/72h 未命中 P50 局部下降约 38%/55%；尾延迟、RSS 并非一致改善；[E05](E05-switch-optical-window.md) 仅确认交换机接口光衰计数指令约减 69%，候选未改默认，不能外推全接口或 AP 侧。 [E06](E06-syslog-ingest-profile.md) C06 隔离持久化实测主要时间落在真实 fsync；未削弱持久性或宣称现场吞吐。 [E07](E07-sealed-export-cost.md) 原始响应单遍校验与独立整包复验已验证；仅隔离 TEST 导出，不改变生产默认。 [E08](E08-trackside-snapshot-retention.md) 同范围旧修订 8→1，重复 SELECT 未增加；未证实进程 RSS 或端到端时延改善。 [E09](E09-trackside-mac-retention.md) 合并规范 MAC 键在同一捕获时间下减少重复查询，但改变接口可见的快照年龄；不启用，真正不同的 MAC 键开销不变。 [E10](E10-heartbeat-page-loss-detail.md) Heartbeat 只为返回页中的车辆读取丢包详情，全局统计不变，同库 9 个完整 HTTP 响应一致。 |
 |C15|[34 项迁移台账](C15-module-migration.md)，每行列旧组件/API/服务、迁移决策、原验收准则及明确新链（如有）；D 切片摘要 `39c884a0`。|无新链时只指明待核入口，不将旧代码存在算为迁移。|
 
 
@@ -47,7 +47,7 @@
 | CH13 | 统一时间系统与多源事件融合（L1106） | B/D/F | B,H | PARTIAL | 三种时间及可信度；跨机校准和因果待证 |
 | CH14 | 统一通信质量历史回放（L1174） | D/E | H,E | PARTIAL | [D11](D11-ground-archive-target-ping.md) 支持归档 Ping 精确目标，[D12](D12-ground-loss-bucket-event-context.md) 支持同站明确时区事件与桶起点邻近证据；跨源、车辆/区间及导出仍待验 |
 | CH15 | AP 接入、线路拓扑与车辆运行模型（L1271） | D/F | S,C15 | UNVERIFIED | AP 接入区间、线路方向及车辆多次经过的产品联调 |
-| CH16 | 通信质量分析体系（L1349） | D/F | C15、[D13](D13-mesh-physical-ap-scope.md) | PARTIAL | 单会话物理 AP 信号统计可精确筛选；车辆×AP、可信度、切换及多层跨源模型待验；[D14](D14-vehicle-history-signal-evidence.md) 已接实际列车页面的按端别返回事件 RSSI 证据计数，非全量采样率和跨源模型。 [D15](D15-archive-observation-ap-identity.md) 仅追溯已有归档行的历史身份记录，不做当前库存倒推。 |
+| CH16 | 通信质量分析体系（L1349） | D/F | C15、[D13](D13-mesh-physical-ap-scope.md) | PARTIAL | 单会话物理 AP 信号统计可精确筛选；车辆×AP、可信度、切换及多层跨源模型待验；[D14](D14-vehicle-history-signal-evidence.md) 已接实际列车页面的按端别返回事件 RSSI 证据计数，非全量采样率和跨源模型。 [D15](D15-archive-observation-ap-identity.md) 仅追溯已有归档行的历史身份记录，不做当前库存倒推。 [D20](D20-archive-vehicle-ap-context.md) 既有 AC 归档事件下钻取同站、同会话、同车、同快照及原样时钟的观测，定位未证实独立列出；不充当切换因果或跨源模型。 |
 | CH17 | 轨旁 AP、光衰与统一业务事实（L1454） | D/E/F | F,S | PARTIAL | 统一光衰采集时刻、业务时刻与场段汇总 |
 | CH18 | 多电脑数据交换与局点升级（L1531） | B/C/D/F | X | PARTIAL | 完整跨机三方合并、发现、tombstone 和循环转发 |
 | CH19 | 数据完整性与异常恢复（L1761） | B/C/D | B,L,X | PARTIAL | 多域提交恢复、异常退出后续可用性与正式数据零破坏 |
@@ -130,7 +130,7 @@
 | R5 | 历史混合存储与查询：存储基准、时间索引、维度投影、按需加载 | B/D/E | B,H,E | PARTIAL | 分区 Catalog、维度、长时间分页及 UI |
 | R6 | 数据交换与归档：轻量包升级、增量导入导出、压缩恢复 | B/C/D/F | X,B | PARTIAL | 跨机发布/往返、保留与压缩恢复 |
 | R7 | 无人值守与 MR 融合：实时监测、原始日志、统一事件时间轴 | C/D | C,H,L | PARTIAL | MR、无人值守与可信时间轴的完整汇合 |
-| R8 | 通信质量分析工作台：历史回放、车辆、AP、切换、区间及工程报告 | D/F | C15,H | UNVERIFIED | 车辆/AP/切换/区间和专项工程工作台 |
+| R8 | 通信质量分析工作台：历史回放、车辆、AP、切换、区间及工程报告 | D/F | CH16,C15,H | PARTIAL | D20 已接入既有 AC 归档同快照的车辆/AP/历史标签，只读且验证；可信切换事件、跨源模型与专项工程工作台未验。 |
 | R9 | 完整迁移与正式发布：真实数据对账、低配验收、长稳、安装包 | F | A,C15,E | UNVERIFIED | 真实线路、长稳、低配及 Windows 交接；不发布、不合并 main |
 
 ## 旧版 34 项：与 C15 同步，不复制旧路径台账
