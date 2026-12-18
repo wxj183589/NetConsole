@@ -14,7 +14,7 @@ from netconsole.services.ground_unattended.history_v2_archive import (
 )
 
 
-def _archive_fixture(tmp_path: Path) -> Path:
+def _archive_fixture(tmp_path: Path, *, seed=None) -> Path:
     root = tmp_path / "ground_unattended"
     root.mkdir(parents=True)
     connection = sqlite3.connect(root / "index.sqlite")
@@ -63,7 +63,13 @@ def _archive_fixture(tmp_path: Path) -> Path:
         """
     )
     connection.commit()
-    connection.close()
+    try:
+        if seed is not None:
+            # This fixture owns the isolated legacy archive schema and connection.
+            with connection:
+                seed(connection)
+    finally:
+        connection.close()
     return root
 
 
