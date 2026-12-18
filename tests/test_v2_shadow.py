@@ -1,0 +1,167 @@
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+
+from netconsole.core.v2_identity_contract import (
+    BatchKey,
+    CaptureFormat,
+    DeviceKey,
+    LocalDeviceBinding,
+    ObservationEnvelope,
+    ObservationKey,
+    RawObject,
+    ReplayDisposition,
+    StreamKey,
+    TargetRole,
+)
+from netconsole.repositories.v2_shadow import FactKind, Shadow
+
+
+def uid(i):
+    return str(UUID(int=i))
+
+
+@pytest.fixture
+def shadow(tmp_path, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(tmp_path / "other-root"))
+    obj = Shadow(tmp_path / "v2-shadow", uid(1))
+    obj.create()
+    return obj
+
+
+def obs(n=1, generation=4):
+    key = ObservationKey(StreamKey(uid(1), uid(2), uid(3), uid(generation)), n)
+    return ObservationEnvelope(
+        key,
+        RawObject.from_bytes(uid(1), b"same"),
+        CaptureFormat.HISTORICAL_JSON,
+        "legacy.quickping",
+        TargetRole.PRIMARY,
+        "a" * 64,
+    )
+
+
+def files(obj):
+    return {p.name: sha256(p.read_bytes()).hexdigest() for p in obj.root.iterdir()}
+
+
+def test_exclusive_shadow_guard(shadow, tmp_path, monkeypatch):
+    before = files(shadow)
+    with pytest.raises(FileExistsError):
+        shadow.create()
+    with pytest.raises(ValueError, match="mismatch"):
+        replace(shadow, site=uid(50)).record(
+            replace(
+                obs(),
+                key=ObservationKey(StreamKey(uid(50), uid(2), uid(3), uid(4)), 1),
+                raw=RawObject.from_bytes(uid(50), b"same"),
+            )
+        )
+    assert files(shadow) == before
+    for active in (shadow.root, shadow.root.parent, shadow.root / "nested"):
+        monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+        with pytest.raises(ValueError, match="overlap"):
+            shadow.record(obs())
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "server")
+    with pytest.raises(ValueError, match="TEST"):
+        shadow.record(obs())
+    assert files(shadow) == before
+
+
+def test_static_identity_and_installation(shadow):
+    b = LocalDeviceBinding(uid(2), 1, DeviceKey(uid(1), uid(3)), uid(4), "static")
+    assert shadow.register_binding(b) is ReplayDisposition.NEW
+    assert shadow.register_binding(b) is ReplayDisposition.IDENTICAL_REPLAY
+    with pytest.raises(ValueError, match="different content"):
+        shadow.register_binding(replace(b, device=DeviceKey(uid(1), uid(9))))
+    assert (
+        shadow.register_binding(
+            replace(b, authority_id=uid(12), device=DeviceKey(uid(1), uid(9)))
+        )
+        is ReplayDisposition.NEW
+    )
+    shadow.register_node(uid(5), "line", None)
+    shadow.register_node(uid(6), "station", uid(5))
+    assert shadow.install(uid(3), uid(6), uid(7)) is ReplayDisposition.NEW
+    with pytest.raises(ValueError, match="unregistered"):
+        shadow.install(uid(8), uid(6), uid(7))
+    with pytest.raises(ValueError, match="parent"):
+        shadow.register_node(uid(9), "station", uid(6))
+
+
+def test_catalog_receipts_and_scope(shadow):
+    e = obs()
+    before = files(shadow)
+    assert shadow.record(e) is ReplayDisposition.NEW
+    assert shadow.record(e) is ReplayDisposition.IDENTICAL_REPLAY
+    assert shadow.record(obs(2)) is ReplayDisposition.NEW
+    assert shadow.locate(e.key)[:5] == (
+        e.raw.sha256,
+        4,
+        "historical_json",
+        "legacy.quickping",
+        "PRIMARY",
+    )
+    assert set(k for k, v in files(shadow).items() if before[k] != v) == {
+        "v2-history.sqlite"
+    }
+    with pytest.raises(ValueError, match="different content"):
+        shadow.record(replace(e, role=TargetRole.BACKUP))
+    batch = BatchKey(e.key.stream, 1, 2)
+    assert shadow.receipt(batch, "persisted") is None
+    assert shadow.receipt(batch, "received", "b" * 64) is ReplayDisposition.NEW
+    assert shadow.receipt(batch, "persisted") is None
+    assert shadow.receipt(batch, "received") == ("b" * 64,)
+    assert (
+        shadow.receipt(batch, "received", "b" * 64)
+        is ReplayDisposition.IDENTICAL_REPLAY
+    )
+    with pytest.raises(ValueError, match="different content"):
+        shadow.receipt(batch, "received", "c" * 64)
+
+
+@pytest.mark.parametrize("kind", list(FactKind))
+def test_current_is_rebuilt_only_from_versioned_evidence(shadow, kind):
+    import sqlite3
+
+    with pytest.raises(sqlite3.IntegrityError):
+        shadow.fact(obs().key, kind, uid(5), "parser.v1", {"value": 0})
+    for e, value in ((obs(2), None), (obs(1), 0), (obs(1, 20), 55)):
+        shadow.record(e)
+        shadow.fact(e.key, kind, uid(5), "parser.v1", {"value": value})
+    shadow.fact(obs(1).key, kind, uid(5), "parser.v2", {"value": 10})
+    before = files(shadow)
+    assert shadow.current(obs().key, kind, uid(5), "parser.v1") is None
+    assert shadow.rebuild_current() == 3
+    assert shadow.rebuild_current() == 3
+    assert shadow.current(obs().key, kind, uid(5), "parser.v1") == (2, '{"value":null}')
+    assert shadow.current(obs().key, kind, uid(5), "parser.v2") == (1, '{"value":10}')
+    assert shadow.current(obs(1, 20).key, kind, uid(5), "parser.v1") == (
+        1,
+        '{"value":55}',
+    )
+    assert set(k for k, v in files(shadow).items() if before[k] != v) == {
+        "v2-dynamic.sqlite"
+    }
+
+
+def test_links_and_hot_sidecar_guard(shadow, tmp_path):
+    import os
+
+    aliased = shadow.root / "v2-history.sqlite"
+    os.link(aliased, tmp_path / "alias")
+    with pytest.raises(ValueError, match="non-private"):
+        shadow.record(obs())
+    (tmp_path / "alias").unlink()
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"untouched")
+    sidecar = Path(str(aliased) + "-journal")
+    sidecar.symlink_to(victim)
+    with pytest.raises(ValueError, match="Reparse"):
+        shadow.record(obs())
+    assert victim.read_bytes() == b"untouched"

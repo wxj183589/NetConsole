@@ -1,4 +1,5 @@
 [
+  {"path": "src/netconsole/repositories/v2_shadow.py", "classification": "REPOSITORY_REQUIRED", "owner": "storage", "reason": "Exact four-domain gateway in explicit, exclusive TEST shadow only. Fixed named files, query-only reads, local transactions and exact schema checks; no production reader or rollout."},
   {"path":"scripts/dev/d2_real_data_readonly_audit.py","classification":"READ_ONLY_DATA_GATEWAY","owner":"storage","reason":"Only two named snapshot databases below an explicit isolated TEST task/run d2-audit-input. Immutable, query-only, closed and authorizer-restricted. Rejects linked files, hot journals and active DataRoot."},
   {"path":"tests/test_d2_audit_gateway.py","classification":"TEST_ONLY","owner":"storage","reason":"Creates synthetic offline snapshots under the pytest-owned TEST run to verify D2 read-only scope, bytes and rejection paths."},
   {"path":"scripts/maintenance/incremental_online_mr_recovery.py","classification":"MIGRATION_TOOL","owner":"storage","reason":"只读验证显式历史 Online MR 源并将关系映射写入 Workspace 隔离候选；拒绝生产目标、来源同文件、硬链接、Reparse/Junction 和报告覆盖。"},
