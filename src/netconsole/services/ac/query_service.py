@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from collections import defaultdict
 from collections.abc import Mapping
 from contextlib import closing
@@ -37,6 +38,9 @@ from netconsole.core.optical_rx_threshold import (
     parse_optical_rx_dbm,
 )
 from netconsole.core.paths import PathResolver
+from netconsole.core.runtime_environment import RUNTIME_MODE_FILE_NAME, runtime_mode, test_data_root_base
+from netconsole.core.runtime_mode import DataEnvironmentMode, RuntimeMode
+from netconsole.core.test_storage import safe_path
 from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
 from netconsole.core.performance_profiling import ProfilingConnection, profile_repository
 from netconsole.services.site_manager import SiteManager
@@ -213,11 +217,51 @@ class AcManagementQueryService:
         paths: PathResolver,
         *,
         now_provider: Callable[[], datetime] | None = None,
+        history_single_ap_reader: bool = False,
     ) -> None:
         self.paths = paths
+        if type(history_single_ap_reader) is not bool:
+            raise ValueError("explicit boolean FIT-AP history reader policy required")
+        self._history_single_ap_reader = history_single_ap_reader
+        if history_single_ap_reader:
+            self._guard_history_reader()
         self._now_provider = now_provider or (lambda: datetime.now(timezone.utc))
         self._ap_detail_lock = Lock()
         self._ap_detail_pages: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[tuple, dict]] = {}
+
+    def _guard_history_reader(self, site_id: str | None = None) -> None:
+        active_env = Path(os.environ.get("NETCONSOLE_DATA_ROOT") or ".")
+        if (
+            runtime_mode() is not RuntimeMode.TEST
+            or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
+            or os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() != "disabled"
+            or os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
+            or not active_env.is_absolute()
+        ):
+            raise ValueError("FIT-AP history candidate is restricted to isolated read-only TEST")
+        try:
+            active = safe_path(active_env)
+            runs = safe_path(test_data_root_base() / "_runs")
+            if (active != self.paths.data_root or not active.is_relative_to(runs)
+                    or len(active.relative_to(runs).parts) < 3):
+                raise ValueError("outside active TEST run")
+            safe_path(active / RUNTIME_MODE_FILE_NAME)
+            if self.paths.data_environment.mode is not DataEnvironmentMode.TEST:
+                raise ValueError("persistent data authority")
+            if site_id is not None:
+                db = self._db_path(site_id)
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    path = safe_path(db.with_name(db.name + suffix))
+                    if not path.is_relative_to(active):
+                        raise ValueError("outside active TEST run")
+                    try:
+                        info = path.stat()
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise ValueError("non-private TEST database object")
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise ValueError("FIT-AP history candidate lost its isolated TEST authority") from exc
 
     @staticmethod
     def _database_signature(path: Path) -> tuple:
@@ -705,7 +749,11 @@ class AcManagementQueryService:
         start_time: datetime | None = None,
         end_time: datetime | None = None,
     ) -> AcApHistoryPageDTO | None:
-        record = self._find_ap(site_id, ap_id)
+        if self._history_single_ap_reader:
+            self._guard_history_reader(site_id)
+            record = self._find_ap(site_id, ap_id, only_target=True)
+        else:
+            record = self._find_ap(site_id, ap_id)
         if record is None:
             return None
         kind = str(history_kind or "").casefold()
@@ -1265,6 +1313,7 @@ class AcManagementQueryService:
         *,
         ac_id: str = "",
         include_details: bool = True,
+        exact_ap_id: str | None = None,
     ) -> list[tuple[AcApDTO, dict[str, object | None], AcOpticalDTO, AcLldpDTO]]:
         profile_enabled = os.environ.get("NETCONSOLE_PERF_PROFILE", "").strip() == "1"
         profile_started = monotonic()
@@ -1328,6 +1377,13 @@ class AcManagementQueryService:
         resources = self._append_unmatched_unauthenticated(resources, unauthenticated)
         resources = coalesce_fit_ap_resource_rows(resources)
         profile_stage("resource_coalesce")
+        projected_rows = resources
+        if exact_ap_id is not None:
+            # Preserve existing ownership, coalescing and first exact-match semantics.
+            selected = next((row for row in resources if self._ap_identity_id(row) == exact_ap_id), None)
+            if selected is None:
+                return []
+            projected_rows = [selected]
         optical_rows = repository.list_fit_ap_optical(ac_id) if ac_id else repository.list_all_fit_ap_optical()
         optical_by_ap = self._optical_index(optical_rows)
         profile_stage("optical_queries")
@@ -1369,7 +1425,7 @@ class AcManagementQueryService:
         )
         profile_stage("context_and_detail_queries")
         records = []
-        for row in resources:
+        for row in projected_rows:
             optical = self._optical_for(row, optical_by_ap, context)
             lldp = self._lldp_for(row, optical_by_ap, context)
             records.append((self._ap_dto(row, optical, lldp, ac_names, context), row, optical, lldp))
@@ -1406,8 +1462,16 @@ class AcManagementQueryService:
         self,
         site_id: str,
         ap_id: str,
+        *,
+        only_target: bool = False,
     ) -> tuple[AcApDTO, dict[str, object | None], AcOpticalDTO, AcLldpDTO] | None:
-        return next((record for record in self._ap_records(site_id) if record[0].id == str(ap_id)), None)
+        target = str(ap_id)
+        records = self._ap_records(site_id, exact_ap_id=target) if only_target else self._ap_records(site_id)
+        return next((record for record in records if record[0].id == target), None)
+
+    @staticmethod
+    def _ap_identity_id(row: Mapping[str, object | None]) -> str:
+        return str(row.get("ap_uuid") or f"unauth-{row.get('id') or row.get('ap_name') or 'unknown'}")
 
     def _ap_dto(
         self,
@@ -1472,7 +1536,7 @@ class AcManagementQueryService:
             direction=resolved_direction,
         )
         return AcApDTO(
-            id=str(row.get("ap_uuid") or f"unauth-{row.get('id') or row.get('ap_name') or 'unknown'}"),
+            id=self._ap_identity_id(row),
             ac_id=ac_id,
             ac_name=ac_names.get(ac_id, ac_id),
             name=str(row.get("ap_name") or "未命名 AP"),

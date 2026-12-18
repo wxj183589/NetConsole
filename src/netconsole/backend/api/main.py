@@ -422,8 +422,17 @@ def create_app(
     development_frontend_mode: str = "dist",
     startup_stage: Callable[[str], None] | None = None,
     ground_v2_wiring: GroundV2Wiring | None = None,
+    ac_history_single_ap_reader: bool = False,
 ) -> FastAPI:
+    if type(ac_history_single_ap_reader) is not bool:
+        raise ValueError("explicit boolean FIT-AP history reader policy required")
+    if ac_history_single_ap_reader and runtime_mode is not RuntimeMode.TEST:
+        raise ValueError("FIT-AP history candidate requires the TEST product factory")
     paths = paths or PathResolver()
+    ac_history_candidate = (
+        AcManagementQueryService(paths, history_single_ap_reader=True)
+        if ac_history_single_ap_reader else None
+    )
     from netconsole.services.v2_product_repository import product_reader_from_environment
 
     v2_reader = product_reader_from_environment(runtime_mode, paths)
@@ -571,7 +580,7 @@ def create_app(
         artifact_store=web_artifact_store,
         desktop_action_service=desktop_action_service,
     )
-    ac_management_query_service = AcManagementQueryService(paths)
+    ac_management_query_service = ac_history_candidate or AcManagementQueryService(paths)
     online_mr_query_service = OnlineMrQueryService(paths)
     synthetic_online_mr_source = None
     if (
