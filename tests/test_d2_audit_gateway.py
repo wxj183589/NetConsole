@@ -127,3 +127,38 @@ def test_cold_offline_cli_without_active_dataroot(source):
     )
     assert result.returncode == 0, result.stderr
     assert '"raw_failure_count": 0' in result.stdout
+
+
+def test_v2_migration_preview_fingerprints_query_only_snapshot(source):
+    from netconsole.core.v2_migration_preview import PreviewPlan, fingerprint_table
+
+    before = _digest(source.root)
+    with _immutable_connection(source, "ground") as db:
+        plan = PreviewPlan("ground_unattended_events", ("id",), ("id",), 1)
+        first = fingerprint_table(db, plan)
+        second = fingerprint_table(db, plan)
+        with pytest.raises(ValueError, match="unknown column"):
+            fingerprint_table(db, PreviewPlan(plan.table, ("does_not_exist",), ("does_not_exist",), 1))
+    assert first == second and first.row_count == 1 and len(first.schema_sha256) == 64
+    assert len(first.projection_sha256) == 64 and _digest(source.root) == before
+
+
+def test_v2_migration_preview_rejects_duplicates_and_record_ceiling(source):
+    from netconsole.core.v2_migration_preview import PreviewPlan, fingerprint_table
+
+    with closing(sqlite3.connect(source.database("ground"))) as db:
+        db.execute("INSERT INTO ground_unattended_events VALUES (1), (2)")
+        db.commit()
+    with _immutable_connection(source, "ground") as db:
+        with pytest.raises(ValueError, match="duplicate"):
+            fingerprint_table(db, PreviewPlan("ground_unattended_events", ("id",), ("id",), 8))
+        with pytest.raises(ValueError, match="row bound"):
+            fingerprint_table(db, PreviewPlan("ground_unattended_events", ("id",), ("id",), 1))
+
+
+def test_v2_migration_preview_rejects_writable_handles(source):
+    from netconsole.core.v2_migration_preview import PreviewPlan, fingerprint_table
+
+    with closing(sqlite3.connect(source.database("ground"))) as db:
+        with pytest.raises(ValueError, match="requires a query-only"):
+            fingerprint_table(db, PreviewPlan("ground_unattended_events", ("id",), ("id",), 8))
