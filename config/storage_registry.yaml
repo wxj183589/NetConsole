@@ -45,7 +45,8 @@
     "scripts/maintenance/validate_storage_no_reinflation.py",
     "scripts/maintenance/production_cutover_runtime_smoke.py",
     "scripts/storage/audit_engineering_state.py",
-    "scripts/storage/analyze_sqlite_size.py"
+    "scripts/storage/analyze_sqlite_size.py",
+    "scripts/dev/d2_real_data_readonly_audit.py"
   ],
   "production_rollback_owners": [
     {
@@ -890,6 +891,13 @@
       "reason": "Copies only hash-verified Ground/MESH registry-referenced raw files into an isolated target; source databases and raw files are read-only.",
       "storage_ids": ["site.ground.index", "site.mesh.catalog", "site.mesh.aggregate", "site.mesh.source_detail"],
       "database_name_patterns": ["index.sqlite", "catalog.sqlite", "mesh.sqlite", "*.mesh.sqlite"]
+    },
+    {
+      "path": "scripts/dev/d2_real_data_readonly_audit.py",
+      "classification": "READ_ONLY_DATA_GATEWAY",
+      "reason": "D2 real-data audit uses immutable read-only connections for explicitly scoped Ground and vehicle MR evidence and emits only diagnostic output.",
+      "storage_ids": ["site.ground.index", "site.vehicle_mr.online", "site.ac_mesh_link.snapshots"],
+      "database_name_patterns": ["index.sqlite", "vehicle_mr_online.sqlite"]
     }
   ],
   "stores": [
