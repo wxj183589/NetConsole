@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from netconsole.core.runtime_environment import test_data_root_base
+from netconsole.core.runtime_environment import test_data_root_base, validate_data_root
+from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.test_storage import (
     active_sqlite_paths, check_space, inventory_owned_tree, probe_cleanup_entry,
     remove_manifest_entry, retention_candidates, run_path, safe_path,
@@ -38,12 +39,14 @@ _RUN_PASSED = False
 if _EVIDENCE_ROOT.exists():
     raise RuntimeError(f"pytest run evidence already exists: {_EVIDENCE_ROOT}")
 check_space(_TEST_RUN_ROOT)
+_TEST_RUN_ROOT = validate_data_root(_TEST_RUN_ROOT, mode=RuntimeMode.TEST)
 _TEST_RUN_ROOT.mkdir(parents=True, exist_ok=False)
 (_TEST_RUN_ROOT / "temp").mkdir()
 tempfile.tempdir = str(_TEST_RUN_ROOT / "temp")
 os.environ["NETCONSOLE_RUNTIME_MODE"] = "test"
 os.environ["NETCONSOLE_STORAGE_MODE"] = "persistent"
-os.environ["NETCONSOLE_DATA_ROOT"] = str(_TEST_RUN_ROOT / "session")
+_TEST_DATA_ROOT = validate_data_root(_TEST_RUN_ROOT / "session", mode=RuntimeMode.TEST)
+os.environ["NETCONSOLE_DATA_ROOT"] = str(_TEST_DATA_ROOT)
 
 
 def _cleanup_test_run_root() -> None:
@@ -243,5 +246,7 @@ def pytest_sessionfinish(session, exitstatus):
 def _isolate_test_data_root(tmp_path, monkeypatch):
     """每个测试使用独立数据根，避免旧 PathResolver(app_root) 调用共享状态。"""
 
-    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(tmp_path))
+    resolved = validate_data_root(Path(tmp_path).resolve(), mode=RuntimeMode.TEST)
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(resolved))
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    assert Path(os.environ["NETCONSOLE_DATA_ROOT"]).resolve() == resolved

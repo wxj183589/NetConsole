@@ -10,10 +10,12 @@ from netconsole.core.paths import PathResolver
 from netconsole.core.runtime_environment import (
     ProductionWriteBlockedError,
     data_environment,
+    data_root,
     prepare_startup_environment,
     require_production_write_allowed,
     write_data_environment,
 )
+from netconsole.core.data_root_configuration import DataRootConfigurationError
 from netconsole.core.runtime_mode import DataEnvironmentInfo, DataEnvironmentMode
 
 
@@ -98,6 +100,22 @@ def test_development_environment_allows_maintenance_without_production_override(
 def test_test_environment_is_process_bound_and_does_not_require_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     assert data_environment(tmp_path).mode is DataEnvironmentMode.TEST
+
+
+def test_test_mode_requires_an_explicit_data_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.delenv("NETCONSOLE_DATA_ROOT", raising=False)
+
+    with pytest.raises(DataRootConfigurationError, match="测试模式必须显式设置 NETCONSOLE_DATA_ROOT"):
+        data_root()
+
+
+def test_test_mode_rejects_production_data_root_without_inspecting_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", r"D:\NetConsoleData")
+
+    with pytest.raises(RuntimeError, match="测试数据根必须位于"):
+        data_root()
 
 
 def test_source_startup_recovers_missing_metadata_without_creating_a_site(
