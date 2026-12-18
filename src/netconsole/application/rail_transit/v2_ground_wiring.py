@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from threading import Event
-from typing import Protocol
 
 from netconsole.core.v2_collection_engine import (
     Capture,
@@ -20,14 +19,13 @@ from netconsole.core.v2_collection_engine import (
     VerifiedReplay,
     check_pressure,
 )
-from netconsole.core.v2_collection_resources import Pressure
+from netconsole.core.v2_collection_resources import Pressure, ResourceBudget, decide_pressure
 from netconsole.core.v2_identity_contract import _uuid
 from netconsole.models.api.ground_unattended import (
-    GroundActionResponseDTO,
-    GroundMeasuredModeResponseDTO,
-    GroundModeProgressDTO,
-    GroundModeRunStatusDTO,
+    GroundActionResponseDTO, GroundMeasuredModeResponseDTO, GroundModeProgressDTO,
 )
+from netconsole.services.v2_collection_resource_probe import IsolatedResourceProbe
+from netconsole.services.v2_ground_run_registry import GroundRunRegistry
 from netconsole.services.v2_h3c_optical_replay import H3COpticalReplay
 from netconsole.services.ground_unattended.application_service import GroundUnattendedError, GroundV2ModePorts
 
@@ -48,14 +46,6 @@ class ReplayPorts:
     project: Callable[[ObservationKey, object], None]
 
 
-class ManagedGroundRuns(Protocol):
-    def submit(self, site: str, mode: CollectionMode,
-               work: Callable[[Event], CollectionProgress]) -> GroundActionResponseDTO: ...
-    def status(self, site: str, mode: CollectionMode, run_id: str) -> GroundModeRunStatusDTO: ...
-    def stop(self, site: str, mode: CollectionMode, run_id: str) -> GroundModeRunStatusDTO: ...
-    def close(self) -> bool: ...
-
-
 @dataclass(frozen=True, slots=True)
 class GroundV2Wiring:
     """Only internal startup can inject ports; HTTP exposes no input paths or targets.
@@ -71,8 +61,9 @@ class GroundV2Wiring:
     capture: Callable[[], CapturePorts] | None = None
     replay: Callable[[], ReplayPorts] | None = None
     optical_replay: H3COpticalReplay | None = None
-    runs: ManagedGroundRuns | None = None
-    pressure: Callable[[], Pressure] | None = None
+    runs: GroundRunRegistry | None = None
+    resource_probe: IsolatedResourceProbe | None = None
+    budget: ResourceBudget = ResourceBudget()
 
     def __post_init__(self) -> None:
         _uuid(self.authority_site)
@@ -82,8 +73,11 @@ class GroundV2Wiring:
             raise ValueError("a single exact product site must be enrolled")
         if type(self.engine) is not CollectionEngine:
             raise ValueError("bounded collection engine required")
-        if self.pressure is not None and not callable(self.pressure):
-            raise ValueError("explicit resource sampler required")
+        if self.runs is not None and type(self.runs) is not GroundRunRegistry:
+            raise ValueError("isolated Ground run registry required")
+        if (self.resource_probe is not None and type(self.resource_probe) is not IsolatedResourceProbe
+                or type(self.budget) is not ResourceBudget):
+            raise ValueError("isolated resource sampler and budget required")
         if self.optical_replay is not None and (
             type(self.optical_replay) is not H3COpticalReplay
             or self.replay is not None
@@ -107,6 +101,9 @@ class GroundV2Wiring:
         if self.runs is not None:
             if not self.runs.close():
                 raise TimeoutError("Ground V2 cooperative stop still pending")
+
+    def _pressure(self) -> Pressure:
+        return decide_pressure(self.resource_probe.sample(), self.budget)
 
     def _start(self, site: str, mode: CollectionMode,
                work: Callable[[Event], CollectionProgress]) -> GroundActionResponseDTO:
@@ -132,7 +129,7 @@ class GroundV2Wiring:
         self._require_scope(site, opts.stream)
         return self.engine.execute(
             CollectionMode.COLLECT_ONLY, stream=opts.stream, stop=stop, timeout_s=5,
-            selectors=opts.selectors, acquire=opts.read, persist=opts.confirm, pressure=self.pressure,
+            selectors=opts.selectors, acquire=opts.read, persist=opts.confirm, pressure=self._pressure if self.resource_probe is not None else None,
         )
 
     def _replay(self, site: str) -> GroundActionResponseDTO:
@@ -141,7 +138,7 @@ class GroundV2Wiring:
     def _play(self, site: str, stop: Event) -> CollectionProgress:
         if site != self.legacy_site:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 回放任务绑定不可用", status_code=409)
-        if issue := check_pressure(self.pressure, analysis=True):
+        if self.resource_probe is not None and (issue := check_pressure(self._pressure, analysis=True)):
             return CollectionProgress(last_issue=issue)
         if self.optical_replay is not None:
             # Existing Ground action can expose the explicitly scoped, completed
@@ -168,7 +165,7 @@ class GroundV2Wiring:
         self._require_scope(site, opts.stream)
         return self.engine.execute(
             CollectionMode.OFFLINE_REPLAY, stream=opts.stream, stop=stop, timeout_s=5,
-            replay=opts.load(), parse=opts.parse, project=opts.project, pressure=self.pressure,
+            replay=opts.load(), parse=opts.parse, project=opts.project, pressure=self._pressure if self.resource_probe is not None else None,
         )
 
 

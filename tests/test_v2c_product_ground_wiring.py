@@ -187,3 +187,93 @@ def test_product_offline_optical_readback_and_repeat_never_invoke_capture(monkey
                         progress["duplicate_raw_receipts"]) == (1, 1, projected, 0)
         fact = shadow.find_fact(ObservationKey(stream, 3), FactKind.OPTICAL, uid(10), PARSER)
         assert fact["rx_power"] == "-3.25 dBm" and fact["raw_sha256"] == pin.expected_sha256
+
+
+@pytest.mark.skipif(os.name != "posix", reason="product managed runs and disk probe are POSIX TEST")
+def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkeypatch):
+    from threading import Event
+    from time import monotonic, sleep
+
+    from netconsole.core.v2_collection_resources import ResourceBudget
+    from netconsole.services.v2_collection_resource_probe import IsolatedResourceProbe, PipelineSignals
+    from netconsole.services.v2_ground_run_registry import GroundRunRegistry
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    monkeypatch.delenv("NETCONSOLE_ACTIVE_SITE_ID", raising=False)
+    monkeypatch.delenv("NETCONSOLE_SITE_DATA_MODE", raising=False)
+    monkeypatch.delenv("NETCONSOLE_V2_REPOSITORY_PROFILE", raising=False)
+    task = repository_workspace_root() / "test-data" / "NetConsole" / "_runs" / "c13-managed-ground"
+    task.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=task) as temporary:
+        root = Path(temporary).resolve()
+        active = root / "active"
+        active.mkdir()
+        monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+        shadow = Shadow(root / "v2-shadow", uid(1))
+        shadow.create()
+        monkeypatch.setenv("NETCONSOLE_V2_REPOSITORY_ROOT", str(shadow.root))
+        monkeypatch.setenv("NETCONSOLE_V2_SITE_UUID", shadow.site)
+        stream = StreamKey(*(uid(n) for n in (1, 2, 3, 4)))
+        raw = root / "v2-capture"
+        receipt_store = FileReceiptSink(raw, stream)
+        run_root = root / "v2-run-registry"
+        run_root.mkdir(mode=0o700)
+        runs = GroundRunRegistry(run_root, active_data_root=active)
+        entered, write_failed = Event(), Event()
+        probe = IsolatedResourceProbe(raw, signals=lambda: PipelineSignals(write_failed=write_failed.is_set()))
+        acquired = []
+
+        def receive(selector, _timeout, stop):
+            acquired.append(selector)
+            entered.set()
+            assert stop.wait(4)
+            return Capture(b"already received; drain before stopping\n", CaptureFormat.PROCESS_OUTPUT_BYTES,
+                           TargetRole.PRIMARY)
+
+        wiring = GroundV2Wiring(
+            DEFAULT_SITE, shadow.site, CollectionEngine(),
+            capture=lambda: CapturePorts(stream, ("first", "second"), receive, receipt_store.commit),
+            runs=runs, resource_probe=probe,
+            budget=ResourceBudget(disk_reserve_bytes=1, disk_soft_bytes=2),
+        )
+        app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=active), ground_v2_wiring=wiring)
+        payload = {"mode": "COLLECT_ONLY", "expected_site_id": DEFAULT_SITE}
+
+        def result(client, run_id):
+            url = API + "/execution-runs/" + run_id
+            deadline = monotonic() + 4
+            while monotonic() < deadline:
+                response = client.get(url, params=payload)
+                assert response.status_code == 200, response.text
+                if response.json()["state"] in ("COMPLETED", "FAILED", "CANCELLED"):
+                    return response.json()
+                sleep(0.01)
+            pytest.fail("isolated managed run did not terminate")
+
+        with TestClient(app) as client:
+            modes = client.get(API + "/execution-modes").json()["modes"]
+            collect = next(row for row in modes if row["mode"] == "COLLECT_ONLY")
+            assert collect["can_status"] and collect["can_stop"]
+            started = client.post(API + "/start", json=payload)
+            assert started.status_code == 202 and entered.wait(4), started.text
+            run_id = started.json()["run_id"]
+            stopped = client.post(API + "/execution-runs/" + run_id + "/stop", json=payload)
+            assert stopped.status_code == 200 and stopped.json()["state"] in ("STOP_REQUESTED", "CANCELLED")
+            ended = result(client, run_id)
+            assert ended["state"] == "CANCELLED" and ended["progress"]["persisted"] == 1
+            assert receipt_store.replay(ObservationKey(stream, 1)).received.capture.payload.startswith(b"already received")
+            write_failed.set()
+            second = client.post(API + "/start", json=payload)
+            assert second.status_code == 202
+            held = result(client, second.json()["run_id"])
+            assert held["state"] == "FAILED" and held["progress"]["last_issue"] == "RESOURCE_STOP"
+            assert held["progress"]["received"] == 0 and acquired == ["first"]
+
+        reopened = GroundRunRegistry(run_root, active_data_root=active)
+        try:
+            from netconsole.core.v2_collection_engine import CollectionMode
+            assert reopened.status(DEFAULT_SITE, CollectionMode.COLLECT_ONLY, run_id).state == "CANCELLED"
+        finally:
+            assert reopened.close()
