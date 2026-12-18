@@ -1,0 +1,236 @@
+"""One finite isolated Ground COLLECT_ONLY plan over scoped capture lanes.
+
+Transport constructors and business parsing do not live in this module. The
+same existing Ground CollectionEngine admits every lane; concurrent modes
+may consume slots and a lane reports BUSY instead of queueing or retrying.
+"""
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from threading import Event, Lock, Thread
+from time import monotonic
+
+from netconsole.core.runtime_environment import runtime_mode
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_collection_engine import (
+    Capture,
+    CollectionEngine,
+    CollectionIssue,
+    CollectionMode,
+    CollectionProgress,
+    DurableReceipt,
+    Received,
+    SegmentState,
+)
+from netconsole.core.v2_collection_resources import Pressure
+from netconsole.core.v2_identity_contract import CaptureFormat, StreamKey, TargetRole, _token, _uuid
+from netconsole.storage.v2_collection_file_raw import FileReceiptSink
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureLane:
+    name: str
+    stream: StreamKey
+    selectors: tuple[str, ...]
+    read: Callable[[str, float, Event], Capture]
+    confirm: Callable[[Received], DurableReceipt]
+    expected_format: CaptureFormat
+    expected_role: TargetRole
+    segment: FileReceiptSink | None = None
+
+    def __post_init__(self) -> None:
+        _token(self.name)
+        if (type(self.stream) is not StreamKey or type(self.selectors) is not tuple
+                or not 1 <= len(self.selectors) <= 64
+                or not callable(self.read) or not callable(self.confirm)
+                or type(self.expected_format) is not CaptureFormat or type(self.expected_role) is not TargetRole):
+            raise ValueError("typed finite COLLECT_ONLY lane required")
+        for selector in self.selectors:
+            _token(selector)
+        if self.segment is not None and (
+            type(self.segment) is not FileReceiptSink or self.segment.stream != self.stream
+        ):
+            raise ValueError("segment authority must match this lane")
+
+
+@dataclass(frozen=True, slots=True)
+class MultiSourceCapturePlan:
+    authority_site: str
+    lanes: tuple[CaptureLane, ...]
+    _admission: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        _uuid(self.authority_site)
+        if (type(self.lanes) is not tuple or not 2 <= len(self.lanes) <= 4
+                or any(type(lane) is not CaptureLane for lane in self.lanes)):
+            raise ValueError("a plan requires 2 to 4 bounded source lanes")
+        names, sources = set(), set()
+        for lane in self.lanes:
+            if (lane.stream.site_id != self.authority_site
+                    or lane.name in names or lane.stream.source_id in sources):
+                raise ValueError("mixed site or overlapping source admission")
+            names.add(lane.name)
+            sources.add(lane.stream.source_id)
+
+
+@dataclass(frozen=True, slots=True)
+class SourceCaptureOutcome:
+    name: str
+    stream: StreamKey
+    progress: CollectionProgress
+
+
+@dataclass(frozen=True, slots=True)
+class MultiSourceCaptureResult:
+    progress: CollectionProgress
+    sources: tuple[SourceCaptureOutcome, ...]
+
+
+def _combine(results: tuple[CollectionProgress, ...]) -> CollectionProgress:
+    # A confirmed write/parse-independent source failure takes precedence over
+    # cancellation and admission; each exact issue is still in the source row.
+    issues = [part.last_issue for part in results if part.last_issue is not None]
+    last_issue = next(
+        (issue for issue in (CollectionIssue.DURABILITY_UNCONFIRMED, CollectionIssue.SEAL_FAILED)
+         if issue in issues),
+        next((issue for issue in issues if issue is not CollectionIssue.CANCELLED),
+             issues[0] if issues else None),
+    )
+    return CollectionProgress(
+        received=sum(p.received for p in results), persisted=sum(p.persisted for p in results),
+        failed=sum(p.failed for p in results), replayed=sum(p.replayed for p in results),
+        last_issue=last_issue,
+        # There is no combined archive or combined transfer to claim here.
+    )
+
+
+def _run_lane(
+    lane: CaptureLane, *, engine: CollectionEngine, stop: Event, deadline: float,
+    pressure: Callable[[], Pressure] | None, observe: Callable[[CollectionProgress], None],
+) -> CollectionProgress:
+    remaining = deadline - monotonic()
+    if stop.is_set():
+        return CollectionProgress(last_issue=CollectionIssue.CANCELLED)
+    if remaining <= 0:
+        return CollectionProgress(last_issue=CollectionIssue.DEADLINE)
+
+    def acquire(selector, timeout, token):
+        capture = lane.read(selector, timeout, token)
+        if (type(capture) is not Capture or capture.format is not lane.expected_format
+                or capture.role is not lane.expected_role):
+            raise ValueError("capture does not match its explicit source format and role")
+        return capture
+
+    outcome = engine.execute(
+        CollectionMode.COLLECT_ONLY, stream=lane.stream, stop=stop, timeout_s=remaining,
+        selectors=lane.selectors, acquire=acquire, persist=lane.confirm, pressure=pressure, observe=observe,
+    )
+    if lane.segment is None:
+        return outcome
+    if outcome.persisted == 0 or outcome.persisted != outcome.received:
+        return replace(outcome, raw_segment_state=SegmentState.NOT_SEALED)
+    try:
+        lane.segment.seal(first_sequence=1, confirmed_count=outcome.persisted)
+    except (OSError, RuntimeError, ValueError):
+        return replace(
+            outcome, raw_segment_state=SegmentState.SEAL_FAILED,
+            last_issue=CollectionIssue.SEAL_FAILED, failed=outcome.failed + 1,
+        )
+    complete = outcome.persisted == len(lane.selectors) and not outcome.failed and outcome.last_issue is None
+    return replace(outcome, raw_segment_state=SegmentState.SEALED if complete else SegmentState.SEALED_PARTIAL)
+
+
+def execute_capture_plan(
+    plan: MultiSourceCapturePlan, *, engine: CollectionEngine, stop: Event, timeout_s: float = 5,
+    pressure: Callable[[], Pressure] | None = None, observe: Callable[[CollectionProgress], None] | None = None,
+    observe_sources: Callable[[MultiSourceCaptureResult], None] | None = None,
+) -> MultiSourceCaptureResult:
+    """Join all admitted lanes before returning; do not infer drain from timeout.
+
+    Adapters must respect their finite remaining I/O timeout and the shared
+    stop token. A noncooperating lane keeps the managed task outstanding.
+    """
+    if (os.name != "posix" or runtime_mode() is not RuntimeMode.TEST
+            or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
+            or os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() != "disabled"):
+        raise ValueError("explicit isolated TEST with legacy collection disabled required")
+    if (type(plan) is not MultiSourceCapturePlan or type(engine) is not CollectionEngine
+            or not isinstance(stop, Event) or type(timeout_s) not in (int, float) or not 0 < timeout_s <= 10
+            or (pressure is not None and not callable(pressure)) or (observe is not None and not callable(observe))
+            or (observe_sources is not None and not callable(observe_sources))):
+        raise ValueError("typed finite collection plan and deadline required")
+    if len(plan.lanes) > engine.limits.concurrent or any(
+        len(lane.selectors) > engine.limits.max_steps for lane in plan.lanes
+    ):
+        raise ValueError("plan exceeds the existing collection engine budget")
+
+    def empty(issue: CollectionIssue) -> MultiSourceCaptureResult:
+        progress = CollectionProgress(last_issue=issue)
+        return MultiSourceCaptureResult(
+            progress, tuple(SourceCaptureOutcome(lane.name, lane.stream, progress) for lane in plan.lanes),
+        )
+
+    if not plan._admission.acquire(blocking=False):
+        return empty(CollectionIssue.BUSY)
+    try:
+        if stop.is_set():
+            return empty(CollectionIssue.CANCELLED)
+        deadline = monotonic() + timeout_s
+        results: dict[str, CollectionProgress] = {}
+        lock, launch, failed_admission = Lock(), Event(), Event()
+        threads: list[Thread] = []
+
+        def update(name: str, progress: CollectionProgress) -> None:
+            with lock:
+                results[name] = progress
+                if observe is None and observe_sources is None:
+                    return
+                # Only observed lanes appear; a lane that has not emitted a
+                # measured update is not replaced with invented zero counters.
+                sources = tuple(SourceCaptureOutcome(lane.name, lane.stream, results[lane.name])
+                                for lane in plan.lanes if lane.name in results)
+                total = _combine(tuple(source.progress for source in sources))
+                for notify, snapshot in ((observe, total), (observe_sources, MultiSourceCaptureResult(total, sources))):
+                    if notify is not None:
+                        try:
+                            notify(snapshot)
+                        except Exception:
+                            # Display telemetry must not interrupt durability.
+                            pass
+
+        def worker(lane: CaptureLane) -> None:
+            launch.wait()
+            if failed_admission.is_set():
+                return
+            try:
+                outcome = _run_lane(
+                    lane, engine=engine, stop=stop, deadline=deadline,
+                    pressure=pressure, observe=lambda progress: update(lane.name, progress),
+                )
+            except BaseException:
+                # Preserve last measured counters and expose an explicit failed lane.
+                with lock:
+                    partial = results.get(lane.name, CollectionProgress())
+                outcome = replace(partial, failed=partial.failed + 1, last_issue=CollectionIssue.RECEIVE_FAILED)
+            update(lane.name, outcome)
+
+        try:
+            for lane in plan.lanes:
+                thread = Thread(target=worker, args=(lane,), name=f"v2-source-{lane.name}", daemon=True)
+                thread.start()
+                threads.append(thread)
+        except (RuntimeError, OSError):
+            # No source reads have run: they all wait for admission to finish.
+            failed_admission.set()
+        finally:
+            launch.set()
+            for thread in threads:
+                thread.join()
+        if failed_admission.is_set():
+            return empty(CollectionIssue.BUSY)
+        sources = tuple(SourceCaptureOutcome(lane.name, lane.stream, results[lane.name]) for lane in plan.lanes)
+        return MultiSourceCaptureResult(_combine(tuple(source.progress for source in sources)), sources)
+    finally:
+        plan._admission.release()
