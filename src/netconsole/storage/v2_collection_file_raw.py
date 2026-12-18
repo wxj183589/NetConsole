@@ -81,8 +81,8 @@ def _one(path: Path, payload: bytes, limit: int) -> bool:
 class FileReceiptSink:
     """TEST-only, one authority+stream and immutable receipts. No live/default wiring."""
 
-    def __init__(self, root: Path, stream: StreamKey) -> None:
-        if type(stream) is not StreamKey:
+    def __init__(self, root: Path, stream: StreamKey, *, create: bool = True) -> None:
+        if type(stream) is not StreamKey or type(create) is not bool:
             raise ValueError("explicit adopted stream required")
         self.root = root
         self.stream = stream
@@ -91,9 +91,11 @@ class FileReceiptSink:
         self._guard()
         _directory(self.root.parent)
         for dir_path in (self.root, self.stream_root):
-            dir_path.mkdir(mode=0o700, exist_ok=True)
+            if create:
+                dir_path.mkdir(mode=0o700, exist_ok=True)
             _directory(dir_path)
-            _fsync(dir_path.parent)
+            if create:
+                _fsync(dir_path.parent)
 
     def _guard(self) -> None:
         active = os.environ.get("NETCONSOLE_DATA_ROOT", "")

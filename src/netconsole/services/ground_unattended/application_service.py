@@ -152,6 +152,7 @@ from netconsole.services.ground_unattended.quick_ping import (
     QuickPingTarget,
 )
 from netconsole.services.ground_unattended.history_query import GroundHistoryQueryError, GroundHistoryQueryService
+from netconsole.services.ground_unattended.history_v2_heartbeat import HeartbeatHistoryReader, query_pinned_heartbeat
 from netconsole.services.ground_unattended.history_v2_quick_ping import QuickPingBatchReader, QuickPingHistoryReader, query_pinned_quick_ping
 from netconsole.services.ground_unattended.history_v2_syslog import query_pinned_syslog
 from netconsole.services.v2_syslog_history_replay import PublishedSyslogEvent
@@ -261,6 +262,7 @@ class GroundV2ModePorts:
     isolated_standard: Callable[[str], GroundActionResponseDTO] | None = None
     syslog_history: Callable[[], PublishedSyslogEvent] | None = None
     quick_ping_history: QuickPingHistoryReader | None = None
+    heartbeat_history: HeartbeatHistoryReader | None = None
 
 
 class GroundUnattendedApplicationService:
@@ -525,10 +527,12 @@ class GroundUnattendedApplicationService:
             read, query_history = self.v2_mode_ports.quick_ping_history, query_pinned_quick_ping
         elif projection == "v2_syslog":
             read, query_history = self.v2_mode_ports.syslog_history, query_pinned_syslog
+        elif projection == "v2_heartbeat":
+            read, query_history = self.v2_mode_ports.heartbeat_history, query_pinned_heartbeat
         else:
             raise GroundUnattendedError("GROUND_V2_HISTORY_UNAVAILABLE", "未登记的历史来源", status_code=422)
         if not self._v2_history_available(read):
-            kind = "Syslog" if projection == "v2_syslog" else "快 Ping"
+            kind = {"v2_syslog": "Syslog", "v2_quick_ping": "快 Ping", "v2_heartbeat": "Heartbeat"}[projection]
             raise GroundUnattendedError(
                 "GROUND_V2_HISTORY_UNAVAILABLE", f"当前局点未登记 V2 {kind} 历史，不会退回旧索引", status_code=409,
             )
@@ -1712,6 +1716,7 @@ class GroundUnattendedApplicationService:
             ) else None,
             v2_syslog_history_available=True if self._v2_history_available(self.v2_mode_ports.syslog_history) else None,
             v2_quick_ping_history_available=True if self._v2_history_available(self.v2_mode_ports.quick_ping_history) else None,
+            v2_heartbeat_history_available=True if self._v2_history_available(self.v2_mode_ports.heartbeat_history) else None,
             v2_quick_ping_history_batch=True if (
                 type(self.v2_mode_ports.quick_ping_history) is QuickPingBatchReader
                 and self._v2_history_available(self.v2_mode_ports.quick_ping_history)

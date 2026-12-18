@@ -34,9 +34,10 @@ const { archives: archiveFeature, syslog: syslogFeature } = GROUND_TAB_FEATURES
     <el-tabs v-model="activeTab">
       <el-tab-pane :label="t('ground.replay_tab', '运行回放')" name="playback">
         <GroundV2PinnedHistory
-          v-if="active && profile?.site_id && (isFeatureEnabled(syslogFeature) || isFeatureEnabled(GROUND_TAB_FEATURES['quick-ping']))"
+          v-if="active && profile?.site_id && (isFeatureEnabled(syslogFeature) || isFeatureEnabled(GROUND_TAB_FEATURES['quick-ping']) || isFeatureEnabled(GROUND_TAB_FEATURES.heartbeat))"
           :allow-syslog="isFeatureEnabled(syslogFeature)"
           :allow-ping="isFeatureEnabled(GROUND_TAB_FEATURES['quick-ping'])"
+          :allow-heartbeat="isFeatureEnabled(GROUND_TAB_FEATURES.heartbeat)"
           :key="profile.site_id"
           :site-id="profile.site_id"
         />

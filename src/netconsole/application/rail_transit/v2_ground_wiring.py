@@ -37,6 +37,7 @@ from netconsole.models.api.ground_unattended import (
     GroundReplayPreflightDTO, GroundReplaySource, GroundActionResponseDTO, GroundMeasuredModeResponseDTO, GroundModeProgressDTO, GroundModeResourceDTO,
 )
 from netconsole.repositories.v2_shadow import Shadow
+from netconsole.services.ground_unattended.history_v2_heartbeat import HeartbeatHistoryReader
 from netconsole.services.ground_unattended.history_v2_quick_ping import QuickPingBatchReader, QuickPingHistoryReader
 from netconsole.services.v2_collection_resource_probe import IsolatedResourceProbe
 from netconsole.services.v2_ground_run_registry import GroundRunRegistry
@@ -129,6 +130,8 @@ class GroundV2Wiring:
     budget: ResourceBudget = ResourceBudget()
     standard: Callable[[], StandardPorts] | None = None
     quick_ping_history: QuickPingHistoryReader | None = None
+    heartbeat_history: HeartbeatHistoryReader | None = None
+    heartbeat_history_guard: Callable[[], bool] | None = None
     dual_replay_root: Path | None = None
     _dual_replay_busy: tuple[Lock, Lock] = field(default_factory=lambda: (Lock(), Lock()), init=False,
                                                 repr=False, compare=False)
@@ -152,6 +155,13 @@ class GroundV2Wiring:
                 type(enrolled) is not expected or enrolled.scope != (self.legacy_site, self.authority_site)
             ):
                 raise ValueError("native replay must match the two independent site pins")
+        if self.heartbeat_history is not None or self.heartbeat_history_guard is not None:
+            if (not callable(self.heartbeat_history) or not callable(self.heartbeat_history_guard)
+                    or not self.heartbeat_history_guard() or not callable(self.replay)
+                    or any(port is not None for port in (self.quick_ping_history, self.syslog_replay, self.optical_replay,
+                                                         self.capture, self.capture_plan, self.runs, self.standard,
+                                                         self.dual_replay_root))):
+                raise ValueError("Heartbeat History must be a separate, active offline binding")
         if self.dual_replay_root is not None:
             if not self.dual_replay_root.is_absolute() or not self._dual_run_matches():
                 raise ValueError("dual replay must be bound to its active TEST receiver run")
@@ -198,6 +208,29 @@ class GroundV2Wiring:
                    replay=lambda: ports, quick_ping_history=read)
 
     @classmethod
+    def for_received_heartbeat(cls, *, site_alias, shadow, staged, enrolled, expected, witnesses):
+        """Trusted TEST registration; not a third lane in the F10 two-source process."""
+        from netconsole.application.rail_transit.v2_heartbeat_history import heartbeat_history_ports
+
+        ports, read, guard = heartbeat_history_ports(
+            shadow=shadow, staged=staged, site_alias=site_alias, enrolled=enrolled, expected=expected, witnesses=witnesses,
+        )
+        return cls(site_alias, shadow.site, CollectionEngine(Limits(max_steps=len(witnesses))),
+                   replay=lambda: ports, heartbeat_history=read, heartbeat_history_guard=guard)
+
+    @classmethod
+    def for_managed_heartbeat(cls, *, site_alias, shadow, enrolled, expected, witnesses):
+        """Reopen enrolled Raw custody and original witness pins with no staging file."""
+        from netconsole.application.rail_transit.v2_heartbeat_history import managed_heartbeat_history_ports
+
+        ports, read, guard = managed_heartbeat_history_ports(
+            shadow=shadow, site_alias=site_alias, enrolled=enrolled,
+            expected=expected, witnesses=witnesses,
+        )
+        return cls(site_alias, shadow.site, CollectionEngine(Limits(max_steps=len(witnesses))),
+                   replay=lambda: ports, heartbeat_history=read, heartbeat_history_guard=guard)
+
+    @classmethod
     def for_received_quick_ping_and_syslog(
         cls, *, site_alias, shadow, ping_staged, ping_archive_pin, ping_handoffs,
         syslog_staged, syslog_archive_pin, syslog_origin,
@@ -232,13 +265,14 @@ class GroundV2Wiring:
             ) else None,
             offline_replay_source=self._replay_source if self.dual_replay_root is not None else None,
             replay_sources=("quick_ping", "syslog") if self.dual_replay_root is not None else (),
-            replay_scope_valid=self._dual_run_matches if self.dual_replay_root is not None else None,
+            replay_scope_valid=self._dual_run_matches if self.dual_replay_root is not None else self.heartbeat_history_guard,
             replay_preflight=self._replay_preflight if self.dual_replay_root is not None else None,
             status=self.runs.status if self.runs is not None else None,
             stop=self.runs.stop if self.runs is not None else None,
             resources=self._resources if self.resource_probe is not None else None,
             isolated_standard=self._standard if callable(self.standard) else None,
             quick_ping_history=self.quick_ping_history,
+            heartbeat_history=self.heartbeat_history,
             syslog_history=self.syslog_replay.read_published if self.syslog_replay is not None else None,
         )
 

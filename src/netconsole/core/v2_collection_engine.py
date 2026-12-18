@@ -197,6 +197,11 @@ def check_pressure(probe: Callable[[], Pressure] | None, *, analysis: bool) -> C
     return None
 
 
+# A fully inspected observation may deliberately have no business fact. It
+# still reaches an atomic batch projector so Catalog coverage remains complete.
+RAW_ONLY_REPLAY = object()
+
+
 class CollectionEngine:
     """One in-flight raw response per admitted job; no internal wait queue."""
 
@@ -403,7 +408,8 @@ class CollectionEngine:
                 failed += 1
                 issue = CollectionIssue.PARSE_FAILED
                 continue
-            parsed += 1
+            if project_batch is None or result is not RAW_ONLY_REPLAY:
+                parsed += 1
             report()
             if boundary := halted():
                 issue = boundary
@@ -424,7 +430,7 @@ class CollectionEngine:
             if issue is None:
                 try:
                     added = project_batch(tuple(batch))
-                    if type(added) is not int or not 0 <= added <= len(batch):
+                    if type(added) is not int or not 0 <= added <= parsed:
                         raise ValueError("invalid committed batch count")
                 except Exception:
                     failed += 1

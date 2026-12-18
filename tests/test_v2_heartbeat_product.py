@@ -57,8 +57,17 @@ def owner(monkeypatch, tmp_path, request):
         monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
         monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
         paths = PathResolver(tmp_path / "app", active)
+        mode = getattr(request, "param", CollectionMode.STANDARD)
+        timed, site_alias = False, "demo"
+        if isinstance(mode, tuple):
+            mode, expects_incomplete, *extra = mode
+            timed = bool(extra and extra[0])
+            if len(extra) > 1:
+                site_alias = extra[1]
+        else:
+            expects_incomplete = False
         repo = GroundUnattendedRepository(
-            paths.ground_unattended_db_path("demo"), site_id="demo"
+            paths.ground_unattended_db_path(site_alias), site_id=site_alias
         )
         repo.sync_inventory(
             trains=[{"train_id": "train-1", "train_no": "001"}],
@@ -73,15 +82,8 @@ def owner(monkeypatch, tmp_path, request):
             ],
         )
         repo.save_heartbeat_config(HeartbeatConfigDTO(enabled=True, warmup_seconds=0))
-        mode = getattr(request, "param", CollectionMode.STANDARD)
-        timed = False
-        if isinstance(mode, tuple):
-            mode, expects_incomplete, *extra = mode
-            timed = bool(extra and extra[0])
-        else:
-            expects_incomplete = False
         sink = HeartbeatV2Output(
-            "demo",
+            site_alias,
             SITE,
             run_root / "v2-capture",
             mode=mode,
@@ -89,7 +91,7 @@ def owner(monkeypatch, tmp_path, request):
         )
         supervisor = HeartbeatSupervisor(
             paths,
-            site_id="demo",
+            site_id=site_alias,
             repository=repo,
             base_query=SimpleNamespace(),
             v2_output=sink,

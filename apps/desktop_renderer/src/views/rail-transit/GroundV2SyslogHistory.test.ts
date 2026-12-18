@@ -126,6 +126,54 @@ describe('existing Ground archive replay route: optional V2 Syslog proof', () =>
     wrapper.unmount()
   })
 
+  it.each([false, true])('reads an explicitly registered Heartbeat batch (wrong final scope: %s)', async (wrong) => {
+    const base = {
+      ...evidence.items[0], data_type: 'heartbeat', run_id: 'heartbeat-shard-session',
+      details: {
+        source_mode: 'v2_pinned_heartbeat', capture_format: 'process_output_bytes', site_alias: 'site-a',
+        site_uuid: 'isolated-uuid', session_id: 'heartbeat-shard-session', generation_id: 'native-generation',
+        source_id: 'timed-native-shard', sequence: 1, computed_status: false,
+        device_state: 'UNKNOWN', device_time: null, gap_state: 'UNASSESSED',
+      },
+    }
+    const rows = [
+      { ...base, record_id: 'hb1', status: 'REPLY', event_type: 'HEARTBEAT_PROBE', mr_id: 'MR-X', mr_role: 'PRIMARY',
+        details: { ...base.details, address_role: 'PRIMARY', target: '192.0.2.4', rtt_ms: 0 } },
+      { ...base, record_id: 'hb2', status: 'TIMEOUT', event_type: 'HEARTBEAT_PROBE', mr_id: 'MR-X', mr_role: 'BACKUP',
+        details: { ...base.details, sequence: 2, address_role: 'BACKUP', target: '192.0.2.5', rtt_ms: null } },
+      { ...base, record_id: 'hb3', status: 'RAW_ONLY', event_type: 'HEARTBEAT_RAW_ONLY', mr_id: '', mr_role: '',
+        details: { ...base.details, sequence: 3, site_alias: wrong ? 'other-site' : 'site-a' } },
+    ]
+    mocks.request.mockResolvedValueOnce({ site_id: 'site-a', modes: [], v2_heartbeat_history_available: true })
+      .mockResolvedValueOnce({ ...evidence, items: rows, total: 3, sources: { heartbeat: 'AVAILABLE' } })
+    const { wrapper } = setup()
+    await flushPromises()
+    expect(historyRequests()).toHaveLength(0)
+    expect(wrapper.find('[data-test="select-v2-ping"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="select-v2-syslog"]').exists()).toBe(false)
+    await wrapper.get('[data-test="select-v2-heartbeat"]').trigger('click')
+    await flushPromises()
+    const [[url, request]] = historyRequests()
+    expect(Object.fromEntries(new URL(String(url), 'http://localhost').searchParams)).toEqual({
+      projection: 'v2_heartbeat', data_type: 'heartbeat', expected_site_id: 'site-a', page: '1', page_size: '32', sort_order: 'asc',
+    })
+    expect(request.cache).toBe('no-store')
+    const shown = wrapper.findAll('[data-test="pinned-v2-heartbeat"]')
+    if (wrong) {
+      expect(shown).toHaveLength(0)
+      expect(wrapper.get('[role="alert"]').text()).toContain('未改用旧历史')
+    } else {
+      expect(shown).toHaveLength(3)
+      expect(shown[0].text()).toContain('PRIMARY')
+      expect(shown[0].text()).toContain('0 ms')
+      expect(shown[1].text()).toContain('BACKUP')
+      expect(shown[1].text()).toContain('超时（RTT 未知）')
+      expect(shown[2].text()).toContain('仅原始输出，未生成探测事实')
+      expect(shown[2].text()).not.toContain('超时')
+    }
+    wrapper.unmount()
+  })
+
   it.each([['PRIMARY', true, 0], ['BACKUP', false, null]] as const)(
     'shows %s sample without converting timeout into device state', async (role, ok, rtt) => {
       const row = {

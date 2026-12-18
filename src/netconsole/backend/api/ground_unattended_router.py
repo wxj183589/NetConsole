@@ -526,7 +526,7 @@ def history(
     page_size: int = Query(default=100, ge=1, le=500),
     cursor: str = Query(default="", max_length=4096),
     include_total: bool = True,
-    projection: Literal["legacy", "v2_syslog", "v2_quick_ping"] = "legacy",
+    projection: Literal["legacy", "v2_syslog", "v2_quick_ping", "v2_heartbeat"] = "legacy",
     expected_site_id: str = Query(default="", max_length=255),
 ) -> GroundHistoryPageDTO:
     query = dict(
@@ -541,7 +541,7 @@ def history(
         known = set(query) | {"projection", "expected_site_id"}
         names = [key for key, _ in request.query_params.multi_items()]
         if len(names) != len(set(names)) or set(names) - known:
-            kind = "Syslog" if projection == "v2_syslog" else "快 Ping"
+            kind = {"v2_syslog": "Syslog", "v2_quick_ping": "快 Ping", "v2_heartbeat": "Heartbeat"}[projection]
             raise HTTPException(status_code=422, detail=f"V2 {kind} 历史不接受重复或未登记筛选")
         response.headers["Cache-Control"] = "no-store"
         try:

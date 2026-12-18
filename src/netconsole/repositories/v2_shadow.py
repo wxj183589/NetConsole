@@ -47,9 +47,10 @@ class FactKind(Enum):
     FIT_AP = "fit_ap"
     SYSLOG_EVENT = "syslog_event"
     QUICK_PING_SAMPLE = "quick_ping_sample"
+    HEARTBEAT_PROBE = "heartbeat_probe"
 
 
-_HISTORY_ONLY = (FactKind.SYSLOG_EVENT, FactKind.QUICK_PING_SAMPLE)
+_HISTORY_ONLY = (FactKind.SYSLOG_EVENT, FactKind.QUICK_PING_SAMPLE, FactKind.HEARTBEAT_PROBE)
 
 
 # Each file is scoped to exactly one site. Distinct parser versions never overwrite.
@@ -610,12 +611,55 @@ class Shadow:
                 raise ValueError("cannot adopt a partially published batch")
         return added
 
+    def prepare_heartbeat_batch_history(self) -> None:
+        """Open only the isolated History DB to validate schema and complete hot-journal recovery."""
+        with self._db(Domain.HISTORY, write=True):
+            pass
+
+    def publish_heartbeat_batch(self, values, parser: str) -> int:
+        """One History transaction for an exact native shard; unsupported outputs are Catalog only."""
+        if type(values) is not tuple or not 1 <= len(values) <= 32:
+            raise ValueError("finite Heartbeat History batch required")
+        expected = len(values)
+        catalog = [self._observation_row(env) for env, _ in values]
+        first = values[0][0]
+        facts = []
+        for index, (env, payload) in enumerate(values, 1):
+            if (env.key.stream != first.key.stream or env.key.sequence != index or env.role.value != "UNKNOWN"
+                    or env.capture_format.value != "process_output_bytes"
+                    or env.source_profile != "netconsole.heartbeat.fping_shard_timed.v1"):
+                raise ValueError("expected one complete timed native Heartbeat shard in capture order")
+            facts.append(None if payload is None else self._fact_row(
+                env.key, FactKind.HEARTBEAT_PROBE, env.key.stream.source_id, parser, payload,
+            ))
+        _token(parser)
+        with self._db(Domain.HISTORY, write=True) as db:
+            added = observed = 0
+            for obs, fact in zip(catalog, facts, strict=True):
+                observed += _insert(db, "observation", _IDS.split(","), obs) is ReplayDisposition.NEW
+                if fact is not None:
+                    added += _insert(db, "fact", (_IDS + ",kind,subject,parser").split(","), fact) is ReplayDisposition.NEW
+                elif db.execute("SELECT 1 FROM fact WHERE " + _WHERE + " AND kind=? AND subject=? AND parser=?",
+                                (*obs[:4], FactKind.HEARTBEAT_PROBE.value, first.key.stream.source_id, parser)).fetchone():
+                    raise ValueError("raw-only observation must not have a Heartbeat probe fact")
+            expected_facts = sum(fact is not None for fact in facts)
+            if observed not in (0, expected) or added != (expected_facts if observed == expected else 0):
+                raise ValueError("incomplete or conflicting prior Heartbeat publication")
+        return added
+
+    def heartbeat_batch_snapshot(self, keys, parser: str):
+        """Read exact Heartbeat Catalog coverage and optional probe facts under one snapshot."""
+        return self._catalog_fact_snapshot(keys, parser, FactKind.HEARTBEAT_PROBE, 1, True)
+
     def quick_ping_batch_snapshot(self, keys, parser: str, *, include_catalog_only: bool = False):
         """Read exact Catalog locators and facts in one snapshot, without repair."""
+        return self._catalog_fact_snapshot(keys, parser, FactKind.QUICK_PING_SAMPLE, 2, include_catalog_only)
+
+    def _catalog_fact_snapshot(self, keys, parser, kind, minimum, include_catalog_only):
         _token(parser)
-        if (type(keys) is not tuple or not 2 <= len(keys) <= 32
+        if (type(keys) is not tuple or not minimum <= len(keys) <= 32
                 or any(type(k) is not ObservationKey or k.stream.site_id != self.site for k in keys)):
-            raise ValueError("finite scoped Quick Ping keys required")
+            raise ValueError("finite scoped History observation keys required")
         join = "LEFT JOIN" if include_catalog_only else "JOIN"
         with self._db(Domain.HISTORY) as db:
             return tuple(db.execute(
@@ -623,7 +667,7 @@ class Shadow:
                 f"FROM observation o {join} fact f ON (o.source=f.source AND o.session=f.session "
                 "AND o.generation=f.generation AND o.seq=f.seq AND f.kind=? AND f.subject=? AND f.parser=?) "
                 "WHERE o.source=? AND o.session=? AND o.generation=? AND o.seq=?",
-                (FactKind.QUICK_PING_SAMPLE.value, k.stream.source_id, parser, *_key(k)),
+                (kind.value, k.stream.source_id, parser, *_key(k)),
             ).fetchone() for k in keys)
 
     def find_fact(self, key: ObservationKey, kind: FactKind, subject: str, parser: str):
@@ -653,7 +697,8 @@ class Shadow:
         ):
             dest.execute("DELETE FROM current_fact")
             for row in source.execute(
-                "SELECT * FROM fact WHERE kind NOT IN (?,?) ORDER BY source,session,generation,seq",
+                "SELECT * FROM fact WHERE kind NOT IN (" + ",".join("?" for _ in _HISTORY_ONLY)
+                + ") ORDER BY source,session,generation,seq",
                 tuple(kind.value for kind in _HISTORY_ONLY),
             ):
                 dest.execute(

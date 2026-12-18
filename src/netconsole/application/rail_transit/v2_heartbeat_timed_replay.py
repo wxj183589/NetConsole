@@ -112,18 +112,29 @@ def _eligible(item: Received, read_time: str, timeout: int, roster: dict[str, tu
                           sample.rtt_ms, sample.size, sample.backend, sample.raw_type, sample.error)
 
 
-def qualify_timed_heartbeat_shard(
+def _read_timed_heartbeat_shard(
     staged: Path, *, site_alias: str, site_uuid: str, enrolled: TimedHeartbeatShardOrigin,
     expected: SealedTransferPin, witnesses: tuple[HeartbeatTimingWitness, ...],
-) -> tuple[HeartbeatQualifiedObservation, ...]:
-    """Revalidate a detached shard and witnessed inputs; interpret no unsupported or absent events."""
+):
+    """Verify all detached items and context pins before returning any input."""
     if (type(enrolled) is not TimedHeartbeatShardOrigin or type(expected) is not SealedTransferPin
             or enrolled.stream != expected.stream or site_alias != enrolled.site_alias or site_uuid != enrolled.stream.site_id
             or type(witnesses) is not tuple or not 1 <= len(witnesses) <= MAX_RECEIVER_RECORDS
             or any(type(w) is not HeartbeatTimingWitness for w in witnesses)):
         raise ValueError("explicit site and complete independent timed Heartbeat pins required")
-    _, items = read_registered_shard(staged, expected=expected, shard=enrolled._profile(), count=len(witnesses))
+    report, items = read_registered_shard(staged, expected=expected, shard=enrolled._profile(), count=len(witnesses))
     timing = tuple(verified_inputs(w, item) for item, w in zip(items, witnesses, strict=True))
+    return report, items, timing
+
+
+def qualify_timed_heartbeat_shard(
+    staged: Path, *, site_alias: str, site_uuid: str, enrolled: TimedHeartbeatShardOrigin,
+    expected: SealedTransferPin, witnesses: tuple[HeartbeatTimingWitness, ...],
+) -> tuple[HeartbeatQualifiedObservation, ...]:
+    """Revalidate a detached shard and witnessed inputs; interpret no unsupported or absent events."""
+    _, items, timing = _read_timed_heartbeat_shard(
+        staged, site_alias=site_alias, site_uuid=site_uuid, enrolled=enrolled, expected=expected, witnesses=witnesses,
+    )
     roster = {target: (mr, role) for target, mr, role in enrolled.roster}
     return tuple(
         HeartbeatQualifiedObservation(item.key, RawObject.from_bytes(site_uuid, item.capture.payload), stamp, timeout,
