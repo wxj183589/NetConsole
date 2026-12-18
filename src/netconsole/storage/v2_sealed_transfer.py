@@ -93,6 +93,10 @@ def _guard(path: Path) -> None:
         or not data_root.is_relative_to(base) or parent.is_relative_to(data_root) or data_root.is_relative_to(parent)
     ):
         raise ValueError("transfer must use a private independent TEST directory")
+    # A matching site/stream pin identifies evidence, not the run entitled to read it.
+    if not data_root.is_relative_to(parent.parent):
+        raise ValueError("transfer directory does not belong to the active TEST run")
+    _directory(parent.parent)
     _directory(parent)
 
 
