@@ -66,6 +66,17 @@ describe('system health page', () => {
     expect(wrapper.text()).toContain('SQLite 报告投影索引损坏')
     wrapper.unmount()
   })
+  it('identifies corrupt parser copies as raw records pending recovery, not as missing raw', () => {
+    state.health = ref({
+      status: 'DEGRADED', received: 125, written: 125, parsed: 101, dropped: 0,
+      projection_deferred_count: 24, projection_defer_reason: 'SYSLOG_PARSER_SPOOL_CORRUPT',
+    })
+    const wrapper = render()
+    expect(wrapper.text()).toContain('125 / 125 / 101')
+    expect(wrapper.text()).toContain('已保留原始记录，待恢复解析：24')
+    expect(wrapper.text()).toContain('解析副本损坏，需从原始记录恢复')
+    wrapper.unmount()
+  })
   it('updates rendered metric units and poll statistics when the language changes', async () => {
     state.health = ref({
       status: 'HEALTHY', dropped: 4, disk_queue_count: 2, spool_files: 3,

@@ -12,11 +12,13 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import threading
 import time
 import uuid
 from collections import deque
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -50,6 +52,7 @@ from netconsole.services.local_network_services.protocols import (
 
 RAW_SEGMENT_BYTES = 20 * 1024 * 1024
 RAW_GZIP_LEVEL = 3
+_GZIP_RECOVERY_MAX_BYTES = 2 * RAW_SEGMENT_BYTES
 
 _WMESH_EVENT_RE = re.compile(
     r"WMESH/\d+/(?P<event>MESH_LINKUP|MESH_LINKDOWN|MESH_ACTIVELINK_SWITCH)\s*:",
@@ -585,6 +588,51 @@ def _compressed_raw_identity(path: Path) -> tuple[int, str]:
             digest.update(chunk)
             size += len(chunk)
     return size, digest.hexdigest()
+
+
+@contextmanager
+def _verified_gzip_recovery(path: Path, expected_size: int, expected_sha256: str):
+    """Authenticate and replay the same managed regular-file descriptor."""
+    if not 0 < expected_size <= _GZIP_RECOVERY_MAX_BYTES or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise ValueError("invalid registered compressed recovery size or SHA-256")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        before = os.fstat(source.fileno())
+        named = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode) or not stat.S_ISREG(named.st_mode) or not os.path.samestat(before, named):
+            raise ValueError("compressed recovery source is not the managed regular file")
+
+        def version(info):
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+        def assert_unchanged() -> None:
+            if version(os.fstat(source.fileno())) != version(before):
+                raise ValueError("compressed recovery source changed while reading")
+
+        with gzip.GzipFile(fileobj=source, mode="rb") as decoded:
+            digest = hashlib.sha256()
+            size = 0
+            while block := decoded.read(min(1024 * 1024, expected_size - size + 1)):
+                size += len(block)
+                if size > expected_size:
+                    raise ValueError("compressed content does not match raw file")
+                digest.update(block)
+            assert_unchanged()
+            if size != expected_size or digest.hexdigest() != expected_sha256:
+                raise ValueError("compressed content does not match raw file")
+            decoded.seek(0)
+            assert_unchanged()
+            yield decoded, assert_unchanged
+
+
+@contextmanager
+def _open_recovery_source(path: Path, compressed: bool, expected_size: int, expected_sha256: str):
+    if compressed:
+        with _verified_gzip_recovery(path, expected_size, expected_sha256) as verified:
+            yield verified
+    else:
+        with path.open("rb") as handle:
+            yield handle, lambda: None
 
 
 class RawStreamWriter:
@@ -1255,6 +1303,7 @@ class SyslogUdpReceiver:
 
     _SPOOL_FLUSH_BATCH_SIZE = 64
     _PARSER_SPOOL_MAX_BYTES = 64 * 1024 * 1024
+    _PARSER_SPOOL_RECORD_MAX_CHARS = 2 * 1024 * 1024
     _PROJECTION_INPUT_BYTES = 2 * 1024 * 1024
     _PROJECTION_RETRY_SECONDS = 0.1
     _SPOOL_GUARD_REFRESH_INTERVAL_SECONDS = 1.0
@@ -1361,6 +1410,7 @@ class SyslogUdpReceiver:
         self._parser_spool_read_handle: Any | None = None
         self._disk_spool_read_offset = 0
         self._parser_spool_read_offset = 0
+        self._parser_spool_read_failed = False
         self._disk_spool_since_flush = 0
         self._parser_spool_count = 0
         self._parser_spool_bytes = 0
@@ -1510,7 +1560,8 @@ class SyslogUdpReceiver:
         ) = thresholds
         self._spool_guard_state = "NORMAL"
         self._last_spool_guard_refresh_monotonic = 0.0
-        self._disk_spool_read_offset = 0
+        self._disk_spool_read_offset = self._parser_spool_read_offset = 0
+        self._parser_spool_read_failed = False
         self._disk_spool_since_flush = 0
         self._parser_spool_count = 0
         self._parser_spool_bytes = 0
@@ -2445,44 +2496,69 @@ class SyslogUdpReceiver:
             self._defer_projection(persisted, "SYSLOG_PARSER_SPOOL_WRITE_FAILED")
 
     def _next_parser_spooled(self) -> _PersistedEnvelope | None:
-        path = self._parser_spool_path
-        if path is None or not path.exists():
-            return None
         with self._disk_spool_lock:
-            handle = self._parser_spool_read_handle
-            if handle is None:
+            if self._parser_spool_read_failed or not self._parser_spool_count:
                 return None
-            if self._parser_spool_since_flush and self._parser_queue.empty():
-                writer = self._parser_spool_handle
-                if writer is not None:
+            try:
+                path, handle = self._parser_spool_path, self._parser_spool_read_handle
+                if path is None or not path.exists() or handle is None:
+                    raise OSError("parser spool is unavailable")
+                if self._parser_spool_since_flush:
+                    writer = self._parser_spool_handle
+                    if writer is None:
+                        raise OSError("parser spool writer is unavailable")
                     writer.flush()
-                self._parser_spool_since_flush = 0
-            handle.seek(self._parser_spool_read_offset)
-            line = handle.readline()
-            if not line:
+                    self._parser_spool_since_flush = 0
+                handle.seek(self._parser_spool_read_offset)
+                line = handle.readline(self._PARSER_SPOOL_RECORD_MAX_CHARS + 1)
+                if not line.endswith("\n") or len(line) > self._PARSER_SPOOL_RECORD_MAX_CHARS:
+                    raise ValueError("invalid or truncated parser spool record")
+                value = json.loads(line)
+                env = value["envelope"]
+                record = value["record"]
+                file_id = value["raw_file_id"]
+                line_number = value["raw_line_number"]
+                if (not isinstance(env, dict) or not isinstance(record, dict)
+                        or not isinstance(file_id, str) or not file_id
+                        or type(line_number) is not int or line_number < 1):
+                    raise ValueError("invalid parser spool record shape")
+                envelope = UdpEnvelope(
+                    source_ip=str(env["source_ip"]),
+                    source_port=int(env["source_port"]),
+                    receive_time=str(env["receive_time"]),
+                    global_receive_sequence=int(env["global_receive_sequence"]),
+                    source_receive_sequence=int(env["source_receive_sequence"]),
+                    payload=base64.b64decode(str(env["payload"]), validate=True),
+                    transport=str(env.get("transport") or "UDP"),
+                )
+                datetime.fromisoformat(envelope.receive_time)
+                if envelope.transport not in {"UDP", "TCP"} or (
+                    record.get("raw_bytes_base64") != env["payload"]
+                    or record.get("receive_time") != envelope.receive_time
+                    or record.get("global_receive_sequence") != envelope.global_receive_sequence
+                    or record.get("source_receive_sequence") != envelope.source_receive_sequence
+                ):
+                    raise ValueError("parser spool envelope disagrees with its raw metadata")
+                result = _PersistedEnvelope(
+                    envelope, record, file_id, line_number, str(value.get("raw_persist_time") or ""),
+                )
+                next_offset = handle.tell()
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                # Do not move the cursor or expose later rows. They are already
+                # in Raw; the parser spool is only a disposable scheduling copy.
+                self._parser_spool_read_failed = True
+                self._parser_spool_failed_count += 1
+                self._projection_defer_reason = (
+                    "SYSLOG_PARSER_SPOOL_READ_FAILED" if isinstance(exc, OSError)
+                    else "SYSLOG_PARSER_SPOOL_CORRUPT"
+                )
+                self._projection_deferred += self._parser_spool_count
+                self._last_error = self._projection_defer_reason
                 return None
-            self._parser_spool_read_offset = handle.tell()
-            self._parser_spool_count = max(0, self._parser_spool_count - 1)
-        try:
-            value = json.loads(line)
-            env = value["envelope"]
-            envelope = UdpEnvelope(
-                source_ip=str(env["source_ip"]), source_port=int(env["source_port"]),
-                receive_time=str(env["receive_time"]),
-                global_receive_sequence=int(env["global_receive_sequence"]),
-                source_receive_sequence=int(env["source_receive_sequence"]),
-                payload=base64.b64decode(str(env["payload"])),
-                transport=str(env.get("transport") or "UDP"),
-            )
+            self._parser_spool_read_offset = next_offset
+            self._parser_spool_count -= 1
             self._track_pending(envelope)
-            return _PersistedEnvelope(
-                envelope, dict(value.get("record") or {}),
-                str(value["raw_file_id"]), int(value["raw_line_number"]),
-                str(value.get("raw_persist_time") or ""),
-            )
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
-            self._last_error = "invalid parser spool record"
-            return None
+            return result
 
     def _process_loop(self) -> None:
         while (
@@ -2505,6 +2581,8 @@ class SyslogUdpReceiver:
             except queue.Empty:
                 from_memory = False
                 persisted = self._next_parser_spooled()
+                if self._parser_spool_read_failed:
+                    break
             if persisted is None:
                 from_memory = True
                 try:
@@ -3320,11 +3398,6 @@ class SyslogUdpReceiver:
             if path is None and row.get("gzip_path"):
                 path = _managed_regular_file(root, str(row["gzip_path"]))
                 compressed = path is not None
-                if compressed:
-                    # Closed files may already have been compressed/purged
-                    # while their projection was deferred. Verify unchanged
-                    # decoded bytes before replaying the registered fallback.
-                    _verify_compressed_raw(path, int(row.get("size_bytes") or 0), str(row.get("sha256") or ""))
             if path is None:
                 self.repository.upsert_raw_file(
                     {**row, "status": "MISSING", "parse_status": "MISSING"}
@@ -3337,7 +3410,7 @@ class SyslogUdpReceiver:
             timeline_batch: list[dict[str, Any]] = []
             position_batch: dict[str, dict[str, Any]] = {}
             file_size = int(row["size_bytes"]) if compressed else path.stat().st_size
-            with (gzip.open(path, "rb") if compressed else path.open("rb")) as handle:
+            with _open_recovery_source(path, compressed, file_size, str(row.get("sha256") or "")) as (handle, assert_unchanged):
                 cursor, last_processed_offset = _seek_recovery_cursor(
                     handle,
                     line_cursor=persisted_cursor,
@@ -3347,6 +3420,7 @@ class SyslogUdpReceiver:
                 last_processed_line = cursor
                 while remaining > 0:
                     raw_line = handle.readline()
+                    assert_unchanged()
                     if not raw_line:
                         break
                     line_number = last_processed_line + 1
@@ -3377,6 +3451,7 @@ class SyslogUdpReceiver:
                         if state is not None:
                             position_batch[device_uuid] = state
                     if len(event_batch) >= 100:
+                        assert_unchanged()
                         events_projected += (
                             self._commit_recovery_projection_batch(
                                 event_batch,
@@ -3392,14 +3467,15 @@ class SyslogUdpReceiver:
                         )
                         event_batch, timeline_batch = [], []
                         position_batch = {}
-            completed = last_processed_offset >= file_size
-            events_projected += self._commit_recovery_projection_batch(
-                event_batch,
-                timeline_batch,
-                position_batch,
-                raw_checkpoints={file_id: last_processed_line},
-                completed_raw_file_ids=(file_id,) if completed else (),
-            )
+                assert_unchanged()
+                completed = last_processed_offset >= file_size
+                events_projected += self._commit_recovery_projection_batch(
+                    event_batch,
+                    timeline_batch,
+                    position_batch,
+                    raw_checkpoints={file_id: last_processed_line},
+                    completed_raw_file_ids=(file_id,) if completed else (),
+                )
             if completed:
                 files_completed += 1
             else:

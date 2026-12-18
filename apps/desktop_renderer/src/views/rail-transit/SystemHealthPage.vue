@@ -7,6 +7,12 @@ const healthType = (status?: GroundHealthStatus) => ({ HEALTHY: 'success', DEGRA
 const alive = (value?: boolean | null) => value == null ? '—' : value ? t('ground.v2.dynamic_221', '运行') : t('ground.v2.dynamic_222', '停止')
 const seconds = (value?: number | null) => value == null ? '—' : `${value.toFixed(1)} ${t('ground.v2.dynamic_223', '秒')}`
 const milliseconds = (value?: number | null) => value == null ? '—' : `${value.toFixed(1)} ms`
+
+function projectionDeferReason(code: string | undefined): string {
+  if (code === 'SYSLOG_PARSER_SPOOL_CORRUPT') return t('ground.v2.parser_spool_corrupt', '解析副本损坏，需从原始记录恢复')
+  if (code === 'SYSLOG_PARSER_SPOOL_READ_FAILED') return t('ground.v2.parser_spool_read_failed', '解析副本不可读，需从原始记录恢复')
+  return code || ''
+}
 </script>
 
 <template>
@@ -43,7 +49,7 @@ const milliseconds = (value?: number | null) => value == null ? '—' : `${value
         <article><span>{{ t('ground.v2.database_pending_batch_duration', '数据库待写 / 批次耗时') }}</span><strong>{{ health?.database_pending_count ?? '—' }} / {{ milliseconds(health?.database_last_batch_duration_ms) }}</strong>
           <small v-if="health?.projection_index_state === 'CORRUPT'">{{ t('ground.v2.projection_index_corrupt', 'SQLite 报告投影索引损坏') }}</small>
           <small v-if="health?.projection_backpressured">{{ t('ground.v2.projection_waiting', '解析暂停，等待当前批次确认') }}</small>
-          <small v-if="health?.projection_deferred_count">{{ t('ground.v2.projection_deferred', '已保留原始记录，待恢复解析') }}：{{ health.projection_deferred_count }} · {{ health.projection_defer_reason }}</small>
+          <small v-if="health?.projection_deferred_count">{{ t('ground.v2.projection_deferred', '已保留原始记录，待恢复解析') }}：{{ health.projection_deferred_count }} · {{ projectionDeferReason(health.projection_defer_reason) }}</small>
         </article>
       </div>
     </section>

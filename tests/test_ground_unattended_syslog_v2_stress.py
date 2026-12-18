@@ -650,3 +650,183 @@ def test_ingress_spool_disk_failure_is_a_raw_gap_not_projection_deferral(tmp_pat
     assert not stopped["data_complete"]
     assert stopped["dropped_count"] == 1
     assert sum(row["record_count"] for row in receiver.repository.list_raw_files(data_type="syslog")) == 1
+
+
+@pytest.mark.parametrize("damage", ["invalid_json", "truncated", "invalid_base64", "metadata_disagrees"])
+def test_damaged_parser_spool_stops_at_last_good_raw_line(tmp_path, monkeypatch, damage):
+    allow_parser = threading.Event()
+    run_parser = SyslogUdpReceiver._process_loop
+
+    def delayed_parser(receiver):
+        assert allow_parser.wait(10)
+        run_parser(receiver)
+
+    monkeypatch.setattr(SyslogUdpReceiver, "_process_loop", delayed_parser)
+    receiver = _receiver(tmp_path)
+    repository = receiver.repository
+    total = 125
+    first_bad = 102
+    payloads = [(
+        "<134>%Jul  3 19:19:27:496 2026 FIXTURE WMESH/5/MESH_LINKUP: "
+        f"Mesh link on interface WLAN-Radio1 is up: peer MAC = 0200-0000-{i:04x}, "
+        "peer radio mode = 1, RSSI = -55"
+    ).encode() for i in range(total)]
+    try:
+        for payload in payloads:
+            receiver._enqueue_tcp_frame(payload, ("192.0.2.40", 1514))
+            if receiver._queue.qsize() >= 5:
+                _wait(lambda: receiver._queue.qsize() < 5)
+        _wait(lambda: receiver._parser_spool_count == total - 100)
+        with receiver._disk_spool_lock:
+            receiver._parser_spool_handle.flush()
+            path = receiver._parser_spool_path
+            lines = path.read_bytes().splitlines(keepends=True)
+            assert len(lines) == total - 100
+            if damage == "invalid_json":
+                lines[1] = b"{invalid JSON}\n"
+            elif damage == "truncated":
+                lines = [lines[0], lines[1][:-2]]
+            else:
+                bad = json.loads(lines[1])
+                if damage == "invalid_base64":
+                    bad["envelope"]["payload"] = "bad data@!"
+                else:
+                    bad["envelope"]["global_receive_sequence"] += 1
+                lines[1] = json.dumps(bad).encode() + b"\n"
+            path.write_bytes(b"".join(lines))
+        allow_parser.set()
+        _wait(lambda: not receiver._process_thread.is_alive())
+        assert receiver._parser_spool_read_failed
+        assert receiver._parser_spool_read_offset == len(lines[0])
+        assert receiver._parser_spool_count == total - 101
+    finally:
+        allow_parser.set()
+        result = receiver.stop(timeout_seconds=15)
+    assert not result["success"] and result["data_complete"]
+    assert not result["alive_thread_names"]
+    assert result["projection_defer_reason"] == "SYSLOG_PARSER_SPOOL_CORRUPT"
+    assert result["projection_deferred_count"] == total - first_bad + 1
+    assert result["dropped_count"] == 0
+    files = repository.list_raw_files(data_type="syslog")
+    assert sum(file["record_count"] for file in files) == total
+    assert len(files) == 1 and files[0]["parse_status"] == "PENDING_RECOVERY@101"
+    assert {row["raw_line_number"] for row in repository.list_wmesh_events(run_id="stress", limit=200)} == set(range(1, first_bad))
+    recovery = SyslogUdpReceiver(repository=repository, site_id="site-a")
+    recovery._run_id = "stress"
+    assert recovery.replay_pending_events(max_records=200)["events_projected"] == total - first_bad + 1
+    assert recovery.replay_pending_events(max_records=200)["events_projected"] == 0
+    projected = repository.list_wmesh_events(run_id="stress", limit=200)
+    assert [row["raw_line_number"] for row in sorted(projected, key=lambda row: row["id"])] == list(range(1, total + 1))
+
+
+@pytest.fixture
+def registered_gzip_for_replay(tmp_path):
+    import hashlib
+
+    repository = GroundUnattendedRepository(tmp_path / "index.sqlite", site_id="site-a")
+    receiver = SyslogUdpReceiver(repository=repository, site_id="site-a")
+    receiver._run_id = "fixture-gzip"
+    path = tmp_path / "verified.ndjson.gz"
+    raw = b"".join(json.dumps({
+        "receive_time": "2026-07-03T19:19:28+00:00",
+        "raw_text": ("<134>%Jul  3 19:19:27:496 2026 FIXTURE WMESH/5/MESH_LINKUP: "
+                     f"Mesh link on interface WLAN-Radio1 is up: peer MAC = 0200-0000-{i:04x}, "
+                     "peer radio mode = 1, RSSI = -55"),
+    }).encode() + b"\n" for i in range(1, 106))
+    path.write_bytes(gzip.compress(raw, mtime=0))
+    row = {
+        "file_id": "fixture-gzip-raw", "run_id": receiver._run_id, "data_type": "syslog",
+        "relative_path": "verified.ndjson", "gzip_path": path.name, "status": "RAW_PURGED",
+        "record_count": 105, "parse_status": "PENDING_RECOVERY",
+        "size_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    repository.upsert_raw_file(row)
+    return receiver, repository, path, row
+
+
+def test_gzip_replay_never_reads_unverified_replacement(registered_gzip_for_replay, monkeypatch):
+    import os
+    from netconsole.services.ground_unattended import syslog_runtime
+
+    receiver, repository, path, row = registered_gzip_for_replay
+    seek = syslog_runtime._seek_recovery_cursor
+    replacement = path.with_name("replacement.gz")
+    with gzip.open(path, "rb") as before:
+        payload = before.read()
+    replacement.write_bytes(gzip.compress(payload.replace(b"0200-0000-", b"0700-0000-"), mtime=0))
+
+    def swap_on_rewind(*args, **kwargs):
+        os.replace(replacement, path)
+        return seek(*args, **kwargs)
+
+    monkeypatch.setattr(syslog_runtime, "_seek_recovery_cursor", swap_on_rewind)
+    try:
+        result = receiver.replay_pending_events()
+    except ValueError as exc:
+        assert "source changed" in str(exc)
+        assert repository.get_raw_file(row["file_id"])["parse_status"] == "PENDING_RECOVERY"
+        assert repository.list_wmesh_events(run_id=receiver._run_id) == []
+    else:
+        # An unlink/rename need not change timestamp metadata on every FS.
+        # Continuing is only valid if the original verified FD is still read.
+        assert result["events_projected"] == 105
+        assert all(item["peer_mac"].startswith("0200-") for item in repository.list_wmesh_events(run_id=receiver._run_id))
+
+
+def test_in_place_gzip_change_preserves_only_already_confirmed_prefix(registered_gzip_for_replay, monkeypatch):
+    receiver, repository, path, row = registered_gzip_for_replay
+    before = path.read_bytes()
+    project = receiver._recovered_projection
+
+    def change_after_read(record, **scope):
+        if scope["raw_line_number"] == 104:
+            with path.open("ab") as handle:
+                handle.write(b"invalid gzip suffix")
+        return project(record, **scope)
+
+    monkeypatch.setattr(receiver, "_recovered_projection", change_after_read)
+    with pytest.raises(ValueError, match="source changed"):
+        receiver.replay_pending_events()
+    cursor = repository.get_raw_file(row["file_id"])["parse_status"]
+    assert cursor.startswith("PENDING_RECOVERY@100")
+    events = repository.list_wmesh_events(run_id=receiver._run_id)
+    assert {item["raw_line_number"] for item in events} == set(range(1, 101))
+    path.write_bytes(before)
+    monkeypatch.setattr(receiver, "_recovered_projection", project)
+    assert receiver.replay_pending_events()["events_projected"] == 5
+    assert receiver.replay_pending_events()["events_projected"] == 0
+
+
+def test_gzip_inflation_stops_at_registered_size_plus_one(registered_gzip_for_replay, monkeypatch):
+    receiver, repository, _, row = registered_gzip_for_replay
+    repository.upsert_raw_file({**row, "size_bytes": 3})
+    requests = []
+    read = gzip.GzipFile.read
+
+    def measured(self, size=-1):
+        requests.append(size)
+        return read(self, size)
+
+    monkeypatch.setattr(gzip.GzipFile, "read", measured)
+    with pytest.raises(ValueError, match="does not match raw file"):
+        receiver.replay_pending_events()
+    assert requests == [4]
+    assert repository.get_raw_file(row["file_id"])["parse_status"] == "PENDING_RECOVERY"
+    assert repository.list_wmesh_events(run_id=receiver._run_id) == []
+
+
+@pytest.mark.parametrize("format_valid", [True, False])
+def test_unverified_gzip_never_publishes_even_the_first_batch(registered_gzip_for_replay, format_valid):
+    receiver, repository, path, row = registered_gzip_for_replay
+    if format_valid:
+        with gzip.open(path, "rb") as source:
+            payload = source.read()
+        replacement = payload.replace(b"0200-0000-", b"0700-0000-")
+        assert len(replacement) == row["size_bytes"]
+        path.write_bytes(gzip.compress(replacement, mtime=0))
+    else:
+        path.write_bytes(b"fixture invalid GZIP format")
+    with pytest.raises((ValueError, gzip.BadGzipFile)):
+        receiver.replay_pending_events()
+    assert repository.get_raw_file(row["file_id"])["parse_status"] == "PENDING_RECOVERY"
+    assert repository.list_wmesh_events(run_id=receiver._run_id) == []
