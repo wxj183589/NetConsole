@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -19,8 +20,14 @@ from netconsole.core.v2_legacy_observation import (
     VerifiedLegacyRow,
 )
 from netconsole.repositories.v2_shadow import Domain, Shadow
+from netconsole.tools import _frozen_legacy_replay_86
+from netconsole.tools.v2_frozen_legacy_adapter import (
+    FROZEN_LEGACY_ADAPTER_VERSION,
+    FrozenLegacyProfileAdapter,
+)
 from netconsole.tools.v2_legacy_business_parity import (
     FROZEN_REPLAY_COLUMNS,
+    FROZEN_REPLAY_COMMIT,
     FROZEN_SCHEMA_SHA256,
     LegacyBusinessCoordinates,
     LegacyBusinessMismatch,
@@ -431,3 +438,60 @@ def test_frozen_quick_ping_syslog_contract_is_not_heartbeat_acceptance(isolated_
     with _prepare(isolated_intake, binding, SyntheticHeartbeatParser()) as prepared:
         with pytest.raises(ValueError, match="Quick Ping and Syslog"):
             _business_compare(prepared, binding, [], [])
+
+
+@pytest.mark.parametrize("kind,profile,count", [
+    ("quick_ping", LegacyProfile.QUICK_PING, 3),
+    ("syslog", LegacyProfile.SYSLOG_TCP, 6),
+])
+def test_prepared_frozen_candidate_matches_independent_86_sqlite_golden(
+    isolated_intake: Path, kind: str, profile: LegacyProfile, count: int,
+) -> None:
+    fixture = json.loads((Path(__file__).parent / "support" / "v2_frozen_legacy_business_golden.json").read_text("utf-8"))
+    assert fixture["frozen_commit"] == FROZEN_REPLAY_COMMIT
+    case = next(x for x in fixture["cases"] if x["kind"] == kind)
+    raw_lines = [base64.b64decode(value, validate=True) for value in case["source_b64"]]
+    decoded = b"".join(raw_lines)
+    assert sha256(decoded).hexdigest() == case["source_sha256"]
+    binding = _source(isolated_intake, decoded, count)
+    binding = replace(binding, origin=replace(
+        binding.origin, profile=profile, site_slug=fixture["site"], segment_name=case["segment"],
+    ))
+    expected_rows = [
+        tuple(base64.b64decode(x["b64"], validate=True) if isinstance(x, dict) else x for x in row)
+        for row in case["rows"]
+    ]
+    coords = LegacyBusinessCoordinates(fixture["first_archive_ordinal"])
+    adapter = FrozenLegacyProfileAdapter(profile, FROZEN_LEGACY_ADAPTER_VERSION)
+    with _prepare(
+        isolated_intake, binding, adapter, expected_decoded_sha256=case["source_sha256"],
+        expected_decoded_length=len(decoded),
+    ) as prepared:
+        candidate = adapter.business_reader(prepared, binding, coords, expected=prepared.receipt)
+        result = compare_legacy_business_readback(
+            prepared, binding, coords, expected=prepared.receipt,
+            candidate=candidate, reference=LegacyBusinessReader(tuple(fixture["columns"]), expected_rows),
+        )
+        assert result.verified_rows == count
+        assert result.compared_columns_per_row == 54
+        if kind == "syslog":
+            assert next(prepared.rows()).observation.immutable_metadata["archived_transport"] == "TCP"
+
+
+def test_frozen_adapter_requires_explicit_version_and_test_mode(
+    isolated_intake: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="explicit frozen"):
+        FrozenLegacyProfileAdapter(LegacyProfile.QUICK_PING, "use-latest")
+    adapter = FrozenLegacyProfileAdapter(LegacyProfile.QUICK_PING, FROZEN_LEGACY_ADAPTER_VERSION)
+    source = _source(isolated_intake).origin
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
+    with pytest.raises(ValueError, match="Linux TEST"):
+        adapter(source, 1, b"{}")
+
+
+def test_frozen_parser_and_reference_fixture_pins_are_stable() -> None:
+    parser_bytes = Path(_frozen_legacy_replay_86.__file__).read_bytes()
+    fixture = Path(__file__).parent / "support" / "v2_frozen_legacy_business_golden.json"
+    assert sha256(parser_bytes).hexdigest() == "8c67cbb478ffff6a7fce2f19df3d708f083c633430305bc2164f8a1eda702391"
+    assert sha256(fixture.read_bytes()).hexdigest() == "49cd3f09a7746c3f886bf4b9232735b369ea66d7ef615c3774e8c6d8659bdfb0"

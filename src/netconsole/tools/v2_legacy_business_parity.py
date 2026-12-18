@@ -90,7 +90,7 @@ _SUPPORTED = {
 
 
 class LegacyBusinessMismatch(ValueError):
-    """Category and immutable field name only: never display business content."""
+    """Diagnostics contain only categories and immutable field names."""
 
 
 @dataclass(frozen=True, slots=True)

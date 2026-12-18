@@ -69,6 +69,33 @@ History 每次事务最多 256 条，同时插入观测和定位记录。异常�
 - 历史 Quick Ping、TCP Syslog 归档行和 TCP 应用层负载不互换。Heartbeat 不属于这张旧
   54 列表，不能使用此对账指纹代替其业务验收。
 
-此工具不打开 SQLite 或归档、不移植旧 parser、不生成业务事实。没有把目录级字节/SHA
-验证当成业务读回通过；仍须由独立验收运行旧业务适配器和真正的候选读回，并传入两套
-结果，才能声称某个真实样本全字段一致。本次仅用合成结果及冻结源代码核对契约。
+此对账工具不打开 SQLite 或归档、不生成业务事实。没有把目录级字节/SHA 验证当成业务
+读回通过；仍须由验收调用方提供独立获得的两套结果，才能声称某个真实样本全字段一致。
+
+### 可运行的冻结候选适配器
+
+`netconsole.tools.v2_frozen_legacy_adapter.FrozenLegacyProfileAdapter` 仅在 Linux TEST
+和显式禁止生产写入时运行，必须指定 `FROZEN_LEGACY_ADAPTER_VERSION` 和已验证的
+Quick Ping 或 TCP Syslog profile。它既可传给 `prepare_legacy_segment` 作为逐行
+适配器，也可在暂存完成后用 `business_reader(prepared, binding, coords, expected=...)`
+重新解析已验证原行并计算全部 54 列。不读取参考数据库，不创建活动数据根或连接设备；
+业务产生的设备提示仍为旧归档声明。Syslog 仅接受实际声明 TCP 的负载（保留原始大小写），
+不将其当 UDP 或捕获帧。Heartbeat 不使用这个适配器。
+
+复用的是冻结提交中的原函数体，抽到独立 TEST 模块，不导入旧 UDP pilot、服务监听器、
+Bundle 库、运行时数据库代码或现场路径：
+
+| 冻结文件 | 复用范围 | Git blob |
+| --- | --- | --- |
+| `collection_legacy_profile.py` | 完整历史行校验与字段提取 | `d8f09eba7131f1fe849140425ef6fdbb4d3caa70` |
+| `ping_business.py` | 状态、损耗、时延规则及纯依赖 | `570a21d6b16d84f84a2050ae90805971d40cd140` |
+| `protocols.py` | 仅 `parse_syslog_record` 函数 | `c5e8121b5ecba40413b0eeab70886b49bbedf651` |
+| `collection_syslog_bundle_replay.py` | 仅负载解析、原始声明时间及纯依赖 | `40a18fcbb517609467ed3b4fed98c74341619f04` |
+| `collection_legacy_bundle.py` | 仅 `LegacyBundleRow` 数据类 | `3b247f84c2eaa1f3ec1f528edef0d0f2f40663a6` |
+| `collection_legacy_replay.py` | 两类业务投影及 `_project` 的 54 列顺序 | `9e397934ad4722a37becc198722f95dd4c54c6e9` |
+
+合成基准由原始 8.6 代码的 `parse_legacy_line` 和 `_project` 真正写入旧 Schema 的
+内存 SQLite 后独立读回，共 9 条、486 个对照单元。候选对同一合成输入重新计算；
+验证的是新接线保留冻结语义，并非使用两套独立开发的解析算法。此实现未把 54 列
+候选业务结果持久化到 V2 Shadow；要形成完整真实样本业务读回，还须接上已授权真实资料、
+候选业务事实存储及独立回读，不能代以现有目录定位验收。

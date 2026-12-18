@@ -131,10 +131,11 @@ class PreparedSegment:
             raise LegacySegmentIntegrityError("prepared rows do not match decoded source receipt")
 
     def rows(self) -> Iterator[PreparedLegacyRow]:
-        """Read private prefetched output serially within the preparation context."""
+        """Read prefetched rows, with independent cursors for interleaved readback."""
         spool = self._spool
-        spool.seek(0)
+        position = 0
         for ordinal in range(1, self.receipt.record_count + 1):
+            spool.seek(position)
             offset, metadata_len, raw_len, attachment_len = _HEADER.unpack(spool.read(_HEADER.size))
             if not 0 < metadata_len <= _MAX_METADATA_BYTES or not 0 < raw_len <= 1024 * 1024 or attachment_len > 256 * 1024:
                 raise LegacySegmentIntegrityError("private staged record frame is not bounded")
@@ -142,6 +143,7 @@ class PreparedSegment:
             metadata_fields = metadata["fields"]
             line = spool.read(raw_len)
             payload = spool.read(attachment_len)
+            position = spool.tell()
             site_id = self.receipt.stream.site_id
             attachment = None
             raw = RawObject.from_bytes(site_id, line)

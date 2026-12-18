@@ -166,7 +166,7 @@ class VerifiedLegacyRow:
         if type(self.explicit_gap) is not bool:
             raise ValueError("gap flag must preserve explicit source evidence")
         if self.origin.profile is LegacyProfile.SYSLOG_TCP:
-            if (type(self.transport) is not str or self.transport != "tcp") and not (
+            if (type(self.transport) is not str or not self.transport.isascii() or self.transport.lower() != "tcp") and not (
                 self.transport is None and self.explicit_gap and self.tcp_payload is None
             ):
                 raise ValueError("Syslog attachment requires explicitly archived TCP")
