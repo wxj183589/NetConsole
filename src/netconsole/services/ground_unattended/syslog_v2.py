@@ -91,7 +91,7 @@ class BoundSyslogCapture:
         stream = StreamKey(capability.site_uuid, str(source), self.session, self.generation)
         received = Received(
             ObservationKey(stream, sequence), "syslog_" + scope.transport.lower() + "_application",
-            1, Capture(payload, CaptureFormat.CAPTURED_FRAME, TargetRole.UNKNOWN), host_received_ns,
+            1, Capture(payload, CaptureFormat.SYSLOG_APPLICATION_BYTES, TargetRole.UNKNOWN), host_received_ns,
         )
         receipt = capability.persist(scope, received)
         if (

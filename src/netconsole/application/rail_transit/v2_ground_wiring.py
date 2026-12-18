@@ -28,6 +28,7 @@ from netconsole.models.api.ground_unattended import (
 from netconsole.services.v2_collection_resource_probe import IsolatedResourceProbe
 from netconsole.services.v2_ground_run_registry import GroundRunRegistry
 from netconsole.services.v2_h3c_optical_replay import H3COpticalReplay
+from netconsole.services.v2_syslog_history_replay import SyslogHistoryReplay
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 from netconsole.services.ground_unattended.application_service import GroundUnattendedError, GroundV2ModePorts
 
@@ -64,6 +65,7 @@ class GroundV2Wiring:
     capture: Callable[[], CapturePorts] | None = None
     replay: Callable[[], ReplayPorts] | None = None
     optical_replay: H3COpticalReplay | None = None
+    syslog_replay: SyslogHistoryReplay | None = None
     runs: GroundRunRegistry | None = None
     resource_probe: IsolatedResourceProbe | None = None
     budget: ResourceBudget = ResourceBudget()
@@ -81,13 +83,14 @@ class GroundV2Wiring:
         if (self.resource_probe is not None and type(self.resource_probe) is not IsolatedResourceProbe
                 or type(self.budget) is not ResourceBudget):
             raise ValueError("isolated resource sampler and budget required")
-        if self.optical_replay is not None and (
-            type(self.optical_replay) is not H3COpticalReplay
-            or self.replay is not None
-            or self.optical_replay.scope != (self.legacy_site, self.authority_site)
-        ):
-            raise ValueError("optical replay must be the only replay capability and match the two site pins")
-        if not (self.optical_replay or any(callable(x) for x in (self.capture, self.replay))):
+        for enrolled, expected in ((self.optical_replay, H3COpticalReplay), (self.syslog_replay, SyslogHistoryReplay)):
+            if enrolled is not None and (
+                type(enrolled) is not expected or enrolled.scope != (self.legacy_site, self.authority_site)
+            ):
+                raise ValueError("native replay must match the two independent site pins")
+        if sum(port is not None for port in (self.replay, self.optical_replay, self.syslog_replay)) > 1:
+            raise ValueError("choose one trusted replay capability for this product process")
+        if not (self.optical_replay or self.syslog_replay or any(callable(x) for x in (self.capture, self.replay))):
             raise ValueError("explicit Ground capabilities required")
 
     def ports(self, site_name: str) -> GroundV2ModePorts | None:
@@ -95,7 +98,7 @@ class GroundV2Wiring:
             return None
         return GroundV2ModePorts(
             collect_only=self._capture if self.capture is not None else None,
-            offline_replay=self._replay if self.replay is not None or self.optical_replay is not None else None,
+            offline_replay=self._replay if any((self.replay, self.optical_replay, self.syslog_replay)) else None,
             status=self.runs.status if self.runs is not None else None,
             stop=self.runs.stop if self.runs is not None else None,
             resources=self._resources if self.resource_probe is not None else None,
@@ -165,14 +168,14 @@ class GroundV2Wiring:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 回放任务绑定不可用", status_code=409)
         if self.resource_probe is not None and (issue := check_pressure(self._pressure, analysis=True)):
             return CollectionProgress(last_issue=issue)
-        if self.optical_replay is not None:
-            # Existing Ground action can expose the explicitly scoped, completed
-            # offline job without any use of its live acquisition configuration.
+        native = self.optical_replay or self.syslog_replay
+        if native is not None:
+            # Native replay accepts only independently pinned already saved evidence.
             try:
-                accepted, worker = self.optical_replay.run(stop=stop)
+                accepted, worker = native.run(stop=stop)
             except (ValueError, OSError) as exc:
                 raise GroundUnattendedError(
-                    "GROUND_V2_OPTICAL_UNAVAILABLE", "未能验证已保存的光功率响应", status_code=409
+                    "GROUND_V2_REPLAY_UNAVAILABLE", "未能验证已保存的原始观测", status_code=409
                 ) from exc
             return CollectionProgress(
                 received=accepted.received, persisted=accepted.persisted,

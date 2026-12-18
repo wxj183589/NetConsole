@@ -16,7 +16,7 @@ from netconsole.core.runtime_environment import repository_workspace_root
 from netconsole.core.v2_collection_engine import CollectionIssue, CollectionMode
 from netconsole.repositories.v2_shadow import FactKind, Shadow
 from netconsole.services.ground_unattended.syslog_v2 import SyslogCaptureScope, SyslogV2Capture
-from netconsole.tools.v2_syslog_history_replay import PARSER, SyslogHistoryReplay, SyslogReplayPin
+from netconsole.services.v2_syslog_history_replay import PARSER, SyslogHistoryReplay, SyslogReplayPin
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 
 SITE = str(UUID(int=67))
@@ -44,12 +44,14 @@ def capture(monkeypatch):
             stores[item.key.stream] = sink
             return sink.commit(item)
 
-        cap = SyslogV2Capture("test-site", SITE, commit, CollectionMode.COLLECT_ONLY)
-        bound = cap.bind("test-site", "test-run", Path(work), "127.0.0.1")
+        bindings = {}
 
-        def write(payload, transport="TCP", ordinal=1):
-            scope = SyslogCaptureScope("test-site", "test-run", transport, "192.0.2.4", 5514, ordinal, WHEN)
-            receipt = bound.commit(scope, ordinal, payload, RECEIVED_NS)
+        def write(payload, transport="TCP", ordinal=1, site_alias="test-site"):
+            if site_alias not in bindings:
+                cap = SyslogV2Capture(site_alias, SITE, commit, CollectionMode.COLLECT_ONLY)
+                bindings[site_alias] = cap.bind(site_alias, "test-run", Path(work), "127.0.0.1")
+            scope = SyslogCaptureScope(site_alias, "test-run", transport, "192.0.2.4", 5514, ordinal, WHEN)
+            receipt = bindings[site_alias].commit(scope, ordinal, payload, RECEIVED_NS)
             # Fixture pins are derived from preexisting, independent input bytes,
             # not from the returned body or a digest loaded from the same store.
             pin = SyslogReplayPin(receipt.key, scope, sha256(payload).hexdigest(), len(payload), RECEIVED_NS)
@@ -172,3 +174,45 @@ def test_failed_history_commit_retains_receipt_and_can_retry(capture, monkeypatc
     assert service.run()[1].projected == 1
     assert fact(shadow, pin)["message"] == "text"
     assert set(service.failure_receipts()) == {"PROJECT_FAILED"}
+
+
+def test_profile_runs_through_real_ground_product_offline_action(capture, monkeypatch):
+    from fastapi.testclient import TestClient
+    from netconsole.application.rail_transit.v2_ground_wiring import GroundV2Wiring
+    from netconsole.backend.api.main import create_app
+    from netconsole.core.paths import PathResolver
+    from netconsole.core.runtime_mode import RuntimeMode
+    from netconsole.core.site_identity import DEFAULT_SITE
+    from netconsole.core.v2_collection_engine import CollectionEngine
+    from netconsole.core.v2_identity_contract import CaptureFormat
+
+    payload = b"<34>1 2026-02-11T05:42:31.125-03:00 claimed-host daemon 111 ID47 - api fixture event\r\n"
+    sink, shadow, pin = capture(payload, site_alias=DEFAULT_SITE)
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    monkeypatch.setenv("NETCONSOLE_V2_REPOSITORY_ROOT", str(shadow.root))
+    monkeypatch.setenv("NETCONSOLE_V2_SITE_UUID", shadow.site)
+    monkeypatch.delenv("NETCONSOLE_ACTIVE_SITE_ID", raising=False)
+    monkeypatch.delenv("NETCONSOLE_SITE_DATA_MODE", raising=False)
+    monkeypatch.delenv("NETCONSOLE_V2_REPOSITORY_PROFILE", raising=False)
+
+    def unavailable_transport():
+        pytest.fail("offline Syslog must not acquire live data")
+
+    target = SyslogHistoryReplay(sink, shadow, pin)
+    with pytest.raises(ValueError, match="site pins"):
+        GroundV2Wiring("wrong-site", shadow.site, CollectionEngine(), syslog_replay=target)
+    wiring = GroundV2Wiring(DEFAULT_SITE, shadow.site, CollectionEngine(), capture=unavailable_transport,
+                            syslog_replay=target)
+    app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=shadow.root.parent / "active"),
+                     ground_v2_wiring=wiring)
+    with TestClient(app) as client:
+        for projected in (1, 0):
+            response = client.post("/api/rail-transit/ground-unattended/start",
+                                   json={"mode": "OFFLINE_REPLAY", "expected_site_id": DEFAULT_SITE})
+            assert response.status_code == 202, response.text
+            assert response.json()["state"] == "COMPLETED" and response.json()["progress"]["projected"] == projected
+    assert sink.replay(pin.observation).received.capture.format is CaptureFormat.SYSLOG_APPLICATION_BYTES
+    event = fact(shadow, pin)
+    assert event["message"] == "api fixture event"
+    assert event["source_time"] is None and "device_id" not in event
+    assert shadow.rebuild_current() == 0

@@ -161,6 +161,8 @@ class CaptureFormat(Enum):
     CLI_RESPONSE_TEXT = "cli_response_text"
     CLI_STREAM_FRAGMENT = "cli_stream_fragment"
     CAPTURED_FRAME = "captured_frame"
+    # TCP/UDP application payload only, not a packet or a complete wire frame.
+    SYSLOG_APPLICATION_BYTES = "syslog_application_bytes"
     # Combined child stdout/stderr; never raw ICMP or a packet capture.
     PROCESS_OUTPUT_BYTES = "process_output_bytes"
 

@@ -218,7 +218,7 @@ def test_two_actual_product_sources_overlap_on_shared_isolated_raw_authority(
             )
             assert (scope.peer_ip, scope.peer_port, scope.transport) == (*PEER, "UDP")
             assert item.capture.role is TargetRole.UNKNOWN
-            assert item.capture.format is CaptureFormat.CAPTURED_FRAME
+            assert item.capture.format is CaptureFormat.SYSLOG_APPLICATION_BYTES
         assert (
             log_raw.replay(log_keys[0]).receipt.raw.sha256
             == sha256(identical).hexdigest()

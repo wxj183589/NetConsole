@@ -133,6 +133,10 @@ class SyslogHistoryReplay:
             raise ValueError("Syslog replay scope mismatch")
         self._sink, self._shadow, self._pin = sink, shadow, pin
 
+    @property
+    def scope(self) -> tuple[str, str]:
+        return self._pin.scope.site_alias, self._pin.observation.stream.site_id
+
     def _read(self) -> tuple[VerifiedReplay, ObservationEnvelope]:
         p = self._pin
         verified = self._sink.replay(p.observation)
@@ -140,7 +144,7 @@ class SyslogHistoryReplay:
         raw = RawObject(p.observation.stream.site_id, p.expected_sha256, p.expected_length)
         if (
             verified.receipt.key != p.observation or verified.receipt.raw != raw
-            or item.key != p.observation or item.capture.format is not CaptureFormat.CAPTURED_FRAME
+            or item.key != p.observation or item.capture.format is not CaptureFormat.SYSLOG_APPLICATION_BYTES
             or item.capture.role is not TargetRole.UNKNOWN or item.attempt != 1
             or item.selector != "syslog_" + p.scope.transport.lower() + "_application"
             or item.host_received_ns != p.host_received_ns

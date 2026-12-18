@@ -188,7 +188,7 @@ def test_collect_only_real_framer_preserves_distinct_tcp_and_udp_bytes(isolated,
     for scope, item, sidecar in saved:
         assert (scope.site_alias, scope.run_id, (scope.peer_ip, scope.peer_port)) == ("lab", RUN, PEER)
         assert item.key.stream.site_id == SITE and item.capture.role is TargetRole.UNKNOWN
-        assert item.capture.format is CaptureFormat.CAPTURED_FRAME
+        assert item.capture.format is CaptureFormat.SYSLOG_APPLICATION_BYTES
         assert FileReceiptSink(raw_root, item.key.stream).replay(item.key).received == item
         assert json.loads(sidecar.read_bytes()) == asdict(scope)
 
