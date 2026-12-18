@@ -39,6 +39,8 @@ from netconsole.services.job_center.local_process_adapter import (
 from netconsole.services.job_center.task_application_service import (
     TaskApplicationService,
 )
+from netconsole.core.test_storage import safe_path
+from netconsole.services.ac.mesh_link_v2 import MeshLinkV2Capture
 from netconsole.services.online_mr_collector import NetmikoShellConnection
 
 
@@ -520,8 +522,10 @@ class AcMeshLinkResidentPollingWorkerService:
         backoff_seconds: tuple[float, ...] = _DEFAULT_BACKOFF_SECONDS,
         jitter_ratio: float = 0.1,
         wait_slice_seconds: float = 0.25,
+        v2_capture: MeshLinkV2Capture | None = None,
     ) -> None:
         self.paths = paths
+        self.v2_capture = v2_capture
         self.connection_factory = connection_factory
         self.monotonic_provider = monotonic_provider
         self.now_provider = now_provider
@@ -532,7 +536,7 @@ class AcMeshLinkResidentPollingWorkerService:
         self.jitter_ratio = max(0.0, min(float(jitter_ratio), 0.5))
         self.wait_slice_seconds = max(0.01, min(float(wait_slice_seconds), 0.5))
         self.collector = AcMeshLinkSnapshotCollector(
-            paths, now_provider=now_provider
+            paths, now_provider=now_provider, v2_capture=v2_capture
         )
 
     def execute(self, context: JobContext) -> dict[str, object]:
@@ -540,6 +544,10 @@ class AcMeshLinkResidentPollingWorkerService:
         site = SiteManager(self.paths).validate_site_name(
             str(params.get("site_name") or "")
         )
+        if self.v2_capture is not None:
+            self.v2_capture.guard(self.paths, site)
+            if self.connection_factory is NetmikoShellConnection:
+                raise PermissionError("V2 Mesh-Link TEST requires an explicit simulated connection factory")
         run_id = str(params.get("run_id") or "")
         controller_id = str(params.get("controller_id") or "")
         controller_name = str(params.get("controller_name") or controller_id)
@@ -549,6 +557,9 @@ class AcMeshLinkResidentPollingWorkerService:
         )
         control_path = runtime_dir / "control.json"
         status_path = runtime_dir / "status.json"
+        if self.v2_capture is not None:
+            safe_path(control_path)
+            safe_path(status_path)
         state: dict[str, object] = {
             "schema_version": 1,
             "task_id": context.job_id,
@@ -654,6 +665,14 @@ class AcMeshLinkResidentPollingWorkerService:
                             controller_id,
                             require_credentials=True,
                         )
+                        if self.v2_capture is not None:
+                            try:
+                                self.v2_capture.guard(self.paths, site, controller_key=str(controller.device_uuid or ""))
+                            except (ValueError, OSError):
+                                raise AcMeshLinkRefreshError(
+                                    AcMeshLinkRefreshErrorCode.PROFILE_INVALID,
+                                    "AC 与隔离原始响应存储的身份绑定不符。",
+                                ) from None
                         config = AcMeshLinkRefreshWorkerService._connection_config(
                             site,
                             controller,

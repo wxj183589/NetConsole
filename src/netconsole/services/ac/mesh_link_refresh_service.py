@@ -19,6 +19,7 @@ from netconsole.models.online_mr_models import OnlineMrConnectionConfig
 from netconsole.models.task_snapshot import TaskSnapshot
 from netconsole.models.task_state import TERMINAL_TASK_STATES, TaskState
 from netconsole.repositories.device_repository import DeviceRepository
+from netconsole.services.ac.mesh_link_v2 import MeshLinkV2Capture
 from netconsole.services.ac.query_service import AcManagementQueryService
 from netconsole.services.background_job import BackgroundJob
 from netconsole.services.job_center.job_context import BackgroundTaskCancelled, JobContext
@@ -53,6 +54,12 @@ MESH_LINK_REFRESH_COMMANDS = (
 MESH_LINK_V5_COMMAND = "display wlan mesh-link ap all"
 MESH_LINK_SWITCH_HISTORY_COMMANDS = ("display wlan mesh-link switch-history",)
 MESH_LINK_PARSER_VERSION = "H3CComwareVehicleMrMeshLinkParser/v2"
+_V2_COMMAND_SELECTORS = {
+    MESH_LINK_REFRESH_COMMANDS[1]: "ac_clock",
+    MESH_LINK_REFRESH_COMMANDS[-1]: "ac_mesh_link_v9",
+    MESH_LINK_SWITCH_HISTORY_COMMANDS[0]: "ac_mesh_switch_history",
+    MESH_LINK_V5_COMMAND: "ac_mesh_link_v5",
+}
 
 _COMMAND_FAILURE_MARKERS = (
     "% unrecognized command",
@@ -72,6 +79,7 @@ class AcMeshLinkRefreshErrorCode:
     COMMAND_FAILED = "AC_MESH_LINK_COMMAND_FAILED"
     EMPTY_RESPONSE = "AC_MESH_LINK_EMPTY_RESPONSE"
     PARSE_FAILED = "AC_MESH_LINK_PARSE_FAILED"
+    RAW_RECEIPT_FAILED = "AC_MESH_LINK_RAW_RECEIPT_FAILED"
     SNAPSHOT_WRITE_FAILED = "AC_MESH_LINK_SNAPSHOT_WRITE_FAILED"
     CANCELLED = "AC_MESH_LINK_CANCELLED"
     INTERNAL_ERROR = "AC_MESH_LINK_INTERNAL_ERROR"
@@ -240,17 +248,25 @@ class AcMeshLinkRefreshWorkerService:
         *,
         connection_factory: ConnectionFactory = NetmikoShellConnection,
         now_provider: Callable[[], datetime] = datetime.now,
+        v2_capture: MeshLinkV2Capture | None = None,
     ) -> None:
         self.paths = paths
         self.connection_factory = connection_factory
         self.now_provider = now_provider
+        self.v2_capture = v2_capture
 
     def execute(self, context: JobContext) -> dict[str, object]:
         params = dict(context.params)
         site = SiteManager(self.paths).validate_site_name(str(params.get("site_name") or ""))
         controller_id = str(params.get("controller_id") or "")
         include_history = bool(params.get("include_switch_history"))
+        if self.v2_capture is not None:
+            self.v2_capture.guard(self.paths, site)
+            if self.connection_factory is NetmikoShellConnection:
+                raise PermissionError("V2 Mesh-Link TEST requires an explicit simulated connection factory")
         controller = load_mesh_link_controller(self.paths, site, controller_id, require_credentials=True)
+        if self.v2_capture is not None:
+            self.v2_capture.guard(self.paths, site, controller_key=str(controller.device_uuid or ""))
         connection: MeshLinkConnection | None = None
         try:
             context.progress("profile", 1, 7, "已加载 AC 连接配置")
@@ -275,6 +291,7 @@ class AcMeshLinkRefreshWorkerService:
             return AcMeshLinkSnapshotCollector(
                 self.paths,
                 now_provider=self.now_provider,
+                v2_capture=self.v2_capture,
             ).collect(
                 context,
                 site=site,
@@ -474,6 +491,20 @@ class AcMeshLinkSnapshotCollector(AcMeshLinkRefreshWorkerService):
         artifact_key: str,
         source_type: str,
     ) -> dict[str, object]:
+        durable_response = None
+        if self.v2_capture is not None:
+            if isinstance(connection, NetmikoShellConnection):
+                raise PermissionError("V2 Mesh-Link TEST capture cannot use live Netmiko")
+            try:
+                durable_response = self.v2_capture.bind(
+                    self.paths, site=site, controller_key=str(controller.device_uuid or ""),
+                    artifact_key=artifact_key, source_type=source_type, selectors=_V2_COMMAND_SELECTORS,
+                )
+            except Exception:
+                raise AcMeshLinkRefreshError(
+                    AcMeshLinkRefreshErrorCode.RAW_RECEIPT_FAILED,
+                    "Mesh-Link 隔离原始响应存储未就绪，未执行采集。",
+                ) from None
         repository = DeviceRepository(Database(self.paths.site_db_path(site)))
         store = VehicleMrOnlineStore(self.paths, site)
         session_id = store.create_session(controller, 0)
@@ -527,36 +558,40 @@ class AcMeshLinkSnapshotCollector(AcMeshLinkRefreshWorkerService):
                 },
             )
 
+        def obtain(command: str, error_message: str) -> str:
+            nonlocal query_timed_out
+            context.check_cancelled()
+            try:
+                output = connection.send_command(command, command_timeout)
+            except Exception as command_error:
+                query_timed_out = query_timed_out or _looks_like_timeout(command_error)
+                raise AcMeshLinkConnectionError(
+                    AcMeshLinkRefreshErrorCode.COMMAND_FAILED, error_message,
+                ) from None
+            if durable_response is None:
+                return str(output or "")
+            try:
+                if type(output) is not str:
+                    raise ValueError("the isolated collector requires decoded CLI text")
+                durable_response(command, output)
+            except Exception:
+                raise AcMeshLinkRefreshError(
+                    AcMeshLinkRefreshErrorCode.RAW_RECEIPT_FAILED,
+                    "Mesh-Link 原始响应未确认落盘，停止本轮解析及快照更新。",
+                ) from None
+            context.check_cancelled()
+            return output
+
         try:
             for command in MESH_LINK_REFRESH_COMMANDS[1:]:
-                context.check_cancelled()
-                try:
-                    outputs[command] = str(
-                        connection.send_command(command, command_timeout) or ""
-                    )
-                except Exception as command_error:
-                    query_timed_out = query_timed_out or _looks_like_timeout(
-                        command_error
-                    )
-                    raise AcMeshLinkConnectionError(
-                        AcMeshLinkRefreshErrorCode.COMMAND_FAILED,
-                        "Mesh-Link 白名单命令执行失败，当前会话需要重连。",
-                    ) from None
+                outputs[command] = obtain(
+                    command, "Mesh-Link 白名单命令执行失败，当前会话需要重连。",
+                )
             if include_switch_history:
-                command = MESH_LINK_SWITCH_HISTORY_COMMANDS[0]
-                context.check_cancelled()
-                try:
-                    history_output = str(
-                        connection.send_command(command, command_timeout) or ""
-                    )
-                except Exception as command_error:
-                    query_timed_out = query_timed_out or _looks_like_timeout(
-                        command_error
-                    )
-                    raise AcMeshLinkConnectionError(
-                        AcMeshLinkRefreshErrorCode.COMMAND_FAILED,
-                        "Mesh-Link 切换历史命令执行失败，当前会话需要重连。",
-                    ) from None
+                history_output = obtain(
+                    MESH_LINK_SWITCH_HISTORY_COMMANDS[0],
+                    "Mesh-Link 切换历史命令执行失败，当前会话需要重连。",
+                )
             query_completed_at = self.now_provider().isoformat(
                 timespec="milliseconds"
             )
@@ -575,17 +610,7 @@ class AcMeshLinkSnapshotCollector(AcMeshLinkRefreshWorkerService):
             mesh_output = outputs[MESH_LINK_REFRESH_COMMANDS[-1]]
             parser: H3CComwareV9VehicleMrMeshLinkParser = H3CComwareV9VehicleMrMeshLinkParser()
             if self._needs_v5_fallback(mesh_output):
-                context.check_cancelled()
-                try:
-                    v5_output = str(
-                        connection.send_command(MESH_LINK_V5_COMMAND, command_timeout) or ""
-                    )
-                except Exception as command_error:
-                    query_timed_out = query_timed_out or _looks_like_timeout(command_error)
-                    raise AcMeshLinkConnectionError(
-                        AcMeshLinkRefreshErrorCode.COMMAND_FAILED,
-                        "Mesh-Link V5 兼容命令执行失败，当前会话需要重连。",
-                    ) from None
+                v5_output = obtain(MESH_LINK_V5_COMMAND, "Mesh-Link V5 兼容命令执行失败，当前会话需要重连。")
                 outputs[MESH_LINK_V5_COMMAND] = v5_output
                 mesh_output = v5_output
                 parser = H3CComwareV5VehicleMrMeshLinkParser()
