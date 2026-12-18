@@ -21,6 +21,7 @@ from netconsole.core.v2_collection_engine import (
     Limits,
 )
 from netconsole.core.v2_identity_contract import CaptureFormat, StreamKey, TargetRole
+from netconsole.services.vehicle_mr_online import VehicleMrOnlineStore
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 
 _MAX_TEXT_BYTES = 4 * 1024 * 1024
@@ -112,7 +113,7 @@ class MeshLinkV2Capture:
                 raise PermissionError("Mesh-Link artifact root escapes TEST DataRoot")
         for database in (
             paths.site_db_path(site),
-            paths.online_mr_root(site) / "parsed" / "vehicle_mr_online.sqlite",
+            VehicleMrOnlineStore.database_path(paths, site),
         ):
             for path in (
                 database,

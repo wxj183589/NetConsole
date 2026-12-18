@@ -1010,10 +1010,14 @@ def match_ap(
 
 
 class VehicleMrOnlineStore:
+    @staticmethod
+    def database_path(paths: PathResolver, site_name: str) -> Path:
+        return paths.online_mr_root(site_name) / "parsed" / "vehicle_mr_online.sqlite"
+
     def __init__(self, paths: PathResolver, site_name: str) -> None:
         self.paths = paths
         self.site_name = site_name
-        self.db_path = paths.online_mr_root(site_name) / "parsed" / "vehicle_mr_online.sqlite"
+        self.db_path = self.database_path(paths, site_name)
         self.initialize()
 
     def initialize(self) -> None:
