@@ -25,7 +25,9 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from netconsole.core.ping.fping_v5_models import FpingV5Sample
-from netconsole.core.ping.fping_v5_runner import run_fping_v5_json
+from netconsole.core.ping.fping_v5_runner import FpingOutputError, run_fping_v5_json
+from netconsole.core.v2_collection_engine import CollectionMode
+from netconsole.services.ground_unattended.quick_ping_v2 import QuickPingOutputScope, QuickPingV2Output
 from netconsole.core.paths import PathResolver
 from netconsole.core.startup_detailed_profile import startup_profile
 from netconsole.core.tool_path_resolver import resolve_network_tool
@@ -347,6 +349,7 @@ class QuickPingService:
         max_active_runs: int = 4,
         repository: GroundUnattendedRepository | None = None,
         persist_interval_seconds: float = 1.0,
+        v2_output: QuickPingV2Output | None = None,
     ) -> None:
         if not site_id or Path(site_id).name != site_id or "/" in site_id or "\\" in site_id:
             raise ValueError("invalid quick ping site id")
@@ -354,6 +357,11 @@ class QuickPingService:
             raise ValueError(f"max_active_runs must be between 1 and {MAX_QUICK_PING_ACTIVE_RUNS}")
         self.site_id = site_id
         self.output_root = Path(output_root)
+        self.v2_output = v2_output
+        if v2_output is not None:
+            v2_output.guard(site_id, self.output_root)
+            if runner is not run_fping_v5_json:
+                raise ValueError("V2 Quick Ping requires the bytes-capable fping runner")
         self.runner = runner
         self.paths = paths
         self.max_active_runs = int(max_active_runs)
@@ -383,6 +391,8 @@ class QuickPingService:
         run_date: str | None = None,
         config: QuickPingConfig | None = None,
     ) -> str:
+        if self.v2_output is not None:
+            self.v2_output.guard(self.site_id, self.output_root)
         config = config or QuickPingConfig()
         if len(targets) > MAX_QUICK_PING_TARGETS:
             raise QuickPingError(
@@ -821,7 +831,7 @@ class QuickPingService:
                 run.state = "STOPPING"
                 states = {value["state"] for value in run.target_runtime.values()}
                 terminal = "FAILED" if "FAILED" in states else "CANCELLED" if "CANCELLED" in states else "COMPLETED"
-                if run._time_limit_reached:
+                if run._time_limit_reached and not any(v.get("raw_failed") for v in run.target_runtime.values()):
                     terminal = "TIME_LIMIT"
         except Exception as exc:
             run._stop_event.set()
@@ -882,6 +892,21 @@ class QuickPingService:
                     if self.repository is not None:
                         self.repository.record_quick_ping_child(run.run_id, ip, process.pid, identity)
                 kwargs["process_observer"] = observe
+            if self.v2_output is not None:
+                output = self.v2_output
+                output.guard(run.site_id, self.output_root)
+                commit = output.bind(QuickPingOutputScope(run.site_id, run.run_id, target.mr_id, ip, target.address_role))
+                with run._lock:
+                    runtime.update(raw_received=0, raw_persisted=0, raw_failed=False, mode=output.mode.value)
+
+                def persist_line(payload: bytes) -> None:
+                    with run._lock:
+                        runtime["raw_received"] += 1
+                    commit(payload)
+                    with run._lock:
+                        runtime["raw_persisted"] += 1
+
+                kwargs.update(persist_output=persist_line, parse_output=output.mode is CollectionMode.STANDARD)
             with run._lock:
                 runtime["state"] = "RUNNING"
             self._persist_run(run, event_type="TARGET_RUNNING", force=True)
@@ -895,6 +920,10 @@ class QuickPingService:
                 self._record_sample(run, writer, sample)
             if run._target_stops[ip].is_set():
                 terminal = "CANCELLED"
+        except FpingOutputError as exc:
+            with run._lock:
+                runtime["raw_failed"] = True
+            terminal, error = "FAILED", str(exc)
         except Exception as exc:
             terminal = "CANCELLED" if run._target_stops[ip].is_set() else "FAILED"
             error = f"{type(exc).__name__}: {exc}"

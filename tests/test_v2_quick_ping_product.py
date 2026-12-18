@@ -1,0 +1,179 @@
+"""Guarded product worker + real runner algorithm; no executable or socket."""
+import io
+import os
+import tempfile
+from pathlib import Path
+import threading
+from types import SimpleNamespace
+from uuid import UUID
+
+import pytest
+
+from netconsole.core.atomic_file import atomic_write_bytes
+import netconsole.core.ping.fping_v5_runner as runner
+from netconsole.core.v2_collection_engine import CollectionMode, DurableReceipt
+from netconsole.core.v2_identity_contract import RawObject
+import netconsole.services.ground_unattended.quick_ping as qp
+from netconsole.services.ground_unattended.quick_ping_v2 import QuickPingV2Output
+
+SITE = str(UUID(int=41))
+
+
+@pytest.fixture
+def isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.delenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", raising=False)
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(tmp_path.parent / "not-the-workspace"))
+    with tempfile.TemporaryDirectory(dir="/tmp") as work:
+        yield Path(work)
+
+
+def install_child(monkeypatch, root, payloads):
+    processes = []
+
+    class Process:
+        pid = 42939
+
+        def __init__(self, args, *, text, stderr, **_options):
+            assert not text and stderr == runner.subprocess.STDOUT
+            self.stdout = io.BytesIO(payloads[args[-1]])
+            processes.append(self)
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(runner, "resolve_fping_v5_paths", lambda *_: SimpleNamespace(fping_path=root / "NEVER_EXECUTED"))
+    monkeypatch.setattr(runner.subprocess, "Popen", Process)
+    monkeypatch.setattr(runner, "shutdown_manager", SimpleNamespace(register_process=lambda *a, **k: None, unregister_process=lambda *_: None))
+    monkeypatch.setattr(qp, "process_identity", lambda _: "simulated")
+    return processes
+
+
+def run_targets(service, targets):
+    run_id = service.start(targets=targets)
+    run = service.status(run_id)
+    run._thread.join(5)
+    assert not run._thread.is_alive()
+    return run
+
+
+@pytest.mark.parametrize("mode", [CollectionMode.STANDARD, CollectionMode.COLLECT_ONLY])
+def test_product_task_fsync_before_parse_preserves_two_address_streams(isolated, monkeypatch, mode):
+    # Invalid UTF-8, CRLF and trailing non-newline output must all survive.
+    primary, backup = "192.0.2.10", "192.0.2.11"
+    def output(ip):
+        return b'{"resp":{"host":"' + ip.encode() + b'","seq":0,"size":64,"rtt":0.25}}\r\n'
+    rows = {ip: [output(ip), b"diagnostic:\xff"] for ip in (primary, backup)}
+    processes = install_child(monkeypatch, isolated, {ip: b"".join(lines) for ip, lines in rows.items()})
+    saved = {}
+    lock = threading.Lock()
+
+    def persist(scope, received):
+        assert received.capture.format.value == "process_output_bytes"
+        assert received.selector == "fping_combined_output"
+        assert received.capture.role.value == scope.address_role
+        assert received.key.stream.site_id == SITE and scope.site_alias == "hz-test"
+        path = isolated / f"{received.key.stream.source_id}-{received.key.sequence}.out"
+        atomic_write_bytes(path, received.capture.payload)
+        fd = os.open(isolated, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        with lock:
+            saved[scope.target_ip, received.key.sequence] = (path, received, scope)
+        return DurableReceipt(received.key, RawObject.from_bytes(SITE, path.read_bytes()))
+
+    parse = runner.parse_fping_v5_json_line
+    def checked_parse(line, *args):
+        assert mode is CollectionMode.STANDARD
+        with lock:
+            assert any(path.read_bytes().decode("utf-8", "replace") == line for path, _, _ in saved.values())
+        return parse(line, *args)
+    monkeypatch.setattr(runner, "parse_fping_v5_json_line", checked_parse)
+    service = qp.QuickPingService(site_id="hz-test", output_root=isolated,
+                                  v2_output=QuickPingV2Output("hz-test", SITE, persist, mode))
+    targets = [qp.QuickPingTarget(primary, mr_id="mr-123"), qp.QuickPingTarget(backup, mr_id="mr-123", address_role="BACKUP")]
+    run = run_targets(service, targets)
+    assert len(processes) == 2 and run.state == "FAILED"  # unexpected child EOF surfaced by legacy worker
+    assert "exited unexpectedly" in run.error
+    assert run.stats.sent == (2 if mode is CollectionMode.STANDARD else 0)
+    if mode is CollectionMode.COLLECT_ONLY:
+        assert not run.segment_paths
+    ids = []
+    for target in targets:
+        ip = target.target_ip
+        runtime = run.target_runtime[ip]
+        assert runtime["raw_received"] == runtime["raw_persisted"] == 2 and not runtime["raw_failed"]
+        path, first, scope = saved[ip, 1]
+        assert path.read_bytes() == rows[ip][0] and saved[ip, 2][0].read_bytes() == rows[ip][1]
+        assert scope.run_id == run.run_id and scope.mr_id == target.mr_id
+        assert first.key.stream == saved[ip, 2][1].key.stream
+        ids.append(first.key.stream.source_id)
+    assert ids[0] != ids[1]
+
+
+@pytest.mark.parametrize("bad_receipt", [False, True])
+def test_stop_during_write_drains_one_record_and_durability_failure_wins(isolated, monkeypatch, bad_receipt):
+    ip = "192.0.2.50"
+    install_child(monkeypatch, isolated, {ip: b"line one\r\nline two\n"})
+    monkeypatch.setattr(runner, "parse_fping_v5_json_line", lambda *_: pytest.fail("must not parse"))
+    persisted = []
+    def commit(scope, received):
+        service.status(scope.run_id)._target_stops[scope.target_ip].set()
+        data = received.capture.payload
+        persisted.append(data)
+        return DurableReceipt(received.key, RawObject.from_bytes(SITE, b"wrong" if bad_receipt else data))
+    service = qp.QuickPingService(site_id="s", output_root=isolated, v2_output=QuickPingV2Output("s", SITE, commit))
+    run = run_targets(service, [qp.QuickPingTarget(ip, mr_id="mr-id")])
+    assert persisted == [b"line one\r\n"]
+    assert run.state == ("FAILED" if bad_receipt else "CANCELLED")
+    assert run.target_runtime[ip]["raw_received"] == 1
+    assert run.target_runtime[ip]["raw_persisted"] == int(not bad_receipt)
+    assert run.target_runtime[ip]["raw_failed"] is bad_receipt
+
+
+def test_oversize_fails_before_sink_and_parser(isolated, monkeypatch):
+    ip = "192.0.2.60"
+    child = install_child(monkeypatch, isolated, {ip: b"x" * (runner.FPING_OUTPUT_LIMIT * 2)})
+    sink = QuickPingV2Output("s", SITE, lambda *_: pytest.fail("oversized input"))
+    service = qp.QuickPingService(site_id="s", output_root=isolated, v2_output=sink)
+    run = run_targets(service, [qp.QuickPingTarget(ip, mr_id="mr-id")])
+    assert run.state == "FAILED" and "capture incomplete" in run.error
+    assert run.target_runtime[ip]["raw_failed"] and run.target_runtime[ip]["raw_persisted"] == 0
+    assert child[0].stdout.tell() == runner.FPING_OUTPUT_LIMIT + 1
+
+
+def test_binding_denies_wrong_site_mode_and_production(isolated, monkeypatch):
+    def reject(*_):
+        raise AssertionError("no sink expected")
+    with pytest.raises(ValueError, match="offline"):
+        QuickPingV2Output("s", SITE, reject, CollectionMode.OFFLINE_REPLAY)
+    v2 = QuickPingV2Output("s", SITE, reject)
+    with pytest.raises(PermissionError, match="site"):
+        qp.QuickPingService(site_id="other", output_root=isolated, v2_output=v2)
+    service = qp.QuickPingService(site_id="s", output_root=isolated, v2_output=v2)
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
+    with pytest.raises(PermissionError, match="TEST"):
+        service.start(targets=[qp.QuickPingTarget("192.0.2.1", mr_id="mr")])
+
+
+def test_parser_failure_keeps_last_acknowledged_record(isolated, monkeypatch):
+    ip = "192.0.2.70"
+    install_child(monkeypatch, isolated, {ip: b"first\nsecond\nthird\n"})
+    def persist(_scope, received):
+        path = isolated / f"ack-{received.key.sequence}"
+        atomic_write_bytes(path, received.capture.payload)
+        return DurableReceipt(received.key, RawObject.from_bytes(SITE, path.read_bytes()))
+    def parse(line, *_):
+        if line == "second\n":
+            raise ValueError("synthetic parser failure")
+        return None
+    monkeypatch.setattr(runner, "parse_fping_v5_json_line", parse)
+    service = qp.QuickPingService(site_id="s", output_root=isolated, v2_output=QuickPingV2Output("s", SITE, persist))
+    run = run_targets(service, [qp.QuickPingTarget(ip, mr_id="mr-id")])
+    assert run.state == "FAILED" and "synthetic parser failure" in run.error
+    assert (isolated / "ack-1").read_bytes() == b"first\n"
+    assert (isolated / "ack-2").read_bytes() == b"second\n"
+    assert not (isolated / "ack-3").exists()
+    assert run.target_runtime[ip]["raw_persisted"] == run.target_runtime[ip]["raw_received"] == 2

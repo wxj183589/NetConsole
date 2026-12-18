@@ -95,6 +95,13 @@ def build_fping_v5_args(
     return args
 
 
+FPING_OUTPUT_LIMIT = 64 * 1024
+
+
+class FpingOutputError(RuntimeError):
+    """An acquired subprocess output record could not be durably accepted."""
+
+
 def run_fping_v5_json(
     target: str = "",
     period_ms: int = 100,
@@ -111,7 +118,11 @@ def run_fping_v5_json(
     interval_ms: int | None = None,
     process_observer: Callable[[subprocess.Popen[str]], None] | None = None,
     native_timestamps: bool = False,
+    persist_output: Callable[[bytes], None] | None = None,
+    parse_output: bool = True,
 ) -> Iterator[FpingV5Sample]:
+    if not parse_output and (persist_output is None or count_json is not None or output_jsonl_path or output_raw_log_path):
+        raise ValueError("raw-only fping requires a sink and no analysis outputs or parsed limit")
     if stop_event is not None and stop_event.is_set():
         return
     paths = resolve_fping_v5_paths(project_root, fping_path)
@@ -141,10 +152,8 @@ def run_fping_v5_json(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
+            **({"text": True, "encoding": "utf-8", "errors": "replace", "bufsize": 1}
+               if persist_output is None else {"text": False, "bufsize": -1}),
             creationflags=creationflags,
         )
         if process_started_event is not None:
@@ -160,11 +169,29 @@ def run_fping_v5_json(
         )
         stop_watcher.start()
         if process.stdout is None:
+            if persist_output is not None:
+                raise FpingOutputError("fping output stream unavailable; capture incomplete")
             return
-        for line in process.stdout:
+        # Only the opted-in adapter sees exact combined stdout/stderr bytes.
+        # Legacy callers retain text mode, decoding and iteration unchanged.
+        lines = process.stdout if persist_output is None else iter(
+            lambda: process.stdout.readline(FPING_OUTPUT_LIMIT + 1), b"",
+        )
+        for line in lines:
+            received_ts = datetime.now().astimezone().isoformat(timespec="milliseconds") if parse_output else ""
+            if persist_output is not None:
+                if type(line) is not bytes or len(line) > FPING_OUTPUT_LIMIT:
+                    raise FpingOutputError("fping output record exceeds the byte limit; capture incomplete")
+                try:
+                    persist_output(line)
+                except Exception as exc:
+                    raise FpingOutputError(f"fping output durability unconfirmed: {type(exc).__name__}") from exc
             if stop_event.is_set():
                 break
-            received_ts = datetime.now().astimezone().isoformat(timespec="milliseconds")
+            if not parse_output:
+                continue
+            if isinstance(line, bytes):
+                line = line.decode("utf-8", errors="replace")
             if raw_file is not None:
                 raw_file.write(f"{received_ts} {line}")
                 raw_file.flush()
