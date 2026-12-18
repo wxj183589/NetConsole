@@ -20,10 +20,16 @@ from netconsole.core.v2_legacy_observation import (
     VerifiedLegacyRow,
 )
 from netconsole.repositories.v2_shadow import Domain, Shadow
+from netconsole.repositories.v2_legacy_business_store import CandidateStoreConflict, LegacyCandidateStore
 from netconsole.tools import _frozen_legacy_replay_86
 from netconsole.tools.v2_frozen_legacy_adapter import (
     FROZEN_LEGACY_ADAPTER_VERSION,
     FrozenLegacyProfileAdapter,
+)
+from netconsole.tools.v2_frozen_legacy_business_db import (
+    persist_frozen_business_candidate,
+    pinned_candidate_scope,
+    sqlite_business_reader,
 )
 from netconsole.tools.v2_legacy_business_parity import (
     FROZEN_REPLAY_COLUMNS,
@@ -495,3 +501,148 @@ def test_frozen_parser_and_reference_fixture_pins_are_stable() -> None:
     fixture = Path(__file__).parent / "support" / "v2_frozen_legacy_business_golden.json"
     assert sha256(parser_bytes).hexdigest() == "8c67cbb478ffff6a7fce2f19df3d708f083c633430305bc2164f8a1eda702391"
     assert sha256(fixture.read_bytes()).hexdigest() == "49cd3f09a7746c3f886bf4b9232735b369ea66d7ef615c3774e8c6d8659bdfb0"
+
+
+@pytest.fixture
+def isolated_business_root(isolated_intake: Path):
+    root = isolated_intake.parent / "v2-b12-business"
+    try:
+        yield root
+    finally:
+        if root.exists():
+            (root / "v2-legacy-business.sqlite").unlink(missing_ok=True)
+            (root / "v2-legacy-business.sqlite-journal").unlink(missing_ok=True)
+            root.rmdir()
+
+
+def _golden_business_input(root: Path, kind: str, profile: LegacyProfile):
+    fixture = json.loads((Path(__file__).parent / "support" / "v2_frozen_legacy_business_golden.json").read_text("utf-8"))
+    case = next(x for x in fixture["cases"] if x["kind"] == kind)
+    decoded = b"".join(base64.b64decode(value, validate=True) for value in case["source_b64"])
+    assert sha256(decoded).hexdigest() == case["source_sha256"]
+    binding = _source(root, decoded, len(case["source_b64"]))
+    binding = replace(binding, origin=replace(
+        binding.origin, profile=profile, site_slug=fixture["site"], segment_name=case["segment"],
+    ))
+    rows = [
+        tuple(base64.b64decode(x["b64"], validate=True) if isinstance(x, dict) else x for x in row)
+        for row in case["rows"]
+    ]
+    return binding, LegacyBusinessCoordinates(fixture["first_archive_ordinal"]), LegacyBusinessReader(
+        tuple(fixture["columns"]), rows,
+    )
+
+
+@pytest.mark.parametrize("kind,profile,count", [
+    ("quick_ping", LegacyProfile.QUICK_PING, 3),
+    ("syslog", LegacyProfile.SYSLOG_TCP, 6),
+])
+def test_frozen_business_candidate_durable_sqlite_with_external_raw_recombination(
+    isolated_intake: Path, isolated_business_root: Path, monkeypatch: pytest.MonkeyPatch,
+    kind: str, profile: LegacyProfile, count: int,
+) -> None:
+    binding, coords, reference = _golden_business_input(isolated_intake, kind, profile)
+    adapter = FrozenLegacyProfileAdapter(profile, FROZEN_LEGACY_ADAPTER_VERSION)
+    with _prepare(isolated_intake, binding, adapter) as prepared:
+        expected = prepared.receipt
+        scope = pinned_candidate_scope(binding, coords, expected)
+        store = LegacyCandidateStore(isolated_business_root, scope)
+        store.create()
+        result = persist_frozen_business_candidate(store, adapter, prepared, binding, coords, expected=expected, chunk_size=2)
+        assert (result.new_rows, result.replayed_rows, result.completion.record_count) == (count, 0, count)
+        replay = persist_frozen_business_candidate(store, adapter, prepared, binding, coords, expected=expected)
+        assert (replay.new_rows, replay.replayed_rows, replay.completion) == (0, count, result.completion)
+    # Reopen the same SQLite bytes and separately revalidate the original segment.
+    store = LegacyCandidateStore(isolated_business_root, scope)
+    with store._db() as (db, _):
+        stored_schema = {c[1]: c[2] for c in db.execute("PRAGMA table_info(candidate)")}
+        assert len(stored_schema) == 57
+        assert "archive_line" not in stored_schema and "wire_payload" not in stored_schema
+        assert "BLOB" not in stored_schema.values()
+        assert stored_schema["device_id"] == "ANY" and stored_schema["observed_rtt_ms"] == "REAL"
+        assert db.execute(
+            "SELECT typeof(source_file),typeof(observed_rtt_ms),typeof(device_id),typeof(archive_line_sha256)"
+            " FROM candidate WHERE line_number=1",
+        ).fetchone() == (("text", "real", "null", "text") if kind == "quick_ping" else ("text", "null", "integer", "text"))
+    with _prepare(isolated_intake, binding, adapter) as prepared, monkeypatch.context() as patch:
+        def unexpected(*_args, **_kwargs):
+            pytest.fail("SQLite readback may only recombine raw cells, never rerun the business projection")
+
+        patch.setattr(FrozenLegacyProfileAdapter, "business_reader", unexpected)
+        actual = sqlite_business_reader(store, prepared, binding, coords, expected=prepared.receipt)
+        parity = compare_legacy_business_readback(
+            prepared, binding, coords, expected=expected, reference=reference, candidate=actual,
+        )
+        assert parity.verified_rows == count and parity.compared_columns_per_row == 54
+
+
+def test_candidate_interrupted_chunks_hidden_resume_and_conflicting_rows_never_overwrite(
+    isolated_intake: Path, isolated_business_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = LegacyProfile.QUICK_PING
+    binding, coords, _ = _golden_business_input(isolated_intake, "quick_ping", profile)
+    adapter = FrozenLegacyProfileAdapter(profile, FROZEN_LEGACY_ADAPTER_VERSION)
+    with _prepare(isolated_intake, binding, adapter) as prepared:
+        expected = prepared.receipt
+        store = LegacyCandidateStore(isolated_business_root, pinned_candidate_scope(binding, coords, expected))
+        store.create()
+        stage = LegacyCandidateStore.stage
+        calls = 0
+
+        def interrupted(self, records):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("synthetic interrupted chunk")
+            return stage(self, records)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(LegacyCandidateStore, "stage", interrupted)
+            with pytest.raises(OSError, match="interrupted chunk"):
+                persist_frozen_business_candidate(store, adapter, prepared, binding, coords, expected=expected, chunk_size=1)
+        with pytest.raises(CandidateStoreConflict, match="has not completed"):
+            list(sqlite_business_reader(store, prepared, binding, coords, expected=expected).rows)
+        with store._db() as (db, complete):
+            assert complete is None
+            assert db.execute("SELECT COUNT(*) FROM candidate").fetchone() == (1,)
+        resumed = persist_frozen_business_candidate(store, adapter, prepared, binding, coords, expected=expected)
+        assert (resumed.new_rows, resumed.replayed_rows) == (2, 1)
+        one = next(store.rows())
+        changed = list(one.fields)
+        changed[-1] = 0
+        with pytest.raises(CandidateStoreConflict, match="different result"):
+            store.stage((replace(one, fields=tuple(changed)),))
+        assert next(store.rows()) == one
+        with store._db(write=True) as (db, complete):
+            assert complete == resumed.completion.stored_rows_sha256
+            db.execute("UPDATE candidate SET ping_status='test-only-corruption' WHERE line_number=1")
+        with pytest.raises(CandidateStoreConflict, match="fingerprint differs"):
+            next(iter(sqlite_business_reader(store, prepared, binding, coords, expected=expected).rows))
+
+
+def test_candidate_source_aba_attempt_rejected_before_persistence(
+    isolated_intake: Path, isolated_business_root: Path,
+) -> None:
+    binding, _, _ = _golden_business_input(isolated_intake, "quick_ping", LegacyProfile.QUICK_PING)
+    path = isolated_intake / PART
+    original = path.read_bytes()
+    details = path.stat()
+    frozen = FrozenLegacyProfileAdapter(LegacyProfile.QUICK_PING, FROZEN_LEGACY_ADAPTER_VERSION)
+
+    class AbaParser:
+        profile = LegacyProfile.QUICK_PING
+
+        def __call__(self, origin, ordinal, line):
+            if ordinal == 2:
+                path.chmod(0o600)
+                path.write_bytes(b"x" + original[1:])
+                path.write_bytes(original)
+                path.chmod(0o400)
+                os.utime(path, ns=(details.st_atime_ns, details.st_mtime_ns))
+            return frozen(origin, ordinal, line)
+
+    with pytest.raises(LegacySegmentIntegrityError, match="changed during intake"):
+        with _prepare(isolated_intake, binding, AbaParser()):
+            pytest.fail("source ABA must not prepare a candidate")
+    assert not isolated_business_root.exists()
+    assert path.read_bytes() == original
