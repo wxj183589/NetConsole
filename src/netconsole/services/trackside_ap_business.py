@@ -4734,14 +4734,25 @@ def count_current_link_down_ports(rows: list[dict[str, object | None]]) -> int:
 
 def count_current_optical_abnormal_by_site(
     rows: list[dict[str, object | None]],
+    *,
+    station_names_by_id: Mapping[str, str] | None = None,
 ) -> dict[str, int]:
     """Group the current-abnormal sheet population by actual AP station.
+
+    With an explicit scope, keys are stable IDs, with an empty key for
+    unassigned evidence. Only a legacy row without affiliation evidence may
+    fall back to a name that is unique inside that scope.
 
     The AP identity is part of the grouping key so one AP with both switch and
     AP side alarms is counted once.  ``site_key`` keeps same-named stations in
     separate site databases from being accidentally merged by callers.
     """
 
+    ids_by_name: dict[str, list[str]] = {}
+    if station_names_by_id is not None:
+        for station_id, name in station_names_by_id.items():
+            if name.strip():
+                ids_by_name.setdefault(name.strip(), []).append(station_id)
     grouped: dict[tuple[str, str], set[tuple[str, str]]] = {}
     for row in rows or []:
         if not is_current_optical_abnormal_row(row):
@@ -4750,12 +4761,16 @@ def count_current_optical_abnormal_by_site(
         if identity is None:
             continue
         site_key = str(row.get("site_key") or row.get("site_id") or "").strip().casefold()
-        station = str(
-            row.get("station_name")
-            or row.get("station")
-            or row.get("site")
-            or "未归属"
-        ).strip() or "未归属"
+        name = str(row.get("station_name") or row.get("station") or row.get("site") or "").strip()
+        if station_names_by_id is None:
+            station = name or "未归属"
+        elif "effective_station_id" in row or row.get("station_id"):
+            # Explicit conflict, missing or out-of-scope IDs remain unassigned.
+            stable_id = str(row.get("effective_station_id", row.get("station_id")) or "").strip()
+            station = stable_id if stable_id in station_names_by_id else ""
+        else:
+            matches = ids_by_name.get(name, [])
+            station = matches[0] if len(matches) == 1 else ""
         grouped.setdefault((site_key, station), set()).add(identity)
     result: dict[str, int] = {}
     for (_site_key, station), identities in grouped.items():

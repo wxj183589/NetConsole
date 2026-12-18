@@ -1,0 +1,261 @@
+"""F21/T07 isolated existing product organization, trackside optics, and XLSX."""
+from __future__ import annotations
+
+import json
+from contextlib import closing
+from dataclasses import replace
+from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import patch
+from uuid import UUID
+
+from fastapi.testclient import TestClient
+from openpyxl import load_workbook
+
+from netconsole import export_worker
+from netconsole.application.rail_transit.web_application_service import RailTransitWebApplicationService
+from netconsole.backend.api.main import create_app
+from netconsole.core.database import Database
+from netconsole.core.paths import PathResolver
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.models.device import Device
+from netconsole.repositories.ac_repository import AcRepository, TRACKSIDE_AP_PLAN_MODE
+from netconsole.repositories.device_fact_repository import DeviceFactRepository
+from netconsole.repositories.device_group_repository import DeviceGroupRepository
+from netconsole.repositories.device_repository import DeviceRepository
+from netconsole.services.ap_identity import ApIdentityQueryService
+from netconsole.services.site_manager import SiteManager
+from netconsole.services.trackside_ap_business import (
+    TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS, count_current_optical_abnormal_by_site,
+    normalize_trackside_ap_business_row,
+)
+from tests.support.job_process_test_support import FakeExportProcessAdapter, FakeLocalProcessAdapter
+from tests.test_trackside_ap_business_export_web import _NoopAsyncService, _enable_feature
+
+SITE = "demo"
+BUSINESS = "/api/rail-transit/trackside-ap-business"
+NODES = (
+    ("fixture-main", "f21-main", "station", "车站", "同名地点", "01", 2, "R/M"),
+    ("fixture-depot", "f21-depot", "depot", "车辆段", "同名地点", "51", 1, "R/M"),
+    ("fixture-yard", "f21-yard", "parking_yard", "停车场", "试验停车场", "52", 1, "I"),
+    ("fixture-empty-yard", "f21-empty", "parking_yard", "停车场", "空置停车场", "53", 0, ""),
+)
+
+
+def seed(paths):
+    db = Database(paths.site_db_path(SITE))
+    db.initialize()
+    site = SiteManager(paths)
+    site.save_site_metadata(SITE, {"display_name": "F21 合成线路"})
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    paths.app_config_path.write_text(json.dumps({"current_site": SITE}), encoding="utf-8")
+    ac, facts = AcRepository(db), DeviceFactRepository(db)
+    groups = DeviceGroupRepository(db, SITE)
+    group_by_name = {row.name: row for row in groups.list()}
+    devices = DeviceRepository(db)
+    keys = {}
+    extensions, plans, resources, optics = [], [], [], []
+    stamp = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    with closing(db.connect()) as conn, conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_metadata(key,value,created_at,updated_at) "
+            "VALUES ('rail_organization_initialized_v1','device_groups',?,?)", (stamp, stamp),
+        )
+        conn.executemany(
+            "INSERT INTO rail_infra_node(node_uid,node_type,code,official_name) VALUES (?,?,?,?)",
+            [(uid, kind, code, name) for uid, _, kind, _, name, code, _, _ in NODES],
+        )
+    controller = "f21-simulated-controller"
+    for i, (uid, stable, kind, group, name, code, planned, state) in enumerate(NODES, 1):
+        extensions.append({
+            "site_id": SITE, "belong_type": "__base_station__", "station_id": stable, "station_name": name,
+            "ap_point_code": code,
+            "raw_payload_json": json.dumps({
+                "node_uid": uid, "node_type": "parking_lot" if kind == "parking_yard" else kind,
+                "canonical_station_name": name, "sort_order": i,
+            }),
+        })
+        plans.append({
+            "station_id": stable, "sequence_no": i, "station_name": f"{code}-{name}",
+            "ap_count": planned, "management_vlan": 920 + i,
+            "ap_management_vlans": str(920 + i), "remark": uid, "sort_order": i,
+        })
+    result = ac.import_ap_extension_points(extensions, source_file="fixture.xlsx", template_type="fixture")
+    assert result["success_rows"] == 4
+    extensions.clear()
+    for i, (uid, stable, _kind, group, name, _code, _planned, state) in enumerate(NODES, 1):
+        if not state:
+            continue
+        if group not in group_by_name:
+            group_by_name[group] = groups.create(group)
+        dev = devices.create(Device(
+            device_uuid=str(UUID(int=100 + i, version=4)), name="同名交换机", station=name, station_id=stable,
+            group_id=group_by_name[group].id, device_type="SW", device_vendor="H3C",
+            project_phase="phase_1", work_scope_status="included", primary_address=f"192.0.2.{10+i}",
+        ))
+        key = str(dev.device_uuid)
+        keys[stable] = key
+        with closing(db.connect()) as conn, conn:
+            conn.execute("INSERT INTO rail_infra_device_link(node_uid,device_uuid) VALUES (?,?)", (uid, key))
+        mac, ap = f"0200-0000-21{i:02x}", f"F21-AP-{i}"
+        extensions.append({
+            "site_id": SITE, "belong_type": "station", "station_id": stable, "station_name": name,
+            "ap_name": ap, "ap_mac_norm": mac.replace("-", ""), "ap_point_code": f"F21-{i}",
+            "raw_payload_json": json.dumps({
+                "station_node_uid": uid, "operation_status": "in_service", "project_id": SITE, "ap_uuid": ap,
+            }),
+        })
+        resources.append({"ap_uuid": ap, "ap_name": ap, "ap_mac": mac, "state": state, "updated_at": stamp})
+        optics.append({
+            "ap_uuid": ap, "ap_name": ap, "ap_mac": mac, "rx_power": "-22.50" if i == 1 else "-9.00",
+            "collected_at": stamp, "status": "success",
+        })
+        iface = f"XGE1/0/{i}"
+        facts.replace_device_interfaces(key, [{
+            "interface_name": iface, "description": "Trackside AP", "link_status": "UP",
+            "port_status": "access", "pvid": str(920 + i),
+        }])
+        facts.replace_lldp_neighbors(
+            key, [{"local_interface": iface, "neighbor_mac": mac}], preserve_existing=False)
+        facts.replace_optical_modules(key, [{
+            "interface_name": iface, "rx_power": "-9.00", "tx_power": "-1.00", "updated_at": stamp,
+        }])
+    result = ac.import_ap_extension_points(extensions, source_file="fixture.xlsx", template_type="fixture")
+    assert result["error_rows"] == 0
+    ac.replace_trackside_ap_plan_rows(TRACKSIDE_AP_PLAN_MODE, plans)
+    ac.replace_fit_ap_resources(controller, resources)
+    ac.replace_fit_ap_optical(controller, optics)
+    ApIdentityQueryService(db).rebuild_index("f21_synthetic")
+    return keys
+
+
+def _response(response, status=200):
+    assert response.status_code == status, response.text
+    return response.json()
+
+
+def current_workbook(client, app, export, **filters):
+    started = _response(client.post(BUSINESS + "/export", json=filters), 202)
+    job_id = started["task_id"]
+    job = export.jobs[job_id]
+    assert job.job_type == "trackside_ap_business"
+    path = Path(job.output_path)
+    worker_job = replace(job, tmp_path=str(path.with_name(f".{job_id}.tmp.xlsx")))
+    events = []
+    with patch.object(export_worker, "_emit", events.append):
+        assert export_worker.run_job(worker_job) == 0, events[-1]
+    assert path.is_file()
+    content = path.read_bytes()
+    assert events[-1]["type"] == "finished"
+    for event in events:
+        app.state.task_service.feed_stdout(job_id, (json.dumps(event) + "\n").encode())
+    payload = app.state.task_service.complete(job_id, 0)
+    export._finish(job_id, 0, payload, False)
+    download = client.get(BUSINESS + f"/artifacts/{started['artifact_id']}/download")
+    assert download.status_code == 200 and download.content == content
+    # The HTTP artifact is generated by the real handler, not a fixture workbook.
+    with closing(load_workbook(BytesIO(download.content), read_only=True, data_only=True)) as book:
+        return {name: list(book[name].values) for name in ("AP上线情况概览", "轨旁AP业务", "当前异常光衰")}
+
+
+def test_f21_product_three_location_types_and_empty_plan(tmp_path):
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    keys = seed(paths)
+    app = create_app(RuntimeMode.TEST, paths=paths, agent_service=_NoopAsyncService(),
+                     traffic_service=_NoopAsyncService(), frontend_dist=tmp_path / "absent")
+    export = FakeExportProcessAdapter(app.state.task_service)
+    app.state.rail_transit_web_application_service = RailTransitWebApplicationService(
+        paths, app.state.task_service, process_adapter=FakeLocalProcessAdapter(app.state.task_service),
+        export_adapter=export,
+    )
+    for feature in ("capability.trackside_ap.export", "capability.trackside_ap.plan",
+                    "capability.rail_transit.task_control", "module.trackside_ap"):
+        _enable_feature(app, feature)
+    with TestClient(app) as client:
+        org = _response(client.get("/api/rail-transit/infrastructure", params={"site_id": SITE}))
+        nodes = {row["uid"]: row for row in org["nodes"]}
+        for uid, stable, kind, _, name, _, _, state in NODES:
+            assert nodes[uid]["kind"] == kind and nodes[uid]["name"] == name
+            assert [d["device_uuid"] for d in nodes[uid]["devices"]] == ([keys[stable]] if state else [])
+
+        wrong_site = client.get(BUSINESS + "/rows", params={"expected_site": "another-synthetic-site"})
+        assert wrong_site.status_code == 409
+        rows = _response(client.get(BUSINESS + "/rows"))
+        assert rows["total"] == rows["physical_ap_total"] == 3
+        assert rows["planned_ap_total"] == 4 and rows["optical_abnormal_count"] == 1
+        assert set(rows["station_options"]) == {"同名地点", "试验停车场", "空置停车场"}
+        by_id = {row["effective_station_id"]: row for row in rows["items"]}
+        assert {key: row["switch_device_uuid"] for key, row in by_id.items()} == keys
+        assert {key: row["ap_rx_power"] for key, row in by_id.items()} == {
+            "f21-main": "-22.50", "f21-depot": "-9.00", "f21-yard": "-9.00",
+        }
+        assert all(float(row["switch_rx_power"]) == -9 for row in by_id.values())
+        same_name = _response(client.get(BUSINESS + "/rows", params={"station": "同名地点"}))
+        assert same_name["total"] == 2 and {r["effective_station_id"] for r in same_name["items"]} == {
+            "f21-main", "f21-depot",
+        }
+        filtered = _response(client.get(BUSINESS + "/rows", params={"optical_anomaly_only": True}))
+        assert filtered["total"] == 1 and filtered["items"][0]["effective_station_id"] == "f21-main"
+        empty = _response(client.get(BUSINESS + "/rows", params={"station": "空置停车场"}))
+        assert empty["total"] == 0 and not empty["items"]
+
+        status = _response(client.get(BUSINESS + "/plan/online-status"))
+        counts = [(key, status[key]) for key in ("planned_ap_count", "actual_online_count",
+                                                "offline_count", "optical_problem_count")]
+        assert dict(counts) == {"planned_ap_count": 4, "actual_online_count": 2,
+                                "offline_count": 2, "optical_problem_count": 1}
+        assert {row["station_id"]: (row["planned_ap_count"], row["actual_online_count"],
+                row["offline_count"], row["optical_problem_count"]) for row in status["items"]} == {
+            "f21-main": (2, 1, 1, 1), "f21-depot": (1, 1, 0, 0),
+            "f21-yard": (1, 0, 1, 0), "f21-empty": (0, 0, 0, 0),
+        }
+        output = current_workbook(client, app, export)
+        overview = [row[:6] for row in output["AP上线情况概览"][3:] if row[0] is not None]
+        assert overview == [
+            ("同名地点", "2", "1", "1", 0.5, "1"),
+            ("同名地点", "1", "1", "0", 1, "0"),
+            ("试验停车场", "1", "0", "1", 0, "0"),
+            ("空置停车场", "0", "0", "0", "—", "0"),
+            ("合计", "4", "2", "2", 0.5, "1"),
+        ]
+        main = output["轨旁AP业务"]
+        headers, data_rows = main[0], [row for row in main[1:] if row[0] is not None]
+        assert len(data_rows) == 3
+        assert {row[headers.index("AP名称")] for row in data_rows} == {"F21-AP-1", "F21-AP-2", "F21-AP-3"}
+        col = {field: index for index, (_, field) in enumerate(TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS)}
+        assert {
+            row[col["ap_name"]]: (row[col["switch_rx_power"]], row[col["ap_rx_power"]])
+            for row in data_rows
+        } == {"F21-AP-1": (-9, -22.5), "F21-AP-2": (-9, -9), "F21-AP-3": (-9, -9)}
+        abnormal = output["当前异常光衰"]
+        assert [row[abnormal[0].index("AP名称")] for row in abnormal[1:] if row[0] is not None] == ["F21-AP-1"]
+        selected = current_workbook(client, app, export, stations=["同名地点"])
+        assert [row[:6] for row in selected["AP上线情况概览"][3:] if row[0] is not None][-1] == (
+            "合计", "3", "2", "1", 0.667, "1",
+        )
+        assert len([row for row in selected["轨旁AP业务"][1:] if row[0] is not None]) == 2
+        empty_book = current_workbook(client, app, export, stations=["空置停车场"])
+        assert [row[:6] for row in empty_book["AP上线情况概览"][3:] if row[0] is not None] == [
+            ("空置停车场", "0", "0", "0", "—", "0"), ("合计", "0", "0", "0", "—", "0"),
+        ]
+        assert not [row for row in empty_book["轨旁AP业务"][1:] if row[0] is not None]
+
+
+def test_f21_legacy_name_fallback_requires_unique_scope_and_no_conflicting_id():
+    names = {"main": "同名地点", "depot": "同名地点", "yard": "试验停车场"}
+    base = normalize_trackside_ap_business_row({
+        "site": "试验停车场", "site_key": SITE, "model": "WA6528X-E",
+        "ap_side_has_data": True, "ap_mac": "0200-0000-2101", "ap_name": "F21",
+        "switch_rx_power": "-22.00", "ap_rx_power": "-9.00",
+    })
+    base.pop("effective_station_id", None)
+    base.pop("station_id", None)
+    duplicate = {**base, "interface_name": "XGE1/0/9"}
+    same_name = {**base, "site": "同名地点", "ap_mac": "0200-0000-2102"}
+    wrong_id = {**base, "effective_station_id": "another-scope", "ap_mac": "0200-0000-2103"}
+    known = {**same_name, "effective_station_id": "depot", "ap_mac": "0200-0000-2104"}
+    conflict = {**base, "effective_station_id": "", "ap_mac": "0200-0000-2105"}
+    assert count_current_optical_abnormal_by_site(
+        [base, duplicate, same_name, wrong_id, known, conflict], station_names_by_id=names,
+    ) == {"yard": 1, "depot": 1, "": 3}

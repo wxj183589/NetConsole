@@ -430,6 +430,13 @@ class EffectiveTracksideApScope:
         return set(self.maintenance_station_ids) | set(self.plans_by_station)
 
     @property
+    def station_statistics_names_by_id(self) -> dict[str, str]:
+        # Only stations actually represented by station_statistics. A known
+        # but non-reportable ID must not silently drop a row from the total.
+        station_ids = self.plans_by_station.keys() | self.maintenance_station_ids
+        return {station_id: self.station_names.get(station_id, "") for station_id in station_ids}
+
+    @property
     def scope_station_count(self) -> int:
         return len(self.eligible_station_ids)
 
@@ -753,19 +760,19 @@ class EffectiveTracksideApScope:
     def station_statistics(
         self,
         optical_problem_counts: Mapping[str, int] | None = None,
+        *,
+        optical_counts_use_station_ids: bool = False,
     ) -> list[dict[str, object | None]]:
         online_by_station: dict[str, int] = defaultdict(int)
-        optical_counts = optical_problem_counts or self.optical_problem_counts
+        optical_counts = self.optical_problem_counts if optical_problem_counts is None else optical_problem_counts
         for reference_id in self.online_reference_ids:
             reference = self._reference_by_id.get(reference_id)
             if reference is not None:
                 online_by_station[reference.station_id] += 1
 
         rows: list[dict[str, object | None]] = []
-        station_ids = set(self.plans_by_station)
-        station_ids.update(self.maintenance_station_ids)
         for station_id in sorted(
-            station_ids,
+            self.station_statistics_names_by_id,
             key=lambda value: (
                 self.station_sort_orders.get(value, 2**31 - 1),
                 self.station_names.get(value, ""),
@@ -780,9 +787,9 @@ class EffectiveTracksideApScope:
             actual = observed_online
             station_name = self.station_names.get(station_id, "")
             optical_problem_count = int(
-                optical_counts.get(station_id)
-                or optical_counts.get(station_name)
-                or 0
+                optical_counts.get(station_id, 0)
+                if optical_counts_use_station_ids
+                else optical_counts.get(station_id) or optical_counts.get(station_name) or 0
             )
             status = "planning_missing" if planning_missing else "normal"
             warning_parts: list[str] = []
@@ -820,7 +827,9 @@ class EffectiveTracksideApScope:
                 }
             )
         unassigned_optical_problem_count = int(
-            optical_counts.get("未归属") or optical_counts.get("") or 0
+            optical_counts.get("", 0)
+            if optical_counts_use_station_ids
+            else optical_counts.get("未归属") or optical_counts.get("") or 0
         )
         if unassigned_optical_problem_count > 0:
             rows.append(
@@ -844,8 +853,12 @@ class EffectiveTracksideApScope:
     def overview_export_rows(
         self,
         optical_problem_counts: Mapping[str, int] | None = None,
+        *,
+        optical_counts_use_station_ids: bool = False,
     ) -> list[dict[str, object | None]]:
-        station_rows = self.station_statistics(optical_problem_counts)
+        station_rows = self.station_statistics(
+            optical_problem_counts, optical_counts_use_station_ids=optical_counts_use_station_ids,
+        )
         result: list[dict[str, object | None]] = []
         for row in station_rows:
             remark = str(row.get("remark") or "")

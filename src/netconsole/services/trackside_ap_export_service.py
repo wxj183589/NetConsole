@@ -1098,8 +1098,12 @@ def _build_trackside_ap_business_export_snapshot_once(
         business_rows,
         planned_ap_total=planned_ap_total,
     )
-    optical_problem_counts = count_current_optical_abnormal_by_site(snapshot.rows)
-    overview_rows = scope.overview_export_rows(optical_problem_counts)
+    optical_problem_counts = count_current_optical_abnormal_by_site(
+        snapshot.rows, station_names_by_id=scope.station_statistics_names_by_id,
+    )
+    overview_rows = scope.overview_export_rows(
+        optical_problem_counts, optical_counts_use_station_ids=True,
+    )
     if station_set:
         overview_rows = [row for row in overview_rows if str(row.get("site") or "") in station_set]
         planned = sum(int(row.get("total") or 0) for row in overview_rows)

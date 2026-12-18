@@ -1268,7 +1268,7 @@ class RailTransitWebApplicationService:
             )
         business_rows = [dict(row) for row in snapshot.rows]
         optical_problem_counts = count_current_optical_abnormal_by_site(
-            business_rows
+            business_rows, station_names_by_id=scope.station_statistics_names_by_id,
         )
         aggregation_started = time.perf_counter()
         confirmed_revision, _confirmed_source_revision = (
@@ -1289,7 +1289,9 @@ class RailTransitWebApplicationService:
         serialization_started = time.perf_counter()
         result = [
             TracksideApOnlineStatusRowDTO.model_validate(row)
-            for row in scope.station_statistics(optical_problem_counts)
+            for row in scope.station_statistics(
+                optical_problem_counts, optical_counts_use_station_ids=True,
+            )
         ]
         planned_total = sum(row.planned_ap_count for row in result)
         # Keep runtime online and planning coverage as separate facts. Capping
