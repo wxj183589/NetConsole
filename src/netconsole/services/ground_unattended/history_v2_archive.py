@@ -15,7 +15,9 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from ipaddress import ip_address
 from pathlib import Path
+from urllib.parse import urlencode
 from typing import Any, Iterator
 
 
@@ -184,6 +186,7 @@ class GroundArchiveHistoryV2Service:
         mr_id: str = "",
         limit: int = 6000,
         should_cancel: Any = None,
+        target_ip: str = "",
     ) -> dict[str, Any]:
         self._raise_if_cancelled(should_cancel)
         if resolution not in {"raw", "1m", "5m", "1h"}:
@@ -193,10 +196,18 @@ class GroundArchiveHistoryV2Service:
         if start is None or end is None or end <= start:
             raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_TIME_INVALID", "归档时间范围无效")
         selected = list(dict.fromkeys(_normalise_metric(item) for item in metrics if _normalise_metric(item) in VALID_METRICS))
+        if target_ip:
+            try:
+                ip_address(target_ip)
+            except ValueError as exc:
+                raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_TARGET_INVALID", "请输入归档中记录的完整目标 IP") from exc
+            if any(_normalise_metric(item) not in {"ping_rtt", "ping_loss"} for item in metrics):
+                raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_TARGET_METRIC", "按目标 IP 只支持 Ping 汇总指标")
+            selected = selected or ["ping_rtt", "ping_loss"]
         if not selected:
             selected = ["ping_rtt", "ping_loss", "mr_online", "mesh_state"]
         limit = max(100, min(int(limit or 6000), 10000))
-        cache_key = self._query_cache_key(selected, start_time, end_time, resolution, mr_id, limit)
+        cache_key = self._query_cache_key(selected, start_time, end_time, resolution, mr_id, limit, target_ip)
         cached = self._query_cache_get(cache_key)
         if cached is not None:
             cached["cache"] = "hit"
@@ -205,12 +216,13 @@ class GroundArchiveHistoryV2Service:
             actual_start, actual_end = self._available_range(connection)
             if actual_start is None or actual_end is None:
                 raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_EMPTY", "归档没有可查询的 Ground 历史数据", status_code=404)
-            start, end = self._clamp_range(start, end, actual_start, actual_end)
+            if not target_ip:
+                start, end = self._clamp_range(start, end, actual_start, actual_end)
             points: list[dict[str, Any]] = []
             metric_budget = max(1, limit // max(1, len(selected)))
             ping_metrics = {metric for metric in selected if metric in {"ping_rtt", "ping_loss"}}
             ping_points = (
-                self._ping_points_for_metrics(connection, ping_metrics, start, end, resolution, mr_id, metric_budget)
+                self._ping_points_for_metrics(connection, ping_metrics, start, end, resolution, mr_id, metric_budget, target_ip)
                 if ping_metrics else {}
             )
             for metric in selected:
@@ -222,7 +234,7 @@ class GroundArchiveHistoryV2Service:
                 elif metric == "mesh_state":
                     points.extend(self._mesh_points(connection, start, end, mr_id, metric_budget))
             points.sort(key=lambda item: (str(item["timestamp"]), str(item["metric"]), str(item.get("aggregation_type", ""))))
-            events = self._events(connection, start, end, mr_id, min(1000, limit))
+            events = [] if target_ip else self._events(connection, start, end, mr_id, min(1000, limit))
             self._raise_if_cancelled(should_cancel)
             result = {
                 "domain": "ground",
@@ -230,6 +242,7 @@ class GroundArchiveHistoryV2Service:
                     "source_id": f"ground.{self.site_id}.archive",
                     "site_id": self.site_id,
                     "mr_id": mr_id,
+                    **({"target_ip": target_ip} if target_ip else {}),
                     "metric": selected,
                     "start_time": start.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
                     "end_time": end.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
@@ -268,11 +281,12 @@ class GroundArchiveHistoryV2Service:
         resolution: str,
         mr_id: str,
         limit: int,
+        target_ip: str = "",
     ) -> tuple[object, ...]:
         mtime_ns, size = self._file_revision()
         return (
             str(self.root), self.site_id, mtime_ns, size,
-            tuple(metrics), start_time, end_time, resolution, mr_id, limit,
+            tuple(metrics), start_time, end_time, resolution, mr_id, limit, target_ip,
         )
 
     @staticmethod
@@ -415,9 +429,19 @@ class GroundArchiveHistoryV2Service:
         resolution: str,
         mr_id: str,
         budget: int,
+        target_ip: str = "",
     ) -> dict[str, list[dict[str, Any]]]:
         bucket = "ap_segment" if resolution == "raw" else ("5m" if resolution in {"5m", "1h"} else "1m")
         mr_where, mr_params = self._where_mr(mr_id)
+        if target_ip:
+            columns = connection.execute("PRAGMA table_info(ground_unattended_ping_summaries)")
+            if not any(row["name"] == "target_ip" for row in columns):
+                raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_TARGET_UNAVAILABLE", "此归档未保存 Ping 目标地址，不能按 IP 区分")
+            mr_where += " AND target_ip=?"
+            mr_params.append(target_ip)
+        # In an address-specific summary a success without a measured RTT is
+        # not zero. Keep the existing overview query and its outputs unchanged.
+        measured = "AND SUM(CASE WHEN success_count>0 AND avg_rtt_ms IS NULL THEN 1 ELSE 0 END)=0" if target_ip else ""
         rows = connection.execute(
             f"""
             SELECT MIN(id) AS id,bucket_start,MAX(bucket_end) AS bucket_end,
@@ -428,7 +452,7 @@ class GroundArchiveHistoryV2Service:
                         THEN SUM(loss_count) * 100.0 / SUM(raw_sample_count)
                         ELSE NULL END AS loss_rate_percent,
                    MIN(min_rtt_ms) AS min_rtt_ms,
-                   CASE WHEN SUM(success_count) > 0
+                   CASE WHEN SUM(success_count) > 0 {measured}
                         THEN SUM(CASE WHEN avg_rtt_ms IS NOT NULL THEN avg_rtt_ms * success_count ELSE 0 END)
                              / SUM(success_count)
                         ELSE NULL END AS avg_rtt_ms,
@@ -448,6 +472,8 @@ class GroundArchiveHistoryV2Service:
             if base is None or base < start or base > end:
                 continue
             raw_ref = f"archive://index.sqlite#ground_unattended_ping_summaries/bucket_start={row['bucket_start']}"
+            if target_ip:
+                raw_ref += "&" + urlencode({"site_id": self.site_id, "bucket_kind": bucket, "target_ip": target_ip, "mr_id": mr_id})
             if "ping_loss" in output:
                 value = row["loss_rate_percent"]
                 output["ping_loss"].append(self._point(base, "ping_loss", value, "%", "min_max", raw_ref))
@@ -459,6 +485,8 @@ class GroundArchiveHistoryV2Service:
                     bucket_end = base + timedelta(seconds=fallback_seconds)
                 for index, (value, aggregation) in enumerate(values):
                     moment = base + (bucket_end - base) * (index / 2)
+                    if target_ip and moment > end:
+                        continue
                     output["ping_rtt"].append(self._point(moment, "ping_rtt", value, "ms", aggregation, raw_ref))
         return {metric: self._thin(points, budget) for metric, points in output.items()}
 

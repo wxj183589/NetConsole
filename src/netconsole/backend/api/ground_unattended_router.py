@@ -522,6 +522,8 @@ def history(
 async def history_v2_archive(
     request: Request,
     metric: list[str] = Query(default=[]),
+    target_ip: str = Query(default="", max_length=64),
+    expected_site_id: str = Query(default="", max_length=255),
     mr_id: str = Query(default="", max_length=255),
     start_time: str = Query(default="", max_length=64),
     end_time: str = Query(default="", max_length=64),
@@ -538,10 +540,14 @@ async def history_v2_archive(
 
     watcher = asyncio.create_task(watch_disconnect())
     try:
-        service = GroundArchiveHistoryV2Service.from_environment(site_id=_site_id(request))
+        site_id = _site_id(request)
+        if expected_site_id and expected_site_id != site_id:
+            raise HTTPException(status_code=409, detail={"code": "GROUND_SITE_CHANGED", "message": "当前局点已切换"})
+        service = GroundArchiveHistoryV2Service.from_environment(site_id=site_id)
         return await run_in_threadpool(
             lambda: service.query(
                 metrics=metric,
+                target_ip=target_ip,
                 mr_id=mr_id,
                 start_time=start_time,
                 end_time=end_time,

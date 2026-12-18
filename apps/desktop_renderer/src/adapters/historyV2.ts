@@ -230,12 +230,20 @@ export class ArchiveGroundDataAdapter implements HistoryV2Adapter {
         resolution: query.resolution,
         limit: String(segmentLimit),
       })
+      if (query.target_ip) {
+        if (!query.site_id) throw new Error('未选择局点，无法按目标 IP 查询')
+        params.set('target_ip', query.target_ip)
+        params.set('expected_site_id', query.site_id)
+      }
       for (const metric of canonicalizeHistoryV2Metrics('ground', query.metric || [])) params.append('metric', metric)
       const result = await apiRequest<HistoryV2Result>(
         `/api/rail-transit/ground-unattended/history-v2/archive?${params.toString()}`,
         { signal, queryTimeoutMs: 60_000 },
       )
       if (signal?.aborted) throw new DOMException('History V2 query cancelled', 'AbortError')
+      if (query.target_ip && (result.query.target_ip !== query.target_ip || result.query.site_id !== query.site_id)) {
+        throw new Error('归档未确认所选局点和目标 IP，未显示未筛选的数据')
+      }
       results.push(result)
     }
     return mergeHistoryQuerySegments(query, results)

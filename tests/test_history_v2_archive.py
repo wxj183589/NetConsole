@@ -226,3 +226,81 @@ def test_archive_query_cache_key_isolated_by_site_and_root(tmp_path: Path) -> No
     key_args = (["mr_online"], "2026-11-20T17:00:00+08:00", "2026-11-20T17:01:00+08:00", "1m", "", 6000)
     assert first._query_cache_key(*key_args) != second._query_cache_key(*key_args)
     assert first._query_cache_key(*key_args) != other_site._query_cache_key(*key_args)
+
+
+def test_archive_http_target_ping_separates_same_bucket_without_inventing_identity(tmp_path, monkeypatch):
+    from netconsole.backend.api.main import create_app
+    from netconsole.core.paths import PathResolver
+    from netconsole.core.runtime_mode import RuntimeMode
+
+    def seed(db):
+        for index, target, mr, site in (
+            (3, "192.0.2.2", "mr-1", "hzl10"), (4, "192.0.2.2", "mr-2", "hzl10"),
+            (5, "192.0.2.2", "mr-1", "other-line"),
+        ):
+            db.execute(
+                "INSERT INTO ground_unattended_ping_summaries SELECT ?,?,bucket_kind,bucket_start,bucket_end,"
+                "?,train_id,?,4,0,4,100,NULL,NULL,NULL FROM ground_unattended_ping_summaries WHERE id=2",
+                (index, site, target, mr),
+            )
+
+        # Same address and bucket under another device/site must not affect the selected one.
+        db.execute("UPDATE ground_unattended_ping_summaries SET success_count=4,loss_count=0 WHERE id IN (4,5)")
+
+    root = _archive_fixture(tmp_path, seed=seed)
+    before = (root / "index.sqlite").read_bytes()
+    monkeypatch.setenv(ARCHIVE_ROOT_ENV, str(root))
+    app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=tmp_path / "isolated-app"))
+    url = "/api/rail-transit/ground-unattended/history-v2/archive"
+    base = {"mr_id": "mr-1", "start_time": "2026-11-20T17:00:00+08:00", "end_time": "2026-11-20T17:02:00+08:00"}
+    with TestClient(app) as client:
+        app.state.ground_unattended_application_service = SimpleNamespace(current_site_id=lambda: "hzl10")
+        def query(**params):
+            response = client.get(url, params=base | params)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        first = query(target_ip="10.0.0.1")
+        second = query(target_ip="192.0.2.2")
+        overview = query(metric="ping_loss")
+        assert query(target_ip="192.0.2.2")["cache"] == "hit"
+        assert first["cache"] == second["cache"] == overview["cache"] == "miss"
+        for address, result, loss in [("10.0.0.1", first, 0), ("192.0.2.2", second, 100)]:
+            assert result["query"]["target_ip"] == address
+            assert result["query"]["metric"] == ["ping_rtt", "ping_loss"]
+            assert result["events"] == []
+            assert [p["value"] for p in result["points"] if p["metric"] == "ping_loss"] == [loss]
+            assert all("target_ip=" + address in p["raw_ref"] for p in result["points"])
+        assert all(p["value"] is None for p in second["points"] if p["metric"] == "ping_rtt")
+        assert "target_ip" not in overview["query"] and overview["events"]
+        assert overview["points"][0]["value"] == pytest.approx(400 / 7)
+        short = query(target_ip="10.0.0.1", end_time="2026-11-20T17:01:20+08:00")
+        assert all(p["timestamp"] <= "2026-11-20T09:01:20.000Z" for p in short["points"])
+        assert query(target_ip="192.0.2.55")["points"] == []
+        assert query(target_ip="192.0.2.2", mr_id="mr-missing")["points"] == []
+        assert query(target_ip="192.0.2.2", start_time="2027-01-01T00:00:00Z", end_time="2027-01-01T01:00:00Z")["points"] == []
+        assert client.get(url, params=base | {"target_ip": "192.0.2.2", "expected_site_id": "other-line"}).status_code == 409
+        for params in ({"target_ip": "not-an-IP"}, {"target_ip": "192.0.2.2", "metric": "mr_online"}):
+            assert client.get(url, params=base | params).status_code == 400
+    assert (root / "index.sqlite").read_bytes() == before
+
+
+def test_legacy_archive_missing_target_column_does_not_return_overview_as_address_evidence(tmp_path):
+    from netconsole.services.ground_unattended.history_v2_archive import GroundArchiveHistoryV2Error
+
+    root = _archive_fixture(tmp_path, seed=lambda db: db.execute("ALTER TABLE ground_unattended_ping_summaries DROP COLUMN target_ip"))
+    service = GroundArchiveHistoryV2Service(root)
+    opts = dict(metrics=["ping_rtt"], resolution="1m", start_time="2026-11-20T08:59:00Z", end_time="2026-11-20T09:03:00Z")
+    assert service.query(**opts)["points"]
+    with pytest.raises(GroundArchiveHistoryV2Error, match="未保存 Ping 目标地址"):
+        service.query(**opts, target_ip="192.0.2.20")
+
+
+def test_scoped_archive_unknown_rtt_with_success_is_not_projected_as_zero(tmp_path):
+    def seed(db):
+        db.execute("UPDATE ground_unattended_ping_summaries SET avg_rtt_ms=NULL WHERE id=2")
+
+    service = GroundArchiveHistoryV2Service(_archive_fixture(tmp_path, seed=seed))
+    result = service.query(metrics=["ping_rtt"], resolution="1m", target_ip="10.0.0.1",
+                           start_time="2026-11-20T08:59:00Z", end_time="2026-11-20T09:03:00Z")
+    assert [p["value"] for p in result["points"]] == [11, None, 31]
