@@ -23,7 +23,7 @@ D15/D20 是 AC 归档身份与同批钻取，D21 是 Ground 归档明确 WMESH �
 - Schema 仍相同；即使事先存在声称最新指纹已经 `CURRENT` 的旁文件，也实际重建：主链路事实 1→2，终端明确切换事件 0→1，坏业务记录成为诊断而不是样本。新库可通过实际 session detail、主链路业务表、原始尾部和时间线读取。旧库回滚副本逐字节匹配上一版；重启后同输入 `ensure-current` 不派新任务，手动非强制重跑命中旧已验证快照且不改库修订。错站请求返回 404，不启动任务或写入该站的解析库。
 - 时钟按来源分开核对：2026-11-01 原 MESH 采集前缀 `10:00:04.000` 独立于设备报告 `09:59:59 UTC Sun 11/01/2026`；只根据这组已观测数据产生 −5,000 ms 锚点。终端事件 `09:59:58.496` 源自该终端原记录，不取文件 mtime。晚到输入的测试文件 mtime 为 2026-12-14 12:00 UTC，只是文件系统属性，不是设备时钟、观测时钟或可信接收回执。缺钟 MESH 记录的 SQL 存 `device_clock=NULL,time_source=collector_prefix`；未增补以系统时区为证据的时间。
 - 使用既有 `EngineeringContextQueryService` 和有有效期/关系 ID 的台账，在 session detail 以原会话 `started_at` 读取原 MR 当时的车辆关联。实际另一 MR 虽为当前车载设备，但在旧会话时刻没有有效记录，历史仍 `unconfirmed`。工程关系逻辑表和原会话 metadata 保持不变，测试常规 APP 启动的 AP 派生索引不计为工程历史证据。该验证不是按每条 MR 观测重建 AP/区间，也不把旧版 AP 的当前索引派生变成 as-of 证据。
-- **独立时间显示缺口，未修：** `GET /api/online-mr/sessions/{id}/business-table?table=main_link` 对缺原设备时钟的行仍返回等于采集前缀的旧兼容 `device_time="2026-11-01 10:00:07.000"`，而未回显 `collector_time` / `time_source`。SQL 中原时钟仍为空；API/UI 可能将回退值当成实测设备时间。这项需单独评估 DTO、排序和前端展示兼容。已有独立 `/database-summary` 契约问题仍未修；本次使用产品实际 session detail 中的 summary。
+- **独立时间显示缺口，未修：** `GET /api/online-mr/sessions/{id}/business-table?table=main_link` 对缺原设备时钟的行仍返回等于采集前缀的旧兼容 `device_time="2026-11-01 10:00:07.000"`，而未回显 `collector_time` / `time_source`。SQL 中原时钟仍为空；API/UI 可能将回退值当成实测设备时间。这项需单独评估 DTO、排序和前端展示兼容。独立 `/database-summary` 契约已由 [D30](D30-online-mr-database-summary-response.md) 修正；D31 此处读取实际 session detail 中的 summary。
 - 致命坏日期在真实 Linux Worker 返回非零且任务 `FAILED`，同坏输入抑制重复自动尝试，旧库仍可读。单独注入校验后新增字节、旧库复制期间新增字节，也验证旧库原样、候选与未发布回滚临时文件不残留。未声称跨采集写入和数据库替换原子提交。
 
 ## 边界与回归
