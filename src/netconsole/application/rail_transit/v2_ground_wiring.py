@@ -298,6 +298,13 @@ class GroundV2Wiring:
         outcome = replace(outcome, raw_segment_state=SegmentState.SEALED if complete else SegmentState.SEALED_PARTIAL)
         if not complete or opts.transfer_destination is None:
             return outcome
+        # Export is optional new I/O. A stop or resource warning while closing
+        # must not discard a confirmed seal or start a fresh copy afterward.
+        if stop.is_set():
+            return replace(outcome, last_issue=CollectionIssue.CANCELLED)
+        if self.resource_probe is not None and (issue := check_pressure(self._pressure, analysis=True)):
+            return replace(outcome, last_issue=CollectionIssue.EXPORT_DEFERRED
+                           if issue is CollectionIssue.ANALYSIS_DEFERRED else issue)
         try:
             export_sealed_transfer(opts.segment, opts.transfer_destination)
         except (OSError, RuntimeError, ValueError):

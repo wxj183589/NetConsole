@@ -38,8 +38,8 @@ def uid(n):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="product Raw slice is POSIX TEST only")
-@pytest.mark.parametrize("transfer_fails", [False, True])
-def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch, transfer_fails):
+@pytest.mark.parametrize("transfer_case", ["export", "write_failure", "pressure_after_seal", "cancel_at_seal"])
+def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch, transfer_case):
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
@@ -60,7 +60,7 @@ def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch, tra
         sink = FileReceiptSink(root / "v2-capture", stream)
         transfer = root / "v2-transfer" / "ground-fixture.zip"
         transfer.parent.mkdir(mode=0o700)
-        if transfer_fails:
+        if transfer_case == "write_failure":
             def unavailable_export(*_args):
                 raise OSError("simulated archive publication failure")
 
@@ -68,9 +68,29 @@ def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch, tra
                                 unavailable_export)
         fixture = b'{"resp":{"host":"192.0.2.11","seq":1,"rtt":2.5}}\r\n'
         calls = []
+        stops = []
+        probe = None
+        if transfer_case in {"pressure_after_seal", "cancel_at_seal"}:
+            from threading import Event
 
-        def receive(selector, _timeout, _stop):
+            from netconsole.services.v2_collection_resource_probe import IsolatedResourceProbe, PipelineSignals
+            pressure = Event()
+            probe = IsolatedResourceProbe(sink.root, signals=lambda: PipelineSignals(write_failed=pressure.is_set()))
+            seal_original = FileReceiptSink.seal
+
+            def seal_then_interrupt(*args, **kwargs):
+                seal = seal_original(*args, **kwargs)
+                if transfer_case == "cancel_at_seal":
+                    stops[0].set()
+                else:
+                    pressure.set()
+                return seal
+
+            monkeypatch.setattr(FileReceiptSink, "seal", seal_then_interrupt)
+
+        def receive(selector, _timeout, stop):
             calls.append(("read", selector))
+            stops.append(stop)
             return Capture(fixture, CaptureFormat.PROCESS_OUTPUT_BYTES, TargetRole.PRIMARY)
 
         def confirm(response):
@@ -97,6 +117,7 @@ def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch, tra
             capture=lambda: CapturePorts(stream, ("fixture_probe",), receive, confirm, segment=sink,
                                          transfer_destination=transfer),
             replay=lambda: ReplayPorts(stream, lambda: (sink.replay(key),), parse, project),
+            resource_probe=probe,
         )
         app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=active), ground_v2_wiring=wiring)
         service = app.state.ground_unattended_application_service
@@ -119,14 +140,22 @@ def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch, tra
 
             collected = client.post(API + "/start", json={"mode": "COLLECT_ONLY", "expected_site_id": DEFAULT_SITE})
             assert collected.status_code == 202
-            assert collected.json()["state"] == ("ERROR" if transfer_fails else "COMPLETED"), collected.text
+            assert collected.json()["state"] == ("COMPLETED" if transfer_case == "export" else "ERROR"), collected.text
             stage = collected.json()["progress"]
             assert stage["raw_segment_state"] == "SEALED"
-            assert stage["raw_transfer_state"] == ("EXPORT_UNCONFIRMED" if transfer_fails else "EXPORTED")
+            transfer_status, expected_issue = {
+                "export": ("EXPORTED", None),
+                "write_failure": ("EXPORT_UNCONFIRMED", "EXPORT_UNCONFIRMED"),
+                "pressure_after_seal": ("NOT_EXPORTED", "RESOURCE_STOP"),
+                "cancel_at_seal": ("NOT_EXPORTED", "CANCELLED"),
+            }[transfer_case]
+            assert (stage["raw_transfer_state"], stage["last_issue"]) == (transfer_status, expected_issue)
             seal = sink.verify_seal()
             assert seal.confirmed_count == 1
-            if transfer_fails:
+            if transfer_case != "export":
                 assert not transfer.exists()
+                if transfer_case == "pressure_after_seal":
+                    pressure.clear()
             else:
                 pin = SealedTransferPin(stream, seal.ordered_receipts_sha256, sha256(transfer.read_bytes()).hexdigest())
                 assert verify_sealed_transfer(transfer, expected=pin).seal == seal
@@ -317,6 +346,13 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
             assert held["state"] == "FAILED" and held["progress"]["last_issue"] == "RESOURCE_STOP"
             assert held["progress"]["received"] == 0 and acquired == ["first"]
             assert held["progress"]["raw_segment_state"] == "NOT_SEALED"
+            relocated = raw.with_name("temporarily-unavailable-raw")
+            raw.rename(relocated)
+            try:
+                failed_sample = client.get(resource_url, params={"expected_site_id": DEFAULT_SITE})
+                assert failed_sample.status_code == 503 and str(raw) not in failed_sample.text
+            finally:
+                relocated.rename(raw)
 
         reopened = GroundRunRegistry(run_root, active_data_root=active)
         try:
