@@ -38,6 +38,9 @@ from netconsole.models.online_mr_models import (
     OnlineMrSnapshot,
     OnlineMrStats,
 )
+from netconsole.core.v2_collection_engine import CollectionIssue
+from netconsole.core.v2_identity_contract import TargetRole
+from netconsole.services.online_mr.v2_switch_history import MrSwitchHistoryCapture, MrV2CaptureBlocked
 from netconsole.services.online_mr_parser import parse_channel_busy_text, parse_mesh_link_text, summarize_active
 from netconsole.services.online_mr.collection_commands import (
     NORMAL_DISPLAY_PREPARE_COMMANDS,
@@ -108,6 +111,11 @@ class NetmikoShellConnection(OnlineMrConnection):
                         **build_netmiko_params(prepared)
                     )
                 config.connection_method = prepared.method
+                # Successful target, not config.host or the first attempted route.
+                # Use the original target: tunnel preparation may rewrite host/port.
+                self.target_role = {
+                    "primary": TargetRole.PRIMARY, "backup": TargetRole.BACKUP,
+                }.get(str(target.target_role or "").lower(), TargetRole.UNKNOWN)
                 return
             except Exception as exc:
                 last_error = exc
@@ -115,6 +123,16 @@ class NetmikoShellConnection(OnlineMrConnection):
         raise OnlineMrConnectionError(str(last_error) if last_error else "all connection attempts failed")
 
     def send_command(self, command: str, timeout: int) -> str:
+        return normalize_command_output(self._receive_command(command, timeout))
+
+    def receive_decoded_command(self, command: str, timeout: int) -> str:
+        """Adapter text before legacy cleanup; neither SSH wire bytes nor packets."""
+        value = self._receive_command(command, timeout)
+        if type(value) is not str:
+            raise MrV2CaptureBlocked("MR adapter did not return decoded text")
+        return value
+
+    def _receive_command(self, command: str, timeout: int) -> object:
         if self.connection is None:
             raise OnlineMrConnectionError("connection is closed")
         try:
@@ -133,7 +151,7 @@ class NetmikoShellConnection(OnlineMrConnection):
                     "目标设备 SSH 命令执行失败",
                 ) from exc
             raise
-        return normalize_command_output(output)
+        return output
 
     def is_alive(self) -> bool:
         if self.connection is None:
@@ -358,6 +376,7 @@ class OnlineMrCollector:
         clock: Callable[[], float] | None = None,
         sleeper: Callable[[float], None] | None = None,
         session_created_callback: Callable[[OnlineMrSessionMeta], None] | None = None,
+        v2_switch_history: MrSwitchHistoryCapture | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -366,6 +385,9 @@ class OnlineMrCollector:
         self.clock = clock or time.monotonic
         self.sleeper = sleeper or time.sleep
         self.session_created_callback = session_created_callback
+        if v2_switch_history is not None and type(v2_switch_history) is not MrSwitchHistoryCapture:
+            raise ValueError("expected a TEST-scoped switch-history binding")
+        self.v2_switch_history = v2_switch_history
         self.session: OnlineMrSession | None = None
         self.connection: OnlineMrConnection | None = None
         self.stats = OnlineMrStats()
@@ -393,6 +415,10 @@ class OnlineMrCollector:
         self._mesh_stream_buffer_bytes: dict[str, int] = {}
 
     def start(self) -> OnlineMrSessionMeta:
+        if self.v2_switch_history is not None:
+            if TASK_SWITCH_HISTORY not in self.config.tasks.enabled_tasks() or self.config.collect_config_on_start:
+                raise MrV2CaptureBlocked("enable switch history without config capture for this V2 TEST slice")
+            self.v2_switch_history.begin(self.config.site, self.config.device_id, self.store.paths.data_root)
         self.session = self.store.create_session(
             self.config,
             session_type="realtime",
@@ -529,9 +555,27 @@ class OnlineMrCollector:
         raw_parts: list[str] = []
         commands = self._task_commands(task_type)
         command_text = "\n".join(commands)
+        capture_complete = False
         try:
-            for command in commands:
-                raw_parts.append(self._send(command))
+            if task_type == TASK_SWITCH_HISTORY and self.v2_switch_history is not None:
+                outcome, original = self.v2_switch_history.acquire(
+                    getattr(self.connection, "target_role", TargetRole.UNKNOWN), self.config.command_timeout,
+                    self._stream_stop, getattr(self.connection, "receive_decoded_command", None),
+                )
+                if outcome.last_issue in (CollectionIssue.CANCELLED, CollectionIssue.DEADLINE):
+                    self._inc(task_type, False)
+                    self._update_meta()
+                    return -1
+                if outcome.last_issue is CollectionIssue.RECEIVE_FAILED:
+                    # Re-enter the existing reconnect policy, but do not echo device text/errors.
+                    raise OnlineMrConnectionError("MR V2 switch-history response unavailable")
+                if outcome.persisted != len(commands):
+                    raise MrV2CaptureBlocked("MR V2 switch-history durability unconfirmed")
+                capture_complete = True
+                raw_parts = [normalize_command_output(text) for text in original]
+            else:
+                for command in commands:
+                    raw_parts.append(self._send(command))
             raw_text = "\n".join(raw_parts)
             if task_type == TASK_SWITCH_HISTORY:
                 raw_file, start, end = session.replace_switch_history_latest(
@@ -549,8 +593,18 @@ class OnlineMrCollector:
             self._inc(task_type, True)
             self._update_meta()
             return sample_id
+        except MrV2CaptureBlocked:
+            # A sink/identity failure cannot be repaired by re-connecting to a device.
+            self._inc(task_type, False)
+            self._update_meta()
+            raise
         except Exception as exc:
             self._inc(task_type, False)
+            if capture_complete:
+                self.stats.parse_failed += 1
+                session.log("WARNING", "MR V2 switch-history legacy processing failed; prior raw receipts retained")
+                self._update_meta()
+                return -1
             self._record_command_failure(task_type, command_text, exc)
             self._update_meta()
             if self.config.auto_reconnect:
