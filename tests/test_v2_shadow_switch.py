@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -11,7 +12,9 @@ import pytest
 
 from netconsole.core.v2_identity_contract import DeviceKey, LocalDeviceBinding
 from netconsole.repositories.v2_shadow import Shadow
+from netconsole.repositories.v2_shadow_foundation import FoundationExchange
 from netconsole.storage.v2_shadow_switch import (
+    FOUNDATION_STATIC_PROFILE,
     GenerationPin,
     Pointer,
     ShadowSwitch,
@@ -43,16 +46,27 @@ def switch(tmp_path, monkeypatch):
     return ShadowSwitch(root, uid(1), dig((root / "legacy.sqlite").read_bytes()))
 
 
-def _candidate(switch, gen, fail=False):
+def _candidate(switch, gen, fail=False, *, profile=None, foundation=False):
     generation = uid(gen)
     directory = switch.root / generation
     directory.mkdir(mode=0o700)
-    db = Shadow(directory / "v2-shadow", switch.site)
+    db = Shadow(directory / "v2-shadow", switch.site, foundation=foundation)
     db.create()
     db.register_binding(
         LocalDeviceBinding(
             uid(4), 1, DeviceKey(switch.site, uid(gen)), uid(8), "static"
         )
+    )
+    if foundation:
+        FoundationExchange(db).patch_local(
+            DeviceKey(switch.site, uid(gen)),
+            local_authority=uid(8),
+            expected=None,
+            fields=(("fixture.name", "local-test"),),
+        )
+    schema = 2 if profile is not None else 1
+    profile_fields = (
+        {"schema": schema, "profile": profile} if profile is not None else {}
     )
     content = tuple(
         dig((db.root / f"v2-{name}.sqlite").read_bytes())
@@ -63,7 +77,8 @@ def _candidate(switch, gen, fail=False):
     row_digest = dig(b"business row example")
     report = _encoded(
         {
-            "version": 1,
+            "version": schema,
+            **profile_fields,
             "site": switch.site,
             "generation": generation,
             "legacy_sha256": switch.legacy_sha256,
@@ -75,7 +90,13 @@ def _candidate(switch, gen, fail=False):
     )
     (directory / "parity.json").write_bytes(report)
     return GenerationPin(
-        switch.site, generation, 1, switch.legacy_sha256, dig(report), content
+        switch.site,
+        generation,
+        schema,
+        switch.legacy_sha256,
+        dig(report),
+        content,
+        profile,
     )
 
 
@@ -203,3 +224,76 @@ def test_rollback_to_legacy_preserves_cas_and_evidence(switch):
     with pytest.raises(ValueError, match="stale"):
         switch.publish(Pointer(), pin)
     assert switch.publish(reverted, pin).revision == 3
+
+
+def test_opt_in_static_profile_preserves_old_wire_and_requires_explicit_pin(switch):
+    old = _candidate(switch, 10)
+    old_pointer = switch.publish(Pointer(), old)
+    assert old.manifest() == _encoded(
+        {
+            "manifest_version": 1,
+            "site": old.site,
+            "generation": old.generation,
+            "schema": 1,
+            "legacy_sha256": old.legacy_sha256,
+            "parity_sha256": old.parity_sha256,
+            "content_sha256": old.content_sha256,
+        }
+    )
+    new = _candidate(switch, 11, profile=FOUNDATION_STATIC_PROFILE, foundation=True)
+    with pytest.raises(ValueError, match="schema profile"):
+        replace(new, profile=None)
+    with pytest.raises(ValueError, match="schema profile"):
+        replace(new, profile="other-v2")
+    with pytest.raises(ValueError, match="schema profile"):
+        replace(new, schema=1)
+    published = switch.publish(old_pointer, new)
+    assert published.previous == old_pointer.current
+    wire = json.loads((switch.root / "reader.json").read_text())
+    assert set(wire) == {"site", "version", "revision", "current", "previous", "digest"}
+    assert wire["version"] == 1 and json.loads(new.manifest())["manifest_version"] == 2
+    assert wire["previous"] == {
+        "generation": old.generation,
+        "sha256": dig(old.manifest()),
+    }
+    with pytest.raises(ValueError, match="external pin mismatch"):
+        switch.select(replace(new, schema=1, profile=None), old)
+    current = switch.select(new, old)
+    assert current.profile == FOUNDATION_STATIC_PROFILE
+    foundation = FoundationExchange(Shadow(current.path, switch.site, foundation=True))
+    assert foundation.current(DeviceKey(switch.site, uid(11))).fields == (
+        ("fixture.name", "local-test"),
+    )
+    # A v1 package cannot silently replace the v2 profile. Explicit fallback is unchanged.
+    younger_v1 = _candidate(switch, 12)
+    with pytest.raises(ValueError, match="downgrade"):
+        switch.publish(published, younger_v1)
+    (switch.root / new.generation / "parity.json").write_bytes(b"unexpected corruption")
+    fallback = switch.select(new, old)
+    assert (
+        fallback.fallback
+        and fallback.generation == old.generation
+        and fallback.profile is None
+    )
+    switch.rollback(published, old)
+    assert switch.select(old).generation == old.generation
+
+
+def test_reject_approved_byte_digest_for_wrong_schema_or_report(switch):
+    claimed_v2_over_v1 = _candidate(switch, 10, profile=FOUNDATION_STATIC_PROFILE)
+    actual_v2_claimed_as_v1 = _candidate(switch, 11, foundation=True)
+    for wrong in (claimed_v2_over_v1, actual_v2_claimed_as_v1):
+        with pytest.raises(ValueError, match="shadow domain/site/schema mismatch"):
+            switch.publish(Pointer(), wrong)
+    valid_v2 = _candidate(
+        switch, 12, profile=FOUNDATION_STATIC_PROFILE, foundation=True
+    )
+    report_path = switch.root / valid_v2.generation / "parity.json"
+    report = json.loads(report_path.read_text())
+    del report["profile"]
+    bad_report = _encoded(report)
+    report_path.write_bytes(bad_report)
+    with pytest.raises(ValueError, match="comparison report"):
+        switch.publish(Pointer(), replace(valid_v2, parity_sha256=dig(bad_report)))
+    assert switch.status() == Pointer()
+    assert not tuple(switch.root.glob("*.json"))

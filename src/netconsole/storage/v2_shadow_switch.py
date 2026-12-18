@@ -12,8 +12,8 @@ from pathlib import Path
 from netconsole.core.runtime_environment import repository_workspace_root, runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.test_storage import safe_path
-from netconsole.core.v2_identity_contract import SCHEMA_VERSION, _hash, _num, _uuid
-from netconsole.repositories.v2_shadow import Shadow
+from netconsole.core.v2_identity_contract import _hash, _num, _uuid
+from netconsole.repositories.v2_shadow import Shadow, _FOUNDATION_STATIC_VERSION
 from netconsole.storage.v2_batch_journal import (
     _decode_unique,
     _open_directory,
@@ -28,6 +28,16 @@ _LIMIT = 8192
 _DB_LIMIT = 2 * 1024**3
 _POINTER = "reader.json"
 _LEGACY = "legacy.sqlite"
+_V1_GENERATION_SCHEMA = 1
+FOUNDATION_STATIC_PROFILE = "foundation-static-v2"
+_REPORT_FIELDS = {
+    "version",
+    "site",
+    "legacy_sha256",
+    "content_sha256",
+    "generation",
+    "comparisons",
+}
 
 
 def _encoded(body) -> bytes:
@@ -77,19 +87,34 @@ class GenerationPin:
     parity_sha256: str
     # Order: static, dynamic, tasks, history. Pin exact DB bytes, not just counts.
     content_sha256: tuple[str, str, str, str]
+    profile: str | None = None
 
     def __post_init__(self):
         _uuid(self.site)
         _uuid(self.generation)
-        if type(self.schema) is not int or self.schema != SCHEMA_VERSION:
-            raise ValueError("unsupported migration schema")
+        if type(self.schema) is not int or not (
+            (self.schema == _V1_GENERATION_SCHEMA and self.profile is None)
+            or (
+                self.schema == _FOUNDATION_STATIC_VERSION
+                and type(self.profile) is str
+                and self.profile == FOUNDATION_STATIC_PROFILE
+            )
+        ):
+            raise ValueError("unsupported or missing migration schema profile")
         if type(self.content_sha256) is not tuple or len(self.content_sha256) != 4:
             raise ValueError("four externally pinned database digests required")
         for digest in (self.legacy_sha256, self.parity_sha256, *self.content_sha256):
             _hash(digest)
 
     def manifest(self) -> bytes:
-        return _encoded({"manifest_version": 1, **asdict(self)})
+        fields = asdict(self)
+        if self.profile is None:
+            # Byte-for-byte legacy pin/manifest digest; reader.json wire stays v1.
+            del fields["profile"]
+            version = 1
+        else:
+            version = 2
+        return _encoded({"manifest_version": version, **fields})
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +154,7 @@ class Selection:
     path: Path
     generation: str | None
     fallback: bool = False
+    profile: str | None = None
 
 
 class ShadowSwitch:
@@ -224,6 +250,25 @@ class ShadowSwitch:
             raise ValueError("legacy source pin mismatch")
         return self.root / _LEGACY
 
+    def _registered_pin(self, fd: int, reference: Ref) -> GenerationPin:
+        raw = _read_file(fd, reference.generation + ".json", _LIMIT)
+        if raw is None or _digest(raw) != reference.sha256:
+            raise ValueError("registered generation manifest mismatch")
+        try:
+            fields = _decode_unique(raw)
+            del fields["manifest_version"]
+            fields["content_sha256"] = tuple(fields["content_sha256"])
+            pin = GenerationPin(**fields)
+            if (
+                (pin.site, pin.legacy_sha256) != (self.site, self.legacy_sha256)
+                or Ref.from_pin(pin) != reference
+                or pin.manifest() != raw
+            ):
+                raise ValueError("registered generation is outside its scope")
+            return pin
+        except (ValueError, KeyError, TypeError, UnicodeError) as exc:
+            raise ValueError("invalid registered generation manifest") from exc
+
     def _verify(self, fd: int, pin: GenerationPin, *, published: bool) -> Path:
         if (
             type(pin) is not GenerationPin
@@ -243,9 +288,16 @@ class ShadowSwitch:
             try:
                 report = _decode_unique(parity)
                 comparisons = report["comparisons"]
+                opt_in = pin.profile is not None
+                if opt_in and (
+                    type(report["schema"]) is not int
+                    or report["schema"] != pin.schema
+                    or report["profile"] != pin.profile
+                ):
+                    raise ValueError("comparison schema profile mismatch")
                 if (
                     type(report["version"]) is not int
-                    or report["version"] != 1
+                    or report["version"] != (2 if opt_in else 1)
                     or report["site"] != self.site
                     or report["legacy_sha256"] != pin.legacy_sha256
                     or tuple(report["content_sha256"]) != pin.content_sha256
@@ -253,14 +305,11 @@ class ShadowSwitch:
                     or type(comparisons) is not dict
                     or not comparisons
                     or set(report)
-                    != {
-                        "version",
-                        "site",
-                        "legacy_sha256",
-                        "content_sha256",
-                        "generation",
-                        "comparisons",
-                    }
+                    != (
+                        _REPORT_FIELDS | {"schema", "profile"}
+                        if opt_in
+                        else _REPORT_FIELDS
+                    )
                     or _encoded(report) != parity
                 ):
                     raise ValueError("invalid comparison report")
@@ -284,7 +333,11 @@ class ShadowSwitch:
             try:
                 _private(data_fd)
                 directory = self.root / pin.generation / "v2-shadow"
-                shadow = Shadow(directory, self.site)
+                shadow = Shadow(
+                    directory,
+                    self.site,
+                    foundation=pin.profile == FOUNDATION_STATIC_PROFILE,
+                )
                 names = shadow.registered_files()
 
                 def contents():
@@ -325,6 +378,13 @@ class ShadowSwitch:
                 raise ValueError("stale reader pointer")
             if old.previous == reference:
                 raise ValueError("use rollback to switch to the preceding generation")
+            if (
+                old.current is not None
+                and candidate.schema < self._registered_pin(fd, old.current).schema
+            ):
+                raise ValueError(
+                    "schema downgrade requires an explicit verified rollback"
+                )
             result = Pointer(old.revision + 1, reference, old.current)
             name = candidate.generation + ".json"
             if _read_file(fd, name, _LIMIT) is None:
@@ -346,7 +406,9 @@ class ShadowSwitch:
                 raise ValueError("active external pin mismatch")
             try:
                 return Selection(
-                    self._verify(fd, active, published=True), active.generation
+                    self._verify(fd, active, published=True),
+                    active.generation,
+                    profile=active.profile,
                 )
             except (OSError, ValueError):
                 if previous is not None and Ref.from_pin(previous) == pointer.previous:
@@ -354,6 +416,7 @@ class ShadowSwitch:
                         self._verify(fd, previous, published=True),
                         previous.generation,
                         True,
+                        previous.profile,
                     )
                 if pointer.previous is None and previous is None:
                     return Selection(self._legacy(fd), None, True)
