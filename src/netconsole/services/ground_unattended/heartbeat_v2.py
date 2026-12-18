@@ -26,6 +26,24 @@ from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 
 # Sorted, immutable roster: target address, MR identity, PRIMARY/BACKUP/UNKNOWN.
 HeartbeatRoster = tuple[tuple[str, str, str], ...]
+HEARTBEAT_NATIVE_PROFILE = "netconsole.heartbeat.fping_shard.v1"
+HEARTBEAT_TEST_RECEIPTS = 4096
+HEARTBEAT_TEST_PAYLOAD_BYTES = 16 * 1024 * 1024
+
+
+def heartbeat_shard_source(site_uuid: str, roster: HeartbeatRoster) -> str:
+    role_order = json.dumps([HEARTBEAT_NATIVE_PROFILE, roster], ensure_ascii=True, separators=(",", ":"))
+    return str(uuid5(UUID(site_uuid), role_order))
+
+
+def heartbeat_shard_descriptor(site: str, mode: CollectionMode, roster: HeartbeatRoster) -> dict:
+    return {
+        "source_profile": HEARTBEAT_NATIVE_PROFILE,
+        "site_alias": site,
+        "collection_mode": mode.value,
+        "targets": [{"ip": ip, "mr_id": mr, "address_role": role} for ip, mr, role in roster],
+    }
+
 
 
 HEARTBEAT_RAW_INCOMPLETE = "HEARTBEAT_RAW_INCOMPLETE"
@@ -128,28 +146,9 @@ class HeartbeatV2Output:
             if self._budget.streams >= 64:
                 raise RuntimeError("isolated Heartbeat capture stream budget exhausted")
             self._budget.streams += 1
-        label = "netconsole.heartbeat.fping_shard.v1"
-        source_name = json.dumps(
-            [label, roster], ensure_ascii=True, separators=(",", ":")
-        )
-        stream = StreamKey(
-            self.site_uuid,
-            str(uuid5(UUID(self.site_uuid), source_name)),
-            session,
-            generation,
-        )
+        stream = StreamKey(self.site_uuid, heartbeat_shard_source(self.site_uuid, roster), session, generation)
         sink = FileReceiptSink(self.capture_root, stream)
-        sink.register_source_descriptor(
-            {
-                "source_profile": label,
-                "site_alias": site,
-                "collection_mode": self.mode.value,
-                "targets": [
-                    {"ip": ip, "mr_id": mr, "address_role": role}
-                    for ip, mr, role in roster
-                ],
-            }
-        )
+        sink.register_source_descriptor(heartbeat_shard_descriptor(site, self.mode, roster))
         sequence = 0
         accepted_record = Event()
 
@@ -157,8 +156,8 @@ class HeartbeatV2Output:
             nonlocal sequence
             with self._budget.lock:
                 if (
-                    self._budget.records >= 4096
-                    or self._budget.payload_bytes + len(line) > 16 * 1024 * 1024
+                    self._budget.records >= HEARTBEAT_TEST_RECEIPTS
+                    or self._budget.payload_bytes + len(line) > HEARTBEAT_TEST_PAYLOAD_BYTES
                 ):
                     raise RuntimeError(
                         "isolated Heartbeat capture record budget exhausted"

@@ -23,7 +23,7 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_collection_engine import Capture, Received
 from netconsole.core.v2_identity_contract import (
-    CaptureFormat, ObservationKey, RawObject, StreamKey, TargetRole, _hash,
+    CaptureFormat, ObservationKey, RawObject, StreamKey, TargetRole, _hash, _token,
 )
 from netconsole.storage.v2_collection_file_raw import (
     _GENERATION_SEAL, _MAX_RECEIPT, _MAX_RESPONSE, _SOURCE_DESCRIPTOR, _SOURCE_DESCRIPTOR_LIMIT,
@@ -66,6 +66,30 @@ class SealedTransferPin:
             raise ValueError("expected typed StreamKey")
         _hash(self.ordered_receipts_sha256)
         _hash(self.archive_sha256)
+
+
+@dataclass(frozen=True, slots=True)
+class RegisteredShardProfile:
+    """External descriptor plus record invariants, checked while streaming one sealed shard."""
+
+    descriptor: bytes
+    selector: str
+    capture_format: CaptureFormat
+    role: TargetRole
+    max_records: int
+    max_record_bytes: int
+    max_raw_bytes: int
+    require_single_lf: bool = False
+
+    def __post_init__(self) -> None:
+        _token(self.selector)
+        if (type(self.descriptor) is not bytes or not 0 < len(self.descriptor) <= _SOURCE_DESCRIPTOR_LIMIT
+                or type(self.capture_format) is not CaptureFormat or type(self.role) is not TargetRole
+                or type(self.max_records) is not int or not 1 <= self.max_records <= MAX_SEALED_RECEIPTS
+                or type(self.max_record_bytes) is not int or not 1 <= self.max_record_bytes <= _MAX_RESPONSE
+                or type(self.max_raw_bytes) is not int or not self.max_record_bytes <= self.max_raw_bytes <= MAX_SEALED_RAW_BYTES
+                or type(self.require_single_lf) is not bool):
+            raise ValueError("registered shard profile requires a bounded descriptor and record contract")
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,7 +224,8 @@ def _manifest_frame(file, size: int) -> bytes:
     return value
 
 
-def _audit(file, manifest: dict, seal: GenerationSeal, collected: list[Received] | None = None) -> None:
+def _audit(file, manifest: dict, seal: GenerationSeal, collected: list[Received] | None = None,
+           shard: RegisteredShardProfile | None = None) -> None:
     expected_range = _range(seal.first_sequence, seal.confirmed_count)
     order = _receipt_hasher(seal.stream, expected_range, seal.source_descriptor_sha256)
     data_hash = sha256()
@@ -208,10 +233,14 @@ def _audit(file, manifest: dict, seal: GenerationSeal, collected: list[Received]
     for sequence in expected_range:
         header = _manifest_frame(file, _FRAME.size)
         meta_size, raw_size = _FRAME.unpack(header)
-        if not 0 < meta_size <= _MAX_RECEIPT or not 0 <= raw_size <= min(_MAX_RESPONSE, seal.raw_byte_count - total):
+        min_raw = int(shard is not None)
+        max_raw = shard.max_record_bytes if shard is not None else _MAX_RESPONSE
+        if not 0 < meta_size <= _MAX_RECEIPT or not min_raw <= raw_size <= min(max_raw, seal.raw_byte_count - total):
             raise ValueError("observation exceeds transfer byte budget")
         metadata = _manifest_frame(file, meta_size)
         raw = _manifest_frame(file, raw_size)
+        if shard is not None and shard.require_single_lf and (not raw.endswith(b"\n") or raw.count(b"\n") != 1):
+            raise ValueError("unterminated or combined output record in registered shard")
         expected = ObservationKey(seal.stream, sequence)
         fields = json.loads(metadata)
         received = Received(
@@ -220,6 +249,11 @@ def _audit(file, manifest: dict, seal: GenerationSeal, collected: list[Received]
         )
         if _wire(FileReceiptSink._metadata(received, RawObject.from_bytes(seal.stream.site_id, raw))) != metadata:
             raise ValueError("V2 typed receipt or Raw object mismatch")
+        if shard is not None and (
+            received.selector != shard.selector or received.attempt != 1
+            or received.capture.format is not shard.capture_format or received.capture.role is not shard.role
+        ):
+            raise ValueError("observation violates the registered shard capture type or scope")
         if collected is not None:
             collected.append(received)
         for value in (header, metadata, raw):
@@ -236,7 +270,7 @@ def _audit(file, manifest: dict, seal: GenerationSeal, collected: list[Received]
 
 
 def _verified(file: BinaryIO, *, pin: SealedTransferPin | None, collected: list[Received] | None = None,
-              byte_limit: int = 0, count: int = 1) -> SealedTransferReport:
+              byte_limit: int = 0, count: int = 1, shard: RegisteredShardProfile | None = None) -> SealedTransferReport:
     # pin=None is only for self-check of the fresh private export temp file.
     before = os.fstat(file.fileno())
     length, digest = _size_hash(file)
@@ -270,6 +304,12 @@ def _verified(file: BinaryIO, *, pin: SealedTransferPin | None, collected: list[
             or manifest["records_bytes"] != archive.getinfo(_DATA).file_size
         ):
             raise ValueError("wrong sealed transfer scope, descriptor or size")
+        if shard is not None and (
+            descriptor != shard.descriptor or seal.first_sequence != 1
+            or not 1 <= seal.confirmed_count <= shard.max_records
+            or seal.raw_byte_count > shard.max_raw_bytes
+        ):
+            raise ValueError("transfer differs from the registered shard descriptor or finite range")
         if collected is not None and (
             seal.confirmed_count != count or descriptor is not None or seal.raw_byte_count > byte_limit
         ):
@@ -277,20 +317,22 @@ def _verified(file: BinaryIO, *, pin: SealedTransferPin | None, collected: list[
                 raise ValueError("one descriptor-free observation within the receiver byte limit required")
             raise ValueError("descriptor-free batch must match the enrolled count and receiver byte limit")
         with archive.open(_DATA) as member:
-            _audit(member, manifest, seal, collected)
+            _audit(member, manifest, seal, collected, shard)
     if _stamp(before) != _stamp(os.fstat(file.fileno())):
         raise ValueError("transfer evidence changed during inspection")
     return SealedTransferReport(seal, digest, length)
 
 
-def verify_sealed_transfer(path: Path, *, expected: SealedTransferPin) -> SealedTransferReport:
+def verify_sealed_transfer(
+    path: Path, *, expected: SealedTransferPin, shard: RegisteredShardProfile | None = None,
+) -> SealedTransferReport:
     """Validate one archive through the same FD. Never extracts or mutates data."""
     _guard(path)
-    if type(expected) is not SealedTransferPin:
-        raise ValueError("independent transfer pin required")
+    if type(expected) is not SealedTransferPin or shard is not None and type(shard) is not RegisteredShardProfile:
+        raise ValueError("independent transfer pin and typed optional shard profile required")
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
-            return _verified(file, pin=expected)
+            return _verified(file, pin=expected, shard=shard)
     except (BadZipFile, struct.error, binascii.Error, KeyError, TypeError, RecursionError) as exc:
         raise ValueError("invalid sealed V2 transfer archive") from exc
 
@@ -366,11 +408,13 @@ def _archive(sink: FileReceiptSink, file: BinaryIO) -> GenerationSeal:
 
 def export_sealed_transfer(
     sink: FileReceiptSink, destination: Path, *, expected_seal: GenerationSeal | None = None,
+    shard: RegisteredShardProfile | None = None,
 ) -> SealedTransferReport:
     """Publish a verified local copy of one sealed generation, never overwriting."""
     _guard(destination)
     if (type(sink) is not FileReceiptSink or destination.parent.parent != sink.root.parent
-            or expected_seal is not None and type(expected_seal) is not GenerationSeal):
+            or expected_seal is not None and type(expected_seal) is not GenerationSeal
+            or shard is not None and type(shard) is not RegisteredShardProfile):
         raise ValueError("transfer and capture must belong to the same isolated run")
     with sink._validated():
         fd, stage_name = tempfile.mkstemp(prefix=".v2-transfer-", suffix=".tmp", dir=destination.parent)
@@ -382,7 +426,7 @@ def export_sealed_transfer(
                     raise ValueError("export generation differs from the independently inspected sender seal")
                 file.flush()
                 os.fsync(file.fileno())
-                report = _verified(file, pin=None)
+                report = _verified(file, pin=None, shard=shard)
                 if report.seal != seal:
                     raise ValueError("staged archive does not match the captured seal")
             _guard(destination)
