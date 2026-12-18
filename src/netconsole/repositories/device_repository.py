@@ -73,6 +73,16 @@ class DeviceDeletionRevisionConflictError(DeviceDeletionConflictError):
     code = "DEVICE_DELETE_REVISION_CONFLICT"
 
 
+class DeviceDeletionOpticalHistoryConflictError(DeviceDeletionConflictError):
+    code = "DEVICE_DELETE_OPTICAL_HISTORY_AT_RISK"
+
+    def __init__(self, device_uuids: Iterable[str]) -> None:
+        super().__init__(
+            "发现现存设备光模块历史，已阻止删除。需保留这些记录时，请停用设备或先验证可恢复的无损归档。",
+            device_uuids=device_uuids,
+        )
+
+
 class DeviceMaintenanceConflictError(ValueError):
     code = "DEVICE_MAINTENANCE_CONFLICT"
 
@@ -710,7 +720,9 @@ class DeviceRepository:
             ),
         )
 
-    def deletion_preview(self, device_uuids: list[str]) -> dict[str, object]:
+    def deletion_preview(
+        self, device_uuids: list[str], *, require_optical_history_retention: bool = False,
+    ) -> dict[str, object]:
         keys = self._normalize_deletion_targets(device_uuids)
         with closing(self.database.connect_readonly()) as conn:
             conn.execute("BEGIN")
@@ -721,6 +733,8 @@ class DeviceRepository:
                 raise DeviceDeletionTargetNotFoundError(
                     "待删除设备不存在或已被删除", device_uuids=missing
                 )
+            if require_optical_history_retention:
+                self._require_safe_optical_history_deletion(conn, keys)
             items = [self._deletion_preview_item(conn, rows[key]) for key in keys]
         return {"base_revision": revision, "items": items}
 
@@ -731,6 +745,7 @@ class DeviceRepository:
         expected_revision: str | None = None,
         deleted_by: str | None = None,
         site_id: str = "",
+        require_optical_history_retention: bool = False,
     ) -> dict[str, object]:
         keys = self._normalize_deletion_targets(device_uuids)
         if expected_revision is None or not str(deleted_by or "").strip():
@@ -745,6 +760,10 @@ class DeviceRepository:
         with closing(self.database.connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if require_optical_history_retention:
+                    # Current-table checks do not prove a restorable archive.
+                    # Re-check under the same writer lock as the legacy purge.
+                    self._require_safe_optical_history_deletion(conn, keys)
                 # Older site databases still have the legacy immutable-delete
                 # triggers; this explicit purge is the approved boundary that
                 # removes those device-owned audit rows in the same transaction.
@@ -850,6 +869,21 @@ class DeviceRepository:
         return conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
         ).fetchone() is not None
+
+    def _require_safe_optical_history_deletion(
+        self, conn: sqlite3.Connection, device_uuids: list[str],
+    ) -> None:
+        if not self._table_exists(conn, "device_optical_modules_history"):
+            return  # The legacy purge cannot remove a table which is absent.
+        affected = [
+            key for key in device_uuids
+            if conn.execute(
+                "SELECT 1 FROM device_optical_modules_history WHERE device_uuid=? LIMIT 1",
+                (key,),
+            ).fetchone() is not None
+        ]
+        if affected:
+            raise DeviceDeletionOpticalHistoryConflictError(affected)
 
     def _history_counts(
         self, conn: sqlite3.Connection, device_uuid: str

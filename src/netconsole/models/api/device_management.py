@@ -704,6 +704,11 @@ class DeviceGroupDeleteDTO(ApiModel):
 
 class DeviceDeletionTokenRequestDTO(ApiModel):
     device_uuids: list[str] = Field(min_length=1, max_length=500)
+    require_optical_history_retention: bool = Field(
+        default=False,
+        strict=True,
+        description="拒绝会清除设备光模块历史的删除；不保护其他专属数据，也不创建归档。",
+    )
 
 
 class DeviceDeleteHistoryCountsDTO(ApiModel):

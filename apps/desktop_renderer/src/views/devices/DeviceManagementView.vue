@@ -1198,12 +1198,19 @@ const deviceContextMenuItems = computed<NcDataTableContextMenuItem<DeviceListIte
     disabled: !desktopHost.value || !isFeatureEnabled('capability.devices.desktop_actions'),
   },
   {
+    key: 'delete-device-check-optics',
+    label: '检查光模块历史后删除',
+    action: ({ row }) => void deleteDeviceRows([row], true),
+    disabled: deleteSubmitting.value || !isFeatureEnabled('capability.devices.write'),
+    danger: true,
+    separatorBefore: true,
+  },
+  {
     key: 'delete-device',
     label: '永久删除设备',
     action: ({ row }) => deleteRow(row),
     disabled: deleteSubmitting.value || !isFeatureEnabled('capability.devices.write'),
     danger: true,
-    separatorBefore: true,
   },
 ])
 
@@ -1493,17 +1500,21 @@ function deletePreviewText(rows: DeviceListItem[], token: DeviceDeleteToken): st
   return `将永久删除 ${rows.length} 台设备：${names}${remainder}\n${deleteHistoryText(token)}`
 }
 
-async function deleteDeviceRows(rows: DeviceListItem[]): Promise<void> {
+async function deleteDeviceRows(rows: DeviceListItem[], requireOpticalHistoryRetention = false): Promise<void> {
   if (!rows.length || deleteSubmitting.value) return
   deleteSubmitting.value = true
   try {
     const deviceUuids = rows.map(row => row.device_uuid)
-    const token = await issueDeviceDeleteToken(deviceUuids)
+    const token = requireOpticalHistoryRetention
+      ? await issueDeviceDeleteToken(deviceUuids, true)
+      : await issueDeviceDeleteToken(deviceUuids)
     const accepted = await confirm({
       type: 'DESTRUCTIVE',
-      title: rows.length === 1 ? '永久删除设备' : `永久删除 ${rows.length} 台设备`,
+      title: requireOpticalHistoryRetention ? '检查光模块历史后删除设备' : rows.length === 1 ? '永久删除设备' : `永久删除 ${rows.length} 台设备`,
       message: deletePreviewText(rows, token),
-      detail: '设备主体、当前凭据、当前分组关系、运行状态、实时关联及设备专属历史将永久删除；其他设备和共享任务数据保留。',
+      detail: requireOpticalHistoryRetention
+        ? '如设备档案仍有光模块历史，服务端会阻止删除，不会自动归档。此检查不保护 AC/FIT-AP、配置、任务等其他专属历史；确认后的删除不可撤回。'
+        : '设备主体、当前凭据、当前分组关系、运行状态、实时关联及设备专属历史将永久删除；其他设备和共享任务数据保留。',
       notice: '此操作不可恢复；活动任务或删除确认期间关联数据发生变化时，服务端会阻止删除。',
       confirmText: '确认永久删除',
       requireAcknowledgement: true,
@@ -1512,7 +1523,9 @@ async function deleteDeviceRows(rows: DeviceListItem[]): Promise<void> {
     })
     if (!accepted) return
     cancelDeviceListRequests()
-    const response = await deleteDevices(deviceUuids, token.confirmation_token)
+    const response = requireOpticalHistoryRetention
+      ? await deleteDevices(deviceUuids, token.confirmation_token, true)
+      : await deleteDevices(deviceUuids, token.confirmation_token)
     deleteResults.value = deviceDeleteResultRows(rows, response)
     deleteResultsVisible.value = rows.length > 1 || deleteResults.value.some(item => item.status === 'failed')
     notifyDeviceInventoryChanged({ siteId: activeSiteId.value, deletedDeviceUuids: response.device_uuids.length ? response.device_uuids : deviceUuids })
@@ -2392,7 +2405,8 @@ function deviceListErrorMessage(cause: unknown): string {
                     <el-dropdown-item :disabled="!isFeatureEnabled('module.console')" @click="openInternalConsole(row)">内置控制台</el-dropdown-item>
                     <el-dropdown-item :disabled="!row.capabilities.ssh || row.work_scope_status !== 'included' || !isFeatureEnabled('capability.file_management.remote')" @click="openDeviceFileManager(row.device_uuid)">文件管理</el-dropdown-item>
                     <el-dropdown-item :disabled="!desktopHost || !isFeatureEnabled('capability.devices.desktop_actions')" @click="requestTerminal(row.device_uuid)">外部终端</el-dropdown-item>
-                    <el-dropdown-item divided class="device-delete-menu-item" :disabled="deleteSubmitting || !isFeatureEnabled('capability.devices.write')" @click="deleteRow(row)">永久删除设备</el-dropdown-item>
+                    <el-dropdown-item divided class="device-delete-menu-item" :disabled="deleteSubmitting || !isFeatureEnabled('capability.devices.write')" @click="deleteDeviceRows([row], true)">检查光模块历史后删除</el-dropdown-item>
+                    <el-dropdown-item class="device-delete-menu-item" :disabled="deleteSubmitting || !isFeatureEnabled('capability.devices.write')" @click="deleteRow(row)">永久删除设备</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>

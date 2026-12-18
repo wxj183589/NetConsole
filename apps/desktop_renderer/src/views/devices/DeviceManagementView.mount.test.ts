@@ -121,6 +121,7 @@ import DeviceManagementView from './DeviceManagementView.vue'
 import { ApiRequestError } from '../../api/client'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
+import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
 import type { DeviceManagementQueryState } from '../../types/deviceManagement'
 import {
   resetUserSelectedExportForTests,
@@ -996,6 +997,7 @@ describe('DeviceManagementView mounted interactions', () => {
       '内置控制台',
       '文件管理',
       '外部终端',
+      '检查光模块历史后删除',
       '永久删除设备',
     ])
     expect(items.find((item) => item.key === 'edit')?.disabled).toBe(false)
@@ -1010,6 +1012,27 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(mocks.messages.success).toHaveBeenCalledWith('设备已永久删除')
 
     expect(items.some((item) => item.key.startsWith('copy-'))).toBe(false)
+  })
+
+  it('checks optical history explicitly without falling back to permanent deletion', async () => {
+    const wrapper = await renderView()
+    const table = wrapper.findComponent(NcDataTable) as unknown as VueWrapper
+    const { contextMenuItems: menu } = table.vm.$props as {
+      contextMenuItems: readonly NcDataTableContextMenuItem<typeof listItem>[]
+    }
+    const guarded = menu.find((item) => item.key === 'delete-device-check-optics')!
+    const ctx = { row: listItem, rowIndex: 0, columnKey: 'actions', cellValue: undefined }
+    mocks.issueDeviceDeleteToken.mockRejectedValueOnce(new ApiRequestError(
+      '发现现存设备光模块历史，已阻止删除', 409, 'DEVICE_DELETE_OPTICAL_HISTORY_AT_RISK',
+    ))
+    await guarded.action?.(ctx)
+    await flushPromises()
+    expect(mocks.issueDeviceDeleteToken).toHaveBeenCalledExactlyOnceWith(['device-1'], true)
+    expect(mocks.deleteDevices).not.toHaveBeenCalled()
+    expect(mocks.messages.error).toHaveBeenCalledWith('发现现存设备光模块历史，已阻止删除')
+    await guarded.action?.(ctx)
+    await flushPromises()
+    expect(mocks.deleteDevices).toHaveBeenCalledExactlyOnceWith(['device-1'], 'delete-token-000000000000', true)
   })
 
   it('deletes a multi-selection and presents per-device results', async () => {
