@@ -238,17 +238,16 @@ TRACKSIDE_AP_BUSINESS_COLUMNS = TRACKSIDE_AP_BUSINESS_VISIBLE_COLUMNS
 TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS = (
     ("ac.station", "site"),
     ("ac.indoor_switch", "device_name"),
+    ("trackside.switch_vendor", "switch_vendor"),
     ("details.interface_name", "interface_name"),
     ("details.link", "link_status"),
-    ("ac.indoor_switch_rx_power", "switch_rx_power"),
-    ("trackside.switch_optical_status", "switch_device_optical_status"),
     ("ac.ap_mac", "ap_mac"),
     ("ac.ap_name", "ap_name"),
+    ("ac.indoor_switch_rx_power", "switch_rx_power"),
+    ("trackside.switch_optical_status", "switch_optical_status"),
     ("ac.ap_side_rx_power", "ap_rx_power"),
-    ("trackside.ap_device_optical_status", "ap_device_optical_status"),
-    ("trackside.ap_optical_status", "ap_business_optical_status"),
-    ("trackside.switch_collected_at", "switch_interface_updated_at"),
-    ("trackside.ap_collected_at", "ap_optical_collected_at"),
+    ("trackside.ap_optical_status", "ap_optical_status"),
+    ("trackside.business_updated_at", "updated_at"),
 )
 
 CURRENT_OPTICAL_ABNORMAL_COLUMNS = (

@@ -112,17 +112,16 @@ def test_trackside_export_columns_keep_fixed_business_order():
     assert [field for _key, field in TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS] == [
         "site",
         "device_name",
+        "switch_vendor",
         "interface_name",
         "link_status",
-        "switch_rx_power",
-        "switch_device_optical_status",
         "ap_mac",
         "ap_name",
+        "switch_rx_power",
+        "switch_optical_status",
         "ap_rx_power",
-        "ap_device_optical_status",
-        "ap_business_optical_status",
-        "switch_interface_updated_at",
-        "ap_optical_collected_at",
+        "ap_optical_status",
+        "updated_at",
     ]
 
 

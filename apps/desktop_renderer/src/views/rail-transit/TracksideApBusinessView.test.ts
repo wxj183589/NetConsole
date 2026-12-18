@@ -638,15 +638,11 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const mainRowKey = mainTable.props('rowKey') as (row: TracksideApBusinessRow) => string
     expect(mainRowKey(rows[0])).toContain(`${rows[0].device_name}|${rows[0].interface_name}`)
     const tableColumns = wrapper.getComponent(NcDataTableStub).props('columns') as Array<Record<string, unknown>>
-    expect(tableColumns.find((column) => column.key === 'description')).toMatchObject({
-      width: 90,
-      maxWidth: 120,
-      align: 'center',
-      headerAlign: 'center',
-      stretch: 'none',
-      showOverflowTooltip: true,
-    })
-    expect(tableColumns.find((column) => column.key === 'port_type')).toMatchObject({ width: 100 })
+    expect(tableColumns.map((column) => column.key)).toEqual([
+      'selection', 'site', 'device_name', 'switch_vendor', 'interface_name', 'link_status',
+      'ap_mac', 'ap_name', 'switch_rx_power', 'switch_optical_status', 'ap_rx_power',
+      'ap_optical_status', 'updated_at', 'actions',
+    ])
     expect(tableColumns.find((column) => column.key === 'ap_mac')).toMatchObject({ stretch: 'priority' })
     expect(wrapper.find('[data-table-id="trackside-ap-business-task-result"]').exists()).toBe(false)
     expect(wrapper.find('input[placeholder="站点"]').exists()).toBe(false)
