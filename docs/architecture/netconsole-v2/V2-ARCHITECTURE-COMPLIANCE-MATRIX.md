@@ -24,7 +24,7 @@
 |F|目标 FIT-AP 历史既有 HTTP → `services/ac/query_service.py`；`0b139400`，`tests/test_v2d_fit_ap_history_recovered.py`。另见 [C09](C09-fit-ap-direct-capture.md) 直连原文及 [年龄候选](E-trackside-request-age-restored.md)。|单 AP / 已注入的获取路径；不能代表全线光衰、车辆段、Excel/WPS。|
 |H|Ground 现有历史路由 → 单条已投影 Syslog → [回放页](D06-ground-pinned-syslog-history-ui.md)；[终态回读](D07-ground-terminal-readout.md)。`03487c11`、`26b404b3`、`70cbf11e`、`1a7c3619`。|绑定已知 TEST 局点、代次或终态，非完整跨源工作台。|
 |X|[迁移预览](B09-migration-preview.md)、[基础资料交换](B10-foundation-preview.md)、[本地封段传输](C14-native-sealed-transfer.md) 与 [冻结 Bundle 兼容](C14-frozen-bundle-compatibility.md)。|原生归档、旧格式和主从全产品交换分别判定。|
-|E|[E02](E02-ground-archive-http.md) 真实 ASGI 路由 → GroundArchiveHistoryV2Service → 只读合成 SQLite → 完整 HTTP 正文；`84d72c16` 记录基线，候选 `b272f800` 未设默认。|24h/72h 未命中 P50 局部下降约 38%/55%；尾延迟、RSS 并非一致改善；[E05](E05-switch-optical-window.md) 仅确认交换机接口光衰计数指令约减 69%，候选未改默认，不能外推全接口或 AP 侧。 [E06](E06-syslog-ingest-profile.md) C06 隔离持久化实测主要时间落在真实 fsync；未削弱持久性或宣称现场吞吐。 [E07](E07-sealed-export-cost.md) 原始响应单遍校验与独立整包复验已验证；仅隔离 TEST 导出，不改变生产默认。 [E08](E08-trackside-snapshot-retention.md) 同范围旧修订 8→1，重复 SELECT 未增加；未证实进程 RSS 或端到端时延改善。 [E09](E09-trackside-mac-retention.md) 合并规范 MAC 键在同一捕获时间下减少重复查询，但改变接口可见的快照年龄；不启用，真正不同的 MAC 键开销不变。 [E10](E10-heartbeat-page-loss-detail.md) Heartbeat 只为返回页中的车辆读取丢包详情，全局统计不变，同库 9 个完整 HTTP 响应一致。 [E11](E11-online-mr-task-reader.md) 任务只读句柄与 schema 枚举 720→1，完整 HTTP 一致但 Windows 句柄/替换及路径身份风险未解决，仅独立候选。 [E12](E12-ground-ping-projection-dedup.md) 收敛现有 Ping 三入口的重复投影和错误映射，21 个完整 HTTP 响应一致，生产净减 41 行；整体未减半。 [E13](E13-mesh-link-narrow-page.md) 普通历史宽窗窄页后再取原字段，25 个完整 HTTP 响应一致；选页指令约减少 72%（非现场时延）。 [E14](E14-ground-archive-point-projection.md) 72h 样本先按原规则选点再完整构造，17,288→170 个 Ping 点字典，23 个完整 HTTP 结果相同；无 RSS 或现场尾时延结论。 [E15](E15-ground-archive-byte-primitives.md) 移除重复摘要原语，24 个归档 HTTP 指纹一致，生产净减 45 行；不削弱锁、同 FD 及独立核验。 |
+|E|[E02](E02-ground-archive-http.md) 真实 ASGI 路由 → GroundArchiveHistoryV2Service → 只读合成 SQLite → 完整 HTTP 正文；`84d72c16` 记录基线，候选 `b272f800` 未设默认。|24h/72h 未命中 P50 局部下降约 38%/55%；尾延迟、RSS 并非一致改善；[E05](E05-switch-optical-window.md) 仅确认交换机接口光衰计数指令约减 69%，候选未改默认，不能外推全接口或 AP 侧。 [E06](E06-syslog-ingest-profile.md) C06 隔离持久化实测主要时间落在真实 fsync；未削弱持久性或宣称现场吞吐。 [E07](E07-sealed-export-cost.md) 原始响应单遍校验与独立整包复验已验证；仅隔离 TEST 导出，不改变生产默认。 [E08](E08-trackside-snapshot-retention.md) 同范围旧修订 8→1，重复 SELECT 未增加；未证实进程 RSS 或端到端时延改善。 [E09](E09-trackside-mac-retention.md) 合并规范 MAC 键在同一捕获时间下减少重复查询，但改变接口可见的快照年龄；不启用，真正不同的 MAC 键开销不变。 [E10](E10-heartbeat-page-loss-detail.md) Heartbeat 只为返回页中的车辆读取丢包详情，全局统计不变，同库 9 个完整 HTTP 响应一致。 [E11](E11-online-mr-task-reader.md) 任务只读句柄与 schema 枚举 720→1，完整 HTTP 一致但 Windows 句柄/替换及路径身份风险未解决，仅独立候选。 [E12](E12-ground-ping-projection-dedup.md) 收敛现有 Ping 三入口的重复投影和错误映射，21 个完整 HTTP 响应一致，生产净减 41 行；整体未减半。 [E13](E13-mesh-link-narrow-page.md) 普通历史宽窗窄页后再取原字段，25 个完整 HTTP 响应一致；选页指令约减少 72%（非现场时延）。 [E14](E14-ground-archive-point-projection.md) 72h 样本先按原规则选点再完整构造，17,288→170 个 Ping 点字典，23 个完整 HTTP 结果相同；无 RSS 或现场尾时延结论。 [E15](E15-ground-archive-byte-primitives.md) 移除重复摘要原语，24 个归档 HTTP 指纹一致，生产净减 45 行；不削弱锁、同 FD 及独立核验。[E16](E16-trackside-optical-first-write.md) 同事务取两侧光衰的重复 SELECT 32→16，锁/超时合同未变、无新增生产索引。 |
 |C15|[34 项迁移台账](C15-module-migration.md)，每行列旧组件/API/服务、迁移决策、原验收准则及明确新链（如有）；D 切片摘要 `39c884a0`。|无新链时只指明待核入口，不将旧代码存在算为迁移。|
 
 
@@ -98,7 +98,7 @@
 | 原编号 | 原场景 | 证据索引 | 状态 | 下一次实验 / 外部验收 |
 |---|---|---|---|---|
 | T01 | 全线交换机与 FIT-AP 并发采集 | C,F | UNVERIFIED | 模拟分源不等于全线交换机/FIT-AP 并发，记录连接上限及结束释放 |
-| T02 | 首次光衰更新及后续重复更新 | F | UNVERIFIED | 首次/重复光衰的锁、两类时间及结果比对 |
+| T02 | 首次光衰更新及后续重复更新 | F,E | PARTIAL | [D19](D19-trackside-dom-sample-time.md) 区分两侧采样证据；[E16](E16-trackside-optical-first-write.md) 合成设备的实际任务首轮/重复落盘对账并复现外部写锁等待/拒绝，未证现场首次卡顿根因。 |
 | T03 | 无人值守与历史回放同时运行 | C,H | UNVERIFIED | 同机并发采集/回放时原文与任务延迟 |
 | T04 | 主备 IP 独立数据对账 | B,C | PARTIAL | 9 号线既有证据及 F15 合成原生 Heartbeat 的已登记主备与 0/NULL 验证是局部证据，不代替完整多源与现场对账。 |
 | T05 | MR 原始日志百万级流式解析 | C15 | UNVERIFIED | MR 真格式百万级输入、峰值 RSS 与行级核验 |
@@ -152,7 +152,7 @@
 | M13 | Syslog | REFACTOR / P0 | 隔离接入 | H/L：D04、D06 单 Syslog 和 D09 封段证明；[D22](D22-syslog-projection-backpressure.md) 投影写堵时保护已收 Raw，[D22c](D22c-syslog-recovery-integrity.md) 副本坏行不越游标，压缩复验不切换文件；整体容量/低配待证。 |
 | M14 | 历史归档/回放 | REFACTOR / P0 | 局部接入 | H/E：D11 按地址与 D12 丢包邻近时间证据已接旧页，不新增缓存；[D22c](D22c-syslog-recovery-integrity.md) Syslog 可按 Raw 补回待恢复项，非完整跨源回放。 |
 | M15 | 车载 MR 在线/离线会话 | REFACTOR / P0 | 局部接入 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
-| M16 | MR 原始 MESH 日志 | REUSE / P0 | 隔离接入 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
+| M16 | MR 原始 MESH 日志 | REUSE / P0 | 隔离接入 | [F16](../../development/V2-F16-online-mr-repeat-handoff.md) 既有 Online MR worker 的 MESH / Channel Busy 解码片段按来源和主备独立封段、复验；未离线解析、非网络帧、未现场验。 |
 | M17 | 车辆主备映射与在线信息 | REUSE / P0 | 相邻证据 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M18 | 通信质量模型 | REFACTOR / P1 | D13 单会话 AP 精确范围；完整模型未切换 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M19 | 任务中心、队列与结果 | REFACTOR / P0 | 局部接入 | H/L：D05/D07 终态只读与受管作业；非全局任务中心 |
