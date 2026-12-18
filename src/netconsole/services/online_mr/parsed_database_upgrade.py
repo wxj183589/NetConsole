@@ -142,6 +142,31 @@ class OnlineMrParsedDatabaseUpgradeService:
             and str(state.get("raw_fingerprint") or "") == str(fingerprint or self.current_raw_fingerprint())
         )
 
+    def _published_matches_raw(self, fingerprint: str) -> bool:
+        """Read the last published parse, not the mutable upgrade-state sidecar."""
+        if fingerprint == "[]":
+            return False
+        uri = f"{self.database_path.resolve().as_uri()}?mode=ro"
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+                row = connection.execute(
+                    """
+                    SELECT session_id, parser_version, raw_fingerprint, status
+                    FROM online_parse_metadata
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+        except sqlite3.Error:
+            return False
+        return bool(
+            row
+            and str(row[0]) == self.session_dir.name
+            and str(row[1]) == PARSER_VERSION
+            and str(row[2]) == fingerprint
+            and str(row[3]).upper() == "OK"
+        )
+
     def rebuild(
         self,
         *,
@@ -153,7 +178,14 @@ class OnlineMrParsedDatabaseUpgradeService:
         fingerprint = self.current_raw_fingerprint()
         previous = inspect_parsed_database(self.database_path)
         missing = sorted(previous.missing_capabilities)
-        if previous.current and not force:
+        if previous.current and not force and (previous.schema_version or 0) > PARSER_SCHEMA_VERSION:
+            raise OnlineMrParsedDatabaseUpgradeError("已发布解析数据库使用更新的 Schema，未执行降级重建。")
+        if (
+            previous.current
+            and not force
+            and self._published_matches_raw(fingerprint)
+            and self.current_raw_fingerprint() == fingerprint
+        ):
             self._cleanup_candidate()
             self.write_state(
                 UPGRADE_CURRENT,
@@ -203,7 +235,10 @@ class OnlineMrParsedDatabaseUpgradeService:
                 summary = recovered
                 if progress is not None:
                     progress("恢复升级结果", 12, 12, "使用上次中断前已完成校验的解析库")
-            self._publish_candidate()
+            # Validation and candidate recovery can take time. Do not swap in a
+            # projection for an input revision that has already changed.
+            self._require_raw_unchanged(fingerprint)
+            self._publish_candidate(fingerprint)
             current = inspect_parsed_database(self.database_path)
             if not current.current:
                 raise OnlineMrParsedDatabaseUpgradeError("原子替换后的解析数据库未通过 capability 校验")
@@ -317,7 +352,11 @@ class OnlineMrParsedDatabaseUpgradeService:
         if not any(int(summary_values.get(key) or 0) > 0 for key in projection_keys):
             raise OnlineMrParsedDatabaseUpgradeError("临时解析数据库没有生成任何有效业务投影")
 
-    def _publish_candidate(self) -> None:
+    def _require_raw_unchanged(self, fingerprint: str) -> None:
+        if self.current_raw_fingerprint() != fingerprint:
+            raise OnlineMrParsedDatabaseUpgradeError("原始日志在解析期间发生变化，已保留原解析数据库。")
+
+    def _publish_candidate(self, fingerprint: str) -> None:
         if not self.candidate_path.is_file():
             raise OnlineMrParsedDatabaseUpgradeError("临时解析数据库不存在")
         self.parsed_dir.mkdir(parents=True, exist_ok=True)
@@ -331,9 +370,13 @@ class OnlineMrParsedDatabaseUpgradeService:
                 uri = f"{pending.resolve().as_uri()}?mode=ro&immutable=1"
                 with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
                     if str(connection.execute("PRAGMA quick_check").fetchone()[0]).casefold() != "ok":
-                        self._unlink_file(pending)
                         raise OnlineMrParsedDatabaseUpgradeError("旧解析数据库回滚副本校验失败")
+                # Copying/checking a large prior database can outlast validation.
+                self._require_raw_unchanged(fingerprint)
                 self._replace_with_retry(pending, self.rollback_path)
+            except Exception:
+                self._unlink_file(pending)
+                raise
             finally:
                 self._cleanup_sqlite_sidecars(pending)
             self._cleanup_sqlite_sidecars(self.database_path)
