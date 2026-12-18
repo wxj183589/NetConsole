@@ -57,6 +57,7 @@ from netconsole.services.netmiko_connection import (
     sanitize_sensitive_text,
 )
 from netconsole.services.site_manager import SiteManager
+from netconsole.services.switch_lldp_v2 import LLDP_CAPTURE_BYTES, SwitchLldpV2Port
 
 
 DEVICE_TASK_TYPE = "device_maintenance_collection"
@@ -681,7 +682,9 @@ def device_task_exclusion(
     return ""
 
 
-def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
+def run_device_maintenance_collection(
+    context: JobContext, *, lldp_v2_port: SwitchLldpV2Port | None = None,
+) -> dict[str, object]:
     site = SiteManager(context.paths).validate_site_name(str(context.params["site_name"]))
     kind = str(context.params["kind"])
     if kind not in DEVICE_TASK_LABELS:
@@ -694,10 +697,14 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
             raise ValueError("自定义采集命令未通过只读校验")
     elif kind not in {"config_generate", "config_deploy_preview", "config_deploy"}:
         commands = _COMMANDS.get(kind, ())
+    ids = list(dict.fromkeys(context.params["device_uuids"]))
+    if lldp_v2_port is not None:
+        if kind != "lldp":
+            raise PermissionError("isolated V2 LLDP port cannot run another task")
+        lldp_v2_port.guard(context.paths, site, ids)
     database = Database(context.paths.site_db_path(site))
     devices = DeviceRepository(database)
     facts = DeviceFactRepository(database)
-    ids = list(dict.fromkeys(context.params["device_uuids"]))
     concurrency = max(1, min(8, int(context.params.get("concurrency") or 4)))
 
     def collect(device_uuid: str) -> dict[str, object]:
@@ -743,7 +750,10 @@ def run_device_maintenance_collection(context: JobContext) -> dict[str, object]:
             task_commands = FIT_AP_TASK_COMMANDS[kind]
         started = monotonic()
         try:
-            result = _collect_device(context, site, kind, device, facts, task_commands)
+            result = _collect_device(
+                context, site, kind, device, facts, task_commands,
+                **({"lldp_v2_port": lldp_v2_port} if lldp_v2_port is not None else {}),
+            )
             return {**item, **result, "elapsed_ms": round((monotonic() - started) * 1000)}
         except BackgroundTaskCancelled:
             raise
@@ -853,6 +863,7 @@ def _recover_deployment(context: JobContext, site: str, device: Device, journal:
 def _collect_device(
     context: JobContext, site: str, kind: str, device: Device,
     facts: DeviceFactRepository, commands: tuple[str, ...],
+    *, lldp_v2_port: SwitchLldpV2Port | None = None,
 ) -> dict[str, object]:
     if kind == _CONFIG_RECOVERY:
         journal = _deployment_journal(context, site, device)
@@ -934,18 +945,30 @@ def _collect_device(
             "message": redact_web_task_text(sanitize_sensitive_text(output.error_message or "", device)),
         }
 
-    def execute(connection, target):
+    persist_lldp = None
+    if lldp_v2_port is not None:
+        lldp_v2_port.guard(context.paths, site, (str(device.device_uuid or ""),))
+        if kind != "lldp" or commands != _COMMANDS["lldp"]:
+            raise PermissionError("isolated LLDP requires the fixed product commands")
+        try:
+            persist_lldp = lldp_v2_port.bind(job_id=context.job_id, commands=commands)
+        except Exception:
+            raise RuntimeError("LLDP_V2_RECEIPT_FAILED: 原始响应存储未就绪") from None
+
+    def execute(connection, encoding):
         responses: list[tuple[str, str, int]] = []
         command_timeout = max(5, min(120, int(context.params.get("command_timeout") or 40)))
         for index, command in enumerate(commands):
             context.check_cancelled()
             started = monotonic()
             try:
-                response = safe_send_command_with_paging(
-                    connection, command, encoding=target.encoding,
+                outcome = safe_send_command_with_paging(
+                    connection, command, encoding=encoding,
                     command_timeout=command_timeout, idle_timeout=min(10, command_timeout / 2),
-                    max_pages=32, max_output_bytes=128_000, cancel_check=context.should_cancel,
-                ).output
+                    max_pages=32, max_output_bytes=LLDP_CAPTURE_BYTES, cancel_check=context.should_cancel,
+                    **({"retain_completed_on_cancel": True} if persist_lldp is not None else {}),
+                )
+                response = outcome.output
             except BackgroundTaskCancelled:
                 raise
             except Exception as exc:
@@ -953,13 +976,33 @@ def _collect_device(
                 if not responses:
                     raise
                 return responses, index, redact_web_task_text(sanitize_sensitive_text(str(exc), device))[:512]
+            if persist_lldp is not None:
+                try:
+                    persist_lldp(command, outcome.raw_output)
+                except Exception:
+                    raise RuntimeError("LLDP_V2_RECEIPT_FAILED: 原始响应未确认落盘，不进入解析") from None
+                context.check_cancelled()
             responses.append((command, response.strip(), round((monotonic() - started) * 1000)))
         return responses, None, ""
 
-    responses, interrupted_at, interruption = run_netmiko_with_retry(
-        device, execute, paths=context.paths, site_id=site,
-        check_cancelled=context.check_cancelled,
-    )
+    if lldp_v2_port is None:
+        responses, interrupted_at, interruption = run_netmiko_with_retry(
+            device, lambda connection, target: execute(connection, target.encoding),
+            paths=context.paths, site_id=site, check_cancelled=context.check_cancelled,
+        )
+    else:
+        # The injected path never falls back to live Netmiko, SSH relays, or device credentials.
+        context.check_cancelled()
+        connection = lldp_v2_port.simulated_connection()
+        try:
+            if not callable(getattr(connection, "send_command_timing", None)):
+                raise TypeError("isolated LLDP requires a simulated paging channel")
+            responses, interrupted_at, interruption = execute(connection, lldp_v2_port.encoding)
+        finally:
+            try:
+                connection.disconnect()
+            except Exception:
+                pass
     context.check_cancelled()
     command_results = []
     usable = {}
