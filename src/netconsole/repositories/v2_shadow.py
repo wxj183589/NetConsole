@@ -23,9 +23,12 @@ from netconsole.core.v2_identity_contract import (
     ObservationEnvelope,
     ObservationKey,
     ReplayDisposition,
+    StreamKey,
     _hash,
+    _num,
     _token,
     _uuid,
+    immutable_metadata_digest,
 )
 
 
@@ -100,6 +103,15 @@ _FOUNDATION_TABLES = (
 )
 _META = "CREATE TABLE shadow_meta(site TEXT,domain TEXT,version INTEGER)"
 _WHERE = "source=? AND session=? AND generation=? AND seq=?"
+_LEGACY_HISTORY_VERSION = 2
+_LEGACY_STREAM_FILTER = "source=? AND session=? AND generation=?"
+_LEGACY_TABLES = (
+    "CREATE TABLE legacy_segment(source TEXT,session TEXT,generation TEXT,receipt TEXT NOT NULL,"
+    "complete INTEGER NOT NULL CHECK(complete IN (0,1)),PRIMARY KEY(source,session,generation)) WITHOUT ROWID",
+    f"CREATE TABLE legacy_locator({_KEY},byte_offset INTEGER NOT NULL CHECK(byte_offset>=0),provenance TEXT NOT NULL,"
+    f"PRIMARY KEY({_IDS}),FOREIGN KEY({_IDS}) REFERENCES observation({_IDS}),"
+    "FOREIGN KEY(source,session,generation) REFERENCES legacy_segment(source,session,generation)) WITHOUT ROWID",
+)
 
 
 def _key(key: ObservationKey) -> tuple:
@@ -121,19 +133,49 @@ def _insert(db, table, key_cols, row):
     return ReplayDisposition.IDENTICAL_REPLAY
 
 
+@dataclass(frozen=True, slots=True)
+class LegacyCatalogReceipt:
+    stream: StreamKey
+    decoded_sha256: str
+    decoded_length: int
+    record_count: int
+    prepared_sha256: str
+
+    def __post_init__(self):
+        if type(self.stream) is not StreamKey:
+            raise ValueError("explicit legacy stream required")
+        _hash(self.decoded_sha256)
+        _hash(self.prepared_sha256)
+        _num(self.decoded_length)
+        _num(self.record_count)
+
+    @property
+    def key(self):
+        return self.stream.source_id, self.stream.session_id, self.stream.generation_id
+
+    @property
+    def wire(self):
+        return json.dumps((
+            self.decoded_sha256, self.decoded_length, self.record_count, self.prepared_sha256,
+        ), separators=(",", ":"))
+
+
 @dataclass(frozen=True)
 class Shadow:
     root: Path
     site: str
     foundation: bool = False
+    legacy_history: bool = False
 
     def __post_init__(self):
-        if type(self.foundation) is not bool:
-            raise ValueError("explicit foundation schema flag must be boolean")
+        if type(self.foundation) is not bool or type(self.legacy_history) is not bool:
+            raise ValueError("explicit shadow schema flags must be boolean")
 
     def _schema(self, domain: Domain):
         if self.foundation and domain is Domain.STATIC:
             return _FOUNDATION_STATIC_VERSION, (*_SCHEMA[domain], *_FOUNDATION_TABLES)
+        if self.legacy_history and domain is Domain.HISTORY:
+            return _LEGACY_HISTORY_VERSION, (*_SCHEMA[domain], *_LEGACY_TABLES)
         return SCHEMA_VERSION, _SCHEMA[domain]
 
     def _root(self):
@@ -346,12 +388,116 @@ class Shadow:
     def locate(self, key: ObservationKey):
         if not isinstance(key, ObservationKey) or key.stream.site_id != self.site:
             raise ValueError("wrong site or type")
+        visible = (
+            " AND NOT EXISTS (SELECT 1 FROM legacy_segment s WHERE s.source=observation.source "
+            "AND s.session=observation.session AND s.generation=observation.generation AND s.complete=0)"
+            if self.legacy_history else ""
+        )
         with self._db(Domain.HISTORY) as db:
             return db.execute(
                 "SELECT digest,length,format,profile,role,metadata FROM observation WHERE "
-                + _WHERE,
+                + _WHERE + visible,
                 _key(key),
             ).fetchone()
+
+    def _legacy_scope(self, receipt: LegacyCatalogReceipt):
+        if not self.legacy_history or type(receipt) is not LegacyCatalogReceipt or receipt.stream.site_id != self.site:
+            raise ValueError("expected site-scoped legacy History TEST variant")
+
+    def _legacy_segment(self, db, receipt: LegacyCatalogReceipt):
+        segment = db.execute(
+            "SELECT receipt,complete FROM legacy_segment WHERE " + _LEGACY_STREAM_FILTER, receipt.key,
+        ).fetchone()
+        if segment is None or segment[0] != receipt.wire:
+            raise ValueError("missing or conflicting legacy ingress receipt")
+        return bool(segment[1])
+
+    def prepare_legacy_ingress(self, receipt: LegacyCatalogReceipt):
+        self._legacy_scope(receipt)
+        with self._db(Domain.HISTORY, write=True) as db:
+            old = db.execute(
+                "SELECT 1 FROM legacy_segment WHERE " + _LEGACY_STREAM_FILTER, receipt.key,
+            ).fetchone()
+            if old:
+                return self._legacy_segment(db, receipt)
+            if db.execute(
+                "SELECT 1 FROM observation WHERE " + _LEGACY_STREAM_FILTER + " LIMIT 1", receipt.key,
+            ).fetchone():
+                raise ValueError("legacy ingress namespace already contains uncataloged observation")
+            db.execute("INSERT INTO legacy_segment VALUES(?,?,?,?,0)", (*receipt.key, receipt.wire))
+            return False
+
+    def _legacy_locator_values(self, receipt, envelope, byte_offset, metadata):
+        observation = self._observation_row(envelope)
+        _num(byte_offset, 0)
+        if (
+            envelope.key.stream != receipt.stream or not 1 <= envelope.key.sequence <= receipt.record_count
+            or envelope.capture_format.value != "historical_json"
+            or byte_offset + envelope.raw.byte_length > receipt.decoded_length
+            or type(metadata) is not dict or metadata.get("legacy_ordinal") != envelope.key.sequence
+            or metadata.get("legacy_segment_decoded_sha256") != receipt.decoded_sha256
+            or metadata.get("legacy_segment_record_count") != receipt.record_count
+            or immutable_metadata_digest(metadata) != envelope.metadata_sha256
+        ):
+            raise ValueError("legacy observation or locator is outside prepared ingress scope")
+        wire = json.dumps(metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        if len(wire) > 65_536:
+            raise ValueError("legacy locator metadata exceeds limit")
+        return observation, (*observation[:4], byte_offset, wire)
+
+    def stage_legacy_records(self, receipt: LegacyCatalogReceipt, records):
+        """A failed chunk has no effects. Earlier identical chunks can be replayed."""
+        self._legacy_scope(receipt)
+        rows = [self._legacy_locator_values(receipt, *item) for item in islice(records, 257)]
+        if not 1 <= len(rows) <= 256:
+            raise ValueError("legacy History chunk requires 1..256 observations")
+        added = 0
+        with self._db(Domain.HISTORY, write=True) as db:
+            if self._legacy_segment(db, receipt):
+                raise ValueError("cannot append a chunk to a completed legacy segment")
+            columns = _IDS.split(",")
+            for observation, locator in rows:
+                observation_state = _insert(db, "observation", columns, observation)
+                locator_state = _insert(db, "legacy_locator", columns, locator)
+                if observation_state is not locator_state:
+                    raise ValueError("legacy observation and locator did not share a transaction")
+                added += observation_state is ReplayDisposition.NEW
+        return added
+
+    def complete_legacy_ingress(self, receipt: LegacyCatalogReceipt, records):
+        """Compare every scoped History tuple before marking its locators observable."""
+        self._legacy_scope(receipt)
+        with self._db(Domain.HISTORY, write=True) as db:
+            complete = self._legacy_segment(db, receipt)
+            actual = db.execute(
+                "SELECT o.source,o.session,o.generation,o.seq,o.digest,o.length,o.format,o.profile,o.role,o.metadata,"
+                " l.byte_offset,l.provenance FROM observation o LEFT JOIN legacy_locator l USING (source,session,generation,seq)"
+                " WHERE " + _LEGACY_STREAM_FILTER + " ORDER BY o.seq", receipt.key,
+            )
+            count = 0
+            for row, item in zip(actual, records, strict=True):
+                observation, locator = self._legacy_locator_values(receipt, *item)
+                count += 1
+                if row != (*observation, *locator[-2:]) or row[3] != count:
+                    raise ValueError("legacy History verification disagrees with prepared segment")
+            if count != receipt.record_count:
+                raise ValueError("legacy History readback does not match prepared record count")
+            if not complete:
+                db.execute("UPDATE legacy_segment SET complete=1 WHERE " + _LEGACY_STREAM_FILTER, receipt.key)
+
+    def locate_legacy(self, key: ObservationKey):
+        """Return verified offset and metadata only, never imply raw bytes reside in SQLite."""
+        if not self.legacy_history or type(key) is not ObservationKey or key.stream.site_id != self.site:
+            raise ValueError("wrong site or type")
+        with self._db(Domain.HISTORY) as db:
+            locator = db.execute(
+                "SELECT l.byte_offset,l.provenance FROM legacy_locator l"
+                " JOIN legacy_segment s USING (source,session,generation) WHERE "
+                + _WHERE + " AND s.complete=1", _key(key),
+            ).fetchone()
+            if locator is None:
+                return None
+            return locator[0], json.loads(locator[1])
 
     def fact(
         self,

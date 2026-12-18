@@ -44,6 +44,7 @@ from netconsole.core.v2_legacy_observation import (
 MAX_DECODED_BYTES = 64 * 1024 * 1024
 MAX_ROW_COUNT = 250_000
 _MAX_STAGED_BYTES = 128 * 1024 * 1024
+_MAX_METADATA_BYTES = 65_536
 _IO_CHUNK = 256 * 1024
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.(?:ndjson|jsonl)\Z")
 _HEADER = Struct("!QIII")
@@ -93,12 +94,50 @@ class PreparedSegment:
     _origin: LegacySegmentOrigin = field(repr=False)
     _spool: BinaryIO = field(repr=False)
 
+    def verify_for(self, binding: LegacySegmentBinding, expected: PreparedReceipt) -> None:
+        """Recheck an independently authorized ingress binding and entire private spool."""
+        if (
+            type(binding) is not LegacySegmentBinding or type(expected) is not PreparedReceipt
+            or self.receipt != expected or self._origin != binding.origin or expected.stream != binding.stream
+            or expected.decoded_sha256 != binding.origin.decoded_sha256
+            or expected.record_count != binding.origin.record_count
+            or not 1 <= expected.record_count <= MAX_ROW_COUNT
+            or not 1 <= expected.decoded_length <= MAX_DECODED_BYTES
+        ):
+            raise LegacySegmentIntegrityError("prepared receipt or adopted scope does not match expected ingress")
+        _hash(expected.staged_sha256)
+        spool = self._spool
+        spool.seek(0)
+        staged_hash = sha256(b"netconsole:v2:staged-legacy-segment:v1\0")
+        while chunk := spool.read(_IO_CHUNK):
+            if spool.tell() > _MAX_STAGED_BYTES:
+                raise LegacySegmentIntegrityError("prepared segment exceeds staging budget")
+            staged_hash.update(chunk)
+        if staged_hash.hexdigest() != expected.staged_sha256:
+            raise LegacySegmentIntegrityError("private prepared digest does not match receipt")
+        decoded_sha = sha256()
+        offset = 0
+        count = 0
+        for entry in self.rows():
+            count += 1
+            if entry.decoded_byte_offset != offset:
+                raise LegacySegmentIntegrityError("verified line offsets are not contiguous")
+            line = entry.observation.historical_row
+            decoded_sha.update(line)
+            offset += len(line)
+        if spool.read(1) or (offset, count, decoded_sha.hexdigest()) != (
+            expected.decoded_length, expected.record_count, expected.decoded_sha256,
+        ):
+            raise LegacySegmentIntegrityError("prepared rows do not match decoded source receipt")
+
     def rows(self) -> Iterator[PreparedLegacyRow]:
         """Read private prefetched output serially within the preparation context."""
         spool = self._spool
         spool.seek(0)
         for ordinal in range(1, self.receipt.record_count + 1):
             offset, metadata_len, raw_len, attachment_len = _HEADER.unpack(spool.read(_HEADER.size))
+            if not 0 < metadata_len <= _MAX_METADATA_BYTES or not 0 < raw_len <= 1024 * 1024 or attachment_len > 256 * 1024:
+                raise LegacySegmentIntegrityError("private staged record frame is not bounded")
             metadata = json.loads(spool.read(metadata_len))
             metadata_fields = metadata["fields"]
             line = spool.read(raw_len)
@@ -227,7 +266,9 @@ def _stage(
         ).encode("ascii")
         payload = row.attachment.content if row.attachment else b""
         header = _HEADER.pack(offset, len(wire), len(raw), len(payload))
-        if spool.tell() + len(header) + len(wire) + len(raw) + len(payload) > _MAX_STAGED_BYTES:
+        if len(wire) > _MAX_METADATA_BYTES or (
+            spool.tell() + len(header) + len(wire) + len(raw) + len(payload) > _MAX_STAGED_BYTES
+        ):
             raise LegacySegmentIntegrityError("prepared segment exceeds staging budget")
         for chunk in (header, wire, raw, payload):
             digest.update(chunk)

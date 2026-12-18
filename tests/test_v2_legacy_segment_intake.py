@@ -6,10 +6,11 @@ import sys
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
-from netconsole.core.v2_identity_contract import CaptureFormat, StreamKey, TargetRole
+from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
 from netconsole.core.v2_legacy_observation import (
     LegacyProfile,
     LegacySegmentBinding,
@@ -17,11 +18,13 @@ from netconsole.core.v2_legacy_observation import (
     RecordedClock,
     VerifiedLegacyRow,
 )
-from netconsole.services.v2_legacy_segment_intake import (
+from netconsole.repositories.v2_shadow import Domain, Shadow
+from netconsole.tools.v2_legacy_segment_intake import (
     MAX_DECODED_BYTES,
     LegacySegmentIntegrityError,
     prepare_legacy_segment,
 )
+from netconsole.tools.v2_legacy_shadow_bridge import catalog_prepared_segment
 
 if sys.platform == "linux":
     import fcntl
@@ -154,6 +157,15 @@ def test_prepared_tcp_attachment_has_independent_digest_and_exact_payload(isolat
         assert mapped.attachment.content == payload
         assert mapped.attachment.raw.sha256 == sha256(payload).hexdigest()
         assert mapped.envelope.capture_format is CaptureFormat.HISTORICAL_JSON
+        shadow = _shadow(isolated_intake)
+        catalog_prepared_segment(shadow, prepared, binding, expected=prepared.receipt)
+        key = mapped.envelope.key
+        offset, metadata = shadow.locate_legacy(key)
+        assert offset == 0
+        assert metadata["attachment_sha256"] == sha256(payload).hexdigest()
+        assert metadata["attachment_length"] == len(payload)
+        assert metadata["attachment_kind"] == "archived_syslog_tcp_application_payload"
+        assert shadow.locate(key)[:2] == (sha256(line).hexdigest(), len(line))
 
 
 @pytest.mark.parametrize("tail,count", [(b"{bad tail}", 2), (BACKUP, 1), (b"", 2), (b"\n", 2)])
@@ -204,3 +216,93 @@ def test_hot_or_nonprivate_input_and_excessive_pin_refused(isolated_intake: Path
         with _prepare(isolated_intake, binding, parser, expected_decoded_length=MAX_DECODED_BYTES + 1):
             pytest.fail("oversize control must not open source")
     assert parser.parsed == []
+
+
+def _shadow(isolated_intake: Path) -> Shadow:
+    run = isolated_intake.parent / f"shadow-{uuid4().hex}"
+    run.mkdir(mode=0o700)
+    shadow = Shadow(run / "v2-shadow", SITE, legacy_history=True)
+    shadow.create()
+    return shadow
+
+
+def test_shadow_no_visibility_after_interrupted_chunk_and_exact_replay_adds_zero(
+    isolated_intake: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binding = _source(isolated_intake)
+    shadow = _shadow(isolated_intake)
+    key1 = ObservationKey(binding.stream, 1)
+    key2 = ObservationKey(binding.stream, 2)
+    writer = Shadow.stage_legacy_records
+    calls = 0
+
+    def interrupted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("synthetic interruption before second chunk")
+        return writer(*args, **kwargs)
+
+    with _prepare(isolated_intake, binding, SyntheticParser()) as prepared:
+        with monkeypatch.context() as patch:
+            patch.setattr(Shadow, "stage_legacy_records", interrupted)
+            with pytest.raises(OSError, match="synthetic interruption"):
+                catalog_prepared_segment(shadow, prepared, binding, expected=prepared.receipt, chunk_size=1)
+        # The first transaction landed, but neither locator API exposes it yet.
+        with shadow._db(Domain.HISTORY) as db:
+            assert db.execute("SELECT COUNT(*) FROM legacy_locator").fetchone() == (1,)
+        assert shadow.locate(key1) is None
+        assert shadow.locate_legacy(key1) is None
+        resumed = catalog_prepared_segment(shadow, prepared, binding, expected=prepared.receipt, chunk_size=2)
+        assert (resumed.verified_rows, resumed.new_observations, resumed.replayed_observations) == (2, 1, 1)
+        assert not resumed.already_complete
+        assert shadow.locate_legacy(key2)[0] == len(PRIMARY)
+        assert shadow.locate_legacy(key2)[1]["legacy_segment"] == "historical/segment.jsonl.gz"
+        assert shadow.locate(key1)[4] == "PRIMARY"
+        assert shadow.locate(key2)[4] == "BACKUP"
+        replay = catalog_prepared_segment(shadow, prepared, binding, expected=prepared.receipt)
+        assert replay.new_observations == 0 and replay.already_complete
+    conflicting_profile = SyntheticParser()
+    conflicting_profile.sample_clock = RecordedClock("14:00", "UNKNOWN")
+    with _prepare(isolated_intake, binding, conflicting_profile) as conflicting:
+        with pytest.raises(ValueError, match="conflicting legacy ingress"):
+            catalog_prepared_segment(shadow, conflicting, binding, expected=conflicting.receipt)
+    assert shadow.locate_legacy(key2)[1]["sample_time_text"] is None
+
+
+def test_shadow_checks_entire_spool_before_any_history_write(isolated_intake: Path) -> None:
+    binding = _source(isolated_intake)
+    shadow = _shadow(isolated_intake)
+    with _prepare(isolated_intake, binding, SyntheticParser()) as prepared:
+        prepared._spool.seek(-1, os.SEEK_END)
+        prepared._spool.write(b"x")
+        with pytest.raises(LegacySegmentIntegrityError, match="private prepared digest"):
+            catalog_prepared_segment(shadow, prepared, binding, expected=prepared.receipt, chunk_size=1)
+    with shadow._db(Domain.HISTORY) as db:
+        assert db.execute("SELECT COUNT(*) FROM legacy_segment").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM observation").fetchone() == (0,)
+
+
+def test_shadow_completion_requires_full_readback_and_rejects_wrong_pin(
+    isolated_intake: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binding = _source(isolated_intake)
+    shadow = _shadow(isolated_intake)
+    key1 = ObservationKey(binding.stream, 1)
+    finalizer = Shadow.complete_legacy_ingress
+
+    def damage_before_completion(self, receipt, records):
+        with self._db(Domain.HISTORY, write=True) as db:
+            db.execute("UPDATE legacy_locator SET byte_offset=1 WHERE seq=1")
+        return finalizer(self, receipt, records)
+
+    with _prepare(isolated_intake, binding, SyntheticParser()) as prepared:
+        wrong_receipt = replace(prepared.receipt, decoded_length=prepared.receipt.decoded_length + 1)
+        with pytest.raises(LegacySegmentIntegrityError, match="does not match expected ingress"):
+            catalog_prepared_segment(shadow, prepared, binding, expected=wrong_receipt)
+        with monkeypatch.context() as patch:
+            patch.setattr(Shadow, "complete_legacy_ingress", damage_before_completion)
+            with pytest.raises(ValueError, match="History verification disagrees"):
+                catalog_prepared_segment(shadow, prepared, binding, expected=prepared.receipt, chunk_size=1)
+    assert shadow.locate(key1) is None
+    assert shadow.locate_legacy(key1) is None
