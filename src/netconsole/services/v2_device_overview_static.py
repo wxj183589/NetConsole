@@ -1,4 +1,4 @@
-"""Isolated V2 Static authority for one field of the existing device overview."""
+"""Isolated V2 Static authority for published display fields of the existing device overview."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from netconsole.core.site_identity import validate_site_name
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_identity_contract import DeviceKey, LocalDeviceBinding, _uuid
 from netconsole.models.device import Device
+from netconsole.models.device_detail import AttestedDisplayFields
 from netconsole.repositories.v2_shadow_foundation import FoundationExchange
 from netconsole.services.site_storage import (
     SiteRegistryRepository,
@@ -74,6 +75,7 @@ class DeviceOverviewStatic:
     directory: str
     authority: str
     incarnation: str
+    include_location: bool
 
     def require_active_scope(self) -> None:
         try:
@@ -120,7 +122,7 @@ class DeviceOverviewStatic:
                 "isolated device overview scope unavailable"
             ) from exc
 
-    def name_for(self, device: Device) -> str:
+    def display_for(self, device: Device) -> AttestedDisplayFields:
         try:
             binding = LocalDeviceBinding(
                 self.authority,
@@ -134,11 +136,16 @@ class DeviceOverviewStatic:
                 "device has no canonical enrolled identity"
             ) from exc
         try:
-            name = self.foundation.authoritative_name_for_binding(binding)
+            fields = self.foundation.attested_display_fields(
+                binding, include_location=self.include_location
+            )
         except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
             raise OverviewStaticUnavailable(
                 "V2 Static overview authority unavailable"
             ) from exc
+        if fields is None:
+            raise OverviewStaticConflict("unattested enrolled display fields")
+        name = fields.get("name")
         if (
             type(name) is not str
             or not 1 <= len(name) <= 120
@@ -148,14 +155,29 @@ class DeviceOverviewStatic:
             raise OverviewStaticConflict(
                 "bound V2 Static owner did not attest a valid name"
             )
-        return name
+        labels: AttestedDisplayFields = {"name": name}
+        if self.include_location:
+            # Repository requires explicit presence in both baseline and current.
+            location = fields["location"]
+            if location is not None and (
+                type(location) is not str
+                or not 1 <= len(location) <= 512
+                or location.strip() != location
+                or not location.isprintable()
+            ):
+                raise OverviewStaticConflict("invalid attested location")
+            labels["location"] = location
+        return labels
 
 
 def device_overview_static_from_environment(
     paths: PathResolver, reader: ProductRepositoryReader | None
 ):
     site, directory, authority, incarnation = (os.environ.get(key) for key in _ENV)
-    if site is directory is authority is incarnation is None:
+    scope = os.environ.get("NETCONSOLE_V2_STATIC_OVERVIEW_LOCATION")
+    if scope not in (None, "1"):
+        raise ValueError("invalid V2 Static overview location enrollment")
+    if site is directory is authority is incarnation is scope is None:
         return None
     if not (
         site
@@ -180,4 +202,5 @@ def device_overview_static_from_environment(
         directory,
         authority,
         incarnation,
+        scope == "1",
     )

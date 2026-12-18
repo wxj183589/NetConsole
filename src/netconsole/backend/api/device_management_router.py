@@ -584,7 +584,7 @@ def device_overview(request: Request, device_uuid: str) -> DeviceOverviewDTO:
     except OverviewStaticConflict as exc:
         raise HTTPException(
             status_code=409,
-            detail={"code": "DEVICE_OVERVIEW_STATIC_CONFLICT", "message": "V2 静态局点、设备映射或名称权威不匹配"},
+            detail={"code": "DEVICE_OVERVIEW_STATIC_CONFLICT", "message": "V2 静态局点、设备映射或展示字段权威不匹配"},
         ) from exc
     except OverviewStaticUnavailable as exc:
         raise HTTPException(

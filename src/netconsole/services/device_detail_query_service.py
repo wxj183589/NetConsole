@@ -43,6 +43,7 @@ from netconsole.models.api.device_detail import (
 )
 from netconsole.models.device import Device, normalize_device_vendor_key
 from netconsole.models.device_detail import (
+    AttestedDisplayFields,
     DeviceCapability,
     identify_device_platform,
 )
@@ -141,13 +142,14 @@ class DeviceDetailQueryService:
 
     def overview(
         self, device_uuid: str, *,
-        static_name: Callable[[Device], str] | None = None,
+        static_display: Callable[[Device], AttestedDisplayFields] | None = None,
         read_only_tasks: TaskRepository | None = None,
         read_only_config_count: Callable[[str], int] | None = None,
     ) -> DeviceOverviewDTO:
         device = self._device(device_uuid)
         # Preserve the legacy Device as the task-alias and facts authority.
-        name = static_name(device) if static_name else str(device.name or "")
+        labels = static_display(device) if static_display else None
+        name = labels["name"] if labels is not None else str(device.name or "")
         fact = self.gateway.get_fact(device_uuid)
         platform = identify_device_platform(
             vendor=device.vendor_key,
@@ -240,7 +242,10 @@ class DeviceDetailQueryService:
             work_scope_reason=_text(device.work_scope_reason),
             work_scope_updated_at=_text(device.work_scope_updated_at),
             station=_text(device.station),
-            location=_text(device.location),
+            location=(
+                labels["location"] if labels is not None and "location" in labels
+                else _text(device.location)
+            ),
             primary_address=_text(device.primary_address),
             backup_address=_text(device.backup_address),
             protocol=_text(device.protocol),
@@ -285,7 +290,7 @@ class DeviceDetailQueryService:
             ),
             snapshot=self._snapshot_source(fact),
             engineering_context=self._engineering_context(
-                device_uuid, site_id=self.gateway.current_site_id() if static_name else None
+                device_uuid, site_id=self.gateway.current_site_id() if static_display else None
             ),
         )
 

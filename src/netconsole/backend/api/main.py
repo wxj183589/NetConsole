@@ -687,7 +687,7 @@ def create_app(
         def candidate_overview(device_uuid: str) -> DeviceOverviewDTO:
             v2_static_overview.require_active_scope()
             return pinned_query.overview(
-                device_uuid, static_name=v2_static_overview.name_for,
+                device_uuid, static_display=v2_static_overview.display_for,
                 read_only_tasks=pinned_tasks,
                 read_only_config_count=pinned_gateway.count_config_snapshots,
             )

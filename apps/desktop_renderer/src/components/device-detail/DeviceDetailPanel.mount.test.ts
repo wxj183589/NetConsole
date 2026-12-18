@@ -331,6 +331,20 @@ describe('Device detail recent-change states', () => {
 })
 
 describe('DeviceDetailPanel mounted interactions', () => {
+  it('shows the returned location as display text and clears it on an explicit null refresh', async () => {
+    mocks.getDeviceOverview.mockResolvedValueOnce({ ...overview, location: 'TEST 仓库 A 架' })
+    const wrapper = await renderPanel(false)
+    const cell = () => wrapper.get('[label="位置"]')
+    expect(cell().text()).toBe('TEST 仓库 A 架')
+    mocks.getDeviceOverview.mockResolvedValueOnce({ ...overview, location: null })
+    await wrapper.findAll('button').find(b => b.text() === '刷新概览')!.trigger('click')
+    await flushPromises()
+    expect(cell().text()).toBe('—')
+    expect(mocks.getDeviceOverview).toHaveBeenCalledTimes(2)
+    expect(mocks.refreshDeviceDetails).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('clears selected configuration snapshots when the page or device changes', async () => {
     const source = { available: true, source: 'snapshot', collected_at: '', reason: null }
     mocks.getDeviceDetailSection.mockImplementation(async (_id, _section, query) => ({

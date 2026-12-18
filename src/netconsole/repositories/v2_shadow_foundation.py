@@ -69,8 +69,10 @@ class FoundationExchange:
         with self.shadow._db(Domain.STATIC) as db:
             return _current(db, key)
 
-    def authoritative_name_for_binding(self, binding: LocalDeviceBinding) -> str | None:
-        """Read an enrolled name only when the same active issuer baseline attests it."""
+    def attested_display_fields(
+        self, binding: LocalDeviceBinding, *, include_location: bool
+    ) -> dict[str, Scalar] | None:
+        """Read exactly the requested display fields in one authority snapshot."""
         if type(binding) is not LocalDeviceBinding:
             raise ValueError("typed foundation binding required")
         self._key(binding.device)
@@ -88,8 +90,17 @@ class FoundationExchange:
                 return None
             current = _entity(binding.device, row[:3])
             published = _entity(binding.device, (row[0], row[3], row[4]))
-            name = dict(current.fields).get("name")
-            return name if type(name) is str and name == dict(published.fields).get("name") else None
+            local, baseline = dict(current.fields), dict(published.fields)
+            fields = ("name", "location") if include_location else ("name",)
+            for field in fields:
+                if field not in local or field not in baseline:
+                    return None
+                if (
+                    type(local[field]) is not type(baseline[field])
+                    or local[field] != baseline[field]
+                ):
+                    return None
+            return {field: local[field] for field in fields}
 
     def baseline(self, key: DeviceKey, issuer: str) -> FoundationEntity | None:
         self._key(key)

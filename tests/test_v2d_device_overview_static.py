@@ -61,6 +61,7 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", deny)
     for flag in (
         *PINS,
+        "NETCONSOLE_V2_STATIC_OVERVIEW_LOCATION",
         "NETCONSOLE_V2_REPOSITORY_ROOT",
         "NETCONSOLE_V2_SITE_UUID",
         "NETCONSOLE_V2_REPOSITORY_PROFILE",
@@ -94,6 +95,7 @@ def setup(tmp_path, monkeypatch):
             Device(
                 device_uuid=DEVICE,
                 name=name,
+                location="旧库设备机柜",
                 primary_address=addr,
                 device_vendor="H3C",
                 device_type="SW",
@@ -301,3 +303,70 @@ def test_startup_or_runtime_guard(setup, monkeypatch):
     opted = client()
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
     assert opted.get(URL).status_code == 503
+
+
+def test_opt_in_published_location_null_vs_missing_and_rollback(setup, monkeypatch):
+    client, enroll, bind, publish, manager, foundation, snapshot, _ = setup
+    bind()
+    publish({"name": BASE_NAME})
+    enroll()
+    baseline = client().get(URL)
+    assert baseline.json()["location"] == "旧库设备机柜"
+    monkeypatch.setenv("NETCONSOLE_V2_STATIC_OVERVIEW_LOCATION", "1")
+    opted = client()
+    before = snapshot()
+    assert opted.get(URL).status_code == 409  # missing is not a published NULL
+    assert snapshot() == before
+    publish({"name": BASE_NAME, "location": "机房 B 架"}, previous=1)
+    before = snapshot()
+    queries = []
+    connect = sqlite3.connect
+
+    def traced(path, *args, **kwargs):
+        conn = connect(path, *args, **kwargs)
+        if "v2-static.sqlite" in str(path):
+            assert "mode=ro" in str(path)
+            conn.set_trace_callback(queries.append)
+        return conn
+
+    with monkeypatch.context() as guard:
+        guard.setattr(sqlite3, "connect", traced)
+        response = opted.get(URL)
+    assert sum("JOIN foundation_current" in query for query in queries) == 1
+    assert response.status_code == 200
+    assert response.json() == baseline.json() | {"location": "机房 B 架"}
+    assert snapshot() == before
+    publish({"name": BASE_NAME, "location": None}, previous=2)
+    assert opted.get(URL).json() == baseline.json() | {"location": None}
+    key = DeviceKey(SITE, DEVICE)
+    foundation.patch_local(
+        key, local_authority=OTHER, expected=foundation.current(key),
+        fields=(("location", "只在本地"),),
+    )
+    assert opted.get(URL).status_code == 409
+    manager.set_current_site_reference("beta-dir", site_id="beta")
+    assert opted.get(URL).status_code == 409
+    manager.set_current_site_reference(SITE_DIR, site_id=SITE_KEY)
+    monkeypatch.delenv("NETCONSOLE_V2_STATIC_OVERVIEW_LOCATION")
+    assert client().get(URL).content == baseline.content
+
+
+@pytest.mark.parametrize("bad", [False, 0, "", "zone\nA", " padded ", "x" * 513])
+def test_location_bad_values_are_not_coerced(setup, monkeypatch, bad):
+    client, enroll, bind, publish, *_ = setup
+    enroll()
+    bind()
+    publish({"name": BASE_NAME, "location": bad})
+    monkeypatch.setenv("NETCONSOLE_V2_STATIC_OVERVIEW_LOCATION", "1")
+    assert client().get(URL).status_code == 409
+
+
+def test_location_pin_requires_existing_enrollment_and_rejects_bad_value(setup, monkeypatch):
+    client, enroll, *_ = setup
+    monkeypatch.setenv("NETCONSOLE_V2_STATIC_OVERVIEW_LOCATION", "1")
+    with pytest.raises(ValueError, match="all Static enrollment pins"):
+        client()
+    enroll()
+    monkeypatch.setenv("NETCONSOLE_V2_STATIC_OVERVIEW_LOCATION", "yes")
+    with pytest.raises(ValueError, match="invalid V2 Static"):
+        client()
