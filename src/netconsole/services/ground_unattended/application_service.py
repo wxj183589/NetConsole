@@ -1123,17 +1123,7 @@ class GroundUnattendedApplicationService:
         sent_count = success_count = lost_count = 0
         weighted_rtt = 0.0
         latest_sample_at = ""
-        loss_events_by_mr = (
-            self.repository.list_ping_loss_intervals_by_mr(
-                resolved_id, (mr.mr_uuid for mr in mrs), limit_per_mr=200,
-                started_after=str(state["data_cleared_at"]),
-            )
-            if resolved_id
-            else {}
-        )
         for mr in mrs:
-            if resolved_id:
-                mr.loss_events = loss_events_by_mr.get(mr.mr_uuid, [])
             for ip in mr.ip_states:
                 sent_count += int(ip.sent_count or 0)
                 success_count += int(ip.received_count or 0)
@@ -1144,7 +1134,7 @@ class GroundUnattendedApplicationService:
                     candidate = ip.last_probe_at or ip.last_success_at
                     if candidate > latest_sample_at:
                         latest_sample_at = candidate
-        profile_stage("statistics_and_loss_events")
+        profile_stage("statistics")
         has_samples = sent_count > 0 or success_count > 0 or lost_count > 0
         run_state = runtime.state if is_current else str((run or {}).get("state") or "").upper()
         if not inventory:
@@ -1210,6 +1200,17 @@ class GroundUnattendedApplicationService:
         trains = trains[(page - 1) * page_size:page * page_size]
         selected_ids = {row.train_id for row in trains}
         mrs = [row for row in mrs if row.train_id in selected_ids]
+        # Loss intervals are detail payloads, not input to the global
+        # statistics, search or ordering. Enrich only the MRs returned on
+        # this page, including both roles of a selected train.
+        if resolved_id and mrs:
+            loss_events_by_mr = self.repository.list_ping_loss_intervals_by_mr(
+                resolved_id, (mr.mr_uuid for mr in mrs), limit_per_mr=200,
+                started_after=str(state["data_cleared_at"]),
+            )
+            for mr in mrs:
+                mr.loss_events = loss_events_by_mr.get(mr.mr_uuid, [])
+        profile_stage("page_loss_events")
         from netconsole.services.rail_transit.engineering_context_query_service import EngineeringContextQueryService
         from netconsole.models.api.device_detail import DeviceEngineeringContextDTO
         engineering = EngineeringContextQueryService(self.paths)
