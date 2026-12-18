@@ -19,7 +19,6 @@ from netconsole.repositories.device_group_repository import (
 )
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services.ap_identity import ApIdentityMapService
-from netconsole.services.online_mr_collector import NetmikoShellConnection
 from netconsole.services.ap_identity.normalizers import normalize_mac, normalize_mac_key
 from netconsole.utils.natural_sort import train_natural_sort_key
 
@@ -1908,7 +1907,13 @@ class VehicleMrOnlineCollector:
         self.identity_query_service = identity_query_service
         self.mapping_lookup = mapping_lookup or {}
         self.connection_config = connection_config
-        self.connection_factory = connection_factory or (lambda config: NetmikoShellConnection(config))
+        if connection_factory is None:
+            # An offline parser import must not initialize the live collector's
+            # logger, which resolves the configured runtime DataRoot.
+            from netconsole.services.online_mr_collector import NetmikoShellConnection
+
+            connection_factory = NetmikoShellConnection
+        self.connection_factory = connection_factory
         self.parser = parser or H3CComwareV9VehicleMrMeshLinkParser()
         self.sleeper = sleeper or time.sleep
         self.cancelled = False

@@ -3,6 +3,8 @@
 import hashlib
 import os
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -113,3 +115,15 @@ def test_reject_linked_ancestor(source):
     source.root.symlink_to(original, target_is_directory=True)
     with pytest.raises(ValueError, match="Reparse"):
         audit(source.root, source.site)
+
+def test_cold_offline_cli_without_active_dataroot(source):
+    env = dict(os.environ)
+    env.pop("NETCONSOLE_DATA_ROOT", None)
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.dev.d2_real_data_readonly_audit",
+         "--data-root", str(source.root), "--site", source.site],
+        cwd=Path(__file__).resolve().parents[1], env=env,
+        capture_output=True, check=False, text=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert '"raw_failure_count": 0' in result.stdout
