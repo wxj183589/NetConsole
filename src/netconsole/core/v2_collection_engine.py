@@ -29,6 +29,13 @@ class CollectionMode(str, Enum):
     OFFLINE_REPLAY = "OFFLINE_REPLAY"
 
 
+class DispatchAdmission(str, Enum):
+    ACCEPTED = "ACCEPTED"
+    ALREADY_ACTIVE = "ALREADY_ACTIVE"
+    SATURATED = "SATURATED"
+    STOPPED = "STOPPED"
+
+
 class RetryableCaptureError(Exception):
     """Adapter failure with no completed response; may be attempted again."""
 
@@ -43,6 +50,7 @@ class CollectionIssue(str, Enum):
     PARSE_FAILED = "PARSE_FAILED"
     PROJECT_FAILED = "PROJECT_FAILED"
     INVALID_REPLAY = "INVALID_REPLAY"
+    ANALYSIS_DEFERRED = "ANALYSIS_DEFERRED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +111,9 @@ class CollectionProgress:
     replayed: int = 0
     last_issue: CollectionIssue | None = None
 
+    dispatched: int = 0
+    deferred: int = 0
+
     @property
     def unfinished_raw(self) -> int:
         return self.received - self.persisted
@@ -149,6 +160,7 @@ class CollectionEngine:
         replay: Iterable[VerifiedReplay] | None = None,
         parse: Callable[[Received], object] | None = None,
         project: Callable[[ObservationKey, object], None] | None = None,
+        dispatch: Callable[[Received, DurableReceipt], DispatchAdmission] | None = None,
     ) -> CollectionProgress:
         """Run an explicit mode using bounded adapter-supplied capabilities.
 
@@ -173,20 +185,24 @@ class CollectionEngine:
         elif not selectors or not callable(acquire) or not callable(persist) or replay is not None:
             raise ValueError("capture modes require an adapter and a durable sink")
         if mode is CollectionMode.COLLECT_ONLY:
-            if parse is not None or project is not None:
+            if parse is not None or project is not None or dispatch is not None:
                 raise ValueError("collect-only cannot invoke business parsing or projection")
+        elif dispatch is not None:
+            if not callable(dispatch) or parse is not None or project is not None:
+                raise ValueError("select either async dispatch or synchronous parse/project")
         elif not callable(parse) or not callable(project):
             raise ValueError("analysis modes require parser and idempotent projection")
         if not self._slots.acquire(blocking=False):
             return CollectionProgress(last_issue=CollectionIssue.BUSY)
         try:
             return self._run(mode, stream, stop, monotonic() + timeout_s, selectors,
-                             first_sequence, acquire, persist, replay, parse, project)
+                             first_sequence, acquire, persist, replay, parse, project, dispatch)
         finally:
             self._slots.release()
 
-    def _run(self, mode, stream, stop, deadline, selectors, first, acquire, persist, replay, parse, project):
+    def _run(self, mode, stream, stop, deadline, selectors, first, acquire, persist, replay, parse, project, dispatch):
         received = persisted = parsed = projected = failed = duplicates = 0
+        dispatched = deferred = 0
         issue = None
 
         def halted():
@@ -222,6 +238,7 @@ class CollectionEngine:
                     issue = CollectionIssue.INVALID_REPLAY
                     break
                 response = item.received
+                receipt = item.receipt
                 previous = response.key.sequence
                 persisted += 1
                 received += 1
@@ -267,7 +284,22 @@ class CollectionEngine:
                 continue
             if boundary := halted():
                 issue = boundary
+                if dispatch is not None:
+                    deferred += 1
                 break
+            if dispatch is not None:
+                try:
+                    admission = dispatch(response, receipt)
+                except Exception:
+                    admission = None
+                if admission is DispatchAdmission.ACCEPTED or admission is DispatchAdmission.ALREADY_ACTIVE:
+                    dispatched += 1
+                else:
+                    # Raw is already committed. Cold replay enumerates durable observations,
+                    # not just notifications accepted by this process.
+                    deferred += 1
+                    issue = CollectionIssue.ANALYSIS_DEFERRED
+                continue
             try:
                 result = parse(response)
             except Exception:
@@ -285,7 +317,7 @@ class CollectionEngine:
                 issue = CollectionIssue.PROJECT_FAILED
             else:
                 projected += 1
-        return CollectionProgress(received, persisted, parsed, projected, failed, duplicates, issue)
+        return CollectionProgress(received, persisted, parsed, projected, failed, duplicates, issue, dispatched, deferred)
 
     @staticmethod
     def _matches(response: Received, receipt: object) -> bool:
