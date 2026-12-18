@@ -44,6 +44,7 @@ from netconsole.services.ground_unattended.eligibility import (
     GroundUnattendedEligibilityClassifier,
     StationaryTracker,
 )
+from netconsole.services.ground_unattended.heartbeat_v2 import HeartbeatV2Output
 from netconsole.services.ground_unattended.heartbeat_supervisor import HeartbeatSupervisor
 from netconsole.services.ground_unattended.fleet_ping import (
     FleetPingTarget,
@@ -124,6 +125,7 @@ class GroundUnattendedSupervisor:
         tick_seconds: float = 1.0,
         ap_identity_query_service: ApIdentityMapService | None = None,
         task_service: Any | None = None,
+        heartbeat_v2_output: HeartbeatV2Output | None = None,
     ) -> None:
         self.paths = paths
         self.site_id = site_id
@@ -143,6 +145,7 @@ class GroundUnattendedSupervisor:
         self.heartbeat = HeartbeatSupervisor(
             paths, site_id=site_id, repository=repository, base_query=base_query,
             now_provider=self.now_provider, tick_seconds=self.tick_seconds,
+            **({"v2_output": heartbeat_v2_output} if heartbeat_v2_output is not None else {}),
         )
         self.fleet_ping = self.heartbeat.fleet_ping
         self.task_scheduler = GroundTaskScheduler()

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from netconsole.core.ping.fping_v5_models import FpingV5Sample
-from netconsole.core.ping.fping_v5_runner import run_fping_v5_json
+from netconsole.core.ping.fping_v5_runner import FpingOutputError, run_fping_v5_json
 from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
 )
@@ -27,6 +27,7 @@ from netconsole.services.ground_unattended.syslog_runtime import (
     RawStreamWriter,
 )
 from netconsole.services.ground_unattended.schedule import resolve_timezone
+from netconsole.services.ground_unattended.heartbeat_v2 import HeartbeatRoster, HeartbeatV2Output, capture_generation
 
 
 class _ProbeResults:
@@ -112,6 +113,7 @@ class FleetPingTarget:
     mileage: str = ""
     rssi: int | None = None
     same_ap_since: str = ""
+    address_role: str = "UNKNOWN"
 
 
 @dataclass
@@ -162,6 +164,7 @@ class _ShardWorker:
     stop_event: threading.Event
     started_event: threading.Event
     thread: threading.Thread
+    capture_roster: HeartbeatRoster = ()
 
 
 class _SegmentWriter:
@@ -291,10 +294,15 @@ class FleetPingSupervisor:
         runner: Callable[..., Iterator[FpingV5Sample]] = run_fping_v5_json,
         sample_callback: Callable[[FleetPingTarget, FpingV5Sample], dict[str, Any] | None] | None = None,
         durable_projection: bool = False,
+        v2_output: HeartbeatV2Output | None = None,
     ) -> None:
         self.repository = repository
         self.site_id = site_id
+        if v2_output is not None and runner is not run_fping_v5_json:
+            raise ValueError("V2 Heartbeat requires the native bytes-capable runner")
         self.runner = runner
+        self.v2_output = v2_output
+        self._capture_session = ""
         self.sample_callback = sample_callback
         self._durable_projection = durable_projection
         self._projection_rows: list[dict[str, Any]] = []
@@ -353,6 +361,8 @@ class FleetPingSupervisor:
         switch_after_seconds: int,
         warmup_seconds: int = 0,
     ) -> None:
+        if self.v2_output is not None:
+            self.v2_output.guard(self.site_id, active_dir, self.repository.db_path)
         if self._run_id and self._run_id != run_id:
             stop_result = self.stop()
             if not stop_result["success"]:
@@ -370,6 +380,8 @@ class FleetPingSupervisor:
             if self._run_id == run_id:
                 return
             self._run_id = run_id
+            if self.v2_output is not None:
+                self._capture_session = capture_generation()
             self._run_date = run_date
             self._stats = {}
             self._buckets = {}
@@ -721,14 +733,20 @@ class FleetPingSupervisor:
         with self._lock:
             return list(self._backend_warnings)
 
+    def _capture_roster(self, targets: tuple[str, ...]) -> HeartbeatRoster:
+        if self.v2_output is None:
+            return ()
+        return tuple((ip, self._targets[ip].mr_id, self._targets[ip].address_role) for ip in targets)
+
     def _reconcile_shards(self, addresses: tuple[str, ...]) -> None:
         with self._lock:
             planned = self._plan_shards(addresses)
             old = dict(self._workers)
+            rosters = {shard: self._capture_roster(targets) for shard, targets in planned.items()}
         # Stop changed generations before starting replacements. Retain live
         # workers on timeout so retries/close can still account for resources.
         for shard_id, worker in old.items():
-            if planned.get(shard_id) != worker.targets:
+            if planned.get(shard_id) != worker.targets or rosters.get(shard_id) != worker.capture_roster:
                 worker.stop_event.set()
                 worker.thread.join(timeout=8)
                 if worker.thread.is_alive():
@@ -740,6 +758,7 @@ class FleetPingSupervisor:
                 if (
                     current
                     and current.targets == shard_targets
+                    and current.capture_roster == rosters[shard_id]
                     and current.thread.is_alive()
                 ):
                     replacements[shard_id] = current
@@ -828,17 +847,19 @@ class FleetPingSupervisor:
         return planned
 
     def _start_worker(self, shard_id: str, targets: tuple[str, ...]) -> _ShardWorker:
-        generation = uuid.uuid4().hex[:8]
+        generation = capture_generation() if self.v2_output is not None else uuid.uuid4().hex[:8]
+        roster = self._capture_roster(targets)
         stop_event = threading.Event()
         started_event = threading.Event()
         thread = threading.Thread(
             target=self._worker_loop,
             args=(shard_id, generation, targets, stop_event, started_event),
+            kwargs={"capture_roster": roster} if self.v2_output is not None else {},
             name=f"fleet-ping-{shard_id}-{generation}",
             daemon=True,
         )
         worker = _ShardWorker(
-            shard_id, generation, targets, stop_event, started_event, thread
+            shard_id, generation, targets, stop_event, started_event, thread, roster
         )
         for address in targets:
             if address not in self._started_at:
@@ -858,6 +879,8 @@ class FleetPingSupervisor:
         targets: tuple[str, ...],
         stop_event: threading.Event,
         started_event: threading.Event,
+        *,
+        capture_roster: HeartbeatRoster = (),
     ) -> None:
         started_event.set()
         native = self.runner is run_fping_v5_json
@@ -866,10 +889,24 @@ class FleetPingSupervisor:
             for target in targets
         }
 
+        expected_targets = {ip: (mr, role) for ip, mr, role in capture_roster}
+
         def record(result: FpingV5Sample, gap: tuple[int, int] | None) -> None:
-            self._record_sample(result, shard_id, generation=generation, sequence_gap=gap)
+            self._record_sample(
+                result, shard_id, generation=generation, sequence_gap=gap,
+                **({"expected_address_identity": expected_targets[result.target]} if capture_roster else {}),
+            )
 
         try:
+            capture_kwargs = {}
+            if self.v2_output is not None:
+                if not native:
+                    raise ValueError("V2 Heartbeat requires the native bytes-capable runner")
+                self.v2_output.guard(self.site_id, self._output_dir, self.repository.db_path)
+                capture_kwargs["persist_output"] = self.v2_output.bind(
+                    site=self.site_id, session=self._capture_session, generation=generation,
+                    roster=capture_roster,
+                )
             try:
                 for sample in self.runner(
                     target="",
@@ -880,6 +917,7 @@ class FleetPingSupervisor:
                     count_json=None,
                     stop_event=stop_event,
                     **({"native_timestamps": True} if native else {}),
+                    **capture_kwargs,
                 ):
                     if stop_event.is_set():
                         break
@@ -894,7 +932,7 @@ class FleetPingSupervisor:
             if not stop_event.is_set():
                 raise RuntimeError("fping sample stream ended unexpectedly")
         except Exception as exc:
-            if stop_event.is_set():
+            if stop_event.is_set() and not isinstance(exc, FpingOutputError):
                 return
             with self._lock:
                 failures = self._shard_failures.get(shard_id, 0) + 1
@@ -921,10 +959,13 @@ class FleetPingSupervisor:
     def _record_sample(
         self, sample: FpingV5Sample, shard_id: str, *,
         generation: str = "", sequence_gap: tuple[int, int] | None = None,
+        expected_address_identity: tuple[str, str] | None = None,
     ) -> None:
         with self._lock:
             target = self._targets.get(sample.target)
             if target is None or not self._run_id or sample.ok is None:
+                return
+            if expected_address_identity is not None and (target.mr_id, target.address_role) != expected_address_identity:
                 return
             if len(self._projection_rows) >= 256:
                 self._flush_sample_projections_locked()
@@ -985,6 +1026,8 @@ class FleetPingSupervisor:
                 "warmup_ignored": warmup_ignored,
                 "target_activation_started_at": activation_started_at,
             }
+            if expected_address_identity is not None:
+                payload["address_role"] = target.address_role
             if generation:
                 payload["probe_generation"] = generation
             if target.ac_received_at and self._correlator is not None:

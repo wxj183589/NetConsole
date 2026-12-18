@@ -8,11 +8,13 @@ import uuid
 from collections.abc import Mapping
 from collections import deque
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
 from netconsole.models.api.ground_unattended import HeartbeatConfigDTO, HeartbeatRuntimeDTO
 from netconsole.services.ground_unattended.fleet_ping import FleetPingSupervisor, FleetPingTarget
+from netconsole.services.ground_unattended.heartbeat_v2 import HeartbeatV2Output
 from netconsole.services.ground_unattended.heartbeat_state import (
     HeartbeatIpObservation, HeartbeatStateEngine, HeartbeatTarget,
     HeartbeatTransition, TrainConnectivityAggregator,
@@ -68,7 +70,8 @@ def _valid_heartbeat_ip(value: object) -> bool:
 class HeartbeatSupervisor:
     """Site 心跳资源的唯一所有者，由 Backend lifespan 管理。"""
 
-    def __init__(self, paths, *, site_id, repository, base_query, now_provider=None, monotonic_provider=None, tick_seconds=1.0):
+    def __init__(self, paths, *, site_id, repository, base_query, now_provider=None, monotonic_provider=None, tick_seconds=1.0, v2_output: HeartbeatV2Output | None = None):
+        self.v2_output = v2_output
         self.paths = paths
         self.site_id = site_id
         self.repository = repository
@@ -102,11 +105,16 @@ class HeartbeatSupervisor:
         self._heartbeat_prepared_events: list[dict[str, Any]] | None = None
         self._heartbeat_projection_order = 0
         self._heartbeat_projection_recovered = False
+        if v2_output is not None:
+            if repository.site_id != site_id:
+                raise PermissionError("Heartbeat repository site mismatch")
+            v2_output.guard(site_id, paths.ground_unattended_root(site_id), repository.db_path)
         self.fleet_ping = FleetPingSupervisor(
             repository=repository,
             site_id=site_id,
             sample_callback=self._on_fleet_ping_sample,
             durable_projection=True,
+            **({"v2_output": v2_output} if v2_output is not None else {}),
         )
         self.inventory_sync = TrainInventorySyncService(
             paths, site_id=site_id, repository=repository, base_query=base_query,
@@ -319,6 +327,8 @@ class HeartbeatSupervisor:
                 target.mr_id, target.train_id, target.mr_position_code,
             ):
                 candidate = target
+            if self.v2_output is not None and candidate.address_role != target.address_role:
+                candidate = replace(candidate, address_role=target.address_role)
             targets.append(candidate)
         self.fleet_ping.update_targets(targets)
         # shortcut: summaries may lag by at most 2 seconds; stop and target
@@ -550,6 +560,7 @@ class HeartbeatSupervisor:
     def _heartbeat_fleet_targets(self, *, snapshot=None) -> dict[str, FleetPingTarget]:
         result: dict[str, FleetPingTarget] = {}
         conflicts: set[str] = set()
+        link_roles = self.v2_output is not None
         snapshot = snapshot or self.repository.inventory_snapshot()
         if snapshot.site_id != self.site_id:
             raise ValueError("HEARTBEAT_INVENTORY_SITE_MISMATCH")
@@ -571,14 +582,14 @@ class HeartbeatSupervisor:
                 primary = str(endpoint.get("management_ip") or "").strip()
                 backup = str(endpoint.get("backup_management_ip") or "").strip()
                 strategy = str(endpoint.get("backup_monitoring_strategy") or "MONITOR").strip().upper()
-                addresses = [primary]
+                addresses = [(primary, "PRIMARY")]
                 if _valid_heartbeat_ip(backup) and strategy == "MONITOR" and self._config.backup_policy == "MONITOR":
-                    addresses.append(backup)
-                for address in addresses:
+                    addresses.append((backup, "BACKUP"))
+                for address, address_role in addresses:
                     if not _valid_heartbeat_ip(address) or address in conflicts:
                         continue
                     if address in result:
-                        if result[address].mr_id != mr_id:
+                        if result[address].mr_id != mr_id or (link_roles and result[address].address_role != address_role):
                             conflicts.add(address)
                             result.pop(address)
                         continue
@@ -590,6 +601,7 @@ class HeartbeatSupervisor:
                         mr_position_code=role,
                         mr_name=str(endpoint.get("device_name") or ""),
                         device_id=endpoint.get("device_id"),
+                        address_role=address_role if link_roles else "UNKNOWN",
                     )
         return result
 

@@ -129,6 +129,15 @@ class FileReceiptSink:
             "format": item.capture.format.value, "role": item.capture.role.value, "raw": asdict(raw),
         }
 
+    def register_source_descriptor(self, fields: dict) -> None:
+        """Publish an immutable pre-parse descriptor before any process output."""
+        limit = 128 * 1024
+        payload = _wire({"stream": asdict(self.stream), "metadata": fields})
+        if len(payload) > limit:
+            raise ValueError("source descriptor exceeds TEST limit")
+        with self._validated():
+            _one(self.stream_root / "source.json", payload, limit)
+
     def commit(self, item: Received) -> DurableReceipt:
         if type(item) is not Received or len(item.capture.payload) > _MAX_RESPONSE:
             raise ValueError("invalid response or bytes exceed TEST limit")
