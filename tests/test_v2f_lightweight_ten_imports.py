@@ -1,11 +1,13 @@
 """F01 / T11: legacy product package compatibility, TEST data only."""
-import sqlite3
 from contextlib import closing
 from hashlib import file_digest
 from pathlib import Path
 from uuid import uuid4
 
+from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
+from netconsole.models.device import Device
+from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services.job_center.job_models import JobSpec
 from netconsole.services.job_center.job_runner import run_job
 from netconsole.services.site_storage import SiteApplicationService, SitePackageService
@@ -23,17 +25,19 @@ def _worker(paths, kind, **params):
 
 
 def _seed(paths, site, device):
-    with closing(sqlite3.connect(paths.site_db_path(site))) as db, db:
-        db.execute(
-            "INSERT INTO devices(device_uuid,name,primary_address,created_at,updated_at) "
-            "VALUES(?,?,?,'2026-01-02T03:04:05Z','2026-01-02T03:04:05Z')", device,
-        )
+    device_uuid, name, primary_address = device
+    DeviceRepository(Database(paths.site_db_path(site))).create(
+        Device(device_uuid=device_uuid, name=name, primary_address=primary_address)
+    )
 
 
 def _inventory(paths, site):
-    with closing(sqlite3.connect(paths.site_db_path(site).as_uri() + "?mode=ro", uri=True)) as db:
-        return db.execute("SELECT device_uuid,name,primary_address FROM devices ORDER BY device_uuid").fetchall()
-
+    with closing(Database(paths.site_db_path(site)).connect_readonly()) as db:
+        return [
+            tuple(row) for row in db.execute(
+                "SELECT device_uuid,name,primary_address FROM devices ORDER BY device_uuid"
+            )
+        ]
 
 def _sha(path):
     with path.open("rb") as f:
