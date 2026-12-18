@@ -24,7 +24,7 @@
 |F|目标 FIT-AP 历史既有 HTTP → `services/ac/query_service.py`；`0b139400`，`tests/test_v2d_fit_ap_history_recovered.py`。另见 [C09](C09-fit-ap-direct-capture.md) 直连原文及 [年龄候选](E-trackside-request-age-restored.md)。|单 AP / 已注入的获取路径；不能代表全线光衰、车辆段、Excel/WPS。|
 |H|Ground 现有历史路由 → 单条已投影 Syslog → [回放页](D06-ground-pinned-syslog-history-ui.md)；[终态回读](D07-ground-terminal-readout.md)。`03487c11`、`26b404b3`、`70cbf11e`、`1a7c3619`。|绑定已知 TEST 局点、代次或终态，非完整跨源工作台。|
 |X|[迁移预览](B09-migration-preview.md)、[基础资料交换](B10-foundation-preview.md)、[本地封段传输](C14-native-sealed-transfer.md) 与 [冻结 Bundle 兼容](C14-frozen-bundle-compatibility.md)。|原生归档、旧格式和主从全产品交换分别判定。|
-|E|[E02](E02-ground-archive-http.md) 真实 ASGI 路由 → GroundArchiveHistoryV2Service → 只读合成 SQLite → 完整 HTTP 正文；`84d72c16` 记录基线，候选 `b272f800` 未设默认。|24h/72h 未命中 P50 局部下降约 38%/55%；尾延迟、RSS 并非一致改善。|
+|E|[E02](E02-ground-archive-http.md) 真实 ASGI 路由 → GroundArchiveHistoryV2Service → 只读合成 SQLite → 完整 HTTP 正文；`84d72c16` 记录基线，候选 `b272f800` 未设默认。|24h/72h 未命中 P50 局部下降约 38%/55%；尾延迟、RSS 并非一致改善；[E05](E05-switch-optical-window.md) 仅确认交换机接口光衰计数指令约减 69%，候选未改默认，不能外推全接口或 AP 侧。|
 |C15|[34 项迁移台账](C15-module-migration.md)，每行列旧组件/API/服务、迁移决策、原验收准则及明确新链（如有）；D 切片摘要 `39c884a0`。|无新链时只指明待核入口，不将旧代码存在算为迁移。|
 
 
