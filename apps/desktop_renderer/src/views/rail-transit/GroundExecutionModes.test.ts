@@ -52,6 +52,23 @@ describe('existing Ground route mode selection', () => {
     expect(api.status).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+  it('shows a partial seal without claiming bundle export', async () => {
+    api.modes.mockResolvedValueOnce({ ...modes, modes: modes.modes.map(row => row.mode === 'COLLECT_ONLY'
+      ? { ...row, available: true, reason: '' } : row) })
+    api.start.mockResolvedValueOnce({
+      state: 'ERROR', message: '采集中止', mode: 'COLLECT_ONLY',
+      progress: { received: 1, persisted: 1, parsed: 0, projected: 0, failed: 0,
+        duplicate_raw_receipts: 0, last_issue: 'CANCELLED', raw_segment_state: 'SEALED_PARTIAL' },
+    })
+    const wrapper = mount(GroundExecutionModes, options)
+    await flushPromises()
+    await wrapper.get('select').setValue('COLLECT_ONLY')
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已封存确认数据，采集未完整完成')
+    expect(wrapper.text()).toContain('本次未生成导出包')
+    wrapper.unmount()
+  })
   it('invalidates old-site capability on site switch even when discovery fails', async () => {
     const wrapper = mount(GroundExecutionModes, options)
     await flushPromises()

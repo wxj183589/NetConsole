@@ -547,6 +547,7 @@ export interface GroundModeProgress {
   projected: number
   failed: number
   duplicate_raw_receipts: number
+  raw_segment_state?: 'SEALED' | 'SEALED_PARTIAL' | 'NOT_SEALED' | 'SEAL_FAILED' | null
   last_issue: string | null
 }
 

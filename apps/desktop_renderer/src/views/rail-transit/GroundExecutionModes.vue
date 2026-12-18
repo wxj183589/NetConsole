@@ -26,6 +26,12 @@ const trackedCapability = computed(() => {
 })
 const tracking = computed(() => Boolean(runKey.value && !terminal.has(run.value?.state || '')))
 const displayedProgress = computed(() => runKey.value ? run.value?.progress : result.value?.progress)
+const segmentLabels = {
+  SEALED: '封段完成',
+  SEALED_PARTIAL: '已封存确认数据，采集未完整完成',
+  NOT_SEALED: '未封段',
+  SEAL_FAILED: '封段失败，已确认原始数据保留',
+} as const
 const displayedMode = computed(() => runKey.value?.mode || result.value?.mode)
 const canStop = computed(() => tracking.value && trackedCapability.value?.can_stop
   && !runError.value && (run.value?.state === 'RUNNING' || run.value?.state === 'QUEUED'))
@@ -189,6 +195,10 @@ onBeforeUnmount(() => {
       <dt>已投影</dt><dd>{{ displayedProgress.projected }}</dd>
       <dt>失败</dt><dd>{{ displayedProgress.failed }}</dd>
       <template v-if="displayedMode !== 'OFFLINE_REPLAY'"><dt>重复原始回执</dt><dd>{{ displayedProgress.duplicate_raw_receipts }}</dd></template>
+      <template v-if="displayedProgress.raw_segment_state">
+        <dt>原始数据封段</dt><dd>{{ segmentLabels[displayedProgress.raw_segment_state] }}</dd>
+        <dt>导出</dt><dd>本次未生成导出包</dd>
+      </template>
       <template v-if="displayedProgress.last_issue"><dt>最近问题</dt><dd>{{ displayedProgress.last_issue }}</dd></template>
     </dl>
     <p v-if="error" role="alert">{{ error }}</p>

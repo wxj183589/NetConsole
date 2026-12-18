@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Event
 
 from netconsole.core.v2_collection_engine import (
@@ -15,6 +15,7 @@ from netconsole.core.v2_collection_engine import (
     DurableReceipt,
     ObservationKey,
     Received,
+    SegmentState,
     StreamKey,
     VerifiedReplay,
     check_pressure,
@@ -27,6 +28,7 @@ from netconsole.models.api.ground_unattended import (
 from netconsole.services.v2_collection_resource_probe import IsolatedResourceProbe
 from netconsole.services.v2_ground_run_registry import GroundRunRegistry
 from netconsole.services.v2_h3c_optical_replay import H3COpticalReplay
+from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 from netconsole.services.ground_unattended.application_service import GroundUnattendedError, GroundV2ModePorts
 
 
@@ -36,6 +38,7 @@ class CapturePorts:
     selectors: tuple[str, ...]
     read: Callable[[str, float, Event], Capture]
     confirm: Callable[[Received], DurableReceipt]
+    segment: FileReceiptSink | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,10 +137,24 @@ class GroundV2Wiring:
         if type(opts) is not CapturePorts:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 采集通道错误", status_code=409)
         self._require_scope(site, opts.stream)
-        return self.engine.execute(
+        if opts.segment is not None and (type(opts.segment) is not FileReceiptSink or opts.segment.stream != opts.stream):
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "原始数据封段与采集作用域不符", status_code=409)
+        outcome = self.engine.execute(
             CollectionMode.COLLECT_ONLY, stream=opts.stream, stop=stop, timeout_s=5,
-            selectors=opts.selectors, acquire=opts.read, persist=opts.confirm, pressure=self._pressure if self.resource_probe is not None else None,
+            selectors=opts.selectors, acquire=opts.read, persist=opts.confirm,
+            pressure=self._pressure if self.resource_probe is not None else None,
         )
+        if opts.segment is None:
+            return outcome
+        if not outcome.persisted or outcome.received != outcome.persisted:
+            return replace(outcome, raw_segment_state=SegmentState.NOT_SEALED)
+        try:
+            opts.segment.seal(first_sequence=1, confirmed_count=outcome.persisted)
+        except (OSError, RuntimeError, ValueError):
+            return replace(outcome, raw_segment_state=SegmentState.SEAL_FAILED,
+                           last_issue=CollectionIssue.SEAL_FAILED, failed=outcome.failed + 1)
+        complete = outcome.persisted == len(opts.selectors) and not outcome.failed and outcome.last_issue is None
+        return replace(outcome, raw_segment_state=SegmentState.SEALED if complete else SegmentState.SEALED_PARTIAL)
 
     def _replay(self, site: str) -> GroundActionResponseDTO:
         return self._start(site, CollectionMode.OFFLINE_REPLAY, lambda stop: self._play(site, stop))

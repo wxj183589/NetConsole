@@ -55,6 +55,14 @@ class CollectionIssue(str, Enum):
     RESOURCE_HOLD = "RESOURCE_HOLD"
     RESOURCE_STOP = "RESOURCE_STOP"
     RESOURCE_UNAVAILABLE = "RESOURCE_UNAVAILABLE"
+    SEAL_FAILED = "SEAL_FAILED"
+
+
+class SegmentState(str, Enum):
+    SEALED = "SEALED"
+    SEALED_PARTIAL = "SEALED_PARTIAL"
+    NOT_SEALED = "NOT_SEALED"
+    SEAL_FAILED = "SEAL_FAILED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +125,7 @@ class CollectionProgress:
 
     dispatched: int = 0
     deferred: int = 0
+    raw_segment_state: SegmentState | None = None
 
     @property
     def unfinished_raw(self) -> int:

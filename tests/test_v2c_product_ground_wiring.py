@@ -83,7 +83,7 @@ def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch):
         key = ObservationKey(stream, 1)
         wiring = GroundV2Wiring(
             DEFAULT_SITE, shadow.site, CollectionEngine(),
-            capture=lambda: CapturePorts(stream, ("fixture_probe",), receive, confirm),
+            capture=lambda: CapturePorts(stream, ("fixture_probe",), receive, confirm, segment=sink),
             replay=lambda: ReplayPorts(stream, lambda: (sink.replay(key),), parse, project),
         )
         app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=active), ground_v2_wiring=wiring)
@@ -107,6 +107,8 @@ def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch):
 
             collected = client.post(API + "/start", json={"mode": "COLLECT_ONLY", "expected_site_id": DEFAULT_SITE})
             assert collected.status_code == 202 and collected.json()["state"] == "COMPLETED", collected.text
+            assert collected.json()["progress"]["raw_segment_state"] == "SEALED"
+            assert sink.verify_seal().confirmed_count == 1
             assert calls == [("read", "fixture_probe")]
             assert sink.replay(key).received.capture.payload == fixture
             catalog = "/api/v2/sites/" + shadow.site + "/observations/" + "/".join(uid(n) for n in (2, 3, 4)) + "/1"
@@ -234,7 +236,7 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
 
         wiring = GroundV2Wiring(
             DEFAULT_SITE, shadow.site, CollectionEngine(),
-            capture=lambda: CapturePorts(stream, ("first", "second"), receive, receipt_store.commit),
+            capture=lambda: CapturePorts(stream, ("first", "second"), receive, receipt_store.commit, segment=receipt_store),
             runs=runs, resource_probe=probe,
             budget=ResourceBudget(disk_reserve_bytes=1, disk_soft_bytes=2),
         )
@@ -269,6 +271,8 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
             assert stopped.status_code == 200 and stopped.json()["state"] in ("STOP_REQUESTED", "CANCELLED")
             ended = result(client, run_id)
             assert ended["state"] == "CANCELLED" and ended["progress"]["persisted"] == 1
+            assert ended["progress"]["raw_segment_state"] == "SEALED_PARTIAL"
+            assert receipt_store.verify_seal().confirmed_count == 1
             assert receipt_store.replay(ObservationKey(stream, 1)).received.capture.payload.startswith(b"already received")
             write_failed.set()
             second = client.post(API + "/start", json=payload)
@@ -276,6 +280,7 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
             held = result(client, second.json()["run_id"])
             assert held["state"] == "FAILED" and held["progress"]["last_issue"] == "RESOURCE_STOP"
             assert held["progress"]["received"] == 0 and acquired == ["first"]
+            assert held["progress"]["raw_segment_state"] == "NOT_SEALED"
 
         reopened = GroundRunRegistry(run_root, active_data_root=active)
         try:

@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AwareDatetime, Field, field_validator, model_validator
 
-from netconsole.core.v2_collection_engine import CollectionIssue, CollectionMode, CollectionProgress
+from netconsole.core.v2_collection_engine import CollectionIssue, CollectionMode, CollectionProgress, SegmentState
 from netconsole.core.v2_collection_resources import Pressure, ResourceAction, ResourceSample
 from netconsole.models.api.common import ApiModel
 from netconsole.models.api.device_detail import DeviceEngineeringContextDTO
@@ -1303,12 +1303,14 @@ class GroundModeProgressDTO(ApiModel):
     failed: int = Field(ge=0, strict=True)
     duplicate_raw_receipts: int = Field(ge=0, strict=True)
     last_issue: CollectionIssue | None
+    raw_segment_state: SegmentState | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @classmethod
     def from_engine(cls, progress: CollectionProgress) -> GroundModeProgressDTO:
         return cls(received=progress.received, persisted=progress.persisted, parsed=progress.parsed,
                    projected=progress.projected, failed=progress.failed,
-                   duplicate_raw_receipts=progress.replayed, last_issue=progress.last_issue)
+                   duplicate_raw_receipts=progress.replayed, last_issue=progress.last_issue,
+                   raw_segment_state=progress.raw_segment_state)
 
 
 class GroundMeasuredModeResponseDTO(GroundActionResponseDTO):
@@ -1356,6 +1358,12 @@ def _validate_mode_progress(mode: CollectionMode, p: GroundModeProgressDTO) -> N
         raise ValueError("invalid engine stage counts")
     if mode is CollectionMode.COLLECT_ONLY and (p.parsed or p.projected):
         raise ValueError("collect-only cannot report business processing")
+    if p.raw_segment_state is not None and mode is not CollectionMode.COLLECT_ONLY:
+        raise ValueError("segment status is measured only on the enrolled finite capture mode")
+    if p.raw_segment_state in (SegmentState.SEALED, SegmentState.SEALED_PARTIAL) and (
+        p.persisted == 0 or p.received != p.persisted
+    ):
+        raise ValueError("a published segment must have confirmed raw")
     if mode is CollectionMode.OFFLINE_REPLAY and (p.received != p.persisted or p.duplicate_raw_receipts):
         raise ValueError("offline input counts refer to verified existing receipts")
 
