@@ -1,0 +1,35 @@
+{
+  "task": "D34 / M34 narrow archive evidence",
+  "base": "5e8f6dfd5c3f10ee6957adae4e1b470645aa83f9",
+  "code_checkpoint": "c13019df7e23262e1c9e61d69ad9bdcc8b49e68c",
+  "status": "ARCHIVED_LABEL_CONFLICT_VISIBLE_ENGINEERING_ASSOCIATION_UNCONFIRMED",
+  "route": "GET /api/ac-management/mesh-links/archive/links/{link_id}/vehicle-ap-context",
+  "legacy_http_statuses": [
+    200,
+    200,
+    409,
+    404
+  ],
+  "full_legacy_http_receipts_sha256": "6a2112caead66c781b3458714d4d528c9a28e0b996c7f0be5a0f204ae84fb01b",
+  "full_new_http_receipts_sha256": "8d8cdb69b0453eaa25c01bfd4a00680e979ce17f19cc1bb49e48637477629d14",
+  "recorded_label_comparison": "Same visible AC scope, AP entity, normalized physical MAC and identity revision. Archive labels only. Includes selected anchor even if the row is beyond the visible cap.",
+  "engineering_audit_observed_not_joined": "AP assignment before/after includes station_uid and section_uid, but writer only sets changed_at; archive does not tie observation to assignment revision or carry an authoritative offset-bearing observation clock.",
+  "cap": 100,
+  "source_bytes_unchanged": true,
+  "engineering_audit_unchanged": true,
+  "production_physical_lines_delta": 45,
+  "python_archive_passed": 10,
+  "renderer_passed": 3,
+  "vue_type_check": "PASS",
+  "ruff": "PASS",
+  "architecture_gates_passed": 12,
+  "native_model_effort_independently_visible": false,
+  "not_claimed": [
+    "as-of station or engineering section link",
+    "cross-source vehicle/AP/engineering quality matrix",
+    "inferred timezone or events",
+    "current inventory backfill",
+    "field or Windows acceptance"
+  ],
+  "python_adjacent_combined_passed": 49
+}
