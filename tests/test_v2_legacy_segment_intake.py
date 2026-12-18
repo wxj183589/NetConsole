@@ -19,6 +19,14 @@ from netconsole.core.v2_legacy_observation import (
     VerifiedLegacyRow,
 )
 from netconsole.repositories.v2_shadow import Domain, Shadow
+from netconsole.tools.v2_legacy_business_parity import (
+    FROZEN_REPLAY_COLUMNS,
+    FROZEN_SCHEMA_SHA256,
+    LegacyBusinessCoordinates,
+    LegacyBusinessMismatch,
+    LegacyBusinessReader,
+    compare_legacy_business_readback,
+)
 from netconsole.tools.v2_legacy_segment_intake import (
     MAX_DECODED_BYTES,
     LegacySegmentIntegrityError,
@@ -306,3 +314,120 @@ def test_shadow_completion_requires_full_readback_and_rejects_wrong_pin(
                 catalog_prepared_segment(shadow, prepared, binding, expected=prepared.receipt, chunk_size=1)
     assert shadow.locate(key1) is None
     assert shadow.locate_legacy(key1) is None
+
+
+def _business_rows(prepared, first_ordinal=91):
+    rows = []
+    for entry in prepared.rows():
+        mapped = entry.observation
+        meta = mapped.immutable_metadata
+        seq = mapped.envelope.key.sequence
+        wire = mapped.attachment
+        named = {
+            "source_rank": 1 if wire else 0, "archive_ordinal": first_ordinal + seq - 1,
+            "source_file": meta["legacy_segment"], "line_number": seq,
+            "evidence_type": "legacy_syslog_wire" if wire else "legacy_quick_ping_jsonl",
+            "archive_line": mapped.historical_row, "archive_line_sha256": mapped.envelope.raw.sha256,
+            "wire_payload": wire.content if wire else None, "wire_sha256": wire.raw.sha256 if wire else None,
+            "address_role": None if mapped.envelope.role is TargetRole.UNKNOWN else mapped.envelope.role.value,
+            "transport": meta["archived_transport"], "sample_time": meta["sample_time_text"],
+            "sample_time_timezone": meta["sample_time_zone_basis"],
+            "ok": None if wire else 1, "observed_rtt_ms": None if wire else 0.0,
+            "ping_status": None if wire else "OK",
+            "syslog_projection_status": "PARSE_ERROR" if wire else None,
+            "syslog_projection_error": "INVALID_UTF8" if wire else None,
+        }
+        rows.append(tuple(named.get(field) for field in FROZEN_REPLAY_COLUMNS))
+    return rows
+
+
+def _business_compare(prepared, binding, left, right, columns=FROZEN_REPLAY_COLUMNS):
+    return compare_legacy_business_readback(
+        prepared, binding, LegacyBusinessCoordinates(91), expected=prepared.receipt,
+        reference=LegacyBusinessReader(FROZEN_REPLAY_COLUMNS, left),
+        candidate=LegacyBusinessReader(columns, right),
+    )
+
+
+def test_frozen_business_contract_compares_every_field_and_rejects_shape_drift(isolated_intake: Path) -> None:
+    binding = _source(isolated_intake)
+    source = SyntheticParser()
+    source.sample_clock = RecordedClock("1.2e3", "UNKNOWN")
+    with _prepare(isolated_intake, binding, source) as prepared:
+        rows = _business_rows(prepared)
+        comparison = _business_compare(prepared, binding, rows, list(rows))
+        assert comparison.verified_rows == 2
+        assert comparison.compared_columns_per_row == 54
+        assert comparison.frozen_schema_sha256 == FROZEN_SCHEMA_SHA256
+        assert FROZEN_SCHEMA_SHA256 == "dce8b43425d17ec05753f4739e2d85c117b71a71367a4fcde068a1987b36c1c2"
+        assert comparison == _business_compare(prepared, binding, iter(rows), iter(list(rows)))
+        for i, field in enumerate(FROZEN_REPLAY_COLUMNS):
+            changed = list(rows[0])
+            original = changed[i]
+            if original is None:
+                changed[i] = ""
+            elif type(original) is int:
+                changed[i] = original + 1
+            elif type(original) is float:
+                changed[i] = original + 0.125
+            elif type(original) is bytes:
+                changed[i] = original + b"x"
+            else:
+                changed[i] = original + "x"
+            with pytest.raises(LegacyBusinessMismatch, match=field):
+                _business_compare(prepared, binding, rows, [tuple(changed), rows[1]])
+        with pytest.raises(LegacyBusinessMismatch, match="column order"):
+            _business_compare(prepared, binding, rows, list(rows), FROZEN_REPLAY_COLUMNS[::-1])
+        with pytest.raises(LegacyBusinessMismatch, match="row 2"):
+            _business_compare(prepared, binding, rows, rows[:1])
+        with pytest.raises(LegacyBusinessMismatch, match="trailing"):
+            _business_compare(prepared, binding, rows, rows + rows[:1])
+        with pytest.raises(LegacyBusinessMismatch, match="independent"):
+            _business_compare(prepared, binding, rows, rows)
+
+
+def test_frozen_business_types_sqlite_real_null_and_any_distinct(isolated_intake: Path) -> None:
+    binding = _source(isolated_intake)
+    with _prepare(isolated_intake, binding, SyntheticParser()) as prepared:
+        rows = _business_rows(prepared)
+        i_real = FROZEN_REPLAY_COLUMNS.index("observed_rtt_ms")
+        i_any = FROZEN_REPLAY_COLUMNS.index("device_id")
+        i_text = FROZEN_REPLAY_COLUMNS.index("device_uuid")
+        for i, old, new in [(i_real, 0.0, 0), (i_real, 0.0, -0.0), (i_any, 0, "0"), (i_text, None, "")]:
+            one = list(rows[0])
+            two = list(rows[0])
+            one[i], two[i] = old, new
+            with pytest.raises(LegacyBusinessMismatch, match=FROZEN_REPLAY_COLUMNS[i]):
+                _business_compare(prepared, binding, [tuple(one), rows[1]], [tuple(two), rows[1]])
+
+
+def test_frozen_syslog_business_readback_never_confuses_application_payload_and_source_jsonl(isolated_intake: Path) -> None:
+    payload, line = b"\xff\x00\r", b'{"raw_bytes_base64":"/wAN"}\r\n'
+    binding = _source(isolated_intake, line, 1)
+    binding = replace(binding, origin=replace(binding.origin, profile=LegacyProfile.SYSLOG_TCP))
+
+    class SyntheticTcpParser(SyntheticParser):
+        profile = LegacyProfile.SYSLOG_TCP
+
+        def __call__(self, origin, ordinal, raw):
+            return VerifiedLegacyRow(origin, ordinal, raw, TargetRole.UNKNOWN, transport="tcp", tcp_payload=payload)
+
+    with _prepare(isolated_intake, binding, SyntheticTcpParser()) as prepared:
+        rows = _business_rows(prepared)
+        assert _business_compare(prepared, binding, rows, list(rows)).verified_rows == 1
+        changed = list(rows[0])
+        changed[FROZEN_REPLAY_COLUMNS.index("wire_payload")] = line
+        with pytest.raises(LegacyBusinessMismatch, match="source evidence disagrees in wire_payload"):
+            _business_compare(prepared, binding, rows, [tuple(changed)])
+
+
+def test_frozen_quick_ping_syslog_contract_is_not_heartbeat_acceptance(isolated_intake: Path) -> None:
+    binding = _source(isolated_intake)
+    binding = replace(binding, origin=replace(binding.origin, profile=LegacyProfile.HEARTBEAT))
+
+    class SyntheticHeartbeatParser(SyntheticParser):
+        profile = LegacyProfile.HEARTBEAT
+
+    with _prepare(isolated_intake, binding, SyntheticHeartbeatParser()) as prepared:
+        with pytest.raises(ValueError, match="Quick Ping and Syslog"):
+            _business_compare(prepared, binding, [], [])
