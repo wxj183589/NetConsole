@@ -103,6 +103,10 @@ _FOUNDATION_TABLES = (
 )
 _META = "CREATE TABLE shadow_meta(site TEXT,domain TEXT,version INTEGER)"
 _WHERE = "source=? AND session=? AND generation=? AND seq=?"
+_BATCH_STAGES = ("received", "persisted", "parsed", "projected")
+_PARSER_FAILURE_REASONS = ("READ_FAILED", "LEDGER_FAILED", "PARSE_FAILED", "PROJECT_FAILED")
+_RECEIPT_COLUMNS = ("source", "session", "generation", "first_seq", "last_seq", "stage")
+
 _LEGACY_HISTORY_VERSION = 2
 _LEGACY_STREAM_FILTER = "source=? AND session=? AND generation=?"
 _LEGACY_TABLES = (
@@ -345,8 +349,8 @@ class Shadow:
         with self._db(Domain.TASKS) as db:
             return dict(db.execute(
                 "SELECT stage,digest FROM receipt WHERE source=? AND session=? AND generation=? "
-                "AND first_seq=? AND last_seq=?",
-                key,
+                "AND first_seq=? AND last_seq=? AND stage IN (?,?,?,?)",
+                (*key, *_BATCH_STAGES),
             ))
 
     def register_node(self, node: str, kind: str, parent: str | None):
@@ -633,7 +637,7 @@ class Shadow:
         """Existing coordinator evidence by stage; no operation on the underlying raw bytes."""
         if not isinstance(batch, BatchKey) or batch.stream.site_id != self.site:
             raise ValueError("wrong site or type")
-        if stage not in {"received", "persisted", "parsed", "projected"}:
+        if type(stage) is not str or stage not in _BATCH_STAGES:
             raise ValueError("unknown stage")
         key = (
             *_key(ObservationKey(batch.stream, batch.first_sequence))[:3],
@@ -642,11 +646,10 @@ class Shadow:
             stage,
         )
         with self._db(Domain.TASKS, write=digest is not None) as db:
-            cols = ("source", "session", "generation", "first_seq", "last_seq", "stage")
             if digest is None:
                 return db.execute(
                     "SELECT digest FROM receipt WHERE "
-                    + " AND ".join(c + "=?" for c in cols),
+                    + " AND ".join(c + "=?" for c in _RECEIPT_COLUMNS),
                     key,
                 ).fetchone()
             _hash(digest)
@@ -654,15 +657,60 @@ class Shadow:
             # competing partially overlapping manifest is never a new batch.
             overlap = db.execute(
                 "SELECT 1 FROM receipt WHERE source=? AND session=? AND generation=? "
-                "AND first_seq<=? AND last_seq>=? AND NOT(first_seq=? AND last_seq=?) LIMIT 1",
+                "AND first_seq<=? AND last_seq>=? AND NOT(first_seq=? AND last_seq=?) "
+                "AND stage IN (?,?,?,?) LIMIT 1",
                 (
                     *key[:3],
                     batch.last_sequence,
                     batch.first_sequence,
                     batch.first_sequence,
                     batch.last_sequence,
+                    *_BATCH_STAGES,
                 ),
             ).fetchone()
             if overlap:
                 raise ValueError("competing overlapping batch range")
-            return _insert(db, "receipt", cols, (*key, digest))
+            return _insert(db, "receipt", _RECEIPT_COLUMNS, (*key, digest))
+
+    def _parser_failure_key(self, key: ObservationKey, parser: str, version: str):
+        if type(key) is not ObservationKey or key.stream.site_id != self.site:
+            raise ValueError("wrong parser observation site or identity")
+        _token(parser)
+        _token(version)
+        prefix = f"parser_failure.v1|{parser}|{version}|"
+        return (*_key(key), key.sequence), tuple(prefix + reason for reason in _PARSER_FAILURE_REASONS)
+
+    @staticmethod
+    def _parser_failure_rows(db, key, stages):
+        return dict(db.execute(
+            "SELECT stage,digest FROM receipt WHERE source=? AND session=? AND generation=? "
+            "AND first_seq=? AND last_seq=? AND stage IN (?,?,?,?)",
+            (*key, *stages),
+        ))
+
+    def parser_failure_receipts(self, key: ObservationKey, *, parser: str, version: str) -> dict[str, str]:
+        """Historical failed stages only; neither an attempt counter nor a current job state."""
+        scoped_key, stages = self._parser_failure_key(key, parser, version)
+        with self._db(Domain.TASKS) as db:
+            rows = self._parser_failure_rows(db, scoped_key, stages)
+        return {reason: rows[stage] for reason, stage in zip(_PARSER_FAILURE_REASONS, stages, strict=True)
+                if stage in rows}
+
+    def record_parser_failure(
+        self, envelope: ObservationEnvelope, *, parser: str, version: str, reason: str, evidence_sha256: str
+    ) -> ReplayDisposition:
+        """Record one bounded reason per validated observation/parser/version; no raw or error text."""
+        if type(reason) is not str or reason not in _PARSER_FAILURE_REASONS:
+            raise ValueError("invalid parser failure classification")
+        _hash(evidence_sha256)
+        expected = self._observation_row(envelope)
+        key, stages = self._parser_failure_key(envelope.key, parser, version)
+        if self.locate(envelope.key) != expected[4:]:
+            raise ValueError("parser failure has no matching Catalog evidence")
+        stage = stages[_PARSER_FAILURE_REASONS.index(reason)]
+        # Catalog is immutable and read first; this bounds the write to one
+        # independent Tasks transaction, not a cross-database atomic promise.
+        with self._db(Domain.TASKS, write=True) as db:
+            if any(d != evidence_sha256 for d in self._parser_failure_rows(db, key, stages).values()):
+                raise ValueError("same parser attempt scope has different evidence")
+            return _insert(db, "receipt", _RECEIPT_COLUMNS, (*key, stage, evidence_sha256))

@@ -202,3 +202,39 @@ def test_chunk_wrong_site_has_no_partial_new_observations(shadow):
     with pytest.raises(ValueError, match="wrong site"):
         shadow.record_many([obs(14), other])
     assert shadow.locate(obs(14).key) is None
+
+
+def test_parser_failure_namespace_version_and_batch_isolation(shadow):
+    original = obs(2)
+    key = original.key
+    artifact_sha, different_sha = "b" * 64, "c" * 64
+    old = dict(parser="h3c.port", version="v1")
+
+    with pytest.raises(ValueError, match="Catalog"):
+        shadow.record_parser_failure(original, **old, reason="PARSE_FAILED", evidence_sha256=artifact_sha)
+
+    shadow.record(original)
+    with pytest.raises(ValueError, match="classification"):
+        shadow.record_parser_failure(original, **old, reason="arbitrary sensitive error", evidence_sha256=artifact_sha)
+    assert shadow.record_parser_failure(
+        original, **old, reason="PARSE_FAILED", evidence_sha256=artifact_sha
+    ) is ReplayDisposition.NEW
+    assert shadow.record_parser_failure(
+        original, **old, reason="PARSE_FAILED", evidence_sha256=artifact_sha
+    ) is ReplayDisposition.IDENTICAL_REPLAY
+    with pytest.raises(ValueError, match="different evidence"):
+        shadow.record_parser_failure(original, **old, reason="READ_FAILED", evidence_sha256=different_sha)
+    shadow.record_parser_failure(original, **old, reason="PROJECT_FAILED", evidence_sha256=artifact_sha)
+    shadow.record_parser_failure(
+        original, parser="h3c.port", version="v2", reason="READ_FAILED", evidence_sha256=different_sha
+    )
+    assert shadow.parser_failure_receipts(key, **old) == {"PARSE_FAILED": artifact_sha, "PROJECT_FAILED": artifact_sha}
+    assert shadow.parser_failure_receipts(key, parser="h3c.port", version="v2") == {"READ_FAILED": different_sha}
+    other_site = replace(key, stream=replace(key.stream, site_id=uid(89)))
+    with pytest.raises(ValueError, match="site"):
+        shadow.parser_failure_receipts(other_site, **old)
+    assert shadow.batch_receipts(BatchKey(key.stream, 2, 2)) == {}
+    assert shadow.receipt(BatchKey(key.stream, 1, 3), "persisted", artifact_sha) is ReplayDisposition.NEW
+    assert shadow.batch_receipts(BatchKey(key.stream, 1, 3)) == {"persisted": artifact_sha}
+    with pytest.raises(ValueError, match="overlapping"):
+        shadow.receipt(BatchKey(key.stream, 2, 4), "persisted", artifact_sha)

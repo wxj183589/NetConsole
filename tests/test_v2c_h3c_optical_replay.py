@@ -120,3 +120,95 @@ def test_real_process_death_before_or_after_versioned_history_commit(captured, c
     _, stats = opened.run(record_failure=lambda *_: None)
     assert (stats.projected, stats.duplicates) == ((0, 1) if commit_first else (1, 0))
     assert shadow.find_fact(ObservationKey(pin.stream, 3), FactKind.OPTICAL, pin.port_subject_id, PARSER)["rx_power"] == "-3.25 dBm"
+
+
+def test_parser_retry_retains_one_safe_tasks_receipt_without_external_callback(captured, monkeypatch):
+    from netconsole.services import v2_h3c_optical_replay as optical
+
+    journal, shadow, pin, _ = captured
+    service = H3COpticalReplay(journal, shadow, pin)
+    raw = journal.read(pin.product_site, pin.product_session, pin.binding.device.device_id, 3)
+    tasks = shadow.root / "v2-tasks.sqlite"
+
+    def bad_parse(_):
+        raise ValueError("private text must not persist")
+
+    def bad_observer(*_):
+        raise OSError("debug observer not available")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(optical, "parse_transceiver_diagnosis", bad_parse)
+        _, failed = service.run()
+        assert failed.failures == 1 and failed.last_failure == "PARSE_FAILED"
+        proof = service.failure_receipts()
+        assert set(proof) == {"PARSE_FAILED"} and len(proof["PARSE_FAILED"]) == 64
+        before = sha256(tasks.read_bytes()).hexdigest()
+        _, repeated = H3COpticalReplay(journal, shadow, pin).run(record_failure=bad_observer)
+        assert repeated.last_failure == "PARSE_FAILED"
+        assert sha256(tasks.read_bytes()).hexdigest() == before
+        assert journal.read(pin.product_site, pin.product_session, pin.binding.device.device_id, 3) == raw
+        assert b"private text must not persist" not in tasks.read_bytes()
+
+    _, success = H3COpticalReplay(journal, shadow, pin).run()
+    assert success.projected == 1 and success.failures == 0
+    assert service.failure_receipts() == proof
+    assert service.run()[1].duplicates == 1
+    with pytest.raises(ValueError, match="does not match the configured evidence"):
+        H3COpticalReplay(journal, shadow, replace(pin, interface_name="different-interface")).run()
+
+
+def test_tasks_failure_cannot_masquerade_as_durable_evidence(captured, monkeypatch):
+    from netconsole.services import v2_h3c_optical_replay as optical
+
+    journal, shadow, pin, _ = captured
+    monkeypatch.setattr(optical, "parse_transceiver_diagnosis", lambda _: [])
+    monkeypatch.setattr(Shadow, "record_parser_failure", lambda *_a, **_k: (_ for _ in ()).throw(OSError("full")))
+    observer = []
+    service = H3COpticalReplay(journal, shadow, pin)
+    _, stats = service.run(record_failure=lambda *a: observer.append(a))
+    assert stats.last_failure == "PARSE_FAILED+FAILURE_RECEIPT_FAILED"
+    assert not observer and not service.failure_receipts()
+    assert journal.read(pin.product_site, pin.product_session, pin.binding.device.device_id, 3).text
+
+
+@pytest.mark.parametrize("commit_first", [False, True])
+def test_parser_failure_receipt_recovers_across_process_death(captured, commit_first):
+    import multiprocessing
+    from netconsole.repositories import v2_shadow as repo
+    from netconsole.services import v2_h3c_optical_replay as optical
+
+    journal, shadow, pin, _ = captured
+
+    def process():
+        optical.parse_transceiver_diagnosis = lambda _: []
+        original_receipt = Shadow.record_parser_failure
+        original_insert = repo._insert
+
+        def insert_then_die(db, tbl, cols, row):
+            value = original_insert(db, tbl, cols, row)
+            if tbl == "receipt" and row[-2].startswith("parser_failure.v1|") and not commit_first:
+                os._exit(43)
+            return value
+
+        def write_then_die(self, *args, **kwargs):
+            original_receipt(self, *args, **kwargs)
+            os._exit(43)
+
+        repo._insert = insert_then_die
+        Shadow.record_parser_failure = write_then_die
+        H3COpticalReplay(journal, shadow, pin).run()
+
+    child = multiprocessing.get_context("fork").Process(target=process)
+    child.start()
+    try:
+        child.join(5)
+        assert child.exitcode == 43
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join(3)
+
+    reopened = H3COpticalReplay(IsolatedH3CJournal(journal.workspace), Shadow(shadow.root, shadow.site), pin)
+    assert set(reopened.failure_receipts()) == ({"PARSE_FAILED"} if commit_first else set())
+    assert reopened.run()[1].projected == 1
+    assert set(reopened.failure_receipts()) == ({"PARSE_FAILED"} if commit_first else set())

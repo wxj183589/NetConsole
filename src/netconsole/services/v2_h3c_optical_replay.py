@@ -5,6 +5,7 @@ The configuration is supplied by a trusted local controller, not from URL/body d
 """
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -24,6 +25,8 @@ from netconsole.repositories.v2_shadow import FactKind, Shadow
 from netconsole.services.h3c_command_journal import PROFILE, IsolatedH3CJournal
 
 PARSER = "h3c.optical.v1"
+_PARSER_VERSION = "v1"
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +97,17 @@ class H3COpticalReplay:
         return (VerifiedReplay(item, DurableReceipt(key, raw, True)),
                 ObservationEnvelope(key, raw, item.capture.format, PROFILE, item.capture.role, metadata))
 
-    def run(self, *, record_failure: Callable[[Ticket, str], None], stop: Event | None = None):
+    @property
+    def _parser_id(self) -> str:
+        return "h3c.optical." + self._pin.port_subject_id
+
+    def failure_receipts(self) -> dict[str, str]:
+        """Query historical failure evidence for this trusted replay scope."""
+        return self._shadow.parser_failure_receipts(
+            ObservationKey(self._pin.stream, 3), parser=self._parser_id, version=_PARSER_VERSION
+        )
+
+    def run(self, *, record_failure: Callable[[Ticket, str], None] | None = None, stop: Event | None = None):
         """Await this single offline projection. No rebuild of the global Dynamic table."""
         stop = Event() if stop is None else stop
         if stop.is_set():
@@ -102,6 +115,12 @@ class H3COpticalReplay:
         v, envelope = self._read()
         self._shadow.record(envelope)  # locator only; bytes remain in the C02 journal.
         p = self._pin
+        evidence_sha256 = immutable_metadata_digest(dict(
+            raw_sha256=envelope.raw.sha256, byte_length=envelope.raw.byte_length,
+            catalog_metadata_sha256=envelope.metadata_sha256, interface_name=p.interface_name,
+        ))
+        if any(prior != evidence_sha256 for prior in self.failure_receipts().values()):
+            raise ValueError("optical parser receipt does not match the configured evidence")
 
         def load(_ticket):
             current, evidence = self._read()
@@ -128,10 +147,22 @@ class H3COpticalReplay:
             # Immutable versioned row IS the completion marker (same DB transaction).
             self._shadow.fact(ticket.observation, FactKind.OPTICAL, p.port_subject_id, PARSER, fields)
 
+        def persist_failure(ticket, reason):
+            self._shadow.record_parser_failure(
+                envelope, parser=ticket.parser, version=ticket.version, reason=reason,
+                evidence_sha256=evidence_sha256,
+            )
+            if record_failure is not None:
+                try:
+                    record_failure(ticket, reason)
+                except Exception:
+                    # A diagnostic observer is not the Tasks authority.
+                    _LOG.warning("Optical replay failure observer unavailable")
+
         worker = ProjectionDispatcher(
-            parser="h3c.optical." + p.port_subject_id, version="v1", capacity=1,
+            parser=self._parser_id, version=_PARSER_VERSION, capacity=1,
             max_bytes=4 * 1024 * 1024, load=load, completed=completed, parse=parse, project=project,
-            record_failure=record_failure)
+            record_failure=persist_failure)
         try:
             accepted = CollectionEngine(Limits(max_response_bytes=4 * 1024 * 1024)).execute(CollectionMode.OFFLINE_REPLAY, stream=p.stream, stop=stop,
                                                    timeout_s=30, replay=(v,), dispatch=worker.submit)
