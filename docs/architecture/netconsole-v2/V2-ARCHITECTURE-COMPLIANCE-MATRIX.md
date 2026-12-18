@@ -107,7 +107,7 @@
 | T08 | A → B → A 多次局点切换 | C15 | UNVERIFIED | 连续切换取消请求、释放及跨站污染为零 |
 | T09 | 主机无 FIT-AP、从机独立发现后汇总 | B,X | UNVERIFIED | 从机新发现、稳定身份、主机汇总再导入 |
 | T10 | 轻量包 V1 直接升级至 V5 | X | UNVERIFIED | 真实 V1→V5 预览、无破坏发布及回退 |
-| T11 | 同一数据包重复导入十次 | X,B | PARTIAL | [F01](F01-lightweight-repeat-import.md)：现有轻量包实际 Worker 首次导入后同包十次重放、错站拒绝，V2 原生包及 Windows 桌面链未验 |
+| T11 | 同一数据包重复导入十次 | X,B | PARTIAL | [F01](F01-lightweight-repeat-import.md)：现有轻量包实际 Worker 首次导入后同包十次重放、错站拒绝，[F02](F02-native-transfer-handoff.md) 原生包跨运行暂存核验通过；原生导入、入库去重及 Windows 桌面链未验 |
 | T12 | 多电脑循环转发数据 | X | UNVERIFIED | 多机循环转发不重复，来源与冲突可追溯 |
 | T13 | 主机删除设备后保留历史 | B,X | UNVERIFIED | 显式删除不破坏原始归档与历史关系 |
 | T14 | 采集、导入、压缩过程中异常关机 | L,B | PARTIAL | 进程退出非断电；三类写入窗口与恢复逐一注入 |
