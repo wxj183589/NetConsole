@@ -1251,6 +1251,7 @@ class GroundExecutionModesDTO(ApiModel):
     modes: list[GroundModeAvailabilityDTO]
     can_resources: bool = False
     isolated_standard_available: bool | None = None
+    v2_syslog_history_available: bool | None = None
 
 
 GroundPressureReason = Literal[

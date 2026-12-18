@@ -12,7 +12,7 @@ import type {
   GroundSyslogTransportStatus, LocalIpv4Address, SourceIpRecommendation, UdpPortCheck,
   GroundQuickPingPage, GroundQuickPingRun, GroundQuickPingTarget, GroundQuickPingSamplePage,
   GroundHeartbeatPage, GroundMrMonitoring, GroundHeartbeatInventoryAction, GroundHeartbeatInventoryPreview, GroundDataMode,
-  GroundHistoryFilters, GroundHistoryPage,
+  GroundHistoryFilters, GroundPinnedSyslogHistoryQuery, GroundHistoryPage,
   GroundAcBasicCollection, GroundAcBasicCollectionPage,
   GroundArpStatus,
 } from '../types/groundUnattended'
@@ -81,7 +81,7 @@ export const setGroundAcBasicCollection = (deviceUuid: string, enabled: boolean)
 export const getGroundArpStatus = (options: RequestInit = {}): Promise<GroundArpStatus> => apiRequest(`${root}/arp/status`, options)
 export const refreshGroundArp = (reason = 'manual'): Promise<GroundArpStatus> => apiRequest(`${root}/arp/refresh`, { method: 'POST', body: JSON.stringify({ reason }) })
 export const saveGroundProfile = (value: GroundProfile & { external_syslog_address_confirmation?: boolean }): Promise<GroundProfile> => apiRequest(`${root}/profile`, { method: 'PUT', body: JSON.stringify(value) })
-export const getGroundExecutionModes = (): Promise<GroundExecutionModes> => apiRequest(`${root}/execution-modes`)
+export const getGroundExecutionModes = (options: RequestInit = {}): Promise<GroundExecutionModes> => apiRequest(`${root}/execution-modes`, options)
 export const getGroundExecutionResources = (siteId: string, signal?: AbortSignal): Promise<GroundModeResources> => {
   const scope = new URLSearchParams({ expected_site_id: siteId })
   return apiRequest(`${root}/execution-resources?${scope}`, { signal, coalesce: false })
@@ -131,6 +131,12 @@ export function listGroundHistory(filters: GroundHistoryFilters & { page?: numbe
   const query = new URLSearchParams()
   Object.entries(filters).forEach(([key, value]) => { if (value !== undefined && value !== '') query.set(key, String(value)) })
   return apiRequest(`${root}/history?${query}`, options)
+}
+export function getGroundPinnedSyslogHistory(siteId: string, options: RequestInit = {}): Promise<GroundHistoryPage> {
+  const query: GroundPinnedSyslogHistoryQuery = {
+    projection: 'v2_syslog', data_type: 'syslog_parsed', expected_site_id: siteId, page: 1, page_size: 1,
+  }
+  return listGroundHistory(query, options)
 }
 export const stopGroundQuickPing = (runId: string): Promise<GroundQuickPingRun> => apiRequest(`${root}/quick-ping/${encodeURIComponent(runId)}/stop`, { method: 'POST' })
 export const stopGroundQuickPingTarget = (runId: string, targetIp: string): Promise<GroundQuickPingRun> => apiRequest(`${root}/quick-ping/${encodeURIComponent(runId)}/targets/${encodeURIComponent(targetIp)}/stop`, { method: 'POST' })

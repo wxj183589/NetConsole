@@ -282,6 +282,18 @@ def test_d04_existing_history_http_reads_only_materialized_syslog_with_exact_tim
         def get(**params):
             return client.get(base + "/history", params={**query, **params})
 
+        availability = client.get(base + "/execution-modes")
+        assert availability.status_code == 200
+        assert availability.json()["site_id"] == DEFAULT_SITE
+        assert availability.json()["v2_syslog_history_available"] is True
+        for write_gate in ("1", ""):
+            with monkeypatch.context() as off:
+                off.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", write_gate)
+                unavailable = client.get(base + "/execution-modes")
+                assert unavailable.status_code == 200
+                assert "v2_syslog_history_available" not in unavailable.json()
+                assert get().status_code == 409
+
         baseline = client.get(base + "/history", params={"data_type": "syslog_parsed"}).json()
         assert baseline["items"] == []
         assert get().status_code == 409  # Raw exists; no projection yet.
@@ -388,3 +400,28 @@ def test_d04_existing_history_http_reads_only_materialized_syslog_with_exact_tim
         assert client.get(base + "/history", params={"data_type": "syslog_parsed"}).json() == baseline
         monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
         assert get().status_code == 409
+
+
+def test_default_product_does_not_advertise_or_select_pinned_syslog(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend.api.main import create_app
+    from netconsole.core.paths import PathResolver
+    from netconsole.core.runtime_mode import RuntimeMode
+    from netconsole.core.site_identity import DEFAULT_SITE
+
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    for name in ("NETCONSOLE_ACTIVE_SITE_ID", "NETCONSOLE_V2_REPOSITORY_ROOT",
+                 "NETCONSOLE_V2_SITE_UUID", "NETCONSOLE_V2_REPOSITORY_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=tmp_path))
+    base = "/api/rail-transit/ground-unattended"
+    with TestClient(app) as client:
+        modes = client.get(base + "/execution-modes")
+        assert modes.status_code == 200
+        assert "v2_syslog_history_available" not in modes.json()
+        assert client.get(base + "/history", params={
+            "expected_site_id": DEFAULT_SITE, "projection": "v2_syslog", "data_type": "syslog_parsed",
+        }).status_code == 409
+        assert client.get(base + "/history", params={"data_type": "syslog_parsed"}).status_code == 200

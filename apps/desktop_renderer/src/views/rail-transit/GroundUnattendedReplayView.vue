@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent } from 'vue'
 import { isFeatureEnabled, isFeatureVisible } from '../../features'
 import { provideGroundContext } from './useGroundUnattended'
 import GroundSyslogDetail from './GroundSyslogDetail.vue'
+import GroundV2SyslogHistory from './GroundV2SyslogHistory.vue'
 import { GROUND_TAB_FEATURES } from './groundFeatures'
 
 const Playback = defineAsyncComponent(() => import('../../components/ground-unattended/GroundHistoryPlayback.vue'))
@@ -32,6 +33,11 @@ const { archives: archiveFeature, syslog: syslogFeature } = GROUND_TAB_FEATURES
     </details>
     <el-tabs v-model="activeTab">
       <el-tab-pane :label="t('ground.replay_tab', '运行回放')" name="playback">
+        <GroundV2SyslogHistory
+          v-if="active && profile?.site_id && isFeatureEnabled(syslogFeature)"
+          :key="profile.site_id"
+          :site-id="profile.site_id"
+        />
         <Playback
           v-if="profile?.site_id"
           :key="profile.site_id"

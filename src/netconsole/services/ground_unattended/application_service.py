@@ -492,6 +492,13 @@ class GroundUnattendedApplicationService:
             raise GroundUnattendedError(exc.code, exc.message, status_code=exc.status_code) from exc
         return GroundHistoryPageDTO.model_validate(result)
 
+    def _v2_syslog_history_available(self) -> bool:
+        return (
+            self._isolated_modes_enabled()
+            and os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") == "0"
+            and callable(self.v2_mode_ports.syslog_history)
+        )
+
     def history_v2_syslog(self, site_id: str, *, expected_site_id: str, **query) -> GroundHistoryPageDTO:
         self._require_site(site_id)
         if not expected_site_id:
@@ -501,7 +508,7 @@ class GroundUnattendedApplicationService:
         if expected_site_id != site_id:
             raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，请重新加载", status_code=409)
         read = self.v2_mode_ports.syslog_history
-        if not self._isolated_modes_enabled() or not callable(read):
+        if not self._v2_syslog_history_available() or not callable(read):
             raise GroundUnattendedError(
                 "GROUND_V2_HISTORY_UNAVAILABLE", "当前局点未登记 V2 Syslog 历史，不会退回旧索引", status_code=409,
             )
@@ -1664,6 +1671,7 @@ class GroundUnattendedApplicationService:
             isolated_standard_available=(
                 True if self._isolated_modes_enabled() and callable(self.v2_mode_ports.isolated_standard) else None
             ),
+            v2_syslog_history_available=True if self._v2_syslog_history_available() else None,
         )
 
     def execution_resources(self, site_id: str) -> GroundModeResourceDTO:

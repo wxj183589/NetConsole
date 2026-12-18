@@ -250,6 +250,9 @@ export interface GroundHistoryPage {
   items: GroundHistoryRecord[]; total: number; page: number; page_size: number; sources: Record<string, string>; has_more: boolean; next_cursor: string
   total_exact?: boolean
 }
+export interface GroundPinnedSyslogHistoryQuery {
+  projection: 'v2_syslog'; data_type: 'syslog_parsed'; expected_site_id: string; page: 1; page_size: 1
+}
 export interface GroundHistoryFilters {
   projection?: 'legacy' | 'v2_syslog'; expected_site_id?: string
   sort_order?: 'asc' | 'desc'
@@ -539,6 +542,7 @@ export interface GroundExecutionModes {
   site_id: string
   can_resources?: boolean
   isolated_standard_available?: boolean
+  v2_syslog_history_available?: boolean
   modes: { mode: GroundExecutionMode; available: boolean; reason: string; can_status?: boolean; can_stop?: boolean }[]
 }
 
