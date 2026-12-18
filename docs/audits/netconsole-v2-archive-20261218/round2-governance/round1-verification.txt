@@ -1,0 +1,4 @@
+﻿round1_archive=D:\study\NetConsole-Workspace\archives\git-governance\20261218\20261218-173457
+round1_sha256_mismatches=0
+round1_deleted_branches=91
+round1_deleted_tags=29
