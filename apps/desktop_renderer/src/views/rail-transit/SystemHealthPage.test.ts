@@ -50,6 +50,22 @@ describe('system health page', () => {
     expect(wrapper.text()).toContain('距最近成功 31.0 秒')
     expect(wrapper.text()).toContain('严重')
   })
+  it('distinguishes retained raw records and a blocked or corrupt projection index', async () => {
+    const health = ref({
+      status: 'DEGRADED', written: 170, dropped: 0, database_pending_count: 3,
+      projection_backpressured: true, projection_index_state: 'WRITE_BLOCKED',
+      projection_deferred_count: 67, projection_defer_reason: 'SYSLOG_PARSER_SPOOL_LIMIT',
+    })
+    state.health = health
+    const wrapper = render()
+    expect(wrapper.text()).toContain('解析暂停，等待当前批次确认')
+    expect(wrapper.text()).toContain('已保留原始记录，待恢复解析')
+    expect(wrapper.text()).not.toContain('SQLite 报告投影索引损坏')
+    health.value = { ...health.value, projection_index_state: 'CORRUPT' }
+    await nextTick()
+    expect(wrapper.text()).toContain('SQLite 报告投影索引损坏')
+    wrapper.unmount()
+  })
   it('updates rendered metric units and poll statistics when the language changes', async () => {
     state.health = ref({
       status: 'HEALTHY', dropped: 4, disk_queue_count: 2, spool_files: 3,

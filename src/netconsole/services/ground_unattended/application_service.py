@@ -2519,6 +2519,8 @@ class GroundUnattendedApplicationService:
             or archive_failed
             or values.get("compression_failed_count")
             or values.get("compression_skipped_count")
+            or values.get("projection_backpressured")
+            or values.get("projection_deferred_count")
             or values.get("spool_guard_state") == "WARNING"
             or float(values.get("udp_queue_pressure") or 0) >= 0.8
             or any(item.status in {"DEGRADED", "CRITICAL"} for item in ac_pollers)

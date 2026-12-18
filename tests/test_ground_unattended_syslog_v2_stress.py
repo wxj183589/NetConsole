@@ -420,3 +420,233 @@ def test_enospc_raw_write_is_counted_and_reported_then_receiver_recovers(tmp_pat
         with gzip.open(receiver.repository.db_path.parent / rows[0]["gzip_path"], "rt", encoding="utf-8") as handle:
             raw = handle.read()
     assert "recovered" in raw and "unavailable" not in raw
+
+
+@pytest.mark.parametrize("mode", ["recover", "spool_limit", "spool_io"])
+def test_live_projection_pressure_binds_batch_and_preserves_raw(tmp_path, monkeypatch, mode):
+    import hashlib
+
+    receiver = _receiver(tmp_path)
+    repository = receiver.repository
+    release = threading.Event()
+    entered = threading.Event()
+    original_commit = repository.commit_wmesh_projection_batch
+    seen_batch = []
+    receiver._event_batch_size = 4
+    receiver._PROJECTION_INPUT_BYTES = 950
+    if mode == "spool_limit":
+        receiver._PARSER_SPOOL_MAX_BYTES = 24 * 1024
+
+    def commit(events, timeline, **other):
+        seen_batch.append((len(events), receiver._projection_input_bytes))
+        if not release.is_set():
+            entered.set()
+            if mode == "spool_io":
+                error = sqlite3.DatabaseError("synthetic corrupt projection index")
+                error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+                raise error
+            raise sqlite3.OperationalError("synthetic projection database failure")
+        return original_commit(events, timeline, **other)
+
+    monkeypatch.setattr(repository, "commit_wmesh_projection_batch", commit)
+    payloads = [
+        (f"<134>%Jul  3 19:19:27:496 2026 MR-CT-01 WMESH/5/MESH_LINKUP: "
+         f"Mesh link on interface WLAN-Radio1 is up: peer MAC = 0000-0000-{i:04x}, "
+         "peer radio mode = 1, RSSI = -55").encode()
+        for i in range(1, 194)
+    ]
+    real_handle = receiver._parser_spool_handle
+    class BrokenSpool:
+        def __getattr__(self, field):
+            return getattr(real_handle, field)
+        def write(self, _):
+            raise OSError("synthetic parser-spool write failure")
+
+    def read_raw():
+        raw = []
+        for file in repository.list_raw_files(data_type="syslog"):
+            base = repository.db_path.parent
+            path = base / file["relative_path"]
+            source = path.open("rb") if path.is_file() else gzip.open(base / file["gzip_path"], "rb")
+            with source:
+                content = source.read()
+            assert hashlib.sha256(content).hexdigest() == file["sha256"]
+            raw.extend((seq["global_receive_sequence"], base64.b64decode(seq["raw_bytes_base64"]))
+                       for seq in map(json.loads, content.splitlines()))
+        return raw
+
+    try:
+        for payload in payloads[:8]:
+            receiver._enqueue_tcp_frame(payload, ("192.0.2.40", 1514))
+        assert entered.wait(3)
+        if mode == "spool_io":
+            receiver._parser_spool_handle = BrokenSpool()
+        for payload in payloads[8:]:
+            receiver._enqueue_tcp_frame(payload, ("192.0.2.40", 1514))
+            if receiver._queue.qsize() >= 5:  # Keep this proof separate from the ingress spool reorder path.
+                _wait(lambda: receiver._queue.qsize() < 5)
+        _wait(lambda: receiver.health_snapshot()["written"] == len(payloads))
+        pressure = receiver.health_snapshot()
+        assert pressure["projection_backpressured"]
+        assert pressure["projection_index_state"] == ("CORRUPT" if mode == "spool_io" else "WRITE_BLOCKED")
+        assert 0 < pressure["database_pending_count"] <= 4
+        assert pressure["projection_input_bytes"] <= 950 + max(map(len, payloads))
+        assert pressure["parser_queue_size"] >= 100
+        assert len(receiver._pending_receive_times) < 110
+        assert not pressure["dropped"]
+        assert receiver._parser_spool_bytes <= receiver._PARSER_SPOOL_MAX_BYTES
+        if mode != "recover":
+            assert pressure["projection_deferred_count"] > 0
+            assert pressure["projection_defer_reason"] == (
+                "SYSLOG_PARSER_SPOOL_LIMIT" if mode == "spool_limit" else "SYSLOG_PARSER_SPOOL_WRITE_FAILED"
+            )
+            assert pressure["parser_spool_failed_count"] == int(mode == "spool_io")
+        blocked_stop = receiver.stop(timeout_seconds=0.1)
+        assert not blocked_stop["success"], blocked_stop
+        assert blocked_stop["database_pending_count"] <= 4
+    finally:
+        release.set()
+        result = receiver.stop(timeout_seconds=15)
+    assert result["success"] is (mode == "recover"), result
+    assert result["data_complete"] and not result["alive_thread_names"], result
+    assert read_raw() == list(enumerate(payloads, 1))
+    assert max(batch for batch, _ in seen_batch) <= 4
+    existing = repository.list_wmesh_events(run_id="stress", limit=500)
+    if mode != "recover":
+        assert not result["projection_flushed"]
+        assert len(existing) < len(payloads)
+        reload = SyslogUdpReceiver(repository=repository, site_id="site-a")
+        reload._run_id = "stress"
+        recovered = reload.replay_pending_events(max_records=500)
+        assert recovered["files_pending"] == 0
+        assert reload.replay_pending_events(max_records=500)["events_projected"] == 0
+    items = repository.list_wmesh_events(run_id="stress", limit=500)
+    assert len(items) == len(payloads)
+    assert [row["raw_line_number"] for row in sorted(items, key=lambda row: row["id"])] == list(range(1, len(payloads) + 1))
+    assert read_raw() == list(enumerate(payloads, 1))
+
+
+def test_standard_product_start_health_and_stop_archive_expose_projection_deferral(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend.api.ground_unattended_router import router
+    from netconsole.core.feature_flags import FeatureGate
+    from netconsole.core.paths import PathResolver
+    from netconsole.services.ground_unattended.application_service import GroundUnattendedApplicationService
+    from netconsole.services.ground_unattended.supervisor import GroundUnattendedSupervisor
+    from tests.test_ground_unattended_schedule import _BaseQuery, _MeshQuery, _VehicleQuery, _network_service
+
+    monkeypatch.delenv("NETCONSOLE_COLLECTION_MODE", raising=False)  # Exercise the actual legacy STANDARD router.
+    paths = PathResolver(tmp_path / "app", tmp_path / "data")
+    site = "site-a"
+    paths.site_dir(site).mkdir(parents=True)
+    repository = GroundUnattendedRepository(paths.ground_unattended_db_path(site), site_id=site)
+    repository.save_profile(repository.get_profile().model_copy(update={
+        "enabled": True, "syslog_server_ip": "192.0.2.110", "udp_listen_host": "127.0.0.1",
+        "syslog_server_port": _dual_transport_port(), "udp_queue_capacity": 100,
+    }))
+    supervisor = GroundUnattendedSupervisor(
+        paths, site_id=site, repository=repository, base_query=_BaseQuery(),
+        mesh_query=_MeshQuery(), vehicle_query=_VehicleQuery(), network_service=_network_service(),
+        now_provider=lambda: datetime.fromisoformat("2026-09-04T15:00:00+08:00"),
+    )
+    receiver = supervisor.syslog_receiver
+    start_receiver = receiver.start
+
+    def start_loopback(**options):
+        assert options["listen_host"] == "192.0.2.110"
+        return start_receiver(**{**options, "listen_host": "127.0.0.1"})
+
+    monkeypatch.setattr(receiver, "start", start_loopback)
+    monkeypatch.setattr(supervisor, "_schedule_arp_poll", lambda *_: None)
+    monkeypatch.setattr(supervisor, "_ensure_ac_resident_pollers", lambda *_: None)
+    monkeypatch.setattr(supervisor, "_poll_if_due", lambda *_a, **_kw: None)
+    # Do not let the test activate any physical device or background poller.
+    app = FastAPI()
+    app.state.feature_gate = FeatureGate(root=paths.app_root, packaged_runtime=False)
+    app.state.feature_gate.features["module.ground_unattended"].update(enabled=True)
+    app.state.ground_unattended_application_service = GroundUnattendedApplicationService(
+        paths, site_id=site, repository=repository, supervisor=supervisor, network_service=_network_service(),
+    )
+    app.include_router(router, prefix="/api")
+    root = "/api/rail-transit/ground-unattended"
+    release = threading.Event()
+    actual_commit = repository.commit_wmesh_projection_batch
+
+    def block_commit(*args, **kwargs):
+        if not release.is_set():
+            raise sqlite3.OperationalError("injected fixture projection error")
+        return actual_commit(*args, **kwargs)
+
+    monkeypatch.setattr(repository, "commit_wmesh_projection_batch", block_commit)
+    try:
+        with TestClient(app) as client:
+            start = client.post(f"{root}/start", json={"mode": "STANDARD", "expected_site_id": site})
+            assert start.status_code == 202, start.text
+            supervisor._tick()  # Consume the actual supervisor start request once.
+            active = repository.get_active_run()
+            assert active["state"] == "RUNNING"
+            receiver._PROJECTION_INPUT_BYTES = 300  # Test the byte admission edge before the row limit.
+            receiver._PARSER_SPOOL_MAX_BYTES = 1  # First parser spill is deferred to verified raw recovery.
+            for i in range(170):
+                payload = (f"<134>%Jul  3 19:19:27:496 2026 FIXTURE WMESH/5/MESH_LINKUP: "
+                           f"Mesh link on interface WLAN-Radio1 is up: peer MAC = 0200-0000-{i:04x}, "
+                           "peer radio mode = 1, RSSI = -55").encode()
+                receiver._enqueue_tcp_frame(payload, ("192.0.2.40", 1514))
+            _wait(lambda: receiver.health_snapshot()["written"] == 170)
+            health = client.get(f"{root}/health")
+            assert health.status_code == 200, health.text
+            snap = health.json()
+            assert snap["projection_backpressured"] and snap["projection_deferred_count"] > 0
+            assert snap["projection_index_state"] == "WRITE_BLOCKED"
+            assert snap["projection_defer_reason"] == "SYSLOG_PARSER_SPOOL_LIMIT"
+            assert snap["database_pending_count"] < snap["parser_queue_capacity"]
+            assert 300 <= snap["projection_input_bytes"] <= 300 + len(payload)
+            assert snap["written"] == 170 and snap["dropped"] == 0
+            stop = client.post(f"{root}/stop-and-archive")
+            assert stop.status_code == 202, stop.text
+            release.set()
+            supervisor._tick()  # Consume actual stop and evaluate the archive gate.
+            run = repository.get_run(active["run_id"])
+            operation = repository.latest_operation(run_id=active["run_id"])
+            assert operation["operation_state"] == "FAILED", operation
+            assert operation["result_summary"]["syslog_stop_state"] == "PROJECTION_DEFERRED"
+            # COMPLETED here is the legacy lifecycle meaning (no live run).
+            # The operation and its persisted error are the archive verdict.
+            assert run["error_code"] == "SYSLOG_PROJECTION_DEFERRED"
+            assert "SYSLOG_PROJECTION_DEFERRED" in [item["code"] for item in operation["result_summary"]["stop_failures"]]
+            assert not repository.list_archives()
+    finally:
+        release.set()
+        receiver.stop()
+        for worker in (supervisor._config_executor, supervisor._ac_basic_executor, supervisor._arp_executor):
+            worker.shutdown(wait=True, cancel_futures=True)
+
+
+def test_ingress_spool_disk_failure_is_a_raw_gap_not_projection_deferral(tmp_path, monkeypatch):
+    receiver = _receiver(tmp_path)
+    receive_time = datetime.now(timezone.utc).isoformat()
+    real_handle = receiver._disk_spool_handle
+    class FullIngressSpool:
+        def __getattr__(self, field):
+            return getattr(real_handle, field)
+        def write(self, _):
+            raise OSError(errno.ENOSPC, "fixture disk full")
+
+    try:
+        receiver._enqueue_tcp_frame(b"<134>fixture raw present", ("192.0.2.40", 1514))
+        _wait(lambda: receiver.health_snapshot()["written"] == 1)
+        monkeypatch.setattr(receiver, "_disk_spool_handle", FullIngressSpool())
+        receiver._received_count += 1
+        receiver._spool_envelope(UdpEnvelope(
+            source_ip="192.0.2.40", source_port=1514, receive_time=receive_time,
+            global_receive_sequence=2, source_receive_sequence=2, payload=b"<134>fixture raw missing",
+        ))
+        assert receiver.health_snapshot()["dropped"] == 1
+        assert receiver.health_snapshot()["projection_deferred_count"] == 0
+    finally:
+        stopped = receiver.stop()
+    assert not stopped["data_complete"]
+    assert stopped["dropped_count"] == 1
+    assert sum(row["record_count"] for row in receiver.repository.list_raw_files(data_type="syslog")) == 1

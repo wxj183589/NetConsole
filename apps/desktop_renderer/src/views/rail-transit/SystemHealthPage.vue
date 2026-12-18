@@ -40,7 +40,11 @@ const milliseconds = (value?: number | null) => value == null ? '—' : `${value
         <article><span>{{ t('ground.v2.write_fsync_latency', '写入 / fsync 延迟') }}</span><strong>{{ milliseconds(health?.raw_last_write_duration_ms) }} / {{ milliseconds(health?.durable_sync_latency_ms) }}</strong><small>{{ t('ground.v2.batch_average', '批次均值') }} {{ health ? bytes(health.raw_batch_bytes_avg) : '—' }}</small></article>
         <article><span>{{ t('ground.v2.udp_rate', 'UDP 平均接收速率') }}</span><strong>{{ health?.udp_receive_rate_per_second ?? '—' }} /s</strong><small>{{ t('ground.v2.unknown_source', '未知来源') }} {{ health?.udp_unidentified_count ?? '—' }}</small></article>
         <article><span>{{ t('ground.v2.raw_write_failed', '原始写入 / 失败') }}</span><strong>{{ health?.raw_records_written ?? '—' }} / {{ health?.raw_write_failed_count ?? '—' }}</strong><small>{{ health ? bytes(health.raw_bytes_written) : '—' }}</small></article>
-        <article><span>{{ t('ground.v2.database_pending_batch_duration', '数据库待写 / 批次耗时') }}</span><strong>{{ health?.database_pending_count ?? '—' }} / {{ milliseconds(health?.database_last_batch_duration_ms) }}</strong></article>
+        <article><span>{{ t('ground.v2.database_pending_batch_duration', '数据库待写 / 批次耗时') }}</span><strong>{{ health?.database_pending_count ?? '—' }} / {{ milliseconds(health?.database_last_batch_duration_ms) }}</strong>
+          <small v-if="health?.projection_index_state === 'CORRUPT'">{{ t('ground.v2.projection_index_corrupt', 'SQLite 报告投影索引损坏') }}</small>
+          <small v-if="health?.projection_backpressured">{{ t('ground.v2.projection_waiting', '解析暂停，等待当前批次确认') }}</small>
+          <small v-if="health?.projection_deferred_count">{{ t('ground.v2.projection_deferred', '已保留原始记录，待恢复解析') }}：{{ health.projection_deferred_count }} · {{ health.projection_defer_reason }}</small>
+        </article>
       </div>
     </section>
     <section class="content-card">

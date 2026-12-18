@@ -786,6 +786,11 @@ class GroundHealthDTO(ApiModel):
     raw_write_rate_bytes_per_second: float = 0.0
     raw_last_write_duration_ms: float = 0.0
     database_pending_count: int = 0
+    projection_backpressured: bool = False
+    projection_index_state: Literal["UNKNOWN", "RAW_REGISTRATION_PENDING", "WRITE_BLOCKED", "CORRUPT", "READY"] = "UNKNOWN"
+    projection_input_bytes: int = 0
+    projection_deferred_count: int = 0
+    projection_defer_reason: str = ""
     database_last_batch_duration_ms: float = 0.0
     open_file_count: int = 0
     ping_target_count: int = 0
@@ -822,6 +827,7 @@ class GroundHealthDTO(ApiModel):
     parser_queue_capacity: int = 0
     raw_writer_queue_length: int = 0
     oldest_unprocessed_log_wait_seconds: float = 0.0
+    oldest_unprocessed_log_wait_partial: bool = False
     parser_spool_failed_count: int = 0
     position_update_count: int = 0
     position_updates_per_second: float = 0.0

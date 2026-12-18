@@ -2936,21 +2936,24 @@ class GroundUnattendedSupervisor:
             timeout_seconds=_SYSLOG_STOP_TIMEOUT_SECONDS
         )
         if not bool(syslog_result.get("success")):
+            deferred = bool(syslog_result.get("projection_deferred_count") and syslog_result.get("data_complete")
+                            and not syslog_result.get("alive_thread_names"))
+            code = "SYSLOG_PROJECTION_DEFERRED" if deferred else "SYSLOG_STOP_TIMEOUT"
+            message = (
+                "Syslog 原始记录已保存，部分结构化解析待恢复，未完成归档"
+                if deferred else "Syslog 接收线程或队列未能安全停止"
+            )
+            stop_state = "FAILED" if deferred else "TIMED_OUT"
             component_failures.append(
-                {
-                    "component": "syslog",
-                    "code": "SYSLOG_STOP_TIMEOUT",
-                    "message": "Syslog 接收线程或队列未能安全停止",
-                    "state": "TIMED_OUT",
-                }
+                {"component": "syslog", "code": code, "message": message, "state": stop_state}
             )
             self._operation_progress(
                 operation_id,
                 stage="STOPPING_SYSLOG",
                 percent=45,
-                message="Syslog 停止超时，继续核对原始文件",
+                message=message,
                 result={
-                    "syslog_stop_state": "TIMED_OUT",
+                    "syslog_stop_state": "PROJECTION_DEFERRED" if deferred else stop_state,
                     "ping": ping_result,
                     "syslog": syslog_result,
                 },
@@ -2967,6 +2970,13 @@ class GroundUnattendedSupervisor:
                     "syslog": syslog_result,
                 },
             )
+        if syslog_result.get("data_complete") is False:
+            component_failures.append({
+                "component": "syslog",
+                "code": "SYSLOG_RAW_INCOMPLETE",
+                "message": "Syslog 原始接收记录存在缺口，不能报告完整归档",
+                "state": "FAILED",
+            })
         self._operation_progress(
             operation_id,
             stage="CLOSING_FILES",

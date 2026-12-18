@@ -1254,6 +1254,9 @@ class SyslogUdpReceiver:
     """局点 UDP 与可选 TCP 接入共用 Raw Writer 和 Parser。"""
 
     _SPOOL_FLUSH_BATCH_SIZE = 64
+    _PARSER_SPOOL_MAX_BYTES = 64 * 1024 * 1024
+    _PROJECTION_INPUT_BYTES = 2 * 1024 * 1024
+    _PROJECTION_RETRY_SECONDS = 0.1
     _SPOOL_GUARD_REFRESH_INTERVAL_SECONDS = 1.0
 
     def __init__(
@@ -1316,6 +1319,12 @@ class SyslogUdpReceiver:
         self._last_error = ""
         self._event_batch: list[dict[str, Any]] = []
         self._projection_error = ""
+        self._projection_backpressured = False
+        self._projection_index_state = "UNKNOWN"
+        self._projection_input_bytes = 0
+        self._projection_input_count = 0
+        self._projection_deferred = 0
+        self._projection_defer_reason = ""
         self._timeline_batch: list[dict[str, Any]] = []
         self._raw_checkpoints: dict[str, int] = {}
         self._parsed_through: dict[str, int] = {}
@@ -1354,6 +1363,7 @@ class SyslogUdpReceiver:
         self._parser_spool_read_offset = 0
         self._disk_spool_since_flush = 0
         self._parser_spool_count = 0
+        self._parser_spool_bytes = 0
         self._parser_spool_since_flush = 0
         self._disk_queue_count = 0
         self._written_count = 0
@@ -1376,7 +1386,6 @@ class SyslogUdpReceiver:
         self._stage_raw_to_parse_samples: deque[float] = deque(maxlen=5000)
         self._stage_parse_to_commit_samples: deque[float] = deque(maxlen=5000)
         self._pending_receive_times: dict[int, str] = {}
-        self._pending_receive_order: deque[tuple[int, str]] = deque()
         self._pending_lock = threading.Lock()
         self._spool_warning_percent = 70.0
         self._spool_critical_percent = 85.0
@@ -1450,6 +1459,12 @@ class SyslogUdpReceiver:
         self._last_error = ""
         self._reported_dropped_count = 0
         self._projection_error = ""
+        self._projection_backpressured = False
+        self._projection_index_state = "UNKNOWN"
+        self._projection_input_bytes = 0
+        self._projection_input_count = 0
+        self._projection_deferred = 0
+        self._projection_defer_reason = ""
         self._reported_pressure = False
         self._reported_parser_pressure = False
         self._reported_backlog_warning = False
@@ -1479,7 +1494,6 @@ class SyslogUdpReceiver:
         self._stage_parse_to_commit_samples.clear()
         with self._pending_lock:
             self._pending_receive_times.clear()
-            self._pending_receive_order.clear()
         thresholds = (
             float(spool_warning_percent),
             float(spool_critical_percent),
@@ -1499,6 +1513,7 @@ class SyslogUdpReceiver:
         self._disk_spool_read_offset = 0
         self._disk_spool_since_flush = 0
         self._parser_spool_count = 0
+        self._parser_spool_bytes = 0
         self._parser_spool_since_flush = 0
         self._event_batch_size = max(1, int(event_batch_size))
         self._event_batch_interval = max(0.1, float(event_batch_interval_seconds))
@@ -1539,6 +1554,7 @@ class SyslogUdpReceiver:
                 # Recount records left by an unclean exit so workers replay the spool.
                 self._disk_queue_count = _line_count(self._disk_spool_path)
                 self._parser_spool_count = _line_count(self._parser_spool_path)
+                self._parser_spool_bytes = self._parser_spool_path.stat().st_size
                 if bound is None:
                     recover_raw_files(
                         active_dir=Path(active_dir),
@@ -1695,6 +1711,9 @@ class SyslogUdpReceiver:
                 "parser_queue_length": self._parser_queue.qsize(),
                 "parser_spool_count": self._parser_spool_count,
                 "database_pending_count": len(self._event_batch),
+                "projection_deferred_count": self._projection_deferred,
+                "projection_defer_reason": self._projection_defer_reason,
+                "projection_index_state": self._projection_index_state,
                 "closed_file_count": closed_file_count,
                 "received_count": self._received_count,
                 "dropped_count": self._dropped_count,
@@ -1702,7 +1721,8 @@ class SyslogUdpReceiver:
                 "compression_flushed": compression_flushed,
             }
         self._recv_thread = self._writer_thread = self._process_thread = None
-        self._drain_remaining()
+        if not self._projection_deferred:
+            self._drain_remaining()
         with self._disk_spool_lock:
             if self._disk_queue_count == 0 and self._disk_spool_handle is not None:
                 self._disk_spool_handle.seek(0)
@@ -1713,7 +1733,10 @@ class SyslogUdpReceiver:
                 self._parser_spool_handle.truncate()
                 self._parser_spool_handle.flush()
         self._close_spool_handles()
-        projection_flushed = self._flush_events()
+        settled_batch = self._flush_events()
+        if settled_batch:
+            self._projection_backpressured = False
+        projection_flushed = settled_batch and not self._projection_deferred
         self._disk_queue_count = 0
         self._parser_spool_count = 0
         self._writer = None
@@ -1740,6 +1763,9 @@ class SyslogUdpReceiver:
             "queue_length": self._queue.qsize(),
             "closed_file_count": closed_file_count,
             "projection_flushed": projection_flushed,
+            "projection_deferred_count": self._projection_deferred,
+            "projection_defer_reason": self._projection_defer_reason,
+            "projection_index_state": self._projection_index_state,
             "metadata_flushed": metadata_flushed,
             "compression_flushed": compression_flushed,
             "received_count": self._received_count,
@@ -1872,6 +1898,11 @@ class SyslogUdpReceiver:
             "raw_write_rate_bytes_per_second": round(writer.bytes_written / elapsed, 3) if writer else 0.0,
             "raw_last_write_duration_ms": writer.last_write_duration_ms if writer else 0.0,
             "database_pending_count": len(self._event_batch),
+            "projection_backpressured": self._projection_backpressured,
+            "projection_index_state": self._projection_index_state,
+            "projection_input_bytes": self._projection_input_bytes,
+            "projection_deferred_count": self._projection_deferred,
+            "projection_defer_reason": self._projection_defer_reason,
             "database_last_batch_duration_ms": self._batch_duration_ms,
             "projection_wait_raw_count": self._projection_wait_raw_count,
             "projection_started_count": self._projection_started_count,
@@ -1909,6 +1940,7 @@ class SyslogUdpReceiver:
             "parser_queue_size": parser_queue_length,
             "parser_queue_capacity": self._parser_queue.maxsize,
             "raw_writer_queue_length": self._queue.qsize() + max(0, int(self._disk_queue_count)),
+            "oldest_unprocessed_log_wait_partial": bool(self._disk_queue_count or self._parser_spool_count),
             "oldest_unprocessed_log_wait_seconds": round(
                 self._oldest_pending_wait_seconds(), 3
             ),
@@ -2070,10 +2102,7 @@ class SyslogUdpReceiver:
     def _track_pending(self, envelope: UdpEnvelope) -> None:
         with self._pending_lock:
             sequence = int(envelope.global_receive_sequence)
-            if sequence not in self._pending_receive_times:
-                receive_time = str(envelope.receive_time)
-                self._pending_receive_times[sequence] = receive_time
-                self._pending_receive_order.append((sequence, receive_time))
+            self._pending_receive_times.setdefault(sequence, str(envelope.receive_time))
 
     def _forget_pending(self, envelope: UdpEnvelope) -> None:
         with self._pending_lock:
@@ -2081,17 +2110,7 @@ class SyslogUdpReceiver:
 
     def _oldest_pending_wait_seconds(self) -> float:
         with self._pending_lock:
-            while (
-                self._pending_receive_order
-                and self._pending_receive_order[0][0]
-                not in self._pending_receive_times
-            ):
-                self._pending_receive_order.popleft()
-            value = (
-                self._pending_receive_order[0][1]
-                if self._pending_receive_order
-                else ""
-            )
+            value = next(iter(self._pending_receive_times.values()), "")
         parsed = _datetime_or_none(value)
         if parsed is None:
             return 0.0
@@ -2211,6 +2230,8 @@ class SyslogUdpReceiver:
                 self._queue.put_nowait(envelope)
                 self._queue_max_depth = max(self._queue_max_depth, self._queue.qsize())
             except queue.Full:
+                # Do not mirror unbounded disk backlog in heap telemetry.
+                self._forget_pending(envelope)
                 self._spool_envelope(envelope)
 
     def _spool_envelope(self, envelope: UdpEnvelope) -> None:
@@ -2331,6 +2352,9 @@ class SyslogUdpReceiver:
                     raw_persist_time,
                 )
                 with self._disk_spool_lock:
+                    if self._projection_defer_reason:
+                        self._defer_projection(persisted, self._projection_defer_reason)
+                        continue
                     if not self._parser_spool_count:
                         try:
                             self._parser_queue.put_nowait(persisted)
@@ -2360,12 +2384,19 @@ class SyslogUdpReceiver:
                     return 0
         return 0
 
+    def _defer_projection(self, persisted: _PersistedEnvelope, reason: str) -> None:
+        # Raw was already written. The contiguous parser checkpoint must not
+        # jump across this receipt; later records in this run also stay Raw-only.
+        self._projection_defer_reason = reason
+        self._projection_deferred += 1
+        self._forget_pending(persisted.envelope)
+
     def _spool_persisted(self, persisted: _PersistedEnvelope) -> None:
         path = self._parser_spool_path
         if path is None:
             self._last_error = "parser spool is unavailable after raw write"
             self._parser_spool_failed_count += 1
-            self._forget_pending(persisted.envelope)
+            self._defer_projection(persisted, "SYSLOG_PARSER_SPOOL_WRITE_FAILED")
             return
         value = {
             "envelope": {
@@ -2382,22 +2413,36 @@ class SyslogUdpReceiver:
             "raw_line_number": persisted.raw_line_number,
             "raw_persist_time": persisted.raw_persist_time,
         }
+        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n"
+        size = len(encoded.encode("utf-8"))
         try:
             with self._disk_spool_lock:
                 handle = self._parser_spool_handle
                 if handle is None:
                     raise OSError("parser spool handle is closed")
-                handle.write(json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n")
+                if self._parser_spool_count == 0 and self._parser_spool_read_offset:
+                    # Only reuse the file when the reader has consumed the
+                    # entire prefix. Raw is the recovery authority.
+                    handle.flush()
+                    handle.seek(0)
+                    handle.truncate()
+                    self._parser_spool_read_offset = self._parser_spool_bytes = 0
+                    self._parser_spool_since_flush = 0
+                if self._parser_spool_bytes + size > self._PARSER_SPOOL_MAX_BYTES:
+                    self._defer_projection(persisted, "SYSLOG_PARSER_SPOOL_LIMIT")
+                    return
+                handle.write(encoded)
+                self._parser_spool_bytes += size
                 self._parser_spool_since_flush += 1
                 if self._parser_spool_since_flush >= self._SPOOL_FLUSH_BATCH_SIZE:
                     handle.flush()
                     self._parser_spool_since_flush = 0
+                self._parser_spool_count += 1
+                self._forget_pending(persisted.envelope)
         except OSError as exc:
             self._parser_spool_failed_count += 1
             self._last_error = f"{exc.__class__.__name__}: {exc}"
-            self._forget_pending(persisted.envelope)
-            return
-        self._parser_spool_count += 1
+            self._defer_projection(persisted, "SYSLOG_PARSER_SPOOL_WRITE_FAILED")
 
     def _next_parser_spooled(self) -> _PersistedEnvelope | None:
         path = self._parser_spool_path
@@ -2429,6 +2474,7 @@ class SyslogUdpReceiver:
                 payload=base64.b64decode(str(env["payload"])),
                 transport=str(env.get("transport") or "UDP"),
             )
+            self._track_pending(envelope)
             return _PersistedEnvelope(
                 envelope, dict(value.get("record") or {}),
                 str(value["raw_file_id"]), int(value["raw_line_number"]),
@@ -2445,6 +2491,14 @@ class SyslogUdpReceiver:
             or not self._parser_queue.empty()
             or self._parser_spool_count
         ):
+            if self._projection_backpressured:
+                if not self._flush_events():
+                    # Do not dequeue any further projection work. The writer
+                    # can continue until its existing bounded memory queue and
+                    # limited disk copy hand off to Raw-only recovery.
+                    time.sleep(self._PROJECTION_RETRY_SECONDS)
+                    continue
+                self._projection_backpressured = False
             from_memory = True
             try:
                 persisted = self._parser_queue.get_nowait()
@@ -2459,12 +2513,14 @@ class SyslogUdpReceiver:
                     self._flush_if_due()
                     continue
             try:
+                self._projection_input_count += 1
+                self._projection_input_bytes += len(persisted.envelope.payload)
                 self._process(persisted.envelope, persisted)
                 self._checkpoint_parsed_record(persisted)
                 self._parsed_count += 1
             except Exception as exc:
                 self._last_error = f"{exc.__class__.__name__}: {exc}"
-                self.repository.add_health_event(
+                self._report_pipeline_health(
                     run_id=self._run_id,
                     component="syslog_writer",
                     severity="error",
@@ -2925,10 +2981,18 @@ class SyslogUdpReceiver:
             return "COMPLETE", offset_ms
         return "COMPLETE", None
 
+    def _report_pipeline_health(self, **values: Any) -> None:
+        try:
+            self.repository.add_health_event(**values)
+        except Exception as exc:
+            # A secondary health write must not kill the parser during a
+            # temporarily unavailable projection database.
+            self._last_error = f"{exc.__class__.__name__}: {exc}"
+
     def _flush_if_due(self) -> None:
         self._refresh_spool_guard()
         if self._raw_write_failed_count > self._reported_raw_write_failed_count:
-            self.repository.add_health_event(
+            self._report_pipeline_health(
                 run_id=self._run_id,
                 component="syslog_raw_writer",
                 severity="error",
@@ -2945,7 +3009,7 @@ class SyslogUdpReceiver:
         pressure = queue_length / queue_capacity if queue_capacity else 0.0
         if pressure >= 0.8 and not self._reported_pressure:
             self._reported_pressure = True
-            self.repository.add_health_event(
+            self._report_pipeline_health(
                 run_id=self._run_id,
                 component="udp_receiver",
                 severity="warning",
@@ -2961,7 +3025,7 @@ class SyslogUdpReceiver:
         oldest_wait = self._oldest_pending_wait_seconds()
         if parser_pressure >= 0.8 and not self._reported_parser_pressure:
             self._reported_parser_pressure = True
-            self.repository.add_health_event(
+            self._report_pipeline_health(
                 run_id=self._run_id,
                 component="syslog_parser",
                 severity="warning",
@@ -2977,7 +3041,7 @@ class SyslogUdpReceiver:
             self._reported_parser_pressure = False
         if oldest_wait >= 30.0 and not self._reported_backlog_warning:
             self._reported_backlog_warning = True
-            self.repository.add_health_event(
+            self._report_pipeline_health(
                 run_id=self._run_id,
                 component="syslog_pipeline",
                 severity="warning",
@@ -2994,7 +3058,7 @@ class SyslogUdpReceiver:
         if self._dropped_count > self._reported_dropped_count:
             added = self._dropped_count - self._reported_dropped_count
             self._reported_dropped_count = self._dropped_count
-            self.repository.add_health_event(
+            self._report_pipeline_health(
                 run_id=self._run_id,
                 component="udp_receiver",
                 severity="warning",
@@ -3005,7 +3069,7 @@ class SyslogUdpReceiver:
                     "queue_capacity": self._queue.maxsize,
                 },
             )
-            self.repository.add_health_event(
+            self._report_pipeline_health(
                 run_id=self._run_id,
                 component="udp_receiver",
                 severity="warning",
@@ -3031,11 +3095,13 @@ class SyslogUdpReceiver:
             or self._raw_checkpoints
             or self._position_batch
         )
-        if len(self._event_batch) >= self._event_batch_size or (
-            projection_pending
-            and time.monotonic() - self._last_batch_at >= self._event_batch_interval
-        ):
-            self._flush_events()
+        full = (
+            max(len(self._event_batch), len(self._timeline_batch), self._projection_input_count) >= self._event_batch_size
+            or self._projection_input_bytes >= self._PROJECTION_INPUT_BYTES
+        )
+        if full or (projection_pending and time.monotonic() - self._last_batch_at >= self._event_batch_interval):
+            if not self._flush_events() and full:
+                self._projection_backpressured = True
 
     def _flush_events(self) -> bool:
         if (
@@ -3044,6 +3110,7 @@ class SyslogUdpReceiver:
             and not self._position_batch
             and not self._raw_checkpoints
         ):
+            self._projection_input_count = self._projection_input_bytes = 0
             return True
         started = time.perf_counter()
         events = list(self._event_batch)
@@ -3130,6 +3197,7 @@ class SyslogUdpReceiver:
                 self._projection_wait_raw_count += 1
                 if not self._writer.wait_registered(checkpoints, timeout=1.0):
                     self._projection_checkpoint_blocked_count += 1
+                    self._projection_index_state = "RAW_REGISTRATION_PENDING"
                     self._projection_error = (
                         self._writer.metadata_error_for(checkpoints)
                         or "raw file registration pending"
@@ -3144,6 +3212,12 @@ class SyslogUdpReceiver:
             )
         except Exception as exc:
             self._projection_failed_count += 1
+            error_code = getattr(exc, "sqlite_errorcode", None)
+            self._projection_index_state = (
+                "CORRUPT" if isinstance(error_code, int)
+                and error_code & 0xFF in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}
+                else "WRITE_BLOCKED"
+            )
             name = exc.__class__.__name__
             self._projection_failure_types[name] = self._projection_failure_types.get(name, 0) + 1
             if isinstance(exc, ValueError) and str(exc) == "ground unattended raw file not found":
@@ -3151,6 +3225,8 @@ class SyslogUdpReceiver:
             self._projection_error = f"{exc.__class__.__name__}: {exc}"
             return False
         self._projection_completed_count += 1
+        self._projection_index_state = "READY"
+        self._projection_input_count = self._projection_input_bytes = 0
         self._projection_checkpoint_advanced_count += len(checkpoints)
         self._projection_error = ""
         del self._event_batch[: len(events)]
@@ -3240,6 +3316,15 @@ class SyslogUdpReceiver:
                 break
             relative_path = str(row.get("relative_path") or "")
             path = _managed_regular_file(root, relative_path)
+            compressed = False
+            if path is None and row.get("gzip_path"):
+                path = _managed_regular_file(root, str(row["gzip_path"]))
+                compressed = path is not None
+                if compressed:
+                    # Closed files may already have been compressed/purged
+                    # while their projection was deferred. Verify unchanged
+                    # decoded bytes before replaying the registered fallback.
+                    _verify_compressed_raw(path, int(row.get("size_bytes") or 0), str(row.get("sha256") or ""))
             if path is None:
                 self.repository.upsert_raw_file(
                     {**row, "status": "MISSING", "parse_status": "MISSING"}
@@ -3251,8 +3336,8 @@ class SyslogUdpReceiver:
             event_batch: list[dict[str, Any]] = []
             timeline_batch: list[dict[str, Any]] = []
             position_batch: dict[str, dict[str, Any]] = {}
-            file_size = path.stat().st_size
-            with path.open("rb") as handle:
+            file_size = int(row["size_bytes"]) if compressed else path.stat().st_size
+            with (gzip.open(path, "rb") if compressed else path.open("rb")) as handle:
                 cursor, last_processed_offset = _seek_recovery_cursor(
                     handle,
                     line_cursor=persisted_cursor,

@@ -385,6 +385,8 @@ export interface GroundHealth {
   udp_unidentified_count: number; udp_identity_conflict_count: number; udp_last_received_at: string
   udp_queue_length: number; udp_queue_capacity: number; udp_dropped_count: number; udp_socket_error_count: number; raw_records_written: number; raw_bytes_written: number
   raw_last_write_duration_ms: number; database_pending_count: number; database_last_batch_duration_ms: number; open_file_count: number
+  projection_backpressured?: boolean; projection_index_state?: 'UNKNOWN' | 'RAW_REGISTRATION_PENDING' | 'WRITE_BLOCKED' | 'CORRUPT' | 'READY'; projection_input_bytes?: number; projection_deferred_count?: number; projection_defer_reason?: string
+  oldest_unprocessed_log_wait_partial?: boolean
   raw_write_failed_count: number; raw_write_rate_bytes_per_second: number
   ping_target_count: number; ping_process_count: number; deep_queue_length: number; archive_pending_count: number; ac_pollers: GroundAcPollerHealth[]
   ping_sample_rate_per_second: number | null; ping_last_sample_at: string; ping_sample_write_duration_ms: number | null; ping_worker_warnings: string[]
