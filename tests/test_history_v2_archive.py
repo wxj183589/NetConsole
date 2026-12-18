@@ -413,6 +413,7 @@ def test_archive_wmesh_reads_explicit_events_without_clock_or_peer_inference(tmp
             (12, {"receive_time": "2026-11-20T09:02:00.000001Z"}),  # Outside even at submillisecond edge.
             (13, {"receive_time": "2026-11-20T09:01:04Z", "previous_peer_mac": "02:00:00:00:00:01" + " " * 2000,
                   "raw_file_id": "X" * 2000, "section": "Y" * 4096}),
+            (14, {"receive_time": "2026-11-20T09:01:04.5Z", "raw_line_number": 0}),
             *[(i, {"receive_time": "2026-11-20T09:01:05Z"}) for i in range(20, 137)],
         ]:
             row = {**base, "id": row_id, "raw_line_number": row_id, **changes}
@@ -452,8 +453,16 @@ def test_archive_wmesh_reads_explicit_events_without_clock_or_peer_inference(tmp
         assert rows[6]["train_id"] == rows[6]["section"] == "" and rows[6]["raw_line_number"] is None
         assert rows[13]["raw_file_id"] is rows[13]["previous_peer_mac"] is rows[13]["section"] is None
         assert rows[13]["direction_status"] == "undetermined"
-        for extra, status in [({"expected_site_id": "external"}, 409), ({"mr_id": "all"}, 400),
-                              ({"start_time": "2026-11-20T09:00:00"}, 400), ({"end_time": "2026-11-23T09:00:00Z"}, 400)]:
+        assert rows[14]["evidence_flags"] == ["RAW_LOCATOR_MISSING"]
+        assert rows[14]["raw_file_id"] is None and rows[14]["raw_line_number"] is None
+        for extra, status in [
+            ({"expected_site_id": "external"}, 409), ({"mr_id": "all"}, 400),
+            ({"start_time": "2026-11-20T09:00:00"}, 400),
+            ({"start_time": "2026-11-20T09:00:00-0000"}, 400),
+            ({"start_time": "2026-11-20T09:00:00+00:60"}, 400),
+            ({"start_time": "0001-01-01T00:00:00+01:00"}, 400),
+            ({"end_time": "2026-11-23T09:00:00Z"}, 400),
+        ]:
             assert client.get(f"{url}/wmesh-switches", params=params | extra).status_code == status
         assert client.get(f"{url}/wmesh-switches", params=params | {"mr_id": "missing"}).json()["items"] == []
         legacy = client.get(url, params=params).json()

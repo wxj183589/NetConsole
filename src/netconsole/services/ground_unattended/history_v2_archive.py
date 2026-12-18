@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 from collections import Counter, OrderedDict
@@ -84,13 +85,13 @@ def _parse_time(value: str) -> datetime | None:
 
 
 def _explicit_clock(value: str) -> datetime | None:
-    if value.endswith("-00:00"):
+    if value.endswith("-00:00") or not re.search(r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\Z", value):
         return None
     try:
-        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        stamp = datetime.fromisoformat(value.removesuffix("Z") + "+00:00" if value.endswith("Z") else value)
+        return stamp.astimezone(timezone.utc) if stamp.tzinfo is not None else None
+    except (ValueError, OverflowError):
         return None
-    return stamp.astimezone(timezone.utc) if stamp.tzinfo is not None else None
 
 
 def _iso(value: str | None) -> str:
@@ -326,7 +327,8 @@ class GroundArchiveHistoryV2Service:
                 continue
             old = normalize_mac_key(row["previous_peer_mac"])
             new = normalize_mac_key(row["peer_mac"])
-            has_locator = bool(row["raw_file_id"]) and type(row["raw_line_number"]) is int and row["raw_line_number"] >= 0
+            has_locator = (bool(str(row["raw_file_id"] or "").strip())
+                           and type(row["raw_line_number"]) is int and row["raw_line_number"] >= 1)
             flags = []
             if not has_locator:
                 flags.append("RAW_LOCATOR_MISSING")
