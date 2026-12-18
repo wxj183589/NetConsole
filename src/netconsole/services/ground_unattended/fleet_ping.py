@@ -28,7 +28,12 @@ from netconsole.services.ground_unattended.syslog_runtime import (
     RawStreamWriter,
 )
 from netconsole.services.ground_unattended.schedule import resolve_timezone
-from netconsole.services.ground_unattended.heartbeat_v2 import HeartbeatRoster, HeartbeatV2Output, capture_generation
+from netconsole.services.ground_unattended.heartbeat_v2 import (
+    HeartbeatRawDrainIncomplete,
+    HeartbeatRoster,
+    HeartbeatV2Output,
+    capture_generation,
+)
 
 
 class _ProbeResults:
@@ -377,6 +382,7 @@ class FleetPingSupervisor:
                 )
         if self.collect_only:
             with self._lock:
+                self._require_no_finished_unsealed_generation_locked()
                 if self._run_id == run_id:
                     return
                 self._run_id = run_id
@@ -389,7 +395,6 @@ class FleetPingSupervisor:
                 self._shard_errors.clear()
                 self._shard_retry_at.clear()
                 self._shard_failures.clear()
-                self._unsealed_generations.clear()
             return
         self._recover_open_segments(run_id)
         self._bucket_timezone = self._configured_timezone()
@@ -780,8 +785,17 @@ class FleetPingSupervisor:
             return ()
         return tuple((ip, self._targets[ip].mr_id, self._targets[ip].address_role) for ip in targets)
 
+    def _require_no_finished_unsealed_generation_locked(self) -> None:
+        if self.collect_only:
+            still_writing = {
+                worker.generation for worker in self._workers.values() if worker.thread.is_alive()
+            }
+            if self._unsealed_generations - still_writing:
+                raise HeartbeatRawDrainIncomplete()
+
     def _reconcile_shards(self, addresses: tuple[str, ...]) -> None:
         with self._lock:
+            self._require_no_finished_unsealed_generation_locked()
             planned = self._plan_shards(addresses)
             old = dict(self._workers)
             rosters = {shard: self._capture_roster(targets) for shard, targets in planned.items()}
@@ -794,6 +808,9 @@ class FleetPingSupervisor:
                 if worker.thread.is_alive():
                     raise RuntimeError(f"Heartbeat shard stop pending: {shard_id}")
         with self._lock:
+            # A changed shard can exit with a failed seal while joining above.
+            # Do not let roster changes or expired retry backoff hide it.
+            self._require_no_finished_unsealed_generation_locked()
             replacements: dict[str, _ShardWorker] = {}
             for shard_id, shard_targets in planned.items():
                 current = old.get(shard_id)

@@ -28,6 +28,16 @@ from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 HeartbeatRoster = tuple[tuple[str, str, str], ...]
 
 
+HEARTBEAT_RAW_INCOMPLETE = "HEARTBEAT_RAW_INCOMPLETE"
+
+
+class HeartbeatRawDrainIncomplete(RuntimeError):
+    """A finished shard has no confirmed complete Raw generation."""
+
+    def __init__(self) -> None:
+        super().__init__(HEARTBEAT_RAW_INCOMPLETE)
+
+
 @dataclass(slots=True)
 class _TestBudget:
     lock: Lock = field(default_factory=Lock)

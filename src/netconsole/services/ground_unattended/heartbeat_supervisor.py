@@ -10,12 +10,17 @@ from collections import deque
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
+from math import isfinite
 from typing import Any
 
 from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.models.api.ground_unattended import HeartbeatConfigDTO, HeartbeatRuntimeDTO
 from netconsole.services.ground_unattended.fleet_ping import FleetPingSupervisor, FleetPingTarget
-from netconsole.services.ground_unattended.heartbeat_v2 import HeartbeatV2Output
+from netconsole.services.ground_unattended.heartbeat_v2 import (
+    HEARTBEAT_RAW_INCOMPLETE,
+    HeartbeatRawDrainIncomplete,
+    HeartbeatV2Output,
+)
 from netconsole.services.ground_unattended.heartbeat_state import (
     HeartbeatIpObservation, HeartbeatStateEngine, HeartbeatTarget,
     HeartbeatTransition, TrainConnectivityAggregator,
@@ -29,6 +34,7 @@ LOGGER = logging.getLogger(__name__)
 HEARTBEAT_STREAM_ID = "heartbeat-resident"
 _HEARTBEAT_PERSIST_BATCH_SIZE = 256
 _HEARTBEAT_EVENT_CAPACITY = 4096
+_CAPTURE_DRAIN_PENDING = "HEARTBEAT_DRAIN_PENDING"
 
 def _fair_persist_batch(items: list[str], *, after: str, limit: int) -> list[str]:
     """Select a bounded rotating slice so a busy prefix cannot starve later IDs."""
@@ -133,6 +139,8 @@ class HeartbeatSupervisor:
         self._restored = False
         self._fleet_started = False
         self._runtime_state = "STOPPED"
+        self._capture_shutdown_pending = False
+        self._capture_raw_incomplete = False
         self._last_error = ""
         self._last_success_at = ""
         self._enrichment = {}
@@ -148,6 +156,7 @@ class HeartbeatSupervisor:
 
     def start(self):
         with self._lifecycle_lock:
+            self._require_capture_admission()
             if self.running:
                 return
             self._stop_event.clear()
@@ -155,6 +164,8 @@ class HeartbeatSupervisor:
             self._thread.start()
 
     def close(self, timeout_seconds=30.0):
+        if self.collect_only:
+            return self._close_collect_only(timeout_seconds)
         with self._lifecycle_lock:
             self._stop_event.set()
             self._wake_event.set()
@@ -168,9 +179,59 @@ class HeartbeatSupervisor:
                 raise RuntimeError(f"Heartbeat workers did not stop: {result}")
             self._fleet_started = False
             self._applied_config = None
-            if not self.collect_only:
-                self._quiesce_heartbeat()
+            self._quiesce_heartbeat()
             self._runtime_state = "STOPPED"
+
+    def _require_capture_admission(self):
+        if self.collect_only:
+            if self._capture_raw_incomplete:
+                raise HeartbeatRawDrainIncomplete()
+            if self._capture_shutdown_pending:
+                raise RuntimeError(_CAPTURE_DRAIN_PENDING)
+
+    def _close_collect_only(self, timeout_seconds):
+        # Resident scheduling and all shard joins share one caller deadline.
+        budget = float(timeout_seconds)
+        if not isfinite(budget):
+            raise ValueError("finite Heartbeat shutdown budget required")
+        deadline = time.monotonic() + max(0.0, budget)
+        if not self._lifecycle_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise RuntimeError(_CAPTURE_DRAIN_PENDING)
+        try:
+            self._capture_shutdown_pending = True
+            self._stop_event.set()
+            self._wake_event.set()
+            if self._thread is not None:
+                self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
+                if self._thread.is_alive():
+                    raise RuntimeError(_CAPTURE_DRAIN_PENDING)
+                self._thread = None
+            self._stop_collect_only(timeout_seconds=max(0.0, deadline - time.monotonic()))
+            self._runtime_state = "STOPPED"
+            self._last_error = ""
+            self._capture_shutdown_pending = False
+        finally:
+            self._lifecycle_lock.release()
+
+    def _stop_collect_only(self, *, timeout_seconds=30.0):
+        result = self.fleet_ping.stop(timeout_seconds=timeout_seconds)
+        if not result.get("success"):
+            self._runtime_state = "HEARTBEAT_DEGRADED"
+            self._last_error = _CAPTURE_DRAIN_PENDING
+            raise RuntimeError(_CAPTURE_DRAIN_PENDING)
+        self._fleet_started = False
+        self._applied_config = None
+        if (
+            self._capture_raw_incomplete
+            or result.get("metadata_persisted") is not True
+            or result.get("unsealed_generation_count") != 0
+        ):
+            # Joined is not equivalent to a verified native output seal. Keep
+            # this owner fail-closed instead of rotating away unsealed evidence.
+            self._capture_raw_incomplete = True
+            self._runtime_state = "HEARTBEAT_DEGRADED"
+            self._last_error = HEARTBEAT_RAW_INCOMPLETE
+            raise HeartbeatRawDrainIncomplete()
 
     def config_updated(self):
         self._inventory_refresh_at = 0.0
@@ -201,14 +262,19 @@ class HeartbeatSupervisor:
         last_sample_at = self.fleet_ping.last_sample_at
         fleet_error = self.fleet_ping.last_error
         with self._heartbeat_lock:
+            capture_issue = None
+            if self.collect_only and self._capture_raw_incomplete:
+                capture_issue = HEARTBEAT_RAW_INCOMPLETE
+            elif self.collect_only and self._capture_shutdown_pending:
+                capture_issue = _CAPTURE_DRAIN_PENDING
             return HeartbeatRuntimeDTO(
-                state=("HEARTBEAT_DEGRADED" if self._runtime_state == "RUNNING" and
-                       (fleet_error or self._heartbeat_event_error or self._inventory_error) else self._runtime_state), enabled=self._config.enabled,
+                state=("HEARTBEAT_DEGRADED" if capture_issue or (self._runtime_state == "RUNNING" and
+                       (fleet_error or self._heartbeat_event_error or self._inventory_error)) else self._runtime_state), enabled=self._config.enabled,
                 target_count=target_count,
                 process_count=process_count,
                 last_sample_at=last_sample_at,
                 last_success_at=self._last_success_at,
-                last_error=self._last_error or fleet_error or self._heartbeat_event_error or self._inventory_error,
+                last_error=capture_issue or self._last_error or fleet_error or self._heartbeat_event_error or self._inventory_error,
                 pending_events=len(self._heartbeat_pending_events),
                 pending_loss_events=len(self._heartbeat_pending_loss_events),
             )
@@ -257,6 +323,7 @@ class HeartbeatSupervisor:
                     self.inventory_sync.synchronize(collection=collection)
 
     def _tick(self):
+        self._require_capture_admission()
         if not self._config_initialized:
             self._config = self.repository.initialize_heartbeat_config()
             self._config_initialized = True
@@ -333,26 +400,32 @@ class HeartbeatSupervisor:
     def _tick_collect_only(self):
         if not self._config.enabled:
             if self._fleet_started:
-                result = self.fleet_ping.stop()
-                if not result.get("success"):
-                    raise RuntimeError(f"Heartbeat disable pending: {result}")
-                self._fleet_started = False
-                self._applied_config = None
+                self._stop_collect_only()
             self._runtime_state = "DISABLED"
             return
         inventory_snapshot = self.repository.inventory_snapshot()
         desired = self._heartbeat_fleet_targets(snapshot=inventory_snapshot)
         self._ensure_fleet_config()
-        self.fleet_ping.update_targets(list(desired.values()))
+        try:
+            self.fleet_ping.update_targets(list(desired.values()))
+        except HeartbeatRawDrainIncomplete:
+            self._capture_raw_incomplete = True
+            # Another unaffected shard may still own a received response.
+            # Signal it and drain it rather than stopping on the first failure.
+            self._stop_collect_only()
+            raise
         self._runtime_state = "HEARTBEAT_DEGRADED" if self.fleet_ping.last_error else "RUNNING"
 
     def _ensure_fleet_config(self):
         if self._applied_config != self._config:
             if self._fleet_started:
-                result = self.fleet_ping.stop()
-                if not result.get("success"):
-                    raise RuntimeError(f"Heartbeat reconfigure pending: {result}")
-                self._fleet_started = False
+                if self.collect_only:
+                    self._stop_collect_only()
+                else:
+                    result = self.fleet_ping.stop()
+                    if not result.get("success"):
+                        raise RuntimeError(f"Heartbeat reconfigure pending: {result}")
+                    self._fleet_started = False
             self.fleet_ping.start(
                 run_id=HEARTBEAT_STREAM_ID, run_date="resident",
                 active_dir=self.paths.ground_unattended_root(self.site_id) / "heartbeat",

@@ -7,6 +7,8 @@ import json
 import os
 from tempfile import TemporaryDirectory
 from pathlib import Path
+from threading import Event
+from time import monotonic
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -25,7 +27,7 @@ from netconsole.services.ground_unattended.heartbeat_supervisor import (
     HEARTBEAT_STREAM_ID,
     HeartbeatSupervisor,
 )
-from netconsole.services.ground_unattended.heartbeat_v2 import HeartbeatV2Output
+from netconsole.services.ground_unattended.heartbeat_v2 import HeartbeatRawDrainIncomplete, HeartbeatV2Output
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 
 
@@ -71,11 +73,13 @@ def owner(monkeypatch, tmp_path, request):
             ],
         )
         repo.save_heartbeat_config(HeartbeatConfigDTO(enabled=True, warmup_seconds=0))
+        mode = getattr(request, "param", CollectionMode.STANDARD)
+        mode, expects_incomplete = mode if isinstance(mode, tuple) else (mode, False)
         sink = HeartbeatV2Output(
             "demo",
             SITE,
             run_root / "v2-capture",
-            mode=getattr(request, "param", CollectionMode.STANDARD),
+            mode=mode,
         )
         supervisor = HeartbeatSupervisor(
             paths,
@@ -88,7 +92,11 @@ def owner(monkeypatch, tmp_path, request):
         try:
             yield supervisor, sink.capture_root
         finally:
-            supervisor.close()
+            if expects_incomplete:
+                with pytest.raises(HeartbeatRawDrainIncomplete, match="HEARTBEAT_RAW_INCOMPLETE"):
+                    supervisor.close()
+            else:
+                supervisor.close()
 
 
 def _simulate(monkeypatch, root, output):
@@ -330,7 +338,7 @@ def test_collect_only_native_worker_closes_verified_generation_without_business(
     )
 
 
-@pytest.mark.parametrize("owner", [CollectionMode.COLLECT_ONLY], indirect=True)
+@pytest.mark.parametrize("owner", [(CollectionMode.COLLECT_ONLY, True)], indirect=True)
 def test_collect_only_failed_receipt_preserves_unsealed_prefix_and_health(
     owner, monkeypatch
 ):
@@ -364,3 +372,191 @@ def test_collect_only_failed_receipt_preserves_unsealed_prefix_and_health(
         and not result["metadata_persisted"]
         and result["unsealed_generation_count"] == 1
     )
+
+
+@pytest.mark.parametrize("owner", [CollectionMode.COLLECT_ONLY], indirect=True)
+def test_collect_only_worker_drain_shares_close_budget(owner, monkeypatch):
+    supervisor, root = owner
+    _ban_business(supervisor, monkeypatch)
+    _simulate(monkeypatch, root, _line(A))
+    ack_entered, ack_release = Event(), Event()
+    actual_commit = FileReceiptSink.commit
+
+    def delayed_ack(sink, item):
+        ack_entered.set()
+        if not ack_release.wait(3):
+            raise OSError("fixture never released raw receipt")
+        return actual_commit(sink, item)
+
+    monkeypatch.setattr(FileReceiptSink, "commit", delayed_ack)
+    supervisor.start()
+    try:
+        assert ack_entered.wait(2)
+        before = monotonic()
+        with pytest.raises(RuntimeError, match="HEARTBEAT_DRAIN_PENDING"):
+            supervisor.close(timeout_seconds=.05)
+        assert monotonic() - before < 1
+        status = supervisor.status()
+        assert status.state == "HEARTBEAT_DEGRADED" and status.process_count == 1
+        assert status.last_error == "HEARTBEAT_DRAIN_PENDING"
+        with pytest.raises(RuntimeError, match="HEARTBEAT_DRAIN_PENDING"):
+            supervisor.start()
+    finally:
+        ack_release.set()
+    supervisor.close(timeout_seconds=2)
+    assert supervisor.status().state == "STOPPED"
+    sink, stream = _capture_sink(root)
+    assert sink.verify_seal().confirmed_count == 1
+    assert sink.replay(ObservationKey(stream, 1)).received.capture.payload == _line(A)
+
+
+def _capture_sink(root):
+    [scope] = _load_scopes(root)
+    stream = StreamKey(**scope["stream"])
+    return FileReceiptSink(root, stream), stream
+
+
+@pytest.mark.parametrize("owner", [(CollectionMode.COLLECT_ONLY, True)], indirect=True)
+@pytest.mark.parametrize("keep_enabled", [False, True])
+def test_collect_only_missing_raw_ack_blocks_disable_configuration_and_restart(owner, monkeypatch, keep_enabled):
+    supervisor, root = owner
+    _ban_business(supervisor, monkeypatch)
+    children = _simulate(monkeypatch, root, _line(A) + _line(B))
+    commit = FileReceiptSink.commit
+
+    def failed(sink, item):
+        if item.key.sequence == 2:
+            raise OSError("fixture private diagnostic not exposed via status")
+        return commit(sink, item)
+
+    monkeypatch.setattr(FileReceiptSink, "commit", failed)
+    supervisor._tick()
+    _join(supervisor)
+    config = supervisor.repository.get_heartbeat_config()
+    supervisor.repository.save_heartbeat_config(
+        config.model_copy(update={"enabled": keep_enabled, "interval_ms": config.interval_ms + 100})
+    )
+    with pytest.raises(HeartbeatRawDrainIncomplete):
+        supervisor._tick()
+    status = supervisor.status()
+    assert status.state == "HEARTBEAT_DEGRADED" and status.last_error == "HEARTBEAT_RAW_INCOMPLETE"
+    assert status.process_count == status.pending_loss_events == 0
+    with pytest.raises(HeartbeatRawDrainIncomplete):
+        supervisor.close()
+    supervisor.repository.save_heartbeat_config(config)
+    with pytest.raises(HeartbeatRawDrainIncomplete):
+        supervisor.start()
+    with pytest.raises(HeartbeatRawDrainIncomplete):
+        supervisor._tick()
+    assert len(children) == 1
+    sink, stream = _capture_sink(root)
+    assert sink.replay(ObservationKey(stream, 1)).received.capture.payload == _line(A)
+    with pytest.raises(FileNotFoundError):
+        sink.replay(ObservationKey(stream, 2))
+    with pytest.raises(FileNotFoundError):
+        sink.verify_seal()
+
+
+@pytest.mark.parametrize("owner", [(CollectionMode.COLLECT_ONLY, True)], indirect=True)
+def test_collect_only_failed_seal_keeps_both_confirmed_address_responses(owner, monkeypatch):
+    supervisor, root = owner
+    _ban_business(supervisor, monkeypatch)
+    _simulate(monkeypatch, root, _line(A) + _line(B))
+    acked, end_capture, seal_attempted = Event(), Event(), Event()
+    actual_commit = FileReceiptSink.commit
+
+    def confirmed(sink, item):
+        receipt = actual_commit(sink, item)
+        if item.key.sequence == 2:
+            acked.set()
+            if not end_capture.wait(2):
+                raise OSError("test never permitted sealing")
+        return receipt
+
+    def cannot_seal(*args, **kwargs):
+        seal_attempted.set()
+        raise OSError("injected seal replacement failure")
+
+    monkeypatch.setattr(FileReceiptSink, "commit", confirmed)
+    monkeypatch.setattr(FileReceiptSink, "seal", cannot_seal)
+    supervisor._tick()
+    try:
+        assert acked.wait(2)
+        for worker in supervisor.fleet_ping._workers.values():
+            worker.stop_event.set()
+    finally:
+        end_capture.set()
+    _join(supervisor)
+    assert seal_attempted.is_set()
+    with pytest.raises(HeartbeatRawDrainIncomplete):
+        supervisor.close()
+    assert supervisor.status().last_error == "HEARTBEAT_RAW_INCOMPLETE"
+    sink, stream = _capture_sink(root)
+    assert [sink.replay(ObservationKey(stream, i)).received.capture.payload for i in (1, 2)] == [_line(A), _line(B)]
+    with pytest.raises(FileNotFoundError):
+        sink.verify_seal()
+
+
+@pytest.mark.parametrize("owner", [(CollectionMode.COLLECT_ONLY, True)], indirect=True)
+def test_collect_only_unsealed_exited_shard_does_not_retry_after_backoff(owner, monkeypatch):
+    supervisor, root = owner
+    _ban_business(supervisor, monkeypatch)
+    children = _simulate(monkeypatch, root, _line(A))
+    supervisor._tick()
+    _join(supervisor)
+    supervisor.fleet_ping._shard_retry_at.clear()
+    with pytest.raises(HeartbeatRawDrainIncomplete):
+        supervisor._tick()
+    assert len(children) == 1
+    assert supervisor.status().last_error == "HEARTBEAT_RAW_INCOMPLETE"
+    sink, stream = _capture_sink(root)
+    assert sink.replay(ObservationKey(stream, 1)).received.capture.payload == _line(A)
+
+
+@pytest.mark.parametrize("owner", [(CollectionMode.COLLECT_ONLY, True)], indirect=True)
+def test_collect_only_roster_switch_cannot_replace_old_shard_without_seal(owner, monkeypatch):
+    supervisor, root = owner
+    _ban_business(supervisor, monkeypatch)
+    children = _simulate(monkeypatch, root, _line(A))
+    first_ack, owner_published = Event(), Event()
+    actual_commit = FileReceiptSink.commit
+
+    def hold_until_roster_switch(sink, item):
+        receipt = actual_commit(sink, item)
+        first_ack.set()
+        if not owner_published.wait(2):
+            raise OSError("worker owner unavailable")
+        workers = tuple(supervisor.fleet_ping._workers.values())
+        if not workers or not workers[0].stop_event.wait(3):
+            raise OSError("roster rotation did not request a drain")
+        return receipt
+
+    def failing_seal(*args, **kwargs):
+        raise OSError("synthetic final seal failure")
+
+    monkeypatch.setattr(FileReceiptSink, "commit", hold_until_roster_switch)
+    monkeypatch.setattr(FileReceiptSink, "seal", failing_seal)
+    supervisor._tick()
+    assert first_ack.wait(2)
+    owner_published.set()
+    supervisor._tick()
+    assert supervisor.status().state == "RUNNING" and len(children) == 1
+    supervisor.repository.sync_inventory(
+        trains=[{"train_id": "train-1", "train_no": "001"}],
+        endpoints=[
+            {
+                "device_uuid": "mr-1", "train_id": "train-1", "mr_role": "CT",
+                "management_ip": B, "backup_management_ip": A,
+            }
+        ],
+    )
+    with pytest.raises(HeartbeatRawDrainIncomplete):
+        supervisor._tick()
+    assert len(children) == 1
+    assert supervisor.status().last_error == "HEARTBEAT_RAW_INCOMPLETE"
+    [scope] = _load_scopes(root)
+    assert [target["address_role"] for target in scope["metadata"]["targets"]] == ["PRIMARY", "BACKUP"]
+    sink, stream = _capture_sink(root)
+    assert sink.replay(ObservationKey(stream, 1)).received.capture.payload == _line(A)
+    with pytest.raises(FileNotFoundError):
+        sink.verify_seal()
