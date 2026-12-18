@@ -2509,6 +2509,8 @@ class GroundUnattendedApplicationService:
             or pipeline_stopped
             or run_state == "ERROR"
             or values.get("raw_write_failed_count")
+            or values.get("ingress_gap_recorded")
+            or values.get("ingress_spool_state") == "RECOVERY_REQUIRED"
             or values.get("udp_dropped_count")
             or values.get("dropped")
             or values.get("spool_guard_state") in {"CRITICAL", "EMERGENCY"}

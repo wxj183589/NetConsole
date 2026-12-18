@@ -42,6 +42,7 @@ from netconsole.services.ground_unattended.radio_control import (
     control_event_dedup_key,
 )
 from netconsole.services.ground_unattended.position_engine import PositionEngine
+from netconsole.services.ground_unattended.syslog_ingress_policy import ingress_evidence_paths, ingress_spool_budget
 from netconsole.services.ground_unattended.syslog_v2 import (
     BoundSyslogCapture, SYSLOG_V2_MAX_PAYLOAD, SyslogCaptureScope, SyslogV2Capture, SyslogWitnessUnavailable,
 )
@@ -806,6 +807,14 @@ class RawStreamWriter:
             if durable:
                 os.fsync(current.handle.fileno())
 
+    def sync_ingress_raw(self) -> None:
+        """Durably flush this writer's open Raw files before retiring an ingress batch."""
+        with self._files_lock:
+            self._flush_through_locked(
+                {current.file_id: current.record_count for current in self._files.values()},
+                durable=True,
+            )
+
     def close(self) -> int:
         with self._files_lock:
             return self._close_locked()
@@ -1417,6 +1426,14 @@ class SyslogUdpReceiver:
         self._parser_spool_bytes = 0
         self._parser_spool_since_flush = 0
         self._disk_queue_count = 0
+        self._ingress_spool_limit = self._ingress_spool_bytes = self._ingress_spool_reserve = 0
+        self._ingress_spool_rejected = 0
+        self._ingress_rejections_by_reason: dict[str, int] = {}
+        self._ingress_spool_reason = ""
+        self._ingress_spool_state = "LEGACY"
+        self._ingress_gap_path: Path | None = None
+        self._ingress_gap_recorded = self._ingress_gap_witness_failed = False
+        self._ingress_spool_blocked = False
         self._written_count = 0
         self._parsed_count = 0
         self._parse_success_count = 0
@@ -1466,8 +1483,11 @@ class SyslogUdpReceiver:
         spool_warning_percent: float = 70.0,
         spool_critical_percent: float = 85.0,
         spool_emergency_percent: float = 95.0,
+        ingress_spool_budget_kib: str | None = None,
+        ingress_spool_reserve_bytes: int = 0,
     ) -> None:
         capture = self._v2_capture
+        ingress_spool_limit_bytes = ingress_spool_budget(ingress_spool_budget_kib) if capture is None else 0
         if capture is not None:
             bound = capture.bind(self.site_id, run_id, active_dir, listen_host)
             if not self._v2_collect_only:
@@ -1520,6 +1540,14 @@ class SyslogUdpReceiver:
         self._reported_parser_pressure = False
         self._reported_backlog_warning = False
         self._disk_queue_count = 0
+        self._ingress_spool_limit = ingress_spool_limit_bytes
+        self._ingress_spool_reserve = max(0, int(ingress_spool_reserve_bytes))
+        self._ingress_spool_bytes = self._ingress_spool_rejected = 0
+        self._ingress_rejections_by_reason = {}
+        self._ingress_spool_reason = ""
+        self._ingress_spool_state = "READY" if self._ingress_spool_limit else "LEGACY"
+        self._ingress_gap_path = None
+        self._ingress_gap_recorded = self._ingress_gap_witness_failed = self._ingress_spool_blocked = False
         self._written_count = 0
         self._parsed_count = 0
         self._parse_success_count = 0
@@ -1597,11 +1625,41 @@ class SyslogUdpReceiver:
                 spool_dir = Path(active_dir) / "realtime" / "syslog" / "_spool"
                 spool_dir.mkdir(parents=True, exist_ok=True)
                 self._spool_dir = spool_dir
-                self._disk_spool_path = spool_dir / f"{run_id}.ndjson"
+                legacy_ingress = spool_dir / f"{run_id}.ndjson"
+                bounded_ingress, ingress_gap = ingress_evidence_paths(Path(active_dir), run_id)
+                self._disk_spool_path = legacy_ingress
+                if bound is None:
+                    # After an unclean exit a copy may overlap already written Raw. Never blindly
+                    # replay it, even if the operator disables the budget at the next start.
+                    if not bounded_ingress.is_symlink() and bounded_ingress.is_file():
+                        self._ingress_spool_bytes = bounded_ingress.stat().st_size
+                    if self._ingress_spool_bytes or (bounded_ingress.exists() and not bounded_ingress.is_file()) or bounded_ingress.is_symlink():
+                        self._ingress_spool_state = "RECOVERY_REQUIRED"
+                        self._ingress_spool_reason = "SYSLOG_INGRESS_UNCONFIRMED_COPY"
+                        raise OSError(self._ingress_spool_reason)
+                    self._ingress_gap_recorded = ingress_gap.exists() or ingress_gap.is_symlink()
+                    if self._ingress_gap_recorded:
+                        self._ingress_spool_reason = "SYSLOG_PRIOR_INGRESS_GAP"
+                if self._ingress_spool_limit:
+                    if legacy_ingress.is_symlink() or (legacy_ingress.exists() and legacy_ingress.stat().st_size):
+                        raise OSError("SYSLOG_INGRESS_LEGACY_COPY_PENDING")
+                    self._disk_spool_path = bounded_ingress
+                    self._ingress_gap_path = ingress_gap
+                    self._disk_spool_handle = bounded_ingress.open(
+                        "r+b" if bounded_ingress.exists() else "x+b", buffering=0,
+                    )
+                    self._disk_spool_read_handle = bounded_ingress.open("rb")
+                    opened = os.fstat(self._disk_spool_handle.fileno())
+                    named = bounded_ingress.stat(follow_symlinks=False)
+                    if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or opened.st_size
+                        or not os.path.samestat(opened, named)
+                        or not os.path.samestat(opened, os.fstat(self._disk_spool_read_handle.fileno()))):
+                        raise OSError("SYSLOG_INGRESS_UNMANAGED_COPY")
+                else:
+                    self._disk_spool_handle = legacy_ingress.open("a", encoding="utf-8", newline="\n")
+                    self._disk_spool_read_handle = legacy_ingress.open("r", encoding="utf-8")
                 self._parser_spool_path = spool_dir / f"{run_id}.parser.ndjson"
-                self._disk_spool_handle = self._disk_spool_path.open("a", encoding="utf-8", newline="\n")
                 self._parser_spool_handle = self._parser_spool_path.open("a", encoding="utf-8", newline="\n")
-                self._disk_spool_read_handle = self._disk_spool_path.open("r", encoding="utf-8")
                 self._parser_spool_read_handle = self._parser_spool_path.open("r", encoding="utf-8")
                 # Recount records left by an unclean exit so workers replay the spool.
                 self._disk_queue_count = _line_count(self._disk_spool_path)
@@ -1724,10 +1782,20 @@ class SyslogUdpReceiver:
         writer_finished = writer_thread is None or not writer_thread.is_alive()
         closed_file_count = 0
         if writer_finished and self._writer is not None:
-            closed_file_count = self._writer.close()
-            metadata_flushed = self._writer.flush_metadata(
-                timeout=max(0.0, deadline - time.monotonic())
-            )
+            if self._ingress_spool_limit and not self._disk_queue_count:
+                self._retire_bounded_ingress()
+            try:
+                closed_file_count = self._writer.close()
+            except (OSError, ValueError):
+                if not self._ingress_spool_limit:
+                    raise
+                with self._disk_spool_lock:
+                    self._block_bounded_ingress("SYSLOG_INGRESS_RAW_SEAL_FAILED")
+                metadata_flushed = False
+            else:
+                metadata_flushed = self._writer.flush_metadata(
+                    timeout=max(0.0, deadline - time.monotonic())
+                )
             if not metadata_flushed:
                 self._last_error = self._writer.metadata_error or "syslog raw metadata did not flush"
         else:
@@ -1769,6 +1837,7 @@ class SyslogUdpReceiver:
                 "closed_file_count": closed_file_count,
                 "received_count": self._received_count,
                 "dropped_count": self._dropped_count,
+                **self._ingress_spool_metrics(),
                 "metadata_flushed": metadata_flushed,
                 "compression_flushed": compression_flushed,
             }
@@ -1776,7 +1845,7 @@ class SyslogUdpReceiver:
         if not self._projection_deferred:
             self._drain_remaining()
         with self._disk_spool_lock:
-            if self._disk_queue_count == 0 and self._disk_spool_handle is not None:
+            if not self._ingress_spool_limit and self._disk_queue_count == 0 and self._disk_spool_handle is not None:
                 self._disk_spool_handle.seek(0)
                 self._disk_spool_handle.truncate()
                 self._disk_spool_handle.flush()
@@ -1789,6 +1858,10 @@ class SyslogUdpReceiver:
         if settled_batch:
             self._projection_backpressured = False
         projection_flushed = settled_batch and not self._projection_deferred
+        if self._ingress_gap_witness_failed:
+            self._ingress_gap_witness_failed = False
+            self._record_ingress_gap(self._ingress_spool_reason or "SYSLOG_PRIOR_INGRESS_GAP")
+        ingress_result = self._ingress_spool_metrics()
         self._disk_queue_count = 0
         self._parser_spool_count = 0
         self._writer = None
@@ -1808,6 +1881,8 @@ class SyslogUdpReceiver:
                 and projection_flushed
                 and metadata_flushed
                 and compression_flushed
+                and not ingress_result["ingress_spool_bytes"]
+                and not self._ingress_spool_blocked
             ),
             "udp_port_released": udp_port_released,
             "alive_thread_names": [],
@@ -1823,8 +1898,12 @@ class SyslogUdpReceiver:
             "received_count": self._received_count,
             "dropped_count": self._dropped_count,
             "raw_write_failed_count": self._raw_write_failed_count,
+            **ingress_result,
             "data_complete": (
                 self._dropped_count == 0 and self._written_count == self._received_count
+                and not ingress_result["ingress_spool_bytes"]
+                and not ingress_result["ingress_gap_recorded"]
+                and not self._ingress_spool_blocked
                 and (self._v2_capture is None or not self._v2_tcp_frame_rejected and not self._udp_receive_error_count
                      and not self._v2_capture_witness_failed)
             ),
@@ -2021,6 +2100,7 @@ class SyslogUdpReceiver:
             "raw_file_size": self._raw_file_size,
             "last_write_time": self._last_write_time,
             **spool_metrics,
+            **self._ingress_spool_metrics(),
             "spool_guard_state": self._spool_guard_state,
             "spool_warning_percent": self._spool_warning_percent,
             "spool_critical_percent": self._spool_critical_percent,
@@ -2277,6 +2357,16 @@ class SyslogUdpReceiver:
                     self._written_count += 1
                     self._last_write_time = envelope.receive_time
                     return
+            if self._ingress_spool_limit:
+                with self._disk_spool_lock:
+                    if self._ingress_spool_blocked:
+                        self._reject_bounded_ingress("SYSLOG_INGRESS_RECOVERY_REQUIRED", "RECOVERY_REQUIRED")
+                        return
+                    # All queued memory is older than the first spill. New ingress
+                    # must follow the disk tail until that older backlog is written.
+                    if self._disk_queue_count:
+                        self._spool_envelope(envelope)
+                        return
             self._track_pending(envelope)
             try:
                 self._queue.put_nowait(envelope)
@@ -2287,7 +2377,7 @@ class SyslogUdpReceiver:
                 self._spool_envelope(envelope)
 
     def _spool_envelope(self, envelope: UdpEnvelope) -> None:
-        """Persist overflow before returning to recv loop; raw evidence is never dropped."""
+        """Stage overflow for the Raw writer; a failed admission is not a Raw receipt."""
 
         path = self._disk_spool_path
         if path is None:
@@ -2302,12 +2392,16 @@ class SyslogUdpReceiver:
             "source_receive_sequence": envelope.source_receive_sequence,
             "payload": base64.b64encode(envelope.payload).decode("ascii"),
         }
+        serialized = json.dumps(payload, separators=(",", ":")) + "\n"
+        if self._ingress_spool_limit:
+            self._append_bounded_ingress(serialized.encode("ascii"))
+            return
         try:
             with self._disk_spool_lock:
                 handle = self._disk_spool_handle
                 if handle is None:
                     raise OSError("UDP spool handle is closed")
-                handle.write(json.dumps(payload, separators=(",", ":")) + "\n")
+                handle.write(serialized)
                 self._disk_spool_since_flush += 1
                 if self._disk_spool_since_flush >= self._SPOOL_FLUSH_BATCH_SIZE:
                     handle.flush()
@@ -2316,6 +2410,159 @@ class SyslogUdpReceiver:
         except OSError as exc:
             self._last_error = f"{exc.__class__.__name__}: {exc}"
             self._dropped_count += 1
+
+    def _ingress_spool_metrics(self) -> dict[str, Any]:
+        return {
+            "ingress_spool_limit_bytes": self._ingress_spool_limit,
+            "ingress_spool_bytes": self._ingress_spool_bytes,
+            "ingress_spool_pending_count": self._disk_queue_count if self._ingress_spool_limit else 0,
+            "ingress_spool_rejected_count": self._ingress_spool_rejected,
+            "ingress_spool_rejected_by_reason": dict(self._ingress_rejections_by_reason),
+            "ingress_spool_state": self._ingress_spool_state,
+            "ingress_spool_reason": self._ingress_spool_reason,
+            "ingress_gap_recorded": self._ingress_gap_recorded,
+            "ingress_gap_witness_failed": self._ingress_gap_witness_failed,
+        }
+
+    def _record_ingress_gap(self, reason: str) -> None:
+        path = self._ingress_gap_path
+        if path is None or self._ingress_gap_recorded or self._ingress_gap_witness_failed:
+            return
+        try:
+            # One small, sticky witness per run. Counters remain session metrics;
+            # a recovered marker alone never pretends to know a total loss count.
+            with path.open("xb") as witness:
+                witness.write((reason + "\n").encode("ascii"))
+                witness.flush()
+                os.fsync(witness.fileno())
+        except FileExistsError:
+            pass
+        except OSError:
+            # A nearly full/failed volume may not accept even a witness. Keep
+            # the in-memory verdict + reject this session's archive regardless.
+            self._last_error = "SYSLOG_INGRESS_GAP_WITNESS_WRITE_FAILED"
+            self._ingress_gap_witness_failed = True
+            return
+        self._ingress_gap_recorded = True
+
+    def _reject_bounded_ingress(self, reason: str, state: str) -> None:
+        self._ingress_spool_rejected += 1
+        self._ingress_rejections_by_reason[reason] = self._ingress_rejections_by_reason.get(reason, 0) + 1
+        self._dropped_count += 1
+        self._ingress_spool_state = state
+        self._last_error = self._ingress_spool_reason = reason
+        self._record_ingress_gap(reason)
+
+    def _append_bounded_ingress(self, row: bytes) -> None:
+        with self._disk_spool_lock:
+            handle, path = self._disk_spool_handle, self._disk_spool_path
+            maximum = self._ingress_spool_limit
+            if self._ingress_spool_bytes + len(row) > maximum:
+                self._reject_bounded_ingress("SYSLOG_INGRESS_SPOOL_LIMIT", "SATURATED")
+                return
+            if handle is None or path is None:
+                self._reject_bounded_ingress("SYSLOG_INGRESS_SPOOL_WRITE_FAILED", "IO_BLOCKED")
+                return
+            try:
+                free = shutil.disk_usage(path.parent).free
+            except OSError:
+                self._reject_bounded_ingress("SYSLOG_INGRESS_DISK_UNKNOWN", "IO_BLOCKED")
+                return
+            if free - len(row) < self._ingress_spool_reserve:
+                self._reject_bounded_ingress("SYSLOG_INGRESS_DISK_RESERVE", "DISK_RESERVE")
+                return
+            offset = self._ingress_spool_bytes
+            try:
+                handle.seek(offset)
+                if handle.write(row) != len(row):
+                    raise OSError("short Syslog ingress spool write")
+            except OSError:
+                # Count only this unadmitted record as dropped. Earlier complete
+                # rows remain queued and are never touched by the rollback.
+                try:
+                    handle.truncate(offset)
+                except OSError:
+                    self._ingress_spool_blocked = True
+                    try:
+                        self._ingress_spool_bytes = os.fstat(handle.fileno()).st_size
+                    except OSError:
+                        pass
+                self._reject_bounded_ingress(
+                    "SYSLOG_INGRESS_SPOOL_WRITE_FAILED",
+                    "RECOVERY_REQUIRED" if self._ingress_spool_blocked else "IO_BLOCKED",
+                )
+                return
+            self._ingress_spool_bytes += len(row)
+            self._disk_queue_count += 1
+            self._ingress_spool_state = "BUFFERING"
+
+    def _peek_bounded_ingress(self) -> tuple[UdpEnvelope | None, int]:
+        with self._disk_spool_lock:
+            if not self._disk_queue_count:
+                return None, 0
+            handle = self._disk_spool_read_handle
+            try:
+                if handle is None:
+                    raise OSError("missing Syslog ingress reader")
+                handle.seek(self._disk_spool_read_offset)
+                # Max legacy UDP frame is 65535 bytes; check absolute row bound
+                # and require the full generated NDJSON record before proceeding.
+                line = handle.readline(min(self._ingress_spool_limit + 1, 128 * 1024))
+                if not line.endswith(b"\n"):
+                    raise ValueError("incomplete Syslog ingress record")
+                value = json.loads(line)
+                if not isinstance(value, dict) or value.get("transport") not in {"UDP", "TCP"}:
+                    raise ValueError("invalid Syslog ingress record")
+                envelope = UdpEnvelope(
+                    source_ip=str(value["source_ip"]),
+                    source_port=int(value["source_port"]),
+                    receive_time=str(value["receive_time"]),
+                    transport=value["transport"],
+                    global_receive_sequence=int(value["global_receive_sequence"]),
+                    source_receive_sequence=int(value["source_receive_sequence"]),
+                    payload=base64.b64decode(value["payload"], validate=True),
+                )
+                return envelope, handle.tell()
+            except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+                self._block_bounded_ingress("SYSLOG_INGRESS_SPOOL_READ_FAILED")
+                return None, 0
+
+    def _block_bounded_ingress(self, reason: str) -> None:
+        self._ingress_spool_blocked = True
+        self._ingress_spool_state = "RECOVERY_REQUIRED"
+        self._last_error = self._ingress_spool_reason = reason
+
+    def _retire_bounded_ingress(self) -> None:
+        if self._disk_queue_count or not self._ingress_spool_bytes or self._ingress_spool_blocked:
+            return
+        writer = self._writer
+        if writer is None:
+            return
+        try:
+            # No replay is in flight: only this writer may acknowledge a row.
+            # Enqueue can continue during the barrier, but a new disk row then
+            # vetoes truncation. This is not a cross-file atomic commit.
+            writer.sync_ingress_raw()
+            if not writer.flush_metadata(timeout=0.1):
+                return
+            with self._disk_spool_lock:
+                if self._disk_queue_count or self._ingress_spool_blocked:
+                    return
+                handle = self._disk_spool_handle
+                if handle is None:
+                    raise OSError("missing Syslog ingress writer")
+                handle.truncate(0)
+                handle.seek(0)
+                reader = self._disk_spool_read_handle
+                if reader is not None:
+                    # An end-relative seek discards the buffered read-ahead before
+                    # this inode starts serving the next epoch.
+                    reader.seek(0, os.SEEK_END)
+                self._disk_spool_read_offset = self._ingress_spool_bytes = 0
+                self._ingress_spool_state = "READY"
+        except OSError:
+            with self._disk_spool_lock:
+                self._block_bounded_ingress("SYSLOG_INGRESS_RETIRE_FAILED")
 
     def _next_spooled(self) -> UdpEnvelope | None:
         path = self._disk_spool_path
@@ -2353,19 +2600,34 @@ class SyslogUdpReceiver:
 
     def _writer_loop(self) -> None:
         while not self._stop.is_set() or not self._queue.empty() or self._disk_queue_count:
-            # Drain durable overflow before polling the memory queue.  A
-            # timeout-first loop turns disk replay into a 20 records/sec
-            # throttle under burst load.
+            # Preserve the legacy priority when not opted in. The bounded
+            # policy instead drains older memory, then the newer disk tail.
             from_memory = False
-            envelope = self._next_spooled()
+            ingress_offset = 0
+            if self._ingress_spool_limit:
+                with self._disk_spool_lock:
+                    if self._ingress_spool_blocked:
+                        return
+                    try:
+                        envelope = self._queue.get_nowait()
+                        from_memory = True
+                    except queue.Empty:
+                        envelope, ingress_offset = self._peek_bounded_ingress()
+                        if self._ingress_spool_blocked:
+                            return
+            else:
+                envelope = self._next_spooled()
+                if envelope is not None:
+                    self._disk_queue_count = max(0, self._disk_queue_count - 1)
             if envelope is None:
+                if self._ingress_spool_limit:
+                    self._retire_bounded_ingress()
                 from_memory = True
                 try:
                     envelope = self._queue.get(timeout=0.05)
                 except queue.Empty:
                     continue
-            else:
-                self._disk_queue_count = max(0, self._disk_queue_count - 1)
+            elif not from_memory:
                 self._track_pending(envelope)
             if envelope is None:
                 continue
@@ -2386,9 +2648,22 @@ class SyslogUdpReceiver:
                     self._raw_write_error = f"{exc.__class__.__name__}: {exc}"
                     self._last_error = self._raw_write_error
                     self._raw_write_failed_count += 1
-                    self._dropped_count += 1
                     self._forget_pending(envelope)
+                    if ingress_offset:
+                        # Write may have succeeded partially. Do not acknowledge,
+                        # delete or replay the ambiguous row past this point.
+                        with self._disk_spool_lock:
+                            self._block_bounded_ingress("SYSLOG_INGRESS_RAW_RECEIPT_UNCONFIRMED")
+                        return
+                    self._dropped_count += 1
+                    if self._ingress_spool_limit:
+                        self._record_ingress_gap("SYSLOG_RAW_WRITE_FAILED")
                     continue
+                if ingress_offset:
+                    with self._disk_spool_lock:
+                        self._disk_spool_read_offset = ingress_offset
+                        self._disk_queue_count -= 1
+                    self._retire_bounded_ingress()
                 raw_persist_time = str(
                     getattr(self._writer, "last_raw_persist_time", "")
                     or datetime.now().astimezone().isoformat(timespec="milliseconds")
@@ -2417,6 +2692,10 @@ class SyslogUdpReceiver:
             except Exception as exc:
                 self._last_error = f"{exc.__class__.__name__}: {exc}"
                 self._forget_pending(envelope)
+                if ingress_offset:
+                    with self._disk_spool_lock:
+                        self._block_bounded_ingress("SYSLOG_INGRESS_RAW_RECEIPT_UNCONFIRMED")
+                    return
             finally:
                 if from_memory:
                     try:
@@ -3137,37 +3416,55 @@ class SyslogUdpReceiver:
         if self._dropped_count > self._reported_dropped_count:
             added = self._dropped_count - self._reported_dropped_count
             self._reported_dropped_count = self._dropped_count
-            self._report_pipeline_health(
-                run_id=self._run_id,
-                component="udp_receiver",
-                severity="warning",
-                code="UDP_QUEUE_OVERFLOW",
-                message=f"UDP 有界队列已丢弃 {added} 条报文",
-                details={
-                    "dropped_total": self._dropped_count,
-                    "queue_capacity": self._queue.maxsize,
-                },
-            )
-            self._report_pipeline_health(
-                run_id=self._run_id,
-                component="udp_receiver",
-                severity="warning",
-                code="SYSLOG_DROPPED",
-                message=f"Syslog 队列已丢弃 {added} 条报文",
-                details={
-                    "dropped_total": self._dropped_count,
-                    "queue_capacity": self._queue.maxsize,
-                },
-            )
-            self._timeline_batch.append(
-                {
-                    "run_id": self._run_id,
-                    "event_type": "udp_queue_overflow",
-                    "severity": "warning",
-                    "title": "UDP 接收队列溢出",
-                    "message": f"新增丢弃 {added} 条，累计 {self._dropped_count} 条",
-                }
-            )
+            if self._ingress_spool_limit:
+                # The opted-in transport-neutral reason totals stay in Health and
+                # the stop receipt. Persist the first-loss witness, not per-frame rows.
+                if self._reported_dropped_count == added:
+                    self._report_pipeline_health(
+                        run_id=self._run_id,
+                        component="syslog_spool",
+                        severity="error",
+                        code="SYSLOG_INGRESS_GAP",
+                        message="Syslog 入口出现接收缺口，本轮不能完整归档",
+                        details=self._ingress_spool_metrics(),
+                    )
+            else:
+                self._report_legacy_dropped(added)
+        self._flush_projection_if_due()
+
+    def _report_legacy_dropped(self, added: int) -> None:
+        self._report_pipeline_health(
+            run_id=self._run_id,
+            component="udp_receiver",
+            severity="warning",
+            code="UDP_QUEUE_OVERFLOW",
+            message=f"UDP 有界队列已丢弃 {added} 条报文",
+            details={
+                "dropped_total": self._dropped_count,
+                "queue_capacity": self._queue.maxsize,
+            },
+        )
+        self._report_pipeline_health(
+            run_id=self._run_id,
+            component="udp_receiver",
+            severity="warning",
+            code="SYSLOG_DROPPED",
+            message=f"Syslog 队列已丢弃 {added} 条报文",
+            details={
+                "dropped_total": self._dropped_count,
+                "queue_capacity": self._queue.maxsize,
+            },
+        )
+        self._timeline_batch.append(
+            {
+                "run_id": self._run_id,
+                "event_type": "udp_queue_overflow",
+                "severity": "warning",
+                "title": "UDP 接收队列溢出",
+                "message": f"新增丢弃 {added} 条，累计 {self._dropped_count} 条",
+            }
+        )
+    def _flush_projection_if_due(self) -> None:
         projection_pending = bool(
             self._event_batch
             or self._timeline_batch

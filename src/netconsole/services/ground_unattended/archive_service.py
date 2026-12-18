@@ -25,6 +25,7 @@ from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
 )
 from netconsole.services.ground_unattended.schedule import resolve_timezone
+from netconsole.services.ground_unattended.syslog_ingress_policy import pending_ingress_evidence
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,8 @@ class GroundUnattendedArchiveService:
         archive_dir = self.paths.ground_unattended_archives_dir(self.site_id)
         archive_dir.mkdir(parents=True, exist_ok=True)
         archive_id = f"archive_{run_id}"
+        if pending_ingress_evidence(active_dir, run_id):
+            return ArchiveResult(archive_id, False, "Syslog 入口有缺口或暂存待核验，不能完整归档")
         # New archives are run-scoped.  The legacy date-only path remains
         # readable through the persisted archive row, but must never be
         # reused by a later same-day run.

@@ -823,6 +823,15 @@ class GroundHealthDTO(ApiModel):
     memory_queue_size: int = 0
     memory_queue_capacity: int = 0
     disk_queue_count: int = 0
+    ingress_spool_limit_bytes: int = 0
+    ingress_spool_bytes: int = 0
+    ingress_spool_pending_count: int = 0
+    ingress_spool_rejected_count: int = 0
+    ingress_spool_rejected_by_reason: dict[str, int] = Field(default_factory=dict)
+    ingress_spool_state: str = "LEGACY"
+    ingress_spool_reason: str = ""
+    ingress_gap_recorded: bool = False
+    ingress_gap_witness_failed: bool = False
     parser_queue_size: int = 0
     parser_queue_capacity: int = 0
     raw_writer_queue_length: int = 0

@@ -77,6 +77,25 @@ describe('system health page', () => {
     expect(wrapper.text()).toContain('解析副本损坏，需从原始记录恢复')
     wrapper.unmount()
   })
+  it('separates bounded arrival staging, irreversible refusal and still unconfirmed backlog', async () => {
+    const health = ref({
+      status: 'CRITICAL', received: 106, written: 101, parsed: 101, dropped: 3,
+      ingress_spool_state: 'SATURATED', ingress_spool_limit_bytes: 2048, ingress_spool_bytes: 1950,
+      ingress_spool_pending_count: 2, ingress_spool_rejected_count: 3, ingress_gap_recorded: true,
+      ingress_spool_reason: 'SYSLOG_INGRESS_SPOOL_LIMIT',
+    })
+    state.health = health
+    const wrapper = render()
+    expect(wrapper.text()).toContain('106 / 101 / 101')
+    expect(wrapper.text()).toContain('1950 B / 2048 B')
+    expect(wrapper.text()).toContain('待原始落盘 2 · 本次拒收 3')
+    expect(wrapper.text()).toContain('曾发生接收缺口，本轮不能完整归档')
+    expect(wrapper.text()).not.toContain('暂存记录未确认，已保留待核验')
+    health.value = { ...health.value, ingress_spool_state: 'RECOVERY_REQUIRED' }
+    await nextTick()
+    expect(wrapper.text()).toContain('暂存记录未确认，已保留待核验')
+    wrapper.unmount()
+  })
   it('updates rendered metric units and poll statistics when the language changes', async () => {
     state.health = ref({
       status: 'HEALTHY', dropped: 4, disk_queue_count: 2, spool_files: 3,

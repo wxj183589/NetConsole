@@ -395,6 +395,9 @@ export interface GroundHealth {
   receiver_alive: boolean; writer_alive: boolean; parser_alive: boolean
   received: number; written: number; parsed: number; parse_success_count: number; parse_error_count: number; parse_ignored_count: number; parser_rate_per_second: number; db_saved: number; dropped: number
   memory_queue_size: number; memory_queue_capacity: number; disk_queue_count: number
+  ingress_spool_limit_bytes?: number; ingress_spool_bytes?: number; ingress_spool_pending_count?: number; ingress_spool_rejected_count?: number
+  ingress_spool_state?: string; ingress_spool_reason?: string; ingress_gap_recorded?: boolean; ingress_gap_witness_failed?: boolean
+  ingress_spool_rejected_by_reason?: Record<string, number>
   parser_queue_size: number; parser_queue_capacity: number; raw_writer_queue_length: number; oldest_unprocessed_log_wait_seconds: number; parser_spool_failed_count: number
   position_update_count: number; position_updates_per_second: number; position_duplicate_count: number; position_out_of_order_count: number
   position_latency_p50_ms: number | null; position_latency_p95_ms: number | null; position_latency_p99_ms: number | null

@@ -40,6 +40,15 @@ function projectionDeferReason(code: string | undefined): string {
         <article><span>{{ t('ground.v2.syslog_received_written_parsed', 'Syslog 接收 / 原始写入 / 解析') }}</span><strong>{{ health?.received ?? '—' }} / {{ health?.written ?? '—' }} / {{ health?.parsed ?? '—' }}</strong><small>{{ t('ground.v2.ingested', '入库') }} {{ health?.db_saved ?? '—' }} · {{ t('ground.v2.health_dropped', '丢弃') }} {{ health?.dropped ?? '—' }}</small></article>
         <article><span>UDP Receiver / Writer / Parser</span><strong>{{ alive(health?.receiver_alive) }} / {{ alive(health?.writer_alive) }} / {{ alive(health?.parser_alive) }}</strong><small>{{ health?.udp_listen_address || '—' }}</small></article>
         <article><span>Raw Queue</span><strong>{{ health?.memory_queue_size ?? '—' }} / {{ health?.memory_queue_capacity ?? '—' }}</strong></article>
+        <article v-if="health?.ingress_spool_limit_bytes || health?.ingress_gap_recorded || health?.ingress_spool_state === 'RECOVERY_REQUIRED'">
+          <span>{{ t('ground.v2.ingress_spool_budget', 'Syslog 入口暂存（不是原始档案）') }}</span>
+          <strong>{{ bytes(health.ingress_spool_bytes ?? 0) }} / {{ health.ingress_spool_limit_bytes ? bytes(health.ingress_spool_limit_bytes) : '—' }}</strong>
+          <small>{{ t('ground.v2.ingress_pending', '待原始落盘') }} {{ health?.ingress_spool_pending_count ?? '—' }} · {{ t('ground.v2.ingress_rejected', '本次拒收') }} {{ health?.ingress_spool_rejected_count ?? '—' }}</small>
+          <small v-if="health.ingress_spool_reason">{{ health.ingress_spool_reason }}</small>
+          <small v-if="health.ingress_gap_witness_failed" class="health-error">{{ t('ground.v2.ingress_gap_witness_failed', '磁盘未能保存缺口标记') }}</small>
+          <small v-if="health.ingress_gap_recorded || health.ingress_spool_rejected_count" class="health-error">{{ t('ground.v2.ingress_gap', '曾发生接收缺口，本轮不能完整归档') }}</small>
+          <small v-if="health.ingress_spool_state === 'RECOVERY_REQUIRED'" class="health-error">{{ t('ground.v2.ingress_recovery_required', '暂存记录未确认，已保留待核验') }}</small>
+        </article>
         <article><span>Parser Queue</span><strong>{{ health?.parser_queue_size ?? '—' }} / {{ health?.parser_queue_capacity ?? '—' }}</strong><small>{{ t('ground.v2.spool_pending', '待回放 Spool') }} {{ t('ground.v2.health_item_count', '{count} 个').replace('{count}', String(health?.disk_queue_count ?? '—')) }}</small></article>
         <article><span>{{ t('ground.v2.spool_disk', 'Spool / 磁盘') }}</span><strong>{{ health ? bytes(health.spool_bytes) : '—' }} / {{ health?.disk_usage_percent ?? '—' }}%</strong><small>{{ t('ground.v2.health_file_count', '{count} 个文件').replace('{count}', String(health?.spool_files ?? '—')) }} · {{ t('ground.v2.health_protection', '保护') }} {{ groundStatusLabel(health?.spool_guard_state) }}</small></article>
         <article><span>{{ t('ground.v2.last_write_segment', '最近写入 / 当前分段') }}</span><strong>{{ health?.last_write_time || '—' }}</strong><small>{{ health?.raw_file || '—' }} · {{ health ? bytes(health.raw_file_size) : '—' }}</small></article>

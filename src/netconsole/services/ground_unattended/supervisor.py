@@ -70,6 +70,10 @@ from netconsole.services.ground_unattended.schedule import (
 from netconsole.services.ground_unattended.boot_config import MrSyslogConfigService
 from netconsole.services.ground_unattended.arp_collection import GroundArpCollector
 from netconsole.services.ground_unattended.arp_identity import GroundMrIdentityService
+from netconsole.services.ground_unattended.syslog_ingress_policy import (
+    INGRESS_SPOOL_ENV,
+    pending_ingress_evidence,
+)
 from netconsole.services.ground_unattended.syslog_runtime import (
     SyslogUdpReceiver,
     recover_raw_files,
@@ -2938,12 +2942,21 @@ class GroundUnattendedSupervisor:
         if not bool(syslog_result.get("success")):
             deferred = bool(syslog_result.get("projection_deferred_count") and syslog_result.get("data_complete")
                             and not syslog_result.get("alive_thread_names"))
-            code = "SYSLOG_PROJECTION_DEFERRED" if deferred else "SYSLOG_STOP_TIMEOUT"
-            message = (
-                "Syslog 原始记录已保存，部分结构化解析待恢复，未完成归档"
-                if deferred else "Syslog 接收线程或队列未能安全停止"
+            ingress_pending = bool(
+                not syslog_result.get("alive_thread_names")
+                and (syslog_result.get("ingress_spool_bytes")
+                     or syslog_result.get("ingress_spool_state") == "RECOVERY_REQUIRED")
             )
-            stop_state = "FAILED" if deferred else "TIMED_OUT"
+            if ingress_pending:
+                code = "SYSLOG_INGRESS_RECOVERY_REQUIRED"
+                message = "Syslog 入口暂存尚未确认，已保留供恢复，未完成归档"
+            elif deferred:
+                code = "SYSLOG_PROJECTION_DEFERRED"
+                message = "Syslog 原始记录已保存，部分结构化解析待恢复，未完成归档"
+            else:
+                code = "SYSLOG_STOP_TIMEOUT"
+                message = "Syslog 接收线程或队列未能安全停止"
+            stop_state = "FAILED" if deferred or ingress_pending else "TIMED_OUT"
             component_failures.append(
                 {"component": "syslog", "code": code, "message": message, "state": stop_state}
             )
@@ -2953,7 +2966,7 @@ class GroundUnattendedSupervisor:
                 percent=45,
                 message=message,
                 result={
-                    "syslog_stop_state": "PROJECTION_DEFERRED" if deferred else stop_state,
+                    "syslog_stop_state": "INGRESS_RECOVERY_REQUIRED" if ingress_pending else "PROJECTION_DEFERRED" if deferred else stop_state,
                     "ping": ping_result,
                     "syslog": syslog_result,
                 },
@@ -2970,7 +2983,8 @@ class GroundUnattendedSupervisor:
                     "syslog": syslog_result,
                 },
             )
-        if syslog_result.get("data_complete") is False:
+        active_dir = self.paths.ground_unattended_active_dir(self.site_id, str(run["run_date"]))
+        if syslog_result.get("data_complete") is False or pending_ingress_evidence(active_dir, run_id):
             component_failures.append({
                 "component": "syslog",
                 "code": "SYSLOG_RAW_INCOMPLETE",
@@ -3357,6 +3371,8 @@ class GroundUnattendedSupervisor:
                     or os.environ.get("NETCONSOLE_GROUND_SYSLOG_TCP") == "1"
                 ),
                 queue_capacity=profile.udp_queue_capacity,
+                ingress_spool_budget_kib=os.environ.get(INGRESS_SPOOL_ENV),
+                ingress_spool_reserve_bytes=int(profile.storage_critical_free_gb * 1024**3),
                 flush_records=profile.raw_flush_record_count,
                 flush_interval_seconds=profile.raw_flush_interval_seconds,
                 event_batch_size=profile.event_batch_size,
