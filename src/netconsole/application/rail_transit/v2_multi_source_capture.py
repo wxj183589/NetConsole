@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from threading import Event, Lock, Thread
 from time import monotonic
+from types import MethodType
 
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -106,6 +107,29 @@ def _combine(results: tuple[CollectionProgress, ...]) -> CollectionProgress:
     )
 
 
+def bind_segment_confirmation(
+    confirm: Callable[[Received], DurableReceipt], segment: FileReceiptSink | None,
+) -> Callable[[Received], DurableReceipt]:
+    """Count a receipt only if the segment we will seal owns this exact observation."""
+    if segment is None or (
+        isinstance(confirm, MethodType) and confirm.__self__ is segment and confirm.__func__ is FileReceiptSink.commit
+    ):
+        # The ordinary sink checks the full immutable observation in its own commit.
+        return confirm
+
+    def confirm_and_verify(item: Received) -> DurableReceipt:
+        receipt = confirm(item)
+        verified = segment.replay(item.key)
+        # A callback may manage a catalog or a second root with the same StreamKey.
+        # Matching the bytes alone cannot distinguish independently timed samples.
+        if (type(receipt) is not DurableReceipt or verified.received != item
+                or verified.receipt.key != receipt.key or verified.receipt.raw != receipt.raw):
+            raise ValueError("registered segment did not confirm this observation")
+        return receipt
+
+    return confirm_and_verify
+
+
 def _run_lane(
     lane: CaptureLane, *, engine: CollectionEngine, stop: Event, deadline: float,
     pressure: Callable[[], Pressure] | None, observe: Callable[[CollectionProgress], None],
@@ -125,7 +149,8 @@ def _run_lane(
 
     outcome = engine.execute(
         CollectionMode.COLLECT_ONLY, stream=lane.stream, stop=stop, timeout_s=remaining,
-        selectors=lane.selectors, acquire=acquire, persist=lane.confirm, pressure=pressure, observe=observe,
+        selectors=lane.selectors, acquire=acquire, persist=bind_segment_confirmation(lane.confirm, lane.segment),
+        pressure=pressure, observe=observe,
     )
     if lane.segment is None:
         return outcome

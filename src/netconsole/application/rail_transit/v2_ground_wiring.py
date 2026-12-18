@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Event, Lock
 
 from netconsole.application.rail_transit.v2_multi_source_capture import (
-    MultiSourceCapturePlan, MultiSourceCaptureResult, execute_capture_plan,
+    MultiSourceCapturePlan, MultiSourceCaptureResult, bind_segment_confirmation, execute_capture_plan,
 )
 from netconsole.core.v2_collection_engine import (
     Capture,
@@ -283,7 +283,7 @@ class GroundV2Wiring:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "导出必须使用本地登记的封段和目标", status_code=409)
         outcome = self.engine.execute(
             CollectionMode.COLLECT_ONLY, stream=opts.stream, stop=stop, timeout_s=5,
-            selectors=opts.selectors, acquire=opts.read, persist=opts.confirm,
+            selectors=opts.selectors, acquire=opts.read, persist=bind_segment_confirmation(opts.confirm, opts.segment),
             pressure=self._pressure if self.resource_probe is not None else None, observe=observe,
         )
         if opts.segment is None:

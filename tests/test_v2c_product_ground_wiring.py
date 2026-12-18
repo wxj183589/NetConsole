@@ -17,7 +17,7 @@ from netconsole.core.ping.fping_v5_parser import parse_fping_v5_json_line
 from netconsole.core.runtime_environment import repository_workspace_root
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.site_identity import DEFAULT_SITE
-from netconsole.core.v2_collection_engine import Capture, CollectionEngine
+from netconsole.core.v2_collection_engine import Capture, CollectionEngine, Received
 from netconsole.core.v2_identity_contract import (
     CaptureFormat,
     ObservationEnvelope,
@@ -38,7 +38,7 @@ def uid(n):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="product Raw slice is POSIX TEST only")
-@pytest.mark.parametrize("transfer_case", ["export", "write_failure", "pressure_after_seal", "cancel_at_seal"])
+@pytest.mark.parametrize("transfer_case", ["export", "write_failure", "pressure_after_seal", "cancel_at_seal", "old_receipt"])
 def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch, transfer_case):
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
@@ -94,6 +94,9 @@ def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch, tra
             return Capture(fixture, CaptureFormat.PROCESS_OUTPUT_BYTES, TargetRole.PRIMARY)
 
         def confirm(response):
+            if transfer_case == "old_receipt":
+                # Simulate a callback returning an earlier, otherwise byte-identical observation.
+                return sink.commit(Received(response.key, response.selector, response.attempt, response.capture, 7))
             receipt = sink.commit(response)
             shadow.record(ObservationEnvelope(
                 response.key, receipt.raw, response.capture.format, "c03.test-fping", response.capture.role,
@@ -142,6 +145,16 @@ def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch, tra
             assert collected.status_code == 202
             assert collected.json()["state"] == ("COMPLETED" if transfer_case == "export" else "ERROR"), collected.text
             stage = collected.json()["progress"]
+            if transfer_case == "old_receipt":
+                assert (stage["received"], stage["persisted"], stage["last_issue"]) == (
+                    1, 0, "DURABILITY_UNCONFIRMED",
+                )
+                assert (stage["raw_segment_state"], stage["raw_transfer_state"]) == ("NOT_SEALED", "NOT_EXPORTED")
+                with pytest.raises(FileNotFoundError):
+                    sink.verify_seal()
+                assert sink.replay(key).received.host_received_ns == 7
+                assert not transfer.exists()
+                return
             assert stage["raw_segment_state"] == "SEALED"
             transfer_status, expected_issue = {
                 "export": ("EXPORTED", None),
@@ -496,7 +509,8 @@ def test_product_isolated_standard_strict_body_receipts_before_real_parser_and_p
 
 
 @pytest.mark.skipif(os.name != "posix", reason="product multi-source capture requires isolated POSIX")
-def test_actual_ground_managed_mode_starts_two_scoped_sources_in_one_task(monkeypatch):
+@pytest.mark.parametrize("binding", ["direct", "wrapper", "missing", "stale"])
+def test_actual_ground_managed_mode_starts_two_scoped_sources_in_one_task(monkeypatch, binding):
     from threading import Barrier
     from time import monotonic, sleep
 
@@ -510,7 +524,7 @@ def test_actual_ground_managed_mode_starts_two_scoped_sources_in_one_task(monkey
         monkeypatch.delenv(key, raising=False)
     task = repository_workspace_root() / "test-data" / "NetConsole" / "_runs" / "c13-multi-source-product"
     task.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=task) as tmp:
+    with tempfile.TemporaryDirectory(dir=task) as tmp, tempfile.TemporaryDirectory(dir=task) as other:
         root = Path(tmp).resolve()
         active, job_dir = root / "active", root / "jobs"
         job_dir.mkdir(mode=0o700)
@@ -523,6 +537,7 @@ def test_actual_ground_managed_mode_starts_two_scoped_sources_in_one_task(monkey
         both_running = Barrier(2, timeout=3)
         payload = b"same bytes, noninterchangeable source roles\r\n"
         lanes = []
+        old = None
         for name, source, role, kind in (
             ("quick_ping", 2, TargetRole.PRIMARY, CaptureFormat.PROCESS_OUTPUT_BYTES),
             ("syslog", 5, TargetRole.UNKNOWN, CaptureFormat.SYSLOG_APPLICATION_BYTES),
@@ -535,7 +550,18 @@ def test_actual_ground_managed_mode_starts_two_scoped_sources_in_one_task(monkey
                 both_running.wait()
                 return Capture(payload, f, r)
 
-            lanes.append(CaptureLane(name, scope, (name,), read, sink.commit, kind, role, segment=sink))
+            confirm = sink.commit
+            if name == "syslog" and binding != "direct":
+                destination = sink if binding == "wrapper" else FileReceiptSink(Path(other) / "v2-capture", scope)
+                if binding == "stale":
+                    # Same key, bytes, role and selector. Only the receive clock differs.
+                    old = Received(ObservationKey(scope, 1), name, 1, Capture(payload, kind, role), 1234)
+                    sink.commit(old)
+
+                def confirm(item, *, store=destination):
+                    return store.commit(item)
+
+            lanes.append(CaptureLane(name, scope, (name,), read, confirm, kind, role, segment=sink))
         plan = MultiSourceCapturePlan(shadow.site, tuple(lanes))
         wiring = GroundV2Wiring(DEFAULT_SITE, shadow.site, CollectionEngine(), capture_plan=lambda: plan, runs=runs)
         app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=active), ground_v2_wiring=wiring)
@@ -550,14 +576,33 @@ def test_actual_ground_managed_mode_starts_two_scoped_sources_in_one_task(monkey
                 if action["state"] in ("COMPLETED", "FAILED", "CANCELLED"):
                     break
                 sleep(0.02)
-            assert action["state"] == "COMPLETED", action
+            good = binding in {"direct", "wrapper"}
+            assert action["state"] == ("COMPLETED" if good else "FAILED"), action
             progress = action["progress"]
-            assert (progress["received"], progress["persisted"], progress["parsed"], progress["projected"]) == (2, 2, 0, 0)
+            assert (progress["received"], progress["persisted"], progress["parsed"], progress["projected"]) == (
+                2, 2 if good else 1, 0, 0,
+            )
             assert "raw_segment_state" not in progress and "raw_transfer_state" not in progress
             assert [(item["name"], item["persisted"], item["raw_segment_state"]) for item in progress["source_counts"]] == [
-                ("quick_ping", 1, "SEALED"), ("syslog", 1, "SEALED")
+                ("quick_ping", 1, "SEALED"), ("syslog", 1 if good else 0, "SEALED" if good else "NOT_SEALED")
             ]
+            if not good:
+                assert progress["failed"] == 1 and progress["last_issue"] == "DURABILITY_UNCONFIRMED"
+                assert progress["source_counts"][1]["last_issue"] == "DURABILITY_UNCONFIRMED"
         for lane in lanes:
+            if lane.name == "syslog" and not good:
+                with pytest.raises(FileNotFoundError):
+                    lane.segment.verify_seal()
+                alternate = destination.replay(ObservationKey(lane.stream, 1)).received
+                assert alternate.capture.payload == payload
+                if old is None:
+                    with pytest.raises(FileNotFoundError):
+                        lane.segment.replay(ObservationKey(lane.stream, 1))
+                else:
+                    assert lane.segment.replay(old.key).received == old
+                    assert alternate.host_received_ns != old.host_received_ns
+                continue
+            assert lane.segment.verify_seal().confirmed_count == 1
             item = lane.segment.replay(ObservationKey(lane.stream, 1)).received
             assert (item.capture.format, item.capture.role, item.capture.payload) == (
                 lane.expected_format, lane.expected_role, payload,
