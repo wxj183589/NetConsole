@@ -253,8 +253,14 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
             pytest.fail("isolated managed run did not terminate")
 
         with TestClient(app) as client:
-            modes = client.get(API + "/execution-modes").json()["modes"]
-            collect = next(row for row in modes if row["mode"] == "COLLECT_ONLY")
+            caps = client.get(API + "/execution-modes").json()
+            assert caps["can_resources"] is True
+            collect = next(row for row in caps["modes"] if row["mode"] == "COLLECT_ONLY")
+            resource_url = API + "/execution-resources"
+            stats = client.get(resource_url, params={"expected_site_id": DEFAULT_SITE})
+            assert stats.status_code == 200, stats.text
+            assert stats.json()["disk_free_bytes"] > 0 and stats.json()["sqlite_lock_wait_ms"] is None
+            assert client.get(resource_url, params={"expected_site_id": "different"}).status_code == 409
             assert collect["can_status"] and collect["can_stop"]
             started = client.post(API + "/start", json=payload)
             assert started.status_code == 202 and entered.wait(4), started.text

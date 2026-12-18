@@ -22,7 +22,7 @@ from netconsole.core.v2_collection_engine import (
 from netconsole.core.v2_collection_resources import Pressure, ResourceBudget, decide_pressure
 from netconsole.core.v2_identity_contract import _uuid
 from netconsole.models.api.ground_unattended import (
-    GroundActionResponseDTO, GroundMeasuredModeResponseDTO, GroundModeProgressDTO,
+    GroundActionResponseDTO, GroundMeasuredModeResponseDTO, GroundModeProgressDTO, GroundModeResourceDTO,
 )
 from netconsole.services.v2_collection_resource_probe import IsolatedResourceProbe
 from netconsole.services.v2_ground_run_registry import GroundRunRegistry
@@ -95,12 +95,19 @@ class GroundV2Wiring:
             offline_replay=self._replay if self.replay is not None or self.optical_replay is not None else None,
             status=self.runs.status if self.runs is not None else None,
             stop=self.runs.stop if self.runs is not None else None,
+            resources=self._resources if self.resource_probe is not None else None,
         )
 
     def close(self) -> None:
         if self.runs is not None:
             if not self.runs.close():
                 raise TimeoutError("Ground V2 cooperative stop still pending")
+
+    def _resources(self, site: str) -> GroundModeResourceDTO:
+        if site != self.legacy_site or self.resource_probe is None:
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "资源探针未绑定此局点", status_code=409)
+        sample = self.resource_probe.sample()
+        return GroundModeResourceDTO.from_sample(site, sample, pressure=decide_pressure(sample, self.budget))
 
     def _pressure(self) -> Pressure:
         return decide_pressure(self.resource_probe.sample(), self.budget)
