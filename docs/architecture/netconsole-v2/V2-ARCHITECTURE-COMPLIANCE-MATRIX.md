@@ -97,12 +97,12 @@
 
 | 原编号 | 原场景 | 证据索引 | 状态 | 下一次实验 / 外部验收 |
 |---|---|---|---|---|
-| T01 | 全线交换机与 FIT-AP 并发采集 | C,F | UNVERIFIED | 模拟分源不等于全线交换机/FIT-AP 并发，记录连接上限及结束释放 |
+| T01 | 全线交换机与 FIT-AP 并发采集 | C,F | PARTIAL | [F22](../../development/V2-F22-trackside-product-concurrency.md) 在实际注册任务及合成设备通道观察总连接峰值 3、交换机+AP 并行、计划外不接触、取消不再准入及原文保留。普通 FIT-AP 原文仍为批次、非逐命令确认；未验真实全线、Windows 或现场。 |
 | T02 | 首次光衰更新及后续重复更新 | F,E | PARTIAL | [D19](D19-trackside-dom-sample-time.md) 区分两侧采样证据；[E16](E16-trackside-optical-first-write.md) 合成设备的实际任务首轮/重复落盘对账并复现外部写锁等待/拒绝，未证现场首次卡顿根因。 |
 | T03 | 无人值守与历史回放同时运行 | C,H | PARTIAL | [D25](D25-ground-standard-archive-overlap.md) 同一 TEST app 内 STANDARD 模拟采集与只读历史归档重叠；断连不留下错误范围、8 条已持久 Raw 不撤销，C11 可排空。未验 F11 装配同机、现场和长稳。 |
 | T04 | 主备 IP 独立数据对账 | B,C | PARTIAL | 9 号线既有证据及 F15 合成原生 Heartbeat 的已登记主备与 0/NULL 验证是局部证据，不代替完整多源与现场对账。 |
 | T05 | MR 原始日志百万级流式解析 | C15 | PARTIAL | [D28](D28-online-mr-mesh-bounded-split.md) 独立候选对 999,999 行合成旧格式做输入分块，全部字段与原字节 SHA 同；实际产品链只对照 6/240 块，候选未启用。整链融合、影子身份及 Windows 尚未验证。[D30](D30-online-mr-database-summary-response.md) 单独修复既有摘要路由的 DTO 500，不用于替代百万解析验收。 |
-| T06 | MR 日志事后导入及历史补充关联 | C,H | PARTIAL | [D31](D31-online-mr-late-source-rebuild.md) 实际 Worker 修复迟到原文被相同 Schema 误略过；已读回独立时间、追加及历史有效期，失败保留原库。现行 stat 指纹非内容 SHA，设备时钟旧 DTO 兼容风险未修，不代表通用导入或现场。 |
+| T06 | MR 日志事后导入及历史补充关联 | C,H | PARTIAL | [D31](D31-online-mr-late-source-rebuild.md) 实际 Worker 修复迟到原文被相同 Schema 误略过；已读回独立时间、追加及历史有效期，失败保留原库。现行 stat 指纹非内容 SHA。[D33](D33-online-mr-main-link-clock-provenance.md) 将主链路设备报告、采集前缀与来源未知区分，保留旧字段及排序；不代表通用导入或现场。 |
 | T07 | 车辆段、停车场及车站业务完整性 | F,C15 | PARTIAL | [F21](F21-trackside-typed-location.md) 用实际 HTTP 和导出 Worker 对账三类型：同名站/段以稳定归属统计光衰、原按名称筛选仍双命中，空场保留零项，错站拒绝。本证据为合成产品路径，不替代真实线路、全功能或 Windows。 |
 | T08 | A → B → A 多次局点切换 | C15,F | PARTIAL | [D24](D24-trackside-site-switch.md) 两 TEST 站同键轨旁 AP、真实热切、浏览器取消及旧 Ground 工作者退出已验；不代替全模块 / 实地采集退出或 Windows。 |
 | T09 | 主机无 FIT-AP、从机独立发现后汇总 | B,X | PARTIAL | [F19](../../development/V2-F19-fit-ap-field-return.md) 在两套隔离产品通过明确的现场发行/回传接口和独立 SHA，保留 FIT-AP 物理实体与两个 AC 关联；同名同址不同实体、未携带对象保留，重放 0。[D32](D32-field-return-storage-panel.md) 增加现有桌面面板显式手工核验与失效处理。普通轻量包不携带此权威，物理多机、Windows、签名认证仍未验。 |

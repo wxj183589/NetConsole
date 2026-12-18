@@ -67,13 +67,7 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
 
     def stage_progress(stage: str, message: str | None = None, details: Mapping[str, object] | None = None) -> None:
         payload = _progress_fields(details or {})
-        context.structured_progress(
-            stage,
-            0,
-            0,
-            str(message or "正在更新轨旁 AP 光衰"),
-            **payload,
-        )
+        context.progress(stage, 0, 0, {"message": str(message or "正在更新轨旁 AP 光衰"), **payload})
 
     result = collect_trackside_optical(
         repository,
