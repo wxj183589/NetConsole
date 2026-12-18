@@ -146,3 +146,28 @@ def test_link_destination_refused_and_durability_fault_reported(sink, monkeypatc
             transfer.export_sealed_transfer(sink, uncertain)
     assert transfer.verify_sealed_transfer(uncertain, expected=report.pin) == report
     assert not list(archive.parent.glob("*.tmp"))
+
+
+def test_export_stages_each_source_pair_once_and_still_verifies_completed_archive(sink, monkeypatch):
+    store, audit = FileReceiptSink._replay_locked, transfer._verified
+    checked, verified = [], []
+    for seq in (9, 10, 11):
+        sink.commit(item(seq))
+    seal = sink.seal(first_sequence=9, confirmed_count=3)
+
+    def count_source(self, key, *args, **kwargs):
+        checked.append(key.sequence)
+        return store(self, key, *args, **kwargs)
+
+    def count_stage(file, **kwargs):
+        report = audit(file, **kwargs)
+        verified.append(report)
+        return report
+
+    target = sink.root.parent / "v2-transfer"
+    target.mkdir(mode=0o700)
+    monkeypatch.setattr(FileReceiptSink, "_replay_locked", count_source)
+    monkeypatch.setattr(transfer, "_verified", count_stage)
+    actual = transfer.export_sealed_transfer(sink, target / "valid.zip")
+    assert actual.seal == seal and verified == [actual]
+    assert checked == [9, 10, 11]

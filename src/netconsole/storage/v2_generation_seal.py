@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 
@@ -56,8 +57,10 @@ def _receipt_hasher(stream: StreamKey, expected: range, descriptor_digest: str |
     return digest
 
 
-def _summary(sink: FileReceiptSink, expected: range) -> GenerationSeal:
-    """Call with exclusive generation lock held; verify all names and both file halves."""
+def _summary(
+    sink: FileReceiptSink, expected: range, *, stage_pair: Callable[[bytes, bytes], None] | None = None,
+) -> GenerationSeal:
+    """Verify each pair under lock. An optional visitor writes only to a private, unpublished stage."""
     count = 0
     ignored_stage = False
     with os.scandir(sink.stream_root) as entries:
@@ -107,6 +110,8 @@ def _summary(sink: FileReceiptSink, expected: range) -> GenerationSeal:
         total += verified.receipt.raw.byte_length
         # Each receipt is exactly one ASCII canonical JSON object and pins raw SHA+length.
         digest.update(receipt + b"\n")
+        if stage_pair is not None:
+            stage_pair(receipt, verified.received.capture.payload)
     return GenerationSeal(sink.stream, expected.start, len(expected), total, descriptor_digest, digest.hexdigest())
 
 

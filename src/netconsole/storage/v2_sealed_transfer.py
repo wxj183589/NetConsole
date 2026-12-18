@@ -317,9 +317,6 @@ def _archive(sink: FileReceiptSink, file: BinaryIO) -> GenerationSeal:
     marker = _read(sink.stream_root / _GENERATION_SEAL, _MAX_RECEIPT)
     declared = json.loads(marker)
     expected = _range(declared["first_sequence"], declared["confirmed_count"])
-    seal = _summary(sink, expected)
-    if _encode(seal) != marker:
-        raise ValueError("source does not match its confirmed seal")
     try:
         descriptor = _read(sink.stream_root / _SOURCE_DESCRIPTOR, _SOURCE_DESCRIPTOR_LIMIT)
     except FileNotFoundError:
@@ -328,13 +325,16 @@ def _archive(sink: FileReceiptSink, file: BinaryIO) -> GenerationSeal:
     size = 0
     with ZipFile(file, "w", compression=ZIP_STORED, allowZip64=False) as archive:
         with archive.open(_zip_info(_DATA), "w") as member:
-            for sequence in expected:
-                verified, metadata = sink._replay_locked(ObservationKey(seal.stream, sequence))
-                raw = verified.received.capture.payload
+            def stage_pair(metadata: bytes, raw: bytes) -> None:
+                nonlocal size
                 for value in (_FRAME.pack(len(metadata), len(raw)), metadata, raw):
                     size += len(value)
                     digest.update(value)
                     member.write(value)
+
+            seal = _summary(sink, expected, stage_pair=stage_pair)
+            if _encode(seal) != marker:
+                raise ValueError("source does not match its confirmed seal")
         archive.writestr(_zip_info(_MANIFEST), _wire({
             "profile": PROFILE, "seal": asdict(seal),
             "source_descriptor_b64": base64.b64encode(descriptor).decode("ascii") if descriptor is not None else None,
