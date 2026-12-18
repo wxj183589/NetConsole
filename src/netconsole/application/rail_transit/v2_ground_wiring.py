@@ -9,6 +9,7 @@ from threading import Event
 from netconsole.core.v2_collection_engine import (
     Capture,
     CollectionEngine,
+    CollectionIssue,
     CollectionMode,
     CollectionProgress,
     DurableReceipt,
@@ -23,6 +24,7 @@ from netconsole.models.api.ground_unattended import (
     GroundMeasuredModeResponseDTO,
     GroundModeProgressDTO,
 )
+from netconsole.services.v2_h3c_optical_replay import H3COpticalReplay
 from netconsole.services.ground_unattended.application_service import GroundUnattendedError, GroundV2ModePorts
 
 
@@ -56,6 +58,7 @@ class GroundV2Wiring:
     # Factories run/recover only an explicitly enrolled local TEST job.
     capture: Callable[[], CapturePorts] | None = None
     replay: Callable[[], ReplayPorts] | None = None
+    optical_replay: H3COpticalReplay | None = None
 
     def __post_init__(self) -> None:
         _uuid(self.authority_site)
@@ -65,7 +68,13 @@ class GroundV2Wiring:
             raise ValueError("a single exact product site must be enrolled")
         if type(self.engine) is not CollectionEngine:
             raise ValueError("bounded collection engine required")
-        if not any(callable(x) for x in (self.capture, self.replay)):
+        if self.optical_replay is not None and (
+            type(self.optical_replay) is not H3COpticalReplay
+            or self.replay is not None
+            or self.optical_replay.scope != (self.legacy_site, self.authority_site)
+        ):
+            raise ValueError("optical replay must be the only replay capability and match the two site pins")
+        if not (self.optical_replay or any(callable(x) for x in (self.capture, self.replay))):
             raise ValueError("explicit Ground capabilities required")
 
     def ports(self, site_name: str) -> GroundV2ModePorts | None:
@@ -73,7 +82,7 @@ class GroundV2Wiring:
             return None
         return GroundV2ModePorts(
             collect_only=self._capture if self.capture is not None else None,
-            offline_replay=self._replay if self.replay is not None else None,
+            offline_replay=self._replay if self.replay is not None or self.optical_replay is not None else None,
         )
 
     def _require_scope(self, site: str, stream: StreamKey) -> None:
@@ -93,7 +102,24 @@ class GroundV2Wiring:
         ), CollectionMode.COLLECT_ONLY)
 
     def _replay(self, site: str) -> GroundActionResponseDTO:
-        if site != self.legacy_site or self.replay is None:
+        if site != self.legacy_site:
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 回放任务绑定不可用", status_code=409)
+        if self.optical_replay is not None:
+            # Existing Ground action can expose the explicitly scoped, completed
+            # offline job without any use of its live acquisition configuration.
+            try:
+                accepted, worker = self.optical_replay.run(record_failure=lambda _ticket, _issue: None)
+            except (ValueError, OSError, TimeoutError) as exc:
+                raise GroundUnattendedError(
+                    "GROUND_V2_OPTICAL_UNAVAILABLE", "未能验证已保存的光功率响应", status_code=409
+                ) from exc
+            return _dto(CollectionProgress(
+                received=accepted.received, persisted=accepted.persisted,
+                parsed=worker.parsed, projected=worker.projected,
+                failed=accepted.failed + worker.failures, replayed=worker.duplicates,
+                last_issue=accepted.last_issue or (CollectionIssue.PROJECT_FAILED if worker.failures else None),
+            ), CollectionMode.OFFLINE_REPLAY)
+        if self.replay is None:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 回放任务绑定不可用", status_code=409)
         opts = self.replay()
         if type(opts) is not ReplayPorts:

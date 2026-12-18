@@ -57,6 +57,10 @@ class H3COpticalReplay:
             raise ValueError("explicit product journal, isolated History and trusted pin required")
         self._journal, self._shadow, self._pin = journal, shadow, pin
 
+    @property
+    def scope(self) -> tuple[str, str]:
+        return self._pin.product_site, self._pin.stream.site_id
+
     def _read(self) -> tuple[VerifiedReplay, ObservationEnvelope]:
         p = self._pin
         b = p.binding
