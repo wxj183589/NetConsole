@@ -894,7 +894,11 @@ async function loadOperation(silent = true): Promise<void> {
       return { active: null, terminal: latestTerminalOperation.value }
     }
     const terminal = await getGroundOperation(operationId, { signal })
-    if (terminal.operation_state === 'FAILED' && activeOperation.value?.operation_id !== operationId) {
+    // A blocked archive still needs its owners protected after a restart.
+    // Keep this one terminal notice until dismissed; leave the old brief
+    // treatment of unrelated historical terminal notices unchanged.
+    if (terminal.operation_state === 'FAILED' && terminal.archive_outcome?.kind !== 'OWNERSHIP_CONFLICT'
+        && activeOperation.value?.operation_id !== operationId) {
       const updated = Date.parse(terminal.completed_at || terminal.updated_at)
       if (!Number.isFinite(updated) || Date.now() - updated >= 12_000) {
         dismissedTerminalOperationIds.add(operationId)
@@ -913,7 +917,9 @@ function applyOperation(value: { active: GroundOperation | null; terminal: Groun
     return
   }
   const terminal = value.terminal
-  if (!terminal || dismissedTerminalOperationIds.has(terminal.operation_id)) {
+  const wrongConflictSite = terminal?.archive_outcome?.kind === 'OWNERSHIP_CONFLICT'
+    && (!status.value?.site_id || terminal.site_id !== status.value.site_id)
+  if (!terminal || wrongConflictSite || dismissedTerminalOperationIds.has(terminal.operation_id)) {
     latestTerminalOperation.value = null
     return
   }

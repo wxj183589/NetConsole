@@ -3158,6 +3158,11 @@ class GroundUnattendedSupervisor:
                     ),
                 }
             )
+            if archive_result.ownership_conflict:
+                result_summary["archive_ownership_conflict"] = {
+                    "run_ids": list(archive_result.conflicting_run_ids),
+                    "more_runs": archive_result.more_conflicting_runs,
+                }
             operation_completed_at = self._now().isoformat(
                 timespec="milliseconds"
             )

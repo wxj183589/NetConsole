@@ -53,11 +53,18 @@ export interface GroundStatus {
   active_operation_id: string; active_operation_state: string; latest_operation_id: string; latest_operation_state: string
   message: string; updated_at: string
 }
+export interface GroundArchiveOutcome {
+  kind: 'READY' | 'OWNERSHIP_CONFLICT' | 'ZIP_FAILED' | 'PROJECTION_DEFERRED' | 'RAW_INCOMPLETE'
+  conflicting_run_ids?: string[]
+  more_conflicting_runs?: boolean
+}
+
 export interface GroundRun {
   run_id: string; site_id: string; run_date: string; state: GroundRunState; paused: boolean
   scheduled_start_at: string; scheduled_end_at: string; actual_started_at: string; actual_ended_at: string
   ping_sample_count: number; archive_id: string; archive_status: string; data_availability: GroundDataAvailability
   message: string; created_at: string; updated_at: string
+  archive_outcome?: GroundArchiveOutcome
 }
 export interface GroundEndpoint {
   engineering_context?: DeviceEngineeringContext
@@ -266,6 +273,7 @@ export interface GroundOperation {
   stop_trigger: 'USER_NORMAL_STOP' | 'USER_STOP_AND_ARCHIVE' | 'SCHEDULE_END' | 'PROFILE_DISABLED' | 'BACKEND_SHUTDOWN' | 'SITE_SWITCH' | 'RECOVERY' | 'FATAL_ERROR' | 'UNKNOWN'
   stop_reason: string; requested_by: string; request_id: string; previous_state: string; next_state: string; triggered_at: string
   result_summary: Record<string, unknown>
+  archive_outcome?: GroundArchiveOutcome
 }
 export interface GroundPingSample {
   error_reason?: string

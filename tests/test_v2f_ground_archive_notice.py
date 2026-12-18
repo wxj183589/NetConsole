@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from hashlib import sha256
 
+from fastapi.testclient import TestClient
+
 from tests import test_v2f_ground_stop_and_archive as f23
 
 legacy = f23.legacy
@@ -70,3 +72,47 @@ def test_history_deletion_after_ready_archive_preserves_existing_zip_and_behavio
     persisted = client.post(_ROOT + f"/archives/{row['archive_id']}/verify")
     assert persisted.status_code == 200, persisted.text
     assert persisted.json()["validation"]["archive_sha256"] == known_hash
+
+
+def test_cold_existing_routes_distinguish_archive_conflict_and_preserve_legacy_error(legacy, monkeypatch):
+    paths, _, repo, supervisor, client = legacy
+    a = _start_and_save(client, supervisor, f23._FIRST)
+    with monkeypatch.context() as fault:
+        fault.setattr(supervisor.archive_service, "_write_zip", _fail_zip)
+        zip_error = f23._stop(client, supervisor, a["run_id"])
+    assert zip_error["archive_outcome"] == {"kind": "ZIP_FAILED"}
+    b = _start_and_save(client, supervisor, f23._SECOND)
+    blocked = f23._stop(client, supervisor, b["run_id"])
+    expected = {"kind": "OWNERSHIP_CONFLICT", "conflicting_run_ids": [a["run_id"]]}
+    assert blocked["archive_outcome"] == expected
+    assert blocked["failure_code"] == zip_error["failure_code"] == "GROUND_UNATTENDED_ARCHIVE_FAILED"
+    assert blocked["run_id"] == b["run_id"]
+    assert blocked["result_summary"]["archive_status"] != "READY"
+    assert blocked["result_summary"]["archive_sha256"] == ""
+    for run in (a, b):
+        root_paths = tuple(f23._active_raw(repo, run["run_id"]))
+        assert root_paths and all(member not in str(blocked["archive_outcome"]) for member in root_paths)
+    app2, cold_repo, supervisor2 = f23._legacy_app(paths, monkeypatch)
+    try:
+        with TestClient(app2) as restarted:
+            op = restarted.get(_ROOT + f"/operations/{blocked['operation_id']}")
+            assert op.status_code == 200 and op.json()["archive_outcome"] == expected
+            last = restarted.get(_ROOT + "/operations/latest")
+            assert last.status_code == 200 and last.json()["operation_id"] == blocked["operation_id"]
+            runs = {record["run_id"]: record["archive_outcome"]
+                    for record in restarted.get(_ROOT + "/runs").json()["items"]}
+            assert runs == {a["run_id"]: {"kind": "ZIP_FAILED"}, b["run_id"]: expected}
+            catalog = restarted.get(_ROOT + "/archives")
+            assert catalog.status_code == 200
+            assert all(item["archive_status"] != "READY" for item in catalog.json()["items"])
+            assert not supervisor2.syslog_receiver.running
+            # A stored record from before the additive receipt still has the
+            # exact F23 failure reason, but no authority to invent owner IDs.
+            older_summary = dict(blocked["result_summary"])
+            older_summary.pop("archive_ownership_conflict")
+            cold_repo.update_operation(blocked["operation_id"], result_summary=older_summary)
+            legacy = restarted.get(_ROOT + f"/operations/{blocked['operation_id']}").json()
+            assert legacy["failure_code"] == "GROUND_UNATTENDED_ARCHIVE_FAILED"
+            assert legacy["archive_outcome"] == {"kind": "OWNERSHIP_CONFLICT"}
+    finally:
+        f23._close(supervisor2, app2)

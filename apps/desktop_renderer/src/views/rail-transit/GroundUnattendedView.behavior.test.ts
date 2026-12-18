@@ -1418,6 +1418,119 @@ describe('Ground unattended page loading behavior', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    ['OWNERSHIP_CONFLICT', '归档被原文归属保护阻止'],
+    ['ZIP_FAILED', '归档 ZIP 生成或校验失败'],
+    ['PROJECTION_DEFERRED', '原文已保存，结构化解析待恢复'],
+    ['RAW_INCOMPLETE', '原始记录有缺口或尚未确认'],
+    ['READY', '归档目录已登记'],
+  ])('renders the persisted archive kind %s in the real stop panel', async (kind, text) => {
+    const operationState = kind === 'READY' ? 'COMPLETED' : 'FAILED'
+    api.getGroundStatus.mockResolvedValue({
+      ...status(), latest_operation_id: 'op-newer', latest_operation_state: operationState,
+    })
+    api.getGroundOperation.mockResolvedValue({
+      operation_id: 'op-newer', site_id: 'line-12', run_id: 'run-newer',
+      operation_type: 'STOP_AND_ARCHIVE', operation_state: operationState,
+      operation_stage: operationState, progress_percent: 100,
+      completed_at: new Date(Date.now() - (kind === 'OWNERSHIP_CONFLICT' ? 120_000 : 0)).toISOString(),
+      failure_code: kind === 'READY' ? '' : 'GROUND_UNATTENDED_ARCHIVE_FAILED',
+      archive_outcome: kind === 'OWNERSHIP_CONFLICT'
+        ? { kind, conflicting_run_ids: ['run-older', '/private/path', 'run-newer'] }
+        : { kind },
+      message: 'legacy message', failure_reason: 'do not surface arbitrary contents in typed notice',
+      result_summary: { raw_text: 'private raw test marker', path: '/private/path' },
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    const notice = wrapper.get('[data-testid="ground-archive-outcome"]')
+    expect(notice.text()).toContain(text)
+    expect(notice.text()).toContain('run-newer')
+    expect(notice.text()).not.toContain('/private/path')
+    expect(notice.text()).not.toContain('private raw test marker')
+    if (kind === 'OWNERSHIP_CONFLICT') {
+      expect(notice.text()).toContain('run-older')
+      expect(notice.text()).toContain('未发布归档 ZIP')
+      expect(notice.text()).toContain('未自动清理')
+      expect(notice.text()).not.toContain('归档目录已登记')
+      const view = wrapper.vm as unknown as { dismissOperation: () => void; loadOperation: () => Promise<void> }
+      view.dismissOperation()
+      await view.loadOperation()
+      await flushPromises()
+      expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(false)
+    }
+    expect(api.stopAndArchiveGroundRun).not.toHaveBeenCalled()
+    expect(api.downloadBackendResource).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('abandons an in-flight old-site ownership notice after switching sites', async () => {
+    function archivedConflict(operationId: string, siteId: string, runId: string) {
+      return {
+        operation_id: operationId, site_id: siteId, run_id: runId,
+        operation_type: 'STOP_AND_ARCHIVE', operation_state: 'FAILED', operation_stage: 'FAILED',
+        progress_percent: 100, completed_at: new Date(Date.now() - 120_000).toISOString(),
+        archive_outcome: { kind: 'OWNERSHIP_CONFLICT' },
+      }
+    }
+    api.getGroundStatus
+      .mockResolvedValueOnce({ ...status(), site_id: 'line-10', latest_operation_id: 'op-a', latest_operation_state: 'FAILED' })
+      .mockResolvedValue({ ...status(), site_id: 'line-12', latest_operation_id: 'op-b', latest_operation_state: 'FAILED' })
+    let settleOld!: (receipt: ReturnType<typeof archivedConflict>) => void
+    let oldSignal!: AbortSignal
+    api.getGroundOperation.mockImplementation((id: string, options: { signal: AbortSignal }) => {
+      if (id === 'op-b') return Promise.resolve(archivedConflict(id, 'line-12', 'run-new-site'))
+      oldSignal = options.signal
+      return new Promise(resolve => { settleOld = resolve })
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(oldSignal.aborted).toBe(false)
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, {
+      detail: { siteId: 'line-12', displayName: '十二号线' },
+    }))
+    expect(oldSignal.aborted).toBe(true)
+    settleOld(archivedConflict('op-a', 'line-10', 'run-old-site'))
+    await flushPromises()
+    const notice = wrapper.get('[data-testid="ground-archive-outcome"]')
+    expect(notice.text()).toContain('run-new-site')
+    expect(notice.text()).not.toContain('run-old-site')
+    wrapper.unmount()
+  })
+
+  it('rejects a persisted ownership notice stamped with an unexpected site', async () => {
+    api.getGroundStatus.mockResolvedValue({
+      ...status(), site_id: 'line-12', latest_operation_id: 'same-id', latest_operation_state: 'FAILED',
+    })
+    api.getGroundOperation.mockResolvedValue({
+      operation_id: 'same-id', site_id: 'line-10', run_id: 'run-wrong-site',
+      operation_type: 'STOP_AND_ARCHIVE', operation_state: 'FAILED', operation_stage: 'FAILED',
+      progress_percent: 100, completed_at: new Date(Date.now() - 120_000).toISOString(),
+      archive_outcome: { kind: 'OWNERSHIP_CONFLICT' },
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(api.getGroundOperation).toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps an older backend stop message when no archive category is present', async () => {
+    api.getGroundStatus.mockResolvedValue({ ...status(), latest_operation_id: 'old-api', latest_operation_state: 'FAILED' })
+    api.getGroundOperation.mockResolvedValue({
+      operation_id: 'old-api', run_id: 'f23-legacy', operation_type: 'STOP_AND_ARCHIVE',
+      operation_state: 'FAILED', operation_stage: 'FAILED', progress_percent: 100,
+      completed_at: new Date().toISOString(),
+      message: '旧版归档失败', failure_reason: '原始记录仍保留',
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.text()).toContain('旧版归档失败')
+    expect(wrapper.text()).toContain('原始记录仍保留')
+    expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('saves existing archive artifacts only after an explicit user action', async () => {
     const wrapper = mountPage()
     await flushPromises()

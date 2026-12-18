@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import zipfile
@@ -29,12 +30,26 @@ from netconsole.services.ground_unattended.schedule import resolve_timezone
 from netconsole.services.ground_unattended.syslog_ingress_policy import pending_ingress_evidence
 
 
+FOREIGN_RAW_BLOCKED_MESSAGE = "同日共享目录仍有其他运行的已登记原始文件，未生成或清理归档"
+
+
 @dataclass(frozen=True)
 class ArchiveResult:
     archive_id: str
     success: bool
     message: str
     active_cleanup_pending: bool = False
+    ownership_conflict: bool = False
+    conflicting_run_ids: tuple[str, ...] = ()
+    more_conflicting_runs: bool = False
+
+
+def _ownership_failure(archive_id: str, owners: set[str]) -> ArchiveResult:
+    visible = tuple(sorted(owner for owner in owners if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", owner))[:8])
+    return ArchiveResult(
+        archive_id, False, FOREIGN_RAW_BLOCKED_MESSAGE, active_cleanup_pending=True,
+        ownership_conflict=True, conflicting_run_ids=visible, more_conflicting_runs=len(owners) > len(visible),
+    )
 
 
 class GroundUnattendedArchiveService:
@@ -63,9 +78,9 @@ class GroundUnattendedArchiveService:
         run_date = str(run["run_date"])
         active_dir = self.paths.ground_unattended_active_dir(self.site_id, run_date)
         archive_id = f"archive_{run_id}"
-        foreign_message = "同日共享目录仍有其他运行的已登记原始文件，未生成或清理归档"
-        if self._contains_foreign_registered_raw(active_dir, run_id):
-            return ArchiveResult(archive_id, False, foreign_message, True)
+        owners = self._retained_raw_owners(active_dir, run_id, foreign=True, limit=9)
+        if owners:
+            return _ownership_failure(archive_id, owners)
         if pending_ingress_evidence(active_dir, run_id):
             return ArchiveResult(archive_id, False, "Syslog 入口有缺口或暂存待核验，不能完整归档")
         archive_dir = self.paths.ground_unattended_archives_dir(self.site_id)
@@ -257,8 +272,9 @@ class GroundUnattendedArchiveService:
                 },
             )
             self._verify_zip(temp_path)
-            if self._contains_foreign_registered_raw(active_dir, run_id):
-                raise OSError(foreign_message)
+            owners = self._retained_raw_owners(active_dir, run_id, foreign=True, limit=9)
+            if owners:
+                raise OSError(FOREIGN_RAW_BLOCKED_MESSAGE)
             os.replace(temp_path, final_path)
             archive_sha = _sha256(final_path)
             manifest_sha = _sha256(active_dir / "manifest.json")
@@ -352,7 +368,7 @@ class GroundUnattendedArchiveService:
             return ArchiveResult(archive_id, True, "归档完成", cleanup_pending)
         except Exception as exc:
             temp_path.unlink(missing_ok=True)
-            message = "归档失败，原始数据仍保留"
+            message = FOREIGN_RAW_BLOCKED_MESSAGE if owners else "归档失败，原始数据仍保留"
             self.repository.upsert_archive(
                 {
                     "archive_id": archive_id,
@@ -383,7 +399,7 @@ class GroundUnattendedArchiveService:
                 title=message,
                 message=f"{exc.__class__.__name__}: {exc}",
             )
-            return ArchiveResult(archive_id, False, message, True)
+            return _ownership_failure(archive_id, owners) if owners else ArchiveResult(archive_id, False, message, True)
 
     def delete_archive(self, archive_id: str) -> None:
         row = self.repository.get_archive(archive_id)

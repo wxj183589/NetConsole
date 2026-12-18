@@ -6,6 +6,7 @@ import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { isFeatureEnabled, isFeatureVisible } from '../../features'
 import { activeSiteContext } from '../../stores/siteContext'
 import type { GroundHeartbeatMr, GroundHistoryPage, GroundHistoryRecord, GroundMrMonitoring, GroundRun, GroundTrain } from '../../types/groundUnattended'
+import GroundArchiveOutcomeNotice from './GroundArchiveOutcomeNotice.vue'
 import MrMonitoringChart from './MrMonitoringChart.vue'
 import QuickPingChart from './QuickPingChart.vue'
 import { formatDisplayRssi } from './groundRssiPresentation'
@@ -68,7 +69,8 @@ const mrOptions = computed<MrOption[]>(() => {
   return [...items.values()].sort((a, b) => `${a.trainNo}-${a.role}`.localeCompare(`${b.trainNo}-${b.role}`, 'zh-CN', { numeric: true }))
 })
 const selectedRun = computed(() => props.runs.find((item) => item.run_id === selectedRunId.value))
-const canExportSyslog = computed(() => selectedRun.value?.archive_status === 'READY' || selectedRun.value?.state === 'COMPLETED')
+const ownershipBlocked = computed(() => selectedRun.value?.archive_outcome?.kind === 'OWNERSHIP_CONFLICT')
+const canExportSyslog = computed(() => !ownershipBlocked.value && (selectedRun.value?.archive_status === 'READY' || selectedRun.value?.state === 'COMPLETED'))
 const selectedMr = computed(() => mrOptions.value.find((item) => item.id === selectedMrId.value))
 const displayEvents = computed(() => eventResult.value || result.value)
 const eventCutoff = computed(() => {
@@ -451,7 +453,7 @@ onBeforeUnmount(() => { stopResultRequests(); stopHistoryRequest(); clearTimelin
       <el-select :model-value="siteId" disabled aria-label="Site"><el-option :label="siteId || '未注册 Site'" :value="siteId" /></el-select>
       <el-select :model-value="siteId" disabled aria-label="线路"><el-option label="当前 Site 注册线路" :value="siteId" /></el-select>
       <el-select v-model="selectedRunId" filterable placeholder="运行日期">
-        <el-option v-for="run in runs" :key="run.run_id" :label="`${run.run_date} · ${runStateLabel(run.state)} · ${format(run.actual_started_at).split(' ').at(-1)}`" :value="run.run_id" />
+        <el-option v-for="run in runs" :key="run.run_id" :label="`${run.run_date} · ${runStateLabel(run.state)} · ${format(run.actual_started_at).split(' ').at(-1)} · ${run.run_id}`" :value="run.run_id" />
       </el-select>
       <el-select v-model="selectedMrId" filterable :loading="historyLoading" placeholder="列车 / MR">
         <el-option v-for="mr in mrOptions" :key="mr.id" :label="`${mr.trainNo || mr.trainId} · ${mr.role} · ${mr.name || mr.id}`" :value="mr.id" />
@@ -460,7 +462,7 @@ onBeforeUnmount(() => { stopResultRequests(); stopHistoryRequest(); clearTimelin
       <el-button type="primary" :loading="loading" :disabled="historyLoading || !selectedMrId" @click="query">查询回放</el-button>
       <el-button @click="applyRunRange">重置时间</el-button>
       <el-button v-if="selectedRun" @click="emit('view-syslog', selectedRun.run_id)">查看历史 Syslog</el-button>
-      <el-button v-if="selectedRun" type="danger" plain :loading="deleting" @click="emit('delete-run', selectedRun)">删除历史记录</el-button>
+      <el-button v-if="selectedRun" type="danger" plain :loading="deleting" :disabled="ownershipBlocked" @click="emit('delete-run', selectedRun)">删除历史记录</el-button>
     </div>
     <div v-if="selectedRun" class="timeline-controls">
       <el-input v-model="timelineEventType" clearable aria-label="事件类型" placeholder="事件类型，如 mesh_linkup" @keyup.enter="loadTimeline()" />
@@ -500,9 +502,10 @@ onBeforeUnmount(() => { stopResultRequests(); stopHistoryRequest(); clearTimelin
     <el-alert v-if="historyError" :title="historyError" type="warning" :closable="false" />
     <p v-if="selectedRun" class="playback-boundary">
       {{ format(selectedRun.actual_started_at) }} 至 {{ format(selectedRun.actual_ended_at) }} ·
-      {{ selectedRun.archive_status === 'READY' ? '归档已就绪' : '持久化运行索引' }} ·
+      {{ selectedRun.archive_status === 'READY' ? '归档目录已登记' : '运行索引' }} ·
       Run 登记 Ping 样本 {{ selectedRun.ping_sample_count ?? '—' }}
     </p>
+    <GroundArchiveOutcomeNotice v-if="selectedRun?.archive_outcome" :outcome="selectedRun.archive_outcome" :run-id="selectedRun.run_id" />
     <p class="playback-boundary">历史回放只读取已落盘数据，不启动采集。独立采集流按所选 MR 和时间范围显示来源。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <template v-if="result">

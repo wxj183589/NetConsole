@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import GroundArchiveOutcomeNotice from '../../components/ground-unattended/GroundArchiveOutcomeNotice.vue'
 import EngineeringContextPanel from '../../components/rail-transit/EngineeringContextPanel.vue'
 import { defineAsyncComponent, ref, watch, watchEffect } from 'vue'
 import GroundSyslogDetail from './GroundSyslogDetail.vue'
@@ -77,7 +78,8 @@ function openQuickPing(mrId: string) {
         </div>
       </div>
       <el-progress :percentage="visibleOperation.progress_percent" :status="visibleOperation.operation_state === 'FAILED' ? 'exception' : visibleOperation.operation_state === 'COMPLETED' ? 'success' : undefined" />
-      <p>{{ visibleOperation.message }}<span v-if="visibleOperation.failure_reason">：{{ visibleOperation.failure_reason }}</span></p>
+      <GroundArchiveOutcomeNotice v-if="visibleOperation.archive_outcome" :outcome="visibleOperation.archive_outcome" :run-id="visibleOperation.run_id" />
+      <p v-else>{{ visibleOperation.message }}<span v-if="visibleOperation.failure_reason">：{{ visibleOperation.failure_reason }}</span></p>
       <details>
         <summary>{{ t('ground.operation_details', '操作详情') }}</summary>
         <small>触发原因 {{ visibleOperation.stop_reason || groundStopTriggerLabel(visibleOperation.stop_trigger) }} · 触发时间 {{ visibleOperation.triggered_at || visibleOperation.started_at }}</small>

@@ -64,6 +64,7 @@ const { archives: archiveFeature, syslog: syslogFeature } = GROUND_TAB_FEATURES
         <el-tab-pane label="归档概览" name="overview">
           <el-descriptions :column="2" border>
             <el-descriptions-item :label="t('ground.run_date', '运行日期')">{{ selectedArchive.archive.run_date }}</el-descriptions-item>
+            <el-descriptions-item label="运行编号"><code>{{ selectedArchive.archive.run_id }}</code></el-descriptions-item>
             <el-descriptions-item :label="t('ground.archive_status', '归档状态')">{{ groundStatusLabel(selectedArchive.archive.archive_status) }}</el-descriptions-item>
             <el-descriptions-item label="实际开始">{{ selectedArchive.archive.actual_started_at || '—' }}</el-descriptions-item>
             <el-descriptions-item label="实际结束">{{ selectedArchive.archive.actual_ended_at || '—' }}</el-descriptions-item>

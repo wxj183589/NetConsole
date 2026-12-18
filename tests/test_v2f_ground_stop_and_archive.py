@@ -216,6 +216,7 @@ def test_ready_archive_survives_cold_catalog_and_does_not_claim_resident_ping_st
     _wait(lambda: supervisor.syslog_receiver.health_snapshot()["written"] == 2)
     op = _stop(client, supervisor, a["run_id"])
     assert op["operation_state"] == "COMPLETED", op
+    assert op["archive_outcome"] == {"kind": "READY"}
     summary = op["result_summary"]
     assert summary["ping"] == {"success": True, "state": "RESIDENT"} and not summary["fping_processes_exited"]
     assert summary["syslog"]["data_complete"] and summary["syslog"]["projection_flushed"]
@@ -353,11 +354,13 @@ def test_stop_status_separates_projection_deferral_from_unwritten_raw(legacy, mo
     codes = {row["code"] for row in summary["stop_failures"]}
     retained = {payload for _, records, _, _ in _active_raw(repo, run["run_id"]).values() for payload in records}
     if fault == "projection":
+        assert op["archive_outcome"] == {"kind": "PROJECTION_DEFERRED"}
         assert codes == {"SYSLOG_PROJECTION_DEFERRED"}
         assert summary["syslog_stop_state"] == "PROJECTION_DEFERRED"
         assert summary["syslog"]["data_complete"] and not summary["syslog"]["projection_flushed"]
         assert summary["syslog"]["dropped_count"] == 0 and retained == {_FIRST, _SECOND}
     else:
+        assert op["archive_outcome"] == {"kind": "RAW_INCOMPLETE"}
         assert "SYSLOG_RAW_INCOMPLETE" in codes and "SYSLOG_PROJECTION_DEFERRED" not in codes
         assert not summary["syslog"]["data_complete"] and summary["syslog"]["dropped_count"] == 1
         assert retained == {_FIRST}

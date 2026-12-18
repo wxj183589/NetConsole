@@ -26,6 +26,7 @@ from netconsole.core.runtime_mode import DataEnvironmentMode, RuntimeMode
 from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.models.task_state import TaskState
 from netconsole.services.site_manager import SiteManager
+from netconsole.services.ground_unattended.archive_service import FOREIGN_RAW_BLOCKED_MESSAGE
 from netconsole.services.ground_unattended.heartbeat_supervisor import HEARTBEAT_STREAM_ID
 from netconsole.models.api.ground_unattended import (
     GroundApIdentityDiagnosticsDTO,
@@ -38,6 +39,7 @@ from netconsole.models.api.ground_unattended import (
     GroundModeResourceDTO,
     GROUND_V2_RUN_ID_PATTERN,
     GroundArchiveDTO,
+    GroundArchiveOutcomeDTO,
     GroundArchiveDetailDTO,
     GroundArchiveFileDTO,
     GroundArchivePageDTO,
@@ -4362,20 +4364,12 @@ class GroundUnattendedApplicationService:
             raise GroundUnattendedError(
                 "OPERATION_NOT_FOUND", "运行控制操作不存在", status_code=404
             )
-        return GroundOperationDTO.model_validate(
-            project_row_for_model(row, GroundOperationDTO)
-        )
+        return self._operation_dto(row)
 
     def latest_operation(self, site_id: str) -> GroundOperationDTO | None:
         self._require_site(site_id)
         row = self.repository.latest_terminal_operation()
-        return (
-            GroundOperationDTO.model_validate(
-                project_row_for_model(row, GroundOperationDTO)
-            )
-            if row
-            else None
-        )
+        return self._operation_dto(row) if row else None
 
     def active_operation(self, site_id: str) -> GroundOperationDTO | None:
         self._require_site(site_id)
@@ -4385,13 +4379,7 @@ class GroundUnattendedApplicationService:
         row = self.repository.latest_operation(
             run_id=str(active_run["run_id"]), active_only=True
         )
-        return (
-            GroundOperationDTO.model_validate(
-                project_row_for_model(row, GroundOperationDTO)
-            )
-            if row
-            else None
-        )
+        return self._operation_dto(row) if row else None
 
     def archives(self, site_id: str) -> GroundArchivePageDTO:
         self._require_site(site_id)
@@ -5260,6 +5248,53 @@ class GroundUnattendedApplicationService:
         return parsed if parsed.tzinfo else parsed.astimezone()
 
     @staticmethod
+    def _archive_outcome(
+        *, codes: set[str], failure_message: str = "", conflict: object = None, ready: bool = False,
+    ) -> GroundArchiveOutcomeDTO | None:
+        if ready:
+            return GroundArchiveOutcomeDTO(kind="READY")
+        if "GROUND_UNATTENDED_ARCHIVE_FAILED" in codes:
+            # Old F23 receipts have the exact guarded failure text but no IDs.
+            fields = conflict if isinstance(conflict, Mapping) else {}
+            has_conflict = isinstance(fields.get("run_ids"), list) and type(fields.get("more_runs")) is bool
+            if has_conflict or failure_message == FOREIGN_RAW_BLOCKED_MESSAGE:
+                refs = fields.get("run_ids")
+                valid = list(dict.fromkeys(
+                    ref for ref in refs[:8]
+                    if isinstance(ref, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", ref)
+                )) if isinstance(refs, list) else []
+                return GroundArchiveOutcomeDTO(
+                    kind="OWNERSHIP_CONFLICT", conflicting_run_ids=valid,
+                    more_conflicting_runs=fields.get("more_runs") is True,
+                )
+            return GroundArchiveOutcomeDTO(kind="ZIP_FAILED")
+        if codes.intersection({"SYSLOG_RAW_INCOMPLETE", "SYSLOG_INGRESS_RECOVERY_REQUIRED"}):
+            return GroundArchiveOutcomeDTO(kind="RAW_INCOMPLETE")
+        if "SYSLOG_PROJECTION_DEFERRED" in codes:
+            return GroundArchiveOutcomeDTO(kind="PROJECTION_DEFERRED")
+        return None
+
+    def _operation_dto(self, row: dict[str, Any]) -> GroundOperationDTO:
+        values = project_row_for_model(row, GroundOperationDTO)
+        if row.get("operation_type") == "STOP_AND_ARCHIVE":
+            summary = row.get("result_summary")
+            summary = summary if isinstance(summary, Mapping) else {}
+            if row.get("operation_state") == "COMPLETED":
+                values["archive_outcome"] = self._archive_outcome(
+                    codes=set(), ready=summary.get("archive_status") == "READY" and bool(summary.get("archive_id")),
+                )
+            elif row.get("operation_state") == "FAILED":
+                codes = {str(row.get("failure_code") or "")}
+                failures = summary.get("stop_failures")
+                if isinstance(failures, list):
+                    codes.update(str(part.get("code") or "") for part in failures if isinstance(part, Mapping))
+                values["archive_outcome"] = self._archive_outcome(
+                    codes=codes, failure_message=str(row.get("failure_reason") or ""),
+                    conflict=summary.get("archive_ownership_conflict"),
+                )
+        return GroundOperationDTO.model_validate(values)
+
+    @staticmethod
     def _archive_dto(row: dict[str, Any]) -> GroundArchiveDTO:
         raw_summary = row.get("summary")
         summary = dict(raw_summary) if isinstance(raw_summary, Mapping) else {}
@@ -5316,6 +5351,11 @@ class GroundUnattendedApplicationService:
             ping_sample_count=int(row.get("ping_sample_count") or 0),
             archive_id=str(row.get("archive_id") or ""),
             archive_status=str(row.get("archive_status") or ""),
+            archive_outcome=self._archive_outcome(
+                codes={str(row.get("error_code") or "")}, failure_message=str(row.get("error_message") or ""),
+                conflict=row.get("archive_ownership_conflict"),
+                ready=row.get("archive_status") == "READY" and bool(row.get("archive_id")),
+            ),
             data_availability=availability,  # type: ignore[arg-type]
             message=str(row.get("error_message") or ""),
             created_at=str(row.get("created_at") or ""),

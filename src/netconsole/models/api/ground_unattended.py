@@ -360,6 +360,17 @@ class GroundUnattendedStatusDTO(ApiModel):
     updated_at: str = ""
 
 
+GroundArchiveOutcomeKind = Literal[
+    "READY", "OWNERSHIP_CONFLICT", "ZIP_FAILED", "PROJECTION_DEFERRED", "RAW_INCOMPLETE",
+]
+
+
+class GroundArchiveOutcomeDTO(ApiModel):
+    kind: GroundArchiveOutcomeKind
+    conflicting_run_ids: list[str] = Field(default_factory=list, max_length=8, exclude_if=lambda value: not value)
+    more_conflicting_runs: bool = Field(default=False, exclude_if=lambda value: not value)
+
+
 class GroundRunDTO(ApiModel):
     run_id: str
     site_id: str
@@ -373,6 +384,7 @@ class GroundRunDTO(ApiModel):
     ping_sample_count: int = 0
     archive_id: str = ""
     archive_status: str = ""
+    archive_outcome: GroundArchiveOutcomeDTO | None = Field(default=None, exclude_if=lambda value: value is None)
     data_availability: GroundDataAvailability = "MISSING"
     message: str = ""
     created_at: str = ""
@@ -1598,6 +1610,7 @@ class GroundOperationDTO(ApiModel):
     completed_at: str = ""
     failure_code: str = ""
     failure_reason: str = ""
+    archive_outcome: GroundArchiveOutcomeDTO | None = Field(default=None, exclude_if=lambda value: value is None)
     stop_trigger: Literal[
         "USER_NORMAL_STOP",
         "USER_STOP_AND_ARCHIVE",

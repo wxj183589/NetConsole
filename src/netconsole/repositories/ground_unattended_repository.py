@@ -2328,7 +2328,16 @@ class GroundUnattendedRepository:
         with self._connection() as conn:
             rows = conn.execute(
                 """
-                SELECT r.*, a.archive_id, a.archive_status, a.relative_path AS archive_relative_path
+                SELECT r.*, a.archive_id, a.archive_status, a.relative_path AS archive_relative_path,
+                       (
+                         SELECT CASE WHEN json_valid(o.result_summary_json)
+                           THEN json_extract(o.result_summary_json, '$.archive_ownership_conflict')
+                           ELSE NULL END
+                         FROM ground_unattended_operations o
+                         WHERE o.site_id=r.site_id AND o.run_id=r.run_id
+                           AND o.operation_type='STOP_AND_ARCHIVE' AND o.operation_state='FAILED'
+                         ORDER BY o.updated_at DESC, o.operation_id DESC LIMIT 1
+                       ) AS archive_ownership_conflict_json
                 FROM ground_unattended_runs r
                 LEFT JOIN ground_unattended_archives a
                   ON a.site_id=r.site_id AND a.run_id=r.run_id

@@ -17,6 +17,35 @@ vi.mock('../../features', async (original) => ({ ...await original<typeof import
 afterEach(() => { clearSiteContext(); sessionStorage.clear(); vi.resetAllMocks() })
 
 describe('Ground history playback isolation', () => {
+  it('shows independent same-day run outcomes after reopening history', async () => {
+    const a = {
+      run_id: 'run-a', state: 'COMPLETED', run_date: '2026-12-18',
+      actual_started_at: '2026-12-18T01:00:00Z', actual_ended_at: '2026-12-18T02:00:00Z',
+      archive_outcome: { kind: 'ZIP_FAILED' },
+    } as GroundRun
+    const b = { ...a, run_id: 'run-b', archive_outcome: {
+      kind: 'OWNERSHIP_CONFLICT', conflicting_run_ids: ['run-a'],
+    } } as GroundRun
+    api.heartbeat.mockResolvedValue({ mrs: [] })
+    const wrapper = shallowMount(GroundHistoryPlayback, {
+      props: { siteId: 'demo', runs: [b, a], trains: [], active: true },
+      global: { stubs: { GroundArchiveOutcomeNotice: false, ElSelect: true, ElOption: true, ElDatePicker: true, ElButton: true, ElAlert: true } },
+    })
+    await flushPromises()
+    const notice = wrapper.get('[data-testid="ground-archive-outcome"]')
+    expect(notice.text()).toContain('run-b')
+    expect(notice.text()).toContain('run-a')
+    expect(notice.text()).toContain('未发布归档 ZIP')
+    expect(wrapper.get('el-button-stub[type="danger"]').attributes('disabled')).toBeDefined()
+    const view = wrapper.vm as unknown as { selectedRunId: string }
+    view.selectedRunId = 'run-a'
+    await flushPromises()
+    expect(notice.text()).toContain('ZIP 生成或校验失败')
+    expect(notice.text()).not.toContain('run-b')
+    expect(wrapper.emitted('delete-run')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('keeps the selected Quick Ping target while Windows Save As is open', async () => {
     setActiveSiteContext({ site_id: 'demo' })
     api.heartbeat.mockResolvedValue({ mrs: [] })
