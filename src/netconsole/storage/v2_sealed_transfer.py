@@ -198,7 +198,7 @@ def _manifest_frame(file, size: int) -> bytes:
     return value
 
 
-def _audit(file, manifest: dict, seal: GenerationSeal) -> None:
+def _audit(file, manifest: dict, seal: GenerationSeal, single: list[Received] | None = None) -> None:
     expected_range = _range(seal.first_sequence, seal.confirmed_count)
     order = _receipt_hasher(seal.stream, expected_range, seal.source_descriptor_sha256)
     data_hash = sha256()
@@ -206,7 +206,7 @@ def _audit(file, manifest: dict, seal: GenerationSeal) -> None:
     for sequence in expected_range:
         header = _manifest_frame(file, _FRAME.size)
         meta_size, raw_size = _FRAME.unpack(header)
-        if not 0 < meta_size <= _MAX_RECEIPT or not 0 <= raw_size <= min(_MAX_RESPONSE, MAX_SEALED_RAW_BYTES - total):
+        if not 0 < meta_size <= _MAX_RECEIPT or not 0 <= raw_size <= min(_MAX_RESPONSE, seal.raw_byte_count - total):
             raise ValueError("observation exceeds transfer byte budget")
         metadata = _manifest_frame(file, meta_size)
         raw = _manifest_frame(file, raw_size)
@@ -218,6 +218,8 @@ def _audit(file, manifest: dict, seal: GenerationSeal) -> None:
         )
         if _wire(FileReceiptSink._metadata(received, RawObject.from_bytes(seal.stream.site_id, raw))) != metadata:
             raise ValueError("V2 typed receipt or Raw object mismatch")
+        if single is not None:
+            single.append(received)
         for value in (header, metadata, raw):
             data_hash.update(value)
         order.update(metadata + b"\n")
@@ -231,7 +233,8 @@ def _audit(file, manifest: dict, seal: GenerationSeal) -> None:
         raise ValueError("sealed transfer summary disagrees with evidence")
 
 
-def _verified(file: BinaryIO, *, pin: SealedTransferPin | None) -> SealedTransferReport:
+def _verified(file: BinaryIO, *, pin: SealedTransferPin | None, single: list[Received] | None = None,
+              byte_limit: int = 0) -> SealedTransferReport:
     # pin=None is only for self-check of the fresh private export temp file.
     before = os.fstat(file.fileno())
     length, digest = _size_hash(file)
@@ -265,8 +268,12 @@ def _verified(file: BinaryIO, *, pin: SealedTransferPin | None) -> SealedTransfe
             or manifest["records_bytes"] != archive.getinfo(_DATA).file_size
         ):
             raise ValueError("wrong sealed transfer scope, descriptor or size")
+        if single is not None and (
+            seal.confirmed_count != 1 or descriptor is not None or seal.raw_byte_count > byte_limit
+        ):
+            raise ValueError("one descriptor-free observation within the receiver byte limit required")
         with archive.open(_DATA) as member:
-            _audit(member, manifest, seal)
+            _audit(member, manifest, seal, single)
     if _stamp(before) != _stamp(os.fstat(file.fileno())):
         raise ValueError("transfer evidence changed during inspection")
     return SealedTransferReport(seal, digest, length)
@@ -282,6 +289,22 @@ def verify_sealed_transfer(path: Path, *, expected: SealedTransferPin) -> Sealed
             return _verified(file, pin=expected)
     except (BadZipFile, struct.error, binascii.Error, KeyError, TypeError, RecursionError) as exc:
         raise ValueError("invalid sealed V2 transfer archive") from exc
+
+
+def read_single_sealed_transfer(
+    path: Path, *, expected: SealedTransferPin, byte_limit: int,
+) -> tuple[SealedTransferReport, Received]:
+    """Return only after all checks finish on the same FD; no write or extraction."""
+    _guard(path)
+    if type(expected) is not SealedTransferPin or type(byte_limit) is not int or not 0 <= byte_limit <= _MAX_RESPONSE:
+        raise ValueError("independent transfer pin and bounded payload required")
+    single: list[Received] = []
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+            report = _verified(file, pin=expected, single=single, byte_limit=byte_limit)
+    except (BadZipFile, struct.error, binascii.Error, KeyError, TypeError, RecursionError) as exc:
+        raise ValueError("invalid sealed V2 transfer archive") from exc
+    return report, single[0]
 
 
 def _zip_info(name: str) -> ZipInfo:

@@ -34,12 +34,13 @@ from netconsole.core.v2_projection_dispatch import ProjectionDispatcher, Ticket
 from netconsole.models.api.ground_unattended import (
     GroundActionResponseDTO, GroundMeasuredModeResponseDTO, GroundModeProgressDTO, GroundModeResourceDTO,
 )
+from netconsole.repositories.v2_shadow import Shadow
 from netconsole.services.v2_collection_resource_probe import IsolatedResourceProbe
 from netconsole.services.v2_ground_run_registry import GroundRunRegistry
 from netconsole.services.v2_h3c_optical_replay import H3COpticalReplay
-from netconsole.services.v2_syslog_history_replay import SyslogHistoryReplay
+from netconsole.services.v2_syslog_history_replay import SyslogHistoryReplay, SyslogReplayPin
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
-from netconsole.storage.v2_sealed_transfer import export_sealed_transfer
+from netconsole.storage.v2_sealed_transfer import SealedTransferPin, export_sealed_transfer
 from netconsole.services.ground_unattended.application_service import GroundUnattendedError, GroundV2ModePorts
 
 
@@ -150,6 +151,16 @@ class GroundV2Wiring:
             callable(x) for x in (self.capture, self.capture_plan, self.replay, self.standard)
         )):
             raise ValueError("explicit Ground capabilities required")
+
+    @classmethod
+    def for_received_syslog(
+        cls, *, site_alias: str, shadow: Shadow, staged: Path, archive_pin: SealedTransferPin, origin: SyslogReplayPin,
+    ) -> GroundV2Wiring:
+        """Trusted TEST startup only; receiver can replay/read History but cannot collect."""
+        from netconsole.application.rail_transit.v2_syslog_transfer import adopt_syslog_transfer
+
+        target = adopt_syslog_transfer(staged, site_alias=site_alias, shadow=shadow, archive_pin=archive_pin, origin=origin)
+        return cls(site_alias, shadow.site, CollectionEngine(), syslog_replay=target)
 
     def ports(self, site_name: str) -> GroundV2ModePorts | None:
         if site_name != self.legacy_site:

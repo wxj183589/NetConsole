@@ -117,22 +117,26 @@ def _encode(seal: GenerationSeal) -> bytes:
 def seal_generation(sink: FileReceiptSink, first_sequence: int, confirmed_count: int) -> GenerationSeal:
     expected = _range(first_sequence, confirmed_count)
     with sink._validated():
-        path = sink.stream_root / _GENERATION_SEAL
-        try:
-            prior = _read(path, _MAX_SEAL)
-        except FileNotFoundError:
-            prior = None
-        seal = _summary(sink, expected)
-        encoded = _encode(seal)
-        if prior is None:
-            # All writers and sealers share the lock. Rename while holding it,
-            # after checking absence, avoids a crash between hard-link/unlink
-            # leaving a published seal with two names and nlink=2.
-            atomic_write_bytes(path, encoded)
-        elif prior != encoded:
-            raise ValueError("generation seal conflict")
-        _fsync(sink.stream_root)
-        return seal
+        return _seal_locked(sink, expected)
+
+
+def _seal_locked(sink: FileReceiptSink, expected: range) -> GenerationSeal:
+    path = sink.stream_root / _GENERATION_SEAL
+    try:
+        prior = _read(path, _MAX_SEAL)
+    except FileNotFoundError:
+        prior = None
+    seal = _summary(sink, expected)
+    encoded = _encode(seal)
+    if prior is None:
+        # All writers and sealers share the lock. Rename while holding it,
+        # after checking absence, avoids a crash between hard-link/unlink
+        # leaving a published seal with two names and nlink=2.
+        atomic_write_bytes(path, encoded)
+    elif prior != encoded:
+        raise ValueError("generation seal conflict")
+    _fsync(sink.stream_root)
+    return seal
 
 
 def verify_generation(sink: FileReceiptSink) -> GenerationSeal:

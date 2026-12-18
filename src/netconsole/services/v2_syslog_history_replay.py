@@ -5,10 +5,12 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from threading import Event
 from uuid import UUID, uuid5
 
@@ -82,6 +84,19 @@ class SyslogReplayPin:
             raise ValueError("pinned peer or capture run does not match C06 stream")
 
 
+def validate_syslog_observation(p: SyslogReplayPin, item: Received, observed: RawObject) -> RawObject:
+    """Validate origin/byte pins before adoption and again on replay."""
+    raw = RawObject(p.observation.stream.site_id, p.expected_sha256, p.expected_length)
+    if observed != raw or (
+        item.key != p.observation or item.capture.format is not CaptureFormat.SYSLOG_APPLICATION_BYTES
+        or item.capture.role is not TargetRole.UNKNOWN or item.attempt != 1
+        or item.selector != "syslog_" + p.scope.transport.lower() + "_application"
+        or item.host_received_ns != p.host_received_ns
+    ):
+        raise ValueError("Syslog raw digest, typed selector or immutable receipt pin mismatch")
+    return raw
+
+
 def _payload_fields(payload: bytes) -> dict:
     # The product's existing pure parser removes these terminal bytes and
     # contains defensive limits/defaults. Keep Raw untouched; decline an
@@ -138,31 +153,32 @@ class PublishedSyslogEvent:
 class SyslogHistoryReplay:
     """One verified C06 observation; owns neither a listener nor a current-status projector."""
 
-    def __init__(self, sink: FileReceiptSink, shadow: Shadow, pin: SyslogReplayPin) -> None:
+    def __init__(self, sink: FileReceiptSink, shadow: Shadow, pin: SyslogReplayPin, *,
+                 active_root_pin: Path | None = None) -> None:
         if type(sink) is not FileReceiptSink or type(shadow) is not Shadow or type(pin) is not SyslogReplayPin:
             raise ValueError("explicit isolated Raw, History and external Syslog pin required")
         if sink.stream != pin.observation.stream or shadow.site != sink.stream.site_id:
             raise ValueError("Syslog replay scope mismatch")
         self._sink, self._shadow, self._pin = sink, shadow, pin
+        self._active_root_pin = active_root_pin
+
+    def _require_receiver(self) -> None:
+        if self._active_root_pin is not None and os.environ.get("NETCONSOLE_DATA_ROOT") != str(self._active_root_pin):
+            raise ValueError("Syslog transfer belongs to another active receiver run")
 
     @property
     def scope(self) -> tuple[str, str]:
         return self._pin.scope.site_alias, self._pin.observation.stream.site_id
 
     def _read(self, *, inspect_only: bool = False) -> tuple[VerifiedReplay, ObservationEnvelope]:
+        self._require_receiver()
         p = self._pin
         verified = (self._sink.inspect_receipt(p.observation, max_bytes=p.expected_length)
                     if inspect_only else self._sink.replay(p.observation))
         item = verified.received
-        raw = RawObject(p.observation.stream.site_id, p.expected_sha256, p.expected_length)
-        if (
-            verified.receipt.key != p.observation or verified.receipt.raw != raw
-            or item.key != p.observation or item.capture.format is not CaptureFormat.SYSLOG_APPLICATION_BYTES
-            or item.capture.role is not TargetRole.UNKNOWN or item.attempt != 1
-            or item.selector != "syslog_" + p.scope.transport.lower() + "_application"
-            or item.host_received_ns != p.host_received_ns
-        ):
-            raise ValueError("Syslog raw digest, typed selector or immutable receipt pin mismatch")
+        if verified.receipt.key != p.observation:
+            raise ValueError("Syslog durable receipt key mismatch")
+        raw = validate_syslog_observation(p, item, verified.receipt.raw)
         metadata = immutable_metadata_digest(dict(
             profile=PROFILE, product_site=p.scope.site_alias, product_run=p.scope.run_id,
             transport=p.scope.transport, peer_ip=str(ipaddress.ip_address(p.scope.peer_ip)),
@@ -210,6 +226,7 @@ class SyslogHistoryReplay:
         return PublishedSyslogEvent(envelope.key, self._pin.scope, self._pin.host_received_ns, result)
 
     def failure_receipts(self) -> dict[str, str]:
+        self._require_receiver()
         return self._shadow.parser_failure_receipts(self._pin.observation, parser=_PARSER_ID, version=_PARSER_VERSION)
 
     def run(
