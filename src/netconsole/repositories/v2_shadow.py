@@ -202,6 +202,28 @@ class Shadow:
             if write:
                 db.commit()
 
+    @staticmethod
+    def registered_files() -> tuple[str, ...]:
+        """Registered four-domain order used in a publication pin."""
+        return tuple(_FILES.values())
+
+    def validated_files(self) -> tuple[str, ...]:
+        """Check all four registered closed SQLite files without mutating them."""
+        for domain, name in _FILES.items():
+            path = self._root() / name
+            for suffix in ("-wal", "-shm", "-journal"):
+                if os.path.lexists(str(path) + suffix):
+                    raise ValueError("migration requires a closed SQLite snapshot")
+            with self._db(domain) as connection:
+                if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    raise ValueError("invalid shadow database integrity")
+                if (
+                    connection.execute("PRAGMA foreign_key_check").fetchone()
+                    is not None
+                ):
+                    raise ValueError("shadow foreign-key conflict")
+        return tuple(_FILES.values())
+
     def register_binding(self, binding: LocalDeviceBinding):
         if (
             not isinstance(binding, LocalDeviceBinding)
@@ -344,7 +366,8 @@ class Shadow:
 
     def find_fact(self, key: ObservationKey, kind: FactKind, subject: str, parser: str):
         if (
-            type(key) is not ObservationKey or key.stream.site_id != self.site
+            type(key) is not ObservationKey
+            or key.stream.site_id != self.site
             or type(kind) is not FactKind
         ):
             raise ValueError("wrong site or type")
@@ -352,7 +375,9 @@ class Shadow:
         _token(parser)
         with self._db(Domain.HISTORY) as db:
             row = db.execute(
-                "SELECT payload FROM fact WHERE " + _WHERE + " AND kind=? AND subject=? AND parser=?",
+                "SELECT payload FROM fact WHERE "
+                + _WHERE
+                + " AND kind=? AND subject=? AND parser=?",
                 (*_key(key), kind.value, subject, parser),
             ).fetchone()
         return None if row is None else json.loads(row[0])
