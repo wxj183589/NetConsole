@@ -223,7 +223,7 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
         run_root = root / "v2-run-registry"
         run_root.mkdir(mode=0o700)
         runs = GroundRunRegistry(run_root, active_data_root=active)
-        entered, write_failed = Event(), Event()
+        entered, write_failed, confirming, release_write = Event(), Event(), Event(), Event()
         probe = IsolatedResourceProbe(raw, signals=lambda: PipelineSignals(write_failed=write_failed.is_set()))
         acquired = []
 
@@ -234,9 +234,14 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
             return Capture(b"already received; drain before stopping\n", CaptureFormat.PROCESS_OUTPUT_BYTES,
                            TargetRole.PRIMARY)
 
+        def confirm(received):
+            confirming.set()
+            assert release_write.wait(4)
+            return receipt_store.commit(received)
+
         wiring = GroundV2Wiring(
             DEFAULT_SITE, shadow.site, CollectionEngine(),
-            capture=lambda: CapturePorts(stream, ("first", "second"), receive, receipt_store.commit, segment=receipt_store),
+            capture=lambda: CapturePorts(stream, ("first", "second"), receive, confirm, segment=receipt_store),
             runs=runs, resource_probe=probe,
             budget=ResourceBudget(disk_reserve_bytes=1, disk_soft_bytes=2),
         )
@@ -268,7 +273,15 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
             assert started.status_code == 202 and entered.wait(4), started.text
             run_id = started.json()["run_id"]
             stopped = client.post(API + "/execution-runs/" + run_id + "/stop", json=payload)
-            assert stopped.status_code == 200 and stopped.json()["state"] in ("STOP_REQUESTED", "CANCELLED")
+            assert stopped.status_code == 200 and stopped.json()["state"] == "STOP_REQUESTED"
+            try:
+                assert confirming.wait(4)
+                in_flight = client.get(API + "/execution-runs/" + run_id, params=payload)
+                p = in_flight.json()["progress"]
+                assert in_flight.json()["state"] == "STOP_REQUESTED"
+                assert p["received"] == 1 and p["persisted"] == 0
+            finally:
+                release_write.set()
             ended = result(client, run_id)
             assert ended["state"] == "CANCELLED" and ended["progress"]["persisted"] == 1
             assert ended["progress"]["raw_segment_state"] == "SEALED_PARTIAL"

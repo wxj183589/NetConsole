@@ -193,6 +193,7 @@ class CollectionEngine:
         project: Callable[[ObservationKey, object], None] | None = None,
         dispatch: Callable[[Received, DurableReceipt], DispatchAdmission] | None = None,
         pressure: Callable[[], Pressure] | None = None,
+        observe: Callable[[CollectionProgress], None] | None = None,
     ) -> CollectionProgress:
         """Run an explicit mode using bounded adapter-supplied capabilities.
 
@@ -201,6 +202,8 @@ class CollectionEngine:
         """
         if type(mode) is not CollectionMode or type(stream) is not StreamKey:
             raise ValueError("explicit mode and stream required")
+        if observe is not None and not callable(observe):
+            raise ValueError("explicit progress observer required")
         if pressure is not None and not callable(pressure):
             raise ValueError("explicit resource sampler required")
         if not isinstance(stop, Event):
@@ -230,15 +233,27 @@ class CollectionEngine:
             return CollectionProgress(last_issue=CollectionIssue.BUSY)
         try:
             return self._run(mode, stream, stop, monotonic() + timeout_s, selectors,
-                             first_sequence, acquire, persist, replay, parse, project, dispatch, pressure)
+                             first_sequence, acquire, persist, replay, parse, project, dispatch, pressure, observe)
         finally:
             self._slots.release()
 
     def _run(self, mode, stream, stop, deadline, selectors, first, acquire, persist, replay, parse, project,
-             dispatch, pressure):
+             dispatch, pressure, observe):
         received = persisted = parsed = projected = failed = duplicates = 0
         dispatched = deferred = 0
         issue = None
+
+        def progress():
+            return CollectionProgress(received, persisted, parsed, projected, failed, duplicates, issue,
+                                      dispatched, deferred)
+
+        def report():
+            if observe is not None:
+                try:
+                    observe(progress())
+                except Exception:
+                    # Live telemetry must not prevent the next durable write.
+                    pass
 
         def halted():
             if stop.is_set():
@@ -277,6 +292,7 @@ class CollectionEngine:
                 previous = response.key.sequence
                 persisted += 1
                 received += 1
+                report()
             else:
                 response = None
                 for attempt in range(1, self.limits.retries + 2):
@@ -305,6 +321,7 @@ class CollectionEngine:
                 # Drain a response that already returned, even when the stop
                 # or deadline was signaled during the blocking adapter read.
                 received += 1
+                report()
                 try:
                     receipt = persist(response)
                     if not self._matches(response, receipt):
@@ -315,6 +332,7 @@ class CollectionEngine:
                     break
                 persisted += 1
                 duplicates += int(receipt.replayed)
+                report()
             if mode is CollectionMode.COLLECT_ONLY:
                 continue
             if boundary := halted() or check_pressure(pressure, analysis=True):
@@ -341,6 +359,7 @@ class CollectionEngine:
                 issue = CollectionIssue.PARSE_FAILED
                 continue
             parsed += 1
+            report()
             if boundary := halted():
                 issue = boundary
                 break
@@ -351,7 +370,8 @@ class CollectionEngine:
                 issue = CollectionIssue.PROJECT_FAILED
             else:
                 projected += 1
-        return CollectionProgress(received, persisted, parsed, projected, failed, duplicates, issue, dispatched, deferred)
+                report()
+        return progress()
 
     @staticmethod
     def _matches(response: Received, receipt: object) -> bool:

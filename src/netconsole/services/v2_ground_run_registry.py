@@ -78,6 +78,7 @@ class GroundRunRegistry:
         self.max_history = max_history
         self._barrier = Condition()
         self._workers: dict[str, Event] = {}
+        self._live: dict[str, GroundModeProgressDTO] = {}
         self._closing = self._broken = False
         self._dir_fd = self._lock_fd = None
         try:
@@ -200,6 +201,14 @@ class GroundRunRegistry:
     def submit(
         self, site: str, mode: CollectionMode, work: Callable[[Event], CollectionProgress],
     ) -> GroundActionResponseDTO:
+        if not callable(work):
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "无效的任务作用域", status_code=422)
+        return self.submit_observed(site, mode, lambda stop, _observe: work(stop))
+
+    def submit_observed(
+        self, site: str, mode: CollectionMode,
+        work: Callable[[Event, Callable[[CollectionProgress], None]], CollectionProgress],
+    ) -> GroundActionResponseDTO:
         if not _valid_scope(site, mode) or not callable(work):
             raise GroundUnattendedError("GROUND_V2_SCOPE", "无效的任务作用域", status_code=422)
         with self._barrier:
@@ -242,7 +251,7 @@ class GroundRunRegistry:
     def status(self, site: str, mode: CollectionMode, run_id: str) -> GroundModeRunStatusDTO:
         with self._barrier:
             self._require_available()
-            return self._lookup(site, mode, run_id).model_copy(deep=True)
+            return self._with_progress(self._lookup(site, mode, run_id))
 
     def stop(self, site: str, mode: CollectionMode, run_id: str) -> GroundModeRunStatusDTO:
         with self._barrier:
@@ -251,12 +260,29 @@ class GroundRunRegistry:
             if row.state not in _TERMINAL and row.state != "STOP_REQUESTED":
                 self._transition(run_id, state="STOP_REQUESTED", message="已请求停止；正在等待安全边界")
                 self._workers[run_id].set()
-            return self._rows[run_id].model_copy(deep=True)
+            return self._with_progress(self._rows[run_id])
+
+    def _with_progress(self, row: GroundModeRunStatusDTO) -> GroundModeRunStatusDTO:
+        live = self._live.get(row.run_id)
+        if live is not None and row.state in {"RUNNING", "STOP_REQUESTED"}:
+            return self._evolve(row, progress=live).model_copy(deep=True)
+        return row.model_copy(deep=True)
+
+    def _observe(self, run_id: str, progress: CollectionProgress) -> None:
+        with self._barrier:
+            row = self._rows.get(run_id)
+            if self._broken or row is None or row.state not in {"RUNNING", "STOP_REQUESTED"}:
+                return
+            counts = GroundModeProgressDTO.from_engine(progress)
+            self._live[run_id] = self._evolve(row, progress=counts).progress
 
     def _transition(self, run_id: str, **changes) -> None:
         self._commit({**self._rows, run_id: self._evolve(self._rows[run_id], **changes)})
 
-    def _execute(self, run_id: str, event: Event, work: Callable[[Event], CollectionProgress]) -> None:
+    def _execute(
+        self, run_id: str, event: Event,
+        work: Callable[[Event, Callable[[CollectionProgress], None]], CollectionProgress],
+    ) -> None:
         try:
             with self._barrier:
                 if self._broken:
@@ -267,7 +293,7 @@ class GroundRunRegistry:
                     return
                 self._transition(run_id, state="RUNNING", message="隔离任务执行中")
             try:
-                report = work(event)
+                report = work(event, lambda progress: self._observe(run_id, progress))
                 if type(report) is not CollectionProgress:
                     raise ValueError("invalid bounded engine report")
                 report_counts = GroundModeProgressDTO.from_engine(report)
@@ -296,6 +322,7 @@ class GroundRunRegistry:
                 self._worker_finished(run_id)
 
     def _worker_finished(self, run_id: str) -> None:
+        self._live.pop(run_id, None)
         if self._workers.pop(run_id, None) is not None:
             if self._closing and not self._workers:
                 self._release()

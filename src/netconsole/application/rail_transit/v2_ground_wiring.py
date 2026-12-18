@@ -116,21 +116,22 @@ class GroundV2Wiring:
         return decide_pressure(self.resource_probe.sample(), self.budget)
 
     def _start(self, site: str, mode: CollectionMode,
-               work: Callable[[Event], CollectionProgress]) -> GroundActionResponseDTO:
+               work: Callable[[Event, Callable[[CollectionProgress], None] | None], CollectionProgress],
+               ) -> GroundActionResponseDTO:
         if site != self.legacy_site:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 任务绑定与当前局点不符", status_code=409)
         if self.runs is not None:
-            return self.runs.submit(site, mode, work)
-        return _dto(work(Event()), mode)
+            return self.runs.submit_observed(site, mode, work)
+        return _dto(work(Event(), None), mode)
 
     def _require_scope(self, site: str, stream: StreamKey) -> None:
         if site != self.legacy_site or type(stream) is not StreamKey or stream.site_id != self.authority_site:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 任务绑定与当前局点不符", status_code=409)
 
     def _capture(self, site: str) -> GroundActionResponseDTO:
-        return self._start(site, CollectionMode.COLLECT_ONLY, lambda stop: self._collect(site, stop))
+        return self._start(site, CollectionMode.COLLECT_ONLY, lambda stop, observe: self._collect(site, stop, observe))
 
-    def _collect(self, site: str, stop: Event) -> CollectionProgress:
+    def _collect(self, site: str, stop: Event, observe: Callable[[CollectionProgress], None] | None) -> CollectionProgress:
         if site != self.legacy_site or self.capture is None:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 采集任务绑定不可用", status_code=409)
         opts = self.capture()
@@ -142,7 +143,7 @@ class GroundV2Wiring:
         outcome = self.engine.execute(
             CollectionMode.COLLECT_ONLY, stream=opts.stream, stop=stop, timeout_s=5,
             selectors=opts.selectors, acquire=opts.read, persist=opts.confirm,
-            pressure=self._pressure if self.resource_probe is not None else None,
+            pressure=self._pressure if self.resource_probe is not None else None, observe=observe,
         )
         if opts.segment is None:
             return outcome
@@ -157,9 +158,9 @@ class GroundV2Wiring:
         return replace(outcome, raw_segment_state=SegmentState.SEALED if complete else SegmentState.SEALED_PARTIAL)
 
     def _replay(self, site: str) -> GroundActionResponseDTO:
-        return self._start(site, CollectionMode.OFFLINE_REPLAY, lambda stop: self._play(site, stop))
+        return self._start(site, CollectionMode.OFFLINE_REPLAY, lambda stop, observe: self._play(site, stop, observe))
 
-    def _play(self, site: str, stop: Event) -> CollectionProgress:
+    def _play(self, site: str, stop: Event, observe: Callable[[CollectionProgress], None] | None) -> CollectionProgress:
         if site != self.legacy_site:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 回放任务绑定不可用", status_code=409)
         if self.resource_probe is not None and (issue := check_pressure(self._pressure, analysis=True)):
@@ -168,7 +169,7 @@ class GroundV2Wiring:
             # Existing Ground action can expose the explicitly scoped, completed
             # offline job without any use of its live acquisition configuration.
             try:
-                accepted, worker = self.optical_replay.run(stop=stop, record_failure=lambda _ticket, _issue: None)
+                accepted, worker = self.optical_replay.run(stop=stop)
             except (ValueError, OSError) as exc:
                 raise GroundUnattendedError(
                     "GROUND_V2_OPTICAL_UNAVAILABLE", "未能验证已保存的光功率响应", status_code=409
@@ -189,7 +190,8 @@ class GroundV2Wiring:
         self._require_scope(site, opts.stream)
         return self.engine.execute(
             CollectionMode.OFFLINE_REPLAY, stream=opts.stream, stop=stop, timeout_s=5,
-            replay=opts.load(), parse=opts.parse, project=opts.project, pressure=self._pressure if self.resource_probe is not None else None,
+            replay=opts.load(), parse=opts.parse, project=opts.project,
+            pressure=self._pressure if self.resource_probe is not None else None, observe=observe,
         )
 
 

@@ -210,3 +210,17 @@ def test_soft_pressure_preserves_standard_raw_for_later_replay_without_parsing()
     ))
     assert (result.received, result.persisted, result.parsed, result.deferred) == (1, 1, 0, 1)
     assert result.last_issue is CollectionIssue.ANALYSIS_DEFERRED
+
+
+def test_live_stage_observer_reports_unconfirmed_receipt_and_cannot_block_durability():
+    observed = []
+
+    def observer(stage):
+        observed.append((stage.received, stage.persisted))
+        raise RuntimeError("live telemetry dropped")
+
+    result = CollectionEngine().execute(CollectionMode.COLLECT_ONLY, **capture_args(
+        selectors=("first",), observe=observer,
+    ))
+    assert observed == [(1, 0), (1, 1)]
+    assert result.persisted == 1 and result.last_issue is None
