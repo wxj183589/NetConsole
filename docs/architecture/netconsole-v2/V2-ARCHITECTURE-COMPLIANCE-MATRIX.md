@@ -24,7 +24,7 @@
 |F|目标 FIT-AP 历史既有 HTTP → `services/ac/query_service.py`；`0b139400`，`tests/test_v2d_fit_ap_history_recovered.py`。另见 [C09](C09-fit-ap-direct-capture.md) 直连原文及 [年龄候选](E-trackside-request-age-restored.md)。|单 AP / 已注入的获取路径；不能代表全线光衰、车辆段、Excel/WPS。|
 |H|Ground 现有历史路由 → 单条已投影 Syslog → [回放页](D06-ground-pinned-syslog-history-ui.md)；[终态回读](D07-ground-terminal-readout.md)。`03487c11`、`26b404b3`、`70cbf11e`、`1a7c3619`。|绑定已知 TEST 局点、代次或终态，非完整跨源工作台。|
 |X|[迁移预览](B09-migration-preview.md)、[基础资料交换](B10-foundation-preview.md)、[本地封段传输](C14-native-sealed-transfer.md) 与 [冻结 Bundle 兼容](C14-frozen-bundle-compatibility.md)。|原生归档、旧格式和主从全产品交换分别判定。|
-|E|[E02](E02-ground-archive-http.md) 真实 ASGI 路由 → GroundArchiveHistoryV2Service → 只读合成 SQLite → 完整 HTTP 正文；`84d72c16` 记录基线，候选 `b272f800` 未设默认。|24h/72h 未命中 P50 局部下降约 38%/55%；尾延迟、RSS 并非一致改善；[E05](E05-switch-optical-window.md) 仅确认交换机接口光衰计数指令约减 69%，候选未改默认，不能外推全接口或 AP 侧。|
+|E|[E02](E02-ground-archive-http.md) 真实 ASGI 路由 → GroundArchiveHistoryV2Service → 只读合成 SQLite → 完整 HTTP 正文；`84d72c16` 记录基线，候选 `b272f800` 未设默认。|24h/72h 未命中 P50 局部下降约 38%/55%；尾延迟、RSS 并非一致改善；[E05](E05-switch-optical-window.md) 仅确认交换机接口光衰计数指令约减 69%，候选未改默认，不能外推全接口或 AP 侧。 [E06](E06-syslog-ingest-profile.md) C06 隔离持久化实测主要时间落在真实 fsync；未削弱持久性或宣称现场吞吐。 |
 |C15|[34 项迁移台账](C15-module-migration.md)，每行列旧组件/API/服务、迁移决策、原验收准则及明确新链（如有）；D 切片摘要 `39c884a0`。|无新链时只指明待核入口，不将旧代码存在算为迁移。|
 
 
@@ -47,7 +47,7 @@
 | CH13 | 统一时间系统与多源事件融合（L1106） | B/D/F | B,H | PARTIAL | 三种时间及可信度；跨机校准和因果待证 |
 | CH14 | 统一通信质量历史回放（L1174） | D/E | H,E | PARTIAL | [D11](D11-ground-archive-target-ping.md) 支持归档 Ping 精确目标，[D12](D12-ground-loss-bucket-event-context.md) 支持同站明确时区事件与桶起点邻近证据；跨源、车辆/区间及导出仍待验 |
 | CH15 | AP 接入、线路拓扑与车辆运行模型（L1271） | D/F | S,C15 | UNVERIFIED | AP 接入区间、线路方向及车辆多次经过的产品联调 |
-| CH16 | 通信质量分析体系（L1349） | D/F | C15、[D13](D13-mesh-physical-ap-scope.md) | PARTIAL | 单会话物理 AP 信号统计可精确筛选；车辆×AP、可信度、切换及多层跨源模型待验；[D14](D14-vehicle-history-signal-evidence.md) 已接实际列车页面的按端别返回事件 RSSI 证据计数，非全量采样率和跨源模型。 |
+| CH16 | 通信质量分析体系（L1349） | D/F | C15、[D13](D13-mesh-physical-ap-scope.md) | PARTIAL | 单会话物理 AP 信号统计可精确筛选；车辆×AP、可信度、切换及多层跨源模型待验；[D14](D14-vehicle-history-signal-evidence.md) 已接实际列车页面的按端别返回事件 RSSI 证据计数，非全量采样率和跨源模型。 [D15](D15-archive-observation-ap-identity.md) 仅追溯已有归档行的历史身份记录，不做当前库存倒推。 |
 | CH17 | 轨旁 AP、光衰与统一业务事实（L1454） | D/E/F | F,S | PARTIAL | 统一光衰采集时刻、业务时刻与场段汇总 |
 | CH18 | 多电脑数据交换与局点升级（L1531） | B/C/D/F | X | PARTIAL | 完整跨机三方合并、发现、tombstone 和循环转发 |
 | CH19 | 数据完整性与异常恢复（L1761） | B/C/D | B,L,X | PARTIAL | 多域提交恢复、异常退出后续可用性与正式数据零破坏 |
@@ -107,7 +107,7 @@
 | T08 | A → B → A 多次局点切换 | C15 | UNVERIFIED | 连续切换取消请求、释放及跨站污染为零 |
 | T09 | 主机无 FIT-AP、从机独立发现后汇总 | B,X | UNVERIFIED | 从机新发现、稳定身份、主机汇总再导入 |
 | T10 | 轻量包 V1 直接升级至 V5 | X | UNVERIFIED | 真实 V1→V5 预览、无破坏发布及回退 |
-| T11 | 同一数据包重复导入十次 | X,B | PARTIAL | [F01](F01-lightweight-repeat-import.md)：现有轻量包实际 Worker 首次导入后同包十次重放、错站拒绝，[F02](F02-native-transfer-handoff.md) 原生包跨运行暂存核验通过；[F03](../../development/V2-F03-single-syslog-receiver.md) 单条合成 Syslog 已验证独立接收、离线重放新增 1 后 0；整包重复入库、多源、Windows 桌面链未验；[F04](../../development/V2-F04-single-quick-ping-raw-receiver.md) 只接收单条 Quick Ping 原文，未历史重建。 |
+| T11 | 同一数据包重复导入十次 | X,B | PARTIAL | [F01](F01-lightweight-repeat-import.md)：现有轻量包实际 Worker 首次导入后同包十次重放、错站拒绝，[F02](F02-native-transfer-handoff.md) 原生包跨运行暂存核验通过；[F03](../../development/V2-F03-single-syslog-receiver.md) 单条合成 Syslog 已验证独立接收、离线重放新增 1 后 0；整包重复入库、多源、Windows 桌面链未验；[F04](../../development/V2-F04-single-quick-ping-raw-receiver.md) 只接收单条 Quick Ping 原文，未历史重建。 [F05](../../development/V2-F05-single-quick-ping-parser-context.md) 新单条带采集凭证可同构离线解析，未写 History。 |
 | T12 | 多电脑循环转发数据 | X | UNVERIFIED | 多机循环转发不重复，来源与冲突可追溯 |
 | T13 | 主机删除设备后保留历史 | B,X | UNVERIFIED | 显式删除不破坏原始归档与历史关系 |
 | T14 | 采集、导入、压缩过程中异常关机 | L,B | PARTIAL | 进程退出非断电；三类写入窗口与恢复逐一注入 |
