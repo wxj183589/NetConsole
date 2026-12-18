@@ -7,7 +7,7 @@ from netconsole.core.settings import read_optical_rx_threshold
 import json
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Protocol
 
 from netconsole.core.optical_severity_engine import (
@@ -49,6 +49,7 @@ from netconsole.models.device_detail import (
 from netconsole.models.task_snapshot import TaskSnapshot
 from netconsole.models.task_state import TaskState
 from netconsole.repositories.device_detail_repository import DeviceDetailDataGateway
+from netconsole.repositories.task_repository import TaskRepository
 from netconsole.services.rail_transit.base_data_query_service import (
     RailTransitBaseDataQueryService,
 )
@@ -138,8 +139,15 @@ class DeviceDetailQueryService:
         self.online_mr_reader = online_mr_reader
         self.rail_context_query = rail_context_query
 
-    def overview(self, device_uuid: str) -> DeviceOverviewDTO:
+    def overview(
+        self, device_uuid: str, *,
+        static_name: Callable[[Device], str] | None = None,
+        read_only_tasks: TaskRepository | None = None,
+        read_only_config_count: Callable[[str], int] | None = None,
+    ) -> DeviceOverviewDTO:
         device = self._device(device_uuid)
+        # Preserve the legacy Device as the task-alias and facts authority.
+        name = static_name(device) if static_name else str(device.name or "")
         fact = self.gateway.get_fact(device_uuid)
         platform = identify_device_platform(
             vendor=device.vendor_key,
@@ -212,17 +220,18 @@ class DeviceDetailQueryService:
                 ),
             )
         )
-        task_facts, connection_status = self._overview_task_facts(device)
-        config_count = (
-            self.config_reader.count_snapshots(
-                self.gateway.current_site_id(), int(device.id)
+        task_facts, connection_status = self._overview_task_facts(device, read_only_tasks)
+        config_count = None
+        if config_available:
+            config_count = (
+                read_only_config_count(device_uuid) if read_only_config_count is not None
+                else self.config_reader.count_snapshots(
+                    self.gateway.current_site_id(), int(device.id)
+                )
             )
-            if config_available
-            else None
-        )
         return DeviceOverviewDTO(
             device_uuid=str(device.device_uuid or ""),
-            name=str(device.name or ""),
+            name=name,
             system_name=_text((fact or {}).get("sysname") or device.system_name),
             device_type=_text(device.device_type),
             project_phase=str(device.project_phase or "unspecified"),
@@ -275,16 +284,20 @@ class DeviceDetailQueryService:
                 config_snapshots=config_count,
             ),
             snapshot=self._snapshot_source(fact),
-            engineering_context=self._engineering_context(device_uuid),
+            engineering_context=self._engineering_context(
+                device_uuid, site_id=self.gateway.current_site_id() if static_name else None
+            ),
         )
 
-    def _engineering_context(self, device_uuid: str) -> DeviceEngineeringContextDTO:
+    def _engineering_context(
+        self, device_uuid: str, *, site_id: str | None = None
+    ) -> DeviceEngineeringContextDTO:
         if self.rail_context_query is None:
             return DeviceEngineeringContextDTO()
         from netconsole.services.rail_transit.engineering_context_query_service import EngineeringContextQueryService
         try:
             return EngineeringContextQueryService(self.rail_context_query.paths, self.rail_context_query).one(
-                self.rail_context_query.current_site_id(), device_uuid)
+                site_id or self.rail_context_query.current_site_id(), device_uuid)
         except Exception:
             return DeviceEngineeringContextDTO(device_uuid=device_uuid, reason_code="ENGINEERING_CONTEXT_UNAVAILABLE")
 
@@ -832,9 +845,10 @@ class DeviceDetailQueryService:
         return sections
 
     def _overview_task_facts(
-        self, device: Device
+        self, device: Device, repository: TaskRepository | None = None
     ) -> tuple[DeviceOverviewTaskFactsDTO, str]:
-        repository = self.task_service.repository(self.gateway.current_site_id())
+        if repository is None:
+            repository = self.task_service.repository(self.gateway.current_site_id())
         aliases = self._task_aliases(device)
         total = repository.count_filtered(device_aliases=aliases)
         active_count = repository.count_filtered(

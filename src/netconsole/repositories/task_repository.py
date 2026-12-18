@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from netconsole.core.database import Database
 from netconsole.core.sqlite_utils import connect_sqlite, initialize_sqlite_wal, run_sqlite_with_retry
 from netconsole.models.task_result_rollout import (
     TASK_RESULT_RUNTIME_WRITE_STATE as MODEL_TASK_RESULT_RUNTIME_WRITE_STATE,
@@ -307,15 +308,19 @@ class TaskRetiredError(RuntimeError):
 
 
 class TaskRepository:
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, read_only: bool = False) -> None:
         self.db_path = Path(db_path)
+        self._read_only = read_only
         # task_results are immutable and addressed by deterministic result_id.
         # Cache verified canonical payloads so a task detail read does not
         # re-hash one large result for the snapshot and each terminal event.
         self._verified_result_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self.initialize()
+        if not read_only:
+            self.initialize()
 
     def _connect(self):
+        if self._read_only:
+            return Database(self.db_path).connect_readonly()
         return connect_sqlite(self.db_path, foreign_keys=True)
 
     @staticmethod

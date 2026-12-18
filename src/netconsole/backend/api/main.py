@@ -73,7 +73,9 @@ from netconsole.services.site_manager import SiteManager
 from netconsole.core.version import APP_NAME, APP_VERSION
 from netconsole.infrastructure.desktop import LocalDesktopAdapter, UnavailableDesktopAdapter
 from netconsole.models.api.common import ErrorDetail, ErrorResponse
+from netconsole.models.api.device_detail import DeviceOverviewDTO
 from netconsole.repositories.device_detail_repository import DeviceDetailRepository
+from netconsole.repositories.task_repository import TaskRepository
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.repositories.ac_repository import AcRepository
@@ -433,9 +435,11 @@ def create_app(
         AcManagementQueryService(paths, history_single_ap_reader=True)
         if ac_history_single_ap_reader else None
     )
+    from netconsole.services.v2_device_overview_static import device_overview_static_from_environment
     from netconsole.services.v2_product_repository import product_reader_from_environment
 
     v2_reader = product_reader_from_environment(runtime_mode, paths)
+    v2_static_overview = device_overview_static_from_environment(paths, v2_reader)
     if ground_v2_wiring is not None and (
         type(ground_v2_wiring) is not GroundV2Wiring
         or runtime_mode is not RuntimeMode.TEST
@@ -627,19 +631,37 @@ def create_app(
     )
     trackside_ap_business_query_service = TracksideApBusinessQueryService(paths)
     trackside_ap_wps_sync_service = TracksideApWpsSyncService(paths)
-    device_detail_application_service = DeviceDetailApplicationService(
-        DeviceDetailQueryService(
-            device_detail_gateway,
-            task_service,
-            device_operation_service,
-            paths=paths,
-            config_reader=config_collection_service,
+    def detail_query(gateway: DeviceDetailRepository) -> DeviceDetailQueryService:
+        return DeviceDetailQueryService(
+            gateway, task_service, device_operation_service,
+            paths=paths, config_reader=config_collection_service,
             business_reader=trackside_ap_business_query_service,
             ac_business_reader=ac_management_query_service,
             online_mr_reader=online_mr_query_service,
             rail_context_query=rail_transit_base_data_query_service,
-        ),
-        device_operation_service,
+        )
+
+    candidate_overview = None
+    if v2_static_overview is not None:
+        pinned_gateway = DeviceDetailRepository(
+            paths, site_name=v2_static_overview.directory, read_only=True
+        )
+        pinned_query = detail_query(pinned_gateway)
+        pinned_tasks = TaskRepository(
+            paths.site_tasks_db_path(v2_static_overview.directory), read_only=True
+        )
+
+        def candidate_overview(device_uuid: str) -> DeviceOverviewDTO:
+            v2_static_overview.require_active_scope()
+            return pinned_query.overview(
+                device_uuid, static_name=v2_static_overview.name_for,
+                read_only_tasks=pinned_tasks,
+                read_only_config_count=pinned_gateway.count_config_snapshots,
+            )
+
+    device_detail_application_service = DeviceDetailApplicationService(
+        detail_query(device_detail_gateway), device_operation_service,
+        overview_candidate=candidate_overview,
     )
     file_management_service = FileManagementApplicationService(
         paths,

@@ -116,6 +116,7 @@ from netconsole.backend.api.online_mr_control_router import (
     require_local_desktop_session,
 )
 from netconsole.services.file_contract import artifact_media_type
+from netconsole.services.v2_device_overview_static import OverviewStaticConflict, OverviewStaticUnavailable
 
 
 router = APIRouter(
@@ -573,12 +574,23 @@ def refresh_optical(request: Request, device_uuid: str) -> DeviceTaskReferenceDT
     "/devices/{device_uuid}/overview",
     response_model=DeviceOverviewDTO,
     summary="读取设备快速概览",
-    responses=_DEVICE_DETAIL_ERROR_RESPONSES,
+    responses={**_DEVICE_DETAIL_ERROR_RESPONSES, 409: {"description": "V2 概览权威不匹配"}},
 )
 def device_overview(request: Request, device_uuid: str) -> DeviceOverviewDTO:
-    return _not_found(
-        lambda: _detail_service(request).overview(device_uuid), "设备不存在"
-    )
+    try:
+        return _not_found(
+            lambda: _detail_service(request).overview(device_uuid), "设备不存在"
+        )
+    except OverviewStaticConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "DEVICE_OVERVIEW_STATIC_CONFLICT", "message": "V2 静态局点、设备映射或名称权威不匹配"},
+        ) from exc
+    except OverviewStaticUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "DEVICE_OVERVIEW_STATIC_UNAVAILABLE", "message": "V2 静态设备资料暂时不可读"},
+        ) from exc
 
 
 @router.get(

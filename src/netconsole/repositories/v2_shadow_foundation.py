@@ -14,7 +14,7 @@ from netconsole.core.v2_basic_exchange import (
     preview_foundation_manifest,
 )
 from netconsole.core.v2_foundation_package import read_foundation_package
-from netconsole.core.v2_identity_contract import DeviceKey, _num, _uuid
+from netconsole.core.v2_identity_contract import DeviceKey, LocalDeviceBinding, _num, _uuid
 from netconsole.repositories.v2_shadow import Domain, Shadow
 
 
@@ -68,6 +68,28 @@ class FoundationExchange:
         self._key(key)
         with self.shadow._db(Domain.STATIC) as db:
             return _current(db, key)
+
+    def authoritative_name_for_binding(self, binding: LocalDeviceBinding) -> str | None:
+        """Read an enrolled name only when the same active issuer baseline attests it."""
+        if type(binding) is not LocalDeviceBinding:
+            raise ValueError("typed foundation binding required")
+        self._key(binding.device)
+        with self.shadow._db(Domain.STATIC) as db:
+            row = db.execute(
+                "SELECT f.owner,f.fields,f.retired,p.fields,p.retired FROM binding b "
+                "JOIN foundation_current f ON f.device=b.device AND f.owner=b.authority "
+                "JOIN foundation_base p ON p.issuer=b.authority AND p.device=b.device "
+                "WHERE b.authority=? AND b.incarnation=? AND b.domain=? AND b.local_id=? "
+                "AND b.device=?",
+                (binding.authority_id, binding.incarnation_id, binding.domain,
+                 binding.local_id, binding.device.device_id),
+            ).fetchone()
+            if row is None or row[2] != 0 or row[4] != 0:
+                return None
+            current = _entity(binding.device, row[:3])
+            published = _entity(binding.device, (row[0], row[3], row[4]))
+            name = dict(current.fields).get("name")
+            return name if type(name) is str and name == dict(published.fields).get("name") else None
 
     def baseline(self, key: DeviceKey, issuer: str) -> FoundationEntity | None:
         self._key(key)
