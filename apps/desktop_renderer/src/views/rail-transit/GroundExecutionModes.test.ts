@@ -5,8 +5,8 @@ import GroundExecutionModes from './GroundExecutionModes.vue'
 import GroundUnattendedEntry from './GroundUnattendedEntry.vue'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
-const api = vi.hoisted(() => ({ modes: vi.fn(), start: vi.fn(), status: vi.fn(), stop: vi.fn(), resources: vi.fn() }))
-vi.mock('../../api/groundUnattended', () => ({ getGroundExecutionModes: api.modes, startGroundMode: api.start, getGroundManagedRun: api.status, stopGroundManagedRun: api.stop, getGroundExecutionResources: api.resources }))
+const api = vi.hoisted(() => ({ modes: vi.fn(), start: vi.fn(), isolatedStandard: vi.fn(), status: vi.fn(), stop: vi.fn(), resources: vi.fn() }))
+vi.mock('../../api/groundUnattended', () => ({ getGroundExecutionModes: api.modes, startGroundMode: api.start, startGroundIsolatedStandard: api.isolatedStandard, getGroundManagedRun: api.status, stopGroundManagedRun: api.stop, getGroundExecutionResources: api.resources }))
 const options = { global: { stubs: {
   RouterLink: { template: '<a><slot /></a>' },
   ElButton: { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' },
@@ -28,6 +28,23 @@ describe('existing Ground route mode selection', () => {
     expect(wrapper.find('.ground-page').exists()).toBe(false)
     expect(wrapper.find('[aria-label="隔离运行资源"]').exists()).toBe(false)
     expect(api.resources).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+  it('exposes isolated STANDARD only as an explicit separate action', async () => {
+    api.modes.mockResolvedValueOnce({ ...modes, isolated_standard_available: true })
+    api.isolatedStandard.mockResolvedValueOnce({
+      state: 'COMPLETED', mode: 'STANDARD', message: '隔离标准流程完成',
+      progress: { received: 2, persisted: 2, parsed: 2, projected: 2,
+        failed: 0, duplicate_raw_receipts: 0, last_issue: null },
+    })
+    const wrapper = mount(GroundExecutionModes, options)
+    await flushPromises()
+    expect(wrapper.text()).toContain('不启动现场采集')
+    await wrapper.get('[data-test="start-isolated-standard"]').trigger('click')
+    await flushPromises()
+    expect(api.isolatedStandard).toHaveBeenCalledExactlyOnceWith('test-site')
+    expect(api.start).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('已投影2')
     wrapper.unmount()
   })
   it('never downgrades unsupported raw-only to standard; sends selected replay with its site', async () => {

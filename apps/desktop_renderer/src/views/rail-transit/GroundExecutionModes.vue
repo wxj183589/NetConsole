@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
-import { getGroundExecutionModes, getGroundManagedRun, startGroundMode, stopGroundManagedRun } from '../../api/groundUnattended'
+import { getGroundExecutionModes, getGroundManagedRun, startGroundIsolatedStandard, startGroundMode, stopGroundManagedRun } from '../../api/groundUnattended'
 import { ApiRequestError } from '../../api/client'
 import type { GroundModeActionResponse, GroundExecutionMode, GroundExecutionModes, GroundManagedRunKey, GroundManagedRunStatus } from '../../types/groundUnattended'
 import GroundResourceReadout from './GroundResourceReadout.vue'
@@ -20,6 +20,7 @@ const result = ref<GroundModeActionResponse | null>(null)
 const runKey = ref<GroundManagedRunKey | null>(null)
 const run = ref<GroundManagedRunStatus | null>(null)
 const current = computed(() => capability.value?.modes.find(row => row.mode === selected.value))
+const canIsolatedStandard = computed(() => selected.value === 'STANDARD' && capability.value?.isolated_standard_available === true)
 const trackedCapability = computed(() => {
   const track = runKey.value
   if (track && capability.value?.site_id === track.site_id) return capability.value.modes.find(row => row.mode === track.mode)
@@ -115,17 +116,18 @@ async function start() {
   const mode = selected.value
   const site = capability.value?.site_id
   const modeAccess = current.value
-  if (!modeAccess?.available || !site || mode === 'STANDARD' || pending.value || tracking.value) return
+  if (!site || pending.value || tracking.value) return
+  if (mode === 'STANDARD' ? !canIsolatedStandard.value : !modeAccess?.available) return
   const generation = revision
   pending.value = true
   forgetRun()
   result.value = null
   error.value = ''
   try {
-    const action = await startGroundMode(mode, site)
+    const action = mode === 'STANDARD' ? await startGroundIsolatedStandard(site) : await startGroundMode(mode, site)
     if (generation !== revision) return
     result.value = action
-    if (action.accepted && modeAccess.can_status && /^v2run_[0-9a-f]{32}$/.test(action.run_id)) {
+    if (mode !== 'STANDARD' && action.accepted && modeAccess?.can_status && /^v2run_[0-9a-f]{32}$/.test(action.run_id)) {
       runKey.value = { mode, run_id: action.run_id, site_id: site }
       void poll()
     }
@@ -186,6 +188,9 @@ onBeforeUnmount(() => {
     <p v-if="selected === 'COLLECT_ONLY'">只保存原始数据和必要运行信息，不加载业务图表。</p>
     <p v-if="selected === 'OFFLINE_REPLAY'">只处理已登记的离线输入，不发起设备采集。</p>
     <p v-if="current && !current.available" role="status">{{ current.reason }}</p>
+    <p v-if="canIsolatedStandard">隔离标准流程会验证持久化、解析和投影，不启动现场采集。</p>
+    <el-button v-if="canIsolatedStandard" :disabled="pending || tracking" :loading="pending"
+               data-test="start-isolated-standard" @click="start">执行 V2 隔离标准流程</el-button>
     <RouterLink v-if="selected === 'STANDARD' && current?.available" :to="{ name: 'ground-unattended' }">进入标准采集控制台</RouterLink>
     <el-button v-if="selected !== 'STANDARD'" type="primary" :disabled="!current?.available || pending || tracking" :loading="pending" @click="start">执行所选模式</el-button>
     <el-button :disabled="pending || stopping" @click="refresh">刷新可用能力</el-button>

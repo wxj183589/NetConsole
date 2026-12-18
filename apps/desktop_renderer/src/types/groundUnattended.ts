@@ -537,6 +537,7 @@ export type GroundManagedMode = Exclude<GroundExecutionMode, 'STANDARD'>
 export interface GroundExecutionModes {
   site_id: string
   can_resources?: boolean
+  isolated_standard_available?: boolean
   modes: { mode: GroundExecutionMode; available: boolean; reason: string; can_status?: boolean; can_stop?: boolean }[]
 }
 

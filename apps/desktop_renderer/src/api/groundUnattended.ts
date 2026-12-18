@@ -88,6 +88,8 @@ export const getGroundExecutionResources = (siteId: string, signal?: AbortSignal
 }
 export const startGroundMode = (mode: GroundManagedMode, siteId: string): Promise<GroundModeActionResponse> =>
   apiRequest(`${root}/start`, { method: 'POST', body: JSON.stringify({ mode, expected_site_id: siteId }) })
+export const startGroundIsolatedStandard = (siteId: string): Promise<GroundModeActionResponse> =>
+  apiRequest(`${root}/start`, { method: 'POST', body: JSON.stringify({ mode: 'STANDARD', expected_site_id: siteId, isolated_v2: true }) })
 export const getGroundManagedRun = ({ run_id, site_id, mode }: GroundManagedRunKey, signal?: AbortSignal): Promise<GroundManagedRunStatus> => {
   const scope = new URLSearchParams({ expected_site_id: site_id, mode })
   return apiRequest(`${root}/execution-runs/${encodeURIComponent(run_id)}?${scope}`, { signal, coalesce: false })
