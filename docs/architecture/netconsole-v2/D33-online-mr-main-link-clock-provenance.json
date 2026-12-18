@@ -1,0 +1,38 @@
+{
+  "task": "D33",
+  "base": "c9b6ac518b5761e0a7acfeee2dde51b69c314a53",
+  "code_checkpoint": "143786c43678145e34fad1f24020459afb13ad73",
+  "route": "GET /api/online-mr/sessions/{session_id}/business-table?table=main_link",
+  "alias": "mesh_link",
+  "scoped_addition": "rows[].time_evidence",
+  "evidence_bases": [
+    "device_report",
+    "collector_prefix",
+    "unconfirmed"
+  ],
+  "legacy_complete_receipts_sha256": "7b57bb104549e1dc07b5c69f514f835c92572b23e83fc6c9d4385291a2bfb8a8",
+  "new_complete_receipts_sha256": "cc0a5846a9ccba355be5c4d1497c820c8d5ad496824f777eb914b1b0c4bdba24",
+  "actual_http_receipts_per_arm": 7,
+  "production_physical_lines_delta": 54,
+  "clock_report_text_unchanged": true,
+  "legacy_order_filter_paging_and_table_keys_unchanged": true,
+  "test_raw_and_parsed_file_bytes_preserved": true,
+  "actual_model_and_effort_independently_visible": false,
+  "excluded_scopes": [
+    "field hardware",
+    "user data archives",
+    "formal databases",
+    "Windows and Electron native acceptance",
+    "other Online MR tables and chart timing",
+    "clock calibration and inferred timezone"
+  ],
+  "validation_after_reconnect": {
+    "targeted_python_passed": 67,
+    "targeted_d33_python_cases": 8,
+    "renderer_files_passed": 7,
+    "renderer_tests_passed": 70,
+    "renderer_vue_tsc": "PASS",
+    "ruff": "PASS",
+    "architecture_gates_passed": 12
+  }
+}
