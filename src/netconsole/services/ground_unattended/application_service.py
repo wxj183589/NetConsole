@@ -3132,82 +3132,41 @@ class GroundUnattendedApplicationService:
         ]
         return GroundPingSummaryPageDTO(items=items, total=len(items))
 
-    def ping_series(
-        self,
-        site_id: str,
-        **filters: Any,
-    ) -> GroundPingSeriesDTO:
+    def ping_series(self, site_id: str, **filters: Any) -> GroundPingSeriesDTO:
         self._require_site(site_id)
+        return self._project_ping_series(self.raw_query.ping_series, filters)
+
+    def ping_series_incremental(self, site_id: str, **filters: Any) -> GroundPingSeriesDTO:
+        self._require_site(site_id)
+        return self._project_ping_series(self.raw_query.ping_series_incremental, filters)
+
+    def _project_ping_series(
+        self, read: Callable[..., dict[str, Any]], filters: dict[str, Any],
+    ) -> GroundPingSeriesDTO:
         try:
-            result = self.raw_query.ping_series(**filters)
-            result["points"] = self._project_ping_samples(
-                list(result.get("points") or [])
-            )
+            result = read(**filters)
+            result["points"] = self._project_ping_samples(list(result.get("points") or []))
             result["second_loss_buckets"] = natural_second_loss_buckets(result["points"])
-            result["ap_transitions"] = self._project_ping_transitions(
-                list(result.get("ap_transitions") or [])
-            )
+            result["ap_transitions"] = self._project_ping_transitions(list(result.get("ap_transitions") or []))
             return GroundPingSeriesDTO.model_validate(result)
         except GroundRawQueryError as exc:
-            raise GroundUnattendedError(
-                exc.code,
-                str(exc),
-                status_code=(
-                    409
-                    if exc.code == "PING_TARGET_IDENTITY_CONFLICT"
-                    else 422
-                ),
-            ) from exc
+            raise self._ping_query_failure(exc) from exc
 
-    def ping_series_incremental(
-        self,
-        site_id: str,
-        **filters: Any,
-    ) -> GroundPingSeriesDTO:
-        self._require_site(site_id)
-        try:
-            result = self.raw_query.ping_series_incremental(**filters)
-            result["points"] = self._project_ping_samples(
-                list(result.get("points") or [])
-            )
-            result["second_loss_buckets"] = natural_second_loss_buckets(result["points"])
-            result["ap_transitions"] = self._project_ping_transitions(
-                list(result.get("ap_transitions") or [])
-            )
-            return GroundPingSeriesDTO.model_validate(result)
-        except GroundRawQueryError as exc:
-            raise GroundUnattendedError(
-                exc.code,
-                str(exc),
-                status_code=(
-                    409
-                    if exc.code == "PING_TARGET_IDENTITY_CONFLICT"
-                    else 422
-                ),
-            ) from exc
-
-    def ping_samples(
-        self,
-        site_id: str,
-        **filters: Any,
-    ) -> GroundPingSamplePageDTO:
+    def ping_samples(self, site_id: str, **filters: Any) -> GroundPingSamplePageDTO:
         self._require_site(site_id)
         try:
             result = self.raw_query.ping_samples(**filters)
-            result["items"] = self._project_ping_samples(
-                list(result.get("items") or [])
-            )
+            result["items"] = self._project_ping_samples(list(result.get("items") or []))
             return GroundPingSamplePageDTO.model_validate(result)
         except GroundRawQueryError as exc:
-            raise GroundUnattendedError(
-                exc.code,
-                str(exc),
-                status_code=(
-                    409
-                    if exc.code == "PING_TARGET_IDENTITY_CONFLICT"
-                    else 422
-                ),
-            ) from exc
+            raise self._ping_query_failure(exc) from exc
+
+    @staticmethod
+    def _ping_query_failure(exc: GroundRawQueryError) -> GroundUnattendedError:
+        return GroundUnattendedError(
+            exc.code, str(exc),
+            status_code=409 if exc.code == "PING_TARGET_IDENTITY_CONFLICT" else 422,
+        )
 
     @staticmethod
     def _project_ping_samples(
