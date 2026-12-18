@@ -37,3 +37,5 @@ Linux 云端，项目依赖及 PYTHONPATH 指向本 checkout；显式设置 `NET
 C02 的独立 POSIX 夹具由 `NETCONSOLE_V2_H3C_CAPTURE_ROOT`（已有私有 TEST 工作区）和 `NETCONSOLE_V2_H3C_SITE_KEY` 成对配置。已有 V2 Backend 可通过 `GET /api/v2/product-sites/{product_site}/command-evidence/{session}/{device}/{sequence}` 查询已经发布的单条命令记录。接口**使用原产品局点/会话/设备键**，不推断这些字符串与 V2 UUID 的绑定。无此可选配置则查不到命令记录。
 
 读取检查站点、会话、设备、序号、制品完整性、原始文本字节长度与摘要，再返回有限元数据；不返回命令、回显或路径，不创建或锁定任何 Raw 文件。有响应的空文本和无响应的失败分别返回 SHA-256(空字节)/0 与 null/null。此处实际复核的是**已解码 CLI 文本的 UTF-8 表示**，不是 SSH/Telnet 传输字节，不是模拟设备以外的现场验收。不完整/损坏的已发布记录拒绝出证；完整性为本地字节自校验，不代表有外部签名或发送方可信 SHA。
+
+独立进程启动验证：`tests/test_v2_product_repository_api.py::test_real_isolated_uvicorn_starts_on_loopback_and_shuts_down` 从操作系统分配独占 127.0.0.1 监听套接字，启动 Uvicorn 工厂，使用真实 HTTP 读取站点四域并核对启动/关闭生命周期。该项证明 Linux 云端 Backend 可启动、响应及退出；不等于 Electron、Windows 或现场设备验收，上述计时仍是 ASGI 微基准。

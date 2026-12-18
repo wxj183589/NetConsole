@@ -281,3 +281,90 @@ def test_product_command_evidence_rehashes_persisted_text_not_network_frames(
             b = target.read_bytes()
             target.write_bytes(b[:-1] + bytes([b[-1] ^ 1]))
             assert client.get(url + "/1").status_code == 503
+
+
+def test_real_isolated_uvicorn_starts_on_loopback_and_shuts_down(
+    settings, monkeypatch, tmp_path
+):
+    """Separate OS process, real lifespan/HTTP framing, no remote interfaces or devices."""
+    import http.client
+    import json
+    import os
+    import socket
+    import subprocess
+    import sys
+    import time
+
+    if os.name != "posix":
+        pytest.skip(
+            "cloud FD-passing smoke only; Windows smoke uses the desktop harness"
+        )
+    _, shadow = settings
+    shadow.create()
+    enable(monkeypatch, shadow)
+    log_path = tmp_path / "uvicorn-smoke.log"
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock,
+        log_path.open("wb") as log,
+    ):
+        sock.bind(("127.0.0.1", 0))
+        host, port = sock.getsockname()
+        # Keep the single allocated loopback socket throughout to avoid free-port races.
+        sock.listen(16)
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "netconsole.backend.api.main:create_isolated_v2_app",
+                "--factory",
+                "--fd",
+                str(sock.fileno()),
+                "--no-access-log",
+            ],
+            pass_fds=(sock.fileno(),),
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    pytest.fail(
+                        f"isolated backend exited before readiness: {process.returncode}"
+                    )
+                conn = http.client.HTTPConnection(host, port, timeout=0.8)
+                try:
+                    conn.request("GET", f"/api/v2/sites/{shadow.site}/repository")
+                    response = conn.getresponse()
+                    assert response.status == 200
+                    body = json.loads(response.read())
+                    assert body["site_id"] == shadow.site and set(body["domains"]) == {
+                        "static",
+                        "dynamic",
+                        "tasks",
+                        "history",
+                    }
+                    break
+                except (TimeoutError, ConnectionError):
+                    time.sleep(0.05)
+                finally:
+                    conn.close()
+            else:
+                pytest.fail(
+                    "isolated backend did not answer the loopback readiness request"
+                )
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+                pytest.fail("isolated backend did not honor termination")
+    log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    assert (
+        "Application startup complete." in log_text
+        and "Application shutdown complete." in log_text
+    )
