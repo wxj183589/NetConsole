@@ -7,7 +7,7 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Semaphore
@@ -54,6 +54,7 @@ from netconsole.repositories.ac_repository import (
 )
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_repository import DeviceRepository
+from netconsole.services.ac.fit_ap_direct_v2 import FitApDirectCapture, FitApDirectSession
 from netconsole.services.ac.fit_ap_optical_concurrency import (
     DEFAULT_FIT_AP_OPTICAL_CONCURRENCY,
     clamp_fit_ap_optical_concurrency,
@@ -1331,7 +1332,20 @@ def collect_h3c_fit_ap_optical(
     task_id: str | None = None,
     session_id: str | None = None,
     connection_semaphore: Semaphore | None = None,
+    v2_direct_capture: FitApDirectCapture | None = None,
 ) -> FitApOpticalCollectResult:
+    if v2_direct_capture is not None:
+        if (
+            type(v2_direct_capture) is not FitApDirectCapture or persist
+            or repository is not None or paths is not None
+            or any(x is not None for x in (target_ap_uuids, target_ap_macs, target_ap_names, target_stations))
+        ):
+            raise ValueError("isolated FIT-AP fixture requires explicit pinned targets and no business persistence")
+        return _collect_v2_fit_ap_direct(
+            ac_device, site_name, v2_direct_capture,
+            requested_concurrency if requested_concurrency is not None else max_workers,
+            concurrency_platform_limit, progress, item_progress, should_cancel, connection_semaphore,
+        )
     progress = progress or (lambda _message: None)
     should_cancel = should_cancel or (lambda: False)
     paths = paths or PathResolver()
@@ -1648,6 +1662,54 @@ def collect_h3c_fit_ap_optical(
         effective_concurrency=worker_count,
         platform_concurrency_limit=platform_concurrency_limit,
         round_summaries=round_summaries,
+        optical_rows=rows,
+    )
+
+
+def _collect_v2_fit_ap_direct(
+    ac_device: Device,
+    site_name: str,
+    capability: FitApDirectCapture,
+    requested: int | None,
+    platform_limit: int | None,
+    progress: ProgressCallback | None,
+    item_progress: FitApOpticalProgressCallback | None,
+    should_cancel: CancelCheck | None,
+    connection_semaphore: Semaphore | None,
+) -> FitApOpticalCollectResult:
+    controller_id = str(ac_device.device_uuid or "")
+    capability.guard(site_name, controller_id)
+    run = str(uuid4())
+    requested = _fit_ap_optical_requested_concurrency(requested, {})
+    limit = max(1, int(platform_limit or fit_ap_optical_platform_concurrency_limit()))
+    rows_in = [target.product_row() for target in capability.targets]
+    effective = clamp_fit_ap_optical_concurrency(requested, len(rows_in), platform_limit=limit)
+    notify = progress or (lambda _: None)
+    cancelled = should_cancel or (lambda: False)
+    try:
+        _raise_if_cancelled(cancelled)
+        rows = _collect_fit_ap_optical_round(
+            ac_device, rows_in, site_name, run, capability.workspace, None, effective,
+            cancelled, lambda done, total: notify(f"FIT-AP TEST {done}/{total}"),
+            item_progress=item_progress, connection_semaphore=connection_semaphore,
+            v2_direct_capture=capability,
+        )
+    except CollectionCancelled as exc:
+        rows = exc.completed_rows
+        status = "cancelled"
+    else:
+        failed = sum(row.get("status") != "success" for row in rows)
+        status = "failed" if failed == len(rows) else "partial_success" if failed else "success"
+    failed = sum(row.get("status") != "success" for row in rows)
+    return _fit_ap_optical_result(
+        success=status in ("success", "partial_success"),
+        partial_success=status == "partial_success",
+        ac_device_uuid=controller_id, collect_run_uuid=run,
+        # This mode never writes current business optical rows.
+        optical_rows_updated=0, failed_aps=failed,
+        error_message=None if status == "success" else f"FIT_AP_TEST_{status.upper()}",
+        status=status, requested_concurrency=requested, effective_concurrency=effective,
+        platform_concurrency_limit=limit, round_summaries=[_fit_ap_optical_round_summary(1, effective, rows)],
         optical_rows=rows,
     )
 
@@ -1992,7 +2054,7 @@ def _collect_fit_ap_optical_round(
     site_name: str,
     collect_run_uuid: str,
     fit_ap_dir: Path,
-    paths: PathResolver,
+    paths: PathResolver | None,
     concurrency: int,
     should_cancel: CancelCheck,
     progress_round: Callable[[int, int], None],
@@ -2002,6 +2064,7 @@ def _collect_fit_ap_optical_round(
     retry: bool = False,
     telnet_password: str | None = None,
     connection_semaphore: Semaphore | None = None,
+    v2_direct_capture: FitApDirectCapture | None = None,
 ) -> list[dict[str, object | None]]:
     rows: list[dict[str, object | None]] = []
     total = len(resources)
@@ -2038,6 +2101,7 @@ def _collect_fit_ap_optical_round(
                 paths,
                 telnet_password,
                 connection_semaphore,
+                **({"v2_direct_capture": v2_direct_capture} if v2_direct_capture is not None else {}),
             )
             futures[future] = row
             submitted_at[future] = time.monotonic()
@@ -2105,9 +2169,10 @@ def _collect_single_fit_ap_optical_timed(
     site_name: str,
     collect_run_uuid: str,
     fit_ap_dir: Path,
-    paths: PathResolver,
+    paths: PathResolver | None,
     telnet_password: str | None = None,
     connection_semaphore: Semaphore | None = None,
+    v2_direct_capture: FitApDirectCapture | None = None,
 ) -> tuple[dict[str, object | None], int]:
     started_at = time.monotonic()
     row = _collect_single_fit_ap_optical(
@@ -2119,6 +2184,7 @@ def _collect_single_fit_ap_optical_timed(
         paths,
         telnet_password=telnet_password,
         connection_semaphore=connection_semaphore,
+        **({"v2_direct_capture": v2_direct_capture} if v2_direct_capture is not None else {}),
     )
     elapsed_ms = max(0, int((time.monotonic() - started_at) * 1000))
     return row, elapsed_ms
@@ -2765,10 +2831,17 @@ def _collect_single_fit_ap_optical(
     site_name: str,
     collect_run_uuid: str,
     fit_ap_dir: Path,
-    paths: PathResolver,
+    paths: PathResolver | None,
     telnet_password: str | None = None,
     connection_semaphore: Semaphore | None = None,
+    v2_direct_capture: FitApDirectCapture | None = None,
 ) -> dict[str, object | None]:
+    if v2_direct_capture is not None:
+        return _collect_single_fit_ap_fixture(
+            ac_device, ap_row, site_name, collect_run_uuid, v2_direct_capture, connection_semaphore,
+        )
+    if paths is None:
+        raise ValueError("legacy AP collection requires its product paths")
     started_at = time.monotonic()
     ap_name = str(ap_row.get("ap_name") or ap_row.get("ap_ip") or "fit_ap")
     ap_ip = str(ap_row.get("ap_ip") or "")
@@ -2823,13 +2896,7 @@ def _collect_single_fit_ap_optical(
             site_id=site_name,
         ):
             connection = netmiko_connection.ConnectHandler(**build_netmiko_params(target))
-        command_guard.validate_command_list(FIT_AP_OPTICAL_COMMANDS, "fit_ap_optical_collect")
-        outputs: dict[str, str] = {}
-        for command in FIT_AP_OPTICAL_COMMANDS:
-            result = _run_command(connection, command, temp_device, collect_run_uuid, read_timeout=15, context="fit_ap_optical_collect")
-            command_results.append(result)
-            if result.success:
-                outputs[command] = result.output
+        outputs = _run_fit_ap_optical_commands(connection, temp_device, collect_run_uuid, command_results)
         _write_raw_files(raw_log_file, commands_file, temp_device, collect_run_uuid, command_results)
         parsed = parse_fit_ap_optical(
             outputs.get("display lldp neighbor-information list", ""),
@@ -2926,6 +2993,81 @@ def _collect_single_fit_ap_optical(
             _disconnect(connection)
         if permit_acquired and connection_semaphore is not None:
             connection_semaphore.release()
+
+
+def _run_fit_ap_optical_commands(
+    connection, device: Device, run_id: str, results: list[CommandResult],
+    *, fixture: FitApDirectSession | None = None,
+) -> dict[str, str]:
+    commands = FIT_AP_OPTICAL_COMMANDS if fixture is None else FIT_AP_OPTICAL_COMMANDS[1:]
+    context = "fit_ap_optical_collect"
+    command_guard.validate_command_list(commands, context)
+    outputs: dict[str, str] = {}
+    for index, command in enumerate(commands):
+        if fixture is not None:
+            fixture.expect(("fit_ap_lldp", "fit_ap_optical")[index], command)
+        result = _run_command(
+            connection, command, device, run_id, read_timeout=15, context=context,
+            **({"preserve_echo": True, "log_command": False} if fixture is not None else {}),
+        )
+        if fixture is not None and result.success and any(
+            line.strip().casefold().startswith((
+                "% unrecognized command", "% incomplete command", "% ambiguous command", "permission denied",
+            ))
+            for line in result.output.splitlines()
+        ):
+            # An explicit CLI rejection is durable evidence, but not a fact
+            # response. The raw fixture bytes were committed before this check.
+            result = replace(result, success=False, status="FAILED", error_message="FIT_AP_V2_COMMAND_REJECTED")
+        results.append(result)
+        if result.success:
+            outputs[command] = result.output
+        elif fixture is not None:
+            # Do not run the next command or any business parser after an
+            # incomplete receive, unconfirmed durable write or malformed reply.
+            break
+    return outputs
+
+
+def _collect_single_fit_ap_fixture(
+    ac_device: Device, ap_row: dict[str, object | None], site_name: str, run_id: str,
+    capability: FitApDirectCapture, connection_semaphore: Semaphore | None,
+) -> dict[str, object | None]:
+    started = time.monotonic()
+    capability.guard(site_name, str(ac_device.device_uuid or ""))
+    session = capability.session(ap_row, run_id)
+    # Only a typed fixture endpoint reaches the real product command/parse
+    # path. There is no ConnectHandler call, console enable or account lookup.
+    temp_device = Device(name=session.target.name, device_uuid=session.target.device.device_id,
+                         primary_address=session.target.address, ssh_enabled=0, telnet_enabled=0)
+    results: list[CommandResult] = []
+    fields: dict[str, object | None] = {}
+    error = None
+    try:
+        if connection_semaphore is None:
+            outputs = _run_fit_ap_optical_commands(session, temp_device, run_id, results, fixture=session)
+        else:
+            with connection_semaphore:
+                outputs = _run_fit_ap_optical_commands(session, temp_device, run_id, results, fixture=session)
+        if session.persisted != 2 or len(results) != 2 or not all(result.success for result in results):
+            error = _command_error_summary(results) or "FIT_AP_V2_RESPONSE_UNCONFIRMED"
+        else:
+            fields = parse_fit_ap_optical(
+                outputs[FIT_AP_OPTICAL_COMMANDS[1]], outputs[FIT_AP_OPTICAL_COMMANDS[2]], "", "",
+            )
+            if not any(fields.get(key) not in (None, "") for key in (
+                "lldp_neighbor", "neighbor_mac", "interface_name", "rx_power", "tx_power",
+            )):
+                error = "FIT_AP_V2_NO_SUPPORTED_FACTS"
+    except Exception:
+        # The two successful capture receipts, if present, remain durable.
+        error = "FIT_AP_V2_PARSE_FAILED" if session.persisted == 2 else "FIT_AP_V2_CAPTURE_FAILED"
+    return {
+        **ap_row, **fields, "ac_device_uuid": ac_device.device_uuid, "collect_run_uuid": run_id,
+        "status": "failed" if error else "success", "error_message": error,
+        "v2_responses_persisted": session.persisted,
+        "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
+    }
 
 
 def _select_fit_ap_neighbor_match(
@@ -3059,12 +3201,14 @@ def _run_command(
     context: str = "ac_collect",
     preserve_echo: bool = False,
     detect_cli_failures: bool = False,
+    log_command: bool = True,
 ) -> CommandResult:
     reason = command_guard.command_reject_reason(command, context)
     if reason:
         command_guard.log_command_rejected(command, context, reason)
         return CommandResult(command=command, success=False, error_message=reason)
-    _safe_log_info("COMMAND_ALLOWED", _detail(device, collect_run_uuid, command=command))
+    if log_command:
+        _safe_log_info("COMMAND_ALLOWED", _detail(device, collect_run_uuid, command=command))
     try:
         if command in {"display wlan ap-group", "display wlan ap-model"} and isinstance(getattr(connection, "channel", None), (SSHChannel, TelnetChannel)):
             # Netmiko decodes each channel chunk with errors=ignore. Carry bytes
