@@ -1,6 +1,6 @@
 # C11：从 C06 原始应用负载重放 Syslog 消息
 
-调用方须从可信本地配置提供一条独立固定的 C06 观察：精确局点、来源、会话、
+调用方须从可信本地配置提供一条独立固定的 C06 观察（`SYSLOG_APPLICATION_BYTES`，仅应用载荷）：精确局点、来源、会话、
 代次及序号、传输类型、对端、接收时钟和原字节 SHA-256／长度。服务只由
 隔离 FileReceiptSink 重新读取并验证既有收据，另外验证对端及传输符合其 C06
 来源命名规则。调用方提供的局点别名和端点是来源声明，不是物理设备认证。
@@ -15,5 +15,8 @@ v1 拒绝超出旧解析器明确字节上限、可能被字段长度裁剪或�
 成功后记录仅属于隔离 History 的不可变 SYSLOG_EVENT，主体是该来源 UUID，
 不是设备。版本化事实键控制重放；只能从完全相同的固定原始证据重放，
 失败在隔离 Tasks 中记录原因和证据摘要，保留原始数据，不投影伪状态。
-SYSLOG_EVENT 不参与 Dynamic current 重建或读取。没有接入 Ground 默认任务、
-HTTP 路由、实时 WMESH、正式数据库或网络；调用入口是显式本地 TEST 组合。
+SYSLOG_EVENT 不参与 Dynamic current 重建或读取。显式 TEST 装配可经实际地面无人值守
+`POST /api/rail-transit/ground-unattended/start` 的 `OFFLINE_REPLAY` 进入绑定单个证据的
+`GroundV2Wiring.syslog_replay`。要求匹配当前产品局点及独立 V2 权威站点，不启动设备采集。
+`2b30b96c` 的产品入口测试覆盖回读、重复重放及实际投影；错站装配被拒绝。此入口未接入默认任务、
+旧 Syslog 页面/查询、实时 WMESH、正式数据库或现场网络；不是全站历史回放。
