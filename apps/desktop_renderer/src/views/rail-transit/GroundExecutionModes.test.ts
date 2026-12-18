@@ -69,6 +69,25 @@ describe('existing Ground route mode selection', () => {
     expect(api.status).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+  it.each([
+    ['ANALYSIS_LEDGER_FAILED', '无法核对已有的处理记录'],
+    ['FAILURE_RECEIPT_FAILED', '未能保存失败记录'],
+  ])('shows the exact replay problem %s without implying loss of Raw', async (code, label) => {
+    api.start.mockResolvedValueOnce({
+      state: 'ERROR', message: '离线重放未完成', mode: 'OFFLINE_REPLAY',
+      progress: { received: 1, persisted: 1, parsed: 0, projected: 0, failed: 1,
+        duplicate_raw_receipts: 0, last_issue: code },
+    })
+    const wrapper = mount(GroundExecutionModes, options)
+    await flushPromises()
+    await wrapper.get('select').setValue('OFFLINE_REPLAY')
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get(`dd[title="${code}"]`).text()).toContain(label)
+    expect(wrapper.text()).toContain('已核验原始回执1')
+    expect(wrapper.text()).toContain('已投影0')
+    wrapper.unmount()
+  })
   it('shows a partial seal without claiming bundle export', async () => {
     api.modes.mockResolvedValueOnce({ ...modes, modes: modes.modes.map(row => row.mode === 'COLLECT_ONLY'
       ? { ...row, available: true, reason: '' } : row) })

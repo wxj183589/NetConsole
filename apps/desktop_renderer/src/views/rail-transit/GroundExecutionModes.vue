@@ -38,6 +38,16 @@ const transferLabels = {
   NOT_EXPORTED: '本次未生成导出包',
   EXPORT_UNCONFIRMED: '导出未确认，封段原数据保留',
 } as const
+const issueLabels = new Map([
+  ['CANCELLED', '采集或重放已停止'],
+  ['DURABILITY_UNCONFIRMED', '本次原始数据写入未获确认'],
+  ['RECEIPT_READ_FAILED', '无法读取或校验原始回执'],
+  ['ANALYSIS_LEDGER_FAILED', '无法核对已有的处理记录，尚未写入本次结果'],
+  ['FAILURE_RECEIPT_FAILED', '处理失败，且未能保存失败记录'],
+  ['PARSE_FAILED', '解析失败'],
+  ['PROJECT_FAILED', '业务结果写入失败'],
+])
+function issueText(code: string) { return issueLabels.get(code) ?? code }
 const displayedMode = computed(() => runKey.value?.mode || result.value?.mode)
 const canStop = computed(() => tracking.value && trackedCapability.value?.can_stop
   && !runError.value && (run.value?.state === 'RUNNING' || run.value?.state === 'QUEUED'))
@@ -209,13 +219,13 @@ onBeforeUnmount(() => {
         <dt>原始数据封段</dt><dd>{{ segmentLabels[displayedProgress.raw_segment_state] }}</dd>
         <dt>导出</dt><dd>{{ displayedProgress.raw_transfer_state ? transferLabels[displayedProgress.raw_transfer_state] : '未配置导出' }}</dd>
       </template>
-      <template v-if="displayedProgress.last_issue"><dt>最近问题</dt><dd>{{ displayedProgress.last_issue }}</dd></template>
+      <template v-if="displayedProgress.last_issue"><dt>最近问题</dt><dd :title="displayedProgress.last_issue">{{ issueText(displayedProgress.last_issue) }}</dd></template>
     </dl>
     <ul v-if="displayedProgress?.source_counts?.length" aria-label="本次任务逐源状态">
       <li v-for="source in displayedProgress.source_counts" :key="source.name">
         {{ source.name }}：已接收 {{ source.received }}，已确认持久化 {{ source.persisted }}，失败 {{ source.failed }}
         <span v-if="source.raw_segment_state"> · {{ segmentLabels[source.raw_segment_state] }}</span>
-        <span v-if="source.last_issue"> · {{ source.last_issue }}</span>
+        <span v-if="source.last_issue" :title="source.last_issue"> · {{ issueText(source.last_issue) }}</span>
       </li>
     </ul>
     <p v-if="error" role="alert">{{ error }}</p>
