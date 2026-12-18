@@ -1,0 +1,296 @@
+"""Bounded coordination for protocol-specific collection and V2 raw receipts.
+
+Adapters own the transport and must enforce the input byte limit at the read
+boundary. No sockets, threads, data roots or durability primitives live here.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from enum import Enum
+from threading import BoundedSemaphore, Event
+from time import monotonic, time_ns
+
+from netconsole.core.v2_identity_contract import (
+    MAX_SAFE_INTEGER,
+    CaptureFormat,
+    ObservationKey,
+    RawObject,
+    StreamKey,
+    TargetRole,
+    _token,
+)
+
+
+class CollectionMode(str, Enum):
+    STANDARD = "STANDARD"
+    COLLECT_ONLY = "COLLECT_ONLY"
+    OFFLINE_REPLAY = "OFFLINE_REPLAY"
+
+
+class RetryableCaptureError(Exception):
+    """Adapter failure with no completed response; may be attempted again."""
+
+
+class CollectionIssue(str, Enum):
+    BUSY = "BUSY"
+    CANCELLED = "CANCELLED"
+    DEADLINE = "DEADLINE"
+    RECEIVE_FAILED = "RECEIVE_FAILED"
+    RAW_LIMIT = "RAW_LIMIT"
+    DURABILITY_UNCONFIRMED = "DURABILITY_UNCONFIRMED"
+    PARSE_FAILED = "PARSE_FAILED"
+    PROJECT_FAILED = "PROJECT_FAILED"
+    INVALID_REPLAY = "INVALID_REPLAY"
+
+
+@dataclass(frozen=True, slots=True)
+class Capture:
+    payload: bytes
+    format: CaptureFormat
+    role: TargetRole
+
+    def __post_init__(self) -> None:
+        if type(self.payload) is not bytes or type(self.format) is not CaptureFormat or type(self.role) is not TargetRole:
+            raise ValueError("capture requires immutable bytes, explicit format and role")
+
+
+@dataclass(frozen=True, slots=True)
+class Received:
+    key: ObservationKey
+    selector: str
+    attempt: int
+    capture: Capture
+    # Local process receipt clock; not a device clock or historical correction.
+    host_received_ns: int
+
+    def __post_init__(self) -> None:
+        if type(self.key) is not ObservationKey or type(self.capture) is not Capture:
+            raise ValueError("typed capture and observation key required")
+        _token(self.selector)
+        if type(self.attempt) is not int or not 1 <= self.attempt <= 4:
+            raise ValueError("invalid capture attempt")
+        if type(self.host_received_ns) is not int or self.host_received_ns < 0:
+            raise ValueError("invalid recorded receipt clock")
+
+
+@dataclass(frozen=True, slots=True)
+class DurableReceipt:
+    key: ObservationKey
+    raw: RawObject
+    replayed: bool = False
+
+    def __post_init__(self) -> None:
+        if (type(self.key) is not ObservationKey or type(self.raw) is not RawObject
+                or self.raw.site_id != self.key.stream.site_id or type(self.replayed) is not bool):
+            raise ValueError("invalid scoped raw receipt")
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedReplay:
+    received: Received
+    receipt: DurableReceipt
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionProgress:
+    received: int = 0
+    persisted: int = 0
+    parsed: int = 0
+    projected: int = 0
+    failed: int = 0
+    replayed: int = 0
+    last_issue: CollectionIssue | None = None
+
+    @property
+    def unfinished_raw(self) -> int:
+        return self.received - self.persisted
+
+
+@dataclass(frozen=True, slots=True)
+class Limits:
+    concurrent: int = 2
+    max_response_bytes: int = 256 * 1024
+    max_steps: int = 64
+    retries: int = 0
+
+    def __post_init__(self) -> None:
+        for value, minimum, maximum in (
+            (self.concurrent, 1, 64), (self.max_response_bytes, 1, 4 * 1024 * 1024),
+            (self.max_steps, 1, 4096), (self.retries, 0, 3),
+        ):
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError("collection limit outside supported range")
+        if self.concurrent * self.max_response_bytes > 64 * 1024 * 1024:
+            raise ValueError("aggregate raw admission budget exceeds 64 MiB")
+
+
+class CollectionEngine:
+    """One in-flight raw response per admitted job; no internal wait queue."""
+
+    def __init__(self, limits: Limits = Limits()) -> None:
+        if type(limits) is not Limits:
+            raise ValueError("explicit collection Limits required")
+        self.limits = limits
+        self._slots = BoundedSemaphore(limits.concurrent)
+
+    def execute(
+        self,
+        mode: CollectionMode,
+        *,
+        stream: StreamKey,
+        stop: Event,
+        timeout_s: float,
+        selectors: tuple[str, ...] = (),
+        first_sequence: int = 1,
+        acquire: Callable[[str, float, Event], Capture] | None = None,
+        persist: Callable[[Received], DurableReceipt] | None = None,
+        replay: Iterable[VerifiedReplay] | None = None,
+        parse: Callable[[Received], object] | None = None,
+        project: Callable[[ObservationKey, object], None] | None = None,
+    ) -> CollectionProgress:
+        """Run an explicit mode using bounded adapter-supplied capabilities.
+
+        Projectors must idempotently key transactions by observation and parser
+        version. Adapter timeouts govern transport I/O; this layer is cooperative.
+        """
+        if type(mode) is not CollectionMode or type(stream) is not StreamKey:
+            raise ValueError("explicit mode and stream required")
+        if not isinstance(stop, Event):
+            raise ValueError("explicit cooperative stop token required")
+        if type(timeout_s) not in (int, float) or not 0 < timeout_s <= 3600:
+            raise ValueError("invalid collection deadline")
+        if type(selectors) is not tuple or len(selectors) > self.limits.max_steps:
+            raise ValueError("selectors must be bounded")
+        if type(first_sequence) is not int or not 1 <= first_sequence <= MAX_SAFE_INTEGER - max(0, len(selectors) - 1):
+            raise ValueError("sequence range outside the wire contract")
+        for selector in selectors:
+            _token(selector)
+        if mode is CollectionMode.OFFLINE_REPLAY:
+            if acquire is not None or persist is not None or selectors or replay is None:
+                raise ValueError("offline replay cannot invoke live acquisition or raw writes")
+        elif not selectors or not callable(acquire) or not callable(persist) or replay is not None:
+            raise ValueError("capture modes require an adapter and a durable sink")
+        if mode is CollectionMode.COLLECT_ONLY:
+            if parse is not None or project is not None:
+                raise ValueError("collect-only cannot invoke business parsing or projection")
+        elif not callable(parse) or not callable(project):
+            raise ValueError("analysis modes require parser and idempotent projection")
+        if not self._slots.acquire(blocking=False):
+            return CollectionProgress(last_issue=CollectionIssue.BUSY)
+        try:
+            return self._run(mode, stream, stop, monotonic() + timeout_s, selectors,
+                             first_sequence, acquire, persist, replay, parse, project)
+        finally:
+            self._slots.release()
+
+    def _run(self, mode, stream, stop, deadline, selectors, first, acquire, persist, replay, parse, project):
+        received = persisted = parsed = projected = failed = duplicates = 0
+        issue = None
+
+        def halted():
+            if stop.is_set():
+                return CollectionIssue.CANCELLED
+            if monotonic() >= deadline:
+                return CollectionIssue.DEADLINE
+            return None
+
+        iterator = iter(replay if replay is not None else selectors)
+        previous = 0
+        exhausted = object()
+        for index in range(self.limits.max_steps + 1):
+            if boundary := halted():
+                issue = boundary
+                break
+            item = next(iterator, exhausted)
+            if item is exhausted:
+                break
+            if index == self.limits.max_steps:
+                failed += 1
+                issue = CollectionIssue.INVALID_REPLAY
+                break
+            if mode is CollectionMode.OFFLINE_REPLAY:
+                if (
+                    type(item) is not VerifiedReplay or type(item.received) is not Received
+                    or type(item.receipt) is not DurableReceipt
+                    or item.received.key.stream != stream or item.received.key.sequence <= previous
+                    or len(item.received.capture.payload) > self.limits.max_response_bytes
+                    or not self._matches(item.received, item.receipt)
+                ):
+                    failed += 1
+                    issue = CollectionIssue.INVALID_REPLAY
+                    break
+                response = item.received
+                previous = response.key.sequence
+                persisted += 1
+                received += 1
+            else:
+                response = None
+                for attempt in range(1, self.limits.retries + 2):
+                    if boundary := halted():
+                        issue = boundary
+                        break
+                    try:
+                        capture = acquire(item, max(0.0, deadline - monotonic()), stop)
+                    except RetryableCaptureError:
+                        if attempt == self.limits.retries + 1:
+                            failed += 1
+                            issue = CollectionIssue.RECEIVE_FAILED
+                        continue
+                    except Exception:
+                        failed += 1
+                        issue = CollectionIssue.RECEIVE_FAILED
+                        break
+                    if type(capture) is not Capture or len(capture.payload) > self.limits.max_response_bytes:
+                        failed += 1
+                        issue = CollectionIssue.RAW_LIMIT
+                        break
+                    response = Received(ObservationKey(stream, first + index), item, attempt, capture, time_ns())
+                    break
+                if response is None:
+                    break
+                # Drain a response that already returned, even when the stop
+                # or deadline was signaled during the blocking adapter read.
+                received += 1
+                try:
+                    receipt = persist(response)
+                    if not self._matches(response, receipt):
+                        raise ValueError("sink did not confirm this response")
+                except Exception:
+                    failed += 1
+                    issue = CollectionIssue.DURABILITY_UNCONFIRMED
+                    break
+                persisted += 1
+                duplicates += int(receipt.replayed)
+            if mode is CollectionMode.COLLECT_ONLY:
+                continue
+            if boundary := halted():
+                issue = boundary
+                break
+            try:
+                result = parse(response)
+            except Exception:
+                failed += 1
+                issue = CollectionIssue.PARSE_FAILED
+                continue
+            parsed += 1
+            if boundary := halted():
+                issue = boundary
+                break
+            try:
+                project(response.key, result)
+            except Exception:
+                failed += 1
+                issue = CollectionIssue.PROJECT_FAILED
+            else:
+                projected += 1
+        return CollectionProgress(received, persisted, parsed, projected, failed, duplicates, issue)
+
+    @staticmethod
+    def _matches(response: Received, receipt: object) -> bool:
+        return (
+            type(receipt) is DurableReceipt and type(receipt.replayed) is bool
+            and receipt.key == response.key
+            and receipt.raw == RawObject.from_bytes(response.key.stream.site_id, response.capture.payload)
+        )
