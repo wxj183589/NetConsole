@@ -3,7 +3,7 @@
 日期：2026-12-18
 产品分支：`codex-A/nc-core-collection-performance-20261218`
 基线：`c8c6b7e0`
-当前产品提交：`aa9ebba9`
+当前产品提交：`b7f19160`
 
 ## 结论边界
 
