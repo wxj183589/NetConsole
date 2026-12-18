@@ -164,3 +164,9 @@ class FileReceiptSink:
                 raise ValueError("durable evidence mismatch")
             _fsync(self.stream_root)
             return VerifiedReplay(item, DurableReceipt(key, raw, replayed=True))
+
+    def recovery_scan(self):
+        """Recover lost in-memory notifications by walking this authority, not a client path."""
+        from netconsole.storage.v2_receipt_recovery import ReceiptRecoveryScan
+
+        return ReceiptRecoveryScan(self)

@@ -81,3 +81,85 @@ def test_body_without_receipt_cannot_be_replayed_but_identical_may_resume(sink, 
         sink.replay(a.key)
     assert not sink.commit(a).replayed
     assert sink.replay(a.key).received == a
+
+
+def test_recovery_scan_is_budgeted_and_resumes_pending_locator_without_payload(sink):
+    from netconsole.core.v2_collection_engine import DispatchAdmission
+
+    accepted = []
+    for n in (13, 4, 22):
+        sink.commit(item(n))
+    calls = 0
+
+    def submit(response, verified):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return DispatchAdmission.SATURATED
+        assert verified.replayed and response.key == verified.key and response == item(response.key.sequence)
+        accepted.append(response.key.sequence)
+        return DispatchAdmission.ACCEPTED
+
+    with sink.recovery_scan() as scan:
+        pause = None
+        for _ in range(18):
+            page = scan.page(submit, limit=1)
+            assert page.entries_examined <= 1 and not page.issues
+            if page.disposition == "SATURATED":
+                pause = page.pending_sequence
+                assert pause in (4, 13, 22) and page.notifications == 0
+                retry = scan.page(submit, limit=1)
+                assert retry.entries_examined == 0 and retry.notifications == 1
+                assert accepted == [pause]
+            if page.disposition == "END_OF_DIRECTORY":
+                break
+        else:
+            pytest.fail("bounded scan did not reach end of finite directory")
+        assert pause is not None and sorted(accepted) == [4, 13, 22]
+        assert scan.page(submit).disposition == "END_OF_DIRECTORY"
+    with pytest.raises(RuntimeError):
+        scan.page(submit)
+
+
+def test_cold_scan_does_not_trust_or_delete_unconfirmed_or_corrupt_files(sink):
+    from netconsole.core.v2_collection_engine import DispatchAdmission
+
+    a, b = item(), item(2)
+    sink.commit(a)
+    sink.commit(b)
+    raw1, _ = sink._locations(a.key)
+    raw2, receipt2 = sink._locations(b.key)
+    raw1.write_bytes(b"changed")
+    receipt2.unlink()
+    (sink.stream_root / "01.json").write_bytes(b"bad filename")
+    with sink.recovery_scan() as scan:
+        page = scan.page(lambda *_: pytest.fail("unverified evidence was dispatched"), limit=32)
+    assert page.disposition == "END_OF_DIRECTORY" and page.notifications == 0
+    assert {(issue.sequence, issue.reason) for issue in page.issues} == {
+        (1, "UNVERIFIED_RECEIPT"), (2, "RAW_WITHOUT_RECEIPT"), (None, "UNKNOWN_ENTRY")}
+    assert raw1.read_bytes() == b"changed" and raw2.read_bytes() == b.capture.payload
+
+    # Crash/restart starts from disk again, not an in-memory sequence high-water.
+    sink.commit(item(3))
+    accepted = set()
+    with FileReceiptSink(sink.root, a.key.stream).recovery_scan() as scan:
+        def fresh(received, receipt):
+            assert receipt.replayed
+            accepted.add(received.key.sequence)
+            return DispatchAdmission.ACCEPTED
+        assert scan.page(fresh, limit=32).disposition == "END_OF_DIRECTORY"
+    assert accepted == {3}
+
+
+def test_scan_never_visits_another_stream_and_rechecks_guard_between_pages(sink, monkeypatch):
+    from netconsole.core.v2_collection_engine import DispatchAdmission
+
+    other_key = ObservationKey(replace(item().key.stream, session_id=uid(99)), 1)
+    other = FileReceiptSink(sink.root, other_key.stream)
+    other.commit(replace(item(), key=other_key))
+    with sink.recovery_scan() as scan:
+        page = scan.page(lambda *_: pytest.fail("another authority was dispatched"))
+        assert page.disposition == "END_OF_DIRECTORY" and page.notifications == 0
+        monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
+        with pytest.raises(ValueError, match="TEST"):
+            scan.page(lambda *_: DispatchAdmission.ACCEPTED)
