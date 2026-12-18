@@ -704,6 +704,8 @@ def normalize_trackside_ap_business_row(
     if switch_no_current_data or switch_collection_failed:
         if normalized.get("switch_last_known_rx_power") in (None, ""):
             normalized["switch_last_known_rx_power"] = normalized.get("switch_rx_power")
+            if normalized.get("switch_rx_power") not in (None, ""):
+                normalized["switch_last_known_optical_collected_at"] = normalized.get("switch_optical_collected_at") or ""
         if normalized.get("switch_last_known_tx_power") in (None, ""):
             normalized["switch_last_known_tx_power"] = normalized.get("switch_tx_power")
         if normalized.get("switch_last_known_optical_updated_at") in (None, ""):
@@ -720,6 +722,7 @@ def normalize_trackside_ap_business_row(
             "switch_tx_high_alarm",
         ):
             normalized[field] = None
+        normalized["switch_optical_collected_at"] = ""
         normalized["switch_optical_updated_at"] = ""
         normalized["switch_optical_status"] = "not_collected"
         normalized["switch_device_optical_status"] = "not_collected"
@@ -1126,7 +1129,7 @@ def build_trackside_ap_business_rows(
     }
     fit_ap_optical_rows = merge_fit_ap_rows_by_identity(fit_ap_optical_rows)
     fit_ap_optical_rows = [
-        projected
+        {**projected, "_ap_dom_collected_at": projected.get("collected_at")}
         for row in fit_ap_optical_rows
         if (projected := project_current_ap_optical_row(row)) is not None
     ]
@@ -1491,13 +1494,10 @@ def build_trackside_ap_business_rows(
                     }
                 )
                 ap_status = ap_result.severity
-            local_sample_time = (
-                optical.get("updated_at")
-                or optical.get("collected_at")
-                or current_interface.get("updated_at")
-                or current_interface.get("collected_at")
-            )
-            remote_sample_time = fit_ap.get("updated_at") or fit_ap.get("collected_at")
+            # Only the DOM facts carry optical sample times. An interface,
+            # inventory or database update is not a measurement on either side.
+            local_sample_time = optical.get("collected_at")
+            remote_sample_time = fit_ap.get("_ap_dom_collected_at") if ap_optical_applicable else None
             attenuation = _build_bidirectional_attenuation(
                 local_rx_power=optical.get("rx_power"),
                 local_tx_power=optical.get("tx_power"),
@@ -1608,7 +1608,7 @@ def build_trackside_ap_business_rows(
                     "ap_optical_data_freshness": fit_ap.get("data_freshness"),
                     "ap_observed_rx_power": ap_candidate["ap_rx_power"],
                     "ap_observed_rx_status": compute_ap_status(fit_ap, threshold_dbm=threshold_dbm) if fit_ap else "unknown",
-                    "ap_optical_collected_at": fit_ap.get("collected_at") or fit_ap.get("updated_at"),
+                    "ap_optical_collected_at": remote_sample_time,
                     "ap_optical_collection_status": fit_ap.get("status"),
                     "ap_optical_collection_error": fit_ap.get("error_message"),
                     "ap_side_has_data": ap_side_has_data,
@@ -3075,9 +3075,9 @@ def _trackside_export_optical_evidence(
             "rx_power": row.get("switch_rx_power"),
             "status": row.get("switch_optical_status") or row.get("switch_device_optical_status"),
             "freshness": row.get("switch_optical_data_status"),
-            "collected_at": row.get("switch_optical_updated_at"),
+            "collected_at": row.get("switch_optical_collected_at"),
             "last_known_rx_power": row.get("switch_last_known_rx_power"),
-            "last_known_collected_at": row.get("switch_last_known_optical_updated_at"),
+            "last_known_collected_at": row.get("switch_last_known_optical_collected_at"),
         }
     return {
         "rx_power": row.get("ap_observed_rx_power") or row.get("ap_rx_power"),
@@ -4031,17 +4031,15 @@ def _switch_optical_projection(
         "switch_rx_high_alarm": current_optical.get("rx_high_alarm") if current else None,
         "switch_tx_low_alarm": current_optical.get("tx_low_alarm") if current else None,
         "switch_tx_high_alarm": current_optical.get("tx_high_alarm") if current else None,
+        "switch_optical_collected_at": (current_optical.get("collected_at") or "") if current else "",
         "switch_optical_updated_at": (
-            current_optical.get("updated_at") or current_optical.get("collected_at")
-            if current
-            else ""
-        ),
+            current_optical.get("updated_at") or current_optical.get("collected_at") or ""
+        ) if current else "",
         "switch_optical_valid": current,
         "switch_last_known_rx_power": last_known.get("rx_power"),
         "switch_last_known_tx_power": last_known.get("tx_power"),
-        "switch_last_known_optical_updated_at": (
-            last_known.get("updated_at") or last_known.get("collected_at") or ""
-        ),
+        "switch_last_known_optical_collected_at": last_known.get("collected_at") or "",
+        "switch_last_known_optical_updated_at": last_known.get("updated_at") or last_known.get("collected_at") or "",
         "switch_optical_unavailable_reason": unavailable_reason,
     }
 

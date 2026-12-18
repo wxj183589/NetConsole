@@ -3511,3 +3511,81 @@ def test_saved_threshold_invalidates_trackside_snapshot_without_rewriting_histor
         revisions.add(page.business_revision)
     assert len(revisions) == 3
     assert ac.list_fit_ap_optical_history(ap_name="AP-OPTICAL-FIXTURE") == history_before
+
+
+@pytest.mark.parametrize("ap_has_dom", [True, False])
+def test_trackside_rows_http_keeps_each_dom_time_separate_from_updates(tmp_path, ap_has_dom):
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    switch = _seed_trackside_switch(
+        DeviceRepository(database), name="SW-DOM", station="测试站", address="192.0.2.119",
+    )
+    switch_uuid = str(switch.device_uuid)
+    stamp = datetime.now(timezone.utc).replace(microsecond=0)
+    switch_time = (stamp - timedelta(minutes=10)).isoformat()
+    ap_time = (stamp - timedelta(minutes=12)).isoformat()
+    write_time = stamp.isoformat()
+    switch_run = "fixture-switch-run"
+    facts = DeviceFactRepository(database)
+    facts.replace_device_interfaces(switch_uuid, [{
+        "interface_name": "XGE1/0/1", "link_status": "UP", "port_status": "access",
+        "pvid": "921", "description": "Trackside AP",
+        "collected_at": write_time, "updated_at": write_time, "collect_run_uuid": switch_run,
+    }])
+    facts.replace_lldp_neighbors(
+        switch_uuid, [{"local_interface": "XGE1/0/1", "neighbor_mac": "02:00:00:00:99:10"}],
+        preserve_existing=False,
+    )
+    facts.replace_optical_modules(switch_uuid, [{
+        "interface_name": "XGE1/0/1", "rx_power": "-10.11", "tx_power": "-2.25",
+        "status": "normal", "collected_at": switch_time, "updated_at": write_time, "collect_run_uuid": switch_run,
+    }])
+    ac = AcRepository(database)
+    ap = {"ap_uuid": "fixture-ap", "ap_name": "AP-DOM", "ap_mac": "0200-0000-9910"}
+    ac.replace_fit_ap_resources("fixture-ac", [{
+        **ap, "state": "R/M", "model": "WA6638", "collected_at": write_time, "updated_at": write_time,
+    }])
+    if ap_has_dom:
+        ac.replace_fit_ap_optical("fixture-ac", [{
+            **ap, "rx_power": "-12.21", "tx_power": "-4.55", "status": "success",
+            "collected_at": ap_time, "updated_at": write_time,
+        }])
+    app = FastAPI()
+    app.state.paths = paths
+    app.state.trackside_ap_business_query_service = trackside_ap_business_query_service.TracksideApBusinessQueryService(paths)
+    app.include_router(trackside_ap_business_router.router, prefix="/api")
+    with TestClient(app) as client:
+        response = client.get("/api/rail-transit/trackside-ap-business/rows", params={"query": "AP-DOM"})
+    assert response.status_code == 200, response.text
+    assert len(response.json()["items"]) == 1, response.text
+    row, = response.json()["items"]
+    assert row["switch_interface_updated_at"] == write_time
+    assert row["switch_optical_updated_at"] == write_time
+    assert row["switch_optical"]["collected_at"] == switch_time
+    assert row["switch_optical"]["rx_power"] == "-10.11"
+    assert row["ap_optical"]["collected_at"] == (ap_time if ap_has_dom else "")
+    assert row["ap_optical"]["rx_power"] == ("-12.21" if ap_has_dom else "")
+
+
+def test_switch_last_known_evidence_cannot_borrow_time_from_current_row() -> None:
+    attempt_time = "2026-12-01T10:00:00+08:00"
+    normalized = normalize_trackside_ap_business_row(
+        _optical_current_data_boundary_row(
+            switch_optical_data_status="stale",
+            switch_rx_power="-12.10",
+            switch_optical_collected_at=attempt_time,
+            switch_last_known_rx_power="-11.10",
+            switch_last_known_optical_updated_at="2026-12-01T10:15:00+08:00",
+        )
+    )
+
+    row = trackside_ap_business_query_service.TracksideApBusinessQueryService._row(normalized, "normal", {})
+    assert row.switch_last_known_optical_updated_at == "2026-12-01T10:15:00+08:00"
+    assert row.switch_optical.last_known_rx_power == "-11.10"
+    assert row.switch_optical.last_known_collected_at == ""

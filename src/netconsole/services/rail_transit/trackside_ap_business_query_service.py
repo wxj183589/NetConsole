@@ -391,11 +391,11 @@ class TracksideApBusinessQueryService:
             switch_optical=OpticalObservationDTO.from_evidence(
                 rx_power=row.get("switch_rx_power"), status=row.get("switch_optical_status"),
                 freshness=row.get("switch_optical_data_status"),
-                collected_at=row.get("switch_optical_updated_at"), threshold_dbm=threshold,
+                collected_at=row.get("switch_optical_collected_at"), threshold_dbm=threshold,
                 collection_status=row.get("switch_optical_collection_status"),
                 error=row.get("switch_optical_collection_error"),
                 last_known_rx_power=row.get("switch_last_known_rx_power"),
-                last_known_collected_at=row.get("switch_last_known_optical_updated_at"),
+                last_known_collected_at=row.get("switch_last_known_optical_collected_at"),
             ),
             ap_optical=OpticalObservationDTO.from_evidence(
                 rx_power=row.get("ap_observed_rx_power"), status=row.get("ap_observed_rx_status"),

@@ -1951,8 +1951,29 @@ describe('TracksideApBusinessView mounted behavior', () => {
     ])
     expect(table.text()).toContain('-19.10 dBm')
     expect(table.text()).toContain('-20.00 dBm')
-    expect(table.text()).toContain('2026-12-09 08:02:03')
+    const switchTime = table.get('time[datetime="2026-12-09T01:02:03Z"]').text()
+    const apTime = table.get('time[datetime="2026-12-09T00:02:03Z"]').text()
+    expect(switchTime).toContain(':02:03')
+    expect(apTime).toContain(':02:03')
+    expect(switchTime).not.toBe(apTime)
     expect(table.text()).toContain('已过期')
+    wrapper.unmount()
+  })
+
+  it('does not substitute an interface timestamp or switch time for missing AP DOM evidence', async () => {
+    api.listTracksideApBusiness.mockResolvedValueOnce(page([{
+      ...rows[0],
+      switch_interface_updated_at: '2026-12-09T02:02:03Z',
+      switch_optical: { rx_power: '-19.10', status: 'normal', collected_at: '2026-12-09T01:02:03Z', freshness: 'fresh', collection_status: '', error: '' },
+      ap_optical: { rx_power: '', status: 'unknown', collected_at: '', freshness: 'unknown', collection_status: '', error: '' },
+    }]))
+    const wrapper = await mountView()
+    const table = wrapper.get('[data-table-id="trackside-ap-business"]')
+    const evidence = table.findAll('.optical-evidence')
+    expect(evidence).toHaveLength(2)
+    expect(evidence[0].get('time').attributes('datetime')).toBe('2026-12-09T01:02:03Z')
+    expect(evidence[1].find('time').exists()).toBe(false)
+    expect(evidence[1].text()).toContain('暂无有效采样')
     wrapper.unmount()
   })
 
