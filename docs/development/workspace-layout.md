@@ -52,6 +52,10 @@ D:\study\NetConsole-Workspace\worktrees\<task-id-or-branch-name>
 
 创建前必须检查分支是否已有 Worktree、目标目录是否同名或等价、Git Common Directory 是否正确，并确认目标属于 `worktrees` 容器。已有对应 Worktree 优先复用。
 
+`task_worktree create` 的创建前检查只覆盖本任务目标及其直接约束：canonical 主仓库/Workspace 身份、`worktrees` 容器、目标路径、Reparse Point、分支和工作树是否被占用、Git 注册及任务记录。它不把与本目标无关的既有 Workspace 历史遗留违规当作新 Worktree 的创建前置条件。全量 `python -m scripts.check_workspace_layout` 仍是独立的布局治理门禁，会继续报告全部既有和新增违规；创建成功不等于全量布局通过，不能用创建入口的局部检查结果掩盖历史问题。
+
+若 `codex-A/<task-id>` 本地分支已经存在、未被其他 Worktree 检出，且其 tip 正好等于 `--base` 解析出的 commit，`task_worktree create` 会复用该分支并把它绑定到 `worktrees/<task-id>`，不会重复创建分支。需要从非主工作树调用时，可在具备治理脚本的工作树中用 `--repo-root` 显式指向主仓库 `NetConsole` 检出；路径仍以 canonical 主仓库为准。
+
 `worktrees` 是 Workspace 内 Git Worktree 的统一容器。检查器同时核对 NetConsole 主仓库与固定 `NetConsole-DevStatus` 仓库的实际 `git worktree list --porcelain` 注册结果；只有被对应仓库真实注册的目录才视为已管理，普通副本或未知目录仍按违规报告。
 
 任务合并后进入回收候选检查；未合并、dirty、有未跟踪成果、存在活动进程或用途不明的 Worktree 不得自动删除。Git Worktree 只能使用 `git worktree add/remove` 管理，不能用普通目录移动或删除替代。
@@ -124,6 +128,8 @@ GB 按十进制换算，GiB 按二进制换算。历史记录缺乏实测时写�
 ## 4. 主仓库顶层
 
 主仓库固定为 `NetConsole`。源码、测试、文档和脚本进入现有 `apps/`、`src/`、`tests/`、`docs/`、`scripts/` 等职责目录；仓库内部详细职责继续见 [`repository-layout.md`](./repository-layout.md)。未经用户明确确认，不得新增主仓库顶层目录，也不得创建 `new_app/`、`test_new/`、`backup_src/`、`temp_code/`、`old_version/` 或 `new_framework/` 等模糊目录。
+
+`.aoci/` 是 AOCI 正式接入后用于仓库认知和治理的开发基础设施目录，已作为仓库顶层受批准目录登记；其正式资产只有 `.aoci/.gitignore` 白名单中的文件可纳入 Git，其余运行时状态不提交。`aoci.txt`、`aoci.meta.txt`、`aoci.code.txt` 以及实际启用的数据库卷 `aoci.database.txt` 属于根目录正式认知文件，已进入仓库根文件白名单。AOCI 目录与文件仅用于开发认知和治理，不属于 NetConsole 产品运行依赖，不得进入正式安装版或免安装版。
 
 ## 5. 链接和正式数据边界
 

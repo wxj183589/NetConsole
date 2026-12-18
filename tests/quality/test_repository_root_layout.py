@@ -56,6 +56,16 @@ def test_project_level_allowlist_files_pass(tmp_path: Path, name: str) -> None:
     assert unexpected_root_files(tmp_path) == ()
 
 
+def test_aoci_formal_root_volumes_are_project_level_allowlisted(tmp_path: Path) -> None:
+    for name in ("aoci.txt", "aoci.meta.txt", "aoci.code.txt", "aoci.database.txt"):
+        (tmp_path / name).write_text("", encoding="utf-8")
+
+    assert unexpected_root_files(tmp_path) == ()
+
+    (tmp_path / "aoci.local.txt").write_text("", encoding="utf-8")
+    assert tuple(path.name for path in unexpected_root_files(tmp_path)) == ("aoci.local.txt",)
+
+
 def test_cli_reports_a_clear_violation(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     (tmp_path / "FOO_REPORT.md").write_text("evidence", encoding="utf-8")
 
