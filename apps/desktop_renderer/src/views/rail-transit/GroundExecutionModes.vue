@@ -3,6 +3,7 @@ import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref }
 import { getGroundExecutionModes, getGroundManagedRun, startGroundMode, stopGroundManagedRun } from '../../api/groundUnattended'
 import { ApiRequestError } from '../../api/client'
 import type { GroundModeActionResponse, GroundExecutionMode, GroundExecutionModes, GroundManagedRunKey, GroundManagedRunStatus } from '../../types/groundUnattended'
+import GroundResourceReadout from './GroundResourceReadout.vue'
 import { SITE_CONTEXT_CHANGED_EVENT, LEGACY_SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
 const labels: Record<GroundExecutionMode, string> = {
@@ -191,6 +192,7 @@ onBeforeUnmount(() => {
       <template v-if="displayedProgress.last_issue"><dt>最近问题</dt><dd>{{ displayedProgress.last_issue }}</dd></template>
     </dl>
     <p v-if="error" role="alert">{{ error }}</p>
+    <GroundResourceReadout v-if="capability?.can_resources" :site-id="capability.site_id" />
   </section>
 </template>
 <style scoped>

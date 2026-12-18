@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 from typing import Any, Protocol
 
@@ -32,6 +33,7 @@ from netconsole.models.api.ground_unattended import (
     GroundExecutionModesDTO,
     GroundModeAvailabilityDTO,
     GroundModeRunStatusDTO,
+    GroundModeResourceDTO,
     GROUND_V2_RUN_ID_PATTERN,
     GroundArchiveDTO,
     GroundArchiveDetailDTO,
@@ -244,6 +246,7 @@ class GroundV2ModePorts:
     offline_replay: Callable[[str], GroundActionResponseDTO] | None = None
     status: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
     stop: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
+    resources: Callable[[str], GroundModeResourceDTO] | None = None
 
 
 class GroundUnattendedApplicationService:
@@ -270,6 +273,7 @@ class GroundUnattendedApplicationService:
         self.task_service = task_service
         self.v2_mode_ports = v2_mode_ports or GroundV2ModePorts()
         self._legacy_collection_disabled_at_init = self._legacy_collection_disabled()
+        self._resource_sample_lock = Lock()
         self.quick_ping = quick_ping_service or QuickPingService(
             site_id=site_id,
             output_root=paths.ground_unattended_root(site_id),
@@ -1607,12 +1611,15 @@ class GroundUnattendedApplicationService:
     def _legacy_collection_disabled() -> bool:
         return os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() == "disabled"
 
+    def _isolated_modes_enabled(self) -> bool:
+        return (self._legacy_collection_disabled_at_init and self._legacy_collection_disabled()
+                and runtime_mode() is RuntimeMode.TEST and not production_write_allowed()
+                and self.paths.data_environment.mode is DataEnvironmentMode.TEST)
+
     def _mode_reason(self, mode: CollectionMode) -> str:
         if mode is CollectionMode.STANDARD:
             return "本进程已禁用传统现场采集" if (self._legacy_collection_disabled_at_init or self._legacy_collection_disabled()) else ""
-        if not (self._legacy_collection_disabled_at_init and self._legacy_collection_disabled()
-                and runtime_mode() is RuntimeMode.TEST and not production_write_allowed()
-                and self.paths.data_environment.mode is DataEnvironmentMode.TEST):
+        if not self._isolated_modes_enabled():
             return "仅允许在已禁用传统采集的隔离测试进程中执行"
         port = (self.v2_mode_ports.collect_only if mode is CollectionMode.COLLECT_ONLY
                 else self.v2_mode_ports.offline_replay)
@@ -1629,7 +1636,29 @@ class GroundUnattendedApplicationService:
                 mode=mode, available=not reason, reason=reason, can_status=can_status,
                 can_stop=can_status and callable(self.v2_mode_ports.stop),
             ))
-        return GroundExecutionModesDTO(site_id=site_id, modes=rows)
+        return GroundExecutionModesDTO(
+            site_id=site_id, modes=rows,
+            can_resources=callable(self.v2_mode_ports.resources) and self._isolated_modes_enabled(),
+        )
+
+    def execution_resources(self, site_id: str) -> GroundModeResourceDTO:
+        self._require_site(site_id)
+        sample = self.v2_mode_ports.resources
+        if not callable(sample) or not self._isolated_modes_enabled():
+            raise GroundUnattendedError("GROUND_V2_RESOURCES_UNAVAILABLE", "当前局点未启用隔离资源观测", status_code=409)
+        if not self._resource_sample_lock.acquire(blocking=False):
+            raise GroundUnattendedError("GROUND_V2_RESOURCES_BUSY", "正在读取资源快照，请稍后再试", status_code=429)
+        try:
+            result = sample(site_id)
+            if type(result) is not GroundModeResourceDTO or result.site_id != site_id:
+                raise ValueError("sample did not match its bound site")
+            return result
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise GroundUnattendedError(
+                "GROUND_V2_RESOURCES_SAMPLE_UNAVAILABLE", "无法确认当前局点的资源快照", status_code=503
+            ) from exc
+        finally:
+            self._resource_sample_lock.release()
 
     def managed_run_status(self, site_id: str, mode: CollectionMode, run_id: str) -> GroundModeRunStatusDTO:
         return self._managed_run("status", site_id, mode, run_id)

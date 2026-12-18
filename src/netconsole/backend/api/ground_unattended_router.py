@@ -22,6 +22,7 @@ from netconsole.models.api.ground_unattended import (
     GroundMeasuredModeResponseDTO,
     GroundManagedRunRequestDTO,
     GroundModeRunStatusDTO,
+    GroundModeResourceDTO,
     GROUND_V2_RUN_ID_PATTERN,
     GroundStartModeDTO,
     GroundHistoryExportRequestDTO,
@@ -293,6 +294,23 @@ def update_profile(
 def get_execution_modes(request: Request) -> GroundExecutionModesDTO:
     service = _service(request)
     return _call(lambda: service.execution_modes(service.current_site_id()))
+
+
+@router.get("/execution-resources", response_model=GroundModeResourceDTO)
+def get_execution_resources(
+    request: Request, response: Response,
+    expected_site_id: str = Query(min_length=1, max_length=255),
+) -> GroundModeResourceDTO:
+    service = _service(request)
+
+    def snapshot() -> GroundModeResourceDTO:
+        site_id = service.current_site_id()
+        if expected_site_id != site_id:
+            raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，请重新加载", status_code=409)
+        return service.execution_resources(site_id)
+
+    response.headers["Cache-Control"] = "no-store"
+    return _call(snapshot)
 
 
 @router.get("/execution-runs/{run_id}", response_model=GroundModeRunStatusDTO)

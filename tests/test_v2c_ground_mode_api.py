@@ -194,3 +194,91 @@ def test_unwired_managed_run_has_no_stop_or_status_even_with_start_port(ground):
     assert client.get(url, params=body).status_code == 409
     assert client.post(url + "/stop", json=body).status_code == 409
     assert not seen
+
+
+def test_optional_resources_endpoint_reports_measured_zero_and_unknown_without_paths(ground, monkeypatch):
+    from netconsole.core.v2_collection_resources import ResourceSample, decide_pressure
+    from netconsole.models.api.ground_unattended import GroundModeResourceDTO
+
+    service, client, seen = ground
+    site = service.current_site_id()
+    url = PATH + "/execution-resources"
+    assert not client.get(PATH + "/execution-modes").json()["can_resources"]
+    assert client.get(url, params={"expected_site_id": site}).status_code == 409
+
+    observations = ResourceSample(
+        disk_free_bytes=1024, cpu_percent=None, rss_bytes=35, pending_locators=0,
+        durable_bytes_per_second=0, open_connections=None, persistence_latency_ms=4.5,
+    )
+    def sample(site_id):
+        seen.append(site_id)
+        return GroundModeResourceDTO.from_sample(site_id, observations, pressure=decide_pressure(observations))
+
+    service.v2_mode_ports = GroundV2ModePorts(resources=sample)
+    assert client.get(PATH + "/execution-modes").json()["can_resources"]
+    assert client.get(url, params={"expected_site_id": "wrong-site"}).status_code == 409
+    assert client.get(url).status_code == 422
+    assert seen == []   # Checking capability and wrong site never samples.
+    resp = client.get(url, params={"expected_site_id": site})
+    assert resp.status_code == 200 and resp.headers["cache-control"] == "no-store"
+    assert seen == [site]
+    frozen = resp.json()
+    assert frozen["site_id"] == site and frozen["sampled_at"]
+    assert frozen["disk_free_bytes"] == 1024 and frozen["rss_bytes"] == 35
+    assert frozen["queue_depth"] == 0 and frozen["raw_write_bytes_per_second"] == 0
+    assert frozen["cpu_percent"] is None and frozen["network_connections"] is None
+    assert frozen["collection_delay_ms"] is None and frozen["sqlite_lock_wait_ms"] is None
+    assert frozen["raw_write_latency_ms"] == 4.5
+    assert frozen["pressure_action"] == "STOP_CAPTURE" and frozen["pressure_reasons"] == ["DISK_RESERVE"]
+    assert not any("path" in key or "root" in key for key in frozen)
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
+    assert not client.get(PATH + "/execution-modes").json()["can_resources"]
+    assert client.get(url, params={"expected_site_id": site}).status_code == 409
+    assert seen == [site]
+
+
+def test_resources_bad_provider_or_mismatched_site_do_not_expose_provider_details(ground):
+    from netconsole.models.api.ground_unattended import GroundModeResourceDTO
+
+    service, client, _seen = ground
+    site = service.current_site_id()
+    def failed(_):
+        raise OSError("/test/example-marker.txt")
+    for sample in (failed, lambda _: GroundModeResourceDTO(site_id="other-site")):
+        service.v2_mode_ports = GroundV2ModePorts(resources=sample)
+        resp = client.get(PATH + "/execution-resources", params={"expected_site_id": site})
+        assert resp.status_code == 503
+        assert "example-marker" not in resp.text and "other-site" not in resp.text
+    for payload in [{"cpu_percent": 101}, {"queue_depth": -1}, {"raw_write_latency_ms": float("inf")},
+                    {"pressure_reasons": ["path supplied by a provider"]}]:
+        with pytest.raises(ValueError):
+            GroundModeResourceDTO(site_id=site, **payload)
+
+
+def test_resources_is_single_flight_and_does_not_queue(ground):
+    from threading import Event, Thread
+
+    from netconsole.models.api.ground_unattended import GroundModeResourceDTO
+
+    service, client, seen = ground
+    site = service.current_site_id()
+    entered, finish = Event(), Event()
+
+    def sample(site_id):
+        entered.set()
+        assert finish.wait(3)
+        return GroundModeResourceDTO(site_id=site_id)
+
+    service.v2_mode_ports = GroundV2ModePorts(resources=sample)
+    url = PATH + "/execution-resources"
+    def first():
+        seen.append(client.get(url, params={"expected_site_id": site}).status_code)
+    thread = Thread(target=first)
+    thread.start()
+    try:
+        assert entered.wait(2)
+        assert client.get(url, params={"expected_site_id": site}).status_code == 429
+    finally:
+        finish.set()
+        thread.join(4)
+    assert seen == [200]

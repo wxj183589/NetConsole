@@ -536,6 +536,7 @@ export type GroundExecutionMode = 'STANDARD' | 'COLLECT_ONLY' | 'OFFLINE_REPLAY'
 export type GroundManagedMode = Exclude<GroundExecutionMode, 'STANDARD'>
 export interface GroundExecutionModes {
   site_id: string
+  can_resources?: boolean
   modes: { mode: GroundExecutionMode; available: boolean; reason: string; can_status?: boolean; can_stop?: boolean }[]
 }
 
@@ -565,4 +566,22 @@ export interface GroundManagedRunStatus extends GroundManagedRunKey {
   state: GroundManagedRunState
   message: string
   progress: GroundModeProgress | null
+}
+
+
+export type GroundResourceAction = 'NORMAL' | 'DEFER_ANALYSIS' | 'HOLD_NEW_CAPTURE' | 'STOP_CAPTURE'
+export interface GroundModeResources {
+  site_id: string
+  sampled_at: string
+  cpu_percent: number | null
+  rss_bytes: number | null
+  disk_free_bytes: number | null
+  queue_depth: number | null
+  raw_write_bytes_per_second: number | null
+  raw_write_latency_ms: number | null
+  network_connections: number | null
+  sqlite_lock_wait_ms: number | null
+  collection_delay_ms: number | null
+  pressure_action: GroundResourceAction | null
+  pressure_reasons: string[]
 }

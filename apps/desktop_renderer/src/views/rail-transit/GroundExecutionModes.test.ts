@@ -5,8 +5,8 @@ import GroundExecutionModes from './GroundExecutionModes.vue'
 import GroundUnattendedEntry from './GroundUnattendedEntry.vue'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
-const api = vi.hoisted(() => ({ modes: vi.fn(), start: vi.fn(), status: vi.fn(), stop: vi.fn() }))
-vi.mock('../../api/groundUnattended', () => ({ getGroundExecutionModes: api.modes, startGroundMode: api.start, getGroundManagedRun: api.status, stopGroundManagedRun: api.stop }))
+const api = vi.hoisted(() => ({ modes: vi.fn(), start: vi.fn(), status: vi.fn(), stop: vi.fn(), resources: vi.fn() }))
+vi.mock('../../api/groundUnattended', () => ({ getGroundExecutionModes: api.modes, startGroundMode: api.start, getGroundManagedRun: api.status, stopGroundManagedRun: api.stop, getGroundExecutionResources: api.resources }))
 const options = { global: { stubs: {
   RouterLink: { template: '<a><slot /></a>' },
   ElButton: { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' },
@@ -26,6 +26,8 @@ describe('existing Ground route mode selection', () => {
     expect(wrapper.findComponent(GroundExecutionModes).exists()).toBe(true)
     // Entire legacy controls workspace (and therefore its polling lifecycle) is absent.
     expect(wrapper.find('.ground-page').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="隔离运行资源"]').exists()).toBe(false)
+    expect(api.resources).not.toHaveBeenCalled()
     wrapper.unmount()
   })
   it('never downgrades unsupported raw-only to standard; sends selected replay with its site', async () => {
@@ -116,6 +118,51 @@ describe('existing Ground route mode selection', () => {
     expect(wrapper.text()).not.toContain(run.run_id)
     expect(wrapper.find('[data-test="stop-managed"]').exists()).toBe(false)
     expect(api.stop).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('shows only measured resource telemetry; no per-second resource polling', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    api.modes.mockResolvedValueOnce({ ...modes, can_resources: true })
+    api.resources.mockResolvedValue({
+      site_id: modes.site_id, sampled_at: '2026-12-18T08:20:00Z',
+      cpu_percent: null, rss_bytes: 4 * 1024 ** 2, disk_free_bytes: 2 * 1024 ** 3,
+      queue_depth: 0, raw_write_bytes_per_second: null, raw_write_latency_ms: 0,
+      network_connections: null, sqlite_lock_wait_ms: null, collection_delay_ms: null,
+      pressure_action: 'DEFER_ANALYSIS', pressure_reasons: ['CPU_SOFT'],
+    })
+    const wrapper = mount(GroundExecutionModes, options)
+    await flushPromises()
+    const readout = wrapper.get('[aria-label="隔离运行资源"]')
+    expect(readout.text()).toContain('宿主 CPU未测量')
+    expect(readout.text()).toContain('后端进程 RSS4 MiB')
+    expect(readout.text()).toContain('采集文件系统剩余空间2 GiB')
+    expect(readout.text()).toContain('待处理原始数据定位符0')
+    expect(readout.text()).toContain('持久化延迟0 ms')
+    expect(readout.text()).toContain('暂缓新分析')
+    expect(api.resources.mock.calls[0][0]).toBe(modes.site_id)
+    await vi.advanceTimersByTimeAsync(15000)
+    expect(api.resources).toHaveBeenCalledTimes(1)
+    await wrapper.get('[data-test="refresh-resources"]').trigger('click')
+    await flushPromises()
+    expect(api.resources).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+  it('cancels a resource snapshot on site switch; stale scope cannot populate the next view', async () => {
+    api.modes.mockResolvedValueOnce({ ...modes, can_resources: true })
+    let resolveResources: (x: object) => void = () => {}
+    api.resources.mockImplementationOnce(() => new Promise(resolve => { resolveResources = resolve }))
+    const wrapper = mount(GroundExecutionModes, options)
+    await flushPromises()
+    const signal = api.resources.mock.calls[0][1] as AbortSignal
+    api.modes.mockResolvedValueOnce({ ...modes, site_id: 'next-site', can_resources: false })
+    window.dispatchEvent(new Event(SITE_CONTEXT_CHANGED_EVENT))
+    await flushPromises()
+    resolveResources({ site_id: modes.site_id, disk_free_bytes: 1, sampled_at: '2026-12-18T08:20:00Z' })
+    await flushPromises()
+    expect(signal.aborted).toBe(true)
+    expect(wrapper.find('[aria-label="隔离运行资源"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('next-site')
     wrapper.unmount()
   })
 

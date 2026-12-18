@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import ipaddress
+from datetime import UTC, datetime
 from typing import Any, Literal, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AwareDatetime, Field, field_validator, model_validator
 
 from netconsole.core.v2_collection_engine import CollectionIssue, CollectionMode, CollectionProgress
+from netconsole.core.v2_collection_resources import Pressure, ResourceAction, ResourceSample
 from netconsole.models.api.common import ApiModel
 from netconsole.models.api.device_detail import DeviceEngineeringContextDTO
 from netconsole.models.api.online_mr_control import OnlineMrWebFpingDTO
@@ -1240,6 +1242,46 @@ class GroundModeAvailabilityDTO(ApiModel):
 class GroundExecutionModesDTO(ApiModel):
     site_id: str
     modes: list[GroundModeAvailabilityDTO]
+    can_resources: bool = False
+
+
+GroundPressureReason = Literal[
+    "WRITE_FAILED", "DISK_RESERVE", "CONNECTION_LIMIT", "DURABLE_BACKLOG_LIMIT", "PERSISTENCE_SLOW",
+    "DISK_SOFT", "RSS_SOFT", "CPU_SOFT", "SQLITE_SLOW",
+]
+
+
+class GroundModeResourceDTO(ApiModel):
+    """Public snapshot of the explicitly selected TEST authority, not OS topology."""
+
+    site_id: str = Field(min_length=1, max_length=255)
+    sampled_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+    cpu_percent: float | None = Field(default=None, ge=0, le=100, strict=True, allow_inf_nan=False)
+    rss_bytes: int | None = Field(default=None, ge=0, strict=True)
+    disk_free_bytes: int | None = Field(default=None, ge=0, strict=True)
+    queue_depth: int | None = Field(default=None, ge=0, strict=True)
+    raw_write_bytes_per_second: float | None = Field(default=None, ge=0, strict=True, allow_inf_nan=False)
+    raw_write_latency_ms: float | None = Field(default=None, ge=0, strict=True, allow_inf_nan=False)
+    network_connections: int | None = Field(default=None, ge=0, strict=True)
+    sqlite_lock_wait_ms: float | None = Field(default=None, ge=0, strict=True, allow_inf_nan=False)
+    collection_delay_ms: float | None = Field(default=None, ge=0, strict=True, allow_inf_nan=False)
+    pressure_action: ResourceAction | None = None
+    pressure_reasons: list[GroundPressureReason] = Field(default_factory=list, max_length=9)
+
+    @classmethod
+    def from_sample(
+        cls, site_id: str, sample: ResourceSample, *, pressure: Pressure | None = None,
+    ) -> GroundModeResourceDTO:
+        if type(sample) is not ResourceSample or (pressure is not None and type(pressure) is not Pressure):
+            raise ValueError("typed isolated resource evidence required")
+        return cls(
+            site_id=site_id, cpu_percent=sample.cpu_percent, rss_bytes=sample.rss_bytes,
+            disk_free_bytes=sample.disk_free_bytes, queue_depth=sample.pending_locators,
+            raw_write_bytes_per_second=sample.durable_bytes_per_second, raw_write_latency_ms=sample.persistence_latency_ms,
+            network_connections=sample.open_connections, sqlite_lock_wait_ms=sample.sqlite_wait_ms,
+            pressure_action=pressure.action if pressure else None,
+            pressure_reasons=list(pressure.reasons) if pressure else [],
+        )
 
 
 class GroundActionResponseDTO(ApiModel):
