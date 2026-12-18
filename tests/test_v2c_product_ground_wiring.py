@@ -453,3 +453,7 @@ def test_product_isolated_standard_strict_body_receipts_before_real_parser_and_p
             }
             second = shadow.find_fact(ObservationKey(stream, 2), FactKind.STATE, uid(5), "fixture.fping.v1")
             assert second == (None if failure else {"sample_ok": True, "rtt_ms": 3.5})
+        count_at_shutdown = len(factory_threads)
+        after_shutdown = wiring.ports(DEFAULT_SITE).isolated_standard(DEFAULT_SITE)
+        assert after_shutdown.state == "ERROR" and after_shutdown.progress.last_issue.value == "CANCELLED"
+        assert len(factory_threads) == count_at_shutdown
