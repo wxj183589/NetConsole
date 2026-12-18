@@ -433,7 +433,15 @@ class EffectiveTracksideApScope:
     def station_statistics_names_by_id(self) -> dict[str, str]:
         # Only stations actually represented by station_statistics. A known
         # but non-reportable ID must not silently drop a row from the total.
-        station_ids = self.plans_by_station.keys() | self.maintenance_station_ids
+        station_ids = (
+            self.plans_by_station.keys()
+            | self.maintenance_station_ids
+            | {
+                reference.station_id
+                for reference in self._reference_by_id.values()
+                if reference.station_id
+            }
+        )
         return {station_id: self.station_names.get(station_id, "") for station_id in station_ids}
 
     @property
@@ -1567,30 +1575,29 @@ def resolve_effective_trackside_ap_scope(
                             association_diagnostic = _missing_plan_diagnostic(
                                 plan_candidates
                             )
-                        else:
-                            reference_id = f"runtime-lldp:{mac}"
-                            if reference_id not in scope_references:
-                                runtime_reference = EffectiveTracksideApReference(
-                                    reference_id=reference_id,
-                                    station_id=resolved_plan_station_id,
-                                    station_name=station_names[resolved_plan_station_id],
-                                    ap_name=str(resource.get("ap_name") or "").strip(),
-                                    ap_mac=mac,
-                                    ap_uuid=str(resource.get("ap_uuid") or "").strip(),
-                                    operation_status="included",
-                                    project_phase=context.project_phase,
-                                    row={
-                                        "_scope_binding_source": "ac_lldp_switch_identity",
-                                        "switch_device_uuid": switch_match.device_uuid,
-                                        "switch_match_method": switch_match.matched_by,
-                                    },
-                                )
-                                scope_references[reference_id] = runtime_reference
-                                eligible_identity_index.setdefault(
-                                    ("mac", mac), set()
-                                ).add(reference_id)
-                            binding_source = "ac_lldp_switch_identity"
-                            reason = ""
+                        reference_id = f"runtime-lldp:{mac}"
+                        if reference_id not in scope_references:
+                            runtime_reference = EffectiveTracksideApReference(
+                                reference_id=reference_id,
+                                station_id=resolved_plan_station_id,
+                                station_name=station_names[resolved_plan_station_id],
+                                ap_name=str(resource.get("ap_name") or "").strip(),
+                                ap_mac=mac,
+                                ap_uuid=str(resource.get("ap_uuid") or "").strip(),
+                                operation_status="included",
+                                project_phase=context.project_phase,
+                                row={
+                                    "_scope_binding_source": "ac_lldp_switch_identity",
+                                    "switch_device_uuid": switch_match.device_uuid,
+                                    "switch_match_method": switch_match.matched_by,
+                                },
+                            )
+                            scope_references[reference_id] = runtime_reference
+                            eligible_identity_index.setdefault(
+                                ("mac", mac), set()
+                            ).add(reference_id)
+                        binding_source = "ac_lldp_switch_identity"
+                        reason = ""
         online = is_fit_ap_online(resource)
         if online:
             online_resource_total += 1
