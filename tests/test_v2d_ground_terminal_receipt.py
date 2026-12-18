@@ -180,6 +180,9 @@ def test_real_http_terminal_parity_no_writer_and_default_rollback(setup, monkeyp
         == "GROUND_V2_RUN_CONTROL_UNAVAILABLE"
     )
     assert plain.get(f"/api/v2/sites/{V2}/repository").status_code == 200
+    plain_modes = plain.get(API + "/execution-modes")
+    assert plain_modes.status_code == 200
+    assert not any("can_read_terminal" in row for row in plain_modes.json()["modes"])
     client = TestClient(restarted)
     baseline = snapshot()
     opens = []
@@ -205,15 +208,25 @@ def test_real_http_terminal_parity_no_writer_and_default_rollback(setup, monkeyp
         assert get(client, "v2run_" + "0" * 32).status_code == 404
         assert not opens
     assert snapshot() == baseline
-    modes = {
-        row["mode"]: row for row in client.get(API + "/execution-modes").json()["modes"]
-    }
+    advertised = client.get(API + "/execution-modes")
+    assert advertised.status_code == 200 and advertised.json()["site_id"] == SITE
+    assert all(value not in advertised.text for value in (pin.run_id, pin.ledger_sha256, str(ledger)))
+    modes = {row["mode"]: row for row in advertised.json()["modes"]}
     assert (
         modes[MODE.value]["can_status"]
         and not modes[MODE.value]["available"]
         and not modes[MODE.value]["can_stop"]
     )
     assert not modes[OTHER_MODE.value]["can_status"]
+    assert [row["mode"] for row in modes.values() if row.get("can_read_terminal")] == [MODE.value]
+    assert "can_read_terminal" not in modes[OTHER_MODE.value]
+    for write_gate in ("", "1"):
+        with monkeypatch.context() as guard:
+            guard.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", write_gate)
+            assert not any(
+                "can_read_terminal" in row
+                for row in client.get(API + "/execution-modes").json()["modes"]
+            )
     with TestClient(restarted) as ready:
         payload = {"expected_site_id": SITE, "mode": MODE.value}
         assert ready.post(API + "/start", json=payload).status_code == 409

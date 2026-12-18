@@ -4,6 +4,7 @@ import { getGroundExecutionModes, getGroundManagedRun, startGroundIsolatedStanda
 import { ApiRequestError } from '../../api/client'
 import type { GroundModeActionResponse, GroundExecutionMode, GroundExecutionModes, GroundManagedRunKey, GroundManagedRunStatus } from '../../types/groundUnattended'
 import GroundResourceReadout from './GroundResourceReadout.vue'
+import GroundTerminalRunReadout from './GroundTerminalRunReadout.vue'
 import { SITE_CONTEXT_CHANGED_EVENT, LEGACY_SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
 const labels: Record<GroundExecutionMode, string> = {
@@ -21,6 +22,10 @@ const runKey = ref<GroundManagedRunKey | null>(null)
 const run = ref<GroundManagedRunStatus | null>(null)
 const current = computed(() => capability.value?.modes.find(row => row.mode === selected.value))
 const canIsolatedStandard = computed(() => selected.value === 'STANDARD' && capability.value?.isolated_standard_available === true)
+const terminalMode = computed(() => {
+  const mode = selected.value
+  return mode !== 'STANDARD' && current.value?.can_read_terminal === true ? mode : null
+})
 const trackedCapability = computed(() => {
   const track = runKey.value
   if (track && capability.value?.site_id === track.site_id) return capability.value.modes.find(row => row.mode === track.mode)
@@ -229,6 +234,12 @@ onBeforeUnmount(() => {
       </li>
     </ul>
     <p v-if="error" role="alert">{{ error }}</p>
+    <GroundTerminalRunReadout
+      v-if="capability?.site_id && terminalMode"
+      :key="`${capability.site_id}:${terminalMode}`"
+      :site-id="capability.site_id"
+      :mode="terminalMode"
+    />
     <GroundResourceReadout v-if="capability?.can_resources" :site-id="capability.site_id" />
   </section>
 </template>

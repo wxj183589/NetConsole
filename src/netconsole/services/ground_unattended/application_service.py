@@ -1666,10 +1666,12 @@ class GroundUnattendedApplicationService:
             readback = (
                 mode is self.v2_mode_ports.terminal_status_mode
                 and callable(self.v2_mode_ports.terminal_status) and self._isolated_modes_enabled()
+                and os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") == "0"
             )
             rows.append(GroundModeAvailabilityDTO(
                 mode=mode, available=not reason, reason=reason, can_status=live_status or readback,
                 can_stop=live_status and callable(self.v2_mode_ports.stop),
+                can_read_terminal=True if readback else None,
             ))
         return GroundExecutionModesDTO(
             site_id=site_id, modes=rows,

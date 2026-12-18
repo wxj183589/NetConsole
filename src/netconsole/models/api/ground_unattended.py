@@ -1244,6 +1244,7 @@ class GroundModeAvailabilityDTO(ApiModel):
     reason: str = ""
     can_status: bool = False
     can_stop: bool = False
+    can_read_terminal: bool | None = None
 
 
 class GroundExecutionModesDTO(ApiModel):
