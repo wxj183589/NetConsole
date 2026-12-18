@@ -1,6 +1,6 @@
 # NetConsole V2-C / C15：34 项模块迁移清单
 
-**核对范围**：NetConsole NC。沿用 V2-A 的全部 34 项迁移决策和验收准则。原产品基线 `997037d270301037cef49354e115b9f97dfe5dd4`，8.6 冻结点 `b8ae8de9`，V2-B `c2f3e023`，本表代码证据点 `5eed9389`。
+**核对范围**：NetConsole NC。沿用 V2-A 的全部 34 项迁移决策和验收准则。原产品基线 `997037d270301037cef49354e115b9f97dfe5dd4`，8.6 冻结点 `b8ae8de9`，V2-B `c2f3e023`，本表基础代码证据点 `5eed9389`，追加核对至 `c5ff67c8`（含此前 `33f54bb6`）。
 
 **来源**：V2-A 交付附件 `NetConsole-V2-Module-Mapping.xlsx`，工作表「模块迁移」第 6–39 行。文件 SHA-256：`3da49822ca05e0a2f64dc2e1fb107519eedd6eea49932c7dc7fa9a2231b633f3`。M01–M34 仅为本表行号，保持原工作表顺序，不是 C 阶段编号。处置统计：KEEP 6、REUSE 13、REFACTOR 13、REPLACE 0、DEPRECATE 2。
 
@@ -19,19 +19,19 @@
 | M04 | 组织、线路拓扑 | REUSE / P0 | **底座相邻证据**：[C00](#c00) Static 已挂产品只读入口，组织、线路拓扑调用链未切换。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/railInfrastructure.ts`<br>`src/netconsole/backend/api/rail_infrastructure_router.py`<br>`src/netconsole/repositories/rail_infrastructure_repository.py` | station/depot/parking_yard 覆盖，不按名称强并 |
 | M05 | 轨道基础资料、关系 | REFACTOR / P0 | **底座相邻证据**：[C00](#c00) Static 设备身份可读，不等于轨道关系、基础资料或轻量包切换。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/railTransitBaseData.ts`<br>`src/netconsole/backend/api/rail_transit_base_data_router.py`<br>`src/netconsole/services/rail_transit/base_data_query_service.py` | 独立从机修改与主机轻量包跨版本升级，冲突保留 |
 | M06 | AP 布点与工程设计 | KEEP / P1 | **未切换**：无本检查点可核实的新产品调用链。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/railApDesign.ts`<br>`src/netconsole/backend/api/rail_ap_design_router.py`<br>`src/netconsole/repositories/ap_design_repository.py` | 方向与区间分开；重复里程保留多解，历史设计版本可查 |
-| M07 | AC 管理和 FIT-AP 资源 | REFACTOR / P0 | **未切换**：无本检查点可核实的新产品调用链。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/acManagement.ts`<br>`src/netconsole/backend/api/ac_management_router.py`<br>`src/netconsole/services/ac/ac_resource_service.py` | 本机发现的 FIT-AP 在主机无 ID 时可保留；显式部分状态 |
-| M08 | AC MESH Link | REUSE / P1 | **未切换**：无本检查点可核实的新产品调用链。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/acMeshLink.ts`<br>`src/netconsole/backend/api/ac_mesh_link_router.py`<br>`src/netconsole/services/ac/mesh_link_archive_reader.py` | 接收/设备时间分离，同刻多记录不覆盖 |
+| M07 | AC 管理和 FIT-AP 资源 | REFACTOR / P0 | **相邻证据**：[C08](#c08) 仅 AC Mesh-Link 手动/驻留轮询，未接入一般 AC 资源管理或 FIT-AP 发现。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/acManagement.ts`<br>`src/netconsole/backend/api/ac_management_router.py`<br>`src/netconsole/services/ac/ac_resource_service.py` | 本机发现的 FIT-AP 在主机无 ID 时可保留；显式部分状态 |
+| M08 | AC MESH Link | REUSE / P1 | **隔离接入**：[C08](#c08) 实际手动和常驻 worker 经注入逐命令落地，默认产品装配未启用。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/acMeshLink.ts`<br>`src/netconsole/backend/api/ac_mesh_link_router.py`<br>`src/netconsole/services/ac/mesh_link_archive_reader.py` | 接收/设备时间分离，同刻多记录不覆盖 |
 | M09 | 轨旁 AP 业务与光衰 | REFACTOR / P0 | **隔离接入**：[C02](#c02) H3C 交换机逐命令落地；[C11](#c11) 单交换机、单光口历史重放；直连 FIT-AP、普通在线投影与旧导出未切换。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/tracksideApBusiness.ts`<br>`src/netconsole/backend/api/trackside_ap_business_router.py`<br>`src/netconsole/services/rail_transit/trackside_optical_collection.py` | 无 AC/交换机一侧不能补测量值，部分成功/库写失败可复算 |
 | M10 | 无人值守生命周期 | REFACTOR / P0 | **隔离接入**：[C03](#c03) 真实后端和 Vue 模式入口；默认 STANDARD 仍走原 supervisor，非标准模式仅显式隔离配置。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/groundUnattended.ts`<br>`src/netconsole/backend/api/ground_unattended_router.py`<br>`src/netconsole/services/ground_unattended/supervisor.py` | 多源独立，原始封段失败不得报成功；后台解析不挡停止 |
 | M11 | Quick Ping | REUSE / P0 | **隔离接入**：[C04](#c04) 实际 Quick Ping worker 可注入进程输出回执；未切换后端默认构造、旧历史查询或其他 Ground Ping 路径。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/groundUnattended.ts`<br>`src/netconsole/backend/api/ground_unattended_router.py`<br>`src/netconsole/services/ground_unattended/quick_ping.py` | 主备独立，重复导入不新增，历史 JSON 与采样帧分型 |
 | M12 | Heartbeat | REUSE / P0 | **隔离接入**：[C05](#c05) 实际驻留原生分片 STANDARD 原文先落地；不等于线上默认启用或支持驻留纯采集/离线回放。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/groundUnattended.ts`<br>`src/netconsole/backend/api/ground_unattended_router.py`<br>`src/netconsole/services/ground_unattended/heartbeat_supervisor.py` | GAP 不是实测丢包；区分结构化历史和 stdout |
-| M13 | Syslog | REFACTOR / P0 | **未切换**：无本检查点可核实的新产品调用链。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/groundUnattended.ts`<br>`src/netconsole/backend/api/ground_unattended_router.py`<br>`src/netconsole/services/ground_unattended/syslog_runtime.py` | TCP/UDP 不混淆，收包/设备时间分别保留，解析坏行不丢证据 |
+| M13 | Syslog | REFACTOR / P0 | **隔离接入**：[C06](#c06) 真实接收路径先保存 TCP/UDP 应用负载，默认任务、产品 HTTP 配置和生产保留策略未切换。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/groundUnattended.ts`<br>`src/netconsole/backend/api/ground_unattended_router.py`<br>`src/netconsole/services/ground_unattended/syslog_runtime.py` | TCP/UDP 不混淆，收包/设备时间分别保留，解析坏行不丢证据 |
 | M14 | 历史归档/回放 | REFACTOR / P0 | **局部接入**：[C00](#c00) 观测元数据读取及 [C11](#c11) 单光口 History；旧 History V2 图表/归档及跨源查询未迁移。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/groundUnattended.ts`<br>`src/netconsole/backend/api/ground_unattended_router.py`<br>`src/netconsole/services/ground_unattended/history_v2_archive.py` | 使用同站实际重建库；视口分页、取消、缺口、峰值不被稀释 |
 | M15 | 车载 MR 在线/离线会话 | REFACTOR / P0 | **未切换**：无本检查点可核实的新产品调用链。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/onlineMr.ts`<br>`src/netconsole/backend/api/online_mr_router.py`<br>`src/netconsole/services/online_mr/query_service.py` | 双地址、重试及无观测分开；时间窗和数据来源可追溯 |
 | M16 | MR 原始 MESH 日志 | REUSE / P0 | **未切换**：无本检查点可核实的新产品调用链。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/meshAnalysis.ts`<br>`src/netconsole/backend/api/mesh_analysis_router.py`<br>`src/netconsole/services/mesh_source_rebuild_service.py` | 已支持/未知格式分别保留原文；解析器重建后相同事实可对账 |
 | M17 | 车辆主备映射与在线信息 | REUSE / P0 | **相邻证据**：[C04](#c04) 独立主备逻辑通道，及 [C05](#c05) 分片固定目标清单；不迁移车辆 MR 归属和历史对账。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/vehicleMrOnline.ts`<br>`src/netconsole/backend/api/vehicle_mr_online_router.py`<br>`src/netconsole/services/rail_transit/vehicle_mr_reconciliation.py` | 区分 IP、MR、无线链路和点位，未确认关系不猜 |
 | M18 | 通信质量模型 | REFACTOR / P1 | **未切换**：无本检查点可核实的新产品调用链。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/meshAnalysis.ts`<br>`src/netconsole/backend/api/mesh_analysis_router.py`<br>`src/netconsole/services/mesh_quality_analysis.py` | 现有 MESH 质量规则并非完整跨源车辆×AP 模型；要逐样本回溯来源 |
-| M19 | 任务中心、队列与结果 | REFACTOR / P0 | **局部接入**：[C00](#c00) 只读 Tasks 回执，[C03](#c03) 独立运行状态/停止 API，[C11](#c11) 部分异步链路；旧任务中心未切换，运行登记和停机恢复并非所有来源可用。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/tasks.ts`<br>`src/netconsole/backend/api/job_center_router.py`<br>`src/netconsole/services/job_center/task_application_service.py` | 采集/落地/解析分状态，异常退出与恢复幂等，取消不中断已持久化事实 |
+| M19 | 任务中心、队列与结果 | REFACTOR / P0 | **局部接入**：[C00](#c00) 只读 Tasks 回执，[C03](#c03) 独立运行状态/停止 API 和隔离耐久登记，[C11](#c11) 部分异步链路；旧任务中心未切换，运行登记和停机恢复并非所有来源可用。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/tasks.ts`<br>`src/netconsole/backend/api/job_center_router.py`<br>`src/netconsole/services/job_center/task_application_service.py` | 采集/落地/解析分状态，异常退出与恢复幂等，取消不中断已持久化事实 |
 | M20 | 多局点/导入导出 | REFACTOR / P0 | **底座相邻证据**：[C00](#c00) 单站、路径及跨站拒绝；原产品站点导出和多电脑交换未接入。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/siteStorage.ts`<br>`src/netconsole/backend/api/site_storage_router.py`<br>`src/netconsole/services/lightweight_site_database.py` | 轻量包三方升级、从机现场事实不清空；逐字段读取而非仅数行 |
 | M21 | 配置采集/Netconfig | REUSE / P1 | **未切换**：无本检查点可核实的新产品调用链。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/configCollection.ts`<br>`src/netconsole/backend/api/config_collection_router.py`<br>`src/netconsole/services/config_collection_web_service.py` | 别丢配置原始响应；按类型保留归档，权限和路径不跨局点 |
 | M22 | 文件管理、SFTP 与诊断导出 | REUSE / P1 | **未切换**：无本检查点可核实的新产品调用链。 | 保留（默认或兼容）<br>`apps/desktop_renderer/src/api/fileManagement.ts`<br>`src/netconsole/backend/api/file_management_router.py`<br>`src/netconsole/services/file_management_service.py` | 独立传输预算、失败重试/续传、禁止覆盖用户原件 |
@@ -67,8 +67,8 @@
 ### C03
 
 - **旧入口到新实现**：`apps/desktop_renderer/src/router/routes.ts` 的 `ground-unattended` → `apps/desktop_renderer/src/views/rail-transit/GroundUnattendedEntry.vue` → `apps/desktop_renderer/src/views/rail-transit/GroundExecutionModes.vue`/原 `GroundUnattendedView.vue`。模式面板使用 `apps/desktop_renderer/src/api/groundUnattended.ts` → `src/netconsole/backend/api/ground_unattended_router.py` 的 `GET /execution-modes`、`POST /start`、`GET /execution-runs/{run_id}`、`POST /execution-runs/{run_id}/stop`（地面无人值守路由前缀）→ `src/netconsole/services/ground_unattended/application_service.py:GroundUnattendedApplicationService`。`src/netconsole/backend/api/main.py:create_app` 显式注入 `src/netconsole/application/rail_transit/v2_ground_wiring.py:GroundV2Wiring`，进入 `src/netconsole/core/v2_collection_engine.py:CollectionEngine.execute` 和相应 COLLECT_ONLY/OFFLINE_REPLAY capability；绑定同一产品局点及 V2 权威站点。状态/停止仅对额外配置且已登记的受管任务生效，不能借用原任务 ID。
-- **旧路径与后续**：无 V2 能力注入的 STANDARD 仍走原 supervisor；非标准模式无能力即拒绝，不回落到真实采集。有限请求作用域的 Ground 线不是持续作业管理；API/面板接受显式提供的状态，不声称所有模式已有生产任务登记、恢复或长期资源监控。不以模拟采集源替代各源真实适配器迁移。
-- **证据**：`14ab277c`、`8f598557`、`1daa86a2`、`67a5e217`；`tests/test_v2c_ground_mode_api.py`、`tests/test_v2c_product_ground_wiring.py`、`apps/desktop_renderer/src/views/rail-transit/GroundExecutionModes.test.ts`；复核 [C03](../../development/V2-C03-product-ground-wiring.md)。
+- **旧路径与后续**：无 V2 能力注入的 STANDARD 仍走原 supervisor；非标准模式无能力即拒绝，不回落到真实采集。显式注入 `src/netconsole/services/v2_ground_run_registry.py:GroundRunRegistry` 后，`GroundV2Wiring._start` 使用有界异步任务登记和协作停止，应用关闭时尝试协作停止和排空；进程重启将此前未终态任务标为失败并说明中断，不恢复 transport。未配置 registry 时仍是有限请求工作。旧全局任务中心、生产任务续跑和所有模式长期监控未接入。不以模拟采集源替代各源真实适配器迁移。
+- **证据**：`14ab277c`、`8f598557`、`1daa86a2`、`67a5e217`、`9f315a5d`、`bf9f1037`、`33f54bb6`；`tests/test_v2c_ground_run_registry.py`、`tests/test_v2c_ground_mode_api.py`、`tests/test_v2c_product_ground_wiring.py`、`apps/desktop_renderer/src/views/rail-transit/GroundExecutionModes.test.ts`；复核 [C03](../../development/V2-C03-product-ground-wiring.md)。
 
 ### C04
 
@@ -82,8 +82,25 @@
 - **旧路径与后续**：仅隔离 STANDARD；普通应用默认不启用。尚未完成驻留 COLLECT_ONLY/OFFLINE_REPLAY、按地址重新封段及统一 Catalog。旧结构化 Heartbeat 历史与新进程输出分型，未知/缺口与实际丢包仍需分别验收。
 - **证据**：`5eed9389`；`tests/test_v2_heartbeat_product.py`；复核 [C05](../../development/V2-C05-Heartbeat-native-output.md)。
 
+### C06
+
+- **旧入口到新实现**：`src/netconsole/services/ground_unattended/syslog_runtime.py:SyslogUdpReceiver.start` 的 UDP 接收和同文件 `_GroundTcpHandler`（复用 `src/netconsole/services/local_network_services/protocols.py:SyslogTcpHandler`）→ `SyslogUdpReceiver._enqueue_frame` → `src/netconsole/services/ground_unattended/syslog_v2.py:BoundSyslogCapture.commit`。在 POSIX 私有 TEST、明确禁止生产写入、回环绑定并显式注入配对能力时，先验证 TCP/UDP 负载的作用域和持久化收据，再进入 STANDARD 既有解析；COLLECT_ONLY 不启原业务投影及临时解析落盘。原始证据是应用负载，不是包含传输头的抓包；TCP 长度和行定界各自保存约定字节，不把截断冒充完整记录。
+- **旧路径与后续**：默认运行不启用。仍需验证生产吞吐、背压下 UDP 的实际丢失、持续任务和收据写入策略、Windows 持久性及原 Syslog 网页历时行为。模拟 socket/对端不代表现场验收。
+- **证据**：`9db2ff40`；`tests/test_v2_syslog_product.py`；复核 [C06](C06-syslog-application-capture.md)。
+
+### C08
+
+- **旧入口到新实现**：`src/netconsole/services/ac/mesh_link_refresh_service.py:AcMeshLinkRefreshWorkerService.execute` 和 `src/netconsole/services/ac/mesh_link_resident_polling_service.py:AcMeshLinkResidentPollingWorkerService.execute` → `src/netconsole/services/ac/mesh_link_refresh_service.py:AcMeshLinkSnapshotCollector.collect` → 注入 `src/netconsole/services/ac/mesh_link_v2.py:MeshLinkV2Capture` → `src/netconsole/storage/v2_collection_file_raw.py:FileReceiptSink`。保留时钟、V9 主命令、可选切换记录和 V5 回退的已解码响应；逐条确认先于后续命令和业务解析。失败不覆盖上次成功快照。连接准备消息不等于采样原始证据。
+- **旧路径与后续**：显式 TEST 装配拒绝真实 Netmiko 工厂；未改变默认后台、生产 API/快照、常用解析或 Ground Router，不合并成一般 AC/FIT-AP 采集。仍需实际产品默认切换证据、Catalog、模式边界、长期或 Windows 耐久性和现场验证。
+- **证据**：`c5ff67c8`；`tests/test_v2_ac_mesh_link_product.py`；复核 [C08](../../development/V2-C08-AC-Mesh-Link.md)。
+
 ### C11
 
 - **入口与新路径**：复用 C03 OFFLINE_REPLAY 的 `GroundV2Wiring._replay` → `src/netconsole/services/v2_h3c_optical_replay.py:H3COpticalReplay.run`；经 C01 校验已绑定的 CLI 文本和位置 → `src/netconsole/core/v2_projection_dispatch.py:ProjectionDispatcher` 的有界定位队列 → 既有光功率解析 → `src/netconsole/repositories/v2_shadow.py:Shadow` 的版本化 History 完成回执，Dynamic 显式刷新。另有 `src/netconsole/storage/v2_collection_file_raw.py:FileReceiptSink.recovery_scan` → `src/netconsole/storage/v2_receipt_recovery.py:ReceiptRecoveryScan.page`，逐条复核并恢复可验证的丢通知，不使用内存队列或目录顺序当权威。
 - **旧路径与后续**：实际可重放的是已绑定单光口；不是旧 History V2 视图替换，不自动重投生产 Dynamic，也未使所有在线源使用异步流水线。旧 `src/netconsole/services/ground_unattended/history_v2_archive.py:GroundArchiveHistoryV2Service.query` 保留。后续需完成各源职责、持久失败登记、联合封段复核、真实多源 projection/API/UI、旧查询等价及回退才能考虑撤除同步分析。
 - **证据**：`9d21c679`、`3049f90d`、`6b3b26aa`、`b21b5588`、`7f9bb104`；`tests/test_v2_projection_dispatch.py`、`tests/test_v2c_h3c_optical_replay.py`、`tests/test_v2_collection_file_raw.py`；复核 [C11](C11-projection-dispatch.md)。
+
+
+### C12（横切资源边界，不增加第 35 项）
+
+`src/netconsole/application/rail_transit/v2_ground_wiring.py:GroundV2Wiring` 的隔离构造可注入 `src/netconsole/services/v2_collection_resource_probe.py:IsolatedResourceProbe`；用 `src/netconsole/core/v2_collection_resources.py:decide_pressure` 和 C01 执行边界停止新采集或推迟分析。已读取的完整记录仍尝试取得必要的 Raw 回执。真实读取 TEST Raw 所在文件系统、Linux 主机总体 CPU 及进程当前 RSS；连接、SQLite 等待和持久化 I/O 指标必须有实测信号，否则保持未知。不是所有在线适配器已经采用该调度，不证实低配 Windows 性能、所有指标 UI 或长期运行。证据：`54e9a748`、`766c488f`、`33f54bb6`；`tests/test_v2_collection_resource_probe.py`、`tests/test_v2c_product_ground_wiring.py`；复核 [C12](../../development/v2-c12-resource-probe.md)。
