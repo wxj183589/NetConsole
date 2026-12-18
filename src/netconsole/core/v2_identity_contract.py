@@ -159,6 +159,7 @@ class TargetRole(Enum):
 class CaptureFormat(Enum):
     HISTORICAL_JSON = "historical_json"
     CLI_RESPONSE_TEXT = "cli_response_text"
+    CLI_STREAM_FRAGMENT = "cli_stream_fragment"
     CAPTURED_FRAME = "captured_frame"
     # Combined child stdout/stderr; never raw ICMP or a packet capture.
     PROCESS_OUTPUT_BYTES = "process_output_bytes"

@@ -11,6 +11,7 @@ from netconsole.models.online_mr_models import STATE_FAILED, OnlineMrConnectionC
 from netconsole.services.online_mr.collection_models import snapshot_to_payload
 from netconsole.services.online_mr.collection_packager import OnlineMrCollectionPackager
 from netconsole.services.online_mr.traffic_coordinator import OnlineMrTrafficCoordinator
+from netconsole.services.online_mr.v2_mesh_stream import MrMeshStreamCapture
 from netconsole.services.online_mr.v2_switch_history import MrSwitchHistoryCapture
 from netconsole.services.online_mr_collector import ConnectionFactory, OnlineMrCollector
 from netconsole.services.online_mr_session_store import OnlineMrSessionStore
@@ -29,6 +30,7 @@ class OnlineMrCollectionService:
         traffic_coordinator: OnlineMrTrafficCoordinator | None = None,
         clock: Callable[[], float] | None = None,
         v2_switch_history: MrSwitchHistoryCapture | None = None,
+        v2_mesh_stream: MrMeshStreamCapture | None = None,
     ) -> None:
         self.store = store
         self.connection_factory = connection_factory
@@ -36,6 +38,7 @@ class OnlineMrCollectionService:
         self.traffic_coordinator = traffic_coordinator
         self.clock = clock or time.monotonic
         self.v2_switch_history = v2_switch_history
+        self.v2_mesh_stream = v2_mesh_stream
 
     def run(
         self,
@@ -253,6 +256,7 @@ class OnlineMrCollectionService:
             connection_factory=self.connection_factory,
             session_created_callback=on_session_created,
             v2_switch_history=self.v2_switch_history,
+            v2_mesh_stream=self.v2_mesh_stream,
         )
         monitor = Thread(target=monitor_cancel, name="online-mr-job-cancel-monitor", daemon=True)
         monitor.start()

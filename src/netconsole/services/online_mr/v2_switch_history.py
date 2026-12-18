@@ -49,8 +49,8 @@ class MrV2CaptureBlocked(RuntimeError):
     """The legacy projection must not continue without its required raw receipts."""
 
 
-class MrSwitchHistoryCapture:
-    """Single caller and lifecycle, with fresh, empty generation per product run."""
+class MrScopedCapture:
+    """TEST-only stream adoption for one product device and collection run."""
 
     def __init__(self, root: Path, binding: MrHistoryBinding) -> None:
         if type(binding) is not MrHistoryBinding:
@@ -60,10 +60,7 @@ class MrSwitchHistoryCapture:
             TargetRole.PRIMARY: FileReceiptSink(root, binding.primary),
             TargetRole.BACKUP: FileReceiptSink(root, binding.backup),
         }
-        self._sequence = dict.fromkeys(self._sinks, 1)
-        self._engine = CollectionEngine(Limits(concurrent=1, max_response_bytes=_MAX_BYTES, max_steps=2))
         self._started = False
-        self.last_progress: CollectionProgress | None = None
 
     def begin(self, product_site: str, product_device_id: int | None, active_root: Path) -> None:
         if (self._started or product_site != self.binding.product_site
@@ -94,6 +91,15 @@ class MrSwitchHistoryCapture:
                 finally:
                     os.close(parent)
         self._started = True
+
+class MrSwitchHistoryCapture(MrScopedCapture):
+    """Single caller and lifecycle, with fresh, empty generation per product run."""
+
+    def __init__(self, root: Path, binding: MrHistoryBinding) -> None:
+        super().__init__(root, binding)
+        self._sequence = dict.fromkeys(self._sinks, 1)
+        self._engine = CollectionEngine(Limits(concurrent=1, max_response_bytes=_MAX_BYTES, max_steps=2))
+        self.last_progress: CollectionProgress | None = None
 
     def acquire(self, role: TargetRole, command_timeout: int, stop: Event,
                 read_text: Callable[[str, int], str]) -> tuple[CollectionProgress, tuple[str, ...]]:
