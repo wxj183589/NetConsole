@@ -359,7 +359,7 @@ class RawCaptureStore:
     def settings(self) -> dict[str, object]:
         store = SettingsStore(self.paths)
         return {
-            "enabled": bool(store.get_value(RAW_CAPTURE_ENABLED_KEY, False)),
+            "enabled": bool(store.get_value(RAW_CAPTURE_ENABLED_KEY, True)),
             "retention_days": _optional_positive_int(store.get_value(RAW_CAPTURE_RETENTION_DAYS_KEY, 30), 30),
             "max_gb": _optional_positive_int(store.get_value(RAW_CAPTURE_MAX_GB_KEY, 50), 50),
             "min_free_gb": _positive_int(store.get_value(RAW_CAPTURE_MIN_FREE_GB_KEY, 20), 20),

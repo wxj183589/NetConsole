@@ -164,7 +164,7 @@ def make_device():
     )
 
 
-def test_collect_service_skips_raw_log_by_default_and_writes_repository_data(monkeypatch, tmp_path):
+def test_collect_service_persists_raw_log_by_default_and_writes_repository_data(monkeypatch, tmp_path):
     connection = FakeConnection()
     monkeypatch.setattr(h3c_collect_service.netmiko_connection, "ConnectHandler", lambda **_kwargs: connection)
     repository = make_repository(tmp_path)
@@ -182,8 +182,10 @@ def test_collect_service_skips_raw_log_by_default_and_writes_repository_data(mon
         *(command for command in COLLECT_COMMANDS if command != "display version"),
     ]
     assert connection.disconnected is True
-    assert result.raw_log_path == ""
-    assert not (tmp_path / "data" / "sites" / "demo" / "raw" / "collect" / result.collect_run_uuid).exists()
+    assert result.raw_log_path
+    raw_path = tmp_path / "data" / "sites" / "demo" / result.raw_log_path
+    assert raw_path.is_file()
+    assert raw_path.with_name(f"{make_device().device_uuid}_commands.jsonl").is_file()
     assert repository.get_collect_run(result.collect_run_uuid)["status"] == "success"
     fact = repository.get_device_fact("11111111-1111-4111-8111-111111111111")
     assert fact["sysname"] == "SW01"
@@ -963,7 +965,8 @@ def test_optical_refresh_service_runs_three_commands_and_writes_interfaces_optic
     assert result.success is True
     assert connection.commands == list(OPTICAL_REFRESH_COMMANDS)
     assert connection.disconnected is True
-    assert result.raw_log_path == ""
+    assert result.raw_log_path
+    assert (tmp_path / "data" / "sites" / "demo" / result.raw_log_path).is_file()
     assert result.interfaces_updated == 2
     assert result.optical_modules_updated == 1
     assert repository.list_device_interfaces(str(device.device_uuid))[0]["interface_name"] == "GigabitEthernet1/0/1"
@@ -971,7 +974,10 @@ def test_optical_refresh_service_runs_three_commands_and_writes_interfaces_optic
     assert optical["rx_power"] == "-3.21 dBm"
     assert optical["module_serial_number"] == "KEEP-SN-001"
     assert optical["module_model"] == "SFP-GE-LX-SM1310"
-    assert repository.get_latest_raw_log_path(str(device.device_uuid)) is None
+    relative_raw_path = str(
+        Path(result.raw_log_path).relative_to(tmp_path / "sites" / "demo")
+    ).replace("\\", "/")
+    assert repository.get_latest_raw_log_path(str(device.device_uuid)) == relative_raw_path
 
 
 @pytest.mark.parametrize("cancel_after", [1, len(OPTICAL_REFRESH_COMMANDS)])

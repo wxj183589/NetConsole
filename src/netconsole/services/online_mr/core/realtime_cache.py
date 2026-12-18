@@ -152,9 +152,7 @@ class OnlineMrRealtimeCache:
 
     def close_session(self, session_id: str) -> None:
         with self._lock:
-            session = self._sessions.get(session_id)
-            if session is not None:
-                session.closed_at = datetime.now()
+            self._sessions.pop(session_id, None)
             for device_id, latest_session_id in list(self._device_latest_session.items()):
                 if latest_session_id == session_id:
                     self._device_latest_session.pop(device_id, None)

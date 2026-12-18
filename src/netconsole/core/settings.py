@@ -51,7 +51,7 @@ DEFAULT_SETTINGS = {
     "task_event_retention_days": DEFAULT_TASK_EVENT_RETENTION_DAYS,
     "last_task_event_cleanup_at": "",
     "raw_echo_log": True,
-    "diagnostic/raw_capture_enabled": False,
+    "diagnostic/raw_capture_enabled": True,
     "diagnostic/raw_capture_retention_days": 30,
     "diagnostic/raw_capture_max_gb": 50,
     "diagnostic/raw_capture_min_free_gb": 20,

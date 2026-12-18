@@ -6,10 +6,10 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event, Lock, Semaphore
 from uuid import uuid4
 
 from netconsole.adapters.trackside_switch import (
@@ -735,83 +735,136 @@ def collect_trackside_optical(
         message = str(details.pop("message", "") or "正在刷新 AC FIT-AP 资源")
         progress_tracker.emit_stage("trackside_ap.ac_resource_refresh", message, **details)
 
-    stage("trackside_ap.switch.collect")
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = []
-        for target in targets:
-            if cancel_event.is_set():
-                skipped.append(TracksideSkippedTarget(target.name, target.target_type, "cancelled", target.host))
-                continue
-            device_artifact_dir = (
-                session_dir
-                / re.sub(
-                    r"[^A-Za-z0-9._-]+",
-                    "-",
-                    str(target.device_uuid or target.name or "switch"),
-                ).strip(".-")
-            )
-            futures.append(
-                executor.submit(
-                    _collect_one_target,
-                    target,
-                    device_artifact_dir,
-                    cancel_event,
-                    repository,
-                    paths,
-                    site_name,
+    connection_semaphore = Semaphore(max(1, safe_requested_concurrency))
+    persistence_lock = Lock()
+    persistence_started = time.monotonic()
+    switch_persistence_errors: list[dict[str, object]] = []
+    fit_ap_persistence_errors: list[dict[str, object]] = []
+
+    def persist_switch_result(result: TracksideDeviceCollectionResult) -> None:
+        try:
+            with persistence_lock:
+                _persist_result(repository, ac_repository, result, site_name=site_name)
+        except Exception as exc:
+            switch_persistence_errors.append(
+                _persistence_error(
+                    "switch_optical.persist",
+                    exc,
+                    repository.database.path,
+                    "switch_optical_upsert",
+                    len(result.rows),
+                    persistence_started,
                 )
             )
-        for future in as_completed(futures):
-            result = future.result()
-            if result.skipped_reason:
-                skipped.append(
-                    TracksideSkippedTarget(
-                        result.target.name,
-                        result.target.target_type,
-                        result.skipped_reason,
-                        result.target.host,
+
+    def persist_fit_ap_result(result: object) -> object:
+        rows = list(getattr(result, "optical_rows", []) or [])
+        ac_device_uuid = str(getattr(result, "ac_device_uuid", "") or "")
+        if not ac_device_uuid or not rows:
+            return
+        try:
+            with persistence_lock:
+                ac_repository.replace_fit_ap_optical(ac_device_uuid, rows)
+        except Exception as exc:
+            fit_ap_persistence_errors.append(
+                _persistence_error(
+                    "fit_ap_optical.persist",
+                    exc,
+                    repository.database.path,
+                    "fit_ap_optical_upsert",
+                    len(rows),
+                    persistence_started,
+                )
+            )
+        # Keep only failures for the final task report; successful rows are
+        # already durable and no longer need to occupy the task heap.
+        if hasattr(result, "optical_rows"):
+            failure_rows = [
+                row for row in rows
+                if str(row.get("status") or "").casefold() != "success"
+            ]
+            try:
+                return replace(result, optical_rows=failure_rows)
+            except TypeError:
+                result.optical_rows = failure_rows
+        return result
+
+    def collect_switch_branch() -> list[TracksideDeviceCollectionResult]:
+        branch_results: list[TracksideDeviceCollectionResult] = []
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = []
+            for target in targets:
+                if cancel_event.is_set():
+                    skipped.append(TracksideSkippedTarget(target.name, target.target_type, "cancelled", target.host))
+                    continue
+                device_artifact_dir = (
+                    session_dir
+                    / re.sub(
+                        r"[^A-Za-z0-9._-]+",
+                        "-",
+                        str(target.device_uuid or target.name or "switch"),
+                    ).strip(".-")
+                )
+                futures.append(
+                    executor.submit(
+                        _collect_one_target,
+                        target,
+                        device_artifact_dir,
+                        cancel_event,
+                        repository,
+                        paths,
+                        site_name,
+                        connection_semaphore,
                     )
                 )
-                progress_tracker.mark_switch_skipped(result)
-                continue
-            results.append(result)
-            progress_tracker.mark_switch_completed(result)
+            for future in as_completed(futures):
+                result = future.result()
+                if result.skipped_reason:
+                    skipped.append(
+                        TracksideSkippedTarget(
+                            result.target.name,
+                            result.target.target_type,
+                            result.skipped_reason,
+                            result.target.host,
+                        )
+                    )
+                    progress_tracker.mark_switch_skipped(result)
+                    continue
+                branch_results.append(result)
+                persist_switch_result(result)
+                progress_tracker.mark_switch_completed(result)
+        return branch_results
+
+    def collect_fit_ap_branch() -> tuple[list[object], int, list[TracksideSkippedTarget], list[dict[str, object]]]:
+        return _collect_fit_ap_optical_subtasks(
+            repository,
+            site_name,
+            paths,
+            fit_ap_requested_concurrency,
+            cancel_event,
+            effective_station or None,
+            target_ap_uuid,
+            target_ap_mac,
+            target_ap_name,
+            trackside_rows if scope_restricted else None,
+            progress_tracker.handle_fit_ap_event,
+            ac_progress,
+            platform_concurrency_limit,
+            task_id=task_id,
+            session_id=session_id,
+            connection_semaphore=connection_semaphore,
+            result_callback=persist_fit_ap_result,
+        )
+
+    stage("trackside_ap.switch.collect")
     stage("trackside_ap.fit_ap.collect")
-    fit_ap_results, fit_ap_total, fit_ap_skipped, fit_ap_resource_failures = _collect_fit_ap_optical_subtasks(
-        repository,
-        site_name,
-        paths,
-        fit_ap_requested_concurrency,
-        cancel_event,
-        effective_station or None,
-        target_ap_uuid,
-        target_ap_mac,
-        target_ap_name,
-        trackside_rows if scope_restricted else None,
-        progress_tracker.handle_fit_ap_event,
-        ac_progress,
-        platform_concurrency_limit,
-        task_id=task_id,
-        session_id=session_id,
-    )
+    with ThreadPoolExecutor(max_workers=2) as branch_executor:
+        switch_future = branch_executor.submit(collect_switch_branch)
+        fit_ap_future = branch_executor.submit(collect_fit_ap_branch)
+        results = switch_future.result()
+        fit_ap_results, fit_ap_total, fit_ap_skipped, fit_ap_resource_failures = fit_ap_future.result()
     progress_tracker.mark_fit_ap_branch_done()
-    persistence_errors: list[dict[str, object]] = []
-    persistence_started = time.monotonic()
-    for result in results:
-        try:
-            _persist_result(repository, ac_repository, result, site_name=site_name)
-        except Exception as exc:
-            persistence_errors.append(_persistence_error("switch_optical.persist", exc, repository.database.path, "switch_optical_upsert", len(result.rows), persistence_started))
-    fit_rows_by_ac: dict[str, list[dict[str, object | None]]] = {}
-    for result in fit_ap_results:
-        fit_rows_by_ac.setdefault(str(result.ac_device_uuid or ""), []).extend(result.optical_rows)
-    for ac_device_uuid, rows in fit_rows_by_ac.items():
-        if not ac_device_uuid or not rows:
-            continue
-        try:
-            ac_repository.replace_fit_ap_optical(ac_device_uuid, rows)
-        except Exception as exc:
-            persistence_errors.append(_persistence_error("fit_ap_optical.persist", exc, repository.database.path, "fit_ap_optical_upsert", len(rows), persistence_started))
+    persistence_errors = [*switch_persistence_errors, *fit_ap_persistence_errors]
     fit_ap_effective_concurrency = max(
         (int(getattr(result, "effective_concurrency", 0) or 0) for result in fit_ap_results),
         default=0,
@@ -1350,6 +1403,8 @@ def _collect_fit_ap_optical_subtasks(
     platform_concurrency_limit: int | None = None,
     task_id: str | None = None,
     session_id: str | None = None,
+    connection_semaphore: Semaphore | None = None,
+    result_callback: Callable[[object], object | None] | None = None,
 ):
     safe_platform_limit = max(
         1,
@@ -1404,15 +1459,21 @@ def _collect_fit_ap_optical_subtasks(
 
         emit_ac_progress(f"正在刷新 AC {ac_index}/{ac_total} FIT-AP 资源：{ac_name}", event="ac_resource_refresh_started")
         resource_started_at = time.monotonic()
-        resource_result = collect_h3c_ac_resources(
-            ac_device,
-            site_name,
-            repository=ac_repository,
-            paths=paths,
-            progress=lambda message: emit_ac_progress(message),
-            should_cancel=cancel_event.is_set,
-            refresh_ac_overview=False,
-        )
+        if connection_semaphore is not None:
+            connection_semaphore.acquire()
+        try:
+            resource_result = collect_h3c_ac_resources(
+                ac_device,
+                site_name,
+                repository=ac_repository,
+                paths=paths,
+                progress=lambda message: emit_ac_progress(message),
+                should_cancel=cancel_event.is_set,
+                refresh_ac_overview=False,
+            )
+        finally:
+            if connection_semaphore is not None:
+                connection_semaphore.release()
         if not resource_result.success:
             emit_ac_progress(f"AC {ac_name} FIT-AP 资源刷新失败", event="ac_resource_refresh_failed")
             failures.append(
@@ -1511,10 +1572,15 @@ def _collect_fit_ap_optical_subtasks(
             fit_collect_kwargs["concurrency_platform_limit"] = safe_platform_limit
         if "requested_concurrency" in inspect.signature(collect_h3c_fit_ap_optical).parameters:
             fit_collect_kwargs["requested_concurrency"] = concurrency
+        if "connection_semaphore" in inspect.signature(collect_h3c_fit_ap_optical).parameters:
+            fit_collect_kwargs["connection_semaphore"] = connection_semaphore
         result = collect_h3c_fit_ap_optical(
             **fit_collect_kwargs,
         )
         results.append(result)
+        if result_callback is not None:
+            result = result_callback(result) or result
+            results[-1] = result
     return results, total, skipped, failures
 
 
@@ -1723,9 +1789,11 @@ def _collect_one_target(
     repository: DeviceRepository | None = None,
     paths: PathResolver | None = None,
     site_name: str = "",
+    connection_semaphore: Semaphore | None = None,
 ) -> TracksideDeviceCollectionResult:
     started_at = time.monotonic()
     connection = None
+    permit_acquired = False
     try:
         current_device = target.device
         if repository is not None and target.device_uuid:
@@ -1750,6 +1818,9 @@ def _collect_one_target(
             paths=paths,
             site_id=site_name,
         ):
+            if connection_semaphore is not None:
+                connection_semaphore.acquire()
+                permit_acquired = True
             connection = netmiko_connection.ConnectHandler(
                 **build_netmiko_params(choose_connection_target(current_device))
             )  # type: ignore[arg-type]
@@ -1844,6 +1915,8 @@ def _collect_one_target(
                 connection.disconnect()
             except Exception:
                 pass
+        if permit_acquired and connection_semaphore is not None:
+            connection_semaphore.release()
 
 
 def _snapshot_can_replace(

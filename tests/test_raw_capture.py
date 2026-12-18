@@ -38,8 +38,9 @@ def _settings(paths: PathResolver) -> SettingsStore:
     return store
 
 
-def test_raw_capture_is_off_without_creating_a_diagnostic_directory(tmp_path: Path) -> None:
+def test_raw_capture_can_be_explicitly_disabled_without_creating_a_diagnostic_directory(tmp_path: Path) -> None:
     paths = PathResolver(data_root=tmp_path)
+    SettingsStore(paths).update_explicit({RAW_CAPTURE_ENABLED_KEY: False})
     store = RawCaptureStore(paths)
 
     result = store.record_batch(
@@ -56,6 +57,23 @@ def test_raw_capture_is_off_without_creating_a_diagnostic_directory(tmp_path: Pa
     assert result["stored"] is False
     assert result["reason"] == "disabled"
     assert not paths.diagnostic_raw_capture_root("demo").exists()
+
+
+def test_raw_capture_is_enabled_by_default(tmp_path: Path) -> None:
+    paths = PathResolver(data_root=tmp_path)
+    SettingsStore(paths).update_explicit({RAW_CAPTURE_MIN_FREE_GB_KEY: 1})
+    result = RawCaptureStore(paths).record_batch(
+        site_name="demo",
+        task_id="task-1",
+        session_id="session-1",
+        device={"device_uuid": "ac-1"},
+        protocol="telnet",
+        task_type="trackside_ap_optical",
+        command_results=[],
+        status="SUCCESS",
+    )
+
+    assert result["stored"] is True
 
 
 def test_raw_capture_usage_is_readable_before_first_capture(tmp_path: Path) -> None:

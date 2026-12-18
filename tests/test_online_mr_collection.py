@@ -742,6 +742,7 @@ def test_realtime_cache_tracks_latest_snapshot_without_file_polling(tmp_path: Pa
 
     assert cache.get_latest_snapshot(1) is None
     assert cache.get_latest_snapshot(1, site_id="demo") is None
+    assert cache.get_session_realtime_table(snapshot.session_id) is None
 
 
 def test_realtime_cache_clear_device_latest_removes_old_snapshot() -> None:

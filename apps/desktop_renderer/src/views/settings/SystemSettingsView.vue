@@ -19,7 +19,7 @@ const emptyValues: SystemSettingsValues = {
   theme: 'light', language: 'zh_CN', theme_color: '#0078D4', iperf_path: '', fping_path: '', ipop_path: '',
   terminal_type: 'securecrt', terminal_paths: { putty: '', securecrt: '', xshell: '' },
   securecrt_sessions_root: '', ssh_port: 22, telnet_port: 23, crt_encoding: 'UTF-8', task_event_retention_days: 7,
-  raw_capture_enabled: false, raw_capture_retention_days: 30, raw_capture_max_gb: 50, raw_capture_min_free_gb: 20,
+  raw_capture_enabled: true, raw_capture_retention_days: 30, raw_capture_max_gb: 50, raw_capture_min_free_gb: 20,
   raw_capture_compression: true, raw_capture_auto_cleanup: true,
 }
 const { confirm } = useConfirm()

@@ -45,7 +45,7 @@ class SystemSettingsValuesDTO(ApiModel):
     crt_encoding: Literal["UTF-8", "GBK"]
     task_event_retention_days: TaskEventRetentionDays = 7
     optical_rx_power_alarm_threshold: float = Field(default=OPTICAL_BUSINESS_RX_MIN_DBM, strict=True, allow_inf_nan=False)
-    raw_capture_enabled: bool = False
+    raw_capture_enabled: bool = True
     raw_capture_retention_days: int | None = Field(default=30, ge=1)
     raw_capture_max_gb: int | None = Field(default=50, ge=1)
     raw_capture_min_free_gb: int = Field(default=20, ge=1)

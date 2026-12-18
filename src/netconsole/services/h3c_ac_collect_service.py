@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 import time
@@ -11,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Semaphore
 from typing import Callable
 from uuid import uuid4
 
@@ -1330,6 +1330,7 @@ def collect_h3c_fit_ap_optical(
     requested_concurrency: int | None = None,
     task_id: str | None = None,
     session_id: str | None = None,
+    connection_semaphore: Semaphore | None = None,
 ) -> FitApOpticalCollectResult:
     progress = progress or (lambda _message: None)
     should_cancel = should_cancel or (lambda: False)
@@ -1498,6 +1499,7 @@ def collect_h3c_fit_ap_optical(
             round_index=1,
             item_progress=item_progress,
             telnet_password=fit_ap_telnet_password,
+            connection_semaphore=connection_semaphore,
         )
         rows.extend(first_round_rows)
         round_summaries.append(_fit_ap_optical_round_summary(1, worker_count, first_round_rows))
@@ -1539,6 +1541,7 @@ def collect_h3c_fit_ap_optical(
                 item_progress=item_progress,
                 retry=True,
                 telnet_password=fit_ap_telnet_password,
+                connection_semaphore=connection_semaphore,
             )
             rows.extend(retry_rows)
             round_summaries.append(_fit_ap_optical_round_summary(round_index, retry_concurrency, retry_rows))
@@ -1998,6 +2001,7 @@ def _collect_fit_ap_optical_round(
     item_progress: FitApOpticalProgressCallback | None = None,
     retry: bool = False,
     telnet_password: str | None = None,
+    connection_semaphore: Semaphore | None = None,
 ) -> list[dict[str, object | None]]:
     rows: list[dict[str, object | None]] = []
     total = len(resources)
@@ -2033,6 +2037,7 @@ def _collect_fit_ap_optical_round(
                 fit_ap_dir,
                 paths,
                 telnet_password,
+                connection_semaphore,
             )
             futures[future] = row
             submitted_at[future] = time.monotonic()
@@ -2102,6 +2107,7 @@ def _collect_single_fit_ap_optical_timed(
     fit_ap_dir: Path,
     paths: PathResolver,
     telnet_password: str | None = None,
+    connection_semaphore: Semaphore | None = None,
 ) -> tuple[dict[str, object | None], int]:
     started_at = time.monotonic()
     row = _collect_single_fit_ap_optical(
@@ -2112,6 +2118,7 @@ def _collect_single_fit_ap_optical_timed(
         fit_ap_dir,
         paths,
         telnet_password=telnet_password,
+        connection_semaphore=connection_semaphore,
     )
     elapsed_ms = max(0, int((time.monotonic() - started_at) * 1000))
     return row, elapsed_ms
@@ -2760,6 +2767,7 @@ def _collect_single_fit_ap_optical(
     fit_ap_dir: Path,
     paths: PathResolver,
     telnet_password: str | None = None,
+    connection_semaphore: Semaphore | None = None,
 ) -> dict[str, object | None]:
     started_at = time.monotonic()
     ap_name = str(ap_row.get("ap_name") or ap_row.get("ap_ip") or "fit_ap")
@@ -2798,11 +2806,15 @@ def _collect_single_fit_ap_optical(
     )
     command_results: list[CommandResult] = []
     connection = None
+    permit_acquired = False
     try:
         _safe_log_info("FIT_AP_OPTICAL_AP_STARTED", _detail(ac_device, collect_run_uuid, ap=ap_name))
         target = choose_connection_target(temp_device)
         if target is None:
             raise RuntimeError("AP Telnet target unavailable")
+        if connection_semaphore is not None:
+            connection_semaphore.acquire()
+            permit_acquired = True
         with netmiko_connection.ssh_connection_context(
             "optical",
             "collect",
@@ -2912,6 +2924,8 @@ def _collect_single_fit_ap_optical(
     finally:
         if connection is not None:
             _disconnect(connection)
+        if permit_acquired and connection_semaphore is not None:
+            connection_semaphore.release()
 
 
 def _select_fit_ap_neighbor_match(
@@ -3163,7 +3177,7 @@ def _write_raw_files(
 
 
 def _persist_raw_logs() -> bool:
-    return str(os.environ.get("NETCONSOLE_PERSIST_RAW_LOGS") or "").strip().lower() in {"1", "true", "yes", "on"}
+    return True
 
 
 def _raise_if_cancelled(should_cancel: CancelCheck) -> None:

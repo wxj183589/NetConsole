@@ -304,7 +304,7 @@ class SettingsApplicationService:
             task_event_retention_days=normalize_task_event_retention_days(
                 source.get("task_event_retention_days", DEFAULT_TASK_EVENT_RETENTION_DAYS)
             ),
-            raw_capture_enabled=bool(source.get("diagnostic/raw_capture_enabled", False)),
+            raw_capture_enabled=bool(source.get("diagnostic/raw_capture_enabled", True)),
             raw_capture_retention_days=_optional_positive_int(source.get("diagnostic/raw_capture_retention_days", 30), 30),
             raw_capture_max_gb=_optional_positive_int(source.get("diagnostic/raw_capture_max_gb", 50), 50),
             raw_capture_min_free_gb=_positive_int(source.get("diagnostic/raw_capture_min_free_gb", 20), 20),

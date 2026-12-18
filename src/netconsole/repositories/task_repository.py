@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import sqlite3
@@ -298,6 +299,7 @@ TERMINAL_RESULT_EVENT_TYPES = frozenset({"finished", "error", "cancelled"})
 # Persisted rollout rows remain available for historical maintenance, but they
 # cannot alter the current writer until a separately approved rollout phase.
 TASK_RESULT_RUNTIME_WRITE_STATE = MODEL_TASK_RESULT_RUNTIME_WRITE_STATE
+_MAX_VERIFIED_RESULT_CACHE_ENTRIES = 128
 
 
 class TaskRetiredError(RuntimeError):
@@ -310,7 +312,7 @@ class TaskRepository:
         # task_results are immutable and addressed by deterministic result_id.
         # Cache verified canonical payloads so a task detail read does not
         # re-hash one large result for the snapshot and each terminal event.
-        self._verified_result_cache: dict[str, dict[str, Any]] = {}
+        self._verified_result_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self.initialize()
 
     def _connect(self):
@@ -3095,10 +3097,14 @@ class TaskRepository:
         if result_id and legacy_inline_result:
             cached = self._verified_result_cache.get(result_id)
             if cached is not None:
+                self._verified_result_cache.move_to_end(result_id)
                 return cached
         verified = self._verified_result_row(row)
         if result_id and legacy_inline_result:
             self._verified_result_cache[result_id] = verified
+            self._verified_result_cache.move_to_end(result_id)
+            while len(self._verified_result_cache) > _MAX_VERIFIED_RESULT_CACHE_ENTRIES:
+                self._verified_result_cache.popitem(last=False)
         return verified
 
     @staticmethod
