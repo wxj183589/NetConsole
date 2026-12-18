@@ -129,6 +129,15 @@ def _db_naive_time(value: datetime) -> str:
     return value.astimezone(LOCAL_TZ).replace(tzinfo=None).isoformat(timespec="milliseconds")
 
 
+def _optional_range_schema_missing(error: sqlite3.DatabaseError) -> bool:
+    # Older immutable exports may legitimately omit an optional source table
+    # or its time column. An interrupted, busy or corrupt database is not empty.
+    return (
+        getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR
+        and str(error).startswith(("no such table:", "no such column:"))
+    )
+
+
 def _normalise_metric(value: str) -> str:
     token = value.strip()
     return ALIASES.get(token, token)
@@ -183,16 +192,21 @@ class GroundArchiveHistoryV2Service:
             raise GroundArchiveHistoryV2Error(
                 "GROUND_ARCHIVE_INDEX_UNREADABLE", "只读归档索引无法打开", status_code=503,
             ) from exc
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA query_only=ON")
-        if should_cancel is not None:
-            connection.set_progress_handler(lambda: 1 if should_cancel() else 0, 1000)
         try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            if should_cancel is not None:
+                connection.set_progress_handler(lambda: 1 if should_cancel() else 0, 1000)
             yield connection
-        except sqlite3.OperationalError as exc:
-            if should_cancel is not None and should_cancel():
+        except sqlite3.DatabaseError as exc:
+            code = (getattr(exc, "sqlite_errorcode", None) or 0) & 0xff
+            if code == sqlite3.SQLITE_INTERRUPT and should_cancel is not None and should_cancel():
                 raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_CANCELLED", "归档查询已取消", status_code=499) from exc
-            raise
+            if code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_INDEX_BUSY", "归档索引暂时繁忙，请稍后重试", status_code=503) from exc
+            if code in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
+                raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_INDEX_UNREADABLE", "只读归档索引无法读取", status_code=503) from exc
+            raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_QUERY_FAILED", "无法完成只读归档查询", status_code=503) from exc
         finally:
             connection.close()
 
@@ -256,10 +270,11 @@ class GroundArchiveHistoryV2Service:
             cache_key = self._query_cache_key(selected, start_time, end_time, resolution, mr_id, limit)
             cached = self._query_cache_get(cache_key)
             if cached is not None:
+                self._raise_if_cancelled(should_cancel)
                 cached["cache"] = "hit"
                 return cached
         with self._connection(should_cancel) as connection:
-            actual_start, actual_end = self._available_range(connection)
+            actual_start, actual_end = self._available_range(connection, should_cancel)
             if actual_start is None or actual_end is None:
                 raise GroundArchiveHistoryV2Error("GROUND_ARCHIVE_EMPTY", "归档没有可查询的 Ground 历史数据", status_code=404)
             if not target_ip:
@@ -278,7 +293,7 @@ class GroundArchiveHistoryV2Service:
                 elif metric == "mr_online":
                     points.extend(self._state_points(connection, "mr_online", start, end, mr_id, metric_budget))
                 elif metric == "mesh_state":
-                    points.extend(self._mesh_points(connection, start, end, mr_id, metric_budget))
+                    points.extend(self._mesh_points(connection, start, end, mr_id, metric_budget, should_cancel))
             points.sort(key=lambda item: (str(item["timestamp"]), str(item["metric"]), str(item.get("aggregation_type", ""))))
             events = [] if target_ip else self._events(connection, start, end, mr_id, min(1000, limit), with_clocks)
             self._raise_if_cancelled(should_cancel)
@@ -305,6 +320,7 @@ class GroundArchiveHistoryV2Service:
                 "cache": "miss",
                 "source_mode": ARCHIVE_SOURCE_MODE,
             }
+        self._raise_if_cancelled(should_cancel)
         if cache_key is not None:
             self._query_cache_set(cache_key, result)
         return result
@@ -434,7 +450,9 @@ class GroundArchiveHistoryV2Service:
             end = min(end, actual_end)
         return start, end
 
-    def _available_range(self, connection: sqlite3.Connection) -> tuple[datetime | None, datetime | None]:
+    def _available_range(
+        self, connection: sqlite3.Connection, should_cancel: Any = None,
+    ) -> tuple[datetime | None, datetime | None]:
         try:
             stat = self.db_path.stat()
             cache_key = (str(self.root), self.site_id, stat.st_mtime_ns, stat.st_size)
@@ -442,6 +460,7 @@ class GroundArchiveHistoryV2Service:
             cache_key = (str(self.root), self.site_id, 0, 0)
         with _RANGE_CACHE_LOCK:
             cached = _RANGE_CACHE.get(cache_key)
+        self._raise_if_cancelled(should_cancel)
         if cached is not None:
             return cached
 
@@ -465,14 +484,17 @@ class GroundArchiveHistoryV2Service:
                     f"ORDER BY julianday({maximum_column}) DESC LIMIT 1",
                     (self.site_id,),
                 ).fetchone()
-            except sqlite3.DatabaseError:
-                continue
+            except sqlite3.DatabaseError as exc:
+                if _optional_range_schema_missing(exc):
+                    continue
+                raise
             for item in (minimum[0] if minimum else None, maximum[0] if maximum else None):
                 if item:
                     values.append(str(item))
         parsed = [_parse_time(item) for item in values]
         parsed = [item for item in parsed if item is not None]
         result = (min(parsed), max(parsed)) if parsed else (None, None)
+        self._raise_if_cancelled(should_cancel)
         with _RANGE_CACHE_LOCK:
             _RANGE_CACHE[cache_key] = result
             if len(_RANGE_CACHE) > 8:
@@ -484,11 +506,13 @@ class GroundArchiveHistoryV2Service:
         connection: sqlite3.Connection,
         table: str,
         column: str,
+        should_cancel: Any = None,
     ) -> tuple[datetime | None, datetime | None]:
         mtime_ns, size = self._file_revision()
         cache_key = (str(self.root), self.site_id, table, column, mtime_ns, size)
         with _RANGE_CACHE_LOCK:
             cached = _TABLE_RANGE_CACHE.get(cache_key)
+        self._raise_if_cancelled(should_cancel)
         if cached is not None:
             return cached
         try:
@@ -496,10 +520,13 @@ class GroundArchiveHistoryV2Service:
                 f"SELECT MIN({column}), MAX({column}) FROM {table} WHERE site_id=?",
                 (self.site_id,),
             ).fetchone()
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as exc:
+            if not _optional_range_schema_missing(exc):
+                raise
             result = (None, None)
         else:
             result = (_parse_time(str(row[0] or "")), _parse_time(str(row[1] or "")))
+        self._raise_if_cancelled(should_cancel)
         with _RANGE_CACHE_LOCK:
             _TABLE_RANGE_CACHE[cache_key] = result
             if len(_TABLE_RANGE_CACHE) > 16:
@@ -655,9 +682,10 @@ class GroundArchiveHistoryV2Service:
 
     def _mesh_points(
         self, connection: sqlite3.Connection, start: datetime, end: datetime, mr_id: str, budget: int,
+        should_cancel: Any = None,
     ) -> list[dict[str, Any]]:
         first, last = self._table_time_range(
-            connection, "ground_unattended_wmesh_events", "event_time"
+            connection, "ground_unattended_wmesh_events", "event_time", should_cancel,
         )
         if first is None or last is None or end < first or start > last:
             return []
