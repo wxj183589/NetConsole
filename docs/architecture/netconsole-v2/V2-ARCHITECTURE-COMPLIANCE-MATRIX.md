@@ -103,7 +103,7 @@
 | T04 | 主备 IP 独立数据对账 | B,C | PARTIAL | 9 号线既有证据及 F15 合成原生 Heartbeat 的已登记主备与 0/NULL 验证是局部证据，不代替完整多源与现场对账。 |
 | T05 | MR 原始日志百万级流式解析 | C15 | PARTIAL | [D28](D28-online-mr-mesh-bounded-split.md) 独立候选对 999,999 行合成旧格式做输入分块，全部字段与原字节 SHA 同；实际产品链只对照 6/240 块，候选未启用。整链融合、影子身份及 Windows 尚未验证。[D30](D30-online-mr-database-summary-response.md) 单独修复既有摘要路由的 DTO 500，不用于替代百万解析验收。 |
 | T06 | MR 日志事后导入及历史补充关联 | C,H | UNVERIFIED | 延迟导入不改原时、补关联可追溯 |
-| T07 | 车辆段、停车场及车站业务完整性 | F,C15 | UNVERIFIED | 车站/车辆段/停车场逐级统计、导出对账 |
+| T07 | 车辆段、停车场及车站业务完整性 | F,C15 | PARTIAL | [F21](F21-trackside-typed-location.md) 用实际 HTTP 和导出 Worker 对账三类型：同名站/段以稳定归属统计光衰、原按名称筛选仍双命中，空场保留零项，错站拒绝。本证据为合成产品路径，不替代真实线路、全功能或 Windows。 |
 | T08 | A → B → A 多次局点切换 | C15,F | PARTIAL | [D24](D24-trackside-site-switch.md) 两 TEST 站同键轨旁 AP、真实热切、浏览器取消及旧 Ground 工作者退出已验；不代替全模块 / 实地采集退出或 Windows。 |
 | T09 | 主机无 FIT-AP、从机独立发现后汇总 | B,X | PARTIAL | [F19](../../development/V2-F19-fit-ap-field-return.md) 在两套隔离产品通过明确的现场发行/回传接口和独立 SHA，保留 FIT-AP 物理实体与两个 AC 关联；同名同址不同实体、未携带对象保留，重放 0。普通轻量包不携带此权威，UI 录入、物理多机、Windows、签名认证未验。 |
 | T10 | 轻量包 V1 直接升级至 V5 | X | UNVERIFIED | [F20](../../development/V2-F20-lightweight-generation-evidence.md) 执行原 Git 轻量 V1 导出与旧预览，现行 HTTP/冷 Worker 按版本拒绝且零写入；原 V4→当前外层 V4 的导入/回读/回滚验证另记。未发现外层 V5 合约，不以子表版本或相邻用例代替 V1→V5。 |
