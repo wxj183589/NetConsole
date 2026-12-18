@@ -123,6 +123,30 @@ describe('trackside AP business API', () => {
     )).toThrow('artifactName')
   })
 
+  it('passes the site pin and aborts both actual fetch requests', async () => {
+    const fetchMock = vi.fn((_path: string, options: RequestInit) => new Promise<Response>((_ok, reject) => {
+      options.signal?.addEventListener('abort', () => reject(new DOMException('cancelled', 'AbortError')), { once: true })
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const controller = new AbortController()
+    const replies = Promise.allSettled([
+      listTracksideApBusiness({ expected_site: 'line-b' }, controller.signal),
+      getTracksideApOnlineStatus('', 'line-b', controller.signal),
+    ])
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([
+      '/api/rail-transit/trackside-ap-business/rows?expected_site=line-b',
+      '/api/rail-transit/trackside-ap-business/plan/online-status?expected_site=line-b',
+    ])
+    controller.abort()
+    const refused = await replies
+    expect(fetchMock.mock.calls.every(([, request]) => request.signal?.aborted)).toBe(true)
+    expect(refused).toEqual([
+      { status: 'rejected', reason: expect.objectContaining({ name: 'AbortError' }) },
+      { status: 'rejected', reason: expect.objectContaining({ name: 'AbortError' }) },
+    ])
+  })
+
   it('uses the protected WPS target configuration boundary', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) })
     vi.stubGlobal('fetch', fetchMock)

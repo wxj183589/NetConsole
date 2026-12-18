@@ -87,6 +87,16 @@ def _site_id(request: Request) -> str:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="局点标识无效") from exc
 
 
+def _trackside_read_site(request: Request, expected_site: str) -> str:
+    site = _site_id(request)
+    if expected_site and not same_site_reference(request.app.state.paths, site, expected_site):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "TRACKSIDE_AP_SITE_CHANGED", "message": "当前局点已切换，请重新查询"},
+        )
+    return site
+
+
 def _maintenance_scope_payload(request: Request, site_id: str) -> TracksideApMaintenanceScopeDTO:
     return _application_service(request).get_trackside_ap_maintenance_scope(site_id)
 
@@ -158,10 +168,12 @@ def rows(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     expected_revision: str = Query(default="", max_length=64),
+    expected_site: str = Query(default="", max_length=100),
 ) -> TracksideApBusinessPageDTO:
+    site = _trackside_read_site(request, expected_site)
     try:
-        return _query_service(request).list_rows(
-            _site_id(request),
+        result = _query_service(request).list_rows(
+            site,
             project_id=project_id,
             station=station,
             stations=stations,
@@ -171,6 +183,9 @@ def rows(
             page_size=page_size,
             expected_revision=expected_revision,
         )
+        if expected_site:
+            _trackside_read_site(request, site)
+        return result
     except TracksideApBusinessSnapshotError as exc:
         _raise_snapshot_error(exc)
 
@@ -497,12 +512,17 @@ def plan(request: Request, response: Response) -> TracksideApPlanDTO:
 def plan_online_status(
     request: Request,
     project_id: str = Query(default="", max_length=100),
+    expected_site: str = Query(default="", max_length=100),
 ) -> TracksideApOnlineStatusDTO:
+    site = _trackside_read_site(request, expected_site)
     try:
-        return _application_service(request).get_trackside_ap_online_status(
-            _site_id(request),
+        result = _application_service(request).get_trackside_ap_online_status(
+            site,
             project_id=project_id,
         )
+        if expected_site:
+            _trackside_read_site(request, site)
+        return result
     except RailTransitWebError as exc:
         _raise_error(exc)
 

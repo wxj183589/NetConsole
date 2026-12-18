@@ -11,7 +11,8 @@ import { resetRendererFeaturesForTest, setRendererFeaturesForTest } from '../../
 import { setAppLocale } from '../../i18n/runtime'
 import { resetUserSelectedExportForTests } from '../../composables/useUserSelectedExport'
 import { useTaskStore } from '../../stores/tasks'
-import { BEFORE_SITE_SWITCH_EVENT, SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
+import { BEFORE_SITE_SWITCH_EVENT, SITE_CONTEXT_CHANGED_EVENT, coordinateSiteSwitch, notifyBeforeSiteSwitch } from '../../workspace/site-switch'
+import { clearSiteContext } from '../../stores/siteContext'
 import type {
   TracksideApBusinessPage,
   TracksideApBusinessRow,
@@ -660,8 +661,9 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).not.toContain('请选择已发布建设项目')
     expect(api.listTracksideApBusiness).toHaveBeenCalledWith(
       expect.not.objectContaining({ project_id: expect.anything() }),
+      expect.any(AbortSignal),
     )
-    expect(api.getTracksideApOnlineStatus).toHaveBeenCalledWith()
+    expect(api.getTracksideApOnlineStatus).toHaveBeenCalledWith('', 'demo', expect.any(AbortSignal))
     wrapper.unmount()
   })
 
@@ -891,7 +893,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     window.dispatchEvent(new CustomEvent(BEFORE_SITE_SWITCH_EVENT, {
       detail: { targetSiteId: 'site-b' },
     }))
-    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT))
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId: 'site-b' } }))
     await flushPromises()
     resolvePreviousSite?.(wpsTargets(true))
     await flushPromises()
@@ -1445,12 +1447,13 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await button(wrapper, '查询').trigger('click')
     await flushPromises()
     expect(api.listTracksideApBusiness).toHaveBeenLastCalledWith({
+      expected_site: 'demo',
       station: '',
       query: '',
       optical_anomaly_only: true,
       page: 1,
       page_size: 50,
-    })
+    }, expect.any(AbortSignal))
 
     await button(wrapper, '导出表格').trigger('click')
     await flushPromises()
@@ -1649,6 +1652,146 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(vm.filters.page).toBe(1)
     expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([])
     wrapper.unmount()
+  })
+
+  it('cancels real projection reads across A→B→A and reloads the committed site on rollback', async () => {
+    let site = 'demo'
+    let label = 'Alpha first'
+    let planned = 11
+    const visitPage = (siteId: string, name: string) => ({
+      ...snapshotPage(), site_id: siteId,
+      items: [{ ...rows[0], row_id: 'same-device-port', device_name: name }],
+    })
+    const online = (count: number) => ({
+      items: [], planned_ap_count: count, actual_online_count: count,
+      offline_count: 0, unassigned_count: 0, unassigned_items: [], warning: '',
+      online_rate: 100, updated_at: '', fit_ap_online_total_count: count,
+    })
+    siteApi.getActiveSite.mockImplementation(async () => ({ site_id: site }))
+    api.listTracksideApBusiness.mockImplementation(async ({ expected_site }) => {
+      expect(expected_site).toBe(site)
+      return visitPage(site, label)
+    })
+    api.getTracksideApOnlineStatus.mockImplementation(async (_project, expectedSite) => {
+      expect(expectedSite).toBe(site)
+      return online(planned)
+    })
+    const wrapper = await mountView()
+    const row = () => wrapper.getComponent(NcDataTableStub).props('data')?.[0] as TracksideApBusinessRow | undefined
+    const vm = wrapper.vm as unknown as {
+      selectedRows: TracksideApBusinessRow[]
+      currentTaskId: string
+    }
+    const hold = () => {
+      let resolveRows!: (value: TracksideApBusinessPage) => void
+      let resolveStatus!: (value: ReturnType<typeof online>) => void
+      let rowsSignal!: AbortSignal
+      let statusSignal!: AbortSignal
+      api.listTracksideApBusiness.mockImplementationOnce((_params, signal) => {
+        rowsSignal = signal
+        return new Promise((resolve) => { resolveRows = resolve })
+      })
+      api.getTracksideApOnlineStatus.mockImplementationOnce((_project, _site, signal) => {
+        statusSignal = signal
+        return new Promise((resolve) => { resolveStatus = resolve })
+      })
+      return {
+        signals: () => [rowsSignal, statusSignal],
+        resolve: (siteId: string, name: string, count: number) => {
+          resolveRows(visitPage(siteId, name))
+          resolveStatus(online(count))
+        },
+      }
+    }
+    const switchTo = async (target: string, nextLabel: string, count: number, fail = false) => (
+      coordinateSiteSwitch({ siteId: target, displayName: target }, {
+        isBlocked: () => false,
+        confirm: async () => true,
+        prepareWorkspace: async (id) => {
+          expect(await notifyBeforeSiteSwitch(id)).toBe(true)
+          return { before: site }
+        },
+        preflight: async () => undefined,
+        activate: async () => {
+          if (fail) throw Error('simulated activation refusal')
+          site = target
+          label = nextLabel
+          planned = count
+          return { site_id: site, revision: nameFor(target, nextLabel), restart_required: false }
+        },
+        restoreWorkspace: async () => undefined,
+        restart: async () => { throw Error('no restart needed') },
+      })
+    )
+    const nameFor = (siteId: string, name: string) => `${siteId}-${name}`
+
+    try {
+      expect(row()?.device_name).toBe('Alpha first')
+      vm.selectedRows = [row()!]
+      vm.currentTaskId = 'alpha-task'
+      let finishOldUpdate!: (value: TracksideApTask) => void
+      api.startTracksideApUpdate.mockImplementationOnce(
+        () => new Promise((resolve) => { finishOldUpdate = resolve }),
+      )
+      await button(wrapper, '更新全部光衰').trigger('click')
+      await flushPromises()
+      expect(api.startTracksideApUpdate).toHaveBeenCalledOnce()
+      const first = hold()
+      await button(wrapper, '刷新').trigger('click')
+      await flushPromises()
+      expect(first.signals().map((signal) => signal.aborted)).toEqual([false, false])
+
+      await expect(switchTo('site-b', 'Bravo current', 23)).resolves.toBe('completed')
+      await flushPromises()
+      expect(first.signals().every((signal) => signal.aborted)).toBe(true)
+      expect(row()?.device_name).toBe('Bravo current')
+      expect(row()?.row_id).toBe('same-device-port')
+      expect(vm.selectedRows).toEqual([])
+      expect(vm.currentTaskId).not.toBe('alpha-task')
+      finishOldUpdate(task('alpha-late-task', 'RUNNING'))
+      await flushPromises()
+      expect(vm.currentTaskId).not.toBe('alpha-late-task')
+
+      const previousB = hold()
+      await button(wrapper, '刷新').trigger('click')
+      await flushPromises()
+      await expect(switchTo('demo', 'Alpha returned', 37)).resolves.toBe('completed')
+      await flushPromises()
+      expect(previousB.signals().every((signal) => signal.aborted)).toBe(true)
+      expect(row()?.device_name).toBe('Alpha returned')
+      first.resolve('demo', 'Alpha obsolete same ID', 101)
+      previousB.resolve('site-b', 'Bravo obsolete', 102)
+      await flushPromises()
+      expect(row()?.device_name).toBe('Alpha returned')
+      expect(wrapper.get('[data-testid="trackside-online-overview"]').text()).toContain('在线37')
+
+      await expect(switchTo('site-b', 'Never committed', 99, true)).rejects.toThrow('activation refusal')
+      await flushPromises()
+      expect(row()?.device_name).toBe('Alpha returned')
+      expect(api.listTracksideApBusiness.mock.lastCall?.[0].expected_site).toBe('demo')
+
+      // The HTTP pin also protects a renderer that missed a cross-window event.
+      api.listTracksideApBusiness.mockRejectedValueOnce(
+        new ApiRequestError('changed', 409, 'TRACKSIDE_AP_SITE_CHANGED'),
+      )
+      await button(wrapper, '刷新').trigger('click')
+      await flushPromises()
+      expect(row()).toBeUndefined()
+      expect(wrapper.text()).toContain('当前局点已切换，请重新刷新轨旁 AP。')
+      await button(wrapper, '刷新').trigger('click')
+      await flushPromises()
+      expect(row()?.device_name).toBe('Alpha returned')
+
+      const unmounted = hold()
+      await button(wrapper, '刷新').trigger('click')
+      await flushPromises()
+      wrapper.unmount()
+      expect(unmounted.signals().every((signal) => signal.aborted)).toBe(true)
+      unmounted.resolve('demo', 'Ignored after unmount', 123)
+    } finally {
+      if (wrapper.exists()) wrapper.unmount()
+      clearSiteContext()
+    }
   })
 
   it('shows the shared terminal label only on target columns and uses exact switch or FIT-AP targets', async () => {
@@ -2027,25 +2170,27 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect(api.listTracksideApBusiness).toHaveBeenLastCalledWith({
+      expected_site: 'demo',
       station: '',
       stations: ['02-云龙火车站'],
       query: '',
       optical_anomaly_only: false,
       page: 1,
       page_size: 50,
-    })
+    }, expect.any(AbortSignal))
     expect((wrapper.find('.station-select').element as HTMLSelectElement).selectedOptions[0]?.value).toBe('02-云龙火车站')
 
     api.listTracksideApBusiness.mockClear()
     ;(wrapper.vm as unknown as { handleMultiStationChange: (values: string[]) => void }).handleMultiStationChange([])
     await flushPromises()
     expect(api.listTracksideApBusiness).toHaveBeenLastCalledWith({
+      expected_site: 'demo',
       station: '',
       query: '',
       optical_anomaly_only: false,
       page: 1,
       page_size: 50,
-    })
+    }, expect.any(AbortSignal))
     wrapper.unmount()
   })
 
@@ -2061,12 +2206,13 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect(api.listTracksideApBusiness).toHaveBeenLastCalledWith({
+      expected_site: 'demo',
       station: '',
       query: '',
       optical_anomaly_only: false,
       page: 1,
       page_size: 100,
-    })
+    }, expect.any(AbortSignal))
     wrapper.unmount()
   })
 
@@ -2088,20 +2234,22 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect(api.listTracksideApBusiness).toHaveBeenNthCalledWith(1, {
+      expected_site: 'demo',
       station: '',
       stations: ['02-云龙火车站'],
       query: '',
       optical_anomaly_only: false,
       page: 1,
       page_size: 50,
-    })
+    }, expect.any(AbortSignal))
     expect(api.listTracksideApBusiness).toHaveBeenNthCalledWith(2, {
+      expected_site: 'demo',
       station: '',
       query: '',
       optical_anomaly_only: false,
       page: 1,
       page_size: 50,
-    })
+    }, expect.any(AbortSignal))
     expect((wrapper.vm as unknown as { selectedStationNames: string[] }).selectedStationNames).toEqual([])
     wrapper.unmount()
   })
@@ -2121,7 +2269,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect((restarted.vm as unknown as { selectedStationNames: string[] }).selectedStationNames).toEqual(['02-云龙火车站'])
-    expect(api.listTracksideApBusiness).toHaveBeenCalledWith(expect.objectContaining({ stations: ['02-云龙火车站'] }))
+    expect(api.listTracksideApBusiness).toHaveBeenCalledWith(expect.objectContaining({ stations: ['02-云龙火车站'] }), expect.any(AbortSignal))
     restarted.unmount()
   })
 
@@ -2397,13 +2545,14 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect(api.listTracksideApBusiness).toHaveBeenLastCalledWith({
+      expected_site: 'demo',
       station: '',
       stations: ['02-云龙火车站'],
       query: 'AP-A',
       optical_anomaly_only: false,
       page: 2,
       page_size: 50,
-    })
+    }, expect.any(AbortSignal))
     expect(api.listTracksideApBusiness).toHaveBeenCalledTimes(1)
     expect(api.getTracksideApOnlineStatus).toHaveBeenCalledOnce()
     expect(wrapper.get('[data-testid="trackside-online-overview"]').text()).toContain('在线104')
@@ -2439,13 +2588,14 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect(api.listTracksideApBusiness).toHaveBeenLastCalledWith({
+      expected_site: 'demo',
       station: '',
       query: '',
       optical_anomaly_only: false,
       page: 2,
       page_size: 50,
       expected_revision: revision,
-    })
+    }, expect.any(AbortSignal))
     wrapper.unmount()
   })
 
@@ -2525,12 +2675,13 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('轨旁 AP 数据已更新，请在刷新后重新导出。')
     expect(api.startTracksideApBusinessExport).toHaveBeenCalledOnce()
     expect(api.listTracksideApBusiness).toHaveBeenLastCalledWith({
+      expected_site: 'demo',
       station: '',
       query: '',
       optical_anomaly_only: false,
       page: 1,
       page_size: 50,
-    })
+    }, expect.any(AbortSignal))
     wrapper.unmount()
   })
 
@@ -2549,20 +2700,22 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
 
     expect(api.listTracksideApBusiness).toHaveBeenNthCalledWith(1, {
+      expected_site: 'demo',
       station: '',
       query: '',
       optical_anomaly_only: false,
       page: 2,
       page_size: 50,
       expected_revision: oldRevision,
-    })
+    }, expect.any(AbortSignal))
     expect(api.listTracksideApBusiness).toHaveBeenNthCalledWith(2, {
+      expected_site: 'demo',
       station: '',
       query: '',
       optical_anomaly_only: false,
       page: 1,
       page_size: 50,
-    })
+    }, expect.any(AbortSignal))
     expect(wrapper.text()).toContain(newRevision.slice(0, 12))
     wrapper.unmount()
   })

@@ -231,7 +231,7 @@ export const SITE_OPERATION_AUTHORIZATION = {
 } as const
 
 export const listSites = () => apiRequest<SiteRecord[]>('/api/v1/sites')
-export const getActiveSite = () => apiRequest<SiteRecord>('/api/v1/sites/active')
+export const getActiveSite = (signal?: AbortSignal) => apiRequest<SiteRecord>('/api/v1/sites/active', signal ? { signal } : undefined)
 export const getActiveSiteRuntimeContext = () => apiRequest<{
   active_site_id: string
   registry_revision: string

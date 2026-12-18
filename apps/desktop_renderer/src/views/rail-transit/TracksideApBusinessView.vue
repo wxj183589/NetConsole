@@ -39,7 +39,9 @@ import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTa
 import {
   BEFORE_SITE_SWITCH_EVENT,
   SITE_CONTEXT_CHANGED_EVENT,
-  type BeforeSiteSwitchDetail,
+  SITE_SWITCH_METADATA_EVENT,
+  type SiteContextChangedDetail,
+  type SiteSwitchMetadataDetail,
 } from '../../workspace/site-switch'
 import TracksideApWpsConfigDialog from './TracksideApWpsConfigDialog.vue'
 import { openWpsDocumentUrl } from './wpsDocumentLink'
@@ -139,7 +141,7 @@ const fitApTerminalFeatureEnabled = computed(() => (
   && isFeatureEnabled('capability.desktop_native_integration')
 ))
 const wpsSyncFeatureEnabled = computed(() => isFeatureEnabled('capability.trackside_ap.wps_sync'))
-const wpsTaskRunning = computed(() => taskStore.tasks.some(
+const wpsTaskRunning = computed(() => tracksideTasks.value.some(
   (item) => item.type === 'trackside_ap_wps_sync' && activeStates.has(item.status),
 ))
 const wpsDocumentTarget = computed(() => wpsTargets.value.find(
@@ -167,6 +169,9 @@ function wpsTargetDeploymentReady(target: WpsTracksideTarget): boolean {
 }
 let loadGeneration = 0
 let onlineStatusGeneration = 0
+let rowsController: AbortController | undefined
+let onlineStatusController: AbortController | undefined
+const siteGeneration = ref(0)
 let wpsRequestGeneration = 0
 let pageMounted = false
 let taskObservationReady = false
@@ -237,14 +242,17 @@ const onlineStatusColumns: NcTableColumn<TracksideApOnlineStatusRow>[] = [
   { key: 'status', label: '状态', valueType: 'status', width: 140, displayValue: (row) => onlineStatusLabel(row) },
   { key: 'warning', label: '备注', valueType: 'description', minWidth: 320, align: 'left', alignmentReason: 'long-text', showOverflowTooltip: true },
 ]
-const currentTask = computed<TaskItem | null>(() => (
-  taskStore.tasks.find((item) => item.id === currentTaskId.value) || null
+const tracksideTasks = computed(() => taskStore.tasks.filter(
+  (item) => Boolean(wpsSiteId.value) && item.site_name === wpsSiteId.value,
 ))
-const updateTaskRunning = computed(() => taskStore.tasks.some(
+const currentTask = computed<TaskItem | null>(() => (
+  tracksideTasks.value.find((item) => item.id === currentTaskId.value) || null
+))
+const updateTaskRunning = computed(() => tracksideTasks.value.some(
   (item) => item.type === 'trackside_ap_optical_update' && activeStates.has(item.status),
 ))
 const updateActionsDisabled = computed(() => updateTaskRunning.value || updatingAndSyncing.value)
-const exportTaskRunning = computed(() => taskStore.tasks.some(
+const exportTaskRunning = computed(() => tracksideTasks.value.some(
   (item) => item.type === TRACKSIDE_AP_BUSINESS_EXPORT_TASK_TYPE && activeStates.has(item.status),
 ))
 const updateFeatureEnabled = computed(() => isFeatureEnabled('capability.trackside_ap.update') && isFeatureEnabled('capability.rail_transit.task_control'))
@@ -587,22 +595,42 @@ function onlineStatusRowClass({ row }: { row: TracksideApOnlineStatusRow }): str
     ? 'online-status-row-normal'
     : ''
 }
+function cancelProjectionReads(): void {
+  loadGeneration += 1
+  onlineStatusGeneration += 1
+  rowsController?.abort()
+  onlineStatusController?.abort()
+  rowsController = onlineStatusController = undefined
+  initialLoading.value = refreshing.value = onlineStatusLoading.value = false
+}
+
 async function loadOnlineStatus(force = false): Promise<void> {
-  if (onlineStatusLoading.value || (!force && onlineStatus.value)) return
+  if (!pageActive.value || siteSwitchPending || (!force && (onlineStatusLoading.value || onlineStatus.value))) return
   const generation = ++onlineStatusGeneration
+  onlineStatusController?.abort()
+  const controller = onlineStatusController = new AbortController()
   onlineStatusLoading.value = true
   onlineStatusError.value = ''
   try {
-    const result = await getTracksideApOnlineStatus()
-    if (generation === onlineStatusGeneration) {
+    const requestSite = wpsSiteId.value || (await getActiveSite(controller.signal)).site_id
+    if (!requestSite || controller.signal.aborted || generation !== onlineStatusGeneration) return
+    const result = await getTracksideApOnlineStatus('', requestSite, controller.signal)
+    if (!controller.signal.aborted && generation === onlineStatusGeneration) {
       onlineStatus.value = result
     }
   } catch (reason) {
-    if (generation === onlineStatusGeneration) {
-      onlineStatusError.value = failure(reason, 'AP 上线情况加载失败')
+    if (!controller.signal.aborted && generation === onlineStatusGeneration) {
+      if (reason instanceof ApiRequestError && reason.code === 'TRACKSIDE_AP_SITE_CHANGED') {
+        showUnconfirmedTracksideSite()
+      } else {
+        onlineStatusError.value = failure(reason, 'AP 上线情况加载失败')
+      }
     }
   } finally {
-    if (generation === onlineStatusGeneration) onlineStatusLoading.value = false
+    if (onlineStatusController === controller) {
+      onlineStatusController = undefined
+      onlineStatusLoading.value = false
+    }
   }
 }
 function openOnlineStatusDialog(): void {
@@ -610,9 +638,11 @@ function openOnlineStatusDialog(): void {
   void loadOnlineStatus()
 }
 async function loadRows(reset = false, forceNewRevision = false): Promise<boolean> {
+  if (!pageActive.value || siteSwitchPending) return false
   if (reset) filters.page = 1
   const generation = ++loadGeneration
-  const requestSiteId = wpsSiteId.value || page.value?.site_id || (await getActiveSite()).site_id
+  rowsController?.abort()
+  const controller = rowsController = new AbortController()
   const selectedStation = cleanIdentity(filters.station)
   const firstLoad = page.value === null
   if (firstLoad) initialLoading.value = true
@@ -621,13 +651,16 @@ async function loadRows(reset = false, forceNewRevision = false): Promise<boolea
   let succeeded = false
   let restoredSavedStations = false
   try {
+    const requestSiteId = wpsSiteId.value || page.value?.site_id || (await getActiveSite(controller.signal)).site_id
+    if (!requestSiteId || controller.signal.aborted || generation !== loadGeneration) return false
     const expectedRevision = !forceNewRevision ? cleanIdentity(page.value?.business_revision || '') : ''
     const nextPage = await listTracksideApBusiness({
       ...filters,
       ...(selectedStationNames.value.length ? { stations: selectedStationNames.value } : {}),
       ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
-    })
-    if (generation === loadGeneration && nextPage.site_id === requestSiteId) {
+      expected_site: requestSiteId,
+    }, controller.signal)
+    if (!controller.signal.aborted && generation === loadGeneration && nextPage.site_id === requestSiteId) {
       if (page.value?.business_revision && page.value.business_revision !== nextPage.business_revision) {
         selectedRows.value = []
       }
@@ -646,8 +679,10 @@ async function loadRows(reset = false, forceNewRevision = false): Promise<boolea
       succeeded = true
     }
   } catch (reason) {
-    if (generation === loadGeneration) {
-      if (reason instanceof ApiRequestError && reason.code === 'TRACKSIDE_AP_SNAPSHOT_STALE') {
+    if (!controller.signal.aborted && generation === loadGeneration) {
+      if (reason instanceof ApiRequestError && reason.code === 'TRACKSIDE_AP_SITE_CHANGED') {
+        showUnconfirmedTracksideSite()
+      } else if (reason instanceof ApiRequestError && reason.code === 'TRACKSIDE_AP_SNAPSHOT_STALE') {
         selectedRows.value = []
         filters.page = 1
         ElMessage.warning('轨旁 AP 数据已更新，正在重新加载第一页。')
@@ -661,7 +696,8 @@ async function loadRows(reset = false, forceNewRevision = false): Promise<boolea
       }
     }
   } finally {
-    if (generation === loadGeneration) {
+    if (rowsController === controller) {
+      rowsController = undefined
       initialLoading.value = false
       refreshing.value = false
     }
@@ -687,15 +723,7 @@ interface BusinessProjectionRefreshOptions {
 
 async function refreshBusinessProjection(options: BusinessProjectionRefreshOptions = {}): Promise<void> {
   const { reset = false, forceNewRevision = true } = options
-  if (siteSwitchPending) return
-  if (!page.value) initialLoading.value = true
-  if (siteSwitchPending) {
-    page.value = null
-    onlineStatus.value = null
-    initialLoading.value = false
-    refreshing.value = false
-    return
-  }
+  if (!pageActive.value || siteSwitchPending) return
   await Promise.all([
     loadRows(reset, forceNewRevision),
     loadOnlineStatus(true),
@@ -783,18 +811,25 @@ async function copyBusinessRow(row: TracksideApBusinessRow): Promise<void> {
 }
 
 async function startTask(factory: () => Promise<TracksideApTask>, fallback: string, scopeKey: string): Promise<void> {
-  if (pendingScopeKey.value === scopeKey) return
+  if (siteSwitchPending || pendingScopeKey.value === scopeKey) return
+  const generation = siteGeneration.value
   pendingScopeKey.value = scopeKey
   taskSubmitting.value = true
   actionError.value = ''
   try {
     const started = await factory()
+    if (generation !== siteGeneration.value) return
     currentTaskId.value = started.task_id
     terminalTaskRefreshes.delete(started.task_id)
     await taskStore.refresh()
+  } catch (reason) {
+    if (generation === siteGeneration.value) actionError.value = failure(reason, fallback)
+  } finally {
+    if (generation === siteGeneration.value) {
+      taskSubmitting.value = false
+      pendingScopeKey.value = ''
+    }
   }
-  catch (reason) { actionError.value = failure(reason, fallback) }
-  finally { taskSubmitting.value = false; pendingScopeKey.value = '' }
 }
 
 function selectedUpdateConcurrency(): number {
@@ -803,12 +838,13 @@ function selectedUpdateConcurrency(): number {
 }
 
 async function loadConcurrency(): Promise<void> {
+  const generation = siteGeneration.value
   try {
     const result = await getTracksideApConcurrency()
     const value = Number(result.concurrency)
-    if (concurrencyOptions.includes(value)) selectedConcurrency.value = value
+    if (generation === siteGeneration.value && concurrencyOptions.includes(value)) selectedConcurrency.value = value
   } catch {
-    selectedConcurrency.value = 20
+    if (generation === siteGeneration.value) selectedConcurrency.value = 20
   }
 }
 
@@ -1014,11 +1050,13 @@ async function prepareWpsSync(): Promise<{ expectedRevision: string; initializeB
 }
 
 async function submitWpsSyncTask(prepared: { expectedRevision: string; initializeBinding: boolean }): Promise<TracksideApTask> {
+  const generation = siteGeneration.value
   const task = await syncTracksideWpsDocument({
     expected_revision: prepared.expectedRevision,
     initialize_binding: prepared.initializeBinding,
     ...(selectedStationNames.value.length ? { stations: selectedStationNames.value } : {}),
   })
+  if (generation !== siteGeneration.value) return task
   wpsSyncTaskId.value = task.task_id
   currentTaskId.value = task.task_id
   terminalTaskRefreshes.delete(task.task_id)
@@ -1088,18 +1126,20 @@ function waitForWpsSyncTask(task: TracksideApTask): Promise<TracksideApTask> {
 
 async function syncWpsDocument(): Promise<void> {
   if (wpsSyncing.value || wpsTaskRunning.value || updatingAndSyncing.value) return
+  const generation = siteGeneration.value
   const prepared = await prepareWpsSync()
-  if (!prepared) return
+  if (!prepared || generation !== siteGeneration.value) return
   wpsSyncing.value = true
   actionError.value = ''
   try {
     await submitWpsSyncTask(prepared)
+    if (generation !== siteGeneration.value) return
     ElMessage.info('WPS 云文档同步任务已提交，可在任务中心查看结果')
     await loadWpsTargets()
   } catch (reason) {
-    actionError.value = failure(reason, 'WPS 云文档同步失败')
+    if (generation === siteGeneration.value) actionError.value = failure(reason, 'WPS 云文档同步失败')
   } finally {
-    wpsSyncing.value = false
+    if (generation === siteGeneration.value) wpsSyncing.value = false
   }
 }
 
@@ -1110,10 +1150,13 @@ async function updateAndSync(): Promise<void> {
     || wpsTaskRunning.value
     || !updateFeatureEnabled.value
   ) return
+  const generation = siteGeneration.value
+  const isCurrentSite = () => generation === siteGeneration.value
   updatingAndSyncing.value = true
   actionError.value = ''
   try {
     const opticalTask = await startTracksideApUpdate(updatePayload())
+    if (!isCurrentSite()) return
     opticalUpdateTaskId.value = opticalTask.task_id
     currentTaskId.value = opticalTask.task_id
     console.info('TRACKSIDE_UPDATE_AND_SYNC', {
@@ -1123,8 +1166,11 @@ async function updateAndSync(): Promise<void> {
     })
     terminalTaskRefreshes.delete(opticalTask.task_id)
     await taskStore.refresh()
+    if (!isCurrentSite()) return
     const updateDone = await waitForOpticalTask(opticalTask)
+    if (!isCurrentSite()) return
     await taskStore.refresh()
+    if (!isCurrentSite()) return
     console.info('TRACKSIDE_UPDATE_AND_SYNC', {
       phase: 'OPTICAL_UPDATE',
       task_id: opticalTask.task_id,
@@ -1142,15 +1188,17 @@ async function updateAndSync(): Promise<void> {
     }
     const previousRevision = page.value?.business_revision || ''
     await refreshBusinessProjection({ forceNewRevision: true })
+    if (!isCurrentSite()) return
     console.info('TRACKSIDE_UPDATE_AND_SYNC', {
       phase: 'BUSINESS_REFRESH',
       previous_revision: previousRevision,
       latest_revision: page.value?.business_revision || '',
     })
     const prepared = await prepareWpsSync()
-    if (!prepared) return
+    if (!prepared || !isCurrentSite()) return
     wpsSyncing.value = true
     const wpsTask = await submitWpsSyncTask(prepared)
+    if (!isCurrentSite()) return
     console.info('TRACKSIDE_UPDATE_AND_SYNC', {
       phase: 'WPS_SYNC',
       task_id: wpsTask.task_id,
@@ -1158,22 +1206,27 @@ async function updateAndSync(): Promise<void> {
       status: wpsTask.status,
     })
     const syncDone = await waitForWpsSyncTask(wpsTask)
+    if (!isCurrentSite()) return
     await taskStore.refresh()
+    if (!isCurrentSite()) return
     if (!isSuccessfulTask(syncDone)) {
       actionError.value = `光衰更新成功，但云文档同步失败：${taskFailureDetail(syncDone)}`
       return
     }
     await loadWpsTargets()
+    if (!isCurrentSite()) return
     ElMessage.success(
       updateResultStatus === 'PARTIAL_SUCCESS'
         ? '光衰更新部分成功，云文档同步完成'
         : '光衰更新并同步完成',
     )
   } catch (reason) {
-    actionError.value = failure(reason, '更新光衰并同步失败')
+    if (isCurrentSite()) actionError.value = failure(reason, '更新光衰并同步失败')
   } finally {
-    wpsSyncing.value = false
-    updatingAndSyncing.value = false
+    if (isCurrentSite()) {
+      wpsSyncing.value = false
+      updatingAndSyncing.value = false
+    }
   }
 }
 
@@ -1215,10 +1268,10 @@ function exportTimestamp(now = new Date()): string {
 }
 
 watch(
-  () => taskStore.tasks.map((item) => `${item.id}:${item.type}:${item.status}`),
+  () => tracksideTasks.value.map((item) => `${item.id}:${item.type}:${item.status}`),
   () => {
     if (!taskObservationReady) return
-    const newlyCompleted = taskStore.tasks.filter((item) => (
+    const newlyCompleted = tracksideTasks.value.filter((item) => (
       businessProjectionTaskTypes.has(item.type)
       && !activeStates.has(item.status)
       && !terminalTaskRefreshes.has(item.id)
@@ -1231,29 +1284,48 @@ watch(
   },
 )
 
-function handleBeforeSiteSwitch(event: Event): void {
-  const targetSiteId = (event as CustomEvent<BeforeSiteSwitchDetail>).detail?.targetSiteId || ''
-  siteSwitchPending = true
-  loadGeneration += 1
+function resetTracksideSite(committedSite = ''): void {
+  cancelProjectionReads()
+  siteGeneration.value += 1
   wpsRequestGeneration += 1
-  onlineStatusGeneration += 1
-  onlineStatusLoading.value = false
-  wpsSiteId.value = targetSiteId
+  wpsSiteId.value = committedSite
   wpsTargets.value = []
   wpsConfigVisible.value = false
   page.value = null
   onlineStatus.value = null
   onlineStatusError.value = ''
-  initialLoading.value = false
-  refreshing.value = false
+  onlineStatusVisible.value = false
+  loadError.value = ''
+  actionError.value = ''
   pageDirty.value = false
   pendingRefreshReason.value = ''
   lastLoadedAt.value = 0
   filters.station = ''
-  selectedStationNames.value = readStationPreference(targetSiteId)
+  selectedStationNames.value = readStationPreference(committedSite)
   filters.page = 1
   savedTableScroll.top = 0
   savedTableScroll.left = 0
+  selectedRows.value = []
+  engineeringRow.value = undefined
+  engineeringVisible.value = false
+  issueTarget.value = undefined
+  currentTaskId.value = opticalUpdateTaskId.value = wpsSyncTaskId.value = ''
+  taskSubmitting.value = false
+  wpsSyncing.value = updatingAndSyncing.value = false
+  pendingScopeKey.value = ''
+  terminalTaskRefreshes.clear()
+  taskObservationReady = false
+}
+
+function showUnconfirmedTracksideSite(): void {
+  resetTracksideSite()
+  taskObservationReady = true
+  loadError.value = '当前局点已切换，请重新刷新轨旁 AP。'
+}
+
+function handleBeforeSiteSwitch(): void {
+  siteSwitchPending = true
+  resetTracksideSite()
 }
 
 function handleOpticalThresholdChanged(): void {
@@ -1261,10 +1333,25 @@ function handleOpticalThresholdChanged(): void {
   else markPageDirty('光衰告警阈值已更新')
 }
 
-function handleSiteContextChanged(): void {
+function resumeTracksideSite(committedSite = ''): void {
   siteSwitchPending = false
-  void refreshBusinessProjection({ forceNewRevision: true })
-  void loadWpsTargets()
+  resetTracksideSite(committedSite)
+  if (!pageActive.value) return
+  const generation = siteGeneration.value
+  void Promise.all([refreshBusinessProjection({ forceNewRevision: true }), taskStore.refresh(), loadConcurrency()])
+    .then(() => observeCurrentTasks(generation))
+  if (committedSite) void loadWpsTargets(committedSite)
+}
+
+function handleSiteContextChanged(event: Event): void {
+  resumeTracksideSite((event as CustomEvent<SiteContextChangedDetail | undefined>).detail?.siteId || '')
+}
+
+function handleSiteSwitchMetadata(event: Event): void {
+  if ((event as CustomEvent<SiteSwitchMetadataDetail>).detail?.state !== 'rollback' || !siteSwitchPending) return
+  // The proposed target was never authoritative. Reload whichever site the
+  // Backend reports after rollback, even if this KeepAlive component survived.
+  resumeTracksideSite()
 }
 
 onActivated(() => {
@@ -1283,36 +1370,47 @@ onActivated(() => {
 
 onDeactivated(() => {
   pageActive.value = false
+  if (rowsController || onlineStatusController) markPageDirty('轨旁 AP 查询已取消')
+  cancelProjectionReads()
   saveTableScroll()
 })
+
+function observeCurrentTasks(generation: number): void {
+  if (generation !== siteGeneration.value || !pageMounted) return
+  currentTaskId.value = tracksideTasks.value.find(
+    (item) => businessTaskTypes.has(item.type) && activeStates.has(item.status),
+  )?.id || ''
+  for (const item of tracksideTasks.value) {
+    if (businessProjectionTaskTypes.has(item.type) && !activeStates.has(item.status)) {
+      terminalTaskRefreshes.add(item.id)
+    }
+  }
+  taskObservationReady = true
+}
 
 onMounted(() => {
   pageMounted = true
   window.addEventListener(BEFORE_SITE_SWITCH_EVENT, handleBeforeSiteSwitch)
   window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
+  window.addEventListener(SITE_SWITCH_METADATA_EVENT, handleSiteSwitchMetadata)
   window.addEventListener(OPTICAL_ALARM_THRESHOLD_CHANGED, handleOpticalThresholdChanged)
+  const generation = siteGeneration.value
   void Promise.all([
     refreshBusinessProjection({ forceNewRevision: true }),
     loadConcurrency(),
-    taskStore.refresh().then(() => {
-      currentTaskId.value = taskStore.tasks.find(
-        (item) => businessTaskTypes.has(item.type) && activeStates.has(item.status),
-      )?.id || ''
-      for (const item of taskStore.tasks) {
-        if (businessProjectionTaskTypes.has(item.type) && !activeStates.has(item.status)) {
-          terminalTaskRefreshes.add(item.id)
-        }
-      }
-      taskObservationReady = true
-    }),
-  ])
+    taskStore.refresh(),
+  ]).then(() => observeCurrentTasks(generation))
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener(BEFORE_SITE_SWITCH_EVENT, handleBeforeSiteSwitch)
   window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
+  window.removeEventListener(SITE_SWITCH_METADATA_EVENT, handleSiteSwitchMetadata)
   window.removeEventListener(OPTICAL_ALARM_THRESHOLD_CHANGED, handleOpticalThresholdChanged)
-  loadGeneration += 1
+  pageMounted = false
+  siteGeneration.value += 1
+  wpsRequestGeneration += 1
+  cancelProjectionReads()
 })
 </script>
 
@@ -1459,6 +1557,7 @@ onBeforeUnmount(() => {
       <div ref="businessTableHost" class="business-table-host">
         <NcDataTable
           v-loading="initialLoading"
+          :key="siteGeneration"
           table-id="trackside-ap-business"
           route-key="/rail-transit/trackside-ap-business"
           :data="page?.items || []"
