@@ -9,7 +9,8 @@ const source = ref<'syslog' | 'ping' | null>(null)
 const selected = ref(false)
 const pending = ref(false)
 const error = ref('')
-const event = ref<GroundHistoryRecord | null>(null)
+const events = ref<GroundHistoryRecord[]>([])
+const pingBatch = ref(false)
 let capabilityRequest: AbortController | undefined
 let historyRequest: AbortController | undefined
 
@@ -19,12 +20,13 @@ function closeSelection() {
   selected.value = false
   pending.value = false
   error.value = ''
-  event.value = null
+  events.value = []
 }
 function invalidateSite() {
   capabilityRequest?.abort()
   capabilityRequest = undefined
   source.value = null
+  pingBatch.value = false
   closeSelection()
 }
 async function discover(site: string) {
@@ -37,7 +39,10 @@ async function discover(site: string) {
     if (capabilityRequest === controller && props.siteId === site) {
       if (capabilities.site_id !== site) return
       if (props.allowSyslog && capabilities.v2_syslog_history_available === true) source.value = 'syslog'
-      else if (props.allowPing && capabilities.v2_quick_ping_history_available === true) source.value = 'ping'
+      else if (props.allowPing && capabilities.v2_quick_ping_history_available === true) {
+        source.value = 'ping'
+        pingBatch.value = capabilities.v2_quick_ping_history_batch === true
+      }
     }
   } catch {
     // An older backend, denied scope or failed discovery never enables the view.
@@ -64,19 +69,32 @@ async function select() {
   selected.value = true
   pending.value = true
   try {
-    const read = kind === 'ping' ? getGroundPinnedQuickPingHistory : getGroundPinnedSyslogHistory
-    const result = await read(site, { signal: controller.signal, cache: 'no-store' })
+    const batch = kind === 'ping' && pingBatch.value
+    const options: RequestInit = { signal: controller.signal, cache: 'no-store' }
+    const result = await (kind === 'ping'
+      ? getGroundPinnedQuickPingHistory(site, options, batch)
+      : getGroundPinnedSyslogHistory(site, options))
     if (historyRequest !== controller || props.siteId !== site) return
-    const [item] = result.items
-    if (result.items.length > 1 || result.has_more || result.next_cursor
+    const [first] = result.items
+    const invalidBatch = batch && (!first || result.items.length < 2 || result.total !== result.items.length
+      || new Set(result.items.map(item => item.record_id)).size !== result.items.length
+      || !Number.isSafeInteger(first.details.sequence)
+      || ['site_uuid', 'source_id', 'session_id', 'generation_id'].some(
+        field => typeof first.details[field] !== 'string' || !first.details[field])
+      || result.items.some((item, index) => item.run_id !== first.run_id || item.mr_role !== first.mr_role
+        || item.mr_id !== first.mr_id || item.details.target !== first.details.target
+        || item.details.site_uuid !== first.details.site_uuid || item.details.source_id !== first.details.source_id
+        || item.details.session_id !== first.details.session_id || item.details.generation_id !== first.details.generation_id
+        || item.details.sequence !== Number(first.details.sequence) + index))
+    if (invalidBatch || result.items.length > (batch ? 32 : 1) || result.has_more || result.next_cursor
       || result.sources[kind === 'ping' ? 'quick_ping' : 'syslog_parsed'] !== 'AVAILABLE'
-      || (item && (kind === 'ping' ? !validPing(item, site)
-        : (item.data_type !== 'syslog_parsed' || item.event_type !== 'SYSLOG_MESSAGE'
+      || result.items.some(item => kind === 'ping' ? !validPing(item, site)
+        : item.data_type !== 'syslog_parsed' || item.event_type !== 'SYSLOG_MESSAGE'
           || item.details.source_mode !== 'v2_pinned_syslog'
-          || item.details.capture_format !== 'syslog_application_bytes')))) {
+          || item.details.capture_format !== 'syslog_application_bytes')) {
       throw new Error('Unexpected scoped history response')
     }
-    event.value = item ?? null
+    events.value = result.items
   } catch {
     if (historyRequest !== controller || props.siteId !== site) return
     error.value = '无法读取已登记的 V2 证据。未改用旧历史。'
@@ -104,27 +122,29 @@ onBeforeUnmount(() => {
   <section v-if="source" class="isolated-history" :aria-label="source === 'ping' ? 'V2 快 Ping 隔离历史' : 'V2 Syslog 隔离历史'">
     <div class="isolated-history-heading">
       <h2>V2 {{ source === 'ping' ? '快 Ping' : 'Syslog' }} 隔离历史</h2>
-      <button v-if="!selected" type="button" :data-test="source === 'ping' ? 'select-v2-ping' : 'select-v2-syslog'" @click="select">查看已登记的单条证据</button>
+      <button v-if="!selected" type="button" :data-test="source === 'ping' ? 'select-v2-ping' : 'select-v2-syslog'" @click="select">{{ pingBatch ? "查看已登记的快 Ping 批次" : "查看已登记的单条证据" }}</button>
       <button v-else type="button" @click="closeSelection">关闭 V2 证据</button>
     </div>
-    <p v-if="source === 'ping'">仅展示本局点一条 fping 进程输出样本；不是 ICMP 帧，也不是设备在线状态。</p>
+    <p v-if="source === 'ping'">仅展示本局点已登记的 fping 进程输出样本；不是 ICMP 帧，也不是设备在线状态。</p>
     <p v-else>仅读取本局点已登记的一条应用载荷，不启动采集，不并入旧归档或筛选结果。</p>
     <p v-if="pending" role="status">正在核验已登记的证据</p>
     <p v-else-if="error" role="alert">{{ error }}</p>
-    <dl v-else-if="event" :data-test="source === 'ping' ? 'pinned-v2-ping-sample' : 'pinned-v2-syslog-event'">
-      <dt>{{ source === 'ping' ? '主机读取时间' : '接收时间' }}</dt><dd>{{ event.ts }}</dd>
-      <dt>运行标识</dt><dd>{{ event.run_id }}</dd>
-      <template v-if="source === 'ping'">
-        <dt>MR / 地址角色</dt><dd>{{ event.mr_id }} · {{ event.mr_role }} · {{ event.details.target }}</dd>
-        <dt>单次采样</dt><dd>{{ event.status === 'TIMEOUT' ? '超时（RTT 未知）' : event.details.rtt_ms + ' ms' }}</dd>
-        <dt>设备状态</dt><dd>未知</dd>
-        <dt>观测标识</dt><dd>{{ event.record_id }}</dd>
-      </template>
-      <template v-else><dt>应用载荷消息</dt><dd class="isolated-history-message">{{ event.summary }}</dd></template>
-      <template v-if="typeof event.details.raw_sha256 === 'string'">
-        <dt>原始载荷 SHA-256</dt><dd><code>{{ event.details.raw_sha256 }}</code></dd>
-      </template>
-    </dl>
+    <div v-else-if="events.length">
+      <dl v-for="event in events" :key="event.record_id" :data-test="source === 'ping' ? 'pinned-v2-ping-sample' : 'pinned-v2-syslog-event'">
+        <dt>{{ source === 'ping' ? '主机读取时间' : '接收时间' }}</dt><dd>{{ event.ts }}</dd>
+        <dt>运行标识</dt><dd>{{ event.run_id }}</dd>
+        <template v-if="source === 'ping'">
+          <dt>MR / 地址角色</dt><dd>{{ event.mr_id }} · {{ event.mr_role }} · {{ event.details.target }}</dd>
+          <dt>单次采样</dt><dd>{{ event.status === 'TIMEOUT' ? '超时（RTT 未知）' : event.details.rtt_ms + ' ms' }}</dd>
+          <dt>设备状态</dt><dd>未知</dd>
+          <dt>观测标识</dt><dd>{{ event.record_id }}</dd>
+        </template>
+        <template v-else><dt>应用载荷消息</dt><dd class="isolated-history-message">{{ event.summary }}</dd></template>
+        <template v-if="typeof event.details.raw_sha256 === 'string'">
+          <dt>原始载荷 SHA-256</dt><dd><code>{{ event.details.raw_sha256 }}</code></dd>
+        </template>
+      </dl>
+    </div>
     <p v-else-if="selected" role="status">没有可显示的已登记 V2 证据。</p>
   </section>
 </template>

@@ -83,6 +83,12 @@ def adopt_quick_ping_batch(
     origins: tuple[QuickPingOriginPin, ...],
 ) -> GenerationSeal:
     """Raw only. Independently enroll every untimed record for one target and one source generation."""
+    report, items = _validated_batch(staged, site_alias, site_uuid, archive_pin, origins, "fping_combined_output")
+    sink = FileReceiptSink(staged.parent.parent / "v2-capture", archive_pin.stream)
+    return restore_batch(sink, items, report.seal)
+
+
+def _validated_batch(staged, site_alias, site_uuid, archive_pin, origins, selector):
     if (type(archive_pin) is not SealedTransferPin or type(origins) is not tuple
             or not 2 <= len(origins) <= MAX_RECEIVER_RECORDS or site_uuid != archive_pin.stream.site_id
             or any(type(o) is not QuickPingOriginPin for o in origins)):
@@ -95,6 +101,5 @@ def adopt_quick_ping_batch(
     report, items = read_sealed_batch(staged, expected=archive_pin, count=len(origins),
                                       byte_limit=sum(o.raw.byte_length for o in origins))
     for item, origin in zip(items, origins, strict=True):
-        _check_record(item, origin, "fping_combined_output")
-    sink = FileReceiptSink(staged.parent.parent / "v2-capture", archive_pin.stream)
-    return restore_batch(sink, items, report.seal)
+        _check_record(item, origin, selector)
+    return report, items

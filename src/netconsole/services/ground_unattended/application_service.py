@@ -150,7 +150,7 @@ from netconsole.services.ground_unattended.quick_ping import (
     QuickPingTarget,
 )
 from netconsole.services.ground_unattended.history_query import GroundHistoryQueryError, GroundHistoryQueryService
-from netconsole.services.ground_unattended.history_v2_quick_ping import QuickPingHistoryReader, query_pinned_quick_ping
+from netconsole.services.ground_unattended.history_v2_quick_ping import QuickPingBatchReader, QuickPingHistoryReader, query_pinned_quick_ping
 from netconsole.services.ground_unattended.history_v2_syslog import query_pinned_syslog
 from netconsole.services.v2_syslog_history_replay import PublishedSyslogEvent
 from netconsole.services.ground_unattended.syslog_runtime import (
@@ -1692,6 +1692,10 @@ class GroundUnattendedApplicationService:
             ),
             v2_syslog_history_available=True if self._v2_history_available(self.v2_mode_ports.syslog_history) else None,
             v2_quick_ping_history_available=True if self._v2_history_available(self.v2_mode_ports.quick_ping_history) else None,
+            v2_quick_ping_history_batch=True if (
+                type(self.v2_mode_ports.quick_ping_history) is QuickPingBatchReader
+                and self._v2_history_available(self.v2_mode_ports.quick_ping_history)
+            ) else None,
         )
 
     def execution_resources(self, site_id: str) -> GroundModeResourceDTO:

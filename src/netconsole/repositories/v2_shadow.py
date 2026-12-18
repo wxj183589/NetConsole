@@ -545,7 +545,7 @@ class Shadow:
                 return None
             return locator[0], json.loads(locator[1])
 
-    def fact(
+    def _fact_row(
         self,
         key: ObservationKey,
         kind: FactKind,
@@ -576,13 +576,54 @@ class Shadow:
         )
         if len(data.encode()) > 16384:
             raise ValueError("payload too large")
+        return (*_key(key), kind.value, subject, parser, data)
+
+    def fact(self, key: ObservationKey, kind: FactKind, subject: str, parser: str, payload: dict):
+        row = self._fact_row(key, kind, subject, parser, payload)
         with self._db(Domain.HISTORY, write=True) as db:
-            return _insert(
-                db,
-                "fact",
-                (_IDS + ",kind,subject,parser").split(","),
-                (*_key(key), kind.value, subject, parser, data),
-            )
+            return _insert(db, "fact", (_IDS + ",kind,subject,parser").split(","), row)
+
+    def prepare_quick_ping_batch_history(self) -> None:
+        """Validate the isolated History schema and let SQLite recover its own hot journal."""
+        with self._db(Domain.HISTORY, write=True):
+            pass
+
+    def publish_quick_ping_batch(self, values, parser: str) -> int:
+        """Atomically publish one complete same-stream set in the isolated History DB."""
+        if type(values) is not tuple or not 2 <= len(values) <= 32:
+            raise ValueError("finite Quick Ping History batch required")
+        catalog = [self._observation_row(env) for env, _ in values]
+        first = values[0][0]
+        facts = []
+        for index, (env, payload) in enumerate(values):
+            if (env.key.stream != first.key.stream or env.key.sequence != first.key.sequence + index
+                    or env.role != first.role or env.capture_format.value != "process_output_bytes"
+                    or env.source_profile != "ground.quick_ping.timed_native_output.v1"):
+                raise ValueError("one ordered timed Quick Ping stream required")
+            facts.append(self._fact_row(env.key, FactKind.QUICK_PING_SAMPLE, env.key.stream.source_id, parser, payload))
+        with self._db(Domain.HISTORY, write=True) as db:
+            added, observed = 0, 0
+            for obs, fact in zip(catalog, facts, strict=True):
+                observed += _insert(db, "observation", _IDS.split(","), obs) is ReplayDisposition.NEW
+                added += _insert(db, "fact", (_IDS + ",kind,subject,parser").split(","), fact) is ReplayDisposition.NEW
+            if observed != added or added not in (0, len(facts)):
+                raise ValueError("cannot adopt a partially published batch")
+        return added
+
+    def quick_ping_batch_snapshot(self, keys, parser: str):
+        """Read exact Catalog locators and facts in one snapshot, without repair."""
+        _token(parser)
+        if (type(keys) is not tuple or not 2 <= len(keys) <= 32
+                or any(type(k) is not ObservationKey or k.stream.site_id != self.site for k in keys)):
+            raise ValueError("finite scoped Quick Ping keys required")
+        with self._db(Domain.HISTORY) as db:
+            return tuple(db.execute(
+                "SELECT o.digest,o.length,o.format,o.profile,o.role,o.metadata,f.payload "
+                "FROM observation o JOIN fact f USING(source,session,generation,seq) "
+                "WHERE o.source=? AND o.session=? AND o.generation=? AND o.seq=? "
+                "AND f.kind=? AND f.subject=? AND f.parser=?",
+                (*_key(k), FactKind.QUICK_PING_SAMPLE.value, k.stream.source_id, parser),
+            ).fetchone() for k in keys)
 
     def find_fact(self, key: ObservationKey, kind: FactKind, subject: str, parser: str):
         if (

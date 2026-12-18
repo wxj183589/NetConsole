@@ -19,6 +19,7 @@ from netconsole.core.v2_collection_engine import (
     CollectionMode,
     CollectionProgress,
     DurableReceipt,
+    Limits,
     ObservationKey,
     Received,
     SegmentState,
@@ -60,7 +61,8 @@ class ReplayPorts:
     stream: StreamKey
     load: Callable[[], Iterable[VerifiedReplay]]
     parse: Callable[[Received], object]
-    project: Callable[[ObservationKey, object], None]
+    project: Callable[[ObservationKey, object], None] | None
+    project_batch: Callable[[tuple[tuple[ObservationKey, object], ...]], int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +174,15 @@ class GroundV2Wiring:
         ports, read = quick_ping_history_ports(site_alias=site_alias, shadow=shadow, staged=staged, archive_pin=archive_pin,
                                          origin=origin, witness=witness, expected_witness_sha256=expected_witness_sha256)
         return cls(site_alias, shadow.site, CollectionEngine(), replay=lambda: ports, quick_ping_history=read)
+
+    @classmethod
+    def for_received_quick_ping_batch(cls, *, site_alias, shadow, staged, archive_pin, handoffs):
+        """Trusted isolated startup, not a client-supplied import capability."""
+        from netconsole.application.rail_transit.v2_quick_ping_batch_history import quick_ping_batch_history_ports
+
+        ports, read = quick_ping_batch_history_ports(site_alias, shadow, staged, archive_pin, handoffs)
+        return cls(site_alias, shadow.site, CollectionEngine(Limits(max_steps=len(handoffs))),
+                   replay=lambda: ports, quick_ping_history=read)
 
     def ports(self, site_name: str) -> GroundV2ModePorts | None:
         if site_name != self.legacy_site:
@@ -397,7 +408,7 @@ class GroundV2Wiring:
         self._require_scope(site, opts.stream)
         return self.engine.execute(
             CollectionMode.OFFLINE_REPLAY, stream=opts.stream, stop=stop, timeout_s=5,
-            replay=opts.load(), parse=opts.parse, project=opts.project,
+            replay=opts.load(), parse=opts.parse, project=opts.project, project_batch=opts.project_batch,
             pressure=self._pressure if self.resource_probe is not None else None, observe=observe,
         )
 

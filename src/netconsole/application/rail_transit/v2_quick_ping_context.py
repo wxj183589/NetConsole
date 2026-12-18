@@ -172,10 +172,7 @@ def replay_timed_quick_ping(
 
 
 def _adopt_timed_output(staged, site_alias, site_uuid, archive_pin, origin, witness, expected_witness_sha256):
-    if (type(witness) is not bytes or not 0 < len(witness) <= _LIMIT
-            or sha256(witness).hexdigest() != expected_witness_sha256):
-        raise ValueError("trusted original Quick Ping witness required")
-    stamp, timeout = _inputs(witness, origin)
+    stamp, timeout = _trusted_inputs(witness, origin, expected_witness_sha256)
     report, item = _validated_output(staged, site_alias, site_uuid, archive_pin, origin, _SELECTOR)
     sink = FileReceiptSink(staged.parent.parent / "v2-capture", archive_pin.stream)
     restore_single(sink, item, report.seal)
@@ -183,3 +180,10 @@ def _adopt_timed_output(staged, site_alias, site_uuid, archive_pin, origin, witn
     if readback.received != item or readback.receipt.raw != origin.raw:
         raise ValueError("receiver readback differs from the admitted original")
     return sink, readback, stamp, timeout
+
+
+def _trusted_inputs(witness, origin, expected_witness_sha256):
+    if (type(witness) is not bytes or not 0 < len(witness) <= _LIMIT
+            or sha256(witness).hexdigest() != expected_witness_sha256):
+        raise ValueError("trusted original Quick Ping witness required")
+    return _inputs(witness, origin)

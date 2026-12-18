@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from netconsole.application.rail_transit.v2_ground_wiring import ReplayPorts
-from netconsole.application.rail_transit.v2_quick_ping_context import _adopt_timed_output, _sample
+from netconsole.application.rail_transit.v2_quick_ping_context import _SELECTOR, _adopt_timed_output, _sample
 from netconsole.application.rail_transit.v2_quick_ping_transfer import QuickPingOriginPin
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationEnvelope, TargetRole
 from netconsole.repositories.v2_shadow import FactKind, Shadow
@@ -39,21 +39,7 @@ def quick_ping_history_ports(*, site_alias, shadow, staged, archive_pin, origin,
             raise ValueError("Quick Ping belongs to another receiver run")
 
     def parse(item):
-        if (item.key != key or item.capture.role != env.role or item.capture.format != env.capture_format
-                or item.selector != "fping_combined_output_timed_v1" or item.attempt != 1
-                or item.host_received_ns != origin.host_received_ns):
-            raise ValueError("Quick Ping receipt no longer matches capture evidence")
-        sample = _sample(item.capture.payload, origin.scope.target_ip, stamp, timeout)
-        if sample is None:
-            raise ValueError("unsupported process output; not a Ping sample")
-        # Do not duplicate raw JSON nor infer device status, source clock, or device identity.
-        return dict(
-            host_read_time=sample.ts, target=sample.target, fping_sequence=sample.seq,
-            ok=sample.ok, rtt_ms=sample.rtt_ms, timeout_ms=sample.timeout_ms, size=sample.size,
-            error=sample.error, backend=sample.backend, raw_type=sample.raw_type,
-            mr_id=origin.scope.mr_id, address_role=env.role.value, device_time=None,
-            raw_sha256=origin.raw.sha256, capture_witness_sha256=expected_witness_sha256,
-        )
+        return sample_fact(item, origin, env, stamp, timeout)
 
     def load():
         try:
@@ -97,3 +83,21 @@ def quick_ping_history_ports(*, site_alias, shadow, staged, archive_pin, origin,
         return PublishedQuickPing(key, origin.scope, origin.host_received_ns, fact)
 
     return ReplayPorts(key.stream, load, parse, project), read_published
+
+
+def sample_fact(item, origin, env, stamp, timeout):
+    if (item.key != env.key or item.capture.role != env.role or item.capture.format != env.capture_format
+            or item.selector != _SELECTOR or item.attempt != 1
+            or item.host_received_ns != origin.host_received_ns):
+        raise ValueError("Quick Ping receipt no longer matches capture evidence")
+    sample = _sample(item.capture.payload, origin.scope.target_ip, stamp, timeout)
+    if sample is None:
+        raise ValueError("unsupported process output; not a Ping sample")
+    # Do not duplicate raw JSON nor infer device status, source clock, or device identity.
+    return dict(
+        host_read_time=sample.ts, target=sample.target, fping_sequence=sample.seq,
+        ok=sample.ok, rtt_ms=sample.rtt_ms, timeout_ms=sample.timeout_ms, size=sample.size,
+        error=sample.error, backend=sample.backend, raw_type=sample.raw_type,
+        mr_id=origin.scope.mr_id, address_role=env.role.value, device_time=None,
+        raw_sha256=origin.raw.sha256, capture_witness_sha256=env.metadata_sha256,
+    )

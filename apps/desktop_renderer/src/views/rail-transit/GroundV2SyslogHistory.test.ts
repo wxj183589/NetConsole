@@ -120,6 +120,43 @@ describe('existing Ground archive replay route: optional V2 Syslog proof', () =>
     },
   )
 
+  it.each([false, true])('displays only an intact scoped batch (mixed role: %s)', async (mixed) => {
+    const first = {
+      ...evidence.items[0], record_id: 'obs-1', data_type: 'quick_ping', event_type: 'QUICK_PING_SAMPLE',
+      mr_role: 'PRIMARY', mr_id: 'MR-X', status: 'REPLY', details: {
+        source_mode: 'v2_pinned_quick_ping', capture_format: 'process_output_bytes', target: '192.0.2.4',
+        site_alias: 'site-a', device_state: 'UNKNOWN', device_time: null, address_role: 'PRIMARY',
+        ok: true, rtt_ms: 0, site_uuid: 'site-uuid', source_id: 'source-test', session_id: 'session-test',
+        generation_id: 'generation-test', sequence: 1,
+      },
+    }
+    const second = {
+      ...first, record_id: 'obs-2', status: 'TIMEOUT', mr_role: mixed ? 'BACKUP' : 'PRIMARY',
+      details: { ...first.details, address_role: mixed ? 'BACKUP' : 'PRIMARY', ok: false, rtt_ms: null, sequence: 2 },
+    }
+    mocks.request.mockResolvedValueOnce({
+      site_id: 'site-a', modes: [], v2_quick_ping_history_available: true, v2_quick_ping_history_batch: true,
+    }).mockResolvedValueOnce({ ...evidence, items: [first, second], total: 2, sources: { quick_ping: 'AVAILABLE' } })
+    const { wrapper } = setup()
+    await flushPromises()
+    await wrapper.get('[data-test="select-v2-ping"]').trigger('click')
+    await flushPromises()
+    const [[url]] = historyRequests()
+    const query = new URL(String(url), 'http://localhost').searchParams
+    expect(query.get('page_size')).toBe('32')
+    expect(query.get('sort_order')).toBe('asc')
+    const displayed = wrapper.findAll('[data-test="pinned-v2-ping-sample"]')
+    if (mixed) {
+      expect(displayed).toHaveLength(0)
+      expect(wrapper.get('[role="alert"]').text()).toContain('未改用旧历史')
+    } else {
+      expect(displayed).toHaveLength(2)
+      expect(displayed[0].text()).toContain('0 ms')
+      expect(displayed[1].text()).toContain('超时（RTT 未知）')
+    }
+    wrapper.unmount()
+  })
+
   it('does not show a Ping sample for a different authority site or fall back to legacy history', async () => {
     const row = {
       ...evidence.items[0], data_type: 'quick_ping', event_type: 'QUICK_PING_SAMPLE', mr_role: 'PRIMARY',

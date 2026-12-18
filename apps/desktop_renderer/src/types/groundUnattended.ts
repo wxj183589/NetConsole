@@ -543,6 +543,7 @@ export interface GroundExecutionModes {
   can_resources?: boolean
   isolated_standard_available?: boolean
   v2_quick_ping_history_available?: boolean
+  v2_quick_ping_history_batch?: boolean
   v2_syslog_history_available?: boolean
   modes: { mode: GroundExecutionMode; available: boolean; reason: string; can_status?: boolean; can_stop?: boolean; can_read_terminal?: boolean }[]
 }

@@ -138,9 +138,10 @@ export function getGroundPinnedSyslogHistory(siteId: string, options: RequestIni
   }
   return listGroundHistory(query, options)
 }
-export function getGroundPinnedQuickPingHistory(siteId: string, options: RequestInit = {}): Promise<GroundHistoryPage> {
+export function getGroundPinnedQuickPingHistory(siteId: string, options: RequestInit = {}, batch = false): Promise<GroundHistoryPage> {
   return listGroundHistory({
-    projection: 'v2_quick_ping', data_type: 'quick_ping', expected_site_id: siteId, page: 1, page_size: 1,
+    projection: 'v2_quick_ping', data_type: 'quick_ping', expected_site_id: siteId, page: 1, page_size: batch ? 32 : 1,
+    ...(batch ? { sort_order: 'asc' } : {}),
   }, { ...options, cache: 'no-store' })
 }
 export const stopGroundQuickPing = (runId: string): Promise<GroundQuickPingRun> => apiRequest(`${root}/quick-ping/${encodeURIComponent(runId)}/stop`, { method: 'POST' })

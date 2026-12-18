@@ -1253,6 +1253,7 @@ class GroundExecutionModesDTO(ApiModel):
     can_resources: bool = False
     isolated_standard_available: bool | None = None
     v2_quick_ping_history_available: bool | None = None
+    v2_quick_ping_history_batch: bool | None = None
     v2_syslog_history_available: bool | None = None
 
 

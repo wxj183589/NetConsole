@@ -220,6 +220,7 @@ class CollectionEngine:
         replay: Iterable[VerifiedReplay] | None = None,
         parse: Callable[[Received], object] | None = None,
         project: Callable[[ObservationKey, object], None] | None = None,
+        project_batch: Callable[[tuple[tuple[ObservationKey, object], ...]], int] | None = None,
         dispatch: Callable[[Received, DurableReceipt], DispatchAdmission] | None = None,
         pressure: Callable[[], Pressure] | None = None,
         observe: Callable[[CollectionProgress], None] | None = None,
@@ -250,23 +251,28 @@ class CollectionEngine:
                 raise ValueError("offline replay cannot invoke live acquisition or raw writes")
         elif not selectors or not callable(acquire) or not callable(persist) or replay is not None:
             raise ValueError("capture modes require an adapter and a durable sink")
+        if project_batch is not None and (
+            mode is not CollectionMode.OFFLINE_REPLAY or not callable(project_batch)
+            or project is not None or dispatch is not None or self.limits.max_steps > 32
+        ):
+            raise ValueError("atomic projection requires an explicitly bounded offline batch")
         if mode is CollectionMode.COLLECT_ONLY:
             if parse is not None or project is not None or dispatch is not None:
                 raise ValueError("collect-only cannot invoke business parsing or projection")
         elif dispatch is not None:
             if not callable(dispatch) or parse is not None or project is not None:
                 raise ValueError("select either async dispatch or synchronous parse/project")
-        elif not callable(parse) or not callable(project):
+        elif not callable(parse) or (not callable(project) and project_batch is None):
             raise ValueError("analysis modes require parser and idempotent projection")
         if not self._slots.acquire(blocking=False):
             return CollectionProgress(last_issue=CollectionIssue.BUSY)
         try:
             return self._run(mode, stream, stop, monotonic() + timeout_s, selectors,
-                             first_sequence, acquire, persist, replay, parse, project, dispatch, pressure, observe)
+                             first_sequence, acquire, persist, replay, parse, project, project_batch, dispatch, pressure, observe)
         finally:
             self._slots.release()
 
-    def _run(self, mode, stream, stop, deadline, selectors, first, acquire, persist, replay, parse, project,
+    def _run(self, mode, stream, stop, deadline, selectors, first, acquire, persist, replay, parse, project, project_batch,
              dispatch, pressure, observe):
         received = persisted = parsed = projected = failed = duplicates = 0
         dispatched = deferred = 0
@@ -291,6 +297,7 @@ class CollectionEngine:
                 return CollectionIssue.DEADLINE
             return None
 
+        batch = []
         iterator = iter(replay if replay is not None else selectors)
         previous = 0
         exhausted = object()
@@ -401,6 +408,9 @@ class CollectionEngine:
             if boundary := halted():
                 issue = boundary
                 break
+            if project_batch is not None:
+                batch.append((response.key, result))
+                continue
             try:
                 project(response.key, result)
             except Exception:
@@ -409,6 +419,19 @@ class CollectionEngine:
             else:
                 projected += 1
                 report()
+        if project_batch is not None and batch and issue is None and not failed:
+            issue = halted() or check_pressure(pressure, analysis=True)
+            if issue is None:
+                try:
+                    added = project_batch(tuple(batch))
+                    if type(added) is not int or not 0 <= added <= len(batch):
+                        raise ValueError("invalid committed batch count")
+                except Exception:
+                    failed += 1
+                    issue = CollectionIssue.PROJECT_FAILED
+                else:
+                    projected = added
+            report()
         return progress()
 
     @staticmethod
