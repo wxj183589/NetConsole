@@ -1,0 +1,70 @@
+{
+  "catalog": {
+    "P50_ms": 2.895,
+    "P95_ms": 4.479,
+    "P99_ms": 6.707,
+    "process_cpu_ms": 352.44,
+    "req_per_s": 322.0,
+    "response_bytes": 413,
+    "samples": 120,
+    "sha256": "e9d562224da9ff7eae73ceff1c191112bc9bec0b20652d92037847e033770177"
+  },
+  "domains": {
+    "P50_ms": 4.727,
+    "P95_ms": 6.168,
+    "P99_ms": 7.092,
+    "process_cpu_ms": 572.64,
+    "req_per_s": 206.4,
+    "response_bytes": 137,
+    "samples": 120,
+    "sha256": "bdd34e20e1eb61d02cd7c29927e86f6544dc5ba0dd288fbf7b7fd5f3c20df076"
+  },
+  "dynamic": {
+    "P50_ms": 3.435,
+    "P95_ms": 4.385,
+    "P99_ms": 7.016,
+    "process_cpu_ms": 415.24,
+    "req_per_s": 283.5,
+    "response_bytes": 353,
+    "samples": 120,
+    "sha256": "589520bf43585e6db6ae3af6af54a25bbebb109ea149a4b4c9062c41b37fd02b"
+  },
+  "env": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "factory_lifespan_ms": 2024.879,
+  "fastapi": "0.139.2",
+  "git": "75a954d424ae2156fee7f05b5e2574d7af5053da",
+  "peak_rss_kib": 286548,
+  "python": "3.13.5",
+  "scope": "single warm synthetic ASGI TestClient; not TCP/Windows/field/disk cold. Startup excludes Python imports; RSS includes Python imports/fixture.",
+  "shadow_file_bytes": 61440,
+  "static": {
+    "P50_ms": 2.829,
+    "P95_ms": 3.39,
+    "P99_ms": 4.32,
+    "process_cpu_ms": 337.69,
+    "req_per_s": 350.5,
+    "response_bytes": 237,
+    "samples": 120,
+    "sha256": "33c9874b0f01ae78b823ddc6b5efd992706f64c398f03d755007b998218156e9"
+  },
+  "tasks": {
+    "P50_ms": 2.901,
+    "P95_ms": 4.103,
+    "P99_ms": 5.345,
+    "process_cpu_ms": 354.45,
+    "req_per_s": 331.7,
+    "response_bytes": 339,
+    "samples": 120,
+    "sha256": "9fab04565215388a18b08d38785a11e3b2e733d2f15d2f3c2bc10971f7cb68e8"
+  },
+  "methodology": {
+    "concurrency": 1,
+    "warmups_per_endpoint": 1,
+    "samples_per_endpoint": 120,
+    "synthetic": true,
+    "input_catalog_observations": 1,
+    "fixture_raw_length": 12,
+    "percentiles": "nearest rank",
+    "statements": "Every timed response compared byte-for-byte to a validated warmup. SHA-256 of body recorded per route. Timing is not a Rust comparison."
+  }
+}

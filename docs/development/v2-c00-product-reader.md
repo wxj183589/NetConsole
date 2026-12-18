@@ -27,3 +27,7 @@
 - `/bindings/{authority}/{incarnation}/{domain}/{local_id}`：Static 返回相应设备稳定 UUID；不可用一个局部整数跨电脑推断身份。
 - `/streams/{source}/{session}/{generation}/batches/{first}/{last}/receipts`：Tasks 在同一只读事务中返回精确批次范围已有的各阶段回执摘要；不推算缺少的阶段。
 - `/streams/{source}/{session}/{generation}/current/{kind}/{subject}/{parser}`：Dynamic 返回指定流、类型、对象、解析器的最新投影、实际观测序号；对应的 History/Catalog 观测必须可见。保留 NULL 与 0 的区别。不推断跨流时间顺序，不为缺失数据补状态。
+
+## 性能基线复现
+
+Linux 云端，项目依赖及 PYTHONPATH 指向本 checkout；显式设置 `NETCONSOLE_RUNTIME_MODE=test`、`NETCONSOLE_ALLOW_PRODUCTION_WRITE=0`，执行 `python scripts/dev/benchmark_v2_product_repository.py`。脚本只在 canonical 测试目录新建/回收自己的合成夹具，输出结构化计时与校验值。600 个 ASGI 请求不等于经过网络、设备、Electron 或全量历史数据。见 [基线 JSON](../testing/v2-c00-cloud-product-baseline.json)。
