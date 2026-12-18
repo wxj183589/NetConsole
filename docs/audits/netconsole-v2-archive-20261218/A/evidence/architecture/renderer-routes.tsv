@@ -1,0 +1,52 @@
+path	name	feature_guard	view_or_redirect	status	source
+/	dashboard		apps/desktop_renderer/src/views/DashboardView.vue	view	apps/desktop_renderer/src/router/routes.ts:10
+network/devices	device-management	module.devices	apps/desktop_renderer/src/views/devices/DeviceManagementView.vue	view	apps/desktop_renderer/src/router/routes.ts:11
+devices/archive	device-archives	module.devices	apps/desktop_renderer/src/views/devices/DeviceArchiveListView.vue	view	apps/desktop_renderer/src/router/routes.ts:12
+console	device-console	module.console	apps/desktop_renderer/src/views/console/ConsoleWorkspaceView.vue	view	apps/desktop_renderer/src/router/routes.ts:13
+devices/:deviceId	device-detail	module.devices	apps/desktop_renderer/src/views/devices/DeviceDetailView.vue	hidden view	apps/desktop_renderer/src/router/routes.ts:14
+ac-management	ac-controllers	module.ac	apps/desktop_renderer/src/views/ac-management/WirelessWorkbenchView.vue	view	apps/desktop_renderer/src/router/routes.ts:15
+ac-management/fit-aps	ac-fit-aps		(to) => ({ name: 'ac-controllers', query: to.query, hash: to.hash })	hidden redirect	apps/desktop_renderer/src/router/routes.ts:16
+ac-management/optical	ac-optical		{ name: 'ac-controllers' }	hidden redirect	apps/desktop_renderer/src/router/routes.ts:17
+ac-management/extensions	ac-extensions	capability.ac.extensions	apps/desktop_renderer/src/views/ac-management/AcWebParityView.vue	view	apps/desktop_renderer/src/router/routes.ts:18
+ac-management/mesh-links	ac-mesh-links		(to) => ({ name: 'ground-unattended', query: to.query })	hidden redirect	apps/desktop_renderer/src/router/routes.ts:19
+ac/mesh-link-monitor	ac-mesh-link-monitor-legacy		(to) => ({ name: 'ground-unattended', query: to.query })	hidden redirect	apps/desktop_renderer/src/router/routes.ts:20
+rail-transit/infrastructure	rail-transit-infrastructure	module.rail_infrastructure	apps/desktop_renderer/src/views/rail-transit/RailTransitInfrastructureView.vue	view	apps/desktop_renderer/src/router/routes.ts:21
+rail-transit/base-data	rail-transit-base-data	module.rail_base_data	apps/desktop_renderer/src/views/rail-transit/RailTransitBaseDataView.vue	view	apps/desktop_renderer/src/router/routes.ts:22
+rail-transit/ap-design	rail-transit-ap-design	module.rail_ap_design	apps/desktop_renderer/src/views/rail-transit/RailApDesignView.vue	view	apps/desktop_renderer/src/router/routes.ts:23
+rail-transit/train-online	rail-train-online		(to) => ({ name: 'ground-unattended', query: to.query, hash: to.hash })	hidden redirect	apps/desktop_renderer/src/router/routes.ts:24
+rail-transit/ground-unattended	ground-unattended	module.ground_unattended	apps/desktop_renderer/src/views/rail-transit/GroundUnattendedView.vue	view	apps/desktop_renderer/src/router/routes.ts:25
+rail-transit/ground-unattended-replay	ground-unattended-replay	module.ground_unattended	apps/desktop_renderer/src/views/rail-transit/GroundUnattendedReplayView.vue	view	apps/desktop_renderer/src/router/routes.ts:26
+rail-transit/syslog	rail-syslog-legacy		(to) => ({ name: 'ground-unattended', query: { ...to.query, tab: 'syslog' }, hash: to.hash })	hidden redirect	apps/desktop_renderer/src/router/routes.ts:27
+rail-transit/car-network-diagnostic	rail-car-network-diagnostic		(to) => ({ name: 'ground-unattended', query: to.query, hash: to.hash })	hidden redirect	apps/desktop_renderer/src/router/routes.ts:28
+rail-transit/trackside-ap-business	rail-trackside-ap-business	module.trackside_ap	apps/desktop_renderer/src/views/rail-transit/TracksideApBusinessView.vue	view	apps/desktop_renderer/src/router/routes.ts:29
+rail-transit/trackside-ap-plan	rail-trackside-ap-plan		{ name: 'rail-transit-base-data', query: { tab: 'trackside-ap-planning' } }	hidden redirect	apps/desktop_renderer/src/router/routes.ts:30
+rail-transit/mesh-analysis	mesh-analysis	module.mesh_analysis	apps/desktop_renderer/src/views/rail-transit/MeshAnalysisView.vue	view	apps/desktop_renderer/src/router/routes.ts:31
+rail-transit/online-mr	online-mr-realtime	module.online_mr	apps/desktop_renderer/src/views/rail-transit/OnlineMrRealtimeView.vue	view	apps/desktop_renderer/src/router/routes.ts:32
+rail-transit/online-mr-analysis	online-mr-analysis	module.online_mr_analysis	apps/desktop_renderer/src/views/rail-transit/OnlineMrAnalysisView.vue	view	apps/desktop_renderer/src/router/routes.ts:33
+rail-transit/history-v2	rail-history-v2		apps/desktop_renderer/src/views/rail-transit/RailHistoryV2View.vue	view	apps/desktop_renderer/src/router/routes.ts:34
+config-center	config-collection	module.config_collection	apps/desktop_renderer/src/views/config-collection/ConfigCollectionView.vue	view	apps/desktop_renderer/src/router/routes.ts:35
+device-files	device-file-downloads		(to) => ({ name: 'device-file-manager', query: { ...to.query, view: typeof to.query.view === 'string' ? to.query.view : (typeof to.query.device_uuid === 'string' && to.query.device_uuid ? 'sftp' : 'downloads') }, hash: to.hash })	hidden redirect	apps/desktop_renderer/src/router/routes.ts:36
+device-files/diagnostics	device-diagnostic-downloads	capability.devices.collect	apps/desktop_renderer/src/views/file-management/DeviceDiagnosticDownloadView.vue	view	apps/desktop_renderer/src/router/routes.ts:37
+file-manager	device-file-manager	module.file_management	apps/desktop_renderer/src/views/file-management/DeviceFileTransferView.vue	view	apps/desktop_renderer/src/router/routes.ts:38
+file-management			(to) => ({ name: 'device-file-manager', query: { ...to.query, view: typeof to.query.view === 'string' ? to.query.view : 'downloads' }, hash: to.hash })	hidden redirect	apps/desktop_renderer/src/router/routes.ts:39
+tools/traffic	tools-traffic	network_tools.traffic	apps/desktop_renderer/src/views/network-tools/TrafficTestView.vue	view	apps/desktop_renderer/src/router/routes.ts:40
+tools/connectivity	tools-connectivity	capability.network_tools.toolbox	apps/desktop_renderer/src/views/network-tools/NetworkToolsView.vue	view	apps/desktop_renderer/src/router/routes.ts:41
+tools/wireless-scan	tools-wireless-scan	capability.network_tools.wireless_scan	apps/desktop_renderer/src/views/network-tools/WirelessScanView.vue	view	apps/desktop_renderer/src/router/routes.ts:42
+tools/network-components	tools-network-components	capability.network_tools.components	apps/desktop_renderer/src/views/tools/NetworkComponentsView.vue	view	apps/desktop_renderer/src/router/routes.ts:43
+tools/network-services	tools-network-services	capability.network_tools.local_services	apps/desktop_renderer/src/views/network-tools/LocalNetworkServicesView.vue	view	apps/desktop_renderer/src/router/routes.ts:44
+network-tools/traffic	network-tools-traffic-legacy		(to) => ({ name: 'tools-traffic', query: to.query, hash: to.hash })	hidden redirect	apps/desktop_renderer/src/router/routes.ts:45
+network-tools/toolbox	network-tools-toolbox-legacy		(to) => ({ name: 'tools-connectivity', query: to.query, hash: to.hash })	hidden redirect	apps/desktop_renderer/src/router/routes.ts:46
+network-tools/wireless-scan	network-tools-wireless-scan-legacy		(to) => ({ name: 'tools-wireless-scan', query: to.query, hash: to.hash })	hidden redirect	apps/desktop_renderer/src/router/routes.ts:47
+network-tools/overview			{ name: 'tools-connectivity' }	hidden redirect	apps/desktop_renderer/src/router/routes.ts:48
+tools	tool-collection	module.tools	apps/desktop_renderer/src/views/tools/ToolCollectionView.vue	view	apps/desktop_renderer/src/router/routes.ts:49
+tasks	tasks	module.task_center	apps/desktop_renderer/src/views/job-center/JobCenterView.vue	view	apps/desktop_renderer/src/router/routes.ts:55
+storage-management	site-storage	module.system_settings	apps/desktop_renderer/src/views/settings/SiteStorageView.vue	view	apps/desktop_renderer/src/router/routes.ts:56
+runtime-self-check	runtime-self-check	module.system_settings	apps/desktop_renderer/src/views/settings/RuntimeSelfCheckView.vue	view	apps/desktop_renderer/src/router/routes.ts:57
+settings	system-settings	module.system_settings	apps/desktop_renderer/src/views/settings/SystemSettingsView.vue	view	apps/desktop_renderer/src/router/routes.ts:58
+feature-flags	retired-feature-delivery		apps/desktop_renderer/src/views/settings/RetiredFeatureDeliveryView.vue	hidden view	apps/desktop_renderer/src/router/routes.ts:59
+command-reference	command-reference		(to) => ({ name: 'logs', query: { ...to.query, tab: 'command-reference' }, hash: to.hash })	hidden redirect	apps/desktop_renderer/src/router/routes.ts:60
+logs	logs	module.logs	apps/desktop_renderer/src/views/system/SystemMaintenanceView.vue	view	apps/desktop_renderer/src/router/routes.ts:61
+tasks/diagnostic	tasks-diagnostic	module.task_center	apps/desktop_renderer/src/views/job-center/JobCenterView.vue	generated task view	apps/desktop_renderer/src/navigation/deviceTaskEntries.ts:4
+tasks/backup	tasks-backup	module.task_center	apps/desktop_renderer/src/views/job-center/JobCenterView.vue	generated task view	apps/desktop_renderer/src/navigation/deviceTaskEntries.ts:5
+tasks/upgrade_lab	tasks-upgrade_lab	module.task_center	apps/desktop_renderer/src/views/job-center/JobCenterView.vue	generated task view	apps/desktop_renderer/src/navigation/deviceTaskEntries.ts:6
+tasks/config_generate	tasks-config_generate	module.task_center	apps/desktop_renderer/src/views/job-center/JobCenterView.vue	generated task view	apps/desktop_renderer/src/navigation/deviceTaskEntries.ts:7

@@ -1,0 +1,151 @@
+feature_id	title_or_i18n_key	parent	type	status	default_visible	default_enabled	client_package	internal	delivery_requires	source
+module.devices	nav.devices		module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:46
+module.console	设备控制台		module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:47
+module.ac	nav.ac		module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:48
+module.rail_transit	nav.rail_transit		module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:49
+module.config_collection	nav.config_collection		module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:50
+module.file_management	nav.file_management		module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:51
+module.network_tools	nav.network_tools		module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:52
+module.tools	nav.tools		module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:53
+module.command_reference	nav.command_reference		module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:54
+module.logs	nav.logs		module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:55
+module.system_settings	nav.system_settings		module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:56
+internal.feature_switch	internal.feature_switch		page	ENABLED	True	True	False	True		src/netconsole/core/feature_registry.py:57
+internal.task_center	任务中心能力		capability	ENABLED	False	True	True	False		src/netconsole/core/feature_registry.py:65
+internal.rail_base_data	轨道交通基础数据能力		capability	ENABLED	False	True	True	False		src/netconsole/core/feature_registry.py:72
+internal.rail_task_control	轨道交通任务执行能力		capability	ENABLED	False	True	True	False		src/netconsole/core/feature_registry.py:79
+internal.train_online_data	列车在线数据能力		capability	ENABLED	False	True	True	False		src/netconsole/core/feature_registry.py:86
+internal.online_mr_analysis	Online MR 分析能力		capability	ENABLED	False	True	True	False		src/netconsole/core/feature_registry.py:93
+internal.desktop_bridge	Electron Desktop Bridge 能力		capability	ENABLED	False	True	True	False		src/netconsole/core/feature_registry.py:100
+module.task_center	任务中心		module	ENABLED	True	True	True	False	internal.task_center	src/netconsole/core/feature_registry.py:107
+capability.devices.connection_test	设备连接测试	module.devices	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:115
+capability.devices.form_connection_test	未保存设备连接测试	module.devices	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:116
+capability.devices.write	设备管理写操作	module.devices	action	ENABLED	True	True	True	False	module.devices	src/netconsole/core/feature_registry.py:122
+capability.devices.collect	设备采集与诊断	module.devices	action	ENABLED	True	True	True	False	module.devices,internal.task_center	src/netconsole/core/feature_registry.py:130
+capability.devices.import	设备导入	module.devices	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:138
+capability.devices.export	设备导出	module.devices	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:139
+capability.devices.desktop_actions	设备桌面联动	module.devices	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:140
+capability.config_collection.fetch	配置采集	module.config_collection	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:141
+capability.config_collection.diff	配置比较	module.config_collection	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:142
+capability.config_collection.download	配置文件下载	module.config_collection	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:143
+capability.config_collection.delete	配置历史删除	module.config_collection	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:144
+capability.config_collection.save_force	设备保存配置	module.config_collection	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:145
+capability.config_collection.export	配置报告导出	module.config_collection	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:146
+capability.config_collection.open_directory	打开配置结果目录	module.config_collection	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:147
+capability.file_management.download	文件下载	module.file_management	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:148
+capability.file_management.local_write	本地下载目录写操作	module.file_management	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:149
+capability.file_management.remote	设备文件浏览与下载	module.file_management	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:150
+capability.file_management.desktop_actions	文件桌面联动	module.file_management	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:151
+capability.network_tools.toolbox	小工具与连通性检测	module.network_tools	page	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:152
+capability.network_tools.local_services	网络服务	module.network_tools	page	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:153
+capability.network_tools.wireless_scan	无线扫描	module.network_tools	page	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:154
+capability.network_tools.components	网络测试组件	module.network_tools	page	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:160
+capability.network_tools.tcp_port_test	TCP 端口测试	capability.network_tools.toolbox	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:166
+module.fit_ap	FIT-AP 资源	module.ac	module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:167
+capability.ac.online_overview	AP 在线概览	module.ac	page	DEVELOPMENT	False	False	False	False		src/netconsole/core/feature_registry.py:168
+capability.ac.optical	光衰	module.ac	page	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:178
+capability.ac.extensions	AP 扩展信息	module.ac	page	DEVELOPMENT	False	False	False	False		src/netconsole/core/feature_registry.py:179
+capability.ac.extensions.preview	AP 扩展导入预览	capability.ac.extensions	action	DEVELOPMENT	False	False	False	False		src/netconsole/core/feature_registry.py:189
+capability.ac.extensions.apply	AP 扩展导入确认	capability.ac.extensions	action	DEVELOPMENT	False	False	False	False		src/netconsole/core/feature_registry.py:190
+capability.ac.extensions.rollback	AP 扩展导入回滚	capability.ac.extensions	action	DEVELOPMENT	False	False	False	False		src/netconsole/core/feature_registry.py:191
+capability.ac.extensions.export	AP 扩展导出	capability.ac.extensions	action	DEVELOPMENT	False	False	False	False		src/netconsole/core/feature_registry.py:192
+capability.ac.refresh	AC/FIT-AP 设备更新	module.ac	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:193
+capability.ac.fit_ap.delete	批量删除 FIT-AP	module.fit_ap	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:194
+capability.ac.fit_ap.metadata_import	导入 FIT-AP 元数据	module.fit_ap	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:195
+capability.ac.fit_ap.metadata_write	保存 FIT-AP 元数据	module.fit_ap	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:196
+capability.ac.fit_ap.history	查看 FIT-AP 历史	module.fit_ap	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:197
+capability.ac.fit_ap.resource_export	导出 FIT-AP 资源	module.fit_ap	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:198
+capability.ac.external_terminal	打开 FIT-AP 外部终端（Electron）	module.fit_ap	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:199
+capability.ac.open_management	打开 AC 管理页面	module.ac	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:205
+capability.ac.dangerous_actions	AC 高风险动作真实闭环	module.ac	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:206
+capability.ac.config_snapshots	AC 配置快照与对比	module.ac	page	DEVELOPMENT	False	False	False	False		src/netconsole/core/feature_registry.py:207
+ac.mesh_link.refresh	刷新列车 Mesh-Link	module.train_online	action	ENABLED	True	True	True	False	internal.train_online_data	src/netconsole/core/feature_registry.py:217
+devices.external_terminal	devices.external_terminal	module.devices	button	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:225
+devices.securecrt_sessions	devices.generate_crt_sessions	module.devices	button	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:226
+rail.train_online	rail_transit.train_online	module.rail_transit	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:227
+rail.trackside_ap_business	rail_transit.trackside_ap_service	module.rail_transit	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:228
+rail.raw_mesh_log_analysis	mesh_analysis.title	module.rail_transit	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:229
+rail.online_mr_collection	rail_transit.online_mr_collection	module.rail_transit	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:230
+rail.online_mr_analysis	rail_transit.online_mr_collection_analysis	module.rail_transit	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:231
+online_mr.analysis_link_details	online_mr.link_details	rail.online_mr_analysis	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:232
+online_mr.analysis_fping_1s	online_mr.fping_1s_summary	rail.online_mr_analysis	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:233
+online_mr.collection_notes	online_mr.collection_note	rail.online_mr_collection	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:234
+module.online_mr	车载 MR 实时展示	rail.online_mr_collection	module	ENABLED	True	True	True	False	internal.task_center,internal.rail_base_data	src/netconsole/core/feature_registry.py:235
+capability.online_mr.report_export	Online MR 报告导出	module.online_mr_analysis	action	ENABLED	True	True	True	False	internal.online_mr_analysis	src/netconsole/core/feature_registry.py:243
+capability.online_mr.parse	Online MR 会话解析	module.online_mr_analysis	action	ENABLED	True	True	True	False	internal.online_mr_analysis	src/netconsole/core/feature_registry.py:244
+capability.online_mr.open_location	打开 Online MR 会话本地位置	module.online_mr_analysis	action	ENABLED	True	True	True	False	internal.online_mr_analysis	src/netconsole/core/feature_registry.py:245
+capability.online_mr.session_delete	删除 Online MR 历史会话	module.online_mr_analysis	action	ENABLED	True	True	True	False	internal.online_mr_analysis	src/netconsole/core/feature_registry.py:246
+module.rail_base_data	轨道交通基础资料	module.rail_transit	module	ENABLED	True	True	True	False	internal.rail_base_data	src/netconsole/core/feature_registry.py:247
+module.rail_infrastructure	轨道交通组织结构	module.rail_transit	module	ENABLED	True	True	True	False	internal.rail_base_data	src/netconsole/core/feature_registry.py:248
+capability.rail_infrastructure.write	轨道交通工程关系受控写入	module.rail_infrastructure	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:249
+module.rail_ap_design	AP 布点设计	module.rail_transit	module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:250
+capability.rail_ap_design.write	AP 布点设计受控写入	module.rail_ap_design	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:251
+module.mesh_analysis	Mesh 原始日志分析	module.rail_transit	module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:252
+capability.mesh.import	MESH 原始日志导入	module.mesh_analysis	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:253
+capability.mesh.report_export	MESH 分析报告导出	module.mesh_analysis	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:254
+capability.mesh.coverage_audit	MESH AP 覆盖核查	module.mesh_analysis	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:255
+capability.mesh.business_statistics	MESH AP 信号及单链路统计	module.mesh_analysis	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:256
+capability.mesh.source_open_location	打开 MESH 原始日志本地目录	module.mesh_analysis	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:262
+capability.rail_transit.task_control	轨交任务控制	module.rail_transit	action	ENABLED	True	True	True	False	internal.rail_task_control	src/netconsole/core/feature_registry.py:263
+module.train_online	列车在线情况	module.rail_transit	module	ENABLED	True	True	True	False	internal.train_online_data	src/netconsole/core/feature_registry.py:264
+module.ground_unattended	地面无人值守	module.rail_transit	page	ENABLED	True	True	True	False	internal.task_center,internal.rail_base_data,internal.train_online_data	src/netconsole/core/feature_registry.py:265
+ground_unattended.overview	ground.overview	module.ground_unattended	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:281
+ground_unattended.heartbeat	ground.heartbeat	module.ground_unattended	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:282
+ground_unattended.ac_mesh_link	ground.ac_mesh_link	module.ground_unattended	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:283
+ground_unattended.quick_ping	ground.quick_ping	module.ground_unattended	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:284
+ground_unattended.syslog	ground.syslog	module.ground_unattended	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:285
+ground_unattended.deep	ground.deep_collection	module.ground_unattended	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:286
+ground_unattended.timeline	ground.timeline	module.ground_unattended	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:287
+ground_unattended.health	ground.health	module.ground_unattended	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:288
+ground_unattended.archives	ground.archives	module.ground_unattended	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:289
+ground_unattended.settings	ground.settings	module.ground_unattended	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:290
+capability.ground_unattended.quick_ping	ground.quick_ping	module.ground_unattended	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:291
+capability.ground_unattended.heartbeat_inventory_manage	ground.monitor.manage_inventory	module.ground_unattended	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:292
+capability.ground_unattended.history_export	ground.history_export	module.ground_unattended	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:293
+capability.train_online.refresh	列车在线状态与 AP 映射刷新	module.train_online	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:294
+capability.train_online.collect	列车在线连续采集	module.train_online	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:295
+capability.train_online.history_export	列车经过历史导出	module.train_online	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:296
+capability.train_online.mapping_write	列车 MR 映射保存	module.train_online	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:297
+capability.train_online.mapping_import	列车 MR 映射导入	module.train_online	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:298
+capability.train_online.mapping_export	列车 MR 映射模板导出	module.train_online	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:299
+module.trackside_ap	轨旁 AP 业务	module.rail_transit	module	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:300
+capability.trackside_ap.update	轨旁 AP 光衰更新	module.trackside_ap	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:301
+capability.trackside_ap.export	轨旁 AP 业务导出	module.trackside_ap	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:302
+capability.trackside_ap.wps_sync	轨旁 AP 业务 WPS 云同步	module.trackside_ap	action	ENABLED	True	True	True	False	internal.rail_task_control	src/netconsole/core/feature_registry.py:303
+rail.zte_trackside_switch_adapter	ZTE 轨旁交换机适配	module.trackside_ap	action	ENABLED	True	True	True	False	internal.rail_task_control	src/netconsole/core/feature_registry.py:311
+capability.trackside_ap.plan	轨旁 AP 规划（基础资料页签）	module.rail_base_data	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:320
+capability.trackside_ap.plan_write	轨旁 AP 规划维护	capability.trackside_ap.plan	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:321
+capability.trackside_ap.plan_export	轨旁 AP 规划导出	capability.trackside_ap.plan	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:322
+capability.trackside_ap.base_io	轨旁 AP 基础资料导入导出	module.rail_base_data	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:323
+module.online_mr_analysis	车载 MR 收集分析	module.rail_transit	module	ENABLED	True	True	True	False	internal.online_mr_analysis	src/netconsole/core/feature_registry.py:324
+capability.rail_base_data.write	轨道交通基础资料受控写入	module.rail_base_data	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:332
+ac.trackside_ap_plan	ac.trackside_ap_plan	module.ac	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:338
+ac.ap_online_overview	ac.ap_online_overview	module.ac	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:339
+ac.fit_ap_resources	ac.fit_ap_resources	module.ac	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:340
+ac.ac_info_update	更新AC信息	module.ac	button	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:341
+ac.ac_actions	AC动作	module.ac	button	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:342
+ac.fit_ap_optical	ac.fit_ap_optical	module.ac	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:343
+ac.fit_ap_extensions	ac.fit_ap_extensions	module.ac	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:344
+ac.omnipeek_name_table_export	导出 OmniPeek 名称表	module.ac	button	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:345
+file.mesh_log_download	file_management.mesh_logs	module.file_management	button	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:346
+file.mesh_auto_import	file_management.mesh_auto_import	module.file_management	button	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:347
+file.external_winscp	file_management.external_winscp	module.file_management	button	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:348
+network_tools.toolbox	network_tools.toolbox	module.network_tools	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:349
+network_tools.traffic	network_tools.traffic	module.network_tools	page	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:350
+network_tools.wireless_scan	network_tools.wireless_scan	module.network_tools	tab	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:351
+network_tools.ipop	network_tools.ipop	network_tools.toolbox	button	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:352
+online_mr.advanced_ping	online_mr.high_freq_ping	rail.online_mr_collection	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:353
+online_mr.iperf_test	online_mr.enable_traffic_test	rail.online_mr_collection	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:354
+mesh.generate_report	mesh_analysis.generate_report	rail.raw_mesh_log_analysis	button	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:355
+system.disk_cleanup	system.disk_cleanup	module.system_settings	page	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:356
+system.changelog	system.changelog	module.system_settings	page	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:357
+system.open_source	system.open_source	module.system_settings	page	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:358
+capability.desktop_native_integration	Electron Desktop 本机桥接	module.system_settings	action	ENABLED	True	True	True	False	internal.desktop_bridge	src/netconsole/core/feature_registry.py:359
+capability.logs.export	日志导出	module.logs	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:367
+module.database_upgrade	数据库升级与备份	module.system_settings	page	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:368
+capability.database_upgrade.start	启动数据库升级	module.database_upgrade	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:374
+capability.database_upgrade.backup_validate	验证数据库备份	module.database_upgrade	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:375
+capability.database_upgrade.backup_restore	恢复数据库备份	module.database_upgrade	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:376
+capability.database_upgrade.backup_delete	删除数据库备份	module.database_upgrade	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:377
+capability.database_upgrade.backup_open_directory	打开数据库备份目录	module.database_upgrade	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:378
+capability.database_upgrade.legacy_archive_organize	整理历史数据库归档	module.database_upgrade	action	ENABLED	True	True	True	False		src/netconsole/core/feature_registry.py:379

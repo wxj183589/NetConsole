@@ -1,0 +1,616 @@
+﻿store,table,index_name,origin,unique,partial,key_columns_desc_collation,ddl
+site.devices.current,ac_ap_summary,sqlite_autoindex_ac_ap_summary_1,u,1,0,"[('ac_device_uuid', 0, 'BINARY')]",
+site.devices.current,ac_fit_ap_details,idx_ac_fit_ap_details_ac,c,0,0,"[('ac_device_uuid', 0, 'BINARY'), ('updated_at', 1, 'BINARY')]","CREATE INDEX idx_ac_fit_ap_details_ac ON ac_fit_ap_details(ac_device_uuid, updated_at DESC)"
+site.devices.current,ac_fit_ap_details,sqlite_autoindex_ac_fit_ap_details_1,pk,1,0,"[('ac_device_uuid', 0, 'BINARY'), ('ap_uuid', 0, 'BINARY')]",
+site.devices.current,ac_fit_ap_lldp_history,idx_fit_ap_lldp_history_ap_time,c,0,0,"[('ap_uuid', 0, 'BINARY'), ('collected_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_fit_ap_lldp_history_ap_time
+    ON ac_fit_ap_lldp_history(ap_uuid, collected_at DESC, id DESC)"
+site.devices.current,ac_fit_ap_optical,idx_ac_fit_ap_optical_ac_ap_id,c,0,0,"[('ac_device_uuid', 0, 'BINARY'), ('ap_uuid', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_ac_fit_ap_optical_ac_ap_id
+    ON ac_fit_ap_optical(ac_device_uuid, ap_uuid, id)"
+site.devices.current,ac_fit_ap_optical,idx_ac_fit_ap_optical_ac_name_id,c,0,0,"[('ac_device_uuid', 0, 'BINARY'), ('ap_name', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_ac_fit_ap_optical_ac_name_id
+    ON ac_fit_ap_optical(ac_device_uuid, ap_name, id)"
+site.devices.current,ac_fit_ap_optical,idx_ac_fit_ap_optical_mac_lookup,c,0,0,"[(None, 0, 'BINARY')]","CREATE INDEX idx_ac_fit_ap_optical_mac_lookup
+    ON ac_fit_ap_optical(
+        replace(replace(replace(lower(COALESCE(ap_mac, '')), ':', ''), '-', ''), ' ', '')
+    )"
+site.devices.current,ac_fit_ap_optical_history,idx_fit_ap_optical_history_ac_ap_time,c,0,0,"[('ac_device_uuid', 0, 'BINARY'), ('ap_uuid', 0, 'BINARY'), ('collected_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_fit_ap_optical_history_ac_ap_time
+    ON ac_fit_ap_optical_history(ac_device_uuid, ap_uuid, collected_at DESC, id DESC)"
+site.devices.current,ac_fit_ap_optical_history,idx_fit_ap_optical_history_ap_time,c,0,0,"[('ap_uuid', 0, 'BINARY'), ('collected_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_fit_ap_optical_history_ap_time
+    ON ac_fit_ap_optical_history(ap_uuid, collected_at DESC, id DESC)"
+site.devices.current,ac_fit_ap_radio_details,idx_ac_fit_ap_radio_details_ap,c,0,0,"[('ac_device_uuid', 0, 'BINARY'), ('ap_uuid', 0, 'BINARY'), ('radio_id', 0, 'BINARY')]","CREATE INDEX idx_ac_fit_ap_radio_details_ap ON ac_fit_ap_radio_details(ac_device_uuid, ap_uuid, radio_id)"
+site.devices.current,ac_fit_ap_radio_details,sqlite_autoindex_ac_fit_ap_radio_details_1,pk,1,0,"[('ac_device_uuid', 0, 'BINARY'), ('ap_uuid', 0, 'BINARY'), ('radio_id', 0, 'BINARY')]",
+site.devices.current,ac_fit_ap_radio_history,idx_fit_ap_radio_history_ap_time,c,0,0,"[('ap_uuid', 0, 'BINARY'), ('collected_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_fit_ap_radio_history_ap_time
+    ON ac_fit_ap_radio_history(ap_uuid, collected_at DESC, id DESC)"
+site.devices.current,ac_fit_ap_resource_history,idx_fit_ap_resource_history_ac_time,c,0,0,"[('ac_device_uuid', 0, 'BINARY'), ('collected_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_fit_ap_resource_history_ac_time
+    ON ac_fit_ap_resource_history(ac_device_uuid, collected_at DESC, id DESC)"
+site.devices.current,ac_fit_ap_resources,idx_ac_fit_ap_resources_serial_identity_ac,c,1,1,"[('ac_device_uuid', 0, 'BINARY'), ('serial_identity_key', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_ac_fit_ap_resources_serial_identity_ac
+            ON ac_fit_ap_resources(ac_device_uuid, serial_identity_key)
+            WHERE serial_identity_key IS NOT NULL
+              AND serial_identity_key <> ''
+            "
+site.devices.current,ac_fit_ap_resources,idx_ac_fit_ap_resources_mac_lookup,c,0,0,"[(None, 0, 'BINARY')]","CREATE INDEX idx_ac_fit_ap_resources_mac_lookup
+                    ON ac_fit_ap_resources(
+                        replace(replace(replace(lower(COALESCE(ap_mac, '')), ':', ''), '-', ''), ' ', '')
+                    )
+                "
+site.devices.current,ac_fit_ap_resources,sqlite_autoindex_ac_fit_ap_resources_1,u,1,0,"[('ac_device_uuid', 0, 'BINARY'), ('ap_uuid', 0, 'BINARY')]",
+site.devices.current,ac_fit_ap_unauthenticated,idx_ac_fit_ap_unauth_site_mac,c,0,0,"[('site_key', 0, 'BINARY'), ('ap_mac', 0, 'BINARY')]","CREATE INDEX idx_ac_fit_ap_unauth_site_mac ON ac_fit_ap_unauthenticated(site_key, ap_mac)"
+site.devices.current,ac_fit_ap_unauthenticated,idx_ac_fit_ap_unauth_name,c,0,0,"[('ap_name', 0, 'BINARY')]","CREATE INDEX idx_ac_fit_ap_unauth_name
+    ON ac_fit_ap_unauthenticated(ap_name)"
+site.devices.current,ac_fit_ap_unauthenticated,idx_ac_fit_ap_unauth_mac,c,0,0,"[('inferred_ap_mac', 0, 'BINARY')]","CREATE INDEX idx_ac_fit_ap_unauth_mac
+    ON ac_fit_ap_unauthenticated(inferred_ap_mac)"
+site.devices.current,ac_fit_ap_unauthenticated,idx_ac_fit_ap_unauth_serial,c,0,0,"[('serial_number', 0, 'BINARY')]","CREATE INDEX idx_ac_fit_ap_unauth_serial
+    ON ac_fit_ap_unauthenticated(serial_number)"
+site.devices.current,ac_fit_ap_unauthenticated,idx_ac_fit_ap_unauth_ac,c,0,0,"[('ac_device_uuid', 0, 'BINARY')]","CREATE INDEX idx_ac_fit_ap_unauth_ac
+    ON ac_fit_ap_unauthenticated(ac_device_uuid)"
+site.devices.current,ac_fit_ap_unauthenticated_history,idx_ac_fit_ap_unauth_history_mac,c,0,0,"[('inferred_ap_mac', 0, 'BINARY')]","CREATE INDEX idx_ac_fit_ap_unauth_history_mac
+    ON ac_fit_ap_unauthenticated_history(inferred_ap_mac)"
+site.devices.current,ac_fit_ap_unauthenticated_history,idx_ac_fit_ap_unauth_history_serial,c,0,0,"[('serial_number', 0, 'BINARY')]","CREATE INDEX idx_ac_fit_ap_unauth_history_serial
+    ON ac_fit_ap_unauthenticated_history(serial_number)"
+site.devices.current,ac_fit_ap_unauthenticated_history,idx_ac_fit_ap_unauth_history_ac,c,0,0,"[('ac_device_uuid', 0, 'BINARY'), ('collected_at', 0, 'BINARY')]","CREATE INDEX idx_ac_fit_ap_unauth_history_ac
+    ON ac_fit_ap_unauthenticated_history(ac_device_uuid, collected_at)"
+site.devices.current,ac_fit_ap_unauthenticated_summary,sqlite_autoindex_ac_fit_ap_unauthenticated_summary_1,u,1,0,"[('ac_device_uuid', 0, 'BINARY')]",
+site.devices.current,ac_station_ap_capacity,sqlite_autoindex_ac_station_ap_capacity_1,u,1,0,"[('site_name', 0, 'BINARY')]",
+site.devices.current,ac_trackside_ap_plan,idx_trackside_plan_station_id,c,1,1,"[('mode', 0, 'BINARY'), ('station_id', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_trackside_plan_station_id
+                ON ac_trackside_ap_plan(mode, station_id)
+                WHERE mode = 'unified' AND station_id != ''
+                "
+site.devices.current,ac_trackside_ap_plan,idx_trackside_plan_sequence,c,1,1,"[('mode', 0, 'BINARY'), ('sequence_no', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_trackside_plan_sequence
+                ON ac_trackside_ap_plan(mode, sequence_no)
+                WHERE mode = 'unified' AND sequence_no > 0
+                "
+site.devices.current,ac_trackside_ap_plan,sqlite_autoindex_ac_trackside_ap_plan_1,u,1,0,"[('mode', 0, 'BINARY'), ('station_name', 0, 'BINARY')]",
+site.devices.current,ac_trackside_ap_plan_settings,sqlite_autoindex_ac_trackside_ap_plan_settings_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.devices.current,ap_entities,idx_ap_entities_serial_identity_global,c,1,1,"[('serial_identity_key', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_ap_entities_serial_identity_global
+            ON ap_entities(serial_identity_key)
+            WHERE serial_identity_key IS NOT NULL
+              AND serial_identity_key <> ''
+            "
+site.devices.current,ap_entities,idx_ap_entities_site_connection_state,c,0,0,"[('site_id', 0, 'BINARY'), ('connection_state', 0, 'BINARY')]","CREATE INDEX idx_ap_entities_site_connection_state ON ap_entities(site_id, connection_state)"
+site.devices.current,ap_entities,idx_ap_entities_site_ac_name_lookup,c,0,0,"[('site_id', 0, 'BINARY'), ('ac_device_uuid', 0, 'BINARY'), ('ap_name', 0, 'BINARY')]","CREATE INDEX idx_ap_entities_site_ac_name_lookup
+    ON ap_entities(site_id, ac_device_uuid, ap_name)"
+site.devices.current,ap_entities,idx_ap_entities_site_ac_apid_lookup,c,0,0,"[('site_id', 0, 'BINARY'), ('ac_device_uuid', 0, 'BINARY'), ('ap_id', 0, 'BINARY')]","CREATE INDEX idx_ap_entities_site_ac_apid_lookup
+    ON ap_entities(site_id, ac_device_uuid, ap_id)"
+site.devices.current,ap_entities,idx_ap_entities_site_mac,c,1,1,"[('site_id', 0, 'BINARY'), ('ap_mac', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_ap_entities_site_mac
+    ON ap_entities(site_id, ap_mac)
+    WHERE ap_mac IS NOT NULL AND trim(ap_mac) != ''"
+site.devices.current,ap_entities,sqlite_autoindex_ap_entities_1,u,1,0,"[('ap_uuid', 0, 'BINARY')]",
+site.devices.current,ap_extension_points,idx_base_section_id_unique,c,1,1,"[('section_id', 0, 'BINARY')]",CREATE UNIQUE INDEX idx_base_section_id_unique ON ap_extension_points(section_id) WHERE belong_type = '__base_section__' AND section_id != ''
+site.devices.current,ap_extension_points,idx_base_station_id_unique,c,1,1,"[('station_id', 0, 'BINARY')]",CREATE UNIQUE INDEX idx_base_station_id_unique ON ap_extension_points(station_id) WHERE belong_type = '__base_station__' AND station_id != ''
+site.devices.current,ap_extension_points,idx_ap_extension_points_section_id,c,0,0,"[('section_id', 0, 'BINARY')]",CREATE INDEX idx_ap_extension_points_section_id ON ap_extension_points(section_id)
+site.devices.current,ap_extension_points,idx_ap_extension_points_station_id,c,0,0,"[('station_id', 0, 'BINARY')]",CREATE INDEX idx_ap_extension_points_station_id ON ap_extension_points(station_id)
+site.devices.current,ap_extension_points,idx_ap_extension_points_name,c,0,0,"[('ap_name', 0, 'BINARY')]","CREATE INDEX idx_ap_extension_points_name
+    ON ap_extension_points(ap_name)"
+site.devices.current,ap_extension_points,idx_ap_extension_points_section,c,0,0,"[('section_name', 0, 'BINARY')]","CREATE INDEX idx_ap_extension_points_section
+    ON ap_extension_points(section_name)"
+site.devices.current,ap_extension_points,idx_ap_extension_points_station,c,0,0,"[('station_name', 0, 'BINARY'), ('line_side', 0, 'BINARY'), ('mileage_m', 0, 'BINARY')]","CREATE INDEX idx_ap_extension_points_station
+    ON ap_extension_points(station_name, line_side, mileage_m)"
+site.devices.current,ap_extension_points,idx_ap_extension_points_mac,c,0,0,"[('ap_mac_norm', 0, 'BINARY')]","CREATE INDEX idx_ap_extension_points_mac
+    ON ap_extension_points(ap_mac_norm)"
+site.devices.current,ap_identity_conflicts,idx_ap_identity_conflicts_site_active,c,0,0,"[('site_id', 0, 'BINARY'), ('resolved_at', 0, 'BINARY'), ('conflict_type', 0, 'BINARY')]","CREATE INDEX idx_ap_identity_conflicts_site_active
+    ON ap_identity_conflicts(site_id, resolved_at, conflict_type)"
+site.devices.current,ap_identity_conflicts,sqlite_autoindex_ap_identity_conflicts_1,u,1,0,"[('site_id', 0, 'BINARY'), ('entity_id', 0, 'BINARY'), ('conflict_type', 0, 'BINARY')]",
+site.devices.current,ap_identity_entities,idx_ap_identity_entities_site_station,c,0,0,"[('site_id', 0, 'BINARY'), ('effective_station', 0, 'BINARY')]","CREATE INDEX idx_ap_identity_entities_site_station
+    ON ap_identity_entities(site_id, effective_station)"
+site.devices.current,ap_identity_entities,idx_ap_identity_entities_site_mac,c,0,0,"[('site_id', 0, 'BINARY'), ('effective_ap_mac_key', 0, 'BINARY')]","CREATE INDEX idx_ap_identity_entities_site_mac
+    ON ap_identity_entities(site_id, effective_ap_mac_key)"
+site.devices.current,ap_identity_entities,idx_ap_identity_entities_site_name,c,0,0,"[('site_id', 0, 'BINARY'), ('effective_ap_name', 0, 'BINARY')]","CREATE INDEX idx_ap_identity_entities_site_name
+    ON ap_identity_entities(site_id, effective_ap_name)"
+site.devices.current,ap_identity_entities,sqlite_autoindex_ap_identity_entities_1,pk,1,0,"[('entity_id', 0, 'BINARY')]",
+site.devices.current,ap_identity_h3c_prefixes,idx_ap_identity_h3c_prefix_lookup,c,0,0,"[('site_id', 0, 'BINARY'), ('prefix_bits', 0, 'BINARY'), ('prefix_key', 0, 'BINARY'), ('is_active', 0, 'BINARY'), ('match_priority', 1, 'BINARY')]","CREATE INDEX idx_ap_identity_h3c_prefix_lookup
+    ON ap_identity_h3c_prefixes(
+        site_id,
+        prefix_bits,
+        prefix_key,
+        is_active,
+        match_priority DESC
+    )"
+site.devices.current,ap_identity_h3c_prefixes,sqlite_autoindex_ap_identity_h3c_prefixes_1,u,1,0,"[('site_id', 0, 'BINARY'), ('entity_id', 0, 'BINARY'), ('base_mac_key', 0, 'BINARY'), ('prefix_bits', 0, 'BINARY'), ('source', 0, 'BINARY')]",
+site.devices.current,ap_identity_index_state,sqlite_autoindex_ap_identity_index_state_1,pk,1,0,"[('site_id', 0, 'BINARY')]",
+site.devices.current,ap_identity_mac_aliases,idx_ap_identity_mac_alias_lookup,c,0,0,"[('site_id', 0, 'BINARY'), ('mac_key', 0, 'BINARY'), ('is_active', 0, 'BINARY'), ('match_priority', 1, 'BINARY')]","CREATE INDEX idx_ap_identity_mac_alias_lookup
+    ON ap_identity_mac_aliases(site_id, mac_key, is_active, match_priority DESC)"
+site.devices.current,ap_identity_mac_aliases,sqlite_autoindex_ap_identity_mac_aliases_1,u,1,0,"[('site_id', 0, 'BINARY'), ('entity_id', 0, 'BINARY'), ('mac_key', 0, 'BINARY'), ('alias_type', 0, 'BINARY'), ('source', 0, 'BINARY')]",
+site.devices.current,ap_identity_radio_evidence,sqlite_autoindex_ap_identity_radio_evidence_1,pk,1,0,"[('ap_uuid', 0, 'BINARY'), ('rid', 0, 'BINARY')]",
+site.devices.current,ap_identity_source_state,sqlite_autoindex_ap_identity_source_state_1,pk,1,0,"[('site_id', 0, 'BINARY')]",
+site.devices.current,ap_lldp_history,idx_ap_lldp_history_latest,c,0,0,"[('ap_uuid', 0, 'BINARY'), ('is_latest', 0, 'BINARY'), ('collected_at', 0, 'BINARY')]","CREATE INDEX idx_ap_lldp_history_latest
+    ON ap_lldp_history(ap_uuid, is_latest, collected_at)"
+site.devices.current,ap_lldp_history,sqlite_autoindex_ap_lldp_history_1,u,1,0,"[('history_uuid', 0, 'BINARY')]",
+site.devices.current,ap_optical_history,idx_ap_optical_history_latest,c,0,0,"[('ap_uuid', 0, 'BINARY'), ('side', 0, 'BINARY'), ('is_latest', 0, 'BINARY'), ('collected_at', 0, 'BINARY')]","CREATE INDEX idx_ap_optical_history_latest
+    ON ap_optical_history(ap_uuid, side, is_latest, collected_at)"
+site.devices.current,ap_optical_history,sqlite_autoindex_ap_optical_history_1,u,1,0,"[('history_uuid', 0, 'BINARY')]",
+site.devices.current,ap_optical_treatment,idx_ap_optical_treatment_status,c,0,0,"[('site_id', 0, 'BINARY'), ('current_status', 0, 'BINARY'), ('treatment_status', 0, 'BINARY')]","CREATE INDEX idx_ap_optical_treatment_status
+    ON ap_optical_treatment(site_id, current_status, treatment_status)"
+site.devices.current,ap_optical_treatment,sqlite_autoindex_ap_optical_treatment_1,u,1,0,"[('site_id', 0, 'BINARY'), ('ap_identity', 0, 'BINARY')]",
+site.devices.current,ap_optical_treatment_events,idx_ap_optical_treatment_events_one_open,c,1,1,"[('site_id', 0, 'BINARY'), ('ap_identity', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_ap_optical_treatment_events_one_open
+    ON ap_optical_treatment_events(site_id, ap_identity)
+    WHERE event_status = 'OPEN'"
+site.devices.current,ap_optical_treatment_events,idx_ap_optical_treatment_events_backfill_key,c,1,1,"[('site_id', 0, 'BINARY'), ('backfill_key', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_ap_optical_treatment_events_backfill_key
+    ON ap_optical_treatment_events(site_id, backfill_key)
+    WHERE trim(backfill_key) <> ''"
+site.devices.current,ap_optical_treatment_events,idx_ap_optical_treatment_events_switch,c,0,0,"[('switch_device_id', 0, 'BINARY'), ('switch_interface', 0, 'BINARY')]","CREATE INDEX idx_ap_optical_treatment_events_switch
+    ON ap_optical_treatment_events(switch_device_id, switch_interface)"
+site.devices.current,ap_optical_treatment_events,idx_ap_optical_treatment_events_serial,c,0,0,"[('serial_number', 0, 'BINARY')]","CREATE INDEX idx_ap_optical_treatment_events_serial
+    ON ap_optical_treatment_events(serial_number)"
+site.devices.current,ap_optical_treatment_events,idx_ap_optical_treatment_events_ap_uuid,c,0,0,"[('ap_uuid', 0, 'BINARY')]","CREATE INDEX idx_ap_optical_treatment_events_ap_uuid
+    ON ap_optical_treatment_events(ap_uuid)"
+site.devices.current,ap_optical_treatment_events,idx_ap_optical_treatment_events_treatment,c,0,0,"[('site_id', 0, 'BINARY'), ('treatment_status', 0, 'BINARY')]","CREATE INDEX idx_ap_optical_treatment_events_treatment
+    ON ap_optical_treatment_events(site_id, treatment_status)"
+site.devices.current,ap_optical_treatment_events,idx_ap_optical_treatment_events_status,c,0,0,"[('site_id', 0, 'BINARY'), ('event_status', 0, 'BINARY')]","CREATE INDEX idx_ap_optical_treatment_events_status
+    ON ap_optical_treatment_events(site_id, event_status)"
+site.devices.current,ap_optical_treatment_events,idx_ap_optical_treatment_events_identity_time,c,0,0,"[('site_id', 0, 'BINARY'), ('ap_identity', 0, 'BINARY'), ('first_detected_at', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_ap_optical_treatment_events_identity_time
+    ON ap_optical_treatment_events(site_id, ap_identity, first_detected_at, id)"
+site.devices.current,ap_optical_treatment_events,sqlite_autoindex_ap_optical_treatment_events_1,u,1,0,"[('event_uuid', 0, 'BINARY')]",
+site.devices.current,ap_resource_snapshots,sqlite_autoindex_ap_resource_snapshots_1,u,1,0,"[('snapshot_uuid', 0, 'BINARY')]",
+site.devices.current,collect_runs,sqlite_autoindex_collect_runs_1,u,1,0,"[('collect_run_uuid', 0, 'BINARY')]",
+site.devices.current,config_snapshots,idx_config_snapshots_device_time,c,0,0,"[('device_uuid', 0, 'BINARY'), ('timestamp', 1, 'BINARY'), ('id', 1, 'BINARY'), ('type', 0, 'BINARY')]","CREATE INDEX idx_config_snapshots_device_time
+ON config_snapshots(device_uuid, timestamp DESC, id DESC, type)"
+site.devices.current,config_snapshots,sqlite_autoindex_config_snapshots_1,u,1,0,"[('file_path', 0, 'BINARY')]",
+site.devices.current,device_credential_states,sqlite_autoindex_device_credential_states_1,pk,1,0,"[('device_uuid', 0, 'BINARY'), ('credential_field', 0, 'BINARY')]",
+site.devices.current,device_deletion_audit,ix_device_deletion_audit_device_time,c,0,0,"[('device_uuid', 0, 'BINARY'), ('deleted_at', 1, 'BINARY')]","CREATE INDEX ix_device_deletion_audit_device_time
+    ON device_deletion_audit(device_uuid, deleted_at DESC)"
+site.devices.current,device_deletion_audit,sqlite_autoindex_device_deletion_audit_1,pk,1,0,"[('audit_id', 0, 'BINARY')]",
+site.devices.current,device_fact_recent,idx_device_fact_recent_key_time,c,0,0,"[('device_uuid', 0, 'BINARY'), ('changed_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_device_fact_recent_key_time
+    ON device_fact_recent(device_uuid, changed_at DESC, id DESC)"
+site.devices.current,device_fact_retention_meta,sqlite_autoindex_device_fact_retention_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.devices.current,device_facts,sqlite_autoindex_device_facts_1,u,1,0,"[('device_uuid', 0, 'BINARY')]",
+site.devices.current,device_groups,sqlite_autoindex_device_groups_1,u,1,0,"[('site_id', 0, 'BINARY'), ('name', 0, 'BINARY')]",
+site.devices.current,device_interface_retention_meta,sqlite_autoindex_device_interface_retention_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.devices.current,device_interfaces,sqlite_autoindex_device_interfaces_1,u,1,0,"[('device_uuid', 0, 'BINARY'), ('interface_name', 0, 'BINARY')]",
+site.devices.current,device_interfaces_history,idx_device_interfaces_bounded_history_key_time,c,0,0,"[('site_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY'), ('interface_name', 0, 'BINARY'), ('changed_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_device_interfaces_bounded_history_key_time ON device_interfaces_history(site_id, device_uuid, interface_name, changed_at DESC, id DESC)"
+site.devices.current,device_interfaces_history,idx_device_interfaces_history_device_interface_time,c,0,0,"[('device_uuid', 0, 'BINARY'), ('interface_name', 0, 'BINARY'), ('collected_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_device_interfaces_history_device_interface_time
+    ON device_interfaces_history(device_uuid, interface_name, collected_at DESC, id DESC)"
+site.devices.current,device_lldp_chassis_bindings,sqlite_autoindex_device_lldp_chassis_bindings_1,pk,1,0,"[('chassis_type', 0, 'BINARY'), ('chassis_value', 0, 'BINARY'), ('device_uuid', 0, 'BINARY')]",
+site.devices.current,device_lldp_incident_actions,idx_lldp_incident_action,c,0,0,"[('incident_id', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_lldp_incident_action
+    ON device_lldp_incident_actions(incident_id, id)"
+site.devices.current,device_lldp_incidents,idx_lldp_incident_missing,c,1,1,"[('site_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY'), ('neighbor_key', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_lldp_incident_missing
+    ON device_lldp_incidents(site_id, device_uuid, neighbor_key)
+    WHERE recovered_at IS NULL"
+site.devices.current,device_lldp_incidents,idx_lldp_incident_device,c,0,0,"[('site_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_lldp_incident_device
+    ON device_lldp_incidents(site_id, device_uuid, id DESC)"
+site.devices.current,device_lldp_neighbors_history,idx_device_lldp_bounded_history_key_time,c,0,0,"[('site_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY'), ('local_interface', 0, 'BINARY'), ('changed_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_device_lldp_bounded_history_key_time ON device_lldp_neighbors_history(site_id, device_uuid, local_interface, changed_at DESC, id DESC)"
+site.devices.current,device_lldp_neighbors_history,idx_device_lldp_history_device_interface_time,c,0,0,"[('device_uuid', 0, 'BINARY'), ('local_interface', 0, 'BINARY'), ('collected_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_device_lldp_history_device_interface_time
+    ON device_lldp_neighbors_history(device_uuid, local_interface, collected_at DESC, id DESC)"
+site.devices.current,device_lldp_retention_meta,sqlite_autoindex_device_lldp_retention_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.devices.current,device_maintenance_audit,ix_device_maintenance_audit_batch_device,c,0,0,"[('batch_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY'), ('attempt', 0, 'BINARY')]","CREATE INDEX ix_device_maintenance_audit_batch_device
+    ON device_maintenance_audit(batch_id, device_uuid, attempt)"
+site.devices.current,device_maintenance_audit,sqlite_autoindex_device_maintenance_audit_1,pk,1,0,"[('audit_id', 0, 'BINARY')]",
+site.devices.current,device_maintenance_batch,ix_device_maintenance_batch_site_time,c,0,0,"[('site_id', 0, 'BINARY'), ('created_at', 1, 'BINARY')]","CREATE INDEX ix_device_maintenance_batch_site_time
+    ON device_maintenance_batch(site_id, created_at DESC)"
+site.devices.current,device_maintenance_batch,sqlite_autoindex_device_maintenance_batch_2,u,1,0,"[('site_id', 0, 'BINARY'), ('idempotency_key', 0, 'BINARY')]",
+site.devices.current,device_maintenance_batch,sqlite_autoindex_device_maintenance_batch_1,pk,1,0,"[('batch_id', 0, 'BINARY')]",
+site.devices.current,device_optical_modules_history,idx_device_optical_bounded_history_key_time,c,0,0,"[('site_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY'), ('interface_name', 0, 'BINARY'), ('changed_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_device_optical_bounded_history_key_time ON device_optical_modules_history(site_id, device_uuid, interface_name, changed_at DESC, id DESC)"
+site.devices.current,device_optical_modules_history,idx_device_optical_history_device_interface_time,c,0,0,"[('device_uuid', 0, 'BINARY'), ('interface_name', 0, 'BINARY'), ('collected_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_device_optical_history_device_interface_time
+    ON device_optical_modules_history(device_uuid, interface_name, collected_at DESC, id DESC)"
+site.devices.current,device_optical_retention_meta,sqlite_autoindex_device_optical_retention_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.devices.current,devices,idx_devices_work_scope_status,c,0,0,"[('work_scope_status', 0, 'BINARY')]",CREATE INDEX idx_devices_work_scope_status ON devices(work_scope_status)
+site.devices.current,devices,idx_devices_debugging_status,c,0,0,"[('debugging_status', 0, 'BINARY')]",CREATE INDEX idx_devices_debugging_status ON devices(debugging_status)
+site.devices.current,devices,uq_devices_normalized_primary_address,c,1,1,"[('normalized_primary_address', 0, 'BINARY')]","CREATE UNIQUE INDEX uq_devices_normalized_primary_address
+    ON devices(normalized_primary_address)
+    WHERE normalized_primary_address IS NOT NULL
+      AND normalized_primary_address <> ''"
+site.devices.current,devices,sqlite_autoindex_devices_1,u,1,0,"[('device_uuid', 0, 'BINARY')]",
+site.devices.current,fit_ap_lldp_current,idx_fit_ap_lldp_current_interface,c,0,0,"[('local_interface_normalized', 0, 'BINARY')]","CREATE INDEX idx_fit_ap_lldp_current_interface
+    ON fit_ap_lldp_current(local_interface_normalized)"
+site.devices.current,fit_ap_lldp_current,idx_fit_ap_lldp_current_mac,c,0,0,"[('ap_mac_normalized', 0, 'BINARY')]","CREATE INDEX idx_fit_ap_lldp_current_mac
+    ON fit_ap_lldp_current(ap_mac_normalized)"
+site.devices.current,fit_ap_lldp_current,sqlite_autoindex_fit_ap_lldp_current_1,pk,1,0,"[('ac_device_uuid', 0, 'BINARY'), ('ap_uuid', 0, 'BINARY')]",
+site.devices.current,fit_ap_lldp_history,idx_fit_ap_lldp_history_ac_resource_time,c,0,0,"[('ac_device_uuid', 0, 'BINARY'), ('resource_key', 0, 'BINARY'), ('changed_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_fit_ap_lldp_history_ac_resource_time
+    ON fit_ap_lldp_history(ac_device_uuid, resource_key, changed_at DESC, id DESC)"
+site.devices.current,fit_ap_lldp_history,idx_fit_ap_lldp_history_resource_time,c,0,0,"[('resource_key', 0, 'BINARY'), ('changed_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_fit_ap_lldp_history_resource_time
+    ON fit_ap_lldp_history(resource_key, changed_at DESC, id DESC)"
+site.devices.current,fit_ap_lldp_retention_meta,sqlite_autoindex_fit_ap_lldp_retention_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.devices.current,fit_ap_radio_current,idx_fit_ap_radio_current_ap,c,0,0,"[('site_id', 0, 'BINARY'), ('ap_identity', 0, 'BINARY'), ('radio_id', 0, 'BINARY')]","CREATE INDEX idx_fit_ap_radio_current_ap
+    ON fit_ap_radio_current(site_id, ap_identity, radio_id)"
+site.devices.current,fit_ap_radio_current,sqlite_autoindex_fit_ap_radio_current_1,u,1,0,"[('site_id', 0, 'BINARY'), ('ap_identity', 0, 'BINARY'), ('radio_id', 0, 'BINARY')]",
+site.devices.current,fit_ap_radio_history,idx_fit_ap_radio_history_key_time,c,0,0,"[('site_id', 0, 'BINARY'), ('ap_identity', 0, 'BINARY'), ('radio_id', 0, 'BINARY'), ('changed_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_fit_ap_radio_history_key_time
+    ON fit_ap_radio_history(site_id, ap_identity, radio_id, changed_at DESC, id DESC)"
+site.devices.current,fit_ap_radio_retention_meta,sqlite_autoindex_fit_ap_radio_retention_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.devices.current,fit_ap_resource_recent,idx_fit_ap_resource_recent_key_time,c,0,0,"[('ac_device_uuid', 0, 'BINARY'), ('ap_uuid', 0, 'BINARY'), ('changed_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_fit_ap_resource_recent_key_time
+    ON fit_ap_resource_recent(ac_device_uuid, ap_uuid, changed_at DESC, id DESC)"
+site.devices.current,fit_ap_resource_retention_meta,sqlite_autoindex_fit_ap_resource_retention_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.devices.current,fit_ap_unauthenticated_recent,idx_fit_ap_unauth_recent_key_time,c,0,0,"[('ac_device_uuid', 0, 'BINARY'), ('identity_key', 0, 'BINARY'), ('changed_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_fit_ap_unauth_recent_key_time
+    ON fit_ap_unauthenticated_recent(ac_device_uuid, identity_key, changed_at DESC, id DESC)"
+site.devices.current,fit_ap_unauthenticated_retention_meta,sqlite_autoindex_fit_ap_unauthenticated_retention_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.devices.current,optical_current,idx_optical_current_status,c,0,0,"[('site_id', 0, 'BINARY'), ('status', 0, 'BINARY'), ('side', 0, 'BINARY')]","CREATE INDEX idx_optical_current_status
+    ON optical_current(site_id, status, side)"
+site.devices.current,optical_current,idx_optical_current_ap,c,0,0,"[('site_id', 0, 'BINARY'), ('ap_identity', 0, 'BINARY'), ('side', 0, 'BINARY')]","CREATE INDEX idx_optical_current_ap
+    ON optical_current(site_id, ap_identity, side)"
+site.devices.current,optical_current,sqlite_autoindex_optical_current_1,u,1,0,"[('site_id', 0, 'BINARY'), ('ap_identity', 0, 'BINARY'), ('side', 0, 'BINARY')]",
+site.devices.current,optical_history,idx_optical_history_resource_time,c,0,0,"[('site_id', 0, 'BINARY'), ('ap_identity', 0, 'BINARY'), ('side', 0, 'BINARY'), ('changed_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_optical_history_resource_time
+    ON optical_history(site_id, ap_identity, side, changed_at DESC, id DESC)"
+site.devices.current,optical_retention_meta,sqlite_autoindex_optical_retention_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.devices.current,rail_ap_engineering,sqlite_autoindex_rail_ap_engineering_1,u,1,0,"[('ap_uuid', 0, 'BINARY')]",
+site.devices.current,rail_ap_vlan_allocations,idx_rail_ap_vlan_allocations_group_order,c,0,0,"[('group_id', 0, 'BINARY'), ('allocation_order', 0, 'BINARY')]","CREATE INDEX idx_rail_ap_vlan_allocations_group_order
+    ON rail_ap_vlan_allocations(group_id, allocation_order)"
+site.devices.current,rail_ap_vlan_allocations,sqlite_autoindex_rail_ap_vlan_allocations_1,pk,1,0,"[('ap_id', 0, 'BINARY')]",
+site.devices.current,rail_ap_vlan_assignments,idx_rail_ap_vlan_assignments_target,c,0,0,"[('target_id', 0, 'BINARY')]","CREATE INDEX idx_rail_ap_vlan_assignments_target
+    ON rail_ap_vlan_assignments(target_id)"
+site.devices.current,rail_ap_vlan_assignments,sqlite_autoindex_rail_ap_vlan_assignments_2,u,1,0,"[('assignment_type', 0, 'BINARY'), ('target_id', 0, 'BINARY')]",
+site.devices.current,rail_ap_vlan_assignments,sqlite_autoindex_rail_ap_vlan_assignments_1,pk,1,0,"[('assignment_id', 0, 'BINARY')]",
+site.devices.current,rail_ap_vlan_group_members,idx_rail_ap_vlan_members_station_name,c,0,0,"[('station_name', 0, 'BINARY')]","CREATE INDEX idx_rail_ap_vlan_members_station_name
+    ON rail_ap_vlan_group_members(station_name)"
+site.devices.current,rail_ap_vlan_group_members,sqlite_autoindex_rail_ap_vlan_group_members_2,u,1,0,"[('station_id', 0, 'BINARY')]",
+site.devices.current,rail_ap_vlan_group_members,sqlite_autoindex_rail_ap_vlan_group_members_1,pk,1,0,"[('group_id', 0, 'BINARY'), ('station_id', 0, 'BINARY')]",
+site.devices.current,rail_ap_vlan_groups,idx_rail_ap_vlan_groups_line_sequence,c,0,0,"[('line_id', 0, 'BINARY'), ('sequence', 0, 'BINARY')]","CREATE INDEX idx_rail_ap_vlan_groups_line_sequence
+    ON rail_ap_vlan_groups(line_id, sequence)"
+site.devices.current,rail_ap_vlan_groups,sqlite_autoindex_rail_ap_vlan_groups_3,u,1,0,"[('line_id', 0, 'BINARY'), ('sequence', 0, 'BINARY')]",
+site.devices.current,rail_ap_vlan_groups,sqlite_autoindex_rail_ap_vlan_groups_2,u,1,0,"[('line_id', 0, 'BINARY'), ('group_code', 0, 'BINARY')]",
+site.devices.current,rail_ap_vlan_groups,sqlite_autoindex_rail_ap_vlan_groups_1,pk,1,0,"[('group_id', 0, 'BINARY')]",
+site.devices.current,rail_ap_vlan_plans,sqlite_autoindex_rail_ap_vlan_plans_1,pk,1,0,"[('line_id', 0, 'BINARY')]",
+site.devices.current,rail_device_engineering,sqlite_autoindex_rail_device_engineering_1,pk,1,0,"[('device_uuid', 0, 'BINARY')]",
+site.devices.current,rail_device_interface_engineering,ix_rail_device_interface_engineering_device,c,0,0,"[('device_uuid', 0, 'BINARY'), ('interface_key', 0, 'BINARY')]","CREATE INDEX ix_rail_device_interface_engineering_device
+    ON rail_device_interface_engineering(device_uuid, interface_key)"
+site.devices.current,rail_device_interface_engineering,sqlite_autoindex_rail_device_interface_engineering_1,pk,1,0,"[('device_uuid', 0, 'BINARY'), ('interface_key', 0, 'BINARY')]",
+site.devices.current,rail_infra_ac_service,sqlite_autoindex_rail_infra_ac_service_1,pk,1,0,"[('ac_device_uuid', 0, 'BINARY'), ('node_uid', 0, 'BINARY')]",
+site.devices.current,rail_infra_ap_assignment,ix_rail_infra_ap_assignment_station,c,0,0,"[('station_uid', 0, 'BINARY'), ('area_type', 0, 'BINARY'), ('direction', 0, 'BINARY'), ('section_uid', 0, 'BINARY')]","CREATE INDEX ix_rail_infra_ap_assignment_station
+    ON rail_infra_ap_assignment(station_uid, area_type, direction, section_uid)"
+site.devices.current,rail_infra_ap_assignment,sqlite_autoindex_rail_infra_ap_assignment_1,pk,1,0,"[('ap_identity_entity_id', 0, 'BINARY')]",
+site.devices.current,rail_infra_device_link,sqlite_autoindex_rail_infra_device_link_1,pk,1,0,"[('node_uid', 0, 'BINARY'), ('device_uuid', 0, 'BINARY')]",
+site.devices.current,rail_infra_device_project,sqlite_autoindex_rail_infra_device_project_1,pk,1,0,"[('device_uuid', 0, 'BINARY'), ('project_id', 0, 'BINARY')]",
+site.devices.current,rail_infra_device_section,ix_rail_infra_device_section_section,c,0,0,"[('section_uid', 0, 'BINARY')]","CREATE INDEX ix_rail_infra_device_section_section
+    ON rail_infra_device_section(section_uid)"
+site.devices.current,rail_infra_device_section,sqlite_autoindex_rail_infra_device_section_1,pk,1,0,"[('device_uuid', 0, 'BINARY'), ('section_uid', 0, 'BINARY')]",
+site.devices.current,rail_infra_node,uq_rail_infra_station_code,c,1,1,"[('code', 0, 'BINARY')]","CREATE UNIQUE INDEX uq_rail_infra_station_code
+    ON rail_infra_node(code) WHERE node_type = 'station' AND code <> ''"
+site.devices.current,rail_infra_node,sqlite_autoindex_rail_infra_node_1,pk,1,0,"[('node_uid', 0, 'BINARY')]",
+site.devices.current,rail_infra_node_layout,sqlite_autoindex_rail_infra_node_layout_1,pk,1,0,"[('node_uid', 0, 'BINARY')]",
+site.devices.current,rail_infra_node_name,ix_rail_infra_node_name,c,0,0,"[('node_uid', 0, 'BINARY')]",CREATE INDEX ix_rail_infra_node_name ON rail_infra_node_name(node_uid)
+site.devices.current,rail_infra_node_name,sqlite_autoindex_rail_infra_node_name_1,pk,1,0,"[('name_id', 0, 'BINARY')]",
+site.devices.current,rail_infra_node_project,sqlite_autoindex_rail_infra_node_project_1,pk,1,0,"[('node_uid', 0, 'BINARY'), ('project_id', 0, 'BINARY')]",
+site.devices.current,rail_infra_project,sqlite_autoindex_rail_infra_project_1,pk,1,0,"[('project_id', 0, 'BINARY')]",
+site.devices.current,rail_infra_relation_audit,sqlite_autoindex_rail_infra_relation_audit_1,pk,1,0,"[('audit_id', 0, 'BINARY')]",
+site.devices.current,rail_infra_relation_history,ix_rail_infra_relation_history_lookup,c,0,0,"[('relation_type', 0, 'BINARY'), ('relation_id', 0, 'BINARY'), ('changed_at', 1, 'BINARY')]","CREATE INDEX ix_rail_infra_relation_history_lookup
+    ON rail_infra_relation_history(relation_type, relation_id, changed_at DESC)"
+site.devices.current,rail_infra_relation_history,sqlite_autoindex_rail_infra_relation_history_1,pk,1,0,"[('event_id', 0, 'BINARY')]",
+site.devices.current,rail_infra_relation_state,ix_rail_infra_relation_state_type_source,c,0,0,"[('relation_type', 0, 'BINARY'), ('source_uid', 0, 'BINARY')]","CREATE INDEX ix_rail_infra_relation_state_type_source
+    ON rail_infra_relation_state(relation_type, source_uid)"
+site.devices.current,rail_infra_relation_state,sqlite_autoindex_rail_infra_relation_state_1,pk,1,0,"[('relation_id', 0, 'BINARY')]",
+site.devices.current,rail_infra_train,sqlite_autoindex_rail_infra_train_2,u,1,0,"[('train_no', 0, 'BINARY')]",
+site.devices.current,rail_infra_train,sqlite_autoindex_rail_infra_train_1,pk,1,0,"[('train_uid', 0, 'BINARY')]",
+site.devices.current,rail_infra_train_mr,uq_rail_infra_active_mr,c,1,1,"[('device_uuid', 0, 'BINARY')]","CREATE UNIQUE INDEX uq_rail_infra_active_mr
+    ON rail_infra_train_mr(device_uuid) WHERE active_to IS NULL"
+site.devices.current,rail_infra_train_mr,uq_rail_infra_active_train_position,c,1,1,"[('train_uid', 0, 'BINARY'), ('position', 0, 'BINARY')]","CREATE UNIQUE INDEX uq_rail_infra_active_train_position
+    ON rail_infra_train_mr(train_uid, position) WHERE active_to IS NULL"
+site.devices.current,rail_infra_train_mr,sqlite_autoindex_rail_infra_train_mr_1,pk,1,0,"[('assignment_id', 0, 'BINARY')]",
+site.devices.current,schema_metadata,sqlite_autoindex_schema_metadata_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.devices.current,station_online_summary_current,sqlite_autoindex_station_online_summary_current_1,pk,1,0,"[('site_name', 0, 'BINARY')]",
+site.devices.current,station_online_summary_recent,idx_station_online_summary_recent_key_time,c,0,0,"[('site_name', 0, 'BINARY'), ('changed_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_station_online_summary_recent_key_time
+    ON station_online_summary_recent(site_name, changed_at DESC, id DESC)"
+site.devices.current,station_online_summary_retention_meta,sqlite_autoindex_station_online_summary_retention_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.devices.current,trackside_ap_optical_lifecycle,idx_trackside_ap_optical_lifecycle_device,c,0,0,"[('site_id', 0, 'BINARY'), ('device_uid', 0, 'BINARY'), ('optical_interface', 0, 'BINARY')]","CREATE INDEX idx_trackside_ap_optical_lifecycle_device
+    ON trackside_ap_optical_lifecycle(site_id, device_uid, optical_interface)"
+site.devices.current,trackside_ap_optical_lifecycle,idx_trackside_ap_optical_lifecycle_ap,c,0,0,"[('site_id', 0, 'BINARY'), ('ap_uuid', 0, 'BINARY'), ('optical_interface', 0, 'BINARY')]","CREATE INDEX idx_trackside_ap_optical_lifecycle_ap
+    ON trackside_ap_optical_lifecycle(site_id, ap_uuid, optical_interface)"
+site.devices.current,trackside_ap_optical_lifecycle,idx_trackside_ap_optical_lifecycle_status,c,0,0,"[('site_id', 0, 'BINARY'), ('status', 0, 'BINARY')]","CREATE INDEX idx_trackside_ap_optical_lifecycle_status
+    ON trackside_ap_optical_lifecycle(site_id, status)"
+site.devices.current,trackside_ap_optical_lifecycle,sqlite_autoindex_trackside_ap_optical_lifecycle_1,u,1,0,"[('site_id', 0, 'BINARY'), ('ap_uuid', 0, 'BINARY'), ('optical_interface', 0, 'BINARY')]",
+site.devices.current,trackside_ap_view_cache,idx_trackside_ap_view_cache_interface,c,1,0,"[('site_id', 0, 'BINARY'), ('switch_uuid', 0, 'BINARY'), ('interface_name', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_trackside_ap_view_cache_interface
+    ON trackside_ap_view_cache(site_id, switch_uuid, interface_name)"
+site.devices.current,trackside_ap_view_cache,sqlite_autoindex_trackside_ap_view_cache_1,u,1,0,"[('cache_uuid', 0, 'BINARY')]",
+security.host_keys (global protected subtree),host_key_events,idx_host_key_events_identity,c,0,0,"[('device_id', 0, 'BINARY'), ('management_ip', 0, 'BINARY'), ('ssh_port', 0, 'BINARY'), ('created_at', 1, 'BINARY'), ('event_id', 1, 'BINARY')]","CREATE INDEX idx_host_key_events_identity
+    ON host_key_events(device_id, management_ip, ssh_port, created_at DESC, event_id DESC)"
+security.host_keys (global protected subtree),host_key_events,sqlite_autoindex_host_key_events_2,u,1,0,"[('pending_token', 0, 'BINARY'), ('event_type', 0, 'BINARY'), ('result', 0, 'BINARY')]",
+security.host_keys (global protected subtree),host_key_events,sqlite_autoindex_host_key_events_1,pk,1,0,"[('event_id', 0, 'BINARY')]",
+security.host_keys (global protected subtree),host_key_history,idx_host_key_history_identity,c,0,0,"[('device_id', 0, 'BINARY'), ('management_ip', 0, 'BINARY'), ('ssh_port', 0, 'BINARY'), ('observed_at', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_host_key_history_identity
+    ON host_key_history(device_id, management_ip, ssh_port, observed_at DESC, id DESC)"
+security.host_keys (global protected subtree),host_key_records,sqlite_autoindex_host_key_records_1,u,1,0,"[('device_id', 0, 'BINARY'), ('management_ip', 0, 'BINARY'), ('ssh_port', 0, 'BINARY')]",
+security.host_keys (global protected subtree),host_key_schema_meta,sqlite_autoindex_host_key_schema_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.ssh_relay.credentials,site_credentials,sqlite_autoindex_site_credentials_1,pk,1,0,"[('credential_ref', 0, 'BINARY')]",
+site.tasks.current,task_events,idx_task_events_task_sequence,c,0,0,"[('task_id', 0, 'BINARY'), ('sequence', 1, 'BINARY')]","CREATE INDEX idx_task_events_task_sequence
+    ON task_events(task_id, sequence DESC)"
+site.tasks.current,task_events,sqlite_autoindex_task_events_1,u,1,0,"[('event_id', 0, 'BINARY')]",
+site.tasks.current,task_result_blobs,sqlite_autoindex_task_result_blobs_1,pk,1,0,"[('content_sha256', 0, 'BINARY')]",
+site.tasks.current,task_results,idx_task_results_task_created,c,0,0,"[('task_id', 0, 'BINARY'), ('created_time', 1, 'BINARY'), ('result_id', 0, 'BINARY')]","CREATE INDEX idx_task_results_task_created
+    ON task_results(task_id, created_time DESC, result_id)"
+site.tasks.current,task_results,sqlite_autoindex_task_results_2,u,1,0,"[('task_id', 0, 'BINARY'), ('terminal_event_type', 0, 'BINARY'), ('sha256', 0, 'BINARY')]",
+site.tasks.current,task_results,sqlite_autoindex_task_results_1,pk,1,0,"[('result_id', 0, 'BINARY')]",
+site.tasks.current,task_retention_tombstones,sqlite_autoindex_task_retention_tombstones_1,pk,1,0,"[('task_id', 0, 'BINARY')]",
+site.tasks.current,task_schema_meta,sqlite_autoindex_task_schema_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.tasks.current,task_snapshots,idx_task_snapshots_visible_status_created_updated,c,0,0,"[('dismissed_at', 0, 'BINARY'), ('status', 0, 'BINARY'), ('created_time', 0, 'BINARY'), ('updated_time', 1, 'BINARY'), ('task_id', 1, 'BINARY')]","CREATE INDEX idx_task_snapshots_visible_status_created_updated ON task_snapshots(dismissed_at, status, created_time, updated_time DESC, task_id DESC)"
+site.tasks.current,task_snapshots,idx_task_snapshots_visible_updated,c,0,0,"[('dismissed_at', 0, 'BINARY'), ('updated_time', 1, 'BINARY')]","CREATE INDEX idx_task_snapshots_visible_updated ON task_snapshots(dismissed_at, updated_time DESC)"
+site.tasks.current,task_snapshots,idx_task_snapshots_site_type_status_updated,c,0,0,"[('site_name', 0, 'BINARY'), ('task_type', 0, 'BINARY'), ('status', 0, 'BINARY'), ('updated_time', 1, 'BINARY'), ('task_id', 1, 'BINARY')]","CREATE INDEX idx_task_snapshots_site_type_status_updated
+    ON task_snapshots(site_name, task_type, status, updated_time DESC, task_id DESC)"
+site.tasks.current,task_snapshots,idx_task_snapshots_file_filter,c,0,0,"[('task_type', 0, 'BINARY'), ('owner', 0, 'BINARY'), ('source', 0, 'BINARY'), ('site_name', 0, 'BINARY'), ('status', 0, 'BINARY'), ('updated_time', 1, 'BINARY')]","CREATE INDEX idx_task_snapshots_file_filter
+    ON task_snapshots(task_type, owner, source, site_name, status, updated_time DESC)"
+site.tasks.current,task_snapshots,idx_task_snapshots_type_updated,c,0,0,"[('task_type', 0, 'BINARY'), ('updated_time', 1, 'BINARY')]","CREATE INDEX idx_task_snapshots_type_updated
+    ON task_snapshots(task_type, updated_time DESC)"
+site.tasks.current,task_snapshots,idx_task_snapshots_status_updated,c,0,0,"[('status', 0, 'BINARY'), ('updated_time', 1, 'BINARY')]","CREATE INDEX idx_task_snapshots_status_updated
+    ON task_snapshots(status, updated_time DESC)"
+site.tasks.current,task_snapshots,sqlite_autoindex_task_snapshots_1,pk,1,0,"[('task_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_ac_basic_controls,sqlite_autoindex_ground_unattended_ac_basic_controls_1,pk,1,0,"[('device_uuid', 0, 'BINARY')]",
+site.ground.index,ground_unattended_ac_deltas,idx_ground_ac_deltas_run,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('controller_id', 0, 'BINARY'), ('created_at', 1, 'BINARY')]","CREATE INDEX idx_ground_ac_deltas_run
+ON ground_unattended_ac_deltas(site_id, run_id, controller_id, created_at DESC)"
+site.ground.index,ground_unattended_ac_deltas,sqlite_autoindex_ground_unattended_ac_deltas_1,u,1,0,"[('site_id', 0, 'BINARY'), ('snapshot_id', 0, 'BINARY'), ('entity_key', 0, 'BINARY'), ('change_type', 0, 'BINARY')]",
+site.ground.index,ground_unattended_ac_snapshots,idx_ground_history_ac_snapshots_time_desc,c,0,0,"[('site_id', 0, 'BINARY'), (None, 1, 'BINARY'), (None, 0, 'BINARY')]","CREATE INDEX idx_ground_history_ac_snapshots_time_desc ON ground_unattended_ac_snapshots(site_id, julianday(received_at) DESC, CAST(id AS TEXT) ASC)"
+site.ground.index,ground_unattended_ac_snapshots,idx_ground_ac_received,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('received_at', 0, 'BINARY'), ('train_id', 0, 'BINARY'), ('mr_id', 0, 'BINARY')]","CREATE INDEX idx_ground_ac_received
+ON ground_unattended_ac_snapshots(site_id, run_id, received_at, train_id, mr_id)"
+site.ground.index,ground_unattended_archives,idx_ground_archives_site_date,c,0,0,"[('site_id', 0, 'BINARY'), ('run_date', 1, 'BINARY')]","CREATE INDEX idx_ground_archives_site_date
+ON ground_unattended_archives(site_id, run_date DESC)"
+site.ground.index,ground_unattended_archives,sqlite_autoindex_ground_unattended_archives_2,u,1,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_archives,sqlite_autoindex_ground_unattended_archives_1,pk,1,0,"[('archive_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_boot_sessions,idx_ground_boot_device,c,0,0,"[('site_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY'), ('last_checked_at', 1, 'BINARY')]","CREATE INDEX idx_ground_boot_device
+ON ground_unattended_boot_sessions(site_id, device_uuid, last_checked_at DESC)"
+site.ground.index,ground_unattended_boot_sessions,sqlite_autoindex_ground_unattended_boot_sessions_1,pk,1,0,"[('boot_session_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_daily_queues,sqlite_autoindex_ground_unattended_daily_queues_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_deep_operations,idx_ground_history_deep_operations_time_desc,c,0,0,"[('site_id', 0, 'BINARY'), (None, 1, 'BINARY'), ('operation_id', 0, 'BINARY')]","CREATE INDEX idx_ground_history_deep_operations_time_desc ON ground_unattended_deep_operations(site_id, julianday(started_at) DESC, operation_id ASC)"
+site.ground.index,ground_unattended_deep_operations,idx_ground_deep_active,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('state', 0, 'BINARY'), ('train_id', 0, 'BINARY')]","CREATE INDEX idx_ground_deep_active
+ON ground_unattended_deep_operations(site_id, run_id, state, train_id)"
+site.ground.index,ground_unattended_deep_operations,sqlite_autoindex_ground_unattended_deep_operations_1,pk,1,0,"[('operation_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_delete_operations,idx_ground_delete_operations_run,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('started_at', 1, 'BINARY')]","CREATE INDEX idx_ground_delete_operations_run
+ON ground_unattended_delete_operations(site_id, run_id, started_at DESC)"
+site.ground.index,ground_unattended_delete_operations,sqlite_autoindex_ground_unattended_delete_operations_1,pk,1,0,"[('operation_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_events,idx_ground_history_events_time_desc,c,0,0,"[('site_id', 0, 'BINARY'), (None, 1, 'BINARY'), (None, 0, 'BINARY')]","CREATE INDEX idx_ground_history_events_time_desc ON ground_unattended_events(site_id, julianday(ts) DESC, CAST(id AS TEXT) ASC)"
+site.ground.index,ground_unattended_events,idx_ground_events_dedup,c,1,1,"[('site_id', 0, 'BINARY'), ('dedup_key', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_ground_events_dedup
+                ON ground_unattended_events(site_id, dedup_key)
+                WHERE dedup_key <> ''
+                "
+site.ground.index,ground_unattended_events,idx_ground_events_timeline,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('ts', 1, 'BINARY'), ('event_type', 0, 'BINARY')]","CREATE INDEX idx_ground_events_timeline
+ON ground_unattended_events(site_id, run_id, ts DESC, event_type)"
+site.ground.index,ground_unattended_health_events,idx_ground_health_events,c,0,0,"[('site_id', 0, 'BINARY'), ('ts', 1, 'BINARY'), ('severity', 0, 'BINARY')]","CREATE INDEX idx_ground_health_events
+ON ground_unattended_health_events(site_id, ts DESC, severity)"
+site.ground.index,ground_unattended_heartbeat_config,sqlite_autoindex_ground_unattended_heartbeat_config_1,pk,1,0,"[('site_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_heartbeat_inventory_state,sqlite_autoindex_ground_unattended_heartbeat_inventory_state_1,pk,1,0,"[('site_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_heartbeat_projection,sqlite_autoindex_ground_unattended_heartbeat_projection_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('file_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_heartbeat_states,idx_ground_history_heartbeat_states_time_desc,c,0,0,"[('site_id', 0, 'BINARY'), (None, 1, 'BINARY'), (None, 0, 'BINARY')]","CREATE INDEX idx_ground_history_heartbeat_states_time_desc ON ground_unattended_heartbeat_states(site_id, julianday(updated_at) DESC, run_id || ':' || entity_id ASC)"
+site.ground.index,ground_unattended_heartbeat_states,idx_ground_heartbeat_states_query,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('entity_type', 0, 'BINARY'), ('updated_at', 1, 'BINARY')]","CREATE INDEX idx_ground_heartbeat_states_query
+ON ground_unattended_heartbeat_states(site_id, run_id, entity_type, updated_at DESC)"
+site.ground.index,ground_unattended_heartbeat_states,sqlite_autoindex_ground_unattended_heartbeat_states_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('entity_type', 0, 'BINARY'), ('entity_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_mr_runtime_states,idx_ground_mr_runtime_query,c,0,0,"[('site_id', 0, 'BINARY'), ('radio_overall_state', 0, 'BINARY'), ('updated_at', 1, 'BINARY')]","CREATE INDEX idx_ground_mr_runtime_query
+ON ground_unattended_mr_runtime_states(site_id, radio_overall_state, updated_at DESC)"
+site.ground.index,ground_unattended_mr_runtime_states,sqlite_autoindex_ground_unattended_mr_runtime_states_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY')]",
+site.ground.index,ground_unattended_operations,idx_ground_operations_active,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('operation_state', 0, 'BINARY'), ('updated_at', 1, 'BINARY')]","CREATE INDEX idx_ground_operations_active
+ON ground_unattended_operations(site_id, run_id, operation_state, updated_at DESC)"
+site.ground.index,ground_unattended_operations,sqlite_autoindex_ground_unattended_operations_1,pk,1,0,"[('operation_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_ping_loss_intervals,idx_ground_ping_loss_event_key,c,1,1,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('event_key', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_ground_ping_loss_event_key
+                ON ground_unattended_ping_loss_intervals(site_id, run_id, event_key)
+                WHERE event_key <> ''
+                "
+site.ground.index,ground_unattended_ping_loss_intervals,idx_ground_ping_loss_intervals_query,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('started_at', 1, 'BINARY')]","CREATE INDEX idx_ground_ping_loss_intervals_query
+ON ground_unattended_ping_loss_intervals(site_id, run_id, started_at DESC)"
+site.ground.index,ground_unattended_ping_segments,idx_ground_ping_segments_run,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('started_at', 0, 'BINARY')]","CREATE INDEX idx_ground_ping_segments_run
+ON ground_unattended_ping_segments(site_id, run_id, started_at)"
+site.ground.index,ground_unattended_ping_segments,sqlite_autoindex_ground_unattended_ping_segments_1,pk,1,0,"[('segment_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_ping_summaries,idx_ground_history_ping_summaries_time_desc,c,0,0,"[('site_id', 0, 'BINARY'), (None, 1, 'BINARY'), (None, 0, 'BINARY')]","CREATE INDEX idx_ground_history_ping_summaries_time_desc ON ground_unattended_ping_summaries(site_id, julianday(bucket_start) DESC, CAST(id AS TEXT) ASC)"
+site.ground.index,ground_unattended_ping_summaries,idx_ground_ping_summary_query,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('bucket_kind', 0, 'BINARY'), ('train_id', 0, 'BINARY'), ('mr_id', 0, 'BINARY'), ('bucket_start', 1, 'BINARY')]","CREATE INDEX idx_ground_ping_summary_query
+ON ground_unattended_ping_summaries(site_id, run_id, bucket_kind, train_id, mr_id, bucket_start DESC)"
+site.ground.index,ground_unattended_ping_summaries,sqlite_autoindex_ground_unattended_ping_summaries_1,u,1,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('bucket_kind', 0, 'BINARY'), ('bucket_start', 0, 'BINARY'), ('target_ip', 0, 'BINARY'), ('ap_identity', 0, 'BINARY')]",
+site.ground.index,ground_unattended_ping_target_activations,idx_ground_ping_target_activations,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('active', 0, 'BINARY'), ('updated_at', 0, 'BINARY')]","CREATE INDEX idx_ground_ping_target_activations
+ON ground_unattended_ping_target_activations(site_id, run_id, active, updated_at)"
+site.ground.index,ground_unattended_ping_target_activations,sqlite_autoindex_ground_unattended_ping_target_activations_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('target_ip', 0, 'BINARY')]",
+site.ground.index,ground_unattended_position_reconciliations,idx_ground_position_reconciliation_run,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('state', 0, 'BINARY'), ('observed_at', 1, 'BINARY')]","CREATE INDEX idx_ground_position_reconciliation_run
+ON ground_unattended_position_reconciliations(site_id, run_id, state, observed_at DESC)"
+site.ground.index,ground_unattended_position_reconciliations,sqlite_autoindex_ground_unattended_position_reconciliations_1,u,1,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('mr_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_priority_trains,sqlite_autoindex_ground_unattended_priority_trains_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('train_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_profiles,sqlite_autoindex_ground_unattended_profiles_1,pk,1,0,"[('site_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_quick_ping_events,idx_ground_quick_ping_events_run,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('ts', 1, 'BINARY'), ('id', 1, 'BINARY')]","CREATE INDEX idx_ground_quick_ping_events_run
+ON ground_unattended_quick_ping_events(site_id, run_id, ts DESC, id DESC)"
+site.ground.index,ground_unattended_quick_ping_ip_reservations,sqlite_autoindex_ground_unattended_quick_ping_ip_reservations_1,pk,1,0,"[('lock_key', 0, 'BINARY')]",
+site.ground.index,ground_unattended_quick_ping_runs,idx_ground_history_quick_ping_runs_time_desc,c,0,0,"[('site_id', 0, 'BINARY'), (None, 1, 'BINARY'), ('run_id', 0, 'BINARY')]","CREATE INDEX idx_ground_history_quick_ping_runs_time_desc ON ground_unattended_quick_ping_runs(site_id, julianday(started_at) DESC, run_id ASC)"
+site.ground.index,ground_unattended_quick_ping_runs,idx_ground_quick_ping_runs_list,c,0,0,"[('site_id', 0, 'BINARY'), ('started_at', 1, 'BINARY'), ('run_id', 1, 'BINARY')]","CREATE INDEX idx_ground_quick_ping_runs_list
+ON ground_unattended_quick_ping_runs(site_id, started_at DESC, run_id DESC)"
+site.ground.index,ground_unattended_quick_ping_runs,sqlite_autoindex_ground_unattended_quick_ping_runs_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_quick_ping_stats,idx_ground_quick_ping_stats_run,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('target_ip', 0, 'BINARY')]","CREATE INDEX idx_ground_quick_ping_stats_run
+ON ground_unattended_quick_ping_stats(site_id, run_id, target_ip)"
+site.ground.index,ground_unattended_quick_ping_stats,sqlite_autoindex_ground_unattended_quick_ping_stats_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('target_ip', 0, 'BINARY')]",
+site.ground.index,ground_unattended_quick_ping_target_runtime,sqlite_autoindex_ground_unattended_quick_ping_target_runtime_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('target_ip', 0, 'BINARY')]",
+site.ground.index,ground_unattended_radio_correlations,idx_ground_radio_correlations_device,c,0,0,"[('site_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY'), ('created_at', 1, 'BINARY')]","CREATE INDEX idx_ground_radio_correlations_device
+ON ground_unattended_radio_correlations(site_id, device_uuid, created_at DESC)"
+site.ground.index,ground_unattended_radio_correlations,sqlite_autoindex_ground_unattended_radio_correlations_2,u,1,0,"[('site_id', 0, 'BINARY'), ('cfg_event_id', 0, 'BINARY'), ('ifnet_event_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_radio_correlations,sqlite_autoindex_ground_unattended_radio_correlations_1,pk,1,0,"[('correlation_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_radio_interface_states,idx_ground_radio_state_query,c,0,0,"[('site_id', 0, 'BINARY'), ('current_state', 0, 'BINARY'), ('updated_at', 1, 'BINARY')]","CREATE INDEX idx_ground_radio_state_query
+ON ground_unattended_radio_interface_states(site_id, current_state, updated_at DESC)"
+site.ground.index,ground_unattended_radio_interface_states,sqlite_autoindex_ground_unattended_radio_interface_states_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY'), ('interface_name', 0, 'BINARY')]",
+site.ground.index,ground_unattended_raw_files,idx_ground_history_raw_files_time_desc,c,0,0,"[('site_id', 0, 'BINARY'), (None, 1, 'BINARY'), ('file_id', 0, 'BINARY')]","CREATE INDEX idx_ground_history_raw_files_time_desc ON ground_unattended_raw_files(site_id, julianday(start_time) DESC, file_id ASC)"
+site.ground.index,ground_unattended_raw_files,idx_ground_raw_files_run_query,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('data_type', 0, 'BINARY'), ('train_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY'), ('mr_role', 0, 'BINARY'), ('start_time', 0, 'BINARY'), ('end_time', 0, 'BINARY')]","CREATE INDEX idx_ground_raw_files_run_query
+ON ground_unattended_raw_files(
+    site_id, run_id, data_type, train_id, device_uuid, mr_role, start_time, end_time
+)"
+site.ground.index,ground_unattended_raw_files,idx_ground_raw_files_query,c,0,0,"[('site_id', 0, 'BINARY'), ('data_type', 0, 'BINARY'), ('start_time', 1, 'BINARY'), ('status', 0, 'BINARY')]","CREATE INDEX idx_ground_raw_files_query
+ON ground_unattended_raw_files(site_id, data_type, start_time DESC, status)"
+site.ground.index,ground_unattended_raw_files,sqlite_autoindex_ground_unattended_raw_files_2,u,1,0,"[('site_id', 0, 'BINARY'), ('relative_path', 0, 'BINARY')]",
+site.ground.index,ground_unattended_raw_files,sqlite_autoindex_ground_unattended_raw_files_1,pk,1,0,"[('file_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_run_sessions,idx_ground_run_sessions_run,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('started_at', 0, 'BINARY')]","CREATE INDEX idx_ground_run_sessions_run
+ON ground_unattended_run_sessions(site_id, run_id, started_at)"
+site.ground.index,ground_unattended_run_sessions,idx_ground_run_sessions_day,c,0,0,"[('site_id', 0, 'BINARY'), ('run_date', 0, 'BINARY'), ('started_at', 0, 'BINARY')]","CREATE INDEX idx_ground_run_sessions_day
+ON ground_unattended_run_sessions(site_id, run_date, started_at)"
+site.ground.index,ground_unattended_run_sessions,sqlite_autoindex_ground_unattended_run_sessions_1,pk,1,0,"[('session_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_runs,idx_ground_history_runs_time_desc,c,0,0,"[('site_id', 0, 'BINARY'), (None, 1, 'BINARY'), ('run_id', 0, 'BINARY')]","CREATE INDEX idx_ground_history_runs_time_desc ON ground_unattended_runs(site_id, julianday(COALESCE(NULLIF(actual_started_at,''),created_at)) DESC, run_id ASC)"
+site.ground.index,ground_unattended_runs,idx_ground_runs_site_state,c,0,0,"[('site_id', 0, 'BINARY'), ('state', 0, 'BINARY'), ('updated_at', 1, 'BINARY')]","CREATE INDEX idx_ground_runs_site_state
+ON ground_unattended_runs(site_id, state, updated_at DESC)"
+site.ground.index,ground_unattended_runs,sqlite_autoindex_ground_unattended_runs_1,pk,1,0,"[('run_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_schema,sqlite_autoindex_ground_unattended_schema_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.ground.index,ground_unattended_syslog_config_audits,idx_ground_config_audit_device,c,0,0,"[('site_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY'), ('checked_at', 1, 'BINARY')]","CREATE INDEX idx_ground_config_audit_device
+ON ground_unattended_syslog_config_audits(site_id, device_uuid, checked_at DESC)"
+site.ground.index,ground_unattended_syslog_config_audits,sqlite_autoindex_ground_unattended_syslog_config_audits_1,pk,1,0,"[('audit_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_syslog_position_states,idx_ground_syslog_position_train,c,0,0,"[('site_id', 0, 'BINARY'), ('train_id', 0, 'BINARY'), ('mr_role', 0, 'BINARY'), ('updated_at', 1, 'BINARY')]","CREATE INDEX idx_ground_syslog_position_train
+ON ground_unattended_syslog_position_states(site_id, train_id, mr_role, updated_at DESC)"
+site.ground.index,ground_unattended_syslog_position_states,sqlite_autoindex_ground_unattended_syslog_position_states_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY')]",
+site.ground.index,ground_unattended_train_endpoints,idx_ground_endpoints_ip,c,0,0,"[('site_id', 0, 'BINARY'), ('management_ip', 0, 'BINARY'), ('binding_status', 0, 'BINARY')]","CREATE INDEX idx_ground_endpoints_ip
+ON ground_unattended_train_endpoints(site_id, management_ip, binding_status)"
+site.ground.index,ground_unattended_train_endpoints,idx_ground_endpoints_active_role,c,1,1,"[('site_id', 0, 'BINARY'), ('train_id', 0, 'BINARY'), ('mr_role', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_ground_endpoints_active_role
+ON ground_unattended_train_endpoints(site_id, train_id, mr_role)
+WHERE binding_status='ACTIVE'"
+site.ground.index,ground_unattended_train_endpoints,sqlite_autoindex_ground_unattended_train_endpoints_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY')]",
+site.ground.index,ground_unattended_train_inventory,idx_ground_inventory_site_status,c,0,0,"[('site_id', 0, 'BINARY'), ('inventory_status', 0, 'BINARY'), ('train_no', 0, 'BINARY')]","CREATE INDEX idx_ground_inventory_site_status
+ON ground_unattended_train_inventory(site_id, inventory_status, train_no)"
+site.ground.index,ground_unattended_train_inventory,sqlite_autoindex_ground_unattended_train_inventory_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('train_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_train_policies,sqlite_autoindex_ground_unattended_train_policies_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('train_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_train_runs,idx_ground_history_train_runs_time_desc,c,0,0,"[('site_id', 0, 'BINARY'), (None, 1, 'BINARY'), (None, 0, 'BINARY')]","CREATE INDEX idx_ground_history_train_runs_time_desc ON ground_unattended_train_runs(site_id, julianday(updated_at) DESC, run_id || ':' || train_id ASC)"
+site.ground.index,ground_unattended_train_runs,idx_ground_train_runs_coverage,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('coverage_status', 0, 'BINARY'), ('priority', 1, 'BINARY'), ('attempt_count', 0, 'BINARY')]","CREATE INDEX idx_ground_train_runs_coverage
+ON ground_unattended_train_runs(site_id, run_id, coverage_status, priority DESC, attempt_count)"
+site.ground.index,ground_unattended_train_runs,sqlite_autoindex_ground_unattended_train_runs_1,pk,1,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('train_id', 0, 'BINARY')]",
+site.ground.index,ground_unattended_wmesh_events,idx_ground_history_wmesh_events_time_desc,c,0,0,"[('site_id', 0, 'BINARY'), (None, 1, 'BINARY'), (None, 0, 'BINARY')]","CREATE INDEX idx_ground_history_wmesh_events_time_desc ON ground_unattended_wmesh_events(site_id, julianday(receive_time) DESC, CAST(id AS TEXT) ASC)"
+site.ground.index,ground_unattended_wmesh_events,idx_ground_syslog_event_dedup,c,1,1,"[('site_id', 0, 'BINARY'), ('dedup_key', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_ground_syslog_event_dedup
+                ON ground_unattended_wmesh_events(site_id, dedup_key)
+                WHERE dedup_key <> ''
+                "
+site.ground.index,ground_unattended_wmesh_events,idx_ground_syslog_control_events,c,0,0,"[('site_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY'), ('event_family', 0, 'BINARY'), ('event_time', 1, 'BINARY')]","CREATE INDEX idx_ground_syslog_control_events
+                ON ground_unattended_wmesh_events(
+                    site_id, device_uuid, event_family, event_time DESC
+                )
+                "
+site.ground.index,ground_unattended_wmesh_events,idx_ground_wmesh_raw_line,c,0,0,"[('site_id', 0, 'BINARY'), ('raw_file_id', 0, 'BINARY'), ('raw_line_number', 0, 'BINARY')]","CREATE INDEX idx_ground_wmesh_raw_line ON ground_unattended_wmesh_events(site_id, raw_file_id, raw_line_number)"
+site.ground.index,ground_unattended_wmesh_events,idx_ground_wmesh_device_latest,c,0,0,"[('site_id', 0, 'BINARY'), ('device_uuid', 0, 'BINARY'), ('receive_time', 1, 'BINARY')]","CREATE INDEX idx_ground_wmesh_device_latest
+ON ground_unattended_wmesh_events(site_id, device_uuid, receive_time DESC)"
+site.ground.index,ground_unattended_wmesh_events,idx_ground_wmesh_timeline,c,0,0,"[('site_id', 0, 'BINARY'), ('run_id', 0, 'BINARY'), ('receive_time', 1, 'BINARY'), ('train_id', 0, 'BINARY')]","CREATE INDEX idx_ground_wmesh_timeline
+ON ground_unattended_wmesh_events(site_id, run_id, receive_time DESC, train_id)"
+site.ground.probe_facts,ingested_segment,sqlite_autoindex_ingested_segment_1,pk,1,0,"[('source', 0, 'BINARY'), ('segment_id', 0, 'BINARY')]",
+site.ground.probe_facts,minute_fact,sqlite_autoindex_minute_fact_1,pk,1,0,"[('minute', 0, 'BINARY'), ('source', 0, 'BINARY'), ('train_id', 0, 'BINARY'), ('mr_id', 0, 'BINARY'), ('mr_role', 0, 'BINARY'), ('target_ip', 0, 'BINARY'), ('line_id', 0, 'BINARY'), ('direction', 0, 'BINARY'), ('station_id', 0, 'BINARY'), ('section_id', 0, 'BINARY'), ('ap_id', 0, 'BINARY'), ('ap_mac', 0, 'BINARY'), ('ap_region_id', 0, 'BINARY'), ('design_point_id', 0, 'BINARY'), ('switch_id', 0, 'BINARY'), ('switch_interface', 0, 'BINARY'), ('location_snapshot_id', 0, 'BINARY'), ('position_quality', 0, 'BINARY'), ('mileage', 0, 'BINARY'), ('transition_context', 0, 'BINARY')]",
+site.mesh.catalog,mesh_session_index,idx_mesh_session_index_warning,c,0,0,"[('warning_count', 0, 'BINARY'), ('analysis_time', 1, 'BINARY')]","CREATE INDEX idx_mesh_session_index_warning ON mesh_session_index(warning_count, analysis_time DESC)"
+site.mesh.catalog,mesh_session_index,idx_mesh_session_index_mr,c,0,0,"[('mr_id', 0, 'BINARY'), ('source_file_id', 0, 'BINARY')]","CREATE INDEX idx_mesh_session_index_mr ON mesh_session_index(mr_id, source_file_id)"
+site.mesh.catalog,mesh_session_index,idx_mesh_session_index_analysis_time,c,0,0,"[('analysis_time', 1, 'BINARY'), ('session_id', 1, 'BINARY')]","CREATE INDEX idx_mesh_session_index_analysis_time ON mesh_session_index(analysis_time DESC, session_id DESC)"
+site.mesh.catalog,mesh_session_index,sqlite_autoindex_mesh_session_index_2,u,1,0,"[('mr_id', 0, 'BINARY'), ('source_file_id', 0, 'BINARY')]",
+site.mesh.catalog,mesh_session_index,sqlite_autoindex_mesh_session_index_1,pk,1,0,"[('session_id', 0, 'BINARY')]",
+site.mesh.catalog,mesh_source_fingerprints,idx_mesh_source_fingerprints_raw,c,0,0,"[('raw_sha256', 0, 'BINARY')]",CREATE INDEX idx_mesh_source_fingerprints_raw ON mesh_source_fingerprints(raw_sha256)
+site.mesh.catalog,mesh_source_fingerprints,sqlite_autoindex_mesh_source_fingerprints_1,pk,1,0,"[('content_sha256', 0, 'BINARY'), ('mr_id', 0, 'BINARY'), ('source_file_id', 0, 'BINARY')]",
+site.mesh.catalog,mesh_source_lifecycle,idx_mesh_source_lifecycle_health,c,0,0,"[('health_status', 0, 'BINARY'), ('updated_at', 1, 'BINARY')]","CREATE INDEX idx_mesh_source_lifecycle_health ON mesh_source_lifecycle(health_status, updated_at DESC)"
+site.mesh.catalog,mesh_source_lifecycle,sqlite_autoindex_mesh_source_lifecycle_1,pk,1,0,"[('session_id', 0, 'BINARY')]",
+site.mesh.catalog,mesh_source_lifecycle_events,idx_mesh_source_lifecycle_events_session,c,0,0,"[('session_id', 0, 'BINARY'), ('event_id', 1, 'BINARY')]","CREATE INDEX idx_mesh_source_lifecycle_events_session ON mesh_source_lifecycle_events(session_id, event_id DESC)"
+site.mesh.catalog,mr_profiles,sqlite_autoindex_mr_profiles_3,u,1,0,"[('safe_folder_name', 0, 'BINARY')]",
+site.mesh.catalog,mr_profiles,sqlite_autoindex_mr_profiles_2,u,1,0,"[('display_name', 0, 'BINARY')]",
+site.mesh.catalog,mr_profiles,sqlite_autoindex_mr_profiles_1,pk,1,0,"[('mr_id', 0, 'BINARY')]",
+site.mesh.catalog,schema_meta,sqlite_autoindex_schema_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.mesh.aggregate,active_points,idx_active_points_source_radio_time_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('sample_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_active_points_source_radio_time_id ON active_points(source_file_id, radio, sample_time, id)"
+site.mesh.aggregate,active_points,idx_active_segment,c,0,0,"[('segment_id', 0, 'BINARY')]",CREATE INDEX idx_active_segment ON active_points(segment_id)
+site.mesh.aggregate,active_points,idx_active_peer_time,c,0,0,"[('peer_mac_normalized', 0, 'BINARY'), ('sample_time', 0, 'BINARY')]","CREATE INDEX idx_active_peer_time ON active_points(peer_mac_normalized, sample_time)"
+site.mesh.aggregate,active_points,idx_active_time,c,0,0,"[('sample_time', 0, 'BINARY')]",CREATE INDEX idx_active_time ON active_points(sample_time)
+site.mesh.aggregate,active_points,sqlite_autoindex_active_points_1,u,1,0,"[('link_id', 0, 'BINARY')]",
+site.mesh.aggregate,active_segments,idx_active_segments_source_radio_start_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('start_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_active_segments_source_radio_start_id ON active_segments(source_file_id, radio, start_time, id)"
+site.mesh.aggregate,active_segments,idx_segments_time,c,0,0,"[('start_time', 0, 'BINARY'), ('end_time', 0, 'BINARY')]","CREATE INDEX idx_segments_time ON active_segments(start_time, end_time)"
+site.mesh.aggregate,mesh_links,idx_mesh_links_record_order,c,0,0,"[('source_file_order', 0, 'BINARY'), ('record_seq', 0, 'BINARY'), ('source_line_number', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_mesh_links_record_order ON mesh_links(source_file_order, record_seq, source_line_number, id)"
+site.mesh.aggregate,mesh_links,idx_mesh_links_source_peer_radio_time_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('peer_mac_normalized', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('sample_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_mesh_links_source_peer_radio_time_id ON mesh_links(source_file_id, peer_mac_normalized, radio, sample_time, id)"
+site.mesh.aggregate,mesh_links,idx_mesh_links_source_state_radio_time_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('link_state', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('sample_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_mesh_links_source_state_radio_time_id ON mesh_links(source_file_id, link_state, radio, sample_time, id)"
+site.mesh.aggregate,mesh_links,idx_mesh_links_source_time_radio_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('sample_time', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_mesh_links_source_time_radio_id ON mesh_links(source_file_id, sample_time, radio, id)"
+site.mesh.aggregate,mesh_links,idx_mesh_links_source_radio_time_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('sample_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_mesh_links_source_radio_time_id ON mesh_links(source_file_id, radio, sample_time, id)"
+site.mesh.aggregate,mesh_links,idx_links_peer_site,c,0,0,"[('peer_site', 0, 'BINARY')]",CREATE INDEX idx_links_peer_site ON mesh_links(peer_site)
+site.mesh.aggregate,mesh_links,idx_links_peer_ap,c,0,0,"[('peer_ap_name', 0, 'BINARY')]",CREATE INDEX idx_links_peer_ap ON mesh_links(peer_ap_name)
+site.mesh.aggregate,mesh_links,idx_links_peer_time,c,0,0,"[('peer_mac_normalized', 0, 'BINARY'), ('sample_time', 0, 'BINARY')]","CREATE INDEX idx_links_peer_time ON mesh_links(peer_mac_normalized, sample_time)"
+site.mesh.aggregate,mesh_links,idx_links_state_time,c,0,0,"[('link_state', 0, 'BINARY'), ('sample_time', 0, 'BINARY')]","CREATE INDEX idx_links_state_time ON mesh_links(link_state, sample_time)"
+site.mesh.aggregate,mesh_links,idx_links_time,c,0,0,"[('sample_time', 0, 'BINARY')]",CREATE INDEX idx_links_time ON mesh_links(sample_time)
+site.mesh.aggregate,mesh_links,idx_links_sample,c,0,0,"[('sample_id', 0, 'BINARY')]",CREATE INDEX idx_links_sample ON mesh_links(sample_id)
+site.mesh.aggregate,mesh_links,sqlite_autoindex_mesh_links_1,u,1,0,"[('record_fingerprint', 0, 'BINARY')]",
+site.mesh.aggregate,mesh_peer_mapping,idx_mesh_peer_mapping_site,c,0,0,"[('peer_site', 0, 'BINARY')]",CREATE INDEX idx_mesh_peer_mapping_site ON mesh_peer_mapping(peer_site)
+site.mesh.aggregate,mesh_peer_mapping,idx_mesh_peer_mapping_ap,c,0,0,"[('peer_ap_name', 0, 'BINARY')]",CREATE INDEX idx_mesh_peer_mapping_ap ON mesh_peer_mapping(peer_ap_name)
+site.mesh.aggregate,mesh_peer_mapping,sqlite_autoindex_mesh_peer_mapping_1,pk,1,0,"[('peer_mac_normalized', 0, 'BINARY')]",
+site.mesh.aggregate,mesh_peer_resolve_cache,idx_mesh_peer_resolve_cache_site,c,0,0,"[('peer_site', 0, 'BINARY')]",CREATE INDEX idx_mesh_peer_resolve_cache_site ON mesh_peer_resolve_cache(peer_site)
+site.mesh.aggregate,mesh_peer_resolve_cache,idx_mesh_peer_resolve_cache_ap,c,0,0,"[('peer_ap_name', 0, 'BINARY')]",CREATE INDEX idx_mesh_peer_resolve_cache_ap ON mesh_peer_resolve_cache(peer_ap_name)
+site.mesh.aggregate,mesh_peer_resolve_cache,sqlite_autoindex_mesh_peer_resolve_cache_1,pk,1,0,"[('peer_mac', 0, 'BINARY')]",
+site.mesh.aggregate,mesh_sessions,idx_sessions_peer,c,0,0,"[('radio', 0, 'BINARY'), ('peer_mac_normalized', 0, 'BINARY')]","CREATE INDEX idx_sessions_peer ON mesh_sessions(radio, peer_mac_normalized)"
+site.mesh.aggregate,mesh_sessions,sqlite_autoindex_mesh_sessions_1,pk,1,0,"[('session_id', 0, 'BINARY')]",
+site.mesh.aggregate,meta,sqlite_autoindex_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.mesh.aggregate,parse_issues,idx_parse_issues_source_file,c,0,0,"[('source_file_id', 0, 'BINARY')]",CREATE INDEX idx_parse_issues_source_file ON parse_issues(source_file_id)
+site.mesh.aggregate,samples,idx_samples_time,c,0,0,"[('sample_time', 0, 'BINARY')]",CREATE INDEX idx_samples_time ON samples(sample_time)
+site.mesh.aggregate,samples,sqlite_autoindex_samples_1,u,1,0,"[('source_file_id', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('sample_time', 0, 'BINARY'), ('timestamp_tag', 0, 'BINARY')]",
+site.mesh.aggregate,schema_meta,sqlite_autoindex_schema_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.mesh.aggregate,source_files,idx_source_content_sha_unique,c,1,1,"[('content_sha256', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_source_content_sha_unique
+                ON source_files(content_sha256)
+                WHERE COALESCE(content_sha256, '') != ''
+                "
+site.mesh.aggregate,source_files,idx_source_sha,c,0,0,"[('sha256', 0, 'BINARY')]",CREATE INDEX idx_source_sha ON source_files(sha256)
+site.mesh.aggregate,source_files,sqlite_autoindex_source_files_1,u,1,0,"[('sha256', 0, 'BINARY')]",
+site.mesh.aggregate,switch_events,idx_switch_events_source_type_time_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('event_type', 0, 'BINARY'), ('event_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_switch_events_source_type_time_id ON switch_events(source_file_id, event_type, event_time, id)"
+site.mesh.aggregate,switch_events,idx_switch_events_source_time_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('event_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_switch_events_source_time_id ON switch_events(source_file_id, event_time, id)"
+site.mesh.aggregate,switch_events,idx_switch_events_source_radio_time_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('event_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_switch_events_source_radio_time_id ON switch_events(source_file_id, radio, event_time, id)"
+site.mesh.aggregate,switch_events,idx_switch_time,c,0,0,"[('event_time', 0, 'BINARY')]",CREATE INDEX idx_switch_time ON switch_events(event_time)
+site.mesh.source_detail,active_points,idx_active_points_source_radio_time_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('sample_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_active_points_source_radio_time_id ON active_points(source_file_id, radio, sample_time, id)"
+site.mesh.source_detail,active_points,idx_active_segment,c,0,0,"[('segment_id', 0, 'BINARY')]",CREATE INDEX idx_active_segment ON active_points(segment_id)
+site.mesh.source_detail,active_points,idx_active_peer_time,c,0,0,"[('peer_mac_normalized', 0, 'BINARY'), ('sample_time', 0, 'BINARY')]","CREATE INDEX idx_active_peer_time ON active_points(peer_mac_normalized, sample_time)"
+site.mesh.source_detail,active_points,idx_active_time,c,0,0,"[('sample_time', 0, 'BINARY')]",CREATE INDEX idx_active_time ON active_points(sample_time)
+site.mesh.source_detail,active_points,sqlite_autoindex_active_points_1,u,1,0,"[('link_id', 0, 'BINARY')]",
+site.mesh.source_detail,active_segments,idx_active_segments_source_radio_start_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('start_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_active_segments_source_radio_start_id ON active_segments(source_file_id, radio, start_time, id)"
+site.mesh.source_detail,active_segments,idx_segments_time,c,0,0,"[('start_time', 0, 'BINARY'), ('end_time', 0, 'BINARY')]","CREATE INDEX idx_segments_time ON active_segments(start_time, end_time)"
+site.mesh.source_detail,mesh_links,idx_mesh_links_record_order,c,0,0,"[('source_file_order', 0, 'BINARY'), ('record_seq', 0, 'BINARY'), ('source_line_number', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_mesh_links_record_order ON mesh_links(source_file_order, record_seq, source_line_number, id)"
+site.mesh.source_detail,mesh_links,idx_mesh_links_source_peer_radio_time_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('peer_mac_normalized', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('sample_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_mesh_links_source_peer_radio_time_id ON mesh_links(source_file_id, peer_mac_normalized, radio, sample_time, id)"
+site.mesh.source_detail,mesh_links,idx_mesh_links_source_state_radio_time_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('link_state', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('sample_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_mesh_links_source_state_radio_time_id ON mesh_links(source_file_id, link_state, radio, sample_time, id)"
+site.mesh.source_detail,mesh_links,idx_mesh_links_source_time_radio_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('sample_time', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_mesh_links_source_time_radio_id ON mesh_links(source_file_id, sample_time, radio, id)"
+site.mesh.source_detail,mesh_links,idx_mesh_links_source_radio_time_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('sample_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_mesh_links_source_radio_time_id ON mesh_links(source_file_id, radio, sample_time, id)"
+site.mesh.source_detail,mesh_links,idx_links_peer_site,c,0,0,"[('peer_site', 0, 'BINARY')]",CREATE INDEX idx_links_peer_site ON mesh_links(peer_site)
+site.mesh.source_detail,mesh_links,idx_links_peer_ap,c,0,0,"[('peer_ap_name', 0, 'BINARY')]",CREATE INDEX idx_links_peer_ap ON mesh_links(peer_ap_name)
+site.mesh.source_detail,mesh_links,idx_links_peer_time,c,0,0,"[('peer_mac_normalized', 0, 'BINARY'), ('sample_time', 0, 'BINARY')]","CREATE INDEX idx_links_peer_time ON mesh_links(peer_mac_normalized, sample_time)"
+site.mesh.source_detail,mesh_links,idx_links_state_time,c,0,0,"[('link_state', 0, 'BINARY'), ('sample_time', 0, 'BINARY')]","CREATE INDEX idx_links_state_time ON mesh_links(link_state, sample_time)"
+site.mesh.source_detail,mesh_links,idx_links_time,c,0,0,"[('sample_time', 0, 'BINARY')]",CREATE INDEX idx_links_time ON mesh_links(sample_time)
+site.mesh.source_detail,mesh_links,idx_links_sample,c,0,0,"[('sample_id', 0, 'BINARY')]",CREATE INDEX idx_links_sample ON mesh_links(sample_id)
+site.mesh.source_detail,mesh_links,sqlite_autoindex_mesh_links_1,u,1,0,"[('record_fingerprint', 0, 'BINARY')]",
+site.mesh.source_detail,mesh_peer_mapping,idx_mesh_peer_mapping_site,c,0,0,"[('peer_site', 0, 'BINARY')]",CREATE INDEX idx_mesh_peer_mapping_site ON mesh_peer_mapping(peer_site)
+site.mesh.source_detail,mesh_peer_mapping,idx_mesh_peer_mapping_ap,c,0,0,"[('peer_ap_name', 0, 'BINARY')]",CREATE INDEX idx_mesh_peer_mapping_ap ON mesh_peer_mapping(peer_ap_name)
+site.mesh.source_detail,mesh_peer_mapping,sqlite_autoindex_mesh_peer_mapping_1,pk,1,0,"[('peer_mac_normalized', 0, 'BINARY')]",
+site.mesh.source_detail,mesh_peer_resolve_cache,idx_mesh_peer_resolve_cache_site,c,0,0,"[('peer_site', 0, 'BINARY')]",CREATE INDEX idx_mesh_peer_resolve_cache_site ON mesh_peer_resolve_cache(peer_site)
+site.mesh.source_detail,mesh_peer_resolve_cache,idx_mesh_peer_resolve_cache_ap,c,0,0,"[('peer_ap_name', 0, 'BINARY')]",CREATE INDEX idx_mesh_peer_resolve_cache_ap ON mesh_peer_resolve_cache(peer_ap_name)
+site.mesh.source_detail,mesh_peer_resolve_cache,sqlite_autoindex_mesh_peer_resolve_cache_1,pk,1,0,"[('peer_mac', 0, 'BINARY')]",
+site.mesh.source_detail,mesh_sessions,idx_sessions_peer,c,0,0,"[('radio', 0, 'BINARY'), ('peer_mac_normalized', 0, 'BINARY')]","CREATE INDEX idx_sessions_peer ON mesh_sessions(radio, peer_mac_normalized)"
+site.mesh.source_detail,mesh_sessions,sqlite_autoindex_mesh_sessions_1,pk,1,0,"[('session_id', 0, 'BINARY')]",
+site.mesh.source_detail,meta,sqlite_autoindex_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.mesh.source_detail,parse_issues,idx_parse_issues_source_file,c,0,0,"[('source_file_id', 0, 'BINARY')]",CREATE INDEX idx_parse_issues_source_file ON parse_issues(source_file_id)
+site.mesh.source_detail,samples,idx_samples_time,c,0,0,"[('sample_time', 0, 'BINARY')]",CREATE INDEX idx_samples_time ON samples(sample_time)
+site.mesh.source_detail,samples,sqlite_autoindex_samples_1,u,1,0,"[('source_file_id', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('sample_time', 0, 'BINARY'), ('timestamp_tag', 0, 'BINARY')]",
+site.mesh.source_detail,schema_meta,sqlite_autoindex_schema_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.mesh.source_detail,source_files,idx_source_content_sha_unique,c,1,1,"[('content_sha256', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_source_content_sha_unique
+                ON source_files(content_sha256)
+                WHERE COALESCE(content_sha256, '') != ''
+                "
+site.mesh.source_detail,source_files,idx_source_sha,c,0,0,"[('sha256', 0, 'BINARY')]",CREATE INDEX idx_source_sha ON source_files(sha256)
+site.mesh.source_detail,source_files,sqlite_autoindex_source_files_1,u,1,0,"[('sha256', 0, 'BINARY')]",
+site.mesh.source_detail,switch_events,idx_switch_events_source_type_time_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('event_type', 0, 'BINARY'), ('event_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_switch_events_source_type_time_id ON switch_events(source_file_id, event_type, event_time, id)"
+site.mesh.source_detail,switch_events,idx_switch_events_source_time_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('event_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_switch_events_source_time_id ON switch_events(source_file_id, event_time, id)"
+site.mesh.source_detail,switch_events,idx_switch_events_source_radio_time_id,c,0,0,"[('source_file_id', 0, 'BINARY'), ('radio', 0, 'BINARY'), ('event_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_switch_events_source_radio_time_id ON switch_events(source_file_id, radio, event_time, id)"
+site.mesh.source_detail,switch_events,idx_switch_time,c,0,0,"[('event_time', 0, 'BINARY')]",CREATE INDEX idx_switch_time ON switch_events(event_time)
+site.online_mr.session_parsed,analysis_events,idx_analysis_events_time,c,0,0,"[('collector_time', 0, 'BINARY')]",CREATE INDEX idx_analysis_events_time ON analysis_events(collector_time)
+site.online_mr.session_parsed,channel_busy_records,idx_channel_busy_records_time,c,0,0,"[('device_time', 0, 'BINARY')]",CREATE INDEX idx_channel_busy_records_time ON channel_busy_records(device_time)
+site.online_mr.session_parsed,fping_1s_summary,idx_fping_1s_summary_device_time,c,0,0,"[('device_bucket_time', 0, 'BINARY')]",CREATE INDEX idx_fping_1s_summary_device_time ON fping_1s_summary(device_bucket_time)
+site.online_mr.session_parsed,fping_1s_summary,idx_fping_1s_summary_time,c,0,0,"[('bucket_time', 0, 'BINARY')]",CREATE INDEX idx_fping_1s_summary_time ON fping_1s_summary(bucket_time)
+site.online_mr.session_parsed,fping_samples,idx_fping_samples_device_time,c,0,0,"[('device_aligned_time', 0, 'BINARY')]",CREATE INDEX idx_fping_samples_device_time ON fping_samples(device_aligned_time)
+site.online_mr.session_parsed,fping_samples,idx_fping_samples_time,c,0,0,"[('collector_time', 0, 'BINARY')]",CREATE INDEX idx_fping_samples_time ON fping_samples(collector_time)
+site.online_mr.session_parsed,interface_rate_samples,idx_interface_rate_samples_time,c,0,0,"[('device_time', 0, 'BINARY')]",CREATE INDEX idx_interface_rate_samples_time ON interface_rate_samples(device_time)
+site.online_mr.session_parsed,iperf_intervals,idx_iperf_intervals_run,c,0,0,"[('run_id', 0, 'BINARY')]",CREATE INDEX idx_iperf_intervals_run ON iperf_intervals(run_id)
+site.online_mr.session_parsed,iperf_intervals,idx_iperf_intervals_time,c,0,0,"[('interval_center_time', 0, 'BINARY')]",CREATE INDEX idx_iperf_intervals_time ON iperf_intervals(interval_center_time)
+site.online_mr.session_parsed,iperf_runs,sqlite_autoindex_iperf_runs_1,pk,1,0,"[('run_id', 0, 'BINARY')]",
+site.online_mr.session_parsed,main_link_samples,idx_main_link_samples_active,c,0,0,"[('link_state', 0, 'BINARY'), ('collector_time', 0, 'BINARY')]","CREATE INDEX idx_main_link_samples_active ON main_link_samples(link_state, collector_time)"
+site.online_mr.session_parsed,main_link_samples,idx_main_link_samples_time,c,0,0,"[('collector_time', 0, 'BINARY')]",CREATE INDEX idx_main_link_samples_time ON main_link_samples(collector_time)
+site.online_mr.session_parsed,online_identity_metadata,sqlite_autoindex_online_identity_metadata_1,pk,1,0,"[('session_id', 0, 'BINARY')]",
+site.online_mr.session_parsed,online_schema_meta,sqlite_autoindex_online_schema_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.online_mr.session_parsed,switch_history_events,idx_switch_history_events_time,c,0,0,"[('event_time_local', 0, 'BINARY')]",CREATE INDEX idx_switch_history_events_time ON switch_history_events(event_time_local)
+site.online_mr.session_parsed,switch_history_events,sqlite_autoindex_switch_history_events_1,u,1,0,"[('session_id', 0, 'BINARY'), ('event_time_device', 0, 'BINARY'), ('old_peer_mac', 0, 'BINARY'), ('new_peer_mac', 0, 'BINARY'), ('switch_reason_code', 0, 'BINARY')]",
+site.online_mr.session_parsed,switch_realtime_events,idx_switch_realtime_events_time,c,0,0,"[('device_time', 0, 'BINARY')]",CREATE INDEX idx_switch_realtime_events_time ON switch_realtime_events(device_time)
+site.online_mr.session_parsed,time_sync_samples,idx_time_sync_samples_collector_time,c,0,0,"[('collector_time', 0, 'BINARY')]",CREATE INDEX idx_time_sync_samples_collector_time ON time_sync_samples(collector_time)
+site.vehicle_mr.online,vehicle_mr_online_links,idx_vehicle_mr_links_ap_time_id,c,0,0,"[('local_ap_name', 0, 'BINARY'), ('ac_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_vehicle_mr_links_ap_time_id ON vehicle_mr_online_links(local_ap_name, ac_time, id)"
+site.vehicle_mr.online,vehicle_mr_online_links,idx_vehicle_mr_links_peer_time_id,c,0,0,"[('peer_name', 0, 'BINARY'), ('ac_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_vehicle_mr_links_peer_time_id ON vehicle_mr_online_links(peer_name, ac_time, id)"
+site.vehicle_mr.online,vehicle_mr_online_links,idx_vehicle_mr_links_ac_time_id,c,0,0,"[('ac_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_vehicle_mr_links_ac_time_id ON vehicle_mr_online_links(ac_time, id)"
+site.vehicle_mr.online,vehicle_mr_online_links,idx_vehicle_mr_links_snapshot_id,c,0,0,"[('snapshot_id', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_vehicle_mr_links_snapshot_id ON vehicle_mr_online_links(snapshot_id, id)"
+site.vehicle_mr.online,vehicle_mr_online_links,idx_vehicle_mr_links_snapshot,c,0,0,"[('snapshot_id', 0, 'BINARY')]",CREATE INDEX idx_vehicle_mr_links_snapshot ON vehicle_mr_online_links(snapshot_id)
+site.vehicle_mr.online,vehicle_mr_online_sessions,sqlite_autoindex_vehicle_mr_online_sessions_1,u,1,0,"[('session_id', 0, 'BINARY')]",
+site.vehicle_mr.online,vehicle_mr_online_snapshots,idx_vehicle_mr_snapshots_ac_time_id,c,0,0,"[('ac_time', 0, 'BINARY'), ('id', 0, 'BINARY')]","CREATE INDEX idx_vehicle_mr_snapshots_ac_time_id ON vehicle_mr_online_snapshots(ac_time, id)"
+site.vehicle_mr.online,vehicle_mr_train_current_state,sqlite_autoindex_vehicle_mr_train_current_state_1,u,1,0,"[('train_id', 0, 'BINARY')]",
+site.vehicle_mr.online,vehicle_mr_train_pass_events,idx_vehicle_mr_pass_filters,c,0,0,"[('car_end_label', 0, 'BINARY'), ('status', 0, 'BINARY'), ('event_time', 0, 'BINARY')]","CREATE INDEX idx_vehicle_mr_pass_filters ON vehicle_mr_train_pass_events(car_end_label, status, event_time)"
+site.vehicle_mr.online,vehicle_mr_train_pass_events,idx_vehicle_mr_pass_display_time,c,0,0,"[('train_display_name', 0, 'BINARY'), ('event_time', 0, 'BINARY')]","CREATE INDEX idx_vehicle_mr_pass_display_time ON vehicle_mr_train_pass_events(train_display_name, event_time)"
+site.vehicle_mr.online,vehicle_mr_train_pass_events,idx_vehicle_mr_pass_no_time,c,0,0,"[('train_no', 0, 'BINARY'), ('event_time', 0, 'BINARY')]","CREATE INDEX idx_vehicle_mr_pass_no_time ON vehicle_mr_train_pass_events(train_no, event_time)"
+site.vehicle_mr.online,vehicle_mr_train_pass_events,idx_vehicle_mr_pass_train_time,c,0,0,"[('train_id', 0, 'BINARY'), ('event_time', 0, 'BINARY')]","CREATE INDEX idx_vehicle_mr_pass_train_time ON vehicle_mr_train_pass_events(train_id, event_time)"
+site.traffic.runs,traffic_agent_tasks,idx_traffic_agent_tasks_recovery,c,0,0,"[('sync_state', 0, 'BINARY'), ('last_polled_at', 0, 'BINARY'), ('updated_at', 0, 'BINARY')]","CREATE INDEX idx_traffic_agent_tasks_recovery ON traffic_agent_tasks(sync_state, last_polled_at, updated_at)"
+site.traffic.runs,traffic_agent_tasks,sqlite_autoindex_traffic_agent_tasks_2,u,1,0,"[('agent_id', 0, 'BINARY'), ('agent_task_id', 0, 'BINARY')]",
+site.traffic.runs,traffic_agent_tasks,sqlite_autoindex_traffic_agent_tasks_1,pk,1,0,"[('traffic_run_id', 0, 'BINARY')]",
+site.traffic.runs,traffic_ping_samples,idx_traffic_ping_run_time,c,0,0,"[('traffic_run_id', 0, 'BINARY'), ('timestamp', 0, 'BINARY'), ('sequence', 0, 'BINARY')]","CREATE INDEX idx_traffic_ping_run_time ON traffic_ping_samples(traffic_run_id, timestamp, sequence)"
+site.traffic.runs,traffic_ping_samples,idx_traffic_ping_probe_identity,c,1,1,"[('traffic_run_id', 0, 'BINARY'), ('target', 0, 'BINARY'), ('probe_sequence', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_traffic_ping_probe_identity ON traffic_ping_samples(traffic_run_id, target, probe_sequence) WHERE probe_sequence IS NOT NULL"
+site.traffic.runs,traffic_ping_samples,sqlite_autoindex_traffic_ping_samples_1,pk,1,0,"[('traffic_run_id', 0, 'BINARY'), ('sequence', 0, 'BINARY')]",
+site.traffic.runs,traffic_runs,idx_traffic_runs_page,c,0,0,"[('updated_at', 1, 'BINARY'), ('created_at', 1, 'BINARY'), ('traffic_run_id', 1, 'BINARY')]","CREATE INDEX idx_traffic_runs_page ON traffic_runs(updated_at DESC, created_at DESC, traffic_run_id DESC)"
+site.traffic.runs,traffic_runs,idx_traffic_runs_correlation,c,0,1,"[('correlation_id', 0, 'BINARY')]",CREATE INDEX idx_traffic_runs_correlation ON traffic_runs(correlation_id) WHERE correlation_id IS NOT NULL
+site.traffic.runs,traffic_runs,idx_traffic_runs_agent_sync,c,0,0,"[('agent_id', 0, 'BINARY'), ('sync_state', 0, 'BINARY'), ('updated_at', 1, 'BINARY')]","CREATE INDEX idx_traffic_runs_agent_sync ON traffic_runs(agent_id, sync_state, updated_at DESC)"
+site.traffic.runs,traffic_runs,idx_traffic_runs_status_updated,c,0,0,"[('status', 0, 'BINARY'), ('updated_at', 1, 'BINARY')]","CREATE INDEX idx_traffic_runs_status_updated ON traffic_runs(status, updated_at DESC)"
+site.traffic.runs,traffic_runs,idx_traffic_runs_local_iperf,c,1,1,"[('local_iperf_run_id', 0, 'BINARY')]",CREATE UNIQUE INDEX idx_traffic_runs_local_iperf ON traffic_runs(local_iperf_run_id) WHERE local_iperf_run_id IS NOT NULL
+site.traffic.runs,traffic_runs,idx_traffic_runs_controller_task,c,1,1,"[('controller_task_id', 0, 'BINARY')]",CREATE UNIQUE INDEX idx_traffic_runs_controller_task ON traffic_runs(controller_task_id) WHERE controller_task_id IS NOT NULL
+site.traffic.runs,traffic_runs,sqlite_autoindex_traffic_runs_1,pk,1,0,"[('traffic_run_id', 0, 'BINARY')]",
+site.traffic.runs,traffic_schema_meta,sqlite_autoindex_traffic_schema_meta_1,pk,1,0,"[('key', 0, 'BINARY')]",
+site.traffic.iperf_results,iperf_intervals,idx_iperf_intervals_source_event,c,1,1,"[('run_id', 0, 'BINARY'), ('source_event_key', 0, 'BINARY')]","CREATE UNIQUE INDEX idx_iperf_intervals_source_event
+                    ON iperf_intervals(run_id, source_event_key)
+                    WHERE source_event_key <> ''
+                    "
+site.traffic.iperf_results,iperf_intervals,idx_iperf_intervals_run,c,0,0,"[('run_id', 0, 'BINARY')]",CREATE INDEX idx_iperf_intervals_run ON iperf_intervals(run_id)
+site.traffic.iperf_results,iperf_intervals,idx_iperf_intervals_time,c,0,0,"[('interval_center_time', 0, 'BINARY')]",CREATE INDEX idx_iperf_intervals_time ON iperf_intervals(interval_center_time)
+site.traffic.iperf_results,iperf_runs,sqlite_autoindex_iperf_runs_1,pk,1,0,"[('run_id', 0, 'BINARY')]",
+site.wireless_scan.results,wireless_scan_results,idx_wireless_scan_results_bssid,c,0,0,"[('bssid', 0, 'BINARY')]",CREATE INDEX idx_wireless_scan_results_bssid ON wireless_scan_results(bssid)
+site.wireless_scan.results,wireless_scan_results,idx_wireless_scan_results_scan,c,0,0,"[('scan_id', 0, 'BINARY')]",CREATE INDEX idx_wireless_scan_results_scan ON wireless_scan_results(scan_id)
+site.wireless_scan.results,wireless_scan_runs,sqlite_autoindex_wireless_scan_runs_1,pk,1,0,"[('scan_id', 0, 'BINARY')]",
+site.wps.sync,wps_credentials,sqlite_autoindex_wps_credentials_1,pk,1,0,"[('credential_id', 0, 'BINARY')]",
+site.wps.sync,wps_sync_batches,idx_wps_sync_batches_site_business_requested,c,0,0,"[('site_id', 0, 'BINARY'), ('business_key', 0, 'BINARY'), ('requested_at', 1, 'BINARY')]","CREATE INDEX idx_wps_sync_batches_site_business_requested
+ON wps_sync_batches(site_id, business_key, requested_at DESC)"
+site.wps.sync,wps_sync_batches,sqlite_autoindex_wps_sync_batches_1,pk,1,0,"[('batch_id', 0, 'BINARY')]",
+site.wps.sync,wps_sync_target_runs,sqlite_autoindex_wps_sync_target_runs_1,pk,1,0,"[('target_batch_id', 0, 'BINARY')]",
+site.wps.sync,wps_sync_targets,sqlite_autoindex_wps_sync_targets_2,u,1,0,"[('site_id', 0, 'BINARY'), ('business_key', 0, 'BINARY'), ('target_code', 0, 'BINARY')]",
+site.wps.sync,wps_sync_targets,sqlite_autoindex_wps_sync_targets_1,pk,1,0,"[('target_id', 0, 'BINARY')]",
