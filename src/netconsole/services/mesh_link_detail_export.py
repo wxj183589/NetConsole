@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import json
 from itertools import chain
 import time
 from pathlib import Path
 from typing import Callable, Iterable
 
 from netconsole.models.mesh_log_models import (
-    LINK_STATE_ACTIVE, LINK_STATE_STANDBY, format_mac_h3c, normalize_link_state,
+    LINK_STATE_ACTIVE, LINK_STATE_STANDBY, format_mac_h3c, mesh_metric_mapping, normalize_link_state,
 )
 from netconsole.services.excel_autosize import excel_column_width
 from netconsole.services.excel_stream_exporter import (
@@ -39,61 +38,6 @@ CancelCallback = Callable[[], bool]
 class MeshLinkDetailExportCancelled(RuntimeError):
     pass
 
-
-LINK_DETAIL_COLUMNS: tuple[tuple[str, str], ...] = (
-    ("序号", "record_seq"),
-    ("采样时间", "sample_time"),
-    ("采样标识", "timestamp_tag"),
-    ("Radio", "radio"),
-    ("状态", "link_state"),
-    ("原始 Peer MAC", "peer_mac_raw"),
-    ("解析 AP 名称", "peer_ap_name"),
-    ("物理 AP MAC", "peer_ap_mac"),
-    ("归属站点", "peer_site"),
-    ("归属区间", "belong_section"),
-    ("里程", "peer_location"),
-    ("方向", "peer_direction"),
-    ("Peer Radio MAC", "peer_radio_mac"),
-    ("PEER Radio", "peer_radio"),
-    ("建链时间", "establish_time"),
-    ("链路时长", "duration_text"),
-    ("LinkCnt", "link_count"),
-    ("MR 侧 RSSI 差值", "local_rssi_db"),
-    ("Peer 侧 RSSI 差值", "peer_rssi_db"),
-    ("MR 侧底噪", "local_noise_dbm"),
-    ("Peer 侧底噪", "peer_noise_dbm"),
-    ("MR 接收信号", "local_signal_dbm"),
-    ("Peer 接收信号", "peer_signal_dbm"),
-    ("MR 侧协商速率原始值", "local_rate_raw"),
-    ("Peer 侧协商速率原始值", "peer_rate_raw"),
-    ("L_TxBusy", "local_tx_busy"),
-    ("P_TxBusy", "peer_tx_busy"),
-    ("L_RxBusy", "local_rx_busy"),
-    ("P_RxBusy", "peer_rx_busy"),
-    ("来源文件", "archived_filename"),
-    ("行号", "source_line_number"),
-    ("MR CPU", "local_cpu_percent"),
-    ("Peer CPU", "peer_cpu_percent"),
-    ("MR 内存", "local_mem_percent"),
-    ("Peer 内存", "peer_mem_percent"),
-    ("MR TxDesFreeCnt", "local_tx_des_free_cnt"),
-    ("Peer TxDesFreeCnt", "peer_tx_des_free_cnt"),
-    ("LocalTx", "local_tx"),
-    ("PeerTx", "peer_tx"),
-    ("LocalRx", "local_rx"),
-    ("PeerRx", "peer_rx"),
-    ("LocalRetry", "local_retry"),
-    ("PeerRetry", "peer_retry"),
-    ("LocalErr", "local_err"),
-    ("PeerErr", "peer_err"),
-    ("GARP", "local_tx_garp"),
-    ("Multicast Join", "local_tx_mul_join"),
-    ("匹配规则", "peer_match_rule"),
-    ("身份来源", "peer_identity_source"),
-    ("原始行起点", "raw_line_start"),
-    ("原始行终点", "raw_line_end"),
-    ("备注", "remark"),
-)
 
 EVENT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("序号", "sequence"),
@@ -164,7 +108,7 @@ ACTIVE_BUILD_ORDER_COLUMNS: tuple[tuple[str, str], ...] = (
     ("源文件", "source_file"),
 )
 
-# 独立“导出链路明细”契约。综合分析报告仍使用上面的扩展字段集合。
+# 独立“导出链路明细”契约。综合分析报告的建链顺序字段仍由 ACTIVE_BUILD_ORDER_COLUMNS 单独维护。
 # 原始指标直接对应 Parser/SQLite 字段；派生 dBm 信号单独列出，避免把
 # 原始 L_Rssi/L_Noise 等数值误当成二次计算结果。
 LINK_DETAIL_EXPORT_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -225,7 +169,7 @@ LINK_DETAIL_EXPORT_COLUMNS: tuple[tuple[str, str], ...] = (
 )
 
 # Keep the legacy public name aligned with the complete diagnostic contract.
-LINK_DETAIL_COLUMNS = LINK_DETAIL_EXPORT_COLUMNS
+LINK_DETAIL_COLUMNS: tuple[tuple[str, str], ...] = LINK_DETAIL_EXPORT_COLUMNS
 
 ACTIVE_BUILD_ORDER_EXPORT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("序号", "sequence"),
@@ -436,7 +380,7 @@ def active_build_order_row_values(row: dict[str, object]) -> list[object]:
 
 
 def link_detail_export_row_values(row: dict[str, object]) -> list[object]:
-    metrics = _json_dict(row.get("metrics_json"))
+    metrics = mesh_metric_mapping(row.get("metrics_json"))
     peer = format_mac_h3c(row.get("peer_mac_normalized")) if row.get("peer_mac_normalized") else row.get("peer_mac_raw")
     return [
         row.get("record_seq") or row.get("source_line_number"),
@@ -1237,7 +1181,7 @@ def _new_export_stats() -> dict[str, object]:
 
 
 def _collect_link_stats(stats: dict[str, object], row: dict[str, object], values: list[object]) -> None:
-    metrics = _json_dict(row.get("metrics_json"))
+    metrics = mesh_metric_mapping(row.get("metrics_json"))
     sample_time = str(row.get("sample_time") or "")
     if sample_time:
         stats["samples"].add(  # type: ignore[index, union-attr]
@@ -1507,15 +1451,3 @@ def _excel_time_text(value: object) -> str:
         return parsed.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     except ValueError:
         return text
-
-
-def _json_dict(value: object) -> dict[str, object]:
-    if isinstance(value, dict):
-        return value
-    if not value:
-        return {}
-    try:
-        parsed = json.loads(str(value))
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}

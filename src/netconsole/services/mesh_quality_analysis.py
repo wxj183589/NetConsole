@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import mean, median
 from typing import Callable
 
-from netconsole.models.mesh_log_models import LINK_STATE_ACTIVE, LINK_STATE_STANDBY, format_mac_h3c, normalize_link_state
+from netconsole.models.mesh_log_models import LINK_STATE_ACTIVE, LINK_STATE_STANDBY, format_mac_h3c, mesh_metric_mapping, normalize_link_state
 from netconsole.services.mesh_rssi_stats import calc_numeric_stats
 
 
@@ -375,7 +375,7 @@ def build_quality_report(
 def normalize_samples(rows: list[dict[str, object]]) -> list[dict[str, object]]:
     result = []
     for row in rows:
-        metrics = _json_dict(row.get("metrics_json"))
+        metrics = mesh_metric_mapping(row.get("metrics_json"))
         item = dict(row)
         item["peer_mac"] = _peer(row)
         item["peer_mac_display"] = format_mac_h3c(item["peer_mac"]) if item["peer_mac"] else str(row.get("peer_mac_raw") or "")
@@ -1482,18 +1482,6 @@ def _sample_time_bucket(value: object) -> str:
     if parsed is None:
         return str(value or "")
     return parsed.replace(microsecond=0).isoformat(sep=" ")
-
-
-def _json_dict(value: object) -> dict[str, object]:
-    if isinstance(value, dict):
-        return value
-    if not value:
-        return {}
-    try:
-        parsed = json.loads(str(value))
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
 
 
 def _num(*values: object) -> float | None:

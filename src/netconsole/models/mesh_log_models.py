@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +14,18 @@ EVENT_NO_ACTIVE = "NO_ACTIVE"
 EVENT_MULTI_ACTIVE = "MULTI_ACTIVE"
 EVENT_LINK_REESTABLISHED = "LINK_REESTABLISHED"
 EVENT_COUNTER_RESET = "COUNTER_RESET"
+
+
+def mesh_metric_mapping(value: object) -> dict[str, object]:
+    if isinstance(value, dict):
+        return value
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(str(value))
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def normalize_link_state(value: object) -> str:

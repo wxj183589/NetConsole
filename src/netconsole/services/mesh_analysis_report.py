@@ -9,7 +9,7 @@ from pathlib import Path
 from statistics import mean, median
 from typing import Callable, Mapping
 
-from netconsole.models.mesh_log_models import LINK_STATE_ACTIVE, LINK_STATE_STANDBY, PAIRED_METRICS, format_mac_h3c, normalize_link_state
+from netconsole.models.mesh_log_models import LINK_STATE_ACTIVE, LINK_STATE_STANDBY, PAIRED_METRICS, format_mac_h3c, mesh_metric_mapping, normalize_link_state
 from netconsole.models.mesh_analysis_params import (
     DEFAULT_MESH_ANALYSIS_PARAMS, MeshAnalysisParams,
 )
@@ -1136,7 +1136,7 @@ def _report_row_payload(row: dict[str, object]) -> dict[str, object]:
 
 
 def _normalize_link_row(row: dict[str, object]) -> dict[str, object]:
-    metrics = _json_dict(row.get("metrics_json"))
+    metrics = mesh_metric_mapping(row.get("metrics_json"))
     normalized = dict(row)
     normalized["mr_rssi"] = metrics.get("local_rssi_db")
     normalized["peer_rssi"] = metrics.get("peer_rssi_db")
@@ -1306,18 +1306,6 @@ def _canonical(value: object) -> str:
 
 def _state(row: dict[str, object]) -> str:
     return normalize_link_state(row.get("link_state") or row.get("state") or row.get("link_state_raw") or "")
-
-
-def _json_dict(value: object) -> dict[str, object]:
-    if isinstance(value, dict):
-        return value
-    if not value:
-        return {}
-    try:
-        parsed = json.loads(str(value))
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
 
 
 def _number(value: object) -> float | None:
