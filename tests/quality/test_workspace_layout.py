@@ -216,6 +216,17 @@ def test_retained_artifacts_directory_is_allowed_without_allowing_unknown_roots(
     assert any(item.kind == "UNAPPROVED_REPOSITORY_TOP_LEVEL" for item in check_repository_root(tmp_path))
 
 
+def test_aoci_governance_directory_is_allowed_without_allowing_aoci_like_names(tmp_path: Path) -> None:
+    (tmp_path / ".aoci").mkdir()
+    assert check_repository_root(tmp_path) == []
+
+    (tmp_path / ".aoci-cache").mkdir()
+    assert any(
+        item.kind == "UNAPPROVED_REPOSITORY_TOP_LEVEL"
+        for item in check_repository_root(tmp_path)
+    )
+
+
 def test_canonical_main_checkout_is_not_reported_as_worktree_outside_container(tmp_path: Path) -> None:
     workspace = tmp_path / "NetConsole-Workspace"
     repo = workspace / "NetConsole"

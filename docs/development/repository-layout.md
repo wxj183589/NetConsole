@@ -28,6 +28,7 @@ D:\study\fping 是独立上游项目 checkout，不属于 NetConsole，不迁入
 NetConsole/
 ├─ .agents/                 # 项目 Skills 和规则，版本化
 ├─ .codex/                  # 本地 Codex 状态，允许存在但不提交
+├─ .aoci/                   # AOCI 开发认知/治理；仅正式资产入 Git，非产品运行依赖
 ├─ apps/
 │  ├─ desktop_electron/     # Electron main/preload/shared 安全外壳
 │  └─ desktop_renderer/     # Vue/TypeScript/Vite Desktop Renderer
@@ -60,9 +61,11 @@ NetConsole/
 
 ## 3. 顶层目录白名单
 
-版本化顶层目录为：`.agents`、`apps`、`src`、`config`、`docs`、`resources`、`scripts`、`tests`、`tools`。`artifacts/` 是历史工程证据保留容器，仅保留已有、已提交的审计资料；新的报告、截图、日志、压缩包和构建输出不得写入该目录，必须进入 `docs/archive/` 或 Workspace 的标准报告/构建容器。`.codex`、`.venv`、`.local`、`.idea`、`.vs`、`.pytest_cache`、`.ruff_cache` 允许在本机存在，但必须被 `.gitignore` 忽略；`.git` 属于 Git 管理目录，不是业务目录。
+版本化顶层目录为：`.agents`、`apps`、`src`、`config`、`docs`、`resources`、`scripts`、`tests`、`tools`。`.aoci/` 是 AOCI 正式接入后的开发治理目录：`.aoci/.gitignore` 白名单内的基线、配置和 curation 等正式资产可纳入版本控制，ledger、transactions、verify_history、drafts、backups 等本地运行状态不得提交。`aoci.txt`、`aoci.meta.txt`、`aoci.code.txt`（以及实际启用的 `aoci.database.txt`）是根目录正式认知资产。`artifacts/` 是历史工程证据保留容器，仅保留已有、已提交的审计资料；新的报告、截图、日志、压缩包和构建输出不得写入该目录，必须进入 `docs/archive/` 或 Workspace 的标准报告/构建容器。`.codex`、`.venv`、`.local`、`.idea`、`.vs`、`.pytest_cache`、`.ruff_cache` 允许在本机存在，但必须被 `.gitignore` 忽略；`.git` 属于 Git 管理目录，不是业务目录。
 
 `.agents/` 是已纳入 Git 的项目级 Skill 和规则目录；`.codex/` 只是本地 Codex 状态目录，不得误认为项目配置或版本化 Skill 来源。
+
+AOCI 资产仅属于开发基础设施，不是 NetConsole 产品运行依赖。打包、安装和免安装制品不得包含 `.aoci/` 或 `aoci*.txt` 认知文件；只有代码、测试、文档、脚本和根文件白名单内的正式资产允许受管进入项目治理。
 
 允许的顶层文件仅包括项目级配置、说明、许可证、依赖清单、统一入口和 CI/Git 配置。新增顶层目录必须同时满足：
 
@@ -78,6 +81,7 @@ NetConsole/
 - `.gitattributes`、`.gitignore`、`AGENTS.md`、`README.md`、`README_EN.md`、`LICENSE`；
 - `main.py`、`pyproject.toml`、`pytest.ini`、`constraints.txt`；
 - `requirements.txt` 与 `requirements-*.txt`；
+- AOCI 正式认知文件：`aoci.txt`、`aoci.meta.txt`、`aoci.code.txt`、`aoci.database.txt`（仅实际启用数据库卷时存在）；
 - `一键打包安装包.cmd`。
 
 机器检查器 [`scripts/quality/check_repository_root_layout.py`](../../scripts/quality/check_repository_root_layout.py) 按文件名白名单检查根目录，包含未跟踪文件；未知 root file 直接失败。`requirements-*.txt` 是唯一保留的项目级文件名模式，其他新根文件必须先经过 review 并同步更新 allowlist。

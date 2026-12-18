@@ -33,6 +33,10 @@ WORKSPACE_TOP_LEVEL = frozenset(
 )
 REPOSITORY_TOP_LEVEL = frozenset(
     {
+        # AOCI is first-class development-infrastructure governance. Its formal
+        # assets are intentionally versioned; local runtime state is excluded by
+        # .aoci/.gitignore. It is never a NetConsole runtime dependency.
+        ".aoci",
         ".agents",
         ".codex",
         ".github",

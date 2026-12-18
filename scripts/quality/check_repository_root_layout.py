@@ -24,6 +24,16 @@ ROOT_FILE_ALLOWLIST = frozenset(
         "requirements.txt",
         "一键打包安装包.cmd",
     }
+) | frozenset(
+    {
+        # AOCI formal cognition assets. They are development infrastructure,
+        # are explicitly declared by aoci.txt, and must never be packaged as
+        # NetConsole runtime resources.
+        "aoci.txt",
+        "aoci.meta.txt",
+        "aoci.code.txt",
+        "aoci.database.txt",
+    }
 )
 ROOT_FILE_ALLOWLIST_PATTERNS = ("requirements-*.txt",)
 
