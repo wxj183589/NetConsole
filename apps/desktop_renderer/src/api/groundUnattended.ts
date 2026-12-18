@@ -4,7 +4,7 @@ import type { BackendDownloadRequest } from '../../../desktop_electron/src/share
 import type {
   HeartbeatConfig, HeartbeatRuntime,
   GroundDeepTaskPage,
-  GroundExecutionModes, GroundModeResources, GroundModeActionResponse, GroundManagedMode, GroundManagedRunKey, GroundManagedRunStatus, GroundActionResponse, GroundArchive, GroundArchiveDetail, GroundDeepCollection, GroundDeepCollectionRecordPage, GroundPage, GroundPingTarget,
+  GroundExecutionModes, GroundModeResources, GroundModeActionResponse, GroundManagedMode, GroundReplaySource, GroundManagedRunKey, GroundManagedRunStatus, GroundActionResponse, GroundArchive, GroundArchiveDetail, GroundDeepCollection, GroundDeepCollectionRecordPage, GroundPage, GroundPingTarget,
   GroundProfile, GroundStatus, GroundTimelineEvent, GroundTrain, GroundHealth, GroundInventorySummary, GroundRawFile, GroundTrainPolicy,
   GroundOperation, GroundPingSeries, GroundPingSample, GroundRun, GroundSyslogRecord, GroundPagedResult,
   GroundSyslogDeleteAccepted, GroundSyslogDeletePreview, GroundSyslogDeletePreviewRequest,
@@ -86,8 +86,8 @@ export const getGroundExecutionResources = (siteId: string, signal?: AbortSignal
   const scope = new URLSearchParams({ expected_site_id: siteId })
   return apiRequest(`${root}/execution-resources?${scope}`, { signal, coalesce: false })
 }
-export const startGroundMode = (mode: GroundManagedMode, siteId: string): Promise<GroundModeActionResponse> =>
-  apiRequest(`${root}/start`, { method: 'POST', body: JSON.stringify({ mode, expected_site_id: siteId }) })
+export const startGroundMode = (mode: GroundManagedMode, siteId: string, source?: GroundReplaySource): Promise<GroundModeActionResponse> =>
+  apiRequest(`${root}/start`, { method: 'POST', body: JSON.stringify({ mode, expected_site_id: siteId, ...(source ? { replay_source: source } : {}) }) })
 export const startGroundIsolatedStandard = (siteId: string): Promise<GroundModeActionResponse> =>
   apiRequest(`${root}/start`, { method: 'POST', body: JSON.stringify({ mode: 'STANDARD', expected_site_id: siteId, isolated_v2: true }) })
 export const getGroundManagedRun = ({ run_id, site_id, mode }: GroundManagedRunKey, signal?: AbortSignal): Promise<GroundManagedRunStatus> => {

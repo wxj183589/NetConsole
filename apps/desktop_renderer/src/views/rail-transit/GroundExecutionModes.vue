@@ -2,7 +2,7 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
 import { getGroundExecutionModes, getGroundManagedRun, startGroundIsolatedStandard, startGroundMode, stopGroundManagedRun } from '../../api/groundUnattended'
 import { ApiRequestError } from '../../api/client'
-import type { GroundModeActionResponse, GroundExecutionMode, GroundExecutionModes, GroundManagedRunKey, GroundManagedRunStatus } from '../../types/groundUnattended'
+import type { GroundModeActionResponse, GroundExecutionMode, GroundExecutionModes, GroundManagedRunKey, GroundManagedRunStatus, GroundReplaySource } from '../../types/groundUnattended'
 import GroundResourceReadout from './GroundResourceReadout.vue'
 import GroundTerminalRunReadout from './GroundTerminalRunReadout.vue'
 import { SITE_CONTEXT_CHANGED_EVENT, LEGACY_SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
@@ -13,6 +13,14 @@ const labels: Record<GroundExecutionMode, string> = {
 const terminal = new Set(['COMPLETED', 'FAILED', 'CANCELLED'])
 const capability = ref<GroundExecutionModes | null>(null)
 const selected = ref<GroundExecutionMode>('STANDARD')
+const replaySource = ref<GroundReplaySource | ''>('')
+const resultSource = ref<GroundReplaySource | ''>('')
+const replayLabels: Record<GroundReplaySource, string> = { quick_ping: '快 Ping 批次', syslog: 'Syslog' }
+const replaySources = computed(() => selected.value === 'OFFLINE_REPLAY'
+  ? (capability.value?.v2_replay_sources || []).filter(source => source === 'quick_ping' || source === 'syslog')
+  : [])
+const chooseSource = computed(() => replaySources.value.length > 0)
+const sourceChosen = computed(() => Boolean(replaySource.value && replaySources.value.includes(replaySource.value)))
 const pending = ref(false)
 const stopping = ref(false)
 const error = ref('')
@@ -109,6 +117,7 @@ async function refresh() {
   haltPolling()
   const generation = ++revision
   capability.value = null
+  replaySource.value = ''
   error.value = ''
   try {
     const data = await getGroundExecutionModes()
@@ -132,7 +141,8 @@ async function start() {
   const mode = selected.value
   const site = capability.value?.site_id
   const modeAccess = current.value
-  if (!site || pending.value || tracking.value) return
+  if (!site || pending.value || tracking.value || (chooseSource.value && !sourceChosen.value)) return
+  const source = chooseSource.value ? replaySource.value : ''
   if (mode === 'STANDARD' ? !canIsolatedStandard.value : !modeAccess?.available) return
   const generation = revision
   pending.value = true
@@ -140,8 +150,10 @@ async function start() {
   result.value = null
   error.value = ''
   try {
-    const action = mode === 'STANDARD' ? await startGroundIsolatedStandard(site) : await startGroundMode(mode, site)
+    const action = mode === 'STANDARD' ? await startGroundIsolatedStandard(site)
+      : source ? await startGroundMode(mode, site, source) : await startGroundMode(mode, site)
     if (generation !== revision) return
+    resultSource.value = source
     result.value = action
     if (mode !== 'STANDARD' && action.accepted && modeAccess?.can_status && /^v2run_[0-9a-f]{32}$/.test(action.run_id)) {
       runKey.value = { mode, run_id: action.run_id, site_id: site }
@@ -197,22 +209,29 @@ onBeforeUnmount(() => {
     <header><h1>地面无人值守 · 执行模式</h1><RouterLink :to="{ name: 'ground-unattended' }">返回标准工作区</RouterLink></header>
     <p>局点：{{ capability?.site_id || '正在读取' }}</p>
     <label>运行模式
-      <select v-model="selected" :disabled="!capability || pending || tracking" @change="forgetRun(); result = null; error = ''">
+      <select v-model="selected" :disabled="!capability || pending || tracking" @change="forgetRun(); result = null; replaySource = ''; error = ''">
         <option v-for="item in capability?.modes || []" :key="item.mode" :value="item.mode">{{ labels[item.mode] }} · {{ item.mode }}</option>
       </select>
     </label>
     <p v-if="selected === 'COLLECT_ONLY'">只保存原始数据和必要运行信息，不加载业务图表。</p>
     <p v-if="selected === 'OFFLINE_REPLAY'">只处理已登记的离线输入，不发起设备采集。</p>
+    <label v-if="chooseSource">离线重放来源
+      <select v-model="replaySource" :disabled="pending || tracking" data-test="offline-replay-source"
+              @change="result = null; error = ''">
+        <option disabled value="">请选择单个来源</option>
+        <option v-for="source in replaySources" :key="source" :value="source">{{ replayLabels[source] }}</option>
+      </select>
+    </label>
     <p v-if="current && !current.available" role="status">{{ current.reason }}</p>
     <p v-if="canIsolatedStandard">隔离标准流程会验证持久化、解析和投影，不启动现场采集。</p>
     <el-button v-if="canIsolatedStandard" :disabled="pending || tracking" :loading="pending"
                data-test="start-isolated-standard" @click="start">执行 V2 隔离标准流程</el-button>
     <RouterLink v-if="selected === 'STANDARD' && current?.available" :to="{ name: 'ground-unattended' }">进入标准采集控制台</RouterLink>
-    <el-button v-if="selected !== 'STANDARD'" type="primary" :disabled="!current?.available || pending || tracking" :loading="pending" @click="start">执行所选模式</el-button>
+    <el-button v-if="selected !== 'STANDARD'" type="primary" :disabled="!current?.available || pending || tracking || (chooseSource && !sourceChosen)" :loading="pending" @click="start">执行所选模式</el-button>
     <el-button :disabled="pending || stopping" @click="refresh">刷新可用能力</el-button>
     <el-button v-if="trackedCapability?.can_stop && tracking" data-test="stop-managed" :disabled="!canStop || stopping" :loading="stopping" @click="stop">请求停止当前任务</el-button>
     <p v-if="runKey" role="status">任务 {{ runKey.run_id }} · {{ run?.state || '等待后台状态' }} <span v-if="run?.message">· {{ run.message }}</span></p>
-    <p v-else-if="result" role="status">{{ result.state }} · {{ result.message }} <span v-if="result.task_id">任务 {{ result.task_id }}</span></p>
+    <p v-else-if="result" role="status"><span v-if="resultSource">{{ replayLabels[resultSource] }} · </span>{{ result.state }} · {{ result.message }} <span v-if="result.task_id">任务 {{ result.task_id }}</span></p>
     <p v-if="runError" role="alert">{{ runError }}</p>
     <dl v-if="displayedProgress" aria-label="本次任务处理计数">
       <dt>{{ displayedMode === 'OFFLINE_REPLAY' ? '已读取归档观测' : '已接收' }}</dt><dd>{{ displayedProgress.received }}</dd>

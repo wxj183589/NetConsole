@@ -90,6 +90,42 @@ describe('existing Ground archive replay route: optional V2 Syslog proof', () =>
     wrapper.unmount()
   })
 
+  it('lists both selectors, cancels the other projection, and never renders mixed history', async () => {
+    const pingRow = {
+      ...evidence.items[0], record_id: 'ping-observation', data_type: 'quick_ping', event_type: 'QUICK_PING_SAMPLE',
+      mr_id: 'MR-X', mr_role: 'PRIMARY', status: 'REPLY', details: {
+        source_mode: 'v2_pinned_quick_ping', capture_format: 'process_output_bytes', target: '192.0.2.4',
+        site_alias: 'site-a', device_state: 'UNKNOWN', device_time: null, address_role: 'PRIMARY',
+        ok: true, rtt_ms: 0,
+      },
+    }
+    let deliverOld!: (value: typeof evidence) => void
+    mocks.request.mockResolvedValueOnce({ ...capabilities(), v2_quick_ping_history_available: true })
+      .mockImplementationOnce(() => new Promise(resolve => { deliverOld = resolve }))
+      .mockResolvedValueOnce({ ...evidence, items: [pingRow], sources: { quick_ping: 'AVAILABLE' } })
+      .mockResolvedValueOnce(evidence)
+    const { wrapper } = setup()
+    await flushPromises()
+    expect(historyRequests()).toHaveLength(0)
+    await wrapper.get('[data-test="select-v2-syslog"]').trigger('click')
+    await wrapper.get('[data-test="select-v2-ping"]').trigger('click')
+    await flushPromises()
+    const [first, second] = historyRequests()
+    expect(first[1].signal.aborted).toBe(true)
+    expect(String(first[0])).toContain('projection=v2_syslog')
+    expect(String(second[0])).toContain('projection=v2_quick_ping')
+    deliverOld(evidence)
+    await flushPromises()
+    expect(wrapper.get('[data-test="pinned-v2-ping-sample"]').text()).toContain('0 ms')
+    expect(wrapper.find('[data-test="pinned-v2-syslog-event"]').exists()).toBe(false)
+    await wrapper.get('[data-test="select-v2-syslog"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="pinned-v2-syslog-event"]').text()).toContain('已固定的消息')
+    expect(wrapper.find('[data-test="pinned-v2-ping-sample"]').exists()).toBe(false)
+    expect(historyRequests()).toHaveLength(3)
+    wrapper.unmount()
+  })
+
   it.each([['PRIMARY', true, 0], ['BACKUP', false, null]] as const)(
     'shows %s sample without converting timeout into device state', async (role, ok, rtt) => {
       const row = {

@@ -25,6 +25,7 @@ from netconsole.repositories.v2_shadow import FactKind, Shadow
 from netconsole.services.ground_unattended.syslog_v2 import SYSLOG_V2_MAX_PAYLOAD, SyslogCaptureScope
 from netconsole.services.local_network_services.protocols import parse_syslog_record
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
+from netconsole.storage.v2_single_transfer_adoption import inspect_single_published
 
 PROFILE = "ground.syslog.application.v1"
 PARSER = "ground.syslog.event.v1"
@@ -154,13 +155,16 @@ class SyslogHistoryReplay:
     """One verified C06 observation; owns neither a listener nor a current-status projector."""
 
     def __init__(self, sink: FileReceiptSink, shadow: Shadow, pin: SyslogReplayPin, *,
-                 active_root_pin: Path | None = None) -> None:
+                 active_root_pin: Path | None = None, receipt_order_pin: str | None = None) -> None:
         if type(sink) is not FileReceiptSink or type(shadow) is not Shadow or type(pin) is not SyslogReplayPin:
             raise ValueError("explicit isolated Raw, History and external Syslog pin required")
         if sink.stream != pin.observation.stream or shadow.site != sink.stream.site_id:
             raise ValueError("Syslog replay scope mismatch")
         self._sink, self._shadow, self._pin = sink, shadow, pin
         self._active_root_pin = active_root_pin
+        if receipt_order_pin is not None:
+            _hash(receipt_order_pin)
+        self._receipt_order_pin = receipt_order_pin
 
     def _require_receiver(self) -> None:
         if self._active_root_pin is not None and os.environ.get("NETCONSOLE_DATA_ROOT") != str(self._active_root_pin):
@@ -173,8 +177,14 @@ class SyslogHistoryReplay:
     def _read(self, *, inspect_only: bool = False) -> tuple[VerifiedReplay, ObservationEnvelope]:
         self._require_receiver()
         p = self._pin
-        verified = (self._sink.inspect_receipt(p.observation, max_bytes=p.expected_length)
-                    if inspect_only else self._sink.replay(p.observation))
+        if self._receipt_order_pin is not None:
+            verified = inspect_single_published(
+                self._sink, p.observation, RawObject(p.observation.stream.site_id, p.expected_sha256, p.expected_length),
+                self._receipt_order_pin,
+            )
+        else:
+            verified = (self._sink.inspect_receipt(p.observation, max_bytes=p.expected_length)
+                        if inspect_only else self._sink.replay(p.observation))
         item = verified.received
         if verified.receipt.key != p.observation:
             raise ValueError("Syslog durable receipt key mismatch")

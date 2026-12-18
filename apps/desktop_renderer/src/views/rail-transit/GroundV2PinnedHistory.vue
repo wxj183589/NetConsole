@@ -5,7 +5,9 @@ import type { GroundHistoryRecord } from '../../types/groundUnattended'
 import { LEGACY_SITE_CONTEXT_CHANGED_EVENT, SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
 const props = defineProps<{ siteId: string; allowSyslog: boolean; allowPing: boolean }>()
-const source = ref<'syslog' | 'ping' | null>(null)
+type HistorySource = 'syslog' | 'ping'
+const sources = ref<HistorySource[]>([])
+const source = ref<HistorySource | null>(null)
 const selected = ref(false)
 const pending = ref(false)
 const error = ref('')
@@ -26,6 +28,7 @@ function invalidateSite() {
   capabilityRequest?.abort()
   capabilityRequest = undefined
   source.value = null
+  sources.value = []
   pingBatch.value = false
   closeSelection()
 }
@@ -38,11 +41,12 @@ async function discover(site: string) {
     const capabilities = await getGroundExecutionModes({ signal: controller.signal, cache: 'no-store' })
     if (capabilityRequest === controller && props.siteId === site) {
       if (capabilities.site_id !== site) return
-      if (props.allowSyslog && capabilities.v2_syslog_history_available === true) source.value = 'syslog'
-      else if (props.allowPing && capabilities.v2_quick_ping_history_available === true) {
-        source.value = 'ping'
-        pingBatch.value = capabilities.v2_quick_ping_history_batch === true
-      }
+      const enabled: HistorySource[] = []
+      if (props.allowSyslog && capabilities.v2_syslog_history_available === true) enabled.push('syslog')
+      if (props.allowPing && capabilities.v2_quick_ping_history_available === true) enabled.push('ping')
+      sources.value = enabled
+      pingBatch.value = capabilities.v2_quick_ping_history_batch === true
+      source.value = enabled.length === 1 ? (enabled[0] ?? null) : null
     }
   } catch {
     // An older backend, denied scope or failed discovery never enables the view.
@@ -60,10 +64,11 @@ function validPing(item: GroundHistoryRecord, site: string) {
     && ((d.ok === true && item.status === 'REPLY' && typeof d.rtt_ms === 'number' && d.rtt_ms >= 0)
       || (d.ok === false && item.status === 'TIMEOUT' && d.rtt_ms === null))
 }
-async function select() {
+async function select(kind: HistorySource) {
   const site = props.siteId
-  const kind = source.value
-  if (!site || !kind || selected.value) return
+  if (!site || !sources.value.includes(kind) || (selected.value && source.value === kind)) return
+  closeSelection()
+  source.value = kind
   const controller = new AbortController()
   historyRequest = controller
   selected.value = true
@@ -119,14 +124,20 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section v-if="source" class="isolated-history" :aria-label="source === 'ping' ? 'V2 快 Ping 隔离历史' : 'V2 Syslog 隔离历史'">
+  <section v-if="sources.length" class="isolated-history" aria-label="V2 隔离历史">
     <div class="isolated-history-heading">
-      <h2>V2 {{ source === 'ping' ? '快 Ping' : 'Syslog' }} 隔离历史</h2>
-      <button v-if="!selected" type="button" :data-test="source === 'ping' ? 'select-v2-ping' : 'select-v2-syslog'" @click="select">{{ pingBatch ? "查看已登记的快 Ping 批次" : "查看已登记的单条证据" }}</button>
-      <button v-else type="button" @click="closeSelection">关闭 V2 证据</button>
+      <h2>V2 {{ source === 'ping' ? '快 Ping ' : source === 'syslog' ? 'Syslog ' : '' }}隔离历史</h2>
+      <template v-for="kind in sources" :key="kind">
+        <button v-if="!selected || source !== kind" type="button"
+                :data-test="kind === 'ping' ? 'select-v2-ping' : 'select-v2-syslog'" @click="select(kind)">
+          {{ kind === 'ping' ? (pingBatch ? '读快 Ping 批次' : '读快 Ping 证据') : '读 Syslog 证据' }}
+        </button>
+      </template>
+      <button v-if="selected" type="button" @click="closeSelection">关闭 V2 证据</button>
     </div>
     <p v-if="source === 'ping'">仅展示本局点已登记的 fping 进程输出样本；不是 ICMP 帧，也不是设备在线状态。</p>
-    <p v-else>仅读取本局点已登记的一条应用载荷，不启动采集，不并入旧归档或筛选结果。</p>
+    <p v-else-if="source === 'syslog'">仅读取本局点已登记的一条应用载荷，不启动采集，不并入旧归档或筛选结果。</p>
+    <p v-else>请选择一个独立来源；两类证据不会合并。</p>
     <p v-if="pending" role="status">正在核验已登记的证据</p>
     <p v-else-if="error" role="alert">{{ error }}</p>
     <div v-else-if="events.length">

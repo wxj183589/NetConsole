@@ -1226,15 +1226,23 @@ class GroundArchiveDetailDTO(ApiModel):
     )
 
 
+GroundReplaySource = Literal["quick_ping", "syslog"]
+
+
 class GroundStartModeDTO(ApiModel):
     mode: CollectionMode
     expected_site_id: str = Field(default="", max_length=255)
     isolated_v2: bool = Field(default=False, strict=True)
+    replay_source: GroundReplaySource | None = None
 
     @model_validator(mode="after")
     def validate_preview_flag(self) -> GroundStartModeDTO:
         if "isolated_v2" in self.model_fields_set and self.mode is not CollectionMode.STANDARD:
             raise ValueError("isolated_v2 is reserved for an explicitly selected STANDARD fixture")
+        if "replay_source" in self.model_fields_set and (
+            self.mode is not CollectionMode.OFFLINE_REPLAY or self.replay_source is None
+        ):
+            raise ValueError("an explicit replay_source is reserved for OFFLINE_REPLAY")
         return self
 
 
@@ -1255,6 +1263,7 @@ class GroundExecutionModesDTO(ApiModel):
     v2_quick_ping_history_available: bool | None = None
     v2_quick_ping_history_batch: bool | None = None
     v2_syslog_history_available: bool | None = None
+    v2_replay_sources: tuple[GroundReplaySource, ...] | None = None
 
 
 GroundPressureReason = Literal[

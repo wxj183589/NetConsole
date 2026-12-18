@@ -31,6 +31,7 @@ from netconsole.models.api.ground_unattended import (
     GroundApIdentityDiagnosticsDTO,
     GroundActionResponseDTO,
     GroundExecutionModesDTO,
+    GroundReplaySource,
     GroundModeAvailabilityDTO,
     GroundModeRunStatusDTO,
     GroundModeResourceDTO,
@@ -247,6 +248,9 @@ class GroundV2ModePorts:
 
     collect_only: Callable[[str], GroundActionResponseDTO] | None = None
     offline_replay: Callable[[str], GroundActionResponseDTO] | None = None
+    offline_replay_source: Callable[[str, GroundReplaySource], GroundActionResponseDTO] | None = None
+    replay_sources: tuple[GroundReplaySource, ...] = ()
+    replay_scope_valid: Callable[[], bool] | None = None
     status: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
     stop: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
     terminal_status: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
@@ -501,6 +505,7 @@ class GroundUnattendedApplicationService:
             self._isolated_modes_enabled()
             and os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") == "0"
             and callable(read)
+            and self._replay_scope_valid()
         )
 
     def history_v2_syslog(self, site_id: str, *, expected_site_id: str, **query) -> GroundHistoryPageDTO:
@@ -1659,13 +1664,19 @@ class GroundUnattendedApplicationService:
                 and runtime_mode() is RuntimeMode.TEST and not production_write_allowed()
                 and self.paths.data_environment.mode is DataEnvironmentMode.TEST)
 
+    def _replay_scope_valid(self) -> bool:
+        guard = self.v2_mode_ports.replay_scope_valid
+        return guard is None or guard()
+
     def _mode_reason(self, mode: CollectionMode) -> str:
         if mode is CollectionMode.STANDARD:
             return "本进程已禁用传统现场采集" if (self._legacy_collection_disabled_at_init or self._legacy_collection_disabled()) else ""
         if not self._isolated_modes_enabled():
             return "仅允许在已禁用传统采集的隔离测试进程中执行"
+        if mode is CollectionMode.OFFLINE_REPLAY and not self._replay_scope_valid():
+            return "离线来源不属于当前隔离运行"
         port = (self.v2_mode_ports.collect_only if mode is CollectionMode.COLLECT_ONLY
-                else self.v2_mode_ports.offline_replay)
+                else (self.v2_mode_ports.offline_replay_source or self.v2_mode_ports.offline_replay))
         return "" if callable(port) else "当前局点未接入此模式，不会改用传统采集"
 
     def execution_modes(self, site_id: str) -> GroundExecutionModesDTO:
@@ -1691,6 +1702,9 @@ class GroundUnattendedApplicationService:
             isolated_standard_available=(
                 True if self._isolated_modes_enabled() and callable(self.v2_mode_ports.isolated_standard) else None
             ),
+            v2_replay_sources=self.v2_mode_ports.replay_sources if (
+                self.v2_mode_ports.replay_sources and not self._mode_reason(CollectionMode.OFFLINE_REPLAY)
+            ) else None,
             v2_syslog_history_available=True if self._v2_history_available(self.v2_mode_ports.syslog_history) else None,
             v2_quick_ping_history_available=True if self._v2_history_available(self.v2_mode_ports.quick_ping_history) else None,
             v2_quick_ping_history_batch=True if (
@@ -1770,17 +1784,35 @@ class GroundUnattendedApplicationService:
         return run(site_id)
 
     def start_now(
-        self, site_id: str, *, mode: CollectionMode = CollectionMode.STANDARD
+        self, site_id: str, *, mode: CollectionMode = CollectionMode.STANDARD,
+        replay_source: GroundReplaySource | None = None,
     ) -> GroundActionResponseDTO:
         self._require_site(site_id)
         if not isinstance(mode, CollectionMode):
             raise GroundUnattendedError("GROUND_UNKNOWN_MODE", "未知无人值守执行模式", status_code=422)
+        if replay_source is not None and mode is not CollectionMode.OFFLINE_REPLAY:
+            raise GroundUnattendedError("GROUND_REPLAY_SOURCE_NOT_ALLOWED", "来源仅用于隔离离线重放", status_code=422)
         if mode is not CollectionMode.STANDARD:
             reason = self._mode_reason(mode)
             if reason:
                 raise GroundUnattendedError("GROUND_MODE_UNAVAILABLE", reason, status_code=409)
             if mode is CollectionMode.COLLECT_ONLY:
                 return self.v2_mode_ports.collect_only(site_id)
+            selected = self.v2_mode_ports.offline_replay_source
+            if callable(selected):
+                if replay_source is None:
+                    raise GroundUnattendedError(
+                        "GROUND_REPLAY_SOURCE_REQUIRED", "请选择已登记的单个离线来源", status_code=422,
+                    )
+                if replay_source not in self.v2_mode_ports.replay_sources:
+                    raise GroundUnattendedError(
+                        "GROUND_REPLAY_SOURCE_UNAVAILABLE", "此来源未登记，不会回退", status_code=409,
+                    )
+                return selected(site_id, replay_source)
+            if replay_source is not None:
+                raise GroundUnattendedError(
+                    "GROUND_REPLAY_SOURCE_UNAVAILABLE", "当前局点未登记离线来源选择", status_code=409,
+                )
             return self.v2_mode_ports.offline_replay(site_id)
         self._require_collection_enabled()
         profile = self.repository.get_profile()

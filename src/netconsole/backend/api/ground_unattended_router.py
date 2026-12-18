@@ -376,6 +376,8 @@ def start(request: Request, payload: GroundStartModeDTO | None = None) -> Ground
             raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，请重新加载", status_code=409)
         if payload.isolated_v2:
             return service.start_isolated_standard(site_id)
+        if payload.replay_source is not None:
+            return service.start_now(site_id, mode=payload.mode, replay_source=payload.replay_source)
         return service.start_now(site_id, mode=payload.mode)
 
     return _call(dispatch)
@@ -514,15 +516,13 @@ def history(
         if len(names) != len(set(names)) or set(names) - known:
             kind = "Syslog" if projection == "v2_syslog" else "快 Ping"
             raise HTTPException(status_code=422, detail=f"V2 {kind} 历史不接受重复或未登记筛选")
-        if projection == "v2_quick_ping":
-            response.headers["Cache-Control"] = "no-store"
+        response.headers["Cache-Control"] = "no-store"
         try:
             return _call(lambda: _service(request).history_v2_pinned(
                 _site_id(request), projection=projection, expected_site_id=expected_site_id, **query,
             ))
         except HTTPException as exc:
-            if projection == "v2_quick_ping":
-                exc.headers = {**(exc.headers or {}), "Cache-Control": "no-store"}
+            exc.headers = {**(exc.headers or {}), "Cache-Control": "no-store"}
             raise
     return _call(lambda: _service(request).history(_site_id(request), **query))
 

@@ -42,4 +42,5 @@ def adopt_syslog_transfer(
     active = Path(os.environ["NETCONSOLE_DATA_ROOT"])
     sink = FileReceiptSink(run / "v2-capture", archive_pin.stream)
     restore_single(sink, item, report.seal)
-    return SyslogHistoryReplay(sink, shadow, origin, active_root_pin=active)
+    return SyslogHistoryReplay(sink, shadow, origin, active_root_pin=active,
+                               receipt_order_pin=archive_pin.ordered_receipts_sha256)

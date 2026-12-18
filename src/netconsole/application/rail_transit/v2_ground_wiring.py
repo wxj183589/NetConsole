@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
+import os
 from pathlib import Path
 from threading import Event, Lock
 
@@ -33,10 +34,10 @@ from netconsole.core.v2_collection_resources import Pressure, ResourceBudget, de
 from netconsole.core.v2_identity_contract import _token, _uuid
 from netconsole.core.v2_projection_dispatch import ProjectionDispatcher, Ticket
 from netconsole.models.api.ground_unattended import (
-    GroundActionResponseDTO, GroundMeasuredModeResponseDTO, GroundModeProgressDTO, GroundModeResourceDTO,
+    GroundReplaySource, GroundActionResponseDTO, GroundMeasuredModeResponseDTO, GroundModeProgressDTO, GroundModeResourceDTO,
 )
 from netconsole.repositories.v2_shadow import Shadow
-from netconsole.services.ground_unattended.history_v2_quick_ping import QuickPingHistoryReader
+from netconsole.services.ground_unattended.history_v2_quick_ping import QuickPingBatchReader, QuickPingHistoryReader
 from netconsole.services.v2_collection_resource_probe import IsolatedResourceProbe
 from netconsole.services.v2_ground_run_registry import GroundRunRegistry
 from netconsole.services.v2_h3c_optical_replay import H3COpticalReplay
@@ -127,6 +128,9 @@ class GroundV2Wiring:
     budget: ResourceBudget = ResourceBudget()
     standard: Callable[[], StandardPorts] | None = None
     quick_ping_history: QuickPingHistoryReader | None = None
+    dual_replay_root: Path | None = None
+    _dual_replay_busy: tuple[Lock, Lock] = field(default_factory=lambda: (Lock(), Lock()), init=False,
+                                                repr=False, compare=False)
     _standard_state: _StandardState = field(default_factory=_StandardState, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -147,7 +151,15 @@ class GroundV2Wiring:
                 type(enrolled) is not expected or enrolled.scope != (self.legacy_site, self.authority_site)
             ):
                 raise ValueError("native replay must match the two independent site pins")
-        if sum(port is not None for port in (self.replay, self.optical_replay, self.syslog_replay)) > 1:
+        if self.dual_replay_root is not None:
+            if not self.dual_replay_root.is_absolute() or not self._dual_run_matches():
+                raise ValueError("dual replay must be bound to its active TEST receiver run")
+            if (not callable(self.replay) or self.syslog_replay is None
+                    or type(self.quick_ping_history) is not QuickPingBatchReader
+                    or any(port is not None for port in (self.optical_replay, self.capture, self.capture_plan,
+                                                         self.runs, self.standard))):
+                raise ValueError("dual replay requires exactly the two independent offline capabilities")
+        elif sum(port is not None for port in (self.replay, self.optical_replay, self.syslog_replay)) > 1:
             raise ValueError("choose one trusted replay capability for this product process")
         if self.capture_plan is not None and (not callable(self.capture_plan) or self.capture is not None):
             raise ValueError("choose one registered single-source or multi-source capture")
@@ -184,12 +196,42 @@ class GroundV2Wiring:
         return cls(site_alias, shadow.site, CollectionEngine(Limits(max_steps=len(handoffs))),
                    replay=lambda: ports, quick_ping_history=read)
 
+    @classmethod
+    def for_received_quick_ping_and_syslog(
+        cls, *, site_alias, shadow, ping_staged, ping_archive_pin, ping_handoffs,
+        syslog_staged, syslog_archive_pin, syslog_origin,
+    ):
+        """Same TEST receiver and authority, two separately pinned source-specific replays."""
+        from netconsole.application.rail_transit.v2_quick_ping_batch_history import quick_ping_batch_history_ports
+        from netconsole.application.rail_transit.v2_syslog_transfer import adopt_syslog_transfer
+
+        if (type(ping_archive_pin) is not SealedTransferPin or type(syslog_archive_pin) is not SealedTransferPin
+                or ping_staged == syslog_staged or ping_staged.parent != syslog_staged.parent
+                or ping_archive_pin.stream.site_id != syslog_archive_pin.stream.site_id
+                or ping_archive_pin.stream.source_id == syslog_archive_pin.stream.source_id):
+            raise ValueError("two independently pinned inputs in one receiver and one site required")
+        ports, read = quick_ping_batch_history_ports(site_alias, shadow, ping_staged, ping_archive_pin, ping_handoffs)
+        syslog = adopt_syslog_transfer(syslog_staged, site_alias=site_alias, shadow=shadow,
+                                      archive_pin=syslog_archive_pin, origin=syslog_origin)
+        return cls(site_alias, shadow.site, CollectionEngine(Limits(max_steps=len(ping_handoffs))),
+                   replay=lambda: ports, quick_ping_history=read, syslog_replay=syslog, dual_replay_root=Path(os.environ["NETCONSOLE_DATA_ROOT"]))
+
+    def _dual_run_matches(self) -> bool:
+        return (self.dual_replay_root is not None
+                and os.environ.get("NETCONSOLE_DATA_ROOT") == str(self.dual_replay_root)
+                and os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") == "0")
+
     def ports(self, site_name: str) -> GroundV2ModePorts | None:
         if site_name != self.legacy_site:
             return None
         return GroundV2ModePorts(
             collect_only=self._capture if self.capture is not None or self.capture_plan is not None else None,
-            offline_replay=self._replay if any((self.replay, self.optical_replay, self.syslog_replay)) else None,
+            offline_replay=self._replay if (
+                self.dual_replay_root is None and any((self.replay, self.optical_replay, self.syslog_replay))
+            ) else None,
+            offline_replay_source=self._replay_source if self.dual_replay_root is not None else None,
+            replay_sources=("quick_ping", "syslog") if self.dual_replay_root is not None else (),
+            replay_scope_valid=self._dual_run_matches if self.dual_replay_root is not None else None,
             status=self.runs.status if self.runs is not None else None,
             stop=self.runs.stop if self.runs is not None else None,
             resources=self._resources if self.resource_probe is not None else None,
@@ -380,12 +422,28 @@ class GroundV2Wiring:
     def _replay(self, site: str) -> GroundActionResponseDTO:
         return self._start(site, CollectionMode.OFFLINE_REPLAY, lambda stop, observe: self._play(site, stop, observe))
 
-    def _play(self, site: str, stop: Event, observe: Callable[[CollectionProgress], None] | None) -> CollectionProgress:
+    def _replay_source(self, site: str, source: GroundReplaySource) -> GroundActionResponseDTO:
+        if site != self.legacy_site or source not in ("quick_ping", "syslog") or not self._dual_run_matches():
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "未明确登记的离线重放来源", status_code=409)
+        lock = self._dual_replay_busy[0 if source == "quick_ping" else 1]
+        if not lock.acquire(blocking=False):
+            return _dto(CollectionProgress(last_issue=CollectionIssue.BUSY), CollectionMode.OFFLINE_REPLAY)
+        try:
+            return self._start(site, CollectionMode.OFFLINE_REPLAY,
+                               lambda stop, observe: self._play(site, stop, observe, source))
+        finally:
+            lock.release()
+
+    def _play(self, site: str, stop: Event, observe: Callable[[CollectionProgress], None] | None,
+              source: GroundReplaySource | None = None) -> CollectionProgress:
         if site != self.legacy_site:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 回放任务绑定不可用", status_code=409)
         if self.resource_probe is not None and (issue := check_pressure(self._pressure, analysis=True)):
             return CollectionProgress(last_issue=issue)
-        native = self.optical_replay or self.syslog_replay
+        if (self.dual_replay_root is not None and (source not in ("quick_ping", "syslog") or not self._dual_run_matches())
+                or self.dual_replay_root is None and source is not None):
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "未明确登记的离线重放来源", status_code=409)
+        native = None if source == "quick_ping" else self.optical_replay or self.syslog_replay
         if native is not None:
             # Native replay accepts only independently pinned already saved evidence.
             try:
