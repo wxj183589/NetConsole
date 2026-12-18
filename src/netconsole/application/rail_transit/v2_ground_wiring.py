@@ -9,7 +9,8 @@ from pathlib import Path
 from threading import Event, Lock
 
 from netconsole.application.rail_transit.v2_multi_source_capture import (
-    MultiSourceCapturePlan, MultiSourceCaptureResult, bind_segment_confirmation, execute_capture_plan, segment_admission,
+    MultiSourceCapturePlan, MultiSourceCaptureResult, bind_segment_acquisition, bind_segment_confirmation,
+    execute_capture_plan,
 )
 from netconsole.core.v2_collection_engine import (
     Capture,
@@ -281,18 +282,18 @@ class GroundV2Wiring:
             opts.segment is None or not isinstance(opts.transfer_destination, Path)
         ):
             raise GroundUnattendedError("GROUND_V2_SCOPE", "导出必须使用本地登记的封段和目标", status_code=409)
-        if denied := segment_admission(opts.segment):
-            return (replace(denied, raw_transfer_state=TransferState.NOT_EXPORTED)
-                    if opts.transfer_destination is not None else denied)
         outcome = self.engine.execute(
             CollectionMode.COLLECT_ONLY, stream=opts.stream, stop=stop, timeout_s=5,
-            selectors=opts.selectors, acquire=opts.read, persist=bind_segment_confirmation(opts.confirm, opts.segment),
+            selectors=opts.selectors, acquire=bind_segment_acquisition(opts.read, opts.segment),
+            persist=bind_segment_confirmation(opts.confirm, opts.segment),
             pressure=self._pressure if self.resource_probe is not None else None, observe=observe,
         )
         if opts.segment is None:
             return outcome
         if opts.transfer_destination is not None:
             outcome = replace(outcome, raw_transfer_state=TransferState.NOT_EXPORTED)
+        if outcome.last_issue is CollectionIssue.CAPTURE_GENERATION_UNAVAILABLE:
+            return outcome
         if not outcome.persisted or outcome.received != outcome.persisted:
             return replace(outcome, raw_segment_state=SegmentState.NOT_SEALED)
         try:

@@ -17,6 +17,7 @@ from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_engine import (
     Capture,
+    CaptureGenerationUnavailable,
     CollectionEngine,
     CollectionIssue,
     CollectionMode,
@@ -130,15 +131,26 @@ def bind_segment_confirmation(
     return confirm_and_verify
 
 
-def segment_admission(segment: FileReceiptSink | None) -> CollectionProgress | None:
-    if segment is not None:
-        try:
-            segment.require_open_for_capture()
-        except (OSError, ValueError, RuntimeError):
-            # The new run never received a sample or made a seal. A marker's
-            # presence does not attest to any earlier run's completion.
-            return CollectionProgress(failed=1, last_issue=CollectionIssue.CAPTURE_GENERATION_UNAVAILABLE)
-    return None
+def bind_segment_acquisition(
+    read: Callable[[str, float, Event], Capture], segment: FileReceiptSink | None,
+) -> Callable[[str, float, Event], Capture]:
+    if segment is None:
+        return read
+    admitted = False
+
+    def acquire(selector, timeout, token):
+        nonlocal admitted
+        # Inside engine admission: cancellation, concurrency, deadline and
+        # resource-stop retain their established precedence over this check.
+        if not admitted:
+            try:
+                segment.require_open_for_capture()
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise CaptureGenerationUnavailable from exc
+            admitted = True
+        return read(selector, timeout, token)
+
+    return acquire
 
 
 def _run_lane(
@@ -151,9 +163,6 @@ def _run_lane(
     if remaining <= 0:
         return CollectionProgress(last_issue=CollectionIssue.DEADLINE)
 
-    if denied := segment_admission(lane.segment):
-        return denied
-
     def acquire(selector, timeout, token):
         capture = lane.read(selector, timeout, token)
         if (type(capture) is not Capture or capture.format is not lane.expected_format
@@ -163,10 +172,11 @@ def _run_lane(
 
     outcome = engine.execute(
         CollectionMode.COLLECT_ONLY, stream=lane.stream, stop=stop, timeout_s=remaining,
-        selectors=lane.selectors, acquire=acquire, persist=bind_segment_confirmation(lane.confirm, lane.segment),
+        selectors=lane.selectors, acquire=bind_segment_acquisition(acquire, lane.segment),
+        persist=bind_segment_confirmation(lane.confirm, lane.segment),
         pressure=pressure, observe=observe,
     )
-    if lane.segment is None:
+    if lane.segment is None or outcome.last_issue is CollectionIssue.CAPTURE_GENERATION_UNAVAILABLE:
         return outcome
     if outcome.persisted == 0 or outcome.persisted != outcome.received:
         return replace(outcome, raw_segment_state=SegmentState.NOT_SEALED)

@@ -37,6 +37,10 @@ class DispatchAdmission(str, Enum):
     STOPPED = "STOPPED"
 
 
+class CaptureGenerationUnavailable(Exception):
+    """The registered generation could not accept a fresh capture; no read was made."""
+
+
 class RetryableCaptureError(Exception):
     """Adapter failure with no completed response; may be attempted again."""
 
@@ -326,6 +330,10 @@ class CollectionEngine:
                         break
                     try:
                         capture = acquire(item, max(0.0, deadline - monotonic()), stop)
+                    except CaptureGenerationUnavailable:
+                        failed += 1
+                        issue = CollectionIssue.CAPTURE_GENERATION_UNAVAILABLE
+                        break
                     except RetryableCaptureError:
                         if attempt == self.limits.retries + 1:
                             failed += 1
