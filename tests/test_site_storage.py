@@ -1604,6 +1604,14 @@ def test_lightweight_migration_preserves_legacy_local_site_scope(tmp_path: Path)
             "VALUES ('site', 'switch-1', 'GigabitEthernet1/0/1', '-12.3', "
             "'2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z')"
         )
+        connection.execute(
+            "INSERT INTO ap_optical_treatment (site_id, ap_identity) "
+            "VALUES ('site', 'ap-1')"
+        )
+        connection.execute(
+            "INSERT INTO ap_optical_treatment_events (event_uuid, site_id, ap_identity) "
+            "VALUES ('event-1', 'site', 'ap-1')"
+        )
         connection.commit()
 
     result = build_site_migration_database(
@@ -1614,12 +1622,16 @@ def test_lightweight_migration_preserves_legacy_local_site_scope(tmp_path: Path)
     assert result["counts"]["device_interfaces"] == 1
     assert result["counts"]["device_lldp_neighbors"] == 1
     assert result["counts"]["device_optical_modules"] == 1
+    assert result["counts"]["ap_optical_treatment"] == 1
+    assert result["counts"]["ap_optical_treatment_events"] == 1
     with sqlite3.connect(database_path) as connection:
         for table in (
             "ap_extension_points",
             "device_interfaces",
             "device_lldp_neighbors",
             "device_optical_modules",
+            "ap_optical_treatment",
+            "ap_optical_treatment_events",
         ):
             assert connection.execute(
                 f'SELECT site_id FROM "{table}"'
@@ -1639,6 +1651,8 @@ def test_lightweight_migration_preserves_legacy_local_site_scope(tmp_path: Path)
             "device_interfaces",
             "device_lldp_neighbors",
             "device_optical_modules",
+            "ap_optical_treatment",
+            "ap_optical_treatment_events",
         ):
             assert connection.execute(
                 f'SELECT site_id FROM "{table}"'

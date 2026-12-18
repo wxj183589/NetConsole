@@ -122,7 +122,7 @@ _SITE_SCOPED = frozenset({
 # These facts were historically written with the per-database scope key "site".
 _LEGACY_LOCAL_SCOPE_TABLES = frozenset({
     "ap_extension_points", "device_interfaces", "device_lldp_neighbors",
-    "device_optical_modules",
+    "device_optical_modules", "ap_optical_treatment", "ap_optical_treatment_events",
 })
 
 _BUSINESS_KEYS = {
