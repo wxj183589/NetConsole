@@ -163,3 +163,171 @@ def test_scan_never_visits_another_stream_and_rechecks_guard_between_pages(sink,
         monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
         with pytest.raises(ValueError, match="TEST"):
             scan.page(lambda *_: DispatchAdmission.ACCEPTED)
+
+
+def test_generation_seal_pins_numeric_order_and_keeps_replay_compatible(sink):
+    from netconsole.core.v2_collection_engine import DispatchAdmission
+
+    source = {"profile": "test_response", "role": "backup"}
+    values = [item(n) for n in (12, 9, 11, 10)]
+    sink.register_source_descriptor(source)
+    for value in values:
+        sink.commit(value)
+    actual = sink.seal(first_sequence=9, confirmed_count=4)
+    assert actual.stream == sink.stream and actual.first_sequence == 9 and actual.confirmed_count == 4
+    assert actual.raw_byte_count == 4 * len(values[0].capture.payload)
+    assert actual.source_descriptor_sha256 and len(actual.ordered_receipts_sha256) == 64
+    reopened = FileReceiptSink(sink.root, sink.stream)
+    assert reopened.verify_seal() == reopened.seal(first_sequence=9, confirmed_count=4) == actual
+    assert reopened.commit(values[0]).replayed
+    with pytest.raises(ValueError, match="sealed"):
+        reopened.commit(item(13))
+    with pytest.raises(ValueError, match="sealed"):
+        reopened.register_source_descriptor(source)
+
+    reached = set()
+    def enqueue(received, receipt):
+        assert receipt.replayed
+        reached.add(received.key.sequence)
+        return DispatchAdmission.ACCEPTED
+    with reopened.recovery_scan() as scanner:
+        page = scanner.page(enqueue, limit=32)
+        assert not page.issues and page.disposition == "END_OF_DIRECTORY"
+    assert reached == {9, 10, 11, 12}
+    # Independent second store, same typed records arriving in another order.
+    with tempfile.TemporaryDirectory(dir=sink.root.parent.parent) as other_run:
+        second = FileReceiptSink(Path(other_run) / "v2-capture", sink.stream)
+        second.register_source_descriptor(source)
+        for value in reversed(values):
+            second.commit(value)
+        assert second.seal(first_sequence=9, confirmed_count=4) == actual
+
+
+def test_generation_seal_rejects_unconfirmed_missing_and_unexpected_files(sink):
+    first, second = item(), item(2)
+    sink.commit(first)
+    with pytest.raises(ValueError, match="missing"):
+        sink.seal(first_sequence=1, confirmed_count=2)
+    second_raw, _ = sink._locations(second.key)
+    second_raw.write_bytes(second.capture.payload)
+    with pytest.raises(ValueError, match="outside"):
+        sink.seal(first_sequence=1, confirmed_count=1)
+    with pytest.raises(ValueError, match="missing"):
+        sink.seal(first_sequence=1, confirmed_count=2)
+    assert second_raw.read_bytes() == second.capture.payload
+    with pytest.raises(FileNotFoundError):
+        sink.verify_seal()
+    assert not sink.commit(second).replayed
+    assert sink.seal(first_sequence=1, confirmed_count=2).confirmed_count == 2
+
+
+def test_generation_seal_rejects_scope_and_evidence_tamper_even_when_receipt_self_consistent(sink):
+    from netconsole.core.v2_identity_contract import RawObject
+    from netconsole.storage.v2_collection_file_raw import _wire
+
+    old = item()
+    sink.commit(old)
+    sink.seal(first_sequence=1, confirmed_count=1)
+    new_key = replace(old.key, stream=replace(old.key.stream, generation_id=uid(99)))
+    another_generation = FileReceiptSink(sink.root, new_key.stream)
+    with pytest.raises(FileNotFoundError):
+        another_generation.verify_seal()
+    assert not another_generation.commit(replace(old, key=new_key)).replayed
+
+    # Change both the record and receipt to a coherent representation. It is
+    # individually re-readable, but no longer matches the trusted local seal.
+    forged = replace(old, capture=replace(old.capture, payload=b"different"))
+    raw, receipt = sink._locations(old.key)
+    raw.write_bytes(forged.capture.payload)
+    receipt.write_bytes(_wire(sink._metadata(forged, RawObject.from_bytes(sink.stream.site_id, raw.read_bytes()))))
+    assert sink.replay(old.key).received == forged
+    with pytest.raises(ValueError, match="evidence mismatch"):
+        sink.verify_seal()
+    with pytest.raises(ValueError, match="seal conflict"):
+        sink.seal(first_sequence=1, confirmed_count=1)
+    with pytest.raises(ValueError, match="sealed"):
+        sink.commit(item(2))
+
+
+@pytest.mark.parametrize("writer_starts_first", [True, False])
+def test_generation_seal_serializes_with_late_writer(sink, monkeypatch, writer_starts_first):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from netconsole.storage import v2_collection_file_raw as raw_store
+    from netconsole.storage import v2_generation_seal as sealing
+
+    first, late = item(), item(2)
+    sink.commit(first)
+    entered, go = Event(), Event()
+    if writer_starts_first:
+        publish = raw_store._publish
+        def blocked(path, data):
+            if path.name == "2.raw":
+                entered.set()
+                assert go.wait(2), "late writer not released"
+            publish(path, data)
+        monkeypatch.setattr(raw_store, "_publish", blocked)
+    else:
+        publish = sealing.atomic_write_bytes
+        def blocked(path, data):
+            entered.set()
+            assert go.wait(2), "sealer not released"
+            publish(path, data)
+        monkeypatch.setattr(sealing, "atomic_write_bytes", blocked)
+
+    def close():
+        return sink.seal(first_sequence=1, confirmed_count=1)
+    def write():
+        return sink.commit(late)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fast = pool.submit(write if writer_starts_first else close)
+        assert entered.wait(2), "first operation did not reach its write while holding lock"
+        slow = pool.submit(close if writer_starts_first else write)
+        go.set()
+        fast.result(timeout=2)
+        with pytest.raises(ValueError, match="outside" if writer_starts_first else "sealed"):
+            slow.result(timeout=2)
+    if writer_starts_first:
+        assert sink.replay(late.key).received == late
+        assert sink.seal(first_sequence=1, confirmed_count=2).confirmed_count == 2
+    else:
+        assert sink.verify_seal().confirmed_count == 1
+        assert not any(path.exists() for path in sink._locations(late.key))
+
+
+def test_generation_marker_fsync_failure_then_safe_reconfirmation(sink, monkeypatch):
+    from netconsole.storage import v2_generation_seal as sealing
+
+    sink.commit(item())
+    def fail(_path):
+        raise OSError("directory fsync fault after publishing marker")
+    with monkeypatch.context() as fault:
+        fault.setattr(sealing, "_fsync", fail)
+        with pytest.raises(OSError, match="fsync"):
+            sink.seal(first_sequence=1, confirmed_count=1)
+    with pytest.raises(ValueError, match="sealed"):
+        sink.commit(item(2))
+    assert sink.verify_seal() == sink.seal(first_sequence=1, confirmed_count=1)
+
+
+def test_seal_empty_and_fail_closed_limits(sink, monkeypatch):
+    from netconsole.core.v2_identity_contract import MAX_SAFE_INTEGER
+    from netconsole.storage import v2_generation_seal as sealing
+
+    for first, count in [(1, -1), (True, 0), (0, 0), (MAX_SAFE_INTEGER, 2), (1, sealing.MAX_SEALED_RECEIPTS + 1)]:
+        with pytest.raises(ValueError, match="seal|range"):
+            sink.seal(first_sequence=first, confirmed_count=count)
+    local = sink.seal(first_sequence=1, confirmed_count=0)
+    assert local.raw_byte_count == 0 and local.confirmed_count == 0
+    with pytest.raises(ValueError, match="sealed"):
+        sink.commit(item())
+    another_key = replace(item().key, stream=replace(sink.stream, generation_id=uid(99)))
+    other = FileReceiptSink(sink.root, another_key.stream)
+    other.commit(replace(item(), key=another_key))
+    monkeypatch.setattr(sealing, "MAX_SEALED_RAW_BYTES", 1)
+    with pytest.raises(ValueError, match="oversized"):
+        other.seal(first_sequence=1, confirmed_count=1)
+    with pytest.raises(FileNotFoundError):
+        other.verify_seal()

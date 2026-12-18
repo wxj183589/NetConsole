@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from netconsole.core.v2_collection_engine import DispatchAdmission, DurableReceipt, Received
 from netconsole.core.v2_identity_contract import MAX_SAFE_INTEGER, ObservationKey
-from netconsole.storage.v2_collection_file_raw import FileReceiptSink
+from netconsole.storage.v2_collection_file_raw import _GENERATION_SEAL, _SOURCE_DESCRIPTOR, FileReceiptSink
 
 _NAME = re.compile(r"([1-9][0-9]{0,15})\.(raw|json)\Z")
 _STAGE = re.compile(r"\.[1-9][0-9]{0,15}\.(?:raw|json)\.[a-zA-Z0-9_-]{8}\.tmp\Z")
@@ -93,7 +93,9 @@ class ReceiptRecoveryScan:
                     state = "END_OF_DIRECTORY"
                     break
                 entries += 1
-                if entry.name == ".capture.lock":
+                # The final seal is not a dispatch ticket or a guarantee this
+                # best-effort scan reached every observation; verify separately.
+                if entry.name in {".capture.lock", _GENERATION_SEAL, _SOURCE_DESCRIPTOR}:
                     continue
                 match = _NAME.fullmatch(entry.name)
                 if match is None:

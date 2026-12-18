@@ -6,6 +6,7 @@ import json
 import os
 import stat
 from dataclasses import asdict
+from typing import TYPE_CHECKING
 from hashlib import sha256
 from pathlib import Path
 
@@ -19,6 +20,12 @@ from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, 
 
 _MAX_RESPONSE = 4 * 1024 * 1024
 _MAX_RECEIPT = 4096
+_SOURCE_DESCRIPTOR = "source.json"
+_GENERATION_SEAL = "generation.seal"
+_SOURCE_DESCRIPTOR_LIMIT = 128 * 1024
+
+if TYPE_CHECKING:
+    from netconsole.storage.v2_generation_seal import GenerationSeal
 
 
 def _wire(value) -> bytes:
@@ -131,12 +138,21 @@ class FileReceiptSink:
 
     def register_source_descriptor(self, fields: dict) -> None:
         """Publish an immutable pre-parse descriptor before any process output."""
-        limit = 128 * 1024
+        limit = _SOURCE_DESCRIPTOR_LIMIT
         payload = _wire({"stream": asdict(self.stream), "metadata": fields})
         if len(payload) > limit:
             raise ValueError("source descriptor exceeds TEST limit")
         with self._validated():
-            _one(self.stream_root / "source.json", payload, limit)
+            self._assert_open_locked()
+            _one(self.stream_root / _SOURCE_DESCRIPTOR, payload, limit)
+
+    def _assert_open_locked(self) -> None:
+        # A corrupt or unexpected marker must not silently reopen this generation.
+        try:
+            (self.stream_root / _GENERATION_SEAL).lstat()
+        except FileNotFoundError:
+            return
+        raise ValueError("sealed generation cannot accept new observations or descriptors")
 
     def commit(self, item: Received) -> DurableReceipt:
         if type(item) is not Received or len(item.capture.payload) > _MAX_RESPONSE:
@@ -155,24 +171,43 @@ class FileReceiptSink:
                     raise ValueError("confirmed response conflict")
                 _fsync(self.stream_root)
                 return DurableReceipt(item.key, raw, replayed=True)
+            self._assert_open_locked()
             _one(data_file, item.capture.payload, _MAX_RESPONSE)
             _one(receipt_file, receipt, _MAX_RECEIPT)
         return DurableReceipt(item.key, raw)
 
     def replay(self, key: ObservationKey) -> VerifiedReplay:
         """Revalidate a known durable key; no scan of arbitrary files."""
-        data_path, receipt_path = self._locations(key)
         with self._validated():
-            data = _read(data_path, _MAX_RESPONSE)
-            raw = RawObject.from_bytes(self.stream.site_id, data)
-            meta_bytes = _read(receipt_path, _MAX_RECEIPT)
-            meta = json.loads(meta_bytes)
-            item = Received(key, meta["selector"], meta["attempt"],
-                            Capture(data, CaptureFormat(meta["format"]), TargetRole(meta["role"])), meta["host_received_ns"])
-            if _wire(self._metadata(item, raw)) != meta_bytes:
-                raise ValueError("durable evidence mismatch")
+            verified, _ = self._replay_locked(key)
             _fsync(self.stream_root)
-            return VerifiedReplay(item, DurableReceipt(key, raw, replayed=True))
+            return verified
+
+    def _replay_locked(
+        self, key: ObservationKey, max_bytes: int = _MAX_RESPONSE,
+    ) -> tuple[VerifiedReplay, bytes]:
+        data_path, receipt_path = self._locations(key)
+        data = _read(data_path, max_bytes)
+        raw = RawObject.from_bytes(self.stream.site_id, data)
+        meta_bytes = _read(receipt_path, _MAX_RECEIPT)
+        meta = json.loads(meta_bytes)
+        item = Received(key, meta["selector"], meta["attempt"],
+                        Capture(data, CaptureFormat(meta["format"]), TargetRole(meta["role"])), meta["host_received_ns"])
+        if _wire(self._metadata(item, raw)) != meta_bytes:
+            raise ValueError("durable evidence mismatch")
+        return VerifiedReplay(item, DurableReceipt(key, raw, replayed=True)), meta_bytes
+
+    def seal(self, *, first_sequence: int, confirmed_count: int) -> GenerationSeal:
+        """Freeze an explicitly expected complete range after the source has stopped."""
+        from netconsole.storage.v2_generation_seal import seal_generation
+
+        return seal_generation(self, first_sequence, confirmed_count)
+
+    def verify_seal(self) -> GenerationSeal:
+        """Independently re-read and verify one sealed TEST generation."""
+        from netconsole.storage.v2_generation_seal import verify_generation
+
+        return verify_generation(self)
 
     def recovery_scan(self):
         """Recover lost in-memory notifications by walking this authority, not a client path."""
