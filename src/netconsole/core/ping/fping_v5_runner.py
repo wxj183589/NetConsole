@@ -120,8 +120,12 @@ def run_fping_v5_json(
     native_timestamps: bool = False,
     persist_output: Callable[[bytes], None] | None = None,
     parse_output: bool = True,
+    persist_timed_output: Callable[[bytes, str, int], None] | None = None,
 ) -> Iterator[FpingV5Sample]:
-    if not parse_output and (persist_output is None or count_json is not None or output_jsonl_path or output_raw_log_path):
+    if persist_output is not None and persist_timed_output is not None:
+        raise ValueError("choose one fping output capture contract")
+    binary = persist_output is not None or persist_timed_output is not None
+    if not parse_output and (not binary or count_json is not None or output_jsonl_path or output_raw_log_path):
         raise ValueError("raw-only fping requires a sink and no analysis outputs or parsed limit")
     if stop_event is not None and stop_event.is_set():
         return
@@ -153,7 +157,7 @@ def run_fping_v5_json(
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             **({"text": True, "encoding": "utf-8", "errors": "replace", "bufsize": 1}
-               if persist_output is None else {"text": False, "bufsize": -1}),
+               if not binary else {"text": False, "bufsize": -1}),
             creationflags=creationflags,
         )
         if process_started_event is not None:
@@ -169,21 +173,24 @@ def run_fping_v5_json(
         )
         stop_watcher.start()
         if process.stdout is None:
-            if persist_output is not None:
+            if binary:
                 raise FpingOutputError("fping output stream unavailable; capture incomplete")
             return
         # Only the opted-in adapter sees exact combined stdout/stderr bytes.
         # Legacy callers retain text mode, decoding and iteration unchanged.
-        lines = process.stdout if persist_output is None else iter(
+        lines = process.stdout if not binary else iter(
             lambda: process.stdout.readline(FPING_OUTPUT_LIMIT + 1), b"",
         )
         for line in lines:
-            received_ts = datetime.now().astimezone().isoformat(timespec="milliseconds") if parse_output else ""
-            if persist_output is not None:
+            received_ts = datetime.now().astimezone().isoformat(timespec="milliseconds") if parse_output or persist_timed_output is not None else ""
+            if binary:
                 if type(line) is not bytes or len(line) > FPING_OUTPUT_LIMIT:
                     raise FpingOutputError("fping output record exceeds the byte limit; capture incomplete")
                 try:
-                    persist_output(line)
+                    if persist_timed_output is not None:
+                        persist_timed_output(line, received_ts, int(timeout_ms))
+                    elif persist_output is not None:
+                        persist_output(line)
                 except Exception as exc:
                     raise FpingOutputError(f"fping output durability unconfirmed: {type(exc).__name__}") from exc
             if stop_event.is_set():

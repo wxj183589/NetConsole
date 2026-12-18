@@ -899,14 +899,16 @@ class QuickPingService:
                 with run._lock:
                     runtime.update(raw_received=0, raw_persisted=0, raw_failed=False, mode=output.mode.value)
 
-                def persist_line(payload: bytes) -> None:
+                def persist_line(payload: bytes, *parser_inputs) -> None:
                     with run._lock:
                         runtime["raw_received"] += 1
-                    commit(payload)
+                    commit(payload, *parser_inputs)
                     with run._lock:
                         runtime["raw_persisted"] += 1
 
-                kwargs.update(persist_output=persist_line, parse_output=output.mode is CollectionMode.STANDARD)
+                key = "persist_timed_output" if output.persist_timed is not None else "persist_output"
+                kwargs[key] = persist_line
+                kwargs["parse_output"] = output.mode is CollectionMode.STANDARD
             with run._lock:
                 runtime["state"] = "RUNNING"
             self._persist_run(run, event_type="TARGET_RUNNING", force=True)

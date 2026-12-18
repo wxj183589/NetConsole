@@ -49,17 +49,22 @@ def adopt_quick_ping_output(
     Only the enrolled legacy site alias/UUID and independent target pins authorize adoption.
     Even valid JSON stays process output. This does not claim an ICMP frame or a parsed sample.
     """
+    report, item = _validated_output(staged, site_alias, site_uuid, archive_pin, origin, "fping_combined_output")
+    sink = FileReceiptSink(staged.parent.parent / "v2-capture", archive_pin.stream)
+    restore_single(sink, item, report.seal)
+    return sink.inspect_receipt(item.key, max_bytes=origin.raw.byte_length).receipt
+
+
+def _validated_output(staged, site_alias, site_uuid, archive_pin, origin, selector):
     if (type(origin) is not QuickPingOriginPin or type(archive_pin) is not SealedTransferPin
             or archive_pin.stream != origin.observation.stream or site_alias != origin.scope.site_alias
             or site_uuid != archive_pin.stream.site_id):
         raise ValueError("receiver does not own this Quick Ping site and stream")
     report, item = read_single_sealed_transfer(staged, expected=archive_pin, byte_limit=origin.raw.byte_length)
-    if (item.key != origin.observation or item.selector != "fping_combined_output" or item.attempt != 1
+    if (item.key != origin.observation or item.selector != selector or item.attempt != 1
             or item.capture.role is not TargetRole(origin.scope.address_role)
             or item.capture.format is not CaptureFormat.PROCESS_OUTPUT_BYTES
             or item.host_received_ns != origin.host_received_ns
             or RawObject.from_bytes(site_uuid, item.capture.payload) != origin.raw):
         raise ValueError("Quick Ping typed receipt differs from the trusted origin")
-    sink = FileReceiptSink(staged.parent.parent / "v2-capture", archive_pin.stream)
-    restore_single(sink, item, report.seal)
-    return sink.inspect_receipt(item.key, max_bytes=origin.raw.byte_length).receipt
+    return report, item

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from threading import Event
 from uuid import UUID, uuid4, uuid5
@@ -46,9 +47,12 @@ class QuickPingV2Output:
         Limits(concurrent=4, max_response_bytes=FPING_OUTPUT_LIMIT, max_steps=1)
     ))
 
+    # Explicit isolated composition only; no legacy capture is retroactively eligible.
+    persist_timed: Callable[[QuickPingOutputScope, Received, str, int], DurableReceipt] | None = None
+
     def __post_init__(self) -> None:
         _uuid(self.site_uuid)
-        if not self.site_alias or not callable(self.persist):
+        if not self.site_alias or not callable(self.persist) or (self.persist_timed is not None and not callable(self.persist_timed)):
             raise ValueError("explicit site alias and durable sink required")
         if type(self.mode) is not CollectionMode or self.mode is CollectionMode.OFFLINE_REPLAY:
             raise ValueError("offline or unspecified mode cannot start Quick Ping acquisition")
@@ -58,7 +62,7 @@ class QuickPingV2Output:
             raise PermissionError("Quick Ping site binding mismatch")
         _guard_workspace(output_root)
 
-    def bind(self, scope: QuickPingOutputScope) -> Callable[[bytes], None]:
+    def bind(self, scope: QuickPingOutputScope) -> Callable[..., None]:
         if scope.site_alias != self.site_alias:
             raise PermissionError("Quick Ping site binding mismatch")
         role = TargetRole(scope.address_role)
@@ -69,13 +73,26 @@ class QuickPingV2Output:
         # User cancellation may suppress later parsing, not this one write.
         drain = Event()
 
-        def persist(line: bytes) -> None:
+        def persist(line: bytes, stamp: str | None = None, timeout: int | None = None) -> None:
             nonlocal sequence
+            timed = self.persist_timed
+            if timed is not None:
+                if stamp is None or timeout is None:
+                    raise ValueError("capture-time parser inputs are missing")
+                selector = "fping_combined_output_timed_v1"
+
+                def write(received: Received) -> DurableReceipt:
+                    return timed(scope, received, stamp, timeout)
+            else:
+                if stamp is not None or timeout is not None:
+                    raise ValueError("untimed fping sink cannot confirm parser inputs")
+                selector = "fping_combined_output"
+                write = partial(self.persist, scope)
             result = self.engine.execute(
                 CollectionMode.COLLECT_ONLY, stream=stream, stop=drain, timeout_s=60,
-                selectors=("fping_combined_output",), first_sequence=sequence + 1,
+                selectors=(selector,), first_sequence=sequence + 1,
                 acquire=lambda *_: Capture(line, CaptureFormat.PROCESS_OUTPUT_BYTES, role),
-                persist=lambda received: self.persist(scope, received),
+                persist=write,
             )
             if result.persisted != 1 or result.failed or result.last_issue is not None:
                 raise RuntimeError(f"no durable Quick Ping receipt: {result.last_issue}")
