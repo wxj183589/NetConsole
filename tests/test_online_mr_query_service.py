@@ -524,6 +524,11 @@ def test_business_tables_use_new_keys_active_rows_and_strip_source_fields(tmp_pa
     assert len(main.rows) == 1
     assert main.rows[0] == {
         "device_time": "2026-07-13 10:00:00",
+        "time_evidence": {
+            "basis": "unconfirmed",
+            "reported_device_clock": None,
+            "collector_time": "2026-07-13 10:00:00.100",
+        },
         "radio": 1,
         "link_state": "ACTIVE",
         "peer_name": "未关联",

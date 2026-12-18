@@ -1,15 +1,65 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from statistics import median
-from typing import Iterable
+from typing import Iterable, Mapping
 
 
 MIN_LINEAR_SPAN_MINUTES = 10.0
 MIN_LINEAR_DRIFT_MS = 250.0
 MIN_INLIER_WINDOW_MS = 1_000.0
 MAX_INLIER_WINDOW_MS = 5_000.0
+
+
+DEVICE_CLOCK_RE = re.compile(r"\b\d{2}:\d{2}:\d{2}\s+\S+\s+\w+\s+\d{1,2}/\d{1,2}/\d{4}\b", re.IGNORECASE)
+
+
+def parse_device_clock_value(value: object) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    match = re.search(r"(?P<hms>\d{2}:\d{2}:\d{2})\s+\S+\s+\w+\s+(?P<date>\d{1,2}/\d{1,2}/\d{4})", text)
+    if match:
+        for fmt in ("%m/%d/%Y %H:%M:%S", "%d/%m/%Y %H:%M:%S"):
+            try:
+                return datetime.strptime(f"{match.group('date')} {match.group('hms')}", fmt)
+            except ValueError:
+                continue
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+
+def main_link_time_evidence(row: Mapping[str, object]) -> dict[str, str | None]:
+    """Describe stored evidence without substituting a clock or correcting time."""
+    collector = row.get("collector_time")
+    collector = (
+        collector if isinstance(collector, str) and len(collector) >= 19 and collector[10] in " T" else None
+    )
+    if collector:
+        try:
+            datetime.fromisoformat(collector)
+        except ValueError:
+            collector = None
+    raw_clock = row.get("device_clock")
+    source = row.get("time_source")
+    reported = None
+    basis = "unconfirmed"
+    if (
+        source == "device_clock" and isinstance(raw_clock, str) and len(raw_clock) <= 80
+        and len(raw_clock.splitlines()) == 1 and DEVICE_CLOCK_RE.fullmatch(raw_clock)
+    ):
+        parsed = parse_device_clock_value(raw_clock)
+        if parsed is not None and parsed.isoformat(sep=" ", timespec="seconds") == row.get("device_time"):
+            reported = raw_clock
+            basis = "device_report"
+    elif source == "collector_prefix" and collector and raw_clock in (None, ""):
+        basis = "collector_prefix"
+    return {"basis": basis, "reported_device_clock": reported, "collector_time": collector}
 
 
 @dataclass(frozen=True)

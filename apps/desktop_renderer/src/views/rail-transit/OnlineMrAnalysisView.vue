@@ -531,9 +531,9 @@ const sessionColumns: NcTableColumn<OnlineMrSessionSummary>[] = [
   { key: 'data_integrity', label: '数据状态', valueType: 'status', displayValue: (row) => row.finalization_complete == null ? '无数据' : row.finalization_complete ? '完整' : '部分' },
   { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['打开本地目录', '删除'], width: 180, fixed: 'right' },
 ]
-const mainLinkColumns: NcTableColumn<BusinessRow>[] = [
+const mainLinkColumns: NcTableColumn<OnlineMrMainLinkRow>[] = [
   { key: 'index', label: '序号', type: 'index', valueType: 'index', width: 70, fixed: 'left' },
-  { key: 'device_time', label: '设备时间', valueType: 'datetime', widthMode: 'content', minWidth: 220 },
+  { key: 'device_time', label: '时间及来源', valueType: 'datetime', widthMode: 'content', minWidth: 220, maxWidth: 405, displayValue: mainLinkTimeLabel },
   { key: 'radio', label: '射频ID', valueType: 'number' },
   { key: 'link_state', label: '链路状态', valueType: 'status' },
   { key: 'peer_name', label: '对端名称', valueType: 'name', widthMode: 'content', minWidth: 180 },
@@ -662,6 +662,18 @@ function message(cause: unknown, fallback: string): string {
 }
 function display(value: unknown): string {
   return value === null || value === undefined || value === '' ? '无数据' : String(value)
+}
+function mainLinkTimeLabel(row: OnlineMrMainLinkRow): string {
+  const evidence = row.time_evidence
+  const collector = typeof evidence?.collector_time === 'string' ? evidence.collector_time : ''
+  const reported = typeof evidence?.reported_device_clock === 'string' ? evidence.reported_device_clock : ''
+  if (evidence?.basis === 'device_report' && reported) {
+    return `设备报告 ${reported}${collector ? `；采集前缀 ${collector}` : ''}`
+  }
+  if (evidence?.basis === 'collector_prefix' && collector) {
+    return `采集前缀 ${collector}（设备时间未知）`
+  }
+  return row.device_time ? `兼容时间 ${row.device_time}（来源未确认）` : '时间未确认'
 }
 function formatBytes(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return '暂无可靠统计'

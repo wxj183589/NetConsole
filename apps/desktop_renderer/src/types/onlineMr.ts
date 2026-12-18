@@ -179,7 +179,13 @@ export interface OnlineMrBusinessRowBase {
 }
 
 export interface OnlineMrMainLinkRow extends OnlineMrBusinessRowBase {
+  /** Legacy display/sort value; may be a collector prefix, not a reported clock. */
   device_time: string | null
+  time_evidence?: {
+    basis: 'device_report' | 'collector_prefix' | 'unconfirmed'
+    reported_device_clock: string | null
+    collector_time: string | null
+  }
   radio: number | null
   link_state: string | null
   peer_name: string | null

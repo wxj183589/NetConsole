@@ -191,10 +191,10 @@ def test_actual_http_nonforce_late_source_refresh_keeps_history(tmp_path) -> Non
         main_items = table.json()["data"]["rows"]
         assert len(main_items) == 2
         assert main_items[0]["device_time"] == "2026-11-01 09:59:59"
-        # Existing DTO projects a fallback time as device_time without its source.
-        # Keep the old contract here; separately record this display finding.
+        # Keep legacy values and top-level keys; D33 adds scoped nested evidence.
         assert main_items[1]["device_time"] == "2026-11-01 10:00:07.000"
         assert "time_source" not in main_items[1] and "collector_time" not in main_items[1]
+        assert main_items[1]["time_evidence"]["basis"] == "collector_prefix"
         raw_tail = client.get(URL + "/raw-tail", params={"name": "terminal_monitor", "tail": 2})
         assert raw_tail.status_code == 200 and "FIXTURE-MR-CT" in raw_tail.text
         assert client.get(URL + "/timeline", params={"limit": 10, "offset": 50}).status_code == 200

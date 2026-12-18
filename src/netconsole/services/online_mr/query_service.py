@@ -50,6 +50,7 @@ from netconsole.services.online_mr.errors import OnlineMrQueryError, OnlineMrQue
 from netconsole.services.online_mr.session_time_alignment import (
     SessionTimeAlignment,
     TimeAlignmentAnchor,
+    main_link_time_evidence,
 )
 from netconsole.services.online_mr_parser import parse_mesh_link_text
 from netconsole.services.online_mr_session_store import OnlineMrSessionStore
@@ -1610,7 +1611,8 @@ class OnlineMrQueryService:
                 row_data.get("peer_name") if canonical_ap_mac else "",
             ) or ("未关联" if not canonical_ap_mac else None)
             return {
-                "device_time": device_time,
+                "device_time": device_time,  # Legacy field; consult time_evidence for its basis.
+                "time_evidence": main_link_time_evidence(row_data),
                 "radio": row_data.get("radio"),
                 "link_state": self._text_or_none(row_data.get("link_state")) or "ACTIVE",
                 "peer_name": peer_name,

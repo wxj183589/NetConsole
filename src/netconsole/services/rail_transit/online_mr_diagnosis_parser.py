@@ -22,6 +22,8 @@ from netconsole.services.online_mr_terminal_log_parser import ActiveLinkSwitchLo
 from netconsole.services.online_mr.session_time_alignment import (
     SessionTimeAlignment,
     TimeAlignmentAnchor,
+    DEVICE_CLOCK_RE,
+    parse_device_clock_value,
 )
 from netconsole.services.online_mr.parsed_database_contract import PARSER_VERSION
 from netconsole.services.rail_transit.online_mr_identity_remap_service import (
@@ -38,7 +40,6 @@ RX_COMMAND_RE = re.compile(
     r"(display\s+clock|display\s+wlan\s+mesh-link(?:\s+switch-history)?|display\s+ar5drv\s+\d+\s+(?:channelbusy|statistics)|dis\s+counters\s+rate\s+(?:inbound|outbound)\s+interface)\b",
     re.IGNORECASE,
 )
-DEVICE_CLOCK_RE = re.compile(r"\b\d{2}:\d{2}:\d{2}\s+\S+\s+\w+\s+\d{1,2}/\d{1,2}/\d{4}\b", re.IGNORECASE)
 ProgressCallback = Callable[[str, int, int, str], None]
 CancelCallback = Callable[[], bool]
 
@@ -465,7 +466,7 @@ class OnlineMrDiagnosisParser:
         return count
 
     def _write_time_sync_sample(self, block: RawBlock, device_clock: str, *, source: str) -> None:
-        device_dt = self._parse_device_clock_value(device_clock)
+        device_dt = parse_device_clock_value(device_clock)
         if device_dt is None:
             return
         collector_dt = block.clock_collected_at or block.collected_at
@@ -492,23 +493,6 @@ class OnlineMrDiagnosisParser:
         return None
 
     @staticmethod
-    def _parse_device_clock_value(value: object) -> datetime | None:
-        text = str(value or "").strip()
-        if not text:
-            return None
-        match = re.search(r"(?P<hms>\d{2}:\d{2}:\d{2})\s+\S+\s+\w+\s+(?P<date>\d{1,2}/\d{1,2}/\d{4})", text)
-        if match:
-            for fmt in ("%m/%d/%Y %H:%M:%S", "%d/%m/%Y %H:%M:%S"):
-                try:
-                    return datetime.strptime(f"{match.group('date')} {match.group('hms')}", fmt)
-                except ValueError:
-                    continue
-        try:
-            return datetime.fromisoformat(text)
-        except ValueError:
-            return None
-
-    @staticmethod
     def _parse_iso_datetime(value: object) -> datetime | None:
         text = str(value or "").strip()
         if not text:
@@ -519,7 +503,7 @@ class OnlineMrDiagnosisParser:
             return None
 
     def _device_record_time(self, fallback_time: datetime, block_device_clock: str | None, record_time_device: object) -> str:
-        block_device_dt = self._parse_device_clock_value(block_device_clock)
+        block_device_dt = parse_device_clock_value(block_device_clock)
         hms_match = re.search(r"\b(?P<h>\d{2}):(?P<m>\d{2}):(?P<s>\d{2})\b", str(record_time_device or ""))
         if hms_match and block_device_dt is not None:
             record_time = dt_time(int(hms_match.group("h")), int(hms_match.group("m")), int(hms_match.group("s")))
