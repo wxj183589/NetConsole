@@ -207,11 +207,13 @@ class GroundArchiveHistoryV2Service:
         if not selected:
             selected = ["ping_rtt", "ping_loss", "mr_online", "mesh_state"]
         limit = max(100, min(int(limit or 6000), 10000))
-        cache_key = self._query_cache_key(selected, start_time, end_time, resolution, mr_id, limit, target_ip)
-        cached = self._query_cache_get(cache_key)
-        if cached is not None:
-            cached["cache"] = "hit"
-            return cached
+        cache_key = None
+        if not target_ip:
+            cache_key = self._query_cache_key(selected, start_time, end_time, resolution, mr_id, limit)
+            cached = self._query_cache_get(cache_key)
+            if cached is not None:
+                cached["cache"] = "hit"
+                return cached
         with self._connection(should_cancel) as connection:
             actual_start, actual_end = self._available_range(connection)
             if actual_start is None or actual_end is None:
@@ -258,7 +260,8 @@ class GroundArchiveHistoryV2Service:
                 "cache": "miss",
                 "source_mode": ARCHIVE_SOURCE_MODE,
             }
-        self._query_cache_set(cache_key, result)
+        if cache_key is not None:
+            self._query_cache_set(cache_key, result)
         return result
 
     @staticmethod
@@ -281,12 +284,11 @@ class GroundArchiveHistoryV2Service:
         resolution: str,
         mr_id: str,
         limit: int,
-        target_ip: str = "",
     ) -> tuple[object, ...]:
         mtime_ns, size = self._file_revision()
         return (
             str(self.root), self.site_id, mtime_ns, size,
-            tuple(metrics), start_time, end_time, resolution, mr_id, limit, target_ip,
+            tuple(metrics), start_time, end_time, resolution, mr_id, limit,
         )
 
     @staticmethod

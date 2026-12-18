@@ -260,11 +260,20 @@ def test_archive_http_target_ping_separates_same_bucket_without_inventing_identi
             assert response.status_code == 200, response.text
             return response.json()
 
-        first = query(target_ip="10.0.0.1")
-        second = query(target_ip="192.0.2.2")
         overview = query(metric="ping_loss")
-        assert query(target_ip="192.0.2.2")["cache"] == "hit"
+        # A target variant must not call either response-cache operation, even
+        # with the same request shape repeated and an existing overview entry.
+        def deny_response_cache(*args, **kwargs):
+            pytest.fail("target archive request attempted to use the response cache")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(GroundArchiveHistoryV2Service, "_query_cache_get", deny_response_cache)
+            patch.setattr(GroundArchiveHistoryV2Service, "_query_cache_set", deny_response_cache)
+            first = query(target_ip="10.0.0.1")
+            second = query(target_ip="192.0.2.2")
+            assert query(target_ip="192.0.2.2") == second
         assert first["cache"] == second["cache"] == overview["cache"] == "miss"
+        assert query(metric="ping_loss") == overview | {"cache": "hit"}
         for address, result, loss in [("10.0.0.1", first, 0), ("192.0.2.2", second, 100)]:
             assert result["query"]["target_ip"] == address
             assert result["query"]["metric"] == ["ping_rtt", "ping_loss"]
