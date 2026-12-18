@@ -32,7 +32,7 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
     def cancelled_progress(current: int, total: int, details: Mapping[str, object] | None = None) -> None:
         if context.should_cancel is not None and context.should_cancel():
             cancel_event.set()
-            context.check_cancelled()
+            # Drain work already admitted, including its raw receipts and session metadata.
         if isinstance(details, Mapping):
             payload = dict(details)
             stage = str(payload.pop("stage", "") or "trackside_ap_optical_update")
@@ -58,6 +58,7 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
         context.paths,
         snapshot.rows,
         cancel_event=cancel_event,
+        should_cancel=context.should_cancel,
         progress_callback=cancelled_progress,
         stage_callback=stage_progress,
         target_station=str(context.params.get("station") or "") or None,

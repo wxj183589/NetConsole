@@ -4,7 +4,7 @@ import json
 import inspect
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -638,6 +638,7 @@ def collect_trackside_optical(
     task_id: str | None = None,
     runtime_concurrency_limit: int | None = None,
     h3c_response_sink_factory: CommandSinkFactory | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> TracksideOpticalSessionResult:
     def stage(key: str, message: str | None = None, **details: object) -> None:
         text = message or STAGE_MESSAGES.get(key) or key
@@ -798,50 +799,62 @@ def collect_trackside_optical(
     def collect_switch_branch() -> list[TracksideDeviceCollectionResult]:
         branch_results: list[TracksideDeviceCollectionResult] = []
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = []
-            for target in targets:
-                if cancel_event.is_set():
-                    skipped.append(TracksideSkippedTarget(target.name, target.target_type, "cancelled", target.host))
-                    continue
-                device_artifact_dir = (
-                    session_dir
-                    / re.sub(
-                        r"[^A-Za-z0-9._-]+",
-                        "-",
-                        str(target.device_uuid or target.name or "switch"),
-                    ).strip(".-")
-                )
-                futures.append(
-                    executor.submit(
-                        _collect_one_target,
-                        target,
-                        device_artifact_dir,
-                        cancel_event,
-                        repository,
-                        paths,
-                        site_name,
-                        connection_semaphore,
-                        **({"h3c_response_sink_factory": h3c_response_sink_factory,
-                            "collection_session_id": session_id}
-                           if h3c_response_sink_factory is not None else {}),
+            # Limit submitted work as well as active connections. ThreadPoolExecutor's
+            # internal work queue is unbounded; retain at most one wave of futures.
+            remaining = iter(targets)
+            pending = set()
+            exhausted = False
+            while pending or not exhausted:
+                while not exhausted and len(pending) < max_workers:
+                    target = next(remaining, None)
+                    if target is None:
+                        exhausted = True
+                        break
+                    if cancel_event.is_set():
+                        skipped.append(TracksideSkippedTarget(target.name, target.target_type, "cancelled", target.host))
+                        continue
+                    device_artifact_dir = (
+                        session_dir
+                        / re.sub(
+                            r"[^A-Za-z0-9._-]+",
+                            "-",
+                            str(target.device_uuid or target.name or "switch"),
+                        ).strip(".-")
                     )
-                )
-            for future in as_completed(futures):
-                result = future.result()
-                if result.skipped_reason:
-                    skipped.append(
-                        TracksideSkippedTarget(
-                            result.target.name,
-                            result.target.target_type,
-                            result.skipped_reason,
-                            result.target.host,
+                    pending.add(
+                        executor.submit(
+                            _collect_one_target,
+                            target,
+                            device_artifact_dir,
+                            cancel_event,
+                            repository,
+                            paths,
+                            site_name,
+                            connection_semaphore,
+                            **({"h3c_response_sink_factory": h3c_response_sink_factory,
+                                "collection_session_id": session_id}
+                               if h3c_response_sink_factory is not None else {}),
                         )
                     )
-                    progress_tracker.mark_switch_skipped(result)
-                    continue
-                branch_results.append(result)
-                persist_switch_result(result)
-                progress_tracker.mark_switch_completed(result)
+                if not pending:
+                    break
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    result = future.result()
+                    if result.skipped_reason:
+                        skipped.append(
+                            TracksideSkippedTarget(
+                                result.target.name,
+                                result.target.target_type,
+                                result.skipped_reason,
+                                result.target.host,
+                            )
+                        )
+                        progress_tracker.mark_switch_skipped(result)
+                        continue
+                    branch_results.append(result)
+                    persist_switch_result(result)
+                    progress_tracker.mark_switch_completed(result)
         return branch_results
 
     def collect_fit_ap_branch() -> tuple[list[object], int, list[TracksideSkippedTarget], list[dict[str, object]]]:
@@ -867,9 +880,24 @@ def collect_trackside_optical(
 
     stage("trackside_ap.switch.collect")
     stage("trackside_ap.fit_ap.collect")
+    if should_cancel is not None and should_cancel():
+        cancel_event.set()
     with ThreadPoolExecutor(max_workers=2) as branch_executor:
         switch_future = branch_executor.submit(collect_switch_branch)
         fit_ap_future = branch_executor.submit(collect_fit_ap_branch)
+        if should_cancel is not None:
+            # Only the coordinator polls the job cancellation marker during quiet I/O;
+            # workers reuse the shared Event, never a per-device file polling thread.
+            pending_branches = {switch_future, fit_ap_future}
+            try:
+                while pending_branches and not cancel_event.is_set():
+                    if should_cancel():
+                        cancel_event.set()
+                        break
+                    _, pending_branches = wait(pending_branches, timeout=0.1, return_when=FIRST_COMPLETED)
+            except BaseException:
+                cancel_event.set()
+                raise
         results = switch_future.result()
         fit_ap_results, fit_ap_total, fit_ap_skipped, fit_ap_resource_failures = fit_ap_future.result()
     progress_tracker.mark_fit_ap_branch_done()
@@ -1806,7 +1834,12 @@ def _collect_one_target(
     started_at = time.monotonic()
     connection = None
     permit_acquired = False
+    def cancelled_before_connect() -> TracksideDeviceCollectionResult:
+        return TracksideDeviceCollectionResult(target=target, success=False, skipped_reason="cancelled")
+
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            return cancelled_before_connect()
         current_device = target.device
         if repository is not None and target.device_uuid:
             current = repository.get_by_uuid(str(target.device_uuid))
@@ -1846,8 +1879,16 @@ def _collect_one_target(
             site_id=site_name,
         ):
             if connection_semaphore is not None:
-                connection_semaphore.acquire()
+                if cancel_event is None:
+                    connection_semaphore.acquire()
+                else:
+                    while not connection_semaphore.acquire(timeout=0.1):
+                        if cancel_event.is_set():
+                            return cancelled_before_connect()
                 permit_acquired = True
+            # The shared permit may have been released at the same time as cancellation.
+            if cancel_event is not None and cancel_event.is_set():
+                return cancelled_before_connect()
             connection_target = choose_connection_target(current_device)
             connection = netmiko_connection.ConnectHandler(
                 **build_netmiko_params(connection_target)
