@@ -143,10 +143,21 @@ class FileReceiptSink:
         if len(payload) > limit:
             raise ValueError("source descriptor exceeds TEST limit")
         with self._validated():
-            self._assert_open_locked()
+            self._require_no_seal()
             _one(self.stream_root / _SOURCE_DESCRIPTOR, payload, limit)
 
-    def _assert_open_locked(self) -> None:
+    def require_open_for_capture(self) -> None:
+        """Admission snapshot only. No mutation, verification, or lease on the store.
+
+        The lock-protected commit still decides durability if a different
+        writer closes the generation after this check.
+        """
+        self._guard()
+        _directory(self.root)
+        _directory(self.stream_root)
+        self._require_no_seal()
+
+    def _require_no_seal(self) -> None:
         # A corrupt or unexpected marker must not silently reopen this generation.
         try:
             (self.stream_root / _GENERATION_SEAL).lstat()
@@ -171,7 +182,7 @@ class FileReceiptSink:
                     raise ValueError("confirmed response conflict")
                 _fsync(self.stream_root)
                 return DurableReceipt(item.key, raw, replayed=True)
-            self._assert_open_locked()
+            self._require_no_seal()
             _one(data_file, item.capture.payload, _MAX_RESPONSE)
             _one(receipt_file, receipt, _MAX_RECEIPT)
         return DurableReceipt(item.key, raw)

@@ -130,6 +130,17 @@ def bind_segment_confirmation(
     return confirm_and_verify
 
 
+def segment_admission(segment: FileReceiptSink | None) -> CollectionProgress | None:
+    if segment is not None:
+        try:
+            segment.require_open_for_capture()
+        except (OSError, ValueError, RuntimeError):
+            # The new run never received a sample or made a seal. A marker's
+            # presence does not attest to any earlier run's completion.
+            return CollectionProgress(failed=1, last_issue=CollectionIssue.CAPTURE_GENERATION_UNAVAILABLE)
+    return None
+
+
 def _run_lane(
     lane: CaptureLane, *, engine: CollectionEngine, stop: Event, deadline: float,
     pressure: Callable[[], Pressure] | None, observe: Callable[[CollectionProgress], None],
@@ -139,6 +150,9 @@ def _run_lane(
         return CollectionProgress(last_issue=CollectionIssue.CANCELLED)
     if remaining <= 0:
         return CollectionProgress(last_issue=CollectionIssue.DEADLINE)
+
+    if denied := segment_admission(lane.segment):
+        return denied
 
     def acquire(selector, timeout, token):
         capture = lane.read(selector, timeout, token)

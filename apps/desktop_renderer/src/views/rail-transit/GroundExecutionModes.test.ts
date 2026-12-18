@@ -88,6 +88,24 @@ describe('existing Ground route mode selection', () => {
     expect(wrapper.text()).toContain('已投影0')
     wrapper.unmount()
   })
+  it('explains a rejected generation without attributing earlier Raw to this run', async () => {
+    api.modes.mockResolvedValueOnce({ ...modes, modes: modes.modes.map(row => row.mode === 'COLLECT_ONLY'
+      ? { ...row, available: true, reason: '' } : row) })
+    const issue = 'CAPTURE_GENERATION_UNAVAILABLE'
+    api.start.mockResolvedValueOnce({
+      state: 'ERROR', message: '采集未开始', mode: 'COLLECT_ONLY',
+      progress: { received: 0, persisted: 0, parsed: 0, projected: 0, failed: 1,
+        duplicate_raw_receipts: 0, last_issue: issue },
+    })
+    const wrapper = mount(GroundExecutionModes, options)
+    await flushPromises()
+    await wrapper.get('select').setValue('COLLECT_ONLY')
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get(`dd[title="${issue}"]`).text()).toContain('未启动该源采集')
+    expect(wrapper.text()).toContain('已确认持久化0')
+    wrapper.unmount()
+  })
   it('shows a partial seal without claiming bundle export', async () => {
     api.modes.mockResolvedValueOnce({ ...modes, modes: modes.modes.map(row => row.mode === 'COLLECT_ONLY'
       ? { ...row, available: true, reason: '' } : row) })
