@@ -193,14 +193,17 @@ def _read_file(fd: int, name: str, limit: int) -> bytes | None:
         f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     except FileNotFoundError:
         return None
-    with os.fdopen(f, "rb") as stream:
-        info = os.fstat(stream.fileno())
+    try:
+        info = os.fstat(f)
         if not _regular(info) or info.st_size > limit:
             raise JournalCorrupt("unsafe batch journal file")
-        data = stream.read(limit + 1)
+        with os.fdopen(f, "rb", closefd=False) as stream:
+            data = stream.read(limit + 1)
         if len(data) > limit or len(data) != info.st_size:
             raise JournalCorrupt("unstable batch journal file")
         return data
+    finally:
+        os.close(f)
 
 
 def _publish(fd: int, name: str, data: bytes) -> None:

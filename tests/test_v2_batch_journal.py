@@ -242,3 +242,16 @@ def test_interrupted_atomic_replacement_retries_from_last_durable_intent(candida
     assert journal.inspect(plan).completed == 0
     assert journal.apply(plan, j.Step.STATIC, PAYLOADS[j.Step.STATIC]).completed == 1
     assert not (journal.root / SITE / "journal.json.pending").exists()
+
+
+def test_linked_destination_file_rejected_before_replay(candidate):
+    journal, plan = candidate
+    journal.begin(plan)
+    journal.apply(plan, j.Step.STATIC, PAYLOADS[j.Step.STATIC])
+    receipt = receipts(journal)[0]
+    unrelated = journal.root.parent / "unrelated"
+    os.link(receipt, unrelated)
+    before = unrelated.read_bytes()
+    with pytest.raises(j.JournalCorrupt, match="unsafe"):
+        journal.apply(plan, j.Step.STATIC, PAYLOADS[j.Step.STATIC])
+    assert before == unrelated.read_bytes()
