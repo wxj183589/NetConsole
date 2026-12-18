@@ -1,0 +1,24 @@
+[PASS] architecture-boundaries: 0 finding(s), 0 waived
+[PASS] forbidden-imports: 0 finding(s), 0 waived
+[PASS] direct-sql-access: 0 finding(s), 0 waived
+[PASS] dynamic-chart-stability: 0 finding(s), 0 waived
+[PASS] device-command-hardcoding: 0 finding(s), 0 waived
+[PASS] ui-business-logic: 0 finding(s), 0 waived
+[PASS] removed-features: 0 finding(s), 0 waived
+[PASS] runtime-paths: 0 finding(s), 0 waived
+[PASS] orphan-modules: 0 finding(s), 0 waived
+[PASS] product-architecture: 0 finding(s), 0 waived
+[PASS] storage-registry: 0 finding(s), 0 waived
+[PASS] production-database-boundary: 0 finding(s), 0 waived
+[PASS] architecture guard summary: 12/12 passed
+
+Python targeted selections
+462 passed, 1 skipped, 2 deselected, 6 warnings in 85.82s (0:01:25)
+
+Vue component/route selection
+ Test Files  3 passed (3)
+      Tests  72 passed (72)
+
+Vite development build
+✓ built in 8.71s
+(!) Some chunks are larger than 500 kB after minification. Consider:

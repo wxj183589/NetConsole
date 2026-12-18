@@ -1,0 +1,61 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NetConsole V2-C · 云端收口</title><style>
+:root{color-scheme:light dark;color:#172532;background:#eef3f8;--surface:#fff;--accent:#155a9b;--line:#cbd7e3}
+*{box-sizing:border-box}body{margin:0;font:16px/1.7 system-ui,'Microsoft YaHei',sans-serif}
+header{background:#112842;color:#fff;padding:2rem max(1.25rem,calc((100vw - 66rem)/2));letter-spacing:.14em;font-size:.8rem}
+main{background:var(--surface);width:min(66rem,calc(100vw - 2rem));margin:1.5rem auto;padding:clamp(1rem,4vw,3rem);border-radius:.8rem}
+h1{font-size:clamp(1.75rem,4.5vw,2.8rem);line-height:1.18;margin:0 0 1.25rem}h2{border-bottom:1px solid var(--line);padding-bottom:.4rem;color:var(--accent);margin:2rem 0 .65rem}
+li{margin:.5rem 0}table{display:block;overflow-x:auto;border-collapse:collapse;max-width:100%}
+th,td{border:1px solid var(--line);padding:.5rem .8rem;vertical-align:top}th{text-align:left;min-width:40%}
+code{overflow-wrap:anywhere;background:color-mix(in srgb,var(--line),transparent 65%);padding:.06rem .25rem;border-radius:.2rem}
+footer{width:min(66rem,calc(100vw - 2rem));margin:1.5rem auto;padding:.25rem 1rem;font-size:.8rem}
+@media(prefers-color-scheme:dark){:root{color:#e6eef6;background:#0d1724;--surface:#152435;--accent:#94c9f8;--line:#425a70}}
+@media print{body{color:#111;background:#fff}header,footer{display:none}main{width:100%;box-shadow:none;margin:0;padding:0}h2{color:#111}tr{break-inside:avoid}}
+</style></head><body><header>NETCONSOLE V2 / C 阶段云端收口</header><main><h1>NetConsole V2-C 云端收口</h1>
+<p>2026 年 12 月 18 日（UTC+8） · <code>6702ed0108ba79dd49bbdb8925a60689d0461ee2</code><br />
+状态：<strong>云端隔离产品候选通过，默认生产装配与 Windows／现场待验。</strong><br />
+本报告是前一候选 <code>6ce6b09b</code> 的补充；旧版默认路径保持不变。</p>
+<h2>这次修了什么</h2>
+<table>
+<thead>
+<tr>
+<th>路径</th>
+<th>实际变化</th>
+<th>核对证据</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>无人值守停止与持久化</td>
+<td>任务账本记录 STOP_REQUESTED 时，普通进度快照不再抢占原始响应写盘。只在短时锁竞争时略过非耐久快照，终态不省略。</td>
+<td>故障注入挂住任务账本，两个已经返回的响应仍先写盘并逐字节读回；最终计数为 2 收到、2 持久化。</td>
+</tr>
+<tr>
+<td>离线重放错误状态</td>
+<td>实际产品 API 区分读回执、查账本、解析、投影与未能持久化失败记录；Vue 显示不同故障，不把它们统一写成“投影失败”。</td>
+<td>两个新增 API 用例在旧版本均失败。修复后原始字节未改，不产生错误事实；故障解除后第一次重放写 1 条、第二次写 0 条。</td>
+</tr>
+<tr>
+<td>真实 Syslog 接收链</td>
+<td>用现有可信采集接口，把真实 Ground HTTP 操作与真实 UDP Syslog 接收器相连；合成包只走本机回环，不新增生产测试启动器。</td>
+<td>成功 2 接收／2 持久化／0 解析／0 投影，原字节每条写一次并核对封段；注入第二条写盘失败后为 2／1／0／0，第一条可回读，拒绝完整封段。此处用内部测试注入，非生产自动装配。</td>
+</tr>
+<tr>
+<td>代码资产清单</td>
+<td>34 项原始决定和准则全部保留，更新实际调用入口和证据；区分合成多路与实际独立适配器验证。</td>
+<td>未删除旧实现或宣称完成替换。</td>
+</tr>
+</tbody>
+</table>
+<h2>验证与边界</h2>
+<ul>
+<li>本次选择的 Python 回归 <strong>462 项通过、1 项 Chromium 跳过、2 项 Linux 平台排除</strong>。排除项是已在 V2-B 原基线独立复现的 Windows fping 发现测试；这不是全仓测试通报，也不与前一批不同范围的用例相加。</li>
+<li>本次三个 Vue 测试文件 <strong>72 项通过</strong>，TypeScript 与 Vite 构建通过。实际编译资产与隔离 Backend 同源 HTTP 已验证；云端真实浏览器不能访问该隔离回环，不把组件测试当浏览器验收。</li>
+<li>架构门禁 <strong>12/12</strong>，零例外。完整 Git Bundle 已独立克隆，核对目标 SHA、干净工作树与 Git 对象连通性。历史打包存在继承的极长路径警告，当前提交可正常克隆和检出。</li>
+<li>未打开 10 号线原包或重复导入 9 号线；10 号线补验仍须独立可信 SHA-256。未访问现场设备、生产数据库或用户电脑，未推送、合并 main、正式打包或发布。</li>
+<li>默认路径全源自动装配、完整低配长稳、真实浏览器、Windows/Electron、现场还未验收。没有新的现场性能结论；此前 C16 本机云端短时合成性能记录随原报告/源码保留。</li>
+</ul>
+<h2>V2-D 首个切片</h2>
+<p>已经从 C 的核实提交建立独立 V2-D 分支。先测实际 FIT-AP 历史 API，不猜瓶颈：854 个合成 AP、12,000 条光衰历史的采样中，范围首 100 条的暖请求 P50 为 <strong>207.36 ms</strong>，查一个 AP 的全站解析 P50 为 <strong>169.44 ms</strong>。首片验证只物化选中的 AP、保持站点和身份的旧语义；这组数字是基线，不是提速结果。光衰有真实产品 API，但当前视图无光衰历史按钮；同服务的 Radio、LLDP 历史仍分别做对照。</p>
+<h2>恢复源码</h2>
+<p>解压后执行 <code>git clone -b dot/nc-v2-c NetConsole-V2-C-6702ed01-full.bundle NetConsole-V2-C</code>。进入目录核对 <code>git rev-parse HEAD</code> 为首页完整提交，再运行 <code>git fsck --connectivity-only</code>。<code>SHA256SUMS.txt</code> 用于核对解压件。</p>
+</main><footer>离线审阅版 · 不加载远程资源</footer></body></html>
