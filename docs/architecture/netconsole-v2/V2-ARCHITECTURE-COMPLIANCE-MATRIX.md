@@ -38,7 +38,7 @@
 | CH04 | 统一数据库与设备身份设计（L188） | B/D | B,S | PARTIAL | 安装点与更换史、跨机冲突和正式业务映射 |
 | CH05 | 数据精简与查询性能设计（L356） | D/E | S,H,E | PARTIAL | 扩到大型热门视口，排除逐行身份与版本回查 |
 | CH06 | 统一采集引擎（L448） | C/D | C,L | PARTIAL | 逐源迁移老默认，保留不同协议及并发限制 |
-| CH07 | 原始数据优先存储（L533） | C/D | C,L | PARTIAL | 逐协议确认字节、文本及结构化记录边界和中断封段 |
+| CH07 | 原始数据优先存储（L533） | C/D | C,L | PARTIAL | 逐协议确认字节、文本及结构化记录边界和中断封段；[F18](../../development/V2-F18-fit-ap-direct-handoff.md) 实际注册 FIT-AP 任务的已登记 AP 仅在本侧 LLDP/光诊断均完整时单独交接；中断前已确认 CLI 文本保留，非传输帧。 |
 | CH08 | 资源自适应调度（L628） | C/D/E | Q,L | PARTIAL | 真实低配负载联动、持久化及无静默丢弃 |
 | CH09 | 软件启动、局点切换与按需加载（L741） | D/E/F | C15,E | PARTIAL | [E04](E04-site-runtime-context.md) 已核实普通 API 同一请求复用 Registry 快照；Windows 启动、完整 A→B→A 资源释放及污染仍待验 |
 | CH10 | 实时查询与历史查询引擎（L819） | D/E | H,E | PARTIAL | 统一多粒度用户视口与实时 UI；缓存未命中不等于物理冷盘 |
@@ -116,7 +116,7 @@
 | T17 | 8 / 24 / 72 小时长期运行 | Q,E | LOCAL_REQUIRED | 持续混合负载，记录实际有效小时、资源与释放 |
 | T18 | 安装版与免安装版实际运行 | C15 | LOCAL_REQUIRED | 用户 Windows 安装版/免安装版真实打开、升级和回退 |
 | T19 | 低配置环境下自动资源降级 | Q,E | LOCAL_REQUIRED | 4C/8G、2C/4G 真机和降载优先级 |
-| T20 | 原始数据、结构化事实、报告结果对账 | B,H,X | PARTIAL | 逐源原字节、结构化事实、工程报告贯通对照 |
+| T20 | 原始数据、结构化事实、报告结果对账 | B,H,X | PARTIAL | 逐源原字节、结构化事实、工程报告贯通对照；[F18](../../development/V2-F18-fit-ap-direct-handoff.md) 仅可独立核验 FIT-AP 两条本侧响应，未发布 History、业务报告或现场结果。 |
 
 ## 原路线：R 不是内部任务编号
 
@@ -145,7 +145,7 @@
 | M06 | AP 布点与工程设计 | KEEP / P1 | 未切换 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M07 | AC 管理和 FIT-AP 资源 | REFACTOR / P0 | 相邻证据 | F：仅单 AP 的目标历史，不是 AC 资源发现 [D17](../../development/V2-D17-AC-inventory-receipts.md) 验证必需清单失败不覆盖有效库存、权威空表仍可发布；并未宣称全资源迁移。 |
 | M08 | AC MESH Link | REUSE / P1 | 隔离接入 | [F17](../../development/V2-F17-ac-mesh-command-handoff.md) 现有手动/常驻 C08 仅为正常完成的独立轮次交接逐命令已解码原文；失败/取消保留 Raw，不提升为业务解析或 D17 清单。 |
-| M09 | 轨旁 AP 业务与光衰 | REFACTOR / P0 | 隔离接入 | F：年龄语义候选，需光衰/LLDP/导出业务对账 [D16](D16-trackside-switch-admission.md) 验证交换机有界准入、取消前不连接及已返回原始回执保留；不等于 FIT-AP 内部并发已迁移。 [D19](D19-trackside-dom-sample-time.md) 页面两侧各用其 DOM 采样时间，原更新时间保留，缺时或超窗不算双向光衰；不等于全线历史/专用读写迁移。[D24](D24-trackside-site-switch.md) 轨旁 AP 表格与在线状态加选配服务端局点核对、页面取消与同站旧代次隔离。 |
+| M09 | 轨旁 AP 业务与光衰 | REFACTOR / P0 | 隔离接入 | F：年龄语义候选，需光衰/LLDP/导出业务对账 [D16](D16-trackside-switch-admission.md) 验证交换机有界准入、取消前不连接及已返回原始回执保留；不等于 FIT-AP 内部并发已迁移。 [D19](D19-trackside-dom-sample-time.md) 页面两侧各用其 DOM 采样时间，原更新时间保留，缺时或超窗不算双向光衰；不等于全线历史/专用读写迁移。[D24](D24-trackside-site-switch.md) 轨旁 AP 表格与在线状态加选配服务端局点核对、页面取消与同站旧代次隔离。 [F18](../../development/V2-F18-fit-ap-direct-handoff.md) 既有 FIT-AP worker 在可信 TEST 装配保留本侧双响应，明确零、空、未知，不覆盖交换机侧及历史。 |
 | M10 | 无人值守生命周期 | REFACTOR / P0 | 隔离接入 | L：D09 回执优先、D10 已关闭代次拒绝重读；[D22](D22-syslog-projection-backpressure.md) 区分原始缺失和待投影，未完成不生成归档。[D23](D23-syslog-ingress-budget.md) 显式暂存预算区分接纳与缺口；旧默认不变。 |
 | M11 | Quick Ping | REUSE / P0 | 隔离接入 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M12 | Heartbeat | REUSE / P0 | 隔离接入 | C/L：D03 隔离停止和代次拦截 |
