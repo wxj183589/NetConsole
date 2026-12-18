@@ -153,3 +153,88 @@ def test_identity_and_budget_preflight_deny_before_any_read(lanes, monkeypatch):
     with pytest.raises(ValueError, match="isolated"):
         execute_capture_plan(plan, engine=CollectionEngine(), stop=untouched)
     assert not marked.is_set()
+
+
+def test_slow_stop_ledger_does_not_block_already_received_raw(lanes, monkeypatch):
+    """Real shared plan + registry + durable sinks; hold the STOP_REQUESTED commit."""
+    from time import monotonic, sleep
+
+    from netconsole.core.v2_collection_engine import CollectionMode
+    from netconsole.services.v2_ground_run_registry import GroundRunRegistry
+
+    enrolled, fixture = lanes
+    active = Path(os.environ["NETCONSOLE_DATA_ROOT"])
+    root = active.parent / "v2-run-registry"
+    root.mkdir(mode=0o700)
+    runs = GroundRunRegistry(root, active_data_root=active)
+    stop_ledger_entered, allow_stop_ledger, allow_receive = Event(), Event(), Event()
+    read_entered = [Event(), Event()]
+    raw_written = [Event(), Event()]
+    observed_stop = []
+    original_persist = runs._persist
+
+    def wait_for_stop_receipt(rows):
+        if any(row.state == "STOP_REQUESTED" for row in rows.values()):
+            stop_ledger_entered.set()
+            if not allow_stop_ledger.wait(7):
+                raise OSError("synthetic task ledger write timeout")
+        original_persist(rows)
+
+    monkeypatch.setattr(runs, "_persist", wait_for_stop_receipt)
+
+    def wrapped_lane(lane, index):
+        def read(selector, timeout, stop):
+            read_entered[index].set()
+            if not allow_receive.wait(6):
+                raise TimeoutError
+            return lane.read(selector, timeout, stop)
+
+        def confirm(item):
+            receipt = lane.confirm(item)
+            raw_written[index].set()
+            return receipt
+
+        return replace(lane, selectors=("first",), read=read, confirm=confirm)
+
+    plan = MultiSourceCapturePlan(uid(1), tuple(wrapped_lane(lane, i) for i, lane in enumerate(enrolled)))
+    engine = CollectionEngine()
+    stop_thread = None
+    try:
+        job = runs.submit_observed(
+            "site-a", CollectionMode.COLLECT_ONLY,
+            lambda stop, observe: execute_capture_plan(plan, engine=engine, stop=stop, observe=observe).progress,
+        )
+        assert all(entered.wait(3) for entered in read_entered)
+        stop_thread = Thread(target=lambda: observed_stop.append(
+            runs.stop("site-a", CollectionMode.COLLECT_ONLY, job.run_id)
+        ), daemon=True)
+        stop_thread.start()
+        assert stop_ledger_entered.wait(3)
+        allow_receive.set()
+        assert all(durable.wait(2) for durable in raw_written), (
+            "already returned Raw must persist while the task-ledger stop write is blocked"
+        )
+        for lane in enrolled:
+            persisted = lane.segment.replay(ObservationKey(lane.stream, 1))
+            assert persisted.received.capture.payload == fixture
+        assert stop_thread.is_alive() and not observed_stop
+    finally:
+        allow_receive.set()
+        allow_stop_ledger.set()
+        if stop_thread is not None:
+            stop_thread.join(5)
+        try:
+            if observed_stop:
+                assert observed_stop[0].state == "STOP_REQUESTED"
+                deadline = monotonic() + 4
+                while monotonic() < deadline:
+                    terminal = runs.status("site-a", CollectionMode.COLLECT_ONLY, job.run_id)
+                    if terminal.state in {"COMPLETED", "CANCELLED", "FAILED"}:
+                        break
+                    sleep(.01)
+                # Stop raced the last response, so either successful terminal
+                # state is valid, but durable counts must not depend on lost UI samples.
+                assert terminal.state in {"COMPLETED", "CANCELLED"}
+                assert terminal.progress.received == terminal.progress.persisted == 2
+        finally:
+            assert runs.close()

@@ -269,12 +269,20 @@ class GroundRunRegistry:
         return row.model_copy(deep=True)
 
     def _observe(self, run_id: str, progress: CollectionProgress) -> None:
-        with self._barrier:
+        # A live snapshot is optional and runs even between transport return
+        # and Raw confirmation. It must never wait for admission, stop, or
+        # terminal ledger fsync. The worker persists its real terminal counts
+        # separately, so skipping a contended snapshot loses no receipt.
+        if not self._barrier.acquire(blocking=False):
+            return
+        try:
             row = self._rows.get(run_id)
             if self._broken or row is None or row.state not in {"RUNNING", "STOP_REQUESTED"}:
                 return
             counts = GroundModeProgressDTO.from_engine(progress)
             self._live[run_id] = self._evolve(row, progress=counts).progress
+        finally:
+            self._barrier.release()
 
     def _transition(self, run_id: str, **changes) -> None:
         self._commit({**self._rows, run_id: self._evolve(self._rows[run_id], **changes)})
