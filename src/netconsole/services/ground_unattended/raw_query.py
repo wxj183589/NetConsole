@@ -12,6 +12,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
+from netconsole.services.ground_unattended.archive_path_checks import (
+    is_junction_or_unreadable as _is_junction,
+)
 from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
 )
@@ -2104,14 +2107,6 @@ def _finish_loss_window(current: dict[str, Any]) -> None:
         if started is not None and ended is not None
         else 0.0
     )
-
-
-def _is_junction(path: Path) -> bool:
-    checker = getattr(path, "is_junction", None)
-    try:
-        return bool(checker()) if callable(checker) else False
-    except OSError:
-        return True
 
 
 __all__ = ["GroundRawQueryError", "GroundRawStreamQueryService"]

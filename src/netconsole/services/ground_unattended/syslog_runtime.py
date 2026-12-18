@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from netconsole.services.ground_unattended.byte_digest import file_sha256 as _sha256
 from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository
 from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
@@ -3826,14 +3827,6 @@ def _raw_source_component(record: Mapping[str, Any]) -> str:
     # The hash prevents sanitization, truncation and Windows case-fold collisions.
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
     return f"{namespace}_{_safe_component(identity)[:36]}_{digest}"
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _event_title(event_type: str) -> str:

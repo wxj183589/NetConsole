@@ -7,9 +7,9 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from netconsole.services.ground_unattended.byte_digest import file_sha256 as _sha256
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from netconsole.models.device import (
@@ -1376,14 +1376,6 @@ def _datetime_or_none(value: str) -> datetime | None:
         return result if result.tzinfo else result.astimezone()
     except (TypeError, ValueError):
         return None
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def sanitize_syslog_evidence(payload: dict[str, Any]) -> dict[str, Any]:

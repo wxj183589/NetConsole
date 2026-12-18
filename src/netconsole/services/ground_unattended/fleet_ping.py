@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import threading
@@ -13,6 +12,7 @@ from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from netconsole.services.ground_unattended.byte_digest import file_sha256 as _sha256
 from netconsole.core.ping.fping_v5_models import FpingV5Sample
 from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.core.ping.fping_v5_runner import FpingOutputError, run_fping_v5_json
@@ -1355,14 +1355,6 @@ def _parse_sample_ts(value: str) -> datetime:
         return result if result.tzinfo else result.astimezone()
     except ValueError:
         return datetime.now().astimezone()
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 __all__ = ["FleetPingSupervisor", "FleetPingTarget"]

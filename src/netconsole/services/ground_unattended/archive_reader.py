@@ -9,6 +9,13 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
+from netconsole.services.ground_unattended.archive_path_checks import (
+    is_junction_or_unreadable as _is_junction,
+)
+from netconsole.services.ground_unattended.byte_digest import (
+    file_sha256 as _sha256,
+    zip_member_sha256 as _zip_member_sha256,
+)
 from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
 )
@@ -348,30 +355,6 @@ def _safe_member_name(value: str) -> str:
     if normalized != value:
         raise GroundArchiveReadError("归档成员路径未规范化")
     return normalized
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _zip_member_sha256(archive: zipfile.ZipFile, name: str) -> str:
-    digest = hashlib.sha256()
-    with archive.open(name, "r") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _is_junction(path: Path) -> bool:
-    checker = getattr(path, "is_junction", None)
-    try:
-        return bool(checker()) if callable(checker) else False
-    except OSError:
-        return True
 
 
 __all__ = [

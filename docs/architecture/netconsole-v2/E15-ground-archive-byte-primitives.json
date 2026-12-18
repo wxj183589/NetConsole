@@ -1,0 +1,55 @@
+{
+  "base_sha": "d2fa8d1f4b0b62056cab2c3883d5deeb63dce151",
+  "digest_contract": "Full HTTP status and JSON bodies; ZIP responses compare SHA-256 of received bytes, length, content disposition, X-Content-SHA256, and content range. File bytes verified unchanged.",
+  "result": {
+    "file_sha256": {
+      "good": "b17859cdc793fa676582376afd0aca0e3ab233283aba3a6e9685d66c9b4ed7cc",
+      "legacy": "e645849695e199e1db8cd1b98bac2b34a31dc44667aaadfb6f76c5a1b7c97d2e",
+      "manifest": "5c137e50497fe00782180b2ae689b534ddb06f3292087620d386f8014ca0b896",
+      "member": "d12a61d415dc31e63ec80c33f8f8ce14fac2ad4b6cf37625176c3f9d275b8c93",
+      "size": "2601e37bcbf522e8ca4731572ebc0cc265b45f8428fad4227412f664630be9a7",
+      "whole": "398cfd440945187c9db2061fc06209bbc95c0397d3fef576c0e874b86671ef91"
+    },
+    "http": {
+      "good_detail": "036c5b4d61a0966156979b558c1f2b5fec819ccc40fbf36b5ca6bc92073be063",
+      "good_download": "6838582b3d6b67ad8945c737130f0acd492a036afa64aa8b363c7789b7c7400b",
+      "good_range": "e81aaf2ecfc9664f12e759e17ab4267cb5af55175cf04376fcb29b0740e0980d",
+      "good_verify": "036c5b4d61a0966156979b558c1f2b5fec819ccc40fbf36b5ca6bc92073be063",
+      "legacy_detail": "16c72d9cddd0ff183d8ded4dbcf0dad5bfb3d7ef761717da0b2c2f81dda65253",
+      "legacy_download": "f7a614f5347e6a73ac09a4d652aaec5db1f14c399ac22f884a2b09eb3eaf0ed4",
+      "legacy_range": "d80c398c55148f3743cc161f2430b09332cf78bcce5539c41cf47e73fd378a3f",
+      "legacy_verify": "16c72d9cddd0ff183d8ded4dbcf0dad5bfb3d7ef761717da0b2c2f81dda65253",
+      "manifest:GET:archives/manifest/detail": "deef92663e935b7f215ba42d9850d34657fa7bdf8613b80d2030a565e02607e4",
+      "manifest:GET:artifacts/manifest/download": "deef92663e935b7f215ba42d9850d34657fa7bdf8613b80d2030a565e02607e4",
+      "manifest:POST:archives/manifest/verify": "deef92663e935b7f215ba42d9850d34657fa7bdf8613b80d2030a565e02607e4",
+      "member:GET:archives/member/detail": "5465739ca9c16d8706bca55000a1b8707718fb96db411206850fe6a65a52f58d",
+      "member:GET:artifacts/member/download": "5465739ca9c16d8706bca55000a1b8707718fb96db411206850fe6a65a52f58d",
+      "member:POST:archives/member/verify": "5465739ca9c16d8706bca55000a1b8707718fb96db411206850fe6a65a52f58d",
+      "missing:GET:archives/missing/detail": "421c87f2c1eafd87b4be2bd769e96c9063184294c74132f88948cb3995742519",
+      "missing:GET:artifacts/missing/download": "421c87f2c1eafd87b4be2bd769e96c9063184294c74132f88948cb3995742519",
+      "missing:POST:archives/missing/verify": "421c87f2c1eafd87b4be2bd769e96c9063184294c74132f88948cb3995742519",
+      "missing_registration": "0b432b9a4c761070d927f4345547f3d8722a7b9a58b5b83854db988d8fefabeb",
+      "size:GET:archives/size/detail": "4238bf43db190fde85a44ff49e2801eb2b3c87430046b6d5015b8eeecd9725a2",
+      "size:GET:artifacts/size/download": "4238bf43db190fde85a44ff49e2801eb2b3c87430046b6d5015b8eeecd9725a2",
+      "size:POST:archives/size/verify": "4238bf43db190fde85a44ff49e2801eb2b3c87430046b6d5015b8eeecd9725a2",
+      "whole:GET:archives/whole/detail": "e80d1ac60293a5f979ee373f16a99ec0273759a3319d63dc5912d6fecf9bf052",
+      "whole:GET:artifacts/whole/download": "e80d1ac60293a5f979ee373f16a99ec0273759a3319d63dc5912d6fecf9bf052",
+      "whole:POST:archives/whole/verify": "e80d1ac60293a5f979ee373f16a99ec0273759a3319d63dc5912d6fecf9bf052"
+    }
+  },
+  "production_lines": {
+    "metric": "netconsole-product-physical-lines-v1",
+    "original": 475710,
+    "parent": 490641,
+    "candidate": 490596,
+    "delta": -45
+  },
+  "validation": {
+    "baseline_targeted": 14,
+    "candidate_targeted": 14,
+    "related_python": "60 passed; 4 legacy create_app iperf3 errors before route",
+    "vue": 58,
+    "architecture": "12/12",
+    "ruff": "PASS"
+  }
+}

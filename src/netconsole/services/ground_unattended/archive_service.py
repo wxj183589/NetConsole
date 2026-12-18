@@ -12,6 +12,13 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
+from netconsole.services.ground_unattended.archive_path_checks import (
+    is_junction_or_unreadable as _is_junction,
+)
+from netconsole.services.ground_unattended.byte_digest import (
+    file_sha256 as _sha256,
+    zip_member_sha256 as _zip_member_sha256,
+)
 from netconsole.core.paths import PathResolver
 from netconsole.models.api.ground_unattended import GroundUnattendedProfileDTO
 from netconsole.repositories.ground_unattended_repository import (
@@ -854,14 +861,6 @@ class GroundUnattendedArchiveService:
         os.replace(temp, path)
 
 
-def _is_junction(path: Path) -> bool:
-    checker = getattr(path, "is_junction", None)
-    try:
-        return bool(checker()) if callable(checker) else False
-    except OSError:
-        return True
-
-
 def _safe_component(value: object) -> str:
     text = str(value or "").strip()
     safe = "".join(
@@ -869,14 +868,6 @@ def _safe_component(value: object) -> str:
         for character in text
     ).strip("._")
     return safe[:120] or "run"
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _progress(
@@ -888,14 +879,6 @@ def _progress(
 ) -> None:
     if callback is not None:
         callback(stage, percent, message, details)
-
-
-def _zip_member_sha256(archive: zipfile.ZipFile, name: str) -> str:
-    digest = hashlib.sha256()
-    with archive.open(name, "r") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _verify_gzip_identity(path: Path, expected_size: int, expected_sha256: str) -> None:
