@@ -107,7 +107,7 @@
 | T08 | A → B → A 多次局点切换 | C15 | UNVERIFIED | 连续切换取消请求、释放及跨站污染为零 |
 | T09 | 主机无 FIT-AP、从机独立发现后汇总 | B,X | UNVERIFIED | 从机新发现、稳定身份、主机汇总再导入 |
 | T10 | 轻量包 V1 直接升级至 V5 | X | UNVERIFIED | 真实 V1→V5 预览、无破坏发布及回退 |
-| T11 | 同一数据包重复导入十次 | X,B | PARTIAL | [F01](F01-lightweight-repeat-import.md)：现有轻量包实际 Worker 首次导入后同包十次重放、错站拒绝，[F02](F02-native-transfer-handoff.md) 原生包跨运行暂存核验通过；[F03](../../development/V2-F03-single-syslog-receiver.md) 单条合成 Syslog 已验证独立接收、离线重放新增 1 后 0；整包重复入库、多源、Windows 桌面链未验；[F04](../../development/V2-F04-single-quick-ping-raw-receiver.md) 只接收单条 Quick Ping 原文，未历史重建。 [F05](../../development/V2-F05-single-quick-ping-parser-context.md) 新单条带采集凭证可同构离线解析，未写 History。 [F06](../../development/V2-F06-single-quick-ping-history.md) 新采集单条可信样本经现有离线入口入 History，冷重放零新增；无页面读回或整批证据。 [F07](../../development/V2-F07-quick-ping-ground-history-reader.md) 既有归档页可显式读一条已核验事实；非批量、多源或 Windows。 |
+| T11 | 同一数据包重复导入十次 | X,B | PARTIAL | [F01](F01-lightweight-repeat-import.md)：现有轻量包实际 Worker 首次导入后同包十次重放、错站拒绝，[F02](F02-native-transfer-handoff.md) 原生包跨运行暂存核验通过；[F03](../../development/V2-F03-single-syslog-receiver.md) 单条合成 Syslog 已验证独立接收、离线重放新增 1 后 0；整包重复入库、多源、Windows 桌面链未验；[F04](../../development/V2-F04-single-quick-ping-raw-receiver.md) 只接收单条 Quick Ping 原文，未历史重建。 [F05](../../development/V2-F05-single-quick-ping-parser-context.md) 新单条带采集凭证可同构离线解析，未写 History。 [F06](../../development/V2-F06-single-quick-ping-history.md) 新采集单条可信样本经现有离线入口入 History，冷重放零新增；无页面读回或整批证据。 [F07](../../development/V2-F07-quick-ping-ground-history-reader.md) 既有归档页可显式读一条已核验事实；非批量、多源或 Windows。 [F08](../../development/V2-F08-finite-quick-ping-receiver.md) 同站点同流 2–32 条受信观测验真后接收 Raw、回执及封段，可独立进程恢复；还未证明多条解析或整包历史合并。 |
 | T12 | 多电脑循环转发数据 | X | UNVERIFIED | 多机循环转发不重复，来源与冲突可追溯 |
 | T13 | 主机删除设备后保留历史 | B,X | UNVERIFIED | 显式删除不破坏原始归档与历史关系 |
 | T14 | 采集、导入、压缩过程中异常关机 | L,B | PARTIAL | 进程退出非断电；三类写入窗口与恢复逐一注入 |
@@ -157,7 +157,7 @@
 | M18 | 通信质量模型 | REFACTOR / P1 | D13 单会话 AP 精确范围；完整模型未切换 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M19 | 任务中心、队列与结果 | REFACTOR / P0 | 局部接入 | H/L：D05/D07 终态只读与受管作业；非全局任务中心 |
 | M20 | 多局点/导入导出 | REFACTOR / P0 | 局部隔离证据 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
-| M21 | 配置采集/Netconfig | REUSE / P1 | 未切换 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
+| M21 | 配置采集/Netconfig | REUSE / P1 | 部分 | [D18](D18-config-fetch-command-receipts.md)：现有配置中心已登记任务逐条保存规范化解码文本及回执；未确认正文不发布新快照，重复正文重用版本。非传输原始字节、跨文件原子、月度清理或 Windows/现场验收。 |
 | M22 | 文件管理、SFTP 与诊断导出 | REUSE / P1 | 未切换 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M23 | 轨旁报表、Excel/WPS | REUSE / P1 | 未切换 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M24 | 网络工具、计算与扫描 | KEEP / P2 | 未切换 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
