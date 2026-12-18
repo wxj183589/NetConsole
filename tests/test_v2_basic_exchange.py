@@ -83,3 +83,42 @@ def test_true_and_one_disagree_for_tombstone_review():
     a = entity()
     local = replace(a, fields=(("name", "A"), ("port", True)))
     assert run(a, local, tombstone=True).conflicts == ("tombstone_local_change",)
+
+
+def test_foundation_package_pin_retry_and_same_revision_conflict():
+    from netconsole.core.v2_basic_exchange import FoundationManifest, foundation_manifest_sha256, preview_foundation_manifest
+
+    a = entity()
+    host = replace(a, fields=(("name", "new"), ("port", 1)))
+    change = HostChange(a.key, uid(3), 4, 5, host)
+    manifest = FoundationManifest(uid(1), uid(3), 4, 5, (change,))
+    digest = foundation_manifest_sha256(manifest)
+    kw = dict(expected_site=uid(1), expected_authority=uid(3), expected_sha256=digest,
+              accepted_revision=4, latest_receipt=None, baseline={a.key: a}, current={a.key: a})
+    preview = preview_foundation_manifest(manifest, **kw)
+    assert preview.candidate_receipt is not None and preview.results[0][1].result == host
+    installed = kw | dict(accepted_revision=5, latest_receipt=preview.candidate_receipt)
+    assert preview_foundation_manifest(manifest, **installed).identical_replay
+    different = replace(manifest, changes=(replace(change, authoritative=a),))
+    with pytest.raises(ValueError, match="manifest mismatch"):
+        preview_foundation_manifest(different, **kw)
+    with pytest.raises(ValueError, match="same revision"):
+        preview_foundation_manifest(different, **(installed | dict(expected_sha256=foundation_manifest_sha256(different))))
+
+
+def test_foundation_package_conflict_does_not_issue_receipt():
+    from netconsole.core.v2_basic_exchange import FoundationManifest, foundation_manifest_sha256, preview_foundation_manifest
+
+    a = entity()
+    local = replace(a, fields=(("name", "local"), ("port", 1)))
+    host = replace(a, fields=(("name", "host"), ("port", 1)))
+    change = HostChange(a.key, uid(3), 4, 5, host)
+    manifest = FoundationManifest(uid(1), uid(3), 4, 5, (change,))
+    result = preview_foundation_manifest(
+        manifest, expected_site=uid(1), expected_authority=uid(3),
+        expected_sha256=foundation_manifest_sha256(manifest), accepted_revision=4,
+        latest_receipt=None, baseline={a.key: a}, current={a.key: local},
+    )
+    assert result.candidate_receipt is None and result.results[0][1].status is Decision.CONFLICT
+    with pytest.raises(ValueError, match="unique"):
+        replace(manifest, changes=(change, change))

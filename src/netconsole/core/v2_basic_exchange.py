@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
-from netconsole.core.v2_identity_contract import DeviceKey, _num, _token, _uuid, immutable_metadata_digest
+from netconsole.core.v2_identity_contract import DeviceKey, _hash, _num, _token, _uuid, immutable_metadata_digest
 
 Scalar = str | int | bool | None
 
@@ -172,3 +172,119 @@ def preview_host_change(
         return FoundationPreview(Decision.CONFLICT, current, tuple(sorted(conflicting)))
     unchanged = immutable_metadata_digest(dict(merged.fields)) == immutable_metadata_digest(dict(current.fields))
     return FoundationPreview(Decision.UNCHANGED if unchanged else Decision.APPLY, merged)
+
+
+@dataclass(frozen=True, slots=True)
+class FoundationManifest:
+    site_id: str
+    issuer_id: str
+    old_revision: int
+    new_revision: int
+    changes: tuple[HostChange, ...]
+
+    def __post_init__(self) -> None:
+        _uuid(self.site_id)
+        _uuid(self.issuer_id)
+        _num(self.old_revision, 0)
+        _num(self.new_revision)
+        if self.new_revision <= self.old_revision or type(self.changes) is not tuple or len(self.changes) > 256:
+            raise ValueError("invalid foundation revision or unbounded changes")
+        before = ""
+        for c in self.changes:
+            if (
+                type(c) is not HostChange or c.owner_id != self.issuer_id or c.key.site_id != self.site_id
+                or (c.old_revision, c.new_revision) != (self.old_revision, self.new_revision)
+                or c.key.device_id <= before
+            ):
+                raise ValueError("foundation changes must be unique, ordered and match the manifest")
+            before = c.key.device_id
+
+
+def foundation_manifest_sha256(manifest: FoundationManifest) -> str:
+    """Domain-tagged complete manifest pin; use independently trusted SHA."""
+    import json
+    from hashlib import sha256
+
+    if type(manifest) is not FoundationManifest:
+        raise ValueError("typed foundation manifest required")
+    rows = [
+        [c.key.device_id, c.tombstone, dict(c.authoritative.fields) if c.authoritative is not None else None]
+        for c in manifest.changes
+    ]
+    body = [1, manifest.site_id, manifest.issuer_id, manifest.old_revision, manifest.new_revision, rows]
+    return sha256(
+        b"netconsole:v2:foundation-manifest:v1\0"
+        + json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class FoundationReceipt:
+    site_id: str
+    issuer_id: str
+    revision: int
+    manifest_sha256: str
+
+    def __post_init__(self) -> None:
+        _uuid(self.site_id)
+        _uuid(self.issuer_id)
+        _num(self.revision)
+        _hash(self.manifest_sha256)
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestPreview:
+    results: tuple[tuple[DeviceKey, FoundationPreview], ...]
+    identical_replay: bool
+    candidate_receipt: FoundationReceipt | None
+
+
+def preview_foundation_manifest(
+    manifest: FoundationManifest,
+    *,
+    expected_site: str,
+    expected_authority: str,
+    expected_sha256: str,
+    accepted_revision: int,
+    latest_receipt: FoundationReceipt | None,
+    baseline: dict[DeviceKey, FoundationEntity],
+    current: dict[DeviceKey, FoundationEntity],
+) -> ManifestPreview:
+    """Hold the whole import on conflict; never implicitly release a receipt."""
+    _uuid(expected_site)
+    _uuid(expected_authority)
+    _hash(expected_sha256)
+    _num(accepted_revision, 0)
+    if type(manifest) is not FoundationManifest or (manifest.site_id, manifest.issuer_id) != (
+        expected_site, expected_authority
+    ):
+        raise ValueError("wrong foundation site or authority")
+    incoming_sha = foundation_manifest_sha256(manifest)
+    if incoming_sha != expected_sha256:
+        raise ValueError("independent foundation manifest mismatch")
+    if latest_receipt is not None and (
+        type(latest_receipt) is not FoundationReceipt
+        or (latest_receipt.site_id, latest_receipt.issuer_id, latest_receipt.revision) !=
+        (expected_site, expected_authority, accepted_revision)
+    ):
+        raise ValueError("latest receipt does not match the selected scope or revision")
+    if manifest.new_revision == accepted_revision:
+        if latest_receipt is None or latest_receipt.manifest_sha256 != incoming_sha:
+            raise ValueError("same revision contains conflicting foundation evidence")
+        return ManifestPreview((), True, None)
+    if manifest.old_revision != accepted_revision:
+        raise ValueError("foundation revision chain is stale or incomplete")
+    results = tuple(
+        (
+            c.key,
+            preview_host_change(expected_site=expected_site, expected_authority=expected_authority,
+                                accepted_revision=accepted_revision, base=baseline.get(c.key),
+                                current=current.get(c.key), incoming=c),
+        )
+        for c in manifest.changes
+    )
+    if any(v.status is Decision.CONFLICT for _, v in results):
+        return ManifestPreview(results, False, None)
+    return ManifestPreview(results, False, FoundationReceipt(
+        expected_site, expected_authority, manifest.new_revision, incoming_sha,
+    ))
