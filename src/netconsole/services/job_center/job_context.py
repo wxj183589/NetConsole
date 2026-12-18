@@ -8,6 +8,7 @@ from typing import Any, Callable
 from netconsole.core.paths import PathResolver
 from netconsole.services.job_center.job_models import JobSpec
 from netconsole.services.job_center.sensitive_bootstrap import SensitiveBootstrap
+from netconsole.services.site_import_scope import site_import_worker_paths
 
 ProgressMessage = str | Mapping[str, object]
 ProgressCallback = Callable[[str, int, int, ProgressMessage], None]
@@ -39,7 +40,7 @@ class JobContext:
         params = dict(job.params or {})
         app_root = str(params.get("app_root") or "").strip()
         data_root = str(params.get("data_root") or "").strip()
-        paths = PathResolver(
+        paths = site_import_worker_paths(params) if job.task_type == "site_import" else PathResolver(
             app_root=Path(app_root) if app_root else None,
             data_root=Path(data_root) if data_root else None,
         )

@@ -1161,6 +1161,9 @@ function displayValue(value: unknown): string { if (value === null || value === 
         <el-alert v-else-if="importInspection.package_type === 'lightweight' && !importInspection.contains_credentials" title="轻量包已排除设备凭据和 WPS 连接配置。" type="info" :closable="false" show-icon />
         <el-alert v-else-if="importInspection.credential_reentry_count > 0" title="该数据包不包含设备凭据，导入后需要重新录入。" type="warning" :closable="false" show-icon />
 
+        <p v-if="importInspection.package_type === 'lightweight'" data-testid="lightweight-merge-contract">
+          轻量包按预检结果合并。未随包携带的本地记录会保留；此格式不传递删除标记，也不自动解决跨电脑冲突。
+        </p>
         <div v-if="importInspection.ap_design_engineering" class="preflight-grid">
           <span><strong>{{ importInspection.ap_design_engineering.counts.devices || 0 }}</strong> 设备档案</span>
           <span><strong>{{ importInspection.ap_design_engineering.counts.rail_ap_design_version || 0 }}</strong> 设计版本</span>

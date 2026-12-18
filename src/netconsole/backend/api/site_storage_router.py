@@ -47,6 +47,7 @@ from netconsole.services.site_storage import (
     _ephemeral_read_only_site_switch_enabled,
 )
 from netconsole.services.site_ssh_relay import SiteSSHRelayError, SiteSSHRelayService
+from netconsole.services.site_import_scope import freeze_site_import_scope
 from netconsole.services.site_operation_authority import require_site_operation
 from netconsole.services.storage_production_authority import StorageAuthorityError
 
@@ -670,6 +671,17 @@ def export_lightweight_bundle(
     })
 
 
+def _site_import_paths(request: Request):
+    paths = request.app.state.paths
+    packages = _packages(request)
+    if any(owner.paths != paths for owner in (_sites(request), packages, packages.sites)):
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "SITE_IMPORT_SCOPE_CONFLICT", "message": "局点存储的预检和导入作用域不一致"},
+        )
+    return paths
+
+
 @router.post(
     "/sites/import/inspect",
     summary="检查局点包",
@@ -679,6 +691,7 @@ def export_lightweight_bundle(
 def inspect_site_package(
     request: Request, payload: SiteImportInspectRequest
 ) -> dict[str, object]:
+    _site_import_paths(request)
     return _call(
         lambda: _packages(request).inspect_package(
             Path(payload.package_path),
@@ -696,6 +709,7 @@ def inspect_site_package(
     dependencies=[Depends(_desktop), Depends(_persistent_storage)],
 )
 def import_site(request: Request, payload: SiteImportRequest) -> SiteTaskResponse:
+    _site_import_paths(request)
     _require_site_operation(request, "SITE_IMPORT", payload.authorization_token)
     _call(
         lambda: _packages(request).inspect_package(
@@ -800,6 +814,17 @@ def _submit(
         )
     else:
         job_params["site_name"] = _sites(request).active_site_directory_name()
+        if task_type == "site_import":
+            # Freeze the same authority used by the HTTP preflight, never a
+            # caller-supplied root or the Background Worker process defaults.
+            paths = _site_import_paths(request)
+            try:
+                pin = freeze_site_import_scope(paths)
+            except StorageAuthorityError as exc:
+                raise HTTPException(
+                    status_code=409, detail={"code": "SITE_IMPORT_SCOPE_CONFLICT", "message": str(exc)},
+                ) from exc
+            job_params.update(app_root=str(paths.app_root), data_root=str(paths.data_root), site_import_scope=pin)
     background_job = BackgroundJob(
         job_id=task_id,
         task_type=task_type,

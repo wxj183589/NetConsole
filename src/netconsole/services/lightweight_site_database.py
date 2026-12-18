@@ -178,6 +178,7 @@ def merge_engineering(
         planned = []
         updates = []
         conflicts = []
+        device_conflict_counts: dict[str, int] = {}
         pending = []
         publications = []
         review_points = set()
@@ -232,6 +233,17 @@ def merge_engineering(
                             review_points.update(affected)
                     elif table == "rail_ap_design_association" and changes <= {"review_required", "updated_at"}:
                         continue
+                    elif migration and table == "devices" and keys == ("id",) and local["device_uuid"] and row["device_uuid"]:
+                        # Device group/FK references and the integer key belong
+                        # to this database. A shared number is not a shared device.
+                        different = str(local["device_uuid"]).casefold() != str(row["device_uuid"]).casefold()
+                        if different:
+                            code = "DEVICE_LOCAL_ID_COLLISION"
+                            conflicts.append(f"设备本地编号 {key[0]} 对应不同设备 UUID，已阻止覆盖或自动换号")
+                        else:
+                            code = "DEVICE_STABLE_UUID_CONTENT_CONFLICT"
+                            conflicts.append(f"设备本地编号 {key[0]} 的稳定 UUID 相同，但资料内容不同，已阻止覆盖")
+                        device_conflict_counts[code] = device_conflict_counts.get(code, 0) + 1
                     else:
                         conflicts.append(f"{table} {key}：相同 ID 内容不同")
                     continue
@@ -278,6 +290,8 @@ def merge_engineering(
             conflicts.append("预览后的目标工程数据已变化，请重新检查")
         result = {"inserts": len(planned), "updates": len(updates), "conflicts": conflicts,
                   "unmatched_ap_refs": sorted(pending), "publications": publications, "preview_token": token}
+        if device_conflict_counts:
+            result["device_conflict_counts"] = device_conflict_counts
         if not apply or conflicts or not (planned or updates or before_commit):
             return result
         if baseline_upgrade:

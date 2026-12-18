@@ -500,6 +500,7 @@ describe('SiteStoragePanel', () => {
 
     expect(api.inspectSitePackage).toHaveBeenCalledWith('C:\\packages\\lightweight.zip')
     expect(wrapper.text()).toContain('轻量包包含设备账号、密码及连接参数')
+    expect(wrapper.get('[data-testid="lightweight-merge-contract"]').text()).toContain('未随包携带的本地记录会保留')
   })
 
   it('describes portable credentials in the unified lightweight package', async () => {

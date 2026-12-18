@@ -693,7 +693,12 @@ def _with_site_package_operation_lease(
 ) -> Callable[..., dict[str, object]]:
     @wraps(method)
     def wrapped(self, *args: object, **kwargs: object) -> dict[str, object]:
+        verify_scope = kwargs.get("verify_scope")
+        if callable(verify_scope):
+            verify_scope()
         with self.staging_lifecycle.operation_lease():
+            if callable(verify_scope):
+                verify_scope()
             return method(self, *args, **kwargs)
 
     return wrapped
@@ -2976,7 +2981,10 @@ class SitePackageService:
                                     if preview["conflicts"]:
                                         reason = str(preview["conflicts"][0])
                             if reason:
-                                public.update(can_import=False, conflict_count=1, engineering_conflict_reason=reason)
+                                public.update(
+                                    can_import=False, conflict_count=max(1, int(public["conflict_count"])),
+                                    engineering_conflict_reason=reason,
+                                )
                 if package_type == COLLECTION_RETURN:
                     return {
                         **public,
@@ -3143,6 +3151,7 @@ class SitePackageService:
         authorization_token: str = "",
         engineering_preview_token: str = "",
         check_cancel: Callable[[], None] | None = None,
+        verify_scope: Callable[[], None] | None = None,
     ) -> dict[str, object]:
         try:
             require_site_operation(
@@ -3217,7 +3226,12 @@ class SitePackageService:
         backup: Path | None = None
         replacement_journal: Path | None = None
         staging = self.paths.temp_dir / "site-import-staging" / uuid.uuid4().hex
+        # Recheck before creating/using the lock, and after obtaining it.
+        if verify_scope:
+            verify_scope()
         with storage_lock(self.paths, "site-import"):
+            if verify_scope:
+                verify_scope()
             try:
                 if check_cancel and package_type == LIGHTWEIGHT:
                     check_cancel()
@@ -3227,6 +3241,8 @@ class SitePackageService:
                 else:
                     _extract_outer_package(Path(package).resolve(), staging)
                 imported_root = staging / "site"
+                if verify_scope:
+                    verify_scope()
                 imported_database = imported_root / "db" / "devices.db"
                 reentry_count = 0
                 engineering = info.get("ap_design_engineering") or {}

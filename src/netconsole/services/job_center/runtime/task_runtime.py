@@ -23,6 +23,9 @@ from netconsole.services.job_center.web_export_event_safety import (
     sanitize_web_export_event,
 )
 
+from netconsole.services.site_import_scope import verify_site_import_scope
+
+
 WORKER_PROTOCOL_ERROR_CODE = "WORKER_PROTOCOL_CORRUPTED"
 _AC_WEB_ACTION_TASK_TYPE = "ac_command_action_execute"
 @dataclass(frozen=True)
@@ -73,6 +76,14 @@ class TaskRuntime:
                 raise RuntimeError("backend is shutting down; new tasks are rejected")
             if job_id in self._tasks:
                 raise RuntimeError("duplicate background task")
+        scoped_site_import = job.task_type == "site_import" and "site_import_scope" in job.params
+        if scoped_site_import:
+            verify_site_import_scope(self.paths, job.params["site_import_scope"])
+        scoped_site_export = (
+            job.task_type == "site_export"
+            and job.params.get("app_root") == str(self.paths.app_root)
+            and job.params.get("data_root") == str(self.paths.data_root)
+        )
         job_dir = self.paths.runtime_cache_dir / "background_jobs"
         job_dir.mkdir(parents=True, exist_ok=True)
         cancel_path = job_dir / f"{job_id}.cancel"
@@ -83,6 +94,14 @@ class TaskRuntime:
         program, arguments = self.worker_command(job_path)
         working_directory = self.worker_code_root()
         environment = dict(os.environ)
+        if scoped_site_import or scoped_site_export:
+            # Also scope incidental Worker defaults (e.g. diagnostics) to this
+            # application, not to a different inherited storage/lock root.
+            environment["NETCONSOLE_DATA_ROOT"] = str(self.paths.data_root)
+            if self.paths.runtime_dir == self.paths.data_root / "runtime":
+                environment.pop("NETCONSOLE_RUNTIME_ROOT", None)
+            else:
+                environment["NETCONSOLE_RUNTIME_ROOT"] = str(self.paths.runtime_dir)
         environment["PYTHONUTF8"] = "1"
         environment["PYTHONIOENCODING"] = "utf-8"
         existing_python_path = environment.get("PYTHONPATH", "")
