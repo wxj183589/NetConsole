@@ -1,4 +1,4 @@
-"""Trusted private TEST handoff of one Quick Ping child-output record; Raw only."""
+"""Trusted private TEST handoff of enrolled Quick Ping child-output observations; Raw only."""
 
 from __future__ import annotations
 
@@ -13,7 +13,11 @@ from netconsole.core.v2_collection_engine import DurableReceipt
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, RawObject, TargetRole
 from netconsole.services.ground_unattended.quick_ping_v2 import QuickPingOutputScope, quick_ping_source_id
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
-from netconsole.storage.v2_sealed_transfer import SealedTransferPin, read_single_sealed_transfer
+from netconsole.storage.v2_batch_transfer_adoption import restore_batch
+from netconsole.storage.v2_generation_seal import GenerationSeal
+from netconsole.storage.v2_sealed_transfer import (
+    MAX_RECEIVER_RECORDS, SealedTransferPin, read_sealed_batch, read_single_sealed_transfer,
+)
 from netconsole.storage.v2_single_transfer_adoption import restore_single
 
 
@@ -61,10 +65,36 @@ def _validated_output(staged, site_alias, site_uuid, archive_pin, origin, select
             or site_uuid != archive_pin.stream.site_id):
         raise ValueError("receiver does not own this Quick Ping site and stream")
     report, item = read_single_sealed_transfer(staged, expected=archive_pin, byte_limit=origin.raw.byte_length)
+    _check_record(item, origin, selector)
+    return report, item
+
+
+def _check_record(item, origin, selector):
     if (item.key != origin.observation or item.selector != selector or item.attempt != 1
             or item.capture.role is not TargetRole(origin.scope.address_role)
             or item.capture.format is not CaptureFormat.PROCESS_OUTPUT_BYTES
             or item.host_received_ns != origin.host_received_ns
-            or RawObject.from_bytes(site_uuid, item.capture.payload) != origin.raw):
+            or RawObject.from_bytes(origin.raw.site_id, item.capture.payload) != origin.raw):
         raise ValueError("Quick Ping typed receipt differs from the trusted origin")
-    return report, item
+
+
+def adopt_quick_ping_batch(
+    staged: Path, *, site_alias: str, site_uuid: str, archive_pin: SealedTransferPin,
+    origins: tuple[QuickPingOriginPin, ...],
+) -> GenerationSeal:
+    """Raw only. Independently enroll every untimed record for one target and one source generation."""
+    if (type(archive_pin) is not SealedTransferPin or type(origins) is not tuple
+            or not 2 <= len(origins) <= MAX_RECEIVER_RECORDS or site_uuid != archive_pin.stream.site_id
+            or any(type(o) is not QuickPingOriginPin for o in origins)):
+        raise ValueError("explicit site, stream and finite ordered Quick Ping pins required")
+    first = origins[0]
+    for i, origin in enumerate(origins):
+        if (origin.observation.stream != archive_pin.stream or origin.scope.site_alias != site_alias
+                or origin.scope != first.scope or origin.observation.sequence != first.observation.sequence + i):
+            raise ValueError("Quick Ping pins must describe one contiguous ordered target stream")
+    report, items = read_sealed_batch(staged, expected=archive_pin, count=len(origins),
+                                      byte_limit=sum(o.raw.byte_length for o in origins))
+    for item, origin in zip(items, origins, strict=True):
+        _check_record(item, origin, "fping_combined_output")
+    sink = FileReceiptSink(staged.parent.parent / "v2-capture", archive_pin.stream)
+    return restore_batch(sink, items, report.seal)

@@ -45,6 +45,8 @@ _MAX_DATA = MAX_SEALED_RAW_BYTES + MAX_SEALED_RECEIPTS * (_MAX_RECEIPT + _FRAME.
 _MAX_MANIFEST = 256 * 1024
 _MAX_ZIP = _MAX_DATA + _MAX_MANIFEST + 4096
 _BUFFER = 256 * 1024
+MAX_RECEIVER_RECORDS = 32
+MAX_RECEIVER_BATCH_BYTES = 2 * 1024 * 1024
 
 
 class TransferPublicationUncertain(OSError):
@@ -198,7 +200,7 @@ def _manifest_frame(file, size: int) -> bytes:
     return value
 
 
-def _audit(file, manifest: dict, seal: GenerationSeal, single: list[Received] | None = None) -> None:
+def _audit(file, manifest: dict, seal: GenerationSeal, collected: list[Received] | None = None) -> None:
     expected_range = _range(seal.first_sequence, seal.confirmed_count)
     order = _receipt_hasher(seal.stream, expected_range, seal.source_descriptor_sha256)
     data_hash = sha256()
@@ -218,8 +220,8 @@ def _audit(file, manifest: dict, seal: GenerationSeal, single: list[Received] | 
         )
         if _wire(FileReceiptSink._metadata(received, RawObject.from_bytes(seal.stream.site_id, raw))) != metadata:
             raise ValueError("V2 typed receipt or Raw object mismatch")
-        if single is not None:
-            single.append(received)
+        if collected is not None:
+            collected.append(received)
         for value in (header, metadata, raw):
             data_hash.update(value)
         order.update(metadata + b"\n")
@@ -233,8 +235,8 @@ def _audit(file, manifest: dict, seal: GenerationSeal, single: list[Received] | 
         raise ValueError("sealed transfer summary disagrees with evidence")
 
 
-def _verified(file: BinaryIO, *, pin: SealedTransferPin | None, single: list[Received] | None = None,
-              byte_limit: int = 0) -> SealedTransferReport:
+def _verified(file: BinaryIO, *, pin: SealedTransferPin | None, collected: list[Received] | None = None,
+              byte_limit: int = 0, count: int = 1) -> SealedTransferReport:
     # pin=None is only for self-check of the fresh private export temp file.
     before = os.fstat(file.fileno())
     length, digest = _size_hash(file)
@@ -268,12 +270,14 @@ def _verified(file: BinaryIO, *, pin: SealedTransferPin | None, single: list[Rec
             or manifest["records_bytes"] != archive.getinfo(_DATA).file_size
         ):
             raise ValueError("wrong sealed transfer scope, descriptor or size")
-        if single is not None and (
-            seal.confirmed_count != 1 or descriptor is not None or seal.raw_byte_count > byte_limit
+        if collected is not None and (
+            seal.confirmed_count != count or descriptor is not None or seal.raw_byte_count > byte_limit
         ):
-            raise ValueError("one descriptor-free observation within the receiver byte limit required")
+            if count == 1:
+                raise ValueError("one descriptor-free observation within the receiver byte limit required")
+            raise ValueError("descriptor-free batch must match the enrolled count and receiver byte limit")
         with archive.open(_DATA) as member:
-            _audit(member, manifest, seal, single)
+            _audit(member, manifest, seal, collected)
     if _stamp(before) != _stamp(os.fstat(file.fileno())):
         raise ValueError("transfer evidence changed during inspection")
     return SealedTransferReport(seal, digest, length)
@@ -295,16 +299,33 @@ def read_single_sealed_transfer(
     path: Path, *, expected: SealedTransferPin, byte_limit: int,
 ) -> tuple[SealedTransferReport, Received]:
     """Return only after all checks finish on the same FD; no write or extraction."""
+    if type(byte_limit) is not int or not 0 <= byte_limit <= _MAX_RESPONSE:
+        raise ValueError("bounded payload required")
+    report, items = _read_enrolled(path, expected, count=1, byte_limit=byte_limit)
+    return report, items[0]
+
+
+def read_sealed_batch(
+    path: Path, *, expected: SealedTransferPin, count: int, byte_limit: int,
+) -> tuple[SealedTransferReport, tuple[Received, ...]]:
+    """Collect a small descriptor-free batch only after the standard whole-file checks."""
+    if (type(count) is not int or not 2 <= count <= MAX_RECEIVER_RECORDS or type(byte_limit) is not int
+            or not 0 <= byte_limit <= MAX_RECEIVER_BATCH_BYTES):
+        raise ValueError("finite receiver batch count and bytes required")
+    return _read_enrolled(path, expected, count=count, byte_limit=byte_limit)
+
+
+def _read_enrolled(path, expected, *, count, byte_limit):
     _guard(path)
-    if type(expected) is not SealedTransferPin or type(byte_limit) is not int or not 0 <= byte_limit <= _MAX_RESPONSE:
-        raise ValueError("independent transfer pin and bounded payload required")
-    single: list[Received] = []
+    if type(expected) is not SealedTransferPin:
+        raise ValueError("independent transfer pin required")
+    items: list[Received] = []
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
-            report = _verified(file, pin=expected, single=single, byte_limit=byte_limit)
+            report = _verified(file, pin=expected, collected=items, byte_limit=byte_limit, count=count)
     except (BadZipFile, struct.error, binascii.Error, KeyError, TypeError, RecursionError) as exc:
         raise ValueError("invalid sealed V2 transfer archive") from exc
-    return report, single[0]
+    return report, tuple(items)
 
 
 def _zip_info(name: str) -> ZipInfo:
