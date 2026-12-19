@@ -546,6 +546,66 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
     assert (third / "canary.txt").read_text(encoding="utf-8") == "NO WRITES to inherited root"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="cloud Desktop child Worker")
+def test_product_return_ignores_missing_baseline_ap_and_preserves_host_history(tmp_path, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "persistent")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    monkeypatch.setattr("netconsole.backend.api.main.find_iperf_tool", lambda *_: None)
+    host_root, source_root = tmp_path / "host", tmp_path / "source"
+    with _client(host_root) as host, _client(source_root) as source:
+        host_paths, source_paths = host.app.state.paths, source.app.state.paths
+        _make_site(host, SITE)
+        _switch(host, SITE)
+        group = _group(host, "TEST controllers")
+        host_ac = _controller(host, "192.0.2.61", group=group)
+        source_ac = _controller(host, "192.0.2.62", group=group)
+        common = dict(serial="F19-RETAINED-BASELINE", mac="0200-0000-19a1", monkeypatch=monkeypatch)
+        _discover(host_paths, host_ac, **common, label="host-first", lldp_port=19)
+        old = _discover(host_paths, host_ac, **common, label="host-change", lldp_port=20)
+        history_route = f"{APS}/{old['uuid']}/history/lldp"
+        scope = {"expected_site_id": SITE}
+        old_history = _call(host, "GET", history_route, params=scope)
+        assert old_history["total"] == 1
+        history_raw = host_paths.site_dir(SITE) / (
+            f"files/rail_transit/trackside_ap/raw/ac/{old['collect_run']}/{host_ac['device_uuid']}.log"
+        )
+        original_raw = history_raw.read_bytes()
+        assert original_raw
+
+        field = host_root / "issued.ncsite"
+        _, issued, _ = _export(host, field, "field_collection")
+        _publish(source, _deliver(field, source_root / "inbox"))
+        _switch(source, SITE)
+        assert old["uuid"] in {row["uuid"] for row in _records(source_paths)}
+        _controller(source, source_ac["primary_address"], group=group, device_uuid=source_ac["device_uuid"])
+        # Model a baseline AP missing from the returning snapshot, not a
+        # deletion operation on the actual receiving site.
+        with closing(Database(source_paths.site_db_path(SITE)).connect()) as db, db:
+            assert db.execute("DELETE FROM ac_fit_ap_resources WHERE ap_uuid=?", (old["uuid"],)).rowcount == 1
+            assert db.execute("DELETE FROM ap_entities WHERE ap_uuid=?", (old["uuid"],)).rowcount == 1
+        new = _discover(source_paths, source_ac, serial="F19-INDEPENDENT-NEW", mac="0200-0000-19b1",
+                        monkeypatch=monkeypatch, label="source-new")
+        assert old["uuid"] not in {row["uuid"] for row in _records(source_paths)}
+
+        returned = source_root / "return.ncresult"
+        _, _, digest = _export(source, returned, "collection_return")
+        inbox = _deliver(returned, host_root / "inbox")
+        authority = {"package_sha256": digest, "site_uuid": issued["site_uuid"],
+                     "baseline_id": issued["baseline_id"], "source_package_id": issued["package_id"]}
+        inspected = _call(host, "POST", f"{SITES}/import/inspect", json={
+            "package_path": str(inbox), "target_site_id": SITE, "return_authority": authority,
+        })
+        assert inspected["can_import"] and inspected["deletion_requests"] >= 2
+        completed = _publish(host, inbox, authority=authority)
+        assert completed["deletion_requests_ignored"] == inspected["deletion_requests"]
+        rows = {row["uuid"]: row for row in _records(host_paths)}
+        assert rows[old["uuid"]] == old and rows[new["uuid"]]["serial"] == new["serial"]
+        assert _call(host, "GET", history_route, params=scope) == old_history
+        assert history_raw.read_bytes() == original_raw
+
+
 def test_missing_baseline_fit_ap_is_a_reported_non_action_not_a_delete(tmp_path):
     local, base, returned = [tmp_path / f"{role}.db" for role in ("host", "baseline", "returned")]
     for path in (local, base, returned):

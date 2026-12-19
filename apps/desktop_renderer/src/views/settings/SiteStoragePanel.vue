@@ -1038,8 +1038,14 @@ async function executeImport(): Promise<void> {
       notifySiteContextChanged(currentContext)
       await getPlatformAdapter().refreshSiteContext()
     }
-    if (inspected.package_type === 'collection_return') showReturnLldpReceipt(receipt, submittedRawOnly)
-    else ElMessage.success('局点数据包导入完成')
+    if (inspected.package_type === 'collection_return') {
+      showReturnLldpReceipt(receipt, submittedRawOnly)
+      const ignored = receipt?.result?.deletion_requests_ignored
+      if (typeof ignored === 'number' && Number.isSafeInteger(ignored) && ignored > 0) {
+        const scope = receipt?.result?.idempotent_replay ? '原导入' : '本次回传'
+        ElMessage.info(`${scope}忽略 ${ignored} 项删除标记或基线缺席记录；接收端未因这些项目删除数据。`)
+      }
+    } else ElMessage.success('局点数据包导入完成')
   } catch (cause) {
     if (protectedReturn && importDialogVisible.value && verifiedReturnMode.value) {
       invalidateVerifiedReturn('导入未获确认，请重新核验回传；不会改走未核验的导入。')
@@ -1506,7 +1512,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
           <span><strong>{{ importInspection.duplicate_files || 0 }}</strong> 重复文件</span>
           <span :class="{ danger: importInspection.conflict_count > 0 }"><strong>{{ importInspection.conflict_count }}</strong> 冲突</span>
           <span :class="{ danger: importInspection.invalid_count > 0 }"><strong>{{ importInspection.invalid_count }}</strong> 无效数据</span>
-          <span><strong>{{ importInspection.deletion_requests || 0 }}</strong> 删除请求</span>
+          <span v-if="typeof importInspection.deletion_requests === 'number'"><strong>{{ importInspection.deletion_requests }}</strong> 项删除标记或基线缺席（不删除）</span>
           <span><strong>{{ formatBytes(importInspection.estimated_additional_bytes) }}</strong> 预计空间</span>
         </div>
 

@@ -1147,16 +1147,17 @@ describe('SiteStoragePanel independent field return', () => {
 
   it('reports actual LLDP omissions rather than reusing preview counts', async () => {
     vi.mocked(api.inspectSitePackage).mockResolvedValue({
-      ...preview(), unsupported_records: 32,
+      ...preview(), unsupported_records: 32, deletion_requests: 6,
       lldp_history: { admitted: 0, already_present: 0, skipped: 2, reason: 'ambiguous_batch' },
     })
     vi.mocked(api.importSite).mockResolvedValue({ task_id: 'return-history', task_type: 'site_import' })
     vi.mocked(tasks.getTask).mockResolvedValueOnce({ status: 'COMPLETED' } as never)
     vi.mocked(api.getSiteReturnImportReceipt).mockResolvedValue({
-      result: { lldp_history: { imported: 0, already_present: 0, skipped: 1, reason: 'existing_history' } },
+      result: { deletion_requests_ignored: 2, lldp_history: { imported: 0, already_present: 0, skipped: 1, reason: 'existing_history' } },
     })
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
     const warning = vi.spyOn(ElMessage, 'warning')
+    const info = vi.spyOn(ElMessage, 'info')
     const wrapper = await openReturn()
     pick(returned)
     await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
@@ -1164,12 +1165,14 @@ describe('SiteStoragePanel independent field return', () => {
     await enterPin(wrapper)
     await wrapper.get('[data-testid="return-inspect"]').trigger('click')
     await flushPromises()
+    expect(wrapper.text()).toContain('6 项删除标记或基线缺席（不删除）')
     const previewNotice = wrapper.get('[data-testid="return-lldp-preview"]').text()
     expect(previewNotice).toContain('2 条 LLDP 历史预计不合并')
     expect(previewNotice).not.toContain('32')
     await wrapper.get('[data-testid="return-submit"]').trigger('click')
     await flushPromises()
     expect(api.getSiteReturnImportReceipt).toHaveBeenCalledExactlyOnceWith('return-history')
+    expect(info).toHaveBeenCalledWith('本次回传忽略 2 项删除标记或基线缺席记录；接收端未因这些项目删除数据。')
     expect(warning).toHaveBeenCalledWith(expect.stringContaining('1 条 LLDP 历史未合并（接收局点已有不等价的 LLDP 历史，不覆盖）'))
   })
 

@@ -175,6 +175,7 @@ export interface SiteReturnImportReceipt {
   result?: {
     lldp_history?: SiteReturnLldpCounts & { imported: number }
     idempotent_replay?: boolean
+    deletion_requests_ignored?: number
   }
 }
 
