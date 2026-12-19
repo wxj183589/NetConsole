@@ -34,6 +34,7 @@ const api = vi.hoisted(() => ({
 const confirmDialog = vi.hoisted(() => vi.fn())
 const routerPush = vi.hoisted(() => vi.fn())
 const downloadBackendResource = vi.hoisted(() => vi.fn())
+const getPlatformAdapter = vi.hoisted(() => vi.fn())
 const message = vi.hoisted(() => ({
   error: vi.fn(),
   info: vi.fn(),
@@ -46,7 +47,11 @@ vi.mock('../../api/configCollection', () => api)
 vi.mock('../../features', () => ({ isFeatureEnabled: () => true }))
 vi.mock('../../platform/runtime', () => ({
   downloadBackendResource,
-  getPlatformAdapter: () => ({ hostType: 'browser' }),
+  getPlatformAdapter,
+}))
+vi.mock('../../api/siteStorage', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/siteStorage')>(),
+  getActiveSite: vi.fn(async () => ({ site_id: 'test-site', display_name: 'TEST' })),
 }))
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: routerPush }) }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: confirmDialog }) }))
@@ -58,7 +63,8 @@ vi.mock('element-plus', async (importOriginal) => {
   }
 })
 
-import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
+import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext } from '../../stores/siteContext'
+import { bindingForTask } from '../../composables/useUserSelectedExport'
 import ConfigCollectionView from './ConfigCollectionView.vue'
 import source from './ConfigCollectionView.vue?raw'
 
@@ -177,6 +183,7 @@ describe('ConfigCollectionView mounted workflow', () => {
     Object.defineProperty(document, 'hidden', { configurable: true, value: false })
     Element.prototype.scrollIntoView = vi.fn()
     confirmDialog.mockResolvedValue(true)
+    getPlatformAdapter.mockReset().mockReturnValue({ hostType: 'browser' })
     downloadBackendResource.mockResolvedValue({ status: 'saved' })
     api.configArtifactDownloadRequest.mockImplementation((artifactId, suggestedName) => ({ artifactId, suggestedName }))
     api.listConfigDevices.mockResolvedValue({
@@ -559,6 +566,67 @@ describe('ConfigCollectionView mounted workflow', () => {
     await flushPromises()
 
     expect(api.submitConfigDiffExport).toHaveBeenCalledWith(snapshotA.id, snapshotASaved.id)
+    wrapper.unmount()
+  })
+
+  it('does not start a diff export while the site switch is in progress', async () => {
+    setActiveSiteContext({ site_id: 'line-a', revision: 'a1' })
+    const wrapper = await mountView()
+    wrapper.findAllComponents(TableStub)[1].vm.$emit('selection-change', [snapshotA, snapshotASaved])
+    await wrapper.vm.$nextTick()
+    markSiteContextSwitching()
+    await wrapper.vm.$nextTick()
+    const exportButton = button(wrapper, '导出左右差异')
+    expect(exportButton.element).toHaveProperty('disabled', true)
+    await exportButton.trigger('click')
+    expect(api.submitConfigDiffExport).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['switching', 'A→B→A'])('does not submit old snapshot IDs after the native save picker during %s', async (phase) => {
+    setActiveSiteContext({ site_id: 'line-a', revision: 'a1' })
+    let choosePath!: (value: { cancelled: boolean; path: string }) => void
+    const chooseSavePath = vi.fn(() => new Promise(resolve => { choosePath = resolve }))
+    getPlatformAdapter.mockReturnValue({ hostType: 'electron', chooseSavePath })
+    const wrapper = await mountView()
+    wrapper.findAllComponents(TableStub)[1].vm.$emit('selection-change', [snapshotA, snapshotASaved])
+    await wrapper.vm.$nextTick()
+    await button(wrapper, '导出左右差异').trigger('click')
+    await flushPromises()
+    expect(chooseSavePath).toHaveBeenCalledOnce()
+
+    markSiteContextSwitching()
+    if (phase === 'A→B→A') {
+      setActiveSiteContext({ site_id: 'line-b', revision: 'b1' })
+      await flushPromises()
+      setActiveSiteContext({ site_id: 'line-a', revision: 'a2' })
+      await flushPromises()
+    }
+    choosePath({ cancelled: false, path: '/isolated/synthetic.diff' })
+    await flushPromises()
+    expect(api.submitConfigDiffExport).not.toHaveBeenCalled()
+    expect(downloadBackendResource).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('does not bind a late export task to a download after switching sites', async () => {
+    setActiveSiteContext({ site_id: 'line-a', revision: 'a1' })
+    let finish!: (value: ConfigTaskReference) => void
+    api.submitConfigDiffExport.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = await mountView()
+    wrapper.findAllComponents(TableStub)[1].vm.$emit('selection-change', [snapshotA, snapshotASaved])
+    await wrapper.vm.$nextTick()
+    await button(wrapper, '导出左右差异').trigger('click')
+    await flushPromises()
+    expect(api.submitConfigDiffExport).toHaveBeenCalledOnce()
+
+    setActiveSiteContext({ site_id: 'line-b', revision: 'b1' })
+    await flushPromises()
+    finish(taskReference('late-cross-site-export', 'config_web_export_diff'))
+    await flushPromises()
+    expect(bindingForTask('late-cross-site-export')).toBeNull()
+    expect(message.success).not.toHaveBeenCalledWith('配置差异导出任务已提交，完成后将写入所选位置')
+    expect(downloadBackendResource).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

@@ -432,29 +432,33 @@ async function deleteSelectedSnapshots(): Promise<void> {
 }
 
 async function exportSelectedDiff(format: ConfigExportFormat = 'diff'): Promise<void> {
+  if (siteContextState.value === 'switching') return
+  const generation = comparisonSiteGeneration
+  const current = () => generation === comparisonSiteGeneration && siteContextState.value !== 'switching'
   const pair = effectiveSnapshotPair.value
   if (!pair) {
     ElMessage.info('请分别选择左右快照导出差异')
     return
   }
+  const action = ({ diff: 'config.diff', txt: 'config.diff_txt', json: 'config.diff_json', versions: 'config.versions_json' } as const)[format]
+  const suggestedName = `${format === 'versions' ? '配置版本' : '配置差异'}-${exportTimestamp()}.${format === 'versions' ? 'json' : format}`
   try {
-    const result = await userSelectedExport.submitExportAfterDestinationSelected({
-      action: ({ diff: 'config.diff', txt: 'config.diff_txt', json: 'config.diff_json', versions: 'config.versions_json' } as const)[format],
-      suggestedName: `${format === 'versions' ? '配置版本' : '配置差异'}-${exportTimestamp()}.${format === 'versions' ? 'json' : format}`,
-      context: {
-        leftSnapshotId: pair.left.snapshot.id,
-        rightSnapshotId: pair.right.snapshot.id,
-      },
-      submit: () => format === 'diff'
-        ? submitConfigDiffExport(pair.left.snapshot.id, pair.right.snapshot.id)
-        : submitConfigDiffExport(pair.left.snapshot.id, pair.right.snapshot.id, format),
+    const destination = await userSelectedExport.prepareExportDestination(action, suggestedName)
+    if (!destination || !current()) return
+    const task = format === 'diff'
+      ? await submitConfigDiffExport(pair.left.snapshot.id, pair.right.snapshot.id)
+      : await submitConfigDiffExport(pair.left.snapshot.id, pair.right.snapshot.id, format)
+    // Do not schedule a local save for a response that belongs to a retired site view.
+    if (!current()) return
+    userSelectedExport.bindExportTaskDestination(task.id, action, destination, {
+      leftSnapshotId: pair.left.snapshot.id,
+      rightSnapshotId: pair.right.snapshot.id,
     })
-    if (result.status === 'cancelled') return
-    addTaskReferences([result.task])
-    focusedTaskId.value = result.task.id
+    addTaskReferences([task])
+    focusedTaskId.value = task.id
     ElMessage.success('配置差异导出任务已提交，完成后将写入所选位置')
   } catch (cause) {
-    ElMessage.error(cause instanceof Error ? cause.message : '配置差异导出失败')
+    if (current()) ElMessage.error(cause instanceof Error ? cause.message : '配置差异导出失败')
   }
 }
 
@@ -722,9 +726,9 @@ function formatBytes(value: number | null): string {
           <div class="snapshot-choice" data-testid="right-snapshot-choice"><span>右侧快照</span><strong>{{ snapshotChoiceLabel(effectiveRightSnapshotChoice) }}</strong><small>{{ comparisonPairSource }}</small><el-button v-if="comparisonPairSource === '手动指定'" link :disabled="!rightSnapshotChoice" @click="clearSnapshotChoice('right')">清除</el-button></div>
           <div class="comparison-actions">
             <el-button type="primary" :disabled="siteContextState === 'switching' || !hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.diff')" @click="compareSnapshots">比较左右快照</el-button>
-            <el-button :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')" @click="exportSelectedDiff()">导出左右差异</el-button>
-            <el-dropdown :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')">
-              <el-button :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')">TXT / JSON</el-button>
+            <el-button :disabled="siteContextState === 'switching' || !hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')" @click="exportSelectedDiff()">导出左右差异</el-button>
+            <el-dropdown :disabled="siteContextState === 'switching' || !hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')">
+              <el-button :disabled="siteContextState === 'switching' || !hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')">TXT / JSON</el-button>
               <template #dropdown><el-dropdown-menu>
                 <el-dropdown-item @click="exportSelectedDiff('txt')">差异 TXT</el-dropdown-item>
                 <el-dropdown-item @click="exportSelectedDiff('json')">差异 JSON</el-dropdown-item>
