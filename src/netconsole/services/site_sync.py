@@ -525,6 +525,7 @@ class SiteSyncService:
                 verify_scope()
             if check_cancel:
                 check_cancel()
+            staged_asset_phase = not raw_only and os.name == "posix" and hasattr(os, "O_DIRECTORY")
             recovery.mkdir(parents=True, exist_ok=False)
             journal = self.staging_lifecycle.begin_sync_import(
                 operation_id=import_id,
@@ -538,7 +539,9 @@ class SiteSyncService:
                 tasks_existed=tasks_local.is_file(),
                 metadata_existed=(target.root_path / "site_meta.json").is_file(),
                 audit_path=audit_path,
+                staged_asset_phase=staged_asset_phase,
             )
+            before_database = staged_asset_phase
             try:
                 _copy_database(devices_local, recovery / "db" / "devices.db")
                 if tasks_local.is_file():
@@ -553,7 +556,9 @@ class SiteSyncService:
                     verify_scope()
                 if check_cancel:
                     check_cancel()
-                self.staging_lifecycle.mark_sync_import(journal, "APPLYING")
+                self.staging_lifecycle.mark_sync_import(
+                    journal, "ASSETS_APPLYING" if staged_asset_phase else "APPLYING"
+                )
 
                 file_result = self._merge_return_files(
                     target.root_path,
@@ -564,6 +569,7 @@ class SiteSyncService:
                     archived_files,
                     sync_journal=journal,
                     raw_only=raw_only,
+                    staged_asset_phase=staged_asset_phase,
                 )
                 database_result = {
                     "new_records": 0,
@@ -572,6 +578,9 @@ class SiteSyncService:
                 }
                 task_result = {"new_tasks": 0, "updated_tasks": 0, "duplicate_tasks": 0}
                 if not raw_only:
+                    if staged_asset_phase:
+                        self.staging_lifecycle.mark_sync_import(journal, "APPLYING")
+                        before_database = False
                     database_result = _apply_database_plan(
                         devices_local,
                         database_plan,
@@ -639,7 +648,7 @@ class SiteSyncService:
                 self.staging_lifecycle.finish_sync_import(journal)
                 return result
             except Exception:
-                self.staging_lifecycle.reconcile_sync_import(journal)
+                self.staging_lifecycle.reconcile_sync_import(journal, before_database=before_database)
                 raise
 
     def record_field_baseline(
@@ -737,6 +746,7 @@ class SiteSyncService:
         *,
         sync_journal: Path,
         raw_only: bool,
+        staged_asset_phase: bool = False,
     ) -> dict[str, int]:
         existing_by_hash = {
             _sha256(item): item
@@ -763,11 +773,13 @@ class SiteSyncService:
                 _raise("SITE_IMPORT_CHECKSUM_FAILED", "回传文件完整性校验失败")
             desired = (site_root / relative).resolve()
             _require_inside(site_root, desired)
-            if raw_only and (
+            if (raw_only or staged_asset_phase) and (
                 is_site_database_relative_path(relative)
                 or is_site_database_relative_path(desired.relative_to(site_root.resolve()))
             ):
-                _raise("SITE_IMPORT_RAW_DATABASE_PATH", "仅原始数据导入不能写入局点数据库目录。")
+                if raw_only:
+                    _raise("SITE_IMPORT_RAW_DATABASE_PATH", "仅原始数据导入不能写入局点数据库目录。")
+                _raise("SITE_IMPORT_RETURN_DATABASE_PATH", "回传包普通文件不能写入局点数据库目录。")
             target = desired
             if target.exists():
                 target = (

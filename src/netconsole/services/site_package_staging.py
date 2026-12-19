@@ -323,7 +323,10 @@ class SitePackageStagingLifecycle:
         tasks_existed: bool,
         metadata_existed: bool,
         audit_path: Path,
+        staged_asset_phase: bool = False,
     ) -> Path:
+        if staged_asset_phase and (os.name != "posix" or raw_only):
+            raise ValueError("durable Site Sync asset phase requires structured POSIX import")
         normalized_operation = operation_id.replace("-", "")
         if not _OPERATION_ID_RE.fullmatch(normalized_operation):
             raise ValueError("invalid Site Sync import operation id")
@@ -332,10 +335,10 @@ class SitePackageStagingLifecycle:
         recovery = Path(recovery).resolve()
         audit_path = Path(audit_path).resolve()
         self._validate_sync_import_paths(target, recovery, audit_path)
-        self._write_journal(
+        self._write_sync_import_journal(
             journal,
             {
-                "schema_version": 2,
+                "schema_version": 3 if staged_asset_phase else 2,
                 "operation_id": normalized_operation,
                 "state": "PREPARING",
                 "created_at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -361,15 +364,24 @@ class SitePackageStagingLifecycle:
         *,
         applied_revision: int | None = None,
     ) -> None:
-        if state not in {"PREPARED", "APPLYING", "APPLIED"}:
+        if state not in {"PREPARED", "ASSETS_APPLYING", "APPLYING", "APPLIED"}:
             raise ValueError("invalid Site Sync import state")
         path, payload = self._validated_sync_import_journal(Path(journal))
         del path
+        if payload["schema_version"] == 3:
+            previous = {
+                "PREPARED": "PREPARING", "ASSETS_APPLYING": "PREPARED",
+                "APPLYING": "ASSETS_APPLYING", "APPLIED": "APPLYING",
+            }
+            if payload["state"] != previous[state]:
+                raise ValueError("invalid durable Site Sync stage transition")
+        elif state == "ASSETS_APPLYING":
+            raise ValueError("Site Sync journal version does not support the asset phase")
         payload["state"] = state
         if applied_revision is not None:
             payload["applied_revision"] = int(applied_revision)
         payload["updated_at_utc"] = datetime.now(UTC).isoformat(timespec="seconds")
-        self._write_journal(Path(journal), payload)
+        self._write_sync_import_journal(Path(journal), payload)
 
     def record_sync_import_created_path(self, journal: Path, created: Path) -> None:
         target, payload = self._validated_sync_import_journal(Path(journal))
@@ -380,8 +392,8 @@ class SitePackageStagingLifecycle:
             raise ValueError("Site Sync created path escaped target") from exc
         if not relative or relative.startswith("../"):
             raise ValueError("invalid Site Sync created path")
-        if _verified_raw_only_sync_import(payload) and is_site_database_relative_path(Path(relative)):
-            raise ValueError("Raw-only Site Sync cannot register a database path")
+        if (_verified_raw_only_sync_import(payload) or payload["schema_version"] == 3) and is_site_database_relative_path(Path(relative)):
+            raise ValueError("Site Sync asset phase cannot register a database path")
         created_paths = payload.get("created_paths")
         if not isinstance(created_paths, list):
             raise ValueError("invalid Site Sync created path journal")
@@ -390,11 +402,11 @@ class SitePackageStagingLifecycle:
             payload["updated_at_utc"] = datetime.now(UTC).isoformat(
                 timespec="seconds"
             )
-            self._write_journal(Path(journal), payload)
+            self._write_sync_import_journal(Path(journal), payload)
 
-    def reconcile_sync_import(self, journal: Path) -> str:
+    def reconcile_sync_import(self, journal: Path, *, before_database: bool = False) -> str:
         result = SitePackageStagingRecovery()
-        outcome = self._recover_one_sync_import(Path(journal), result)
+        outcome = self._recover_one_sync_import(Path(journal), result, before_database=before_database)
         if result.failures:
             raise ValueError("Site Sync import recovery failed")
         return outcome
@@ -422,6 +434,17 @@ class SitePackageStagingLifecycle:
         }
         self._write_journal(journal, payload)
         return journal
+
+    @staticmethod
+    def _write_sync_import_journal(journal: Path, payload: dict[str, object]) -> None:
+        SitePackageStagingLifecycle._write_journal(journal, payload)
+        if payload["schema_version"] == 3:
+            for directory in (journal.parent, journal.parent.parent):
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
 
     @staticmethod
     def _write_journal(journal: Path, payload: dict[str, object]) -> None:
@@ -541,11 +564,18 @@ class SitePackageStagingLifecycle:
         self,
         journal: Path,
         result: SitePackageStagingRecovery,
+        *,
+        before_database: bool = False,
     ) -> str:
         target, payload = self._validated_sync_import_journal(journal)
         recovery = Path(str(payload["recovery_path"])).resolve()
         audit_path = Path(str(payload["audit_path"])).resolve()
         state = str(payload.get("state") or "")
+        # Only the live importer knows it never invoked a writer when the
+        # intent update failed after rename. Startup must trust APPLYING.
+        assets_only = state == "ASSETS_APPLYING" or (
+            before_database and payload["schema_version"] == 3 and state == "APPLYING"
+        )
         if state == "APPLIED":
             audit = json.loads(audit_path.read_text(encoding="utf-8"))
             metadata_path = target / "site_meta.json"
@@ -568,9 +598,9 @@ class SitePackageStagingLifecycle:
             result.completed_sync_imports += 1
             outcome = "COMMITTED"
         else:
-            if state == "APPLYING":
-                if _verified_raw_only_sync_import(payload):
-                    self._verify_raw_only_sync_assets(target, payload)
+            if state == "APPLYING" or assets_only:
+                if _verified_raw_only_sync_import(payload) or assets_only:
+                    self._verify_sync_non_database_assets(target, payload)
                 else:
                     devices_backup = recovery / "db" / "devices.db"
                     if not devices_backup.is_file():
@@ -586,14 +616,15 @@ class SitePackageStagingLifecycle:
                         _restore_sqlite_snapshot(tasks_backup, tasks_target)
                     else:
                         tasks_target.unlink(missing_ok=True)
-                metadata_backup = recovery / "site_meta.json"
-                metadata_target = target / "site_meta.json"
-                if bool(payload.get("metadata_existed")):
-                    if not metadata_backup.is_file():
-                        raise ValueError("Site Sync metadata rollback snapshot is missing")
-                    shutil.copy2(metadata_backup, metadata_target)
-                else:
-                    metadata_target.unlink(missing_ok=True)
+                if not assets_only:
+                    metadata_backup = recovery / "site_meta.json"
+                    metadata_target = target / "site_meta.json"
+                    if bool(payload.get("metadata_existed")):
+                        if not metadata_backup.is_file():
+                            raise ValueError("Site Sync metadata rollback snapshot is missing")
+                        shutil.copy2(metadata_backup, metadata_target)
+                    else:
+                        metadata_target.unlink(missing_ok=True)
                 created_paths = payload.get("created_paths")
                 if not isinstance(created_paths, list):
                     raise ValueError("invalid Site Sync created paths")
@@ -611,7 +642,8 @@ class SitePackageStagingLifecycle:
                     except ValueError as exc:
                         raise ValueError("Site Sync created path escaped target") from exc
                     _remove_sync_created_path(created, target)
-                audit_path.unlink(missing_ok=True)
+                if not assets_only:
+                    audit_path.unlink(missing_ok=True)
                 result.restored_sync_imports += 1
             if recovery.exists():
                 if recovery.is_symlink() or not recovery.is_dir():
@@ -623,7 +655,7 @@ class SitePackageStagingLifecycle:
         return outcome
 
     @staticmethod
-    def _verify_raw_only_sync_assets(target: Path, payload: dict[str, object]) -> None:
+    def _verify_sync_non_database_assets(target: Path, payload: dict[str, object]) -> None:
         created_paths = payload.get("created_paths")
         if not isinstance(created_paths, list):
             raise ValueError("invalid Site Sync created paths")
@@ -635,27 +667,28 @@ class SitePackageStagingLifecycle:
                 raise ValueError("invalid Site Sync created path")
             actual = (target / path).resolve().relative_to(target)
             if is_site_database_relative_path(path) or is_site_database_relative_path(actual):
-                raise ValueError("Raw-only Site Sync journal includes a database path")
+                raise ValueError("Site Sync asset journal includes a database path")
 
     def _validated_sync_import_journal(
         self, journal: Path
     ) -> tuple[Path, dict[str, object]]:
         payload = json.loads(Path(journal).read_text(encoding="utf-8"))
-        if not isinstance(payload, dict) or type(payload.get("schema_version")) is not int or payload["schema_version"] not in {1, 2}:
+        if not isinstance(payload, dict) or type(payload.get("schema_version")) is not int or payload["schema_version"] not in {1, 2, 3}:
             raise ValueError("invalid Site Sync import journal")
-        if payload["schema_version"] == 2 and type(payload.get("raw_only")) is not bool:
+        if (
+            (payload["schema_version"] == 2 and type(payload.get("raw_only")) is not bool)
+            or (payload["schema_version"] == 3 and payload.get("raw_only") is not False)
+        ):
             raise ValueError("invalid Site Sync import mode")
         operation_id = str(payload.get("operation_id") or "")
         if not _OPERATION_ID_RE.fullmatch(operation_id):
             raise ValueError("invalid Site Sync import operation id")
         if Path(journal).name != f"{operation_id}.json":
             raise ValueError("Site Sync journal name does not match operation id")
-        if str(payload.get("state") or "") not in {
-            "PREPARING",
-            "PREPARED",
-            "APPLYING",
-            "APPLIED",
-        }:
+        allowed_states = {"PREPARING", "PREPARED", "APPLYING", "APPLIED"}
+        if payload["schema_version"] == 3:
+            allowed_states.add("ASSETS_APPLYING")
+        if str(payload.get("state") or "") not in allowed_states:
             raise ValueError("invalid Site Sync import state")
         package_sha256 = str(payload.get("package_sha256") or "")
         if not re.fullmatch(r"[0-9a-f]{64}", package_sha256):
