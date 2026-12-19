@@ -681,7 +681,7 @@ export class PythonBackendManager {
           return
         }
         if (event === 'netconsole.electron_backend.startup_stage') {
-          if (isStartupStage(payload)) {
+          if (this.child === child && isStartupStage(payload)) {
             this.startupStage = payload.stage
             this.startupStageElapsedMs = payload.elapsed_ms
             this.startupLastProgressAt = Date.now()
@@ -694,6 +694,8 @@ export class PythonBackendManager {
           return
         }
         if (isStartupFailure(payload)) {
+          // Node can report exit before a retired child's pipes finish delivering data.
+          if (this.child !== child) return
           const recovery = payload.active_site_recovery
           const failure = Array.isArray(recovery)
             ? new BackendActiveSiteStartupError(payload.message, recovery.flatMap(parseRecoverySite))
@@ -830,7 +832,7 @@ export class PythonBackendManager {
   private attachProcessHandlers(child: ManagedChildProcess, apiToken: string): void {
     attachLineLogger(child.stderr, 'stderr', apiToken, this.options.logger)
     child.stdin.once('error', (cause: Error) => {
-      if (this.expectedExit.has(child)) return
+      if (this.child !== child || this.expectedExit.has(child)) return
       const message = this.safeError(cause, apiToken)
       this.startupFailure = new Error(message)
       if (this.state === 'ready') {
@@ -840,7 +842,7 @@ export class PythonBackendManager {
       }
     })
     child.once('error', (cause: Error) => {
-      if (this.expectedExit.has(child)) return
+      if (this.child !== child || this.expectedExit.has(child)) return
       const message = this.safeError(cause, apiToken)
       this.startupFailure = new Error(message)
       if (this.state === 'ready') {
@@ -855,7 +857,8 @@ export class PythonBackendManager {
         'ELECTRON_BACKEND_PROCESS_EXITED',
         `pid=${child.pid ?? 'none'} code=${code ?? 'none'} signal=${signal ?? 'none'}`,
       )
-      if (this.child === child) this.child = undefined
+      if (this.child !== child) return
+      this.child = undefined
       if (this.expectedExit.has(child)) return
       const detail = `Python backend exited unexpectedly (code=${code ?? 'none'}, signal=${signal ?? 'none'})`
       this.startupFailure ??= new Error(detail)

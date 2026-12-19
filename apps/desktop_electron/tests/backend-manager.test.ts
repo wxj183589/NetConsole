@@ -24,6 +24,7 @@ class FakeChild extends EventEmitter implements ManagedChildProcess {
   constructor(
     respondToShutdown = true,
     private readonly respondToKill = true,
+    private readonly endOutputOnExit = true,
   ) {
     super()
     if (respondToShutdown) {
@@ -65,13 +66,17 @@ class FakeChild extends EventEmitter implements ManagedChildProcess {
   exit(code: number | null, signal: NodeJS.Signals | null = null): void {
     this.exitCode = code
     this.emit('exit', code, signal)
-    this.stdout.end()
-    this.stderr.end()
+    if (this.endOutputOnExit) {
+      this.stdout.end()
+      this.stderr.end()
+    }
   }
 }
 
 function createManager(options: {
   child?: FakeChild
+  replacementChild?: FakeChild
+  onStartupProgress?: (progress: { stage: string }) => void
   fetchImpl?: typeof fetch
   logger?: (event: string, detail?: string) => void
   awaitProcessExit?: boolean
@@ -102,16 +107,17 @@ function createManager(options: {
   const spawnCalls: Array<{ command: string; args: string[]; options: Record<string, unknown> }> = []
   const spawnProcess: SpawnProcess = (command, args, spawnOptions) => {
     spawnCalls.push({ command, args, options: spawnOptions as Record<string, unknown> })
+    const spawned = spawnCalls.length > 1 && options.replacementChild ? options.replacementChild : child
     const developmentPort = options.runtimeMode !== 'desktop-packaged'
       && options.environment?.NETCONSOLE_DEV_MODE === '1'
       ? Number(options.environment.NETCONSOLE_DEV_BACKEND_PORT || 0)
       : 0
     queueMicrotask(() => {
       if (options.autoAnnounce === false) return
-      if (options.startupFailure) child.announceStartupFailure(options.startupFailure)
-      else child.announce((options.announcedPort ?? developmentPort) || 43123)
+      if (options.startupFailure) spawned.announceStartupFailure(options.startupFailure)
+      else spawned.announce((options.announcedPort ?? developmentPort) || 43123)
     })
-    return child
+    return spawned
   }
   const manager = new PythonBackendManager({
     executable: 'C:\\Python\\python.exe',
@@ -141,6 +147,7 @@ function createManager(options: {
       })
     }) as typeof fetch,
     logger: options.logger,
+    onStartupProgress: options.onStartupProgress,
     onShutdownProgress: options.onShutdownProgress,
     onShutdownComponent: options.onShutdownComponent,
     awaitProcessExit: options.awaitProcessExit,
@@ -201,6 +208,48 @@ describe('PythonBackendManager', () => {
     expect(logs).not.toContain('ELECTRON_BACKEND_READY')
     expect(fetchImpl).toHaveBeenCalledTimes(1)
     if (failure === 'exited') expect(child.signals).toEqual([])
+  })
+
+  it.each(['confirmed stop', 'unexpected exit'])('isolates replacement startup from retired output after %s', async (retirement) => {
+    const retired = new FakeChild(true, true, false)
+    const replacement = new FakeChild()
+    let requests = 0
+    const stages: string[] = []
+    const fetchImpl = vi.fn(async () => {
+      const body = new Response(JSON.stringify({ status: 'ok' }), { status: 200 })
+      if (++requests === 2) {
+        replacement.stdout.write('{"event":"netconsole.electron_backend.startup_stage","stage":"current_build","elapsed_ms":2}\n')
+        // Node's process exit is independent from delivery of buffered stdout.
+        expect(retired.exitCode).toBe(retirement === 'confirmed stop' ? 0 : 7)
+        retired.stdout.write('{"event":"netconsole.electron_backend.startup_stage","stage":"retired_stage","elapsed_ms":99}\n')
+        retired.announceStartupFailure('retired backend failure')
+        if (retirement === 'unexpected exit') retired.emit('error', new Error('retired pipe error'))
+        retired.stdout.end()
+        retired.stderr.end()
+      }
+      return body
+    }) as typeof fetch
+    const { manager, spawnCalls } = createManager({
+      child: retired, replacementChild: replacement, fetchImpl, startupTimeoutMs: 10_000,
+      onStartupProgress: value => stages.push(value.stage),
+    })
+    await manager.start()
+    if (retirement === 'confirmed stop') {
+      await manager.stop()
+      manager.configureStorage('/isolated/replacement', 'replacement')
+    } else {
+      retired.exit(7)
+      expect(manager.getStatus().error).toContain('code=7')
+    }
+    await expect(manager.start()).resolves.toHaveProperty('baseUrl')
+    expect(manager.getStatus().state).toBe('ready')
+    expect(stages).toEqual(['current_build'])
+    if (retirement === 'confirmed stop') {
+      expect(spawnCalls[1].options.env).toMatchObject({ NETCONSOLE_ACTIVE_SITE_ID: 'replacement' })
+    }
+    await manager.stop()
+    expect(retired.signals).toEqual([])
+    expect(replacement.signals).toEqual([])
   })
 
   it('preserves valid registered choices for an Active Site startup failure', async () => {
