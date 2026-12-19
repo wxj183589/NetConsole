@@ -1140,6 +1140,7 @@ def build_trackside_ap_business_rows(
     business_projection: bool = True,
     switch_optical_history_rows: list[dict[str, object | None]] | None = None,
     threshold_dbm: float = AP_BUSINESS_RX_MIN_DBM,
+    switch_identity_inventory: Sequence[Device] | None = None,
 ) -> list[dict[str, object | None]]:
     optical_indexes = {device_uuid: _latest_rows_by_normalized_interface(rows, "interface_name") for device_uuid, rows in optical_by_device.items()}
     switch_optical_history_index = _latest_valid_switch_optical_history(
@@ -1217,13 +1218,16 @@ def build_trackside_ap_business_rows(
         if scoped_identity:
             fit_ap_resources_by_scoped_identity.setdefault(scoped_identity, []).append(row)
     historical_lldp_index = _build_historical_lldp_index(historical_lldp_rows or [])
-    switch_names_by_uuid: dict[str, set[str]] = {}
     switch_uuids_by_name: dict[str, set[str]] = {}
     switch_uuids_by_mac: dict[str, set[str]] = {}
-    for device in devices:
+    # AP-side observations are site-wide, even when a particular switch cannot
+    # appear in this operational view. Hidden inventory can only veto a guess.
+    identity_devices = devices if switch_identity_inventory is None else (
+        device for device in switch_identity_inventory if is_switch_device_type(device.device_type)
+    )
+    for device in identity_devices:
         device_uuid = str(device.device_uuid or "")
         names = {_normalize_name(device.name), _normalize_name(device.system_name)} - {""}
-        switch_names_by_uuid[device_uuid] = names
         for name in names:
             switch_uuids_by_name.setdefault(name, set()).add(device_uuid)
         if switch_mac := normalize_mac_key(device.mac_address):
@@ -1255,9 +1259,9 @@ def build_trackside_ap_business_rows(
         except ValueError:
             capability_statuses = {}
             bidirectional_attenuation_enabled = True
-        device_names = switch_names_by_uuid[device_uuid]
+        device_names = {_normalize_name(device.name), _normalize_name(device.system_name)} - {""}
         device_mac = normalize_mac_key(device.mac_address)
-        unique_switch_mac = bool(device_mac and len(switch_uuids_by_mac[device_mac]) == 1)
+        unique_switch_mac = bool(device_mac and switch_uuids_by_mac.get(device_mac) == {device_uuid})
         optical_index = optical_indexes.get(device_uuid, {})
         lldp_index = lldp_indexes.get(device_uuid, {})
         for interface in interfaces_by_device.get(device_uuid, []):
@@ -1300,13 +1304,16 @@ def build_trackside_ap_business_rows(
                     if (bucket := historical_lldp_index.get((name, normalized_interface)))
                 ), {})
             else:
+                unique_switch_names = {
+                    name for name in device_names if switch_uuids_by_name.get(name) == {device_uuid}
+                }
                 historical_candidates = _scoped_switch_port_candidates(
                     historical_lldp_index, device_names, normalized_interface,
-                    switch_uuids_by_name, device_mac if unique_switch_mac else "",
+                    unique_switch_names, device_mac if unique_switch_mac else "",
                 )
                 optical_candidates = _scoped_switch_port_candidates(
                     fit_ap_optical_by_switch_interface, device_names, normalized_interface,
-                    switch_uuids_by_name, device_mac if unique_switch_mac else "",
+                    unique_switch_names, device_mac if unique_switch_mac else "",
                 )
                 candidates = historical_candidates + optical_candidates
                 # Both projections may carry one AP observation. Distinct APs
@@ -1840,7 +1847,7 @@ def _scoped_switch_port_candidates(
     index: Mapping[tuple[str, str], Sequence[dict[str, object | None]]],
     device_names: set[str],
     normalized_interface: str,
-    switch_uuids_by_name: Mapping[str, set[str]],
+    unique_switch_names: set[str],
     unique_switch_mac: str,
 ) -> list[dict[str, object | None]]:
     exact, by_name = [], []
@@ -1849,7 +1856,7 @@ def _scoped_switch_port_candidates(
             neighbor_mac = normalize_mac_key(candidate.get("neighbor_mac") or candidate.get("neighbor_chassis_mac"))
             if unique_switch_mac and neighbor_mac == unique_switch_mac:
                 exact.append(candidate)
-            elif not neighbor_mac and len(switch_uuids_by_name[name]) == 1:
+            elif not neighbor_mac and name in unique_switch_names:
                 by_name.append(candidate)
     return exact or by_name
 

@@ -468,10 +468,19 @@ def test_trackside_ap_sample_freshness_uses_dom_time_not_business_update(tmp_pat
     assert (row["ap_name"] in abnormal_aps) is (sample_age == "fresh")
 
 
-@pytest.mark.parametrize("evidence", ["other_switch", "unlocated", "multiple_aps", "exact_switch", "unique_name", "current_lldp"])
+@pytest.mark.parametrize("evidence", [
+    "other_switch", "unlocated", "multiple_aps", "exact_switch", "unique_name", "current_lldp",
+    "other_phase", "out_of_work_scope",
+])
 def test_trackside_missing_switch_lldp_does_not_infer_another_stations_ap(tmp_path, evidence):
     paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
     keys = seed(paths)
+    if evidence == "other_phase":
+        # Keep the phase selection real and leave the excluded switch in this
+        # site's inventory, where its unscoped AP-side observation still exists.
+        manager = SiteManager(paths)
+        metadata = manager.load_site_metadata(SITE)
+        manager.save_site_metadata(SITE, {**metadata, "project_phase": "phase_1"})
     db = Database(paths.site_db_path(SITE))
     devices, facts, ac = DeviceRepository(db), DeviceFactRepository(db), AcRepository(db)
     for station, mac in (("f21-main", "0200-0000-aa01"), ("f21-depot", "0200-0000-aa02")):
@@ -480,7 +489,17 @@ def test_trackside_missing_switch_lldp_does_not_infer_another_stations_ap(tmp_pa
         switch.mac_address = mac
         if station == "f21-depot" and evidence == "unique_name":
             switch.name = "F21-unique-depot"
+        if station == "f21-main":
+            if evidence == "other_phase":
+                switch.project_phase = "phase_2"
+            if evidence == "out_of_work_scope":
+                switch.work_scope_status = "excluded"
         devices.update(switch)
+    if evidence in {"other_phase", "out_of_work_scope"}:
+        yard_switch = devices.get_by_uuid(keys["f21-yard"])
+        assert yard_switch is not None
+        yard_switch.name = "Unrelated yard switch"
+        devices.update(yard_switch)
     depot_uuid = keys["f21-depot"]
     facts.replace_device_interfaces(depot_uuid, [{
         "interface_name": "XGE1/0/1", "description": "Trackside AP",
@@ -490,7 +509,8 @@ def test_trackside_missing_switch_lldp_does_not_infer_another_stations_ap(tmp_pa
         [{"local_interface": "XGE1/0/1", "neighbor_mac": "0200-0000-2102"}]
         if evidence == "current_lldp" else []
     ), preserve_existing=False, complete_snapshot=True)
-    candidate_index = 1 if evidence in {"other_switch", "unlocated", "current_lldp"} else 2
+    hidden_owner = evidence in {"other_phase", "out_of_work_scope"}
+    candidate_index = 1 if hidden_owner or evidence in {"other_switch", "unlocated", "current_lldp"} else 2
     sample = datetime.now(UTC).isoformat()
     ac.replace_fit_ap_optical("f21-simulated-controller", [{
         "ap_uuid": f"F21-AP-{index}", "ap_name": f"F21-AP-{index}", "ap_mac": f"0200-0000-210{index}",
@@ -510,11 +530,17 @@ def test_trackside_missing_switch_lldp_does_not_infer_another_stations_ap(tmp_pa
     _enable_feature(app, "module.trackside_ap")
     with TestClient(app) as client:
         rows = _response(client.get(BUSINESS + "/rows", params={"expected_site": SITE}))["items"]
-    main = next(row for row in rows if row["switch_device_uuid"] == keys["f21-main"])
+    main = next((row for row in rows if row["switch_device_uuid"] == keys["f21-main"]), None)
     depot = next(row for row in rows if row["switch_device_uuid"] == depot_uuid and row["interface_name"].endswith("1/0/1"))
-    assert main["ap_uuid"] == "F21-AP-1" and main["lldp_match_status"] == "MATCHED"
-    assert main["ap_optical"]["rx_power"] == "-22.50"
-    if evidence in {"other_switch", "unlocated", "multiple_aps"}:
+    if hidden_owner:
+        assert main is None
+        assert len(rows) == (1 if evidence == "other_phase" else 2)
+        assert depot["effective_station_id"] == "f21-depot"
+    else:
+        assert main is not None
+        assert main["ap_uuid"] == "F21-AP-1" and main["lldp_match_status"] == "MATCHED"
+        assert main["ap_optical"]["rx_power"] == "-22.50"
+    if hidden_owner or evidence in {"other_switch", "unlocated", "multiple_aps"}:
         assert not depot["ap_uuid"] and not depot["ap_mac"]
         assert not depot["ap_optical"]["rx_power"]
         assert depot["ap_optical_status"] != "offline"

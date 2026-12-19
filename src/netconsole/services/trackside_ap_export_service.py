@@ -443,8 +443,9 @@ def _load_trackside_ap_business_snapshot_once(
         source_statuses["lldp"] = "failed"
         source_failure("lldp", "车站交换机 LLDP", "SWITCH_LLDP_UNAVAILABLE", exc)
     try:
+        site_inventory = repository.list()
         all_devices = filter_current_debug_devices(
-            repository.list(),
+            site_inventory,
             include_device_ids=configured_maintenance_device_ids(context),
         )
         devices = filter_station_switch_devices(
@@ -456,6 +457,7 @@ def _load_trackside_ap_business_snapshot_once(
             include_device_ids=configured_maintenance_device_ids(context),
         )
     except Exception as exc:
+        site_inventory = []
         all_devices = []
         devices = []
         source_statuses["switch_devices"] = "failed"
@@ -690,6 +692,7 @@ def _load_trackside_ap_business_snapshot_once(
             latest_switch_collection_attempts=latest_switch_collection_attempts,
             runtime_snapshot=runtime_snapshot,
             threshold_dbm=threshold_dbm,
+            switch_identity_inventory=site_inventory,
             switch_optical_history_rows=[
                 row
                 for rows_for_device in switch_optical_history_by_device.values()
