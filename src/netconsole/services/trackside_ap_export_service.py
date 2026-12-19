@@ -1308,6 +1308,19 @@ def _export_persisted_optical_treatments(
         side: str,
     ) -> object | None:
         if side == "AP":
+            source_mac = normalize_mac_key(source.get("ap_mac"))
+            if (
+                # Enrichment was bound by exact AP UUID; require the physical MAC
+                # too before suppressing the ledger's normal compatibility fallbacks.
+                source_mac
+                and source_mac == normalize_mac_key(enrichment.get("ap_mac"))
+                and enrichment.get("identity_match_status") != "ambiguous"
+                and (
+                    enrichment.get("ap_optical_data_freshness") == "stale"
+                    or enrichment.get("ap_optical_collection_status") in {"failed", "timeout", "error"}
+                )
+            ):
+                return None
             candidates = (
                 (enrichment.get("ap_rx_power"), enrichment.get("ap_optical_status")),
                 (enrichment.get("current_ap_rx_dbm"), enrichment.get("current_ap_status")),
