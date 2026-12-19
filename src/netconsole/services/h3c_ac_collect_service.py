@@ -39,6 +39,7 @@ from netconsole.parsers.h3c.ac.wlan_ap_group_parser import (
     parse_wlan_ap_groups,
     parse_wlan_ap_models,
 )
+from netconsole.repositories.trackside_switch_publication import TracksideSwitchPublicationRepository
 from netconsole.services.ac.ap_group_snapshot import save_ap_group_attempt
 from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list, parse_wlan_ap_summary
 from netconsole.parsers.h3c.ac.wlan_ap_radio_parser import parse_wlan_ap_radios
@@ -295,7 +296,7 @@ def collect_h3c_ac_resources(
     should_cancel: CancelCheck | None = None,
     refresh_ac_overview: bool = True,
     publish_resources: Callable[[Callable[[sqlite3.Connection], None]], bool] | None = None,
-    project_groups: Callable[[Callable[[], None]], bool] | None = None,
+    project_groups: Callable[[Callable[[tuple[int, str]], None]], bool] | None = None,
 ) -> AcResourceCollectResult:
     resource_result = collect_h3c_fit_ap_resources(
         ac_device,
@@ -366,7 +367,7 @@ def collect_h3c_fit_ap_resources(
     should_cancel: CancelCheck | None = None,
     target_ap_uuid: str = "",
     publish_resources: Callable[[Callable[[sqlite3.Connection], None]], bool] | None = None,
-    project_groups: Callable[[Callable[[], None]], bool] | None = None,
+    project_groups: Callable[[Callable[[tuple[int, str]], None]], bool] | None = None,
 ) -> AcResourceCollectResult:
     progress = progress or (lambda _message: None)
     should_cancel = should_cancel or (lambda: False)
@@ -407,7 +408,16 @@ def collect_h3c_fit_ap_resources(
     progress("正在连接AC...")
     command_results: list[CommandResult] = []
     group_attempt_finished = False
-    pending_group_projection: Callable[[], None] | None = None
+    pending_group_projection: Callable[[tuple[int, str]], None] | None = None
+    standalone_revision = None
+    standalone_revision_read = True
+    if publish_resources is None and not deep_refresh:
+        try:
+            standalone_revision = TracksideSwitchPublicationRepository(
+                repository.database, stream="ac_resources",
+            ).latest_published_revision(site_name, str(ac_device.device_uuid))
+        except sqlite3.Error:
+            standalone_revision_read = False
 
     def record_group_attempt(
         status: str,
@@ -420,17 +430,21 @@ def collect_h3c_fit_ap_resources(
         nonlocal group_attempt_finished, pending_group_projection
         group_attempt_finished = True
 
-        def project() -> None:
+        def project(revision: tuple[int, str] | None) -> None:
             save_ap_group_attempt(
                 paths, site_name, str(ac_device.device_uuid), group_attempt_started_at,
                 status, message, output, inventory_output=inventory_output, model_output=model_output,
+                resource_revision=revision,
             )
 
         if publish_resources is not None:
             pending_group_projection = project
             return
+        if not standalone_revision_read:
+            progress("AP Group UNAVAILABLE：无法核对当前 AC 资源发布")
+            return
         try:
-            project()
+            project(standalone_revision)
         except OSError as exc:
             progress(f"AP Group FAILED：无法保存分组快照（{exc}）")
     if (

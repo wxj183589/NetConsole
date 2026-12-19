@@ -983,7 +983,10 @@ def collect_trackside_optical(
         return done.state == "published"
 
     def project_ac_groups(ac_uuid, project) -> bool:
-        return ac_publications.project_current(ac_attempts[ac_uuid], scope_is_current, project)
+        attempt = ac_attempts[ac_uuid]
+        return ac_publications.project_current(
+            attempt, scope_is_current, lambda: project((attempt.generation, attempt.run_uuid)),
+        )
 
     def collect_fit_ap_branch() -> tuple[list[object], int, list[TracksideSkippedTarget], list[dict[str, object]]]:
         if repeated_switch_task:

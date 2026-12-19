@@ -2,10 +2,12 @@
 
 from hashlib import sha256
 import json
+import sqlite3
 from pathlib import Path
 from typing import Iterable
 
 from netconsole.core.atomic_file import atomic_write_bytes, locked_file
+from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from netconsole.models.api.ac_management import AcApGroupDTO, AcApGroupMemberDTO, AcApGroupSnapshotDTO
 from netconsole.parsers.h3c.ac.wlan_ap_group_parser import (
@@ -16,6 +18,7 @@ from netconsole.parsers.h3c.ac.wlan_ap_group_parser import (
     parse_wlan_ap_groups,
     parse_wlan_ap_models,
 )
+from netconsole.repositories.trackside_switch_publication import TracksideSwitchPublicationRepository
 from netconsole.utils.mac_utils import MacAddressError, normalize_mac
 
 
@@ -32,6 +35,14 @@ def _read(path: Path) -> dict:
         return {}
 
 
+def _projection_revision(value: dict) -> tuple[int, str] | None:
+    generation = value.get("resource_generation")
+    run_uuid = value.get("resource_run_uuid")
+    if type(generation) is not int or generation < 1 or not isinstance(run_uuid, str) or not run_uuid:
+        return None
+    return generation, run_uuid
+
+
 def save_ap_group_attempt(
     paths: PathResolver, site: str, ac_id: str, started_at: str,
     status: str,
@@ -40,11 +51,23 @@ def save_ap_group_attempt(
     *,
     inventory_output: str | None = None,
     model_output: str | None = None,
+    resource_revision: tuple[int, str] | None = None,
 ) -> None:
     path = _path(paths, site, ac_id)
     with locked_file(path):
         previous = _read(path)
+        prior_revision = _projection_revision(previous)
+        if prior_revision is not None and (
+            resource_revision is None or resource_revision[0] < prior_revision[0]
+        ):
+            return
+        if resource_revision is not None and resource_revision != prior_revision:
+            # Do not carry old successful outputs forward as evidence for a new resource generation.
+            previous = {"resource_generation": resource_revision[0], "resource_run_uuid": resource_revision[1]}
         if started_at >= previous.get("attempted_at", ""):
+            if resource_revision is not None and status == "EMPTY" and successful_output is not None:
+                for key in ("inventory_output", "inventory_collected_at", "model_output", "model_collected_at"):
+                    previous.pop(key, None)
             previous.update(status=status, message=message, attempted_at=started_at)
         if successful_output is not None and started_at >= previous.get("collected_at", ""):
             previous.update(output=successful_output, collected_at=started_at)
@@ -60,6 +83,13 @@ def read_ap_groups(
     records: Iterable[tuple[str, str, str]] = (),
 ) -> tuple[AcApGroupSnapshotDTO, tuple[WlanApGroup, ...]]:
     value = _read(_path(paths, site, ac_id))
+    publication = TracksideSwitchPublicationRepository(Database(paths.site_db_path(site)), stream="ac_resources")
+    try:
+        current_revision = publication.latest_published_revision(site, ac_id)
+    except sqlite3.Error:
+        return AcApGroupSnapshotDTO(status="UNAVAILABLE", message="暂无法核对 AC 资源发布状态"), ()
+    if _projection_revision(value) != current_revision:
+        return AcApGroupSnapshotDTO(status="UNAVAILABLE", message="当前 AC 资源的分组快照待恢复，请重新刷新"), ()
     collections: list[tuple[WlanApGroup, ...]] = []
     parse_error = False
     if value.get("output"):

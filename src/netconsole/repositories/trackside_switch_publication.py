@@ -43,6 +43,22 @@ class TracksideSwitchPublicationRepository:
             "ac_resources": "trackside_ac_resource_publications",
         }[stream]
 
+    def latest_published_revision(self, site_id: str, device_uuid: str) -> tuple[int, str] | None:
+        """Read the latest successful publication, not the latest attempt."""
+        if not self.database.path.is_file():
+            return None
+        with closing(self.database.connect_readonly()) as conn:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (self._table,),
+            ).fetchone() is None:
+                return None
+            row = conn.execute(
+                f"SELECT generation, run_uuid FROM {self._table} "
+                "WHERE site_id=? AND device_uuid=? AND state='published' ORDER BY generation DESC LIMIT 1",
+                (site_id, device_uuid),
+            ).fetchone()
+        return None if row is None else (int(row[0]), str(row[1]))
+
     def admit(
         self, site_id: str, device_ids: list[str], task_id: str, session_id: str,
     ) -> dict[str, SwitchPublication]:

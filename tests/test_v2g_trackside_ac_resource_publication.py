@@ -7,10 +7,11 @@ from pathlib import Path
 import pytest
 
 from netconsole.services import h3c_ac_collect_service as h3c
-from netconsole.services.ac.ap_group_snapshot import _path as group_path
+from netconsole.services.ac.ap_group_snapshot import _path as group_path, save_ap_group_attempt
 from threading import Event, local
 
 from netconsole.repositories.ac_repository import AcRepository
+from netconsole.repositories.device_repository import DeviceRepository
 from tests.test_v2e_trackside_optical_first_write import (
     AC_HOST, AC_ID, SITE, _SimulatedCli, _client, _run, _setup, collector,
 )
@@ -111,3 +112,92 @@ def test_older_registered_ac_refresh_cannot_republish_resource_group(tmp_path, m
         assert response.status_code == 200, response.text
         row, = response.json()["items"]
         assert row["ap_group_name"] == expected
+
+
+def test_ac_summary_does_not_show_unpublished_group_as_current_after_restart(tmp_path, monkeypatch):
+    from netconsole.repositories.trackside_switch_publication import TracksideSwitchPublicationRepository
+
+    paths, db, _ = _setup(tmp_path, monkeypatch, count=1)
+    command = _SimulatedCli.send_command
+    project = TracksideSwitchPublicationRepository.project_current
+    publications = TracksideSwitchPublicationRepository(db, stream="ac_resources")
+    group_name = "TRACK-BASE"
+
+    def sends(self, text, **kwargs):
+        reply = command(self, text, **kwargs)
+        return reply.replace(" TRACK ", f" {group_name} ") if self.host == AC_HOST and text == "display wlan ap all" else reply
+
+    monkeypatch.setattr(_SimulatedCli, "send_command", sends)
+    _run(paths, db, "ac-base-before-restart")
+    sidecar = group_path(paths, SITE, AC_ID)
+    before = sidecar.read_bytes()
+    assert b"TRACK-BASE" in before
+    old_revision = publications.latest_published_revision(SITE, AC_ID)
+    assert old_revision is not None
+    group_name = "TRACK-NEW"
+
+    class InterruptedBeforeDerivedPublication(BaseException):
+        pass
+
+    def interrupt(self, attempt, *args, **kwargs):
+        if self._table == "trackside_ac_resource_publications":
+            raise InterruptedBeforeDerivedPublication()
+        return project(self, attempt, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TracksideSwitchPublicationRepository, "project_current", interrupt)
+        with pytest.raises(InterruptedBeforeDerivedPublication):
+            _run(paths, db, "ac-committed-before-restart")
+    with closing(db.connect_readonly()) as conn:
+        status = conn.execute(
+            "SELECT state FROM trackside_ac_resource_publications WHERE task_id=?",
+            ("e16-ac-committed-before-restart",),
+        ).fetchone()
+    assert status[0] == "published"
+    row, = AcRepository(db).list_fit_ap_resources_with_metadata(AC_ID)
+    assert row["group_name"] == "TRACK-NEW"
+    assert sidecar.read_bytes() == before
+
+    with _client(paths, tmp_path) as client:
+        trackside = client.get("/api/rail-transit/infrastructure/ap-resources", params={
+            "site_id": SITE, "ap_group": "TRACK-NEW",
+        })
+        assert trackside.status_code == 200, trackside.text
+        [row] = trackside.json()["items"]
+        assert row["ap_group_name"] == "TRACK-NEW"
+        independent = client.get("/api/ac-management/summary", params={"site_id": SITE})
+        assert independent.status_code == 200, independent.text
+        groups = next(ac["ap_groups"] for ac in independent.json()["acs"] if ac["id"] == AC_ID)
+        assert groups["status"] == "UNAVAILABLE" and "待恢复" in groups["message"]
+        assert groups["groups"] == []
+        filtered = client.get("/api/ac-management/aps", params={
+            "site_id": SITE, "ac_id": AC_ID, "ap_group": "TRACK-BASE",
+        })
+        assert filtered.status_code == 200 and filtered.json()["items"] == []
+
+        ac = DeviceRepository(db).get_by_uuid(AC_ID)
+        assert ac is not None
+        refresh = h3c.collect_h3c_fit_ap_resources(ac, SITE, repository=AcRepository(db), paths=paths)
+        assert refresh.success
+        restored = sidecar.read_bytes()
+        assert b"TRACK-NEW" in restored and b"TRACK-BASE" not in restored
+        assert publications.latest_published_revision(SITE, AC_ID) != old_revision
+        save_ap_group_attempt(
+            paths, SITE, AC_ID, "2099-01-01T00:00:00Z", "SUCCESS", "old independent refresh",
+            None, inventory_output="unexpected-old", resource_revision=old_revision,
+        )
+        assert sidecar.read_bytes() == restored
+        independent = client.get("/api/ac-management/summary", params={"site_id": SITE})
+        assert independent.status_code == 200, independent.text
+        groups = next(ac["ap_groups"] for ac in independent.json()["acs"] if ac["id"] == AC_ID)
+        assert [group["name"] for group in groups["groups"]] == ["TRACK-NEW"]
+
+        revision = publications.latest_published_revision(SITE, AC_ID)
+        assert revision is not None
+        save_ap_group_attempt(
+            paths, SITE, AC_ID, "2099-01-01T00:00:00Z", "EMPTY", "confirmed empty",
+            "Total number of AP groups: 0", resource_revision=revision,
+        )
+        independent = client.get("/api/ac-management/summary", params={"site_id": SITE})
+        groups = next(ac["ap_groups"] for ac in independent.json()["acs"] if ac["id"] == AC_ID)
+        assert groups["status"] == "EMPTY" and groups["groups"] == []
