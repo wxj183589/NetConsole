@@ -3513,8 +3513,19 @@ def test_saved_threshold_invalidates_trackside_snapshot_without_rewriting_histor
     assert ac.list_fit_ap_optical_history(ap_name="AP-OPTICAL-FIXTURE") == history_before
 
 
-@pytest.mark.parametrize("ap_has_dom", [True, False])
-def test_trackside_rows_http_keeps_each_dom_time_separate_from_updates(tmp_path, ap_has_dom):
+@pytest.mark.parametrize(
+    ("ap_delta_microseconds", "expected_calculation"),
+    [
+        (None, "REMOTE_DOM_UNAVAILABLE"),
+        (120_000_000, "CALCULATED"),
+        (1_799_999_999, "CALCULATED"),
+        (1_800_000_000, "CALCULATED"),
+        (1_800_000_001, "STALE_SAMPLE"),
+    ],
+)
+def test_trackside_rows_http_keeps_each_dom_time_separate_from_updates(
+    tmp_path, ap_delta_microseconds, expected_calculation,
+):
     from datetime import datetime, timedelta, timezone
 
     from fastapi import FastAPI
@@ -3529,7 +3540,10 @@ def test_trackside_rows_http_keeps_each_dom_time_separate_from_updates(tmp_path,
     switch_uuid = str(switch.device_uuid)
     stamp = datetime.now(timezone.utc).replace(microsecond=0)
     switch_time = (stamp - timedelta(minutes=10)).isoformat()
-    ap_time = (stamp - timedelta(minutes=12)).isoformat()
+    ap_has_dom = ap_delta_microseconds is not None
+    ap_time = (
+        stamp - timedelta(minutes=10, microseconds=ap_delta_microseconds or 0)
+    ).isoformat()
     write_time = stamp.isoformat()
     switch_run = "fixture-switch-run"
     facts = DeviceFactRepository(database)
@@ -3571,6 +3585,15 @@ def test_trackside_rows_http_keeps_each_dom_time_separate_from_updates(tmp_path,
     assert row["switch_optical"]["rx_power"] == "-10.11"
     assert row["ap_optical"]["collected_at"] == (ap_time if ap_has_dom else "")
     assert row["ap_optical"]["rx_power"] == ("-12.21" if ap_has_dom else "")
+    assert row["calculation_status"] == expected_calculation
+    if ap_has_dom:
+        assert row["sample_time_delta_seconds"] == ap_delta_microseconds // 1_000_000
+    if expected_calculation == "CALCULATED":
+        assert row["forward_loss_db"] == pytest.approx(9.96)
+        assert row["reverse_loss_db"] == pytest.approx(5.56)
+    else:
+        assert row["forward_loss_db"] is None
+        assert row["reverse_loss_db"] is None
 
 
 def test_switch_last_known_evidence_cannot_borrow_time_from_current_row() -> None:

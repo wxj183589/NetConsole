@@ -3734,9 +3734,10 @@ def _build_bidirectional_attenuation(
             calculation_reason="两端采集时间不完整",
         )
         return result
-    delta = int(abs((local_time - remote_time).total_seconds()))
-    result["sample_time_delta_seconds"] = delta
-    if delta > int(TRACKSIDE_ATTENUATION_SAMPLE_WINDOW.total_seconds()):
+    delta = abs(local_time - remote_time)
+    # Keep the integer display field, but use the exact duration for this guard.
+    result["sample_time_delta_seconds"] = int(delta.total_seconds())
+    if delta > TRACKSIDE_ATTENUATION_SAMPLE_WINDOW:
         result.update(
             calculation_status="STALE_SAMPLE",
             calculation_reason="两端采集时间超出 30 分钟允许窗口",
