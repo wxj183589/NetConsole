@@ -47,7 +47,7 @@ NODES = (
 )
 
 
-def seed(paths, *, separate_dom_time=False, first_sample_time=None, include_first_dom=True):
+def seed(paths, *, separate_dom_time=False, first_sample_time=None, include_first_dom=True, skip_lldp_stations=()):
     db = Database(paths.site_db_path(SITE))
     db.initialize()
     site = SiteManager(paths)
@@ -124,8 +124,9 @@ def seed(paths, *, separate_dom_time=False, first_sample_time=None, include_firs
             "interface_name": iface, "description": "Trackside AP", "link_status": "UP",
             "port_status": "access", "pvid": str(920 + i),
         }])
-        facts.replace_lldp_neighbors(
-            key, [{"local_interface": iface, "neighbor_mac": mac}], preserve_existing=False)
+        if stable not in skip_lldp_stations:
+            facts.replace_lldp_neighbors(
+                key, [{"local_interface": iface, "neighbor_mac": mac}], preserve_existing=False)
         facts.replace_optical_modules(key, [{
             "interface_name": iface, "rx_power": "-9.00", "tx_power": "-1.00", "updated_at": stamp,
         }])
@@ -466,6 +467,50 @@ def test_trackside_ap_sample_freshness_uses_dom_time_not_business_update(tmp_pat
         source[abnormal[0].index("AP名称")] for source in abnormal[1:] if source[0] is not None
     }
     assert (row["ap_name"] in abnormal_aps) is (sample_age == "fresh")
+
+
+def test_infrastructure_switch_ap_context_returns_only_confirmed_aps_for_device_uuid(tmp_path):
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    keys = seed(paths, skip_lldp_stations=("f21-yard",))
+    db = Database(paths.site_db_path(SITE))
+    AcRepository(db).replace_trackside_ap_plan_rows(TRACKSIDE_AP_PLAN_MODE, [])
+    app = create_app(
+        RuntimeMode.TEST, paths=paths, agent_service=_NoopAsyncService(),
+        traffic_service=_NoopAsyncService(), frontend_dist=tmp_path / "absent",
+    )
+    for feature in ("module.trackside_ap", "module.rail_infrastructure"):
+        _enable_feature(app, feature)
+    with TestClient(app) as client:
+        source = _response(client.get(BUSINESS + "/rows", params={"expected_site": SITE}))
+        assert source["planned_ap_total"] == 0
+        uncollected = next(row for row in source["items"] if row["switch_device_uuid"] == keys["f21-yard"])
+        assert uncollected["lldp_match_status"] != "MATCHED"
+        expected_by_switch = {}
+        for station, ap_uuid in (("f21-main", "F21-AP-1"), ("f21-depot", "F21-AP-2")):
+            switch_uuid = keys[station]
+            observed = next(row for row in source["items"] if row["switch_device_uuid"] == switch_uuid)
+            assert observed["lldp_match_status"] == "MATCHED"
+            assert observed["lldp_history_status"] == "current_consistent"
+            assert observed["ap_identity_entity_id"] and observed["ap_uuid"] == ap_uuid
+            expected_by_switch[switch_uuid] = (ap_uuid, observed["row_id"])
+        for endpoint in (
+            "/api/rail-transit/infrastructure/switch-aps",
+            "/api/rail-transit/base-data/infrastructure/switch-aps",
+        ):
+            for switch_uuid, expected in expected_by_switch.items():
+                page = _response(client.get(endpoint, params={"device_uuid": switch_uuid, "site_id": SITE}))
+                assert page["total"] == 1
+                assert [(row["ap_uuid"], row["row_id"]) for row in page["items"]] == [expected]
+                item = page["items"][0]
+                if "/base-data/" in endpoint:
+                    assert set(item) == {"row_id", "ap_uuid", "ap_name", "interface_name", "link_status"}
+                else:
+                    assert item["identity_match_status"] == "matched"
+                    assert "section_ids" in item and "partial_data" in page
+                second_page = _response(client.get(endpoint, params={"device_uuid": switch_uuid, "site_id": SITE, "page": 2}))
+                assert second_page["total"] == 1 and second_page["items"] == []
+            unconfirmed = _response(client.get(endpoint, params={"device_uuid": keys["f21-yard"], "site_id": SITE}))
+            assert unconfirmed["total"] == 0 and unconfirmed["items"] == []
 
 
 @pytest.mark.parametrize(("neighbors", "older_second"), [

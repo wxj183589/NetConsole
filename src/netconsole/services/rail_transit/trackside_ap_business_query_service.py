@@ -258,7 +258,8 @@ class TracksideApBusinessQueryService:
         if confirmed_switch_uuid:
             rows = [
                 row for row in rows
-                if row.get("switch_device_uuid") == confirmed_switch_uuid
+                # Business rows keep device_uuid; switch_device_uuid is the DTO field.
+                if row.get("device_uuid") == confirmed_switch_uuid
                 and row.get("lldp_match_status") == "MATCHED"
                 and row.get("ap_match_source") in {"LLDP_MAC", "LLDP_SWITCH_INTERFACE"}
                 and row.get("lldp_history_status") == "current_consistent"
