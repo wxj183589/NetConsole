@@ -8,7 +8,8 @@ from __future__ import annotations
 import ctypes
 import os
 import re
-from contextlib import ExitStack, contextmanager
+import sqlite3
+from contextlib import ExitStack, closing, contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +21,7 @@ from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
 
 _RUN_ID = re.compile(r"(?!CON$|PRN$|AUX$|NUL$|COM[0-9]$|LPT[0-9]$)[A-Za-z0-9][A-Za-z0-9_-]{0,95}", re.I)
 _STREAM = re.compile(r"[0-9a-f]{64}")
-_LEAF = re.compile(r"(?:[1-9][0-9]{0,18}\.(?:raw|json)|source\.json|generation\.seal)")
+_LEAF = re.compile(r"(?:[1-9][0-9]{0,18}\.(?:raw|json)|source\.json|generation\.seal|receipts\.sqlite3)")
 _DRIVE = re.compile(r"[A-Za-z]:")
 _FILE_LIST_DIRECTORY = 0x0001
 _FILE_READ_ATTRIBUTES = 0x0080
@@ -120,17 +121,19 @@ class _Win32:
 
     def open_checked(
         self, path: Path, stack: ExitStack, *, directory: bool, read_control: bool = False,
-        raw_writer: bool = False,
+        raw_writer: bool = False, pinned_index: bool = False,
     ) -> tuple[int, _FileId]:
-        if directory and raw_writer:
-            raise ValueError("a capture writer requires an existing regular file")
+        if directory and (raw_writer or pinned_index) or raw_writer and pinned_index:
+            raise ValueError("a capture writer or index pin requires an existing regular file")
         access = 0xC0000000 if raw_writer else _FILE_READ_ATTRIBUTES | (_FILE_LIST_DIRECTORY if directory else 0)
+        if pinned_index:
+            access |= 0x0001  # FILE_READ_DATA participates in the no-delete share.
         if read_control:
             access |= 0x20000  # READ_CONTROL: inspect owner and DACL on the same handle.
         # FILE_READ_ATTRIBUTES alone does not participate in Windows rename
         # share checking. Pin directories using the native listing access.
         handle = self.create(
-            str(path), access, _SHARE_READ_WRITE if directory else 1, None, _OPEN_EXISTING,
+            str(path), access, _SHARE_READ_WRITE if directory or pinned_index else 1, None, _OPEN_EXISTING,
             _OPEN_REPARSE_POINT | (_BACKUP_SEMANTICS if directory else 0), None,
         )
         if handle == ctypes.c_void_p(-1).value:
@@ -171,7 +174,9 @@ def probe_private_windows_capture(root: Path, scope: str, *, leaf: str | None = 
 
 
 @contextmanager
-def _probe_windows_capture(root: Path, scope: str, leaf: str | None, *, private: bool) -> Iterator[WindowsCaptureProbe]:
+def _probe_windows_capture(
+    root: Path, scope: str, leaf: str | None, *, private: bool, pinned_index: bool = False,
+) -> Iterator[WindowsCaptureProbe]:
     active, stream = _test_paths(root, scope, leaf)
     api = _Win32()
     acl = _PrivateCaptureAcl() if private else None
@@ -195,7 +200,9 @@ def _probe_windows_capture(root: Path, scope: str, leaf: str | None, *, private:
             raise ValueError("capture stream was not pinned")
         leaf_id = None
         if leaf is not None:
-            handle, current = api.open_checked(stream / leaf, stack, directory=False, read_control=private)
+            handle, current = api.open_checked(
+                stream / leaf, stack, directory=False, read_control=private, pinned_index=pinned_index,
+            )
             if acl is not None:
                 acl.check(handle, protected=False)
             if int(current.volume) != volume:
@@ -227,3 +234,28 @@ def open_private_windows_test_raw(root: Path, scope: str) -> Iterator[BinaryIO]:
             raise
         with handle:
             yield handle
+
+
+
+@contextmanager
+def open_private_windows_test_receipt_index(root: Path, scope: str) -> Iterator[sqlite3.Connection]:
+    """Use a dedicated, pre-existing WAL index while pinning its actual TEST file identity."""
+    leaf = "receipts.sqlite3"
+    _, stream = _test_paths(root, scope, leaf)
+    path = stream / leaf
+    with _probe_windows_capture(root, scope, leaf, private=True, pinned_index=True) as expected, ExitStack() as owned:
+        api = _Win32()
+        native, identity = api.open_checked(
+            path, owned, directory=False, read_control=True, pinned_index=True,
+        )
+        if expected.volume != identity.volume or expected.leaf_id != bytes(identity.file_id):
+            raise ValueError("opened receipt index does not match the pinned TEST file")
+        _PrivateCaptureAcl().check(native, protected=False)
+        # Do not offer crash recovery of an unvalidated WAL/SHM pair on this entry point.
+        if any(os.path.lexists(path.with_name(leaf + suffix)) for suffix in ("-wal", "-shm", "-journal")):
+            raise ValueError("receipt index has pre-existing unverified sidecars")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=1.0, check_same_thread=False)) as db:
+            if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                raise ValueError("pre-existing WAL receipt index required")
+            db.execute("PRAGMA synchronous=FULL")
+            yield db

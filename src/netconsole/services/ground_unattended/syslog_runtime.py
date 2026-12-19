@@ -1499,6 +1499,8 @@ class SyslogUdpReceiver:
         capture = self._v2_capture
         ingress_spool_limit_bytes = ingress_spool_budget(ingress_spool_budget_kib) if capture is None else 0
         if capture is not None:
+            if capture.windows_test and (tcp_enabled or listen_port != 0):
+                raise PermissionError("Windows TEST capture only uses an ephemeral UDP loopback port")
             bound = capture.bind(self.site_id, run_id, active_dir, listen_host)
             if not self._v2_collect_only:
                 db_path = self.repository.db_path
@@ -1693,6 +1695,8 @@ class SyslogUdpReceiver:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                 sock.bind((listen_host, port))
                 if not tcp_enabled:
+                    if bound is not None and bound.capability.windows_test:
+                        bound.arm_windows(sock.getsockname())
                     break
                 try:
                     self._tcp_server = TcpServer(sock.getsockname(), _GroundTcpHandler)

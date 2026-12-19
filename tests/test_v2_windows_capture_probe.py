@@ -159,6 +159,7 @@ def test_private_windows_capture_checks_same_handle_owner_dacl(tmp_path, monkeyp
         assert reopened.read().endswith(b"-appended")
 
     _assert_native_writer_receipt_composition(root)
+    _assert_native_product_receiver(root, active)
 
     set_fixture_acl(leaf, wide=True)
     with pytest.raises(ValueError, match="unrelated identity"):
@@ -221,3 +222,75 @@ def _assert_native_writer_receipt_composition(root):
             else:
                 segment.seal(1)
     assert raw_path.read_bytes() == payload
+
+
+
+def _assert_native_product_receiver(root, active):
+    import socket
+    import time
+    from contextlib import closing
+
+    from netconsole.core.database import Database
+    from netconsole.core.v2_collection_engine import CollectionMode
+    from netconsole.services.ground_unattended.syslog_runtime import SyslogUdpReceiver
+    from netconsole.services.ground_unattended.syslog_v2 import SyslogV2Capture, _WindowsTestSyslogSink
+    from netconsole.storage.v2_syslog_test_segment import TestSyslogReceiptSegment
+
+    site = "00000000-0000-4000-8000-000000000007"
+    suite_payload = b"<31>actual receiver on private Windows loopback"
+    args = dict(
+        run_id="syslog_win_test", run_date="2026-12-20", active_dir=active, listen_host="127.0.0.1",
+        listen_port=0, queue_capacity=100, flush_records=1, flush_interval_seconds=0.1,
+        event_batch_size=1, event_batch_interval_seconds=0.1, tcp_enabled=False,
+    )
+    for expected in (True, False):
+        slot = ("e" if expected else "f") * 64
+        stream_dir = root / slot
+        stream_dir.mkdir()
+        raw_path = stream_dir / "1.raw"
+        raw_path.touch(exist_ok=False)
+        with closing(Database(stream_dir / "receipts.sqlite3").connect()) as index:
+            assert index.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        with (
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender,
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other,
+        ):
+            sender.bind(("127.0.0.1", 0))
+            other.bind(("127.0.0.1", 0))
+            with _WindowsTestSyslogSink(root, slot, "site", site, args["run_id"], sender) as sink:
+                receiver = SyslogUdpReceiver(
+                    repository=object(), site_id="site",
+                    v2_capture=SyslogV2Capture("site", site, sink, CollectionMode.COLLECT_ONLY),
+                )
+                with pytest.raises(PermissionError, match="ephemeral UDP"):
+                    receiver.start(**(args | {"tcp_enabled": True}))
+                with pytest.raises(PermissionError, match="ephemeral UDP"):
+                    receiver.start(**(args | {"listen_port": 5514}))
+                registration = receiver.start(**args)
+                assert registration is not None
+                assert receiver.start(**args) == registration
+                (sender if expected else other).sendto(suite_payload, registration.address)
+                try:
+                    deadline = time.monotonic() + 3
+                    while not (receiver._v2_persisted or receiver._v2_capture_failed) and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                finally:
+                    outcome = receiver.stop(timeout_seconds=2)
+                assert outcome["success"] and outcome["udp_port_released"] and outcome["received_count"] == 1
+                if expected:
+                    assert outcome["data_complete"] and outcome["v2_raw_persisted"] == 1
+                    sink.seal_after_stop(outcome, 1)
+                else:
+                    assert not outcome["data_complete"] and outcome["v2_raw_persisted"] == 0
+                    with pytest.raises(ValueError, match="drain is not confirmed"):
+                        sink.seal_after_stop(outcome, 1)
+            if expected:
+                stream = registration.stream_for_peer(sender.getsockname())
+                with (
+                    probe.open_private_windows_test_raw(root, slot) as raw,
+                    probe.open_private_windows_test_receipt_index(root, slot) as index,
+                ):
+                    (readback,) = TestSyslogReceiptSegment(raw, index, stream).replay_sealed()
+                    assert readback.received.capture.payload == suite_payload
+            else:
+                assert raw_path.read_bytes() == b""
