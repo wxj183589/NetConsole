@@ -261,3 +261,35 @@ def test_ref_only_checkpoint_closes_the_owned_connection(tmp_path: Path, monkeyp
     finally:
         for connection in opened:
             connection.close()
+
+
+@pytest.mark.parametrize("immutable", [False, True])
+def test_ref_only_closes_connection_if_setup_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, immutable: bool):
+    db = tmp_path / "open-fixture.db"
+    original_connect = sqlite3.connect
+    original_connect(db).close()
+    opened = []
+    interrupted = sqlite3.OperationalError("fixture could not set busy timeout")
+
+    class SetupFailureConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=(), /):
+            if sql == "PRAGMA busy_timeout=60000":
+                raise interrupted
+            return super().execute(sql, parameters)
+
+    def tracked_connect(target, **kwargs):
+        connection = original_connect(target, factory=SetupFailureConnection, **kwargs)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(ref_only.sqlite3, "connect", tracked_connect)
+    try:
+        with pytest.raises(sqlite3.OperationalError) as raised:
+            ref_only._open(db, immutable=immutable)
+        assert raised.value is interrupted
+        assert len(opened) == 1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            opened[0].execute("SELECT 1")
+    finally:
+        for connection in opened:
+            connection.close()

@@ -77,9 +77,13 @@ def _open(path: Path, *, immutable: bool) -> sqlite3.Connection:
         connection = sqlite3.connect(uri, uri=True, timeout=30.0)
     else:
         connection = sqlite3.connect(path, timeout=60.0)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys=ON")
-    connection.execute("PRAGMA busy_timeout=60000")
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=60000")
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
