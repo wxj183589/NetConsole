@@ -288,7 +288,26 @@ def test_roundtrip_lightweight_reexport_keeps_authority_and_blocks_ambiguous_edi
         split_failure = _receive(sender, no_op, token=split_id["engineering_merge"]["preview_token"], expected="FAILED")
         assert "同一稳定设备 UUID 在两端的本地编号不同" in split_failure["error_message"]
         assert _business_fingerprint(hosts[0]) == diverged_fingerprint
+
+        # The incoming number can also be occupied by an unrelated local device
+        # while the same stable UUID still exists under the alternate number.
+        local_only_uuid = local["device_uuid"]
+        local_only_id = _asset(stable_a, local_only_uuid)["local_id"]
         with closing(Database(db_path).connect()) as db, db:
+            db.execute("UPDATE devices SET id=? WHERE device_uuid=?", (original_local_id, local_only_uuid))
+        occupied_fingerprint = _business_fingerprint(hosts[0])
+        occupied = _inspect(sender, no_op)
+        assert not occupied["can_import"] and occupied["conflict_count"] == 1
+        assert occupied["engineering_merge"]["device_conflict_counts"] == {"DEVICE_LOCAL_ID_COLLISION": 1}
+        locator = f"包内编号 {original_local_id} 的稳定 UUID 在接收端已有编号 {alternate_local_id}"
+        assert locator in occupied["engineering_conflict_reason"]
+        occupied_failure = _receive(sender, no_op, token=occupied["engineering_merge"]["preview_token"], expected="FAILED")
+        assert locator in occupied_failure["error_message"]
+        assert _business_fingerprint(hosts[0]) == occupied_fingerprint
+        assert _asset(_inventory(hosts[0]), shared_uuid)["local_id"] == alternate_local_id
+        assert _asset(_inventory(hosts[0]), local_only_uuid)["local_id"] == original_local_id
+        with closing(Database(db_path).connect()) as db, db:
+            db.execute("UPDATE devices SET id=? WHERE device_uuid=?", (local_only_id, local_only_uuid))
             db.execute("UPDATE devices SET id=? WHERE device_uuid=?", (original_local_id, shared_uuid))
         assert _inventory(hosts[0]) == stable_a
 
@@ -307,6 +326,7 @@ def test_roundtrip_lightweight_reexport_keeps_authority_and_blocks_ambiguous_edi
         assert not collision_preview["can_import"]
         assert collision_preview["engineering_merge"]["device_conflict_counts"] == {"DEVICE_LOCAL_ID_COLLISION": 1}
         assert "不同设备 UUID" in collision_preview["engineering_conflict_reason"]
+        assert "接收端已有编号" not in collision_preview["engineering_conflict_reason"]
         failure = _receive(sender, collision, token=collision_preview["engineering_merge"]["preview_token"], expected="FAILED")
         assert "不同设备 UUID" in failure["error_message"]
         assert _inventory(hosts[0]) == stable_a and _business_fingerprint(hosts[0]) == sender_hash

@@ -239,7 +239,14 @@ def merge_engineering(
                         different = str(local["device_uuid"]).casefold() != str(row["device_uuid"]).casefold()
                         if different:
                             code = "DEVICE_LOCAL_ID_COLLISION"
-                            conflicts.append(f"设备本地编号 {key[0]} 对应不同设备 UUID，已阻止覆盖或自动换号")
+                            reason = f"设备本地编号 {key[0]} 对应不同设备 UUID，已阻止覆盖或自动换号"
+                            matches = conn.execute(
+                                "SELECT id FROM main.devices WHERE device_uuid=? COLLATE BINARY LIMIT 2",
+                                (row["device_uuid"],),
+                            ).fetchall()
+                            if len(matches) == 1 and matches[0]["id"] != key[0]:
+                                reason += f"；包内编号 {key[0]} 的稳定 UUID 在接收端已有编号 {matches[0]['id']}"
+                            conflicts.append(reason)
                         else:
                             code = "DEVICE_STABLE_UUID_CONTENT_CONFLICT"
                             conflicts.append(f"设备本地编号 {key[0]} 的稳定 UUID 相同，但资料内容不同，已阻止覆盖")
