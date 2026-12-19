@@ -233,6 +233,7 @@ class TracksideOpticalSessionResult:
     fit_ap_resource_failed_count: int = 0
     switch_publications: list[dict[str, object]] = field(default_factory=list)
     fit_ap_publications: list[dict[str, object]] = field(default_factory=list)
+    ac_resource_publications: list[dict[str, object]] = field(default_factory=list)
 
 
 ProgressCallback = Callable[..., None]
@@ -731,6 +732,13 @@ def collect_trackside_optical(
     )
     fit_receipts: list[dict[str, object]] = []
     fit_finished: set[str] = set()
+    ac_publications = TracksideSwitchPublicationRepository(repository.database, stream="ac_resources")
+    ac_attempts = ac_publications.admit(
+        site_name, [str(device.device_uuid or "") for device in ac_devices],
+        task_id or session_id, session_id,
+    )
+    ac_receipts: list[dict[str, object]] = []
+    ac_finished: set[str] = set()
     platform_concurrency_limit = min(
         fit_ap_optical_platform_concurrency_limit(),
         max(1, int(runtime_concurrency_limit or fit_ap_optical_platform_concurrency_limit())),
@@ -959,6 +967,24 @@ def collect_trackside_optical(
                     progress_tracker.mark_switch_completed(result)
         return branch_results
 
+    def persist_ac_resources(ac_uuid, publish) -> bool:
+        attempt = ac_attempts[ac_uuid]
+        cancelled = cancel_event.is_set() or (should_cancel is not None and should_cancel())
+        if cancelled:
+            cancel_event.set()
+        with persistence_lock:
+            done = ac_publications.finish(
+                attempt, state="cancelled" if cancelled else "published",
+                publish=None if cancelled else publish,
+                scope_is_current=scope_is_current,
+            )
+        ac_finished.add(ac_uuid)
+        ac_receipts.append(done.receipt())
+        return done.state == "published"
+
+    def project_ac_groups(ac_uuid, project) -> bool:
+        return ac_publications.project_current(ac_attempts[ac_uuid], scope_is_current, project)
+
     def collect_fit_ap_branch() -> tuple[list[object], int, list[TracksideSkippedTarget], list[dict[str, object]]]:
         if repeated_switch_task:
             return [], 0, [], []
@@ -981,7 +1007,10 @@ def collect_trackside_optical(
             connection_semaphore=connection_semaphore,
             result_callback=persist_fit_ap_result,
             controllers=[device for device in ac_devices
-                         if fit_attempts[str(device.device_uuid or "")].session_id == session_id],
+                         if fit_attempts[str(device.device_uuid or "")].session_id == session_id
+                         and ac_attempts[str(device.device_uuid or "")].session_id == session_id],
+            resource_publish_callback=persist_ac_resources,
+            resource_group_callback=project_ac_groups,
         )
 
     stage("trackside_ap.switch.collect")
@@ -1015,6 +1044,14 @@ def collect_trackside_optical(
                     scope_is_current=scope_is_current,
                 )
             fit_receipts.append(attempt.receipt())
+    for device_uuid, attempt in ac_attempts.items():
+        if device_uuid not in ac_finished:
+            if attempt.session_id == session_id:
+                attempt = ac_publications.finish(
+                    attempt, state="cancelled" if cancel_event.is_set() else "failed",
+                    scope_is_current=scope_is_current,
+                )
+            ac_receipts.append(attempt.receipt())
     persistence_errors = [*switch_persistence_errors, *fit_ap_persistence_errors]
     fit_ap_effective_concurrency = max(
         (int(getattr(result, "effective_concurrency", 0) or 0) for result in fit_ap_results),
@@ -1113,7 +1150,7 @@ def collect_trackside_optical(
     if not cancel_event.is_set() and (
         persistence_errors or any(
             observation["state"] in {"superseded", "site_changed"}
-            for observation in [*switch_receipts, *fit_receipts]
+            for observation in [*switch_receipts, *fit_receipts, *ac_receipts]
         )
     ):
         # Do not let another subtask's success auto-synchronize stale rows.
@@ -1201,6 +1238,7 @@ def collect_trackside_optical(
         "switch_scope_reason": switch_scope_reason,
         "switch_publications": switch_receipts,
         "fit_ap_publications": fit_receipts,
+        "ac_resource_publications": ac_receipts,
         "persistence_errors": persistence_errors,
         "failure_reason_counts": failure_reason_counts,
         "failures": failures,
@@ -1267,6 +1305,7 @@ def collect_trackside_optical(
         fit_ap_resource_failed_count=len(fit_ap_resource_failures),
         switch_publications=switch_receipts,
         fit_ap_publications=fit_receipts,
+        ac_resource_publications=ac_receipts,
     )
 
 
@@ -1580,6 +1619,8 @@ def _collect_fit_ap_optical_subtasks(
     connection_semaphore: Semaphore | None = None,
     result_callback: Callable[[object], object | None] | None = None,
     controllers: list[Device] | None = None,
+    resource_publish_callback: Callable[[str, Callable], bool] | None = None,
+    resource_group_callback: Callable[[str, Callable], bool] | None = None,
 ):
     safe_platform_limit = max(
         1,
@@ -1618,6 +1659,12 @@ def _collect_fit_ap_optical_subtasks(
         if not acquire_trackside_connection(connection_semaphore, cancel_event.is_set):
             break
         try:
+            controller_uuid = str(ac_device.device_uuid or "")
+            managed_resource = {}
+            if resource_publish_callback is not None:
+                managed_resource["publish_resources"] = lambda write: resource_publish_callback(controller_uuid, write)
+            if resource_group_callback is not None:
+                managed_resource["project_groups"] = lambda project: resource_group_callback(controller_uuid, project)
             resource_result = collect_h3c_ac_resources(
                 ac_device,
                 site_name,
@@ -1626,6 +1673,7 @@ def _collect_fit_ap_optical_subtasks(
                 progress=lambda message: emit_ac_progress(message),
                 should_cancel=cancel_event.is_set,
                 refresh_ac_overview=False,
+                **managed_resource,
             )
         finally:
             if connection_semaphore is not None:

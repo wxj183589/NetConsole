@@ -181,6 +181,7 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
         "persistence_errors": persistence_errors,
         "switch_publications": list(getattr(result, "switch_publications", []) or []),
         "fit_ap_publications": list(getattr(result, "fit_ap_publications", []) or []),
+        "ac_resource_publications": list(getattr(result, "ac_resource_publications", []) or []),
         "warnings": warnings,
         "port_errors": port_errors,
         "concurrency": result.concurrency,

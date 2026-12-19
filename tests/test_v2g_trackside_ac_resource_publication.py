@@ -1,0 +1,113 @@
+"""Use the registered Trackside Worker and real AC parsing with synthetic CLI."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from functools import wraps
+from pathlib import Path
+
+import pytest
+
+from netconsole.services import h3c_ac_collect_service as h3c
+from netconsole.services.ac.ap_group_snapshot import _path as group_path
+from threading import Event, local
+
+from netconsole.repositories.ac_repository import AcRepository
+from tests.test_v2e_trackside_optical_first_write import (
+    AC_HOST, AC_ID, SITE, _SimulatedCli, _client, _run, _setup, collector,
+)
+
+
+@pytest.mark.parametrize("newer_outcome", ["published", "transaction_failed", "invalid_inventory"])
+def test_older_registered_ac_refresh_cannot_republish_resource_group(tmp_path, monkeypatch, newer_outcome):
+    paths, db, _ = _setup(tmp_path, monkeypatch, count=1)
+    work = local()
+    entering_old_write, release_old = Event(), Event()
+    old_branch = collector._collect_fit_ap_optical_subtasks
+    previous_raw_writer = h3c._write_raw_files
+    old_command = _SimulatedCli.send_command
+    old_ac = collector.collect_h3c_ac_resources
+    raw = {}
+
+    @wraps(old_branch)
+    def branch(*args, **kwargs):
+        work.task = kwargs.get("task_id")
+        try:
+            return old_branch(*args, **kwargs)
+        finally:
+            work.task = None
+
+    @wraps(previous_raw_writer)
+    def write_raw(log_file, commands_file, device, *args, **kwargs):
+        value = previous_raw_writer(log_file, commands_file, device, *args, **kwargs)
+        if (
+            str(device.device_uuid) == AC_ID and getattr(work, "task", None) == "e16-ac-old"
+            and log_file.parent.parent.name == "ac" and not entering_old_write.is_set()
+        ):
+            entering_old_write.set()
+            assert release_old.wait(25), "new task did not finish"
+        return value
+
+    @wraps(old_ac)
+    def collect(*args, **kwargs):
+        result = old_ac(*args, **kwargs)
+        raw[work.task] = Path(result.raw_log_path)
+        return result
+
+    def command(self, text, **kwargs):
+        reply = old_command(self, text, **kwargs)
+        if self.host == AC_HOST and text == "display wlan ap all":
+            job = getattr(work, "task", None)
+            if job == "e16-ac-new" and newer_outcome == "invalid_inventory":
+                return "Unparseable AP inventory response"
+            name = {"e16-ac-old": "TRACK-OLD", "e16-ac-new": "TRACK-NEW"}.get(job, "TRACK-BASE")
+            return reply.replace(" TRACK ", f" {name} ")
+        return reply
+
+    monkeypatch.setattr(collector, "_collect_fit_ap_optical_subtasks", branch)
+    monkeypatch.setattr(h3c, "_write_raw_files", write_raw)
+    monkeypatch.setattr(collector, "collect_h3c_ac_resources", collect)
+    monkeypatch.setattr(_SimulatedCli, "send_command", command)
+    expected = "TRACK-NEW" if newer_outcome == "published" else "TRACK-BASE"
+    _run(paths, db, "ac-baseline")
+    original_group = group_path(paths, SITE, AC_ID).read_bytes()
+    if newer_outcome == "transaction_failed":
+        with closing(db.connect()) as conn, conn:
+            conn.execute("""
+                CREATE TRIGGER fail_new_ac_resource_publication BEFORE UPDATE ON trackside_ac_resource_publications
+                WHEN NEW.task_id='e16-ac-new' AND NEW.state='published'
+                BEGIN SELECT RAISE(ABORT, 'synthetic AC publication failure'); END
+            """)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        older = executor.submit(_run, paths, db, "ac-old")
+        try:
+            assert entering_old_write.wait(12)
+            newer = executor.submit(_run, paths, db, "ac-new")
+            new_result = newer.result(timeout=20)
+            new_receipt, = new_result["ac_resource_publications"]
+            assert new_receipt["state"] == ("published" if newer_outcome == "published" else "failed")
+            new_row, = AcRepository(db).list_fit_ap_resources_with_metadata(AC_ID)
+            assert new_row["group_name"] == expected
+            if newer_outcome != "invalid_inventory":
+                assert "TRACK-NEW" in raw["e16-ac-new"].read_text(encoding="utf-8")
+            else:
+                assert "Unparseable AP inventory response" in raw["e16-ac-new"].read_text(encoding="utf-8")
+        finally:
+            release_old.set()
+        old_result = older.result(timeout=20)
+    old_receipt, = old_result["ac_resource_publications"]
+    assert old_result["status"] == "FAILED" and old_receipt["state"] == "superseded"
+    assert old_receipt["generation"] < new_receipt["generation"]
+    assert "TRACK-OLD" in raw["e16-ac-old"].read_text(encoding="utf-8")
+    after, = AcRepository(db).list_fit_ap_resources_with_metadata(AC_ID)
+    assert after["group_name"] == expected
+    after_group = group_path(paths, SITE, AC_ID).read_bytes()
+    assert b"TRACK-OLD" not in after_group
+    if newer_outcome != "published":
+        assert after_group == original_group
+
+    with _client(paths, tmp_path) as client:
+        response = client.get("/api/rail-transit/infrastructure/ap-resources", params={
+            "site_id": SITE, "ap_group": expected,
+        })
+        assert response.status_code == 200, response.text
+        row, = response.json()["items"]
+        assert row["ap_group_name"] == expected

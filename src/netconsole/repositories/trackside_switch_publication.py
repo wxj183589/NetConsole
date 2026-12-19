@@ -40,6 +40,7 @@ class TracksideSwitchPublicationRepository:
         self._table = {
             "switch": "trackside_switch_publications",
             "fit_ap_optical": "trackside_fit_ap_publications",
+            "ac_resources": "trackside_ac_resource_publications",
         }[stream]
 
     def admit(
@@ -73,7 +74,7 @@ class TracksideSwitchPublicationRepository:
 
     @staticmethod
     def invalidate_site_in_transaction(conn: sqlite3.Connection, site_id: str) -> None:
-        for table in ("trackside_switch_publications", "trackside_fit_ap_publications"):
+        for table in ("trackside_switch_publications", "trackside_fit_ap_publications", "trackside_ac_resource_publications"):
             if conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,),
             ).fetchone():
@@ -126,3 +127,24 @@ class TracksideSwitchPublicationRepository:
                 (attempt.generation,),
             ).fetchone()
         return SwitchPublication(**dict(updated))
+
+    def project_current(
+        self, attempt: SwitchPublication, scope_is_current: Callable[[], bool],
+        projection: Callable[[], None],
+    ) -> bool:
+        """Serialize an independently recoverable sidecar with newer admissions."""
+        with closing(self.database.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                f"SELECT generation, run_uuid, state FROM {self._table} "
+                "WHERE site_id=? AND device_uuid=? ORDER BY generation DESC LIMIT 1",
+                (attempt.site_id, attempt.device_uuid),
+            ).fetchone()
+            if (
+                current is None or current["generation"] != attempt.generation
+                or current["run_uuid"] != attempt.run_uuid or current["state"] != "published"
+                or not scope_is_current()
+            ):
+                return False
+            projection()
+        return True

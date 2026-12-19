@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 import re
 import sys
 import time
@@ -292,6 +294,8 @@ def collect_h3c_ac_resources(
     progress: ProgressCallback | None = None,
     should_cancel: CancelCheck | None = None,
     refresh_ac_overview: bool = True,
+    publish_resources: Callable[[Callable[[sqlite3.Connection], None]], bool] | None = None,
+    project_groups: Callable[[Callable[[], None]], bool] | None = None,
 ) -> AcResourceCollectResult:
     resource_result = collect_h3c_fit_ap_resources(
         ac_device,
@@ -300,6 +304,8 @@ def collect_h3c_ac_resources(
         paths=paths,
         progress=progress,
         should_cancel=should_cancel,
+        publish_resources=publish_resources,
+        project_groups=project_groups,
     )
     if not refresh_ac_overview or not resource_result.success:
         return resource_result
@@ -359,6 +365,8 @@ def collect_h3c_fit_ap_resources(
     progress: ProgressCallback | None = None,
     should_cancel: CancelCheck | None = None,
     target_ap_uuid: str = "",
+    publish_resources: Callable[[Callable[[sqlite3.Connection], None]], bool] | None = None,
+    project_groups: Callable[[Callable[[], None]], bool] | None = None,
 ) -> AcResourceCollectResult:
     progress = progress or (lambda _message: None)
     should_cancel = should_cancel or (lambda: False)
@@ -377,6 +385,8 @@ def collect_h3c_fit_ap_resources(
     result_raw_log_path = str(raw_log_file) if persist_raw_logs else ""
 
     deep_refresh = bool(str(target_ap_uuid or "").strip())
+    if publish_resources is not None and deep_refresh:
+        raise ValueError("Managed AC resource publication requires a full inventory")
     target_resource = (
         repository.get_fit_ap_resource_by_uuid(str(ac_device.device_uuid), str(target_ap_uuid))
         if deep_refresh
@@ -397,6 +407,7 @@ def collect_h3c_fit_ap_resources(
     progress("正在连接AC...")
     command_results: list[CommandResult] = []
     group_attempt_finished = False
+    pending_group_projection: Callable[[], None] | None = None
 
     def record_group_attempt(
         status: str,
@@ -406,18 +417,20 @@ def collect_h3c_fit_ap_resources(
         inventory_output: str | None = None,
         model_output: str | None = None,
     ) -> None:
-        nonlocal group_attempt_finished
+        nonlocal group_attempt_finished, pending_group_projection
         group_attempt_finished = True
-        try:
+
+        def project() -> None:
             save_ap_group_attempt(
-                paths, site_name, str(ac_device.device_uuid),
-                group_attempt_started_at,
-                status,
-                message,
-                output,
-                inventory_output=inventory_output,
-                model_output=model_output,
+                paths, site_name, str(ac_device.device_uuid), group_attempt_started_at,
+                status, message, output, inventory_output=inventory_output, model_output=model_output,
             )
+
+        if publish_resources is not None:
+            pending_group_projection = project
+            return
+        try:
+            project()
         except OSError as exc:
             progress(f"AP Group FAILED：无法保存分组快照（{exc}）")
     if (
@@ -656,6 +669,99 @@ def collect_h3c_fit_ap_resources(
         resource_snapshot_success = bool(
             resource_commands_ok and (resources or resource_snapshot_is_success_empty)
         )
+        if publish_resources is not None:
+            # Supplemental address/radio rows cannot turn an unreadable main
+            # inventory into a replacement. Confirmed empty still has its
+            # existing, separately verified affirmative evidence.
+            accepted_inventory = resource_snapshot_success and (
+                resource_snapshot_is_success_empty
+                or bool(parse_wlan_ap_list(outputs.get("display wlan ap all", "")))
+            )
+            controller_id = str(ac_device.device_uuid)
+            written = False
+            dynamic_updated = False
+            connection_written = 0
+            unauthenticated_written = 0
+            unauth_state = "NOT_COLLECTED"
+            persistence = FitApResourcePersistenceResult()
+            if accepted_inventory:
+                # Device I/O and parsing are finished. Only the existing run's
+                # own artifacts are flushed here, before attempting publication.
+                for artifact in (raw_log_file, commands_file):
+                    with artifact.open("r+b") as raw_file:
+                        os.fsync(raw_file.fileno())
+                unauth = next((result for result in command_results
+                               if result.command == "display wlan ap unauthenticated"), None)
+                unauth_rows = []
+                unauth_summary = {}
+                if unauth is not None and unauth.success:
+                    unauth_rows = parse_wlan_ap_unauthenticated_rows(
+                        unauth.output, collected_at=started_at, ac_id=controller_id, site_key=site_name,
+                    )
+                    unauth_state = classify_wlan_ap_unauthenticated_snapshot(
+                        unauth.output, unauth_rows, command_success=True,
+                    )
+                    unauth_summary = parse_wlan_ap_unauthenticated_summary(unauth.output)
+                metadata = {
+                    "collect_run_uuid": collect_run_uuid, "raw_log_path": relative_raw_log_path,
+                    "collected_at": started_at, "updated_at": _now(),
+                }
+
+                def write(conn: sqlite3.Connection) -> None:
+                    nonlocal persistence, dynamic_updated, connection_written, unauthenticated_written
+                    active = AcRepository(repository.database, transaction=conn)
+                    if dynamic_summary_available:
+                        active.upsert_ac_ap_dynamic_summary(controller_id, _dynamic_summary_payload(summary))
+                        dynamic_updated = True
+                    persistence = active.replace_fit_ap_resources(controller_id, resources)
+                    if connection_records:
+                        connection_written = active.apply_fit_ap_connection_records(controller_id, connection_records)
+                    if unauth_state in {"SUCCESS_WITH_ROWS", "SUCCESS_EMPTY"}:
+                        active.replace_fit_ap_unauthenticated(
+                            controller_id, {**unauth_summary, **metadata, "snapshot_status": unauth_state},
+                            [{**row, **metadata} for row in unauth_rows],
+                        )
+                        unauthenticated_written = len(unauth_rows)
+
+                _raise_if_cancelled(should_cancel)
+                written = publish_resources(write)
+            if written:
+                # These projections consume committed facts, not a delayed
+                # task's raw row list. The sidecar has a separate publication check.
+                try:
+                    if project_groups is not None and pending_group_projection is not None:
+                        project_groups(pending_group_projection)
+                    ApIdentityMapService(repository.database).ensure_index("ac_fit_ap_refresh_succeeded")
+                    AutomaticApOrganizationService(repository.database).sync(
+                        site_id=site_name, reason="ac_fit_ap_identity_refresh",
+                    )
+                except Exception as exc:
+                    app_logger.log_error(
+                        "AC_RESOURCE_PROJECTION_PENDING",
+                        _detail(ac_device, collect_run_uuid, error=type(exc).__name__),
+                    )
+            error = None if written else "AC 资源快照未发布：响应不完整或采集代次已失效"
+            fact_repository.update_collect_run_status(
+                collect_run_uuid, "success" if written else "failed", error_message=error,
+            )
+            return AcResourceCollectResult(
+                written, controller_id, collect_run_uuid, result_raw_log_path,
+                dynamic_updated if written else False, len(resources) if written else 0,
+                None, False, False, None, error, command_results,
+                unauthenticated_updated=written and unauth_state in {"SUCCESS_WITH_ROWS", "SUCCESS_EMPTY"},
+                unauthenticated_rows_updated=unauthenticated_written if written else 0,
+                unauthenticated_status=unauth_state,
+                connection_record_rows_updated=connection_written if written else 0,
+                batch_serial_duplicates=persistence.batch_serial_duplicates,
+                batch_serial_merged=persistence.batch_serial_merged,
+                serial_identity_conflicts=persistence.serial_identity_conflicts,
+                duplicate_ap_entity_created=persistence.duplicate_ap_entity_created,
+                fit_ap_snapshot_status=(
+                    FIT_AP_SNAPSHOT_STATUS_FAILED if not written else
+                    FIT_AP_SNAPSHOT_STATUS_SUCCESS_WITH_ROWS if resources else FIT_AP_SNAPSHOT_STATUS_SUCCESS_EMPTY
+                ),
+                warnings=_optional_wlan_warnings(command_results),
+            )
         resources_persisted = resource_snapshot_success
         resource_snapshot_status = (
             FIT_AP_SNAPSHOT_STATUS_FAILED

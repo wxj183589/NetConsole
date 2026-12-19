@@ -577,6 +577,24 @@ CREATE INDEX IF NOT EXISTS idx_trackside_fit_ap_publications_scope
     ON trackside_fit_ap_publications(site_id, device_uuid, generation DESC);
 """
 
+TRACKSIDE_AC_RESOURCE_PUBLICATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS trackside_ac_resource_publications (
+    generation INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id TEXT NOT NULL,
+    device_uuid TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    run_uuid TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK(state IN (
+        'admitted', 'published', 'superseded', 'failed', 'cancelled', 'site_changed'
+    )),
+    lldp_status TEXT NOT NULL DEFAULT '',
+    UNIQUE(site_id, device_uuid, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_trackside_ac_resource_publications_scope
+    ON trackside_ac_resource_publications(site_id, device_uuid, generation DESC);
+"""
+
 DEVICE_FACTS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS device_facts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2726,13 +2744,14 @@ class Database:
 
         with closing(self.connect()) as conn:
             if all(self._table_exists(conn, table) for table in (
-                "trackside_switch_publications", "trackside_fit_ap_publications",
+                "trackside_switch_publications", "trackside_fit_ap_publications", "trackside_ac_resource_publications",
             )):
                 return
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 _execute_sql_script_in_transaction(conn, TRACKSIDE_SWITCH_PUBLICATION_SCHEMA)
                 _execute_sql_script_in_transaction(conn, TRACKSIDE_FIT_AP_PUBLICATION_SCHEMA)
+                _execute_sql_script_in_transaction(conn, TRACKSIDE_AC_RESOURCE_PUBLICATION_SCHEMA)
 
     def initialize(self, *, startup_policy: str = "default") -> None:
         if startup_policy not in {"default", "production_safe"}:
@@ -5509,6 +5528,7 @@ class Database:
             COLLECT_RUNS_SCHEMA,
             TRACKSIDE_SWITCH_PUBLICATION_SCHEMA,
             TRACKSIDE_FIT_AP_PUBLICATION_SCHEMA,
+            TRACKSIDE_AC_RESOURCE_PUBLICATION_SCHEMA,
             DEVICE_FACTS_SCHEMA,
             DEVICE_INTERFACES_SCHEMA,
             DEVICE_OPTICAL_MODULES_SCHEMA,

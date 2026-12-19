@@ -714,8 +714,12 @@ AP_OPTICAL_ENTITY_HISTORY_FIELDS = (
 
 
 class AcRepository:
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, *, transaction: sqlite3.Connection | None = None) -> None:
         self.database = database
+        self._transaction = transaction
+
+    def _publication_connection(self):
+        return self.database.connect() if self._transaction is None else nullcontext(self._transaction)
 
     @property
     def site_id(self) -> str:
@@ -749,7 +753,7 @@ class AcRepository:
         columns = ", ".join(fields)
         placeholders = ", ".join("?" for _ in fields)
         updates = ", ".join(f"{field} = excluded.{field}" for field in AC_AP_DYNAMIC_SUMMARY_FIELDS)
-        with self.database.connect() as conn:
+        with self._publication_connection() as conn:
             conn.execute(
                 f"""
                 INSERT INTO ac_ap_summary ({columns})
@@ -758,7 +762,8 @@ class AcRepository:
                 """,
                 [payload[field] for field in fields],
             )
-            conn.commit()
+            if self._transaction is None:
+                conn.commit()
         return self.get_ac_ap_summary(ac_device_uuid) or payload
 
     def upsert_ac_ap_static_summary(self, ac_device_uuid: str, data: dict[str, object | None]) -> dict[str, object | None]:
@@ -784,7 +789,7 @@ class AcRepository:
         return self.get_ac_ap_summary(ac_device_uuid) or payload
 
     def get_ac_ap_summary(self, ac_device_uuid: str) -> dict[str, object | None] | None:
-        with self.database.connect() as conn:
+        with self._publication_connection() as conn:
             row = conn.execute("SELECT * FROM ac_ap_summary WHERE ac_device_uuid = ?", (ac_device_uuid,)).fetchone()
         return dict(row) if row is not None else None
 
@@ -801,7 +806,7 @@ class AcRepository:
         now = self._now()
         rows, batch_metrics = self._prepare_fit_ap_resource_rows(rows)
         self._warn_duplicate_apid_identities(ac_device_uuid, rows)
-        with self.database.connect() as conn:
+        with self._publication_connection() as conn:
             continuity_resources = [
                 dict(item)
                 for item in conn.execute(
@@ -858,7 +863,8 @@ class AcRepository:
                 conn.execute(f"DELETE FROM ac_fit_ap_resources WHERE ac_device_uuid = ? AND ap_uuid NOT IN ({placeholders})", [ac_device_uuid, *current_uuids])
             else:
                 conn.execute("DELETE FROM ac_fit_ap_resources WHERE ac_device_uuid = ?", (ac_device_uuid,))
-            conn.commit()
+            if self._transaction is None:
+                conn.commit()
         result = FitApResourcePersistenceResult(**batch_metrics)
         app_logger.log_info(
             "FIT_AP_BATCH_IDENTITY_RECONCILED",
@@ -1092,7 +1098,7 @@ class AcRepository:
         rows: list[dict[str, object | None]],
     ) -> None:
         now = self._now()
-        with self.database.connect() as conn:
+        with self._publication_connection() as conn:
             summary_payload = self._payload(
                 FIT_AP_UNAUTHENTICATED_SUMMARY_FIELDS,
                 {
@@ -1151,7 +1157,8 @@ class AcRepository:
                     identity_key=identity_key,
                     now=now,
                 )
-            conn.commit()
+            if self._transaction is None:
+                conn.commit()
 
     def list_fit_ap_unauthenticated(self, ac_device_uuid: str) -> list[dict[str, object | None]]:
         with self.database.connect() as conn:
@@ -1393,7 +1400,7 @@ class AcRepository:
 
         if not rows:
             return 0
-        with self.database.connect() as conn:
+        with self._publication_connection() as conn:
             resources = [
                 dict(row)
                 for row in conn.execute(
@@ -1460,7 +1467,8 @@ class AcRepository:
                     )
                 self._upsert_ap_entity(conn, payload)
                 updated += 1
-            conn.commit()
+            if self._transaction is None:
+                conn.commit()
         return updated
 
     def list_trackside_switch_identity_rows(
