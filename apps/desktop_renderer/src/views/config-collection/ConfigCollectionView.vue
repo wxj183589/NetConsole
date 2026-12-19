@@ -39,7 +39,7 @@ import type {
 } from '../../types/configCollection'
 import { downloadBackendResource } from '../../platform/runtime'
 import { t } from '../../i18n/runtime'
-import { activeSiteContext } from '../../stores/siteContext'
+import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
@@ -95,6 +95,7 @@ const resultArtifactName = ref('')
 const focusedTaskId = ref('')
 const activeTaskIds = ref(new Set<string>())
 const handledTerminalTasks = new Set<string>()
+let comparisonSiteGeneration = 0
 let pollTimer: ReturnType<typeof setInterval> | undefined
 
 const hasActiveTasks = computed(() => activeTaskIds.value.size > 0)
@@ -174,7 +175,12 @@ onActivated(() => {
   startPolling()
   if (!loading.value) void loadDevices()
 })
-watch(() => activeSiteContext.value?.siteId, () => {
+watch([() => activeSiteContext.value?.siteId, () => activeSiteContext.value?.revision], () => {
+  comparisonSiteGeneration += 1
+  leftSnapshotChoice.value = null
+  rightSnapshotChoice.value = null
+  focusedTaskId.value = ''
+  if (resultKind.value === 'diff') clearResult()
   devicePage.value = { ...emptyPage }
   search.value = ''
   groupFilter.value = []
@@ -184,7 +190,7 @@ watch(() => activeSiteContext.value?.siteId, () => {
   snapshotQuery.reset()
   snapshotScope = ''
   void loadDevices()
-})
+}, { flush: 'sync' })
 let deviceLoadVersion = 0
 onDeactivated(() => {
   stopPolling()
@@ -367,6 +373,8 @@ async function downloadResultArtifact(): Promise<void> {
 }
 
 async function compareSnapshots(): Promise<void> {
+  if (siteContextState.value === 'switching') return
+  const generation = comparisonSiteGeneration
   const pair = effectiveSnapshotPair.value
   if (!pair) {
     ElMessage.info('请分别选择左右快照进行比较')
@@ -377,11 +385,14 @@ async function compareSnapshots(): Promise<void> {
       pair.left.snapshot.id,
       pair.right.snapshot.id,
     )
+    if (generation !== comparisonSiteGeneration) return
     addTaskReferences([task])
     focusedTaskId.value = task.id
     ElMessage.success('快照差异任务已提交')
   } catch (cause) {
-    ElMessage.error(cause instanceof Error ? cause.message : '快照差异任务提交失败')
+    if (generation === comparisonSiteGeneration) {
+      ElMessage.error(cause instanceof Error ? cause.message : '快照差异任务提交失败')
+    }
   }
 }
 
@@ -606,11 +617,14 @@ function showTaskResult(task: ConfigTaskStatus): void {
 }
 
 async function showFocusedTerminalTask(task: ConfigTaskStatus): Promise<void> {
+  const generation = comparisonSiteGeneration
+  let result: ConfigTaskStatus
   try {
-    showTaskResult(await getConfigTask(task.id))
+    result = await getConfigTask(task.id)
   } catch {
-    showTaskResult(task)
+    result = task
   }
+  if (generation === comparisonSiteGeneration && task.id === focusedTaskId.value) showTaskResult(result)
 }
 
 function isTerminal(status: string): boolean {
@@ -707,7 +721,7 @@ function formatBytes(value: number | null): string {
           <div class="snapshot-choice" data-testid="left-snapshot-choice"><span>左侧快照</span><strong>{{ snapshotChoiceLabel(effectiveLeftSnapshotChoice) }}</strong><small>{{ comparisonPairSource }}</small><el-button v-if="comparisonPairSource === '手动指定'" link :disabled="!leftSnapshotChoice" @click="clearSnapshotChoice('left')">清除</el-button></div>
           <div class="snapshot-choice" data-testid="right-snapshot-choice"><span>右侧快照</span><strong>{{ snapshotChoiceLabel(effectiveRightSnapshotChoice) }}</strong><small>{{ comparisonPairSource }}</small><el-button v-if="comparisonPairSource === '手动指定'" link :disabled="!rightSnapshotChoice" @click="clearSnapshotChoice('right')">清除</el-button></div>
           <div class="comparison-actions">
-            <el-button type="primary" :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.diff')" @click="compareSnapshots">比较左右快照</el-button>
+            <el-button type="primary" :disabled="siteContextState === 'switching' || !hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.diff')" @click="compareSnapshots">比较左右快照</el-button>
             <el-button :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')" @click="exportSelectedDiff()">导出左右差异</el-button>
             <el-dropdown :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')">
               <el-button :disabled="!hasValidSnapshotPair || !isFeatureEnabled('capability.config_collection.export')">TXT / JSON</el-button>

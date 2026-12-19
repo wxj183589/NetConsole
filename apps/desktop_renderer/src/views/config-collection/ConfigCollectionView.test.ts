@@ -58,6 +58,7 @@ vi.mock('element-plus', async (importOriginal) => {
   }
 })
 
+import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 import ConfigCollectionView from './ConfigCollectionView.vue'
 import source from './ConfigCollectionView.vue?raw'
 
@@ -204,6 +205,7 @@ describe('ConfigCollectionView mounted workflow', () => {
   })
 
   afterEach(() => {
+    clearSiteContext()
     vi.useRealTimers()
     Reflect.deleteProperty(window, 'netconsoleDesktop')
   })
@@ -624,6 +626,80 @@ describe('ConfigCollectionView mounted workflow', () => {
 
     expect((button(wrapper, '比较左右快照').element as HTMLButtonElement).disabled).toBe(true)
     expect(api.submitSnapshotConfigDiff).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('never compares old-site choices as reused snapshot IDs in the new site', async () => {
+    setActiveSiteContext({ site_id: 'line-a', revision: 'a1' })
+    const wrapper = await mountView()
+    await buttons(wrapper, '设为左侧')[0].trigger('click')
+    await buttons(wrapper, '设为右侧')[1].trigger('click')
+    expect(wrapper.get('[data-testid="left-snapshot-choice"]').text()).toContain('SW-A')
+    expect(button(wrapper, '比较左右快照').element).toHaveProperty('disabled', false)
+
+    api.listConfigDevices.mockResolvedValue({ items: [deviceB], total: 1, page: 1, page_size: 50, total_pages: 1, groups: [] })
+    api.listConfigSnapshots.mockResolvedValue([
+      snapshot(snapshotA.id, deviceB, 'running', '20260716_130000'),
+      snapshot(snapshotASaved.id, deviceB, 'saved', '20260716_130000'),
+    ])
+    setActiveSiteContext({ site_id: 'line-b', revision: 'b1' })
+    await flushPromises()
+    const compare = button(wrapper, '比较左右快照')
+    expect(compare.element).toHaveProperty('disabled', true)
+    expect(wrapper.get('[data-testid="left-snapshot-choice"]').text()).not.toContain('SW-A')
+    expect(wrapper.get('[data-testid="right-snapshot-choice"]').text()).not.toContain('SW-A')
+    await compare.trigger('click')
+    expect(api.submitSnapshotConfigDiff).not.toHaveBeenCalled()
+
+    await buttons(wrapper, '设为左侧')[0].trigger('click')
+    await buttons(wrapper, '设为右侧')[1].trigger('click')
+    expect(wrapper.get('[data-testid="left-snapshot-choice"]').text()).toContain('SW-B')
+    await button(wrapper, '比较左右快照').trigger('click')
+    expect(api.submitSnapshotConfigDiff).toHaveBeenCalledOnce()
+    expect(api.submitSnapshotConfigDiff).toHaveBeenCalledWith(snapshotA.id, snapshotASaved.id)
+    wrapper.unmount()
+  })
+
+  it('ignores an old comparison submission that completes after switching A→B→A', async () => {
+    setActiveSiteContext({ site_id: 'line-a', revision: 'a1' })
+    let finishOld!: (value: ConfigTaskReference) => void
+    api.submitSnapshotConfigDiff.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+    const wrapper = await mountView()
+    await buttons(wrapper, '设为左侧')[0].trigger('click')
+    await buttons(wrapper, '设为右侧')[1].trigger('click')
+    await button(wrapper, '比较左右快照').trigger('click')
+    setActiveSiteContext({ site_id: 'line-b', revision: 'b1' })
+    await flushPromises()
+    setActiveSiteContext({ site_id: 'line-a', revision: 'a2' })
+    await flushPromises()
+    finishOld(taskReference('old-comparison-id', 'config_compare_snapshot_pair'))
+    await flushPromises()
+    expect(message.success).not.toHaveBeenCalledWith('快照差异任务已提交')
+    expect(wrapper.text()).not.toContain('old-comparison-id')
+    expect(button(wrapper, '比较左右快照').element).toHaveProperty('disabled', true)
+    wrapper.unmount()
+  })
+
+  it('does not render an old comparison detail after the active site changes', async () => {
+    setActiveSiteContext({ site_id: 'line-a', revision: 'a1' })
+    const wrapper = await mountView()
+    await buttons(wrapper, '设为左侧')[0].trigger('click')
+    await buttons(wrapper, '设为右侧')[1].trigger('click')
+    await button(wrapper, '比较左右快照').trigger('click')
+    await flushPromises()
+    const finished = terminalTask('diff-task', 'config_compare_snapshot_pair', {
+      raw_diff: 'synthetic comparison from the previous site',
+    })
+    let finishDetail!: (value: ConfigTaskStatus) => void
+    api.getConfigTask.mockImplementationOnce(() => new Promise(resolve => { finishDetail = resolve }))
+    api.listConfigTasks.mockResolvedValueOnce([finished])
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(api.getConfigTask).toHaveBeenCalledWith('diff-task')
+    setActiveSiteContext({ site_id: 'line-b', revision: 'b1' })
+    await flushPromises()
+    finishDetail(finished)
+    await flushPromises()
+    expect(wrapper.find('.result-card').exists()).toBe(false)
     wrapper.unmount()
   })
 
