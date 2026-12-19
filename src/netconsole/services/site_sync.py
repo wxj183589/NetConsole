@@ -20,6 +20,7 @@ from netconsole.core.device_credential_store import (
     sanitize_device_credentials_for_package,
 )
 from netconsole.repositories.rail_ap_engineering_repository import engineering_read_source
+from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.core.paths import PathResolver
 from netconsole.core.sqlite_utils import connect_sqlite
 from netconsole.core.version import APP_VERSION
@@ -104,6 +105,7 @@ class MergeConflict:
     base_value: object
     local_value: object
     returned_value: object
+    resolvable: bool = True
 
     def to_public(self) -> dict[str, object]:
         return {
@@ -114,6 +116,7 @@ class MergeConflict:
             "base_value": self.base_value,
             "local_value": self.local_value,
             "returned_value": self.returned_value,
+            **({} if self.resolvable else {"resolvable": False}),
         }
 
 
@@ -484,6 +487,8 @@ class SiteSyncService:
             database_plan = _plan_database_merge(
                 devices_local, devices_base, devices_returned
             )
+            if not raw_only:
+                _require_resolvable_database_plan(database_plan)
             task_preview = _preview_task_merge(
                 tasks_local,
                 tasks_returned,
@@ -1029,6 +1034,10 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
             base_rows = _rows_by_key(base_db, base_source, key_columns)
             local_rows = _rows_by_key(local_db, local_source, key_columns)
             returned_rows = _rows_by_key(returned_db, return_source, key_columns)
+            local_ap_by_serial = {
+                serial: key[0] for key, row in local_rows.items()
+                if (serial := fit_ap_serial_identity_key(row.get("serial_number")))
+            } if table == "ap_entities" else {}
             for key in sorted(
                 set(base_rows) | set(returned_rows), key=lambda value: repr(value)
             ):
@@ -1042,6 +1051,15 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
                     continue
                 if base_row is None:
                     if local_row is None:
+                        if table == "ap_entities":
+                            serial = fit_ap_serial_identity_key(returned_row.get("serial_number"))
+                            known_uuid = local_ap_by_serial.get(serial)
+                            if known_uuid is not None:
+                                conflicts.append(_conflict(
+                                    table, entity_id, "__serial_identity__", None, known_uuid, key[0],
+                                    resolvable=False,
+                                ))
+                                continue
                         insert_values = _writable_row(returned_row)
                         actions.append(
                             MergeAction(table, key_columns, key, insert_values, {})
@@ -1126,11 +1144,20 @@ def _rail_engineering_snapshot(connection: sqlite3.Connection, ap_uuid: str) -> 
     return {key: row[key] for key in row.keys() if key != "id"} if row else {}
 
 
+def _require_resolvable_database_plan(plan: DatabaseMergePlan) -> None:
+    if any(not conflict.resolvable for conflict in plan.conflicts):
+        _raise(
+            "SITE_IMPORT_AP_SERIAL_IDENTITY_CONFLICT",
+            "FIT-AP 序列号对应不同设备身份，不能自动合并；可仅导入原始采集数据。",
+        )
+
+
 def _apply_database_plan(
     local: Path,
     plan: DatabaseMergePlan,
     resolutions: dict[str, dict[str, object]],
 ) -> dict[str, int]:
+    _require_resolvable_database_plan(plan)
     actions_by_entity: dict[tuple[str, str], dict[str, object]] = {}
     for conflict in plan.conflicts:
         resolution = resolutions.get(conflict.conflict_id, {})
@@ -1967,6 +1994,8 @@ def _conflict(
     base_value: object,
     local_value: object,
     returned_value: object,
+    *,
+    resolvable: bool = True,
 ) -> MergeConflict:
     digest = hashlib.sha256(
         f"{entity_type}\0{entity_id}\0{field}".encode("utf-8")
@@ -1979,6 +2008,7 @@ def _conflict(
         base_value=base_value,
         local_value=local_value,
         returned_value=returned_value,
+        resolvable=resolvable,
     )
 
 

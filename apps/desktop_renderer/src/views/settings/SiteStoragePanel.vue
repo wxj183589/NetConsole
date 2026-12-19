@@ -81,6 +81,8 @@ const importSiteId = ref('')
 const importDisplayName = ref('')
 const importTargetSiteId = ref('')
 const importRawOnly = ref(false)
+const unresolvedIdentity = computed(() => importInspection.value?.conflicts.some((item) => item.resolvable === false) ?? false)
+const importIdentityBlocked = computed(() => unresolvedIdentity.value && !importRawOnly.value)
 const conflictChoices = ref<Record<string, { choice: SiteConflictChoice; manualValue: string }>>({})
 
 const verifiedReturnMode = ref(false)
@@ -868,7 +870,7 @@ async function importPackage(): Promise<void> {
 async function executeImport(): Promise<void> {
   const inspected = importInspection.value
   let engineeringPreviewToken = ''
-  if (!inspected || !inspected.can_import || !importPackagePath.value || busy.value) return
+  if (!inspected || !inspected.can_import || !importPackagePath.value || busy.value || importIdentityBlocked.value) return
   const protectedReturn = verifiedReturnMode.value ? verifiedReturnPreview.value : null
   if (verifiedReturnMode.value && (!protectedReturn || !returnReadyToInspect.value || returnConfirming.value
       || returnPicking.value || returnInspecting.value || !importDialogVisible.value)) return
@@ -882,7 +884,7 @@ async function executeImport(): Promise<void> {
         confirmText: '确认导入回传',
       })
       if (!accepted || !panelMounted || !importDialogVisible.value || !returnReadyToInspect.value
-          || protectedReturn !== verifiedReturnPreview.value || busy.value) return
+          || protectedReturn !== verifiedReturnPreview.value || busy.value || importIdentityBlocked.value) return
     } finally {
       returnConfirming.value = false
     }
@@ -919,7 +921,7 @@ async function executeImport(): Promise<void> {
     const confirmed = await confirmAction({ type: 'DANGER', title: '替换现有局点', message: `“${target?.display_name || importTargetSiteId.value}”将先创建完整备份，再由迁移包替换。`, confirmText: '确认替换局点' })
     if (!confirmed) return
   }
-  const resolutions: SiteConflictResolution[] = inspected.conflicts.map((item) => {
+  const resolutions: SiteConflictResolution[] = inspected.conflicts.filter((item) => item.resolvable !== false).map((item) => {
     const selection = conflictChoices.value[item.conflict_id] || { choice: 'local' as const, manualValue: '' }
     return {
       conflict_id: item.conflict_id,
@@ -1459,6 +1461,9 @@ function displayValue(value: unknown): string { if (value === null || value === 
 
         <template v-else>
           <el-alert title="导入前自动创建恢复快照；原始文件按 SHA-256 追加；删除请求不会自动执行。" type="info" :closable="false" show-icon />
+          <p v-if="unresolvedIdentity" role="status" data-testid="return-identity-conflict">
+            FIT-AP 序列号对应不同设备身份，不能合并设备资料。仍可仅导入原始采集数据。
+          </p>
           <el-checkbox v-model="importRawOnly" class="raw-only-option">仅导入原始采集数据</el-checkbox>
           <div v-if="importInspection.conflicts.length" class="conflict-section">
             <div class="section-heading"><strong>冲突处理</strong><span>默认保留本地值，可逐项选择回传值或手工填写。</span></div>
@@ -1471,11 +1476,12 @@ function displayValue(value: unknown): string { if (value === null || value === 
                 <el-table-column label="回传值" min-width="150"><template #default="{ row }">{{ displayValue(row.returned_value) }}</template></el-table-column>
                 <el-table-column label="处理" width="180" fixed="right">
                   <template #default="{ row }">
-                    <el-select v-model="conflictChoices[row.conflict_id].choice" size="small">
+                    <el-select v-if="row.resolvable !== false" v-model="conflictChoices[row.conflict_id].choice" size="small">
                       <el-option label="使用本地值" value="local" />
                       <el-option label="使用回传值" value="returned" />
                       <el-option label="手工填写" value="manual" />
                     </el-select>
+                    <span v-else>设备身份待核对</span>
                   </template>
                 </el-table-column>
                 <el-table-column label="手工值" min-width="160" fixed="right">
@@ -1491,8 +1497,8 @@ function displayValue(value: unknown): string { if (value === null || value === 
       </template>
       <template #footer>
         <el-button @click="importDialogVisible = false">取消</el-button>
-        <el-button v-if="verifiedReturnMode" data-testid="return-submit" type="primary" :loading="busy || returnConfirming" :disabled="!verifiedReturnPreview || !importInspection?.can_import || !returnReadyToInspect || busy || returnPicking || returnInspecting || returnConfirming" @click="executeImport">导入已核验回传</el-button>
-        <el-button v-else type="primary" :loading="busy" :disabled="!importInspection?.can_import" @click="executeImport">
+        <el-button v-if="verifiedReturnMode" data-testid="return-submit" type="primary" :loading="busy || returnConfirming" :disabled="!verifiedReturnPreview || !importInspection?.can_import || !returnReadyToInspect || importIdentityBlocked || busy || returnPicking || returnInspecting || returnConfirming" @click="executeImport">导入已核验回传</el-button>
+        <el-button v-else type="primary" :loading="busy" :disabled="!importInspection?.can_import || importIdentityBlocked" @click="executeImport">
           {{ engineeringMerge && importMode === 'replace' ? (importInspection?.engineering_merge ? '确认合并…' : '预览工程变更') : '导入并合并' }}
         </el-button>
       </template>

@@ -1039,6 +1039,36 @@ describe('SiteStoragePanel independent field return', () => {
     expect(adapter.openTaskWindow).toHaveBeenCalledWith({ taskId: 'return-1', module: 'logs' })
   })
 
+  it('blocks a FIT-AP identity conflict but permits explicit raw-only import', async () => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue({
+      ...preview(), conflict_count: 1, conflicts: [{
+        conflict_id: 'ap-serial-clash', entity_type: 'ap_entities', entity_id: 'returned-ap',
+        field: '__serial_identity__', base_value: null, local_value: 'local-ap',
+        returned_value: 'returned-ap', resolvable: false,
+      }],
+    })
+    vi.mocked(api.importSite).mockResolvedValue({ task_id: 'return-raw', task_type: 'site_import' })
+    vi.mocked(tasks.getTask).mockResolvedValueOnce({ status: 'COMPLETED' } as never)
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const wrapper = await openReturn()
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await chooseTarget(wrapper)
+    await enterPin(wrapper)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="return-identity-conflict"]').text()).toContain('不能合并设备资料')
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('.raw-only-option input').setValue(true)
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.importSite).toHaveBeenCalledExactlyOnceWith({
+      package_path: returned, site_id: 'receiver', return_authority: trusted,
+      raw_only: true, conflict_resolutions: [],
+    })
+  })
+
   it('keeps failed and mislabeled previews from submitting or retrying unpinned', async () => {
     const wrong = { ...trusted, package_sha256: 'b'.repeat(64) }
     vi.mocked(api.inspectSitePackage).mockRejectedValueOnce(new ApiRequestError(

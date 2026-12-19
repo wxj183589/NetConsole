@@ -161,6 +161,7 @@ export interface SitePackageConflict {
   base_value: unknown
   local_value: unknown
   returned_value: unknown
+  resolvable?: boolean
 }
 
 export interface SitePackageInspection {

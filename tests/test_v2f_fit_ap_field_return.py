@@ -145,7 +145,10 @@ def _audit_workers(client, owner, worker_processes, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="cloud Desktop child Worker")
-def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_name_address_int_isolated(tmp_path, monkeypatch):
+@pytest.mark.parametrize("same_serial", [False, True], ids=["different-serial", "same-serial"])
+def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_name_address_int_isolated(
+    tmp_path, monkeypatch, same_serial,
+):
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "persistent")
@@ -205,7 +208,8 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
         assert station1["entity_site"] == SITE
         assert _records(host_paths) == []
 
-        local = _discover(host_paths, ac1, serial="F19-SERIAL-HOST", mac="0200-0000-19a1",
+        local = _discover(host_paths, ac1, serial="f19-serial-collector" if same_serial else "F19-SERIAL-HOST",
+                          mac="0200-0000-19a1",
                           label="f19-host-local", monkeypatch=monkeypatch)
         assert (local["name"], local["ip"]) == (station1["name"], station1["ip"])
         assert local["uuid"] != station1["uuid"] and local["mac"] != station1["mac"]
@@ -217,6 +221,12 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
         _switch(host, SITE)
         host_before = _scope_hash(host_paths)
 
+        raw_rel = Path("files/fit-ap/raw/synthetic-sample.txt")
+        raw_sample = b"synthetic FIT-AP capture"
+        if same_serial:
+            raw = station_paths.site_dir(SITE) / raw_rel
+            raw.parent.mkdir(parents=True, exist_ok=True)
+            raw.write_bytes(raw_sample)
         returned_path = collecting_root / "returned.ncresult"
         _, returned, returned_sha = _export(station, returned_path, "collection_return")
         export_task = workers[-1][1]["job_id"]
@@ -243,6 +253,39 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
 
         planned = _call(host, "POST", f"{SITES}/import/inspect", json=params)
         assert planned["target_site_id"] == SITE and planned["site_identity_match"]
+        if same_serial:
+            conflict, = planned["conflicts"]
+            assert planned["conflict_count"] == 1
+            assert (conflict["entity_type"], conflict["field"], conflict["resolvable"]) == (
+                "ap_entities", "__serial_identity__", False,
+            )
+            assert conflict["local_value"] == local["uuid"] and conflict["returned_value"] == station1["uuid"]
+            collector_before = _scope_hash(station_paths)
+            submit = _call(host, "POST", f"{SITES}/import", 202, json={
+                "package_path": str(host_inbox), "site_id": SITE, "return_authority": authority,
+                "conflict_resolutions": [{"conflict_id": conflict["conflict_id"], "choice": "returned"}],
+            })
+            failed = _wait(host, submit, expected="FAILED")
+            assert "FIT-AP 序列号" in str(failed) and "UNIQUE constraint" not in str(failed)
+            assert workers[-1][1]["job_id"] == submit["task_id"]
+            assert workers[-1][2].pid != os.getpid()
+            assert _scope_hash(host_paths) == host_before and _scope_hash(host_paths, OTHER) == other_before
+            assert _scope_hash(station_paths) == collector_before and _sha(host_inbox) == returned_sha
+            target_raw = host_paths.site_dir(SITE) / raw_rel
+            assert not target_raw.exists()
+            raw_payload = {
+                "package_path": str(host_inbox), "site_id": SITE, "return_authority": authority, "raw_only": True,
+            }
+            raw_task = _call(host, "POST", f"{SITES}/import", 202, json=raw_payload)
+            result = _wait(host, raw_task)["result"]
+            assert result["new_files"] >= 1 and result["new_records"] == result["updated_records"] == 0
+            assert target_raw.read_bytes() == raw_sample
+            assert _sha(host_paths.site_db_path(SITE)) == host_before[0] and _records(host_paths) == host_before[2]
+            repeat_task = _call(host, "POST", f"{SITES}/import", 202, json=raw_payload)
+            repeat = _wait(host, repeat_task)["result"]
+            assert repeat["idempotent_replay"] and repeat["new_files"] == 0
+            assert _scope_hash(host_paths, OTHER) == other_before and _scope_hash(station_paths) == collector_before
+            return
         assert planned["new_records"] >= 3 and planned["conflict_count"] == 0
         assert planned["deletion_requests"] == 0
         first = _publish(host, host_inbox, authority=authority)
