@@ -356,6 +356,9 @@ export class PythonBackendManager {
     if (this.child?.exitCode === null) {
       return Promise.reject(new Error('Python backend process is still running after a failed stop'))
     }
+    // A previous child's graceful stop cannot carry over to a new startup.
+    // Retrying stop on the same child still retains its graceful drain requirement.
+    this.gracefulShutdownRequested = false
     this.stopRequested = false
     this.startPromise = this.startInternal()
       .catch((cause) => {

@@ -752,6 +752,48 @@ describe('PythonBackendManager', () => {
     }])
   })
 
+  it.each(['before handshake', 'during health check'])('cancels replacement startup %s using its own stop path', async (phase) => {
+    const retired = new FakeChild()
+    const replacement = new FakeChild(false)
+    const commands: string[] = []
+    replacement.stdin.on('data', chunk => {
+      const value = JSON.parse(chunk.toString('utf8')) as { command?: string }
+      if (value.command) commands.push(value.command)
+    })
+    let enteredHealth!: () => void
+    const healthStarted = new Promise<void>(resolve => { enteredHealth = resolve })
+    let calls = 0
+    const fetchImpl = vi.fn(async (_url, request) => {
+      if (++calls === 1) return new Response('{"status":"ok"}', { status: 200 })
+      enteredHealth()
+      return new Promise<Response>((_resolve, reject) => {
+        request?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      })
+    }) as typeof fetch
+    const logs: string[] = []
+    const { manager } = createManager({
+      child: retired, replacementChild: replacement, fetchImpl,
+      startupTimeoutMs: 10_000, shutdownAckTimeoutMs: 10, processExitTimeoutMs: 30,
+      logger: event => logs.push(event),
+    })
+    await manager.start()
+    await manager.stop()
+    expect(retired.signals).toEqual([])
+    expect(logs).toContain('ELECTRON_BACKEND_SHUTDOWN_ACKNOWLEDGED')
+
+    manager.configureStorage('/isolated/replacement', 'replacement')
+    const startup = expect(manager.start()).rejects.toThrow('cancelled')
+    if (phase === 'during health check') await healthStarted
+    await Promise.all([expect(manager.stop()).resolves.toBeUndefined(), startup])
+
+    expect(commands).toEqual([])
+    expect(replacement.signals).toEqual(['SIGTERM'])
+    expect(retired.signals).toEqual([])
+    expect(logs).not.toContain('ELECTRON_BACKEND_SHUTDOWN_RECEIVED_TIMEOUT')
+    expect(manager.isOwnedProcessAlive()).toBe(false)
+    expect(manager.getStatus().state).toBe('stopped')
+  })
+
   it('cancels a pre-handshake startup without waiting for the startup watchdog', async () => {
     const child = new FakeChild(false)
     const { manager } = createManager({
