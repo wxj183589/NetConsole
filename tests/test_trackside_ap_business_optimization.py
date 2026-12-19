@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -457,6 +458,7 @@ def test_trackside_business_uses_latest_current_fact_for_same_interface():
 
 
 def test_trackside_business_uses_fit_ap_optical_by_exact_switch_mac_and_port():
+    sample_time = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     switch = Device(
         device_uuid="sw-1",
         name="02-黄龙体育中心",
@@ -473,7 +475,7 @@ def test_trackside_business_uses_fit_ap_optical_by_exact_switch_mac_and_port():
                     "description": "To AP",
                     "port_status": "access",
                     "collect_run_uuid": "switch-run-1",
-                    "updated_at": "2026-10-24T01:12:09",
+                    "updated_at": sample_time,
                 }
             ]
         },
@@ -485,7 +487,7 @@ def test_trackside_business_uses_fit_ap_optical_by_exact_switch_mac_and_port():
                     "tx_power": "-5.94",
                     "status": "normal",
                     "collect_run_uuid": "switch-run-1",
-                    "updated_at": "2026-10-24T01:12:00",
+                    "updated_at": sample_time,
                 }
             ]
         },
@@ -505,8 +507,8 @@ def test_trackside_business_uses_fit_ap_optical_by_exact_switch_mac_and_port():
                 "neighbor_mac": "083a-389a-7200",
                 "neighbor_interface": "GE1/0/1",
                 "neighbor_device_name": "AC learned switch name",
-                "collected_at": "2026-10-24T01:11:43",
-                "updated_at": "2026-10-24T01:11:43",
+                "collected_at": sample_time,
+                "updated_at": sample_time,
             }
         ],
         {"sw-1": [{"local_interface": "GE1/0/1", "neighbor_mac": "74d6-cbff-a460"}]},

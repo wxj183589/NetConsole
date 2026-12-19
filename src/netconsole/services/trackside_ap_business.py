@@ -16,6 +16,7 @@ from netconsole.core.ap_optical_capability import (
     is_ap_optical_applicable,
 )
 from netconsole.core.optical_severity_engine import (
+    classify_optical_freshness,
     classify_optical_health,
     compute_optical_severity,
     compute_zte_optical_severity,
@@ -1094,6 +1095,33 @@ def build_device_optical_status_lookup(
     return build_switch_data_lookup(devices, optical_by_device)
 
 
+def _project_trackside_ap_optical_observation(
+    row: dict[str, object | None],
+) -> dict[str, object | None] | None:
+    projected = project_current_ap_optical_row(row)
+    if projected is None:
+        return None
+    sample_time = projected.get("collected_at")
+    if str(projected.get("status") or "").strip().casefold() == "success":
+        # A metadata write is not a new DOM sample. Date-only legacy
+        # values also cannot establish when an optical reading was taken.
+        measured_freshness = (
+            classify_optical_freshness(sample_time)
+            if re.search(r"[T ]\d{2}:\d{2}", str(sample_time or ""))
+            else "unknown"
+        )
+        if measured_freshness == "unknown":
+            sample_time = None
+            projected["rx_power"] = projected["tx_power"] = None
+        projected["data_freshness"] = (
+            "stale"
+            if measured_freshness == "fresh" and row.get("data_freshness") == "stale"
+            else measured_freshness
+        )
+    projected["_ap_dom_collected_at"] = sample_time
+    return projected
+
+
 def build_trackside_ap_business_rows(
     devices: list[Device],
     interfaces_by_device: dict[str, list[dict[str, object | None]]],
@@ -1128,9 +1156,9 @@ def build_trackside_ap_business_rows(
     }
     fit_ap_optical_rows = merge_fit_ap_rows_by_identity(fit_ap_optical_rows)
     fit_ap_optical_rows = [
-        {**projected, "_ap_dom_collected_at": projected.get("collected_at")}
+        projected
         for row in fit_ap_optical_rows
-        if (projected := project_current_ap_optical_row(row)) is not None
+        if (projected := _project_trackside_ap_optical_observation(row)) is not None
     ]
     fit_ap_resource_rows = coalesce_fit_ap_resource_rows(fit_ap_resource_rows or [])
     fit_ap_resource_rows = merge_fit_ap_rows_by_identity(fit_ap_resource_rows)

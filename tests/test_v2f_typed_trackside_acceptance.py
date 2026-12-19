@@ -44,7 +44,7 @@ NODES = (
 )
 
 
-def seed(paths, *, separate_dom_time=False):
+def seed(paths, *, separate_dom_time=False, first_sample_time=None):
     db = Database(paths.site_db_path(SITE))
     db.initialize()
     site = SiteManager(paths)
@@ -112,7 +112,8 @@ def seed(paths, *, separate_dom_time=False):
         resources.append({"ap_uuid": ap, "ap_name": ap, "ap_mac": mac, "state": state, "updated_at": stamp})
         optics.append({
             "ap_uuid": ap, "ap_name": ap, "ap_mac": mac, "rx_power": "-22.50" if i == 1 else "-9.00",
-            "collected_at": sample_stamp, "updated_at": stamp, "status": "success",
+            "collected_at": first_sample_time if i == 1 and first_sample_time is not None else sample_stamp,
+            "updated_at": stamp, "status": "success",
         })
         iface = f"XGE1/0/{i}"
         facts.replace_device_interfaces(key, [{
@@ -389,3 +390,51 @@ def test_online_status_reports_bad_same_name_plan_without_claiming_its_station(
         else:
             assert "同名 AP 规划记录" not in row["warning"]
     assert "同名 AP 规划记录" not in by_id["f21-yard"]["warning"]
+
+
+
+@pytest.mark.parametrize("sample_age", ["fresh", "stale", "unknown", "date_only"])
+def test_trackside_ap_sample_freshness_uses_dom_time_not_business_update(tmp_path, sample_age):
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    observed = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(
+        minutes=1 if sample_age == "fresh" else 60 * 25,
+    )
+    sample_time = (
+        "legacy-unknown-dom-time" if sample_age == "unknown"
+        else observed.date().isoformat() if sample_age == "date_only"
+        else observed.isoformat()
+    )
+    seed(paths, first_sample_time=sample_time)
+    app = create_app(
+        RuntimeMode.TEST, paths=paths, agent_service=_NoopAsyncService(),
+        traffic_service=_NoopAsyncService(), frontend_dist=tmp_path / "absent",
+    )
+    for feature in ("capability.trackside_ap.plan", "module.trackside_ap"):
+        _enable_feature(app, feature)
+    with TestClient(app) as client:
+        rows = _response(client.get(BUSINESS + "/rows", params={"expected_site": SITE}))
+        anomalies = _response(client.get(BUSINESS + "/rows", params={
+            "expected_site": SITE, "optical_anomaly_only": True,
+        }))
+        status = _response(client.get(BUSINESS + "/plan/online-status", params={"expected_site": SITE}))
+
+    row = next(item for item in rows["items"] if item["effective_station_id"] == "f21-main")
+    switch = row["switch_optical"]
+    ap = row["ap_optical"]
+    assert row["updated_at"] != sample_time
+    assert switch["rx_power"] == "-9.00" and switch["freshness"] == "fresh"
+    assert ap["freshness"] == ("unknown" if sample_age == "date_only" else sample_age)
+    active_alarm_count = int(sample_age == "fresh")
+    assert rows["optical_abnormal_count"] == anomalies["total"] == status["optical_problem_count"] == active_alarm_count
+    station = next(item for item in status["items"] if item["station_id"] == "f21-main")
+    assert station["optical_problem_count"] == active_alarm_count and station["actual_online_count"] == 1
+    if sample_age == "fresh":
+        assert ap["rx_power"] == "-22.50" and ap["collected_at"] == sample_time
+        assert ap["last_known_rx_power"] == ""
+    else:
+        assert ap["rx_power"] == "" and ap["collected_at"] == ""
+        if sample_age == "stale":
+            assert ap["last_known_rx_power"] == "-22.50"
+            assert ap["last_known_collected_at"] == sample_time
+        else:
+            assert ap["last_known_collected_at"] == ""
