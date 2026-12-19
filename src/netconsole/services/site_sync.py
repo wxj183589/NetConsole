@@ -1034,10 +1034,17 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
             base_rows = _rows_by_key(base_db, base_source, key_columns)
             local_rows = _rows_by_key(local_db, local_source, key_columns)
             returned_rows = _rows_by_key(returned_db, return_source, key_columns)
-            local_ap_by_serial = {
-                serial: key[0] for key, row in local_rows.items()
-                if (serial := fit_ap_serial_identity_key(row.get("serial_number")))
-            } if table == "ap_entities" else {}
+            local_ap_by_serial = {}
+            if table == "ap_entities":
+                # The SQLite trigger derives this column from serial_number. It
+                # is not an independent input or a conflict resolution choice.
+                for rows in (base_rows, local_rows, returned_rows):
+                    for row in rows.values():
+                        row.pop("serial_identity_key", None)
+                local_ap_by_serial = {
+                    serial: key for key, row in local_rows.items()
+                    if (serial := fit_ap_serial_identity_key(row.get("serial_number")))
+                }
             for key in sorted(
                 set(base_rows) | set(returned_rows), key=lambda value: repr(value)
             ):
@@ -1053,10 +1060,10 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
                     if local_row is None:
                         if table == "ap_entities":
                             serial = fit_ap_serial_identity_key(returned_row.get("serial_number"))
-                            known_uuid = local_ap_by_serial.get(serial)
-                            if known_uuid is not None:
+                            owner = local_ap_by_serial.get(serial)
+                            if owner is not None:
                                 conflicts.append(_conflict(
-                                    table, entity_id, "__serial_identity__", None, known_uuid, key[0],
+                                    table, entity_id, "__serial_identity__", None, owner[0], key[0],
                                     resolvable=False,
                                 ))
                                 continue
@@ -1107,6 +1114,26 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
                                 returned_value,
                             )
                         )
+                if table == "ap_entities" and "serial_number" in updates:
+                    wanted = fit_ap_serial_identity_key(updates["serial_number"])
+                    owner = local_ap_by_serial.get(wanted)
+                    if owner is not None and owner != key:
+                        owner_returned = returned_rows.get(owner)
+                        owner_base = base_rows.get(owner)
+                        # Omission is not a deletion here; an unchanged returned
+                        # serial also cannot free the owner's existing key. Leave
+                        # linked changes and manual resolution to a later slice.
+                        owner_can_change = owner_returned is not None and (
+                            owner_base is None
+                            or fit_ap_serial_identity_key(owner_returned.get("serial_number"))
+                            != fit_ap_serial_identity_key(owner_base.get("serial_number"))
+                        )
+                        if not owner_can_change:
+                            conflicts.append(_conflict(
+                                table, entity_id, "__serial_identity__", None, owner[0], key[0],
+                                resolvable=False,
+                            ))
+                            continue
                 if updates:
                     actions.append(MergeAction(table, key_columns, key, None, updates))
                     updated_records += 1
