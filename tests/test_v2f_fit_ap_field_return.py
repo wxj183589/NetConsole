@@ -65,7 +65,7 @@ def _publish(client, package, *, authority=None):
     return _wait(client, task)["result"]
 
 
-def _discover(paths, controller, *, serial, mac, label, monkeypatch, lldp_port=None):
+def _discover(paths, controller, *, serial, mac, label, monkeypatch, lldp_port=None, observed_at=None):
     required = collector.FIT_AP_RESOURCE_REQUIRED_COMMANDS
     outputs = {
         "display version": "H3C Comware Software, Version 7.1.070, Release 6607P20",
@@ -94,6 +94,8 @@ def _discover(paths, controller, *, serial, mac, label, monkeypatch, lldp_port=N
         return Session()
 
     with monkeypatch.context() as isolated:
+        if observed_at is not None:
+            isolated.setattr(collector, "_now", lambda: observed_at)
         isolated.setattr(collector.netmiko_connection, "ConnectHandler", fake_transport)
         isolated.setenv("NETCONSOLE_DATA_ROOT", str(paths.data_root))
         result = run_job(BackgroundJob(
@@ -150,11 +152,13 @@ def _audit_workers(client, owner, worker_processes, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="cloud Desktop child Worker")
-@pytest.mark.parametrize("scenario", ["different-serial", "same-serial", "changed-serial", "resolved-serial", "lldp-history"])
+@pytest.mark.parametrize("scenario", ["different-serial", "same-serial", "changed-serial", "resolved-serial", "lldp-history", "lldp-pair", "lldp-tied"])
 def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_name_address_int_isolated(
     tmp_path, monkeypatch, scenario,
 ):
-    lldp_history = scenario == "lldp-history"
+    lldp_history = scenario.startswith("lldp-")
+    lldp_pair = scenario in {"lldp-pair", "lldp-tied"}
+    admitted_lldp_count = {"lldp-history": 1, "lldp-pair": 2}.get(scenario, 0)
     same_serial = scenario == "same-serial"
     resolved_serial = scenario == "resolved-serial"
     changed_serial = scenario == "changed-serial" or resolved_serial
@@ -219,11 +223,19 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
 
         station1 = _discover(station_paths, ac1, serial="F19-SERIAL-COLLECTOR", mac="0200-0000-19b1",
                              label="f19-from-ac1", monkeypatch=monkeypatch,
-                             lldp_port=19 if lldp_history else None)
+                             lldp_port=19 if lldp_history else None,
+                             observed_at="2026-12-01T00:00:01+00:00" if lldp_pair else None)
         if lldp_history:
             first_station_uuid = station1["uuid"]
             station1 = _discover(station_paths, ac1, serial="F19-SERIAL-COLLECTOR", mac="0200-0000-19b1",
-                                 label="f19-from-ac1-neighbor-change", monkeypatch=monkeypatch, lldp_port=20)
+                                 label="f19-from-ac1-neighbor-change", monkeypatch=monkeypatch, lldp_port=20,
+                                 observed_at="2026-12-01T00:00:02+00:00" if lldp_pair else None)
+            if lldp_pair:
+                station1 = _discover(
+                    station_paths, ac1, serial="F19-SERIAL-COLLECTOR", mac="0200-0000-19b1",
+                    label="f19-from-ac1-second-change", monkeypatch=monkeypatch, lldp_port=21,
+                    observed_at=f"2026-12-01T00:00:0{3 if scenario == 'lldp-pair' else 2}+00:00",
+                )
             assert station1["uuid"] == first_station_uuid
             station2 = None
         else:
@@ -299,8 +311,8 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
             unpinned = _call(host, "POST", f"{SITES}/import/inspect", json={
                 "package_path": str(host_inbox), "target_site_id": SITE,
             })
-            assert unpinned["new_records"] + 1 == planned["new_records"]
-            assert unpinned["unsupported_records"] == planned["unsupported_records"] + 1
+            assert unpinned["new_records"] + admitted_lldp_count == planned["new_records"]
+            assert unpinned["unsupported_records"] == planned["unsupported_records"] + admitted_lldp_count
         if resolved_serial:
             conflict, = planned["conflicts"]
             assert (conflict["entity_id"], conflict["field"]) == (existing_uuid, "serial_number")
@@ -395,26 +407,28 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
         lldp_uri = f"{APS}/{station1['uuid']}/history/lldp"
         if lldp_history:
             source_history = _call(station, "GET", lldp_uri, params={"expected_site_id": SITE})
-            [source_event] = source_history["items"]
+            assert source_history["total"] == (2 if lldp_pair else 1)
             assert source_history["ac_device_uuid"] == ac1["device_uuid"]
-            with closing(Database(station_paths.site_db_path(SITE)).connect_readonly()) as source_db:
-                [evidence] = source_db.execute(
-                    "SELECT collect_run_uuid, source, raw_log_path, state_fingerprint FROM fit_ap_lldp_history WHERE ap_uuid=?",
-                    (station1["uuid"],),
-                ).fetchall()
-            assert evidence[0] == station1["collect_run"] and evidence[1] == "ac_bulk_lldp"
-            assert evidence[2].endswith(f"/{evidence[0]}/{ac1['device_uuid']}.log") and len(evidence[3]) == 64
+            def evidence_rows(paths):
+                with closing(Database(paths.site_db_path(SITE)).connect_readonly()) as database:
+                    return [tuple(row) for row in database.execute(
+                        "SELECT collect_run_uuid, source, raw_log_path, state_fingerprint "
+                        "FROM fit_ap_lldp_history WHERE ap_uuid=? ORDER BY collect_run_uuid",
+                        (station1["uuid"],),
+                    )]
+            evidence = evidence_rows(station_paths)
+            assert station1["collect_run"] in {row[0] for row in evidence}
+            for run, source, raw_path, fingerprint in evidence:
+                assert source == "ac_bulk_lldp"
+                assert raw_path.endswith(f"/{run}/{ac1['device_uuid']}.log") and len(fingerprint) == 64
             actual = _call(host, "GET", lldp_uri, params={"expected_site_id": SITE})
             assert actual["ac_device_uuid"] == ac1["device_uuid"]
-            assert [{key: value for key, value in item.items() if key != "id"} for item in actual["items"]] == [
-                {key: value for key, value in source_event.items() if key != "id"}
-            ]
+            assert actual["total"] == admitted_lldp_count
+            def public_events(rows):
+                return [{key: value for key, value in row.items() if key != "id"} for row in rows]
+            assert public_events(actual["items"]) == public_events(source_history["items"])[:admitted_lldp_count]
+            assert evidence_rows(host_paths) == (evidence if admitted_lldp_count else [])
             with closing(Database(host_paths.site_db_path(SITE)).connect_readonly()) as host_db:
-                [merged_evidence] = host_db.execute(
-                    "SELECT collect_run_uuid, source, raw_log_path, state_fingerprint FROM fit_ap_lldp_history WHERE ap_uuid=?",
-                    (station1["uuid"],),
-                ).fetchall()
-                assert tuple(merged_evidence) == tuple(evidence)
                 assert not host_db.execute("SELECT 1 FROM fit_ap_lldp_current WHERE ap_uuid=?", (station1["uuid"],)).fetchone()
             published_events = actual["items"]
             unrelated = _call(host, "GET", f"{APS}/{local['uuid']}/history/lldp", params={"expected_site_id": SITE})
@@ -447,6 +461,7 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
         assert _records(host_paths) == imported and _scope_hash(host_paths, OTHER) == other_before
         if lldp_history:
             assert _call(host, "GET", lldp_uri, params={"expected_site_id": SITE})["items"] == published_events
+        if scenario == "lldp-history":
             _discover(station_paths, ac1, serial="F19-SERIAL-COLLECTOR", mac="0200-0000-19b1",
                       label="f19-outside-single-event-bound", monkeypatch=monkeypatch, lldp_port=21)
             assert _call(station, "GET", lldp_uri, params={"expected_site_id": SITE})["total"] == 2

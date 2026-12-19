@@ -1052,13 +1052,12 @@ def _plan_database_merge(
             tables.add(rail_table)
         if _LLDP_RETURN_TABLE in tables and lldp_manifest is not None:
             tables.remove(_LLDP_RETURN_TABLE)
-            count, lldp_action, equivalent = _plan_return_lldp(local_db, base_db, returned_db, lldp_manifest)
+            count, lldp_actions, equivalent = _plan_return_lldp(local_db, base_db, returned_db, lldp_manifest)
             unsupported_records += count
             duplicate_records += equivalent
-            if lldp_action is not None:
-                new_records += 1
+            new_records += len(lldp_actions)
         else:
-            lldp_action = None
+            lldp_actions = ()
         for table in sorted(tables):
             key_columns = _MERGE_TABLES.get(table)
             if not key_columns:
@@ -1185,8 +1184,7 @@ def _plan_database_merge(
                 elif not row_conflicts:
                     duplicate_records += 1
                 conflicts.extend(row_conflicts)
-        if lldp_action is not None:
-            actions.append(lldp_action)
+        actions.extend(lldp_actions)
     return DatabaseMergePlan(
         tuple(actions),
         tuple(conflicts),
@@ -1202,17 +1200,57 @@ def _plan_database_merge(
 def _plan_return_lldp(
     local: sqlite3.Connection, base: sqlite3.Connection, returned: sqlite3.Connection,
     manifest: dict[str, object],
-) -> tuple[int, MergeAction | None, int]:
-    """Admit only one bulk-LLDP history event for a newly discovered AP."""
+) -> tuple[int, tuple[MergeAction, ...], int]:
+    """Admit one or two linked bulk-LLDP changes for a newly discovered AP."""
     count = _table_count(returned, _LLDP_RETURN_TABLE)
-    unsupported = (count, None, 0)
-    if count != 1 or _LLDP_RETURN_TABLE not in _table_names(local):
+    unsupported = (count, (), 0)
+    if count not in {1, 2} or _LLDP_RETURN_TABLE not in _table_names(local):
         return unsupported
-    row = dict(returned.execute(f"SELECT * FROM {_LLDP_RETURN_TABLE}").fetchone())
+    if not {"ap_entities", "ac_fit_ap_resources"} <= _table_names(base):
+        return unsupported
+    if not {"ap_entities", "ac_fit_ap_resources", "collect_runs", "devices"} <= _table_names(returned):
+        return unsupported
+    rows = [dict(row) for row in returned.execute(
+        f"SELECT * FROM {_LLDP_RETURN_TABLE} ORDER BY changed_at",
+    )]
+    plans = tuple(_returned_lldp_event(returned, manifest, row) for row in rows)
+    if any(item is None for item in plans):
+        return unsupported
+    actions = tuple(item for item in plans if item is not None)
+    latest = actions[-1]
+    ac, ap, run_id = latest.key_values
+    if len(actions) == 2 and not _consecutive_returned_lldp(actions):
+        return unsupported
+    if base.execute("SELECT 1 FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone():
+        return unsupported
+    resource = returned.execute(
+        "SELECT ac_device_uuid, collect_run_uuid, ap_mac FROM ac_fit_ap_resources WHERE ap_uuid=? LIMIT 2", (ap,),
+    ).fetchall()
+    entity = returned.execute("SELECT site_id FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone()
+    if (
+        len(resource) != 1
+        or tuple(resource[0]) != (ac, run_id, rows[-1]["ap_mac"])
+        or not entity or entity[0] != manifest.get("site_id")
+        or not returned.execute("SELECT 1 FROM devices WHERE device_uuid=?", (ac,)).fetchone()
+    ):
+        return unsupported
+    existing = _return_lldp_rows(local, ap)
+    if existing:
+        old_by_run = {row["collect_run_uuid"]: _comparable_row(row) for row in existing}
+        new_by_run = {row["collect_run_uuid"]: _comparable_row(row) for row in rows}
+        return (0, (), count) if len(existing) == count and old_by_run == new_by_run else unsupported
+    if "ap_entities" not in _table_names(local) or local.execute("SELECT 1 FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone():
+        return unsupported
+    return 0, actions, 0
+
+
+def _returned_lldp_event(
+    returned: sqlite3.Connection, manifest: dict[str, object], row: dict[str, object],
+) -> MergeAction | None:
     ac, ap, run_id = (row.get(key) for key in ("ac_device_uuid", "ap_uuid", "collect_run_uuid"))
     if any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", item)
            for item in (ac, ap, run_id)):
-        return unsupported
+        return None
     digest_of_state = row.get("state_fingerprint")
     state = row.get("state_json")
     if (
@@ -1222,52 +1260,79 @@ def _plan_return_lldp(
         or not row.get("neighbor_mac_normalized") or not row.get("neighbor_interface_normalized")
         or not isinstance(state, str) or hashlib.sha256(state.encode()).hexdigest() != digest_of_state
     ):
-        return unsupported
-    if not {"ap_entities", "ac_fit_ap_resources"} <= _table_names(base):
-        return unsupported
-    if base.execute("SELECT 1 FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone():
-        return unsupported
-    if not {"ap_entities", "ac_fit_ap_resources", "collect_runs", "devices"} <= _table_names(returned):
-        return unsupported
-    resource = returned.execute(
-        "SELECT ac_device_uuid, collect_run_uuid FROM ac_fit_ap_resources WHERE ap_uuid=? LIMIT 2", (ap,),
-    ).fetchall()
-    entity = returned.execute("SELECT site_id FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone()
-    if len(resource) != 1 or tuple(resource[0]) != (ac, run_id) or not entity or entity[0] != manifest.get("site_id"):
-        return unsupported
-    if not returned.execute("SELECT 1 FROM devices WHERE device_uuid=?", (ac,)).fetchone():
-        return unsupported
+        return None
     raw_dir = f"files/rail_transit/trackside_ap/raw/ac/{run_id}"
     raw = f"{raw_dir}/{ac}.log"
-    run = returned.execute(
-        "SELECT collect_type, status, raw_log_dir FROM collect_runs WHERE collect_run_uuid=?", (run_id,),
-    ).fetchone()
-    if not run or tuple(run) != ("fit_ap_resources", "success", raw_dir) or row.get("raw_log_path") != raw:
-        return unsupported
+    if not _returned_lldp_run_matches(returned, run_id, raw_dir) or row.get("raw_log_path") != raw:
+        return None
     file_entries = manifest.get("file_entries")
     if not isinstance(file_entries, list):
-        return unsupported
+        return None
     entries = [item for item in file_entries if isinstance(item, dict) and item.get("relative_path") == raw]
     checksums = manifest.get("checksums")
     digest = entries[0].get("sha256") if len(entries) == 1 else None
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-        return unsupported
+        return None
     payload = f"return/files/{digest}"
     if entries[0].get("payload") != payload or not isinstance(checksums, dict) or checksums.get(payload) != digest:
-        return unsupported
-    existing = _return_lldp_rows(local, ap)
-    if existing:
-        return (0, None, 1) if len(existing) == 1 and _comparable_row(existing[0]) == _comparable_row(row) else unsupported
-    if "ap_entities" not in _table_names(local) or local.execute("SELECT 1 FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone():
-        return unsupported
+        return None
     keys = ("ac_device_uuid", "ap_uuid", "collect_run_uuid")
-    return 0, MergeAction(_LLDP_RETURN_TABLE, keys, (ac, ap, run_id), _writable_row(row), {}, digest), 0
+    return MergeAction(_LLDP_RETURN_TABLE, keys, (ac, ap, run_id), _writable_row(row), {}, digest)
+
+
+def _returned_lldp_run_matches(connection: sqlite3.Connection, run_id: object, raw_dir: str) -> bool:
+    run = connection.execute(
+        "SELECT collect_type, status, raw_log_dir FROM collect_runs WHERE collect_run_uuid=?", (run_id,),
+    ).fetchone()
+    return run is not None and tuple(run) == ("fit_ap_resources", "success", raw_dir)
+
+
+def _consecutive_returned_lldp(actions: tuple[MergeAction, ...]) -> bool:
+    previous, latest = actions
+    if previous.key_values[:2] != latest.key_values[:2] or previous.key_values[2] == latest.key_values[2]:
+        return False
+    first = previous.insert_values or {}
+    second = latest.insert_values or {}
+    try:
+        start = datetime.fromisoformat(str(first.get("changed_at")))
+        end = datetime.fromisoformat(str(second.get("changed_at")))
+    except ValueError:
+        return False
+    return (
+        start.utcoffset() is not None and end.utcoffset() is not None and start < end
+        and first["ap_mac"] == second["ap_mac"]
+        and first["state_json"] == second["previous_state_json"]
+        and first["state_fingerprint"] != second["state_fingerprint"]
+    )
 
 
 def _return_lldp_rows(connection: sqlite3.Connection, ap: object) -> list[dict[str, object]]:
     return [dict(row) for row in connection.execute(
-        "SELECT * FROM fit_ap_lldp_history WHERE ap_uuid=? LIMIT 2", (ap,),
+        "SELECT * FROM fit_ap_lldp_history WHERE ap_uuid=? LIMIT 3", (ap,),
     )]
+
+
+def _apply_return_lldp_batch(connection: sqlite3.Connection, actions: tuple[MergeAction, ...]) -> int:
+    if not actions:
+        return 0
+    ac, ap, run = actions[-1].key_values
+    latest = actions[-1].insert_values or {}
+    linked = connection.execute(
+        "SELECT ac_device_uuid, collect_run_uuid, ap_mac FROM ac_fit_ap_resources WHERE ap_uuid=? LIMIT 2",
+        (ap,),
+    ).fetchall()
+    if len(linked) != 1 or tuple(linked[0]) != (ac, run, latest["ap_mac"]) or _return_lldp_rows(connection, ap):
+        _raise("SITE_IMPORT_LLDP_EVIDENCE_CONFLICT", "接收局点 AP 的身份或历史与回传证据不一致。")
+    if any(
+        not _returned_lldp_run_matches(connection, action.key_values[2], f"files/rail_transit/trackside_ap/raw/ac/{action.key_values[2]}")
+        for action in actions
+    ):
+        _raise("SITE_IMPORT_LLDP_EVIDENCE_CONFLICT", "接收局点缺少与回传 LLDP 对应的已成功采集轮次。")
+    # This check and the complete insert group share the devices transaction;
+    # no Current/projection helper is called, so no retention is triggered.
+    for action in actions:
+        _insert_row(connection, _LLDP_RETURN_TABLE, action.insert_values or {}, skip={"id"})
+    return len(actions)
 
 
 def _require_returned_lldp_raw(site_root: Path, plan: DatabaseMergePlan) -> None:
@@ -1420,19 +1485,10 @@ def _apply_database_plan(
                 )
             rail_enabled = "rail_device_engineering" in _table_names(connection)
             for action in plan.actions:
+                if action.table == _LLDP_RETURN_TABLE:
+                    continue
                 engineering = {}
                 if action.insert_values is not None:
-                    if action.table == _LLDP_RETURN_TABLE:
-                        ac, ap, run = action.key_values
-                        linked = connection.execute(
-                            "SELECT collect_run_uuid, ap_mac FROM ac_fit_ap_resources WHERE ac_device_uuid=? AND ap_uuid=?",
-                            (ac, ap),
-                        ).fetchone()
-                        if (
-                            not linked or tuple(linked) != (run, action.insert_values["ap_mac"])
-                            or _return_lldp_rows(connection, ap)
-                        ):
-                            _raise("SITE_IMPORT_LLDP_EVIDENCE_CONFLICT", "接收局点 AP 的身份或历史与回传证据不一致。")
                     values, engineering = _split_device_engineering(action, action.insert_values, rail_enabled)
                     columns = sorted(values)
                     connection.execute(
@@ -1506,6 +1562,9 @@ def _apply_database_plan(
                 if engineering and table != "rail_device_engineering":
                     save_device_engineering(connection, entity_id, local.parent.parent.name, **engineering)
                 updated += 1
+            inserted += _apply_return_lldp_batch(
+                connection, tuple(action for action in plan.actions if action.table == _LLDP_RETURN_TABLE),
+            )
             for ap_uuid, previous in before.items():
                 current = _rail_engineering_snapshot(connection, ap_uuid)
                 if previous != current:
