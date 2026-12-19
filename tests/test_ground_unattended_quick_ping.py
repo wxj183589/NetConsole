@@ -738,7 +738,19 @@ def test_quick_ping_close_visits_active_runs_older_than_list_window(tmp_path: Pa
         started_at="2026-11-06T00:00:00+08:00",
     )
     # A local dispatcher is alive; restored foreign owners have no local thread.
-    old_active._thread = type("AliveThread", (), {"is_alive": lambda self: True})()
+    stopped: list[str] = []
+
+    class AliveThread:
+        alive = True
+
+        def is_alive(self):
+            return self.alive
+
+        def join(self, *, timeout):
+            assert timeout >= 0 and stopped == [old_active.run_id]
+            self.alive = False
+
+    old_active._thread = AliveThread()
     service._runs[old_active.run_id] = old_active
     for index in range(501):
         run = QuickPingRun(
@@ -751,8 +763,11 @@ def test_quick_ping_close_visits_active_runs_older_than_list_window(tmp_path: Pa
             started_at=f"2026-11-06T00:{index // 60:02d}:{index % 60:02d}+08:00",
         )
         service._runs[run.run_id] = run
-    stopped: list[str] = []
-    monkeypatch.setattr(service, "stop", lambda run_id: stopped.append(run_id))
+    def signal(run_id, *, wait_seconds):
+        assert wait_seconds == 0
+        stopped.append(run_id)
+
+    monkeypatch.setattr(service, "stop", signal)
 
     service.close()
 

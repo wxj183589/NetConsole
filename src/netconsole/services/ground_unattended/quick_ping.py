@@ -26,7 +26,9 @@ from typing import Any, Callable, Iterator
 
 from netconsole.services.ground_unattended.byte_digest import file_sha256 as _file_sha256
 from netconsole.core.ping.fping_v5_models import FpingV5Sample
-from netconsole.core.ping.fping_v5_runner import FpingOutputError, run_fping_v5_json
+from netconsole.core.ping.fping_v5_runner import (
+    FpingOutputError, FpingProcessExitUnconfirmed, run_fping_v5_json,
+)
 from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.services.ground_unattended.quick_ping_v2 import QuickPingOutputScope, QuickPingV2Output
 from netconsole.core.paths import PathResolver
@@ -376,6 +378,7 @@ class QuickPingService:
         with startup_profile().stage("ground.quick_ping_restore"):
             self._restore_runs()
         self._maintenance_stop = threading.Event()
+        self._unconfirmed_child_exit = threading.Event()
         self._maintenance_thread: threading.Thread | None = None
         if self.repository is not None:
             self._maintenance_thread = threading.Thread(
@@ -426,6 +429,8 @@ class QuickPingService:
                 )
             fping_path = resolution.effective_path
         with self._lock:
+            if self._maintenance_stop.is_set():
+                raise QuickPingError("QUICK_PING_SHUTDOWN", "快速 Ping 服务正在关闭", status_code=503)
             self._recover_reservations()
             for cached_id in list(self._runs):
                 self.status(cached_id)
@@ -722,18 +727,26 @@ class QuickPingService:
                 result["total"] = total
         return result
 
-    def close(self) -> None:
-        self._maintenance_stop.set()
-        if self._maintenance_thread is not None:
-            self._maintenance_thread.join(timeout=5)
+    def close(self, *, wait_seconds: float = 5.0) -> None:
+        deadline = time.monotonic() + max(0.0, float(wait_seconds))
         with self._lock:
-            active_runs = [run for run in self._runs.values() if run._thread is not None and run._thread.is_alive()]
-        for run in active_runs:
-            if run.state in {"RUNNING", "STOPPING"}:
-                try:
-                    self.stop(run.run_id)
-                except QuickPingError:
-                    continue
+            self._maintenance_stop.set()
+            runs = tuple(self._runs.values())
+        for run in runs:
+            if run._thread is not None and run._thread.is_alive() and run.state in {"RUNNING", "STOPPING"}:
+                # Signal every locally owned run before spending the shared
+                # wait budget on any one child.
+                self.stop(run.run_id, wait_seconds=0)
+        threads = [self._maintenance_thread, *(run._thread for run in runs)]
+        for thread in threads:
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if self._unconfirmed_child_exit.is_set() or any(
+            thread is not None and thread.is_alive() for thread in threads
+        ) or any(
+            target.get("_close_confirmed") is False for run in runs for target in run.target_runtime.values()
+        ):
+            raise RuntimeError("Quick Ping child exit or Raw drain was not confirmed")
 
     def _reserve_ips(self, run_id: str, ips: list[str]) -> None:
         with self._reservation_guard:
@@ -832,7 +845,8 @@ class QuickPingService:
                 run.state = "STOPPING"
                 states = {value["state"] for value in run.target_runtime.values()}
                 terminal = "FAILED" if "FAILED" in states else "CANCELLED" if "CANCELLED" in states else "COMPLETED"
-                if run._time_limit_reached and not any(v.get("raw_failed") for v in run.target_runtime.values()):
+                if (run._time_limit_reached and "FAILED" not in states
+                        and not any(v.get("raw_failed") for v in run.target_runtime.values())):
                     terminal = "TIME_LIMIT"
         except Exception as exc:
             run._stop_event.set()
@@ -923,6 +937,12 @@ class QuickPingService:
                 self._record_sample(run, writer, sample)
             if run._target_stops[ip].is_set():
                 terminal = "CANCELLED"
+        except FpingProcessExitUnconfirmed as exc:
+            self._unconfirmed_child_exit.set()
+            closed, terminal, error = False, "FAILED", str(exc)
+            with run._lock:
+                if runtime.get("raw_received", 0) > runtime.get("raw_persisted", 0):
+                    runtime["raw_failed"] = True
         except FpingOutputError as exc:
             with run._lock:
                 runtime["raw_failed"] = True
@@ -933,10 +953,14 @@ class QuickPingService:
         finally:
             try:
                 close = getattr(stream, "close", None)
-                if callable(close):
-                    close()
-                writer.close()
+                try:
+                    if callable(close):
+                        close()
+                finally:
+                    writer.close()
             except Exception as exc:
+                if isinstance(exc, FpingProcessExitUnconfirmed):
+                    self._unconfirmed_child_exit.set()
                 closed, terminal, error = False, "FAILED", f"runner/writer close failed: {exc}"
             with run._lock:
                 runtime.update(state=terminal, ended_at=_now(), error=error)

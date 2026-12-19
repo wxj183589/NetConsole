@@ -31,12 +31,18 @@ def isolated(tmp_path, monkeypatch):
 def install_child(monkeypatch, root, payloads):
     processes = []
 
+    class RawPipe(io.BytesIO):
+        def close(self):
+            if not self.closed:
+                self.bytes_read = self.tell()
+            super().close()
+
     class Process:
         pid = 42939
 
         def __init__(self, args, *, text, stderr, **_options):
             assert not text and stderr == runner.subprocess.STDOUT
-            self.stdout = io.BytesIO(payloads[args[-1]])
+            self.stdout = RawPipe(payloads[args[-1]])
             processes.append(self)
 
         def poll(self):
@@ -133,6 +139,102 @@ def test_stop_during_write_drains_one_record_and_durability_failure_wins(isolate
     assert run.target_runtime[ip]["raw_failed"] is bad_receipt
 
 
+@pytest.mark.parametrize(("exit_confirmed", "deadline_reached"), [(True, False), (False, False), (False, True)])
+def test_child_exit_must_be_confirmed_even_after_raw_receipt(isolated, monkeypatch, exit_confirmed, deadline_reached):
+    from hashlib import sha256
+
+    ip = "192.0.2.76"
+    payload = b"one native output line\r\n"
+    registrations, unregistrations, saved = [], [], []
+
+    class Process:
+        pid = 42940
+
+        def __init__(self, *_args, **_kwargs):
+            self.stdout = io.BytesIO(payload)
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            if not exit_confirmed:
+                raise OSError("synthetic unconfirmed termination")
+            self.returncode = 0
+
+        def wait(self, **_kwargs):
+            return self.returncode
+
+    monkeypatch.setattr(runner, "resolve_fping_v5_paths", lambda *_: SimpleNamespace(fping_path=isolated / "NEVER_EXECUTED"))
+    monkeypatch.setattr(runner.subprocess, "Popen", Process)
+    monkeypatch.setattr(runner, "shutdown_manager", SimpleNamespace(
+        register_process=lambda proc, *_a, **_kw: registrations.append(proc),
+        unregister_process=lambda proc: unregistrations.append(proc),
+    ))
+    monkeypatch.setattr(qp, "process_identity", lambda _: "simulated")
+
+    def commit(scope, received):
+        path = isolated / "native.out"
+        atomic_write_bytes(path, received.capture.payload)
+        stored = path.read_bytes()
+        saved.append((received, sha256(stored).hexdigest()))
+        running = service.status(scope.run_id)
+        if deadline_reached:
+            service._time_limit(running)
+        else:
+            running._target_stops[scope.target_ip].set()
+        return DurableReceipt(received.key, RawObject.from_bytes(SITE, stored))
+
+    service = qp.QuickPingService(site_id="isolated", output_root=isolated,
+                                  v2_output=QuickPingV2Output("isolated", SITE, commit))
+    target = qp.QuickPingTarget(ip, mr_id="mr-id")
+    run = run_targets(service, [target])
+    status = run.target_runtime[ip]
+    assert (status["raw_received"], status["raw_persisted"], status["raw_failed"]) == (1, 1, False)
+    assert len(saved) == 1 and saved[0][1] == sha256(payload).hexdigest()
+    assert saved[0][0].capture.payload == payload
+    if exit_confirmed:
+        assert run.state == "CANCELLED" and unregistrations == registrations
+        service.close()
+    else:
+        assert run.state == "FAILED" and status["state"] == "FAILED"
+        assert not unregistrations and registrations[0].poll() is None
+        assert status["_close_confirmed"] is False
+        with pytest.raises(qp.QuickPingError) as refused:
+            service.start(targets=[target])
+        assert refused.value.code == "QUICK_PING_DUPLICATE_ACTIVE"
+        with pytest.raises(RuntimeError, match="Quick Ping"):
+            service.close()
+
+
+def test_close_refuses_to_report_shutdown_while_a_raw_receipt_is_pending(isolated, monkeypatch):
+    ip = "192.0.2.77"
+    entered, release = threading.Event(), threading.Event()
+    install_child(monkeypatch, isolated, {ip: b"pending receipt\n"})
+
+    def commit(_scope, received):
+        entered.set()
+        assert release.wait(5)
+        return DurableReceipt(received.key, RawObject.from_bytes(SITE, received.capture.payload))
+
+    service = qp.QuickPingService(site_id="isolated", output_root=isolated,
+                                  v2_output=QuickPingV2Output("isolated", SITE, commit))
+    run = service.status(service.start(targets=[qp.QuickPingTarget(ip, mr_id="mr-id")]))
+    assert run is not None and entered.wait(4)
+    try:
+        with pytest.raises(RuntimeError, match="Quick Ping"):
+            service.close(wait_seconds=0)
+        assert run.state == "STOPPING" and run._thread.is_alive()
+        with pytest.raises(qp.QuickPingError) as refused:
+            service.start(targets=[qp.QuickPingTarget("192.0.2.78", mr_id="other")])
+        assert refused.value.code == "QUICK_PING_SHUTDOWN"
+    finally:
+        release.set()
+        run._thread.join(5)
+    assert run.state == "CANCELLED" and run.target_runtime[ip]["raw_persisted"] == 1
+    service.close()
+
+
 def test_oversize_fails_before_sink_and_parser(isolated, monkeypatch):
     ip = "192.0.2.60"
     child = install_child(monkeypatch, isolated, {ip: b"x" * (runner.FPING_OUTPUT_LIMIT * 2)})
@@ -141,7 +243,8 @@ def test_oversize_fails_before_sink_and_parser(isolated, monkeypatch):
     run = run_targets(service, [qp.QuickPingTarget(ip, mr_id="mr-id")])
     assert run.state == "FAILED" and "capture incomplete" in run.error
     assert run.target_runtime[ip]["raw_failed"] and run.target_runtime[ip]["raw_persisted"] == 0
-    assert child[0].stdout.tell() == runner.FPING_OUTPUT_LIMIT + 1
+    assert child[0].stdout.closed
+    assert child[0].stdout.bytes_read == runner.FPING_OUTPUT_LIMIT + 1
 
 
 def test_binding_denies_wrong_site_mode_and_production(isolated, monkeypatch):

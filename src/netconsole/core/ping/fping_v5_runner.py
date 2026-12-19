@@ -102,6 +102,10 @@ class FpingOutputError(RuntimeError):
     """An acquired subprocess output record could not be durably accepted."""
 
 
+
+class FpingProcessExitUnconfirmed(RuntimeError):
+    """A launched child has not been confirmed exited and stays registered."""
+
 def run_fping_v5_json(
     target: str = "",
     period_ms: int = 100,
@@ -225,15 +229,27 @@ def run_fping_v5_json(
             )
     finally:
         process_done.set()
-        if process is not None:
-            _stop_process(process)
-            shutdown_manager.unregister_process(process)
-        if stop_watcher is not None:
-            stop_watcher.join(timeout=1)
-        if raw_file is not None:
-            raw_file.close()
-        if jsonl_file is not None:
-            jsonl_file.close()
+        try:
+            if stop_watcher is not None and stop_watcher.ident is not None:
+                stop_watcher.join(timeout=4.5)
+            if process is not None:
+                if stop_watcher is not None and stop_watcher.is_alive():
+                    raise FpingProcessExitUnconfirmed("fping stop is still in progress")
+                try:
+                    _stop_process(process)
+                except Exception as exc:
+                    if process.poll() is None:
+                        raise FpingProcessExitUnconfirmed("fping exit was not confirmed") from exc
+                if process.poll() is None:
+                    raise FpingProcessExitUnconfirmed("fping exit was not confirmed")
+                shutdown_manager.unregister_process(process)
+        finally:
+            if process is not None and process.stdout is not None:
+                process.stdout.close()
+            if raw_file is not None:
+                raw_file.close()
+            if jsonl_file is not None:
+                jsonl_file.close()
 
 
 def _combined_output(result: subprocess.CompletedProcess[str]) -> str:
@@ -265,5 +281,10 @@ def _watch_stop_event(
 ) -> None:
     while not process_done.wait(0.05):
         if stop_event.is_set():
-            _stop_process(process)
+            try:
+                _stop_process(process)
+            except Exception:
+                # The owning runner retries/validates synchronously before
+                # deregistration; a watcher exception is not exit evidence.
+                pass
             return

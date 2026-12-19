@@ -431,7 +431,7 @@ def test_desktop_playback_remains_ready_across_site_rebind(
             assert_playback_ready()
 
 
-@pytest.mark.parametrize("failure", ["none", "old-stop", "new-start", "new-stop", "restore-start"])
+@pytest.mark.parametrize("failure", ["none", "old-stop", "old-quick-ping", "new-start", "new-stop", "restore-start"])
 def test_desktop_ground_handoff_drains_old_workers_before_starting_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
@@ -442,6 +442,7 @@ def test_desktop_ground_handoff_drains_old_workers_before_starting_target(
     from netconsole.services.ground_unattended.heartbeat_supervisor import (
         HeartbeatSupervisor,
     )
+    from netconsole.services.ground_unattended.quick_ping import QuickPingService
 
     monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "enabled")
     monkeypatch.setattr(main, "find_iperf_tool", lambda _paths: None)
@@ -474,6 +475,14 @@ def test_desktop_ground_handoff_drains_old_workers_before_starting_target(
             raise RuntimeError("synthetic drain failure")
         active.discard((site, kind))
 
+    original_close = QuickPingService.close
+
+    def close_quick_ping(service, **kwargs):
+        if armed and failure == "old-quick-ping" and service.site_id == "demo":
+            raise RuntimeError("synthetic Quick Ping child or Raw drain unconfirmed")
+        return original_close(service, **kwargs)
+
+    monkeypatch.setattr(QuickPingService, "close", close_quick_ping)
     monkeypatch.setattr(main.GroundUnattendedSupervisor, "start", lambda self: start(self, "ground"))
     monkeypatch.setattr(main.GroundUnattendedSupervisor, "close", lambda self, **_kw: close(self, "ground"))
     monkeypatch.setattr(HeartbeatSupervisor, "start", lambda self: start(self, "heartbeat"))
@@ -527,7 +536,7 @@ def test_desktop_ground_handoff_drains_old_workers_before_starting_target(
                 retried = client.post("/api/v1/sites/handoff-b/activate", json={"confirmed": True})
                 assert retried.status_code == 409
                 assert events == before_retry
-                if failure == "old-stop":
+                if failure in {"old-stop", "old-quick-ping"}:
                     assert not any(action == "start" for action, _, _ in events), events
                 else:
                     assert sum(worker.site_id == "demo" for worker in ground_starts) == 1
