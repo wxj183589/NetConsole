@@ -77,6 +77,13 @@ it('rejects a changed identity revision and discards a late context when site ch
     expect(oldContext.text()).toContain('工程区间未确认')
     expect(oldContext.text()).toContain('未返回逐行标签证据')
     expect(oldContext.find('[role="status"]').exists()).toBe(false)
+    await oldContext.get('select').setValue('unlocated')
+    expect(oldContext.text()).toContain('此范围在已返回记录中没有链路观测')
+    expect(oldContext.find('tbody').exists()).toBe(false)
+    api.mockResolvedValueOnce(reply)
+    await read(); await flushPromises()
+    expect((wrapper.get('[aria-label="同批车辆链路"] select').element as HTMLSelectElement).value).toBe('all')
+    expect(wrapper.text()).toContain('显示 0 / 0 条已返回链路观测')
     let resolve!: (value:unknown)=>void
     api.mockImplementationOnce(async () => new Promise(r => { resolve = r }))
     await read()

@@ -29,6 +29,19 @@ const scope = computed(() => {
 })
 const record = ref<Evidence | null>(null), reason = ref(''), loading = ref(false)
 const vehicleContext = ref<VehicleApContext | null>(null)
+type ScopeFilter = 'all' | VehicleApContext['items'][number]['scope_status']
+const scopeFilter = ref<ScopeFilter>('all')
+const vehicleItems = computed(() => vehicleContext.value?.items ?? [])
+const scopeCounts = computed(() => {
+  const counts: Record<ScopeFilter, number> = {
+    all: vehicleItems.value.length, same_mapping: 0, other_mapping: 0, unlocated: 0,
+  }
+  for (const item of vehicleItems.value) counts[item.scope_status] += 1
+  return counts
+})
+const visibleVehicleItems = computed(() => scopeFilter.value === 'all'
+  ? vehicleItems.value
+  : vehicleItems.value.filter(item => item.scope_status === scopeFilter.value))
 const contextLoading = ref(false)
 const contextError = ref('')
 let controller: AbortController | null = null
@@ -36,6 +49,7 @@ let contextController: AbortController | null = null
 function resetVehicleContext() {
   contextController?.abort()
   vehicleContext.value = null
+  scopeFilter.value = 'all'
   contextError.value = ''
   contextLoading.value = false
 }
@@ -139,10 +153,20 @@ const labels: Record<string, string> = {ambiguous:'存在多个身份候选', in
       <p>锚点归档标签：{{ vehicleContext.section }} · 工程区间未确认。</p>
       <p v-if="vehicleContext.section_label_status === 'archive_labels_disagree'" role="status">同一 AP 在已返回记录中的归档标签不一致，不能确认工程区间归属。</p>
       <p>AC 原样时间：{{ vehicleContext.ac_time }}。仅比较同快照的链路观测，不代表经过次数、切换或丢包。</p>
-      <p v-if="vehicleContext.truncated">只显示前 100 条该车辆记录。</p>
-      <table>
+      <p v-if="vehicleContext.truncated">只显示前 100 条该车辆记录；筛选不包含未返回的记录。</p>
+      <label>链路证据范围
+        <select v-model="scopeFilter" aria-label="链路证据范围">
+          <option value="all">全部已返回（{{ scopeCounts.all }}）</option>
+          <option value="same_mapping">同一归档 AP 映射及标签（{{ scopeCounts.same_mapping }}）</option>
+          <option value="other_mapping">其他归档映射或标签（{{ scopeCounts.other_mapping }}）</option>
+          <option value="unlocated">未定位（{{ scopeCounts.unlocated }}）</option>
+        </select>
+      </label>
+      <p aria-live="polite">显示 {{ visibleVehicleItems.length }} / {{ scopeCounts.all }} 条已返回链路观测。</p>
+      <p v-if="!visibleVehicleItems.length">此范围在已返回记录中没有链路观测。</p>
+      <table v-else>
         <thead><tr><th scope="col">归档行</th><th scope="col">端别</th><th scope="col">链路状态</th><th scope="col">RSSI 原值</th><th scope="col">范围证据</th><th scope="col">归档区间标签证据</th></tr></thead>
-        <tbody><tr v-for="item in vehicleContext.items" :key="item.link_id">
+        <tbody><tr v-for="item in visibleVehicleItems" :key="item.link_id">
           <td>{{ item.link_id }}</td><td>{{ item.car_end_label || '未明确' }}</td><td>{{ item.link_status || '未记录' }}</td>
           <td>{{ item.rssi ?? '未记录' }}</td><td>{{ vehicleScopeLabels[item.scope_status] }}</td>
           <td>{{ sectionLabelEvidence(item) }}</td>

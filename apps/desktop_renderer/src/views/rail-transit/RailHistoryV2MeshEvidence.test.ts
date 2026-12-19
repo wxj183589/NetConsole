@@ -64,5 +64,21 @@ it('opens the actual mesh archive event table and inspects only the selected rec
     expect(visible[2]!.text()).toContain('<未证区间> · 同一 AP 的归档标签不一致')
     expect(visible[2]!.html()).toContain('&lt;未证区间&gt;')
     expect(visible[3]!.text()).toContain('C/D · 仅有归档标签')
+    const scope = context.get('select[aria-label="链路证据范围"]')
+    expect(scope.findAll('option').map(option => option.text())).toEqual([
+      '全部已返回（4）', '同一归档 AP 映射及标签（1）', '其他归档映射或标签（2）', '未定位（1）',
+    ])
+    await scope.setValue('same_mapping')
+    expect(context.findAll('tbody tr').map(row => row.get('td').text())).toEqual(['9'])
+    expect(context.get('[aria-live="polite"]').text()).toContain('1 / 4')
+    expect(context.get('[role="status"]').text()).toContain('归档标签不一致')
+    expect(context.text()).toContain('筛选不包含未返回的记录')
+    await scope.setValue('other_mapping')
+    expect(context.findAll('tbody tr').map(row => row.get('td').text())).toEqual(['11', '12'])
+    await scope.setValue('unlocated')
+    expect(context.findAll('tbody tr').map(row => row.get('td').text())).toEqual(['10'])
+    await scope.setValue('all')
+    expect(context.findAll('tbody tr').map(row => row.get('td').text())).toEqual(['9', '10', '11', '12'])
+    expect(requests).toHaveLength(2)
   } finally { w.unmount(); clearSiteContext() }
 })
