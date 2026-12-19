@@ -21,6 +21,7 @@ from netconsole.core.database import Database
 from netconsole.core.optical_severity_engine import display_optical_status
 from netconsole.core.paths import PathResolver
 from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.storage.lldp_retention import upsert_lldp_current_and_history
 from netconsole.models.device import Device
 from netconsole.repositories.ac_repository import AcRepository, TRACKSIDE_AP_PLAN_MODE
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
@@ -465,6 +466,56 @@ def test_trackside_ap_sample_freshness_uses_dom_time_not_business_update(tmp_pat
         source[abnormal[0].index("AP名称")] for source in abnormal[1:] if source[0] is not None
     }
     assert (row["ap_name"] in abnormal_aps) is (sample_age == "fresh")
+
+
+def test_trackside_selected_offline_ledger_keeps_current_station_and_historical_neighbor(tmp_path):
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    keys = seed(paths)
+    db = Database(paths.site_db_path(SITE))
+    devices = DeviceRepository(db)
+    historical_switch = devices.get_by_uuid(keys["f21-main"])
+    assert historical_switch is not None
+    historical_switch.name = "F21-historical-station-switch"
+    devices.update(historical_switch)
+    sampled_at = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+    with closing(db.connect()) as conn, conn:
+        upsert_lldp_current_and_history(conn, {
+            "ac_device_uuid": "f21-simulated-controller", "ap_uuid": "F21-AP-3",
+            "ap_name": "F21-AP-3", "ap_mac": "0200-0000-2103",
+            "local_interface": "GE1/0/1", "neighbor_device_name": historical_switch.name,
+            "neighbor_mac": "0200-0000-9901", "neighbor_interface": "GE1/0/19",
+            "collected_at": sampled_at,
+        })
+    app = create_app(
+        RuntimeMode.TEST, paths=paths, agent_service=_NoopAsyncService(),
+        traffic_service=_NoopAsyncService(), frontend_dist=tmp_path / "absent",
+    )
+    export = FakeExportProcessAdapter(app.state.task_service)
+    app.state.rail_transit_web_application_service = RailTransitWebApplicationService(
+        paths, app.state.task_service, process_adapter=FakeLocalProcessAdapter(app.state.task_service),
+        export_adapter=export,
+    )
+    for feature in ("module.trackside_ap", "capability.trackside_ap.export", "capability.rail_transit.task_control"):
+        _enable_feature(app, feature)
+    with TestClient(app) as client:
+        yard = current_workbook(client, app, export, stations=["试验停车场"])
+        history_station = current_workbook(client, app, export, stations=["同名地点"])
+
+    headers, *rows = yard["AP离线台账"]
+    ap = next(dict(zip(headers, row)) for row in rows if row[headers.index("AP名称")] == "F21-AP-3")
+    assert ap["归属站点"] == "试验停车场"
+    assert ap["历史邻居交换机"] == historical_switch.name
+    assert ap["历史邻居接口"] == "GE1/0/19"
+    headers, *rows = history_station["AP离线台账"]
+    assert all(row[headers.index("AP名称")] != "F21-AP-3" for row in rows)
+    for workbook in (yard, history_station):
+        assert len(workbook["轨旁AP业务"][0]) == 12
+    stats_headers, stats_values = yard["AP离线情况"][:2]
+    stats = dict(zip(stats_headers, stats_values))
+    assert stats["AP总数"] == "1" and stats["离线AP数"] == "1"
+    assert stats["有历史LLDP记录"] == "1"
+    snapshot = TracksideApWpsSyncService(paths)._build_snapshot(SITE, stations=["试验停车场"])
+    assert snapshot["workbook"]["offline_ledger_rows"][0]["last_lldp_at"] == sampled_at
 
 
 @pytest.mark.parametrize("state", ["fresh", "stale", "failed", "different_mac"])

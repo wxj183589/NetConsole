@@ -114,7 +114,17 @@ def build_offline_ap_ledger(
         switch_device = _historical_switch_device(lldp, device_lookup)
         switch_interface = _historical_switch_interface(lldp)
         has_lldp = bool(lldp)
-        site = normalize_station_value(switch_device) or normalize_station_value(resource) or UNASSIGNED_SITE_TEXT
+        # The trackside scope already resolved this AP to a stable station.
+        # Historical LLDP still describes the neighbor, not the AP's current ownership.
+        scoped_station = (
+            str(resource.get("site") or "").strip()
+            if resource.get("_scope_reference_id") and resource.get("station_id")
+            else ""
+        )
+        site = (
+            scoped_station or normalize_station_value(switch_device)
+            or normalize_station_value(resource) or UNASSIGNED_SITE_TEXT
+        )
         ledger.append(
             {
                 "ap_uuid": resource.get("ap_uuid"),
