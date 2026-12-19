@@ -2190,6 +2190,33 @@ def test_online_mr_parse_metadata_cache_valid_and_invalidates_on_raw_change(tmp_
     assert OnlineMrDiagnosisParser(session.session_dir).cached_summary_if_valid() is None
 
 
+def test_compat_chart_data_xlsx_keeps_first_seen_axis_and_last_series_value(tmp_path: Path) -> None:
+    from contextlib import closing
+
+    from openpyxl import Workbook, load_workbook
+
+    from netconsole.services.online_mr_chart_builder import ChartData, ChartSeries
+
+    output = tmp_path / "synthetic-chart.xlsx"
+    workbook = Workbook()
+    chart = ChartData("合成数据", "指标", [
+        ChartSeries("A", [("第三", 30), (42, 7), ("第一", 10), (42, 8)]),
+        ChartSeries("B", [("第一", 11), ("第二", 20), ("第三", None), ("第二", 21)]),
+        ChartSeries("no-data", []),
+    ])
+    OnlineMrAnalysisReportExporter()._write_chart_data(workbook.active, chart)
+    workbook.save(output)
+    workbook.close()
+    with closing(load_workbook(output, read_only=True)) as exported:
+        assert list(exported.active.values) == [
+            ("时间/类别", "A", "B", "no-data"),
+            ("第三", 30, None, None),
+            (42, 8, None, None),
+            ("第一", 10, 11, None),
+            ("第二", None, 21, None),
+        ]
+
+
 def test_online_mr_chart_builder_active_rssi_switch_empty_link_and_export(tmp_path: Path) -> None:
     paths, config = _config(tmp_path)
     session = OnlineMrSessionStore(paths).create_session(config)

@@ -446,12 +446,8 @@ class OnlineMrAnalysisReportExporter:
     def _write_chart_data(self, sheet, chart_data: ChartData) -> None:
         headers = ["时间/类别"] + [series.name for series in chart_data.series]
         sheet.append(headers)
-        x_values: list[object] = []
-        for series in chart_data.series:
-            for x_value, _y_value in series.points:
-                if x_value not in x_values:
-                    x_values.append(x_value)
         values_by_series = [{x: y for x, y in series.points} for series in chart_data.series]
+        x_values = dict.fromkeys(x for values in values_by_series for x in values)
         for x_value in x_values:
             sheet.append([x_value] + [values.get(x_value) for values in values_by_series])
 
