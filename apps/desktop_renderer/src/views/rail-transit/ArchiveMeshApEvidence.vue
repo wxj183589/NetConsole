@@ -16,6 +16,7 @@ interface VehicleApContext extends Evidence {
     link_id: number; car_end_label: string | null; link_status: string | null; rssi: number | null
     scope_status: 'same_mapping' | 'other_mapping' | 'unlocated'
     section_label?: string | null; section_label_status?: ArchiveSectionLabelStatus
+    ap_identity_status?: 'archive_match_without_label'
   }>
   truncated: boolean
 }
@@ -94,6 +95,13 @@ const vehicleScopeLabels: Record<VehicleApContext['items'][number]['scope_status
   unlocated: '未定位，不归入此 AP 或区间标签',
 }
 
+function vehicleScopeEvidence(item: VehicleApContext['items'][number]): string {
+  if (item.scope_status === 'unlocated' && item.section_label_status === 'archive_label_missing'
+      && item.ap_identity_status === 'archive_match_without_label')
+    return '归档 AP 身份已匹配，未记录区间标签；不计入锚点范围'
+  return vehicleScopeLabels[item.scope_status]
+}
+
 function sectionLabelEvidence(item: VehicleApContext['items'][number]): string {
   const label = typeof item.section_label === 'string' && item.section_label ? item.section_label : ''
   switch (item.section_label_status) {
@@ -168,7 +176,7 @@ const labels: Record<string, string> = {ambiguous:'存在多个身份候选', in
         <thead><tr><th scope="col">归档行</th><th scope="col">端别</th><th scope="col">链路状态</th><th scope="col">RSSI 原值</th><th scope="col">范围证据</th><th scope="col">归档区间标签证据</th></tr></thead>
         <tbody><tr v-for="item in visibleVehicleItems" :key="item.link_id">
           <td>{{ item.link_id }}</td><td>{{ item.car_end_label || '未明确' }}</td><td>{{ item.link_status || '未记录' }}</td>
-          <td>{{ item.rssi ?? '未记录' }}</td><td>{{ vehicleScopeLabels[item.scope_status] }}</td>
+          <td>{{ item.rssi ?? '未记录' }}</td><td>{{ vehicleScopeEvidence(item) }}</td>
           <td>{{ sectionLabelEvidence(item) }}</td>
         </tr></tbody>
       </table>

@@ -277,6 +277,8 @@ def test_product_vehicle_context_uses_same_source_clock_train_and_mapping(tmp_pa
         assert items[7]["section_label_status"] == items[8]["section_label_status"] == "archive_labels_disagree"
         assert items[8]["section_label"] == "A/B"
         assert all(items[i]["section_label"] is None for i in (3, 6, 14))
+        assert items[6]["ap_identity_status"] == "archive_match_without_label"
+        assert all("ap_identity_status" not in items[i] for i in (1, 3, 8, 14))
         assert all(items[i]["section_label_status"] == "archive_label_missing" for i in (3, 6, 14))
         assert inspect(9).status_code == 422  # Anchor clock contradicts its snapshot.
         assert inspect(6).status_code == 422  # Anchor has no recorded section.

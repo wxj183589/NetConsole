@@ -80,6 +80,22 @@ it('rejects a changed identity revision and discards a late context when site ch
     await oldContext.get('select').setValue('unlocated')
     expect(oldContext.text()).toContain('此范围在已返回记录中没有链路观测')
     expect(oldContext.find('tbody').exists()).toBe(false)
+    api.mockResolvedValueOnce({...reply, items:[
+      {link_id:6, scope_status:'unlocated', section_label:null, section_label_status:'archive_label_missing',
+        ap_identity_status:'archive_match_without_label'},
+      {link_id:7, scope_status:'unlocated', section_label:null, section_label_status:'archive_label_missing'},
+      {link_id:8, scope_status:'unlocated', section_label:null, section_label_status:'archive_label_missing',
+        ap_identity_status:'unknown_future_value'},
+    ]})
+    await read(); await flushPromises()
+    const scoped = wrapper.get('[aria-label="同批车辆链路"]')
+    await scoped.get('select').setValue('unlocated')
+    expect(scoped.text()).toContain('未定位（3）')
+    const [confirmed, legacy, unknown] = scoped.findAll('tbody tr')
+    expect(confirmed!.text()).toContain('归档 AP 身份已匹配，未记录区间标签；不计入锚点范围')
+    expect(confirmed!.text()).not.toContain('同一归档 AP')
+    expect(legacy!.text()).toContain('未定位，不归入此 AP 或区间标签')
+    expect(unknown!.text()).toContain('未定位，不归入此 AP 或区间标签')
     api.mockResolvedValueOnce(reply)
     await read(); await flushPromises()
     expect((wrapper.get('[aria-label="同批车辆链路"] select').element as HTMLSelectElement).value).toBe('all')

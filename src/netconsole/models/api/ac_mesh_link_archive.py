@@ -89,6 +89,9 @@ class AcMeshArchiveVehicleApObservationDTO(ApiModel):
     scope_status: Literal["same_mapping", "other_mapping", "unlocated"]
     section_label: str | None
     section_label_status: ArchiveSectionLabelStatus
+    ap_identity_status: Literal["archive_match_without_label"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class AcMeshArchiveVehicleApContextDTO(AcMeshArchiveApEvidenceDTO):

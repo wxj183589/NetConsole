@@ -508,6 +508,8 @@ class AcMeshLinkArchiveReader:
             ),
             "section_label": mapping[-1] if mapping else None,
             "section_label_status": _section_label_status(mapping, labels),
+            **({"ap_identity_status": "archive_match_without_label"}
+               if projected["resolution"] == "matched" and projected["section"] is None else {}),
         } for candidate, projected, mapping in observations]
         return {
             "site_id": self.site_id, "link_id": link_id, "snapshot_id": snapshot_id,
