@@ -433,3 +433,28 @@ def test_actual_synthetic_syslog_child_shutdown_drains_running_job(replay_env):
     assert terminal["progress"]["received"] == terminal["progress"]["persisted"] == 1
     with pytest.raises(OSError):
         _request(port, "/api/health")
+
+
+
+@pytest.mark.parametrize("case", ["production-name", "other-run", "other-authority", "explicit-null", "replay-mode"])
+def test_synthetic_syslog_refuses_unenrolled_private_handshake_alias(replay_env, case):
+    active, _ = replay_env
+    alias = "hzl10"
+    options = _SYSLOG_MODE
+    if case == "other-run":
+        wrong = active.parent.with_name("different-run") / "active"
+        alias = "fixture-" + sha256(f"netconsole-syslog-fixture-v1\0{wrong}\0{_SITE}".encode()).hexdigest()[:24]
+    if case == "other-authority":
+        alias = "fixture-" + sha256(f"netconsole-syslog-fixture-v1\0{active}\0{UUID(int=2)}".encode()).hexdigest()[:24]
+    if case == "explicit-null":
+        alias = None
+    if case == "replay-mode":
+        options = _MODE
+    process = subprocess.run(
+        _PROGRAM + options, input=_handshake(synthetic_syslog_alias=alias),
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert process.returncode == 3, process.stderr
+    assert [event["event"] for event in _events(process.stdout)] == ["netconsole.electron_backend.startup_failed"]
+    assert not (active.parent / "ground-run-ledger").exists()
+    assert not (active.parent / "v2-capture").exists() and not any(active.iterdir())

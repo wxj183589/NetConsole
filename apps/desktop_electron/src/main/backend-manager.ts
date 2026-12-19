@@ -1,6 +1,6 @@
 import { spawn as spawnChild } from 'node:child_process'
 import type { SpawnOptionsWithoutStdio } from 'node:child_process'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { delimiter, dirname, isAbsolute, resolve } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
@@ -143,6 +143,10 @@ interface IsolatedSidecarScope {
   authoritySite: string
 }
 
+interface SyntheticSyslogScope extends IsolatedSidecarScope {
+  bindFixtureSite?: true
+}
+
 interface TerminalReplayDescriptor extends IsolatedSidecarScope {
   terminalPin: GroundTerminalPin
   /** Trusted launcher resolves only after its writer has exited successfully. */
@@ -159,7 +163,7 @@ interface IsolatedSidecarHost {
 type IsolatedSidecarHarness = Pick<PythonBackendManagerOptions, 'spawnProcess' | 'fetchImpl' | 'delay'>
 type IsolatedSidecar =
   | { kind: 'terminal-replay'; pin: GroundTerminalPin }
-  | { kind: 'synthetic-syslog' }
+  | { kind: 'synthetic-syslog'; fixtureAlias?: string }
 type SidecarControl = { start: () => Promise<BackendRuntimeInfo>; stop: () => Promise<void> }
 
 function copyGroundTerminalPin(pin: GroundTerminalPin): GroundTerminalPin {
@@ -263,16 +267,26 @@ export class PythonBackendManager {
     })
   }
 
-  /** Explicit source-dev launch for the fixed single demo Syslog fixture. */
+  /** Explicit source-dev launch for a fixed synthetic Syslog fixture. */
   static syntheticSyslogSidecar(
     host: IsolatedSidecarHost,
-    scope: IsolatedSidecarScope,
+    scope: SyntheticSyslogScope,
     harness: IsolatedSidecarHarness = {},
-  ): SidecarControl {
-    if (Object.keys(scope).sort().join(',') !== 'activeDataRoot,authoritySite') {
+  ): SidecarControl & { readonly siteAlias: string } {
+    const keys = Object.keys(scope).sort().join(',')
+    if (keys !== 'activeDataRoot,authoritySite'
+        && !(keys === 'activeDataRoot,authoritySite,bindFixtureSite' && scope.bindFixtureSite === true)) {
       throw new Error('Synthetic Syslog sidecar accepts only an enrolled isolated scope')
     }
-    return this.sidecarControl(this.createIsolatedSidecar(host, scope, { kind: 'synthetic-syslog' }, harness))
+    // A fixture alias is derived, not caller-selectable. The child verifies
+    // this against its approved canonical data root and the repository authority.
+    const fixtureAlias = scope.bindFixtureSite
+      ? 'fixture-' + createHash('sha256')
+        .update(`netconsole-syslog-fixture-v1\0${scope.activeDataRoot}\0${scope.authoritySite}`)
+        .digest('hex').slice(0, 24)
+      : undefined
+    const manager = this.createIsolatedSidecar(host, scope, { kind: 'synthetic-syslog', fixtureAlias }, harness)
+    return Object.freeze({ ...this.sidecarControl(manager), siteAlias: fixtureAlias ?? 'demo' })
   }
 
   private static createIsolatedSidecar(
@@ -530,6 +544,8 @@ export class PythonBackendManager {
       child.stdin.write(`${JSON.stringify({
         session_token: apiToken,
         ...(isolated?.kind === 'terminal-replay' ? { ground_terminal_pin: isolated.pin } : {}),
+        ...(isolated?.kind === 'synthetic-syslog' && isolated.fixtureAlias
+          ? { synthetic_syslog_alias: isolated.fixtureAlias } : {}),
         ...(this.options.warmHandoffOwnerId
           ? { warm_handoff_owner_id: this.options.warmHandoffOwnerId }
           : {}),

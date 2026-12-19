@@ -8,6 +8,7 @@ import socket
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import date
+from hashlib import sha256
 from pathlib import Path
 from queue import Queue
 from tempfile import mkdtemp
@@ -60,7 +61,7 @@ class _NoLegacyRepository:
         raise RuntimeError("synthetic capture has no legacy repository")
 
 
-def _capture(active: Path, site_uuid: str) -> CapturePorts:
+def _capture(active: Path, site_uuid: str, site: str = DEFAULT_SITE) -> CapturePorts:
     """The endpoint never receives a target, transport, payload or filesystem path."""
     workspace = Path(mkdtemp(prefix="netconsole-syslog-loopback-", dir="/tmp"))
     sender = None
@@ -100,7 +101,7 @@ def _capture(active: Path, site_uuid: str) -> CapturePorts:
             if (
                 not 0 <= offset < len(_SAMPLES)
                 or (scope.peer_ip, scope.peer_port) != peer
-                or scope.transport != "UDP" or scope.run_id != _RUN
+                or scope.transport != "UDP" or scope.run_id != _RUN or scope.site_alias != site
                 or scope.peer_receive_sequence != expected_sequence
                 or observation.key.sequence != expected_sequence
                 or observation.key.stream != sink.stream
@@ -113,8 +114,8 @@ def _capture(active: Path, site_uuid: str) -> CapturePorts:
 
         receiver = SyslogUdpReceiver(
             repository=_NoLegacyRepository(),
-            site_id=DEFAULT_SITE,
-            v2_capture=SyslogV2Capture(DEFAULT_SITE, site_uuid, persist, _MODE),
+            site_id=site,
+            v2_capture=SyslogV2Capture(site, site_uuid, persist, _MODE),
         )
         registration = receiver.start(
             run_id=_RUN, run_date=date.today().isoformat(), active_dir=workspace,
@@ -126,7 +127,9 @@ def _capture(active: Path, site_uuid: str) -> CapturePorts:
             raise RuntimeError("synthetic Syslog IPv4 UDP registration was not confirmed")
         stream = registration.stream_for_peer(peer)
         sink = FileReceiptSink(active.parent / "v2-capture", stream)
-        sink.register_source_descriptor({"synthetic": True, "transport": "UDP", "peer_ip": peer[0], "peer_port": peer[1]})
+        sink.register_source_descriptor({
+            "synthetic": True, "site_alias": site, "transport": "UDP", "peer_ip": peer[0], "peer_port": peer[1],
+        })
 
         def read(selector: str, remaining: float, stop: Event) -> Received:
             nonlocal expected_sequence
@@ -163,8 +166,16 @@ def _dispatch(call: Callable):
         raise HTTPException(exc.status_code, {"code": exc.code, "message": exc.message}, headers=_NO_STORE) from exc
 
 
-def register_synthetic_syslog(app: FastAPI, *, active: Path, authority_site: str) -> None:
+def register_synthetic_syslog(
+    app: FastAPI, *, active: Path, authority_site: str, requested_alias: object = None,
+) -> None:
     """Install only one scoped writer with a bounded managed lifecycle."""
+    enrolled_site = DEFAULT_SITE
+    if requested_alias is not None:
+        key = f"netconsole-syslog-fixture-v1\0{active}\0{authority_site}".encode()
+        enrolled_site = "fixture-" + sha256(key).hexdigest()[:24]
+        if type(requested_alias) is not str or requested_alias != enrolled_site:
+            raise ValueError("Synthetic Syslog alias does not match the enrolled isolate")
     ledger = active.parent / "ground-run-ledger"
     raw = active.parent / "v2-capture"
     if any(os.path.lexists(path) for path in (ledger, raw)):
@@ -175,9 +186,9 @@ def register_synthetic_syslog(app: FastAPI, *, active: Path, authority_site: str
     async def lifespan(_app: FastAPI):
         ledger.mkdir(mode=0o700)
         registry = GroundRunRegistry(ledger, active_data_root=active, max_workers=1, max_history=1)
-        wiring = GroundV2Wiring(DEFAULT_SITE, authority_site, CollectionEngine(), runs=registry,
-                                capture=lambda: _capture(active, authority_site))
-        app.state.synthetic_syslog_ports = wiring.ports(DEFAULT_SITE)
+        wiring = GroundV2Wiring(enrolled_site, authority_site, CollectionEngine(), runs=registry,
+                                capture=lambda: _capture(active, authority_site, enrolled_site))
+        app.state.synthetic_syslog_ports = wiring.ports(enrolled_site)
         try:
             yield
         finally:
@@ -186,7 +197,7 @@ def register_synthetic_syslog(app: FastAPI, *, active: Path, authority_site: str
     app.router.lifespan_context = lifespan
 
     def scope(site: str) -> None:
-        if site != DEFAULT_SITE:
+        if site != enrolled_site:
             raise HTTPException(409, "synthetic Syslog is not registered for the requested site", headers=_NO_STORE)
 
     @app.post(_API + "/start", status_code=202)
@@ -196,7 +207,7 @@ def register_synthetic_syslog(app: FastAPI, *, active: Path, authority_site: str
             raise HTTPException(422, "only the fixed COLLECT_ONLY job is registered", headers=_NO_STORE)
         if not accepted.acquire(blocking=False):
             raise HTTPException(409, "the single synthetic Syslog job was already requested", headers=_NO_STORE)
-        return _dispatch(lambda: app.state.synthetic_syslog_ports.collect_only(DEFAULT_SITE))
+        return _dispatch(lambda: app.state.synthetic_syslog_ports.collect_only(enrolled_site))
 
     @app.get(_API + "/execution-runs/{run_id}")
     def status(
@@ -209,7 +220,7 @@ def register_synthetic_syslog(app: FastAPI, *, active: Path, authority_site: str
         if sorted(key for key, _ in request.query_params.multi_items()) != ["expected_site_id", "mode"]:
             raise HTTPException(422, "expected one site and mode", headers=_NO_STORE)
         response.headers.update(_NO_STORE)
-        return _dispatch(lambda: app.state.synthetic_syslog_ports.status(DEFAULT_SITE, mode, run_id))
+        return _dispatch(lambda: app.state.synthetic_syslog_ports.status(enrolled_site, mode, run_id))
 
     @app.post(_API + "/execution-runs/{run_id}/stop")
     def stop(
@@ -219,4 +230,4 @@ def register_synthetic_syslog(app: FastAPI, *, active: Path, authority_site: str
         scope(body.expected_site_id)
         if body.mode is not _MODE or request.query_params:
             raise HTTPException(422, "only the fixed COLLECT_ONLY job is registered", headers=_NO_STORE)
-        return _dispatch(lambda: app.state.synthetic_syslog_ports.stop(DEFAULT_SITE, _MODE, run_id))
+        return _dispatch(lambda: app.state.synthetic_syslog_ports.stop(enrolled_site, _MODE, run_id))

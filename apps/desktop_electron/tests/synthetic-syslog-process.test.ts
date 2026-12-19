@@ -15,7 +15,8 @@ const authority = '00000000-0000-0000-0000-000000000001'
 const ordinaryToken = 'configured-main-backend-token-abcdefghijklmnopqrstuvwxyz'
 const runExecFile = promisify(execFile)
 
-it.skipIf(!python || !['linux', 'darwin'].includes(process.platform))('runs and stops fixed demo Syslog through the actual isolated Node-managed Python child', async () => {
+it.skipIf(!python || !['linux', 'darwin'].includes(process.platform)).each([false, true])(
+  'runs and stops isolated Node-managed Syslog (derived fixture binding: %s)', async (bindFixtureSite) => {
   if (!python || !isAbsolute(python)) throw new Error('An absolute NETCONSOLE_PYTHON test executable is required')
   const globalRoot = process.env.NETCONSOLE_DATA_ROOT
   if (!globalRoot || !isAbsolute(globalRoot)) throw new Error('Vitest must establish isolated test storage')
@@ -42,15 +43,21 @@ it.skipIf(!python || !['linux', 'darwin'].includes(process.platform))('runs and 
     vi.stubEnv('NETCONSOLE_DEV_SESSION_TOKEN', ordinaryToken)
     vi.stubEnv('NETCONSOLE_DEV_BACKEND_PORT', '43434')
     vi.stubEnv('NETCONSOLE_ALLOW_PRODUCTION_WRITE', '1')
+    vi.stubEnv('NETCONSOLE_SYNTHETIC_SYSLOG_ALIAS', 'non-enrolled-production-alias')
     const host = { isPackaged: false, runtimeMode: 'desktop-development', executable: python, projectRoot } as const
     const scope = { activeDataRoot: dataRoot, authoritySite: authority }
     const target = { ...scope, target: '192.0.2.1' }
     expect(() => PythonBackendManager.syntheticSyslogSidecar(host, target)).toThrow('only an enrolled isolated scope')
     expect(() => PythonBackendManager.syntheticSyslogSidecar({ ...host, isPackaged: true }, scope)).toThrow('development host')
-    sidecar = PythonBackendManager.syntheticSyslogSidecar(host, scope)
+    const alias = { ...scope, siteAlias: 'arbitrary-site' }
+    expect(() => PythonBackendManager.syntheticSyslogSidecar(host, alias)).toThrow('only an enrolled isolated scope')
+    sidecar = PythonBackendManager.syntheticSyslogSidecar(host, bindFixtureSite ? { ...scope, bindFixtureSite: true } : scope)
+    const site = sidecar.siteAlias
+    if (bindFixtureSite) expect(site).toMatch(/^fixture-[a-f0-9]{24}$/)
+    else expect(site).toBe('demo')
     const runtime = await sidecar.start()
     const base = runtime.baseUrl + '/api/rail-transit/ground-unattended'
-    const body = { mode: 'COLLECT_ONLY', expected_site_id: 'demo' }
+    const body = { mode: 'COLLECT_ONLY', expected_site_id: site }
     const headers = { [DESKTOP_SESSION_HEADER]: runtime.apiToken, 'Content-Type': 'application/json' }
     const fetchLocal = (url: string, init: RequestInit = {}) => fetch(url, { ...init, signal: AbortSignal.timeout(3_000) })
     const post = (path: string, data: object) => fetchLocal(base + path, { headers, method: 'POST', body: JSON.stringify(data) })
@@ -62,11 +69,18 @@ it.skipIf(!python || !['linux', 'darwin'].includes(process.platform))('runs and 
     await expect(fetchLocal(runtime.baseUrl + '/api/health', { headers }).then(r => r.json()))
       .resolves.toEqual({ status: 'ok', runtime: 'v2_synthetic_syslog' })
     expect((await post('/start', { ...body, expected_site_id: 'other' })).status).toBe(409)
+    if (bindFixtureSite) expect((await post('/start', { ...body, expected_site_id: 'demo' })).status).toBe(409)
     expect((await post('/start', { ...body, payload: 'external', target: '192.0.2.1' })).status).toBe(422)
     const started = await post('/start', body)
     expect(started.status).toBe(202)
     const { run_id: runId } = await started.json() as { run_id: string }
     const path = '/execution-runs/' + runId
+    if (bindFixtureSite) {
+      const wrongScope = { ...body, expected_site_id: 'demo' }
+      expect((await post(path + '/stop', wrongScope)).status).toBe(409)
+      const wrongStatus = await fetchLocal(base + path + '?' + new URLSearchParams(wrongScope), { headers })
+      expect(wrongStatus.status).toBe(409)
+    }
     await vi.waitFor(async () => {
       const streams = await readdir(rawRoot)
       expect(streams).toHaveLength(1)
@@ -78,13 +92,18 @@ it.skipIf(!python || !['linux', 'darwin'].includes(process.platform))('runs and 
       const response = await fetchLocal(base + path + '?' + new URLSearchParams(body), { headers })
       expect(response.status).toBe(200)
       expect(await response.json()).toMatchObject({
-        state: 'CANCELLED',
+        site_id: site, state: 'CANCELLED',
         progress: { received: 1, persisted: 1, raw_segment_state: 'SEALED_PARTIAL' },
       })
     }, { interval: 10, timeout: 5_000 })
     await sidecar.stop()
     await expect(fetchLocal(runtime.baseUrl + '/api/health', { headers })).rejects.toThrow()
     expect(await readdir(dataRoot)).toEqual([])
+    const [stream] = await readdir(rawRoot)
+    const recorded = JSON.parse(await readFile(resolve(rawRoot, stream, 'source.json'), 'utf8'))
+    expect(recorded).toMatchObject({ stream: { site_id: authority }, metadata: { site_alias: site, synthetic: true } })
+    const ledger = JSON.parse(await readFile(resolve(root, 'ground-run-ledger', 'runs.json'), 'utf8'))
+    expect(ledger.runs).toEqual([expect.objectContaining({ site_id: site, state: 'CANCELLED' })])
   } finally {
     vi.unstubAllEnvs()
     try {

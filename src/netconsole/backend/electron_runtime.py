@@ -149,6 +149,7 @@ class ElectronRuntimeHandshake:
     session_token: str
     warm_handoff_owner_id: str = ""
     ground_terminal_pin: object = None
+    synthetic_syslog_alias: object = None
 
 
 def parse_options(argv: list[str] | None = None) -> ElectronRuntimeOptions:
@@ -200,7 +201,10 @@ def read_runtime_handshake(stream: TextIO) -> ElectronRuntimeHandshake:
     if not isinstance(owner_id, str) or (owner_id and _WARM_HANDOFF_OWNER_RE.fullmatch(owner_id) is None):
         raise ValueError("invalid Electron runtime warm handoff owner")
     # Only the explicit development replay entry interprets the writer pin.
-    return ElectronRuntimeHandshake(token, owner_id, payload.get("ground_terminal_pin", None))
+    alias = payload.get("synthetic_syslog_alias")
+    if "synthetic_syslog_alias" in payload and not isinstance(alias, str):
+        alias = ""  # Explicit malformed input is not the default demo.
+    return ElectronRuntimeHandshake(token, owner_id, payload.get("ground_terminal_pin"), alias)
 
 
 def read_session_token(stream: TextIO) -> str:
@@ -278,7 +282,8 @@ def _emit_startup_sql_profile(profile, started_at: float, status: str) -> None:
 
 
 def _build_v2_repository_replay(
-    session_token: str, ground_terminal_pin: object, *, synthetic_syslog: bool = False,
+    session_token: str, ground_terminal_pin: object, *,
+    synthetic_syslog: bool = False, synthetic_syslog_alias: object = None,
 ) -> FastAPI:
     """Bind isolated metadata and optional terminal receipt; no product workers."""
     from netconsole.backend.api.v2_product_repository_router import repository
@@ -325,7 +330,7 @@ def _build_v2_repository_replay(
     if synthetic_syslog:
         from netconsole.backend.electron_loopback_syslog import register_synthetic_syslog
 
-        register_synthetic_syslog(app, active=active, authority_site=reader.site)
+        register_synthetic_syslog(app, active=active, authority_site=reader.site, requested_alias=synthetic_syslog_alias)
     app.add_middleware(DesktopSessionMiddleware, token=session_token)
 
     @app.get("/api/health")
@@ -350,12 +355,15 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
             raise ValueError("V2 repository settings require the isolated TEST backend, not Electron Desktop")
         if not options.v2_repository_replay and handshake.ground_terminal_pin is not None:
             raise ValueError("Ground terminal receipts require isolated V2 repository replay")
+        if not options.v2_synthetic_syslog and handshake.synthetic_syslog_alias is not None:
+            raise ValueError("Synthetic Syslog alias requires its isolated development mode")
         app = None
         if isolated:
             if handshake.warm_handoff_owner_id:
                 raise ValueError("V2 repository replay cannot replace a Desktop runtime")
             app = _build_v2_repository_replay(
                 session_token, handshake.ground_terminal_pin, synthetic_syslog=options.v2_synthetic_syslog,
+                synthetic_syslog_alias=handshake.synthetic_syslog_alias,
             )
             lock = nullcontext()
         else:
