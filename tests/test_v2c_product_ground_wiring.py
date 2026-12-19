@@ -253,13 +253,16 @@ def test_product_offline_optical_readback_and_repeat_never_invoke_capture(monkey
 
 
 @pytest.mark.skipif(os.name != "posix", reason="product managed runs and disk probe are POSIX TEST")
-def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkeypatch):
+@pytest.mark.parametrize("seal_fault", [None, "before-publication", "after-publication"])
+def test_managed_ground_stop_distinguishes_seal_failure_from_raw_loss(monkeypatch, seal_fault):
     from threading import Event
     from time import monotonic, sleep
 
+    from netconsole.core.v2_collection_engine import CollectionMode
     from netconsole.core.v2_collection_resources import ResourceBudget
     from netconsole.services.v2_collection_resource_probe import IsolatedResourceProbe, PipelineSignals
-    from netconsole.services.v2_ground_run_registry import GroundRunRegistry
+    from netconsole.services.v2_ground_run_registry import GroundRunRegistry, GroundTerminalRunReader
+    from netconsole.storage import v2_generation_seal
 
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
@@ -281,6 +284,15 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
         stream = StreamKey(*(uid(n) for n in (1, 2, 3, 4)))
         raw = root / "v2-capture"
         receipt_store = FileReceiptSink(raw, stream)
+        raw_payload = b"already received; drain before stopping\n"
+        publish_seal = v2_generation_seal.atomic_write_bytes
+        if seal_fault:
+            def fail_seal_publication(path, contents):
+                if seal_fault == "after-publication":
+                    publish_seal(path, contents)
+                raise OSError("synthetic failure at generation seal publication")
+
+            monkeypatch.setattr(v2_generation_seal, "atomic_write_bytes", fail_seal_publication)
         transfer = root / "v2-transfer" / "incomplete.zip"
         transfer.parent.mkdir(mode=0o700)
         run_root = root / "v2-run-registry"
@@ -294,7 +306,7 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
             acquired.append(selector)
             entered.set()
             assert stop.wait(4)
-            return Capture(b"already received; drain before stopping\n", CaptureFormat.PROCESS_OUTPUT_BYTES,
+            return Capture(raw_payload, CaptureFormat.PROCESS_OUTPUT_BYTES,
                            TargetRole.PRIMARY)
 
         def confirm(received):
@@ -347,32 +359,48 @@ def test_managed_ground_stop_drains_raw_and_resource_stop_blocks_followup(monkey
             finally:
                 release_write.set()
             ended = result(client, run_id)
-            assert ended["state"] == "CANCELLED" and ended["progress"]["persisted"] == 1
-            assert ended["progress"]["raw_segment_state"] == "SEALED_PARTIAL"
-            assert ended["progress"]["raw_transfer_state"] == "NOT_EXPORTED" and not transfer.exists()
-            assert receipt_store.verify_seal().confirmed_count == 1
-            assert receipt_store.replay(ObservationKey(stream, 1)).received.capture.payload.startswith(b"already received")
-            write_failed.set()
-            second = client.post(API + "/start", json=payload)
-            assert second.status_code == 202
-            held = result(client, second.json()["run_id"])
-            assert held["state"] == "FAILED" and held["progress"]["last_issue"] == "RESOURCE_STOP"
-            assert held["progress"]["received"] == 0 and acquired == ["first"]
-            assert held["progress"]["raw_segment_state"] == "NOT_SEALED"
-            relocated = raw.with_name("temporarily-unavailable-raw")
-            raw.rename(relocated)
-            try:
-                failed_sample = client.get(resource_url, params={"expected_site_id": DEFAULT_SITE})
-                assert failed_sample.status_code == 503 and str(raw) not in failed_sample.text
-            finally:
-                relocated.rename(raw)
+            assert ended["state"] == ("FAILED" if seal_fault else "CANCELLED")
+            progress = ended["progress"]
+            assert (progress["received"], progress["persisted"], progress["projected"]) == (1, 1, 0)
+            assert progress["last_issue"] == ("SEAL_FAILED" if seal_fault else "CANCELLED")
+            assert progress["raw_segment_state"] == ("SEAL_FAILED" if seal_fault else "SEALED_PARTIAL")
+            assert progress["raw_transfer_state"] == "NOT_EXPORTED" and not transfer.exists()
+            key = ObservationKey(stream, 1)
+            receipt = receipt_store.inspect_receipt(key, max_bytes=1024)
+            assert receipt.received.capture.payload == raw_payload
+            assert receipt.receipt.raw.sha256 == sha256(raw_payload).hexdigest()
+            if seal_fault == "before-publication":
+                with pytest.raises(FileNotFoundError):
+                    receipt_store.verify_seal()
+            else:
+                assert receipt_store.verify_seal().confirmed_count == 1
+            if seal_fault is None:
+                write_failed.set()
+                second = client.post(API + "/start", json=payload)
+                assert second.status_code == 202
+                held = result(client, second.json()["run_id"])
+                assert held["state"] == "FAILED" and held["progress"]["last_issue"] == "RESOURCE_STOP"
+                assert held["progress"]["received"] == 0 and acquired == ["first"]
+                assert held["progress"]["raw_segment_state"] == "NOT_SEALED"
+                relocated = raw.with_name("temporarily-unavailable-raw")
+                raw.rename(relocated)
+                try:
+                    failed_sample = client.get(resource_url, params={"expected_site_id": DEFAULT_SITE})
+                    assert failed_sample.status_code == 503 and str(raw) not in failed_sample.text
+                finally:
+                    relocated.rename(raw)
+            pin = runs.pin_terminal(shadow.site, DEFAULT_SITE, CollectionMode.COLLECT_ONLY, run_id)
 
-        reopened = GroundRunRegistry(run_root, active_data_root=active)
-        try:
-            from netconsole.core.v2_collection_engine import CollectionMode
-            assert reopened.status(DEFAULT_SITE, CollectionMode.COLLECT_ONLY, run_id).state == "CANCELLED"
-        finally:
-            assert reopened.close()
+        ledger_before = (run_root / "runs.json").read_bytes()
+        restarted = create_app(
+            RuntimeMode.TEST, paths=PathResolver(data_root=active),
+            ground_v2_terminal_reader=GroundTerminalRunReader(run_root, active, pin),
+        )
+        with TestClient(restarted) as client:
+            recovered = client.get(API + "/execution-runs/" + run_id, params=payload)
+            assert recovered.status_code == 200, recovered.text
+            assert recovered.json() == ended
+        assert (run_root / "runs.json").read_bytes() == ledger_before
 
 
 @pytest.mark.skipif(os.name != "posix", reason="product Raw slice is POSIX TEST only")

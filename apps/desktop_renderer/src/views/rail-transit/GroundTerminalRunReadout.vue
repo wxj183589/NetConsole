@@ -15,6 +15,19 @@ const label = computed(() => {
   const state = result.value?.state
   return state === 'COMPLETED' || state === 'FAILED' || state === 'CANCELLED' ? terminalLabels[state] : ''
 })
+const segmentLabels = new Map([
+  ['SEALED', '封段完成'],
+  ['SEALED_PARTIAL', '只封存了已确认部分'],
+  ['NOT_SEALED', '未封段'],
+  ['SEAL_FAILED', '失败'],
+])
+const transferLabels = new Map([
+  ['EXPORTED', '任务已登记导出成功'],
+  ['NOT_EXPORTED', '未生成导出包'],
+  ['EXPORT_UNCONFIRMED', '导出结果未确认'],
+])
+const segment = computed(() => segmentLabels.get(result.value?.progress?.raw_segment_state ?? ''))
+const transfer = computed(() => transferLabels.get(result.value?.progress?.raw_transfer_state ?? ''))
 let authorized = true
 let request: AbortController | undefined
 
@@ -94,6 +107,11 @@ onBeforeUnmount(() => {
         · 已解析 {{ result.progress.parsed }} · 已投影 {{ result.progress.projected }}
       </p>
       <p v-else>未记录阶段计数。</p>
+      <template v-if="segment || transfer">
+        <p v-if="segment">原始数据封段：{{ segment }}</p>
+        <p v-if="transfer">导出：{{ transfer }}</p>
+        <p>以上是任务结束时记录的状态，本次查询不重新核验原始文件。</p>
+      </template>
     </div>
   </section>
 </template>

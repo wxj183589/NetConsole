@@ -92,6 +92,31 @@ describe('actual Ground execution panel: read-only D05 terminal status', () => {
     view.unmount()
   })
 
+  it('distinguishes a recorded seal failure from lost Raw or a successful export', async () => {
+    http.request.mockResolvedValueOnce(modes(true)).mockResolvedValueOnce({
+      ...confirmed, state: 'FAILED', progress: {
+        ...confirmed.progress, received: 1, persisted: 1, failed: 1,
+        last_issue: 'SEAL_FAILED', raw_segment_state: 'SEAL_FAILED', raw_transfer_state: 'NOT_EXPORTED',
+      },
+    })
+    const view = await openReadout()
+    try {
+      await view.get('[data-test="terminal-run-id"]').setValue(id)
+      await view.get('form').trigger('submit')
+      await flushPromises()
+      const result = view.get('[data-test="confirmed-terminal-run"]').text()
+      expect(result).toContain('已核验终态：失败')
+      expect(result).toContain('已确认原始回执 1')
+      expect(result).toContain('原始数据封段：失败')
+      expect(result).toContain('导出：未生成导出包')
+      expect(result).toContain('本次查询不重新核验原始文件')
+      expect(result).not.toContain('封段完成')
+      expect(methods()).toEqual(['GET', 'GET'])
+    } finally {
+      view.unmount()
+    }
+  })
+
   it.each([
     { ...confirmed, state: 'RUNNING' },
     { ...confirmed, site_id: 'spoofed-site' },
