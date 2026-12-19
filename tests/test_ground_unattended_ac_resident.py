@@ -755,6 +755,16 @@ def test_application_shutdown_quiesces_process_without_stopping_business_run(
     assert events[0]["details"]["stop_trigger"] == "BACKEND_SHUTDOWN"
 
 
+def test_disposing_unstarted_ground_owner_does_not_claim_existing_run(tmp_path: Path) -> None:
+    supervisor, repository, _mesh = _supervisor(tmp_path)
+
+    supervisor.close(record_run_checkpoint=False)
+
+    assert repository.get_run("run-1")["state"] == "RUNNING"
+    assert repository.list_events("run-1", event_type="backend_shutdown_quiesced") == []
+    assert repository.latest_operation(run_id="run-1") is None
+
+
 @pytest.mark.parametrize(
     ("drained", "new_drops", "safe"), [(True, 0, True), (False, 0, False), (True, 1, False)]
 )

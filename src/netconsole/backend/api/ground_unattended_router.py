@@ -104,6 +104,15 @@ router = APIRouter(
 
 
 def _service(request: Request) -> GroundUnattendedApplicationService:
+    handoff = getattr(request.app.state, "ground_site_rebind_status", "")
+    if handoff in {"switching", "blocked"}:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "GROUND_SITE_HANDOFF_BLOCKED" if handoff == "blocked" else "GROUND_SITE_SWITCHING",
+                "message": "地面采集交接失败，请检查日志后重启后台" if handoff == "blocked" else "正在切换地面采集局点",
+            },
+        )
     service = getattr(request.app.state, "ground_unattended_application_service", None)
     if service is None:
         startup_error = str(

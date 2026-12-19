@@ -1735,20 +1735,27 @@ class SiteApplicationService:
                     "restart_required": False,
                 }
             except Exception as exc:
+                runtime_restored = False
                 try:
                     self.manager.switch_site(
                         previous_directory, site_id=previous
                     )
                     if self._runtime_rebind_handler is not None:
                         self._runtime_rebind_handler(previous_directory)
-                except Exception:
-                    pass
+                    runtime_restored = True
+                except Exception as restore_exc:
+                    app_logger.log_error(
+                        "SITE_SWITCH_RESTORE_FAILED",
+                        f"site_id={previous} error_type={type(restore_exc).__name__}",
+                    )
                 app_logger.log_error(
                     "SITE_SWITCH_FAILED",
                     f"stage=activate previous_site_id={previous} target_site_id={site_id} error_type={exc.__class__.__name__}",
                 )
                 raise SiteStorageError(
-                    "SITE_SWITCH_BLOCKED", "局点切换失败，已恢复原局点"
+                    "SITE_SWITCH_BLOCKED",
+                    "局点切换失败，已恢复原局点" if runtime_restored
+                    else "局点切换失败，原局点运行服务未确认恢复，请检查日志后重启后台",
                 ) from exc
 
     def switch_site_read_only(self, site_id: str) -> dict[str, object]:

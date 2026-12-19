@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from pathlib import Path
+from threading import Lock
 from time import perf_counter
 from typing import Any, Callable, NoReturn
 from urllib.parse import parse_qs
@@ -795,12 +796,16 @@ def create_app(
             return repository, supervisor, application_service
         except Exception:
             if supervisor is not None:
-                supervisor.close()
+                supervisor.close(record_run_checkpoint=False)
             raise
+
+    ground_site_lock = Lock()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        async def start_unattended_services() -> bool:
+        def start_bound_unattended_services() -> bool:
+            if app.state.ground_site_rebind_status == "blocked":
+                return False
             if not ground_unattended_feature_enabled:
                 return True
             if ground_unattended_supervisor is None:
@@ -828,8 +833,8 @@ def create_app(
                 return True
             try:
                 app.state.heartbeat_supervisor = ground_unattended_supervisor.heartbeat
-                await asyncio.to_thread(ground_unattended_supervisor.heartbeat.start)
-                await asyncio.to_thread(ground_unattended_supervisor.start)
+                ground_unattended_supervisor.heartbeat.start()
+                ground_unattended_supervisor.start()
                 app.state.unattended_ready = True
                 app.state.unattended_status = "ready"
                 app.state.unattended_error = ""
@@ -844,6 +849,13 @@ def create_app(
                     f"{_safe_error_message(str(exc))}",
                 )
                 return False
+
+        def start_unattended_under_site_lock() -> bool:
+            with ground_site_lock:
+                return start_bound_unattended_services()
+
+        async def start_unattended_services() -> bool:
+            return await asyncio.to_thread(start_unattended_under_site_lock)
 
         async def start_site_ssh_relay() -> None:
             """Restore the active site's persisted Relay without changing config."""
@@ -1584,24 +1596,107 @@ def create_app(
 
     system_maintenance_service.runtime_snapshot_provider = diagnostic_runtime_snapshot
 
+    ground_restart_pending = False
+    app.state.ground_site_rebind_status = ""
+
+    def bind_ground_site(target: str) -> None:
+        nonlocal ground_unattended_repository, ground_unattended_supervisor, ground_restart_pending
+
+        if not ground_unattended_feature_enabled:
+            return
+        if app.state.ground_site_rebind_status == "blocked":
+            raise RuntimeError("Ground site handoff requires a backend restart")
+        old_supervisor = ground_unattended_supervisor
+        if target == site_name and old_supervisor is not None and not ground_restart_pending:
+            return
+        old_service = app.state.ground_unattended_application_service
+        should_start = not collection_disabled and (
+            ground_restart_pending or bool(app.state.unattended_ready)
+            or (old_supervisor is not None and old_supervisor.running)
+        )
+        prior_status = str(app.state.unattended_status)
+        app.state.ground_site_rebind_status = "switching"
+
+        def publish(repository, supervisor, service) -> None:
+            nonlocal ground_unattended_repository, ground_unattended_supervisor
+            ground_unattended_repository, ground_unattended_supervisor = repository, supervisor
+            app.state.ground_unattended_repository = repository
+            app.state.ground_unattended_supervisor = supervisor
+            app.state.heartbeat_supervisor = supervisor.heartbeat if supervisor is not None else None
+            app.state.ground_unattended_application_service = service
+
+        def stop(service, supervisor, *, record_run_checkpoint: bool = True) -> bool:
+            ok = True
+            components = []
+            if service is not None:
+                components.append(("application", service.close))
+            if supervisor is not None:
+                components.extend((
+                    ("heartbeat", supervisor.heartbeat.close),
+                    ("ground", lambda: supervisor.close(record_run_checkpoint=record_run_checkpoint)),
+                ))
+            for name, close in components:
+                try:
+                    close()
+                except Exception as exc:
+                    ok = False
+                    app_logger.log_error("GROUND_SITE_DRAIN_FAILED", f"component={name} error={type(exc).__name__}")
+            return ok
+
+        def fail(code: str, *, blocked: bool = False) -> None:
+            app.state.unattended_ready = False
+            app.state.unattended_status = "failed"
+            app.state.unattended_error = code
+            app.state.ground_site_rebind_status = "blocked" if blocked else ""
+
+        app.state.unattended_ready = False
+        app.state.unattended_status = "switching"
+        if not stop(old_service, old_supervisor):
+            # Drain may be incomplete. Keep the old binding for process shutdown,
+            # not for further requests, and do not even build the target.
+            fail("GROUND_SITE_OLD_DRAIN_FAILED", blocked=True)
+            raise RuntimeError("Old Ground workers did not stop before site handoff")
+
+        publish(None, None, None)
+        ground_restart_pending = should_start
+        try:
+            candidate = build_ground_runtime(target)
+        except Exception:
+            fail("GROUND_SITE_BUILD_FAILED")
+            raise
+        _, supervisor, service = candidate
+        ground_start_attempted = False
+        try:
+            if should_start:
+                supervisor.heartbeat.start()
+                ground_start_attempted = True
+                supervisor.start()
+        except Exception:
+            stopped = stop(service, supervisor, record_run_checkpoint=ground_start_attempted)
+            if not stopped:
+                # Retain the possibly active target for process shutdown, but
+                # fence it from the old site's requests and rollback starts.
+                publish(*candidate)
+            fail(
+                "GROUND_SITE_NEW_START_FAILED" if stopped else "GROUND_SITE_NEW_DRAIN_FAILED",
+                blocked=not stopped,
+            )
+            raise
+
+        publish(*candidate)
+        ground_restart_pending = False
+        app.state.ground_unattended_startup_error = ""
+        app.state.unattended_error = ""
+        app.state.unattended_ready = should_start or collection_disabled
+        app.state.unattended_status = "ready" if should_start else "playback_only" if collection_disabled else prior_status
+        app.state.ground_site_rebind_status = ""
+
     def rebind_runtime_site(target_site_name: str) -> None:
         """在 Backend 进程内切换所有持有 Site-scoped 状态的服务。"""
 
-        nonlocal ground_unattended_repository, ground_unattended_supervisor, site_name
+        nonlocal site_name
 
         target = str(target_site_name or "demo")
-        old_ground_supervisor = ground_unattended_supervisor
-        old_ground_application_service = getattr(
-            app.state, "ground_unattended_application_service", None
-        )
-        old_ground_started = bool(
-            not collection_disabled
-            and (
-                getattr(app.state, "unattended_ready", False)
-                or (old_ground_supervisor is not None and old_ground_supervisor.running)
-            )
-        )
-        old_unattended_status = str(getattr(app.state, "unattended_status", "starting"))
         rebind = getattr(task_service, "rebind_site", None)
         if callable(rebind):
             rebind(target)
@@ -1630,43 +1725,9 @@ def create_app(
             "config_exports:",
             {f"config_exports:{target}": paths.config_center_outputs_dir(target)},
         )
-        if ground_unattended_feature_enabled:
-            (
-                target_ground_repository,
-                target_ground_supervisor,
-                target_ground_application_service,
-            ) = build_ground_runtime(target)
-            try:
-                if old_ground_started:
-                    target_ground_supervisor.heartbeat.start()
-                    target_ground_supervisor.start()
-                if old_ground_application_service is not None:
-                    old_ground_application_service.close()
-                if old_ground_supervisor is not None:
-                    old_ground_supervisor.heartbeat.close()
-                    old_ground_supervisor.close()
-            except Exception:
-                target_ground_supervisor.heartbeat.close()
-                target_ground_supervisor.close()
-                raise
-            ground_unattended_repository = target_ground_repository
-            ground_unattended_supervisor = target_ground_supervisor
-            app.state.ground_unattended_repository = target_ground_repository
-            app.state.ground_unattended_supervisor = target_ground_supervisor
-            app.state.heartbeat_supervisor = target_ground_supervisor.heartbeat
-            app.state.ground_unattended_application_service = target_ground_application_service
-            app.state.ground_unattended_startup_error = ""
-            app.state.unattended_error = ""
-            # A bound playback service is ready even though no collector is running.
-            app.state.unattended_ready = old_ground_started or collection_disabled
-            app.state.unattended_status = (
-                "ready"
-                if old_ground_started
-                else "playback_only"
-                if collection_disabled
-                else old_unattended_status
-            )
-        site_name = target
+        with ground_site_lock:
+            bind_ground_site(target)
+            site_name = target
         app_logger.log_info("SITE_RUNTIME_REBOUND", f"site_name={target}")
         try:
             close_site_jump_sessions(paths=paths)

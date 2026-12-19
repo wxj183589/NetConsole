@@ -277,7 +277,8 @@ class GroundUnattendedSupervisor:
             self._thread.start()
 
     def close(
-        self, timeout_seconds: float = 30.0, *, shutdown_reason: str = "application_exit"
+        self, timeout_seconds: float = 30.0, *, shutdown_reason: str = "application_exit",
+        record_run_checkpoint: bool = True,
     ) -> None:
         started_at = self._now().isoformat(timespec="milliseconds")
         started = time.monotonic()
@@ -302,15 +303,17 @@ class GroundUnattendedSupervisor:
         dropped_before = int(before.get("dropped", 0))
         dropped_during_drain = max(0, int(drain.get("dropped_count", 0)) - dropped_before)
         success = bool(drain["success"]) and dropped_during_drain == 0
-        self._shutdown_active_run(
-            shutdown_reason=shutdown_reason,
-            success=success,
-            started_at=started_at,
-            raw_drain={**drain, "dropped_during_drain": dropped_during_drain},
-            raw_queue_before=int(before.get("raw_writer_queue_length", 0)),
-            parser_queue_before=int(before.get("parser_queue_size", 0)),
-            elapsed_ms=round((time.monotonic() - started) * 1000, 3),
-        )
+        # An assembled but unstarted owner has no process checkpoint to claim.
+        if record_run_checkpoint:
+            self._shutdown_active_run(
+                shutdown_reason=shutdown_reason,
+                success=success,
+                started_at=started_at,
+                raw_drain={**drain, "dropped_during_drain": dropped_during_drain},
+                raw_queue_before=int(before.get("raw_writer_queue_length", 0)),
+                parser_queue_before=int(before.get("parser_queue_size", 0)),
+                elapsed_ms=round((time.monotonic() - started) * 1000, 3),
+            )
         if not success:
             raise RuntimeError("Ground Syslog did not finish draining")
 

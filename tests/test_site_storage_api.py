@@ -431,6 +431,99 @@ def test_desktop_playback_remains_ready_across_site_rebind(
             assert_playback_ready()
 
 
+@pytest.mark.parametrize("failure", ["none", "old-stop", "new-start", "new-stop"])
+def test_desktop_ground_handoff_drains_old_workers_before_starting_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    from time import monotonic, sleep
+
+    from netconsole.backend import electron_runtime
+    from netconsole.backend.api import main
+    from netconsole.services.ground_unattended.heartbeat_supervisor import (
+        HeartbeatSupervisor,
+    )
+
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "enabled")
+    monkeypatch.setattr(main, "find_iperf_tool", lambda _paths: None)
+    monkeypatch.setattr(main, "_DESKTOP_DEFERRED_RUNTIME_DELAY_SECONDS", 0)
+    active: set[tuple[str, str]] = set()
+    events: list[tuple[str, str, str]] = []
+    ground_starts: list[object] = []
+    overlaps: list[tuple[str, str]] = []
+    armed = True
+
+    def start(worker, kind: str) -> None:
+        if any(site != worker.site_id for site, _ in active):
+            overlaps.append((worker.site_id, kind))
+        events.append(("start", worker.site_id, kind))
+        active.add((worker.site_id, kind))
+        if kind == "ground":
+            ground_starts.append(worker)
+            if worker.site_id == "handoff-b" and failure in {"new-start", "new-stop"}:
+                raise RuntimeError("synthetic target Ground start failure")
+
+    def close(worker, kind: str) -> None:
+        site = worker.site_id
+        events.append(("close", site, kind))
+        if armed and kind == "ground" and (
+            (site == "demo" and failure == "old-stop")
+            or (site == "handoff-b" and failure == "new-stop")
+        ):
+            raise RuntimeError("synthetic drain failure")
+        active.discard((site, kind))
+
+    monkeypatch.setattr(main.GroundUnattendedSupervisor, "start", lambda self: start(self, "ground"))
+    monkeypatch.setattr(main.GroundUnattendedSupervisor, "close", lambda self, **_kw: close(self, "ground"))
+    monkeypatch.setattr(HeartbeatSupervisor, "start", lambda self: start(self, "heartbeat"))
+    monkeypatch.setattr(HeartbeatSupervisor, "close", lambda self, **_kw: close(self, "heartbeat"))
+    paths = PathResolver(app_root=tmp_path / "app", data_root=tmp_path / "data")
+    app = electron_runtime.build_app(
+        electron_runtime.ElectronRuntimeOptions(host="127.0.0.1", port=8123),
+        TOKEN, paths=paths,
+    )
+    with TestClient(app, base_url="http://127.0.0.1", headers={"X-NetConsole-Session": TOKEN}) as client:
+        try:
+            app.state.site_application_service.create_site("handoff-b", "Handoff B")
+            deadline = monotonic() + 10
+            while not client.get("/api/health").json()["runtime_services_ready"]:
+                assert monotonic() < deadline, "desktop deferred startup did not finish"
+                sleep(0.05)
+            assert active == {("demo", "heartbeat"), ("demo", "ground")}
+            original = ground_starts[-1]
+            events.clear()
+            response = client.post("/api/v1/sites/handoff-b/activate", json={"confirmed": True})
+            health = client.get("/api/health").json()
+            assert not overlaps, events
+            if failure == "none":
+                assert response.status_code == 200, response.text
+                assert active == {("handoff-b", "ground"), ("handoff-b", "heartbeat")}
+                assert health["active_site_id"] == "handoff-b" and health["unattended_ready"]
+                assert events.index(("close", "demo", "ground")) < events.index(("start", "handoff-b", "heartbeat"))
+            elif failure == "new-start":
+                assert response.status_code == 409, response.text
+                assert active == {("demo", "heartbeat"), ("demo", "ground")}
+                assert health["active_site_id"] == "demo" and health["unattended_ready"]
+                assert ground_starts[-1] is not original
+            else:
+                assert response.status_code == 409, response.text
+                assert health["active_site_id"] == "demo" and not health["unattended_ready"]
+                assert health["unattended_status"] == "failed"
+                assert "未确认恢复" in response.json()["detail"]["message"]
+                unavailable = client.get("/api/rail-transit/ground-unattended/status")
+                assert unavailable.status_code == 503
+                assert unavailable.json()["detail"]["code"] == "GROUND_SITE_HANDOFF_BLOCKED"
+                before_retry = list(events)
+                retried = client.post("/api/v1/sites/handoff-b/activate", json={"confirmed": True})
+                assert retried.status_code == 409
+                assert events == before_retry
+                if failure == "old-stop":
+                    assert not any(action == "start" for action, _, _ in events), events
+                else:
+                    assert sum(worker.site_id == "demo" for worker in ground_starts) == 1
+        finally:
+            armed = False
+
+
 def test_site_export_freezes_requested_stable_context_before_worker_start(
     tmp_path: Path,
 ) -> None:

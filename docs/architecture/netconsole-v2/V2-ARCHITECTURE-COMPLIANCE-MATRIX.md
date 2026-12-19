@@ -12,6 +12,9 @@
 - G05-A / 正式入口切片（2026-12-19）：修正 Electron Backend 的 Ground 回放模式热切站状态。真实 `electron_runtime.build_app` → 已鉴权局点激活 → Ground 站点装配 → `/api/health`；修复前初次启动正常，但 A→B 切换后 `playback_only` 同时误报未就绪。修复后 A→B→A 都保持回放就绪，测试禁止实际启动 Ground/Heartbeat 采集器。生产修改限 `backend/api/main.py`（净增 1 行）；没有启用 V2 默认采集、改变存储或测出性能提升。
 - 接力：`PYTHONPATH=src python -m pytest tests/test_site_storage_api.py::test_desktop_playback_remains_ready_across_site_rebind -q`。架构门禁 12/12；新目标通过。Electron 后端扩跑 42 通过、1 跳过，8 项 Windows iperf3 限制在未修改基线上同样失败。Linux 合成 TEST 根，仅替代此平台不可用的 iperf3 定位；普通 Desktop 的相邻切站/重启测试在 Linux 未经替代时仍被 Windows 工具平台限制。Windows/Electron 全进程和现场均未验。下一切片：核对正式 Ground 的站点切换是否先停旧采集、再启动新站点，补故障和回滚用例；不得因回放修复宣称 V2 正式接管。
 
+- G05-A / 采集交接切片（2026-12-19）：正式 Electron 后端的站点激活，先停旧站 Quick Ping、Heartbeat、Ground 并确认旧站 Ground 排空，才装配/启动目标站；后台延迟启动与 Ground 交接使用同一把锁。目标启动失败且已停稳时，由原局点回滚路径重新装配原站，不复用已关闭的 executor；旧或新站无法确认停稳时，不启动另一组采集，Ground 返回 503，切站错误不再声称已恢复。未启动的候选对象释放时不写入已有运行的后台退出检查点。生产修改净增 80 行（未测性能收益），未切换默认 V2。
+- 证据：真实 Desktop 启动与 HTTP 激活接到隔离 TEST 数据；采集生命周期用本地替身，原代码四种场景均出现双站启动顺序，改后覆盖正常交接、旧站停不下、目标部分启动失败后重建旧站、目标也停不下时禁止重试启动，以及回放、Raw 排空/检查点回归，共 22 项通过。既有 Electron 扩跑有与基线相同的 Linux 缺 Windows iperf3 限制；无现场、Windows 全进程或真实压力验收。下一步：覆盖启动等候期间的写入请求以及回滚重建也失败的正式行为；再验证实际受管 Raw 采集的停机完成证据。
+
 ## G08 滚动更新（2026-12-18）
 
 - 公共表格文本测量缓存已完成一个有界治理切片：保留 `NcDataTable` 的重复测量复用，改为 512 项 LRU，命中项提升为最近使用，超限淘汰最旧派生测量值。产品提交 `2b46bb5c`。
