@@ -333,6 +333,8 @@ function mergeHistoryQuerySegments(query: HistoryV2Query, results: HistoryV2Resu
     query,
     points,
     events: mergedEvents.slice(0, eventLimit),
+    ...(query.archive_clock_evidence && (mergedEvents.length > eventLimit
+      || results.some(result => result.events_truncated === true)) ? { events_truncated: true } : {}),
     full_start_time: first?.full_start_time || query.start_time,
     full_end_time: first?.full_end_time || query.end_time,
     next_cursor: nextCursor,

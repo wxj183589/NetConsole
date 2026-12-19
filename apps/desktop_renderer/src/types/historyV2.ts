@@ -133,6 +133,7 @@ export interface HistoryV2Result {
   full_end_time: string
   next_cursor: string | null
   truncated: boolean
+  events_truncated?: boolean
   cache: 'hit' | 'miss'
   source_mode: HistoryV2SourceMode
   business_context?: HistoryV2BusinessContext

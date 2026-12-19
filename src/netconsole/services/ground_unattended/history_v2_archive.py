@@ -295,7 +295,9 @@ class GroundArchiveHistoryV2Service:
                 elif metric == "mesh_state":
                     points.extend(self._mesh_points(connection, start, end, mr_id, metric_budget, should_cancel))
             points.sort(key=lambda item: (str(item["timestamp"]), str(item["metric"]), str(item.get("aggregation_type", ""))))
-            events = [] if target_ip else self._events(connection, start, end, mr_id, min(1000, limit), with_clocks)
+            events, events_truncated = (
+                ([], False) if target_ip else self._events(connection, start, end, mr_id, min(1000, limit), with_clocks)
+            )
             self._raise_if_cancelled(should_cancel)
             result = {
                 "domain": "ground",
@@ -313,6 +315,7 @@ class GroundArchiveHistoryV2Service:
                 },
                 "points": points,
                 "events": events,
+                **({"events_truncated": events_truncated} if with_clocks else {}),
                 "full_start_time": _iso(actual_start),
                 "full_end_time": _iso(actual_end),
                 "next_cursor": None,
@@ -718,7 +721,7 @@ class GroundArchiveHistoryV2Service:
     def _events(
         self, connection: sqlite3.Connection, start: datetime, end: datetime, mr_id: str, limit: int,
         with_clocks: bool = False,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], bool]:
         events: list[dict[str, Any]] = []
         mr_where, mr_params = self._where_mr(mr_id)
         rows = connection.execute(
@@ -728,8 +731,11 @@ class GroundArchiveHistoryV2Service:
             WHERE site_id=? AND julianday(ts)>=julianday(?) AND julianday(ts)<=julianday(?) {mr_where}
             ORDER BY ts,id LIMIT ?
             """,
-            (self.site_id, start.isoformat(), end.isoformat(), *mr_params, limit),
+            (self.site_id, start.isoformat(), end.isoformat(), *mr_params, limit + int(with_clocks)),
         ).fetchall()
+        truncated = len(rows) > limit
+        if truncated:
+            rows.pop()  # Evidence mode reads one sentinel, never exposes it.
         for row in rows:
             stamp = _iso(row["ts"])
             if not stamp:
@@ -747,7 +753,7 @@ class GroundArchiveHistoryV2Service:
                 "raw_ref": f"archive://index.sqlite#ground_unattended_events/id={row['id']}",
                 "details": {"message": str(row["message"] or ""), **_json_details(row["details_json"])},
             })
-        return events
+        return events, truncated
 
     @staticmethod
     def _point(stamp: datetime, metric: str, value: object, unit: str, aggregation: str, raw_ref: str) -> dict[str, Any]:

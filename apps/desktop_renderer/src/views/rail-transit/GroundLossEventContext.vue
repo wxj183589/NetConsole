@@ -42,6 +42,7 @@ const nearby = computed(() => {
       <p>局点 {{ result.verifiedOverviewSite }} · {{ result.query.mr_id || '局点总览' }} · 桶起点 {{ anchor.archive_timestamp }} · 丢包率 {{ anchor.value }}%。这是汇总桶，不是单包丢失时刻。</p>
       <p>汇总索引：<code>{{ anchor.raw_ref }}</code></p>
       <p>仅比较本次查询已返回的归档事件时间与桶起点（含前后 5 秒），仅纳入原记录明确给出时区偏移的时间；按默认时区换算及来源不明的时间不参与。未经跨源时钟校准，不代表设备归属或因果关系。</p>
+      <p v-if="result.events_truncated" role="status">归档事件已达到读取上限，本次比较未涵盖全部事件。缩小查询范围后可重新读取证据。</p>
       <p v-if="!nearby.length">已返回事件中没有匹配项，不代表没有事件。</p>
       <template v-else>
         <p>匹配 {{ nearby.length }} 条，按事件时间显示前 {{ Math.min(nearby.length, 20) }} 条。</p>

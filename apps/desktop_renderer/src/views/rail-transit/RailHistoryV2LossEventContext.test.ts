@@ -52,6 +52,8 @@ it('opens a frozen evidence window in the actual history view, makes no new requ
         event('naive-original', 0, {archive_timestamp:'2026-10-01 08:00:00'}), event('old-response', 0, {archive_timestamp:undefined}),
         event('disagrees', 0, {archive_timestamp:'2026-10-01T00:01:00Z'}), event('missing-offset', 0, {timestamp:'2026-10-01T00:00:00'})],
       full_start_time: start, full_end_time: end, truncated: false, next_cursor: null,
+      ...(optedIn && !calls.some(previous => previous !== params && previous.has('archive_clock_evidence'))
+        ? { events_truncated: true } : {}),
     }
   })
   setActiveSiteContext({ site_id: 'sim', revision: 'r1' })
@@ -90,6 +92,7 @@ it('opens a frozen evidence window in the actual history view, makes no new requ
     await wrapper.get(panel + ' button').trigger('click')
     const evidence = wrapper.get(panel).text()
     expect(evidence).toContain('局点 sim')
+    expect(evidence).toContain('本次比较未涵盖全部事件')
     for (const text of [ref, '-5000 ms', '+5000 ms', 'id=early', 'id=late', '+4999.999 ms', '不代表设备归属或因果关系']) expect(evidence).toContain(text)
     for (const text of ['outside', 'before', 'other-clock', 'other-source', 'missing-offset', 'after-microsecond', 'minus-zero', 'naive-original', 'old-response', 'disagrees']) expect(evidence).not.toContain(text)
     expect(calls.length).toBe(saved)
