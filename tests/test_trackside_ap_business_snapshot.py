@@ -22,6 +22,7 @@ from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.repositories.history_store import HistoryStore
 from netconsole.services.job_center.task_application_service import TaskApplicationService
 from netconsole.services.rail_transit.effective_trackside_ap_scope import (
+    EffectiveTracksideApScope,
     TracksideApScopeContext,
     resolve_effective_trackside_ap_scope_from_database,
 )
@@ -626,8 +627,9 @@ def test_export_snapshot_rejects_stale_selection(tmp_path: Path) -> None:
     assert error.value.code == "TRACKSIDE_AP_EXPORT_SELECTION_STALE"
 
 
+@pytest.mark.parametrize("selected", ["站点A", "站点B"])
 def test_export_snapshot_selected_stations_filter_every_station_sheet(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selected: str,
 ) -> None:
     repository = DeviceRepository(_database(tmp_path))
     source_rows = [
@@ -636,17 +638,28 @@ def test_export_snapshot_selected_stations_filter_every_station_sheet(
     ]
     overview_rows = [
         {"site": "站点A", "total": 10, "online": 10, "optical_problem_count": 2, "status": "over_planned"},
-        {"site": "站点B", "total": 15, "online": 15, "optical_problem_count": 1},
+        {"site": "站点B", "total": None, "online": 15, "offline": None, "optical_problem_count": 1},
     ]
+    stations = {"a-id": "站点A", "b-id": "站点B"}
+    context = TracksideApScopeContext.from_metadata("demo", {})
+    planning_scope = EffectiveTracksideApScope(
+        context=context, station_names=stations, station_sort_orders={},
+        references=[], resources=[], runtime_resources=[],
+        plans_by_station={"a-id": {"ap_count": 10}}, online_reference_ids=set(),
+        excluded_items=[], maintenance_station_ids=set(stations),
+    )
     scope = SimpleNamespace(
         runtime_resources=[{"ap_uuid": "a"}, {"ap_uuid": "b"}],
         resources=[
             {"site": "站点A", "ap_uuid": "a"},
             {"site": "站点B", "ap_uuid": "b"},
+            {"site": "站点A", "ap_uuid": "offline-a", "connection_state": "Offline"},
+            {"site": "站点B", "ap_uuid": "offline-b", "connection_state": "Offline"},
         ],
-        context=SimpleNamespace(project_phase="all"),
-        planned_ap_total=25,
-        station_statistics_names_by_id={"站点A": "站点A", "站点B": "站点B"},
+        context=context,
+        planned_ap_total=10,
+        station_statistics_names_by_id=stations,
+        export_planning_missing=planning_scope.export_planning_missing,
         overview_export_rows=lambda *_args, **_kwargs: overview_rows,
         unmatched_online_items=[],
     )
@@ -665,26 +678,32 @@ def test_export_snapshot_selected_stations_filter_every_station_sheet(
         {"site": "站点A", "ap_name": "AP-A"}, {"site": "站点B", "ap_name": "AP-B"},
     ])
     payload = export_service._build_trackside_ap_business_export_snapshot_once(
-        repository, "demo", context=TracksideApScopeContext.from_metadata("demo", {}),
-        scope_context=None, station="", stations=["站点A"], query="",
+        repository, "demo", context=context,
+        scope_context=None, station="", stations=[selected], query="",
         optical_anomaly_only=False, selected_row_ids=(),
     )
-    assert payload["filters"]["stations"] == ["站点A"]
+    has_plan = selected == "站点A"
+    assert payload["filters"]["stations"] == [selected]
     assert payload["row_count"] == 1
-    assert payload["statistics"]["planned_ap_total"] == 10
+    assert payload["statistics"]["planned_ap_total"] == (10 if has_plan else 0)
     workbook = payload["workbook"]
-    assert [row["site"] for row in workbook["rows"]] == ["站点A"]
-    assert [row["site"] for row in workbook["new_online_ap_rows"]] == ["站点A"]
-    assert [row["site"] for row in workbook["optical_treatment_rows"]] == ["站点A"]
-    assert [row["site"] for row in workbook["overview_rows"]] == ["站点A", "合计"]
-    assert workbook["overview_rows"][-1]["total"] == 10
-    assert workbook["overview_rows"][-1]["online"] == 10
-    assert workbook["overview_rows"][-1]["online_rate"] == "—"
-    assert workbook["overview_rows"][-1]["status"] == "anomaly"
-    assert "数量异常" in workbook["overview_rows"][-1]["remark"]
-    assert workbook["overview_rows"][-1]["optical_problem_count"] == 2
-    assert workbook["offline_stats"]["total_aps"] == 1
+    assert [row["site"] for row in workbook["rows"]] == [selected]
+    assert [row["site"] for row in workbook["new_online_ap_rows"]] == [selected]
+    assert [row["site"] for row in workbook["optical_treatment_rows"]] == [selected]
+    assert [row["site"] for row in workbook["overview_rows"]] == [selected, "合计"]
+    total = workbook["overview_rows"][-1]
+    assert total["total"] == (10 if has_plan else None)
+    assert total["online"] == (10 if has_plan else 15)
+    assert total["offline"] == (0 if has_plan else None)
+    assert total["online_rate"] == "—"
+    assert total["status"] == ("anomaly" if has_plan else "normal")
+    assert ("数量异常" in total["remark"]) is has_plan
+    assert total["optical_problem_count"] == (2 if has_plan else 1)
+    assert workbook["offline_stats"]["total_aps"] == 2
     assert workbook["offline_stats"]["online_aps"] == 1
+    assert [(row["site"], row["ap_uuid"]) for row in workbook["offline_ledger_rows"]] == [
+        (selected, "offline-a" if has_plan else "offline-b"),
+    ]
 
 
 def test_wps_snapshot_forwards_selected_stations_to_shared_export_builder(
