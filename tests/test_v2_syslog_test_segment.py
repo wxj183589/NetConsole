@@ -165,3 +165,68 @@ def test_corrupt_committed_bytes_are_never_returned_as_a_receipt(paths):
         with pytest.raises(ValueError, match="do not match"):
             segment.persist(_received(1))
     assert paths[0].read_bytes() == corrupted
+
+
+@pytest.mark.parametrize(
+    "case", ["ok", "unconfirmed-tail", "other-stream", "raw-mismatch", "extent", "witness", "schema", "sealed"],
+)
+def test_crash_verification_uses_only_committed_wal_copy(paths, tmp_path, case):
+    from dataclasses import replace
+    from netconsole.storage.v2_syslog_crash_verifier import _verify_crash_copy
+    from netconsole.storage.v2_windows_capture_probe import WindowsTestCrashSnapshot
+
+    raw_path, index_path = paths
+    with _open(paths) as (segment, db):
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        received = _received(1)
+        segment.persist(received)
+        if case == "extent":
+            db.execute("UPDATE test_syslog_receipt SET offset=1")
+        if case == "witness":
+            db.execute(
+                "UPDATE test_syslog_receipt SET witness=?",
+                ('{"attempt":true,"received_at":124,"selector":"syslog_udp_application"}',),
+            )
+        if case == "schema":
+            db.execute("CREATE VIEW unexpected AS SELECT 1")
+        if case == "sealed":
+            segment.seal(1)
+        db.commit()
+        original = (
+            raw_path.read_bytes(), index_path.read_bytes(),
+            index_path.with_name(index_path.name + "-wal").read_bytes(),
+        )
+        assert original[2]
+        raw = original[0]
+        if case == "raw-mismatch":
+            raw = b"!" + raw[1:]
+        if case == "unconfirmed-tail":
+            raw += b"unconfirmed"
+        files = tuple(zip(("1.raw", "receipts.sqlite3", "receipts.sqlite3-wal"), (raw, *original[1:])))
+        evidence = WindowsTestCrashSnapshot(
+            volume=1, stream_id=b"\x01" * 16,
+            file_ids=tuple((name, bytes([marker]) * 16) for marker, (name, _) in enumerate(files, 2)),
+            files=files,
+        )
+        expected_stream = replace(STREAM, generation_id="00000000-0000-4000-8000-000000000009") if case == "other-stream" else STREAM
+        errors = {
+            "other-stream": "enrolled stream", "raw-mismatch": "Raw differs", "extent": "invalid TEST crash receipt extent",
+            "witness": "invalid TEST crash receipt witness", "schema": "receipt schema",
+        }
+        if case in errors:
+            with pytest.raises(ValueError, match=errors[case]):
+                _verify_crash_copy(evidence, expected_stream, tmp_path)
+        else:
+            verified = _verify_crash_copy(evidence, expected_stream, tmp_path)
+            assert (verified.confirmed_count, verified.confirmed_bytes) == (1, len(received.capture.payload))
+            assert verified.unconfirmed_raw_bytes == (len(b"unconfirmed") if case == "unconfirmed-tail" else 0)
+            assert verified.sealed_count == (1 if case == "sealed" else None)
+        # Schema was checkpointed before persist; the main DB alone has no receipt.
+        without_wal = tmp_path / "main-only-negative-control.sqlite3"
+        without_wal.write_bytes(original[1])
+        with closing(Database(without_wal).connect_readonly()) as main:
+            assert main.execute("SELECT count(*) FROM test_syslog_receipt").fetchone()[0] == 0
+        assert raw_path.read_bytes() == original[0] and index_path.read_bytes() == original[1]
+        assert index_path.with_name(index_path.name + "-wal").read_bytes() == original[2]
+        assert not list(tmp_path.glob("v2-crash-verify-*"))

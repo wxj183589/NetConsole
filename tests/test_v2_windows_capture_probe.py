@@ -311,6 +311,8 @@ def _assert_native_receiver_process_interruption(workspace, root, active):
     from contextlib import closing
 
     from netconsole.core.database import Database
+    from netconsole.core.v2_identity_contract import StreamKey
+    from netconsole.storage.v2_syslog_crash_verifier import verify_windows_test_crash_receipts
 
     payload = b"<31>interrupted Windows receiver"
     index_name = "receipts.sqlite3"
@@ -349,6 +351,11 @@ def _assert_native_receiver_process_interruption(workspace, root, active):
         assert {child.name: child.read_bytes() for child in stream.iterdir()} == files
         assert f"{index_name}-wal" in files and f"{index_name}-shm" in files
         assert files["1.raw"] == payload  # Observed after process exit, not proof of power-loss durability.
+        verified = verify_windows_test_crash_receipts(root, slot, StreamKey(**marker["stream"]))
+        assert verified.confirmed_count == receipt_count
+        assert verified.confirmed_bytes == len(payload) * receipt_count
+        assert verified.unconfirmed_raw_bytes == len(payload) * (1 - receipt_count)
+        assert verified.sealed_count is None
         with pytest.raises(ValueError, match="unverified sidecars"):
             with probe.open_private_windows_test_receipt_index(root, slot):
                 pytest.fail("unverified interrupted index unexpectedly opened")
