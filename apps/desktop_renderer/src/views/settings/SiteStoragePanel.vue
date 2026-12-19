@@ -1476,10 +1476,14 @@ function displayValue(value: unknown): string { if (value === null || value === 
             <template v-else>{{ file.file_name || '外部图纸引用' }} · {{ ({ included: '随包迁移', missing: '源文件缺失', external: '需重新配置' })[file.status] }}</template>
           </li>
         </ul>
+        <p v-if="engineeringTargetMerge && engineeringInspection?.package_type === 'lightweight' && engineeringInspection.can_import === false"
+          role="status" data-testid="lightweight-merge-blocked">
+          当前目标的轻量包合并已阻止。下方若有计数，仅为预检候选；本次不会新增、更新或删除任何记录。
+        </p>
         <div v-if="shownInspection?.engineering_merge" class="preflight-grid">
-          <span><strong>{{ shownInspection.engineering_merge.inserts }}</strong> 新增</span>
-          <span><strong>{{ shownInspection.engineering_merge.updates }}</strong> 更新</span>
-          <span v-if="shownInspection?.engineering_merge.new_files"><strong>{{ shownInspection.engineering_merge.new_files }}</strong> 新增文件</span>
+          <span><strong>{{ shownInspection.engineering_merge.inserts }}</strong> {{ shownInspection.can_import ? '新增' : '候选新增' }}</span>
+          <span><strong>{{ shownInspection.engineering_merge.updates }}</strong> {{ shownInspection.can_import ? '更新' : '候选更新' }}</span>
+          <span v-if="shownInspection?.engineering_merge.new_files"><strong>{{ shownInspection.engineering_merge.new_files }}</strong> {{ shownInspection.can_import ? '新增文件' : '候选新增文件' }}</span>
           <span><strong>{{ shownInspection.engineering_merge.conflicts.length }}</strong> 冲突</span>
           <span><strong>{{ shownInspection.engineering_merge.unmatched_ap_refs.length }}</strong> 待匹配设备</span>
         </div>

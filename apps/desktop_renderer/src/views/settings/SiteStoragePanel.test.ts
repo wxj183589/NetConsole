@@ -553,6 +553,8 @@ describe('SiteStoragePanel', () => {
     expect(api.inspectSitePackage).toHaveBeenLastCalledWith(path, 'beta')
     expect(wrapper.text()).toContain(reason)
     expect(submit().attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="lightweight-merge-blocked"]').text()).toContain('本次不会新增、更新或删除任何记录')
+    expect(wrapper.text()).toContain('1 候选新增')
     finishAlpha(alpha)
     await flushPromises()
     expect(wrapper.text()).toContain(reason)

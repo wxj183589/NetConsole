@@ -322,6 +322,50 @@ def test_roundtrip_lightweight_reexport_keeps_authority_and_blocks_ambiguous_edi
         }
         _receive(sender, collision, token=changed["engineering_merge"]["preview_token"], expected="FAILED")
         assert _inventory(hosts[0]) == edited_rows and _business_fingerprint(hosts[0]) == edited_hash
+
+        # New source snapshot: a new device, an edited stable device and an
+        # earlier shared device now absent. Only setup uses direct SQL.
+        omitted = fresh["device_uuid"]
+        newcomer = _device(receiver, "New in revised source", "198.51.100.77", shared_group)
+        _device(receiver, "Source edit in newer package", "198.51.100.73", shared_group, update_uuid=original_uuid)
+        with closing(Database(hosts[1].site_db_path(SITE)).connect()) as db, db:
+            db.execute("DELETE FROM devices WHERE device_uuid=?", (omitted,))
+        assert omitted not in {row["device_uuid"] for row in _inventory(hosts[1])}
+        assert _asset(_inventory(hosts[1]), newcomer["device_uuid"])["local_id"] not in {
+            row["local_id"] for row in edited_rows
+        }
+
+        observed = "2026-12-21T09:00:00Z"
+        relative_raw = "files/g07-test/raw/omitted-device.log"
+        local_raw = hosts[0].site_dir(SITE) / relative_raw
+        local_raw.parent.mkdir(parents=True)
+        local_raw.write_bytes(b"receiver-only optical observation: -22.5 dBm")
+        with closing(Database(db_path).connect()) as db, db:
+            db.execute(
+                "INSERT INTO device_optical_modules_history(device_uuid,interface_name,rx_power,"
+                "collected_at,created_at,raw_log_path,site_id) VALUES (?,?,?,?,?,?,?)",
+                (omitted, "GE1/0/1", "-22.5", observed, observed, relative_raw, SITE),
+            )
+        raw_hash = _sha(local_raw)
+        preserved = _business_fingerprint(hosts[0])
+        revised_path = roots[1] / "revised-source.zip"
+        revised_manifest, _ = _export(receiver, revised_path)
+        assert revised_manifest["package_id"] != collision_manifest["package_id"]
+        revised = _deliver(revised_path, roots[0] / "inbox")
+        revised_preview = _inspect(sender, revised)
+        assert not revised_preview["can_import"]
+        assert revised_preview["engineering_merge"]["inserts"] == 1
+        assert revised_preview["engineering_merge"]["device_conflict_counts"]["DEVICE_STABLE_UUID_CONTENT_CONFLICT"] == 1
+        _receive(sender, revised, token=revised_preview["engineering_merge"]["preview_token"], expected="FAILED")
+        assert _business_fingerprint(hosts[0]) == preserved
+        assert _sha(local_raw) == raw_hash
+        with closing(Database(db_path).connect_readonly()) as db:
+            assert tuple(db.execute(
+                "SELECT rx_power,raw_log_path FROM device_optical_modules_history WHERE device_uuid=?",
+                (omitted,),
+            ).fetchone()) == ("-22.5", relative_raw)
+        assert omitted in {row["device_uuid"] for row in _inventory(hosts[0])}
+        assert newcomer["device_uuid"] not in {row["device_uuid"] for row in _inventory(hosts[0])}
         assert _inventory(hosts[1], OTHER) == independent and _sha(source_package) == source_sha
         assert a_sites.manager.load_site_metadata(SITE)["site_uuid"] == b_sites.manager.load_site_metadata(SITE)["site_uuid"]
         assert {root for root, _ in worker_processes} == {path.data_root for path in hosts}
