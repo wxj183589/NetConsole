@@ -40,7 +40,7 @@
 | CH06 | 统一采集引擎（L448） | C/D | C,L | PARTIAL | 逐源迁移老默认，保留不同协议及并发限制 |
 | CH07 | 原始数据优先存储（L533） | C/D | C,L | PARTIAL | 逐协议确认字节、文本及结构化记录边界和中断封段；[F18](../../development/V2-F18-fit-ap-direct-handoff.md) 实际注册 FIT-AP 任务的已登记 AP 仅在本侧 LLDP/光诊断均完整时单独交接；中断前已确认 CLI 文本保留，非传输帧。 |
 | CH08 | 资源自适应调度（L628） | C/D/E | Q,L | PARTIAL | 真实低配负载联动、持久化及无静默丢弃 |
-| CH09 | 软件启动、局点切换与按需加载（L741） | D/E/F | C15,E | PARTIAL | [E04](E04-site-runtime-context.md) 已核实普通 API 同一请求复用 Registry 快照；Windows 启动、完整 A→B→A 资源释放及污染仍待验 |
+| CH09 | 软件启动、局点切换与按需加载（L741） | D/E/F | C15,E | PARTIAL | [E04](E04-site-runtime-context.md) 已核实普通 API 同一请求复用 Registry 快照；[F27](../../development/V2-F27-ground-stop-target.md) 隔离真实页面验证 A→B→A 的旧停止确认失效、迟到回执不串站；Windows 启动、完整 A→B→A 资源释放及污染仍待验 |
 | CH10 | 实时查询与历史查询引擎（L819） | D/E | H,E | PARTIAL | 统一多粒度用户视口与实时 UI；缓存未命中不等于物理冷盘 |
 | CH11 | 无人值守业务架构（L903） | C/D | C,L,H | PARTIAL | 完整旧无人值守生命周期、归档及双地址业务对账 |
 | CH12 | MR 原始日志架构（L1018） | C/D | C15,C | PARTIAL | MR 原始片段回执以外，需失序、百万行增量和血缘 |
@@ -112,7 +112,7 @@
 | T13 | 主机删除设备后保留历史 | B,X | PARTIAL | [D27](D27-device-deletion-evidence-retention.md) 既有两站 Ground 归档、History V2 和旧 UUID 报表在删除、同 IP/整数 ID 复用后维持。设备管理提供显式光模块历史保护，发现原记录即拒绝，不自动归档；旧永久删除仍会清设备专属历史。其他数据域、地址视图、tombstone 与现场未验。 |
 | T14 | 采集、导入、压缩过程中异常关机 | L,B | PARTIAL | 进程退出非断电；三类写入窗口与恢复逐一注入 |
 | T15 | 磁盘空间逐步耗尽 | Q,L | PARTIAL | [D23](D23-syslog-ingress-budget.md) 显式 STANDARD 暂存容量和空闲保留线，在注入盘故障时原前缀保留、缺口阻止完整归档。未实测全盘渐满、跨进程续开与全源治理。 |
-| T16 | 无人值守停止并归档 | L,C | PARTIAL | [F23](../../development/V2-F23-ground-stop-and-archive.md) 实际每日任务拒绝同日别代 Raw 重新登记、打包或清理；无冲突两次 ZIP 独立核验，投影待恢复/Raw 缺口/ZIP 失败分别报告。受管双源单独走停机、保留 4 条确认 Raw，不发统一包；每日停止仍保留常驻 Ping，手动 Quick Ping 单独停止。[F24](../../development/V2-F24-ground-archive-outcome.md) 保留现存原文的归属索引，并在产品历史/操作视图区分冲突、待恢复、缺口和 ZIP 状态，不自动修复。[F25](../../development/V2-F25-ground-stale-stop.md) 隔离真实 HTTP 验证迟到停止不能重开已归档的运行。[F26](../../development/V2-F26-ground-stop-mode-receipt.md) 重叠请求保留先受理的方式，明确提示未切换；仅云端隔离。未验现场/Windows或外部写入互斥。 |
+| T16 | 无人值守停止并归档 | L,C | PARTIAL | [F23](../../development/V2-F23-ground-stop-and-archive.md) 实际每日任务拒绝同日别代 Raw 重新登记、打包或清理；无冲突两次 ZIP 独立核验，投影待恢复/Raw 缺口/ZIP 失败分别报告。受管双源单独走停机、保留 4 条确认 Raw，不发统一包；每日停止仍保留常驻 Ping，手动 Quick Ping 单独停止。[F24](../../development/V2-F24-ground-archive-outcome.md) 保留现存原文的归属索引，并在产品历史/操作视图区分冲突、待恢复、缺口和 ZIP 状态，不自动修复。[F25](../../development/V2-F25-ground-stale-stop.md) 隔离真实 HTTP 验证迟到停止不能重开已归档的运行。[F26](../../development/V2-F26-ground-stop-mode-receipt.md) 重叠请求保留先受理的方式，明确提示未切换；仅云端隔离。[F27](../../development/V2-F27-ground-stop-target.md) 新停止请求绑定站点和运行，错目标不写。未验现场/Windows或外部写入互斥。 |
 | T17 | 8 / 24 / 72 小时长期运行 | Q,E | LOCAL_REQUIRED | 持续混合负载，记录实际有效小时、资源与释放 |
 | T18 | 安装版与免安装版实际运行 | C15 | LOCAL_REQUIRED | 用户 Windows 安装版/免安装版真实打开、升级和回退 |
 | T19 | 低配置环境下自动资源降级 | Q,E | LOCAL_REQUIRED | 4C/8G、2C/4G 真机和降载优先级 |

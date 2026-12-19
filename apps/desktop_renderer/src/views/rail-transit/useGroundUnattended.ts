@@ -1148,14 +1148,18 @@ async function copyReturnTarget(): Promise<void> {
 }
 
 async function runAction(key: string, callback: () => Promise<unknown>): Promise<void> {
+  const revision = quickContextRevision.value
+  const currentContext = () => !disposed && quickContextRevision.value === revision
   action.value = key
   try {
     const result = await callback()
+    if (!currentContext()) return
     if (isActionResponse(result)) {
       if (result.existing_stop_mode) ElMessage.warning(result.message)
       else ElMessage.success(result.message)
       if (result.operation_id) {
         const operation = await getGroundOperation(result.operation_id)
+        if (!currentContext()) return
         applyOperation({
           active: ['PENDING', 'RUNNING'].includes(operation.operation_state) ? operation : null,
           terminal: ['COMPLETED', 'FAILED'].includes(operation.operation_state) ? operation : null,
@@ -1164,11 +1168,17 @@ async function runAction(key: string, callback: () => Promise<unknown>): Promise
     }
     await loadAll(true)
   }
-  catch (reason) { ElMessage.error(errorText(reason, t('ground.action_failed', '无人值守操作失败'))) }
-  finally { action.value = '' }
+  catch (reason) {
+    if (currentContext()) ElMessage.error(errorText(reason, t('ground.action_failed', '无人值守操作失败')))
+  }
+  finally { if (currentContext()) action.value = '' }
 }
 
 async function submitStop(archive: boolean): Promise<void> {
+  const revision = quickContextRevision.value
+  const siteId = status.value?.site_id
+  const runId = status.value?.active_run_id
+  if (!siteId || !runId) return
   const message = archive
     ? '将先正常停止并关闭全部活动文件，再创建正式归档。仅在 ZIP 生成和完整性校验成功后清理已归档 active 数据；归档失败时保留原始数据。'
     : t('ground.v2.stop_without_archive_note', '将停止新的调度和 UDP 接收，常驻心跳继续运行，清空内存队列并关闭原始文件，保存汇总但不执行归档。')
@@ -1177,7 +1187,13 @@ async function submitStop(archive: boolean): Promise<void> {
     confirmButtonText: archive ? '停止并归档' : '正常停止',
     cancelButtonText: '取消',
   })
-  await runAction(archive ? 'archive' : 'stop', archive ? stopAndArchiveGroundRun : stopGroundRun)
+  if (disposed) return
+  if (quickContextRevision.value !== revision || status.value?.site_id !== siteId || status.value?.active_run_id !== runId) {
+    ElMessage.warning('局点或运行已切换，未提交停止请求。')
+    return
+  }
+  const target = { expected_site_id: siteId, expected_run_id: runId }
+  await runAction(archive ? 'archive' : 'stop', () => archive ? stopAndArchiveGroundRun(target) : stopGroundRun(target))
 }
 
 async function showPingSeries(row: GroundPingTarget, notifyFailure = false): Promise<void> {
@@ -1933,6 +1949,7 @@ function handleVisibilityChange(): void {
 
 function resetPageStateForSiteContext(): void {
   quickContextRevision.value += 1
+  action.value = ''
   abortRequests()
   lastPollAt.clear()
   dismissedTerminalOperationIds.clear()

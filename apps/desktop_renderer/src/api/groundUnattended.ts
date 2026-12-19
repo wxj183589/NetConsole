@@ -103,8 +103,12 @@ export const stopGroundManagedRun = ({ run_id, site_id, mode }: GroundManagedRun
 export const startGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/start`, { method: 'POST' })
 export const pauseGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/pause`, { method: 'POST' })
 export const resumeGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/resume`, { method: 'POST' })
-export const stopGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/stop`, { method: 'POST' })
-export const stopAndArchiveGroundRun = (): Promise<GroundActionResponse> => apiRequest(`${root}/stop-and-archive`, { method: 'POST' })
+type GroundStopTarget = { expected_site_id: string; expected_run_id: string }
+function requestGroundStop(route: 'stop' | 'stop-and-archive', target?: GroundStopTarget): Promise<GroundActionResponse> {
+  return apiRequest(`${root}/${route}`, { method: 'POST', ...(target ? { body: JSON.stringify(target) } : {}) })
+}
+export const stopGroundRun = (target?: GroundStopTarget): Promise<GroundActionResponse> => requestGroundStop('stop', target)
+export const stopAndArchiveGroundRun = (target?: GroundStopTarget): Promise<GroundActionResponse> => requestGroundStop('stop-and-archive', target)
 export function startGroundQuickPing(payload: {
   targets: GroundQuickPingTarget[]; interval_ms?: number; timeout_ms?: number; packet_size?: number
   duration_seconds?: number | null; max_in_flight?: number

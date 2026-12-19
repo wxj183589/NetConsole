@@ -1515,7 +1515,61 @@ describe('Ground unattended page loading behavior', () => {
     wrapper.unmount()
   })
 
+  it('invalidates a stop confirmation across A to B to A even with the same run ID', async () => {
+    api.getGroundStatus.mockResolvedValue({ ...status(), active_run_id: 'run-shared', state: 'RUNNING' })
+    let confirmStop!: (value: never) => void
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockImplementationOnce(
+      () => new Promise(resolve => { confirmStop = resolve }),
+    )
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const view = wrapper.vm as unknown as { submitStop: (archive: boolean) => Promise<void> }
+      const pending = view.submitStop(true)
+      for (const siteId of ['line-10', 'line-12']) {
+        api.getGroundStatus.mockResolvedValue({ ...status(), site_id: siteId, active_run_id: 'run-shared', state: 'RUNNING' })
+        window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId } }))
+        await flushPromises()
+      }
+      confirmStop('confirm' as never)
+      await pending
+      expect(api.stopAndArchiveGroundRun).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      confirm.mockRestore()
+    }
+  })
+
+  it('does not read or show a late stop receipt after switching sites', async () => {
+    api.getGroundStatus.mockResolvedValue({ ...status(), active_run_id: 'run-a', state: 'RUNNING' })
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const success = vi.spyOn(ElMessage, 'success').mockImplementation(() => undefined as never)
+    let finishStop!: (value: Record<string, unknown>) => void
+    api.stopGroundRun.mockImplementationOnce(() => new Promise(resolve => { finishStop = resolve }))
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const view = wrapper.vm as unknown as { submitStop: (archive: boolean) => Promise<void>; action: string }
+      const pending = view.submitStop(false)
+      await flushPromises()
+      expect(api.stopGroundRun).toHaveBeenCalledExactlyOnceWith({ expected_site_id: 'line-12', expected_run_id: 'run-a' })
+      api.getGroundStatus.mockResolvedValue({ ...status(), site_id: 'line-10', active_run_id: 'run-b', state: 'RUNNING' })
+      window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId: 'line-10' } }))
+      await flushPromises()
+      finishStop({ accepted: true, operation_id: 'op-a', message: 'A 回执' })
+      await pending
+      expect(success).not.toHaveBeenCalled()
+      expect(api.getGroundOperation).not.toHaveBeenCalledWith('op-a')
+      expect(view.action).toBe('')
+    } finally {
+      wrapper.unmount()
+      confirm.mockRestore()
+      success.mockRestore()
+    }
+  })
+
   it('warns when an existing normal stop is not switched to stop and archive', async () => {
+    api.getGroundStatus.mockResolvedValue({ ...status(), active_run_id: 'run-1', state: 'RUNNING' })
     const message = '正在处理正常停止（不创建归档），未切换到本次请求的停止方式。'
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
     const warn = vi.spyOn(ElMessage, 'warning').mockImplementation(() => undefined as never)

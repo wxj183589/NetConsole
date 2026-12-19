@@ -19,6 +19,7 @@ from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.models.api.ground_unattended import (
     GroundActionResponseDTO,
     GroundStopActionResponseDTO,
+    GroundStopTargetDTO,
     GroundExecutionModesDTO,
     GroundReplayPreflightDTO,
     GroundReplaySource,
@@ -435,8 +436,8 @@ def resume(request: Request) -> GroundActionResponseDTO:
     response_model_exclude_none=True,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def stop(request: Request) -> GroundStopActionResponseDTO:
-    return _call(lambda: _service(request).stop(_site_id(request), archive=False))
+def stop(request: Request, payload: GroundStopTargetDTO | None = None) -> GroundStopActionResponseDTO:
+    return _call(lambda: _stop_current_run(request, payload, archive=False))
 
 
 @router.post(
@@ -445,8 +446,20 @@ def stop(request: Request) -> GroundStopActionResponseDTO:
     response_model_exclude_none=True,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def stop_and_archive(request: Request) -> GroundStopActionResponseDTO:
-    return _call(lambda: _service(request).stop(_site_id(request), archive=True))
+def stop_and_archive(request: Request, payload: GroundStopTargetDTO | None = None) -> GroundStopActionResponseDTO:
+    return _call(lambda: _stop_current_run(request, payload, archive=True))
+
+
+def _stop_current_run(
+    request: Request, payload: GroundStopTargetDTO | None, *, archive: bool
+) -> GroundStopActionResponseDTO:
+    service = _service(request)
+    site_id = service.current_site_id()
+    if payload is not None and payload.expected_site_id != site_id:
+        raise GroundUnattendedError("GROUND_SITE_CHANGED", "当前局点已切换，未提交停止请求", status_code=409)
+    if payload is None:
+        return service.stop(site_id, archive=archive)
+    return service.stop(site_id, archive=archive, expected_run_id=payload.expected_run_id)
 
 
 @router.post(

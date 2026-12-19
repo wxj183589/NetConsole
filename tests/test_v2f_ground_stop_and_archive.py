@@ -209,6 +209,25 @@ def _active_raw(repo, run_id):
     return out
 
 
+@pytest.mark.parametrize("route", ["stop", "stop-and-archive"])
+def test_stop_rejects_a_stale_site_or_run_target_without_dispatching(legacy, route):
+    _, _, repo, supervisor, client = legacy
+    run_id = _start(client, supervisor)["run_id"]
+    before = repo.get_run(run_id)
+    incomplete = client.post(f"{_ROOT}/{route}", json={"expected_site_id": _SITE})
+    assert incomplete.status_code == 422 and repo.get_run(run_id) == before
+    for target, code in (
+        ({"expected_site_id": "site-other", "expected_run_id": run_id}, "GROUND_SITE_CHANGED"),
+        ({"expected_site_id": _SITE, "expected_run_id": "previous-run"}, "GROUND_RUN_CHANGED"),
+    ):
+        answer = client.post(f"{_ROOT}/{route}", json=target)
+        assert answer.status_code == 409, answer.text
+        assert answer.json()["detail"]["code"] == code
+        assert repo.get_run(run_id) == before and repo.list_operations(run_id=run_id) == []
+    answer = client.post(f"{_ROOT}/{route}", json={"expected_site_id": _SITE, "expected_run_id": run_id})
+    assert answer.status_code == 202 and answer.json()["run_id"] == run_id
+
+
 @pytest.mark.parametrize("archive_first", [False, True], ids=["normal-first", "archive-first"])
 def test_overlapping_stop_modes_report_the_durable_existing_mode(legacy, archive_first):
     paths, _, repo, supervisor, client = legacy

@@ -1888,9 +1888,11 @@ class GroundUnattendedApplicationService:
             state="RUNNING", run_id=str(run["run_id"]), message="深度采集调度将继续"
         )
 
-    def stop(self, site_id: str, *, archive: bool) -> GroundStopActionResponseDTO:
+    def stop(self, site_id: str, *, archive: bool, expected_run_id: str = "") -> GroundStopActionResponseDTO:
         run = self._active(site_id)
         run_id = str(run["run_id"])
+        if expected_run_id and expected_run_id != run_id:
+            raise GroundUnattendedError("GROUND_RUN_CHANGED", "当前运行已切换，未提交停止请求", status_code=409)
         now = datetime.now().astimezone().isoformat(timespec="milliseconds")
         operation_id = f"groundop_{uuid.uuid4().hex}"
         request_id = f"groundreq_{uuid.uuid4().hex}"
