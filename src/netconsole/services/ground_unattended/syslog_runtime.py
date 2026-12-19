@@ -41,7 +41,7 @@ from netconsole.services.ground_unattended.radio_control import (
     GroundRadioControlCorrelationService,
     control_event_dedup_key,
 )
-from netconsole.services.ground_unattended.position_engine import PositionEngine
+from netconsole.services.ground_unattended.position_engine import PositionApplyResult, PositionEngine
 from netconsole.services.ground_unattended.syslog_ingress_policy import ingress_evidence_paths, ingress_spool_budget
 from netconsole.services.ground_unattended.syslog_v2 import (
     BoundSyslogCapture, LoopbackSyslogRegistration, SYSLOG_V2_MAX_PAYLOAD, SyslogCaptureScope,
@@ -1446,6 +1446,12 @@ class SyslogUdpReceiver:
         self._last_write_time = ""
         self._raw_file_size = 0
         self._position_engine = PositionEngine()
+        # One receiver owns one site's live/recovery position engine. These
+        # revisions are local publication order, not a cross-process lease.
+        self._position_publication_lock = threading.Lock()
+        self._position_revision = 0
+        self._position_latest_revisions: dict[str, int] = {}
+        self._position_committed_revisions: dict[str, int] = {}
         self._position_batch: dict[str, dict[str, Any]] = {}
         self._position_update_count = 0
         self._position_duplicate_count = 0
@@ -1562,6 +1568,8 @@ class SyslogUdpReceiver:
         self._position_engine = PositionEngine()
         if not self._v2_collect_only:
             self._position_engine.restore(self.repository.list_syslog_position_states())
+        self._position_latest_revisions.clear()
+        self._position_committed_revisions.clear()
         self._position_batch = {}
         self._parsed_through.clear()
         self._raw_checkpoints.clear()
@@ -3187,10 +3195,8 @@ class SyslogUdpReceiver:
         event_family = str(parsed.get("event_family") or "")
         position_result = None
         if event_family == "WMESH" and record["device_uuid"]:
-            position_result = self._position_engine.apply(
-                event,
-                raw_persist_time=raw_persist_time,
-                parse_complete_time=parse_complete_time,
+            position_result = self._apply_position_snapshot(
+                event, raw_persist_time, parse_complete_time, self._position_batch,
             )
             event["dedup_key"] = f"position:{event['position_dedup_key']}"
             event["details"].update(
@@ -3202,7 +3208,6 @@ class SyslogUdpReceiver:
                     "position_out_of_order": position_result.out_of_order,
                 }
             )
-            self._position_batch[record["device_uuid"]] = dict(position_result.state)
             if position_result.position_changed:
                 self._position_update_count += 1
             if position_result.duplicate:
@@ -3589,10 +3594,10 @@ class SyslogUdpReceiver:
                         or "raw file registration pending"
                     )
                     return False
-            self.repository.commit_wmesh_projection_batch(
+            self._publish_projection_batch(
                 events,
                 timeline,
-                position_states=position_states.values(),
+                position_states,
                 raw_checkpoints=checkpoints,
                 complete_closed_files=True,
             )
@@ -3618,12 +3623,6 @@ class SyslogUdpReceiver:
         del self._event_batch[: len(events)]
         del self._timeline_batch[: len(timeline)]
         self._position_batch.clear()
-        for device_uuid, state in position_states.items():
-            self._position_engine.mark_committed(
-                device_uuid,
-                committed_at=str(state.get("last_position_commit_time") or position_commit_time),
-                latency_ms=state.get("last_position_latency_ms"),
-            )
         for file_id, line_number in checkpoints.items():
             if self._raw_checkpoints.get(file_id, 0) <= line_number:
                 self._raw_checkpoints.pop(file_id, None)
@@ -3635,6 +3634,71 @@ class SyslogUdpReceiver:
         self._stage_raw_to_parse_samples.extend(pending_raw_to_parse)
         self._stage_parse_to_commit_samples.extend(pending_parse_to_commit)
         return True
+
+    def _apply_position_snapshot(
+        self,
+        event: Mapping[str, Any],
+        raw_persist_time: str,
+        parse_complete_time: str,
+        snapshots: dict[str, dict[str, Any]] | None,
+    ) -> PositionApplyResult:
+        # Capture the revision under the same lock as the state transition;
+        # apply order, not device time or SQLite arrival order, orders snapshots.
+        with self._position_publication_lock:
+            result = self._position_engine.apply(
+                event, raw_persist_time=raw_persist_time, parse_complete_time=parse_complete_time,
+            )
+            if not result.ignored:
+                device_uuid = str(event["device_uuid"])
+                self._position_revision += 1
+                self._position_latest_revisions[device_uuid] = self._position_revision
+                if snapshots is not None:
+                    snapshots[device_uuid] = {
+                        **result.state, "_position_revision": self._position_revision,
+                    }
+        return result
+
+    def _publish_projection_batch(
+        self,
+        events: list[dict[str, Any]],
+        timeline: list[dict[str, Any]],
+        snapshots: dict[str, dict[str, Any]],
+        *,
+        raw_checkpoints: Mapping[str, int],
+        completed_raw_file_ids: Iterable[str] = (),
+        complete_closed_files: bool = False,
+    ) -> int:
+        # The live writer flushes Raw before entering this lock. Recovery
+        # likewise reads and verifies Raw outside it. Keep the short SQLite
+        # publication and in-memory acknowledgement ordered together.
+        with self._position_publication_lock:
+            published = {
+                device_uuid: state for device_uuid, state in snapshots.items()
+                if state["_position_revision"] > self._position_committed_revisions.get(device_uuid, 0)
+            }
+            inserted = self.repository.commit_wmesh_projection_batch(
+                events,
+                timeline,
+                position_states=(
+                    {key: value for key, value in state.items() if key != "_position_revision"}
+                    for state in published.values()
+                ),
+                raw_checkpoints=raw_checkpoints,
+                completed_raw_file_ids=completed_raw_file_ids,
+                complete_closed_files=complete_closed_files,
+            )
+            # An obsolete position snapshot must not suppress its history or
+            # checkpoints. A failed transaction advances no publication state.
+            for device_uuid, state in published.items():
+                revision = state["_position_revision"]
+                self._position_committed_revisions[device_uuid] = revision
+                if revision == self._position_latest_revisions.get(device_uuid):
+                    self._position_engine.mark_committed(
+                        device_uuid,
+                        committed_at=str(state["last_position_commit_time"]),
+                        latency_ms=state.get("last_position_latency_ms"),
+                    )
+            return inserted
 
     def _commit_recovery_projection_batch(
         self,
@@ -3668,20 +3732,13 @@ class SyslogUdpReceiver:
             )
             state["last_position_commit_time"] = commit_time
             state["last_position_latency_ms"] = latency
-        inserted = self.repository.commit_wmesh_projection_batch(
+        return self._publish_projection_batch(
             events,
             timeline,
-            position_states=position_states.values(),
+            position_states,
             raw_checkpoints=raw_checkpoints,
             completed_raw_file_ids=completed_raw_file_ids,
         )
-        for device_uuid, state in position_states.items():
-            self._position_engine.mark_committed(
-                device_uuid,
-                committed_at=commit_time,
-                latency_ms=state.get("last_position_latency_ms"),
-            )
-        return inserted
 
     def replay_pending_events(self, *, max_records: int = 5_000) -> dict[str, int]:
         """Boundedly rebuild structured WMESH projections from crash-safe raw files."""
@@ -3747,17 +3804,13 @@ class SyslogUdpReceiver:
                         record,
                         raw_file_id=str(row.get("file_id") or ""),
                         raw_line_number=line_number,
+                        position_snapshots=position_batch,
                     )
                     if projection is None:
                         continue
                     event, timeline = projection
                     event_batch.append(event)
                     timeline_batch.append(timeline)
-                    device_uuid = str(event.get("device_uuid") or "")
-                    if device_uuid:
-                        state = self._position_engine.state(device_uuid)
-                        if state is not None:
-                            position_batch[device_uuid] = state
                     if len(event_batch) >= 100:
                         assert_unchanged()
                         events_projected += (
@@ -3827,6 +3880,7 @@ class SyslogUdpReceiver:
         *,
         raw_file_id: str,
         raw_line_number: int,
+        position_snapshots: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
         raw_text = str(record.get("raw_text") or "")
         try:
@@ -3893,10 +3947,8 @@ class SyslogUdpReceiver:
         )
         position_result = None
         if event["device_uuid"]:
-            position_result = self._position_engine.apply(
-                event,
-                raw_persist_time=raw_persist_time,
-                parse_complete_time=parse_complete_time,
+            position_result = self._apply_position_snapshot(
+                event, raw_persist_time, parse_complete_time, position_snapshots,
             )
             event["dedup_key"] = f"position:{event['position_dedup_key']}"
         event["details"].update(
