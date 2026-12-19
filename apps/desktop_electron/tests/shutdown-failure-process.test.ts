@@ -53,6 +53,7 @@ it.skipIf(!python || !['linux', 'darwin'].includes(process.platform))(
       await vi.waitFor(() => expect(manager.isOwnedProcessAlive()).toBe(false), { timeout: 4_000, interval: 25 })
       await expect(fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(1_000) })).rejects.toThrow()
       expect(manager.getStatus().state).toBe('failed')
+      expect(manager.hasExitedAfterUnconfirmedDrain()).toBe(true)
       expect(logs.join('\n')).toContain('code=4')
       expect(logs.join('\n')).not.toMatch(/ELECTRON_BACKEND_(STOPPED|TERMINATE_REQUESTED|SHUTDOWN_COMPLETE_TIMEOUT)/)
     } finally {

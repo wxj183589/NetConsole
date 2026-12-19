@@ -1858,7 +1858,7 @@ async function restoreApplicationWindow(): Promise<void> {
 }
 
 function requestExplicitQuit(): void {
-  if (explicitQuitRequested) return
+  if (explicitQuitRequested && shutdownPromise) return
   explicitQuitRequested = true
   logger('ELECTRON_TRAY_EXPLICIT_QUIT')
   requestExit(0)
@@ -1941,6 +1941,7 @@ async function shutdown(restart?: BackendRestartShutdown): Promise<boolean> {
   logger('ELECTRON_SHUTDOWN_STAGE', 'stage=blocking_new_work')
   traceSmoke('SHUTDOWN_STARTED')
   let backendStopped = false
+  let exitWithUnconfirmedDrain = false
   try {
     taskNotificationController = undefined
     workspaceWindowController?.flush()
@@ -1964,20 +1965,59 @@ async function shutdown(restart?: BackendRestartShutdown): Promise<boolean> {
       ...retiringBackends,
     ])
     const restartShutdown = restart ? { ticket: restart.ticket, reason: restart.reason } : undefined
-    await Promise.all([...managedBackends].map((value) => value.stop(value === backend ? restartShutdown : undefined)))
-    if ([...managedBackends].some((value) => value.isOwnedProcessAlive())) {
+    const managers = [...managedBackends]
+    const stops = managers.map((value) => value.stop(value === backend ? restartShutdown : undefined))
+    if (restart) {
+      await Promise.all(stops)
+    } else {
+      const outcomes = await Promise.allSettled(stops)
+      const failed = managers.filter((_, index) => outcomes[index].status === 'rejected')
+      exitWithUnconfirmedDrain = failed.length > 0
+        && failed.every(value => value.hasExitedAfterUnconfirmedDrain())
+        && !managers.some(value => value.isOwnedProcessAlive())
+      if (failed.length && !exitWithUnconfirmedDrain) {
+        throw new Error('owned backend shutdown was not confirmed')
+      }
+    }
+    if (managers.some((value) => value.isOwnedProcessAlive())) {
       throw new Error('owned backend process is still alive')
     }
-    retiringBackends.clear()
-    backendStopped = true
-    logger('ELECTRON_BACKEND_STOPPED')
-    traceSmoke('BACKEND_STOPPED')
-    shutdownProgressPage?.update('backend_stopped', '本地核心服务已停止')
+    if (!exitWithUnconfirmedDrain) {
+      retiringBackends.clear()
+      backendStopped = true
+      logger('ELECTRON_BACKEND_STOPPED')
+      traceSmoke('BACKEND_STOPPED')
+      shutdownProgressPage?.update('backend_stopped', '本地核心服务已停止')
+    }
   } catch {
     // BackendManager has already moved to the failed state and logged the reason.
     requestedExitCode = Math.max(requestedExitCode, 1)
   }
-  if (!backendStopped) {
+  if (exitWithUnconfirmedDrain) {
+    requestedExitCode = Math.max(requestedExitCode, 1)
+    logger('ELECTRON_SHUTDOWN_INCOMPLETE', 'backend_alive=false drain=unconfirmed')
+    shutdownProgressPage?.update('shutdown_incomplete', '后台进程已退出，但未能确认采集数据已安全保存。')
+    await flushShutdownLogs()
+    try {
+      const options = {
+        type: 'warning' as const,
+        title: 'NetConsole 未能确认安全退出',
+        message: '后台进程已退出，但未能确认采集数据已安全保存。',
+        detail: '退出后请查看诊断日志，核对最后一次采集。',
+        buttons: ['暂不退出', '仍然退出'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      }
+      const { response } = mainWindow && !mainWindow.isDestroyed()
+        ? await dialog.showMessageBox(mainWindow, options) : await dialog.showMessageBox(options)
+      if (response !== 1) return false
+    } catch {
+      logger('ELECTRON_SHUTDOWN_CONFIRMATION_UNAVAILABLE')
+      return false
+    }
+    retiringBackends.clear()
+  } else if (!backendStopped) {
     const backendAlive = backend?.isOwnedProcessAlive() === true
       || [...retiringBackends].some((value) => value.isOwnedProcessAlive())
     if (backendAlive) logger('ELECTRON_BACKEND_PROCESS_STILL_ALIVE')
@@ -2005,12 +2045,12 @@ async function shutdown(restart?: BackendRestartShutdown): Promise<boolean> {
     logger('ELECTRON_SHUTDOWN_LOG_FLUSH_TIMEOUT')
   } else {
     logger(
-      'ELECTRON_SHUTDOWN_COMPLETE',
+      exitWithUnconfirmedDrain ? 'ELECTRON_EXIT_WITH_UNCONFIRMED_DRAIN' : 'ELECTRON_SHUTDOWN_COMPLETE',
       `elapsed_ms=${Math.round(Number(process.hrtime.bigint() - (shutdownStartedAt ?? process.hrtime.bigint())) / 1_000_000)}`,
     )
     if ((await flushShutdownLogs()) === false) requestedExitCode = Math.max(requestedExitCode, 1)
   }
-  shutdownProgressPage?.update('complete', '退出完成')
+  if (!exitWithUnconfirmedDrain) shutdownProgressPage?.update('complete', '退出完成')
   shutdownProgressPage?.dispose()
   shutdownProgressPage = undefined
   return true

@@ -363,6 +363,7 @@ describe('PythonBackendManager', () => {
     await expect(manager.stop()).rejects.toThrow('required forced termination')
 
     expect(child.signals).toContain('SIGTERM')
+    expect(manager.hasExitedAfterUnconfirmedDrain()).toBe(false)
     expect(manager.isOwnedProcessAlive()).toBe(false)
     expect(manager.getStatus().state).toBe('failed')
   })
@@ -390,12 +391,43 @@ describe('PythonBackendManager', () => {
     await manager.start()
     await expect(manager.stop()).rejects.toThrow(reason)
     await expect(manager.stop()).rejects.toThrow(reason) // Preserve the failed exit result, without another kill.
+    expect(manager.hasExitedAfterUnconfirmedDrain()).toBe(code !== null)
     expect(manager.getStatus().state).toBe('failed')
     expect(manager.isOwnedProcessAlive()).toBe(false)
     expect(child.signals).toEqual([])
     expect(logs).not.toContain('ELECTRON_BACKEND_STOPPED')
     expect(logs).not.toContain('ELECTRON_BACKEND_SHUTDOWN_COMPLETE_TIMEOUT')
     expect(logs).not.toContain('ELECTRON_BACKEND_SHUTDOWN_RECEIVED_TIMEOUT')
+  })
+
+  it('tracks an unconfirmed drain until natural exit without resending or killing', async () => {
+    const child = new FakeChild(false)
+    const commands: string[] = []
+    child.stdin.on('data', (chunk) => {
+      const { command } = JSON.parse(chunk.toString('utf8')) as { command: string }
+      if (command) commands.push(command)
+      if (command === 'shutdown') {
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_received"}\n')
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_failed","reason":"DRAIN_UNCONFIRMED"}\n')
+      }
+    })
+    const { manager } = createManager({ child, processExitTimeoutMs: 5 })
+    await manager.start()
+    await expect(manager.stop()).rejects.toThrow('unconfirmed shutdown drain')
+    expect(manager.isOwnedProcessAlive()).toBe(true)
+    expect(manager.hasExitedAfterUnconfirmedDrain()).toBe(false)
+    await expect(manager.start()).rejects.toThrow('still running after a failed stop')
+    await expect(manager.stop()).rejects.toThrow('unconfirmed shutdown drain')
+    expect(commands).toEqual(['shutdown'])
+    expect(child.signals).toEqual([])
+
+    child.exit(4)
+    expect(manager.isOwnedProcessAlive()).toBe(false)
+    expect(manager.hasExitedAfterUnconfirmedDrain()).toBe(true)
+    await expect(manager.stop()).rejects.toThrow('unconfirmed shutdown drain')
+    expect(manager.getStatus().state).toBe('failed')
+    expect(commands).toEqual(['shutdown'])
+    expect(child.signals).toEqual([])
   })
 
   it('does not promote a graceful marker with a nonzero natural process exit', async () => {

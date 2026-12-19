@@ -213,6 +213,8 @@ export class PythonBackendManager {
   private readonly shutdownFailed = new WeakSet<ManagedChildProcess>()
   private readonly childExits = new WeakMap<ManagedChildProcess, { code: number | null; signal: NodeJS.Signals | null }>()
   private ordinaryShutdownFailure?: string
+  private ordinaryFailedStopChild?: ManagedChildProcess
+  private readonly forcedShutdownChildren = new WeakSet<ManagedChildProcess>()
   private readonly restartDrainComplete = new WeakSet<ManagedChildProcess>()
   private readonly restartShutdownChildren = new WeakSet<ManagedChildProcess>()
   private restartProbe?: {
@@ -456,6 +458,13 @@ export class PythonBackendManager {
     return this.child?.exitCode === null
   }
 
+  /** A failed drain remains failed even after an observed natural process exit. */
+  hasExitedAfterUnconfirmedDrain(): boolean {
+    const child = this.ordinaryFailedStopChild
+    const exit = child && this.childExits.get(child)
+    return Boolean(child && exit && exit.code !== null && exit.signal === null && !this.forcedShutdownChildren.has(child))
+  }
+
   configureStorage(dataRoot: string, activeSiteId: string): void {
     if (this.child?.exitCode === null || this.state !== 'stopped') {
       throw new Error('Python backend must be stopped before storage reconfiguration')
@@ -475,6 +484,7 @@ export class PythonBackendManager {
     this.startupLastProgressAt = undefined
     this.error = undefined
     this.ordinaryShutdownFailure = undefined
+    this.ordinaryFailedStopChild = undefined
     this.transition('starting')
     if (this.stopRequested) throw new Error('Python backend startup was cancelled')
     const isolated = this.isolatedSidecar
@@ -844,6 +854,7 @@ export class PythonBackendManager {
       this.startupFailure ??= new Error(detail)
       if (this.state === 'ready') {
         this.ordinaryShutdownFailure = detail
+        this.ordinaryFailedStopChild = child
         this.error = detail
         this.runtime = undefined
         this.transition('failed')
@@ -867,7 +878,10 @@ export class PythonBackendManager {
         this.error = message
         this.transition('failed')
         this.options.logger('ELECTRON_BACKEND_STOP_FAILED', message)
-        if (!restart && this.gracefulShutdownRequested) this.ordinaryShutdownFailure = message
+        if (!restart && this.gracefulShutdownRequested) {
+          this.ordinaryShutdownFailure = message
+          this.ordinaryFailedStopChild = child
+        }
         throw new Error(message)
       }
     }
@@ -875,6 +889,7 @@ export class PythonBackendManager {
     this.runtime = undefined
     this.error = undefined
     this.ordinaryShutdownFailure = undefined
+    this.ordinaryFailedStopChild = undefined
     this.transition('stopped')
     this.options.logger('ELECTRON_BACKEND_STOPPED')
   }
@@ -968,6 +983,7 @@ export class PythonBackendManager {
       if (!(await this.waitForProcessExitWithin(child, exitTimeoutMs))) {
         if (this.restartShutdownChildren.has(child)) return false
         if (!this.childExits.has(child) && child.exitCode === null) {
+          if (!restart) this.throwOrdinaryShutdownFailure(child, false)
           await this.escalateTermination(child)
           throw new Error('Python backend required forced termination after the graceful shutdown marker')
         }
@@ -1021,6 +1037,7 @@ export class PythonBackendManager {
     const hasExited = () => child.exitCode !== null || this.childExits.has(child)
     if (hasExited()) return
     child.stdin.end()
+    this.forcedShutdownChildren.add(child)
     this.options.logger('ELECTRON_BACKEND_TERMINATE_REQUESTED')
     child.kill('SIGTERM')
     if (await this.waitForProcessExitWithin(child, this.options.processExitTimeoutMs) || hasExited()) return
