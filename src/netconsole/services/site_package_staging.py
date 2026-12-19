@@ -571,10 +571,11 @@ class SitePackageStagingLifecycle:
         recovery = Path(str(payload["recovery_path"])).resolve()
         audit_path = Path(str(payload["audit_path"])).resolve()
         state = str(payload.get("state") or "")
-        # Only the live importer knows it never invoked a writer when the
-        # intent update failed after rename. Startup must trust APPLYING.
+        # Only the live importer can attest that a failed intent update or
+        # rejected pre-write check never made database changes. Startup must
+        # treat APPLYING as potentially written.
         assets_only = state == "ASSETS_APPLYING" or (
-            before_database and payload["schema_version"] == 3 and state == "APPLYING"
+            before_database and payload["schema_version"] in {2, 3} and state == "APPLYING"
         )
         if state == "APPLIED":
             audit = json.loads(audit_path.read_text(encoding="utf-8"))

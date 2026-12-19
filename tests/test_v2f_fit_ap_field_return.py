@@ -694,3 +694,113 @@ def test_return_plan_does_not_block_owner_changing_earlier_in_same_plan(tmp_path
     with closing(Database(local).connect_readonly()) as db:
         actual = db.execute("SELECT ap_uuid, serial_identity_key FROM ap_entities ORDER BY ap_uuid").fetchall()
     assert [tuple(row) for row in actual] == [(first, "released"), (second, "available-now")]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses the cloud Desktop child Worker")
+def test_device_name_return_requires_fresh_review_and_preserves_intervening_edit(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+
+    from netconsole.repositories import device_repository
+    from netconsole.services import site_sync
+    from netconsole.services.site_storage import SiteApplicationService, SiteStorageError
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "persistent")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    for key in ("NETCONSOLE_ACTIVE_SITE_ID", "NETCONSOLE_DEV_REAL_DATA", "NETCONSOLE_SITE_DATA_MODE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("netconsole.backend.api.main.find_iperf_tool", lambda *_: None)
+
+    host_root, field_root = tmp_path / "host", tmp_path / "field"
+    with _client(host_root) as host, _client(field_root) as field:
+        host_paths = host.app.state.paths
+        _make_site(host, SITE)
+        _switch(host, SITE)
+        group = _group(host, "TEST devices")
+        address = "198.51.100.81"
+        device_id = _device(host, "Baseline name", address, group)["device_uuid"]
+        outbound = host_root / "issued.ncsite"
+        _, issued, _ = _export(host, outbound, "field_collection")
+        _publish(field, _deliver(outbound, field_root / "inbox"))
+        _switch(field, SITE)
+        field_group = _inventory(field.app.state.paths, SITE)[0]["group_id"]
+
+        with closing(Database(host_paths.site_db_path(SITE)).connect_readonly()) as db:
+            timestamp = db.execute("SELECT updated_at FROM devices WHERE device_uuid=?", (device_id,)).fetchone()[0]
+        fixed = datetime.fromisoformat(timestamp) + timedelta(seconds=10)
+
+        class FixedDeviceClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed.replace(tzinfo=tz)
+
+        monkeypatch.setattr(device_repository, "datetime", FixedDeviceClock)
+
+        def rename(client, name, group_id=group):
+            return _device(client, name, address, group_id, update_uuid=device_id)
+
+        rename(field, "Returned name", field_group)
+        rename(host, "Reviewed local name")
+        returned = field_root / "returned.ncresult"
+        _, manifest, package_hash = _export(field, returned, "collection_return")
+        inbox = _deliver(returned, host_root / "inbox")
+        authority = {
+            "site_uuid": issued["site_uuid"], "baseline_id": issued["baseline_id"],
+            "source_package_id": issued["package_id"], "package_sha256": package_hash,
+        }
+
+        def inspect():
+            result = _call(host, "POST", f"{SITES}/import/inspect", json={
+                "package_path": str(inbox), "target_site_id": SITE, "return_authority": authority,
+            })
+            [conflict] = result["conflicts"]
+            assert (conflict["entity_type"], conflict["entity_id"], conflict["field"]) == ("devices", device_id, "name")
+            return conflict
+
+        def submit(review_id, *, expected="COMPLETED"):
+            task = _call(host, "POST", f"{SITES}/import", 202, json={
+                "package_path": str(inbox), "site_id": SITE, "return_authority": authority,
+                "conflict_resolutions": [{"conflict_id": review_id, "choice": "returned"}],
+            })
+            assert task["task_type"] == "site_import"
+            return _wait(host, task, expected=expected)
+
+        older = inspect()
+        assert older["local_value"] == "Reviewed local name"
+        rename(host, "Newer local name")
+        assert _inventory(host_paths, SITE)[0]["name"] == "Newer local name"
+        before = _scope_hash(host_paths)
+        failed = submit(older["conflict_id"], expected="FAILED")
+        assert "请重新预检" in json.dumps(failed, ensure_ascii=False)
+        for value in ("Reviewed local name", "Newer local name", "Returned name"):
+            assert value not in json.dumps(failed, ensure_ascii=False)
+        assert _scope_hash(host_paths) == before
+        assert _inventory(host_paths, SITE)[0]["name"] == "Newer local name"
+        current = inspect()
+        assert current["conflict_id"] != older["conflict_id"]
+
+        apply = site_sync._apply_database_plan
+
+        def apply_after_local_edit(*args, **kwargs):
+            rename(host, "Edited during preparation")
+            return apply(*args, **kwargs)
+
+        with monkeypatch.context() as local_patch:
+            local_patch.setattr(site_sync, "_apply_database_plan", apply_after_local_edit)
+            sync = site_sync.SiteSyncService(host_paths, SiteApplicationService(host_paths))
+            with pytest.raises(SiteStorageError, match="请重新预检") as stale:
+                sync.import_return_package(
+                    inbox, manifest, target_site_id=SITE, raw_only=False, pinned_return=True,
+                    conflict_resolutions=[{"conflict_id": current["conflict_id"], "choice": "returned"}],
+                )
+            assert stale.value.code == "SITE_IMPORT_REVIEW_STALE"
+        assert _inventory(host_paths, SITE)[0]["name"] == "Edited during preparation"
+
+        fresh = inspect()
+        assert fresh["conflict_id"] != current["conflict_id"]
+        submit(fresh["conflict_id"])
+        assert _inventory(host_paths, SITE)[0]["name"] == "Returned name"
+        committed = _scope_hash(host_paths)
+        assert _publish(host, inbox, authority=authority)["idempotent_replay"] is True
+        assert _scope_hash(host_paths) == committed

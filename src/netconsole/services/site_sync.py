@@ -11,7 +11,7 @@ import uuid
 import zipfile
 from collections.abc import Collection
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable
@@ -416,6 +416,11 @@ class SiteSyncService:
         ]
         duplicate_files = len(entries) - len(pending_files)
         new_files = len(pending_files)
+        if any(map(_is_device_name_review, database_plan.conflicts)):
+            database_plan = _bind_device_name_reviews(
+                database_plan, package_sha256=_sha256(package), target_id=target.site_id,
+                site_uuid=str(manifest.get("site_uuid") or ""),
+            )
         conflicts = [item.to_public() for item in database_plan.conflicts]
         conflicts.extend(task_preview["conflicts"])
         local_metadata = self._read_metadata(target.root_path)
@@ -522,18 +527,37 @@ class SiteSyncService:
             )
             if not raw_only:
                 _require_resolvable_database_plan(database_plan)
+                database_plan = _bind_device_name_reviews(
+                    database_plan, package_sha256=package_sha256, target_id=target.site_id,
+                    site_uuid=str(manifest.get("site_uuid") or ""),
+                )
             task_preview = _preview_task_merge(
                 tasks_local,
                 tasks_returned,
                 site_id=target.site_id,
                 site_aliases={target.display_name, target.root_path.name},
             )
+            available_conflicts = [*database_plan.conflicts, *_task_conflicts(task_preview)]
+            if not raw_only:
+                # Old previews can retain the local name, but never authorize replacing it.
+                for conflict in database_plan.conflicts:
+                    if not conflict.conflict_id.startswith(_DEVICE_NAME_REVIEW_PREFIX):
+                        continue
+                    legacy_id = _conflict(
+                        conflict.entity_type, conflict.entity_id, conflict.field,
+                        conflict.base_value, conflict.local_value, conflict.returned_value,
+                    ).conflict_id
+                    if resolution_map.get(legacy_id, {}).get("choice") == "local":
+                        resolution_map.setdefault(conflict.conflict_id, {"choice": "local"})
+                current_ids = {conflict.conflict_id for conflict in available_conflicts}
+                if any(
+                    key not in current_ids and resolution.get("choice") in ("returned", "manual")
+                    for key, resolution in resolution_map.items()
+                ):
+                    _stale_device_name_review()
             unresolved = [
                 conflict
-                for conflict in [
-                    *database_plan.conflicts,
-                    *_task_conflicts(task_preview),
-                ]
+                for conflict in available_conflicts
                 if str(resolution_map.get(conflict.conflict_id, {}).get("choice") or "")
                 not in {
                     "local",
@@ -680,6 +704,11 @@ class SiteSyncService:
                 )
                 self.staging_lifecycle.finish_sync_import(journal)
                 return result
+            except _DeviceNameReviewChanged:
+                # No writes to devices, tasks, or metadata have started. In particular,
+                # do not restore a database backup over a locally committed edit.
+                self.staging_lifecycle.reconcile_sync_import(journal, before_database=True)
+                _stale_device_name_review()
             except Exception:
                 self.staging_lifecycle.reconcile_sync_import(journal, before_database=before_database)
                 raise
@@ -1538,6 +1567,7 @@ def _apply_database_plan(
         connection.row_factory = sqlite3.Row
         connection.execute("BEGIN IMMEDIATE")
         try:
+            _require_reviewed_device_names(connection, plan, resolutions)
             _require_ap_serial_resolutions(connection, plan, actions_by_entity)
             # Materialize legacy rows only when a merge needs to update their rail-owned projection.
             rail_keys = {action.key_values[0] for action in plan.actions if action.table == "rail_ap_engineering" and action.update_values}
@@ -2348,6 +2378,55 @@ def _row_conflicts(
         if field not in {"id", *_CREDENTIAL_COLUMNS}
         and local.get(field) != returned.get(field)
     ]
+
+
+_DEVICE_NAME_REVIEW_PREFIX = "device-name-review-v1-"
+
+
+class _DeviceNameReviewChanged(RuntimeError):
+    pass
+
+
+def _stale_device_name_review() -> None:
+    _raise("SITE_IMPORT_REVIEW_STALE", "回传冲突处置的预检已失效，请重新预检并确认。")
+
+
+def _is_device_name_review(conflict: MergeConflict) -> bool:
+    return conflict.resolvable and conflict.entity_type == "devices" and conflict.field == "name"
+
+
+def _bind_device_name_reviews(
+    plan: DatabaseMergePlan, *, package_sha256: str, target_id: str, site_uuid: str,
+) -> DatabaseMergePlan:
+    conflicts = []
+    for conflict in plan.conflicts:
+        if _is_device_name_review(conflict):
+            review = json.dumps(
+                [package_sha256, target_id, site_uuid, "structured", conflict.entity_id,
+                 conflict.field, conflict.base_value, conflict.local_value, conflict.returned_value],
+                ensure_ascii=True, separators=(",", ":"),
+            )
+            conflict = replace(
+                conflict, conflict_id=_DEVICE_NAME_REVIEW_PREFIX + hashlib.sha256(review.encode("ascii")).hexdigest(),
+            )
+        conflicts.append(conflict)
+    return replace(plan, conflicts=tuple(conflicts))
+
+
+def _require_reviewed_device_names(
+    connection: sqlite3.Connection, plan: DatabaseMergePlan, resolutions: dict[str, dict[str, object]],
+) -> None:
+    for conflict in plan.conflicts:
+        if (
+            not conflict.conflict_id.startswith(_DEVICE_NAME_REVIEW_PREFIX)
+            or resolutions.get(conflict.conflict_id, {}).get("choice") not in ("returned", "manual")
+        ):
+            continue
+        row = connection.execute(
+            "SELECT name FROM devices WHERE device_uuid=? COLLATE BINARY", (conflict.entity_id,),
+        ).fetchone()
+        if row is None or row[0] != conflict.local_value:
+            raise _DeviceNameReviewChanged()
 
 
 def _conflict(
