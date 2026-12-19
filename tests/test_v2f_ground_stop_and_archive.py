@@ -671,3 +671,59 @@ def test_actual_managed_dual_stop_drains_two_sources_and_never_reopens_their_sea
         assert reopened.close()
     sinks.update(old_sinks)
     assert snapshot() == before
+
+
+@pytest.mark.parametrize("ac_failed_to_drain", [False, True])
+def test_cold_recovery_between_run_end_and_normal_stop_receipt_keeps_drain_result(
+    legacy, monkeypatch, ac_failed_to_drain,
+):
+    paths, _, repo, supervisor, client = legacy
+    run_id = _start(client, supervisor)["run_id"]
+    _inject(supervisor.syslog_receiver, _FIRST)
+    _wait(lambda: supervisor.syslog_receiver.health_snapshot()["written"] == 1)
+    operation = client.post(_ROOT + "/stop", json={"expected_site_id": _SITE, "expected_run_id": run_id})
+    assert operation.status_code == 202, operation.text
+    operation_id = operation.json()["operation_id"]
+    update = repo.update_operation
+
+    class LostTerminalPublication(RuntimeError):
+        pass
+
+    def stop_terminal_write(target, **changes):
+        if target == operation_id and changes.get("operation_state") in {"COMPLETED", "FAILED"}:
+            raise LostTerminalPublication("synthetic process exit before stop receipt")
+        return update(target, **changes)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(repo, "update_operation", stop_terminal_write)
+        if ac_failed_to_drain:
+            fault.setattr(supervisor, "ac_resident_service", SimpleNamespace(
+                request_stop_run=lambda **_scope: SimpleNamespace(success=False, pollers=[]),
+                list_statuses=lambda **_scope: [],
+            ))
+        with pytest.raises(LostTerminalPublication):
+            supervisor._tick()
+
+    durable_run = repo.get_run(run_id)
+    durable_operation = repo.get_operation(operation_id)
+    assert durable_run["state"] == "COMPLETED"
+    assert durable_operation["operation_stage"] == "FINALIZING"
+    failures = durable_operation["result_summary"]["stop_failures"]
+    assert bool(failures) is ac_failed_to_drain
+    assert bool(durable_run["error_code"]) is ac_failed_to_drain
+    before = _active_raw(repo, run_id)
+
+    restarted, cold_repo, cold = _legacy_app(paths, monkeypatch)
+    try:
+        cold._recover_on_start()
+        with TestClient(restarted) as cold_client:
+            lookup = cold_client.get(_ROOT + "/operations/" + operation_id)
+        assert lookup.status_code == 200, lookup.text
+        recovered = lookup.json()
+        assert recovered["operation_state"] == ("FAILED" if ac_failed_to_drain else "COMPLETED")
+        assert recovered["failure_code"] == (durable_run["error_code"] if ac_failed_to_drain else "")
+        assert recovered["result_summary"]["stop_failures"] == failures
+        assert _active_raw(cold_repo, run_id) == before
+        assert cold_repo.get_run(run_id) == durable_run
+    finally:
+        _close(cold, restarted)

@@ -985,8 +985,9 @@ def test_supervisor_allows_explicit_same_day_restart_after_ready_archive(tmp_pat
     assert len(repo.list_run_sessions(restarted["run_id"])) == 1
 
 
+@pytest.mark.parametrize("verified_stop", [False, True])
 def test_supervisor_reconciles_incomplete_operations_without_active_run(
-    tmp_path,
+    tmp_path, verified_stop,
 ) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
     paths.site_dir("site-a").mkdir(parents=True)
@@ -1013,6 +1014,7 @@ def test_supervisor_reconciles_incomplete_operations_without_active_run(
             "operation_stage": "FINALIZING",
             "progress_percent": 60,
             "message": "正在保存运行汇总",
+            "result_summary": {"stop_failures": []} if verified_stop else {},
         }
     )
     repo.save_operation(
@@ -1041,7 +1043,9 @@ def test_supervisor_reconciles_incomplete_operations_without_active_run(
     completed = repo.get_operation("operation-completed")
     orphaned = repo.get_operation("operation-orphaned")
     assert completed is not None
-    assert completed["operation_state"] == "COMPLETED"
+    assert completed["operation_state"] == ("COMPLETED" if verified_stop else "FAILED")
+    if not verified_stop:
+        assert completed["failure_code"] == "GROUND_OPERATION_RECOVERY_INCOMPLETE"
     assert orphaned is not None
     assert orphaned["operation_state"] == "FAILED"
     assert orphaned["failure_code"] == "GROUND_OPERATION_RECOVERY_INCOMPLETE"

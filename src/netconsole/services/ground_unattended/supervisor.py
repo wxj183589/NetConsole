@@ -1217,19 +1217,36 @@ class GroundUnattendedSupervisor:
             archive_status = str((archive or {}).get("archive_status") or "").upper()
             run_state = str((run or {}).get("state") or "").upper()
 
-            completed = bool(
-                run
-                and run_state == "COMPLETED"
-                and (
-                    operation_type == "STOP"
-                    or (
-                        operation_type == "STOP_AND_ARCHIVE"
-                        and archive_status == "READY"
-                    )
+            result_summary = dict(operation.get("result_summary") or {})
+            stop_failures = result_summary.get("stop_failures")
+            recorded_stop_failure = next(
+                (item for item in stop_failures if isinstance(item, dict)), {}
+            ) if isinstance(stop_failures, list) else {}
+            stop_failure_code = ""
+            stop_failure_reason = ""
+            stop_proven = False
+            if operation_type == "STOP" and run and run_state == "COMPLETED":
+                # Run COMPLETED closes its lifecycle, including degraded
+                # drains. Only the persisted finalization receipt can prove
+                # a successful stop after the operation's last write is lost.
+                stop_failure_code = str(
+                    run.get("error_code") or operation.get("failure_code")
+                    or recorded_stop_failure.get("code") or ""
                 )
+                stop_failure_reason = str(
+                    run.get("error_message") or operation.get("failure_reason")
+                    or recorded_stop_failure.get("message") or ""
+                )
+                stop_proven = (
+                    bool(run.get("actual_ended_at"))
+                    and isinstance(stop_failures, list) and not stop_failures
+                    and not stop_failure_code and not stop_failure_reason
+                )
+            completed = bool(
+                run and run_state == "COMPLETED"
+                and (stop_proven or (operation_type == "STOP_AND_ARCHIVE" and archive_status == "READY"))
             )
             if completed:
-                result_summary = dict(operation.get("result_summary") or {})
                 if archive:
                     result_summary.update(
                         {
@@ -1257,11 +1274,12 @@ class GroundUnattendedSupervisor:
                 )
                 continue
 
-            reason = (
-                "Backend 重启时未找到可恢复的活动运行"
-                if run is None or run_state != "COMPLETED"
-                else "运行已结束，但停止并归档未形成 READY 归档"
-            )
+            if run is None or run_state != "COMPLETED":
+                reason = "Backend 重启时未找到可恢复的活动运行"
+            elif operation_type == "STOP":
+                reason = stop_failure_reason or "运行已结束，但没有可核验的正常停止回执"
+            else:
+                reason = "运行已结束，但停止并归档未形成 READY 归档"
             self.repository.update_operation(
                 operation_id,
                 operation_state="FAILED",
@@ -1269,7 +1287,7 @@ class GroundUnattendedSupervisor:
                 progress_percent=100,
                 message=reason,
                 completed_at=completed_at,
-                failure_code="GROUND_OPERATION_RECOVERY_INCOMPLETE",
+                failure_code=stop_failure_code or "GROUND_OPERATION_RECOVERY_INCOMPLETE",
                 failure_reason=reason,
             )
             if run_id:
