@@ -3747,6 +3747,26 @@
       "source_locations": ["src/netconsole/services/site_lifecycle.py", "docs/storage/DATA_LAYOUT.md"]
     },
     {
+      "id": "test.syslog.segment_receipt_index",
+      "relative_path": "test-data/NetConsole/_runs/{task_id}/{run_id}/**/index.db",
+      "database_name_patterns": ["index.db", "index.db-wal", "index.db-shm"],
+      "owner": "TestSyslogReceiptSegment",
+      "code_owners": ["storage", "ground-unattended"],
+      "data_type": "STAGING_TEMPORARY",
+      "authority": "durable receipt evidence for synthetic isolated TEST data only",
+      "producer": ["isolated Syslog receipt segment experiment"],
+      "consumers": ["TEST recovery and seal verification"],
+      "retention_owner": "isolated TEST run; recover sealed segments; preserve interrupted segments for explicit TEST run cleanup after review",
+      "rebuildable": false,
+      "site_package_policy": "exclude",
+      "backup_policy": "no production backup or deployment",
+      "migration_policy": "recover verified TEST seals only; cleanup requires explicit review; never migrate into the product DataRoot",
+      "schema_version": "isolated experiment v1",
+      "allowed_data_classes": ["STAGING_TEMPORARY"],
+      "forbidden_data_classes": ["OPERATIONAL_CURRENT", "HISTORICAL_RAW_FACT", "BACKUP_ROLLBACK"],
+      "source_locations": ["src/netconsole/storage/v2_syslog_test_segment.py"]
+    },
+    {
       "id": "global.installer.legacy_probe",
       "relative_path": ".netconsole-installer-rename-test.tmp",
       "owner": "Legacy installer DataRoot probe",
