@@ -129,6 +129,15 @@ export interface HistoryV2Result {
   query: HistoryV2Query
   points: HistoryV2Point[]
   events: HistoryV2Event[]
+  /** Switch evidence returned by the source with no unambiguous timeline instant. */
+  unplaced_switch_events?: Array<{
+    event_id: string
+    label: string
+    local_time: string | null
+    device_time: string | null
+    reason: 'offset_unverified' | 'clock_disagreement'
+    raw_ref: string
+  }>
   full_start_time: string
   full_end_time: string
   next_cursor: string | null

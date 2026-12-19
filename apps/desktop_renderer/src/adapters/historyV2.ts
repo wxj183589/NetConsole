@@ -475,6 +475,20 @@ const ONLINE_MR_METRIC_TYPES: Record<string, string> = {
   throughput: 'iperf_bitrate',
 }
 
+function explicitMrSwitchInstant(value: string | null): string | undefined {
+  if (!value) return undefined
+  const clock = value.trim()
+  const date = /^([1-9]\d{3})-(\d{2})-(\d{2})[T ](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.exec(clock)
+  if (!date || /-00:?00$/.test(clock)) return undefined
+  const year = Number(date[1])
+  const month = Number(date[2])
+  const day = Number(date[3])
+  const calendar = new Date(Date.UTC(year, month - 1, day))
+  if (calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day) return undefined
+  const timestamp = Date.parse(clock.replace(' ', 'T'))
+  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : undefined
+}
+
 async function queryOnlineMrSessionHistory(
   domain: 'online-mr' | 'mr-archive',
   query: HistoryV2Query,
@@ -531,9 +545,24 @@ async function queryOnlineMrSessionHistory(
 
   const start = Date.parse(query.start_time)
   const end = Date.parse(query.end_time)
+  const unplacedSwitchEvents: NonNullable<HistoryV2Result['unplaced_switch_events']> = []
   const events: HistoryV2Event[] = timeline.flatMap((event) => {
-    const timestampValue = event.local_time || event.device_time
-    if (!timestampValue) return []
+    const switchEvidence = event.source === 'switch_history' || event.source === 'switch_realtime'
+    const archiveInstant = switchEvidence ? explicitMrSwitchInstant(event.local_time) : undefined
+    const deviceInstant = switchEvidence ? explicitMrSwitchInstant(event.device_time) : undefined
+    const clockDisagreement = archiveInstant && deviceInstant && archiveInstant !== deviceInstant
+    const timestampValue = switchEvidence
+      ? clockDisagreement ? undefined : archiveInstant || deviceInstant
+      : event.local_time || event.device_time
+    const rawRef = session.session_path_reference + '#event=' + event.event_id
+    if (!timestampValue) {
+      if (switchEvidence) unplacedSwitchEvents.push({
+        event_id: event.event_id, label: event.title || event.event_type,
+        local_time: event.local_time, device_time: event.device_time, raw_ref: rawRef,
+        reason: clockDisagreement ? 'clock_disagreement' : 'offset_unverified',
+      })
+      return []
+    }
     const timestamp = new Date(timestampValue).getTime()
     if (!Number.isFinite(timestamp) || timestamp < start || timestamp > end) return []
     const severity = event.severity?.toLowerCase()
@@ -541,16 +570,22 @@ async function queryOnlineMrSessionHistory(
       event_id: event.event_id, timestamp: new Date(timestamp).toISOString(), event_type: event.event_type,
       label: event.title || event.event_type,
       severity: severity === 'error' || severity === 'critical' ? 'error' as const : severity === 'warning' || severity === 'warn' ? 'warning' as const : 'info' as const,
-      source_id: sourceId, time_semantic: event.local_time ? 'receive_time' as const : 'event_time' as const,
-      raw_ref: `${session.session_path_reference}#event=${event.event_id}`,
-      details: { source: event.source, session_id: session.session_id },
+      source_id: sourceId,
+      time_semantic: switchEvidence || !event.local_time ? 'event_time' as const : 'receive_time' as const,
+      raw_ref: rawRef,
+      details: {
+        source: event.source, session_id: session.session_id,
+        ...(switchEvidence ? { archive_timestamp: event.local_time || '', device_timestamp: event.device_time || '' } : {}),
+      },
     }]
   }).sort((left, right) => left.timestamp.localeCompare(right.timestamp))
 
   const context = session.historical_engineering_context || session.current_engineering_context
   return {
     domain, query: { ...query, session_id: session.session_id, source_id: sourceId, site_id: session.site_id },
-    points, events, full_start_time: session.started_at || query.start_time,
+    points, events,
+    ...(unplacedSwitchEvents.length ? { unplaced_switch_events: unplacedSwitchEvents } : {}),
+    full_start_time: session.started_at || query.start_time,
     full_end_time: domain === 'online-mr' ? query.end_time : session.latest_metric_time || session.stopped_at || query.end_time, next_cursor: null,
     truncated: metricSeries.some((series) => series.points.length >= query.limit) || timeline.length >= 1_000,
     cache: 'miss', source_mode: 'archive-read-only',

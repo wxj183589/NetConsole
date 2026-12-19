@@ -143,3 +143,38 @@ describe('History V2 Online MR adapters', () => {
     expect(queryMetrics).not.toHaveBeenCalled()
   })
 })
+
+it.each(['online-mr', 'mr-archive'] as const)('keeps unverified switch clocks outside the %s timeline', async (domain) => {
+  getSession.mockResolvedValue(makeSession())
+  queryMetrics.mockResolvedValue([])
+  const event = (event_id: string, source: string, local_time: string | null, device_time: string | null = null) => ({
+    event_id, session_id: 'session-42', local_time, device_time, source, event_type: 'link_switch',
+    severity: 'warning', title: event_id, payload: {},
+  })
+  queryTimeline.mockResolvedValue([
+    event('wall-clock', 'switch_history', '2026-12-10 00:10:00', '2026-12-10 08:10:00'),
+    event('unknown-offset', 'switch_realtime', '2026-12-10T00:20:00-00:00'),
+    event('invalid-date', 'switch_realtime', '2026-02-30T08:25:00+08:00'),
+    event('different-clocks', 'switch_history', '2026-12-10T00:25:00Z', '2026-12-10T00:27:00Z'),
+    event('offset', 'switch_history', '2026-12-10 08:30:00+08:00', '2026-12-10T00:30:00Z'),
+    event('device-utc', 'switch_realtime', '2026-12-10 08:40:00', '2026-12-10T00:40:00Z'),
+    event('outside-window', 'switch_history', '2026-12-10T02:00:00Z'),
+  ])
+  const adapter = domain === 'online-mr' ? new OnlineMrDataAdapter() : new MrArchiveDataAdapter()
+  const result = await adapter.query({
+    ...defaultHistoryV2Query(domain), session_id: 'session-42', site_id: 'hzl10', metric: [],
+    start_time: '2026-12-10T00:00:00Z', end_time: '2026-12-10T01:00:00Z',
+  })
+  expect(result.events.map((item) => [item.event_id, item.timestamp, item.time_semantic])).toEqual([
+    ['offset', '2026-12-10T00:30:00.000Z', 'event_time'],
+    ['device-utc', '2026-12-10T00:40:00.000Z', 'event_time'],
+  ])
+  expect(result.unplaced_switch_events?.map((item) => [item.event_id, item.reason])).toEqual([
+    ['wall-clock', 'offset_unverified'], ['unknown-offset', 'offset_unverified'],
+    ['invalid-date', 'offset_unverified'], ['different-clocks', 'clock_disagreement'],
+  ])
+  expect(result.unplaced_switch_events?.[0]).toMatchObject({
+    local_time: '2026-12-10 00:10:00', device_time: '2026-12-10 08:10:00',
+    raw_ref: 'sites/hzl10/online_mr/session-42#event=wall-clock',
+  })
+})

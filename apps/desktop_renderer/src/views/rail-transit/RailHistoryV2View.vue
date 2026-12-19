@@ -509,7 +509,10 @@ async function pollLiveMetrics(signal: AbortSignal): Promise<void> {
     const sameSession = previous.business_context?.session_id === next.business_context?.session_id
     const combinedPoints = sameSession ? mergeHistoryV2LivePoints(previous.points, next.points) : next.points
     const points = combinedPoints.length > query.limit ? downsampleHistoryV2Points(combinedPoints, query.limit) : combinedPoints
-    const combinedEvents = sameSession ? mergeHistoryV2LiveEvents(previous.events, next.events) : next.events
+    const supersededEventIds = new Set(next.unplaced_switch_events?.map(event => event.event_id))
+    const combinedEvents = sameSession
+      ? mergeHistoryV2LiveEvents(previous.events.filter(event => !supersededEventIds.has(event.event_id)), next.events)
+      : next.events
     result.value = {
       ...next,
       query: { ...previous.query, end_time: next.query.end_time, session_id: next.query.session_id },
@@ -850,6 +853,16 @@ function formatTime(value: string): string {
           </el-table>
         </section>
         <section v-if="result && (eventPanelOpen || activeTab === 'syslog')" class="events-panel"><div class="section-heading"><div><h3>事件列表</h3><span class="muted">{{ filteredEvents.length }} 个匹配事件 · 每页 200 条；点击事件定位所有轨道。</span></div><div class="event-filters"><el-input v-model="eventSearch" size="small" clearable placeholder="搜索事件 / 来源" /><el-select v-model="eventSeverity" size="small" aria-label="事件级别"><el-option label="全部级别" value="all" /><el-option label="信息" value="info" /><el-option label="警告" value="warning" /><el-option label="错误" value="error" /></el-select></div></div><el-table :data="visibleEvents" size="small" max-height="220" @row-click="selectEvent"><el-table-column prop="timestamp" label="时间" min-width="190" /><el-table-column prop="label" label="事件" min-width="160" /><el-table-column prop="source_id" label="来源" min-width="150" /><el-table-column prop="time_semantic" label="时间语义" width="120" /><el-table-column prop="severity" label="级别" width="90" /><el-table-column prop="raw_ref" label="Raw 证据" min-width="280" /></el-table><el-pagination v-if="filteredEvents.length > 200" v-model:current-page="eventPage" :page-size="200" :total="filteredEvents.length" layout="prev, pager, next" small /><div v-if="selectedEvent" class="event-detail"><b>{{ selectedEvent.label }}</b><span>{{ selectedEvent.timestamp }} · {{ selectedEvent.time_semantic }} · {{ selectedEvent.severity }}</span><code>{{ selectedEvent.raw_ref || '—' }}</code><dl v-if="selectedEvent.details"><template v-for="(value, key) in selectedEvent.details" :key="key"><template v-if="value != null && value !== ''"><dt>{{ key }}</dt><dd>{{ value }}</dd></template></template></dl><ArchiveMeshApEvidence v-if="activeTab === 'mesh' && sourceMode === 'archive' && selectedEvent.event_type === 'mesh_link_status'" :event="selectedEvent" :site-id="activeSiteContext?.siteId || ''" /></div></section>
+        <details v-if="result?.unplaced_switch_events?.length" class="events-panel">
+          <summary>本次返回 {{ result.unplaced_switch_events.length }} 条切换记录的时间无法确认，未放入时间轴</summary>
+          <p v-if="result.unplaced_switch_events.length > 20" class="muted">下方显示前 20 条，其余可按会话原始记录核对。</p>
+          <ul>
+            <li v-for="event in result.unplaced_switch_events.slice(0, 20)" :key="event.event_id">
+              {{ event.label }} · {{ event.reason === 'clock_disagreement' ? '时钟不一致' : '缺少明确时区或时间无效' }} · 归档时间：{{ event.local_time || '—' }} · 设备时间：{{ event.device_time || '—' }}
+              <code>{{ event.raw_ref }}</code>
+            </li>
+          </ul>
+        </details>
         <HistoryV2TimeNavigator v-if="result" :full-start="result.full_start_time" :full-end="result.full_end_time" :viewport="viewport" :selected-time="selectedTime" :events="result.events" :mode="mode" :paused="paused" :source-mode="resultSourceMode" :replay-playing="replayPlaying" :playback-speed="replaySpeed" @update:viewport="handleViewportChange" @select-time="selectTime" @jump-latest="jumpToLatest" @toggle-pause="paused = !paused" @update:mode="mode = $event" @toggle-replay="toggleReplay" @reset-replay="resetReplay" @update:playback-speed="setReplaySpeed" />
       </el-tab-pane>
     </el-tabs>
