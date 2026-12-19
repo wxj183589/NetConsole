@@ -138,22 +138,29 @@ interface GroundTerminalPin {
   ledger_identity: readonly [number, number]
 }
 
-interface TerminalReplayDescriptor {
+interface IsolatedSidecarScope {
   activeDataRoot: string
   authoritySite: string
+}
+
+interface TerminalReplayDescriptor extends IsolatedSidecarScope {
   terminalPin: GroundTerminalPin
   /** Trusted launcher resolves only after its writer has exited successfully. */
   writerClosed: Promise<void>
 }
 
-interface TerminalReplayHost {
+interface IsolatedSidecarHost {
   isPackaged: boolean
   runtimeMode: PythonBackendManagerOptions['runtimeMode']
   executable: string
   projectRoot: string
 }
 
-type TerminalReplayHarness = Pick<PythonBackendManagerOptions, 'spawnProcess' | 'fetchImpl' | 'delay'>
+type IsolatedSidecarHarness = Pick<PythonBackendManagerOptions, 'spawnProcess' | 'fetchImpl' | 'delay'>
+type IsolatedSidecar =
+  | { kind: 'terminal-replay'; pin: GroundTerminalPin }
+  | { kind: 'synthetic-syslog' }
+type SidecarControl = { start: () => Promise<BackendRuntimeInfo>; stop: () => Promise<void> }
 
 function copyGroundTerminalPin(pin: GroundTerminalPin): GroundTerminalPin {
   const identityKeys = ['directory_identity', 'lock_identity', 'ledger_identity'] as const
@@ -235,28 +242,57 @@ export class PythonBackendManager {
     }
   }
 
-  private terminalReplayPin?: GroundTerminalPin
+  private isolatedSidecar?: IsolatedSidecar
 
   /** Explicit source-dev sidecar for a trusted in-memory writer handoff only. */
   static terminalReplaySidecar(
-    host: TerminalReplayHost,
+    host: IsolatedSidecarHost,
     descriptor: TerminalReplayDescriptor,
-    harness: TerminalReplayHarness = {},
-  ): { start: () => Promise<BackendRuntimeInfo>; stop: () => Promise<void> } {
-    if (host.isPackaged !== false || host.runtimeMode !== 'desktop-development'
-        || !['linux', 'darwin'].includes(process.platform)) {
-      throw new Error('Terminal replay sidecar requires a POSIX development host')
-    }
-    const { activeDataRoot, authoritySite, terminalPin, writerClosed } = descriptor
-    if (![host.executable, host.projectRoot, activeDataRoot].every((path) => isAbsolute(path) && resolve(path) === path)
-        || !writerClosed || typeof writerClosed.then !== 'function') {
-      throw new Error('Terminal replay sidecar requires trusted absolute development roots and a writer exit')
+    harness: IsolatedSidecarHarness = {},
+  ): SidecarControl {
+    const { authoritySite, terminalPin, writerClosed } = descriptor
+    if (!writerClosed || typeof writerClosed.then !== 'function') {
+      throw new Error('Terminal replay sidecar requires a writer exit')
     }
     const pin = copyGroundTerminalPin(terminalPin)
     if (authoritySite !== pin.authority_site) throw new Error('Terminal pin differs from the enrolled repository')
+    const manager = this.createIsolatedSidecar(host, descriptor, { kind: 'terminal-replay', pin }, harness)
+    const writerExit = Promise.resolve(writerClosed).then(() => true, () => false)
+    return this.sidecarControl(manager, async () => {
+      if (!await writerExit) throw new Error('Terminal replay writer exit was not confirmed')
+    })
+  }
+
+  /** Explicit source-dev launch for the fixed single demo Syslog fixture. */
+  static syntheticSyslogSidecar(
+    host: IsolatedSidecarHost,
+    scope: IsolatedSidecarScope,
+    harness: IsolatedSidecarHarness = {},
+  ): SidecarControl {
+    if (Object.keys(scope).sort().join(',') !== 'activeDataRoot,authoritySite') {
+      throw new Error('Synthetic Syslog sidecar accepts only an enrolled isolated scope')
+    }
+    return this.sidecarControl(this.createIsolatedSidecar(host, scope, { kind: 'synthetic-syslog' }, harness))
+  }
+
+  private static createIsolatedSidecar(
+    host: IsolatedSidecarHost,
+    { activeDataRoot, authoritySite }: IsolatedSidecarScope,
+    sidecar: IsolatedSidecar,
+    harness: IsolatedSidecarHarness,
+  ): PythonBackendManager {
+    if (host.isPackaged !== false || host.runtimeMode !== 'desktop-development'
+        || !['linux', 'darwin'].includes(process.platform)) {
+      throw new Error('Isolated sidecar requires a POSIX development host')
+    }
+    if (![host.executable, host.projectRoot, activeDataRoot].every((path) => isAbsolute(path) && resolve(path) === path)
+        || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(authoritySite)) {
+      throw new Error('Isolated sidecar requires trusted absolute development roots and an authority')
+    }
+    const flag = sidecar.kind === 'terminal-replay' ? '--v2-repository-replay' : '--v2-synthetic-syslog'
     const manager = new PythonBackendManager({
       executable: host.executable,
-      argumentsPrefix: ['-m', 'netconsole.backend.electron_runtime', '--v2-repository-replay'],
+      argumentsPrefix: ['-m', 'netconsole.backend.electron_runtime', flag],
       projectRoot: host.projectRoot,
       dataRoot: activeDataRoot,
       pythonPath: resolve(host.projectRoot, 'src'),
@@ -274,13 +310,16 @@ export class PythonBackendManager {
       fetchImpl: harness.fetchImpl,
       delay: harness.delay,
     })
-    manager.terminalReplayPin = pin
-    const writerExit = Promise.resolve(writerClosed).then(() => true, () => false)
+    manager.isolatedSidecar = sidecar
+    return manager
+  }
+
+  private static sidecarControl(manager: PythonBackendManager, beforeStart?: () => Promise<void>): SidecarControl {
     let closed = false
     return {
       start: async () => {
-        if (!await writerExit) throw new Error('Terminal replay writer exit was not confirmed')
-        if (closed) throw new Error('Terminal replay sidecar has been stopped')
+        await beforeStart?.()
+        if (closed) throw new Error('Isolated sidecar has been stopped')
         return manager.start()
       },
       stop: async () => {
@@ -419,10 +458,10 @@ export class PythonBackendManager {
     this.error = undefined
     this.transition('starting')
     if (this.stopRequested) throw new Error('Python backend startup was cancelled')
-    const terminalReplay = this.terminalReplayPin
+    const isolated = this.isolatedSidecar
     const developmentMode = this.options.runtimeMode === 'desktop-development'
-      && (Boolean(terminalReplay) || (this.options.environment?.NETCONSOLE_DEV_MODE ?? process.env.NETCONSOLE_DEV_MODE) === '1')
-    const configuredToken = developmentMode && !terminalReplay
+      && (Boolean(isolated) || (this.options.environment?.NETCONSOLE_DEV_MODE ?? process.env.NETCONSOLE_DEV_MODE) === '1')
+    const configuredToken = developmentMode && !isolated
       ? (this.options.environment?.NETCONSOLE_DEV_SESSION_TOKEN ?? process.env.NETCONSOLE_DEV_SESSION_TOKEN)
       : undefined
     const apiToken = configuredToken || this.options.createToken()
@@ -432,7 +471,7 @@ export class PythonBackendManager {
     if (this.options.warmHandoffOwnerId && !/^[a-f0-9]{32}$/.test(this.options.warmHandoffOwnerId)) {
       throw new Error('Python backend warm handoff owner is invalid')
     }
-    const requestedPort = developmentMode && !terminalReplay
+    const requestedPort = developmentMode && !isolated
       ? parseDevelopmentPort(
         this.options.environment?.NETCONSOLE_DEV_BACKEND_PORT ?? process.env.NETCONSOLE_DEV_BACKEND_PORT,
       )
@@ -447,7 +486,7 @@ export class PythonBackendManager {
       ...(developmentMode ? ['--dev-mode'] : []),
     ]
     const environment: NodeJS.ProcessEnv = {
-      ...(terminalReplay ? {} : process.env),
+      ...(isolated ? {} : process.env),
       ...this.options.environment,
       PYTHONUNBUFFERED: '1',
       PYTHONUTF8: '1',
@@ -461,7 +500,7 @@ export class PythonBackendManager {
       NETCONSOLE_RUNTIME_MODE: this.options.storageMode === 'isolated_test' ? 'test' : this.options.runtimeMode,
     }
     if (this.options.pythonPath) {
-      const existingPythonPath = terminalReplay ? undefined : this.options.environment?.PYTHONPATH ?? process.env.PYTHONPATH
+      const existingPythonPath = isolated ? undefined : this.options.environment?.PYTHONPATH ?? process.env.PYTHONPATH
       environment.PYTHONPATH = existingPythonPath
         ? `${this.options.pythonPath}${delimiter}${existingPythonPath}`
         : this.options.pythonPath
@@ -490,7 +529,7 @@ export class PythonBackendManager {
       const runtimeAnnouncement = this.waitForRuntimeAnnouncement(child, apiToken, requestedPort, spawnedAt)
       child.stdin.write(`${JSON.stringify({
         session_token: apiToken,
-        ...(terminalReplay ? { ground_terminal_pin: terminalReplay } : {}),
+        ...(isolated?.kind === 'terminal-replay' ? { ground_terminal_pin: isolated.pin } : {}),
         ...(this.options.warmHandoffOwnerId
           ? { warm_handoff_owner_id: this.options.warmHandoffOwnerId }
           : {}),
