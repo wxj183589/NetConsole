@@ -331,6 +331,7 @@ class RailTransitWebApplicationService:
         artifact_store: WebArtifactStore | None = None,
         runtime_concurrency_limit: int | None = None,
         trackside_online_age_clock: Callable[[], datetime] | None = None,
+        legacy_trackside_collection_blocked: bool = False,
     ) -> None:
         self.paths = paths
         self.task_service = task_service
@@ -352,6 +353,7 @@ class RailTransitWebApplicationService:
         ] = {}
         self._trackside_online_cache_lock = threading.RLock()
         self._trackside_online_age_clock = trackside_online_age_clock
+        self._legacy_trackside_collection_blocked = legacy_trackside_collection_blocked
 
     def create_mesh_staging(self, site_id: str) -> Path:
         site_id = self._site(site_id)
@@ -2567,6 +2569,11 @@ class RailTransitWebApplicationService:
         ap_name: str = "",
         concurrency: int | None = None,
     ) -> RailTransitTaskDTO:
+        if self._legacy_trackside_collection_blocked:
+            raise RailTransitWebError(
+                "TRACKSIDE_AP_COLLECTION_DISABLED",
+                "隔离 V2 运行模式未接入轨旁 AP 受信采集，已禁止旧版采集任务",
+            )
         site_id = self._site(site_id)
         params = self._trackside_ap_update_scope_params(
             site_id,

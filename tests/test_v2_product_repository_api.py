@@ -405,3 +405,39 @@ def test_pinned_isolated_product_disables_manual_legacy_ground_collection(settin
             assert response.json()["detail"]["code"] == "GROUND_COLLECTION_DISABLED"
         assert client.get(ground + "/profile").status_code == 200
     assert "NETCONSOLE_COLLECTION_MODE" not in os.environ
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_trackside_update_cannot_dispatch_legacy_worker_from_pinned_v2_factory(settings, monkeypatch, pinned):
+    from tests.support.job_process_test_support import FakeLocalProcessAdapter
+    from tests.test_trackside_ap_business_export_web import _enable_feature
+
+    paths, shadow = settings
+    if pinned:
+        shadow.create()
+        enable(monkeypatch, shadow)
+        # The binding itself must protect command admission, not just an env switch.
+        monkeypatch.delenv("NETCONSOLE_COLLECTION_MODE", raising=False)
+        app = create_isolated_v2_app()
+    else:
+        app = create_app(RuntimeMode.TEST, paths=paths)
+    adapter = FakeLocalProcessAdapter(app.state.task_service)
+    # Preserve the startup composition and HTTP route; the substitute never
+    # starts a real worker, allocates a connector, or makes a device request.
+    app.state.rail_transit_web_application_service.process_adapter = adapter
+    for feature in ("module.trackside_ap", "capability.trackside_ap.update", "capability.rail_transit.task_control"):
+        _enable_feature(app, feature)
+
+    trackside = "/api/rail-transit/trackside-ap-business"
+    with TestClient(app) as client:
+        response = client.post(trackside + "/update", json={})
+        if pinned:
+            assert not adapter.jobs, "pinned V2 startup attempted to dispatch legacy trackside collection"
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"]["code"] == "TRACKSIDE_AP_COLLECTION_DISABLED"
+            assert client.get(trackside + "/rows").status_code == 200
+        else:
+            assert response.status_code == 202, response.text
+            task = response.json()
+            assert adapter.jobs[task["task_id"]].task_type == "trackside_ap_optical_update"
+            adapter.cancel_job(task["task_id"])

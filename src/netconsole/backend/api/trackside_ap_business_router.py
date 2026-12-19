@@ -850,6 +850,7 @@ def _raise_error(exc: RailTransitWebError) -> None:
         "TASK_NOT_FOUND": status.HTTP_404_NOT_FOUND,
         "ARTIFACT_INVALID": status.HTTP_404_NOT_FOUND,
         "SWITCH_DEVICE_NOT_FOUND": status.HTTP_404_NOT_FOUND,
+        "TRACKSIDE_AP_COLLECTION_DISABLED": status.HTTP_409_CONFLICT,
         "BLOCKED_ON_TASK_WINDOW": status.HTTP_503_SERVICE_UNAVAILABLE,
     }.get(exc.code, status.HTTP_422_UNPROCESSABLE_ENTITY)
     raise HTTPException(status_code=status_code, detail={"code": exc.code, "message": str(exc)}) from exc

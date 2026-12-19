@@ -1549,6 +1549,7 @@ def create_app(
         artifact_store=web_artifact_store,
         runtime_concurrency_limit=capability_policy.trackside_ap_concurrency_limit,
         trackside_online_age_clock=trackside_online_age_clock,
+        legacy_trackside_collection_blocked=v2_reader is not None,
     )
     app.state.mesh_bundle_application_service = MeshBundleApplicationService(
         paths,
