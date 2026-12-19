@@ -1,3 +1,4 @@
+import os
 from hashlib import sha256
 from uuid import UUID
 
@@ -368,3 +369,39 @@ def test_real_isolated_uvicorn_starts_on_loopback_and_shuts_down(
         "Application startup complete." in log_text
         and "Application shutdown complete." in log_text
     )
+
+
+def test_pinned_isolated_product_disables_manual_legacy_ground_collection(settings, monkeypatch):
+    _, shadow = settings
+    shadow.create()
+    enable(monkeypatch, shadow)
+    monkeypatch.delenv("NETCONSOLE_COLLECTION_MODE", raising=False)
+
+    def unexpected_collection(*args, **kwargs):
+        pytest.fail("isolated repository process reached a legacy collection worker")
+
+    from netconsole.services.ground_unattended.quick_ping import QuickPingService
+    from netconsole.services.ground_unattended.supervisor import (
+        GroundUnattendedSupervisor,
+    )
+
+    monkeypatch.setattr(GroundUnattendedSupervisor, "request", unexpected_collection)
+    monkeypatch.setattr(GroundUnattendedSupervisor, "request_arp_refresh", unexpected_collection)
+    monkeypatch.setattr(QuickPingService, "start", unexpected_collection)
+    ground = "/api/rail-transit/ground-unattended"
+    with TestClient(create_isolated_v2_app()) as client:
+        caps = client.get(ground + "/execution-modes")
+        assert caps.status_code == 200
+        assert {mode["mode"]: mode["available"] for mode in caps.json()["modes"]} == {
+            "STANDARD": False, "COLLECT_ONLY": False, "OFFLINE_REPLAY": False,
+        }
+        for response in (
+            client.post(ground + "/start"),
+            client.post(ground + "/start", json={"mode": "STANDARD"}),
+            client.post(ground + "/quick-ping", json={"targets": [{"target_ip": "192.0.2.1", "mr_id": "SYNTHETIC-MR"}]}),
+            client.post(ground + "/arp/refresh"),
+        ):
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"]["code"] == "GROUND_COLLECTION_DISABLED"
+        assert client.get(ground + "/profile").status_code == 200
+    assert "NETCONSOLE_COLLECTION_MODE" not in os.environ

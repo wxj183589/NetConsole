@@ -285,6 +285,7 @@ class GroundUnattendedApplicationService:
         quick_ping_service: QuickPingService | None = None,
         task_service: TaskApplicationService | None = None,
         v2_mode_ports: GroundV2ModePorts | None = None,
+        legacy_collection_blocked: bool = False,
     ) -> None:
         self.paths = paths
         self.site_id = site_id
@@ -293,6 +294,7 @@ class GroundUnattendedApplicationService:
         self.task_service = task_service
         self.v2_mode_ports = v2_mode_ports or GroundV2ModePorts()
         self._legacy_collection_disabled_at_init = self._legacy_collection_disabled()
+        self._legacy_collection_blocked = legacy_collection_blocked
         self._resource_sample_lock = Lock()
         self.quick_ping = quick_ping_service or QuickPingService(
             site_id=site_id,
@@ -1669,6 +1671,10 @@ class GroundUnattendedApplicationService:
     def _legacy_collection_disabled() -> bool:
         return os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() == "disabled"
 
+    def _legacy_collection_is_blocked(self) -> bool:
+        return (self._legacy_collection_blocked or self._legacy_collection_disabled_at_init
+                or self._legacy_collection_disabled())
+
     def _isolated_modes_enabled(self) -> bool:
         return (self._legacy_collection_disabled_at_init and self._legacy_collection_disabled()
                 and runtime_mode() is RuntimeMode.TEST and not production_write_allowed()
@@ -1680,7 +1686,7 @@ class GroundUnattendedApplicationService:
 
     def _mode_reason(self, mode: CollectionMode) -> str:
         if mode is CollectionMode.STANDARD:
-            return "本进程已禁用传统现场采集" if (self._legacy_collection_disabled_at_init or self._legacy_collection_disabled()) else ""
+            return "本进程已禁用传统现场采集" if self._legacy_collection_is_blocked() else ""
         if not self._isolated_modes_enabled():
             return "仅允许在已禁用传统采集的隔离测试进程中执行"
         if mode is CollectionMode.OFFLINE_REPLAY and not self._replay_scope_valid():
@@ -5490,7 +5496,7 @@ class GroundUnattendedApplicationService:
             )
 
     def _require_collection_enabled(self) -> None:
-        if self._legacy_collection_disabled_at_init or self._legacy_collection_disabled():
+        if self._legacy_collection_is_blocked():
             raise GroundUnattendedError(
                 "GROUND_COLLECTION_DISABLED",
                 "当前 DEV 回放运行时已禁用现场采集",

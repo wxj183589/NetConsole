@@ -792,6 +792,9 @@ def create_app(
                     ap_identity_query_service=ap_identity_query,
                     task_service=task_service,
                     v2_mode_ports=mode_ports,
+                    # The pinned V2 repository disables legacy acquisition even
+                    # without NETCONSOLE_COLLECTION_MODE in the process environment.
+                    legacy_collection_blocked=v2_reader is not None,
                 )
             return repository, supervisor, application_service
         except Exception:
