@@ -1,0 +1,180 @@
+"""Read-only native probe for a pre-existing isolated TEST Syslog directory.
+
+This is not a Raw sink, ACL authorization, or a durability receipt. The
+Windows product capture gate deliberately does not use this probe to open.
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+from contextlib import ExitStack, contextmanager
+from ctypes import wintypes
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator
+
+from netconsole.core.runtime_environment import repository_workspace_root, runtime_mode
+from netconsole.core.runtime_mode import RuntimeMode
+
+_RUN_ID = re.compile(r"(?!CON$|PRN$|AUX$|NUL$|COM[0-9]$|LPT[0-9]$)[A-Za-z0-9][A-Za-z0-9_-]{0,95}", re.I)
+_STREAM = re.compile(r"[0-9a-f]{64}")
+_LEAF = re.compile(r"(?:[1-9][0-9]{0,18}\.(?:raw|json)|source\.json|generation\.seal)")
+_DRIVE = re.compile(r"[A-Za-z]:")
+_FILE_LIST_DIRECTORY = 0x0001
+_FILE_READ_ATTRIBUTES = 0x0080
+_SHARE_READ_WRITE = 0x0003
+_OPEN_EXISTING = 3
+_BACKUP_SEMANTICS = 0x02000000
+_OPEN_REPARSE_POINT = 0x00200000
+_REPARSE_ATTRIBUTE = 0x0400
+_DRIVE_FIXED = 3
+
+
+class _Attributes(ctypes.Structure):
+    _fields_ = [("attributes", wintypes.DWORD), ("reparse_tag", wintypes.DWORD)]
+
+
+class _Standard(ctypes.Structure):
+    _fields_ = [
+        ("allocation_size", ctypes.c_longlong),
+        ("end_of_file", ctypes.c_longlong),
+        ("link_count", wintypes.DWORD),
+        ("delete_pending", ctypes.c_ubyte),
+        ("directory", ctypes.c_ubyte),
+    ]
+
+
+class _FileId(ctypes.Structure):
+    _fields_ = [("volume", ctypes.c_uint64), ("file_id", ctypes.c_ubyte * 16)]
+
+
+@dataclass(frozen=True, slots=True)
+class WindowsCaptureProbe:
+    volume: int
+    stream_id: bytes
+    leaf_id: bytes | None
+
+
+def _test_paths(root: Path, scope: str, leaf: str | None) -> tuple[Path, Path]:
+    if (
+        os.name != "nt"
+        or runtime_mode() is not RuntimeMode.TEST
+        or os.environ.get("NETCONSOLE_STORAGE_MODE") != "isolated_test"
+        or os.environ.get("NETCONSOLE_COLLECTION_MODE") != "disabled"
+        or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
+    ):
+        raise ValueError("isolated Windows TEST capture configuration required")
+    if not _STREAM.fullmatch(scope) or (leaf is not None and not _LEAF.fullmatch(leaf)):
+        raise ValueError("invalid capture stream or file name")
+    active = Path(os.environ.get("NETCONSOLE_DATA_ROOT") or ".")
+    if (
+        not active.is_absolute() or not root.is_absolute()
+        or not _DRIVE.fullmatch(root.drive) or active.drive != root.drive
+        or any(":" in part or part.endswith((".", " ")) for part in (*root.parts[1:], *active.parts[1:]))
+    ):
+        raise ValueError("capture must use an unaliased local drive path")
+    base = repository_workspace_root() / "test-data" / "NetConsole"
+    runs = base / "_runs"
+    if not root.is_relative_to(runs):
+        raise ValueError("capture must belong to the TEST run root")
+    parts = root.relative_to(runs).parts
+    if len(parts) != 3 or parts[-1] != "v2-capture" or not all(_RUN_ID.fullmatch(part) for part in parts[:2]):
+        raise ValueError("capture must belong to one TEST run")
+    if active != root.parent / "active":
+        raise ValueError("capture must be a sibling of the active TEST root")
+    # Do not resolve or stat a descendant prior to opening its ancestors.
+    # An intermediate junction is rejected by its own opened handle first.
+    return active, root / scope
+
+
+class _Win32:
+    def __init__(self) -> None:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.create = kernel.CreateFileW
+        self.create.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        self.create.restype = wintypes.HANDLE
+        self.close = kernel.CloseHandle
+        self.close.argtypes = [wintypes.HANDLE]
+        self.close.restype = wintypes.BOOL
+        self.info = kernel.GetFileInformationByHandleEx
+        self.info.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        self.info.restype = wintypes.BOOL
+        self.drive_type = kernel.GetDriveTypeW
+        self.drive_type.argtypes = [wintypes.LPCWSTR]
+        self.drive_type.restype = wintypes.UINT
+        self.volume_info = kernel.GetVolumeInformationByHandleW
+        self.volume_info.argtypes = [
+            wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.LPVOID,
+            wintypes.LPVOID, wintypes.LPVOID, wintypes.LPWSTR, wintypes.DWORD,
+        ]
+        self.volume_info.restype = wintypes.BOOL
+
+    def _query(self, handle: int, kind: int, result: ctypes.Structure) -> None:
+        if not self.info(handle, kind, ctypes.byref(result), ctypes.sizeof(result)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def open_checked(self, path: Path, stack: ExitStack, *, directory: bool) -> tuple[int, _FileId]:
+        access = _FILE_READ_ATTRIBUTES | (_FILE_LIST_DIRECTORY if directory else 0)
+        # FILE_READ_ATTRIBUTES alone does not participate in Windows rename
+        # share checking. Pin directories using the native listing access.
+        handle = self.create(
+            str(path), access, _SHARE_READ_WRITE if directory else 1, None, _OPEN_EXISTING,
+            _OPEN_REPARSE_POINT | (_BACKUP_SEMANTICS if directory else 0), None,
+        )
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        stack.callback(self.close, handle)
+        attrs, standard, file_id = _Attributes(), _Standard(), _FileId()
+        self._query(handle, 9, attrs)
+        self._query(handle, 1, standard)
+        if (
+            attrs.attributes & _REPARSE_ATTRIBUTE or attrs.reparse_tag
+            or bool(standard.directory) != directory or standard.delete_pending
+            or (not directory and standard.link_count != 1)
+        ):
+            raise ValueError("invalid capture object type, alias, or link count")
+        self._query(handle, 18, file_id)
+        if not file_id.volume or not any(file_id.file_id):
+            raise ValueError("capture object has no stable native identity")
+        return handle, file_id
+
+    def _require_local_ntfs(self, drive: str, handle: int) -> None:
+        filesystem = ctypes.create_unicode_buffer(32)
+        if self.drive_type(drive) != _DRIVE_FIXED:
+            raise ValueError("capture requires a fixed local NTFS volume")
+        if not self.volume_info(handle, None, 0, None, None, None, filesystem, len(filesystem)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if filesystem.value.upper() != "NTFS":
+            raise ValueError("capture requires a fixed local NTFS volume")
+
+
+@contextmanager
+def probe_existing_windows_capture(root: Path, scope: str, *, leaf: str | None = None) -> Iterator[WindowsCaptureProbe]:
+    """Pin the existing directory chain; inspect an optional existing file without opening its data."""
+    active, stream = _test_paths(root, scope, leaf)
+    api = _Win32()
+    with ExitStack() as stack:
+        chain = (*reversed(stream.parents), stream)
+        root_handle, identity = api.open_checked(chain[0], stack, directory=True)
+        api._require_local_ntfs(chain[0].anchor, root_handle)
+        volume = int(identity.volume)
+        stream_id = b""
+        for path in (*chain[1:], active):
+            _, current = api.open_checked(path, stack, directory=True)
+            if int(current.volume) != volume:
+                raise ValueError("capture path crossed a volume boundary")
+            if path == stream:
+                stream_id = bytes(current.file_id)
+        if not stream_id:
+            raise ValueError("capture stream was not pinned")
+        leaf_id = None
+        if leaf is not None:
+            _, current = api.open_checked(stream / leaf, stack, directory=False)
+            if int(current.volume) != volume:
+                raise ValueError("capture file crossed a volume boundary")
+            leaf_id = bytes(current.file_id)
+        yield WindowsCaptureProbe(volume, stream_id, leaf_id)
