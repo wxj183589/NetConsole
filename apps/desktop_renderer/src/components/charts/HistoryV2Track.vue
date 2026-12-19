@@ -54,13 +54,17 @@ let stopResize: (() => void) | null = null
 
 onBeforeUnmount(() => stopResize?.())
 
-function eventPosition(event: HistoryV2Event): number {
+// Dot positions depend on the observations and full domain, not the cursor.
+const positionedEvents = computed(() => {
   const start = Date.parse(props.result.full_start_time)
   const end = Date.parse(props.result.full_end_time)
-  const value = Date.parse(event.timestamp)
-  if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(value) || end <= start) return 0
-  return Math.min(100, Math.max(0, ((value - start) / (end - start)) * 100))
-}
+  const hasDomain = Number.isFinite(start) && Number.isFinite(end) && end > start
+  return events.value.map((event) => {
+    const value = hasDomain ? Date.parse(event.timestamp) : Number.NaN
+    const left = Number.isFinite(value) ? Math.min(100, Math.max(0, ((value - start) / (end - start)) * 100)) : 0
+    return { event, left }
+  })
+})
 
 function formatNumber(value: number | null): string {
   if (value == null || !Number.isFinite(value)) return '—'
@@ -134,7 +138,7 @@ function handleCommand(command: string): void {
     <div v-if="track.visible && !track.collapsed && track.kind !== 'event'" class="track-chart"><HistoryV2Chart :result="result" :track="track" :title="track.label" :viewport="viewport" :selected-time="selectedTime" :active="active !== false" compact @select-time="emit('select-time', $event)" @pointer-change="emit('pointer-change', $event)" @viewport-change="emit('viewport-change', $event)" /></div>
     <div v-else-if="track.visible && !track.collapsed" class="event-track" role="list" aria-label="事件时间线">
       <div class="event-track__line" />
-      <button v-for="event in events" :key="event.event_id" :class="['event-dot', `event-dot--${event.severity}`, { 'is-selected': eventSelected(event) }]" :style="{ left: `${eventPosition(event)}%` }" type="button" :title="`${event.label} · ${event.timestamp}`" @click="emit('select-time', event.timestamp)"><span>{{ event.label }}</span></button>
+      <button v-for="{ event, left } in positionedEvents" :key="event.event_id" :class="['event-dot', `event-dot--${event.severity}`, { 'is-selected': eventSelected(event) }]" :style="{ left: `${left}%` }" type="button" :title="`${event.label} · ${event.timestamp}`" @click="emit('select-time', event.timestamp)"><span>{{ event.label }}</span></button>
     </div>
     <div v-else-if="track.collapsed" class="track-collapsed-note">轨道已折叠；当前值和统计仍保留。</div>
     <div v-else class="track-hidden-note">轨道已隐藏；保留查询结果和时间联动状态。</div>
