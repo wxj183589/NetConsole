@@ -1,5 +1,6 @@
 """Native identity, private writer, and isolated Raw receipt composition tests."""
 import os
+from pathlib import Path
 import subprocess
 
 import pytest
@@ -160,6 +161,7 @@ def test_private_windows_capture_checks_same_handle_owner_dacl(tmp_path, monkeyp
 
     _assert_native_writer_receipt_composition(root)
     _assert_native_product_receiver(root, active)
+    _assert_native_receiver_process_interruption(tmp_path, root, active)
 
     set_fixture_acl(leaf, wide=True)
     with pytest.raises(ValueError, match="unrelated identity"):
@@ -294,3 +296,137 @@ def _assert_native_product_receiver(root, active):
                     assert readback.received.capture.payload == suite_payload
             else:
                 assert raw_path.read_bytes() == b""
+
+
+
+def _assert_native_receiver_process_interruption(workspace, root, active):
+    import hashlib
+    import json
+    import shutil
+    import sys
+    from contextlib import closing
+
+    from netconsole.core.database import Database
+
+    payload = b"<31>interrupted Windows receiver"
+    index_name = "receipts.sqlite3"
+    for phase, slot, receipt_count in (
+        ("before-fsync", "1" * 64, 0), ("after-fsync", "2" * 64, 0), ("after-confirm", "3" * 64, 1),
+    ):
+        stream = root / slot
+        stream.mkdir()
+        (stream / "1.raw").touch(exist_ok=False)
+        with closing(Database(stream / index_name).connect()) as index:
+            assert index.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        result = subprocess.run(
+            [
+                sys.executable, "-c",
+                "import sys; from tests.test_v2_windows_capture_probe import _run_native_receiver_crash;"
+                " _run_native_receiver_crash(*sys.argv[1:])",
+                str(workspace), str(root), str(active), slot, phase,
+            ],
+            cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=15,
+        )
+        assert result.returncode == 17, result.stderr.decode(errors="replace")
+        markers = [
+            json.loads(line.removeprefix("NATIVE_SYSLOG_CRASH "))
+            for line in result.stdout.decode().splitlines() if line.startswith("NATIVE_SYSLOG_CRASH ")
+        ]
+        assert len(markers) == 1
+        marker = markers[0]
+        assert marker["phase"] == phase and marker["slot"] == slot and marker["acknowledged"] == 0
+        assert marker["transaction"] is (phase != "after-confirm")
+
+        # Quarantined originals must not be altered to make the test pass.
+        files = {child.name: child.read_bytes() for child in stream.iterdir()}
+        assert f"{index_name}-wal" in files and f"{index_name}-shm" in files
+        assert files["1.raw"] == payload  # Observed after process exit, not proof of power-loss durability.
+        with pytest.raises(ValueError, match="unverified sidecars"):
+            with probe.open_private_windows_test_receipt_index(root, slot):
+                pytest.fail("unverified interrupted index unexpectedly opened")
+        assert {child.name: child.read_bytes() for child in stream.iterdir()} == files
+
+        # A disposable independent copy lets SQLite interpret WAL commits for the
+        # fixture; this is evidence, not authorization to recover the originals.
+        forensic = workspace / ("forensic-" + phase)
+        forensic.mkdir()
+        for name in (index_name, index_name + "-wal", index_name + "-shm"):
+            shutil.copyfile(stream / name, forensic / name)
+        with closing(Database(forensic / index_name).connect_readonly()) as copied:
+            scope, sealed_count = copied.execute("SELECT scope, sealed_count FROM test_syslog_segment").fetchone()
+            assert json.loads(scope) == marker["stream"] and sealed_count is None
+            rows = copied.execute("SELECT sequence, offset, size, digest FROM test_syslog_receipt").fetchall()
+            expected = [(1, 0, len(payload), hashlib.sha256(payload).hexdigest())] if receipt_count else []
+            assert [tuple(row) for row in rows] == expected
+        assert {child.name: child.read_bytes() for child in stream.iterdir()} == files
+
+
+def _run_native_receiver_crash(workspace_text, root_text, active_text, slot, phase):
+    import json
+    import socket
+    import time
+    from contextlib import contextmanager
+    from dataclasses import asdict
+    from threading import current_thread
+
+    from netconsole.core.v2_collection_engine import CollectionMode
+    from netconsole.services.ground_unattended.syslog_runtime import SyslogUdpReceiver
+    from netconsole.services.ground_unattended.syslog_v2 import SyslogV2Capture, _WindowsTestSyslogSink
+    from netconsole.storage.v2_syslog_test_segment import TestSyslogReceiptSegment
+
+    workspace, root, active = map(Path, (workspace_text, root_text, active_text))
+    probe.repository_workspace_root = lambda: workspace
+    site = "00000000-0000-4000-8000-000000000007"
+    run = "syslog_win_interrupted"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        sender.bind(("127.0.0.1", 0))
+        with _WindowsTestSyslogSink(root, slot, "site", site, run, sender) as sink:
+            receiver = SyslogUdpReceiver(
+                repository=object(), site_id="site",
+                v2_capture=SyslogV2Capture("site", site, sink, CollectionMode.COLLECT_ONLY),
+            )
+            registration = receiver.start(
+                run_id=run, run_date="2026-12-20", active_dir=active, listen_host="127.0.0.1",
+                listen_port=0, queue_capacity=100, flush_records=1, flush_interval_seconds=0.1,
+                event_batch_size=1, event_batch_interval_seconds=0.1,
+            )
+            assert registration is not None
+            stream = registration.stream_for_peer(sender.getsockname())
+            raw_fd = sink._raw.fileno()
+            native_sync = os.fsync
+            original_transaction = TestSyslogReceiptSegment._transaction
+
+            def exit_at_phase():
+                assert current_thread() is receiver._recv_thread
+                print("NATIVE_SYSLOG_CRASH " + json.dumps({
+                    "phase": phase, "slot": slot, "stream": asdict(stream),
+                    "acknowledged": receiver._v2_persisted, "transaction": sink._db.in_transaction,
+                }), flush=True)
+                os._exit(17)
+
+            def fsync(fd):
+                if fd == raw_fd and phase == "before-fsync":
+                    exit_at_phase()
+                native_sync(fd)
+                if fd == raw_fd and phase == "after-fsync":
+                    exit_at_phase()
+
+            @contextmanager
+            def transaction(segment):
+                with original_transaction(segment):
+                    yield
+                if phase == "after-confirm" and segment is sink._segment:
+                    exit_at_phase()
+
+            os.fsync = fsync
+            TestSyslogReceiptSegment._transaction = transaction
+            try:
+                sender.sendto(b"<31>interrupted Windows receiver", registration.address)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not receiver._v2_capture_failed:
+                    time.sleep(0.01)
+            finally:
+                receiver.stop(timeout_seconds=2)
+                os.fsync = native_sync
+                TestSyslogReceiptSegment._transaction = original_transaction
+            raise AssertionError("Windows receiver did not reach the selected interruption point")
