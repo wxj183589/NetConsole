@@ -37,6 +37,17 @@ _INTERNAL_STAGING_PREFIXES = (
 _OPERATION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
+def is_site_database_relative_path(relative: Path) -> bool:
+    """Reserve the site's database directory, including SQLite sidecars."""
+    return bool(relative.parts and relative.parts[0].casefold() == "db")
+
+
+def _verified_raw_only_sync_import(payload: dict[str, object]) -> bool:
+    # v1 predates protected Raw-only file admission; never infer DB ownership
+    # from that journal's mode alone.
+    return payload.get("schema_version") == 2 and payload.get("raw_only") is True
+
+
 @dataclass
 class SitePackageStagingRecovery:
     removed_internal_entries: int = 0
@@ -324,7 +335,7 @@ class SitePackageStagingLifecycle:
         self._write_journal(
             journal,
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "operation_id": normalized_operation,
                 "state": "PREPARING",
                 "created_at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -369,6 +380,8 @@ class SitePackageStagingLifecycle:
             raise ValueError("Site Sync created path escaped target") from exc
         if not relative or relative.startswith("../"):
             raise ValueError("invalid Site Sync created path")
+        if _verified_raw_only_sync_import(payload) and is_site_database_relative_path(Path(relative)):
+            raise ValueError("Raw-only Site Sync cannot register a database path")
         created_paths = payload.get("created_paths")
         if not isinstance(created_paths, list):
             raise ValueError("invalid Site Sync created path journal")
@@ -556,20 +569,23 @@ class SitePackageStagingLifecycle:
             outcome = "COMMITTED"
         else:
             if state == "APPLYING":
-                devices_backup = recovery / "db" / "devices.db"
-                if not devices_backup.is_file():
-                    raise ValueError("Site Sync devices rollback snapshot is missing")
-                _restore_sqlite_snapshot(
-                    devices_backup, target / "db" / "devices.db"
-                )
-                tasks_backup = recovery / "db" / "tasks.db"
-                tasks_target = target / "db" / "tasks.db"
-                if bool(payload.get("tasks_existed")):
-                    if not tasks_backup.is_file():
-                        raise ValueError("Site Sync tasks rollback snapshot is missing")
-                    _restore_sqlite_snapshot(tasks_backup, tasks_target)
+                if _verified_raw_only_sync_import(payload):
+                    self._verify_raw_only_sync_assets(target, payload)
                 else:
-                    tasks_target.unlink(missing_ok=True)
+                    devices_backup = recovery / "db" / "devices.db"
+                    if not devices_backup.is_file():
+                        raise ValueError("Site Sync devices rollback snapshot is missing")
+                    _restore_sqlite_snapshot(
+                        devices_backup, target / "db" / "devices.db"
+                    )
+                    tasks_backup = recovery / "db" / "tasks.db"
+                    tasks_target = target / "db" / "tasks.db"
+                    if bool(payload.get("tasks_existed")):
+                        if not tasks_backup.is_file():
+                            raise ValueError("Site Sync tasks rollback snapshot is missing")
+                        _restore_sqlite_snapshot(tasks_backup, tasks_target)
+                    else:
+                        tasks_target.unlink(missing_ok=True)
                 metadata_backup = recovery / "site_meta.json"
                 metadata_target = target / "site_meta.json"
                 if bool(payload.get("metadata_existed")):
@@ -606,12 +622,29 @@ class SitePackageStagingLifecycle:
         result.removed_journals += 1
         return outcome
 
+    @staticmethod
+    def _verify_raw_only_sync_assets(target: Path, payload: dict[str, object]) -> None:
+        created_paths = payload.get("created_paths")
+        if not isinstance(created_paths, list):
+            raise ValueError("invalid Site Sync created paths")
+        for relative in created_paths:
+            if not isinstance(relative, str):
+                raise ValueError("invalid Site Sync created path")
+            path = Path(relative)
+            if not path.parts or path.is_absolute() or ".." in path.parts:
+                raise ValueError("invalid Site Sync created path")
+            actual = (target / path).resolve().relative_to(target)
+            if is_site_database_relative_path(path) or is_site_database_relative_path(actual):
+                raise ValueError("Raw-only Site Sync journal includes a database path")
+
     def _validated_sync_import_journal(
         self, journal: Path
     ) -> tuple[Path, dict[str, object]]:
         payload = json.loads(Path(journal).read_text(encoding="utf-8"))
-        if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+        if not isinstance(payload, dict) or type(payload.get("schema_version")) is not int or payload["schema_version"] not in {1, 2}:
             raise ValueError("invalid Site Sync import journal")
+        if payload["schema_version"] == 2 and type(payload.get("raw_only")) is not bool:
+            raise ValueError("invalid Site Sync import mode")
         operation_id = str(payload.get("operation_id") or "")
         if not _OPERATION_ID_RE.fullmatch(operation_id):
             raise ValueError("invalid Site Sync import operation id")

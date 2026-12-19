@@ -24,7 +24,10 @@ from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.core.paths import PathResolver
 from netconsole.core.sqlite_utils import connect_sqlite
 from netconsole.core.version import APP_VERSION
-from netconsole.services.site_package_staging import SitePackageStagingLifecycle
+from netconsole.services.site_package_staging import (
+    SitePackageStagingLifecycle,
+    is_site_database_relative_path,
+)
 from netconsole.repositories.task_result_blob_repository import (
     TaskResultBlobError,
     verify_task_result_authority,
@@ -560,6 +563,7 @@ class SiteSyncService:
                     created_files,
                     archived_files,
                     sync_journal=journal,
+                    raw_only=raw_only,
                 )
                 database_result = {
                     "new_records": 0,
@@ -732,6 +736,7 @@ class SiteSyncService:
         archived_files: list[Path],
         *,
         sync_journal: Path,
+        raw_only: bool,
     ) -> dict[str, int]:
         existing_by_hash = {
             _sha256(item): item
@@ -758,6 +763,11 @@ class SiteSyncService:
                 _raise("SITE_IMPORT_CHECKSUM_FAILED", "回传文件完整性校验失败")
             desired = (site_root / relative).resolve()
             _require_inside(site_root, desired)
+            if raw_only and (
+                is_site_database_relative_path(relative)
+                or is_site_database_relative_path(desired.relative_to(site_root.resolve()))
+            ):
+                _raise("SITE_IMPORT_RAW_DATABASE_PATH", "仅原始数据导入不能写入局点数据库目录。")
             target = desired
             if target.exists():
                 target = (
