@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import socket
+import subprocess
 import struct
 import sys
 from contextlib import asynccontextmanager
@@ -48,6 +49,57 @@ from netconsole.services.ap_identity import ApIdentityQueryService
 
 
 TOKEN = "electron-test-token-abcdefghijklmnopqrstuvwxyz"
+
+
+@pytest.mark.parametrize(
+    ("mode", "accepted"),
+    [
+        (None, True), ("", True), ("   ", True),
+        ("enabled", True), ("STANDARD", True), (" DiSaBlEd ", True),
+        ("disable", False), ("OFFLINE_REPLAY", False), ("COLLECT_ONLY", False),
+        ("unrecognized-test-marker", False),
+    ],
+)
+def test_electron_cli_checks_explicit_collection_profile_before_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str | None, accepted: bool,
+) -> None:
+    active = tmp_path / "fresh-active"
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    for name in ("NETCONSOLE_V2_REPOSITORY_ROOT", "NETCONSOLE_V2_SITE_UUID", "NETCONSOLE_V2_REPOSITORY_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    if mode is None:
+        monkeypatch.delenv("NETCONSOLE_COLLECTION_MODE", raising=False)
+    else:
+        monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", mode)
+    code = """
+from netconsole.backend import electron_runtime
+
+def deny_storage():
+    raise RuntimeError("fixture stopped at the storage boundary")
+
+electron_runtime.PathResolver = deny_storage
+raise SystemExit(electron_runtime.main(["--port", "0"]))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        input=json.dumps({"session_token": TOKEN}) + "\n",
+        text=True, capture_output=True, timeout=20, check=False,
+    )
+    assert result.returncode == 3, result.stderr
+    events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    assert all(item["event"] != "netconsole.electron_backend.listening" for item in events)
+    assert events[-1]["event"] == "netconsole.electron_backend.startup_failed"
+    if accepted:
+        assert [event.get("stage") for event in events[:-1]] == ["paths_resolving"]
+        assert events[-1]["message"] == "fixture stopped at the storage boundary"
+    else:
+        assert len(events) == 1
+        assert events[-1]["message"] == "NETCONSOLE_COLLECTION_MODE must be disabled, enabled, or standard for Electron Desktop"
+        assert "unrecognized-test-marker" not in result.stdout
+    assert not active.exists()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows transport shutdown regression")

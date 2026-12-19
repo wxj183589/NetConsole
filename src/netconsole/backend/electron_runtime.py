@@ -367,6 +367,10 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
             )
             lock = nullcontext()
         else:
+            collection_profile = os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold()
+            if collection_profile not in {"", "disabled", "enabled", "standard"}:
+                # An invalid opt-out must not fall back to ordinary acquisition.
+                raise ValueError("NETCONSOLE_COLLECTION_MODE must be disabled, enabled, or standard for Electron Desktop")
             _emit_startup_stage("paths_resolving", started_at)
             paths = PathResolver()
             if hasattr(paths, "data_root"):
