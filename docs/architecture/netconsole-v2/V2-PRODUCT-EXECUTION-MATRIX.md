@@ -1,0 +1,76 @@
+# NetConsole V2 全项目研发与验收台账
+
+本表长期滚动维护产品阶段 R0–R3，不是发布证书，也不是[原始架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md)的原 R0–R9 路线编号。唯一交付分支为 GitHub nc-v2；main 保留、不合并、不改。既有 [C15 34 项模块清单](C15-module-migration.md#34-项台账)覆盖 M01–M34（KEEP 6、REUSE 13、REFACTOR 13、REPLACE 0、DEPRECATE 2），是旧路径、长期处置及逐模块原验收条件的权威。本表按 ID 连接，不重做 G03 全量审计，只补最新证据、缺口和依赖，迁移决策不是切换授权。
+
+状态：NOT_STARTED 未开始，IN_PROGRESS 进行中，ISOLATED 仅隔离入口，PARTIAL 局部接入，PASS_WITH_EVIDENCE_CAVEATS 指定证据边界下通过，PASS 指定验收通过，BLOCKED 有先决阻塞，ACCEPTED 完整产品/现场验收已签，LEGACY_RETIRED 旧入口确已退役。默认、Windows、现场、退役各自取证；无证据不推断通过，不以提交数估算进度。
+
+## 主任务与验收依赖
+
+| 阶段 | 模块 / 任务编号 | 状态 | 旧版能力 → V2 实现和测试证据 | Windows | 现场 | 阻塞 → 下一步 | 正式 SHA 或证据定位 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| R0 | Git、架构与台账 PC-00 | PARTIAL | 旧版历史保留；单 nc-v2、Git 对象可恢复、ROG 正常快进和独立回读；C15 全 34 行及现有 12 门 | ROG 实际中转；完整 L4 未通过 | 不适用 | 固定 HEAD、父树、证据来源、合同版本；仅补缺证 | [C15](C15-module-migration.md)、[原架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
+| R0 | 数据分层、身份与旧依赖 PC-01 | PARTIAL | 旧 SQLite/文件兼容；Raw/Facts/Derived、Static/Dynamic/Jobs、稳定身份与局点隔离已有底座 | 分项隔离 | 未验 | 核对事实源、兼容读取和所有者；G08 只记退出条件，默认替代未验不得退役 | [原架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
+| R1 | Windows Syslog PC-10 / A/W | ISOLATED | 旧 Ground Syslog 仍默认；真实 UDP→私有 NTFS Raw→WAL/FULL 回执，三点进程中断保全。副本核验 0/0/1，拒错代次、摘要、范围；当前 Windows 22 项、Linux 32 项（4 Windows 专项跳过） | ROG 真实隔离；未验原件冷恢复、断电或 Electron 正式装配 | 未验 | 把确认结果接入隔离冷启动只读消费入口；禁止删 WAL、伪封段或提前切默认 | 14ab43d4ac6b892675f3e9e610bed3a0954ff3bb |
+| R1 | Quick Ping PC-11 | ISOLATED | 旧手动采集/历史；真实 worker + 合成 fping 已核进程退出、停机排空和切站拒旧 | 未验真实 Windows fping 整链 | 未验 | 固定真实 fping 的输出/超时/取消和 A→B→A、区分历史与原始帧 | [C15 M11](C15-module-migration.md) |
+| R1 | Heartbeat / 基础采集 PC-12 | ISOLATED | 保留旧驻留路径，隔离分片有 Raw 与回执、GAP 不填零 | 未验全链 | 未验 | 依赖 PC-10/PC-15；调度、身份/重试/故障恢复先取证，不把历史当实时帧 | [C15 M12](C15-module-migration.md) |
+| R1 | 轨旁 AP/AC PC-13 | PARTIAL | 旧交换机/AC/FIT-AP、LLDP/光衰；无规划可用，Vue/XLSX 同序 12 列；显式零/迟到及首次发现有定向证据，AC 旧组不当当前 | 既有杭9/10 各自开发数据隔离对账 336/958 行；不是当前采集或原生 Excel/WPS GUI | 未验 | B 不新增功能；只读分清杭9 12 条缺当前精确 LLDP、杭10 256 条在范围内交换机索引零命中，不据此断定设备故障；后续 V5/V9/ZTE/Excel/WPS 各自取证 | [C15 M07/M09/M23](C15-module-migration.md)、[原架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
+| R1 | 地面无人值守 PC-14 | PARTIAL | 旧实时/停止归档/回放；隔离 HTTP 覆盖目标、重叠、晚到、ZIP、Raw 缺口及只读终态 | 未验全源 Windows 正式链 | 未验 | 依赖 PC-10/11/12/15；普通 STOP 不是 READY，手动 Quick Ping 仍独立，不承诺全源一键归档 | [原架构矩阵 T16](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
+| R1 | 统一采集引擎 PC-15 | PARTIAL | 旧 Ground supervisor 默认；显式 COLLECT_ONLY、STANDARD、回放及切站拒重启局部接入 | 已有 Desktop 后端隔离切站，不是 native 全进程 | 未验 | 单独数据目录、信任源、停止/取消/切站、资源和回退先完整验收；只按业务逐个评估默认 | [C15 M02/M10/M19](C15-module-migration.md) |
+| R2 | 历史时轴 PC-20 | PARTIAL | 旧归档/视窗/导出；D11 精确站/IP、UNKNOWN/GAP，有限丢包上下文有原文证据 | 未验全源/低配 | 未验 | 用同窗同 MR、不同目标做分母/零值/空窗/偏移/截断对账；不把邻近事件当因果 | [D11](D11-ground-archive-target-ping.md)、[D12](D12-ground-loss-bucket-event-context.md) |
+| R2 | MR/MESH 与车辆质量 PC-21 | PARTIAL | 原始切换/MR/MESH 与独立主备；补录保库，明确偏移且无冲突才上轴，同批 AP 标签证据可定位 | 未验工程时钟和原生界面 | 未验 | D 不新增功能；先核同站/同车/同会话/同快照、方向区间证据，未知不猜；完整跨源车辆质量未达 | [G06](G06-archive-vehicle-link-scope.md)、[C15 M15～M18/M34](C15-module-migration.md) |
+| R2 | 多机身份与安全续补 PC-22 / C | BLOCKED | 旧轻量包；FIT-AP 冲突保护和受信回执；原包私有保护候选 POSIX 19 项/Windows 兼容冒烟 12 项。真实合成账本能分辨已删、同ID重用、已提交/回滚的清理，库内 epoch 会随备份复制 | 已有 Windows API 冒烟，不是 POSIX 存储或完整 L4 | 未验 | 完整 L4 未达；现删除标记不完整，先补可独立核验的库实例世代和同事务任务/事件代次，缺证不自动插 | 候选 8861b40988af468d4a5ac6bb27b21330dadb6e44 未推，不能当正式 SHA |
+| R2 | 性能与代码治理 PC-23 | PARTIAL | 旧缓存及代码安全保留；E24 120k/200轮合成读写混合，单 MR 收益但全 MR、批写与盘退化，未启默认；本轮只读统计 1,288 文件、497,817 行 | 同负载低配未验 | 未验 | 固定基线 SHA、等价结果、冷热、读写权重、P50/P95/P99、吞吐、CPU/RSS/磁盘；E03 历史 475,710 行本轮未复算，目标 237,855，还差 259,962。100×和减 50% 都是目标；替代路径验收后才退役 | [E24](E24-ground-event-index-mixed.md)、[E03](E03-product-code-governance.md) |
+| R3 | Windows 制品、安装/升级/回滚 PC-30 | BLOCKED | 旧安装版/绿色版；已有原生构建脚本、分开的 package:full 与 package:portable、包 smoke 契约 | V2 安装、升级、回滚、便携重定位未验 | 不适用 | R1/R2 产品验收后固定同一源码、锁定工具链/安装包和便携包摘要；包 smoke 不代装机/升级 | [构建规范](../../release/BUILD_AND_RELEASE.md)、[Windows 清单](../../release/WINDOWS_SERVER_TEST_CHECKLIST.md) |
+| R3 | Electron 与低配长稳 PC-31 | BLOCKED | 旧 GUI/Backend 生命周期；只具备隔离实机、模拟及包 smoke 的分项路线 | 未验证真实 4C/8GiB、2C/4GiB 和 8/24/72h | 未验 | 依赖 PC-30；测 A→B→A、故障重启、停机资源释放、CPU/RSS/Private Bytes/线程/句柄/磁盘；模拟/强制回收不代正常退出和原生长稳 | [原架构 CH25/T19](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
+| R3 | 真设备、局点长期验收 PC-32 | NOT_STARTED | 杭9/杭10 旧版验收只作历史参考，不代 V2 | 先过固定制品与真实低配 | 无本期新授权，不接现场 | 依赖 PC-30/31 和独立一致性证据；每个授权局点单独留证，故障恢复和长稳通过后才进入正式发布决策 | [杭9](../../release/HZ9_FIELD_COLLECTION_ACCEPTANCE.md)、[杭10](../../release/HZ10_FIELD_COLLECTION_ACCEPTANCE.md) |
+
+## 依赖图、并发和进入条件
+
+- 主链 PC-00/01 → PC-15 和 PC-10 → PC-11/12/14 → PC-30/31 → PC-32。PC-13 只做读盘点/验证准备；无规划运行与 12 列检验不能代替默认采集变更授权。
+- 历史链：PC-10/11/12 已可靠保存的 Raw → PC-20 → PC-21。PC-22 可独立推进，但依赖 PC-00/01 和完整 L4；PC-23 可先冻结热路径基准和只读规模，退役需通过每个替代业务的验收。
+- 当前调度：主控独占集成与矩阵；A/W 独占 Syslog 取证模块；C 仅合成试验和留存候选；R01-INV（模块/轨旁与地面）、R02-INV（历史与基准）、R03-INV-C（Windows/现场）为实际启动过的独立只读盘点，不改 B/D 功能或共享文件。不把主控/中转或已结束审查重复算作并发功能线。
+- 动态池 3～5 有效执行单元，最多 2 个重型测试/1 个重构建；资源低于 2 GiB 可用内存或 5 GiB 磁盘降载；ROG 忙时停重测，性能测量独占。新任务必须标明 ID、文件所有权、依赖、测试和交付责任；A/W、C 先达门禁再按依赖开放后续研发；不制造无效并发。
+- 每轮更新实际状态和证据；代码切片经验证后只走 ROG 正常快进并独立回读完整 SHA。未推与候选明确分开。默认、生产和现场保持授权边界，不因平台基线失败放宽门禁。
+
+**文档基线差异**：本台账的 34 个模块 ID、15 个产品任务 ID 和相对文件链接已对账。文档路径门禁与正式父提交均是 19 通过、3 失败；已补本目录 README，仍有两个无关目录缺 README，旧审计/交接命名与其 fixture 顺序问题未动。暂不将文档门禁记为全绿。
+
+## 34 项接管索引
+
+模块名称与旧版决策沿用 C15 原表；下表只更新可核进度和依赖。各行的 Windows／现场／提交与验收步骤以对应 PC 主任务列为准；主任务有隔离证据不自动升级该行。NOT_STARTED 指没有 V2 接管证据，不表示旧功能不存在。
+
+| 模块 ID / 旧版功能 | C15 决策 | 产品阶段 / 任务 | 接管状态 | 可核证据边界 / 下一项 |
+| --- | --- | --- | --- | --- |
+| M01 设备管理与设备档案 | REUSE / P1 | R0 / PC-01 | PARTIAL | Static 和设备详情局部可读；设备档案列表、版本与历史回查逐项对账 |
+| M02 设备采集／批量诊断 | REFACTOR / P0 | R1 / PC-15 | PARTIAL | 隔离批量诊断/LLDP 分支；验证一般批量响应先落 Raw 和失败重放 |
+| M03 SSH/Telnet 终端 | REUSE / P1 | R1 / PC-15 | NOT_STARTED | 新接管未证，旧终端正常保留；验证直接/Relay 生命周期及退出释放 |
+| M04 组织、线路拓扑 | REUSE / P0 | R0 / PC-01 | PARTIAL | 底座相邻；拓扑站/段/场按稳定身份与局点验证，不按名称合并 |
+| M05 轨道基础资料、关系 | REFACTOR / P0 | R2 / PC-22 | PARTIAL | 轻量包与基础资料有隔离证据；三方升级及冲突保留不代生产 |
+| M06 AP 布点与工程设计 | KEEP / P1 | R1 / PC-13 | NOT_STARTED | 旧布点功能保留；不动 AP 规划，等真实导入与区间/里程多解验证 |
+| M07 AC 管理和 FIT-AP 资源 | REFACTOR / P0 | R1 / PC-13 | PARTIAL | AC 当前代次与独立刷新、FIT-AP 非猜测身份；设备链路回归未闭合 |
+| M08 AC MESH Link | REUSE / P1 | R2 / PC-21 | ISOLATED | AC Mesh-Link 手动与常驻 worker；等采集钟和设备钟及同刻冲突复核 |
+| M09 轨旁 AP 业务与光衰 | REFACTOR / P0 | R1 / PC-13 | PARTIAL | 12 列、不依赖规划、定向发布与两站开发核对；真实默认仍未验 |
+| M10 无人值守生命周期 | REFACTOR / P0 | R1 / PC-14 | PARTIAL | 受管 STOP 与归档分证据；全源、停机和冷恢复未闭环 |
+| M11 Quick Ping | REUSE / P0 | R1 / PC-11 | ISOLATED | 实际 worker 与合成 fping；待 Windows 真进程、原文和切站 |
+| M12 Heartbeat | REUSE / P0 | R1 / PC-12 | ISOLATED | Heartbeat 记录与原始采样不同层；待真实停机/重试 |
+| M13 Syslog | REFACTOR / P0 | R1 / PC-10 | ISOLATED | 真实 Windows TEST UDP、原件保全、私有副本核验；未开启原件自动冷恢复 |
+| M14 历史归档/回放 | REFACTOR / P0 | R2 / PC-20 | PARTIAL | 精确目标、缺口与事件上下文；未验全部 History V2 正式入口和导出 |
+| M15 车载 MR 在线/离线会话 | REFACTOR / P0 | R2 / PC-21 | PARTIAL | MR 原始响应、时间证据；真实会话重建和 Channelbusy 尚未收口 |
+| M16 MR 原始 MESH 日志 | REUSE / P0 | R2 / PC-21 | ISOLATED | MESH repeat 片段与归档证据；持续采集及重建未接管 |
+| M17 车辆主备映射与在线信息 | REUSE / P0 | R2 / PC-21 | PARTIAL | 主备隔离相邻证据；车辆跨源归属和历史对账未验 |
+| M18 通信质量模型 | REFACTOR / P1 | R2 / PC-21 | PARTIAL | 现有物理 AP/RSSI 与证据范围；不等于车辆综合评价 |
+| M19 任务中心、队列与结果 | REFACTOR / P0 | R1/R2 / PC-15/22 | PARTIAL | 已登记回执、终态与隔离 Tasks；完整生命周期与安全补偿未闭环 |
+| M20 多局点/导入导出 | REFACTOR / P0 | R1/R2 / PC-15/22 | PARTIAL | 隔离 A→B→A/轻量包差异；原包保护未达 L4、正式多机接力未验 |
+| M21 配置采集/Netconfig | REUSE / P1 | R1 / PC-15 | NOT_STARTED | 旧 Netconfig 保留；下一步先画原始采集和归档调用链 |
+| M22 文件管理、SFTP 与诊断导出 | REUSE / P1 | R1 / PC-15 | NOT_STARTED | 旧 SFTP/导出保留；规划独立传输限额、续传和原件保护 |
+| M23 轨旁报表、Excel/WPS | REUSE / P1 | R1 / PC-13 | PARTIAL | 已生成/重开 XLSX 证明行契约；原生 Excel/WPS 仍待独立 |
+| M24 网络工具、计算与扫描 | KEEP / P2 | R1 / PC-15 | NOT_STARTED | 旧网络工具保留；只读盘点 TEST 工具来源与实际接管门 |
+| M25 本机流量工具 | KEEP / P2 | R1 / PC-15 | NOT_STARTED | 旧本机流量工具保留；无 V2 新接管证据 |
+| M26 本地网络服务 | KEEP / P2 | R1 / PC-15 | NOT_STARTED | 旧本机网络服务保留；再看独立生命周期与资源边界 |
+| M27 系统配置、版型与升级 | REUSE / P1 | R3 / PC-30 | NOT_STARTED | 旧版型升级保留；固定 V2 安装/回滚规则与真实装机窗口 |
+| M28 运行维护与诊断 | REUSE / P1 | R3 / PC-31 | NOT_STARTED | 旧维护诊断保留；实际资源采样与故障报告按制品验证 |
+| M29 库升级及回滚 | REFACTOR / P0 | R0/R3 / PC-01/30 | PARTIAL | 底座只读隔离证据；未证明正式数据库升级/回滚 |
+| M30 命令参考与业务日志 | KEEP / P2 | R0 / PC-01 | NOT_STARTED | 旧命令参考和日志保留；只读标注不变接口 |
+| M31 系统工具目录 | KEEP / P2 | R0/R3 / PC-01/30 | NOT_STARTED | 旧工具目录保留；验证平台工具及发行依赖 |
+| M32 独立旧 Syslog 工作区 | DEPRECATE / P2 | R1 / PC-14 | PARTIAL | 旧 Syslog 深链继续跳转；不得默认重新建单独工作区 |
+| M33 历史远端执行 Agent | DEPRECATE / P2 | R0 / PC-01 | PASS_WITH_EVIDENCE_CAVEATS | 仅本地能力的既有禁用边界，不能据此新增远端运行 |
+| M34 完整跨源通信质量模型（V2 新目标） | REFACTOR / P1 | R2 / PC-21 | BLOCKED | 未有跨源车辆质量端到端；先补稳定车辆、AP、区间、时标与血缘 |
