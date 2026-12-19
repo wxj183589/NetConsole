@@ -1,4 +1,4 @@
-"""Native capture identity/rename tests. This does not exercise Raw durability."""
+"""Native identity, private writer, and isolated Raw receipt composition tests."""
 import os
 import subprocess
 
@@ -158,6 +158,8 @@ def test_private_windows_capture_checks_same_handle_owner_dacl(tmp_path, monkeyp
     with probe.open_private_windows_test_raw(root, scope) as reopened:
         assert reopened.read().endswith(b"-appended")
 
+    _assert_native_writer_receipt_composition(root)
+
     set_fixture_acl(leaf, wide=True)
     with pytest.raises(ValueError, match="unrelated identity"):
         with probe.probe_private_windows_capture(root, scope, leaf="1.raw"):
@@ -176,3 +178,46 @@ def test_private_windows_capture_checks_same_handle_owner_dacl(tmp_path, monkeyp
     with pytest.raises(ValueError, match="protected from inheritance"):
         with probe.probe_private_windows_capture(inherited_root, scope):
             pytest.fail("a TEST run must not inherit the outer directory's policy")
+
+
+
+def _assert_native_writer_receipt_composition(root):
+    from contextlib import closing
+
+    from netconsole.core.database import Database
+    from netconsole.core.v2_collection_engine import Capture, Received
+    from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
+    from netconsole.storage.v2_syslog_test_segment import TestSyslogReceiptSegment
+
+    key = StreamKey(*(f"00000000-0000-4000-8000-00000000000{i}" for i in range(1, 5)))
+    payload = b"<31>isolated native handle Syslog fixture"
+    item = Received(
+        ObservationKey(key, 1), "syslog_udp_application", 1,
+        Capture(payload, CaptureFormat.SYSLOG_APPLICATION_BYTES, TargetRole.UNKNOWN), 124,
+    )
+    scope = "d" * 64
+    stream = root / scope
+    stream.mkdir()
+    raw_path = stream / "1.raw"
+    raw_path.touch(exist_ok=False)
+    index = stream / "receipts.sqlite3"
+    with closing(Database(index).connect()) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    for reopen in (False, True):
+        assert index.is_file()
+        with (
+            probe.open_private_windows_test_raw(root, scope) as raw,
+            closing(Database(index).connect()) as db,
+        ):
+            db.row_factory = None
+            db.execute("PRAGMA synchronous=FULL")
+            segment = TestSyslogReceiptSegment(raw, db, key)
+            proof = segment.persist(item)
+            assert proof.key == item.key and proof.raw.byte_length == len(payload)
+            assert proof.replayed is reopen
+            if reopen:
+                (observed,) = segment.replay_sealed()
+                assert observed.received == item and observed.receipt.raw == proof.raw
+            else:
+                segment.seal(1)
+    assert raw_path.read_bytes() == payload
