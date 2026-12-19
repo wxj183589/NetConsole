@@ -3673,3 +3673,83 @@ def test_trackside_rows_http_never_borrows_identity_from_old_ap_on_current_port(
         assert row["ap_name"] == (new["ap_name"] if current_evidence == "matched" else "")
         assert row["ap_optical"]["rx_power"] == ""
         assert row["lldp_match_status"] == ("MATCHED" if current_evidence == "matched" else "UNRESOLVED")
+
+
+@pytest.mark.parametrize("candidate", ["different", "resource_only", "missing", "other_port", "ambiguous"])
+def test_trackside_rows_http_exact_switch_port_requires_compatible_ap_evidence(tmp_path, candidate):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    devices = DeviceRepository(database)
+    switch = _seed_trackside_switch(devices, name="SW-EXACT", station="测试站", address="192.0.2.119")
+    switch_mac = "0200-0000-9000"
+    devices.update(replace(switch, mac_address=switch_mac))
+    facts = DeviceFactRepository(database)
+    switch_uuid = str(switch.device_uuid)
+    first = "XGE1/0/1"
+    second = "XGE1/0/2"
+    observed_first = "0200-0000-9001"
+    observed_second = "0200-0000-9002"
+    fact_ports = [(first, observed_first)]
+    if candidate == "other_port":
+        fact_ports.append((second, observed_second))
+        facts.replace_device_interfaces(switch_uuid, [
+            {"interface_name": port, "description": "Trackside AP", "link_status": "UP",
+             "port_status": "access", "pvid": "921"}
+            for port, _ in fact_ports
+        ])
+    facts.replace_lldp_neighbors(switch_uuid, [
+        {"local_interface": port, "neighbor_mac": mac} for port, mac in fact_ports
+    ], preserve_existing=False)
+    ac = AcRepository(database)
+    candidate_mac = observed_second if candidate in {"different", "other_port"} else None
+    ac.replace_fit_ap_optical("fixture-ac", [{
+        "ap_uuid": "candidate-ap", "ap_name": "AP-CANDIDATE", "ap_mac": candidate_mac,
+        "neighbor_mac": switch_mac, "neighbor_device_name": "SW-EXACT",
+        "neighbor_interface": second if candidate == "other_port" else first,
+        "rx_power": "-13.81", "tx_power": "-3.25", "status": "success",
+    }])
+    if candidate == "ambiguous":
+        for scope, ap_uuid in [("fixture-ac", "candidate-ap"), ("standby-ac", "standby-ap")]:
+            ac.replace_fit_ap_resources(scope, [{
+                "ap_uuid": ap_uuid, "ap_name": f"AP-{ap_uuid}", "ap_mac": observed_first,
+                "state": "R/M", "model": "WA6638",
+            }])
+    if candidate == "resource_only":
+        # The DOM observation predates current inventory and has no AP MAC.
+        ac.replace_fit_ap_resources("fixture-ac", [{
+            "ap_uuid": "candidate-ap", "ap_name": "AP-CANDIDATE", "ap_mac": observed_second,
+            "state": "R/M", "model": "WA6638",
+        }])
+
+    app = FastAPI()
+    app.state.paths = paths
+    app.state.trackside_ap_business_query_service = trackside_ap_business_query_service.TracksideApBusinessQueryService(paths)
+    app.include_router(trackside_ap_business_router.router, prefix="/api")
+    with TestClient(app) as client:
+        response = client.get("/api/rail-transit/trackside-ap-business/rows", params={"query": "SW-EXACT"})
+    assert response.status_code == 200, response.text
+    rows = {row["lldp_observed_neighbor_mac"]: row for row in response.json()["items"]}
+    assert set(rows) == {mac for _, mac in fact_ports}
+    first_row = rows[observed_first]
+    assert first_row["ap_mac"] == ("" if candidate == "ambiguous" else observed_first)
+
+    if candidate == "missing":
+        accepted = first_row
+    elif candidate == "other_port":
+        accepted = rows[observed_second]
+    else:
+        accepted = None
+    if accepted:
+        assert accepted["ap_match_source"] == "LLDP_SWITCH_INTERFACE"
+        assert accepted["lldp_match_status"] == "MATCHED"
+        assert accepted["ap_uuid"] == "candidate-ap"
+        assert accepted["ap_optical"]["rx_power"] == "-13.81"
+    if candidate != "missing":
+        assert first_row["ap_uuid"] == ""
+        assert first_row["ap_name"] == ""
+        assert first_row["ap_optical"]["rx_power"] == ""
+        assert first_row["lldp_match_status"] == ("AMBIGUOUS" if candidate == "ambiguous" else "UNRESOLVED")

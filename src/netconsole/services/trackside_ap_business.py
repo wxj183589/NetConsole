@@ -1333,7 +1333,7 @@ def build_trackside_ap_business_rows(
                     or _unique_candidate(fit_ap_optical_by_mac.get(neighbor_mac, []))
                     or {}
                 )
-            if lldp and not resource_from_current_lldp:
+            if lldp and not resource_from_current_lldp and lldp_match_status != "AMBIGUOUS":
                 exact_switch_interface_candidates = (
                     fit_ap_optical_by_switch_mac_interface.get(
                         (
@@ -1364,19 +1364,31 @@ def build_trackside_ap_business_rows(
                         fit_ap_resources_by_scoped_identity,
                         fit_ap_resources_by_identity,
                     )
-                    fit_ap = (
-                        _merge_resource_with_optical(
-                            exact_resource,
-                            fit_ap_optical_by_mac,
-                            fit_ap_optical_by_identity,
-                            fit_ap_optical_by_scoped_identity,
+                    # The switch/port pair locates a candidate but cannot prove two
+                    # different AP MACs are aliases. Compare both candidate sources.
+                    ap_macs = {
+                        mac
+                        for evidence in (
+                            lldp.get("neighbor_mac") or lldp.get("chassis_id"),
+                            exact_switch_interface_optical.get("ap_mac"),
+                            (exact_resource or {}).get("ap_mac"),
                         )
-                        or exact_resource
-                        or exact_switch_interface_optical
-                    )
-                    ap_match_source = "LLDP_SWITCH_INTERFACE"
-                    ap_match_confidence = 100
-                    lldp_match_status = "MATCHED"
+                        if (mac := normalize_mac_key(evidence))
+                    }
+                    if len(ap_macs) <= 1:
+                        fit_ap = (
+                            _merge_resource_with_optical(
+                                exact_resource,
+                                fit_ap_optical_by_mac,
+                                fit_ap_optical_by_identity,
+                                fit_ap_optical_by_scoped_identity,
+                            )
+                            or exact_resource
+                            or exact_switch_interface_optical
+                        )
+                        ap_match_source = "LLDP_SWITCH_INTERFACE"
+                        ap_match_confidence = 100
+                        lldp_match_status = "MATCHED"
             if not fit_ap and not lldp:
                 interface_candidates = [
                     fit_ap_optical_by_switch_interface.get(
