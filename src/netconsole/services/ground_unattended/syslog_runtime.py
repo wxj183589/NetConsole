@@ -44,7 +44,8 @@ from netconsole.services.ground_unattended.radio_control import (
 from netconsole.services.ground_unattended.position_engine import PositionEngine
 from netconsole.services.ground_unattended.syslog_ingress_policy import ingress_evidence_paths, ingress_spool_budget
 from netconsole.services.ground_unattended.syslog_v2 import (
-    BoundSyslogCapture, SYSLOG_V2_MAX_PAYLOAD, SyslogCaptureScope, SyslogV2Capture, SyslogWitnessUnavailable,
+    BoundSyslogCapture, LoopbackSyslogRegistration, SYSLOG_V2_MAX_PAYLOAD, SyslogCaptureScope,
+    SyslogV2Capture, SyslogWitnessUnavailable,
 )
 from netconsole.services.local_network_services.protocols import (
     SYSLOG_TCP_IDLE_TIMEOUT_SECONDS,
@@ -1485,7 +1486,7 @@ class SyslogUdpReceiver:
         spool_emergency_percent: float = 95.0,
         ingress_spool_budget_kib: str | None = None,
         ingress_spool_reserve_bytes: int = 0,
-    ) -> None:
+    ) -> LoopbackSyslogRegistration | None:
         capture = self._v2_capture
         ingress_spool_limit_bytes = ingress_spool_budget(ingress_spool_budget_kib) if capture is None else 0
         if capture is not None:
@@ -1502,7 +1503,7 @@ class SyslogUdpReceiver:
         else:
             bound = None
         if self.running and self._run_id == run_id:
-            return
+            return self._loopback_registration()
         stop_result = self.stop()
         if not stop_result["success"]:
             raise RuntimeError(
@@ -1750,6 +1751,15 @@ class SyslogUdpReceiver:
                 daemon=True,
             )
             self._tcp_thread.start()
+        return self._loopback_registration()
+
+    def _loopback_registration(self) -> LoopbackSyslogRegistration | None:
+        bound = self._v2_bound
+        if not self._v2_collect_only or bound is None or self._tcp_server is not None:
+            return None
+        return LoopbackSyslogRegistration(
+            (self._listen_host, self._listen_port), bound.capability.site_uuid, bound.session, bound.generation,
+        )
 
     @property
     def _v2_collect_only(self) -> bool:

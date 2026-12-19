@@ -71,6 +71,34 @@ def _guard(workspace: Path) -> None:
     _guard_workspace(workspace)
 
 
+def _peer_stream(
+    site_uuid: str, session: str, generation: str,
+    transport: str, peer: str, port: int,
+) -> StreamKey:
+    source = uuid5(UUID(site_uuid), json.dumps(
+        ["netconsole.syslog.peer.application.v1", transport, str(ipaddress.ip_address(peer)), port],
+        separators=(",", ":"),
+    ))
+    return StreamKey(site_uuid, str(source), session, generation)
+
+
+@dataclass(frozen=True, slots=True)
+class LoopbackSyslogRegistration:
+    """Read-only identity of one running, guarded UDP COLLECT_ONLY generation."""
+
+    address: tuple[str, int]
+    site_uuid: str
+    session: str
+    generation: str
+
+    def stream_for_peer(self, peer: tuple[str, int]) -> StreamKey:
+        host, port = peer
+        ip = ipaddress.ip_address(host)
+        if ip.version != 4 or not ip.is_loopback or type(port) is not int or not 1 <= port <= 65_535:
+            raise ValueError("explicit IPv4 loopback UDP peer required")
+        return _peer_stream(self.site_uuid, self.session, self.generation, "UDP", host, port)
+
+
 @dataclass(frozen=True, slots=True)
 class BoundSyslogCapture:
     capability: SyslogV2Capture
@@ -91,12 +119,9 @@ class BoundSyslogCapture:
             or type(scope.peer_port) is not int or not 0 <= scope.peer_port <= 65_535
         ):
             raise ValueError("Syslog application payload or receiver scope is invalid")
-        peer = ipaddress.ip_address(scope.peer_ip)
-        source = uuid5(UUID(capability.site_uuid), json.dumps(
-            ["netconsole.syslog.peer.application.v1", scope.transport, str(peer), scope.peer_port],
-            separators=(",", ":"),
-        ))
-        stream = StreamKey(capability.site_uuid, str(source), self.session, self.generation)
+        stream = _peer_stream(
+            capability.site_uuid, self.session, self.generation, scope.transport, scope.peer_ip, scope.peer_port,
+        )
         received = Received(
             ObservationKey(stream, sequence), "syslog_" + scope.transport.lower() + "_application",
             1, Capture(payload, CaptureFormat.SYSLOG_APPLICATION_BYTES, TargetRole.UNKNOWN), host_received_ns,

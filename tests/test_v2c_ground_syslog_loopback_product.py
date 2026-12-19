@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import socket
 from contextlib import ExitStack
@@ -12,7 +11,7 @@ from queue import Queue
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
-from uuid import UUID, uuid5
+from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
@@ -24,7 +23,7 @@ from netconsole.core.runtime_environment import repository_workspace_root
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.site_identity import DEFAULT_SITE
 from netconsole.core.v2_collection_engine import CollectionEngine, CollectionMode
-from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
+from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, TargetRole
 from netconsole.repositories.v2_shadow import Shadow
 from netconsole.services.ground_unattended import syslog_runtime
 from netconsole.services.ground_unattended.syslog_v2 import SyslogV2Capture
@@ -80,25 +79,23 @@ def enroll(root, resources, bindings, commits, fail_second, managed=None):
         repository=NoBusiness(), site_id=DEFAULT_SITE,
         v2_capture=SyslogV2Capture(DEFAULT_SITE, SITE, persist, CollectionMode.COLLECT_ONLY),
     )
-    receiver.start(
-        run_id=RUN, run_date=date.today().isoformat(), active_dir=workspace,
-        listen_host=LOCAL, listen_port=0, queue_capacity=100,
-        flush_records=1, flush_interval_seconds=0.25, event_batch_size=1,
-        event_batch_interval_seconds=0.25, tcp_enabled=False,
-    )
+    start_opts = {
+        "run_id": RUN, "run_date": date.today().isoformat(), "active_dir": workspace,
+        "listen_host": LOCAL, "listen_port": 0, "queue_capacity": 100,
+        "flush_records": 1, "flush_interval_seconds": 0.25, "event_batch_size": 1,
+        "event_batch_interval_seconds": 0.25, "tcp_enabled": False,
+    }
+    registration = receiver.start(**start_opts)
     resources.callback(receiver.stop)
-    # Test-only introspection of the actual receiver. The production API and
-    # existing CapturePorts do not depend on these private receiver fields.
-    address = (receiver._listen_host, receiver._listen_port)
+    assert registration is not None
+    address = registration.address
     assert address[:1] == (LOCAL,) and address in bindings
-
-    # CapturePorts requires the complete StreamKey before the first HTTP read.
-    # Pin its UUIDs using the actual enrolled receiver and the predetermined peer.
-    scope = receiver._v2_bound
-    key = StreamKey(SITE, str(uuid5(UUID(SITE), json.dumps(
-        ["netconsole.syslog.peer.application.v1", "UDP", peer[0], peer[1]],
-        separators=(",", ":"),
-    ))), scope.session, scope.generation)
+    assert receiver.start(**start_opts) == registration  # No new generation on idempotent start.
+    key = registration.stream_for_peer(peer)
+    with pytest.raises(ValueError, match="IPv4 loopback"):
+        registration.stream_for_peer(("192.0.2.2", peer[1]))
+    other_port = 1 if peer[1] != 1 else 2
+    assert registration.stream_for_peer((LOCAL, other_port)).source_id != key.source_id
     sink = FileReceiptSink(root, key)
     sink.register_source_descriptor({"synthetic": True, "peer_ip": peer[0], "peer_port": peer[1], "transport": "UDP"})
     index = 0
