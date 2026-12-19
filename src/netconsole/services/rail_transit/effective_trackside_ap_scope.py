@@ -858,6 +858,15 @@ class EffectiveTracksideApScope:
             )
         return rows
 
+    def export_planning_missing(self, station_names: set[str] | None = None) -> bool:
+        """Distinguish no formal plan from a formal plan with zero APs."""
+        station_ids = {
+            station_id
+            for station_id, name in self.station_statistics_names_by_id.items()
+            if station_names is None or name in station_names
+        }
+        return bool(station_ids) and self.plans_by_station.keys().isdisjoint(station_ids)
+
     def overview_export_rows(
         self,
         optical_problem_counts: Mapping[str, int] | None = None,
@@ -880,7 +889,7 @@ class EffectiveTracksideApScope:
                         else row["planned_ap_count"]
                     ),
                     "online": row["actual_online_count"],
-                    "offline": row["offline_count"],
+                    "offline": None if row.get("planning_missing") else row["offline_count"],
                     "online_rate": (
                         f"{float(row['online_rate']):.1f}%"
                         if row.get("online_rate") is not None
@@ -922,12 +931,13 @@ class EffectiveTracksideApScope:
             total_remark = f"{total_remark} {summary}"
         if total_anomaly:
             total_remark = f"{total_remark} 统计范围存在数量异常，请查看分站状态。"
+        planning_missing = self.export_planning_missing()
         result.append(
             {
                 "site": "合计",
-                "total": planned_total,
+                "total": None if planning_missing else planned_total,
                 "online": online_total,
-                "offline": max(planned_total - online_total, 0),
+                "offline": None if planning_missing else max(planned_total - online_total, 0),
                 "online_rate": (
                     f"{online_total / planned_total:.1%}"
                     if planned_total > 0 and not total_anomaly

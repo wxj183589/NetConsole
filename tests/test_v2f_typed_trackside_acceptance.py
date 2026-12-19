@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -43,7 +43,7 @@ NODES = (
 )
 
 
-def seed(paths):
+def seed(paths, *, separate_dom_time=False):
     db = Database(paths.site_db_path(SITE))
     db.initialize()
     site = SiteManager(paths)
@@ -56,7 +56,9 @@ def seed(paths):
     devices = DeviceRepository(db)
     keys = {}
     extensions, plans, resources, optics = [], [], [], []
-    stamp = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    stamp = now.isoformat()
+    sample_stamp = (now - timedelta(minutes=1)).isoformat() if separate_dom_time else stamp
     with closing(db.connect()) as conn, conn:
         conn.execute(
             "INSERT OR REPLACE INTO schema_metadata(key,value,created_at,updated_at) "
@@ -109,7 +111,7 @@ def seed(paths):
         resources.append({"ap_uuid": ap, "ap_name": ap, "ap_mac": mac, "state": state, "updated_at": stamp})
         optics.append({
             "ap_uuid": ap, "ap_name": ap, "ap_mac": mac, "rx_power": "-22.50" if i == 1 else "-9.00",
-            "collected_at": stamp, "status": "success",
+            "collected_at": sample_stamp, "updated_at": stamp, "status": "success",
         })
         iface = f"XGE1/0/{i}"
         facts.replace_device_interfaces(key, [{
@@ -264,7 +266,7 @@ def test_f21_legacy_name_fallback_requires_unique_scope_and_no_conflicting_id():
 
 def test_no_formal_plan_retains_typed_business_and_actual_online_http(tmp_path):
     paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
-    keys = seed(paths)
+    keys = seed(paths, separate_dom_time=True)
     AcRepository(Database(paths.site_db_path(SITE))).replace_trackside_ap_plan_rows(
         TRACKSIDE_AP_PLAN_MODE, [],
     )
@@ -272,11 +274,20 @@ def test_no_formal_plan_retains_typed_business_and_actual_online_http(tmp_path):
         RuntimeMode.TEST, paths=paths, agent_service=_NoopAsyncService(),
         traffic_service=_NoopAsyncService(), frontend_dist=tmp_path / "absent",
     )
-    for feature in ("capability.trackside_ap.plan", "module.trackside_ap"):
+    export = FakeExportProcessAdapter(app.state.task_service)
+    app.state.rail_transit_web_application_service = RailTransitWebApplicationService(
+        paths, app.state.task_service, process_adapter=FakeLocalProcessAdapter(app.state.task_service),
+        export_adapter=export,
+    )
+    for feature in ("capability.trackside_ap.plan", "module.trackside_ap",
+                    "capability.trackside_ap.export", "capability.rail_transit.task_control"):
         _enable_feature(app, feature)
     with TestClient(app) as client:
         business = _response(client.get(BUSINESS + "/rows", params={"expected_site": SITE}))
         status = _response(client.get(BUSINESS + "/plan/online-status", params={"expected_site": SITE}))
+        full = current_workbook(client, app, export)
+        selected = current_workbook(client, app, export, stations=["同名地点"])
+        selected_yard = current_workbook(client, app, export, stations=["试验停车场"])
 
     assert business["total"] == business["physical_ap_total"] == 3
     assert business["planned_ap_total"] == 0
@@ -299,3 +310,29 @@ def test_no_formal_plan_retains_typed_business_and_actual_online_http(tmp_path):
         row["planning_missing"] and row["planned_ap_count"] == row["offline_count"] == 0
         and row["online_rate"] is None for row in rows.values()
     )
+
+    def overview(book):
+        return [row[:6] for row in book["AP上线情况概览"][3:] if row[0] is not None]
+
+    assert overview(full) == [
+        ("同名地点", "-", "1", "-", "—", "1"),
+        ("同名地点", "-", "1", "-", "—", "0"),
+        ("试验停车场", "-", "0", "-", "—", "0"),
+        ("合计", "-", "2", "-", "—", "1"),
+    ]
+    assert overview(selected) == [*overview(full)[:2], overview(full)[-1]]
+    assert overview(selected_yard) == [
+        ("试验停车场", "-", "0", "-", "—", "0"),
+        ("合计", "-", "0", "-", "—", "0"),
+    ]
+    main = full["轨旁AP业务"]
+    headers, data_rows = main[0], [row for row in main[1:] if row[0] is not None]
+    assert len(headers) == 12
+    assert headers[-1] == "业务更新时间"
+    by_ap = {row["ap_name"]: row for row in business["items"]}
+    local_zone = timezone(timedelta(hours=8))
+    assert len(data_rows) == len(by_ap) == 3
+    for export_row in data_rows:
+        api = by_ap[export_row[headers.index("AP名称")]]
+        assert api["ap_optical"]["collected_at"] != api["updated_at"]
+        assert export_row[-1] == datetime.fromisoformat(api["updated_at"]).astimezone(local_zone).replace(tzinfo=None)

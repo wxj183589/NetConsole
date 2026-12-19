@@ -1116,9 +1116,10 @@ def _build_trackside_ap_business_export_snapshot_once(
         selected_remark = f"仅统计已选择的 {len(station_set)} 个车站"
         if selected_count_anomaly:
             selected_remark += "；选定范围存在数量异常，请查看分站状态。"
+        selected_planning_missing = scope.export_planning_missing(station_set)
         overview_rows.append({
-            "site": "合计", "total": planned, "online": online,
-            "offline": max(planned - online, 0),
+            "site": "合计", "total": None if selected_planning_missing else planned, "online": online,
+            "offline": None if selected_planning_missing else max(planned - online, 0),
             "online_rate": f"{online / planned:.1%}" if planned and not selected_count_anomaly else "—",
             "optical_problem_count": optical,
             "remark": selected_remark,

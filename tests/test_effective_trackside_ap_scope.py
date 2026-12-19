@@ -593,10 +593,10 @@ def test_missing_plan_with_online_ap_remains_visible_and_anomalous() -> None:
     assert station_row["site"] == "16-双陈站"
     assert station_row["total"] is None
     assert station_row["online"] == 1
-    assert station_row["offline"] == 0
+    assert station_row["offline"] is None
     assert station_row["status"] == "unplanned_online"
     assert total_row["site"] == "合计"
-    assert total_row["total"] == 0
+    assert total_row["total"] is None and total_row["offline"] is None
     assert total_row["online"] == 1
 
 
