@@ -685,3 +685,136 @@ describe('PythonBackendManager', () => {
     expect(logs).toContain('ELECTRON_BACKEND_PROCESS_EXITED pid=24680 code=0 signal=none')
   })
 })
+
+const SIDECAR_HOST = {
+  isPackaged: false, runtimeMode: 'desktop-development',
+  executable: '/repo/.venv/bin/python', projectRoot: '/repo',
+} as const
+const SIDECAR_ROOT = '/test-data/NetConsole/_runs/electron-test/run-test/active'
+const SIDECAR_AUTHORITY = '00000000-0000-0000-0000-000000000001'
+
+function sidecarPin() {
+  return {
+    authority_site: SIDECAR_AUTHORITY, site: 'demo', mode: 'OFFLINE_REPLAY' as const,
+    run_id: 'v2run_' + 'a'.repeat(32), ledger_sha256: 'e'.repeat(64),
+    directory_identity: [0, 1] as const, lock_identity: [0, 2] as const, ledger_identity: [0, 3] as const,
+  }
+}
+
+describe.skipIf(process.platform === 'win32')('explicit development terminal replay sidecar', () => {
+  it('waits for writer exit and sends only the pinned private stdin handoff with a separate token', async () => {
+    const { createServer } = await import('node:http')
+    const child = new FakeChild()
+    const control: unknown[] = []
+    const healthHeaders: unknown[] = []
+    const endpoint = createServer((req, res) => {
+      healthHeaders.push(req.headers[DESKTOP_SESSION_HEADER.toLowerCase()])
+      res.writeHead(req.url === '/api/health' ? 200 : 404, { 'Content-Type': 'application/json' })
+      res.end('{"status":"ok"}')
+    })
+    await new Promise<void>((resolve) => endpoint.listen(0, '127.0.0.1', resolve))
+    const address = endpoint.address()
+    if (!address || typeof address === 'string') throw new Error('no temporary loopback listener')
+    child.stdin.on('data', (chunk) => control.push(JSON.parse(chunk.toString('utf8'))))
+    let finishWriter!: () => void
+    const writerClosed = new Promise<void>((resolve) => { finishWriter = resolve })
+    const spawnProcess = vi.fn<SpawnProcess>(() => {
+      queueMicrotask(() => child.announce(address.port))
+      return child
+    })
+    vi.stubEnv('NETCONSOLE_DEV_SESSION_TOKEN', TOKEN)
+    vi.stubEnv('NETCONSOLE_DEV_BACKEND_PORT', '43434')
+    vi.stubEnv('NETCONSOLE_ALLOW_PRODUCTION_WRITE', '1')
+    vi.stubEnv('PYTHONPATH', '/ordinary/main')
+    const pin = sidecarPin()
+    const expectedPin = sidecarPin()
+    const sidecar = PythonBackendManager.terminalReplaySidecar(
+      SIDECAR_HOST, { activeDataRoot: SIDECAR_ROOT, authoritySite: SIDECAR_AUTHORITY, terminalPin: pin, writerClosed },
+      { spawnProcess },
+    )
+    try {
+      const started = sidecar.start()
+      await Promise.resolve()
+      expect(spawnProcess).not.toHaveBeenCalled()
+      pin.run_id = 'v2run_' + 'b'.repeat(32)
+      finishWriter()
+      const { apiToken } = await started
+      expect(apiToken).not.toBe(TOKEN)
+      expect(healthHeaders).toEqual([apiToken])
+      expect(control).toEqual([{ session_token: apiToken, ground_terminal_pin: expectedPin }])
+      const [[command, args, options]] = spawnProcess.mock.calls
+      expect(command).toBe(SIDECAR_HOST.executable)
+      expect(args).toEqual([
+        '-m', 'netconsole.backend.electron_runtime', '--v2-repository-replay',
+        '--host', '127.0.0.1', '--port', '0', '--dev-mode',
+      ])
+      expect(options.env).toMatchObject({
+        NETCONSOLE_COLLECTION_MODE: 'disabled', NETCONSOLE_ALLOW_PRODUCTION_WRITE: '0',
+        NETCONSOLE_STORAGE_MODE: 'isolated_test', NETCONSOLE_RUNTIME_MODE: 'test',
+        NETCONSOLE_DATA_ROOT: SIDECAR_ROOT,
+        NETCONSOLE_V2_REPOSITORY_ROOT: '/test-data/NetConsole/_runs/electron-test/run-test/v2-shadow',
+        PYTHONPATH: '/repo/src',
+      })
+      const processInputs = JSON.stringify([args, options.env])
+      for (const value of [expectedPin.ledger_sha256, expectedPin.run_id, pin.run_id, apiToken, TOKEN, 'ground_terminal_pin']) {
+        expect(processInputs).not.toContain(value)
+      }
+      await sidecar.stop()
+      expect(control.slice(1)).toEqual([{ command: 'shutdown' }, { command: 'exit' }])
+      expect(child.exitCode).toBe(0)
+      expect(child.signals).toEqual([])
+      await expect(sidecar.start()).rejects.toThrow('has been stopped')
+    } finally {
+      await sidecar.stop()
+      vi.unstubAllEnvs()
+      endpoint.closeAllConnections()
+      await new Promise<void>((resolve) => endpoint.close(() => resolve()))
+    }
+  })
+
+  it('does not spawn on failed writer exit, cancellation, malformed handoff or packaged host', async () => {
+    const spawnProcess = vi.fn<SpawnProcess>(() => new FakeChild())
+    const activeDataRoot = SIDECAR_ROOT
+    const rejected = PythonBackendManager.terminalReplaySidecar(
+      SIDECAR_HOST,
+      { activeDataRoot, authoritySite: SIDECAR_AUTHORITY, terminalPin: sidecarPin(), writerClosed: Promise.reject(new Error('writer did not exit')) },
+      { spawnProcess },
+    )
+    await expect(rejected.start()).rejects.toThrow('writer exit was not confirmed')
+    let finishWriter!: () => void
+    const writerClosed = new Promise<void>((resolve) => { finishWriter = resolve })
+    const descriptor = { activeDataRoot, authoritySite: SIDECAR_AUTHORITY, terminalPin: sidecarPin(), writerClosed }
+    const cancelled = PythonBackendManager.terminalReplaySidecar(SIDECAR_HOST, descriptor, { spawnProcess })
+    const started = cancelled.start()
+    await cancelled.stop()
+    finishWriter()
+    await expect(started).rejects.toThrow('has been stopped')
+    expect(() => PythonBackendManager.terminalReplaySidecar(
+      { ...SIDECAR_HOST, isPackaged: true }, descriptor, { spawnProcess },
+    )).toThrow('development host')
+    const terminalPin = { ...sidecarPin(), ledger_path: '/not-registered' }
+    expect(() => PythonBackendManager.terminalReplaySidecar(
+      SIDECAR_HOST, { ...descriptor, terminalPin }, { spawnProcess },
+    )).toThrow('Invalid writer terminal pin')
+    expect(() => PythonBackendManager.terminalReplaySidecar(
+      SIDECAR_HOST, { ...descriptor, authoritySite: 'not-enrolled' }, { spawnProcess },
+    )).toThrow('differs from the enrolled repository')
+    expect(spawnProcess).not.toHaveBeenCalled()
+  })
+
+  it('keeps a normal manager on its unchanged argument and handshake path', async () => {
+    const child = new FakeChild()
+    const control: unknown[] = []
+    child.stdin.on('data', (chunk) => control.push(JSON.parse(chunk.toString('utf8'))))
+    const { manager, spawnCalls } = createManager({
+      child, environment: { NETCONSOLE_DEV_MODE: '1', NETCONSOLE_DEV_SESSION_TOKEN: TOKEN },
+    })
+    try {
+      await manager.start()
+      expect(control).toEqual([{ session_token: TOKEN }])
+      expect(spawnCalls[0].args).not.toContain('--v2-repository-replay')
+    } finally {
+      await manager.stop()
+    }
+  })
+})
