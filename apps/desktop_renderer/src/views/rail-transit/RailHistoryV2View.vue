@@ -305,6 +305,8 @@ watch([businessSessionId, sourceMode], () => {
     range.value = 'custom'
   }
   if (sourceMode.value === 'fleet' && fleetRun) void loadFleetTargets(fleetRun.run_id)
+  // Archive loading belongs to the source watcher, not the business session.
+  if (sourceMode.value === 'archive' && (activeTab.value === 'ground' || activeTab.value === 'mesh')) return
   reloadObject()
 })
 watch([targetIp, fleetTargetIdentity], reloadObject)

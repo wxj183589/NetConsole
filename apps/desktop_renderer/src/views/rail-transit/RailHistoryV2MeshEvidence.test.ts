@@ -9,6 +9,7 @@ vi.mock('../../api/client', async orig => ({
 }))
 it('opens the actual mesh archive event table and inspects only the selected record on demand', async () => {
   const requests: string[] = []
+  const archiveQueries: string[] = []
   const row = {id:9, snapshot_id:3, session_id:'S', train_id:'train-Q', status:'Blocking', ac_time:'2026-11-20 11:11:11',raw_reference:'raw.log',rssi:0}
   const anchor = {link_id:9, snapshot_id:3, session_id:'S', site_id:'sim', train_id:'train-Q', ac_time:row.ac_time, resolution:'matched', entity_id:'ap-Q', identity_source:'index', identity_revision:4, section:'A/B'}
   vi.mocked(apiRequest).mockImplementation(async url => {
@@ -26,7 +27,10 @@ it('opens the actual mesh archive event table and inspects only the selected rec
       ]}
       return anchor
     }
-    if (url.includes('/archive/links?')) return {site_id:'sim',items:[row], total:1, next_cursor:null}
+    if (url.includes('/archive/links?')) {
+      archiveQueries.push(url)
+      return {site_id:'sim',items:[row], total:1, next_cursor:null}
+    }
     return {items:[]}
   })
   setActiveSiteContext({site_id:'sim',revision:'r1'})
@@ -44,6 +48,7 @@ it('opens the actual mesh archive event table and inspects only the selected rec
     const clockNotice = '时间按 AC 原样钟值以 UTC+08:00 展示，未经跨源校准'
     expect(w.text()).not.toContain(clockNotice)
     await source.setValue('archive'); await flushPromises()
+    expect(archiveQueries).toHaveLength(1)
     const notice = w.findAll('[role="status"]').find(node => node.text().includes(clockNotice))
     expect(notice?.text()).toContain('不表示事件已对齐，也不能据此判断切换或丢包原因')
     await w.get('.track-toolbar-actions button').trigger('click'); await flushPromises()

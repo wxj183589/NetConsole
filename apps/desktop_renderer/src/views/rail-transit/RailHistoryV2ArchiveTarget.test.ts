@@ -40,7 +40,9 @@ it('uses the real Ground archive adapter only for a selected address; rejects an
     expect(wrapper.find('[aria-label="归档 Ping 目标 IP"]').exists()).toBe(false)
     await wrapper.get('select[aria-label="数据源"]').setValue('archive')
     await flushPromises()
-    expect(queries.length).toBeGreaterThan(0)
+    // The default 24h range still uses four 6h segments, but starts only once.
+    expect(queries).toHaveLength(4)
+    expect(queries[0]?.get('end_time')).toBe(queries[1]?.get('start_time'))
     expect(queries.every(q => !q.has('target_ip'))).toBe(true)
     const input = wrapper.get('input[aria-label="归档 Ping 目标 IP"]')
     queries.length = 0
